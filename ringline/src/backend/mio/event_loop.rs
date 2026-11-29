@@ -402,7 +402,8 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                         // mio's poll selector drops a descriptor whose poll
                         // reports `POLLERR` or `POLLHUP`, and such an event
                         // need not report it readable: the read takes the
-                        // error or the EOF, which starts the teardown.
+                        // error, which closes the connection, or the EOF,
+                        // which the task sees.
                         if readable || (crate::backend::mio::driver::MIO_POLL_SELECTOR && is_err) {
                             self.handle_readable(conn_index, &mut recv_buf, !is_err);
                         }
@@ -640,8 +641,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
 
         // READABLE *and* WRITABLE, registered once and never modified
         // afterwards, except under mio's poll selector (`WRITABLE_ON_DEMAND`),
-        // where WRITABLE is added at `WouldBlock` and removed in
-        // `handle_writable` once the queue is written. mio's epoll is
+        // where WRITABLE is added while a write waits for room (`flush_sends`
+        // at `WouldBlock`, or a `writable` future that found the socket full)
+        // and removed in `handle_writable`. mio's epoll is
         // edge-triggered, so a socket that is already writable fires one
         // edge and then stays quiet — it does not spin. The outbound path
         // (`handler.rs`) has always registered both; matching it here is
@@ -1639,8 +1641,10 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             }
             // Interest is registered once at accept/connect as
             // READABLE|WRITABLE and never modified (under mio's poll
-            // selector, WRITABLE is added by `flush_sends` at `WouldBlock` and
-            // removed in `handle_writable`), so there is nothing to arm here.
+            // selector, WRITABLE is added while a write waits for room:
+            // by `flush_sends` at `WouldBlock`, or by a `writable` future
+            // that found the socket full; `handle_writable` removes it), so
+            // there is nothing to arm here.
             // If we already know the socket is writable, flush now.
             if self.driver.writable[idx]
                 && let Err(e) = self.driver.flush_sends(conn_index)

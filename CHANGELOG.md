@@ -1673,15 +1673,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - mio on Linux built with `--cfg mio_unsupported_force_poll_poll` (mio's
   poll(2) selector, which Hermit uses): a TCP connection stopped reading
-  after its first read (from #396 and #756, not released), and one whose
-  peer reset it could stay open, its tasks never woken. A UDP socket
-  with `udp_gro` stopped receiving after its first batch, and a connected
-  UDP socket stopped receiving after an ICMP error; releases from 0.2.0
-  have both. On Hermit, and under that cfg, a `writable` future that found
-  the socket full with no send queued was not woken when the socket drained
-  (from #969 and #999, not released). Under that cfg on macOS a connection still stops
-  receiving events once its peer half-closes: macOS poll(2) reports
-  `POLLHUP` then, and mio's poll selector drops the descriptor.
+  after its first read (from #396 and #756, not released). A connection
+  whose peer reset it could stay open with its tasks never woken, when
+  poll(2) reported only the error (not checked against releases). A UDP
+  socket with `udp_gro` stopped receiving after its first batch (releases
+  from 0.2.0). A connected UDP socket stopped receiving after an ICMP error
+  (from #573, not released). On Hermit, and under that cfg, a `writable`
+  future that found the socket full with no send queued was not woken when
+  the socket drained (from #969 and #999, not released). Under that cfg on
+  macOS a connection still stops receiving events once its peer
+  half-closes: macOS poll(2) reports `POLLHUP` then, and mio's poll
+  selector drops the descriptor.
 - mio: a send on a connection whose write side was shut down raised SIGPIPE,
   which kills a process that has not set SIGPIPE to ignored (a binary that
   restores the default disposition, or a C program embedding ringline; Rust
