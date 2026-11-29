@@ -1671,6 +1671,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- mio on Linux, built with `--cfg mio_unsupported_force_poll_poll` (mio's
+  poll(2) selector, which Hermit uses): a TCP connection stalled after its
+  first read (from #756, not released). That selector restores an interest
+  only when an operation through mio returns `WouldBlock`, and on Linux the
+  backend ended a read at a short read and kept WRITABLE registered. Under
+  the cfg the backend now takes its Hermit paths: it reads to `WouldBlock`
+  and registers WRITABLE only while a write waits for room. The UDP GRO
+  receive now calls `recvmsg` through mio's `try_io`, so its socket is
+  re-armed too. On macOS the cfg still fails the half-close tests: macOS
+  poll(2) reports `POLLHUP` on a peer's half-close, and mio's poll selector
+  then drops the descriptor.
 - mio: a send on a connection whose write side was shut down raised SIGPIPE,
   which kills a process that has not set SIGPIPE to ignored (a binary that
   restores the default disposition, or a C program embedding ringline; Rust

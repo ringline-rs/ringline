@@ -627,9 +627,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         let mut mio_stream = mio::net::TcpStream::from_std(std_stream);
 
         // READABLE *and* WRITABLE, registered once and never modified
-        // afterwards, except on Hermit (`WRITABLE_ON_DEMAND`), where WRITABLE
-        // is added at `WouldBlock` and removed in `handle_writable` once the
-        // queue is written. mio's epoll is edge-triggered, so a socket that is
+        // afterwards, except under mio's poll selector (`WRITABLE_ON_DEMAND`),
+        // where WRITABLE is added at `WouldBlock` and removed in
+        // `handle_writable` once the queue is written. mio's epoll is edge-triggered, so a socket that is
         // already writable fires one edge and then stays quiet — it does
         // not spin. The outbound path (`handler.rs`) has always registered
         // both; matching it here is what lets the per-send `epoll_ctl`
@@ -1016,9 +1016,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// Handle a connection becoming readable: read data into accumulator.
     ///
     /// The reads run on until `WouldBlock` or `0`, except that with
-    /// `stop_at_short_read`, on a TCP connection on Linux, a read that leaves
-    /// `recv_buf` unfilled ends them, which saves the read that would return
-    /// `EAGAIN`. A caller passes it only for a readiness event that does not
+    /// `stop_at_short_read`, on a TCP connection on Linux with mio's epoll
+    /// selector, a read that leaves `recv_buf` unfilled ends them, which saves
+    /// the read that would return `EAGAIN`. A caller passes it only for a readiness event that does not
     /// report the read side closed or urgent data. On a registration that is
     /// edge-triggered, a FIN or urgent mark that arrives later raises its own
     /// event, and one already here is on this event: a read stops short at an
@@ -1243,6 +1243,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         let stop_at_short_read =
             stop_at_short_read
                 && cfg!(any(target_os = "linux", target_os = "android"))
+                && !crate::backend::mio::driver::MIO_POLL_SELECTOR
                 && !self.driver.connections.get(conn_index).is_some_and(|c| {
                     matches!(c.peer_addr, Some(crate::connection::PeerAddr::Unix(_)))
                 });
@@ -1561,17 +1562,23 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             msg.msg_control = control.as_mut_ptr() as *mut libc::c_void;
             msg.msg_controllen = control.len() as _;
 
-            let n = unsafe { libc::recvmsg(fd, &mut msg, 0) };
-            if n < 0 {
+            // Through `try_io`, so mio's poll selector restores READABLE when
+            // the call returns `WouldBlock` (`MIO_POLL_SELECTOR`).
+            let n = match self.driver.udp_sockets[idx].try_io(|| {
+                let n = unsafe { libc::recvmsg(fd, &mut msg, 0) };
+                if n < 0 {
+                    Err(io::Error::last_os_error())
+                } else {
+                    Ok(n as usize)
+                }
+            }) {
+                Ok(n) => n,
                 // A connected socket reports an ICMP port-unreachable once;
                 // read on to the datagrams behind it.
-                if io::Error::last_os_error().raw_os_error() == Some(libc::ECONNREFUSED) {
-                    continue;
-                }
+                Err(e) if e.raw_os_error() == Some(libc::ECONNREFUSED) => continue,
                 // EWOULDBLOCK / EAGAIN ends the drain; other errors too.
-                break;
-            }
-            let n = n as usize;
+                Err(_) => break,
+            };
             let peer = match crate::backend::sockaddr_to_socket_addr(&name, msg.msg_namelen) {
                 Some(p) => p,
                 None => continue,
@@ -1617,8 +1624,8 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 continue;
             }
             // Interest is registered once at accept/connect as
-            // READABLE|WRITABLE and never modified (on Hermit, WRITABLE is
-            // added by `flush_sends` at `WouldBlock`), so there is nothing to
+            // READABLE|WRITABLE and never modified (under mio's poll
+            // selector, WRITABLE is added by `flush_sends` at `WouldBlock`), so there is nothing to
             // arm here. If we already know the socket is writable, flush now.
             if self.driver.writable[idx]
                 && let Err(e) = self.driver.flush_sends(conn_index)
