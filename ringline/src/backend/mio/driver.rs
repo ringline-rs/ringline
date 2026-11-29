@@ -19,22 +19,31 @@ use mio::Interest;
 
 /// What a connection's stream is registered for. `PRIORITY` reports a TCP urgent
 /// mark, which ends a read early (`handle_readable`).
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    not(mio_unsupported_force_poll_poll)
+))]
 pub(crate) const STREAM_INTEREST: mio::Interest = mio::Interest::READABLE
     .add(mio::Interest::WRITABLE)
     .add(mio::Interest::PRIORITY);
 /// What a connection's stream is registered for.
-#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "hermit")))]
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "hermit",
+    mio_unsupported_force_poll_poll
+)))]
 pub(crate) const STREAM_INTEREST: mio::Interest =
     mio::Interest::READABLE.add(mio::Interest::WRITABLE);
 /// What a connection's stream is registered for. mio's poll selector, which
-/// Hermit uses, clears an interest when it fires and restores it after an
+/// Hermit uses and `--cfg mio_unsupported_force_poll_poll` selects on other
+/// Unix targets, clears an interest when it fires and restores it after an
 /// operation through mio returns `WouldBlock`; a stream registered WRITABLE
 /// therefore reports writable again after every read that drains the
 /// socket, and the loop never blocks. So a stream starts writable
 /// ([`WRITABLE_ON_DEMAND`]) and has WRITABLE added only while a write waits
 /// for room ([`WAITING_INTEREST`]).
-#[cfg(target_os = "hermit")]
+#[cfg(any(target_os = "hermit", mio_unsupported_force_poll_poll))]
 pub(crate) const STREAM_INTEREST: mio::Interest = mio::Interest::READABLE;
 
 /// What a connecting stream is registered for: WRITABLE reports the end of
@@ -46,10 +55,18 @@ pub(crate) const CONNECT_INTEREST: mio::Interest = STREAM_INTEREST.add(mio::Inte
 pub(crate) const WAITING_INTEREST: mio::Interest = STREAM_INTEREST.add(mio::Interest::WRITABLE);
 
 /// Whether a stream is taken as writable from the start and registers
-/// WRITABLE only while a write waits for room (Hermit; see
+/// WRITABLE only while a write waits for room (mio's poll selector; see
 /// [`STREAM_INTEREST`]). Elsewhere WRITABLE stays registered and the first
 /// writable event sets `writable`.
-pub(crate) const WRITABLE_ON_DEMAND: bool = cfg!(target_os = "hermit");
+pub(crate) const WRITABLE_ON_DEMAND: bool = MIO_POLL_SELECTOR;
+
+/// Whether mio uses its poll selector: on Hermit, and on a Unix target built
+/// with `--cfg mio_unsupported_force_poll_poll`. That selector clears an
+/// interest when it fires and restores it when an operation through mio
+/// returns `WouldBlock`, or on `reregister`, so a read loop runs to
+/// `WouldBlock` and goes through mio (`try_io` for a raw call).
+pub(crate) const MIO_POLL_SELECTOR: bool =
+    cfg!(any(target_os = "hermit", mio_unsupported_force_poll_poll));
 
 /// mio token 0 is reserved for the wake pipe.
 pub(crate) const WAKE_TOKEN: mio::Token = mio::Token(0);
@@ -1301,8 +1318,8 @@ impl Driver {
         }
 
         // All sends flushed. Interest is registered once, as
-        // READABLE|WRITABLE, and never modified, except on Hermit
-        // (`WRITABLE_ON_DEMAND`), where `handle_writable` removes WRITABLE
+        // READABLE|WRITABLE, and never modified, except under mio's poll
+        // selector (`WRITABLE_ON_DEMAND`), where `handle_writable` removes WRITABLE
         // once the queue is written: dropping WRITABLE after each
         // drain and re-adding it on the next send cost two `epoll_ctl(MOD)`
         // per operation on an echo workload (#395), and a `reregister` here
@@ -1452,6 +1469,23 @@ fn set_udp_gro(fd: &std::os::fd::OwnedFd, udp_gro: bool) -> io::Result<()> {
     #[cfg(not(target_os = "linux"))]
     let _ = (fd, udp_gro);
     Ok(())
+}
+
+impl Driver {
+    /// Register UDP socket `udp_index` with mio again, after mio's poll
+    /// selector dropped it on `POLLERR` (`MIO_POLL_SELECTOR`). The
+    /// `deregister` clears mio's record of the old registration and returns
+    /// `NotFound`, which is ignored.
+    pub(crate) fn register_udp_again(&mut self, udp_index: u32) {
+        let idx = udp_index as usize;
+        let token = mio::Token(self.udp_token_base + idx);
+        let registry = self.poll.registry();
+        let socket = &mut self.udp_sockets[idx];
+        let _ = registry.deregister(socket);
+        if let Err(e) = registry.register(socket, token, Interest::READABLE) {
+            log::warn!("UDP socket {udp_index} not registered again: {e}");
+        }
+    }
 }
 
 /// Write `iovecs` to the socket `fd` in one call, without raising SIGPIPE when

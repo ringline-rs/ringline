@@ -416,6 +416,49 @@ fn udp_echo_many_datagrams_in_sequence() {
     }
 }
 
+/// With `udp_gro`, a socket keeps receiving after its first drain: each
+/// datagram here arrives after the previous one was read and echoed. On mio's
+/// poll selector the socket is re-armed only by a receive through mio that
+/// returns `WouldBlock`.
+#[test]
+fn udp_gro_echo_many_datagrams_in_sequence() {
+    let _guard = UDP_SLOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    reset_echo_started();
+
+    let config = base_config_builder()
+        .udp_gro(true)
+        // A coalesced GRO datagram can be ~64 KiB plus recvmsg metadata.
+        .udp_recv_buffer(8, 66_048)
+        .build()
+        .expect("valid config");
+    let (shutdown, handles) = RinglineBuilder::new(config)
+        .bind_udp("127.0.0.1:0".parse().unwrap())
+        .launch::<UdpEcho>()
+        .expect("launch");
+    let addr: SocketAddr = shutdown.bound_udp_addr().expect("bound UDP address");
+    await_handler_started(ECHO_STARTED.get().unwrap());
+
+    let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+
+    let mut buf = [0u8; 1024];
+    for i in 0..20u32 {
+        let msg = format!("gro-{i}");
+        client.send_to(msg.as_bytes(), addr).unwrap();
+        let (n, _src) = client
+            .recv_from(&mut buf)
+            .unwrap_or_else(|e| panic!("no echo for datagram {i}: {e}"));
+        assert_eq!(std::str::from_utf8(&buf[..n]).unwrap(), msg);
+    }
+
+    shutdown.shutdown();
+    for h in handles {
+        h.join().unwrap().unwrap();
+    }
+}
+
 // ── Multiple distinct clients (peer addr round-trip) ────────────────────
 
 #[test]
