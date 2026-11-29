@@ -1572,23 +1572,14 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             msg.msg_control = control.as_mut_ptr() as *mut libc::c_void;
             msg.msg_controllen = control.len() as _;
 
-            // Through `try_io`, so mio's poll selector restores READABLE when
-            // the call returns `WouldBlock` (`MIO_POLL_SELECTOR`).
-            let n = match self.driver.udp_sockets[idx].try_io(|| {
-                let n = unsafe { libc::recvmsg(fd, &mut msg, 0) };
-                if n < 0 {
-                    Err(io::Error::last_os_error())
-                } else {
-                    Ok(n as usize)
+            let n = unsafe { libc::recvmsg(fd, &mut msg, 0) };
+            if n < 0 {
+                if io::Error::last_os_error().raw_os_error() == Some(libc::ECONNREFUSED) {
+                    continue;
                 }
-            }) {
-                Ok(n) => n,
-                // A connected socket reports an ICMP port-unreachable once;
-                // read on to the datagrams behind it.
-                Err(e) if e.raw_os_error() == Some(libc::ECONNREFUSED) => continue,
-                // EWOULDBLOCK / EAGAIN ends the drain; other errors too.
-                Err(_) => break,
-            };
+                break;
+            }
+            let n = n as usize;
             let peer = match crate::backend::sockaddr_to_socket_addr(&name, msg.msg_namelen) {
                 Some(p) => p,
                 None => continue,
