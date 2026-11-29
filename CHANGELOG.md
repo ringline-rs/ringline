@@ -1673,7 +1673,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - mio on Linux built with `--cfg mio_unsupported_force_poll_poll` (mio's
   poll(2) selector, which Hermit uses): a TCP connection stopped reading
-  after its first read (from #396 and #756, not released). A UDP socket
+  after its first read (from #396 and #756, not released), and one whose
+  peer reset it could stay open, its tasks never woken. A UDP socket
   with `udp_gro` stopped receiving after its first batch, and a connected
   UDP socket stopped receiving after an ICMP error; releases from 0.2.0
   have both. On Hermit, and under that cfg, a `writable` future that found

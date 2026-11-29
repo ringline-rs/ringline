@@ -399,7 +399,11 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                             }
                             continue;
                         }
-                        if readable {
+                        // mio's poll selector drops a descriptor whose poll
+                        // reports `POLLERR` or `POLLHUP`, and such an event
+                        // need not report it readable: the read takes the
+                        // error or the EOF, which starts the teardown.
+                        if readable || (crate::backend::mio::driver::MIO_POLL_SELECTOR && is_err) {
                             self.handle_readable(conn_index, &mut recv_buf, !is_err);
                         }
                         if writable {
