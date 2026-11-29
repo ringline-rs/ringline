@@ -310,8 +310,9 @@ jobs:
     name: Test (mio, poll selector)
     runs-on: ubuntu-latest
     env:
-      # mio's poll(2) selector, which Hermit uses, on Linux. It restores an
-      # interest only when an operation through mio returns WouldBlock.
+      # mio's poll(2) selector, which Hermit uses, on Linux. It restores a
+      # fired interest when an operation through mio returns WouldBlock, or
+      # on reregister.
       RUSTFLAGS: --cfg mio_unsupported_force_poll_poll
     steps:
       - uses: actions/checkout@v5

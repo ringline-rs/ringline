@@ -36,8 +36,8 @@ pub(crate) const STREAM_INTEREST: mio::Interest = mio::Interest::READABLE
 pub(crate) const STREAM_INTEREST: mio::Interest =
     mio::Interest::READABLE.add(mio::Interest::WRITABLE);
 /// What a connection's stream is registered for. mio's poll selector, which
-/// Hermit uses and `--cfg mio_unsupported_force_poll_poll` selects on every
-/// other target, clears an interest when it fires and restores it after an
+/// Hermit uses and `--cfg mio_unsupported_force_poll_poll` selects on other
+/// Unix targets, clears an interest when it fires and restores it after an
 /// operation through mio returns `WouldBlock`; a stream registered WRITABLE
 /// therefore reports writable again after every read that drains the
 /// socket, and the loop never blocks. So a stream starts writable
@@ -60,11 +60,11 @@ pub(crate) const WAITING_INTEREST: mio::Interest = STREAM_INTEREST.add(mio::Inte
 /// writable event sets `writable`.
 pub(crate) const WRITABLE_ON_DEMAND: bool = MIO_POLL_SELECTOR;
 
-/// Whether mio uses its poll selector: on Hermit, and on every target built
-/// with `--cfg mio_unsupported_force_poll_poll`. That selector restores an
-/// interest only when an operation through mio returns `WouldBlock`, so a
-/// read loop runs to `WouldBlock` and goes through mio (`try_io` for a raw
-/// call).
+/// Whether mio uses its poll selector: on Hermit, and on a Unix target built
+/// with `--cfg mio_unsupported_force_poll_poll`. That selector clears an
+/// interest when it fires and restores it when an operation through mio
+/// returns `WouldBlock`, or on `reregister`, so a read loop runs to
+/// `WouldBlock` and goes through mio (`try_io` for a raw call).
 pub(crate) const MIO_POLL_SELECTOR: bool =
     cfg!(any(target_os = "hermit", mio_unsupported_force_poll_poll));
 
@@ -1469,6 +1469,23 @@ fn set_udp_gro(fd: &std::os::fd::OwnedFd, udp_gro: bool) -> io::Result<()> {
     #[cfg(not(target_os = "linux"))]
     let _ = (fd, udp_gro);
     Ok(())
+}
+
+impl Driver {
+    /// Register UDP socket `udp_index` with mio again, after mio's poll
+    /// selector dropped it on `POLLERR` (`MIO_POLL_SELECTOR`). The
+    /// `deregister` clears mio's record of the old registration and returns
+    /// `NotFound`, which is ignored.
+    pub(crate) fn register_udp_again(&mut self, udp_index: u32) {
+        let idx = udp_index as usize;
+        let token = mio::Token(self.udp_token_base + idx);
+        let registry = self.poll.registry();
+        let socket = &mut self.udp_sockets[idx];
+        let _ = registry.deregister(socket);
+        if let Err(e) = registry.register(socket, token, Interest::READABLE) {
+            log::warn!("UDP socket {udp_index} not registered again: {e}");
+        }
+    }
 }
 
 /// Write `iovecs` to the socket `fd` in one call, without raising SIGPIPE when

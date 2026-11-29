@@ -4652,6 +4652,20 @@ impl Future for WritableFuture {
                     this.stop_waiting(driver);
                     return Poll::Ready(Ok(()));
                 }
+                // Under mio's poll selector WRITABLE is registered only while
+                // a write waits for room (`WRITABLE_ON_DEMAND`): register it
+                // for this wait. The writable event's `handle_writable`
+                // removes it again.
+                if crate::backend::mio::driver::WRITABLE_ON_DEMAND
+                    && let Some(stream) = driver.tcp_streams[ci].as_mut()
+                {
+                    driver.writable[ci] = false;
+                    let _ = driver.poll.registry().reregister(
+                        stream,
+                        mio::Token(ci + 1),
+                        crate::backend::mio::driver::WAITING_INTEREST,
+                    );
+                }
                 this.register(driver, task, false);
                 pending(cx)
             }

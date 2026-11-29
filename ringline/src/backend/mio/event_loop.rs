@@ -361,9 +361,17 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                     tok if tok.0 >= self.driver.udp_token_base
                         && tok.0 < self.driver.udp_token_base + self.driver.udp_sockets.len() =>
                     {
-                        if readable {
-                            let udp_index = (tok.0 - self.driver.udp_token_base) as u32;
+                        let udp_index = (tok.0 - self.driver.udp_token_base) as u32;
+                        // mio's poll selector drops a descriptor whose poll
+                        // reports `POLLERR` (a connected socket's ICMP error
+                        // on Linux). The drain reads the error off the
+                        // socket, and the socket is registered again.
+                        let dropped = crate::backend::mio::driver::MIO_POLL_SELECTOR && is_err;
+                        if readable || dropped {
                             self.handle_udp_readable(udp_index);
+                        }
+                        if dropped {
+                            self.driver.register_udp_again(udp_index);
                         }
                     }
                     tok => {
@@ -629,11 +637,12 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         // READABLE *and* WRITABLE, registered once and never modified
         // afterwards, except under mio's poll selector (`WRITABLE_ON_DEMAND`),
         // where WRITABLE is added at `WouldBlock` and removed in
-        // `handle_writable` once the queue is written. mio's epoll is edge-triggered, so a socket that is
-        // already writable fires one edge and then stays quiet — it does
-        // not spin. The outbound path (`handler.rs`) has always registered
-        // both; matching it here is what lets the per-send `epoll_ctl`
-        // toggling go away (ringline-rs/ringline#395).
+        // `handle_writable` once the queue is written. mio's epoll is
+        // edge-triggered, so a socket that is already writable fires one
+        // edge and then stays quiet — it does not spin. The outbound path
+        // (`handler.rs`) has always registered both; matching it here is
+        // what lets the per-send `epoll_ctl` toggling go away
+        // (ringline-rs/ringline#395).
         let mio_token = mio::Token(conn_index as usize + 1);
         if self
             .driver
@@ -1018,8 +1027,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// The reads run on until `WouldBlock` or `0`, except that with
     /// `stop_at_short_read`, on a TCP connection on Linux with mio's epoll
     /// selector, a read that leaves `recv_buf` unfilled ends them, which saves
-    /// the read that would return `EAGAIN`. A caller passes it only for a readiness event that does not
-    /// report the read side closed or urgent data. On a registration that is
+    /// the read that would return `EAGAIN`. A caller passes it only for a
+    /// readiness event that does not report the read side closed or urgent
+    /// data. On a registration that is
     /// edge-triggered, a FIN or urgent mark that arrives later raises its own
     /// event, and one already here is on this event: a read stops short at an
     /// urgent mark with bytes behind it, and has to run on to `0` to see a FIN.
@@ -1625,8 +1635,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             }
             // Interest is registered once at accept/connect as
             // READABLE|WRITABLE and never modified (under mio's poll
-            // selector, WRITABLE is added by `flush_sends` at `WouldBlock`), so there is nothing to
-            // arm here. If we already know the socket is writable, flush now.
+            // selector, WRITABLE is added by `flush_sends` at `WouldBlock` and
+            // removed in `handle_writable`), so there is nothing to arm here.
+            // If we already know the socket is writable, flush now.
             if self.driver.writable[idx]
                 && let Err(e) = self.driver.flush_sends(conn_index)
             {
