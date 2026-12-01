@@ -3,10 +3,13 @@
 //!
 //! Nothing here touches the descriptors it is given: the peer end of each
 //! descriptor is simulated in memory and driven by the inherent methods
-//! (`peer_write`, `peer_close`, `take_sent`, `peer_send_datagram`,
-//! `fail_next`). Options reorder each batch of completions, hold `Close`
-//! completions back for some polls, set the receive hints, and split sends
-//! into chunks internally.
+//! (`peer_write`, `peer_close`, `peer_reset`, `take_sent`, `peer_state`,
+//! `peer_send_datagram`, `fail_next`). Options reorder each batch of
+//! completions, hold `Close` completions back for some polls, set the
+//! receive hints, and split sends into chunks internally.
+//!
+//! It also checks the caller: `wait` or `poll` after `drain`, and a drop
+//! with operations in flight and no `drain`, panic.
 
 use std::collections::VecDeque;
 use std::io;
@@ -15,8 +18,41 @@ use std::os::fd::OwnedFd;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use super::{Backend, Caps, Completion, F_EOF, F_MORE, FdKind, Limits, Op, OpSide, Wake};
+use super::contract::PeerState;
+use super::{Caps, Completion, CompletionBackend, F_EOF, F_MORE, FdKind, Limits, Op, Wake};
 use crate::RegionId;
+
+/// Which of contract 3's slots an operation occupies. `submit` uses it to
+/// check that an operation suits its descriptor's [`FdKind`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpSide {
+    /// `Recv`, `Hangup`.
+    Receive,
+    /// `Send`, `SendV`, `Writable`, `ShutdownWrite`, `Connect`.
+    Send,
+    /// `Close`.
+    Close,
+    /// `RecvFrom`.
+    Datagram,
+    /// `Read`, `Write`, `Fsync`.
+    File,
+}
+
+impl<F> Op<F> {
+    fn side(&self) -> OpSide {
+        match self {
+            Op::Recv { .. } | Op::Hangup { .. } => OpSide::Receive,
+            Op::Send { .. }
+            | Op::SendV { .. }
+            | Op::Writable { .. }
+            | Op::ShutdownWrite { .. }
+            | Op::Connect { .. } => OpSide::Send,
+            Op::Close { .. } => OpSide::Close,
+            Op::RecvFrom { .. } => OpSide::Datagram,
+            Op::Read { .. } | Op::Write { .. } | Op::Fsync { .. } => OpSide::File,
+        }
+    }
+}
 
 /// The order in which one batch of completions is returned.
 #[derive(Clone, Copy, Debug)]
@@ -63,8 +99,8 @@ struct FdState {
     datagrams: VecDeque<Vec<u8>>,
     /// The peer has sent its FIN.
     eof: bool,
-    /// Bytes the backend accepted from sends, or written to the file.
-    sent: Vec<u8>,
+    /// The peer has reset the connection.
+    reset: bool,
     /// Datagrams sent with `try_send_to`.
     sent_datagrams: Vec<Vec<u8>>,
     shut_write: bool,
@@ -109,6 +145,12 @@ pub(crate) struct TestBackend {
     rng: u64,
     /// The descriptor and `reset` of the last `Close` to complete.
     last_close: Option<(TestFd, bool)>,
+    /// Per descriptor: bytes accepted from sends that the peer has not
+    /// taken. Kept after `Close`, as a socket's sent bytes reach the peer.
+    peer_rx: Vec<Vec<u8>>,
+    /// Per descriptor: `Some(reset)` once a `Close` has completed.
+    closed: Vec<Option<bool>>,
+    drained: bool,
 }
 
 impl TestBackend {
@@ -126,6 +168,9 @@ impl TestBackend {
             wake: Arc::default(),
             rng,
             last_close: None,
+            peer_rx: Vec::new(),
+            closed: Vec::new(),
+            drained: false,
         }
     }
 
@@ -143,13 +188,28 @@ impl TestBackend {
         self.state(fd).eof = true;
     }
 
+    /// The peer resets the connection.
+    pub(crate) fn peer_reset(&mut self, fd: TestFd) {
+        self.state(fd).reset = true;
+    }
+
+    /// What the peer sees after taking every byte sent to it.
+    pub(crate) fn peer_state(&self, fd: TestFd) -> PeerState {
+        match &self.fds[fd.0] {
+            Some(s) if s.shut_write => PeerState::Eof,
+            Some(_) => PeerState::Open,
+            None if self.closed[fd.0] == Some(true) => PeerState::Reset,
+            None => PeerState::Eof,
+        }
+    }
+
     pub(crate) fn peer_send_datagram(&mut self, fd: TestFd, data: &[u8]) {
         self.state(fd).datagrams.push_back(data.to_vec());
     }
 
-    /// Bytes accepted from sends since the last call.
+    /// Bytes accepted from sends since the last call, also after `Close`.
     pub(crate) fn take_sent(&mut self, fd: TestFd) -> Vec<u8> {
-        std::mem::take(&mut self.state(fd).sent)
+        std::mem::take(&mut self.peer_rx[fd.0])
     }
 
     pub(crate) fn take_sent_datagram(&mut self, fd: TestFd) -> Option<Vec<u8>> {
@@ -191,6 +251,7 @@ impl TestBackend {
         let Some(s) = self.fds[fd.0].as_mut() else {
             return Some((-libc::EBADF, 0));
         };
+        let sent = &mut self.peer_rx[fd.0];
         if !matches!(p.op, Op::Close { .. })
             && let Some(err) = s.fail_next.take()
         {
@@ -198,6 +259,9 @@ impl TestBackend {
         }
         match p.op {
             Op::Recv { buf, len, .. } => {
+                if s.reset {
+                    return Some((-libc::ECONNRESET, 0));
+                }
                 if s.inbound.is_empty() {
                     return s.eof.then_some((0, 0));
                 }
@@ -223,7 +287,7 @@ impl TestBackend {
                 let n = (len as usize - p.progress).min(chunk);
                 // SAFETY: as for `Recv`; the send only reads.
                 let src = unsafe { std::slice::from_raw_parts(buf.add(p.progress), n) };
-                s.sent.extend_from_slice(src);
+                sent.extend_from_slice(src);
                 p.progress += n;
                 (p.progress == len as usize).then_some((len as i32, 0))
             }
@@ -233,14 +297,29 @@ impl TestBackend {
                 }
                 // SAFETY: as for `Send`, for the iovec array and each slice.
                 let iovs = unsafe { std::slice::from_raw_parts(iov, iovcnt as usize) };
-                let mut total = 0;
+                let total: usize = iovs.iter().map(|v| v.iov_len).sum();
+                // Accept the next `chunk` bytes after `progress`, across slices.
+                let mut skip = p.progress;
+                let mut room = chunk;
                 for v in iovs {
-                    let part =
-                        unsafe { std::slice::from_raw_parts(v.iov_base as *const u8, v.iov_len) };
-                    s.sent.extend_from_slice(part);
-                    total += v.iov_len;
+                    if room == 0 {
+                        break;
+                    }
+                    if skip >= v.iov_len {
+                        skip -= v.iov_len;
+                        continue;
+                    }
+                    let n = (v.iov_len - skip).min(room);
+                    // SAFETY: as above; `skip + n <= iov_len`.
+                    let part = unsafe {
+                        std::slice::from_raw_parts((v.iov_base as *const u8).add(skip), n)
+                    };
+                    sent.extend_from_slice(part);
+                    p.progress += n;
+                    room -= n;
+                    skip = 0;
                 }
-                Some((total as i32, 0))
+                (p.progress == total).then_some((total as i32, 0))
             }
             Op::Writable { .. } => Some((0, 0)),
             Op::Connect { addr, addr_len, .. } => {
@@ -252,10 +331,14 @@ impl TestBackend {
                 }
             }
             Op::Hangup { .. } => {
-                if !s.inbound.is_empty() {
-                    Some((0, if hints { F_MORE } else { 0 }))
+                if s.eof || s.reset {
+                    Some((0, 0))
+                } else if !s.inbound.is_empty() {
+                    // This backend sees a FIN without reading, but takes the
+                    // option to report bytes as well.
+                    Some((1, 0))
                 } else {
-                    s.eof.then_some((0, 0))
+                    None
                 }
             }
             Op::ShutdownWrite { .. } => {
@@ -348,6 +431,7 @@ impl TestBackend {
                 if *wait == 0 {
                     let p = pending.remove(i);
                     self.fds[fd.0] = None;
+                    self.closed[fd.0] = Some(reset);
                     self.last_close = Some((fd, reset));
                     closes.push(Completion {
                         user_data: p.user_data,
@@ -390,7 +474,15 @@ impl TestBackend {
     }
 }
 
-impl Backend for TestBackend {
+impl Drop for TestBackend {
+    fn drop(&mut self) {
+        if !self.drained && !self.pending.is_empty() && !std::thread::panicking() {
+            panic!("dropped with operations in flight and no drain (contract 8)");
+        }
+    }
+}
+
+impl CompletionBackend for TestBackend {
     type Fd = TestFd;
     type Waker = TestWaker;
 
@@ -409,12 +501,14 @@ impl Backend for TestBackend {
             inbound: VecDeque::new(),
             datagrams: VecDeque::new(),
             eof: false,
-            sent: Vec::new(),
+            reset: false,
             sent_datagrams: Vec::new(),
             shut_write: false,
             fail_next: None,
             last_region: None,
         }));
+        self.peer_rx.push(Vec::new());
+        self.closed.push(None);
         Ok(TestFd(self.fds.len() - 1))
     }
 
@@ -431,7 +525,8 @@ impl Backend for TestBackend {
     }
 
     unsafe fn submit(&mut self, op: Op<TestFd>, user_data: u64) -> io::Result<()> {
-        if self.pending.len() >= self.limits.max_in_flight {
+        // A slot is free once its completion has been returned (`Limits`).
+        if self.pending.len() + self.ready.len() >= self.limits.max_in_flight {
             return Err(io::Error::other("in-flight operation limit exceeded"));
         }
         let kind = self.fds[op.fd().0].as_ref().map(|s| s.kind);
@@ -457,6 +552,7 @@ impl Backend for TestBackend {
     }
 
     fn wait(&mut self, out: &mut Vec<Completion>, timeout: Option<Duration>) -> io::Result<()> {
+        assert!(!self.drained, "wait after drain (contract 8)");
         self.advance();
         if self.ready.is_empty() {
             let deadline = timeout.map(|t| Instant::now() + t);
@@ -484,6 +580,7 @@ impl Backend for TestBackend {
     }
 
     fn poll(&mut self, out: &mut Vec<Completion>) -> io::Result<()> {
+        assert!(!self.drained, "poll after drain (contract 8)");
         self.advance();
         out.append(&mut self.ready);
         Ok(())
@@ -494,6 +591,7 @@ impl Backend for TestBackend {
     }
 
     fn drain(&mut self, out: &mut Vec<Completion>, _deadline: Instant) -> io::Result<usize> {
+        self.drained = true;
         out.append(&mut self.ready);
         let (closes, others): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending)
             .into_iter()

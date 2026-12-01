@@ -1,4 +1,4 @@
-//! A contract test suite for any [`Backend`].
+//! A contract test suite for any [`CompletionBackend`].
 //!
 //! Each `pub(crate) fn` below checks one part of the contract in the module
 //! documentation of [`super`], against a backend built by a [`Harness`]. The
@@ -6,6 +6,9 @@
 //! runs on a scripted backend and on real sockets. A backend runs the suite
 //! with `contract_tests!(module_name, harness_expression)`, which makes one
 //! `#[test]` per function.
+//!
+//! Every test declares its buffers before the backend, so they outlive it,
+//! and drains the backend before dropping it (contract 8).
 //!
 //! A test that a later extension relaxes says so in a `Relaxed when:` line.
 //! The extension changes that test (or runs it only when `caps()` lacks the
@@ -17,11 +20,25 @@ use std::os::unix::net::{UnixDatagram, UnixStream};
 use std::time::{Duration, Instant};
 
 use super::test_backend::{TestBackend, TestFd, TestOptions};
-use super::{Backend, Caps, Completion, F_EOF, F_MORE, F_NOTIF, FdKind, Limits, Op, Wake};
+use super::{
+    Caps, Completion, CompletionBackend, F_EOF, F_MORE, F_NOTIF, FdKind, Limits, Op, Wake,
+};
+
+/// What the peer of a stream socket sees once it has read every byte sent
+/// to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PeerState {
+    /// The connection is open and nothing more is waiting.
+    Open,
+    /// A read returned 0: the backend's side sent its FIN.
+    Eof,
+    /// A read failed with `ECONNRESET`.
+    Reset,
+}
 
 /// Sets up one backend and plays the peer of each socket registered with it.
 pub(crate) trait Harness {
-    type B: Backend;
+    type B: CompletionBackend;
     /// The far end of a registered socket.
     type Peer;
 
@@ -30,83 +47,73 @@ pub(crate) trait Harness {
     fn setup(&mut self) -> Self::B;
     /// A connected stream socket registered with `b`, and its peer.
     fn stream(&mut self, b: &mut Self::B) -> (Fd<Self>, Self::Peer);
+    /// An unconnected stream socket registered with `b`, and the address of
+    /// a listener the harness owns, for [`Op::Connect`].
+    fn unconnected(&mut self, b: &mut Self::B) -> (Fd<Self>, libc::sockaddr_storage, u32);
+    /// The peer of `fd` after its `Connect` to the listener has completed.
+    fn accept(&mut self, b: &mut Self::B, fd: Fd<Self>) -> Self::Peer;
     /// A datagram socket registered with `b`, its peer, and the peer's
     /// address for `try_send_to`.
     fn datagram(&mut self, b: &mut Self::B) -> (Fd<Self>, Self::Peer, SocketAddr);
     /// The peer sends `data`; it may block until `data` is accepted.
     fn peer_write(&mut self, b: &mut Self::B, p: &mut Self::Peer, data: &[u8]);
-    /// The peer sends its FIN.
+    /// The peer sends its FIN (`shutdown(SHUT_WR)`, so unread data does not
+    /// turn it into a reset).
     fn peer_close(&mut self, b: &mut Self::B, p: &mut Self::Peer);
-    /// Append what the peer has received so far to `out`, without blocking.
-    fn peer_read(&mut self, b: &mut Self::B, p: &mut Self::Peer, out: &mut Vec<u8>);
+    /// The peer resets the connection (`SO_LINGER` 0, then close).
+    fn peer_reset(&mut self, b: &mut Self::B, p: &mut Self::Peer);
+    /// Append what the peer has received so far to `out`, without blocking,
+    /// and report what it saw after the last byte.
+    fn peer_read(&mut self, b: &mut Self::B, p: &mut Self::Peer, out: &mut Vec<u8>) -> PeerState;
     fn peer_send_datagram(&mut self, b: &mut Self::B, p: &mut Self::Peer, data: &[u8]);
     /// The next datagram the peer has received, without blocking.
     fn peer_recv_datagram(&mut self, b: &mut Self::B, p: &mut Self::Peer) -> Option<Vec<u8>>;
 }
 
-type Fd<H> = <<H as Harness>::B as Backend>::Fd;
+type Fd<H> = <<H as Harness>::B as CompletionBackend>::Fd;
 
 /// How long a test waits for a completion before failing.
 const DEADLINE: Duration = Duration::from_secs(10);
 /// A bound well under `DEADLINE` for a wait that should end early.
 const PROMPT: Duration = Duration::from_secs(5);
+/// How long a test watches for something that should not happen.
+const QUIET: Duration = Duration::from_millis(50);
 
 /// Generate one `#[test]` per contract function for a harness expression.
 macro_rules! contract_tests {
     ($name:ident, $harness:expr) => {
+        contract_tests!(@tests $name, $harness,
+            each_operation_completes_once,
+            recv_fills_the_submitted_buffer,
+            send_is_never_short,
+            close_completes_after_cancelling_pending_operations,
+            close_sends_a_fin_after_sent_bytes,
+            close_with_reset_resets_the_peer,
+            shutdown_write_sends_a_fin_after_earlier_bytes,
+            hangup_reports_bytes_with_1_or_waits_for_the_fin,
+            recv_reports_a_peer_reset,
+            connect_reaches_a_listener,
+            completions_may_arrive_in_any_order,
+            drain_leaves_nothing_outstanding_or_touched,
+            submit_never_asks_for_retry_within_limits,
+            wake_ends_the_current_or_next_wait,
+            wake_after_the_backend_is_dropped_is_harmless,
+            wait_returns_at_its_timeout,
+            recv_hints_are_optional,
+            one_recv_from_at_a_time,
+        );
+    };
+    (@tests $name:ident, $harness:expr, $($test:ident,)*) => {
         mod $name {
             #[allow(unused_imports)]
             use super::*;
-            use $crate::backend::completion_backend::contract as c;
 
-            #[test]
-            fn each_operation_completes_once() {
-                c::each_operation_completes_once(&mut $harness);
-            }
-            #[test]
-            fn recv_fills_the_submitted_buffer() {
-                c::recv_fills_the_submitted_buffer(&mut $harness);
-            }
-            #[test]
-            fn send_is_never_short() {
-                c::send_is_never_short(&mut $harness);
-            }
-            #[test]
-            fn close_completes_after_cancelling_pending_operations() {
-                c::close_completes_after_cancelling_pending_operations(&mut $harness);
-            }
-            #[test]
-            fn completions_may_arrive_in_any_order() {
-                c::completions_may_arrive_in_any_order(&mut $harness);
-            }
-            #[test]
-            fn drain_leaves_nothing_outstanding_or_touched() {
-                c::drain_leaves_nothing_outstanding_or_touched(&mut $harness);
-            }
-            #[test]
-            fn submit_never_asks_for_retry_within_limits() {
-                c::submit_never_asks_for_retry_within_limits(&mut $harness);
-            }
-            #[test]
-            fn wake_ends_the_current_or_next_wait() {
-                c::wake_ends_the_current_or_next_wait(&mut $harness);
-            }
-            #[test]
-            fn wake_after_the_backend_is_dropped_is_harmless() {
-                c::wake_after_the_backend_is_dropped_is_harmless(&mut $harness);
-            }
-            #[test]
-            fn wait_returns_at_its_timeout() {
-                c::wait_returns_at_its_timeout(&mut $harness);
-            }
-            #[test]
-            fn recv_hints_are_optional() {
-                c::recv_hints_are_optional(&mut $harness);
-            }
-            #[test]
-            fn one_recv_from_at_a_time() {
-                c::one_recv_from_at_a_time(&mut $harness);
-            }
+            $(
+                #[test]
+                fn $test() {
+                    $crate::backend::completion_backend::contract::$test(&mut $harness);
+                }
+            )*
         }
     };
 }
@@ -144,7 +151,7 @@ fn wait_for<H: Harness>(
 }
 
 /// Give a misbehaving backend the chance to deliver extra completions.
-fn settle<B: Backend>(b: &mut B, out: &mut Vec<Completion>) {
+fn settle<B: CompletionBackend>(b: &mut B, out: &mut Vec<Completion>) {
     for _ in 0..3 {
         b.wait(out, Some(Duration::from_millis(20))).unwrap();
     }
@@ -152,20 +159,75 @@ fn settle<B: Backend>(b: &mut B, out: &mut Vec<Completion>) {
 
 fn no_pump<H: Harness>(_: &mut H, _: &mut H::B) {}
 
+/// End a test: drain, check nothing is left outstanding, drop the backend.
+fn finish<B: CompletionBackend>(mut b: B, out: &mut Vec<Completion>) {
+    assert_eq!(b.drain(out, Instant::now() + PROMPT).unwrap(), 0);
+}
+
+/// Read from the peer until it sees something other than `Open`.
+fn peer_read_to_end<H: Harness>(
+    h: &mut H,
+    b: &mut H::B,
+    p: &mut H::Peer,
+    out: &mut Vec<Completion>,
+    got: &mut Vec<u8>,
+) -> PeerState {
+    let end = Instant::now() + DEADLINE;
+    loop {
+        let state = h.peer_read(b, p, got);
+        if state != PeerState::Open {
+            return state;
+        }
+        assert!(Instant::now() < end, "the peer saw no FIN or reset");
+        b.wait(out, Some(Duration::from_millis(10))).unwrap();
+    }
+}
+
+/// Call `wait(Some(timeout))` repeatedly for `QUIET` with nothing ready and
+/// return how many calls it took. With `waker`, another thread wakes the
+/// backend after twice `QUIET`, which ends a wait that blocks for longer. A
+/// backend that blocks as asked needs few calls; one that returns at once
+/// needs thousands. Early returns are allowed, so the bound callers assert
+/// is loose.
+fn waits_during_quiet<B: CompletionBackend>(
+    b: &mut B,
+    out: &mut Vec<Completion>,
+    timeout: Duration,
+    waker: Option<B::Waker>,
+) -> usize {
+    let thread = waker.map(|w| {
+        std::thread::spawn(move || {
+            std::thread::sleep(2 * QUIET);
+            w.wake();
+        })
+    });
+    let t = Instant::now();
+    let mut calls = 0;
+    while t.elapsed() < QUIET {
+        b.wait(out, Some(timeout)).unwrap();
+        calls += 1;
+    }
+    if let Some(thread) = thread {
+        thread.join().unwrap();
+    }
+    calls
+}
+
 /// Every operation has exactly one completion, and no completion arrives
 /// for an operation that was not submitted.
 ///
 /// Relaxed when: zero-copy sends (a second completion with `F_NOTIF`) or a
 /// multishot datagram receive (one completion per datagram).
 pub(crate) fn each_operation_completes_once<H: Harness>(h: &mut H) {
-    let mut b = h.setup();
-    let (fd, mut peer) = h.stream(&mut b);
     let mut rbuf = [0u8; 16];
     let msg = *b"hello";
     let mut out = Vec::new();
+    let mut b = h.setup();
+    let (fd, mut peer) = h.stream(&mut b);
     // SAFETY (every `submit` in this file): the buffers, addresses and
-    // iovecs named outlive the completions the test waits for, or the drain
-    // or drop of the backend that ends it.
+    // iovecs named are declared before the backend, so they outlive it, and
+    // each test drains the backend before dropping it; a buffer declared
+    // later lives until its operation's completion has been returned.
     unsafe {
         b.submit(
             Op::Recv {
@@ -202,6 +264,8 @@ pub(crate) fn each_operation_completes_once<H: Harness>(h: &mut H) {
     assert_eq!(out.len(), 5, "{out:?}");
     assert_eq!(find(&out, 1).1.result, 4);
     assert_eq!(find(&out, 2).1.result, 5);
+    assert_eq!(find(&out, 5).1.result, 0);
+    finish(b, &mut out);
 }
 
 /// A `Recv` writes into the buffer it names and nowhere past its result.
@@ -209,11 +273,11 @@ pub(crate) fn each_operation_completes_once<H: Harness>(h: &mut H) {
 /// Relaxed when: a receive with provided buffers, whose completion names a
 /// buffer the backend lends instead.
 pub(crate) fn recv_fills_the_submitted_buffer<H: Harness>(h: &mut H) {
+    let mut buf = [0u8; 64];
+    let mut out = Vec::new();
     let mut b = h.setup();
     let (fd, mut peer) = h.stream(&mut b);
     h.peer_write(&mut b, &mut peer, b"abcdef");
-    let mut buf = [0u8; 64];
-    let mut out = Vec::new();
     unsafe {
         b.submit(
             Op::Recv {
@@ -230,13 +294,12 @@ pub(crate) fn recv_fills_the_submitted_buffer<H: Harness>(h: &mut H) {
     assert!((1..=6).contains(&n), "result {n}");
     assert_eq!(&buf[..n as usize], &b"abcdef"[..n as usize]);
     assert!(buf[n as usize..].iter().all(|&x| x == 0));
+    finish(b, &mut out);
 }
 
 /// `Send` and `SendV` complete with their full length, and the peer gets
 /// every byte in order (contract 4).
 pub(crate) fn send_is_never_short<H: Harness>(h: &mut H) {
-    let mut b = h.setup();
-    let (fd, mut peer) = h.stream(&mut b);
     let data: Vec<u8> = (0..256 * 1024).map(|i| (i % 251) as u8).collect();
     let iov: Vec<libc::iovec> = [0..10, 10..5000, 5000..data.len()]
         .into_iter()
@@ -248,6 +311,8 @@ pub(crate) fn send_is_never_short<H: Harness>(h: &mut H) {
     let mut got = Vec::new();
     let mut out = Vec::new();
     let len = data.len() as u32;
+    let mut b = h.setup();
+    let (fd, mut peer) = h.stream(&mut b);
     unsafe {
         b.submit(
             Op::Send {
@@ -259,7 +324,9 @@ pub(crate) fn send_is_never_short<H: Harness>(h: &mut H) {
         )
         .unwrap()
     };
-    let mut pump = |h: &mut H, b: &mut H::B| h.peer_read(b, &mut peer, &mut got);
+    let mut pump = |h: &mut H, b: &mut H::B| {
+        h.peer_read(b, &mut peer, &mut got);
+    };
     wait_for(h, &mut b, &mut out, &mut pump, |o| has(o, 1));
     unsafe {
         b.submit(
@@ -282,14 +349,15 @@ pub(crate) fn send_is_never_short<H: Harness>(h: &mut H) {
     assert_eq!(find(&out, 2).1.result, len as i32);
     assert_eq!(got.len(), 2 * data.len());
     assert!(got[..data.len()] == data[..] && got[data.len()..] == data[..]);
+    finish(b, &mut out);
 }
 
 /// `Close` completes after the descriptor's pending operations, which
 /// complete with `-ECANCELED` (contract 2), with and without `reset`.
 pub(crate) fn close_completes_after_cancelling_pending_operations<H: Harness>(h: &mut H) {
-    let mut b = h.setup();
-    let mut out = Vec::new();
     let mut buf = [0u8; 16];
+    let mut out = Vec::new();
+    let mut b = h.setup();
     let (s0, _peer0) = h.stream(&mut b);
     let (s1, _peer1) = h.stream(&mut b);
     unsafe {
@@ -335,14 +403,202 @@ pub(crate) fn close_completes_after_cancelling_pending_operations<H: Harness>(h:
             "Close completed before its descriptor's operation: {out:?}"
         );
     }
+    finish(b, &mut out);
+}
+
+/// A graceful `Close` closes the descriptor: the peer receives the bytes
+/// sent before it, then end of stream.
+pub(crate) fn close_sends_a_fin_after_sent_bytes<H: Harness>(h: &mut H) {
+    let msg = *b"goodbye";
+    let mut got = Vec::new();
+    let mut out = Vec::new();
+    let mut b = h.setup();
+    let (fd, mut peer) = h.stream(&mut b);
+    unsafe {
+        b.submit(
+            Op::Send {
+                fd,
+                buf: msg.as_ptr(),
+                len: msg.len() as u32,
+            },
+            1,
+        )
+        .unwrap()
+    };
+    wait_for(h, &mut b, &mut out, no_pump, |o| has(o, 1));
+    unsafe { b.submit(Op::Close { fd, reset: false }, 2).unwrap() };
+    wait_for(h, &mut b, &mut out, no_pump, |o| has(o, 2));
+    assert_eq!(find(&out, 2).1.result, 0);
+    let state = peer_read_to_end(h, &mut b, &mut peer, &mut out, &mut got);
+    assert_eq!(state, PeerState::Eof);
+    assert_eq!(got, msg);
+    finish(b, &mut out);
+}
+
+/// `Close` with `reset` resets the connection.
+pub(crate) fn close_with_reset_resets_the_peer<H: Harness>(h: &mut H) {
+    let mut got = Vec::new();
+    let mut out = Vec::new();
+    let mut b = h.setup();
+    let (fd, mut peer) = h.stream(&mut b);
+    unsafe { b.submit(Op::Close { fd, reset: true }, 1).unwrap() };
+    wait_for(h, &mut b, &mut out, no_pump, |o| has(o, 1));
+    assert_eq!(find(&out, 1).1.result, 0);
+    let state = peer_read_to_end(h, &mut b, &mut peer, &mut out, &mut got);
+    assert_eq!(state, PeerState::Reset);
+    finish(b, &mut out);
+}
+
+/// `ShutdownWrite` sends a FIN after every byte of earlier sends, and the
+/// socket still receives.
+pub(crate) fn shutdown_write_sends_a_fin_after_earlier_bytes<H: Harness>(h: &mut H) {
+    // Small enough to sit in a loopback socket's buffers unread, so the
+    // bytes are still in flight when `ShutdownWrite` is submitted.
+    let data: Vec<u8> = (0..16 * 1024).map(|i| (i % 253) as u8).collect();
+    let mut rbuf = [0u8; 16];
+    let mut got = Vec::new();
+    let mut out = Vec::new();
+    let mut b = h.setup();
+    let (fd, mut peer) = h.stream(&mut b);
+    unsafe {
+        b.submit(
+            Op::Send {
+                fd,
+                buf: data.as_ptr(),
+                len: data.len() as u32,
+            },
+            1,
+        )
+        .unwrap()
+    };
+    wait_for(h, &mut b, &mut out, no_pump, |o| has(o, 1));
+    unsafe { b.submit(Op::ShutdownWrite { fd }, 2).unwrap() };
+    wait_for(h, &mut b, &mut out, no_pump, |o| has(o, 2));
+    assert_eq!(find(&out, 2).1.result, 0);
+    let state = peer_read_to_end(h, &mut b, &mut peer, &mut out, &mut got);
+    assert_eq!(state, PeerState::Eof);
+    assert!(
+        got == data,
+        "the peer got {} of {} bytes",
+        got.len(),
+        data.len()
+    );
+    h.peer_write(&mut b, &mut peer, b"after");
+    unsafe {
+        b.submit(
+            Op::Recv {
+                fd,
+                buf: rbuf.as_mut_ptr(),
+                len: 16,
+            },
+            3,
+        )
+        .unwrap()
+    };
+    wait_for(h, &mut b, &mut out, no_pump, |o| has(o, 3));
+    let n = find(&out, 3).1.result;
+    assert!(n > 0 && rbuf[..n as usize] == b"after"[..n as usize], "{n}");
+    finish(b, &mut out);
+}
+
+/// With only a `Hangup` armed, bytes from the peer either complete it with
+/// 1 or leave it pending until the FIN, which completes it with 0.
+pub(crate) fn hangup_reports_bytes_with_1_or_waits_for_the_fin<H: Harness>(h: &mut H) {
+    let mut out = Vec::new();
+    let mut b = h.setup();
+    let (fd, mut peer) = h.stream(&mut b);
+    unsafe { b.submit(Op::Hangup { fd }, 1).unwrap() };
+    h.peer_write(&mut b, &mut peer, b"data");
+    let t = Instant::now();
+    while t.elapsed() < QUIET && !has(&out, 1) {
+        b.wait(&mut out, Some(Duration::from_millis(10))).unwrap();
+    }
+    if has(&out, 1) {
+        assert_eq!(find(&out, 1).1.result, 1, "bytes completed Hangup: {out:?}");
+    } else {
+        h.peer_close(&mut b, &mut peer);
+        wait_for(h, &mut b, &mut out, no_pump, |o| has(o, 1));
+        assert_eq!(find(&out, 1).1.result, 0, "{out:?}");
+    }
+    finish(b, &mut out);
+}
+
+/// A `Recv` fails with `-ECONNRESET` when the peer resets the connection.
+pub(crate) fn recv_reports_a_peer_reset<H: Harness>(h: &mut H) {
+    let mut buf = [0u8; 16];
+    let mut out = Vec::new();
+    let mut b = h.setup();
+    let (fd, mut peer) = h.stream(&mut b);
+    unsafe {
+        b.submit(
+            Op::Recv {
+                fd,
+                buf: buf.as_mut_ptr(),
+                len: 16,
+            },
+            1,
+        )
+        .unwrap()
+    };
+    b.poll(&mut out).unwrap();
+    h.peer_reset(&mut b, &mut peer);
+    wait_for(h, &mut b, &mut out, no_pump, |o| has(o, 1));
+    assert_eq!(find(&out, 1).1.result, -libc::ECONNRESET, "{out:?}");
+    finish(b, &mut out);
+}
+
+/// `Connect` on an unconnected socket completes with 0, after which the
+/// socket carries bytes to the accepted peer.
+pub(crate) fn connect_reaches_a_listener<H: Harness>(h: &mut H) {
+    let msg = *b"hi";
+    let mut got = Vec::new();
+    let mut out = Vec::new();
+    let mut b = h.setup();
+    let (fd, addr, addr_len) = h.unconnected(&mut b);
+    unsafe {
+        b.submit(
+            Op::Connect {
+                fd,
+                addr: &addr,
+                addr_len,
+            },
+            1,
+        )
+        .unwrap()
+    };
+    wait_for(h, &mut b, &mut out, no_pump, |o| has(o, 1));
+    assert_eq!(find(&out, 1).1.result, 0, "{out:?}");
+    let mut peer = h.accept(&mut b, fd);
+    unsafe {
+        b.submit(
+            Op::Send {
+                fd,
+                buf: msg.as_ptr(),
+                len: 2,
+            },
+            2,
+        )
+        .unwrap()
+    };
+    let mut pump = |h: &mut H, b: &mut H::B| {
+        h.peer_read(b, &mut peer, &mut got);
+    };
+    wait_for(h, &mut b, &mut out, &mut pump, |o| has(o, 2));
+    let end = Instant::now() + DEADLINE;
+    while got.len() < 2 && Instant::now() < end {
+        b.wait(&mut out, Some(Duration::from_millis(10))).unwrap();
+        h.peer_read(&mut b, &mut peer, &mut got);
+    }
+    assert_eq!(got, msg);
+    finish(b, &mut out);
 }
 
 /// The suite and a driver must not depend on completion order (contract
 /// 5). Each completion's `user_data` matches the buffer it filled.
 pub(crate) fn completions_may_arrive_in_any_order<H: Harness>(h: &mut H) {
-    let mut b = h.setup();
-    let mut out = Vec::new();
     let mut bufs = [[0u8; 16]; 8];
+    let mut out = Vec::new();
+    let mut b = h.setup();
     let mut streams = Vec::new();
     for (i, buf) in bufs.iter_mut().enumerate() {
         let (fd, peer) = h.stream(&mut b);
@@ -371,15 +627,17 @@ pub(crate) fn completions_may_arrive_in_any_order<H: Harness>(h: &mut H) {
             "{i}: {buf:?}"
         );
     }
+    finish(b, &mut out);
 }
 
-/// `drain` cancels everything, returns 0 outstanding for a backend that
-/// can cancel synchronously, and nothing is written afterwards (contract
-/// 8).
+/// `drain` cancels everything and returns 0 outstanding for a backend that
+/// can cancel synchronously, and no operation writes driver memory
+/// afterwards (contract 8). After `drain` the test only writes from the
+/// peers, which touches no backend method, and drops the backend.
 pub(crate) fn drain_leaves_nothing_outstanding_or_touched<H: Harness>(h: &mut H) {
-    let mut b = h.setup();
-    let mut out = Vec::new();
     let mut bufs = [[0xAAu8; 16]; 2];
+    let mut out = Vec::new();
+    let mut b = h.setup();
     let (s0, mut p0) = h.stream(&mut b);
     let (s1, mut p1) = h.stream(&mut b);
     let (s2, _p2) = h.stream(&mut b);
@@ -408,14 +666,14 @@ pub(crate) fn drain_leaves_nothing_outstanding_or_touched<H: Harness>(h: &mut H)
     let outstanding = b.drain(&mut out, Instant::now() + PROMPT).unwrap();
     assert_eq!(outstanding, 0);
     for ud in 1..=3 {
-        find(&out, ud);
+        assert_eq!(find(&out, ud).1.result, -libc::ECANCELED, "{out:?}");
     }
+    assert_eq!(out.len(), 3, "{out:?}");
     h.peer_write(&mut b, &mut p0, b"late");
     h.peer_write(&mut b, &mut p1, b"late");
-    let mut after = Vec::new();
-    settle(&mut b, &mut after);
+    // Time for a kernel that did not cancel to land the bytes.
+    std::thread::sleep(QUIET);
     drop(b);
-    assert!(after.is_empty(), "completions after drain: {after:?}");
     assert!(
         bufs.iter().flatten().all(|&x| x == 0xAA),
         "written after drain: {bufs:?}"
@@ -424,11 +682,11 @@ pub(crate) fn drain_leaves_nothing_outstanding_or_touched<H: Harness>(h: &mut H)
 
 /// Within `limits`, `submit` succeeds every time (contract 1).
 pub(crate) fn submit_never_asks_for_retry_within_limits<H: Harness>(h: &mut H) {
-    let mut b = h.setup();
     let limits = h.limits();
     let n = limits.max_in_flight.min(limits.max_fds);
     let mut bufs = vec![[0u8; 8]; n];
     let mut out = Vec::new();
+    let mut b = h.setup();
     // A dropped peer would complete its receive, so the peers stay open.
     let mut peers = Vec::new();
     for (i, buf) in bufs.iter_mut().enumerate() {
@@ -448,20 +706,25 @@ pub(crate) fn submit_never_asks_for_retry_within_limits<H: Harness>(h: &mut H) {
     }
     b.poll(&mut out).unwrap();
     assert!(out.is_empty(), "{out:?}");
-    assert_eq!(b.drain(&mut out, Instant::now() + PROMPT).unwrap(), 0);
+    finish(b, &mut out);
     assert_eq!(out.len(), n);
 }
 
 /// A wake before `wait` ends that wait, and so does a wake from another
-/// thread during it.
+/// thread during it. A wake ends one wait: the waits after it block again.
 pub(crate) fn wake_ends_the_current_or_next_wait<H: Harness>(h: &mut H) {
-    let mut b = h.setup();
     let mut out = Vec::new();
+    let mut b = h.setup();
     let w = b.waker();
     w.wake();
     let t = Instant::now();
     b.wait(&mut out, Some(DEADLINE)).unwrap();
     assert!(t.elapsed() < PROMPT, "an earlier wake did not end the wait");
+    let calls = waits_during_quiet(&mut b, &mut out, DEADLINE, Some(w.clone()));
+    assert!(
+        calls <= 5,
+        "{calls} waits in {QUIET:?} after a consumed wake"
+    );
     let w2 = w.clone();
     let thread = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(50));
@@ -474,24 +737,32 @@ pub(crate) fn wake_ends_the_current_or_next_wait<H: Harness>(h: &mut H) {
         "a wake from another thread did not end the wait"
     );
     thread.join().unwrap();
+    let calls = waits_during_quiet(&mut b, &mut out, DEADLINE, Some(w.clone()));
+    assert!(
+        calls <= 5,
+        "{calls} waits in {QUIET:?} after a consumed wake"
+    );
     assert!(out.is_empty(), "{out:?}");
+    finish(b, &mut out);
 }
 
 /// A waker outlives its backend.
 pub(crate) fn wake_after_the_backend_is_dropped_is_harmless<H: Harness>(h: &mut H) {
+    let mut out = Vec::new();
     let b = h.setup();
     let w = b.waker();
-    drop(b);
+    finish(b, &mut out);
     w.wake();
     std::thread::spawn(move || w.wake()).join().unwrap();
 }
 
-/// With nothing ready, `wait` returns by its timeout with no completions.
+/// With nothing ready, `wait` returns by its timeout with no completions,
+/// and blocks for about that long.
 pub(crate) fn wait_returns_at_its_timeout<H: Harness>(h: &mut H) {
-    let mut b = h.setup();
-    let (fd, _peer) = h.stream(&mut b);
     let mut buf = [0u8; 8];
     let mut out = Vec::new();
+    let mut b = h.setup();
+    let (fd, _peer) = h.stream(&mut b);
     unsafe {
         b.submit(
             Op::Recv {
@@ -506,12 +777,19 @@ pub(crate) fn wait_returns_at_its_timeout<H: Harness>(h: &mut H) {
     let t = Instant::now();
     b.wait(&mut out, Some(Duration::from_millis(50))).unwrap();
     assert!(t.elapsed() < PROMPT);
+    // About 5 calls with a 10 ms timeout; thousands if the timeout is
+    // ignored and `wait` returns at once.
+    let calls = waits_during_quiet(&mut b, &mut out, Duration::from_millis(10), None);
+    assert!(calls <= 25, "{calls} waits of 10 ms in {QUIET:?}");
     assert!(out.is_empty(), "{out:?}");
+    finish(b, &mut out);
 }
 
 /// `F_MORE` and `F_EOF` appear only when `caps()` reports them, `F_NOTIF`
 /// never, and the end of stream is the `Recv` that returns 0 (contract 7).
 pub(crate) fn recv_hints_are_optional<H: Harness>(h: &mut H) {
+    let mut got = Vec::new();
+    let mut out = Vec::new();
     let mut b = h.setup();
     let (fd, mut peer) = h.stream(&mut b);
     let allowed = if b.caps().contains(Caps::RECV_HINTS) {
@@ -521,8 +799,6 @@ pub(crate) fn recv_hints_are_optional<H: Harness>(h: &mut H) {
     };
     h.peer_write(&mut b, &mut peer, b"abc");
     h.peer_close(&mut b, &mut peer);
-    let mut got = Vec::new();
-    let mut out = Vec::new();
     for ud in 0..16u64 {
         let mut buf = [0u8; 2];
         unsafe {
@@ -549,6 +825,7 @@ pub(crate) fn recv_hints_are_optional<H: Harness>(h: &mut H) {
         assert!(c.result >= 0, "{c:?}");
         if c.result == 0 {
             assert_eq!(got, b"abc");
+            finish(b, &mut out);
             return;
         }
         got.extend_from_slice(&buf[..c.result as usize]);
@@ -562,11 +839,11 @@ pub(crate) fn recv_hints_are_optional<H: Harness>(h: &mut H) {
 /// Relaxed when: a multishot datagram receive, with more than one
 /// datagram operation in flight on the socket.
 pub(crate) fn one_recv_from_at_a_time<H: Harness>(h: &mut H) {
+    let mut out = Vec::new();
     let mut b = h.setup();
     let (fd, mut peer, peer_addr) = h.datagram(&mut b);
     h.peer_send_datagram(&mut b, &mut peer, b"one");
     h.peer_send_datagram(&mut b, &mut peer, b"two");
-    let mut out = Vec::new();
     for (ud, want) in [(1u64, &b"one"[..]), (2, &b"two"[..])] {
         let mut buf = [0u8; 64];
         // SAFETY: sockaddr_storage is plain data.
@@ -595,6 +872,7 @@ pub(crate) fn one_recv_from_at_a_time<H: Harness>(h: &mut H) {
         assert!(Instant::now() < end, "the peer never received the datagram");
         b.wait(&mut out, Some(Duration::from_millis(10))).unwrap();
     }
+    finish(b, &mut out);
 }
 
 /// A descriptor for a backend that never uses it.
@@ -633,6 +911,18 @@ impl Harness for TestHarness {
         (fd, fd)
     }
 
+    fn unconnected(&mut self, b: &mut TestBackend) -> (TestFd, libc::sockaddr_storage, u32) {
+        let fd = b.register(any_fd(), FdKind::Stream).unwrap();
+        // SAFETY: sockaddr_storage is plain data.
+        let mut addr: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        addr.ss_family = libc::AF_INET as libc::sa_family_t;
+        (fd, addr, std::mem::size_of::<libc::sockaddr_in>() as u32)
+    }
+
+    fn accept(&mut self, _b: &mut TestBackend, fd: TestFd) -> TestFd {
+        fd
+    }
+
     fn datagram(&mut self, b: &mut TestBackend) -> (TestFd, TestFd, SocketAddr) {
         let fd: OwnedFd = UnixDatagram::pair().unwrap().0.into();
         let fd = b.register(fd, FdKind::Datagram).unwrap();
@@ -647,10 +937,13 @@ impl Harness for TestHarness {
         b.peer_close(*p);
     }
 
-    fn peer_read(&mut self, b: &mut TestBackend, p: &mut TestFd, out: &mut Vec<u8>) {
-        if b.is_open(*p) {
-            out.extend(b.take_sent(*p));
-        }
+    fn peer_reset(&mut self, b: &mut TestBackend, p: &mut TestFd) {
+        b.peer_reset(*p);
+    }
+
+    fn peer_read(&mut self, b: &mut TestBackend, p: &mut TestFd, out: &mut Vec<u8>) -> PeerState {
+        out.extend(b.take_sent(*p));
+        b.peer_state(*p)
     }
 
     fn peer_send_datagram(&mut self, b: &mut TestBackend, p: &mut TestFd, data: &[u8]) {
