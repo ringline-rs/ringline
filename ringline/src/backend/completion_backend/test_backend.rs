@@ -1,0 +1,621 @@
+//! A scripted backend that meets the contract, for the contract suite and
+//! for driver tests that need completions on demand.
+//!
+//! Nothing here touches the descriptors it is given: the peer end of each
+//! descriptor is simulated in memory and driven by the inherent methods
+//! (`peer_write`, `peer_close`, `take_sent`, `peer_send_datagram`,
+//! `fail_next`). Options reorder each batch of completions, hold `Close`
+//! completions back for some polls, set the receive hints, and split sends
+//! into chunks internally.
+
+use std::collections::VecDeque;
+use std::io;
+use std::net::SocketAddr;
+use std::os::fd::OwnedFd;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use super::{Backend, Caps, Completion, F_EOF, F_MORE, FdKind, Limits, Op, OpSide, Wake};
+use crate::RegionId;
+
+/// The order in which one batch of completions is returned.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Order {
+    /// The order the operations were submitted.
+    Fifo,
+    /// The reverse of that.
+    Reverse,
+    /// A pseudo-random permutation from this seed.
+    Shuffle(u64),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TestOptions {
+    pub order: Order,
+    /// Polls (including waits) a `Close` stays pending after cancelling the
+    /// descriptor's other operations.
+    pub close_delay: u32,
+    /// Set `F_MORE` and `F_EOF`, and report `Caps::RECV_HINTS`.
+    pub hints: bool,
+    /// Accept at most this many bytes of a send per poll.
+    pub send_chunk: Option<usize>,
+}
+
+impl Default for TestOptions {
+    fn default() -> Self {
+        TestOptions {
+            order: Order::Fifo,
+            close_delay: 0,
+            hints: false,
+            send_chunk: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TestFd(usize);
+
+struct FdState {
+    _fd: OwnedFd,
+    kind: FdKind,
+    /// Stream bytes or file contents waiting to be read.
+    inbound: VecDeque<u8>,
+    datagrams: VecDeque<Vec<u8>>,
+    /// The peer has sent its FIN.
+    eof: bool,
+    /// Bytes the backend accepted from sends, or written to the file.
+    sent: Vec<u8>,
+    /// Datagrams sent with `try_send_to`.
+    sent_datagrams: Vec<Vec<u8>>,
+    shut_write: bool,
+    /// The next operation on this descriptor fails with this negated errno.
+    fail_next: Option<i32>,
+    /// The region named by the last file operation.
+    last_region: Option<RegionId>,
+}
+
+struct Pending {
+    user_data: u64,
+    op: Op<TestFd>,
+    /// Bytes of a send accepted so far.
+    progress: usize,
+    /// Polls left before a `Close` that has cancelled its peers completes.
+    close_wait: Option<u32>,
+}
+
+#[derive(Default)]
+struct WakeState {
+    woken: Mutex<bool>,
+    cond: Condvar,
+}
+
+#[derive(Clone)]
+pub(crate) struct TestWaker(Arc<WakeState>);
+
+impl Wake for TestWaker {
+    fn wake(&self) {
+        *self.0.woken.lock().unwrap() = true;
+        self.0.cond.notify_all();
+    }
+}
+
+pub(crate) struct TestBackend {
+    limits: Limits,
+    opts: TestOptions,
+    fds: Vec<Option<FdState>>,
+    pending: Vec<Pending>,
+    ready: Vec<Completion>,
+    wake: Arc<WakeState>,
+    rng: u64,
+    /// The descriptor and `reset` of the last `Close` to complete.
+    last_close: Option<(TestFd, bool)>,
+}
+
+impl TestBackend {
+    pub(crate) fn new(limits: Limits, opts: TestOptions) -> TestBackend {
+        let rng = match opts.order {
+            Order::Shuffle(seed) => seed | 1,
+            _ => 1,
+        };
+        TestBackend {
+            limits,
+            opts,
+            fds: Vec::new(),
+            pending: Vec::new(),
+            ready: Vec::new(),
+            wake: Arc::default(),
+            rng,
+            last_close: None,
+        }
+    }
+
+    fn state(&mut self, fd: TestFd) -> &mut FdState {
+        self.fds[fd.0].as_mut().expect("descriptor is registered")
+    }
+
+    /// The peer sends `data` (on a file: appends to its contents).
+    pub(crate) fn peer_write(&mut self, fd: TestFd, data: &[u8]) {
+        self.state(fd).inbound.extend(data);
+    }
+
+    /// The peer sends its FIN.
+    pub(crate) fn peer_close(&mut self, fd: TestFd) {
+        self.state(fd).eof = true;
+    }
+
+    pub(crate) fn peer_send_datagram(&mut self, fd: TestFd, data: &[u8]) {
+        self.state(fd).datagrams.push_back(data.to_vec());
+    }
+
+    /// Bytes accepted from sends since the last call.
+    pub(crate) fn take_sent(&mut self, fd: TestFd) -> Vec<u8> {
+        std::mem::take(&mut self.state(fd).sent)
+    }
+
+    pub(crate) fn take_sent_datagram(&mut self, fd: TestFd) -> Option<Vec<u8>> {
+        let s = self.state(fd);
+        (!s.sent_datagrams.is_empty()).then(|| s.sent_datagrams.remove(0))
+    }
+
+    /// The next operation on `fd` fails with `-errno`.
+    pub(crate) fn fail_next(&mut self, fd: TestFd, errno: i32) {
+        self.state(fd).fail_next = Some(-errno);
+    }
+
+    pub(crate) fn is_open(&self, fd: TestFd) -> bool {
+        self.fds[fd.0].is_some()
+    }
+
+    pub(crate) fn last_close(&self) -> Option<(TestFd, bool)> {
+        self.last_close
+    }
+
+    pub(crate) fn last_region(&mut self, fd: TestFd) -> Option<RegionId> {
+        self.state(fd).last_region
+    }
+
+    fn next_random(&mut self) -> u64 {
+        // xorshift64
+        self.rng ^= self.rng << 13;
+        self.rng ^= self.rng >> 7;
+        self.rng ^= self.rng << 17;
+        self.rng
+    }
+
+    /// Try to complete one pending operation. `Some((result, flags))` when
+    /// it completes now.
+    fn step(&mut self, p: &mut Pending) -> Option<(i32, u32)> {
+        let hints = self.opts.hints;
+        let chunk = self.opts.send_chunk.unwrap_or(usize::MAX);
+        let fd = p.op.fd();
+        let Some(s) = self.fds[fd.0].as_mut() else {
+            return Some((-libc::EBADF, 0));
+        };
+        if !matches!(p.op, Op::Close { .. })
+            && let Some(err) = s.fail_next.take()
+        {
+            return Some((err, 0));
+        }
+        match p.op {
+            Op::Recv { buf, len, .. } => {
+                if s.inbound.is_empty() {
+                    return s.eof.then_some((0, 0));
+                }
+                let n = s.inbound.len().min(len as usize);
+                for (i, b) in s.inbound.drain(..n).enumerate() {
+                    // SAFETY: `submit`'s caller keeps `buf..buf+len` valid
+                    // and unaliased until this completion is returned.
+                    unsafe { *buf.add(i) = b };
+                }
+                let mut flags = 0;
+                if hints && !s.inbound.is_empty() {
+                    flags |= F_MORE;
+                }
+                if hints && s.eof {
+                    flags |= F_EOF;
+                }
+                Some((n as i32, flags))
+            }
+            Op::Send { buf, len, .. } => {
+                if s.shut_write {
+                    return Some((-libc::EPIPE, 0));
+                }
+                let n = (len as usize - p.progress).min(chunk);
+                // SAFETY: as for `Recv`; the send only reads.
+                let src = unsafe { std::slice::from_raw_parts(buf.add(p.progress), n) };
+                s.sent.extend_from_slice(src);
+                p.progress += n;
+                (p.progress == len as usize).then_some((len as i32, 0))
+            }
+            Op::SendV { iov, iovcnt, .. } => {
+                if s.shut_write {
+                    return Some((-libc::EPIPE, 0));
+                }
+                // SAFETY: as for `Send`, for the iovec array and each slice.
+                let iovs = unsafe { std::slice::from_raw_parts(iov, iovcnt as usize) };
+                let mut total = 0;
+                for v in iovs {
+                    let part =
+                        unsafe { std::slice::from_raw_parts(v.iov_base as *const u8, v.iov_len) };
+                    s.sent.extend_from_slice(part);
+                    total += v.iov_len;
+                }
+                Some((total as i32, 0))
+            }
+            Op::Writable { .. } => Some((0, 0)),
+            Op::Connect { addr, addr_len, .. } => {
+                let max = std::mem::size_of::<libc::sockaddr_storage>();
+                if addr.is_null() || addr_len as usize > max {
+                    Some((-libc::EINVAL, 0))
+                } else {
+                    Some((0, 0))
+                }
+            }
+            Op::Hangup { .. } => {
+                if !s.inbound.is_empty() {
+                    Some((0, if hints { F_MORE } else { 0 }))
+                } else {
+                    s.eof.then_some((0, 0))
+                }
+            }
+            Op::ShutdownWrite { .. } => {
+                s.shut_write = true;
+                Some((0, 0))
+            }
+            Op::RecvFrom { buf, len, addr, .. } => {
+                let d = s.datagrams.pop_front()?;
+                let n = d.len().min(len as usize);
+                // SAFETY: as for `Recv`, for `buf` and `addr`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(d.as_ptr(), buf, n);
+                    let sin = addr as *mut libc::sockaddr_in;
+                    std::ptr::write_bytes(addr, 0, 1);
+                    (*sin).sin_family = libc::AF_INET as libc::sa_family_t;
+                    (*sin).sin_port = 9u16.to_be();
+                    (*sin).sin_addr.s_addr = u32::from_be_bytes([127, 0, 0, 1]).to_be();
+                }
+                Some((n as i32, 0))
+            }
+            Op::Read {
+                offset,
+                buf,
+                len,
+                region,
+                ..
+            } => {
+                s.last_region = Some(region);
+                let start = (offset as usize).min(s.inbound.len());
+                let n = (s.inbound.len() - start).min(len as usize);
+                for i in 0..n {
+                    // SAFETY: as for `Recv`.
+                    unsafe { *buf.add(i) = s.inbound[start + i] };
+                }
+                Some((n as i32, 0))
+            }
+            Op::Write {
+                offset,
+                buf,
+                len,
+                region,
+                ..
+            } => {
+                s.last_region = Some(region);
+                // SAFETY: as for `Send`.
+                let src = unsafe { std::slice::from_raw_parts(buf, len as usize) };
+                let end = offset as usize + src.len();
+                if s.inbound.len() < end {
+                    s.inbound.resize(end, 0);
+                }
+                for (i, b) in src.iter().enumerate() {
+                    s.inbound[offset as usize + i] = *b;
+                }
+                Some((len as i32, 0))
+            }
+            Op::Fsync { .. } => Some((0, 0)),
+            Op::Close { .. } => unreachable!("Close is handled in advance"),
+        }
+    }
+
+    /// Move every operation that can complete now to `ready`.
+    fn advance(&mut self) {
+        let mut batch = Vec::new();
+        let mut closes = Vec::new();
+        let mut pending = std::mem::take(&mut self.pending);
+        let mut i = 0;
+        while i < pending.len() {
+            if let Op::Close { fd, reset } = pending[i].op {
+                if pending[i].close_wait.is_none() {
+                    // Cancel the descriptor's other operations first.
+                    let mut j = 0;
+                    while j < pending.len() {
+                        if j != i && pending[j].op.fd() == fd {
+                            let p = pending.remove(j);
+                            batch.push(Completion {
+                                user_data: p.user_data,
+                                result: -libc::ECANCELED,
+                                flags: 0,
+                            });
+                            if j < i {
+                                i -= 1;
+                            }
+                        } else {
+                            j += 1;
+                        }
+                    }
+                    pending[i].close_wait = Some(self.opts.close_delay);
+                }
+                let wait = pending[i].close_wait.as_mut().unwrap();
+                if *wait == 0 {
+                    let p = pending.remove(i);
+                    self.fds[fd.0] = None;
+                    self.last_close = Some((fd, reset));
+                    closes.push(Completion {
+                        user_data: p.user_data,
+                        result: 0,
+                        flags: 0,
+                    });
+                } else {
+                    *wait -= 1;
+                    i += 1;
+                }
+                continue;
+            }
+            match self.step(&mut pending[i]) {
+                Some((result, flags)) => {
+                    let p = pending.remove(i);
+                    batch.push(Completion {
+                        user_data: p.user_data,
+                        result,
+                        flags,
+                    });
+                }
+                None => i += 1,
+            }
+        }
+        self.pending = pending;
+        match self.opts.order {
+            Order::Fifo => {}
+            Order::Reverse => batch.reverse(),
+            Order::Shuffle(_) => {
+                for k in (1..batch.len()).rev() {
+                    let r = (self.next_random() % (k as u64 + 1)) as usize;
+                    batch.swap(k, r);
+                }
+            }
+        }
+        // A Close completes after the cancellations of its descriptor's
+        // operations, which may be in this batch (contract 2).
+        self.ready.extend(batch);
+        self.ready.extend(closes);
+    }
+}
+
+impl Backend for TestBackend {
+    type Fd = TestFd;
+    type Waker = TestWaker;
+
+    fn setup(limits: &Limits) -> io::Result<Self> {
+        Ok(TestBackend::new(*limits, TestOptions::default()))
+    }
+
+    fn register(&mut self, fd: OwnedFd, kind: FdKind) -> io::Result<TestFd> {
+        let open = self.fds.iter().filter(|s| s.is_some()).count();
+        if open >= self.limits.max_fds {
+            return Err(io::Error::from_raw_os_error(libc::EMFILE));
+        }
+        self.fds.push(Some(FdState {
+            _fd: fd,
+            kind,
+            inbound: VecDeque::new(),
+            datagrams: VecDeque::new(),
+            eof: false,
+            sent: Vec::new(),
+            sent_datagrams: Vec::new(),
+            shut_write: false,
+            fail_next: None,
+            last_region: None,
+        }));
+        Ok(TestFd(self.fds.len() - 1))
+    }
+
+    fn file_ops(&mut self, fd: TestFd) -> bool {
+        self.state(fd).kind == FdKind::File
+    }
+
+    fn caps(&self) -> Caps {
+        if self.opts.hints {
+            Caps::NONE.union(Caps::RECV_HINTS)
+        } else {
+            Caps::NONE
+        }
+    }
+
+    unsafe fn submit(&mut self, op: Op<TestFd>, user_data: u64) -> io::Result<()> {
+        if self.pending.len() >= self.limits.max_in_flight {
+            return Err(io::Error::other("in-flight operation limit exceeded"));
+        }
+        let kind = self.fds[op.fd().0].as_ref().map(|s| s.kind);
+        let fits = match (op.side(), kind) {
+            (_, None) | (OpSide::Close, _) => true,
+            (OpSide::Receive | OpSide::Send, Some(k)) => k == FdKind::Stream,
+            (OpSide::Datagram, Some(k)) => k == FdKind::Datagram,
+            (OpSide::File, Some(k)) => k == FdKind::File,
+        };
+        assert!(fits, "{op:?} submitted on a {kind:?} descriptor");
+        self.pending.push(Pending {
+            user_data,
+            op,
+            progress: 0,
+            close_wait: None,
+        });
+        Ok(())
+    }
+
+    fn try_send_to(&mut self, fd: TestFd, data: &[u8], _peer: &SocketAddr) -> io::Result<usize> {
+        self.state(fd).sent_datagrams.push(data.to_vec());
+        Ok(data.len())
+    }
+
+    fn wait(&mut self, out: &mut Vec<Completion>, timeout: Option<Duration>) -> io::Result<()> {
+        self.advance();
+        if self.ready.is_empty() {
+            let deadline = timeout.map(|t| Instant::now() + t);
+            let mut woken = self.wake.woken.lock().unwrap();
+            while !*woken {
+                match deadline {
+                    None => woken = self.wake.cond.wait(woken).unwrap(),
+                    Some(d) => {
+                        let now = Instant::now();
+                        if now >= d {
+                            break;
+                        }
+                        woken = self.wake.cond.wait_timeout(woken, d - now).unwrap().0;
+                    }
+                }
+            }
+            *woken = false;
+            drop(woken);
+            self.advance();
+        } else {
+            *self.wake.woken.lock().unwrap() = false;
+        }
+        out.append(&mut self.ready);
+        Ok(())
+    }
+
+    fn poll(&mut self, out: &mut Vec<Completion>) -> io::Result<()> {
+        self.advance();
+        out.append(&mut self.ready);
+        Ok(())
+    }
+
+    fn waker(&self) -> TestWaker {
+        TestWaker(self.wake.clone())
+    }
+
+    fn drain(&mut self, out: &mut Vec<Completion>, _deadline: Instant) -> io::Result<usize> {
+        out.append(&mut self.ready);
+        let (closes, others): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending)
+            .into_iter()
+            .partition(|p| matches!(p.op, Op::Close { .. }));
+        for p in others.into_iter().chain(closes) {
+            out.push(Completion {
+                user_data: p.user_data,
+                result: -libc::ECANCELED,
+                flags: 0,
+            });
+        }
+        Ok(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::completion_backend::contract::{TestHarness, any_fd};
+
+    contract_tests!(fifo, TestHarness::new(TestOptions::default()));
+    contract_tests!(
+        reversed_with_hints,
+        TestHarness::new(TestOptions {
+            order: Order::Reverse,
+            hints: true,
+            ..TestOptions::default()
+        })
+    );
+    contract_tests!(
+        shuffled_with_delayed_close_and_chunked_sends,
+        TestHarness::new(TestOptions {
+            order: Order::Shuffle(0x5eed),
+            close_delay: 3,
+            send_chunk: Some(4096),
+            hints: false,
+        })
+    );
+
+    fn limits() -> Limits {
+        Limits {
+            max_fds: 4,
+            max_in_flight: 4,
+        }
+    }
+
+    #[test]
+    fn file_operations_record_their_region_and_round_trip() {
+        let mut b = TestBackend::setup(&limits()).unwrap();
+        let fd = b.register(any_fd(), FdKind::File).unwrap();
+        assert!(b.file_ops(fd));
+        let data = *b"0123456789";
+        let mut back = [0u8; 4];
+        let mut out = Vec::new();
+        // SAFETY: `data` and `back` outlive the completions collected below.
+        unsafe {
+            b.submit(
+                Op::Write {
+                    fd,
+                    offset: 2,
+                    buf: data.as_ptr(),
+                    len: data.len() as u32,
+                    region: RegionId(3),
+                },
+                1,
+            )
+            .unwrap();
+            b.submit(Op::Fsync { fd }, 2).unwrap();
+            b.poll(&mut out).unwrap();
+            b.submit(
+                Op::Read {
+                    fd,
+                    offset: 4,
+                    buf: back.as_mut_ptr(),
+                    len: back.len() as u32,
+                    region: RegionId::UNREGISTERED,
+                },
+                3,
+            )
+            .unwrap();
+        }
+        b.poll(&mut out).unwrap();
+        let results: Vec<_> = out.iter().map(|c| (c.user_data, c.result)).collect();
+        assert_eq!(results, [(1, 10), (2, 0), (3, 4)]);
+        assert_eq!(&back, b"2345");
+        assert_eq!(b.last_region(fd), Some(RegionId::UNREGISTERED));
+    }
+
+    #[test]
+    fn scripted_failure_completes_the_next_operation_with_it() {
+        let mut b = TestBackend::setup(&limits()).unwrap();
+        let fd = b.register(any_fd(), FdKind::Stream).unwrap();
+        assert!(!b.file_ops(fd));
+        let addr: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        b.fail_next(fd, libc::ECONNREFUSED);
+        let mut out = Vec::new();
+        // SAFETY: `addr` outlives the completion.
+        unsafe {
+            b.submit(
+                Op::Connect {
+                    fd,
+                    addr: &addr,
+                    addr_len: std::mem::size_of::<libc::sockaddr_in>() as u32,
+                },
+                7,
+            )
+            .unwrap();
+        }
+        b.poll(&mut out).unwrap();
+        assert_eq!(out[0].result, -libc::ECONNREFUSED);
+        // SAFETY: as above.
+        unsafe { b.submit(Op::Close { fd, reset: true }, 8).unwrap() };
+        b.poll(&mut out).unwrap();
+        assert_eq!(
+            out[1],
+            Completion {
+                user_data: 8,
+                result: 0,
+                flags: 0
+            }
+        );
+        assert!(!b.is_open(fd));
+        assert_eq!(b.last_close(), Some((fd, true)));
+    }
+}

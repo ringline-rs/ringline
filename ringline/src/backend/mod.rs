@@ -1,6 +1,10 @@
 // Shared sockaddr helpers used by both backends.
 pub(crate) mod sockaddr;
 
+// The per-operation backend trait. No driver uses it yet; it compiles in
+// every build so that both backends' CI jobs check it.
+pub(crate) mod completion_backend;
+
 // Shared UDP GRO helpers (cmsg parsing + constants) used by both backends.
 // GRO is a Linux UDP feature (`UDP_GRO`); the module is Linux-only.
 #[cfg(target_os = "linux")]
