@@ -58,7 +58,7 @@ for ((r = 0; r < RUNS; r++)); do
     sleep "$DURATION"; c1=$(ctl cpu)
     rc=0
     for pid in "${pids[@]}"; do wait "$pid" || rc=$?; done
-    python3 - "$dir" "$r" "$workers" "$size" "$i0" "$i1" "$c0" "$c1" "$rc" "$start" <<'EOF' >> results.jsonl
+    python3 - "$dir" "$r" "$workers" "$size" "$i0" "$i1" "$c0" "$c1" "$rc" "$start" "$PROCS" <<'EOF' >> results.jsonl
 import glob, json, sys
 d, r, w, s = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])
 i0, i1, c0, c1 = (list(map(float, a.split())) for a in sys.argv[5:9])
@@ -69,7 +69,8 @@ for f in sorted(glob.glob(f"{d}/client-*.json")):
     except ValueError:
         pass
 print(json.dumps({
-    "run": r, "workers": w, "size": s, "client_rc": int(sys.argv[9]),
+    "run": r, "workers": w, "size": s, "procs": int(sys.argv[11]),
+    "client_rc": int(sys.argv[9]),
     "start_reply": sys.argv[10],
     "idle_cpu_s": i1[0] - i0[0], "idle_wall_s": i1[1] - i0[1],
     "cpu_s": c1[0] - c0[0], "wall_s": c1[1] - c0[1],

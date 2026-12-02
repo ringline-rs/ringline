@@ -7,7 +7,7 @@ server workers; 256 B, 1 KiB and 4 KiB values; 128 connections) on a
 cell and metric; it exits nonzero unless every cell has at least two valid runs
 and every h is under 2.5%.
 
-## Pilot of 2026-12-02 (SystemsLab experiment `01a237d5`, commit `a477ddac`)
+## Pilot of 2026-12-02 (commit `a477ddac`)
 
 All 72 runs were valid. The largest h was 1.09% (p99 at 4 workers, 256 B); every
 other cell and metric was at or under 0.96%.
@@ -24,17 +24,17 @@ other cell and metric was at or under 0.96%.
 | 16 | 1024 | 303,632 | 9.32 | 415.7 | 542.3 |
 | 16 | 4096 | 296,563 | 10.53 | 418.8 | 547.3 |
 
-Medians of 8 runs. Throughput and p50 are flat across worker counts and value
-sizes, so the server did not set them. Neither host was CPU-bound: rezolus
-recorded about 3.2 busy cores of 32 on the client and 2.8 of 16 on the server,
-averaged over the experiment. The client sent and received about 260,000
-packets per second. Both instances were in one /20 subnet, so the pair was in
-one availability zone, with no placement group. The cause of the ~416 µs round
-trip is not identified; an EC2 packet-rate allowance would produce this shape,
-and the ENA `pps_allowance_exceeded` counter (`ethtool -S`) would show it, but
-the pilot did not record it.
+Medians of 8 runs. Throughput varied by 3.3% and p50 by 1.3% across the nine
+cells, while server CPU per operation varied by 55% (6.81 to 10.53 µs). In
+rezolus's 60 s samples over the runs, the server had 2.0 to 3.4 of its 16
+vCPUs busy and the client 2.7 to 3.5 of its 32. Both instances were in one /20
+subnet (172.31.0.0/20), so in one availability zone, with no placement
+group. What sets the ~416 µs round trip is not identified. An EC2 packet-rate
+allowance would give this shape; the ENA `pps_allowance_exceeded` counter
+(`ethtool -S`) would show it, and the pilot did not record it.
 
-On this rig throughput and latency do not separate server builds; server CPU
-per operation does, since it moves with worker count and value size. The June
-2026 0.1.3 run in `BENCHMARKS.md` (with a cluster placement group) reached
-804k ops/s at 149 µs p50 on the 4-worker, 256 B cell.
+On this pair, a change to the server is unlikely to move throughput or p50
+unless it changes what bounds them; server CPU per operation moves with worker
+count and value size. The June 2026 0.1.3 run in `BENCHMARKS.md`, with a
+cluster placement group, reached 803,916 ops/s at 149 µs p50 on the 4-worker,
+256 B cell.

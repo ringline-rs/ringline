@@ -8,13 +8,14 @@ per connection; the reply is one line.
 
   start <workers> <msg_size> [extra bench-server args...]
       Stop the running server (SIGINT, then SIGKILL after 15 s), start a new
-      one, and reply `ok <pid> <prev_misses> <prev_send_failed>` once it prints
-      its ready line and accepts a connection. The counts are the stopped
-      server's shutdown summary (-1 when there was none).
+      one, and reply `ok <pid> <stopped_pid> <misses> <send_failed>` once it
+      prints its ready line and accepts a connection. The counts are the
+      stopped server's shutdown summary, and the stopped pid and counts are -1
+      when there was no server or no summary.
   cpu
       Reply `<utime+stime seconds> <monotonic seconds>` for the running server.
   stop
-      Stop the running server; reply as `start` does, without a pid.
+      Stop the running server; reply `ok <stopped_pid> <misses> <send_failed>`.
   addr
       Reply the instance's VPC private IPv4 address from EC2 instance metadata.
       The address SystemsLab gives the client job can be the tailnet one, and
@@ -69,6 +70,7 @@ def summary(log):
 
 def stop_server():
     proc, log = STATE["proc"], STATE["log"]
+    pid = proc.pid if proc is not None else -1
     if proc is not None:
         proc.send_signal(signal.SIGINT)
         try:
@@ -76,12 +78,12 @@ def stop_server():
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait()
-    STATE["proc"] = None
-    return summary(log)
+    STATE["proc"], STATE["log"] = None, None
+    return (pid, *summary(log))
 
 
 def start_server(args):
-    misses, failed = stop_server()
+    stopped, misses, failed = stop_server()
     STATE["n"] += 1
     log = os.path.join(LOG_DIR, f"server-{STATE['n']:03d}.log")
     workers, msg_size, extra = args[0], args[1], args[2:]
@@ -104,7 +106,7 @@ def start_server(args):
         if ready:
             try:
                 socket.create_connection(("127.0.0.1", BENCH_PORT), timeout=1).close()
-                return f"ok {proc.pid} {misses} {failed}"
+                return f"ok {proc.pid} {stopped} {misses} {failed}"
             except OSError:
                 pass
         time.sleep(0.2)
@@ -123,7 +125,7 @@ class Handler(socketserver.StreamRequestHandler):
                 elif words == ["addr"]:
                     reply = private_ipv4()
                 elif words == ["stop"]:
-                    reply = "ok %d %d" % stop_server()
+                    reply = "ok %d %d %d" % stop_server()
                 else:
                     reply = f"err bad command {words!r}"
             except Exception as e:  # reply with the error rather than drop it

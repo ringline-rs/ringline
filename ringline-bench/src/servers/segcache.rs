@@ -13,10 +13,6 @@
 //! memory through a [`SendGuard`](ringline::SendGuard), one send per request,
 //! and gathers smaller values into one copy send per batch of requests. The
 //! tokio connection loop copies every value into its write buffer.
-//!
-//! Ported from the June 2026 benchmark branch that produced the segcache
-//! figures in `BENCHMARKS.md`, without that branch's `--direct-respond` path,
-//! which needed a runtime change.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -41,8 +37,9 @@ static STORE: OnceLock<Store> = OnceLock::new();
 /// nonzero count means the response stream fell short of what the client
 /// waits for and the run is invalid.
 static MISSES: AtomicU64 = AtomicU64::new(0);
-/// Responses the ringline handler could not submit. Each one closes its
-/// connection, which the client reports as an error.
+/// Ringline connections closed because a response send was refused. The
+/// handler counts one per refused send and closes the connection, so the
+/// requests behind it in the batch are neither answered nor counted.
 static SEND_FAILED: AtomicU64 = AtomicU64::new(0);
 
 /// Build and fill the cache. Call once, before launching either runtime.

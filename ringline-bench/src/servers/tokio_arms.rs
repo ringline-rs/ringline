@@ -47,7 +47,9 @@ pub enum TokioEcho {
 
 /// Run the tokio server until the process is signalled. With `segcache` set,
 /// every connection runs [`super::segcache::serve_tokio`] instead of the echo
-/// loop `echo` selects; `segcache::install` must have run first.
+/// loop `echo` selects, `segcache::install` must have run first, and on
+/// `SIGINT` or `SIGTERM` the process prints
+/// [`super::segcache::print_summary`] and exits 0.
 pub fn run(
     addr: SocketAddr,
     workers: usize,
@@ -61,12 +63,23 @@ pub fn run(
         eprintln!("bench-server: --tokio-echo splice requires Linux");
         std::process::exit(2);
     }
-    match scheduler {
+    let serve = move || match scheduler {
         TokioScheduler::MultiThread => run_multi_thread(addr, workers, msg_size, echo, segcache),
         TokioScheduler::PerCore => {
             run_per_core(addr, workers, msg_size, echo, pin_to_core, segcache)
         }
+    };
+    if !segcache {
+        serve();
+        return;
     }
+    // Install the handlers before the server starts, so a signal that arrives
+    // early is kept for the wait below instead of ending the process.
+    ringline::signal::install();
+    std::thread::spawn(serve);
+    ringline::signal::wait();
+    super::segcache::print_summary();
+    std::process::exit(0);
 }
 
 fn run_multi_thread(

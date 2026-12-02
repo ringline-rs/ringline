@@ -130,11 +130,17 @@ label = "run the pilot"
 command = '''
 sudo prlimit --pid $$ --memlock=unlimited:unlimited --nofile=1048576:1048576
 lscpu | head -5; ip -br addr; echo "SERVER_ADDR=$SERVER_ADDR"
-RUNS={runs} bash src/experiments/segcache-ec2/pilot.sh "$SERVER_ADDR" {control_port} {bench_port}
-rc=$?
-python3 src/experiments/segcache-ec2/analyze.py results.jsonl || true
+# The step shell may run under `set -e`, so failures are caught with `||` and
+# the exit status is checked in the last step, after the uploads and the
+# barrier the server waits on.
+rc=0
+RUNS={runs} bash src/experiments/segcache-ec2/pilot.sh "$SERVER_ADDR" {control_port} {bench_port} || rc=$?
+touch results.jsonl
+mkdir -p out
+if ! python3 src/experiments/segcache-ec2/analyze.py results.jsonl && [ "$rc" = 0 ]; then rc=2; fi
 tar czf client-out.tgz out results.jsonl
-echo "pilot_rc=$rc"
+echo "$rc" > pilot_rc
+echo "pilot_rc=$rc (2: the pilot ran and analyze.py rejected the result)"
 '''
 
 [[jobs.steps]]
@@ -148,3 +154,10 @@ path = "client-out.tgz"
 [[jobs.steps]]
 type = "barrier"
 name = "pilot-done"
+
+[[jobs.steps]]
+type = "shell"
+label = "fail the job if the pilot or analyze.py failed"
+command = '''
+exit "$(cat pilot_rc)"
+'''

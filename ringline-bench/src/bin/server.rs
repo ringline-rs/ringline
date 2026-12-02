@@ -732,8 +732,10 @@ struct SegcacheCfg {
     tick_timeout_us: u64,
 }
 
-/// `--protocol segcache` on ringline. The config matches the plaintext echo
-/// arm's, so the two workloads differ only in the handler.
+/// `--protocol segcache` on ringline. The config sets the same send pool,
+/// `sq_entries`, pinning, prefault, `defer_recv_arm`, chunk size and tick as
+/// the plaintext echo arm. `--accept-mode`, `--iowq-max-workers`, `--park` and
+/// `--service-time-us` are not applied.
 fn run_ringline_segcache(cfg: SegcacheCfg) {
     use ringline::RinglineBuilder;
     use ringline_bench::servers::segcache;
