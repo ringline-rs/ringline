@@ -1713,6 +1713,17 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 && !deadline_passed
                 && self.driver.queue_close_notify(conn_index)
             {
+                // A bounded send that began waiting for send-pool capacity
+                // after `close()` would be refused behind the alert: fail
+                // it now, so it does not hold the head of the worker's
+                // capacity queue until teardown.
+                let generation = self.driver.connections.generation(conn_index);
+                self.executor.fail_waiting_bounded_sends(
+                    conn_index,
+                    generation,
+                    io::ErrorKind::NotConnected,
+                    "connection is closing",
+                );
                 i += 1;
                 continue;
             }
@@ -4715,25 +4726,47 @@ mod tests {
             .expect("the client reads the byte");
     }
 
-    /// A bounded TLS send made after the close_notify is queued is refused
-    /// at once, before it waits for send-pool capacity: with the pool full
-    /// it would otherwise wait at the head of the shared queue only to be
-    /// refused once it won capacity.
-    #[test]
-    fn a_bounded_tls_send_after_the_close_notify_is_refused_before_it_waits() {
-        let config = test_config();
+    /// An event loop with one handshaked TLS connection whose send pool, of
+    /// slots that hold a whole TLS record, is fully reserved, so a bounded
+    /// send on it waits for capacity. Returns the loop, the connection, its
+    /// TCP and TLS client ends, and the reservation, which the caller
+    /// releases.
+    fn tls_conn_with_a_full_pool() -> (
+        AsyncEventLoop<NoopHandler>,
+        ConnCtx,
+        (std::net::TcpStream, TlsPeer),
+        crate::buffer::send_copy::SlotReservation,
+    ) {
+        let config = ConfigBuilder::new()
+            .workers(1)
+            .pin_to_core(false)
+            .max_connections(16)
+            .send_pool(4, 16448)
+            .no_fs()
+            .build()
+            .expect("valid test config");
         let (mut el, _wake) = test_loop(&config);
-        let (conn_index, _client) = attach_conn(&mut el.driver);
-        let _peer = install_handshaked_tls(&mut el, conn_index);
+        let (conn_index, client) = attach_conn(&mut el.driver);
+        let peer = install_handshaked_tls(&mut el, conn_index);
         let ctx = ConnCtx::new(conn_index, el.driver.connections.generation(conn_index));
-        el.driver.close_connection(conn_index);
-        assert!(el.driver.queue_close_notify(conn_index));
         let free = el.driver.send_copy_pool.free_count();
         let held = el
             .driver
             .send_copy_pool
             .reserve_slots(crate::buffer::send_copy::SlotOwner::NONE, free)
             .expect("the free slots");
+        (el, ctx, (client, peer), held)
+    }
+
+    /// A bounded TLS send made after the close_notify is queued is refused
+    /// at once, before it waits for send-pool capacity: with the pool full
+    /// it would otherwise wait at the head of the shared queue only to be
+    /// refused once it won capacity.
+    #[test]
+    fn a_bounded_tls_send_after_the_close_notify_is_refused_before_it_waits() {
+        let (mut el, ctx, _peer, held) = tls_conn_with_a_full_pool();
+        el.driver.close_connection(ctx.conn_index);
+        assert!(el.driver.queue_close_notify(ctx.conn_index));
         let polled = in_poll(&mut el, || {
             let mut send = std::pin::pin!(ctx.send_backpressured(b"after the alert"));
             let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
@@ -4746,6 +4779,61 @@ mod tests {
             std::task::Poll::Ready(Ok(_)) => panic!("accepted after the alert"),
             std::task::Poll::Pending => panic!("waited for capacity"),
         }
+        el.driver.send_copy_pool.release_reservation(held);
+    }
+
+    /// The same for a batch (`submit_batch_admitted`), whose refusal returns
+    /// its parts.
+    #[test]
+    fn a_tls_batch_after_the_close_notify_is_refused_before_it_waits() {
+        let (mut el, ctx, _peer, held) = tls_conn_with_a_full_pool();
+        el.driver.close_connection(ctx.conn_index);
+        assert!(el.driver.queue_close_notify(ctx.conn_index));
+        let polled = in_poll(&mut el, || {
+            let parts = vec![crate::handler::SendPart::Copy(b"after the alert")];
+            let mut send = std::pin::pin!(ctx.send_parts().submit_batch_admitted(parts));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            send.as_mut().poll(&mut cx)
+        });
+        match polled {
+            std::task::Poll::Ready(Err(refused)) => {
+                assert_eq!(refused.error.kind(), io::ErrorKind::NotConnected);
+                assert_eq!(refused.parts.len(), 1, "the part comes back");
+            }
+            std::task::Poll::Ready(Ok(_)) => panic!("accepted after the alert"),
+            std::task::Poll::Pending => panic!("waited for capacity"),
+        }
+        el.driver.send_copy_pool.release_reservation(held);
+    }
+
+    /// A bounded TLS send that began waiting for capacity after `close()`,
+    /// before the close_notify was queued, fails when `drain_pending_closes`
+    /// queues the alert, instead of holding the head of the capacity queue
+    /// until teardown.
+    #[test]
+    fn a_bounded_tls_send_waiting_when_the_close_notify_is_queued_fails() {
+        let (mut el, ctx, _peer, held) = tls_conn_with_a_full_pool();
+        let conn_index = ctx.conn_index;
+        el.driver.close_connection(conn_index);
+        let mut send = Box::pin(ctx.send_backpressured(b"after the close"));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(
+            in_poll(&mut el, || send.as_mut().poll(&mut cx)).is_pending(),
+            "the pool is full"
+        );
+        el.drain_pending_closes();
+        assert!(
+            el.driver.backend_conns[conn_index as usize].close_notify_queued,
+            "the alert is queued"
+        );
+        match in_poll(&mut el, || send.as_mut().poll(&mut cx)) {
+            std::task::Poll::Ready(Err(e)) => {
+                assert_eq!(e.kind(), io::ErrorKind::NotConnected, "{e}");
+            }
+            std::task::Poll::Ready(Ok(_)) => panic!("accepted behind the alert"),
+            std::task::Poll::Pending => panic!("still waiting for capacity"),
+        }
+        drop(send);
         el.driver.send_copy_pool.release_reservation(held);
     }
 

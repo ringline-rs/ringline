@@ -3724,7 +3724,7 @@ impl SendHalf {
     /// made before then is queued ahead of the alert.
     ///
     /// The connection's task is dropped when the close completes, once the
-    /// queued sends have drained (and on a mio TLS connection the alert has
+    /// queued sends have drained (and, on mio, a queued close_notify has
     /// been written or its 5 s bound has passed): on mio in that event-loop
     /// iteration, on
     /// io_uring when the Close CQE lands, usually the next. Code after

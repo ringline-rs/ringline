@@ -625,8 +625,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - mio: a TLS connection's close waits for its close_notify alert. Once the
   connection's queued sends are written, the alert is queued as a send, and
-  the close finishes when it is written or 5 s after it was queued; an
-  alert not written by then is dropped and the connection closes with a
+  the close finishes when it is written or when the close's 5 s deadline
+  passes (set when the alert is queued, if the close had none); an alert
+  not written by then is dropped and the connection closes with a
   FIN. Before, the worker wrote the alert once, without waiting, and a
   socket without room dropped it. A close before the TLS handshake
   completed or after a TLS encrypt error that has sends left when its 5 s

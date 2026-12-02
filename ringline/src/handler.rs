@@ -466,10 +466,11 @@ pub(crate) const ZERO_COPY_CAP_REFUSAL: &str =
     "send slab entries held by the connection at zero_copy_hold_cap";
 
 /// How long a close waits for its queued sends to drain before the
-/// connection is closed without them: a close after a fatal encrypt error
-/// (io_uring), with its close_notify, and a close before the handshake
-/// completes (both backends), with the rest of the handshake flight and any
-/// alert.
+/// connection is closed without them: a close after a fatal encrypt error,
+/// with its close_notify, and a close before the handshake completes, with
+/// the rest of the handshake flight and any alert (both backends). On mio
+/// also how long a TLS close waits for its close_notify to be written
+/// (`Driver::queue_close_notify`), when no deadline is set already.
 pub(crate) const CLOSE_NOTIFY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Identifies which listener a connection arrived on.
