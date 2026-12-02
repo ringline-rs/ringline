@@ -3,7 +3,8 @@
 //! Each registered descriptor keeps a "may be readable" and a "may be
 //! writable" flag. Both start set. An operation makes its system call while
 //! its flag is set and completes unless the call returns `EAGAIN`, which
-//! clears the flag; an event from mio sets it again. Every event is recorded
+//! clears the flag; an event for that direction, a hang-up or an error sets
+//! it again. Every event is recorded
 //! in the flags whether or not an operation is pending, because mio's epoll
 //! and kqueue selectors are edge-triggered and do not report a readiness a
 //! second time.
@@ -14,21 +15,28 @@
 //!   buffer.
 //! - `Send` and `SendV` write until every byte is taken; a remainder waits
 //!   inside the backend for writable (contract 4).
-//! - `Writable` completes while the writable flag is set.
+//! - `Writable`, while the writable flag is set, probes with
+//!   `poll(POLLOUT)` and a zero timeout: `POLLOUT` completes it with 0,
+//!   `POLLERR` or `POLLHUP` with the socket's error (`-EPIPE` when there is
+//!   none), and neither clears the flag to wait for a writable event.
 //! - `Hangup` peeks one byte with `MSG_PEEK`: a byte completes it with 1
 //!   and leaves the bytes for the next `Recv`, end of stream with 0, and a
 //!   reset or other error with 0. mio's read-closed and error events set
 //!   the readable flag, so the peek runs after a FIN or reset arrives.
+//! - A socket error that a `Hangup` peek or a `Writable` probe reads is
+//!   cleared in the kernel by that read (the peek clears it on Linux, not
+//!   on macOS; reading `SO_ERROR` clears it on both), so the backend keeps
+//!   it and completes the next `Recv` with it.
 //! - `Connect` calls `connect(2)` and, when it is in progress, reads
 //!   `SO_ERROR` once the socket is writable. There is no connect timeout;
-//!   the driver closes a `Connect` that takes too long.
+//!   a caller that wants a timeout submits `Close`.
 //! - `ShutdownWrite` is `shutdown(SHUT_WR)`, run after the sends queued
 //!   before it.
 //! - `Close` completes the descriptor's other operations with
 //!   `-ECANCELED`, sets `SO_LINGER {1, 0}` when `reset` is set, closes the
 //!   descriptor and completes (contract 2).
 //! - `Read`, `Write` and `Fsync` complete with `-EOPNOTSUPP`: `file_ops` is
-//!   false, so the driver sends file operations to its disk-I/O pool.
+//!   false, so a caller does not submit them here.
 //!
 //! The backend sets no completion flags and reports [`Caps::NONE`].
 //!
@@ -48,7 +56,7 @@
 //! arms exactly the directions that pending operations wait for, with
 //! `reregister`, or with `register` again after a drop.
 //!
-//! The driver can keep its own sources on the same `Poll` through
+//! A caller can keep its own sources on the same `Poll` through
 //! [`MioBackend::registry`], with tokens outside
 //! [`MioBackend::managed_tokens`]. Their events are kept for
 //! [`MioBackend::take_raw_events`].
@@ -85,7 +93,7 @@ pub(crate) struct MioFd {
     generation: u32,
 }
 
-/// What mio reported for a source the driver registered itself.
+/// What mio reported for a source the caller registered itself.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Readiness {
     pub readable: bool,
@@ -156,15 +164,21 @@ struct Pending {
 struct Slot {
     generation: u32,
     sock: Option<Sock>,
-    /// A system call may succeed without `EAGAIN`.
+    /// A receive-side system call may succeed without `EAGAIN`.
     readable: bool,
+    /// A send-side system call may succeed without `EAGAIN`.
     writable: bool,
+    /// A socket error read by a `Hangup` peek or a `Writable` probe, which
+    /// cleared it in the kernel; the next `Recv` completes with it.
+    pending_error: Option<i32>,
     /// `connect(2)` returned `EINPROGRESS`; the result is read on writable.
     connecting: bool,
     registered: bool,
-    /// Poll selector only: the interests armed with mio since they last
-    /// fired.
+    /// Poll selector only: READABLE is armed with mio and has not fired
+    /// since.
     armed_read: bool,
+    /// Poll selector only: WRITABLE is armed with mio and has not fired
+    /// since.
     armed_write: bool,
     /// Poll selector only: mio dropped the descriptor after `POLLHUP` or
     /// `POLLERR`, so it must be registered again before it waits.
@@ -206,14 +220,6 @@ fn errno() -> i32 {
 
 fn would_block(e: i32) -> bool {
     e == libc::EAGAIN || e == libc::EWOULDBLOCK
-}
-
-fn is_connected(fd: RawFd) -> bool {
-    // SAFETY: plain data, filled by the call.
-    let mut addr: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
-    let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-    // SAFETY: `addr` and `len` outlive the call and `len` is `addr`'s size.
-    unsafe { libc::getpeername(fd, (&raw mut addr).cast(), &mut len) == 0 }
 }
 
 /// The pending error of a socket (`SO_ERROR`), which reading clears.
@@ -305,7 +311,7 @@ unsafe fn write_from(fd: RawFd, iov: &[libc::iovec], mut skip: usize) -> Result<
 }
 
 impl MioBackend {
-    /// The registry of the backend's `Poll`, for sources the driver keeps
+    /// The registry of the backend's `Poll`, for sources the caller keeps
     /// itself. Their tokens must lie outside [`Self::managed_tokens`]; their
     /// events end a `wait` and are returned by [`Self::take_raw_events`].
     pub(crate) fn registry(&self) -> &Registry {
@@ -317,11 +323,11 @@ impl MioBackend {
         FIRST_MANAGED_TOKEN..=FIRST_MANAGED_TOKEN + self.limits.max_fds
     }
 
-    /// The events recorded by `wait` and `poll` for sources registered
-    /// through [`Self::registry`], oldest first. `wait` does not block while
-    /// any are waiting to be taken.
-    pub(crate) fn take_raw_events(&mut self) -> std::vec::Drain<'_, (Token, Readiness)> {
-        self.raw.drain(..)
+    /// Append the events recorded by `wait` and `poll` for sources
+    /// registered through [`Self::registry`] to `out`, oldest first. `wait`
+    /// does not block while any are waiting to be taken.
+    pub(crate) fn take_raw_events(&mut self, out: &mut Vec<(Token, Readiness)>) {
+        out.append(&mut self.raw);
     }
 
     fn slot_token(slot: u32) -> Token {
@@ -447,10 +453,24 @@ impl MioBackend {
         let fd = s.sock.as_ref().map_or(-1, Sock::raw);
         let mut done = Vec::new();
         while let Some(p) = s.recv.front() {
+            let (ud, op) = (p.user_data, p.op);
+            // An error that a `Hangup` peek or a `Writable` probe read from
+            // the socket, which the read cleared there: report it here.
+            if let Some(e) = s.pending_error {
+                let result = match op {
+                    Op::Hangup { .. } => 0,
+                    _ => {
+                        s.pending_error = None;
+                        -e
+                    }
+                };
+                s.recv.pop_front();
+                done.push((ud, result));
+                continue;
+            }
             if !s.readable {
                 break;
             }
-            let (ud, op) = (p.user_data, p.op);
             let r = match op {
                 Op::Recv { buf, len, .. } => {
                     // SAFETY: `submit`'s caller keeps `buf..buf+len` valid
@@ -488,8 +508,13 @@ impl MioBackend {
                     break;
                 }
                 match op {
-                    // A reset or another error: the peer is gone.
-                    Op::Hangup { .. } => 0,
+                    // A reset or another error: the peer is gone. Linux
+                    // clears the socket's error on the peek, so it is kept
+                    // for the next `Recv`.
+                    Op::Hangup { .. } => {
+                        s.pending_error = Some(e);
+                        0
+                    }
                     _ => -e,
                 }
             };
@@ -550,7 +575,42 @@ impl MioBackend {
                     if !s.writable {
                         break;
                     }
-                    0
+                    // The flag says only that no write has seen `EAGAIN`
+                    // since the last writable event. Linux reports POLLOUT
+                    // above a low-water mark, so the probe decides.
+                    let mut pfd = libc::pollfd {
+                        fd,
+                        events: libc::POLLOUT,
+                        revents: 0,
+                    };
+                    // SAFETY: one valid `pollfd` and a zero timeout.
+                    let n = unsafe { libc::poll(&mut pfd, 1, 0) };
+                    if n < 0 {
+                        let e = errno();
+                        if e == libc::EINTR {
+                            continue;
+                        }
+                        -e
+                    } else if pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+                        // Reading `SO_ERROR` clears it, so it is kept for
+                        // the next `Recv`.
+                        let e = match s.pending_error {
+                            Some(e) => e,
+                            None => {
+                                let e = socket_error(fd);
+                                if e != 0 {
+                                    s.pending_error = Some(e);
+                                }
+                                e
+                            }
+                        };
+                        if e != 0 { -e } else { -libc::EPIPE }
+                    } else if pfd.revents & libc::POLLOUT != 0 {
+                        0
+                    } else {
+                        s.writable = false;
+                        break;
+                    }
                 }
                 Op::ShutdownWrite { .. } => {
                     // SAFETY: `fd` is the slot's open socket.
@@ -581,12 +641,6 @@ impl MioBackend {
                             break;
                         }
                         let e = socket_error(fd);
-                        if e == 0 && !is_connected(fd) {
-                            // Writable before the handshake finished.
-                            s.writable = false;
-                            s.armed_write = false;
-                            break;
-                        }
                         s.connecting = false;
                         s.readable = true;
                         -e
@@ -852,7 +906,9 @@ impl CompletionBackend for MioBackend {
         let mut addr: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
         let len = crate::backend::socket_addr_to_sockaddr(*peer, &mut addr);
         // A raw call: mio's `send_to` re-arms the socket's READABLE interest
-        // on `WouldBlock` under the poll selector, which `arm` tracks.
+        // on `WouldBlock` under the poll selector, and `arm` keeps its own
+        // record of armed interests, which a re-arm it did not make would
+        // leave wrong.
         // SAFETY: `data` and `addr` outlive the call.
         let n = unsafe {
             libc::sendto(
@@ -899,9 +955,10 @@ impl CompletionBackend for MioBackend {
     }
 
     /// Cancels every pending operation, `Close` included, with
-    /// `-ECANCELED`, and returns 0: system calls run only inside `wait` and
-    /// `poll`, so after `drain` nothing reads or writes driver memory. The
-    /// descriptors are closed when the backend is dropped.
+    /// `-ECANCELED`, and returns 0: operations make their system calls only
+    /// inside `wait` and `poll`, so after `drain` nothing reads or writes
+    /// driver memory. The descriptors are closed when the backend is
+    /// dropped.
     fn drain(&mut self, out: &mut Vec<Completion>, _deadline: Instant) -> io::Result<usize> {
         self.drained = true;
         let mut closes = Vec::new();
@@ -1409,11 +1466,11 @@ mod tests {
         (SocketAddr::from(([127, 0, 0, 2], 9)), Vec::new())
     }
 
-    /// The driver's connect timeout closes a `Connect` the backend still
-    /// has pending, which completes with `-ECANCELED` before the `Close`.
-    /// The backend has no connect timeout of its own.
+    /// A `Close` on a socket whose `Connect` is still pending completes the
+    /// `Connect` with `-ECANCELED` first. The backend has no connect
+    /// timeout; a caller that wants one submits `Close`.
     #[test]
-    fn a_pending_connect_closed_by_a_timeout_completes_with_ecanceled() {
+    fn close_on_a_pending_connect_completes_the_connect_with_ecanceled_first() {
         let (target, held) = unanswered_address();
         let (addr, addr_len) = sockaddr(target);
         let mut out = Vec::new();
@@ -1477,10 +1534,12 @@ mod tests {
         finish(b, &mut out);
     }
 
-    /// A connected datagram socket keeps receiving after an ICMP error.
-    /// The error completes the pending `RecvFrom`; mio's poll selector
-    /// drops a descriptor that reports `POLLERR`, so the next `RecvFrom`
-    /// must register it again.
+    /// A connected datagram socket keeps receiving after an ICMP error, and
+    /// the error completes the pending `RecvFrom`. On Linux, poll(2)
+    /// reports the error as `POLLERR`, after which mio's poll selector has
+    /// dropped the descriptor and the next `RecvFrom` must register it
+    /// again; macOS poll(2) reports it as `POLLIN`, so only Linux exercises
+    /// that path.
     #[test]
     fn a_connected_datagram_socket_receives_again_after_an_icmp_error() {
         let mut buf = [0u8; 64];
@@ -1489,15 +1548,16 @@ mod tests {
         let mut out = Vec::new();
         let mut b = MioBackend::setup(&limits()).unwrap();
         // A port with nothing bound, which answers with ICMP port
-        // unreachable, and is bound again below.
+        // unreachable. The test does not bind it again.
         let closed = UdpSocket::bind("127.0.0.1:0").unwrap();
         let closed_addr = closed.local_addr().unwrap();
         drop(closed);
         let mine = UdpSocket::bind("127.0.0.1:0").unwrap();
         mine.connect(closed_addr).unwrap();
         let mine_addr = mine.local_addr().unwrap();
-        // macOS refuses `sendto` with an address on a connected socket
-        // (`EISCONN`), so the probe goes out through a duplicate.
+        // The test reaches the registered socket through a duplicate: to
+        // send the probe (macOS refuses `sendto` with an address on a
+        // connected socket, `EISCONN`) and to connect it to the peer below.
         let probe = mine.try_clone().unwrap();
         let fd = b.register(mine.into(), FdKind::Datagram).unwrap();
         let recv_from =
@@ -1525,11 +1585,167 @@ mod tests {
         recv_from(&mut b, &mut buf, &mut src, 2);
         b.poll(&mut out).unwrap();
         assert!(!has(&out, 2), "{out:?}");
-        let peer = UdpSocket::bind(closed_addr).unwrap();
+        // Connect the socket to a fresh peer through the duplicate, so that
+        // it accepts the peer's datagram.
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        probe.connect(peer.local_addr().unwrap()).unwrap();
         peer.send_to(b"again", mine_addr).unwrap();
         wait_until(&mut b, &mut out, || {}, |o| has(o, 2));
         assert_eq!(result(&out, 2), 5);
         assert_eq!(&buf[..5], b"again");
+        finish(b, &mut out);
+    }
+
+    /// `drain` cancels a `Close` submitted after the last `wait`, with
+    /// `-ECANCELED`, and returns 0.
+    #[test]
+    fn drain_cancels_a_close_not_yet_started() {
+        let mut out = Vec::new();
+        let mut h = MioHarness::new();
+        let mut b = h.setup();
+        let (fd, _peer) = h.stream(&mut b);
+        // SAFETY: the operation names no memory.
+        unsafe { b.submit(Op::Close { fd, reset: false }, 1).unwrap() };
+        assert_eq!(b.drain(&mut out, Instant::now() + PROMPT).unwrap(), 0);
+        assert_eq!(result(&out, 1), -libc::ECANCELED);
+        assert_eq!(out.len(), 1, "{out:?}");
+    }
+
+    /// `Writable` on a socket that is full, although no operation of the
+    /// backend's saw `EAGAIN`, waits until the peer reads and then
+    /// completes with 0. The socket is filled through a duplicate, so the
+    /// writable flag is still set and only the `poll(POLLOUT)` probe can
+    /// tell.
+    #[test]
+    fn writable_on_a_full_socket_waits_until_the_peer_reads() {
+        let mut out = Vec::new();
+        let mut b = MioBackend::setup(&limits()).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        set_int_opt(
+            client.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_SNDBUF,
+            16 * 1024,
+        );
+        set_int_opt(
+            server.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVBUF,
+            16 * 1024,
+        );
+        server.set_nonblocking(true).unwrap();
+        let mut filler = client.try_clone().unwrap();
+        filler.set_nonblocking(true).unwrap();
+        // Fill until the socket stays without POLLOUT: bytes in flight to
+        // the peer free room after the first `EAGAIN`, so fill again after
+        // they settle.
+        let chunk = [5u8; 4096];
+        let mut filled = 0usize;
+        let end = Instant::now() + DEADLINE;
+        loop {
+            loop {
+                match filler.write(&chunk) {
+                    Ok(n) => filled += n,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) => panic!("fill: {e}"),
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            let mut pfd = libc::pollfd {
+                fd: filler.as_raw_fd(),
+                events: libc::POLLOUT,
+                revents: 0,
+            };
+            // SAFETY: one valid `pollfd` and a zero timeout.
+            unsafe { libc::poll(&mut pfd, 1, 0) };
+            if pfd.revents & libc::POLLOUT == 0 {
+                break;
+            }
+            assert!(Instant::now() < end, "the socket never filled");
+        }
+        let fd = b.register(client.into(), FdKind::Stream).unwrap();
+        // SAFETY: the operation names no memory.
+        unsafe { b.submit(Op::Writable { fd }, 1).unwrap() };
+        for _ in 0..5 {
+            b.wait(&mut out, Some(Duration::from_millis(5))).unwrap();
+        }
+        assert!(
+            out.is_empty(),
+            "Writable completed on a full socket: {out:?}"
+        );
+        let mut drained = 0usize;
+        let mut sink = [0u8; 64 * 1024];
+        wait_until(
+            &mut b,
+            &mut out,
+            || {
+                while let Ok(n) = server.read(&mut sink) {
+                    if n == 0 {
+                        break;
+                    }
+                    drained += n;
+                }
+            },
+            |o| has(o, 1),
+        );
+        assert_eq!(result(&out, 1), 0);
+        assert!(drained > 0 && drained <= filled, "{drained} of {filled}");
+        drop(filler);
+        finish(b, &mut out);
+    }
+
+    /// `Writable` on a socket the peer has reset completes with
+    /// `-ECONNRESET`. Its probe reads `SO_ERROR`, which clears the error in
+    /// the kernel, and the next `Recv` still reports it.
+    #[test]
+    fn writable_after_a_peer_reset_reports_it_and_leaves_it_for_recv() {
+        let mut buf = [0u8; 16];
+        let mut out = Vec::new();
+        let mut h = MioHarness::new();
+        let mut b = h.setup();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let watch = client.try_clone().unwrap();
+        let fd = b.register(client.into(), FdKind::Stream).unwrap();
+        let mut peer = MioPeer::Stream(Some(server));
+        h.peer_reset(&mut b, &mut peer);
+        // Wait for the reset to arrive, watching through a duplicate with
+        // poll(2), which reads no error.
+        let end = Instant::now() + DEADLINE;
+        loop {
+            let mut pfd = libc::pollfd {
+                fd: watch.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: one valid `pollfd`.
+            unsafe { libc::poll(&mut pfd, 1, 10) };
+            if pfd.revents & (libc::POLLERR | libc::POLLHUP) != 0 {
+                break;
+            }
+            assert!(Instant::now() < end, "the reset did not arrive");
+        }
+        // SAFETY: `buf` outlives the backend.
+        unsafe { b.submit(Op::Writable { fd }, 1).unwrap() };
+        wait_until(&mut b, &mut out, || {}, |o| has(o, 1));
+        assert_eq!(result(&out, 1), -libc::ECONNRESET);
+        unsafe {
+            b.submit(
+                Op::Recv {
+                    fd,
+                    buf: buf.as_mut_ptr(),
+                    len: 16,
+                },
+                2,
+            )
+            .unwrap();
+        }
+        wait_until(&mut b, &mut out, || {}, |o| has(o, 2));
+        assert_eq!(result(&out, 2), -libc::ECONNRESET);
+        drop(watch);
         finish(b, &mut out);
     }
 
@@ -1559,7 +1775,7 @@ mod tests {
         .unwrap();
     }
 
-    /// Events for a source the driver registered through `registry()` are
+    /// Events for a source the caller registered through `registry()` are
     /// returned by `take_raw_events`, not as completions, and the backend's
     /// own tokens never appear there. While such events wait to be taken,
     /// `wait` does not block.
@@ -1599,21 +1815,35 @@ mod tests {
         while raw.is_empty() || !has(&out, 1) {
             assert!(Instant::now() < end, "raw {raw:?}, completions {out:?}");
             b.wait(&mut out, Some(Duration::from_millis(10))).unwrap();
-            if !raw.is_empty() {
-                continue;
-            }
-            // Leave the events untaken once: the next wait must not block.
-            if !b.raw.is_empty() {
-                let t = Instant::now();
-                b.wait(&mut out, Some(DEADLINE)).unwrap();
-                assert!(t.elapsed() < PROMPT, "wait blocked with raw events untaken");
-            }
-            raw.extend(b.take_raw_events());
+            b.take_raw_events(&mut raw);
         }
         assert_eq!(result(&out, 1), 1);
         assert!(raw.iter().all(|(t, _)| *t == token), "{raw:?}");
         assert!(raw.iter().any(|(_, r)| r.readable), "{raw:?}");
-        assert_eq!(b.take_raw_events().count(), 0);
+        raw.clear();
+        b.take_raw_events(&mut raw);
+        assert!(raw.is_empty(), "{raw:?}");
+
+        // A second event, left untaken: with nothing else pending, a wait
+        // with a long timeout must return at once. The poll selector cleared
+        // READABLE when it fired, and nothing read the socket, so arm it
+        // again first.
+        if MIO_POLL_SELECTOR {
+            b.registry()
+                .reregister(&mut unmanaged, token, Interest::READABLE)
+                .unwrap();
+        }
+        sender
+            .send_to(b"z", unmanaged.local_addr().unwrap())
+            .unwrap();
+        let end = Instant::now() + DEADLINE;
+        while b.raw.is_empty() {
+            assert!(Instant::now() < end, "no second raw event");
+            b.wait(&mut out, Some(Duration::from_millis(10))).unwrap();
+        }
+        let t = Instant::now();
+        b.wait(&mut out, Some(DEADLINE)).unwrap();
+        assert!(t.elapsed() < PROMPT, "wait blocked with raw events untaken");
         b.registry().deregister(&mut unmanaged).unwrap();
         finish(b, &mut out);
     }
