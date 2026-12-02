@@ -3,11 +3,15 @@
 use std::collections::VecDeque;
 use std::io;
 use std::net::SocketAddr;
-use std::os::fd::{OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+use bytes::BytesMut;
+
 use crate::accumulator::AccumulatorTable;
+use crate::backend::completion_backend::mio_backend::{MioBackend, MioFd};
+use crate::backend::completion_backend::{CompletionBackend, FdKind, Limits, Op};
 use crate::buffer::send_copy::{SendCopyPool, SlotReservation};
 use crate::config::Config;
 use crate::connection::{ConnectionTable, Lifecycle, WriteHalf};
@@ -17,8 +21,9 @@ use crate::runtime::send_completion::SendId;
 
 use mio::Interest;
 
-/// What a connection's stream is registered for. `PRIORITY` reports a TCP urgent
-/// mark, which ends a read early (`handle_readable`).
+/// What a connection's stream that the driver reads itself (a TLS or a
+/// connecting one) is registered for. `PRIORITY` reports a TCP urgent mark,
+/// which the event loop handles as a readable event.
 #[cfg(all(
     any(target_os = "linux", target_os = "android"),
     not(mio_unsupported_force_poll_poll)
@@ -70,6 +75,98 @@ pub(crate) const MIO_POLL_SELECTOR: bool =
 
 /// mio token 0 is reserved for the wake pipe.
 pub(crate) const WAKE_TOKEN: mio::Token = mio::Token(0);
+
+/// The kind of operation a completion's `user_data` names, in its top 8
+/// bits. Bits 32 to 55 carry the connection index and bits 0 to 31 the
+/// payload: the `Driver::recv_slots` index for [`UD_RECV`], the connection's
+/// generation for [`UD_HANGUP`] and [`UD_WRITABLE`].
+pub(crate) const UD_RECV: u8 = 1;
+/// See [`UD_RECV`].
+pub(crate) const UD_HANGUP: u8 = 2;
+/// See [`UD_RECV`].
+pub(crate) const UD_WRITABLE: u8 = 3;
+/// See [`UD_RECV`]. The payload is unused.
+pub(crate) const UD_CLOSE: u8 = 4;
+
+/// The `user_data` of an operation the driver submits to its backend.
+pub(crate) fn encode_user_data(tag: u8, conn_index: u32, payload: u32) -> u64 {
+    debug_assert!(conn_index < 1 << 24);
+    (tag as u64) << 56 | ((conn_index as u64) & 0xFF_FFFF) << 32 | payload as u64
+}
+
+/// The tag, connection index and payload of [`encode_user_data`].
+pub(crate) fn decode_user_data(user_data: u64) -> (u8, u32, u32) {
+    (
+        (user_data >> 56) as u8,
+        ((user_data >> 32) & 0xFF_FFFF) as u32,
+        user_data as u32,
+    )
+}
+
+/// The receive-side operation a backend connection has in flight.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum RecvArm {
+    #[default]
+    Idle,
+    /// A `Recv` into the connection's buffer, which `Driver::recv_slots`
+    /// holds at `slot` until the completion.
+    Recv { slot: u32 },
+    /// A `Hangup`, armed while no reader waits so that a peer that leaves is
+    /// seen.
+    Hangup,
+}
+
+/// Per-connection state of a plaintext stream registered with the
+/// worker's [`MioBackend`] (`Driver::attach_recv_stream`). The backend
+/// receives on it; the driver still writes to it (`flush_sends`) and shuts
+/// it down, through `fd`'s raw descriptor, which stays open until the
+/// `Close` that `finish_close` submits runs.
+#[derive(Default)]
+pub(crate) struct BackendConn {
+    /// The backend's descriptor and its raw fd. `None` for a connection the
+    /// driver reads itself: a TLS connection, or one still connecting.
+    pub(crate) fd: Option<(MioFd, RawFd)>,
+    pub(crate) arm: RecvArm,
+    /// Bytes of the stream in the buffer an armed `Recv` holds, received
+    /// before it was armed. `Driver::recv_buffered` counts them.
+    pub(crate) held: usize,
+    /// A `Hangup` completed with bytes waiting in the socket. No `Hangup` is
+    /// armed again until a `Recv` has returned, since it would complete at
+    /// once.
+    pub(crate) data_waiting: bool,
+    /// The parser's `NeedAtLeast` value from the reader's last park, used
+    /// by a `Recv` armed later, when a `Hangup` reports bytes.
+    pub(crate) need: Option<usize>,
+    /// A `Writable` is in flight: `flush_sends` found the socket full, or a
+    /// `writable` future did.
+    pub(crate) writable_armed: bool,
+    /// On `Driver::recv_idle`.
+    pub(crate) idle_queued: bool,
+}
+
+/// A `Recv` in flight: the buffer it writes into, detached from the
+/// connection's accumulator (`AccumulatorTable::detach_for_recv`). Kept
+/// apart from the connection so that a connection closed with a `Recv` in
+/// flight releases its slot while the buffer stays here until the
+/// completion.
+pub(crate) struct InFlightRecv {
+    pub(crate) conn_index: u32,
+    pub(crate) generation: u32,
+    pub(crate) buf: BytesMut,
+}
+
+/// The raw descriptor of connection `idx`'s stream: the driver's own
+/// stream, or the one registered with the backend.
+pub(crate) fn stream_raw_fd(
+    tcp_streams: &[Option<mio::net::TcpStream>],
+    backend_conns: &[BackendConn],
+    idx: usize,
+) -> Option<RawFd> {
+    match &tcp_streams[idx] {
+        Some(stream) => Some(stream.as_raw_fd()),
+        None => backend_conns[idx].fd.map(|(_, raw)| raw),
+    }
+}
 
 /// Per-connection pending send: the bytes plus how far into them the socket
 /// has got, so a partial write can resume where it stopped.
@@ -186,6 +283,18 @@ pub(crate) fn clear_pending_sends_into(
     }
 }
 
+/// The bounds a worker's backend is set up with. A connection has at most
+/// one receive-side operation, one `Writable` and its `Close` in flight; a
+/// closed connection's operations can still be in flight while its slot holds
+/// the next connection, whose descriptor is registered before the old one's
+/// `Close` has run.
+fn backend_limits(max_connections: usize) -> Limits {
+    Limits {
+        max_fds: 2 * max_connections,
+        max_in_flight: 6 * max_connections,
+    }
+}
+
 /// The longest worker exit waits for disk-I/O operations already running,
 /// the same bound the io_uring exit drain uses.
 const DISK_IO_EXIT_BOUND: std::time::Duration = std::time::Duration::from_secs(10);
@@ -197,7 +306,8 @@ pub(crate) struct Driver {
     /// Per-connection receive arrival log (`recv::arrival`).
     pub(crate) arrival: Vec<crate::recv::arrival::ArrivalLog>,
     /// The current batch, whose time the arrival logs record. A batch begins
-    /// after `poll` returns and in `drain_forward_resumes`.
+    /// after the backend's wait returns, and in `drain_forward_resumes` when
+    /// it reads a TLS source.
     pub(crate) recv_batch: crate::recv::arrival::BatchClock,
     pub(crate) send_copy_pool: SendCopyPool,
     pub(crate) send_queues: Vec<ConnSendState>,
@@ -219,9 +329,28 @@ pub(crate) struct Driver {
     pub(crate) test_fault: Option<std::sync::Arc<crate::config::TestFault>>,
     pub(crate) tls_table: Option<crate::tls::TlsTable>,
     pub(crate) connect_addrs: Vec<libc::sockaddr_storage>,
-    /// Per-connection mio tokens -> connection index mapping.
-    pub(crate) poll: mio::Poll,
-    pub(crate) events: mio::Events,
+    /// The worker's backend. Its `Poll` also carries the sources the driver
+    /// handles itself, registered through `MioBackend::registry` with
+    /// tokens below its `managed_tokens`: the wake pipe (`WAKE_TOKEN`),
+    /// connections (`index + 1`) that are connecting or TLS, UDP sockets
+    /// (`udp_token_base + i`) and, with the `ringkern` feature on Hermit, the
+    /// completion ring. Their events come back from
+    /// `MioBackend::take_raw_events`.
+    pub(crate) backend: MioBackend,
+    /// Per connection: its stream's state on the backend.
+    pub(crate) backend_conns: Vec<BackendConn>,
+    /// `Recv` operations in flight, indexed by the slot their `user_data`
+    /// carries; `recv_slots_free` lists the empty slots.
+    pub(crate) recv_slots: Vec<Option<InFlightRecv>>,
+    pub(crate) recv_slots_free: Vec<u32>,
+    /// Backend connections whose receive side became idle in this
+    /// iteration. Before the next wait, `arm_hangups` arms a `Hangup` on
+    /// each that is still idle: a reader that parks in the same iteration
+    /// arms a `Recv` instead.
+    pub(crate) recv_idle: Vec<u32>,
+    /// `Config::recv_direct_region`: the size of an idle connection's
+    /// receive buffer.
+    pub(crate) recv_direct_region: usize,
     /// Resolver response channels.
     pub(crate) resolve_rx: Option<crossbeam_channel::Receiver<crate::resolver::ResolveResponse>>,
     pub(crate) resolve_tx: Option<crossbeam_channel::Sender<crate::resolver::ResolveResponse>>,
@@ -281,9 +410,10 @@ pub(crate) struct Driver {
     /// Reverse index, sink → source, so a sink's teardown can fail the forward
     /// that feeds it instead of leaving its future parked forever.
     pub(crate) forward_feeder: Vec<Option<u32>>,
-    /// Sources that stopped reading because their sink hit `forward_hold_cap`
-    /// and must be re-read once it drains. Edge-triggered epoll will not
-    /// re-notify a socket we chose not to drain, so the loop keeps the list.
+    /// Sources held because their sink hit `forward_hold_cap`: a plaintext
+    /// source's `Recv` is not armed (`arm_recv`), and a TLS source stopped
+    /// reading. Nothing reports the sink draining, so the loop keeps the list
+    /// and `drain_forward_resumes` resumes each source once its sink has.
     pub(crate) forward_resume: Vec<u32>,
     /// Membership flag for `forward_resume` (no duplicate entries).
     pub(crate) forward_resume_flag: Vec<bool>,
@@ -464,10 +594,11 @@ impl Driver {
     }
 
     /// Bytes the connection holds that no consumer has taken: the
-    /// accumulator. The arrival log takes the first unread stream offset as
+    /// accumulator, and the bytes an armed `Recv`'s buffer holds
+    /// (`BackendConn::held`). The arrival log takes the first unread stream offset as
     /// `delivered - recv_buffered`.
     pub(crate) fn recv_buffered(&self, conn_index: u32) -> usize {
-        self.accumulators.len(conn_index)
+        self.accumulators.len(conn_index) + self.backend_conns[conn_index as usize].held
     }
 
     /// Record `n` bytes delivered to the connection in the current batch.
@@ -533,8 +664,7 @@ impl Driver {
         disk_io_pool: Option<Arc<DiskIoPool>>,
     ) -> io::Result<Self> {
         let max_conn = config.max_connections as usize;
-        let poll = mio::Poll::new()?;
-        let events = mio::Events::with_capacity(1024);
+        let backend = MioBackend::setup(&backend_limits(max_conn))?;
 
         let tls_table = {
             let server_config = config.tls.as_ref().map(|t| t.rustls_config().clone());
@@ -591,7 +721,7 @@ impl Driver {
             udp_connected_peers.push(peer);
             std_socket.set_nonblocking(true)?;
             let mut mio_socket = mio::net::UdpSocket::from_std(std_socket);
-            poll.registry().register(
+            backend.registry().register(
                 &mut mio_socket,
                 mio::Token(udp_token_base + i),
                 Interest::READABLE,
@@ -599,13 +729,16 @@ impl Driver {
             udp_sockets.push(mio_socket);
         }
 
+        let mut accumulators = AccumulatorTable::new_with_max(
+            config.max_connections,
+            config.recv_accumulator_capacity,
+            config.recv_accumulator_max,
+        );
+        accumulators.set_direct_pool_max(config.recv_direct_pool_max);
+
         Ok(Driver {
             connections: ConnectionTable::new(config.max_connections),
-            accumulators: AccumulatorTable::new_with_max(
-                config.max_connections,
-                config.recv_accumulator_capacity,
-                config.recv_accumulator_max,
-            ),
+            accumulators,
             arrival: (0..config.max_connections)
                 .map(|_| crate::recv::arrival::ArrivalLog::default())
                 .collect(),
@@ -648,8 +781,12 @@ impl Driver {
             shutdown_local: false,
             tls_table,
             connect_addrs: vec![unsafe { std::mem::zeroed() }; max_conn],
-            poll,
-            events,
+            backend,
+            backend_conns: (0..max_conn).map(|_| BackendConn::default()).collect(),
+            recv_slots: Vec::new(),
+            recv_slots_free: Vec::new(),
+            recv_idle: Vec::new(),
+            recv_direct_region: config.recv_direct_region,
             resolve_rx,
             resolve_tx,
             resolver,
@@ -761,7 +898,8 @@ impl Driver {
             connect_pending: &mut self.connect_pending,
             pending_closes: &mut self.pending_closes,
             tcp_streams: &mut self.tcp_streams,
-            poll: &mut self.poll,
+            backend_conns: &self.backend_conns,
+            registry: self.backend.registry(),
             writable: &mut self.writable,
             settled_sends: &mut self.settled_sends,
             capacity_released: &mut self.capacity_released,
@@ -783,6 +921,214 @@ impl Driver {
             ticket_waiting: false,
             #[cfg(all(target_os = "hermit", feature = "ringkern"))]
             kernel_ring: &mut self.kernel_ring,
+        }
+    }
+
+    /// Register `fd`, connection `conn_index`'s plaintext stream, with the
+    /// backend, which receives on it from here on. The connection starts
+    /// writable, and with its receive side idle, so a `Hangup` is armed
+    /// before the next wait unless a reader parks first.
+    pub(crate) fn attach_recv_stream(&mut self, conn_index: u32, fd: OwnedFd) -> io::Result<()> {
+        let raw = fd.as_raw_fd();
+        let mio_fd = self.backend.register(fd, FdKind::Stream)?;
+        let idx = conn_index as usize;
+        self.backend_conns[idx] = BackendConn {
+            fd: Some((mio_fd, raw)),
+            ..BackendConn::default()
+        };
+        self.writable[idx] = true;
+        self.queue_recv_idle(conn_index);
+        Ok(())
+    }
+
+    /// Whether the backend receives on `conn_index`'s stream.
+    pub(crate) fn recv_on_backend(&self, conn_index: u32) -> bool {
+        self.backend_conns
+            .get(conn_index as usize)
+            .is_some_and(|c| c.fd.is_some())
+    }
+
+    /// The raw descriptor of connection `idx`'s stream, if it has one.
+    pub(crate) fn stream_fd(&self, idx: usize) -> Option<RawFd> {
+        stream_raw_fd(&self.tcp_streams, &self.backend_conns, idx)
+    }
+
+    /// Put `conn_index` on `recv_idle`, once.
+    pub(crate) fn queue_recv_idle(&mut self, conn_index: u32) {
+        let state = &mut self.backend_conns[conn_index as usize];
+        if !state.idle_queued {
+            state.idle_queued = true;
+            self.recv_idle.push(conn_index);
+        }
+    }
+
+    /// Arm a `Hangup` on every connection on `recv_idle` whose receive side
+    /// is still idle. Called before the wait.
+    pub(crate) fn arm_hangups(&mut self) {
+        let idle = std::mem::take(&mut self.recv_idle);
+        for &conn_index in &idle {
+            let state = &mut self.backend_conns[conn_index as usize];
+            if std::mem::take(&mut state.idle_queued) {
+                self.arm_hangup(conn_index);
+            }
+        }
+        let mut idle = idle;
+        idle.clear();
+        if self.recv_idle.is_empty() {
+            self.recv_idle = idle;
+        }
+    }
+
+    /// Arm a `Hangup` on `conn_index` if it is a backend connection that is
+    /// open, still receiving, has nothing armed, and has no bytes reported
+    /// waiting.
+    fn arm_hangup(&mut self, conn_index: u32) {
+        let idx = conn_index as usize;
+        let state = &self.backend_conns[idx];
+        let Some((fd, _)) = state.fd else {
+            return;
+        };
+        if state.arm != RecvArm::Idle || state.data_waiting {
+            return;
+        }
+        let Some(cs) = self.connections.get(conn_index) else {
+            return;
+        };
+        if !matches!(cs.lifecycle, Lifecycle::Open) || cs.recv_finished() {
+            return;
+        }
+        let user_data = encode_user_data(UD_HANGUP, conn_index, cs.generation);
+        // SAFETY: the operation names no memory.
+        match unsafe { self.backend.submit(Op::Hangup { fd }, user_data) } {
+            Ok(()) => self.backend_conns[idx].arm = RecvArm::Hangup,
+            // Over the limits the backend was set up with, which
+            // `backend_limits` sizes for every connection: the peer's
+            // leaving is then seen at the next read.
+            Err(e) => {
+                debug_assert!(false, "Hangup refused: {e}");
+                log::warn!("connection {conn_index}: Hangup refused: {e}");
+            }
+        }
+    }
+
+    /// Arm a `Recv` on `conn_index` into its accumulator's buffer, if it is
+    /// a backend connection that is open, still receiving and has nothing
+    /// armed, and no forward from it is held at `forward_hold_cap`. `need`
+    /// is the parser's `NeedAtLeast` value, if it returned one: the buffer
+    /// is grown to hold the rest of the message when it is at least
+    /// `recv_direct_region` (`AccumulatorTable::detach_for_recv`). With a
+    /// `Hangup` in flight nothing is armed now; its completion arms the
+    /// `Recv` with this `need`.
+    ///
+    /// Returns the error to report to the connection's reader when the
+    /// connection was closed instead: the accumulator is at
+    /// `recv_accumulator_max`, or the backend refused the operation. The
+    /// caller hands it to `Executor::fail_recv` and wakes the reader.
+    pub(crate) fn arm_recv(&mut self, conn_index: u32, need: Option<usize>) -> Option<io::Error> {
+        let idx = conn_index as usize;
+        let state = &mut self.backend_conns[idx];
+        let (fd, _) = state.fd?;
+        state.need = need;
+        if state.arm != RecvArm::Idle {
+            return None;
+        }
+        let cs = self.connections.get(conn_index)?;
+        if !matches!(cs.lifecycle, Lifecycle::Open) || cs.recv_finished() {
+            return None;
+        }
+        let generation = cs.generation;
+        // A sink at `forward_hold_cap` holds its source: the bytes stay in
+        // the socket and the peer's window closes. `drain_forward_resumes`
+        // arms the receive once the sink drains.
+        if self.forward_conn[idx].is_some() && self.forward_sink_full(conn_index) {
+            self.mark_forward_resume(conn_index);
+            return None;
+        }
+        let Some((mut buf, len, _known)) =
+            self.accumulators
+                .detach_for_recv(conn_index, self.recv_direct_region, need)
+        else {
+            return Some(self.abort_recv(conn_index, crate::accumulator::recv_cap_exceeded()));
+        };
+        debug_assert!(
+            len > 0,
+            "a Recv of 0 bytes would read as the end of the stream"
+        );
+        let held = buf.len();
+        // SAFETY: `len` bytes are reserved behind the buffer's length.
+        let ptr = unsafe { buf.as_mut_ptr().add(held) };
+        let slot = match self.recv_slots_free.pop() {
+            Some(slot) => slot,
+            None => {
+                self.recv_slots.push(None);
+                (self.recv_slots.len() - 1) as u32
+            }
+        };
+        let user_data = encode_user_data(UD_RECV, conn_index, slot);
+        let op = Op::Recv {
+            fd,
+            buf: ptr,
+            len: len as u32,
+        };
+        // SAFETY: `ptr..ptr + len` is the spare capacity of `buf`, which
+        // `recv_slots[slot]` owns, and nothing touches, until the
+        // completion; the worker drains the backend before the driver drops.
+        match unsafe { self.backend.submit(op, user_data) } {
+            Ok(()) => {
+                self.recv_slots[slot as usize] = Some(InFlightRecv {
+                    conn_index,
+                    generation,
+                    buf,
+                });
+                let state = &mut self.backend_conns[idx];
+                state.arm = RecvArm::Recv { slot };
+                state.held = held;
+                None
+            }
+            Err(e) => {
+                // SAFETY: nothing was submitted, so nothing was written.
+                unsafe { self.accumulators.attach_received(conn_index, buf, 0) };
+                self.recv_slots_free.push(slot);
+                Some(self.abort_recv(conn_index, e))
+            }
+        }
+    }
+
+    /// Close `conn_index` because its receive cannot be armed, returning
+    /// `err` for its reader. `read` is set first, so the close reads as a
+    /// failure and not as the peer's close.
+    fn abort_recv(&mut self, conn_index: u32, err: io::Error) -> io::Error {
+        if let Some(cs) = self.connections.get_mut(conn_index) {
+            cs.read = crate::connection::ReadHalf::Error;
+        }
+        self.close_connection(conn_index);
+        err
+    }
+
+    /// Ask the backend to report when backend connection `conn_index` can
+    /// take more bytes, with a `Writable`, unless one is in flight. The
+    /// caller found the socket full. Does nothing for a connection the
+    /// driver reads itself, which waits for its own writable event.
+    pub(crate) fn want_writable(&mut self, conn_index: u32) {
+        let idx = conn_index as usize;
+        let state = &self.backend_conns[idx];
+        let Some((fd, _)) = state.fd else {
+            return;
+        };
+        if state.writable_armed {
+            return;
+        }
+        let generation = self.connections.generation(conn_index);
+        let user_data = encode_user_data(UD_WRITABLE, conn_index, generation);
+        // SAFETY: the operation names no memory.
+        match unsafe { self.backend.submit(Op::Writable { fd }, user_data) } {
+            Ok(()) => self.backend_conns[idx].writable_armed = true,
+            // Over the backend's limits, which `backend_limits` sizes for
+            // every connection.
+            Err(e) => {
+                debug_assert!(false, "Writable refused: {e}");
+                log::warn!("connection {conn_index}: Writable refused: {e}");
+            }
         }
     }
 
@@ -847,19 +1193,18 @@ impl Driver {
         }
         self.send_queues[idx].aborted = true;
         self.clear_pending_sends(idx, crate::handler::aborted_error);
-        if let Some(stream) = &self.tcp_streams[idx] {
-            use std::os::fd::AsRawFd;
+        if let Some(fd) = self.stream_fd(idx) {
             let linger = crate::sys::linger {
                 l_onoff: 1,
                 l_linger: 0,
             };
             // A failure leaves an ordinary close, which still releases the
             // queued sends: they were failed above.
-            // SAFETY: the fd is the open socket `stream` owns, and `linger`
+            // SAFETY: `fd` is the connection's open socket, and `linger`
             // outlives the call.
             unsafe {
                 libc::setsockopt(
-                    stream.as_raw_fd(),
+                    fd,
                     libc::SOL_SOCKET,
                     libc::SO_LINGER,
                     (&raw const linger).cast(),
@@ -956,8 +1301,23 @@ impl Driver {
 
         // Deregister from poll and drop the TcpStream.
         if let Some(mut stream) = self.tcp_streams[idx].take() {
-            let _ = self.poll.registry().deregister(&mut stream);
+            let _ = self.backend.registry().deregister(&mut stream);
             // stream is dropped here, closing the fd
+        }
+        // A backend connection: the backend completes the operations in
+        // flight with `-ECANCELED`, then closes the descriptor (with an RST
+        // after `abort`, whose `SO_LINGER` is on the socket). A `Recv`'s
+        // buffer stays in `recv_slots` until its completion.
+        if let Some((fd, _)) = std::mem::take(&mut self.backend_conns[idx]).fd {
+            let user_data = encode_user_data(UD_CLOSE, conn_index, 0);
+            // SAFETY: the operation names no memory.
+            if let Err(e) = unsafe {
+                self.backend
+                    .submit(Op::Close { fd, reset: false }, user_data)
+            } {
+                debug_assert!(false, "Close refused: {e}");
+                log::warn!("connection {conn_index}: Close refused: {e}");
+            }
         }
 
         let was_established = self
@@ -1042,7 +1402,7 @@ impl Driver {
         };
         let (sink, sink_gen) = (st.sink_index, st.sink_generation);
         if self.connections.generation(sink) != sink_gen
-            || self.tcp_streams[sink as usize].is_none()
+            || self.stream_fd(sink as usize).is_none()
             || self.send_queues[sink as usize].aborted
         {
             return false;
@@ -1073,11 +1433,13 @@ impl Driver {
         let available = self.accumulators.data(source).len().min(remaining);
         if available > 0 {
             let head = self.accumulators.data(source)[..available].to_vec();
-            self.accumulators.consume(source, available);
+            // A refused push leaves the bytes in the accumulator, for
+            // whoever reads the connection next.
             if !self.forward_push(source, &head) {
                 self.finish_forward(source, Err(libc::EPIPE));
                 return Some(Err(libc::EPIPE));
             }
+            self.accumulators.consume(source, available);
         }
         if available >= remaining {
             let forwarded = self.forward_conn[source as usize]
@@ -1099,8 +1461,7 @@ impl Driver {
             })
     }
 
-    /// Mark a source to be re-read once its sink drains. Edge-triggered epoll
-    /// will not tell us again, so the loop has to come back on its own.
+    /// Mark a source to be resumed once its sink drains (`forward_resume`).
     pub(crate) fn mark_forward_resume(&mut self, source: u32) {
         let i = source as usize;
         if !self.forward_resume_flag[i] {
@@ -1154,12 +1515,9 @@ impl Driver {
     /// An entry carrying an awaited send settles it when the entry's last
     /// byte reaches the socket.
     pub(crate) fn flush_sends(&mut self, conn_index: u32) -> io::Result<(bool, u32)> {
-        use std::os::fd::AsRawFd;
-
         let idx = conn_index as usize;
-        let stream = match self.tcp_streams[idx].as_mut() {
-            Some(s) => s,
-            None => return Ok((true, 0)),
+        let Some(fd) = self.stream_fd(idx) else {
+            return Ok((true, 0));
         };
 
         let mut total_written: u32 = 0;
@@ -1205,15 +1563,18 @@ impl Driver {
                 break;
             }
 
-            let fd = stream.as_raw_fd();
             let result = write_iovecs(fd, &iovecs);
 
             if result < 0 {
                 let err = io::Error::last_os_error();
                 if err.kind() == io::ErrorKind::WouldBlock {
                     self.writable[idx] = false;
-                    if WRITABLE_ON_DEMAND {
-                        let _ = self.poll.registry().reregister(
+                    if self.recv_on_backend(conn_index) {
+                        self.want_writable(conn_index);
+                    } else if WRITABLE_ON_DEMAND
+                        && let Some(stream) = self.tcp_streams[idx].as_mut()
+                    {
+                        let _ = self.backend.registry().reregister(
                             stream,
                             mio::Token(idx + 1),
                             WAITING_INTEREST,
@@ -1310,9 +1671,8 @@ impl Driver {
             && matches!(cs.write, WriteHalf::ShutdownPending)
         {
             cs.write = WriteHalf::Shutdown;
-            if let Some(stream) = self.tcp_streams[idx].as_mut()
-                && stream.shutdown(std::net::Shutdown::Write).is_err()
-            {
+            // SAFETY: `fd` is the connection's open socket.
+            if unsafe { libc::shutdown(fd, libc::SHUT_WR) } < 0 {
                 crate::metrics::CONNECTIONS.increment(crate::metrics::conn::SHUTDOWN_FAILED);
             }
         }
@@ -1331,6 +1691,14 @@ impl Driver {
 
 impl Drop for Driver {
     fn drop(&mut self) {
+        // Cancel the backend's operations before anything they name goes:
+        // the `Recv` buffers in `recv_slots` drop after this body. The
+        // backend closes its descriptors when it drops.
+        let mut cancelled = Vec::new();
+        let _ = self
+            .backend
+            .drain(&mut cancelled, std::time::Instant::now());
+
         // Close connections still queued for this worker: dropping the
         // receiver drops what is queued (`crate::handoff`).
         drop(self.accept_rx.take());
@@ -1479,7 +1847,7 @@ impl Driver {
     pub(crate) fn register_udp_again(&mut self, udp_index: u32) {
         let idx = udp_index as usize;
         let token = mio::Token(self.udp_token_base + idx);
-        let registry = self.poll.registry();
+        let registry = self.backend.registry();
         let socket = &mut self.udp_sockets[idx];
         let _ = registry.deregister(socket);
         if let Err(e) = registry.register(socket, token, Interest::READABLE) {
@@ -1617,7 +1985,7 @@ pub(crate) mod tests {
 
         let mut stream = mio::net::TcpStream::from_std(server);
         driver
-            .poll
+            .backend
             .registry()
             .register(&mut stream, mio::Token(idx + 1), Interest::READABLE)
             .expect("register the accepted stream");
@@ -1635,9 +2003,62 @@ pub(crate) mod tests {
         (conn_index, client)
     }
 
+    /// [`attach_conn`] for a plaintext connection as `install_accepted` sets
+    /// one up: the backend receives on the stream (`attach_recv_stream`).
+    pub(crate) fn attach_backend_conn(driver: &mut Driver) -> (u32, std::net::TcpStream) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+        let client = std::net::TcpStream::connect(listener.local_addr().expect("listener address"))
+            .expect("connect to the listener");
+        let (server, _peer) = listener.accept().expect("accept the connection");
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("client read timeout");
+        let conn_index = driver
+            .connections
+            .allocate()
+            .expect("no free connection slots");
+        driver
+            .attach_recv_stream(conn_index, server.into())
+            .expect("register the accepted stream with the backend");
+        driver.accumulators.reset(conn_index);
+        driver.clear_pending_sends(conn_index as usize, || {
+            io::Error::new(io::ErrorKind::ConnectionAborted, "slot reused")
+        });
+        if let Some(cs) = driver.connections.get_mut(conn_index) {
+            cs.lifecycle = Lifecycle::Open;
+            cs.established = true;
+        }
+        (conn_index, client)
+    }
+
     /// The token for an attached connection, for the `DriverCtx` entry points.
     pub(crate) fn token(driver: &Driver, conn_index: u32) -> ConnId {
         ConnId::new(conn_index, driver.connections.generation(conn_index))
+    }
+
+    /// A forward whose sink is gone takes nothing from the source's
+    /// accumulator: the bytes stay for whoever reads the connection next, and
+    /// the forward fails with `EPIPE`.
+    #[test]
+    fn a_forward_into_a_gone_sink_leaves_the_bytes_in_the_accumulator() {
+        let config = test_config();
+        let (mut driver, _wake) = test_driver(&config);
+        let (source, _client) = attach_conn(&mut driver);
+        let (sink, _sink_client) = attach_conn(&mut driver);
+        driver.forward_conn[source as usize] = Some(MioForwardState {
+            sink_index: sink,
+            sink_generation: driver.connections.generation(sink),
+            len: 100,
+            forwarded: 0,
+        });
+        driver.forward_feeder[sink as usize] = Some(source);
+        assert!(driver.accumulators.append(source, b"hello"));
+        assert!(driver.abort(sink));
+        assert_eq!(
+            driver.forward_take_accumulated(source),
+            Some(Err(libc::EPIPE))
+        );
+        assert_eq!(driver.accumulators.data(source), b"hello");
     }
 
     /// Smoke test for the scaffolding itself: a plain send queues on the

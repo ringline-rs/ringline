@@ -96,8 +96,8 @@ const CLAIMS: &[Claim] = &[
     },
     Claim {
         path: "ringline/src/backend/mio/event_loop.rs",
-        needle: ".poll(&mut self.driver.events",
-        meaning: "Mio readiness wait",
+        needle: "self.driver.backend.wait(&mut completions",
+        meaning: "Mio backend wait",
     },
     Claim {
         path: "ringline/src/runtime/io.rs",
@@ -385,10 +385,10 @@ pub fn verify_source_claims(root: &Path) -> io::Result<()> {
     )?;
     require_order_after(
         &mio_loop,
-        "pub(crate) fn run",
-        ".poll(&mut self.driver.events",
-        "for event in self.driver.events.iter()",
-        "Mio polls before dispatching readiness events",
+        "fn wait_for_io",
+        "self.driver.backend.wait(&mut completions",
+        "self.handle_completion(completion)",
+        "Mio waits on its backend before dispatching completions",
     )?;
     require_order_after(
         &mio_loop,
@@ -399,17 +399,10 @@ pub fn verify_source_claims(root: &Path) -> io::Result<()> {
     )?;
     require_order_after(
         &mio_loop,
-        "// Plaintext path.",
-        "loop {",
-        "match stream.read(recv_buf)",
-        "Mio drains readable plaintext sockets in a read loop",
-    )?;
-    require_order_after(
-        &mio_loop,
-        "match stream.read(recv_buf)",
+        "fn complete_recv",
+        "attach_received(conn_index, buf, received)",
         "self.executor.wake_recv(conn_index)",
-        "Err(ref e) if e.kind() == io::ErrorKind::WouldBlock",
-        "Mio makes received bytes visible and drains until EAGAIN",
+        "Mio makes a Recv's bytes visible in the accumulator, then wakes the reader",
     )?;
     require_order_after(
         &mio_loop,
@@ -419,6 +412,13 @@ pub fn verify_source_claims(root: &Path) -> io::Result<()> {
         "Mio polls the owner task after collecting receive wakes",
     )?;
     let mio_driver = fs::read_to_string(root.join("ringline/src/backend/mio/driver.rs"))?;
+    require_order_after(
+        &mio_driver,
+        "pub(crate) fn arm_recv",
+        ".detach_for_recv(conn_index, self.recv_direct_region, need)",
+        "let op = Op::Recv {",
+        "Mio arms a Recv into the accumulator's buffer when a read parks",
+    )?;
     require_order_after(
         &mio_driver,
         "pub(crate) fn finish_close",
@@ -786,7 +786,7 @@ impl RequestBackend {
     fn wait_label(self) -> &'static str {
         match self {
             Self::IoUring => "submit_and_wait + CQE",
-            Self::Mio => "poll readiness\ndrain with read",
+            Self::Mio => "MioBackend Recv\nread on readiness",
         }
     }
 
@@ -1193,7 +1193,7 @@ mod tests {
         let mio = diagram.find("Mio request flow").unwrap();
         assert!(uring < mio, "io_uring panel must be above Mio");
         assert_eq!(diagram.matches("submit_and_wait + CQE").count(), 1);
-        assert_eq!(diagram.matches("drain with read").count(), 1);
+        assert_eq!(diagram.matches("read on readiness").count(), 1);
         assert_eq!(diagram.matches("schedule owner task").count(), 2);
         assert!(
             !diagram.contains("wake_recv + poll</text>"),

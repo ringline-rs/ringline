@@ -2,7 +2,7 @@
 
 use std::io;
 use std::io::Read;
-use std::os::fd::{FromRawFd, RawFd};
+use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,16 +19,25 @@ use crate::runtime::task::Park;
 use crate::runtime::waker::{STANDALONE_BIT, conn_waker, standalone_waker};
 use crate::runtime::{CURRENT_TASK_ID, Executor};
 
-use super::driver::WAKE_TOKEN;
+use crate::backend::completion_backend::mio_backend::Readiness;
+use crate::backend::completion_backend::{Completion, CompletionBackend, Op};
+
+use super::driver::{
+    InFlightRecv, RecvArm, UD_CLOSE, UD_HANGUP, UD_RECV, UD_WRITABLE, WAKE_TOKEN, decode_user_data,
+    encode_user_data,
+};
 
 /// Mio-based event loop (one per worker thread).
 pub(crate) struct AsyncEventLoop<A: AsyncEventHandler> {
     driver: Driver,
     handler: A,
     executor: Executor,
-    /// The iteration's events, copied out of `driver.events` so the handlers
-    /// can borrow the driver; kept across iterations for its capacity.
-    event_list: Vec<(mio::Token, bool, bool, bool)>,
+    /// The iteration's events for the driver's own sources, taken from the
+    /// backend so the handlers can borrow the driver; kept across iterations
+    /// for its capacity.
+    event_list: Vec<(mio::Token, Readiness)>,
+    /// The iteration's completions, kept for the same reason.
+    completions: Vec<Completion>,
 }
 
 impl<A: AsyncEventHandler> AsyncEventLoop<A> {
@@ -93,6 +102,21 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         for stream in self.driver.tcp_streams.iter_mut() {
             drop(stream.take());
         }
+        // The backend's: each `Close` cancels the connection's operations and
+        // closes its descriptor when the backend runs it, in the `poll` below.
+        for idx in 0..self.driver.backend_conns.len() {
+            if let Some((fd, _)) = std::mem::take(&mut self.driver.backend_conns[idx]).fd {
+                let user_data = encode_user_data(UD_CLOSE, idx as u32, 0);
+                // SAFETY: the operation names no memory.
+                let _ = unsafe {
+                    self.driver
+                        .backend
+                        .submit(Op::Close { fd, reset: false }, user_data)
+                };
+            }
+        }
+        let mut done = Vec::new();
+        let _ = self.driver.backend.poll(&mut done);
         self.driver.udp_sockets.clear();
         self.executor.wakes.deregister();
         // A pool's threads exit when the last reference to it goes; the
@@ -201,6 +225,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             handler,
             executor,
             event_list: Vec::with_capacity(1024),
+            completions: Vec::with_capacity(1024),
         })
     }
 
@@ -209,7 +234,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// `run()` can still return an error after the listener becomes live.
     pub(crate) fn prepare_run(&mut self) -> Result<(), crate::error::Error> {
         // Register the wake pipe read-end with mio Poll.
-        self.driver.poll.registry().register(
+        self.driver.backend.registry().register(
             &mut super::SourceFd(&self.driver.wake_pipe_fd),
             WAKE_TOKEN,
             mio::Interest::READABLE,
@@ -218,7 +243,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         // `drain_channels` reaps them.
         #[cfg(all(target_os = "hermit", feature = "ringkern"))]
         if let Some(ring) = self.driver.kernel_ring.as_mut() {
-            self.driver.poll.registry().register(
+            self.driver.backend.registry().register(
                 &mut super::SourceFd(&ring.fd()),
                 super::kernel_ring::RING_TOKEN,
                 mio::Interest::READABLE,
@@ -273,7 +298,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             self.executor.ready_queue.push_back(idx | STANDALONE_BIT);
         }
 
-        // Recv buffer for reading from sockets.
+        // Ciphertext buffer for reading TLS connections.
         let mut recv_buf = vec![0u8; 8192];
 
         loop {
@@ -306,118 +331,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 Duration::ZERO
             };
 
-            // 3. Poll for I/O events.
-            match self
-                .driver
-                .poll
-                .poll(&mut self.driver.events, Some(timeout))
-            {
-                Ok(()) => {}
-                Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(crate::error::Error::Io(e)),
-            }
-            #[cfg(test)]
-            if let Some(fault) = &self.driver.test_fault {
-                fault.check()?;
-            }
-
-            // The readable sockets handled below are one batch: the reads
-            // among them share one arrival time, read by the first.
-            self.driver.recv_batch.begin();
-
-            // 4. Handle events.
-            // Copy the events out so the handlers can borrow the driver
-            // (`self.driver.events` borrows it). The Vec is kept on `self`
-            // for its capacity, so no iteration allocates.
-            let mut event_list = std::mem::take(&mut self.event_list);
-            event_list.clear();
-            for event in self.driver.events.iter() {
-                let is_err = event.is_error()
-                    || event.is_read_closed()
-                    || event.is_write_closed()
-                    || event.is_priority();
-                event_list.push((
-                    event.token(),
-                    event.is_readable(),
-                    event.is_writable(),
-                    is_err,
-                ));
-            }
-
-            for (token, readable, writable, is_err) in event_list.drain(..) {
-                match token {
-                    WAKE_TOKEN => {
-                        if readable {
-                            self.drain_wake_pipe();
-                        }
-                    }
-                    // Reaped, and the ring re-registered, in `drain_channels`.
-                    #[cfg(all(target_os = "hermit", feature = "ringkern"))]
-                    super::kernel_ring::RING_TOKEN => {
-                        if let Some(ring) = self.driver.kernel_ring.as_mut() {
-                            ring.armed = false;
-                        }
-                    }
-                    tok if tok.0 >= self.driver.udp_token_base
-                        && tok.0 < self.driver.udp_token_base + self.driver.udp_sockets.len() =>
-                    {
-                        let udp_index = (tok.0 - self.driver.udp_token_base) as u32;
-                        // mio's poll selector drops a descriptor whose poll
-                        // reports `POLLERR` (a connected socket's ICMP error
-                        // on Linux). The drain reads the error off the
-                        // socket, and the socket is registered again.
-                        let dropped = crate::backend::mio::driver::MIO_POLL_SELECTOR && is_err;
-                        if readable || dropped {
-                            self.handle_udp_readable(udp_index);
-                        }
-                        if dropped {
-                            self.driver.register_udp_again(udp_index);
-                        }
-                    }
-                    tok => {
-                        let conn_index = (tok.0 - 1) as u32;
-                        let connecting = self
-                            .driver
-                            .connections
-                            .get(conn_index)
-                            .is_some_and(|cs| matches!(cs.lifecycle, Lifecycle::Connecting));
-                        if connecting {
-                            // Writable (or error — handle_writable reads
-                            // SO_ERROR) resolves the connect FIRST. Handling
-                            // readable first let a server-speaks-first
-                            // greeting land in the accumulator only to race
-                            // connect bookkeeping, and a FIN in the same
-                            // batch marked the conn Closed so the Connecting
-                            // check failed and wake_connect never fired —
-                            // connect().await hung forever (edge-triggered
-                            // mio never re-delivers).
-                            if writable || is_err {
-                                self.handle_writable(conn_index);
-                            }
-                            if readable {
-                                self.handle_readable(conn_index, &mut recv_buf, !is_err);
-                            }
-                            continue;
-                        }
-                        // mio's poll selector drops a descriptor whose poll
-                        // reports `POLLERR` or `POLLHUP`, and such an event
-                        // need not report it readable: the read takes the
-                        // error, which closes the connection, or the EOF,
-                        // which the task sees.
-                        if readable || (crate::backend::mio::driver::MIO_POLL_SELECTOR && is_err) {
-                            self.handle_readable(conn_index, &mut recv_buf, !is_err);
-                        }
-                        if writable {
-                            self.handle_writable(conn_index);
-                        }
-                        // A `writable` future checks the socket again on any
-                        // event: room, an error, a hangup, or a close the
-                        // handlers above requested.
-                        self.wake_writable(conn_index);
-                    }
-                }
-            }
-            self.event_list = event_list;
+            // 3. and 4. Wait for completions and for the events of the
+            // driver's own sources, and handle them.
+            self.wait_for_io(timeout, &mut recv_buf)?;
 
             // 5. Drain cross-thread channels unconditionally (not just on wake
             //    events). On macOS/kqueue, SourceFd edge-triggered semantics can
@@ -443,17 +359,16 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             self.flush_all_pending_sends();
             self.drain_send_completions();
 
-            // 6a-bis. A forwarding source that stopped reading because its
-            // sink was backed up gets no further readable event from
-            // edge-triggered epoll (interest is registered once and never
-            // toggled), so the loop has to come back to it deliberately once
-            // the flush above drained the sink.
+            // 6a-bis. A forwarding source held because its sink was backed up
+            // (no `Recv` armed on a plaintext source; a TLS source stopped
+            // reading) is resumed deliberately once the flush above drained
+            // the sink: nothing else reports that.
             //
-            // This alternates rather than running once: the resumed read
-            // queues more on the sink, and nothing else will wake the loop for
-            // bytes we queued ourselves. It ends when every waiting source is
-            // either drained to EWOULDBLOCK (nothing left to resume) or blocked
-            // again on a sink the flush could not empty.
+            // This alternates rather than running once: a resumed TLS read,
+            // or a plaintext source's accumulated bytes, queue more on the
+            // sink, and nothing else will wake the loop for bytes we queued
+            // ourselves. It ends when every waiting source is resumed or
+            // held again on a sink the flush could not empty.
             while self.drain_forward_resumes(&mut recv_buf) {
                 self.flush_all_pending_sends();
                 self.drain_send_completions();
@@ -533,6 +448,126 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         }
     }
 
+    /// Steps 3 and 4 of the run loop: arm a `Hangup` on each backend
+    /// connection whose receive side went idle and that no reader armed a
+    /// `Recv` on since, wait up to `timeout` for completions and for the
+    /// events of the driver's own sources, then handle the events and the
+    /// completions. `recv_buf` takes a TLS connection's ciphertext.
+    fn wait_for_io(
+        &mut self,
+        timeout: Duration,
+        recv_buf: &mut [u8],
+    ) -> Result<(), crate::error::Error> {
+        self.driver.arm_hangups();
+        let mut completions = std::mem::take(&mut self.completions);
+        completions.clear();
+        if let Err(e) = self.driver.backend.wait(&mut completions, Some(timeout)) {
+            self.completions = completions;
+            return Err(crate::error::Error::Io(e));
+        }
+        #[cfg(test)]
+        if let Some(fault) = &self.driver.test_fault {
+            fault.check()?;
+        }
+
+        // The receives completed below are one batch: they share one
+        // arrival time, read by the first.
+        self.driver.recv_batch.begin();
+
+        // Handle the events of the driver's own sources, then the
+        // completions. The Vecs are kept on `self` for their capacity,
+        // so no iteration allocates.
+        let mut event_list = std::mem::take(&mut self.event_list);
+        event_list.clear();
+        self.driver.backend.take_raw_events(&mut event_list);
+
+        for (token, r) in event_list.drain(..) {
+            let (readable, writable) = (r.readable, r.writable);
+            let is_err = r.error || r.read_closed || r.write_closed || r.priority;
+            match token {
+                WAKE_TOKEN => {
+                    if readable {
+                        self.drain_wake_pipe();
+                    }
+                }
+                // Reaped, and the ring re-registered, in `drain_channels`.
+                #[cfg(all(target_os = "hermit", feature = "ringkern"))]
+                super::kernel_ring::RING_TOKEN => {
+                    if let Some(ring) = self.driver.kernel_ring.as_mut() {
+                        ring.armed = false;
+                    }
+                }
+                tok if tok.0 >= self.driver.udp_token_base
+                    && tok.0 < self.driver.udp_token_base + self.driver.udp_sockets.len() =>
+                {
+                    let udp_index = (tok.0 - self.driver.udp_token_base) as u32;
+                    // mio's poll selector drops a descriptor whose poll
+                    // reports `POLLERR` (a connected socket's ICMP error
+                    // on Linux). The drain reads the error off the
+                    // socket, and the socket is registered again.
+                    let dropped = crate::backend::mio::driver::MIO_POLL_SELECTOR && is_err;
+                    if readable || dropped {
+                        self.handle_udp_readable(udp_index);
+                    }
+                    if dropped {
+                        self.driver.register_udp_again(udp_index);
+                    }
+                }
+                tok => {
+                    let conn_index = (tok.0 - 1) as u32;
+                    // A connect's event that came in the batch after the
+                    // one that handed the stream to the backend.
+                    if self.driver.recv_on_backend(conn_index) {
+                        continue;
+                    }
+                    let connecting = self
+                        .driver
+                        .connections
+                        .get(conn_index)
+                        .is_some_and(|cs| matches!(cs.lifecycle, Lifecycle::Connecting));
+                    if connecting {
+                        // Writable (or error — handle_writable reads
+                        // SO_ERROR) resolves the connect first: it hands a
+                        // plaintext stream to the backend, which then reads
+                        // a server-speaks-first greeting, and starts a TLS
+                        // connection's handshake. A readable event in the
+                        // same batch then reads a TLS stream's bytes; it
+                        // does nothing for a plaintext one.
+                        if writable || is_err {
+                            self.handle_writable(conn_index);
+                        }
+                        if readable {
+                            self.handle_readable(conn_index, recv_buf);
+                        }
+                        continue;
+                    }
+                    // mio's poll selector drops a descriptor whose poll
+                    // reports `POLLERR` or `POLLHUP`, and such an event
+                    // need not report it readable: the read takes the
+                    // error, which closes the connection, or the EOF,
+                    // which the task sees.
+                    if readable || (crate::backend::mio::driver::MIO_POLL_SELECTOR && is_err) {
+                        self.handle_readable(conn_index, recv_buf);
+                    }
+                    if writable {
+                        self.handle_writable(conn_index);
+                    }
+                    // A `writable` future checks the socket again on any
+                    // event: room, an error, a hangup, or a close the
+                    // handlers above requested.
+                    self.wake_writable(conn_index);
+                }
+            }
+        }
+        self.event_list = event_list;
+
+        for completion in completions.drain(..) {
+            self.handle_completion(completion);
+        }
+        self.completions = completions;
+        Ok(())
+    }
+
     /// Drain the wake pipe and re-register for the next event.
     fn drain_wake_pipe(&mut self) {
         let mut drain_buf = [0u8; 256];
@@ -549,7 +584,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             }
         }
         // Re-register so we get notified again (kqueue consumes the registration).
-        let _ = self.driver.poll.registry().reregister(
+        let _ = self.driver.backend.registry().reregister(
             &mut super::SourceFd(&self.driver.wake_pipe_fd),
             WAKE_TOKEN,
             mio::Interest::READABLE,
@@ -637,37 +672,55 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         if self.driver.tcp_nodelay {
             std_stream.set_nodelay(true).ok();
         }
-        let mut mio_stream = mio::net::TcpStream::from_std(std_stream);
-
-        // READABLE *and* WRITABLE, registered once and never modified
-        // afterwards, except under mio's poll selector (`WRITABLE_ON_DEMAND`),
-        // where WRITABLE is added while a write waits for room (`flush_sends`
-        // at `WouldBlock`, or a `writable` future that found the socket full)
-        // and removed in `handle_writable`. mio's epoll is
-        // edge-triggered, so a socket that is already writable fires one
-        // edge and then stays quiet — it does not spin. The outbound path
-        // (`handler.rs`) has always registered both; matching it here is
-        // what lets the per-send `epoll_ctl` toggling go away
-        // (ringline-rs/ringline#395).
-        let mio_token = mio::Token(conn_index as usize + 1);
-        if self
+        let idx = conn_index as usize;
+        let tls = self
             .driver
-            .poll
-            .registry()
-            .register(
-                &mut mio_stream,
-                mio_token,
-                crate::backend::mio::driver::STREAM_INTEREST,
-            )
+            .tls_table
+            .as_ref()
+            .is_some_and(|t| t.has_server_config_for(Some(listener)));
+
+        if tls {
+            // The driver reads a TLS connection itself. READABLE *and*
+            // WRITABLE, registered once and never modified afterwards,
+            // except under mio's poll selector (`WRITABLE_ON_DEMAND`), where
+            // WRITABLE is added while a write waits for room (`flush_sends`
+            // at `WouldBlock`, or a `writable` future that found the socket
+            // full) and removed in `handle_writable`. mio's epoll is
+            // edge-triggered, so a socket that is already writable fires one
+            // edge and then stays quiet — it does not spin. The outbound path
+            // (`handler.rs`) has always registered both; matching it here is
+            // what lets the per-send `epoll_ctl` toggling go away
+            // (ringline-rs/ringline#395).
+            let mut mio_stream = mio::net::TcpStream::from_std(std_stream);
+            let mio_token = mio::Token(conn_index as usize + 1);
+            if self
+                .driver
+                .backend
+                .registry()
+                .register(
+                    &mut mio_stream,
+                    mio_token,
+                    crate::backend::mio::driver::STREAM_INTEREST,
+                )
+                .is_err()
+            {
+                metrics::CONNECTIONS.increment(metrics::conn::ACCEPT_REGISTER_FAILED);
+                self.driver.connections.release(conn_index);
+                return;
+            }
+            self.driver.tcp_streams[idx] = Some(mio_stream);
+            self.driver.writable[idx] = crate::backend::mio::driver::WRITABLE_ON_DEMAND;
+        } else if self
+            .driver
+            .attach_recv_stream(conn_index, OwnedFd::from(std_stream))
             .is_err()
         {
+            // A plaintext connection: the backend receives on it.
             metrics::CONNECTIONS.increment(metrics::conn::ACCEPT_REGISTER_FAILED);
             self.driver.connections.release(conn_index);
             return;
         }
 
-        let idx = conn_index as usize;
-        self.driver.tcp_streams[idx] = Some(mio_stream);
         self.driver.accumulators.reset(conn_index);
         self.driver.arrival[idx].clear();
         // Defensive: a freshly allocated slot should have an empty send
@@ -679,12 +732,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 "connection slot reused by a new accept",
             )
         });
-        self.driver.writable[idx] = crate::backend::mio::driver::WRITABLE_ON_DEMAND;
 
         // TLS path: defer accept until handshake completes in handle_readable.
-        if let Some(ref mut tls_table) = self.driver.tls_table
-            && tls_table.has_server_config_for(Some(listener))
-        {
+        if tls && let Some(ref mut tls_table) = self.driver.tls_table {
             if tls_table.create(conn_index, Some(listener)).is_err() {
                 self.driver.close_connection(conn_index);
             } else {
@@ -860,7 +910,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             // reports it. The reap above came first, and the descriptor stays
             // readable while completions wait, so none is missed.
             if rearm {
-                let _ = self.driver.poll.registry().reregister(
+                let _ = self.driver.backend.registry().reregister(
                     &mut super::SourceFd(&fd),
                     super::kernel_ring::RING_TOKEN,
                     mio::Interest::READABLE,
@@ -898,64 +948,6 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         }
     }
 
-    /// Route bytes just read from a forwarding source to its sink.
-    ///
-    /// Returns false only when the socket must not be read again this pass —
-    /// an accumulator overflow, which closes the connection. A forward that
-    /// *ends* here (sink gone, or `len` reached) returns true with
-    /// `forward_conn` cleared: the read loop keeps going on the ordinary path,
-    /// because edge-triggered epoll will not re-notify us about bytes already
-    /// sitting in the socket behind the forward's last one.
-    fn forward_bytes(&mut self, conn_index: u32, data: &[u8]) -> bool {
-        let idx = conn_index as usize;
-        let remaining = match self.driver.forward_conn[idx].as_ref() {
-            Some(st) => st.len.saturating_sub(st.forwarded),
-            None => return true,
-        };
-        // Bytes past `len` are not ours to forward: they belong to whoever
-        // reads this connection next, so they go to the accumulator — the same
-        // place the io_uring path settles its carried-over tail.
-        let take = (data.len() as u64).min(remaining) as usize;
-        let (fwd, rest) = data.split_at(take);
-
-        if !fwd.is_empty() && !self.driver.forward_push(conn_index, fwd) {
-            // Sink gone, its slot recycled, or aborted. The source itself is
-            // still healthy, so the remaining bytes go to the accumulator and
-            // the handler decides what to do with the EPIPE.
-            self.driver.finish_forward(conn_index, Err(libc::EPIPE));
-            self.executor.wake_recv(conn_index);
-            return self.append_or_close(conn_index, data);
-        }
-
-        let done = self.driver.forward_conn[idx]
-            .as_ref()
-            .is_some_and(|st| st.forwarded >= st.len);
-        if done {
-            let forwarded = self.driver.forward_conn[idx]
-                .as_ref()
-                .map_or(0, |st| st.forwarded);
-            self.driver.finish_forward(conn_index, Ok(forwarded));
-            self.executor.wake_recv(conn_index);
-        }
-        if rest.is_empty() {
-            return true;
-        }
-        self.append_or_close(conn_index, rest)
-    }
-
-    /// Append to the accumulator, or close the connection if that would run
-    /// past `recv_accumulator_max`. Returns false when the connection was
-    /// closed — the bytes are already off the socket, so the stream cannot
-    /// continue coherently.
-    fn append_or_close(&mut self, conn_index: u32, data: &[u8]) -> bool {
-        if self.driver.accumulators.append(conn_index, data) {
-            self.executor.wake_recv(conn_index);
-            return true;
-        }
-        self.abort_connection(conn_index, crate::accumulator::recv_cap_exceeded());
-        false
-    }
-
     /// Close `conn_index` because the runtime cannot go on with it — a write
     /// failed, a receive ran past `recv_accumulator_max`, or the TLS engine
     /// rejected a received record — and report
@@ -971,11 +963,12 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         self.driver.close_connection(conn_index);
     }
 
-    /// Resume sources whose sink queue has drained below the cap.
+    /// Resume sources whose sink queue has drained below the cap: arm a
+    /// plaintext source's `Recv`, which `arm_recv` held at the cap, or read a
+    /// TLS source, which stopped reading at it.
     ///
-    /// The counterpart to the `break` in the read loop. Returns true if any
-    /// source was actually re-read, which is the caller's signal that the sink
-    /// may now have newly queued bytes to flush.
+    /// Returns true if any source was resumed, which is the caller's signal
+    /// that the sink may now have newly queued bytes to flush.
     fn drain_forward_resumes(&mut self, recv_buf: &mut [u8]) -> bool {
         if self.driver.forward_resume.is_empty() {
             return false;
@@ -999,20 +992,32 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         }
         self.driver.forward_resume = still_blocked;
         let progressed = !ready.is_empty();
-        // These reads run after tasks, so they are a batch of their own.
-        if progressed {
+        // A TLS source's reads run after tasks, so they are a batch of their
+        // own. A plaintext source's receive completes in a later wait.
+        if ready
+            .iter()
+            .any(|&source| !self.driver.recv_on_backend(source))
+        {
             self.driver.recv_batch.begin();
         }
         for source in ready {
-            // A TLS source's plaintext is already decrypted into the
-            // accumulator, so it has to be moved on before another read is
-            // attempted — a read that may well return EWOULDBLOCK.
+            // The source's accumulator may hold bytes: a TLS source's
+            // plaintext, decrypted before the hold, or a plaintext source's
+            // last receive. They go first.
             if self.driver.forward_conn[source as usize].is_some()
                 && self.driver.forward_take_accumulated(source).is_some()
             {
                 self.executor.wake_recv(source);
             }
-            self.handle_readable(source, recv_buf, false);
+            if self.driver.recv_on_backend(source) {
+                if self.driver.forward_conn[source as usize].is_some()
+                    && let Some(err) = self.driver.arm_recv(source, None)
+                {
+                    self.fail_reader(source, err);
+                }
+            } else {
+                self.handle_readable(source, recv_buf);
+            }
         }
         progressed
     }
@@ -1028,23 +1033,12 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         }
     }
 
-    /// Handle a connection becoming readable: read data into accumulator.
-    ///
-    /// The reads run on until `WouldBlock` or `0`, except that with
-    /// `stop_at_short_read`, on a TCP connection on Linux with mio's epoll
-    /// selector, a read that leaves `recv_buf` unfilled ends them, which saves
-    /// the read that would return `EAGAIN`. A caller passes it only for a
-    /// readiness event that does not report the read side closed or urgent
-    /// data. On a registration that is
-    /// edge-triggered, a FIN or urgent mark that arrives later raises its own
-    /// event, and one already here is on this event: a read stops short at an
-    /// urgent mark with bytes behind it, and has to run on to `0` to see a FIN.
-    ///
-    /// A Unix stream read also stops short with bytes behind it, at a message
-    /// carrying fds, and raises no event for them, so it reads to `WouldBlock`.
-    /// So does any other platform: kqueue has no urgent data event, and mio's
-    /// poll selector re-arms only on `WouldBlock`.
-    fn handle_readable(&mut self, conn_index: u32, recv_buf: &mut [u8], stop_at_short_read: bool) {
+    /// Handle a TLS connection becoming readable: read ciphertext until
+    /// `WouldBlock` or `0`, and feed it to the connection's TLS engine, which
+    /// puts the plaintext in the accumulator. A plaintext connection's stream
+    /// is the backend's, which receives on it (`Driver::arm_recv`), so this
+    /// does nothing for it.
+    fn handle_readable(&mut self, conn_index: u32, recv_buf: &mut [u8]) {
         let idx = conn_index as usize;
 
         // Check the connection is still active.
@@ -1252,87 +1246,6 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                     }
                 }
             }
-            return;
-        }
-
-        // Plaintext path.
-        let stop_at_short_read =
-            stop_at_short_read
-                && cfg!(any(target_os = "linux", target_os = "android"))
-                && !crate::backend::mio::driver::MIO_POLL_SELECTOR
-                && !self.driver.connections.get(conn_index).is_some_and(|c| {
-                    matches!(c.peer_addr, Some(crate::connection::PeerAddr::Unix(_)))
-                });
-        loop {
-            let stream = match self.driver.tcp_streams[idx].as_mut() {
-                Some(s) => s,
-                None => return,
-            };
-
-            match stream.read(recv_buf) {
-                Ok(0) => {
-                    self.finish_forward_at_eof(conn_index);
-                    // Peer FIN: the read half is finished and the connection
-                    // stays open for its task. A parked read sees `0`.
-                    if let Some(cs) = self.driver.connections.get_mut(conn_index) {
-                        cs.note_eof(false);
-                    }
-                    self.executor.wake_recv(conn_index);
-                    break;
-                }
-                Ok(n) => {
-                    metrics::BYTES.add(metrics::bytes::RECEIVED, n as u64);
-                    self.driver.record_arrival(conn_index, n);
-                    // A forward owns this connection's bytes: they go to the
-                    // sink's send queue, not to the accumulator.
-                    if self.driver.forward_conn[idx].is_some() {
-                        if !self.forward_bytes(conn_index, &recv_buf[..n]) {
-                            break;
-                        }
-                        // Stop draining if the sink is backed up. Edge-triggered
-                        // epoll will not re-notify, so the source is queued for
-                        // an explicit resume when the sink drains.
-                        if self.driver.forward_conn[idx].is_some()
-                            && self.driver.forward_sink_full(conn_index)
-                        {
-                            self.driver.mark_forward_resume(conn_index);
-                            break;
-                        }
-                    } else {
-                        let appended = self.driver.accumulators.append(conn_index, &recv_buf[..n]);
-                        if !appended {
-                            // Streamed past recv_accumulator_max. The bytes were
-                            // already read off the socket, so the stream cannot
-                            // continue coherently — close rather than OOM, as
-                            // the uring and TLS overflow paths do.
-                            self.abort_connection(
-                                conn_index,
-                                crate::accumulator::recv_cap_exceeded(),
-                            );
-                            break;
-                        }
-                        self.executor.wake_recv(conn_index);
-                    }
-                    if stop_at_short_read && n < recv_buf.len() {
-                        break;
-                    }
-                }
-                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    break;
-                }
-                Err(error) => {
-                    // Read error — keep the exact error for
-                    // `with_data_result` (`with_data` still sees EOF), then
-                    // request teardown.
-                    if let Some(cs) = self.driver.connections.get_mut(conn_index) {
-                        cs.read = ReadHalf::Error;
-                    }
-                    let generation = self.driver.connections.generation(conn_index);
-                    self.executor.fail_recv(conn_index, generation, error);
-                    self.driver.close_connection(conn_index);
-                    break;
-                }
-            }
         }
     }
 
@@ -1372,31 +1285,6 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                     return;
                 }
 
-                // Re-arm interest exactly once, here, when the outbound
-                // connection becomes established.
-                //
-                // Required, and found by deleting it: mio
-                // registers the stream while the connect is still in flight,
-                // and with edge-triggered epoll the readiness that matters
-                // arrives around establishment. Without a MOD at this point
-                // the first readable edge can be missed and the connection
-                // never delivers its response — every outbound echo test
-                // fails, which is how this came back.
-                //
-                // Once per connection is not the cost #395 is about: that was
-                // two `epoll_ctl(MOD)` on *every operation*, from toggling
-                // WRITABLE around each deferred send.
-                if let Some(stream) = self.driver.tcp_streams[idx].as_mut() {
-                    let _ = self.driver.poll.registry().reregister(
-                        stream,
-                        mio::Token(idx + 1),
-                        crate::backend::mio::driver::STREAM_INTEREST,
-                    );
-                }
-                if crate::backend::mio::driver::WRITABLE_ON_DEMAND {
-                    self.driver.writable[idx] = true;
-                }
-
                 // Set TCP_NODELAY if configured.
                 if self.driver.tcp_nodelay
                     && let Some(ref stream) = self.driver.tcp_streams[idx]
@@ -1404,11 +1292,52 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                     let _ = stream.set_nodelay(true);
                 }
 
+                let tls = self
+                    .driver
+                    .tls_table
+                    .as_ref()
+                    .is_some_and(|t| t.has(conn_index));
+                if !tls {
+                    // A plaintext connection: the stream moves to the
+                    // backend, which receives on it from here on.
+                    let handed = match self.driver.tcp_streams[idx].take() {
+                        Some(mut stream) => {
+                            let _ = self.driver.backend.registry().deregister(&mut stream);
+                            // SAFETY: `into_raw_fd` gave up the descriptor,
+                            // so the `OwnedFd` is its only owner.
+                            let fd = unsafe { OwnedFd::from_raw_fd(stream.into_raw_fd()) };
+                            self.driver.attach_recv_stream(conn_index, fd)
+                        }
+                        None => Err(io::Error::other("stream missing")),
+                    };
+                    if let Err(e) = handed {
+                        self.executor.wake_connect(conn_index, Err(e));
+                        self.driver.close_connection(conn_index);
+                        return;
+                    }
+                } else {
+                    // A TLS stream registered while its connect was in
+                    // flight is registered again once here, so epoll reports
+                    // readiness that arrived around establishment.
+                    //
+                    // Once per connection is not the cost #395 is about: that
+                    // was two `epoll_ctl(MOD)` on *every operation*, from
+                    // toggling WRITABLE around each deferred send.
+                    if let Some(stream) = self.driver.tcp_streams[idx].as_mut() {
+                        let _ = self.driver.backend.registry().reregister(
+                            stream,
+                            mio::Token(idx + 1),
+                            crate::backend::mio::driver::STREAM_INTEREST,
+                        );
+                    }
+                    if crate::backend::mio::driver::WRITABLE_ON_DEMAND {
+                        self.driver.writable[idx] = true;
+                    }
+                }
+
                 // TLS client path: flush ClientHello, don't wake connect waiter
                 // yet — wait for the TLS handshake to complete in handle_readable.
-                if let Some(ref mut tls_table) = self.driver.tls_table
-                    && tls_table.has(conn_index)
-                {
+                if tls && let Some(ref mut tls_table) = self.driver.tls_table {
                     crate::tls::flush_tls_output_mio_queued(
                         tls_table,
                         &mut self.driver.pending_sends[idx],
@@ -1428,7 +1357,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                     return;
                 }
 
-                cs.established = true;
+                if let Some(cs) = self.driver.connections.get_mut(conn_index) {
+                    cs.established = true;
+                }
                 metrics::CONNECTIONS_ACTIVE.increment();
             }
 
@@ -1456,12 +1387,182 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             && self.driver.writable[idx]
             && let Some(stream) = self.driver.tcp_streams[idx].as_mut()
         {
-            let _ = self.driver.poll.registry().reregister(
+            let _ = self.driver.backend.registry().reregister(
                 stream,
                 mio::Token(idx + 1),
                 crate::backend::mio::driver::STREAM_INTEREST,
             );
         }
+    }
+
+    /// Handle one completion of an operation the driver submitted to its
+    /// backend.
+    fn handle_completion(&mut self, completion: Completion) {
+        let (tag, conn_index, payload) = decode_user_data(completion.user_data);
+        match tag {
+            UD_RECV => self.complete_recv(payload, completion.result),
+            UD_HANGUP => self.complete_hangup(conn_index, payload, completion.result),
+            UD_WRITABLE => self.complete_writable(conn_index, payload, completion.result),
+            // Nothing waits on a `Close`: `finish_close` has released the
+            // slot.
+            UD_CLOSE => {}
+            _ => debug_assert!(false, "unknown completion {completion:?}"),
+        }
+    }
+
+    /// Whether connection `conn_index` is open with `generation`.
+    fn is_live(&self, conn_index: u32, generation: u32) -> bool {
+        self.driver
+            .connections
+            .get(conn_index)
+            .is_some_and(|c| c.generation == generation)
+    }
+
+    /// Record `err` for `conn_index`'s reader, whose connection the driver
+    /// closed, and wake it so its read resolves.
+    fn fail_reader(&mut self, conn_index: u32, err: io::Error) {
+        let generation = self.driver.connections.generation(conn_index);
+        self.executor.fail_recv(conn_index, generation, err);
+        self.executor.wake_recv(conn_index);
+    }
+
+    /// A read error, or a `Hangup` that failed: close the connection, and
+    /// keep the exact error for `with_data_result` (`with_data` still sees
+    /// EOF).
+    fn fail_read(&mut self, conn_index: u32, errno: i32) {
+        if let Some(cs) = self.driver.connections.get_mut(conn_index) {
+            cs.read = ReadHalf::Error;
+        }
+        let generation = self.driver.connections.generation(conn_index);
+        self.executor
+            .fail_recv(conn_index, generation, io::Error::from_raw_os_error(errno));
+        self.driver.close_connection(conn_index);
+    }
+
+    /// A `Recv` completed. Its buffer goes back to the connection's
+    /// accumulator with the bytes received, and the reader is woken; a
+    /// forward from the connection takes the bytes and arms the next `Recv`.
+    /// `0` is the peer's FIN, and an error closes the connection.
+    fn complete_recv(&mut self, slot: u32, result: i32) {
+        let Some(InFlightRecv {
+            conn_index,
+            generation,
+            buf,
+        }) = self.driver.recv_slots[slot as usize].take()
+        else {
+            debug_assert!(false, "a Recv completion for an empty slot {slot}");
+            return;
+        };
+        self.driver.recv_slots_free.push(slot);
+        let idx = conn_index as usize;
+        if !self.is_live(conn_index, generation)
+            || self.driver.backend_conns[idx].arm != (RecvArm::Recv { slot })
+        {
+            // The connection closed while the receive was in flight; its
+            // `Close` cancelled it.
+            self.driver.accumulators.recycle_direct(buf);
+            return;
+        }
+        self.driver.backend_conns[idx].arm = RecvArm::Idle;
+        let received = result.max(0) as usize;
+        if received > 0 {
+            metrics::BYTES.add(metrics::bytes::RECEIVED, received as u64);
+            // Before the bytes join the accumulator, while `recv_buffered`
+            // counts only the bytes the buffer held before.
+            self.driver.record_arrival(conn_index, received);
+        }
+        // SAFETY: the backend wrote `received` bytes into the buffer's spare
+        // capacity, behind its length.
+        unsafe {
+            self.driver
+                .accumulators
+                .attach_received(conn_index, buf, received)
+        };
+        let state = &mut self.driver.backend_conns[idx];
+        state.held = 0;
+        state.data_waiting = false;
+        // A `writable` future checks the socket again on any completion.
+        self.wake_writable(conn_index);
+        match result {
+            n if n > 0 => {
+                // A forward owns this connection's bytes: they go to the
+                // sink's send queue, and the next receive is armed now, or
+                // held while the sink is at `forward_hold_cap`.
+                if self.driver.forward_conn[idx].is_some() {
+                    if self.driver.forward_take_accumulated(conn_index).is_some() {
+                        self.executor.wake_recv(conn_index);
+                    }
+                    if self.driver.forward_conn[idx].is_some() {
+                        if let Some(err) = self.driver.arm_recv(conn_index, None) {
+                            self.fail_reader(conn_index, err);
+                        }
+                        return;
+                    }
+                }
+                self.executor.wake_recv(conn_index);
+                self.driver.queue_recv_idle(conn_index);
+            }
+            0 => {
+                // Peer FIN: the read half is finished and the connection
+                // stays open for its task. A parked read sees `0`.
+                self.finish_forward_at_eof(conn_index);
+                if let Some(cs) = self.driver.connections.get_mut(conn_index) {
+                    cs.note_eof(false);
+                }
+                self.executor.wake_recv(conn_index);
+            }
+            e if e == -libc::ECANCELED => {}
+            e => self.fail_read(conn_index, -e),
+        }
+    }
+
+    /// A `Hangup` completed: `1` reports bytes waiting, which a `Recv` takes
+    /// when a reader or a forward wants them; `0` reports the peer's FIN or
+    /// reset with nothing waiting, which a `Recv` armed at once tells apart
+    /// and reports to the reader.
+    fn complete_hangup(&mut self, conn_index: u32, generation: u32, result: i32) {
+        let idx = conn_index as usize;
+        if !self.is_live(conn_index, generation)
+            || self.driver.backend_conns[idx].arm != RecvArm::Hangup
+        {
+            return;
+        }
+        self.driver.backend_conns[idx].arm = RecvArm::Idle;
+        self.wake_writable(conn_index);
+        let arm = match result {
+            1 => {
+                self.driver.backend_conns[idx].data_waiting = true;
+                let forwarding = self.driver.forward_conn[idx].is_some();
+                self.executor.recv_waiters[idx] || forwarding
+            }
+            0 => true,
+            e if e == -libc::ECANCELED => false,
+            e => {
+                self.fail_read(conn_index, -e);
+                false
+            }
+        };
+        if arm {
+            let need = self.driver.backend_conns[idx].need;
+            if let Some(err) = self.driver.arm_recv(conn_index, need) {
+                self.fail_reader(conn_index, err);
+            }
+        }
+    }
+
+    /// A `Writable` completed: flush what is queued, and wake a `writable`
+    /// future. An error completion flushes too, so that the write reports
+    /// the error.
+    fn complete_writable(&mut self, conn_index: u32, generation: u32, result: i32) {
+        if !self.is_live(conn_index, generation) {
+            return;
+        }
+        self.driver.backend_conns[conn_index as usize].writable_armed = false;
+        if result == -libc::ECANCELED {
+            return;
+        }
+        self.handle_writable(conn_index);
+        self.wake_writable(conn_index);
     }
 
     /// Wake the task of a `writable` future waiting on `conn_index`, which
@@ -1724,7 +1825,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             // what is queued does not hold its close.
             let sends_drained = self.driver.pending_sends[idx].is_empty()
                 || self.driver.send_queues[idx].aborted
-                || self.driver.tcp_streams[idx].is_none()
+                || self.driver.stream_fd(idx).is_none()
                 || self.driver.send_queues[idx]
                     .close_notify_deadline
                     .is_some_and(|deadline| std::time::Instant::now() >= deadline);
@@ -2100,7 +2201,7 @@ mod tests {
     //! driver tests.
 
     use super::*;
-    use crate::backend::mio::driver::tests::{attach_conn, token};
+    use crate::backend::mio::driver::tests::{attach_backend_conn, attach_conn, token};
     use crate::config::ConfigBuilder;
 
     use std::future::Future;
@@ -3004,7 +3105,7 @@ mod tests {
             .expect("queue the accept");
         event_loop.drain_channels();
         assert!(
-            event_loop.driver.tcp_streams[conn_index as usize].is_some(),
+            event_loop.driver.recv_on_backend(conn_index),
             "the free list is LIFO, so the accept reused the same slot"
         );
         assert!(
@@ -3161,23 +3262,52 @@ mod tests {
     fn wait_for_bytes(el: &AsyncEventLoop<NoopHandler>, conn_index: u32, n: usize) {
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut peek = vec![0u8; n];
+        let fd = el
+            .driver
+            .stream_fd(conn_index as usize)
+            .expect("the connection has a stream");
         loop {
-            let stream = el.driver.tcp_streams[conn_index as usize]
-                .as_ref()
-                .expect("the connection has a stream");
-            match stream.peek(&mut peek) {
-                Ok(got) if got >= n => return,
-                Ok(_) => {}
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                Err(e) => panic!("peek: {e}"),
+            // SAFETY: `peek` outlives the call and holds `n` bytes.
+            let got = unsafe { libc::recv(fd, peek.as_mut_ptr().cast(), n, libc::MSG_PEEK) };
+            if got >= n as isize {
+                return;
             }
             assert!(Instant::now() < deadline, "the written bytes never arrived");
             std::thread::sleep(Duration::from_millis(1));
         }
     }
 
-    /// Write `data` from the client and read it in a batch whose time is
-    /// `time`. The socket must hold no unread bytes before the write.
+    /// Wait for the backend's completions, until at least one is ready.
+    fn wait_completions<H: AsyncEventHandler>(el: &mut AsyncEventLoop<H>) -> Vec<Completion> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut out = Vec::new();
+        while out.is_empty() {
+            assert!(Instant::now() < deadline, "no completion arrived");
+            el.driver
+                .backend
+                .wait(&mut out, Some(Duration::from_millis(10)))
+                .expect("wait");
+        }
+        out
+    }
+
+    /// Run the loop's wait and dispatch (`wait_for_io`) until `done`.
+    fn pump_until<H: AsyncEventHandler>(
+        el: &mut AsyncEventLoop<H>,
+        done: impl Fn(&AsyncEventLoop<H>) -> bool,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut buf = vec![0u8; 4096];
+        while !done(el) {
+            assert!(Instant::now() < deadline, "the loop never got there");
+            el.wait_for_io(Duration::from_millis(10), &mut buf)
+                .expect("wait_for_io");
+        }
+    }
+
+    /// Write `data` from the client and receive it on backend connection
+    /// `conn_index` in a batch whose time is `time`. The socket must hold
+    /// no unread bytes before the write.
     fn read_in_batch(
         el: &mut AsyncEventLoop<NoopHandler>,
         client: &mut std::net::TcpStream,
@@ -3188,9 +3318,12 @@ mod tests {
         use std::io::Write;
         client.write_all(data).expect("client write");
         wait_for_bytes(el, conn_index, data.len());
+        assert!(el.driver.arm_recv(conn_index, None).is_none());
+        let done = wait_completions(el);
         el.driver.recv_batch.begin_at(time);
-        let mut buf = vec![0u8; 4096];
-        el.handle_readable(conn_index, &mut buf, false);
+        for completion in done {
+            el.handle_completion(completion);
+        }
     }
 
     /// Read one `\n`-terminated line with `with_data` and return the
@@ -3217,7 +3350,7 @@ mod tests {
     fn reads_report_the_batch_that_read_each_byte() {
         let config = test_config();
         let (mut el, _wake) = test_loop(&config);
-        let (conn_index, mut client) = attach_conn(&mut el.driver);
+        let (conn_index, mut client) = attach_backend_conn(&mut el.driver);
         let ctx = ConnCtx::new(conn_index, el.driver.connections.generation(conn_index));
         let base = crate::recv::arrival::monotonic_ns();
 
@@ -3305,7 +3438,7 @@ mod tests {
     fn a_closed_slot_releases_its_arrival_log() {
         let config = test_config();
         let (mut el, _wake) = test_loop(&config);
-        let (conn_index, mut client) = attach_conn(&mut el.driver);
+        let (conn_index, mut client) = attach_backend_conn(&mut el.driver);
         read_in_batch(
             &mut el,
             &mut client,
@@ -3385,14 +3518,15 @@ mod tests {
         );
     }
 
-    /// A forward source re-read by `drain_forward_resumes` is read in a batch
-    /// of its own, not in the batch of the reads before the tasks ran.
+    /// A forward source resumed by `drain_forward_resumes` arms its `Recv`,
+    /// which completes in a batch of its own, not in the batch of the reads
+    /// before the tasks ran.
     #[test]
     fn a_forward_resume_begins_a_batch() {
         use std::io::Write;
         let config = test_config();
         let (mut el, _wake) = test_loop(&config);
-        let (source, mut client) = attach_conn(&mut el.driver);
+        let (source, mut client) = attach_backend_conn(&mut el.driver);
         let (sink, _sink_client) = attach_conn(&mut el.driver);
         el.driver.forward_conn[source as usize] =
             Some(crate::backend::mio::driver::MioForwardState {
@@ -3411,6 +3545,16 @@ mod tests {
         el.driver.mark_forward_resume(source);
         let mut buf = vec![0u8; 4096];
         assert!(el.drain_forward_resumes(&mut buf));
+        assert!(
+            matches!(
+                el.driver.backend_conns[source as usize].arm,
+                RecvArm::Recv { .. }
+            ),
+            "the resume armed the source's Recv"
+        );
+        pump_until(&mut el, |el| {
+            el.driver.arrival[source as usize].delivered() == 2
+        });
         assert_eq!(el.driver.arrival[source as usize].delivered(), 2);
         assert_eq!(el.driver.arrival[source as usize].len(), 2);
     }
@@ -3666,24 +3810,311 @@ mod tests {
         );
         assert!(!el.driver.pending_closes.contains(&conn_index));
         assert!(
-            el.driver.tcp_streams[conn_index as usize].is_some(),
+            el.driver.stream_fd(conn_index as usize).is_some(),
             "the stream is still held"
         );
     }
 
-    /// The peer's FIN finishes the read half and requests no close.
+    /// The peer's FIN finishes the read half and requests no close, with no
+    /// reader parked: the `Hangup` armed while nothing reads sees it, and
+    /// the `Recv` it arms reads the end of the stream.
     #[test]
     fn a_fin_finishes_the_read_half_and_requests_no_close() {
         let config = test_config();
         let (mut el, _wake) = test_loop(&config);
-        let (conn_index, client) = attach_conn(&mut el.driver);
+        let (conn_index, client) = attach_backend_conn(&mut el.driver);
         client
             .shutdown(std::net::Shutdown::Write)
             .expect("peer half-close");
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        let mut recv_buf = vec![0u8; 4096];
-        el.handle_readable(conn_index, &mut recv_buf, false);
+        pump_until(&mut el, |el| {
+            el.driver
+                .connections
+                .get(conn_index)
+                .is_some_and(|c| c.recv_finished())
+        });
         assert_half_open(&el, conn_index, false);
+    }
+
+    /// Bytes stay in the socket while no reader waits: the `Hangup` armed
+    /// while nothing reads reports them, and no `Recv` is armed until a
+    /// reader parks.
+    #[test]
+    fn bytes_stay_in_the_socket_until_a_reader_parks() {
+        use std::io::Write;
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, mut client) = attach_backend_conn(&mut el.driver);
+        let idx = conn_index as usize;
+        client.write_all(b"hello").expect("client write");
+        pump_until(&mut el, |el| el.driver.backend_conns[idx].data_waiting);
+        let mut buf = vec![0u8; 4096];
+        for _ in 0..3 {
+            el.wait_for_io(Duration::from_millis(5), &mut buf)
+                .expect("wait_for_io");
+        }
+        assert_eq!(el.driver.backend_conns[idx].arm, RecvArm::Idle);
+        assert!(
+            el.driver.accumulators.is_empty(conn_index),
+            "nothing read the bytes"
+        );
+        // A reader parks: its `Recv` takes them.
+        assert!(el.driver.arm_recv(conn_index, None).is_none());
+        pump_until(&mut el, |el| el.driver.accumulators.len(conn_index) == 5);
+    }
+
+    /// A reader that parks while the `Hangup` is in flight gets its `Recv`
+    /// when the `Hangup` reports bytes, with the `need` it parked with.
+    #[test]
+    fn a_hangup_that_reports_bytes_arms_the_parked_readers_recv() {
+        use std::io::Write;
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, mut client) = attach_backend_conn(&mut el.driver);
+        let idx = conn_index as usize;
+        // The start of a message, received.
+        client.write_all(&[1u8; 100]).expect("client write");
+        wait_for_bytes(&el, conn_index, 100);
+        assert!(el.driver.arm_recv(conn_index, None).is_none());
+        pump_until(&mut el, |el| el.driver.accumulators.len(conn_index) == 100);
+        // Nothing reads: the next wait arms the `Hangup`.
+        pump_until(&mut el, |el| {
+            el.driver.backend_conns[idx].arm == RecvArm::Hangup
+        });
+        // The parser asks for the rest of a 1 MiB message and parks.
+        let need = 1 << 20;
+        el.executor.recv_waiters[idx] = true;
+        assert!(el.driver.arm_recv(conn_index, Some(need)).is_none());
+        assert_eq!(el.driver.backend_conns[idx].arm, RecvArm::Hangup);
+        client.write_all(b"hello").expect("client write");
+        // The `Hangup`'s completion arms the `Recv`, which runs in the next
+        // wait.
+        pump_until(&mut el, |el| {
+            matches!(el.driver.backend_conns[idx].arm, RecvArm::Recv { .. })
+        });
+        let RecvArm::Recv { slot } = el.driver.backend_conns[idx].arm else {
+            unreachable!()
+        };
+        let room = el.driver.recv_slots[slot as usize]
+            .as_ref()
+            .map(|r| r.buf.capacity() - r.buf.len())
+            .expect("the Recv's buffer");
+        assert!(room >= need, "sized by the parked need: {room}");
+        pump_until(&mut el, |el| el.driver.accumulators.len(conn_index) == 105);
+    }
+
+    /// A parser's `NeedAtLeast` sizes the buffer the next `Recv` writes
+    /// into: room for the rest of the message.
+    #[test]
+    fn a_recv_armed_with_need_has_room_for_the_rest_of_the_message() {
+        use std::io::Write;
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, mut client) = attach_backend_conn(&mut el.driver);
+        let idx = conn_index as usize;
+        client.write_all(&[1u8; 100]).expect("client write");
+        wait_for_bytes(&el, conn_index, 100);
+        assert!(el.driver.arm_recv(conn_index, None).is_none());
+        pump_until(&mut el, |el| el.driver.accumulators.len(conn_index) == 100);
+        let need = 1 << 20;
+        assert!(el.driver.arm_recv(conn_index, Some(need)).is_none());
+        let RecvArm::Recv { slot } = el.driver.backend_conns[idx].arm else {
+            panic!("no Recv armed");
+        };
+        let inflight = el.driver.recv_slots[slot as usize]
+            .as_ref()
+            .expect("the Recv's buffer");
+        assert_eq!(inflight.buf.len(), 100, "the buffered bytes travel with it");
+        assert!(
+            inflight.buf.capacity() - inflight.buf.len() >= need,
+            "room for {need} more bytes: {}",
+            inflight.buf.capacity() - inflight.buf.len()
+        );
+        assert_eq!(el.driver.recv_buffered(conn_index), 100);
+    }
+
+    /// A forward whose sink is at `forward_hold_cap` holds its source: no
+    /// `Recv` is armed, and the source is queued for `drain_forward_resumes`,
+    /// which arms it once the sink drains.
+    #[test]
+    fn a_forward_over_the_hold_cap_holds_its_sources_recv() {
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (source, _client) = attach_backend_conn(&mut el.driver);
+        let (sink, _sink_client) = attach_conn(&mut el.driver);
+        el.driver.forward_conn[source as usize] =
+            Some(crate::backend::mio::driver::MioForwardState {
+                sink_index: sink,
+                sink_generation: el.driver.connections.generation(sink),
+                len: 1 << 20,
+                forwarded: 0,
+            });
+        el.driver.forward_feeder[sink as usize] = Some(source);
+        for _ in 0..el.driver.forward_hold_cap {
+            el.driver.pending_sends[sink as usize].push_back(
+                crate::backend::mio::driver::PendingSend::plain(vec![0u8; 8]),
+            );
+        }
+        assert!(el.driver.arm_recv(source, None).is_none());
+        assert_eq!(
+            el.driver.backend_conns[source as usize].arm,
+            RecvArm::Idle,
+            "a held source arms no Recv"
+        );
+        assert!(el.driver.forward_resume.contains(&source));
+        el.driver.clear_pending_sends(sink as usize, || {
+            io::Error::new(io::ErrorKind::ConnectionAborted, "test")
+        });
+        let mut buf = vec![0u8; 4096];
+        assert!(el.drain_forward_resumes(&mut buf));
+        assert!(matches!(
+            el.driver.backend_conns[source as usize].arm,
+            RecvArm::Recv { .. }
+        ));
+    }
+
+    /// A backend connection whose socket is full waits with a `Writable`,
+    /// whose completion flushes the rest once the peer reads.
+    #[test]
+    fn a_full_backend_socket_flushes_after_its_writable_completes() {
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, mut client) = attach_backend_conn(&mut el.driver);
+        let idx = conn_index as usize;
+        let len = 16 << 20;
+        el.driver.pending_sends[idx].push_back(crate::backend::mio::driver::PendingSend::plain(
+            vec![7u8; len],
+        ));
+        el.driver.mark_send_dirty(idx);
+        let (flushed, _) = el.driver.flush_sends(conn_index).expect("flush");
+        assert!(!flushed, "{len} bytes fill the socket");
+        assert!(el.driver.backend_conns[idx].writable_armed);
+        let reader = std::thread::spawn(move || {
+            let mut got = 0;
+            let mut buf = vec![0u8; 1 << 16];
+            while got < len {
+                got += client.read(&mut buf).expect("read");
+            }
+            got
+        });
+        pump_until(&mut el, |el| el.driver.pending_sends[idx].is_empty());
+        assert_eq!(reader.join().expect("reader"), len);
+    }
+
+    /// After the peer's FIN no receive is armed, so when the peer then resets
+    /// while a reply waits for room, the `Writable`'s error completion is what
+    /// reports it: the flush it triggers fails and closes the connection.
+    #[test]
+    fn a_reset_after_a_fin_while_a_writable_waits_closes_the_connection() {
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, client) = attach_backend_conn(&mut el.driver);
+        let idx = conn_index as usize;
+        client
+            .shutdown(std::net::Shutdown::Write)
+            .expect("peer half-close");
+        pump_until(&mut el, |el| {
+            el.driver
+                .connections
+                .get(conn_index)
+                .is_some_and(|c| c.recv_finished())
+        });
+        el.driver.pending_sends[idx].push_back(crate::backend::mio::driver::PendingSend::plain(
+            vec![7u8; 16 << 20],
+        ));
+        el.driver.mark_send_dirty(idx);
+        let (flushed, _) = el.driver.flush_sends(conn_index).expect("flush");
+        assert!(!flushed, "the reply fills the socket");
+        assert!(el.driver.backend_conns[idx].writable_armed);
+        let linger = libc::linger {
+            l_onoff: 1,
+            l_linger: 0,
+        };
+        let rc = unsafe {
+            libc::setsockopt(
+                std::os::fd::AsRawFd::as_raw_fd(&client),
+                libc::SOL_SOCKET,
+                libc::SO_LINGER,
+                (&raw const linger).cast(),
+                std::mem::size_of::<libc::linger>() as libc::socklen_t,
+            )
+        };
+        assert_eq!(rc, 0);
+        drop(client);
+        pump_until(&mut el, |el| {
+            el.driver
+                .connections
+                .get(conn_index)
+                .is_none_or(|c| c.close_requested())
+        });
+    }
+
+    /// A connection closed with a `Recv` in flight releases its slot at
+    /// once; the buffer stays in `recv_slots` until the cancelled `Recv`
+    /// completes, and that completion leaves the slot's next connection
+    /// alone.
+    #[test]
+    fn a_recv_in_flight_at_close_keeps_its_buffer_until_its_completion() {
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, _client) = attach_backend_conn(&mut el.driver);
+        assert!(el.driver.arm_recv(conn_index, None).is_none());
+        let RecvArm::Recv { slot } = el.driver.backend_conns[conn_index as usize].arm else {
+            panic!("no Recv armed");
+        };
+        el.driver.close_connection(conn_index);
+        el.drain_pending_closes();
+        assert!(el.driver.recv_slots[slot as usize].is_some());
+        let (next, _next_client) = attach_backend_conn(&mut el.driver);
+        assert_eq!(next, conn_index, "the free list is LIFO");
+        assert!(el.driver.arm_recv(next, None).is_none());
+        let armed = el.driver.backend_conns[next as usize].arm;
+        pump_until(&mut el, |el| el.driver.recv_slots[slot as usize].is_none());
+        assert_eq!(
+            el.driver.backend_conns[next as usize].arm, armed,
+            "the old completion left the next connection's Recv"
+        );
+    }
+
+    /// An event of a source the driver handles itself comes back through
+    /// `take_raw_events` to its handler: here a TLS connection's peer
+    /// sends close_notify, which finishes the read half.
+    #[test]
+    fn a_driver_owned_streams_event_reaches_its_handler() {
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, mut client) = attach_conn(&mut el.driver);
+        let mut peer = install_handshaked_tls(&mut el, conn_index);
+        std::io::Write::write_all(&mut client, &peer.close_notify()).expect("send the alert");
+        pump_until(&mut el, |el| {
+            el.driver
+                .connections
+                .get(conn_index)
+                .is_some_and(|c| c.recv_finished())
+        });
+        assert_half_open(&el, conn_index, false);
+    }
+
+    /// `is_recv_direct` is true for a plaintext connection the backend
+    /// receives on, and false for one the driver reads itself (a TLS one)
+    /// and for a stale handle.
+    #[test]
+    fn is_recv_direct_follows_the_backend() {
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (plain, _c1) = attach_backend_conn(&mut el.driver);
+        let (tls, _c2) = attach_conn(&mut el.driver);
+        let gen_plain = el.driver.connections.generation(plain);
+        let gen_tls = el.driver.connections.generation(tls);
+        let (p, t, stale) = in_poll(&mut el, || {
+            (
+                ConnCtx::new(plain, gen_plain).is_recv_direct(),
+                ConnCtx::new(tls, gen_tls).is_recv_direct(),
+                ConnCtx::new(plain, gen_plain.wrapping_add(1)).is_recv_direct(),
+            )
+        });
+        assert!(p, "a backend connection receives directly");
+        assert!(!t, "a connection the driver reads does not");
+        assert!(!stale, "a stale handle does not");
     }
 
     /// The client end of an already-handshaked TLS session whose server end
@@ -3754,7 +4185,7 @@ mod tests {
         std::io::Write::write_all(&mut client, &peer.close_notify()).expect("send the alert");
         std::thread::sleep(std::time::Duration::from_millis(20));
         let mut recv_buf = vec![0u8; 4096];
-        el.handle_readable(conn_index, &mut recv_buf, false);
+        el.handle_readable(conn_index, &mut recv_buf);
         assert_half_open(&el, conn_index, false);
         assert!(
             el.driver.tls_table.as_ref().unwrap().has(conn_index),
@@ -3775,7 +4206,7 @@ mod tests {
             .expect("peer half-close");
         std::thread::sleep(std::time::Duration::from_millis(20));
         let mut recv_buf = vec![0u8; 4096];
-        el.handle_readable(conn_index, &mut recv_buf, false);
+        el.handle_readable(conn_index, &mut recv_buf);
         assert_half_open(&el, conn_index, true);
     }
 
@@ -3799,7 +4230,7 @@ mod tests {
             .expect("peer half-close");
         std::thread::sleep(std::time::Duration::from_millis(20));
         let mut recv_buf = vec![0u8; 4096];
-        el.handle_readable(conn_index, &mut recv_buf, false);
+        el.handle_readable(conn_index, &mut recv_buf);
         conn_index
     }
 
@@ -3871,7 +4302,7 @@ mod tests {
     fn a_send_future_handed_off_by_a_task_alive_at_the_release_resolves_delivered() {
         let config = test_config();
         let (mut el, _wake) = test_loop_with_handler(&config, AliveHandoffHandler, None);
-        let (conn_index, mut client) = attach_conn(&mut el.driver);
+        let (conn_index, mut client) = attach_backend_conn(&mut el.driver);
         HANDOFF_RESULT.with(|c| *c.borrow_mut() = None);
 
         el.spawn_accept_task(conn_index);
@@ -3900,12 +4331,10 @@ mod tests {
         };
         assert_eq!(rc, 0, "setsockopt: {}", io::Error::last_os_error());
         drop(client);
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        let mut recv_buf = vec![0u8; 4096];
-        el.handle_readable(conn_index, &mut recv_buf, false);
+        pump_until(&mut el, |el| el.driver.pending_closes.contains(&conn_index));
         el.drain_pending_closes();
         assert!(
-            el.driver.tcp_streams[conn_index as usize].is_none(),
+            el.driver.stream_fd(conn_index as usize).is_none(),
             "the reset closed the connection and the close finalized"
         );
         assert!(

@@ -16,12 +16,13 @@ use std::collections::VecDeque;
 /// arrived.
 ///
 /// An arrival time is the time of the batch in which the worker handled the
-/// receive that delivered the byte: one pass over the reaped completions on
-/// io_uring, or over the readable sockets on mio. The time is read once per
-/// batch, at the first receive in it. On io_uring it is later than the
-/// kernel's receipt of the byte; on mio it can be earlier for a socket read
-/// late in the batch. For TLS, a byte arrives when the record that contains
-/// it is decrypted.
+/// receive that delivered the byte: one pass over the receive completions
+/// (on io_uring, and for a plaintext connection on mio), or over the readable
+/// TLS sockets on mio. The time is read once per batch, at the first receive
+/// in it. For a completion it is later than the kernel's receipt of the
+/// byte, by more for bytes that waited in the socket while no read was
+/// parked; for a TLS socket read late in a batch on mio it can be earlier.
+/// For TLS, a byte arrives when the record that contains it is decrypted.
 ///
 /// Times are nanoseconds on the clock [`monotonic_ns`] reads, so the time
 /// from a start stamped with it is one subtraction.

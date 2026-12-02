@@ -70,12 +70,10 @@ pub struct RecvAccumulator {
     /// consumed whole (`keep_spent`). `detach_for_recv` takes the allocation
     /// back from it when no slice of it is alive, instead of allocating a
     /// new receive buffer.
-    #[cfg(has_io_uring)]
     spent: Option<Bytes>,
     /// A direct connection's own buffer while `buf` is one borrowed from the
     /// worker's [`DirectPool`] for a message larger than it. `None` when
     /// `buf` is the connection's own.
-    #[cfg(has_io_uring)]
     own: Option<BytesMut>,
     /// Capacity of the first allocation after construction or
     /// [`release`](Self::release), made by the first `append`, or by the
@@ -108,9 +106,7 @@ impl RecvAccumulator {
             reserve_target: 0,
             largest_message: 0,
             grown: 0,
-            #[cfg(has_io_uring)]
             spent: None,
-            #[cfg(has_io_uring)]
             own: None,
             initial_capacity: capacity,
         }
@@ -324,10 +320,7 @@ impl RecvAccumulator {
         self.reserve_target = 0;
         self.largest_message = 0;
         self.grown = 0;
-        #[cfg(has_io_uring)]
-        {
-            self.spent = None;
-        }
+        self.spent = None;
     }
 
     /// Discard all data and the allocation. Called when a connection closes,
@@ -348,11 +341,8 @@ impl RecvAccumulator {
         self.reserve_target = 0;
         self.largest_message = 0;
         self.grown = 0;
-        #[cfg(has_io_uring)]
-        {
-            self.spent = None;
-            self.own = None;
-        }
+        self.spent = None;
+        self.own = None;
     }
 
     /// Return the current backing-buffer capacity. Test-only.
@@ -364,10 +354,8 @@ impl RecvAccumulator {
 
 /// Smallest buffer a direct connection borrows from its worker's
 /// [`DirectPool`]: 64 KiB.
-#[cfg(has_io_uring)]
 const DIRECT_BORROW_MIN: usize = 64 * 1024;
 /// Default for `ConfigBuilder::recv_direct_pool_max`: 16 MiB.
-#[cfg(has_io_uring)]
 pub(crate) const DIRECT_POOL_MAX_DEFAULT: usize = 16 << 20;
 
 /// The size of a new borrowed buffer for `n` bytes: at least
@@ -375,7 +363,6 @@ pub(crate) const DIRECT_POOL_MAX_DEFAULT: usize = 16 << 20;
 /// power of two (about 9% apart), so that messages of nearly the same size
 /// reuse each other's buffers; above 2 MiB, a multiple of 2 MiB, the size of a
 /// transparent huge page.
-#[cfg(has_io_uring)]
 fn direct_borrow_size(n: usize) -> usize {
     const HUGE_PAGE: usize = 2 << 20;
     if n <= DIRECT_BORROW_MIN {
@@ -395,7 +382,6 @@ fn direct_borrow_size(n: usize) -> usize {
 /// buffers are allocated at one of eight sizes per power of two up to 2 MiB
 /// and at multiples of 2 MiB above (`direct_borrow_size`); a buffer given
 /// back keeps the capacity it has.
-#[cfg(has_io_uring)]
 struct DirectPool {
     free: std::collections::BTreeMap<usize, Vec<BytesMut>>,
     free_bytes: usize,
@@ -403,7 +389,6 @@ struct DirectPool {
     max_free_bytes: usize,
 }
 
-#[cfg(has_io_uring)]
 impl DirectPool {
     fn new(max_free_bytes: usize) -> Self {
         DirectPool {
@@ -490,7 +475,6 @@ pub(crate) fn recv_cap_exceeded() -> std::io::Error {
 pub struct AccumulatorTable {
     accumulators: Vec<RecvAccumulator>,
     /// Buffers direct connections borrow for messages larger than their own.
-    #[cfg(has_io_uring)]
     direct_pool: DirectPool,
 }
 
@@ -511,7 +495,6 @@ impl AccumulatorTable {
         }
         AccumulatorTable {
             accumulators,
-            #[cfg(has_io_uring)]
             direct_pool: DirectPool::new(DIRECT_POOL_MAX_DEFAULT),
         }
     }
@@ -570,24 +553,19 @@ impl AccumulatorTable {
     /// Discard the accumulator's data and allocation at the given index.
     /// See [`RecvAccumulator::release`].
     pub fn release(&mut self, index: u32) {
-        #[cfg(has_io_uring)]
-        {
-            let acc = &mut self.accumulators[index as usize];
-            if acc.own.is_some() {
-                self.direct_pool.put(std::mem::take(&mut acc.buf));
-            }
+        let acc = &mut self.accumulators[index as usize];
+        if acc.own.is_some() {
+            self.direct_pool.put(std::mem::take(&mut acc.buf));
         }
         self.accumulators[index as usize].release();
     }
 
     /// Set the most bytes of free buffers the direct-receive pool keeps.
-    #[cfg(has_io_uring)]
     pub(crate) fn set_direct_pool_max(&mut self, bytes: usize) {
         self.direct_pool.max_free_bytes = bytes;
     }
 
     /// Give a direct receive's buffer whose connection is gone to the pool.
-    #[cfg(has_io_uring)]
     pub(crate) fn recycle_direct(&mut self, buf: BytesMut) {
         self.direct_pool.put(buf);
     }
@@ -733,7 +711,6 @@ impl AccumulatorTable {
     /// a remainder the parser kept no slice of is received behind in place,
     /// and a view the parser consumed whole (`keep_spent`) gives its
     /// allocation back when no slice of it is alive.
-    #[cfg(has_io_uring)]
     pub(crate) fn detach_for_recv(
         &mut self,
         index: u32,
@@ -846,13 +823,11 @@ impl AccumulatorTable {
 
     /// Keep `consumed`, a frozen view a direct connection's parser consumed
     /// whole, for `detach_for_recv` to take its allocation back.
-    #[cfg(has_io_uring)]
     pub(crate) fn keep_spent(&mut self, index: u32, consumed: Bytes) {
         self.accumulators[index as usize].spent = Some(consumed);
     }
 
     /// Record that a parser consumed a message of `n` bytes in one call.
-    #[cfg(has_io_uring)]
     pub(crate) fn note_consumed(&mut self, index: u32, n: usize) {
         let acc = &mut self.accumulators[index as usize];
         acc.largest_message = acc.largest_message.max(n);
@@ -865,7 +840,6 @@ impl AccumulatorTable {
     ///
     /// The kernel must have written `received` initialized bytes into `buf`'s
     /// spare capacity, starting at `buf.len()`.
-    #[cfg(has_io_uring)]
     pub(crate) unsafe fn attach_received(
         &mut self,
         index: u32,
@@ -929,7 +903,6 @@ impl AccumulatorTable {
 #[cfg(test)]
 mod tests {
 
-    #[cfg(has_io_uring)]
     #[test]
     fn borrowed_buffer_sizes_round_to_steps_and_huge_pages() {
         assert_eq!(direct_borrow_size(1), 64 * 1024);
@@ -941,7 +914,6 @@ mod tests {
         assert_eq!(direct_borrow_size((100 << 20) + 13), 102 << 20);
     }
 
-    #[cfg(has_io_uring)]
     #[test]
     fn the_pool_reuses_a_fitting_buffer_and_keeps_at_most_its_cap() {
         // Room for the 4 MiB buffer and less than another 1 MiB.
@@ -974,7 +946,6 @@ mod tests {
         assert_eq!(pool.free_bytes, 0);
     }
 
-    #[cfg(has_io_uring)]
     #[test]
     fn a_direct_connection_returns_a_borrowed_buffer_when_nothing_is_buffered() {
         let mut table = AccumulatorTable::new(1, 4096);
@@ -1014,7 +985,6 @@ mod tests {
     /// known length buffered grows to the receive size, not to double its
     /// capacity: here the buffered bytes move to the front of the same
     /// allocation.
-    #[cfg(has_io_uring)]
     #[test]
     fn a_borrowed_buffer_grows_to_the_receive_size() {
         let mut table = AccumulatorTable::new(1, 4096);
@@ -1065,7 +1035,6 @@ mod tests {
     /// value from the same buffer goes into a borrowed buffer, so once it is
     /// consumed the idle connection is back to its own buffer and the large
     /// one is in the pool.
-    #[cfg(has_io_uring)]
     #[test]
     fn a_held_value_does_not_leave_a_large_own_buffer() {
         let mut table = AccumulatorTable::new(1, 4096);
@@ -1111,7 +1080,6 @@ mod tests {
 
     /// A connection's first direct receive allocates the region, or the
     /// initial capacity when that is larger and at most twice the region.
-    #[cfg(has_io_uring)]
     #[test]
     fn the_first_direct_receive_allocates_the_region_or_the_initial_capacity() {
         let region = 32 * 1024;
@@ -1133,7 +1101,6 @@ mod tests {
     /// An own buffer larger than twice the region goes to the pool when
     /// nothing is buffered, and the connection receives into a buffer of
     /// the region.
-    #[cfg(has_io_uring)]
     #[test]
     fn an_idle_connection_gives_a_large_own_buffer_to_the_pool() {
         let mut table = AccumulatorTable::new(1, 4096);

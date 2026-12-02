@@ -2721,8 +2721,11 @@ pub(crate) struct DriverCtx<'a> {
         &'a mut Vec<std::collections::VecDeque<crate::backend::mio::driver::PendingSend>>,
     /// Per-connection mio TcpStream storage (for connect / shutdown_write).
     pub(crate) tcp_streams: &'a mut Vec<Option<mio::net::TcpStream>>,
-    /// Mio poll instance (for registering new connections).
-    pub(crate) poll: &'a mut mio::Poll,
+    /// Per connection: its stream on the backend, when the backend receives
+    /// on it (for shutdown_write).
+    pub(crate) backend_conns: &'a [crate::backend::mio::driver::BackendConn],
+    /// The backend's registry (for registering new connections).
+    pub(crate) registry: &'a mio::Registry,
     pub(crate) pending_closes: &'a mut Vec<u32>,
     /// Per-connection writable flag.
     pub(crate) writable: &'a mut Vec<bool>,
@@ -3128,8 +3131,10 @@ impl<'a> DriverCtx<'a> {
         }
         if self.pending_sends[idx].is_empty() {
             cs.write = crate::connection::WriteHalf::Shutdown;
-            if let Some(stream) = self.tcp_streams[idx].as_mut()
-                && stream.shutdown(std::net::Shutdown::Write).is_err()
+            if let Some(fd) =
+                crate::backend::mio::driver::stream_raw_fd(self.tcp_streams, self.backend_conns, idx)
+                // SAFETY: `fd` is the connection's open socket.
+                && unsafe { libc::shutdown(fd, libc::SHUT_WR) } < 0
             {
                 crate::metrics::CONNECTIONS.increment(crate::metrics::conn::SHUTDOWN_FAILED);
             }
@@ -3162,7 +3167,7 @@ impl<'a> DriverCtx<'a> {
         };
 
         let token = mio::Token(conn_index as usize + 1);
-        if let Err(e) = self.poll.registry().register(
+        if let Err(e) = self.registry.register(
             &mut mio_stream,
             token,
             crate::backend::mio::driver::CONNECT_INTEREST,

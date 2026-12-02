@@ -99,6 +99,7 @@ macro_rules! contract_tests {
             close_with_reset_resets_the_peer,
             shutdown_write_sends_a_fin_after_earlier_bytes,
             hangup_reports_bytes_with_1_or_waits_for_the_fin,
+            recv_after_a_hangup_with_1_returns_the_bytes,
             recv_reports_a_peer_reset,
             hangup_completes_with_0_on_a_peer_reset,
             recv_after_a_hangup_on_a_peer_reset_reports_the_reset,
@@ -533,6 +534,49 @@ pub(crate) fn hangup_reports_bytes_with_1_or_waits_for_the_fin<H: Harness>(h: &m
         let r = find(&out, 1).1.result;
         assert!(r == 0 || r == 1, "{out:?}");
     }
+    finish(b, &mut out);
+}
+
+/// A `Hangup` that completes with 1 leaves the bytes for the next `Recv`,
+/// which returns them, in order.
+pub(crate) fn recv_after_a_hangup_with_1_returns_the_bytes<H: Harness>(h: &mut H) {
+    let mut buf = [0u8; 16];
+    let mut got = Vec::new();
+    let mut out = Vec::new();
+    let mut b = h.setup();
+    let (fd, mut peer) = h.stream(&mut b);
+    h.peer_write(&mut b, &mut peer, b"data");
+    unsafe { b.submit(Op::Hangup { fd }, 1).unwrap() };
+    let t = Instant::now();
+    while t.elapsed() < QUIET && !has(&out, 1) {
+        b.wait(&mut out, Some(Duration::from_millis(10))).unwrap();
+    }
+    if !has(&out, 1) {
+        // A backend may wait for the FIN behind the bytes.
+        h.peer_close(&mut b, &mut peer);
+        wait_for(h, &mut b, &mut out, no_pump, |o| has(o, 1));
+    }
+    assert_eq!(find(&out, 1).1.result, 1, "bytes were waiting: {out:?}");
+    let mut ud = 2;
+    while got.len() < 4 {
+        unsafe {
+            b.submit(
+                Op::Recv {
+                    fd,
+                    buf: buf.as_mut_ptr(),
+                    len: buf.len() as u32,
+                },
+                ud,
+            )
+            .unwrap()
+        };
+        wait_for(h, &mut b, &mut out, no_pump, |o| has(o, ud));
+        let r = find(&out, ud).1.result;
+        assert!(r > 0, "the Recv after the Hangup returned {r}: {out:?}");
+        got.extend_from_slice(&buf[..r as usize]);
+        ud += 1;
+    }
+    assert_eq!(got, b"data");
     finish(b, &mut out);
 }
 
