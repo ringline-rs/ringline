@@ -4299,10 +4299,10 @@ struct WritableFuture {
     generation: u32,
     /// The future's task is registered as the connection's `writable_task`.
     waiting: bool,
-    /// io_uring: the future has started its wait on the socket, with nothing
-    /// queued or waiting for room on the connection: it armed or joined the
-    /// connection's poll, or armed a probe.
-    #[cfg_attr(not(has_io_uring), allow(dead_code))]
+    /// The future has started its wait on the socket, with nothing queued or
+    /// waiting for room on the connection: on io_uring it armed or joined
+    /// the connection's poll, or armed a probe; on mio it armed or joined
+    /// the connection's `Writable`.
     armed: bool,
     /// io_uring: the future got `Recheck`: a send that waited for room, or
     /// one parked on a retry list, went into the kernel. Until the future
@@ -4459,6 +4459,13 @@ impl WritableFuture {
         #[cfg(has_io_uring)]
         if matches!(state.writable_event, Some((owner, _)) if Some(owner) == task) {
             state.writable_event = None;
+        }
+        #[cfg(not(has_io_uring))]
+        {
+            let conn = &mut driver.backend_conns[self.conn_index as usize];
+            if matches!(conn.writable_event, Some((owner, _)) if Some(owner) == task) {
+                conn.writable_event = None;
+            }
         }
     }
 }
@@ -4651,51 +4658,47 @@ impl Future for WritableFuture {
             #[cfg(not(has_io_uring))]
             {
                 let ci = this.conn_index as usize;
-                // Bytes queued go first: until they are written the
-                // connection is not writable. The flush that empties the
-                // queue wakes the task.
-                if !driver.pending_sends[ci].is_empty() {
+                // Bytes queued or in flight go first: until the backend has
+                // taken them the connection is not writable. The completion
+                // that leaves none wakes the task.
+                if driver.sends_outstanding(ci) {
+                    this.armed = false;
                     this.register(driver, task, true);
                     return pending(cx);
                 }
-                let Some(fd) = driver.stream_fd(ci) else {
+                let state = &mut driver.backend_conns[ci];
+                let ours =
+                    matches!(state.writable_event, Some((owner, _)) if Some(owner) == this.task);
+                if ours && let Some((_, result)) = state.writable_event.take() {
+                    this.stop_waiting(driver);
+                    if result >= 0 {
+                        return Poll::Ready(Ok(()));
+                    }
+                    let e =
+                        writable_error(driver, executor, this.conn_index, this.generation, -result);
+                    return Poll::Ready(Err(e));
+                }
+                // The `Writable` this future armed or joined is still in
+                // flight; its completion wakes the task.
+                if this.armed
+                    && driver.backend_conns[ci].send
+                        == crate::backend::mio::driver::SendSide::Writable
+                {
+                    this.register(driver, task, false);
+                    return pending(cx);
+                }
+                // Start the wait on the socket with a `Writable`, or join the
+                // one in flight. A send-side operation that is not a send
+                // (`ShutdownWrite`) ends the write half, which the refusal
+                // above reports.
+                if !driver.want_writable(this.conn_index) {
                     this.stop_waiting(driver);
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::NotConnected,
                         "connection closed",
                     )));
-                };
-                let mut pfd = libc::pollfd {
-                    fd,
-                    events: libc::POLLOUT,
-                    revents: 0,
-                };
-                // SAFETY: one valid `pollfd` for the call, and a zero timeout.
-                let n = unsafe { libc::poll(&mut pfd, 1, 0) };
-                if n < 0 {
-                    this.stop_waiting(driver);
-                    return Poll::Ready(Err(io::Error::last_os_error()));
                 }
-                let revents = pfd.revents;
-                if revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
-                    let errno = if revents & libc::POLLHUP != 0 && revents & libc::POLLERR == 0 {
-                        libc::EPIPE
-                    } else {
-                        libc::ECONNRESET
-                    };
-                    let e =
-                        writable_error(driver, executor, this.conn_index, this.generation, errno);
-                    this.stop_waiting(driver);
-                    return Poll::Ready(Err(e));
-                }
-                if revents & libc::POLLOUT != 0 {
-                    this.stop_waiting(driver);
-                    return Poll::Ready(Ok(()));
-                }
-                // The connection waits with a `Writable`, whose completion
-                // wakes the task.
-                driver.writable[ci] = false;
-                driver.want_writable(this.conn_index);
+                this.armed = true;
                 this.register(driver, task, false);
                 pending(cx)
             }

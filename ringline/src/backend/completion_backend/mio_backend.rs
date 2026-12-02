@@ -84,7 +84,7 @@ use mio::event::Event;
 use mio::{Events, Interest, Poll, Registry, Token};
 
 use super::{Caps, Completion, CompletionBackend, FdKind, Limits, Op, Wake};
-use crate::backend::mio::driver::{MIO_POLL_SELECTOR, write_iovecs};
+use crate::backend::mio::driver::MIO_POLL_SELECTOR;
 
 /// The first token the backend uses: its waker's. Descriptor tokens follow
 /// (see [`MioBackend::managed_tokens`]).
@@ -246,6 +246,8 @@ pub(crate) struct MioBackend {
     hangup_staging: bool,
     /// Where a staging `Hangup` reads, [`STAGE_LEN`] bytes once allocated.
     stage_scratch: Box<[u8]>,
+    /// The last `wait` returned completions without polling for events.
+    skipped_poll: bool,
 }
 
 fn errno() -> i32 {
@@ -295,7 +297,7 @@ fn set_linger_zero(fd: RawFd) {
 
 /// Apple sockets: `write_iovecs` uses `writev`, which cannot carry
 /// `MSG_NOSIGNAL`, so a write after a reset would raise SIGPIPE without
-/// `SO_NOSIGPIPE`, as the mio driver sets on its sockets.
+/// `SO_NOSIGPIPE`.
 #[cfg(target_vendor = "apple")]
 fn set_nosigpipe(fd: RawFd) {
     let on: libc::c_int = 1;
@@ -313,6 +315,32 @@ fn set_nosigpipe(fd: RawFd) {
 
 #[cfg(not(target_vendor = "apple"))]
 fn set_nosigpipe(_fd: RawFd) {}
+
+/// Write `iovecs` to the socket `fd` in one call, without raising SIGPIPE when
+/// the socket's write side is shut down or the peer has reset it.
+///
+/// On Linux and Android this is `sendmsg` with `MSG_NOSIGNAL`, so the write
+/// fails with `EPIPE` instead. `writev` cannot carry the flag. Elsewhere it is
+/// `writev`. Apple sockets are protected with `SO_NOSIGPIPE`, which
+/// `register` sets, as std and mio do. Hermit has neither `sendmsg` nor
+/// signals. Other Unix targets are not protected.
+fn write_iovecs(fd: RawFd, iovecs: &[libc::iovec]) -> isize {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        // SAFETY: a zeroed `msghdr` is valid (no name, no control data).
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_iov = iovecs.as_ptr() as *mut libc::iovec;
+        msg.msg_iovlen = iovecs.len() as _;
+        // SAFETY: every iovec points into an operation's buffer, which
+        // outlives the call.
+        unsafe { libc::sendmsg(fd, &msg, libc::MSG_NOSIGNAL) }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        // SAFETY: as above.
+        unsafe { libc::writev(fd, iovecs.as_ptr(), iovecs.len() as _) }
+    }
+}
 
 /// Write the bytes of `iov` after the first `skip`, in one call of at most
 /// `IOV_BATCH` slices. `Err` carries the errno.
@@ -878,6 +906,7 @@ impl CompletionBackend for MioBackend {
             drained: false,
             hangup_staging: HANGUP_STAGING,
             stage_scratch: Box::default(),
+            skipped_poll: false,
         })
     }
 
@@ -1020,9 +1049,19 @@ impl CompletionBackend for MioBackend {
         }
     }
 
+    /// Completions that the operations started here produce at once (a send
+    /// to a socket with room) are returned without a poll for events, unless
+    /// the previous `wait` returned that way too: a worker that submits on
+    /// every pass still polls on every other one.
     fn wait(&mut self, out: &mut Vec<Completion>, timeout: Option<Duration>) -> io::Result<()> {
         debug_assert!(!self.drained, "wait after drain (contract 8)");
         self.advance_dirty();
+        if !self.ready.is_empty() && !self.skipped_poll {
+            self.skipped_poll = true;
+            self.collect(out);
+            return Ok(());
+        }
+        self.skipped_poll = false;
         let timeout = if self.ready.is_empty() && self.raw.is_empty() {
             timeout
         } else {

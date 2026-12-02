@@ -22,8 +22,8 @@ use crate::backend::completion_backend::mio_backend::Readiness;
 use crate::backend::completion_backend::{Completion, CompletionBackend, Op};
 
 use super::driver::{
-    InFlightRecv, RecvArm, RecvBuf, UD_CLOSE, UD_HANGUP, UD_RECV, UD_WRITABLE, WAKE_TOKEN,
-    decode_user_data, encode_user_data,
+    InFlightRecv, PendingSend, RecvArm, RecvBuf, SendSide, UD_CLOSE, UD_HANGUP, UD_RECV, UD_SEND,
+    UD_SHUTDOWN, UD_WRITABLE, WAKE_TOKEN, decode_user_data, encode_user_data,
 };
 
 /// Mio-based event loop (one per worker thread).
@@ -306,30 +306,26 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             // 2. Compute poll timeout from nearest timer deadline. Don't
             // block at all while tasks are already runnable (woken after the
             // iteration's last poll of ready tasks: self-wakes it collected,
-            // tasks woken from on_tick or by step 8's teardown)
-            // or while a writable connection has sends queued: a send
-            // queued by a task re-polled after the last flush would
-            // otherwise wait out the timeout. A connection whose socket is
-            // full stays queued too, but waits for its writable event.
+            // tasks woken from on_tick or by step 8's teardown). Sends queued
+            // since the last wait need no zero timeout: `wait_for_io`
+            // submits them, and the backend starts them before it blocks.
             // First release what futures dropped by `drain_pending_closes`
             // queued, so an idle worker does not hold it until its next
             // event, and a released timer no longer sets the timeout.
             crate::fs::release_orphans(&mut self.driver, &mut self.executor);
             self.executor.collect_wakeups();
-            let flushable = self
-                .driver
-                .sends_dirty
-                .iter()
-                .any(|&i| self.driver.writable[i as usize]);
-            let timeout = if self.executor.ready_queue.is_empty() && !flushable {
+            let timeout = if self.executor.ready_queue.is_empty() {
                 self.compute_poll_timeout()
             } else {
                 Duration::ZERO
             };
 
-            // 3. and 4. Wait for completions and for the events of the
-            // driver's own sources, and handle them.
+            // 3. and 4. Submit queued sends, wait for completions and for
+            // the events of the driver's own sources, and handle them. The
+            // sends the completions settled are delivered before step 6
+            // polls the tasks that await them.
             self.wait_for_io(timeout)?;
+            self.deliver_settled_sends();
 
             // 5. Drain cross-thread channels unconditionally (not just on wake
             //    events). On macOS/kqueue, SourceFd edge-triggered semantics can
@@ -348,26 +344,17 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             // poll for I/O events.
             crate::fs::release_orphans(&mut self.driver, &mut self.executor);
 
-            // 6a. Flush pending sends queued during task polling, then
-            // deliver the completions that flushing produced (completions
-            // are recorded when bytes reach the socket, so flush must run
-            // first or every awaited send waits an extra iteration).
-            self.flush_all_pending_sends();
+            // 6a. Deliver the sends settled during task polling (an empty
+            // send, or one failed at the slot's reuse) and poll the tasks
+            // they woke. Queued sends are submitted before the next wait.
             self.drain_send_completions();
 
             // 6a-bis. A forwarding source held because its sink was backed up
-            // (no `Recv` armed on it) is resumed deliberately once the flush
-            // above drained the sink: nothing else reports that.
-            //
-            // This alternates rather than running once: a source's
-            // accumulated bytes queue more on the sink, and nothing else will
-            // wake the loop for bytes we queued ourselves. It ends when every
-            // waiting source is resumed or held again on a sink the flush
-            // could not empty.
-            while self.drain_forward_resumes() {
-                self.flush_all_pending_sends();
-                self.drain_send_completions();
-            }
+            // (no `Recv` armed on it) is resumed deliberately once the sink's
+            // sends completed (step 4): nothing else reports that. What a
+            // resumed source queues on its sink is submitted before the next
+            // wait.
+            self.drain_forward_resumes();
 
             // 6b. Finish teardown of connections closed during this
             // iteration: executor cleanup (parked futures, waiter flags)
@@ -403,19 +390,18 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
 
             self.report_drop_panics();
 
-            // 8. Flush any sends queued by on_tick, deliver their
-            // completions, and finish any closes it triggered.
-            self.flush_all_pending_sends();
+            // 8. Deliver the sends settled by on_tick, and finish any closes
+            // it triggered.
             self.drain_send_completions();
             self.finalize_closes();
 
             // 8a. One send-capacity wake per iteration. A copy-pool permit
-            // can come back at many points above — `handle_writable`'s
-            // flush (4), either `flush_all_pending_sends` (6a, 8), a
-            // `clear_pending_sends` from an accept-time slot reuse (4), a
-            // write error, a task's own send (6), or `finish_close` inside
-            // either `drain_pending_closes` (6b, 8) — and each of those sets
-            // `capacity_released` rather than touching the executor.
+            // can come back at many points above — a send's completion (4),
+            // a `clear_pending_sends` from an accept-time slot reuse (4), a
+            // write error (4), a task's own send (6), or `finish_close`
+            // inside either `drain_pending_closes` (6b, 8) — and each of
+            // those sets `capacity_released` rather than touching the
+            // executor.
             //
             // This is the single point that covers all of them, including
             // both `drain_send_completions` call sites: it is the last
@@ -436,6 +422,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
 
             // 9. Check shutdown.
             if self.driver.shutdown_local || self.driver.shutdown_flag.load(Ordering::Relaxed) {
+                self.send_queued_at_exit();
                 self.driver.drain_disk_io_at_exit();
                 self.driver.count_out_open_connections();
                 return Ok(());
@@ -443,17 +430,39 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         }
     }
 
-    /// Steps 3 and 4 of the run loop: arm a `Hangup` on each backend
+    /// At exit, write what the sockets take now of the connections' queued
+    /// sends, as io_uring's `run_shutdown` submits each connection's queue
+    /// ahead of its `Close`: zero-timeout waits while a connection has a
+    /// send to submit, at most `EXIT_SEND_PASSES` of them. A send still
+    /// waiting for room is cancelled when the driver drops, and its peer
+    /// reads a truncated stream.
+    fn send_queued_at_exit(&mut self) {
+        const EXIT_SEND_PASSES: usize = 64;
+        for _ in 0..EXIT_SEND_PASSES {
+            if self.driver.sends_dirty.is_empty() {
+                break;
+            }
+            if self.wait_for_io(Duration::ZERO).is_err() {
+                break;
+            }
+        }
+    }
+
+    /// Steps 3 and 4 of the run loop: submit the send-side operations of
+    /// the connections with queued sends, arm a `Hangup` on each backend
     /// connection whose receive side went idle and that no reader armed a
     /// `Recv` on since, wait up to `timeout` for completions and for the
     /// events of the driver's own sources, then handle the events and the
-    /// completions.
+    /// completions, and mark the sends that waited for room.
     fn wait_for_io(&mut self, timeout: Duration) -> Result<(), crate::error::Error> {
+        self.driver.submit_dirty_sends();
         self.driver.arm_hangups();
+        let mut submitted = std::mem::take(&mut self.driver.sends_submitted);
         let mut completions = std::mem::take(&mut self.completions);
         completions.clear();
         if let Err(e) = self.driver.backend.wait(&mut completions, Some(timeout)) {
             self.completions = completions;
+            self.driver.sends_submitted = submitted;
             return Err(crate::error::Error::Io(e));
         }
         #[cfg(test)]
@@ -517,12 +526,12 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                         .get(conn_index)
                         .is_some_and(|cs| matches!(cs.lifecycle, Lifecycle::Connecting));
                     // Only a connecting stream is the driver's own. Writable
-                    // (or error — handle_writable reads SO_ERROR) resolves
+                    // (or error — handle_connect_ready reads SO_ERROR) resolves
                     // the connect: it hands the stream to the backend, which
                     // then reads a server-speaks-first greeting or a TLS
                     // connection's handshake.
                     if connecting && (writable || is_err) {
-                        self.handle_writable(conn_index);
+                        self.handle_connect_ready(conn_index);
                     }
                 }
             }
@@ -533,6 +542,11 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             self.handle_completion(completion);
         }
         self.completions = completions;
+        self.driver.note_sends_waited(&mut submitted);
+        // Keep the allocation; nothing submitted a send since the take.
+        if self.driver.sends_submitted.is_empty() {
+            self.driver.sends_submitted = submitted;
+        }
         Ok(())
     }
 
@@ -617,26 +631,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             cs.listener = Some(listener);
         }
 
-        // Convert raw fd to mio TcpStream.
+        // The backend makes the stream nonblocking and, on Apple targets,
+        // sets `SO_NOSIGPIPE` when it registers it.
         let std_stream = unsafe { std::net::TcpStream::from_raw_fd(raw_fd) };
-        std_stream.set_nonblocking(true).ok();
-        // Apple targets: the flush uses `writev`, which cannot carry
-        // `MSG_NOSIGNAL`, so set `SO_NOSIGPIPE`, as std and mio do. Without
-        // it a write after `shutdown_write` raises SIGPIPE (`write_iovecs`).
-        #[cfg(target_vendor = "apple")]
-        {
-            let on: libc::c_int = 1;
-            // SAFETY: `raw_fd` is the socket `std_stream` owns.
-            unsafe {
-                libc::setsockopt(
-                    raw_fd,
-                    libc::SOL_SOCKET,
-                    libc::SO_NOSIGPIPE,
-                    &on as *const _ as *const libc::c_void,
-                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-                );
-            }
-        }
         if self.driver.tcp_nodelay {
             std_stream.set_nodelay(true).ok();
         }
@@ -894,6 +891,11 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// `err` to a reader parked on `with_data_result`, as a failed socket
     /// read is reported. `read` is set first, so the close reads as a
     /// failure and not as the peer's close.
+    ///
+    /// A `writable` gate is woken too: one waiting behind queued sends has
+    /// no `Writable` whose completion would wake it, and `finalize_closes`
+    /// polls it before the close drops the connection's task, so it
+    /// resolves with the recorded error.
     fn abort_connection(&mut self, conn_index: u32, err: io::Error) {
         let generation = self.driver.connections.generation(conn_index);
         if let Some(cs) = self.driver.connections.get_mut(conn_index) {
@@ -901,6 +903,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         }
         self.executor.fail_recv(conn_index, generation, err);
         self.driver.close_connection(conn_index);
+        self.wake_writable(conn_index);
     }
 
     /// Resume sources whose sink queue has drained below the cap: arm the
@@ -1008,11 +1011,12 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         // SAFETY: the receive came from `tls_recv_arm` for this connection,
         // and the backend wrote `received` bytes at its target, within the
         // length it was armed with.
+        let mut out = std::mem::take(&mut self.driver.tls_out);
         let tls_result = unsafe {
             crate::tls::feed_tls_received_mio(
                 tls_table,
                 &mut self.driver.accumulators,
-                &mut self.driver.pending_sends[idx],
+                &mut out,
                 conn_index,
                 buf,
                 received,
@@ -1020,12 +1024,11 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         };
         self.driver
             .arrival_feed_end(conn_index, buffered_before_feed);
-        // The feed queues handshake output and alerts on `pending_sends`
-        // directly (not via DriverCtx), so uphold the dirty invariant here or
-        // the flush pass never visits it.
-        if !self.driver.pending_sends[idx].is_empty() {
-            self.driver.mark_send_dirty(idx);
+        // Handshake output and alerts go out behind what is queued.
+        for bytes in out.drain(..) {
+            self.driver.queue_send(idx, PendingSend::plain(bytes));
         }
+        self.driver.tls_out = out;
         self.apply_tls_recv_result(conn_index, tls_result);
         if !self.is_live(conn_index, generation) {
             return;
@@ -1148,11 +1151,11 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         }
     }
 
-    /// Handle a connection becoming writable: detect connect completion or flush pending sends.
-    fn handle_writable(&mut self, conn_index: u32) {
+    /// Handle a connecting stream's writable or error event: the connect
+    /// completed or failed.
+    fn handle_connect_ready(&mut self, conn_index: u32) {
         let idx = conn_index as usize;
 
-        // Check if this is a connecting socket completing its connect.
         if let Some(cs) = self.driver.connections.get_mut(conn_index)
             && matches!(cs.lifecycle, Lifecycle::Connecting)
         {
@@ -1214,19 +1217,16 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                     return;
                 }
 
-                // TLS client path: flush ClientHello and arm the receive for
-                // the server's flight; the connect waiter is woken when the
-                // handshake completes (`apply_tls_recv_result`).
+                // TLS client path: queue the ClientHello and arm the receive
+                // for the server's flight; the connect waiter is woken when
+                // the handshake completes (`apply_tls_recv_result`).
                 if tls && let Some(ref mut tls_table) = self.driver.tls_table {
-                    crate::tls::flush_tls_output_mio_queued(
-                        tls_table,
-                        &mut self.driver.pending_sends[idx],
-                        conn_index,
-                    );
-                    if !self.driver.pending_sends[idx].is_empty() {
-                        self.driver.mark_send_dirty(idx);
+                    let mut out = std::mem::take(&mut self.driver.tls_out);
+                    crate::tls::flush_tls_output_mio_queued(tls_table, &mut out, conn_index);
+                    for bytes in out.drain(..) {
+                        self.driver.queue_send(idx, PendingSend::plain(bytes));
                     }
-                    let _ = self.driver.flush_sends(conn_index);
+                    self.driver.tls_out = out;
                     let generation = self.driver.connections.generation(conn_index);
                     let driver = &mut self.driver;
                     driver
@@ -1256,13 +1256,6 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                     self.executor.wake_connect(conn_index, Ok(()));
                 }
             }
-            return;
-        }
-
-        // Normal writable — mark writable and flush sends.
-        self.driver.writable[idx] = true;
-        if let Err(e) = self.driver.flush_sends(conn_index) {
-            self.fail_connection_on_send_error(conn_index, e);
         }
     }
 
@@ -1274,6 +1267,19 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             UD_RECV => self.complete_recv(payload, completion.result),
             UD_HANGUP => self.complete_hangup(conn_index, payload, completion.result),
             UD_WRITABLE => self.complete_writable(conn_index, payload, completion.result),
+            UD_SEND => {
+                if let Some((conn_index, err)) =
+                    self.driver.complete_send(payload, completion.result)
+                {
+                    self.fail_connection_on_send_error(conn_index, err);
+                } else if !self.driver.sends_outstanding(conn_index as usize) {
+                    // A `writable` future waits until the queue is written.
+                    self.wake_writable(conn_index);
+                }
+            }
+            UD_SHUTDOWN => self
+                .driver
+                .complete_shutdown(conn_index, payload, completion.result),
             // Nothing waits on a `Close`: `finish_close` has released the
             // slot.
             UD_CLOSE => {}
@@ -1348,9 +1354,6 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             RecvBuf::Tls(buf) => {
                 state.held = 0;
                 state.data_waiting = false;
-                // A `writable` future checks the socket again on any
-                // completion.
-                self.wake_writable(conn_index);
                 self.complete_tls_recv(conn_index, generation, buf, result);
                 return;
             }
@@ -1372,8 +1375,6 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         let state = &mut self.driver.backend_conns[idx];
         state.held = 0;
         state.data_waiting = false;
-        // A `writable` future checks the socket again on any completion.
-        self.wake_writable(conn_index);
         match result {
             n if n > 0 => {
                 // A forward owns this connection's bytes: they go to the
@@ -1419,7 +1420,6 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             return;
         }
         self.driver.backend_conns[idx].arm = RecvArm::Idle;
-        self.wake_writable(conn_index);
         let arm = match result {
             1 => {
                 self.driver.backend_conns[idx].data_waiting = true;
@@ -1447,23 +1447,31 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         }
     }
 
-    /// A `Writable` completed: flush what is queued, and wake a `writable`
-    /// future. An error completion flushes too, so that the write reports
-    /// the error.
+    /// A `Writable` completed: keep its result for the `writable` future
+    /// whose task is registered, wake it, and let the connection's queued
+    /// sends go, which waited behind the `Writable` (contract 3).
     fn complete_writable(&mut self, conn_index: u32, generation: u32, result: i32) {
-        if !self.is_live(conn_index, generation) {
+        let idx = conn_index as usize;
+        if !self.is_live(conn_index, generation)
+            || self.driver.backend_conns[idx].send != SendSide::Writable
+        {
             return;
         }
-        self.driver.backend_conns[conn_index as usize].writable_armed = false;
+        self.driver.backend_conns[idx].send = SendSide::Idle;
         if result == -libc::ECANCELED {
             return;
         }
-        self.handle_writable(conn_index);
+        if let Some(task) = self.driver.send_queues[idx].writable_task {
+            self.driver.backend_conns[idx].writable_event = Some((task, result));
+        }
         self.wake_writable(conn_index);
+        if self.driver.sends_outstanding(idx) {
+            self.driver.mark_send_dirty(idx);
+        }
     }
 
     /// Wake the task of a `writable` future waiting on `conn_index`, which
-    /// polls the socket again.
+    /// polls again.
     fn wake_writable(&mut self, conn_index: u32) {
         if let Some(task) = self
             .driver
@@ -1475,8 +1483,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         }
     }
 
-    /// Mark in the completion table the awaited sends a flush write found the
-    /// socket full for (`Driver::room_waited_sends`), before any task reads
+    /// Mark in the completion table the awaited sends queued or in flight
+    /// on a connection whose send waited for room
+    /// (`Driver::room_waited_sends`), before any task reads
     /// `SendCompletion::waited_for_room`.
     fn mark_room_waited_sends(&mut self) {
         for id in self.driver.room_waited_sends.drain(..) {
@@ -1484,11 +1493,10 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         }
     }
 
-    /// A hard write error (EPIPE/ECONNRESET/peer-closed) during a flush:
-    /// fail the awaiting sender, wake the recv side so the owning task
-    /// observes the close, and tear the connection down. Previously the
-    /// error was swallowed — the queue was retried every loop iteration
-    /// forever while send().await had already reported success.
+    /// A send failed (`EPIPE`, `ECONNRESET`): fail the sends still queued
+    /// behind it, wake the recv side so the owning task observes the close,
+    /// and tear the connection down. `Driver::complete_send` failed the
+    /// failed operation's own sends.
     fn fail_connection_on_send_error(&mut self, conn_index: u32, e: io::Error) {
         // Every queued awaited send fails with the same error the write
         // produced (cloned per id — `io::Error` is not `Clone`), and every
@@ -1626,53 +1634,16 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         }
     }
 
-    /// Flush pending sends for connections with buffered data. Visits only
-    /// the dirty list (marked on queue) instead of scanning every slot;
-    /// connections whose queue survives the flush attempt are re-marked.
-    fn flush_all_pending_sends(&mut self) {
-        let dirty = std::mem::take(&mut self.driver.sends_dirty);
-        for conn_index in dirty {
-            let idx = conn_index as usize;
-            self.driver.sends_dirty_flag[idx] = false;
-            if self.driver.pending_sends[idx].is_empty() {
-                continue;
-            }
-            // Interest is registered once at accept/connect as
-            // READABLE|WRITABLE and never modified (under mio's poll
-            // selector, WRITABLE is added while a write waits for room:
-            // by `flush_sends` at `WouldBlock`, or by a `writable` future
-            // that found the socket full; `handle_writable` removes it), so
-            // there is nothing to arm here.
-            // If we already know the socket is writable, flush now.
-            if self.driver.writable[idx]
-                && let Err(e) = self.driver.flush_sends(conn_index)
-            {
-                self.fail_connection_on_send_error(conn_index, e);
-                continue;
-            }
-            // A `writable` future waits until the queue is written.
-            if self.driver.pending_sends[idx].is_empty() {
-                self.wake_writable(conn_index);
-            }
-            if !self.driver.pending_sends[idx].is_empty() && !self.driver.sends_dirty_flag[idx] {
-                self.driver.sends_dirty_flag[idx] = true;
-                self.driver.sends_dirty.push(conn_index);
-            }
-        }
-    }
-
     /// Steps 6b and 8: when a close is pending, poll the ready tasks, then
     /// drain the pending closes.
     ///
-    /// A close requested before step 6 — a read error seen in step 4 — gives
-    /// its task the step-6 poll before the teardown below (#371). A close
-    /// requested after that poll — by the flush in 6a or 8 (a write error,
-    /// `fail_connection_on_send_error`), or by a read error the
-    /// forward-resume reads of 6a-bis saw — comes too late for it,
-    /// and `drain_send_completions` polls only when it delivered a settled
-    /// send, which a connection with only unawaited sends queued never has.
-    /// So the task it woke is polled here, before `drain_pending_closes`
-    /// drops it.
+    /// A close requested before step 6 — a read or write error seen in step
+    /// 4 — gives its task the step-6 poll before the teardown below (#371).
+    /// A close requested after that poll — by a receive the forward resumes
+    /// of 6a-bis armed and the backend refused, or by `on_tick` — comes too
+    /// late for it, and `drain_send_completions` polls only when it
+    /// delivered a settled send. So the task it woke is polled here, before
+    /// `drain_pending_closes` drops it.
     ///
     /// The poll takes the whole ready queue, not only that task: tasks the
     /// step-6 pass's own `collect_wakeups` queued (one that woke itself
@@ -1690,21 +1661,22 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     }
 
     /// Finish teardown for connections whose close was requested, once
-    /// their queued sends have drained.
+    /// their sends have completed.
     ///
-    /// An entry whose `pending_sends` is still non-empty (and whose stream
-    /// is still registered) is retained for a later pass: the task stays
-    /// alive so its awaited sends can complete, `flush_all_pending_sends`
-    /// writes what the socket takes, and the next writable event brings
-    /// the loop back here. A write error clears `pending_sends`
-    /// (`fail_connection_on_send_error`), which ends the deferral.
+    /// An entry with sends queued or in flight (`Driver::sends_outstanding`)
+    /// is retained for a later pass: the task stays alive so its awaited
+    /// sends can complete, and each send's completion marks the connection
+    /// for its next one. A send that fails clears the queue
+    /// (`fail_connection_on_send_error`), which ends the wait. When the sends
+    /// have completed, a TLS connection queues its close_notify
+    /// (`Driver::queue_close_notify`) and waits for it the same way.
     ///
-    /// The deferral is unbounded, as on io_uring for plaintext, except for a
-    /// connection closed before its handshake or connect completed: its
-    /// `close_notify_deadline` ends the wait, and `finish_close` then writes
-    /// what the socket takes and drops the rest. mio sets no deadline for a
-    /// task's close, so a TLS peer that half-closes and stops reading holds
-    /// its slot until the write errors.
+    /// The wait is unbounded for a plaintext connection's task close, as on
+    /// io_uring. A TLS connection's task close, a connection closed before
+    /// its handshake or connect completed, and a close that queued a
+    /// close_notify have a `close_notify_deadline`; once it passes,
+    /// `finish_close` resets the connection and fails the sends that did not
+    /// go.
     ///
     /// Executor cleanup runs first — the slot must not be released (and
     /// reusable) while a stale parked future, waiter flags, or a recv-sink
@@ -1718,16 +1690,24 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 self.driver.send_queues[idx].close_pending,
                 "pending_closes entry {conn_index} without close_pending"
             );
-            // An aborted connection writes nothing more (`finish_close`), so
+            // An aborted connection writes nothing more (`submit_sends`), so
             // what is queued does not hold its close.
-            let sends_drained = self.driver.pending_sends[idx].is_empty()
-                || self.driver.send_queues[idx].aborted
-                || self.driver.stream_fd(idx).is_none()
-                || self.driver.send_queues[idx]
-                    .close_notify_deadline
-                    .is_some_and(|deadline| std::time::Instant::now() >= deadline);
-            if !sends_drained {
-                self.driver.mark_send_dirty(idx);
+            let aborted = self.driver.send_queues[idx].aborted;
+            let deadline_passed = self.driver.send_queues[idx]
+                .close_notify_deadline
+                .is_some_and(|deadline| std::time::Instant::now() >= deadline);
+            let outstanding = self.driver.sends_outstanding(idx);
+            let done =
+                !outstanding || aborted || deadline_passed || self.driver.stream_fd(idx).is_none();
+            if !done {
+                i += 1;
+                continue;
+            }
+            if !outstanding
+                && !aborted
+                && !deadline_passed
+                && self.driver.queue_close_notify(conn_index)
+            {
                 i += 1;
                 continue;
             }
@@ -1785,6 +1765,15 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             let driver = &self.driver;
             self.executor
                 .wake_send_capacity_in(&driver.send_copy_pool, |conn| driver.send_idle(conn));
+        }
+    }
+
+    /// Deliver the sends that step 4's completions settled, and mark the
+    /// ones that waited for room, before step 6 polls the tasks they woke.
+    fn deliver_settled_sends(&mut self) {
+        self.mark_room_waited_sends();
+        while let Some((id, result)) = self.driver.settled_sends.pop_front() {
+            self.executor.complete_send(id, result);
         }
     }
 
@@ -2697,9 +2686,16 @@ mod tests {
 
         // Close requested while the send is still queued.
         event_loop.driver.close_connection(conn_index);
+        event_loop.drain_pending_closes();
+        assert!(
+            event_loop.driver.pending_closes.contains(&conn_index),
+            "the close waits for the queued send"
+        );
 
-        // One iteration's tail, in the run loop's order (steps 6a and 6b).
-        event_loop.flush_all_pending_sends();
+        // The send completes in a wait, and the close finishes behind it.
+        pump_until(&mut event_loop, |el| {
+            !el.driver.sends_outstanding(conn_index as usize)
+        });
         event_loop.drain_send_completions();
         event_loop.drain_pending_closes();
 
@@ -2713,8 +2709,8 @@ mod tests {
             "a real completion must beat the teardown's synthetic abort"
         );
         assert!(
-            event_loop.driver.tcp_streams[conn_index as usize].is_none(),
-            "the teardown did run in the same iteration"
+            event_loop.driver.stream_fd(conn_index as usize).is_none(),
+            "the teardown ran once the send completed"
         );
         assert_eq!(
             event_loop.driver.send_copy_pool.free_count(),
@@ -2772,12 +2768,14 @@ mod tests {
             "the returning task requested the close"
         );
         assert!(
-            !event_loop.driver.pending_sends[conn_index as usize].is_empty(),
+            !event_loop.driver.queued_sends[conn_index as usize].is_empty(),
             "teardown ran with the send still queued — the case under test"
         );
 
-        // Steps 6a and 6b: flush, deliver completions, finalize the close.
-        event_loop.flush_all_pending_sends();
+        // The send completes in a wait; deliver it and finalize the close.
+        pump_until(&mut event_loop, |el| {
+            !el.driver.sends_outstanding(conn_index as usize)
+        });
         event_loop.drain_send_completions();
         event_loop.drain_pending_closes();
 
@@ -2791,8 +2789,8 @@ mod tests {
             "the returning task's exit leaves another task's send to the flush"
         );
         assert!(
-            event_loop.driver.tcp_streams[conn_index as usize].is_none(),
-            "the teardown did finish in the same iteration"
+            event_loop.driver.stream_fd(conn_index as usize).is_none(),
+            "the teardown finished"
         );
         assert_eq!(
             event_loop.driver.send_copy_pool.free_count(),
@@ -2850,8 +2848,10 @@ mod tests {
         );
         assert!(event_loop.executor.ready_queue.is_empty());
 
-        // Both sends reach the socket in one flush: two permits come back.
-        event_loop.flush_all_pending_sends();
+        // Both sends reach the socket in one `SendV`: two permits come back.
+        pump_until(&mut event_loop, |el| {
+            !el.driver.sends_outstanding(conn_index as usize)
+        });
         assert_eq!(event_loop.driver.send_copy_pool.free_count(), 4);
         assert!(
             event_loop.driver.capacity_released,
@@ -2965,7 +2965,7 @@ mod tests {
     /// The accept-time slot-reuse clear in `drain_channels` disposes of
     /// whatever the previous occupant left queued: permit back, id failed.
     ///
-    /// One of four permit-disposal sites; a bare `pending_sends[idx].clear()`
+    /// One of the permit-disposal sites; a bare `queued_sends[idx].clear()`
     /// here strands the id and trips `SlotReservation`'s drop assert.
     #[test]
     fn accept_time_slot_reuse_fails_a_stale_bounded_send() {
@@ -2990,7 +2990,7 @@ mod tests {
         // Free the slot with its send queue still populated — the state the
         // defensive clear exists for. No production path gets here today,
         // which is exactly why nothing else would notice it regressing.
-        event_loop.driver.tcp_streams[conn_index as usize] = None;
+        std::mem::take(&mut event_loop.driver.backend_conns[conn_index as usize]);
         event_loop.driver.connections.release(conn_index);
 
         let (server_fd, _peer, peer_addr) = accepted_socket();
@@ -3008,7 +3008,7 @@ mod tests {
             "the free list is LIFO, so the accept reused the same slot"
         );
         assert!(
-            event_loop.driver.pending_sends[conn_index as usize].is_empty(),
+            event_loop.driver.queued_sends[conn_index as usize].is_empty(),
             "the stale entry went"
         );
         assert_eq!(
@@ -3030,12 +3030,11 @@ mod tests {
         );
     }
 
-    /// A write error fans out to every queued bounded id with the real
+    /// A send error fans out to every queued bounded id with the real
     /// errno, not a synthetic abort — through the event loop's own
-    /// `fail_connection_on_send_error`, which is the third of the four
-    /// permit-disposal sites. Driving the helper rather than re-implementing
-    /// its body is the point: a bare `pending_sends[idx].clear()` there must
-    /// fail this test.
+    /// `fail_connection_on_send_error`, one of the permit-disposal sites.
+    /// Driving the helper rather than re-implementing its body is the point:
+    /// a bare `queued_sends[idx].clear()` there must fail this test.
     #[test]
     fn write_error_fails_queued_bounded_sends_with_the_real_error() {
         let config = test_config();
@@ -3062,7 +3061,9 @@ mod tests {
         drop(client);
 
         // The RST is asynchronous: the first write after it may still
-        // succeed, so write until one fails.
+        // succeed, so send until one fails. The probe sends are submitted
+        // and completed outside the loop, so that the error stays with the
+        // test instead of closing the connection.
         let mut write_err = None;
         for _ in 0..500 {
             event_loop
@@ -3070,15 +3071,18 @@ mod tests {
                 .make_ctx()
                 .send(conn, b"x")
                 .expect("queued");
-            match event_loop.driver.flush_sends(conn_index) {
-                Ok(_) => std::thread::sleep(Duration::from_millis(2)),
-                Err(e) => {
-                    write_err = Some(e);
-                    break;
-                }
+            let failed = crate::backend::mio::driver::tests::pump_sends(
+                &mut event_loop.driver,
+                Duration::ZERO,
+            );
+            if let Some((_, e)) = failed.into_iter().next() {
+                write_err = Some(e);
+                break;
             }
+            std::thread::sleep(Duration::from_millis(2));
         }
         let write_err = write_err.expect("writing to an aborted peer must fail");
+        event_loop.driver.backend_conns[idx].send_failed = false;
         assert!(
             write_err.raw_os_error().is_some(),
             "the fan-out has an errno to preserve: {write_err:?}"
@@ -3108,11 +3112,11 @@ mod tests {
             ids.push(id);
         }
 
-        // The flush pass hits the write error and routes it through
-        // `fail_connection_on_send_error`.
-        event_loop.flush_all_pending_sends();
+        // The send carrying them hits the write error, and the loop routes
+        // it through `fail_connection_on_send_error`.
+        pump_until(&mut event_loop, |el| !el.driver.sends_outstanding(idx));
         assert!(
-            event_loop.driver.pending_sends[idx].is_empty(),
+            event_loop.driver.queued_sends[idx].is_empty(),
             "the failed connection's queue is discarded"
         );
         assert_eq!(
@@ -3423,7 +3427,7 @@ mod tests {
         );
         // Queued directly, past the `closing_refusal` an aborted connection's
         // sends get, to stand for anything left on the queue at the drain.
-        el.driver.pending_sends[sink as usize].push_back(
+        el.driver.queued_sends[sink as usize].push_back(
             crate::backend::mio::driver::PendingSend::plain(chunk.clone()),
         );
         el.drain_pending_closes();
@@ -3477,13 +3481,13 @@ mod tests {
         assert_eq!(el.driver.arrival[source as usize].len(), 2);
     }
 
-    /// A task woken by a write error that the flush pass found is polled
-    /// before `drain_pending_closes` drops it: the poll window a close
-    /// promises (#371) holds on this path too. With only unawaited sends
-    /// queued, `drain_send_completions` delivers nothing and so polls
-    /// nothing, so the finalize step has to poll the woken task itself.
+    /// A task woken by a send error is polled before `drain_pending_closes`
+    /// drops it: the poll window a close promises (#371) holds on this path
+    /// too. With only unawaited sends queued, `drain_send_completions`
+    /// delivers nothing and so polls nothing, so the finalize step has to
+    /// poll the woken task itself.
     #[test]
-    fn a_task_woken_by_a_flush_write_error_is_polled_before_its_close_finalizes() {
+    fn a_task_woken_by_a_send_error_is_polled_before_its_close_finalizes() {
         use std::cell::Cell;
         use std::rc::Rc;
 
@@ -3531,11 +3535,11 @@ mod tests {
         assert_eq!(rc, 0, "setsockopt: {}", io::Error::last_os_error());
         drop(client);
 
-        // Step 6a: queue an unawaited send and flush, until the flush finds
-        // the write error (the RST is asynchronous, so the first write after
-        // it may still succeed). `flush_all_pending_sends` routes the error
-        // through `fail_connection_on_send_error`, which requests the close
-        // and wakes the parked task.
+        // Queue an unawaited send and wait for its completion, until one
+        // fails (the RST is asynchronous, so the first write after it may
+        // still succeed). The loop routes the error through
+        // `fail_connection_on_send_error`, which requests the close and wakes
+        // the parked task.
         let mut closed = false;
         for _ in 0..500 {
             event_loop
@@ -3543,8 +3547,9 @@ mod tests {
                 .make_ctx()
                 .send(conn, b"x")
                 .expect("queued");
-            event_loop.driver.writable[idx] = true;
-            event_loop.flush_all_pending_sends();
+            pump_until(&mut event_loop, |el| {
+                !el.driver.sends_outstanding(idx) || el.driver.send_queues[idx].close_pending
+            });
             if event_loop.driver.send_queues[idx].close_pending {
                 closed = true;
                 break;
@@ -3620,11 +3625,12 @@ mod tests {
         // spawned task polls the future in the same pass.
         el.poll_ready_tasks();
         assert!(
-            !el.driver.pending_sends[conn_index as usize].is_empty(),
+            !el.driver.queued_sends[conn_index as usize].is_empty(),
             "the send is still queued when the connection task returns"
         );
         for _ in 0..5 {
-            el.flush_all_pending_sends();
+            el.wait_for_io(Duration::from_millis(10))
+                .expect("wait_for_io");
             el.drain_send_completions();
             el.drain_pending_closes();
             el.executor.collect_wakeups();
@@ -3683,11 +3689,13 @@ mod tests {
         // spawned task parks on its timer.
         el.poll_ready_tasks();
         // The send completes and the close finalizes before the timer fires.
-        el.flush_all_pending_sends();
+        pump_until(&mut el, |el| {
+            !el.driver.sends_outstanding(conn_index as usize)
+        });
         el.drain_send_completions();
         el.drain_pending_closes();
         assert!(
-            el.driver.tcp_streams[conn_index as usize].is_none(),
+            el.driver.stream_fd(conn_index as usize).is_none(),
             "the close finalized"
         );
         let mut buf = [0u8; 5];
@@ -3871,7 +3879,7 @@ mod tests {
             });
         el.driver.forward_feeder[sink as usize] = Some(source);
         for _ in 0..el.driver.forward_hold_cap {
-            el.driver.pending_sends[sink as usize].push_back(
+            el.driver.queued_sends[sink as usize].push_back(
                 crate::backend::mio::driver::PendingSend::plain(vec![0u8; 8]),
             );
         }
@@ -3892,22 +3900,25 @@ mod tests {
         ));
     }
 
-    /// A backend connection whose socket is full waits with a `Writable`,
-    /// whose completion flushes the rest once the peer reads.
+    /// A send the socket cannot take at once waits in the backend, and
+    /// completes once the peer reads.
     #[test]
-    fn a_full_backend_socket_flushes_after_its_writable_completes() {
+    fn a_send_larger_than_the_socket_completes_once_the_peer_reads() {
         let config = test_config();
         let (mut el, _wake) = test_loop(&config);
         let (conn_index, mut client) = attach_backend_conn(&mut el.driver);
         let idx = conn_index as usize;
         let len = 16 << 20;
-        el.driver.pending_sends[idx].push_back(crate::backend::mio::driver::PendingSend::plain(
-            vec![7u8; len],
-        ));
-        el.driver.mark_send_dirty(idx);
-        let (flushed, _) = el.driver.flush_sends(conn_index).expect("flush");
-        assert!(!flushed, "{len} bytes fill the socket");
-        assert!(el.driver.backend_conns[idx].writable_armed);
+        el.driver.queue_send(
+            idx,
+            crate::backend::mio::driver::PendingSend::plain(vec![7u8; len]),
+        );
+        el.wait_for_io(Duration::from_millis(10))
+            .expect("wait_for_io");
+        assert!(
+            matches!(el.driver.backend_conns[idx].send, SendSide::Send { .. }),
+            "{len} bytes fill the socket"
+        );
         let reader = std::thread::spawn(move || {
             let mut got = 0;
             let mut buf = vec![0u8; 1 << 16];
@@ -3916,15 +3927,15 @@ mod tests {
             }
             got
         });
-        pump_until(&mut el, |el| el.driver.pending_sends[idx].is_empty());
+        pump_until(&mut el, |el| !el.driver.sends_outstanding(idx));
         assert_eq!(reader.join().expect("reader"), len);
     }
 
     /// After the peer's FIN no receive is armed, so when the peer then resets
-    /// while a reply waits for room, the `Writable`'s error completion is what
-    /// reports it: the flush it triggers fails and closes the connection.
+    /// while a reply waits for room, the send's error completion is what
+    /// reports it, and closes the connection.
     #[test]
-    fn a_reset_after_a_fin_while_a_writable_waits_closes_the_connection() {
+    fn a_reset_after_a_fin_while_a_send_waits_closes_the_connection() {
         let config = test_config();
         let (mut el, _wake) = test_loop(&config);
         let (conn_index, client) = attach_backend_conn(&mut el.driver);
@@ -3938,13 +3949,16 @@ mod tests {
                 .get(conn_index)
                 .is_some_and(|c| c.recv_finished())
         });
-        el.driver.pending_sends[idx].push_back(crate::backend::mio::driver::PendingSend::plain(
-            vec![7u8; 16 << 20],
-        ));
-        el.driver.mark_send_dirty(idx);
-        let (flushed, _) = el.driver.flush_sends(conn_index).expect("flush");
-        assert!(!flushed, "the reply fills the socket");
-        assert!(el.driver.backend_conns[idx].writable_armed);
+        el.driver.queue_send(
+            idx,
+            crate::backend::mio::driver::PendingSend::plain(vec![7u8; 16 << 20]),
+        );
+        el.wait_for_io(Duration::from_millis(10))
+            .expect("wait_for_io");
+        assert!(
+            matches!(el.driver.backend_conns[idx].send, SendSide::Send { .. }),
+            "the reply fills the socket"
+        );
         let linger = libc::linger {
             l_onoff: 1,
             l_linger: 0,
@@ -4076,7 +4090,14 @@ mod tests {
             panic!("no Recv armed");
         };
         el.driver.close_connection(conn_index);
+        // The close queues the close_notify and finishes once it is sent.
         el.drain_pending_closes();
+        assert!(el.driver.pending_closes.contains(&conn_index));
+        pump_until(&mut el, |el| {
+            !el.driver.sends_outstanding(conn_index as usize)
+        });
+        el.drain_pending_closes();
+        assert!(!el.driver.pending_closes.contains(&conn_index));
         assert!(!el.driver.tls_table.as_ref().unwrap().has(conn_index));
         assert!(
             matches!(
@@ -4296,7 +4317,9 @@ mod tests {
 
         el.spawn_accept_task(conn_index);
         el.poll_ready_tasks();
-        el.flush_all_pending_sends();
+        pump_until(&mut el, |el| {
+            !el.driver.sends_outstanding(conn_index as usize)
+        });
         el.drain_send_completions();
         let mut buf = [0u8; 5];
         client.read_exact(&mut buf).expect("the peer got the bytes");
@@ -4436,14 +4459,16 @@ mod tests {
         // Pass 1: the connection task spawns the writer and yields; the
         // writer queues its send and parks.
         el.poll_ready_tasks();
-        assert!(!el.driver.pending_sends[conn_index as usize].is_empty());
+        assert!(!el.driver.queued_sends[conn_index as usize].is_empty());
         assert!(HANDOFF_RESULT.with(|c| c.borrow().is_none()));
         // Pass 2, before any flush: the connection task returns.
         el.executor.collect_wakeups();
         el.poll_ready_tasks();
         let early = HANDOFF_RESULT.with(|c| c.borrow_mut().take());
-        // The flush writes every byte, then the close finalizes.
-        el.flush_all_pending_sends();
+        // The send writes every byte, then the close finalizes.
+        pump_until(&mut el, |el| {
+            !el.driver.sends_outstanding(conn_index as usize)
+        });
         el.drain_send_completions();
         el.drain_pending_closes();
         el.executor.collect_wakeups();
@@ -4460,7 +4485,7 @@ mod tests {
         );
         assert_eq!(el.executor.send_completions.live(), 0);
         assert!(
-            el.driver.tcp_streams[conn_index as usize].is_none(),
+            el.driver.stream_fd(conn_index as usize).is_none(),
             "the close finalized"
         );
     }
@@ -4472,23 +4497,25 @@ mod tests {
     /// grows a loopback send buffer that fills, so one write to `WouldBlock`
     /// is not enough there.
     fn fill_socket(el: &mut AsyncEventLoop<NoopHandler>, conn_index: u32) {
-        use std::io::Write;
-        use std::os::fd::AsRawFd;
-        let stream = el.driver.tcp_streams[conn_index as usize]
-            .as_mut()
+        let fd = el
+            .driver
+            .stream_fd(conn_index as usize)
             .expect("an attached stream");
         let chunk = [7u8; 1 << 16];
         for _ in 0..500 {
             loop {
-                match stream.write(&chunk) {
-                    Ok(_) => {}
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                    Err(e) => panic!("fill: {e}"),
+                // SAFETY: `chunk` outlives the call; the socket is
+                // non-blocking.
+                let n = unsafe { libc::send(fd, chunk.as_ptr().cast(), chunk.len(), 0) };
+                if n < 0 {
+                    let e = io::Error::last_os_error();
+                    assert_eq!(e.kind(), io::ErrorKind::WouldBlock, "fill: {e}");
+                    break;
                 }
             }
             std::thread::sleep(Duration::from_millis(10));
             let mut pfd = libc::pollfd {
-                fd: stream.as_raw_fd(),
+                fd,
                 events: libc::POLLOUT,
                 revents: 0,
             };
