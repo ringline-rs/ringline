@@ -1258,8 +1258,10 @@ mod tests {
     /// `connect`, and on the listener, whose receive buffer the accepted
     /// socket inherits and whose size sets the window it advertises. Linux
     /// does not shrink a window it has advertised, so a receive buffer
-    /// shrunk after the handshake leaves the sender filling a window the
-    /// receiver then drops, and recovering by retransmission timeouts.
+    /// shrunk after the handshake leaves the sender with a segment size
+    /// sized to the first window, larger than the window the receiver
+    /// offers afterwards, so it waits on its persist timer, and the
+    /// receiver drops what it had already accepted.
     fn small_buffered_pair() -> (TcpStream, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         set_int_opt(
