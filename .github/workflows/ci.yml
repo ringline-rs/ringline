@@ -320,6 +320,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@cargo-nextest
       - run: cargo nextest run --locked -p ringline --profile ci --features force-mio
+      # The poll selector with Hangup staged as on Hermit, whose recv takes no
+      # flags (MioBackend's HANGUP_STAGING).
+      - run: cargo nextest run --locked -p ringline --profile ci --features force-mio
+        env:
+          RUSTFLAGS: --cfg mio_unsupported_force_poll_poll --cfg ringline_hangup_staging
 
   check-hermit:
     name: Check (Hermit)
@@ -347,11 +352,20 @@ jobs:
       # the locked version.
       - name: linkme-impl with Hermit link sections
         run: |
-          v=$(cargo metadata --locked --format-version 1 | jq -r '.packages[] | select(.name == "linkme-impl") | .version')
-          curl -sSfL "https://static.crates.io/crates/linkme-impl/linkme-impl-$v.crate" | tar -xz -C "$RUNNER_TEMP"
+          set -euo pipefail
+          n=$(grep -c '^name = "linkme-impl"$' Cargo.lock)
+          [ "$n" -eq 1 ] || { echo "expected one linkme-impl in Cargo.lock, found $n"; exit 1; }
+          v=$(awk '/^name = "linkme-impl"$/ {f=1; next} f && /^version/ {gsub(/"/, "", $3); print $3; exit}' Cargo.lock)
+          sum=$(awk '/^name = "linkme-impl"$/ {f=1; next} f && /^checksum/ {gsub(/"/, "", $3); print $3; exit}' Cargo.lock)
+          crate="$RUNNER_TEMP/linkme-impl-$v.crate"
+          curl -sSfL -o "$crate" "https://static.crates.io/crates/linkme-impl/linkme-impl-$v.crate"
+          echo "$sum  $crate" | sha256sum -c -
+          tar -xzf "$crate" -C "$RUNNER_TEMP"
           f="$RUNNER_TEMP/linkme-impl-$v/src/declaration.rs"
+          lists=$(grep -c 'target_os = "linux",' "$f")
           sed -i 's/target_os = "linux",/target_os = "linux", target_os = "hermit",/g' "$f"
-          grep -q 'target_os = "hermit"' "$f"
+          patched=$(grep -c 'target_os = "linux", target_os = "hermit",' "$f")
+          [ "$lists" -gt 0 ] && [ "$patched" -eq "$lists" ] || { echo "patched $patched of $lists cfg lists"; exit 1; }
           echo "LINKME_IMPL=$RUNNER_TEMP/linkme-impl-$v" >> "$GITHUB_ENV"
       # Not --locked: the patch changes linkme-impl's source in Cargo.lock.
       - run: cargo check -p ringline --target x86_64-unknown-hermit -Zbuild-std=std,panic_abort --config "patch.crates-io.linkme-impl.path='$LINKME_IMPL'"
