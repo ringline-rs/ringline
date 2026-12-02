@@ -492,7 +492,7 @@ pub struct TlsTable {
     /// Free buffers for direct receives on the buffered engine, which reads
     /// ciphertext from a slice rather than receiving into its own buffer.
     /// One is taken per receive in flight and returned on its completion.
-    #[cfg(all(has_io_uring, feature = "tls-buffered"))]
+    #[cfg(feature = "tls-buffered")]
     recv_buffers: Vec<Vec<u8>>,
 }
 
@@ -527,7 +527,7 @@ impl TlsTable {
             client_config,
             #[cfg(not(has_io_uring))]
             write_buf: Vec::new(),
-            #[cfg(all(has_io_uring, feature = "tls-buffered"))]
+            #[cfg(feature = "tls-buffered")]
             recv_buffers: Vec::new(),
         }
     }
@@ -931,6 +931,108 @@ fn drain_tls_plaintext(
     true
 }
 
+/// Where a direct receive on a TLS connection writes ciphertext.
+pub struct TlsRecvTarget {
+    /// A buffer the receive owns while it is in flight: with the buffered
+    /// engine, a buffer from the table's free list. `None` with the
+    /// unbuffered engine, whose receive writes into the connection's own
+    /// ciphertext buffer.
+    pub buf: Option<Vec<u8>>,
+    /// Where the receive writes.
+    pub ptr: *mut u8,
+    /// How many bytes it may write.
+    pub len: usize,
+}
+
+/// Start a direct receive on `conn_index`, asking for up to `want` bytes.
+/// The unbuffered engine receives behind the unprocessed bytes of its
+/// incoming-ciphertext buffer, so no copy is made into it, and keeps those
+/// bytes readable while the receive is in flight; the buffered engine
+/// receives into a free buffer from the table, which `read_tls` copies from.
+///
+/// `None` if the slot has no TLS state, or if the unbuffered engine's buffer
+/// is already full of unprocessed bytes, which a conforming peer cannot
+/// cause.
+pub fn tls_recv_arm(
+    tls_table: &mut TlsTable,
+    conn_index: u32,
+    want: usize,
+) -> Option<TlsRecvTarget> {
+    #[cfg(not(feature = "tls-buffered"))]
+    {
+        let (ptr, len) = tls_table
+            .get_mut(conn_index)?
+            .conn
+            .as_unbuffered_mut()?
+            .arm_recv(want)?;
+        Some(TlsRecvTarget {
+            buf: None,
+            ptr,
+            len,
+        })
+    }
+    #[cfg(feature = "tls-buffered")]
+    {
+        if !tls_table.has(conn_index) {
+            return None;
+        }
+        let mut buf = tls_table.recv_buffers.pop().unwrap_or_default();
+        buf.clear();
+        buf.reserve(want);
+        let ptr = buf.as_mut_ptr();
+        Some(TlsRecvTarget {
+            buf: Some(buf),
+            ptr,
+            len: want,
+        })
+    }
+}
+
+/// End a receive from [`tls_recv_arm`] without delivering anything it wrote,
+/// giving back what it held. A buffered-engine buffer goes back to the free
+/// list.
+pub fn tls_recv_cancel(tls_table: &mut TlsTable, conn_index: u32, buf: Option<Vec<u8>>) {
+    #[cfg(not(feature = "tls-buffered"))]
+    {
+        debug_assert!(buf.is_none());
+        if let Some(conn) = tls_table
+            .get_mut(conn_index)
+            .and_then(|c| c.conn.as_unbuffered_mut())
+        {
+            // SAFETY: `recv_done(0)` makes no received bytes readable,
+            // whatever the receive wrote.
+            unsafe { conn.recv_done(0) };
+        }
+    }
+    #[cfg(feature = "tls-buffered")]
+    {
+        let _ = conn_index;
+        if let Some(buf) = buf {
+            tls_table.recv_buffers.push(buf);
+        }
+    }
+}
+
+/// Take the allocation an in-flight receive on `conn_index` writes into out
+/// of the connection's TLS state, so that dropping the state does not free
+/// it. `None` when no receive is in flight, and always with the buffered
+/// engine, whose receive owns its buffer.
+pub fn tls_take_recv_allocation(tls_table: &mut TlsTable, conn_index: u32) -> Option<Vec<u8>> {
+    #[cfg(not(feature = "tls-buffered"))]
+    {
+        tls_table
+            .get_mut(conn_index)?
+            .conn
+            .as_unbuffered_mut()?
+            .take_in_flight()
+    }
+    #[cfg(feature = "tls-buffered")]
+    {
+        let _ = (tls_table, conn_index);
+        None
+    }
+}
+
 /// Build a pool-backed send SQE entry without submitting it. The caller
 /// routes it through the per-connection send queue (`submit_or_queue`) so
 /// TLS ciphertext is serialized with every other send on the connection:
@@ -1030,7 +1132,7 @@ mod tests {
     /// With the buffered engine a receive takes a buffer from the table's
     /// free list and gives it back when it ends, so the list holds at most
     /// as many buffers as receives were in flight at once.
-    #[cfg(all(has_io_uring, feature = "tls-buffered"))]
+    #[cfg(feature = "tls-buffered")]
     #[test]
     fn buffered_receives_reuse_the_free_buffers() {
         let mut table = table_with_server(None);

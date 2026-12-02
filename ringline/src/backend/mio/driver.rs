@@ -108,24 +108,28 @@ pub(crate) fn decode_user_data(user_data: u64) -> (u8, u32, u32) {
 pub(crate) enum RecvArm {
     #[default]
     Idle,
-    /// A `Recv` into the connection's buffer, which `Driver::recv_slots`
-    /// holds at `slot` until the completion.
+    /// A `Recv` into the connection's buffer (a plaintext connection's
+    /// accumulator buffer, or a TLS connection's ciphertext buffer), whose
+    /// entry `Driver::recv_slots` holds at `slot` until the completion.
     Recv { slot: u32 },
     /// A `Hangup`, armed while no reader waits so that a peer that leaves is
     /// seen.
     Hangup,
 }
 
-/// Per-connection state of a plaintext stream registered with the
-/// worker's [`MioBackend`] (`Driver::attach_recv_stream`). The backend
-/// receives on it; the driver still writes to it (`flush_sends`) and shuts
-/// it down, through `fd`'s raw descriptor, which stays open until the
-/// `Close` that `finish_close` submits runs.
+/// Per-connection state of a stream registered with the worker's
+/// [`MioBackend`] (`Driver::attach_recv_stream`). The backend receives on
+/// it; the driver still writes to it (`flush_sends`) and shuts it down,
+/// through `fd`'s raw descriptor, which stays open until the `Close` that
+/// `finish_close` submits runs.
 #[derive(Default)]
 pub(crate) struct BackendConn {
-    /// The backend's descriptor and its raw fd. `None` for a connection the
-    /// driver reads itself: a TLS connection, or one still connecting.
+    /// The backend's descriptor and its raw fd. `None` for a connection
+    /// still connecting, whose stream the driver holds in `tcp_streams`.
     pub(crate) fd: Option<(MioFd, RawFd)>,
+    /// A TLS connection: its `Recv` writes ciphertext where its TLS engine
+    /// says (`crate::tls::tls_recv_arm`), not into the accumulator.
+    pub(crate) tls: bool,
     pub(crate) arm: RecvArm,
     /// Bytes of the stream in the buffer an armed `Recv` holds, received
     /// before it was armed. `Driver::recv_buffered` counts them.
@@ -144,15 +148,37 @@ pub(crate) struct BackendConn {
     pub(crate) idle_queued: bool,
 }
 
-/// A `Recv` in flight: the buffer it writes into, detached from the
-/// connection's accumulator (`AccumulatorTable::detach_for_recv`). Kept
-/// apart from the connection so that a connection closed with a `Recv` in
-/// flight releases its slot while the buffer stays here until the
-/// completion.
+/// A `Recv` in flight and the buffer it writes into. Kept apart from the
+/// connection so that a connection closed with a `Recv` in flight releases
+/// its slot while the buffer stays here until the completion.
 pub(crate) struct InFlightRecv {
     pub(crate) conn_index: u32,
     pub(crate) generation: u32,
-    pub(crate) buf: BytesMut,
+    pub(crate) buf: RecvBuf,
+}
+
+/// The buffer an in-flight `Recv` writes into.
+pub(crate) enum RecvBuf {
+    /// A plaintext connection's buffer, detached from its accumulator
+    /// (`AccumulatorTable::detach_for_recv`).
+    Accumulator(BytesMut),
+    /// A TLS connection's receive (`crate::tls::tls_recv_arm`): the buffer
+    /// it owns with the buffered engine, `None` with the unbuffered engine,
+    /// which receives into the connection's own ciphertext buffer. If the
+    /// connection's TLS state is dropped while the receive is in flight,
+    /// that buffer's allocation moves here (`Driver::release_tls_state`).
+    Tls(Option<Vec<u8>>),
+}
+
+#[cfg(test)]
+impl RecvBuf {
+    /// The accumulator buffer of a plaintext connection's `Recv`.
+    pub(crate) fn accumulator(&self) -> &BytesMut {
+        match self {
+            RecvBuf::Accumulator(buf) => buf,
+            RecvBuf::Tls(_) => panic!("a TLS receive"),
+        }
+    }
 }
 
 /// The raw descriptor of connection `idx`'s stream: the driver's own
@@ -924,16 +950,25 @@ impl Driver {
         }
     }
 
-    /// Register `fd`, connection `conn_index`'s plaintext stream, with the
-    /// backend, which receives on it from here on. The connection starts
-    /// writable, and with its receive side idle, so a `Hangup` is armed
-    /// before the next wait unless a reader parks first.
-    pub(crate) fn attach_recv_stream(&mut self, conn_index: u32, fd: OwnedFd) -> io::Result<()> {
+    /// Register `fd`, connection `conn_index`'s stream, with the backend,
+    /// which receives on it from here on; `tls` says whether the connection
+    /// is a TLS one. The connection starts writable, and with its receive
+    /// side idle, so a `Hangup` is armed before the next wait unless a
+    /// receive is armed first: by a reader that parks, or, on a TLS
+    /// connection, by the caller once its TLS state exists, for the
+    /// handshake.
+    pub(crate) fn attach_recv_stream(
+        &mut self,
+        conn_index: u32,
+        fd: OwnedFd,
+        tls: bool,
+    ) -> io::Result<()> {
         let raw = fd.as_raw_fd();
         let mio_fd = self.backend.register(fd, FdKind::Stream)?;
         let idx = conn_index as usize;
         self.backend_conns[idx] = BackendConn {
             fd: Some((mio_fd, raw)),
+            tls,
             ..BackendConn::default()
         };
         self.writable[idx] = true;
@@ -946,6 +981,25 @@ impl Driver {
         self.backend_conns
             .get(conn_index as usize)
             .is_some_and(|c| c.fd.is_some())
+    }
+
+    /// Whether `conn_index` receives directly into its accumulator: a
+    /// plaintext connection on the backend.
+    pub(crate) fn recv_direct(&self, conn_index: u32) -> bool {
+        self.backend_conns
+            .get(conn_index as usize)
+            .is_some_and(|c| c.fd.is_some() && !c.tls)
+    }
+
+    /// Whether a TLS connection's `Recv` is armed again after each
+    /// completion, rather than through a `Hangup`: before its handshake
+    /// completes, when no task reads it yet.
+    pub(crate) fn tls_rearms(&self, conn_index: u32) -> bool {
+        self.backend_conns[conn_index as usize].tls
+            && self
+                .connections
+                .get(conn_index)
+                .is_some_and(|c| !c.established)
     }
 
     /// The raw descriptor of connection `idx`'s stream, if it has one.
@@ -1044,19 +1098,40 @@ impl Driver {
             self.mark_forward_resume(conn_index);
             return None;
         }
-        let Some((mut buf, len, _known)) =
-            self.accumulators
-                .detach_for_recv(conn_index, self.recv_direct_region, need)
-        else {
-            return Some(self.abort_recv(conn_index, crate::accumulator::recv_cap_exceeded()));
+        let (buf, ptr, len, held) = if self.backend_conns[idx].tls {
+            // The TLS engine says where ciphertext goes: behind the
+            // unprocessed bytes of its own buffer (unbuffered engine), or
+            // into a free buffer of the table's (buffered engine).
+            let Some(target) = self
+                .tls_table
+                .as_mut()
+                .and_then(|t| crate::tls::tls_recv_arm(t, conn_index, self.recv_direct_region))
+            else {
+                return Some(self.abort_recv(
+                    conn_index,
+                    io::Error::new(
+                        io::ErrorKind::QuotaExceeded,
+                        "TLS receive buffer full before the record was read",
+                    ),
+                ));
+            };
+            (RecvBuf::Tls(target.buf), target.ptr, target.len, 0)
+        } else {
+            let Some((mut buf, len, _known)) =
+                self.accumulators
+                    .detach_for_recv(conn_index, self.recv_direct_region, need)
+            else {
+                return Some(self.abort_recv(conn_index, crate::accumulator::recv_cap_exceeded()));
+            };
+            let held = buf.len();
+            // SAFETY: `len` bytes are reserved behind the buffer's length.
+            let ptr = unsafe { buf.as_mut_ptr().add(held) };
+            (RecvBuf::Accumulator(buf), ptr, len, held)
         };
         debug_assert!(
             len > 0,
             "a Recv of 0 bytes would read as the end of the stream"
         );
-        let held = buf.len();
-        // SAFETY: `len` bytes are reserved behind the buffer's length.
-        let ptr = unsafe { buf.as_mut_ptr().add(held) };
         let slot = match self.recv_slots_free.pop() {
             Some(slot) => slot,
             None => {
@@ -1071,8 +1146,11 @@ impl Driver {
             len: len as u32,
         };
         // SAFETY: `ptr..ptr + len` is the spare capacity of `buf`, which
-        // `recv_slots[slot]` owns, and nothing touches, until the
-        // completion; the worker drains the backend before the driver drops.
+        // `recv_slots[slot]` owns, or room the TLS engine reserved and does
+        // not move until `recv_done` or `take_in_flight` (which moves the
+        // allocation into the slot); nothing touches it until the
+        // completion, and the worker drains the backend before the driver
+        // drops.
         match unsafe { self.backend.submit(op, user_data) } {
             Ok(()) => {
                 self.recv_slots[slot as usize] = Some(InFlightRecv {
@@ -1086,12 +1164,57 @@ impl Driver {
                 None
             }
             Err(e) => {
-                // SAFETY: nothing was submitted, so nothing was written.
-                unsafe { self.accumulators.attach_received(conn_index, buf, 0) };
+                self.cancel_recv_buf(conn_index, buf);
                 self.recv_slots_free.push(slot);
                 Some(self.abort_recv(conn_index, e))
             }
         }
+    }
+
+    /// Give back the buffer of a `Recv` on live connection `conn_index` that
+    /// wrote nothing the connection keeps: an accumulator buffer goes back
+    /// to the accumulator, and a TLS receive ends in its engine
+    /// (`crate::tls::tls_recv_cancel`).
+    pub(crate) fn cancel_recv_buf(&mut self, conn_index: u32, buf: RecvBuf) {
+        match buf {
+            // SAFETY: no received bytes are kept.
+            RecvBuf::Accumulator(buf) => unsafe {
+                self.accumulators.attach_received(conn_index, buf, 0)
+            },
+            RecvBuf::Tls(buf) => {
+                if let Some(t) = self.tls_table.as_mut() {
+                    crate::tls::tls_recv_cancel(t, conn_index, buf);
+                }
+            }
+        }
+    }
+
+    /// Drop `conn_index`'s TLS state. If a `Recv` into its ciphertext
+    /// buffer is in flight, the buffer's allocation moves to the receive's
+    /// `recv_slots` entry first, so it is freed when the receive completes
+    /// rather than while the backend may still write into it.
+    pub(crate) fn release_tls_state(&mut self, conn_index: u32) {
+        let Some(tls_table) = self.tls_table.as_mut() else {
+            return;
+        };
+        if let Some(allocation) = crate::tls::tls_take_recv_allocation(tls_table, conn_index) {
+            let entry = match self.backend_conns[conn_index as usize].arm {
+                RecvArm::Recv { slot } => self.recv_slots[slot as usize].as_mut(),
+                _ => None,
+            };
+            match entry {
+                Some(InFlightRecv {
+                    buf: RecvBuf::Tls(held @ None),
+                    ..
+                }) => *held = Some(allocation),
+                // No receive owns it, so nothing writes into it.
+                _ => {
+                    debug_assert!(false, "an in-flight TLS receive with no Recv entry");
+                    drop(allocation);
+                }
+            }
+        }
+        tls_table.remove(conn_index);
     }
 
     /// Close `conn_index` because its receive cannot be armed, returning
@@ -1270,8 +1393,7 @@ impl Driver {
                 .get(conn_index)
                 .is_some_and(|c| matches!(c.write, WriteHalf::Open));
 
-        if let Some(ref mut stream) = self.tcp_streams[idx] {
-            use std::io::Write;
+        if let Some(fd) = self.stream_fd(idx) {
             // Send TLS close_notify if this is a TLS connection
             // (best-effort, nonblocking).
             if let Some(ref mut tls_table) = self.tls_table
@@ -1291,13 +1413,12 @@ impl Driver {
                 {
                     buffered.send_close_notify();
                 }
-                crate::tls::flush_tls_output_mio_direct(tls_table, stream, conn_index);
+                crate::tls::flush_tls_output_mio_direct(tls_table, fd, conn_index);
             }
-            let _ = stream.flush();
         }
-        if let Some(ref mut tls_table) = self.tls_table {
-            tls_table.remove(conn_index);
-        }
+        // Before `backend_conns` is reset below: a `Recv` in flight keeps
+        // its buffer.
+        self.release_tls_state(conn_index);
 
         // Deregister from poll and drop the TcpStream.
         if let Some(mut stream) = self.tcp_streams[idx].take() {
@@ -1695,9 +1816,26 @@ impl Drop for Driver {
         // the `Recv` buffers in `recv_slots` drop after this body. The
         // backend closes its descriptors when it drops.
         let mut cancelled = Vec::new();
-        let _ = self
+        let outstanding = self
             .backend
             .drain(&mut cancelled, std::time::Instant::now());
+        // A TLS receive into the connection's own ciphertext buffer ends in
+        // its engine, which otherwise leaks the buffer as still written to.
+        // A receive whose TLS state was released owns its allocation, which
+        // drops with `recv_slots`.
+        if matches!(outstanding, Ok(0)) {
+            for entry in self.recv_slots.iter_mut() {
+                if let Some(InFlightRecv {
+                    conn_index,
+                    buf: RecvBuf::Tls(buf @ None),
+                    ..
+                }) = entry
+                    && let Some(t) = self.tls_table.as_mut()
+                {
+                    crate::tls::tls_recv_cancel(t, *conn_index, buf.take());
+                }
+            }
+        }
 
         // Close connections still queued for this worker: dropping the
         // receiver drops what is queued (`crate::handoff`).
@@ -2006,6 +2144,15 @@ pub(crate) mod tests {
     /// [`attach_conn`] for a plaintext connection as `install_accepted` sets
     /// one up: the backend receives on the stream (`attach_recv_stream`).
     pub(crate) fn attach_backend_conn(driver: &mut Driver) -> (u32, std::net::TcpStream) {
+        attach_backend_conn_with(driver, false)
+    }
+
+    /// [`attach_backend_conn`], for a TLS connection when `tls` is set: its
+    /// `Recv` goes to the TLS state the caller installs.
+    pub(crate) fn attach_backend_conn_with(
+        driver: &mut Driver,
+        tls: bool,
+    ) -> (u32, std::net::TcpStream) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
         let client = std::net::TcpStream::connect(listener.local_addr().expect("listener address"))
             .expect("connect to the listener");
@@ -2018,7 +2165,7 @@ pub(crate) mod tests {
             .allocate()
             .expect("no free connection slots");
         driver
-            .attach_recv_stream(conn_index, server.into())
+            .attach_recv_stream(conn_index, server.into(), tls)
             .expect("register the accepted stream with the backend");
         driver.accumulators.reset(conn_index);
         driver.clear_pending_sends(conn_index as usize, || {
