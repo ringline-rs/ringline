@@ -1,0 +1,1691 @@
+//! [`MioBackend`]: the [`CompletionBackend`] over mio's readiness events.
+//!
+//! Each registered descriptor keeps a "may be readable" and a "may be
+//! writable" flag. Both start set. An operation makes its system call while
+//! its flag is set and completes unless the call returns `EAGAIN`, which
+//! clears the flag; an event from mio sets it again. Every event is recorded
+//! in the flags whether or not an operation is pending, because mio's epoll
+//! and kqueue selectors are edge-triggered and do not report a readiness a
+//! second time.
+//!
+//! Per operation:
+//!
+//! - `Recv` and `RecvFrom` make one `recv`/`recvfrom` into the driver's
+//!   buffer.
+//! - `Send` and `SendV` write until every byte is taken; a remainder waits
+//!   inside the backend for writable (contract 4).
+//! - `Writable` completes while the writable flag is set.
+//! - `Hangup` peeks one byte with `MSG_PEEK`: a byte completes it with 1
+//!   and leaves the bytes for the next `Recv`, end of stream with 0, and a
+//!   reset or other error with 0. mio's read-closed and error events set
+//!   the readable flag, so the peek runs after a FIN or reset arrives.
+//! - `Connect` calls `connect(2)` and, when it is in progress, reads
+//!   `SO_ERROR` once the socket is writable. There is no connect timeout;
+//!   the driver closes a `Connect` that takes too long.
+//! - `ShutdownWrite` is `shutdown(SHUT_WR)`, run after the sends queued
+//!   before it.
+//! - `Close` completes the descriptor's other operations with
+//!   `-ECANCELED`, sets `SO_LINGER {1, 0}` when `reset` is set, closes the
+//!   descriptor and completes (contract 2).
+//! - `Read`, `Write` and `Fsync` complete with `-EOPNOTSUPP`: `file_ops` is
+//!   false, so the driver sends file operations to its disk-I/O pool.
+//!
+//! The backend sets no completion flags and reports [`Caps::NONE`].
+//!
+//! A descriptor is registered with mio the first time an operation on it
+//! waits for a flag, not in [`CompletionBackend::register`]. An unconnected
+//! stream socket is therefore registered only once its `Connect` is in
+//! progress: poll(2) reports `POLLHUP` for an unconnected TCP socket on
+//! Linux, and mio's poll selector drops a descriptor that reports it.
+//!
+//! The system calls are made on the raw descriptor, not through mio's
+//! `try_io`, so the backend tracks mio's interest itself. On epoll and
+//! kqueue a stream is registered for READABLE and WRITABLE once and never
+//! changed. mio's poll selector (Hermit, or `--cfg
+//! mio_unsupported_force_poll_poll` on other Unix targets) is
+//! level-triggered, clears an interest when it fires, and drops a
+//! descriptor whose poll reports `POLLHUP` or `POLLERR`; there the backend
+//! arms exactly the directions that pending operations wait for, with
+//! `reregister`, or with `register` again after a drop.
+//!
+//! The driver can keep its own sources on the same `Poll` through
+//! [`MioBackend::registry`], with tokens outside
+//! [`MioBackend::managed_tokens`]. Their events are kept for
+//! [`MioBackend::take_raw_events`].
+
+use std::collections::VecDeque;
+use std::io;
+use std::net::SocketAddr;
+use std::ops::RangeInclusive;
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use mio::event::Event;
+use mio::{Events, Interest, Poll, Registry, Token};
+
+use super::{Caps, Completion, CompletionBackend, FdKind, Limits, Op, Wake};
+use crate::backend::mio::driver::{MIO_POLL_SELECTOR, write_iovecs};
+
+/// The first token the backend uses: its waker's. Descriptor tokens follow
+/// (see [`MioBackend::managed_tokens`]).
+const FIRST_MANAGED_TOKEN: usize = usize::MAX / 2;
+const WAKE_TOKEN: Token = Token(FIRST_MANAGED_TOKEN);
+
+/// The most iovecs passed to one `writev`/`sendmsg`; a `SendV` with more
+/// slices takes several calls.
+const IOV_BATCH: usize = 64;
+
+/// A descriptor registered with a [`MioBackend`]. The generation makes an
+/// operation on a descriptor that has been closed complete with `-EBADF`
+/// instead of reaching a later descriptor in the same slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MioFd {
+    slot: u32,
+    generation: u32,
+}
+
+/// What mio reported for a source the driver registered itself.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Readiness {
+    pub readable: bool,
+    pub writable: bool,
+    pub error: bool,
+    pub read_closed: bool,
+    pub write_closed: bool,
+    pub priority: bool,
+}
+
+impl Readiness {
+    fn of(event: &Event) -> Readiness {
+        Readiness {
+            readable: event.is_readable(),
+            writable: event.is_writable(),
+            error: event.is_error(),
+            read_closed: event.is_read_closed(),
+            write_closed: event.is_write_closed(),
+            priority: event.is_priority(),
+        }
+    }
+}
+
+/// Wakes a [`MioBackend`] through a `mio::Waker`. A wake after the backend
+/// is dropped reaches a selector nobody polls and has no effect.
+#[derive(Clone)]
+pub(crate) struct MioWaker(Arc<mio::Waker>);
+
+impl Wake for MioWaker {
+    fn wake(&self) {
+        // An error leaves the wait to end at its timeout; there is no one
+        // to report it to.
+        let _ = self.0.wake();
+    }
+}
+
+/// A registered socket. Every system call is made on its raw descriptor;
+/// the mio type is held for registration. A Unix-domain stream socket is
+/// held as a `TcpStream` too, which only wraps the descriptor.
+enum Sock {
+    Stream(mio::net::TcpStream),
+    Datagram(mio::net::UdpSocket),
+    /// Never registered with mio: `file_ops` is false, and file operations
+    /// complete with `-EOPNOTSUPP`.
+    File(OwnedFd),
+}
+
+impl Sock {
+    fn raw(&self) -> RawFd {
+        match self {
+            Sock::Stream(s) => s.as_raw_fd(),
+            Sock::Datagram(s) => s.as_raw_fd(),
+            Sock::File(f) => f.as_raw_fd(),
+        }
+    }
+}
+
+struct Pending {
+    user_data: u64,
+    op: Op<MioFd>,
+    /// Bytes of a `Send` or `SendV` written so far.
+    progress: usize,
+    /// The total length of a `Send` or `SendV`.
+    total: usize,
+}
+
+#[derive(Default)]
+struct Slot {
+    generation: u32,
+    sock: Option<Sock>,
+    /// A system call may succeed without `EAGAIN`.
+    readable: bool,
+    writable: bool,
+    /// `connect(2)` returned `EINPROGRESS`; the result is read on writable.
+    connecting: bool,
+    registered: bool,
+    /// Poll selector only: the interests armed with mio since they last
+    /// fired.
+    armed_read: bool,
+    armed_write: bool,
+    /// Poll selector only: mio dropped the descriptor after `POLLHUP` or
+    /// `POLLERR`, so it must be registered again before it waits.
+    dropped: bool,
+    /// `Recv`, `Hangup`, `RecvFrom`, in submission order.
+    recv: VecDeque<Pending>,
+    /// `Send`, `SendV`, `Writable`, `ShutdownWrite`, `Connect`.
+    send: VecDeque<Pending>,
+    /// A submitted `Close`: its `user_data` and `reset`.
+    close: Option<(u64, bool)>,
+    /// On `MioBackend::dirty`.
+    dirty: bool,
+}
+
+/// The [`CompletionBackend`] over mio. See the module documentation.
+pub(crate) struct MioBackend {
+    poll: Poll,
+    events: Events,
+    waker: Arc<mio::Waker>,
+    limits: Limits,
+    slots: Vec<Slot>,
+    free: Vec<u32>,
+    open: usize,
+    /// Slots with new operations or new readiness, to advance.
+    dirty: Vec<u32>,
+    ready: Vec<Completion>,
+    /// Operations submitted whose completion has not been returned.
+    in_flight: usize,
+    /// Events for tokens outside `managed_tokens`.
+    raw: Vec<(Token, Readiness)>,
+    drained: bool,
+}
+
+fn errno() -> i32 {
+    io::Error::last_os_error()
+        .raw_os_error()
+        .unwrap_or(libc::EIO)
+}
+
+fn would_block(e: i32) -> bool {
+    e == libc::EAGAIN || e == libc::EWOULDBLOCK
+}
+
+fn is_connected(fd: RawFd) -> bool {
+    // SAFETY: plain data, filled by the call.
+    let mut addr: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    // SAFETY: `addr` and `len` outlive the call and `len` is `addr`'s size.
+    unsafe { libc::getpeername(fd, (&raw mut addr).cast(), &mut len) == 0 }
+}
+
+/// The pending error of a socket (`SO_ERROR`), which reading clears.
+fn socket_error(fd: RawFd) -> i32 {
+    let mut err: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: `err` and `len` outlive the call and `len` is `err`'s size.
+    let r = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_ERROR,
+            (&raw mut err).cast(),
+            &mut len,
+        )
+    };
+    if r < 0 { errno() } else { err }
+}
+
+fn set_linger_zero(fd: RawFd) {
+    let linger = crate::sys::linger {
+        l_onoff: 1,
+        l_linger: 0,
+    };
+    // A failure leaves an ordinary close, with a FIN instead of a reset.
+    // SAFETY: `fd` is open and `linger` outlives the call.
+    unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_LINGER,
+            (&raw const linger).cast(),
+            std::mem::size_of::<crate::sys::linger>() as libc::socklen_t,
+        );
+    }
+}
+
+/// Apple sockets: `write_iovecs` uses `writev`, which cannot carry
+/// `MSG_NOSIGNAL`, so a write after a reset would raise SIGPIPE without
+/// `SO_NOSIGPIPE`, as the mio driver sets on its sockets.
+#[cfg(target_vendor = "apple")]
+fn set_nosigpipe(fd: RawFd) {
+    let on: libc::c_int = 1;
+    // SAFETY: `fd` is open and `on` outlives the call.
+    unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_NOSIGPIPE,
+            (&raw const on).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+    }
+}
+
+#[cfg(not(target_vendor = "apple"))]
+fn set_nosigpipe(_fd: RawFd) {}
+
+/// Write the bytes of `iov` after the first `skip`, in one call of at most
+/// `IOV_BATCH` slices. `Err` carries the errno.
+///
+/// # Safety
+///
+/// Every slice in `iov` is valid for reads.
+unsafe fn write_from(fd: RawFd, iov: &[libc::iovec], mut skip: usize) -> Result<usize, i32> {
+    let mut batch = [libc::iovec {
+        iov_base: std::ptr::null_mut(),
+        iov_len: 0,
+    }; IOV_BATCH];
+    let mut n = 0;
+    for v in iov {
+        if n == IOV_BATCH {
+            break;
+        }
+        if skip >= v.iov_len {
+            skip -= v.iov_len;
+            continue;
+        }
+        batch[n] = libc::iovec {
+            // SAFETY: `skip < iov_len`, so the pointer stays in the slice.
+            iov_base: unsafe { (v.iov_base as *mut u8).add(skip) }.cast(),
+            iov_len: v.iov_len - skip,
+        };
+        skip = 0;
+        n += 1;
+    }
+    let r = write_iovecs(fd, &batch[..n]);
+    if r < 0 { Err(errno()) } else { Ok(r as usize) }
+}
+
+impl MioBackend {
+    /// The registry of the backend's `Poll`, for sources the driver keeps
+    /// itself. Their tokens must lie outside [`Self::managed_tokens`]; their
+    /// events end a `wait` and are returned by [`Self::take_raw_events`].
+    pub(crate) fn registry(&self) -> &Registry {
+        self.poll.registry()
+    }
+
+    /// The tokens the backend uses for its waker and its descriptors.
+    pub(crate) fn managed_tokens(&self) -> RangeInclusive<usize> {
+        FIRST_MANAGED_TOKEN..=FIRST_MANAGED_TOKEN + self.limits.max_fds
+    }
+
+    /// The events recorded by `wait` and `poll` for sources registered
+    /// through [`Self::registry`], oldest first. `wait` does not block while
+    /// any are waiting to be taken.
+    pub(crate) fn take_raw_events(&mut self) -> std::vec::Drain<'_, (Token, Readiness)> {
+        self.raw.drain(..)
+    }
+
+    fn slot_token(slot: u32) -> Token {
+        Token(FIRST_MANAGED_TOKEN + 1 + slot as usize)
+    }
+
+    fn live_slot(&self, fd: MioFd) -> Option<usize> {
+        let s = self.slots.get(fd.slot as usize)?;
+        (s.sock.is_some() && s.generation == fd.generation).then_some(fd.slot as usize)
+    }
+
+    fn complete(&mut self, user_data: u64, result: i32) {
+        self.ready.push(Completion {
+            user_data,
+            result,
+            flags: 0,
+        });
+    }
+
+    fn mark_dirty(&mut self, slot: usize) {
+        let s = &mut self.slots[slot];
+        if !s.dirty {
+            s.dirty = true;
+            self.dirty.push(slot as u32);
+        }
+    }
+
+    /// Record one event for a managed slot.
+    fn note_event(&mut self, slot: usize, r: Readiness) {
+        let s = &mut self.slots[slot];
+        if s.sock.is_none() {
+            return;
+        }
+        s.readable |= r.readable || r.read_closed || r.error;
+        s.writable |= r.writable || r.write_closed || r.error;
+        if MIO_POLL_SELECTOR {
+            if r.readable || r.read_closed {
+                s.armed_read = false;
+            }
+            if r.writable || r.write_closed {
+                s.armed_write = false;
+            }
+            // `read_closed && write_closed` is `POLLHUP` on this selector.
+            if r.error || (r.read_closed && r.write_closed) {
+                s.dropped = true;
+                s.armed_read = false;
+                s.armed_write = false;
+            }
+        }
+        self.mark_dirty(slot);
+    }
+
+    fn advance_dirty(&mut self) {
+        let mut dirty = std::mem::take(&mut self.dirty);
+        for &slot in &dirty {
+            let slot = slot as usize;
+            self.slots[slot].dirty = false;
+            self.advance(slot);
+        }
+        dirty.clear();
+        // Advancing marks nothing dirty, so `self.dirty` is still empty;
+        // the swap keeps the allocation.
+        debug_assert!(self.dirty.is_empty());
+        self.dirty = dirty;
+    }
+
+    /// Run every operation on `slot` that can make progress, then arm mio
+    /// for the ones that wait.
+    fn advance(&mut self, slot: usize) {
+        if self.slots[slot].sock.is_none() {
+            return;
+        }
+        if let Some((user_data, reset)) = self.slots[slot].close.take() {
+            self.close_slot(slot, user_data, reset);
+            return;
+        }
+        self.run_recv_side(slot);
+        self.run_send_side(slot);
+        self.arm(slot);
+    }
+
+    /// `Close`: cancel the slot's other operations, then close it and
+    /// complete (contract 2).
+    fn close_slot(&mut self, slot: usize, user_data: u64, reset: bool) {
+        let s = &mut self.slots[slot];
+        let cancelled: Vec<u64> = s
+            .recv
+            .drain(..)
+            .chain(s.send.drain(..))
+            .map(|p| p.user_data)
+            .collect();
+        let sock = s.sock.take();
+        s.generation = s.generation.wrapping_add(1);
+        let registered = s.registered;
+        *s = Slot {
+            generation: s.generation,
+            ..Slot::default()
+        };
+        if let Some(mut sock) = sock {
+            if reset {
+                set_linger_zero(sock.raw());
+            }
+            if registered {
+                // `NotFound` after the poll selector dropped it.
+                let _ = match &mut sock {
+                    Sock::Stream(st) => self.poll.registry().deregister(st),
+                    Sock::Datagram(u) => self.poll.registry().deregister(u),
+                    Sock::File(_) => Ok(()),
+                };
+            }
+            drop(sock);
+        }
+        for ud in cancelled {
+            self.complete(ud, -libc::ECANCELED);
+        }
+        self.complete(user_data, 0);
+        self.free.push(slot as u32);
+        self.open -= 1;
+    }
+
+    fn run_recv_side(&mut self, slot: usize) {
+        let s = &mut self.slots[slot];
+        let fd = s.sock.as_ref().map_or(-1, Sock::raw);
+        let mut done = Vec::new();
+        while let Some(p) = s.recv.front() {
+            if !s.readable {
+                break;
+            }
+            let (ud, op) = (p.user_data, p.op);
+            let r = match op {
+                Op::Recv { buf, len, .. } => {
+                    // SAFETY: `submit`'s caller keeps `buf..buf+len` valid
+                    // and unaliased until this completion is returned.
+                    unsafe { libc::recv(fd, buf.cast(), len as usize, 0) }
+                }
+                Op::Hangup { .. } => {
+                    let mut byte = 0u8;
+                    // A peek leaves the bytes for the next `Recv`.
+                    // SAFETY: one byte of a local.
+                    unsafe { libc::recv(fd, (&raw mut byte).cast(), 1, libc::MSG_PEEK) }
+                }
+                Op::RecvFrom { buf, len, addr, .. } => {
+                    let mut alen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+                    // SAFETY: as for `Recv`, for `buf` and `addr`.
+                    unsafe {
+                        libc::recvfrom(fd, buf.cast(), len as usize, 0, addr.cast(), &mut alen)
+                    }
+                }
+                _ => unreachable!("only receive-side operations are queued here"),
+            };
+            let result = if r >= 0 {
+                match op {
+                    // 1: bytes are waiting; 0: the FIN with none waiting.
+                    Op::Hangup { .. } => (r > 0) as i32,
+                    _ => r as i32,
+                }
+            } else {
+                let e = errno();
+                if e == libc::EINTR {
+                    continue;
+                }
+                if would_block(e) {
+                    s.readable = false;
+                    break;
+                }
+                match op {
+                    // A reset or another error: the peer is gone.
+                    Op::Hangup { .. } => 0,
+                    _ => -e,
+                }
+            };
+            s.recv.pop_front();
+            done.push((ud, result));
+        }
+        for (ud, result) in done {
+            self.complete(ud, result);
+        }
+    }
+
+    fn run_send_side(&mut self, slot: usize) {
+        let s = &mut self.slots[slot];
+        let fd = s.sock.as_ref().map_or(-1, Sock::raw);
+        let mut done = Vec::new();
+        'ops: while let Some(p) = s.send.front_mut() {
+            let ud = p.user_data;
+            let result = match p.op {
+                Op::Send { .. } | Op::SendV { .. } => {
+                    let one;
+                    let iov: &[libc::iovec] = match p.op {
+                        Op::Send { buf, len, .. } => {
+                            one = [libc::iovec {
+                                iov_base: buf as *mut libc::c_void,
+                                iov_len: len as usize,
+                            }];
+                            &one
+                        }
+                        Op::SendV { iov, iovcnt, .. } => {
+                            // SAFETY: the iovec array is valid until the
+                            // completion is returned (`submit`'s contract).
+                            unsafe { std::slice::from_raw_parts(iov, iovcnt as usize) }
+                        }
+                        _ => unreachable!(),
+                    };
+                    // Contract 4: write until every byte is taken or the
+                    // socket is full; a remainder waits here for writable.
+                    loop {
+                        if p.progress == p.total {
+                            break p.total as i32;
+                        }
+                        if !s.writable {
+                            break 'ops;
+                        }
+                        // SAFETY: the slices are the operation's buffers.
+                        match unsafe { write_from(fd, iov, p.progress) } {
+                            Ok(n) => p.progress += n,
+                            Err(libc::EINTR) => {}
+                            Err(e) if would_block(e) => {
+                                s.writable = false;
+                                break 'ops;
+                            }
+                            Err(e) => break -e,
+                        }
+                    }
+                }
+                Op::Writable { .. } => {
+                    if !s.writable {
+                        break;
+                    }
+                    0
+                }
+                Op::ShutdownWrite { .. } => {
+                    // SAFETY: `fd` is the slot's open socket.
+                    if unsafe { libc::shutdown(fd, libc::SHUT_WR) } < 0 {
+                        -errno()
+                    } else {
+                        0
+                    }
+                }
+                Op::Connect { addr, addr_len, .. } => {
+                    if !s.connecting {
+                        // SAFETY: `addr` is valid for `addr_len` bytes until
+                        // the completion is returned.
+                        let r = unsafe { libc::connect(fd, addr.cast(), addr_len) };
+                        let e = if r < 0 { errno() } else { 0 };
+                        if e == libc::EINPROGRESS || e == libc::EINTR {
+                            s.connecting = true;
+                            s.writable = false;
+                            break;
+                        }
+                        if e == 0 {
+                            s.readable = true;
+                            s.writable = true;
+                        }
+                        -e
+                    } else {
+                        if !s.writable {
+                            break;
+                        }
+                        let e = socket_error(fd);
+                        if e == 0 && !is_connected(fd) {
+                            // Writable before the handshake finished.
+                            s.writable = false;
+                            s.armed_write = false;
+                            break;
+                        }
+                        s.connecting = false;
+                        s.readable = true;
+                        -e
+                    }
+                }
+                _ => unreachable!("only send-side operations are queued here"),
+            };
+            s.send.pop_front();
+            done.push((ud, result));
+        }
+        for (ud, result) in done {
+            self.complete(ud, result);
+        }
+    }
+
+    /// Register or arm mio for the directions that pending operations on
+    /// `slot` wait for. A registration error fails the waiting operations.
+    fn arm(&mut self, slot: usize) {
+        let s = &mut self.slots[slot];
+        let need_read = !s.recv.is_empty() && !s.readable;
+        let need_write = !s.send.is_empty() && !s.writable;
+        if !need_read && !need_write {
+            return;
+        }
+        let token = Self::slot_token(slot as u32);
+        let registry = self.poll.registry();
+        let result = if !MIO_POLL_SELECTOR {
+            if s.registered {
+                return;
+            }
+            match s.sock.as_mut() {
+                Some(Sock::Stream(st)) => {
+                    registry.register(st, token, Interest::READABLE | Interest::WRITABLE)
+                }
+                Some(Sock::Datagram(u)) => registry.register(u, token, Interest::READABLE),
+                _ => return,
+            }
+        } else {
+            if s.registered
+                && !s.dropped
+                && (s.armed_read || !need_read)
+                && (s.armed_write || !need_write)
+            {
+                return;
+            }
+            let interest = match (need_read, need_write) {
+                (true, true) => Interest::READABLE | Interest::WRITABLE,
+                (true, false) => Interest::READABLE,
+                _ => Interest::WRITABLE,
+            };
+            let (registered, dropped) = (s.registered, s.dropped);
+            let go = |src: &mut dyn mio::event::Source| {
+                if !registered {
+                    registry.register(src, token, interest)
+                } else if dropped {
+                    // mio's record of the old registration must go first;
+                    // the selector has removed it, so this is `NotFound`.
+                    let _ = registry.deregister(src);
+                    registry.register(src, token, interest)
+                } else {
+                    registry.reregister(src, token, interest)
+                }
+            };
+            match s.sock.as_mut() {
+                Some(Sock::Stream(st)) => go(st),
+                Some(Sock::Datagram(u)) => go(u),
+                _ => return,
+            }
+        };
+        match result {
+            Ok(()) => {
+                s.registered = true;
+                s.dropped = false;
+                s.armed_read = need_read;
+                s.armed_write = need_write;
+            }
+            Err(e) => {
+                let e = e.raw_os_error().unwrap_or(libc::EIO);
+                let failed: Vec<u64> = s
+                    .recv
+                    .drain(..)
+                    .chain(s.send.drain(..))
+                    .map(|p| p.user_data)
+                    .collect();
+                for ud in failed {
+                    self.complete(ud, -e);
+                }
+            }
+        }
+    }
+
+    fn poll_events(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+        match self.poll.poll(&mut self.events, timeout) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => return Ok(()),
+            Err(e) => return Err(e),
+        }
+        let managed = self.managed_tokens();
+        let events = std::mem::replace(&mut self.events, Events::with_capacity(0));
+        for event in events.iter() {
+            let token = event.token();
+            if token == WAKE_TOKEN {
+                continue;
+            }
+            let r = Readiness::of(event);
+            if managed.contains(&token.0) {
+                let slot = token.0 - FIRST_MANAGED_TOKEN - 1;
+                if slot < self.slots.len() {
+                    self.note_event(slot, r);
+                }
+            } else {
+                self.raw.push((token, r));
+            }
+        }
+        self.events = events;
+        Ok(())
+    }
+
+    fn collect(&mut self, out: &mut Vec<Completion>) {
+        self.in_flight -= self.ready.len();
+        out.append(&mut self.ready);
+    }
+}
+
+impl CompletionBackend for MioBackend {
+    type Fd = MioFd;
+    type Waker = MioWaker;
+
+    fn setup(limits: &Limits) -> io::Result<Self> {
+        let poll = Poll::new()?;
+        let waker = Arc::new(mio::Waker::new(poll.registry(), WAKE_TOKEN)?);
+        Ok(MioBackend {
+            poll,
+            events: Events::with_capacity(1024),
+            waker,
+            limits: *limits,
+            slots: Vec::new(),
+            free: Vec::new(),
+            open: 0,
+            dirty: Vec::new(),
+            ready: Vec::new(),
+            in_flight: 0,
+            raw: Vec::new(),
+            drained: false,
+        })
+    }
+
+    fn register(&mut self, fd: OwnedFd, kind: FdKind) -> io::Result<MioFd> {
+        debug_assert!(!self.drained, "register after drain (contract 8)");
+        if self.open >= self.limits.max_fds {
+            return Err(io::Error::from_raw_os_error(libc::EMFILE));
+        }
+        let sock = match kind {
+            FdKind::Stream => {
+                let std = std::net::TcpStream::from(fd);
+                std.set_nonblocking(true)?;
+                set_nosigpipe(std.as_raw_fd());
+                Sock::Stream(mio::net::TcpStream::from_std(std))
+            }
+            FdKind::Datagram => {
+                let std = std::net::UdpSocket::from(fd);
+                std.set_nonblocking(true)?;
+                Sock::Datagram(mio::net::UdpSocket::from_std(std))
+            }
+            FdKind::File => Sock::File(fd),
+        };
+        let slot = match self.free.pop() {
+            Some(slot) => slot,
+            None => {
+                self.slots.push(Slot::default());
+                (self.slots.len() - 1) as u32
+            }
+        };
+        let s = &mut self.slots[slot as usize];
+        s.sock = Some(sock);
+        s.readable = true;
+        s.writable = true;
+        self.open += 1;
+        Ok(MioFd {
+            slot,
+            generation: s.generation,
+        })
+    }
+
+    fn file_ops(&mut self, _fd: MioFd) -> bool {
+        false
+    }
+
+    fn caps(&self) -> Caps {
+        Caps::NONE
+    }
+
+    unsafe fn submit(&mut self, op: Op<MioFd>, user_data: u64) -> io::Result<()> {
+        debug_assert!(!self.drained, "submit after drain (contract 8)");
+        if self.in_flight >= self.limits.max_in_flight {
+            return Err(io::Error::other("in-flight operation limit exceeded"));
+        }
+        self.in_flight += 1;
+        let Some(slot) = self.live_slot(op.fd()) else {
+            self.complete(user_data, -libc::EBADF);
+            return Ok(());
+        };
+        let s = &mut self.slots[slot];
+        if s.close.is_some() {
+            // The descriptor is not used after its `Close`.
+            self.complete(user_data, -libc::EBADF);
+            return Ok(());
+        }
+        let stream = matches!(s.sock, Some(Sock::Stream(_)));
+        let datagram = matches!(s.sock, Some(Sock::Datagram(_)));
+        let mut total = 0;
+        let recv_side = match op {
+            Op::Close { reset, .. } => {
+                s.close = Some((user_data, reset));
+                self.mark_dirty(slot);
+                return Ok(());
+            }
+            Op::Recv { .. } | Op::Hangup { .. } if stream => true,
+            Op::RecvFrom { .. } if datagram => true,
+            Op::Send { len, .. } if stream => {
+                total = len as usize;
+                false
+            }
+            Op::SendV { iov, iovcnt, .. } if stream => {
+                // SAFETY: the iovec array is valid from `submit` on.
+                let iovs = unsafe { std::slice::from_raw_parts(iov, iovcnt as usize) };
+                total = iovs.iter().map(|v| v.iov_len).sum();
+                false
+            }
+            Op::Writable { .. } | Op::ShutdownWrite { .. } | Op::Connect { .. } if stream => false,
+            Op::Read { .. } | Op::Write { .. } | Op::Fsync { .. } => {
+                self.complete(user_data, -libc::EOPNOTSUPP);
+                return Ok(());
+            }
+            _ => {
+                self.complete(user_data, -libc::EINVAL);
+                return Ok(());
+            }
+        };
+        let p = Pending {
+            user_data,
+            op,
+            progress: 0,
+            total,
+        };
+        if recv_side {
+            s.recv.push_back(p);
+        } else {
+            s.send.push_back(p);
+        }
+        self.mark_dirty(slot);
+        Ok(())
+    }
+
+    fn try_send_to(&mut self, fd: MioFd, data: &[u8], peer: &SocketAddr) -> io::Result<usize> {
+        let slot = self
+            .live_slot(fd)
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::EBADF))?;
+        let Some(Sock::Datagram(sock)) = &self.slots[slot].sock else {
+            return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        };
+        // SAFETY: plain data, filled below.
+        let mut addr: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        let len = crate::backend::socket_addr_to_sockaddr(*peer, &mut addr);
+        // A raw call: mio's `send_to` re-arms the socket's READABLE interest
+        // on `WouldBlock` under the poll selector, which `arm` tracks.
+        // SAFETY: `data` and `addr` outlive the call.
+        let n = unsafe {
+            libc::sendto(
+                sock.as_raw_fd(),
+                data.as_ptr().cast(),
+                data.len(),
+                0,
+                (&raw const addr).cast(),
+                len as libc::socklen_t,
+            )
+        };
+        if n < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(n as usize)
+        }
+    }
+
+    fn wait(&mut self, out: &mut Vec<Completion>, timeout: Option<Duration>) -> io::Result<()> {
+        debug_assert!(!self.drained, "wait after drain (contract 8)");
+        self.advance_dirty();
+        let timeout = if self.ready.is_empty() && self.raw.is_empty() {
+            timeout
+        } else {
+            Some(Duration::ZERO)
+        };
+        self.poll_events(timeout)?;
+        self.advance_dirty();
+        self.collect(out);
+        Ok(())
+    }
+
+    fn poll(&mut self, out: &mut Vec<Completion>) -> io::Result<()> {
+        debug_assert!(!self.drained, "poll after drain (contract 8)");
+        self.advance_dirty();
+        self.poll_events(Some(Duration::ZERO))?;
+        self.advance_dirty();
+        self.collect(out);
+        Ok(())
+    }
+
+    fn waker(&self) -> MioWaker {
+        MioWaker(self.waker.clone())
+    }
+
+    /// Cancels every pending operation, `Close` included, with
+    /// `-ECANCELED`, and returns 0: system calls run only inside `wait` and
+    /// `poll`, so after `drain` nothing reads or writes driver memory. The
+    /// descriptors are closed when the backend is dropped.
+    fn drain(&mut self, out: &mut Vec<Completion>, _deadline: Instant) -> io::Result<usize> {
+        self.drained = true;
+        let mut closes = Vec::new();
+        let mut cancelled = Vec::new();
+        for s in &mut self.slots {
+            cancelled.extend(
+                s.recv
+                    .drain(..)
+                    .chain(s.send.drain(..))
+                    .map(|p| p.user_data),
+            );
+            closes.extend(s.close.take().map(|(ud, _)| ud));
+        }
+        for ud in cancelled.into_iter().chain(closes) {
+            self.complete(ud, -libc::ECANCELED);
+        }
+        self.collect(out);
+        Ok(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream, UdpSocket};
+    use std::os::fd::FromRawFd;
+
+    use super::*;
+    use crate::backend::completion_backend::contract::{Harness, PeerState};
+
+    const DEADLINE: Duration = Duration::from_secs(10);
+    const PROMPT: Duration = Duration::from_secs(5);
+
+    /// The far end of a socket registered with the backend.
+    pub(crate) enum MioPeer {
+        /// `None` once the peer has reset the connection.
+        Stream(Option<TcpStream>),
+        Datagram {
+            sock: UdpSocket,
+            to: SocketAddr,
+        },
+    }
+
+    impl MioPeer {
+        fn stream(&mut self) -> &mut TcpStream {
+            match self {
+                MioPeer::Stream(Some(s)) => s,
+                _ => panic!("not an open stream peer"),
+            }
+        }
+    }
+
+    /// Runs the contract suite on [`MioBackend`] over loopback sockets.
+    pub(crate) struct MioHarness {
+        listener: TcpListener,
+        /// The connections that keep each `refusing` port in use.
+        held: Vec<(TcpStream, TcpStream)>,
+    }
+
+    impl MioHarness {
+        pub(crate) fn new() -> MioHarness {
+            MioHarness {
+                listener: TcpListener::bind("127.0.0.1:0").unwrap(),
+                held: Vec::new(),
+            }
+        }
+    }
+
+    fn sockaddr(addr: SocketAddr) -> (libc::sockaddr_storage, u32) {
+        // SAFETY: plain data.
+        let mut s: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        let len = crate::backend::socket_addr_to_sockaddr(addr, &mut s);
+        (s, len)
+    }
+
+    /// A new IPv4 stream socket that is neither bound nor connected.
+    fn tcp_socket() -> OwnedFd {
+        // SAFETY: a new socket, owned by the returned `OwnedFd`.
+        let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
+        assert!(fd >= 0, "socket: {}", io::Error::last_os_error());
+        // SAFETY: `fd` is the new socket and nothing else owns it.
+        unsafe { OwnedFd::from_raw_fd(fd) }
+    }
+
+    fn set_int_opt(fd: RawFd, level: libc::c_int, name: libc::c_int, value: libc::c_int) {
+        // SAFETY: `value` outlives the call.
+        let r = unsafe {
+            libc::setsockopt(
+                fd,
+                level,
+                name,
+                (&raw const value).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        assert_eq!(r, 0, "setsockopt: {}", io::Error::last_os_error());
+    }
+
+    /// A loopback port that refuses connections, held by the client end of
+    /// an established loopback connection; copied from `refusing_port` in
+    /// `ringline/tests/common/mod.rs`, which a unit test cannot import.
+    /// Nothing listens on it, and the port stays in use while the returned
+    /// streams live, so a port-0 bind is never given it. A bound socket that
+    /// never listens does not work: macOS drops a SYN to it instead of
+    /// refusing. The client end is bound to `127.0.0.1:0` before it
+    /// connects, so that Linux cannot pick the port as the source port of a
+    /// later connect to it, which would connect to itself.
+    fn refusing_port() -> ((TcpStream, TcpStream), u16) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let fd = tcp_socket();
+        let raw = fd.as_raw_fd();
+        let (local, llen) = sockaddr(SocketAddr::from(([127, 0, 0, 1], 0)));
+        let (remote, rlen) = sockaddr(listener.local_addr().unwrap());
+        // SAFETY: both addresses are valid for their lengths.
+        unsafe {
+            assert_eq!(libc::bind(raw, (&raw const local).cast(), llen), 0);
+            assert_eq!(libc::connect(raw, (&raw const remote).cast(), rlen), 0);
+        }
+        let client = TcpStream::from(fd);
+        let (server, _) = listener.accept().unwrap();
+        let port = client.local_addr().unwrap().port();
+        ((client, server), port)
+    }
+
+    impl Harness for MioHarness {
+        type B = MioBackend;
+        type Peer = MioPeer;
+
+        fn limits(&self) -> Limits {
+            Limits {
+                max_fds: 64,
+                max_in_flight: 64,
+            }
+        }
+
+        fn setup(&mut self) -> MioBackend {
+            MioBackend::setup(&self.limits()).unwrap()
+        }
+
+        fn stream(&mut self, b: &mut MioBackend) -> (MioFd, MioPeer) {
+            let client = TcpStream::connect(self.listener.local_addr().unwrap()).unwrap();
+            let (server, _) = self.listener.accept().unwrap();
+            server.set_nonblocking(true).unwrap();
+            let fd = b.register(client.into(), FdKind::Stream).unwrap();
+            (fd, MioPeer::Stream(Some(server)))
+        }
+
+        fn unconnected(&mut self, b: &mut MioBackend) -> (MioFd, libc::sockaddr_storage, u32) {
+            let fd = b.register(tcp_socket(), FdKind::Stream).unwrap();
+            let (addr, len) = sockaddr(self.listener.local_addr().unwrap());
+            (fd, addr, len)
+        }
+
+        fn accept(&mut self, _b: &mut MioBackend, _fd: MioFd) -> MioPeer {
+            let (server, _) = self.listener.accept().unwrap();
+            server.set_nonblocking(true).unwrap();
+            MioPeer::Stream(Some(server))
+        }
+
+        fn refusing(&mut self, b: &mut MioBackend) -> (MioFd, libc::sockaddr_storage, u32) {
+            let (held, port) = refusing_port();
+            self.held.push(held);
+            let fd = b.register(tcp_socket(), FdKind::Stream).unwrap();
+            let (addr, len) = sockaddr(SocketAddr::from(([127, 0, 0, 1], port)));
+            (fd, addr, len)
+        }
+
+        fn datagram(&mut self, b: &mut MioBackend) -> (MioFd, MioPeer, SocketAddr) {
+            let mine = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+            peer.set_nonblocking(true).unwrap();
+            let to = mine.local_addr().unwrap();
+            let peer_addr = peer.local_addr().unwrap();
+            let fd = b.register(mine.into(), FdKind::Datagram).unwrap();
+            (fd, MioPeer::Datagram { sock: peer, to }, peer_addr)
+        }
+
+        fn peer_write(&mut self, _b: &mut MioBackend, p: &mut MioPeer, data: &[u8]) {
+            let s = p.stream();
+            let end = Instant::now() + DEADLINE;
+            let mut off = 0;
+            while off < data.len() {
+                match s.write(&data[off..]) {
+                    Ok(n) => off += n,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        assert!(Instant::now() < end, "the peer could not write");
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(e) => panic!("peer write: {e}"),
+                }
+            }
+        }
+
+        fn peer_close(&mut self, _b: &mut MioBackend, p: &mut MioPeer) {
+            p.stream().shutdown(std::net::Shutdown::Write).unwrap();
+        }
+
+        fn peer_reset(&mut self, _b: &mut MioBackend, p: &mut MioPeer) {
+            set_linger_zero(p.stream().as_raw_fd());
+            *p = MioPeer::Stream(None);
+        }
+
+        fn peer_read(
+            &mut self,
+            _b: &mut MioBackend,
+            p: &mut MioPeer,
+            out: &mut Vec<u8>,
+        ) -> PeerState {
+            let s = p.stream();
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                match s.read(&mut buf) {
+                    Ok(0) => return PeerState::Eof,
+                    Ok(n) => out.extend_from_slice(&buf[..n]),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => return PeerState::Open,
+                    Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {
+                        return PeerState::Reset;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e) => panic!("peer read: {e}"),
+                }
+            }
+        }
+
+        fn peer_send_datagram(&mut self, _b: &mut MioBackend, p: &mut MioPeer, data: &[u8]) {
+            let MioPeer::Datagram { sock, to } = p else {
+                panic!("not a datagram peer");
+            };
+            assert_eq!(sock.send_to(data, *to).unwrap(), data.len());
+        }
+
+        fn peer_recv_datagram(&mut self, _b: &mut MioBackend, p: &mut MioPeer) -> Option<Vec<u8>> {
+            let MioPeer::Datagram { sock, .. } = p else {
+                panic!("not a datagram peer");
+            };
+            let mut buf = [0u8; 2048];
+            match sock.recv_from(&mut buf) {
+                Ok((n, _)) => Some(buf[..n].to_vec()),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => None,
+                Err(e) => panic!("peer recv: {e}"),
+            }
+        }
+    }
+
+    contract_tests!(loopback, MioHarness::new());
+
+    fn limits() -> Limits {
+        Limits {
+            max_fds: 8,
+            max_in_flight: 8,
+        }
+    }
+
+    fn has(out: &[Completion], user_data: u64) -> bool {
+        out.iter().any(|c| c.user_data == user_data)
+    }
+
+    fn result(out: &[Completion], user_data: u64) -> i32 {
+        let all: Vec<_> = out.iter().filter(|c| c.user_data == user_data).collect();
+        assert_eq!(all.len(), 1, "user_data {user_data} in {out:?}");
+        all[0].result
+    }
+
+    fn position(out: &[Completion], user_data: u64) -> usize {
+        out.iter().position(|c| c.user_data == user_data).unwrap()
+    }
+
+    /// Wait until `done(out)`, calling `pump` after each wait.
+    fn wait_until(
+        b: &mut MioBackend,
+        out: &mut Vec<Completion>,
+        mut pump: impl FnMut(),
+        done: impl Fn(&[Completion]) -> bool,
+    ) {
+        let end = Instant::now() + DEADLINE;
+        while !done(out) {
+            assert!(Instant::now() < end, "timed out; completions: {out:?}");
+            b.wait(out, Some(Duration::from_millis(10))).unwrap();
+            pump();
+        }
+    }
+
+    fn finish(mut b: MioBackend, out: &mut Vec<Completion>) {
+        assert_eq!(b.drain(out, Instant::now() + PROMPT).unwrap(), 0);
+    }
+
+    /// A loopback connection whose sender and receiver buffers are set
+    /// small, so that a few hundred KiB fill them. Returns the client,
+    /// registered with `b`, and the blocking server end.
+    fn small_buffered_stream(b: &mut MioBackend) -> (MioFd, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        set_int_opt(
+            client.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_SNDBUF,
+            16 * 1024,
+        );
+        set_int_opt(
+            server.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVBUF,
+            16 * 1024,
+        );
+        let fd = b.register(client.into(), FdKind::Stream).unwrap();
+        (fd, server)
+    }
+
+    /// Contract 4 against a peer that stops reading: the `Send` stays
+    /// pending while the socket is full, and once the peer reads, completes
+    /// with its full length and every byte in order.
+    #[test]
+    fn a_send_to_a_peer_that_does_not_read_waits_and_is_never_short() {
+        let data: Vec<u8> = (0..4 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
+        let mut out = Vec::new();
+        let mut b = MioBackend::setup(&limits()).unwrap();
+        let (fd, mut server) = small_buffered_stream(&mut b);
+        // SAFETY: `data` outlives the backend, which is drained below.
+        unsafe {
+            b.submit(
+                Op::Send {
+                    fd,
+                    buf: data.as_ptr(),
+                    len: data.len() as u32,
+                },
+                1,
+            )
+            .unwrap();
+        }
+        // 4 MiB does not fit in the two buffers, so the send must wait. The
+        // number of waits bounds the check from above; their duration is
+        // not asserted.
+        for _ in 0..10 {
+            b.wait(&mut out, Some(Duration::from_millis(5))).unwrap();
+        }
+        assert!(out.is_empty(), "completed against a full socket: {out:?}");
+        let reader = std::thread::spawn(move || {
+            let mut got = Vec::new();
+            server.read_to_end(&mut got).unwrap();
+            got
+        });
+        wait_until(&mut b, &mut out, || {}, |o| has(o, 1));
+        assert_eq!(result(&out, 1), data.len() as i32);
+        // SAFETY: the operation names no memory.
+        unsafe { b.submit(Op::Close { fd, reset: false }, 2).unwrap() };
+        wait_until(&mut b, &mut out, || {}, |o| has(o, 2));
+        let got = reader.join().unwrap();
+        assert_eq!(got.len(), data.len());
+        assert!(got == data, "the peer's bytes differ from the send");
+        finish(b, &mut out);
+    }
+
+    /// A `Send` waiting for room keeps waiting after the peer half-closes,
+    /// and completes once the peer reads. A `Recv` armed at the half-close
+    /// returns 0. On macOS, poll(2) reports `POLLHUP` for the half-close
+    /// while POLLIN is polled, after which mio's poll selector has dropped
+    /// the descriptor and the backend must register it again for the
+    /// `Send`.
+    #[test]
+    fn a_send_waiting_for_room_survives_the_peers_half_close() {
+        let data = vec![3u8; 4 * 1024 * 1024];
+        let mut rbuf = [0u8; 16];
+        let mut out = Vec::new();
+        let mut b = MioBackend::setup(&limits()).unwrap();
+        let (fd, mut server) = small_buffered_stream(&mut b);
+        // SAFETY: `data` and `rbuf` outlive the backend.
+        unsafe {
+            b.submit(
+                Op::Send {
+                    fd,
+                    buf: data.as_ptr(),
+                    len: data.len() as u32,
+                },
+                1,
+            )
+            .unwrap();
+            b.submit(
+                Op::Recv {
+                    fd,
+                    buf: rbuf.as_mut_ptr(),
+                    len: 16,
+                },
+                3,
+            )
+            .unwrap();
+        }
+        for _ in 0..5 {
+            b.wait(&mut out, Some(Duration::from_millis(5))).unwrap();
+        }
+        assert!(out.is_empty(), "{out:?}");
+        server.shutdown(std::net::Shutdown::Write).unwrap();
+        wait_until(&mut b, &mut out, || {}, |o| has(o, 3));
+        assert_eq!(result(&out, 3), 0, "the Recv did not see the FIN");
+        for _ in 0..5 {
+            b.wait(&mut out, Some(Duration::from_millis(5))).unwrap();
+        }
+        assert!(!has(&out, 1), "{out:?}");
+        let reader = std::thread::spawn(move || {
+            let mut got = Vec::new();
+            server.read_to_end(&mut got).unwrap();
+            got.len()
+        });
+        wait_until(&mut b, &mut out, || {}, |o| has(o, 1));
+        assert_eq!(result(&out, 1), data.len() as i32);
+        // SAFETY: the operation names no memory.
+        unsafe { b.submit(Op::Close { fd, reset: false }, 2).unwrap() };
+        wait_until(&mut b, &mut out, || {}, |o| has(o, 2));
+        assert_eq!(reader.join().unwrap(), data.len());
+        finish(b, &mut out);
+    }
+
+    /// A `Close` cancels a `Send` that waits for room as well as a pending
+    /// `Recv`, before it completes.
+    #[test]
+    fn close_cancels_a_send_waiting_for_room() {
+        let data = vec![7u8; 4 * 1024 * 1024];
+        let mut buf = [0u8; 16];
+        let mut out = Vec::new();
+        let mut b = MioBackend::setup(&limits()).unwrap();
+        let (fd, _server) = small_buffered_stream(&mut b);
+        // SAFETY: `data` and `buf` outlive the backend.
+        unsafe {
+            b.submit(
+                Op::Send {
+                    fd,
+                    buf: data.as_ptr(),
+                    len: data.len() as u32,
+                },
+                1,
+            )
+            .unwrap();
+            b.submit(
+                Op::Recv {
+                    fd,
+                    buf: buf.as_mut_ptr(),
+                    len: 16,
+                },
+                2,
+            )
+            .unwrap();
+        }
+        for _ in 0..5 {
+            b.wait(&mut out, Some(Duration::from_millis(5))).unwrap();
+        }
+        assert!(out.is_empty(), "{out:?}");
+        // SAFETY: the operation names no memory.
+        unsafe { b.submit(Op::Close { fd, reset: true }, 3).unwrap() };
+        wait_until(&mut b, &mut out, || {}, |o| has(o, 3));
+        assert_eq!(result(&out, 1), -libc::ECANCELED);
+        assert_eq!(result(&out, 2), -libc::ECANCELED);
+        assert_eq!(result(&out, 3), 0);
+        assert!(position(&out, 1) < position(&out, 3));
+        assert!(position(&out, 2) < position(&out, 3));
+        finish(b, &mut out);
+    }
+
+    /// An address whose connect stays in progress, and what keeps it so.
+    ///
+    /// Linux: a listener with a backlog of 0 that never accepts and whose
+    /// accept queue is already full; Linux drops a SYN to such a listener.
+    /// Every 127/8 address is local on Linux, so another loopback address
+    /// would answer.
+    #[cfg(target_os = "linux")]
+    fn unanswered_address() -> (SocketAddr, Vec<OwnedFd>) {
+        let listener = tcp_socket();
+        let (any, any_len) = sockaddr(SocketAddr::from(([127, 0, 0, 1], 0)));
+        // SAFETY: `any` is valid for `any_len` bytes.
+        unsafe {
+            assert_eq!(
+                libc::bind(listener.as_raw_fd(), (&raw const any).cast(), any_len),
+                0
+            );
+            assert_eq!(libc::listen(listener.as_raw_fd(), 0), 0);
+        }
+        let port = TcpListener::from(listener.try_clone().unwrap())
+            .local_addr()
+            .unwrap()
+            .port();
+        let target = SocketAddr::from(([127, 0, 0, 1], port));
+        let mut held = vec![listener];
+        // Fill the accept queue. These connects may complete or stay
+        // pending; either is fine.
+        for _ in 0..4 {
+            let fd = tcp_socket();
+            // SAFETY: `fd` is a new socket.
+            unsafe {
+                let fl = libc::fcntl(fd.as_raw_fd(), libc::F_GETFL);
+                libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, fl | libc::O_NONBLOCK);
+            }
+            let (a, l) = sockaddr(target);
+            // SAFETY: `a` is valid for `l` bytes.
+            unsafe { libc::connect(fd.as_raw_fd(), (&raw const a).cast(), l) };
+            held.push(fd);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        (target, held)
+    }
+
+    /// An address whose connect stays in progress. macOS configures only
+    /// 127.0.0.1 on `lo0` and drops a SYN to another 127/8 address. (A full
+    /// accept queue does not work there: macOS answers past the backlog.)
+    #[cfg(not(target_os = "linux"))]
+    fn unanswered_address() -> (SocketAddr, Vec<OwnedFd>) {
+        (SocketAddr::from(([127, 0, 0, 2], 9)), Vec::new())
+    }
+
+    /// The driver's connect timeout closes a `Connect` the backend still
+    /// has pending, which completes with `-ECANCELED` before the `Close`.
+    /// The backend has no connect timeout of its own.
+    #[test]
+    fn a_pending_connect_closed_by_a_timeout_completes_with_ecanceled() {
+        let (target, held) = unanswered_address();
+        let (addr, addr_len) = sockaddr(target);
+        let mut out = Vec::new();
+        let mut b = MioBackend::setup(&limits()).unwrap();
+        let fd = b.register(tcp_socket(), FdKind::Stream).unwrap();
+        // SAFETY: `addr` outlives the backend.
+        unsafe {
+            b.submit(
+                Op::Connect {
+                    fd,
+                    addr: &addr,
+                    addr_len,
+                },
+                1,
+            )
+            .unwrap();
+        }
+        for _ in 0..10 {
+            b.wait(&mut out, Some(Duration::from_millis(10))).unwrap();
+        }
+        assert!(out.is_empty(), "the connect did not stay pending: {out:?}");
+        // SAFETY: the operation names no memory.
+        unsafe { b.submit(Op::Close { fd, reset: false }, 2).unwrap() };
+        wait_until(&mut b, &mut out, || {}, |o| has(o, 2));
+        assert_eq!(result(&out, 1), -libc::ECANCELED);
+        assert_eq!(result(&out, 2), 0);
+        assert!(position(&out, 1) < position(&out, 2));
+        finish(b, &mut out);
+        drop(held);
+    }
+
+    /// `Hangup` with bytes waiting completes with 1 without consuming them:
+    /// the next `Recv` gets them.
+    #[test]
+    fn hangup_with_bytes_waiting_completes_with_1_and_leaves_them() {
+        let mut buf = [0u8; 16];
+        let mut out = Vec::new();
+        let mut h = MioHarness::new();
+        let mut b = h.setup();
+        let (fd, mut peer) = h.stream(&mut b);
+        h.peer_write(&mut b, &mut peer, b"left");
+        // SAFETY: the operation names no memory.
+        unsafe { b.submit(Op::Hangup { fd }, 1).unwrap() };
+        wait_until(&mut b, &mut out, || {}, |o| has(o, 1));
+        assert_eq!(result(&out, 1), 1);
+        // SAFETY: `buf` outlives the backend.
+        unsafe {
+            b.submit(
+                Op::Recv {
+                    fd,
+                    buf: buf.as_mut_ptr(),
+                    len: 16,
+                },
+                2,
+            )
+            .unwrap();
+        }
+        wait_until(&mut b, &mut out, || {}, |o| has(o, 2));
+        assert_eq!(result(&out, 2), 4);
+        assert_eq!(&buf[..4], b"left");
+        finish(b, &mut out);
+    }
+
+    /// A connected datagram socket keeps receiving after an ICMP error.
+    /// The error completes the pending `RecvFrom`; mio's poll selector
+    /// drops a descriptor that reports `POLLERR`, so the next `RecvFrom`
+    /// must register it again.
+    #[test]
+    fn a_connected_datagram_socket_receives_again_after_an_icmp_error() {
+        let mut buf = [0u8; 64];
+        // SAFETY: plain data.
+        let mut src: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        let mut out = Vec::new();
+        let mut b = MioBackend::setup(&limits()).unwrap();
+        // A port with nothing bound, which answers with ICMP port
+        // unreachable, and is bound again below.
+        let closed = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let closed_addr = closed.local_addr().unwrap();
+        drop(closed);
+        let mine = UdpSocket::bind("127.0.0.1:0").unwrap();
+        mine.connect(closed_addr).unwrap();
+        let mine_addr = mine.local_addr().unwrap();
+        // macOS refuses `sendto` with an address on a connected socket
+        // (`EISCONN`), so the probe goes out through a duplicate.
+        let probe = mine.try_clone().unwrap();
+        let fd = b.register(mine.into(), FdKind::Datagram).unwrap();
+        let recv_from =
+            |b: &mut MioBackend, buf: &mut [u8; 64], src: &mut libc::sockaddr_storage, ud| {
+                // SAFETY: `buf` and `src` outlive the backend.
+                unsafe {
+                    b.submit(
+                        Op::RecvFrom {
+                            fd,
+                            buf: buf.as_mut_ptr(),
+                            len: 64,
+                            addr: src,
+                        },
+                        ud,
+                    )
+                    .unwrap();
+                }
+            };
+        recv_from(&mut b, &mut buf, &mut src, 1);
+        b.poll(&mut out).unwrap();
+        assert!(out.is_empty(), "{out:?}");
+        assert_eq!(probe.send(b"probe").unwrap(), 5);
+        wait_until(&mut b, &mut out, || {}, |o| has(o, 1));
+        assert_eq!(result(&out, 1), -libc::ECONNREFUSED);
+        recv_from(&mut b, &mut buf, &mut src, 2);
+        b.poll(&mut out).unwrap();
+        assert!(!has(&out, 2), "{out:?}");
+        let peer = UdpSocket::bind(closed_addr).unwrap();
+        peer.send_to(b"again", mine_addr).unwrap();
+        wait_until(&mut b, &mut out, || {}, |o| has(o, 2));
+        assert_eq!(result(&out, 2), 5);
+        assert_eq!(&buf[..5], b"again");
+        finish(b, &mut out);
+    }
+
+    /// A waker used after its worker thread has drained and dropped the
+    /// backend and exited does nothing, from any thread, however often.
+    #[test]
+    fn a_waker_used_after_its_worker_exits_is_harmless() {
+        let w = std::thread::spawn(|| {
+            let mut out = Vec::new();
+            let b = MioBackend::setup(&limits()).unwrap();
+            let w = b.waker();
+            finish(b, &mut out);
+            w
+        })
+        .join()
+        .unwrap();
+        for _ in 0..10_000 {
+            w.wake();
+        }
+        let w2 = w.clone();
+        std::thread::spawn(move || {
+            for _ in 0..10_000 {
+                w2.wake();
+            }
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// Events for a source the driver registered through `registry()` are
+    /// returned by `take_raw_events`, not as completions, and the backend's
+    /// own tokens never appear there. While such events wait to be taken,
+    /// `wait` does not block.
+    #[test]
+    fn take_raw_events_returns_unmanaged_tokens_only() {
+        let mut buf = [0u8; 16];
+        let mut out = Vec::new();
+        let mut h = MioHarness::new();
+        let mut b = h.setup();
+        let (fd, mut peer) = h.stream(&mut b);
+        let mut unmanaged = mio::net::UdpSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let token = Token(7);
+        assert!(!b.managed_tokens().contains(&token.0));
+        b.registry()
+            .register(&mut unmanaged, token, Interest::READABLE)
+            .unwrap();
+        // SAFETY: `buf` outlives the backend.
+        unsafe {
+            b.submit(
+                Op::Recv {
+                    fd,
+                    buf: buf.as_mut_ptr(),
+                    len: 16,
+                },
+                1,
+            )
+            .unwrap();
+        }
+        b.poll(&mut out).unwrap();
+        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sender
+            .send_to(b"x", unmanaged.local_addr().unwrap())
+            .unwrap();
+        h.peer_write(&mut b, &mut peer, b"y");
+        let mut raw = Vec::new();
+        let end = Instant::now() + DEADLINE;
+        while raw.is_empty() || !has(&out, 1) {
+            assert!(Instant::now() < end, "raw {raw:?}, completions {out:?}");
+            b.wait(&mut out, Some(Duration::from_millis(10))).unwrap();
+            if !raw.is_empty() {
+                continue;
+            }
+            // Leave the events untaken once: the next wait must not block.
+            if !b.raw.is_empty() {
+                let t = Instant::now();
+                b.wait(&mut out, Some(DEADLINE)).unwrap();
+                assert!(t.elapsed() < PROMPT, "wait blocked with raw events untaken");
+            }
+            raw.extend(b.take_raw_events());
+        }
+        assert_eq!(result(&out, 1), 1);
+        assert!(raw.iter().all(|(t, _)| *t == token), "{raw:?}");
+        assert!(raw.iter().any(|(_, r)| r.readable), "{raw:?}");
+        assert_eq!(b.take_raw_events().count(), 0);
+        b.registry().deregister(&mut unmanaged).unwrap();
+        finish(b, &mut out);
+    }
+
+    /// Beyond `max_in_flight`, `submit` fails, with an error that does not
+    /// ask for a retry (contract 1 covers only submissions within limits).
+    #[test]
+    fn submit_beyond_max_in_flight_fails_without_would_block() {
+        let mut bufs = [[0u8; 4]; 9];
+        let mut out = Vec::new();
+        let mut h = MioHarness::new();
+        let mut b = MioBackend::setup(&limits()).unwrap();
+        let (fd, _peer) = h.stream(&mut b);
+        let (rest, last) = bufs.split_at_mut(8);
+        for (i, buf) in rest.iter_mut().enumerate() {
+            // SAFETY: `bufs` outlives the backend. Eight `Recv`s on one
+            // socket break contract 3; this backend runs them in order.
+            unsafe {
+                b.submit(
+                    Op::Recv {
+                        fd,
+                        buf: buf.as_mut_ptr(),
+                        len: 4,
+                    },
+                    i as u64,
+                )
+                .unwrap();
+            }
+        }
+        // SAFETY: as above.
+        let err = unsafe {
+            b.submit(
+                Op::Recv {
+                    fd,
+                    buf: last[0].as_mut_ptr(),
+                    len: 4,
+                },
+                8,
+            )
+        }
+        .unwrap_err();
+        assert_ne!(err.kind(), io::ErrorKind::WouldBlock);
+        finish(b, &mut out);
+        assert_eq!(out.len(), 8);
+    }
+
+    /// An operation on a descriptor after its `Close` completed completes
+    /// with `-EBADF`, also when a new descriptor has taken its slot.
+    #[test]
+    fn an_operation_on_a_closed_descriptor_completes_with_ebadf() {
+        let mut out = Vec::new();
+        let mut h = MioHarness::new();
+        let mut b = MioBackend::setup(&limits()).unwrap();
+        let (old, _p0) = h.stream(&mut b);
+        // SAFETY: the operations name no memory.
+        unsafe {
+            b.submit(
+                Op::Close {
+                    fd: old,
+                    reset: false,
+                },
+                1,
+            )
+            .unwrap()
+        };
+        wait_until(&mut b, &mut out, || {}, |o| has(o, 1));
+        let (new, _p1) = h.stream(&mut b);
+        assert_eq!(new.slot, old.slot, "the slot was not reused");
+        // SAFETY: as above.
+        unsafe { b.submit(Op::Writable { fd: old }, 2).unwrap() };
+        wait_until(&mut b, &mut out, || {}, |o| has(o, 2));
+        assert_eq!(result(&out, 2), -libc::EBADF);
+        finish(b, &mut out);
+    }
+}

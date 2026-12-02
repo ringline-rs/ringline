@@ -75,6 +75,12 @@
 //! runs the suite through `contract_tests!` with its own harness.
 //! `test_backend::TestBackend` is a scripted backend that meets the contract
 //! and runs the suite in several completion orders.
+//!
+//! # Backends
+//!
+//! `mio_backend::MioBackend` implements the trait over mio's readiness
+//! events, in builds without io_uring, and runs the suite on loopback
+//! sockets.
 
 // No driver calls the trait yet; tests do.
 #![cfg_attr(not(test), allow(dead_code))]
@@ -91,6 +97,10 @@ use crate::RegionId;
 pub(crate) mod contract;
 #[cfg(test)]
 pub(crate) mod test_backend;
+// Uses the mio driver's send helper and selector cfg, so it is compiled
+// where the mio driver is.
+#[cfg(not(has_io_uring))]
+pub(crate) mod mio_backend;
 
 /// One operation on a registered descriptor.
 ///

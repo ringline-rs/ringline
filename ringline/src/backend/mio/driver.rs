@@ -1497,7 +1497,7 @@ impl Driver {
 /// driver does the same: `mio::net::TcpStream::connect` sets it on outbound
 /// sockets and `install_accepted` on accepted ones. Hermit has neither
 /// `sendmsg` nor signals. Other Unix targets are not protected.
-fn write_iovecs(fd: std::os::fd::RawFd, iovecs: &[libc::iovec]) -> isize {
+pub(crate) fn write_iovecs(fd: std::os::fd::RawFd, iovecs: &[libc::iovec]) -> isize {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         // SAFETY: a zeroed `msghdr` is valid (no name, no control data).
