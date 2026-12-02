@@ -1,0 +1,331 @@
+//! The per-operation interface between a driver and the I/O mechanism
+//! beneath it.
+//!
+//! A driver registers descriptors with a [`CompletionBackend`], submits an [`Op`] on
+//! one with a `user_data` of its choosing, and later receives exactly one
+//! [`Completion`] carrying that `user_data` from [`CompletionBackend::wait`] or
+//! [`CompletionBackend::poll`]. The trait requires `Sized`, so it is used
+//! through generics and every call is static.
+//!
+//! The trait is crate-private: adding an operation or a method breaks no
+//! user.
+//!
+//! # Contract
+//!
+//! Every backend meets these, and a driver built on the trait relies on
+//! them. The first two keep the driver free of submission-queue retries and
+//! of io_uring's `IOSQE_IO_LINK` chains.
+//!
+//! 1. [`CompletionBackend::submit`] never asks the caller to retry. There is no
+//!    `EBUSY` or `EAGAIN` backpressure on submission while the driver stays
+//!    within the [`Limits`] it passed to [`CompletionBackend::setup`].
+//! 2. [`Op::Close`] completes after every other operation on its descriptor
+//!    has completed, those still pending with `-ECANCELED`. The driver needs
+//!    no link chain to order them. A driver submits a graceful (non-reset)
+//!    `Close` only after the descriptor's sends have completed or its close
+//!    deadline has passed, so a graceful close cancels nothing the driver
+//!    still wants.
+//! 3. A stream socket has at most one receive-side operation ([`Op::Recv`],
+//!    [`Op::Hangup`]) and one send-side operation ([`Op::Send`],
+//!    [`Op::SendV`], [`Op::Writable`], [`Op::ShutdownWrite`],
+//!    [`Op::Connect`]) in flight. This is the caller's obligation. A backend
+//!    may fail a second operation on the same side or run it; the driver
+//!    submits none. `ShutdownWrite` is send-side, so the driver submits it
+//!    after the previous send-side operation has completed. A datagram
+//!    socket has at most one [`Op::RecvFrom`] in flight; its sends go
+//!    through [`CompletionBackend::try_send_to`].
+//! 4. `Send` and `SendV` are never short. A send waits for room inside the
+//!    backend; the driver never resubmits a remainder.
+//! 5. Completions of different operations arrive in any order.
+//! 6. Nothing outside the backend makes a system call on a registered
+//!    descriptor: no `read`, `write`, `poll`, `getsockopt` or `close`.
+//! 7. [`F_MORE`] and [`F_EOF`] are hints. A backend is free never to set
+//!    them. A `Recv` that returns 0 is the authoritative end of stream, and
+//!    the driver is correct without the hints.
+//! 8. After [`CompletionBackend::drain`] returns, no operation reads or
+//!    writes driver memory except the buffers of operations whose completion
+//!    it has not returned; `drain` returns how many there are. A backend
+//!    whose kernel can still touch a buffer after teardown counts its
+//!    operation as outstanding, and the driver leaks those buffers. After
+//!    `drain` the driver calls no method on the backend and may only drop
+//!    it. Dropping a backend with operations in flight is allowed only after
+//!    `drain`.
+//!
+//! # Reserved for later extensions
+//!
+//! The following are not allowed today. Each will be used only when
+//! [`CompletionBackend::caps`] reports the extension that needs it, and each contract
+//! test that the extension relaxes says so in a `Relaxed when:` line, so
+//! the relaxation is one visible change:
+//!
+//! - Operations with more than one completion: a zero-copy send completes
+//!   once with its result and again with [`F_NOTIF`], and its buffer stays
+//!   the backend's until the second; a multishot datagram receive completes
+//!   once per datagram.
+//! - Buffers the backend lends to the driver: a multishot receive with
+//!   provided buffers names a backend-owned buffer in its completion, which
+//!   the driver returns after use.
+//! - More than one datagram operation in flight on one socket. Contract 3
+//!   stays as stated for stream sockets.
+//!
+//! # Tests
+//!
+//! `contract` holds a test suite generic over a `contract::Harness`, which
+//! sets up one backend and drives the peer ends of its sockets. Each backend
+//! runs the suite through `contract_tests!` with its own harness.
+//! `test_backend::TestBackend` is a scripted backend that meets the contract
+//! and runs the suite in several completion orders.
+
+// No driver calls the trait yet; tests do.
+#![cfg_attr(not(test), allow(dead_code))]
+
+use std::io;
+use std::net::SocketAddr;
+use std::os::fd::OwnedFd;
+use std::time::{Duration, Instant};
+
+use crate::RegionId;
+
+#[cfg(test)]
+#[macro_use]
+pub(crate) mod contract;
+#[cfg(test)]
+pub(crate) mod test_backend;
+
+/// One operation on a registered descriptor.
+///
+/// The driver owns every buffer and address an operation names; the backend
+/// may read or write them from [`CompletionBackend::submit`] until the operation's
+/// completion has been returned by [`CompletionBackend::wait`], [`CompletionBackend::poll`] or
+/// [`CompletionBackend::drain`]. Every operation has exactly one completion (see
+/// "Reserved for later extensions" in the module documentation).
+///
+/// A result is a byte count or other non-negative value, or a negated errno.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Op<F> {
+    /// Receive up to `len` bytes into `buf`; `len` is greater than 0. Result:
+    /// bytes received; 0 is the end of the stream.
+    Recv { fd: F, buf: *mut u8, len: u32 },
+    /// Send all `len` bytes of `buf`; `len` is at most `i32::MAX`, since the
+    /// result is an `i32`. Completes when every byte has been accepted by the
+    /// kernel, with `len` as the result, or with an error. Never short
+    /// (contract 4).
+    Send { fd: F, buf: *const u8, len: u32 },
+    /// As `Send`, gathering `iovcnt` slices; the result is their total
+    /// length, which is at most `i32::MAX`.
+    SendV {
+        fd: F,
+        iov: *const libc::iovec,
+        iovcnt: u32,
+    },
+    /// Complete with 0 when the socket can take more bytes.
+    Writable { fd: F },
+    /// Complete with 0 when the peer has finished or reset its side and no
+    /// bytes are waiting. When bytes are waiting, complete with 1 at once, or
+    /// wait for the FIN or reset and complete with 0 or 1. After a 1 the
+    /// driver arms a `Recv`, not another `Hangup`. The driver submits it while
+    /// no `Recv` is in flight, so it sees a peer that leaves while nothing
+    /// reads.
+    Hangup { fd: F },
+    /// Connect a socket registered unconnected. Result: 0 or a negated errno
+    /// such as `-ECONNREFUSED`.
+    Connect {
+        fd: F,
+        addr: *const libc::sockaddr_storage,
+        addr_len: u32,
+    },
+    /// Send a FIN after every byte of earlier sends. Send-side (contract 3).
+    ShutdownWrite { fd: F },
+    /// Complete every other operation on `fd` (those not yet complete with
+    /// `-ECANCELED`), close the descriptor, then complete (contract 2). With
+    /// `reset`, the peer gets a reset instead of a FIN. The descriptor is
+    /// not used again after this is submitted.
+    Close { fd: F, reset: bool },
+    /// Receive one datagram into `buf` and its source into `addr`. Datagram
+    /// sockets only. Result: the datagram's length, at most `len`.
+    RecvFrom {
+        fd: F,
+        buf: *mut u8,
+        len: u32,
+        addr: *mut libc::sockaddr_storage,
+    },
+    /// Read up to `len` bytes at `offset`. Files and block devices, only
+    /// where [`CompletionBackend::file_ops`] is true for `fd`. `region` names a
+    /// registered memory region holding `buf`, or
+    /// [`RegionId::UNREGISTERED`] for ordinary memory.
+    Read {
+        fd: F,
+        offset: u64,
+        buf: *mut u8,
+        len: u32,
+        region: RegionId,
+    },
+    /// Write `len` bytes at `offset`; otherwise as `Read`.
+    Write {
+        fd: F,
+        offset: u64,
+        buf: *const u8,
+        len: u32,
+        region: RegionId,
+    },
+    /// Flush a file's data and metadata. As `Read` for which files.
+    Fsync { fd: F },
+    // Later extensions add operations here (zero-copy sends, multishot and
+    // segmented datagrams, file-system metadata, NVMe passthrough, process
+    // exit, socket-option reads, cancel). A backend reports the ones it
+    // implements through `caps()`, and the driver submits no other.
+}
+
+impl<F: Copy> Op<F> {
+    /// The descriptor the operation names.
+    pub(crate) fn fd(&self) -> F {
+        match *self {
+            Op::Recv { fd, .. }
+            | Op::Send { fd, .. }
+            | Op::SendV { fd, .. }
+            | Op::Writable { fd }
+            | Op::Hangup { fd }
+            | Op::Connect { fd, .. }
+            | Op::ShutdownWrite { fd }
+            | Op::Close { fd, .. }
+            | Op::RecvFrom { fd, .. }
+            | Op::Read { fd, .. }
+            | Op::Write { fd, .. }
+            | Op::Fsync { fd } => fd,
+        }
+    }
+}
+
+/// The result of one operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Completion {
+    /// The `user_data` the operation was submitted with, unchanged. The
+    /// backend does not interpret it.
+    pub user_data: u64,
+    /// Bytes or another non-negative value, or a negated errno.
+    pub result: i32,
+    /// Zero or more of [`F_MORE`], [`F_EOF`].
+    pub flags: u32,
+}
+
+/// Hint after a `Recv`: more bytes are buffered in the kernel.
+pub(crate) const F_MORE: u32 = 1 << 0;
+/// Hint after a `Recv`: the peer's FIN has arrived; `result` may still carry
+/// data. The end of stream is still the `Recv` that returns 0 (contract 7).
+pub(crate) const F_EOF: u32 = 1 << 1;
+/// Reserved: a zero-copy send's second completion, after which the driver
+/// may reuse the buffer. No backend sets it yet.
+pub(crate) const F_NOTIF: u32 = 1 << 2;
+
+/// Optional operations and hints a backend implements. A driver must not
+/// submit an operation, or rely on a hint, whose bit is absent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Caps(u32);
+
+impl Caps {
+    /// No optional operation or hint.
+    pub(crate) const NONE: Caps = Caps(0);
+    /// The backend may set [`F_MORE`] and [`F_EOF`]. Without it, it sets no
+    /// completion flag.
+    pub(crate) const RECV_HINTS: Caps = Caps(1 << 0);
+
+    #[inline]
+    pub(crate) const fn union(self, other: Caps) -> Caps {
+        Caps(self.0 | other.0)
+    }
+
+    #[inline]
+    pub(crate) const fn contains(self, other: Caps) -> bool {
+        self.0 & other.0 == other.0
+    }
+}
+
+/// Bounds the driver promises to stay within, so that [`CompletionBackend::submit`]
+/// has room for every operation it can have in flight (contract 1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Limits {
+    /// Descriptors registered at once.
+    pub max_fds: usize,
+    /// Operations submitted whose completion has not been returned, across
+    /// all descriptors.
+    pub max_in_flight: usize,
+}
+
+/// What a descriptor passed to [`CompletionBackend::register`] is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FdKind {
+    /// A connected stream socket, or one to be connected with
+    /// [`Op::Connect`].
+    Stream,
+    /// A bound datagram socket.
+    Datagram,
+    /// An opened file or block device.
+    File,
+}
+
+/// Submission, completion, the wait with a timeout and cross-thread wake for
+/// one worker. See the module documentation for the contract.
+pub(crate) trait CompletionBackend: Sized {
+    /// A descriptor the backend holds, for example a mio token or a kernel
+    /// fd. Opaque to the driver.
+    type Fd: Copy + Eq + std::fmt::Debug;
+    /// Wakes this worker from any thread. Clones may outlive the backend.
+    type Waker: Wake;
+
+    /// Create the backend for one worker, on its thread.
+    fn setup(limits: &Limits) -> io::Result<Self>;
+
+    /// Take an accepted or connected socket, a socket to connect, a bound
+    /// datagram socket, or an opened file. The backend owns `fd` from here
+    /// on and closes it on [`Op::Close`] or when dropped.
+    fn register(&mut self, fd: OwnedFd, kind: FdKind) -> io::Result<Self::Fd>;
+
+    /// Whether `Read`, `Write` and `Fsync` on `fd` run in the backend. When
+    /// false the driver sends them elsewhere (the disk-I/O pool).
+    fn file_ops(&mut self, fd: Self::Fd) -> bool;
+
+    /// Which optional operations and hints this backend implements.
+    fn caps(&self) -> Caps;
+
+    /// Queue `op`. It starts no later than the next `wait` or `poll`.
+    ///
+    /// Fails only when the driver has exceeded `limits`, which is a driver
+    /// bug; the error is never `WouldBlock`, `EAGAIN` or `EBUSY`, and the
+    /// driver fails the operation's waiter instead of retrying (contract 1).
+    ///
+    /// # Safety
+    ///
+    /// Every pointer in `op` stays valid, and nothing else reads or writes
+    /// the memory it names, until the operation's completion is returned.
+    unsafe fn submit(&mut self, op: Op<Self::Fd>, user_data: u64) -> io::Result<()>;
+
+    /// Send one datagram now, without waiting: `WouldBlock` when the socket
+    /// has no room.
+    fn try_send_to(&mut self, fd: Self::Fd, data: &[u8], peer: &SocketAddr) -> io::Result<usize>;
+
+    /// Start queued operations, append ready completions to `out`, and block
+    /// until there is at least one, a wake arrives, or `timeout` passes. It
+    /// may return early with no completions; the caller treats that as a
+    /// spurious wake. `None` waits without a bound. Timers stay in the
+    /// executor, which passes its nearest deadline as `timeout`.
+    fn wait(&mut self, out: &mut Vec<Completion>, timeout: Option<Duration>) -> io::Result<()>;
+
+    /// As `wait`, without blocking.
+    fn poll(&mut self, out: &mut Vec<Completion>) -> io::Result<()>;
+
+    /// A handle that ends this worker's current or next `wait`.
+    fn waker(&self) -> Self::Waker;
+
+    /// Worker exit: cancel everything in flight and append completions to
+    /// `out` until none is outstanding or `deadline` passes. Returns the
+    /// number still outstanding, whose memory the driver must leak
+    /// (contract 8).
+    fn drain(&mut self, out: &mut Vec<Completion>, deadline: Instant) -> io::Result<usize>;
+}
+
+/// Wakes one worker's backend from any thread.
+pub(crate) trait Wake: Clone + Send + Sync + 'static {
+    /// Make the worker's current or next `wait` return. Never blocks.
+    /// Harmless after the worker has exited.
+    fn wake(&self);
+}
