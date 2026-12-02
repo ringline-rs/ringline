@@ -39,8 +39,9 @@ group. What sets the ~416 µs round trip is not identified. An EC2 packet-rate
 allowance would give this shape; the ENA `pps_allowance_exceeded` counter
 (`ethtool -S`) would show it, and the pilot did not record it.
 
-Throughput and p50 did not move with worker count: from 4 to 16 workers they
-changed by at most 0.64% and 0.49% within a value size. At 4 KiB, throughput
+Throughput and p50 did not move with worker count: across 4, 8 and 16
+workers, as max/min − 1, they varied by at most 0.64% and 0.49% within a value
+size. At 4 KiB, throughput
 was 2.5–3.0% lower and p50 3–5 µs higher than at 256 B. Server CPU per
 operation rose 31–33% from 4 to 16 workers and 16–18% from 256 B to 4 KiB.
 The June 2026 0.1.3 run in `BENCHMARKS.md`, with a cluster placement group,

@@ -138,12 +138,13 @@ fn run_per_core(
                 // handoff the arm exists to remove.
                 let listener = bind_listener(addr, true).expect("failed to bind");
                 ready_tx.send(()).ok();
+                drop(ready_tx);
                 accept_loop(listener, msg_size, echo, segcache).await;
             });
         }));
     }
-    // Drop this thread's sender, so a worker that dies before binding makes
-    // `recv` fail instead of waiting forever.
+    // Every sender is dropped once its worker has sent (or died), so a worker
+    // that dies before binding makes `recv` fail instead of waiting forever.
     drop(ready_tx);
     for _ in 0..workers {
         ready_rx
