@@ -140,8 +140,10 @@ impl TlsConnKind {
     /// selects this engine for every connection — so the `Buffered` arm is
     /// unreachable in practice today. It is still spelled out rather than
     /// assumed: that build keeps both variants. Receive routing
-    /// (`tls_recv_arm`, `feed_tls_received_mio`) is by feature, so a
-    /// `Buffered` connection in that build would get no receive.
+    /// (`tls_recv_arm`, `feed_tls_received`, `feed_tls_received_mio`) is by
+    /// feature: in that build `tls_recv_arm` returns `None` for a `Buffered`
+    /// connection, and `arm_recv` then closes it with a `QuotaExceeded`
+    /// error.
     #[cfg(not(feature = "tls-buffered"))]
     pub fn as_unbuffered_mut(&mut self) -> Option<&mut unbuffered::UnbufferedConn> {
         match self {

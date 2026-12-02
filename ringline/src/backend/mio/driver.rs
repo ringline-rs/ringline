@@ -1513,7 +1513,7 @@ impl Driver {
     /// Move what the accumulator is holding into a running forward, up to its
     /// remaining length, and settle the forward if that satisfies it.
     ///
-    /// Two callers need this. A forward starts after the handler parsed a
+    /// Two cases need this. A forward starts after the handler parsed a
     /// length header, so the body bytes that arrived with the header are
     /// already in the accumulator and are the front of the forward. And every
     /// later byte reaches the accumulator first: a plaintext source's `Recv`

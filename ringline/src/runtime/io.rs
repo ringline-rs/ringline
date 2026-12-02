@@ -3251,9 +3251,8 @@ impl Connection {
     /// plaintext connection, accepted or from [`connect`] or
     /// [`connect_unix`], on both backends. A TLS connection receives into
     /// its TLS engine's buffer on both backends; this returns `false` for
-    /// it. Also `false` outside the
-    /// executor, and once the runtime has released the connection's slot
-    /// after its close completes.
+    /// it. Also `false` outside the executor, and once the runtime has
+    /// released the connection's slot after its close completes.
     pub fn is_recv_direct(&self) -> bool {
         self.rx.is_recv_direct()
     }

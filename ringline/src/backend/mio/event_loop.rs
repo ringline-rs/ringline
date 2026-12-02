@@ -1425,7 +1425,8 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 // reads it: `Hangup` completes with 1 at the first waiting
                 // byte, so a peer's close_notify and FIN are seen while
                 // nothing reads only by reading them. On io_uring the hangup
-                // poll waits for the FIN and then arms that receive.
+                // poll waits for the FIN, a reset or a socket error, and then
+                // arms that receive.
                 self.executor.recv_waiters[idx] || forwarding || self.driver.backend_conns[idx].tls
             }
             0 => true,
