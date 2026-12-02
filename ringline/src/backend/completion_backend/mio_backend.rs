@@ -193,7 +193,9 @@ struct Pending {
     progress: usize,
     /// The total length of a `Send` or `SendV`.
     total: usize,
-    /// A `Send` or `SendV` found the socket full ([`F_WAITED`]).
+    /// A `Send` or `SendV` found the socket full: a write took less than it
+    /// offered or returned `EAGAIN`, or the socket was already full when
+    /// the operation started ([`F_WAITED`]).
     waited: bool,
 }
 
@@ -354,7 +356,9 @@ fn write_iovecs(fd: RawFd, iovecs: &[libc::iovec]) -> isize {
 }
 
 /// Write the bytes of `iov` after the first `skip`, in one call of at most
-/// `IOV_BATCH` slices, built in `batch`. `Err` carries the errno.
+/// `IOV_BATCH` slices, built in `batch`. Returns the bytes written and
+/// whether the socket took fewer than the call offered, which on a
+/// non-blocking socket means it was full. `Err` carries the errno.
 ///
 /// # Safety
 ///
@@ -364,8 +368,9 @@ unsafe fn write_from(
     iov: &[libc::iovec],
     mut skip: usize,
     batch: &mut Vec<libc::iovec>,
-) -> Result<usize, i32> {
+) -> Result<(usize, bool), i32> {
     batch.clear();
+    let mut offered = 0usize;
     for v in iov {
         if batch.len() == IOV_BATCH {
             break;
@@ -379,10 +384,15 @@ unsafe fn write_from(
             iov_base: unsafe { (v.iov_base as *mut u8).add(skip) }.cast(),
             iov_len: v.iov_len - skip,
         });
+        offered += v.iov_len - skip;
         skip = 0;
     }
     let r = write_iovecs(fd, batch);
-    if r < 0 { Err(errno()) } else { Ok(r as usize) }
+    if r < 0 {
+        Err(errno())
+    } else {
+        Ok((r as usize, (r as usize) < offered))
+    }
 }
 
 impl MioBackend {
@@ -692,7 +702,10 @@ impl MioBackend {
                         }
                         // SAFETY: the slices are the operation's buffers.
                         match unsafe { write_from(fd, iov, p.progress, batch) } {
-                            Ok(n) => p.progress += n,
+                            Ok((n, short)) => {
+                                p.progress += n;
+                                p.waited |= short;
+                            }
                             Err(libc::EINTR) => {}
                             Err(e) if would_block(e) => {
                                 s.writable = false;

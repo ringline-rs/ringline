@@ -238,14 +238,14 @@ pub(crate) const F_MORE: u32 = 1 << 0;
 /// Hint after a `Recv`: the peer's FIN has arrived; `result` may still carry
 /// data. The end of stream is still the `Recv` that returns 0 (contract 7).
 pub(crate) const F_EOF: u32 = 1 << 1;
+/// Reserved: a zero-copy send's second completion, after which the driver
+/// may reuse the buffer. No backend sets it yet.
+pub(crate) const F_NOTIF: u32 = 1 << 2;
 /// Hint after a `Send` or `SendV`: the socket was full at some point before
 /// the operation completed, so the send waited for room. A backend may
 /// never set it; the mio driver then infers the wait from an operation
 /// still in flight after a wait.
 pub(crate) const F_WAITED: u32 = 1 << 3;
-/// Reserved: a zero-copy send's second completion, after which the driver
-/// may reuse the buffer. No backend sets it yet.
-pub(crate) const F_NOTIF: u32 = 1 << 2;
 
 /// Optional operations and hints a backend implements. A driver must not
 /// submit an operation, or rely on a hint, whose bit is absent.

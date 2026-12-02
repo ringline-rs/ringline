@@ -625,14 +625,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - mio: a TLS connection's close waits for its close_notify alert. Once the
   connection's queued sends are written, the alert is queued as a send, and
-  the close finishes when it is written or 5 s after it was queued. Before,
-  the worker wrote the alert once, without waiting, and a socket without
-  room dropped it. A close whose 5 s bound passes (the alert's, or the
-  bound of a close before the TLS handshake completed or after a TLS
-  encrypt error) now resets the connection and fails the sends still
-  queued with `ConnectionAborted`; before, the worker made one more
-  non-blocking write of what was queued and closed with a FIN. No alert is
-  sent after `shutdown_write`, after `abort`, or after a send failed.
+  the close finishes when it is written or 5 s after it was queued; an
+  alert not written by then is dropped and the connection closes with a
+  FIN. Before, the worker wrote the alert once, without waiting, and a
+  socket without room dropped it. A close before the TLS handshake
+  completed or after a TLS encrypt error that has sends left when its 5 s
+  bound passes now resets the connection and fails those sends with
+  `ConnectionAborted`; before, the worker made one more non-blocking write
+  of what was queued and closed with a FIN. No alert is sent after
+  `shutdown_write`, after `abort`, or after a send failed.
 - mio: a connection has one write in progress at a time, of up to 1024
   queued sends; sends queued meanwhile go in the next write, once every
   byte of the current one is in the socket. At worker exit, the queued

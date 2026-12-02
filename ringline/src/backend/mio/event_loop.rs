@@ -1678,8 +1678,10 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// close, as on io_uring. A connection closed before its handshake or
     /// connect completed, a close after a TLS encrypt error
     /// (`DriverCtx::close`), and a close that queued a close_notify have a
-    /// `close_notify_deadline`; once it passes, `finish_close` resets the
-    /// connection and fails the sends that did not go.
+    /// `close_notify_deadline`. Once it passes, `finish_close` fails the
+    /// sends that did not go and closes the connection: with a FIN when a
+    /// close_notify was queued, since every earlier send was written before
+    /// it, and otherwise with a reset.
     ///
     /// Executor cleanup runs first — the slot must not be released (and
     /// reusable) while a stale parked future, waiter flags, or a recv-sink
@@ -4668,6 +4670,49 @@ mod tests {
             .read_exact(&mut got)
             .expect("the client reads the byte");
         assert_eq!(&got, b"x");
+    }
+
+    /// The event loop passes a `Send` completion's `F_WAITED` to the driver:
+    /// a send that found the socket full and completed within one backend
+    /// wait reports `waited_for_room`. The 1-byte send here completes
+    /// without the flag, and the test adds it as the backend would.
+    #[test]
+    fn a_send_completion_with_f_waited_reports_waited_for_room() {
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, mut client) = attach_conn(&mut el.driver);
+        let ctx = ConnCtx::new(conn_index, el.driver.connections.generation(conn_index));
+        let sent = in_poll(&mut el, || ctx.send(b"x")).expect("queued");
+        el.driver.submit_dirty_sends();
+        let mut submitted = std::mem::take(&mut el.driver.sends_submitted);
+        let mut completion = None;
+        for _ in 0..50 {
+            let mut out = Vec::new();
+            el.driver
+                .backend
+                .wait(&mut out, Some(Duration::from_millis(10)))
+                .expect("wait");
+            completion = out
+                .into_iter()
+                .find(|c| decode_user_data(c.user_data).0 == UD_SEND);
+            if completion.is_some() {
+                break;
+            }
+        }
+        let mut completion = completion.expect("the send completed");
+        assert_eq!(completion.flags & F_WAITED, 0, "one byte fits");
+        completion.flags |= F_WAITED;
+        el.handle_completion(completion);
+        el.driver.note_sends_waited(&mut submitted);
+        el.deliver_settled_sends();
+        assert!(
+            in_poll(&mut el, || sent.waited_for_room()),
+            "marked from the flag"
+        );
+        let mut got = [0u8; 1];
+        client
+            .read_exact(&mut got)
+            .expect("the client reads the byte");
     }
 
     /// Two gates on one connection: the first registers, the second does,

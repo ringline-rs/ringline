@@ -275,8 +275,10 @@ not be pushed, or after the peer closed sends no alert, a TLS send after the
 alert is refused, and a fixed 5 s bound applies to the drain only after a fatal
 encrypt error. On mio a TLS close queues the alert as a send behind the queued
 sends, except after a write shutdown, an abort or a failed send, and the close
-waits for it up to 5 s; past that bound, or after an abort, the socket is
-closed with a reset and the sends still queued fail.
+waits for it up to 5 s; past that bound the alert is dropped and the socket
+is closed with a FIN. After an abort, or when the 5 s bound of a close
+before the handshake completed or after an encrypt error passes with sends
+left, the socket is closed with a reset and those sends fail.
 `Connection::eof_truncated` distinguishes a TCP FIN without peer `close_notify`
 from a clean TLS EOF.
 
@@ -303,8 +305,9 @@ Backpressure is bounded and explicit at each layer:
   `POLLOUT` poll (see "Waiting for room" in
   [send-completion-design.md](send-completion-design.md)). On mio a send is a
   backend `Send` or `SendV` operation, which waits inside the backend for
-  writable readiness and completes only once all its bytes are written. Transient ring submission pressure is handled
-  by retry lists where the operation permits it.
+  writable readiness and completes only once all its bytes are written.
+  Transient ring submission pressure is handled by retry lists where the
+  operation permits it.
 
 An application's connection future returning is a close request, not permission
 to discard queued bytes. The io_uring driver marks `close_pending`, drains

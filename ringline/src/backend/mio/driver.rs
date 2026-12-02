@@ -249,7 +249,7 @@ pub(crate) struct PendingSend {
     pub(crate) send_id: Option<(SendId, u32)>,
     pub(crate) permit: Option<SlotReservation>,
     /// The entry was queued or in flight when a send on its connection
-    /// waited for room (`Driver::note_sends_waited`), and its id went on
+    /// waited for room (`Driver::mark_waited`), and its id went on
     /// `Driver::room_waited_sends`.
     pub(crate) waited_for_room: bool,
 }
@@ -453,7 +453,8 @@ pub(crate) struct Driver {
     pub(crate) send_slots_free: Vec<u32>,
     /// `send_slots` entries submitted since the last backend wait. After the
     /// next wait, those still in flight waited for room
-    /// (`note_sends_waited`).
+    /// (`note_sends_waited`); one that completed in the wait reports it with
+    /// `F_WAITED`.
     pub(crate) sends_submitted: Vec<u32>,
     /// The most bytes one `Send` or `SendV` carries: [`MAX_SEND_BYTES`],
     /// which a unit test lowers.
@@ -529,7 +530,7 @@ pub(crate) struct Driver {
     /// itself.
     pub(crate) settled_sends: VecDeque<(SendId, io::Result<u32>)>,
     /// Awaited sends queued or in flight on a connection whose send waited
-    /// for room (`note_sends_waited`), for the event loop to mark in the
+    /// for room (`mark_waited`), for the event loop to mark in the
     /// executor's completion table before it next polls a task
     /// (`SendCompletion::waited_for_room`).
     pub(crate) room_waited_sends: Vec<SendId>,
@@ -1447,14 +1448,21 @@ impl Driver {
     /// passed.
     ///
     /// The `Close` resets the connection when the close abandons sends (the
-    /// deadline passed with bytes still queued or in flight) or after
-    /// `abort`: the peer then sees a reset, not a FIN behind a truncated
-    /// stream. Otherwise it is graceful.
+    /// deadline passed with bytes still queued or in flight, and no
+    /// close_notify queued) or after `abort`: the peer then sees a reset,
+    /// not a FIN behind a truncated stream. Otherwise it is graceful, which
+    /// includes a close_notify left unwritten at the deadline.
     pub(crate) fn finish_close(&mut self, conn_index: u32) {
         let idx = conn_index as usize;
 
         let aborted = std::mem::take(&mut self.send_queues[idx].aborted);
-        let abandoned = self.close_waits_for_sends(idx);
+        // A close_notify is queued only once every earlier send is written,
+        // so with one queued what is left is the alert or output queued
+        // after it. Dropping that and closing with a FIN loses nothing the
+        // peer would accept, where a reset would discard bytes already in
+        // the socket's send buffer.
+        let abandoned =
+            self.close_waits_for_sends(idx) && !self.backend_conns[idx].close_notify_queued;
         // Sends that did not go: the close deadline passed first, or the
         // stream is gone. A send in flight keeps its bytes in `send_slots`
         // until the `Close` below cancels it.
@@ -2929,9 +2937,9 @@ pub(crate) mod tests {
 
     /// A send that found the socket full and completed within the same
     /// backend wait is not in flight after the wait, so `note_sends_waited`
-    /// does not see it; its completion's `F_WAITED` marks it. The 3-byte send here completes without the flag, and the
-    /// test passes `waited` to `complete_send` as a backend that set it
-    /// would.
+    /// does not see it; its completion's `F_WAITED` marks it. The 3-byte
+    /// send here completes without the flag, and the test passes `waited`
+    /// to `complete_send` as a backend that set it would.
     #[test]
     fn a_send_completed_with_f_waited_is_marked() {
         let (mut driver, _wake, conn_index, mut client) = idle_order_driver();
@@ -3718,6 +3726,79 @@ pub(crate) mod tests {
             alert[0] == 0x15 || alert[0] == 0x17,
             "an alert record (0x15, or 0x17 under TLS 1.3): {alert:?}"
         );
+    }
+
+    /// A close_notify that is still waiting for room when the close deadline
+    /// passes is dropped, and the connection closes with a FIN: the peer
+    /// reads every byte already in the socket and then the end of stream,
+    /// not a reset.
+    #[test]
+    fn a_close_notify_left_waiting_at_the_deadline_closes_with_a_fin() {
+        use std::io::Read;
+        let config = test_config();
+        let (mut driver, _wake) = test_driver(&config);
+        let (conn_index, mut client) = attach_conn(&mut driver);
+        let idx = conn_index as usize;
+        let mut table = crate::tls::TlsTable::with_listener_configs(
+            config.max_connections,
+            None,
+            None,
+            Vec::new(),
+        );
+        table.insert_for_test(conn_index, handshaked_tls_conn());
+        driver.tls_table = Some(table);
+
+        // Bytes of sends that completed: in the socket, which they fill.
+        let fd = driver.stream_fd(idx).expect("attached stream");
+        let chunk = [7u8; 4096];
+        let mut filled = 0usize;
+        // Until the socket stays without room: loopback moves bytes to the
+        // peer's receive buffer after a full send buffer refuses a write.
+        for _ in 0..500 {
+            loop {
+                // SAFETY: `chunk` outlives the call; the socket is
+                // non-blocking.
+                let n = unsafe { libc::send(fd, chunk.as_ptr().cast(), chunk.len(), 0) };
+                if n < 0 {
+                    let e = io::Error::last_os_error();
+                    assert_eq!(e.kind(), io::ErrorKind::WouldBlock, "fill: {e}");
+                    break;
+                }
+                filled += n as usize;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLOUT,
+                revents: 0,
+            };
+            // SAFETY: one valid `pollfd` and a zero timeout.
+            if unsafe { libc::poll(&mut pfd, 1, 0) } == 0 {
+                break;
+            }
+        }
+
+        driver.close_connection(conn_index);
+        assert!(driver.queue_close_notify(conn_index));
+        assert!(pump_sends(&mut driver, Duration::from_millis(10)).is_empty());
+        assert!(
+            driver.close_waits_for_sends(idx),
+            "the alert waits for room"
+        );
+        // As `drain_pending_closes` does once the deadline has passed.
+        driver.finish_close(conn_index);
+        pump_sends(&mut driver, Duration::ZERO);
+
+        let mut read = 0usize;
+        let mut buf = vec![0u8; 1 << 16];
+        loop {
+            match client.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => read += n,
+                Err(e) => panic!("the peer read {e} after {read} of {filled} bytes"),
+            }
+        }
+        assert!(read >= filled, "read {read} of {filled} bytes");
     }
 
     /// The connect-time slot-reuse clear (`start_connect`) disposes of

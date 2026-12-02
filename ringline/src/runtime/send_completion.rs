@@ -87,14 +87,14 @@
 //! reported to its caller as aborted. In the current run loops no driver
 //! result reaches `complete` after the release: mio finalizes a close only
 //! once no send is queued or in flight, or once its close deadline passes,
-//! when `finish_close` fails what is left first, io_uring commits the Close only once the
-//! queue is empty and nothing is in flight, and a CQE that outlives the slot
-//! goes to `forget`. The rule has no effect today and stays so that
-//! `remove_connection` is correct from any call site. An `Aborted` that
-//! nothing overwrites still
-//! resolves the future ([`take_result`](SendCompletions::take_result) takes
-//! it), so a genuinely torn-down send does not hang. "First result wins"
-//! survives only between two *driver* results for one id.
+//! when `finish_close` fails what is left first; io_uring commits the Close
+//! only once the queue is empty and nothing is in flight; and a CQE that
+//! outlives the slot goes to `forget`. The rule has no effect today and
+//! stays so that `remove_connection` is correct from any call site. An
+//! `Aborted` that nothing overwrites still resolves the future
+//! ([`take_result`](SendCompletions::take_result) takes it), so a genuinely
+//! torn-down send does not hang. "First result wins" survives only between
+//! two *driver* results for one id.
 //!
 //! Every entry records the task id that owns it. The owner is refreshed on
 //! each poll of its future (`set_owner`), and the `Executor` wrappers call `wake_task` immediately on
@@ -947,7 +947,7 @@ impl SendCompletions {
     /// Mark the send `id` names as having waited for room, if it is in
     /// flight, or settled with its result not yet taken. mio marks, one by
     /// one, by the ids their entries carry, the sends in flight or queued on
-    /// a connection whose send waited for room (`Driver::note_sends_waited`).
+    /// a connection whose send waited for room (`Driver::mark_waited`).
     #[cfg_attr(has_io_uring, allow(dead_code))]
     pub(crate) fn mark_send_waited_for_room(&mut self, id: SendId) {
         if let Some(e) = self.entry_mut(id)

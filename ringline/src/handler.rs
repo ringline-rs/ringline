@@ -155,7 +155,8 @@ pub(crate) struct ConnSendState {
     /// completed (both backends); on mio also when the close queues a TLS
     /// close_notify and none is set (`Driver::queue_close_notify`). When the
     /// deadline passes with `close_pending` still true, the runtime closes
-    /// the connection without its queued sends (on mio with a reset).
+    /// the connection without its queued sends (on mio with a reset, or
+    /// with a FIN when only a queued close_notify is left).
     pub close_notify_deadline: Option<std::time::Instant>,
     /// Whether a `Shutdown` for the current occupant has been requested and
     /// its CQE has not arrived: the SQE is in the kernel, or parked on
@@ -264,9 +265,10 @@ pub(crate) struct ConnSendState {
     /// io_uring a send waited if an SQE of it came back short or with
     /// `EAGAIN` (`wait_for_room`); the sends queued behind it had not been
     /// submitted. On mio a send waited if it was in flight or queued when a
-    /// `Send` or `SendV` submitted before a backend wait was still in flight
-    /// after it (`Driver::note_sends_waited`); `waited_entries` counts those
-    /// sends.
+    /// `Send` or `SendV` found the socket full: the operation completed with
+    /// `F_WAITED`, or was submitted before a backend wait and still in
+    /// flight after it (`Driver::mark_waited`). `waited_entries` counts
+    /// those sends.
     pub room_waited: bool,
     /// A send since the last completion that settled an awaited send waited
     /// for room. On io_uring `wait_for_room` sets it and
@@ -276,8 +278,8 @@ pub(crate) struct ConnSendState {
     pub send_waited: bool,
     /// mio: how many sends at the front of the connection's sends were in
     /// flight or queued when a send last waited for room
-    /// (`Driver::note_sends_waited`); each that completes counts one off. Kept only while the driver's
-    /// `track_room_waits` is set.
+    /// (`Driver::mark_waited`); each that completes counts one off. Kept
+    /// only while the driver's `track_room_waits` is set.
     #[cfg(not(has_io_uring))]
     pub waited_entries: usize,
 }
