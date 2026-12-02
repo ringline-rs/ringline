@@ -77,7 +77,7 @@ cd /home/anvil
       # on the drive during the read cells' latency measurement.
       case $1 in
         *-write)
-          while kill -0 $pid 2>/dev/null; do
+          while [ -d /proc/$pid ]; do
             d=$(duw)
             if [ -n "$d" ] && [ "$d" -ge "$limit" ]; then
               echo "GUARD: write budget reached ($d)"; over=1; sudo pkill -x disk-latency

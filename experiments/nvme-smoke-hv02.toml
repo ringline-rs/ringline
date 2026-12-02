@@ -1,9 +1,8 @@
 # ringline's NVMe passthrough and direct_io dsync on hv02's spare NVMe
 # (Samsung SSD 960 EVO 1TB), passed through to the guest with pci_roles. The
-# guest boots from virtio; the spare is the guest's only NVMe, and other specs
-# overwrite it whole. The guard refuses to run unless exactly one NVMe
-# controller is present, its model is the 960 EVO, and nothing on it is
-# mounted.
+# guest boots from virtio; the spare is the guest's only NVMe. The guard
+# refuses to run unless exactly one NVMe controller is present, its model is
+# the 960 EVO, and nothing on it is mounted.
 #
 # 1. nvme_smoke on /dev/ng0n1: Identify Namespace, two reads of LBA 0 that must
 #    match, write-and-restore at LBA 2048, flush.

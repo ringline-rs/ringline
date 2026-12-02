@@ -354,11 +354,13 @@ pub fn run_client(
     let config = ConfigBuilder::new()
         .workers(1)
         .pin_to_core(false)
-        // The client opens no TCP connections. Launch raises RLIMIT_NOFILE
-        // for `max_connections` plus a fixed overhead, while the io_uring
-        // fixed file table also holds one slot per UDP socket and the fs
-        // files, so at the default `max_connections` a launch with more than
-        // 8 sockets fails with EMFILE.
+        // The client opens no TCP connections. When the soft RLIMIT_NOFILE
+        // is below what launch asks for, launch raises it to
+        // `max_connections` + 72 (one worker), while the io_uring fixed file
+        // table holds `max_connections` + one slot per UDP socket + 64 fs
+        // files. At the default `max_connections` a launch with more than 8
+        // sockets then fails with EMFILE; at 64 the table fits under a 1024
+        // soft limit.
         .max_connections(64)
         .sq_entries((num_clients * 4).next_power_of_two().max(256) as u32)
         .udp_recv_buffer(8, (msg_size + 4096).min(65535) as u32)
