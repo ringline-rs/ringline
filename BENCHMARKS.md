@@ -484,10 +484,14 @@ is excluded pending investigation; ringline served ~109 k ops/s at 16 KiB.)
 ## Reproducing (segcache run)
 
 The distributed runs are SystemsLab experiments against an EC2 Graviton pair
-(`aws.server` / `aws.client` tags). The `--protocol segcache` support on
-`bench-server`/`bench-client`, the vendored Segcache, and the experiment specs
-were on a benchmark branch that is not on `main`; these numbers were produced
-from it.
+(`aws.server` / `aws.client` tags). These numbers were produced from a
+benchmark branch written against 0.1.3. `bench-server --protocol segcache` and
+the vendored Segcache (`vendor/README.md`) are on `main`, ported from that
+branch without its `--direct-respond` path. The closed-loop cells run from
+`experiments/segcache-ec2-pilot.toml`, which differs from the June setup in
+having no cluster placement group and in not subtracting the idle CPU; its
+first run is recorded in `experiments/segcache-ec2/README.md`. The open-loop
+spec is not ported.
 
 The server is `bench-server --runtime <ringline|tokio> --protocol segcache
 --cache-keys 16384 --workers <N> --msg-size <B>`. Closed-loop runs use a

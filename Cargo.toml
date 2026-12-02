@@ -16,8 +16,10 @@ members = [
     "tools/doc-diagrams",
 ]
 # The fuzz harness is its own workspace (nightly-only, own lockfile) so it
-# cannot perturb --locked CI for the main workspace.
-exclude = ["fuzz"]
+# cannot perturb --locked CI for the main workspace. The vendored cache crates
+# are reached only by ringline-bench's path dependencies; excluding them keeps
+# them out of `--workspace` builds, tests and lints (see vendor/README.md).
+exclude = ["fuzz", "vendor/cache-core", "vendor/segcache"]
 
 [workspace.package]
 authors = ["Brian Martin <brayniac@gmail.com>"]

@@ -45,7 +45,12 @@ pub enum TokioEcho {
     Splice,
 }
 
-/// Run the tokio echo server until the process is signalled.
+/// Run the tokio server until the process is signalled. With `segcache` set,
+/// every connection runs [`super::segcache::serve_tokio`] instead of the echo
+/// loop `echo` selects, `segcache::install` must have run first, and on
+/// `SIGINT` or `SIGTERM` the process prints
+/// [`super::segcache::print_summary`] and exits 0. A failed bind or runtime
+/// build exits 101.
 pub fn run(
     addr: SocketAddr,
     workers: usize,
@@ -53,18 +58,44 @@ pub fn run(
     scheduler: TokioScheduler,
     echo: TokioEcho,
     pin_to_core: bool,
+    segcache: bool,
 ) {
     if echo == TokioEcho::Splice && !cfg!(target_os = "linux") {
         eprintln!("bench-server: --tokio-echo splice requires Linux");
         std::process::exit(2);
     }
-    match scheduler {
-        TokioScheduler::MultiThread => run_multi_thread(addr, workers, msg_size, echo),
-        TokioScheduler::PerCore => run_per_core(addr, workers, msg_size, echo, pin_to_core),
+    let serve = move || match scheduler {
+        TokioScheduler::MultiThread => run_multi_thread(addr, workers, msg_size, echo, segcache),
+        TokioScheduler::PerCore => {
+            run_per_core(addr, workers, msg_size, echo, pin_to_core, segcache)
+        }
+    };
+    if !segcache {
+        serve();
+        return;
     }
+    // Install the handlers before the server starts, so a signal that arrives
+    // early is kept for the wait below instead of ending the process.
+    ringline::signal::install();
+    std::thread::spawn(move || {
+        // A panic here (a failed bind) would otherwise leave the main thread
+        // waiting for a signal and then reporting a clean run.
+        if std::panic::catch_unwind(serve).is_err() {
+            std::process::exit(101);
+        }
+    });
+    ringline::signal::wait();
+    super::segcache::print_summary();
+    std::process::exit(0);
 }
 
-fn run_multi_thread(addr: SocketAddr, workers: usize, msg_size: usize, echo: TokioEcho) {
+fn run_multi_thread(
+    addr: SocketAddr,
+    workers: usize,
+    msg_size: usize,
+    echo: TokioEcho,
+    segcache: bool,
+) {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(workers)
         .enable_all()
@@ -73,7 +104,7 @@ fn run_multi_thread(addr: SocketAddr, workers: usize, msg_size: usize, echo: Tok
     rt.block_on(async move {
         let listener = bind_listener(addr, false).expect("failed to bind");
         eprintln!("bench-server: ready (tokio multi-thread, echo={echo:?})");
-        accept_loop(listener, msg_size, echo).await;
+        accept_loop(listener, msg_size, echo, segcache).await;
     });
 }
 
@@ -83,6 +114,7 @@ fn run_per_core(
     msg_size: usize,
     echo: TokioEcho,
     pin_to_core: bool,
+    segcache: bool,
 ) {
     // Report ready only once every listener is bound: the client connects as
     // soon as it sees the line, and a premature one races the bind.
@@ -106,10 +138,14 @@ fn run_per_core(
                 // handoff the arm exists to remove.
                 let listener = bind_listener(addr, true).expect("failed to bind");
                 ready_tx.send(()).ok();
-                accept_loop(listener, msg_size, echo).await;
+                drop(ready_tx);
+                accept_loop(listener, msg_size, echo, segcache).await;
             });
         }));
     }
+    // Every sender is dropped once its worker has sent (or died), so a worker
+    // that dies before binding makes `recv` fail instead of waiting forever.
+    drop(ready_tx);
     for _ in 0..workers {
         ready_rx
             .recv()
@@ -195,13 +231,22 @@ fn bind_listener(addr: SocketAddr, reuseport: bool) -> std::io::Result<tokio::ne
     socket.listen(65535)
 }
 
-async fn accept_loop(listener: tokio::net::TcpListener, msg_size: usize, echo: TokioEcho) {
+async fn accept_loop(
+    listener: tokio::net::TcpListener,
+    msg_size: usize,
+    echo: TokioEcho,
+    segcache: bool,
+) {
     loop {
         let (stream, _) = match listener.accept().await {
             Ok(c) => c,
             Err(_) => continue,
         };
         stream.set_nodelay(true).ok();
+        if segcache {
+            tokio::spawn(super::segcache::serve_tokio(stream));
+            continue;
+        }
         match echo {
             TokioEcho::Copy => {
                 tokio::spawn(copy_echo(stream, msg_size));
