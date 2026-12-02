@@ -697,7 +697,7 @@ impl<T: 'static> Future for BlockingJoinHandle<T> {
 /// submitted (after queued sends drain) fail with `NotConnected`, and sends
 /// made after [`SendHalf::abort`] with `ConnectionAborted`.
 ///
-/// A TLS connection receives ciphertext directly too, up to
+/// On io_uring, a TLS connection receives ciphertext directly too, up to
 /// `recv_direct_region` bytes per receive. With the default engine the
 /// destination is the buffer rustls processes records in, so no copy is made
 /// before decryption; with the `tls-buffered` feature it is a buffer rustls
@@ -1726,7 +1726,14 @@ impl ConnCtx {
         }
         #[cfg(not(has_io_uring))]
         {
-            false
+            try_with_state(|driver, _| {
+                driver
+                    .connections
+                    .get(self.conn_index)
+                    .is_some_and(|cs| cs.generation == self.generation)
+                    && driver.recv_on_backend(self.conn_index)
+            })
+            .unwrap_or(false)
         }
     }
 }
@@ -3241,12 +3248,13 @@ impl Connection {
         self.tx.is_alive()
     }
 
-    /// Whether the connection receives directly into its accumulator: on
-    /// io_uring, every plaintext connection, accepted or from [`connect`] or
-    /// [`connect_unix`]. A TLS connection receives into its TLS engine's
-    /// buffer instead, and this returns `false` for it. Always `false` on the
-    /// mio backend, outside the executor, and once the runtime has released
-    /// the connection's slot after its close completes.
+    /// Whether the connection receives directly into its accumulator: every
+    /// plaintext connection, accepted or from [`connect`] or
+    /// [`connect_unix`], on both backends. A TLS connection receives into
+    /// its TLS engine's buffer on io_uring, and reads its socket on mio, and
+    /// this returns `false` for it. Also `false` outside the executor, and
+    /// once the runtime has released the connection's slot after its close
+    /// completes.
     pub fn is_recv_direct(&self) -> bool {
         self.rx.is_recv_direct()
     }

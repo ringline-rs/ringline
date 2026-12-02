@@ -619,20 +619,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `forward_to_conn` from it runs, as on io_uring. Bytes that arrive while
   nothing reads stay in the socket, so a peer that sends to a task that does
   not read stops when the socket's buffer fills; before, the worker read every
-  readable socket into its accumulator, up to `recv_accumulator_max`. A
-  receive goes directly into the accumulator's free space: an idle connection
-  holds a buffer of `recv_direct_region` (32 KiB by default) from its first
-  read, where it held `recv_accumulator_capacity` (4 KiB by default) from its
-  first byte, and a longer message borrows a buffer from the worker
-  (`recv_direct_pool_max`), sized to the rest of the message when the parser
-  returns `NeedAtLeast`. While nothing reads, the peer's FIN or reset is still
-  seen and recorded, unless bytes the task has not read are queued ahead of
-  it; then it is seen when a read reaches it. `recv_arrival` gives bytes that
-  waited in the socket the time they were read. On an idle Linux TCP
-  connection a request and its response cost one more `recv` call than
-  before, which returns `EAGAIN`: the read that parks makes it before the
-  request arrives. Elsewhere, and on Unix sockets, the count is unchanged:
-  the old reads ran on to `EAGAIN`. TLS connections read as before.
+  readable socket into its accumulator, up to `recv_accumulator_max`.
+  `try_with_data` no longer sees bytes that arrived while no read was
+  parked. A receive goes directly into the accumulator's free space, and
+  `is_recv_direct` now returns `true` for these connections. An idle
+  connection's buffer is sized by `recv_direct_region` (32 KiB by default)
+  from its first read, where `recv_accumulator_capacity` (4 KiB by default)
+  sized it from its first byte; a longer message borrows a buffer from the
+  worker (`recv_direct_pool_max`), sized to the rest of the message when the
+  parser returns `NeedAtLeast`. While nothing reads, the peer's FIN or reset
+  is still seen and recorded, unless bytes are waiting in the socket ahead of
+  it; then it is seen when a read reaches it. On Hermit, the check that sees
+  it reads up to 8 KiB of waiting bytes into a buffer the connection holds
+  until the next read takes them. `recv_arrival` gives bytes that waited in
+  the socket the time they were read. On an idle Linux TCP connection a
+  request and its response cost one more `recv` call than before, which
+  returns `EAGAIN`: the read that parks makes it before the request arrives.
+  Elsewhere, and on Unix sockets, the count is unchanged: the old reads ran
+  on to `EAGAIN`. TLS connections read as before.
 - **Breaking:** ringline writes its messages through the `log` crate instead
   of to stderr, so nothing appears unless the application installs a logger
   (for example `env_logger`). Of the messages 0.6 printed, a worker that could

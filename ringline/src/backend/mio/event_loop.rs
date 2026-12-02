@@ -527,14 +527,12 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                         .is_some_and(|cs| matches!(cs.lifecycle, Lifecycle::Connecting));
                     if connecting {
                         // Writable (or error — handle_writable reads
-                        // SO_ERROR) resolves the connect FIRST. Handling
-                        // readable first let a server-speaks-first
-                        // greeting land in the accumulator only to race
-                        // connect bookkeeping, and a FIN in the same
-                        // batch marked the conn Closed so the Connecting
-                        // check failed and wake_connect never fired —
-                        // connect().await hung forever (edge-triggered
-                        // mio never re-delivers).
+                        // SO_ERROR) resolves the connect first: it hands a
+                        // plaintext stream to the backend, which then reads
+                        // a server-speaks-first greeting, and starts a TLS
+                        // connection's handshake. A readable event in the
+                        // same batch then reads a TLS stream's bytes; it
+                        // does nothing for a plaintext one.
                         if writable || is_err {
                             self.handle_writable(conn_index);
                         }
@@ -1318,16 +1316,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                         return;
                     }
                 } else {
-                    // Re-arm interest exactly once, here, when the outbound
-                    // connection becomes established.
-                    //
-                    // Required, and found by deleting it: mio registers the
-                    // stream while the connect is still in flight, and with
-                    // edge-triggered epoll the readiness that matters arrives
-                    // around establishment. Without a MOD at this point the
-                    // first readable edge can be missed and the connection
-                    // never delivers its response — every outbound echo test
-                    // fails, which is how this came back.
+                    // A TLS stream registered while its connect was in
+                    // flight is registered again once here, so epoll reports
+                    // readiness that arrived around establishment.
                     //
                     // Once per connection is not the cost #395 is about: that
                     // was two `epoll_ctl(MOD)` on *every operation*, from
@@ -4053,6 +4044,29 @@ mod tests {
                 .is_some_and(|c| c.recv_finished())
         });
         assert_half_open(&el, conn_index, false);
+    }
+
+    /// `is_recv_direct` is true for a plaintext connection the backend
+    /// receives on, and false for one the driver reads itself (a TLS one)
+    /// and for a stale handle.
+    #[test]
+    fn is_recv_direct_follows_the_backend() {
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (plain, _c1) = attach_backend_conn(&mut el.driver);
+        let (tls, _c2) = attach_conn(&mut el.driver);
+        let gen_plain = el.driver.connections.generation(plain);
+        let gen_tls = el.driver.connections.generation(tls);
+        let (p, t, stale) = in_poll(&mut el, || {
+            (
+                ConnCtx::new(plain, gen_plain).is_recv_direct(),
+                ConnCtx::new(tls, gen_tls).is_recv_direct(),
+                ConnCtx::new(plain, gen_plain.wrapping_add(1)).is_recv_direct(),
+            )
+        });
+        assert!(p, "a backend connection receives directly");
+        assert!(!t, "a connection the driver reads does not");
+        assert!(!stale, "a stale handle does not");
     }
 
     /// The client end of an already-handshaked TLS session whose server end
