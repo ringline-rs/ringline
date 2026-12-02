@@ -89,7 +89,7 @@ use std::time::{Duration, Instant};
 use mio::event::Event;
 use mio::{Events, Interest, Poll, Registry, Token};
 
-use super::{Caps, Completion, CompletionBackend, FdKind, Limits, Op, Wake};
+use super::{Caps, Completion, CompletionBackend, F_WAITED, FdKind, Limits, Op, Wake};
 use crate::backend::mio::driver::MIO_POLL_SELECTOR;
 
 /// The first token the backend uses: its waker's. Descriptor tokens follow
@@ -97,9 +97,10 @@ use crate::backend::mio::driver::MIO_POLL_SELECTOR;
 const FIRST_MANAGED_TOKEN: usize = usize::MAX / 2;
 const WAKE_TOKEN: Token = Token(FIRST_MANAGED_TOKEN);
 
-/// The most iovecs passed to one `writev`/`sendmsg`; a `SendV` with more
-/// slices takes several calls.
-const IOV_BATCH: usize = 64;
+/// The most iovecs passed to one `writev`/`sendmsg`: `IOV_MAX` on Linux and
+/// macOS, and the most entries the mio driver puts in one `SendV`. A
+/// `SendV` with more slices takes several calls.
+const IOV_BATCH: usize = 1024;
 
 /// Whether `Hangup` reads into a staging buffer instead of peeking: on
 /// Hermit, whose `recv` takes no flags, and in a build with
@@ -192,6 +193,8 @@ struct Pending {
     progress: usize,
     /// The total length of a `Send` or `SendV`.
     total: usize,
+    /// A `Send` or `SendV` found the socket full ([`F_WAITED`]).
+    waited: bool,
 }
 
 #[derive(Default)]
@@ -254,6 +257,8 @@ pub(crate) struct MioBackend {
     stage_scratch: Box<[u8]>,
     /// The last `wait` returned completions without polling for events.
     skipped_poll: bool,
+    /// The iovecs of one `write_from` call, kept for its capacity.
+    iov_scratch: Vec<libc::iovec>,
 }
 
 fn errno() -> i32 {
@@ -349,34 +354,34 @@ fn write_iovecs(fd: RawFd, iovecs: &[libc::iovec]) -> isize {
 }
 
 /// Write the bytes of `iov` after the first `skip`, in one call of at most
-/// `IOV_BATCH` slices. `Err` carries the errno.
+/// `IOV_BATCH` slices, built in `batch`. `Err` carries the errno.
 ///
 /// # Safety
 ///
 /// Every slice in `iov` is valid for reads.
-unsafe fn write_from(fd: RawFd, iov: &[libc::iovec], mut skip: usize) -> Result<usize, i32> {
-    let mut batch = [libc::iovec {
-        iov_base: std::ptr::null_mut(),
-        iov_len: 0,
-    }; IOV_BATCH];
-    let mut n = 0;
+unsafe fn write_from(
+    fd: RawFd,
+    iov: &[libc::iovec],
+    mut skip: usize,
+    batch: &mut Vec<libc::iovec>,
+) -> Result<usize, i32> {
+    batch.clear();
     for v in iov {
-        if n == IOV_BATCH {
+        if batch.len() == IOV_BATCH {
             break;
         }
         if skip >= v.iov_len {
             skip -= v.iov_len;
             continue;
         }
-        batch[n] = libc::iovec {
+        batch.push(libc::iovec {
             // SAFETY: `skip < iov_len`, so the pointer stays in the slice.
             iov_base: unsafe { (v.iov_base as *mut u8).add(skip) }.cast(),
             iov_len: v.iov_len - skip,
-        };
+        });
         skip = 0;
-        n += 1;
     }
-    let r = write_iovecs(fd, &batch[..n]);
+    let r = write_iovecs(fd, batch);
     if r < 0 { Err(errno()) } else { Ok(r as usize) }
 }
 
@@ -652,6 +657,7 @@ impl MioBackend {
 
     fn run_send_side(&mut self, slot: usize) {
         let s = &mut self.slots[slot];
+        let batch = &mut self.iov_scratch;
         let fd = s.sock.as_ref().map_or(-1, Sock::raw);
         let mut done = Vec::new();
         'ops: while let Some(p) = s.send.front_mut() {
@@ -681,14 +687,16 @@ impl MioBackend {
                             break p.total as i32;
                         }
                         if !s.writable {
+                            p.waited = true;
                             break 'ops;
                         }
                         // SAFETY: the slices are the operation's buffers.
-                        match unsafe { write_from(fd, iov, p.progress) } {
+                        match unsafe { write_from(fd, iov, p.progress, batch) } {
                             Ok(n) => p.progress += n,
                             Err(libc::EINTR) => {}
                             Err(e) if would_block(e) => {
                                 s.writable = false;
+                                p.waited = true;
                                 break 'ops;
                             }
                             Err(e) => break -e,
@@ -773,12 +781,15 @@ impl MioBackend {
                 }
                 _ => unreachable!("only send-side operations are queued here"),
             };
+            let flags = if p.waited { F_WAITED } else { 0 };
             s.send.pop_front();
-            done.push((ud, result));
+            done.push(Completion {
+                user_data: ud,
+                result,
+                flags,
+            });
         }
-        for (ud, result) in done {
-            self.complete(ud, result);
-        }
+        self.ready.append(&mut done);
     }
 
     /// Register or arm mio for the directions that pending operations on
@@ -913,6 +924,7 @@ impl CompletionBackend for MioBackend {
             hangup_staging: HANGUP_STAGING,
             stage_scratch: Box::default(),
             skipped_poll: false,
+            iov_scratch: Vec::new(),
         })
     }
 
@@ -1013,6 +1025,7 @@ impl CompletionBackend for MioBackend {
             op,
             progress: 0,
             total,
+            waited: false,
         };
         if recv_side {
             s.recv.push_back(p);
@@ -1376,6 +1389,12 @@ mod tests {
         all[0].result
     }
 
+    fn flags(out: &[Completion], user_data: u64) -> u32 {
+        let all: Vec<_> = out.iter().filter(|c| c.user_data == user_data).collect();
+        assert_eq!(all.len(), 1, "user_data {user_data} in {out:?}");
+        all[0].flags
+    }
+
     fn position(out: &[Completion], user_data: u64) -> usize {
         out.iter().position(|c| c.user_data == user_data).unwrap()
     }
@@ -1622,7 +1641,7 @@ mod tests {
 
     /// Contract 4 against a peer that stops reading: the `Send` stays
     /// pending while the socket is full, and once the peer reads, completes
-    /// with its full length and every byte in order.
+    /// with its full length and every byte in order, carrying `F_WAITED`.
     #[test]
     fn a_send_to_a_peer_that_does_not_read_waits_and_is_never_short() {
         let data: Vec<u8> = (0..4 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
@@ -1655,12 +1674,43 @@ mod tests {
         });
         wait_until(&mut b, &mut out, || {}, |o| has(o, 1));
         assert_eq!(result(&out, 1), data.len() as i32);
+        assert_eq!(flags(&out, 1), F_WAITED, "the send found the socket full");
         // SAFETY: the operation names no memory.
         unsafe { b.submit(Op::Close { fd, reset: false }, 2).unwrap() };
         wait_until(&mut b, &mut out, || {}, |o| has(o, 2));
         let got = reader.join().unwrap();
         assert_eq!(got.len(), data.len());
         assert!(got == data, "the peer's bytes differ from the send");
+        finish(b, &mut out);
+    }
+
+    /// A `Send` the socket takes whole completes without `F_WAITED`.
+    #[test]
+    fn a_send_the_socket_takes_whole_carries_no_f_waited() {
+        let data = [9u8; 64];
+        let mut out = Vec::new();
+        let mut b = MioBackend::setup(&limits()).unwrap();
+        let (fd, mut server) = small_buffered_stream(&mut b);
+        // SAFETY: `data` outlives the backend, which is drained below.
+        unsafe {
+            b.submit(
+                Op::Send {
+                    fd,
+                    buf: data.as_ptr(),
+                    len: data.len() as u32,
+                },
+                1,
+            )
+            .unwrap();
+        }
+        wait_until(&mut b, &mut out, || {}, |o| has(o, 1));
+        assert_eq!(result(&out, 1), data.len() as i32);
+        assert_eq!(flags(&out, 1), 0);
+        let mut got = [0u8; 64];
+        server.read_exact(&mut got).unwrap();
+        // SAFETY: the operation names no memory.
+        unsafe { b.submit(Op::Close { fd, reset: false }, 2).unwrap() };
+        wait_until(&mut b, &mut out, || {}, |o| has(o, 2));
         finish(b, &mut out);
     }
 

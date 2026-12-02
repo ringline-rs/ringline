@@ -178,9 +178,9 @@ pub(crate) struct InFlightSend {
     /// The last entry has bytes after this operation's; it goes back to the
     /// front of the queue when the operation completes.
     pub(crate) partial: bool,
-    /// The send was still in flight after a backend wait that followed its
-    /// submission, so it waited for room in the socket
-    /// (`Driver::note_sends_waited`).
+    /// The send waited for room in the socket and its entries are marked
+    /// (`Driver::mark_waited`): it was still in flight after a backend wait
+    /// that followed its submission, or completed with `F_WAITED`.
     pub(crate) waited: bool,
 }
 
@@ -1738,12 +1738,6 @@ impl Driver {
         sends_outstanding(&self.queued_sends[idx], &self.backend_conns[idx])
     }
 
-    /// Whether `conn_index` has nothing queued or in flight to write and its
-    /// most recent send did not wait for room in the socket: the condition
-    /// `SendAdmissionOrder::Budget` puts on the connection of a send that
-    /// passes a waiting head. mio keeps a connection's unwritten sends in
-    /// `queued_sends` and `send_slots`, not in `ConnSendState`'s `queue` and
-    /// `in_flight`. Meaningful only while `track_room_waits` is set.
     /// Whether a close of backend connection `idx` waits for its sends:
     /// some are queued or a `Send` or `SendV` is in flight. A due or
     /// in-flight `ShutdownWrite` does not hold the close, whose `Close` ends
@@ -1754,6 +1748,12 @@ impl Driver {
             || matches!(self.backend_conns[idx].send, SendSide::Send { .. })
     }
 
+    /// Whether `conn_index` has nothing queued or in flight to write and its
+    /// most recent send did not wait for room in the socket: the condition
+    /// `SendAdmissionOrder::Budget` puts on the connection of a send that
+    /// passes a waiting head. mio keeps a connection's unwritten sends in
+    /// `queued_sends` and `send_slots`, not in `ConnSendState`'s `queue` and
+    /// `in_flight`. Meaningful only while `track_room_waits` is set.
     pub(crate) fn send_idle(&self, conn_index: u32) -> bool {
         let idx = conn_index as usize;
         !self.sends_outstanding(idx) && !self.send_queues[idx].room_waited
@@ -1859,8 +1859,8 @@ impl Driver {
         };
         if total == 0 {
             // Only zero-length entries, which nothing writes: settle them
-            // now. `DriverCtx::send` and `send_bounded` settle an empty send
-            // without queueing it, so this does not happen in practice.
+            // now. A fire-and-forget empty send on a plaintext connection
+            // (`DriverCtx::send`) is queued and reaches this.
             self.send_slots_free.push(slot);
             self.settle_entries(idx, &mut in_flight);
             self.submit_sends(conn_index);
@@ -1971,7 +1971,16 @@ impl Driver {
     /// send failed on a live connection: its own awaited sends have failed
     /// with it, and the caller fails the rest and closes the connection
     /// (`EventLoop::fail_connection_on_send_error`).
-    pub(crate) fn complete_send(&mut self, slot: u32, result: i32) -> Option<(u32, io::Error)> {
+    ///
+    /// `waited` is the completion's `F_WAITED` hint: the backend found the
+    /// socket full before the send completed, so its entries are marked as
+    /// `note_sends_waited` marks them.
+    pub(crate) fn complete_send(
+        &mut self,
+        slot: u32,
+        result: i32,
+        waited: bool,
+    ) -> Option<(u32, io::Error)> {
         let Some(mut in_flight) = self.send_slots[slot as usize].take() else {
             debug_assert!(false, "a Send completion for an empty slot {slot}");
             return None;
@@ -2018,6 +2027,9 @@ impl Driver {
             "a short Send (contract 4)"
         );
         crate::metrics::BYTES.add(crate::metrics::bytes::SENT, in_flight.total as u64);
+        if waited {
+            self.mark_waited(&mut in_flight);
+        }
         self.settle_entries(idx, &mut in_flight);
         if self.sends_outstanding(idx)
             || self
@@ -2066,29 +2078,41 @@ impl Driver {
     /// with `waited_entries` counting those entries.
     ///
     /// Completion handling submits no send, so a slot still occupied here is
-    /// the send that was submitted before the wait.
+    /// the send that was submitted before the wait. A send that found the
+    /// socket full and completed within the wait is marked from its
+    /// completion's `F_WAITED` instead (`complete_send`).
     pub(crate) fn note_sends_waited(&mut self, submitted: &mut Vec<u32>) {
         for slot in submitted.drain(..) {
-            let Some(in_flight) = self.send_slots[slot as usize].as_mut() else {
+            let Some(mut in_flight) = self.send_slots[slot as usize].take() else {
                 continue;
             };
-            if std::mem::replace(&mut in_flight.waited, true) {
-                continue;
+            self.mark_waited(&mut in_flight);
+            self.send_slots[slot as usize] = Some(in_flight);
+        }
+    }
+
+    /// Mark `in_flight`, once, as a send that waited for room: each awaited
+    /// send in it or queued behind it on its connection for
+    /// `SendCompletion::waited_for_room`, and under
+    /// `SendAdmissionOrder::Budget` the connection's `room_waited`, with
+    /// `waited_entries` counting those entries.
+    fn mark_waited(&mut self, in_flight: &mut InFlightSend) {
+        if std::mem::replace(&mut in_flight.waited, true) {
+            return;
+        }
+        let idx = in_flight.conn_index as usize;
+        let queue = &mut self.queued_sends[idx];
+        for entry in in_flight.entries.iter_mut().chain(queue.iter_mut()) {
+            if let Some((id, _)) = entry.send_id
+                && !std::mem::replace(&mut entry.waited_for_room, true)
+            {
+                self.room_waited_sends.push(id);
             }
-            let idx = in_flight.conn_index as usize;
-            let queue = &mut self.queued_sends[idx];
-            for entry in in_flight.entries.iter_mut().chain(queue.iter_mut()) {
-                if let Some((id, _)) = entry.send_id
-                    && !std::mem::replace(&mut entry.waited_for_room, true)
-                {
-                    self.room_waited_sends.push(id);
-                }
-            }
-            if self.track_room_waits {
-                let state = &mut self.send_queues[idx];
-                state.waited_entries = in_flight.entries.len() + queue.len();
-                state.room_waited = true;
-            }
+        }
+        if self.track_room_waits {
+            let state = &mut self.send_queues[idx];
+            state.waited_entries = in_flight.entries.len() + queue.len();
+            state.room_waited = true;
         }
     }
 }
@@ -2382,7 +2406,11 @@ pub(crate) mod tests {
         for c in out {
             let (tag, conn_index, payload) = decode_user_data(c.user_data);
             match tag {
-                UD_SEND => failed.extend(driver.complete_send(payload, c.result)),
+                UD_SEND => failed.extend(driver.complete_send(
+                    payload,
+                    c.result,
+                    c.flags & crate::backend::completion_backend::F_WAITED != 0,
+                )),
                 UD_SHUTDOWN => driver.complete_shutdown(conn_index, payload, c.result),
                 UD_WRITABLE => {
                     let conn = &mut driver.backend_conns[conn_index as usize];
@@ -2897,6 +2925,54 @@ pub(crate) mod tests {
             driver.send_idle(conn_index),
             "its most recent send did not wait"
         );
+    }
+
+    /// A send that found the socket full and completed within the same
+    /// backend wait is not in flight after the wait, so `note_sends_waited`
+    /// does not see it; its completion's `F_WAITED` marks it. The 3-byte send here completes without the flag, and the
+    /// test passes `waited` to `complete_send` as a backend that set it
+    /// would.
+    #[test]
+    fn a_send_completed_with_f_waited_is_marked() {
+        let (mut driver, _wake, conn_index, mut client) = idle_order_driver();
+        let conn = token(&driver, conn_index);
+        let ids = bounded_ids(1);
+        driver
+            .make_ctx()
+            .send_awaited(conn, b"abc", ids[0])
+            .expect("queued");
+        driver.submit_dirty_sends();
+        let mut submitted = std::mem::take(&mut driver.sends_submitted);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let completion = loop {
+            assert!(std::time::Instant::now() < deadline, "no completion");
+            let mut out = Vec::new();
+            driver
+                .backend
+                .wait(&mut out, Some(Duration::from_millis(10)))
+                .expect("wait");
+            if let Some(c) = out
+                .into_iter()
+                .find(|c| decode_user_data(c.user_data).0 == UD_SEND)
+            {
+                break c;
+            }
+        };
+        let (_, _, payload) = decode_user_data(completion.user_data);
+        assert!(
+            driver
+                .complete_send(payload, completion.result, true)
+                .is_none()
+        );
+        driver.note_sends_waited(&mut submitted);
+        assert_eq!(driver.room_waited_sends, ids, "marked from the flag");
+        assert!(
+            !driver.send_idle(conn_index),
+            "the awaited send waited, so the connection is not idle"
+        );
+        let mut got = [0u8; 3];
+        client.read_exact(&mut got).expect("the client reads it");
+        assert_eq!(&got, b"abc");
     }
 
     /// A send without an id ends no wait: once it drains the connection is

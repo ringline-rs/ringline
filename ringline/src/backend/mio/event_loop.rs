@@ -19,7 +19,7 @@ use crate::runtime::waker::{STANDALONE_BIT, conn_waker, standalone_waker};
 use crate::runtime::{CURRENT_TASK_ID, Executor};
 
 use crate::backend::completion_backend::mio_backend::Readiness;
-use crate::backend::completion_backend::{Completion, CompletionBackend, Op};
+use crate::backend::completion_backend::{Completion, CompletionBackend, F_WAITED, Op};
 
 use super::driver::{
     InFlightRecv, PendingSend, RecvArm, RecvBuf, SendSide, UD_CLOSE, UD_HANGUP, UD_RECV, UD_SEND,
@@ -1268,9 +1268,11 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             UD_HANGUP => self.complete_hangup(conn_index, payload, completion.result),
             UD_WRITABLE => self.complete_writable(conn_index, payload, completion.result),
             UD_SEND => {
-                if let Some((conn_index, err)) =
-                    self.driver.complete_send(payload, completion.result)
-                {
+                if let Some((conn_index, err)) = self.driver.complete_send(
+                    payload,
+                    completion.result,
+                    completion.flags & F_WAITED != 0,
+                ) {
                     self.fail_connection_on_send_error(conn_index, err);
                 } else if !self.driver.sends_outstanding(conn_index as usize) {
                     // A `writable` future waits until the queue is written.
@@ -4619,6 +4621,53 @@ mod tests {
                 Err(e) => panic!("the peer read {e} instead of a FIN"),
             }
         }
+    }
+
+    /// A `Writable` completion the gate has not taken yet, followed by a send
+    /// queued before the gate polls, came before those bytes. The gate's
+    /// next poll waits for the send and drops that event, so the gate then
+    /// waits on the socket again instead of resolving from it.
+    #[test]
+    fn a_writable_event_before_a_queued_send_does_not_resolve_the_gate() {
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, mut client) = attach_conn(&mut el.driver);
+        let idx = conn_index as usize;
+        let ctx = ConnCtx::new(conn_index, el.driver.connections.generation(conn_index));
+        let (seen, _) = gate_task(&mut el, ctx);
+        assert_eq!(seen.get(), None, "the gate waits for its Writable");
+        for _ in 0..50 {
+            el.wait_for_io(Duration::from_millis(10))
+                .expect("wait_for_io");
+            if el.driver.backend_conns[idx].writable_event.is_some() {
+                break;
+            }
+        }
+        assert!(
+            el.driver.backend_conns[idx].writable_event.is_some(),
+            "the Writable completed"
+        );
+        let _sent = in_poll(&mut el, || ctx.send(b"x")).expect("queued");
+        el.poll_ready_tasks();
+        assert_eq!(seen.get(), None, "a byte is queued");
+        assert!(
+            el.driver.backend_conns[idx].writable_event.is_none(),
+            "the event from before the send is dropped"
+        );
+        for _ in 0..50 {
+            el.wait_for_io(Duration::from_millis(10))
+                .expect("wait_for_io");
+            el.poll_ready_tasks();
+            if seen.get().is_some() {
+                break;
+            }
+        }
+        assert_eq!(seen.get(), Some(Ok(())), "the socket has room");
+        let mut got = [0u8; 1];
+        client
+            .read_exact(&mut got)
+            .expect("the client reads the byte");
+        assert_eq!(&got, b"x");
     }
 
     /// Two gates on one connection: the first registers, the second does,

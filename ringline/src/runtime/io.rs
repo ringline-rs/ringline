@@ -5715,7 +5715,8 @@ impl SendCompletion {
     /// is, admitted and not settled. On io_uring that is a send of the
     /// connection that came back short or with `EAGAIN`, including one
     /// that took no byte; on mio a `Send` or `SendV` of the connection
-    /// submitted before a backend wait and still in flight after it.
+    /// that found the socket full, or that was submitted before a backend
+    /// wait and was still in flight after it.
     /// Once true it stays true, and it can be read before the send settles.
     ///
     /// The flag is per connection at the moment of the write: every awaited
