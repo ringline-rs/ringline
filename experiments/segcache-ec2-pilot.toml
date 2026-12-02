@@ -15,7 +15,8 @@
 # (SystemsLab's EC2 launch does not set one). The ec2-c8g-* tags are
 # on-demand, one instance each.
 #
-# Submit with ringline_ref set to the commit under test.
+# Submit with ringline_ref set to the commit under test, which must be
+# fetchable from ringline_repo; for a branch on a fork, set ringline_repo too.
 name = "segcache EC2 pilot {ringline_ref}"
 
 [params]

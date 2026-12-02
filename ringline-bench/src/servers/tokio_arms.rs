@@ -49,8 +49,8 @@ pub enum TokioEcho {
 /// every connection runs [`super::segcache::serve_tokio`] instead of the echo
 /// loop `echo` selects, `segcache::install` must have run first, and on
 /// `SIGINT` or `SIGTERM` the process prints
-/// [`super::segcache::print_summary`] and exits 0. A panic while serving
-/// exits 101.
+/// [`super::segcache::print_summary`] and exits 0. A failed bind or runtime
+/// build exits 101.
 pub fn run(
     addr: SocketAddr,
     workers: usize,
@@ -142,6 +142,9 @@ fn run_per_core(
             });
         }));
     }
+    // Drop this thread's sender, so a worker that dies before binding makes
+    // `recv` fail instead of waiting forever.
+    drop(ready_tx);
     for _ in 0..workers {
         ready_rx
             .recv()
