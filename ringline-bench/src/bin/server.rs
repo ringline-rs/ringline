@@ -734,7 +734,8 @@ struct SegcacheCfg {
 
 /// `--protocol segcache` on ringline. The config sets the same send pool,
 /// `sq_entries`, pinning, prefault, `defer_recv_arm`, chunk size and tick as
-/// the plaintext echo arm. `--accept-mode`, `--iowq-max-workers`, `--park` and
+/// the plaintext echo arm. `--echo-mode`, `--accept-mode`,
+/// `--iowq-max-workers`, `--park`, `--park-imbalance-ms` and
 /// `--service-time-us` are not applied.
 fn run_ringline_segcache(cfg: SegcacheCfg) {
     use ringline::RinglineBuilder;

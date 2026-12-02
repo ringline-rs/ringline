@@ -10,8 +10,9 @@ per connection; the reply is one line.
       Stop the running server (SIGINT, then SIGKILL after 15 s), start a new
       one, and reply `ok <pid> <stopped_pid> <misses> <send_failed>` once it
       prints its ready line and accepts a connection. The counts are the
-      stopped server's shutdown summary, and the stopped pid and counts are -1
-      when there was no server or no summary.
+      stopped server's shutdown summary. The stopped pid is -1 when no server
+      was running; the counts are -1 when no server was running or its log
+      has no summary line.
   cpu
       Reply `<utime+stime seconds> <monotonic seconds>` for the running server.
   stop

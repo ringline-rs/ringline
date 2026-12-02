@@ -19,7 +19,7 @@
 name = "segcache EC2 pilot {ringline_ref}"
 
 [params]
-ringline_repo = "https://github.com/brayniac/ringline"
+ringline_repo = "https://github.com/ringline-rs/ringline"
 ringline_ref  = "SET_AT_SUBMIT"
 bench_port    = "7878"
 control_port  = "9100"

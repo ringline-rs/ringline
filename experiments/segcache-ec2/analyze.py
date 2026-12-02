@@ -12,9 +12,9 @@ subtraction; the idle CPU is reported separately).
 
 A run is valid when every client process exited 0, there is one report per
 client process (--procs, default 8, when the line has no "procs" field), no
-client had connect failures, the server's shutdown summary shows no misses or failed
-sends, and Little's law holds within 15% (connections = throughput x mean
-latency).
+client had connect failures, the server's shutdown summary shows no misses or
+failed sends, and Little's law holds within 15% (connections = throughput x
+mean latency).
 
 Pilot spread, per cell and metric, over the valid runs in run order: split
 them into two halves, and h = |median(first) - median(second)| / 2 / median(all).
@@ -38,14 +38,14 @@ final = [l["final_stop"] for l in lines if "final_stop" in l]
 # A server's shutdown summary arrives in the reply that stopped it: the next
 # run's start (`ok <pid> <stopped_pid> <misses> <send_failed>`) or the final
 # stop (`ok <stopped_pid> <misses> <send_failed>`), and is matched to the run
-# whose start reply gave that pid. Files written before the stopped pid was
-# added (start `ok <pid> <misses> <send_failed>`, stop `ok <misses>
-# <send_failed>`) are paired by position. A run with no summary is invalid.
+# whose start reply gave that pid. Files whose start replies have four words
+# (`ok <pid> <misses> <send_failed>`, no stopped pid) are paired by position.
+# A run with no summary is invalid.
 for r in runs:
     r["misses"], r["send_failed"] = -1, -1
 starts = [r["start_reply"].split() for r in runs]
-stops = [f.split() for f in final]
-if all(len(w) == 5 for w in starts) and all(len(w) == 4 for w in stops):
+if starts and all(len(w) == 5 for w in starts):
+    stops = [w for w in (f.split() for f in final) if len(w) == 4 and w[0] == "ok"]
     by_pid = {w[2]: (int(w[3]), int(w[4])) for w in starts}
     by_pid.update({w[1]: (int(w[2]), int(w[3])) for w in stops})
     for r, w in zip(runs, starts):

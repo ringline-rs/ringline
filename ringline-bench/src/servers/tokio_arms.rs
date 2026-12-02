@@ -49,7 +49,8 @@ pub enum TokioEcho {
 /// every connection runs [`super::segcache::serve_tokio`] instead of the echo
 /// loop `echo` selects, `segcache::install` must have run first, and on
 /// `SIGINT` or `SIGTERM` the process prints
-/// [`super::segcache::print_summary`] and exits 0.
+/// [`super::segcache::print_summary`] and exits 0. A panic while serving
+/// exits 101.
 pub fn run(
     addr: SocketAddr,
     workers: usize,
@@ -76,7 +77,13 @@ pub fn run(
     // Install the handlers before the server starts, so a signal that arrives
     // early is kept for the wait below instead of ending the process.
     ringline::signal::install();
-    std::thread::spawn(serve);
+    std::thread::spawn(move || {
+        // A panic here (a failed bind) would otherwise leave the main thread
+        // waiting for a signal and then reporting a clean run.
+        if std::panic::catch_unwind(serve).is_err() {
+            std::process::exit(101);
+        }
+    });
     ringline::signal::wait();
     super::segcache::print_summary();
     std::process::exit(0);

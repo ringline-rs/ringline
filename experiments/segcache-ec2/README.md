@@ -7,7 +7,12 @@ server workers; 256 B, 1 KiB and 4 KiB values; 128 connections) on a
 cell and metric; it exits nonzero unless every cell has at least two valid runs
 and every h is under 2.5%.
 
-## Pilot of 2026-12-02 (commit `a477ddac`)
+## Pilot of 2026-12-02
+
+This ran the harness as first added, before `control.py` replied with the
+stopped server's pid and before `pilot.sh` recorded the client process count;
+`analyze.py` reads that format too. The ringline server code it ran differs
+from the current code only in comments.
 
 All 72 runs were valid. The largest h was 1.09% (p99 at 4 workers, 256 B); every
 other cell and metric was at or under 0.96%.
@@ -24,8 +29,9 @@ other cell and metric was at or under 0.96%.
 | 16 | 1024 | 303,632 | 9.32 | 415.7 | 542.3 |
 | 16 | 4096 | 296,563 | 10.53 | 418.8 | 547.3 |
 
-Medians of 8 runs. Throughput varied by 3.3% and p50 by 1.3% across the nine
-cells, while server CPU per operation varied by 55% (6.81 to 10.53 µs). In
+Medians of 8 runs. Across the nine cells, as max/min − 1, throughput ranged
+294,672 to 304,639 ops/s (3.4%), p50 415.5 to 420.8 µs (1.3%), and server CPU
+per operation 6.81 to 10.53 µs (55%). In
 rezolus's 60 s samples over the runs, the server had 2.0 to 3.4 of its 16
 vCPUs busy and the client 2.7 to 3.5 of its 32. Both instances were in one /20
 subnet (172.31.0.0/20), so in one availability zone, with no placement
@@ -33,8 +39,8 @@ group. What sets the ~416 µs round trip is not identified. An EC2 packet-rate
 allowance would give this shape; the ENA `pps_allowance_exceeded` counter
 (`ethtool -S`) would show it, and the pilot did not record it.
 
-On this pair, a change to the server is unlikely to move throughput or p50
-unless it changes what bounds them; server CPU per operation moves with worker
-count and value size. The June 2026 0.1.3 run in `BENCHMARKS.md`, with a
+Throughput and p50 did not move with worker count (4 to 16) or value size
+(256 B to 4 KiB), so on this pair they are not expected to show a change to
+the server; server CPU per operation does move with both. The June 2026 0.1.3 run in `BENCHMARKS.md`, with a
 cluster placement group, reached 803,916 ops/s at 149 µs p50 on the 4-worker,
 256 B cell.
