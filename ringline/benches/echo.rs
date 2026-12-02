@@ -38,12 +38,14 @@ impl AsyncEventHandler for EchoHandler {
 
 fn start_ringline_server(addr: SocketAddr) -> thread::JoinHandle<()> {
     let config = Config::default();
-    let (_shutdown, handles) = RinglineBuilder::new(config)
+    let (runtime, handles) = RinglineBuilder::new(config)
         .bind(addr)
         .launch::<EchoHandler>()
         .unwrap();
 
+    // The thread holds the `Runtime`: dropping it shuts the server down.
     thread::spawn(move || {
+        let _runtime = runtime;
         for h in handles {
             h.join().ok();
         }
