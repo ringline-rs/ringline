@@ -3,9 +3,9 @@
 //! One worker runs `--qd` tasks, each with one operation in flight at a time,
 //! for `--warmup` and then `--duration` seconds. On mio the worker's disk-I/O
 //! pool gets `--qd` threads, so that all `--qd` operations run at once. Each
-//! operation transfers `--block-size` bytes at an offset chosen uniformly at random among the
-//! block-aligned offsets in `--span` bytes from `--offset`. Operations that
-//! start during the warmup are completed but not counted.
+//! operation transfers `--block-size` bytes at an offset chosen uniformly at
+//! random among the block-aligned offsets in `--span` bytes from `--offset`.
+//! Operations that start during the warmup are completed but not counted.
 //!
 //! Operations (`--op`):
 //!

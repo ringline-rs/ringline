@@ -221,7 +221,6 @@ struct ClientState {
     stop: AtomicBool,
     sent: AtomicU64,
     received: AtomicU64,
-    lost: AtomicU64,
     /// Latency of each answered request in the window. A task records into
     /// it as each reply arrives, since `Runtime::shutdown` drops the tasks
     /// without letting them finish their loops. All tasks run on one worker,
@@ -307,18 +306,15 @@ async fn client_loop(mut udp: ringline::UdpSocket, state: Arc<ClientState>) {
                 Err(_elapsed) => break false,
             }
         };
-        if !measuring {
-            continue;
-        }
-        if answered {
+        // A request sent in the window and not answered is counted lost by
+        // `run_client`, as `sent - received`.
+        if measuring && answered {
             state
                 .hist
                 .lock()
                 .unwrap()
                 .record(t0.elapsed().as_nanos() as u64);
             state.received.fetch_add(1, Ordering::Relaxed);
-        } else {
-            state.lost.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
@@ -351,7 +347,6 @@ pub fn run_client(
         stop: AtomicBool::new(false),
         sent: AtomicU64::new(0),
         received: AtomicU64::new(0),
-        lost: AtomicU64::new(0),
         hist: Mutex::new(LatencyHistogram::new()),
     });
     *CLIENT.lock().unwrap() = Some(state.clone());

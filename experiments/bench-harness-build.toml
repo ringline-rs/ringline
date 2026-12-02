@@ -7,7 +7,8 @@
 # Also compares the size of every non-generic function in ringline's rlib
 # between {base} and the build, as `size-diff.txt`: a change confined to the
 # bench crates leaves them all equal. The check step fails when any size
-# differs or no symbols were read; it runs last, after the smoke checks.
+# differs or no symbols were read; the size check is the last one in that
+# step, after the smoke checks.
 #
 # patch_b64, when set, is `git diff --binary {base}` of uncommitted work,
 # base64-encoded, applied on a checkout of {branch}.
