@@ -1340,11 +1340,14 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         }
         let state = &mut self.driver.backend_conns[idx];
         state.arm = RecvArm::Idle;
-        state.held = 0;
-        state.data_waiting = false;
         let buf = match buf {
+            // `held` still counts the bytes this buffer held before the
+            // receive; `record_arrival` reads it, and the code after
+            // `attach_received` clears it.
             RecvBuf::Accumulator(buf) => buf,
             RecvBuf::Tls(buf) => {
+                state.held = 0;
+                state.data_waiting = false;
                 // A `writable` future checks the socket again on any
                 // completion.
                 self.wake_writable(conn_index);
@@ -3326,6 +3329,27 @@ mod tests {
             assert!(built.is_err(), "the panic reached the caller");
         }
         assert_eq!(el.executor.send_completions.live(), 0);
+    }
+
+    /// Bytes no consumer has taken keep their arrival entries across many
+    /// receives: while a `Recv` is in flight, the bytes its buffer held
+    /// count as unread when the completion records its own arrival.
+    #[test]
+    fn an_unconsumed_long_message_keeps_its_arrival_entries() {
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, mut client) = attach_backend_conn(&mut el.driver);
+        let start = crate::recv::arrival::monotonic_ns();
+        for i in 0..80u64 {
+            read_in_batch(&mut el, &mut client, conn_index, b"x", start + i * 1_000);
+        }
+        let idx = conn_index as usize;
+        assert_eq!(el.driver.recv_buffered(conn_index), 80);
+        assert!(
+            el.driver.arrival[idx].len() >= 65,
+            "{} arrival entries for 80 unread single-byte receives",
+            el.driver.arrival[idx].len()
+        );
     }
 
     /// `finish_close` empties the slot's arrival log.

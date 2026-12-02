@@ -36,13 +36,12 @@ A batch begins:
 - on io_uring, in `drain_completions` after `reap`. It runs twice per loop
   iteration, after `submit_and_wait` and after `flush`, and each run is a
   batch;
-- on mio, after `poll` returns, and in `drain_forward_resumes`, which reads
-  sockets after tasks have run.
+- on mio, after the backend's wait returns.
 
 Tests start a batch with a given time through the `#[cfg(test)]`
 `BatchClock::begin_at` (`driver.recv_batch.begin_at`) before dispatching a
-completion (`test_dispatch_cqe` on io_uring) or calling `handle_readable`
-(mio). The tests then control batch boundaries and times.
+completion (`test_dispatch_cqe` on io_uring, `handle_completion` on
+mio). The tests then control batch boundaries and times.
 
 ## The arrival log
 
@@ -83,13 +82,14 @@ The record sites:
 - io_uring `handle_recv_fallback`, before the segmented or accumulator
   append. `fallback_eligible` excludes TLS connections, so the fallback has
   no TLS arm.
-- mio `handle_readable`, once per `read` that returns bytes on a non-TLS
-  connection, before the bytes go to a forward or the accumulator.
+- mio `complete_recv`, once per `Recv` completion that returns bytes on a
+  non-TLS connection, before the bytes join the accumulator.
 - TLS on both backends, around the feed of one ciphertext completion or read
-  (`feed_tls_recv`, `feed_tls_recv_mio`). Step 1 runs before the feed. Step 2
+  (`feed_tls_received`, and `feed_tls_received_mio` in `complete_tls_recv`). Step 1 runs before the feed. Step 2
   runs immediately after the feed and adds the growth of `buffered`, which is
-  the plaintext the feed delivered. On mio this is before the `Ok` arm's
-  `forward_take_accumulated` moves plaintext to a forward. All plaintext from
+  the plaintext the feed delivered. On mio this is before
+  `complete_tls_recv`'s `TlsRecvResult::Ok` arm calls
+  `forward_take_accumulated` to move plaintext to a forward. All plaintext from
   one feed shares one batch, so this gives the same log as recording each
   chunk, without passing the log into the TLS engines. Ciphertext is never
   recorded.
@@ -623,8 +623,6 @@ below or, for a test that names none, removing the record or trim it covers.
   check in `recv_arrival`.
 - A reader call that consumes nothing leaves `recv_arrival() == None`, and so
   does a `try_with_data` that finds nothing buffered.
-- On mio, a forward source re-read by `drain_forward_resumes` gets a batch of
-  its own.
 - The client crates report `ttfb_ns <= ttlb_ns <= latency_ns`; an operation
   that fails at send reports `ttfb_ns == None` and `rx_bytes == 0`; an error
   reply reports both times, including through the guarded SET paths.
