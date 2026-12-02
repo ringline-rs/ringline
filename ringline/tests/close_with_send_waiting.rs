@@ -1,0 +1,245 @@
+//! A connection that ends while its reply waits for room in the socket leaves
+//! its worker serving. Each test runs one worker: the first client asks for a
+//! reply larger than the socket buffers, so the server's send waits; the
+//! connection then ends in one of several ways; a second client must get its
+//! whole reply within a deadline.
+
+#![allow(clippy::manual_async_fn)]
+
+mod common;
+
+use std::future::Future;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::os::fd::AsRawFd;
+use std::time::{Duration, Instant};
+
+use ringline::{AsyncEventHandler, ConfigBuilder, Connection, ParseResult, RinglineBuilder};
+
+/// Larger than a loopback connection's send and receive buffers together.
+const REPLY: usize = 8 << 20;
+
+/// Reads one `\n`-terminated request, queues the reply, and then reads
+/// again: the read ends with the peer's FIN or an error.
+struct BigReply;
+
+impl AsyncEventHandler for BigReply {
+    fn on_accept(&self, mut conn: Connection) -> impl Future<Output = ()> + 'static {
+        async move {
+            let n = conn
+                .with_data(|d| match d.iter().position(|&b| b == b'\n') {
+                    Some(i) => ParseResult::Consumed(i + 1),
+                    None => ParseResult::NeedMore,
+                })
+                .await;
+            if n == 0 {
+                return;
+            }
+            let _ = conn.send(&vec![7u8; REPLY]);
+            let _ = conn.with_data(|d| ParseResult::Consumed(d.len())).await;
+        }
+    }
+
+    fn create_for_worker(_id: usize) -> Self {
+        BigReply
+    }
+}
+
+/// Like [`BigReply`], but the task awaits the reply's send before it reads
+/// again, so no read is parked while the reply waits for room.
+struct AwaitedReply;
+
+impl AsyncEventHandler for AwaitedReply {
+    fn on_accept(&self, mut conn: Connection) -> impl Future<Output = ()> + 'static {
+        async move {
+            let n = conn
+                .with_data(|d| match d.iter().position(|&b| b == b'\n') {
+                    Some(i) => ParseResult::Consumed(i + 1),
+                    None => ParseResult::NeedMore,
+                })
+                .await;
+            if n == 0 {
+                return;
+            }
+            if let Ok(sent) = conn.send(&vec![7u8; REPLY]) {
+                let _ = sent.await;
+            }
+            let _ = conn.with_data(|d| ParseResult::Consumed(d.len())).await;
+        }
+    }
+
+    fn create_for_worker(_id: usize) -> Self {
+        AwaitedReply
+    }
+}
+
+/// Like [`BigReply`], but the task returns right after queuing the reply,
+/// so the close waits for the reply to drain.
+struct ReplyAndClose;
+
+impl AsyncEventHandler for ReplyAndClose {
+    fn on_accept(&self, mut conn: Connection) -> impl Future<Output = ()> + 'static {
+        async move {
+            let n = conn
+                .with_data(|d| match d.iter().position(|&b| b == b'\n') {
+                    Some(i) => ParseResult::Consumed(i + 1),
+                    None => ParseResult::NeedMore,
+                })
+                .await;
+            if n > 0 {
+                let _ = conn.send(&vec![7u8; REPLY]);
+            }
+        }
+    }
+
+    fn create_for_worker(_id: usize) -> Self {
+        ReplyAndClose
+    }
+}
+
+fn launch<H: AsyncEventHandler>() -> (
+    ringline::Runtime,
+    Vec<std::thread::JoinHandle<Result<(), ringline::Error>>>,
+    SocketAddr,
+) {
+    let config = ConfigBuilder::new()
+        .workers(1)
+        .pin_to_core(false)
+        .sq_entries(64)
+        .max_connections(16)
+        .send_pool(16, 16448)
+        .build()
+        .expect("valid config");
+    let (runtime, handles) = RinglineBuilder::new(config)
+        .bind("127.0.0.1:0".parse().unwrap())
+        .launch::<H>()
+        .expect("launch");
+    let addr = runtime.bound_addr().expect("bound");
+    (runtime, handles, addr)
+}
+
+/// Connect, ask for the reply, and wait until the server's send is
+/// waiting: the reply does not fit in the socket buffers.
+fn ask(addr: SocketAddr) -> TcpStream {
+    let mut client = TcpStream::connect(addr).expect("connect");
+    client
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    client.write_all(b"go\n").expect("request");
+    std::thread::sleep(Duration::from_millis(100));
+    client
+}
+
+fn read_reply(client: &mut TcpStream) {
+    let mut buf = vec![0u8; 1 << 20];
+    let mut got = 0;
+    while got < REPLY {
+        match client.read(&mut buf) {
+            Ok(0) => panic!("EOF after {got} of {REPLY} bytes"),
+            Ok(n) => got += n,
+            Err(e) => panic!("read after {got} of {REPLY} bytes: {e}"),
+        }
+    }
+}
+
+/// A second connection gets its whole reply within the deadline.
+fn second_client_is_served(addr: SocketAddr) {
+    let start = Instant::now();
+    let mut client = ask(addr);
+    read_reply(&mut client);
+    assert!(
+        start.elapsed() < Duration::from_secs(10),
+        "the second client took {:?}",
+        start.elapsed()
+    );
+}
+
+fn reset(client: TcpStream) {
+    let linger = libc::linger {
+        l_onoff: 1,
+        l_linger: 0,
+    };
+    let rc = unsafe {
+        libc::setsockopt(
+            client.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_LINGER,
+            (&raw const linger).cast(),
+            std::mem::size_of::<libc::linger>() as libc::socklen_t,
+        )
+    };
+    assert_eq!(rc, 0);
+    drop(client);
+}
+
+/// The client reads the reply, then closes.
+#[test]
+fn after_a_reply_read_to_its_end() {
+    let (runtime, handles, addr) = launch::<BigReply>();
+    let mut first = ask(addr);
+    read_reply(&mut first);
+    drop(first);
+    second_client_is_served(addr);
+    runtime.shutdown();
+    common::join_workers(&runtime, handles);
+}
+
+/// The client resets the connection while the reply waits for room.
+#[test]
+fn after_a_reset_while_the_reply_waits() {
+    let (runtime, handles, addr) = launch::<BigReply>();
+    reset(ask(addr));
+    second_client_is_served(addr);
+    runtime.shutdown();
+    common::join_workers(&runtime, handles);
+}
+
+/// The client half-closes while the reply waits, then reads it.
+#[test]
+fn after_a_fin_while_the_reply_waits() {
+    let (runtime, handles, addr) = launch::<BigReply>();
+    let mut first = ask(addr);
+    first.shutdown(std::net::Shutdown::Write).unwrap();
+    read_reply(&mut first);
+    drop(first);
+    second_client_is_served(addr);
+    runtime.shutdown();
+    common::join_workers(&runtime, handles);
+}
+
+/// The server's task returns with the reply waiting, so the close waits
+/// for it to drain; the client reads it and the connection closes.
+#[test]
+fn after_a_close_that_waits_for_the_reply() {
+    let (runtime, handles, addr) = launch::<ReplyAndClose>();
+    let mut first = ask(addr);
+    read_reply(&mut first);
+    let mut rest = [0u8; 1];
+    assert_eq!(first.read(&mut rest).expect("the FIN"), 0);
+    second_client_is_served(addr);
+    runtime.shutdown();
+    common::join_workers(&runtime, handles);
+}
+
+/// The task awaits its reply's send, so no read is parked while it waits;
+/// the client reads the reply, then closes.
+#[test]
+fn after_an_awaited_reply_read_to_its_end() {
+    let (runtime, handles, addr) = launch::<AwaitedReply>();
+    let mut first = ask(addr);
+    read_reply(&mut first);
+    drop(first);
+    second_client_is_served(addr);
+    runtime.shutdown();
+    common::join_workers(&runtime, handles);
+}
+
+/// As above, and the client resets the connection while the reply waits.
+#[test]
+fn after_a_reset_while_an_awaited_reply_waits() {
+    let (runtime, handles, addr) = launch::<AwaitedReply>();
+    reset(ask(addr));
+    second_client_is_served(addr);
+    runtime.shutdown();
+    common::join_workers(&runtime, handles);
+}
