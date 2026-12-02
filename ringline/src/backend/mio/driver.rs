@@ -266,7 +266,8 @@ impl PendingSend {
         }
     }
 
-    /// An awaited send, settling `id` with `len` once flushed.
+    /// An awaited send, settling `id` with `len` once its last byte is
+    /// written.
     pub(crate) fn awaited(data: Vec<u8>, id: SendId, len: u32) -> Self {
         Self {
             data,
@@ -484,7 +485,7 @@ pub(crate) struct Driver {
     /// Connections whose teardown has been requested (`close_pending`),
     /// awaiting executor cleanup and slot release by the event loop's
     /// `drain_pending_closes`. An entry stays here until its sends have
-    /// completed (`sends_outstanding`) or its close deadline has passed, so
+    /// completed (`close_waits_for_sends`) or its close deadline has passed, so
     /// a response queued before the close is still delivered (io_uring's
     /// `try_finalize_close` defers the same way). Deferring the release also
     /// (a) lets `Executor::remove_connection` run first (stale parked
@@ -1427,8 +1428,9 @@ impl Driver {
     /// Count every connection still open out of `CONNECTIONS_ACTIVE` and
     /// into `conn::CLOSED`, at worker exit. Both counters follow
     /// `established`, as in `finish_close`. The worker then drops the event
-    /// loop, which closes each socket: sends still queued are not written and
-    /// no close_notify is sent.
+    /// loop, which closes each socket: queued sends that
+    /// `send_queued_at_exit` could not write are not written, and no
+    /// close_notify is sent.
     pub(crate) fn count_out_open_connections(&mut self) {
         for idx in 0..self.connections.max_slots() {
             if self.connections.get(idx).is_some_and(|c| c.established) {
@@ -1452,7 +1454,7 @@ impl Driver {
         let idx = conn_index as usize;
 
         let aborted = std::mem::take(&mut self.send_queues[idx].aborted);
-        let abandoned = sends_outstanding(&self.queued_sends[idx], &self.backend_conns[idx]);
+        let abandoned = self.close_waits_for_sends(idx);
         // Sends that did not go: the close deadline passed first, or the
         // stream is gone. A send in flight keeps its bytes in `send_slots`
         // until the `Close` below cancels it.
@@ -1742,6 +1744,16 @@ impl Driver {
     /// passes a waiting head. mio keeps a connection's unwritten sends in
     /// `queued_sends` and `send_slots`, not in `ConnSendState`'s `queue` and
     /// `in_flight`. Meaningful only while `track_room_waits` is set.
+    /// Whether a close of backend connection `idx` waits for its sends:
+    /// some are queued or a `Send` or `SendV` is in flight. A due or
+    /// in-flight `ShutdownWrite` does not hold the close, whose `Close` ends
+    /// the write half anyway; a due one can wait behind a `Writable` that
+    /// completes only when the socket has room.
+    pub(crate) fn close_waits_for_sends(&self, idx: usize) -> bool {
+        !self.queued_sends[idx].is_empty()
+            || matches!(self.backend_conns[idx].send, SendSide::Send { .. })
+    }
+
     pub(crate) fn send_idle(&self, conn_index: u32) -> bool {
         let idx = conn_index as usize;
         !self.sends_outstanding(idx) && !self.send_queues[idx].room_waited

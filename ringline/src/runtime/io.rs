@@ -4660,8 +4660,15 @@ impl Future for WritableFuture {
                 let ci = this.conn_index as usize;
                 // Bytes queued or in flight go first: until the backend has
                 // taken them the connection is not writable. The completion
-                // that leaves none wakes the task.
+                // that leaves none wakes the task. A `Writable` completion
+                // this future took meanwhile came before those bytes and
+                // does not count.
                 if driver.sends_outstanding(ci) {
+                    let state = &mut driver.backend_conns[ci];
+                    if matches!(state.writable_event, Some((owner, _)) if Some(owner) == this.task)
+                    {
+                        state.writable_event = None;
+                    }
                     this.armed = false;
                     this.register(driver, task, true);
                     return pending(cx);
@@ -5707,7 +5714,8 @@ impl SendCompletion {
     /// connection found the socket full while the send was in flight, that
     /// is, admitted and not settled. On io_uring that is a send of the
     /// connection that came back short or with `EAGAIN`, including one
-    /// that took no byte; on mio a flush write that returned `WouldBlock`.
+    /// that took no byte; on mio a `Send` or `SendV` of the connection
+    /// submitted before a backend wait and still in flight after it.
     /// Once true it stays true, and it can be read before the send settles.
     ///
     /// The flag is per connection at the moment of the write: every awaited

@@ -945,9 +945,9 @@ impl SendCompletions {
     }
 
     /// Mark the send `id` names as having waited for room, if it is in
-    /// flight, or settled with its result not yet taken. mio marks the sends
-    /// a flush write that returned `WouldBlock` carried one by one, by the ids
-    /// their queued entries carry.
+    /// flight, or settled with its result not yet taken. mio marks, one by
+    /// one, by the ids their entries carry, the sends in flight or queued on
+    /// a connection whose send waited for room (`Driver::note_sends_waited`).
     #[cfg_attr(has_io_uring, allow(dead_code))]
     pub(crate) fn mark_send_waited_for_room(&mut self, id: SendId) {
         if let Some(e) = self.entry_mut(id)

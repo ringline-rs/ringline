@@ -360,7 +360,9 @@ fn a_lone_peer_can_write_a_batch_before_reading() {
     }
 }
 
-/// A peer that reads again gets every byte it wrote: the held receive resumes.
+/// A peer that writes 32 MiB and starts reading 200 ms later gets every byte
+/// back. On io_uring the receive held at `forward_hold_cap` resumes; on mio
+/// nothing holds it.
 #[test]
 fn a_held_forward_recv_buf_resumes_when_its_peer_reads() {
     const TOTAL: usize = 32 << 20;

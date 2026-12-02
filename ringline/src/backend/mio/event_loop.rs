@@ -910,7 +910,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// source's `Recv`, which `arm_recv` held at the cap.
     ///
     /// Returns true if any source was resumed, which is the caller's signal
-    /// that the sink may now have newly queued bytes to flush.
+    /// that the sink may now have newly queued bytes to send.
     fn drain_forward_resumes(&mut self) -> bool {
         if self.driver.forward_resume.is_empty() {
             return false;
@@ -1663,20 +1663,21 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// Finish teardown for connections whose close was requested, once
     /// their sends have completed.
     ///
-    /// An entry with sends queued or in flight (`Driver::sends_outstanding`)
-    /// is retained for a later pass: the task stays alive so its awaited
+    /// An entry with sends queued or a `Send` in flight
+    /// (`Driver::close_waits_for_sends`) is retained for a later pass: the
+    /// task stays alive so its awaited
     /// sends can complete, and each send's completion marks the connection
     /// for its next one. A send that fails clears the queue
     /// (`fail_connection_on_send_error`), which ends the wait. When the sends
     /// have completed, a TLS connection queues its close_notify
     /// (`Driver::queue_close_notify`) and waits for it the same way.
     ///
-    /// The wait is unbounded for a plaintext connection's task close, as on
-    /// io_uring. A TLS connection's task close, a connection closed before
-    /// its handshake or connect completed, and a close that queued a
-    /// close_notify have a `close_notify_deadline`; once it passes,
-    /// `finish_close` resets the connection and fails the sends that did not
-    /// go.
+    /// The wait for the sends is unbounded for an established connection's
+    /// close, as on io_uring. A connection closed before its handshake or
+    /// connect completed, a close after a TLS encrypt error
+    /// (`DriverCtx::close`), and a close that queued a close_notify have a
+    /// `close_notify_deadline`; once it passes, `finish_close` resets the
+    /// connection and fails the sends that did not go.
     ///
     /// Executor cleanup runs first — the slot must not be released (and
     /// reusable) while a stale parked future, waiter flags, or a recv-sink
@@ -1696,7 +1697,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             let deadline_passed = self.driver.send_queues[idx]
                 .close_notify_deadline
                 .is_some_and(|deadline| std::time::Instant::now() >= deadline);
-            let outstanding = self.driver.sends_outstanding(idx);
+            let outstanding = self.driver.close_waits_for_sends(idx);
             let done =
                 !outstanding || aborted || deadline_passed || self.driver.stream_fd(idx).is_none();
             if !done {
@@ -2654,13 +2655,14 @@ mod tests {
 
     /// Departure 4 of the series design, on the `drain_pending_closes`
     /// route: a close requested while the send is still queued is finalized
-    /// at step 6b, *after* step 6a's flush and completion delivery, so the
-    /// send resolves `Ok` even though the connection is torn down in the
-    /// same iteration. Here the ordering alone is what saves the result.
+    /// only after the send completes and its completion is delivered, so the
+    /// send resolves `Ok` although the connection is torn down. Here the
+    /// ordering alone saves the result.
     ///
     /// This covers only that route.
     /// `Executor::remove_connection` has two other callers, both in
-    /// `poll_ready_tasks`, whose step-6 pass runs *before* the flush; see
+    /// `poll_ready_tasks`, whose step-6 pass runs *before* the send
+    /// completes; see
     /// `bounded_send_owned_by_another_task_survives_its_connection_task_returning`.
     #[test]
     fn bounded_completion_is_delivered_before_teardown() {
@@ -2725,13 +2727,13 @@ mod tests {
     }
 
     /// The `poll_ready_tasks` route into `Executor::remove_connection`:
-    /// teardown runs at step 6, *before* step 6a's flush, so ordering
+    /// teardown runs at step 6, *before* the send completes, so ordering
     /// cannot save the result and the provisional-abort rule has to.
     ///
     /// A standalone task owns a bounded send on connection X. X's own task
     /// then returns `Poll::Ready`, so `poll_ready_tasks` closes and removes
-    /// X while the send is still queued; the flush that follows in the same
-    /// iteration writes every byte to the socket. The owner must be told
+    /// X while the send is still queued; the send then completes with every
+    /// byte written. The owner must be told
     /// `Ok(len)`, not `ConnectionAborted`: the message was delivered.
     ///
     /// Before the fix (teardown recording `Done(Err(ConnectionAborted))`,
@@ -2786,7 +2788,7 @@ mod tests {
         assert_eq!(
             result.expect("every byte reached the socket, so this is not an abort"),
             200,
-            "the returning task's exit leaves another task's send to the flush"
+            "the returning task's exit leaves another task's send in place"
         );
         assert!(
             event_loop.driver.stream_fd(conn_index as usize).is_none(),
@@ -3090,8 +3092,8 @@ mod tests {
         // Which errno the probe saw is not the property under test and is not
         // stable across platforms: Linux reports ECONNRESET for the first
         // write after the reset and EPIPE for every later one, macOS reports
-        // ECONNRESET throughout. What must hold is that whatever the *failing
-        // flush* returned reaches every queued id verbatim, rather than the
+        // ECONNRESET throughout. What must hold is that whatever the failing
+        // send returned reaches every queued id verbatim, rather than the
         // synthetic `ConnectionAborted` that teardown would otherwise supply
         // (that one carries no errno, which is what distinguishes it).
 
@@ -3612,7 +3614,7 @@ mod tests {
     /// spawned task it was handed to, after the connection task returned,
     /// resolves with the delivered byte count. The connection task's return
     /// leaves the entry without an owner; the spawned task's poll records
-    /// itself as the owner, and the flush's completion wakes that task.
+    /// itself as the owner, and the send's completion wakes that task.
     #[test]
     fn a_send_future_handed_to_a_spawned_task_resolves_after_its_creator_returns() {
         let config = test_config();
@@ -4446,8 +4448,8 @@ mod tests {
     /// An awaited send owned by a live task resolves with the delivered
     /// count when the connection's own task returns while the send is
     /// queued. The task's return closes the connection and drops the task's
-    /// own entries; the writer's entry is left for the flush, which
-    /// delivers the bytes before the close finalizes.
+    /// own entries; the writer's entry stays queued, and its send delivers
+    /// the bytes before the close finalizes.
     #[test]
     fn a_send_another_task_awaits_resolves_delivered_when_the_connection_task_returns() {
         let config = test_config();
@@ -4461,7 +4463,7 @@ mod tests {
         el.poll_ready_tasks();
         assert!(!el.driver.queued_sends[conn_index as usize].is_empty());
         assert!(HANDOFF_RESULT.with(|c| c.borrow().is_none()));
-        // Pass 2, before any flush: the connection task returns.
+        // Pass 2, before any send: the connection task returns.
         el.executor.collect_wakeups();
         el.poll_ready_tasks();
         let early = HANDOFF_RESULT.with(|c| c.borrow_mut().take());
@@ -4563,6 +4565,60 @@ mod tests {
         in_poll(&mut el, || ctx.abort());
         el.poll_ready_tasks();
         assert_eq!(seen.get(), Some(Err(io::ErrorKind::ConnectionAborted)));
+    }
+
+    /// A gate dropped while its `Writable` waits on a full socket leaves the
+    /// operation in flight, and a `shutdown_write` after it waits behind it.
+    /// The close still finishes: its `Close` cancels the `Writable` and
+    /// ends the write half, so a due shutdown does not hold it.
+    #[test]
+    fn a_shutdown_behind_a_dropped_gates_writable_does_not_hold_the_close() {
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, client) = attach_conn(&mut el.driver);
+        let idx = conn_index as usize;
+        fill_socket(&mut el, conn_index);
+        let ctx = ConnCtx::new(conn_index, el.driver.connections.generation(conn_index));
+        in_poll(&mut el, || {
+            let mut gate = std::pin::pin!(ctx.writable());
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(
+                gate.as_mut().poll(&mut cx).is_pending(),
+                "the socket is full"
+            );
+        });
+        assert_eq!(el.driver.backend_conns[idx].send, SendSide::Writable);
+        in_poll(&mut el, || {
+            ctx.shutdown_write();
+            ctx.close();
+        });
+        assert!(el.driver.backend_conns[idx].shutdown_due);
+        for _ in 0..50 {
+            el.wait_for_io(Duration::from_millis(10))
+                .expect("wait_for_io");
+            el.finalize_closes();
+            if !el.driver.pending_closes.contains(&conn_index) {
+                break;
+            }
+        }
+        assert!(
+            !el.driver.pending_closes.contains(&conn_index),
+            "the close waited for the shutdown behind the Writable"
+        );
+        // The backend runs the `Close` in its next wait.
+        el.wait_for_io(Duration::ZERO).expect("wait_for_io");
+        // Graceful: the peer reads its bytes and then a FIN, not a reset.
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("read timeout");
+        let mut sink = vec![0u8; 1 << 16];
+        loop {
+            match std::io::Read::read(&mut &client, &mut sink) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(e) => panic!("the peer read {e} instead of a FIN"),
+            }
+        }
     }
 
     /// Two gates on one connection: the first registers, the second does,

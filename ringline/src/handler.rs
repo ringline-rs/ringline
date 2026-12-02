@@ -198,8 +198,8 @@ pub(crate) struct ConnSendState {
     pub sealed: Option<SealedOutput>,
     /// `abort` ran for the current occupant (`SendHalf::abort`). Every send
     /// started afterwards is refused with `ConnectionAborted`
-    /// ([`closing_refusal`](Self::closing_refusal)), and on mio the close
-    /// skips the flush and the close_notify. Cleared by `reset_send_state`
+    /// ([`closing_refusal`](Self::closing_refusal)), and on mio no more
+    /// sends are submitted and no close_notify is queued. Cleared by `reset_send_state`
     /// at slot reactivation (io_uring) and by `finish_close` (mio).
     pub aborted: bool,
     /// The state of the disconnect `abort` submits on a TCP connection.
@@ -210,8 +210,9 @@ pub(crate) struct ConnSendState {
     /// connection for room in its socket. Taken when the task is woken: on
     /// io_uring by the completion that ends the wait (a `POLLOUT`, an error,
     /// a hangup or a cancel) and by the completion or push that leaves no
-    /// send queued or waiting, on mio by any event on the connection and by
-    /// the flush that empties its queue, and on both by `abort`, by `close`,
+    /// send queued or waiting, on mio by the `Writable` completion, by the
+    /// `Send` completion that leaves nothing outstanding and by a failed
+    /// send or receive (`abort_connection`), and on both by `abort`, by `close`,
     /// by a close that dropping the last half requests, and at the slot's
     /// release. The future registers again if it is polled before its wait
     /// has ended.
@@ -262,10 +263,10 @@ pub(crate) struct ConnSendState {
     /// What counts as having waited follows how each backend writes. On
     /// io_uring a send waited if an SQE of it came back short or with
     /// `EAGAIN` (`wait_for_room`); the sends queued behind it had not been
-    /// submitted. On mio a send waited if it was queued when a flush write
-    /// returned `WouldBlock` (`waited_entries`): that write carried the
-    /// queued sends, up to the 1024 iovecs one flush write takes, and mio counts
-    /// every queued send, those past the first 1024 too.
+    /// submitted. On mio a send waited if it was in flight or queued when a
+    /// `Send` or `SendV` submitted before a backend wait was still in flight
+    /// after it (`Driver::note_sends_waited`); `waited_entries` counts those
+    /// sends.
     pub room_waited: bool,
     /// A send since the last completion that settled an awaited send waited
     /// for room. On io_uring `wait_for_room` sets it and
@@ -273,9 +274,9 @@ pub(crate) struct ConnSendState {
     /// that completes after waiting sets it, and an awaited one moves it.
     /// Kept only while the driver's `track_room_waits` is set.
     pub send_waited: bool,
-    /// mio: how many sends at the front of the queue were queued when a
-    /// flush write last returned `WouldBlock`, and so waited for room; each
-    /// that completes counts one off. Kept only while the driver's
+    /// mio: how many sends at the front of the connection's sends were in
+    /// flight or queued when a send last waited for room
+    /// (`Driver::note_sends_waited`); each that completes counts one off. Kept only while the driver's
     /// `track_room_waits` is set.
     #[cfg(not(has_io_uring))]
     pub waited_entries: usize,
@@ -2804,7 +2805,7 @@ impl<'a> DriverCtx<'a> {
     /// Send data on a connection (copy into pending send buffer).
     ///
     /// The data is buffered in the per-connection send queue. The event loop
-    /// flushes it when the socket becomes writable.
+    /// submits it to the backend as a `Send` or `SendV` before its next wait.
     ///
     /// On a TLS connection the data is encrypted into a `Vec` and queued the
     /// same way; nothing is written in this call. Every public send attaches
@@ -2981,7 +2982,7 @@ impl<'a> DriverCtx<'a> {
         // TLS: encrypt first, then carry the id and permit on the ciphertext
         // entry. The permit was sized by the conservative bound above; once
         // the records exist the true cost is known, so the surplus goes back
-        // to the pool rather than sitting on a queued entry until it flushes.
+        // to the pool rather than sitting on a queued entry until it is sent.
         if let Some(bound) = tls_bound {
             let tls_table = unsafe { &mut *self.tls_table };
             let ciphertext = match crate::tls::encrypt_for_send_mio(tls_table, conn.index, data) {
