@@ -25,11 +25,11 @@ follow):
 | Step | epoll loop (mio backend) | io_uring loop |
 |---|---|---|
 | Learn the request arrived | share of one `epoll_wait` | share of one `io_uring_enter` — the CQE is already in the completion ring when it returns |
-| Read the request bytes | 1 `read()` | **0** — the recv CQE *delivers a filled buffer*; no read call exists |
+| Read the request bytes | 1 `recv()`, and on an idle connection 1 more that returns `EAGAIN` (see below) | **0** — the recv CQE *delivers a filled buffer*; no read call exists |
 | Send the response | 1 `sendmsg()` (`writev()` off Linux and Android) | **0 dedicated** — a send SQE rides the iteration's shared enter |
 | Confirm the send completed | (its return value) | **0** — send CQE, drained in the same iteration |
 | Arm/fire a timeout | folded into the `epoll_wait` timeout | **0** — folded into the `io_uring_enter` timeout |
-| **Total, idle connection** | **~3 syscalls, every request** | **~2 enters** |
+| **Total, idle connection** | **~4 syscalls, every request** | **~2 enters** |
 | **Total, under load** | ~2 per request — the reads and writes never amortize, only the `epoll_wait` does | **(1–3 enters) ÷ requests in the batch** — *every* step amortizes |
 
 That last row is the whole argument. In the epoll loop, only the wait is
@@ -108,16 +108,21 @@ loop can apply:
 
 | Step | Syscalls | Mechanism |
 |---|---:|---|
-| Wait | 1 per iteration | `poll.poll()` (`epoll_wait`/`kevent`) with a timer-heap-derived timeout. Amortizes over every ready connection in the batch. |
-| Drain a readable connection | N per wake on Linux TCP when the last read is short; otherwise N+1 | mio registrations are edge-triggered, so `handle_readable` drains the socket. On Linux TCP a read that leaves its 8192-byte buffer unfilled ends the drain, and a later FIN or urgent mark raises its own event. The reads run on to `WouldBlock` or `0` when the event reports either of those, on TLS, on a Unix socket, on other platforms, and when the last read fills the buffer. Pipelined requests arriving together share one read. |
+| Wait | 1 per iteration | `MioBackend::wait` (`epoll_wait`/`kevent`/`poll`) with a timer-heap-derived timeout. Amortizes over every ready connection in the batch. |
+| Receive on a plaintext connection | 1 per parked read that finds bytes; 2 when it is armed before they arrive | A read that parks arms a `Recv` into the accumulator's free space (`Driver::arm_recv`). The backend makes the `recv()` at once; on an empty socket it returns `EAGAIN`, and the backend makes it again when the socket reports readable. Pipelined requests arriving together share one `recv()`. |
+| Watch an idle plaintext connection | 1 per arm, 1 per readiness | A connection with no read parked at the end of an iteration gets a `Hangup`: a one-byte `MSG_PEEK` `recv()` when it is armed and again when the socket reports readable, so that a peer FIN or reset is seen while nothing reads. |
+| Drain a readable TLS connection | N+1 per wake | `handle_readable` reads the ciphertext into an 8192-byte buffer until `WouldBlock` or `0`. |
 | Flush sends | ≥1 per dirty connection per pass | `Driver::flush_sends` gathers the connection's whole pending queue into one `sendmsg()` on Linux and Android or `writev()` elsewhere (up to 1024 iovecs), looping only if the queue didn't fit or until `WouldBlock`. |
 | Accept | 1 per connection on Linux (`accept4()`), 5 on macOS (`accept()` and four `fcntl()`), plus a failing accept and a `poll` each time the backlog empties | Same acceptor thread, which accepts until `EAGAIN`, then one `poll`; the wake pipe's read end is registered in the poll, so the worker pays a `read()` to drain it per wake (coalescing any number of pending accepts). |
 
-A request-response exchange on an otherwise idle Linux TCP connection therefore
-costs 3 syscalls: a read, a write and an `epoll_wait`, measured on Linux 7.2
-arm64 at one connection with 256 B messages. That is the primer's `2R + ceil(R/B)`
-shape. TLS, Unix sockets and other platforms have its `3R + ceil(R/B)` shape, one
-`EAGAIN` read more. Batching helps here too (one read
+A request-response exchange on an otherwise idle plaintext connection therefore
+costs 4 syscalls: the `recv()` the parked read's `Recv` makes before the request
+arrives, which returns `EAGAIN`, the `epoll_wait`, the `recv()` that reads the
+request and the `sendmsg()` of the response (counted from the code). That is the
+primer's `3R + ceil(R/B)` shape. In a connect-per-request echo of 64-byte
+messages on Linux 6.12 (`benches/echo.rs`, `force-mio`, epoll, one run under
+strace per build), the workers made 2.64 `recvfrom` calls per response, where
+the loop that read sockets on readiness made 2.00. Batching helps here too (one read
 can carry many pipelined requests, one write many responses), but the floor is
 different: every wake is a read and every flush is at least one syscall, whereas
 the io_uring loop's floor is the one blocking enter per iteration.
@@ -177,9 +182,8 @@ count; zero-copy send is the exception the ZC rows note.
 |---|---:|---|
 | Kernel → TLS engine buffer (TLS, io_uring) | 0 | A one-shot `RECV` of ciphertext, armed when a read parks: into the unbuffered engine's `CiphertextBuf`, or with `tls-buffered` into a worker buffer that `read_tls` reads (the TLS receive rows). |
 | Kernel → read buffer (TLS, mio) | 0 | `read()` into the per-worker 8192-byte buffer; the ciphertext goes to rustls (the TLS receive rows). |
-| Read buffer → `RecvAccumulator` (mio) | 1 | `read()` into a per-worker buffer, then `extend_from_slice` into the per-connection contiguous accumulator. |
-| Kernel → `RecvAccumulator` (plaintext, io_uring) | 0 | A one-shot `RECV` into the accumulator's free space, armed when a read parks. Growing the accumulator for a longer message can copy the part already received (`docs/recv-direct-design.md`). |
-| Accumulator → `with_data(\|&[u8]\|)` | 0 borrowed | The parser sees a borrowed slice and must copy anything it keeps. When the parser stops at an incomplete message, or `with_data` parks with nothing buffered, the accumulator moves the buffered start of the message (at most a quarter of the capacity it has grown to) to the front of its allocation (`compact_at_message_start`), so that `append` does not move most of a message longer than one `append` (a TLS record's plaintext on a TLS connection, one `read()` of up to 8192 bytes on a plaintext mio connection) once it reaches the end of the allocation. Bytes moved per plaintext byte over TLS: about 0.01 for 64 KiB messages answered one at a time (`tls_recv_compaction_rr`, both backends), 0.25–0.5 for pipelined 64 KiB frames on io_uring (`tls_recv_compaction`). |
+| Kernel → `RecvAccumulator` (plaintext) | 0 | A one-shot receive into the accumulator's free space, armed when a read parks: a `RECV` on io_uring, a `recv()` the mio backend makes for its `Recv`. Growing the accumulator for a longer message can copy the part already received (`docs/recv-direct-design.md`). |
+| Accumulator → `with_data(\|&[u8]\|)` | 0 borrowed | The parser sees a borrowed slice and must copy anything it keeps. When the parser stops at an incomplete message, or `with_data` parks with nothing buffered, the accumulator moves the buffered start of the message (at most a quarter of the capacity it has grown to) to the front of its allocation (`compact_at_message_start`), so that `append` does not move most of a message longer than one `append` (a TLS record's plaintext on a TLS connection) once it reaches the end of the allocation. Bytes moved per plaintext byte over TLS: about 0.01 for 64 KiB messages answered one at a time (`tls_recv_compaction_rr`, both backends), 0.25–0.5 for pipelined 64 KiB frames on io_uring (`tls_recv_compaction`). |
 | Accumulator → `with_bytes(\|Bytes\|)` | 0 | `BytesMut::freeze()` and `Bytes::slice()` are O(1) refcount operations; parsed values are refcounted sub-slices that stay valid after the accumulator advances. |
 | TLS receive, unbuffered engine (default) | +1 on io_uring, +2 on mio | On io_uring the receive writes ciphertext into `CiphertextBuf`; on mio `append` copies it there from the read buffer. rustls decrypts in place there, and `ReadTraffic::next_record` lends the record from `CiphertextBuf` (ringline-tls 0.1.1, either TLS version); ringline copies it into the accumulator. `CiphertextBuf::make_room` also moves ciphertext: it calls `compact`, which moves the unprocessed bytes to the front of the buffer, when the tail has no room for the next receive and those bytes are no longer than the bytes processed ahead of them. Otherwise it grows the buffer. Measured on io_uring with the default 32 KiB `recv_direct_region`, at 16 KiB records and 64 KiB messages. The buffer starts at 32 KiB and had grown to 64 KiB. `compact` moved 0.25× the ciphertext received when messages were answered one at a time and 0.17–0.29× when pipelined. `tls_recv_compaction*` do not cover these figures. In a `bench-server --tls` echo on io_uring, at 64 KiB messages (256 connections, 30,000 messages/s) and 1 MiB messages (64 connections, 2,000 messages/s), samples with `make_room` on the stack, mostly its memmove, were about 0.7% of the server process's on-CPU samples (user and kernel). On mio, `append` compacts under the same condition and the cost is not measured. Neither backend is measured at 1 KiB records. |
 | TLS receive, buffered engine (`tls-buffered`) | +3 | Ciphertext is copied into rustls' deframer buffer (`read_tls`); rustls decrypts in place and copies each record's plaintext into a new `Vec` (`take_received_plaintext`, one allocation per record); `drain_tls_plaintext` copies it into the accumulator. `DeframerVecBuffer::discard` also memmoves the ciphertext behind each processed record: measured 0.12× the payload at 16 KiB records, 2.3× at 1 KiB. |

@@ -80,9 +80,10 @@
 //!
 //! `mio_backend::MioBackend` implements the trait over mio's readiness
 //! events, in builds without io_uring, and runs the suite on loopback
-//! sockets.
+//! sockets. The mio driver receives on its plaintext streams through it.
 
-// No driver calls the trait yet; tests do.
+// The mio driver uses part of the trait (stream receives, `Writable`,
+// `Close`); the io_uring build uses none of it. Tests use the rest.
 #![cfg_attr(not(test), allow(dead_code))]
 
 use std::io;

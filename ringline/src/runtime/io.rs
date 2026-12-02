@@ -642,9 +642,9 @@ impl<T: 'static> Future for BlockingJoinHandle<T> {
 ///
 /// # Receiving
 ///
-/// On io_uring a plaintext connection, from this function, from
-/// [`connect_unix`] or accepted on a plaintext listener, receives directly
-/// into its own accumulator. When a read
+/// A plaintext connection, from this function, from [`connect_unix`] or
+/// accepted on a plaintext listener, receives directly into its own
+/// accumulator, on both backends. When a read
 /// parks (`with_data`, `with_bytes`, `recv_ready`, or a
 /// [`ConnStream`](crate::ConnStream) read), the runtime submits a one-shot
 /// receive whose destination is the free space of the connection's
@@ -672,8 +672,11 @@ impl<T: 'static> Future for BlockingJoinHandle<T> {
 /// `forward_to_conn` sends from the accumulator (see
 /// [`RecvHalf::forward_to_conn`]).
 ///
-/// A receive into the accumulator is armed only when a read parks.
-/// A poll for `POLLRDHUP`, armed when the connection opens, completes on a
+/// A receive into the accumulator is armed only when a read parks, or while
+/// a `forward_to_conn` from the connection runs; bytes that arrive while
+/// nothing reads stay in the socket.
+///
+/// On io_uring, a poll for `POLLRDHUP`, armed when the connection opens, completes on a
 /// FIN, a reset or a socket error from the peer, and not on data. If no
 /// receive is in flight then, a one-byte `MSG_PEEK` receive checks the
 /// socket. When no bytes are queued in the socket and none are buffered in
@@ -710,8 +713,15 @@ impl<T: 'static> Future for BlockingJoinHandle<T> {
 /// nothing reads, the runtime arms one and re-arms it after each completion
 /// until the receive reads the close_notify, returns 0 at the FIN, or fails.
 /// The poll does not fire on a close_notify sent without a FIN; the alert is
-/// read when a receive next completes. On mio every connection reads into its
-/// accumulator.
+/// read when a receive next completes.
+///
+/// On mio, while no receive is in flight on a plaintext connection, the
+/// runtime asks the socket to report the peer's FIN or reset, or queued
+/// bytes. A FIN or reset with no bytes queued is recorded as a parked read
+/// would record it. Queued bytes stay in the socket until a read parks, and a
+/// FIN or reset behind them is seen when a read reaches it. A TLS connection
+/// on mio reads its socket, 8 KiB at a time, whenever it is readable, and
+/// decrypts into the accumulator.
 ///
 /// # Concurrency
 ///
@@ -1360,7 +1370,7 @@ impl ConnCtx {
     ) -> ForwardFuture<'a> {
         let source = self.conn_index;
         let generation = self.generation;
-        let armed = with_state(|driver, _executor| {
+        let armed = with_state(|driver, executor| {
             let src = source as usize;
             if driver.connections.generation(source) != generation
                 || driver.connections.generation(sink_index) != sink_generation
@@ -1399,6 +1409,14 @@ impl ConnCtx {
             // or the accumulator already covered it), which must not park for a
             // read that is never coming.
             driver.forward_take_accumulated(source);
+            // The forward wants the source's bytes: a plaintext source's
+            // `Recv` is armed now, or held while the sink is at
+            // `forward_hold_cap`. A TLS source reads on readiness.
+            if driver.forward_conn[src].is_some()
+                && let Some(err) = driver.arm_recv(source, None)
+            {
+                executor.fail_recv(source, generation, err);
+            }
             Ok(())
         });
         ForwardFuture {
@@ -2108,8 +2126,8 @@ fn is_recv_direct(driver: &Driver, conn_index: u32) -> bool {
 /// Register the current task as `conn_index`'s receive waiter and arm the
 /// connection's receive, which the caller does only after its parser has seen
 /// every buffered byte: a direct receive into the accumulator on a plaintext
-/// TCP or Unix connection, into its TLS engine's buffer on a TLS one. `need`
-/// is the parser's `NeedAtLeast` value, if it returned one.
+/// TCP or Unix connection, and on io_uring into its TLS engine's buffer on a
+/// TLS one. `need` is the parser's `NeedAtLeast` value, if it returned one.
 pub(crate) fn park_recv(
     #[allow(unused_variables)] driver: &mut Driver,
     executor: &mut Executor,
@@ -2118,6 +2136,16 @@ pub(crate) fn park_recv(
 ) {
     executor.owner_task[conn_index as usize] = Some(CURRENT_TASK_ID.with(|c| c.get()));
     executor.recv_waiters[conn_index as usize] = true;
+    // A plaintext connection's `Recv` into its accumulator; a TLS
+    // connection reads on readiness.
+    #[cfg(not(has_io_uring))]
+    if let Some(err) = driver.arm_recv(conn_index, need) {
+        // The connection closed instead. Record why for the reader, then
+        // poll again to resolve the read.
+        let generation = driver.connections.generation(conn_index);
+        executor.fail_recv(conn_index, generation, err);
+        executor.wake_recv(conn_index);
+    }
     #[cfg(has_io_uring)]
     {
         if driver.defer_recv_arm
@@ -2142,7 +2170,8 @@ pub(crate) fn park_recv(
 }
 
 /// Register the current task as `conn_index`'s receive waiter for a mio
-/// `forward_to_conn`, which waits outside [`park_recv`].
+/// `forward_to_conn`, which waits outside [`park_recv`]: the event loop
+/// arms the source's receives itself while the forward runs.
 #[cfg(not(has_io_uring))]
 fn park_forward_waiter(executor: &mut Executor, conn_index: u32) {
     executor.owner_task[conn_index as usize] = Some(CURRENT_TASK_ID.with(|c| c.get()));
@@ -2245,7 +2274,6 @@ impl<F: FnMut(&[u8]) -> ParseResult + Unpin> WithDataFuture<'_, F> {
                 driver
                     .accumulators
                     .consume(self.conn_index, consumed.saturating_sub(forwarded));
-                #[cfg(has_io_uring)]
                 driver.accumulators.note_consumed(self.conn_index, consumed);
                 self.f.take();
                 return Poll::Ready(consumed);
@@ -2439,8 +2467,11 @@ impl<F: FnMut(Bytes) -> ParseResult + Unpin> WithBytesFuture<'_, F> {
                     {
                         driver.accumulators.keep_spent(self.conn_index, frozen);
                     }
+                    #[cfg(not(has_io_uring))]
+                    if driver.recv_on_backend(self.conn_index) {
+                        driver.accumulators.keep_spent(self.conn_index, frozen);
+                    }
                 }
-                #[cfg(has_io_uring)]
                 driver.accumulators.note_consumed(self.conn_index, consumed);
                 self.f.take();
                 return Poll::Ready(consumed);
@@ -3197,7 +3228,11 @@ impl Connection {
     /// error seen while the read half is open closes the connection, and this
     /// returns `false` once the runtime has seen it, whether or not a read is
     /// parked: on io_uring through the `POLLRDHUP` poll every plaintext or
-    /// TLS connection arms (see [`connect`]). After the peer's FIN the
+    /// TLS connection arms, and on mio through the check a plaintext
+    /// connection's socket gets while no receive is in flight, or a TLS
+    /// connection's reads (see [`connect`]). On mio a reset that arrives
+    /// behind bytes the task has not read is seen when a read reaches it.
+    /// After the peer's FIN the
     /// runtime arms no receive for the socket; a reset that arrives then is
     /// reported by the next send, which closes the connection. A client
     /// deciding whether to reuse
@@ -4473,13 +4508,13 @@ impl Future for SendBufferSize {
             #[cfg(not(has_io_uring))]
             {
                 let _ = cx;
-                let Some(stream) = driver.tcp_streams[this.conn_index as usize].as_ref() else {
+                let Some(fd) = driver.stream_fd(this.conn_index as usize) else {
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::Unsupported,
                         "no TCP socket on this connection",
                     )));
                 };
-                Poll::Ready(socket_send_buffer(std::os::fd::AsRawFd::as_raw_fd(stream)))
+                Poll::Ready(socket_send_buffer(fd))
             }
         })
     }
@@ -4609,7 +4644,6 @@ impl Future for WritableFuture {
             }
             #[cfg(not(has_io_uring))]
             {
-                use std::os::fd::AsRawFd;
                 let ci = this.conn_index as usize;
                 // Bytes queued go first: until they are written the
                 // connection is not writable. The flush that empties the
@@ -4618,7 +4652,7 @@ impl Future for WritableFuture {
                     this.register(driver, task, true);
                     return pending(cx);
                 }
-                let Some(fd) = driver.tcp_streams[ci].as_ref().map(|s| s.as_raw_fd()) else {
+                let Some(fd) = driver.stream_fd(ci) else {
                     this.stop_waiting(driver);
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::NotConnected,
@@ -4652,15 +4686,20 @@ impl Future for WritableFuture {
                     this.stop_waiting(driver);
                     return Poll::Ready(Ok(()));
                 }
-                // Under mio's poll selector WRITABLE is registered only while
-                // a write waits for room (`WRITABLE_ON_DEMAND`): register it
-                // for this wait. The writable event's `handle_writable`
-                // removes it again.
-                if crate::backend::mio::driver::WRITABLE_ON_DEMAND
+                // A backend connection waits with a `Writable`, whose
+                // completion wakes the task. Under mio's poll selector a
+                // stream the driver reads itself has WRITABLE registered only
+                // while a write waits for room (`WRITABLE_ON_DEMAND`):
+                // register it for this wait. The writable event's
+                // `handle_writable` removes it again.
+                if driver.recv_on_backend(this.conn_index) {
+                    driver.writable[ci] = false;
+                    driver.want_writable(this.conn_index);
+                } else if crate::backend::mio::driver::WRITABLE_ON_DEMAND
                     && let Some(stream) = driver.tcp_streams[ci].as_mut()
                 {
                     driver.writable[ci] = false;
-                    let _ = driver.poll.registry().reregister(
+                    let _ = driver.backend.registry().reregister(
                         stream,
                         mio::Token(ci + 1),
                         crate::backend::mio::driver::WAITING_INTEREST,
