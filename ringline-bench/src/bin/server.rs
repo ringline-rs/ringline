@@ -72,6 +72,36 @@ struct EchoCfg {
     admit_limit_ms: u64,
     /// `bytes-admitted-timeout`: the bound on the wait for settlement.
     settle_limit_ms: u64,
+    /// SQPOLL settings; `None` leaves SQPOLL off.
+    sqpoll: Option<SqpollArgs>,
+    /// Reply from a registered region instead of copying the request.
+    region: Option<RegionArgs>,
+}
+
+/// `--sqpoll`, `--sqpoll-idle-ms` and `--sqpoll-cpu`.
+#[derive(Clone, Copy)]
+struct SqpollArgs {
+    idle_ms: Option<u32>,
+    cpu: Option<u32>,
+}
+
+/// `--registered-region`, `--region-pages` and `--region-parts`.
+#[derive(Clone, Copy)]
+struct RegionArgs {
+    pages: RegionPages,
+    parts: usize,
+}
+
+/// What memory backs the `--registered-region` reply buffer. The fixed-buffer
+/// send probe gives a separate result for each
+/// (`Runtime::region_fixed_buffer_sends`).
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum RegionPages {
+    /// A 2 MiB-aligned anonymous mapping advised `MADV_HUGEPAGE`, which the
+    /// kernel may back with a transparent huge page.
+    Huge,
+    /// An anonymous mapping advised `MADV_NOHUGEPAGE` before it is touched.
+    Base,
 }
 
 /// Simulated per-request application work, nanoseconds. Same reason as
@@ -376,6 +406,48 @@ struct Args {
     #[arg(long)]
     iowq_max_workers: Option<u32>,
 
+    /// (ringline echo) Run each worker's ring with SQPOLL
+    /// (`ConfigBuilder::sqpoll`): a kernel thread per worker polls the
+    /// submission queue. The mio backend ignores it.
+    #[arg(long, default_value_t = false)]
+    sqpoll: bool,
+
+    /// (ringline echo, with `--sqpoll`) The SQ thread's idle timeout in
+    /// milliseconds (`ConfigBuilder::sqpoll_idle_ms`). Omitted, ringline's
+    /// default applies.
+    #[arg(long, requires = "sqpoll")]
+    sqpoll_idle_ms: Option<u32>,
+
+    /// (ringline echo, with `--sqpoll`) Pin worker `i`'s SQ thread to logical
+    /// CPU `N + i` (`ConfigBuilder::sqpoll_cpu`). Omitted, the SQ threads are
+    /// not pinned.
+    #[arg(long, requires = "sqpoll")]
+    sqpoll_cpu: Option<u32>,
+
+    /// (ringline echo, io_uring only, with `--echo-mode copy`) Answer each
+    /// `--msg-size` request with `--msg-size` bytes sent from a buffer
+    /// registered with `Runtime::register_region`, as guard parts
+    /// (`send_parts().submit_batch`). With fixed-buffer sends enabled by the
+    /// kernel probe, these sends name the region's buffer; a reply shorter
+    /// than the runtime's `send_zc_threshold` (4096 bytes by default) is
+    /// copied into the send pool instead. The request's bytes
+    /// are not echoed back; `bench-client` checks only lengths. Prints the
+    /// probe's results at startup, and at shutdown the replies sent, the
+    /// sends counted as fixed-buffer sends and the process's CPU time per GB
+    /// sent.
+    #[arg(long, default_value_t = false)]
+    registered_region: bool,
+
+    /// (with `--registered-region`) What memory backs the region.
+    #[arg(long, value_enum, default_value_t = RegionPages::Huge, requires = "registered_region")]
+    region_pages: RegionPages,
+
+    /// (with `--registered-region`) Split each reply into this many guard
+    /// parts of equal length (the last takes the remainder). One part is sent
+    /// as `SEND_ZC`, several as `SENDMSG_ZC`.
+    #[arg(long, default_value_t = 1, requires = "registered_region")]
+    region_parts: usize,
+
     /// Restrict the whole process to these logical CPUs, e.g. `0-7,16-23` or
     /// `12,13,14,15` (the "taskset the task" model). When set, the process
     /// affinity mask is applied before launch and ringline's per-worker core
@@ -531,6 +603,14 @@ fn main() {
             service_time_us: args.service_time_us,
             admit_limit_ms: args.admit_limit_ms,
             settle_limit_ms: args.settle_limit_ms,
+            sqpoll: args.sqpoll.then_some(SqpollArgs {
+                idle_ms: args.sqpoll_idle_ms,
+                cpu: args.sqpoll_cpu,
+            }),
+            region: args.registered_region.then_some(RegionArgs {
+                pages: args.region_pages,
+                parts: args.region_parts,
+            }),
         }),
         Runtime::Tokio => {
             use ringline_bench::servers::tokio_arms;
@@ -676,7 +756,27 @@ fn run_ringline(cfg: EchoCfg) {
         service_time_us,
         admit_limit_ms,
         settle_limit_ms,
+        sqpoll,
+        region,
     } = cfg;
+    if let Some(r) = region {
+        let refuse = |why: &str| {
+            eprintln!("bench-server: --registered-region {why}");
+            std::process::exit(2);
+        };
+        if echo_mode != EchoMode::Copy {
+            refuse("needs --echo-mode copy");
+        }
+        if tls {
+            refuse("cannot be combined with --tls");
+        }
+        if !cfg!(has_io_uring) {
+            refuse("needs the io_uring backend");
+        }
+        if r.parts == 0 || r.parts > msg_size {
+            refuse("needs --region-parts between 1 and --msg-size");
+        }
+    }
     use ringline::ParseResult;
     use ringline::{AsyncEventHandler, RinglineBuilder};
 
@@ -909,10 +1009,25 @@ fn run_ringline(cfg: EchoCfg) {
     } else {
         staged
     };
+    let staged = match sqpoll {
+        Some(sq) => {
+            let staged = staged.sqpoll(true);
+            let staged = match sq.idle_ms {
+                Some(ms) => staged.sqpoll_idle_ms(ms),
+                None => staged,
+            };
+            match sq.cpu {
+                Some(cpu) => staged.sqpoll_cpu(cpu),
+                None => staged,
+            }
+        }
+        None => staged,
+    };
     let config = staged.build().expect("valid config");
 
     let builder = RinglineBuilder::new(config).bind(addr);
     let (shutdown, handles) = match echo_mode {
+        EchoMode::Copy if region.is_some() => builder.launch::<region_echo::RegionEchoHandler>(),
         EchoMode::Forward => builder.launch::<ForwardEchoHandler>(),
         EchoMode::Copy => builder.launch::<EchoHandler>(),
         EchoMode::BytesNowait => builder.launch::<BytesEchoHandler<BYTES_NOWAIT>>(),
@@ -965,7 +1080,12 @@ fn run_ringline(cfg: EchoCfg) {
         shutdown
     };
 
+    if let Some(r) = region {
+        region_echo::register(&shutdown, msg_size, r);
+    }
+
     let mode = match echo_mode {
+        EchoMode::Copy if region.is_some() => "copy (registered-region replies)",
         EchoMode::Copy => "copy",
         EchoMode::Forward => "forward",
         EchoMode::BytesNowait => "bytes-nowait",
@@ -974,7 +1094,8 @@ fn run_ringline(cfg: EchoCfg) {
         EchoMode::BytesAdmittedTimeout => "bytes-admitted-timeout",
     };
     eprintln!(
-        "bench-server: ready (backend={RINGLINE_BACKEND}, echo_mode={mode}, service_time={service_time_us}us/req)"
+        "bench-server: ready (backend={RINGLINE_BACKEND}, echo_mode={mode}, sqpoll={}, service_time={service_time_us}us/req)",
+        sqpoll.is_some()
     );
 
     // Block until SIGINT/SIGTERM, then trigger graceful shutdown so each
@@ -983,6 +1104,9 @@ fn run_ringline(cfg: EchoCfg) {
     // teardown skips that, hiding the server-side loop diagnostics.)
     shutdown.wait_on_signal();
     dump_runtime_metrics(metrics_out.as_deref());
+    if region.is_some() {
+        region_echo::print_summary();
+    }
     if matches!(
         echo_mode,
         EchoMode::BytesNowait
@@ -1001,6 +1125,260 @@ fn run_ringline(cfg: EchoCfg) {
 
     for h in handles {
         h.join().ok();
+    }
+}
+
+/// `--registered-region`: replies sent as guard parts from one registered
+/// buffer, so that with fixed-buffer sends enabled each reply names the
+/// region's buffer instead of having its pages pinned per send.
+mod region_echo {
+    use super::{RegionArgs, RegionPages};
+    use ringline::{
+        AsyncEventHandler, Connection, GuardBox, MemoryRegion, ParseResult, RegionId, SendGuard,
+        SendPart,
+    };
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::time::Duration;
+
+    /// The registered buffer. Set once, after launch, by [`register`];
+    /// connections accepted before then wait for it.
+    struct Reply {
+        base: usize,
+        msg_size: usize,
+        parts: usize,
+        id: RegionId,
+    }
+
+    static REPLY: OnceLock<Reply> = OnceLock::new();
+    static REPLIES: AtomicU64 = AtomicU64::new(0);
+    static BYTES: AtomicU64 = AtomicU64::new(0);
+    static SEND_FAILED: AtomicU64 = AtomicU64::new(0);
+
+    /// One part of a reply: `len` bytes at `ptr`, inside region `id`.
+    struct Part {
+        ptr: usize,
+        len: usize,
+        id: RegionId,
+    }
+
+    impl SendGuard for Part {
+        fn as_bytes(&self) -> &[u8] {
+            // SAFETY: the mapping is never unmapped, and is written only
+            // before it is registered.
+            unsafe { std::slice::from_raw_parts(self.ptr as *const u8, self.len) }
+        }
+        fn region(&self) -> RegionId {
+            self.id
+        }
+    }
+
+    /// Map, fill and register the reply buffer, and print the fixed-buffer
+    /// send probe's results for the process and for the region. Exits the
+    /// process when the registration fails.
+    pub(super) fn register(runtime: &ringline::Runtime, msg_size: usize, args: RegionArgs) {
+        const HUGE: usize = 2 << 20;
+        let len = match args.pages {
+            RegionPages::Huge => msg_size.div_ceil(HUGE) * HUGE,
+            RegionPages::Base => msg_size.div_ceil(4096) * 4096,
+        };
+        let base = map(len, args.pages);
+        // SAFETY: a fresh private mapping of `len` bytes, never unmapped.
+        let region = unsafe { MemoryRegion::new(base, len) };
+        let id = match runtime.register_region(region) {
+            Ok(id) => id,
+            Err(e) => {
+                eprintln!("bench-server: register_region failed: {e}");
+                std::process::exit(1);
+            }
+        };
+        eprintln!(
+            "bench-server: registered region {id:?}: {len} bytes, pages={}, parts={}",
+            match args.pages {
+                RegionPages::Huge => "huge",
+                RegionPages::Base => "base",
+            },
+            args.parts,
+        );
+        eprintln!(
+            "bench-server: fixed_buffer_sends={:?} region_fixed_buffer_sends={:?}",
+            runtime.fixed_buffer_sends(),
+            runtime.region_fixed_buffer_sends(id),
+        );
+        let reply = Reply {
+            base: base as usize,
+            msg_size,
+            parts: args.parts,
+            id,
+        };
+        if REPLY.set(reply).is_err() {
+            unreachable!("registered once");
+        }
+    }
+
+    /// An anonymous mapping of `len` bytes, advised for `pages` before it is
+    /// first touched, then filled with a pattern.
+    fn map(len: usize, pages: RegionPages) -> *mut u8 {
+        const HUGE: usize = 2 << 20;
+        // Map one extra huge page so the region can start on a 2 MiB
+        // boundary, where a transparent huge page can back it.
+        let extra = match pages {
+            RegionPages::Huge => HUGE,
+            RegionPages::Base => 0,
+        };
+        // SAFETY: a new private anonymous mapping, checked below.
+        let raw = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len + extra,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if raw == libc::MAP_FAILED {
+            eprintln!(
+                "bench-server: mmap of {len} bytes failed: {}",
+                std::io::Error::last_os_error()
+            );
+            std::process::exit(1);
+        }
+        let base = (raw as usize).next_multiple_of(if extra > 0 { HUGE } else { 1 }) as *mut u8;
+        #[cfg(target_os = "linux")]
+        {
+            let advice = match pages {
+                RegionPages::Huge => libc::MADV_HUGEPAGE,
+                RegionPages::Base => libc::MADV_NOHUGEPAGE,
+            };
+            // SAFETY: inside the mapping made above.
+            if unsafe { libc::madvise(base.cast(), len, advice) } != 0 {
+                eprintln!(
+                    "bench-server: madvise failed: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
+        }
+        // SAFETY: `len` bytes from `base` lie inside the mapping.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(base, len) };
+        for (i, b) in bytes.iter_mut().enumerate() {
+            *b = (i % 251) as u8;
+        }
+        base
+    }
+
+    /// Print the reply counters, the fixed-buffer send counter and the
+    /// process's CPU time per GB sent, all over the whole run.
+    pub(super) fn print_summary() {
+        let bytes = BYTES.load(Relaxed);
+        let fixed = ringline::metrics::RING
+            .value(ringline::metrics::ring::SEND_FIXED_BUFFER)
+            .unwrap_or(0);
+        let cpu_ns = ringline_bench::stats::process_cpu_time_ns();
+        let cpu_ns_per_gb = if bytes == 0 {
+            0.0
+        } else {
+            cpu_ns as f64 * 1e9 / bytes as f64
+        };
+        eprintln!(
+            "bench-server: region_replies={} region_bytes={bytes} region_send_failed={} \
+             send_fixed_buffer={fixed} process_cpu_ns={cpu_ns} cpu_ns_per_gb={cpu_ns_per_gb:.0}",
+            REPLIES.load(Relaxed),
+            SEND_FAILED.load(Relaxed),
+        );
+    }
+
+    pub(super) struct RegionEchoHandler;
+
+    impl AsyncEventHandler for RegionEchoHandler {
+        #[allow(clippy::manual_async_fn)]
+        fn on_accept(&self, conn: Connection) -> impl std::future::Future<Output = ()> + 'static {
+            async move { echo_loop(conn).await }
+        }
+        fn create_for_worker(_id: usize) -> Self {
+            RegionEchoHandler
+        }
+    }
+
+    /// The parts of one reply.
+    fn reply_parts(r: &Reply) -> Vec<SendPart<'static>> {
+        let each = r.msg_size / r.parts;
+        (0..r.parts)
+            .map(|i| {
+                let len = if i + 1 == r.parts {
+                    r.msg_size - each * i
+                } else {
+                    each
+                };
+                SendPart::Guard(GuardBox::new(Part {
+                    ptr: r.base + each * i,
+                    len,
+                    id: r.id,
+                }))
+            })
+            .collect()
+    }
+
+    async fn echo_loop(conn: Connection) {
+        let reply = loop {
+            match REPLY.get() {
+                Some(r) => break r,
+                None => ringline::sleep(Duration::from_millis(1)).await,
+            }
+        };
+        let (mut tx, mut rx) = conn.split();
+        // Bytes received and not yet answered: a reply goes out for each
+        // whole `msg_size` request.
+        let mut owed = 0usize;
+        // The last reply's completion, awaited when the send slab is full.
+        let mut last: Option<ringline::SendCompletion> = None;
+        loop {
+            let n = rx.with_data(|data| ParseResult::Consumed(data.len())).await;
+            if n == 0 {
+                break;
+            }
+            owed += n;
+            while owed >= reply.msg_size {
+                owed -= reply.msg_size;
+                if !send_reply(&mut tx, reply, &mut last).await {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Send one reply. A refusal for a full send slab (`Other`) waits for the
+    /// previous reply to complete, or 50 us when none is held, and retries,
+    /// up to 1,000 times. Returns false when the reply could not be sent.
+    async fn send_reply(
+        tx: &mut ringline::SendHalf,
+        reply: &Reply,
+        last: &mut Option<ringline::SendCompletion>,
+    ) -> bool {
+        for _ in 0..1000 {
+            match tx.send_parts().submit_batch(reply_parts(reply)) {
+                Ok((_, sent)) => {
+                    *last = Some(sent);
+                    REPLIES.fetch_add(1, Relaxed);
+                    BYTES.fetch_add(reply.msg_size as u64, Relaxed);
+                    return true;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Other => match last.take() {
+                    Some(prev) => {
+                        let _ = prev.await;
+                    }
+                    None => ringline::sleep(Duration::from_micros(50)).await,
+                },
+                Err(e) => {
+                    SEND_FAILED.fetch_add(1, Relaxed);
+                    eprintln!("echo: region reply failed: {e}");
+                    return false;
+                }
+            }
+        }
+        SEND_FAILED.fetch_add(1, Relaxed);
+        eprintln!("echo: region reply refused 1000 times");
+        false
     }
 }
 

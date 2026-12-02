@@ -7,3 +7,4 @@ pub mod quic;
 pub mod redis;
 pub mod tcp;
 pub mod udp;
+pub mod udp_remote;

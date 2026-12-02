@@ -57,6 +57,12 @@ path = "src/bin/admission-load.rs"
 name = "admission-model"
 path = "src/bin/admission-model.rs"
 
+# Disk and NVMe latency and IOPS: direct I/O and NVMe passthrough reads and
+# writes at a chosen queue depth.
+[[bin]]
+name = "disk-latency"
+path = "src/bin/disk-latency.rs"
+
 # Mirrors ringline's own feature so `build.rs` sees CARGO_FEATURE_FORCE_MIO.
 # Building the mio arm as `--features ringline/force-mio` alone would leave
 # this crate's has_io_uring set while the runtime dropped it, and the
