@@ -321,6 +321,42 @@ jobs:
       - uses: taiki-e/install-action@cargo-nextest
       - run: cargo nextest run --locked -p ringline --profile ci --features force-mio
 
+  check-hermit:
+    name: Check (Hermit)
+    runs-on: ubuntu-latest
+    env:
+      # ring's C sources include <assert.h> and <string.h>, which Hermit has
+      # no headers for. ring's own no-libc mode, which it uses for wasm32,
+      # does without them; -ffreestanding keeps clang's <xmmintrin.h> from
+      # including <stdlib.h>. Nothing is linked, so the objects only have to
+      # compile.
+      CC_x86_64_unknown_hermit: clang
+      CFLAGS_x86_64_unknown_hermit: -nostdlibinc -DRING_CORE_NOSTDLIBINC=1 -ffreestanding
+    steps:
+      - uses: actions/checkout@v5
+      # Hermit's std is built from source (-Zbuild-std), which needs a nightly
+      # with rust-src. Pinned, so that a nightly that breaks the Hermit target
+      # fails the PR that moves the pin rather than an unrelated one.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-11-12
+          components: rust-src
+      - uses: Swatinem/rust-cache@v2
+      # No published linkme-impl (linkme, through metriken) emits link sections
+      # for Hermit: add "hermit" beside "linux" in its cfg lists, in a copy of
+      # the locked version.
+      - name: linkme-impl with Hermit link sections
+        run: |
+          v=$(cargo metadata --locked --format-version 1 | jq -r '.packages[] | select(.name == "linkme-impl") | .version')
+          curl -sSfL "https://static.crates.io/crates/linkme-impl/linkme-impl-$v.crate" | tar -xz -C "$RUNNER_TEMP"
+          f="$RUNNER_TEMP/linkme-impl-$v/src/declaration.rs"
+          sed -i 's/target_os = "linux",/target_os = "linux", target_os = "hermit",/g' "$f"
+          grep -q 'target_os = "hermit"' "$f"
+          echo "LINKME_IMPL=$RUNNER_TEMP/linkme-impl-$v" >> "$GITHUB_ENV"
+      # Not --locked: the patch changes linkme-impl's source in Cargo.lock.
+      - run: cargo check -p ringline --target x86_64-unknown-hermit -Zbuild-std=std,panic_abort --config "patch.crates-io.linkme-impl.path='$LINKME_IMPL'"
+      - run: cargo check -p ringline --target x86_64-unknown-hermit -Zbuild-std=std,panic_abort --features ringkern --config "patch.crates-io.linkme-impl.path='$LINKME_IMPL'"
+
   test-tls-buffered:
     name: Test (tls-buffered)
     runs-on: ubuntu-latest
