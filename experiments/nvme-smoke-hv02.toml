@@ -31,7 +31,7 @@ repo   = "https://github.com/ringline-rs/ringline"
 
 [[jobs]]
 name = "nvme-hw"
-tags = ["z1.baremetal"]
+tags = ["host:hv02", "nvme:960evo-1tb"]
 
 [[jobs.steps]]
 type = "anvil-vm"
@@ -39,7 +39,7 @@ shape = "z1.c"
 image = "debian-13-6.12"
 gpu = false
 ports = 0
-pci_roles = ["nvme"]
+pci_roles = ["960evo-1tb"]
 boot_timeout = 600
 payload_timeout = 3600
 artifacts = ["/home/anvil/nvme-hw.log"]

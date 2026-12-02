@@ -1,12 +1,12 @@
 # disk-latency on hv02's spare NVMe (Samsung SSD 960 EVO 1TB), passed through
-# to the guest by its pci_roles role `960evo-1tb`: direct_io reads and writes on /dev/nvme0n1 and
-# NVMe passthrough reads and writes on /dev/ng0n1, each at QD1 and QD32, 4 KiB
-# random offsets in the first 1 GiB. Writes overwrite that range; other specs
-# overwrite the drive whole. The guard is nvme-smoke-hv02.toml's: exactly one
-# NVMe controller, the 960 EVO, nothing mounted from it. Host writes are
-# read from the SMART log before the first write and once a second while a
-# write cell runs; a cell is killed once the job has written {write_budget_gb}
-# GB (units of 512,000 bytes, as nvme-cli reports data_units_written).
+# to the guest by its pci_roles role `960evo-1tb`: direct_io reads and writes
+# on /dev/nvme0n1 and NVMe passthrough reads and writes on /dev/ng0n1, each at
+# QD1 and QD32, 4 KiB random offsets in the first 1 GiB. Writes overwrite that
+# range. The guard is nvme-smoke-hv02.toml's: exactly one NVMe controller, the
+# 960 EVO, nothing mounted from it. Host writes are read from the SMART log
+# before the first write and once a second while a write cell runs; the cell
+# is killed, and no later cell starts, once the job has written
+# `write_budget_gb` (64) GB, in nvme-cli's data_units_written (512,000 bytes).
 #
 # Binaries come from bench-harness-build.toml's bench-bins.tgz. Each line of
 # disk-results.jsonl is one disk-latency report.
@@ -66,16 +66,25 @@ cd /home/anvil
   limit=$(( duw0 + {write_budget_gb} * 1000000000 / 512000 ))
   echo "data_units_written start=$duw0 limit=$limit"
   common="--block-size {block_size} --span {span} --warmup {warmup} --duration {duration}"
+  over=0
   for cell in "direct-read /dev/nvme0n1" "direct-write /dev/nvme0n1" "nvme-read /dev/ng0n1" "nvme-write /dev/ng0n1"; do
     set -- $cell
     for qd in 1 32; do
+      [ "$over" = 0 ] || { echo "CELL op=$1 qd=$qd skipped: write budget reached"; continue; }
       sudo ./out/disk-latency --op $1 --path $2 --qd $qd --allow-write $common > cell.json 2> cell.err &
       pid=$!
-      while kill -0 $pid 2>/dev/null; do
-        d=$(duw)
-        if [ -n "$d" ] && [ "$d" -ge "$limit" ]; then echo "GUARD: write budget reached ($d)"; sudo pkill -f out/disk-latency; fi
-        sleep 1
-      done
+      # Poll SMART only while writing: an admin command a second would land
+      # on the drive during the read cells' latency measurement.
+      case $1 in
+        *-write)
+          while kill -0 $pid 2>/dev/null; do
+            d=$(duw)
+            if [ -n "$d" ] && [ "$d" -ge "$limit" ]; then
+              echo "GUARD: write budget reached ($d)"; over=1; sudo pkill -x disk-latency
+            fi
+            sleep 1
+          done ;;
+      esac
       wait $pid
       rc=$?
       echo "CELL op=$1 qd=$qd rc=$rc"
