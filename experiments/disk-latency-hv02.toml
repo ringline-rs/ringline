@@ -1,0 +1,73 @@
+# disk-latency on hv02's spare NVMe (Samsung SSD 960 EVO 1TB), passed through
+# to the guest with pci_roles: direct_io reads and writes on /dev/nvme0n1 and
+# NVMe passthrough reads and writes on /dev/ng0n1, each at QD1 and QD32, 4 KiB
+# random offsets in the first 1 GiB. Writes overwrite that range; other specs
+# overwrite the drive whole. The guard is nvme-smoke-hv02.toml's: exactly one
+# NVMe controller, the 960 EVO, nothing mounted from it.
+#
+# Binaries come from bench-harness-build.toml's bench-bins.tgz. Each line of
+# disk-results.jsonl is one disk-latency report.
+name = "ringline disk-latency on hv02's spare NVMe {label}"
+
+[params]
+bins_artifact = "REPLACE-WITH-ARTIFACT-ID"
+label         = ""
+image         = "debian-13-6.12"
+warmup        = "2"
+duration      = "10"
+block_size    = "4096"
+span          = "1073741824"
+
+[[jobs]]
+name = "disk"
+tags = ["z1.baremetal"]
+
+[[jobs.steps]]
+type = "anvil-vm"
+label = "disk-latency cells"
+shape = "z1.c"
+image = "{image}"
+gpu = false
+ports = 0
+pci_roles = ["nvme"]
+boot_timeout = 600
+payload_timeout = 3600
+inputs = [{ artifact = "{bins_artifact}", name = "bench-bins.tgz", dest = "/home/anvil" }]
+artifacts = ["/home/anvil/disk.log", "/home/anvil/disk-results.jsonl"]
+upload = true
+payload = '''
+set -uo pipefail
+cd /home/anvil
+{
+  cat /etc/anvil-instance.json 2>/dev/null; echo
+  uname -srm
+  sudo -n true || { echo "NO SUDO"; exit 1; }
+  n=$(ls -d /sys/class/nvme/nvme* 2>/dev/null | wc -l)
+  model=$(cat /sys/class/nvme/nvme0/model 2>/dev/null | sed 's/ *$//')
+  echo "nvme controllers=$n model=[$model] fw=$(cat /sys/class/nvme/nvme0/firmware_rev 2>/dev/null)"
+  [ "$n" = 1 ] || { echo "GUARD: expected one NVMe controller"; exit 1; }
+  [ "$model" = "Samsung SSD 960 EVO 1TB" ] || { echo "GUARD: unexpected model"; exit 1; }
+  [ -b /dev/nvme0n1 ] && [ -c /dev/ng0n1 ] || { echo "GUARD: no nvme0n1 / ng0n1"; exit 1; }
+  if lsblk -no MOUNTPOINT /dev/nvme0n1 | grep -q .; then echo "GUARD: mounted"; exit 1; fi
+  if findmnt -no SOURCE / | grep -q nvme; then echo "GUARD: root on nvme"; exit 1; fi
+  echo "GUARD ok"
+  q=/sys/block/nvme0n1/queue
+  echo "logical_block_size=$(cat $q/logical_block_size) write_cache=[$(cat $q/write_cache)] fua=$(cat $q/fua) scheduler=$(cat $q/scheduler)"
+  tar xzf bench-bins.tgz && chmod +x out/*
+  : > disk-results.jsonl
+  common="--block-size {block_size} --span {span} --warmup {warmup} --duration {duration}"
+  for cell in "direct-read /dev/nvme0n1" "direct-write /dev/nvme0n1" "nvme-read /dev/ng0n1" "nvme-write /dev/ng0n1"; do
+    set -- $cell
+    for qd in 1 32; do
+      sudo ./out/disk-latency --op $1 --path $2 --qd $qd --allow-write $common > cell.json 2> cell.err
+      rc=$?
+      echo "CELL op=$1 qd=$qd rc=$rc"
+      cat cell.err
+      cat cell.json | tee -a disk-results.jsonl
+    done
+  done
+  echo ALLDONE
+} 2>&1 | tee disk.log
+grep -q '^ALLDONE' disk.log || exit 1
+! grep -qE '^CELL .* rc=[1-9]|GUARD:' disk.log
+'''

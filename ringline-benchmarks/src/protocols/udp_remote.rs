@@ -142,8 +142,22 @@ pub struct Control {
 }
 
 impl Control {
+    /// Connect to the control listener, retrying a refused connection for up
+    /// to 30 s so the client may start before the server is ready.
     pub fn connect(addr: SocketAddr) -> Result<Self, String> {
-        let out = TcpStream::connect(addr).map_err(|e| format!("control connect {addr}: {e}"))?;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let out = loop {
+            match TcpStream::connect(addr) {
+                Ok(s) => break s,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::ConnectionRefused
+                        && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                Err(e) => return Err(format!("control connect {addr}: {e}")),
+            }
+        };
         out.set_nodelay(true).ok();
         let lines = BufReader::new(out.try_clone().map_err(|e| e.to_string())?);
         Ok(Control { out, lines })
@@ -208,7 +222,11 @@ struct ClientState {
     sent: AtomicU64,
     received: AtomicU64,
     lost: AtomicU64,
-    samples: Mutex<Vec<LatencyHistogram>>,
+    /// Latency of each answered request in the window. A task records into
+    /// it as each reply arrives, since `Runtime::shutdown` drops the tasks
+    /// without letting them finish their loops. All tasks run on one worker,
+    /// so the lock is never contended.
+    hist: Mutex<LatencyHistogram>,
 }
 
 static CLIENT: Mutex<Option<Arc<ClientState>>> = Mutex::new(None);
@@ -239,7 +257,6 @@ impl ringline::AsyncEventHandler for RemoteClient {
 
 async fn client_loop(mut udp: ringline::UdpSocket, state: Arc<ClientState>) {
     let mut msg = vec![0xABu8; state.msg_size];
-    let mut hist = LatencyHistogram::new();
     let mut seq: u64 = 0;
     while !state.stop.load(Ordering::Relaxed) {
         seq += 1;
@@ -253,7 +270,6 @@ async fn client_loop(mut udp: ringline::UdpSocket, state: Arc<ClientState>) {
                 }
                 Err(e) => {
                     eprintln!("udp client: send failed: {e:?}");
-                    state.samples.lock().unwrap().push(hist);
                     return;
                 }
             }
@@ -280,7 +296,6 @@ async fn client_loop(mut udp: ringline::UdpSocket, state: Arc<ClientState>) {
                 Ok(fut) => fut.await,
                 Err(_) => {
                     eprintln!("udp client: timer pool exhausted");
-                    state.samples.lock().unwrap().push(hist);
                     return;
                 }
             };
@@ -296,13 +311,16 @@ async fn client_loop(mut udp: ringline::UdpSocket, state: Arc<ClientState>) {
             continue;
         }
         if answered {
-            hist.record(t0.elapsed().as_nanos() as u64);
+            state
+                .hist
+                .lock()
+                .unwrap()
+                .record(t0.elapsed().as_nanos() as u64);
             state.received.fetch_add(1, Ordering::Relaxed);
         } else {
             state.lost.fetch_add(1, Ordering::Relaxed);
         }
     }
-    state.samples.lock().unwrap().push(hist);
 }
 
 /// Options for [`run_client`] that hold for every cell.
@@ -334,7 +352,7 @@ pub fn run_client(
         sent: AtomicU64::new(0),
         received: AtomicU64::new(0),
         lost: AtomicU64::new(0),
-        samples: Mutex::new(Vec::new()),
+        hist: Mutex::new(LatencyHistogram::new()),
     });
     *CLIENT.lock().unwrap() = Some(state.clone());
 
@@ -392,12 +410,7 @@ pub fn run_client(
     CLIENT.lock().unwrap().take();
     let (window, server_cpu_ns, server_window_ns, client_cpu_ns) = measured?;
 
-    let mut merged = LatencyHistogram::new();
-    for h in state.samples.lock().unwrap().iter() {
-        for &s in h.samples() {
-            merged.record(s);
-        }
-    }
+    let latency = state.hist.lock().unwrap().finalize();
     let sent = state.sent.load(Ordering::Relaxed);
     let received = state.received.load(Ordering::Relaxed);
     let lost = state.lost.load(Ordering::Relaxed);
@@ -418,7 +431,7 @@ pub fn run_client(
         received,
         lost,
         loss_fraction,
-        latency: merged.finalize(),
+        latency,
         server_cpu_ns,
         server_window_ns,
         server_cpu_ns_per_op: if received == 0 {

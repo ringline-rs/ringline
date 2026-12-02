@@ -1,0 +1,112 @@
+# Build the bench harness on Linux (io_uring) and smoke-test the flags that
+# have no other rack spec: bench-server --sqpoll and --registered-region, each
+# against bench-client on loopback for a few seconds. Uploads bench-bins.tgz
+# (bench-server, bench-client, disk-latency, ringline-benchmarks) for
+# udp-two-host.toml and disk-latency-hv02.toml.
+#
+# Also compares the size of every non-generic function in ringline's rlib
+# between {base} and the build, as `size-diff.txt`: a change confined to the
+# bench crates leaves them all equal.
+#
+# patch_b64, when set, is `git diff --binary {base}` of uncommitted work,
+# base64-encoded, applied on a checkout of {branch}.
+name = "ringline bench harness build ({branch})"
+
+[params]
+repo      = "https://github.com/ringline-rs/ringline"
+branch    = "main"
+base      = "main"
+patch_b64 = ""
+image     = "debian-13-6.12"
+
+[[jobs]]
+name = "build"
+tags = ["validation"]
+
+[[jobs.steps]]
+type = "anvil-vm"
+label = "build and smoke-test"
+shape = "z4.c"
+image = "{image}"
+slots = 2
+memory_gib = 8
+ports = 0
+gpu = false
+payload_timeout = 5400
+artifacts = ["/home/anvil/bench-bins.tgz", "/home/anvil/build.log", "/home/anvil/size-diff.txt"]
+upload = true
+payload = '''
+set -uo pipefail
+cd /home/anvil
+{
+  cat /etc/anvil-instance.json 2>/dev/null; echo
+  uname -srm; rustc -V
+  git clone -q {repo} src && git -C src checkout -q {branch} || { echo "CHECKOUT FAILED"; exit 1; }
+  cd src
+  if [ -n "{patch_b64}" ]; then
+    echo "{patch_b64}" | base64 -d > /home/anvil/work.patch
+    git apply --index /home/anvil/work.patch || { echo "PATCH FAILED"; exit 1; }
+    echo "applied patch: $(sha256sum /home/anvil/work.patch)"
+  fi
+  git log --oneline -1; git status --short | head -20
+  ulimit -Sn 65536
+  cargo build --locked --release -p ringline-bench --bin bench-server --bin bench-client --bin disk-latency \
+    || { echo "BUILD FAILED bench"; exit 1; }
+  cargo build --locked --release -p ringline-benchmarks --bin ringline-benchmarks \
+    || { echo "BUILD FAILED benchmarks"; exit 1; }
+  mkdir -p /home/anvil/out
+  cp target/release/bench-server target/release/bench-client target/release/disk-latency \
+     target/release/ringline-benchmarks /home/anvil/out/
+  got=$(/home/anvil/out/bench-server --print-backend)
+  [ "$got" = "io_uring" ] || { echo "BACKEND MISMATCH: $got"; exit 1; }
+  echo "backend ok: $got"
+
+  # Function sizes in ringline's rlib, this tree against {base}.
+  syms() { nm -S --size-sort -C "$1" 2>/dev/null | awk '$3 ~ /[tT]/' \
+    | sed -E 's/::h[0-9a-f]{16}$//' | grep 'ringline::' | awk '{ $1=""; print }' | sort; }
+  cargo build --locked --release -p ringline -q || { echo "BUILD FAILED ringline head"; exit 1; }
+  syms "$(ls target/release/deps/libringline-*.rlib | head -1)" > /home/anvil/syms-head.txt
+  git stash -q -u 2>/dev/null; git checkout -q {base} || { echo "CHECKOUT FAILED base"; exit 1; }
+  git log --oneline -1
+  cargo build --locked --release -p ringline -q --target-dir target-base || { echo "BUILD FAILED ringline base"; exit 1; }
+  syms "$(ls target-base/release/deps/libringline-*.rlib | head -1)" > /home/anvil/syms-base.txt
+  {
+    echo "base functions: $(wc -l < /home/anvil/syms-base.txt)  head functions: $(wc -l < /home/anvil/syms-head.txt)"
+    diff /home/anvil/syms-base.txt /home/anvil/syms-head.txt && echo "SIZES IDENTICAL"
+  } > /home/anvil/size-diff.txt
+  cat /home/anvil/size-diff.txt | head -40
+  cd /home/anvil
+
+  run_pair() {  # name, server args, client size
+    local name=$1 sargs=$2 size=$3
+    ./out/bench-server --runtime ringline --addr 127.0.0.1:7878 --workers 1 $sargs \
+      > smoke-$name-server.log 2>&1 &
+    local spid=$!
+    for i in $(seq 1 50); do (exec 3<>/dev/tcp/127.0.0.1/7878) 2>/dev/null && break; sleep 0.2; done
+    ./out/bench-client --runtime ringline --addr 127.0.0.1:7878 --clients 4 --threads 1 \
+      --msg-size $size --warmup 1 --duration 3 > smoke-$name.json 2> smoke-$name-client.log
+    local crc=$?
+    kill -INT $spid; wait $spid; local src=$?
+    echo "SMOKE $name client_rc=$crc server_rc=$src"
+    cat smoke-$name.json; echo
+    cat smoke-$name-server.log
+  }
+  run_pair sqpoll "--sqpoll --sqpoll-idle-ms 10" 256
+  grep -q 'sqpoll=true' smoke-sqpoll-server.log && echo "SQPOLL FLAG SEEN" || echo "SQPOLL FLAG MISSING"
+  run_pair region "--registered-region --msg-size 16384" 16384
+  run_pair region-base "--registered-region --region-pages base --region-parts 2 --msg-size 16384" 16384
+  tar czf bench-bins.tgz out
+  echo ALLDONE
+} 2>&1 | tee /home/anvil/build.log
+exit 0
+'''
+
+[[jobs.steps]]
+type = "shell"
+label = "check build and smoke results"
+command = '''
+grep -q '^ALLDONE' build.log || { echo "build did not finish"; grep -E 'FAILED|MISMATCH' build.log; exit 1; }
+grep -q 'SQPOLL FLAG SEEN' build.log || { echo "sqpoll flag not reported"; exit 1; }
+! grep -qE 'SMOKE .* client_rc=[1-9]' build.log || { echo "a smoke client failed"; exit 1; }
+echo ok
+'''
