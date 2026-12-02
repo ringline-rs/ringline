@@ -28,7 +28,7 @@ type = "anvil-vm"
 label = "build and smoke-test"
 shape = "z4.c"
 image = "{image}"
-slots = 2
+slots = 1
 memory_gib = 8
 ports = 0
 gpu = false
@@ -64,14 +64,24 @@ cd /home/anvil
   # Function sizes in ringline's rlib, this tree against {base}.
   syms() { nm -S --size-sort -C "$1" 2>/dev/null | awk '$3 ~ /[tT]/' \
     | sed -E 's/::h[0-9a-f]{16}$//' | grep 'ringline::' | awk '{ $1=""; print }' | sort; }
-  cargo build --locked --release -p ringline -q || { echo "BUILD FAILED ringline head"; exit 1; }
-  syms "$(ls target/release/deps/libringline-*.rlib | head -1)" > /home/anvil/syms-head.txt
-  git stash -q -u 2>/dev/null; git checkout -q {base} || { echo "CHECKOUT FAILED base"; exit 1; }
-  git log --oneline -1
-  cargo build --locked --release -p ringline -q --target-dir target-base || { echo "BUILD FAILED ringline base"; exit 1; }
-  syms "$(ls target-base/release/deps/libringline-*.rlib | head -1)" > /home/anvil/syms-base.txt
+  # The rlib's path comes from cargo's artifact message: a configured
+  # build-dir moves deps/ out of target/.
+  rlib() { cargo build --locked --release -p ringline --message-format=json "$@" 2>/dev/null \
+    | grep '"name":"ringline"' | grep -o '[^"]*libringline[^"]*\.rlib' | tail -1; }
+  head_rlib=$(rlib) && [ -n "$head_rlib" ] || { echo "BUILD FAILED ringline head"; exit 1; }
+  echo "head rlib: $head_rlib"
+  syms "$head_rlib" > /home/anvil/syms-head.txt
+  # The base builds from its own worktree, so nothing of this tree's changes
+  # reaches it.
+  git worktree add -q --detach ../base-src {base} || { echo "CHECKOUT FAILED base"; exit 1; }
+  cd ../base-src
+  git log --oneline -1; git status --short | head -5
+  base_rlib=$(rlib --target-dir ../src/target-base) && [ -n "$base_rlib" ] || { echo "BUILD FAILED ringline base"; exit 1; }
+  echo "base rlib: $base_rlib"
+  syms "$base_rlib" > /home/anvil/syms-base.txt
   {
     echo "base functions: $(wc -l < /home/anvil/syms-base.txt)  head functions: $(wc -l < /home/anvil/syms-head.txt)"
+    [ -s /home/anvil/syms-head.txt ] || echo "NO SYMBOLS"
     diff /home/anvil/syms-base.txt /home/anvil/syms-head.txt && echo "SIZES IDENTICAL"
   } > /home/anvil/size-diff.txt
   cat /home/anvil/size-diff.txt | head -40
@@ -79,10 +89,12 @@ cd /home/anvil
 
   run_pair() {  # name, server args, client size
     local name=$1 sargs=$2 size=$3
-    ./out/bench-server --runtime ringline --addr 127.0.0.1:7878 --workers 1 $sargs \
+    ./out/bench-server --runtime ringline --addr 127.0.0.1:7878 --workers 1 --echo-mode copy $sargs \
       > smoke-$name-server.log 2>&1 &
     local spid=$!
     for i in $(seq 1 50); do (exec 3<>/dev/tcp/127.0.0.1/7878) 2>/dev/null && break; sleep 0.2; done
+    # An SQPOLL ring runs a kernel thread named iou-sqp-<pid> in the process.
+    echo "SQ threads $name: $(ps -T -p $spid -o comm= | grep -c '^iou-sqp')"
     ./out/bench-client --runtime ringline --addr 127.0.0.1:7878 --clients 4 --threads 1 \
       --msg-size $size --warmup 1 --duration 3 > smoke-$name.json 2> smoke-$name-client.log
     local crc=$?
@@ -94,7 +106,8 @@ cd /home/anvil
   run_pair sqpoll "--sqpoll --sqpoll-idle-ms 10" 256
   grep -q 'sqpoll=true' smoke-sqpoll-server.log && echo "SQPOLL FLAG SEEN" || echo "SQPOLL FLAG MISSING"
   run_pair region "--registered-region --msg-size 16384" 16384
-  run_pair region-base "--registered-region --region-pages base --region-parts 2 --msg-size 16384" 16384
+  run_pair region-base "--registered-region --region-pages base --msg-size 16384" 16384
+  run_pair region-base-2 "--registered-region --region-pages base --region-parts 2 --msg-size 16384" 16384
   tar czf bench-bins.tgz out
   echo ALLDONE
 } 2>&1 | tee /home/anvil/build.log
@@ -106,7 +119,10 @@ type = "shell"
 label = "check build and smoke results"
 command = '''
 grep -q '^ALLDONE' build.log || { echo "build did not finish"; grep -E 'FAILED|MISMATCH' build.log; exit 1; }
+grep -q 'SIZES IDENTICAL' build.log && ! grep -q 'NO SYMBOLS' build.log || { echo "function sizes differ or none read"; exit 1; }
 grep -q 'SQPOLL FLAG SEEN' build.log || { echo "sqpoll flag not reported"; exit 1; }
+grep -q 'SQ threads sqpoll: [1-9]' build.log || { echo "no SQPOLL thread in the sqpoll server"; exit 1; }
+grep -q 'SQ threads region: 0' build.log || { echo "SQPOLL thread without --sqpoll"; exit 1; }
 ! grep -qE 'SMOKE .* client_rc=[1-9]' build.log || { echo "a smoke client failed"; exit 1; }
 echo ok
 '''

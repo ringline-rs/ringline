@@ -1,8 +1,8 @@
 //! UDP echo across two hosts.
 //!
 //! [`run_udp_echo`](super::udp::run_udp_echo) runs server and client in one
-//! process on 127.0.0.1, so the CPU it reports is the client's and loopback
-//! carries the datagrams. Here the server and the client are separate
+//! process on 127.0.0.1, so the CPU it reports is the server's and the
+//! client's together, and loopback carries the datagrams. Here the server and the client are separate
 //! processes, normally on separate hosts:
 //!
 //! - [`serve`] runs the ringline UDP echo server on a given address, with a
@@ -194,7 +194,7 @@ pub struct RemoteUdpResult {
     pub sent: u64,
     /// Requests answered in the window.
     pub received: u64,
-    /// Requests with no reply within the timeout.
+    /// Requests with no reply within the timeout, or none by shutdown.
     pub lost: u64,
     pub loss_fraction: f64,
     pub latency: LatencyStats,
@@ -215,8 +215,8 @@ struct ClientState {
     server: SocketAddr,
     msg_size: usize,
     timeout: Duration,
-    /// Set for the measured window: requests, replies, losses and latency
-    /// samples are counted only while it is set.
+    /// Set for the measured window. A request sent while it is set is
+    /// counted, with its reply (and latency) or its loss.
     measuring: AtomicBool,
     stop: AtomicBool,
     sent: AtomicU64,
@@ -402,6 +402,9 @@ pub fn run_client(
             client_cpu1.saturating_sub(client_cpu0),
         ))
     })();
+    // A request sent near the end of the window resolves, answered or lost,
+    // up to one timeout later.
+    std::thread::sleep(opts.timeout);
     state.stop.store(true, Ordering::Relaxed);
     runtime.shutdown();
     for h in handles {
@@ -413,7 +416,11 @@ pub fn run_client(
     let latency = state.hist.lock().unwrap().finalize();
     let sent = state.sent.load(Ordering::Relaxed);
     let received = state.received.load(Ordering::Relaxed);
-    let lost = state.lost.load(Ordering::Relaxed);
+    // A request still unresolved at shutdown counts as lost.
+    let lost = state
+        .lost
+        .load(Ordering::Relaxed)
+        .max(sent.saturating_sub(received));
     let loss_fraction = if sent == 0 {
         0.0
     } else {

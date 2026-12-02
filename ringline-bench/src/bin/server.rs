@@ -444,7 +444,8 @@ struct Args {
 
     /// (with `--registered-region`) Split each reply into this many guard
     /// parts of equal length (the last takes the remainder). One part is sent
-    /// as `SEND_ZC`, several as `SENDMSG_ZC`.
+    /// as `SEND_ZC`, several as `SENDMSG_ZC`. At most 8, the guard limit of
+    /// one send, and at most `--msg-size`.
     #[arg(long, default_value_t = 1, requires = "registered_region")]
     region_parts: usize,
 
@@ -773,8 +774,9 @@ fn run_ringline(cfg: EchoCfg) {
         if !cfg!(has_io_uring) {
             refuse("needs the io_uring backend");
         }
-        if r.parts == 0 || r.parts > msg_size {
-            refuse("needs --region-parts between 1 and --msg-size");
+        // A send takes at most 8 guards (ringline's `MAX_GUARDS`).
+        if r.parts == 0 || r.parts > 8 || r.parts > msg_size {
+            refuse("needs --region-parts between 1 and 8, and at most --msg-size");
         }
     }
     use ringline::ParseResult;

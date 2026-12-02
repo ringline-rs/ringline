@@ -1,7 +1,8 @@
 //! Disk and NVMe latency and IOPS through ringline's disk I/O.
 //!
 //! One worker runs `--qd` tasks, each with one operation in flight at a time,
-//! for `--warmup` and then `--duration` seconds. Each operation transfers
+//! for `--warmup` and then `--duration` seconds. On mio the worker's disk-I/O
+//! pool gets `--qd` threads, so that all `--qd` operations run at once. Each operation transfers
 //! `--block-size` bytes at an offset chosen uniformly at random among the
 //! block-aligned offsets in `--span` bytes from `--offset`. Operations that
 //! start during the warmup are completed but not counted.
@@ -385,8 +386,11 @@ fn main() {
     };
     if args.op.writes() && !args.allow_write {
         fail(format!(
-            "--op {:?} overwrites {}; pass --allow-write",
-            args.op, args.path
+            "--op {} overwrites {}; pass --allow-write",
+            clap::ValueEnum::to_possible_value(&args.op)
+                .expect("no skipped variants")
+                .get_name(),
+            args.path
         ));
     }
     if args.qd == 0 || args.qd > 256 {
@@ -417,6 +421,9 @@ fn main() {
                 .max_commands_in_flight(qd + 1),
         )
     };
+    // On mio direct I/O runs on the worker's disk-I/O pool, one operation per
+    // thread; on io_uring the value is unused.
+    builder = builder.disk_io_threads(args.qd as usize);
     let config = builder
         // The tasks plus `on_start`'s.
         .standalone_task_capacity((args.qd as u32 + 1).next_power_of_two().max(16))

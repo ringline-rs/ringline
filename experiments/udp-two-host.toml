@@ -130,7 +130,7 @@ cd /home/anvil
 rc=${PIPESTATUS[0]}
 cat udp-results.json; echo
 echo "client_rc=$rc"
-exit 0
+exit $rc
 '''
 
 [[jobs.steps]]
