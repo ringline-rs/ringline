@@ -122,9 +122,10 @@ pub(crate) enum Op<F> {
     Writable { fd: F },
     /// Complete with 0 when the peer has finished or reset its side and no
     /// bytes are waiting. When bytes are waiting, complete with 1 at once, or
-    /// wait for the FIN and complete with 0 or 1. After a 1 the driver arms a
-    /// `Recv`, not another `Hangup`. The driver submits it while no `Recv` is
-    /// in flight, so it sees a peer that leaves while nothing reads.
+    /// wait for the FIN or reset and complete with 0 or 1. After a 1 the
+    /// driver arms a `Recv`, not another `Hangup`. The driver submits it while
+    /// no `Recv` is in flight, so it sees a peer that leaves while nothing
+    /// reads.
     Hangup { fd: F },
     /// Connect a socket registered unconnected. Result: 0 or a negated errno
     /// such as `-ECONNREFUSED`.

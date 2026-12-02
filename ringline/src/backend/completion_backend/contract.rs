@@ -677,9 +677,9 @@ pub(crate) fn completions_may_arrive_in_any_order<H: Harness>(h: &mut H) {
 }
 
 /// `drain` cancels everything and returns 0 outstanding within `PROMPT`,
-/// and no operation writes driver memory
-/// afterwards (contract 8). After `drain` the test only writes from the
-/// peers, which calls no `CompletionBackend` method, and drops the backend.
+/// and no operation writes driver memory afterwards (contract 8). After
+/// `drain` the test only writes from the peers, which calls no
+/// `CompletionBackend` method, and drops the backend.
 pub(crate) fn drain_leaves_nothing_outstanding_or_touched<H: Harness>(h: &mut H) {
     let mut bufs = [[0xAAu8; 16]; 2];
     let mut out = Vec::new();
