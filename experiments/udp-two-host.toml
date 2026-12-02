@@ -129,8 +129,8 @@ cd /home/anvil
   --json udp-results.json 2>&1 | tee udp-client.log
 rc=${PIPESTATUS[0]}
 cat udp-results.json; echo
-echo "client_rc=$rc"
-exit $rc
+echo "client_rc=$rc" | tee -a udp-client.log
+exit 0
 '''
 
 [[jobs.steps]]
@@ -141,3 +141,8 @@ timeout = 3600
 [[jobs.steps]]
 type = "anvil-vm"
 mode = "stop"
+
+[[jobs.steps]]
+type = "shell"
+label = "check client status"
+command = "grep -qx 'client_rc=0' udp-client.log || { grep -E 'INVALID|client_rc' udp-client.log; exit 1; }"

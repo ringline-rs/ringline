@@ -2,8 +2,8 @@
 //!
 //! [`run_udp_echo`](super::udp::run_udp_echo) runs server and client in one
 //! process on 127.0.0.1, so the CPU it reports is the server's and the
-//! client's together, and loopback carries the datagrams. Here the server and the client are separate
-//! processes, normally on separate hosts:
+//! client's together, and loopback carries the datagrams. Here the server and
+//! the client are separate processes, normally on separate hosts:
 //!
 //! - [`serve`] runs the ringline UDP echo server on a given address, with a
 //!   TCP control listener beside it, until `SIGINT` or `SIGTERM`.
@@ -192,7 +192,7 @@ pub struct RemoteUdpResult {
     pub ops_per_sec: f64,
     /// Requests sent in the window.
     pub sent: u64,
-    /// Requests answered in the window.
+    /// Requests sent in the window and answered within the timeout.
     pub received: u64,
     /// Requests with no reply within the timeout, or none by shutdown.
     pub lost: u64,
@@ -416,11 +416,9 @@ pub fn run_client(
     let latency = state.hist.lock().unwrap().finalize();
     let sent = state.sent.load(Ordering::Relaxed);
     let received = state.received.load(Ordering::Relaxed);
-    // A request still unresolved at shutdown counts as lost.
-    let lost = state
-        .lost
-        .load(Ordering::Relaxed)
-        .max(sent.saturating_sub(received));
+    // Every request sent in the window is answered or lost; one still
+    // unresolved at shutdown counts as lost.
+    let lost = sent - received;
     let loss_fraction = if sent == 0 {
         0.0
     } else {

@@ -6,7 +6,8 @@
 #
 # Also compares the size of every non-generic function in ringline's rlib
 # between {base} and the build, as `size-diff.txt`: a change confined to the
-# bench crates leaves them all equal.
+# bench crates leaves them all equal. The check step fails when any size
+# differs or no symbols were read; it runs last, after the smoke checks.
 #
 # patch_b64, when set, is `git diff --binary {base}` of uncommitted work,
 # base64-encoded, applied on a checkout of {branch}.
@@ -73,7 +74,8 @@ cd /home/anvil
   syms "$head_rlib" > /home/anvil/syms-head.txt
   # The base builds from its own worktree, so nothing of this tree's changes
   # reaches it.
-  git worktree add -q --detach ../base-src {base} || { echo "CHECKOUT FAILED base"; exit 1; }
+  rev=$(git rev-parse -q --verify "{base}^{commit}" || git rev-parse -q --verify "origin/{base}^{commit}") \
+    && git worktree add -q --detach ../base-src "$rev" || { echo "CHECKOUT FAILED base"; exit 1; }
   cd ../base-src
   git log --oneline -1; git status --short | head -5
   base_rlib=$(rlib --target-dir ../src/target-base) && [ -n "$base_rlib" ] || { echo "BUILD FAILED ringline base"; exit 1; }
@@ -119,10 +121,10 @@ type = "shell"
 label = "check build and smoke results"
 command = '''
 grep -q '^ALLDONE' build.log || { echo "build did not finish"; grep -E 'FAILED|MISMATCH' build.log; exit 1; }
-grep -q 'SIZES IDENTICAL' build.log && ! grep -q 'NO SYMBOLS' build.log || { echo "function sizes differ or none read"; exit 1; }
 grep -q 'SQPOLL FLAG SEEN' build.log || { echo "sqpoll flag not reported"; exit 1; }
 grep -q 'SQ threads sqpoll: [1-9]' build.log || { echo "no SQPOLL thread in the sqpoll server"; exit 1; }
 grep -q 'SQ threads region: 0' build.log || { echo "SQPOLL thread without --sqpoll"; exit 1; }
 ! grep -qE 'SMOKE .* client_rc=[1-9]' build.log || { echo "a smoke client failed"; exit 1; }
+grep -q 'SIZES IDENTICAL' build.log && ! grep -q 'NO SYMBOLS' build.log || { echo "function sizes differ or none read"; exit 1; }
 echo ok
 '''
