@@ -3721,7 +3721,9 @@ impl SendHalf {
     /// because it would follow the alert. On io_uring `close()` queues the
     /// alert, so every TLS send after `close()` is refused. On mio the alert
     /// is queued once the sends queued before it are written: a TLS send
-    /// made before then is queued ahead of the alert.
+    /// made before then is queued ahead of the alert, and a bounded send
+    /// still waiting for send-pool slots when the alert is queued fails
+    /// with `NotConnected`.
     ///
     /// The connection's task is dropped when the close completes, once the
     /// queued sends have drained (and, on mio, a queued close_notify has
