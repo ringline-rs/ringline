@@ -271,11 +271,11 @@ On a close the application requests (`Connection::close()` or a handler return),
 the runtime queues `close_notify` behind the
 connection's queued sends and closes the socket once they drain. On io_uring,
 a close the runtime makes after a receive error, a reset, a send that could
-not be pushed, or after the peer closed sends no alert, a TLS send after the
-alert is refused, and a fixed 5 s bound applies to the drain only after a fatal
-encrypt error. On mio a TLS close queues the alert as a send behind the queued
-sends, except after a write shutdown, an abort or a failed send, and the close
-waits for it up to 5 s; past that bound the alert is dropped and the socket
+not be pushed, or after the peer closed sends no alert, and a fixed 5 s bound
+applies to the drain only after a fatal encrypt error. On both backends a TLS
+send made after the alert is queued is refused. On mio a TLS close queues the
+alert as a send once the queued sends are written, except after a write
+shutdown, an abort or a failed send, and the close waits for it up to 5 s; past that bound the alert is dropped and the socket
 is closed with a FIN. After an abort, or when the 5 s bound of a close
 before the handshake completed or after an encrypt error passes with sends
 left, the socket is closed with a reset and those sends fail.

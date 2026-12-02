@@ -4715,6 +4715,40 @@ mod tests {
             .expect("the client reads the byte");
     }
 
+    /// A bounded TLS send made after the close_notify is queued is refused
+    /// at once, before it waits for send-pool capacity: with the pool full
+    /// it would otherwise wait at the head of the shared queue only to be
+    /// refused once it won capacity.
+    #[test]
+    fn a_bounded_tls_send_after_the_close_notify_is_refused_before_it_waits() {
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, _client) = attach_conn(&mut el.driver);
+        let _peer = install_handshaked_tls(&mut el, conn_index);
+        let ctx = ConnCtx::new(conn_index, el.driver.connections.generation(conn_index));
+        el.driver.close_connection(conn_index);
+        assert!(el.driver.queue_close_notify(conn_index));
+        let free = el.driver.send_copy_pool.free_count();
+        let held = el
+            .driver
+            .send_copy_pool
+            .reserve_slots(crate::buffer::send_copy::SlotOwner::NONE, free)
+            .expect("the free slots");
+        let polled = in_poll(&mut el, || {
+            let mut send = std::pin::pin!(ctx.send_backpressured(b"after the alert"));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            send.as_mut().poll(&mut cx)
+        });
+        match polled {
+            std::task::Poll::Ready(Err(e)) => {
+                assert_eq!(e.kind(), io::ErrorKind::NotConnected, "{e}");
+            }
+            std::task::Poll::Ready(Ok(_)) => panic!("accepted after the alert"),
+            std::task::Poll::Pending => panic!("waited for capacity"),
+        }
+        el.driver.send_copy_pool.release_reservation(held);
+    }
+
     /// Two gates on one connection: the first registers, the second does,
     /// the first registers again, and the second is dropped. The drop leaves
     /// the first's registration, which is not its own.

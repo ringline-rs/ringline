@@ -635,7 +635,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   of what was queued and closed with a FIN. No alert is sent after
   `shutdown_write`, after `abort`, or after a send failed. A TLS send made
   after the alert is queued returns `NotConnected`, as on io_uring;
-  before, it went out ahead of the alert.
+  before, it went out ahead of the alert. mio queues the alert once the
+  sends queued before it are written, so a send made after `close()`
+  before then is still accepted and goes out ahead of the alert.
 - mio: a connection has one write in progress at a time, of up to 1024
   queued sends; sends queued meanwhile go in the next write, once every
   byte of the current one is in the socket. At worker exit, the queued

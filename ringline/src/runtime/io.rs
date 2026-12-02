@@ -3406,10 +3406,12 @@ impl SendHalf {
     ///
     /// `NotConnected` if this handle is stale (its connection closed and
     /// the slot may hold another). `ConnectionAborted` after
-    /// [`abort`](Self::abort). On io_uring also `NotConnected` once the
-    /// connection's Close has been submitted and, on a TLS connection, once
-    /// its close_notify has been queued; on mio a send made after `close` is
-    /// queued and flushed or discarded with the connection. On io_uring,
+    /// [`abort`](Self::abort). `NotConnected` on a TLS connection once its
+    /// close_notify has been queued: on io_uring `close` queues it, and on
+    /// mio it is queued once the sends queued before `close` are written,
+    /// so a send made between the two is queued ahead of it. On io_uring
+    /// also `NotConnected` once the connection's Close has been submitted.
+    /// On io_uring,
     /// `Other` if the send copy
     /// pool cannot admit the whole buffer (retryable once in-flight sends
     /// complete) and `InvalidInput` if the buffer is wider than the entire
@@ -3709,16 +3711,22 @@ impl SendHalf {
     /// fails with `NotConnected` ("connection is closing"). The drain has no
     /// time bound: a peer that stops reading holds the connection until it reads, resets, or the worker
     /// exits. On io_uring, if a close is already pending, for example after
-    /// a read error, this sends no alert; mio writes the alert at teardown
-    /// regardless. No alert follows a write shutdown
-    /// (`shutdown_write`).
+    /// a read error, this sends no alert; mio queues the alert in that case
+    /// too, unless the connection was aborted or a send failed. No alert
+    /// follows a write shutdown (`shutdown_write`). On mio the close waits
+    /// up to 5 s for the alert to be written; it then drops the alert and
+    /// closes the connection with a FIN.
     ///
-    /// On io_uring a TLS send made after `close()` returns `NotConnected`,
-    /// because it would follow the alert. On mio it is queued and sent ahead of
-    /// the alert, which mio writes once the queue drains.
+    /// A TLS send made after the alert is queued returns `NotConnected`,
+    /// because it would follow the alert. On io_uring `close()` queues the
+    /// alert, so every TLS send after `close()` is refused. On mio the alert
+    /// is queued once the sends queued before it are written: a TLS send
+    /// made before then is queued ahead of the alert.
     ///
     /// The connection's task is dropped when the close completes, once the
-    /// queued sends have drained: on mio in that event-loop iteration, on
+    /// queued sends have drained (and on a mio TLS connection the alert has
+    /// been written or its 5 s bound has passed): on mio in that event-loop
+    /// iteration, on
     /// io_uring when the Close CQE lands, usually the next. Code after
     /// `close()` is guaranteed to run only until
     /// its next `.await`; the task may be dropped there without another poll.
@@ -4772,8 +4780,8 @@ enum AdmissionState {
 /// `InvalidInput` for a message that can never fit the pool, `BrokenPipe`
 /// for a write half that is shut down, `ConnectionAborted` for a connection
 /// that was aborted ([`SendHalf::abort`]) or released while waiting,
-/// `NotConnected` for a send waiting when [`SendHalf::close`] is called and,
-/// on io_uring, for a TLS connection whose close_notify is queued and for any
+/// `NotConnected` for a send waiting when [`SendHalf::close`] is called, for
+/// a TLS connection whose close_notify is queued and, on io_uring, for any
 /// connection whose close was committed before or while it waited, and
 /// anything the submission itself reports. Errors after
 /// submission come from the [`SendCompletion`].
@@ -4890,6 +4898,10 @@ impl Future for Admission<'_> {
                         .as_ref()
                         .is_some_and(|t| t.close_notify_sent(this.conn_index))
                     {
+                        return this.finish(Err(crate::handler::close_notify_sent_error()));
+                    }
+                    #[cfg(not(has_io_uring))]
+                    if driver.backend_conns[this.conn_index as usize].close_notify_queued {
                         return this.finish(Err(crate::handler::close_notify_sent_error()));
                     }
                     let needed = {
@@ -5395,6 +5407,10 @@ impl<'a> Future for BatchAdmission<'a> {
                     {
                         return this.refuse(crate::handler::close_notify_sent_error());
                     }
+                    #[cfg(not(has_io_uring))]
+                    if driver.backend_conns[this.conn_index as usize].close_notify_queued {
+                        return this.refuse(crate::handler::close_notify_sent_error());
+                    }
                     let total = total_part_len(&this.parts);
                     if total == 0 {
                         return this.refuse(io::Error::new(
@@ -5557,9 +5573,10 @@ enum BackpressuredState<'a> {
 /// - [`ConnectionAborted`](io::ErrorKind::ConnectionAborted) — the connection
 ///   was aborted ([`SendHalf::abort`]), or released while waiting or in flight.
 /// - [`NotConnected`](io::ErrorKind::NotConnected) — `close()` was called
-///   while this send waited for capacity. On io_uring also: the
-///   connection is TLS and its close_notify is already queued (`close()`, a
-///   handler return or a fatal encrypt error); or the connection's close was
+///   while this send waited for capacity; or the connection is TLS and its
+///   close_notify is already queued (on io_uring by `close()`, a handler
+///   return or a fatal encrypt error; on mio once the sends queued before
+///   the close are written). On io_uring also: the connection's close was
 ///   committed before or while this send waited for capacity. A waiter in the
 ///   admission FIFO is neither in flight nor in the per-connection send queue,
 ///   so it does not hold off `try_finalize_close`; if the close is finalized
