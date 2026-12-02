@@ -4693,25 +4693,10 @@ impl Future for WritableFuture {
                     this.stop_waiting(driver);
                     return Poll::Ready(Ok(()));
                 }
-                // A backend connection waits with a `Writable`, whose
-                // completion wakes the task. Under mio's poll selector a
-                // stream the driver reads itself has WRITABLE registered only
-                // while a write waits for room (`WRITABLE_ON_DEMAND`):
-                // register it for this wait. The writable event's
-                // `handle_writable` removes it again.
-                if driver.recv_on_backend(this.conn_index) {
-                    driver.writable[ci] = false;
-                    driver.want_writable(this.conn_index);
-                } else if crate::backend::mio::driver::WRITABLE_ON_DEMAND
-                    && let Some(stream) = driver.tcp_streams[ci].as_mut()
-                {
-                    driver.writable[ci] = false;
-                    let _ = driver.backend.registry().reregister(
-                        stream,
-                        mio::Token(ci + 1),
-                        crate::backend::mio::driver::WAITING_INTEREST,
-                    );
-                }
+                // The connection waits with a `Writable`, whose completion
+                // wakes the task.
+                driver.writable[ci] = false;
+                driver.want_writable(this.conn_index);
                 this.register(driver, task, false);
                 pending(cx)
             }

@@ -21,49 +21,24 @@ use crate::runtime::send_completion::SendId;
 
 use mio::Interest;
 
-/// What a connection's stream that the driver reads itself (a TLS or a
-/// connecting one) is registered for. `PRIORITY` reports a TCP urgent mark,
-/// which the event loop handles as a readable event.
+/// What a connecting stream, the only stream the driver registers itself,
+/// is registered for: WRITABLE reports the end of the connect, and READABLE
+/// an error. `PRIORITY` reports a TCP urgent mark on Linux and Android.
+/// Once connected, the stream moves to the backend.
 #[cfg(all(
     any(target_os = "linux", target_os = "android"),
     not(mio_unsupported_force_poll_poll)
 ))]
-pub(crate) const STREAM_INTEREST: mio::Interest = mio::Interest::READABLE
+pub(crate) const CONNECT_INTEREST: mio::Interest = mio::Interest::READABLE
     .add(mio::Interest::WRITABLE)
     .add(mio::Interest::PRIORITY);
-/// What a connection's stream is registered for.
-#[cfg(not(any(
-    target_os = "linux",
-    target_os = "android",
-    target_os = "hermit",
-    mio_unsupported_force_poll_poll
+/// See the Linux definition.
+#[cfg(not(all(
+    any(target_os = "linux", target_os = "android"),
+    not(mio_unsupported_force_poll_poll)
 )))]
-pub(crate) const STREAM_INTEREST: mio::Interest =
+pub(crate) const CONNECT_INTEREST: mio::Interest =
     mio::Interest::READABLE.add(mio::Interest::WRITABLE);
-/// What a connection's stream is registered for. mio's poll selector, which
-/// Hermit uses and `--cfg mio_unsupported_force_poll_poll` selects on other
-/// Unix targets, clears an interest when it fires and restores it after an
-/// operation through mio returns `WouldBlock`; a stream registered WRITABLE
-/// therefore reports writable again after every read that drains the
-/// socket, and the loop never blocks. So a stream starts writable
-/// ([`WRITABLE_ON_DEMAND`]) and has WRITABLE added only while a write waits
-/// for room ([`WAITING_INTEREST`]).
-#[cfg(any(target_os = "hermit", mio_unsupported_force_poll_poll))]
-pub(crate) const STREAM_INTEREST: mio::Interest = mio::Interest::READABLE;
-
-/// What a connecting stream is registered for: WRITABLE reports the end of
-/// the connect.
-pub(crate) const CONNECT_INTEREST: mio::Interest = STREAM_INTEREST.add(mio::Interest::WRITABLE);
-
-/// What a stream is registered for while a write waits for room, where
-/// [`WRITABLE_ON_DEMAND`] holds.
-pub(crate) const WAITING_INTEREST: mio::Interest = STREAM_INTEREST.add(mio::Interest::WRITABLE);
-
-/// Whether a stream is taken as writable from the start and registers
-/// WRITABLE only while a write waits for room (mio's poll selector; see
-/// [`STREAM_INTEREST`]). Elsewhere WRITABLE stays registered and the first
-/// writable event sets `writable`.
-pub(crate) const WRITABLE_ON_DEMAND: bool = MIO_POLL_SELECTOR;
 
 /// Whether mio uses its poll selector: on Hermit, and on a Unix target built
 /// with `--cfg mio_unsupported_force_poll_poll`. That selector clears an
@@ -182,7 +157,7 @@ impl RecvBuf {
 }
 
 /// The raw descriptor of connection `idx`'s stream: the driver's own
-/// stream, or the one registered with the backend.
+/// stream while it connects, or the one registered with the backend.
 pub(crate) fn stream_raw_fd(
     tcp_streams: &[Option<mio::net::TcpStream>],
     backend_conns: &[BackendConn],
@@ -332,8 +307,7 @@ pub(crate) struct Driver {
     /// Per-connection receive arrival log (`recv::arrival`).
     pub(crate) arrival: Vec<crate::recv::arrival::ArrivalLog>,
     /// The current batch, whose time the arrival logs record. A batch begins
-    /// after the backend's wait returns, and in `drain_forward_resumes` when
-    /// it reads a TLS source.
+    /// after the backend's wait returns.
     pub(crate) recv_batch: crate::recv::arrival::BatchClock,
     pub(crate) send_copy_pool: SendCopyPool,
     pub(crate) send_queues: Vec<ConnSendState>,
@@ -358,7 +332,7 @@ pub(crate) struct Driver {
     /// The worker's backend. Its `Poll` also carries the sources the driver
     /// handles itself, registered through `MioBackend::registry` with
     /// tokens below its `managed_tokens`: the wake pipe (`WAKE_TOKEN`),
-    /// connections (`index + 1`) that are connecting or TLS, UDP sockets
+    /// connections (`index + 1`) that are connecting, UDP sockets
     /// (`udp_token_base + i`) and, with the `ringkern` feature on Hermit, the
     /// completion ring. Their events come back from
     /// `MioBackend::take_raw_events`.
@@ -436,9 +410,8 @@ pub(crate) struct Driver {
     /// Reverse index, sink → source, so a sink's teardown can fail the forward
     /// that feeds it instead of leaving its future parked forever.
     pub(crate) forward_feeder: Vec<Option<u32>>,
-    /// Sources held because their sink hit `forward_hold_cap`: a plaintext
-    /// source's `Recv` is not armed (`arm_recv`), and a TLS source stopped
-    /// reading. Nothing reports the sink draining, so the loop keeps the list
+    /// Sources held because their sink hit `forward_hold_cap`: the source's
+    /// `Recv` is not armed (`arm_recv`). Nothing reports the sink draining, so the loop keeps the list
     /// and `drain_forward_resumes` resumes each source once its sink has.
     pub(crate) forward_resume: Vec<u32>,
     /// Membership flag for `forward_resume` (no duplicate entries).
@@ -1230,8 +1203,8 @@ impl Driver {
 
     /// Ask the backend to report when backend connection `conn_index` can
     /// take more bytes, with a `Writable`, unless one is in flight. The
-    /// caller found the socket full. Does nothing for a connection the
-    /// driver reads itself, which waits for its own writable event.
+    /// caller found the socket full. Does nothing for a connection still
+    /// connecting, which has nothing to write.
     pub(crate) fn want_writable(&mut self, conn_index: u32) {
         let idx = conn_index as usize;
         let state = &self.backend_conns[idx];
@@ -1690,17 +1663,7 @@ impl Driver {
                 let err = io::Error::last_os_error();
                 if err.kind() == io::ErrorKind::WouldBlock {
                     self.writable[idx] = false;
-                    if self.recv_on_backend(conn_index) {
-                        self.want_writable(conn_index);
-                    } else if WRITABLE_ON_DEMAND
-                        && let Some(stream) = self.tcp_streams[idx].as_mut()
-                    {
-                        let _ = self.backend.registry().reregister(
-                            stream,
-                            mio::Token(idx + 1),
-                            WAITING_INTEREST,
-                        );
-                    }
+                    self.want_writable(conn_index);
                     // Every awaited send queued now has bytes the full socket
                     // did not take (`SendCompletion::waited_for_room`).
                     for entry in self.pending_sends[idx].iter_mut() {
@@ -1798,14 +1761,6 @@ impl Driver {
             }
         }
 
-        // All sends flushed. Interest is registered once, as
-        // READABLE|WRITABLE, and never modified, except under mio's poll
-        // selector (`WRITABLE_ON_DEMAND`), where `handle_writable` removes WRITABLE
-        // once the queue is written: dropping WRITABLE after each
-        // drain and re-adding it on the next send cost two `epoll_ctl(MOD)`
-        // per operation on an echo workload (#395), and a `reregister` here
-        // re-reported EOF on a half-closed socket and spun the loop at 100%
-        // CPU.
         Ok((true, total_written))
     }
 }
