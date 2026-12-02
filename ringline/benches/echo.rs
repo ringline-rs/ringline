@@ -191,10 +191,9 @@ fn bench_ringline_pipeline_100(c: &mut Criterion) {
         for req in &requests {
             stream.write_all(*req).unwrap();
         }
-        let mut buf = [0u8; 1024];
-        for _ in 0..requests.len() {
-            let _ = stream.read(&mut buf).unwrap();
-        }
+        // The echoes can arrive in any number of segments: read them all.
+        let mut buf = vec![0u8; requests.len() * 4];
+        stream.read_exact(&mut buf).unwrap();
     }
 
     c.bench_function("ringline_pipeline_100", |b| {
@@ -203,10 +202,9 @@ fn bench_ringline_pipeline_100(c: &mut Criterion) {
             for req in &requests {
                 stream.write_all(*req).unwrap();
             }
-            let mut buf = [0u8; 1024];
-            for _ in 0..requests.len() {
-                let _ = stream.read(&mut buf).unwrap();
-            }
+            // The echoes can arrive in any number of segments: read them all.
+            let mut buf = vec![0u8; requests.len() * 4];
+            stream.read_exact(&mut buf).unwrap();
         });
     });
 }
@@ -223,10 +221,9 @@ fn bench_tokio_pipeline_100(c: &mut Criterion) {
         for req in &requests {
             stream.write_all(*req).unwrap();
         }
-        let mut buf = [0u8; 1024];
-        for _ in 0..requests.len() {
-            let _ = stream.read(&mut buf).unwrap();
-        }
+        // The echoes can arrive in any number of segments: read them all.
+        let mut buf = vec![0u8; requests.len() * 4];
+        stream.read_exact(&mut buf).unwrap();
     }
 
     c.bench_function("tokio_pipeline_100", |b| {
@@ -235,10 +232,9 @@ fn bench_tokio_pipeline_100(c: &mut Criterion) {
             for req in &requests {
                 stream.write_all(*req).unwrap();
             }
-            let mut buf = [0u8; 1024];
-            for _ in 0..requests.len() {
-                let _ = stream.read(&mut buf).unwrap();
-            }
+            // The echoes can arrive in any number of segments: read them all.
+            let mut buf = vec![0u8; requests.len() * 4];
+            stream.read_exact(&mut buf).unwrap();
         });
     });
 }
