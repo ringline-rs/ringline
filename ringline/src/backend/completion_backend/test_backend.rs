@@ -8,8 +8,8 @@
 //! completions, hold `Close` completions back for some polls, set the
 //! receive hints, and split sends into chunks internally.
 //!
-//! It also checks the caller: `wait` or `poll` after `drain`, and a drop
-//! with operations in flight and no `drain`, panic.
+//! It also checks the caller: `register`, `submit`, `wait` or `poll` after
+//! `drain`, and a drop with operations in flight and no `drain`, panic.
 
 use std::collections::VecDeque;
 use std::io;
@@ -491,6 +491,7 @@ impl CompletionBackend for TestBackend {
     }
 
     fn register(&mut self, fd: OwnedFd, kind: FdKind) -> io::Result<TestFd> {
+        assert!(!self.drained, "register after drain (contract 8)");
         let open = self.fds.iter().filter(|s| s.is_some()).count();
         if open >= self.limits.max_fds {
             return Err(io::Error::from_raw_os_error(libc::EMFILE));
@@ -525,6 +526,7 @@ impl CompletionBackend for TestBackend {
     }
 
     unsafe fn submit(&mut self, op: Op<TestFd>, user_data: u64) -> io::Result<()> {
+        assert!(!self.drained, "submit after drain (contract 8)");
         // `ready` is emptied in the same call that fills it, so `pending`
         // holds every operation whose completion has not been returned.
         if self.pending.len() >= self.limits.max_in_flight {
@@ -679,6 +681,17 @@ mod tests {
         assert_eq!(results, [(1, 10), (2, 0), (3, 4)]);
         assert_eq!(&back, b"2345");
         assert_eq!(b.last_region(fd), Some(RegionId::UNREGISTERED));
+    }
+
+    #[test]
+    #[should_panic(expected = "submit after drain")]
+    fn submit_after_drain_panics() {
+        let mut b = TestBackend::setup(&limits()).unwrap();
+        let fd = b.register(any_fd(), FdKind::Stream).unwrap();
+        let mut out = Vec::new();
+        b.drain(&mut out, Instant::now()).unwrap();
+        // SAFETY: the operation names no memory.
+        let _ = unsafe { b.submit(Op::Writable { fd }, 1) };
     }
 
     #[test]

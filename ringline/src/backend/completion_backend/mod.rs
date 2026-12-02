@@ -14,16 +14,17 @@
 //!
 //! Every backend meets these, and a driver built on the trait relies on
 //! them. The first two keep the driver free of submission-queue retries and
-//! `IOSQE_IO_LINK` chains.
+//! of io_uring's `IOSQE_IO_LINK` chains.
 //!
 //! 1. [`CompletionBackend::submit`] never asks the caller to retry. There is no
 //!    `EBUSY` or `EAGAIN` backpressure on submission while the driver stays
 //!    within the [`Limits`] it passed to [`CompletionBackend::setup`].
 //! 2. [`Op::Close`] completes after every other operation on its descriptor
 //!    has completed, those still pending with `-ECANCELED`. The driver needs
-//!    no `IOSQE_IO_LINK` chain to order them. A driver submits a graceful (non-reset) `Close` only
-//!    after the descriptor's sends have completed or its close deadline has
-//!    passed, so a graceful close cancels nothing the driver still wants.
+//!    no link chain to order them. A driver submits a graceful (non-reset)
+//!    `Close` only after the descriptor's sends have completed or its close
+//!    deadline has passed, so a graceful close cancels nothing the driver
+//!    still wants.
 //! 3. A stream socket has at most one receive-side operation ([`Op::Recv`],
 //!    [`Op::Hangup`]) and one send-side operation ([`Op::Send`],
 //!    [`Op::SendV`], [`Op::Writable`], [`Op::ShutdownWrite`],
@@ -42,12 +43,13 @@
 //!    them. A `Recv` that returns 0 is the authoritative end of stream, and
 //!    the driver is correct without the hints.
 //! 8. After [`CompletionBackend::drain`] returns, no operation reads or
-//!    writes driver memory except the buffers of the operations it reports
-//!    as outstanding. A backend whose kernel can still touch a buffer after
-//!    teardown counts its operation as outstanding, and the driver leaks
-//!    those buffers. After `drain` the driver calls no method on the
-//!    backend and may only drop it. Dropping a backend with operations in
-//!    flight is allowed only after `drain`.
+//!    writes driver memory except the buffers of operations whose completion
+//!    it has not returned; `drain` returns how many there are. A backend
+//!    whose kernel can still touch a buffer after teardown counts its
+//!    operation as outstanding, and the driver leaks those buffers. After
+//!    `drain` the driver calls no method on the backend and may only drop
+//!    it. Dropping a backend with operations in flight is allowed only after
+//!    `drain`.
 //!
 //! # Reserved for later extensions
 //!
@@ -118,12 +120,11 @@ pub(crate) enum Op<F> {
     },
     /// Complete with 0 when the socket can take more bytes.
     Writable { fd: F },
-    /// Complete with 0 when the peer has finished or reset its side, or with
-    /// 1 when bytes are waiting. A backend may report bytes or wait for the
-    /// FIN; one that cannot see a FIN without reading reports bytes. After a
-    /// 1 the driver arms a `Recv`, not another `Hangup`. The driver submits
-    /// it while no `Recv` is in flight, so it sees a peer that leaves while
-    /// nothing reads.
+    /// Complete with 0 when the peer has finished or reset its side and no
+    /// bytes are waiting. When bytes are waiting, complete with 1 at once, or
+    /// wait for the FIN and complete with 0 or 1. After a 1 the driver arms a
+    /// `Recv`, not another `Hangup`. The driver submits it while no `Recv` is
+    /// in flight, so it sees a peer that leaves while nothing reads.
     Hangup { fd: F },
     /// Connect a socket registered unconnected. Result: 0 or a negated errno
     /// such as `-ECONNREFUSED`.

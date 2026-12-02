@@ -676,8 +676,8 @@ pub(crate) fn completions_may_arrive_in_any_order<H: Harness>(h: &mut H) {
     finish(b, &mut out);
 }
 
-/// `drain` cancels everything and returns 0 outstanding for a backend that
-/// can cancel synchronously, and no operation writes driver memory
+/// `drain` cancels everything and returns 0 outstanding within `PROMPT`,
+/// and no operation writes driver memory
 /// afterwards (contract 8). After `drain` the test only writes from the
 /// peers, which calls no `CompletionBackend` method, and drops the backend.
 pub(crate) fn drain_leaves_nothing_outstanding_or_touched<H: Harness>(h: &mut H) {
