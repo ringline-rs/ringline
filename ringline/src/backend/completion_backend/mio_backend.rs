@@ -27,7 +27,9 @@
 //! - A socket error that a `Hangup` peek or a `Writable` probe reads may
 //!   have been cleared by that read (`SO_ERROR` always, a peek on Linux),
 //!   so the backend keeps it, and a following `Recv` reports it after any
-//!   bytes received before the error.
+//!   bytes received before the error. A `Recv` or `Hangup` on a descriptor
+//!   with a stored error makes its call even when the readable flag is
+//!   clear.
 //! - `Connect` calls `connect(2)` and, when it is in progress, reads
 //!   `SO_ERROR` once the socket is writable. There is no connect timeout;
 //!   a caller that wants a timeout submits `Close`.
@@ -457,9 +459,10 @@ impl MioBackend {
         let mut done = Vec::new();
         while let Some(p) = s.recv.front() {
             let (ud, op) = (p.user_data, p.op);
-            // With an error stored, the call runs even without the flag: it
-            // returns bytes received before the error, or finds none and
-            // the stored error is reported instead.
+            // With an error stored, the call runs even without the flag:
+            // bytes received before the error complete the operation as
+            // usual; when there are none, a `Recv` reports the stored error
+            // and a `Hangup` completes with 0.
             if !s.readable && s.pending_error.is_none() {
                 break;
             }
@@ -1822,6 +1825,26 @@ mod tests {
         submit_recv(&mut b, fd, &mut buf, 3);
         wait_until(&mut b, &mut out, || {}, |o| has(o, 3));
         assert_eq!(result(&out, 3), -libc::ECONNRESET);
+        finish(b, &mut out);
+        drop(watch);
+    }
+
+    /// A reset reported through a `Hangup` reaches the next `Recv` once:
+    /// the `Recv` after it completes with 0.
+    #[test]
+    fn a_stored_reset_error_is_reported_once() {
+        let mut buf = [0u8; 16];
+        let mut out = Vec::new();
+        let mut h = MioHarness::new();
+        let mut b = h.setup();
+        let (fd, watch) = reset_stream(&mut h, &mut b, b"");
+        assert_eq!(run_op(&mut b, &mut out, Op::Hangup { fd }, 1), 0);
+        submit_recv(&mut b, fd, &mut buf, 2);
+        wait_until(&mut b, &mut out, || {}, |o| has(o, 2));
+        assert_eq!(result(&out, 2), -libc::ECONNRESET);
+        submit_recv(&mut b, fd, &mut buf, 3);
+        wait_until(&mut b, &mut out, || {}, |o| has(o, 3));
+        assert_eq!(result(&out, 3), 0);
         finish(b, &mut out);
         drop(watch);
     }

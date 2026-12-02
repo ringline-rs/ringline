@@ -129,8 +129,9 @@ pub(crate) enum Op<F> {
         iovcnt: u32,
     },
     /// Complete with 0 when the socket can take more bytes, or with a
-    /// negated errno when it has an error or can send no more (`-EPIPE`
-    /// when no error is recorded).
+    /// negated errno when it has an error or is shut down in both
+    /// directions (`-EPIPE` when no error is recorded). After only a local
+    /// `ShutdownWrite`, Linux completes it with 0 and macOS with `-EPIPE`.
     Writable { fd: F },
     /// Complete with 0 when the peer has finished or reset its side and no
     /// bytes are waiting. When bytes are waiting, complete with 1 at once, or
