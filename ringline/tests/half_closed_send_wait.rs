@@ -10,15 +10,20 @@
 //! thread.
 //!
 //! The tests share counters, so they take a lock.
+//!
+//! On mio, which has no io-wq, the tests that stall a send check that every
+//! byte arrives once the peer reads. Tests of io_uring mechanisms (the
+//! zero-copy send, the multishot poll, the `MSG_WAITALL` control) run on
+//! io_uring only, and so do the Unix `SHUT_RD` tests: mio's backend retries
+//! a waiting send only on a writable event, which a peer's `SHUT_RD` does
+//! not produce, and it has no send backstop.
 
-#![cfg(has_io_uring)]
 #![allow(clippy::manual_async_fn)]
 
 use std::future::Future;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::os::fd::AsRawFd;
-use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -59,7 +64,15 @@ fn payload(start: usize, len: usize) -> Vec<u8> {
     (start..start + len).map(pattern).collect()
 }
 
+/// The `iou-wrk` threads of this process. The mio backend has no io-wq, so
+/// none.
+#[cfg(not(has_io_uring))]
+fn iou_threads() -> usize {
+    0
+}
+
 /// The `iou-wrk` threads of this process.
+#[cfg(has_io_uring)]
 fn iou_threads() -> usize {
     std::fs::read_dir("/proc/self/task")
         .unwrap()
@@ -382,6 +395,7 @@ fn tls_sends_to_half_closed_peers_hold_no_thread() {
 /// least 64 MiB, which CI's unlimited limit meets, it also checks that the send
 /// stayed zero-copy.
 #[test]
+#[cfg(has_io_uring)]
 fn a_zero_copy_send_to_a_half_closed_peer_holds_no_thread() {
     use ringline::metrics::{POOL, pool};
     let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -476,6 +490,7 @@ fn a_paced_send_arrives_intact_without_a_fin() {
 /// The socket closes once the send that waited on a multishot poll finishes:
 /// the poll does not hold it open.
 #[test]
+#[cfg(has_io_uring)]
 fn a_connection_with_a_multishot_poll_closes() {
     let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let len = 8 << 20;
@@ -523,6 +538,7 @@ fn a_connection_with_a_multishot_poll_closes() {
 /// A poll does not report a Unix peer's `SHUT_RD`, where a send fails `EPIPE`.
 /// The backstop finds it.
 #[test]
+#[cfg(has_io_uring)]
 fn a_unix_peers_shut_rd_fails_the_send() {
     unix_peers_shut_rd_fails_the_send(1000);
 }
@@ -530,11 +546,15 @@ fn a_unix_peers_shut_rd_fails_the_send() {
 /// The same with no tick: nothing but the backstop's own deadline ends the
 /// worker's wait, so the send fails only if that deadline bounds it.
 #[test]
+#[cfg(has_io_uring)]
 fn a_unix_peers_shut_rd_fails_the_send_without_a_tick() {
     unix_peers_shut_rd_fails_the_send(0);
 }
 
+#[cfg(has_io_uring)]
 fn unix_peers_shut_rd_fails_the_send(tick_us: u64) {
+    use std::os::unix::net::UnixStream;
+
     let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     reset(8 << 20);
     let dir = std::env::temp_dir().join(format!("ringline-605-{}-{tick_us}", std::process::id()));
@@ -565,6 +585,7 @@ fn unix_peers_shut_rd_fails_the_send(tick_us: u64) {
 /// with no runtime, on a full socket whose peer has half-closed holds an
 /// `iou-wrk` thread. It shows `iou_threads` counts them.
 #[test]
+#[cfg(has_io_uring)]
 fn a_waitall_send_on_a_half_closed_peer_holds_a_thread() {
     use io_uring::{IoUring, opcode, types};
     let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
