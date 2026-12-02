@@ -4000,6 +4000,54 @@ mod tests {
         assert_eq!(reader.join().expect("reader"), len);
     }
 
+    /// After the peer's FIN no receive is armed, so when the peer then resets
+    /// while a reply waits for room, the `Writable`'s error completion is what
+    /// reports it: the flush it triggers fails and closes the connection.
+    #[test]
+    fn a_reset_after_a_fin_while_a_writable_waits_closes_the_connection() {
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, client) = attach_backend_conn(&mut el.driver);
+        let idx = conn_index as usize;
+        client
+            .shutdown(std::net::Shutdown::Write)
+            .expect("peer half-close");
+        pump_until(&mut el, |el| {
+            el.driver
+                .connections
+                .get(conn_index)
+                .is_some_and(|c| c.recv_finished())
+        });
+        el.driver.pending_sends[idx].push_back(crate::backend::mio::driver::PendingSend::plain(
+            vec![7u8; 16 << 20],
+        ));
+        el.driver.mark_send_dirty(idx);
+        let (flushed, _) = el.driver.flush_sends(conn_index).expect("flush");
+        assert!(!flushed, "the reply fills the socket");
+        assert!(el.driver.backend_conns[idx].writable_armed);
+        let linger = libc::linger {
+            l_onoff: 1,
+            l_linger: 0,
+        };
+        let rc = unsafe {
+            libc::setsockopt(
+                std::os::fd::AsRawFd::as_raw_fd(&client),
+                libc::SOL_SOCKET,
+                libc::SO_LINGER,
+                (&raw const linger).cast(),
+                std::mem::size_of::<libc::linger>() as libc::socklen_t,
+            )
+        };
+        assert_eq!(rc, 0);
+        drop(client);
+        pump_until(&mut el, |el| {
+            el.driver
+                .connections
+                .get(conn_index)
+                .is_none_or(|c| c.close_requested())
+        });
+    }
+
     /// A connection closed with a `Recv` in flight releases its slot at
     /// once; the buffer stays in `recv_slots` until the cancelled `Recv`
     /// completes, and that completion leaves the slot's next connection

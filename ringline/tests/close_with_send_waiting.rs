@@ -12,12 +12,18 @@ use std::future::Future;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::os::fd::AsRawFd;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use ringline::{AsyncEventHandler, ConfigBuilder, Connection, ParseResult, RinglineBuilder};
 
 /// Larger than a loopback connection's send and receive buffers together.
 const REPLY: usize = 8 << 20;
+
+/// A reply's send waited for room in the socket
+/// (`SendCompletion::waited_for_room`). Each test runs in a process of its
+/// own (nextest), so the flag is the test's.
+static WAITED: AtomicBool = AtomicBool::new(false);
 
 /// Reads one `\n`-terminated request, queues the reply, and then reads
 /// again: the read ends with the peer's FIN or an error.
@@ -35,8 +41,11 @@ impl AsyncEventHandler for BigReply {
             if n == 0 {
                 return;
             }
-            let _ = conn.send(&vec![7u8; REPLY]);
+            let sent = conn.send(&vec![7u8; REPLY]);
             let _ = conn.with_data(|d| ParseResult::Consumed(d.len())).await;
+            if sent.is_ok_and(|s| s.waited_for_room()) {
+                WAITED.store(true, Ordering::SeqCst);
+            }
         }
     }
 
@@ -61,8 +70,11 @@ impl AsyncEventHandler for AwaitedReply {
             if n == 0 {
                 return;
             }
-            if let Ok(sent) = conn.send(&vec![7u8; REPLY]) {
-                let _ = sent.await;
+            if let Ok(mut sent) = conn.send(&vec![7u8; REPLY]) {
+                let _ = (&mut sent).await;
+                if sent.waited_for_room() {
+                    WAITED.store(true, Ordering::SeqCst);
+                }
             }
             let _ = conn.with_data(|d| ParseResult::Consumed(d.len())).await;
         }
@@ -118,8 +130,9 @@ fn launch<H: AsyncEventHandler>() -> (
     (runtime, handles, addr)
 }
 
-/// Connect, ask for the reply, and wait until the server's send is
-/// waiting: the reply does not fit in the socket buffers.
+/// Connect, ask for the reply, and give the server time to fill the socket:
+/// the reply does not fit in the socket buffers, and the tests that read it
+/// to its end check that its send waited for room.
 fn ask(addr: SocketAddr) -> TcpStream {
     let mut client = TcpStream::connect(addr).expect("connect");
     client
@@ -182,6 +195,10 @@ fn after_a_reply_read_to_its_end() {
     second_client_is_served(addr);
     runtime.shutdown();
     common::join_workers(&runtime, handles);
+    assert!(
+        WAITED.load(Ordering::SeqCst),
+        "the reply never waited for room"
+    );
 }
 
 /// The client resets the connection while the reply waits for room.
@@ -232,6 +249,10 @@ fn after_an_awaited_reply_read_to_its_end() {
     second_client_is_served(addr);
     runtime.shutdown();
     common::join_workers(&runtime, handles);
+    assert!(
+        WAITED.load(Ordering::SeqCst),
+        "the reply never waited for room"
+    );
 }
 
 /// As above, and the client resets the connection while the reply waits.
