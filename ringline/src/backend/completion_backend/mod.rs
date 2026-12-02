@@ -39,11 +39,11 @@
 //! 5. Completions of different operations arrive in any order.
 //! 6. Nothing outside the backend makes a system call on a registered
 //!    descriptor: no `read`, `write`, `poll`, `getsockopt` or `close`.
-//!    Exception: the mio driver writes, shuts down, sets `SO_LINGER`, polls
-//!    and reads `SO_SNDBUF` on its streams' descriptors, plaintext and TLS,
-//!    through `BackendConn::fd`. This is safe only for `MioBackend`, whose
-//!    descriptors stay open until it runs their `Close`; the driver drops its
-//!    copy of the descriptor when it submits the `Close`.
+//!    Exception: the mio driver reads `SO_SNDBUF` on a stream's descriptor
+//!    through `BackendConn::fd`, for `SendHalf::send_buffer_size`. This is
+//!    safe only for `MioBackend`, whose descriptors stay open until it runs
+//!    their `Close`; the driver drops its copy of the descriptor when it
+//!    submits the `Close`.
 //! 7. [`F_MORE`] and [`F_EOF`] are hints. A backend is free never to set
 //!    them. A `Recv` that returns 0 is the authoritative end of stream, and
 //!    the driver is correct without the hints.
@@ -85,11 +85,12 @@
 //!
 //! `mio_backend::MioBackend` implements the trait over mio's readiness
 //! events, in builds without io_uring, and runs the suite on loopback
-//! sockets. The mio driver receives on its connected streams, plaintext and
-//! TLS, through it.
+//! sockets. The mio driver receives and sends on its connected streams,
+//! plaintext and TLS, through it.
 
-// The mio driver uses part of the trait (`Recv`, `Hangup`, `Writable`,
-// `Close`); the io_uring build uses none of it. Tests use the rest.
+// The mio driver uses part of the trait (`Recv`, `Hangup`, `Send`, `SendV`,
+// `Writable`, `ShutdownWrite`, `Close`); the io_uring build uses none of it.
+// Tests use the rest.
 #![cfg_attr(not(test), allow(dead_code))]
 
 use std::io;
@@ -104,8 +105,8 @@ use crate::RegionId;
 pub(crate) mod contract;
 #[cfg(test)]
 pub(crate) mod test_backend;
-// Uses the mio driver's send helper and selector cfg, so it is compiled
-// where the mio driver is.
+// Uses the mio driver's selector cfg, so it is compiled where the mio driver
+// is.
 #[cfg(not(has_io_uring))]
 pub(crate) mod mio_backend;
 

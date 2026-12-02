@@ -112,7 +112,7 @@ loop can apply:
 | Receive on a plaintext connection | 1 per parked read that finds bytes; 2 when it is armed before they arrive; 0 on Hermit when a `Hangup` has already staged them | A read that parks arms a `Recv` into the accumulator's free space (`Driver::arm_recv`). The backend makes the `recv()` in its next wait, before it blocks; on an empty socket it returns `EAGAIN`, and the backend makes it again when the socket reports readable. Pipelined requests arriving together share one `recv()`. |
 | Watch an idle connection | 1 per arm, 1 per readiness; a reader that parks while it is in flight adds 1 `recv()` and 1 wait | A connection with no read parked at the end of an iteration gets a `Hangup`: a one-byte `MSG_PEEK` `recv()` when it is armed and again when the socket reports readable, so that a peer FIN or reset is seen while nothing reads (on Hermit, a plain `recv()` into a staging buffer). A read that parks while the `Hangup` is in flight gets its `Recv` when the `Hangup` completes: a `recv()` more, in a wait that does not block. |
 | Receive on a TLS connection | 1 per `Recv` that finds bytes; 2 when it is armed before they arrive | A `Recv` of up to `recv_direct_region` bytes of ciphertext into the TLS engine's buffer (`crate::tls::tls_recv_arm`): armed again after each completion during the handshake, then by a read that parks or by a `Hangup` that reports bytes, so a TLS connection reads what arrives whether or not a task reads it. An idle TLS connection is watched with a `Hangup` (the row above). |
-| Flush sends | ≥1 per dirty connection per pass | `Driver::flush_sends` gathers the connection's whole pending queue into one `sendmsg()` on Linux and Android or `writev()` elsewhere (up to 1024 iovecs), looping only if the queue didn't fit or until `WouldBlock`. |
+| Send | 1 per `Send` or `SendV`, plus 1 each time the socket reports writable while one waits for room | A connection has at most one send operation in flight (`Driver::submit_sends`): a `Send` of the one queued entry, or a `SendV` of up to 1024 queued entries, submitted before the next wait. The backend makes the `sendmsg()` (`writev()` off Linux and Android) in that wait, before it blocks; when the socket takes only part, it writes the rest when the socket reports writable. Sends queued while one is in flight go in the next operation, after its completion. |
 | Accept | 1 per connection on Linux (`accept4()`), 5 on macOS (`accept()` and four `fcntl()`), plus a failing accept and a `poll` each time the backlog empties | Same acceptor thread, which accepts until `EAGAIN`, then one `poll`; the wake pipe's read end is registered in the poll, so the worker pays a `read()` to drain it per wake (coalescing any number of pending accepts). |
 
 A request-response exchange on an otherwise idle plaintext connection therefore
@@ -124,7 +124,7 @@ new connection per 13-byte request, `force-mio`, epoll, Linux 6.12, one strace
 run per build), the workers made 2.64 `recvfrom` calls per connection, counting
 the read that returns 0 at the FIN; reading on readiness made 2.00. Batching helps here too (one read
 can carry many pipelined requests, one write many responses), but the floor is
-different: every wake is a read and every flush is at least one syscall, whereas
+different: every wake is a read and every send operation is at least one syscall, whereas
 the io_uring loop's floor is the one blocking enter per iteration.
 
 ## Measured: pipeline sweep, June 2026

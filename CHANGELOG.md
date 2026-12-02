@@ -623,6 +623,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   host. Threads and processes started from a closure inherit `SCHED_BATCH`
   where they inherited `SCHED_IDLE`.
 
+- mio: a TLS connection's close waits for its close_notify alert. The alert
+  is queued behind the connection's sends, and the close finishes once it
+  is written, for at most 5 s. Before, the worker wrote the alert once,
+  without waiting, after the queued sends drained, and a socket without
+  room dropped it. A close whose 5 s bound passes, which includes a close
+  of a connection whose handshake or connect had not completed, now resets
+  the connection and fails the sends still queued with
+  `ConnectionAborted`; before, the worker made one more non-blocking write
+  of what was queued and closed with a FIN. No alert is sent after
+  `shutdown_write`, after `abort`, or after a send failed.
+- mio: a connection has one write in progress at a time, of up to 1024
+  queued sends; sends queued meanwhile go in the next write, once every
+  byte of the current one is in the socket. At worker exit, the queued
+  sends the sockets have room for are written before the connections
+  close.
+
 - **Breaking:** mio: a plaintext TCP or Unix connection reads only while a
   read is parked (`with_data`, `with_bytes`, `recv_ready`, a `ConnStream`
   read) or a `forward_to_conn` from it runs, as on io_uring.

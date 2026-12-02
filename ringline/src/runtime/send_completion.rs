@@ -86,7 +86,8 @@
 //! driver's result: a message that was fully delivered must never be
 //! reported to its caller as aborted. In the current run loops no driver
 //! result reaches `complete` after the release: mio finalizes a close only
-//! once `pending_sends` is empty, io_uring commits the Close only once the
+//! once no send is queued or in flight, or once its close deadline passes,
+//! when `finish_close` fails what is left first, io_uring commits the Close only once the
 //! queue is empty and nothing is in flight, and a CQE that outlives the slot
 //! goes to `forget`. The rule has no effect today and stays so that
 //! `remove_connection` is correct from any call site. An `Aborted` that

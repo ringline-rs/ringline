@@ -67,6 +67,12 @@
 //! arms exactly the directions that pending operations wait for, with
 //! `reregister`, or with `register` again after a drop.
 //!
+//! `wait` starts the submitted operations first. When some complete at
+//! once (a send to a socket with room), it returns them without polling
+//! for events, unless the previous `wait` returned that way too, so a
+//! worker that submits a send on every pass does not add an
+//! `epoll_wait(0)` to each and still polls on every other pass.
+//!
 //! A caller can keep its own sources on the same `Poll` through
 //! [`MioBackend::registry`], with tokens outside
 //! [`MioBackend::managed_tokens`]. Their events are kept for

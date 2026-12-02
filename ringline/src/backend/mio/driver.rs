@@ -2281,8 +2281,8 @@ pub(crate) mod tests {
     //!
     //! There is no mio event-loop test harness: these build a real `Driver`
     //! around a real loopback socket pair and drive its methods directly
-    //! (`make_ctx()` for the `DriverCtx` entry points, `flush_sends` for the
-    //! write side). The three helpers below are the shared scaffolding —
+    //! (`make_ctx()` for the `DriverCtx` entry points, `pump_sends` for the
+    //! send operations). The three helpers below are the shared scaffolding —
     //! `test_config` / `test_driver` / `attach_conn` — and are meant to be
     //! reused by every test added here. `attach_conn` and `token` are
     //! `pub(crate)` as well: the bounded-send tests that also need an
@@ -3635,7 +3635,7 @@ pub(crate) mod tests {
     /// The connect-time slot-reuse clear (`start_connect`) disposes of
     /// whatever the previous occupant left queued: permit back, id failed.
     ///
-    /// One of four permit-disposal sites; a bare `pending_sends[idx].clear()`
+    /// One of the permit-disposal sites; a bare `queued_sends[idx].clear()`
     /// here strands the id and trips `SlotReservation`'s drop assert.
     #[test]
     fn connect_time_slot_reuse_fails_a_stale_bounded_send() {
