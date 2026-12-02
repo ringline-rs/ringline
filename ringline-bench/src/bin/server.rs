@@ -192,6 +192,17 @@ enum EchoMode {
     BytesAdmittedTimeout,
 }
 
+/// What the server answers each request with.
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum Protocol {
+    /// Send the received bytes back (`--echo-mode` picks the ringline loop).
+    Echo,
+    /// Read-heavy cache: each `--msg-size` bytes received is one GET, answered
+    /// with a `--msg-size`-byte value from a pre-populated Segcache
+    /// (`ringline_bench::servers::segcache`).
+    Segcache,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 enum Runtime {
     Ringline,
@@ -383,6 +394,30 @@ struct Args {
     /// Pass `--workers N` to match the number of physical cores in the list.
     #[arg(long)]
     cpu_list: Option<String>,
+
+    /// What the server answers each request with. `segcache` runs on
+    /// `--runtime ringline` (which then ignores `--echo-mode`) and
+    /// `--runtime tokio` (either scheduler; `--tokio-echo` is ignored).
+    #[arg(long, value_enum, default_value_t = Protocol::Echo)]
+    protocol: Protocol,
+
+    /// (segcache) Number of keys pre-populated in the cache. Each request
+    /// reads one, chosen per connection by an LCG over all of them.
+    #[arg(long, default_value_t = 16384)]
+    cache_keys: u64,
+
+    /// (segcache, ringline) Value size in bytes at or above which each value
+    /// is sent from segment memory under a send guard, one send per request.
+    /// Smaller values are copied, up to one send-pool slot of them per send.
+    /// The default keeps every size up to 8 KiB on the copy path.
+    #[arg(long, default_value_t = 16384)]
+    zc_threshold: usize,
+}
+
+/// The ringline send-pool slot size for a plaintext server: `msg_size` rounded
+/// up to a power of two, at least 4 KiB.
+fn plaintext_send_slot(msg_size: usize) -> usize {
+    msg_size.next_power_of_two().max(4096)
 }
 
 /// Parse a cpu-list spec (`0-7,16-23` / `12,13,14,15`) into logical CPU ids.
@@ -496,6 +531,23 @@ fn main() {
         runtime_name, workers, args.addr,
     );
 
+    let segcache = args.protocol == Protocol::Segcache;
+    if segcache {
+        if runtime == Runtime::TokioUring || args.proxy_backend.is_some() || args.tls {
+            eprintln!(
+                "bench-server: --protocol segcache runs on --runtime ringline or tokio, \
+                 without --proxy-backend or --tls"
+            );
+            std::process::exit(2);
+        }
+        ringline_bench::servers::segcache::install(
+            args.cache_keys,
+            args.msg_size,
+            args.zc_threshold,
+            plaintext_send_slot(args.msg_size),
+        );
+    }
+
     match runtime {
         Runtime::Ringline if args.proxy_backend.is_some() => run_ringline_proxy(ProxyCfg {
             addr: args.addr,
@@ -507,6 +559,17 @@ fn main() {
             prefault_buffers: args.prefault_buffers,
             api: args.proxy_api,
             metrics_out: args.metrics_out.clone(),
+        }),
+        Runtime::Ringline if segcache => run_ringline_segcache(SegcacheCfg {
+            addr: args.addr,
+            workers,
+            msg_size: args.msg_size,
+            metrics_out: args.metrics_out.clone(),
+            conn_chunk_size: args.conn_chunk_size,
+            pin_to_core,
+            prefault_buffers: args.prefault_buffers,
+            defer_recv_arm: args.defer_recv_arm,
+            tick_timeout_us: args.tick_timeout_us,
         }),
         Runtime::Ringline => run_ringline(EchoCfg {
             addr: args.addr,
@@ -547,6 +610,7 @@ fn main() {
                     TokioEcho::Splice => tokio_arms::TokioEcho::Splice,
                 },
                 pin_to_core,
+                segcache,
             )
         }
         Runtime::TokioUring => run_tokio_uring(args.addr, workers, args.msg_size, pin_to_core),
@@ -650,6 +714,48 @@ fn run_ringline_proxy(cfg: ProxyCfg) {
     );
     shutdown.wait_on_signal();
     dump_runtime_metrics(metrics_out.as_deref());
+    for h in handles {
+        h.join().ok();
+    }
+}
+
+/// What the segcache arm takes from the command line.
+struct SegcacheCfg {
+    addr: SocketAddr,
+    workers: usize,
+    msg_size: usize,
+    metrics_out: Option<std::path::PathBuf>,
+    conn_chunk_size: usize,
+    pin_to_core: bool,
+    prefault_buffers: bool,
+    defer_recv_arm: bool,
+    tick_timeout_us: u64,
+}
+
+/// `--protocol segcache` on ringline. The config matches the plaintext echo
+/// arm's, so the two workloads differ only in the handler.
+fn run_ringline_segcache(cfg: SegcacheCfg) {
+    use ringline::RinglineBuilder;
+    use ringline_bench::servers::segcache;
+    let config = ConfigBuilder::new()
+        .workers(cfg.workers)
+        .pin_to_core(cfg.pin_to_core)
+        .sq_entries(256)
+        .prefault_buffers(cfg.prefault_buffers)
+        .defer_recv_arm(cfg.defer_recv_arm)
+        .send_pool(512, plaintext_send_slot(cfg.msg_size) as u32)
+        .conn_chunk_size(cfg.conn_chunk_size)
+        .tick_timeout_us(cfg.tick_timeout_us)
+        .build()
+        .expect("valid config");
+    let (shutdown, handles) = RinglineBuilder::new(config)
+        .bind(cfg.addr)
+        .launch::<segcache::SegcacheHandler>()
+        .expect("failed to launch ringline server");
+    eprintln!("bench-server: ready (backend={RINGLINE_BACKEND}, protocol=segcache)");
+    shutdown.wait_on_signal();
+    dump_runtime_metrics(cfg.metrics_out.as_deref());
+    segcache::print_summary();
     for h in handles {
         h.join().ok();
     }

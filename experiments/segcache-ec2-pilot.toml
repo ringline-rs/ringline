@@ -1,0 +1,150 @@
+# Pilot of the segcache cache-server cells on an EC2 Graviton4 pair: the
+# closed-loop cells at 4, 8 and 16 server workers and 256 B, 1 KiB and 4 KiB
+# values (9 cells), 8 runs each, interleaved, on the io_uring backend. The
+# result is the run-to-run spread h per cell and metric, computed by
+# experiments/segcache-ec2/analyze.py from the uploaded results.jsonl.
+#
+# Workload as in BENCHMARKS.md's segcache section: `bench-server --protocol
+# segcache --cache-keys 16384`, 128 connections from 8 bench-client processes
+# of 16 connections each, closed loop, a 5 s warmup and a 30 s window. The
+# server process's CPU is utime+stime from /proc over the window, read by
+# experiments/segcache-ec2/control.py, which also restarts the server for each
+# run. The client reaches control.py at the address SystemsLab gives it and
+# sends benchmark traffic to the server's VPC address, which control.py reads
+# from instance metadata. The pair has no cluster placement group
+# (SystemsLab's EC2 launch does not set one). The ec2-c8g-* tags are
+# on-demand, one instance each.
+#
+# Submit with ringline_ref set to the commit under test.
+name = "segcache EC2 pilot {ringline_ref}"
+
+[params]
+ringline_repo = "https://github.com/brayniac/ringline"
+ringline_ref  = "SET_AT_SUBMIT"
+bench_port    = "7878"
+control_port  = "9100"
+runs          = "8"
+
+[[jobs]]
+name = "server"
+tags = ["ec2-c8g-4xlarge"]
+
+[[jobs.steps]]
+type = "shell"
+label = "build bench-server"
+command = '''
+set -euxo pipefail
+# The agent starts steps without HOME, which rustup needs.
+export HOME=${HOME:-$(getent passwd "$(id -un)" | cut -d: -f6)}
+sudo apt-get update -qq
+sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential git curl pkg-config python3 >/dev/null
+curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal >/dev/null 2>&1
+. "$HOME/.cargo/env"
+rm -rf src && git clone -q {ringline_repo} src
+git -C src fetch -q origin {ringline_ref} && git -C src checkout -q FETCH_HEAD
+echo "src: $(git -C src log --oneline -1) $(rustc --version) $(uname -r)"
+( cd src && cargo build --release --locked -p ringline-bench --bin bench-server )
+sudo install src/target/release/bench-server /usr/local/bin/bench-server
+'''
+
+[[jobs.steps]]
+type = "shell"
+label = "tune and record the host"
+command = '''
+sudo sysctl -w net.core.somaxconn=65535 net.ipv4.tcp_max_syn_backlog=65535
+lscpu | head -20; ip -br addr; echo "SERVER_ADDR=$SERVER_ADDR CLIENT_ADDR=$CLIENT_ADDR"
+cat /proc/sys/kernel/io_uring_disabled 2>/dev/null || true
+ulimit -l
+'''
+
+[[jobs.steps]]
+type = "shell"
+label = "control server"
+background = true
+command = '''
+sudo prlimit --pid $$ --memlock=unlimited:unlimited --nofile=1048576:1048576
+mkdir -p logs
+exec python3 -u src/experiments/segcache-ec2/control.py {control_port} {bench_port} /usr/local/bin/bench-server "$PWD/logs"
+'''
+
+[[jobs.steps]]
+type = "shell"
+label = "wait for the control server"
+command = '''
+for i in $(seq 1 30); do
+  python3 -c 'import socket; socket.create_connection(("127.0.0.1", {control_port}), 1).close()' 2>/dev/null && exit 0
+  sleep 1
+done
+echo "control server did not start"; exit 1
+'''
+
+[[jobs.steps]]
+type = "barrier"
+name = "server-ready"
+
+[[jobs.steps]]
+type = "barrier"
+name = "pilot-done"
+
+[[jobs.steps]]
+type = "shell"
+label = "collect server logs"
+command = '''
+tar czf server-logs.tgz logs
+tail -n 3 logs/*.log | tail -n 40
+'''
+
+[[jobs.steps]]
+uses = "systemslab/upload-artifact"
+path = "server-logs.tgz"
+
+[[jobs]]
+name = "client"
+tags = ["ec2-c8g-8xlarge"]
+
+[[jobs.steps]]
+type = "shell"
+label = "build bench-client"
+command = '''
+set -euxo pipefail
+# The agent starts steps without HOME, which rustup needs.
+export HOME=${HOME:-$(getent passwd "$(id -un)" | cut -d: -f6)}
+sudo apt-get update -qq
+sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential git curl pkg-config python3 >/dev/null
+curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal >/dev/null 2>&1
+. "$HOME/.cargo/env"
+rm -rf src && git clone -q {ringline_repo} src
+git -C src fetch -q origin {ringline_ref} && git -C src checkout -q FETCH_HEAD
+echo "src: $(git -C src log --oneline -1) $(rustc --version) $(uname -r)"
+( cd src && cargo build --release --locked -p ringline-bench --bin bench-client )
+sudo install src/target/release/bench-client /usr/local/bin/bench-client
+'''
+
+[[jobs.steps]]
+type = "barrier"
+name = "server-ready"
+
+[[jobs.steps]]
+type = "shell"
+label = "run the pilot"
+command = '''
+sudo prlimit --pid $$ --memlock=unlimited:unlimited --nofile=1048576:1048576
+lscpu | head -5; ip -br addr; echo "SERVER_ADDR=$SERVER_ADDR"
+RUNS={runs} bash src/experiments/segcache-ec2/pilot.sh "$SERVER_ADDR" {control_port} {bench_port}
+rc=$?
+python3 src/experiments/segcache-ec2/analyze.py results.jsonl || true
+tar czf client-out.tgz out results.jsonl
+echo "pilot_rc=$rc"
+'''
+
+[[jobs.steps]]
+uses = "systemslab/upload-artifact"
+path = "results.jsonl"
+
+[[jobs.steps]]
+uses = "systemslab/upload-artifact"
+path = "client-out.tgz"
+
+[[jobs.steps]]
+type = "barrier"
+name = "pilot-done"
