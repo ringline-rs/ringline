@@ -1250,25 +1250,37 @@ mod tests {
         assert_eq!(b.drain(out, Instant::now() + PROMPT).unwrap(), 0);
     }
 
-    /// A loopback connection whose sender and receiver buffers are set
-    /// small, so that a few hundred KiB fill them. Returns the client,
-    /// registered with `b`, and the blocking server end.
-    fn small_buffered_stream(b: &mut MioBackend) -> (MioFd, TcpStream) {
+    /// A loopback connection whose client send buffer and server receive
+    /// buffer are 16 KiB (Linux doubles both), so that a few hundred KiB
+    /// fill them. Returns the blocking client and server ends.
+    ///
+    /// The sizes are set before the handshake: on the client before
+    /// `connect`, and on the listener, whose receive buffer the accepted
+    /// socket inherits and whose size sets the window it advertises. Linux
+    /// does not shrink a window it has advertised, so a receive buffer
+    /// shrunk after the handshake leaves the sender filling a window the
+    /// receiver then drops, and recovering by retransmission timeouts.
+    fn small_buffered_pair() -> (TcpStream, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let (server, _) = listener.accept().unwrap();
         set_int_opt(
-            client.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_SNDBUF,
-            16 * 1024,
-        );
-        set_int_opt(
-            server.as_raw_fd(),
+            listener.as_raw_fd(),
             libc::SOL_SOCKET,
             libc::SO_RCVBUF,
             16 * 1024,
         );
+        let fd = tcp_socket();
+        set_int_opt(fd.as_raw_fd(), libc::SOL_SOCKET, libc::SO_SNDBUF, 16 * 1024);
+        let (to, len) = sockaddr(listener.local_addr().unwrap());
+        // SAFETY: `to` is valid for `len` bytes.
+        let r = unsafe { libc::connect(fd.as_raw_fd(), (&raw const to).cast(), len) };
+        assert_eq!(r, 0, "connect: {}", io::Error::last_os_error());
+        let (server, _) = listener.accept().unwrap();
+        (TcpStream::from(fd), server)
+    }
+
+    /// [`small_buffered_pair`] with the client registered with `b`.
+    fn small_buffered_stream(b: &mut MioBackend) -> (MioFd, TcpStream) {
+        let (client, server) = small_buffered_pair();
         let fd = b.register(client.into(), FdKind::Stream).unwrap();
         (fd, server)
     }
@@ -1625,21 +1637,7 @@ mod tests {
     fn writable_on_a_full_socket_waits_until_the_peer_reads() {
         let mut out = Vec::new();
         let mut b = MioBackend::setup(&limits()).unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let (mut server, _) = listener.accept().unwrap();
-        set_int_opt(
-            client.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_SNDBUF,
-            16 * 1024,
-        );
-        set_int_opt(
-            server.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_RCVBUF,
-            16 * 1024,
-        );
+        let (client, mut server) = small_buffered_pair();
         server.set_nonblocking(true).unwrap();
         let mut filler = client.try_clone().unwrap();
         filler.set_nonblocking(true).unwrap();
