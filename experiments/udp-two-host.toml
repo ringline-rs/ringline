@@ -58,7 +58,7 @@ label = "UDP echo server"
 detach = true
 unit = "udp-server"
 metrics = true
-payload = "exec /home/anvil/out/ringline-benchmarks --udp-server {server_ip}:{udp_port} --udp-control {server_ip}:{control_port} --workers {server_workers} --sizes {sizes}"
+payload = "ulimit -n $(ulimit -Hn); exec /home/anvil/out/ringline-benchmarks --udp-server {server_ip}:{udp_port} --udp-control {server_ip}:{control_port} --workers {server_workers} --sizes {sizes}"
 
 [[jobs.steps]]
 type = "barrier"
@@ -124,6 +124,7 @@ artifacts = ["/home/anvil/udp-results.json", "/home/anvil/udp-client.log"]
 payload = '''
 set -uo pipefail
 cd /home/anvil
+ulimit -n "$(ulimit -Hn)"; ulimit -n
 ./out/ringline-benchmarks --udp-target {server_ip}:{udp_port} --udp-control {server_ip}:{control_port} \
   --clients {clients} --sizes {sizes} --warmup {warmup} --duration {duration} \
   --json udp-results.json 2>&1 | tee udp-client.log

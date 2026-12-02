@@ -1,9 +1,12 @@
 # disk-latency on hv02's spare NVMe (Samsung SSD 960 EVO 1TB), passed through
-# to the guest with pci_roles: direct_io reads and writes on /dev/nvme0n1 and
+# to the guest by its pci_roles role `960evo-1tb`: direct_io reads and writes on /dev/nvme0n1 and
 # NVMe passthrough reads and writes on /dev/ng0n1, each at QD1 and QD32, 4 KiB
 # random offsets in the first 1 GiB. Writes overwrite that range; other specs
 # overwrite the drive whole. The guard is nvme-smoke-hv02.toml's: exactly one
-# NVMe controller, the 960 EVO, nothing mounted from it.
+# NVMe controller, the 960 EVO, nothing mounted from it. Host writes are
+# read from the SMART log before the first write and once a second while a
+# write cell runs; a cell is killed once the job has written {write_budget_gb}
+# GB (units of 512,000 bytes, as nvme-cli reports data_units_written).
 #
 # Binaries come from bench-harness-build.toml's bench-bins.tgz. Each line of
 # disk-results.jsonl is one disk-latency report.
@@ -17,10 +20,11 @@ warmup        = "2"
 duration      = "10"
 block_size    = "4096"
 span          = "1073741824"
+write_budget_gb = "64"
 
 [[jobs]]
 name = "disk"
-tags = ["z1.baremetal"]
+tags = ["host:hv02", "nvme:960evo-1tb"]
 
 [[jobs.steps]]
 type = "anvil-vm"
@@ -29,7 +33,7 @@ shape = "z1.c"
 image = "{image}"
 gpu = false
 ports = 0
-pci_roles = ["nvme"]
+pci_roles = ["960evo-1tb"]
 boot_timeout = 600
 payload_timeout = 3600
 inputs = [{ artifact = "{bins_artifact}", name = "bench-bins.tgz", dest = "/home/anvil" }]
@@ -55,17 +59,31 @@ cd /home/anvil
   echo "logical_block_size=$(cat $q/logical_block_size) write_cache=[$(cat $q/write_cache)] fua=$(cat $q/fua) scheduler=$(cat $q/scheduler)"
   tar xzf bench-bins.tgz && chmod +x out/*
   : > disk-results.jsonl
+  command -v nvme >/dev/null || sudo apt-get install -y -qq nvme-cli >/dev/null 2>&1
+  duw() { sudo nvme smart-log /dev/nvme0 -o json 2>/dev/null | sed -n 's/.*"data_units_written" *: *\([0-9]*\).*/\1/p'; }
+  duw0=$(duw)
+  [ -n "$duw0" ] || { echo "GUARD: cannot read SMART data_units_written"; exit 1; }
+  limit=$(( duw0 + {write_budget_gb} * 1000000000 / 512000 ))
+  echo "data_units_written start=$duw0 limit=$limit"
   common="--block-size {block_size} --span {span} --warmup {warmup} --duration {duration}"
   for cell in "direct-read /dev/nvme0n1" "direct-write /dev/nvme0n1" "nvme-read /dev/ng0n1" "nvme-write /dev/ng0n1"; do
     set -- $cell
     for qd in 1 32; do
-      sudo ./out/disk-latency --op $1 --path $2 --qd $qd --allow-write $common > cell.json 2> cell.err
+      sudo ./out/disk-latency --op $1 --path $2 --qd $qd --allow-write $common > cell.json 2> cell.err &
+      pid=$!
+      while kill -0 $pid 2>/dev/null; do
+        d=$(duw)
+        if [ -n "$d" ] && [ "$d" -ge "$limit" ]; then echo "GUARD: write budget reached ($d)"; sudo pkill -f out/disk-latency; fi
+        sleep 1
+      done
+      wait $pid
       rc=$?
       echo "CELL op=$1 qd=$qd rc=$rc"
       cat cell.err
       cat cell.json | tee -a disk-results.jsonl
     done
   done
+  echo "data_units_written end=$(duw) start=$duw0"
   echo ALLDONE
 } 2>&1 | tee disk.log
 grep -q '^ALLDONE' disk.log || exit 1

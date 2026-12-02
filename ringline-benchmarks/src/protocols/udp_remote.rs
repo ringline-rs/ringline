@@ -354,6 +354,10 @@ pub fn run_client(
     let config = ConfigBuilder::new()
         .workers(1)
         .pin_to_core(false)
+        // The client opens no TCP connections. The default reserves a fixed
+        // file slot per connection; with it, the 16-client cells on the rack
+        // failed at launch to register the table (RLIMIT_NOFILE).
+        .max_connections(64)
         .sq_entries((num_clients * 4).next_power_of_two().max(256) as u32)
         .udp_recv_buffer(8, (msg_size + 4096).min(65535) as u32)
         .udp_send_slots((num_clients * 2).next_power_of_two().max(64) as u16)
