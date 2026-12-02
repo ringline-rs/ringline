@@ -21,8 +21,9 @@ use ringline::{AsyncEventHandler, ConfigBuilder, Connection, ParseResult, Ringli
 const REPLY: usize = 8 << 20;
 
 /// A reply's send waited for room in the socket
-/// (`SendCompletion::waited_for_room`). Each test runs in a process of its
-/// own (nextest), so the flag is the test's.
+/// (`SendCompletion::waited_for_room`). Under nextest each test runs in a
+/// process of its own, so the flag is the test's; under `cargo test`
+/// another test in this binary can set it.
 static WAITED: AtomicBool = AtomicBool::new(false);
 
 /// Reads one `\n`-terminated request, queues the reply, and then reads

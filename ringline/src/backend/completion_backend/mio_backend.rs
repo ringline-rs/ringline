@@ -1537,6 +1537,8 @@ mod tests {
 
     /// A graceful `Close` of a stream whose send buffer holds bytes the peer
     /// has not read completes at once: the close does not wait for them.
+    /// Only Linux can fail this: macOS returns from a non-blocking
+    /// socket's `close` at once even with a linger time set.
     #[test]
     fn close_with_unsent_bytes_completes_at_once() {
         let mut out = Vec::new();
