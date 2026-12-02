@@ -353,7 +353,7 @@ jobs:
       - name: linkme-impl with Hermit link sections
         run: |
           set -euo pipefail
-          n=$(grep -c '^name = "linkme-impl"$' Cargo.lock)
+          n=$(grep -c '^name = "linkme-impl"$' Cargo.lock || true)
           [ "$n" -eq 1 ] || { echo "expected one linkme-impl in Cargo.lock, found $n"; exit 1; }
           v=$(awk '/^name = "linkme-impl"$/ {f=1; next} f && /^version/ {gsub(/"/, "", $3); print $3; exit}' Cargo.lock)
           sum=$(awk '/^name = "linkme-impl"$/ {f=1; next} f && /^checksum/ {gsub(/"/, "", $3); print $3; exit}' Cargo.lock)
@@ -362,9 +362,14 @@ jobs:
           echo "$sum  $crate" | sha256sum -c -
           tar -xzf "$crate" -C "$RUNNER_TEMP"
           f="$RUNNER_TEMP/linkme-impl-$v/src/declaration.rs"
-          lists=$(grep -c 'target_os = "linux",' "$f")
-          sed -i 's/target_os = "linux",/target_os = "linux", target_os = "hermit",/g' "$f"
-          patched=$(grep -c 'target_os = "linux", target_os = "hermit",' "$f")
+          # A cfg list names linux either before another target (`"linux",`)
+          # or last (`"linux")`); both get hermit beside it.
+          mid=$(grep -c 'target_os = "linux",' "$f" || true)
+          last=$(grep -c 'target_os = "linux")' "$f" || true)
+          sed -i -e 's/target_os = "linux",/target_os = "linux", target_os = "hermit",/g' \
+                 -e 's/target_os = "linux")/target_os = "linux", target_os = "hermit")/g' "$f"
+          patched=$(grep -c 'target_os = "linux", target_os = "hermit"[,)]' "$f" || true)
+          lists=$((mid + last))
           [ "$lists" -gt 0 ] && [ "$patched" -eq "$lists" ] || { echo "patched $patched of $lists cfg lists"; exit 1; }
           echo "LINKME_IMPL=$RUNNER_TEMP/linkme-impl-$v" >> "$GITHUB_ENV"
       # Not --locked: the patch changes linkme-impl's source in Cargo.lock.
