@@ -71,12 +71,14 @@ cmd = struct.pack("<BBHIIIQQII6III", 0x02, 0, 0, 0xFFFFFFFF, 0, 0, 0,
                   0, 0, 0, 0, 0, 0, 0)
 assert len(cmd) == 72
 fd = os.open(sys.argv[1], os.O_RDONLY)
-fcntl.ioctl(fd, 0xC0484E41, bytearray(cmd))
+r = fcntl.ioctl(fd, 0xC0484E41, bytearray(cmd))
+if r != 0:
+    sys.exit("Get Log Page 0x02 failed: NVMe status 0x%x" % r)
 print(int.from_bytes(buf.raw[48:64], "little"))
 PY
   duw() { sudo python3 smart.py /dev/nvme0 2>/dev/null; }
   duw0=$(duw)
-  [ -n "$duw0" ] || { echo "GUARD: cannot read SMART data_units_written"; sudo python3 smart.py /dev/nvme0; exit 1; }
+  { [ -n "$duw0" ] && [ "$duw0" -gt 0 ]; } || { echo "GUARD: cannot read SMART data_units_written"; sudo python3 smart.py /dev/nvme0; exit 1; }
   limit=$(( duw0 + {write_budget_gb} * 1000000000 / 512000 ))
   echo "data_units_written start=$duw0 limit=$limit"
   common="--block-size {block_size} --span {span} --warmup {warmup} --duration {duration}"
