@@ -44,7 +44,7 @@ completed. No task holds the connection until then (an inbound connection's
 `connect(..).tls(..)` is still parked), so nothing would close it. The FIN
 sets `ReadHalf::Eof { truncated: true }`, an outbound connect resolves
 `UnexpectedEof`, and the connection closes (`handle_tls_recv_direct` on
-io_uring, the TLS `Ok(0)` arm of `handle_readable` on mio). Without the
+io_uring, `tls_eof` on mio). Without the
 close, an inbound slot would be held until `tls_handshake_timeout` elapses,
 and an outbound connect would resolve `TimedOut` then.
 

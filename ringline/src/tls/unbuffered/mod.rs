@@ -243,7 +243,6 @@ impl UnbufferedConn {
     }
 
     /// See [`CiphertextBuf::arm_recv`].
-    #[cfg(has_io_uring)]
     pub(crate) fn arm_recv(&mut self, want: usize) -> Option<(*mut u8, usize)> {
         self.incoming.arm_recv(want)
     }
@@ -253,14 +252,12 @@ impl UnbufferedConn {
     /// # Safety
     ///
     /// As for [`CiphertextBuf::recv_done`].
-    #[cfg(has_io_uring)]
     pub(crate) unsafe fn recv_done(&mut self, received: usize) {
         // SAFETY: forwarded to the caller.
         unsafe { self.incoming.recv_done(received) }
     }
 
     /// See [`CiphertextBuf::take_in_flight`].
-    #[cfg(has_io_uring)]
     pub(crate) fn take_in_flight(&mut self) -> Option<Vec<u8>> {
         self.incoming.take_in_flight()
     }

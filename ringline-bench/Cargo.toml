@@ -96,6 +96,9 @@ bytes = { workspace = true }
 rustls = { workspace = true, features = ["ring", "std"] }
 rustls-pki-types = { workspace = true }
 rcgen = { workspace = true }
+# `bench-server --protocol segcache`: a pre-populated Segcache whose GETs
+# return a `ValueRef` borrowing segment memory. Vendored (vendor/README.md).
+segcache = { path = "../vendor/segcache" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 tokio-uring = { version = "0.5", optional = true }

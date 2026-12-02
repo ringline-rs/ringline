@@ -1409,9 +1409,8 @@ impl ConnCtx {
             // or the accumulator already covered it), which must not park for a
             // read that is never coming.
             driver.forward_take_accumulated(source);
-            // The forward wants the source's bytes: a plaintext source's
-            // `Recv` is armed now, or held while the sink is at
-            // `forward_hold_cap`. A TLS source reads on readiness.
+            // The forward wants the source's bytes: the source's `Recv` is
+            // armed now, or held while the sink is at `forward_hold_cap`.
             if driver.forward_conn[src].is_some()
                 && let Some(err) = driver.arm_recv(source, None)
             {
@@ -1731,7 +1730,7 @@ impl ConnCtx {
                     .connections
                     .get(self.conn_index)
                     .is_some_and(|cs| cs.generation == self.generation)
-                    && driver.recv_on_backend(self.conn_index)
+                    && driver.recv_direct(self.conn_index)
             })
             .unwrap_or(false)
         }
@@ -2133,7 +2132,7 @@ fn is_recv_direct(driver: &Driver, conn_index: u32) -> bool {
 /// Register the current task as `conn_index`'s receive waiter and arm the
 /// connection's receive, which the caller does only after its parser has seen
 /// every buffered byte: a direct receive into the accumulator on a plaintext
-/// TCP or Unix connection, and on io_uring into its TLS engine's buffer on a
+/// TCP or Unix connection, and into its TLS engine's buffer on a
 /// TLS one. `need` is the parser's `NeedAtLeast` value, if it returned one.
 pub(crate) fn park_recv(
     #[allow(unused_variables)] driver: &mut Driver,
@@ -2143,8 +2142,8 @@ pub(crate) fn park_recv(
 ) {
     executor.owner_task[conn_index as usize] = Some(CURRENT_TASK_ID.with(|c| c.get()));
     executor.recv_waiters[conn_index as usize] = true;
-    // A plaintext connection's `Recv` into its accumulator; a TLS
-    // connection reads on readiness.
+    // A `Recv` into a plaintext connection's accumulator, or into a TLS
+    // connection's ciphertext buffer.
     #[cfg(not(has_io_uring))]
     if let Some(err) = driver.arm_recv(conn_index, need) {
         // The connection closed instead. Record why for the reader, then
@@ -2475,7 +2474,7 @@ impl<F: FnMut(Bytes) -> ParseResult + Unpin> WithBytesFuture<'_, F> {
                         driver.accumulators.keep_spent(self.conn_index, frozen);
                     }
                     #[cfg(not(has_io_uring))]
-                    if driver.recv_on_backend(self.conn_index) {
+                    if driver.recv_direct(self.conn_index) {
                         driver.accumulators.keep_spent(self.conn_index, frozen);
                     }
                 }
@@ -3251,10 +3250,9 @@ impl Connection {
     /// Whether the connection receives directly into its accumulator: every
     /// plaintext connection, accepted or from [`connect`] or
     /// [`connect_unix`], on both backends. A TLS connection receives into
-    /// its TLS engine's buffer on io_uring, and on mio the driver reads its
-    /// socket itself; this returns `false` for it. Also `false` outside the
-    /// executor, and once the runtime has released the connection's slot
-    /// after its close completes.
+    /// its TLS engine's buffer on both backends; this returns `false` for
+    /// it. Also `false` outside the executor, and once the runtime has
+    /// released the connection's slot after its close completes.
     pub fn is_recv_direct(&self) -> bool {
         self.rx.is_recv_direct()
     }
@@ -4694,25 +4692,10 @@ impl Future for WritableFuture {
                     this.stop_waiting(driver);
                     return Poll::Ready(Ok(()));
                 }
-                // A backend connection waits with a `Writable`, whose
-                // completion wakes the task. Under mio's poll selector a
-                // stream the driver reads itself has WRITABLE registered only
-                // while a write waits for room (`WRITABLE_ON_DEMAND`):
-                // register it for this wait. The writable event's
-                // `handle_writable` removes it again.
-                if driver.recv_on_backend(this.conn_index) {
-                    driver.writable[ci] = false;
-                    driver.want_writable(this.conn_index);
-                } else if crate::backend::mio::driver::WRITABLE_ON_DEMAND
-                    && let Some(stream) = driver.tcp_streams[ci].as_mut()
-                {
-                    driver.writable[ci] = false;
-                    let _ = driver.backend.registry().reregister(
-                        stream,
-                        mio::Token(ci + 1),
-                        crate::backend::mio::driver::WAITING_INTEREST,
-                    );
-                }
+                // The connection waits with a `Writable`, whose completion
+                // wakes the task.
+                driver.writable[ci] = false;
+                driver.want_writable(this.conn_index);
                 this.register(driver, task, false);
                 pending(cx)
             }

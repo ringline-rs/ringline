@@ -562,6 +562,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Performance
 
+- mio: a TLS connection's ciphertext is received by the mio backend directly
+  into the TLS engine's buffer, through the same receive operations as a
+  plaintext connection, instead of being read into an 8 KiB per-worker
+  buffer and copied from there. With the default unbuffered engine a
+  received byte is copied once instead of twice; with `tls-buffered`, three
+  times, as before. A read takes up to `recv_direct_region` (32 KiB by
+  default) of ciphertext where it took 8 KiB. A TLS connection still reads
+  what arrives whether or not a task reads it.
+
 - io_uring: after a direct receive on a TCP connection returns bytes and
   leaves the socket empty (no `IORING_CQE_F_SOCK_NONEMPTY`), the next
   receive is armed with `IORING_RECVSEND_POLL_FIRST`, which skips a receive

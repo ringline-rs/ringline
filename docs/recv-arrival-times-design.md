@@ -17,8 +17,7 @@ consumed arrived. The client crates use this to report time to first byte and
 time to last byte for each response, pipelined or not.
 
 The arrival time of a byte is a batch time. A batch is one pass over the
-completions (io_uring) or readable sockets (mio) that the worker handles
-together. The batch time is read at the first record of received bytes in the
+receive completions that the worker handles together, on either backend. The batch time is read at the first record of received bytes in the
 batch, so completions ahead of that record in the batch have already been
 handled. "What the time measures" says how this differs from when the packet
 reached the host.
@@ -36,13 +35,12 @@ A batch begins:
 - on io_uring, in `drain_completions` after `reap`. It runs twice per loop
   iteration, after `submit_and_wait` and after `flush`, and each run is a
   batch;
-- on mio, after `poll` returns, and in `drain_forward_resumes`, which reads
-  sockets after tasks have run.
+- on mio, after the backend's wait returns.
 
 Tests start a batch with a given time through the `#[cfg(test)]`
 `BatchClock::begin_at` (`driver.recv_batch.begin_at`) before dispatching a
-completion (`test_dispatch_cqe` on io_uring) or calling `handle_readable`
-(mio). The tests then control batch boundaries and times.
+completion (`test_dispatch_cqe` on io_uring, `handle_completion` on
+mio). The tests then control batch boundaries and times.
 
 ## The arrival log
 
@@ -83,13 +81,15 @@ The record sites:
 - io_uring `handle_recv_fallback`, before the segmented or accumulator
   append. `fallback_eligible` excludes TLS connections, so the fallback has
   no TLS arm.
-- mio `handle_readable`, once per `read` that returns bytes on a non-TLS
-  connection, before the bytes go to a forward or the accumulator.
+- mio `complete_recv`, once per `Recv` completion that returns bytes on a
+  non-TLS connection, before the bytes join the accumulator.
 - TLS on both backends, around the feed of one ciphertext completion or read
-  (`feed_tls_recv`, `feed_tls_recv_mio`). Step 1 runs before the feed. Step 2
-  runs immediately after the feed and adds the growth of `buffered`, which is
-  the plaintext the feed delivered. On mio this is before the `Ok` arm's
-  `forward_take_accumulated` moves plaintext to a forward. All plaintext from
+  (`feed_tls_received`, and `feed_tls_received_mio` in
+  `complete_tls_recv`). Step 1 runs before the feed. Step 2 runs
+  immediately after the feed and adds the growth of `buffered`, which is
+  the plaintext the feed delivered. On mio this is before
+  `complete_tls_recv`'s `TlsRecvResult::Ok` arm calls
+  `forward_take_accumulated` to move plaintext to a forward. All plaintext from
   one feed shares one batch, so this gives the same log as recording each
   chunk, without passing the log into the TLS engines. Ciphertext is never
   recorded.
@@ -354,18 +354,16 @@ for `rx_bytes` and the guarded SET records.
 
 ## What the time measures
 
-On io_uring the batch time is later than the receipt of each byte it covers,
-by the time from that receipt to the batch's clock read. That delay grows when
-the worker is busy with other completions or tasks. On mio the batch time can
-be earlier than receipt (below). Neither includes the time from the batch
+On both backends the batch time is later than the receipt of each byte it
+covers, by the time from that receipt to the batch's clock read. That delay
+grows when the worker is busy with other completions or tasks. On mio the
+backend makes its `recv()` calls inside its wait, and the batch begins after
+the wait returns. Neither includes the time from the batch
 until the reading task is polled and parses, which `latency_ns` does.
 
 - TLS: plaintext exists only per decrypted record. A TLS response's first byte
   is recorded when the completion that finished the first record is handled.
   A record is up to about 16 KiB.
-- mio: the batch time is read at the first record in the batch. Bytes read
-  from later sockets in the same batch get that earlier time, including bytes
-  that reached their socket while the batch ran.
 - The request side is the client's own `monotonic_ns()` stamp (see "Client
   crates").
 
@@ -623,8 +621,6 @@ below or, for a test that names none, removing the record or trim it covers.
   check in `recv_arrival`.
 - A reader call that consumes nothing leaves `recv_arrival() == None`, and so
   does a `try_with_data` that finds nothing buffered.
-- On mio, a forward source re-read by `drain_forward_resumes` gets a batch of
-  its own.
 - The client crates report `ttfb_ns <= ttlb_ns <= latency_ns`; an operation
   that fails at send reports `ttfb_ns == None` and `rx_bytes == 0`; an error
   reply reports both times, including through the guarded SET paths.

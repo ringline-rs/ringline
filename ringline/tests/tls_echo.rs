@@ -1765,8 +1765,8 @@ impl AsyncEventHandler for TlsIdleReader {
 
 /// A TLS connection whose task does not read stops receiving, so its peer's
 /// writes stall instead of filling the accumulator up to
-/// `recv_accumulator_max`. io_uring only: mio reads on readiness whether or
-/// not the task reads.
+/// `recv_accumulator_max`. io_uring only: mio receives on a TLS connection
+/// whether or not the task reads (`complete_hangup`).
 #[cfg(has_io_uring)]
 #[test]
 fn a_tls_reader_that_does_not_read_stops_its_peer() {

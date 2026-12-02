@@ -265,7 +265,6 @@ impl CiphertextBuf {
     ///
     /// `None` when the unprocessed bytes already fill `cap`, or when a
     /// receive is already in flight.
-    #[cfg(has_io_uring)]
     pub(crate) fn arm_recv(&mut self, want: usize) -> Option<(*mut u8, usize)> {
         if self.recv_in_flight {
             return None;
@@ -296,7 +295,6 @@ impl CiphertextBuf {
     ///
     /// The `received` bytes at the pointer `arm_recv` returned must have been
     /// written, and `received` must not exceed the room it returned.
-    #[cfg(has_io_uring)]
     pub(crate) unsafe fn recv_done(&mut self, received: usize) {
         debug_assert!(self.recv_in_flight, "recv_done without arm_recv");
         debug_assert!(self.end + received <= self.buf.capacity());
@@ -314,7 +312,6 @@ impl CiphertextBuf {
     /// Take the allocation from under an in-flight receive, so that it
     /// outlives this buffer until the receive completes. Leaves this buffer
     /// empty. `None` when no receive is in flight.
-    #[cfg(has_io_uring)]
     pub(crate) fn take_in_flight(&mut self) -> Option<Vec<u8>> {
         if !self.recv_in_flight {
             return None;
@@ -470,7 +467,6 @@ mod tests {
 
     /// Writes `data` where the kernel would, at the pointer `arm_recv`
     /// returned.
-    #[cfg(has_io_uring)]
     fn write_at(ptr: *mut u8, data: &[u8]) {
         // SAFETY: the test arms with at least `data.len()` bytes of room.
         unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len()) };
@@ -479,7 +475,6 @@ mod tests {
     /// A receive writes behind the unprocessed bytes, which stay readable and
     /// discardable while it is in flight; its bytes become pending behind
     /// whatever is left.
-    #[cfg(has_io_uring)]
     #[test]
     fn a_receive_writes_behind_the_unprocessed_bytes() {
         let mut b = CiphertextBuf::with_cap_unchecked(256, 1024);
@@ -505,7 +500,6 @@ mod tests {
 
     /// A full `discard` while a receive is in flight keeps the write position;
     /// the received bytes are all that is pending afterwards.
-    #[cfg(has_io_uring)]
     #[test]
     fn a_full_discard_during_a_receive_keeps_the_write_position() {
         let mut b = CiphertextBuf::with_cap_unchecked(256, 1024);
@@ -521,7 +515,6 @@ mod tests {
 
     /// When growing at the tail would pass `cap`, the unprocessed bytes move
     /// to the front to make the room.
-    #[cfg(has_io_uring)]
     #[test]
     fn a_receive_compacts_when_the_tail_would_pass_the_cap() {
         let mut b = CiphertextBuf::with_cap_unchecked(16, 64);
@@ -542,7 +535,6 @@ mod tests {
 
     /// The room is bounded by what `cap` leaves behind the unprocessed bytes,
     /// and none at all is a refusal.
-    #[cfg(has_io_uring)]
     #[test]
     fn a_receive_gets_at_most_the_room_under_the_cap() {
         let mut b = CiphertextBuf::with_cap_unchecked(16, 64);
@@ -558,7 +550,6 @@ mod tests {
 
     /// Taking the allocation from under a receive leaves the buffer empty
     /// and returns the allocation the receive writes into.
-    #[cfg(has_io_uring)]
     #[test]
     fn take_in_flight_hands_over_the_allocation() {
         let mut b = CiphertextBuf::with_cap_unchecked(256, 1024);

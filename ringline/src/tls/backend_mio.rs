@@ -6,10 +6,9 @@
 //! therefore produce plain byte vectors here; only the engine that fills them
 //! differs.
 //!
-//! Each function keeps the name and signature the backend already called, so
-//! `backend/mio/{event_loop,driver}.rs` and `handler.rs` are unaware of which
-//! record layer is compiled in. The buffered halves live in
-//! [`super::buffered`] under `*_buffered` names.
+//! Each function hides which record layer is compiled in from
+//! `backend/mio/{event_loop,driver}.rs` and `handler.rs`. The buffered
+//! halves live in [`super::buffered`] under `*_buffered` names.
 //!
 //! **Never drive the state machine to "flush" leftovers after encrypting or
 //! queueing an alert.** rustls' `write_fragments` drains `sendable_tls` into
@@ -22,6 +21,7 @@
 //! with `bad_record_mac`. See `docs/tls-unbuffered-design.md`.
 
 use std::io;
+use std::os::fd::RawFd;
 
 use crate::accumulator::AccumulatorTable;
 use crate::backend::mio::driver::PendingSend;
@@ -31,32 +31,39 @@ use super::{TlsRecvResult, TlsTable, buffered};
 #[cfg(not(feature = "tls-buffered"))]
 use super::unbuffered;
 
-/// Feed received ciphertext, decrypt into the accumulator, and queue any TLS
-/// output (handshake responses, alerts) onto `pending`.
+/// Feed the `received` bytes a receive from [`super::tls_recv_arm`] wrote to
+/// the TLS connection: decrypted plaintext goes to the accumulator, and TLS
+/// output (handshake responses, alerts) is queued onto `pending`. `buf` is
+/// the receive target's `buf`. The output is queued whatever the outcome: an
+/// alert generated on the way to a fatal error still has to reach the peer.
 ///
-/// The output is queued whatever the outcome: an alert generated on the way to
-/// a fatal error still has to reach the peer.
-pub fn feed_tls_recv_mio(
+/// # Safety
+///
+/// The receive must come from [`super::tls_recv_arm`] for this connection,
+/// and the `received` bytes at the target's `ptr` must have been written,
+/// within its `len`.
+pub unsafe fn feed_tls_received_mio(
     tls_table: &mut TlsTable,
     accumulators: &mut AccumulatorTable,
     pending: &mut std::collections::VecDeque<PendingSend>,
     conn_index: u32,
-    ciphertext: &[u8],
+    buf: Option<Vec<u8>>,
+    received: usize,
 ) -> TlsRecvResult {
     #[cfg(not(feature = "tls-buffered"))]
     {
+        debug_assert!(buf.is_none());
         let (conn_slot, write_buf) = buffered::borrow_conn_and_buf(tls_table, conn_index);
         let Some(tls_conn) = conn_slot.as_mut() else {
             return TlsRecvResult::Closed;
         };
+        let Some(conn) = tls_conn.conn.as_unbuffered_mut() else {
+            return TlsRecvResult::Closed;
+        };
+        // SAFETY: forwarded to the caller.
+        unsafe { conn.recv_done(received) };
         write_buf.clear();
-        let outcome = unbuffered::feed(
-            tls_conn,
-            Some(accumulators),
-            write_buf,
-            ciphertext,
-            conn_index,
-        );
+        let outcome = unbuffered::drive(tls_conn, Some(accumulators), write_buf, conn_index);
         if !write_buf.is_empty() {
             pending.push_back(PendingSend::plain(std::mem::take(write_buf)));
         }
@@ -77,7 +84,24 @@ pub fn feed_tls_recv_mio(
         }
     }
     #[cfg(feature = "tls-buffered")]
-    buffered::feed_tls_recv_mio_buffered(tls_table, accumulators, pending, conn_index, ciphertext)
+    {
+        let Some(mut buf) = buf else {
+            return TlsRecvResult::Closed;
+        };
+        // SAFETY: forwarded to the caller; `tls_recv_arm` hands out an
+        // empty buffer, so the received bytes start at 0.
+        unsafe { buf.set_len(received) };
+        let result = buffered::feed_tls_recv_mio_buffered(
+            tls_table,
+            accumulators,
+            pending,
+            conn_index,
+            &buf,
+        );
+        buf.clear();
+        tls_table.recv_buffers.push(buf);
+        result
+    }
 }
 
 /// Flush pending TLS output onto the connection's send FIFO. Used on the
@@ -116,15 +140,9 @@ pub fn flush_tls_output_mio_queued(
 /// here via `WriteTraffic::queue_close_notify`, behind any record rustls had
 /// queued before the close. A connection that never reached traffic state and
 /// has nothing queued leaves `write_buf` empty, which is not an error.
-pub fn flush_tls_output_mio_direct(
-    tls_table: &mut TlsTable,
-    stream: &mut mio::net::TcpStream,
-    conn_index: u32,
-) {
+pub fn flush_tls_output_mio_direct(tls_table: &mut TlsTable, fd: RawFd, conn_index: u32) {
     #[cfg(not(feature = "tls-buffered"))]
     {
-        use std::io::Write as _;
-
         let (conn_slot, write_buf) = buffered::borrow_conn_and_buf(tls_table, conn_index);
         let Some(tls_conn) = conn_slot.as_mut() else {
             return;
@@ -133,18 +151,10 @@ pub fn flush_tls_output_mio_direct(
         if unbuffered::queue_close_notify(tls_conn, write_buf).is_err() || write_buf.is_empty() {
             return;
         }
-        let mut offset = 0;
-        while offset < write_buf.len() {
-            match stream.write(&write_buf[offset..]) {
-                Ok(0) => break,
-                Ok(n) => offset += n,
-                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                Err(_) => break,
-            }
-        }
+        write_best_effort(fd, write_buf);
     }
     #[cfg(feature = "tls-buffered")]
-    buffered::flush_tls_output_mio_direct_buffered(tls_table, stream, conn_index)
+    buffered::flush_tls_output_mio_direct_buffered(tls_table, fd, conn_index)
 }
 
 /// Encrypt application data for the pending-send FIFO.
@@ -165,4 +175,23 @@ pub fn encrypt_for_send_mio(
     }
     #[cfg(feature = "tls-buffered")]
     buffered::encrypt_for_send_mio_buffered(tls_table, conn_index, plaintext)
+}
+
+/// Write `data` to the nonblocking socket `fd` until all of it is written,
+/// the socket is full, or a write fails. For close paths, which have no
+/// later chance to retry.
+pub(super) fn write_best_effort(fd: RawFd, data: &[u8]) {
+    let mut offset = 0;
+    while offset < data.len() {
+        let rest = &data[offset..];
+        let iov = libc::iovec {
+            iov_base: rest.as_ptr() as *mut libc::c_void,
+            iov_len: rest.len(),
+        };
+        let n = crate::backend::mio::driver::write_iovecs(fd, std::slice::from_ref(&iov));
+        if n <= 0 {
+            break;
+        }
+        offset += n as usize;
+    }
 }
