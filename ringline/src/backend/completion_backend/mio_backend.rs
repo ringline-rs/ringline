@@ -25,14 +25,13 @@
 //!   reset or other error with 0. mio's read-closed and error events set
 //!   the readable flag, so the peek runs after a FIN or reset arrives.
 //!   Hermit's `recv` refuses every flag (`EINVAL`), so there `Hangup` makes
-//!   one plain `recv` of up to [`STAGE_LEN`] bytes into a buffer of the
-//!   descriptor's own instead ([`HANGUP_STAGING`]): bytes complete it with 1
-//!   and stay staged, end of stream completes it with 0, and an error is
-//!   kept as a peek's is. While bytes are staged, a `Hangup` completes with
-//!   1 and a `Recv` returns staged bytes, and only those, without a system
-//!   call. The read goes into one scratch buffer per backend; a descriptor
-//!   holds a copy of the bytes it read, exactly their length, until a `Recv`
-//!   takes the last of them.
+//!   one plain `recv` of up to [`STAGE_LEN`] bytes into the backend's scratch
+//!   buffer and keeps a copy of the bytes read, exactly their length, with
+//!   the descriptor ([`HANGUP_STAGING`]) until a `Recv` takes the last of
+//!   them or the descriptor is closed: bytes complete it with 1, end of
+//!   stream completes it with 0, and an error is kept as a peek's is. While
+//!   bytes are staged, a `Hangup` completes with 1 and a `Recv` returns
+//!   staged bytes, and only those, without a system call.
 //! - A socket error that a `Hangup` peek or a `Writable` probe reads may
 //!   have been cleared by that read (`SO_ERROR` always, a peek on Linux),
 //!   so the backend keeps it, and a following `Recv` reports it after any
@@ -1449,6 +1448,128 @@ mod tests {
         wait_until(&mut b, &mut out, || {}, |o| has(o, 3));
         assert_eq!(result(&out, 3), 3);
         assert_eq!(&buf[..3], b"def");
+        finish(b, &mut out);
+    }
+
+    /// Submit a `Recv` of `len` bytes into `buf` and wait for it.
+    fn recv_now(
+        b: &mut MioBackend,
+        out: &mut Vec<Completion>,
+        fd: MioFd,
+        buf: &mut [u8],
+        len: u32,
+        user_data: u64,
+    ) -> i32 {
+        // SAFETY: `buf` outlives the wait for the completion below.
+        unsafe {
+            b.submit(
+                Op::Recv {
+                    fd,
+                    buf: buf.as_mut_ptr(),
+                    len,
+                },
+                user_data,
+            )
+            .unwrap()
+        };
+        wait_until(b, out, || {}, |o| has(o, user_data));
+        result(out, user_data)
+    }
+
+    /// A `Recv` shorter than the staged bytes leaves the rest staged; a
+    /// `Hangup` then completes with 1 without reading the socket, so bytes
+    /// that arrived since stay behind the staged ones.
+    #[test]
+    fn staged_bytes_survive_a_short_recv_and_a_hangup() {
+        let mut out = Vec::new();
+        let mut b = MioBackend::setup(&limits()).unwrap();
+        b.stage_hangups();
+        let mut h = MioHarness::new();
+        let (fd, mut peer) = h.stream(&mut b);
+        peer.stream().write_all(b"0123456789").unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        // SAFETY: the operation names no memory.
+        unsafe { b.submit(Op::Hangup { fd }, 1).unwrap() };
+        wait_until(&mut b, &mut out, || {}, |o| has(o, 1));
+        assert_eq!(result(&out, 1), 1);
+        let mut buf = [0u8; 16];
+        assert_eq!(recv_now(&mut b, &mut out, fd, &mut buf, 4, 2), 4);
+        assert_eq!(&buf[..4], b"0123");
+        peer.stream().write_all(b"ABCDEF").unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        // SAFETY: as above.
+        unsafe { b.submit(Op::Hangup { fd }, 3).unwrap() };
+        wait_until(&mut b, &mut out, || {}, |o| has(o, 3));
+        assert_eq!(result(&out, 3), 1);
+        assert!(b.slots[fd.slot as usize].staged.is_some());
+        assert_eq!(recv_now(&mut b, &mut out, fd, &mut buf, 16, 4), 6);
+        assert_eq!(&buf[..6], b"456789");
+        assert_eq!(recv_now(&mut b, &mut out, fd, &mut buf, 16, 5), 6);
+        assert_eq!(&buf[..6], b"ABCDEF");
+        finish(b, &mut out);
+    }
+
+    /// Bytes staged on a descriptor go with its `Close`: the next stream
+    /// registered in the same slot receives only its own bytes.
+    #[test]
+    fn staged_bytes_do_not_reach_the_slots_next_descriptor() {
+        let mut out = Vec::new();
+        let mut b = MioBackend::setup(&limits()).unwrap();
+        b.stage_hangups();
+        let mut h = MioHarness::new();
+        let (fd, mut peer) = h.stream(&mut b);
+        peer.stream().write_all(b"old bytes").unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        // SAFETY: the operations name no memory.
+        unsafe { b.submit(Op::Hangup { fd }, 1).unwrap() };
+        wait_until(&mut b, &mut out, || {}, |o| has(o, 1));
+        assert!(b.slots[fd.slot as usize].staged.is_some());
+        unsafe { b.submit(Op::Close { fd, reset: false }, 2).unwrap() };
+        wait_until(&mut b, &mut out, || {}, |o| has(o, 2));
+        let (next, mut next_peer) = h.stream(&mut b);
+        assert_eq!(next.slot, fd.slot, "the slot is reused");
+        next_peer.stream().write_all(b"new").unwrap();
+        let mut buf = [0u8; 16];
+        assert_eq!(recv_now(&mut b, &mut out, next, &mut buf, 16, 3), 3);
+        assert_eq!(&buf[..3], b"new");
+        finish(b, &mut out);
+    }
+
+    /// A graceful `Close` of a stream whose send buffer holds bytes the peer
+    /// has not read completes at once: the close does not wait for them.
+    #[test]
+    fn close_with_unsent_bytes_completes_at_once() {
+        let mut out = Vec::new();
+        let mut b = MioBackend::setup(&limits()).unwrap();
+        let (client, _server) = small_buffered_pair();
+        let raw = client.as_raw_fd();
+        let fd = b.register(client.into(), FdKind::Stream).unwrap();
+        // Fill both buffers; the peer never reads.
+        let chunk = [5u8; 4096];
+        let mut written = 0;
+        loop {
+            let iov = [libc::iovec {
+                iov_base: chunk.as_ptr() as *mut libc::c_void,
+                iov_len: chunk.len(),
+            }];
+            let r = write_iovecs(raw, &iov);
+            if r < 0 {
+                assert!(would_block(errno()), "{}", io::Error::last_os_error());
+                break;
+            }
+            written += r as usize;
+        }
+        assert!(written > 0);
+        let start = Instant::now();
+        // SAFETY: the operation names no memory.
+        unsafe { b.submit(Op::Close { fd, reset: false }, 1).unwrap() };
+        wait_until(&mut b, &mut out, || {}, |o| has(o, 1));
+        assert_eq!(result(&out, 1), 0);
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "the close took {:?}",
+            start.elapsed()
+        );
         finish(b, &mut out);
     }
 
