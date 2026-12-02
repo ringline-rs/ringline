@@ -3250,8 +3250,8 @@ impl Connection {
     /// Whether the connection receives directly into its accumulator: every
     /// plaintext connection, accepted or from [`connect`] or
     /// [`connect_unix`], on both backends. A TLS connection receives into
-    /// its TLS engine's buffer on io_uring, and on mio the driver reads its
-    /// socket itself; this returns `false` for it. Also `false` outside the
+    /// its TLS engine's buffer on both backends; this returns `false` for
+    /// it. Also `false` outside the
     /// executor, and once the runtime has released the connection's slot
     /// after its close completes.
     pub fn is_recv_direct(&self) -> bool {

@@ -1422,12 +1422,10 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 self.driver.backend_conns[idx].data_waiting = true;
                 let forwarding = self.driver.forward_conn[idx].is_some();
                 // A TLS connection reads what arrives whether or not a task
-                // reads it, as the mio driver read TLS connections before
-                // they moved to the backend. `Hangup` completes with 1 at
-                // the first waiting byte, so a peer's close_notify and FIN
-                // are seen while nothing reads only by reading them; on
-                // io_uring a hangup poll that waits for the FIN arms that
-                // receive.
+                // reads it: `Hangup` completes with 1 at the first waiting
+                // byte, so a peer's close_notify and FIN are seen while
+                // nothing reads only by reading them. On io_uring the hangup
+                // poll waits for the FIN and then arms that receive.
                 self.executor.recv_waiters[idx] || forwarding || self.driver.backend_conns[idx].tls
             }
             0 => true,

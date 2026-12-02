@@ -139,8 +139,9 @@ impl TlsConnKind {
     /// Only compiled in a build without `tls-buffered`, where `TlsTable::create`
     /// selects this engine for every connection — so the `Buffered` arm is
     /// unreachable in practice today. It is still spelled out rather than
-    /// assumed: that build keeps both variants, and both backend dispatchers
-    /// route on the engine tag rather than on the feature alone.
+    /// assumed: that build keeps both variants. Receive routing
+    /// (`tls_recv_arm`, `feed_tls_received_mio`) is by feature, so a
+    /// `Buffered` connection in that build would get no receive.
     #[cfg(not(feature = "tls-buffered"))]
     pub fn as_unbuffered_mut(&mut self) -> Option<&mut unbuffered::UnbufferedConn> {
         match self {

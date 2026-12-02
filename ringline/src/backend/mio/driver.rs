@@ -411,8 +411,9 @@ pub(crate) struct Driver {
     /// that feeds it instead of leaving its future parked forever.
     pub(crate) forward_feeder: Vec<Option<u32>>,
     /// Sources held because their sink hit `forward_hold_cap`: the source's
-    /// `Recv` is not armed (`arm_recv`). Nothing reports the sink draining, so the loop keeps the list
-    /// and `drain_forward_resumes` resumes each source once its sink has.
+    /// `Recv` is not armed (`arm_recv`). Nothing reports the sink draining,
+    /// so the loop keeps the list and `drain_forward_resumes` resumes each
+    /// source once its sink has.
     pub(crate) forward_resume: Vec<u32>,
     /// Membership flag for `forward_resume` (no duplicate entries).
     pub(crate) forward_resume_flag: Vec<bool>,
@@ -1514,10 +1515,10 @@ impl Driver {
     ///
     /// Two callers need this. A forward starts after the handler parsed a
     /// length header, so the body bytes that arrived with the header are
-    /// already in the accumulator and are the front of the forward. And a TLS
-    /// source has no other route: `feed_tls_recv_mio` decrypts into the
-    /// accumulator, so forwarded plaintext is collected from there rather than
-    /// from the socket read.
+    /// already in the accumulator and are the front of the forward. And every
+    /// later byte reaches the accumulator first: a plaintext source's `Recv`
+    /// writes there, and a TLS source's plaintext goes there through
+    /// `feed_tls_received_mio`.
     ///
     /// Returns the settled result if the forward ended here, so the caller can
     /// wake the waiting task.

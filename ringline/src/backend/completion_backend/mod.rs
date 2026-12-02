@@ -41,8 +41,7 @@
 //!    descriptor: no `read`, `write`, `poll`, `getsockopt` or `close`.
 //!    Exception: the mio driver writes, shuts down, sets `SO_LINGER`, polls
 //!    and reads `SO_SNDBUF` on its streams' descriptors, plaintext and TLS,
-//!    through
-//!    `BackendConn::fd`. This is safe only for `MioBackend`, whose
+//!    through `BackendConn::fd`. This is safe only for `MioBackend`, whose
 //!    descriptors stay open until it runs their `Close`; the driver drops its
 //!    copy of the descriptor when it submits the `Close`.
 //! 7. [`F_MORE`] and [`F_EOF`] are hints. A backend is free never to set

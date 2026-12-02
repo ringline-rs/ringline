@@ -7,8 +7,8 @@
 //! differs.
 //!
 //! Each function hides which record layer is compiled in from
-//! `backend/mio/{event_loop,driver}.rs` and `handler.rs`. The buffered halves live in
-//! [`super::buffered`] under `*_buffered` names.
+//! `backend/mio/{event_loop,driver}.rs` and `handler.rs`. The buffered
+//! halves live in [`super::buffered`] under `*_buffered` names.
 //!
 //! **Never drive the state machine to "flush" leftovers after encrypting or
 //! queueing an alert.** rustls' `write_fragments` drains `sendable_tls` into
