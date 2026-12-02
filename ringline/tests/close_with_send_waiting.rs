@@ -12,6 +12,7 @@ use std::future::Future;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::os::fd::AsRawFd;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -25,6 +26,21 @@ const REPLY: usize = 8 << 20;
 /// process of its own, so the flag is the test's; under `cargo test`
 /// another test in this binary can set it.
 static WAITED: AtomicBool = AtomicBool::new(false);
+
+/// Why the server's send of the reply was refused, if it was, for the
+/// client's failure message.
+static REFUSED: Mutex<Option<String>> = Mutex::new(None);
+
+/// Queue the reply, recording a refusal.
+fn send_reply(conn: &mut Connection) -> Option<ringline::SendCompletion> {
+    match conn.send(&vec![7u8; REPLY]) {
+        Ok(sent) => Some(sent),
+        Err(e) => {
+            *REFUSED.lock().unwrap() = Some(e.to_string());
+            None
+        }
+    }
+}
 
 /// Reads one `\n`-terminated request, queues the reply, and then reads
 /// again: the read ends with the peer's FIN or an error.
@@ -42,9 +58,9 @@ impl AsyncEventHandler for BigReply {
             if n == 0 {
                 return;
             }
-            let sent = conn.send(&vec![7u8; REPLY]);
+            let sent = send_reply(&mut conn);
             let _ = conn.with_data(|d| ParseResult::Consumed(d.len())).await;
-            if sent.is_ok_and(|s| s.waited_for_room()) {
+            if sent.is_some_and(|s| s.waited_for_room()) {
                 WAITED.store(true, Ordering::SeqCst);
             }
         }
@@ -71,7 +87,7 @@ impl AsyncEventHandler for AwaitedReply {
             if n == 0 {
                 return;
             }
-            if let Ok(mut sent) = conn.send(&vec![7u8; REPLY]) {
+            if let Some(mut sent) = send_reply(&mut conn) {
                 let _ = (&mut sent).await;
                 if sent.waited_for_room() {
                     WAITED.store(true, Ordering::SeqCst);
@@ -100,7 +116,7 @@ impl AsyncEventHandler for ReplyAndClose {
                 })
                 .await;
             if n > 0 {
-                let _ = conn.send(&vec![7u8; REPLY]);
+                let _ = send_reply(&mut conn);
             }
         }
     }
@@ -120,7 +136,10 @@ fn launch<H: AsyncEventHandler>() -> (
         .pin_to_core(false)
         .sq_entries(64)
         .max_connections(16)
-        .send_pool(16, 16448)
+        // A copied send takes send-pool slots for all its bytes at once on
+        // io_uring, which refuses one wider than the pool: room for the
+        // reply.
+        .send_pool(1024, 16448)
         .build()
         .expect("valid config");
     let (runtime, handles) = RinglineBuilder::new(config)
@@ -149,9 +168,15 @@ fn read_reply(client: &mut TcpStream) {
     let mut got = 0;
     while got < REPLY {
         match client.read(&mut buf) {
-            Ok(0) => panic!("EOF after {got} of {REPLY} bytes"),
+            Ok(0) => panic!(
+                "EOF after {got} of {REPLY} bytes; the server's send: {:?}",
+                REFUSED.lock().unwrap()
+            ),
             Ok(n) => got += n,
-            Err(e) => panic!("read after {got} of {REPLY} bytes: {e}"),
+            Err(e) => panic!(
+                "read after {got} of {REPLY} bytes: {e}; the server's send: {:?}",
+                REFUSED.lock().unwrap()
+            ),
         }
     }
 }
