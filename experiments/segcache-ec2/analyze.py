@@ -33,6 +33,9 @@ final = [l["final_stop"] for l in lines if "final_stop" in l]
 # A server's shutdown summary arrives in the reply that stopped it: the next
 # run's start, or the final stop.
 replies = [r["start_reply"] for r in runs[1:]] + final
+# A run with no later reply (a truncated file) has no summary and is invalid.
+for r in runs:
+    r["misses"], r["send_failed"] = -1, -1
 for r, reply in zip(runs, replies):
     words = reply.split()
     r["misses"], r["send_failed"] = (int(words[-2]), int(words[-1])) if len(words) >= 3 else (-1, -1)
@@ -78,7 +81,12 @@ for (w, s), rs in sorted(cells.items()):
         vals = [m[k] for _, m in rs]
         med = statistics.median(vals)
         h = abs(statistics.median(vals[:half]) - statistics.median(vals[half:])) / 2 / med if half else float("nan")
-        worst = max(worst, h)
+        # A cell with one valid run has no spread estimate; it fails the gate.
+        worst = max(worst, h) if half else float("inf")
         print(f"| {w} | {s} | {len(rs)} | {k} | {med:.3f} | {h * 100:.2f}% |")
 print()
+if not cells:
+    print("no valid runs")
+    sys.exit(1)
 print(f"largest h: {worst * 100:.2f}% ({'under' if worst < 0.025 else 'NOT under'} 2.5%)")
+sys.exit(0 if worst < 0.025 else 1)
