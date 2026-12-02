@@ -59,10 +59,13 @@ cd /home/anvil
   echo "logical_block_size=$(cat $q/logical_block_size) write_cache=[$(cat $q/write_cache)] fua=$(cat $q/fua) scheduler=$(cat $q/scheduler)"
   tar xzf bench-bins.tgz && chmod +x out/*
   : > disk-results.jsonl
-  command -v nvme >/dev/null || sudo apt-get install -y -qq nvme-cli >/dev/null 2>&1
-  duw() { sudo nvme smart-log /dev/nvme0 -o json 2>/dev/null | sed -n 's/.*"data_units_written" *: *\([0-9]*\).*/\1/p'; }
+  command -v nvme >/dev/null || sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nvme-cli 2>&1 | tail -3
+  echo "nvme-cli: $(command -v nvme) $(nvme version 2>&1 | head -1)"
+  # nvme-cli prints `data_units_written : 1,234,567 (632.10 GB)`; keep the
+  # digits before the parenthesis.
+  duw() { sudo nvme smart-log /dev/nvme0 2>/dev/null | awk -F: '/^data_units_written/ { split($2, a, "("); gsub(/[^0-9]/, "", a[1]); print a[1] }'; }
   duw0=$(duw)
-  [ -n "$duw0" ] || { echo "GUARD: cannot read SMART data_units_written"; exit 1; }
+  [ -n "$duw0" ] || { echo "GUARD: cannot read SMART data_units_written"; sudo nvme smart-log /dev/nvme0 2>&1 | head -20; exit 1; }
   limit=$(( duw0 + {write_budget_gb} * 1000000000 / 512000 ))
   echo "data_units_written start=$duw0 limit=$limit"
   common="--block-size {block_size} --span {span} --warmup {warmup} --duration {duration}"
