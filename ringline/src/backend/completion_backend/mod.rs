@@ -75,6 +75,12 @@
 //! runs the suite through `contract_tests!` with its own harness.
 //! `test_backend::TestBackend` is a scripted backend that meets the contract
 //! and runs the suite in several completion orders.
+//!
+//! # Backends
+//!
+//! `mio_backend::MioBackend` implements the trait over mio's readiness
+//! events, in builds without io_uring, and runs the suite on loopback
+//! sockets.
 
 // No driver calls the trait yet; tests do.
 #![cfg_attr(not(test), allow(dead_code))]
@@ -91,6 +97,10 @@ use crate::RegionId;
 pub(crate) mod contract;
 #[cfg(test)]
 pub(crate) mod test_backend;
+// Uses the mio driver's send helper and selector cfg, so it is compiled
+// where the mio driver is.
+#[cfg(not(has_io_uring))]
+pub(crate) mod mio_backend;
 
 /// One operation on a registered descriptor.
 ///
@@ -118,7 +128,10 @@ pub(crate) enum Op<F> {
         iov: *const libc::iovec,
         iovcnt: u32,
     },
-    /// Complete with 0 when the socket can take more bytes.
+    /// Complete with 0 when the socket can take more bytes, or with a
+    /// negated errno when it has an error or is shut down in both
+    /// directions (`-EPIPE` when no error is recorded). After only a local
+    /// `ShutdownWrite`, Linux completes it with 0 and macOS with `-EPIPE`.
     Writable { fd: F },
     /// Complete with 0 when the peer has finished or reset its side and no
     /// bytes are waiting. When bytes are waiting, complete with 1 at once, or
@@ -126,6 +139,8 @@ pub(crate) enum Op<F> {
     /// driver arms a `Recv`, not another `Hangup`. The driver submits it while
     /// no `Recv` is in flight, so it sees a peer that leaves while nothing
     /// reads.
+    /// Completing does not consume the socket's pending error; a following
+    /// `Recv` reports it after any bytes received before the error.
     Hangup { fd: F },
     /// Connect a socket registered unconnected. Result: 0 or a negated errno
     /// such as `-ECONNREFUSED`.

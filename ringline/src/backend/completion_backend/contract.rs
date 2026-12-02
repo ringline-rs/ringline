@@ -101,6 +101,7 @@ macro_rules! contract_tests {
             hangup_reports_bytes_with_1_or_waits_for_the_fin,
             recv_reports_a_peer_reset,
             hangup_completes_with_0_on_a_peer_reset,
+            recv_after_a_hangup_on_a_peer_reset_reports_the_reset,
             connect_reaches_a_listener,
             connect_reports_a_refusal,
             completions_may_arrive_in_any_order,
@@ -545,6 +546,34 @@ pub(crate) fn hangup_completes_with_0_on_a_peer_reset<H: Harness>(h: &mut H) {
     h.peer_reset(&mut b, &mut peer);
     wait_for(h, &mut b, &mut out, no_pump, |o| has(o, 1));
     assert_eq!(find(&out, 1).1.result, 0, "{out:?}");
+    finish(b, &mut out);
+}
+
+/// A `Hangup` that completes on a peer reset leaves the socket's error for
+/// the `Recv` after it, which fails with `-ECONNRESET`.
+pub(crate) fn recv_after_a_hangup_on_a_peer_reset_reports_the_reset<H: Harness>(h: &mut H) {
+    let mut buf = [0u8; 16];
+    let mut out = Vec::new();
+    let mut b = h.setup();
+    let (fd, mut peer) = h.stream(&mut b);
+    unsafe { b.submit(Op::Hangup { fd }, 1).unwrap() };
+    b.poll(&mut out).unwrap();
+    h.peer_reset(&mut b, &mut peer);
+    wait_for(h, &mut b, &mut out, no_pump, |o| has(o, 1));
+    assert_eq!(find(&out, 1).1.result, 0, "{out:?}");
+    unsafe {
+        b.submit(
+            Op::Recv {
+                fd,
+                buf: buf.as_mut_ptr(),
+                len: 16,
+            },
+            2,
+        )
+        .unwrap()
+    };
+    wait_for(h, &mut b, &mut out, no_pump, |o| has(o, 2));
+    assert_eq!(find(&out, 2).1.result, -libc::ECONNRESET, "{out:?}");
     finish(b, &mut out);
 }
 
