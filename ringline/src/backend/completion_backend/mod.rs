@@ -128,7 +128,9 @@ pub(crate) enum Op<F> {
         iov: *const libc::iovec,
         iovcnt: u32,
     },
-    /// Complete with 0 when the socket can take more bytes.
+    /// Complete with 0 when the socket can take more bytes, or with a
+    /// negated errno when it has an error or can send no more (`-EPIPE`
+    /// when no error is recorded).
     Writable { fd: F },
     /// Complete with 0 when the peer has finished or reset its side and no
     /// bytes are waiting. When bytes are waiting, complete with 1 at once, or
@@ -137,7 +139,7 @@ pub(crate) enum Op<F> {
     /// no `Recv` is in flight, so it sees a peer that leaves while nothing
     /// reads.
     /// Completing does not consume the socket's pending error; a following
-    /// `Recv` reports it.
+    /// `Recv` reports it after any bytes received before the error.
     Hangup { fd: F },
     /// Connect a socket registered unconnected. Result: 0 or a negated errno
     /// such as `-ECONNREFUSED`.

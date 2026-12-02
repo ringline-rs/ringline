@@ -16,17 +16,18 @@
 //! - `Send` and `SendV` write until every byte is taken; a remainder waits
 //!   inside the backend for writable (contract 4).
 //! - `Writable`, while the writable flag is set, probes with
-//!   `poll(POLLOUT)` and a zero timeout: `POLLOUT` completes it with 0,
-//!   `POLLERR` or `POLLHUP` with the socket's error (`-EPIPE` when there is
-//!   none), and neither clears the flag to wait for a writable event.
+//!   `poll(POLLOUT)` and a zero timeout: `POLLERR` or `POLLHUP` completes it
+//!   with the socket's error (`-EPIPE` when there is none), even with
+//!   `POLLOUT` set; `POLLOUT` alone completes it with 0; neither clears the
+//!   flag to wait for a writable event.
 //! - `Hangup` peeks one byte with `MSG_PEEK`: a byte completes it with 1
 //!   and leaves the bytes for the next `Recv`, end of stream with 0, and a
 //!   reset or other error with 0. mio's read-closed and error events set
 //!   the readable flag, so the peek runs after a FIN or reset arrives.
-//! - A socket error that a `Hangup` peek or a `Writable` probe reads is
-//!   cleared in the kernel by that read (the peek clears it on Linux, not
-//!   on macOS; reading `SO_ERROR` clears it on both), so the backend keeps
-//!   it and completes the next `Recv` with it.
+//! - A socket error that a `Hangup` peek or a `Writable` probe reads may
+//!   have been cleared by that read (`SO_ERROR` always, a peek on Linux),
+//!   so the backend keeps it, and a following `Recv` reports it after any
+//!   bytes received before the error.
 //! - `Connect` calls `connect(2)` and, when it is in progress, reads
 //!   `SO_ERROR` once the socket is writable. There is no connect timeout;
 //!   a caller that wants a timeout submits `Close`.
@@ -169,7 +170,9 @@ struct Slot {
     /// A send-side system call may succeed without `EAGAIN`.
     writable: bool,
     /// A socket error read by a `Hangup` peek or a `Writable` probe, which
-    /// cleared it in the kernel; the next `Recv` completes with it.
+    /// the read may have cleared (`SO_ERROR` always, a peek on Linux); a
+    /// following `Recv` reports it after any bytes received before the
+    /// error.
     pending_error: Option<i32>,
     /// `connect(2)` returned `EINPROGRESS`; the result is read on writable.
     connecting: bool,
@@ -454,21 +457,10 @@ impl MioBackend {
         let mut done = Vec::new();
         while let Some(p) = s.recv.front() {
             let (ud, op) = (p.user_data, p.op);
-            // An error that a `Hangup` peek or a `Writable` probe read from
-            // the socket, which the read cleared there: report it here.
-            if let Some(e) = s.pending_error {
-                let result = match op {
-                    Op::Hangup { .. } => 0,
-                    _ => {
-                        s.pending_error = None;
-                        -e
-                    }
-                };
-                s.recv.pop_front();
-                done.push((ud, result));
-                continue;
-            }
-            if !s.readable {
+            // With an error stored, the call runs even without the flag: it
+            // returns bytes received before the error, or finds none and
+            // the stored error is reported instead.
+            if !s.readable && s.pending_error.is_none() {
                 break;
             }
             let r = match op {
@@ -492,30 +484,39 @@ impl MioBackend {
                 }
                 _ => unreachable!("only receive-side operations are queued here"),
             };
-            let result = if r >= 0 {
-                match op {
-                    // 1: bytes are waiting; 0: the FIN with none waiting.
-                    Op::Hangup { .. } => (r > 0) as i32,
-                    _ => r as i32,
-                }
+            let hangup = matches!(op, Op::Hangup { .. });
+            let result = if r > 0 {
+                // Bytes come before a stored error, which stays stored.
+                if hangup { 1 } else { r as i32 }
             } else {
-                let e = errno();
+                let e = if r == 0 { 0 } else { errno() };
                 if e == libc::EINTR {
                     continue;
                 }
                 if would_block(e) {
                     s.readable = false;
-                    break;
                 }
-                match op {
+                if e == 0 || would_block(e) {
+                    match s.pending_error {
+                        // A `Hangup` leaves the stored error for the `Recv`.
+                        Some(_) if hangup => 0,
+                        Some(stored) => {
+                            s.pending_error = None;
+                            -stored
+                        }
+                        None if would_block(e) => break,
+                        // End of stream.
+                        None => 0,
+                    }
+                } else if hangup {
                     // A reset or another error: the peer is gone. Linux
                     // clears the socket's error on the peek, so it is kept
                     // for the next `Recv`.
-                    Op::Hangup { .. } => {
-                        s.pending_error = Some(e);
-                        0
-                    }
-                    _ => -e,
+                    s.pending_error = Some(e);
+                    0
+                } else {
+                    s.pending_error = None;
+                    -e
                 }
             };
             s.recv.pop_front();
@@ -576,8 +577,9 @@ impl MioBackend {
                         break;
                     }
                     // The flag says only that no write has seen `EAGAIN`
-                    // since the last writable event. Linux reports POLLOUT
-                    // above a low-water mark, so the probe decides.
+                    // since registration or the last writable event. Linux
+                    // reports POLLOUT above a low-water mark, so the backend
+                    // probes with poll(2).
                     let mut pfd = libc::pollfd {
                         fd,
                         events: libc::POLLOUT,
@@ -1696,24 +1698,9 @@ mod tests {
         finish(b, &mut out);
     }
 
-    /// `Writable` on a socket the peer has reset completes with
-    /// `-ECONNRESET`. Its probe reads `SO_ERROR`, which clears the error in
-    /// the kernel, and the next `Recv` still reports it.
-    #[test]
-    fn writable_after_a_peer_reset_reports_it_and_leaves_it_for_recv() {
-        let mut buf = [0u8; 16];
-        let mut out = Vec::new();
-        let mut h = MioHarness::new();
-        let mut b = h.setup();
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let (server, _) = listener.accept().unwrap();
-        let watch = client.try_clone().unwrap();
-        let fd = b.register(client.into(), FdKind::Stream).unwrap();
-        let mut peer = MioPeer::Stream(Some(server));
-        h.peer_reset(&mut b, &mut peer);
-        // Wait for the reset to arrive, watching through a duplicate with
-        // poll(2), which reads no error.
+    /// Wait until poll(2) on `watch`, a duplicate of a registered socket,
+    /// reports `POLLERR` or `POLLHUP`. poll(2) reads no socket error.
+    fn wait_for_hangup(watch: &TcpStream) {
         let end = Instant::now() + DEADLINE;
         loop {
             let mut pfd = libc::pollfd {
@@ -1724,14 +1711,30 @@ mod tests {
             // SAFETY: one valid `pollfd`.
             unsafe { libc::poll(&mut pfd, 1, 10) };
             if pfd.revents & (libc::POLLERR | libc::POLLHUP) != 0 {
-                break;
+                return;
             }
-            assert!(Instant::now() < end, "the reset did not arrive");
+            assert!(Instant::now() < end, "no POLLERR or POLLHUP");
         }
-        // SAFETY: `buf` outlives the backend.
-        unsafe { b.submit(Op::Writable { fd }, 1).unwrap() };
-        wait_until(&mut b, &mut out, || {}, |o| has(o, 1));
-        assert_eq!(result(&out, 1), -libc::ECONNRESET);
+    }
+
+    /// A registered stream whose peer wrote `data` and then reset the
+    /// connection, once the reset has arrived, and a duplicate of it that
+    /// the caller drops after draining the backend.
+    fn reset_stream(h: &mut MioHarness, b: &mut MioBackend, data: &[u8]) -> (MioFd, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        server.write_all(data).unwrap();
+        let watch = client.try_clone().unwrap();
+        let fd = b.register(client.into(), FdKind::Stream).unwrap();
+        let mut peer = MioPeer::Stream(Some(server));
+        h.peer_reset(b, &mut peer);
+        wait_for_hangup(&watch);
+        (fd, watch)
+    }
+
+    fn submit_recv(b: &mut MioBackend, fd: MioFd, buf: &mut [u8; 16], ud: u64) {
+        // SAFETY: each caller's `buf` outlives its backend.
         unsafe {
             b.submit(
                 Op::Recv {
@@ -1739,14 +1742,113 @@ mod tests {
                     buf: buf.as_mut_ptr(),
                     len: 16,
                 },
-                2,
+                ud,
             )
             .unwrap();
         }
+    }
+
+    /// Submit `op`, which names no memory, and return its result.
+    fn run_op(b: &mut MioBackend, out: &mut Vec<Completion>, op: Op<MioFd>, ud: u64) -> i32 {
+        // SAFETY: the callers pass operations that name no memory.
+        unsafe { b.submit(op, ud).unwrap() };
+        wait_until(b, out, || {}, |o| has(o, ud));
+        result(out, ud)
+    }
+
+    /// `Writable` on a socket the peer has reset completes with
+    /// `-ECONNRESET`. Its probe reads `SO_ERROR`, which clears the error in
+    /// the kernel, and the next `Recv` still reports it.
+    #[test]
+    fn writable_after_a_peer_reset_reports_it_and_leaves_it_for_recv() {
+        let mut buf = [0u8; 16];
+        let mut out = Vec::new();
+        let mut h = MioHarness::new();
+        let mut b = h.setup();
+        let (fd, watch) = reset_stream(&mut h, &mut b, b"");
+        assert_eq!(
+            run_op(&mut b, &mut out, Op::Writable { fd }, 1),
+            -libc::ECONNRESET
+        );
+        submit_recv(&mut b, fd, &mut buf, 2);
         wait_until(&mut b, &mut out, || {}, |o| has(o, 2));
         assert_eq!(result(&out, 2), -libc::ECONNRESET);
-        drop(watch);
         finish(b, &mut out);
+        drop(watch);
+    }
+
+    /// Bytes received before a reset come before its error, also when a
+    /// `Writable` probe has stored the error: a `Hangup` with the bytes
+    /// buffered completes with 1, a `Recv` returns the bytes, and the next
+    /// `Recv` the error.
+    #[test]
+    fn bytes_received_before_a_reset_come_before_its_stored_error() {
+        let mut buf = [0u8; 16];
+        let mut buf2 = [0u8; 16];
+        let mut out = Vec::new();
+        let mut h = MioHarness::new();
+        let mut b = h.setup();
+        let (fd, watch) = reset_stream(&mut h, &mut b, b"hello");
+        assert_eq!(
+            run_op(&mut b, &mut out, Op::Writable { fd }, 1),
+            -libc::ECONNRESET
+        );
+        assert_eq!(run_op(&mut b, &mut out, Op::Hangup { fd }, 2), 1);
+        submit_recv(&mut b, fd, &mut buf, 3);
+        wait_until(&mut b, &mut out, || {}, |o| has(o, 3));
+        assert_eq!(result(&out, 3), 5);
+        assert_eq!(&buf[..5], b"hello");
+        submit_recv(&mut b, fd, &mut buf2, 4);
+        wait_until(&mut b, &mut out, || {}, |o| has(o, 4));
+        assert_eq!(result(&out, 4), -libc::ECONNRESET);
+        finish(b, &mut out);
+        drop(watch);
+    }
+
+    /// A `Hangup` after a `Writable` probe stored a reset's error completes
+    /// with 0 and leaves the error for the `Recv` after it.
+    #[test]
+    fn hangup_after_a_stored_error_leaves_it_for_recv() {
+        let mut buf = [0u8; 16];
+        let mut out = Vec::new();
+        let mut h = MioHarness::new();
+        let mut b = h.setup();
+        let (fd, watch) = reset_stream(&mut h, &mut b, b"");
+        assert_eq!(
+            run_op(&mut b, &mut out, Op::Writable { fd }, 1),
+            -libc::ECONNRESET
+        );
+        assert_eq!(run_op(&mut b, &mut out, Op::Hangup { fd }, 2), 0);
+        submit_recv(&mut b, fd, &mut buf, 3);
+        wait_until(&mut b, &mut out, || {}, |o| has(o, 3));
+        assert_eq!(result(&out, 3), -libc::ECONNRESET);
+        finish(b, &mut out);
+        drop(watch);
+    }
+
+    /// `Writable` after the backend's `ShutdownWrite` and the peer's FIN,
+    /// with no error on the socket, completes with `-EPIPE`.
+    #[test]
+    fn writable_after_both_sides_shut_down_completes_with_epipe() {
+        let mut out = Vec::new();
+        let mut h = MioHarness::new();
+        let mut b = h.setup();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let watch = client.try_clone().unwrap();
+        let fd = b.register(client.into(), FdKind::Stream).unwrap();
+        let mut peer = MioPeer::Stream(Some(server));
+        assert_eq!(run_op(&mut b, &mut out, Op::ShutdownWrite { fd }, 1), 0);
+        h.peer_close(&mut b, &mut peer);
+        wait_for_hangup(&watch);
+        assert_eq!(
+            run_op(&mut b, &mut out, Op::Writable { fd }, 2),
+            -libc::EPIPE
+        );
+        finish(b, &mut out);
+        drop(watch);
+        drop(peer);
     }
 
     /// A waker used after its worker thread has drained and dropped the
