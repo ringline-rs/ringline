@@ -7,8 +7,9 @@
 //! with `contract_tests!(module_name, harness_expression)`, which makes one
 //! `#[test]` per function.
 //!
-//! Every test declares its buffers before the backend, so they outlive it,
-//! and drains the backend before dropping it (contract 8).
+//! Every test declares the buffers its operations name before the backend,
+//! or keeps a later one alive until that operation's completion has been
+//! returned, and drains the backend before dropping it (contract 8).
 //!
 //! A test that a later extension relaxes says so in a `Relaxed when:` line.
 //! The extension changes that test (or runs it only when `caps()` lacks the
@@ -37,6 +38,8 @@ pub(crate) enum PeerState {
 }
 
 /// Sets up one backend and plays the peer of each socket registered with it.
+///
+/// The `peer_*` methods call no `CompletionBackend` method on `b`.
 pub(crate) trait Harness {
     type B: CompletionBackend;
     /// The far end of a registered socket.
@@ -52,6 +55,11 @@ pub(crate) trait Harness {
     fn unconnected(&mut self, b: &mut Self::B) -> (Fd<Self>, libc::sockaddr_storage, u32);
     /// The peer of `fd` after its `Connect` to the listener has completed.
     fn accept(&mut self, b: &mut Self::B, fd: Fd<Self>) -> Self::Peer;
+    /// An unconnected stream socket registered with `b`, and an address
+    /// whose `Connect` is refused. On loopback, hold the client end of an
+    /// established connection and connect to its port, as
+    /// `refusing_port` in `ringline/tests/common/mod.rs` does.
+    fn refusing(&mut self, b: &mut Self::B) -> (Fd<Self>, libc::sockaddr_storage, u32);
     /// A datagram socket registered with `b`, its peer, and the peer's
     /// address for `try_send_to`.
     fn datagram(&mut self, b: &mut Self::B) -> (Fd<Self>, Self::Peer, SocketAddr);
@@ -92,7 +100,9 @@ macro_rules! contract_tests {
             shutdown_write_sends_a_fin_after_earlier_bytes,
             hangup_reports_bytes_with_1_or_waits_for_the_fin,
             recv_reports_a_peer_reset,
+            hangup_completes_with_0_on_a_peer_reset,
             connect_reaches_a_listener,
+            connect_reports_a_refusal,
             completions_may_arrive_in_any_order,
             drain_leaves_nothing_outstanding_or_touched,
             submit_never_asks_for_retry_within_limits,
@@ -502,7 +512,8 @@ pub(crate) fn shutdown_write_sends_a_fin_after_earlier_bytes<H: Harness>(h: &mut
 }
 
 /// With only a `Hangup` armed, bytes from the peer either complete it with
-/// 1 or leave it pending until the FIN, which completes it with 0.
+/// 1 or leave it pending. After the peer's FIN it completes with 0, or with
+/// 1 for the bytes that are still waiting.
 pub(crate) fn hangup_reports_bytes_with_1_or_waits_for_the_fin<H: Harness>(h: &mut H) {
     let mut out = Vec::new();
     let mut b = h.setup();
@@ -518,8 +529,22 @@ pub(crate) fn hangup_reports_bytes_with_1_or_waits_for_the_fin<H: Harness>(h: &m
     } else {
         h.peer_close(&mut b, &mut peer);
         wait_for(h, &mut b, &mut out, no_pump, |o| has(o, 1));
-        assert_eq!(find(&out, 1).1.result, 0, "{out:?}");
+        let r = find(&out, 1).1.result;
+        assert!(r == 0 || r == 1, "{out:?}");
     }
+    finish(b, &mut out);
+}
+
+/// With only a `Hangup` armed, a peer reset completes it with 0.
+pub(crate) fn hangup_completes_with_0_on_a_peer_reset<H: Harness>(h: &mut H) {
+    let mut out = Vec::new();
+    let mut b = h.setup();
+    let (fd, mut peer) = h.stream(&mut b);
+    unsafe { b.submit(Op::Hangup { fd }, 1).unwrap() };
+    b.poll(&mut out).unwrap();
+    h.peer_reset(&mut b, &mut peer);
+    wait_for(h, &mut b, &mut out, no_pump, |o| has(o, 1));
+    assert_eq!(find(&out, 1).1.result, 0, "{out:?}");
     finish(b, &mut out);
 }
 
@@ -593,6 +618,27 @@ pub(crate) fn connect_reaches_a_listener<H: Harness>(h: &mut H) {
     finish(b, &mut out);
 }
 
+/// `Connect` to an address that refuses completes with `-ECONNREFUSED`.
+pub(crate) fn connect_reports_a_refusal<H: Harness>(h: &mut H) {
+    let mut out = Vec::new();
+    let mut b = h.setup();
+    let (fd, addr, addr_len) = h.refusing(&mut b);
+    unsafe {
+        b.submit(
+            Op::Connect {
+                fd,
+                addr: &addr,
+                addr_len,
+            },
+            1,
+        )
+        .unwrap()
+    };
+    wait_for(h, &mut b, &mut out, no_pump, |o| has(o, 1));
+    assert_eq!(find(&out, 1).1.result, -libc::ECONNREFUSED, "{out:?}");
+    finish(b, &mut out);
+}
+
 /// The suite and a driver must not depend on completion order (contract
 /// 5). Each completion's `user_data` matches the buffer it filled.
 pub(crate) fn completions_may_arrive_in_any_order<H: Harness>(h: &mut H) {
@@ -633,7 +679,7 @@ pub(crate) fn completions_may_arrive_in_any_order<H: Harness>(h: &mut H) {
 /// `drain` cancels everything and returns 0 outstanding for a backend that
 /// can cancel synchronously, and no operation writes driver memory
 /// afterwards (contract 8). After `drain` the test only writes from the
-/// peers, which touches no backend method, and drops the backend.
+/// peers, which calls no `CompletionBackend` method, and drops the backend.
 pub(crate) fn drain_leaves_nothing_outstanding_or_touched<H: Harness>(h: &mut H) {
     let mut bufs = [[0xAAu8; 16]; 2];
     let mut out = Vec::new();
@@ -671,7 +717,9 @@ pub(crate) fn drain_leaves_nothing_outstanding_or_touched<H: Harness>(h: &mut H)
     assert_eq!(out.len(), 3, "{out:?}");
     h.peer_write(&mut b, &mut p0, b"late");
     h.peer_write(&mut b, &mut p1, b"late");
-    // Time for a kernel that did not cancel to land the bytes.
+    // A backend whose kernel keeps a cancelled receive armed would write
+    // these bytes into `bufs`. A backend that reads only inside `wait` and
+    // `poll` cannot fail this check.
     std::thread::sleep(QUIET);
     drop(b);
     assert!(
@@ -921,6 +969,12 @@ impl Harness for TestHarness {
 
     fn accept(&mut self, _b: &mut TestBackend, fd: TestFd) -> TestFd {
         fd
+    }
+
+    fn refusing(&mut self, b: &mut TestBackend) -> (TestFd, libc::sockaddr_storage, u32) {
+        let (fd, addr, len) = self.unconnected(b);
+        b.fail_next(fd, libc::ECONNREFUSED);
+        (fd, addr, len)
     }
 
     fn datagram(&mut self, b: &mut TestBackend) -> (TestFd, TestFd, SocketAddr) {

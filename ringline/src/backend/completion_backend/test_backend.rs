@@ -334,8 +334,8 @@ impl TestBackend {
                 if s.eof || s.reset {
                     Some((0, 0))
                 } else if !s.inbound.is_empty() {
-                    // This backend sees a FIN without reading, but takes the
-                    // option to report bytes as well.
+                    // This backend sees a FIN without reading, and reports
+                    // bytes as well, which the contract allows.
                     Some((1, 0))
                 } else {
                     None
@@ -525,8 +525,9 @@ impl CompletionBackend for TestBackend {
     }
 
     unsafe fn submit(&mut self, op: Op<TestFd>, user_data: u64) -> io::Result<()> {
-        // A slot is free once its completion has been returned (`Limits`).
-        if self.pending.len() + self.ready.len() >= self.limits.max_in_flight {
+        // `ready` is emptied in the same call that fills it, so `pending`
+        // holds every operation whose completion has not been returned.
+        if self.pending.len() >= self.limits.max_in_flight {
             return Err(io::Error::other("in-flight operation limit exceeded"));
         }
         let kind = self.fds[op.fd().0].as_ref().map(|s| s.kind);
