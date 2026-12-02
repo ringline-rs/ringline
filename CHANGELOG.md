@@ -633,7 +633,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   bound passes now resets the connection and fails those sends with
   `ConnectionAborted`; before, the worker made one more non-blocking write
   of what was queued and closed with a FIN. No alert is sent after
-  `shutdown_write`, after `abort`, or after a send failed.
+  `shutdown_write`, after `abort`, or after a send failed. A TLS send made
+  after the alert is queued returns `NotConnected`, as on io_uring;
+  before, it went out ahead of the alert.
 - mio: a connection has one write in progress at a time, of up to 1024
   queued sends; sends queued meanwhile go in the next write, once every
   byte of the current one is in the socket. At worker exit, the queued

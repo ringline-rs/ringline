@@ -3801,6 +3801,43 @@ pub(crate) mod tests {
         assert!(read >= filled, "read {read} of {filled} bytes");
     }
 
+    /// A TLS send made after the close_notify is queued is refused with
+    /// `NotConnected`, as on io_uring: its record would follow the alert,
+    /// and the peer discards it.
+    #[test]
+    fn a_tls_send_after_the_close_notify_is_queued_is_refused() {
+        let config = test_config();
+        let (mut driver, _wake) = test_driver(&config);
+        let (conn_index, _client) = attach_conn(&mut driver);
+        let idx = conn_index as usize;
+        let conn = token(&driver, conn_index);
+        let mut table = crate::tls::TlsTable::with_listener_configs(
+            config.max_connections,
+            None,
+            None,
+            Vec::new(),
+        );
+        table.insert_for_test(conn_index, handshaked_tls_conn());
+        driver.tls_table = Some(table);
+
+        driver.close_connection(conn_index);
+        assert!(driver.queue_close_notify(conn_index));
+        let ids = bounded_ids(2);
+        let plain = driver.make_ctx().send(conn, b"after the alert");
+        let awaited = driver
+            .make_ctx()
+            .send_awaited(conn, b"after the alert", ids[0]);
+        let bounded = driver
+            .make_ctx()
+            .send_bounded(conn, b"after the alert", ids[1]);
+        for result in [plain, awaited, bounded] {
+            let err = result.expect_err("refused after the alert");
+            assert_eq!(err.kind(), io::ErrorKind::NotConnected, "{err}");
+        }
+        assert_eq!(driver.queued_sends[idx].len(), 1, "only the alert");
+        assert_eq!(driver.send_copy_pool.free_count(), 4, "no permit taken");
+    }
+
     /// The connect-time slot-reuse clear (`start_connect`) disposes of
     /// whatever the previous occupant left queued: permit back, id failed.
     ///

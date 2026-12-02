@@ -706,7 +706,6 @@ pub(crate) struct DriverCtx<'a> {
 
 /// The refusal of a TLS send made after this side's close_notify was queued:
 /// the record would follow the alert, and the peer discards it.
-#[cfg(has_io_uring)]
 pub(crate) fn close_notify_sent_error() -> io::Error {
     io::Error::new(
         io::ErrorKind::NotConnected,
@@ -2853,6 +2852,11 @@ impl<'a> DriverCtx<'a> {
         if let Some(e) = self.send_queues[conn.index as usize].closing_refusal() {
             return Err(e);
         }
+        // As the io_uring `send`: a record queued after the close_notify
+        // would follow the alert, and the peer discards it.
+        if self.backend_conns[conn.index as usize].close_notify_queued {
+            return Err(close_notify_sent_error());
+        }
         // Every non-waiting mio send comes through here and is queued in
         // order on the connection, so each is refused behind a waiting one,
         // guards included. `forward_to_conn` queues its chunks from the event loop
@@ -2944,6 +2948,9 @@ impl<'a> DriverCtx<'a> {
         // still queued).
         if let Some(e) = self.send_queues[conn.index as usize].closing_refusal() {
             return Err(e);
+        }
+        if self.backend_conns[conn.index as usize].close_notify_queued {
+            return Err(close_notify_sent_error());
         }
 
         let idx = conn.index as usize;
