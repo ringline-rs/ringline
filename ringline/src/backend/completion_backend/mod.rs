@@ -136,6 +136,8 @@ pub(crate) enum Op<F> {
     /// driver arms a `Recv`, not another `Hangup`. The driver submits it while
     /// no `Recv` is in flight, so it sees a peer that leaves while nothing
     /// reads.
+    /// Completing does not consume the socket's pending error; a following
+    /// `Recv` reports it.
     Hangup { fd: F },
     /// Connect a socket registered unconnected. Result: 0 or a negated errno
     /// such as `-ECONNREFUSED`.
