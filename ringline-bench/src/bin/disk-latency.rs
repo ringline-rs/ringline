@@ -423,7 +423,7 @@ fn main() {
     };
     // On mio direct I/O runs on the worker's disk-I/O pool, one operation per
     // thread; on io_uring the value is unused.
-    builder = builder.disk_io_threads(args.qd as usize);
+    builder = builder.disk_io_threads(args.qd);
     let config = builder
         // The tasks plus `on_start`'s.
         .standalone_task_capacity((args.qd as u32 + 1).next_power_of_two().max(16))
