@@ -580,8 +580,8 @@ pub(super) fn encrypt_to_sends_buffered(
 
 // ── Mio backend TLS helpers ─────────────────────────────────────────────
 
-/// Buffered-engine half of [`super::backend_mio::feed_tls_recv_mio`]: feed
-/// received ciphertext into the TLS connection, decrypt plaintext into the
+/// Buffered-engine half of [`super::backend_mio::feed_tls_received_mio`]:
+/// feed received ciphertext into the TLS connection, decrypt plaintext into the
 /// accumulator, and queue any TLS output (handshake responses, alerts) onto
 /// the connection's send FIFO.
 #[cfg(not(has_io_uring))]
@@ -725,7 +725,7 @@ fn drain_tls_output(tls_conn: &mut TlsConn, buf: &mut Vec<u8>) -> io::Result<()>
 #[cfg(not(has_io_uring))]
 pub(super) fn flush_tls_output_mio_direct_buffered(
     tls_table: &mut TlsTable,
-    stream: &mut mio::net::TcpStream,
+    fd: std::os::fd::RawFd,
     conn_index: u32,
 ) {
     let (conn_slot, write_buf) = borrow_conn_and_buf(tls_table, conn_index);
@@ -734,15 +734,7 @@ pub(super) fn flush_tls_output_mio_direct_buffered(
     if drain_tls_output(tls_conn, write_buf).is_err() || write_buf.is_empty() {
         return;
     }
-    let mut offset = 0;
-    while offset < write_buf.len() {
-        match stream.write(&write_buf[offset..]) {
-            Ok(0) => break,
-            Ok(n) => offset += n,
-            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
-            Err(_) => break,
-        }
-    }
+    super::backend_mio::write_best_effort(fd, write_buf);
 }
 
 /// Buffered-engine half of [`super::backend_mio::encrypt_for_send_mio`]:

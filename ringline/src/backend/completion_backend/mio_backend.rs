@@ -100,8 +100,8 @@ const IOV_BATCH: usize = 64;
 /// `--cfg ringline_hangup_staging`, which runs that path on other targets.
 const HANGUP_STAGING: bool = cfg!(any(target_os = "hermit", ringline_hangup_staging));
 
-/// The most bytes a staging `Hangup` reads, the size of the mio driver's
-/// TLS read buffer; the size of the backend's scratch buffer for it.
+/// The most bytes a staging `Hangup` reads, and the size of the backend's
+/// scratch buffer for it.
 const STAGE_LEN: usize = 8 * 1024;
 
 /// Bytes a staging `Hangup` read that no `Recv` has taken yet:

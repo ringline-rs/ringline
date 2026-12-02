@@ -1422,7 +1422,6 @@ fn a_receive_error_puts_the_fatal_alert_in_the_output() {
 /// for: the server's NewSessionTicket is split across 32-byte records, and
 /// only the first has been fed. rustls keeps its offset into the buffer it
 /// was handed.
-#[cfg(has_io_uring)]
 fn client_with_partial_ticket() -> TlsConn {
     let (mut server, mut client) = conn_pair_with_fragment(Some(32));
     let mut accs = AccumulatorTable::new_with_max(4, 64 * 1024, 1 << 20);
@@ -1454,7 +1453,6 @@ fn client_with_partial_ticket() -> TlsConn {
 }
 
 /// Split a buffer of whole TLS records into the records.
-#[cfg(has_io_uring)]
 fn split_records(bytes: &[u8]) -> Vec<&[u8]> {
     let mut records = Vec::new();
     let mut i = 0;
@@ -1469,7 +1467,6 @@ fn split_records(bytes: &[u8]) -> Vec<&[u8]> {
 /// A send while a receive is in flight hands rustls the same unprocessed
 /// bytes as without one. rustls keeps an offset into those bytes for a
 /// partial handshake message; handing it fewer panics in rustls.
-#[cfg(has_io_uring)]
 #[test]
 fn a_send_while_a_receive_is_in_flight_sees_the_partial_message() {
     let mut client = client_with_partial_ticket();
@@ -1487,7 +1484,6 @@ fn a_send_while_a_receive_is_in_flight_sees_the_partial_message() {
 }
 
 /// As for a send, a close_notify while a receive is in flight.
-#[cfg(has_io_uring)]
 #[test]
 fn a_close_notify_while_a_receive_is_in_flight_sees_the_partial_message() {
     let mut client = client_with_partial_ticket();
