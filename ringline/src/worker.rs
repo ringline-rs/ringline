@@ -582,7 +582,9 @@ impl Runtime {
     /// when its acceptor exits: on Linux, for a TCP listener, the kernel
     /// resets the connections in its backlog and refuses new ones. A listener
     /// from [`RinglineBuilder::bind_fd`] keeps listening, and new connections
-    /// wait in its backlog for another process that holds the socket.
+    /// wait in its backlog for another process that holds the socket. The
+    /// socket file of a `bind_unix` listener is removed, if the path still
+    /// names it.
     ///
     /// With the `unstable-accept` feature in `AcceptMode::Merged`, the
     /// workers' listeners are shut down with `SHUT_RD`, and a connection a
@@ -1105,8 +1107,9 @@ impl Drop for Runtime {
         // `shutdown()` is idempotent:
         //   * `shutdown_flag.store(true)` is monotonic — a second store
         //     is a no-op.
-        //   * `ListenerSockets::shut_down` only sets a socket option and
-        //     calls `shutdown(SHUT_RD)`, both of which can repeat.
+        //   * `ListenerSockets::shut_down` sets a socket option, calls
+        //     `shutdown(SHUT_RD)`, and removes a Unix socket file whose
+        //     device and inode still match; all three can repeat.
         //   * `WakeHandle::wake` after the workers have joined goes to an
         //     eventfd (io_uring) or a backend waker (mio) that is still
         //     open but unread, and reports no error.
@@ -1475,13 +1478,17 @@ impl RinglineBuilder {
     /// An existing socket file at the given path is removed before binding
     /// only if nothing is listening on it: the runtime connects to it, and a
     /// refused connection marks it stale. If the connection succeeds, the
-    /// launch fails with `AddrInUse` and the file is left alone. On macOS a
-    /// listener whose backlog is full refuses the connection, so its file
-    /// counts as stale and is removed. A file of
-    /// another type is left in place and the launch fails. At shutdown the
+    /// launch fails with `AddrInUse` and the file is left alone. A listener
+    /// that refuses connections counts as stale and its file is removed: on
+    /// macOS, one whose backlog is full; on any platform, one bound with
+    /// [`defer_listen`](RinglineBuilder::defer_listen) that has not been
+    /// opened yet. A file of another type is left in place and the launch
+    /// fails. When the listener's acceptor exits (at [`Runtime::shutdown`],
+    /// [`Runtime::stop_accepting`], or when every worker has exited), the
     /// runtime removes the socket file it created, provided the path still
     /// names the same file (same device and inode), so a socket another
-    /// process has since bound at the path is not removed. A path
+    /// process has since bound at the path is not removed. To replace a
+    /// running server's socket, remove the file before `launch`. A path
     /// longer than `sun_path` allows (103 bytes on macOS, 107 on Linux) fails
     /// with `InvalidInput`.
     pub fn bind_unix(mut self, path: impl AsRef<Path>) -> Self {
@@ -3391,8 +3398,8 @@ fn probe_unix_socket(storage: &libc::sockaddr_storage, addr_len: u32) -> UnixPro
 /// An existing socket file at `path` is removed only when nothing listens on
 /// it: a nonblocking `connect(2)` that fails with `ECONNREFUSED` marks it
 /// stale (`probe_unix_socket`). A connect that succeeds, or fails with
-/// `EAGAIN` (a full backlog on Linux), fails the bind with `EADDRINUSE` and
-/// removes nothing; any other connect error leaves the file for `bind` to report on.
+/// `EAGAIN` (a full backlog on Linux), returns an `AddrInUse` error before
+/// `bind` and removes nothing; any other connect error leaves the file for `bind` to report on.
 /// A file of any other type is left in place and `bind` fails with
 /// `EADDRINUSE`. A path that does not fit in `sockaddr_un` fails with
 /// `InvalidInput`. After `bind`, the file's device and inode are recorded so

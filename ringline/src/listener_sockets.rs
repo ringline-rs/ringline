@@ -8,8 +8,9 @@
 //!
 //! Shutdown does not close the sockets. [`ListenerSockets::shut_down`] stops
 //! them accepting (except a socket from `RinglineBuilder::bind_fd`, which
-//! stays listening), `RuntimeShutdown` and the gates drop their `Arc`s, and
-//! the sockets close when the threads accepting on them exit.
+//! stays listening) and removes the socket file of a `bind_unix` listener,
+//! `RuntimeShutdown` and the gates drop their `Arc`s, and the sockets close
+//! when the threads accepting on them exit.
 
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
@@ -79,7 +80,8 @@ impl ListenerSockets {
 
     /// Stop every socket accepting connections, leaving the fds open, except a
     /// socket from `RinglineBuilder::bind_fd`, which is left listening.
-    /// Idempotent.
+    /// Removes the Unix socket file this listener bound, if the path still
+    /// has the device and inode recorded at bind. Idempotent.
     ///
     /// On Linux `shutdown(SHUT_RD)` on a listening socket fails a multishot
     /// accept armed on it and takes the socket out of the listening state.

@@ -593,13 +593,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
-- **Breaking:** `bind_unix` no longer replaces the socket of a live server: it connects to
-  an existing socket file first, removes it only when the connection is
-  refused (a stale file), and otherwise fails the launch with `AddrInUse`.
-  On macOS a listener whose backlog is full also refuses, so its file is
-  still removed. (#1040)
-  The runtime now removes the socket file it created at shutdown, if the
-  path still names the file it bound.
+- **Breaking:** `bind_unix` no longer replaces the socket of a live server.
+  It connects to an existing socket file first, removes the file only when
+  the connection is refused (a stale file), and otherwise fails the launch
+  with `AddrInUse`. A listener that refuses connections still counts as
+  stale: on macOS one whose backlog is full, and one bound with
+  `defer_listen` that has not been opened. The runtime now removes the
+  socket file it created when the listener's acceptor exits (at
+  `Runtime::shutdown`, `Runtime::stop_accepting`, or when every worker has
+  exited), if the path still names the file it bound. To replace a running
+  server's socket as before, remove the file before `launch`; the old
+  runtime then leaves the new file in place. (#1040)
 
 - **Breaking:** On Linux, the default worker count, `physical_core_count()`
   and worker pinning count only the CPUs in the process's affinity mask (the
