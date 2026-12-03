@@ -29,9 +29,6 @@ use mio::Interest;
 pub(crate) const MIO_POLL_SELECTOR: bool =
     cfg!(any(target_os = "hermit", mio_unsupported_force_poll_poll));
 
-/// mio token 0 is reserved for the wake pipe.
-pub(crate) const WAKE_TOKEN: mio::Token = mio::Token(0);
-
 /// The kind of operation a completion's `user_data` names, in its top 8
 /// bits. Bits 32 to 55 carry the connection index and bits 0 to 31 the
 /// payload: the `Driver::recv_slots` index for [`UD_RECV`], the
@@ -409,10 +406,8 @@ pub(crate) struct Driver {
     pub(crate) connect_slots_free: Vec<u32>,
     /// The worker's backend. Its `Poll` also carries the sources the driver
     /// handles itself, registered through `MioBackend::registry` with
-    /// tokens below its `managed_tokens`: the wake pipe (`WAKE_TOKEN`),
-    /// connections (`index + 1`) that are connecting, UDP sockets
-    /// (`udp_token_base + i`) and, with the `ringkern` feature on Hermit, the
-    /// completion ring. Their events come back from
+    /// tokens below its `managed_tokens`: UDP sockets (`udp_token_base + i`)
+    /// and, with the `ringkern` feature on Hermit, the completion ring. Their events come back from
     /// `MioBackend::take_raw_events`.
     pub(crate) backend: MioBackend,
     /// Per connection: its stream's state on the backend.
@@ -483,10 +478,6 @@ pub(crate) struct Driver {
     pub(crate) connect_deadlines: Vec<Option<std::time::Instant>>,
     /// TLS handshakes in progress and their deadlines.
     pub(crate) handshake_deadlines: crate::tls::handshake_deadline::HandshakeDeadlines,
-    /// The wake pipe's read end, registered with mio as `WAKE_TOKEN`. Not
-    /// owned: the worker's `WakeHandle` owns it, and `Config::wake_keep_alive`
-    /// holds that handle until the worker exits.
-    pub(crate) wake_pipe_fd: RawFd,
     /// Whether to set TCP_NODELAY on accepted connections.
     pub(crate) tcp_nodelay: bool,
     /// Connections whose teardown has been requested (`close_pending`),
@@ -560,8 +551,7 @@ pub(crate) struct Driver {
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) udp_gro: bool,
     /// First mio token used for UDP sockets. UDP socket `i` has token
-    /// `udp_token_base + i`. Tokens below this are WAKE_TOKEN (0) and
-    /// TCP connections (1..=max_connections).
+    /// `udp_token_base + i`.
     pub(crate) udp_token_base: usize,
 
     // ── Disk I/O pool state ─────────���───────────────────────────────
@@ -747,7 +737,6 @@ impl Driver {
     pub(crate) fn new(
         config: &Config,
         accept_rx: Option<crate::handoff::Receiver<crate::acceptor::AcceptedConn>>,
-        eventfd: RawFd,
         wake_fd: crate::wakeup::WakeFd,
         shutdown_flag: Arc<AtomicBool>,
         resolve_rx: Option<crossbeam_channel::Receiver<crate::resolver::ResolveResponse>>,
@@ -765,6 +754,9 @@ impl Driver {
     ) -> io::Result<Self> {
         let max_conn = config.max_connections as usize;
         let backend = MioBackend::setup(&backend_limits(max_conn))?;
+        // Wakes from other threads end this worker's `wait` from here on,
+        // and one made before now is delivered.
+        wake_fd.install(backend.waker());
         let infer_send_waits = !backend.caps().contains(Caps::SEND_WAITED);
 
         let tls_table = {
@@ -794,9 +786,8 @@ impl Driver {
             }
         };
 
-        // UDP token range starts after WAKE_TOKEN (0) and TCP connections
-        // (1..=max_connections).
-        let udp_token_base = max_conn + 2;
+        // The UDP sockets are the only sources with low tokens.
+        let udp_token_base = 0;
 
         // Bind UDP sockets and register with mio poll.
         //
@@ -864,11 +855,8 @@ impl Driver {
             accept_rx,
             accept_state: config.accept_state.clone(),
             worker_index: config.worker_index,
-            // The pipe's WRITE end: handed to worker-pool threads (disk I/O,
-            // resolver, spawner) so their completion wakes actually reach
-            // this worker. `eventfd` is the READ end (polled by the loop) —
-            // it used to be wrapped here, making every pool wake an EBADF
-            // no-op observed only at the poll timeout (~10 ms).
+            // Handed to worker-pool threads (disk I/O, resolver, spawner) so
+            // their completion wakes reach this worker.
             wake_handle: wake_fd,
             disk_io_wake_pending: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
@@ -914,7 +902,6 @@ impl Driver {
                 config.tls_handshake_timeout,
                 config.max_connections,
             ),
-            wake_pipe_fd: eventfd,
             tcp_nodelay: config.tcp_nodelay,
             forward_conn: (0..max_conn).map(|_| None).collect(),
             forward_done: vec![None; max_conn],
@@ -2488,16 +2475,14 @@ pub(crate) mod tests {
     /// Build a `Driver` with no acceptor, resolver, spawner, blocking or
     /// disk-I/O plumbing — every optional subsystem is `None`.
     ///
-    /// The returned `WakeHandle` owns both ends of the wake pipe and must be
-    /// bound for the lifetime of the driver
-    /// (`let (mut driver, _wake) = test_driver(&config);`); dropping it closes
-    /// the read end the driver holds.
+    /// The returned `WakeHandle` owns what the driver's `WakeFd` points to
+    /// and must be bound for the lifetime of the driver
+    /// (`let (mut driver, _wake) = test_driver(&config);`).
     fn test_driver(config: &Config) -> (Driver, crate::wakeup::WakeHandle) {
-        let (read_fd, handle) = crate::wakeup::create_wake_fd().expect("wake fd");
+        let ((), handle) = crate::wakeup::create_wake_fd().expect("wake fd");
         let driver = Driver::new(
             config,
             None,
-            read_fd,
             handle.as_wake_fd(),
             Arc::new(AtomicBool::new(false)),
             None,

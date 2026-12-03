@@ -1753,7 +1753,6 @@ impl RinglineBuilder {
                         &config,
                         handler,
                         accept_rx,
-                        eventfd.0,
                         eventfd.1,
                         shutdown_flag,
                         resolve_rx,
@@ -1869,7 +1868,7 @@ impl RinglineBuilder {
                 Config,
                 Option<crate::handoff::Receiver<crate::acceptor::AcceptedConn>>,
                 Option<crate::handoff::Receiver<crate::park::ParkedFd>>,
-                (RawFd, crate::wakeup::WakeFd),
+                (crate::wakeup::WakeSource, crate::wakeup::WakeFd),
                 Arc<AtomicBool>,
                 Option<crossbeam_channel::Receiver<crate::resolver::ResolveResponse>>,
                 Option<crossbeam_channel::Sender<crate::resolver::ResolveResponse>>,
@@ -2015,8 +2014,9 @@ impl RinglineBuilder {
                 crate::wakeup::create_wake_fd().map_err(crate::error::Error::Io)?;
             worker_txs.push(tx);
             worker_rxs.push(rx);
-            // Not owning: `wake_handle` owns the read side (the eventfd on
-            // io_uring, the pipe's read end on mio) and closes it.
+            // Not owning: on io_uring `wake_handle` owns the eventfd and
+            // closes it. On mio there is nothing to pass: the worker installs
+            // its backend's waker into `wake_handle`.
             worker_eventfds.push(read_fd);
             worker_wake_fds.push(wake_handle.as_wake_fd());
             worker_wake_handles.push(wake_handle);
@@ -2234,9 +2234,9 @@ impl RinglineBuilder {
                 .collect();
             config.merged_accept_live = merged_live.clone();
             // The worker's hold on every wake fd: `config` lives in the worker
-            // thread until it exits. Its event loop reads its own wake fd by
-            // number (the eventfd on io_uring, the pipe's read end on mio), and
-            // in merged accept mode (io_uring) it wakes peers.
+            // thread until it exits. On io_uring its event loop reads its own
+            // eventfd by number, and in merged accept mode it wakes peers. On
+            // mio its driver installs its backend's waker through a `WakeFd`.
             config.wake_keep_alive = Some(wake_keep_alive.clone());
             config.runtime_shutdown = Some(runtime_shutdown.clone());
             config.accept_state = Some(Arc::clone(&runtime_shutdown.accept));

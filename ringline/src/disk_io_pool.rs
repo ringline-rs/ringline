@@ -264,34 +264,30 @@ mod tests {
 
     use super::wake_coalesced;
 
-    /// Bytes waiting in the non-blocking read end `fd`, drained.
-    fn drain(fd: std::os::fd::RawFd) -> usize {
-        let mut total = 0;
-        let mut buf = [0u8; 64];
-        loop {
-            let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
-            if n <= 0 {
-                return total;
-            }
-            total += n as usize;
-        }
-    }
-
-    /// A burst of completions writes the wake pipe once; after the worker
-    /// clears the flag, the next completion writes again.
+    /// A burst of completions wakes the worker once; after the worker clears
+    /// the flag, the next completion wakes it again. No worker installs a
+    /// waker, so the handle counts the wakes.
     #[test]
-    fn a_burst_of_completions_writes_the_wake_pipe_once() {
-        let (read_fd, handle) = crate::wakeup::create_wake_fd().expect("wake fd");
+    fn a_burst_of_completions_wakes_the_worker_once() {
+        let ((), handle) = crate::wakeup::create_wake_fd().expect("wake fd");
         let wake = handle.as_wake_fd();
         let pending = AtomicBool::new(false);
         for _ in 0..5 {
             wake_coalesced(&pending, &wake);
         }
-        assert_eq!(drain(read_fd), 1, "five completions, one write");
+        assert_eq!(handle.take_early_wakes(), 1, "five completions, one wake");
         wake_coalesced(&pending, &wake);
-        assert_eq!(drain(read_fd), 0, "the flag is still set: no write");
+        assert_eq!(
+            handle.take_early_wakes(),
+            0,
+            "the flag is still set: no wake"
+        );
         pending.store(false, Ordering::Release);
         wake_coalesced(&pending, &wake);
-        assert_eq!(drain(read_fd), 1, "a completion after the clear writes");
+        assert_eq!(
+            handle.take_early_wakes(),
+            1,
+            "a completion after the clear wakes"
+        );
     }
 }

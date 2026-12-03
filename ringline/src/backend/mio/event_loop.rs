@@ -1,7 +1,7 @@
 //! Mio backend event loop — readiness-based I/O dispatch.
 
 use std::io;
-use std::os::fd::{FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{FromRawFd, OwnedFd};
 use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,7 +23,7 @@ use crate::backend::completion_backend::{Completion, CompletionBackend, Op};
 
 use super::driver::{
     InFlightRecv, PendingSend, RecvArm, RecvBuf, SendSide, UD_CLOSE, UD_CONNECT, UD_HANGUP,
-    UD_RECV, UD_SEND, UD_SHUTDOWN, UD_WRITABLE, WAKE_TOKEN, decode_user_data, encode_user_data,
+    UD_RECV, UD_SEND, UD_SHUTDOWN, UD_WRITABLE, decode_user_data, encode_user_data,
 };
 
 /// Mio-based event loop (one per worker thread).
@@ -141,7 +141,6 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         config: &Config,
         handler: A,
         accept_rx: Option<crate::handoff::Receiver<crate::acceptor::AcceptedConn>>,
-        eventfd: RawFd,
         wake_fd: crate::wakeup::WakeFd,
         shutdown_flag: Arc<AtomicBool>,
         resolve_rx: Option<crossbeam_channel::Receiver<crate::resolver::ResolveResponse>>,
@@ -181,7 +180,6 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         let driver = Driver::new(
             config,
             accept_rx,
-            eventfd,
             wake_fd,
             shutdown_flag,
             resolve_rx,
@@ -228,12 +226,6 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     ///
     /// `run()` can still return an error after the listener becomes live.
     pub(crate) fn prepare_run(&mut self) -> Result<(), crate::error::Error> {
-        // Register the wake pipe read-end with mio Poll.
-        self.driver.backend.registry().register(
-            &mut super::SourceFd(&self.driver.wake_pipe_fd),
-            WAKE_TOKEN,
-            mio::Interest::READABLE,
-        )?;
         // Ringkern's completion ring polls readable while completions wait;
         // `drain_channels` reaps them.
         #[cfg(all(target_os = "hermit", feature = "ringkern"))]
@@ -323,10 +315,10 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             self.wait_for_io(timeout)?;
             self.deliver_settled_sends();
 
-            // 5. Drain cross-thread channels unconditionally (not just on wake
-            //    events). On macOS/kqueue, SourceFd edge-triggered semantics can
-            //    miss pipe writes that arrive between reregister and poll. The
-            //    try_recv calls are cheap — O(1) when empty.
+            // 5. Drain cross-thread channels unconditionally: a wake ends the
+            //    backend's wait without a completion, so nothing says which
+            //    channel it was for. The try_recv calls are cheap — O(1) when
+            //    empty.
             self.drain_channels();
 
             // 6. Collect wakeups and poll ready tasks.
@@ -481,11 +473,6 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             let readable = r.readable;
             let is_err = r.error || r.read_closed || r.write_closed || r.priority;
             match token {
-                WAKE_TOKEN => {
-                    if readable {
-                        self.drain_wake_pipe();
-                    }
-                }
                 // Reaped, and the ring re-registered, in `drain_channels`.
                 #[cfg(all(target_os = "hermit", feature = "ringkern"))]
                 super::kernel_ring::RING_TOKEN => {
@@ -524,29 +511,6 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             self.driver.sends_submitted = submitted;
         }
         Ok(())
-    }
-
-    /// Drain the wake pipe and re-register for the next event.
-    fn drain_wake_pipe(&mut self) {
-        let mut drain_buf = [0u8; 256];
-        loop {
-            let result = unsafe {
-                libc::read(
-                    self.driver.wake_pipe_fd,
-                    drain_buf.as_mut_ptr().cast(),
-                    drain_buf.len(),
-                )
-            };
-            if result <= 0 {
-                break;
-            }
-        }
-        // Re-register so we get notified again (kqueue consumes the registration).
-        let _ = self.driver.backend.registry().reregister(
-            &mut super::SourceFd(&self.driver.wake_pipe_fd),
-            WAKE_TOKEN,
-            mio::Interest::READABLE,
-        );
     }
 
     /// Send an fsync the completed writes before it released (#905). If the
@@ -2300,12 +2264,11 @@ mod tests {
         handler: H,
         accept_rx: Option<crate::handoff::Receiver<crate::acceptor::AcceptedConn>>,
     ) -> (AsyncEventLoop<H>, crate::wakeup::WakeHandle) {
-        let (read_fd, handle) = crate::wakeup::create_wake_fd().expect("wake fd");
+        let ((), handle) = crate::wakeup::create_wake_fd().expect("wake fd");
         let event_loop = AsyncEventLoop::new(
             config,
             handler,
             accept_rx,
-            read_fd,
             handle.as_wake_fd(),
             Arc::new(AtomicBool::new(false)),
             None,
@@ -2895,7 +2858,11 @@ mod tests {
     /// A connected socket pair; the server end is handed over as a raw fd
     /// (as the acceptor thread does), the client end returned so the test
     /// keeps the connection alive.
-    fn accepted_socket() -> (RawFd, std::net::TcpStream, std::net::SocketAddr) {
+    fn accepted_socket() -> (
+        std::os::fd::RawFd,
+        std::net::TcpStream,
+        std::net::SocketAddr,
+    ) {
         use std::os::fd::IntoRawFd;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
         let addr = listener.local_addr().expect("listener address");

@@ -3,12 +3,31 @@
 //! With io_uring: uses `eventfd(2)` — a single fd that the event loop polls via
 //! `IORING_OP_READ`. Writing 8 bytes wakes the worker.
 //!
-//! Without io_uring (mio backend): uses a `pipe(2)` pair. The read end is
-//! registered with `mio::Poll`; writing 1 byte wakes the worker.
+//! Without io_uring: a worker's [`WakeHandle`] wakes the worker through its
+//! completion backend's waker (`CompletionBackend::waker`), which the worker
+//! installs when it creates its backend (`WakeFd::install`). A wake made
+//! before that is recorded and delivered at the install. The acceptor's stop
+//! signal, which the acceptor polls as a descriptor, is a `pipe(2)` pair
+//! instead ([`create_signal_fd`]).
 
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
+
+/// What [`create_wake_fd`] returns beside the handle, for the worker: the
+/// eventfd the io_uring worker reads. Without io_uring nothing: the worker's
+/// backend owns its waker.
+#[cfg(has_io_uring)]
+pub(crate) type WakeSource = RawFd;
+/// See the io_uring definition.
+#[cfg(not(has_io_uring))]
+pub(crate) type WakeSource = ();
+
+/// The constructor of [`acceptor::StopSignal`](crate::acceptor)'s
+/// descriptor, which stays readable once written. On io_uring it is
+/// [`create_wake_fd`]'s eventfd.
+#[cfg(has_io_uring)]
+pub(crate) use create_wake_fd as create_signal_fd;
 
 /// Internal fd carrier used on hot paths inside the runtime.
 ///
@@ -17,11 +36,13 @@ use std::sync::Arc;
 /// used after the last `WakeHandle` clone drops, so every thread `launch()`
 /// starts that carries one also holds owning handles (a [`WakeKeepAlive`], or
 /// the acceptor's per-worker `WakeHandle`s) for as long as it runs.
+#[cfg(has_io_uring)]
 #[derive(Clone, Copy)]
 pub(crate) struct WakeFd {
     fd: RawFd,
 }
 
+#[cfg(has_io_uring)]
 impl WakeFd {
     /// Wrap a raw file descriptor as a non-owning fd carrier. Only valid
     /// for fds that accept writes (io_uring's eventfd is bidirectional; the
@@ -51,22 +72,131 @@ impl WakeFd {
 /// kills a process whose SIGPIPE disposition is `SIG_DFL`. With both ends owned
 /// here, a write after the worker has exited goes into the pipe buffer, or
 /// fails with `EAGAIN` once the buffer is full.
+#[cfg(has_io_uring)]
 struct WakeFdInner {
     fd: OwnedFd,
-    /// Never read here: held so the read end stays open until the last
-    /// `WakeHandle` drops. The worker polls it through its raw number.
-    #[cfg(not(has_io_uring))]
-    #[allow(dead_code)]
-    read_fd: OwnedFd,
+}
+
+/// Internal wake carrier used on hot paths inside the runtime.
+///
+/// Cheap to copy; does not own what it points to, which the
+/// [`Arc<WakeFdInner>`] held inside [`WakeHandle`] owns. A `WakeFd` must not
+/// be used after the last `WakeHandle` clone drops, so every thread
+/// `launch()` starts that carries one also holds owning handles (a
+/// [`WakeKeepAlive`], or the acceptor's per-worker `WakeHandle`s) for as
+/// long as it runs.
+#[cfg(not(has_io_uring))]
+#[derive(Clone, Copy)]
+pub(crate) struct WakeFd {
+    inner: std::ptr::NonNull<WakeFdInner>,
+}
+
+// SAFETY: `WakeFdInner` is `Send` and `Sync`, and a `WakeFd` only reads it
+// through a shared reference.
+#[cfg(not(has_io_uring))]
+unsafe impl Send for WakeFd {}
+// SAFETY: as for `Send`.
+#[cfg(not(has_io_uring))]
+unsafe impl Sync for WakeFd {}
+
+#[cfg(not(has_io_uring))]
+impl WakeFd {
+    fn inner(&self) -> &WakeFdInner {
+        // SAFETY: a `WakeFd` is not used after the last `WakeHandle` clone,
+        // whose `Arc` owns the value, drops (see the type's documentation).
+        unsafe { self.inner.as_ref() }
+    }
+
+    /// Wake the worker.
+    pub(crate) fn wake(&self) {
+        self.inner().wake();
+    }
+
+    /// Route this worker's wakes to `waker`, its backend's, from now on, and
+    /// deliver a wake made before this call through it. Called once, by the
+    /// worker, when it creates its backend.
+    pub(crate) fn install(&self, waker: crate::backend::completion_backend::mio_backend::MioWaker) {
+        self.inner().install(waker);
+    }
+}
+
+/// What a [`WakeHandle`] wakes, without io_uring.
+#[cfg(not(has_io_uring))]
+enum WakeFdInner {
+    /// A worker, through its backend's waker once the worker has installed
+    /// it.
+    Worker {
+        waker: std::sync::OnceLock<crate::backend::completion_backend::mio_backend::MioWaker>,
+        /// Wakes made before the install, saturating. The install takes
+        /// this lock to set the waker, so a wake either finds the waker set
+        /// or records itself here before the install reads the count.
+        early: std::sync::Mutex<u32>,
+    },
+    /// A pipe that a thread polls ([`create_signal_fd`]). A write to a pipe
+    /// whose read end has closed raises SIGPIPE, which kills a process whose
+    /// SIGPIPE disposition is `SIG_DFL`. With both ends owned here, a write
+    /// after the reader has gone goes into the pipe buffer, or fails with
+    /// `EAGAIN` once the buffer is full.
+    Signal {
+        fd: OwnedFd,
+        /// Never read here: held so the read end stays open until the last
+        /// `WakeHandle` drops. The reader polls it through its raw number.
+        #[allow(dead_code)]
+        read_fd: OwnedFd,
+    },
+}
+
+#[cfg(not(has_io_uring))]
+impl WakeFdInner {
+    fn wake(&self) {
+        match self {
+            WakeFdInner::Worker { waker, early } => {
+                use crate::backend::completion_backend::Wake;
+                if let Some(w) = waker.get() {
+                    w.wake();
+                    return;
+                }
+                let mut early = early
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                match waker.get() {
+                    Some(w) => w.wake(),
+                    None => *early = early.saturating_add(1),
+                }
+            }
+            WakeFdInner::Signal { fd, .. } => wake_fd(fd.as_raw_fd()),
+        }
+    }
+
+    fn install(&self, w: crate::backend::completion_backend::mio_backend::MioWaker) {
+        use crate::backend::completion_backend::Wake;
+        let WakeFdInner::Worker { waker, early } = self else {
+            debug_assert!(false, "a waker installed into a signal fd");
+            return;
+        };
+        let early = early
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if waker.set(w).is_err() {
+            debug_assert!(false, "a worker's waker installed twice");
+            return;
+        }
+        if *early > 0
+            && let Some(w) = waker.get()
+        {
+            w.wake();
+        }
+    }
 }
 
 /// Refcounted handle for waking a worker thread from any thread.
 ///
 /// Returned by [`crate::Runtime::worker_wake_handle`]. Cloning is cheap
-/// (an atomic refcount bump) and the underlying fd stays open until the last
+/// (an atomic refcount bump), and what it wakes through (an eventfd on
+/// io_uring, the worker's backend waker on mio) stays open until the last
 /// clone is dropped, so it is safe to keep clones around past
-/// [`crate::Runtime`] drop — the writes simply land in an fd nobody is
-/// reading anymore.
+/// [`crate::Runtime`] drop — a wake after the worker has exited does
+/// nothing.
 ///
 /// Typical use is to deliver a response on a crossbeam channel and then call
 /// [`wake`](Self::wake) so the target worker observes the channel without
@@ -79,16 +209,39 @@ pub struct WakeHandle {
 impl WakeHandle {
     /// Wake the associated worker.
     ///
-    /// Non-blocking and never reports an error. If the pipe or eventfd is full
-    /// the write fails with `EAGAIN`, and a wake is already pending.
+    /// Non-blocking and never reports an error. If the eventfd is full the
+    /// write fails with `EAGAIN`, and a wake is already pending.
     pub fn wake(&self) {
+        #[cfg(has_io_uring)]
         wake_fd(self.inner.fd.as_raw_fd());
+        #[cfg(not(has_io_uring))]
+        self.inner.wake();
     }
 
     /// Extract a non-owning [`WakeFd`] carrier for use on hot paths.
+    #[cfg(has_io_uring)]
     pub(crate) fn as_wake_fd(&self) -> WakeFd {
         WakeFd {
             fd: self.inner.fd.as_raw_fd(),
+        }
+    }
+
+    /// Extract a non-owning [`WakeFd`] carrier for use on hot paths.
+    #[cfg(not(has_io_uring))]
+    pub(crate) fn as_wake_fd(&self) -> WakeFd {
+        WakeFd {
+            // SAFETY: `Arc::as_ptr` is never null.
+            inner: unsafe { std::ptr::NonNull::new_unchecked(Arc::as_ptr(&self.inner).cast_mut()) },
+        }
+    }
+
+    /// How many wakes were made before any worker installed its waker, and
+    /// clear the count: for tests of a wake with no worker behind it.
+    #[cfg(all(test, not(has_io_uring)))]
+    pub(crate) fn take_early_wakes(&self) -> u32 {
+        match &*self.inner {
+            WakeFdInner::Worker { early, .. } => std::mem::take(&mut *early.lock().unwrap()),
+            WakeFdInner::Signal { .. } => 0,
         }
     }
 }
@@ -136,13 +289,29 @@ pub(crate) fn create_wake_fd() -> io::Result<(RawFd, WakeHandle)> {
 /// `Runtime` has dropped. Cloned when a thread starts, never per request.
 pub(crate) type WakeKeepAlive = Arc<[WakeHandle]>;
 
-/// Create a per-worker wake fd pair (pipe).
-///
-/// Returns `(read_fd, WakeHandle)`. `read_fd` is registered with the poller
-/// and is not owned by the caller; `WakeHandle` writes to the write end and
-/// owns both ends.
+/// Create a worker's wake handle. Wakes are recorded until the worker
+/// installs its backend's waker ([`WakeFd::install`]), and go through that
+/// waker from then on.
 #[cfg(not(has_io_uring))]
-pub(crate) fn create_wake_fd() -> io::Result<(RawFd, WakeHandle)> {
+pub(crate) fn create_wake_fd() -> io::Result<(WakeSource, WakeHandle)> {
+    Ok((
+        (),
+        WakeHandle {
+            inner: Arc::new(WakeFdInner::Worker {
+                waker: std::sync::OnceLock::new(),
+                early: std::sync::Mutex::new(0),
+            }),
+        },
+    ))
+}
+
+/// Create a pipe that stays readable once a [`WakeHandle::wake`] has
+/// written it, for a thread that polls it (`acceptor::StopSignal`).
+///
+/// Returns `(read_fd, WakeHandle)`. `read_fd` is not owned by the caller;
+/// `WakeHandle` writes to the write end and owns both ends.
+#[cfg(not(has_io_uring))]
+pub(crate) fn create_signal_fd() -> io::Result<(RawFd, WakeHandle)> {
     #[cfg(target_os = "hermit")]
     let fds = {
         let (r, w) = crate::sys::token_pair()?;
@@ -178,7 +347,7 @@ pub(crate) fn create_wake_fd() -> io::Result<(RawFd, WakeHandle)> {
         read_fd,
         WakeHandle {
             // SAFETY: `pipe` returned two fresh descriptors nothing else owns.
-            inner: Arc::new(WakeFdInner {
+            inner: Arc::new(WakeFdInner::Signal {
                 fd: unsafe { OwnedFd::from_raw_fd(write_fd) },
                 read_fd: unsafe { OwnedFd::from_raw_fd(read_fd) },
             }),
