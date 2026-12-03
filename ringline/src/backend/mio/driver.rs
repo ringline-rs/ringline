@@ -3783,7 +3783,7 @@ pub(crate) mod tests {
         let raw = stream_raw_fd(&driver.tcp_streams, &driver.backend_conns, idx).expect("an fd");
         // Fill the socket with writes on its descriptor, which the backend
         // does not see; contract 6 does not hold for this test.
-        let filled = crate::backend::completion_backend::mio_backend::fill_send_buffer(raw);
+        let filled = crate::backend::completion_backend::contract::fill_send_buffer(raw);
         let ids = bounded_ids(2);
         driver
             .make_ctx()

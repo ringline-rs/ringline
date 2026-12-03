@@ -1188,37 +1188,6 @@ impl CompletionBackend for MioBackend {
     }
 }
 
-/// Fill the send buffer of the stream socket `fd`, which must be
-/// non-blocking, and return the bytes written. Each round writes 4096-byte
-/// chunks and then single bytes until `EAGAIN`; macOS refuses a write
-/// shorter than its free space and `SO_SNDLOWAT`, so single bytes take what
-/// the chunks leave. Rounds repeat 200 ms apart until one writes nothing,
-/// since loopback frees room for a while after the peer's receive buffer
-/// fills.
-#[cfg(test)]
-pub(crate) fn fill_send_buffer(fd: std::os::fd::RawFd) -> usize {
-    let mut filled = 0;
-    loop {
-        let mut round = 0;
-        for len in [4096, 1] {
-            let chunk = [b'f'; 4096];
-            loop {
-                // SAFETY: `chunk` is valid for `len <= 4096` bytes.
-                let n = unsafe { libc::send(fd, chunk.as_ptr().cast(), len, libc::MSG_DONTWAIT) };
-                if n <= 0 {
-                    break;
-                }
-                round += n as usize;
-            }
-        }
-        if round == 0 {
-            return filled;
-        }
-        filled += round;
-        std::thread::sleep(std::time::Duration::from_millis(200));
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::io::{Read, Write};
@@ -1394,7 +1363,7 @@ mod tests {
                 let fl = libc::fcntl(client.as_raw_fd(), libc::F_GETFL);
                 libc::fcntl(client.as_raw_fd(), libc::F_SETFL, fl | libc::O_NONBLOCK);
             }
-            super::fill_send_buffer(client.as_raw_fd());
+            crate::backend::completion_backend::contract::fill_send_buffer(client.as_raw_fd());
             let fd = b.register(client, FdKind::Stream).unwrap();
             (fd, MioPeer::Stream(Some(server)))
         }

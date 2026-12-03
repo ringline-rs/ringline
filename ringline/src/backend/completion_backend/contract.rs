@@ -85,12 +85,43 @@ pub(crate) trait Harness {
     /// full, and its peer, which has read nothing. For a kernel socket:
     /// before registering it, write to it, non-blocking, in large writes and
     /// then single bytes until `EAGAIN`, and repeat 200 ms later until a
-    /// round writes nothing, as `mio_backend::fill_send_buffer` does
-    /// (contract 6 covers registered descriptors only).
+    /// round writes nothing, as [`fill_send_buffer`] does (contract 6
+    /// covers registered descriptors only).
     fn full_stream(&mut self, b: &mut Self::B) -> (Fd<Self>, Self::Peer);
 }
 
 type Fd<H> = <<H as Harness>::B as CompletionBackend>::Fd;
+
+/// Fill the send buffer of the stream socket `fd`, which must be
+/// non-blocking, and return the bytes written. Each round writes 4096-byte
+/// chunks and then single bytes until `EAGAIN`: macOS refuses a write when
+/// the free space is smaller than both the write and `SO_SNDLOWAT`, so
+/// single bytes take what the chunks leave. Rounds repeat 200 ms apart until
+/// one writes nothing. The socket stays full only for a while: on macOS
+/// loopback a 4-byte send succeeded again about 4.7 s after the fill.
+#[cfg_attr(has_io_uring, allow(dead_code))]
+pub(crate) fn fill_send_buffer(fd: std::os::fd::RawFd) -> usize {
+    let mut filled = 0;
+    loop {
+        let mut round = 0;
+        for len in [4096, 1] {
+            let chunk = [b'f'; 4096];
+            loop {
+                // SAFETY: `chunk` is valid for `len <= 4096` bytes.
+                let n = unsafe { libc::send(fd, chunk.as_ptr().cast(), len, libc::MSG_DONTWAIT) };
+                if n <= 0 {
+                    break;
+                }
+                round += n as usize;
+            }
+        }
+        if round == 0 {
+            return filled;
+        }
+        filled += round;
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
 
 /// How long a test waits for a completion before failing.
 const DEADLINE: Duration = Duration::from_secs(10);
