@@ -54,8 +54,8 @@
 //! [`Caps::SEND_WAITED`], so the mio driver infers waits. The backend
 //! attempts every send in the wait that follows its submission, so a send
 //! still in flight after that wait found the socket full. The driver then
-//! marks the send as waited before it completes, which
-//! `SendCompletion::waited_for_room` read before the send settles depends on
+//! marks the send as waited before it completes, so
+//! `SendCompletion::waited_for_room` reads true before the send settles
 //! (contract 7).
 //!
 //! A descriptor is registered with mio the first time an operation on it
