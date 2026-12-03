@@ -440,8 +440,15 @@ impl TestBackend {
                 Some((len as i32, 0))
             }
             Op::Fsync { .. } => Some((0, 0)),
-            // Every option reads as the scripted send buffer.
-            Op::SockOpt { .. } => Some((send_buffer as i32, 0)),
+            // `SO_SNDBUF` reads as the scripted send buffer; the driver
+            // reads no other option.
+            Op::SockOpt { level, name, .. } => {
+                if level == libc::SOL_SOCKET && name == libc::SO_SNDBUF {
+                    Some((send_buffer as i32, 0))
+                } else {
+                    Some((-libc::ENOPROTOOPT, 0))
+                }
+            }
             Op::Close { .. } => unreachable!("Close is handled in advance"),
         }
     }

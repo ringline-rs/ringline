@@ -400,6 +400,12 @@ fn backend_limits(config: &Config) -> Limits {
 /// and a GRO-coalesced one.
 const UDP_RECV_LEN: usize = 1 << 16;
 
+/// How long a UDP socket waits before its next receive after an error that
+/// the event loop's `udp_drain_action` does not skip, or after the backend
+/// refused the receive. A `RecvFrom` armed at once would make the failing
+/// call again on every pass of the loop.
+pub(crate) const UDP_RECV_RETRY: std::time::Duration = std::time::Duration::from_millis(10);
+
 /// A bound UDP socket registered with the worker's backend, and the memory
 /// its `RecvFrom` names. Boxed, so the addresses stay put while the
 /// operation is in flight.
@@ -413,8 +419,9 @@ pub(crate) struct UdpSocketState {
     /// Receive errors since the last datagram (`udp_drain_action` in the
     /// event loop).
     pub(crate) errors: u32,
-    /// When to arm the next `RecvFrom`, after an error that ended the
-    /// drain; `None` when it is armed or due at once.
+    /// When to arm the next `RecvFrom`, after an error `udp_drain_action`
+    /// does not skip or a refused submit; `None` when it is armed or due at
+    /// once.
     retry_at: Option<std::time::Instant>,
 }
 
@@ -796,7 +803,10 @@ impl Driver {
                 .submit(op, encode_user_data(UD_UDP_RECV, 0, idx as u32))
         } {
             Ok(()) => u.armed = true,
-            Err(e) => log::warn!("UDP socket {idx}: receive not armed: {e}"),
+            Err(e) => {
+                log::warn!("UDP socket {idx}: receive not armed: {e}");
+                u.retry_at = Some(std::time::Instant::now() + UDP_RECV_RETRY);
+            }
         }
     }
 

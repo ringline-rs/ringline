@@ -443,8 +443,13 @@ unsafe fn recv_datagram(
         // SAFETY: every pointer in `msg` is valid for the call, by the
         // caller's promise for `buf` and `addr`.
         let n = unsafe { libc::recvmsg(fd, &mut msg, 0) };
-        let size = if n >= 0 && msg.msg_flags & libc::MSG_CTRUNC == 0 && msg.msg_controllen > 0 {
-            crate::backend::udp_gro::parse_segment_size(&control[..msg.msg_controllen]).unwrap_or(0)
+        // `socklen_t` on musl, `usize` on glibc.
+        #[allow(clippy::unnecessary_cast)]
+        let control_len = msg.msg_controllen as usize;
+        let size = if n >= 0 && msg.msg_flags & libc::MSG_CTRUNC == 0 && control_len > 0 {
+            crate::backend::udp_gro::parse_segment_size(&control[..control_len])
+                .and_then(|size| u16::try_from(size).ok())
+                .unwrap_or(0)
         } else {
             0
         };
@@ -1369,7 +1374,11 @@ impl CompletionBackend for MioBackend {
         // SAFETY: plain data, filled below.
         let mut addr: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
         let len = crate::backend::socket_addr_to_sockaddr(*peer, &mut addr);
-        let to_connected = *connected == Some(*peer);
+        // The kernel reports a peer connected as the unspecified address as
+        // a local one (127.0.0.1 on macOS), so a send to the configured
+        // unspecified peer goes to the connected peer too.
+        let to_connected = connected
+            .is_some_and(|c| c == *peer || (peer.ip().is_unspecified() && c.port() == peer.port()));
         // Raw calls: mio's `send_to` re-arms the socket's READABLE interest
         // on `WouldBlock` under the poll selector, and `arm` keeps its own
         // record of armed interests, which a re-arm it did not make would
@@ -2785,6 +2794,31 @@ mod tests {
         // Let the port-unreachable arrive.
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(b.try_send_to(fd, b"two", &peer).unwrap(), 3);
+        finish(b, &mut out);
+    }
+
+    /// A socket connected to the unspecified address reports a local peer
+    /// (127.0.0.1); a send to the unspecified address with the connected
+    /// port goes to that peer. Catches a backend that calls `sendto` for it,
+    /// which macOS refuses with `EISCONN`.
+    #[test]
+    fn try_send_to_an_unspecified_connected_peer_sends() {
+        let mut out = Vec::new();
+        let mut h = MioHarness::new();
+        let mut b = h.setup();
+        let receiver = UdpSocket::bind("0.0.0.0:0").unwrap();
+        receiver
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let port = receiver.local_addr().unwrap().port();
+        let peer: SocketAddr = ([0, 0, 0, 0], port).into();
+        let mine = UdpSocket::bind("127.0.0.1:0").unwrap();
+        mine.connect(peer).unwrap();
+        let fd = b.register(mine.into(), FdKind::Datagram).unwrap();
+        assert_eq!(b.try_send_to(fd, b"one", &peer).unwrap(), 3);
+        let mut buf = [0u8; 8];
+        let n = receiver.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"one");
         finish(b, &mut out);
     }
 

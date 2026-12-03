@@ -359,6 +359,7 @@ pub(crate) const F_PROGRESS: u32 = 1 << 4;
 /// The longest `Read` or `Write`: Linux's `MAX_RW_COUNT`, the most one
 /// `read(2)` or `write(2)` transfers, and the longest Ringkern's ring
 /// accepts. The driver sends a longer transfer to the disk-I/O pool.
+#[cfg_attr(has_io_uring, allow(dead_code, reason = "read only by the mio driver"))]
 pub(crate) const FILE_OP_MAX_LEN: u32 = 0x7fff_f000;
 
 /// Optional operations and hints a backend implements. A driver must not
@@ -380,6 +381,7 @@ impl Caps {
     /// [`CompletionBackend::file_ops`] can be true. Without it the driver
     /// registers no file and sends every file operation to the disk-I/O
     /// pool.
+    #[cfg_attr(has_io_uring, allow(dead_code, reason = "read only by the mio driver"))]
     pub(crate) const FILE_OPS: Caps = Caps(1 << 2);
 
     #[inline]
@@ -402,9 +404,11 @@ pub(crate) struct Limits {
     /// Operations submitted whose final completion has not been returned,
     /// across all descriptors.
     pub max_in_flight: usize,
-    /// Of those, the most that are `Read`, `Write` or `Fsync`; 0 when the
-    /// driver submits none. A backend that runs file operations in a
-    /// kernel ring sizes the ring from it.
+    /// The most `Read`, `Write` and `Fsync` operations the driver may have
+    /// in flight: the sum of the disk subsystems'
+    /// `max_commands_in_flight`, whether or not any file runs in the
+    /// backend. A backend that runs file operations in a kernel ring sizes
+    /// the ring from it.
     pub max_file_ops: usize,
 }
 

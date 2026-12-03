@@ -23,7 +23,7 @@ use crate::backend::completion_backend::{Completion, CompletionBackend, Op};
 use super::driver::{
     InFlightRecv, PendingSend, RecvArm, RecvBuf, SendSide, UD_CLOSE, UD_CONNECT, UD_DISK,
     UD_FILE_CLOSE, UD_HANGUP, UD_RECV, UD_SEND, UD_SHUTDOWN, UD_SOCKOPT, UD_UDP_RECV, UD_WRITABLE,
-    decode_user_data, encode_user_data,
+    UDP_RECV_RETRY, decode_user_data, encode_user_data,
 };
 
 /// Mio-based event loop (one per worker thread).
@@ -280,11 +280,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         }
 
         loop {
-            // 1. Fire expired timers, and close TLS connections whose
-            // handshake deadline has passed.
-            self.fire_expired_timers();
-            self.check_handshake_deadlines();
-            self.driver.arm_due_udp_recvs(Instant::now());
+            // 1. Fire expired timers, close TLS connections whose handshake
+            // deadline has passed, and arm the UDP receives that are due.
+            self.fire_deadlines();
 
             // 2. Compute poll timeout from nearest timer deadline. Don't
             // block at all while tasks are already runnable (woken after the
@@ -437,6 +435,15 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// `Recv` on since, wait up to `timeout` for completions and for the
     /// events of the driver's own sources, then handle the events and the
     /// completions, and mark the sends that waited for room.
+    /// Step 1 of [`run`](Self::run): fire expired timers, close TLS
+    /// connections whose handshake deadline has passed, and arm the UDP
+    /// receives whose retry time has come.
+    fn fire_deadlines(&mut self) {
+        self.fire_expired_timers();
+        self.check_handshake_deadlines();
+        self.driver.arm_due_udp_recvs(Instant::now());
+    }
+
     fn wait_for_io(&mut self, timeout: Option<Duration>) -> Result<(), crate::error::Error> {
         self.driver.submit_dirty_sends();
         self.driver.arm_hangups();
@@ -1950,23 +1957,23 @@ enum DrainAction {
 
 /// Decides what a UDP socket does after its `RecvFrom` fails with `e`.
 ///
-/// A connected UDP socket
-/// reports a hard ICMP error once, on the next receive, and that receive takes
-/// no datagram (Linux clears `sk_err` as it reports it), so the drain skips
-/// the errnos Linux's `udp_err` and `__udp6_lib_err` set for one:
-/// `ECONNREFUSED` (port unreachable), `EHOSTUNREACH`, `ENETUNREACH`,
-/// `ENOPROTOOPT` (protocol unreachable), `EHOSTDOWN`, `ENONET` (Linux and
-/// Hermit),
-/// `EPROTO` (parameter problem), `EMSGSIZE` (fragmentation needed, with path
-/// MTU discovery on) and `EACCES` (IPv6 administratively prohibited). `EINTR`
-/// is retried. Any other error delays the next receive: arming it at once
-/// after a persistent error such as `ENOMEM` would spin the worker.
+/// A connected UDP socket reports a hard ICMP error once, on the next
+/// receive, and that receive takes no datagram (Linux clears `sk_err` as it
+/// reports it), so the errnos Linux's `udp_err` and `__udp6_lib_err` set for
+/// one arm the next receive at once: `ECONNREFUSED` (port unreachable),
+/// `EHOSTUNREACH`, `ENETUNREACH`, `ENOPROTOOPT` (protocol unreachable),
+/// `EHOSTDOWN`, `ENONET` (Linux and Hermit), `EPROTO` (parameter problem),
+/// `EMSGSIZE` (fragmentation needed, with path MTU discovery on) and
+/// `EACCES` (IPv6 administratively prohibited). `EINTR` is retried. Any
+/// other error delays the next receive: arming it at once after a
+/// persistent error such as `ENOMEM` would spin the worker.
 ///
 /// `errors` counts the errors the socket has read since its last datagram.
-/// At [`MAX_DRAIN_ERRORS`] the next receive is delayed whatever the error: each one-shot
-/// ICMP error needs its own ICMP message, so a longer run is an error the
-/// socket returns on every call, such as the `EACCES` a security module
-/// that denies the read returns from `security_socket_recvmsg`.
+/// When it is [`MAX_DRAIN_ERRORS`] or more, the next receive is delayed
+/// whatever the error: each one-shot ICMP error needs its own ICMP message,
+/// so a longer run is an error the socket returns on every call, such as
+/// the `EACCES` a security module that denies the read returns from
+/// `security_socket_recvmsg`.
 fn udp_drain_action(e: &io::Error, errors: u32) -> DrainAction {
     if e.kind() == io::ErrorKind::WouldBlock || errors >= MAX_DRAIN_ERRORS {
         return DrainAction::Stop;
@@ -1980,14 +1987,9 @@ fn udp_drain_action(e: &io::Error, errors: u32) -> DrainAction {
     }
 }
 
-/// Errors a UDP drain reads with no datagram between them before it ends;
-/// see [`udp_drain_action`].
+/// Receive errors a UDP socket reads with no datagram between them before
+/// every further error delays its next receive; see [`udp_drain_action`].
 const MAX_DRAIN_ERRORS: u32 = 16;
-
-/// How long a UDP socket waits before its next receive after an error that
-/// [`udp_drain_action`] does not skip. A `RecvFrom` armed at once would make
-/// the failing call again on every pass of the loop.
-const UDP_RECV_RETRY: Duration = Duration::from_millis(10);
 
 /// Whether `errno` is one a connected UDP socket reports for a hard ICMP
 /// error; see [`udp_drain_action`].
@@ -2009,10 +2011,13 @@ fn is_icmp_error(errno: i32) -> bool {
     )
 }
 
-/// Logs the error that ended a UDP drain. `WouldBlock` is the normal end.
+/// Logs the error that delayed a UDP socket's next receive.
 fn log_udp_drain_error(udp_index: u32, e: &io::Error) {
     if e.kind() != io::ErrorKind::WouldBlock {
-        log::warn!("udp socket {udp_index}: receive failed, drain stopped: {e}");
+        log::warn!(
+            "udp socket {udp_index}: receive failed, next receive in {} ms: {e}",
+            UDP_RECV_RETRY.as_millis()
+        );
     }
 }
 
@@ -4607,9 +4612,10 @@ mod tests {
     }
 
     /// A UDP receive that fails with a one-shot ICMP error arms the next
-    /// receive at once; any other error, or a run of `MAX_DRAIN_ERRORS`,
-    /// delays it by `UDP_RECV_RETRY`, so an error the socket returns on
-    /// every call does not spin the worker.
+    /// receive at once; any other error, or a run of more than
+    /// `MAX_DRAIN_ERRORS`, delays it by `UDP_RECV_RETRY`, which bounds the
+    /// loop's wait, so an error the socket returns on every call does not
+    /// spin the worker.
     #[test]
     fn udp_recv_error_delays_the_next_receive_unless_one_shot() {
         let config = ConfigBuilder::new()
@@ -4619,18 +4625,33 @@ mod tests {
             .send_pool(4, 64)
             .no_fs()
             .udp_bind("127.0.0.1:0".parse().unwrap())
+            // No tick, so only the retry bounds the wait.
+            .tick_timeout_us(0)
             .build()
             .expect("valid test config");
         let (mut el, _wake) = test_loop(&config);
+        let idle = el.compute_poll_timeout();
+        assert!(
+            idle.is_none_or(|t| t > UDP_RECV_RETRY),
+            "the idle wait is already bounded: {idle:?}"
+        );
         el.complete_udp_recv(0, -libc::ECONNREFUSED);
         assert_eq!(el.driver.next_udp_retry(), None, "a one-shot error waited");
         let before = Instant::now();
         el.complete_udp_recv(0, -libc::ENOMEM);
         let at = el.driver.next_udp_retry().expect("ENOMEM re-armed at once");
         assert!(at >= before + UDP_RECV_RETRY, "waited less than the retry");
+        let wait = el.compute_poll_timeout();
+        assert!(
+            wait.is_some_and(|t| t <= UDP_RECV_RETRY),
+            "the retry does not bound the wait: {wait:?}"
+        );
         el.driver.arm_due_udp_recvs(at - Duration::from_millis(1));
         assert_eq!(el.driver.next_udp_retry(), Some(at), "armed before due");
-        el.driver.arm_due_udp_recvs(at);
+        while Instant::now() < at {
+            std::thread::sleep(at - Instant::now());
+        }
+        el.fire_deadlines();
         assert_eq!(el.driver.next_udp_retry(), None, "not armed when due");
         for _ in 0..MAX_DRAIN_ERRORS {
             el.complete_udp_recv(0, -libc::ECONNREFUSED);
