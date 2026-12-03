@@ -264,11 +264,17 @@ pub(crate) struct ConnSendState {
     /// What counts as having waited follows how each backend writes. On
     /// io_uring a send waited if an SQE of it came back short or with
     /// `EAGAIN` (`wait_for_room`); the sends queued behind it had not been
-    /// submitted. On mio a send waited if it was in flight or queued when a
-    /// `Send` or `SendV` found the socket full: the operation completed with
-    /// `F_WAITED`, or was submitted before a backend wait and still in
-    /// flight after it (`Driver::mark_waited`). `waited_entries` counts
-    /// those sends.
+    /// submitted. On mio a send waited if it was unsettled in flight, or
+    /// queued, when one of these marked the `Send` or `SendV` in flight
+    /// (`Driver::mark_stopped`):
+    ///
+    /// - a progress completion of the operation carried `F_WAITED`;
+    /// - the operation was submitted before a backend wait and was still in
+    ///   flight after it;
+    /// - neither had marked the operation, and its final completion carried
+    ///   `F_WAITED`.
+    ///
+    /// `waited_entries` counts those sends.
     pub room_waited: bool,
     /// A send since the last completion that settled an awaited send waited
     /// for room. On io_uring `wait_for_room` sets it and
@@ -276,9 +282,9 @@ pub(crate) struct ConnSendState {
     /// that completes after waiting sets it, and an awaited one moves it.
     /// Kept only while the driver's `track_room_waits` is set.
     pub send_waited: bool,
-    /// mio: how many sends at the front of the connection's sends were in
-    /// flight or queued when a send last waited for room
-    /// (`Driver::mark_waited`); each that completes counts one off. Kept
+    /// mio: how many sends at the front of the connection's sends were
+    /// unsettled in flight, or queued, when a send last waited for room
+    /// (`Driver::mark_stopped`); each that completes counts one off. Kept
     /// only while the driver's `track_room_waits` is set.
     #[cfg(not(has_io_uring))]
     pub waited_entries: usize,
@@ -2915,8 +2921,9 @@ impl<'a> DriverCtx<'a> {
     ///
     /// Nothing is written synchronously: admission *is* the reservation.
     /// On `Ok` the operation is queued and exactly one completion for `id`
-    /// will reach `Driver::settled_sends` — `Ok(len)` when the operation
-    /// carrying its last byte completes (`Driver::complete_send`), `Err` if
+    /// will reach `Driver::settled_sends` — `Ok(len)` when the backend
+    /// reports its last byte written, by a progress completion or the final
+    /// one (`Driver::complete_send`), `Err` if
     /// it is discarded first (`Driver::clear_pending_sends`,
     /// `Driver::fail_in_flight_sends`). On `Err` nothing was
     /// reserved or queued and no completion for `id` will ever be produced,

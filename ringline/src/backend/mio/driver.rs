@@ -169,8 +169,19 @@ pub(crate) struct InFlightSend {
     pub(crate) conn_index: u32,
     pub(crate) generation: u32,
     /// The entries, in queue order. Their ids and permits are taken out when
-    /// the connection is torn down first (`Driver::fail_in_flight_sends`).
+    /// they settle on a progress completion (`Driver::progress_send`) or
+    /// when the connection is torn down first
+    /// (`Driver::fail_in_flight_sends`). Their bytes stay until the final
+    /// completion, since the operation names them.
     pub(crate) entries: Vec<PendingSend>,
+    /// Entries at the front of `entries` that have settled on a progress
+    /// completion.
+    pub(crate) settled: usize,
+    /// Bytes of the settled entries.
+    pub(crate) settled_bytes: usize,
+    /// Bytes the backend has reported written, by its last progress
+    /// completion; 0 before one.
+    pub(crate) written: usize,
     /// The slices the operation names, into `entries`' buffers.
     pub(crate) iov: Vec<libc::iovec>,
     /// Bytes the operation writes.
@@ -179,8 +190,9 @@ pub(crate) struct InFlightSend {
     /// front of the queue when the operation completes.
     pub(crate) partial: bool,
     /// The send waited for room in the socket and its entries are marked
-    /// (`Driver::mark_waited`): it was still in flight after a backend wait
-    /// that followed its submission, or completed with `F_WAITED`.
+    /// (`Driver::mark_stopped`): it was still in flight after a backend wait
+    /// that followed its submission, or a completion of it, progress or
+    /// final, carried `F_WAITED`.
     pub(crate) waited: bool,
 }
 
@@ -233,11 +245,12 @@ pub(crate) fn stream_raw_fd(
 /// One queued send: the bytes, and how far into them earlier operations
 /// have written, for an entry longer than [`MAX_SEND_BYTES`].
 ///
-/// `send_id` names the awaited send this entry settles once the operation
-/// that carries its last byte completes, with the length that send reports:
-/// the length its caller passed, which under TLS is the plaintext length,
-/// not `data.len()`. A logical send that queues several entries carries its
-/// id on the last.
+/// `send_id` names the awaited send this entry settles. It settles once the
+/// backend reports the entry's last byte written, by a progress completion
+/// or the final completion of the operation that carries it. The result is
+/// the length the send's caller passed, which under TLS is the plaintext
+/// length, not `data.len()`. A logical send that queues several entries
+/// carries its id on the last.
 ///
 /// `permit` is a `send_backpressured` entry's copy-pool admission. It is held
 /// unfilled for the entry's whole life and released when the entry completes
@@ -249,7 +262,7 @@ pub(crate) struct PendingSend {
     pub(crate) send_id: Option<(SendId, u32)>,
     pub(crate) permit: Option<SlotReservation>,
     /// The entry was queued or in flight when a send on its connection
-    /// waited for room (`Driver::mark_waited`), and its id went on
+    /// waited for room (`Driver::mark_stopped`), and its id went on
     /// `Driver::room_waited_sends`.
     pub(crate) waited_for_room: bool,
 }
@@ -528,14 +541,14 @@ pub(crate) struct Driver {
     /// (`Executor::complete_send`) looks entries up by id.
     ///
     /// Produced here by [`Driver::complete_send`] (`Ok(len)` when the
-    /// operation carrying the entry's last byte completes) and
+    /// backend reports the entry's last byte written) and
     /// [`Driver::clear_pending_sends`] and [`Driver::fail_in_flight_sends`]
     /// (`Err` when the entry is discarded); drained by the event loop's
     /// `drain_send_completions`. The driver never touches the `Executor`
     /// itself.
     pub(crate) settled_sends: VecDeque<(SendId, io::Result<u32>)>,
     /// Awaited sends queued or in flight on a connection whose send waited
-    /// for room (`mark_waited`), for the event loop to mark in the
+    /// for room (`mark_stopped`), for the event loop to mark in the
     /// executor's completion table before it next polls a task
     /// (`SendCompletion::waited_for_room`).
     pub(crate) room_waited_sends: Vec<SendId>,
@@ -1612,10 +1625,11 @@ impl Driver {
     }
 
     /// Fail the awaited sends of the `Send` or `SendV` in flight on `idx`, if
-    /// any, with `err()`, and return their copy-pool permits. The entries'
-    /// bytes stay in `send_slots` until the operation's completion, since
-    /// the backend may still write them; the completion then finds the
-    /// connection's `send` changed and drops them.
+    /// any, with `err()`, and return their copy-pool permits. Entries that a
+    /// progress completion already settled keep their `Ok` and are skipped.
+    /// The entries' bytes stay in `send_slots` until the operation's final
+    /// completion, since the backend may still write them; that completion
+    /// then finds the connection's `send` changed and drops them.
     pub(crate) fn fail_in_flight_sends(&mut self, idx: usize, err: impl Fn() -> io::Error) {
         let SendSide::Send { slot } = self.backend_conns[idx].send else {
             return;
@@ -1691,17 +1705,18 @@ impl Driver {
         None
     }
 
-    /// Whether the sink's unwritten entries, queued and in flight, have
-    /// reached the cap that stops the source reading. Without this a slow
-    /// sink grows the queue without bound.
+    /// Whether the entries the sink holds, queued and in flight (settled
+    /// ones included), have reached the cap that stops the source reading.
+    /// Without this a slow sink grows the queue without bound.
     pub(crate) fn forward_sink_full(&self, source: u32) -> bool {
         self.forward_conn[source as usize]
             .as_ref()
             .is_some_and(|st| self.unsent_entries(st.sink_index as usize) >= self.forward_hold_cap)
     }
 
-    /// Entries of `idx` whose bytes the backend has not yet taken: queued,
-    /// and in the `Send` or `SendV` in flight.
+    /// Entries of `idx` whose bytes the driver still holds: queued, and in
+    /// the `Send` or `SendV` in flight, including those a progress
+    /// completion settled, whose bytes stay until the final completion.
     pub(crate) fn unsent_entries(&self, idx: usize) -> usize {
         let in_flight = match self.backend_conns[idx].send {
             SendSide::Send { slot } => self.send_slots[slot as usize]
@@ -1871,6 +1886,9 @@ impl Driver {
             total,
             partial,
             waited: false,
+            settled: 0,
+            settled_bytes: 0,
+            written: 0,
         };
         if total == 0 {
             // Only zero-length entries, which nothing writes: settle them
@@ -1940,12 +1958,10 @@ impl Driver {
         }
     }
 
-    /// Settle the entries of a completed `Send` or `SendV`: return each
-    /// bounded entry's permit, complete each awaited send with the length
-    /// it reports, and, under `SendAdmissionOrder::Budget`, carry the waits
-    /// into `room_waited` as io_uring's `end_logical_send` does. The last
-    /// entry of a `partial` operation goes back to the front of the queue
-    /// with its offset moved on.
+    /// Settle the entries of a completed `Send` or `SendV` that no progress
+    /// completion settled (`settle_entry`). The last entry of a `partial`
+    /// operation goes back to the front of the queue with its offset moved
+    /// on.
     fn settle_entries(&mut self, idx: usize, in_flight: &mut InFlightSend) {
         let mut entries = std::mem::take(&mut in_flight.entries);
         if in_flight.partial
@@ -1954,30 +1970,95 @@ impl Driver {
             last.offset += in_flight.total;
             self.queued_sends[idx].push_front(last);
         }
-        for mut entry in entries {
-            if let Some(permit) = entry.permit.take() {
-                self.send_copy_pool.release_reservation(permit);
-                self.capacity_released = true;
+        // The first `settled` settled on progress completions.
+        for mut entry in entries.into_iter().skip(in_flight.settled) {
+            self.settle_entry(idx, &mut entry);
+        }
+    }
+
+    /// Settle one entry of connection `idx` whose bytes are all written:
+    /// return its permit, complete its awaited send with the length it
+    /// reports, and, under `SendAdmissionOrder::Budget`, carry the waits into
+    /// `room_waited` as io_uring's `end_logical_send` does.
+    fn settle_entry(&mut self, idx: usize, entry: &mut PendingSend) {
+        if let Some(permit) = entry.permit.take() {
+            self.send_copy_pool.release_reservation(permit);
+            self.capacity_released = true;
+        }
+        let settled = entry.send_id.take();
+        let awaited = settled.is_some();
+        if let Some((id, len)) = settled {
+            self.settled_sends.push_back((id, Ok(len)));
+        }
+        // This send's wait joins the ones since the last awaited send,
+        // and an awaited send leaves them as the connection's
+        // `room_waited`.
+        if self.track_room_waits {
+            let state = &mut self.send_queues[idx];
+            if state.waited_entries > 0 {
+                state.waited_entries -= 1;
+                state.send_waited = true;
             }
-            let settled = entry.send_id.take();
-            let awaited = settled.is_some();
-            if let Some((id, len)) = settled {
-                self.settled_sends.push_back((id, Ok(len)));
-            }
-            // This send's wait joins the ones since the last awaited send,
-            // and an awaited send leaves them as the connection's
-            // `room_waited`.
-            if self.track_room_waits {
-                let state = &mut self.send_queues[idx];
-                if state.waited_entries > 0 {
-                    state.waited_entries -= 1;
-                    state.send_waited = true;
-                }
-                if awaited {
-                    state.room_waited = std::mem::take(&mut state.send_waited);
-                }
+            if awaited {
+                state.room_waited = std::mem::take(&mut state.send_waited);
             }
         }
+    }
+
+    /// A progress completion of the `Send` or `SendV` in `slot`: the backend
+    /// has written its first `written` bytes and the operation is still in
+    /// flight (contract 4 in `completion_backend`). Every entry whose bytes
+    /// lie within them settles (`settle_entry`), in order. With `waited`
+    /// (the completion's `F_WAITED`) the operation stopped for room after
+    /// `written` bytes, and the entries left, with the sends queued behind
+    /// them, are marked as waited for room (`mark_stopped`). The last entry
+    /// of a `partial` operation has bytes after the operation's, so no
+    /// progress settles it.
+    fn progress_send(&mut self, slot: u32, written: i32, waited: bool) {
+        let Some(mut in_flight) = self.send_slots[slot as usize].take() else {
+            debug_assert!(false, "a Send progress for an empty slot {slot}");
+            return;
+        };
+        let idx = in_flight.conn_index as usize;
+        let live = self
+            .connections
+            .get(in_flight.conn_index)
+            .is_some_and(|c| c.generation == in_flight.generation)
+            && self.backend_conns[idx].send == (SendSide::Send { slot });
+        // A stale operation's ids and permits were taken out at teardown
+        // (`fail_in_flight_sends`); its progress settles nothing.
+        if live {
+            debug_assert!(
+                written >= 0
+                    && (written as usize) < in_flight.total
+                    && written as usize >= in_flight.written,
+                "progress {written} after {} of {} (contract 4)",
+                in_flight.written,
+                in_flight.total
+            );
+            let written = (written.max(0) as usize).min(in_flight.total);
+            if written > in_flight.written {
+                crate::metrics::BYTES.add(
+                    crate::metrics::bytes::SENT,
+                    (written - in_flight.written) as u64,
+                );
+                in_flight.written = written;
+            }
+            while !in_flight.partial && in_flight.settled < in_flight.entries.len() {
+                let entry = &mut in_flight.entries[in_flight.settled];
+                let end = in_flight.settled_bytes + (entry.data.len() - entry.offset);
+                if end > in_flight.written {
+                    break;
+                }
+                self.settle_entry(idx, entry);
+                in_flight.settled += 1;
+                in_flight.settled_bytes = end;
+            }
+            if waited {
+                self.mark_stopped(&mut in_flight);
+            }
+        }
+        self.send_slots[slot as usize] = Some(in_flight);
     }
 
     /// A `Send` or `SendV` completed with `result`. On success its entries
@@ -1987,15 +2068,25 @@ impl Driver {
     /// with it, and the caller fails the rest and closes the connection
     /// (`EventLoop::fail_connection_on_send_error`).
     ///
-    /// `waited` is the completion's `F_WAITED` hint: the backend found the
-    /// socket full before the send completed, so its entries are marked as
-    /// `note_sends_waited` marks them.
+    /// `flags` are the completion's. With `F_PROGRESS` the operation is still
+    /// in flight and `result` is the bytes written so far
+    /// (`progress_send`). On a final completion `F_WAITED` says the backend
+    /// found the socket full during the operation, so, unless a progress
+    /// completion or `note_sends_waited` has marked the operation, the
+    /// entries not yet settled are marked as `note_sends_waited` marks
+    /// them.
     pub(crate) fn complete_send(
         &mut self,
         slot: u32,
         result: i32,
-        waited: bool,
+        flags: u32,
     ) -> Option<(u32, io::Error)> {
+        use crate::backend::completion_backend::{F_PROGRESS, F_WAITED};
+        let waited = flags & F_WAITED != 0;
+        if flags & F_PROGRESS != 0 {
+            self.progress_send(slot, result, waited);
+            return None;
+        }
         let Some(mut in_flight) = self.send_slots[slot as usize].take() else {
             debug_assert!(false, "a Send completion for an empty slot {slot}");
             return None;
@@ -2041,7 +2132,10 @@ impl Driver {
             result as usize, in_flight.total,
             "a short Send (contract 4)"
         );
-        crate::metrics::BYTES.add(crate::metrics::bytes::SENT, in_flight.total as u64);
+        crate::metrics::BYTES.add(
+            crate::metrics::bytes::SENT,
+            (in_flight.total - in_flight.written) as u64,
+        );
         if waited {
             self.mark_waited(&mut in_flight);
         }
@@ -2106,23 +2200,31 @@ impl Driver {
             let Some(mut in_flight) = self.send_slots[slot as usize].take() else {
                 continue;
             };
-            self.mark_waited(&mut in_flight);
+            self.mark_stopped(&mut in_flight);
             self.send_slots[slot as usize] = Some(in_flight);
         }
     }
 
-    /// Mark `in_flight`, once, as a send that waited for room: each awaited
-    /// send in it or queued behind it on its connection for
-    /// `SendCompletion::waited_for_room`, and under
+    /// `mark_stopped`, unless `in_flight` has been marked: for a final
+    /// completion's `F_WAITED`, which says the socket was full at some point
+    /// during the operation, not where.
+    fn mark_waited(&mut self, in_flight: &mut InFlightSend) {
+        if !in_flight.waited {
+            self.mark_stopped(in_flight);
+        }
+    }
+
+    /// Mark `in_flight` as a send stopped for room: each awaited send not
+    /// yet settled in it or queued behind it on its connection for
+    /// `SendCompletion::waited_for_room`, each send once, and under
     /// `SendAdmissionOrder::Budget` the connection's `room_waited`, with
     /// `waited_entries` counting those entries.
-    fn mark_waited(&mut self, in_flight: &mut InFlightSend) {
-        if std::mem::replace(&mut in_flight.waited, true) {
-            return;
-        }
+    fn mark_stopped(&mut self, in_flight: &mut InFlightSend) {
+        in_flight.waited = true;
         let idx = in_flight.conn_index as usize;
         let queue = &mut self.queued_sends[idx];
-        for entry in in_flight.entries.iter_mut().chain(queue.iter_mut()) {
+        let unsettled = &mut in_flight.entries[in_flight.settled..];
+        for entry in unsettled.iter_mut().chain(queue.iter_mut()) {
             if let Some((id, _)) = entry.send_id
                 && !std::mem::replace(&mut entry.waited_for_room, true)
             {
@@ -2131,7 +2233,7 @@ impl Driver {
         }
         if self.track_room_waits {
             let state = &mut self.send_queues[idx];
-            state.waited_entries = in_flight.entries.len() + queue.len();
+            state.waited_entries = in_flight.entries.len() - in_flight.settled + queue.len();
             state.room_waited = true;
         }
     }
@@ -2426,11 +2528,7 @@ pub(crate) mod tests {
         for c in out {
             let (tag, conn_index, payload) = decode_user_data(c.user_data);
             match tag {
-                UD_SEND => failed.extend(driver.complete_send(
-                    payload,
-                    c.result,
-                    c.flags & crate::backend::completion_backend::F_WAITED != 0,
-                )),
+                UD_SEND => failed.extend(driver.complete_send(payload, c.result, c.flags)),
                 UD_SHUTDOWN => driver.complete_shutdown(conn_index, payload, c.result),
                 UD_WRITABLE => {
                     let conn = &mut driver.backend_conns[conn_index as usize];
@@ -2981,7 +3079,11 @@ pub(crate) mod tests {
         let (_, _, payload) = decode_user_data(completion.user_data);
         assert!(
             driver
-                .complete_send(payload, completion.result, true)
+                .complete_send(
+                    payload,
+                    completion.result,
+                    crate::backend::completion_backend::F_WAITED,
+                )
                 .is_none()
         );
         driver.note_sends_waited(&mut submitted);
@@ -3666,6 +3768,307 @@ pub(crate) mod tests {
             "the cancel dropped them"
         );
         assert!(take_completions(&mut driver).is_empty(), "settled once");
+    }
+
+    /// A `SendV` submitted to a full socket stops before its first byte, and
+    /// that stop marks both its sends, the head included, although the head
+    /// settles on a later progress completion, possibly within the same
+    /// backend wait (contract 4).
+    #[test]
+    fn a_send_that_meets_a_full_socket_is_marked_when_later_progress_settles_it() {
+        let config = test_config();
+        let (mut driver, _wake) = test_driver(&config);
+        // Only progress completions may mark the sends: with the inference
+        // on, a byte-0 stop that posted nothing would still be marked.
+        driver.infer_send_waits = false;
+        let (conn_index, client) = attach_conn(&mut driver);
+        let idx = conn_index as usize;
+        let conn = token(&driver, conn_index);
+        let raw = stream_raw_fd(&driver.tcp_streams, &driver.backend_conns, idx).expect("an fd");
+        // Fill the socket with writes on its descriptor, which the backend
+        // does not see; contract 6 does not hold for this test.
+        let filled = crate::backend::completion_backend::contract::fill_send_buffer(raw);
+        let ids = bounded_ids(2);
+        driver
+            .make_ctx()
+            .send_awaited(conn, b"head", ids[0])
+            .expect("queued");
+        driver
+            .make_ctx()
+            .send_awaited(conn, &vec![b'f'; ROOM_FILL], ids[1])
+            .expect("queued");
+        let len = filled + 4 + ROOM_FILL;
+        // The first pass meets the full socket and posts progress 0; the
+        // reader starts only after it, so the head cannot be written first.
+        assert!(pump_sends(&mut driver, Duration::from_secs(1)).is_empty());
+        let mut reader = client.try_clone().expect("clone the client");
+        let read = std::thread::spawn(move || {
+            let mut got = vec![0u8; len];
+            reader
+                .read_exact(&mut got)
+                .expect("the client reads it all");
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while driver.sends_outstanding(idx) {
+            assert!(pump_sends(&mut driver, Duration::from_millis(10)).is_empty());
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the sends never completed"
+            );
+        }
+        read.join().expect("the reader");
+        assert_eq!(take_completions(&mut driver).len(), 2);
+        assert_eq!(driver.room_waited_sends, ids, "both met a full socket");
+    }
+
+    /// A bounded send queued ahead of a send the socket cannot hold goes
+    /// out in the same `SendV`. The peer reads nothing, so the `SendV` stays
+    /// in flight; its progress completion settles the first send, returns
+    /// its permit, and leaves it unmarked, since the socket took its bytes
+    /// before the operation waited. The second settles once the peer reads.
+    #[test]
+    fn a_send_ahead_of_one_the_socket_cannot_hold_settles_while_the_peer_reads_nothing() {
+        let config = ConfigBuilder::new()
+            .workers(1)
+            .pin_to_core(false)
+            .max_connections(16)
+            .send_pool(4, 64)
+            .build()
+            .expect("valid test config");
+        let (mut driver, _wake) = test_driver(&config);
+        let (conn_index, mut client) = attach_conn(&mut driver);
+        let idx = conn_index as usize;
+        let conn = token(&driver, conn_index);
+        let ids = bounded_ids(2);
+        let sent_before = crate::metrics::BYTES
+            .value(crate::metrics::bytes::SENT)
+            .unwrap_or(0);
+        driver
+            .make_ctx()
+            .send_bounded(conn, b"head", ids[0])
+            .expect("admitted");
+        driver
+            .make_ctx()
+            .send_awaited(conn, &vec![b'f'; ROOM_FILL], ids[1])
+            .expect("queued");
+        assert_eq!(driver.send_copy_pool.free_count(), 3, "one permit held");
+        for _ in 0..20 {
+            assert!(pump_sends(&mut driver, Duration::from_millis(5)).is_empty());
+        }
+        let SendSide::Send { slot } = driver.backend_conns[idx].send else {
+            panic!("the SendV waits for room");
+        };
+        let in_flight = driver.send_slots[slot as usize]
+            .as_ref()
+            .expect("in flight");
+        assert_eq!(in_flight.entries.len(), 2, "both went in one SendV");
+        assert_eq!(in_flight.settled, 1);
+        let completions = take_completions(&mut driver);
+        assert_eq!(completions.len(), 1, "only the first settled");
+        assert_eq!(completions[0].0, ids[0]);
+        assert_eq!(*completions[0].1.as_ref().expect("written"), 4);
+        assert_eq!(driver.send_copy_pool.free_count(), 4, "permit returned");
+        assert_eq!(driver.room_waited_sends, ids[1..], "only the second waited");
+
+        drain(&mut driver, conn_index, &mut client, 4 + ROOM_FILL);
+        let completions = take_completions(&mut driver);
+        assert_eq!(completions.len(), 1);
+        assert_eq!(completions[0].0, ids[1]);
+        assert_eq!(
+            *completions[0].1.as_ref().expect("written"),
+            ROOM_FILL as u32
+        );
+        // Under `cargo test` other tests in this process add to the counter.
+        if std::env::var_os("NEXTEST").is_some() {
+            let sent = crate::metrics::BYTES
+                .value(crate::metrics::bytes::SENT)
+                .unwrap_or(0)
+                - sent_before;
+            assert_eq!(sent, (4 + ROOM_FILL) as u64, "each byte counted once");
+        }
+    }
+
+    /// A progress completion that reports exactly the bytes of the first
+    /// entry settles it, and leaves the next, which its `F_WAITED` marks.
+    /// The completions are fed by hand, before the backend has written
+    /// anything, so their counts are exact.
+    #[test]
+    fn progress_up_to_an_entry_s_last_byte_settles_it() {
+        let config = test_config();
+        let (mut driver, _wake) = test_driver(&config);
+        let (conn_index, mut client) = attach_conn(&mut driver);
+        let idx = conn_index as usize;
+        let conn = token(&driver, conn_index);
+        let ids = bounded_ids(2);
+        driver
+            .make_ctx()
+            .send_awaited(conn, b"head", ids[0])
+            .expect("queued");
+        driver
+            .make_ctx()
+            .send_awaited(conn, b"tail", ids[1])
+            .expect("queued");
+        driver.submit_dirty_sends();
+        let SendSide::Send { slot } = driver.backend_conns[idx].send else {
+            panic!("a SendV in flight");
+        };
+        use crate::backend::completion_backend::{F_PROGRESS, F_WAITED};
+        assert!(driver.complete_send(slot, 3, F_PROGRESS).is_none());
+        assert!(take_completions(&mut driver).is_empty(), "3 of 4 bytes");
+        assert!(
+            driver
+                .complete_send(slot, 4, F_PROGRESS | F_WAITED)
+                .is_none()
+        );
+        let completions = take_completions(&mut driver);
+        assert_eq!(completions.len(), 1, "the head ends at byte 4");
+        assert_eq!(completions[0].0, ids[0]);
+        assert_eq!(driver.room_waited_sends, ids[1..], "the tail is marked");
+        assert!(pump_until_sent(&mut driver, conn_index).is_empty());
+        let completions = take_completions(&mut driver);
+        assert_eq!(completions.len(), 1);
+        assert_eq!(completions[0].0, ids[1]);
+        let mut got = [0u8; 8];
+        client.read_exact(&mut got).expect("the client reads both");
+        assert_eq!(&got, b"headtail");
+    }
+
+    /// A backend with `Caps::SEND_WAITED` reports a stop for room before
+    /// the first byte as progress 0 (contract 4). That marks both sends of
+    /// the operation, and the head keeps its mark when a later progress
+    /// completion settles it. The later stop marks the send queued behind
+    /// the operation since the first one.
+    #[test]
+    fn each_stop_for_room_marks_the_sends_unsettled_or_queued_at_it() {
+        let config = test_config();
+        let (mut driver, _wake) = test_driver(&config);
+        let (conn_index, mut client) = attach_conn(&mut driver);
+        let idx = conn_index as usize;
+        let conn = token(&driver, conn_index);
+        let ids = bounded_ids(3);
+        driver
+            .make_ctx()
+            .send_awaited(conn, b"head", ids[0])
+            .expect("queued");
+        driver
+            .make_ctx()
+            .send_awaited(conn, b"tail", ids[1])
+            .expect("queued");
+        driver.submit_dirty_sends();
+        let SendSide::Send { slot } = driver.backend_conns[idx].send else {
+            panic!("a SendV in flight");
+        };
+        use crate::backend::completion_backend::{F_PROGRESS, F_WAITED};
+        assert!(
+            driver
+                .complete_send(slot, 0, F_PROGRESS | F_WAITED)
+                .is_none()
+        );
+        assert_eq!(driver.room_waited_sends, ids[..2], "both were unsettled");
+        driver
+            .make_ctx()
+            .send_awaited(conn, b"more", ids[2])
+            .expect("queued");
+        assert!(
+            driver
+                .complete_send(slot, 6, F_PROGRESS | F_WAITED)
+                .is_none()
+        );
+        let completions = take_completions(&mut driver);
+        assert_eq!(completions.len(), 1);
+        assert_eq!(completions[0].0, ids[0]);
+        assert_eq!(driver.room_waited_sends, ids, "each marked once");
+        assert!(pump_until_sent(&mut driver, conn_index).is_empty());
+        assert_eq!(take_completions(&mut driver).len(), 2);
+        let mut got = [0u8; 12];
+        client
+            .read_exact(&mut got)
+            .expect("the client reads all three");
+        assert_eq!(&got, b"headtailmore");
+    }
+
+    /// A final completion's `F_WAITED` says the socket was full at some
+    /// point, not where, so it marks nothing more once a progress
+    /// completion has marked the operation: the send queued after that
+    /// stop stays unmarked. The final completion is fed by hand, so the
+    /// test ends without pumping the backend, whose own completion for the
+    /// operation would name a freed slot.
+    #[test]
+    fn a_final_completion_after_a_stop_marks_no_later_send() {
+        let config = test_config();
+        let (mut driver, _wake) = test_driver(&config);
+        let (conn_index, _client) = attach_conn(&mut driver);
+        let idx = conn_index as usize;
+        let conn = token(&driver, conn_index);
+        let ids = bounded_ids(3);
+        driver
+            .make_ctx()
+            .send_awaited(conn, b"head", ids[0])
+            .expect("queued");
+        driver
+            .make_ctx()
+            .send_awaited(conn, b"tail", ids[1])
+            .expect("queued");
+        driver.submit_dirty_sends();
+        let SendSide::Send { slot } = driver.backend_conns[idx].send else {
+            panic!("a SendV in flight");
+        };
+        use crate::backend::completion_backend::{F_PROGRESS, F_WAITED};
+        assert!(
+            driver
+                .complete_send(slot, 2, F_PROGRESS | F_WAITED)
+                .is_none()
+        );
+        assert_eq!(driver.room_waited_sends, ids[..2]);
+        driver
+            .make_ctx()
+            .send_awaited(conn, b"more", ids[2])
+            .expect("queued");
+        assert!(driver.complete_send(slot, 8, F_WAITED).is_none());
+        assert_eq!(take_completions(&mut driver).len(), 2);
+        assert_eq!(
+            driver.room_waited_sends,
+            ids[..2],
+            "the third is not marked"
+        );
+    }
+
+    /// Batching: 20000 awaited sends queued at once go out 1024 to a
+    /// `SendV`, so the peer reads them all in about 20 passes of the send
+    /// loop, not 20000, and each settles once with its length.
+    #[test]
+    fn twenty_thousand_queued_sends_take_about_twenty_passes() {
+        const SENDS: usize = 20_000;
+        let config = test_config();
+        let (mut driver, _wake) = test_driver(&config);
+        let (conn_index, mut client) = attach_conn(&mut driver);
+        let conn = token(&driver, conn_index);
+        let ids = bounded_ids(SENDS);
+        for &id in &ids {
+            driver
+                .make_ctx()
+                .send_awaited(conn, b"x", id)
+                .expect("queued");
+        }
+        let read = std::thread::spawn(move || {
+            let mut got = vec![0u8; SENDS];
+            client.read_exact(&mut got).expect("the client reads them");
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut passes = 0;
+        while driver.sends_outstanding(conn_index as usize) {
+            assert!(std::time::Instant::now() < deadline, "never drained");
+            assert!(pump_sends(&mut driver, Duration::from_millis(10)).is_empty());
+            passes += 1;
+        }
+        read.join().expect("the reading thread");
+        let completions = take_completions(&mut driver);
+        assert_eq!(completions.len(), SENDS);
+        assert!(completions.iter().all(|(_, r)| matches!(r, Ok(1))));
+        assert!(
+            passes <= 4 * SENDS.div_ceil(MAX_SEND_IOVECS),
+            "{passes} passes for {SENDS} sends"
+        );
     }
 
     /// A send that fails reports the write error to its id, and
