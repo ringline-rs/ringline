@@ -2057,11 +2057,15 @@ enum DrainAction {
 ///
 /// Readiness is edge-triggered, so ending a drain while datagrams are queued
 /// leaves them unread until another datagram arrives. A connected UDP socket
-/// reports an ICMP error once, on the next receive, and that receive takes no
-/// datagram, so the drain skips `ECONNREFUSED` (port unreachable),
-/// `ECONNRESET`, `EHOSTUNREACH` and `ENETUNREACH`. `EINTR` is retried. Any
-/// other error ends the drain: skipping a persistent error such as `EBADF`
-/// or `ENOMEM` would spin the worker.
+/// reports a hard ICMP error once, on the next receive, and that receive takes
+/// no datagram (Linux clears `sk_err` as it reports it), so the drain skips
+/// the errnos Linux's `udp_err` and `__udp6_lib_err` set for one:
+/// `ECONNREFUSED` (port unreachable), `EHOSTUNREACH`, `ENETUNREACH`,
+/// `ENOPROTOOPT` (protocol unreachable), `EHOSTDOWN`, `ENONET` (Linux only),
+/// `EPROTO` (parameter problem), `EMSGSIZE` (fragmentation needed, with path
+/// MTU discovery on) and `EACCES` (IPv6 administratively prohibited). `EINTR`
+/// is retried. Any other error ends the drain: skipping a persistent error
+/// such as `EBADF` or `ENOMEM` would spin the worker.
 fn udp_drain_action(e: &io::Error) -> DrainAction {
     if e.kind() == io::ErrorKind::WouldBlock {
         return DrainAction::Stop;
@@ -2070,11 +2074,29 @@ fn udp_drain_action(e: &io::Error) -> DrainAction {
         return DrainAction::Retry;
     }
     match e.raw_os_error() {
-        Some(libc::ECONNREFUSED | libc::ECONNRESET | libc::EHOSTUNREACH | libc::ENETUNREACH) => {
-            DrainAction::Skip
-        }
+        Some(errno) if is_icmp_error(errno) => DrainAction::Skip,
         _ => DrainAction::Stop,
     }
+}
+
+/// Whether `errno` is one a connected UDP socket reports for a hard ICMP
+/// error; see [`udp_drain_action`].
+fn is_icmp_error(errno: i32) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "hermit"))]
+    if errno == libc::ENONET {
+        return true;
+    }
+    matches!(
+        errno,
+        libc::ECONNREFUSED
+            | libc::EHOSTUNREACH
+            | libc::ENETUNREACH
+            | libc::ENOPROTOOPT
+            | libc::EHOSTDOWN
+            | libc::EPROTO
+            | libc::EMSGSIZE
+            | libc::EACCES
+    )
 }
 
 /// Logs the error that ended a UDP drain. `WouldBlock` is the normal end.
@@ -2115,12 +2137,18 @@ mod tests {
         assert_eq!(udp_drain_action(&os(libc::EINTR)), DrainAction::Retry);
         for c in [
             libc::ECONNREFUSED,
-            libc::ECONNRESET,
             libc::EHOSTUNREACH,
             libc::ENETUNREACH,
+            libc::ENOPROTOOPT,
+            libc::EHOSTDOWN,
+            libc::EPROTO,
+            libc::EMSGSIZE,
+            libc::EACCES,
         ] {
             assert_eq!(udp_drain_action(&os(c)), DrainAction::Skip, "errno {c}");
         }
+        #[cfg(target_os = "linux")]
+        assert_eq!(udp_drain_action(&os(libc::ENONET)), DrainAction::Skip);
         // Persistent errors must stop the drain, not spin it.
         for c in [libc::EBADF, libc::ENOTSOCK, libc::ENOMEM, libc::EINVAL] {
             assert_eq!(udp_drain_action(&os(c)), DrainAction::Stop, "errno {c}");

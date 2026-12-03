@@ -1196,12 +1196,18 @@ The code path is real; the trigger was not produced.
   Fixed by #1039 (2026-12-03, after the f03eb85d reconciliation). Both mio
   UDP drain loops (`recv_from` and the GRO `recvmsg`)
   ask `udp_drain_action` in `backend/mio/event_loop.rs`: `WouldBlock` stops,
-  `EINTR` retries, `ECONNREFUSED`, `ECONNRESET`, `EHOSTUNREACH` and
-  `ENETUNREACH` are skipped, and any other error is logged at `warn` and
-  stops the drain, so a persistent error (`EBADF`, `ENOTSOCK`, `ENOMEM`)
-  cannot spin the worker. The unit test `udp_drain_action_by_errno` fails
-  with only `ECONNREFUSED` skipped and `EINTR` stopping. No integration test
-  produces the ICMP error.
+  `EINTR` retries, and the errnos Linux's `udp_err` and `__udp6_lib_err`
+  report once for a hard ICMP error on a connected socket are skipped
+  (`ECONNREFUSED`, `EHOSTUNREACH`, `ENETUNREACH`, `ENOPROTOOPT`,
+  `EHOSTDOWN`, `ENONET`, `EPROTO`, `EMSGSIZE`, `EACCES`; from the kernel
+  source's `harderr` paths and `icmp_err_convert`/`tab_unreach`, not run).
+  Any other error is logged at `warn` and stops the drain, so a persistent
+  error (`EBADF`, `ENOTSOCK`, `ENOMEM`) cannot spin the worker. The unit
+  test `udp_drain_action_by_errno` fails with only `ECONNREFUSED` skipped
+  and `EINTR` stopping. No integration test produces these errors.
+  `probe_closed_peer` in `tests/udp.rs` covers the `ECONNREFUSED` path. No
+  release was affected: mio has connected a connected bind's socket only
+  since #573, which is not released.
 - **PL5** After an ICMP port-unreachable, a connected `send_to` is retried
   once on mio (`io.rs:5651–5658`) and on io_uring fails in its CQE with the
   caller already holding `Ok(())` (`uring/event_loop.rs:4171–4173`). Which
