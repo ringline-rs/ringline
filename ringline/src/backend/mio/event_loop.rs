@@ -5088,7 +5088,7 @@ mod tests {
         let conn = el
             .driver
             .make_ctx()
-            .start_connect(listener.local_addr().expect("address"))
+            .start_connect(listener.local_addr().expect("address"), None)
             .expect("connect");
         let idx = conn.index as usize;
         el.executor.connect_waiters[idx] = true;
@@ -5127,7 +5127,7 @@ mod tests {
         let conn = el
             .driver
             .make_ctx()
-            .start_connect(listener.local_addr().expect("address"))
+            .start_connect(listener.local_addr().expect("address"), None)
             .expect("connect");
         let slot = match el.driver.backend_conns[conn.index as usize].send {
             SendSide::Connect { slot } => slot,
@@ -5160,7 +5160,7 @@ mod tests {
         let conn = el
             .driver
             .make_ctx()
-            .start_connect(listener.local_addr().expect("address"))
+            .start_connect(listener.local_addr().expect("address"), None)
             .expect("connect");
         el.driver.make_ctx().arm_connect_timeout(conn.index, 60_000);
         let bound = el.compute_poll_timeout().expect("the connect deadline");
@@ -5185,7 +5185,7 @@ mod tests {
         let conn = el
             .driver
             .make_ctx()
-            .start_connect(listener.local_addr().expect("address"))
+            .start_connect(listener.local_addr().expect("address"), None)
             .expect("connect");
         el.driver.make_ctx().arm_connect_timeout(conn.index, 100);
         // A later deadline on a slot with no connect stands for a connect

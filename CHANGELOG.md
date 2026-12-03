@@ -616,6 +616,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   timeout it still resolves `WouldBlock` at once. TCP connects are
   unchanged. (#1041)
 
+- On io_uring, a connect whose SQE the submission queue refuses
+  (`io_uring_enter` returns `EAGAIN` or `EBUSY` under ring backpressure) is
+  handled like a full Unix backlog, for `connect`, `connect(..).tls(..)` and
+  `connect_unix`. With `.timeout(d)` the connect keeps its slot and the push
+  is retried, with waits from 50 µs doubling to 10 ms, until the ring takes
+  it (the connect then proceeds) or `d` runs out (`TimedOut`). Without a
+  timeout it resolves `WouldBlock` at once, with no `raw_os_error()`. Before,
+  either case resolved at once with kind `Other`.
+
 - **Breaking:** On Linux, the default worker count, `physical_core_count()`
   and worker pinning count only the CPUs in the process's affinity mask (the
   main thread's), which `taskset <command>`, a cpuset cgroup
@@ -1787,9 +1796,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   resolves to that error, with its own kind: `socket(2)` failing (for
   example `EMFILE`); on io_uring, a fixed-file registration error or, on
   `connect_unix`, a path too long for `sun_path` (`InvalidInput`); on mio,
-  a backend registration error. A connect the io_uring submission queue
-  refused is still kind `Other`, as are other setup failures such as a
-  full connection table. A caller that downcast `get_ref()` to
+  a backend registration error. Other setup failures, such as a full
+  connection table, are still kind `Other`; for a connect the io_uring
+  submission queue refuses, see the entry under Changed. A caller that downcast `get_ref()` to
   `ringline::Error::Io` to recognise a setup failure no longer finds one.
   Every release wrapped these errors as kind `Other`: 0.1.x with a message
   only, 0.2.0 to 0.6.12 with the inner `ringline::Error`. (#1043)

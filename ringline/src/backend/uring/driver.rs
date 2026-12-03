@@ -569,25 +569,56 @@ impl Default for PushRetryBackoff {
     }
 }
 
-/// A Unix connect with a timeout that the kernel refused with `EAGAIN`
-/// because the listener's backlog is full.
+/// An outbound connect with a timeout whose Connect is to be pushed again:
+/// either the ring refused its push (`Ring::submit_connect` returned the
+/// `io_uring_enter` error, Domain Invariant 7), or, for a Unix connect, the
+/// kernel refused it with `EAGAIN` because the listener's backlog is full.
 ///
 /// io_uring's `IORING_OP_CONNECT` to a full `AF_UNIX` backlog posts `-EAGAIN`
 /// at once, and a freed backlog slot completes nothing, so there is no event
 /// to wait on (L17.1 in `docs/journal/2026-11-send-recv-paradigms-audit.md`).
-/// The connect is resubmitted on the schedule of the refused-push backoff,
-/// `PUSH_RETRY_BACKOFF_MIN` doubling to `PUSH_RETRY_BACKOFF_MAX`, kept per
-/// connect. It is not counted in `Driver::push_retries_pending`: the ring
-/// refused nothing, and a backlog can stay full for the whole timeout.
+/// Either way the connect is pushed again on the schedule of the refused-push
+/// backoff, `PUSH_RETRY_BACKOFF_MIN` doubling to `PUSH_RETRY_BACKOFF_MAX`,
+/// kept per connect, until the push succeeds or the connect deadline passes.
+/// It is not counted in `Driver::push_retries_pending`, so its schedule stays
+/// its own: a backlog can stay full for the whole timeout.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct UnixConnectRetry {
+pub(crate) struct ConnectRetry {
     pub(crate) conn_index: u32,
     pub(crate) generation: u32,
-    /// When to resubmit; part of `Driver::next_deadline`. `None` while the
-    /// resubmitted Connect is in the kernel.
+    /// When to push the Connect again; part of `Driver::next_deadline`.
+    /// `None` while the pushed Connect is in the kernel. While `Some`, no
+    /// Connect for this entry is in the kernel.
     pub(crate) next_at: Option<std::time::Instant>,
-    /// The wait after the next `EAGAIN`.
+    /// The wait after the next refusal.
     pub(crate) delay: std::time::Duration,
+}
+
+/// Schedule the next push of `conn_index`'s Connect, refused at `now` (by
+/// the ring, or by a full Unix backlog): after `PUSH_RETRY_BACKOFF_MIN` the
+/// first time, and after twice the previous wait, up to
+/// `PUSH_RETRY_BACKOFF_MAX`, each time after.
+pub(crate) fn schedule_connect_retry(
+    retries: &mut Vec<ConnectRetry>,
+    conn_index: u32,
+    generation: u32,
+    now: std::time::Instant,
+) {
+    let pos = retries
+        .iter()
+        .position(|r| r.conn_index == conn_index && r.generation == generation)
+        .unwrap_or_else(|| {
+            retries.push(ConnectRetry {
+                conn_index,
+                generation,
+                next_at: None,
+                delay: PUSH_RETRY_BACKOFF_MIN,
+            });
+            retries.len() - 1
+        });
+    let entry = &mut retries[pos];
+    entry.next_at = Some(now + entry.delay);
+    entry.delay = (entry.delay * 2).min(PUSH_RETRY_BACKOFF_MAX);
 }
 
 /// A worker's multishot accept on one merged listener.
@@ -894,10 +925,10 @@ pub(crate) struct Driver {
     /// Connect cancels for connects whose timeout fired, which the SQ had no
     /// room for: (conn_index, generation). Retried each iteration.
     pub(crate) pending_connect_cancels: Vec<(u32, u32)>,
-    /// Unix connects with a timeout that a full listener backlog refused
-    /// with `EAGAIN`, retried until their connect deadline
-    /// (`AsyncEventLoop::retry_unix_connects`).
-    pub(crate) unix_connect_retries: Vec<UnixConnectRetry>,
+    /// Connects with a timeout whose push the ring refused, or that a full
+    /// Unix listener backlog refused with `EAGAIN`, pushed again until their
+    /// connect deadline (`AsyncEventLoop::retry_connects`).
+    pub(crate) connect_retries: Vec<ConnectRetry>,
     /// Pre-allocated batch buffer for draining CQEs.
     /// Tuple: (user_data, result, flags).
     pub(crate) cqe_batch: Vec<(u64, i32, u32)>,
@@ -1522,7 +1553,7 @@ impl Driver {
             connect_addrs,
             connect_deadlines: crate::backend::uring::connect_deadlines::ConnectDeadlines::new(),
             pending_connect_cancels: Vec::new(),
-            unix_connect_retries: Vec::new(),
+            connect_retries: Vec::new(),
             cqe_batch: Vec::with_capacity(config.sq_entries as usize * 4),
             cqe_cursor: 0,
             tcp_nodelay: config.tcp_nodelay,
@@ -1693,6 +1724,7 @@ impl Driver {
             fixed_buffer_sends,
             zero_copy_hold_cap: self.zero_copy_hold_cap,
             connect_deadlines: &mut self.connect_deadlines,
+            connect_retries: &mut self.connect_retries,
             send_queues: &mut self.send_queues,
             close_notify_armed: &mut self.close_notify_armed,
             nvme_devices: &mut self.nvme_devices,
@@ -1838,8 +1870,8 @@ impl Driver {
     /// earliest connect deadline, the end of a merged accept's backoff
     /// (`merged_accept_retry_at`), and the next retry of a refused push
     /// (`push_retry`: the next retry, or now until a retry has been
-    /// refused), and the next resubmit of a Unix connect refused by a full
-    /// backlog (`unix_connect_retries`).
+    /// refused), and the next push of a connect whose push the ring refused or
+    /// that a full Unix backlog refused (`connect_retries`).
     /// Takes `&mut self` to drop connect deadlines that are no longer live.
     pub(crate) fn next_deadline(&mut self) -> Option<std::time::Instant> {
         let push_retry = (self.push_retries_pending() > 0).then(|| {
@@ -1855,11 +1887,7 @@ impl Driver {
                 state.close_pending.then_some(state.close_notify_deadline)?
             })
             .min();
-        let unix_connect = self
-            .unix_connect_retries
-            .iter()
-            .filter_map(|r| r.next_at)
-            .min();
+        let unix_connect = self.connect_retries.iter().filter_map(|r| r.next_at).min();
         [
             self.handshake_deadlines.next_deadline(),
             close,
@@ -1891,32 +1919,15 @@ impl Driver {
             + self.ring.disk_retries_pending()
     }
 
-    /// Schedule the resubmit of `conn_index`'s Connect, which a full Unix
-    /// backlog refused with `EAGAIN` at `now`: after `PUSH_RETRY_BACKOFF_MIN`
-    /// the first time, and after twice the previous wait, up to
-    /// `PUSH_RETRY_BACKOFF_MAX`, each time after.
-    pub(crate) fn schedule_unix_connect_retry(
+    /// Schedule the next push of `conn_index`'s Connect; see
+    /// [`schedule_connect_retry`].
+    pub(crate) fn schedule_connect_retry(
         &mut self,
         conn_index: u32,
         generation: u32,
         now: std::time::Instant,
     ) {
-        let pos = self
-            .unix_connect_retries
-            .iter()
-            .position(|r| r.conn_index == conn_index && r.generation == generation)
-            .unwrap_or_else(|| {
-                self.unix_connect_retries.push(UnixConnectRetry {
-                    conn_index,
-                    generation,
-                    next_at: None,
-                    delay: PUSH_RETRY_BACKOFF_MIN,
-                });
-                self.unix_connect_retries.len() - 1
-            });
-        let entry = &mut self.unix_connect_retries[pos];
-        entry.next_at = Some(now + entry.delay);
-        entry.delay = (entry.delay * 2).min(PUSH_RETRY_BACKOFF_MAX);
+        schedule_connect_retry(&mut self.connect_retries, conn_index, generation, now);
     }
 
     /// Park a zero-copy slab entry's resubmission, as a refused push does.
