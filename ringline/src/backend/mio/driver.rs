@@ -1625,10 +1625,11 @@ impl Driver {
     }
 
     /// Fail the awaited sends of the `Send` or `SendV` in flight on `idx`, if
-    /// any, with `err()`, and return their copy-pool permits. The entries'
-    /// bytes stay in `send_slots` until the operation's completion, since
-    /// the backend may still write them; the completion then finds the
-    /// connection's `send` changed and drops them.
+    /// any, with `err()`, and return their copy-pool permits. Entries that a
+    /// progress completion already settled keep their `Ok` and are skipped.
+    /// The entries' bytes stay in `send_slots` until the operation's final
+    /// completion, since the backend may still write them; that completion
+    /// then finds the connection's `send` changed and drops them.
     pub(crate) fn fail_in_flight_sends(&mut self, idx: usize, err: impl Fn() -> io::Error) {
         let SendSide::Send { slot } = self.backend_conns[idx].send else {
             return;
@@ -3794,15 +3795,16 @@ pub(crate) mod tests {
             .send_awaited(conn, &vec![b'f'; ROOM_FILL], ids[1])
             .expect("queued");
         let len = filled + 4 + ROOM_FILL;
+        // The first pass meets the full socket and posts progress 0; the
+        // reader starts only after it, so the head cannot be written first.
+        assert!(pump_sends(&mut driver, Duration::from_secs(1)).is_empty());
         let mut reader = client.try_clone().expect("clone the client");
         let read = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(50));
             let mut got = vec![0u8; len];
             reader
                 .read_exact(&mut got)
                 .expect("the client reads it all");
         });
-        assert!(pump_sends(&mut driver, Duration::from_secs(1)).is_empty());
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while driver.sends_outstanding(idx) {
             assert!(pump_sends(&mut driver, Duration::from_millis(10)).is_empty());
@@ -3835,6 +3837,11 @@ pub(crate) mod tests {
         let idx = conn_index as usize;
         let conn = token(&driver, conn_index);
         let ids = bounded_ids(2);
+        // nextest runs each test in its own process, so no other test adds
+        // to the global counter.
+        let sent_before = crate::metrics::BYTES
+            .value(crate::metrics::bytes::SENT)
+            .unwrap_or(0);
         driver
             .make_ctx()
             .send_bounded(conn, b"head", ids[0])
@@ -3870,6 +3877,11 @@ pub(crate) mod tests {
             *completions[0].1.as_ref().expect("written"),
             ROOM_FILL as u32
         );
+        let sent = crate::metrics::BYTES
+            .value(crate::metrics::bytes::SENT)
+            .unwrap_or(0)
+            - sent_before;
+        assert_eq!(sent, (4 + ROOM_FILL) as u64, "each byte counted once");
     }
 
     /// A progress completion that reports exactly the bytes of the first

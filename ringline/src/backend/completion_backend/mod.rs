@@ -40,9 +40,9 @@
 //!    backend; the driver never resubmits a remainder. At every stop for
 //!    room a backend first posts a progress completion: [`F_PROGRESS`] and
 //!    [`F_WAITED`], with the bytes written so far, counted from the start of
-//!    the operation, as the result. It posts one also before the first byte
-//!    and at a count it has already reported, except as the bound below
-//!    allows. A stop is the operation starting to wait for room, before its
+//!    the operation, as the result. This includes a stop before the first
+//!    byte (result 0) and a stop at a count an earlier progress completion
+//!    already reported, except as the bound below allows. A stop is the operation starting to wait for room, before its
 //!    first write or after one. A write attempt that takes no byte continues
 //!    the current stop, and an operation that stays waiting across several
 //!    `wait`s has stopped once. A backend may post progress at other times
@@ -66,7 +66,11 @@
 //!    waiting. A held-back completion reports the first stop for room since
 //!    the previous one, with `F_WAITED`. If there was no stop, the backend
 //!    may drop it, or post a count less than the length without `F_WAITED`.
-//!    Such a backend has at most one progress completion and the final
+//!    Once the held-back completion is returned, the backend posts the next
+//!    one under the same rule, no later than the driver's next `wait` or
+//!    `poll`, if the operation has stopped at a count above the one
+//!    reported. So an operation waiting for room has the count it waits at
+//!    reported within two `wait`s or `poll`s of the stop. Such a backend has at most one progress completion and the final
 //!    completion of each operation posted and not returned, so a completion
 //!    queue of twice [`Limits::max_in_flight`] holds them. A later stop the
 //!    held-back completion does not report leaves no send unmarked: each
@@ -126,11 +130,11 @@
 //! test that the extension relaxes says so in a `Relaxed when:` line, so
 //! the relaxation is one visible change:
 //!
-//! - Operations with more than one final completion: a zero-copy send
+//! - Operations with more than one completion, other than the progress
+//!   completions of contract 4: a zero-copy send
 //!   completes once with its result and again with [`F_NOTIF`], and its
 //!   buffer stays the backend's until the second; a multishot datagram
-//!   receive completes once per datagram. Progress completions of `Send` and
-//!   `SendV` (contract 4) are part of the base contract, not one of these.
+//!   receive completes once per datagram.
 //! - Buffers the backend lends to the driver: a multishot receive with
 //!   provided buffers names a backend-owned buffer in its completion, which
 //!   the driver returns after use.
