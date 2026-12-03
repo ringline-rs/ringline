@@ -974,8 +974,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   names as `ringline-worker`, `ringline-accept`, `ringline-resolv`,
   `ringline-spawne`, `ringline-blocki` and `ringline-disk-i`, with no index.
   Tooling that matches on those prefixes needs the new ones.
-- mio: a burst of disk-I/O completions writes the worker's wake pipe once
-  instead of once per completion, and the event loop reuses one events
+- mio: a burst of disk-I/O completions wakes the worker once instead of
+  once per completion, and the event loop reuses one events
   `Vec` instead of allocating one per iteration. A serial `fs::read_into`
   makes one allocation per operation instead of two. Finding P1 of
   `docs/journal/2026-11-file-io-audit.md` (#875).
@@ -2839,8 +2839,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   That kills a process whose SIGPIPE disposition is the default; Rust programs
   ignore SIGPIPE unless they reset it. Calling `shutdown()`, joining the
   workers and then dropping the `Runtime` was enough, because the worker
-  closed its wake pipe's read end on exit. The `WakeHandle` now owns both ends
-  of the pipe.
+  closed its wake pipe's read end on exit. The `WakeHandle` now keeps the
+  worker's wake mechanism open, and mio workers no longer wake through a pipe
+  (see the `mio::Waker` entry under Changed).
 
 - Docs: `send_backpressured`'s documented error set omitted
   `io::ErrorKind::NotConnected`, which is what a waiter actually gets when the
