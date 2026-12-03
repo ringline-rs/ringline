@@ -1475,7 +1475,9 @@ impl RinglineBuilder {
     /// An existing socket file at the given path is removed before binding
     /// only if nothing is listening on it: the runtime connects to it, and a
     /// refused connection marks it stale. If the connection succeeds, the
-    /// launch fails with `AddrInUse` and the file is left alone. A file of
+    /// launch fails with `AddrInUse` and the file is left alone. On macOS a
+    /// listener whose backlog is full refuses the connection, so its file
+    /// counts as stale and is removed. A file of
     /// another type is left in place and the launch fails. At shutdown the
     /// runtime removes the socket file it created, provided the path still
     /// names the same file (same device and inode), so a socket another
@@ -3336,12 +3338,61 @@ pub(crate) fn create_listener(addr: SocketAddr) -> Result<OwnedFd, crate::error:
     Ok(owned)
 }
 
+/// What a connect to an existing Unix socket file showed.
+#[cfg(unix)]
+enum UnixProbe {
+    /// A listener accepted the connection, or has a full backlog.
+    Live,
+    /// The connection was refused: nothing listens on the file.
+    Stale,
+    /// Any other result; the file is left for `bind` to report on.
+    Unknown,
+}
+
+/// Connects a nonblocking `AF_UNIX` stream socket to `storage`. The socket
+/// is nonblocking because a blocking connect to a Linux listener whose
+/// backlog is full waits until the listener accepts; nonblocking, it fails
+/// at once with `EAGAIN`, which counts as live. macOS refuses a connect to a
+/// full backlog with `ECONNREFUSED`, so there a listener with a full backlog
+/// counts as stale.
+#[cfg(unix)]
+fn probe_unix_socket(storage: &libc::sockaddr_storage, addr_len: u32) -> UnixProbe {
+    let Ok(fd) = stream_socket(crate::sys::AF_UNIX) else {
+        return UnixProbe::Unknown;
+    };
+    let raw = fd.as_raw_fd();
+    unsafe {
+        let flags = libc::fcntl(raw, libc::F_GETFL, 0);
+        if flags < 0 || libc::fcntl(raw, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+            return UnixProbe::Unknown;
+        }
+    }
+    let ret = unsafe {
+        libc::connect(
+            raw,
+            storage as *const libc::sockaddr_storage as *const libc::sockaddr,
+            addr_len as libc::socklen_t,
+        )
+    };
+    if ret == 0 {
+        return UnixProbe::Live;
+    }
+    match io::Error::last_os_error().raw_os_error() {
+        Some(libc::ECONNREFUSED) => UnixProbe::Stale,
+        Some(e) if e == libc::EAGAIN || e == libc::EWOULDBLOCK || e == libc::EINPROGRESS => {
+            UnixProbe::Live
+        }
+        _ => UnixProbe::Unknown,
+    }
+}
+
 /// Create a Unix domain socket listener at the given path.
 ///
 /// An existing socket file at `path` is removed only when nothing listens on
-/// it: a `connect(2)` that fails with `ECONNREFUSED` marks it stale. A
-/// connect that succeeds fails the bind with `EADDRINUSE` and removes
-/// nothing; any other connect error leaves the file for `bind` to report on.
+/// it: a nonblocking `connect(2)` that fails with `ECONNREFUSED` marks it
+/// stale (`probe_unix_socket`). A connect that succeeds, or fails with
+/// `EAGAIN` (a full backlog on Linux), fails the bind with `EADDRINUSE` and
+/// removes nothing; any other connect error leaves the file for `bind` to report on.
 /// A file of any other type is left in place and `bind` fails with
 /// `EADDRINUSE`. A path that does not fit in `sockaddr_un` fails with
 /// `InvalidInput`. After `bind`, the file's device and inode are recorded so
@@ -3362,18 +3413,17 @@ fn create_unix_listener(path: &Path) -> Result<Arc<ListenerSockets>, crate::erro
         if let Ok(meta) = std::fs::symlink_metadata(path)
             && meta.file_type().is_socket()
         {
-            match std::os::unix::net::UnixStream::connect(path) {
-                Ok(live) => {
-                    drop(live);
+            match probe_unix_socket(&storage, addr_len) {
+                UnixProbe::Live => {
                     return Err(crate::error::Error::Io(io::Error::new(
                         io::ErrorKind::AddrInUse,
                         format!("a server is listening on {}", path.display()),
                     )));
                 }
-                Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
+                UnixProbe::Stale => {
                     let _ = std::fs::remove_file(path);
                 }
-                Err(_) => {}
+                UnixProbe::Unknown => {}
             }
         }
     }

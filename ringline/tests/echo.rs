@@ -7950,6 +7950,73 @@ fn bind_unix_does_not_take_a_live_socket() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// A listener whose backlog is full is still live: on Linux the probe
+/// fails with `EAGAIN` at once instead of waiting for an accept, and the
+/// launch fails with `AddrInUse`. (macOS refuses such a connect, so the file
+/// counts as stale there.)
+#[cfg(target_os = "linux")]
+#[test]
+fn bind_unix_does_not_take_a_socket_with_a_full_backlog() {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    let path = unix_test_path("full");
+    let _ = std::fs::remove_file(&path);
+    let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    // Linux applies a second listen(2) to the backlog.
+    assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+    let mut held = Vec::new();
+    loop {
+        let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_NONBLOCK, 0) };
+        assert!(fd >= 0);
+        let c = unsafe { std::os::unix::net::UnixStream::from_raw_fd(fd) };
+        let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        for (d, b) in addr
+            .sun_path
+            .iter_mut()
+            .zip(path.as_os_str().as_encoded_bytes())
+        {
+            *d = *b as libc::c_char;
+        }
+        let ret = unsafe {
+            libc::connect(
+                fd,
+                &addr as *const libc::sockaddr_un as *const libc::sockaddr,
+                std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
+            )
+        };
+        if ret != 0 {
+            assert_eq!(
+                io::Error::last_os_error().raw_os_error(),
+                Some(libc::EAGAIN)
+            );
+            break;
+        }
+        held.push(c);
+        assert!(held.len() < 16, "backlog never filled");
+    }
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let launch_path = path.clone();
+    std::thread::spawn(move || {
+        let result = RinglineBuilder::new(test_config())
+            .bind_unix(&launch_path)
+            .launch::<AsyncEcho>();
+        let _ = tx.send(result.map(|(shutdown, handles)| stop_and_join(shutdown, handles)));
+    });
+    match rx.recv_timeout(Duration::from_secs(10)) {
+        Ok(Ok(())) => panic!("launch took the socket of a listener with a full backlog"),
+        Ok(Err(ringline::Error::Io(e))) => {
+            assert_eq!(e.kind(), std::io::ErrorKind::AddrInUse, "{e}")
+        }
+        Ok(Err(e)) => panic!("unexpected error: {e:?}"),
+        Err(_) => panic!("launch waited on the probe connect"),
+    }
+    assert!(path.exists());
+    drop(held);
+    drop(listener);
+    let _ = std::fs::remove_file(&path);
+}
+
 /// A socket file nothing listens on is replaced.
 #[test]
 fn bind_unix_replaces_a_stale_socket() {

@@ -593,9 +593,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
-- `bind_unix` no longer replaces the socket of a live server: it connects to
+- **Breaking:** `bind_unix` no longer replaces the socket of a live server: it connects to
   an existing socket file first, removes it only when the connection is
   refused (a stale file), and otherwise fails the launch with `AddrInUse`.
+  On macOS a listener whose backlog is full also refuses, so its file is
+  still removed.
   The runtime now removes the socket file it created at shutdown, if the
   path still names the file it bound.
 
