@@ -1743,6 +1743,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- A `with_bytes` callback that closed its own connection
+  (`SendHalf::close` or `Connection::close`) and returned `NeedMore`,
+  `NeedAtLeast` or `Consumed(0)` parked the read instead of resolving it to
+  `0`, as `with_data` does. In an `on_accept` task
+  the close then released the connection and dropped the task without the
+  read returning. `with_bytes` now checks the receive state after its
+  callback. Both backends, in 0.3.0 to 0.6.12. (#1035)
+
 - io_uring: a launch with UDP sockets, NVMe devices, fs or direct I/O
   configured could fail with EMFILE ("io_uring refused N entries") whenever
   the `RLIMIT_NOFILE` soft limit ended up below `max_connections` plus those
