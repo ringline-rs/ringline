@@ -301,7 +301,7 @@ pub struct Config {
     /// bound-but-unlistening socket fails with `EINVAL`.
     pub(crate) merged_accept_live: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// Every worker's wake handle. Set by `launch()`; the worker's `Config`
-    /// holds every wake fd open until the worker exits, and the mio backend
+    /// keeps every wake handle alive until the worker exits, and the mio backend
     /// passes it to the per-worker disk-I/O pool, whose threads can outlive
     /// the worker.
     pub(crate) wake_keep_alive: Option<crate::wakeup::WakeKeepAlive>,

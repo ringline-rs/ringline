@@ -111,8 +111,8 @@ pub(crate) enum SendSide {
 /// [`MioBackend`]: an accepted stream (`Driver::attach_recv_stream`), or an
 /// outbound one from its `Connect` on (`DriverCtx::start_connect`). The
 /// backend connects it, receives on it and writes to it. The driver reads
-/// `SO_SNDBUF` through `fd`'s raw descriptor (`SendHalf::send_buffer_size`), which stays open until the
-/// `Close` that `finish_close` submits runs.
+/// `SO_SNDBUF` through `fd`'s raw descriptor (`SendHalf::send_buffer_size`),
+/// which stays open until the `Close` that `finish_close` submits runs.
 #[derive(Default)]
 pub(crate) struct BackendConn {
     /// The backend's descriptor and its raw fd. `None` once `finish_close`

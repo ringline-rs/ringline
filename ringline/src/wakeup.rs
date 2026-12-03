@@ -271,8 +271,9 @@ pub(crate) fn create_wake_fd() -> io::Result<(RawFd, WakeHandle)> {
 /// Owning clones of every worker's wake handle, held by each pool and worker
 /// thread.
 ///
-/// A thread holding one keeps every worker's wake fd open, so the [`WakeFd`]s
-/// it carries stay valid for as long as it runs, including after the
+/// A thread holding one keeps what every worker's [`WakeFd`] points to alive
+/// (the eventfd on io_uring, the backend waker on mio), so the `WakeFd`s it
+/// carries stay valid for as long as it runs, including after the
 /// `Runtime` has dropped. Cloned when a thread starts, never per request.
 pub(crate) type WakeKeepAlive = Arc<[WakeHandle]>;
 

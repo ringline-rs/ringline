@@ -101,7 +101,8 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         drop(self.driver.accept_rx.take());
         // Close this worker's sockets: no task reads or writes them again,
         // and a peer then sees the connection end. Each `Close` cancels the
-        // connection's operations and closes its descriptor when the backend runs it, in the `poll` below.
+        // connection's operations and closes its descriptor when the backend
+        // runs it, in the `poll` below.
         for idx in 0..self.driver.backend_conns.len() {
             if let Some((fd, _)) = std::mem::take(&mut self.driver.backend_conns[idx]).fd {
                 let user_data = encode_user_data(UD_CLOSE, idx as u32, 0);
@@ -2085,8 +2086,9 @@ mod tests {
 
     /// Build an event loop with no acceptor and no optional subsystems.
     ///
-    /// `prepare_run` is deliberately not called (it only registers the wake
-    /// pipe, which nothing here polls). As in `driver::tests::test_driver`,
+    /// `prepare_run` is deliberately not called (it only registers Ringkern's
+    /// completion ring, on Hermit with the `ringkern` feature, which nothing
+    /// here uses). As in `driver::tests::test_driver`,
     /// the returned `WakeHandle` must stay bound for the loop's lifetime.
     fn test_loop(config: &Config) -> (AsyncEventLoop<NoopHandler>, crate::wakeup::WakeHandle) {
         test_loop_with_accept(config, None)

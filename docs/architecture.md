@@ -132,8 +132,8 @@ timeouts, submits queued sends, and calls `MioBackend::wait` with a timeout:
 the earliest of the next tick (`tick_timeout_us`), the earliest timer, and the
 earliest TLS handshake, connect and close deadline, or no timeout with no tick
 and nothing due. It then handles the completions (connect, receive, hangup,
-send, writable, shutdown, close) and the readiness of the sockets the driver
-still polls itself (UDP, and on Hermit with the `ringkern` feature the
+send, writable, shutdown, close) and the readiness of the sources the driver
+still polls itself (UDP sockets, and on Hermit with the `ringkern` feature the
 completion ring), drains cross-thread channels, polls ready tasks,
 finishes deferred closes, and calls `on_tick`. A cross-thread wake ends the
 wait without a completion, so the loop drains every channel on each

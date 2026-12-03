@@ -49,9 +49,9 @@ pub(crate) struct Inbox {
     /// Set after an id is pushed, so the executor takes the lock only after a
     /// wake has set it.
     nonempty: AtomicBool,
-    /// The worker's wake fd, written by the push that sets `nonempty`, so a
-    /// worker blocked in its event loop wakes. Unset for an executor with no event loop (unit
-    /// tests).
+    /// The worker's wake handle, woken by the push that sets `nonempty`, so a
+    /// worker blocked in its event loop wakes. Unset for an executor with no
+    /// event loop (unit tests).
     wake: OnceLock<crate::wakeup::WakeHandle>,
 }
 

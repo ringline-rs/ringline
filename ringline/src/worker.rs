@@ -1108,9 +1108,9 @@ impl Drop for Runtime {
         //     is a no-op.
         //   * `ListenerSockets::shut_down` only sets a socket option and
         //     calls `shutdown(SHUT_RD)`, both of which can repeat.
-        //   * `WakeHandle::wake` after the workers have joined writes
-        //     into a wake fd that is still open but unread; it never
-        //     errors.
+        //   * `WakeHandle::wake` after the workers have joined goes to an
+        //     eventfd (io_uring) or a backend waker (mio) that is still
+        //     open but unread, and reports no error.
         // Calling it unconditionally here makes the RAII idiom work
         // while leaving the explicit `.shutdown()` path unchanged.
         self.shutdown();
@@ -1990,7 +1990,7 @@ impl RinglineBuilder {
 
         crate::metrics::init_metadata();
 
-        // Create per-worker channels and wake fds. `worker_wake_handles`
+        // Create per-worker channels and wake handles. `worker_wake_handles`
         // (Arc-based) is what `Runtime` keeps and what
         // `worker_wake_handle()` hands out to users; `worker_wake_fds`
         // (Copy) is what internal request structs and peer handoff use on hot
@@ -2233,7 +2233,7 @@ impl RinglineBuilder {
                 .map(|(idx, sockets, _)| (*idx, Arc::clone(sockets)))
                 .collect();
             config.merged_accept_live = merged_live.clone();
-            // The worker's hold on every wake fd: `config` lives in the worker
+            // The worker's hold on every wake handle: `config` lives in the worker
             // thread until it exits. On io_uring its event loop reads its own
             // eventfd by number, and in merged accept mode it wakes peers. On
             // mio its driver installs its backend's waker through a `WakeFd`.
