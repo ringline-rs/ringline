@@ -65,6 +65,8 @@ image = "{image}"
 gpu = false
 data_address = "{server_ip}/24"
 boot_timeout = 600
+# vpmu = true gives the guest a full vPMU; without it, on a host with the KVM pmc page, perf record falls back to cpu-clock.
+vpmu = true
 
 [[jobs.steps]]
 type = "anvil-vm"
