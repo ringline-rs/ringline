@@ -16226,7 +16226,7 @@ mod tests {
     /// Without a timeout, or on a TCP connect, EAGAIN resolves the connect
     /// with `WouldBlock` at once and schedules nothing.
     #[test]
-    fn eagain_resolves_would_block_without_a_timeout_or_on_tcp() {
+    fn a_connect_eagain_resolves_would_block_without_a_timeout_or_on_tcp() {
         for (unix, timeout) in [(true, false), (false, true)] {
             let mut el = make_test_loop();
             let (conn_index, generation) = connecting_slot(&mut el);
