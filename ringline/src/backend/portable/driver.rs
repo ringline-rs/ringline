@@ -18,6 +18,8 @@ use crate::buffer::send_copy::{SendCopyPool, SlotReservation};
 use crate::config::Config;
 use crate::connection::{ConnectionTable, Lifecycle, WriteHalf};
 use crate::disk_io_pool::DiskIoPool;
+#[cfg(test)]
+use crate::driver_ops::DriverOps;
 use crate::handler::{ConnSendState, DriverCtx};
 use crate::runtime::send_completion::SendId;
 

@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 
 use crate::backend::ActiveDriver;
+use crate::driver_ops::DriverOps;
 use crate::error::TimerExhausted;
 use crate::handler::ConnId;
 use crate::runtime::send_completion::{Admit, PoolView, SendAdmissionOrder, SendId};
@@ -1328,9 +1329,12 @@ impl ConnCtx {
                     let id = executor.register_send(conn_index);
                     let result = send_ctx(driver, executor, conn_index)
                         .send_parts(token)
-                        .without_zero_copy_cap()
-                        .guard(crate::guard::GuardBox::new(AccumulatorGuard(frozen)))
-                        .submit_awaited(id);
+                        .and_then(|builder| {
+                            builder
+                                .without_zero_copy_cap()
+                                .guard(crate::guard::GuardBox::new(AccumulatorGuard(frozen)))
+                                .submit_awaited(id)
+                        });
                     if let Err(e) = result {
                         executor.withdraw_send(id);
                         driver.accumulators.put_back(conn_index, keep);
@@ -1926,7 +1930,7 @@ impl AsyncSendBuilder {
             // refused.
             let unwinding = WithdrawUnlessDisarmed(Some(id));
             let mut ctx = send_ctx(driver, executor, conn_index);
-            let mut builder = ctx.send_parts(self.token);
+            let mut builder = ctx.send_parts(self.token)?;
             let mut consumed = 0usize;
             for part in parts {
                 match part {
@@ -4308,9 +4312,11 @@ impl DirectForward {
                     if ctx.zero_copy_over_cap(token) {
                         ctx.send_awaited(token, &chunk, id)
                     } else {
-                        ctx.send_parts(token)
-                            .guard(crate::guard::GuardBox::new(AccumulatorGuard(chunk.clone())))
-                            .submit_awaited(id)
+                        ctx.send_parts(token).and_then(|builder| {
+                            builder
+                                .guard(crate::guard::GuardBox::new(AccumulatorGuard(chunk.clone())))
+                                .submit_awaited(id)
+                        })
                     }
                 };
                 match submitted {
@@ -5498,7 +5504,7 @@ fn submit_batch_parts(
     if !batch_is_tls(ctx, token.index) {
         ctx.batch_plain_ready(token, parts)?;
         let n = parts.len();
-        let mut builder = ctx.send_parts(token);
+        let mut builder = ctx.send_parts(token)?;
         for part in parts.drain(..) {
             builder = match part {
                 SendPart::Copy(data) => builder.copy(data),

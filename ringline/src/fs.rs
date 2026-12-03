@@ -121,6 +121,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use bytes::BytesMut;
 
 use crate::buf::{IoBuf, IoBufMut};
+use crate::driver_ops::DriverOps;
 use crate::runtime::CURRENT_TASK_ID;
 use crate::runtime::io::{CURRENT_DRIVER, DiskIoFuture, with_state};
 use crate::runtime::waker::pending;

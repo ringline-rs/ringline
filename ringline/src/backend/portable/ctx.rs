@@ -5,6 +5,7 @@ use std::io;
 use std::net::SocketAddr;
 
 use crate::buffer::send_copy::SendCopyPool;
+use crate::driver_ops::DriverOps;
 use crate::fs::FileKind;
 use crate::handler::*;
 
@@ -101,270 +102,6 @@ pub(crate) struct DriverCtx<'a> {
 }
 
 impl<'a> DriverCtx<'a> {
-    /// Request shutdown of this worker's event loop.
-    pub fn request_shutdown(&mut self) {
-        *self.shutdown_requested = true;
-    }
-
-    /// Send data on a connection (copy into pending send buffer).
-    ///
-    /// The data is buffered in the per-connection send queue. The event loop
-    /// submits it to the backend as a `Send` or `SendV` before its next wait.
-    ///
-    /// On a TLS connection the data is encrypted into a `Vec` and queued the
-    /// same way; nothing is written in this call. Every public send attaches
-    /// an id (`send_awaited`), so only tests call this.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn send(&mut self, conn: ConnId, data: &[u8]) -> io::Result<()> {
-        self.send_inner(conn, data, None)
-    }
-
-    /// [`send`](Self::send), with `id` carried on the queued entry: it
-    /// settles with `data.len()` once the entry's last byte reaches the
-    /// socket. On `Err` nothing was queued and `id` is the caller's to
-    /// cancel.
-    pub(crate) fn send_awaited(
-        &mut self,
-        conn: ConnId,
-        data: &[u8],
-        id: crate::runtime::send_completion::SendId,
-    ) -> io::Result<()> {
-        self.send_inner(conn, data, Some(id))
-    }
-
-    fn send_inner(
-        &mut self,
-        conn: ConnId,
-        data: &[u8],
-        id: Option<crate::runtime::send_completion::SendId>,
-    ) -> io::Result<()> {
-        // A completion reports the length as `u32`.
-        let len = send_len(data.len())?;
-        let conn_state = self
-            .connections
-            .get(conn.index)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "invalid connection"))?;
-        if conn_state.generation != conn.generation {
-            return Err(io::Error::new(
-                io::ErrorKind::NotConnected,
-                "stale connection",
-            ));
-        }
-        // As the io_uring `send`. Of the two flags `closing_refusal` reads,
-        // mio sets only `aborted`.
-        if let Some(e) = self.send_queues[conn.index as usize].closing_refusal() {
-            return Err(e);
-        }
-        // As the io_uring `send`: a record queued after the close_notify
-        // would follow the alert, and the peer discards it.
-        if self.backend_conns[conn.index as usize].close_notify_queued {
-            return Err(close_notify_sent_error());
-        }
-        // Every non-waiting mio send comes through here and is queued in
-        // order on the connection, so each is refused behind a waiting one,
-        // guards included. `forward_to_conn` queues its chunks from the event loop
-        // (`Driver::forward_push`) and is not refused: it can go out ahead of
-        // a waiting send.
-        if self.ticket_waiting {
-            return Err(ticket_waiting_error());
-        }
-
-        // TLS path: encrypt and push ciphertext into the pending send queue.
-        let tls = !self.tls_table.is_null() && unsafe { (*self.tls_table).has(conn.index) };
-        let bytes = if tls {
-            let tls_table = unsafe { &mut *self.tls_table };
-            match crate::tls::encrypt_for_send_mio(tls_table, conn.index, data) {
-                Ok(bytes) => bytes,
-                Err(e) => {
-                    // The record layer is finished: a record rustls sealed
-                    // before the failure spent a sequence number with no
-                    // ciphertext queued for it, so the next record would be
-                    // `bad_record_mac` at the peer, and TLS 1.2 cannot
-                    // rekey. Same rule as io_uring's `encrypt_tls_send`.
-                    self.close(conn);
-                    return Err(e);
-                }
-            }
-        } else {
-            data.to_vec()
-        };
-        let idx = conn.index as usize;
-        let entry = match id {
-            // Nothing to write, so nothing will complete it: settle now.
-            Some(id) if bytes.is_empty() => {
-                self.settled_sends.push_back((id, Ok(len)));
-                return Ok(());
-            }
-            Some(id) => crate::backend::portable::driver::PendingSend::awaited(bytes, id, len),
-            None if tls && bytes.is_empty() => return Ok(()),
-            None => crate::backend::portable::driver::PendingSend::plain(bytes),
-        };
-        self.queued_sends[idx].push_back(entry);
-        self.mark_send_dirty(idx);
-        Ok(())
-    }
-
-    /// Queue a bounded (`send_backpressured`) send, admitting it against the
-    /// copy pool first.
-    ///
-    /// mio never copies into pool memory — the bytes go through a `Vec` like
-    /// every other mio send — so here the pool is purely the *admission
-    /// budget*: the call reserves `ceil(len / slot_size)` slots and holds
-    /// that reservation unfilled as the entry's permit, so the same
-    /// `Config::send_pool` knob throttles bounded sends identically on both
-    /// backends (`docs/mio-bounded-send-design.md`, "What a bounded send is
-    /// on mio", records the decision and the alternatives).
-    ///
-    /// Nothing is written synchronously: admission *is* the reservation.
-    /// On `Ok` the operation is queued and exactly one completion for `id`
-    /// will reach `Driver::settled_sends` — `Ok(len)` when the backend
-    /// reports its last byte written, by a progress completion or the final
-    /// one (`Driver::complete_send`), `Err` if
-    /// it is discarded first (`Driver::clear_pending_sends`,
-    /// `Driver::fail_in_flight_sends`). On `Err` nothing was
-    /// reserved or queued and no completion for `id` will ever be produced,
-    /// so the caller owns the failure.
-    ///
-    /// Called by `Admission::poll_waiting` once the
-    /// send-capacity FIFO says it is this id's turn.
-    pub(crate) fn send_bounded(
-        &mut self,
-        conn: ConnId,
-        data: &[u8],
-        id: crate::runtime::send_completion::SendId,
-    ) -> io::Result<()> {
-        // A completion reports the length as `u32`.
-        let len = send_len(data.len())?;
-        let conn_state = self
-            .connections
-            .get(conn.index)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "invalid connection"))?;
-        if conn_state.generation != conn.generation {
-            return Err(io::Error::new(
-                io::ErrorKind::NotConnected,
-                "stale connection",
-            ));
-        }
-        // Same refusal, kind and message as the io_uring `send`. On mio only
-        // `abort` sets a flag it reads: `close_submitted` is set by the
-        // io_uring close path alone (a mio close defers teardown until the
-        // connection's sends complete, and `finish_close` fails whatever is
-        // still queued).
-        if let Some(e) = self.send_queues[conn.index as usize].closing_refusal() {
-            return Err(e);
-        }
-        if self.backend_conns[conn.index as usize].close_notify_queued {
-            return Err(close_notify_sent_error());
-        }
-
-        let idx = conn.index as usize;
-        let slot_size = self.send_copy_pool.slot_size() as usize;
-
-        // A TLS connection is admitted against the *ciphertext* bound, sized
-        // before rustls mutates: past the first record a shortfall would
-        // close the connection instead of applying backpressure. Plain sends
-        // keep the plaintext sizing they have always had.
-        let tls_bound = if self.tls_table.is_null() {
-            None
-        } else {
-            let tls_table = unsafe { &*self.tls_table };
-            tls_table.ciphertext_capacity(conn.index, data.len())
-        };
-        // The same number `send_backpressured`'s future enqueued, by
-        // construction rather than by agreement.
-        let needed =
-            bounded_send_slots(self.send_copy_pool, self.tls_table, conn.index, data.len())?;
-        let owner = crate::buffer::send_copy::SlotOwner::conn(conn.index, conn.generation);
-        let mut permit = match self.send_copy_pool.reserve_slots(owner, needed) {
-            Ok(r) => r,
-            Err(crate::buffer::send_copy::ReserveError::Exhausted) => {
-                return Err(io::Error::other("send copy pool exhausted"));
-            }
-            Err(crate::buffer::send_copy::ReserveError::TooLarge { needed, capacity }) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!(
-                        "send of {} bytes needs {needed} send-pool slots but the pool has \
-                         {capacity} (raise Config::send_pool)",
-                        data.len()
-                    ),
-                ));
-            }
-        };
-
-        // TLS: encrypt first, then carry the id and permit on the ciphertext
-        // entry. The permit was sized by the conservative bound above; once
-        // the records exist the true cost is known, so the surplus goes back
-        // to the pool rather than sitting on a queued entry until it is sent.
-        if let Some(bound) = tls_bound {
-            let tls_table = unsafe { &mut *self.tls_table };
-            let ciphertext = match crate::tls::encrypt_for_send_mio(tls_table, conn.index, data) {
-                Ok(c) => c,
-                Err(e) => {
-                    // rustls has already advanced; nothing is queued, so
-                    // give the permit back and let the caller see the
-                    // error (no completion for `id` is produced). The
-                    // connection is closed for the reason `send_inner`
-                    // gives: a sealed record's sequence number is spent.
-                    self.release_permit(permit);
-                    self.close(conn);
-                    return Err(e);
-                }
-            };
-            // The tripwire. Two hazards are modelled rather than measured —
-            // unbuffered record waste, and rustls draining a queued alert or
-            // key_update into the same destination. A bound checked only by
-            // the tests written for it drifts; if one is ever beaten, a debug
-            // build says so here rather than closing a connection in
-            // production.
-            debug_assert!(
-                ciphertext.len() <= bound.bytes(),
-                "TLS ciphertext bound beaten: bounded {} bytes, rustls produced {}",
-                bound.bytes(),
-                ciphertext.len(),
-            );
-            if ciphertext.is_empty() {
-                // Nothing to queue and therefore nothing that could ever
-                // complete the id: settle it here.
-                self.release_permit(permit);
-                self.settled_sends.push_back((id, Ok(len)));
-                return Ok(());
-            }
-            // `.min(needed)` cannot normally bind — the tripwire above fires
-            // first if it would — but in a release build it keeps a beaten
-            // bound from turning into a grow, which `shrink_reservation`
-            // refuses. Holding the larger permit is the safe direction.
-            let keep = ciphertext.len().div_ceil(slot_size).min(needed);
-            if keep < permit.remaining() {
-                self.send_copy_pool.shrink_reservation(&mut permit, keep);
-                // Slots came back, so the send-capacity head may now fit.
-                *self.capacity_released = true;
-            }
-            self.queued_sends[idx].push_back(
-                crate::backend::portable::driver::PendingSend::bounded(ciphertext, id, len, permit),
-            );
-            self.mark_send_dirty(idx);
-            return Ok(());
-        }
-
-        if data.is_empty() {
-            // Nothing to write, so no operation would carry it: complete it
-            // here.
-            self.release_permit(permit);
-            self.settled_sends.push_back((id, Ok(0)));
-            return Ok(());
-        }
-
-        self.queued_sends[idx].push_back(crate::backend::portable::driver::PendingSend::bounded(
-            data.to_vec(),
-            id,
-            len,
-            permit,
-        ));
-        self.mark_send_dirty(idx);
-        Ok(())
-    }
-
     /// Return an unfilled admission permit to the copy pool and record that
     /// capacity came back, so the event loop wakes the send-capacity head.
     fn release_permit(&mut self, permit: crate::buffer::send_copy::SlotReservation) {
@@ -393,288 +130,6 @@ impl<'a> DriverCtx<'a> {
             self.sends_dirty_flag[idx] = true;
             self.sends_dirty.push(idx as u32);
         }
-    }
-
-    /// Close a connection. Marks it `Closing` and defers teardown (socket,
-    /// buffers, executor cleanup, slot release) to the event loop's
-    /// drain_pending_closes — releasing the slot here left the executor's
-    /// parked future and waiter flags alive into the slot's next occupant.
-    ///
-    /// On a TLS connection the close waits for the queued sends and the
-    /// close_notify behind them until `CLOSE_NOTIFY_TIMEOUT` from now, as on
-    /// io_uring; a plaintext connection's waits for its queued sends with no
-    /// deadline.
-    pub fn close(&mut self, conn: ConnId) {
-        if let Some(cs) = self.connections.get_mut(conn.index) {
-            if cs.generation != conn.generation {
-                return;
-            }
-            if cs.close_requested() {
-                return;
-            }
-            cs.lifecycle = crate::connection::Lifecycle::Closing;
-        } else {
-            return;
-        }
-        let tls = !self.tls_table.is_null() && unsafe { (*self.tls_table).has(conn.index) };
-        let state = &mut self.send_queues[conn.index as usize];
-        state.close_pending = true;
-        if tls && state.close_notify_deadline.is_none() {
-            state.close_notify_deadline = Some(std::time::Instant::now() + CLOSE_NOTIFY_TIMEOUT);
-        }
-        self.pending_closes.push(conn.index);
-    }
-
-    /// Get TLS session info for a connection.
-    pub fn tls_info(&self, conn: ConnId) -> Option<crate::tls::TlsInfo> {
-        let cs = self.connections.get(conn.index)?;
-        if cs.generation != conn.generation {
-            return None;
-        }
-        if self.tls_table.is_null() {
-            return None;
-        }
-        let tls_table = unsafe { &*self.tls_table };
-        tls_table.get_info(conn.index)
-    }
-
-    /// Shut down the write half of a connection.
-    ///
-    /// With nothing queued or in flight, marks the write half `Shutdown`
-    /// and leaves a `ShutdownWrite` due, which goes out before the next wait
-    /// ahead of any send queued after this call. Otherwise records
-    /// `WriteHalf::ShutdownPending`, and `Driver::submit_sends` submits the
-    /// `ShutdownWrite` once the queue drains.
-    pub fn shutdown_write(&mut self, conn: ConnId) {
-        let idx = conn.index as usize;
-        let Some(cs) = self.connections.get_mut(conn.index) else {
-            return;
-        };
-        if cs.generation != conn.generation {
-            return;
-        }
-        // Idempotent, and a requested close owns the socket from here on.
-        if !matches!(cs.write, crate::connection::WriteHalf::Open) || cs.close_requested() {
-            return;
-        }
-        if !crate::backend::portable::driver::sends_outstanding(
-            &self.queued_sends[idx],
-            &self.backend_conns[idx],
-        ) {
-            cs.write = crate::connection::WriteHalf::Shutdown;
-            // On a connection still connecting, the `ShutdownWrite` waits
-            // for the `Connect`, the send-side operation in flight.
-            self.backend_conns[idx].shutdown_due = true;
-        } else {
-            // Defer the FIN until the queue drains: the completion of the
-            // send that drains it marks the connection, and the pass that
-            // submits sends the `ShutdownWrite`.
-            cs.write = crate::connection::WriteHalf::ShutdownPending;
-        }
-        self.mark_send_dirty(idx);
-    }
-
-    /// Start an outbound TCP connection. Returns its token immediately; the
-    /// caller registers the waiter that takes the connection.
-    ///
-    /// The socket is registered with the backend at once and its `Connect`
-    /// submitted, so the backend makes the `connect(2)` call, in its next
-    /// wait. Its completion (`AsyncEventLoop::complete_connect`) resolves
-    /// the connect; an error `connect(2)` returns at once, such as
-    /// `ENETUNREACH`, reaches the caller that way too. With `timeout`, the
-    /// connect's deadline is armed that far from now (`arm_connect_timeout`).
-    pub(crate) fn start_connect(
-        &mut self,
-        addr: SocketAddr,
-        timeout: Option<std::time::Duration>,
-    ) -> Result<ConnId, crate::error::Error> {
-        use crate::backend::completion_backend::{CompletionBackend, FdKind, Op};
-        use crate::backend::portable::driver::{
-            BackendConn, InFlightConnect, SendSide, UD_CLOSE, UD_CONNECT, encode_user_data,
-        };
-
-        let conn_index = self
-            .connections
-            .allocate_outbound()
-            .ok_or_else(|| crate::error::Error::Io(io::Error::other("connection table full")))?;
-
-        let registered = crate::backend::portable::driver::connect_socket(&addr, self.tcp_nodelay)
-            .and_then(|fd| self.backend.register(fd, FdKind::Stream));
-        let fd = match registered {
-            Ok(r) => r,
-            Err(e) => {
-                self.connections.release(conn_index);
-                return Err(crate::error::Error::Io(e));
-            }
-        };
-
-        let generation = self.connections.generation(conn_index);
-        // SAFETY: plain data.
-        let mut storage: Box<libc::sockaddr_storage> = Box::new(unsafe { std::mem::zeroed() });
-        let addr_len = crate::backend::socket_addr_to_sockaddr(addr, &mut storage);
-        let addr_ptr: *const libc::sockaddr_storage = &*storage;
-        let slot = match self.connect_slots_free.pop() {
-            Some(slot) => slot,
-            None => {
-                self.connect_slots.push(None);
-                (self.connect_slots.len() - 1) as u32
-            }
-        };
-        let op = Op::Connect {
-            fd,
-            addr: addr_ptr,
-            addr_len,
-        };
-        // SAFETY: the address is in a box `connect_slots[slot]` owns until
-        // the completion, and nothing writes it.
-        if let Err(e) = unsafe {
-            self.backend
-                .submit(op, encode_user_data(UD_CONNECT, conn_index, slot))
-        } {
-            // Over the limits the backend was set up with, which
-            // `backend_limits` sizes for every connection.
-            debug_assert!(false, "Connect refused: {e}");
-            self.connect_slots_free.push(slot);
-            // SAFETY: the operation names no memory.
-            let _ = unsafe {
-                self.backend.submit(
-                    Op::Close { fd, reset: false },
-                    encode_user_data(UD_CLOSE, conn_index, 0),
-                )
-            };
-            self.connections.release(conn_index);
-            return Err(crate::error::Error::Io(e));
-        }
-        self.connect_slots[slot as usize] = Some(InFlightConnect {
-            conn_index,
-            generation,
-            addr: storage,
-        });
-
-        let idx = conn_index as usize;
-        self.backend_conns[idx] = BackendConn {
-            fd: Some(fd),
-            send: SendSide::Connect { slot },
-            ..BackendConn::default()
-        };
-        // Defensive, as at accept: a freshly allocated slot should have an
-        // empty send queue, but anything left must go through the
-        // permit-aware clear rather than being dropped.
-        self.clear_pending_sends(idx, || {
-            io::Error::new(
-                io::ErrorKind::ConnectionAborted,
-                "connection slot reused by a new connect",
-            )
-        });
-        if let Some(cs) = self.connections.get_mut(conn_index) {
-            cs.peer_addr = Some(crate::connection::PeerAddr::Tcp(addr));
-        }
-        if let Some(timeout) = timeout {
-            let ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
-            self.arm_connect_timeout(conn_index, ms);
-        }
-
-        Ok(ConnId::new(conn_index, generation))
-    }
-
-    /// Unix domain socket connects are not implemented on mio.
-    pub(crate) fn start_connect_unix(
-        &mut self,
-        _path: &std::path::Path,
-        _timeout: Option<std::time::Duration>,
-    ) -> Result<ConnId, crate::error::Error> {
-        Err(crate::error::Error::Io(io::Error::other(
-            "mio connect_unix not yet implemented",
-        )))
-    }
-
-    /// Arm a connect timeout on a connect that has already been submitted. Does
-    /// not depend on the transport. Mirrors the io_uring method of the same
-    /// name (#528). `start_connect` calls it.
-    pub(crate) fn arm_connect_timeout(&mut self, conn_index: u32, timeout_ms: u64) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
-        // With no deadline armed, the cached minimum may be a deadline of a
-        // connect that has since finished; drop it.
-        if *self.connect_pending == 0 {
-            *self.connect_deadline_min = None;
-        }
-        if self.connect_deadlines[conn_index as usize]
-            .replace(deadline)
-            .is_none()
-        {
-            *self.connect_pending += 1;
-        }
-        *self.connect_deadline_min = Some(match *self.connect_deadline_min {
-            Some(min) => min.min(deadline),
-            None => deadline,
-        });
-    }
-
-    /// Start an outbound TLS connection. Returns its token immediately; the
-    /// caller registers the waiter that takes the connection once both
-    /// handshakes complete.
-    pub(crate) fn start_connect_tls(
-        &mut self,
-        addr: SocketAddr,
-        server_name: &str,
-        timeout: Option<std::time::Duration>,
-    ) -> Result<ConnId, crate::error::Error> {
-        if self.tls_table.is_null() {
-            return Err(crate::error::Error::RingSetup(
-                "TLS not configured".to_string(),
-            ));
-        }
-        let tls_table = unsafe { &mut *self.tls_table };
-        if !tls_table.has_client_config() {
-            return Err(crate::error::Error::RingSetup(
-                "TLS client config not set".to_string(),
-            ));
-        }
-
-        // Perform the TCP connect first.
-        let token = self.start_connect(addr, timeout)?;
-
-        // Create TLS client state (buffers ClientHello internally). On
-        // failure the already-established TCP connection must be torn down —
-        // returning early here used to leak the slot and the registered
-        // stream on every failed TLS connect attempt.
-        let sni = match ringline_tls::pki_types::ServerName::try_from(server_name.to_owned()) {
-            Ok(sni) => sni,
-            Err(e) => {
-                self.close(token);
-                return Err(crate::error::Error::RingSetup(format!(
-                    "invalid server name: {e}"
-                )));
-            }
-        };
-        if let Err(e) = tls_table.create_client(token.index, sni) {
-            self.close(token);
-            return Err(crate::error::Error::RingSetup(format!(
-                "TLS client setup failed: {e}"
-            )));
-        }
-
-        Ok(token)
-    }
-
-    /// Open an NVMe device (not supported on mio backend).
-    pub fn open_nvme_device(
-        &mut self,
-        _path: &str,
-        _nsid: u32,
-    ) -> io::Result<crate::nvme::NvmeDevice> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "NVMe passthrough requires the io_uring backend",
-        ))
-    }
-
-    /// Close an NVMe device (not supported on mio backend).
-    pub fn close_nvme_device(&mut self, _device: crate::nvme::NvmeDevice) -> io::Result<()> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "NVMe passthrough requires the io_uring backend",
-        ))
     }
 
     /// NVMe read (not supported on mio backend).
@@ -716,26 +171,6 @@ impl<'a> DriverCtx<'a> {
         _region: crate::buffer::fixed::RegionId,
         _key: crate::runtime::DiskIoKey,
     ) -> io::Result<u64> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "NVMe passthrough requires the io_uring backend",
-        ))
-    }
-
-    /// NVMe logical block size (not supported on mio backend).
-    pub(crate) fn nvme_lba_size(&self, _device: crate::nvme::NvmeDevice) -> io::Result<u32> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "NVMe passthrough requires the io_uring backend",
-        ))
-    }
-
-    /// NVMe flush (not supported on mio backend).
-    pub fn nvme_flush(
-        &mut self,
-        _device: crate::nvme::NvmeDevice,
-        _key: crate::runtime::DiskIoKey,
-    ) -> io::Result<()> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "NVMe passthrough requires the io_uring backend",
@@ -880,25 +315,6 @@ impl<'a> DriverCtx<'a> {
         Some(Ok(()))
     }
 
-    // ── fs and direct I/O files ───────────────────────────────────────
-    //
-    // fs files and direct I/O files run the same code, each kind with its own
-    // file table, fd vector and pool bound (`FileKind`).
-
-    fn file_table(&self, kind: FileKind) -> Option<&crate::fs::FsFileTable> {
-        match kind {
-            FileKind::Fs => self.fs_files.as_ref(),
-            FileKind::DirectIo => self.direct_io_files.as_ref(),
-        }
-    }
-
-    fn file_table_mut(&mut self, kind: FileKind) -> Option<&mut crate::fs::FsFileTable> {
-        match kind {
-            FileKind::Fs => self.fs_files.as_mut(),
-            FileKind::DirectIo => self.direct_io_files.as_mut(),
-        }
-    }
-
     fn file_fds(&self, kind: FileKind) -> &[Option<std::sync::Arc<std::os::fd::OwnedFd>>] {
         match kind {
             FileKind::Fs => self.fs_fds,
@@ -913,75 +329,6 @@ impl<'a> DriverCtx<'a> {
         match kind {
             FileKind::Fs => self.fs_fds,
             FileKind::DirectIo => self.direct_io_fds,
-        }
-    }
-
-    /// Open `path` into a slot of `kind`'s table on the disk I/O pool. With
-    /// `nocache` on macOS the pool also sets `F_NOCACHE` on the new fd.
-    ///
-    /// On completion the pool sends back the opened fd in
-    /// `DiskIoResult::opened`; the event loop moves it into the kind's fd
-    /// vector when it drains the response.
-    ///
-    /// Returns `(file_index, generation)`.
-    fn file_open(
-        &mut self,
-        kind: FileKind,
-        path: &std::path::Path,
-        flags: i32,
-        mode: u32,
-        nocache: bool,
-        key: crate::runtime::DiskIoKey,
-    ) -> io::Result<(u16, u32)> {
-        let files = self
-            .file_table_mut(kind)
-            .ok_or_else(|| kind.not_configured())?;
-        // Convert the path before allocating, so a bad path holds no slot.
-        let c_path = crate::fs::path_to_cstring(path)?;
-        let file_index = files.allocate().ok_or_else(|| kind.table_full())?;
-        let generation = files.get(file_index).map(|f| f.generation).unwrap_or(0);
-
-        #[cfg(not(target_os = "macos"))]
-        let _ = nocache;
-        let work = Box::new(move || {
-            let fd = match crate::sys::open(&c_path, flags, mode) {
-                Ok(fd) => fd,
-                Err(e) => {
-                    return crate::disk_io_pool::DiskIoResult {
-                        result: -e.raw_os_error().unwrap_or(libc::EIO),
-                        metadata: None,
-                        opened: None,
-                    };
-                }
-            };
-            // macOS has no O_DIRECT; F_NOCACHE bypasses the page cache.
-            #[cfg(target_os = "macos")]
-            if nocache {
-                unsafe {
-                    libc::fcntl(fd, libc::F_NOCACHE, 1);
-                }
-            }
-            // Return the fd as the result (positive value), and as an owned
-            // fd so a result that reaches no worker closes it.
-            crate::disk_io_pool::DiskIoResult {
-                result: fd,
-                metadata: None,
-                // SAFETY: `open` returned a fresh descriptor nothing else owns.
-                opened: Some(unsafe { std::os::fd::FromRawFd::from_raw_fd(fd) }),
-            }
-        });
-
-        match self.submit_disk_io(kind.pool_subsystem(), work, false, key) {
-            Ok(()) => {
-                self.pending_fs_opens.insert(key, (kind, file_index));
-                Ok((file_index, generation))
-            }
-            Err(e) => {
-                if let Some(files) = self.file_table_mut(kind) {
-                    files.release(file_index);
-                }
-                Err(e)
-            }
         }
     }
 
@@ -1093,9 +440,726 @@ impl<'a> DriverCtx<'a> {
         Ok(0)
     }
 
+    /// Submit a filesystem read via the disk I/O pool.
+    #[cfg(test)]
+    pub(crate) unsafe fn fs_read(
+        &mut self,
+        file: crate::fs::File,
+        offset: u64,
+        buf: *mut u8,
+        len: u32,
+        key: crate::runtime::DiskIoKey,
+    ) -> io::Result<u64> {
+        let (index, generation) = (file.index, file.generation);
+        unsafe {
+            self.file_read(
+                FileKind::Fs,
+                index,
+                generation,
+                offset,
+                buf,
+                len,
+                crate::buffer::fixed::RegionId::UNREGISTERED,
+                key,
+            )
+        }
+    }
+
+    /// Submit a filesystem write via the disk I/O pool.
+    #[cfg(test)]
+    pub(crate) unsafe fn fs_write(
+        &mut self,
+        file: crate::fs::File,
+        offset: u64,
+        buf: *const u8,
+        len: u32,
+        key: crate::runtime::DiskIoKey,
+    ) -> io::Result<u64> {
+        let (index, generation) = (file.index, file.generation);
+        unsafe {
+            self.file_write(
+                FileKind::Fs,
+                index,
+                generation,
+                offset,
+                buf,
+                len,
+                crate::buffer::fixed::RegionId::UNREGISTERED,
+                key,
+            )
+        }
+    }
+}
+
+impl<'a> DriverOps for DriverCtx<'a> {
+    type PartsBuilder<'b>
+        = std::convert::Infallible
+    where
+        Self: 'b;
+    type FileRef = std::sync::Arc<std::os::fd::OwnedFd>;
+
+    /// Zero-copy sends need the io_uring driver: this driver refuses them.
+    fn send_parts(&mut self, _conn: ConnId) -> io::Result<std::convert::Infallible> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "zero-copy sends are not supported on this backend",
+        ))
+    }
+
+    /// Request shutdown of this worker's event loop.
+    fn request_shutdown(&mut self) {
+        *self.shutdown_requested = true;
+    }
+
+    /// Send data on a connection (copy into pending send buffer).
+    ///
+    /// The data is buffered in the per-connection send queue. The event loop
+    /// submits it to the backend as a `Send` or `SendV` before its next wait.
+    ///
+    /// On a TLS connection the data is encrypted into a `Vec` and queued the
+    /// same way; nothing is written in this call. Every public send attaches
+    /// an id (`send_awaited`), so only tests call this.
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn send(&mut self, conn: ConnId, data: &[u8]) -> io::Result<()> {
+        self.send_inner(conn, data, None, false)
+    }
+
+    /// [`send`](Self::send), with `id` carried on the queued entry: it
+    /// settles with `data.len()` once the entry's last byte reaches the
+    /// socket. On `Err` nothing was queued and `id` is the caller's to
+    /// cancel.
+    fn send_awaited(
+        &mut self,
+        conn: ConnId,
+        data: &[u8],
+        id: crate::runtime::send_completion::SendId,
+    ) -> io::Result<()> {
+        self.send_inner(conn, data, Some(id), false)
+    }
+
+    fn send_inner(
+        &mut self,
+        conn: ConnId,
+        data: &[u8],
+        id: Option<crate::runtime::send_completion::SendId>,
+        _bounded: bool,
+    ) -> io::Result<()> {
+        // A completion reports the length as `u32`.
+        let len = send_len(data.len())?;
+        let conn_state = self
+            .connections
+            .get(conn.index)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "invalid connection"))?;
+        if conn_state.generation != conn.generation {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "stale connection",
+            ));
+        }
+        // As the io_uring `send`. Of the two flags `closing_refusal` reads,
+        // mio sets only `aborted`.
+        if let Some(e) = self.send_queues[conn.index as usize].closing_refusal() {
+            return Err(e);
+        }
+        // As the io_uring `send`: a record queued after the close_notify
+        // would follow the alert, and the peer discards it.
+        if self.backend_conns[conn.index as usize].close_notify_queued {
+            return Err(close_notify_sent_error());
+        }
+        // Every non-waiting mio send comes through here and is queued in
+        // order on the connection, so each is refused behind a waiting one,
+        // guards included. `forward_to_conn` queues its chunks from the event loop
+        // (`Driver::forward_push`) and is not refused: it can go out ahead of
+        // a waiting send.
+        if self.ticket_waiting {
+            return Err(ticket_waiting_error());
+        }
+
+        // TLS path: encrypt and push ciphertext into the pending send queue.
+        let tls = !self.tls_table.is_null() && unsafe { (*self.tls_table).has(conn.index) };
+        let bytes = if tls {
+            let tls_table = unsafe { &mut *self.tls_table };
+            match crate::tls::encrypt_for_send_mio(tls_table, conn.index, data) {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    // The record layer is finished: a record rustls sealed
+                    // before the failure spent a sequence number with no
+                    // ciphertext queued for it, so the next record would be
+                    // `bad_record_mac` at the peer, and TLS 1.2 cannot
+                    // rekey. Same rule as io_uring's `encrypt_tls_send`.
+                    self.close(conn);
+                    return Err(e);
+                }
+            }
+        } else {
+            data.to_vec()
+        };
+        let idx = conn.index as usize;
+        let entry = match id {
+            // Nothing to write, so nothing will complete it: settle now.
+            Some(id) if bytes.is_empty() => {
+                self.settled_sends.push_back((id, Ok(len)));
+                return Ok(());
+            }
+            Some(id) => crate::backend::portable::driver::PendingSend::awaited(bytes, id, len),
+            None if tls && bytes.is_empty() => return Ok(()),
+            None => crate::backend::portable::driver::PendingSend::plain(bytes),
+        };
+        self.queued_sends[idx].push_back(entry);
+        self.mark_send_dirty(idx);
+        Ok(())
+    }
+
+    /// Queue a bounded (`send_backpressured`) send, admitting it against the
+    /// copy pool first.
+    ///
+    /// mio never copies into pool memory — the bytes go through a `Vec` like
+    /// every other mio send — so here the pool is purely the *admission
+    /// budget*: the call reserves `ceil(len / slot_size)` slots and holds
+    /// that reservation unfilled as the entry's permit, so the same
+    /// `Config::send_pool` knob throttles bounded sends identically on both
+    /// backends (`docs/mio-bounded-send-design.md`, "What a bounded send is
+    /// on mio", records the decision and the alternatives).
+    ///
+    /// Nothing is written synchronously: admission *is* the reservation.
+    /// On `Ok` the operation is queued and exactly one completion for `id`
+    /// will reach `Driver::settled_sends` — `Ok(len)` when the backend
+    /// reports its last byte written, by a progress completion or the final
+    /// one (`Driver::complete_send`), `Err` if
+    /// it is discarded first (`Driver::clear_pending_sends`,
+    /// `Driver::fail_in_flight_sends`). On `Err` nothing was
+    /// reserved or queued and no completion for `id` will ever be produced,
+    /// so the caller owns the failure.
+    ///
+    /// Called by `Admission::poll_waiting` once the
+    /// send-capacity FIFO says it is this id's turn.
+    fn send_bounded(
+        &mut self,
+        conn: ConnId,
+        data: &[u8],
+        id: crate::runtime::send_completion::SendId,
+    ) -> io::Result<()> {
+        // A completion reports the length as `u32`.
+        let len = send_len(data.len())?;
+        let conn_state = self
+            .connections
+            .get(conn.index)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "invalid connection"))?;
+        if conn_state.generation != conn.generation {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "stale connection",
+            ));
+        }
+        // Same refusal, kind and message as the io_uring `send`. On mio only
+        // `abort` sets a flag it reads: `close_submitted` is set by the
+        // io_uring close path alone (a mio close defers teardown until the
+        // connection's sends complete, and `finish_close` fails whatever is
+        // still queued).
+        if let Some(e) = self.send_queues[conn.index as usize].closing_refusal() {
+            return Err(e);
+        }
+        if self.backend_conns[conn.index as usize].close_notify_queued {
+            return Err(close_notify_sent_error());
+        }
+
+        let idx = conn.index as usize;
+        let slot_size = self.send_copy_pool.slot_size() as usize;
+
+        // A TLS connection is admitted against the *ciphertext* bound, sized
+        // before rustls mutates: past the first record a shortfall would
+        // close the connection instead of applying backpressure. Plain sends
+        // keep the plaintext sizing they have always had.
+        let tls_bound = if self.tls_table.is_null() {
+            None
+        } else {
+            let tls_table = unsafe { &*self.tls_table };
+            tls_table.ciphertext_capacity(conn.index, data.len())
+        };
+        // The same number `send_backpressured`'s future enqueued, by
+        // construction rather than by agreement.
+        let needed =
+            bounded_send_slots(self.send_copy_pool, self.tls_table, conn.index, data.len())?;
+        let owner = crate::buffer::send_copy::SlotOwner::conn(conn.index, conn.generation);
+        let mut permit = match self.send_copy_pool.reserve_slots(owner, needed) {
+            Ok(r) => r,
+            Err(crate::buffer::send_copy::ReserveError::Exhausted) => {
+                return Err(io::Error::other("send copy pool exhausted"));
+            }
+            Err(crate::buffer::send_copy::ReserveError::TooLarge { needed, capacity }) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "send of {} bytes needs {needed} send-pool slots but the pool has \
+                         {capacity} (raise Config::send_pool)",
+                        data.len()
+                    ),
+                ));
+            }
+        };
+
+        // TLS: encrypt first, then carry the id and permit on the ciphertext
+        // entry. The permit was sized by the conservative bound above; once
+        // the records exist the true cost is known, so the surplus goes back
+        // to the pool rather than sitting on a queued entry until it is sent.
+        if let Some(bound) = tls_bound {
+            let tls_table = unsafe { &mut *self.tls_table };
+            let ciphertext = match crate::tls::encrypt_for_send_mio(tls_table, conn.index, data) {
+                Ok(c) => c,
+                Err(e) => {
+                    // rustls has already advanced; nothing is queued, so
+                    // give the permit back and let the caller see the
+                    // error (no completion for `id` is produced). The
+                    // connection is closed for the reason `send_inner`
+                    // gives: a sealed record's sequence number is spent.
+                    self.release_permit(permit);
+                    self.close(conn);
+                    return Err(e);
+                }
+            };
+            // The tripwire. Two hazards are modelled rather than measured —
+            // unbuffered record waste, and rustls draining a queued alert or
+            // key_update into the same destination. A bound checked only by
+            // the tests written for it drifts; if one is ever beaten, a debug
+            // build says so here rather than closing a connection in
+            // production.
+            debug_assert!(
+                ciphertext.len() <= bound.bytes(),
+                "TLS ciphertext bound beaten: bounded {} bytes, rustls produced {}",
+                bound.bytes(),
+                ciphertext.len(),
+            );
+            if ciphertext.is_empty() {
+                // Nothing to queue and therefore nothing that could ever
+                // complete the id: settle it here.
+                self.release_permit(permit);
+                self.settled_sends.push_back((id, Ok(len)));
+                return Ok(());
+            }
+            // `.min(needed)` cannot normally bind — the tripwire above fires
+            // first if it would — but in a release build it keeps a beaten
+            // bound from turning into a grow, which `shrink_reservation`
+            // refuses. Holding the larger permit is the safe direction.
+            let keep = ciphertext.len().div_ceil(slot_size).min(needed);
+            if keep < permit.remaining() {
+                self.send_copy_pool.shrink_reservation(&mut permit, keep);
+                // Slots came back, so the send-capacity head may now fit.
+                *self.capacity_released = true;
+            }
+            self.queued_sends[idx].push_back(
+                crate::backend::portable::driver::PendingSend::bounded(ciphertext, id, len, permit),
+            );
+            self.mark_send_dirty(idx);
+            return Ok(());
+        }
+
+        if data.is_empty() {
+            // Nothing to write, so no operation would carry it: complete it
+            // here.
+            self.release_permit(permit);
+            self.settled_sends.push_back((id, Ok(0)));
+            return Ok(());
+        }
+
+        self.queued_sends[idx].push_back(crate::backend::portable::driver::PendingSend::bounded(
+            data.to_vec(),
+            id,
+            len,
+            permit,
+        ));
+        self.mark_send_dirty(idx);
+        Ok(())
+    }
+
+    /// Close a connection. Marks it `Closing` and defers teardown (socket,
+    /// buffers, executor cleanup, slot release) to the event loop's
+    /// drain_pending_closes — releasing the slot here left the executor's
+    /// parked future and waiter flags alive into the slot's next occupant.
+    ///
+    /// On a TLS connection the close waits for the queued sends and the
+    /// close_notify behind them until `CLOSE_NOTIFY_TIMEOUT` from now, as on
+    /// io_uring; a plaintext connection's waits for its queued sends with no
+    /// deadline.
+    fn close(&mut self, conn: ConnId) {
+        if let Some(cs) = self.connections.get_mut(conn.index) {
+            if cs.generation != conn.generation {
+                return;
+            }
+            if cs.close_requested() {
+                return;
+            }
+            cs.lifecycle = crate::connection::Lifecycle::Closing;
+        } else {
+            return;
+        }
+        let tls = !self.tls_table.is_null() && unsafe { (*self.tls_table).has(conn.index) };
+        let state = &mut self.send_queues[conn.index as usize];
+        state.close_pending = true;
+        if tls && state.close_notify_deadline.is_none() {
+            state.close_notify_deadline = Some(std::time::Instant::now() + CLOSE_NOTIFY_TIMEOUT);
+        }
+        self.pending_closes.push(conn.index);
+    }
+
+    /// Get TLS session info for a connection.
+    fn tls_info(&self, conn: ConnId) -> Option<crate::tls::TlsInfo> {
+        let cs = self.connections.get(conn.index)?;
+        if cs.generation != conn.generation {
+            return None;
+        }
+        if self.tls_table.is_null() {
+            return None;
+        }
+        let tls_table = unsafe { &*self.tls_table };
+        tls_table.get_info(conn.index)
+    }
+
+    /// Shut down the write half of a connection.
+    ///
+    /// With nothing queued or in flight, marks the write half `Shutdown`
+    /// and leaves a `ShutdownWrite` due, which goes out before the next wait
+    /// ahead of any send queued after this call. Otherwise records
+    /// `WriteHalf::ShutdownPending`, and `Driver::submit_sends` submits the
+    /// `ShutdownWrite` once the queue drains.
+    fn shutdown_write(&mut self, conn: ConnId) {
+        let idx = conn.index as usize;
+        let Some(cs) = self.connections.get_mut(conn.index) else {
+            return;
+        };
+        if cs.generation != conn.generation {
+            return;
+        }
+        // Idempotent, and a requested close owns the socket from here on.
+        if !matches!(cs.write, crate::connection::WriteHalf::Open) || cs.close_requested() {
+            return;
+        }
+        if !crate::backend::portable::driver::sends_outstanding(
+            &self.queued_sends[idx],
+            &self.backend_conns[idx],
+        ) {
+            cs.write = crate::connection::WriteHalf::Shutdown;
+            // On a connection still connecting, the `ShutdownWrite` waits
+            // for the `Connect`, the send-side operation in flight.
+            self.backend_conns[idx].shutdown_due = true;
+        } else {
+            // Defer the FIN until the queue drains: the completion of the
+            // send that drains it marks the connection, and the pass that
+            // submits sends the `ShutdownWrite`.
+            cs.write = crate::connection::WriteHalf::ShutdownPending;
+        }
+        self.mark_send_dirty(idx);
+    }
+
+    /// Start an outbound TCP connection. Returns its token immediately; the
+    /// caller registers the waiter that takes the connection.
+    ///
+    /// The socket is registered with the backend at once and its `Connect`
+    /// submitted, so the backend makes the `connect(2)` call, in its next
+    /// wait. Its completion (`AsyncEventLoop::complete_connect`) resolves
+    /// the connect; an error `connect(2)` returns at once, such as
+    /// `ENETUNREACH`, reaches the caller that way too. With `timeout`, the
+    /// connect's deadline is armed that far from now (`arm_connect_timeout`).
+    fn start_connect(
+        &mut self,
+        addr: SocketAddr,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<ConnId, crate::error::Error> {
+        use crate::backend::completion_backend::{CompletionBackend, FdKind, Op};
+        use crate::backend::portable::driver::{
+            BackendConn, InFlightConnect, SendSide, UD_CLOSE, UD_CONNECT, encode_user_data,
+        };
+
+        let conn_index = self
+            .connections
+            .allocate_outbound()
+            .ok_or_else(|| crate::error::Error::Io(io::Error::other("connection table full")))?;
+
+        let registered = crate::backend::portable::driver::connect_socket(&addr, self.tcp_nodelay)
+            .and_then(|fd| self.backend.register(fd, FdKind::Stream));
+        let fd = match registered {
+            Ok(r) => r,
+            Err(e) => {
+                self.connections.release(conn_index);
+                return Err(crate::error::Error::Io(e));
+            }
+        };
+
+        let generation = self.connections.generation(conn_index);
+        // SAFETY: plain data.
+        let mut storage: Box<libc::sockaddr_storage> = Box::new(unsafe { std::mem::zeroed() });
+        let addr_len = crate::backend::socket_addr_to_sockaddr(addr, &mut storage);
+        let addr_ptr: *const libc::sockaddr_storage = &*storage;
+        let slot = match self.connect_slots_free.pop() {
+            Some(slot) => slot,
+            None => {
+                self.connect_slots.push(None);
+                (self.connect_slots.len() - 1) as u32
+            }
+        };
+        let op = Op::Connect {
+            fd,
+            addr: addr_ptr,
+            addr_len,
+        };
+        // SAFETY: the address is in a box `connect_slots[slot]` owns until
+        // the completion, and nothing writes it.
+        if let Err(e) = unsafe {
+            self.backend
+                .submit(op, encode_user_data(UD_CONNECT, conn_index, slot))
+        } {
+            // Over the limits the backend was set up with, which
+            // `backend_limits` sizes for every connection.
+            debug_assert!(false, "Connect refused: {e}");
+            self.connect_slots_free.push(slot);
+            // SAFETY: the operation names no memory.
+            let _ = unsafe {
+                self.backend.submit(
+                    Op::Close { fd, reset: false },
+                    encode_user_data(UD_CLOSE, conn_index, 0),
+                )
+            };
+            self.connections.release(conn_index);
+            return Err(crate::error::Error::Io(e));
+        }
+        self.connect_slots[slot as usize] = Some(InFlightConnect {
+            conn_index,
+            generation,
+            addr: storage,
+        });
+
+        let idx = conn_index as usize;
+        self.backend_conns[idx] = BackendConn {
+            fd: Some(fd),
+            send: SendSide::Connect { slot },
+            ..BackendConn::default()
+        };
+        // Defensive, as at accept: a freshly allocated slot should have an
+        // empty send queue, but anything left must go through the
+        // permit-aware clear rather than being dropped.
+        self.clear_pending_sends(idx, || {
+            io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "connection slot reused by a new connect",
+            )
+        });
+        if let Some(cs) = self.connections.get_mut(conn_index) {
+            cs.peer_addr = Some(crate::connection::PeerAddr::Tcp(addr));
+        }
+        if let Some(timeout) = timeout {
+            let ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+            self.arm_connect_timeout(conn_index, ms);
+        }
+
+        Ok(ConnId::new(conn_index, generation))
+    }
+
+    /// Unix domain socket connects are not implemented on mio.
+    fn start_connect_unix(
+        &mut self,
+        _path: &std::path::Path,
+        _timeout: Option<std::time::Duration>,
+    ) -> Result<ConnId, crate::error::Error> {
+        Err(crate::error::Error::Io(io::Error::other(
+            "mio connect_unix not yet implemented",
+        )))
+    }
+
+    /// Arm a connect timeout on a connect that has already been submitted. Does
+    /// not depend on the transport. Mirrors the io_uring method of the same
+    /// name (#528). `start_connect` calls it.
+    fn arm_connect_timeout(&mut self, conn_index: u32, timeout_ms: u64) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+        // With no deadline armed, the cached minimum may be a deadline of a
+        // connect that has since finished; drop it.
+        if *self.connect_pending == 0 {
+            *self.connect_deadline_min = None;
+        }
+        if self.connect_deadlines[conn_index as usize]
+            .replace(deadline)
+            .is_none()
+        {
+            *self.connect_pending += 1;
+        }
+        *self.connect_deadline_min = Some(match *self.connect_deadline_min {
+            Some(min) => min.min(deadline),
+            None => deadline,
+        });
+    }
+
+    /// Start an outbound TLS connection. Returns its token immediately; the
+    /// caller registers the waiter that takes the connection once both
+    /// handshakes complete.
+    fn start_connect_tls(
+        &mut self,
+        addr: SocketAddr,
+        server_name: &str,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<ConnId, crate::error::Error> {
+        if self.tls_table.is_null() {
+            return Err(crate::error::Error::RingSetup(
+                "TLS not configured".to_string(),
+            ));
+        }
+        let tls_table = unsafe { &mut *self.tls_table };
+        if !tls_table.has_client_config() {
+            return Err(crate::error::Error::RingSetup(
+                "TLS client config not set".to_string(),
+            ));
+        }
+
+        // Perform the TCP connect first.
+        let token = self.start_connect(addr, timeout)?;
+
+        // Create TLS client state (buffers ClientHello internally). On
+        // failure the already-established TCP connection must be torn down —
+        // returning early here used to leak the slot and the registered
+        // stream on every failed TLS connect attempt.
+        let sni = match ringline_tls::pki_types::ServerName::try_from(server_name.to_owned()) {
+            Ok(sni) => sni,
+            Err(e) => {
+                self.close(token);
+                return Err(crate::error::Error::RingSetup(format!(
+                    "invalid server name: {e}"
+                )));
+            }
+        };
+        if let Err(e) = tls_table.create_client(token.index, sni) {
+            self.close(token);
+            return Err(crate::error::Error::RingSetup(format!(
+                "TLS client setup failed: {e}"
+            )));
+        }
+
+        Ok(token)
+    }
+
+    /// Open an NVMe device (not supported on mio backend).
+    fn open_nvme_device(&mut self, _path: &str, _nsid: u32) -> io::Result<crate::nvme::NvmeDevice> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "NVMe passthrough requires the io_uring backend",
+        ))
+    }
+
+    /// Close an NVMe device (not supported on mio backend).
+    fn close_nvme_device(&mut self, _device: crate::nvme::NvmeDevice) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "NVMe passthrough requires the io_uring backend",
+        ))
+    }
+
+    /// NVMe logical block size (not supported on mio backend).
+    fn nvme_lba_size(&self, _device: crate::nvme::NvmeDevice) -> io::Result<u32> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "NVMe passthrough requires the io_uring backend",
+        ))
+    }
+
+    /// NVMe flush (not supported on mio backend).
+    fn nvme_flush(
+        &mut self,
+        _device: crate::nvme::NvmeDevice,
+        _key: crate::runtime::DiskIoKey,
+    ) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "NVMe passthrough requires the io_uring backend",
+        ))
+    }
+
+    // ── fs and direct I/O files ───────────────────────────────────────
+    //
+    // fs files and direct I/O files run the same code, each kind with its own
+    // file table, fd vector and pool bound (`FileKind`).
+
+    fn file_table(&self, kind: FileKind) -> Option<&crate::fs::FsFileTable> {
+        match kind {
+            FileKind::Fs => self.fs_files.as_ref(),
+            FileKind::DirectIo => self.direct_io_files.as_ref(),
+        }
+    }
+
+    fn file_table_mut(&mut self, kind: FileKind) -> Option<&mut crate::fs::FsFileTable> {
+        match kind {
+            FileKind::Fs => self.fs_files.as_mut(),
+            FileKind::DirectIo => self.direct_io_files.as_mut(),
+        }
+    }
+
+    /// Open `path` into a slot of `kind`'s table on the disk I/O pool. With
+    /// `nocache` on macOS the pool also sets `F_NOCACHE` on the new fd.
+    ///
+    /// On completion the pool sends back the opened fd in
+    /// `DiskIoResult::opened`; the event loop moves it into the kind's fd
+    /// vector when it drains the response.
+    ///
+    /// Returns `(file_index, generation)`.
+    fn file_open(
+        &mut self,
+        kind: FileKind,
+        path: &std::path::Path,
+        flags: i32,
+        mode: u32,
+        nocache: bool,
+        key: crate::runtime::DiskIoKey,
+    ) -> io::Result<(u16, u32)> {
+        let files = self
+            .file_table_mut(kind)
+            .ok_or_else(|| kind.not_configured())?;
+        // Convert the path before allocating, so a bad path holds no slot.
+        let c_path = crate::fs::path_to_cstring(path)?;
+        let file_index = files.allocate().ok_or_else(|| kind.table_full())?;
+        let generation = files.get(file_index).map(|f| f.generation).unwrap_or(0);
+
+        #[cfg(not(target_os = "macos"))]
+        let _ = nocache;
+        let work = Box::new(move || {
+            let fd = match crate::sys::open(&c_path, flags, mode) {
+                Ok(fd) => fd,
+                Err(e) => {
+                    return crate::disk_io_pool::DiskIoResult {
+                        result: -e.raw_os_error().unwrap_or(libc::EIO),
+                        metadata: None,
+                        opened: None,
+                    };
+                }
+            };
+            // macOS has no O_DIRECT; F_NOCACHE bypasses the page cache.
+            #[cfg(target_os = "macos")]
+            if nocache {
+                unsafe {
+                    libc::fcntl(fd, libc::F_NOCACHE, 1);
+                }
+            }
+            // Return the fd as the result (positive value), and as an owned
+            // fd so a result that reaches no worker closes it.
+            crate::disk_io_pool::DiskIoResult {
+                result: fd,
+                metadata: None,
+                // SAFETY: `open` returned a fresh descriptor nothing else owns.
+                opened: Some(unsafe { std::os::fd::FromRawFd::from_raw_fd(fd) }),
+            }
+        });
+
+        match self.submit_disk_io(kind.pool_subsystem(), work, false, key) {
+            Ok(()) => {
+                self.pending_fs_opens.insert(key, (kind, file_index));
+                Ok((file_index, generation))
+            }
+            Err(e) => {
+                if let Some(files) = self.file_table_mut(kind) {
+                    files.release(file_index);
+                }
+                Err(e)
+            }
+        }
+    }
+
     /// Submit an `fsync` on the pool, held until the writes submitted before
     /// it on the file complete (#905).
-    pub(crate) fn file_fsync(
+    fn file_fsync(
         &mut self,
         kind: FileKind,
         index: u16,
@@ -1126,12 +1190,7 @@ impl<'a> DriverCtx<'a> {
     ///
     /// The fd closes once the operations already queued on it have finished;
     /// the handle is invalid at once.
-    pub(crate) fn file_close(
-        &mut self,
-        kind: FileKind,
-        index: u16,
-        generation: u32,
-    ) -> io::Result<()> {
+    fn file_close(&mut self, kind: FileKind, index: u16, generation: u32) -> io::Result<()> {
         self.validate_file(kind, index, generation)?;
         // The backend's duplicate closes once the reads and writes it runs
         // on it have completed (contract 2).
@@ -1182,7 +1241,7 @@ impl<'a> DriverCtx<'a> {
     /// flags of `options`, with `O_DIRECT` on Linux and `F_NOCACHE` on macOS.
     ///
     /// Returns `(file_index, generation)`.
-    pub(crate) fn direct_io_open(
+    fn direct_io_open(
         &mut self,
         path: &std::path::Path,
         options: crate::direct_io::DirectIoOpenOptions,
@@ -1207,7 +1266,7 @@ impl<'a> DriverCtx<'a> {
     /// Open a file via the disk I/O pool.
     ///
     /// Returns `(file_index, generation)`.
-    pub(crate) fn fs_open(
+    fn fs_open(
         &mut self,
         path: &std::path::Path,
         flags: crate::fs::OpenFlags,
@@ -1217,59 +1276,9 @@ impl<'a> DriverCtx<'a> {
         self.file_open(FileKind::Fs, path, flags.0, mode, false, key)
     }
 
-    /// Submit a filesystem read via the disk I/O pool.
-    #[cfg(test)]
-    pub(crate) unsafe fn fs_read(
-        &mut self,
-        file: crate::fs::File,
-        offset: u64,
-        buf: *mut u8,
-        len: u32,
-        key: crate::runtime::DiskIoKey,
-    ) -> io::Result<u64> {
-        let (index, generation) = (file.index, file.generation);
-        unsafe {
-            self.file_read(
-                FileKind::Fs,
-                index,
-                generation,
-                offset,
-                buf,
-                len,
-                crate::buffer::fixed::RegionId::UNREGISTERED,
-                key,
-            )
-        }
-    }
-
-    /// Submit a filesystem write via the disk I/O pool.
-    #[cfg(test)]
-    pub(crate) unsafe fn fs_write(
-        &mut self,
-        file: crate::fs::File,
-        offset: u64,
-        buf: *const u8,
-        len: u32,
-        key: crate::runtime::DiskIoKey,
-    ) -> io::Result<u64> {
-        let (index, generation) = (file.index, file.generation);
-        unsafe {
-            self.file_write(
-                FileKind::Fs,
-                index,
-                generation,
-                offset,
-                buf,
-                len,
-                crate::buffer::fixed::RegionId::UNREGISTERED,
-                key,
-            )
-        }
-    }
-
     /// Submit an fsync for a filesystem file via the disk I/O pool.
     #[cfg(test)]
-    pub(crate) fn fs_fsync(
+    fn fs_fsync(
         &mut self,
         file: crate::fs::File,
         key: crate::runtime::DiskIoKey,
@@ -1282,7 +1291,7 @@ impl<'a> DriverCtx<'a> {
     /// Uses `libc::stat` (portable) instead of `statx` (Linux-only). The
     /// result is converted to `crate::fs::Metadata` inside the pool closure
     /// and delivered via `DiskIoResponse::metadata`.
-    pub(crate) fn fs_stat(
+    fn fs_stat(
         &mut self,
         path: &std::path::Path,
         nofollow: bool,
@@ -1318,7 +1327,7 @@ impl<'a> DriverCtx<'a> {
     }
 
     /// Submit a rename via the disk I/O pool.
-    pub(crate) fn fs_rename(
+    fn fs_rename(
         &mut self,
         from: &std::path::Path,
         to: &std::path::Path,
@@ -1341,7 +1350,7 @@ impl<'a> DriverCtx<'a> {
     }
 
     /// Submit an unlink via the disk I/O pool.
-    pub(crate) fn fs_unlink(
+    fn fs_unlink(
         &mut self,
         path: &std::path::Path,
         key: crate::runtime::DiskIoKey,
@@ -1366,7 +1375,7 @@ impl<'a> DriverCtx<'a> {
     }
 
     /// Submit a mkdir via the disk I/O pool.
-    pub(crate) fn fs_mkdir(
+    fn fs_mkdir(
         &mut self,
         path: &std::path::Path,
         mode: u32,

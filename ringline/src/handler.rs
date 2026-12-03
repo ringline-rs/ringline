@@ -596,6 +596,8 @@ pub(crate) fn bounded_send_slots(
     Ok(needed)
 }
 
+/// The refusal of a TLS send made after this side's close_notify was queued:
+/// the record would follow the alert, and the peer discards it.
 pub(crate) fn close_notify_sent_error() -> io::Error {
     io::Error::new(
         io::ErrorKind::NotConnected,

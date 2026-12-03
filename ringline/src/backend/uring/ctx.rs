@@ -6,6 +6,7 @@ use std::net::SocketAddr;
 
 use crate::buffer::send_copy::SendCopyPool;
 use crate::buffer::send_slab::{InFlightSendSlab, MAX_GUARDS, MAX_IOVECS};
+use crate::driver_ops::DriverOps;
 use crate::fs::FileKind;
 use crate::handler::*;
 
@@ -126,17 +127,7 @@ pub(crate) struct DriverCtx<'a> {
     pub(crate) sealed_bytes: &'a mut usize,
 }
 
-/// The refusal of a TLS send made after this side's close_notify was queued:
-
 impl<'a> DriverCtx<'a> {
-    /// Request shutdown of this worker's event loop.
-    /// The worker stops at its next shutdown check. It checks once per
-    /// iteration, after draining the completions its wait returned and before
-    /// polling tasks.
-    pub fn request_shutdown(&mut self) {
-        *self.shutdown_requested = true;
-    }
-
     /// Whether the connection is Unix-domain. The kernel refuses `SENDMSG_ZC`
     /// on a Unix socket with `EOPNOTSUPP`, so its guard sends go out as plain
     /// `sendmsg`s (#829).
@@ -144,19 +135,6 @@ impl<'a> DriverCtx<'a> {
         self.connections
             .get(conn_index)
             .is_some_and(|c| matches!(c.peer_addr, Some(crate::connection::PeerAddr::Unix(_))))
-    }
-
-    /// Get TLS session information for a connection.
-    pub fn tls_info(&self, conn: ConnId) -> Option<crate::tls::TlsInfo> {
-        let cs = self.connections.get(conn.index)?;
-        if cs.generation != conn.generation {
-            return None;
-        }
-        if self.tls_table.is_null() {
-            return None;
-        }
-        let tls_table = unsafe { &*self.tls_table };
-        tls_table.get_info(conn.index)
     }
 
     /// Encrypt a TLS send into pool-backed sends, taking the slots its
@@ -254,6 +232,731 @@ impl<'a> DriverCtx<'a> {
         }
     }
 
+    /// Record a bounded-send result that no completion will ever carry, and
+    /// note that pool capacity came back.
+    ///
+    /// `DriverCtx` is a borrow of driver fields with no executor access —
+    /// the same reason mio's driver owns a completion queue — so a
+    /// synchronous settle goes onto `Driver::settled_sends` for the
+    /// event loop to hand to `Executor::complete_send`. The queue
+    /// carries successes as well as failures: what unites its entries is
+    /// that no CQE is coming for them.
+    fn settled_sends_push(
+        &mut self,
+        id: crate::runtime::send_completion::SendId,
+        result: io::Result<u32>,
+    ) {
+        self.settled_sends.push_back((id, result));
+        *self.capacity_released = true;
+    }
+
+    /// The user_data payload of a disk-I/O operation in command-slab slot
+    /// `slab_idx`: the subsystem in the top 2 bits, a 14-bit sequence below
+    /// it, and the slab index in the low 16. CQE handlers take the slab
+    /// index from the low 16 bits, and the slab entry holds the operation's
+    /// disk-I/O key. The sequence makes the user_data of an operation differ
+    /// from that of an earlier one in the same slot, which a cancel of the
+    /// earlier one could otherwise reach.
+    pub(crate) fn disk_op_id(&mut self, kind: DiskIoKind, slab_idx: u16) -> u32 {
+        let seq = *self.next_disk_io_seq;
+        *self.next_disk_io_seq = seq.wrapping_add(1);
+        ((kind as u32) << 30) | (((seq as u32) & 0x3FFF) << 16) | slab_idx as u32
+    }
+
+    /// Attach `id` to the resource whose completion ends `built`: its slab
+    /// entry if it has one, otherwise its pool slot. `len` is what the send
+    /// reports on success. With no `built` (a send that produced no SQE),
+    /// `id` settles now with `len`.
+    pub(crate) fn attach_send_id(
+        &mut self,
+        built: Option<&BuiltSend>,
+        id: crate::runtime::send_completion::SendId,
+        len: u32,
+    ) {
+        match built {
+            Some(b) if b.slab_idx != u16::MAX => self.send_slab.set_send_id(b.slab_idx, id, len),
+            Some(b) if b.pool_slot != u16::MAX => {
+                self.send_copy_pool.set_send_id(b.pool_slot, id, len)
+            }
+            Some(_) => debug_assert!(false, "an awaited send without a carrier"),
+            None => self.settled_sends_push(id, Ok(len)),
+        }
+    }
+
+    /// Queue a batch of built sends in order through the per-connection
+    /// send queue. Two or more go out as one run (`submit_queued_run`).
+    /// Infallible: both paths park under SQ pressure rather than failing, so
+    /// every entry is committed in order and nothing needs releasing here.
+    pub(crate) fn queue_built_sends(&mut self, conn_index: u32, sends: Vec<BuiltSend>) {
+        if sends.len() < 2 {
+            for built in sends {
+                self.submit_or_queue(conn_index, built);
+            }
+            return;
+        }
+        self.send_queues[conn_index as usize].queue.extend(sends);
+        self.submit_queued_run(conn_index);
+    }
+
+    /// Submit a built send SQE, or queue it if a send is already in flight.
+    ///
+    /// Infallible: the entry is committed to the connection's stream on
+    /// return. If the push fails (SQ still full after submit) the entry is
+    /// parked at the head of the (empty) queue with `in_flight = true` and
+    /// the connection is registered on `pending_send_retries`; the event
+    /// loop's `drain_send_retries` re-pushes it each iteration until the ring
+    /// takes it. Nothing is dropped or released here (Domain Invariant 7).
+    pub(crate) fn submit_or_queue(&mut self, conn_index: u32, built: BuiltSend) {
+        // A non-empty queue implies `in_flight`, which `submit_next_queued`
+        // relies on.
+        let state = &mut self.send_queues[conn_index as usize];
+        if state.in_flight {
+            state.queue.push_back(built);
+            state.in_flight = true;
+            return;
+        }
+        match unsafe { self.ring.push_sqe(&built.entry) } {
+            Ok(()) => state.in_flight = true,
+            Err(_) => {
+                // SQ still full after submit: park at the head and retry next
+                // iteration (see `drain_send_retries`). Nothing is dropped.
+                state.queue.push_back(built);
+                state.in_flight = true;
+                state.parked = true;
+                let generation = self.connections.generation(conn_index);
+                self.pending_send_retries.push((conn_index, generation));
+            }
+        }
+    }
+
+    /// Submit the sends just queued on `conn_index`, as one `sendmsg`
+    /// (`submit_coalesced_run`), or the head alone if the run cannot be
+    /// coalesced. With a send already in flight they wait in the queue, as in
+    /// `submit_or_queue`. Infallible in the same way: on a full SQ the head is
+    /// parked and the connection goes on `pending_send_retries`.
+    pub(crate) fn submit_queued_run(&mut self, conn_index: u32) {
+        let ci = conn_index as usize;
+        let state = &mut self.send_queues[ci];
+        if state.in_flight || state.queue.is_empty() {
+            state.in_flight |= !state.queue.is_empty();
+            return;
+        }
+        state.in_flight = true;
+        let generation = self.connections.generation(conn_index);
+        let pushed = crate::backend::uring::driver::submit_coalesced_run(
+            crate::backend::uring::driver::RunParts {
+                ring: self.ring,
+                send_slab: self.send_slab,
+                send_copy_pool: self.send_copy_pool,
+                send_queues: self.send_queues,
+                pending_send_retries: self.pending_send_retries,
+            },
+            conn_index,
+            generation,
+        );
+        if pushed.is_some() {
+            return;
+        }
+        let state = &mut self.send_queues[ci];
+        match unsafe { self.ring.push_sqe(&state.queue[0].entry) } {
+            Ok(()) => {
+                state.queue.pop_front();
+            }
+            Err(_) => {
+                state.parked = true;
+                self.pending_send_retries.push((conn_index, generation));
+            }
+        }
+    }
+
+    /// [`send_parts`](Self::send_parts), with `id` settled by the send's
+    /// completion once `submit` queues it. `submit` refuses an empty batch
+    /// with `InvalidInput`.
+    pub(crate) fn send_parts_awaited(
+        &mut self,
+        conn: ConnId,
+        id: crate::runtime::send_completion::SendId,
+    ) -> SendBuilder<'_, 'a> {
+        let mut builder = SendBuilder::new(self, conn);
+        builder.send_id = Some(id);
+        builder
+    }
+
+    /// The send-pool slots a waiting batch of `parts` on a plaintext
+    /// connection waits for, or the refusal [`SendBuilder::submit`] would give it
+    /// for its shape: one slot if it has copy parts, none if it has only
+    /// guards. Reads the parts and consumes nothing, so a refusal can return
+    /// every part.
+    #[cfg(has_io_uring)]
+    pub(crate) fn batch_plain_slots(&self, parts: &[SendPart<'_>]) -> io::Result<usize> {
+        if parts.len() > MAX_IOVECS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "too many send parts (max 32)",
+            ));
+        }
+        let mut copy_len = 0usize;
+        let mut guards = 0usize;
+        let mut total = 0u64;
+        for part in parts {
+            match part {
+                SendPart::Copy(data) => {
+                    copy_len += data.len();
+                    total += data.len() as u64;
+                }
+                SendPart::Guard(guard) => {
+                    guards += 1;
+                    let bytes = guard.as_bytes();
+                    total += bytes.len() as u64;
+                    let region = guard.region();
+                    if region != crate::buffer::fixed::RegionId::UNREGISTERED {
+                        let len = u32::try_from(bytes.len()).map_err(|_| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                "send batch longer than u32::MAX bytes",
+                            )
+                        })?;
+                        self.fixed_buffers
+                            .validate_region_ptr(region, bytes.as_ptr(), len)
+                            .map_err(|e| {
+                                io::Error::new(io::ErrorKind::InvalidInput, e.to_string())
+                            })?;
+                    }
+                }
+            }
+        }
+        if guards > MAX_GUARDS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "too many guards (max 8)",
+            ));
+        }
+        if total > u64::from(u32::MAX) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "send batch longer than u32::MAX bytes",
+            ));
+        }
+        if copy_len > self.send_copy_pool.slot_size() as usize {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "total copy data exceeds send pool slot size",
+            ));
+        }
+        Ok(usize::from(copy_len > 0))
+    }
+
+    /// Whether [`SendBuilder::submit`] can queue a waiting batch of `parts`
+    /// on plaintext connection `conn` now, checked without consuming a part:
+    /// the connection checks, [`batch_plain_slots`](Self::batch_plain_slots),
+    /// a free pool slot for copy parts, and, for a batch with guards that
+    /// does not fit the small-send gather, a free send-slab entry the
+    /// connection may take (`zero_copy_over_cap`). On `Ok`, `submit` does not
+    /// refuse the batch.
+    #[cfg(has_io_uring)]
+    pub(crate) fn batch_plain_ready(&self, conn: ConnId, parts: &[SendPart<'_>]) -> io::Result<()> {
+        let conn_state = self
+            .connections
+            .get(conn.index)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "invalid connection"))?;
+        if conn_state.generation != conn.generation {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "stale connection",
+            ));
+        }
+        if let Some(e) = self.send_queues[conn.index as usize].closing_refusal() {
+            return Err(e);
+        }
+        let needed = self.batch_plain_slots(parts)?;
+        let free = self.send_copy_pool.free_count();
+        if free < needed {
+            return Err(io::Error::other("send copy pool exhausted"));
+        }
+        let has_guards = parts.iter().any(|p| matches!(p, SendPart::Guard(_)));
+        if has_guards {
+            let total: usize = parts
+                .iter()
+                .map(|p| match p {
+                    SendPart::Copy(d) => d.len(),
+                    SendPart::Guard(g) => g.as_bytes().len(),
+                })
+                .sum();
+            // `submit_small_gather` takes one slot when one is free and the
+            // whole batch fits it; otherwise the batch needs a slab entry.
+            let threshold = self.send_zc_threshold as usize;
+            let gathers = threshold > 0
+                && total < threshold
+                && total <= self.send_copy_pool.slot_size() as usize
+                && free >= 1;
+            if !gathers && !self.send_slab.has_free() {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "send slab exhausted",
+                ));
+            }
+            if !gathers && self.zero_copy_over_cap(conn) {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    ZERO_COPY_CAP_REFUSAL,
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a zero-copy send on `conn` is refused: the connection holds
+    /// `zero_copy_hold_cap` send slab entries and the slab is over half used.
+    #[cfg(has_io_uring)]
+    pub(crate) fn zero_copy_over_cap(&self, conn: ConnId) -> bool {
+        self.send_slab
+            .zero_copy_over_cap(conn.index, conn.generation, self.zero_copy_hold_cap)
+    }
+
+    /// Arm the connect deadline of the connect a `start_connect*` set up in
+    /// `conn_index` (its socket registered, `connect_addrs` filled), when
+    /// `timeout` is given, and push its Connect.
+    ///
+    /// A push the ring refuses (`Ring::submit_connect` returns the
+    /// `io_uring_enter` error, for example `EAGAIN` or `EBUSY` under
+    /// backpressure; any push error counts as a refusal) has
+    /// committed nothing. With a timeout the slot is kept and the push is
+    /// retried from `connect_retries` until it succeeds or the deadline passes
+    /// (`AsyncEventLoop::retry_connects`, `check_connect_deadlines`). Without
+    /// one this returns `WouldBlock`, and the caller releases the slot.
+    fn push_connect(
+        &mut self,
+        conn_index: u32,
+        generation: u32,
+        addrlen: libc::socklen_t,
+        timeout: Option<std::time::Duration>,
+    ) -> io::Result<()> {
+        if let Some(timeout) = timeout {
+            let ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+            self.arm_connect_timeout(conn_index, ms);
+        }
+        // `connect_addrs[conn_index]` stays untouched until the slot is
+        // released, which happens only after the Connect SQE has been
+        // submitted; the kernel copies the address at submission (Domain
+        // Invariant 1).
+        let Err(e) = self.ring.submit_connect(
+            conn_index,
+            generation,
+            &self.connect_addrs[conn_index as usize] as *const _ as *const libc::sockaddr,
+            addrlen,
+        ) else {
+            return Ok(());
+        };
+        if timeout.is_some() {
+            crate::backend::uring::driver::schedule_connect_retry(
+                self.connect_retries,
+                conn_index,
+                generation,
+                std::time::Instant::now(),
+            );
+            return Ok(());
+        }
+        if let Some(cs) = self.connections.get_mut(conn_index) {
+            cs.connect_deadline = None;
+        }
+        Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            format!("the io_uring submission queue refused the connect: {e}"),
+        ))
+    }
+
+    /// Submit an NVMe read command.
+    ///
+    /// Reads `num_blocks` logical blocks starting at `lba` into the buffer
+    /// at `buf_addr` with length `buf_len`.
+    ///
+    /// The command completes to `key`. Returns its user_data, which
+    /// [`nvme_read`](crate::nvme_read)'s future cancels if it is dropped first.
+    ///
+    /// # Safety
+    ///
+    /// `buf_addr` must point to a valid, aligned buffer of at least `buf_len`
+    /// bytes that remains valid and exclusively accessible until the
+    /// corresponding CQE completes.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn nvme_read(
+        &mut self,
+        device: crate::nvme::NvmeDevice,
+        lba: u64,
+        num_blocks: u16,
+        buf_addr: u64,
+        buf_len: u32,
+        region: crate::buffer::fixed::RegionId,
+        key: crate::runtime::DiskIoKey,
+    ) -> io::Result<u64> {
+        if num_blocks == 0 {
+            return Err(io::Error::other("num_blocks must be >= 1"));
+        }
+        let (fd_index, nsid) = self.validate_nvme_device(device)?;
+        let buf_index = self.fixed_buf_index(region, buf_addr as *const u8, buf_len)?;
+
+        let slab = self
+            .nvme_cmd_slab
+            .as_mut()
+            .ok_or_else(|| io::Error::other("NVMe not configured"))?;
+        let slab_idx = slab.allocate(device.index, key).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::WouldBlock, "NVMe command slab exhausted")
+        })?;
+
+        let cmd = crate::nvme::NvmeUringCmd::read(nsid, lba, num_blocks, buf_addr, buf_len);
+        let op_id = self.disk_op_id(DiskIoKind::Nvme, slab_idx);
+        let ud = crate::completion::UserData::encode(
+            crate::completion::OpTag::NvmeCmd,
+            device.index as u32,
+            op_id,
+        );
+        if let Some(slab) = self.nvme_cmd_slab.as_mut() {
+            slab.set_user_data(slab_idx, ud.raw());
+        }
+
+        match unsafe { self.ring.submit_nvme_cmd(fd_index, &cmd, buf_index, ud) } {
+            Ok(()) => {
+                if let Some(devices) = self.nvme_devices.as_mut()
+                    && let Some(dev) = devices.get_mut(device.index)
+                {
+                    dev.in_flight += 1;
+                }
+                Ok(ud.raw())
+            }
+            Err(e) => {
+                if let Some(slab) = self.nvme_cmd_slab.as_mut() {
+                    slab.release(slab_idx);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Submit an NVMe write command.
+    ///
+    /// Writes `num_blocks` logical blocks starting at `lba` from the buffer
+    /// at `buf_addr` with length `buf_len`.
+    ///
+    /// The command completes to `key`. Returns its user_data, which
+    /// [`nvme_write`](crate::nvme_write)'s future cancels if it is dropped first.
+    ///
+    /// # Safety
+    ///
+    /// `buf_addr` must point to a valid, aligned buffer of at least `buf_len`
+    /// bytes that remains valid and exclusively accessible until the
+    /// corresponding CQE completes.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn nvme_write(
+        &mut self,
+        device: crate::nvme::NvmeDevice,
+        lba: u64,
+        num_blocks: u16,
+        buf_addr: u64,
+        buf_len: u32,
+        region: crate::buffer::fixed::RegionId,
+        key: crate::runtime::DiskIoKey,
+    ) -> io::Result<u64> {
+        if num_blocks == 0 {
+            return Err(io::Error::other("num_blocks must be >= 1"));
+        }
+        let (fd_index, nsid) = self.validate_nvme_device(device)?;
+        let buf_index = self.fixed_buf_index(region, buf_addr as *const u8, buf_len)?;
+
+        let slab = self
+            .nvme_cmd_slab
+            .as_mut()
+            .ok_or_else(|| io::Error::other("NVMe not configured"))?;
+        let slab_idx = slab.allocate(device.index, key).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::WouldBlock, "NVMe command slab exhausted")
+        })?;
+
+        let cmd = crate::nvme::NvmeUringCmd::write(nsid, lba, num_blocks, buf_addr, buf_len);
+        let op_id = self.disk_op_id(DiskIoKind::Nvme, slab_idx);
+        let ud = crate::completion::UserData::encode(
+            crate::completion::OpTag::NvmeCmd,
+            device.index as u32,
+            op_id,
+        );
+        if let Some(slab) = self.nvme_cmd_slab.as_mut() {
+            slab.set_user_data(slab_idx, ud.raw());
+        }
+
+        match unsafe { self.ring.submit_nvme_cmd(fd_index, &cmd, buf_index, ud) } {
+            Ok(()) => {
+                if let Some(devices) = self.nvme_devices.as_mut()
+                    && let Some(dev) = devices.get_mut(device.index)
+                {
+                    dev.in_flight += 1;
+                }
+                Ok(ud.raw())
+            }
+            Err(e) => {
+                if let Some(slab) = self.nvme_cmd_slab.as_mut() {
+                    slab.release(slab_idx);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Validate an NVMe device handle and return (fd_index, nsid).
+    fn validate_nvme_device(&self, device: crate::nvme::NvmeDevice) -> io::Result<(u32, u32)> {
+        let devices = self
+            .nvme_devices
+            .as_ref()
+            .ok_or_else(|| io::Error::other("NVMe not configured"))?;
+        let dev = devices
+            .get(device.index)
+            .ok_or_else(|| io::Error::other("invalid NVMe device handle"))?;
+        if dev.closing || dev.generation != device.generation {
+            return Err(io::Error::other("stale NVMe device handle"));
+        }
+        Ok((dev.fd_index, dev.nsid))
+    }
+
+    fn file_cmd_slab_mut(&mut self, kind: FileKind) -> Option<&mut crate::fs::FsCmdSlab> {
+        match kind {
+            FileKind::Fs => self.fs_cmd_slab.as_mut(),
+            FileKind::DirectIo => self.direct_io_cmd_slab.as_mut(),
+        }
+    }
+
+    fn file_fd_base(&self, kind: FileKind) -> u32 {
+        match kind {
+            FileKind::Fs => self.fs_fd_base,
+            FileKind::DirectIo => self.direct_io_fd_base,
+        }
+    }
+
+    /// Take a command slot for `op` on file slot `file_index`, completing to
+    /// `key`, and record the SQE's user_data in it. Returns
+    /// `(slab_idx, user_data)`.
+    fn file_command(
+        &mut self,
+        kind: FileKind,
+        file_index: u16,
+        op: crate::fs::FsOp,
+        key: crate::runtime::DiskIoKey,
+    ) -> io::Result<(u16, crate::completion::UserData)> {
+        let slab = self
+            .file_cmd_slab_mut(kind)
+            .ok_or_else(|| kind.not_configured())?;
+        let slab_idx = slab
+            .allocate(file_index, op, key)
+            .ok_or_else(|| kind.slab_exhausted())?;
+        let op_id = self.disk_op_id(kind.disk_io_kind(), slab_idx);
+        let ud = crate::completion::UserData::encode(kind.op_tag(), file_index as u32, op_id);
+        if let Some(slab) = self.file_cmd_slab_mut(kind) {
+            slab.set_user_data(slab_idx, ud.raw());
+        }
+        Ok((slab_idx, ud))
+    }
+
+    /// Count a pushed read, write or fsync against its file, or release its
+    /// command slot if the push failed.
+    fn file_pushed(
+        &mut self,
+        kind: FileKind,
+        file_index: u16,
+        slab_idx: u16,
+        pushed: io::Result<()>,
+    ) -> io::Result<()> {
+        match pushed {
+            Ok(()) => {
+                if let Some(f) = self
+                    .file_table_mut(kind)
+                    .and_then(|files| files.get_mut(file_index))
+                {
+                    f.in_flight += 1;
+                }
+                Ok(())
+            }
+            Err(e) => {
+                if let Some(slab) = self.file_cmd_slab_mut(kind) {
+                    slab.release(slab_idx);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// The registered buffer a disk operation's memory is in: `None` for
+    /// [`RegionId::UNREGISTERED`](crate::buffer::fixed::RegionId::UNREGISTERED),
+    /// otherwise the region's index once `ptr..ptr + len` is checked to lie
+    /// inside it. A range outside the region it names is refused with
+    /// `InvalidInput`, before a command slot is taken.
+    fn fixed_buf_index(
+        &self,
+        region: crate::buffer::fixed::RegionId,
+        ptr: *const u8,
+        len: u32,
+    ) -> io::Result<Option<u16>> {
+        if region == crate::buffer::fixed::RegionId::UNREGISTERED {
+            return Ok(None);
+        }
+        self.fixed_buffers
+            .validate_region_ptr(region, ptr, len)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+        Ok(Some(region.0))
+    }
+
+    /// Submit a read that completes to `key`. Returns its user_data, which a
+    /// dropped future cancels.
+    ///
+    /// # Safety
+    /// `buf` must point to valid, writable memory of at least `len` bytes
+    /// that remains valid until the completion fires.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn file_read(
+        &mut self,
+        kind: FileKind,
+        index: u16,
+        generation: u32,
+        offset: u64,
+        buf: *mut u8,
+        len: u32,
+        region: crate::buffer::fixed::RegionId,
+        key: crate::runtime::DiskIoKey,
+    ) -> io::Result<u64> {
+        let fd_index = self.validate_file(kind, index, generation)?;
+        let buf_index = self.fixed_buf_index(region, buf, len)?;
+        let (slab_idx, ud) = self.file_command(kind, index, crate::fs::FsOp::Read, key)?;
+        let pushed = unsafe {
+            self.ring
+                .submit_direct_read(fd_index, buf, len, offset, buf_index, ud)
+        };
+        self.file_pushed(kind, index, slab_idx, pushed)?;
+        Ok(ud.raw())
+    }
+
+    /// Submit a write that completes to `key`. Returns its user_data, which a
+    /// dropped future cancels.
+    ///
+    /// # Safety
+    /// `buf` must point to valid, readable memory of at least `len` bytes
+    /// that remains valid until the completion fires.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn file_write(
+        &mut self,
+        kind: FileKind,
+        index: u16,
+        generation: u32,
+        offset: u64,
+        buf: *const u8,
+        len: u32,
+        region: crate::buffer::fixed::RegionId,
+        key: crate::runtime::DiskIoKey,
+    ) -> io::Result<u64> {
+        let fd_index = self.validate_file(kind, index, generation)?;
+        let buf_index = self.fixed_buf_index(region, buf, len)?;
+        let (slab_idx, ud) = self.file_command(kind, index, crate::fs::FsOp::Write, key)?;
+        let pushed = unsafe {
+            self.ring
+                .submit_direct_write(fd_index, buf, len, offset, buf_index, ud)
+        };
+        self.file_pushed(kind, index, slab_idx, pushed)?;
+        self.write_orders.begin_write(
+            crate::disk_order::OrderKey {
+                kind,
+                index,
+                generation,
+            },
+            key,
+        );
+        Ok(ud.raw())
+    }
+
+    /// Submit a filesystem read; see [`file_read`](Self::file_read).
+    ///
+    /// # Safety
+    /// As for [`file_read`](Self::file_read).
+    #[cfg(test)]
+    pub(crate) unsafe fn fs_read(
+        &mut self,
+        file: crate::fs::File,
+        offset: u64,
+        buf: *mut u8,
+        len: u32,
+        key: crate::runtime::DiskIoKey,
+    ) -> io::Result<u64> {
+        let (index, generation) = (file.index, file.generation);
+        unsafe {
+            self.file_read(
+                FileKind::Fs,
+                index,
+                generation,
+                offset,
+                buf,
+                len,
+                crate::buffer::fixed::RegionId::UNREGISTERED,
+                key,
+            )
+        }
+    }
+
+    /// Submit a filesystem write; see [`file_write`](Self::file_write).
+    ///
+    /// # Safety
+    /// As for [`file_write`](Self::file_write).
+    #[cfg(test)]
+    pub(crate) unsafe fn fs_write(
+        &mut self,
+        file: crate::fs::File,
+        offset: u64,
+        buf: *const u8,
+        len: u32,
+        key: crate::runtime::DiskIoKey,
+    ) -> io::Result<u64> {
+        let (index, generation) = (file.index, file.generation);
+        unsafe {
+            self.file_write(
+                FileKind::Fs,
+                index,
+                generation,
+                offset,
+                buf,
+                len,
+                crate::buffer::fixed::RegionId::UNREGISTERED,
+                key,
+            )
+        }
+    }
+
+    /// Close a filesystem file; see [`file_close`](Self::file_close).
+    #[cfg(test)]
+    pub(crate) fn fs_close(&mut self, file: crate::fs::File) -> io::Result<()> {
+        self.file_close(FileKind::Fs, file.index, file.generation)
+    }
+}
+
+impl<'a> DriverOps for DriverCtx<'a> {
+    type PartsBuilder<'b>
+        = SendBuilder<'b, 'a>
+    where
+        Self: 'b;
+    type FileRef = u32;
+
+    /// Request shutdown of this worker's event loop.
+    /// The worker stops at its next shutdown check. It checks once per
+    /// iteration, after draining the completions its wait returned and before
+    /// polling tasks.
+    fn request_shutdown(&mut self) {
+        *self.shutdown_requested = true;
+    }
+
+    /// Get TLS session information for a connection.
+    fn tls_info(&self, conn: ConnId) -> Option<crate::tls::TlsInfo> {
+        let cs = self.connections.get(conn.index)?;
+        if cs.generation != conn.generation {
+            return None;
+        }
+        if self.tls_table.is_null() {
+            return None;
+        }
+        let tls_table = unsafe { &*self.tls_table };
+        tls_table.get_info(conn.index)
+    }
+
     /// Regular (copying) send — copies data into library-owned pool before SQE submission.
     ///
     /// Data larger than one send-pool slot is split across slots and queued
@@ -268,14 +971,14 @@ impl<'a> DriverCtx<'a> {
     /// contract lives on `SendHalf::send`. Every public send attaches an id
     /// (`send_awaited`), so only tests call this.
     #[cfg_attr(not(test), allow(dead_code))]
-    pub fn send(&mut self, conn: ConnId, data: &[u8]) -> io::Result<()> {
+    fn send(&mut self, conn: ConnId, data: &[u8]) -> io::Result<()> {
         self.send_inner(conn, data, None, false)
     }
 
     /// [`send`](Self::send), with `id` attached to the send's final chunk:
     /// its completion settles `id` with `data.len()`. On `Err` nothing was
     /// queued and `id` is the caller's to cancel.
-    pub(crate) fn send_awaited(
+    fn send_awaited(
         &mut self,
         conn: ConnId,
         data: &[u8],
@@ -458,7 +1161,7 @@ impl<'a> DriverCtx<'a> {
     /// lands after `encrypt_to_sends` has advanced rustls' record sequence,
     /// so the connection cannot carry further records. It fails *this*
     /// operation and closes the connection.
-    pub(crate) fn send_bounded(
+    fn send_bounded(
         &mut self,
         conn: ConnId,
         data: &[u8],
@@ -467,290 +1170,9 @@ impl<'a> DriverCtx<'a> {
         self.send_inner(conn, data, Some(id), true)
     }
 
-    /// Record a bounded-send result that no completion will ever carry, and
-    /// note that pool capacity came back.
-    ///
-    /// `DriverCtx` is a borrow of driver fields with no executor access —
-    /// the same reason mio's driver owns a completion queue — so a
-    /// synchronous settle goes onto `Driver::settled_sends` for the
-    /// event loop to hand to `Executor::complete_send`. The queue
-    /// carries successes as well as failures: what unites its entries is
-    /// that no CQE is coming for them.
-    fn settled_sends_push(
-        &mut self,
-        id: crate::runtime::send_completion::SendId,
-        result: io::Result<u32>,
-    ) {
-        self.settled_sends.push_back((id, result));
-        *self.capacity_released = true;
-    }
-
-    /// The user_data payload of a disk-I/O operation in command-slab slot
-    /// `slab_idx`: the subsystem in the top 2 bits, a 14-bit sequence below
-    /// it, and the slab index in the low 16. CQE handlers take the slab
-    /// index from the low 16 bits, and the slab entry holds the operation's
-    /// disk-I/O key. The sequence makes the user_data of an operation differ
-    /// from that of an earlier one in the same slot, which a cancel of the
-    /// earlier one could otherwise reach.
-    pub(crate) fn disk_op_id(&mut self, kind: DiskIoKind, slab_idx: u16) -> u32 {
-        let seq = *self.next_disk_io_seq;
-        *self.next_disk_io_seq = seq.wrapping_add(1);
-        ((kind as u32) << 30) | (((seq as u32) & 0x3FFF) << 16) | slab_idx as u32
-    }
-
-    /// Attach `id` to the resource whose completion ends `built`: its slab
-    /// entry if it has one, otherwise its pool slot. `len` is what the send
-    /// reports on success. With no `built` (a send that produced no SQE),
-    /// `id` settles now with `len`.
-    pub(crate) fn attach_send_id(
-        &mut self,
-        built: Option<&BuiltSend>,
-        id: crate::runtime::send_completion::SendId,
-        len: u32,
-    ) {
-        match built {
-            Some(b) if b.slab_idx != u16::MAX => self.send_slab.set_send_id(b.slab_idx, id, len),
-            Some(b) if b.pool_slot != u16::MAX => {
-                self.send_copy_pool.set_send_id(b.pool_slot, id, len)
-            }
-            Some(_) => debug_assert!(false, "an awaited send without a carrier"),
-            None => self.settled_sends_push(id, Ok(len)),
-        }
-    }
-
-    /// Queue a batch of built sends in order through the per-connection
-    /// send queue. Two or more go out as one run (`submit_queued_run`).
-    /// Infallible: both paths park under SQ pressure rather than failing, so
-    /// every entry is committed in order and nothing needs releasing here.
-    pub(crate) fn queue_built_sends(&mut self, conn_index: u32, sends: Vec<BuiltSend>) {
-        if sends.len() < 2 {
-            for built in sends {
-                self.submit_or_queue(conn_index, built);
-            }
-            return;
-        }
-        self.send_queues[conn_index as usize].queue.extend(sends);
-        self.submit_queued_run(conn_index);
-    }
-
-    /// Submit a built send SQE, or queue it if a send is already in flight.
-    ///
-    /// Infallible: the entry is committed to the connection's stream on
-    /// return. If the push fails (SQ still full after submit) the entry is
-    /// parked at the head of the (empty) queue with `in_flight = true` and
-    /// the connection is registered on `pending_send_retries`; the event
-    /// loop's `drain_send_retries` re-pushes it each iteration until the ring
-    /// takes it. Nothing is dropped or released here (Domain Invariant 7).
-    pub(crate) fn submit_or_queue(&mut self, conn_index: u32, built: BuiltSend) {
-        // A non-empty queue implies `in_flight`, which `submit_next_queued`
-        // relies on.
-        let state = &mut self.send_queues[conn_index as usize];
-        if state.in_flight {
-            state.queue.push_back(built);
-            state.in_flight = true;
-            return;
-        }
-        match unsafe { self.ring.push_sqe(&built.entry) } {
-            Ok(()) => state.in_flight = true,
-            Err(_) => {
-                // SQ still full after submit: park at the head and retry next
-                // iteration (see `drain_send_retries`). Nothing is dropped.
-                state.queue.push_back(built);
-                state.in_flight = true;
-                state.parked = true;
-                let generation = self.connections.generation(conn_index);
-                self.pending_send_retries.push((conn_index, generation));
-            }
-        }
-    }
-
-    /// Submit the sends just queued on `conn_index`, as one `sendmsg`
-    /// (`submit_coalesced_run`), or the head alone if the run cannot be
-    /// coalesced. With a send already in flight they wait in the queue, as in
-    /// `submit_or_queue`. Infallible in the same way: on a full SQ the head is
-    /// parked and the connection goes on `pending_send_retries`.
-    pub(crate) fn submit_queued_run(&mut self, conn_index: u32) {
-        let ci = conn_index as usize;
-        let state = &mut self.send_queues[ci];
-        if state.in_flight || state.queue.is_empty() {
-            state.in_flight |= !state.queue.is_empty();
-            return;
-        }
-        state.in_flight = true;
-        let generation = self.connections.generation(conn_index);
-        let pushed = crate::backend::uring::driver::submit_coalesced_run(
-            crate::backend::uring::driver::RunParts {
-                ring: self.ring,
-                send_slab: self.send_slab,
-                send_copy_pool: self.send_copy_pool,
-                send_queues: self.send_queues,
-                pending_send_retries: self.pending_send_retries,
-            },
-            conn_index,
-            generation,
-        );
-        if pushed.is_some() {
-            return;
-        }
-        let state = &mut self.send_queues[ci];
-        match unsafe { self.ring.push_sqe(&state.queue[0].entry) } {
-            Ok(()) => {
-                state.queue.pop_front();
-            }
-            Err(_) => {
-                state.parked = true;
-                self.pending_send_retries.push((conn_index, generation));
-            }
-        }
-    }
-
-    /// [`send_parts`](Self::send_parts), with `id` settled by the send's
-    /// completion once `submit` queues it. `submit` refuses an empty batch
-    /// with `InvalidInput`.
-    pub(crate) fn send_parts_awaited(
-        &mut self,
-        conn: ConnId,
-        id: crate::runtime::send_completion::SendId,
-    ) -> SendBuilder<'_, 'a> {
-        let mut builder = self.send_parts(conn);
-        builder.send_id = Some(id);
-        builder
-    }
-
-    /// The send-pool slots a waiting batch of `parts` on a plaintext
-    /// connection waits for, or the refusal [`SendBuilder::submit`] would give it
-    /// for its shape: one slot if it has copy parts, none if it has only
-    /// guards. Reads the parts and consumes nothing, so a refusal can return
-    /// every part.
-    #[cfg(has_io_uring)]
-    pub(crate) fn batch_plain_slots(&self, parts: &[SendPart<'_>]) -> io::Result<usize> {
-        if parts.len() > MAX_IOVECS {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "too many send parts (max 32)",
-            ));
-        }
-        let mut copy_len = 0usize;
-        let mut guards = 0usize;
-        let mut total = 0u64;
-        for part in parts {
-            match part {
-                SendPart::Copy(data) => {
-                    copy_len += data.len();
-                    total += data.len() as u64;
-                }
-                SendPart::Guard(guard) => {
-                    guards += 1;
-                    let bytes = guard.as_bytes();
-                    total += bytes.len() as u64;
-                    let region = guard.region();
-                    if region != crate::buffer::fixed::RegionId::UNREGISTERED {
-                        let len = u32::try_from(bytes.len()).map_err(|_| {
-                            io::Error::new(
-                                io::ErrorKind::InvalidInput,
-                                "send batch longer than u32::MAX bytes",
-                            )
-                        })?;
-                        self.fixed_buffers
-                            .validate_region_ptr(region, bytes.as_ptr(), len)
-                            .map_err(|e| {
-                                io::Error::new(io::ErrorKind::InvalidInput, e.to_string())
-                            })?;
-                    }
-                }
-            }
-        }
-        if guards > MAX_GUARDS {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "too many guards (max 8)",
-            ));
-        }
-        if total > u64::from(u32::MAX) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "send batch longer than u32::MAX bytes",
-            ));
-        }
-        if copy_len > self.send_copy_pool.slot_size() as usize {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "total copy data exceeds send pool slot size",
-            ));
-        }
-        Ok(usize::from(copy_len > 0))
-    }
-
-    /// Whether [`SendBuilder::submit`] can queue a waiting batch of `parts`
-    /// on plaintext connection `conn` now, checked without consuming a part:
-    /// the connection checks, [`batch_plain_slots`](Self::batch_plain_slots),
-    /// a free pool slot for copy parts, and, for a batch with guards that
-    /// does not fit the small-send gather, a free send-slab entry the
-    /// connection may take (`zero_copy_over_cap`). On `Ok`, `submit` does not
-    /// refuse the batch.
-    #[cfg(has_io_uring)]
-    pub(crate) fn batch_plain_ready(&self, conn: ConnId, parts: &[SendPart<'_>]) -> io::Result<()> {
-        let conn_state = self
-            .connections
-            .get(conn.index)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "invalid connection"))?;
-        if conn_state.generation != conn.generation {
-            return Err(io::Error::new(
-                io::ErrorKind::NotConnected,
-                "stale connection",
-            ));
-        }
-        if let Some(e) = self.send_queues[conn.index as usize].closing_refusal() {
-            return Err(e);
-        }
-        let needed = self.batch_plain_slots(parts)?;
-        let free = self.send_copy_pool.free_count();
-        if free < needed {
-            return Err(io::Error::other("send copy pool exhausted"));
-        }
-        let has_guards = parts.iter().any(|p| matches!(p, SendPart::Guard(_)));
-        if has_guards {
-            let total: usize = parts
-                .iter()
-                .map(|p| match p {
-                    SendPart::Copy(d) => d.len(),
-                    SendPart::Guard(g) => g.as_bytes().len(),
-                })
-                .sum();
-            // `submit_small_gather` takes one slot when one is free and the
-            // whole batch fits it; otherwise the batch needs a slab entry.
-            let threshold = self.send_zc_threshold as usize;
-            let gathers = threshold > 0
-                && total < threshold
-                && total <= self.send_copy_pool.slot_size() as usize
-                && free >= 1;
-            if !gathers && !self.send_slab.has_free() {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "send slab exhausted",
-                ));
-            }
-            if !gathers && self.zero_copy_over_cap(conn) {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    ZERO_COPY_CAP_REFUSAL,
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    /// Whether a zero-copy send on `conn` is refused: the connection holds
-    /// `zero_copy_hold_cap` send slab entries and the slab is over half used.
-    #[cfg(has_io_uring)]
-    pub(crate) fn zero_copy_over_cap(&self, conn: ConnId) -> bool {
-        self.send_slab
-            .zero_copy_over_cap(conn.index, conn.generation, self.zero_copy_hold_cap)
-    }
-
     /// Begin building a scatter-gather send with mixed copy + zero-copy guard parts.
-    pub fn send_parts(&mut self, conn: ConnId) -> SendBuilder<'_, 'a> {
-        SendBuilder::new(self, conn)
+    fn send_parts(&mut self, conn: ConnId) -> io::Result<SendBuilder<'_, 'a>> {
+        Ok(SendBuilder::new(self, conn))
     }
 
     /// Close a connection.
@@ -759,7 +1181,7 @@ impl<'a> DriverCtx<'a> {
     /// queued and in-flight sends drain first (their bytes still reach the
     /// wire), then the deferred Close SQE is submitted by the event loop's
     /// `try_finalize_close`.
-    pub fn close(&mut self, conn: ConnId) {
+    fn close(&mut self, conn: ConnId) {
         if let Some(conn_state) = self.connections.get_mut(conn.index) {
             if conn_state.generation != conn.generation {
                 return;
@@ -854,7 +1276,7 @@ impl<'a> DriverCtx<'a> {
     /// queue drains with no sealed output left (`submit_next_queued_inner`'s
     /// empty-queue arm submits it): io_uring does not order an independent
     /// Shutdown SQE behind those sends.
-    pub fn shutdown_write(&mut self, conn: ConnId) {
+    fn shutdown_write(&mut self, conn: ConnId) {
         let Some(cs) = self.connections.get_mut(conn.index) else {
             return;
         };
@@ -895,7 +1317,7 @@ impl<'a> DriverCtx<'a> {
     /// registers the waiter that takes the connection. A Connect push the ring
     /// refuses is retried until the deadline with a timeout, and is
     /// `WouldBlock` without one (`push_connect`).
-    pub(crate) fn start_connect(
+    fn start_connect(
         &mut self,
         addr: SocketAddr,
         timeout: Option<std::time::Duration>,
@@ -975,7 +1397,7 @@ impl<'a> DriverCtx<'a> {
     /// deadline `timeout` from now when one is given. Returns its token
     /// immediately; the caller registers the waiter that takes the connection.
     /// A refused push is handled as in `start_connect`.
-    pub(crate) fn start_connect_unix(
+    fn start_connect_unix(
         &mut self,
         path: &std::path::Path,
         timeout: Option<std::time::Duration>,
@@ -1038,7 +1460,7 @@ impl<'a> DriverCtx<'a> {
     /// from now when one is given. Returns its token immediately; the caller
     /// registers the waiter that takes the connection once both handshakes
     /// complete. A refused push is handled as in `start_connect`.
-    pub(crate) fn start_connect_tls(
+    fn start_connect_tls(
         &mut self,
         addr: SocketAddr,
         server_name: &str,
@@ -1145,58 +1567,6 @@ impl<'a> DriverCtx<'a> {
         Ok(ConnId::new(conn_index, generation))
     }
 
-    /// Arm the connect deadline of the connect a `start_connect*` set up in
-    /// `conn_index` (its socket registered, `connect_addrs` filled), when
-    /// `timeout` is given, and push its Connect.
-    ///
-    /// A push the ring refuses (`Ring::submit_connect` returns the
-    /// `io_uring_enter` error, for example `EAGAIN` or `EBUSY` under
-    /// backpressure; any push error counts as a refusal) has
-    /// committed nothing. With a timeout the slot is kept and the push is
-    /// retried from `connect_retries` until it succeeds or the deadline passes
-    /// (`AsyncEventLoop::retry_connects`, `check_connect_deadlines`). Without
-    /// one this returns `WouldBlock`, and the caller releases the slot.
-    fn push_connect(
-        &mut self,
-        conn_index: u32,
-        generation: u32,
-        addrlen: libc::socklen_t,
-        timeout: Option<std::time::Duration>,
-    ) -> io::Result<()> {
-        if let Some(timeout) = timeout {
-            let ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
-            self.arm_connect_timeout(conn_index, ms);
-        }
-        // `connect_addrs[conn_index]` stays untouched until the slot is
-        // released, which happens only after the Connect SQE has been
-        // submitted; the kernel copies the address at submission (Domain
-        // Invariant 1).
-        let Err(e) = self.ring.submit_connect(
-            conn_index,
-            generation,
-            &self.connect_addrs[conn_index as usize] as *const _ as *const libc::sockaddr,
-            addrlen,
-        ) else {
-            return Ok(());
-        };
-        if timeout.is_some() {
-            crate::backend::uring::driver::schedule_connect_retry(
-                self.connect_retries,
-                conn_index,
-                generation,
-                std::time::Instant::now(),
-            );
-            return Ok(());
-        }
-        if let Some(cs) = self.connections.get_mut(conn_index) {
-            cs.connect_deadline = None;
-        }
-        Err(io::Error::new(
-            io::ErrorKind::WouldBlock,
-            format!("the io_uring submission queue refused the connect: {e}"),
-        ))
-    }
-
     // ── NVMe passthrough methods ──────────────────────────────────────────
 
     /// Open an NVMe device for passthrough I/O.
@@ -1206,11 +1576,7 @@ impl<'a> DriverCtx<'a> {
     ///
     /// The device fd is registered in the io_uring fixed file table. Returns
     /// an [`NvmeDevice`](crate::nvme::NvmeDevice) handle for subsequent operations.
-    pub fn open_nvme_device(
-        &mut self,
-        path: &str,
-        nsid: u32,
-    ) -> io::Result<crate::nvme::NvmeDevice> {
+    fn open_nvme_device(&mut self, path: &str, nsid: u32) -> io::Result<crate::nvme::NvmeDevice> {
         let devices = self
             .nvme_devices
             .as_mut()
@@ -1260,145 +1626,11 @@ impl<'a> DriverCtx<'a> {
         Ok(crate::nvme::NvmeDevice::new(index, generation))
     }
 
-    /// Submit an NVMe read command.
-    ///
-    /// Reads `num_blocks` logical blocks starting at `lba` into the buffer
-    /// at `buf_addr` with length `buf_len`.
-    ///
-    /// The command completes to `key`. Returns its user_data, which
-    /// [`nvme_read`](crate::nvme_read)'s future cancels if it is dropped first.
-    ///
-    /// # Safety
-    ///
-    /// `buf_addr` must point to a valid, aligned buffer of at least `buf_len`
-    /// bytes that remains valid and exclusively accessible until the
-    /// corresponding CQE completes.
-    #[allow(clippy::too_many_arguments)]
-    pub unsafe fn nvme_read(
-        &mut self,
-        device: crate::nvme::NvmeDevice,
-        lba: u64,
-        num_blocks: u16,
-        buf_addr: u64,
-        buf_len: u32,
-        region: crate::buffer::fixed::RegionId,
-        key: crate::runtime::DiskIoKey,
-    ) -> io::Result<u64> {
-        if num_blocks == 0 {
-            return Err(io::Error::other("num_blocks must be >= 1"));
-        }
-        let (fd_index, nsid) = self.validate_nvme_device(device)?;
-        let buf_index = self.fixed_buf_index(region, buf_addr as *const u8, buf_len)?;
-
-        let slab = self
-            .nvme_cmd_slab
-            .as_mut()
-            .ok_or_else(|| io::Error::other("NVMe not configured"))?;
-        let slab_idx = slab.allocate(device.index, key).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::WouldBlock, "NVMe command slab exhausted")
-        })?;
-
-        let cmd = crate::nvme::NvmeUringCmd::read(nsid, lba, num_blocks, buf_addr, buf_len);
-        let op_id = self.disk_op_id(DiskIoKind::Nvme, slab_idx);
-        let ud = crate::completion::UserData::encode(
-            crate::completion::OpTag::NvmeCmd,
-            device.index as u32,
-            op_id,
-        );
-        if let Some(slab) = self.nvme_cmd_slab.as_mut() {
-            slab.set_user_data(slab_idx, ud.raw());
-        }
-
-        match unsafe { self.ring.submit_nvme_cmd(fd_index, &cmd, buf_index, ud) } {
-            Ok(()) => {
-                if let Some(devices) = self.nvme_devices.as_mut()
-                    && let Some(dev) = devices.get_mut(device.index)
-                {
-                    dev.in_flight += 1;
-                }
-                Ok(ud.raw())
-            }
-            Err(e) => {
-                if let Some(slab) = self.nvme_cmd_slab.as_mut() {
-                    slab.release(slab_idx);
-                }
-                Err(e)
-            }
-        }
-    }
-
-    /// Submit an NVMe write command.
-    ///
-    /// Writes `num_blocks` logical blocks starting at `lba` from the buffer
-    /// at `buf_addr` with length `buf_len`.
-    ///
-    /// The command completes to `key`. Returns its user_data, which
-    /// [`nvme_write`](crate::nvme_write)'s future cancels if it is dropped first.
-    ///
-    /// # Safety
-    ///
-    /// `buf_addr` must point to a valid, aligned buffer of at least `buf_len`
-    /// bytes that remains valid and exclusively accessible until the
-    /// corresponding CQE completes.
-    #[allow(clippy::too_many_arguments)]
-    pub unsafe fn nvme_write(
-        &mut self,
-        device: crate::nvme::NvmeDevice,
-        lba: u64,
-        num_blocks: u16,
-        buf_addr: u64,
-        buf_len: u32,
-        region: crate::buffer::fixed::RegionId,
-        key: crate::runtime::DiskIoKey,
-    ) -> io::Result<u64> {
-        if num_blocks == 0 {
-            return Err(io::Error::other("num_blocks must be >= 1"));
-        }
-        let (fd_index, nsid) = self.validate_nvme_device(device)?;
-        let buf_index = self.fixed_buf_index(region, buf_addr as *const u8, buf_len)?;
-
-        let slab = self
-            .nvme_cmd_slab
-            .as_mut()
-            .ok_or_else(|| io::Error::other("NVMe not configured"))?;
-        let slab_idx = slab.allocate(device.index, key).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::WouldBlock, "NVMe command slab exhausted")
-        })?;
-
-        let cmd = crate::nvme::NvmeUringCmd::write(nsid, lba, num_blocks, buf_addr, buf_len);
-        let op_id = self.disk_op_id(DiskIoKind::Nvme, slab_idx);
-        let ud = crate::completion::UserData::encode(
-            crate::completion::OpTag::NvmeCmd,
-            device.index as u32,
-            op_id,
-        );
-        if let Some(slab) = self.nvme_cmd_slab.as_mut() {
-            slab.set_user_data(slab_idx, ud.raw());
-        }
-
-        match unsafe { self.ring.submit_nvme_cmd(fd_index, &cmd, buf_index, ud) } {
-            Ok(()) => {
-                if let Some(devices) = self.nvme_devices.as_mut()
-                    && let Some(dev) = devices.get_mut(device.index)
-                {
-                    dev.in_flight += 1;
-                }
-                Ok(ud.raw())
-            }
-            Err(e) => {
-                if let Some(slab) = self.nvme_cmd_slab.as_mut() {
-                    slab.release(slab_idx);
-                }
-                Err(e)
-            }
-        }
-    }
-
     /// Submit an NVMe flush command.
     ///
     /// The command completes to `key`, which
     /// [`nvme_flush`](crate::nvme_flush)'s future holds.
-    pub fn nvme_flush(
+    fn nvme_flush(
         &mut self,
         device: crate::nvme::NvmeDevice,
         key: crate::runtime::DiskIoKey,
@@ -1446,7 +1678,7 @@ impl<'a> DriverCtx<'a> {
     /// fixed-file slot is closed with `IORING_OP_CLOSE` once no command on it
     /// is in flight (at once, or by the last completion), and the table slot
     /// is free when that close completes.
-    pub fn close_nvme_device(&mut self, device: crate::nvme::NvmeDevice) -> io::Result<()> {
+    fn close_nvme_device(&mut self, device: crate::nvme::NvmeDevice) -> io::Result<()> {
         let (fd_index, _nsid) = self.validate_nvme_device(device)?;
 
         let Some(dev) = self
@@ -1471,7 +1703,7 @@ impl<'a> DriverCtx<'a> {
     }
 
     /// The logical block size of `device`'s namespace, in bytes.
-    pub(crate) fn nvme_lba_size(&self, device: crate::nvme::NvmeDevice) -> io::Result<u32> {
+    fn nvme_lba_size(&self, device: crate::nvme::NvmeDevice) -> io::Result<u32> {
         self.validate_nvme_device(device)?;
         let dev = self
             .nvme_devices
@@ -1484,21 +1716,6 @@ impl<'a> DriverCtx<'a> {
                 format!("NVMe Identify Namespace failed at open: {message}"),
             )
         })
-    }
-
-    /// Validate an NVMe device handle and return (fd_index, nsid).
-    fn validate_nvme_device(&self, device: crate::nvme::NvmeDevice) -> io::Result<(u32, u32)> {
-        let devices = self
-            .nvme_devices
-            .as_ref()
-            .ok_or_else(|| io::Error::other("NVMe not configured"))?;
-        let dev = devices
-            .get(device.index)
-            .ok_or_else(|| io::Error::other("invalid NVMe device handle"))?;
-        if dev.closing || dev.generation != device.generation {
-            return Err(io::Error::other("stale NVMe device handle"));
-        }
-        Ok((dev.fd_index, dev.nsid))
     }
 
     // ── fs and direct I/O files ───────────────────────────────────────────
@@ -1520,72 +1737,6 @@ impl<'a> DriverCtx<'a> {
         }
     }
 
-    fn file_cmd_slab_mut(&mut self, kind: FileKind) -> Option<&mut crate::fs::FsCmdSlab> {
-        match kind {
-            FileKind::Fs => self.fs_cmd_slab.as_mut(),
-            FileKind::DirectIo => self.direct_io_cmd_slab.as_mut(),
-        }
-    }
-
-    fn file_fd_base(&self, kind: FileKind) -> u32 {
-        match kind {
-            FileKind::Fs => self.fs_fd_base,
-            FileKind::DirectIo => self.direct_io_fd_base,
-        }
-    }
-
-    /// Take a command slot for `op` on file slot `file_index`, completing to
-    /// `key`, and record the SQE's user_data in it. Returns
-    /// `(slab_idx, user_data)`.
-    fn file_command(
-        &mut self,
-        kind: FileKind,
-        file_index: u16,
-        op: crate::fs::FsOp,
-        key: crate::runtime::DiskIoKey,
-    ) -> io::Result<(u16, crate::completion::UserData)> {
-        let slab = self
-            .file_cmd_slab_mut(kind)
-            .ok_or_else(|| kind.not_configured())?;
-        let slab_idx = slab
-            .allocate(file_index, op, key)
-            .ok_or_else(|| kind.slab_exhausted())?;
-        let op_id = self.disk_op_id(kind.disk_io_kind(), slab_idx);
-        let ud = crate::completion::UserData::encode(kind.op_tag(), file_index as u32, op_id);
-        if let Some(slab) = self.file_cmd_slab_mut(kind) {
-            slab.set_user_data(slab_idx, ud.raw());
-        }
-        Ok((slab_idx, ud))
-    }
-
-    /// Count a pushed read, write or fsync against its file, or release its
-    /// command slot if the push failed.
-    fn file_pushed(
-        &mut self,
-        kind: FileKind,
-        file_index: u16,
-        slab_idx: u16,
-        pushed: io::Result<()>,
-    ) -> io::Result<()> {
-        match pushed {
-            Ok(()) => {
-                if let Some(f) = self
-                    .file_table_mut(kind)
-                    .and_then(|files| files.get_mut(file_index))
-                {
-                    f.in_flight += 1;
-                }
-                Ok(())
-            }
-            Err(e) => {
-                if let Some(slab) = self.file_cmd_slab_mut(kind) {
-                    slab.release(slab_idx);
-                }
-                Err(e)
-            }
-        }
-    }
-
     /// Open `path` into a slot of `kind`'s table with an `OpenAt` that
     /// installs the file directly in the fixed file table.
     ///
@@ -1596,6 +1747,7 @@ impl<'a> DriverCtx<'a> {
         path: &std::path::Path,
         flags: i32,
         mode: u32,
+        _nocache: bool,
         key: crate::runtime::DiskIoKey,
     ) -> io::Result<(u16, u32)> {
         let fd_base = self.file_fd_base(kind);
@@ -1646,94 +1798,8 @@ impl<'a> DriverCtx<'a> {
         }
     }
 
-    /// The registered buffer a disk operation's memory is in: `None` for
-    /// [`RegionId::UNREGISTERED`](crate::buffer::fixed::RegionId::UNREGISTERED),
-    /// otherwise the region's index once `ptr..ptr + len` is checked to lie
-    /// inside it. A range outside the region it names is refused with
-    /// `InvalidInput`, before a command slot is taken.
-    fn fixed_buf_index(
-        &self,
-        region: crate::buffer::fixed::RegionId,
-        ptr: *const u8,
-        len: u32,
-    ) -> io::Result<Option<u16>> {
-        if region == crate::buffer::fixed::RegionId::UNREGISTERED {
-            return Ok(None);
-        }
-        self.fixed_buffers
-            .validate_region_ptr(region, ptr, len)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
-        Ok(Some(region.0))
-    }
-
-    /// Submit a read that completes to `key`. Returns its user_data, which a
-    /// dropped future cancels.
-    ///
-    /// # Safety
-    /// `buf` must point to valid, writable memory of at least `len` bytes
-    /// that remains valid until the completion fires.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) unsafe fn file_read(
-        &mut self,
-        kind: FileKind,
-        index: u16,
-        generation: u32,
-        offset: u64,
-        buf: *mut u8,
-        len: u32,
-        region: crate::buffer::fixed::RegionId,
-        key: crate::runtime::DiskIoKey,
-    ) -> io::Result<u64> {
-        let fd_index = self.validate_file(kind, index, generation)?;
-        let buf_index = self.fixed_buf_index(region, buf, len)?;
-        let (slab_idx, ud) = self.file_command(kind, index, crate::fs::FsOp::Read, key)?;
-        let pushed = unsafe {
-            self.ring
-                .submit_direct_read(fd_index, buf, len, offset, buf_index, ud)
-        };
-        self.file_pushed(kind, index, slab_idx, pushed)?;
-        Ok(ud.raw())
-    }
-
-    /// Submit a write that completes to `key`. Returns its user_data, which a
-    /// dropped future cancels.
-    ///
-    /// # Safety
-    /// `buf` must point to valid, readable memory of at least `len` bytes
-    /// that remains valid until the completion fires.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) unsafe fn file_write(
-        &mut self,
-        kind: FileKind,
-        index: u16,
-        generation: u32,
-        offset: u64,
-        buf: *const u8,
-        len: u32,
-        region: crate::buffer::fixed::RegionId,
-        key: crate::runtime::DiskIoKey,
-    ) -> io::Result<u64> {
-        let fd_index = self.validate_file(kind, index, generation)?;
-        let buf_index = self.fixed_buf_index(region, buf, len)?;
-        let (slab_idx, ud) = self.file_command(kind, index, crate::fs::FsOp::Write, key)?;
-        let pushed = unsafe {
-            self.ring
-                .submit_direct_write(fd_index, buf, len, offset, buf_index, ud)
-        };
-        self.file_pushed(kind, index, slab_idx, pushed)?;
-        self.write_orders.begin_write(
-            crate::disk_order::OrderKey {
-                kind,
-                index,
-                generation,
-            },
-            key,
-        );
-        Ok(ud.raw())
-    }
-
     /// Submit an fsync that completes to `key`.
-    pub(crate) fn file_fsync(
+    fn file_fsync(
         &mut self,
         kind: FileKind,
         index: u16,
@@ -1765,12 +1831,7 @@ impl<'a> DriverCtx<'a> {
     /// the kernel resolves its fixed file then (#859). The table slot is free
     /// when the close completes (`AsyncEventLoop::handle_file_close`), so no
     /// open installs into the slot before the close has run.
-    pub(crate) fn file_close(
-        &mut self,
-        kind: FileKind,
-        index: u16,
-        generation: u32,
-    ) -> io::Result<()> {
+    fn file_close(&mut self, kind: FileKind, index: u16, generation: u32) -> io::Result<()> {
         let fd_index = self.validate_file(kind, index, generation)?;
 
         let Some(f) = self
@@ -1807,14 +1868,14 @@ impl<'a> DriverCtx<'a> {
     /// `options`.
     ///
     /// Returns `(file_index, generation)`; the open completes to `key`.
-    pub(crate) fn direct_io_open(
+    fn direct_io_open(
         &mut self,
         path: &std::path::Path,
         options: crate::direct_io::DirectIoOpenOptions,
         key: crate::runtime::DiskIoKey,
     ) -> io::Result<(u16, u32)> {
         let flags = libc::O_RDWR | libc::O_DIRECT | options.extra_flags();
-        self.file_open(FileKind::DirectIo, path, flags, 0, key)
+        self.file_open(FileKind::DirectIo, path, flags, 0, true, key)
     }
 
     // ── Filesystem I/O methods ─────────────────────────────────────────────
@@ -1822,75 +1883,19 @@ impl<'a> DriverCtx<'a> {
     /// Open a file asynchronously via io_uring.
     ///
     /// Returns `(file_index, generation)`; the open completes to `key`.
-    pub(crate) fn fs_open(
+    fn fs_open(
         &mut self,
         path: &std::path::Path,
         flags: crate::fs::OpenFlags,
         mode: u32,
         key: crate::runtime::DiskIoKey,
     ) -> io::Result<(u16, u32)> {
-        self.file_open(FileKind::Fs, path, flags.0, mode, key)
-    }
-
-    /// Submit a filesystem read; see [`file_read`](Self::file_read).
-    ///
-    /// # Safety
-    /// As for [`file_read`](Self::file_read).
-    #[cfg(test)]
-    pub(crate) unsafe fn fs_read(
-        &mut self,
-        file: crate::fs::File,
-        offset: u64,
-        buf: *mut u8,
-        len: u32,
-        key: crate::runtime::DiskIoKey,
-    ) -> io::Result<u64> {
-        let (index, generation) = (file.index, file.generation);
-        unsafe {
-            self.file_read(
-                FileKind::Fs,
-                index,
-                generation,
-                offset,
-                buf,
-                len,
-                crate::buffer::fixed::RegionId::UNREGISTERED,
-                key,
-            )
-        }
-    }
-
-    /// Submit a filesystem write; see [`file_write`](Self::file_write).
-    ///
-    /// # Safety
-    /// As for [`file_write`](Self::file_write).
-    #[cfg(test)]
-    pub(crate) unsafe fn fs_write(
-        &mut self,
-        file: crate::fs::File,
-        offset: u64,
-        buf: *const u8,
-        len: u32,
-        key: crate::runtime::DiskIoKey,
-    ) -> io::Result<u64> {
-        let (index, generation) = (file.index, file.generation);
-        unsafe {
-            self.file_write(
-                FileKind::Fs,
-                index,
-                generation,
-                offset,
-                buf,
-                len,
-                crate::buffer::fixed::RegionId::UNREGISTERED,
-                key,
-            )
-        }
+        self.file_open(FileKind::Fs, path, flags.0, mode, false, key)
     }
 
     /// Submit an fsync for a filesystem file.
     #[cfg(test)]
-    pub(crate) fn fs_fsync(
+    fn fs_fsync(
         &mut self,
         file: crate::fs::File,
         key: crate::runtime::DiskIoKey,
@@ -1898,17 +1903,11 @@ impl<'a> DriverCtx<'a> {
         self.file_fsync(FileKind::Fs, file.index, file.generation, key)
     }
 
-    /// Close a filesystem file; see [`file_close`](Self::file_close).
-    #[cfg(test)]
-    pub(crate) fn fs_close(&mut self, file: crate::fs::File) -> io::Result<()> {
-        self.file_close(FileKind::Fs, file.index, file.generation)
-    }
-
     /// Submit a statx via io_uring. With `nofollow`, a final symbolic link in
     /// `path` is not followed.
     ///
     /// The stat completes to `key`.
-    pub(crate) fn fs_stat(
+    fn fs_stat(
         &mut self,
         path: &std::path::Path,
         nofollow: bool,
@@ -1971,7 +1970,7 @@ impl<'a> DriverCtx<'a> {
     }
 
     /// Submit a renameat via io_uring.
-    pub(crate) fn fs_rename(
+    fn fs_rename(
         &mut self,
         from: &std::path::Path,
         to: &std::path::Path,
@@ -2024,7 +2023,7 @@ impl<'a> DriverCtx<'a> {
     }
 
     /// Submit an unlinkat via io_uring.
-    pub(crate) fn fs_unlink(
+    fn fs_unlink(
         &mut self,
         path: &std::path::Path,
         key: crate::runtime::DiskIoKey,
@@ -2077,7 +2076,7 @@ impl<'a> DriverCtx<'a> {
     }
 
     /// Submit a mkdirat via io_uring.
-    pub(crate) fn fs_mkdir(
+    fn fs_mkdir(
         &mut self,
         path: &std::path::Path,
         mode: u32,
@@ -2140,7 +2139,7 @@ impl<'a> DriverCtx<'a> {
     /// the worker's wait; nothing is submitted. A deadline past what `Instant`
     /// can hold is never reached and is not armed.
     #[cfg(has_io_uring)]
-    pub(crate) fn arm_connect_timeout(&mut self, conn_index: u32, timeout_ms: u64) {
+    fn arm_connect_timeout(&mut self, conn_index: u32, timeout_ms: u64) {
         let Some(deadline) =
             std::time::Instant::now().checked_add(std::time::Duration::from_millis(timeout_ms))
         else {
