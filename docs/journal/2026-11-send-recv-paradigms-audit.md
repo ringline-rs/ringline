@@ -1,7 +1,7 @@
 # 2026-11: Audit of the send and receive paradigms
 
-- **Status:** open — 28 confirmed findings (F1 to F28), 10 plausible (PL1 to PL10), 23 documentation findings (D1 to D23) and 18 design limitations put to the owner as questions (L1 to L18). Fixed, chosen by the owner from this record: F1 (#849), F2 (#850), PL10 (#886; its trailing open item closed by #903), and L18 answered with a handshake timeout (#868); F27, F28, L18 and PL10 were found while reviewing those fixes. Fixed later, citing this record: F3 (#1010), F27 and F28 (#1012), F4 and L10 (0.7.0-alpha.189: `SendGuard::as_bytes` replaces `as_ptr_len`, read after the guard is stored in its slab entry), F6 (#1008); after the f03eb85d reconciliation, F21 (#1035) and F17, F18 and D23 item 1's rustdoc half (#1036), F24 and D14 (#1038), PL4 (#1039), L12 (#1040). Fixed by PRs that did not cite this record: F5 (#928), F8 (#857), F14 (#921), D4 (#965), PL8 (#1028). No longer applies: D7 (`send_chain` removed, #986); F12, F13, D15 as written, and the plaintext halves of L4 and L5 (mio's receive rework, #1026). Partly fixed or partly removed: F15 (#921, #925), F22 (#965, #986), F24 (#965; completed by #1038), F26 (#952, #986, #1016; test name open), D19 (#952), PL6 (#954), D1 (#921, #925, #955), D5 (#986), D18 (#1006), D23 (#1006, #1007). Reconciled against `main` at 146025cc on 2026-11-15, at 97597ea8 on 2026-11-22, at b826b824 (#1016) on 2026-11-24 and at f03eb85d on 2026-12-03, by reading. Open at f03eb85d: 16 confirmed findings, 8 plausible, 21 documentation findings and L1 to L9, L11 to L17 (L12 since fixed), with no owner decision recorded on the limitations; the io_uring arm of F23 and PL6's trigger need a Linux run. The invariant list was confirmed by three agents, not agreed line by line with the owner
-- **Span:** 2026-11-09 to 2026-11-10 · tree 6851de26 (`main`, 0.7.0-alpha.68) · PRs: #849 (F1), #850 (F2), #868 (L18), #886 (PL10); without citing this record: #857 (F8), #921 (F14; F15 and D1 in part), #925 (F15 and D1 in part), #955 (D1 in part), #928 (F5), #952 (F26 and D19 in part), #954 (PL6 in part), #903 (PL10's open item), #965 (D4; F22 and F24 in part), #986 (D7; F22, F26 and D5 in part), #1028 (PL8), #1026 (F12, F13, D15; L4 and L5 in part), #1007 (D23 in part); citing it: #1006 (D18 and D23 in part), #1008 (F6), #1010 (F3), #1012 (F27, F28), #1016 (F4, L10, F26's adds), #1035 (F21), #1036 (F17, F18, D23 in part), #1038 (F24, D14), #1039 (PL4), #1040 (L12) · reconciled 2026-11-15 at 146025cc, 2026-11-22 at 97597ea8, 2026-11-24 at b826b824 (#1016) and 2026-12-03 at f03eb85d
+- **Status:** open — 28 confirmed findings (F1 to F28), 10 plausible (PL1 to PL10), 23 documentation findings (D1 to D23) and 18 design limitations put to the owner as questions (L1 to L18). Fixed, chosen by the owner from this record: F1 (#849), F2 (#850), PL10 (#886; its trailing open item closed by #903), and L18 answered with a handshake timeout (#868); F27, F28, L18 and PL10 were found while reviewing those fixes. Fixed later, citing this record: F3 (#1010), F27 and F28 (#1012), F4 and L10 (0.7.0-alpha.189: `SendGuard::as_bytes` replaces `as_ptr_len`, read after the guard is stored in its slab entry), F6 (#1008); after the f03eb85d reconciliation, F21 (#1035) and F17, F18 and D23 item 1's rustdoc half (#1036), F24 and D14 (#1038), PL4 (#1039), L12 (#1040), L17 item 1 (#1041). Fixed by PRs that did not cite this record: F5 (#928), F8 (#857), F14 (#921), D4 (#965), PL8 (#1028). No longer applies: D7 (`send_chain` removed, #986); F12, F13, D15 as written, and the plaintext halves of L4 and L5 (mio's receive rework, #1026). Partly fixed or partly removed: F15 (#921, #925), F22 (#965, #986), F24 (#965; completed by #1038), F26 (#952, #986, #1016; test name open), D19 (#952), PL6 (#954), D1 (#921, #925, #955), D5 (#986), D18 (#1006), D23 (#1006, #1007). Reconciled against `main` at 146025cc on 2026-11-15, at 97597ea8 on 2026-11-22, at b826b824 (#1016) on 2026-11-24 and at f03eb85d on 2026-12-03, by reading. Open at f03eb85d: 16 confirmed findings, 8 plausible, 21 documentation findings and L1 to L9, L11 to L17 (L12 and L17 item 1 since fixed), with no owner decision recorded on the limitations; the io_uring arm of F23 and PL6's trigger need a Linux run. The invariant list was confirmed by three agents, not agreed line by line with the owner
+- **Span:** 2026-11-09 to 2026-11-10 · tree 6851de26 (`main`, 0.7.0-alpha.68) · PRs: #849 (F1), #850 (F2), #868 (L18), #886 (PL10); without citing this record: #857 (F8), #921 (F14; F15 and D1 in part), #925 (F15 and D1 in part), #955 (D1 in part), #928 (F5), #952 (F26 and D19 in part), #954 (PL6 in part), #903 (PL10's open item), #965 (D4; F22 and F24 in part), #986 (D7; F22, F26 and D5 in part), #1028 (PL8), #1026 (F12, F13, D15; L4 and L5 in part), #1007 (D23 in part); citing it: #1006 (D18 and D23 in part), #1008 (F6), #1010 (F3), #1012 (F27, F28), #1016 (F4, L10, F26's adds), #1035 (F21), #1036 (F17, F18, D23 in part), #1038 (F24, D14), #1039 (PL4), #1040 (L12), #1041 (L17 item 1) · reconciled 2026-11-15 at 146025cc, 2026-11-22 at 97597ea8, 2026-11-24 at b826b824 (#1016) and 2026-12-03 at f03eb85d
 
 ## Goal
 
@@ -1747,6 +1747,76 @@ reading otherwise.
     would resolve `WouldBlock` before `d` if the kernel completes the
     connect with `-EAGAIN` (`uring/event_loop.rs:3609–3661`,
     `config.rs:784–785`). Not run.
+
+    Measured 2026-12-03 (RINGLINE-35; owner decision of the same day:
+    measure before choosing a mapping). The probe is
+    `ringline/tests/unix_connect_backlog.rs` (`#[ignore]`d, prints `RESULT`
+    lines, asserts nothing), run by `experiments/unix-connect-backlog.toml`
+    at 4004913f in SystemsLab context `01a23d6b-cbc6-7021-2c2c-5a254bcee492`.
+    A std `UnixListener` re-listened with backlog 1 never accepts; one
+    worker makes four `connect_unix` calls in turn, each under
+    `ringline::timeout` of 2 s through a pinned future, so a connect still
+    pending at the timeout would be kept and polled again after the
+    listener accepts. A plain nonblocking `connect(2)` to the same listener
+    is the control. The prediction, committed in the spec before the first
+    run (af525ef7), was outcome (a): connects 3 and 4 resolve `WouldBlock`
+    within milliseconds and nothing is pending at the accepts; (b) a wait to
+    the 2 s timeout, or (c) a wait ended by an accept, would refute it.
+
+    | Kernel (image) | Experiment | Connects 1, 2 | Connects 3, 4 | Control | Pending at accepts |
+    | --- | --- | --- | --- | --- | --- |
+    | 6.8.0-142-generic (`ubuntu-24.04-6.8`) | `01a23d6d-7d0c-713c-0767-86174ad746d2` | Ok, 0 ms | `Err(WouldBlock)`, errno 11, 0 ms | `EAGAIN` | none |
+    | 6.12.116+deb13-amd64 (`debian-13-6.12`) | `01a23d6b-e02c-7142-7d92-a2a9c5504354` | Ok, 0 ms | `Err(WouldBlock)`, errno 11, 0 ms | `EAGAIN` | none |
+    | 7.3.4-mainline (`debian-13-7.3-mainline`) | `01a23d6b-e233-7161-04c3-b6a774e7ef16` | Ok, 0 ms | `Err(WouldBlock)`, errno 11, 0 ms | `EAGAIN` | none |
+
+    Outcome (a) on all three kernels, one run each: `IORING_OP_CONNECT`
+    posts `-EAGAIN` at once, the connect never waits, so a `.timeout(d)` on
+    it never comes into play, and process CPU during each failed connect was
+    at most 0.5 ms (no poll re-arm loop). The listener accepted the two
+    completed connections and no others. Not observed: whether io_uring
+    posts the `-EAGAIN` from its inline issue or after a poll arm and a punt
+    to io-wq; the prediction's account of that path is from reading and the
+    result does not distinguish them. The probe's timeout and
+    pending-then-complete branches never ran, so they are untested.
+
+    Recommendation: keep the errno passthrough and document it on
+    `connect_unix`: a full backlog resolves at once with `WouldBlock`
+    (`raw_os_error() == Some(EAGAIN)`), independent of `.timeout`, and the
+    caller retries with backoff. Evidence: the result is immediate on every
+    kernel run, so there is no hang for a mapping to fix; it is what
+    `connect(2)` returns for the same state (the control); and tokio 1.54's
+    `UnixStream::connect` returns the same error, since mio's
+    `connect_addr` (`sys/unix/uds/stream.rs`) passes any errno but
+    `EINPROGRESS` through. Mapping to `ConnectionRefused` would lose the
+    raw errno, because an `io::Error`'s kind is derived from its errno, and
+    would make a full backlog look the same as a missing listener. The
+    mapping is unchanged by this measurement.
+
+    Fixed in #1041 (RINGLINE-37; owner decision 2026-12-03, after the
+    measurement): with a connect timeout, a Unix connect that completes
+    with `-EAGAIN` is resubmitted for the same slot and generation until
+    the timeout runs out, then resolves `TimedOut`; without one it resolves
+    `WouldBlock` at once as before, and TCP is unchanged. The waits follow
+    the refused-push backoff's schedule (`PUSH_RETRY_BACKOFF_MIN` 50 µs
+    doubling to `PUSH_RETRY_BACKOFF_MAX` 10 ms), kept per connect in
+    `Driver::unix_connect_retries`, and bound the worker's wait through
+    `Driver::next_deadline`; they are not counted in `push_retries_pending`,
+    whose warning after 1 s says the ring refused submissions.
+    `AsyncEventLoop::retry_unix_connects` drops an entry whose slot no
+    longer holds the connect and closes the connection of one whose
+    `ConnectFuture` was dropped. The probe became the regression test
+    `ringline/tests/unix_connect_backlog.rs` (three cases: timeout with
+    nobody accepting, timeout with an accept after 100 ms, no timeout), run
+    on Linux by `experiments/unix-connect-backlog.toml` in SystemsLab
+    context `01a23d98-afd2-70f9-b869-390a6aa59fb5`: 6.8.0-142-generic
+    `01a23d9d-4daf-7130-ca97-496b3b0a3e13`, 6.12.116+deb13-amd64
+    `01a23d9d-4e65-71ec-96e8-c7f49547ad58`, 7.3.4-mainline
+    `01a23d9d-4ee4-71d1-a3c8-efa85606a81e`, one run each. On each kernel
+    the three tests, the uring connect unit tests and `cargo clippy
+    --all-targets -- -D warnings` passed. With the retry removed (the
+    condition `c.connect_deadline.is_some()` replaced by `false`) the two
+    timeout cases failed and the no-timeout case passed; with a retry
+    regardless of timeout (`true`) only the no-timeout case failed.
   - With `tcp_nodelay` set (the default), mio calls `set_nodelay` on an
     accepted Unix descriptor and ignores the result
     (`mio/event_loop.rs:516–518`).
@@ -2291,7 +2361,7 @@ findings are unaffected.
 | L14 | Open | each `udp_send_to` is its own SQE with no link or queue (`backend/uring/driver.rs:3342–3480`) |
 | L15 | Open | `runtime/io.rs:6865–6866` still recommends sending, through `split`, from inside `with_datagram`; `docs/send-writer-design.md:314` says it has not been checked |
 | L16 | Open | the `setsockopt(SO_REUSEPORT)` result is discarded (`backend/uring/driver.rs:3188–3198`) |
-| L17 | Open, all four | `handle_connect` maps `EAGAIN` to `WouldBlock` (`backend/uring/event_loop.rs:4321`); `set_nodelay` on Unix descriptors (`backend/mio/event_loop.rs:637–639`); `from_utf8(..).unwrap_or("")` (`backend/sockaddr.rs:53–55`); mio `abort_connection` lacks the close check (as F7) |
+| L17 | Item 1 fixed (#1041); items 2 to 4 open | `handle_connect` maps `EAGAIN` to `WouldBlock` (`backend/uring/event_loop.rs:4321`); `set_nodelay` on Unix descriptors (`backend/mio/event_loop.rs:637–639`); `from_utf8(..).unwrap_or("")` (`backend/sockaddr.rs:53–55`); mio `abort_connection` lacks the close check (as F7) |
 
 No owner decision on L1 to L9 or L11 to L17 is recorded in the docs, the
 CHANGELOG or the PR bodies in the range.

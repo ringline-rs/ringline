@@ -1,0 +1,126 @@
+# `connect_unix` to a listener whose backlog is full, on io_uring (L17.1 in
+# docs/journal/2026-11-send-recv-paradigms-audit.md).
+#
+# Runs ringline/tests/unix_connect_backlog.rs (three cases: a 200 ms timeout
+# with nobody accepting resolves TimedOut after >= 200 ms; a 2 s timeout with
+# an accept 100 ms in connects; no timeout resolves WouldBlock at once), the
+# handle_connect unit tests in backend/uring/event_loop.rs, and clippy on the
+# io_uring build. Then two mutations of handle_connect's retry condition,
+# `c.connect_deadline.is_some()`:
+#
+#   - `false` removes the retry. The two timeout cases must fail and the
+#     no-timeout case pass.
+#   - `true` retries without a timeout. The no-timeout case must fail (the
+#     connect never resolves; the test's 1 s outer bound reports it).
+#
+#   CTX=$(systemslab context new --name "ringline L17.1 unix connect retry" \
+#     --description-file desc.md --output-format short)
+#   git diff <ref>..HEAD > l17.patch     # only if <ref> lacks the change
+#   systemslab artifact upload l17.patch --context "$CTX"
+#   systemslab submit experiments/unix-connect-backlog.toml --context "$CTX" \
+#     -p image=<image> -p ref=<commit on {repo}> -p patch_artifact=<artifact id>
+#
+# With the change on {ref}, pass any artifact id of an empty file as
+# patch_artifact; an empty patch applies nothing.
+#
+# RINGLINE-35's measurement (an earlier version of the test file, a probe that
+# printed RESULT lines) found that IORING_OP_CONNECT posts -EAGAIN at once on
+# 6.8, 6.12 and 7.3, and that a freed slot completes nothing; context
+# 01a23d6b-cbc6-7021-2c2c-5a254bcee492.
+
+name = "unix connect backlog retry on {image}"
+
+[params]
+image = "debian-13-6.12"
+ref = "4004913f28918c6a96ccd66302fa9260a5a70016"
+repo = "https://github.com/brayniac/ringline"
+patch_artifact = "set-me"
+
+[[jobs]]
+name = "vm"
+tags = ["validation"]
+
+[[jobs.steps]]
+uses = "anvil-vm"
+
+[jobs.steps.with]
+shape = "z4.c"
+image = "{image}"
+slots = 1
+memory_gib = 8
+ports = 0
+gpu = false
+boot_timeout = 600
+payload_timeout = 5400
+upload = true
+inputs = [{ artifact = "{patch_artifact}", name = "change.patch", dest = "/home/anvil" }]
+artifacts = ["/home/anvil/run.log"]
+payload = '''
+set -o pipefail
+echo 1 > /home/anvil/status
+{
+  cat /etc/anvil-instance.json 2>/dev/null; echo
+  echo "== guest =="; uname -r; nproc; grep PRETTY /etc/os-release
+  if ! command -v cc >/dev/null || ! command -v git >/dev/null; then
+    sudo apt-get update -qq
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential git curl >/dev/null
+  fi
+  if ! command -v cargo >/dev/null; then
+    curl -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal -c clippy
+    . "$HOME/.cargo/env"
+  fi
+  rustup component add clippy >/dev/null 2>&1
+  rustc -V
+  sysctl kernel.io_uring_disabled 2>/dev/null
+  # A test binary needs a generous RLIMIT_NOFILE, and on kernels that charge
+  # rings to RLIMIT_MEMLOCK the default 8 MiB is too low (CLAUDE.md). This
+  # group is a subshell of the pipeline, so raise its limits, not $$.
+  sudo prlimit --pid $BASHPID --memlock=unlimited:unlimited --nofile=65536:65536 || exit 1
+  ulimit -n; ulimit -l
+  git clone -q {repo} "$HOME/src" || { echo "CLONE FAILED"; exit 1; }
+  cd "$HOME/src" && git checkout -q {ref} || { echo "CHECKOUT FAILED"; exit 1; }
+  git log --oneline -1
+  sha256sum /home/anvil/change.patch
+  if [ -s /home/anvil/change.patch ]; then
+    git apply /home/anvil/change.patch || { echo "PATCH FAILED"; exit 1; }
+  fi
+  git status --short
+  # A mio build would not run the code under test: connect_unix is
+  # unimplemented there.
+  cargo build --locked -q -p ringline-bench --bin bench-server || { echo "BUILD FAILED"; exit 1; }
+  backend=$(./target/debug/bench-server --print-backend)
+  echo "backend=$backend"
+  [ "$backend" = "io_uring" ] || { echo "BACKEND MISMATCH"; exit 1; }
+
+  cargo clippy --locked --all-targets -- -D warnings > /home/anvil/clippy.out 2>&1
+  clippy_rc=$?
+  echo "RESULT clippy_rc=$clippy_rc"
+  [ $clippy_rc -eq 0 ] || tail -40 /home/anvil/clippy.out
+
+  cargo test --locked -p ringline --test unix_connect_backlog > /home/anvil/it.out 2>&1
+  it_rc=$?
+  echo "RESULT integration_rc=$it_rc"
+  grep -E "^test |test result|panicked|assert" /home/anvil/it.out
+
+  cargo test --locked -p ringline --lib connect > /home/anvil/unit.out 2>&1
+  unit_rc=$?
+  echo "RESULT unit_connect_rc=$unit_rc"
+  grep -E "unix_connect|eagain|test result|panicked" /home/anvil/unit.out
+
+  cond='c.connect_deadline.is_some()'
+  f=ringline/src/backend/uring/event_loop.rs
+  for m in false true; do
+    cp $f /tmp/event_loop.rs.orig
+    n=$(grep -cF "$cond" $f)
+    echo "RESULT mutation=$m sites=$n"
+    sed -i "s/c\.connect_deadline\.is_some()/$m/" $f
+    cargo test --locked -p ringline --test unix_connect_backlog > /home/anvil/mut-$m.out 2>&1
+    echo "RESULT mutation=$m rc=$?"
+    grep -E "^test |test result" /home/anvil/mut-$m.out
+    cp /tmp/event_loop.rs.orig $f
+  done
+
+  [ $clippy_rc -eq 0 ] && [ $it_rc -eq 0 ] && [ $unit_rc -eq 0 ] && echo 0 > /home/anvil/status
+} 2>&1 | tee /home/anvil/run.log
+exit "$(cat /home/anvil/status)"
+'''
