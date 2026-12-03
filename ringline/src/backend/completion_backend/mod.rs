@@ -88,8 +88,8 @@
 //!    driver is correct without them. A backend without
 //!    [`Caps::SEND_WAITED`] is free never to set [`F_WAITED`] on a final
 //!    completion. Without it, `SendCompletion::waited_for_room` misses a
-//!    send that found the socket full and completed within the same backend
-//!    wait. A backend that sets `F_WAITED` on the final completion of every
+//!    send whose write was short and whose next write took the rest without
+//!    a stop. A backend that sets `F_WAITED` on the final completion of every
 //!    `Send` and `SendV` that waited for room may report
 //!    `Caps::SEND_WAITED`, and the driver then marks a send as
 //!    waited only from the flag. Without the capability the driver also
@@ -310,7 +310,8 @@ pub(crate) const F_NOTIF: u32 = 1 << 2;
 /// After a `Send` or `SendV`. On a final completion, a hint: the socket was
 /// full at some point during the operation, so the send waited for room. On
 /// a progress completion: the operation stopped for room after the bytes in
-/// its result; every stop for room posts one (contract 4). A backend
+/// its result; every stop for room posts one, except as contract 4's bound
+/// on held-back progress completions allows. A backend
 /// without [`Caps::SEND_WAITED`] may leave it unset on a final completion.
 /// For such a backend the mio driver also infers the wait from an operation
 /// still in flight after a wait (contract 7).

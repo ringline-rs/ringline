@@ -3781,28 +3781,9 @@ pub(crate) mod tests {
         let idx = conn_index as usize;
         let conn = token(&driver, conn_index);
         let raw = stream_raw_fd(&driver.tcp_streams, &driver.backend_conns, idx).expect("an fd");
-        // Fill the socket behind the backend's back, until a round after a
-        // pause writes nothing.
-        let chunk = [b'f'; 4096];
-        let mut filled = 0;
-        loop {
-            let mut round = 0;
-            loop {
-                // SAFETY: `chunk` is valid for its length.
-                let n = unsafe {
-                    libc::send(raw, chunk.as_ptr().cast(), chunk.len(), libc::MSG_DONTWAIT)
-                };
-                if n <= 0 {
-                    break;
-                }
-                round += n as usize;
-            }
-            if round == 0 {
-                break;
-            }
-            filled += round;
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        // Fill the socket with writes on its descriptor, which the backend
+        // does not see; contract 6 does not hold for this test.
+        let filled = crate::backend::completion_backend::mio_backend::fill_send_buffer(raw);
         let ids = bounded_ids(2);
         driver
             .make_ctx()

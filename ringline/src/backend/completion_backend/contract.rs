@@ -83,8 +83,9 @@ pub(crate) trait Harness {
     fn unsendable_len(&self) -> usize;
     /// A connected stream socket registered with `b` whose send buffer is
     /// full, and its peer, which has read nothing. For a kernel socket:
-    /// before registering it, write to it, non-blocking, until a write fails
-    /// with `EAGAIN`, and repeat after a pause until a round writes nothing
+    /// before registering it, write to it, non-blocking, in large writes and
+    /// then single bytes until `EAGAIN`, and repeat 200 ms later until a
+    /// round writes nothing, as `mio_backend::fill_send_buffer` does
     /// (contract 6 covers registered descriptors only).
     fn full_stream(&mut self, b: &mut Self::B) -> (Fd<Self>, Self::Peer);
 }
