@@ -442,8 +442,10 @@ fn a_zero_copy_send_to_a_half_closed_peer_holds_no_thread() {
 }
 
 /// A peer that reads paces a large send, half-closed (`fin`) or not. It stops
-/// and starts the poll hundreds of times. The time limit fails a transfer that
-/// is held to the 1 s backstop.
+/// and starts the poll hundreds of times. On io_uring the time limit fails a
+/// transfer that is held to the 1 s backstop. mio has no backstop, and the
+/// limit is not checked there: on a loaded macOS host the 64 MiB transfer has
+/// taken 12.9 s.
 fn paced_send_arrives_intact<H: AsyncEventHandler>(fin: bool) {
     let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let len = 64 << 20;
@@ -478,10 +480,13 @@ fn paced_send_arrives_intact<H: AsyncEventHandler>(fin: bool) {
     if let Some(i) = (0..len).find(|&i| head[i] != pattern(i)) {
         panic!("paced peer: payload differs at byte {i}");
     }
+    #[cfg(has_io_uring)]
     assert!(
         took < Duration::from_secs(10),
         "held to the backstop: {took:?}"
     );
+    #[cfg(not(has_io_uring))]
+    let _ = took;
     drop(peer);
     stop(&runtime, handles);
 }
