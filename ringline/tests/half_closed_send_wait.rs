@@ -52,11 +52,12 @@ const CONNS: usize = 16;
 /// Peers of the tests that stall a payload larger than a socket can buffer.
 /// Four keep a TLS test's records within `config(4096)`'s pool.
 const LARGE_CONNS: usize = 4;
-/// A payload no loopback connection can buffer with a peer that does not
-/// read. macOS grows a socket's send and receive buffers to
-/// `net.inet.tcp.autosndbufmax` and `autorcvbufmax`, 4 MiB each by default,
-/// so a 4 MiB payload can be written in full before the peer reads, and the
-/// send then finishes inside the test's check that none has.
+/// A payload larger than a loopback connection buffers, with a peer that does
+/// not read, at macOS's default autotune maxima (`net.inet.tcp.autosndbufmax`
+/// and `autorcvbufmax`, 4 MiB each) and Linux's default `tcp_wmem` and
+/// `tcp_rmem` maxima (4 MiB and 6 MiB). At 4 MiB a send could be written in
+/// full before the peer read, and finish inside the test's check that none
+/// has.
 const LARGE: usize = 12 << 20;
 
 const SINGLE_SLOT: u8 = 0;

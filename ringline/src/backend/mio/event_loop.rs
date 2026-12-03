@@ -395,7 +395,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             self.drain_send_completions();
             self.finalize_closes();
 
-            // 8a. One send-capacity wake per iteration. A copy-pool permit
+            // 8a. The last send-capacity wake of the iteration. `wait_for_io`
+            // also wakes after a wait that completed only sends
+            // (`quiet_after_sends`). A copy-pool permit
             // can come back at many points above — a send's completion (4),
             // a `clear_pending_sends` from an accept-time slot reuse (4), a
             // write error (4), a task's own send (6), or `finish_close`
@@ -403,7 +405,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             // those sets `capacity_released` rather than touching the
             // executor.
             //
-            // This is the single point that covers all of them, including
+            // This call covers every release after that point, including
             // both `drain_send_completions` call sites: it is the last
             // thing in the iteration, so `free_count()` is the final figure
             // and no release can slip past it into the blocking `poll` at
@@ -455,13 +457,13 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// events of the driver's own sources, then handle the events and the
     /// completions, and mark the sends that waited for room.
     ///
-    /// A send the socket takes whole completes inside the wait that starts
-    /// it, and `MioBackend::wait` returns that completion without polling.
-    /// When a wait returned only such completions, or nothing, and left
-    /// nothing to do (`quiet_after_sends`), this waits again for the rest of
-    /// `timeout` instead of returning, so a pass that only queued sends
-    /// costs one run loop pass, as when the driver wrote sends itself. At
-    /// most `QUIET_REWAITS` times.
+    /// A send the socket takes whole completes inside the wait that submits
+    /// it, and `MioBackend::wait` returns it without polling unless the
+    /// previous wait also skipped its poll. When a wait handled only
+    /// successful send completions, or nothing, and `quiet_after_sends`
+    /// finds nothing left to do, this waits again for the rest of `timeout`,
+    /// up to `QUIET_REWAITS` more times. A pass that only queued sends then
+    /// takes one run loop pass.
     fn wait_for_io(&mut self, timeout: Duration) -> Result<(), crate::error::Error> {
         const QUIET_REWAITS: usize = 4;
         let deadline = Instant::now() + timeout;
@@ -479,7 +481,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// succeeded, or none, with no event of the driver's own sources:
     /// deliver the sends they settled and announce released copy-pool
     /// capacity, as the rest of the pass would, and return whether that
-    /// woke no task and left no close, forward or shutdown to handle.
+    /// woke no task and left no close, forward or worker shutdown to handle.
     fn quiet_after_sends(&mut self) -> bool {
         if !self.driver.pending_closes.is_empty()
             || !self.driver.forward_resume.is_empty()
@@ -1813,9 +1815,10 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     }
 
     /// Wake the send-capacity FIFO head if any copy-pool permit came back
-    /// this iteration, and clear the flag. Called once, as the last thing in
-    /// the run loop; see the call site for why that point and not inside
-    /// [`drain_send_completions`](Self::drain_send_completions).
+    /// this iteration, and clear the flag. Called at the end of the run loop
+    /// (step 8a), and by `quiet_after_sends` after a wait that completed only
+    /// sends; see the step 8a call site for why the end of the loop and not
+    /// inside [`drain_send_completions`](Self::drain_send_completions).
     ///
     /// Separate from the loop body so the tests can drive it directly.
     ///
@@ -2924,8 +2927,32 @@ mod tests {
         );
     }
 
-    /// Permits returning during an iteration wake the capacity head exactly
-    /// once, at the end of the iteration — not once per released permit.
+    /// A wait whose only completion is the last send of a connection whose
+    /// close waits for its sends returns at once, so the rest of the pass
+    /// finishes the close (`quiet_after_sends` checks `pending_closes`).
+    #[test]
+    fn a_wait_that_completes_a_closing_connections_send_returns() {
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, _client) = attach_conn(&mut el.driver);
+        let conn = token(&el.driver, conn_index);
+        el.driver.make_ctx().send(conn, b"bye").expect("queued");
+        el.driver.close_connection(conn_index);
+        assert!(el.driver.pending_closes.contains(&conn_index));
+        let start = Instant::now();
+        el.wait_for_io(Duration::from_millis(300))
+            .expect("wait_for_io");
+        assert!(
+            start.elapsed() < Duration::from_millis(150),
+            "the close was held for {:?}",
+            start.elapsed()
+        );
+        assert!(!el.driver.sends_outstanding(conn_index as usize));
+    }
+
+    /// Permits returned by the driver wake the capacity head once per
+    /// `wake_capacity_if_released` call, not once per released permit. The
+    /// driver records the release and wakes nothing itself.
     ///
     /// "Once" is counted at the source (`Executor::send_capacity_wakes`),
     /// not inferred from `ready_queue.len()`: `wake_task` pushes only on a

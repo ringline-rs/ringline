@@ -54,8 +54,8 @@
 //!    waited only from the flag. Without the capability the driver also
 //!    marks every `Send` and `SendV` still in flight after the wait that
 //!    followed its submission. That inference holds only for a backend that
-//!    attempts each send within that wait, so a send in flight after it found
-//!    the socket full. A backend that can keep a send in flight while the
+//!    attempts each send within that wait: for such a backend, a send still
+//!    in flight after the wait found the socket full. A backend that can keep a send in flight while the
 //!    socket has room must report `Caps::SEND_WAITED`, or the driver reports
 //!    waits that did not happen, and under `SendAdmissionOrder::Budget`
 //!    admits sends in a different order from io_uring. With the capability
