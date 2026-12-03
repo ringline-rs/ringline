@@ -463,9 +463,17 @@ pub(crate) trait CompletionBackend: Sized {
     /// returned.
     unsafe fn submit(&mut self, op: Op<Self::Fd>, user_data: u64) -> io::Result<()>;
 
-    /// Send one datagram now, without waiting: `WouldBlock` when the socket
-    /// has no room.
-    fn try_send_to(&mut self, fd: Self::Fd, data: &[u8], peer: &SocketAddr) -> io::Result<usize>;
+    /// Send one datagram to `peer` now, without waiting: `WouldBlock` when
+    /// the socket has no room. `connected` says `peer` is the address the
+    /// driver connected the socket to before registering it; the backend
+    /// then sends without an address.
+    fn try_send_to(
+        &mut self,
+        fd: Self::Fd,
+        data: &[u8],
+        peer: &SocketAddr,
+        connected: bool,
+    ) -> io::Result<usize>;
 
     /// Start queued operations, append ready completions to `out`, and block
     /// until there is at least one, a wake arrives, or `timeout` passes. It

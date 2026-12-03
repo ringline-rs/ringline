@@ -7290,8 +7290,9 @@ impl UdpSendHalf {
             // The backend sends to a connected socket's peer with `send`
             // and sends again after a reported ICMP error.
             let fd = driver.udp_sockets[idx].fd;
+            let connected = driver.udp_sockets[idx].peer == Some(peer);
             use crate::backend::completion_backend::CompletionBackend as _;
-            match driver.backend.try_send_to(fd, data, &peer) {
+            match driver.backend.try_send_to(fd, data, &peer, connected) {
                 Ok(_) => {
                     crate::metrics::UDP.increment(crate::metrics::udp::DATAGRAMS_SENT);
                     Ok(())

@@ -1288,7 +1288,7 @@ pub(crate) fn one_recv_from_at_a_time<H: Harness>(h: &mut H) {
             "a datagram that was not coalesced has no segment size"
         );
     }
-    assert_eq!(b.try_send_to(fd, b"back", &peer_addr).unwrap(), 4);
+    assert_eq!(b.try_send_to(fd, b"back", &peer_addr, false).unwrap(), 4);
     let end = Instant::now() + DEADLINE;
     loop {
         if let Some(d) = h.peer_recv_datagram(&mut b, &mut peer) {

@@ -2773,6 +2773,33 @@ fn udp_gro_splits_a_coalesced_datagram() {
     );
 }
 
+/// A connected bind whose peer is the unspecified address greets that
+/// peer: the kernel connects the socket to a local address (127.0.0.1 here)
+/// and macOS refuses `sendto` with an address on a connected socket, so a
+/// send to the configured peer goes out without an address.
+#[test]
+fn udp_connected_bind_to_the_unspecified_address_greets_its_peer() {
+    let _guard = UDP_SLOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    FILTER_RECEIVED.lock().unwrap().clear();
+    let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let configured: SocketAddr = ([0, 0, 0, 0], peer.local_addr().unwrap().port()).into();
+    *FILTER_PEER.lock().unwrap() = Some(configured);
+
+    let (runtime, handles) = RinglineBuilder::new(base_config())
+        .bind_udp_connected("127.0.0.1:0".parse().unwrap(), configured)
+        .launch::<ConnectedRecorder>()
+        .expect("launch");
+    let mut buf = [0u8; 64];
+    let greeting = peer.recv_from(&mut buf);
+    runtime.shutdown();
+    for h in handles {
+        h.join().unwrap().unwrap();
+    }
+    let (n, _) = greeting.expect("no greeting from the worker");
+    assert_eq!(&buf[..n], b"hello");
+}
+
 // ── A connected bind after its peer was unreachable (#549) ─────────────
 
 static UNREACH_PEER: Mutex<Option<SocketAddr>> = Mutex::new(None);

@@ -632,7 +632,13 @@ impl CompletionBackend for TestBackend {
         Ok(())
     }
 
-    fn try_send_to(&mut self, fd: TestFd, data: &[u8], _peer: &SocketAddr) -> io::Result<usize> {
+    fn try_send_to(
+        &mut self,
+        fd: TestFd,
+        data: &[u8],
+        _peer: &SocketAddr,
+        _connected: bool,
+    ) -> io::Result<usize> {
         self.state(fd).sent_datagrams.push(data.to_vec());
         Ok(data.len())
     }

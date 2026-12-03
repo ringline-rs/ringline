@@ -1989,8 +1989,8 @@ fn udp_drain_action(e: &io::Error, errors: u32) -> DrainAction {
     }
 }
 
-/// Receive errors in a row, with no datagram or delayed receive between
-/// them, before the next error delays the receive; see
+/// Receive errors in a row, with no datagram or delay after a `Stop` error
+/// between them, before the next error delays the receive; see
 /// [`udp_drain_action`].
 const MAX_DRAIN_ERRORS: u32 = 16;
 

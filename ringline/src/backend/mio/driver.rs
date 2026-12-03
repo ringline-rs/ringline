@@ -415,6 +415,8 @@ const UDP_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 /// operation is in flight.
 pub(crate) struct UdpSocketState {
     pub(crate) fd: MioFd,
+    /// The address the socket was connected to (`udp_bind_connected`).
+    pub(crate) peer: Option<SocketAddr>,
     buf: Box<[u8]>,
     addr: Box<libc::sockaddr_storage>,
     segment: Box<u16>,
@@ -1054,8 +1056,9 @@ impl Driver {
                 bind_udp_with_reuseport(*addr, config.udp_gro, config.take_udp_reserved(i))
                     .map_err(|e| io::Error::new(e.kind(), format!("UDP bind {addr}: {e}")))?;
             // A connected bind: the kernel then delivers only datagrams from
-            // `peer`, as on io_uring. The backend sends to `peer` with
-            // `send`.
+            // `peer`, as on io_uring. A send to `peer` tells the backend so
+            // (`try_send_to`'s `connected`), and the backend sends without an
+            // address.
             let peer = config.udp_connect_peers.get(i).copied().flatten();
             if let Some(peer) = peer {
                 std_socket.connect(peer).map_err(|e| {
@@ -1067,6 +1070,7 @@ impl Driver {
             let addr: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
             udp_sockets.push(UdpSocketState {
                 fd,
+                peer,
                 buf: vec![0u8; UDP_RECV_LEN].into_boxed_slice(),
                 addr: Box::new(addr),
                 segment: Box::new(0),

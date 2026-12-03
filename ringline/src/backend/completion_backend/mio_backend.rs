@@ -63,11 +63,10 @@
 //!   is false and the operations complete with `-EOPNOTSUPP`.
 //!
 //! [`CompletionBackend::try_send_to`] makes one `sendto`, or a `send` when
-//! the peer is the one the socket was connected to before it was
-//! registered (macOS refuses `sendto` with an address on a connected
-//! socket). A connected socket reports an earlier ICMP port-unreachable
-//! once, on the next send, which then sends nothing; that send is made
-//! again.
+//! the driver says the peer is the one it connected the socket to (macOS
+//! refuses `sendto` with an address on a connected socket). A connected
+//! socket reports an earlier ICMP port-unreachable once, on the next send,
+//! which then sends nothing; that send is made again.
 //!
 //! The backend sets [`F_WAITED`] on every `Send` or `SendV` that found the
 //! socket full, on its progress completions and its final one, and reports
@@ -222,8 +221,7 @@ impl Wake for MioWaker {
 /// held as a `TcpStream` too, which only wraps the descriptor.
 enum Sock {
     Stream(mio::net::TcpStream),
-    /// With the peer the socket was connected to before it was registered.
-    Datagram(mio::net::UdpSocket, Option<SocketAddr>),
+    Datagram(mio::net::UdpSocket),
     /// Never registered with mio. `ring` when `Read` and `Write` go to
     /// Ringkern's completion ring (`file_ops`).
     File {
@@ -236,7 +234,7 @@ impl Sock {
     fn raw(&self) -> RawFd {
         match self {
             Sock::Stream(s) => s.as_raw_fd(),
-            Sock::Datagram(s, _) => s.as_raw_fd(),
+            Sock::Datagram(s) => s.as_raw_fd(),
             Sock::File { fd, .. } => fd.as_raw_fd(),
         }
     }
@@ -660,7 +658,7 @@ impl MioBackend {
                 // `NotFound` after the poll selector dropped it.
                 let _ = match &mut sock {
                     Sock::Stream(st) => self.poll.registry().deregister(st),
-                    Sock::Datagram(u, _) => self.poll.registry().deregister(u),
+                    Sock::Datagram(u) => self.poll.registry().deregister(u),
                     Sock::File { .. } => Ok(()),
                 };
             }
@@ -978,7 +976,7 @@ impl MioBackend {
                 Some(Sock::Stream(st)) => {
                     registry.register(st, token, Interest::READABLE | Interest::WRITABLE)
                 }
-                Some(Sock::Datagram(u, _)) => registry.register(u, token, Interest::READABLE),
+                Some(Sock::Datagram(u)) => registry.register(u, token, Interest::READABLE),
                 _ => return,
             }
         } else {
@@ -1009,7 +1007,7 @@ impl MioBackend {
             };
             match s.sock.as_mut() {
                 Some(Sock::Stream(st)) => go(st),
-                Some(Sock::Datagram(u, _)) => go(u),
+                Some(Sock::Datagram(u)) => go(u),
                 _ => return,
             }
         };
@@ -1242,8 +1240,7 @@ impl CompletionBackend for MioBackend {
             FdKind::Datagram => {
                 let std = std::net::UdpSocket::from(fd);
                 std.set_nonblocking(true)?;
-                let peer = std.peer_addr().ok();
-                Sock::Datagram(mio::net::UdpSocket::from_std(std), peer)
+                Sock::Datagram(mio::net::UdpSocket::from_std(std))
             }
             FdKind::File => {
                 #[cfg(all(target_os = "hermit", feature = "ringkern"))]
@@ -1363,29 +1360,23 @@ impl CompletionBackend for MioBackend {
         Ok(())
     }
 
-    fn try_send_to(&mut self, fd: MioFd, data: &[u8], peer: &SocketAddr) -> io::Result<usize> {
+    fn try_send_to(
+        &mut self,
+        fd: MioFd,
+        data: &[u8],
+        peer: &SocketAddr,
+        to_connected: bool,
+    ) -> io::Result<usize> {
         let slot = self
             .live_slot(fd)
             .ok_or_else(|| io::Error::from_raw_os_error(libc::EBADF))?;
-        let Some(Sock::Datagram(sock, connected)) = &self.slots[slot].sock else {
+        let Some(Sock::Datagram(sock)) = &self.slots[slot].sock else {
             return Err(io::Error::from_raw_os_error(libc::EINVAL));
         };
         let fd = sock.as_raw_fd();
         // SAFETY: plain data, filled below.
         let mut addr: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
         let len = crate::backend::socket_addr_to_sockaddr(*peer, &mut addr);
-        // On macOS a socket connected to the unspecified address reports a
-        // loopback peer and refuses `sendto` the unspecified address, so a
-        // send there of the same family and port goes to the connected peer.
-        // Linux accepts `sendto` on a connected socket and routes it.
-        let to_connected = connected.is_some_and(|c| {
-            c == *peer
-                || (cfg!(target_vendor = "apple")
-                    && peer.ip().is_unspecified()
-                    && c.ip().to_canonical().is_loopback()
-                    && c.is_ipv4() == peer.is_ipv4()
-                    && c.port() == peer.port())
-        });
         // Raw calls: mio's `send_to` re-arms the socket's READABLE interest
         // on `WouldBlock` under the poll selector, and `arm` keeps its own
         // record of armed interests, which a re-arm it did not make would
@@ -2797,98 +2788,10 @@ mod tests {
         let mine = UdpSocket::bind("127.0.0.1:0").unwrap();
         mine.connect(peer).unwrap();
         let fd = b.register(mine.into(), FdKind::Datagram).unwrap();
-        assert_eq!(b.try_send_to(fd, b"one", &peer).unwrap(), 3);
+        assert_eq!(b.try_send_to(fd, b"one", &peer, true).unwrap(), 3);
         // Let the port-unreachable arrive.
         std::thread::sleep(Duration::from_millis(100));
-        assert_eq!(b.try_send_to(fd, b"two", &peer).unwrap(), 3);
-        finish(b, &mut out);
-    }
-
-    /// A socket connected to the unspecified address reports a local peer
-    /// (127.0.0.1); a send to the unspecified address with the connected
-    /// port goes to that peer. Catches a backend that calls `sendto` for it,
-    /// which macOS refuses with `EISCONN`.
-    #[test]
-    fn try_send_to_an_unspecified_connected_peer_sends() {
-        let mut out = Vec::new();
-        let mut h = MioHarness::new();
-        let mut b = h.setup();
-        let receiver = UdpSocket::bind("0.0.0.0:0").unwrap();
-        receiver
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        let port = receiver.local_addr().unwrap().port();
-        let peer: SocketAddr = ([0, 0, 0, 0], port).into();
-        let mine = UdpSocket::bind("127.0.0.1:0").unwrap();
-        mine.connect(peer).unwrap();
-        let fd = b.register(mine.into(), FdKind::Datagram).unwrap();
-        assert_eq!(b.try_send_to(fd, b"one", &peer).unwrap(), 3);
-        let mut buf = [0u8; 8];
-        let n = receiver.recv(&mut buf).unwrap();
-        assert_eq!(&buf[..n], b"one");
-        finish(b, &mut out);
-    }
-
-    /// On macOS an IPv6 socket bound to a v4-mapped address and connected to
-    /// `[::]:p` reports the peer `[::ffff:127.0.0.1]:p`; a send to `[::]:p`
-    /// goes to that peer. Catches a loopback test that misses v4-mapped
-    /// addresses, which leaves the send to `sendto` and `EISCONN`.
-    #[cfg(target_vendor = "apple")]
-    #[test]
-    fn try_send_to_the_unspecified_address_reaches_a_v4_mapped_connected_peer() {
-        let mut out = Vec::new();
-        let mut h = MioHarness::new();
-        let mut b = h.setup();
-        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
-        receiver
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        let port = receiver.local_addr().unwrap().port();
-        let mine = UdpSocket::bind("[::ffff:127.0.0.1]:0").unwrap();
-        let to: SocketAddr = (std::net::Ipv6Addr::UNSPECIFIED, port).into();
-        mine.connect(to).unwrap();
-        let fd = b.register(mine.into(), FdKind::Datagram).unwrap();
-        assert_eq!(b.try_send_to(fd, b"one", &to).unwrap(), 3);
-        let mut buf = [0u8; 8];
-        let n = receiver.recv(&mut buf).unwrap();
-        assert_eq!(&buf[..n], b"one");
-        finish(b, &mut out);
-    }
-
-    /// A send to the unspecified address on a socket connected to a remote
-    /// peer on the same port does not go to that peer: Linux sends it to the
-    /// socket's own source address on that port, and macOS refuses it
-    /// (`EISCONN`). Catches a backend that sends every unspecified
-    /// destination with the connected port to the connected peer.
-    #[test]
-    fn try_send_to_the_unspecified_address_skips_a_remote_connected_peer() {
-        let mut out = Vec::new();
-        let mut h = MioHarness::new();
-        let mut b = h.setup();
-        // On the wildcard, so it receives on the source address Linux
-        // chooses for the route to 192.0.2.1.
-        let receiver = UdpSocket::bind("0.0.0.0:0").unwrap();
-        receiver
-            .set_read_timeout(Some(Duration::from_millis(500)))
-            .unwrap();
-        let port = receiver.local_addr().unwrap().port();
-        let mine = UdpSocket::bind("0.0.0.0:0").unwrap();
-        // 192.0.2.0/24 is reserved for documentation; connecting a UDP
-        // socket sends nothing. A host with no route to it skips the test.
-        if let Err(e) = mine.connect(("192.0.2.1", port)) {
-            eprintln!("skipped: no route to 192.0.2.1: {e}");
-            return;
-        }
-        let fd = b.register(mine.into(), FdKind::Datagram).unwrap();
-        let to: SocketAddr = ([0, 0, 0, 0], port).into();
-        let sent = b.try_send_to(fd, b"x", &to);
-        let mut buf = [0u8; 4];
-        if cfg!(target_os = "linux") {
-            assert_eq!(sent.unwrap(), 1);
-            assert_eq!(receiver.recv(&mut buf).expect("not delivered locally"), 1);
-        } else {
-            assert!(sent.is_err(), "sent to the remote peer: {sent:?}");
-        }
+        assert_eq!(b.try_send_to(fd, b"two", &peer, true).unwrap(), 3);
         finish(b, &mut out);
     }
 
