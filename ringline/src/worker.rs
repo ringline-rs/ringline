@@ -3336,8 +3336,6 @@ pub(crate) fn create_listener(addr: SocketAddr) -> Result<OwnedFd, crate::error:
 /// other type is left in place and `bind` fails with `EADDRINUSE`. A path
 /// that does not fit in `sockaddr_un` fails with `InvalidInput`.
 fn create_unix_listener(path: &Path) -> Result<OwnedFd, crate::error::Error> {
-    use std::os::unix::fs::FileTypeExt;
-
     // Build the address first: an over-long path must fail before anything
     // is unlinked.
     let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
@@ -3345,10 +3343,16 @@ fn create_unix_listener(path: &Path) -> Result<OwnedFd, crate::error::Error> {
         .map_err(crate::error::Error::Io)?;
 
     // Remove a stale socket file; leave anything else for bind to refuse.
-    if let Ok(meta) = std::fs::symlink_metadata(path)
-        && meta.file_type().is_socket()
+    // Hermit has no `FileTypeExt`, and its `socket(2)` below refuses
+    // `AF_UNIX` (`sys::AF_UNIX`), so nothing is removed there.
+    #[cfg(unix)]
     {
-        let _ = std::fs::remove_file(path);
+        use std::os::unix::fs::FileTypeExt;
+        if let Ok(meta) = std::fs::symlink_metadata(path)
+            && meta.file_type().is_socket()
+        {
+            let _ = std::fs::remove_file(path);
+        }
     }
 
     let fd = stream_socket(crate::sys::AF_UNIX).map_err(crate::error::Error::Io)?;
