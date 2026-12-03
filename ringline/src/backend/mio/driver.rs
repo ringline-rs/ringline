@@ -1379,6 +1379,25 @@ impl Driver {
         self.pending_closes.push(conn_index);
     }
 
+    /// The earliest connect deadline (`arm_connect_timeout`), if a connect
+    /// has one. A scan of the connections, made only while one does.
+    pub(crate) fn next_connect_deadline(&self) -> Option<std::time::Instant> {
+        if self.connect_pending == 0 {
+            return None;
+        }
+        self.connect_deadlines.iter().flatten().min().copied()
+    }
+
+    /// The earliest close deadline (`close_notify_deadline`) among the
+    /// connections whose close waits for its sends (`pending_closes`):
+    /// `drain_pending_closes` stops waiting once it passes.
+    pub(crate) fn next_close_deadline(&self) -> Option<std::time::Instant> {
+        self.pending_closes
+            .iter()
+            .filter_map(|&i| self.send_queues[i as usize].close_notify_deadline)
+            .min()
+    }
+
     /// `abort`: fail the connection's queued and in-flight sends with
     /// `ConnectionAborted`, returning their copy-pool permits, and request
     /// its close. `submit_sends` submits nothing more for it, and

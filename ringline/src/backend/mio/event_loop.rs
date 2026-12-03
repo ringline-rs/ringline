@@ -37,6 +37,9 @@ pub(crate) struct AsyncEventLoop<A: AsyncEventHandler> {
     event_list: Vec<(mio::Token, Readiness)>,
     /// The iteration's completions, kept for the same reason.
     completions: Vec<Completion>,
+    /// The longest a wait lasts (`ConfigBuilder::tick_timeout_us`), so that
+    /// `on_tick` runs at least that often; `None` for no tick.
+    tick: Option<Duration>,
 }
 
 impl<A: AsyncEventHandler> AsyncEventLoop<A> {
@@ -219,6 +222,8 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             executor,
             event_list: Vec::with_capacity(1024),
             completions: Vec::with_capacity(1024),
+            tick: (config.tick_timeout_us > 0)
+                .then(|| Duration::from_micros(config.tick_timeout_us)),
         })
     }
 
@@ -305,7 +310,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             let timeout = if self.executor.ready_queue.is_empty() {
                 self.compute_poll_timeout()
             } else {
-                Duration::ZERO
+                Some(Duration::ZERO)
             };
 
             // 3. and 4. Submit queued sends, wait for completions and for
@@ -430,7 +435,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             if self.driver.sends_dirty.is_empty() {
                 break;
             }
-            if self.wait_for_io(Duration::ZERO).is_err() {
+            if self.wait_for_io(Some(Duration::ZERO)).is_err() {
                 break;
             }
         }
@@ -442,13 +447,13 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// `Recv` on since, wait up to `timeout` for completions and for the
     /// events of the driver's own sources, then handle the events and the
     /// completions, and mark the sends that waited for room.
-    fn wait_for_io(&mut self, timeout: Duration) -> Result<(), crate::error::Error> {
+    fn wait_for_io(&mut self, timeout: Option<Duration>) -> Result<(), crate::error::Error> {
         self.driver.submit_dirty_sends();
         self.driver.arm_hangups();
         let mut submitted = std::mem::take(&mut self.driver.sends_submitted);
         let mut completions = std::mem::take(&mut self.completions);
         completions.clear();
-        if let Err(e) = self.driver.backend.wait(&mut completions, Some(timeout)) {
+        if let Err(e) = self.driver.backend.wait(&mut completions, timeout) {
             self.completions = completions;
             self.driver.sends_submitted = submitted;
             return Err(crate::error::Error::Io(e));
@@ -1782,21 +1787,26 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         }
     }
 
-    /// Compute the poll timeout from the nearest timer deadline (heap
-    /// peek — no pool scan).
-    fn compute_poll_timeout(&mut self) -> Duration {
-        let default = Duration::from_millis(10); // default tick interval
-        let deadline = match (
+    /// The bound on the backend's wait: the earliest of the next tick
+    /// (`ConfigBuilder::tick_timeout_us`), the earliest timer (a heap peek),
+    /// TLS handshake deadline, connect deadline and close deadline. `None`,
+    /// a wait with no bound, when there is no tick and no deadline. The
+    /// io_uring driver bounds its wait the same way (`wait_bound`).
+    fn compute_poll_timeout(&mut self) -> Option<Duration> {
+        let deadline = [
             self.executor.timer_pool.next_deadline(),
             self.driver.handshake_deadlines.next_deadline(),
-        ) {
-            (Some(a), Some(b)) => a.min(b),
-            (Some(d), None) | (None, Some(d)) => d,
-            (None, None) => return default,
-        };
-        deadline
-            .saturating_duration_since(Instant::now())
-            .min(default)
+            self.driver.next_connect_deadline(),
+            self.driver.next_close_deadline(),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
+        let until = deadline.map(|d| d.saturating_duration_since(Instant::now()));
+        match (until, self.tick) {
+            (Some(until), Some(tick)) => Some(until.min(tick)),
+            (until, tick) => until.or(tick),
+        }
     }
 
     /// Close every TLS connection whose handshake has not completed by its
@@ -3155,7 +3165,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         while !done(el) {
             assert!(Instant::now() < deadline, "the loop never got there");
-            el.wait_for_io(Duration::from_millis(10))
+            el.wait_for_io(Some(Duration::from_millis(10)))
                 .expect("wait_for_io");
         }
     }
@@ -3582,7 +3592,7 @@ mod tests {
             "the send is still queued when the connection task returns"
         );
         for _ in 0..5 {
-            el.wait_for_io(Duration::from_millis(10))
+            el.wait_for_io(Some(Duration::from_millis(10)))
                 .expect("wait_for_io");
             el.drain_send_completions();
             el.drain_pending_closes();
@@ -3727,7 +3737,7 @@ mod tests {
         client.write_all(b"hello").expect("client write");
         pump_until(&mut el, |el| el.driver.backend_conns[idx].data_waiting);
         for _ in 0..3 {
-            el.wait_for_io(Duration::from_millis(5))
+            el.wait_for_io(Some(Duration::from_millis(5)))
                 .expect("wait_for_io");
         }
         assert_eq!(el.driver.backend_conns[idx].arm, RecvArm::Idle);
@@ -3866,7 +3876,7 @@ mod tests {
             idx,
             crate::backend::mio::driver::PendingSend::plain(vec![7u8; len]),
         );
-        el.wait_for_io(Duration::from_millis(10))
+        el.wait_for_io(Some(Duration::from_millis(10)))
             .expect("wait_for_io");
         assert!(
             matches!(el.driver.backend_conns[idx].send, SendSide::Send { .. }),
@@ -3906,7 +3916,7 @@ mod tests {
             idx,
             crate::backend::mio::driver::PendingSend::plain(vec![7u8; 16 << 20]),
         );
-        el.wait_for_io(Duration::from_millis(10))
+        el.wait_for_io(Some(Duration::from_millis(10)))
             .expect("wait_for_io");
         assert!(
             matches!(el.driver.backend_conns[idx].send, SendSide::Send { .. }),
@@ -4545,7 +4555,7 @@ mod tests {
         });
         assert!(el.driver.backend_conns[idx].shutdown_due);
         for _ in 0..50 {
-            el.wait_for_io(Duration::from_millis(10))
+            el.wait_for_io(Some(Duration::from_millis(10)))
                 .expect("wait_for_io");
             el.finalize_closes();
             if !el.driver.pending_closes.contains(&conn_index) {
@@ -4557,7 +4567,7 @@ mod tests {
             "the close waited for the shutdown behind the Writable"
         );
         // The backend runs the `Close` in its next wait.
-        el.wait_for_io(Duration::ZERO).expect("wait_for_io");
+        el.wait_for_io(Some(Duration::ZERO)).expect("wait_for_io");
         // Graceful: the peer reads its bytes and then a FIN, not a reset.
         client
             .set_read_timeout(Some(Duration::from_secs(5)))
@@ -4586,7 +4596,7 @@ mod tests {
         let (seen, _) = gate_task(&mut el, ctx);
         assert_eq!(seen.get(), None, "the gate waits for its Writable");
         for _ in 0..50 {
-            el.wait_for_io(Duration::from_millis(10))
+            el.wait_for_io(Some(Duration::from_millis(10)))
                 .expect("wait_for_io");
             if el.driver.backend_conns[idx].writable_event.is_some() {
                 break;
@@ -4604,7 +4614,7 @@ mod tests {
             "the event from before the send is dropped"
         );
         for _ in 0..50 {
-            el.wait_for_io(Duration::from_millis(10))
+            el.wait_for_io(Some(Duration::from_millis(10)))
                 .expect("wait_for_io");
             el.poll_ready_tasks();
             if seen.get().is_some() {

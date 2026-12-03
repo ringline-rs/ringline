@@ -1534,8 +1534,8 @@ impl ConfigBuilder {
     /// I/O before calling [`on_tick`](crate::AsyncEventHandler::on_tick)
     /// again (default 10,000, 10 ms). 0 = no tick: the wait ends only at a
     /// completion or the worker's earliest timer, TLS handshake or close
-    /// deadline. Timers fire at their own deadlines whatever this is. On mio
-    /// this setting has no effect: the wait is at most 10 ms.
+    /// deadline, or a connect's timeout. Timers fire at their own deadlines
+    /// whatever this is. Both backends honour it.
     ///
     /// On io_uring the tick also sets how often a worker publishes its
     /// connection count to the other workers, which merged accept mode reads
