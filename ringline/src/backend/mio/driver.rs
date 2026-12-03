@@ -3778,6 +3778,9 @@ pub(crate) mod tests {
     fn a_send_that_meets_a_full_socket_is_marked_when_later_progress_settles_it() {
         let config = test_config();
         let (mut driver, _wake) = test_driver(&config);
+        // Only progress completions may mark the sends: with the inference
+        // on, a byte-0 stop that posted nothing would still be marked.
+        driver.infer_send_waits = false;
         let (conn_index, client) = attach_conn(&mut driver);
         let idx = conn_index as usize;
         let conn = token(&driver, conn_index);
@@ -3837,8 +3840,6 @@ pub(crate) mod tests {
         let idx = conn_index as usize;
         let conn = token(&driver, conn_index);
         let ids = bounded_ids(2);
-        // nextest runs each test in its own process, so no other test adds
-        // to the global counter.
         let sent_before = crate::metrics::BYTES
             .value(crate::metrics::bytes::SENT)
             .unwrap_or(0);
@@ -3877,11 +3878,14 @@ pub(crate) mod tests {
             *completions[0].1.as_ref().expect("written"),
             ROOM_FILL as u32
         );
-        let sent = crate::metrics::BYTES
-            .value(crate::metrics::bytes::SENT)
-            .unwrap_or(0)
-            - sent_before;
-        assert_eq!(sent, (4 + ROOM_FILL) as u64, "each byte counted once");
+        // Under `cargo test` other tests in this process add to the counter.
+        if std::env::var_os("NEXTEST").is_some() {
+            let sent = crate::metrics::BYTES
+                .value(crate::metrics::bytes::SENT)
+                .unwrap_or(0)
+                - sent_before;
+            assert_eq!(sent, (4 + ROOM_FILL) as u64, "each byte counted once");
+        }
     }
 
     /// A progress completion that reports exactly the bytes of the first

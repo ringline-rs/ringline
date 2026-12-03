@@ -37,16 +37,16 @@
 //!    socket has at most one [`Op::RecvFrom`] in flight; its sends go
 //!    through [`CompletionBackend::try_send_to`].
 //! 4. `Send` and `SendV` are never short. A send waits for room inside the
-//!    backend; the driver never resubmits a remainder. At every stop for
-//!    room a backend first posts a progress completion: [`F_PROGRESS`] and
+//!    backend; the driver never resubmits a remainder. At every stop for room a
+//!    backend first posts a progress completion: [`F_PROGRESS`] and
 //!    [`F_WAITED`], with the bytes written so far, counted from the start of
-//!    the operation, as the result. This includes a stop before the first
-//!    byte (result 0) and a stop at a count an earlier progress completion
-//!    already reported, except as the bound below allows. A stop is the operation starting to wait for room, before its
-//!    first write or after one. A write attempt that takes no byte continues
-//!    the current stop, and an operation that stays waiting across several
-//!    `wait`s has stopped once. A backend may post progress at other times
-//!    too, without `F_WAITED`.
+//!    the operation, as the result. This includes a stop before the first byte
+//!    (result 0) and a stop at a count an earlier progress completion already
+//!    reported, except as the bound below allows. A stop is the operation
+//!    starting to wait for room, before its first write or after one. A write
+//!    attempt that takes no byte continues the current stop, and an operation
+//!    that stays waiting across several `wait`s has stopped once. A backend may
+//!    post progress at other times too, without `F_WAITED`.
 //!
 //!    A progress completion does not end the operation: its buffers stay
 //!    the backend's, it still counts against [`Limits::max_in_flight`], and
@@ -59,24 +59,28 @@
 //!    completion it has posted.
 //!
 //!    A backend that must bound the progress completions it holds (a kernel
-//!    ring with a fixed completion queue) may hold an operation's next
-//!    progress completion back until `wait` or `poll` has returned the
-//!    previous one. It then posts the held-back one no later than the
-//!    driver's next `wait` or `poll`, whether or not the operation is
-//!    waiting. A held-back completion reports the first stop for room since
-//!    the previous one, with `F_WAITED`. If there was no stop, the backend
-//!    may drop it, or post a count less than the length without `F_WAITED`.
-//!    Once the held-back completion is returned, the backend posts the next
-//!    one under the same rule, no later than the driver's next `wait` or
-//!    `poll`, if the operation has stopped at a count above the one
-//!    reported. So an operation waiting for room has the count it waits at
-//!    reported within two `wait`s or `poll`s of the stop. Such a backend has at most one progress completion and the final
-//!    completion of each operation posted and not returned, so a completion
-//!    queue of twice [`Limits::max_in_flight`] holds them. A later stop the
-//!    held-back completion does not report leaves no send unmarked: each
-//!    send of the operation unsettled at the later stop was unsettled at the
-//!    reported one, and each send queued before the later stop is still
-//!    queued when the driver handles the reported completion.
+//!    ring with a fixed completion queue) may hold an operation's next progress
+//!    completion back until `wait` or `poll` has returned the previous one. It
+//!    then posts the held-back one no later than the driver's next `wait` or
+//!    `poll`, whether or not the operation is waiting. A held-back completion
+//!    reports the first stop for room since the previous one, with `F_WAITED`.
+//!    If there was no stop, the backend may drop it, or post a count less than
+//!    the length without `F_WAITED`. Once a held-back completion that carries
+//!    `F_WAITED` is returned, if the operation has stopped at a count above the
+//!    one it reported, the backend posts, no later than the driver's next
+//!    `wait` or `poll`, a progress completion with `F_WAITED` and the count of
+//!    the operation's latest stop. So the count an operation waits at is
+//!    reported within three `wait`s or `poll`s of the stop. If the operation
+//!    finishes while a progress completion is held back, the backend drops the
+//!    held-back one and posts the final completion; a send queued behind the
+//!    operation during the dropped stop is then not marked as waited. Such a
+//!    backend has at most one progress completion and the final completion of
+//!    each operation posted and not returned, so a completion queue of twice
+//!    [`Limits::max_in_flight`] holds them. A stop that no progress completion
+//!    reports leaves no send of the operation unmarked: each send of the
+//!    operation unsettled at that stop was unsettled at the stop reported
+//!    before it, and each send queued before it is still queued when the driver
+//!    handles the next reported completion, if one follows.
 //! 5. Completions of different operations arrive in any order. Completions
 //!    of one operation arrive in order: its progress completions, then its
 //!    final one.
