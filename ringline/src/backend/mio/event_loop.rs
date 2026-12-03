@@ -536,8 +536,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         // The backend makes the stream nonblocking and, on Apple targets,
         // sets `SO_NOSIGPIPE` when it registers it.
         let std_stream = unsafe { std::net::TcpStream::from_raw_fd(raw_fd) };
-        // `TCP_NODELAY` applies to TCP only, as in the acceptor's
-        // `apply_accepted_sockopts`.
+        // The acceptor thread (`run_acceptor`) has already set
+        // `TCP_NODELAY` on a TCP socket, and a Unix socket takes no TCP
+        // option.
         if self.driver.tcp_nodelay && is_tcp {
             std_stream.set_nodelay(true).ok();
         }

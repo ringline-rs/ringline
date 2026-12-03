@@ -110,7 +110,8 @@ pub(crate) fn unix_path_to_sockaddr(
 /// Convert raw path bytes from a `sockaddr_un::sun_path` to a `PathBuf`.
 ///
 /// On Unix the bytes are kept as they are, through `OsStr`. Hermit has no
-/// `std::os::unix`; there a path that is not UTF-8 becomes empty.
+/// Unix-domain sockets (`sys::AF_UNIX`), so the Hermit version is never
+/// called and only has to compile.
 #[cfg(unix)]
 fn unix_path_from_bytes(bytes: &[u8]) -> std::path::PathBuf {
     use std::os::unix::ffi::OsStrExt;
