@@ -1570,7 +1570,10 @@ impl<'a> DriverCtx<'a> {
             // Stale fixed file entry is overwritten when the slot is reused.
             let _ = self.ring.register_files_update(conn_index, &[-1]);
             self.connections.release(conn_index);
-            return Err(crate::error::Error::Io(e));
+            // A refused push is the ring's backpressure, not an OS verdict
+            // on the connect: keep it kind `Other` so a caller does not
+            // read it as a full Unix backlog (`WouldBlock`).
+            return Err(crate::error::Error::Io(io::Error::other(e)));
         }
 
         Ok(ConnId::new(conn_index, generation))
@@ -1636,7 +1639,10 @@ impl<'a> DriverCtx<'a> {
             // Stale fixed file entry is overwritten when the slot is reused.
             let _ = self.ring.register_files_update(conn_index, &[-1]);
             self.connections.release(conn_index);
-            return Err(crate::error::Error::Io(e));
+            // A refused push is the ring's backpressure, not an OS verdict
+            // on the connect: keep it kind `Other` so a caller does not
+            // read it as a full Unix backlog (`WouldBlock`).
+            return Err(crate::error::Error::Io(io::Error::other(e)));
         }
 
         Ok(ConnId::new(conn_index, generation))
@@ -1751,7 +1757,10 @@ impl<'a> DriverCtx<'a> {
             // Stale fixed file entry is overwritten when the slot is reused.
             let _ = self.ring.register_files_update(conn_index, &[-1]);
             self.connections.release(conn_index);
-            return Err(crate::error::Error::Io(e));
+            // A refused push is the ring's backpressure, not an OS verdict
+            // on the connect: keep it kind `Other` so a caller does not
+            // read it as a full Unix backlog (`WouldBlock`).
+            return Err(crate::error::Error::Io(io::Error::other(e)));
         }
 
         Ok(ConnId::new(conn_index, generation))
@@ -2801,9 +2810,15 @@ pub(crate) struct DriverCtx<'a> {
     /// send. Set by the entry points of the non-waiting sends; false
     /// elsewhere.
     pub(crate) ticket_waiting: bool,
-    /// See `Driver::kernel_ring`.
-    #[cfg(all(target_os = "hermit", feature = "ringkern"))]
-    pub(crate) kernel_ring: &'a mut Option<crate::backend::mio::kernel_ring::KernelRing>,
+    /// See `Driver::disk_slots`.
+    pub(crate) disk_slots: &'a mut Vec<Option<crate::runtime::DiskIoKey>>,
+    pub(crate) disk_slots_free: &'a mut Vec<u32>,
+    /// See `Driver::fs_backend_fds`.
+    pub(crate) fs_backend_fds:
+        &'a mut Vec<Option<crate::backend::completion_backend::mio_backend::MioFd>>,
+    /// See `Driver::direct_io_backend_fds`.
+    pub(crate) direct_io_backend_fds:
+        &'a mut Vec<Option<crate::backend::completion_backend::mio_backend::MioFd>>,
 }
 
 #[cfg(not(has_io_uring))]
@@ -3204,11 +3219,8 @@ impl<'a> DriverCtx<'a> {
             .ok_or_else(|| crate::error::Error::Io(io::Error::other("connection table full")))?;
 
         let registered = crate::backend::mio::driver::connect_socket(&addr, self.tcp_nodelay)
-            .and_then(|fd| {
-                let raw = std::os::fd::AsRawFd::as_raw_fd(&fd);
-                Ok((self.backend.register(fd, FdKind::Stream)?, raw))
-            });
-        let (fd, raw) = match registered {
+            .and_then(|fd| self.backend.register(fd, FdKind::Stream));
+        let fd = match registered {
             Ok(r) => r,
             Err(e) => {
                 self.connections.release(conn_index);
@@ -3261,7 +3273,7 @@ impl<'a> DriverCtx<'a> {
 
         let idx = conn_index as usize;
         self.backend_conns[idx] = BackendConn {
-            fd: Some((fd, raw)),
+            fd: Some(fd),
             send: SendSide::Connect { slot },
             ..BackendConn::default()
         };
@@ -3515,33 +3527,36 @@ impl<'a> DriverCtx<'a> {
         Ok(())
     }
 
-    /// Submit a read or write of `len` bytes at `offset` through `addr` on
-    /// Ringkern's completion ring as the operation `key`, if the file is a
-    /// block device; `None` if the ring does not take it, for the caller to
-    /// send it to the pool. Counted, bounded and ordered as a pool request
-    /// is, and completed in `drain_channels`.
+    /// Submit `op`, a `Read` or `Write` on the file `(kind, index)`, to the
+    /// backend as the operation `key`, if the backend runs the file's
+    /// operations (`Driver::fs_backend_fds`) and `len` is at most
+    /// `FILE_OP_MAX_LEN`; `None` otherwise, for the caller to send it to the
+    /// pool. Counted, bounded and ordered as a pool request is; the
+    /// completion is `UD_DISK`.
     ///
-    /// The ring finds the file by `fd` at submission and does not use the fd
-    /// afterwards, so a close while the operation runs does not affect it.
-    #[cfg(all(target_os = "hermit", feature = "ringkern"))]
-    #[allow(clippy::too_many_arguments)]
-    fn submit_ring(
+    /// # Safety
+    ///
+    /// The buffer `op` names stays valid until the completion: the caller's
+    /// promise for `file_read`'s and `file_write`'s buffer.
+    unsafe fn submit_backend_file(
         &mut self,
         kind: FileKind,
         index: u16,
-        generation: u32,
-        fd: std::os::fd::RawFd,
-        opcode: u8,
-        offset: u64,
-        addr: usize,
+        op: impl FnOnce(
+            crate::backend::completion_backend::mio_backend::MioFd,
+        ) -> crate::backend::completion_backend::Op<
+            crate::backend::completion_backend::mio_backend::MioFd,
+        >,
         len: u32,
         order: Option<DiskOrder>,
         key: crate::runtime::DiskIoKey,
     ) -> Option<io::Result<()>> {
-        let ring = self.kernel_ring.as_mut()?;
-        if len > crate::backend::mio::kernel_ring::MAX_LEN
-            || !ring.takes(kind, index, generation, fd)
-        {
+        let fds = match kind {
+            FileKind::Fs => &*self.fs_backend_fds,
+            FileKind::DirectIo => &*self.direct_io_backend_fds,
+        };
+        let fd = (*fds.get(index as usize)?)?;
+        if len > crate::backend::completion_backend::FILE_OP_MAX_LEN {
             return None;
         }
         let subsystem = kind.pool_subsystem();
@@ -3551,20 +3566,24 @@ impl<'a> DriverCtx<'a> {
         if self.disk_io_counts[subsystem as usize] >= limit {
             return Some(Err(subsystem.exhausted()));
         }
-        let sqe = crate::sys::RingSqe {
-            opcode,
-            fd,
-            offset,
-            addr: addr as u64,
-            len: u64::from(len),
-            user_data: key,
-            ..Default::default()
-        };
-        if let Err(e) = ring.submit(sqe) {
-            // A full ring: the subsystems' bounds sum above its 4096 entries.
-            if e.raw_os_error() == Some(libc::EBUSY) {
-                return Some(Err(subsystem.exhausted()));
+        let slot = match self.disk_slots_free.pop() {
+            Some(slot) => slot,
+            None => {
+                self.disk_slots.push(None);
+                (self.disk_slots.len() - 1) as u32
             }
+        };
+        self.disk_slots[slot as usize] = Some(key);
+        let user_data = crate::backend::mio::driver::encode_user_data(
+            crate::backend::mio::driver::UD_DISK,
+            0,
+            slot,
+        );
+        use crate::backend::completion_backend::CompletionBackend as _;
+        // SAFETY: the caller's promise for the buffer.
+        if let Err(e) = unsafe { self.backend.submit(op(fd), user_data) } {
+            self.disk_slots[slot as usize] = None;
+            self.disk_slots_free.push(slot);
             return Some(Err(e));
         }
         self.disk_io_in_flight.insert(key, subsystem);
@@ -3692,24 +3711,22 @@ impl<'a> DriverCtx<'a> {
         offset: u64,
         buf: *mut u8,
         len: u32,
-        _region: crate::buffer::fixed::RegionId,
+        region: crate::buffer::fixed::RegionId,
         key: crate::runtime::DiskIoKey,
     ) -> io::Result<u64> {
         let fd = self.validate_file(kind, index, generation)?;
         let buf_addr = buf as usize;
-        #[cfg(all(target_os = "hermit", feature = "ringkern"))]
-        if let Some(submitted) = self.submit_ring(
-            kind,
-            index,
-            generation,
-            std::os::fd::AsRawFd::as_raw_fd(&*fd),
-            crate::sys::RING_OP_READ,
+        let read = |fd| crate::backend::completion_backend::Op::Read {
+            fd,
             offset,
-            buf_addr,
+            buf,
             len,
-            None,
-            key,
-        ) {
+            region,
+        };
+        // SAFETY: the caller keeps `buf` valid until the completion.
+        if let Some(submitted) =
+            unsafe { self.submit_backend_file(kind, index, read, len, None, key) }
+        {
             return submitted.map(|()| 0);
         }
         let work = Box::new(move || {
@@ -3743,28 +3760,27 @@ impl<'a> DriverCtx<'a> {
         offset: u64,
         buf: *const u8,
         len: u32,
-        _region: crate::buffer::fixed::RegionId,
+        region: crate::buffer::fixed::RegionId,
         key: crate::runtime::DiskIoKey,
     ) -> io::Result<u64> {
         let fd = self.validate_file(kind, index, generation)?;
         let buf_addr = buf as usize;
-        #[cfg(all(target_os = "hermit", feature = "ringkern"))]
-        if let Some(submitted) = self.submit_ring(
+        let write = |fd| crate::backend::completion_backend::Op::Write {
+            fd,
+            offset,
+            buf,
+            len,
+            region,
+        };
+        let order = Some(DiskOrder::Write(crate::disk_order::OrderKey {
             kind,
             index,
             generation,
-            std::os::fd::AsRawFd::as_raw_fd(&*fd),
-            crate::sys::RING_OP_WRITE,
-            offset,
-            buf_addr,
-            len,
-            Some(DiskOrder::Write(crate::disk_order::OrderKey {
-                kind,
-                index,
-                generation,
-            })),
-            key,
-        ) {
+        }));
+        // SAFETY: the caller keeps `buf` valid until the completion.
+        if let Some(submitted) =
+            unsafe { self.submit_backend_file(kind, index, write, len, order, key) }
+        {
             return submitted.map(|()| 0);
         }
         let work = Box::new(move || {
@@ -3832,9 +3848,26 @@ impl<'a> DriverCtx<'a> {
         generation: u32,
     ) -> io::Result<()> {
         self.validate_file(kind, index, generation)?;
-        #[cfg(all(target_os = "hermit", feature = "ringkern"))]
-        if let Some(ring) = self.kernel_ring.as_mut() {
-            ring.forget(kind, index);
+        // The backend's duplicate closes once the reads and writes it runs
+        // on it have completed (contract 2).
+        let backend_fds = match kind {
+            FileKind::Fs => &mut *self.fs_backend_fds,
+            FileKind::DirectIo => &mut *self.direct_io_backend_fds,
+        };
+        if let Some(fd) = backend_fds.get_mut(index as usize).and_then(Option::take) {
+            let user_data = crate::backend::mio::driver::encode_user_data(
+                crate::backend::mio::driver::UD_FILE_CLOSE,
+                0,
+                0,
+            );
+            use crate::backend::completion_backend::CompletionBackend as _;
+            // SAFETY: the operation names no memory.
+            let _ = unsafe {
+                self.backend.submit(
+                    crate::backend::completion_backend::Op::Close { fd, reset: false },
+                    user_data,
+                )
+            };
         }
         self.file_fds_mut(kind)[index as usize] = None;
         if let Some(files) = self.file_table_mut(kind) {

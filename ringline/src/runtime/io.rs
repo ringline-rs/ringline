@@ -773,8 +773,7 @@ pub fn connect(addr: SocketAddr) -> TcpConnect {
 /// The mio backend does not implement Unix-domain connects: awaiting the
 /// builder resolves to an error there, on every platform that uses mio
 /// (macOS, `force-mio`). On io_uring, a path longer than `sun_path` allows
-/// (107 bytes) resolves to an error of kind `Other` whose inner error
-/// (`get_ref`) is a `ringline::Error::Io` of kind `InvalidInput`.
+/// (107 bytes) resolves to an error of kind `InvalidInput`.
 ///
 /// A listener whose backlog is full refuses the connect with `EAGAIN`, and on
 /// io_uring nothing reports when a backlog slot frees. With a
@@ -3736,8 +3735,9 @@ impl SendHalf {
     /// On io_uring the socket is a fixed file, so this installs a real
     /// descriptor for it with `IORING_OP_FIXED_FD_INSTALL`, reads the option
     /// and closes the descriptor, one round trip through the ring; a full
-    /// submission queue delays the install and does not fail it. On mio it
-    /// reads the option at once.
+    /// submission queue delays the install and does not fail it. On mio the
+    /// worker's backend reads the option when the future is first polled,
+    /// and the future resolves in the worker's next pass.
     ///
     /// # Errors
     ///
@@ -4588,8 +4588,8 @@ struct SendBufferSize {
     /// See `WithDataFuture` for the role of `generation`.
     generation: u32,
     /// io_uring: the install is in flight, and the task is registered as the
-    /// connection's `send_buf_task`.
-    #[cfg_attr(not(has_io_uring), allow(dead_code))]
+    /// connection's `send_buf_task`. mio: the connection's `SockOpt` is in
+    /// flight, and the task is registered in its `send_buf_reads` entry.
     submitted: bool,
     _not_send: PhantomData<*const ()>,
 }
@@ -4632,14 +4632,56 @@ impl Future for SendBufferSize {
             }
             #[cfg(not(has_io_uring))]
             {
-                let _ = cx;
-                let Some(fd) = driver.stream_fd(this.conn_index as usize) else {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::Unsupported,
-                        "no TCP socket on this connection",
-                    )));
+                use crate::backend::completion_backend::CompletionBackend as _;
+                let task = CURRENT_TASK_ID.with(|c| c.get());
+                let idx = this.conn_index as usize;
+                if this.submitted {
+                    let read = &mut driver.send_buf_reads[idx];
+                    if let Some(result) = read.result.take() {
+                        this.submitted = false;
+                        read.task = None;
+                        return Poll::Ready(if result < 0 {
+                            Err(io::Error::from_raw_os_error(-result))
+                        } else {
+                            Ok(result as usize)
+                        });
+                    }
+                    read.task = Some(task);
+                    return pending(cx);
+                }
+                let read = driver.send_buf_reads[idx];
+                // A `SockOpt` a dropped future left in flight answers this
+                // one: a connection has at most one in flight.
+                if !(read.in_flight && read.generation == this.generation) {
+                    let Some(fd) = driver.backend_conns[idx].fd else {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::Unsupported,
+                            "no TCP socket on this connection",
+                        )));
+                    };
+                    let op = crate::backend::completion_backend::Op::SockOpt {
+                        fd,
+                        level: libc::SOL_SOCKET,
+                        name: libc::SO_SNDBUF,
+                    };
+                    let user_data = crate::backend::mio::driver::encode_user_data(
+                        crate::backend::mio::driver::UD_SOCKOPT,
+                        this.conn_index,
+                        this.generation,
+                    );
+                    // SAFETY: the operation names no memory.
+                    if let Err(e) = unsafe { driver.backend.submit(op, user_data) } {
+                        return Poll::Ready(Err(e));
+                    }
+                }
+                driver.send_buf_reads[idx] = crate::backend::mio::driver::SendBufRead {
+                    generation: this.generation,
+                    in_flight: true,
+                    task: Some(task),
+                    result: None,
                 };
-                Poll::Ready(socket_send_buffer(fd))
+                this.submitted = true;
+                pending(cx)
             }
         })
     }
@@ -4647,6 +4689,19 @@ impl Future for SendBufferSize {
 
 impl Drop for SendBufferSize {
     fn drop(&mut self) {
+        // The `SockOpt` may still be in flight: its completion finds no task
+        // and is dropped, or answers the connection's next future.
+        #[cfg(not(has_io_uring))]
+        if self.submitted {
+            let (conn_index, generation) = (self.conn_index, self.generation);
+            let _ = try_with_state(|driver, _| {
+                let read = &mut driver.send_buf_reads[conn_index as usize];
+                if read.generation == generation {
+                    read.task = None;
+                    read.result = None;
+                }
+            });
+        }
         #[cfg(has_io_uring)]
         if self.submitted {
             let (conn_index, generation) = (self.conn_index, self.generation);
@@ -4663,29 +4718,6 @@ impl Drop for SendBufferSize {
                 }
             });
         }
-    }
-}
-
-/// `SO_SNDBUF` of the socket `fd`.
-#[cfg(not(has_io_uring))]
-fn socket_send_buffer(fd: std::os::fd::RawFd) -> io::Result<usize> {
-    let mut value: libc::c_int = 0;
-    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
-    // SAFETY: `value` and `len` outlive the call, and `len` is the size of
-    // `value`.
-    let rc = unsafe {
-        libc::getsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_SNDBUF,
-            (&raw mut value).cast(),
-            &mut len,
-        )
-    };
-    if rc == 0 {
-        Ok(value.max(0) as usize)
-    } else {
-        Err(io::Error::last_os_error())
     }
 }
 
@@ -5969,6 +6001,15 @@ enum ConnectState {
     Done,
 }
 
+/// The error a connect's setup failure resolves to: an `Io` error keeps
+/// its own kind, and every other variant is wrapped in `io::Error::other`.
+fn connect_setup_error(e: crate::error::Error) -> io::Error {
+    match e {
+        crate::error::Error::Io(e) => e,
+        e => io::Error::other(e),
+    }
+}
+
 impl ConnectFuture {
     /// Submit the connect described by `target` and arm a timeout if one was
     /// set.
@@ -5997,7 +6038,7 @@ impl ConnectFuture {
             } => ctx.start_connect(*addr),
             ConnectTarget::Unix { path } => ctx.start_connect_unix(path.as_path()),
         }
-        .map_err(io::Error::other::<crate::error::Error>)?;
+        .map_err(connect_setup_error)?;
         if let Some(timeout) = timeout {
             let ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
             ctx.arm_connect_timeout(token.index, ms);
@@ -6204,6 +6245,28 @@ impl Future for YieldNow {
         self.yielded = true;
         cx.waker().wake_by_ref();
         Poll::Pending
+    }
+}
+
+#[cfg(test)]
+mod connect_setup_error_tests {
+    use super::*;
+
+    /// An `Io` error from connect setup keeps its own error, kind and all.
+    #[test]
+    fn io_error_keeps_its_kind() {
+        let original = io::Error::new(io::ErrorKind::InvalidInput, "path too long");
+        let err = connect_setup_error(crate::error::Error::Io(original));
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(err.to_string(), "path too long");
+    }
+
+    /// Every other variant is wrapped, so the kind is `Other`.
+    #[test]
+    fn other_variants_are_wrapped_as_other() {
+        let err = connect_setup_error(crate::error::Error::ConnectionLimitReached);
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+        assert!(err.to_string().contains("connection limit reached"));
     }
 }
 
@@ -7266,22 +7329,13 @@ impl UdpSendHalf {
                     "invalid UDP socket index",
                 )));
             }
-            // A connected socket sends to its peer with `send`: macOS refuses
-            // `sendto` with an address on a connected socket (EISCONN).
-            let sent = if driver.udp_connected_peers[idx] == Some(peer) {
-                match driver.udp_sockets[idx].send(data) {
-                    // A connected socket reports an earlier ICMP
-                    // port-unreachable once, on the next send, which then
-                    // sends nothing. The error is cleared, so send again.
-                    Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
-                        driver.udp_sockets[idx].send(data)
-                    }
-                    other => other,
-                }
-            } else {
-                driver.udp_sockets[idx].send_to(data, peer)
-            };
-            match sent {
+            // A send to the configured peer goes out with `send`
+            // (`try_send_to`'s `connected`); the backend sends it again
+            // after a reported ICMP error.
+            let fd = driver.udp_sockets[idx].fd;
+            let connected = driver.udp_sockets[idx].peer == Some(peer);
+            use crate::backend::completion_backend::CompletionBackend as _;
+            match driver.backend.try_send_to(fd, data, &peer, connected) {
                 Ok(_) => {
                     crate::metrics::UDP.increment(crate::metrics::udp::DATAGRAMS_SENT);
                     Ok(())

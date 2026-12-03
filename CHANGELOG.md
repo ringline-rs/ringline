@@ -680,6 +680,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   instead of a pipe, so each worker holds two descriptors fewer (the pipe's
   ends), and the worker makes no `read()` per wake on epoll or kqueue.
   `Runtime::worker_wake_handle` is unchanged.
+- mio: a UDP socket reads one datagram per pass of the worker's loop, where
+  it read every waiting datagram on each readable event. Datagrams beyond
+  `udp_recv_queue_capacity` are still dropped and counted. Because the
+  worker reads one datagram per socket per pass, a burst larger than the
+  socket's kernel receive buffer that arrives while the worker is busy is
+  more likely to be dropped by the kernel, and those drops are not counted.
+  The receive
+  buffer is 64 KiB per socket, allocated at launch, instead of on the stack.
+  After a receive error that is not a one-shot ICMP error or `EINTR`, and
+  at the next error after 16 one-shot ICMP errors or `EINTR`s in a row, the
+  socket's next receive waits 10 ms, where the socket was read again at its
+  next readable event. A socket's failed receives are logged at most once a
+  second.
+- mio: `SendHalf::send_buffer_size` resolves in the worker's next pass,
+  where it resolved on its first poll; the value is still read from the
+  socket when the future is first polled.
 
 - **Breaking:** mio: a plaintext TCP or Unix connection reads only while a
   read is parked (`with_data`, `with_bytes`, `recv_ready`, a `ConnStream`
@@ -1766,15 +1782,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- A connect whose setup failed with an operating-system error resolved to
+  an `io::Error` of kind `Other` wrapping a `ringline::Error::Io`. It now
+  resolves to that error, with its own kind: `socket(2)` failing (for
+  example `EMFILE`); on io_uring, a fixed-file registration error or, on
+  `connect_unix`, a path too long for `sun_path` (`InvalidInput`); on mio,
+  a backend registration error. A connect the io_uring submission queue
+  refused is still kind `Other`, as are other setup failures such as a
+  full connection table. A caller that downcast `get_ref()` to
+  `ringline::Error::Io` to recognise a setup failure no longer finds one.
+  Every release wrapped these errors as kind `Other`: 0.1.x with a message
+  only, 0.2.0 to 0.6.12 with the inner `ringline::Error`. (#1043)
+
 - mio: the receive loop of a connected UDP bind stopped at the first receive
   error other than `WouldBlock` and `ECONNREFUSED`. Readiness is
   edge-triggered, so the datagrams queued behind a one-shot ICMP error
   (host or network unreachable, protocol unreachable, fragmentation needed,
   IPv6 administratively prohibited, as a firewall's reject sends) waited
-  until another datagram arrived. The loop now reads on past each errno
-  Linux reports for a hard ICMP error, retries `EINTR`, and stops on any
-  other error, or after 16 errors with no datagram between them, logging
-  the error at `warn`. Connected binds have been connected
+  until another datagram arrived. The next receive is now armed at once
+  after each errno Linux reports for a hard ICMP error and after `EINTR`;
+  after any other error, or the 17th such error in a row, it waits 10 ms
+  (see Changed). Connected binds have been connected
   on mio since #573, which is not released, so no release is affected.
   (#1039)
 

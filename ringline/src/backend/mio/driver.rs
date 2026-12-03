@@ -3,7 +3,9 @@
 use std::collections::VecDeque;
 use std::io;
 use std::net::SocketAddr;
-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::fd::OwnedFd;
+#[cfg(test)]
+use std::os::fd::RawFd;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -19,22 +21,14 @@ use crate::disk_io_pool::DiskIoPool;
 use crate::handler::{ConnSendState, DriverCtx};
 use crate::runtime::send_completion::SendId;
 
-use mio::Interest;
-
-/// Whether mio uses its poll selector: on Hermit, and on a Unix target built
-/// with `--cfg mio_unsupported_force_poll_poll`. That selector clears an
-/// interest when it fires and restores it when an operation through mio
-/// returns `WouldBlock`, or on `reregister`, so a read loop runs to
-/// `WouldBlock` and goes through mio (`try_io` for a raw call).
-pub(crate) const MIO_POLL_SELECTOR: bool =
-    cfg!(any(target_os = "hermit", mio_unsupported_force_poll_poll));
-
 /// The kind of operation a completion's `user_data` names, in its top 8
 /// bits. Bits 32 to 55 carry the connection index and bits 0 to 31 the
 /// payload: the `Driver::recv_slots` index for [`UD_RECV`], the
 /// `Driver::send_slots` index for [`UD_SEND`], the `Driver::connect_slots`
 /// index for [`UD_CONNECT`], the connection's generation
-/// for [`UD_HANGUP`], [`UD_WRITABLE`] and [`UD_SHUTDOWN`].
+/// for [`UD_HANGUP`], [`UD_WRITABLE`], [`UD_SHUTDOWN`] and [`UD_SOCKOPT`],
+/// the UDP socket's index for [`UD_UDP_RECV`] (connection index 0), and the
+/// `Driver::disk_slots` index for [`UD_DISK`].
 pub(crate) const UD_RECV: u8 = 1;
 /// See [`UD_RECV`].
 pub(crate) const UD_HANGUP: u8 = 2;
@@ -49,6 +43,16 @@ pub(crate) const UD_SHUTDOWN: u8 = 6;
 /// See [`UD_RECV`]: a `Connect`. The payload is the `Driver::connect_slots`
 /// index.
 pub(crate) const UD_CONNECT: u8 = 7;
+/// See [`UD_RECV`]: a UDP socket's `RecvFrom`.
+pub(crate) const UD_UDP_RECV: u8 = 8;
+/// See [`UD_RECV`]: the `SockOpt` of a `send_buffer_size` future.
+pub(crate) const UD_SOCKOPT: u8 = 9;
+/// See [`UD_RECV`]: a `Read` or `Write` on a file the backend runs
+/// operations on.
+pub(crate) const UD_DISK: u8 = 10;
+/// See [`UD_RECV`]: the `Close` of a file registered with the backend, or
+/// of a UDP socket at exit. Nothing waits on it.
+pub(crate) const UD_FILE_CLOSE: u8 = 11;
 
 /// The most queued entries one `SendV` carries.
 const MAX_SEND_IOVECS: usize = 1024;
@@ -110,14 +114,13 @@ pub(crate) enum SendSide {
 /// Per-connection state of a stream registered with the worker's
 /// [`MioBackend`]: an accepted stream (`Driver::attach_recv_stream`), or an
 /// outbound one from its `Connect` on (`DriverCtx::start_connect`). The
-/// backend connects it, receives on it and writes to it. The driver reads
-/// `SO_SNDBUF` through `fd`'s raw descriptor (`SendHalf::send_buffer_size`),
-/// which stays open until the `Close` that `finish_close` submits runs.
+/// backend connects it, receives on it, writes to it and reads its
+/// `SO_SNDBUF` (`SendHalf::send_buffer_size`).
 #[derive(Default)]
 pub(crate) struct BackendConn {
-    /// The backend's descriptor and its raw fd. `None` once `finish_close`
-    /// has submitted the `Close`.
-    pub(crate) fd: Option<(MioFd, RawFd)>,
+    /// The backend's descriptor. `None` once `finish_close` has submitted
+    /// the `Close`.
+    pub(crate) fd: Option<MioFd>,
     /// A TLS connection: its `Recv` writes ciphertext where its TLS engine
     /// says (`crate::tls::tls_recv_arm`), not into the accumulator.
     pub(crate) tls: bool,
@@ -361,11 +364,84 @@ pub(crate) fn sends_outstanding(queue: &VecDeque<PendingSend>, conn: &BackendCon
 /// flight; a closed connection's operations can still be in flight while its
 /// slot holds the next connection, whose descriptor is registered before the
 /// old one's `Close` has run.
-fn backend_limits(max_connections: usize) -> Limits {
+///
+/// A connection also has at most one `SockOpt` in flight. A UDP socket has
+/// one `RecvFrom` and, at exit, its `Close`. A file registered with the
+/// backend has its `Read`s and `Write`s, bounded by its subsystem's
+/// `max_commands_in_flight`, and its `Close`; a closed file's operations can
+/// still be in flight while its slot holds the next file.
+fn backend_limits(config: &Config) -> Limits {
+    let max_connections = config.max_connections as usize;
+    let udp = config.udp_bind.len();
+    let max_files: usize = [
+        config.fs.as_ref().map(|f| f.max_files),
+        config.direct_io.as_ref().map(|d| d.max_files),
+    ]
+    .into_iter()
+    .flatten()
+    .map(usize::from)
+    .sum();
+    let max_file_ops: usize = [
+        config.fs.as_ref().map(|f| f.max_commands_in_flight),
+        config.direct_io.as_ref().map(|d| d.max_commands_in_flight),
+    ]
+    .into_iter()
+    .flatten()
+    .map(usize::from)
+    .sum();
     Limits {
-        max_fds: 2 * max_connections,
-        max_in_flight: 6 * max_connections,
+        max_fds: 2 * max_connections + udp + 2 * max_files,
+        max_in_flight: 7 * max_connections + 2 * udp + max_file_ops + 2 * max_files,
+        max_file_ops,
     }
+}
+
+/// The receive buffer of a UDP socket's `RecvFrom`: the largest datagram,
+/// and a GRO-coalesced one.
+const UDP_RECV_LEN: usize = 1 << 16;
+
+/// How long a UDP socket waits before its next receive after an error for
+/// which the event loop's `udp_drain_action` returns `Stop`, or after the
+/// backend refused the receive. A `RecvFrom` armed at once would make the
+/// failing call again on every pass of the loop.
+pub(crate) const UDP_RECV_RETRY: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// The shortest interval between two logged receive failures of one UDP
+/// socket.
+const UDP_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// A bound UDP socket registered with the worker's backend, and the memory
+/// its `RecvFrom` names. Boxed, so the addresses stay put while the
+/// operation is in flight.
+pub(crate) struct UdpSocketState {
+    pub(crate) fd: MioFd,
+    /// The address the socket was connected to (`udp_bind_connected`).
+    pub(crate) peer: Option<SocketAddr>,
+    buf: Box<[u8]>,
+    addr: Box<libc::sockaddr_storage>,
+    segment: Box<u16>,
+    /// A `RecvFrom` is in flight.
+    armed: bool,
+    /// Receive errors since the last datagram or the last delay after a
+    /// `Stop` error (`udp_drain_action` in the event loop).
+    pub(crate) errors: u32,
+    /// When to arm the next `RecvFrom`, after an error for which
+    /// `udp_drain_action` returns `Stop` or a refused submit; `None` when it
+    /// is armed or due at once.
+    retry_at: Option<std::time::Instant>,
+    /// When a receive failure was last logged (`udp_log_due`).
+    logged_at: Option<std::time::Instant>,
+}
+
+/// The state of a connection's `send_buffer_size` read
+/// ([`UD_SOCKOPT`]): the `SockOpt` in flight for `generation`, the task to
+/// wake with its result, and the result until that task takes it.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct SendBufRead {
+    pub(crate) generation: u32,
+    pub(crate) in_flight: bool,
+    pub(crate) task: Option<u32>,
+    pub(crate) result: Option<i32>,
 }
 
 /// The longest worker exit waits for disk-I/O operations already running,
@@ -404,13 +480,12 @@ pub(crate) struct Driver {
     /// `user_data` carries; `connect_slots_free` lists the empty slots.
     pub(crate) connect_slots: Vec<Option<InFlightConnect>>,
     pub(crate) connect_slots_free: Vec<u32>,
-    /// The worker's backend. Its `Poll` also carries the sources the driver
-    /// handles itself, registered through `MioBackend::registry` with
-    /// tokens outside its `managed_tokens`: UDP sockets
-    /// (`udp_token_base + i`) and, with the `ringkern` feature on Hermit, the
-    /// completion ring. Their events come back from
-    /// `MioBackend::take_raw_events`.
+    /// The worker's backend: every connection's stream, every UDP socket
+    /// and, where it runs their operations (`Caps::FILE_OPS`), a duplicate
+    /// of each opened file's descriptor.
     pub(crate) backend: MioBackend,
+    /// Per connection: its `send_buffer_size` read.
+    pub(crate) send_buf_reads: Vec<SendBufRead>,
     /// Per connection: its stream's state on the backend.
     pub(crate) backend_conns: Vec<BackendConn>,
     /// `Recv` operations in flight, indexed by the slot their `user_data`
@@ -550,18 +625,10 @@ pub(crate) struct Driver {
     /// (`send_idle`). Off under `Strict`.
     pub(crate) track_room_waits: bool,
     /// Bound UDP sockets (one per `config.udp_bind` address).
-    pub(crate) udp_sockets: Vec<mio::net::UdpSocket>,
-    /// The peer each UDP socket is `connect(2)`ed to, parallel to
-    /// `udp_sockets`. `None` for an unconnected bind.
-    pub(crate) udp_connected_peers: Vec<Option<SocketAddr>>,
-    /// Whether UDP GRO was requested; when set, the readable handler uses
-    /// `recvmsg` with a control buffer to read the `UDP_GRO` segment size.
-    /// Only consulted on Linux (GRO is a Linux feature).
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) udp_sockets: Vec<UdpSocketState>,
+    /// Whether UDP GRO was requested; when set, each `RecvFrom` asks for the
+    /// `UDP_GRO` segment size, which only Linux reports.
     pub(crate) udp_gro: bool,
-    /// First mio token used for UDP sockets. UDP socket `i` has token
-    /// `udp_token_base + i`.
-    pub(crate) udp_token_base: usize,
 
     // ── Disk I/O pool state ─────────���───────────────────────────────
     /// Disk I/O response channel (worker-local receive end).
@@ -593,11 +660,15 @@ pub(crate) struct Driver {
     /// operation was still running at its bound. A pool thread can still use
     /// the operation's buffer, so the worker leaks its event loop (#856).
     pub(crate) disk_io_outstanding: bool,
-    /// Ringkern's completion ring, which takes the reads and writes on block
-    /// devices that would otherwise go to the disk-I/O pool; `None` when no
-    /// file subsystem is configured.
-    #[cfg(all(target_os = "hermit", feature = "ringkern"))]
-    pub(crate) kernel_ring: Option<super::kernel_ring::KernelRing>,
+    /// The disk-I/O key of each `Read` or `Write` in flight on the backend
+    /// ([`UD_DISK`]), indexed by the slot its `user_data` carries: a key is
+    /// a full `u64` and does not fit beside the tag. `disk_slots_free`
+    /// lists the empty slots.
+    pub(crate) disk_slots: Vec<Option<crate::runtime::DiskIoKey>>,
+    pub(crate) disk_slots_free: Vec<u32>,
+    /// Whether the backend can run file operations (`Caps::FILE_OPS`); when
+    /// set, each opened file is offered to it.
+    pub(crate) backend_files: bool,
 
     // ── Filesystem file management ──────────────────────────────────
     /// Filesystem file table (allocates file slots and generations).
@@ -606,6 +677,10 @@ pub(crate) struct Driver {
     /// disk-I/O pool holds a clone, so closing a file leaves its fd open until
     /// those operations finish.
     pub(crate) fs_fds: Vec<Option<Arc<OwnedFd>>>,
+    /// Per fs file slot: the backend's descriptor for a duplicate of the
+    /// file's fd, when the backend runs the file's reads and writes
+    /// (`CompletionBackend::file_ops`).
+    pub(crate) fs_backend_fds: Vec<Option<MioFd>>,
     /// Pending opens of fs and direct I/O files: maps disk-I/O key → (kind,
     /// file_index). On completion, the opened fd (`DiskIoResponse::opened`)
     /// is stored in the kind's fd vector (`fs_fds` or `direct_io_fds`). On
@@ -621,20 +696,21 @@ pub(crate) struct Driver {
     /// Direct I/O fds, indexed by file slot, shared with queued pool
     /// operations as `fs_fds` is.
     pub(crate) direct_io_fds: Vec<Option<Arc<OwnedFd>>>,
+    /// As `fs_backend_fds`, for direct I/O files.
+    pub(crate) direct_io_backend_fds: Vec<Option<MioFd>>,
 }
 
 impl Driver {
-    /// At worker exit: with the `ringkern` feature on Hermit, first wait for
-    /// the ring operations in flight (`drain_kernel_ring_at_exit`, up to its
-    /// own bound). Then tell the disk-I/O pool to answer the requests it has
+    /// At worker exit: first wait for the reads and writes in flight on the
+    /// backend (`drain_backend_disk_at_exit`, up to its own bound). Then
+    /// tell the disk-I/O pool to answer the requests it has
     /// not started with `-ECANCELED`, then wait up to [`DISK_IO_EXIT_BOUND`]
     /// for the started ones that use a caller's buffer (`disk_io_borrowing`).
     /// Any other request uses only memory its closure owns, which outlives
     /// the worker. Responses are dropped: no task is polled again. Sets
     /// `disk_io_outstanding` if one is still running at the bound.
     pub(crate) fn drain_disk_io_at_exit(&mut self) {
-        #[cfg(all(target_os = "hermit", feature = "ringkern"))]
-        self.drain_kernel_ring_at_exit();
+        self.drain_backend_disk_at_exit();
         let Some(pool) = self.disk_io_pool.as_ref() else {
             return;
         };
@@ -666,30 +742,204 @@ impl Driver {
         self.disk_io_outstanding |= !wait.is_empty();
     }
 
-    /// At worker exit: wait for the ring operations in flight, which read or
-    /// write a caller's buffer, until none is left or [`DISK_IO_EXIT_BOUND`]
-    /// has passed. The bound is checked between waits, and a wait returns
-    /// when at least one operation completes; Ringkern fails every ring
-    /// operation if one of its NVMe commands times out. Sets
+    /// At worker exit: wait for the backend's reads and writes in flight
+    /// ([`UD_DISK`]), which use a caller's buffer, until none is left or
+    /// [`DISK_IO_EXIT_BOUND`] has passed. Every other completion that
+    /// arrives meanwhile is dropped: no task is polled again. Sets
     /// `disk_io_outstanding` if one is still running.
-    #[cfg(all(target_os = "hermit", feature = "ringkern"))]
-    fn drain_kernel_ring_at_exit(&mut self) {
-        let Some(ring) = self.kernel_ring.as_mut() else {
-            return;
-        };
+    fn drain_backend_disk_at_exit(&mut self) {
         let deadline = std::time::Instant::now() + DISK_IO_EXIT_BOUND;
         let mut done = Vec::new();
-        while ring.has_in_flight() && std::time::Instant::now() < deadline {
-            done.clear();
-            if ring.reap(&mut done, true).is_err() {
+        while self.disk_slots_free.len() < self.disk_slots.len() {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
                 break;
             }
-            for (key, _) in &done {
-                self.disk_io_borrowing.remove(key);
-                self.disk_io_in_flight.remove(key);
+            done.clear();
+            if self.backend.wait(&mut done, Some(left)).is_err() {
+                break;
+            }
+            for c in &done {
+                let (tag, _, slot) = decode_user_data(c.user_data);
+                if tag == UD_DISK
+                    && let Some(key) = self.take_disk_slot(slot)
+                {
+                    self.disk_io_borrowing.remove(&key);
+                    self.disk_io_in_flight.remove(&key);
+                }
             }
         }
-        self.disk_io_outstanding |= ring.has_in_flight();
+        self.disk_io_outstanding |= self.disk_slots_free.len() < self.disk_slots.len();
+    }
+
+    /// Free `disk_slots[slot]` and return the key it held.
+    pub(crate) fn take_disk_slot(&mut self, slot: u32) -> Option<crate::runtime::DiskIoKey> {
+        let key = self.disk_slots.get_mut(slot as usize)?.take()?;
+        self.disk_slots_free.push(slot);
+        Some(key)
+    }
+
+    /// Whether `idx`'s stream is registered with the backend.
+    pub(crate) fn has_stream(&self, idx: usize) -> bool {
+        self.backend_conns[idx].fd.is_some()
+    }
+
+    /// Arm UDP socket `idx`'s `RecvFrom`, unless one is in flight.
+    pub(crate) fn arm_udp_recv(&mut self, idx: usize) {
+        let gro = self.udp_gro;
+        let u = &mut self.udp_sockets[idx];
+        if u.armed {
+            return;
+        }
+        let op = Op::RecvFrom {
+            fd: u.fd,
+            buf: u.buf.as_mut_ptr(),
+            len: u.buf.len() as u32,
+            addr: &mut *u.addr,
+            segment: if gro {
+                &mut *u.segment
+            } else {
+                std::ptr::null_mut()
+            },
+        };
+        // SAFETY: the buffers are boxed in `udp_sockets`, which keeps them
+        // until the worker exits, and nothing else touches them while the
+        // operation is in flight (`armed`). `Driver::drop` drains the
+        // backend before they go.
+        match unsafe {
+            self.backend
+                .submit(op, encode_user_data(UD_UDP_RECV, 0, idx as u32))
+        } {
+            Ok(()) => u.armed = true,
+            Err(e) => {
+                u.retry_at = Some(std::time::Instant::now() + UDP_RECV_RETRY);
+                if self.udp_log_due(idx) {
+                    log::warn!("UDP socket {idx}: receive not armed: {e}");
+                }
+            }
+        }
+    }
+
+    /// Whether a failed receive on UDP socket `idx` should be logged: at
+    /// most one line per [`UDP_LOG_INTERVAL`] per socket, since a socket
+    /// failing on every receive fails every [`UDP_RECV_RETRY`].
+    pub(crate) fn udp_log_due(&mut self, idx: usize) -> bool {
+        let now = std::time::Instant::now();
+        let u = &mut self.udp_sockets[idx];
+        if u.logged_at.is_some_and(|at| now < at + UDP_LOG_INTERVAL) {
+            return false;
+        }
+        u.logged_at = Some(now);
+        true
+    }
+
+    /// Arm UDP socket `idx`'s next `RecvFrom` at `at` instead of now.
+    pub(crate) fn retry_udp_recv_at(&mut self, idx: usize, at: std::time::Instant) {
+        self.udp_sockets[idx].retry_at = Some(at);
+    }
+
+    /// The earliest `retry_udp_recv_at` time, which bounds the wait.
+    pub(crate) fn next_udp_retry(&self) -> Option<std::time::Instant> {
+        self.udp_sockets.iter().filter_map(|u| u.retry_at).min()
+    }
+
+    /// Arm the `RecvFrom` of each UDP socket whose retry time is at or
+    /// before `now`.
+    pub(crate) fn arm_due_udp_recvs(&mut self, now: std::time::Instant) {
+        for idx in 0..self.udp_sockets.len() {
+            if self.udp_sockets[idx].retry_at.is_some_and(|at| at <= now) {
+                self.udp_sockets[idx].retry_at = None;
+                self.arm_udp_recv(idx);
+            }
+        }
+    }
+
+    /// UDP socket `idx`'s `RecvFrom` completed with `result`: the datagram,
+    /// its source and its GRO segment size, or `None` after an error or
+    /// for a source address of an unknown family. Leaves the socket
+    /// unarmed.
+    pub(crate) fn take_udp_datagram(
+        &mut self,
+        idx: usize,
+        result: i32,
+    ) -> Option<(Vec<u8>, SocketAddr, u16)> {
+        let u = &mut self.udp_sockets[idx];
+        u.armed = false;
+        if result < 0 {
+            return None;
+        }
+        let len = match i32::from(u.addr.ss_family) {
+            libc::AF_INET => std::mem::size_of::<libc::sockaddr_in>(),
+            libc::AF_INET6 => std::mem::size_of::<libc::sockaddr_in6>(),
+            _ => return None,
+        };
+        let peer = crate::backend::sockaddr_to_socket_addr(&u.addr, len as libc::socklen_t)?;
+        let segment = if self.udp_gro { *u.segment } else { 0 };
+        Some((u.buf[..result as usize].to_vec(), peer, segment))
+    }
+
+    /// Close the UDP sockets at exit: no task receives or sends on them
+    /// again, and the port is free once the backend runs the `Close`s.
+    pub(crate) fn close_udp_sockets(&mut self) {
+        for u in &self.udp_sockets {
+            // SAFETY: the operation names no memory.
+            let _ = unsafe {
+                self.backend.submit(
+                    Op::Close {
+                        fd: u.fd,
+                        reset: false,
+                    },
+                    encode_user_data(UD_FILE_CLOSE, 0, 0),
+                )
+            };
+        }
+    }
+
+    /// Offer the file `(kind, index)`, whose open returned `fd`, to the
+    /// backend, which runs its reads and writes when it can
+    /// (`CompletionBackend::file_ops`). It takes a duplicate: `fd` stays the
+    /// driver's, for the operations the disk-I/O pool runs.
+    pub(crate) fn offer_file_to_backend(
+        &mut self,
+        kind: crate::fs::FileKind,
+        index: u16,
+        fd: &OwnedFd,
+    ) {
+        if !self.backend_files {
+            return;
+        }
+        // `dup`, not `OwnedFd::try_clone`: Hermit's `fcntl` has no
+        // `F_DUPFD_CLOEXEC`. `dup` leaves `FD_CLOEXEC` clear, which matters
+        // only where a process can spawn children; `Caps::FILE_OPS` is set
+        // only on Hermit.
+        // SAFETY: `fd` is open for the call.
+        let raw = unsafe { libc::dup(std::os::fd::AsRawFd::as_raw_fd(fd)) };
+        if raw < 0 {
+            return;
+        }
+        // SAFETY: `dup` returned a new descriptor that nothing else owns.
+        let dup = unsafe { <OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(raw) };
+        let Ok(mio_fd) = self.backend.register(dup, FdKind::File) else {
+            return;
+        };
+        if !self.backend.file_ops(mio_fd) {
+            // SAFETY: the operation names no memory.
+            let _ = unsafe {
+                self.backend.submit(
+                    Op::Close {
+                        fd: mio_fd,
+                        reset: false,
+                    },
+                    encode_user_data(UD_FILE_CLOSE, 0, 0),
+                )
+            };
+            return;
+        }
+        let fds = match kind {
+            crate::fs::FileKind::Fs => &mut self.fs_backend_fds,
+            crate::fs::FileKind::DirectIo => &mut self.direct_io_backend_fds,
+        };
+        fds[index as usize] = Some(mio_fd);
     }
 
     /// Bytes the connection holds that no consumer has taken: the
@@ -762,7 +1012,7 @@ impl Driver {
         disk_io_pool: Option<Arc<DiskIoPool>>,
     ) -> io::Result<Self> {
         let max_conn = config.max_connections as usize;
-        let backend = MioBackend::setup(&backend_limits(max_conn))?;
+        let mut backend = MioBackend::setup(&backend_limits(config))?;
         // Wakes from other threads end this worker's `wait` from here on,
         // and one made before now is delivered.
         wake_fd.install(backend.waker());
@@ -795,10 +1045,7 @@ impl Driver {
             }
         };
 
-        // The UDP sockets are the only sources with low tokens.
-        let udp_token_base = 0;
-
-        // Bind UDP sockets and register with mio poll.
+        // Bind UDP sockets and register them with the backend.
         //
         // We can't use `std::net::UdpSocket::bind` here because it binds
         // before we get a chance to set `SO_REUSEPORT`, which the io_uring
@@ -806,29 +1053,36 @@ impl Driver {
         // setups (each worker creates its own socket bound to the same
         // address).
         let mut udp_sockets = Vec::with_capacity(config.udp_bind.len());
-        let mut udp_connected_peers = Vec::with_capacity(config.udp_bind.len());
         for (i, addr) in config.udp_bind.iter().enumerate() {
             let std_socket =
                 bind_udp_with_reuseport(*addr, config.udp_gro, config.take_udp_reserved(i))
                     .map_err(|e| io::Error::new(e.kind(), format!("UDP bind {addr}: {e}")))?;
             // A connected bind: the kernel then delivers only datagrams from
-            // `peer`, as on io_uring.
+            // `peer`, as on io_uring. A send to `peer` tells the backend so
+            // (`try_send_to`'s `connected`), and the backend sends without an
+            // address.
             let peer = config.udp_connect_peers.get(i).copied().flatten();
             if let Some(peer) = peer {
                 std_socket.connect(peer).map_err(|e| {
                     io::Error::new(e.kind(), format!("UDP connect {addr} -> {peer}: {e}"))
                 })?;
             }
-            udp_connected_peers.push(peer);
-            std_socket.set_nonblocking(true)?;
-            let mut mio_socket = mio::net::UdpSocket::from_std(std_socket);
-            backend.registry().register(
-                &mut mio_socket,
-                mio::Token(udp_token_base + i),
-                Interest::READABLE,
-            )?;
-            udp_sockets.push(mio_socket);
+            let fd = backend.register(std_socket.into(), FdKind::Datagram)?;
+            // SAFETY: plain data, written by each `RecvFrom`.
+            let addr: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+            udp_sockets.push(UdpSocketState {
+                fd,
+                peer,
+                buf: vec![0u8; UDP_RECV_LEN].into_boxed_slice(),
+                addr: Box::new(addr),
+                segment: Box::new(0),
+                armed: false,
+                errors: 0,
+                retry_at: None,
+                logged_at: None,
+            });
         }
+        let backend_files = backend.caps().contains(Caps::FILE_OPS);
 
         let mut accumulators = AccumulatorTable::new_with_max(
             config.max_connections,
@@ -882,6 +1136,7 @@ impl Driver {
             connect_slots_free: Vec::new(),
             backend,
             backend_conns: (0..max_conn).map(|_| BackendConn::default()).collect(),
+            send_buf_reads: vec![SendBufRead::default(); max_conn],
             recv_slots: Vec::new(),
             recv_slots_free: Vec::new(),
             recv_idle: Vec::new(),
@@ -926,9 +1181,7 @@ impl Driver {
             capacity_released: false,
             track_room_waits: config.send_admission_order.lets_pass(),
             udp_sockets,
-            udp_connected_peers,
             udp_gro: config.udp_gro,
-            udp_token_base,
             disk_io_rx,
             disk_io_tx,
             disk_io_pool,
@@ -941,22 +1194,9 @@ impl Driver {
             disk_io_borrowing: std::collections::HashSet::new(),
             write_orders: crate::disk_order::WriteOrders::default(),
             disk_io_outstanding: false,
-            #[cfg(all(target_os = "hermit", feature = "ringkern"))]
-            kernel_ring: {
-                let entries: u32 = [
-                    config.fs.as_ref().map(|f| f.max_commands_in_flight),
-                    config.direct_io.as_ref().map(|d| d.max_commands_in_flight),
-                ]
-                .into_iter()
-                .flatten()
-                .map(u32::from)
-                .sum();
-                if entries == 0 {
-                    None
-                } else {
-                    Some(super::kernel_ring::KernelRing::new(entries)?)
-                }
-            },
+            disk_slots: Vec::new(),
+            disk_slots_free: Vec::new(),
+            backend_files,
             fs_files: config
                 .fs
                 .as_ref()
@@ -966,6 +1206,7 @@ impl Driver {
                 .as_ref()
                 .map(|fs| vec![None; fs.max_files as usize])
                 .unwrap_or_default(),
+            fs_backend_fds: vec![None; config.fs.as_ref().map_or(0, |fs| fs.max_files as usize)],
             pending_fs_opens: std::collections::HashMap::new(),
             direct_io_files: config
                 .direct_io
@@ -976,6 +1217,13 @@ impl Driver {
                 .as_ref()
                 .map(|d| vec![None; d.max_files as usize])
                 .unwrap_or_default(),
+            direct_io_backend_fds: vec![
+                None;
+                config
+                    .direct_io
+                    .as_ref()
+                    .map_or(0, |d| d.max_files as usize)
+            ],
         })
     }
 
@@ -1022,8 +1270,10 @@ impl Driver {
             direct_io_files: &mut self.direct_io_files,
             direct_io_fds: &mut self.direct_io_fds,
             ticket_waiting: false,
-            #[cfg(all(target_os = "hermit", feature = "ringkern"))]
-            kernel_ring: &mut self.kernel_ring,
+            disk_slots: &mut self.disk_slots,
+            disk_slots_free: &mut self.disk_slots_free,
+            fs_backend_fds: &mut self.fs_backend_fds,
+            direct_io_backend_fds: &mut self.direct_io_backend_fds,
         }
     }
 
@@ -1040,11 +1290,10 @@ impl Driver {
         fd: OwnedFd,
         tls: bool,
     ) -> io::Result<()> {
-        let raw = fd.as_raw_fd();
         let mio_fd = self.backend.register(fd, FdKind::Stream)?;
         let idx = conn_index as usize;
         self.backend_conns[idx] = BackendConn {
-            fd: Some((mio_fd, raw)),
+            fd: Some(mio_fd),
             tls,
             ..BackendConn::default()
         };
@@ -1084,8 +1333,9 @@ impl Driver {
     }
 
     /// The raw descriptor of connection `idx`'s stream, if it has one.
+    #[cfg(test)]
     pub(crate) fn stream_fd(&self, idx: usize) -> Option<RawFd> {
-        self.backend_conns[idx].fd.map(|(_, raw)| raw)
+        self.backend.raw_fd(self.backend_conns[idx].fd?)
     }
 
     /// Put `conn_index` on `recv_idle`, once.
@@ -1120,7 +1370,7 @@ impl Driver {
     fn arm_hangup(&mut self, conn_index: u32) {
         let idx = conn_index as usize;
         let state = &self.backend_conns[idx];
-        let Some((fd, _)) = state.fd else {
+        let Some(fd) = state.fd else {
             return;
         };
         if state.arm != RecvArm::Idle || state.data_waiting {
@@ -1162,7 +1412,7 @@ impl Driver {
     pub(crate) fn arm_recv(&mut self, conn_index: u32, need: Option<usize>) -> Option<io::Error> {
         let idx = conn_index as usize;
         let state = &mut self.backend_conns[idx];
-        let (fd, _) = state.fd?;
+        let fd = state.fd?;
         state.need = need;
         if state.arm != RecvArm::Idle {
             return None;
@@ -1318,7 +1568,7 @@ impl Driver {
     pub(crate) fn want_writable(&mut self, conn_index: u32) -> bool {
         let idx = conn_index as usize;
         let state = &self.backend_conns[idx];
-        let Some((fd, _)) = state.fd else {
+        let Some(fd) = state.fd else {
             return false;
         };
         match state.send {
@@ -1489,7 +1739,7 @@ impl Driver {
         // a `Connect` among them, then closes the descriptor. A `Recv`'s
         // buffer stays in `recv_slots`, a `Send`'s bytes in `send_slots` and
         // a `Connect`'s address in `connect_slots`, until the completion.
-        if let Some((fd, _)) = std::mem::take(&mut self.backend_conns[idx]).fd {
+        if let Some(fd) = std::mem::take(&mut self.backend_conns[idx]).fd {
             let user_data = encode_user_data(UD_CLOSE, conn_index, 0);
             let reset = aborted || abandoned;
             // SAFETY: the operation names no memory.
@@ -1638,7 +1888,7 @@ impl Driver {
         };
         let (sink, sink_gen) = (st.sink_index, st.sink_generation);
         if self.connections.generation(sink) != sink_gen
-            || self.stream_fd(sink as usize).is_none()
+            || !self.has_stream(sink as usize)
             || self.send_queues[sink as usize].aborted
         {
             return false;
@@ -1795,7 +2045,7 @@ impl Driver {
     /// again when more is left.
     pub(crate) fn submit_sends(&mut self, conn_index: u32) {
         let idx = conn_index as usize;
-        let Some((fd, _)) = self.backend_conns[idx].fd else {
+        let Some(fd) = self.backend_conns[idx].fd else {
             return;
         };
         if self.backend_conns[idx].send != SendSide::Idle || self.send_queues[idx].aborted {
@@ -2445,23 +2695,6 @@ fn set_udp_gro(fd: &std::os::fd::OwnedFd, udp_gro: bool) -> io::Result<()> {
     Ok(())
 }
 
-impl Driver {
-    /// Register UDP socket `udp_index` with mio again, after mio's poll
-    /// selector dropped it on `POLLERR` (`MIO_POLL_SELECTOR`). The
-    /// `deregister` clears mio's record of the old registration and returns
-    /// `NotFound`, which is ignored.
-    pub(crate) fn register_udp_again(&mut self, udp_index: u32) {
-        let idx = udp_index as usize;
-        let token = mio::Token(self.udp_token_base + idx);
-        let registry = self.backend.registry();
-        let socket = &mut self.udp_sockets[idx];
-        let _ = registry.deregister(socket);
-        if let Err(e) = registry.register(socket, token, Interest::READABLE) {
-            log::warn!("UDP socket {udp_index} not registered again: {e}");
-        }
-    }
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     //! Driver-level tests for the mio backend.
@@ -2696,7 +2929,7 @@ pub(crate) mod tests {
     }
 
     /// Set `SO_SNDBUF`/`SO_RCVBUF` on a raw fd.
-    fn set_socket_buf(fd: RawFd, option: libc::c_int, bytes: libc::c_int) {
+    pub(crate) fn set_socket_buf(fd: RawFd, option: libc::c_int, bytes: libc::c_int) {
         let rc = unsafe {
             libc::setsockopt(
                 fd,

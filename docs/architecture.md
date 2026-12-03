@@ -26,8 +26,10 @@ Within the core crate, the main boundaries are:
 - The io_uring backend: `backend/uring/`, with its ring wrapper, the UDP
   provided-buffer ring, driver, and completion-driven event loop.
 - The Mio backend: `backend/mio/`, a driver and event loop that run every
-  socket operation as a completion on `MioBackend`
-  (`backend/completion_backend/`), which adapts mio's readiness events.
+  socket operation, TCP and UDP, as a completion on `MioBackend`
+  (`backend/completion_backend/`), which adapts mio's readiness events and,
+  on Hermit with the `ringkern` feature, runs block-device reads and writes
+  in Ringkern's completion ring.
 - Optional services: resolver, process spawner, blocking pool, filesystem,
   direct I/O, NVMe, and registered memory regions.
 
@@ -132,15 +134,15 @@ timeouts, submits queued sends, and calls `MioBackend::wait` with a timeout:
 the earliest of the next tick (`tick_timeout_us`), the earliest timer, and the
 earliest TLS handshake, connect and close deadline, or no timeout with no tick
 and nothing due. It then handles the completions (connect, receive, hangup,
-send, writable, shutdown, close) and the readiness of the sources the driver
-still polls itself (UDP sockets, and on Hermit with the `ringkern` feature the
-completion ring), drains cross-thread channels, polls ready tasks,
-finishes deferred closes, and calls `on_tick`. A cross-thread wake ends the
-wait without a completion, so the loop drains every channel on each
-iteration. Outside `MioBackend` the driver makes no system call on a socket
-registered with `MioBackend` except the `SO_SNDBUF` read behind
-`SendHalf::send_buffer_size` (rule 6 of the contract in
-`backend/completion_backend/mod.rs`).
+send, writable, shutdown, close, UDP receive, the `SO_SNDBUF` read behind
+`SendHalf::send_buffer_size`, and on Hermit with the `ringkern` feature the
+reads and writes on block devices), drains cross-thread channels, polls ready
+tasks, finishes deferred closes, and calls `on_tick`. A cross-thread wake ends
+the wait without a completion, so the loop drains every channel on each
+iteration. Outside `MioBackend` the driver makes no system call on a
+descriptor registered with `MioBackend` (rule 6 of the contract in
+`backend/completion_backend/mod.rs`), and no module outside
+`backend/completion_backend/mio_backend.rs` names a `mio` item.
 
 The executor, handler API, connection generations, waiters, accumulators, and
 task-waker scheme are shared. The I/O mechanisms are not:
@@ -155,7 +157,8 @@ task-waker scheme are shared. The I/O mechanisms are not:
 | Connect, shutdown, close | `CONNECT`, `SHUTDOWN` and `CLOSE` SQEs, the close behind a cancel or shutdown lead | `Connect`, `ShutdownWrite` and `Close` operations; `Close` cancels the socket's other operations first and, after `abort`, resets |
 | Cross-thread wake | An eventfd the ring reads | The backend's waker (`mio::Waker`) |
 | Timers | Deadline min-heap; the earliest deadline bounds `io_uring_enter` | Deadline min-heap; the earliest deadline bounds `MioBackend::wait` |
-| File/direct I/O | Submitted through the ring | Dedicated disk-I/O pool |
+| UDP | Multishot receive with provided buffers; sends as SQEs, up to `udp_send_slots` in flight per socket | One `RecvFrom` in flight per socket, into a 64 KiB buffer; sends through `try_send_to`, synchronous |
+| File/direct I/O | Submitted through the ring | Dedicated disk-I/O pool; on Hermit with the `ringkern` feature, reads and writes on a block device are `Read` and `Write` operations, which `MioBackend` runs in Ringkern's completion ring |
 | NVMe and registered regions | Supported | Unsupported |
 
 Mio therefore does not emulate CQEs, provided-buffer rings, fixed files, or

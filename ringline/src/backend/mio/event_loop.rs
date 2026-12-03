@@ -18,12 +18,12 @@ use crate::runtime::task::Park;
 use crate::runtime::waker::{STANDALONE_BIT, conn_waker, standalone_waker};
 use crate::runtime::{CURRENT_TASK_ID, Executor};
 
-use crate::backend::completion_backend::mio_backend::Readiness;
 use crate::backend::completion_backend::{Completion, CompletionBackend, Op};
 
 use super::driver::{
-    InFlightRecv, PendingSend, RecvArm, RecvBuf, SendSide, UD_CLOSE, UD_CONNECT, UD_HANGUP,
-    UD_RECV, UD_SEND, UD_SHUTDOWN, UD_WRITABLE, decode_user_data, encode_user_data,
+    InFlightRecv, PendingSend, RecvArm, RecvBuf, SendSide, UD_CLOSE, UD_CONNECT, UD_DISK,
+    UD_FILE_CLOSE, UD_HANGUP, UD_RECV, UD_SEND, UD_SHUTDOWN, UD_SOCKOPT, UD_UDP_RECV, UD_WRITABLE,
+    UDP_RECV_RETRY, decode_user_data, encode_user_data,
 };
 
 /// Mio-based event loop (one per worker thread).
@@ -31,11 +31,8 @@ pub(crate) struct AsyncEventLoop<A: AsyncEventHandler> {
     driver: Driver,
     handler: A,
     executor: Executor,
-    /// The iteration's events for the driver's own sources, taken from the
-    /// backend so the handlers can borrow the driver; kept across iterations
-    /// for its capacity.
-    event_list: Vec<(mio::Token, Readiness)>,
-    /// The iteration's completions, kept for the same reason.
+    /// The iteration's completions, taken from the backend so the handlers
+    /// can borrow the driver; kept across iterations for its capacity.
     completions: Vec<Completion>,
     /// The longest a wait lasts (`ConfigBuilder::tick_timeout_us`), so that
     /// `on_tick` runs at least that often; `None` for no tick.
@@ -104,7 +101,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         // connection's operations and closes its descriptor when the backend
         // runs it, in the `poll` below.
         for idx in 0..self.driver.backend_conns.len() {
-            if let Some((fd, _)) = std::mem::take(&mut self.driver.backend_conns[idx]).fd {
+            if let Some(fd) = std::mem::take(&mut self.driver.backend_conns[idx]).fd {
                 let user_data = encode_user_data(UD_CLOSE, idx as u32, 0);
                 // SAFETY: the operation names no memory.
                 let _ = unsafe {
@@ -114,9 +111,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 };
             }
         }
+        self.driver.close_udp_sockets();
         let mut done = Vec::new();
         let _ = self.driver.backend.poll(&mut done);
-        self.driver.udp_sockets.clear();
         self.executor.wakes.deregister();
         // A pool's threads exit when the last reference to it goes; the
         // blocking, resolver and spawner pools are shared by the workers. A
@@ -221,7 +218,6 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             driver,
             handler,
             executor,
-            event_list: Vec::with_capacity(1024),
             completions: Vec::with_capacity(1024),
             tick: (config.tick_timeout_us > 0)
                 .then(|| Duration::from_micros(config.tick_timeout_us)),
@@ -232,25 +228,15 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     ///
     /// `run()` can still return an error after the listener becomes live.
     pub(crate) fn prepare_run(&mut self) -> Result<(), crate::error::Error> {
-        // Ringkern's completion ring polls readable while completions wait;
-        // `drain_channels` reaps them.
-        #[cfg(all(target_os = "hermit", feature = "ringkern"))]
-        if let Some(ring) = self.driver.kernel_ring.as_mut() {
-            self.driver.backend.registry().register(
-                &mut super::SourceFd(&ring.fd()),
-                super::kernel_ring::RING_TOKEN,
-                mio::Interest::READABLE,
-            )?;
-            ring.armed = true;
-        }
-
         Ok(())
     }
 
     /// Run the mio event loop until shutdown.
     pub(crate) fn run(&mut self) -> Result<(), crate::error::Error> {
-        // Spawn UDP handler tasks for each bound UDP socket.
+        // Spawn UDP handler tasks for each bound UDP socket, and arm each
+        // socket's receive.
         for udp_index in 0..self.driver.udp_sockets.len() {
+            self.driver.arm_udp_recv(udp_index);
             let udp_socket = UdpSocket::new(udp_index as u32);
             // A panic while building the future is a task panic too.
             let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -292,10 +278,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         }
 
         loop {
-            // 1. Fire expired timers, and close TLS connections whose
-            // handshake deadline has passed.
-            self.fire_expired_timers();
-            self.check_handshake_deadlines();
+            // 1. Fire expired timers, close TLS connections whose handshake
+            // deadline has passed, and arm the UDP receives that are due.
+            self.fire_deadlines();
 
             // 2. Compute poll timeout from nearest timer deadline. Don't
             // block at all while tasks are already runnable (woken after the
@@ -442,6 +427,15 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         }
     }
 
+    /// Step 1 of [`run`](Self::run): fire expired timers, close TLS
+    /// connections whose handshake deadline has passed, and arm the UDP
+    /// receives whose retry time has come.
+    fn fire_deadlines(&mut self) {
+        self.fire_expired_timers();
+        self.check_handshake_deadlines();
+        self.driver.arm_due_udp_recvs(Instant::now());
+    }
+
     /// Steps 3 and 4 of the run loop: submit the send-side operations of
     /// the connections with queued sends, arm a `Hangup` on each backend
     /// connection whose receive side went idle and that no reader armed a
@@ -467,45 +461,6 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         // The receives completed below are one batch: they share one
         // arrival time, read by the first.
         self.driver.recv_batch.begin();
-
-        // Handle the events of the driver's own sources, then the
-        // completions. The Vecs are kept on `self` for their capacity,
-        // so no iteration allocates.
-        let mut event_list = std::mem::take(&mut self.event_list);
-        event_list.clear();
-        self.driver.backend.take_raw_events(&mut event_list);
-
-        for (token, r) in event_list.drain(..) {
-            let readable = r.readable;
-            let is_err = r.error || r.read_closed || r.write_closed || r.priority;
-            match token {
-                // Reaped, and the ring re-registered, in `drain_channels`.
-                #[cfg(all(target_os = "hermit", feature = "ringkern"))]
-                super::kernel_ring::RING_TOKEN => {
-                    if let Some(ring) = self.driver.kernel_ring.as_mut() {
-                        ring.armed = false;
-                    }
-                }
-                tok if tok.0 >= self.driver.udp_token_base
-                    && tok.0 < self.driver.udp_token_base + self.driver.udp_sockets.len() =>
-                {
-                    let udp_index = (tok.0 - self.driver.udp_token_base) as u32;
-                    // mio's poll selector drops a descriptor whose poll
-                    // reports `POLLERR` (a connected socket's ICMP error
-                    // on Linux). The drain reads the error off the
-                    // socket, and the socket is registered again.
-                    let dropped = crate::backend::mio::driver::MIO_POLL_SELECTOR && is_err;
-                    if readable || dropped {
-                        self.handle_udp_readable(udp_index);
-                    }
-                    if dropped {
-                        self.driver.register_udp_again(udp_index);
-                    }
-                }
-                tok => debug_assert!(false, "event for unknown token {tok:?}"),
-            }
-        }
-        self.event_list = event_list;
 
         for completion in completions.drain(..) {
             self.handle_completion(completion);
@@ -714,6 +669,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
 
         // Drain disk I/O responses.
         let mut released = Vec::new();
+        let mut opened_files = Vec::new();
         if let Some(ref rx) = self.driver.disk_io_rx {
             while let Ok(response) = rx.try_recv() {
                 // The operation is done: it no longer counts against its
@@ -752,6 +708,13 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                         // queued on it has dropped its hold, or when the
                         // worker exits.
                         fds[file_index as usize] = Some(std::sync::Arc::new(opened));
+                        // A backend that runs file operations takes a
+                        // duplicate for the reads and writes it can run.
+                        if self.driver.backend_files
+                            && let Some(fd) = fds[file_index as usize].clone()
+                        {
+                            opened_files.push((kind, file_index, fd));
+                        }
                         // Convert to success (0) for the open future.
                         self.executor.wake_disk_io(response.key, 0);
                     } else {
@@ -769,38 +732,8 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                     .wake_disk_io_with(response.key, response.result, response.metadata);
             }
         }
-        // Ringkern's ring completions: reads and writes, which the pool
-        // responses above would otherwise carry.
-        #[cfg(all(target_os = "hermit", feature = "ringkern"))]
-        if let Some(ring) = self.driver.kernel_ring.as_mut()
-            && (ring.has_in_flight() || !ring.armed)
-        {
-            let mut done = Vec::new();
-            // `reap` fails only for arguments this call never passes.
-            if ring.has_in_flight() {
-                let _ = ring.reap(&mut done, false);
-            }
-            let fd = ring.fd();
-            let rearm = !ring.armed;
-            ring.armed = true;
-            for (key, result) in done {
-                if let Some(subsystem) = self.driver.disk_io_in_flight.remove(&key) {
-                    self.driver.disk_io_counts[subsystem as usize] -= 1;
-                }
-                self.driver.disk_io_borrowing.remove(&key);
-                released.extend(self.driver.write_orders.end_write(key));
-                self.executor.wake_disk_io_with(key, result, None);
-            }
-            // mio's poll selector drops a descriptor's interest once it
-            // reports it. The reap above came first, and the descriptor stays
-            // readable while completions wait, so none is missed.
-            if rearm {
-                let _ = self.driver.backend.registry().reregister(
-                    &mut super::SourceFd(&fd),
-                    super::kernel_ring::RING_TOKEN,
-                    mio::Interest::READABLE,
-                );
-            }
+        for (kind, file_index, fd) in opened_files {
+            self.driver.offer_file_to_backend(kind, file_index, &fd);
         }
         for (key, work) in released {
             self.send_released_fsync(key, work);
@@ -1222,9 +1155,12 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 .driver
                 .complete_shutdown(conn_index, payload, completion.result),
             UD_CONNECT => self.complete_connect(conn_index, payload, completion.result),
+            UD_UDP_RECV => self.complete_udp_recv(payload as usize, completion.result),
+            UD_SOCKOPT => self.complete_sock_opt(conn_index, payload, completion.result),
+            UD_DISK => self.complete_disk(payload, completion.result),
             // Nothing waits on a `Close`: `finish_close` has released the
-            // slot.
-            UD_CLOSE => {}
+            // slot, and a file's or UDP socket's handle is gone.
+            UD_CLOSE | UD_FILE_CLOSE => {}
             _ => debug_assert!(false, "unknown completion {completion:?}"),
         }
     }
@@ -1451,144 +1387,95 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         self.abort_connection(conn_index, e);
     }
 
-    /// Handle a UDP socket becoming readable: drain datagrams into the
-    /// executor's recv queue and wake the waiting task.
-    fn handle_udp_readable(&mut self, udp_index: u32) {
-        // GRO is Linux-only; elsewhere `udp_gro` is inert and we always take
-        // the plain `recv_from` path below.
-        #[cfg(target_os = "linux")]
-        if self.driver.udp_gro {
-            self.handle_udp_readable_gro(udp_index);
+    /// UDP socket `idx`'s `RecvFrom` completed: queue the datagram for its
+    /// receiver, or drop it when the queue is full, and arm the next
+    /// receive. An error goes through [`udp_drain_action`]: a one-shot ICMP
+    /// error or `EINTR` arms the next receive at once, since datagrams may
+    /// be queued behind it; any other error, or a run of
+    /// [`MAX_DRAIN_ERRORS`], is logged and arms it after
+    /// [`UDP_RECV_RETRY`], so an error the socket returns on every call
+    /// does not spin the worker. A `-ECANCELED` or `-EBADF` is the
+    /// socket's `Close` at exit, and arms nothing.
+    fn complete_udp_recv(&mut self, idx: usize, result: i32) {
+        if idx >= self.driver.udp_sockets.len() {
             return;
         }
-        let idx = udp_index as usize;
-        let socket = &self.driver.udp_sockets[idx];
-        let mut buf = [0u8; 65536];
-        // Errors read since the last datagram; see `udp_drain_action`.
-        let mut errors = 0u32;
-
-        loop {
-            match socket.recv_from(&mut buf) {
-                Ok((n, peer)) => {
-                    errors = 0;
-                    metrics::UDP.increment(metrics::udp::DATAGRAMS_RECEIVED);
-                    if self.executor.udp_recv_queues[idx].len()
-                        >= self.executor.udp_recv_queue_capacity
-                    {
-                        // Drop on the floor — see io_uring backend for
-                        // rationale.
-                        metrics::UDP.increment(metrics::udp::DATAGRAMS_DROPPED);
-                    } else {
-                        let data = buf[..n].to_vec();
-                        self.executor.udp_recv_queues[idx].push_back(
-                            crate::runtime::PendingUdpDatagram {
-                                peer,
-                                buf: crate::runtime::PendingUdpBuf::Owned(data),
-                                recv_at: std::time::Instant::now(),
-                                segment_size: 0,
-                                consumed: 0,
-                            },
-                        );
-                        self.executor.wake_udp_recv(udp_index);
-                    }
+        if result == -libc::ECANCELED || result == -libc::EBADF {
+            self.driver.take_udp_datagram(idx, result);
+            return;
+        }
+        if result < 0 {
+            self.driver.take_udp_datagram(idx, result);
+            let e = io::Error::from_raw_os_error(-result);
+            let errors = self.driver.udp_sockets[idx].errors;
+            match udp_drain_action(&e, errors) {
+                DrainAction::Retry | DrainAction::Skip => {
+                    self.driver.udp_sockets[idx].errors = errors + 1;
+                    self.driver.arm_udp_recv(idx);
                 }
-                Err(e) => match udp_drain_action(&e, errors) {
-                    DrainAction::Retry | DrainAction::Skip => {
-                        errors += 1;
-                        continue;
+                DrainAction::Stop => {
+                    if self.driver.udp_log_due(idx) {
+                        log_udp_drain_error(idx as u32, &e);
                     }
-                    DrainAction::Stop => {
-                        log_udp_drain_error(udp_index, &e);
-                        break;
-                    }
-                },
+                    self.driver.udp_sockets[idx].errors = 0;
+                    self.driver
+                        .retry_udp_recv_at(idx, Instant::now() + UDP_RECV_RETRY);
+                }
             }
+            return;
+        }
+        self.driver.udp_sockets[idx].errors = 0;
+        if let Some((data, peer, segment_size)) = self.driver.take_udp_datagram(idx, result) {
+            metrics::UDP.increment(metrics::udp::DATAGRAMS_RECEIVED);
+            if self.executor.udp_recv_queues[idx].len() >= self.executor.udp_recv_queue_capacity {
+                // Drop on the floor, as the io_uring backend does.
+                metrics::UDP.increment(metrics::udp::DATAGRAMS_DROPPED);
+            } else {
+                self.executor.udp_recv_queues[idx].push_back(crate::runtime::PendingUdpDatagram {
+                    peer,
+                    buf: crate::runtime::PendingUdpBuf::Owned(data),
+                    recv_at: std::time::Instant::now(),
+                    segment_size: segment_size.into(),
+                    consumed: 0,
+                });
+                self.executor.wake_udp_recv(idx as u32);
+            }
+        }
+        self.driver.arm_udp_recv(idx);
+    }
+
+    /// The `SockOpt` of `conn_index`'s `send_buffer_size` future completed:
+    /// keep the result for the future and wake its task. A future dropped
+    /// meanwhile left no task, and the result is dropped.
+    fn complete_sock_opt(&mut self, conn_index: u32, generation: u32, result: i32) {
+        let Some(read) = self.driver.send_buf_reads.get_mut(conn_index as usize) else {
+            return;
+        };
+        if !read.in_flight || read.generation != generation {
+            return;
+        }
+        read.in_flight = false;
+        if let Some(task) = read.task {
+            read.result = Some(result);
+            self.executor.wake_task(task);
         }
     }
 
-    /// GRO variant of [`handle_udp_readable`]: `recvmsg` with a control
-    /// buffer so the kernel can report the `UDP_GRO` segment size. The
-    /// coalesced payload is stored whole; the shared drain path splits it.
-    #[cfg(target_os = "linux")]
-    fn handle_udp_readable_gro(&mut self, udp_index: u32) {
-        use std::os::fd::AsRawFd;
-        let idx = udp_index as usize;
-        let fd = self.driver.udp_sockets[idx].as_raw_fd();
-        // Hold a full coalesced datagram (~64 KiB) plus headroom.
-        let mut buf = [0u8; 1 << 16];
-        let mut control = [0u8; crate::backend::udp_gro::UDP_GRO_CMSG_LEN];
-        // Errors read since the last datagram; see `udp_drain_action`.
-        let mut errors = 0u32;
-
-        loop {
-            let mut name: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
-            let mut iov = libc::iovec {
-                iov_base: buf.as_mut_ptr() as *mut libc::c_void,
-                iov_len: buf.len(),
-            };
-            let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-            msg.msg_name = &mut name as *mut _ as *mut libc::c_void;
-            msg.msg_namelen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-            msg.msg_iov = &mut iov;
-            msg.msg_iovlen = 1;
-            msg.msg_control = control.as_mut_ptr() as *mut libc::c_void;
-            msg.msg_controllen = control.len() as _;
-
-            // Through `try_io`, so mio's poll selector restores READABLE when
-            // the call returns `WouldBlock` (`MIO_POLL_SELECTOR`).
-            let n = match self.driver.udp_sockets[idx].try_io(|| {
-                let n = unsafe { libc::recvmsg(fd, &mut msg, 0) };
-                if n < 0 {
-                    Err(io::Error::last_os_error())
-                } else {
-                    Ok(n as usize)
-                }
-            }) {
-                Ok(n) => {
-                    errors = 0;
-                    n
-                }
-                Err(e) => match udp_drain_action(&e, errors) {
-                    DrainAction::Retry | DrainAction::Skip => {
-                        errors += 1;
-                        continue;
-                    }
-                    DrainAction::Stop => {
-                        log_udp_drain_error(udp_index, &e);
-                        break;
-                    }
-                },
-            };
-            let peer = match crate::backend::sockaddr_to_socket_addr(&name, msg.msg_namelen) {
-                Some(p) => p,
-                None => continue,
-            };
-            metrics::UDP.increment(metrics::udp::DATAGRAMS_RECEIVED);
-            if self.executor.udp_recv_queues[idx].len() >= self.executor.udp_recv_queue_capacity {
-                metrics::UDP.increment(metrics::udp::DATAGRAMS_DROPPED);
-                continue;
-            }
-            // MSG_CTRUNC means we lost the cmsg but the payload is intact —
-            // treat it as a single datagram rather than dropping it.
-            let segment_size = if msg.msg_flags & libc::MSG_CTRUNC == 0 && msg.msg_controllen > 0 {
-                // `msg_controllen` is `size_t` on Linux (cast redundant) but
-                // `socklen_t` (u32) on macOS (cast required) — allow the
-                // platform-conditional cast so both clippy jobs pass.
-                #[allow(clippy::unnecessary_cast)]
-                let clen = msg.msg_controllen as usize;
-                crate::backend::udp_gro::parse_segment_size(&control[..clen]).unwrap_or(0)
-            } else {
-                0
-            };
-            let data = buf[..n].to_vec();
-            self.executor.udp_recv_queues[idx].push_back(crate::runtime::PendingUdpDatagram {
-                peer,
-                buf: crate::runtime::PendingUdpBuf::Owned(data),
-                recv_at: std::time::Instant::now(),
-                segment_size,
-                consumed: 0,
-            });
-            self.executor.wake_udp_recv(udp_index);
+    /// A `Read` or `Write` the backend ran completed: account for it as a
+    /// pool response is, release the fsyncs held behind a write, and wake
+    /// its waiter.
+    fn complete_disk(&mut self, slot: u32, result: i32) {
+        let Some(key) = self.driver.take_disk_slot(slot) else {
+            return;
+        };
+        if let Some(subsystem) = self.driver.disk_io_in_flight.remove(&key) {
+            self.driver.disk_io_counts[subsystem as usize] -= 1;
+        }
+        self.driver.disk_io_borrowing.remove(&key);
+        let released = self.driver.write_orders.end_write(key);
+        self.executor.wake_disk_io_with(key, result, None);
+        for (key, work) in released {
+            self.send_released_fsync(key, work);
         }
     }
 
@@ -1658,8 +1545,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 .close_notify_deadline
                 .is_some_and(|deadline| std::time::Instant::now() >= deadline);
             let outstanding = self.driver.close_waits_for_sends(idx);
-            let done =
-                !outstanding || aborted || deadline_passed || self.driver.stream_fd(idx).is_none();
+            let done = !outstanding || aborted || deadline_passed || !self.driver.has_stream(idx);
             if !done {
                 i += 1;
                 continue;
@@ -1822,6 +1708,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             self.driver.handshake_deadlines.next_deadline(),
             self.driver.next_connect_deadline(),
             self.driver.next_close_deadline(),
+            self.driver.next_udp_retry(),
         ]
         .into_iter()
         .flatten()
@@ -2055,35 +1942,35 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     }
 }
 
-/// What a UDP drain loop does with a `recv_from` / `recvmsg` error.
+/// What a UDP socket does after its `RecvFrom` fails.
 #[derive(Debug, PartialEq, Eq)]
 enum DrainAction {
-    /// End the drain.
+    /// Arm the next receive after [`UDP_RECV_RETRY`].
     Stop,
-    /// Repeat the receive: the call was interrupted before it took anything.
+    /// Arm the next receive at once: the call was interrupted before it
+    /// took anything.
     Retry,
-    /// Read on: the error reports an earlier event, not the state of the
-    /// socket, and datagrams may be queued behind it.
+    /// Arm the next receive at once: the error reports an earlier event,
+    /// not the state of the socket, and datagrams may be queued behind it.
     Skip,
 }
 
-/// Decides what a UDP drain does with `e`.
+/// Decides what a UDP socket does after its `RecvFrom` fails with `e`.
 ///
-/// Readiness is edge-triggered, so ending a drain while datagrams are queued
-/// leaves them unread until another datagram arrives. A connected UDP socket
-/// reports a hard ICMP error once, on the next receive, and that receive takes
-/// no datagram (Linux clears `sk_err` as it reports it), so the drain skips
-/// the errnos Linux's `udp_err` and `__udp6_lib_err` set for one:
-/// `ECONNREFUSED` (port unreachable), `EHOSTUNREACH`, `ENETUNREACH`,
-/// `ENOPROTOOPT` (protocol unreachable), `EHOSTDOWN`, `ENONET` (Linux and
-/// Hermit),
-/// `EPROTO` (parameter problem), `EMSGSIZE` (fragmentation needed, with path
-/// MTU discovery on) and `EACCES` (IPv6 administratively prohibited). `EINTR`
-/// is retried. Any other error ends the drain: skipping a persistent error
-/// such as `EBADF` or `ENOMEM` would spin the worker.
+/// A connected UDP socket reports a hard ICMP error once, on the next
+/// receive, and that receive takes no datagram (Linux clears `sk_err` as it
+/// reports it), so the errnos Linux's `udp_err` and `__udp6_lib_err` set for
+/// one arm the next receive at once: `ECONNREFUSED` (port unreachable),
+/// `EHOSTUNREACH`, `ENETUNREACH`, `ENOPROTOOPT` (protocol unreachable),
+/// `EHOSTDOWN`, `ENONET` (Linux and Hermit), `EPROTO` (parameter problem),
+/// `EMSGSIZE` (fragmentation needed, with path MTU discovery on) and
+/// `EACCES` (IPv6 administratively prohibited). `EINTR` is retried. Any
+/// other error delays the next receive: arming it at once after a
+/// persistent error such as `ENOMEM` would spin the worker.
 ///
-/// `errors` counts the errors the drain has read since its last datagram.
-/// At [`MAX_DRAIN_ERRORS`] the drain ends whatever the error: each one-shot
+/// `errors` counts the errors the socket has read since its last datagram
+/// or its last delay after a `Stop` error. When it is [`MAX_DRAIN_ERRORS`]
+/// or more, the next receive is delayed whatever the error: each one-shot
 /// ICMP error needs its own ICMP message, so a longer run is an error the
 /// socket returns on every call, such as the `EACCES` a security module
 /// that denies the read returns from `security_socket_recvmsg`.
@@ -2100,8 +1987,9 @@ fn udp_drain_action(e: &io::Error, errors: u32) -> DrainAction {
     }
 }
 
-/// Errors a UDP drain reads with no datagram between them before it ends;
-/// see [`udp_drain_action`].
+/// Receive errors in a row, with no datagram or delay after a `Stop` error
+/// between them, before the next error delays the receive; see
+/// [`udp_drain_action`].
 const MAX_DRAIN_ERRORS: u32 = 16;
 
 /// Whether `errno` is one a connected UDP socket reports for a hard ICMP
@@ -2124,10 +2012,13 @@ fn is_icmp_error(errno: i32) -> bool {
     )
 }
 
-/// Logs the error that ended a UDP drain. `WouldBlock` is the normal end.
+/// Logs the error that delayed a UDP socket's next receive.
 fn log_udp_drain_error(udp_index: u32, e: &io::Error) {
     if e.kind() != io::ErrorKind::WouldBlock {
-        log::warn!("udp socket {udp_index}: receive failed, drain stopped: {e}");
+        log::warn!(
+            "udp socket {udp_index}: receive failed, next receive in {} ms: {e}",
+            UDP_RECV_RETRY.as_millis()
+        );
     }
 }
 
@@ -2148,7 +2039,7 @@ mod tests {
 
     use crate::backend::completion_backend::F_WAITED;
     use crate::backend::mio::driver::tests::{
-        attach_backend_conn, attach_backend_conn_with, attach_conn, token,
+        attach_backend_conn, attach_backend_conn_with, attach_conn, set_socket_buf, token,
     };
     use crate::config::ConfigBuilder;
 
@@ -2227,9 +2118,8 @@ mod tests {
 
     /// Build an event loop with no acceptor and no optional subsystems.
     ///
-    /// `prepare_run` is deliberately not called (it only registers Ringkern's
-    /// completion ring, on Hermit with the `ringkern` feature, which nothing
-    /// here uses). As in `driver::tests::test_driver`,
+    /// `prepare_run` is not called; it does nothing on mio. As in
+    /// `driver::tests::test_driver`,
     /// the returned `WakeHandle` must stay bound for the loop's lifetime.
     fn test_loop(config: &Config) -> (AsyncEventLoop<NoopHandler>, crate::wakeup::WakeHandle) {
         test_loop_with_accept(config, None)
@@ -4653,6 +4543,183 @@ mod tests {
         el.executor.ready_queue.push_back(idx | STANDALONE_BIT);
         el.poll_ready_tasks();
         (seen, idx | STANDALONE_BIT)
+    }
+
+    /// `send_buffer_size` reads `SO_SNDBUF` through the backend's `SockOpt`:
+    /// the task parks after its first poll, the completion wakes it, and it
+    /// resolves with the value the socket reports. A second read after the
+    /// option changed returns the new value. Catches a completion that does
+    /// not wake the task, keeps no result, or a value cached on the
+    /// connection.
+    #[test]
+    fn send_buffer_size_reads_the_option_through_the_backend() {
+        type Seen = std::rc::Rc<std::cell::Cell<Option<io::Result<usize>>>>;
+        let read = |el: &mut AsyncEventLoop<NoopHandler>, ctx: ConnCtx| -> usize {
+            let seen: Seen = std::rc::Rc::new(std::cell::Cell::new(None));
+            let record = seen.clone();
+            let idx = el
+                .executor
+                .standalone_slab
+                .spawn(Box::pin(async move {
+                    record.set(Some(ctx.send_buffer_size().await));
+                }))
+                .expect("a free standalone slot");
+            el.executor.ready_queue.push_back(idx | STANDALONE_BIT);
+            el.poll_ready_tasks();
+            let pending = seen.take();
+            assert!(
+                pending.is_none(),
+                "resolved before its completion: {pending:?}"
+            );
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                assert!(Instant::now() < deadline, "send_buffer_size never resolved");
+                el.wait_for_io(Some(Duration::from_millis(10)))
+                    .expect("wait_for_io");
+                el.executor.collect_wakeups();
+                el.poll_ready_tasks();
+                if let Some(result) = seen.take() {
+                    return result.expect("send_buffer_size");
+                }
+            }
+        };
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, _client) = attach_conn(&mut el.driver);
+        let ctx = ConnCtx::new(conn_index, el.driver.connections.generation(conn_index));
+        let fd = el.driver.stream_fd(conn_index as usize).expect("an fd");
+        let sndbuf = |fd| {
+            let mut value: libc::c_int = 0;
+            let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            // SAFETY: `value` and `len` outlive the call.
+            let rc = unsafe {
+                libc::getsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_SNDBUF,
+                    (&raw mut value).cast(),
+                    &mut len,
+                )
+            };
+            assert_eq!(rc, 0);
+            value as usize
+        };
+        let first = read(&mut el, ctx);
+        assert_eq!(first, sndbuf(fd));
+        set_socket_buf(fd, libc::SO_SNDBUF, (first / 4 + 4096) as libc::c_int);
+        let want = sndbuf(fd);
+        assert_ne!(want, first, "the option did not change");
+        assert_eq!(read(&mut el, ctx), want);
+    }
+
+    /// A UDP receive the backend refuses is retried after `UDP_RECV_RETRY`,
+    /// so the socket does not stop receiving.
+    #[test]
+    fn udp_recv_the_backend_refuses_is_retried() {
+        let config = ConfigBuilder::new()
+            .workers(1)
+            .pin_to_core(false)
+            .max_connections(16)
+            .send_pool(4, 64)
+            .no_fs()
+            .udp_bind("127.0.0.1:0".parse().unwrap())
+            .tick_timeout_us(0)
+            .build()
+            .expect("valid test config");
+        let (mut el, _wake) = test_loop(&config);
+        let fd = el.driver.udp_sockets[0].fd;
+        // Fill the backend's in-flight operations. A `SockOpt` completes at
+        // submit and stays in flight until a wait collects it; more than one
+        // on a descriptor breaks contract 3, which this backend tolerates.
+        let mut filled = 0;
+        loop {
+            let op = Op::SockOpt {
+                fd,
+                level: libc::SOL_SOCKET,
+                name: libc::SO_SNDBUF,
+            };
+            // SAFETY: the operation names no memory.
+            if unsafe {
+                el.driver
+                    .backend
+                    .submit(op, encode_user_data(UD_CLOSE, 0, 0))
+            }
+            .is_err()
+            {
+                break;
+            }
+            filled += 1;
+            assert!(filled < 100_000, "the backend never refused");
+        }
+        el.driver.arm_udp_recv(0);
+        let at = el
+            .driver
+            .next_udp_retry()
+            .expect("a refused receive was not retried");
+        // Collect the filler; the loop ignores `UD_CLOSE` completions.
+        el.wait_for_io(Some(Duration::ZERO)).expect("wait_for_io");
+        while Instant::now() < at {
+            std::thread::sleep(at - Instant::now());
+        }
+        el.fire_deadlines();
+        assert_eq!(el.driver.next_udp_retry(), None, "not armed when due");
+    }
+
+    /// A UDP receive that fails with a one-shot ICMP error arms the next
+    /// receive at once; any other error, or a run of more than
+    /// `MAX_DRAIN_ERRORS`, delays it by `UDP_RECV_RETRY`, which bounds the
+    /// loop's wait, so an error the socket returns on every call does not
+    /// spin the worker.
+    #[test]
+    fn udp_recv_error_delays_the_next_receive_unless_one_shot() {
+        let config = ConfigBuilder::new()
+            .workers(1)
+            .pin_to_core(false)
+            .max_connections(16)
+            .send_pool(4, 64)
+            .no_fs()
+            .udp_bind("127.0.0.1:0".parse().unwrap())
+            // No tick, so only the retry bounds the wait.
+            .tick_timeout_us(0)
+            .build()
+            .expect("valid test config");
+        let (mut el, _wake) = test_loop(&config);
+        let idle = el.compute_poll_timeout();
+        assert!(
+            idle.is_none_or(|t| t > UDP_RECV_RETRY),
+            "the idle wait is already bounded: {idle:?}"
+        );
+        el.complete_udp_recv(0, -libc::ECONNREFUSED);
+        assert_eq!(el.driver.next_udp_retry(), None, "a one-shot error waited");
+        let before = Instant::now();
+        el.complete_udp_recv(0, -libc::ENOMEM);
+        let at = el.driver.next_udp_retry().expect("ENOMEM re-armed at once");
+        assert!(at >= before + UDP_RECV_RETRY, "waited less than the retry");
+        let wait = el.compute_poll_timeout();
+        assert!(
+            wait.is_some_and(|t| t <= UDP_RECV_RETRY),
+            "the retry does not bound the wait: {wait:?}"
+        );
+        el.driver.arm_due_udp_recvs(at - Duration::from_millis(1));
+        assert_eq!(el.driver.next_udp_retry(), Some(at), "armed before due");
+        while Instant::now() < at {
+            std::thread::sleep(at - Instant::now());
+        }
+        el.fire_deadlines();
+        assert_eq!(el.driver.next_udp_retry(), None, "not armed when due");
+        for _ in 0..MAX_DRAIN_ERRORS {
+            el.complete_udp_recv(0, -libc::ECONNREFUSED);
+        }
+        assert_eq!(
+            el.driver.next_udp_retry(),
+            None,
+            "fewer than the cap waited"
+        );
+        el.complete_udp_recv(0, -libc::ECONNREFUSED);
+        assert!(
+            el.driver.next_udp_retry().is_some(),
+            "a run past the cap re-armed at once"
+        );
     }
 
     /// `abort` wakes a gate waiting in another task: with no event on the
