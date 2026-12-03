@@ -1,7 +1,7 @@
 # 2026-11: Audit of the send and receive paradigms
 
-- **Status:** open — 28 confirmed findings (F1 to F28), 10 plausible (PL1 to PL10), 23 documentation findings (D1 to D23) and 18 design limitations put to the owner as questions (L1 to L18). Fixed, chosen by the owner from this record: F1 (#849), F2 (#850), PL10 (#886; its trailing open item closed by #903), and L18 answered with a handshake timeout (#868); F27, F28, L18 and PL10 were found while reviewing those fixes. Fixed later, citing this record: F3 (#1010), F27 and F28 (#1012), F4 and L10 (0.7.0-alpha.189: `SendGuard::as_bytes` replaces `as_ptr_len`, read after the guard is stored in its slab entry), F6 (#1008); after the f03eb85d reconciliation, F21 (#1035) and F17, F18 and D23 item 1's rustdoc half (#1036), F24 and D14 (#1038), PL4 (#1039). Fixed by PRs that did not cite this record: F5 (#928), F8 (#857), F14 (#921), D4 (#965), PL8 (#1028). No longer applies: D7 (`send_chain` removed, #986); F12, F13, D15 as written, and the plaintext halves of L4 and L5 (mio's receive rework, #1026). Partly fixed or partly removed: F15 (#921, #925), F22 (#965, #986), F24 (#965; completed by #1038), F26 (#952, #986, #1016; test name open), D19 (#952), PL6 (#954), D1 (#921, #925, #955), D5 (#986), D18 (#1006), D23 (#1006, #1007). Reconciled against `main` at 146025cc on 2026-11-15, at 97597ea8 on 2026-11-22, at b826b824 (#1016) on 2026-11-24 and at f03eb85d on 2026-12-03, by reading. Open at f03eb85d: 16 confirmed findings, 8 plausible, 21 documentation findings and L1 to L9, L11 to L17, with no owner decision recorded on the limitations; the io_uring arm of F23 and PL6's trigger need a Linux run. The invariant list was confirmed by three agents, not agreed line by line with the owner
-- **Span:** 2026-11-09 to 2026-11-10 · tree 6851de26 (`main`, 0.7.0-alpha.68) · PRs: #849 (F1), #850 (F2), #868 (L18), #886 (PL10); without citing this record: #857 (F8), #921 (F14; F15 and D1 in part), #925 (F15 and D1 in part), #955 (D1 in part), #928 (F5), #952 (F26 and D19 in part), #954 (PL6 in part), #903 (PL10's open item), #965 (D4; F22 and F24 in part), #986 (D7; F22, F26 and D5 in part), #1028 (PL8), #1026 (F12, F13, D15; L4 and L5 in part), #1007 (D23 in part); citing it: #1006 (D18 and D23 in part), #1008 (F6), #1010 (F3), #1012 (F27, F28), #1016 (F4, L10, F26's adds), #1035 (F21), #1036 (F17, F18, D23 in part), #1038 (F24, D14), #1039 (PL4) · reconciled 2026-11-15 at 146025cc, 2026-11-22 at 97597ea8, 2026-11-24 at b826b824 (#1016) and 2026-12-03 at f03eb85d
+- **Status:** open — 28 confirmed findings (F1 to F28), 10 plausible (PL1 to PL10), 23 documentation findings (D1 to D23) and 18 design limitations put to the owner as questions (L1 to L18). Fixed, chosen by the owner from this record: F1 (#849), F2 (#850), PL10 (#886; its trailing open item closed by #903), and L18 answered with a handshake timeout (#868); F27, F28, L18 and PL10 were found while reviewing those fixes. Fixed later, citing this record: F3 (#1010), F27 and F28 (#1012), F4 and L10 (0.7.0-alpha.189: `SendGuard::as_bytes` replaces `as_ptr_len`, read after the guard is stored in its slab entry), F6 (#1008); after the f03eb85d reconciliation, F21 (#1035) and F17, F18 and D23 item 1's rustdoc half (#1036), F24 and D14 (#1038), PL4 (#1039), L12 (#1040). Fixed by PRs that did not cite this record: F5 (#928), F8 (#857), F14 (#921), D4 (#965), PL8 (#1028). No longer applies: D7 (`send_chain` removed, #986); F12, F13, D15 as written, and the plaintext halves of L4 and L5 (mio's receive rework, #1026). Partly fixed or partly removed: F15 (#921, #925), F22 (#965, #986), F24 (#965; completed by #1038), F26 (#952, #986, #1016; test name open), D19 (#952), PL6 (#954), D1 (#921, #925, #955), D5 (#986), D18 (#1006), D23 (#1006, #1007). Reconciled against `main` at 146025cc on 2026-11-15, at 97597ea8 on 2026-11-22, at b826b824 (#1016) on 2026-11-24 and at f03eb85d on 2026-12-03, by reading. Open at f03eb85d: 16 confirmed findings, 8 plausible, 21 documentation findings and L1 to L9, L11 to L17 (L12 since fixed), with no owner decision recorded on the limitations; the io_uring arm of F23 and PL6's trigger need a Linux run. The invariant list was confirmed by three agents, not agreed line by line with the owner
+- **Span:** 2026-11-09 to 2026-11-10 · tree 6851de26 (`main`, 0.7.0-alpha.68) · PRs: #849 (F1), #850 (F2), #868 (L18), #886 (PL10); without citing this record: #857 (F8), #921 (F14; F15 and D1 in part), #925 (F15 and D1 in part), #955 (D1 in part), #928 (F5), #952 (F26 and D19 in part), #954 (PL6 in part), #903 (PL10's open item), #965 (D4; F22 and F24 in part), #986 (D7; F22, F26 and D5 in part), #1028 (PL8), #1026 (F12, F13, D15; L4 and L5 in part), #1007 (D23 in part); citing it: #1006 (D18 and D23 in part), #1008 (F6), #1010 (F3), #1012 (F27, F28), #1016 (F4, L10, F26's adds), #1035 (F21), #1036 (F17, F18, D23 in part), #1038 (F24, D14), #1039 (PL4), #1040 (L12) · reconciled 2026-11-15 at 146025cc, 2026-11-22 at 97597ea8, 2026-11-24 at b826b824 (#1016) and 2026-12-03 at f03eb85d
 
 ## Goal
 
@@ -910,8 +910,7 @@ Fixed by #1036 (2026-12-03, after the f03eb85d reconciliation), as proposed:
 a socket, and `bind` fails with `EADDRINUSE` on any other file. The
 `bind_unix` rustdoc says so. `tests/echo.rs`
 `bind_unix_does_not_delete_a_regular_file` fails with an unconditional
-unlink. L12 (whether to unlink a socket at all) has no owner decision; the
-socket file is still not removed at shutdown.
+unlink. L12 was decided and fixed by #1040; see L12.
 
 ### F19 — On mio a send waiting on a Unix peer is not failed when the peer shuts down (mio; counterpart of UX2 and UX3). Confirmed (run).
 
@@ -1701,6 +1700,27 @@ reading otherwise.
 - **L12** `bind_unix` removes any non-directory file at the path (F18) and
   leaves the socket file at shutdown. Should it refuse a non-socket, and
   should shutdown remove the file?
+
+  Owner decision (2026-12-03): keep removing a stale socket, never take a
+  live one, and remove the runtime's own file when it stops accepting.
+  Fixed by #1040. `create_unix_listener` makes a nonblocking `connect(2)` to
+  an existing socket (`probe_unix_socket`): a connection, or `EAGAIN` (a
+  full backlog on Linux), fails the launch with `AddrInUse`; `ECONNREFUSED`
+  removes the file; anything else leaves it for `bind`. The probe is
+  nonblocking because a blocking connect waits on a full Linux backlog; the
+  `EAGAIN` result was measured on 6.8, 6.12 and 7.3 (SystemsLab context
+  01a23d6b-cbc6-7021-2c2c-5a254bcee492). A listener that refuses counts as
+  stale: on macOS one with a full backlog (measured on macOS: every connect
+  after the first refused), and one bound with `defer_listen` not yet
+  opened. `ListenerSockets` records the file's device and inode after
+  `bind`, and `shut_down` (runtime shutdown, `stop_accepting`, acceptor
+  exit, launch rollback) removes the path only if they still match. Tests
+  in `tests/echo.rs`: `bind_unix_does_not_take_a_live_socket`,
+  `bind_unix_replaces_a_stale_socket`,
+  `bind_unix_removes_its_socket_at_shutdown` and
+  `bind_unix_keeps_a_replacement_socket_at_shutdown` each fail with their
+  part reverted (mio); `bind_unix_does_not_take_a_socket_with_a_full_backlog`
+  is Linux only and was not run locally.
 - **L13** UDP `send_to` returns `Ok(())` at submission. A send the kernel
   then fails moves `SEND_ERRORS` and nothing else
   (`uring/event_loop.rs:4171–4172`); `DATAGRAMS_SENT` was already counted.
@@ -2266,7 +2286,7 @@ findings are unaffected.
 | L9 | Open | `on_udp_recv_ended` re-arms on any errno other than `ECANCELED` or `ENOBUFS` (`backend/uring/driver.rs:3484–3492`) |
 | L10 | Fixed, #1016 | 2026-11-24 section |
 | L11 | Open | connected UDP sockets are armed with `RecvUdp` (`backend/uring/driver.rs:3543–3547`) |
-| L12 | Open | as F18 (`worker.rs:3335–3337`) |
+| L12 | Fixed, #1040 | probe before removing; own file removed when the acceptor exits |
 | L13 | Open | `DATAGRAMS_SENT` counted at submit (`backend/uring/driver.rs:3416–3418`) |
 | L14 | Open | each `udp_send_to` is its own SQE with no link or queue (`backend/uring/driver.rs:3342–3480`) |
 | L15 | Open | `runtime/io.rs:6865–6866` still recommends sending, through `split`, from inside `with_datagram`; `docs/send-writer-design.md:314` says it has not been checked |
