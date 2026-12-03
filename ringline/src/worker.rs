@@ -582,7 +582,9 @@ impl Runtime {
     /// when its acceptor exits: on Linux, for a TCP listener, the kernel
     /// resets the connections in its backlog and refuses new ones. A listener
     /// from [`RinglineBuilder::bind_fd`] keeps listening, and new connections
-    /// wait in its backlog for another process that holds the socket.
+    /// wait in its backlog for another process that holds the socket. The
+    /// socket file of a `bind_unix` listener is removed, if the path still
+    /// names it.
     ///
     /// With the `unstable-accept` feature in `AcceptMode::Merged`, the
     /// workers' listeners are shut down with `SHUT_RD`, and a connection a
@@ -1105,8 +1107,9 @@ impl Drop for Runtime {
         // `shutdown()` is idempotent:
         //   * `shutdown_flag.store(true)` is monotonic — a second store
         //     is a no-op.
-        //   * `ListenerSockets::shut_down` only sets a socket option and
-        //     calls `shutdown(SHUT_RD)`, both of which can repeat.
+        //   * `ListenerSockets::shut_down` sets a socket option, calls
+        //     `shutdown(SHUT_RD)`, and removes a Unix socket file whose
+        //     device and inode still match; all three can repeat.
         //   * `WakeHandle::wake` after the workers have joined goes to an
         //     eventfd (io_uring) or a backend waker (mio) that is still
         //     open but unread, and reports no error.
@@ -1472,8 +1475,21 @@ impl RinglineBuilder {
     /// Set the bind path for a Unix domain socket listener. If not set, no
     /// listener or acceptor thread is created (client-only mode).
     ///
-    /// An existing socket file at the given path is unlinked before binding.
-    /// A file of another type is left in place and the launch fails. A path
+    /// An existing socket file at the given path is removed before binding
+    /// only if nothing is listening on it: the runtime connects to it, and a
+    /// refused connection marks it stale. If the connection succeeds, or on
+    /// Linux fails because the listener's backlog is full, the launch fails
+    /// with `AddrInUse` and the file is left alone. A listener
+    /// that refuses connections counts as stale and its file is removed: on
+    /// macOS, one whose backlog is full; on any platform, one bound with
+    /// [`defer_listen`](RinglineBuilder::defer_listen) that has not been
+    /// opened yet. A file of another type is left in place and the launch
+    /// fails. When the listener's acceptor exits (at [`Runtime::shutdown`],
+    /// [`Runtime::stop_accepting`], or when every worker has exited), the
+    /// runtime removes the socket file it created, provided the path still
+    /// names the same file (same device and inode), so a socket another
+    /// process has since bound at the path is not removed. To replace a
+    /// running server's socket, remove the file before `launch`. A path
     /// longer than `sun_path` allows (103 bytes on macOS, 107 on Linux) fails
     /// with `InvalidInput`.
     pub fn bind_unix(mut self, path: impl AsRef<Path>) -> Self {
@@ -2500,7 +2516,7 @@ impl RinglineBuilder {
                         (ListenerSockets::new(vec![fd]), bound)
                     }),
                     (BindAddr::Unix(path), _) => {
-                        create_unix_listener(&path).map(|fd| (ListenerSockets::new(vec![fd]), None))
+                        create_unix_listener(&path).map(|sockets| (sockets, None))
                     }
                     // Checked by `validate_listeners`. A socket received from
                     // systemd may not be close-on-exec.
@@ -3330,28 +3346,93 @@ pub(crate) fn create_listener(addr: SocketAddr) -> Result<OwnedFd, crate::error:
     Ok(owned)
 }
 
+/// What a connect to an existing Unix socket file showed.
+#[cfg(unix)]
+enum UnixProbe {
+    /// A listener accepted the connection, or has a full backlog.
+    Live,
+    /// The connection was refused: nothing listens on the file.
+    Stale,
+    /// Any other result; the file is left for `bind` to report on.
+    Unknown,
+}
+
+/// Connects a nonblocking `AF_UNIX` stream socket to `storage`. The socket
+/// is nonblocking because a blocking connect to a Linux listener whose
+/// backlog is full waits until the listener accepts; nonblocking, it fails
+/// at once with `EAGAIN`, which counts as live. macOS refuses a connect to a
+/// full backlog with `ECONNREFUSED`, so there a listener with a full backlog
+/// counts as stale.
+#[cfg(unix)]
+fn probe_unix_socket(storage: &libc::sockaddr_storage, addr_len: u32) -> UnixProbe {
+    let Ok(fd) = stream_socket(crate::sys::AF_UNIX) else {
+        return UnixProbe::Unknown;
+    };
+    let raw = fd.as_raw_fd();
+    unsafe {
+        let flags = libc::fcntl(raw, libc::F_GETFL, 0);
+        if flags < 0 || libc::fcntl(raw, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+            return UnixProbe::Unknown;
+        }
+    }
+    let ret = unsafe {
+        libc::connect(
+            raw,
+            storage as *const libc::sockaddr_storage as *const libc::sockaddr,
+            addr_len as libc::socklen_t,
+        )
+    };
+    if ret == 0 {
+        return UnixProbe::Live;
+    }
+    match io::Error::last_os_error().raw_os_error() {
+        Some(libc::ECONNREFUSED) => UnixProbe::Stale,
+        Some(e) if e == libc::EAGAIN || e == libc::EWOULDBLOCK || e == libc::EINPROGRESS => {
+            UnixProbe::Live
+        }
+        _ => UnixProbe::Unknown,
+    }
+}
+
 /// Create a Unix domain socket listener at the given path.
 ///
-/// Unlinks an existing socket file at `path` before binding. A file of any
-/// other type is left in place and `bind` fails with `EADDRINUSE`. A path
-/// that does not fit in `sockaddr_un` fails with `InvalidInput`.
-fn create_unix_listener(path: &Path) -> Result<OwnedFd, crate::error::Error> {
+/// An existing socket file at `path` is removed only when nothing listens on
+/// it: a nonblocking `connect(2)` that fails with `ECONNREFUSED` marks it
+/// stale (`probe_unix_socket`). A connect that succeeds, or fails with
+/// `EAGAIN` (a full backlog on Linux), returns an `AddrInUse` error before
+/// `bind` and removes nothing; any other connect error leaves the file for `bind` to report on.
+/// A file of any other type is left in place and `bind` fails with
+/// `EADDRINUSE`. A path that does not fit in `sockaddr_un` fails with
+/// `InvalidInput`. After `bind`, the file's device and inode are recorded so
+/// that shutdown removes only this socket.
+fn create_unix_listener(path: &Path) -> Result<Arc<ListenerSockets>, crate::error::Error> {
     // Build the address first: an over-long path must fail before anything
     // is unlinked.
     let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
     let addr_len = crate::backend::unix_path_to_sockaddr(path, &mut storage)
         .map_err(crate::error::Error::Io)?;
 
-    // Remove a stale socket file; leave anything else for bind to refuse.
+    // Probe an existing socket file; leave anything else for bind to refuse.
     // Hermit has no `FileTypeExt`, and its `socket(2)` below refuses
-    // `AF_UNIX` (`sys::AF_UNIX`), so nothing is removed there.
+    // `AF_UNIX` (`sys::AF_UNIX`), so nothing is probed or removed there.
     #[cfg(unix)]
     {
         use std::os::unix::fs::FileTypeExt;
         if let Ok(meta) = std::fs::symlink_metadata(path)
             && meta.file_type().is_socket()
         {
-            let _ = std::fs::remove_file(path);
+            match probe_unix_socket(&storage, addr_len) {
+                UnixProbe::Live => {
+                    return Err(crate::error::Error::Io(io::Error::new(
+                        io::ErrorKind::AddrInUse,
+                        format!("a server is listening on {}", path.display()),
+                    )));
+                }
+                UnixProbe::Stale => {
+                    let _ = std::fs::remove_file(path);
+                }
+                UnixProbe::Unknown => {}
+            }
         }
     }
 
@@ -3368,7 +3449,16 @@ fn create_unix_listener(path: &Path) -> Result<OwnedFd, crate::error::Error> {
         return Err(crate::error::Error::Io(io::Error::last_os_error()));
     }
 
-    Ok(fd)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let file_id = std::fs::symlink_metadata(path)
+            .ok()
+            .map(|m| (m.dev(), m.ino()));
+        Ok(ListenerSockets::new_unix(fd, path.to_path_buf(), file_id))
+    }
+    #[cfg(not(unix))]
+    Ok(ListenerSockets::new(vec![fd]))
 }
 
 #[cfg(test)]

@@ -7909,6 +7909,168 @@ fn bind_unix_does_not_delete_a_regular_file() {
     let _ = std::fs::remove_file(&path);
 }
 
+fn stop_and_join(
+    shutdown: ringline::Runtime,
+    handles: Vec<std::thread::JoinHandle<Result<(), ringline::Error>>>,
+) {
+    shutdown.shutdown();
+    for h in handles {
+        h.join().unwrap().unwrap();
+    }
+}
+
+fn unix_test_path(tag: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("rl-{tag}-{}.sock", std::process::id()))
+}
+
+/// A server listening on the path keeps it: the bind fails with `AddrInUse`
+/// and the original listener still accepts.
+#[test]
+fn bind_unix_does_not_take_a_live_socket() {
+    let path = unix_test_path("live");
+    let _ = std::fs::remove_file(&path);
+    let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+
+    let result = RinglineBuilder::new(test_config())
+        .bind_unix(&path)
+        .launch::<AsyncEcho>();
+    match result {
+        Ok((shutdown, handles)) => {
+            stop_and_join(shutdown, handles);
+            panic!("launch took a live server's socket");
+        }
+        Err(ringline::Error::Io(e)) => {
+            assert_eq!(e.kind(), std::io::ErrorKind::AddrInUse, "{e}")
+        }
+        Err(e) => panic!("unexpected error: {e:?}"),
+    }
+    let _client = std::os::unix::net::UnixStream::connect(&path).unwrap();
+    listener.accept().unwrap();
+    drop(listener);
+    let _ = std::fs::remove_file(&path);
+}
+
+/// A listener whose backlog is full is still live: on Linux the probe
+/// fails with `EAGAIN` at once instead of waiting for an accept, and the
+/// launch fails with `AddrInUse`. (macOS refuses such a connect, so the file
+/// counts as stale there.)
+#[cfg(target_os = "linux")]
+#[test]
+fn bind_unix_does_not_take_a_socket_with_a_full_backlog() {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    let path = unix_test_path("full");
+    let _ = std::fs::remove_file(&path);
+    let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    // Linux applies a second listen(2) to the backlog.
+    assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+    let mut held = Vec::new();
+    loop {
+        let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_NONBLOCK, 0) };
+        assert!(fd >= 0);
+        let c = unsafe { std::os::unix::net::UnixStream::from_raw_fd(fd) };
+        let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        for (d, b) in addr
+            .sun_path
+            .iter_mut()
+            .zip(path.as_os_str().as_encoded_bytes())
+        {
+            *d = *b as libc::c_char;
+        }
+        let ret = unsafe {
+            libc::connect(
+                fd,
+                &addr as *const libc::sockaddr_un as *const libc::sockaddr,
+                std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
+            )
+        };
+        if ret != 0 {
+            assert_eq!(
+                io::Error::last_os_error().raw_os_error(),
+                Some(libc::EAGAIN)
+            );
+            break;
+        }
+        held.push(c);
+        assert!(held.len() < 16, "backlog never filled");
+    }
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let launch_path = path.clone();
+    std::thread::spawn(move || {
+        let result = RinglineBuilder::new(test_config())
+            .bind_unix(&launch_path)
+            .launch::<AsyncEcho>();
+        let _ = tx.send(result.map(|(shutdown, handles)| stop_and_join(shutdown, handles)));
+    });
+    match rx.recv_timeout(Duration::from_secs(10)) {
+        Ok(Ok(())) => panic!("launch took the socket of a listener with a full backlog"),
+        Ok(Err(ringline::Error::Io(e))) => {
+            assert_eq!(e.kind(), std::io::ErrorKind::AddrInUse, "{e}")
+        }
+        Ok(Err(e)) => panic!("unexpected error: {e:?}"),
+        Err(_) => panic!("launch waited on the probe connect"),
+    }
+    assert!(path.exists());
+    drop(held);
+    drop(listener);
+    let _ = std::fs::remove_file(&path);
+}
+
+/// A socket file nothing listens on is replaced.
+#[test]
+fn bind_unix_replaces_a_stale_socket() {
+    let path = unix_test_path("stale");
+    let _ = std::fs::remove_file(&path);
+    drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+    assert!(path.exists());
+
+    let (shutdown, handles) = RinglineBuilder::new(test_config())
+        .bind_unix(&path)
+        .launch::<AsyncEcho>()
+        .expect("stale socket should be replaced");
+    let mut c = std::os::unix::net::UnixStream::connect(&path).unwrap();
+    std::io::Write::write_all(&mut c, b"hi").unwrap();
+    let mut buf = [0u8; 2];
+    std::io::Read::read_exact(&mut c, &mut buf).unwrap();
+    assert_eq!(&buf, b"hi");
+    drop(c);
+    stop_and_join(shutdown, handles);
+    let _ = std::fs::remove_file(&path);
+}
+
+/// The runtime removes the socket file it created at shutdown.
+#[test]
+fn bind_unix_removes_its_socket_at_shutdown() {
+    let path = unix_test_path("rm");
+    let _ = std::fs::remove_file(&path);
+    let (shutdown, handles) = RinglineBuilder::new(test_config())
+        .bind_unix(&path)
+        .launch::<AsyncEcho>()
+        .unwrap();
+    assert!(path.exists());
+    stop_and_join(shutdown, handles);
+    assert!(!path.exists(), "socket file left behind after shutdown");
+}
+
+/// A socket another process bound at the path while the runtime ran is not
+/// removed at shutdown.
+#[test]
+fn bind_unix_keeps_a_replacement_socket_at_shutdown() {
+    let path = unix_test_path("replaced");
+    let _ = std::fs::remove_file(&path);
+    let (shutdown, handles) = RinglineBuilder::new(test_config())
+        .bind_unix(&path)
+        .launch::<AsyncEcho>()
+        .unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let replacement = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    stop_and_join(shutdown, handles);
+    assert!(path.exists(), "shutdown removed a successor's socket");
+    drop(replacement);
+    let _ = std::fs::remove_file(&path);
+}
+
 /// An over-long `bind_unix` path fails with `InvalidInput`; nothing is bound
 /// at a truncated path.
 #[test]
