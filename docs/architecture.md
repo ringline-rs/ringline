@@ -309,9 +309,11 @@ Backpressure is bounded and explicit at each layer:
 - Short sends retain their backing and resubmit the remainder. Socket `EAGAIN`
   retains the send. On io_uring a short send or an `EAGAIN` waits behind a
   `POLLOUT` poll (see "Waiting for room" in
-  [send-completion-design.md](send-completion-design.md)). On mio a send is a
-  backend `Send` or `SendV` operation, which waits inside the backend for
-  writable readiness and completes only once all its bytes are written.
+  [send-completion-design.md](send-completion-design.md)). On mio the queued
+  sends go out in a backend `Send` or `SendV` operation of up to 1024 of
+  them, which waits inside the backend for writable readiness and completes
+  once all its bytes are written. Before it waits, the backend reports the
+  bytes written so far, and each send whose bytes they cover settles then.
   Transient ring submission pressure is handled by retry lists where the
   operation permits it.
 
