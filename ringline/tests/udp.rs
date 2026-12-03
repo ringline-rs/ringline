@@ -2673,6 +2673,102 @@ fn udp_connected_bind_drops_datagrams_from_other_sources() {
     );
 }
 
+/// Send `data` from `sock` to `to` in one `sendmsg` with `UDP_SEGMENT`
+/// (GSO), so the kernel splits it into `seg`-byte datagrams.
+#[cfg(target_os = "linux")]
+fn send_gso(sock: &UdpSocket, to: SocketAddr, data: &[u8], seg: u16) {
+    use std::os::fd::AsRawFd;
+    let SocketAddr::V4(to) = to else {
+        panic!("IPv4 only")
+    };
+    // SAFETY: plain data.
+    let mut addr: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+    addr.sin_family = libc::AF_INET as libc::sa_family_t;
+    addr.sin_port = to.port().to_be();
+    addr.sin_addr.s_addr = u32::from_ne_bytes(to.ip().octets());
+    let mut iov = libc::iovec {
+        iov_base: data.as_ptr() as *mut libc::c_void,
+        iov_len: data.len(),
+    };
+    // A cmsg carrying one u16: header plus padded payload.
+    let space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<u16>() as u32) } as usize;
+    let mut control = vec![0u8; space];
+    // SAFETY: plain data, filled below.
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_name = (&raw mut addr).cast();
+    msg.msg_namelen = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control.as_mut_ptr().cast();
+    msg.msg_controllen = space as _;
+    // SAFETY: `msg` names `control`, which holds one cmsg of `space` bytes.
+    unsafe {
+        let cmsg = libc::CMSG_FIRSTHDR(&msg);
+        (*cmsg).cmsg_level = libc::SOL_UDP;
+        (*cmsg).cmsg_type = libc::UDP_SEGMENT;
+        (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<u16>() as u32) as _;
+        std::ptr::write_unaligned(libc::CMSG_DATA(cmsg).cast::<u16>(), seg);
+    }
+    // SAFETY: every pointer in `msg` is valid for the call.
+    let n = unsafe { libc::sendmsg(sock.as_raw_fd(), &msg, 0) };
+    assert_eq!(
+        n,
+        data.len() as isize,
+        "sendmsg: {}",
+        std::io::Error::last_os_error()
+    );
+}
+
+/// With `udp_gro`, a GSO send of three segments to the worker's socket
+/// reaches its receiver as three datagrams, whether or not the kernel
+/// delivered them coalesced. On loopback Linux delivers a GSO send to a
+/// socket with `UDP_GRO` as one coalesced datagram with its segment size,
+/// so a receive path that drops the segment size hands the receiver one
+/// 300-byte datagram instead.
+#[cfg(target_os = "linux")]
+#[test]
+fn udp_gro_splits_a_coalesced_datagram() {
+    let _guard = UDP_SLOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    FILTER_RECEIVED.lock().unwrap().clear();
+    let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let peer_addr = peer.local_addr().unwrap();
+    *FILTER_PEER.lock().unwrap() = Some(peer_addr);
+
+    let config = base_config_builder()
+        .udp_gro(true)
+        .udp_recv_buffer(8, 66_048)
+        .build()
+        .expect("valid config");
+    let (runtime, handles) = RinglineBuilder::new(config)
+        .bind_udp_connected("127.0.0.1:0".parse().unwrap(), peer_addr)
+        .launch::<ConnectedRecorder>()
+        .expect("launch");
+    let mut buf = [0u8; 64];
+    let (_, server) = peer.recv_from(&mut buf).expect("greeting");
+
+    let data: Vec<u8> = (0..300u32).map(|i| (i / 100) as u8 + b'a').collect();
+    send_gso(&peer, server, &data, 100);
+
+    let mut received = Vec::new();
+    for _ in 0..500 {
+        received = FILTER_RECEIVED.lock().unwrap().clone();
+        if received.len() >= 3 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    runtime.shutdown();
+    for h in handles {
+        h.join().unwrap().unwrap();
+    }
+    assert_eq!(
+        received,
+        vec![vec![b'a'; 100], vec![b'b'; 100], vec![b'c'; 100]],
+        "the GSO send did not arrive as three 100-byte datagrams"
+    );
+}
+
 // ── A connected bind after its peer was unreachable (#549) ─────────────
 
 static UNREACH_PEER: Mutex<Option<SocketAddr>> = Mutex::new(None);

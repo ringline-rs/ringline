@@ -848,9 +848,15 @@ impl Driver {
         if !self.backend_files {
             return;
         }
-        let Ok(dup) = fd.try_clone() else {
+        // `dup`, not `OwnedFd::try_clone`: Hermit's `fcntl` has no
+        // `F_DUPFD_CLOEXEC`.
+        // SAFETY: `fd` is open for the call.
+        let raw = unsafe { libc::dup(std::os::fd::AsRawFd::as_raw_fd(fd)) };
+        if raw < 0 {
             return;
-        };
+        }
+        // SAFETY: `dup` returned a new descriptor that nothing else owns.
+        let dup = unsafe { <OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(raw) };
         let Ok(mio_fd) = self.backend.register(dup, FdKind::File) else {
             return;
         };
