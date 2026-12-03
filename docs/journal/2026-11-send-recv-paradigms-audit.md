@@ -1807,8 +1807,16 @@ reading otherwise.
     `ConnectFuture` was dropped. The probe became the regression test
     `ringline/tests/unix_connect_backlog.rs` (three cases: timeout with
     nobody accepting, timeout with an accept after 100 ms, no timeout), run
-    on Linux by `experiments/unix-connect-backlog.toml`; experiments
-    EXPERIMENT_IDS.
+    on Linux by `experiments/unix-connect-backlog.toml` in SystemsLab
+    context `01a23d98-afd2-70f9-b869-390a6aa59fb5`: 6.8.0-142-generic
+    `01a23d9d-4daf-7130-ca97-496b3b0a3e13`, 6.12.116+deb13-amd64
+    `01a23d9d-4e65-71ec-96e8-c7f49547ad58`, 7.3.4-mainline
+    `01a23d9d-4ee4-71d1-a3c8-efa85606a81e`, one run each. On each kernel
+    the three tests, the uring connect unit tests and `cargo clippy
+    --all-targets -- -D warnings` passed. With the retry removed (the
+    condition `c.connect_deadline.is_some()` replaced by `false`) the two
+    timeout cases failed and the no-timeout case passed; with a retry
+    regardless of timeout (`true`) only the no-timeout case failed.
   - With `tcp_nodelay` set (the default), mio calls `set_nodelay` on an
     accepted Unix descriptor and ignores the result
     (`mio/event_loop.rs:516–518`).
