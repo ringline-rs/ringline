@@ -389,9 +389,9 @@ pub(crate) struct Driver {
     /// This worker's index into `accept_state`.
     pub(crate) worker_index: usize,
     pub(crate) wake_handle: crate::wakeup::WakeFd,
-    /// Set by a disk-I/O pool thread that wrote the wake pipe, cleared by
+    /// Set by a disk-I/O pool thread that woke the worker, cleared by
     /// `drain_channels` before it reads the responses, so a burst of
-    /// completions writes the pipe once (`disk_io_pool::wake_coalesced`).
+    /// completions wakes the worker once (`disk_io_pool::wake_coalesced`).
     pub(crate) disk_io_wake_pending: Arc<AtomicBool>,
     pub(crate) shutdown_flag: Arc<AtomicBool>,
     pub(crate) shutdown_local: bool,
@@ -2264,9 +2264,6 @@ impl Drop for Driver {
                 pool.release_reservation(permit);
             }
         }
-
-        // `WakeHandle` owns and closes both ends of the wake pipe; closing the
-        // read end here as well would close it twice.
     }
 }
 
@@ -4466,6 +4463,39 @@ pub(crate) mod tests {
                     "the permit was released before the close"
                 );
             }
+        }
+    }
+
+    /// `TCP_NODELAY` on an outbound socket, set before its `Connect` since
+    /// the driver makes no system call on it once registered: on with
+    /// `tcp_nodelay`, off without.
+    #[test]
+    fn an_outbound_socket_has_tcp_nodelay_as_configured() {
+        for nodelay in [true, false] {
+            let mut config = test_config();
+            config.tcp_nodelay = nodelay;
+            let (mut driver, _wake) = test_driver(&config);
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            let conn = driver
+                .make_ctx()
+                .start_connect(listener.local_addr().expect("address"))
+                .expect("connect");
+            let raw = driver.stream_fd(conn.index as usize).expect("an fd");
+            let mut value: libc::c_int = -1;
+            let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            // SAFETY: `value` and `len` outlive the call; the read is a
+            // test's, outside the contract.
+            let rc = unsafe {
+                libc::getsockopt(
+                    raw,
+                    libc::IPPROTO_TCP,
+                    libc::TCP_NODELAY,
+                    (&raw mut value).cast(),
+                    &mut len,
+                )
+            };
+            assert_eq!(rc, 0, "getsockopt: {}", io::Error::last_os_error());
+            assert_eq!(value != 0, nodelay, "tcp_nodelay = {nodelay}");
         }
     }
 }

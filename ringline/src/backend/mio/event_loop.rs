@@ -645,19 +645,20 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
 
     /// Drain all cross-thread channels: accept, resolve, spawn, blocking.
     ///
-    /// Called unconditionally on every event loop iteration (not just on wake
-    /// pipe events) to avoid missed wakeups on macOS/kqueue.
+    /// Called on every event loop iteration: a wake ends the backend's wait
+    /// with no completion, so nothing says which channel it was for.
     fn drain_channels(&mut self) {
-        // A disk-I/O completion queued from here on writes the wake pipe
-        // again; one queued before is read below. A swap, not a store: if a
-        // pool thread's swap comes first in the flag's order, its release
+        // A disk-I/O completion queued from here on wakes the worker again;
+        // one queued before is read below. A swap, not a store: if a pool
+        // thread's swap comes first in the flag's order, its release
         // synchronizes with this acquire, so the channel read below sees its
-        // response; otherwise that thread reads `false` and writes the pipe.
+        // response; otherwise that thread reads `false` and wakes the worker.
         // The load skips the swap on an iteration with no disk-I/O wake. If it
-        // reads `false` while the flag is set, the pool thread that set it first
-        // wrote the pipe and that byte has not been read here (reading it would
-        // make the set visible to this load), so the next poll returns and the
-        // next iteration swaps.
+        // reads `false` while the flag is set, no wait here has returned the
+        // wake of the pool thread that set it (the kernel orders that wake
+        // after the set and before the wait's return, which would make the
+        // set visible to this load), so the next wait returns and the next
+        // iteration swaps.
         if self.driver.disk_io_wake_pending.load(Ordering::Relaxed) {
             self.driver
                 .disk_io_wake_pending
@@ -2296,7 +2297,7 @@ mod tests {
     }
 
     /// `drain_channels` clears the disk-I/O wake flag, so a completion queued
-    /// after it writes the wake pipe.
+    /// after it wakes the worker.
     #[test]
     fn drain_channels_clears_the_disk_io_wake_flag() {
         let config = test_config();
@@ -4860,5 +4861,110 @@ mod tests {
             "the second gate's drop cleared the first's registration"
         );
         assert_eq!(first.get(), None);
+    }
+
+    /// An outbound connection whose `Connect` completes is open, its waiter
+    /// woken, its send side free for what was queued during the connect, and
+    /// its receive side watched by a `Hangup`.
+    #[test]
+    fn a_completed_connect_opens_the_connection_and_arms_its_hangup() {
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let conn = el
+            .driver
+            .make_ctx()
+            .start_connect(listener.local_addr().expect("address"))
+            .expect("connect");
+        let idx = conn.index as usize;
+        el.executor.connect_waiters[idx] = true;
+        assert!(matches!(
+            el.driver.backend_conns[idx].send,
+            SendSide::Connect { .. }
+        ));
+        pump_until(&mut el, |el| {
+            el.driver
+                .connections
+                .get(conn.index)
+                .is_some_and(|c| c.established)
+        });
+        assert_eq!(el.driver.backend_conns[idx].send, SendSide::Idle);
+        assert!(
+            matches!(
+                el.executor.io_results[idx],
+                Some(crate::runtime::IoResult::Connect(Ok(())))
+            ),
+            "the waiter was woken with the connection"
+        );
+        // The pass before the next wait arms the `Hangup`.
+        el.wait_for_io(Some(Duration::ZERO)).expect("wait_for_io");
+        assert_eq!(el.driver.backend_conns[idx].arm, RecvArm::Hangup);
+        assert!(el.driver.connect_slots.iter().all(Option::is_none));
+    }
+
+    /// A connection closed while its `Connect` is in flight: the `Close`
+    /// cancels the `Connect`, whose completion gives back its slot and wakes
+    /// no one.
+    #[test]
+    fn a_connect_cancelled_by_its_close_gives_back_its_slot() {
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let conn = el
+            .driver
+            .make_ctx()
+            .start_connect(listener.local_addr().expect("address"))
+            .expect("connect");
+        let slot = match el.driver.backend_conns[conn.index as usize].send {
+            SendSide::Connect { slot } => slot,
+            other => panic!("no Connect in flight: {other:?}"),
+        };
+        el.driver.close_connection(conn.index);
+        el.drain_pending_closes();
+        assert!(el.driver.connections.get(conn.index).is_none(), "released");
+        assert!(
+            el.driver.connect_slots[slot as usize].is_some(),
+            "in flight"
+        );
+        el.wait_for_io(Some(Duration::from_millis(10)))
+            .expect("wait_for_io");
+        assert!(el.driver.connect_slots[slot as usize].is_none());
+        assert_eq!(el.driver.connect_slots_free, vec![slot]);
+        assert!(el.executor.io_results[conn.index as usize].is_none());
+    }
+
+    /// The wait's bound with no tick: none with nothing due, then a connect
+    /// deadline, then a close deadline.
+    #[test]
+    fn the_wait_is_bounded_by_connect_and_close_deadlines_and_not_otherwise() {
+        let mut config = test_config();
+        config.tick_timeout_us = 0;
+        let (mut el, _wake) = test_loop(&config);
+        assert_eq!(el.compute_poll_timeout(), None, "no tick and nothing due");
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let conn = el
+            .driver
+            .make_ctx()
+            .start_connect(listener.local_addr().expect("address"))
+            .expect("connect");
+        el.driver.make_ctx().arm_connect_timeout(conn.index, 60_000);
+        let bound = el.compute_poll_timeout().expect("the connect deadline");
+        assert!(bound > Duration::from_secs(50) && bound <= Duration::from_secs(60));
+
+        // A close before the connect completes has a close deadline
+        // (`CLOSE_NOTIFY_TIMEOUT`), which is earlier.
+        el.driver.close_connection(conn.index);
+        let bound = el.compute_poll_timeout().expect("the close deadline");
+        assert!(bound <= crate::handler::CLOSE_NOTIFY_TIMEOUT, "{bound:?}");
+    }
+
+    /// The configured tick bounds the wait, whatever its length.
+    #[test]
+    fn the_wait_is_bounded_by_the_configured_tick() {
+        let mut config = test_config();
+        config.tick_timeout_us = 250_000;
+        let (mut el, _wake) = test_loop(&config);
+        assert_eq!(el.compute_poll_timeout(), Some(Duration::from_millis(250)));
     }
 }

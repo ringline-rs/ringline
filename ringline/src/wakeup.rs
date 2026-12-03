@@ -354,3 +354,66 @@ pub(crate) fn create_signal_fd() -> io::Result<(RawFd, WakeHandle)> {
         },
     ))
 }
+
+#[cfg(all(test, not(has_io_uring)))]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use crate::backend::completion_backend::mio_backend::MioBackend;
+    use crate::backend::completion_backend::{CompletionBackend, Limits};
+
+    fn backend() -> MioBackend {
+        MioBackend::setup(&Limits {
+            max_fds: 4,
+            max_in_flight: 8,
+        })
+        .expect("backend")
+    }
+
+    /// How long `wait(Some(limit))` blocks.
+    fn time_wait(b: &mut MioBackend, limit: Duration) -> Duration {
+        let mut out = Vec::new();
+        let start = Instant::now();
+        b.wait(&mut out, Some(limit)).expect("wait");
+        assert!(out.is_empty(), "no operation was submitted");
+        start.elapsed()
+    }
+
+    /// Control for the two tests below: with no wake, the wait lasts its
+    /// timeout.
+    #[test]
+    fn with_no_wake_the_wait_lasts_its_timeout() {
+        let ((), handle) = super::create_wake_fd().expect("wake handle");
+        let mut b = backend();
+        handle.as_wake_fd().install(b.waker());
+        assert!(time_wait(&mut b, Duration::from_millis(200)) >= Duration::from_millis(150));
+    }
+
+    /// A wake made before the worker installs its backend's waker ends the
+    /// backend's first wait.
+    #[test]
+    fn a_wake_before_the_install_ends_the_first_wait() {
+        let ((), handle) = super::create_wake_fd().expect("wake handle");
+        handle.wake();
+        let mut b = backend();
+        handle.as_wake_fd().install(b.waker());
+        assert!(time_wait(&mut b, Duration::from_secs(10)) < Duration::from_secs(5));
+    }
+
+    /// After the install, a wake from another thread through a `WakeFd`
+    /// ends a wait in progress.
+    #[test]
+    fn a_wake_from_another_thread_ends_the_wait() {
+        let ((), handle) = super::create_wake_fd().expect("wake handle");
+        let mut b = backend();
+        handle.as_wake_fd().install(b.waker());
+        let wake = handle.as_wake_fd();
+        let waker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            wake.wake();
+        });
+        assert!(time_wait(&mut b, Duration::from_secs(10)) < Duration::from_secs(5));
+        waker.join().expect("waking thread");
+        assert_eq!(handle.take_early_wakes(), 0, "the wake went to the backend");
+    }
+}

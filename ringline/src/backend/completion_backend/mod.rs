@@ -83,9 +83,14 @@
 //!    of one operation arrive in order: its progress completions, then its
 //!    final one.
 //! 6. Nothing outside the backend makes a system call on a registered
-//!    descriptor: no `read`, `write`, `poll`, `getsockopt` or `close`.
-//!    Exception: the mio driver reads `SO_SNDBUF` on a stream's descriptor
-//!    through `BackendConn::fd`, for `SendHalf::send_buffer_size`. This is
+//!    descriptor: no `read`, `write`, `poll`, `connect`, `shutdown`,
+//!    `setsockopt`, `getsockopt` or `close`. A driver sets an option it
+//!    needs before it registers the descriptor: the mio driver sets
+//!    `TCP_NODELAY` on an accepted stream, and on an outbound socket before
+//!    its `Connect`. Another thread wakes the worker only through the
+//!    backend's [`CompletionBackend::waker`]. The one exception: the mio
+//!    driver reads `SO_SNDBUF` on a stream's descriptor through
+//!    `BackendConn::fd`, for `SendHalf::send_buffer_size`. This is
 //!    safe only for `MioBackend`, whose descriptors stay open until it runs
 //!    their `Close`; the driver drops its copy of the descriptor when it
 //!    submits the `Close`.
@@ -155,12 +160,14 @@
 //!
 //! `mio_backend::MioBackend` implements the trait over mio's readiness
 //! events, in builds without io_uring, and runs the suite on loopback
-//! sockets. The mio driver receives and sends on its connected streams,
-//! plaintext and TLS, through it.
+//! sockets. The mio driver connects, receives on, sends on, shuts down and
+//! closes its streams, plaintext and TLS, through it; its wait, with the
+//! driver's nearest deadline as the timeout, is the worker's only wait, and
+//! its waker carries every cross-thread wake (`crate::wakeup`).
 
-// The mio driver uses part of the trait (`Recv`, `Hangup`, `Send`, `SendV`,
-// `Writable`, `ShutdownWrite`, `Close`); the io_uring build uses none of it.
-// Tests use the rest.
+// The mio driver uses part of the trait (`Connect`, `Recv`, `Hangup`, `Send`,
+// `SendV`, `Writable`, `ShutdownWrite`, `Close`, `wait` and `waker`); the
+// io_uring build uses none of it. Tests use the rest.
 #![cfg_attr(not(test), allow(dead_code))]
 
 use std::io;
