@@ -27,7 +27,8 @@ Within the core crate, the main boundaries are:
   provided-buffer ring, driver, and completion-driven event loop.
 - The Mio backend: `backend/portable/`, a driver and event loop that run every
   socket operation, TCP and UDP, as a completion on `MioBackend`
-  (`backend/completion_backend/`), which adapts mio's readiness events and,
+  (`backend/portable/mio.rs`, implementing the trait in
+  `backend/completion_backend/`), which adapts mio's readiness events and,
   on Hermit with the `ringkern` feature, runs block-device reads and writes
   in Ringkern's completion ring.
 - Optional services: resolver, process spawner, blocking pool, filesystem,
