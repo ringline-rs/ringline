@@ -1167,10 +1167,11 @@ impl CompletionBackend for MioBackend {
             Some(Duration::ZERO)
         };
         self.poll_events(timeout)?;
-        // A wake whose flag store came before this swap has pushed to its
-        // inbox before that store, so the worker's drain after this wait
-        // sees it; clearing the flag here saves the next wait a poll that
-        // would only find a wake already handled.
+        // Every waker publishes what it wakes for (an inbox id, a channel
+        // message, the shutdown flag) before it stores the flag, and the
+        // event loop reads all of them after every wait, so clearing the
+        // flag here loses nothing and saves the next wait a zero-timeout
+        // poll.
         self.woken.swap(false, Ordering::AcqRel);
         self.advance_dirty();
         self.collect(out);

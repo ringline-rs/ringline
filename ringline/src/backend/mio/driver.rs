@@ -478,8 +478,9 @@ pub(crate) struct Driver {
     /// Per-connection connect timeout deadline (None if no timeout or not connecting).
     pub(crate) connect_deadlines: Vec<Option<std::time::Instant>>,
     /// No later than the earliest of `connect_deadlines`: lowered when a
-    /// deadline is armed, and set to the exact minimum by the scan in the
-    /// event loop's `fire_expired_timers`. A connect that completes or
+    /// deadline is armed (and reset first when none was armed), and set to
+    /// the exact minimum by the scan in the event loop's
+    /// `fire_expired_timers`. A connect that completes or
     /// closes leaves it as it was, so it can be earlier than every armed
     /// deadline; the wait it bounds then ends early, and that pass's scan
     /// corrects it.

@@ -656,10 +656,11 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         // response; otherwise that thread reads `false` and wakes the worker.
         // The load skips the swap on an iteration with no disk-I/O wake. If it
         // reads `false` while the flag is set, no wait here has returned the
-        // wake of the pool thread that set it (the kernel orders that wake
-        // after the set and before the wait's return, which would make the
-        // set visible to this load), so the next wait returns and the next
-        // iteration swaps.
+        // wake of the pool thread that set it (the selector event, or an
+        // acquire swap of `MioBackend`'s wake flag in `wait`, comes after the
+        // set and before the wait's return, and either makes the set visible
+        // to this load), so the next wait returns and the next iteration
+        // swaps.
         if self.driver.disk_io_wake_pending.load(Ordering::Relaxed) {
             self.driver
                 .disk_io_wake_pending
@@ -4964,6 +4965,46 @@ mod tests {
         el.driver.close_connection(conn.index);
         let bound = el.compute_poll_timeout().expect("the close deadline");
         assert!(bound <= crate::handler::CLOSE_NOTIFY_TIMEOUT, "{bound:?}");
+    }
+
+    /// When a connect with the earliest deadline completes, the next pass's
+    /// scan raises the cached minimum to the earliest deadline still armed,
+    /// so the wait is not bounded by a deadline that no longer exists.
+    #[test]
+    fn a_completed_connect_no_longer_bounds_the_wait() {
+        let mut config = test_config();
+        config.tick_timeout_us = 0;
+        let (mut el, _wake) = test_loop(&config);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let conn = el
+            .driver
+            .make_ctx()
+            .start_connect(listener.local_addr().expect("address"))
+            .expect("connect");
+        el.driver.make_ctx().arm_connect_timeout(conn.index, 100);
+        // A later deadline on a slot with no connect stands for a connect
+        // still in flight: no completion clears it.
+        let other = conn.index + 1;
+        el.driver.make_ctx().arm_connect_timeout(other, 60_000);
+        assert_eq!(el.driver.connect_pending, 2);
+        let start = Instant::now();
+        while el.driver.connect_pending == 2 {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "the connect did not complete"
+            );
+            el.wait_for_io(Some(Duration::from_millis(10)))
+                .expect("wait");
+        }
+        el.fire_expired_timers();
+        // The connection has no task, so it is closing and its close
+        // deadline bounds the wait; the connect term is checked alone.
+        let until = el
+            .driver
+            .next_connect_deadline()
+            .expect("the other deadline")
+            .saturating_duration_since(Instant::now());
+        assert!(until > Duration::from_secs(50), "{until:?}");
     }
 
     /// The configured tick bounds the wait, whatever its length.

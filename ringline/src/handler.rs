@@ -2753,7 +2753,7 @@ pub(crate) struct DriverCtx<'a> {
     pub(crate) capacity_released: &'a mut bool,
     /// Per-connection connect timeout deadlines.
     pub(crate) connect_deadlines: &'a mut Vec<Option<std::time::Instant>>,
-    /// Mirror of `Driver::connect_deadline_min`.
+    /// `Driver::connect_deadline_min`.
     pub(crate) connect_deadline_min: &'a mut Option<std::time::Instant>,
     pub(crate) sends_dirty: &'a mut Vec<u32>,
     pub(crate) sends_dirty_flag: &'a mut Vec<bool>,
