@@ -1049,6 +1049,21 @@ Proposed fix: the `SendHalf` entry points check for driver state first and
 return `Err(NotConnected)` when there is none. `close` already checks
 (`io.rs:1531–1536`) and returns without acting.
 
+Fixed (PR number to be filled by the reviewer). `ConnCtx::send`,
+`shutdown_write`, `forward_recv_buf`, `forward_to`, `tls_info`,
+`send_pool_held` and `zero_copy_capped`, and `AsyncSendBuilder::build` and
+`submit_batch` on both backends, use `try_with_state`. With no driver, the
+`io::Result` methods return `NotConnected` ("ringline worker has exited"),
+the error the crate already uses for a closed connection; `shutdown_write`
+does nothing; `tls_info` returns `None`; `send_pool_held` returns 0;
+`zero_copy_capped` returns `false`; `forward_to` resolves `EPIPE`. Their
+rustdocs say so. `tests/drop_at_worker_exit.rs` drops a task whose `Drop`
+calls `send`, `send_parts().build`, `shutdown_write` and `eof_truncated`; it
+fails with "called outside executor" with the change reverted (mio, run
+once). The io_uring arms are the same edits and were not built here.
+`close`, `abort`, `is_alive`, `peer_closed` and `is_recv_direct` already used
+`try_with_state`.
+
 ### F25 — Two UDP unit tests assert nothing (tests). Confirmed (mutation).
 
 `handle_send_msg_udp_error_releases_pool_slot` and
@@ -1429,6 +1444,9 @@ Receive:
   `210`). Its rustdoc (`io.rs:3003–3013`) has no Panics section, and
   `peer_closed` and `is_recv_direct` beside it return `false` there and
   say so.
+  Fixed (PR number to be filled by the reviewer): `eof_truncated` uses
+  `try_with_state` and returns `false` with no driver; its rustdoc says so
+  (see F24).
 - **D15** With unread bytes buffered, `peer_closed` and `is_alive` change
   at different times by backend. io_uring defers the hangup until the task
   has read the buffered bytes (`uring/event_loop.rs:1551–1565`); mio
