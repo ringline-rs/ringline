@@ -89,8 +89,9 @@
 //!    `setsockopt`, `getsockopt` or `close`. A driver sets an option it
 //!    needs before it registers the descriptor: the mio driver sets
 //!    `TCP_NODELAY` on an accepted stream, and on an outbound socket before
-//!    its `Connect`, and `SO_REUSEPORT`, `UDP_GRO` and the connected peer
-//!    on a datagram socket before it registers it. An option it reads
+//!    its `Connect`; on a datagram socket it sets `SO_REUSEPORT` and
+//!    `UDP_GRO`, and connects it to its configured peer, before it
+//!    registers it. An option it reads
 //!    after registering goes through [`Op::SockOpt`]
 //!    (`SendHalf::send_buffer_size` reads `SO_SNDBUF` that way). A file
 //!    the driver registers is a duplicate of the descriptor it keeps; the
@@ -292,7 +293,8 @@ pub(crate) enum Op<F> {
         len: u32,
         region: RegionId,
     },
-    /// Flush a file's data and metadata. As `Read` for which files.
+    /// Flush a file's data and metadata. As `Read` for which files; a
+    /// backend may instead complete it with `-EOPNOTSUPP`.
     Fsync { fd: F },
     // Later extensions add operations here (zero-copy sends, multishot and
     // segmented datagrams, file-system metadata, NVMe passthrough, process
@@ -441,8 +443,10 @@ pub(crate) trait CompletionBackend: Sized {
     /// on and closes it on [`Op::Close`] or when dropped.
     fn register(&mut self, fd: OwnedFd, kind: FdKind) -> io::Result<Self::Fd>;
 
-    /// Whether `Read`, `Write` and `Fsync` on the registered file `fd` run
-    /// in the backend. When false the driver submits `fd`'s `Close` and
+    /// Whether `Read` and `Write` on the registered file `fd` run in the
+    /// backend. A backend may also run `Fsync` on it, or complete `Fsync`
+    /// with `-EOPNOTSUPP`; the mio driver sends `Fsync` to the disk-I/O
+    /// pool. When false the driver submits `fd`'s `Close` and
     /// sends the file's operations elsewhere (the disk-I/O pool). Always
     /// false without [`Caps::FILE_OPS`].
     fn file_ops(&mut self, fd: Self::Fd) -> bool;
@@ -466,7 +470,9 @@ pub(crate) trait CompletionBackend: Sized {
     /// Send one datagram to `peer` now, without waiting: `WouldBlock` when
     /// the socket has no room. `connected` says `peer` is the address the
     /// driver connected the socket to before registering it; the backend
-    /// then sends without an address.
+    /// then sends without an address, and when that send fails with
+    /// `ECONNREFUSED` (an earlier ICMP port-unreachable reported on this
+    /// send, which sent nothing) it sends once more.
     fn try_send_to(
         &mut self,
         fd: Self::Fd,

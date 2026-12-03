@@ -909,7 +909,9 @@ impl Driver {
             return;
         }
         // `dup`, not `OwnedFd::try_clone`: Hermit's `fcntl` has no
-        // `F_DUPFD_CLOEXEC`.
+        // `F_DUPFD_CLOEXEC`. `dup` leaves `FD_CLOEXEC` clear, which matters
+        // only where a process can spawn children; `Caps::FILE_OPS` is set
+        // only on Hermit.
         // SAFETY: `fd` is open for the call.
         let raw = unsafe { libc::dup(std::os::fd::AsRawFd::as_raw_fd(fd)) };
         if raw < 0 {

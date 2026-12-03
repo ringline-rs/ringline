@@ -59,8 +59,9 @@
 //!   is not 0, `Read` and `Write` on a registered block device go to
 //!   Ringkern's completion ring (`kernel_ring`) in `submit`, and `wait` and
 //!   `poll` reap their completions. A `Close` of the file completes after
-//!   them. Everywhere else, and for `Fsync` and any other file, `file_ops`
-//!   is false and the operations complete with `-EOPNOTSUPP`.
+//!   them. `Fsync` always completes with `-EOPNOTSUPP`, and `Read` and
+//!   `Write` do on any file where `file_ops` is false; `file_ops` is false
+//!   everywhere else and for any other file.
 //!
 //! [`CompletionBackend::try_send_to`] makes one `sendto`, or a `send` when
 //! the driver says the peer is the one it connected the socket to (macOS

@@ -31,10 +31,8 @@ pub(crate) struct AsyncEventLoop<A: AsyncEventHandler> {
     driver: Driver,
     handler: A,
     executor: Executor,
-    /// The iteration's events for the driver's own sources, taken from the
-    /// backend so the handlers can borrow the driver; kept across iterations
-    /// for its capacity.
-    /// The iteration's completions, kept for the same reason.
+    /// The iteration's completions, taken from the backend so the handlers
+    /// can borrow the driver; kept across iterations for its capacity.
     completions: Vec<Completion>,
     /// The longest a wait lasts (`ConfigBuilder::tick_timeout_us`), so that
     /// `on_tick` runs at least that often; `None` for no tick.
