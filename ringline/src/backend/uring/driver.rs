@@ -1349,17 +1349,10 @@ impl Driver {
             .map(|n| n.max_devices as u32)
             .unwrap_or(0);
         let fs_max = config.fs.as_ref().map(|f| f.max_files as u32).unwrap_or(0);
-        let direct_io_max = config
-            .direct_io
-            .as_ref()
-            .map(|d| d.max_files as u32)
-            .unwrap_or(0);
 
         // Register resources with the kernel
         ring.register_buffers(&fixed_buffers)?;
-        ring.register_files_sparse(
-            config.max_connections + udp_count + nvme_max + fs_max + direct_io_max,
-        )?;
+        ring.register_files_sparse(config.max_connections + config.extra_fixed_file_slots())?;
         for udp_bufs in &udp_provided_bufs {
             ring.register_buf_ring(udp_bufs)?;
         }

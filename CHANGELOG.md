@@ -1727,6 +1727,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- io_uring: a launch with UDP sockets, NVMe devices, fs or direct I/O
+  configured could fail with EMFILE ("io_uring refused N entries") whenever
+  the `RLIMIT_NOFILE` soft limit ended up below `max_connections` plus those
+  subsystems' slots, for example after the check raised it from the usual
+  1024 to `max_connections` plus overhead. Each worker's fixed file table also
+  holds one slot per UDP socket, NVMe device, fs file and direct I/O file. With one worker, the default
+  `max_connections` and fs on, more than 8 UDP sockets was enough. The check
+  now counts those slots. On mio it counts the descriptors they hold in each
+  worker, which raises the requirement by 64 per worker with the default fs
+  config. (#1031)
+
 - mio on Linux built with `--cfg mio_unsupported_force_poll_poll` (mio's
   poll(2) selector, which Hermit uses): a TCP connection stopped reading
   after its first read (from #396 and #756, not released). A connection
