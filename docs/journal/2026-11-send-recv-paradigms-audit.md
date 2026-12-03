@@ -944,6 +944,33 @@ finding is that the two differ.
 Proposed fix: read `recv_finished()` again after the callback in
 `WithBytesFuture::poll_current`.
 
+Fixed on branch `task/ringline-22` (2026-12-03, from f03eb85d; not merged
+when this was written). `WithBytesFuture::poll_current` now reads
+`recv_finished()` after the callback, as `WithDataFuture::poll_current`
+does. Reachable on both backends: the callback runs inside the task's poll,
+and `SendHalf::close` calls `close_connection`, which sets
+`Lifecycle::Closing` at once, so `recv_finished()` turns true during the
+callback. `SendHalf::abort` sets `read` to `ReadHalf::Error` directly
+(`ConnCtx::abort`). `shutdown_write` changes only `write`
+(`DriverCtx::shutdown_write` on both backends), which `recv_finished()`
+does not read. I did not trace whether a send made in the callback can close
+the connection synchronously; the re-read covers that case too. No
+completion is processed during a task poll on either backend: the event
+loops drain completions (`drain_completions` on io_uring, the readiness
+handlers on mio) between polls. The state can only become finished
+during a callback, never open again, so the stale value could park a reader
+that should resolve `0` but could not resolve `0` early. The other readers
+do not have the pattern: `with_data` (and `with_data_result`, which wraps
+it) read the state after the callback; the empty-buffer arms of both
+readers run the callback only after deciding to resolve; `try_with_data`
+does not read the state; `recv_ready` and `forward_to_conn` run no user
+callback. `tests/close_in_reader_callback.rs` closes the connection in an
+`on_accept` reader's callback: on mio, `with_bytes` gave `Dropped` (the task
+was dropped when the close released the slot) before the fix and `Ok(0)`
+after; `with_data` gave `Ok(0)` both times. In an `on_start` task the bug
+does not show: the close wakes the parked reader and the next poll reads the
+state afresh. Not run on io_uring.
+
 ### F22 — `send_parts` behaves differently by backend in two unstated ways (Q2, Q4). Confirmed (run).
 
 `audit_contracts.rs`, one run each:

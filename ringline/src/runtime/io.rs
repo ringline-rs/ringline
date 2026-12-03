@@ -2409,7 +2409,8 @@ impl<F: FnMut(Bytes) -> ParseResult + Unpin> Future for WithBytesFuture<'_, F> {
 
 impl<F: FnMut(Bytes) -> ParseResult + Unpin> WithBytesFuture<'_, F> {
     /// `poll` for a future whose generation matches the connection's.
-    /// `is_closed` is the connection's `recv_finished()`.
+    /// `is_closed` is the connection's `recv_finished()` before any callback
+    /// runs.
     fn poll_current(
         &mut self,
         driver: &mut Driver,
@@ -2486,7 +2487,7 @@ impl<F: FnMut(Bytes) -> ParseResult + Unpin> WithBytesFuture<'_, F> {
         }
 
         // NeedMore or Consumed(0) on non-empty data: incomplete parse.
-        // Put everything back and use closed state from the lookup above.
+        // Put everything back.
         driver.accumulators.put_back(self.conn_index, frozen);
         // A length-prefixed parser announced the remainder — record the
         // reserve target so the unfreeze merge allocates once at full
@@ -2495,6 +2496,15 @@ impl<F: FnMut(Bytes) -> ParseResult + Unpin> WithBytesFuture<'_, F> {
             driver.accumulators.reserve(self.conn_index, additional);
         }
 
+        // A finished read half means the rest is not coming. Read it again:
+        // the callback can have finished it (a `close` on the connection),
+        // and the value from before the callback would park a reader whose
+        // connection is closing (F21).
+        let is_closed = driver
+            .connections
+            .get(self.conn_index)
+            .map(|c| c.recv_finished())
+            .unwrap_or(true);
         if is_closed {
             self.f.take();
             return Poll::Ready(0);
