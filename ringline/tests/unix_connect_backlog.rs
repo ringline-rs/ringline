@@ -1,74 +1,115 @@
-//! Probe for L17.1 in `docs/journal/2026-11-send-recv-paradigms-audit.md`:
-//! what `connect_unix` resolves to on io_uring when the listener's backlog is
-//! full.
+//! `connect_unix` to a listener whose backlog is full, on io_uring (L17.1 in
+//! `docs/journal/2026-11-send-recv-paradigms-audit.md`).
 //!
-//! A listener bound with backlog 1 never accepts. Linux admits a Unix
-//! connection while the listener's queue length is at most its backlog
-//! (`unix_recvq_full` tests `>`), so the first two connects complete and the
-//! third and fourth meet a full queue. A nonblocking `connect(2)` returns
-//! `EAGAIN` there; this probe records what `IORING_OP_CONNECT` posts instead.
+//! `IORING_OP_CONNECT` to a full `AF_UNIX` backlog posts `-EAGAIN` at once,
+//! and a freed backlog slot completes nothing (measured on 6.8, 6.12 and
+//! 7.3, RINGLINE-35). With a connect timeout ringline retries until it runs
+//! out; without one the connect resolves `WouldBlock` at once.
 //!
-//! Each connect is awaited under `ringline::timeout` of 2 s through a pinned
-//! future, so a connect still pending at the timeout is kept, not dropped, and
-//! is polled again after the listener accepts. The probe prints one `RESULT`
-//! line per observation and asserts nothing, because the outcome is the
-//! kernel's. It is `#[ignore]`d; run it with
+//! Each test binds a listener, sets its backlog to 1 with a second
+//! `listen(2)` (`unix_listen` updates it), and fills it with two blocking std
+//! connects: Linux admits a Unix connection while the queue length is at most
+//! the backlog (`unix_recvq_full` tests `>`). A nonblocking `connect(2)` must
+//! then fail with `EAGAIN`, which the test asserts before it starts ringline.
 //!
-//! ```text
-//! cargo nextest run -p ringline --test unix_connect_backlog --run-ignored all --no-capture
-//! ```
-//!
-//! `experiments/unix-connect-backlog.toml` runs it on two kernels.
+//! `experiments/unix-connect-backlog.toml` runs these on Linux.
 
 #![cfg(has_io_uring)]
 #![allow(clippy::manual_async_fn)]
 
 mod common;
 
-use std::future::Future;
+use std::future::{Future, IntoFuture};
 use std::io;
 use std::os::fd::AsRawFd;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Mutex;
-use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use ringline::{AsyncEventHandler, ConfigBuilder, ConnectFuture, Connection, RinglineBuilder};
+use ringline::{AsyncEventHandler, ConfigBuilder, Connection, RinglineBuilder};
 
-static PATH: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
-/// Commands to the listener thread: `n` asks it to accept up to `n`
-/// connections without blocking; it replies with how many it accepted.
-static CMD: Mutex<Option<(mpsc::Sender<usize>, mpsc::Receiver<usize>)>> = Mutex::new(None);
-static DONE: Mutex<bool> = Mutex::new(false);
-
-const CONNECTS: usize = 4;
-const CONNECT_WAIT: Duration = Duration::from_secs(2);
-const ACCEPT_WAIT: Duration = Duration::from_secs(3);
-
-/// User plus system CPU time of the whole process, io-wq workers included.
-fn cpu_ms() -> f64 {
-    // SAFETY: all-zero is a valid `rusage`, and getrusage fills it.
-    let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
-    unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) };
-    let t = |tv: libc::timeval| tv.tv_sec as f64 * 1e3 + tv.tv_usec as f64 / 1e3;
-    t(ru.ru_utime) + t(ru.ru_stime)
+/// What a case's connect does.
+#[derive(Clone, Copy)]
+struct Case {
+    /// The connect timeout, if any.
+    timeout: Option<Duration>,
+    /// A bound on the whole connect, so a connect that never resolves fails
+    /// the test instead of hanging it.
+    outer: Duration,
 }
 
-fn describe(r: &io::Result<Connection>) -> String {
-    match r {
-        Ok(_) => "outcome=ok".to_string(),
-        Err(e) => format!(
-            "outcome=err kind={:?} errno={:?} msg={:?}",
-            e.kind(),
-            e.raw_os_error(),
-            e.to_string()
-        ),
+const CASES: [Case; 3] = [
+    // 0: timeout 200 ms, nobody accepts.
+    Case {
+        timeout: Some(Duration::from_millis(200)),
+        outer: Duration::from_secs(5),
+    },
+    // 1: timeout 2 s, one queued connection accepted after 100 ms.
+    Case {
+        timeout: Some(Duration::from_secs(2)),
+        outer: Duration::from_secs(5),
+    },
+    // 2: no timeout.
+    Case {
+        timeout: None,
+        outer: Duration::from_secs(1),
+    },
+];
+
+/// One case's socket path (in) and outcome (out), indexed by case, so the
+/// tests can run in parallel in one process.
+static PATHS: [Mutex<Option<PathBuf>>; 3] = [const { Mutex::new(None) }; 3];
+
+/// A case's outcome: `Ok(true)` connected, `Err(kind, raw errno)` failed,
+/// `Ok(false)` still pending at the outer bound; and the time it took.
+type Outcome = (Result<bool, (io::ErrorKind, Option<i32>)>, Duration);
+
+static OUTCOMES: [Mutex<Option<Outcome>>; 3] = [const { Mutex::new(None) }; 3];
+
+struct Connector<const N: usize>;
+
+impl<const N: usize> AsyncEventHandler for Connector<N> {
+    fn on_start(&self) -> Option<Pin<Box<dyn Future<Output = ()> + 'static>>> {
+        Some(Box::pin(async {
+            let case = CASES[N];
+            let path = PATHS[N].lock().unwrap().clone().unwrap();
+            let t0 = Instant::now();
+            let result = match case.timeout {
+                Some(d) => {
+                    let connect = ringline::connect_unix(&path).timeout(d).into_future();
+                    ringline::timeout(case.outer, connect).await
+                }
+                None => {
+                    let connect = ringline::connect_unix(&path).into_future();
+                    ringline::timeout(case.outer, connect).await
+                }
+            };
+            let elapsed = t0.elapsed();
+            let (outcome, conn) = match result {
+                Ok(Ok(conn)) => (Ok(true), Some(conn)),
+                Ok(Err(e)) => (Err((e.kind(), e.raw_os_error())), None),
+                Err(_) => (Ok(false), None),
+            };
+            drop(conn);
+            *OUTCOMES[N].lock().unwrap() = Some((outcome, elapsed));
+            let _ = ringline::request_shutdown();
+        }))
+    }
+
+    fn on_accept(&self, _conn: Connection) -> impl Future<Output = ()> + 'static {
+        async {}
+    }
+
+    fn create_for_worker(_id: usize) -> Self {
+        Connector
     }
 }
 
-/// A plain nonblocking `connect(2)` to `path`, as a control: what the kernel
-/// returns outside io_uring with the queue in the same state.
-fn raw_nonblocking_connect(path: &std::path::Path) -> String {
+/// A plain nonblocking `connect(2)` to `path`: `Ok` if it connected (the
+/// socket is closed again), otherwise the error.
+fn raw_nonblocking_connect(path: &Path) -> io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
     // SAFETY: a new socket this function owns and closes.
     let fd = unsafe {
@@ -78,196 +119,76 @@ fn raw_nonblocking_connect(path: &std::path::Path) -> String {
             0,
         )
     };
-    assert!(fd >= 0);
+    assert!(fd >= 0, "socket: {}", io::Error::last_os_error());
     // SAFETY: all-zero is a valid `sockaddr_un`.
     let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
     addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
-    let bytes = path.as_os_str().as_bytes();
-    for (d, s) in addr.sun_path.iter_mut().zip(bytes) {
+    for (d, s) in addr.sun_path.iter_mut().zip(path.as_os_str().as_bytes()) {
         *d = *s as libc::c_char;
     }
     let len = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
     // SAFETY: `addr` is a valid `sockaddr_un` of length `len`.
     let rc = unsafe { libc::connect(fd, (&raw const addr).cast(), len) };
     let out = if rc == 0 {
-        "outcome=ok".to_string()
+        Ok(())
     } else {
-        let e = io::Error::last_os_error();
-        format!(
-            "outcome=err kind={:?} errno={:?}",
-            e.kind(),
-            e.raw_os_error()
-        )
+        Err(io::Error::last_os_error())
     };
-    // SAFETY: `fd` is ours. Closing a connected control socket frees its
-    // queue slot only once the listener accepts and closes it; this probe
-    // prints the control after the ringline connects for that reason.
+    // SAFETY: `fd` is ours.
     unsafe { libc::close(fd) };
     out
 }
 
-/// Poll every pending connect until it resolves or `wait` passes, printing
-/// each resolution with its time since `t0`.
-async fn drain_pending(
-    phase: &str,
-    pending: &mut Vec<(usize, Pin<Box<ConnectFuture>>)>,
-    held: &mut Vec<Connection>,
-    wait: Duration,
-) {
-    let t0 = Instant::now();
-    let c0 = cpu_ms();
-    while !pending.is_empty() && t0.elapsed() < wait {
-        let mut i = 0;
-        while i < pending.len() {
-            let (n, fut) = &mut pending[i];
-            match ringline::timeout(Duration::from_millis(10), fut.as_mut()).await {
-                Ok(r) => {
-                    println!(
-                        "RESULT phase={phase} connect={n} {} elapsed_ms={}",
-                        describe(&r),
-                        t0.elapsed().as_millis()
-                    );
-                    if let Ok(c) = r {
-                        held.push(c);
-                    }
-                    drop(pending.remove(i));
-                }
-                Err(_) => i += 1,
-            }
-        }
-    }
-    for (n, _) in pending.iter() {
-        println!(
-            "RESULT phase={phase} connect={n} outcome=pending after_ms={}",
-            t0.elapsed().as_millis()
-        );
-    }
-    println!(
-        "RESULT phase={phase} cpu_ms={:.1} wall_ms={}",
-        cpu_ms() - c0,
-        t0.elapsed().as_millis()
-    );
+/// A listener with backlog 1 whose queue is full: the listener, the two
+/// queued client sockets, and the directory holding the socket.
+struct FullBacklog {
+    listener: UnixListener,
+    _queued: [UnixStream; 2],
+    dir: PathBuf,
+    path: PathBuf,
 }
 
-struct Probe;
-
-impl AsyncEventHandler for Probe {
-    fn on_start(&self) -> Option<Pin<Box<dyn Future<Output = ()> + 'static>>> {
-        Some(Box::pin(async {
-            let path = PATH.lock().unwrap().clone().unwrap();
-            let (tx, rx) = CMD.lock().unwrap().take().unwrap();
-            let mut held: Vec<Connection> = Vec::new();
-            let mut pending: Vec<(usize, Pin<Box<ConnectFuture>>)> = Vec::new();
-
-            // Phase 1: four connects in turn, each under a 2 s timeout, the
-            // earlier ones held open (or kept pending).
-            for n in 1..=CONNECTS {
-                let mut fut = Box::pin(ringline::connect_unix(&path).into_future());
-                let t0 = Instant::now();
-                let c0 = cpu_ms();
-                match ringline::timeout(CONNECT_WAIT, fut.as_mut()).await {
-                    Ok(r) => {
-                        println!(
-                            "RESULT phase=connect connect={n} {} elapsed_ms={} cpu_ms={:.1}",
-                            describe(&r),
-                            t0.elapsed().as_millis(),
-                            cpu_ms() - c0
-                        );
-                        if let Ok(c) = r {
-                            held.push(c);
-                        }
-                    }
-                    Err(_) => {
-                        println!(
-                            "RESULT phase=connect connect={n} outcome=timeout elapsed_ms={} cpu_ms={:.1}",
-                            t0.elapsed().as_millis(),
-                            cpu_ms() - c0
-                        );
-                        pending.push((n, fut));
-                    }
-                }
-            }
-
-            // Control: the same connect made with connect(2) directly.
-            println!(
-                "RESULT phase=control raw_nonblocking_connect {}",
-                raw_nonblocking_connect(&path)
-            );
-
-            // Phase 2: the listener accepts one connection.
-            tx.send(1).unwrap();
-            let got = rx.recv().unwrap();
-            println!("RESULT phase=accept1 accepted={got}");
-            drain_pending("accept1", &mut pending, &mut held, ACCEPT_WAIT).await;
-
-            // Phase 3: the listener accepts everything queued.
-            tx.send(16).unwrap();
-            let got = rx.recv().unwrap();
-            println!("RESULT phase=accept_all accepted={got}");
-            drain_pending("accept_all", &mut pending, &mut held, ACCEPT_WAIT).await;
-
-            println!("RESULT held={}", held.len());
-            drop(pending);
-            drop(held);
-            *DONE.lock().unwrap() = true;
-            let _ = ringline::request_shutdown();
-        }))
-    }
-    fn on_accept(&self, _conn: Connection) -> impl Future<Output = ()> + 'static {
-        async {}
-    }
-    fn create_for_worker(_id: usize) -> Self {
-        Probe
+impl Drop for FullBacklog {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
-#[test]
-#[ignore = "probe for L17.1; prints kernel-dependent results, asserts nothing"]
-fn connect_unix_to_a_full_backlog() {
-    let mut uts: libc::utsname = unsafe { std::mem::zeroed() };
-    unsafe { libc::uname(&mut uts) };
-    let release = unsafe { std::ffi::CStr::from_ptr(uts.release.as_ptr()) };
-    println!("RESULT kernel={}", release.to_string_lossy());
-
-    let dir = std::env::temp_dir().join(format!("ringline-unix-backlog-{}", std::process::id()));
+fn full_backlog(case: usize) -> FullBacklog {
+    let dir = std::env::temp_dir().join(format!(
+        "ringline-unix-backlog-{}-{case}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("sock");
-    let _ = std::fs::remove_file(&path);
-    let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    let listener = UnixListener::bind(&path).unwrap();
     // std listens with a large backlog; a second listen(2) on a listening
-    // Unix socket sets the backlog (`unix_listen`).
+    // Unix socket sets the backlog.
     // SAFETY: the listener's own descriptor.
     let rc = unsafe { libc::listen(listener.as_raw_fd(), 1) };
     assert_eq!(rc, 0, "listen: {}", io::Error::last_os_error());
-    listener.set_nonblocking(true).unwrap();
+    let queued = [
+        UnixStream::connect(&path).unwrap(),
+        UnixStream::connect(&path).unwrap(),
+    ];
+    let control = raw_nonblocking_connect(&path);
+    assert_eq!(
+        control.as_ref().map_err(|e| e.raw_os_error()),
+        Err(Some(libc::EAGAIN)),
+        "precondition: a nonblocking connect(2) to the full backlog fails with EAGAIN"
+    );
+    FullBacklog {
+        listener,
+        _queued: queued,
+        dir,
+        path,
+    }
+}
 
-    let (to_listener, cmds) = mpsc::channel::<usize>();
-    let (replies, from_listener) = mpsc::channel::<usize>();
-    *PATH.lock().unwrap() = Some(path.clone());
-    *CMD.lock().unwrap() = Some((to_listener, from_listener));
-    *DONE.lock().unwrap() = false;
-
-    let server = std::thread::spawn(move || {
-        let mut accepted = Vec::new();
-        while let Ok(n) = cmds.recv() {
-            let mut got = 0;
-            for _ in 0..n {
-                match listener.accept() {
-                    Ok((s, _)) => {
-                        accepted.push(s);
-                        got += 1;
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                    Err(e) => panic!("accept: {e}"),
-                }
-            }
-            if replies.send(got).is_err() {
-                break;
-            }
-        }
-        accepted.len()
-    });
-
+fn run<const N: usize>(path: &Path) -> Outcome {
+    *PATHS[N].lock().unwrap() = Some(path.to_path_buf());
+    *OUTCOMES[N].lock().unwrap() = None;
     let config = ConfigBuilder::new()
         .workers(1)
         .pin_to_core(false)
@@ -275,11 +196,67 @@ fn connect_unix_to_a_full_backlog() {
         .build()
         .expect("config");
     let (runtime, handles) = RinglineBuilder::new(config)
-        .launch::<Probe>()
+        .launch::<Connector<N>>()
         .expect("launch");
     common::join_workers(&runtime, handles);
-    let total = server.join().unwrap();
-    println!("RESULT listener_accepted_total={total}");
-    let _ = std::fs::remove_dir_all(&dir);
-    assert!(*DONE.lock().unwrap(), "probe did not finish");
+    OUTCOMES[N]
+        .lock()
+        .unwrap()
+        .take()
+        .expect("the connect task did not finish")
+}
+
+/// With a 200 ms timeout and nobody accepting, the connect retries until the
+/// timeout and resolves `TimedOut`, not `WouldBlock` at once.
+#[test]
+fn full_backlog_with_timeout_times_out() {
+    let backlog = full_backlog(0);
+    let (outcome, elapsed) = run::<0>(&backlog.path);
+    assert_eq!(
+        outcome.map_err(|(kind, _)| kind),
+        Err(io::ErrorKind::TimedOut),
+        "after {elapsed:?}"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(200),
+        "resolved after {elapsed:?}, before the 200 ms timeout"
+    );
+}
+
+/// With a 2 s timeout, a connect retried while the backlog is full succeeds
+/// once the listener accepts one queued connection, 100 ms in.
+#[test]
+fn full_backlog_with_timeout_connects_when_a_slot_frees() {
+    let backlog = full_backlog(1);
+    let accepted = std::thread::scope(|s| {
+        let acceptor = s.spawn(|| {
+            std::thread::sleep(Duration::from_millis(100));
+            backlog.listener.accept().map(|(stream, _)| stream)
+        });
+        let outcome = run::<1>(&backlog.path);
+        (outcome, acceptor.join().unwrap())
+    });
+    let ((outcome, elapsed), accept) = accepted;
+    let _held = accept.expect("accept");
+    assert_eq!(outcome, Ok(true), "after {elapsed:?}");
+    assert!(
+        elapsed >= Duration::from_millis(90),
+        "connected after {elapsed:?}, before the listener accepted"
+    );
+}
+
+/// Without a timeout, a full backlog resolves `WouldBlock` (`EAGAIN`) at once.
+#[test]
+fn full_backlog_without_timeout_would_block() {
+    let backlog = full_backlog(2);
+    let (outcome, elapsed) = run::<2>(&backlog.path);
+    assert_eq!(
+        outcome,
+        Err((io::ErrorKind::WouldBlock, Some(libc::EAGAIN))),
+        "after {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(100),
+        "resolved after {elapsed:?}, not at once"
+    );
 }
