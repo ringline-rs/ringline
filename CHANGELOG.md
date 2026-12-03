@@ -1798,14 +1798,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `PeerAddr::Unix` with an empty path, the same as an unnamed peer. The
   path now keeps its bytes. In 0.1.0 to 0.6.12. (#1044)
 
-- A Unix peer address whose path is not valid UTF-8 was reported as
-  `PeerAddr::Unix` with an empty path, the same as an unnamed peer. The
-  path now keeps its bytes. In 0.1.0 to 0.6.12. (#1044)
-
-- A Unix peer address whose path is not valid UTF-8 was reported as
-  `PeerAddr::Unix` with an empty path, the same as an unnamed peer. The
-  path now keeps its bytes. In 0.1.0 to 0.6.12. (#1044)
-
 - mio: the receive loop of a connected UDP bind stopped at the first receive
   error other than `WouldBlock` and `ECONNREFUSED`. Readiness is
   edge-triggered, so the datagrams queued behind a one-shot ICMP error
