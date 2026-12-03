@@ -457,7 +457,7 @@ Identity, accept, connect:
 - UX14. On mio, `connect_unix` fails with `io::Error::other("mio connect_unix not yet implemented")`. C `handler.rs:3022-3029`. D `CHANGELOG.md:861-862`. No test.
 - UX15. Park has no transport condition. An accepted Unix connection the handler offers can be parked and carries its `PeerAddr` (`ringline/src/park.rs:22`). A `connect_unix` connection is refused as `Outbound` (`driver.rs:1624-1634`). I did not search the park unit tests for a Unix case.
 - UX16. `bound_addr`, `bound_addr_of` and `bound_addrs` report `None` for a Unix listener. D `worker.rs:134-136`, `148-150`, `157-159` (E). T `echo.rs:6043`.
-- UX17. `bind_unix` unlinks an existing socket file before binding. D `worker.rs:968`. Whether the file is removed at shutdown: unverified.
+- UX17. `bind_unix` unlinks an existing socket file before binding. D `worker.rs:968`. Since #1040 it removes only a socket nothing listens on, and removes its own file when the acceptor exits.
 - UX18. On a Unix listener with a full backlog, a non-blocking connect fails `EAGAIN`. D `config.rs:784-785` (E).
 - UX19. A path longer than `sun_path` minus one byte is truncated silently by `unix_path_to_sockaddr` (`ringline/src/backend/sockaddr.rs:88-89`). Not stated anywhere; candidate finding.
 
