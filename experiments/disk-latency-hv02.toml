@@ -1,0 +1,117 @@
+# disk-latency on hv02's spare NVMe (Samsung SSD 960 EVO 1TB), passed through
+# to the guest by its pci_roles role `960evo-1tb`: direct_io reads and writes
+# on /dev/nvme0n1 and NVMe passthrough reads and writes on /dev/ng0n1, each at
+# QD1 and QD32, 4 KiB random offsets in the first 1 GiB. Writes overwrite that
+# range. The guard is nvme-smoke-hv02.toml's: exactly one NVMe controller, the
+# 960 EVO, nothing mounted from it. Host writes are read from the SMART log
+# before the first write and once a second while a write cell runs; the cell
+# is killed, and no later cell starts, once the job has written
+# `write_budget_gb` (64) GB of the SMART log's Data Units Written (512,000
+# bytes each).
+#
+# Binaries come from bench-harness-build.toml's bench-bins.tgz. Each line of
+# disk-results.jsonl is one disk-latency report.
+name = "ringline disk-latency on hv02's spare NVMe {label}"
+
+[params]
+bins_artifact = "REPLACE-WITH-ARTIFACT-ID"
+label         = ""
+image         = "debian-13-6.12"
+warmup        = "2"
+duration      = "10"
+block_size    = "4096"
+span          = "1073741824"
+write_budget_gb = "64"
+
+[[jobs]]
+name = "disk"
+tags = ["host:hv02", "nvme:960evo-1tb"]
+
+[[jobs.steps]]
+type = "anvil-vm"
+label = "disk-latency cells"
+shape = "z1.c"
+image = "{image}"
+gpu = false
+ports = 0
+pci_roles = ["960evo-1tb"]
+boot_timeout = 600
+payload_timeout = 3600
+inputs = [{ artifact = "{bins_artifact}", name = "bench-bins.tgz", dest = "/home/anvil" }]
+artifacts = ["/home/anvil/disk.log", "/home/anvil/disk-results.jsonl"]
+upload = true
+payload = '''
+set -uo pipefail
+cd /home/anvil
+{
+  cat /etc/anvil-instance.json 2>/dev/null; echo
+  uname -srm
+  sudo -n true || { echo "NO SUDO"; exit 1; }
+  n=$(ls -d /sys/class/nvme/nvme* 2>/dev/null | wc -l)
+  model=$(cat /sys/class/nvme/nvme0/model 2>/dev/null | sed 's/ *$//')
+  echo "nvme controllers=$n model=[$model] fw=$(cat /sys/class/nvme/nvme0/firmware_rev 2>/dev/null)"
+  [ "$n" = 1 ] || { echo "GUARD: expected one NVMe controller"; exit 1; }
+  [ "$model" = "Samsung SSD 960 EVO 1TB" ] || { echo "GUARD: unexpected model"; exit 1; }
+  [ -b /dev/nvme0n1 ] && [ -c /dev/ng0n1 ] || { echo "GUARD: no nvme0n1 / ng0n1"; exit 1; }
+  if lsblk -no MOUNTPOINT /dev/nvme0n1 | grep -q .; then echo "GUARD: mounted"; exit 1; fi
+  if findmnt -no SOURCE / | grep -q nvme; then echo "GUARD: root on nvme"; exit 1; fi
+  echo "GUARD ok"
+  q=/sys/block/nvme0n1/queue
+  echo "logical_block_size=$(cat $q/logical_block_size) write_cache=[$(cat $q/write_cache)] fua=$(cat $q/fua) scheduler=$(cat $q/scheduler)"
+  tar xzf bench-bins.tgz && chmod +x out/*
+  : > disk-results.jsonl
+  # The image has no nvme-cli: read the SMART log through the admin ioctl.
+  cat > smart.py <<'PY'
+import ctypes, fcntl, os, struct, sys
+# Get Log Page 0x02 (SMART / Health) through NVME_IOCTL_ADMIN_CMD; prints
+# Data Units Written (bytes 48..63, little endian, units of 512,000 bytes).
+buf = ctypes.create_string_buffer(512)
+cmd = struct.pack("<BBHIIIQQII6III", 0x02, 0, 0, 0xFFFFFFFF, 0, 0, 0,
+                  ctypes.addressof(buf), 0, 512, (127 << 16) | 0x02,
+                  0, 0, 0, 0, 0, 0, 0)
+assert len(cmd) == 72
+fd = os.open(sys.argv[1], os.O_RDONLY)
+r = fcntl.ioctl(fd, 0xC0484E41, bytearray(cmd))
+if r != 0:
+    sys.exit("Get Log Page 0x02 failed: NVMe status 0x%x" % r)
+print(int.from_bytes(buf.raw[48:64], "little"))
+PY
+  duw() { sudo python3 smart.py /dev/nvme0 2>/dev/null; }
+  duw0=$(duw)
+  { [ -n "$duw0" ] && [ "$duw0" -gt 0 ]; } || { echo "GUARD: cannot read SMART data_units_written"; sudo python3 smart.py /dev/nvme0; exit 1; }
+  limit=$(( duw0 + {write_budget_gb} * 1000000000 / 512000 ))
+  echo "data_units_written start=$duw0 limit=$limit"
+  common="--block-size {block_size} --span {span} --warmup {warmup} --duration {duration}"
+  over=0
+  for cell in "direct-read /dev/nvme0n1" "direct-write /dev/nvme0n1" "nvme-read /dev/ng0n1" "nvme-write /dev/ng0n1"; do
+    set -- $cell
+    for qd in 1 32; do
+      [ "$over" = 0 ] || { echo "CELL op=$1 qd=$qd skipped: write budget reached"; continue; }
+      sudo ./out/disk-latency --op $1 --path $2 --qd $qd --allow-write $common > cell.json 2> cell.err &
+      pid=$!
+      # Poll SMART only while writing: an admin command a second would land
+      # on the drive during the read cells' latency measurement. The write
+      # cells' p99.99 and max include these commands, about one a second.
+      case $1 in
+        *-write)
+          while [ -d /proc/$pid ]; do
+            d=$(duw)
+            if [ -z "$d" ] || [ "$d" -ge "$limit" ]; then
+              echo "GUARD: write budget reached or SMART unreadable ($d)"; over=1; sudo pkill -x disk-latency
+            fi
+            sleep 1
+          done ;;
+      esac
+      wait $pid
+      rc=$?
+      echo "CELL op=$1 qd=$qd rc=$rc"
+      cat cell.err
+      cat cell.json | tee -a disk-results.jsonl
+    done
+  done
+  echo "data_units_written end=$(duw) start=$duw0"
+  echo ALLDONE
+} 2>&1 | tee disk.log
+grep -q '^ALLDONE' disk.log || exit 1
+! grep -qE '^CELL .* rc=[1-9]|GUARD:' disk.log
+'''
