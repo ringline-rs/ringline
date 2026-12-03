@@ -3724,8 +3724,9 @@ impl SendHalf {
     /// On io_uring the socket is a fixed file, so this installs a real
     /// descriptor for it with `IORING_OP_FIXED_FD_INSTALL`, reads the option
     /// and closes the descriptor, one round trip through the ring; a full
-    /// submission queue delays the install and does not fail it. On mio it
-    /// reads the option at once.
+    /// submission queue delays the install and does not fail it. On mio the
+    /// worker's backend reads the option when the future is first polled,
+    /// and the future resolves in the worker's next pass.
     ///
     /// # Errors
     ///

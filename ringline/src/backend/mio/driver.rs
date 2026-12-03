@@ -2856,7 +2856,7 @@ pub(crate) mod tests {
     }
 
     /// Set `SO_SNDBUF`/`SO_RCVBUF` on a raw fd.
-    fn set_socket_buf(fd: RawFd, option: libc::c_int, bytes: libc::c_int) {
+    pub(crate) fn set_socket_buf(fd: RawFd, option: libc::c_int, bytes: libc::c_int) {
         let rc = unsafe {
             libc::setsockopt(
                 fd,

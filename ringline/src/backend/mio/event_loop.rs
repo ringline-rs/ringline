@@ -1925,7 +1925,7 @@ mod tests {
     use super::*;
     use crate::backend::completion_backend::F_WAITED;
     use crate::backend::mio::driver::tests::{
-        attach_backend_conn, attach_backend_conn_with, attach_conn, token,
+        attach_backend_conn, attach_backend_conn_with, attach_conn, set_socket_buf, token,
     };
     use crate::config::ConfigBuilder;
 
@@ -4388,6 +4388,73 @@ mod tests {
         el.executor.ready_queue.push_back(idx | STANDALONE_BIT);
         el.poll_ready_tasks();
         (seen, idx | STANDALONE_BIT)
+    }
+
+    /// `send_buffer_size` reads `SO_SNDBUF` through the backend's `SockOpt`:
+    /// the task parks after its first poll, the completion wakes it, and it
+    /// resolves with the value the socket reports. A second read after the
+    /// option changed returns the new value. Catches a completion that does
+    /// not wake the task, keeps no result, or a value cached on the
+    /// connection.
+    #[test]
+    fn send_buffer_size_reads_the_option_through_the_backend() {
+        type Seen = std::rc::Rc<std::cell::Cell<Option<io::Result<usize>>>>;
+        let read = |el: &mut AsyncEventLoop<NoopHandler>, ctx: ConnCtx| -> usize {
+            let seen: Seen = std::rc::Rc::new(std::cell::Cell::new(None));
+            let record = seen.clone();
+            let idx = el
+                .executor
+                .standalone_slab
+                .spawn(Box::pin(async move {
+                    record.set(Some(ctx.send_buffer_size().await));
+                }))
+                .expect("a free standalone slot");
+            el.executor.ready_queue.push_back(idx | STANDALONE_BIT);
+            el.poll_ready_tasks();
+            let pending = seen.take();
+            assert!(
+                pending.is_none(),
+                "resolved before its completion: {pending:?}"
+            );
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                assert!(Instant::now() < deadline, "send_buffer_size never resolved");
+                el.wait_for_io(Some(Duration::from_millis(10)))
+                    .expect("wait_for_io");
+                el.executor.collect_wakeups();
+                el.poll_ready_tasks();
+                if let Some(result) = seen.take() {
+                    return result.expect("send_buffer_size");
+                }
+            }
+        };
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, _client) = attach_conn(&mut el.driver);
+        let ctx = ConnCtx::new(conn_index, el.driver.connections.generation(conn_index));
+        let fd = el.driver.stream_fd(conn_index as usize).expect("an fd");
+        let sndbuf = |fd| {
+            let mut value: libc::c_int = 0;
+            let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            // SAFETY: `value` and `len` outlive the call.
+            let rc = unsafe {
+                libc::getsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_SNDBUF,
+                    (&raw mut value).cast(),
+                    &mut len,
+                )
+            };
+            assert_eq!(rc, 0);
+            value as usize
+        };
+        let first = read(&mut el, ctx);
+        assert_eq!(first, sndbuf(fd));
+        set_socket_buf(fd, libc::SO_SNDBUF, (first / 4 + 4096) as libc::c_int);
+        let want = sndbuf(fd);
+        assert_ne!(want, first, "the option did not change");
+        assert_eq!(read(&mut el, ctx), want);
     }
 
     /// `abort` wakes a gate waiting in another task: with no event on the
