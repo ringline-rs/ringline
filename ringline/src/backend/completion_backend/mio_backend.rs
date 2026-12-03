@@ -1374,11 +1374,17 @@ impl CompletionBackend for MioBackend {
         // SAFETY: plain data, filled below.
         let mut addr: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
         let len = crate::backend::socket_addr_to_sockaddr(*peer, &mut addr);
-        // The kernel reports a peer connected as the unspecified address as
-        // a local one (127.0.0.1 on macOS), so a send to the configured
-        // unspecified peer goes to the connected peer too.
-        let to_connected = connected
-            .is_some_and(|c| c == *peer || (peer.ip().is_unspecified() && c.port() == peer.port()));
+        // A socket connected to the unspecified address reports a loopback
+        // peer (the kernel connects it to a local address), so a send to the
+        // unspecified address of the same family and port goes to the
+        // connected peer too.
+        let to_connected = connected.is_some_and(|c| {
+            c == *peer
+                || (peer.ip().is_unspecified()
+                    && c.ip().is_loopback()
+                    && c.is_ipv4() == peer.is_ipv4()
+                    && c.port() == peer.port())
+        });
         // Raw calls: mio's `send_to` re-arms the socket's READABLE interest
         // on `WouldBlock` under the poll selector, and `arm` keeps its own
         // record of armed interests, which a re-arm it did not make would
@@ -2819,6 +2825,41 @@ mod tests {
         let mut buf = [0u8; 8];
         let n = receiver.recv(&mut buf).unwrap();
         assert_eq!(&buf[..n], b"one");
+        finish(b, &mut out);
+    }
+
+    /// A send to the unspecified address on a socket connected to a remote
+    /// peer on the same port does not go to that peer: on Linux it reaches
+    /// the local socket on that port, and macOS refuses it (`EISCONN`).
+    /// Catches a backend that sends every unspecified destination with the
+    /// connected port to the connected peer.
+    #[test]
+    fn try_send_to_the_unspecified_address_skips_a_remote_connected_peer() {
+        let mut out = Vec::new();
+        let mut h = MioHarness::new();
+        let mut b = h.setup();
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let port = receiver.local_addr().unwrap().port();
+        let mine = UdpSocket::bind("0.0.0.0:0").unwrap();
+        // 192.0.2.0/24 is reserved for documentation; connecting a UDP
+        // socket sends nothing. A host with no route to it skips the test.
+        if let Err(e) = mine.connect(("192.0.2.1", port)) {
+            eprintln!("skipped: no route to 192.0.2.1: {e}");
+            return;
+        }
+        let fd = b.register(mine.into(), FdKind::Datagram).unwrap();
+        let to: SocketAddr = ([0, 0, 0, 0], port).into();
+        let sent = b.try_send_to(fd, b"x", &to);
+        let mut buf = [0u8; 4];
+        if cfg!(target_os = "linux") {
+            assert_eq!(sent.unwrap(), 1);
+            assert_eq!(receiver.recv(&mut buf).expect("not delivered locally"), 1);
+        } else {
+            assert!(sent.is_err(), "sent to the remote peer: {sent:?}");
+        }
         finish(b, &mut out);
     }
 

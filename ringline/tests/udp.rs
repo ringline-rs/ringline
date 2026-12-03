@@ -2729,7 +2729,7 @@ fn send_gso(sock: &UdpSocket, to: SocketAddr, data: &[u8], seg: u16) {
 #[test]
 #[cfg_attr(
     has_io_uring,
-    ignore = "io_uring delivers the GSO send as one 300-byte datagram (Linux 6.12)"
+    ignore = "io_uring receives a connected UDP socket with RECV, which drops the GRO segment size"
 )]
 fn udp_gro_splits_a_coalesced_datagram() {
     let _guard = UDP_SLOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());

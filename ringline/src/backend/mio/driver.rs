@@ -400,11 +400,15 @@ fn backend_limits(config: &Config) -> Limits {
 /// and a GRO-coalesced one.
 const UDP_RECV_LEN: usize = 1 << 16;
 
-/// How long a UDP socket waits before its next receive after an error that
-/// the event loop's `udp_drain_action` does not skip, or after the backend
-/// refused the receive. A `RecvFrom` armed at once would make the failing
-/// call again on every pass of the loop.
+/// How long a UDP socket waits before its next receive after an error for
+/// which the event loop's `udp_drain_action` returns `Stop`, or after the
+/// backend refused the receive. A `RecvFrom` armed at once would make the
+/// failing call again on every pass of the loop.
 pub(crate) const UDP_RECV_RETRY: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// The shortest interval between two logged receive failures of one UDP
+/// socket.
+const UDP_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// A bound UDP socket registered with the worker's backend, and the memory
 /// its `RecvFrom` names. Boxed, so the addresses stay put while the
@@ -416,13 +420,15 @@ pub(crate) struct UdpSocketState {
     segment: Box<u16>,
     /// A `RecvFrom` is in flight.
     armed: bool,
-    /// Receive errors since the last datagram (`udp_drain_action` in the
-    /// event loop).
+    /// Receive errors since the last datagram or the last delayed receive
+    /// (`udp_drain_action` in the event loop).
     pub(crate) errors: u32,
-    /// When to arm the next `RecvFrom`, after an error `udp_drain_action`
-    /// does not skip or a refused submit; `None` when it is armed or due at
-    /// once.
+    /// When to arm the next `RecvFrom`, after an error for which
+    /// `udp_drain_action` returns `Stop` or a refused submit; `None` when it
+    /// is armed or due at once.
     retry_at: Option<std::time::Instant>,
+    /// When a receive failure was last logged (`udp_log_due`).
+    logged_at: Option<std::time::Instant>,
 }
 
 /// The state of a connection's `send_buffer_size` read
@@ -804,10 +810,25 @@ impl Driver {
         } {
             Ok(()) => u.armed = true,
             Err(e) => {
-                log::warn!("UDP socket {idx}: receive not armed: {e}");
                 u.retry_at = Some(std::time::Instant::now() + UDP_RECV_RETRY);
+                if self.udp_log_due(idx) {
+                    log::warn!("UDP socket {idx}: receive not armed: {e}");
+                }
             }
         }
+    }
+
+    /// Whether a failed receive on UDP socket `idx` should be logged: at
+    /// most one line per [`UDP_LOG_INTERVAL`] per socket, since a socket
+    /// failing on every receive fails every [`UDP_RECV_RETRY`].
+    pub(crate) fn udp_log_due(&mut self, idx: usize) -> bool {
+        let now = std::time::Instant::now();
+        let u = &mut self.udp_sockets[idx];
+        if u.logged_at.is_some_and(|at| now < at + UDP_LOG_INTERVAL) {
+            return false;
+        }
+        u.logged_at = Some(now);
+        true
     }
 
     /// Arm UDP socket `idx`'s next `RecvFrom` at `at` instead of now.
@@ -1052,6 +1073,7 @@ impl Driver {
                 armed: false,
                 errors: 0,
                 retry_at: None,
+                logged_at: None,
             });
         }
         let backend_files = backend.caps().contains(Caps::FILE_OPS);

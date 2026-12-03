@@ -661,10 +661,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   it read every waiting datagram on each readable event. Datagrams beyond
   `udp_recv_queue_capacity` are still dropped and counted. The receive
   buffer is 64 KiB per socket, allocated at launch, instead of on the stack.
-  After a receive error that is not a one-shot ICMP error or `EINTR`, or
-  after more than 16 errors with no datagram between them, the socket's next
-  receive waits 10 ms, where the socket was read again at its next readable
-  event.
+  After a receive error that is not a one-shot ICMP error or `EINTR`, and
+  after every 17th one-shot error in a row, the socket's next receive waits
+  10 ms, where the socket was read again at its next readable event. A
+  socket's failed receives are logged at most once a second.
 - mio: `SendHalf::send_buffer_size` resolves in the worker's next pass,
   where it resolved on its first poll; the value is still read from the
   socket when the future is first polled.

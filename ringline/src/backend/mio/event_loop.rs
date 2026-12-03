@@ -429,12 +429,6 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         }
     }
 
-    /// Steps 3 and 4 of the run loop: submit the send-side operations of
-    /// the connections with queued sends, arm a `Hangup` on each backend
-    /// connection whose receive side went idle and that no reader armed a
-    /// `Recv` on since, wait up to `timeout` for completions and for the
-    /// events of the driver's own sources, then handle the events and the
-    /// completions, and mark the sends that waited for room.
     /// Step 1 of [`run`](Self::run): fire expired timers, close TLS
     /// connections whose handshake deadline has passed, and arm the UDP
     /// receives whose retry time has come.
@@ -444,6 +438,12 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         self.driver.arm_due_udp_recvs(Instant::now());
     }
 
+    /// Steps 3 and 4 of the run loop: submit the send-side operations of
+    /// the connections with queued sends, arm a `Hangup` on each backend
+    /// connection whose receive side went idle and that no reader armed a
+    /// `Recv` on since, wait up to `timeout` for completions and for the
+    /// events of the driver's own sources, then handle the events and the
+    /// completions, and mark the sends that waited for room.
     fn wait_for_io(&mut self, timeout: Option<Duration>) -> Result<(), crate::error::Error> {
         self.driver.submit_dirty_sends();
         self.driver.arm_hangups();
@@ -1416,7 +1416,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                     self.driver.arm_udp_recv(idx);
                 }
                 DrainAction::Stop => {
-                    log_udp_drain_error(idx as u32, &e);
+                    if self.driver.udp_log_due(idx) {
+                        log_udp_drain_error(idx as u32, &e);
+                    }
                     self.driver.udp_sockets[idx].errors = 0;
                     self.driver
                         .retry_udp_recv_at(idx, Instant::now() + UDP_RECV_RETRY);
@@ -1968,8 +1970,8 @@ enum DrainAction {
 /// other error delays the next receive: arming it at once after a
 /// persistent error such as `ENOMEM` would spin the worker.
 ///
-/// `errors` counts the errors the socket has read since its last datagram.
-/// When it is [`MAX_DRAIN_ERRORS`] or more, the next receive is delayed
+/// `errors` counts the errors the socket has read since its last datagram
+/// or its last delayed receive. When it is [`MAX_DRAIN_ERRORS`] or more, the next receive is delayed
 /// whatever the error: each one-shot ICMP error needs its own ICMP message,
 /// so a longer run is an error the socket returns on every call, such as
 /// the `EACCES` a security module that denies the read returns from
@@ -4609,6 +4611,59 @@ mod tests {
         let want = sndbuf(fd);
         assert_ne!(want, first, "the option did not change");
         assert_eq!(read(&mut el, ctx), want);
+    }
+
+    /// A UDP receive the backend refuses is retried after `UDP_RECV_RETRY`,
+    /// so the socket does not stop receiving.
+    #[test]
+    fn udp_recv_the_backend_refuses_is_retried() {
+        let config = ConfigBuilder::new()
+            .workers(1)
+            .pin_to_core(false)
+            .max_connections(16)
+            .send_pool(4, 64)
+            .no_fs()
+            .udp_bind("127.0.0.1:0".parse().unwrap())
+            .tick_timeout_us(0)
+            .build()
+            .expect("valid test config");
+        let (mut el, _wake) = test_loop(&config);
+        let fd = el.driver.udp_sockets[0].fd;
+        // Fill the backend's in-flight operations. A `SockOpt` completes at
+        // submit and stays in flight until a wait collects it; more than one
+        // on a descriptor breaks contract 3, which this backend tolerates.
+        let mut filled = 0;
+        loop {
+            let op = Op::SockOpt {
+                fd,
+                level: libc::SOL_SOCKET,
+                name: libc::SO_SNDBUF,
+            };
+            // SAFETY: the operation names no memory.
+            if unsafe {
+                el.driver
+                    .backend
+                    .submit(op, encode_user_data(UD_CLOSE, 0, 0))
+            }
+            .is_err()
+            {
+                break;
+            }
+            filled += 1;
+            assert!(filled < 100_000, "the backend never refused");
+        }
+        el.driver.arm_udp_recv(0);
+        let at = el
+            .driver
+            .next_udp_retry()
+            .expect("a refused receive was not retried");
+        // Collect the filler; the loop ignores `UD_CLOSE` completions.
+        el.wait_for_io(Some(Duration::ZERO)).expect("wait_for_io");
+        while Instant::now() < at {
+            std::thread::sleep(at - Instant::now());
+        }
+        el.fire_deadlines();
+        assert_eq!(el.driver.next_udp_retry(), None, "not armed when due");
     }
 
     /// A UDP receive that fails with a one-shot ICMP error arms the next
