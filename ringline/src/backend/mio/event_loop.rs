@@ -1768,17 +1768,22 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
 
         // Check for timed-out connect operations. `connect_pending` counts
         // armed deadlines so the common no-outbound-connects case skips the
-        // scan entirely.
+        // scan entirely. The scan also finds the earliest deadline left,
+        // which bounds the next wait (`next_connect_deadline`).
         if self.driver.connect_pending > 0 {
             let now = Instant::now();
             let mut timed_out: Vec<u32> = Vec::new();
+            let mut min: Option<Instant> = None;
             for (idx, deadline) in self.driver.connect_deadlines.iter().enumerate() {
-                if let Some(dl) = deadline
-                    && now >= *dl
-                {
-                    timed_out.push(idx as u32);
+                if let Some(dl) = *deadline {
+                    if now >= dl {
+                        timed_out.push(idx as u32);
+                    } else {
+                        min = Some(min.map_or(dl, |m| m.min(dl)));
+                    }
                 }
             }
+            self.driver.connect_deadline_min = min;
             for conn_index in timed_out {
                 self.driver.connect_deadlines[conn_index as usize] = None;
                 self.driver.connect_pending -= 1;

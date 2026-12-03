@@ -1533,8 +1533,8 @@ impl ConfigBuilder {
     /// Set the tick interval in microseconds: the longest a worker waits for
     /// I/O before calling [`on_tick`](crate::AsyncEventHandler::on_tick)
     /// again (default 10,000, 10 ms). 0 = no tick: the wait ends only at a
-    /// completion or the worker's earliest timer, TLS handshake or close
-    /// deadline, or a connect's timeout. Timers fire at their own deadlines
+    /// completion, a cross-thread wake, or the worker's earliest timer, TLS
+    /// handshake, connect or close deadline. Timers fire at their own deadlines
     /// whatever this is. Both backends honour it.
     ///
     /// On io_uring the tick also sets how often a worker publishes its

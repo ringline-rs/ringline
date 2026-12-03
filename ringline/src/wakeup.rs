@@ -404,4 +404,42 @@ mod tests {
         waker.join().expect("waking thread");
         assert_eq!(handle.take_early_wakes(), 0, "the wake went to the backend");
     }
+
+    /// A wake made while the worker is not waiting ends the next wait even
+    /// when that wait first arms a socket. Under mio's poll selector every
+    /// register, reregister and deregister writes and then drains the
+    /// selector's notify descriptor, which erases a wake written to it
+    /// before; `MioBackend::wait` checks the flag `MioWaker` sets instead.
+    #[test]
+    fn a_wake_before_an_arm_ends_the_wait() {
+        use crate::backend::completion_backend::{FdKind, Op};
+        let ((), handle) = super::create_wake_fd().expect("wake handle");
+        let mut b = backend();
+        handle.as_wake_fd().install(b.waker());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let _client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let fd = b
+            .register(std::os::fd::OwnedFd::from(server), FdKind::Stream)
+            .unwrap();
+        // SAFETY: a hangup poll references no driver memory.
+        unsafe { b.submit(Op::Hangup { fd }, 1).unwrap() };
+        let _ = time_wait(&mut b, Duration::from_millis(50));
+        // Another thread wakes the worker while it is not waiting.
+        let wake = handle.as_wake_fd();
+        std::thread::spawn(move || wake.wake()).join().unwrap();
+        // A second socket, whose operation the next wait arms before it polls.
+        let _client2 = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server2, _) = listener.accept().unwrap();
+        let fd2 = b
+            .register(std::os::fd::OwnedFd::from(server2), FdKind::Stream)
+            .unwrap();
+        // SAFETY: as above.
+        unsafe { b.submit(Op::Hangup { fd: fd2 }, 2).unwrap() };
+        let took = time_wait(&mut b, Duration::from_secs(3));
+        assert!(
+            took < Duration::from_secs(1),
+            "the wake was lost: waited {took:?}"
+        );
+    }
 }

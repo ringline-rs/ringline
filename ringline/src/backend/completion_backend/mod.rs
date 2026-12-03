@@ -449,7 +449,9 @@ pub(crate) trait CompletionBackend: Sized {
 
 /// Wakes one worker's backend from any thread.
 pub(crate) trait Wake: Clone + Send + Sync + 'static {
-    /// Make the worker's current or next `wait` return. Never blocks.
+    /// Make the worker's current or next `wait` return, including a next
+    /// `wait` that starts or re-arms operations before it blocks. Never
+    /// blocks.
     /// Harmless after the worker has exited.
     fn wake(&self);
 }

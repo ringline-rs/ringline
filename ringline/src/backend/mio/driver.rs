@@ -477,6 +477,13 @@ pub(crate) struct Driver {
     pub(crate) connect_pending: u32,
     /// Per-connection connect timeout deadline (None if no timeout or not connecting).
     pub(crate) connect_deadlines: Vec<Option<std::time::Instant>>,
+    /// No later than the earliest of `connect_deadlines`: lowered when a
+    /// deadline is armed, and set to the exact minimum by the scan in the
+    /// event loop's `fire_expired_timers`. A connect that completes or
+    /// closes leaves it as it was, so it can be earlier than every armed
+    /// deadline; the wait it bounds then ends early, and that pass's scan
+    /// corrects it.
+    pub(crate) connect_deadline_min: Option<std::time::Instant>,
     /// TLS handshakes in progress and their deadlines.
     pub(crate) handshake_deadlines: crate::tls::handshake_deadline::HandshakeDeadlines,
     /// Whether to set TCP_NODELAY on accepted and outbound connections.
@@ -899,6 +906,7 @@ impl Driver {
             tls_out: Vec::new(),
             connect_pending: 0,
             connect_deadlines: vec![None; max_conn],
+            connect_deadline_min: None,
             handshake_deadlines: crate::tls::handshake_deadline::HandshakeDeadlines::new(
                 config.tls_handshake_timeout,
                 config.max_connections,
@@ -997,6 +1005,7 @@ impl Driver {
             settled_sends: &mut self.settled_sends,
             capacity_released: &mut self.capacity_released,
             connect_deadlines: &mut self.connect_deadlines,
+            connect_deadline_min: &mut self.connect_deadline_min,
             disk_io_pool: &self.disk_io_pool,
             disk_io_tx: &self.disk_io_tx,
             wake_handle: self.wake_handle,
@@ -1380,13 +1389,14 @@ impl Driver {
         self.pending_closes.push(conn_index);
     }
 
-    /// The earliest connect deadline (`arm_connect_timeout`), if a connect
-    /// has one. A scan of the connections, made only while one does.
+    /// A bound on the earliest connect deadline (`arm_connect_timeout`), if
+    /// a connect has one: `connect_deadline_min`, which is never later than
+    /// it and may be earlier.
     pub(crate) fn next_connect_deadline(&self) -> Option<std::time::Instant> {
         if self.connect_pending == 0 {
             return None;
         }
-        self.connect_deadlines.iter().flatten().min().copied()
+        self.connect_deadline_min
     }
 
     /// The earliest close deadline (`close_notify_deadline`) among the

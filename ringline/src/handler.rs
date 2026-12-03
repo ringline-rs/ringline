@@ -2753,6 +2753,8 @@ pub(crate) struct DriverCtx<'a> {
     pub(crate) capacity_released: &'a mut bool,
     /// Per-connection connect timeout deadlines.
     pub(crate) connect_deadlines: &'a mut Vec<Option<std::time::Instant>>,
+    /// Mirror of `Driver::connect_deadline_min`.
+    pub(crate) connect_deadline_min: &'a mut Option<std::time::Instant>,
     pub(crate) sends_dirty: &'a mut Vec<u32>,
     pub(crate) sends_dirty_flag: &'a mut Vec<bool>,
     pub(crate) connect_pending: &'a mut u32,
@@ -3291,12 +3293,22 @@ impl<'a> DriverCtx<'a> {
     /// not depend on the transport. Mirrors the io_uring method of the same
     /// name (#528).
     pub(crate) fn arm_connect_timeout(&mut self, conn_index: u32, timeout_ms: u64) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+        // With no deadline armed, the cached minimum may be a deadline of a
+        // connect that has since finished; drop it.
+        if *self.connect_pending == 0 {
+            *self.connect_deadline_min = None;
+        }
         if self.connect_deadlines[conn_index as usize]
-            .replace(std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms))
+            .replace(deadline)
             .is_none()
         {
             *self.connect_pending += 1;
         }
+        *self.connect_deadline_min = Some(match *self.connect_deadline_min {
+            Some(min) => min.min(deadline),
+            None => deadline,
+        });
     }
 
     /// Start an outbound TLS connection. Returns its token immediately; the
