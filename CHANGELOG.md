@@ -1745,14 +1745,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - `bind_unix` deleted whatever file was at its path before binding, a
   regular file included. It now removes only a socket; with a file of any
-  other type at the path, `launch` fails with `EADDRINUSE` and the file is
-  left in place. In 0.1.0 to 0.6.12. (#1036)
+  other type at the path, a symbolic link included (even one to a stale
+  socket), `launch` fails with `EADDRINUSE` and the file is left in place. In 0.1.0 to 0.6.12. (#1036)
 
 - A Unix socket path longer than `sun_path` allows (103 bytes on macOS, 107
   on Linux) was cut short without an error: `bind_unix` bound a socket at
   the shortened path and `launch` returned `Ok`, and on io_uring
-  `connect_unix` connected to the shortened path. Both now fail with
-  `InvalidInput`, and `bind_unix` removes nothing at the path first. In
+  `connect_unix` connected to the shortened path. `launch` now fails with an
+  `InvalidInput` error and removes nothing at the path first; `connect_unix`
+  resolves to an error of kind `Other` wrapping that `InvalidInput` error. In
   0.1.0 to 0.6.12. (#1036)
 
 - A `with_bytes` callback that closed its own connection

@@ -7890,12 +7890,20 @@ fn bind_unix_does_not_delete_a_regular_file() {
     let result = RinglineBuilder::new(test_config())
         .bind_unix(&path)
         .launch::<AsyncEcho>();
-    if let Ok((shutdown, handles)) = result {
-        shutdown.shutdown();
-        for h in handles {
-            let _ = h.join();
+    match result {
+        Ok((shutdown, handles)) => {
+            shutdown.shutdown();
+            for h in handles {
+                let _ = h.join();
+            }
+            panic!("launch succeeded on a path that holds a regular file");
         }
-        panic!("launch succeeded on a path that holds a regular file");
+        // `AddrInUse` from `bind`, not `InvalidInput` from a path too long
+        // to reach the unlink (a long `TMPDIR`).
+        Err(ringline::Error::Io(e)) => {
+            assert_eq!(e.kind(), std::io::ErrorKind::AddrInUse, "{e}")
+        }
+        Err(e) => panic!("unexpected error: {e:?}"),
     }
     assert_eq!(std::fs::read(&path).unwrap(), b"keep me");
     let _ = std::fs::remove_file(&path);
@@ -7920,10 +7928,10 @@ fn bind_unix_rejects_a_path_that_does_not_fit() {
             }
             panic!("launch succeeded with a path that does not fit");
         }
-        Err(e) => {
-            let msg = format!("{e:?}");
-            assert!(msg.contains("InvalidInput"), "unexpected error: {msg}");
+        Err(ringline::Error::Io(e)) => {
+            assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{e}")
         }
+        Err(e) => panic!("unexpected error: {e:?}"),
     }
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
     let _ = std::fs::remove_dir_all(&dir);
