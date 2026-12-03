@@ -2680,17 +2680,7 @@ fn ensure_nofile_limit(
             return Err(crate::error::Error::Io(io::Error::last_os_error()));
         }
 
-        let num_workers_u64 = num_workers as u64;
-        #[cfg(has_io_uring)]
-        let conn_fds = config.max_connections as u64;
-        #[cfg(not(has_io_uring))]
-        let conn_fds = config.max_connections as u64 * num_workers_u64;
-        let extra_slots = config.extra_fixed_file_slots() as u64;
-        // On io_uring the extra slots live in the per-ring fixed file table;
-        // on mio they are real descriptors held in each worker.
-        #[cfg(not(has_io_uring))]
-        let extra_slots = extra_slots * num_workers_u64;
-        let required = required_nofile(conn_fds, extra_slots, num_workers);
+        let required = nofile_requirement(config, num_workers);
 
         let soft = rlim.rlim_cur;
         let hard = rlim.rlim_max;
@@ -2720,6 +2710,22 @@ fn ensure_nofile_limit(
             )))
         }
     }
+}
+
+/// The RLIMIT_NOFILE this build's backend needs for `config` with
+/// `num_workers` workers. On io_uring, connections and the extra slots live
+/// in each worker's fixed file table, and the kernel checks the limit per
+/// table, so neither scales with the worker count. On mio they are real
+/// descriptors held in each worker.
+fn nofile_requirement(config: &crate::config::Config, num_workers: usize) -> u64 {
+    let conn_fds = config.max_connections as u64;
+    let extra_slots = config.extra_fixed_file_slots() as u64;
+    #[cfg(not(has_io_uring))]
+    let (conn_fds, extra_slots) = (
+        conn_fds * num_workers as u64,
+        extra_slots * num_workers as u64,
+    );
+    required_nofile(conn_fds, extra_slots, num_workers)
 }
 
 /// The RLIMIT_NOFILE a launch needs: real descriptor slots (connections plus
@@ -5018,8 +5024,10 @@ mod nofile_tests {
             .max_connections(max_connections)
             .fs(crate::fs::FsConfig::default().max_files(fs_files));
         for i in 0..udp {
-            builder = builder
-                .udp_bind(std::net::SocketAddr::from(([127, 0, 0, 1], 40000 + i as u16)));
+            builder = builder.udp_bind(std::net::SocketAddr::from((
+                [127, 0, 0, 1],
+                40000 + i as u16,
+            )));
         }
         builder
     }
@@ -5052,6 +5060,17 @@ mod nofile_tests {
         assert_eq!(extra, 64);
         let required = required_nofile(config.max_connections as u64, extra, 1);
         assert!(required >= (16000u32 + 64) as u64);
+    }
+
+    #[test]
+    fn nofile_requirement_matches_this_build_s_backend() {
+        // 100 connections, 2 UDP sockets, 3 fs files, 4 workers.
+        let config = nofile_builder(100, 2, 3).build().unwrap();
+        let required = nofile_requirement(&config, 4);
+        #[cfg(has_io_uring)]
+        assert_eq!(required, 100 + 5 + 4 * 8 + 64, "per-ring table slots");
+        #[cfg(not(has_io_uring))]
+        assert_eq!(required, 4 * (100 + 5) + 4 * 8 + 64, "real fds per worker");
     }
 
     #[test]

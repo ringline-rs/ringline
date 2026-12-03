@@ -1727,17 +1727,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
-- `ensure_nofile_limit` (`ringline/src/worker.rs`) sized `RLIMIT_NOFILE` from
-  the connection count and the worker count alone, omitting the extra slots
-  the backend registers: UDP sockets, NVMe devices, fs files and direct I/O
-  files. On io_uring a launch could fail with EMFILE ("io_uring refused N
-  entries" when registering the fixed file table) even though the limit check
-  passed, whenever UDP/NVMe/fs/direct-I/O slots pushed the table past the
-  computed limit. The check now counts every slot the backend will register
-  (io_uring: `udp_count + nvme_max + fs_max + direct_io_max`, via the same
-  `Config::extra_fixed_file_slots` the driver uses) and, on mio, the real
-  descriptors those slots hold in each worker (`extra * num_workers`; NVMe is
-  io_uring-only). (#1031)
+- io_uring: a launch with UDP sockets, NVMe devices, fs or direct I/O
+  configured could fail with EMFILE ("io_uring refused N entries") when the
+  inherited `RLIMIT_NOFILE` soft limit was close to `max_connections`. The
+  limit check counted only connections, while each worker's fixed file table
+  also holds one slot per UDP socket, NVMe device, fs file and direct I/O
+  file. With one worker, the default `max_connections` and fs on, more than 8
+  UDP sockets was enough. The check now counts those slots, and on mio the
+  descriptors they hold in each worker. (#1031)
 
 - mio on Linux built with `--cfg mio_unsupported_force_poll_poll` (mio's
   poll(2) selector, which Hermit uses): a TCP connection stopped reading

@@ -1352,9 +1352,7 @@ impl Driver {
 
         // Register resources with the kernel
         ring.register_buffers(&fixed_buffers)?;
-        ring.register_files_sparse(
-            config.max_connections + config.extra_fixed_file_slots(),
-        )?;
+        ring.register_files_sparse(config.max_connections + config.extra_fixed_file_slots())?;
         for udp_bufs in &udp_provided_bufs {
             ring.register_buf_ring(udp_bufs)?;
         }

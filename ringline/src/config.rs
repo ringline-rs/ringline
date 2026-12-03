@@ -599,7 +599,11 @@ impl Config {
             .map(|d| d.max_files as u32)
             .unwrap_or(0);
         #[cfg(has_io_uring)]
-        let nvme = self.nvme.as_ref().map(|n| n.max_devices as u32).unwrap_or(0);
+        let nvme = self
+            .nvme
+            .as_ref()
+            .map(|n| n.max_devices as u32)
+            .unwrap_or(0);
         #[cfg(not(has_io_uring))]
         let nvme = 0u32;
         udp + nvme + fs + direct_io
