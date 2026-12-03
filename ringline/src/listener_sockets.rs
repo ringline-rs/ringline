@@ -21,6 +21,10 @@ pub(crate) struct ListenerSockets {
     /// The socket came from `RinglineBuilder::bind_fd`: other processes may
     /// hold it, so `shut_down` leaves it listening.
     from_fd: bool,
+    /// A Unix-domain socket file this runtime created: removed at
+    /// `shut_down` if the path still names the same file.
+    #[cfg(unix)]
+    unlink: Option<(std::path::PathBuf, u64, u64)>,
 }
 
 impl ListenerSockets {
@@ -28,6 +32,24 @@ impl ListenerSockets {
         Arc::new(ListenerSockets {
             fds,
             from_fd: false,
+            #[cfg(unix)]
+            unlink: None,
+        })
+    }
+
+    /// A Unix-domain listener bound at `path`, whose socket file had device
+    /// `dev` and inode `ino` right after `bind`. `shut_down` removes the file
+    /// only if `path` still has that device and inode.
+    #[cfg(unix)]
+    pub(crate) fn new_unix(
+        fd: OwnedFd,
+        path: std::path::PathBuf,
+        file_id: Option<(u64, u64)>,
+    ) -> Arc<Self> {
+        Arc::new(ListenerSockets {
+            fds: vec![fd],
+            from_fd: false,
+            unlink: file_id.map(|(dev, ino)| (path, dev, ino)),
         })
     }
 
@@ -36,6 +58,8 @@ impl ListenerSockets {
         Arc::new(ListenerSockets {
             fds: vec![fd],
             from_fd: true,
+            #[cfg(unix)]
+            unlink: None,
         })
     }
 
@@ -80,6 +104,16 @@ impl ListenerSockets {
     pub(crate) fn shut_down(&self) {
         if self.from_fd {
             return;
+        }
+        #[cfg(unix)]
+        if let Some((path, dev, ino)) = &self.unlink {
+            use std::os::unix::fs::MetadataExt;
+            if let Ok(meta) = std::fs::symlink_metadata(path)
+                && meta.dev() == *dev
+                && meta.ino() == *ino
+            {
+                let _ = std::fs::remove_file(path);
+            }
         }
         let reuse: libc::c_int = 1;
         for fd in self.fds() {

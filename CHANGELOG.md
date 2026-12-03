@@ -593,6 +593,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- `bind_unix` no longer replaces the socket of a live server: it connects to
+  an existing socket file first, removes it only when the connection is
+  refused (a stale file), and otherwise fails the launch with `AddrInUse`.
+  The runtime now removes the socket file it created at shutdown, if the
+  path still names the file it bound.
+
 - **Breaking:** On Linux, the default worker count, `physical_core_count()`
   and worker pinning count only the CPUs in the process's affinity mask (the
   main thread's), which `taskset <command>`, a cpuset cgroup

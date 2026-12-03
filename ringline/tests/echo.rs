@@ -7909,6 +7909,101 @@ fn bind_unix_does_not_delete_a_regular_file() {
     let _ = std::fs::remove_file(&path);
 }
 
+fn stop_and_join(
+    shutdown: ringline::Runtime,
+    handles: Vec<std::thread::JoinHandle<Result<(), ringline::Error>>>,
+) {
+    shutdown.shutdown();
+    for h in handles {
+        h.join().unwrap().unwrap();
+    }
+}
+
+fn unix_test_path(tag: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("rl-{tag}-{}.sock", std::process::id()))
+}
+
+/// A server listening on the path keeps it: the bind fails with `AddrInUse`
+/// and the original listener still accepts.
+#[test]
+fn bind_unix_does_not_take_a_live_socket() {
+    let path = unix_test_path("live");
+    let _ = std::fs::remove_file(&path);
+    let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+
+    let result = RinglineBuilder::new(test_config())
+        .bind_unix(&path)
+        .launch::<AsyncEcho>();
+    match result {
+        Ok((shutdown, handles)) => {
+            stop_and_join(shutdown, handles);
+            panic!("launch took a live server's socket");
+        }
+        Err(ringline::Error::Io(e)) => {
+            assert_eq!(e.kind(), std::io::ErrorKind::AddrInUse, "{e}")
+        }
+        Err(e) => panic!("unexpected error: {e:?}"),
+    }
+    let _client = std::os::unix::net::UnixStream::connect(&path).unwrap();
+    listener.accept().unwrap();
+    drop(listener);
+    let _ = std::fs::remove_file(&path);
+}
+
+/// A socket file nothing listens on is replaced.
+#[test]
+fn bind_unix_replaces_a_stale_socket() {
+    let path = unix_test_path("stale");
+    let _ = std::fs::remove_file(&path);
+    drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+    assert!(path.exists());
+
+    let (shutdown, handles) = RinglineBuilder::new(test_config())
+        .bind_unix(&path)
+        .launch::<AsyncEcho>()
+        .expect("stale socket should be replaced");
+    let mut c = std::os::unix::net::UnixStream::connect(&path).unwrap();
+    std::io::Write::write_all(&mut c, b"hi").unwrap();
+    let mut buf = [0u8; 2];
+    std::io::Read::read_exact(&mut c, &mut buf).unwrap();
+    assert_eq!(&buf, b"hi");
+    drop(c);
+    stop_and_join(shutdown, handles);
+    let _ = std::fs::remove_file(&path);
+}
+
+/// The runtime removes the socket file it created at shutdown.
+#[test]
+fn bind_unix_removes_its_socket_at_shutdown() {
+    let path = unix_test_path("rm");
+    let _ = std::fs::remove_file(&path);
+    let (shutdown, handles) = RinglineBuilder::new(test_config())
+        .bind_unix(&path)
+        .launch::<AsyncEcho>()
+        .unwrap();
+    assert!(path.exists());
+    stop_and_join(shutdown, handles);
+    assert!(!path.exists(), "socket file left behind after shutdown");
+}
+
+/// A socket another process bound at the path while the runtime ran is not
+/// removed at shutdown.
+#[test]
+fn bind_unix_keeps_a_replacement_socket_at_shutdown() {
+    let path = unix_test_path("replaced");
+    let _ = std::fs::remove_file(&path);
+    let (shutdown, handles) = RinglineBuilder::new(test_config())
+        .bind_unix(&path)
+        .launch::<AsyncEcho>()
+        .unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let replacement = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    stop_and_join(shutdown, handles);
+    assert!(path.exists(), "shutdown removed a successor's socket");
+    drop(replacement);
+    let _ = std::fs::remove_file(&path);
+}
+
 /// An over-long `bind_unix` path fails with `InvalidInput`; nothing is bound
 /// at a truncated path.
 #[test]
