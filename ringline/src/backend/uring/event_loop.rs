@@ -7,7 +7,7 @@ use std::time::Instant;
 use crate::backend::uring::abi::cqueue;
 use crate::handler::{Disconnect, SendPoll, SendProbe, WritableEvent};
 
-use crate::backend::Driver;
+use super::driver::Driver;
 use crate::backend::sockaddr_to_socket_addr;
 use crate::completion::{OpTag, UserData};
 use crate::connection::{Lifecycle, ReadHalf};

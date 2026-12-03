@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Context;
 use std::time::{Duration, Instant};
 
-use crate::backend::Driver;
+use super::driver::Driver;
 use crate::config::Config;
 use crate::connection::{Lifecycle, ReadHalf};
 use crate::metrics;
