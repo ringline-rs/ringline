@@ -522,10 +522,11 @@ impl CompletionBackend for TestBackend {
     /// backend sets `F_WAITED` on none, and with `send_chunk` a send stays in
     /// flight across polls although nothing is full.
     fn caps(&self) -> Caps {
+        let caps = Caps::NONE.union(Caps::SEND_WAITED);
         if self.opts.hints {
-            Caps::SEND_WAITED.union(Caps::RECV_HINTS)
+            caps.union(Caps::RECV_HINTS)
         } else {
-            Caps::SEND_WAITED
+            caps
         }
     }
 
