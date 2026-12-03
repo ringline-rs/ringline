@@ -2865,8 +2865,7 @@ mod tests {
         );
         assert!(event_loop.executor.ready_queue.is_empty());
 
-        // Both sends reach the socket, one operation each: two permits come
-        // back.
+        // Both sends reach the socket in one `SendV`: two permits come back.
         pump_until(&mut event_loop, |el| {
             !el.driver.sends_outstanding(conn_index as usize)
         });

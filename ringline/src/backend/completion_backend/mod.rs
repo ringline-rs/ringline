@@ -44,10 +44,11 @@
 //!    safe only for `MioBackend`, whose descriptors stay open until it runs
 //!    their `Close`; the driver drops its copy of the descriptor when it
 //!    submits the `Close`.
-//! 7. [`F_MORE`], [`F_EOF`] and [`F_WAITED`] are hints. A backend without
-//!    [`Caps::SEND_WAITED`] is free never to set them. A `Recv` that returns
-//!    0 is the authoritative end of stream, and the driver is correct without
-//!    the hints. Without `F_WAITED`, `SendCompletion::waited_for_room` misses
+//! 7. [`F_MORE`] and [`F_EOF`] are hints a backend is free never to set.
+//!    [`F_WAITED`] is a hint for a backend without [`Caps::SEND_WAITED`],
+//!    which is free never to set it. A `Recv` that returns 0 is the
+//!    authoritative end of stream, and the driver is correct without the
+//!    hints. Without `F_WAITED`, `SendCompletion::waited_for_room` misses
 //!    a send that found the socket full and completed within the same
 //!    backend wait. A backend that sets `F_WAITED` on every `Send` and
 //!    `SendV` that waited for room may report `Caps::SEND_WAITED`, and the
@@ -256,8 +257,9 @@ pub(crate) const F_EOF: u32 = 1 << 1;
 pub(crate) const F_NOTIF: u32 = 1 << 2;
 /// Hint after a `Send` or `SendV`: the socket was full at some point before
 /// the operation completed, so the send waited for room. A backend without
-/// [`Caps::SEND_WAITED`] may leave it unset; the mio driver then also infers
-/// the wait from an operation still in flight after a wait (contract 7).
+/// [`Caps::SEND_WAITED`] may leave it unset. For such a backend the mio
+/// driver also infers the wait from an operation still in flight after a
+/// wait (contract 7).
 pub(crate) const F_WAITED: u32 = 1 << 3;
 
 /// Optional operations and hints a backend implements. A driver must not

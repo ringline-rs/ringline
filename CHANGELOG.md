@@ -639,6 +639,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   closes with a FIN. Before, the worker wrote the alert once without
   waiting, and a socket without room dropped it. No alert is sent after
   `shutdown_write`, after `abort`, or after a send failed.
+- **Breaking:** mio: an awaited send resolves, and a bounded send returns
+  its copy-pool permit, once the whole write that carries it is in the
+  socket. A write carries up to 1024 queued sends. Before, each send
+  resolved when its own last byte was written, as it still does on
+  io_uring. A task that awaits a send queued ahead of a send larger than
+  the socket buffers waits until the peer reads the larger one.
 - mio: at worker exit, the queued sends the sockets have room for are
   written before the connections close.
 

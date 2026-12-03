@@ -273,9 +273,9 @@ closes the socket once they drain. On both backends a TLS send made after the
 alert is queued is refused.
 
 On io_uring, a close the runtime makes after a receive error, a reset, or a send
-that could not be pushed sends no alert. Nor does a close the runtime makes after the peer closed.
-A fixed 5 s bound applies to the drain only after a fatal encrypt error or
-before the handshake completes.
+that could not be pushed sends no alert. Nor does a close the runtime makes
+after the peer closed. A fixed 5 s bound applies to the drain only after a fatal
+encrypt error or before the handshake completes.
 
 On mio, a TLS close queues the alert as a send once the queued sends are
 written. It queues none after a write shutdown, an abort or a failed send. The

@@ -1794,8 +1794,7 @@ impl Driver {
     /// aborted: a `ShutdownWrite` that `shutdown_write` left due, else a
     /// `Send` (one entry) or `SendV` (several) of the queued entries from
     /// the front, up to [`MAX_SEND_IOVECS`] entries and [`MAX_SEND_BYTES`]
-    /// bytes and ending at the first entry that carries an awaited send's id
-    /// or a copy-pool permit, else, with nothing queued, the `ShutdownWrite` of a
+    /// bytes, else, with nothing queued, the `ShutdownWrite` of a
     /// `WriteHalf::ShutdownPending`. The completion marks the connection
     /// again when more is left.
     pub(crate) fn submit_sends(&mut self, conn_index: u32) {
@@ -1852,13 +1851,8 @@ impl Driver {
                 });
             }
             total += take;
-            let entry = queue.pop_front().expect("front exists");
-            // An entry that settles something ends the operation, so that it
-            // settles once its own last byte is written and not when bytes
-            // queued behind it are.
-            let settles = entry.send_id.is_some() || entry.permit.is_some();
-            entries.push(entry);
-            if partial || settles {
+            entries.push(queue.pop_front().expect("front exists"));
+            if partial {
                 break;
             }
         }
@@ -2911,9 +2905,9 @@ pub(crate) mod tests {
     /// Under `Budget` mio keeps the flag by the rule io_uring keeps: a
     /// send queued or in flight when a send waits for room waited, and an
     /// awaited send leaves whether the sends since the previous one waited as
-    /// the connection's flag. Here both sends are awaited: the first fills the
-    /// socket, and the second, queued behind it, is marked only by
-    /// `waited_entries`, so the drained connection is still
+    /// the connection's flag. Here both sends are awaited and go in one
+    /// `SendV`: the first fills the socket, and the second, behind it, is
+    /// marked only by `waited_entries`, so the drained connection is still
     /// not idle. An awaited send that completes without waiting makes it
     /// idle.
     #[test]
@@ -2999,43 +2993,6 @@ pub(crate) mod tests {
         let mut got = [0u8; 3];
         client.read_exact(&mut got).expect("the client reads it");
         assert_eq!(&got, b"abc");
-    }
-
-    /// An awaited send settles once its own last byte is written, not when a
-    /// send queued behind it is: an entry that settles something ends its
-    /// operation. A small awaited send followed by a fire-and-forget send
-    /// larger than the socket buffers, to a peer that reads only the first:
-    /// the first settles while the second waits for room.
-    #[test]
-    fn an_awaited_send_settles_before_a_larger_send_behind_it() {
-        let config = test_config();
-        let (mut driver, _wake) = test_driver(&config);
-        let (conn_index, mut client) = attach_conn(&mut driver);
-        let conn = token(&driver, conn_index);
-        let ids = bounded_ids(1);
-        driver
-            .make_ctx()
-            .send_awaited(conn, b"request", ids[0])
-            .expect("queued");
-        driver
-            .make_ctx()
-            .send(conn, &vec![b'b'; 32 << 20])
-            .expect("queued");
-        let mut got = [0u8; 7];
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while !driver.settled_sends.iter().any(|(id, _)| *id == ids[0]) {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the awaited send never settled"
-            );
-            assert!(pump_sends(&mut driver, Duration::from_millis(10)).is_empty());
-        }
-        client.read_exact(&mut got).expect("the client reads it");
-        assert_eq!(&got, b"request");
-        assert!(
-            driver.sends_outstanding(conn_index as usize),
-            "the large send waits for the peer"
-        );
     }
 
     /// A send in flight across a backend wait, in a socket with room, as a
