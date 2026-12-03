@@ -1756,7 +1756,8 @@ impl<'a> DriverCtx<'a> {
     /// `timeout` is given, and push its Connect.
     ///
     /// A push the ring refuses (`Ring::submit_connect` returns the
-    /// `io_uring_enter` error, `EAGAIN` or `EBUSY` under backpressure) has
+    /// `io_uring_enter` error, for example `EAGAIN` or `EBUSY` under
+    /// backpressure; any push error counts as a refusal) has
     /// committed nothing. With a timeout the slot is kept and the push is
     /// retried from `connect_retries` until it succeeds or the deadline passes
     /// (`AsyncEventLoop::retry_connects`, `check_connect_deadlines`). Without
@@ -1773,7 +1774,9 @@ impl<'a> DriverCtx<'a> {
             self.arm_connect_timeout(conn_index, ms);
         }
         // `connect_addrs[conn_index]` stays untouched until the slot is
-        // released, which outlives the SQE (Domain Invariant 1).
+        // released, which happens only after the Connect SQE has been
+        // submitted; the kernel copies the address at submission (Domain
+        // Invariant 1).
         let Err(e) = self.ring.submit_connect(
             conn_index,
             generation,

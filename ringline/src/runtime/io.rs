@@ -755,7 +755,8 @@ impl<T: 'static> Future for BlockingJoinHandle<T> {
 /// # Ring backpressure
 ///
 /// On io_uring the connect is an SQE, and the submission queue can refuse it
-/// under backpressure (`io_uring_enter` returns `EAGAIN` or `EBUSY`). With a
+/// under backpressure (for example `io_uring_enter` returns `EAGAIN` or
+/// `EBUSY`; any push error counts as a refusal). With a
 /// [`timeout`](TcpConnect::timeout), the push is retried, with waits from
 /// 50 µs doubling to 10 ms, until it is taken (the connect then proceeds) or
 /// the timeout runs out (the connect resolves
