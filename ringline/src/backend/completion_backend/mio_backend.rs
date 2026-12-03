@@ -14,7 +14,9 @@
 //! - `Recv` and `RecvFrom` make one `recv`/`recvfrom` into the driver's
 //!   buffer.
 //! - `Send` and `SendV` write until every byte is taken; a remainder waits
-//!   inside the backend for writable (contract 4).
+//!   inside the backend for writable (contract 4). Before it waits, an
+//!   operation that has written bytes since its last report completes with
+//!   [`F_PROGRESS`] and [`F_WAITED`] and the bytes written so far.
 //! - `Writable`, while the writable flag is set, probes with
 //!   `poll(POLLOUT)` and a zero timeout: `POLLERR` or `POLLHUP` completes it
 //!   with the socket's error (`-EPIPE` when there is none), even with
@@ -50,7 +52,8 @@
 //!   false, so a caller does not submit them here.
 //!
 //! The backend sets [`F_WAITED`] on every `Send` or `SendV` that found the
-//! socket full, and reports [`Caps::NONE`]. It does not report
+//! socket full, on its progress completions and its final one, and reports
+//! [`Caps::NONE`]. It does not report
 //! [`Caps::SEND_WAITED`], so the mio driver infers waits. The backend
 //! attempts every send in the wait that follows its submission, so a send
 //! still in flight after that wait found the socket full. The driver then
@@ -96,7 +99,7 @@ use std::time::{Duration, Instant};
 use mio::event::Event;
 use mio::{Events, Interest, Poll, Registry, Token};
 
-use super::{Caps, Completion, CompletionBackend, F_WAITED, FdKind, Limits, Op, Wake};
+use super::{Caps, Completion, CompletionBackend, F_PROGRESS, F_WAITED, FdKind, Limits, Op, Wake};
 use crate::backend::mio::driver::MIO_POLL_SELECTOR;
 
 /// The first token the backend uses: its waker's. Descriptor tokens follow
@@ -200,6 +203,8 @@ struct Pending {
     progress: usize,
     /// The total length of a `Send` or `SendV`.
     total: usize,
+    /// The `progress` of the last [`F_PROGRESS`] completion, 0 before one.
+    reported: usize,
     /// A `Send` or `SendV` found the socket full: a write took less than it
     /// offered or returned `EAGAIN`, or the socket was already full when
     /// the operation started ([`F_WAITED`]).
@@ -698,14 +703,15 @@ impl MioBackend {
                         _ => unreachable!(),
                     };
                     // Contract 4: write until every byte is taken or the
-                    // socket is full; a remainder waits here for writable.
-                    loop {
+                    // socket is full; a remainder waits here for writable,
+                    // after a progress completion for the bytes written
+                    // since the last.
+                    let ended = loop {
                         if p.progress == p.total {
-                            break p.total as i32;
+                            break Some(p.total as i32);
                         }
                         if !s.writable {
-                            p.waited = true;
-                            break 'ops;
+                            break None;
                         }
                         // SAFETY: the slices are the operation's buffers.
                         match unsafe { write_from(fd, iov, p.progress, batch) } {
@@ -716,10 +722,24 @@ impl MioBackend {
                             Err(libc::EINTR) => {}
                             Err(e) if would_block(e) => {
                                 s.writable = false;
-                                p.waited = true;
-                                break 'ops;
+                                break None;
                             }
-                            Err(e) => break -e,
+                            Err(e) => break Some(-e),
+                        }
+                    };
+                    match ended {
+                        Some(result) => result,
+                        None => {
+                            p.waited = true;
+                            if p.progress > p.reported {
+                                p.reported = p.progress;
+                                done.push(Completion {
+                                    user_data: ud,
+                                    result: p.progress as i32,
+                                    flags: F_PROGRESS | F_WAITED,
+                                });
+                            }
+                            break 'ops;
                         }
                     }
                 }
@@ -915,8 +935,15 @@ impl MioBackend {
         Ok(())
     }
 
+    /// Move the ready completions to `out`. A progress completion leaves its
+    /// operation in flight (contract 4).
     fn collect(&mut self, out: &mut Vec<Completion>) {
-        self.in_flight -= self.ready.len();
+        let ended = self
+            .ready
+            .iter()
+            .filter(|c| c.flags & F_PROGRESS == 0)
+            .count();
+        self.in_flight -= ended;
         out.append(&mut self.ready);
     }
 }
@@ -1045,6 +1072,7 @@ impl CompletionBackend for MioBackend {
             op,
             progress: 0,
             total,
+            reported: 0,
             waited: false,
         };
         if recv_side {
@@ -1182,7 +1210,10 @@ mod tests {
         }
     }
 
-    /// Runs the contract suite on [`MioBackend`] over loopback sockets.
+    /// Runs the contract suite on [`MioBackend`] over loopback sockets. A
+    /// stream's send buffer and its peer's receive buffer are
+    /// [`HARNESS_BUFFER`] (Linux doubles both), set before the handshake as
+    /// in [`small_buffered_pair`], so that [`UNSENDABLE_LEN`] fills them.
     pub(crate) struct MioHarness {
         listener: TcpListener,
         /// The connections that keep each `refusing` port in use.
@@ -1193,8 +1224,15 @@ mod tests {
 
     impl MioHarness {
         pub(crate) fn new() -> MioHarness {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            set_int_opt(
+                listener.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                HARNESS_BUFFER,
+            );
             MioHarness {
-                listener: TcpListener::bind("127.0.0.1:0").unwrap(),
+                listener,
                 held: Vec::new(),
                 staging: false,
             }
@@ -1208,6 +1246,15 @@ mod tests {
             }
         }
     }
+
+    /// The send buffer of a [`MioHarness`] stream and the receive buffer of
+    /// its peer.
+    const HARNESS_BUFFER: libc::c_int = 16 * 1024;
+
+    /// [`Harness::unsendable_len`] for [`MioHarness`]: far more than two
+    /// [`HARNESS_BUFFER`]s, doubled, hold. A few hundred KiB fill them
+    /// (`small_buffered_pair`).
+    const UNSENDABLE_LEN: usize = 4 << 20;
 
     fn sockaddr(addr: SocketAddr) -> (libc::sockaddr_storage, u32) {
         // SAFETY: plain data.
@@ -1285,10 +1332,20 @@ mod tests {
         }
 
         fn stream(&mut self, b: &mut MioBackend) -> (MioFd, MioPeer) {
-            let client = TcpStream::connect(self.listener.local_addr().unwrap()).unwrap();
+            let client = tcp_socket();
+            set_int_opt(
+                client.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUF,
+                HARNESS_BUFFER,
+            );
+            let (to, len) = sockaddr(self.listener.local_addr().unwrap());
+            // SAFETY: `to` is valid for `len` bytes.
+            let r = unsafe { libc::connect(client.as_raw_fd(), (&raw const to).cast(), len) };
+            assert_eq!(r, 0, "connect: {}", io::Error::last_os_error());
             let (server, _) = self.listener.accept().unwrap();
             server.set_nonblocking(true).unwrap();
-            let fd = b.register(client.into(), FdKind::Stream).unwrap();
+            let fd = b.register(client, FdKind::Stream).unwrap();
             (fd, MioPeer::Stream(Some(server)))
         }
 
@@ -1387,6 +1444,10 @@ mod tests {
                 Err(e) => panic!("peer recv: {e}"),
             }
         }
+
+        fn unsendable_len(&self) -> usize {
+            UNSENDABLE_LEN
+        }
     }
 
     contract_tests!(loopback, MioHarness::new());
@@ -1399,24 +1460,46 @@ mod tests {
         }
     }
 
+    /// A final completion for `user_data`: not a progress completion.
+    fn is_final(c: &Completion, user_data: u64) -> bool {
+        c.user_data == user_data && c.flags & F_PROGRESS == 0
+    }
+
     fn has(out: &[Completion], user_data: u64) -> bool {
-        out.iter().any(|c| c.user_data == user_data)
+        out.iter().any(|c| is_final(c, user_data))
+    }
+
+    /// The one final completion for `user_data`.
+    fn last(out: &[Completion], user_data: u64) -> Completion {
+        let all: Vec<_> = out.iter().filter(|c| is_final(c, user_data)).collect();
+        assert_eq!(all.len(), 1, "user_data {user_data} in {out:?}");
+        *all[0]
     }
 
     fn result(out: &[Completion], user_data: u64) -> i32 {
-        let all: Vec<_> = out.iter().filter(|c| c.user_data == user_data).collect();
-        assert_eq!(all.len(), 1, "user_data {user_data} in {out:?}");
-        all[0].result
+        last(out, user_data).result
     }
 
     fn flags(out: &[Completion], user_data: u64) -> u32 {
-        let all: Vec<_> = out.iter().filter(|c| c.user_data == user_data).collect();
-        assert_eq!(all.len(), 1, "user_data {user_data} in {out:?}");
-        all[0].flags
+        last(out, user_data).flags
     }
 
     fn position(out: &[Completion], user_data: u64) -> usize {
-        out.iter().position(|c| c.user_data == user_data).unwrap()
+        out.iter().position(|c| is_final(c, user_data)).unwrap()
+    }
+
+    /// The progress completions in `out`, all for `user_data`, carry
+    /// `F_WAITED`, increase, and stay below `len`. Returns how many there
+    /// are.
+    fn progress_only(out: &[Completion], user_data: u64, len: usize) -> usize {
+        let mut last = 0;
+        for c in out.iter().filter(|c| c.flags & F_PROGRESS != 0) {
+            assert_eq!(c.user_data, user_data, "{out:?}");
+            assert_eq!(c.flags, F_PROGRESS | F_WAITED, "{out:?}");
+            assert!(c.result > last && (c.result as usize) < len, "{out:?}");
+            last = c.result;
+        }
+        out.iter().filter(|c| c.flags & F_PROGRESS != 0).count()
     }
 
     /// Wait until `done(out)`, calling `pump` after each wait.
@@ -1660,8 +1743,9 @@ mod tests {
     }
 
     /// Contract 4 against a peer that stops reading: the `Send` stays
-    /// pending while the socket is full, and once the peer reads, completes
-    /// with its full length and every byte in order, carrying `F_WAITED`.
+    /// pending while the socket is full, after reporting the bytes it wrote
+    /// with `F_PROGRESS`, and once the peer reads, completes with its full
+    /// length and every byte in order, carrying `F_WAITED`.
     #[test]
     fn a_send_to_a_peer_that_does_not_read_waits_and_is_never_short() {
         let data: Vec<u8> = (0..4 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
@@ -1686,7 +1770,11 @@ mod tests {
         for _ in 0..10 {
             b.wait(&mut out, Some(Duration::from_millis(5))).unwrap();
         }
-        assert!(out.is_empty(), "completed against a full socket: {out:?}");
+        assert!(!has(&out, 1), "completed against a full socket: {out:?}");
+        assert!(
+            progress_only(&out, 1, data.len()) >= 1,
+            "no progress before the wait: {out:?}"
+        );
         let reader = std::thread::spawn(move || {
             let mut got = Vec::new();
             server.read_to_end(&mut got).unwrap();
@@ -1771,7 +1859,7 @@ mod tests {
         for _ in 0..5 {
             b.wait(&mut out, Some(Duration::from_millis(5))).unwrap();
         }
-        assert!(out.is_empty(), "{out:?}");
+        progress_only(&out, 1, data.len());
         server.shutdown(std::net::Shutdown::Write).unwrap();
         wait_until(&mut b, &mut out, || {}, |o| has(o, 3));
         assert_eq!(result(&out, 3), 0, "the Recv did not see the FIN");
@@ -1826,7 +1914,7 @@ mod tests {
         for _ in 0..5 {
             b.wait(&mut out, Some(Duration::from_millis(5))).unwrap();
         }
-        assert!(out.is_empty(), "{out:?}");
+        progress_only(&out, 1, data.len());
         // SAFETY: the operation names no memory.
         unsafe { b.submit(Op::Close { fd, reset: true }, 3).unwrap() };
         wait_until(&mut b, &mut out, || {}, |o| has(o, 3));

@@ -6,8 +6,10 @@
 //! (`peer_write`, `peer_close`, `peer_reset`, `take_sent`, `peer_state`,
 //! `peer_send_datagram`, `fail_next`). Options reorder each batch of
 //! completions, hold `Close` completions back for some polls, set the
-//! receive hints, and split sends into chunks internally. It reports
-//! `Caps::SEND_WAITED`.
+//! receive hints, and split sends into chunks internally. A stream holds at
+//! most `TestOptions::send_buffer` bytes the peer has not taken; a send
+//! that finds it full waits, reports its progress with `F_PROGRESS`, and
+//! carries `F_WAITED`. It reports `Caps::SEND_WAITED`.
 //!
 //! It also checks the caller: `register`, `submit`, `wait` or `poll` after
 //! `drain`, and a drop with operations in flight and no `drain`, panic.
@@ -20,7 +22,10 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use super::contract::PeerState;
-use super::{Caps, Completion, CompletionBackend, F_EOF, F_MORE, FdKind, Limits, Op, Wake};
+use super::{
+    Caps, Completion, CompletionBackend, F_EOF, F_MORE, F_PROGRESS, F_WAITED, FdKind, Limits, Op,
+    Wake,
+};
 use crate::RegionId;
 
 /// Which of contract 3's slots an operation occupies. `submit` uses it to
@@ -76,7 +81,13 @@ pub(crate) struct TestOptions {
     pub hints: bool,
     /// Accept at most this many bytes of a send per poll.
     pub send_chunk: Option<usize>,
+    /// The most bytes accepted from sends that the peer has not taken
+    /// (`take_sent`): a stream's send buffer.
+    pub send_buffer: usize,
 }
+
+/// [`TestOptions::send_buffer`]'s default.
+pub(crate) const SEND_BUFFER: usize = 64 * 1024;
 
 impl Default for TestOptions {
     fn default() -> Self {
@@ -85,6 +96,7 @@ impl Default for TestOptions {
             close_delay: 0,
             hints: false,
             send_chunk: None,
+            send_buffer: SEND_BUFFER,
         }
     }
 }
@@ -116,6 +128,10 @@ struct Pending {
     op: Op<TestFd>,
     /// Bytes of a send accepted so far.
     progress: usize,
+    /// The `progress` of the last `F_PROGRESS` completion, 0 before one.
+    reported: usize,
+    /// A send found the send buffer full.
+    waited: bool,
     /// Polls left before a `Close` that has cancelled its peers completes.
     close_wait: Option<u32>,
 }
@@ -248,6 +264,7 @@ impl TestBackend {
     fn step(&mut self, p: &mut Pending) -> Option<(i32, u32)> {
         let hints = self.opts.hints;
         let chunk = self.opts.send_chunk.unwrap_or(usize::MAX);
+        let send_buffer = self.opts.send_buffer;
         let fd = p.op.fd();
         let Some(s) = self.fds[fd.0].as_mut() else {
             return Some((-libc::EBADF, 0));
@@ -285,12 +302,15 @@ impl TestBackend {
                 if s.shut_write {
                     return Some((-libc::EPIPE, 0));
                 }
-                let n = (len as usize - p.progress).min(chunk);
+                let want = (len as usize - p.progress).min(chunk);
+                let n = want.min(send_buffer.saturating_sub(sent.len()));
+                p.waited |= n < want;
                 // SAFETY: as for `Recv`; the send only reads.
                 let src = unsafe { std::slice::from_raw_parts(buf.add(p.progress), n) };
                 sent.extend_from_slice(src);
                 p.progress += n;
-                (p.progress == len as usize).then_some((len as i32, 0))
+                let flags = if p.waited { F_WAITED } else { 0 };
+                (p.progress == len as usize).then_some((len as i32, flags))
             }
             Op::SendV { iov, iovcnt, .. } => {
                 if s.shut_write {
@@ -299,9 +319,13 @@ impl TestBackend {
                 // SAFETY: as for `Send`, for the iovec array and each slice.
                 let iovs = unsafe { std::slice::from_raw_parts(iov, iovcnt as usize) };
                 let total: usize = iovs.iter().map(|v| v.iov_len).sum();
-                // Accept the next `chunk` bytes after `progress`, across slices.
+                // Accept the next `chunk` bytes after `progress`, across
+                // slices, as many as the send buffer has room for.
+                let want = (total - p.progress).min(chunk);
+                let room_left = send_buffer.saturating_sub(sent.len());
+                p.waited |= room_left < want;
                 let mut skip = p.progress;
-                let mut room = chunk;
+                let mut room = want.min(room_left);
                 for v in iovs {
                     if room == 0 {
                         break;
@@ -320,7 +344,8 @@ impl TestBackend {
                     room -= n;
                     skip = 0;
                 }
-                (p.progress == total).then_some((total as i32, 0))
+                let flags = if p.waited { F_WAITED } else { 0 };
+                (p.progress == total).then_some((total as i32, flags))
             }
             Op::Writable { .. } => Some((0, 0)),
             Op::Connect { addr, addr_len, .. } => {
@@ -404,6 +429,9 @@ impl TestBackend {
     fn advance(&mut self) {
         let mut batch = Vec::new();
         let mut closes = Vec::new();
+        // Kept out of the shuffled batch, which can hold a later completion
+        // of the same send: its cancellation by a `Close` (contract 5).
+        let mut progress = Vec::new();
         let mut pending = std::mem::take(&mut self.pending);
         let mut i = 0;
         while i < pending.len() {
@@ -454,7 +482,20 @@ impl TestBackend {
                         flags,
                     });
                 }
-                None => i += 1,
+                None => {
+                    // A send that stopped short reports what it has written
+                    // (contract 4).
+                    let p = &mut pending[i];
+                    if p.progress > p.reported {
+                        p.reported = p.progress;
+                        progress.push(Completion {
+                            user_data: p.user_data,
+                            result: p.progress as i32,
+                            flags: F_PROGRESS | if p.waited { F_WAITED } else { 0 },
+                        });
+                    }
+                    i += 1;
+                }
             }
         }
         self.pending = pending;
@@ -470,6 +511,7 @@ impl TestBackend {
         }
         // A Close completes after the cancellations of its descriptor's
         // operations, which may be in this batch (contract 2).
+        self.ready.extend(progress);
         self.ready.extend(batch);
         self.ready.extend(closes);
     }
@@ -518,9 +560,9 @@ impl CompletionBackend for TestBackend {
         self.state(fd).kind == FdKind::File
     }
 
-    /// Reports [`Caps::SEND_WAITED`]: no send waits for room here, so the
-    /// backend sets `F_WAITED` on none, and with `send_chunk` a send stays in
-    /// flight across polls although nothing is full.
+    /// Reports [`Caps::SEND_WAITED`]: a send that found the send buffer full
+    /// carries `F_WAITED`, and with `send_chunk` a send stays in flight
+    /// across polls although nothing is full.
     fn caps(&self) -> Caps {
         let caps = Caps::NONE.union(Caps::SEND_WAITED);
         if self.opts.hints {
@@ -549,6 +591,8 @@ impl CompletionBackend for TestBackend {
             user_data,
             op,
             progress: 0,
+            reported: 0,
+            waited: false,
             close_wait: None,
         });
         Ok(())
@@ -636,6 +680,7 @@ mod tests {
             close_delay: 3,
             send_chunk: Some(4096),
             hints: false,
+            send_buffer: SEND_BUFFER,
         })
     );
 

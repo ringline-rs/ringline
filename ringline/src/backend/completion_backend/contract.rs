@@ -22,7 +22,8 @@ use std::time::{Duration, Instant};
 
 use super::test_backend::{TestBackend, TestFd, TestOptions};
 use super::{
-    Caps, Completion, CompletionBackend, F_EOF, F_MORE, F_NOTIF, F_WAITED, FdKind, Limits, Op, Wake,
+    Caps, Completion, CompletionBackend, F_EOF, F_MORE, F_NOTIF, F_PROGRESS, F_WAITED, FdKind,
+    Limits, Op, Wake,
 };
 
 /// What the peer of a stream socket sees once it has read every byte sent
@@ -76,6 +77,10 @@ pub(crate) trait Harness {
     fn peer_send_datagram(&mut self, b: &mut Self::B, p: &mut Self::Peer, data: &[u8]);
     /// The next datagram the peer has received, without blocking.
     fn peer_recv_datagram(&mut self, b: &mut Self::B, p: &mut Self::Peer) -> Option<Vec<u8>>;
+    /// A length that a `Send` on a socket from `stream` cannot complete
+    /// while its peer reads nothing: more than the socket's send buffer and
+    /// the peer's receive buffer hold together.
+    fn unsendable_len(&self) -> usize;
 }
 
 type Fd<H> = <<H as Harness>::B as CompletionBackend>::Fd;
@@ -94,6 +99,8 @@ macro_rules! contract_tests {
             each_operation_completes_once,
             recv_fills_the_submitted_buffer,
             send_is_never_short,
+            send_reports_progress_before_waiting_for_room,
+            sends_are_attempted_in_the_next_wait,
             close_completes_after_cancelling_pending_operations,
             close_sends_a_fin_after_sent_bytes,
             close_with_reset_resets_the_peer,
@@ -130,19 +137,60 @@ macro_rules! contract_tests {
     };
 }
 
+/// A progress completion of a `Send` or `SendV` (contract 4), which leaves
+/// the operation in flight.
+fn is_progress(c: &Completion) -> bool {
+    c.flags & F_PROGRESS != 0
+}
+
+/// Final completions for `user_data`: progress completions do not count.
 fn count(out: &[Completion], user_data: u64) -> usize {
-    out.iter().filter(|c| c.user_data == user_data).count()
+    out.iter()
+        .filter(|c| c.user_data == user_data && !is_progress(c))
+        .count()
 }
 
 fn has(out: &[Completion], user_data: u64) -> bool {
     count(out, user_data) > 0
 }
 
-/// The one completion for `user_data`, and its position in `out`.
+/// The one final completion for `user_data`, and its position in `out`.
 fn find(out: &[Completion], user_data: u64) -> (usize, Completion) {
     assert_eq!(count(out, user_data), 1, "user_data {user_data} in {out:?}");
-    let i = out.iter().position(|c| c.user_data == user_data).unwrap();
+    let i = out
+        .iter()
+        .position(|c| c.user_data == user_data && !is_progress(c))
+        .unwrap();
     (i, out[i])
+}
+
+/// The results of the progress completions for `user_data`, in order.
+fn progress(out: &[Completion], user_data: u64) -> Vec<i32> {
+    out.iter()
+        .filter(|c| c.user_data == user_data && is_progress(c))
+        .map(|c| c.result)
+        .collect()
+}
+
+/// Contract 4 and 5 for the progress completions of the send `user_data`
+/// of `len` bytes, whose final completion is in `out`: their results
+/// strictly increase, lie between 0 and `len` exclusive, and come before
+/// the final completion.
+fn check_progress(out: &[Completion], user_data: u64, len: usize) {
+    let (end, _) = find(out, user_data);
+    let mut last = 0;
+    for (i, c) in out.iter().enumerate() {
+        if c.user_data != user_data || !is_progress(c) {
+            continue;
+        }
+        assert!(i < end, "progress after the final completion: {out:?}");
+        assert!(
+            c.result > last && (c.result as usize) < len,
+            "progress {} after {last}, of {len}",
+            c.result
+        );
+        last = c.result;
+    }
 }
 
 /// Wait until `done(out)`, calling `pump` after each wait so the peer can
@@ -225,8 +273,9 @@ fn waits_during_quiet<B: CompletionBackend>(
     calls
 }
 
-/// Every operation has exactly one completion, and no completion arrives
-/// for an operation that was not submitted.
+/// Every operation has exactly one final completion, and no completion
+/// arrives for an operation that was not submitted. Only a `Send` or `SendV`
+/// has progress completions (contract 4).
 ///
 /// Relaxed when: zero-copy sends (a second completion with `F_NOTIF`) or a
 /// multishot datagram receive (one completion per datagram).
@@ -273,7 +322,12 @@ pub(crate) fn each_operation_completes_once<H: Harness>(h: &mut H) {
     for ud in 1..=5 {
         find(&out, ud);
     }
-    assert_eq!(out.len(), 5, "{out:?}");
+    assert_eq!(out.iter().filter(|c| !is_progress(c)).count(), 5, "{out:?}");
+    assert!(
+        out.iter().all(|c| !is_progress(c) || c.user_data == 2),
+        "progress on an operation other than a send: {out:?}"
+    );
+    check_progress(&out, 2, msg.len());
     assert_eq!(find(&out, 1).1.result, 4);
     assert_eq!(find(&out, 2).1.result, 5);
     assert_eq!(find(&out, 5).1.result, 0);
@@ -310,7 +364,8 @@ pub(crate) fn recv_fills_the_submitted_buffer<H: Harness>(h: &mut H) {
 }
 
 /// `Send` and `SendV` complete with their full length, and the peer gets
-/// every byte in order (contract 4).
+/// every byte in order. Their progress completions, if any, increase and
+/// come first (contract 4).
 pub(crate) fn send_is_never_short<H: Harness>(h: &mut H) {
     let data: Vec<u8> = (0..256 * 1024).map(|i| (i % 251) as u8).collect();
     let iov: Vec<libc::iovec> = [0..10, 10..5000, 5000..data.len()]
@@ -359,8 +414,145 @@ pub(crate) fn send_is_never_short<H: Harness>(h: &mut H) {
     }
     assert_eq!(find(&out, 1).1.result, len as i32);
     assert_eq!(find(&out, 2).1.result, len as i32);
+    check_progress(&out, 1, data.len());
+    check_progress(&out, 2, data.len());
     assert_eq!(got.len(), 2 * data.len());
     assert!(got[..data.len()] == data[..] && got[data.len()..] == data[..]);
+    finish(b, &mut out);
+}
+
+/// A `SendV` whose first slice fits in the socket and whose second does
+/// not reports at least the first slice's bytes with `F_PROGRESS` while the
+/// peer reads nothing. Once the peer reads, it completes with its full
+/// length (contract 4). The mio driver settles the first slice's send on
+/// that progress completion.
+pub(crate) fn send_reports_progress_before_waiting_for_room<H: Harness>(h: &mut H) {
+    const SMALL: usize = 10;
+    let len = SMALL + h.unsendable_len();
+    let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+    let iov = [
+        libc::iovec {
+            iov_base: data.as_ptr() as *mut libc::c_void,
+            iov_len: SMALL,
+        },
+        libc::iovec {
+            iov_base: data[SMALL..].as_ptr() as *mut libc::c_void,
+            iov_len: len - SMALL,
+        },
+    ];
+    let mut got = Vec::new();
+    let mut out = Vec::new();
+    let mut b = h.setup();
+    let (fd, mut peer) = h.stream(&mut b);
+    unsafe {
+        b.submit(
+            Op::SendV {
+                fd,
+                iov: iov.as_ptr(),
+                iovcnt: 2,
+            },
+            1,
+        )
+        .unwrap()
+    };
+    wait_for(h, &mut b, &mut out, no_pump, |o| {
+        has(o, 1) || progress(o, 1).last().is_some_and(|&n| n as usize >= SMALL)
+    });
+    assert!(
+        !has(&out, 1),
+        "a send longer than the socket holds completed while the peer read nothing: {out:?}"
+    );
+    let mut pump = |h: &mut H, b: &mut H::B| {
+        h.peer_read(b, &mut peer, &mut got);
+    };
+    wait_for(h, &mut b, &mut out, &mut pump, |o| has(o, 1));
+    let end = Instant::now() + DEADLINE;
+    while got.len() < len && Instant::now() < end {
+        b.wait(&mut out, Some(Duration::from_millis(10))).unwrap();
+        h.peer_read(&mut b, &mut peer, &mut got);
+    }
+    assert_eq!(find(&out, 1).1.result, len as i32);
+    check_progress(&out, 1, len);
+    assert!(got == data, "the peer got {} of {len} bytes", got.len());
+    finish(b, &mut out);
+}
+
+/// What contract 7's inference needs of a backend without
+/// `Caps::SEND_WAITED`: it attempts each send in the wait that follows its
+/// submission. A `Send` that fits in an empty socket completes in one
+/// `wait(Some(ZERO))`, without `F_WAITED`, and a `Send` longer than the
+/// socket holds is still in flight after it. A backend with the capability
+/// may keep the small send in flight, and must set `F_WAITED` on the long
+/// one, which waited for room.
+pub(crate) fn sends_are_attempted_in_the_next_wait<H: Harness>(h: &mut H) {
+    let small = *b"fits";
+    let big: Vec<u8> = (0..h.unsendable_len()).map(|i| (i % 251) as u8).collect();
+    let mut got = (Vec::new(), Vec::new());
+    let mut out = Vec::new();
+    let mut b = h.setup();
+    let (s0, mut p0) = h.stream(&mut b);
+    let (s1, mut p1) = h.stream(&mut b);
+    unsafe {
+        b.submit(
+            Op::Send {
+                fd: s0,
+                buf: small.as_ptr(),
+                len: small.len() as u32,
+            },
+            1,
+        )
+        .unwrap();
+        b.submit(
+            Op::Send {
+                fd: s1,
+                buf: big.as_ptr(),
+                len: big.len() as u32,
+            },
+            2,
+        )
+        .unwrap();
+    }
+    b.wait(&mut out, Some(Duration::ZERO)).unwrap();
+    let infers = !b.caps().contains(Caps::SEND_WAITED);
+    if infers {
+        let (_, c) = find(&out, 1);
+        assert_eq!(c.result, small.len() as i32);
+        assert_eq!(c.flags & F_WAITED, 0, "{out:?}");
+        assert!(!has(&out, 2), "the long send completed: {out:?}");
+    }
+    // The long send's peer reads nothing until the backend has had at least
+    // `QUIET` and 64 waits to fill the socket (a chunked `TestBackend` fills
+    // it a chunk per wait), so the send waits for room.
+    let t = Instant::now();
+    let mut waits = 0;
+    while t.elapsed() < QUIET || waits < 64 {
+        b.wait(&mut out, Some(Duration::from_millis(1))).unwrap();
+        h.peer_read(&mut b, &mut p0, &mut got.0);
+        waits += 1;
+    }
+    assert!(!has(&out, 2), "the long send completed: {out:?}");
+    let mut pump = |h: &mut H, b: &mut H::B| {
+        h.peer_read(b, &mut p0, &mut got.0);
+        h.peer_read(b, &mut p1, &mut got.1);
+    };
+    wait_for(h, &mut b, &mut out, &mut pump, |o| has(o, 1) && has(o, 2));
+    let (_, small_done) = find(&out, 1);
+    let (_, big_done) = find(&out, 2);
+    assert_eq!(small_done.result, small.len() as i32);
+    assert_eq!(
+        small_done.flags & F_WAITED,
+        0,
+        "the small send fits: {out:?}"
+    );
+    assert_eq!(big_done.result, big.len() as i32);
+    if !infers {
+        assert_ne!(
+            big_done.flags & F_WAITED,
+            0,
+            "the long send waited: {out:?}"
+        );
+    }
+    check_progress(&out, 2, big.len());
     finish(b, &mut out);
 }
 
@@ -906,8 +1098,9 @@ pub(crate) fn wait_returns_at_its_timeout<H: Harness>(h: &mut H) {
     finish(b, &mut out);
 }
 
-/// `F_MORE` and `F_EOF` appear only when `caps()` reports them, `F_NOTIF`
-/// and `F_WAITED` never, and the end of stream is the `Recv` that returns 0 (contract 7).
+/// On a `Recv`, `F_MORE` and `F_EOF` appear only when `caps()` reports
+/// them, `F_NOTIF`, `F_WAITED` and `F_PROGRESS` never, and the end of stream
+/// is the `Recv` that returns 0 (contract 7).
 pub(crate) fn recv_hints_are_optional<H: Harness>(h: &mut H) {
     let mut got = Vec::new();
     let mut out = Vec::new();
@@ -942,7 +1135,8 @@ pub(crate) fn recv_hints_are_optional<H: Harness>(h: &mut H) {
             c.flags,
             b.caps()
         );
-        assert_eq!(c.flags & (F_NOTIF | F_WAITED), 0);
+        assert_eq!(c.flags & (F_NOTIF | F_WAITED | F_PROGRESS), 0);
+        assert!(progress(&out, ud).is_empty(), "{out:?}");
         assert!(c.result >= 0, "{c:?}");
         if c.result == 0 {
             assert_eq!(got, b"abc");
@@ -1079,5 +1273,9 @@ impl Harness for TestHarness {
 
     fn peer_recv_datagram(&mut self, b: &mut TestBackend, p: &mut TestFd) -> Option<Vec<u8>> {
         b.take_sent_datagram(*p)
+    }
+
+    fn unsendable_len(&self) -> usize {
+        2 * self.opts.send_buffer
     }
 }

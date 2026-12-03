@@ -19,7 +19,7 @@ use crate::runtime::waker::{STANDALONE_BIT, conn_waker, standalone_waker};
 use crate::runtime::{CURRENT_TASK_ID, Executor};
 
 use crate::backend::completion_backend::mio_backend::Readiness;
-use crate::backend::completion_backend::{Completion, CompletionBackend, F_WAITED, Op};
+use crate::backend::completion_backend::{Completion, CompletionBackend, Op};
 
 use super::driver::{
     InFlightRecv, PendingSend, RecvArm, RecvBuf, SendSide, UD_CLOSE, UD_HANGUP, UD_RECV, UD_SEND,
@@ -1268,11 +1268,10 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             UD_HANGUP => self.complete_hangup(conn_index, payload, completion.result),
             UD_WRITABLE => self.complete_writable(conn_index, payload, completion.result),
             UD_SEND => {
-                if let Some((conn_index, err)) = self.driver.complete_send(
-                    payload,
-                    completion.result,
-                    completion.flags & F_WAITED != 0,
-                ) {
+                if let Some((conn_index, err)) =
+                    self.driver
+                        .complete_send(payload, completion.result, completion.flags)
+                {
                     self.fail_connection_on_send_error(conn_index, err);
                 } else if !self.driver.sends_outstanding(conn_index as usize) {
                     // A `writable` future waits until the queue is written.
@@ -2103,6 +2102,7 @@ mod tests {
     //! driver tests.
 
     use super::*;
+    use crate::backend::completion_backend::F_WAITED;
     use crate::backend::mio::driver::tests::{
         attach_backend_conn, attach_backend_conn_with, attach_conn, token,
     };
@@ -4681,6 +4681,31 @@ mod tests {
             .read_exact(&mut got)
             .expect("the client reads the byte");
         assert_eq!(&got, b"x");
+    }
+
+    /// Worker exit writes every queued send the socket has room for, also
+    /// when there are more than one `SendV` carries: 3000 sends of 10 bytes
+    /// take three `SendV`s, and their 30000 bytes fit in a loopback socket.
+    #[test]
+    fn worker_exit_writes_the_queued_sends_that_fit() {
+        const SENDS: usize = 3000;
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, mut client) = attach_conn(&mut el.driver);
+        let ctx = ConnCtx::new(conn_index, el.driver.connections.generation(conn_index));
+        for i in 0..SENDS {
+            let msg = format!("{i:09}\n");
+            in_poll(&mut el, || ctx.send(msg.as_bytes())).expect("queued");
+        }
+        el.send_queued_at_exit();
+        let mut got = vec![0u8; SENDS * 10];
+        client
+            .read_exact(&mut got)
+            .expect("the client reads every send");
+        for (i, line) in got.chunks(10).enumerate() {
+            assert_eq!(line, format!("{i:09}\n").as_bytes());
+        }
+        assert!(!el.driver.sends_outstanding(conn_index as usize));
     }
 
     /// The event loop passes a `Send` completion's `F_WAITED` to the driver:
