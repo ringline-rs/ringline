@@ -1782,6 +1782,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- A connect whose setup failed with an operating-system error (`socket(2)`
+  failing with `EMFILE`, a fixed-file registration error, a refused
+  submission, or, on `connect_unix`, a path too long for `sun_path`)
+  resolved to an `io::Error` of kind `Other` wrapping a
+  `ringline::Error::Io`. It now resolves to that error, with its own kind.
+  Other setup failures, such as a full connection table, are still kind
+  `Other`. In 0.3.0 to 0.6.12, `connect` wrapped them the same way.
+  (#PR)
+
 - mio: the receive loop of a connected UDP bind stopped at the first receive
   error other than `WouldBlock` and `ECONNREFUSED`. Readiness is
   edge-triggered, so the datagrams queued behind a one-shot ICMP error
