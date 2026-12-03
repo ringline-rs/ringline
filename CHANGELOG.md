@@ -611,7 +611,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   doubling to 10 ms, and then resolves `TimedOut`; it succeeds if the
   listener accepts within `d`. Before, it resolved `WouldBlock` (`EAGAIN`)
   at once and the timeout never came into play. Without a timeout it still
-  resolves `WouldBlock` at once. TCP connects are unchanged.
+  resolves `WouldBlock` at once. TCP connects are unchanged. (#1041)
 
 - **Breaking:** On Linux, the default worker count, `physical_core_count()`
   and worker pinning count only the CPUs in the process's affinity mask (the
