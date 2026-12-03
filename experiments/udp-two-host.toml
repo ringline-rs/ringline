@@ -74,7 +74,7 @@ timeout = 3600
 type = "anvil-vm"
 mode = "exec"
 label = "server log"
-payload = "journalctl -u udp-server --no-pager | tail -20"
+payload = "tail -20 /home/anvil/.anvil-vm/udp-server.log"
 
 [[jobs.steps]]
 type = "anvil-vm"

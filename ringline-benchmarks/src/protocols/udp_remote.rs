@@ -207,7 +207,10 @@ pub struct RemoteUdpResult {
     pub server_cpu_utilization: f64,
     /// The client process's CPU time over the window.
     pub client_cpu_ns: u64,
-    /// False when loss exceeds [`MAX_LOSS`].
+    /// Client tasks that stopped on an error before the run ended. Each one
+    /// leaves the cell with fewer sockets sending than `clients`.
+    pub exited: u64,
+    /// False when loss exceeds [`MAX_LOSS`] or a client task exited early.
     pub valid: bool,
 }
 
@@ -221,6 +224,8 @@ struct ClientState {
     stop: AtomicBool,
     sent: AtomicU64,
     received: AtomicU64,
+    /// Client tasks that returned on an error.
+    exited: AtomicU64,
     /// Latency of each answered request in the window. A task records into
     /// it as each reply arrives, since `Runtime::shutdown` drops the tasks
     /// without letting them finish their loops. All tasks run on one worker,
@@ -269,6 +274,7 @@ async fn client_loop(mut udp: ringline::UdpSocket, state: Arc<ClientState>) {
                 }
                 Err(e) => {
                     eprintln!("udp client: send failed: {e:?}");
+                    state.exited.fetch_add(1, Ordering::Relaxed);
                     return;
                 }
             }
@@ -295,6 +301,7 @@ async fn client_loop(mut udp: ringline::UdpSocket, state: Arc<ClientState>) {
                 Ok(fut) => fut.await,
                 Err(_) => {
                     eprintln!("udp client: timer pool exhausted");
+                    state.exited.fetch_add(1, Ordering::Relaxed);
                     return;
                 }
             };
@@ -347,6 +354,7 @@ pub fn run_client(
         stop: AtomicBool::new(false),
         sent: AtomicU64::new(0),
         received: AtomicU64::new(0),
+        exited: AtomicU64::new(0),
         hist: Mutex::new(LatencyHistogram::new()),
     });
     *CLIENT.lock().unwrap() = Some(state.clone());
@@ -419,6 +427,7 @@ pub fn run_client(
     let latency = state.hist.lock().unwrap().finalize();
     let sent = state.sent.load(Ordering::Relaxed);
     let received = state.received.load(Ordering::Relaxed);
+    let exited = state.exited.load(Ordering::Relaxed);
     // Every request sent in the window is answered or lost; one still
     // unresolved at shutdown counts as lost.
     let lost = sent - received;
@@ -453,6 +462,7 @@ pub fn run_client(
             server_cpu_ns as f64 / server_window_ns as f64
         },
         client_cpu_ns,
-        valid: sent > 0 && loss_fraction <= MAX_LOSS,
+        exited,
+        valid: sent > 0 && loss_fraction <= MAX_LOSS && exited == 0,
     })
 }

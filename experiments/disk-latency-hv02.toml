@@ -90,13 +90,14 @@ PY
       sudo ./out/disk-latency --op $1 --path $2 --qd $qd --allow-write $common > cell.json 2> cell.err &
       pid=$!
       # Poll SMART only while writing: an admin command a second would land
-      # on the drive during the read cells' latency measurement.
+      # on the drive during the read cells' latency measurement. The write
+      # cells' p99.99 and max include these commands, about one a second.
       case $1 in
         *-write)
           while [ -d /proc/$pid ]; do
             d=$(duw)
-            if [ -n "$d" ] && [ "$d" -ge "$limit" ]; then
-              echo "GUARD: write budget reached ($d)"; over=1; sudo pkill -x disk-latency
+            if [ -z "$d" ] || [ "$d" -ge "$limit" ]; then
+              echo "GUARD: write budget reached or SMART unreadable ($d)"; over=1; sudo pkill -x disk-latency
             fi
             sleep 1
           done ;;
