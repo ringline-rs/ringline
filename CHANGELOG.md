@@ -671,9 +671,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `Runtime::worker_wake_handle` is unchanged.
 - mio: a UDP socket reads one datagram per pass of the worker's loop, where
   it read every waiting datagram on each readable event. Datagrams beyond
-  `udp_recv_queue_capacity` are still dropped and counted. A burst larger
-  than the socket's kernel receive buffer that arrives while the worker is
-  busy is dropped by the kernel and not counted. The receive
+  `udp_recv_queue_capacity` are still dropped and counted. Because the
+  worker reads one datagram per socket per pass, a burst larger than the
+  socket's kernel receive buffer that arrives while the worker is busy is
+  more likely to be dropped by the kernel, and those drops are not counted.
+  The receive
   buffer is 64 KiB per socket, allocated at launch, instead of on the stack.
   After a receive error that is not a one-shot ICMP error or `EINTR`, and
   at the next error after 16 one-shot ICMP errors or `EINTR`s in a row, the

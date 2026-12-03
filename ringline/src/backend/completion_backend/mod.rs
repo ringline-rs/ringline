@@ -89,9 +89,9 @@
 //!    `setsockopt`, `getsockopt` or `close`. A driver sets an option it
 //!    needs before it registers the descriptor: the mio driver sets
 //!    `TCP_NODELAY` on an accepted stream, and on an outbound socket before
-//!    its `Connect`; on a datagram socket it sets `SO_REUSEPORT` and
-//!    `UDP_GRO`, and connects it to its configured peer, before it
-//!    registers it. An option it reads
+//!    its `Connect`; on a datagram socket it sets `SO_REUSEPORT`, and
+//!    `UDP_GRO` when `udp_gro` is on, and for a connected bind connects it
+//!    to its configured peer, before it registers it. An option it reads
 //!    after registering goes through [`Op::SockOpt`]
 //!    (`SendHalf::send_buffer_size` reads `SO_SNDBUF` that way). A file
 //!    the driver registers is a duplicate of the descriptor it keeps; the
