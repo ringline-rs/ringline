@@ -244,12 +244,11 @@ pub(crate) fn stream_raw_fd(
 /// One queued send: the bytes, and how far into them earlier operations
 /// have written, for an entry longer than [`MAX_SEND_BYTES`].
 ///
-/// `send_id` names the awaited send this entry settles once the backend
-/// reports its last byte written, by a progress completion of the operation
-/// that carries it or by that operation's completion, with the length that
-/// send reports:
-/// the length its caller passed, which under TLS is the plaintext length,
-/// not `data.len()`. A logical send that queues several entries carries its
+/// `send_id` names the awaited send this entry settles. It settles once the
+/// backend reports the entry's last byte written, by a progress completion
+/// or the final completion of the operation that carries it. The result is
+/// the length the send's caller passed, which under TLS is the plaintext
+/// length, not `data.len()`. A logical send that queues several entries carries its
 /// id on the last.
 ///
 /// `permit` is a `send_backpressured` entry's copy-pool admission. It is held
@@ -1713,13 +1712,14 @@ impl Driver {
             .is_some_and(|st| self.unsent_entries(st.sink_index as usize) >= self.forward_hold_cap)
     }
 
-    /// Entries of `idx` whose bytes the backend has not yet taken: queued,
-    /// and in the `Send` or `SendV` in flight.
+    /// Entries of `idx` whose bytes the driver still holds: queued, and in
+    /// the `Send` or `SendV` in flight, including those a progress
+    /// completion settled, whose bytes stay until the final completion.
     pub(crate) fn unsent_entries(&self, idx: usize) -> usize {
         let in_flight = match self.backend_conns[idx].send {
             SendSide::Send { slot } => self.send_slots[slot as usize]
                 .as_ref()
-                .map_or(0, |f| f.entries.len() - f.settled),
+                .map_or(0, |f| f.entries.len()),
             _ => 0,
         };
         self.queued_sends[idx].len() + in_flight
@@ -3811,6 +3811,51 @@ pub(crate) mod tests {
             *completions[0].1.as_ref().expect("written"),
             ROOM_FILL as u32
         );
+    }
+
+    /// A progress completion that reports exactly the bytes of the first
+    /// entry settles it, and leaves the next, which its `F_WAITED` marks.
+    /// The completions are fed by hand, before the backend has written
+    /// anything, so their counts are exact.
+    #[test]
+    fn progress_up_to_an_entry_s_last_byte_settles_it() {
+        let config = test_config();
+        let (mut driver, _wake) = test_driver(&config);
+        let (conn_index, mut client) = attach_conn(&mut driver);
+        let idx = conn_index as usize;
+        let conn = token(&driver, conn_index);
+        let ids = bounded_ids(2);
+        driver
+            .make_ctx()
+            .send_awaited(conn, b"head", ids[0])
+            .expect("queued");
+        driver
+            .make_ctx()
+            .send_awaited(conn, b"tail", ids[1])
+            .expect("queued");
+        driver.submit_dirty_sends();
+        let SendSide::Send { slot } = driver.backend_conns[idx].send else {
+            panic!("a SendV in flight");
+        };
+        use crate::backend::completion_backend::{F_PROGRESS, F_WAITED};
+        assert!(driver.complete_send(slot, 3, F_PROGRESS).is_none());
+        assert!(take_completions(&mut driver).is_empty(), "3 of 4 bytes");
+        assert!(
+            driver
+                .complete_send(slot, 4, F_PROGRESS | F_WAITED)
+                .is_none()
+        );
+        let completions = take_completions(&mut driver);
+        assert_eq!(completions.len(), 1, "the head ends at byte 4");
+        assert_eq!(completions[0].0, ids[0]);
+        assert_eq!(driver.room_waited_sends, ids[1..], "the tail is marked");
+        assert!(pump_until_sent(&mut driver, conn_index).is_empty());
+        let completions = take_completions(&mut driver);
+        assert_eq!(completions.len(), 1);
+        assert_eq!(completions[0].0, ids[1]);
+        let mut got = [0u8; 8];
+        client.read_exact(&mut got).expect("the client reads both");
+        assert_eq!(&got, b"headtail");
     }
 
     /// Batching: 20000 awaited sends queued at once go out 1024 to a

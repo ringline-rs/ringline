@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use super::contract::PeerState;
 use super::{
     Caps, Completion, CompletionBackend, F_EOF, F_MORE, F_PROGRESS, F_WAITED, FdKind, Limits, Op,
-    Wake,
+    Wake, queue_completion,
 };
 use crate::RegionId;
 
@@ -511,7 +511,9 @@ impl TestBackend {
         }
         // A Close completes after the cancellations of its descriptor's
         // operations, which may be in this batch (contract 2).
-        self.ready.extend(progress);
+        for c in progress {
+            queue_completion(&mut self.ready, c);
+        }
         self.ready.extend(batch);
         self.ready.extend(closes);
     }

@@ -4684,7 +4684,7 @@ mod tests {
     }
 
     /// Worker exit writes every queued send the socket has room for, also
-    /// when there are more than one `SendV` carries: 3000 sends of 10 bytes
+    /// when they need more than one `SendV`: 3000 sends of 10 bytes
     /// take three `SendV`s, and their 30000 bytes fit in a loopback socket.
     #[test]
     fn worker_exit_writes_the_queued_sends_that_fit() {
