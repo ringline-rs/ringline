@@ -599,12 +599,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   with `AddrInUse`, including on Linux when the listener's backlog is
   full. A listener that refuses connections still counts as stale: on
   macOS one whose backlog is full, and one bound with `defer_listen` that
-  has not been opened. The runtime now removes the
-  socket file it created when the listener's acceptor exits (at
-  `Runtime::shutdown`, `Runtime::stop_accepting`, or when every worker has
-  exited), if the path still names the file it bound. To replace a running
-  server's socket as before, remove the file before `launch`; the old
-  runtime then leaves the new file in place. (#1040)
+  has not been opened. The runtime now removes the socket file it created
+  when the listener's acceptor exits (at `Runtime::shutdown`,
+  `Runtime::stop_accepting`, or when every worker has exited), if the path
+  still names the file it bound. To replace a running server's socket as
+  before, remove the file before `launch`; the old runtime then leaves the
+  new file in place. (#1040)
 
 - On io_uring, `connect_unix(path).timeout(d)` to a listener whose backlog
   is full retries the connect until `d` runs out, with waits from 50 µs
