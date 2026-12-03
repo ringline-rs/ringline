@@ -767,9 +767,8 @@ pub fn connect(addr: SocketAddr) -> TcpConnect {
 /// The mio backend does not implement Unix-domain connects: awaiting the
 /// builder resolves to an error there, on every platform that uses mio
 /// (macOS, `force-mio`). On io_uring, a path longer than `sun_path` allows
-/// (103 bytes on macOS, 107 on Linux) resolves to an error of kind `Other`
-/// whose inner error (`get_ref`) is a `ringline::Error::Io` of kind
-/// `InvalidInput`.
+/// (107 bytes) resolves to an error of kind `Other` whose inner error
+/// (`get_ref`) is a `ringline::Error::Io` of kind `InvalidInput`.
 ///
 /// ```ignore
 /// let conn = connect_unix(path).await?;

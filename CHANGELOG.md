@@ -1746,7 +1746,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `bind_unix` deleted whatever file was at its path before binding, a
   regular file included. It now removes only a socket; with a file of any
   other type at the path, a symbolic link included (even one to a stale
-  socket), `launch` fails with `EADDRINUSE` and the file is left in place. In 0.1.0 to 0.6.12. (#1036)
+  socket), `launch` fails with `EADDRINUSE` and the file is left in place.
+  In 0.1.0 to 0.6.12. (#1036)
 
 - A Unix socket path longer than `sun_path` allows (103 bytes on macOS, 107
   on Linux) was cut short without an error: `bind_unix` bound a socket at
