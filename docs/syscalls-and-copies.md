@@ -102,7 +102,7 @@ enable it; none of the numbers here use it.
 
 ## Syscalls per request: mio backend
 
-The fallback loop (`ringline/src/backend/mio/event_loop.rs`) is the
+The fallback loop (`ringline/src/backend/portable/event_loop.rs`) is the
 epoll-shaped design the primer models, with the mitigations a careful epoll
 loop can apply:
 

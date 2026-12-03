@@ -90,12 +90,12 @@ const CLAIMS: &[Claim] = &[
         meaning: "io_uring connection task creation",
     },
     Claim {
-        path: "ringline/src/backend/mio/event_loop.rs",
+        path: "ringline/src/backend/portable/event_loop.rs",
         needle: "fn spawn_accept_task",
         meaning: "Mio connection task creation",
     },
     Claim {
-        path: "ringline/src/backend/mio/event_loop.rs",
+        path: "ringline/src/backend/portable/event_loop.rs",
         needle: "self.driver.backend.wait(&mut completions",
         meaning: "Mio backend wait",
     },
@@ -130,7 +130,7 @@ const CLAIMS: &[Claim] = &[
         meaning: "cross-thread wake endpoint",
     },
     Claim {
-        path: "ringline/src/backend/mio/event_loop.rs",
+        path: "ringline/src/backend/portable/event_loop.rs",
         needle: "DiskIoPool::start(",
         meaning: "Mio disk I/O pool creation",
     },
@@ -317,7 +317,7 @@ pub fn verify_source_claims(root: &Path) -> io::Result<()> {
     )?;
 
     let uring_loop = fs::read_to_string(root.join("ringline/src/backend/uring/event_loop.rs"))?;
-    let mio_loop = fs::read_to_string(root.join("ringline/src/backend/mio/event_loop.rs"))?;
+    let mio_loop = fs::read_to_string(root.join("ringline/src/backend/portable/event_loop.rs"))?;
     for (source, backend) in [(&uring_loop, "io_uring"), (&mio_loop, "Mio")] {
         require_order_after(
             source,
@@ -411,7 +411,7 @@ pub fn verify_source_claims(root: &Path) -> io::Result<()> {
         "self.poll_ready_tasks()",
         "Mio polls the owner task after collecting receive wakes",
     )?;
-    let mio_driver = fs::read_to_string(root.join("ringline/src/backend/mio/driver.rs"))?;
+    let mio_driver = fs::read_to_string(root.join("ringline/src/backend/portable/driver.rs"))?;
     require_order_after(
         &mio_driver,
         "pub(crate) fn arm_recv",

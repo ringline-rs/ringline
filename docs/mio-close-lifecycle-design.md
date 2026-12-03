@@ -16,7 +16,7 @@ mio close path.
 ## The bug
 
 On mio, a connection whose peer closes first (FIN) or whose read fails
-(RST) is never torn down. The four sites in `backend/mio/event_loop.rs`
+(RST) is never torn down. The four sites in `backend/portable/event_loop.rs`
 (TLS EOF, TLS read error, plaintext EOF, plaintext read error) set
 `recv_mode = RecvMode::Closed` directly and never push to
 `pending_closes`. When the task later returns, `poll_ready_tasks` calls
@@ -159,9 +159,9 @@ In `ringline/tests/echo.rs`, all run on both backends:
 
 The `close_connection`/`finish_close` flag behaviour is covered by the
 integration tests above plus a `debug_assert!` in `drain_pending_closes` that
-every entry carries `close_pending`. (`backend/mio/driver.rs` and
-`backend/mio/event_loop.rs` have `#[cfg(test)]` modules now; they were added
-after this design.)
+every entry carries `close_pending`. (`backend/portable/driver.rs` and
+`backend/portable/event_loop.rs` have `#[cfg(test)]` modules now; they were
+added after this design.)
 
 ## Docs
 

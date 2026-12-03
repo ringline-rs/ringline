@@ -138,7 +138,7 @@ domain's `segment_hold` (`event_loop.rs:1819-1837`) is missed the same way.
 The poll uses `driver.recv_buffered(conn_index) > 0`, which both drivers
 define (io_uring: accumulator, `pending_recv_bufs`, `segment_hold`,
 `recv_hold`, `ringline/src/backend/uring/driver.rs:2452-2465`; mio: the
-accumulator, `ringline/src/backend/mio/driver.rs:314-316`), in place of the
+accumulator, `ringline/src/backend/portable/driver.rs:314-316`), in place of the
 accumulator and `recv_hold` checks. The generation, sink and closed checks
 stay. Bytes in `segment_hold` now resolve `recv_ready`, including bytes held
 during a `forward_to_conn` (`event_loop.rs:1844`); no current caller waits on
