@@ -160,9 +160,9 @@ so `Eof` with `Open` is now a steady state.
   connect-completion (`Connecting` → `Open`), the FIN/error sites set
   `read` before `close_connection`, the TLS-EOF truncation site, and ~25
   test assertions.
-- `backend/mio/driver.rs`: `close_connection` guard/set; the two
+- `backend/portable/driver.rs`: `close_connection` guard/set; the two
   interest checks (`recv_finished()`).
-- `backend/mio/event_loop.rs`: connect-completion, the `Connecting`
+- `backend/portable/event_loop.rs`: connect-completion, the `Connecting`
   checks, the readable early-return, the four read-side sites set `read`.
 - `CLAUDE.md` Connection Lifecycle paragraph and the `RecvMode` mention in
   Key Abstractions; `docs/mio-close-lifecycle-design.md` state-model

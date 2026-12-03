@@ -1,4 +1,4 @@
-//! Ringkern's completion ring, which [`super::mio_backend::MioBackend`]
+//! Ringkern's completion ring, which [`super::mio::MioBackend`]
 //! uses on Hermit with the `ringkern` feature for `Read` and `Write` on
 //! block devices.
 //!

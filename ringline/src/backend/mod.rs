@@ -3,6 +3,8 @@ pub(crate) mod sockaddr;
 
 // The per-operation backend trait. No driver uses it yet; it compiles in
 // every build so that both backends' CI jobs check it.
+// `macro_use` carries `contract_tests!` to `portable::mio`'s tests.
+#[cfg_attr(test, macro_use)]
 pub(crate) mod completion_backend;
 
 // Shared UDP GRO helpers (cmsg parsing + constants) used by both backends.
@@ -31,12 +33,12 @@ pub(crate) use uring::provided::ProvidedBufRing;
 #[cfg(has_io_uring)]
 pub(crate) use uring::ring::Ring;
 
-// ── mio backend (cross-platform fallback) ──────────────────────────────
+// ── portable backend (cross-platform fallback) ─────────────────────────
 
 #[cfg(not(has_io_uring))]
-pub(crate) mod mio;
+pub(crate) mod portable;
 
 #[cfg(not(has_io_uring))]
-pub(crate) use self::mio::driver::Driver;
+pub(crate) use self::portable::driver::Driver;
 #[cfg(not(has_io_uring))]
-pub(crate) use self::mio::event_loop::AsyncEventLoop;
+pub(crate) use self::portable::event_loop::AsyncEventLoop;

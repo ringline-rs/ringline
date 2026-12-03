@@ -106,7 +106,7 @@ impl WakeFd {
     /// Route this worker's wakes to `waker`, its backend's, from now on, and
     /// deliver a wake made before this call through it. Called once, by the
     /// worker, when it creates its backend.
-    pub(crate) fn install(&self, waker: crate::backend::completion_backend::mio_backend::MioWaker) {
+    pub(crate) fn install(&self, waker: crate::backend::portable::mio::MioWaker) {
         self.inner().install(waker);
     }
 }
@@ -117,7 +117,7 @@ enum WakeFdInner {
     /// A worker, through its backend's waker once the worker has installed
     /// it.
     Worker {
-        waker: std::sync::OnceLock<crate::backend::completion_backend::mio_backend::MioWaker>,
+        waker: std::sync::OnceLock<crate::backend::portable::mio::MioWaker>,
         /// Wakes made before the install, saturating. The install takes
         /// this lock to set the waker, so a wake either finds the waker set
         /// or records itself here before the install reads the count.
@@ -159,7 +159,7 @@ impl WakeFdInner {
         }
     }
 
-    fn install(&self, w: crate::backend::completion_backend::mio_backend::MioWaker) {
+    fn install(&self, w: crate::backend::portable::mio::MioWaker) {
         use crate::backend::completion_backend::Wake;
         let WakeFdInner::Worker { waker, early } = self else {
             debug_assert!(false, "a waker installed into a signal fd");
@@ -347,8 +347,8 @@ pub(crate) fn create_signal_fd() -> io::Result<(RawFd, WakeHandle)> {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use crate::backend::completion_backend::mio_backend::MioBackend;
     use crate::backend::completion_backend::{CompletionBackend, Limits};
+    use crate::backend::portable::mio::MioBackend;
 
     fn backend() -> MioBackend {
         MioBackend::setup(&Limits {

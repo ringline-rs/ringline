@@ -59,7 +59,7 @@ specification, which cites 03628fee. `io.rs` is `ringline/src/runtime/io.rs`,
 and `completion.rs` is `ringline/src/completion.rs`. `udriver.rs`, `uloop.rs`
 and `ring.rs` are `ringline/src/backend/uring/driver.rs`, `event_loop.rs` and
 `ring.rs`. `mdriver.rs` and mio `event_loop.rs` are
-`ringline/src/backend/mio/driver.rs` and `event_loop.rs`.
+`ringline/src/backend/portable/driver.rs` and `event_loop.rs`.
 
 - `BackpressuredSendFuture` (io.rs:3938) moves through the states of
   `BackpressuredState` (io.rs:3865-3874): `Fresh`, `Waiting(SendId)` in the

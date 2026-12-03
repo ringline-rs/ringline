@@ -19,7 +19,7 @@ queues it on `pending_sends[idx]`; `flush_sends` writes with `sendmsg`
 per-connection SQE queue and no pool slot per send. In fact
 **`SendCopyPool` is never used at all on mio**: the driver allocates one
 per worker and hands it to `DriverCtx`, but every caller (`SendBuilder`, `SendChainBuilder`, the UDP send paths) is
-`#[cfg(has_io_uring)]` and nothing under `backend/mio/` touches it.
+`#[cfg(has_io_uring)]` and nothing under `backend/portable/` touches it.
 
 For `send_backpressured` the pool is therefore the *admission budget* and
 nothing else: a bounded send reserves `ceil(len / slot_size)` slots with
@@ -58,7 +58,7 @@ here).
 
 ## Changes
 
-### `PendingSend` becomes a struct (`backend/mio/driver.rs`)
+### `PendingSend` becomes a struct (`backend/portable/driver.rs`)
 
 ```rust
 pub(crate) struct PendingSend {
@@ -102,7 +102,7 @@ the compiler finds them.
   revisits TLS sizing); push, `mark_send_dirty`. Nothing is written
   synchronously; admission is the reservation.
 
-### Event loop (`backend/mio/event_loop.rs`)
+### Event loop (`backend/portable/event_loop.rs`)
 
 - `drain_send_completions` first drains `bounded_send_completions` into
   `executor.complete_bounded_send(id, result)`, counting those towards its
@@ -173,9 +173,9 @@ feature, and belongs with the close-lifecycle work if it is ever wanted.
 
 ## Tests
 
-Tests are `#[cfg(test)]` unit tests in `backend/mio/driver.rs` that build a
+Tests are `#[cfg(test)]` unit tests in `backend/portable/driver.rs` that build a
 `Driver` around a real `TcpStream` pair, plus a small event-loop module in
-`backend/mio/event_loop.rs` for the cases that also need an `Executor`
+`backend/portable/event_loop.rs` for the cases that also need an `Executor`
 (it reuses the driver module's `attach_conn` / `token`), plus integration
 tests in `ringline/tests/echo.rs` gated `#[cfg(not(has_io_uring))]` where a
 handler is needed. `send_bounded` has no public caller yet, so the tests

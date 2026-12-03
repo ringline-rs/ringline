@@ -2726,7 +2726,8 @@ pub(crate) struct DriverCtx<'a> {
     pub(crate) tls_table: *mut crate::tls::TlsTable,
     pub(crate) shutdown_requested: &'a mut bool,
     /// See `Driver::connect_slots`.
-    pub(crate) connect_slots: &'a mut Vec<Option<crate::backend::mio::driver::InFlightConnect>>,
+    pub(crate) connect_slots:
+        &'a mut Vec<Option<crate::backend::portable::driver::InFlightConnect>>,
     pub(crate) connect_slots_free: &'a mut Vec<u32>,
     pub(crate) tcp_nodelay: bool,
     pub(crate) send_queues: &'a mut Vec<ConnSendState>,
@@ -2734,12 +2735,12 @@ pub(crate) struct DriverCtx<'a> {
     /// `Driver::queued_sends`). `DriverCtx::send` pushes here; the pass
     /// before each wait submits them.
     pub(crate) queued_sends:
-        &'a mut Vec<std::collections::VecDeque<crate::backend::mio::driver::PendingSend>>,
+        &'a mut Vec<std::collections::VecDeque<crate::backend::portable::driver::PendingSend>>,
     /// Per connection: its stream's state on the backend (for
     /// `shutdown_write` and `start_connect`).
-    pub(crate) backend_conns: &'a mut Vec<crate::backend::mio::driver::BackendConn>,
+    pub(crate) backend_conns: &'a mut Vec<crate::backend::portable::driver::BackendConn>,
     /// The worker's backend (for `start_connect`).
-    pub(crate) backend: &'a mut crate::backend::completion_backend::mio_backend::MioBackend,
+    pub(crate) backend: &'a mut crate::backend::portable::mio::MioBackend,
     pub(crate) pending_closes: &'a mut Vec<u32>,
     /// Worker-wide bounded-send results, keyed by the id the submitting
     /// future holds (see `Driver::settled_sends`). `send_bounded`
@@ -2805,11 +2806,9 @@ pub(crate) struct DriverCtx<'a> {
     pub(crate) disk_slots: &'a mut Vec<Option<crate::runtime::DiskIoKey>>,
     pub(crate) disk_slots_free: &'a mut Vec<u32>,
     /// See `Driver::fs_backend_fds`.
-    pub(crate) fs_backend_fds:
-        &'a mut Vec<Option<crate::backend::completion_backend::mio_backend::MioFd>>,
+    pub(crate) fs_backend_fds: &'a mut Vec<Option<crate::backend::portable::mio::MioFd>>,
     /// See `Driver::direct_io_backend_fds`.
-    pub(crate) direct_io_backend_fds:
-        &'a mut Vec<Option<crate::backend::completion_backend::mio_backend::MioFd>>,
+    pub(crate) direct_io_backend_fds: &'a mut Vec<Option<crate::backend::portable::mio::MioFd>>,
 }
 
 #[cfg(not(has_io_uring))]
@@ -2908,9 +2907,9 @@ impl<'a> DriverCtx<'a> {
                 self.settled_sends.push_back((id, Ok(len)));
                 return Ok(());
             }
-            Some(id) => crate::backend::mio::driver::PendingSend::awaited(bytes, id, len),
+            Some(id) => crate::backend::portable::driver::PendingSend::awaited(bytes, id, len),
             None if tls && bytes.is_empty() => return Ok(()),
-            None => crate::backend::mio::driver::PendingSend::plain(bytes),
+            None => crate::backend::portable::driver::PendingSend::plain(bytes),
         };
         self.queued_sends[idx].push_back(entry);
         self.mark_send_dirty(idx);
@@ -3053,9 +3052,9 @@ impl<'a> DriverCtx<'a> {
                 // Slots came back, so the send-capacity head may now fit.
                 *self.capacity_released = true;
             }
-            self.queued_sends[idx].push_back(crate::backend::mio::driver::PendingSend::bounded(
-                ciphertext, id, len, permit,
-            ));
+            self.queued_sends[idx].push_back(
+                crate::backend::portable::driver::PendingSend::bounded(ciphertext, id, len, permit),
+            );
             self.mark_send_dirty(idx);
             return Ok(());
         }
@@ -3068,7 +3067,7 @@ impl<'a> DriverCtx<'a> {
             return Ok(());
         }
 
-        self.queued_sends[idx].push_back(crate::backend::mio::driver::PendingSend::bounded(
+        self.queued_sends[idx].push_back(crate::backend::portable::driver::PendingSend::bounded(
             data.to_vec(),
             id,
             len,
@@ -3087,10 +3086,10 @@ impl<'a> DriverCtx<'a> {
 
     /// Discard every queued send for `idx`, failing each bounded entry's id
     /// with `err()` and returning its permit — the `DriverCtx` form of
-    /// [`crate::backend::mio::driver::Driver::clear_pending_sends`]. A bare
+    /// [`crate::backend::portable::driver::Driver::clear_pending_sends`]. A bare
     /// `queued_sends[idx].clear()` would drop live `SlotReservation`s.
     fn clear_pending_sends(&mut self, idx: usize, err: impl Fn() -> io::Error) {
-        crate::backend::mio::driver::clear_pending_sends_into(
+        crate::backend::portable::driver::clear_pending_sends_into(
             &mut self.queued_sends[idx],
             self.send_copy_pool,
             self.settled_sends,
@@ -3170,7 +3169,7 @@ impl<'a> DriverCtx<'a> {
         if !matches!(cs.write, crate::connection::WriteHalf::Open) || cs.close_requested() {
             return;
         }
-        if !crate::backend::mio::driver::sends_outstanding(
+        if !crate::backend::portable::driver::sends_outstanding(
             &self.queued_sends[idx],
             &self.backend_conns[idx],
         ) {
@@ -3200,7 +3199,7 @@ impl<'a> DriverCtx<'a> {
         addr: SocketAddr,
     ) -> Result<ConnId, crate::error::Error> {
         use crate::backend::completion_backend::{CompletionBackend, FdKind, Op};
-        use crate::backend::mio::driver::{
+        use crate::backend::portable::driver::{
             BackendConn, InFlightConnect, SendSide, UD_CLOSE, UD_CONNECT, encode_user_data,
         };
 
@@ -3209,7 +3208,7 @@ impl<'a> DriverCtx<'a> {
             .allocate_outbound()
             .ok_or_else(|| crate::error::Error::Io(io::Error::other("connection table full")))?;
 
-        let registered = crate::backend::mio::driver::connect_socket(&addr, self.tcp_nodelay)
+        let registered = crate::backend::portable::driver::connect_socket(&addr, self.tcp_nodelay)
             .and_then(|fd| self.backend.register(fd, FdKind::Stream));
         let fd = match registered {
             Ok(r) => r,
@@ -3534,10 +3533,9 @@ impl<'a> DriverCtx<'a> {
         kind: FileKind,
         index: u16,
         op: impl FnOnce(
-            crate::backend::completion_backend::mio_backend::MioFd,
-        ) -> crate::backend::completion_backend::Op<
-            crate::backend::completion_backend::mio_backend::MioFd,
-        >,
+            crate::backend::portable::mio::MioFd,
+        )
+            -> crate::backend::completion_backend::Op<crate::backend::portable::mio::MioFd>,
         len: u32,
         order: Option<DiskOrder>,
         key: crate::runtime::DiskIoKey,
@@ -3565,8 +3563,8 @@ impl<'a> DriverCtx<'a> {
             }
         };
         self.disk_slots[slot as usize] = Some(key);
-        let user_data = crate::backend::mio::driver::encode_user_data(
-            crate::backend::mio::driver::UD_DISK,
+        let user_data = crate::backend::portable::driver::encode_user_data(
+            crate::backend::portable::driver::UD_DISK,
             0,
             slot,
         );
@@ -3846,8 +3844,8 @@ impl<'a> DriverCtx<'a> {
             FileKind::DirectIo => &mut *self.direct_io_backend_fds,
         };
         if let Some(fd) = backend_fds.get_mut(index as usize).and_then(Option::take) {
-            let user_data = crate::backend::mio::driver::encode_user_data(
-                crate::backend::mio::driver::UD_FILE_CLOSE,
+            let user_data = crate::backend::portable::driver::encode_user_data(
+                crate::backend::portable::driver::UD_FILE_CLOSE,
                 0,
                 0,
             );

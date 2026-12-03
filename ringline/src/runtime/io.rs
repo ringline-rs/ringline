@@ -1418,7 +1418,7 @@ impl ConnCtx {
             if driver.tls_table.as_ref().is_some_and(|t| t.has(sink_index)) {
                 return Err(libc::EPROTOTYPE);
             }
-            driver.forward_conn[src] = Some(crate::backend::mio::driver::MioForwardState {
+            driver.forward_conn[src] = Some(crate::backend::portable::driver::MioForwardState {
                 sink_index,
                 sink_generation,
                 len: len as u64,
@@ -4665,8 +4665,8 @@ impl Future for SendBufferSize {
                         level: libc::SOL_SOCKET,
                         name: libc::SO_SNDBUF,
                     };
-                    let user_data = crate::backend::mio::driver::encode_user_data(
-                        crate::backend::mio::driver::UD_SOCKOPT,
+                    let user_data = crate::backend::portable::driver::encode_user_data(
+                        crate::backend::portable::driver::UD_SOCKOPT,
                         this.conn_index,
                         this.generation,
                     );
@@ -4675,7 +4675,7 @@ impl Future for SendBufferSize {
                         return Poll::Ready(Err(e));
                     }
                 }
-                driver.send_buf_reads[idx] = crate::backend::mio::driver::SendBufRead {
+                driver.send_buf_reads[idx] = crate::backend::portable::driver::SendBufRead {
                     generation: this.generation,
                     in_flight: true,
                     task: Some(task),
@@ -4834,7 +4834,7 @@ impl Future for WritableFuture {
                 // flight; its completion wakes the task.
                 if this.armed
                     && driver.backend_conns[ci].send
-                        == crate::backend::mio::driver::SendSide::Writable
+                        == crate::backend::portable::driver::SendSide::Writable
                 {
                     this.register(driver, task, false);
                     return pending(cx);

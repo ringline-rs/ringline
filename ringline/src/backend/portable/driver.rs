@@ -12,8 +12,8 @@ use std::sync::atomic::AtomicBool;
 use bytes::BytesMut;
 
 use crate::accumulator::AccumulatorTable;
-use crate::backend::completion_backend::mio_backend::{MioBackend, MioFd};
 use crate::backend::completion_backend::{Caps, CompletionBackend, FdKind, Limits, Op};
+use crate::backend::portable::mio::{MioBackend, MioFd};
 use crate::buffer::send_copy::{SendCopyPool, SlotReservation};
 use crate::config::Config;
 use crate::connection::{ConnectionTable, Lifecycle, WriteHalf};
@@ -2706,7 +2706,7 @@ pub(crate) mod tests {
     //! `test_config` / `test_driver` / `attach_conn` — and are meant to be
     //! reused by every test added here. `attach_conn` and `token` are
     //! `pub(crate)` as well: the bounded-send tests that also need an
-    //! `Executor` live in `backend/mio/event_loop.rs` and attach their
+    //! `Executor` live in `backend/portable/event_loop.rs` and attach their
     //! connection the same way.
 
     use super::*;

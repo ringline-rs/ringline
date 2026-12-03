@@ -114,7 +114,9 @@ use mio::{Events, Interest, Poll, Token};
 
 #[cfg(all(target_os = "hermit", feature = "ringkern"))]
 use super::kernel_ring::KernelRing;
-use super::{Caps, Completion, CompletionBackend, F_PROGRESS, F_WAITED, FdKind, Limits, Op, Wake};
+use crate::backend::completion_backend::{
+    Caps, Completion, CompletionBackend, F_PROGRESS, F_WAITED, FdKind, Limits, Op, Wake,
+};
 
 /// Whether mio uses its poll selector: on Hermit, and on a Unix target built
 /// with `--cfg mio_unsupported_force_poll_poll`. That selector clears an
