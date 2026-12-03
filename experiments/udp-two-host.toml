@@ -1,0 +1,149 @@
+# UDP echo across two guests on the X710 LAG: the ringline UDP echo server
+# (`ringline-benchmarks --udp-server`) on hv02 (z1), the ringline UDP client
+# (`--udp-target`) on hv01 (z2). The client samples the server process's CPU
+# time over the control connection at both ends of each steady window, so
+# every cell reports server CPU per operation and utilization, with
+# throughput, latency percentiles and loss. A cell whose loss exceeds 0.1% is
+# marked INVALID and the client exits 1.
+#
+# Binaries come from bench-harness-build.toml's bench-bins.tgz.
+name = "ringline UDP echo, two hosts {label}"
+
+[params]
+bins_artifact  = "REPLACE-WITH-ARTIFACT-ID"
+label          = ""
+image          = "debian-13-6.12"
+server_ip      = "172.31.0.1"
+client_ip      = "172.31.0.2"
+udp_port       = "9000"
+control_port   = "9001"
+server_workers = "8"
+clients        = "1,16"
+sizes          = "64,1400"
+warmup         = "5"
+duration       = "20"
+
+# ── server: hv02 ───────────────────────────────────────────────────────────
+
+[[jobs]]
+name = "server"
+tags = ["z1.baremetal"]
+
+[[jobs.steps]]
+type = "anvil-vm"
+mode = "start"
+shape = "z1.c"
+image = "{image}"
+gpu = false
+data_address = "{server_ip}/24"
+boot_timeout = 600
+
+[[jobs.steps]]
+type = "anvil-vm"
+mode = "exec"
+label = "unpack binaries"
+inputs = [{ artifact = "{bins_artifact}", name = "bench-bins.tgz", dest = "/home/anvil" }]
+payload = '''
+set -uo pipefail
+cd /home/anvil && tar xzf bench-bins.tgz && chmod +x out/*
+cat /etc/anvil-instance.json; uname -r
+sudo sysctl -w net.core.rmem_max=134217728 net.core.wmem_max=134217728 net.core.rmem_default=8388608 net.core.wmem_default=8388608
+ip -4 -brief addr show
+'''
+
+[[jobs.steps]]
+type = "anvil-vm"
+mode = "exec"
+label = "UDP echo server"
+detach = true
+unit = "udp-server"
+metrics = true
+payload = "ulimit -n $(ulimit -Hn); exec /home/anvil/out/ringline-benchmarks --udp-server {server_ip}:{udp_port} --udp-control {server_ip}:{control_port} --workers {server_workers} --sizes {sizes}"
+
+[[jobs.steps]]
+type = "barrier"
+name = "server-ready"
+timeout = 1800
+
+[[jobs.steps]]
+type = "barrier"
+name = "bench-done"
+timeout = 3600
+
+[[jobs.steps]]
+type = "anvil-vm"
+mode = "exec"
+label = "server log"
+payload = "tail -20 /home/anvil/.anvil-vm/udp-server.log"
+
+[[jobs.steps]]
+type = "anvil-vm"
+mode = "stop"
+upload = true
+
+# ── client: hv01 ───────────────────────────────────────────────────────────
+
+[[jobs]]
+name = "client"
+tags = ["z2.baremetal"]
+
+[[jobs.steps]]
+type = "anvil-vm"
+mode = "start"
+shape = "z2.c"
+image = "{image}"
+gpu = false
+data_address = "{client_ip}/24"
+boot_timeout = 600
+
+[[jobs.steps]]
+type = "anvil-vm"
+mode = "exec"
+label = "unpack binaries"
+inputs = [{ artifact = "{bins_artifact}", name = "bench-bins.tgz", dest = "/home/anvil" }]
+payload = '''
+set -uo pipefail
+cd /home/anvil && tar xzf bench-bins.tgz && chmod +x out/*
+cat /etc/anvil-instance.json; uname -r
+sudo sysctl -w net.core.rmem_max=134217728 net.core.wmem_max=134217728 net.core.rmem_default=8388608 net.core.wmem_default=8388608
+ip -4 -brief addr show
+'''
+
+[[jobs.steps]]
+type = "barrier"
+name = "server-ready"
+timeout = 1800
+
+[[jobs.steps]]
+type = "anvil-vm"
+mode = "exec"
+label = "UDP echo client"
+metrics = true
+upload = true
+artifacts = ["/home/anvil/udp-results.json", "/home/anvil/udp-client.log"]
+payload = '''
+set -uo pipefail
+cd /home/anvil
+ulimit -n "$(ulimit -Hn)"; ulimit -n
+./out/ringline-benchmarks --udp-target {server_ip}:{udp_port} --udp-control {server_ip}:{control_port} \
+  --clients {clients} --sizes {sizes} --warmup {warmup} --duration {duration} \
+  --json udp-results.json 2>&1 | tee udp-client.log
+rc=${PIPESTATUS[0]}
+cat udp-results.json; echo
+echo "client_rc=$rc" | tee -a udp-client.log
+exit 0
+'''
+
+[[jobs.steps]]
+type = "barrier"
+name = "bench-done"
+timeout = 3600
+
+[[jobs.steps]]
+type = "anvil-vm"
+mode = "stop"
+
+[[jobs.steps]]
+type = "shell"
+label = "check client status"
+command = "grep -qx 'client_rc=0' udp-client.log || { grep -E 'INVALID|client_rc' udp-client.log; exit 1; }"

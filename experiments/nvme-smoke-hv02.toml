@@ -1,9 +1,8 @@
 # ringline's NVMe passthrough and direct_io dsync on hv02's spare NVMe
 # (Samsung SSD 960 EVO 1TB), passed through to the guest with pci_roles. The
-# guest boots from virtio; the spare is the guest's only NVMe, and other specs
-# overwrite it whole. The guard refuses to run unless exactly one NVMe
-# controller is present, its model is the 960 EVO, and nothing on it is
-# mounted.
+# guest boots from virtio; the spare is the guest's only NVMe. The guard
+# refuses to run unless exactly one NVMe controller is present, its model is
+# the 960 EVO, and nothing on it is mounted.
 #
 # 1. nvme_smoke on /dev/ng0n1: Identify Namespace, two reads of LBA 0 that must
 #    match, write-and-restore at LBA 2048, flush.
@@ -31,7 +30,7 @@ repo   = "https://github.com/ringline-rs/ringline"
 
 [[jobs]]
 name = "nvme-hw"
-tags = ["z1.baremetal"]
+tags = ["host:hv02", "nvme:960evo-1tb"]
 
 [[jobs.steps]]
 type = "anvil-vm"
@@ -39,7 +38,7 @@ shape = "z1.c"
 image = "debian-13-6.12"
 gpu = false
 ports = 0
-pci_roles = ["nvme"]
+pci_roles = ["960evo-1tb"]
 boot_timeout = 600
 payload_timeout = 3600
 artifacts = ["/home/anvil/nvme-hw.log"]

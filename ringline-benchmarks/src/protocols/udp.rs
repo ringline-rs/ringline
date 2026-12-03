@@ -127,7 +127,7 @@ fn start_tokio_server(
 
 // ── Ringline server ─────────────────────────────────────────────────
 
-struct RinglineUdpEchoHandler;
+pub(crate) struct RinglineUdpEchoHandler;
 
 impl ringline::AsyncEventHandler for RinglineUdpEchoHandler {
     #[allow(clippy::manual_async_fn)]
