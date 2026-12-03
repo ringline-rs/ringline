@@ -5003,7 +5003,7 @@ fn send_ctx<'d>(
     #[cfg(has_io_uring)]
     let waiting = waiting || driver.sealed_waiting(conn_index);
     let mut ctx = driver.make_ctx();
-    ctx.ticket_waiting = waiting;
+    ctx.core.ticket_waiting = waiting;
     ctx
 }
 
@@ -5070,8 +5070,8 @@ impl Future for Admission<'_> {
                     let needed = {
                         let ctx = driver.make_ctx();
                         crate::handler::bounded_send_slots(
-                            ctx.send_copy_pool,
-                            ctx.tls_table,
+                            ctx.core.send_copy_pool,
+                            ctx.core.tls_table,
                             this.conn_index,
                             this.data.len(),
                         )
@@ -5147,11 +5147,11 @@ impl Admission<'_> {
         let submit = {
             let mut ctx = driver.make_ctx();
             if passing.is_some() {
-                ctx.send_copy_pool.begin_passing();
+                ctx.core.send_copy_pool.begin_passing();
             }
             let submit = ctx.send_bounded(token, self.data, id);
             if passing.is_some() {
-                ctx.send_copy_pool.end_passing();
+                ctx.core.send_copy_pool.end_passing();
             }
             submit
         };
@@ -5421,11 +5421,11 @@ impl<'a> BatchAdmission<'a> {
                 // and `region`). A panic there must not leave the pool
                 // marking every later allocation as passing, so marking ends
                 // before the panic continues.
-                ctx.send_copy_pool.begin_passing();
+                ctx.core.send_copy_pool.begin_passing();
                 let submitted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     submit_batch_parts(&mut ctx, token, &mut self.parts, id)
                 }));
-                ctx.send_copy_pool.end_passing();
+                ctx.core.send_copy_pool.end_passing();
                 submitted.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
             } else {
                 submit_batch_parts(&mut ctx, token, &mut self.parts, id)
@@ -5474,7 +5474,12 @@ fn batch_slots(
     }
     #[cfg(not(has_io_uring))]
     let _ = parts;
-    crate::handler::bounded_send_slots(ctx.send_copy_pool, ctx.tls_table, conn_index, total)
+    crate::handler::bounded_send_slots(
+        ctx.core.send_copy_pool,
+        ctx.core.tls_table,
+        conn_index,
+        total,
+    )
 }
 
 /// Whether `conn_index` is a TLS connection, whose batches are copied and
@@ -5482,7 +5487,7 @@ fn batch_slots(
 #[cfg(has_io_uring)]
 fn batch_is_tls(ctx: &crate::handler::DriverCtx<'_>, conn_index: u32) -> bool {
     // SAFETY: read-only probe; see the `tls_table` field's contract.
-    !ctx.tls_table.is_null() && unsafe { (*ctx.tls_table).has(conn_index) }
+    !ctx.core.tls_table.is_null() && unsafe { (*ctx.core.tls_table).has(conn_index) }
 }
 
 /// Submit an admitted batch's `parts` under `id`, and return how many were

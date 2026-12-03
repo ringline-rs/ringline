@@ -4,7 +4,6 @@
 use std::io;
 use std::net::SocketAddr;
 
-use crate::buffer::send_copy::SendCopyPool;
 use crate::buffer::send_slab::{InFlightSendSlab, MAX_GUARDS, MAX_IOVECS};
 use crate::driver_ops::DriverOps;
 use crate::fs::FileKind;
@@ -13,24 +12,13 @@ use crate::handler::*;
 /// A short-lived borrow of driver fields, built by `Driver::make_ctx`.
 pub(crate) struct DriverCtx<'a> {
     pub(crate) ring: &'a mut crate::backend::Ring,
-    pub(crate) connections: &'a mut crate::connection::ConnectionTable,
+    /// The state both drivers' contexts borrow (`driver_ops::DriverCore`).
+    pub(crate) core: crate::driver_ops::DriverCore<'a>,
     pub(crate) fixed_buffers: &'a mut crate::buffer::fixed::FixedBufferRegistry,
-    pub(crate) send_copy_pool: &'a mut SendCopyPool,
     #[cfg(has_io_uring)]
     pub(crate) send_slab: &'a mut InFlightSendSlab,
-    // SAFETY: Raw pointer for borrow splitting with the connection table.
-    // Sound because: (1) single-threaded — DriverCtx is only created and used
-    // on the worker thread that owns the Driver; (2) the pointer is derived
-    // from `&mut Driver` which is live for the entire duration of any DriverCtx
-    // borrow; (3) no mutable alias exists while DriverCtx holds this pointer
-    // since DriverCtx borrows the other Driver fields mutably via split borrows.
-    // Null when plaintext (TLS feature disabled or no TLS config).
-    pub(crate) tls_table: *mut crate::tls::TlsTable,
-    pub(crate) shutdown_requested: &'a mut bool,
     /// Pre-allocated sockaddr storage for outbound connect SQEs.
     pub(crate) connect_addrs: &'a mut Vec<libc::sockaddr_storage>,
-    /// Whether to set TCP_NODELAY on outbound connections.
-    pub(crate) tcp_nodelay: bool,
     /// Guard sends below this total length fall back to copy (0 = always ZC).
     pub(crate) send_zc_threshold: u32,
     /// Which guard-only sends whose guards all lie in one registered region
@@ -50,8 +38,6 @@ pub(crate) struct DriverCtx<'a> {
     /// The worker's connects to push again (`Driver::connect_retries`).
     #[cfg(has_io_uring)]
     pub(crate) connect_retries: &'a mut Vec<crate::backend::uring::driver::ConnectRetry>,
-    /// Per-connection send queues for serializing sends.
-    pub(crate) send_queues: &'a mut Vec<ConnSendState>,
     /// Connection indices with armed `close_notify_deadline`s. See the
     /// matching field on `backend::uring::driver::Driver` — the event
     /// loop's deadline check iterates this instead of all send queues
@@ -63,14 +49,10 @@ pub(crate) struct DriverCtx<'a> {
     pub(crate) nvme_cmd_slab: &'a mut Option<crate::nvme::NvmeCmdSlab>,
     /// Base offset in the fixed file table for NVMe device fds.
     pub(crate) nvme_fd_base: u32,
-    /// Filesystem file table. `None` when fs is not configured.
-    pub(crate) fs_files: &'a mut Option<crate::fs::FsFileTable>,
     /// Filesystem command slab. `None` when fs is not configured.
     pub(crate) fs_cmd_slab: &'a mut Option<crate::fs::FsCmdSlab>,
     /// Base offset in the fixed file table for filesystem file fds.
     pub(crate) fs_fd_base: u32,
-    /// Direct I/O file table. `None` when direct I/O is not configured.
-    pub(crate) direct_io_files: &'a mut Option<crate::fs::FsFileTable>,
     /// Direct I/O command slab. `None` when direct I/O is not configured.
     pub(crate) direct_io_cmd_slab: &'a mut Option<crate::fs::FsCmdSlab>,
     /// Base offset in the fixed file table for direct I/O file fds.
@@ -88,23 +70,6 @@ pub(crate) struct DriverCtx<'a> {
     /// failing. Same list as `backend::uring::driver::Driver::pending_send_retries`,
     /// drained by the event loop's `drain_send_retries`.
     pub(crate) pending_send_retries: &'a mut Vec<(u32, u32)>,
-    /// Worker-wide bounded-send results that no CQE will carry, keyed by
-    /// the id the submitting future holds. Same queue as
-    /// `backend::uring::driver::Driver::settled_sends`, drained by
-    /// the event loop into `Executor::complete_send`.
-    ///
-    /// `send_bounded` needs it for the same reason mio's `DriverCtx` has
-    /// one: a `DriverCtx` is a borrow of driver fields and has no executor
-    /// access, so an operation it settles synchronously has nowhere else to
-    /// go.
-    pub(crate) settled_sends: &'a mut std::collections::VecDeque<(
-        crate::runtime::send_completion::SendId,
-        io::Result<u32>,
-    )>,
-    /// Mirror of `Driver::capacity_released`: set when a copy-pool slot goes
-    /// back to the pool so the event loop wakes the send-capacity head once
-    /// per iteration rather than once per released slot.
-    pub(crate) capacity_released: &'a mut bool,
     pub(crate) next_disk_io_seq: &'a mut u16,
     /// See `Driver::write_orders`.
     pub(crate) write_orders: &'a mut crate::disk_order::WriteOrders<(u32, u64)>,
@@ -113,14 +78,6 @@ pub(crate) struct DriverCtx<'a> {
     /// closure returns: a closure that returned `Ok` without a successful
     /// `submit` left the id with nothing to settle it.
     pub(crate) parts_id_carried: bool,
-    /// A bounded send, or TLS output the send pool had no slots for
-    /// (`ConnSendState::sealed`), waits on the connection this context is
-    /// made for (`docs/send-pool-partition-design.md`, section 2). A
-    /// non-waiting send that would take send-pool slots is then refused with
-    /// [`ticket_waiting_error`], so it does not go out ahead of the waiting
-    /// send or output. Set by the entry points of the non-waiting sends;
-    /// false elsewhere.
-    pub(crate) ticket_waiting: bool,
     /// See `Driver::sealed_dirty`.
     pub(crate) sealed_dirty: &'a mut Vec<u32>,
     /// See `Driver::sealed_bytes`.
@@ -132,7 +89,8 @@ impl<'a> DriverCtx<'a> {
     /// on a Unix socket with `EOPNOTSUPP`, so its guard sends go out as plain
     /// `sendmsg`s (#829).
     pub(crate) fn conn_is_unix(&self, conn_index: u32) -> bool {
-        self.connections
+        self.core
+            .connections
             .get(conn_index)
             .is_some_and(|c| matches!(c.peer_addr, Some(crate::connection::PeerAddr::Unix(_))))
     }
@@ -166,14 +124,14 @@ impl<'a> DriverCtx<'a> {
         data: &[u8],
     ) -> io::Result<Vec<BuiltSend>> {
         // SAFETY: read-only probe; see the `tls_table` field's contract.
-        if unsafe { (*self.tls_table).close_notify_sent(conn.index) } {
+        if unsafe { (*self.core.tls_table).close_notify_sent(conn.index) } {
             return Err(close_notify_sent_error());
         }
-        let slot_size = self.send_copy_pool.slot_size() as usize;
+        let slot_size = self.core.send_copy_pool.slot_size() as usize;
         // SAFETY: same single-threaded borrow-splitting contract as every
         // other `tls_table` use in this module; no other reference to the
         // table is live across this function.
-        let tls_table = unsafe { &mut *self.tls_table };
+        let tls_table = unsafe { &mut *self.core.tls_table };
         let bound = tls_table
             .ciphertext_capacity(conn.index, data.len())
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "no TLS state"))?;
@@ -188,7 +146,7 @@ impl<'a> DriverCtx<'a> {
             ));
         };
         let owner = crate::buffer::send_copy::SlotOwner::conn(conn.index, conn.generation);
-        let mut permit = match self.send_copy_pool.reserve_slots(owner, needed) {
+        let mut permit = match self.core.send_copy_pool.reserve_slots(owner, needed) {
             Ok(r) => r,
             Err(crate::buffer::send_copy::ReserveError::Exhausted) => {
                 return Err(io::Error::other("send copy pool exhausted"));
@@ -206,7 +164,7 @@ impl<'a> DriverCtx<'a> {
         };
         let result = crate::tls::encrypt_to_sends(
             tls_table,
-            self.send_copy_pool,
+            self.core.send_copy_pool,
             conn.index,
             conn.generation,
             data,
@@ -214,7 +172,7 @@ impl<'a> DriverCtx<'a> {
         );
         // The slots encryption did not use go back before anything else
         // allocates, the close's close_notify included.
-        self.send_copy_pool.release_reservation(permit);
+        self.core.send_copy_pool.release_reservation(permit);
         match result {
             Ok(sends) => Ok(sends),
             Err(e) => {
@@ -224,9 +182,9 @@ impl<'a> DriverCtx<'a> {
                 // The close queues a close_notify into pool slots. Those
                 // belong to no passing send, so a send that was passing a
                 // head stops marking around it.
-                let marking = self.send_copy_pool.pause_passing();
+                let marking = self.core.send_copy_pool.pause_passing();
                 self.close(conn);
-                self.send_copy_pool.resume_passing(marking);
+                self.core.send_copy_pool.resume_passing(marking);
                 Err(e)
             }
         }
@@ -246,8 +204,8 @@ impl<'a> DriverCtx<'a> {
         id: crate::runtime::send_completion::SendId,
         result: io::Result<u32>,
     ) {
-        self.settled_sends.push_back((id, result));
-        *self.capacity_released = true;
+        self.core.settled_sends.push_back((id, result));
+        *self.core.capacity_released = true;
     }
 
     /// The user_data payload of a disk-I/O operation in command-slab slot
@@ -276,7 +234,7 @@ impl<'a> DriverCtx<'a> {
         match built {
             Some(b) if b.slab_idx != u16::MAX => self.send_slab.set_send_id(b.slab_idx, id, len),
             Some(b) if b.pool_slot != u16::MAX => {
-                self.send_copy_pool.set_send_id(b.pool_slot, id, len)
+                self.core.send_copy_pool.set_send_id(b.pool_slot, id, len)
             }
             Some(_) => debug_assert!(false, "an awaited send without a carrier"),
             None => self.settled_sends_push(id, Ok(len)),
@@ -294,7 +252,9 @@ impl<'a> DriverCtx<'a> {
             }
             return;
         }
-        self.send_queues[conn_index as usize].queue.extend(sends);
+        self.core.send_queues[conn_index as usize]
+            .queue
+            .extend(sends);
         self.submit_queued_run(conn_index);
     }
 
@@ -309,7 +269,7 @@ impl<'a> DriverCtx<'a> {
     pub(crate) fn submit_or_queue(&mut self, conn_index: u32, built: BuiltSend) {
         // A non-empty queue implies `in_flight`, which `submit_next_queued`
         // relies on.
-        let state = &mut self.send_queues[conn_index as usize];
+        let state = &mut self.core.send_queues[conn_index as usize];
         if state.in_flight {
             state.queue.push_back(built);
             state.in_flight = true;
@@ -323,7 +283,7 @@ impl<'a> DriverCtx<'a> {
                 state.queue.push_back(built);
                 state.in_flight = true;
                 state.parked = true;
-                let generation = self.connections.generation(conn_index);
+                let generation = self.core.connections.generation(conn_index);
                 self.pending_send_retries.push((conn_index, generation));
             }
         }
@@ -336,19 +296,19 @@ impl<'a> DriverCtx<'a> {
     /// parked and the connection goes on `pending_send_retries`.
     pub(crate) fn submit_queued_run(&mut self, conn_index: u32) {
         let ci = conn_index as usize;
-        let state = &mut self.send_queues[ci];
+        let state = &mut self.core.send_queues[ci];
         if state.in_flight || state.queue.is_empty() {
             state.in_flight |= !state.queue.is_empty();
             return;
         }
         state.in_flight = true;
-        let generation = self.connections.generation(conn_index);
+        let generation = self.core.connections.generation(conn_index);
         let pushed = crate::backend::uring::driver::submit_coalesced_run(
             crate::backend::uring::driver::RunParts {
                 ring: self.ring,
                 send_slab: self.send_slab,
-                send_copy_pool: self.send_copy_pool,
-                send_queues: self.send_queues,
+                send_copy_pool: self.core.send_copy_pool,
+                send_queues: self.core.send_queues,
                 pending_send_retries: self.pending_send_retries,
             },
             conn_index,
@@ -357,7 +317,7 @@ impl<'a> DriverCtx<'a> {
         if pushed.is_some() {
             return;
         }
-        let state = &mut self.send_queues[ci];
+        let state = &mut self.core.send_queues[ci];
         match unsafe { self.ring.push_sqe(&state.queue[0].entry) } {
             Ok(()) => {
                 state.queue.pop_front();
@@ -437,7 +397,7 @@ impl<'a> DriverCtx<'a> {
                 "send batch longer than u32::MAX bytes",
             ));
         }
-        if copy_len > self.send_copy_pool.slot_size() as usize {
+        if copy_len > self.core.send_copy_pool.slot_size() as usize {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "total copy data exceeds send pool slot size",
@@ -456,6 +416,7 @@ impl<'a> DriverCtx<'a> {
     #[cfg(has_io_uring)]
     pub(crate) fn batch_plain_ready(&self, conn: ConnId, parts: &[SendPart<'_>]) -> io::Result<()> {
         let conn_state = self
+            .core
             .connections
             .get(conn.index)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "invalid connection"))?;
@@ -465,11 +426,11 @@ impl<'a> DriverCtx<'a> {
                 "stale connection",
             ));
         }
-        if let Some(e) = self.send_queues[conn.index as usize].closing_refusal() {
+        if let Some(e) = self.core.send_queues[conn.index as usize].closing_refusal() {
             return Err(e);
         }
         let needed = self.batch_plain_slots(parts)?;
-        let free = self.send_copy_pool.free_count();
+        let free = self.core.send_copy_pool.free_count();
         if free < needed {
             return Err(io::Error::other("send copy pool exhausted"));
         }
@@ -487,7 +448,7 @@ impl<'a> DriverCtx<'a> {
             let threshold = self.send_zc_threshold as usize;
             let gathers = threshold > 0
                 && total < threshold
-                && total <= self.send_copy_pool.slot_size() as usize
+                && total <= self.core.send_copy_pool.slot_size() as usize
                 && free >= 1;
             if !gathers && !self.send_slab.has_free() {
                 return Err(io::Error::new(
@@ -556,7 +517,7 @@ impl<'a> DriverCtx<'a> {
             );
             return Ok(());
         }
-        if let Some(cs) = self.connections.get_mut(conn_index) {
+        if let Some(cs) = self.core.connections.get_mut(conn_index) {
             cs.connect_deadline = None;
         }
         Err(io::Error::new(
@@ -929,62 +890,19 @@ impl<'a> DriverCtx<'a> {
     }
 }
 
-impl<'a> DriverOps for DriverCtx<'a> {
+impl<'a> DriverOps<'a> for DriverCtx<'a> {
     type PartsBuilder<'b>
         = SendBuilder<'b, 'a>
     where
         Self: 'b;
     type FileRef = u32;
 
-    /// Request shutdown of this worker's event loop.
-    /// The worker stops at its next shutdown check. It checks once per
-    /// iteration, after draining the completions its wait returned and before
-    /// polling tasks.
-    fn request_shutdown(&mut self) {
-        *self.shutdown_requested = true;
+    fn core(&self) -> &crate::driver_ops::DriverCore<'_> {
+        &self.core
     }
 
-    /// Get TLS session information for a connection.
-    fn tls_info(&self, conn: ConnId) -> Option<crate::tls::TlsInfo> {
-        let cs = self.connections.get(conn.index)?;
-        if cs.generation != conn.generation {
-            return None;
-        }
-        if self.tls_table.is_null() {
-            return None;
-        }
-        let tls_table = unsafe { &*self.tls_table };
-        tls_table.get_info(conn.index)
-    }
-
-    /// Regular (copying) send — copies data into library-owned pool before SQE submission.
-    ///
-    /// Data larger than one send-pool slot is split across slots and queued
-    /// in order. Admission is transactional: every slot is reserved before
-    /// the first byte is copied, so on `Err` nothing has been queued or
-    /// transmitted and the same buffer may be sent again later. A send wider
-    /// than the whole pool is refused with `InvalidInput`. Submission-queue
-    /// pressure is absorbed by the per-connection queue and is not an error
-    /// here. The TLS branch admits against the ciphertext bound before
-    /// rustls mutates, so the same holds there (see `encrypt_tls_send`,
-    /// which also names the one case that stays fatal). The user-facing
-    /// contract lives on `SendHalf::send`. Every public send attaches an id
-    /// (`send_awaited`), so only tests call this.
-    #[cfg_attr(not(test), allow(dead_code))]
-    fn send(&mut self, conn: ConnId, data: &[u8]) -> io::Result<()> {
-        self.send_inner(conn, data, None, false)
-    }
-
-    /// [`send`](Self::send), with `id` attached to the send's final chunk:
-    /// its completion settles `id` with `data.len()`. On `Err` nothing was
-    /// queued and `id` is the caller's to cancel.
-    fn send_awaited(
-        &mut self,
-        conn: ConnId,
-        data: &[u8],
-        id: crate::runtime::send_completion::SendId,
-    ) -> io::Result<()> {
-        self.send_inner(conn, data, Some(id), false)
+    fn core_mut(&mut self) -> &mut crate::driver_ops::DriverCore<'a> {
+        &mut self.core
     }
 
     /// The body of `send`, `send_awaited` and `send_bounded`. `id`, if any,
@@ -1004,6 +922,7 @@ impl<'a> DriverOps for DriverCtx<'a> {
         // A completion reports the length as `u32`.
         let total = send_len(data.len())?;
         let conn_state = self
+            .core
             .connections
             .get(conn.index)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "invalid connection"))?;
@@ -1017,21 +936,26 @@ impl<'a> DriverOps for DriverCtx<'a> {
         // race it, and a parked one would never be re-driven (the retry
         // drain skips connections whose Close is committed). Same refusal as
         // `send_parts`.
-        if let Some(e) = self.send_queues[conn.index as usize].closing_refusal() {
+        if let Some(e) = self.core.send_queues[conn.index as usize].closing_refusal() {
             return Err(e);
         }
-        if !bounded && self.ticket_waiting {
+        if !bounded && self.core.ticket_waiting {
             return Err(ticket_waiting_error());
         }
 
         // SAFETY: read-only probe; see the `tls_table` field's contract.
-        if !self.tls_table.is_null() && unsafe { (*self.tls_table).has(conn.index) } {
+        if !self.core.tls_table.is_null() && unsafe { (*self.core.tls_table).has(conn.index) } {
             if bounded {
                 // SAFETY: as above.
-                if unsafe { (*self.tls_table).close_notify_sent(conn.index) } {
+                if unsafe { (*self.core.tls_table).close_notify_sent(conn.index) } {
                     return Err(close_notify_sent_error());
                 }
-                bounded_send_slots(self.send_copy_pool, self.tls_table, conn.index, data.len())?;
+                bounded_send_slots(
+                    self.core.send_copy_pool,
+                    self.core.tls_table,
+                    conn.index,
+                    data.len(),
+                )?;
             }
             let sends = self.encrypt_tls_send(conn, data)?;
             if let Some(id) = id {
@@ -1047,7 +971,7 @@ impl<'a> DriverOps for DriverCtx<'a> {
             return Ok(());
         }
 
-        let slot_size = self.send_copy_pool.slot_size() as usize;
+        let slot_size = self.core.send_copy_pool.slot_size() as usize;
 
         // Reserve every slot the buffer needs before copying the first byte.
         // Without this, pool exhaustion on chunk k left chunks 1..k-1 queued
@@ -1056,7 +980,7 @@ impl<'a> DriverOps for DriverCtx<'a> {
         // side effects (see `SendCopyPool::reserve_slots`).
         let needed = data.len().div_ceil(slot_size);
         let owner = crate::buffer::send_copy::SlotOwner::conn(conn.index, conn.generation);
-        let mut reservation = match self.send_copy_pool.reserve_slots(owner, needed) {
+        let mut reservation = match self.core.send_copy_pool.reserve_slots(owner, needed) {
             Ok(r) => r,
             Err(crate::buffer::send_copy::ReserveError::Exhausted) => {
                 return Err(io::Error::other("send copy pool exhausted"));
@@ -1094,11 +1018,12 @@ impl<'a> DriverOps for DriverCtx<'a> {
         }
         while let Some(chunk) = chunks.next() {
             let (slot, ptr, len) = self
+                .core
                 .send_copy_pool
                 .copy_in_reserved(&mut reservation, chunk);
             let end_of_send = chunks.peek().is_none();
             if end_of_send && let Some(id) = id {
-                self.send_copy_pool.set_send_id(slot, id, total);
+                self.core.send_copy_pool.set_send_id(slot, id, total);
             }
 
             let user_data = crate::completion::UserData::encode(
@@ -1116,7 +1041,9 @@ impl<'a> DriverOps for DriverCtx<'a> {
             };
 
             if several {
-                self.send_queues[conn.index as usize].queue.push_back(built);
+                self.core.send_queues[conn.index as usize]
+                    .queue
+                    .push_back(built);
             } else {
                 self.submit_or_queue(conn.index, built);
             }
@@ -1126,7 +1053,7 @@ impl<'a> DriverOps for DriverCtx<'a> {
         }
 
         // Every promised slot was filled; this returns a zero remainder.
-        self.send_copy_pool.release_reservation(reservation);
+        self.core.send_copy_pool.release_reservation(reservation);
         Ok(())
     }
 
@@ -1182,7 +1109,7 @@ impl<'a> DriverOps for DriverCtx<'a> {
     /// wire), then the deferred Close SQE is submitted by the event loop's
     /// `try_finalize_close`.
     fn close(&mut self, conn: ConnId) {
-        if let Some(conn_state) = self.connections.get_mut(conn.index) {
+        if let Some(conn_state) = self.core.connections.get_mut(conn.index) {
             if conn_state.generation != conn.generation {
                 return;
             }
@@ -1203,17 +1130,17 @@ impl<'a> DriverOps for DriverCtx<'a> {
             // the per-connection send queue so it serializes behind any
             // in-flight sends (the linked-SQE variant is only sound when
             // the Close SQE immediately follows in the same push).
-            if !self.tls_table.is_null() {
-                let tls_table = unsafe { &mut *self.tls_table };
+            if !self.core.tls_table.is_null() {
+                let tls_table = unsafe { &mut *self.core.tls_table };
                 if tls_table.has(conn.index) {
                     if alert_allowed {
                         let mut sends = Vec::new();
                         let mut held = Vec::new();
-                        let hold = self.send_queues[conn.index as usize].sealed.is_some();
+                        let hold = self.core.send_queues[conn.index as usize].sealed.is_some();
                         tls_table.send_close_notify_queued(
                             conn.index,
                             conn.generation,
-                            self.send_copy_pool,
+                            self.core.send_copy_pool,
                             &mut crate::tls::TlsOutput {
                                 sends: &mut sends,
                                 held: &mut held,
@@ -1229,8 +1156,8 @@ impl<'a> DriverOps for DriverCtx<'a> {
                         let alert = tls_table.close_notify_sent(conn.index);
                         if !held.is_empty()
                             && !hold_sealed(
-                                &mut self.send_queues[conn.index as usize],
-                                self.send_copy_pool,
+                                &mut self.core.send_queues[conn.index as usize],
+                                self.core.send_copy_pool,
                                 self.sealed_dirty,
                                 self.sealed_bytes,
                                 conn.index,
@@ -1249,7 +1176,7 @@ impl<'a> DriverOps for DriverCtx<'a> {
                     // force-closes if the deferred Close never fires (peer
                     // stops reading and the queue can't drain). Live now
                     // that `close_pending` is actually set on this path.
-                    let state = &mut self.send_queues[conn.index as usize];
+                    let state = &mut self.core.send_queues[conn.index as usize];
                     state.close_notify_deadline =
                         Some(std::time::Instant::now() + CLOSE_NOTIFY_TIMEOUT);
                     if !self.close_notify_armed.contains(&conn.index) {
@@ -1262,7 +1189,7 @@ impl<'a> DriverOps for DriverCtx<'a> {
             // re-drives try_finalize_close before the iteration ends, and
             // each send CQE registers the connection again for that drain
             // (`defer_finalize_close`).
-            self.send_queues[conn.index as usize].close_pending = true;
+            self.core.send_queues[conn.index as usize].close_pending = true;
             if !self.pending_finalize_closes.contains(&conn.index) {
                 self.pending_finalize_closes.push(conn.index);
             }
@@ -1277,7 +1204,7 @@ impl<'a> DriverOps for DriverCtx<'a> {
     /// empty-queue arm submits it): io_uring does not order an independent
     /// Shutdown SQE behind those sends.
     fn shutdown_write(&mut self, conn: ConnId) {
-        let Some(cs) = self.connections.get_mut(conn.index) else {
+        let Some(cs) = self.core.connections.get_mut(conn.index) else {
             return;
         };
         if cs.generation != conn.generation {
@@ -1291,10 +1218,10 @@ impl<'a> DriverOps for DriverCtx<'a> {
         }
         let idx = conn.index as usize;
         // Close already submitted — a Shutdown SQE would race it.
-        if self.send_queues[idx].close_submitted {
+        if self.core.send_queues[idx].close_submitted {
             return;
         }
-        let state = &self.send_queues[idx];
+        let state = &self.core.send_queues[idx];
         if state.in_flight || !state.queue.is_empty() || state.sealed.is_some() {
             // Defer until the send queue drains (submit_next_queued issues it).
             cs.write = crate::connection::WriteHalf::ShutdownPending;
@@ -1303,7 +1230,7 @@ impl<'a> DriverOps for DriverCtx<'a> {
             cs.write = crate::connection::WriteHalf::Shutdown;
             // The slot must outlive the SQE, pushed or parked: see
             // `shutdown_inflight`.
-            self.send_queues[idx].shutdown_inflight = true;
+            self.core.send_queues[idx].shutdown_inflight = true;
             if self.ring.submit_shutdown(conn.index, generation).is_err() {
                 // Refused (ring backpressure): parked, and pushed again by
                 // `drain_shutdown_retries`, as a refused send or Close is.
@@ -1323,13 +1250,14 @@ impl<'a> DriverOps for DriverCtx<'a> {
         timeout: Option<std::time::Duration>,
     ) -> Result<ConnId, crate::error::Error> {
         let conn_index = self
+            .core
             .connections
             .allocate_outbound()
             .ok_or(crate::error::Error::ConnectionLimitReached)?;
-        let generation = self.connections.generation(conn_index);
+        let generation = self.core.connections.generation(conn_index);
 
         // Store peer address.
-        if let Some(cs) = self.connections.get_mut(conn_index) {
+        if let Some(cs) = self.core.connections.get_mut(conn_index) {
             cs.peer_addr = Some(crate::connection::PeerAddr::Tcp(addr));
         }
 
@@ -1347,12 +1275,12 @@ impl<'a> DriverOps for DriverCtx<'a> {
             )
         };
         if raw_fd < 0 {
-            self.connections.release(conn_index);
+            self.core.connections.release(conn_index);
             return Err(crate::error::Error::Io(io::Error::last_os_error()));
         }
 
         // Set TCP_NODELAY if configured.
-        if self.tcp_nodelay {
+        if self.core.tcp_nodelay {
             let optval: libc::c_int = 1;
             unsafe {
                 libc::setsockopt(
@@ -1370,7 +1298,7 @@ impl<'a> DriverOps for DriverCtx<'a> {
             unsafe {
                 libc::close(raw_fd);
             }
-            self.connections.release(conn_index);
+            self.core.connections.release(conn_index);
             return Err(crate::error::Error::Io(e));
         }
         unsafe {
@@ -1386,7 +1314,7 @@ impl<'a> DriverOps for DriverCtx<'a> {
         if let Err(e) = self.push_connect(conn_index, generation, addrlen, timeout) {
             // Stale fixed file entry is overwritten when the slot is reused.
             let _ = self.ring.register_files_update(conn_index, &[-1]);
-            self.connections.release(conn_index);
+            self.core.connections.release(conn_index);
             return Err(crate::error::Error::Io(e));
         }
 
@@ -1408,13 +1336,14 @@ impl<'a> DriverOps for DriverCtx<'a> {
             .map_err(crate::error::Error::Io)?;
 
         let conn_index = self
+            .core
             .connections
             .allocate_outbound()
             .ok_or(crate::error::Error::ConnectionLimitReached)?;
-        let generation = self.connections.generation(conn_index);
+        let generation = self.core.connections.generation(conn_index);
 
         // Store peer address.
-        if let Some(cs) = self.connections.get_mut(conn_index) {
+        if let Some(cs) = self.core.connections.get_mut(conn_index) {
             cs.peer_addr = Some(crate::connection::PeerAddr::Unix(path.to_path_buf()));
         }
 
@@ -1427,7 +1356,7 @@ impl<'a> DriverOps for DriverCtx<'a> {
             )
         };
         if raw_fd < 0 {
-            self.connections.release(conn_index);
+            self.core.connections.release(conn_index);
             return Err(crate::error::Error::Io(io::Error::last_os_error()));
         }
 
@@ -1436,7 +1365,7 @@ impl<'a> DriverOps for DriverCtx<'a> {
             unsafe {
                 libc::close(raw_fd);
             }
-            self.connections.release(conn_index);
+            self.core.connections.release(conn_index);
             return Err(crate::error::Error::Io(e));
         }
         unsafe {
@@ -1449,7 +1378,7 @@ impl<'a> DriverOps for DriverCtx<'a> {
         if let Err(e) = self.push_connect(conn_index, generation, addrlen, timeout) {
             // Stale fixed file entry is overwritten when the slot is reused.
             let _ = self.ring.register_files_update(conn_index, &[-1]);
-            self.connections.release(conn_index);
+            self.core.connections.release(conn_index);
             return Err(crate::error::Error::Io(e));
         }
 
@@ -1466,12 +1395,12 @@ impl<'a> DriverOps for DriverCtx<'a> {
         server_name: &str,
         timeout: Option<std::time::Duration>,
     ) -> Result<ConnId, crate::error::Error> {
-        if self.tls_table.is_null() {
+        if self.core.tls_table.is_null() {
             return Err(crate::error::Error::RingSetup(
                 "TLS not configured".to_string(),
             ));
         }
-        let tls_table = unsafe { &mut *self.tls_table };
+        let tls_table = unsafe { &mut *self.core.tls_table };
         if !tls_table.has_client_config() {
             return Err(crate::error::Error::RingSetup(
                 "TLS client config not set".to_string(),
@@ -1479,13 +1408,14 @@ impl<'a> DriverOps for DriverCtx<'a> {
         }
 
         let conn_index = self
+            .core
             .connections
             .allocate_outbound()
             .ok_or(crate::error::Error::ConnectionLimitReached)?;
-        let generation = self.connections.generation(conn_index);
+        let generation = self.core.connections.generation(conn_index);
 
         // Store peer address.
-        if let Some(cs) = self.connections.get_mut(conn_index) {
+        if let Some(cs) = self.core.connections.get_mut(conn_index) {
             cs.peer_addr = Some(crate::connection::PeerAddr::Tcp(addr));
         }
 
@@ -1503,12 +1433,12 @@ impl<'a> DriverOps for DriverCtx<'a> {
             )
         };
         if raw_fd < 0 {
-            self.connections.release(conn_index);
+            self.core.connections.release(conn_index);
             return Err(crate::error::Error::Io(io::Error::last_os_error()));
         }
 
         // Set TCP_NODELAY if configured.
-        if self.tcp_nodelay {
+        if self.core.tcp_nodelay {
             let optval: libc::c_int = 1;
             unsafe {
                 libc::setsockopt(
@@ -1526,7 +1456,7 @@ impl<'a> DriverOps for DriverCtx<'a> {
             unsafe {
                 libc::close(raw_fd);
             }
-            self.connections.release(conn_index);
+            self.core.connections.release(conn_index);
             return Err(crate::error::Error::Io(e));
         }
         unsafe {
@@ -1538,13 +1468,13 @@ impl<'a> DriverOps for DriverCtx<'a> {
             ringline_tls::pki_types::ServerName::try_from(server_name.to_owned()).map_err(|e| {
                 // Stale fixed file entry is overwritten when the slot is reused.
                 let _ = self.ring.register_files_update(conn_index, &[-1]);
-                self.connections.release(conn_index);
+                self.core.connections.release(conn_index);
                 crate::error::Error::RingSetup(format!("invalid server name: {e}"))
             })?;
         if let Err(e) = tls_table.create_client(conn_index, sni) {
             // Stale fixed file entry is overwritten when the slot is reused.
             let _ = self.ring.register_files_update(conn_index, &[-1]);
-            self.connections.release(conn_index);
+            self.core.connections.release(conn_index);
             return Err(crate::error::Error::RingSetup(format!(
                 "TLS client setup failed: {e}"
             )));
@@ -1560,7 +1490,7 @@ impl<'a> DriverOps for DriverCtx<'a> {
             tls_table.remove(conn_index);
             // Stale fixed file entry is overwritten when the slot is reused.
             let _ = self.ring.register_files_update(conn_index, &[-1]);
-            self.connections.release(conn_index);
+            self.core.connections.release(conn_index);
             return Err(crate::error::Error::Io(e));
         }
 
@@ -1718,25 +1648,6 @@ impl<'a> DriverOps for DriverCtx<'a> {
         })
     }
 
-    // ── fs and direct I/O files ───────────────────────────────────────────
-    //
-    // fs files and direct I/O files run the same code, each kind with its own
-    // file table, command slab and fixed-file range (`FileKind`).
-
-    fn file_table(&self, kind: FileKind) -> Option<&crate::fs::FsFileTable> {
-        match kind {
-            FileKind::Fs => self.fs_files.as_ref(),
-            FileKind::DirectIo => self.direct_io_files.as_ref(),
-        }
-    }
-
-    fn file_table_mut(&mut self, kind: FileKind) -> Option<&mut crate::fs::FsFileTable> {
-        match kind {
-            FileKind::Fs => self.fs_files.as_mut(),
-            FileKind::DirectIo => self.direct_io_files.as_mut(),
-        }
-    }
-
     /// Open `path` into a slot of `kind`'s table with an `OpenAt` that
     /// installs the file directly in the fixed file table.
     ///
@@ -1876,31 +1787,6 @@ impl<'a> DriverOps for DriverCtx<'a> {
     ) -> io::Result<(u16, u32)> {
         let flags = libc::O_RDWR | libc::O_DIRECT | options.extra_flags();
         self.file_open(FileKind::DirectIo, path, flags, 0, true, key)
-    }
-
-    // ── Filesystem I/O methods ─────────────────────────────────────────────
-
-    /// Open a file asynchronously via io_uring.
-    ///
-    /// Returns `(file_index, generation)`; the open completes to `key`.
-    fn fs_open(
-        &mut self,
-        path: &std::path::Path,
-        flags: crate::fs::OpenFlags,
-        mode: u32,
-        key: crate::runtime::DiskIoKey,
-    ) -> io::Result<(u16, u32)> {
-        self.file_open(FileKind::Fs, path, flags.0, mode, false, key)
-    }
-
-    /// Submit an fsync for a filesystem file.
-    #[cfg(test)]
-    fn fs_fsync(
-        &mut self,
-        file: crate::fs::File,
-        key: crate::runtime::DiskIoKey,
-    ) -> io::Result<()> {
-        self.file_fsync(FileKind::Fs, file.index, file.generation, key)
     }
 
     /// Submit a statx via io_uring. With `nofollow`, a final symbolic link in
@@ -2145,12 +2031,12 @@ impl<'a> DriverOps for DriverCtx<'a> {
         else {
             return;
         };
-        let Some(cs) = self.connections.get_mut(conn_index) else {
+        let Some(cs) = self.core.connections.get_mut(conn_index) else {
             return;
         };
         cs.connect_deadline = Some(deadline);
         let generation = cs.generation;
         self.connect_deadlines
-            .arm(conn_index, generation, deadline, &*self.connections);
+            .arm(conn_index, generation, deadline, &*self.core.connections);
     }
 }

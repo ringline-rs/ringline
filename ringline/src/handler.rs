@@ -795,6 +795,7 @@ impl<'b, 'a> SendBuilder<'b, 'a> {
         // Validate connection + generation.
         let conn_state = self
             .ctx
+            .core
             .connections
             .get(self.conn.index)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "invalid connection"))?;
@@ -806,7 +807,7 @@ impl<'b, 'a> SendBuilder<'b, 'a> {
         }
         // Aborted, or the Close already submitted — a new send SQE would
         // race it.
-        if let Some(e) = self.ctx.send_queues[self.conn.index as usize].closing_refusal() {
+        if let Some(e) = self.ctx.core.send_queues[self.conn.index as usize].closing_refusal() {
             return Err(e);
         }
 
@@ -824,13 +825,13 @@ impl<'b, 'a> SendBuilder<'b, 'a> {
             return Ok(());
         }
 
-        if self.ctx.ticket_waiting && self.takes_pool_slot() {
+        if self.ctx.core.ticket_waiting && self.takes_pool_slot() {
             return Err(ticket_waiting_error());
         }
 
         // TLS path: gather all data, encrypt, copy-send. Drop guards immediately.
-        if !self.ctx.tls_table.is_null() {
-            let tls_table = unsafe { &mut *self.ctx.tls_table };
+        if !self.ctx.core.tls_table.is_null() {
+            let tls_table = unsafe { &mut *self.ctx.core.tls_table };
             if tls_table.get_mut(self.conn.index).is_some() {
                 return self.submit_tls();
             }
@@ -865,8 +866,8 @@ impl<'b, 'a> SendBuilder<'b, 'a> {
     /// the threshold, takes a send slab entry and no slot.
     fn takes_pool_slot(&self) -> bool {
         // SAFETY: read-only probe; see the `tls_table` field's contract.
-        let tls =
-            !self.ctx.tls_table.is_null() && unsafe { (*self.ctx.tls_table).has(self.conn.index) };
+        let tls = !self.ctx.core.tls_table.is_null()
+            && unsafe { (*self.ctx.core.tls_table).has(self.conn.index) };
         let threshold = self.ctx.send_zc_threshold;
         tls || self.copy_count > 0 || (threshold > 0 && self.total_len < threshold)
     }
@@ -909,14 +910,14 @@ impl<'b, 'a> SendBuilder<'b, 'a> {
     fn build_copy_only(&mut self) -> io::Result<BuiltSend> {
         // `copy_in_gather` returns `None` for an oversize gather as well as
         // for an empty pool; only the second is retryable.
-        if self.total_copy_len > self.ctx.send_copy_pool.slot_size() as usize {
+        if self.total_copy_len > self.ctx.core.send_copy_pool.slot_size() as usize {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "total copy data exceeds send pool slot size",
             ));
         }
         let (slot, ptr, len) = unsafe {
-            self.ctx.send_copy_pool.copy_in_gather(
+            self.ctx.core.send_copy_pool.copy_in_gather(
                 crate::buffer::send_copy::SlotOwner::conn(self.conn.index, self.conn.generation),
                 &self.copy_slices[..self.copy_count as usize],
                 self.total_copy_len,
@@ -950,7 +951,7 @@ impl<'b, 'a> SendBuilder<'b, 'a> {
     /// them until the send's notifications arrive.
     #[allow(clippy::needless_range_loop)]
     fn build_with_guards(&mut self) -> io::Result<BuiltSend> {
-        let slot_size = self.ctx.send_copy_pool.slot_size() as usize;
+        let slot_size = self.ctx.core.send_copy_pool.slot_size() as usize;
         if self.total_copy_len > slot_size {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -961,7 +962,7 @@ impl<'b, 'a> SendBuilder<'b, 'a> {
         // Copy parts into one pool slot, when there are any.
         let (slot, pool_ptr) = if self.total_copy_len > 0 {
             let (slot, pool_ptr, _pool_len) = unsafe {
-                self.ctx.send_copy_pool.copy_in_gather(
+                self.ctx.core.send_copy_pool.copy_in_gather(
                     crate::buffer::send_copy::SlotOwner::conn(
                         self.conn.index,
                         self.conn.generation,
@@ -1015,7 +1016,7 @@ impl<'b, 'a> SendBuilder<'b, 'a> {
             )
             .ok_or_else(|| {
                 if slot != u16::MAX {
-                    self.ctx.send_copy_pool.release(slot);
+                    self.ctx.core.send_copy_pool.release(slot);
                 }
                 io::Error::other("send slab exhausted")
             })?;
@@ -1169,7 +1170,7 @@ impl<'b, 'a> SendBuilder<'b, 'a> {
     fn release_unsent(&mut self, slab_idx: u16) {
         let slot = self.ctx.send_slab.release(slab_idx);
         if slot != u16::MAX {
-            self.ctx.send_copy_pool.release(slot);
+            self.ctx.core.send_copy_pool.release(slot);
         }
     }
 
@@ -1219,7 +1220,7 @@ impl<'b, 'a> SendBuilder<'b, 'a> {
         // returns. `gathered` is the sum of the slices' lengths, so the slot's
         // `remaining` accounting matches the bytes copied in.
         let Some((slot, ptr, len)) = (unsafe {
-            self.ctx.send_copy_pool.copy_in_gather(
+            self.ctx.core.send_copy_pool.copy_in_gather(
                 crate::buffer::send_copy::SlotOwner::conn(self.conn.index, self.conn.generation),
                 &slices[..n],
                 gathered,

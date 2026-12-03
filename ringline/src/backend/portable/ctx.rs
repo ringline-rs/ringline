@@ -4,23 +4,18 @@
 use std::io;
 use std::net::SocketAddr;
 
-use crate::buffer::send_copy::SendCopyPool;
 use crate::driver_ops::DriverOps;
 use crate::fs::FileKind;
 use crate::handler::*;
 
 /// A short-lived borrow of driver fields, built by `Driver::make_ctx`.
 pub(crate) struct DriverCtx<'a> {
-    pub(crate) connections: &'a mut crate::connection::ConnectionTable,
-    pub(crate) send_copy_pool: &'a mut SendCopyPool,
-    pub(crate) tls_table: *mut crate::tls::TlsTable,
-    pub(crate) shutdown_requested: &'a mut bool,
+    /// The state both drivers' contexts borrow (`driver_ops::DriverCore`).
+    pub(crate) core: crate::driver_ops::DriverCore<'a>,
     /// See `Driver::connect_slots`.
     pub(crate) connect_slots:
         &'a mut Vec<Option<crate::backend::portable::driver::InFlightConnect>>,
     pub(crate) connect_slots_free: &'a mut Vec<u32>,
-    pub(crate) tcp_nodelay: bool,
-    pub(crate) send_queues: &'a mut Vec<ConnSendState>,
     /// Per-connection sends not yet submitted (mio backend; see
     /// `Driver::queued_sends`). `DriverCtx::send` pushes here; the pass
     /// before each wait submits them.
@@ -32,18 +27,6 @@ pub(crate) struct DriverCtx<'a> {
     /// The worker's backend (for `start_connect`).
     pub(crate) backend: &'a mut crate::backend::portable::mio::MioBackend,
     pub(crate) pending_closes: &'a mut Vec<u32>,
-    /// Worker-wide bounded-send results, keyed by the id the submitting
-    /// future holds (see `Driver::settled_sends`). `send_bounded`
-    /// pushes here only when it completes an operation without queueing it;
-    /// the normal completion comes from `Driver::complete_send`.
-    pub(crate) settled_sends: &'a mut std::collections::VecDeque<(
-        crate::runtime::send_completion::SendId,
-        io::Result<u32>,
-    )>,
-    /// Mirror of `Driver::capacity_released`: set when a copy-pool permit
-    /// goes back to the pool so the event loop wakes the send-capacity head
-    /// once per iteration.
-    pub(crate) capacity_released: &'a mut bool,
     /// Per-connection connect timeout deadlines.
     pub(crate) connect_deadlines: &'a mut Vec<Option<std::time::Instant>>,
     /// `Driver::connect_deadline_min`.
@@ -74,24 +57,13 @@ pub(crate) struct DriverCtx<'a> {
     /// See `Driver::write_orders`.
     pub(crate) write_orders:
         &'a mut crate::disk_order::WriteOrders<crate::disk_io_pool::HeldRequest>,
-    /// Filesystem file table.
-    pub(crate) fs_files: &'a mut Option<crate::fs::FsFileTable>,
     /// Filesystem fds, indexed by file slot.
     pub(crate) fs_fds: &'a mut Vec<Option<std::sync::Arc<std::os::fd::OwnedFd>>>,
     /// Pending fs_open requests: maps disk-I/O key → file_index.
     pub(crate) pending_fs_opens:
         &'a mut std::collections::HashMap<crate::runtime::DiskIoKey, (FileKind, u16)>,
-    /// Direct I/O file table.
-    pub(crate) direct_io_files: &'a mut Option<crate::fs::FsFileTable>,
     /// Direct I/O fds, indexed by file slot.
     pub(crate) direct_io_fds: &'a mut Vec<Option<std::sync::Arc<std::os::fd::OwnedFd>>>,
-    /// A bounded send waits on the connection this context is made for
-    /// (`docs/send-pool-partition-design.md`, section 2). A non-waiting send
-    /// that would take send-pool slots is then refused with
-    /// [`ticket_waiting_error`], so it does not go out ahead of the waiting
-    /// send. Set by the entry points of the non-waiting sends; false
-    /// elsewhere.
-    pub(crate) ticket_waiting: bool,
     /// See `Driver::disk_slots`.
     pub(crate) disk_slots: &'a mut Vec<Option<crate::runtime::DiskIoKey>>,
     pub(crate) disk_slots_free: &'a mut Vec<u32>,
@@ -105,8 +77,8 @@ impl<'a> DriverCtx<'a> {
     /// Return an unfilled admission permit to the copy pool and record that
     /// capacity came back, so the event loop wakes the send-capacity head.
     fn release_permit(&mut self, permit: crate::buffer::send_copy::SlotReservation) {
-        self.send_copy_pool.release_reservation(permit);
-        *self.capacity_released = true;
+        self.core.send_copy_pool.release_reservation(permit);
+        *self.core.capacity_released = true;
     }
 
     /// Discard every queued send for `idx`, failing each bounded entry's id
@@ -116,9 +88,9 @@ impl<'a> DriverCtx<'a> {
     fn clear_pending_sends(&mut self, idx: usize, err: impl Fn() -> io::Error) {
         crate::backend::portable::driver::clear_pending_sends_into(
             &mut self.queued_sends[idx],
-            self.send_copy_pool,
-            self.settled_sends,
-            self.capacity_released,
+            self.core.send_copy_pool,
+            self.core.settled_sends,
+            self.core.capacity_released,
             err,
         );
     }
@@ -491,12 +463,20 @@ impl<'a> DriverCtx<'a> {
     }
 }
 
-impl<'a> DriverOps for DriverCtx<'a> {
+impl<'a> DriverOps<'a> for DriverCtx<'a> {
     type PartsBuilder<'b>
         = std::convert::Infallible
     where
         Self: 'b;
     type FileRef = std::sync::Arc<std::os::fd::OwnedFd>;
+
+    fn core(&self) -> &crate::driver_ops::DriverCore<'_> {
+        &self.core
+    }
+
+    fn core_mut(&mut self) -> &mut crate::driver_ops::DriverCore<'a> {
+        &mut self.core
+    }
 
     /// Zero-copy sends need the io_uring driver: this driver refuses them.
     fn send_parts(&mut self, _conn: ConnId) -> io::Result<std::convert::Infallible> {
@@ -504,37 +484,6 @@ impl<'a> DriverOps for DriverCtx<'a> {
             io::ErrorKind::Unsupported,
             "zero-copy sends are not supported on this backend",
         ))
-    }
-
-    /// Request shutdown of this worker's event loop.
-    fn request_shutdown(&mut self) {
-        *self.shutdown_requested = true;
-    }
-
-    /// Send data on a connection (copy into pending send buffer).
-    ///
-    /// The data is buffered in the per-connection send queue. The event loop
-    /// submits it to the backend as a `Send` or `SendV` before its next wait.
-    ///
-    /// On a TLS connection the data is encrypted into a `Vec` and queued the
-    /// same way; nothing is written in this call. Every public send attaches
-    /// an id (`send_awaited`), so only tests call this.
-    #[cfg_attr(not(test), allow(dead_code))]
-    fn send(&mut self, conn: ConnId, data: &[u8]) -> io::Result<()> {
-        self.send_inner(conn, data, None, false)
-    }
-
-    /// [`send`](Self::send), with `id` carried on the queued entry: it
-    /// settles with `data.len()` once the entry's last byte reaches the
-    /// socket. On `Err` nothing was queued and `id` is the caller's to
-    /// cancel.
-    fn send_awaited(
-        &mut self,
-        conn: ConnId,
-        data: &[u8],
-        id: crate::runtime::send_completion::SendId,
-    ) -> io::Result<()> {
-        self.send_inner(conn, data, Some(id), false)
     }
 
     fn send_inner(
@@ -547,6 +496,7 @@ impl<'a> DriverOps for DriverCtx<'a> {
         // A completion reports the length as `u32`.
         let len = send_len(data.len())?;
         let conn_state = self
+            .core
             .connections
             .get(conn.index)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "invalid connection"))?;
@@ -558,7 +508,7 @@ impl<'a> DriverOps for DriverCtx<'a> {
         }
         // As the io_uring `send`. Of the two flags `closing_refusal` reads,
         // mio sets only `aborted`.
-        if let Some(e) = self.send_queues[conn.index as usize].closing_refusal() {
+        if let Some(e) = self.core.send_queues[conn.index as usize].closing_refusal() {
             return Err(e);
         }
         // As the io_uring `send`: a record queued after the close_notify
@@ -571,14 +521,15 @@ impl<'a> DriverOps for DriverCtx<'a> {
         // guards included. `forward_to_conn` queues its chunks from the event loop
         // (`Driver::forward_push`) and is not refused: it can go out ahead of
         // a waiting send.
-        if self.ticket_waiting {
+        if self.core.ticket_waiting {
             return Err(ticket_waiting_error());
         }
 
         // TLS path: encrypt and push ciphertext into the pending send queue.
-        let tls = !self.tls_table.is_null() && unsafe { (*self.tls_table).has(conn.index) };
+        let tls =
+            !self.core.tls_table.is_null() && unsafe { (*self.core.tls_table).has(conn.index) };
         let bytes = if tls {
-            let tls_table = unsafe { &mut *self.tls_table };
+            let tls_table = unsafe { &mut *self.core.tls_table };
             match crate::tls::encrypt_for_send_mio(tls_table, conn.index, data) {
                 Ok(bytes) => bytes,
                 Err(e) => {
@@ -598,7 +549,7 @@ impl<'a> DriverOps for DriverCtx<'a> {
         let entry = match id {
             // Nothing to write, so nothing will complete it: settle now.
             Some(id) if bytes.is_empty() => {
-                self.settled_sends.push_back((id, Ok(len)));
+                self.core.settled_sends.push_back((id, Ok(len)));
                 return Ok(());
             }
             Some(id) => crate::backend::portable::driver::PendingSend::awaited(bytes, id, len),
@@ -642,6 +593,7 @@ impl<'a> DriverOps for DriverCtx<'a> {
         // A completion reports the length as `u32`.
         let len = send_len(data.len())?;
         let conn_state = self
+            .core
             .connections
             .get(conn.index)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "invalid connection"))?;
@@ -656,7 +608,7 @@ impl<'a> DriverOps for DriverCtx<'a> {
         // io_uring close path alone (a mio close defers teardown until the
         // connection's sends complete, and `finish_close` fails whatever is
         // still queued).
-        if let Some(e) = self.send_queues[conn.index as usize].closing_refusal() {
+        if let Some(e) = self.core.send_queues[conn.index as usize].closing_refusal() {
             return Err(e);
         }
         if self.backend_conns[conn.index as usize].close_notify_queued {
@@ -664,24 +616,28 @@ impl<'a> DriverOps for DriverCtx<'a> {
         }
 
         let idx = conn.index as usize;
-        let slot_size = self.send_copy_pool.slot_size() as usize;
+        let slot_size = self.core.send_copy_pool.slot_size() as usize;
 
         // A TLS connection is admitted against the *ciphertext* bound, sized
         // before rustls mutates: past the first record a shortfall would
         // close the connection instead of applying backpressure. Plain sends
         // keep the plaintext sizing they have always had.
-        let tls_bound = if self.tls_table.is_null() {
+        let tls_bound = if self.core.tls_table.is_null() {
             None
         } else {
-            let tls_table = unsafe { &*self.tls_table };
+            let tls_table = unsafe { &*self.core.tls_table };
             tls_table.ciphertext_capacity(conn.index, data.len())
         };
         // The same number `send_backpressured`'s future enqueued, by
         // construction rather than by agreement.
-        let needed =
-            bounded_send_slots(self.send_copy_pool, self.tls_table, conn.index, data.len())?;
+        let needed = bounded_send_slots(
+            self.core.send_copy_pool,
+            self.core.tls_table,
+            conn.index,
+            data.len(),
+        )?;
         let owner = crate::buffer::send_copy::SlotOwner::conn(conn.index, conn.generation);
-        let mut permit = match self.send_copy_pool.reserve_slots(owner, needed) {
+        let mut permit = match self.core.send_copy_pool.reserve_slots(owner, needed) {
             Ok(r) => r,
             Err(crate::buffer::send_copy::ReserveError::Exhausted) => {
                 return Err(io::Error::other("send copy pool exhausted"));
@@ -703,7 +659,7 @@ impl<'a> DriverOps for DriverCtx<'a> {
         // the records exist the true cost is known, so the surplus goes back
         // to the pool rather than sitting on a queued entry until it is sent.
         if let Some(bound) = tls_bound {
-            let tls_table = unsafe { &mut *self.tls_table };
+            let tls_table = unsafe { &mut *self.core.tls_table };
             let ciphertext = match crate::tls::encrypt_for_send_mio(tls_table, conn.index, data) {
                 Ok(c) => c,
                 Err(e) => {
@@ -733,7 +689,7 @@ impl<'a> DriverOps for DriverCtx<'a> {
                 // Nothing to queue and therefore nothing that could ever
                 // complete the id: settle it here.
                 self.release_permit(permit);
-                self.settled_sends.push_back((id, Ok(len)));
+                self.core.settled_sends.push_back((id, Ok(len)));
                 return Ok(());
             }
             // `.min(needed)` cannot normally bind — the tripwire above fires
@@ -742,9 +698,11 @@ impl<'a> DriverOps for DriverCtx<'a> {
             // refuses. Holding the larger permit is the safe direction.
             let keep = ciphertext.len().div_ceil(slot_size).min(needed);
             if keep < permit.remaining() {
-                self.send_copy_pool.shrink_reservation(&mut permit, keep);
+                self.core
+                    .send_copy_pool
+                    .shrink_reservation(&mut permit, keep);
                 // Slots came back, so the send-capacity head may now fit.
-                *self.capacity_released = true;
+                *self.core.capacity_released = true;
             }
             self.queued_sends[idx].push_back(
                 crate::backend::portable::driver::PendingSend::bounded(ciphertext, id, len, permit),
@@ -757,7 +715,7 @@ impl<'a> DriverOps for DriverCtx<'a> {
             // Nothing to write, so no operation would carry it: complete it
             // here.
             self.release_permit(permit);
-            self.settled_sends.push_back((id, Ok(0)));
+            self.core.settled_sends.push_back((id, Ok(0)));
             return Ok(());
         }
 
@@ -781,7 +739,7 @@ impl<'a> DriverOps for DriverCtx<'a> {
     /// io_uring; a plaintext connection's waits for its queued sends with no
     /// deadline.
     fn close(&mut self, conn: ConnId) {
-        if let Some(cs) = self.connections.get_mut(conn.index) {
+        if let Some(cs) = self.core.connections.get_mut(conn.index) {
             if cs.generation != conn.generation {
                 return;
             }
@@ -792,26 +750,14 @@ impl<'a> DriverOps for DriverCtx<'a> {
         } else {
             return;
         }
-        let tls = !self.tls_table.is_null() && unsafe { (*self.tls_table).has(conn.index) };
-        let state = &mut self.send_queues[conn.index as usize];
+        let tls =
+            !self.core.tls_table.is_null() && unsafe { (*self.core.tls_table).has(conn.index) };
+        let state = &mut self.core.send_queues[conn.index as usize];
         state.close_pending = true;
         if tls && state.close_notify_deadline.is_none() {
             state.close_notify_deadline = Some(std::time::Instant::now() + CLOSE_NOTIFY_TIMEOUT);
         }
         self.pending_closes.push(conn.index);
-    }
-
-    /// Get TLS session info for a connection.
-    fn tls_info(&self, conn: ConnId) -> Option<crate::tls::TlsInfo> {
-        let cs = self.connections.get(conn.index)?;
-        if cs.generation != conn.generation {
-            return None;
-        }
-        if self.tls_table.is_null() {
-            return None;
-        }
-        let tls_table = unsafe { &*self.tls_table };
-        tls_table.get_info(conn.index)
     }
 
     /// Shut down the write half of a connection.
@@ -823,7 +769,7 @@ impl<'a> DriverOps for DriverCtx<'a> {
     /// `ShutdownWrite` once the queue drains.
     fn shutdown_write(&mut self, conn: ConnId) {
         let idx = conn.index as usize;
-        let Some(cs) = self.connections.get_mut(conn.index) else {
+        let Some(cs) = self.core.connections.get_mut(conn.index) else {
             return;
         };
         if cs.generation != conn.generation {
@@ -869,22 +815,23 @@ impl<'a> DriverOps for DriverCtx<'a> {
             BackendConn, InFlightConnect, SendSide, UD_CLOSE, UD_CONNECT, encode_user_data,
         };
 
-        let conn_index = self
-            .connections
-            .allocate_outbound()
-            .ok_or_else(|| crate::error::Error::Io(io::Error::other("connection table full")))?;
+        let conn_index =
+            self.core.connections.allocate_outbound().ok_or_else(|| {
+                crate::error::Error::Io(io::Error::other("connection table full"))
+            })?;
 
-        let registered = crate::backend::portable::driver::connect_socket(&addr, self.tcp_nodelay)
-            .and_then(|fd| self.backend.register(fd, FdKind::Stream));
+        let registered =
+            crate::backend::portable::driver::connect_socket(&addr, self.core.tcp_nodelay)
+                .and_then(|fd| self.backend.register(fd, FdKind::Stream));
         let fd = match registered {
             Ok(r) => r,
             Err(e) => {
-                self.connections.release(conn_index);
+                self.core.connections.release(conn_index);
                 return Err(crate::error::Error::Io(e));
             }
         };
 
-        let generation = self.connections.generation(conn_index);
+        let generation = self.core.connections.generation(conn_index);
         // SAFETY: plain data.
         let mut storage: Box<libc::sockaddr_storage> = Box::new(unsafe { std::mem::zeroed() });
         let addr_len = crate::backend::socket_addr_to_sockaddr(addr, &mut storage);
@@ -918,7 +865,7 @@ impl<'a> DriverOps for DriverCtx<'a> {
                     encode_user_data(UD_CLOSE, conn_index, 0),
                 )
             };
-            self.connections.release(conn_index);
+            self.core.connections.release(conn_index);
             return Err(crate::error::Error::Io(e));
         }
         self.connect_slots[slot as usize] = Some(InFlightConnect {
@@ -942,7 +889,7 @@ impl<'a> DriverOps for DriverCtx<'a> {
                 "connection slot reused by a new connect",
             )
         });
-        if let Some(cs) = self.connections.get_mut(conn_index) {
+        if let Some(cs) = self.core.connections.get_mut(conn_index) {
             cs.peer_addr = Some(crate::connection::PeerAddr::Tcp(addr));
         }
         if let Some(timeout) = timeout {
@@ -995,12 +942,12 @@ impl<'a> DriverOps for DriverCtx<'a> {
         server_name: &str,
         timeout: Option<std::time::Duration>,
     ) -> Result<ConnId, crate::error::Error> {
-        if self.tls_table.is_null() {
+        if self.core.tls_table.is_null() {
             return Err(crate::error::Error::RingSetup(
                 "TLS not configured".to_string(),
             ));
         }
-        let tls_table = unsafe { &mut *self.tls_table };
+        let tls_table = unsafe { &mut *self.core.tls_table };
         if !tls_table.has_client_config() {
             return Err(crate::error::Error::RingSetup(
                 "TLS client config not set".to_string(),
@@ -1073,20 +1020,6 @@ impl<'a> DriverOps for DriverCtx<'a> {
     //
     // fs files and direct I/O files run the same code, each kind with its own
     // file table, fd vector and pool bound (`FileKind`).
-
-    fn file_table(&self, kind: FileKind) -> Option<&crate::fs::FsFileTable> {
-        match kind {
-            FileKind::Fs => self.fs_files.as_ref(),
-            FileKind::DirectIo => self.direct_io_files.as_ref(),
-        }
-    }
-
-    fn file_table_mut(&mut self, kind: FileKind) -> Option<&mut crate::fs::FsFileTable> {
-        match kind {
-            FileKind::Fs => self.fs_files.as_mut(),
-            FileKind::DirectIo => self.direct_io_files.as_mut(),
-        }
-    }
 
     /// Open `path` into a slot of `kind`'s table on the disk I/O pool. With
     /// `nocache` on macOS the pool also sets `F_NOCACHE` on the new fd.
@@ -1259,31 +1192,6 @@ impl<'a> DriverOps for DriverCtx<'a> {
             true,
             key,
         )
-    }
-
-    // ── Filesystem I/O methods ────────────────────────────────────────
-
-    /// Open a file via the disk I/O pool.
-    ///
-    /// Returns `(file_index, generation)`.
-    fn fs_open(
-        &mut self,
-        path: &std::path::Path,
-        flags: crate::fs::OpenFlags,
-        mode: u32,
-        key: crate::runtime::DiskIoKey,
-    ) -> io::Result<(u16, u32)> {
-        self.file_open(FileKind::Fs, path, flags.0, mode, false, key)
-    }
-
-    /// Submit an fsync for a filesystem file via the disk I/O pool.
-    #[cfg(test)]
-    fn fs_fsync(
-        &mut self,
-        file: crate::fs::File,
-        key: crate::runtime::DiskIoKey,
-    ) -> io::Result<()> {
-        self.file_fsync(FileKind::Fs, file.index, file.generation, key)
     }
 
     /// Submit a stat via the disk I/O pool; with `nofollow`, an lstat.
