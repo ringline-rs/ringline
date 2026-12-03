@@ -1755,7 +1755,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `NotConnected` ("ringline worker has exited"), the future from
   `forward_to_conn` resolves to `EPIPE`, `shutdown_write` does nothing,
   `send_pool_held` returns 0, and the others return `false` or `None`. Both
-  backends; not checked against releases. (#1038)
+  backends (`zero_copy_capped` on io_uring only); not checked against
+  releases. (#1038)
 
 - `bind_unix` deleted whatever file was at its path before binding, a
   regular file included. It now removes only a socket; with a file of any
