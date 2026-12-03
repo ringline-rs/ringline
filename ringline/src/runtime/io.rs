@@ -2763,6 +2763,9 @@ impl RecvHalf {
     /// than growing the queue without bound, and resumes when the sink drains.
     /// A forward is not checked against waiting bounded sends: its chunks can
     /// go out ahead of one.
+    ///
+    /// With no worker running on the calling thread (a `Drop` that runs when a
+    /// worker drops its tasks at exit), the returned future resolves to an `EPIPE` error.
     pub fn forward_to_conn<'h, 's: 'h>(
         &'h mut self,
         sink: &'s mut SendHalf,
@@ -3428,6 +3431,9 @@ impl Connection {
     }
 
     /// Query TLS session info for this connection.
+    ///
+    /// With no worker running on the calling thread (a `Drop` that runs when a
+    /// worker drops its tasks at exit), it returns `None`.
     pub fn tls_info(&self) -> Option<crate::tls::TlsInfo> {
         self.tx.conn.tls_info()
     }
@@ -3549,6 +3555,9 @@ impl SendHalf {
     /// bytes as a copy instead. False on a TLS connection, whose guarded sends
     /// are copied and are not refused at the cap, on a closed connection, and
     /// on mio, which has no send slab.
+    ///
+    /// With no worker running on the calling thread (a `Drop` that runs when a
+    /// worker drops its tasks at exit), it returns `false`.
     pub fn zero_copy_capped(&self) -> bool {
         self.conn.zero_copy_capped()
     }
@@ -3560,6 +3569,9 @@ impl SendHalf {
     /// connection closes, the count covers its sends still in flight until
     /// the next connection on its index takes a slot, and is zero from then
     /// on. A diagnostic for measuring the pool, not a stable interface.
+    ///
+    /// With no worker running on the calling thread (a `Drop` that runs when a
+    /// worker drops its tasks at exit), it returns 0.
     #[doc(hidden)]
     pub fn send_pool_held(&self) -> usize {
         self.conn.send_pool_held()

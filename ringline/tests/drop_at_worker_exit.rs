@@ -29,6 +29,9 @@ static EOF_TRUNCATED: AtomicU8 = AtomicU8::new(0);
 /// Set once `peer_addr`, `listener`, `is_outbound` and `try_with_data`
 /// returned `None`, `None`, `false` and `None`.
 static ACCESSORS_EMPTY: AtomicBool = AtomicBool::new(false);
+/// Set once `tls_info` and `send_pool_held` returned `None` and 0, and
+/// `forward_recv_buf` and `send_parts().submit_batch` returned `NotConnected`.
+static OTHERS: AtomicBool = AtomicBool::new(false);
 
 fn classify<T>(r: io::Result<T>) -> u8 {
     match r {
@@ -60,6 +63,17 @@ impl Drop for UsesConnOnDrop {
                 .try_with_data(|_| ringline::ParseResult::Consumed(0))
                 .is_none();
         ACCESSORS_EMPTY.store(empty, Ordering::SeqCst);
+        OTHERS.store(
+            self.0.tls_info().is_none()
+                && self.0.send_pool_held() == 0
+                && classify(self.0.forward_recv_buf(b"x")) == 1
+                && classify(
+                    self.0
+                        .send_parts()
+                        .submit_batch(vec![ringline::SendPart::Copy(b"x")]),
+                ) == 1,
+            Ordering::SeqCst,
+        );
         DROPPED.store(true, Ordering::SeqCst);
     }
 }
@@ -91,6 +105,7 @@ fn connection_calls_in_a_drop_at_worker_exit_do_not_panic() {
         .blocking_threads(0)
         .resolver_threads(0)
         .spawner_threads(0)
+        .task_panic_policy(ringline::TaskPanicPolicy::Shutdown)
         .build()
         .expect("valid config");
     let (runtime, handles) = RinglineBuilder::new(config)
@@ -104,7 +119,8 @@ fn connection_calls_in_a_drop_at_worker_exit_do_not_panic() {
         std::thread::sleep(Duration::from_millis(5));
     }
     runtime.shutdown();
-    // Fails if a worker panicked in the drop.
+    // Under `TaskPanicPolicy::Shutdown` a panic in the drop makes the join
+    // fail; `DROPPED` below catches it under any policy.
     common::join_workers(&runtime, handles);
 
     assert!(DROPPED.load(Ordering::SeqCst), "the Drop did not finish");
@@ -119,5 +135,9 @@ fn connection_calls_in_a_drop_at_worker_exit_do_not_panic() {
     assert!(
         ACCESSORS_EMPTY.load(Ordering::SeqCst),
         "peer_addr, listener, is_outbound, try_with_data"
+    );
+    assert!(
+        OTHERS.load(Ordering::SeqCst),
+        "tls_info, send_pool_held, forward_recv_buf, submit_batch"
     );
 }
