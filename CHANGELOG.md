@@ -1794,10 +1794,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   Every release wrapped these errors as kind `Other`: 0.1.x with a message
   only, 0.2.0 to 0.6.12 with the inner `ringline::Error`. (#1043)
 
-- A Unix peer path that is not valid UTF-8 was reported as an empty path
-  (`PeerAddr::Unix` held a `PathBuf` of the empty string, indistinguishable
-  from an unnamed socket). The conversion now preserves the raw bytes via
-  `OsStr` under `#[cfg(unix)]`.
+- A Unix peer address whose path is not valid UTF-8 was reported as
+  `PeerAddr::Unix` with an empty path, the same as an unnamed peer. The
+  path now keeps its bytes. In 0.1.0 to 0.6.12. (#1044)
 
 - mio: the receive loop of a connected UDP bind stopped at the first receive
   error other than `WouldBlock` and `ECONNREFUSED`. Readiness is

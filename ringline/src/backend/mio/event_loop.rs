@@ -527,7 +527,6 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         };
 
         // Set peer address.
-        // Check the type before moving `peer_addr` so we can gate `set_nodelay`.
         let is_tcp = matches!(peer_addr, crate::connection::PeerAddr::Tcp(..));
         if let Some(cs) = self.driver.connections.get_mut(conn_index) {
             cs.peer_addr = Some(peer_addr);
@@ -537,10 +536,8 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         // The backend makes the stream nonblocking and, on Apple targets,
         // sets `SO_NOSIGPIPE` when it registers it.
         let std_stream = unsafe { std::net::TcpStream::from_raw_fd(raw_fd) };
-        // Only TCP connections need nodelay; Unix domain sockets ignore it.
-        // The acceptor already filters (`config.tcp_nodelay && !is_unix`),
-        // but keep the guard here too in case `set_nodelay` on an accepted
-        // Unix fd ever returns silently — it should not be called at all.
+        // `TCP_NODELAY` applies to TCP only, as in the acceptor's
+        // `apply_accepted_sockopts`.
         if self.driver.tcp_nodelay && is_tcp {
             std_stream.set_nodelay(true).ok();
         }

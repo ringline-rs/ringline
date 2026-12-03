@@ -109,8 +109,8 @@ pub(crate) fn unix_path_to_sockaddr(
 
 /// Convert raw path bytes from a `sockaddr_un::sun_path` to a `PathBuf`.
 ///
-/// On Unix, preserves non-UTF-8 bytes verbatim via `OsStr`.  On Hermit
-/// (no `std::os::unix`), falls back to the old UTF-8 lossy conversion.
+/// On Unix the bytes are kept as they are, through `OsStr`. Hermit has no
+/// `std::os::unix`; there a path that is not UTF-8 becomes empty.
 #[cfg(unix)]
 fn unix_path_from_bytes(bytes: &[u8]) -> std::path::PathBuf {
     use std::os::unix::ffi::OsStrExt;
@@ -185,17 +185,21 @@ mod unix_path_tests {
         std::mem::size_of_val(&sa.sun_path) - 1
     }
 
+    /// A peer path that is not valid UTF-8 comes back from
+    /// `sockaddr_to_peer_addr` byte for byte, not as an empty path.
+    #[cfg(unix)]
     #[test]
-    fn unix_non_utf8_path_bytes_preserved() {
-        // A path containing 0xFF is valid on Linux (abstract or raw bytes
-        // in sun_path).  The old code would produce an empty PathBuf via
-        // from_utf8().unwrap_or("").  This test fails with the old code.
-        let raw = vec![0x7f, 0xff, 0x00, 0x41]; // non-UTF-8 sequence
-        let path = unix_path_from_bytes(&raw);
-        #[cfg(unix)]
-        {
-            use std::os::unix::ffi::OsStrExt;
-            assert_eq!(path.as_os_str().as_bytes(), raw.as_slice());
+    fn unix_peer_path_keeps_non_utf8_bytes() {
+        use std::os::unix::ffi::OsStrExt;
+        let raw: &[u8] = b"/tmp/ringline-\xff\xfe.sock";
+        let path = Path::new(std::ffi::OsStr::from_bytes(raw));
+        let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        let len = unix_path_to_sockaddr(path, &mut storage).unwrap();
+        match sockaddr_to_peer_addr(&storage, len) {
+            Some(crate::connection::PeerAddr::Unix(p)) => {
+                assert_eq!(p.as_os_str().as_bytes(), raw)
+            }
+            other => panic!("unexpected peer address: {other:?}"),
         }
     }
 
