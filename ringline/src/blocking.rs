@@ -68,7 +68,7 @@ impl BlockingPool {
                             libc::sched_setscheduler(0, libc::SCHED_BATCH, &param);
                         }
                     }
-                    // Holds every worker's wake fd open while this thread
+                    // Keeps every worker's wake handle alive while this thread
                     // can still wake one.
                     let _keep_alive = keep_alive;
                     blocking_thread(rx);

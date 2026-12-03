@@ -221,13 +221,11 @@ ring and released in order as replies are consumed.
 The passive-target design needs progress only on providers that require
 target-side progress, such as tcp. The options:
 
-1. Poll the CQ from `on_tick`. The io_uring loop bounds each wait by the
+1. Poll the CQ from `on_tick`. Each backend's loop bounds each wait by the
    next tick, so `on_tick` runs at least every `tick_timeout_us` (default
-   10 ms; 0 blocks until a completion arrives). On the mio backend `on_tick`
-   runs at least every 10 ms, a fixed interval that `tick_timeout_us` does
-   not change. On tcp the target reads the socket only when it polls, so a
-   value larger than the TCP receive window costs up to one tick period per
-   window, not one per transfer. Lowering the period wakes every worker
+   10 ms; 0 blocks until a completion arrives). On tcp the target reads the
+   socket only when it polls, so a value larger than the TCP receive window
+   costs up to one tick period per window, not one per transfer. Lowering the period wakes every worker
    that often whether or not a transfer is outstanding. It needs no new
    ringline API, but `on_tick` belongs to the application's
    `AsyncEventHandler`, so every application has to call the fabric crate's

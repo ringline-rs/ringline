@@ -155,6 +155,7 @@ macro_rules! contract_tests {
             drain_leaves_nothing_outstanding_or_touched,
             submit_never_asks_for_retry_within_limits,
             wake_ends_the_current_or_next_wait,
+            a_wake_before_an_arm_ends_the_next_wait,
             wake_after_the_backend_is_dropped_is_harmless,
             wait_returns_at_its_timeout,
             recv_hints_are_optional,
@@ -1130,6 +1131,33 @@ pub(crate) fn wake_ends_the_current_or_next_wait<H: Harness>(h: &mut H) {
     assert!(
         calls <= 5,
         "{calls} waits in {QUIET:?} after a consumed wake"
+    );
+    assert!(out.is_empty(), "{out:?}");
+    finish(b, &mut out);
+}
+
+/// A wake made from another thread between waits ends the next wait even
+/// when that wait first starts an operation submitted after the wake. Under
+/// mio's poll selector, registering a descriptor drains the selector's
+/// notify descriptor, which a wake also writes.
+pub(crate) fn a_wake_before_an_arm_ends_the_next_wait<H: Harness>(h: &mut H) {
+    let mut out = Vec::new();
+    let mut b = h.setup();
+    let w = b.waker();
+    let (s1, _p1) = h.stream(&mut b);
+    // SAFETY: a hangup poll references no caller memory.
+    unsafe { b.submit(Op::Hangup { fd: s1 }, 1).unwrap() };
+    b.wait(&mut out, Some(QUIET)).unwrap();
+    let w2 = w.clone();
+    std::thread::spawn(move || w2.wake()).join().unwrap();
+    let (s2, _p2) = h.stream(&mut b);
+    // SAFETY: as above.
+    unsafe { b.submit(Op::Hangup { fd: s2 }, 2).unwrap() };
+    let t = Instant::now();
+    b.wait(&mut out, Some(DEADLINE)).unwrap();
+    assert!(
+        t.elapsed() < PROMPT,
+        "a wake before the wait that starts an operation did not end it"
     );
     assert!(out.is_empty(), "{out:?}");
     finish(b, &mut out);

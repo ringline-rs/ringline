@@ -25,8 +25,9 @@ Within the core crate, the main boundaries are:
   `recv/`, `handler.rs`, `buffer/`, and `tls/`.
 - The io_uring backend: `backend/uring/`, with its ring wrapper, the UDP
   provided-buffer ring, driver, and completion-driven event loop.
-- The Mio backend: `backend/mio/`, with its poll driver and readiness-driven
-  event loop.
+- The Mio backend: `backend/mio/`, a driver and event loop that run every
+  socket operation as a completion on `MioBackend`
+  (`backend/completion_backend/`), which adapts mio's readiness events.
 - Optional services: resolver, process spawner, blocking pool, filesystem,
   direct I/O, NVMe, and registered memory regions.
 
@@ -43,7 +44,7 @@ entry point; `on_tick` is a synchronous callback inside the worker loop.
 
 1. Revalidate configuration, select the worker count, check `RLIMIT_NOFILE`,
    and initialize metrics metadata.
-2. Create one bounded accepted-connection channel and one wake descriptor per
+2. Create one bounded accepted-connection channel and one wake handle per
    worker. The channel carries `(RawFd, SocketAddr)`.
 3. Start configured resolver, process-spawner, and blocking pools. Mio can also
    create per-worker disk-I/O pools.
@@ -68,7 +69,9 @@ each containing one handler, executor, connection table, backend driver, and
 backend poll object. When a stream listener is configured, one centralized
 acceptor accepts from a non-blocking listener until it is empty, then waits in
 `poll` on the listener and the runtime's stop signal. It sends each accepted descriptor through a
-bounded per-worker channel, then writes that worker's eventfd or pipe. Optional
+bounded per-worker channel, then wakes that worker: on io_uring it writes the
+worker's eventfd, and on Mio it wakes the worker's `MioBackend` through the
+backend's waker, which the worker installs in its wake handle at startup. Optional
 service pools return results through per-worker channels and use the same
 cross-thread wake mechanism. A shared atomic shutdown flag and the per-worker
 wake handles fan shutdown out to all workers. In client-only mode the listener
@@ -84,8 +87,8 @@ A task waker encodes a connection index, or a standalone task index with
 `STANDALONE_BIT`, in its low 32 bits, and its worker's id in the high 32. Woken
 on that worker's thread, it pushes the index onto the thread-local
 `READY_QUEUE`. Woken on any other thread, it pushes the index into the worker's
-inbox and, if no wake since the worker last drained it has done so, writes the
-worker's wake descriptor. A wake for a worker that has
+inbox and, if no wake since the worker last drained it has done so, wakes the
+worker through its wake handle. A wake for a worker that has
 exited is dropped. `Executor::collect_wakeups` drains both, transitions parked
 tasks to ready, and appends them to the worker's `ready_queue`.
 
@@ -124,24 +127,34 @@ The io_uring loop in `backend/uring/event_loop.rs`:
    and takes a fast-path poll pass for tasks they woke.
 6. Calls the synchronous `on_tick` callback.
 
-The Mio loop in `backend/mio/event_loop.rs` fires expired timers, computes a
-poll timeout from the timer heap, calls `mio::Poll::poll`, handles readable and
-writable sockets, drains cross-thread channels, polls ready tasks, flushes
-dirty pending-send lists, records send completions, finishes deferred closes,
-and calls `on_tick`. It drains channels even without a wake event to remain
-correct under edge-triggered pipe behavior.
+The Mio loop in `backend/mio/event_loop.rs` fires expired timers and connect
+timeouts, submits queued sends, and calls `MioBackend::wait` with a timeout:
+the earliest of the next tick (`tick_timeout_us`), the earliest timer, and the
+earliest TLS handshake, connect and close deadline, or no timeout with no tick
+and nothing due. It then handles the completions (connect, receive, hangup,
+send, writable, shutdown, close) and the readiness of the sources the driver
+still polls itself (UDP sockets, and on Hermit with the `ringkern` feature the
+completion ring), drains cross-thread channels, polls ready tasks,
+finishes deferred closes, and calls `on_tick`. A cross-thread wake ends the
+wait without a completion, so the loop drains every channel on each
+iteration. Outside `MioBackend` the driver makes no system call on a socket
+registered with `MioBackend` except the `SO_SNDBUF` read behind
+`SendHalf::send_buffer_size` (rule 6 of the contract in
+`backend/completion_backend/mod.rs`).
 
 The executor, handler API, connection generations, waiters, accumulators, and
 task-waker scheme are shared. The I/O mechanisms are not:
 
 | Concern | io_uring | Mio |
 | --- | --- | --- |
-| Socket readiness/completion | CQEs identified by `UserData` and `OpTag` | `mio::Poll` readable/writable events |
+| Socket readiness/completion | CQEs identified by `UserData` and `OpTag` | `MioBackend` completions identified by the driver's `user_data`; the backend turns `mio::Poll` events into them |
 | TCP receive | Plaintext: one-shot receive into the connection's accumulator, and a `POLLRDHUP` poll for the peer's close. TLS: one-shot receive into the TLS engine's ciphertext buffer, re-armed after each completion during the handshake and after a hangup, otherwise armed when a read parks, and a `POLLRDHUP` poll | `Recv` operations on the worker's `MioBackend`, into the accumulator (plaintext) or the TLS engine's ciphertext buffer (TLS), armed when a read parks (on a TLS connection, also after each completion during the handshake); a `Hangup` watches an idle connection, and on a TLS connection a `Hangup` that reports bytes arms a `Recv` too |
 | File descriptors | Fixed-file table for connections | Registered ordinary sockets |
 | Sends | Copy pool plus guarded `SendMsgZc` scatter/gather | Owned/copy pending-send buffers |
-| Send retry | CQE handling, retry lists, and drain sends after `EAGAIN` | Writable readiness and dirty lists |
-| Timers | Deadline min-heap; the earliest deadline bounds `io_uring_enter` | Deadline min-heap; the earliest deadline bounds `epoll_wait` |
+| Send retry | CQE handling, retry lists, and drain sends after `EAGAIN` | Inside `MioBackend`: a `Send` waits for room and is never short |
+| Connect, shutdown, close | `CONNECT`, `SHUTDOWN` and `CLOSE` SQEs, the close behind a cancel or shutdown lead | `Connect`, `ShutdownWrite` and `Close` operations; `Close` cancels the socket's other operations first and, after `abort`, resets |
+| Cross-thread wake | An eventfd the ring reads | The backend's waker (`mio::Waker`) |
+| Timers | Deadline min-heap; the earliest deadline bounds `io_uring_enter` | Deadline min-heap; the earliest deadline bounds `MioBackend::wait` |
 | File/direct I/O | Submitted through the ring | Dedicated disk-I/O pool |
 | NVMe and registered regions | Supported | Unsupported |
 

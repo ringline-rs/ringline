@@ -1582,6 +1582,11 @@ impl<'a> DriverCtx<'a> {
         &mut self,
         path: &std::path::Path,
     ) -> Result<ConnId, crate::error::Error> {
+        // Reject a path that does not fit before taking a slot.
+        let mut addr: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        let addrlen = crate::backend::unix_path_to_sockaddr(path, &mut addr)
+            .map_err(crate::error::Error::Io)?;
+
         let conn_index = self
             .connections
             .allocate_outbound()
@@ -1619,10 +1624,7 @@ impl<'a> DriverCtx<'a> {
         }
 
         // Fill sockaddr_storage for the connect SQE.
-        let addrlen = crate::backend::unix_path_to_sockaddr(
-            path,
-            &mut self.connect_addrs[conn_index as usize],
-        );
+        self.connect_addrs[conn_index as usize] = addr;
 
         // Submit the async connect.
         if let Err(e) = self.ring.submit_connect(
@@ -2723,7 +2725,9 @@ pub(crate) struct DriverCtx<'a> {
     pub(crate) send_copy_pool: &'a mut SendCopyPool,
     pub(crate) tls_table: *mut crate::tls::TlsTable,
     pub(crate) shutdown_requested: &'a mut bool,
-    pub(crate) connect_addrs: &'a mut Vec<libc::sockaddr_storage>,
+    /// See `Driver::connect_slots`.
+    pub(crate) connect_slots: &'a mut Vec<Option<crate::backend::mio::driver::InFlightConnect>>,
+    pub(crate) connect_slots_free: &'a mut Vec<u32>,
     pub(crate) tcp_nodelay: bool,
     pub(crate) send_queues: &'a mut Vec<ConnSendState>,
     /// Per-connection sends not yet submitted (mio backend; see
@@ -2731,14 +2735,11 @@ pub(crate) struct DriverCtx<'a> {
     /// before each wait submits them.
     pub(crate) queued_sends:
         &'a mut Vec<std::collections::VecDeque<crate::backend::mio::driver::PendingSend>>,
-    /// Per-connection mio TcpStream storage, for a connection still
-    /// connecting.
-    pub(crate) tcp_streams: &'a mut Vec<Option<mio::net::TcpStream>>,
     /// Per connection: its stream's state on the backend (for
-    /// `shutdown_write`).
+    /// `shutdown_write` and `start_connect`).
     pub(crate) backend_conns: &'a mut Vec<crate::backend::mio::driver::BackendConn>,
-    /// The backend's registry (for registering new connections).
-    pub(crate) registry: &'a mio::Registry,
+    /// The worker's backend (for `start_connect`).
+    pub(crate) backend: &'a mut crate::backend::completion_backend::mio_backend::MioBackend,
     pub(crate) pending_closes: &'a mut Vec<u32>,
     /// Worker-wide bounded-send results, keyed by the id the submitting
     /// future holds (see `Driver::settled_sends`). `send_bounded`
@@ -2754,6 +2755,8 @@ pub(crate) struct DriverCtx<'a> {
     pub(crate) capacity_released: &'a mut bool,
     /// Per-connection connect timeout deadlines.
     pub(crate) connect_deadlines: &'a mut Vec<Option<std::time::Instant>>,
+    /// `Driver::connect_deadline_min`.
+    pub(crate) connect_deadline_min: &'a mut Option<std::time::Instant>,
     pub(crate) sends_dirty: &'a mut Vec<u32>,
     pub(crate) sends_dirty_flag: &'a mut Vec<bool>,
     pub(crate) connect_pending: &'a mut u32,
@@ -3166,17 +3169,9 @@ impl<'a> DriverCtx<'a> {
             &self.backend_conns[idx],
         ) {
             cs.write = crate::connection::WriteHalf::Shutdown;
-            if let Some(stream) = self.tcp_streams[idx].as_ref() {
-                // Still connecting: the stream is the driver's own.
-                // SAFETY: the connection's open socket.
-                if unsafe { libc::shutdown(std::os::fd::AsRawFd::as_raw_fd(stream), libc::SHUT_WR) }
-                    < 0
-                {
-                    crate::metrics::CONNECTIONS.increment(crate::metrics::conn::SHUTDOWN_FAILED);
-                }
-            } else {
-                self.backend_conns[idx].shutdown_due = true;
-            }
+            // On a connection still connecting, the `ShutdownWrite` waits
+            // for the `Connect`, the send-side operation in flight.
+            self.backend_conns[idx].shutdown_due = true;
         } else {
             // Defer the FIN until the queue drains: the completion of the
             // send that drains it marks the connection, and the pass that
@@ -3188,35 +3183,88 @@ impl<'a> DriverCtx<'a> {
 
     /// Start an outbound TCP connection. Returns its token immediately; the
     /// caller registers the waiter that takes the connection.
+    ///
+    /// The socket is registered with the backend at once and its `Connect`
+    /// submitted, so the backend makes the `connect(2)` call, in its next
+    /// wait. Its completion (`AsyncEventLoop::complete_connect`) resolves
+    /// the connect; an error `connect(2)` returns at once, such as
+    /// `ENETUNREACH`, reaches the caller that way too.
     pub(crate) fn start_connect(
         &mut self,
         addr: SocketAddr,
     ) -> Result<ConnId, crate::error::Error> {
+        use crate::backend::completion_backend::{CompletionBackend, FdKind, Op};
+        use crate::backend::mio::driver::{
+            BackendConn, InFlightConnect, SendSide, UD_CLOSE, UD_CONNECT, encode_user_data,
+        };
+
         let conn_index = self
             .connections
             .allocate_outbound()
             .ok_or_else(|| crate::error::Error::Io(io::Error::other("connection table full")))?;
 
-        let mut mio_stream = match mio::net::TcpStream::connect(addr) {
-            Ok(s) => s,
+        let registered = crate::backend::mio::driver::connect_socket(&addr, self.tcp_nodelay)
+            .and_then(|fd| {
+                let raw = std::os::fd::AsRawFd::as_raw_fd(&fd);
+                Ok((self.backend.register(fd, FdKind::Stream)?, raw))
+            });
+        let (fd, raw) = match registered {
+            Ok(r) => r,
             Err(e) => {
                 self.connections.release(conn_index);
                 return Err(crate::error::Error::Io(e));
             }
         };
 
-        let token = mio::Token(conn_index as usize + 1);
-        if let Err(e) = self.registry.register(
-            &mut mio_stream,
-            token,
-            crate::backend::mio::driver::CONNECT_INTEREST,
-        ) {
+        let generation = self.connections.generation(conn_index);
+        // SAFETY: plain data.
+        let mut storage: Box<libc::sockaddr_storage> = Box::new(unsafe { std::mem::zeroed() });
+        let addr_len = crate::backend::socket_addr_to_sockaddr(addr, &mut storage);
+        let addr_ptr: *const libc::sockaddr_storage = &*storage;
+        let slot = match self.connect_slots_free.pop() {
+            Some(slot) => slot,
+            None => {
+                self.connect_slots.push(None);
+                (self.connect_slots.len() - 1) as u32
+            }
+        };
+        let op = Op::Connect {
+            fd,
+            addr: addr_ptr,
+            addr_len,
+        };
+        // SAFETY: the address is in a box `connect_slots[slot]` owns until
+        // the completion, and nothing writes it.
+        if let Err(e) = unsafe {
+            self.backend
+                .submit(op, encode_user_data(UD_CONNECT, conn_index, slot))
+        } {
+            // Over the limits the backend was set up with, which
+            // `backend_limits` sizes for every connection.
+            debug_assert!(false, "Connect refused: {e}");
+            self.connect_slots_free.push(slot);
+            // SAFETY: the operation names no memory.
+            let _ = unsafe {
+                self.backend.submit(
+                    Op::Close { fd, reset: false },
+                    encode_user_data(UD_CLOSE, conn_index, 0),
+                )
+            };
             self.connections.release(conn_index);
             return Err(crate::error::Error::Io(e));
         }
+        self.connect_slots[slot as usize] = Some(InFlightConnect {
+            conn_index,
+            generation,
+            addr: storage,
+        });
 
         let idx = conn_index as usize;
-        self.tcp_streams[idx] = Some(mio_stream);
+        self.backend_conns[idx] = BackendConn {
+            fd: Some((fd, raw)),
+            send: SendSide::Connect { slot },
+            ..BackendConn::default()
+        };
         // Defensive, as at accept: a freshly allocated slot should have an
         // empty send queue, but anything left must go through the
         // permit-aware clear rather than being dropped.
@@ -3230,7 +3278,6 @@ impl<'a> DriverCtx<'a> {
             cs.peer_addr = Some(crate::connection::PeerAddr::Tcp(addr));
         }
 
-        let generation = self.connections.generation(conn_index);
         Ok(ConnId::new(conn_index, generation))
     }
 
@@ -3248,12 +3295,22 @@ impl<'a> DriverCtx<'a> {
     /// not depend on the transport. Mirrors the io_uring method of the same
     /// name (#528).
     pub(crate) fn arm_connect_timeout(&mut self, conn_index: u32, timeout_ms: u64) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+        // With no deadline armed, the cached minimum may be a deadline of a
+        // connect that has since finished; drop it.
+        if *self.connect_pending == 0 {
+            *self.connect_deadline_min = None;
+        }
         if self.connect_deadlines[conn_index as usize]
-            .replace(std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms))
+            .replace(deadline)
             .is_none()
         {
             *self.connect_pending += 1;
         }
+        *self.connect_deadline_min = Some(match *self.connect_deadline_min {
+            Some(min) => min.min(deadline),
+            None => deadline,
+        });
     }
 
     /// Start an outbound TLS connection. Returns its token immediately; the

@@ -230,6 +230,12 @@ pub(crate) fn try_with_state<R>(f: impl FnOnce(&mut Driver, &mut Executor) -> R)
     Some(f(driver, executor))
 }
 
+/// The error a send returns when no worker is running on this thread: a task
+/// dropped at worker exit has no driver to send through.
+fn worker_exited() -> io::Error {
+    io::Error::new(io::ErrorKind::NotConnected, "ringline worker has exited")
+}
+
 /// Spawn a standalone async task on the current worker thread.
 ///
 /// Unlike connection tasks (which are 1:1 with connections), standalone tasks
@@ -764,6 +770,12 @@ pub fn connect(addr: SocketAddr) -> TcpConnect {
 /// `SocketAddr` connections only, so TLS over a Unix socket cannot be
 /// expressed.
 ///
+/// The mio backend does not implement Unix-domain connects: awaiting the
+/// builder resolves to an error there, on every platform that uses mio
+/// (macOS, `force-mio`). On io_uring, a path longer than `sun_path` allows
+/// (107 bytes) resolves to an error of kind `Other` whose inner error
+/// (`get_ref`) is a `ringline::Error::Io` of kind `InvalidInput`.
+///
 /// ```ignore
 /// let conn = connect_unix(path).await?;
 /// let conn = connect_unix(path).timeout(Duration::from_millis(500)).await?;
@@ -1183,7 +1195,7 @@ impl ConnCtx {
         &self,
         f: F,
     ) -> Option<ParseResult> {
-        with_state(|driver, _executor| {
+        try_with_state(|driver, _executor| {
             // A stale handle must not read the slot's new occupant — this both
             // hands the caller another connection's bytes and advances that
             // connection's accumulator past them. See #429.
@@ -1213,6 +1225,7 @@ impl ConnCtx {
             arrival_settle(driver, self.conn_index, before, true);
             Some(result)
         })
+        .flatten()
     }
 
     // ── Send from the accumulator ────────────────────────────────────
@@ -1220,7 +1233,7 @@ impl ConnCtx {
     /// Crate-internal body of [`SendHalf::forward_recv_buf`]; see that method
     /// for behaviour and errors.
     pub(crate) fn forward_recv_buf(&self, data: &[u8]) -> io::Result<SendCompletion> {
-        with_state(|driver, executor| {
+        try_with_state(|driver, executor| {
             let conn_index = self.conn_index;
 
             // Before the zero-copy branch: it acts on the slot's accumulator,
@@ -1308,6 +1321,7 @@ impl ConnCtx {
             }
             Ok(SendCompletion::pending(conn_index, self.generation, id))
         })
+        .unwrap_or_else(|| Err(worker_exited()))
     }
 
     /// A forward from this connection to the sink connection that sends from
@@ -1321,7 +1335,7 @@ impl ConnCtx {
         sink_generation: u32,
         len: usize,
     ) -> ForwardFuture<'a> {
-        let refusal = with_state(|driver, _| {
+        let refusal = try_with_state(|driver, _| {
             let refusal = if driver.connections.generation(self.conn_index) != self.generation {
                 Some(libc::EPIPE)
             } else if driver
@@ -1343,7 +1357,8 @@ impl ConnCtx {
                 cs.direct_forwarding = true;
             }
             refusal
-        });
+        })
+        .unwrap_or(Some(libc::EPIPE));
         ForwardFuture {
             conn_index: self.conn_index,
             generation: self.generation,
@@ -1370,7 +1385,7 @@ impl ConnCtx {
     ) -> ForwardFuture<'a> {
         let source = self.conn_index;
         let generation = self.generation;
-        let armed = with_state(|driver, executor| {
+        let armed = try_with_state(|driver, executor| {
             let src = source as usize;
             if driver.connections.generation(source) != generation
                 || driver.connections.generation(sink_index) != sink_generation
@@ -1417,7 +1432,8 @@ impl ConnCtx {
                 executor.fail_recv(source, generation, err);
             }
             Ok(())
-        });
+        })
+        .unwrap_or(Err(libc::EPIPE));
         ForwardFuture {
             conn_index: source,
             generation,
@@ -1429,17 +1445,18 @@ impl ConnCtx {
 
     /// See [`SendHalf::send_pool_held`].
     pub(crate) fn send_pool_held(&self) -> usize {
-        with_state(|driver, _| {
+        try_with_state(|driver, _| {
             driver
                 .send_copy_pool
                 .held_by(self.conn_index, self.generation)
         })
+        .unwrap_or(0)
     }
 
     /// See [`SendHalf::zero_copy_capped`].
     #[cfg(has_io_uring)]
     pub(crate) fn zero_copy_capped(&self) -> bool {
-        with_state(|driver, _| {
+        try_with_state(|driver, _| {
             driver.connections.generation(self.conn_index) == self.generation
                 && !driver
                     .tls_table
@@ -1451,6 +1468,7 @@ impl ConnCtx {
                     driver.zero_copy_hold_cap,
                 )
         })
+        .unwrap_or(false)
     }
 
     /// See [`SendHalf::send_parts`].
@@ -1466,7 +1484,7 @@ impl ConnCtx {
 
     /// See [`SendHalf::send`].
     pub(crate) fn send(&self, data: &[u8]) -> io::Result<SendCompletion> {
-        with_state(|driver, executor| {
+        try_with_state(|driver, executor| {
             let id = executor.register_send(self.conn_index);
             let mut ctx = send_ctx(driver, executor, self.conn_index);
             if let Err(e) = ctx.send_awaited(self.id(), data, id) {
@@ -1479,6 +1497,7 @@ impl ConnCtx {
                 id,
             ))
         })
+        .unwrap_or_else(|| Err(worker_exited()))
     }
 
     /// See [`SendHalf::send_admitted`].
@@ -1537,7 +1556,7 @@ impl ConnCtx {
     /// are left alone: their bytes may already be on the way, and the FIN is
     /// ordered behind them. Plain `send` is unaffected either way.
     pub(crate) fn shutdown_write(&self) {
-        with_state(|driver, executor| {
+        try_with_state(|driver, executor| {
             let mut ctx = driver.make_ctx();
             ctx.shutdown_write(self.id());
             executor.fail_waiting_bounded_sends(
@@ -1546,22 +1565,23 @@ impl ConnCtx {
                 io::ErrorKind::BrokenPipe,
                 "write half is shut down",
             );
-        })
+        });
     }
 
     // ── TLS ──────────────────────────────────────────────────────────
 
     /// See [`Connection::tls_info`].
     pub(crate) fn tls_info(&self) -> Option<crate::tls::TlsInfo> {
-        with_state(|driver, _| {
+        try_with_state(|driver, _| {
             let ctx = driver.make_ctx();
             ctx.tls_info(self.id())
         })
+        .flatten()
     }
 
     /// See [`Connection::eof_truncated`].
     pub(crate) fn eof_truncated(&self) -> bool {
-        with_state(|driver, _| {
+        try_with_state(|driver, _| {
             driver
                 .connections
                 .get(self.conn_index)
@@ -1569,6 +1589,7 @@ impl ConnCtx {
                 .map(|c| matches!(c.read, crate::connection::ReadHalf::Eof { truncated: true }))
                 .unwrap_or(false)
         })
+        .unwrap_or(false)
     }
 
     /// See [`Connection::peer_closed`].
@@ -1659,35 +1680,38 @@ impl ConnCtx {
 
     /// See [`Connection::listener`].
     pub(crate) fn listener(&self) -> Option<crate::ListenerId> {
-        with_state(|driver, _| {
+        try_with_state(|driver, _| {
             let conn = driver.connections.get(self.conn_index)?;
             if conn.generation != self.generation {
                 return None;
             }
             conn.listener
         })
+        .flatten()
     }
 
     /// See [`Connection::peer_addr`].
     pub(crate) fn peer_addr(&self) -> Option<crate::connection::PeerAddr> {
-        with_state(|driver, _| {
+        try_with_state(|driver, _| {
             let conn = driver.connections.get(self.conn_index)?;
             if conn.generation != self.generation {
                 return None;
             }
             conn.peer_addr.clone()
         })
+        .flatten()
     }
 
     /// See [`Connection::is_outbound`].
     pub(crate) fn is_outbound(&self) -> bool {
-        with_state(|driver, _| {
+        try_with_state(|driver, _| {
             driver
                 .connections
                 .get(self.conn_index)
                 .map(|cs| cs.generation == self.generation && cs.outbound)
                 .unwrap_or(false)
         })
+        .unwrap_or(false)
     }
 
     /// See [`Connection::is_alive`].
@@ -1786,11 +1810,15 @@ impl AsyncSendBuilder {
     /// # Ok(())
     /// # }
     /// ```
+    ///
+    /// With no worker running on the calling thread (a `Drop` that runs when a
+    /// worker drops its tasks at exit), it returns `NotConnected` and does not
+    /// call the closure.
     pub fn build<F>(self, f: F) -> io::Result<SendCompletion>
     where
         F: FnOnce(crate::handler::SendBuilder<'_, '_>) -> io::Result<()>,
     {
-        with_state(|driver, executor| {
+        try_with_state(|driver, executor| {
             let conn_index = self.token.index;
             let id = executor.register_send(conn_index);
             let unwinding = WithdrawUnlessDisarmed(Some(id));
@@ -1815,6 +1843,7 @@ impl AsyncSendBuilder {
                 id,
             ))
         })
+        .unwrap_or_else(|| Err(worker_exited()))
     }
 
     /// Submit a scatter-gather send from pre-classified `SendPart`s, and
@@ -1843,12 +1872,15 @@ impl AsyncSendBuilder {
     /// which returns control to the event loop so completions are reaped and
     /// send-pool slots recycled. Awaiting [`yield_now`] is not a substitute:
     /// the task resumes without waiting for the send to complete.
+    ///
+    /// With no worker running on the calling thread (a `Drop` that runs when a
+    /// worker drops its tasks at exit), it returns `NotConnected`.
     pub fn submit_batch(
         self,
         parts: Vec<crate::handler::SendPart<'_>>,
     ) -> io::Result<(usize, SendCompletion)> {
         use crate::handler::SendPart;
-        with_state(|driver, executor| {
+        try_with_state(|driver, executor| {
             if total_part_len(&parts) == 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -1886,6 +1918,7 @@ impl AsyncSendBuilder {
                 SendCompletion::pending(conn_index, self.token.generation, id),
             ))
         })
+        .unwrap_or_else(|| Err(worker_exited()))
     }
 
     /// Submit a batch as [`submit_batch`](Self::submit_batch) does, after
@@ -1993,11 +2026,15 @@ impl AsyncSendBuilder {
     /// `InvalidInput`, and a closure that returns `Ok` without a successful
     /// `submit` sends nothing: `build` returns `InvalidInput`. A `build` made
     /// while a bounded send waits on the connection is refused with `Other`.
+    ///
+    /// With no worker running on the calling thread (a `Drop` that runs when a
+    /// worker drops its tasks at exit), it returns `NotConnected` and does not
+    /// call the closure.
     pub fn build<F>(self, f: F) -> io::Result<SendCompletion>
     where
         F: FnOnce(MioSendBuilder<'_>) -> io::Result<()>,
     {
-        with_state(|driver, executor| {
+        try_with_state(|driver, executor| {
             let mut buf = Vec::new();
             let mut submitted = false;
             f(MioSendBuilder {
@@ -2023,6 +2060,7 @@ impl AsyncSendBuilder {
                 id,
             ))
         })
+        .unwrap_or_else(|| Err(worker_exited()))
     }
 
     /// Submit a scatter-gather send from pre-classified `SendPart`s, and
@@ -2033,12 +2071,15 @@ impl AsyncSendBuilder {
     /// batch that is empty or carries no bytes is rejected with
     /// `InvalidInput`. A batch submitted while a bounded send waits on the
     /// connection is refused with `Other`.
+    ///
+    /// With no worker running on the calling thread (a `Drop` that runs when a
+    /// worker drops its tasks at exit), it returns `NotConnected`.
     pub fn submit_batch(
         self,
         parts: Vec<crate::handler::SendPart<'_>>,
     ) -> io::Result<(usize, SendCompletion)> {
         use crate::handler::SendPart;
-        with_state(|driver, executor| {
+        try_with_state(|driver, executor| {
             let mut buf = Vec::new();
             let mut consumed = 0usize;
             for part in &parts {
@@ -2066,6 +2107,7 @@ impl AsyncSendBuilder {
                 SendCompletion::pending(conn_index, self.token.generation, id),
             ))
         })
+        .unwrap_or_else(|| Err(worker_exited()))
     }
 
     /// Submit a batch as [`submit_batch`](Self::submit_batch) does, after
@@ -2721,6 +2763,9 @@ impl RecvHalf {
     /// than growing the queue without bound, and resumes when the sink drains.
     /// A forward is not checked against waiting bounded sends: its chunks can
     /// go out ahead of one.
+    ///
+    /// With no worker running on the calling thread (a `Drop` that runs when a
+    /// worker drops its tasks at exit), the returned future resolves to an `EPIPE` error.
     pub fn forward_to_conn<'h, 's: 'h>(
         &'h mut self,
         sink: &'s mut SendHalf,
@@ -3268,6 +3313,9 @@ impl Connection {
     }
 
     /// Access peer address.
+    ///
+    /// With no worker running on the calling thread (a `Drop` that runs when a
+    /// worker drops its tasks at exit), it returns `None`.
     pub fn peer_addr(&self) -> Option<crate::connection::PeerAddr> {
         self.tx.peer_addr()
     }
@@ -3277,11 +3325,17 @@ impl Connection {
     /// A runtime can bind several listeners and they all feed the same
     /// `on_accept`; this is how a handler tells them apart. Ids follow
     /// `bind()` call order — see [`ListenerId`](crate::ListenerId).
+    ///
+    /// With no worker running on the calling thread (a `Drop` that runs when a
+    /// worker drops its tasks at exit), it returns `None`.
     pub fn listener(&self) -> Option<crate::ListenerId> {
         self.tx.listener()
     }
 
     /// Check if this connection is outbound (initiated via connect).
+    ///
+    /// With no worker running on the calling thread (a `Drop` that runs when a
+    /// worker drops its tasks at exit), it returns `false`.
     pub fn is_outbound(&self) -> bool {
         self.tx.is_outbound()
     }
@@ -3299,6 +3353,9 @@ impl Connection {
     /// that delivered the EOF and this check run before the slot is
     /// recycled); it returns `false` for plaintext connections, for clean
     /// TLS shutdowns, and once the slot has been reused.
+    ///
+    /// With no worker running on the calling thread (a `Drop` that runs when a
+    /// worker drops its tasks at exit), it returns `false`.
     pub fn eof_truncated(&self) -> bool {
         self.rx.as_conn_ref().eof_truncated()
     }
@@ -3356,6 +3413,9 @@ impl Connection {
 
     /// Non-blocking accumulator access. Calls `f` with buffered data if any,
     /// returning `Some(result)`. Returns `None` if the accumulator is empty.
+    ///
+    /// With no worker running on the calling thread (a `Drop` that runs when a
+    /// worker drops its tasks at exit), it returns `None` without calling `f`.
     pub fn try_with_data<F: FnOnce(&[u8]) -> ParseResult>(&mut self, f: F) -> Option<ParseResult> {
         self.rx.as_conn_ref().try_with_data(f)
     }
@@ -3371,6 +3431,9 @@ impl Connection {
     }
 
     /// Query TLS session info for this connection.
+    ///
+    /// With no worker running on the calling thread (a `Drop` that runs when a
+    /// worker drops its tasks at exit), it returns `None`.
     pub fn tls_info(&self) -> Option<crate::tls::TlsInfo> {
         self.tx.conn.tls_info()
     }
@@ -3445,6 +3508,10 @@ impl SendHalf {
     /// write error: the awaited `SendCompletion` resolves `Err` and the
     /// connection is closed. With the future dropped, it surfaces only as the
     /// connection closing.
+    ///
+    /// With no worker running on the calling thread, as in a `Drop` that runs
+    /// when a worker drops its tasks at exit, it returns `NotConnected`
+    /// ("ringline worker has exited") and sends nothing.
     pub fn send(&mut self, data: &[u8]) -> io::Result<SendCompletion> {
         self.conn.send(data)
     }
@@ -3488,6 +3555,9 @@ impl SendHalf {
     /// bytes as a copy instead. False on a TLS connection, whose guarded sends
     /// are copied and are not refused at the cap, on a closed connection, and
     /// on mio, which has no send slab.
+    ///
+    /// With no worker running on the calling thread (a `Drop` that runs when a
+    /// worker drops its tasks at exit), it returns `false`.
     pub fn zero_copy_capped(&self) -> bool {
         self.conn.zero_copy_capped()
     }
@@ -3499,6 +3569,9 @@ impl SendHalf {
     /// connection closes, the count covers its sends still in flight until
     /// the next connection on its index takes a slot, and is zero from then
     /// on. A diagnostic for measuring the pool, not a stable interface.
+    ///
+    /// With no worker running on the calling thread (a `Drop` that runs when a
+    /// worker drops its tasks at exit), it returns 0.
     #[doc(hidden)]
     pub fn send_pool_held(&self) -> usize {
         self.conn.send_pool_held()
@@ -3793,6 +3866,9 @@ impl SendHalf {
     /// detaches the accumulator, at or above `send_zc_threshold`, takes no
     /// send-pool slot and is not refused while a bounded send waits. Nothing
     /// is sent or consumed on `Err`.
+    ///
+    /// With no worker running on the calling thread (a `Drop` that runs when a
+    /// worker drops its tasks at exit), it returns `NotConnected`.
     pub fn forward_recv_buf(&mut self, data: &[u8]) -> io::Result<SendCompletion> {
         self.conn.forward_recv_buf(data)
     }
@@ -3810,6 +3886,10 @@ impl SendHalf {
     /// On io_uring the shutdown runs on the worker's io-wq pool, and a close
     /// issued before it finishes waits for it; see
     /// [the `fs` module docs](crate::fs#blocking-file-io-and-connection-closes-io_uring).
+    ///
+    /// With no worker running on the calling thread, which is the case in a
+    /// `Drop` that runs when a worker drops its tasks at exit, this does
+    /// nothing.
     pub fn shutdown_write(&mut self) {
         self.conn.shutdown_write();
     }

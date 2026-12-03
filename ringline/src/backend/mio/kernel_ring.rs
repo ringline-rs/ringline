@@ -25,8 +25,9 @@ use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use crate::fs::FileKind;
 use crate::sys::{RingCqe, RingSqe};
 
-/// The mio token of the ring's descriptor. Connection tokens are
-/// `index + 1` and UDP tokens start at `udp_token_base`, both far below.
+/// The mio token of the ring's descriptor. UDP tokens start at
+/// `udp_token_base`, far below, and the backend's tokens start at
+/// `usize::MAX / 2` and stay below this.
 pub(crate) const RING_TOKEN: mio::Token = mio::Token(usize::MAX - 1);
 
 /// Completions moved out per `sys_ring_enter` while reaping.

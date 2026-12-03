@@ -67,7 +67,7 @@ impl SpawnerPool {
             let handle = thread::Builder::new()
                 .name(format!("rl-spwn-{i}"))
                 .spawn(move || {
-                    // Holds every worker's wake fd open while this thread
+                    // Keeps every worker's wake handle alive while this thread
                     // can still wake one.
                     let _keep_alive = keep_alive;
                     spawner_thread(rx)

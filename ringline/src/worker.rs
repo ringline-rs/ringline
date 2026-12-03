@@ -327,10 +327,9 @@ impl Runtime {
     /// out of range.
     ///
     /// The returned handle can be cloned and moved to other threads, and
-    /// stays valid past [`Runtime`] drop — the underlying fd is
-    /// reference-counted and closes only when the last clone is dropped.
-    /// After workers join, calling [`wake`](crate::WakeHandle::wake) is a
-    /// no-op write into an fd nobody is reading.
+    /// stays valid past [`Runtime`] drop: what it wakes through is
+    /// reference-counted and released when the last clone drops. After the
+    /// workers join, [`wake`](crate::WakeHandle::wake) has no effect.
     pub fn worker_wake_handle(&self, idx: usize) -> Option<crate::wakeup::WakeHandle> {
         self.worker_wake_handles.get(idx).cloned()
     }
@@ -1108,9 +1107,9 @@ impl Drop for Runtime {
         //     is a no-op.
         //   * `ListenerSockets::shut_down` only sets a socket option and
         //     calls `shutdown(SHUT_RD)`, both of which can repeat.
-        //   * `WakeHandle::wake` after the workers have joined writes
-        //     into a wake fd that is still open but unread; it never
-        //     errors.
+        //   * `WakeHandle::wake` after the workers have joined goes to an
+        //     eventfd (io_uring) or a backend waker (mio) that is still
+        //     open but unread, and reports no error.
         // Calling it unconditionally here makes the RAII idiom work
         // while leaving the explicit `.shutdown()` path unchanged.
         self.shutdown();
@@ -1473,7 +1472,10 @@ impl RinglineBuilder {
     /// Set the bind path for a Unix domain socket listener. If not set, no
     /// listener or acceptor thread is created (client-only mode).
     ///
-    /// Any existing socket file at the given path is unlinked before binding.
+    /// An existing socket file at the given path is unlinked before binding.
+    /// A file of another type is left in place and the launch fails. A path
+    /// longer than `sun_path` allows (103 bytes on macOS, 107 on Linux) fails
+    /// with `InvalidInput`.
     pub fn bind_unix(mut self, path: impl AsRef<Path>) -> Self {
         self.listeners.push(ListenerSpec {
             addr: BindAddr::Unix(path.as_ref().to_path_buf()),
@@ -1753,7 +1755,6 @@ impl RinglineBuilder {
                         &config,
                         handler,
                         accept_rx,
-                        eventfd.0,
                         eventfd.1,
                         shutdown_flag,
                         resolve_rx,
@@ -1869,7 +1870,7 @@ impl RinglineBuilder {
                 Config,
                 Option<crate::handoff::Receiver<crate::acceptor::AcceptedConn>>,
                 Option<crate::handoff::Receiver<crate::park::ParkedFd>>,
-                (RawFd, crate::wakeup::WakeFd),
+                (crate::wakeup::WakeSource, crate::wakeup::WakeFd),
                 Arc<AtomicBool>,
                 Option<crossbeam_channel::Receiver<crate::resolver::ResolveResponse>>,
                 Option<crossbeam_channel::Sender<crate::resolver::ResolveResponse>>,
@@ -1991,7 +1992,7 @@ impl RinglineBuilder {
 
         crate::metrics::init_metadata();
 
-        // Create per-worker channels and wake fds. `worker_wake_handles`
+        // Create per-worker channels and wake handles. `worker_wake_handles`
         // (Arc-based) is what `Runtime` keeps and what
         // `worker_wake_handle()` hands out to users; `worker_wake_fds`
         // (Copy) is what internal request structs and peer handoff use on hot
@@ -2015,8 +2016,9 @@ impl RinglineBuilder {
                 crate::wakeup::create_wake_fd().map_err(crate::error::Error::Io)?;
             worker_txs.push(tx);
             worker_rxs.push(rx);
-            // Not owning: `wake_handle` owns the read side (the eventfd on
-            // io_uring, the pipe's read end on mio) and closes it.
+            // Not owning: on io_uring `wake_handle` owns the eventfd and
+            // closes it. On mio there is nothing to pass: the worker installs
+            // its backend's waker into `wake_handle`.
             worker_eventfds.push(read_fd);
             worker_wake_fds.push(wake_handle.as_wake_fd());
             worker_wake_handles.push(wake_handle);
@@ -2233,10 +2235,10 @@ impl RinglineBuilder {
                 .map(|(idx, sockets, _)| (*idx, Arc::clone(sockets)))
                 .collect();
             config.merged_accept_live = merged_live.clone();
-            // The worker's hold on every wake fd: `config` lives in the worker
-            // thread until it exits. Its event loop reads its own wake fd by
-            // number (the eventfd on io_uring, the pipe's read end on mio), and
-            // in merged accept mode (io_uring) it wakes peers.
+            // The worker's hold on every wake handle: `config` lives in the worker
+            // thread until it exits. On io_uring its event loop reads its own
+            // eventfd by number, and in merged accept mode it wakes peers. On
+            // mio its driver installs its backend's waker through a `WakeFd`.
             config.wake_keep_alive = Some(wake_keep_alive.clone());
             config.runtime_shutdown = Some(runtime_shutdown.clone());
             config.accept_state = Some(Arc::clone(&runtime_shutdown.accept));
@@ -2267,11 +2269,10 @@ impl RinglineBuilder {
                 None
             };
             let rx = worker_rxs.remove(0);
-            // (read end for polling, write end for cross-thread wakes —
-            // on the mio backend these are the two ends of a pipe; the
-            // disk-I/O pool must write the WRITE end. It used to be handed
-            // the read end, so every fs completion wake was an EBADF no-op
-            // and completions were only noticed at the poll timeout.)
+            // (`WakeSource` and the carrier other threads wake through: on
+            // io_uring the eventfd the loop reads and a `WakeFd` on it; on
+            // mio `()` and a `WakeFd` the driver installs its backend's
+            // waker into.)
             let eventfd = (worker_eventfds.remove(0), worker_wake_fds[worker_id]);
             let worker_shutdown_flag = shutdown_flag.clone();
             let worker_listen_gates = listen_gates.clone();
@@ -3331,16 +3332,30 @@ pub(crate) fn create_listener(addr: SocketAddr) -> Result<OwnedFd, crate::error:
 
 /// Create a Unix domain socket listener at the given path.
 ///
-/// Unlinks any existing socket file before binding.
+/// Unlinks an existing socket file at `path` before binding. A file of any
+/// other type is left in place and `bind` fails with `EADDRINUSE`. A path
+/// that does not fit in `sockaddr_un` fails with `InvalidInput`.
 fn create_unix_listener(path: &Path) -> Result<OwnedFd, crate::error::Error> {
-    // Remove existing socket file if present (ignore errors — path may not exist).
-    let _ = std::fs::remove_file(path);
+    // Build the address first: an over-long path must fail before anything
+    // is unlinked.
+    let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let addr_len = crate::backend::unix_path_to_sockaddr(path, &mut storage)
+        .map_err(crate::error::Error::Io)?;
+
+    // Remove a stale socket file; leave anything else for bind to refuse.
+    // Hermit has no `FileTypeExt`, and its `socket(2)` below refuses
+    // `AF_UNIX` (`sys::AF_UNIX`), so nothing is removed there.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        if let Ok(meta) = std::fs::symlink_metadata(path)
+            && meta.file_type().is_socket()
+        {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 
     let fd = stream_socket(crate::sys::AF_UNIX).map_err(crate::error::Error::Io)?;
-
-    // Bind using the driver's sockaddr helper.
-    let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
-    let addr_len = crate::backend::unix_path_to_sockaddr(path, &mut storage);
 
     let ret = unsafe {
         libc::bind(

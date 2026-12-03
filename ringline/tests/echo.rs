@@ -7880,3 +7880,59 @@ fn split_halves_echo_round_trip() {
         h.join().unwrap().unwrap();
     }
 }
+
+/// `bind_unix` leaves a regular file at the path alone; the bind then fails.
+#[test]
+fn bind_unix_does_not_delete_a_regular_file() {
+    let path = std::env::temp_dir().join(format!("ringline-notsock-{}", std::process::id()));
+    std::fs::write(&path, b"keep me").unwrap();
+
+    let result = RinglineBuilder::new(test_config())
+        .bind_unix(&path)
+        .launch::<AsyncEcho>();
+    match result {
+        Ok((shutdown, handles)) => {
+            shutdown.shutdown();
+            for h in handles {
+                let _ = h.join();
+            }
+            panic!("launch succeeded on a path that holds a regular file");
+        }
+        // `AddrInUse` from `bind`, not `InvalidInput` from a path too long
+        // to reach the unlink (a long `TMPDIR`).
+        Err(ringline::Error::Io(e)) => {
+            assert_eq!(e.kind(), std::io::ErrorKind::AddrInUse, "{e}")
+        }
+        Err(e) => panic!("unexpected error: {e:?}"),
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), b"keep me");
+    let _ = std::fs::remove_file(&path);
+}
+
+/// An over-long `bind_unix` path fails with `InvalidInput`; nothing is bound
+/// at a truncated path.
+#[test]
+fn bind_unix_rejects_a_path_that_does_not_fit() {
+    let dir = std::env::temp_dir().join(format!("ringline-longpath-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("s".repeat(150));
+
+    let result = RinglineBuilder::new(test_config())
+        .bind_unix(&path)
+        .launch::<AsyncEcho>();
+    match result {
+        Ok((shutdown, handles)) => {
+            shutdown.shutdown();
+            for h in handles {
+                let _ = h.join();
+            }
+            panic!("launch succeeded with a path that does not fit");
+        }
+        Err(ringline::Error::Io(e)) => {
+            assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{e}")
+        }
+        Err(e) => panic!("unexpected error: {e:?}"),
+    }
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}

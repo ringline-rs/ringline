@@ -98,6 +98,7 @@ use std::net::SocketAddr;
 use std::ops::RangeInclusive;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use mio::event::Event;
@@ -168,14 +169,34 @@ impl Readiness {
 
 /// Wakes a [`MioBackend`] through a `mio::Waker`. A wake after the backend
 /// is dropped reaches a selector nobody polls and has no effect.
+///
+/// A wake also sets a flag that `MioBackend::wait` checks before it polls.
+/// Under mio's poll selector (Hermit, or `--cfg mio_unsupported_force_poll_poll`)
+/// every register, reregister and deregister writes the selector's notify
+/// descriptor and then drains it, and the drain erases a wake written before
+/// it. `wait` arms sockets, which reregisters them, before it polls, so
+/// without the flag a wake made while the worker runs would not end the next
+/// wait.
 #[derive(Clone)]
-pub(crate) struct MioWaker(Arc<mio::Waker>);
+pub(crate) struct MioWaker {
+    waker: Arc<mio::Waker>,
+    woken: Arc<AtomicBool>,
+}
 
 impl Wake for MioWaker {
     fn wake(&self) {
+        // The flag first, so a wait that finds the notify descriptor
+        // drained still sees it. A read-modify-write, not a store: when two
+        // threads wake the worker, the second one's write then continues the
+        // first one's release sequence, so the worker's acquire swap that
+        // reads it makes both wakers' earlier writes visible. The acquire half
+        // pairs with the release half of `wait`'s swaps: when this swap
+        // follows the worker's pre-poll swap, the notify write below comes
+        // after the drain in the `advance_dirty` call that starts `wait`.
+        self.woken.swap(true, Ordering::AcqRel);
         // An error leaves the wait to end at its timeout; there is no one
         // to report it to.
-        let _ = self.0.wake();
+        let _ = self.waker.wake();
     }
 }
 
@@ -260,6 +281,8 @@ pub(crate) struct MioBackend {
     poll: Poll,
     events: Events,
     waker: Arc<mio::Waker>,
+    /// Set by [`MioWaker::wake`]; see there.
+    woken: Arc<AtomicBool>,
     limits: Limits,
     slots: Vec<Slot>,
     free: Vec<u32>,
@@ -967,6 +990,7 @@ impl CompletionBackend for MioBackend {
             poll,
             events: Events::with_capacity(1024),
             waker,
+            woken: Arc::new(AtomicBool::new(false)),
             limits: *limits,
             slots: Vec::new(),
             free: Vec::new(),
@@ -1138,12 +1162,22 @@ impl CompletionBackend for MioBackend {
             return Ok(());
         }
         self.skipped_poll = false;
-        let timeout = if self.ready.is_empty() && self.raw.is_empty() {
+        // A wake made since the last poll may have been erased from the
+        // notify descriptor by the reregisters in `advance_dirty` (see
+        // `MioWaker`), so the flag decides. This is the last step before
+        // the poll: nothing between here and `poll_events` registers.
+        let woken = self.woken.swap(false, Ordering::AcqRel);
+        let timeout = if self.ready.is_empty() && self.raw.is_empty() && !woken {
             timeout
         } else {
             Some(Duration::ZERO)
         };
         self.poll_events(timeout)?;
+        // A wake whose flag this swap clears was made before this `wait`
+        // returns, which satisfies `Wake`; the acquire makes the waker's
+        // earlier writes visible to the caller. A wake after this swap leaves
+        // the flag set for the next wait.
+        self.woken.swap(false, Ordering::AcqRel);
         self.advance_dirty();
         self.collect(out);
         Ok(())
@@ -1159,7 +1193,10 @@ impl CompletionBackend for MioBackend {
     }
 
     fn waker(&self) -> MioWaker {
-        MioWaker(self.waker.clone())
+        MioWaker {
+            waker: self.waker.clone(),
+            woken: self.woken.clone(),
+        }
     }
 
     /// Cancels every pending operation, `Close` included, with
