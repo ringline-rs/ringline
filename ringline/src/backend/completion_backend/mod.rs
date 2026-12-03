@@ -35,7 +35,9 @@
 //!    submits none. `ShutdownWrite` is send-side, so the driver submits it
 //!    after the previous send-side operation has completed. A datagram
 //!    socket has at most one [`Op::RecvFrom`] in flight; its sends go
-//!    through [`CompletionBackend::try_send_to`].
+//!    through [`CompletionBackend::try_send_to`]. [`Op::SockOpt`] is on
+//!    neither side: a descriptor has at most one in flight, beside its
+//!    receive-side and send-side operations.
 //! 4. `Send` and `SendV` are never short. A send waits for room inside the
 //!    backend; the driver never resubmits a remainder. At every stop for room a
 //!    backend first posts a progress completion: [`F_PROGRESS`] and
@@ -87,13 +89,14 @@
 //!    `setsockopt`, `getsockopt` or `close`. A driver sets an option it
 //!    needs before it registers the descriptor: the mio driver sets
 //!    `TCP_NODELAY` on an accepted stream, and on an outbound socket before
-//!    its `Connect`. Another thread wakes the worker only through the
-//!    backend's [`CompletionBackend::waker`]. The one exception: the mio
-//!    driver reads `SO_SNDBUF` on a stream's descriptor through
-//!    `BackendConn::fd`, for `SendHalf::send_buffer_size`. This is
-//!    safe only for `MioBackend`, whose descriptors stay open until it runs
-//!    their `Close`; the driver drops its copy of the descriptor when it
-//!    submits the `Close`.
+//!    its `Connect`, and `SO_REUSEPORT`, `UDP_GRO` and the connected peer
+//!    on a datagram socket before it registers it. An option it reads
+//!    after registering goes through [`Op::SockOpt`]
+//!    (`SendHalf::send_buffer_size` reads `SO_SNDBUF` that way). A file
+//!    the driver registers is a duplicate of the descriptor it keeps; the
+//!    disk-I/O pool's operations run on the kept one, which is never
+//!    registered. Another thread wakes the worker
+//!    only through the backend's [`CompletionBackend::waker`].
 //! 7. [`F_MORE`] and [`F_EOF`] are hints a backend is free never to set: a
 //!    `Recv` that returns 0 is the authoritative end of stream, and the
 //!    driver is correct without them. A backend without
@@ -161,13 +164,16 @@
 //! `mio_backend::MioBackend` implements the trait over mio's readiness
 //! events, in builds without io_uring, and runs the suite on loopback
 //! sockets. The mio driver connects, receives on, sends on, shuts down and
-//! closes its streams, plaintext and TLS, through it; its wait, with the
-//! driver's nearest deadline as the timeout, is the worker's only wait, and
-//! its waker carries every cross-thread wake (`crate::wakeup`).
+//! closes its streams, plaintext and TLS, through it, receives and sends on
+//! its UDP sockets through it, and reads `SO_SNDBUF` through it. On Hermit
+//! with the `ringkern` feature the backend also runs reads and writes on
+//! block devices in Ringkern's completion ring. Its wait, with the driver's
+//! nearest deadline as the timeout, is the worker's only wait, and its
+//! waker carries every cross-thread wake (`crate::wakeup`). No module of
+//! the mio driver outside `mio_backend` names a `mio` item.
 
-// The mio driver uses part of the trait (`Connect`, `Recv`, `Hangup`, `Send`,
-// `SendV`, `Writable`, `ShutdownWrite`, `Close`, `wait` and `waker`); the
-// io_uring build uses none of it. Tests use the rest.
+// The mio driver uses the trait except `Fsync`, which it sends to the
+// disk-I/O pool; the io_uring build uses none of it. Tests use the rest.
 #![cfg_attr(not(test), allow(dead_code))]
 
 use std::io;
@@ -186,6 +192,10 @@ pub(crate) mod test_backend;
 // is.
 #[cfg(not(has_io_uring))]
 pub(crate) mod mio_backend;
+// Ringkern's completion ring, which `MioBackend` runs block-device file
+// operations in.
+#[cfg(all(target_os = "hermit", feature = "ringkern"))]
+pub(crate) mod kernel_ring;
 
 /// One operation on a registered descriptor.
 ///
@@ -246,14 +256,24 @@ pub(crate) enum Op<F> {
     /// not used again after this is submitted.
     Close { fd: F, reset: bool },
     /// Receive one datagram into `buf` and its source into `addr`. Datagram
-    /// sockets only. Result: the datagram's length, at most `len`.
+    /// sockets only. Result: the datagram's length, at most `len`. When
+    /// `segment` is not null the backend writes there the segment size the
+    /// kernel reported for a coalesced (`UDP_GRO`) datagram, or 0 when the
+    /// datagram was not coalesced or the backend does not read it.
     RecvFrom {
         fd: F,
         buf: *mut u8,
         len: u32,
         addr: *mut libc::sockaddr_storage,
+        segment: *mut u16,
     },
-    /// Read up to `len` bytes at `offset`. Files and block devices, only
+    /// Read the `int` socket option `name` at `level` (`getsockopt`).
+    /// Result: its value, at least 0, or a negated errno. The value is read
+    /// when the operation runs, not cached at `register`: `SO_SNDBUF` grows
+    /// while the kernel tunes it. On neither side of contract 3.
+    SockOpt { fd: F, level: i32, name: i32 },
+    /// Read up to `len` bytes at `offset`; `len` is at most
+    /// [`FILE_OP_MAX_LEN`]. Files and block devices, only
     /// where [`CompletionBackend::file_ops`] is true for `fd`. `region` names a
     /// registered memory region holding `buf`, or
     /// [`RegionId::UNREGISTERED`] for ordinary memory.
@@ -276,7 +296,7 @@ pub(crate) enum Op<F> {
     Fsync { fd: F },
     // Later extensions add operations here (zero-copy sends, multishot and
     // segmented datagrams, file-system metadata, NVMe passthrough, process
-    // exit, socket-option reads, cancel). A backend reports the ones it
+    // exit, cancel). A backend reports the ones it
     // implements through `caps()`, and the driver submits no other.
 }
 
@@ -293,6 +313,7 @@ impl<F: Copy> Op<F> {
             | Op::ShutdownWrite { fd }
             | Op::Close { fd, .. }
             | Op::RecvFrom { fd, .. }
+            | Op::SockOpt { fd, .. }
             | Op::Read { fd, .. }
             | Op::Write { fd, .. }
             | Op::Fsync { fd } => fd,
@@ -335,6 +356,11 @@ pub(crate) const F_WAITED: u32 = 1 << 3;
 /// length. The final completion follows (contract 4).
 pub(crate) const F_PROGRESS: u32 = 1 << 4;
 
+/// The longest `Read` or `Write`: Linux's `MAX_RW_COUNT`, the most one
+/// `read(2)` or `write(2)` transfers, and the longest Ringkern's ring
+/// accepts. The driver sends a longer transfer to the disk-I/O pool.
+pub(crate) const FILE_OP_MAX_LEN: u32 = 0x7fff_f000;
+
 /// Optional operations and hints a backend implements. A driver must not
 /// submit an operation, or rely on a hint, whose bit is absent.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -351,6 +377,10 @@ impl Caps {
     /// a wait while the socket has room. The driver infers no wait from a
     /// send in flight (contract 7).
     pub(crate) const SEND_WAITED: Caps = Caps(1 << 1);
+    /// [`CompletionBackend::file_ops`] can be true. Without it the driver
+    /// registers no file and sends every file operation to the disk-I/O
+    /// pool.
+    pub(crate) const FILE_OPS: Caps = Caps(1 << 2);
 
     #[inline]
     pub(crate) const fn union(self, other: Caps) -> Caps {
@@ -372,6 +402,10 @@ pub(crate) struct Limits {
     /// Operations submitted whose final completion has not been returned,
     /// across all descriptors.
     pub max_in_flight: usize,
+    /// Of those, the most that are `Read`, `Write` or `Fsync`; 0 when the
+    /// driver submits none. A backend that runs file operations in a
+    /// kernel ring sizes the ring from it.
+    pub max_file_ops: usize,
 }
 
 /// What a descriptor passed to [`CompletionBackend::register`] is.
@@ -403,8 +437,10 @@ pub(crate) trait CompletionBackend: Sized {
     /// on and closes it on [`Op::Close`] or when dropped.
     fn register(&mut self, fd: OwnedFd, kind: FdKind) -> io::Result<Self::Fd>;
 
-    /// Whether `Read`, `Write` and `Fsync` on `fd` run in the backend. When
-    /// false the driver sends them elsewhere (the disk-I/O pool).
+    /// Whether `Read`, `Write` and `Fsync` on the registered file `fd` run
+    /// in the backend. When false the driver submits `fd`'s `Close` and
+    /// sends the file's operations elsewhere (the disk-I/O pool). Always
+    /// false without [`Caps::FILE_OPS`].
     fn file_ops(&mut self, fd: Self::Fd) -> bool;
 
     /// Which optional operations and hints this backend implements.

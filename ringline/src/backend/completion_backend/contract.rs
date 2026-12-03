@@ -160,6 +160,7 @@ macro_rules! contract_tests {
             wait_returns_at_its_timeout,
             recv_hints_are_optional,
             one_recv_from_at_a_time,
+            sock_opt_reads_beside_a_pending_recv,
         );
     };
     (@tests $name:ident, $harness:expr, $($test:ident,)*) => {
@@ -1267,12 +1268,14 @@ pub(crate) fn one_recv_from_at_a_time<H: Harness>(h: &mut H) {
         let mut buf = [0u8; 64];
         // SAFETY: sockaddr_storage is plain data.
         let mut addr: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        let mut segment = u16::MAX;
         unsafe {
             let op = Op::RecvFrom {
                 fd,
                 buf: buf.as_mut_ptr(),
                 len: 64,
                 addr: &mut addr,
+                segment: &mut segment,
             };
             b.submit(op, ud).unwrap();
         }
@@ -1280,6 +1283,10 @@ pub(crate) fn one_recv_from_at_a_time<H: Harness>(h: &mut H) {
         let n = find(&out, ud).1.result;
         assert_eq!(&buf[..n.max(0) as usize], want);
         assert_ne!(addr.ss_family, 0, "RecvFrom wrote no source address");
+        assert_eq!(
+            segment, 0,
+            "a datagram that was not coalesced has no segment size"
+        );
     }
     assert_eq!(b.try_send_to(fd, b"back", &peer_addr).unwrap(), 4);
     let end = Instant::now() + DEADLINE;
@@ -1291,6 +1298,45 @@ pub(crate) fn one_recv_from_at_a_time<H: Harness>(h: &mut H) {
         assert!(Instant::now() < end, "the peer never received the datagram");
         b.wait(&mut out, Some(Duration::from_millis(10))).unwrap();
     }
+    finish(b, &mut out);
+}
+
+/// `SockOpt` reads `SO_SNDBUF` on a stream as a positive value while a
+/// `Recv` is pending on it, and leaves the `Recv` pending: it is on
+/// neither side of contract 3.
+pub(crate) fn sock_opt_reads_beside_a_pending_recv<H: Harness>(h: &mut H) {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 16];
+    let mut b = h.setup();
+    let (fd, mut peer) = h.stream(&mut b);
+    // SAFETY: `buf` outlives the backend's use of it (drained in `finish`).
+    unsafe {
+        let op = Op::Recv {
+            fd,
+            buf: buf.as_mut_ptr(),
+            len: 16,
+        };
+        b.submit(op, 1).unwrap();
+        let op = Op::SockOpt {
+            fd,
+            level: libc::SOL_SOCKET,
+            name: libc::SO_SNDBUF,
+        };
+        b.submit(op, 2).unwrap();
+    }
+    wait_for(h, &mut b, &mut out, no_pump, |o| has(o, 2));
+    let c = find(&out, 2).1;
+    assert!(c.result > 0, "SO_SNDBUF read as {c:?}");
+    assert_eq!(c.flags, 0, "{c:?}");
+    settle(&mut b, &mut out);
+    assert!(
+        !has(&out, 1),
+        "the Recv completed with nothing sent: {out:?}"
+    );
+    h.peer_write(&mut b, &mut peer, b"hi");
+    wait_for(h, &mut b, &mut out, no_pump, |o| has(o, 1));
+    assert_eq!(find(&out, 1).1.result, 2);
+    assert_eq!(&buf[..2], b"hi");
     finish(b, &mut out);
 }
 
@@ -1318,6 +1364,7 @@ impl Harness for TestHarness {
         Limits {
             max_fds: 64,
             max_in_flight: 64,
+            max_file_ops: 0,
         }
     }
 

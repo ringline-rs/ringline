@@ -354,6 +354,7 @@ mod tests {
         MioBackend::setup(&Limits {
             max_fds: 4,
             max_in_flight: 8,
+            max_file_ops: 0,
         })
         .expect("backend")
     }

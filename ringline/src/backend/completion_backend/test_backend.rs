@@ -41,6 +41,8 @@ enum OpSide {
     Close,
     /// `RecvFrom`.
     Datagram,
+    /// `SockOpt`, on any socket.
+    Option,
     /// `Read`, `Write`, `Fsync`.
     File,
 }
@@ -56,6 +58,7 @@ impl<F> Op<F> {
             | Op::Connect { .. } => OpSide::Send,
             Op::Close { .. } => OpSide::Close,
             Op::RecvFrom { .. } => OpSide::Datagram,
+            Op::SockOpt { .. } => OpSide::Option,
             Op::Read { .. } | Op::Write { .. } | Op::Fsync { .. } => OpSide::File,
         }
     }
@@ -378,11 +381,20 @@ impl TestBackend {
                 s.shut_write = true;
                 Some((0, 0))
             }
-            Op::RecvFrom { buf, len, addr, .. } => {
+            Op::RecvFrom {
+                buf,
+                len,
+                addr,
+                segment,
+                ..
+            } => {
                 let d = s.datagrams.pop_front()?;
                 let n = d.len().min(len as usize);
-                // SAFETY: as for `Recv`, for `buf` and `addr`.
+                // SAFETY: as for `Recv`, for `buf`, `addr` and `segment`.
                 unsafe {
+                    if !segment.is_null() {
+                        *segment = 0;
+                    }
                     std::ptr::copy_nonoverlapping(d.as_ptr(), buf, n);
                     let sin = addr as *mut libc::sockaddr_in;
                     std::ptr::write_bytes(addr, 0, 1);
@@ -428,6 +440,8 @@ impl TestBackend {
                 Some((len as i32, 0))
             }
             Op::Fsync { .. } => Some((0, 0)),
+            // Every option reads as the scripted send buffer.
+            Op::SockOpt { .. } => Some((send_buffer as i32, 0)),
             Op::Close { .. } => unreachable!("Close is handled in advance"),
         }
     }
@@ -595,6 +609,7 @@ impl CompletionBackend for TestBackend {
             (OpSide::Receive | OpSide::Send, Some(k)) => k == FdKind::Stream,
             (OpSide::Datagram, Some(k)) => k == FdKind::Datagram,
             (OpSide::File, Some(k)) => k == FdKind::File,
+            (OpSide::Option, Some(k)) => k != FdKind::File,
         };
         assert!(fits, "{op:?} submitted on a {kind:?} descriptor");
         self.pending.push(Pending {
@@ -700,6 +715,7 @@ mod tests {
         Limits {
             max_fds: 4,
             max_in_flight: 4,
+            max_file_ops: 4,
         }
     }
 
