@@ -12,8 +12,8 @@ A backend that does not give the driver the socket, such as Ringkern's, cannot r
 ## What changes
 
 - Connect: `start_connect` creates the socket (`connect_socket`, with `TCP_NODELAY` set before the connect when configured), registers it with `MioBackend` and submits `Op::Connect`. The address stays in a per-operation slot (`connect_slots`) until the completion. The connect is the connection's send-side operation (`SendSide::Connect`), so no send is submitted while it is in flight. `complete_connect` resolves it. `tcp_streams` is gone.
-- Shutdown and close: `shutdown_write` always defers to the backend's `ShutdownWrite`. `finish_close` submits `Op::Close { reset }` for every connection, with `reset` set for an aborted or abandoned one. The backend's `Close` cancels the descriptor's other operations, and the reset sets `SO_LINGER {1, 0}`.
-- Cross-thread wake: a mio worker's `WakeHandle` no longer owns a pipe. The worker installs its `MioBackend`'s waker (`mio::Waker`) into the handle when it creates the backend (`WakeFd::install`). A wake made before the install is counted under a lock the install takes, and the install delivers it. The acceptor's stop signal, which the acceptor polls as a descriptor, keeps a pipe (`create_signal_fd`; on io_uring an alias of `create_wake_fd`).
+- Shutdown and close: `shutdown_write` always defers to the backend's `ShutdownWrite`, including on a stream that is still connecting. Main already closed streams through `Op::Close`. What is new is that a connecting connection is a backend stream too, so `finish_close` closes it with `Op::Close { reset }`, and abort uses the backend's reset (`SO_LINGER {1, 0}` inside `MioBackend`) instead of the driver's own `setsockopt(SO_LINGER)`.
+- Cross-thread wake: a mio worker's `WakeHandle` no longer owns a pipe. The worker installs its `MioBackend`'s waker (`mio::Waker`) into the handle when it creates the backend (`WakeFd::install`). A wake made before the install is counted under a lock the install takes, and the install delivers it. `MioWaker::wake` also sets a flag that `MioBackend::wait` checks before it polls: under mio's poll selector (Hermit) every register, reregister and deregister drains the selector's notify descriptor, so a wake made before `wait` armed a socket was otherwise lost (see Review). The acceptor's stop signal, which the acceptor polls as a descriptor, keeps a pipe (`create_signal_fd`; on io_uring an alias of `create_wake_fd`).
 - Wait timeout: the mio loop's wait is bounded by the earliest of the configured tick, the earliest timer, TLS handshake deadline, connect deadline and close deadline (`compute_poll_timeout`). With `tick_timeout_us(0)` and nothing due it has no bound, as on io_uring.
 - Contract rule 6, `docs/architecture.md`, `docs/syscalls-and-copies.md`, the `tick_timeout_us` doc and the doc-diagrams claim are updated.
 
@@ -33,6 +33,7 @@ Two Unreleased CHANGELOG entries that described the mio wake pipe are corrected,
 - `ringline/src/backend/mio/event_loop.rs`: `complete_connect`, `compute_poll_timeout`.
 - `ringline/src/backend/mio/driver.rs`: `connect_socket`, `finish_close`, `next_connect_deadline`, `next_close_deadline`.
 - `ringline/src/wakeup.rs`: the mio `WakeFd`/`WakeFdInner`, `install` and the early-wake count.
+- `ringline/src/backend/completion_backend/mio_backend.rs`: `MioWaker` and the wake flag in `wait`.
 
 ## Tests
 
@@ -49,56 +50,55 @@ New tests, each with a mutation shown failing it (macOS):
 | connect deadline left out of the wait bound | `the_wait_is_bounded_by_connect_and_close_deadlines_and_not_otherwise` |
 | close deadline left out of the wait bound | that test, and both `tls_close_before_handshake` `the_close_deadline_fires_without_a_tick_*` tests |
 | tick ignored (fixed 10 ms) | `the_wait_is_bounded_by_the_configured_tick`, `the_wait_is_bounded_by_connect_and_close_deadlines_and_not_otherwise` |
+| `wait` ignores the wake flag | `wakeup` `a_wake_before_an_arm_ends_the_wait`, under the poll selector (macOS and Linux): "the wake was lost: waited 3.0 s". Under epoll and kqueue it passes, since those selectors keep the wake |
+| the cached connect-deadline minimum is never set (both the arm and the scan) | `connect_timeout_tick` (Linux): "the connect did not resolve within 5 s with a 300ms timeout". Removing either writer alone does not fail it, because the other sets the minimum before the wait |
 
 Runs:
 
-- macOS: three full `cargo nextest run --workspace` runs on the branch, 1740 of 1740 passed each time. Two of them flagged one test "leaky" (a different test each time). Three runs of main flagged up to three leaky tests, also on unrelated tests, so the flag predates this branch.
-- Linux (SystemsLab VM, Debian 13, kernel 6.12), main f03eb85d with the branch applied at c9bea1b7. The commits after it change only comments, docs and the CHANGELOG, plus the removal of a `#[cfg(has_io_uring)]` that repeats its impl block's.
-  - mio workspace 1807/1807 passed;
-  - ringline force-mio 1321/1321;
-  - force-mio with tls-buffered 1261/1261;
-  - poll selector 1321/1321;
-  - hangup staging 1321/1321;
+- macOS at 99ddab55 (the later commits are a merge of main's journal change and the version bump): `cargo nextest run --workspace` 1741/1741 passed; `-p ringline` under `--cfg mio_unsupported_force_poll_poll` 1256/1256 (one flagged "leaky", as on main).
+- Linux (SystemsLab VM, Debian 13, kernel 6.12), main 45d9128d with the branch applied at afccadbe, experiment `01a23ca4-c876`:
+  - mio workspace 1808/1808 passed;
+  - ringline force-mio 1322/1322;
+  - force-mio with tls-buffered 1262/1262;
+  - poll selector 1322/1322;
+  - hangup staging 1322/1322;
   - io_uring workspace 2253/2253.
   - `connect_timeout_tick`, `wake_fd_lifetime`, `cross_thread_wake`, `local_abort_errors`, `shutdown_drop`, `teardown_drops` and `tls_close_before_handshake` passed on mio, and in the io_uring workspace run.
   - clippy (io_uring, mio, stub engine) and rustdoc clean.
+  - The two mutations in the last two table rows, applied in the same VM, failed their tests as shown.
 - io_uring function sizes: `nm -S` of the release `echo_async_server` and `echo_tls_server` before and after the patch. The sizes of all 3873 and 4737 text symbols match, once hashes are stripped.
-- Ringkern: spillcache built for `x86_64-unknown-hermit` with force-mio and Ringline's `ringkern` feature, against this branch by path at c9bea1b7. The QEMU NVMe disk test (`g2disk_qemu.py`) passed 3 of 3 runs, each storing 6000 values with 6000 hits, 128 drive writes and 4068 drive reads.
+- Ringkern: spillcache built for `x86_64-unknown-hermit` with force-mio and Ringline's `ringkern` feature, against this branch by path at afccadbe. The QEMU NVMe disk test (`g2disk_qemu.py`) passed 3 of 3 runs, each storing 6000 values with 6000 hits and 4068 drive reads.
 
 ## Review
 
-A fresh-agent review of d6d09fdc found no behaviour defect. Its findings were stale or inaccurate comments and docs, fixed in fb5c002c. A second review of fb5c002c found one more stale comment and some wording; cfacbdc4 fixes those and the same "wake fd" wording elsewhere in shared code. cfacbdc4 changes only comments.
+An independent review of 64e60559 found that a cross-thread wake could be lost under mio's poll selector, which Hermit uses. mio 1.2's poll selector writes and then drains its notify descriptor on every register, reregister and deregister, and `select` does not check for a pending wake before it blocks. `MioBackend::wait` arms sockets before it polls, so a wake made while the worker ran was erased, and the wait lasted up to one tick, or without bound with `tick_timeout_us(0)`. Main did not have this because its wake was a pipe registered as its own source. The fix keeps the `mio::Waker` and adds a flag: `MioWaker::wake` stores it before waking the selector, and `wait` swaps it immediately before the poll and polls with a zero timeout when it was set. I chose the flag over going back to the pipe because it keeps the two descriptors the pipe cost per worker and the read per wake on epoll and kqueue, and needs no change outside `mio_backend.rs`. The same review asked that the connect-deadline minimum not be found by scanning every connection slot on each pass; it is now cached (`Driver::connect_deadline_min`), lowered when a deadline is armed and recomputed by the scan `fire_expired_timers` already makes.
 
 ## Benchmark
 
-`cargo bench -p ringline --bench echo --features force-mio` in one Linux VM (SystemsLab, Debian 13, kernel 6.12), main f03eb85d against the branch at c9bea1b7 (the later commits change only comments, docs and the CHANGELOG):
+`cargo bench -p ringline --bench echo --features force-mio` in one Linux VM (SystemsLab, Debian 13, kernel 6.12):
 - 5 rounds per arm, with arm order rotated each round, under the epoll and the poll selector.
 - base2 runs the base binary again as a separate arm, to give the A-against-A floor.
 - Each cell is the median of the criterion point estimates in µs, with [min–max].
 - Every iteration opens a new connection, which the acceptor hands to the worker with a cross-thread wake, and closes it.
 
-Run 1 (`01a23c51-f22b`):
+Run 3, main 45d9128d against the branch at afccadbe, with the wake fix (`01a23ca4-c8d5`):
 
 | selector | bench | base | branch | base2 | branch vs base | base2 vs base |
 | --- | --- | --- | --- | --- | --- | --- |
-| epoll | echo_64b | 110.0 [109.1–111.4] | 106.9 [106.1–108.7] | 110.4 [109.0–112.3] | -2.8% | +0.4% |
-| epoll | echo_4kb | 110.1 [109.1–112.4] | 108.2 [106.8–110.0] | 110.6 [109.4–111.1] | -1.8% | +0.4% |
-| epoll | pipeline_100 | 231.9 [229.5–232.3] | 230.3 [227.6–235.4] | 232.2 [230.4–233.8] | -0.7% | +0.1% |
-| poll | echo_64b | 110.9 [109.9–112.3] | 107.7 [107.2–110.6] | 110.9 [108.8–112.6] | -2.9% | +0.0% |
-| poll | echo_4kb | 111.7 [111.2–113.8] | 108.5 [107.8–109.7] | 112.4 [110.9–114.5] | -2.9% | +0.7% |
-| poll | pipeline_100 | 228.0 [225.9–230.2] | 231.3 [230.2–236.5] | 229.5 [226.3–231.9] | +1.5% | +0.6% |
+| epoll | echo_64b | 108.3 [107.2–109.8] | 105.7 [105.1–107.0] | 109.0 [107.6–109.1] | -2.4% | +0.6% |
+| epoll | echo_4kb | 109.8 [108.2–111.2] | 107.0 [106.7–108.0] | 109.7 [108.7–110.5] | -2.5% | -0.1% |
+| epoll | pipeline_100 | 228.9 [228.7–231.7] | 227.6 [225.4–229.1] | 228.8 [227.8–230.0] | -0.6% | -0.1% |
+| poll | echo_64b | 109.4 [108.2–110.2] | 106.1 [106.0–108.2] | 109.1 [108.7–112.3] | -3.0% | -0.2% |
+| poll | echo_4kb | 109.8 [109.4–110.5] | 107.5 [106.2–109.6] | 110.5 [109.7–112.7] | -2.1% | +0.6% |
+| poll | pipeline_100 | 223.1 [222.3–224.2] | 221.4 [220.3–226.5] | 223.9 [222.0–227.4] | -0.7% | +0.4% |
 
-Run 2 (`01a23c63-f136`):
+Runs 1 and 2, main f03eb85d against the branch at c9bea1b7, before the wake fix (`01a23c51-f22b`, `01a23c63-f136`), had the same picture except `pipeline_100` under the poll selector:
 
-| selector | bench | base | branch | base2 | branch vs base | base2 vs base |
-| --- | --- | --- | --- | --- | --- | --- |
-| epoll | echo_64b | 108.5 [107.9–110.6] | 106.0 [105.3–109.8] | 109.5 [108.7–110.7] | -2.2% | +0.9% |
-| epoll | echo_4kb | 110.2 [109.0–112.3] | 107.5 [106.9–108.9] | 109.4 [108.2–113.5] | -2.5% | -0.7% |
-| epoll | pipeline_100 | 230.4 [230.1–233.6] | 228.8 [228.2–229.6] | 230.3 [229.6–232.0] | -0.7% | -0.0% |
-| poll | echo_64b | 109.8 [109.0–111.0] | 107.8 [107.1–108.3] | 110.3 [109.8–111.4] | -1.8% | +0.4% |
-| poll | echo_4kb | 110.8 [109.8–111.2] | 108.2 [107.3–108.5] | 110.7 [110.4–112.1] | -2.3% | -0.0% |
-| poll | pipeline_100 | 224.2 [223.5–227.4] | 228.2 [225.9–230.0] | 225.4 [222.5–227.0] | +1.8% | +0.6% |
+| run | selector | bench | base | branch | base2 | branch vs base | base2 vs base |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | poll | pipeline_100 | 228.0 [225.9–230.2] | 231.3 [230.2–236.5] | 229.5 [226.3–231.9] | +1.5% | +0.6% |
+| 2 | poll | pipeline_100 | 224.2 [223.5–227.4] | 228.2 [225.9–230.0] | 225.4 [222.5–227.0] | +1.8% | +0.6% |
 
-Across both runs base2 is within 0.9% of base. The branch is 1.8–2.9% faster on `echo_64b` and `echo_4kb` under both selectors, and 0.7% faster on `pipeline_100` under epoll. Under the poll selector it is 1.5% and 1.8% slower on `pipeline_100`, with the ranges barely overlapping. I don't know the cause of that one. A guess I have not tested: under the poll selector mio's waker reads its eventfd on each wake, where the epoll waker does not, and the old wake pipe was read once per drain.
+In runs 1 and 2 the other rows showed the same as run 3: echo 1.8–2.9% faster on both selectors, `pipeline_100` 0.7% faster on epoll, base2 within 0.9% of base. With the fix, `pipeline_100` under the poll selector moved from 1.5% and 1.8% slower to 0.7% faster, inside the floor's range. That is one run after the fix. A wake erased by a reregister and recovered at the next tick or event would cost time in exactly this case, but I have not measured how many wakes were lost in runs 1 and 2. Syscall counting rules out the earlier guess (an eventfd read per wake): the branch makes fewer system calls per wake than main.
 
 🤖 Generated with [Claude Code](https://claude.com/claude-code)
