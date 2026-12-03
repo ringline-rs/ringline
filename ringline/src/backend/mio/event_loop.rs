@@ -284,6 +284,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             // handshake deadline has passed.
             self.fire_expired_timers();
             self.check_handshake_deadlines();
+            self.driver.arm_due_udp_recvs(Instant::now());
 
             // 2. Compute poll timeout from nearest timer deadline. Don't
             // block at all while tasks are already runnable (woken after the
@@ -1383,14 +1384,40 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
 
     /// UDP socket `idx`'s `RecvFrom` completed: queue the datagram for its
     /// receiver, or drop it when the queue is full, and arm the next
-    /// receive. An error re-arms too: a connected socket reports an ICMP
-    /// port-unreachable once, on the next receive, and the datagrams queued
-    /// behind it are read by the next. A `-ECANCELED` or `-EBADF` is the
+    /// receive. An error goes through [`udp_drain_action`]: a one-shot ICMP
+    /// error or `EINTR` arms the next receive at once, since datagrams may
+    /// be queued behind it; any other error, or a run of
+    /// [`MAX_DRAIN_ERRORS`], is logged and arms it after
+    /// [`UDP_RECV_RETRY`], so an error the socket returns on every call
+    /// does not spin the worker. A `-ECANCELED` or `-EBADF` is the
     /// socket's `Close` at exit, and arms nothing.
     fn complete_udp_recv(&mut self, idx: usize, result: i32) {
         if idx >= self.driver.udp_sockets.len() {
             return;
         }
+        if result == -libc::ECANCELED || result == -libc::EBADF {
+            self.driver.take_udp_datagram(idx, result);
+            return;
+        }
+        if result < 0 {
+            self.driver.take_udp_datagram(idx, result);
+            let e = io::Error::from_raw_os_error(-result);
+            let errors = self.driver.udp_sockets[idx].errors;
+            match udp_drain_action(&e, errors) {
+                DrainAction::Retry | DrainAction::Skip => {
+                    self.driver.udp_sockets[idx].errors = errors + 1;
+                    self.driver.arm_udp_recv(idx);
+                }
+                DrainAction::Stop => {
+                    log_udp_drain_error(idx as u32, &e);
+                    self.driver.udp_sockets[idx].errors = 0;
+                    self.driver
+                        .retry_udp_recv_at(idx, Instant::now() + UDP_RECV_RETRY);
+                }
+            }
+            return;
+        }
+        self.driver.udp_sockets[idx].errors = 0;
         if let Some((data, peer, segment_size)) = self.driver.take_udp_datagram(idx, result) {
             metrics::UDP.increment(metrics::udp::DATAGRAMS_RECEIVED);
             if self.executor.udp_recv_queues[idx].len() >= self.executor.udp_recv_queue_capacity {
@@ -1407,9 +1434,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 self.executor.wake_udp_recv(idx as u32);
             }
         }
-        if result != -libc::ECANCELED && result != -libc::EBADF {
-            self.driver.arm_udp_recv(idx);
-        }
+        self.driver.arm_udp_recv(idx);
     }
 
     /// The `SockOpt` of `conn_index`'s `send_buffer_size` future completed:
@@ -1676,6 +1701,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             self.driver.handshake_deadlines.next_deadline(),
             self.driver.next_connect_deadline(),
             self.driver.next_close_deadline(),
+            self.driver.next_udp_retry(),
         ]
         .into_iter()
         .flatten()
@@ -1909,6 +1935,87 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     }
 }
 
+/// What a UDP socket does after its `RecvFrom` fails.
+#[derive(Debug, PartialEq, Eq)]
+enum DrainAction {
+    /// Arm the next receive after [`UDP_RECV_RETRY`].
+    Stop,
+    /// Arm the next receive at once: the call was interrupted before it
+    /// took anything.
+    Retry,
+    /// Arm the next receive at once: the error reports an earlier event,
+    /// not the state of the socket, and datagrams may be queued behind it.
+    Skip,
+}
+
+/// Decides what a UDP socket does after its `RecvFrom` fails with `e`.
+///
+/// A connected UDP socket
+/// reports a hard ICMP error once, on the next receive, and that receive takes
+/// no datagram (Linux clears `sk_err` as it reports it), so the drain skips
+/// the errnos Linux's `udp_err` and `__udp6_lib_err` set for one:
+/// `ECONNREFUSED` (port unreachable), `EHOSTUNREACH`, `ENETUNREACH`,
+/// `ENOPROTOOPT` (protocol unreachable), `EHOSTDOWN`, `ENONET` (Linux and
+/// Hermit),
+/// `EPROTO` (parameter problem), `EMSGSIZE` (fragmentation needed, with path
+/// MTU discovery on) and `EACCES` (IPv6 administratively prohibited). `EINTR`
+/// is retried. Any other error delays the next receive: arming it at once
+/// after a persistent error such as `ENOMEM` would spin the worker.
+///
+/// `errors` counts the errors the socket has read since its last datagram.
+/// At [`MAX_DRAIN_ERRORS`] the next receive is delayed whatever the error: each one-shot
+/// ICMP error needs its own ICMP message, so a longer run is an error the
+/// socket returns on every call, such as the `EACCES` a security module
+/// that denies the read returns from `security_socket_recvmsg`.
+fn udp_drain_action(e: &io::Error, errors: u32) -> DrainAction {
+    if e.kind() == io::ErrorKind::WouldBlock || errors >= MAX_DRAIN_ERRORS {
+        return DrainAction::Stop;
+    }
+    if e.kind() == io::ErrorKind::Interrupted {
+        return DrainAction::Retry;
+    }
+    match e.raw_os_error() {
+        Some(errno) if is_icmp_error(errno) => DrainAction::Skip,
+        _ => DrainAction::Stop,
+    }
+}
+
+/// Errors a UDP drain reads with no datagram between them before it ends;
+/// see [`udp_drain_action`].
+const MAX_DRAIN_ERRORS: u32 = 16;
+
+/// How long a UDP socket waits before its next receive after an error that
+/// [`udp_drain_action`] does not skip. A `RecvFrom` armed at once would make
+/// the failing call again on every pass of the loop.
+const UDP_RECV_RETRY: Duration = Duration::from_millis(10);
+
+/// Whether `errno` is one a connected UDP socket reports for a hard ICMP
+/// error; see [`udp_drain_action`].
+fn is_icmp_error(errno: i32) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "hermit"))]
+    if errno == libc::ENONET {
+        return true;
+    }
+    matches!(
+        errno,
+        libc::ECONNREFUSED
+            | libc::EHOSTUNREACH
+            | libc::ENETUNREACH
+            | libc::ENOPROTOOPT
+            | libc::EHOSTDOWN
+            | libc::EPROTO
+            | libc::EMSGSIZE
+            | libc::EACCES
+    )
+}
+
+/// Logs the error that ended a UDP drain. `WouldBlock` is the normal end.
+fn log_udp_drain_error(udp_index: u32, e: &io::Error) {
+    if e.kind() != io::ErrorKind::WouldBlock {
+        log::warn!("udp socket {udp_index}: receive failed, drain stopped: {e}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     //! Event-loop tests for the bounded-send path.
@@ -1923,6 +2030,7 @@ mod tests {
     //! driver tests.
 
     use super::*;
+
     use crate::backend::completion_backend::F_WAITED;
     use crate::backend::mio::driver::tests::{
         attach_backend_conn, attach_backend_conn_with, attach_conn, set_socket_buf, token,
@@ -1931,6 +2039,48 @@ mod tests {
 
     use std::future::Future;
     use std::io::Read;
+
+    #[test]
+    fn udp_drain_action_by_errno() {
+        let os = |c: i32| io::Error::from_raw_os_error(c);
+        let udp_drain_action0 = |e: &io::Error| udp_drain_action(e, 0);
+        assert_eq!(udp_drain_action0(&os(libc::EWOULDBLOCK)), DrainAction::Stop);
+        assert_eq!(udp_drain_action0(&os(libc::EINTR)), DrainAction::Retry);
+        for c in [
+            libc::ECONNREFUSED,
+            libc::EHOSTUNREACH,
+            libc::ENETUNREACH,
+            libc::ENOPROTOOPT,
+            libc::EHOSTDOWN,
+            libc::EPROTO,
+            libc::EMSGSIZE,
+            libc::EACCES,
+        ] {
+            assert_eq!(udp_drain_action0(&os(c)), DrainAction::Skip, "errno {c}");
+        }
+        #[cfg(target_os = "linux")]
+        assert_eq!(udp_drain_action0(&os(libc::ENONET)), DrainAction::Skip);
+        // Persistent errors must stop the drain, not spin it.
+        for c in [libc::EBADF, libc::ENOTSOCK, libc::ENOMEM, libc::EINVAL] {
+            assert_eq!(udp_drain_action0(&os(c)), DrainAction::Stop, "errno {c}");
+        }
+        // A run of errors with no datagram between them ends the drain,
+        // whatever the errno: one the socket returns on every call would
+        // otherwise spin it.
+        let refused = os(libc::EACCES);
+        assert_eq!(
+            udp_drain_action(&refused, MAX_DRAIN_ERRORS - 1),
+            DrainAction::Skip
+        );
+        assert_eq!(
+            udp_drain_action(&refused, MAX_DRAIN_ERRORS),
+            DrainAction::Stop
+        );
+        assert_eq!(
+            udp_drain_action(&os(libc::EINTR), MAX_DRAIN_ERRORS),
+            DrainAction::Stop
+        );
+    }
 
     /// A handler that does nothing: these tests never accept a connection
     /// through the loop, they attach one directly.
@@ -1962,9 +2112,8 @@ mod tests {
 
     /// Build an event loop with no acceptor and no optional subsystems.
     ///
-    /// `prepare_run` is deliberately not called (it only registers Ringkern's
-    /// completion ring, on Hermit with the `ringkern` feature, which nothing
-    /// here uses). As in `driver::tests::test_driver`,
+    /// `prepare_run` is not called; it does nothing on mio. As in
+    /// `driver::tests::test_driver`,
     /// the returned `WakeHandle` must stay bound for the loop's lifetime.
     fn test_loop(config: &Config) -> (AsyncEventLoop<NoopHandler>, crate::wakeup::WakeHandle) {
         test_loop_with_accept(config, None)
@@ -4455,6 +4604,47 @@ mod tests {
         let want = sndbuf(fd);
         assert_ne!(want, first, "the option did not change");
         assert_eq!(read(&mut el, ctx), want);
+    }
+
+    /// A UDP receive that fails with a one-shot ICMP error arms the next
+    /// receive at once; any other error, or a run of `MAX_DRAIN_ERRORS`,
+    /// delays it by `UDP_RECV_RETRY`, so an error the socket returns on
+    /// every call does not spin the worker.
+    #[test]
+    fn udp_recv_error_delays_the_next_receive_unless_one_shot() {
+        let config = ConfigBuilder::new()
+            .workers(1)
+            .pin_to_core(false)
+            .max_connections(16)
+            .send_pool(4, 64)
+            .no_fs()
+            .udp_bind("127.0.0.1:0".parse().unwrap())
+            .build()
+            .expect("valid test config");
+        let (mut el, _wake) = test_loop(&config);
+        el.complete_udp_recv(0, -libc::ECONNREFUSED);
+        assert_eq!(el.driver.next_udp_retry(), None, "a one-shot error waited");
+        let before = Instant::now();
+        el.complete_udp_recv(0, -libc::ENOMEM);
+        let at = el.driver.next_udp_retry().expect("ENOMEM re-armed at once");
+        assert!(at >= before + UDP_RECV_RETRY, "waited less than the retry");
+        el.driver.arm_due_udp_recvs(at - Duration::from_millis(1));
+        assert_eq!(el.driver.next_udp_retry(), Some(at), "armed before due");
+        el.driver.arm_due_udp_recvs(at);
+        assert_eq!(el.driver.next_udp_retry(), None, "not armed when due");
+        for _ in 0..MAX_DRAIN_ERRORS {
+            el.complete_udp_recv(0, -libc::ECONNREFUSED);
+        }
+        assert_eq!(
+            el.driver.next_udp_retry(),
+            None,
+            "fewer than the cap waited"
+        );
+        el.complete_udp_recv(0, -libc::ECONNREFUSED);
+        assert!(
+            el.driver.next_udp_retry().is_some(),
+            "a run past the cap re-armed at once"
+        );
     }
 
     /// `abort` wakes a gate waiting in another task: with no event on the

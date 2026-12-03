@@ -661,6 +661,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   it read every waiting datagram on each readable event. Datagrams beyond
   `udp_recv_queue_capacity` are still dropped and counted. The receive
   buffer is 64 KiB per socket, allocated at launch, instead of on the stack.
+  After a receive error that is not a one-shot ICMP error or `EINTR`, or
+  after 16 errors with no datagram between them, the socket's next receive
+  waits 10 ms, where the socket was read again at its next readable event.
 - mio: `SendHalf::send_buffer_size` resolves in the worker's next pass,
   where it resolved on its first poll; the value is still read from the
   socket when the future is first polled.
@@ -1749,6 +1752,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   and on TLS or mio it sent nothing.
 
 ### Fixed
+
+- mio: the receive loop of a connected UDP bind stopped at the first receive
+  error other than `WouldBlock` and `ECONNREFUSED`. Readiness is
+  edge-triggered, so the datagrams queued behind a one-shot ICMP error
+  (host or network unreachable, protocol unreachable, fragmentation needed,
+  IPv6 administratively prohibited, as a firewall's reject sends) waited
+  until another datagram arrived. The loop now reads on past each errno
+  Linux reports for a hard ICMP error, retries `EINTR`, and stops on any
+  other error, or after 16 errors with no datagram between them, logging
+  the error at `warn`. Connected binds have been connected
+  on mio since #573, which is not released, so no release is affected.
+  (#1039)
 
 - A `Drop` that used a connection while its worker was exiting panicked
   with "called outside executor". A worker drops its remaining tasks after

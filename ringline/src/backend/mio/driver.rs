@@ -410,6 +410,12 @@ pub(crate) struct UdpSocketState {
     segment: Box<u16>,
     /// A `RecvFrom` is in flight.
     armed: bool,
+    /// Receive errors since the last datagram (`udp_drain_action` in the
+    /// event loop).
+    pub(crate) errors: u32,
+    /// When to arm the next `RecvFrom`, after an error that ended the
+    /// drain; `None` when it is armed or due at once.
+    retry_at: Option<std::time::Instant>,
 }
 
 /// The state of a connection's `send_buffer_size` read
@@ -794,6 +800,27 @@ impl Driver {
         }
     }
 
+    /// Arm UDP socket `idx`'s next `RecvFrom` at `at` instead of now.
+    pub(crate) fn retry_udp_recv_at(&mut self, idx: usize, at: std::time::Instant) {
+        self.udp_sockets[idx].retry_at = Some(at);
+    }
+
+    /// The earliest `retry_udp_recv_at` time, which bounds the wait.
+    pub(crate) fn next_udp_retry(&self) -> Option<std::time::Instant> {
+        self.udp_sockets.iter().filter_map(|u| u.retry_at).min()
+    }
+
+    /// Arm the `RecvFrom` of each UDP socket whose retry time is at or
+    /// before `now`.
+    pub(crate) fn arm_due_udp_recvs(&mut self, now: std::time::Instant) {
+        for idx in 0..self.udp_sockets.len() {
+            if self.udp_sockets[idx].retry_at.is_some_and(|at| at <= now) {
+                self.udp_sockets[idx].retry_at = None;
+                self.arm_udp_recv(idx);
+            }
+        }
+    }
+
     /// UDP socket `idx`'s `RecvFrom` completed with `result`: the datagram,
     /// its source and its GRO segment size, or `None` after an error or
     /// for a source address of an unknown family. Leaves the socket
@@ -1013,6 +1040,8 @@ impl Driver {
                 addr: Box::new(addr),
                 segment: Box::new(0),
                 armed: false,
+                errors: 0,
+                retry_at: None,
             });
         }
         let backend_files = backend.caps().contains(Caps::FILE_OPS);
