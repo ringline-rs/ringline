@@ -44,11 +44,12 @@
 //!    the result. A backend that reports [`Caps::SEND_WAITED`] posts one,
 //!    with [`F_WAITED`], at every stop for room, also before the first byte
 //!    and at a count it has already reported (contract 7), except as the
-//!    bound below allows. A stop is the operation going from writing to
-//!    waiting for room; an operation that stays waiting across several
-//!    `wait`s has stopped once. A backend may post progress at other times
-//!    too. A progress completion does not end
-//!    the operation: its buffers stay the backend's, it still counts against
+//!    bound below allows. A stop is the operation starting to wait for
+//!    room, before its first write or after one; an operation that stays
+//!    waiting across several `wait`s has stopped once. A backend may post
+//!    progress at other times too, without `F_WAITED`. A progress completion
+//!    does not end the operation: its buffers stay the backend's, it still
+//!    counts against
 //!    [`Limits::max_in_flight`], and its final completion follows, with the
 //!    full length or an error. One operation's progress results do not
 //!    decrease and are less than its length. Bytes a progress completion
@@ -59,13 +60,18 @@
 //!    backend that must bound the progress completions it holds (a kernel
 //!    ring with a fixed completion queue) may hold an operation's next
 //!    progress completion back until `wait` or `poll` has returned the
-//!    previous one, and then posts it no later than the driver's next
-//!    `wait` or `poll`, whether or not the operation is waiting. A held-back
-//!    completion reports the first stop for room since the previous one, or
-//!    the current count if there was none. A later stop it does not report
-//!    leaves no send of the operation unmarked, since each send unsettled at
-//!    the later stop was unsettled at the reported one. Sends queued behind
-//!    the operation between the two stops are not marked.
+//!    previous one. It then posts the held-back one no later than the
+//!    driver's next `wait` or `poll`, whether or not the operation is
+//!    waiting. A held-back completion reports the first stop for room since
+//!    the previous one, with `F_WAITED`, or, if there was none, the current
+//!    count without it. Such a backend has at most one progress completion
+//!    and the final completion of each operation posted and not returned,
+//!    so a completion queue of twice [`Limits::max_in_flight`] holds them.
+//!    A later stop the held-back completion does not report leaves no send
+//!    of the operation unmarked: each send unsettled at the later stop was
+//!    unsettled at the reported one. The driver marks queued sends when it
+//!    handles the reported completion, so sends queued after that and
+//!    before the later stop are not marked.
 //! 5. Completions of different operations arrive in any order. Completions
 //!    of one operation arrive in order: its progress completions, then its
 //!    final one.
@@ -93,15 +99,15 @@
 //!    `Caps::SEND_WAITED`, or the driver reports waits that did not happen,
 //!    and under `SendAdmissionOrder::Budget` admits sends in a different
 //!    order from io_uring. With the capability a send is marked no earlier
-//!    than the first completion of its operation, progress or final, that
-//!    carries `F_WAITED`. On a progress completion `F_WAITED` means the
+//!    than the first completion carrying `F_WAITED`, progress or final, of
+//!    its own operation or of an operation it was queued behind. On a
+//!    progress completion `F_WAITED` means the
 //!    operation stopped for room after the bytes in its result. The mio
 //!    driver then marks the sends of the operation that the completion did
 //!    not settle, and the sends queued behind it. A send it settled was
-//!    written whole before that stop, and a send that straddled an earlier
-//!    stop was marked by the progress completion of that stop or of an
-//!    earlier one, which contract 4 requires of a backend with the
-//!    capability.
+//!    written whole before that stop. A send that straddled an earlier stop
+//!    was marked by the progress completion of that stop or of an earlier
+//!    one; contract 4 requires those of a backend with the capability.
 //! 8. After [`CompletionBackend::drain`] returns, no operation reads or
 //!    writes driver memory except the buffers of operations whose final
 //!    completion it has not returned; `drain` returns how many there are. A

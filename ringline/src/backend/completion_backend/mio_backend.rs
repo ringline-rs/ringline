@@ -15,11 +15,11 @@
 //!   buffer.
 //! - `Send` and `SendV` write until every byte is taken; a remainder waits
 //!   inside the backend for writable (contract 4). Before it waits, an
-//!   operation that has written bytes since its last report completes with
-//!   [`F_PROGRESS`] and [`F_WAITED`] and the bytes written so far. `ready`
-//!   is emptied by every `wait` and `poll`, which advance an operation at
-//!   most twice, so an operation has at most two progress completions in
-//!   one return.
+//!   operation that has written bytes since its last report posts a
+//!   progress completion, with [`F_PROGRESS`], [`F_WAITED`] and the bytes
+//!   written so far. `ready` is emptied by every `wait` and `poll` that
+//!   returns `Ok`, and each advances an operation at most twice, so an
+//!   operation has at most two progress completions in one such return.
 //! - `Writable`, while the writable flag is set, probes with
 //!   `poll(POLLOUT)` and a zero timeout: `POLLERR` or `POLLHUP` completes it
 //!   with the socket's error (`-EPIPE` when there is none), even with

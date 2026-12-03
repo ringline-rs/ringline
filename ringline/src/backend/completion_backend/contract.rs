@@ -81,10 +81,14 @@ pub(crate) trait Harness {
     /// while its peer reads nothing: more than the socket's send buffer and
     /// the peer's receive buffer hold together.
     fn unsendable_len(&self) -> usize;
-    /// The exact number of bytes a socket from `stream` accepts while its
-    /// peer reads nothing, if the harness knows it. A harness for a backend
-    /// that reports [`Caps::SEND_WAITED`] must give it.
-    fn fill_len(&self) -> Option<usize> {
+    /// A connected stream socket registered with `b` whose send buffer is
+    /// full, and its peer, which has read nothing; `None` from a harness
+    /// that does not make one. A harness for a backend that reports
+    /// [`Caps::SEND_WAITED`] must make one. For a kernel socket: write to
+    /// the descriptor before registering it until a write fails with
+    /// `EAGAIN`, and repeat after a pause until a round writes nothing
+    /// (contract 6 covers registered descriptors only).
+    fn full_stream(&mut self, _b: &mut Self::B) -> Option<(Fd<Self>, Self::Peer)> {
         None
     }
 }
@@ -495,25 +499,10 @@ pub(crate) fn a_send_on_a_full_socket_reports_progress_zero<H: Harness>(h: &mut 
         finish(b, &mut out);
         return;
     }
-    let fill_len = h
-        .fill_len()
-        .expect("a harness for a SEND_WAITED backend gives fill_len");
-    let fill = vec![b'f'; fill_len];
+    let (fd, mut peer) = h
+        .full_stream(&mut b)
+        .expect("a harness for a SEND_WAITED backend makes a full stream");
     let more = *b"more";
-    let (fd, mut peer) = h.stream(&mut b);
-    unsafe {
-        b.submit(
-            Op::Send {
-                fd,
-                buf: fill.as_ptr(),
-                len: fill_len as u32,
-            },
-            1,
-        )
-        .unwrap()
-    };
-    wait_for(h, &mut b, &mut out, no_pump, |o| has(o, 1));
-    assert_eq!(find(&out, 1).1.result, fill_len as i32, "{out:?}");
     unsafe {
         b.submit(
             Op::Send {
@@ -525,19 +514,14 @@ pub(crate) fn a_send_on_a_full_socket_reports_progress_zero<H: Harness>(h: &mut 
         )
         .unwrap()
     };
+    let stopped_at_0 = |o: &[Completion]| {
+        o.iter()
+            .any(|c| c.user_data == 2 && is_progress(c) && c.result == 0 && c.flags & F_WAITED != 0)
+    };
     wait_for(h, &mut b, &mut out, no_pump, |o| {
-        has(o, 2) || !progress(o, 2).is_empty()
+        has(o, 2) || stopped_at_0(o)
     });
     assert!(!has(&out, 2), "a send to a full socket completed: {out:?}");
-    let first = out
-        .iter()
-        .find(|c| c.user_data == 2 && is_progress(c))
-        .expect("a progress completion");
-    assert_eq!(
-        (first.result, first.flags & F_WAITED),
-        (0, F_WAITED),
-        "{out:?}"
-    );
     let mut got = Vec::new();
     let mut pump = |h: &mut H, b: &mut H::B| {
         h.peer_read(b, &mut peer, &mut got);
@@ -1350,7 +1334,29 @@ impl Harness for TestHarness {
         2 * self.opts.send_buffer
     }
 
-    fn fill_len(&self) -> Option<usize> {
-        Some(self.opts.send_buffer)
+    fn full_stream(&mut self, b: &mut TestBackend) -> Option<(TestFd, TestFd)> {
+        const FILL: u64 = u64::MAX;
+        let (fd, peer) = self.stream(b);
+        let fill = vec![b'f'; self.opts.send_buffer];
+        let mut out = Vec::new();
+        // SAFETY: `fill` outlives the send's final completion, awaited below.
+        unsafe {
+            b.submit(
+                Op::Send {
+                    fd,
+                    buf: fill.as_ptr(),
+                    len: fill.len() as u32,
+                },
+                FILL,
+            )
+            .unwrap()
+        };
+        while !out
+            .iter()
+            .any(|c: &Completion| c.user_data == FILL && !is_progress(c))
+        {
+            b.poll(&mut out).unwrap();
+        }
+        Some((fd, peer))
     }
 }
