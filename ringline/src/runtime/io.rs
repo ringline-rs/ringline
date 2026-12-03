@@ -776,6 +776,16 @@ pub fn connect(addr: SocketAddr) -> TcpConnect {
 /// (107 bytes) resolves to an error of kind `Other` whose inner error
 /// (`get_ref`) is a `ringline::Error::Io` of kind `InvalidInput`.
 ///
+/// A listener whose backlog is full refuses the connect with `EAGAIN`, and on
+/// io_uring nothing reports when a backlog slot frees. With a
+/// [`timeout`](UnixConnect::timeout), the connect is retried until the
+/// timeout runs out, with waits from 50 µs doubling to 10 ms, and then
+/// resolves [`TimedOut`](io::ErrorKind::TimedOut). It can succeed once the
+/// listener accepts: retries run at most 10 ms apart, and a slot another
+/// client takes first is not reserved for this connect. Without a timeout it
+/// resolves [`WouldBlock`](io::ErrorKind::WouldBlock) (`raw_os_error()` is
+/// `EAGAIN`) at once.
+///
 /// ```ignore
 /// let conn = connect_unix(path).await?;
 /// let conn = connect_unix(path).timeout(Duration::from_millis(500)).await?;
@@ -850,7 +860,9 @@ pub struct UnixConnect {
 impl UnixConnect {
     /// Fail the connect if it has not completed within `timeout`.
     ///
-    /// See [`TcpConnect::timeout`] for how the duration is treated.
+    /// See [`TcpConnect::timeout`] for how the duration is treated. On
+    /// io_uring a full listener backlog is retried until the timeout runs
+    /// out (see [`connect_unix`]).
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = Some(timeout);
         self
