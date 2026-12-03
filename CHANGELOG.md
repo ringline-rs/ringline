@@ -596,7 +596,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - **Breaking:** `bind_unix` no longer replaces the socket of a live server.
   It connects to an existing socket file first, removes the file only when
   the connection is refused (a stale file), and otherwise fails the launch
-  with `AddrInUse`. A listener that refuses connections still counts as
+  with `AddrInUse`, including on Linux when the listener's backlog is full. A listener that refuses connections still counts as
   stale: on macOS one whose backlog is full, and one bound with
   `defer_listen` that has not been opened. The runtime now removes the
   socket file it created when the listener's acceptor exits (at

@@ -8,9 +8,9 @@
 //!
 //! Shutdown does not close the sockets. [`ListenerSockets::shut_down`] stops
 //! them accepting (except a socket from `RinglineBuilder::bind_fd`, which
-//! stays listening) and removes the socket file of a `bind_unix` listener,
-//! `RuntimeShutdown` and the gates drop their `Arc`s, and the sockets close
-//! when the threads accepting on them exit.
+//! stays listening) and removes a `bind_unix` listener's socket file.
+//! `RuntimeShutdown` and the gates then drop their `Arc`s, and the sockets
+//! close when the threads accepting on them exit.
 
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::sync::Arc;

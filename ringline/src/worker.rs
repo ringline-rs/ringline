@@ -1477,8 +1477,9 @@ impl RinglineBuilder {
     ///
     /// An existing socket file at the given path is removed before binding
     /// only if nothing is listening on it: the runtime connects to it, and a
-    /// refused connection marks it stale. If the connection succeeds, the
-    /// launch fails with `AddrInUse` and the file is left alone. A listener
+    /// refused connection marks it stale. If the connection succeeds, or on
+    /// Linux fails because the listener's backlog is full, the launch fails
+    /// with `AddrInUse` and the file is left alone. A listener
     /// that refuses connections counts as stale and its file is removed: on
     /// macOS, one whose backlog is full; on any platform, one bound with
     /// [`defer_listen`](RinglineBuilder::defer_listen) that has not been
