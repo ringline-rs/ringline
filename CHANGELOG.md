@@ -1789,7 +1789,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `ringline::Error::Io`. It now resolves to that error, with its own kind.
   Other setup failures, such as a full connection table, are still kind
   `Other`. In 0.3.0 to 0.6.12, `connect` wrapped them the same way.
-  (#PR)
+  (#1043)
 
 - mio: the receive loop of a connected UDP bind stopped at the first receive
   error other than `WouldBlock` and `ECONNREFUSED`. Readiness is
