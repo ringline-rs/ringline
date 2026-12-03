@@ -966,8 +966,8 @@ readers run the callback only after deciding to resolve; `try_with_data`
 does not read the state; `recv_ready` and `forward_to_conn` run no user
 callback. `tests/close_in_reader_callback.rs` closes the connection in an
 `on_accept` reader's callback: on mio, `with_bytes` gave `Dropped` (the task
-was dropped when the close released the slot) before the fix and `Ok(0)`
-after; `with_data` gave `Ok(0)` both times. In an `on_start` task the bug
+was dropped when the close released the slot) before the fix and resolved
+`0` after; `with_data` resolved `0` both times. In an `on_start` task the bug
 does not show: the close wakes the parked reader and the next poll reads the
 state afresh. Not run on io_uring.
 
