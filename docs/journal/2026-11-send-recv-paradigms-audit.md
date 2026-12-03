@@ -1,7 +1,7 @@
 # 2026-11: Audit of the send and receive paradigms
 
-- **Status:** open — 28 confirmed findings (F1 to F28), 10 plausible (PL1 to PL10), 23 documentation findings (D1 to D23) and 18 design limitations put to the owner as questions (L1 to L18). Fixed, chosen by the owner from this record: F1 (#849), F2 (#850), PL10 (#886; its trailing open item closed by #903), and L18 answered with a handshake timeout (#868); F27, F28, L18 and PL10 were found while reviewing those fixes. Fixed later, citing this record: F3 (#1010), F27 and F28 (#1012), F4 and L10 (0.7.0-alpha.189: `SendGuard::as_bytes` replaces `as_ptr_len`, read after the guard is stored in its slab entry). F6 fixed by #1008, citing this record. Fixed by PRs that did not cite this record: F5 (#928), F8 (#857), F14 (#921), D4 (#965), PL8 (#1028). No longer applies: D7 (`send_chain` removed, #986); F12, F13, D15 as written, and the plaintext halves of L4 and L5 (mio's receive rework, #1026). Partly fixed or partly removed: F15 (#921, #925), F22 (#965, #986), F24 (#965), F26 (#952, #986, #1016; test name open), D19 (#952), PL6 (#954), D1 (#921, #925, #955), D5 (#986), D18 (#1006), D23 (#1006, #1007). Reconciled against `main` at 146025cc on 2026-11-15, at 97597ea8 on 2026-11-22, at 998a1e09 on 2026-11-24 and at f03eb85d on 2026-12-03, by reading. Open at f03eb85d: 16 confirmed findings, 8 plausible, 21 documentation findings and L1 to L9, L11 to L17, with no owner decision recorded on the limitations; the io_uring arm of F23 and PL6's trigger need a Linux run. The invariant list was confirmed by three agents, not agreed line by line with the owner
-- **Span:** 2026-11-09 to 2026-11-10 · tree 6851de26 (`main`, 0.7.0-alpha.68) · PRs: #849 (F1), #850 (F2), #868 (L18), #886 (PL10); without citing this record: #857 (F8), #921 (F14; F15 and D1 in part), #925 (F15 and D1 in part), #955 (D1 in part), #928 (F5), #952 (F26 and D19 in part), #954 (PL6 in part), #903 (PL10's open item), #965 (D4; F22 and F24 in part), #986 (D7; F22, F26 and D5 in part), #1028 (PL8), #1026 (F12, F13, D15; L4 and L5 in part); citing it: #1006 (D18 and D23 in part), #1007 (D23 in part), #1008 (F6), #1010 (F3), #1012 (F27, F28), #1016 (F4, L10, F26's adds) · reconciled 2026-11-15 at 146025cc, 2026-11-22 at 97597ea8, 2026-11-24 at 998a1e09 and 2026-12-03 at f03eb85d
+- **Status:** open — 28 confirmed findings (F1 to F28), 10 plausible (PL1 to PL10), 23 documentation findings (D1 to D23) and 18 design limitations put to the owner as questions (L1 to L18). Fixed, chosen by the owner from this record: F1 (#849), F2 (#850), PL10 (#886; its trailing open item closed by #903), and L18 answered with a handshake timeout (#868); F27, F28, L18 and PL10 were found while reviewing those fixes. Fixed later, citing this record: F3 (#1010), F27 and F28 (#1012), F4 and L10 (0.7.0-alpha.189: `SendGuard::as_bytes` replaces `as_ptr_len`, read after the guard is stored in its slab entry), F6 (#1008). Fixed by PRs that did not cite this record: F5 (#928), F8 (#857), F14 (#921), D4 (#965), PL8 (#1028). No longer applies: D7 (`send_chain` removed, #986); F12, F13, D15 as written, and the plaintext halves of L4 and L5 (mio's receive rework, #1026). Partly fixed or partly removed: F15 (#921, #925), F22 (#965, #986), F24 (#965), F26 (#952, #986, #1016; test name open), D19 (#952), PL6 (#954), D1 (#921, #925, #955), D5 (#986), D18 (#1006), D23 (#1006, #1007). Reconciled against `main` at 146025cc on 2026-11-15, at 97597ea8 on 2026-11-22, at b826b824 (#1016) on 2026-11-24 and at f03eb85d on 2026-12-03, by reading. Open at f03eb85d: 16 confirmed findings, 8 plausible, 21 documentation findings and L1 to L9, L11 to L17, with no owner decision recorded on the limitations; the io_uring arm of F23 and PL6's trigger need a Linux run. The invariant list was confirmed by three agents, not agreed line by line with the owner
+- **Span:** 2026-11-09 to 2026-11-10 · tree 6851de26 (`main`, 0.7.0-alpha.68) · PRs: #849 (F1), #850 (F2), #868 (L18), #886 (PL10); without citing this record: #857 (F8), #921 (F14; F15 and D1 in part), #925 (F15 and D1 in part), #955 (D1 in part), #928 (F5), #952 (F26 and D19 in part), #954 (PL6 in part), #903 (PL10's open item), #965 (D4; F22 and F24 in part), #986 (D7; F22, F26 and D5 in part), #1028 (PL8), #1026 (F12, F13, D15; L4 and L5 in part), #1007 (D23 in part); citing it: #1006 (D18 and D23 in part), #1008 (F6), #1010 (F3), #1012 (F27, F28), #1016 (F4, L10, F26's adds) · reconciled 2026-11-15 at 146025cc, 2026-11-22 at 97597ea8, 2026-11-24 at b826b824 (#1016) and 2026-12-03 at f03eb85d
 
 ## Goal
 
@@ -2097,7 +2097,7 @@ The commits that changed the record:
 - #1008 fixed F6.
 - #1010 fixed F3; #1012 fixed F27 and F28; #1016 fixed F4 and L10 and the
   remaining `total_len` adds of F26 (recorded in the 2026-11-24 section).
-- #1024 to #1029 moved mio's stream receive and send onto a per-operation
+- #1024 to #1026, #1028 and #1029 moved mio's stream receive and send onto a per-operation
   backend over mio (`backend/completion_backend/mio_backend.rs`). mio now
   receives a plaintext connection only while a read is parked or a forward
   runs, as io_uring does. This removed F12, F13 and the plaintext half of L4
@@ -2118,7 +2118,7 @@ findings are unaffected.
 | F9 | Open | `UDP_GRO` set with no connected-socket check (`backend/uring/driver.rs:3204–3219`); `handle_recv_udp` has no truncation check and sets `segment_size: 0` (`backend/uring/event_loop.rs:4751–4765`, `:4809`) |
 | F10 | Open | `UdpSendReadyFuture::poll` reads only `send_freelist` (`runtime/io.rs:7545`); `send_to` returns `PoolExhausted` when `send_copy_pool.copy_in` fails (`backend/uring/driver.rs:3392–3398`) |
 | F11 | Open, both backends | `for_each_segment` chunks from offset 0 and ignores `consumed` (`runtime/mod.rs:112–121`); `recv_batch` calls it (`runtime/io.rs:7459`, `:7516`) |
-| F12 | No longer applies, #1026 and #1028 | `handle_readable` is gone; `arm_recv` checks `forward_sink_full` before it arms a receive (`backend/mio/driver.rs:1189–1195`) |
+| F12 | No longer applies, #1026 | `handle_readable` is gone; `arm_recv` checks `forward_sink_full` before it arms a receive (`backend/mio/driver.rs:1189–1195`) |
 | F13 | No longer applies, #1026 | a parked reader arms its own receive (`park_recv`, `runtime/io.rs:2148`); dropping the forward clears `forward_conn` (`:4022`). Not run |
 | F15 (park drain part) | Open | `may_block` does not read `park_drain_pending` (`backend/uring/event_loop.rs:1214–1222`), nor does `next_deadline` (`backend/uring/driver.rs:1817–1842`); `config.rs:1543–1547` still says one tick |
 | F16 | Open, and since #1026 on mio too | `AccumulatorTable::release` pools `acc.buf` without checking `spent` (`accumulator.rs:555–561`); mio's `arm_recv` now calls `detach_for_recv` (`backend/mio/driver.rs:1215–1217`) |
@@ -2135,7 +2135,7 @@ findings are unaffected.
 | F27, F28 | Fixed, #1012 | 2026-11-24 section |
 | PL1 | Open | `handle_hangup_peek` returns on `ECANCELED`, `EAGAIN` or `EINTR` with nothing re-armed (`backend/uring/event_loop.rs:1743–1748`) |
 | PL2 | Open | `handle_recv_msg_udp` returns on `result <= 0` before reading the buffer id (`backend/uring/event_loop.rs:4590–4596`) |
-| PL3 | Open | `handle_shutdown_cqe` has no arm for `SendUdp` or `SendMsgUdp`, and the exit condition does not count UDP sends (`backend/uring/driver.rs:3997–4001`) |
+| PL3 | Open | `handle_shutdown_cqe` (`backend/uring/driver.rs:3624–3650`) has arms only for the stream send tags, none for `SendUdp` or `SendMsgUdp`; the exit condition in `run_shutdown` does not count UDP sends (`:3997–4001`) |
 | PL4 | Open | mio's UDP drain continues on `ConnectionRefused` and breaks on any other error (`backend/mio/event_loop.rs:1556–1557`, `:1601–1603`) |
 | PL5 | Open | io_uring counts a UDP send error in `SEND_ERRORS` only (`backend/uring/event_loop.rs:4721–4723`) |
 | PL6 (zero-copy half) | Open; needs a Linux run to see a 0 result | `handle_send_msg_zc` settles 0 as `WriteZero` (`backend/uring/event_loop.rs:4252`) and then, under `result >= 0`, counts `total_len` sent and submits the next send (`:4266–4269`) |
@@ -2155,14 +2155,14 @@ findings are unaffected.
 | D13 | Open | `try_with_data` rustdoc names only the empty case (`runtime/io.rs:3347–3348`) |
 | D14 | Open | `eof_truncated` goes through `with_state` (`runtime/io.rs:1563–1564`); its rustdoc (`:3281–3291`) has no Panics section |
 | D15 | No longer applies as written, #1026; replaced by a wrong sentence | mio plaintext now arms a receive on a waiting byte only for a reader, a forward or TLS (`backend/mio/event_loop.rs:1424–1435`), so both backends behave alike; the `peer_closed` rustdoc still says mio receives whenever the socket is readable (`runtime/io.rs:3300–3302`) |
-| D16 | Open | `CLAUDE.md:195` still says "recv → accumulator append"; the growth copy is missing from `:279`, `:281`, and since #1026 applies to the mio row too |
+| D16 | Open | `CLAUDE.md:195` still says "recv → accumulator append"; the growth copy is missing from the io_uring row (`:279`) and, since #1026, the mio row (`:281`) |
 | D17 | Open | `runtime/io.rs:2652` (`< len` means FIN) and `:2673` (`EPIPE` on sink close) unchanged; io_uring returns the send's errno (`:4123–4131`) |
-| D18 | Partly fixed, #1006 | the TLS truncation comment is fixed (`backend/uring/event_loop.rs:1460–1462`); `docs/recv-direct-design.md:371–372`, `:493`, `:679–681`, `:696`, `:703`, `:766–767`, `:928–932`, `docs/recv-arrival-times-design.md:78`, `:81`, `:125–138`, `:432–459`, `ringline/tests/echo.rs:7754` and the `ringline/tests/recv_direct.rs:1378`, `:1466` test names are unchanged; `docs/recv-direct-design.md:698` names `handle_readable`, removed by #1026 |
+| D18 | Partly fixed, #1006 | the TLS truncation comment is fixed (`backend/uring/event_loop.rs:1502–1504`); `docs/recv-direct-design.md:371–372`, `:493`, `:679–681`, `:696`, `:703`, `:766–767`, `:928–932`, `docs/recv-arrival-times-design.md:78`, `:81`, `:125–138`, `:432–459`, `ringline/tests/echo.rs:7754` and the `ringline/tests/recv_direct.rs:1378`, `:1466` test names are unchanged; `docs/recv-direct-design.md:699–701` still says mio reads into an 8 KiB per-worker buffer and appends it (`handle_readable`), a path #1026 removed |
 | D19 | Open | `with_bytes` example uses `Bytes::copy_from_slice` (`runtime/io.rs:2859`) while saying `Bytes::slice()` (`:2838`); `docs/syscalls-and-copies.md:80` against `:76`; test name as F26 |
 | D20 | Open | `runtime/io.rs:7203–7211`, `:7230–7232` say mio behaves identically; mio sends chunk by chunk and stops at the first failure (`:7234–7254`) |
 | D21 | Open | `recv_batch` rustdocs promise one callback per datagram (`runtime/io.rs:7076–7079`, `:7411–7413`); the loop counts queue entries and fans out GRO segments (`:7449–7460`) |
 | D22 | Open | release is queued on `udp_pending_replenish` (`runtime/io.rs:7398–7404`); mio still calls `to_vec()` (`backend/mio/event_loop.rs:1538`, `:1626`) |
-| D23 | Items 1 (CHANGELOG, README) and 2 fixed, #1006 and #1007; rest open | `CHANGELOG.md:36`, `README.md:124`; the `connect_unix` rustdoc (`runtime/io.rs:759–778`) still does not say it fails on mio (`handler.rs:3238–3243`); items 3 to 7 unchanged (e.g. `config.rs:1067`, `acceptor.rs:284`) |
+| D23 | The CHANGELOG statement found at 97597ea8 fixed by #1006 (`CHANGELOG.md:36`); item 1's README half and item 2 fixed by #1007 (`README.md:124`); rest open | the `connect_unix` rustdoc (`runtime/io.rs:759–778`) still does not say it fails on mio (`handler.rs:3238–3243`); items 3 to 7 unchanged (e.g. `config.rs:1067`, `acceptor.rs:284`) |
 | L1 | Open | `runtime/stream.rs` has no commits in the range; `poll_read` returns `Ok(0)` (`:126`, `:137`) |
 | L2 | Open | io_uring resolves `Ok(forwarded)` when the source `recv_finished()`, FIN or error (`runtime/io.rs:4161–4168`, `:4207`); mio records `Ok` at teardown (`backend/mio/event_loop.rs:1745–1748`) |
 | L3 | Open | `recv_ready` is level-triggered on `recv_buffered > 0` (`runtime/io.rs:4281–4283`) |
@@ -2177,9 +2177,9 @@ findings are unaffected.
 | L12 | Open | as F18 (`worker.rs:3335–3337`) |
 | L13 | Open | `DATAGRAMS_SENT` counted at submit (`backend/uring/driver.rs:3416–3418`) |
 | L14 | Open | each `udp_send_to` is its own SQE with no link or queue (`backend/uring/driver.rs:3342–3480`) |
-| L15 | Open | `runtime/io.rs:6866` still recommends `send_to` inside `with_datagram`; `docs/send-writer-design.md:314` says it has not been checked |
+| L15 | Open | `runtime/io.rs:6865–6866` still recommends sending, through `split`, from inside `with_datagram`; `docs/send-writer-design.md:314` says it has not been checked |
 | L16 | Open | the `setsockopt(SO_REUSEPORT)` result is discarded (`backend/uring/driver.rs:3188–3198`) |
-| L17 | Open, all four | `handle_connect` maps `EAGAIN` to `WouldBlock` (`backend/uring/event_loop.rs:4321`); `set_nodelay` on Unix descriptors (`backend/mio/event_loop.rs:637–639`); `from_utf8(..).unwrap_or("")` (`backend/sockaddr.rs:29–31`); mio `abort_connection` lacks the close check (as F7) |
+| L17 | Open, all four | `handle_connect` maps `EAGAIN` to `WouldBlock` (`backend/uring/event_loop.rs:4321`); `set_nodelay` on Unix descriptors (`backend/mio/event_loop.rs:637–639`); `from_utf8(..).unwrap_or("")` (`backend/sockaddr.rs:53–55`); mio `abort_connection` lacks the close check (as F7) |
 
 No owner decision on L1 to L9 or L11 to L17 is recorded in the docs, the
 CHANGELOG or the PR bodies in the range.
@@ -2187,13 +2187,15 @@ CHANGELOG or the PR bodies in the range.
 ### Totals at f03eb85d
 
 - Fixed since 97597ea8: F3, F4, F6, F27, F28, PL8, L10, F26's adds, D18's
-  comment, D23 items 1 (in part) and 2.
+  comment, and D23's CHANGELOG statement, the README half of item 1, and item 2.
 - No longer applies: F12, F13, D15 as written, and the plaintext halves of
   L4 and L5.
 - Still open, in whole or part: 16 confirmed (F7, F9, F10, F11, F15, F16,
   F17, F18, F19, F20, F21, F22, F23, F24, F25, F26's test name), 8
   plausible (PL1 to PL7, PL9), 21 documentation (D1 to D3, D5, D6, D8 to
   D14, D15's replacement sentence, D16 to D23) and 16 limitations (L1 to
-  L9, L11 to L17).
+  L9, L11 to L17). The documentation count includes the partly fixed D1, D5,
+  D18, D19 and D23; the 97597ea8 count of 18 left partly fixed items out, so
+  no documentation finding was reopened.
 - Needs a Linux run: the io_uring arm of F23, and whether a zero-copy or
   fixed-buffer `SEND_ZC` ever completes with 0 (PL6).
