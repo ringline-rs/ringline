@@ -63,24 +63,22 @@
 //!    completion back until `wait` or `poll` has returned the previous one. It
 //!    then posts the held-back one no later than the driver's next `wait` or
 //!    `poll`, whether or not the operation is waiting. A held-back completion
-//!    reports the first stop for room since the previous one, with `F_WAITED`.
-//!    If there was no stop, the backend may drop it, or post a count less than
-//!    the length without `F_WAITED`. Once a held-back completion that carries
-//!    `F_WAITED` is returned, if the operation has stopped at a count above the
-//!    one it reported, the backend posts, no later than the driver's next
-//!    `wait` or `poll`, a progress completion with `F_WAITED` and the count of
-//!    the operation's latest stop. So the count an operation waits at is
-//!    reported within three `wait`s or `poll`s of the stop. If the operation
-//!    finishes while a progress completion is held back, the backend drops the
-//!    held-back one and posts the final completion; a send queued behind the
-//!    operation during the dropped stop is then not marked as waited. Such a
-//!    backend has at most one progress completion and the final completion of
-//!    each operation posted and not returned, so a completion queue of twice
-//!    [`Limits::max_in_flight`] holds them. A stop that no progress completion
-//!    reports leaves no send of the operation unmarked: each send of the
-//!    operation unsettled at that stop was unsettled at the stop reported
-//!    before it, and each send queued before it is still queued when the driver
-//!    handles the next reported completion, if one follows.
+//!    reports, with `F_WAITED`, the operation's latest stop for room since the
+//!    previous one. If there was no stop, the backend may drop it, or post a
+//!    count less than the length without `F_WAITED`. So the count an operation
+//!    waits at is reported within two `wait`s or `poll`s of the stop. If the
+//!    operation finishes while a progress completion is held back, the backend
+//!    drops the held-back one and posts the final completion; a send queued
+//!    behind the operation during the dropped stop is then not marked as
+//!    waited. Such a backend has at most one progress completion and the final
+//!    completion of each operation posted and not returned, so a completion
+//!    queue of twice [`Limits::max_in_flight`] holds them. A stop that no
+//!    progress completion reports leaves no send of the operation unmarked:
+//!    each send of the operation unsettled at that stop was unsettled at the
+//!    stop reported before it or, if no stop was reported before it, is marked
+//!    by the final completion's `F_WAITED` (contract 7); and each send queued
+//!    before it is still queued when the driver handles the next reported
+//!    completion, if one follows.
 //! 5. Completions of different operations arrive in any order. Completions
 //!    of one operation arrive in order: its progress completions, then its
 //!    final one.
