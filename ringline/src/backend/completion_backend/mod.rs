@@ -45,13 +45,16 @@
 //!    operation: its buffers stay the backend's, it still counts against
 //!    [`Limits::max_in_flight`], and its final completion follows, with the
 //!    full length or an error. One operation's progress results strictly
-//!    increase and lie between 0 and the length, exclusive. An operation has
-//!    at most one progress completion that `wait` or `poll` has not yet
-//!    returned: a backend that writes more before that one is returned
-//!    raises its result instead of adding another. So the completions
-//!    waiting to be returned are at most the operations in flight plus the
-//!    sends among them. Bytes a progress completion reported were written,
-//!    also when the final completion is an error or `-ECANCELED`.
+//!    increase and lie between 0 and the length, exclusive. Bytes a progress
+//!    completion reported were written, also when the final completion is an
+//!    error or `-ECANCELED`. Each progress completion records where the
+//!    operation stopped, which `F_WAITED` marking uses (contract 7), so a
+//!    backend never raises the result of a progress completion it has
+//!    already queued. A backend that must bound the progress completions it
+//!    holds (a kernel ring with a fixed completion queue) posts no second
+//!    one for an operation while the first is unreturned, and once that one
+//!    is returned, posts the bytes written since, before the operation next
+//!    waits or with its final completion.
 //! 5. Completions of different operations arrive in any order. Completions
 //!    of one operation arrive in order: its progress completions, then its
 //!    final one.
@@ -82,8 +85,9 @@
 //!    than the first completion of its operation, progress or final, that
 //!    carries `F_WAITED`. `F_WAITED` on a progress completion means the
 //!    socket was full at some point before that completion. The mio driver
-//!    marks the queued sends that the progress completion did not settle; a
-//!    send it settled was taken whole before the operation stopped for room.
+//!    marks the queued sends that the progress completion did not settle. A
+//!    send it settled was taken whole before that stop; if it straddled an
+//!    earlier stop, the progress completion of that stop marked it.
 //! 8. After [`CompletionBackend::drain`] returns, no operation reads or
 //!    writes driver memory except the buffers of operations whose final
 //!    completion it has not returned; `drain` returns how many there are. A
@@ -281,9 +285,8 @@ pub(crate) const F_EOF: u32 = 1 << 1;
 /// Reserved: a zero-copy send's second completion, after which the driver
 /// may reuse the buffer. No backend sets it yet.
 pub(crate) const F_NOTIF: u32 = 1 << 2;
-/// Hint after a `Send` or `SendV`: the socket was full at some point before
-/// this completion, so the send waited for room. On a progress completion
-/// ([`F_PROGRESS`]) it says the socket was full before that completion. A
+/// Hint after a `Send` or `SendV`, progress or final: the socket was full
+/// at some point before this completion, so the send waited for room. A
 /// backend without
 /// [`Caps::SEND_WAITED`] may leave it unset. For such a backend the mio
 /// driver also infers the wait from an operation still in flight after a
@@ -294,27 +297,6 @@ pub(crate) const F_WAITED: u32 = 1 << 3;
 /// operation, more than any earlier progress result and less than the
 /// length. The final completion follows (contract 4).
 pub(crate) const F_PROGRESS: u32 = 1 << 4;
-
-/// Append `c` to `ready`, the completions a backend has not yet returned. A
-/// progress completion for an operation that already has one in `ready`
-/// replaces that one's result and adds its flags instead, so an operation has
-/// at most one progress completion waiting (contract 4). The progress is
-/// cumulative, so the later result covers the earlier.
-///
-/// The search stops at a final completion with the same `user_data`: a
-/// progress completion before it belongs to an earlier operation that used
-/// the same `user_data`.
-pub(crate) fn queue_completion(ready: &mut Vec<Completion>, c: Completion) {
-    if c.flags & F_PROGRESS != 0
-        && let Some(waiting) = ready.iter_mut().rev().find(|w| w.user_data == c.user_data)
-        && waiting.flags & F_PROGRESS != 0
-    {
-        waiting.result = c.result;
-        waiting.flags |= c.flags;
-        return;
-    }
-    ready.push(c);
-}
 
 /// Optional operations and hints a backend implements. A driver must not
 /// submit an operation, or rely on a hint, whose bit is absent.
@@ -401,7 +383,7 @@ pub(crate) trait CompletionBackend: Sized {
     /// # Safety
     ///
     /// Every pointer in `op` stays valid, and nothing else reads or writes
-    /// the memory it names, until the operation's completion is returned.
+    /// the memory it names, until the operation's final completion is returned.
     unsafe fn submit(&mut self, op: Op<Self::Fd>, user_data: u64) -> io::Result<()>;
 
     /// Send one datagram now, without waiting: `WouldBlock` when the socket
@@ -433,42 +415,4 @@ pub(crate) trait Wake: Clone + Send + Sync + 'static {
     /// Make the worker's current or next `wait` return. Never blocks.
     /// Harmless after the worker has exited.
     fn wake(&self);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn c(user_data: u64, result: i32, flags: u32) -> Completion {
-        Completion {
-            user_data,
-            result,
-            flags,
-        }
-    }
-
-    /// A second progress completion for an operation whose first is still
-    /// waiting raises that one's result and adds its flags, in place; other
-    /// completions and other operations' progress are appended.
-    #[test]
-    fn queue_completion_keeps_one_waiting_progress_per_operation() {
-        let mut ready = Vec::new();
-        queue_completion(&mut ready, c(1, 10, F_PROGRESS));
-        queue_completion(&mut ready, c(2, 5, 0));
-        queue_completion(&mut ready, c(3, 7, F_PROGRESS));
-        queue_completion(&mut ready, c(1, 30, F_PROGRESS | F_WAITED));
-        queue_completion(&mut ready, c(1, 40, 0));
-        // A later operation with the same `user_data`.
-        queue_completion(&mut ready, c(1, 2, F_PROGRESS));
-        assert_eq!(
-            ready,
-            [
-                c(1, 30, F_PROGRESS | F_WAITED),
-                c(2, 5, 0),
-                c(3, 7, F_PROGRESS),
-                c(1, 40, 0),
-                c(1, 2, F_PROGRESS),
-            ]
-        );
-    }
 }

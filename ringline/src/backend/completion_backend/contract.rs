@@ -205,25 +205,8 @@ fn wait_for<H: Harness>(
     let end = Instant::now() + DEADLINE;
     while !done(out) {
         assert!(Instant::now() < end, "timed out; completions: {out:?}");
-        let from = out.len();
         b.wait(out, Some(Duration::from_millis(10))).unwrap();
-        one_progress_per_operation(&out[from..]);
         pump(h, b);
-    }
-}
-
-/// Contract 4: the completions one `wait` or `poll` returns hold at most one
-/// progress completion per operation.
-fn one_progress_per_operation(returned: &[Completion]) {
-    for (i, c) in returned.iter().enumerate() {
-        assert!(
-            !is_progress(c)
-                || !returned[i + 1..]
-                    .iter()
-                    .any(|d| d.user_data == c.user_data && is_progress(d)),
-            "two progress completions for {} in one return: {returned:?}",
-            c.user_data
-        );
     }
 }
 

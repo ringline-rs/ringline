@@ -1703,8 +1703,8 @@ impl Driver {
         None
     }
 
-    /// Whether the sink's unwritten entries, queued and in flight, have
-    /// reached the cap that stops the source reading. Without this a slow
+    /// Whether the entries the sink holds, queued and in flight (settled
+    /// ones included), have reached the cap that stops the source reading. Without this a slow
     /// sink grows the queue without bound.
     pub(crate) fn forward_sink_full(&self, source: u32) -> bool {
         self.forward_conn[source as usize]
@@ -3853,6 +3853,53 @@ pub(crate) mod tests {
         let completions = take_completions(&mut driver);
         assert_eq!(completions.len(), 1);
         assert_eq!(completions[0].0, ids[1]);
+        let mut got = [0u8; 8];
+        client.read_exact(&mut got).expect("the client reads both");
+        assert_eq!(&got, b"headtail");
+    }
+
+    /// A send that straddles a stop for room is marked by that stop's
+    /// progress completion, and stays marked when a later progress
+    /// completion settles it. A backend that merged the two into the later
+    /// count would lose the mark (contract 4).
+    #[test]
+    fn a_send_straddling_an_earlier_stop_stays_marked() {
+        let config = test_config();
+        let (mut driver, _wake) = test_driver(&config);
+        let (conn_index, mut client) = attach_conn(&mut driver);
+        let idx = conn_index as usize;
+        let conn = token(&driver, conn_index);
+        let ids = bounded_ids(2);
+        driver
+            .make_ctx()
+            .send_awaited(conn, b"head", ids[0])
+            .expect("queued");
+        driver
+            .make_ctx()
+            .send_awaited(conn, b"tail", ids[1])
+            .expect("queued");
+        driver.submit_dirty_sends();
+        let SendSide::Send { slot } = driver.backend_conns[idx].send else {
+            panic!("a SendV in flight");
+        };
+        use crate::backend::completion_backend::{F_PROGRESS, F_WAITED};
+        assert!(
+            driver
+                .complete_send(slot, 2, F_PROGRESS | F_WAITED)
+                .is_none()
+        );
+        assert_eq!(driver.room_waited_sends, ids, "both were unsettled");
+        assert!(
+            driver
+                .complete_send(slot, 6, F_PROGRESS | F_WAITED)
+                .is_none()
+        );
+        let completions = take_completions(&mut driver);
+        assert_eq!(completions.len(), 1);
+        assert_eq!(completions[0].0, ids[0]);
+        assert_eq!(driver.room_waited_sends, ids, "marked once each");
+        assert!(pump_until_sent(&mut driver, conn_index).is_empty());
+        assert_eq!(take_completions(&mut driver).len(), 1);
         let mut got = [0u8; 8];
         client.read_exact(&mut got).expect("the client reads both");
         assert_eq!(&got, b"headtail");
