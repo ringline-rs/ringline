@@ -25,7 +25,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use ringline::{AsyncEventHandler, ConfigBuilder, Connection, RinglineBuilder};
@@ -68,6 +68,10 @@ type Outcome = (Result<bool, (io::ErrorKind, Option<i32>)>, Duration);
 
 static OUTCOMES: [Mutex<Option<Outcome>>; 3] = [const { Mutex::new(None) }; 3];
 
+/// When each case's connect started, so case 1's acceptor frees the slot a
+/// known time after the connect began rather than after the launch.
+static STARTED: [OnceLock<Instant>; 3] = [const { OnceLock::new() }; 3];
+
 struct Connector<const N: usize>;
 
 impl<const N: usize> AsyncEventHandler for Connector<N> {
@@ -76,6 +80,7 @@ impl<const N: usize> AsyncEventHandler for Connector<N> {
             let case = CASES[N];
             let path = PATHS[N].lock().unwrap().clone().unwrap();
             let t0 = Instant::now();
+            let _ = STARTED[N].set(t0);
             let result = match case.timeout {
                 Some(d) => {
                     let connect = ringline::connect_unix(&path).timeout(d).into_future();
@@ -224,23 +229,41 @@ fn full_backlog_with_timeout_times_out() {
 }
 
 /// With a 2 s timeout, a connect retried while the backlog is full succeeds
-/// once the listener accepts one queued connection, 100 ms in.
+/// once the listener accepts one queued connection, 100 ms after the connect
+/// started.
 #[test]
 fn full_backlog_with_timeout_connects_when_a_slot_frees() {
     let backlog = full_backlog(1);
     let accepted = std::thread::scope(|s| {
         let acceptor = s.spawn(|| {
-            std::thread::sleep(Duration::from_millis(100));
-            backlog.listener.accept().map(|(stream, _)| stream)
+            let bound = Instant::now() + Duration::from_secs(5);
+            let started = loop {
+                if let Some(t) = STARTED[1].get() {
+                    break *t;
+                }
+                assert!(Instant::now() < bound, "the connect never started");
+                std::thread::sleep(Duration::from_millis(1));
+            };
+            std::thread::sleep(
+                (started + Duration::from_millis(100)).saturating_duration_since(Instant::now()),
+            );
+            let accept_at = Instant::now();
+            (
+                accept_at,
+                backlog.listener.accept().map(|(stream, _)| stream),
+            )
         });
         let outcome = run::<1>(&backlog.path);
         (outcome, acceptor.join().unwrap())
     });
-    let ((outcome, elapsed), accept) = accepted;
+    let ((outcome, elapsed), (accept_at, accept)) = accepted;
     let _held = accept.expect("accept");
     assert_eq!(outcome, Ok(true), "after {elapsed:?}");
+    // The slot frees only once `accept` dequeues a connection, so the
+    // connect cannot have completed before `accept_at`.
+    let started = *STARTED[1].get().unwrap();
     assert!(
-        elapsed >= Duration::from_millis(90),
+        started + elapsed >= accept_at,
         "connected after {elapsed:?}, before the listener accepted"
     );
 }

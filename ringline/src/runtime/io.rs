@@ -780,10 +780,11 @@ pub fn connect(addr: SocketAddr) -> TcpConnect {
 /// io_uring nothing reports when a backlog slot frees. With a
 /// [`timeout`](UnixConnect::timeout), the connect is retried until the
 /// timeout runs out, with waits from 50 µs doubling to 10 ms, and then
-/// resolves [`TimedOut`](io::ErrorKind::TimedOut); it succeeds if the
-/// listener accepts before then. Without a timeout it resolves
-/// [`WouldBlock`](io::ErrorKind::WouldBlock) (`raw_os_error()` is `EAGAIN`) at
-/// once, and retrying is the caller's choice.
+/// resolves [`TimedOut`](io::ErrorKind::TimedOut). It can succeed once the
+/// listener accepts: retries run at most 10 ms apart, and a slot another
+/// client takes first is not reserved for this connect. Without a timeout it
+/// resolves [`WouldBlock`](io::ErrorKind::WouldBlock) (`raw_os_error()` is
+/// `EAGAIN`) at once.
 ///
 /// ```ignore
 /// let conn = connect_unix(path).await?;
