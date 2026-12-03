@@ -1464,10 +1464,13 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         let idx = udp_index as usize;
         let socket = &self.driver.udp_sockets[idx];
         let mut buf = [0u8; 65536];
+        // Errors read since the last datagram; see `udp_drain_action`.
+        let mut errors = 0u32;
 
         loop {
             match socket.recv_from(&mut buf) {
                 Ok((n, peer)) => {
+                    errors = 0;
                     metrics::UDP.increment(metrics::udp::DATAGRAMS_RECEIVED);
                     if self.executor.udp_recv_queues[idx].len()
                         >= self.executor.udp_recv_queue_capacity
@@ -1489,13 +1492,16 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                         self.executor.wake_udp_recv(udp_index);
                     }
                 }
-                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                // A connected socket reports an ICMP port-unreachable once,
-                // on the next recv, ahead of any datagram queued behind it.
-                // Stopping here would leave that datagram unread until
-                // another one arrives.
-                Err(ref e) if e.kind() == io::ErrorKind::ConnectionRefused => continue,
-                Err(_) => break,
+                Err(e) => match udp_drain_action(&e, errors) {
+                    DrainAction::Retry | DrainAction::Skip => {
+                        errors += 1;
+                        continue;
+                    }
+                    DrainAction::Stop => {
+                        log_udp_drain_error(udp_index, &e);
+                        break;
+                    }
+                },
             }
         }
     }
@@ -1511,6 +1517,8 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         // Hold a full coalesced datagram (~64 KiB) plus headroom.
         let mut buf = [0u8; 1 << 16];
         let mut control = [0u8; crate::backend::udp_gro::UDP_GRO_CMSG_LEN];
+        // Errors read since the last datagram; see `udp_drain_action`.
+        let mut errors = 0u32;
 
         loop {
             let mut name: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
@@ -1536,12 +1544,20 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                     Ok(n as usize)
                 }
             }) {
-                Ok(n) => n,
-                // A connected socket reports an ICMP port-unreachable once;
-                // read on to the datagrams behind it.
-                Err(e) if e.raw_os_error() == Some(libc::ECONNREFUSED) => continue,
-                // EWOULDBLOCK / EAGAIN ends the drain; other errors too.
-                Err(_) => break,
+                Ok(n) => {
+                    errors = 0;
+                    n
+                }
+                Err(e) => match udp_drain_action(&e, errors) {
+                    DrainAction::Retry | DrainAction::Skip => {
+                        errors += 1;
+                        continue;
+                    }
+                    DrainAction::Stop => {
+                        log_udp_drain_error(udp_index, &e);
+                        break;
+                    }
+                },
             };
             let peer = match crate::backend::sockaddr_to_socket_addr(&name, msg.msg_namelen) {
                 Some(p) => p,
@@ -2039,6 +2055,82 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     }
 }
 
+/// What a UDP drain loop does with a `recv_from` / `recvmsg` error.
+#[derive(Debug, PartialEq, Eq)]
+enum DrainAction {
+    /// End the drain.
+    Stop,
+    /// Repeat the receive: the call was interrupted before it took anything.
+    Retry,
+    /// Read on: the error reports an earlier event, not the state of the
+    /// socket, and datagrams may be queued behind it.
+    Skip,
+}
+
+/// Decides what a UDP drain does with `e`.
+///
+/// Readiness is edge-triggered, so ending a drain while datagrams are queued
+/// leaves them unread until another datagram arrives. A connected UDP socket
+/// reports a hard ICMP error once, on the next receive, and that receive takes
+/// no datagram (Linux clears `sk_err` as it reports it), so the drain skips
+/// the errnos Linux's `udp_err` and `__udp6_lib_err` set for one:
+/// `ECONNREFUSED` (port unreachable), `EHOSTUNREACH`, `ENETUNREACH`,
+/// `ENOPROTOOPT` (protocol unreachable), `EHOSTDOWN`, `ENONET` (Linux and
+/// Hermit),
+/// `EPROTO` (parameter problem), `EMSGSIZE` (fragmentation needed, with path
+/// MTU discovery on) and `EACCES` (IPv6 administratively prohibited). `EINTR`
+/// is retried. Any other error ends the drain: skipping a persistent error
+/// such as `EBADF` or `ENOMEM` would spin the worker.
+///
+/// `errors` counts the errors the drain has read since its last datagram.
+/// At [`MAX_DRAIN_ERRORS`] the drain ends whatever the error: each one-shot
+/// ICMP error needs its own ICMP message, so a longer run is an error the
+/// socket returns on every call, such as the `EACCES` a security module
+/// that denies the read returns from `security_socket_recvmsg`.
+fn udp_drain_action(e: &io::Error, errors: u32) -> DrainAction {
+    if e.kind() == io::ErrorKind::WouldBlock || errors >= MAX_DRAIN_ERRORS {
+        return DrainAction::Stop;
+    }
+    if e.kind() == io::ErrorKind::Interrupted {
+        return DrainAction::Retry;
+    }
+    match e.raw_os_error() {
+        Some(errno) if is_icmp_error(errno) => DrainAction::Skip,
+        _ => DrainAction::Stop,
+    }
+}
+
+/// Errors a UDP drain reads with no datagram between them before it ends;
+/// see [`udp_drain_action`].
+const MAX_DRAIN_ERRORS: u32 = 16;
+
+/// Whether `errno` is one a connected UDP socket reports for a hard ICMP
+/// error; see [`udp_drain_action`].
+fn is_icmp_error(errno: i32) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "hermit"))]
+    if errno == libc::ENONET {
+        return true;
+    }
+    matches!(
+        errno,
+        libc::ECONNREFUSED
+            | libc::EHOSTUNREACH
+            | libc::ENETUNREACH
+            | libc::ENOPROTOOPT
+            | libc::EHOSTDOWN
+            | libc::EPROTO
+            | libc::EMSGSIZE
+            | libc::EACCES
+    )
+}
+
+/// Logs the error that ended a UDP drain. `WouldBlock` is the normal end.
+fn log_udp_drain_error(udp_index: u32, e: &io::Error) {
+    if e.kind() != io::ErrorKind::WouldBlock {
+        log::warn!("udp socket {udp_index}: receive failed, drain stopped: {e}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     //! Event-loop tests for the bounded-send path.
@@ -2053,6 +2145,7 @@ mod tests {
     //! driver tests.
 
     use super::*;
+
     use crate::backend::completion_backend::F_WAITED;
     use crate::backend::mio::driver::tests::{
         attach_backend_conn, attach_backend_conn_with, attach_conn, token,
@@ -2061,6 +2154,48 @@ mod tests {
 
     use std::future::Future;
     use std::io::Read;
+
+    #[test]
+    fn udp_drain_action_by_errno() {
+        let os = |c: i32| io::Error::from_raw_os_error(c);
+        let udp_drain_action0 = |e: &io::Error| udp_drain_action(e, 0);
+        assert_eq!(udp_drain_action0(&os(libc::EWOULDBLOCK)), DrainAction::Stop);
+        assert_eq!(udp_drain_action0(&os(libc::EINTR)), DrainAction::Retry);
+        for c in [
+            libc::ECONNREFUSED,
+            libc::EHOSTUNREACH,
+            libc::ENETUNREACH,
+            libc::ENOPROTOOPT,
+            libc::EHOSTDOWN,
+            libc::EPROTO,
+            libc::EMSGSIZE,
+            libc::EACCES,
+        ] {
+            assert_eq!(udp_drain_action0(&os(c)), DrainAction::Skip, "errno {c}");
+        }
+        #[cfg(target_os = "linux")]
+        assert_eq!(udp_drain_action0(&os(libc::ENONET)), DrainAction::Skip);
+        // Persistent errors must stop the drain, not spin it.
+        for c in [libc::EBADF, libc::ENOTSOCK, libc::ENOMEM, libc::EINVAL] {
+            assert_eq!(udp_drain_action0(&os(c)), DrainAction::Stop, "errno {c}");
+        }
+        // A run of errors with no datagram between them ends the drain,
+        // whatever the errno: one the socket returns on every call would
+        // otherwise spin it.
+        let refused = os(libc::EACCES);
+        assert_eq!(
+            udp_drain_action(&refused, MAX_DRAIN_ERRORS - 1),
+            DrainAction::Skip
+        );
+        assert_eq!(
+            udp_drain_action(&refused, MAX_DRAIN_ERRORS),
+            DrainAction::Stop
+        );
+        assert_eq!(
+            udp_drain_action(&os(libc::EINTR), MAX_DRAIN_ERRORS),
+            DrainAction::Stop
+        );
+    }
 
     /// A handler that does nothing: these tests never accept a connection
     /// through the loop, they attach one directly.

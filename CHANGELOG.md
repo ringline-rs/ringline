@@ -1743,6 +1743,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- mio: the receive loop of a connected UDP bind stopped at the first receive
+  error other than `WouldBlock` and `ECONNREFUSED`. Readiness is
+  edge-triggered, so the datagrams queued behind a one-shot ICMP error
+  (host or network unreachable, protocol unreachable, fragmentation needed,
+  IPv6 administratively prohibited, as a firewall's reject sends) waited
+  until another datagram arrived. The loop now reads on past each errno
+  Linux reports for a hard ICMP error, retries `EINTR`, and stops on any
+  other error, or after 16 errors with no datagram between them, logging
+  the error at `warn`. Connected binds have been connected
+  on mio since #573, which is not released, so no release is affected.
+  (#1039)
+
 - A `Drop` that used a connection while its worker was exiting panicked
   with "called outside executor". A worker drops its remaining tasks after
   its driver is gone, so a value held by a connection's task whose `Drop`
