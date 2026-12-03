@@ -581,6 +581,30 @@ impl Default for Config {
 }
 
 impl Config {
+    /// The fixed-file-table slots the backend needs beyond the connection
+    /// slots: one per `udp_bind` socket, per NVMe device (io_uring only),
+    /// per fs file and per direct I/O file. Zero for a wholly absent
+    /// subsystem. Both the io_uring driver (which registers one fixed file
+    /// table per worker sized `max_connections + extra`) and the RLIMIT_NOFILE
+    /// check use this, so the two cannot drift.
+    ///
+    /// NVMe is io_uring-only: under mio the config is accepted but every NVMe
+    /// call fails with `Unsupported`, so no slots are reserved or held.
+    pub(crate) fn extra_fixed_file_slots(&self) -> u32 {
+        let udp = self.udp_bind.len() as u32;
+        let fs = self.fs.as_ref().map(|f| f.max_files as u32).unwrap_or(0);
+        let direct_io = self
+            .direct_io
+            .as_ref()
+            .map(|d| d.max_files as u32)
+            .unwrap_or(0);
+        #[cfg(has_io_uring)]
+        let nvme = self.nvme.as_ref().map(|n| n.max_devices as u32).unwrap_or(0);
+        #[cfg(not(has_io_uring))]
+        let nvme = 0u32;
+        udp + nvme + fs + direct_io
+    }
+
     /// Take the socket `launch` reserved for UDP bind `index`, if there is
     /// one and no worker has taken it yet.
     pub(crate) fn take_udp_reserved(&self, index: usize) -> Option<std::os::fd::OwnedFd> {
