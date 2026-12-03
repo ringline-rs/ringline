@@ -1254,8 +1254,9 @@ mod tests {
     /// its peer.
     const HARNESS_BUFFER: libc::c_int = 16 * 1024;
 
-    /// [`Harness::unsendable_len`] for [`MioHarness`]: far more than two
-    /// [`HARNESS_BUFFER`]s, doubled, hold. A few hundred KiB fill them
+    /// [`Harness::unsendable_len`] for [`MioHarness`]: far more than the
+    /// send buffer and the peer's receive buffer hold together, after the
+    /// kernel doubles each [`HARNESS_BUFFER`]. A few hundred KiB fill them
     /// (`small_buffered_pair`).
     const UNSENDABLE_LEN: usize = 4 << 20;
 

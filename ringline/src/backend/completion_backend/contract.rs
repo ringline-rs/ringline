@@ -173,9 +173,9 @@ fn progress(out: &[Completion], user_data: u64) -> Vec<i32> {
 }
 
 /// Contract 4 and 5 for the progress completions of the send `user_data`
-/// of `len` bytes, whose final completion is in `out`: their results
-/// strictly increase, lie between 0 and `len` exclusive, and come before
-/// the final completion.
+/// of `len` bytes, whose final completion is in `out`: their results do
+/// not decrease, are at least 0 and less than `len`, and come before the
+/// final completion.
 fn check_progress(out: &[Completion], user_data: u64, len: usize) {
     let (end, _) = find(out, user_data);
     let mut last = 0;
@@ -185,7 +185,7 @@ fn check_progress(out: &[Completion], user_data: u64, len: usize) {
         }
         assert!(i < end, "progress after the final completion: {out:?}");
         assert!(
-            c.result > last && (c.result as usize) < len,
+            c.result >= last && (c.result as usize) < len,
             "progress {} after {last}, of {len}",
             c.result
         );
@@ -364,7 +364,7 @@ pub(crate) fn recv_fills_the_submitted_buffer<H: Harness>(h: &mut H) {
 }
 
 /// `Send` and `SendV` complete with their full length, and the peer gets
-/// every byte in order. Their progress completions, if any, increase and
+/// every byte in order. Their progress completions, if any, do not decrease and
 /// come first (contract 4).
 pub(crate) fn send_is_never_short<H: Harness>(h: &mut H) {
     let data: Vec<u8> = (0..256 * 1024).map(|i| (i % 251) as u8).collect();

@@ -8,8 +8,9 @@
 //! completions, hold `Close` completions back for some polls, set the
 //! receive hints, and split sends into chunks internally. A stream holds at
 //! most `TestOptions::send_buffer` bytes the peer has not taken; a send
-//! that finds it full waits, reports its progress with `F_PROGRESS`, and
-//! carries `F_WAITED`. It reports `Caps::SEND_WAITED`.
+//! that finds it full waits. It reports each stop for room with a progress
+//! completion carrying `F_WAITED`, and the final completion carries
+//! `F_WAITED` too. It reports `Caps::SEND_WAITED`.
 //!
 //! It also checks the caller: `register`, `submit`, `wait` or `poll` after
 //! `drain`, and a drop with operations in flight and no `drain`, panic.
@@ -130,8 +131,12 @@ struct Pending {
     progress: usize,
     /// The `progress` of the last `F_PROGRESS` completion, 0 before one.
     reported: usize,
+    /// The last `F_PROGRESS` completion reported a stop for room.
+    reported_stop: bool,
     /// A send found the send buffer full.
     waited: bool,
+    /// The send's last step stopped for room.
+    stopped: bool,
     /// Polls left before a `Close` that has cancelled its peers completes.
     close_wait: Option<u32>,
 }
@@ -304,7 +309,8 @@ impl TestBackend {
                 }
                 let want = (len as usize - p.progress).min(chunk);
                 let n = want.min(send_buffer.saturating_sub(sent.len()));
-                p.waited |= n < want;
+                p.stopped = n < want;
+                p.waited |= p.stopped;
                 // SAFETY: as for `Recv`; the send only reads.
                 let src = unsafe { std::slice::from_raw_parts(buf.add(p.progress), n) };
                 sent.extend_from_slice(src);
@@ -323,7 +329,8 @@ impl TestBackend {
                 // slices, as many as the send buffer has room for.
                 let want = (total - p.progress).min(chunk);
                 let room_left = send_buffer.saturating_sub(sent.len());
-                p.waited |= room_left < want;
+                p.stopped = room_left < want;
+                p.waited |= p.stopped;
                 let mut skip = p.progress;
                 let mut room = want.min(room_left);
                 for v in iovs {
@@ -483,15 +490,18 @@ impl TestBackend {
                     });
                 }
                 None => {
-                    // A send that stopped short reports what it has written
-                    // (contract 4).
+                    // A send that stopped short reports what it has
+                    // written, and with `Caps::SEND_WAITED` every stop for
+                    // room, at the count where it stopped (contract 4).
                     let p = &mut pending[i];
-                    if p.progress > p.reported {
+                    let stopped = std::mem::take(&mut p.stopped);
+                    if p.progress > p.reported || (stopped && !p.reported_stop) {
                         p.reported = p.progress;
+                        p.reported_stop = stopped;
                         progress.push(Completion {
                             user_data: p.user_data,
                             result: p.progress as i32,
-                            flags: F_PROGRESS | if p.waited { F_WAITED } else { 0 },
+                            flags: F_PROGRESS | if stopped { F_WAITED } else { 0 },
                         });
                     }
                     i += 1;
@@ -592,7 +602,9 @@ impl CompletionBackend for TestBackend {
             op,
             progress: 0,
             reported: 0,
+            reported_stop: false,
             waited: false,
+            stopped: false,
             close_wait: None,
         });
         Ok(())
@@ -731,6 +743,60 @@ mod tests {
         assert_eq!(results, [(1, 10), (2, 0), (3, 4)]);
         assert_eq!(&back, b"2345");
         assert_eq!(b.last_region(fd), Some(RegionId::UNREGISTERED));
+    }
+
+    /// A send submitted while the send buffer is full stops before its
+    /// first byte, and reports that stop as progress 0 with `F_WAITED`, once
+    /// (contract 4, with `Caps::SEND_WAITED`).
+    #[test]
+    fn a_send_that_stops_before_its_first_byte_reports_progress_zero() {
+        let mut b = TestBackend::setup(&limits()).unwrap();
+        let fd = b.register(any_fd(), FdKind::Stream).unwrap();
+        let fill = vec![b'f'; SEND_BUFFER];
+        let more = *b"more";
+        let mut out = Vec::new();
+        // SAFETY: `fill` and `more` outlive the completions collected below.
+        unsafe {
+            b.submit(
+                Op::Send {
+                    fd,
+                    buf: fill.as_ptr(),
+                    len: fill.len() as u32,
+                },
+                1,
+            )
+            .unwrap();
+            b.poll(&mut out).unwrap();
+            b.submit(
+                Op::Send {
+                    fd,
+                    buf: more.as_ptr(),
+                    len: more.len() as u32,
+                },
+                2,
+            )
+            .unwrap();
+        }
+        b.poll(&mut out).unwrap();
+        b.poll(&mut out).unwrap();
+        let got: Vec<_> = out
+            .iter()
+            .map(|c| (c.user_data, c.result, c.flags))
+            .collect();
+        assert_eq!(
+            got,
+            [(1, SEND_BUFFER as i32, 0), (2, 0, F_PROGRESS | F_WAITED)]
+        );
+        assert_eq!(b.take_sent(fd).len(), SEND_BUFFER);
+        b.poll(&mut out).unwrap();
+        assert_eq!(
+            out[2],
+            Completion {
+                user_data: 2,
+                result: 4,
+                flags: F_WAITED
+            }
+        );
     }
 
     #[test]

@@ -265,10 +265,11 @@ pub(crate) struct ConnSendState {
     /// io_uring a send waited if an SQE of it came back short or with
     /// `EAGAIN` (`wait_for_room`); the sends queued behind it had not been
     /// submitted. On mio a send waited if it was unsettled in flight, or
-    /// queued, when a `Send` or `SendV` found the socket full: a completion
-    /// of the operation, progress or final, carried `F_WAITED`, or the
-    /// operation was submitted before a backend wait and still in flight
-    /// after it (`Driver::mark_waited`). `waited_entries` counts those
+    /// queued, when a `Send` or `SendV` stopped for room: a progress
+    /// completion of the operation carried `F_WAITED`, or the operation was
+    /// submitted before a backend wait and still in flight after it, or,
+    /// when neither marked the operation, its final completion carried
+    /// `F_WAITED` (`Driver::mark_stopped`). `waited_entries` counts those
     /// sends.
     pub room_waited: bool,
     /// A send since the last completion that settled an awaited send waited
@@ -279,7 +280,7 @@ pub(crate) struct ConnSendState {
     pub send_waited: bool,
     /// mio: how many sends at the front of the connection's sends were
     /// unsettled in flight, or queued, when a send last waited for room
-    /// (`Driver::mark_waited`); each that completes counts one off. Kept
+    /// (`Driver::mark_stopped`); each that completes counts one off. Kept
     /// only while the driver's `track_room_waits` is set.
     #[cfg(not(has_io_uring))]
     pub waited_entries: usize,
