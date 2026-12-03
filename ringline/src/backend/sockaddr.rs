@@ -51,10 +51,8 @@ pub(crate) fn sockaddr_to_peer_addr(
                     std::slice::from_raw_parts(sa.sun_path.as_ptr() as *const u8, path_len)
                 };
                 let end = bytes.iter().position(|&b| b == 0).unwrap_or(path_len);
-                let path = std::str::from_utf8(&bytes[..end]).unwrap_or("");
-                Some(crate::connection::PeerAddr::Unix(std::path::PathBuf::from(
-                    path,
-                )))
+                let path = unix_path_from_bytes(&bytes[..end]);
+                Some(crate::connection::PeerAddr::Unix(path))
             }
         }
         _ => None,
@@ -107,6 +105,21 @@ pub(crate) fn unix_path_to_sockaddr(
     let sa_ref = unsafe { &*sa };
     let offset = memoffset(sa_ref);
     Ok((offset + copy_len + 1) as u32)
+}
+
+/// Convert raw path bytes from a `sockaddr_un::sun_path` to a `PathBuf`.
+///
+/// On Unix, preserves non-UTF-8 bytes verbatim via `OsStr`.  On Hermit
+/// (no `std::os::unix`), falls back to the old UTF-8 lossy conversion.
+#[cfg(unix)]
+fn unix_path_from_bytes(bytes: &[u8]) -> std::path::PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    std::ffi::OsStr::from_bytes(bytes).to_os_string().into()
+}
+
+#[cfg(not(unix))]
+fn unix_path_from_bytes(bytes: &[u8]) -> std::path::PathBuf {
+    std::str::from_utf8(bytes).unwrap_or("").into()
 }
 
 /// Write a SocketAddr into a sockaddr_storage, return the address length.
@@ -170,6 +183,20 @@ mod unix_path_tests {
     fn max_path_len() -> usize {
         let sa: crate::sys::sockaddr_un = unsafe { std::mem::zeroed() };
         std::mem::size_of_val(&sa.sun_path) - 1
+    }
+
+    #[test]
+    fn unix_non_utf8_path_bytes_preserved() {
+        // A path containing 0xFF is valid on Linux (abstract or raw bytes
+        // in sun_path).  The old code would produce an empty PathBuf via
+        // from_utf8().unwrap_or("").  This test fails with the old code.
+        let raw = vec![0x7f, 0xff, 0x00, 0x41]; // non-UTF-8 sequence
+        let path = unix_path_from_bytes(&raw);
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            assert_eq!(path.as_os_str().as_bytes(), raw.as_slice());
+        }
     }
 
     #[test]
