@@ -395,9 +395,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             self.drain_send_completions();
             self.finalize_closes();
 
-            // 8a. The last send-capacity wake of the iteration. `wait_for_io`
-            // also wakes after a wait that completed only sends
-            // (`quiet_after_sends`). A copy-pool permit
+            // 8a. One send-capacity wake per iteration. A copy-pool permit
             // can come back at many points above — a send's completion (4),
             // a `clear_pending_sends` from an accept-time slot reuse (4), a
             // write error (4), a task's own send (6), or `finish_close`
@@ -405,7 +403,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             // those sets `capacity_released` rather than touching the
             // executor.
             //
-            // This call covers every release after that point, including
+            // This is the single point that covers all of them, including
             // both `drain_send_completions` call sites: it is the last
             // thing in the iteration, so `free_count()` is the final figure
             // and no release can slip past it into the blocking `poll` at
@@ -456,50 +454,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// `Recv` on since, wait up to `timeout` for completions and for the
     /// events of the driver's own sources, then handle the events and the
     /// completions, and mark the sends that waited for room.
-    ///
-    /// A send the socket takes whole completes inside the wait that submits
-    /// it, and `MioBackend::wait` returns it without polling unless the
-    /// previous wait also skipped its poll. When a wait handled only
-    /// successful send completions, or nothing, and `quiet_after_sends`
-    /// finds nothing left to do, this waits again for the rest of `timeout`,
-    /// up to `QUIET_REWAITS` more times. A pass that only queued sends then
-    /// takes one run loop pass.
     fn wait_for_io(&mut self, timeout: Duration) -> Result<(), crate::error::Error> {
-        const QUIET_REWAITS: usize = 4;
-        let deadline = Instant::now() + timeout;
-        let mut rewaits = 0;
-        while self.wait_for_io_once(deadline.saturating_duration_since(Instant::now()))? {
-            if rewaits == QUIET_REWAITS || Instant::now() >= deadline {
-                break;
-            }
-            rewaits += 1;
-        }
-        Ok(())
-    }
-
-    /// After a wait that handled only `Send` and `SendV` completions that
-    /// succeeded, or none, with no event of the driver's own sources:
-    /// deliver the sends they settled and announce released copy-pool
-    /// capacity, as the rest of the pass would, and return whether that
-    /// woke no task and left no close, forward or worker shutdown to handle.
-    fn quiet_after_sends(&mut self) -> bool {
-        if !self.driver.pending_closes.is_empty()
-            || !self.driver.forward_resume.is_empty()
-            || self.driver.shutdown_local
-            || self.driver.shutdown_flag.load(Ordering::Relaxed)
-        {
-            return false;
-        }
-        self.deliver_settled_sends();
-        self.wake_capacity_if_released();
-        self.executor.collect_wakeups();
-        self.executor.ready_queue.is_empty()
-    }
-
-    /// One wait of [`wait_for_io`](Self::wait_for_io). Returns whether it
-    /// handled only successful send completions, or none, and they left
-    /// nothing to do (`quiet_after_sends`).
-    fn wait_for_io_once(&mut self, timeout: Duration) -> Result<bool, crate::error::Error> {
         self.driver.submit_dirty_sends();
         self.driver.arm_hangups();
         let mut submitted = std::mem::take(&mut self.driver.sends_submitted);
@@ -525,7 +480,6 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         let mut event_list = std::mem::take(&mut self.event_list);
         event_list.clear();
         self.driver.backend.take_raw_events(&mut event_list);
-        let had_events = !event_list.is_empty();
 
         for (token, r) in event_list.drain(..) {
             let (readable, writable) = (r.readable, r.writable);
@@ -584,10 +538,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         }
         self.event_list = event_list;
 
-        let mut sends_only = !had_events;
         for completion in completions.drain(..) {
-            sends_only &=
-                completion.result >= 0 && decode_user_data(completion.user_data).0 == UD_SEND;
             self.handle_completion(completion);
         }
         self.completions = completions;
@@ -596,7 +547,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         if self.driver.sends_submitted.is_empty() {
             self.driver.sends_submitted = submitted;
         }
-        Ok(sends_only && self.quiet_after_sends())
+        Ok(())
     }
 
     /// Drain the wake pipe and re-register for the next event.
@@ -1815,10 +1766,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     }
 
     /// Wake the send-capacity FIFO head if any copy-pool permit came back
-    /// this iteration, and clear the flag. Called at the end of the run loop
-    /// (step 8a), and by `quiet_after_sends` after a wait that completed only
-    /// sends; see the step 8a call site for why the end of the loop and not
-    /// inside [`drain_send_completions`](Self::drain_send_completions).
+    /// this iteration, and clear the flag. Called once, as the last thing in
+    /// the run loop; see the call site for why that point and not inside
+    /// [`drain_send_completions`](Self::drain_send_completions).
     ///
     /// Separate from the loop body so the tests can drive it directly.
     ///
@@ -2872,87 +2822,8 @@ mod tests {
         assert!(buf.iter().all(|&b| b == b'q'));
     }
 
-    /// A wait whose only completion is a send nobody awaits, which wakes no
-    /// task, waits again for the rest of its timeout (`quiet_after_sends`)
-    /// instead of returning for a pass with nothing to do. The control: a
-    /// bounded send's completion wakes its sender and returns a permit that
-    /// a capacity waiter needs, so the wait returns at once.
-    #[test]
-    fn a_wait_that_only_completes_a_send_waits_out_its_timeout() {
-        let config = test_config();
-        let timeout = Duration::from_millis(300);
-
-        let (mut el, _wake) = test_loop(&config);
-        let (conn_index, mut client) = attach_conn(&mut el.driver);
-        let conn = token(&el.driver, conn_index);
-        el.driver.make_ctx().send(conn, b"hello").expect("queued");
-        let start = Instant::now();
-        el.wait_for_io(timeout).expect("wait_for_io");
-        assert!(
-            start.elapsed() >= timeout - Duration::from_millis(50),
-            "returned after {:?} with nothing to do",
-            start.elapsed()
-        );
-        assert!(!el.driver.sends_outstanding(conn_index as usize));
-        let mut got = [0u8; 5];
-        client.read_exact(&mut got).expect("the client reads it");
-        assert_eq!(&got, b"hello");
-
-        let (mut el, _wake) = test_loop(&config);
-        let (conn_index, _client) = attach_conn(&mut el.driver);
-        let conn = token(&el.driver, conn_index);
-        let head_task = parked_standalone(&mut el.executor);
-        el.executor
-            .enqueue_send_capacity(conn_index, conn.generation, 4, head_task);
-        let task = parked_standalone(&mut el.executor);
-        let id = el
-            .executor
-            .enqueue_send_capacity(conn_index, conn.generation, 1, task);
-        el.driver
-            .make_ctx()
-            .send_bounded(conn, b"one slot", id)
-            .expect("admitted");
-        el.executor.mark_send_submitted(id);
-        let start = Instant::now();
-        el.wait_for_io(timeout).expect("wait_for_io");
-        assert!(
-            start.elapsed() < Duration::from_millis(150),
-            "the woken waiter was held for {:?}",
-            start.elapsed()
-        );
-        assert_eq!(
-            el.executor.ready_queue,
-            vec![task, head_task],
-            "the sender and the capacity waiter are woken"
-        );
-    }
-
-    /// A wait whose only completion is the last send of a connection whose
-    /// close waits for its sends returns at once, so the rest of the pass
-    /// finishes the close (`quiet_after_sends` checks `pending_closes`).
-    #[test]
-    fn a_wait_that_completes_a_closing_connections_send_returns() {
-        let config = test_config();
-        let (mut el, _wake) = test_loop(&config);
-        let (conn_index, _client) = attach_conn(&mut el.driver);
-        let conn = token(&el.driver, conn_index);
-        el.driver.make_ctx().send(conn, b"bye").expect("queued");
-        el.driver.close_connection(conn_index);
-        assert!(el.driver.pending_closes.contains(&conn_index));
-        let start = Instant::now();
-        el.wait_for_io(Duration::from_millis(300))
-            .expect("wait_for_io");
-        assert!(
-            start.elapsed() < Duration::from_millis(150),
-            "the close was held for {:?}",
-            start.elapsed()
-        );
-        assert!(!el.driver.sends_outstanding(conn_index as usize));
-    }
-
-    /// Permits returned by the driver wake the capacity head once per
-    /// `wake_capacity_if_released` call, not once per released permit. The
-    /// driver records the release and wakes nothing itself.
+    /// Permits returning during an iteration wake the capacity head exactly
+    /// once, at the end of the iteration — not once per released permit.
     ///
     /// "Once" is counted at the source (`Executor::send_capacity_wakes`),
     /// not inferred from `ready_queue.len()`: `wake_task` pushes only on a
@@ -2995,12 +2866,9 @@ mod tests {
         assert!(event_loop.executor.ready_queue.is_empty());
 
         // Both sends reach the socket in one `SendV`: two permits come back.
-        // The driver-level pump, since `wait_for_io` itself announces the
-        // capacity when a wait leaves only settled sends (`quiet_after_sends`).
-        assert!(
-            crate::backend::mio::driver::tests::pump_until_sent(&mut event_loop.driver, conn_index)
-                .is_empty()
-        );
+        pump_until(&mut event_loop, |el| {
+            !el.driver.sends_outstanding(conn_index as usize)
+        });
         assert_eq!(event_loop.driver.send_copy_pool.free_count(), 4);
         assert!(
             event_loop.driver.capacity_released,
