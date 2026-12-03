@@ -189,7 +189,10 @@ impl Wake for MioWaker {
         // drained still sees it. A read-modify-write, not a store: when two
         // threads wake the worker, the second one's write then continues the
         // first one's release sequence, so the worker's acquire swap that
-        // reads it makes both wakers' earlier writes visible.
+        // reads it makes both wakers' earlier writes visible. The acquire half
+        // pairs with the release half of `wait`'s swaps: when this swap
+        // follows the worker's pre-poll swap, the notify write below comes
+        // after the drain in `advance_dirty`.
         self.woken.swap(true, Ordering::AcqRel);
         // An error leaves the wait to end at its timeout; there is no one
         // to report it to.
