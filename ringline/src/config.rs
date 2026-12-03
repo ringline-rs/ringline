@@ -590,6 +590,7 @@ impl Config {
     ///
     /// NVMe is io_uring-only: under mio the config is accepted but every NVMe
     /// call fails with `Unsupported`, so no slots are reserved or held.
+    #[cfg_attr(target_os = "hermit", allow(dead_code))]
     pub(crate) fn extra_fixed_file_slots(&self) -> u32 {
         let udp = self.udp_bind.len() as u32;
         let fs = self.fs.as_ref().map(|f| f.max_files as u32).unwrap_or(0);

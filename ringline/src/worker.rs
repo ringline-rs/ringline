@@ -2654,14 +2654,14 @@ impl RinglineBuilder {
 
 /// Ensure RLIMIT_NOFILE is high enough for the backend's file slots.
 ///
-/// On io_uring, each worker calls `register_files_sparse(max_connections +
-/// extra)`, where `extra` is [`Config::extra_fixed_file_slots`] — the kernel
-/// checks `nr_args > rlimit(RLIMIT_NOFILE)` per call, per ring, so connections
-/// and extra slots live in fixed-file tables, not real fds, and the limit
-/// does not scale with the worker count. On mio, every connection, UDP
-/// socket and fs/direct I/O file holds a REAL fd in each worker, so both scale
-/// with the worker count. We only need headroom for ring fds, eventfds, the
-/// listen socket, stdin/stdout/stderr, etc.
+/// On io_uring, connections and the extra slots
+/// ([`Config::extra_fixed_file_slots`]) live in each worker's fixed file
+/// table, not in real fds. Each worker registers `max_connections + extra`
+/// slots and the kernel checks that count against RLIMIT_NOFILE per ring, so
+/// the requirement does not scale with the worker count. On mio each of these
+/// holds a real fd in every worker, so the requirement scales with the worker
+/// count. Both add headroom for ring fds, eventfds, the listen socket and
+/// stdio.
 fn ensure_nofile_limit(
     config: &crate::config::Config,
     num_workers: usize,
@@ -2717,6 +2717,7 @@ fn ensure_nofile_limit(
 /// in each worker's fixed file table, and the kernel checks the limit per
 /// table, so neither scales with the worker count. On mio they are real
 /// descriptors held in each worker.
+#[cfg_attr(target_os = "hermit", allow(dead_code))]
 fn nofile_requirement(config: &crate::config::Config, num_workers: usize) -> u64 {
     let conn_fds = config.max_connections as u64;
     let extra_slots = config.extra_fixed_file_slots() as u64;
@@ -2732,6 +2733,7 @@ fn nofile_requirement(config: &crate::config::Config, num_workers: usize) -> u64
 /// any extra slots the caller has already scaled by the worker count), plus
 /// per-worker overhead (ring fd, eventfd, transient socket fds) and global
 /// overhead (listen socket, stdio, misc).
+#[cfg_attr(target_os = "hermit", allow(dead_code))]
 fn required_nofile(conn_fds: u64, extra_slots: u64, num_workers: usize) -> u64 {
     const PER_WORKER_OVERHEAD: u64 = 8;
     const GLOBAL_OVERHEAD: u64 = 64;
@@ -5033,33 +5035,15 @@ mod nofile_tests {
     }
 
     #[test]
-    fn required_nofile_io_uring_case_counts_extra_slots() {
-        // The issue's case: 1 worker, 16000 connections, 64 fs files, 16 UDP
-        // sockets. The io_uring driver registers
-        // max_connections + udp + fs (+ nvme) = 16080 slots per ring, so the
-        // limit must clear the registration plus overhead.
+    fn nofile_requirement_covers_the_issue_s_table() {
+        // #1031: 1 worker, 16000 connections, 64 fs files, 16 UDP sockets.
+        // The io_uring driver registers 16000 + 16 + 64 = 16080 slots.
         let config = nofile_builder(16000, 16, 64).build().unwrap();
-        let extra = config.extra_fixed_file_slots() as u64;
-        assert_eq!(extra, 16 + 64, "udp + fs slots");
-        // io_uring: connections are per-ring table slots, not real fds.
-        let required = required_nofile(config.max_connections as u64, extra, 1);
-        let registered = config.max_connections + config.extra_fixed_file_slots();
-        assert!(
-            required >= registered as u64,
-            "required {required} must cover registering {registered} slots"
-        );
-        assert_eq!(required, 16000 + 80 + 8 + 64);
-    }
-
-    #[test]
-    fn required_nofile_io_uring_default_fs_counts_extra_slots() {
-        // Default fs (64 files), no UDP, one worker: the check must cover
-        // the driver's table size, not just the connection count.
-        let config = nofile_builder(16000, 0, 64).build().unwrap();
-        let extra = config.extra_fixed_file_slots() as u64;
-        assert_eq!(extra, 64);
-        let required = required_nofile(config.max_connections as u64, extra, 1);
-        assert!(required >= (16000u32 + 64) as u64);
+        let required = nofile_requirement(&config, 1);
+        let registered = (config.max_connections + config.extra_fixed_file_slots()) as u64;
+        assert_eq!(registered, 16080);
+        assert!(required >= registered, "required {required} < {registered}");
+        assert_eq!(required, 16080 + 8 + 64);
     }
 
     #[test]
@@ -5074,20 +5058,16 @@ mod nofile_tests {
     }
 
     #[test]
-    fn required_nofile_mio_multi_worker_scales_extra_slots() {
-        // mio: every connection and every extra slot (udp/fs/direct I/O) is a
-        // real descriptor in each worker, so both scale with the worker count.
-        let config = nofile_builder(100, 2, 3)
-            .direct_io(crate::direct_io::DirectIoConfig::default().max_files(3))
+    fn nofile_requirement_counts_direct_io_files() {
+        let config = nofile_builder(100, 0, 3)
+            .direct_io(crate::direct_io::DirectIoConfig::default().max_files(5))
             .build()
             .unwrap();
-        let extra_per_worker = config.extra_fixed_file_slots() as u64;
-        assert_eq!(extra_per_worker, 2 + 3 + 3, "udp + fs + direct I/O");
-        let workers = 4usize;
-        let conn_fds = config.max_connections as u64 * workers as u64;
-        let extra_slots = extra_per_worker * workers as u64;
-        let required = required_nofile(conn_fds, extra_slots, workers);
-        assert_eq!(required, 400 + 32 + 32 + 64);
+        let required = nofile_requirement(&config, 2);
+        #[cfg(has_io_uring)]
+        assert_eq!(required, 100 + 3 + 5 + 2 * 8 + 64);
+        #[cfg(not(has_io_uring))]
+        assert_eq!(required, 2 * (100 + 3 + 5) + 2 * 8 + 64);
     }
 
     #[test]
