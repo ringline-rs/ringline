@@ -1,0 +1,101 @@
+# What `connect_unix` resolves to on io_uring when the listener's backlog is
+# full (L17.1 in docs/journal/2026-11-send-recv-paradigms-audit.md).
+#
+# Runs ringline/tests/unix_connect_backlog.rs, an #[ignore]d probe that prints
+# RESULT lines and asserts nothing. A std UnixListener with backlog 1 never
+# accepts; a ringline worker makes four connect_unix calls in turn, each under
+# ringline::timeout of 2 s, holding the earlier connections and keeping a
+# timed-out connect's future alive. A plain nonblocking connect(2) to the same
+# listener is the control. Then the listener accepts one connection, and then
+# everything queued, and the probe records which pending connects complete.
+#
+#   CTX=$(systemslab context new --name "ringline L17.1 connect_unix full backlog" \
+#     --description-file desc.md --output-format short)
+#   systemslab artifact upload ringline/tests/unix_connect_backlog.rs --context "$CTX"
+#   systemslab submit experiments/unix-connect-backlog.toml --context "$CTX" \
+#     -p image=<image> -p probe_artifact=<artifact id>
+#
+# The probe file is staged as an artifact because the task branch is not
+# pushed; the job clones {ref}, a commit the remote has, and copies it in.
+#
+# Prediction, written before the first run (2026-12-03), from reading
+# io_uring/net.c `io_connect` and net/unix/af_unix.c `unix_stream_connect`:
+# connects 1 and 2 complete (`unix_recvq_full` tests queue length > backlog).
+# Connect 3 meets a full queue; with O_NONBLOCK the kernel returns -EAGAIN,
+# io_connect returns -EAGAIN to io_uring, which arms a POLLOUT poll on the
+# connecting socket. An unconnected AF_UNIX socket polls writable at once, so
+# the request is reissued; I expect io_uring to stop re-arming a poll it has
+# already armed once and punt to io-wq, where the socket's own O_NONBLOCK makes
+# the connect return -EAGAIN as the CQE result. So: outcome (a), connects 3
+# and 4 resolve Err WouldBlock (errno 11) within milliseconds, on both kernels,
+# the control also returns EAGAIN, and nothing is pending when the listener
+# accepts. Outcome (b) (a wait until the 2 s timeout) or (c) (a wait that ends
+# when a slot is accepted) refutes this; so does a large cpu_ms during the
+# 2 s, which would mean io_uring re-arms the poll in a loop.
+
+name = "unix connect backlog on {image}"
+
+[params]
+image = "debian-13-6.12"
+ref = "4004913f28918c6a96ccd66302fa9260a5a70016"
+repo = "https://github.com/brayniac/ringline"
+probe_artifact = "set-me"
+
+[[jobs]]
+name = "vm"
+tags = ["validation"]
+
+[[jobs.steps]]
+uses = "anvil-vm"
+
+[jobs.steps.with]
+shape = "z4.c"
+image = "{image}"
+slots = 1
+memory_gib = 8
+ports = 0
+gpu = false
+boot_timeout = 600
+payload_timeout = 3600
+upload = true
+inputs = [{ artifact = "{probe_artifact}", name = "unix_connect_backlog.rs", dest = "/home/anvil" }]
+artifacts = ["/home/anvil/run.log"]
+payload = '''
+set -o pipefail
+echo 1 > /home/anvil/status
+{
+  cat /etc/anvil-instance.json 2>/dev/null; echo
+  echo "== guest =="; uname -r; nproc; grep PRETTY /etc/os-release
+  if ! command -v cc >/dev/null || ! command -v git >/dev/null; then
+    sudo apt-get update -qq
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential git curl >/dev/null
+  fi
+  if ! command -v cargo >/dev/null; then
+    curl -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal
+    . "$HOME/.cargo/env"
+  fi
+  rustc -V
+  sysctl kernel.io_uring_disabled 2>/dev/null
+  # A test binary needs a generous RLIMIT_NOFILE, and on kernels that charge
+  # rings to RLIMIT_MEMLOCK the default 8 MiB is too low (CLAUDE.md). This
+  # group is a subshell of the pipeline, so raise its limits, not $$.
+  sudo prlimit --pid $BASHPID --memlock=unlimited:unlimited --nofile=65536:65536 || exit 1
+  ulimit -n; ulimit -l
+  git clone -q {repo} "$HOME/src" || { echo "CLONE FAILED"; exit 1; }
+  cd "$HOME/src" && git checkout -q {ref} || { echo "CHECKOUT FAILED"; exit 1; }
+  git log --oneline -1
+  cp /home/anvil/unix_connect_backlog.rs ringline/tests/ || { echo "NO PROBE"; exit 1; }
+  sha256sum ringline/tests/unix_connect_backlog.rs
+  # A mio build would not run the code under test: connect_unix is
+  # unimplemented there.
+  cargo build --locked -q -p ringline-bench --bin bench-server || { echo "BUILD FAILED"; exit 1; }
+  backend=$(./target/debug/bench-server --print-backend)
+  echo "backend=$backend"
+  [ "$backend" = "io_uring" ] || { echo "BACKEND MISMATCH"; exit 1; }
+  cargo test --locked -p ringline --test unix_connect_backlog -- --ignored --nocapture --test-threads=1 > /home/anvil/probe.out 2>&1
+  echo "probe_rc=$?"
+  grep -E "RESULT|test result|panicked" /home/anvil/probe.out
+  grep -q "test result: ok. 1 passed" /home/anvil/probe.out && echo 0 > /home/anvil/status
+} 2>&1 | tee /home/anvil/run.log
+exit "$(cat /home/anvil/status)"
+'''
