@@ -44,11 +44,10 @@
 //!    safe only for `MioBackend`, whose descriptors stay open until it runs
 //!    their `Close`; the driver drops its copy of the descriptor when it
 //!    submits the `Close`.
-//! 7. [`F_MORE`] and [`F_EOF`] are hints a backend is free never to set.
-//!    [`F_WAITED`] is a hint for a backend without [`Caps::SEND_WAITED`],
-//!    which is free never to set it. A `Recv` that returns 0 is the
-//!    authoritative end of stream, and the driver is correct without the
-//!    hints. Without `F_WAITED`, `SendCompletion::waited_for_room` misses
+//! 7. [`F_MORE`] and [`F_EOF`] are hints a backend is free never to set. A
+//!    backend without [`Caps::SEND_WAITED`] is free never to set
+//!    [`F_WAITED`]. A `Recv` that returns 0 is the authoritative end of
+//!    stream, and the driver is correct without `F_MORE` and `F_EOF`. Without `F_WAITED`, `SendCompletion::waited_for_room` misses
 //!    a send that found the socket full and completed within the same
 //!    backend wait. A backend that sets `F_WAITED` on every `Send` and
 //!    `SendV` that waited for room may report `Caps::SEND_WAITED`, and the

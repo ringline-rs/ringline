@@ -641,10 +641,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `shutdown_write`, after `abort`, or after a send failed.
 - **Breaking:** mio: an awaited send resolves, and a bounded send returns
   its copy-pool permit, once the whole write that carries it is in the
-  socket. A write carries up to 1024 queued sends. Before, each send
-  resolved when its own last byte was written, as it still does on
-  io_uring. A task that awaits a send queued ahead of a send larger than
-  the socket buffers waits until the peer reads the larger one.
+  socket. A connection has one write in flight at a time. A write carries
+  the sends queued when it is submitted, up to 1024. Sends queued while a
+  write is in flight go in the next write. Before, each send resolved and
+  returned its permit when its own last byte was written. On io_uring each
+  send still resolves when its own last byte is written. An awaited send
+  stays pending while the sends behind it in the same write do not fit in
+  the socket's send buffer. It resolves once the peer has read enough for
+  them to fit, and never if the peer stops reading.
 - mio: at worker exit, the queued sends the sockets have room for are
   written before the connections close.
 
