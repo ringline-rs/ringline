@@ -1747,6 +1747,50 @@ reading otherwise.
     would resolve `WouldBlock` before `d` if the kernel completes the
     connect with `-EAGAIN` (`uring/event_loop.rs:3609–3661`,
     `config.rs:784–785`). Not run.
+
+    Measured 2026-12-03 (RINGLINE-35; owner decision of the same day:
+    measure before choosing a mapping). The probe is
+    `ringline/tests/unix_connect_backlog.rs` (`#[ignore]`d, prints `RESULT`
+    lines, asserts nothing), run by `experiments/unix-connect-backlog.toml`
+    at 4004913f in SystemsLab context `01a23d6b-cbc6-7021-2c2c-5a254bcee492`.
+    A std `UnixListener` re-listened with backlog 1 never accepts; one
+    worker makes four `connect_unix` calls in turn, each under
+    `ringline::timeout` of 2 s through a pinned future, so a connect still
+    pending at the timeout would be kept and polled again after the
+    listener accepts. A plain nonblocking `connect(2)` to the same listener
+    is the control. The prediction, committed in the spec before the first
+    run (af525ef7), was outcome (a): connects 3 and 4 resolve `WouldBlock`
+    within milliseconds and nothing is pending at the accepts; (b) a wait to
+    the 2 s timeout, or (c) a wait ended by an accept, would refute it.
+
+    | Kernel (image) | Experiment | Connects 1, 2 | Connects 3, 4 | Control | Pending at accepts |
+    | --- | --- | --- | --- | --- | --- |
+    | 6.8.0-142-generic (`ubuntu-24.04-6.8`) | `01a23d6d-7d0c-713c-0767-86174ad746d2` | Ok, 0 ms | `Err(WouldBlock)`, errno 11, 0 ms | `EAGAIN` | none |
+    | 6.12.116+deb13-amd64 (`debian-13-6.12`) | `01a23d6b-e02c-7142-7d92-a2a9c5504354` | Ok, 0 ms | `Err(WouldBlock)`, errno 11, 0 ms | `EAGAIN` | none |
+    | 7.3.4-mainline (`debian-13-7.3-mainline`) | `01a23d6b-e233-7161-04c3-b6a774e7ef16` | Ok, 0 ms | `Err(WouldBlock)`, errno 11, 0 ms | `EAGAIN` | none |
+
+    Outcome (a) on all three kernels, one run each: `IORING_OP_CONNECT`
+    posts `-EAGAIN` at once, the connect never waits, so a `.timeout(d)` on
+    it never comes into play, and process CPU during each failed connect was
+    at most 0.5 ms (no poll re-arm loop). The listener accepted the two
+    completed connections and no others. Not observed: whether io_uring
+    posts the `-EAGAIN` from its inline issue or after a poll arm and a punt
+    to io-wq; the prediction's account of that path is from reading and the
+    result does not distinguish them. The probe's timeout and
+    pending-then-complete branches never ran, so they are untested.
+
+    Recommendation: keep the errno passthrough and document it on
+    `connect_unix`: a full backlog resolves at once with `WouldBlock`
+    (`raw_os_error() == Some(EAGAIN)`), independent of `.timeout`, and the
+    caller retries with backoff. Evidence: the result is immediate on every
+    kernel run, so there is no hang for a mapping to fix; it is what
+    `connect(2)` returns for the same state (the control); and tokio 1.54's
+    `UnixStream::connect` returns the same error, since mio's
+    `connect_addr` (`sys/unix/uds/stream.rs`) passes any errno but
+    `EINPROGRESS` through. Mapping to `ConnectionRefused` would lose the
+    raw errno, because an `io::Error`'s kind is derived from its errno, and
+    would make a full backlog look the same as a missing listener. The
+    mapping is unchanged by this measurement.
   - With `tcp_nodelay` set (the default), mio calls `set_nodelay` on an
     accepted Unix descriptor and ignores the result
     (`mio/event_loop.rs:516–518`).
