@@ -680,6 +680,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   instead of a pipe, so each worker holds two descriptors fewer (the pipe's
   ends), and the worker makes no `read()` per wake on epoll or kqueue.
   `Runtime::worker_wake_handle` is unchanged.
+- mio: a UDP socket reads one datagram per pass of the worker's loop, where
+  it read every waiting datagram on each readable event. Datagrams beyond
+  `udp_recv_queue_capacity` are still dropped and counted. Because the
+  worker reads one datagram per socket per pass, a burst larger than the
+  socket's kernel receive buffer that arrives while the worker is busy is
+  more likely to be dropped by the kernel, and those drops are not counted.
+  The receive
+  buffer is 64 KiB per socket, allocated at launch, instead of on the stack.
+  After a receive error that is not a one-shot ICMP error or `EINTR`, and
+  at the next error after 16 one-shot ICMP errors or `EINTR`s in a row, the
+  socket's next receive waits 10 ms, where the socket was read again at its
+  next readable event. A socket's failed receives are logged at most once a
+  second.
+- mio: `SendHalf::send_buffer_size` resolves in the worker's next pass,
+  where it resolved on its first poll; the value is still read from the
+  socket when the future is first polled.
 
 - **Breaking:** mio: a plaintext TCP or Unix connection reads only while a
   read is parked (`with_data`, `with_bytes`, `recv_ready`, a `ConnStream`
@@ -1771,10 +1787,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   edge-triggered, so the datagrams queued behind a one-shot ICMP error
   (host or network unreachable, protocol unreachable, fragmentation needed,
   IPv6 administratively prohibited, as a firewall's reject sends) waited
-  until another datagram arrived. The loop now reads on past each errno
-  Linux reports for a hard ICMP error, retries `EINTR`, and stops on any
-  other error, or after 16 errors with no datagram between them, logging
-  the error at `warn`. Connected binds have been connected
+  until another datagram arrived. The next receive is now armed at once
+  after each errno Linux reports for a hard ICMP error and after `EINTR`;
+  after any other error, or the 17th such error in a row, it waits 10 ms
+  (see Changed). Connected binds have been connected
   on mio since #573, which is not released, so no release is affected.
   (#1039)
 

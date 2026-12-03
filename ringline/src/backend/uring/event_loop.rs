@@ -4901,7 +4901,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                     },
                     recv_at: batch_recv_at,
                     // Connected sockets use the plain `recv` path with no
-                    // msghdr/control region, so GRO never applies here.
+                    // msghdr/control region, so the GRO segment size is not
+                    // seen: with `udp_gro` the kernel still coalesces, and the
+                    // coalesced payload reaches the receiver as one datagram.
                     segment_size: 0,
                     consumed: 0,
                 });

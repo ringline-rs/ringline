@@ -11,8 +11,9 @@
 //!
 //! Per operation:
 //!
-//! - `Recv` and `RecvFrom` make one `recv`/`recvfrom` into the driver's
-//!   buffer.
+//! - `Recv` makes one `recv` into the driver's buffer. `RecvFrom` makes one
+//!   `recvfrom`, or on Linux, when its `segment` is not null, one `recvmsg`
+//!   that also reads the `UDP_GRO` segment size from a control message.
 //! - `Send` and `SendV` write until every byte is taken; a remainder waits
 //!   inside the backend for writable (contract 4). At each stop for room,
 //!   also before its first byte, an operation posts a progress completion
@@ -52,8 +53,21 @@
 //! - `Close` completes the descriptor's other operations with
 //!   `-ECANCELED`, sets `SO_LINGER {1, 0}` when `reset` is set, closes the
 //!   descriptor and completes (contract 2).
-//! - `Read`, `Write` and `Fsync` complete with `-EOPNOTSUPP`: `file_ops` is
-//!   false, so a caller does not submit them here.
+//! - `SockOpt` calls `getsockopt` in `submit`, so the value is the one the
+//!   kernel holds then, and completes in the next `wait` or `poll`.
+//! - On Hermit with the `ringkern` feature, when [`Limits::max_file_ops`]
+//!   is not 0, `Read` and `Write` on a registered block device go to
+//!   Ringkern's completion ring (`kernel_ring`) in `submit`, and `wait` and
+//!   `poll` reap their completions. A `Close` of the file completes after
+//!   them. `Fsync` always completes with `-EOPNOTSUPP`, and `Read` and
+//!   `Write` do on any file where `file_ops` is false; `file_ops` is false
+//!   everywhere else and for any other file.
+//!
+//! [`CompletionBackend::try_send_to`] makes one `sendto`, or a `send` when
+//! the driver says the peer is the one it connected the socket to (macOS
+//! refuses `sendto` with an address on a connected socket). A send to the
+//! connected peer that reports an earlier ICMP port-unreachable, and so
+//! sends nothing, is made again.
 //!
 //! The backend sets [`F_WAITED`] on every `Send` or `SendV` that found the
 //! socket full, on its progress completions and its final one, and reports
@@ -86,31 +100,36 @@
 //! for events, unless the previous `wait` returned that way too, so a
 //! worker that submits a send on every pass does not add an
 //! `epoll_wait(0)` to each and still polls on every other pass.
-//!
-//! A caller can keep its own sources on the same `Poll` through
-//! [`MioBackend::registry`], with tokens outside
-//! [`MioBackend::managed_tokens`]. Their events are kept for
-//! [`MioBackend::take_raw_events`].
 
 use std::collections::VecDeque;
 use std::io;
 use std::net::SocketAddr;
-use std::ops::RangeInclusive;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use mio::event::Event;
-use mio::{Events, Interest, Poll, Registry, Token};
+use mio::{Events, Interest, Poll, Token};
 
+#[cfg(all(target_os = "hermit", feature = "ringkern"))]
+use super::kernel_ring::KernelRing;
 use super::{Caps, Completion, CompletionBackend, F_PROGRESS, F_WAITED, FdKind, Limits, Op, Wake};
-use crate::backend::mio::driver::MIO_POLL_SELECTOR;
 
-/// The first token the backend uses: its waker's. Descriptor tokens follow
-/// (see [`MioBackend::managed_tokens`]).
+/// Whether mio uses its poll selector: on Hermit, and on a Unix target built
+/// with `--cfg mio_unsupported_force_poll_poll`. That selector clears an
+/// interest when it fires and drops a descriptor whose poll reports
+/// `POLLHUP` or `POLLERR`.
+pub(crate) const MIO_POLL_SELECTOR: bool =
+    cfg!(any(target_os = "hermit", mio_unsupported_force_poll_poll));
+
+/// The first token the backend uses: its waker's. Descriptor tokens follow,
+/// one per slot.
 const FIRST_MANAGED_TOKEN: usize = usize::MAX / 2;
 const WAKE_TOKEN: Token = Token(FIRST_MANAGED_TOKEN);
+/// The token of Ringkern's completion ring, above every slot's.
+#[cfg(all(target_os = "hermit", feature = "ringkern"))]
+const RING_TOKEN: Token = Token(usize::MAX - 1);
 
 /// The most iovecs passed to one `writev`/`sendmsg`: `IOV_MAX` on Linux and
 /// macOS, and the most entries the mio driver puts in one `SendV`. A
@@ -143,15 +162,14 @@ pub(crate) struct MioFd {
     generation: u32,
 }
 
-/// What mio reported for a source the caller registered itself.
+/// What mio reported for a descriptor.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Readiness {
-    pub readable: bool,
-    pub writable: bool,
-    pub error: bool,
-    pub read_closed: bool,
-    pub write_closed: bool,
-    pub priority: bool,
+struct Readiness {
+    readable: bool,
+    writable: bool,
+    error: bool,
+    read_closed: bool,
+    write_closed: bool,
 }
 
 impl Readiness {
@@ -162,7 +180,6 @@ impl Readiness {
             error: event.is_error(),
             read_closed: event.is_read_closed(),
             write_closed: event.is_write_closed(),
-            priority: event.is_priority(),
         }
     }
 }
@@ -206,9 +223,12 @@ impl Wake for MioWaker {
 enum Sock {
     Stream(mio::net::TcpStream),
     Datagram(mio::net::UdpSocket),
-    /// Never registered with mio: `file_ops` is false, and file operations
-    /// complete with `-EOPNOTSUPP`.
-    File(OwnedFd),
+    /// Never registered with mio. `ring` when `Read` and `Write` go to
+    /// Ringkern's completion ring (`file_ops`).
+    File {
+        fd: OwnedFd,
+        ring: bool,
+    },
 }
 
 impl Sock {
@@ -216,7 +236,7 @@ impl Sock {
         match self {
             Sock::Stream(s) => s.as_raw_fd(),
             Sock::Datagram(s) => s.as_raw_fd(),
-            Sock::File(f) => f.as_raw_fd(),
+            Sock::File { fd, .. } => fd.as_raw_fd(),
         }
     }
 }
@@ -274,6 +294,9 @@ struct Slot {
     dirty: bool,
     /// Bytes a staging `Hangup` read ([`HANGUP_STAGING`]).
     staged: Option<Staged>,
+    /// File operations of this slot in Ringkern's completion ring. Its
+    /// `Close` waits for them (contract 2).
+    ring_ops: u32,
 }
 
 /// The [`CompletionBackend`] over mio. See the module documentation.
@@ -292,9 +315,11 @@ pub(crate) struct MioBackend {
     ready: Vec<Completion>,
     /// Operations submitted whose completion has not been returned.
     in_flight: usize,
-    /// Events for tokens outside `managed_tokens`.
-    raw: Vec<(Token, Readiness)>,
     drained: bool,
+    /// Ringkern's completion ring, for `Read` and `Write` on block devices;
+    /// `None` when `Limits::max_file_ops` is 0.
+    #[cfg(all(target_os = "hermit", feature = "ringkern"))]
+    ring: Option<KernelRing>,
     /// `Hangup` reads into a staging buffer ([`HANGUP_STAGING`]).
     hangup_staging: bool,
     /// Where a staging `Hangup` reads, [`STAGE_LEN`] bytes once allocated.
@@ -371,6 +396,75 @@ fn set_nosigpipe(fd: RawFd) {
 #[cfg(not(target_vendor = "apple"))]
 fn set_nosigpipe(_fd: RawFd) {}
 
+/// The `int` socket option `name` at `level` on `fd`, at least 0, or a
+/// negated errno.
+fn get_int_opt(fd: RawFd, level: i32, name: i32) -> i32 {
+    let mut value: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: `value` and `len` outlive the call, and `len` is the size of
+    // `value`.
+    let rc = unsafe { libc::getsockopt(fd, level, name, (&raw mut value).cast(), &mut len) };
+    if rc == 0 { value.max(0) } else { -errno() }
+}
+
+/// One datagram from `fd` into `buf` and its source into `addr`: a
+/// `recvfrom`, or on Linux, when `segment` is not null, a `recvmsg` that
+/// writes the `UDP_GRO` segment size to `segment` (0 when the datagram was
+/// not coalesced or the control message was truncated). Returns the
+/// call's result.
+///
+/// # Safety
+///
+/// `buf` is valid for `len` bytes, `addr` for a `sockaddr_storage`, and
+/// `segment` is null or valid for a `u16`.
+unsafe fn recv_datagram(
+    fd: RawFd,
+    buf: *mut u8,
+    len: u32,
+    addr: *mut libc::sockaddr_storage,
+    segment: *mut u16,
+) -> isize {
+    #[cfg(target_os = "linux")]
+    if !segment.is_null() {
+        let mut control = [0u8; crate::backend::udp_gro::UDP_GRO_CMSG_LEN];
+        let mut iov = libc::iovec {
+            iov_base: buf.cast(),
+            iov_len: len as usize,
+        };
+        // SAFETY: plain data, filled below.
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_name = addr.cast();
+        msg.msg_namelen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = control.as_mut_ptr().cast();
+        msg.msg_controllen = control.len() as _;
+        // SAFETY: every pointer in `msg` is valid for the call, by the
+        // caller's promise for `buf` and `addr`.
+        let n = unsafe { libc::recvmsg(fd, &mut msg, 0) };
+        // `socklen_t` on musl, `usize` on glibc.
+        #[allow(clippy::unnecessary_cast)]
+        let control_len = msg.msg_controllen as usize;
+        let size = if n >= 0 && msg.msg_flags & libc::MSG_CTRUNC == 0 && control_len > 0 {
+            crate::backend::udp_gro::parse_segment_size(&control[..control_len])
+                .and_then(|size| u16::try_from(size).ok())
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        // SAFETY: the caller's promise for `segment`.
+        unsafe { *segment = size };
+        return n;
+    }
+    if !segment.is_null() {
+        // SAFETY: the caller's promise for `segment`.
+        unsafe { *segment = 0 };
+    }
+    let mut alen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    // SAFETY: the caller's promise for `buf` and `addr`.
+    unsafe { libc::recvfrom(fd, buf.cast(), len as usize, 0, addr.cast(), &mut alen) }
+}
+
 /// Write `iovecs` to the socket `fd` in one call, without raising SIGPIPE when
 /// the socket's write side is shut down or the peer has reset it.
 ///
@@ -438,25 +532,6 @@ unsafe fn write_from(
 }
 
 impl MioBackend {
-    /// The registry of the backend's `Poll`, for sources the caller keeps
-    /// itself. Their tokens must lie outside [`Self::managed_tokens`]; their
-    /// events end a `wait` and are returned by [`Self::take_raw_events`].
-    pub(crate) fn registry(&self) -> &Registry {
-        self.poll.registry()
-    }
-
-    /// The tokens the backend uses for its waker and its descriptors.
-    pub(crate) fn managed_tokens(&self) -> RangeInclusive<usize> {
-        FIRST_MANAGED_TOKEN..=FIRST_MANAGED_TOKEN + self.limits.max_fds
-    }
-
-    /// Append the events recorded by `wait` and `poll` for sources
-    /// registered through [`Self::registry`] to `out`, oldest first. `wait`
-    /// does not block while any are waiting to be taken.
-    pub(crate) fn take_raw_events(&mut self, out: &mut Vec<(Token, Readiness)>) {
-        out.append(&mut self.raw);
-    }
-
     /// Make `Hangup` read into a staging buffer, as on Hermit, so that tests
     /// run that path on any target.
     #[cfg(test)]
@@ -466,6 +541,14 @@ impl MioBackend {
 
     fn slot_token(slot: u32) -> Token {
         Token(FIRST_MANAGED_TOKEN + 1 + slot as usize)
+    }
+
+    /// The raw descriptor behind `fd`, for driver tests that reach the
+    /// socket themselves; contract 6 forbids the driver to use it.
+    #[cfg(test)]
+    pub(crate) fn raw_fd(&self, fd: MioFd) -> Option<RawFd> {
+        let slot = self.live_slot(fd)?;
+        self.slots[slot].sock.as_ref().map(Sock::raw)
     }
 
     fn live_slot(&self, fd: MioFd) -> Option<usize> {
@@ -534,8 +617,16 @@ impl MioBackend {
         if self.slots[slot].sock.is_none() {
             return;
         }
-        if let Some((user_data, reset)) = self.slots[slot].close.take() {
+        // A file's `Close` waits for its operations in the kernel ring,
+        // which cannot be cancelled; the reap that ends the last one marks
+        // the slot dirty again.
+        if self.slots[slot].ring_ops == 0
+            && let Some((user_data, reset)) = self.slots[slot].close.take()
+        {
             self.close_slot(slot, user_data, reset);
+            return;
+        }
+        if self.slots[slot].close.is_some() {
             return;
         }
         self.run_recv_side(slot);
@@ -569,7 +660,7 @@ impl MioBackend {
                 let _ = match &mut sock {
                     Sock::Stream(st) => self.poll.registry().deregister(st),
                     Sock::Datagram(u) => self.poll.registry().deregister(u),
-                    Sock::File(_) => Ok(()),
+                    Sock::File { .. } => Ok(()),
                 };
             }
             drop(sock);
@@ -654,12 +745,16 @@ impl MioBackend {
                     // SAFETY: one byte of a local.
                     unsafe { libc::recv(fd, (&raw mut byte).cast(), 1, libc::MSG_PEEK) }
                 }
-                Op::RecvFrom { buf, len, addr, .. } => {
-                    let mut alen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-                    // SAFETY: as for `Recv`, for `buf` and `addr`.
-                    unsafe {
-                        libc::recvfrom(fd, buf.cast(), len as usize, 0, addr.cast(), &mut alen)
-                    }
+                Op::RecvFrom {
+                    buf,
+                    len,
+                    addr,
+                    segment,
+                    ..
+                } => {
+                    // SAFETY: as for `Recv`, for `buf`, `addr` and
+                    // `segment`.
+                    unsafe { recv_datagram(fd, buf, len, addr, segment) }
                 }
                 _ => unreachable!("only receive-side operations are queued here"),
             };
@@ -945,25 +1040,135 @@ impl MioBackend {
             Err(e) if e.kind() == io::ErrorKind::Interrupted => return Ok(()),
             Err(e) => return Err(e),
         }
-        let managed = self.managed_tokens();
         let events = std::mem::replace(&mut self.events, Events::with_capacity(0));
         for event in events.iter() {
             let token = event.token();
             if token == WAKE_TOKEN {
                 continue;
             }
-            let r = Readiness::of(event);
-            if managed.contains(&token.0) {
-                let slot = token.0 - FIRST_MANAGED_TOKEN - 1;
-                if slot < self.slots.len() {
-                    self.note_event(slot, r);
+            // The poll selector drops the ring's interest once it fires;
+            // `reap_ring` reaps and arms it again.
+            #[cfg(all(target_os = "hermit", feature = "ringkern"))]
+            if token == RING_TOKEN {
+                if let Some(ring) = self.ring.as_mut() {
+                    ring.armed = false;
                 }
-            } else {
-                self.raw.push((token, r));
+                continue;
+            }
+            let slot = token.0.wrapping_sub(FIRST_MANAGED_TOKEN + 1);
+            if slot < self.slots.len() {
+                self.note_event(slot, Readiness::of(event));
             }
         }
         self.events = events;
+        self.reap_ring();
         Ok(())
+    }
+
+    /// Move the completions waiting in Ringkern's completion ring to
+    /// `ready`, and register the ring's descriptor again if the poll
+    /// selector dropped its interest. The reap comes first, and the
+    /// descriptor stays readable while completions wait, so none is missed.
+    #[cfg(all(target_os = "hermit", feature = "ringkern"))]
+    fn reap_ring(&mut self) {
+        let Some(ring) = self.ring.as_mut() else {
+            return;
+        };
+        if ring.in_flight() == 0 && ring.armed {
+            return;
+        }
+        let mut done = Vec::new();
+        // `reap` fails only for arguments this call never passes.
+        if ring.in_flight() > 0 {
+            let _ = ring.reap(&mut done, false);
+        }
+        if !ring.armed {
+            let fd = ring.fd();
+            ring.armed = self
+                .poll
+                .registry()
+                .reregister(
+                    &mut mio::hermit::SourceFd(&fd),
+                    RING_TOKEN,
+                    Interest::READABLE,
+                )
+                .is_ok();
+        }
+        for (user_data, result, slot) in done {
+            self.complete(user_data, result);
+            let s = &mut self.slots[slot as usize];
+            s.ring_ops -= 1;
+            if s.ring_ops == 0 && s.close.is_some() {
+                self.mark_dirty(slot as usize);
+            }
+        }
+    }
+
+    #[cfg(not(all(target_os = "hermit", feature = "ringkern")))]
+    fn reap_ring(&mut self) {}
+
+    /// At `drain`: reap the ring's operations into `ready` until none is
+    /// in flight or `deadline` has passed, and return how many are left.
+    /// The deadline is checked between reaps, and a reap that waits returns
+    /// when at least one operation completes; Ringkern fails every ring
+    /// operation if one of its NVMe commands times out.
+    #[cfg(all(target_os = "hermit", feature = "ringkern"))]
+    fn drain_ring(&mut self, deadline: Instant) -> usize {
+        let Some(ring) = self.ring.as_mut() else {
+            return 0;
+        };
+        let mut done = Vec::new();
+        while ring.in_flight() > 0 && Instant::now() < deadline {
+            if ring.reap(&mut done, true).is_err() {
+                break;
+            }
+        }
+        let left = ring.in_flight();
+        for (user_data, result, _) in done {
+            self.complete(user_data, result);
+        }
+        left
+    }
+
+    #[cfg(not(all(target_os = "hermit", feature = "ringkern")))]
+    fn drain_ring(&mut self, _deadline: Instant) -> usize {
+        0
+    }
+
+    /// Submit a `Read` or `Write` on the file in `slot` to Ringkern's
+    /// completion ring. `false` when the file does not take ring operations.
+    #[cfg(all(target_os = "hermit", feature = "ringkern"))]
+    fn submit_ring(&mut self, slot: usize, op: Op<MioFd>, user_data: u64) -> bool {
+        let (opcode, offset, addr, len) = match op {
+            Op::Read {
+                offset, buf, len, ..
+            } => (crate::sys::RING_OP_READ, offset, buf as u64, len),
+            Op::Write {
+                offset, buf, len, ..
+            } => (crate::sys::RING_OP_WRITE, offset, buf as u64, len),
+            _ => return false,
+        };
+        let s = &mut self.slots[slot];
+        let Some(Sock::File { fd, ring: true }) = &s.sock else {
+            return false;
+        };
+        let Some(ring) = self.ring.as_mut() else {
+            return false;
+        };
+        let sqe = crate::sys::RingSqe {
+            opcode,
+            fd: fd.as_raw_fd(),
+            offset,
+            addr,
+            len: u64::from(len),
+            user_data,
+            ..Default::default()
+        };
+        match ring.submit(sqe, slot as u32) {
+            Ok(()) => s.ring_ops += 1,
+            Err(e) => self.complete(user_data, -e.raw_os_error().unwrap_or(libc::EIO)),
+        }
+        true
     }
 
     /// Move the ready completions to `out`. A progress completion leaves its
@@ -986,6 +1191,19 @@ impl CompletionBackend for MioBackend {
     fn setup(limits: &Limits) -> io::Result<Self> {
         let poll = Poll::new()?;
         let waker = Arc::new(mio::Waker::new(poll.registry(), WAKE_TOKEN)?);
+        #[cfg(all(target_os = "hermit", feature = "ringkern"))]
+        let ring = if limits.max_file_ops == 0 {
+            None
+        } else {
+            let mut ring = KernelRing::new(limits.max_file_ops)?;
+            poll.registry().register(
+                &mut mio::hermit::SourceFd(&ring.fd()),
+                RING_TOKEN,
+                Interest::READABLE,
+            )?;
+            ring.armed = true;
+            Some(ring)
+        };
         Ok(MioBackend {
             poll,
             events: Events::with_capacity(1024),
@@ -998,8 +1216,9 @@ impl CompletionBackend for MioBackend {
             dirty: Vec::new(),
             ready: Vec::new(),
             in_flight: 0,
-            raw: Vec::new(),
             drained: false,
+            #[cfg(all(target_os = "hermit", feature = "ringkern"))]
+            ring,
             hangup_staging: HANGUP_STAGING,
             stage_scratch: Box::default(),
             skipped_poll: false,
@@ -1024,7 +1243,13 @@ impl CompletionBackend for MioBackend {
                 std.set_nonblocking(true)?;
                 Sock::Datagram(mio::net::UdpSocket::from_std(std))
             }
-            FdKind::File => Sock::File(fd),
+            FdKind::File => {
+                #[cfg(all(target_os = "hermit", feature = "ringkern"))]
+                let ring = self.ring.is_some() && KernelRing::takes(fd.as_raw_fd());
+                #[cfg(not(all(target_os = "hermit", feature = "ringkern")))]
+                let ring = false;
+                Sock::File { fd, ring }
+            }
         };
         let slot = match self.free.pop() {
             Some(slot) => slot,
@@ -1044,11 +1269,20 @@ impl CompletionBackend for MioBackend {
         })
     }
 
-    fn file_ops(&mut self, _fd: MioFd) -> bool {
-        false
+    /// True for a block device on Hermit with the `ringkern` feature and a
+    /// completion ring; false everywhere else.
+    fn file_ops(&mut self, fd: MioFd) -> bool {
+        self.live_slot(fd).is_some_and(|slot| {
+            matches!(self.slots[slot].sock, Some(Sock::File { ring: true, .. }))
+        })
     }
 
+    /// [`Caps::FILE_OPS`] with Ringkern's completion ring; otherwise none.
     fn caps(&self) -> Caps {
+        #[cfg(all(target_os = "hermit", feature = "ringkern"))]
+        if self.ring.is_some() {
+            return Caps::FILE_OPS;
+        }
         Caps::NONE
     }
 
@@ -1069,7 +1303,7 @@ impl CompletionBackend for MioBackend {
             return Ok(());
         }
         let stream = matches!(s.sock, Some(Sock::Stream(_)));
-        let datagram = matches!(s.sock, Some(Sock::Datagram(_)));
+        let datagram = matches!(s.sock, Some(Sock::Datagram(..)));
         let mut total = 0;
         let recv_side = match op {
             Op::Close { reset, .. } => {
@@ -1090,7 +1324,17 @@ impl CompletionBackend for MioBackend {
                 false
             }
             Op::Writable { .. } | Op::ShutdownWrite { .. } | Op::Connect { .. } if stream => false,
+            Op::SockOpt { level, name, .. } if stream || datagram => {
+                let fd = s.sock.as_ref().map_or(-1, Sock::raw);
+                let result = get_int_opt(fd, level, name);
+                self.complete(user_data, result);
+                return Ok(());
+            }
             Op::Read { .. } | Op::Write { .. } | Op::Fsync { .. } => {
+                #[cfg(all(target_os = "hermit", feature = "ringkern"))]
+                if self.submit_ring(slot, op, user_data) {
+                    return Ok(());
+                }
                 self.complete(user_data, -libc::EOPNOTSUPP);
                 return Ok(());
             }
@@ -1117,35 +1361,57 @@ impl CompletionBackend for MioBackend {
         Ok(())
     }
 
-    fn try_send_to(&mut self, fd: MioFd, data: &[u8], peer: &SocketAddr) -> io::Result<usize> {
+    fn try_send_to(
+        &mut self,
+        fd: MioFd,
+        data: &[u8],
+        peer: &SocketAddr,
+        connected: bool,
+    ) -> io::Result<usize> {
         let slot = self
             .live_slot(fd)
             .ok_or_else(|| io::Error::from_raw_os_error(libc::EBADF))?;
         let Some(Sock::Datagram(sock)) = &self.slots[slot].sock else {
             return Err(io::Error::from_raw_os_error(libc::EINVAL));
         };
+        let fd = sock.as_raw_fd();
         // SAFETY: plain data, filled below.
         let mut addr: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
         let len = crate::backend::socket_addr_to_sockaddr(*peer, &mut addr);
-        // A raw call: mio's `send_to` re-arms the socket's READABLE interest
+        // Raw calls: mio's `send_to` re-arms the socket's READABLE interest
         // on `WouldBlock` under the poll selector, and `arm` keeps its own
         // record of armed interests, which a re-arm it did not make would
         // leave wrong.
-        // SAFETY: `data` and `addr` outlive the call.
-        let n = unsafe {
-            libc::sendto(
-                sock.as_raw_fd(),
-                data.as_ptr().cast(),
-                data.len(),
-                0,
-                (&raw const addr).cast(),
-                len as libc::socklen_t,
-            )
+        let send = || {
+            // SAFETY: `data` and `addr` outlive the call.
+            let n = unsafe {
+                if connected {
+                    // macOS refuses `sendto` with an address on a connected
+                    // socket (`EISCONN`).
+                    libc::send(fd, data.as_ptr().cast(), data.len(), 0)
+                } else {
+                    libc::sendto(
+                        fd,
+                        data.as_ptr().cast(),
+                        data.len(),
+                        0,
+                        (&raw const addr).cast(),
+                        len as libc::socklen_t,
+                    )
+                }
+            };
+            if n < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(n as usize)
+            }
         };
-        if n < 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(n as usize)
+        match send() {
+            // A connected socket reports an earlier ICMP port-unreachable
+            // once, on the next send, which then sends nothing. The error is
+            // cleared, so send again.
+            Err(e) if connected && e.raw_os_error() == Some(libc::ECONNREFUSED) => send(),
+            other => other,
         }
     }
 
@@ -1167,7 +1433,7 @@ impl CompletionBackend for MioBackend {
         // `MioWaker`), so the flag decides. This is the last step before
         // the poll: nothing between here and `poll_events` registers.
         let woken = self.woken.swap(false, Ordering::AcqRel);
-        let timeout = if self.ready.is_empty() && self.raw.is_empty() && !woken {
+        let timeout = if self.ready.is_empty() && !woken {
             timeout
         } else {
             Some(Duration::ZERO)
@@ -1200,11 +1466,13 @@ impl CompletionBackend for MioBackend {
     }
 
     /// Cancels every pending operation, `Close` included, with
-    /// `-ECANCELED`, and returns 0: operations make their system calls only
-    /// inside `wait` and `poll`, so after `drain` nothing reads or writes
-    /// driver memory. The descriptors are closed when the backend is
-    /// dropped.
-    fn drain(&mut self, out: &mut Vec<Completion>, _deadline: Instant) -> io::Result<usize> {
+    /// `-ECANCELED`. Socket operations make their system calls only inside
+    /// `wait` and `poll`, so after `drain` they read and write no driver
+    /// memory. File operations in Ringkern's completion ring cannot be
+    /// cancelled: `drain` reaps them until `deadline` and returns how many
+    /// are left, whose buffers the kernel can still use. The descriptors
+    /// are closed when the backend is dropped.
+    fn drain(&mut self, out: &mut Vec<Completion>, deadline: Instant) -> io::Result<usize> {
         self.drained = true;
         let mut closes = Vec::new();
         let mut cancelled = Vec::new();
@@ -1220,8 +1488,9 @@ impl CompletionBackend for MioBackend {
         for ud in cancelled.into_iter().chain(closes) {
             self.complete(ud, -libc::ECANCELED);
         }
+        let outstanding = self.drain_ring(deadline);
         self.collect(out);
-        Ok(0)
+        Ok(outstanding)
     }
 }
 
@@ -1367,6 +1636,7 @@ mod tests {
             Limits {
                 max_fds: 64,
                 max_in_flight: 64,
+                max_file_ops: 0,
             }
         }
 
@@ -1531,6 +1801,7 @@ mod tests {
         Limits {
             max_fds: 8,
             max_in_flight: 8,
+            max_file_ops: 0,
         }
     }
 
@@ -2154,6 +2425,7 @@ mod tests {
                             buf: buf.as_mut_ptr(),
                             len: 64,
                             addr: src,
+                            segment: std::ptr::null_mut(),
                         },
                         ud,
                     )
@@ -2465,76 +2737,62 @@ mod tests {
         .unwrap();
     }
 
-    /// Events for a source the caller registered through `registry()` are
-    /// returned by `take_raw_events`, not as completions, and the backend's
-    /// own tokens never appear there. While such events wait to be taken,
-    /// `wait` does not block.
+    /// `SockOpt` reads the option when it runs: a value changed after
+    /// `register` is the one returned. Catches a backend that caches the
+    /// value at `register`. The test changes the option through a
+    /// duplicate it keeps, which contract 6 forbids a driver.
     #[test]
-    fn take_raw_events_returns_unmanaged_tokens_only() {
-        let mut buf = [0u8; 16];
+    fn sock_opt_reads_the_value_when_it_runs() {
         let mut out = Vec::new();
         let mut h = MioHarness::new();
         let mut b = h.setup();
-        let (fd, mut peer) = h.stream(&mut b);
-        let mut unmanaged = mio::net::UdpSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        let token = Token(7);
-        assert!(!b.managed_tokens().contains(&token.0));
-        b.registry()
-            .register(&mut unmanaged, token, Interest::READABLE)
-            .unwrap();
-        // SAFETY: `buf` outlives the backend.
-        unsafe {
-            b.submit(
-                Op::Recv {
-                    fd,
-                    buf: buf.as_mut_ptr(),
-                    len: 16,
-                },
-                1,
-            )
-            .unwrap();
-        }
-        b.poll(&mut out).unwrap();
-        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
-        sender
-            .send_to(b"x", unmanaged.local_addr().unwrap())
-            .unwrap();
-        h.peer_write(&mut b, &mut peer, b"y");
-        let mut raw = Vec::new();
-        let end = Instant::now() + DEADLINE;
-        while raw.is_empty() || !has(&out, 1) {
-            assert!(Instant::now() < end, "raw {raw:?}, completions {out:?}");
-            b.wait(&mut out, Some(Duration::from_millis(10))).unwrap();
-            b.take_raw_events(&mut raw);
-        }
-        assert_eq!(result(&out, 1), 1);
-        assert!(raw.iter().all(|(t, _)| *t == token), "{raw:?}");
-        assert!(raw.iter().any(|(_, r)| r.readable), "{raw:?}");
-        raw.clear();
-        b.take_raw_events(&mut raw);
-        assert!(raw.is_empty(), "{raw:?}");
+        let (fd, _peer) = h.stream(&mut b);
+        let raw = b.slots[fd.slot as usize].sock.as_ref().unwrap().raw();
+        // SAFETY: `raw` is open; the duplicate is owned here.
+        let dup = unsafe { OwnedFd::from_raw_fd(libc::dup(raw)) };
+        let read = |b: &mut MioBackend, out: &mut Vec<Completion>, ud: u64| {
+            let op = Op::SockOpt {
+                fd,
+                level: libc::SOL_SOCKET,
+                name: libc::SO_SNDBUF,
+            };
+            run_op(b, out, op, ud)
+        };
+        let before = read(&mut b, &mut out, 1);
+        assert!(before > 0, "{before}");
+        set_int_opt(
+            dup.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_SNDBUF,
+            before / 4 + 4096,
+        );
+        let want = get_int_opt(dup.as_raw_fd(), libc::SOL_SOCKET, libc::SO_SNDBUF);
+        assert_ne!(want, before, "the option did not change");
+        assert_eq!(read(&mut b, &mut out, 2), want);
+        finish(b, &mut out);
+    }
 
-        // A second event, left untaken: with nothing else pending, a wait
-        // with a long timeout must return at once. The poll selector cleared
-        // READABLE when it fired, and nothing read the socket, so arm it
-        // again first.
-        if MIO_POLL_SELECTOR {
-            b.registry()
-                .reregister(&mut unmanaged, token, Interest::READABLE)
-                .unwrap();
-        }
-        sender
-            .send_to(b"z", unmanaged.local_addr().unwrap())
-            .unwrap();
-        let end = Instant::now() + DEADLINE;
-        while b.raw.is_empty() {
-            assert!(Instant::now() < end, "no second raw event");
-            b.wait(&mut out, Some(Duration::from_millis(10))).unwrap();
-        }
-        let t = Instant::now();
-        b.wait(&mut out, Some(DEADLINE)).unwrap();
-        assert!(t.elapsed() < PROMPT, "wait blocked with raw events untaken");
-        b.registry().deregister(&mut unmanaged).unwrap();
+    /// `try_send_to` the peer a datagram socket was connected to sends,
+    /// also after the peer's ICMP port-unreachable: macOS refuses
+    /// `sendto` with an address on a connected socket (`EISCONN`), and a
+    /// connected socket reports the ICMP error once, on the next send,
+    /// which sends nothing. Catches a backend that always calls `sendto`
+    /// (on macOS) or does not send again after `ECONNREFUSED` (on Linux).
+    #[test]
+    fn try_send_to_a_connected_peer_sends_after_an_icmp_error() {
+        let mut out = Vec::new();
+        let mut h = MioHarness::new();
+        let mut b = h.setup();
+        let gone = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let peer = gone.local_addr().unwrap();
+        drop(gone);
+        let mine = UdpSocket::bind("127.0.0.1:0").unwrap();
+        mine.connect(peer).unwrap();
+        let fd = b.register(mine.into(), FdKind::Datagram).unwrap();
+        assert_eq!(b.try_send_to(fd, b"one", &peer, true).unwrap(), 3);
+        // Let the port-unreachable arrive.
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(b.try_send_to(fd, b"two", &peer, true).unwrap(), 3);
         finish(b, &mut out);
     }
 
