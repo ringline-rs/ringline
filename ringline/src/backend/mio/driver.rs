@@ -3769,6 +3769,72 @@ pub(crate) mod tests {
         assert!(take_completions(&mut driver).is_empty(), "settled once");
     }
 
+    /// A `SendV` submitted to a full socket stops before its first byte, and
+    /// that stop marks both its sends, the head included, although the head
+    /// settles on a later progress completion, possibly within the same
+    /// backend wait (contract 4).
+    #[test]
+    fn a_send_that_meets_a_full_socket_is_marked_when_later_progress_settles_it() {
+        let config = test_config();
+        let (mut driver, _wake) = test_driver(&config);
+        let (conn_index, client) = attach_conn(&mut driver);
+        let idx = conn_index as usize;
+        let conn = token(&driver, conn_index);
+        let raw = stream_raw_fd(&driver.tcp_streams, &driver.backend_conns, idx).expect("an fd");
+        // Fill the socket behind the backend's back, until a round after a
+        // pause writes nothing.
+        let chunk = [b'f'; 4096];
+        let mut filled = 0;
+        loop {
+            let mut round = 0;
+            loop {
+                // SAFETY: `chunk` is valid for its length.
+                let n = unsafe {
+                    libc::send(raw, chunk.as_ptr().cast(), chunk.len(), libc::MSG_DONTWAIT)
+                };
+                if n <= 0 {
+                    break;
+                }
+                round += n as usize;
+            }
+            if round == 0 {
+                break;
+            }
+            filled += round;
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let ids = bounded_ids(2);
+        driver
+            .make_ctx()
+            .send_awaited(conn, b"head", ids[0])
+            .expect("queued");
+        driver
+            .make_ctx()
+            .send_awaited(conn, &vec![b'f'; ROOM_FILL], ids[1])
+            .expect("queued");
+        let len = filled + 4 + ROOM_FILL;
+        let mut reader = client.try_clone().expect("clone the client");
+        let read = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            let mut got = vec![0u8; len];
+            reader
+                .read_exact(&mut got)
+                .expect("the client reads it all");
+        });
+        assert!(pump_sends(&mut driver, Duration::from_secs(1)).is_empty());
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while driver.sends_outstanding(idx) {
+            assert!(pump_sends(&mut driver, Duration::from_millis(10)).is_empty());
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the sends never completed"
+            );
+        }
+        read.join().expect("the reader");
+        assert_eq!(take_completions(&mut driver).len(), 2);
+        assert_eq!(driver.room_waited_sends, ids, "both met a full socket");
+    }
+
     /// A bounded send queued ahead of a send the socket cannot hold goes
     /// out in the same `SendV`. The peer reads nothing, so the `SendV` stays
     /// in flight; its progress completion settles the first send, returns

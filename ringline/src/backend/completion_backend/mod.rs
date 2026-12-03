@@ -37,41 +37,42 @@
 //!    socket has at most one [`Op::RecvFrom`] in flight; its sends go
 //!    through [`CompletionBackend::try_send_to`].
 //! 4. `Send` and `SendV` are never short. A send waits for room inside the
-//!    backend; the driver never resubmits a remainder. A backend that stops
-//!    a `Send` or `SendV` to wait for room, after writing bytes it has not
-//!    yet reported, first posts a progress completion: [`F_PROGRESS`], with
-//!    the bytes written so far, counted from the start of the operation, as
-//!    the result. A backend that reports [`Caps::SEND_WAITED`] posts one,
-//!    with [`F_WAITED`], at every stop for room, also before the first byte
-//!    and at a count it has already reported (contract 7), except as the
-//!    bound below allows. A stop is the operation starting to wait for
-//!    room, before its first write or after one; an operation that stays
-//!    waiting across several `wait`s has stopped once. A backend may post
-//!    progress at other times too, without `F_WAITED`. A progress completion
-//!    does not end the operation: its buffers stay the backend's, it still
-//!    counts against
-//!    [`Limits::max_in_flight`], and its final completion follows, with the
-//!    full length or an error. One operation's progress results do not
-//!    decrease and are less than its length. Bytes a progress completion
-//!    reported were written, also when the final completion is an error or
-//!    `-ECANCELED`. The driver reads each progress completion with
-//!    `F_WAITED` as the count at which the operation stopped (contract 7),
-//!    so a backend never changes a progress completion it has posted. A
-//!    backend that must bound the progress completions it holds (a kernel
+//!    backend; the driver never resubmits a remainder. At every stop for
+//!    room a backend first posts a progress completion: [`F_PROGRESS`] and
+//!    [`F_WAITED`], with the bytes written so far, counted from the start of
+//!    the operation, as the result. It posts one also before the first byte
+//!    and at a count it has already reported, except as the bound below
+//!    allows. A stop is the operation starting to wait for room, before its
+//!    first write or after one. A write attempt that takes no byte continues
+//!    the current stop, and an operation that stays waiting across several
+//!    `wait`s has stopped once. A backend may post progress at other times
+//!    too, without `F_WAITED`.
+//!
+//!    A progress completion does not end the operation: its buffers stay
+//!    the backend's, it still counts against [`Limits::max_in_flight`], and
+//!    its final completion follows, with the full length or an error. One
+//!    operation's progress results do not decrease and are less than its
+//!    length. Bytes a progress completion reported were written, also when
+//!    the final completion is an error or `-ECANCELED`. The driver reads
+//!    each progress completion with `F_WAITED` as the count at which the
+//!    operation stopped (contract 7), so a backend never changes a progress
+//!    completion it has posted.
+//!
+//!    A backend that must bound the progress completions it holds (a kernel
 //!    ring with a fixed completion queue) may hold an operation's next
 //!    progress completion back until `wait` or `poll` has returned the
 //!    previous one. It then posts the held-back one no later than the
 //!    driver's next `wait` or `poll`, whether or not the operation is
 //!    waiting. A held-back completion reports the first stop for room since
-//!    the previous one, with `F_WAITED`, or, if there was none, the current
-//!    count without it. Such a backend has at most one progress completion
-//!    and the final completion of each operation posted and not returned,
-//!    so a completion queue of twice [`Limits::max_in_flight`] holds them.
-//!    A later stop the held-back completion does not report leaves no send
-//!    of the operation unmarked: each send unsettled at the later stop was
-//!    unsettled at the reported one. The driver marks queued sends when it
-//!    handles the reported completion, so sends queued after that and
-//!    before the later stop are not marked.
+//!    the previous one, with `F_WAITED`. If there was no stop, the backend
+//!    may drop it, or post a count less than the length without `F_WAITED`.
+//!    Such a backend has at most one progress completion and the final
+//!    completion of each operation posted and not returned, so a completion
+//!    queue of twice [`Limits::max_in_flight`] holds them. A later stop the
+//!    held-back completion does not report leaves no send unmarked: each
+//!    send of the operation unsettled at the later stop was unsettled at the
+//!    reported one, and each send queued before the later stop is still
+//!    queued when the driver handles the reported completion.
 //! 5. Completions of different operations arrive in any order. Completions
 //!    of one operation arrive in order: its progress completions, then its
 //!    final one.
@@ -85,11 +86,12 @@
 //! 7. [`F_MORE`] and [`F_EOF`] are hints a backend is free never to set: a
 //!    `Recv` that returns 0 is the authoritative end of stream, and the
 //!    driver is correct without them. A backend without
-//!    [`Caps::SEND_WAITED`] is free never to set [`F_WAITED`]. Without
-//!    `F_WAITED`, `SendCompletion::waited_for_room` misses a send that found
-//!    the socket full and completed within the same backend wait. A backend
-//!    that sets `F_WAITED` on every `Send` and `SendV` that waited for room
-//!    may report `Caps::SEND_WAITED`, and the driver then marks a send as
+//!    [`Caps::SEND_WAITED`] is free never to set [`F_WAITED`] on a final
+//!    completion. Without it, `SendCompletion::waited_for_room` misses a
+//!    send that found the socket full and completed within the same backend
+//!    wait. A backend that sets `F_WAITED` on the final completion of every
+//!    `Send` and `SendV` that waited for room may report
+//!    `Caps::SEND_WAITED`, and the driver then marks a send as
 //!    waited only from the flag. Without the capability the driver also
 //!    marks every `Send` and `SendV` still in flight after the wait that
 //!    followed its submission. That inference holds only for a backend that
@@ -101,13 +103,13 @@
 //!    order from io_uring. With the capability a send is marked no earlier
 //!    than the first completion carrying `F_WAITED`, progress or final, of
 //!    its own operation or of an operation it was queued behind. On a
-//!    progress completion `F_WAITED` means the
-//!    operation stopped for room after the bytes in its result. The mio
-//!    driver then marks the sends of the operation that the completion did
-//!    not settle, and the sends queued behind it. A send it settled was
-//!    written whole before that stop. A send that straddled an earlier stop
-//!    was marked by the progress completion of that stop or of an earlier
-//!    one; contract 4 requires those of a backend with the capability.
+//!    progress completion `F_WAITED` means the operation stopped for room
+//!    after the bytes in its result. The mio driver then marks the sends of
+//!    the operation that the completion did not settle, and the sends
+//!    queued behind it. A send it settled was written whole before that
+//!    stop. A send that straddled an earlier stop was marked by the progress
+//!    completion of that stop or of an earlier one, which contract 4
+//!    requires of every backend.
 //! 8. After [`CompletionBackend::drain`] returns, no operation reads or
 //!    writes driver memory except the buffers of operations whose final
 //!    completion it has not returned; `drain` returns how many there are. A
@@ -305,10 +307,11 @@ pub(crate) const F_EOF: u32 = 1 << 1;
 /// Reserved: a zero-copy send's second completion, after which the driver
 /// may reuse the buffer. No backend sets it yet.
 pub(crate) const F_NOTIF: u32 = 1 << 2;
-/// Hint after a `Send` or `SendV`. On a final completion: the socket was
+/// After a `Send` or `SendV`. On a final completion, a hint: the socket was
 /// full at some point during the operation, so the send waited for room. On
 /// a progress completion: the operation stopped for room after the bytes in
-/// its result. A backend without [`Caps::SEND_WAITED`] may leave it unset.
+/// its result; every stop for room posts one (contract 4). A backend
+/// without [`Caps::SEND_WAITED`] may leave it unset on a final completion.
 /// For such a backend the mio driver also infers the wait from an operation
 /// still in flight after a wait (contract 7).
 pub(crate) const F_WAITED: u32 = 1 << 3;
@@ -330,11 +333,9 @@ impl Caps {
     /// neither.
     pub(crate) const RECV_HINTS: Caps = Caps(1 << 0);
     /// The backend sets [`F_WAITED`] on the final completion of every `Send`
-    /// and `SendV` that waited for room, and posts a progress completion
-    /// with it at every stop for room, except as contract 4's bound on held
-    /// progress completions allows. It may keep a send in
-    /// flight across a wait while the socket has room. The driver infers no
-    /// wait from a send in flight (contract 7).
+    /// and `SendV` that waited for room. It may keep a send in flight across
+    /// a wait while the socket has room. The driver infers no wait from a
+    /// send in flight (contract 7).
     pub(crate) const SEND_WAITED: Caps = Caps(1 << 1);
 
     #[inline]

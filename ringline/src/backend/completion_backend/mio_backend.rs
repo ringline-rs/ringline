@@ -14,10 +14,11 @@
 //! - `Recv` and `RecvFrom` make one `recv`/`recvfrom` into the driver's
 //!   buffer.
 //! - `Send` and `SendV` write until every byte is taken; a remainder waits
-//!   inside the backend for writable (contract 4). Before it waits, an
-//!   operation that has written bytes since its last report posts a
-//!   progress completion, with [`F_PROGRESS`], [`F_WAITED`] and the bytes
-//!   written so far. `ready` is emptied by every `wait` and `poll` that
+//!   inside the backend for writable (contract 4). At each stop for room,
+//!   also before its first byte, an operation posts a progress completion
+//!   with [`F_PROGRESS`], [`F_WAITED`] and the bytes written so far. A
+//!   write after a stop that takes no byte continues that stop and posts
+//!   nothing. `ready` is emptied by every `wait` and `poll` that
 //!   returns `Ok`, and each advances an operation at most twice, so an
 //!   operation has at most two progress completions in one such return.
 //! - `Writable`, while the writable flag is set, probes with
@@ -208,6 +209,9 @@ struct Pending {
     total: usize,
     /// The `progress` of the last [`F_PROGRESS`] completion, 0 before one.
     reported: usize,
+    /// The operation has posted a progress completion. Each marks a stop
+    /// for room, so the first stop posts one even before the first byte.
+    posted: bool,
     /// A `Send` or `SendV` found the socket full: a write took less than it
     /// offered or returned `EAGAIN`, or the socket was already full when
     /// the operation started ([`F_WAITED`]).
@@ -734,8 +738,9 @@ impl MioBackend {
                         Some(result) => result,
                         None => {
                             p.waited = true;
-                            if p.progress > p.reported {
+                            if p.progress > p.reported || !p.posted {
                                 p.reported = p.progress;
+                                p.posted = true;
                                 done.push(Completion {
                                     user_data: ud,
                                     result: p.progress as i32,
@@ -1076,6 +1081,7 @@ impl CompletionBackend for MioBackend {
             progress: 0,
             total,
             reported: 0,
+            posted: false,
             waited: false,
         };
         if recv_side {
@@ -1333,6 +1339,56 @@ mod tests {
                 b.stage_hangups();
             }
             b
+        }
+
+        fn full_stream(&mut self, b: &mut MioBackend) -> (MioFd, MioPeer) {
+            let client = tcp_socket();
+            set_int_opt(
+                client.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUF,
+                HARNESS_BUFFER,
+            );
+            let (to, len) = sockaddr(self.listener.local_addr().unwrap());
+            // SAFETY: `to` is valid for `len` bytes.
+            let r = unsafe { libc::connect(client.as_raw_fd(), (&raw const to).cast(), len) };
+            assert_eq!(r, 0, "connect: {}", io::Error::last_os_error());
+            let (server, _) = self.listener.accept().unwrap();
+            server.set_nonblocking(true).unwrap();
+            // Fill it before it is registered, until a round after a pause
+            // writes nothing (contract 6 covers registered descriptors).
+            // Non-blocking, since macOS blocks a `MSG_DONTWAIT` send on a
+            // blocking socket.
+            let chunk = [b'f'; 4096];
+            // SAFETY: fcntl on a descriptor this function owns.
+            unsafe {
+                let fl = libc::fcntl(client.as_raw_fd(), libc::F_GETFL);
+                libc::fcntl(client.as_raw_fd(), libc::F_SETFL, fl | libc::O_NONBLOCK);
+            }
+            loop {
+                let mut round = 0;
+                loop {
+                    // SAFETY: `chunk` is valid for its length.
+                    let n = unsafe {
+                        libc::send(
+                            client.as_raw_fd(),
+                            chunk.as_ptr().cast(),
+                            chunk.len(),
+                            libc::MSG_DONTWAIT,
+                        )
+                    };
+                    if n <= 0 {
+                        break;
+                    }
+                    round += n;
+                }
+                if round == 0 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let fd = b.register(client, FdKind::Stream).unwrap();
+            (fd, MioPeer::Stream(Some(server)))
         }
 
         fn stream(&mut self, b: &mut MioBackend) -> (MioFd, MioPeer) {

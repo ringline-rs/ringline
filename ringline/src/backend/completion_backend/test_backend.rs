@@ -491,8 +491,8 @@ impl TestBackend {
                 }
                 None => {
                     // A send that stopped short reports what it has
-                    // written, and with `Caps::SEND_WAITED` every stop for
-                    // room, at the count where it stopped (contract 4).
+                    // written, and every stop for room, with `F_WAITED`, at
+                    // the count where it stopped (contract 4).
                     let p = &mut pending[i];
                     let stopped = std::mem::take(&mut p.stopped);
                     if p.progress > p.reported || (stopped && !p.reported_stop) {

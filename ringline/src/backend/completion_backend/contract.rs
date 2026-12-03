@@ -82,15 +82,11 @@ pub(crate) trait Harness {
     /// the peer's receive buffer hold together.
     fn unsendable_len(&self) -> usize;
     /// A connected stream socket registered with `b` whose send buffer is
-    /// full, and its peer, which has read nothing; `None` from a harness
-    /// that does not make one. A harness for a backend that reports
-    /// [`Caps::SEND_WAITED`] must make one. For a kernel socket: write to
-    /// the descriptor before registering it until a write fails with
-    /// `EAGAIN`, and repeat after a pause until a round writes nothing
+    /// full, and its peer, which has read nothing. For a kernel socket:
+    /// before registering it, write to it, non-blocking, until a write fails
+    /// with `EAGAIN`, and repeat after a pause until a round writes nothing
     /// (contract 6 covers registered descriptors only).
-    fn full_stream(&mut self, _b: &mut Self::B) -> Option<(Fd<Self>, Self::Peer)> {
-        None
-    }
+    fn full_stream(&mut self, b: &mut Self::B) -> (Fd<Self>, Self::Peer);
 }
 
 type Fd<H> = <<H as Harness>::B as CompletionBackend>::Fd;
@@ -488,20 +484,13 @@ pub(crate) fn send_reports_progress_before_waiting_for_room<H: Harness>(h: &mut 
     finish(b, &mut out);
 }
 
-/// Contract 4, for a backend with [`Caps::SEND_WAITED`]: a `Send`
-/// submitted to a socket whose send buffer is full stops before its first
-/// byte, and reports that stop with a progress completion of 0 carrying
-/// `F_WAITED`, before its final completion.
+/// Contract 4: a `Send` submitted to a socket whose send buffer is full
+/// stops before its first byte, and reports that stop with a progress
+/// completion of 0 carrying `F_WAITED`, before its final completion.
 pub(crate) fn a_send_on_a_full_socket_reports_progress_zero<H: Harness>(h: &mut H) {
     let mut out = Vec::new();
     let mut b = h.setup();
-    if !b.caps().contains(Caps::SEND_WAITED) {
-        finish(b, &mut out);
-        return;
-    }
-    let (fd, mut peer) = h
-        .full_stream(&mut b)
-        .expect("a harness for a SEND_WAITED backend makes a full stream");
+    let (fd, mut peer) = h.full_stream(&mut b);
     let more = *b"more";
     unsafe {
         b.submit(
@@ -1334,7 +1323,7 @@ impl Harness for TestHarness {
         2 * self.opts.send_buffer
     }
 
-    fn full_stream(&mut self, b: &mut TestBackend) -> Option<(TestFd, TestFd)> {
+    fn full_stream(&mut self, b: &mut TestBackend) -> (TestFd, TestFd) {
         const FILL: u64 = u64::MAX;
         let (fd, peer) = self.stream(b);
         let fill = vec![b'f'; self.opts.send_buffer];
@@ -1351,12 +1340,14 @@ impl Harness for TestHarness {
             )
             .unwrap()
         };
+        let end = Instant::now() + DEADLINE;
         while !out
             .iter()
             .any(|c: &Completion| c.user_data == FILL && !is_progress(c))
         {
+            assert!(Instant::now() < end, "the fill never completed: {out:?}");
             b.poll(&mut out).unwrap();
         }
-        Some((fd, peer))
+        (fd, peer)
     }
 }
