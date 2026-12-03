@@ -44,11 +44,8 @@ pub(crate) struct WakeFd {
 
 #[cfg(has_io_uring)]
 impl WakeFd {
-    /// Wrap a raw file descriptor as a non-owning fd carrier. Only valid
-    /// for fds that accept writes (io_uring's eventfd is bidirectional; the
-    /// mio backend's pipe read end is NOT — its driver receives the write
-    /// end explicitly).
-    #[cfg(has_io_uring)]
+    /// Wrap io_uring's eventfd, which accepts writes, as a non-owning
+    /// carrier.
     pub(crate) fn from_raw_fd(fd: RawFd) -> Self {
         WakeFd { fd }
     }
@@ -65,13 +62,7 @@ impl WakeFd {
     }
 }
 
-/// Owns the wake fd.
-///
-/// On mio it also owns the pipe's read end, which the worker polls but does
-/// not close. A write to a pipe whose read end has closed raises SIGPIPE, which
-/// kills a process whose SIGPIPE disposition is `SIG_DFL`. With both ends owned
-/// here, a write after the worker has exited goes into the pipe buffer, or
-/// fails with `EAGAIN` once the buffer is full.
+/// Owns the worker's eventfd.
 #[cfg(has_io_uring)]
 struct WakeFdInner {
     fd: OwnedFd,
@@ -209,8 +200,8 @@ pub struct WakeHandle {
 impl WakeHandle {
     /// Wake the associated worker.
     ///
-    /// Non-blocking and never reports an error. If the eventfd is full the
-    /// write fails with `EAGAIN`, and a wake is already pending.
+    /// Non-blocking and never reports an error. On io_uring, if the eventfd
+    /// is full the write fails with `EAGAIN`, and a wake is already pending.
     pub fn wake(&self) {
         #[cfg(has_io_uring)]
         wake_fd(self.inner.fd.as_raw_fd());
@@ -259,11 +250,7 @@ fn wake_fd(fd: RawFd) {
     crate::sys::write_token(fd);
 }
 
-/// Create a per-worker wake fd.
-///
-/// With io_uring: creates an `eventfd(2)`.
-/// Without io_uring: creates a `pipe(2)` and returns `(read_fd, WakeHandle)`;
-/// `WakeHandle` writes to the write end and owns both ends.
+/// Create a per-worker `eventfd(2)` and the handle that owns it.
 #[cfg(has_io_uring)]
 pub(crate) fn create_wake_fd() -> io::Result<(RawFd, WakeHandle)> {
     let efd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };

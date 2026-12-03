@@ -2267,11 +2267,10 @@ impl RinglineBuilder {
                 None
             };
             let rx = worker_rxs.remove(0);
-            // (read end for polling, write end for cross-thread wakes —
-            // on the mio backend these are the two ends of a pipe; the
-            // disk-I/O pool must write the WRITE end. It used to be handed
-            // the read end, so every fs completion wake was an EBADF no-op
-            // and completions were only noticed at the poll timeout.)
+            // (`WakeSource` and the carrier other threads wake through: on
+            // io_uring the eventfd the loop reads and a `WakeFd` on it; on
+            // mio `()` and a `WakeFd` the driver installs its backend's
+            // waker into.)
             let eventfd = (worker_eventfds.remove(0), worker_wake_fds[worker_id]);
             let worker_shutdown_flag = shutdown_flag.clone();
             let worker_listen_gates = listen_gates.clone();

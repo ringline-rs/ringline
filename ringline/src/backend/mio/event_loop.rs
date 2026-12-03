@@ -100,8 +100,8 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         // would, so the acceptor sees the worker gone and routes around it.
         drop(self.driver.accept_rx.take());
         // Close this worker's sockets: no task reads or writes them again,
-        // and a peer then sees the connection end. Each `Close` cancels the connection's operations and
-        // closes its descriptor when the backend runs it, in the `poll` below.
+        // and a peer then sees the connection end. Each `Close` cancels the
+        // connection's operations and closes its descriptor when the backend runs it, in the `poll` below.
         for idx in 0..self.driver.backend_conns.len() {
             if let Some((fd, _)) = std::mem::take(&mut self.driver.backend_conns[idx]).fd {
                 let user_data = encode_user_data(UD_CLOSE, idx as u32, 0);
@@ -207,7 +207,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             config.udp_recv_queue_capacity,
         );
         executor.set_send_admission_order(config.send_admission_order);
-        // A waker woken off this thread rings the worker's own wake fd.
+        // A waker woken off this thread wakes the worker through its wake handle.
         if let Some(handle) = config
             .wake_keep_alive
             .as_ref()

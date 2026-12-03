@@ -133,11 +133,12 @@ the earliest of the next tick (`tick_timeout_us`), the earliest timer, and the
 earliest TLS handshake, connect and close deadline, or no timeout with no tick
 and nothing due. It then handles the completions (connect, receive, hangup,
 send, writable, shutdown, close) and the readiness of the sockets the driver
-still polls itself (UDP), drains cross-thread channels, polls ready tasks,
+still polls itself (UDP, and on Hermit with the `ringkern` feature the
+completion ring), drains cross-thread channels, polls ready tasks,
 finishes deferred closes, and calls `on_tick`. A cross-thread wake ends the
 wait without a completion, so the loop drains every channel on each
-iteration. Outside `MioBackend` the driver makes no system call on a
-registered socket except the `SO_SNDBUF` read behind
+iteration. Outside `MioBackend` the driver makes no system call on a socket
+registered with `MioBackend` except the `SO_SNDBUF` read behind
 `SendHalf::send_buffer_size` (rule 6 of the contract in
 `backend/completion_backend/mod.rs`).
 

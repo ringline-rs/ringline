@@ -110,8 +110,8 @@ pub(crate) enum SendSide {
 /// Per-connection state of a stream registered with the worker's
 /// [`MioBackend`]: an accepted stream (`Driver::attach_recv_stream`), or an
 /// outbound one from its `Connect` on (`DriverCtx::start_connect`). The
-/// backend connects it, receives on it and writes to it. The driver reads `SO_SNDBUF` through `fd`'s raw
-/// descriptor (`SendHalf::send_buffer_size`), which stays open until the
+/// backend connects it, receives on it and writes to it. The driver reads
+/// `SO_SNDBUF` through `fd`'s raw descriptor (`SendHalf::send_buffer_size`), which stays open until the
 /// `Close` that `finish_close` submits runs.
 #[derive(Default)]
 pub(crate) struct BackendConn {
@@ -406,8 +406,9 @@ pub(crate) struct Driver {
     pub(crate) connect_slots_free: Vec<u32>,
     /// The worker's backend. Its `Poll` also carries the sources the driver
     /// handles itself, registered through `MioBackend::registry` with
-    /// tokens below its `managed_tokens`: UDP sockets (`udp_token_base + i`)
-    /// and, with the `ringkern` feature on Hermit, the completion ring. Their events come back from
+    /// tokens outside its `managed_tokens`: UDP sockets
+    /// (`udp_token_base + i`) and, with the `ringkern` feature on Hermit, the
+    /// completion ring. Their events come back from
     /// `MioBackend::take_raw_events`.
     pub(crate) backend: MioBackend,
     /// Per connection: its stream's state on the backend.
@@ -478,7 +479,7 @@ pub(crate) struct Driver {
     pub(crate) connect_deadlines: Vec<Option<std::time::Instant>>,
     /// TLS handshakes in progress and their deadlines.
     pub(crate) handshake_deadlines: crate::tls::handshake_deadline::HandshakeDeadlines,
-    /// Whether to set TCP_NODELAY on accepted connections.
+    /// Whether to set TCP_NODELAY on accepted and outbound connections.
     pub(crate) tcp_nodelay: bool,
     /// Connections whose teardown has been requested (`close_pending`),
     /// awaiting executor cleanup and slot release by the event loop's
@@ -2272,8 +2273,7 @@ impl Drop for Driver {
 /// `Connect` connects it, and the option is set here because nothing outside
 /// the backend makes a system call on its descriptor once it is registered
 /// (contract 6 in `completion_backend`). A failure to set the option is
-/// ignored, as it was when the option was set after the connect. The
-/// backend makes the socket nonblocking when it registers it.
+/// ignored. The backend makes the socket nonblocking when it registers it.
 pub(crate) fn connect_socket(addr: &SocketAddr, nodelay: bool) -> io::Result<OwnedFd> {
     use std::os::fd::FromRawFd;
 
