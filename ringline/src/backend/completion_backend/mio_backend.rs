@@ -186,8 +186,11 @@ pub(crate) struct MioWaker {
 impl Wake for MioWaker {
     fn wake(&self) {
         // The flag first, so a wait that finds the notify descriptor
-        // drained still sees it.
-        self.woken.store(true, Ordering::Release);
+        // drained still sees it. A read-modify-write, not a store: when two
+        // threads wake the worker, the second one's write then continues the
+        // first one's release sequence, so the worker's acquire swap that
+        // reads it makes both wakers' earlier writes visible.
+        self.woken.swap(true, Ordering::AcqRel);
         // An error leaves the wait to end at its timeout; there is no one
         // to report it to.
         let _ = self.waker.wake();
@@ -1168,10 +1171,10 @@ impl CompletionBackend for MioBackend {
         };
         self.poll_events(timeout)?;
         // Every waker publishes what it wakes for (an inbox id, a channel
-        // message, the shutdown flag) before it stores the flag, and the
-        // event loop reads all of them after every wait, so clearing the
-        // flag here loses nothing and saves the next wait a zero-timeout
-        // poll.
+        // message, the shutdown flag, or state the handler reads in
+        // `on_tick`) before it sets the flag, and the event loop reads all of
+        // them, and calls `on_tick`, after every wait, so clearing the flag
+        // here loses nothing and saves the next wait a zero-timeout poll.
         self.woken.swap(false, Ordering::AcqRel);
         self.advance_dirty();
         self.collect(out);
