@@ -422,9 +422,9 @@ pub fn verify_source_claims(root: &Path) -> io::Result<()> {
     require_order_after(
         &mio_driver,
         "pub(crate) fn finish_close",
-        "self.tcp_streams[idx].take()",
+        "Op::Close { fd, reset }",
         "self.connections.release(conn_index)",
-        "Mio closes the socket before recycling the connection slot",
+        "Mio submits the socket's Close before recycling the connection slot",
     )?;
 
     let manifest = fs::read_to_string(root.join("ringline/Cargo.toml"))?;

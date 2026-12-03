@@ -1,7 +1,7 @@
 //! Mio backend event loop — readiness-based I/O dispatch.
 
 use std::io;
-use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd, RawFd};
+use std::os::fd::{FromRawFd, OwnedFd};
 use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,8 +22,8 @@ use crate::backend::completion_backend::mio_backend::Readiness;
 use crate::backend::completion_backend::{Completion, CompletionBackend, Op};
 
 use super::driver::{
-    InFlightRecv, PendingSend, RecvArm, RecvBuf, SendSide, UD_CLOSE, UD_HANGUP, UD_RECV, UD_SEND,
-    UD_SHUTDOWN, UD_WRITABLE, WAKE_TOKEN, decode_user_data, encode_user_data,
+    InFlightRecv, PendingSend, RecvArm, RecvBuf, SendSide, UD_CLOSE, UD_CONNECT, UD_HANGUP,
+    UD_RECV, UD_SEND, UD_SHUTDOWN, UD_WRITABLE, decode_user_data, encode_user_data,
 };
 
 /// Mio-based event loop (one per worker thread).
@@ -37,6 +37,9 @@ pub(crate) struct AsyncEventLoop<A: AsyncEventHandler> {
     event_list: Vec<(mio::Token, Readiness)>,
     /// The iteration's completions, kept for the same reason.
     completions: Vec<Completion>,
+    /// The longest a wait lasts (`ConfigBuilder::tick_timeout_us`), so that
+    /// `on_tick` runs at least that often; `None` for no tick.
+    tick: Option<Duration>,
 }
 
 impl<A: AsyncEventHandler> AsyncEventLoop<A> {
@@ -97,12 +100,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         // would, so the acceptor sees the worker gone and routes around it.
         drop(self.driver.accept_rx.take());
         // Close this worker's sockets: no task reads or writes them again,
-        // and a peer then sees the connection end.
-        for stream in self.driver.tcp_streams.iter_mut() {
-            drop(stream.take());
-        }
-        // The backend's: each `Close` cancels the connection's operations and
-        // closes its descriptor when the backend runs it, in the `poll` below.
+        // and a peer then sees the connection end. Each `Close` cancels the
+        // connection's operations and closes its descriptor when the backend
+        // runs it, in the `poll` below.
         for idx in 0..self.driver.backend_conns.len() {
             if let Some((fd, _)) = std::mem::take(&mut self.driver.backend_conns[idx]).fd {
                 let user_data = encode_user_data(UD_CLOSE, idx as u32, 0);
@@ -145,7 +145,6 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         config: &Config,
         handler: A,
         accept_rx: Option<crate::handoff::Receiver<crate::acceptor::AcceptedConn>>,
-        eventfd: RawFd,
         wake_fd: crate::wakeup::WakeFd,
         shutdown_flag: Arc<AtomicBool>,
         resolve_rx: Option<crossbeam_channel::Receiver<crate::resolver::ResolveResponse>>,
@@ -185,7 +184,6 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         let driver = Driver::new(
             config,
             accept_rx,
-            eventfd,
             wake_fd,
             shutdown_flag,
             resolve_rx,
@@ -210,7 +208,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             config.udp_recv_queue_capacity,
         );
         executor.set_send_admission_order(config.send_admission_order);
-        // A waker woken off this thread rings the worker's own wake fd.
+        // A waker woken off this thread wakes the worker through its wake handle.
         if let Some(handle) = config
             .wake_keep_alive
             .as_ref()
@@ -225,6 +223,8 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             executor,
             event_list: Vec::with_capacity(1024),
             completions: Vec::with_capacity(1024),
+            tick: (config.tick_timeout_us > 0)
+                .then(|| Duration::from_micros(config.tick_timeout_us)),
         })
     }
 
@@ -232,12 +232,6 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     ///
     /// `run()` can still return an error after the listener becomes live.
     pub(crate) fn prepare_run(&mut self) -> Result<(), crate::error::Error> {
-        // Register the wake pipe read-end with mio Poll.
-        self.driver.backend.registry().register(
-            &mut super::SourceFd(&self.driver.wake_pipe_fd),
-            WAKE_TOKEN,
-            mio::Interest::READABLE,
-        )?;
         // Ringkern's completion ring polls readable while completions wait;
         // `drain_channels` reaps them.
         #[cfg(all(target_os = "hermit", feature = "ringkern"))]
@@ -317,7 +311,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             let timeout = if self.executor.ready_queue.is_empty() {
                 self.compute_poll_timeout()
             } else {
-                Duration::ZERO
+                Some(Duration::ZERO)
             };
 
             // 3. and 4. Submit queued sends, wait for completions and for
@@ -327,10 +321,10 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             self.wait_for_io(timeout)?;
             self.deliver_settled_sends();
 
-            // 5. Drain cross-thread channels unconditionally (not just on wake
-            //    events). On macOS/kqueue, SourceFd edge-triggered semantics can
-            //    miss pipe writes that arrive between reregister and poll. The
-            //    try_recv calls are cheap — O(1) when empty.
+            // 5. Drain cross-thread channels unconditionally: a wake ends the
+            //    backend's wait without a completion, so nothing says which
+            //    channel it was for. The try_recv calls are cheap — O(1) when
+            //    empty.
             self.drain_channels();
 
             // 6. Collect wakeups and poll ready tasks.
@@ -442,7 +436,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             if self.driver.sends_dirty.is_empty() {
                 break;
             }
-            if self.wait_for_io(Duration::ZERO).is_err() {
+            if self.wait_for_io(Some(Duration::ZERO)).is_err() {
                 break;
             }
         }
@@ -454,13 +448,13 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// `Recv` on since, wait up to `timeout` for completions and for the
     /// events of the driver's own sources, then handle the events and the
     /// completions, and mark the sends that waited for room.
-    fn wait_for_io(&mut self, timeout: Duration) -> Result<(), crate::error::Error> {
+    fn wait_for_io(&mut self, timeout: Option<Duration>) -> Result<(), crate::error::Error> {
         self.driver.submit_dirty_sends();
         self.driver.arm_hangups();
         let mut submitted = std::mem::take(&mut self.driver.sends_submitted);
         let mut completions = std::mem::take(&mut self.completions);
         completions.clear();
-        if let Err(e) = self.driver.backend.wait(&mut completions, Some(timeout)) {
+        if let Err(e) = self.driver.backend.wait(&mut completions, timeout) {
             self.completions = completions;
             self.driver.sends_submitted = submitted;
             return Err(crate::error::Error::Io(e));
@@ -482,14 +476,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         self.driver.backend.take_raw_events(&mut event_list);
 
         for (token, r) in event_list.drain(..) {
-            let (readable, writable) = (r.readable, r.writable);
+            let readable = r.readable;
             let is_err = r.error || r.read_closed || r.write_closed || r.priority;
             match token {
-                WAKE_TOKEN => {
-                    if readable {
-                        self.drain_wake_pipe();
-                    }
-                }
                 // Reaped, and the ring re-registered, in `drain_channels`.
                 #[cfg(all(target_os = "hermit", feature = "ringkern"))]
                 super::kernel_ring::RING_TOKEN => {
@@ -513,27 +502,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                         self.driver.register_udp_again(udp_index);
                     }
                 }
-                tok => {
-                    let conn_index = (tok.0 - 1) as u32;
-                    // A connect's event that came in the batch after the
-                    // one that handed the stream to the backend.
-                    if self.driver.recv_on_backend(conn_index) {
-                        continue;
-                    }
-                    let connecting = self
-                        .driver
-                        .connections
-                        .get(conn_index)
-                        .is_some_and(|cs| matches!(cs.lifecycle, Lifecycle::Connecting));
-                    // Only a connecting stream is the driver's own. Writable
-                    // (or error — handle_connect_ready reads SO_ERROR) resolves
-                    // the connect: it hands the stream to the backend, which
-                    // then reads a server-speaks-first greeting or a TLS
-                    // connection's handshake.
-                    if connecting && (writable || is_err) {
-                        self.handle_connect_ready(conn_index);
-                    }
-                }
+                tok => debug_assert!(false, "event for unknown token {tok:?}"),
             }
         }
         self.event_list = event_list;
@@ -548,29 +517,6 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             self.driver.sends_submitted = submitted;
         }
         Ok(())
-    }
-
-    /// Drain the wake pipe and re-register for the next event.
-    fn drain_wake_pipe(&mut self) {
-        let mut drain_buf = [0u8; 256];
-        loop {
-            let result = unsafe {
-                libc::read(
-                    self.driver.wake_pipe_fd,
-                    drain_buf.as_mut_ptr().cast(),
-                    drain_buf.len(),
-                )
-            };
-            if result <= 0 {
-                break;
-            }
-        }
-        // Re-register so we get notified again (kqueue consumes the registration).
-        let _ = self.driver.backend.registry().reregister(
-            &mut super::SourceFd(&self.driver.wake_pipe_fd),
-            WAKE_TOKEN,
-            mio::Interest::READABLE,
-        );
     }
 
     /// Send an fsync the completed writes before it released (#905). If the
@@ -700,19 +646,21 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
 
     /// Drain all cross-thread channels: accept, resolve, spawn, blocking.
     ///
-    /// Called unconditionally on every event loop iteration (not just on wake
-    /// pipe events) to avoid missed wakeups on macOS/kqueue.
+    /// Called on every event loop iteration: a wake ends the backend's wait
+    /// with no completion, so nothing says which channel it was for.
     fn drain_channels(&mut self) {
-        // A disk-I/O completion queued from here on writes the wake pipe
-        // again; one queued before is read below. A swap, not a store: if a
-        // pool thread's swap comes first in the flag's order, its release
+        // A disk-I/O completion queued from here on wakes the worker again;
+        // one queued before is read below. A swap, not a store: if a pool
+        // thread's swap comes first in the flag's order, its release
         // synchronizes with this acquire, so the channel read below sees its
-        // response; otherwise that thread reads `false` and writes the pipe.
+        // response; otherwise that thread reads `false` and wakes the worker.
         // The load skips the swap on an iteration with no disk-I/O wake. If it
-        // reads `false` while the flag is set, the pool thread that set it first
-        // wrote the pipe and that byte has not been read here (reading it would
-        // make the set visible to this load), so the next poll returns and the
-        // next iteration swaps.
+        // reads `false` while the flag is set, no wait here has returned the
+        // wake of the pool thread that set it (the selector event, or an
+        // acquire swap of `MioBackend`'s wake flag in `wait`, comes after the
+        // set and before the wait's return, and either makes the set visible
+        // to this load), so the next wait returns and the next iteration
+        // swaps.
         if self.driver.disk_io_wake_pending.load(Ordering::Relaxed) {
             self.driver
                 .disk_io_wake_pending
@@ -1151,112 +1099,104 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         }
     }
 
-    /// Handle a connecting stream's writable or error event: the connect
-    /// completed or failed.
-    fn handle_connect_ready(&mut self, conn_index: u32) {
-        let idx = conn_index as usize;
-
-        if let Some(cs) = self.driver.connections.get_mut(conn_index)
-            && matches!(cs.lifecycle, Lifecycle::Connecting)
-        {
-            // Connect completed — check SO_ERROR for connect failure.
-            // Clear any connect timeout.
-            if self.driver.connect_deadlines[idx].take().is_some() {
-                self.driver.connect_pending -= 1;
-            }
-
-            let result = if let Some(ref stream) = self.driver.tcp_streams[idx] {
-                match stream.take_error() {
-                    Ok(Some(e)) => Err(e), // connect failed (ECONNREFUSED, etc.)
-                    Ok(None) => Ok(()),    // connect succeeded
-                    Err(e) => Err(e),      // getsockopt itself failed
-                }
-            } else {
-                Err(io::Error::other("stream missing"))
-            };
-
-            if result.is_ok() {
-                cs.mark_connected();
-
-                // No `ConnectFuture` is waiting: it was dropped while the
-                // connect was in flight, so no task will use the connection.
-                // Close it, plain or TLS, rather than leave it established
-                // with no owner.
-                if !self.executor.connect_waiters[idx] {
-                    self.driver.close_connection(conn_index);
-                    return;
-                }
-
-                // Set TCP_NODELAY if configured.
-                if self.driver.tcp_nodelay
-                    && let Some(ref stream) = self.driver.tcp_streams[idx]
-                {
-                    let _ = stream.set_nodelay(true);
-                }
-
-                let tls = self
-                    .driver
-                    .tls_table
-                    .as_ref()
-                    .is_some_and(|t| t.has(conn_index));
-                // The stream moves to the backend, which receives on it from
-                // here on.
-                let handed = match self.driver.tcp_streams[idx].take() {
-                    Some(mut stream) => {
-                        let _ = self.driver.backend.registry().deregister(&mut stream);
-                        // SAFETY: `into_raw_fd` gave up the descriptor, so the
-                        // `OwnedFd` is its only owner.
-                        let fd = unsafe { OwnedFd::from_raw_fd(stream.into_raw_fd()) };
-                        self.driver.attach_recv_stream(conn_index, fd, tls)
-                    }
-                    None => Err(io::Error::other("stream missing")),
-                };
-                if let Err(e) = handed {
-                    self.executor.wake_connect(conn_index, Err(e));
-                    self.driver.close_connection(conn_index);
-                    return;
-                }
-
-                // TLS client path: queue the ClientHello and arm the receive
-                // for the server's flight; the connect waiter is woken when
-                // the handshake completes (`apply_tls_recv_result`).
-                if tls && let Some(ref mut tls_table) = self.driver.tls_table {
-                    let mut out = std::mem::take(&mut self.driver.tls_out);
-                    crate::tls::flush_tls_output_mio_queued(tls_table, &mut out, conn_index);
-                    for bytes in out.drain(..) {
-                        self.driver.queue_send(idx, PendingSend::plain(bytes));
-                    }
-                    self.driver.tls_out = out;
-                    let generation = self.driver.connections.generation(conn_index);
-                    let driver = &mut self.driver;
-                    driver
-                        .handshake_deadlines
-                        .arm(conn_index, generation, |i, g| {
-                            crate::tls::handshake_deadline::in_progress(&driver.connections, i, g)
-                        });
-                    if let Some(err) = self.driver.arm_recv(conn_index, None) {
-                        self.executor.wake_connect(conn_index, Err(err));
-                    }
-                    return;
-                }
-
-                if let Some(cs) = self.driver.connections.get_mut(conn_index) {
-                    cs.established = true;
-                }
-                metrics::CONNECTIONS_ACTIVE.increment();
-            }
-
-            match result {
-                Err(e) => {
-                    // Connect failed — clean up the connection.
-                    self.executor.wake_connect(conn_index, Err(e));
-                    self.driver.close_connection(conn_index);
-                }
-                Ok(()) => {
-                    self.executor.wake_connect(conn_index, Ok(()));
-                }
-            }
+    /// A `Connect` completed: `result` is 0 or a negated errno. A connect
+    /// that succeeded starts receiving on the stream (a server-speaks-first
+    /// greeting, or a TLS connection's handshake) and submits what was
+    /// queued; one that failed wakes its waiter with the error and closes
+    /// the connection. A `Connect` whose connection is gone was cancelled by
+    /// its `Close` (or completed just before it), and only gives back its
+    /// slot.
+    fn complete_connect(&mut self, conn_index: u32, slot: u32, result: i32) {
+        let Some(entry) = self
+            .driver
+            .connect_slots
+            .get_mut(slot as usize)
+            .and_then(Option::take)
+        else {
+            debug_assert!(false, "Connect completion for empty slot {slot}");
+            return;
+        };
+        self.driver.connect_slots_free.push(slot);
+        debug_assert_eq!(entry.conn_index, conn_index);
+        // The backend is done with the address.
+        drop(entry.addr);
+        if !self.is_live(conn_index, entry.generation) {
+            return;
         }
+        let idx = conn_index as usize;
+        if self.driver.backend_conns[idx].send == (SendSide::Connect { slot }) {
+            self.driver.backend_conns[idx].send = SendSide::Idle;
+        }
+        // Sends queued while the connect ran (a TLS client's flight, a
+        // `shutdown_write`) go out in the pass before the next wait.
+        self.driver.mark_send_dirty(idx);
+        let Some(cs) = self.driver.connections.get_mut(conn_index) else {
+            return;
+        };
+        // A close requested while the connect ran (its timeout, or a dropped
+        // `ConnectFuture`) owns the connection.
+        if !matches!(cs.lifecycle, Lifecycle::Connecting) {
+            return;
+        }
+        if self.driver.connect_deadlines[idx].take().is_some() {
+            self.driver.connect_pending -= 1;
+        }
+        if result < 0 {
+            self.executor
+                .wake_connect(conn_index, Err(io::Error::from_raw_os_error(-result)));
+            self.driver.close_connection(conn_index);
+            return;
+        }
+        cs.mark_connected();
+
+        // No `ConnectFuture` is waiting: it was dropped while the connect was
+        // in flight, so no task will use the connection. Close it, plain or
+        // TLS, rather than leave it established with no owner.
+        if !self.executor.connect_waiters[idx] {
+            self.driver.close_connection(conn_index);
+            return;
+        }
+
+        // The receive side starts idle, so a `Hangup` is armed before the
+        // next wait unless a receive is armed first: by a reader that
+        // parks, or below, for a TLS connection's handshake.
+        self.driver.queue_recv_idle(conn_index);
+
+        let tls = self
+            .driver
+            .tls_table
+            .as_ref()
+            .is_some_and(|t| t.has(conn_index));
+        self.driver.backend_conns[idx].tls = tls;
+
+        // TLS client path: queue the ClientHello and arm the receive for
+        // the server's flight; the connect waiter is woken when the
+        // handshake completes (`apply_tls_recv_result`).
+        if tls && let Some(ref mut tls_table) = self.driver.tls_table {
+            let mut out = std::mem::take(&mut self.driver.tls_out);
+            crate::tls::flush_tls_output_mio_queued(tls_table, &mut out, conn_index);
+            for bytes in out.drain(..) {
+                self.driver.queue_send(idx, PendingSend::plain(bytes));
+            }
+            self.driver.tls_out = out;
+            let generation = self.driver.connections.generation(conn_index);
+            let driver = &mut self.driver;
+            driver
+                .handshake_deadlines
+                .arm(conn_index, generation, |i, g| {
+                    crate::tls::handshake_deadline::in_progress(&driver.connections, i, g)
+                });
+            if let Some(err) = self.driver.arm_recv(conn_index, None) {
+                self.executor.wake_connect(conn_index, Err(err));
+            }
+            return;
+        }
+
+        if let Some(cs) = self.driver.connections.get_mut(conn_index) {
+            cs.established = true;
+        }
+        metrics::CONNECTIONS_ACTIVE.increment();
+        self.executor.wake_connect(conn_index, Ok(()));
     }
 
     /// Handle one completion of an operation the driver submitted to its
@@ -1281,6 +1221,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             UD_SHUTDOWN => self
                 .driver
                 .complete_shutdown(conn_index, payload, completion.result),
+            UD_CONNECT => self.complete_connect(conn_index, payload, completion.result),
             // Nothing waits on a `Close`: `finish_close` has released the
             // slot.
             UD_CLOSE => {}
@@ -1828,17 +1769,22 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
 
         // Check for timed-out connect operations. `connect_pending` counts
         // armed deadlines so the common no-outbound-connects case skips the
-        // scan entirely.
+        // scan entirely. The scan also finds the earliest deadline left,
+        // which bounds the next wait (`next_connect_deadline`).
         if self.driver.connect_pending > 0 {
             let now = Instant::now();
             let mut timed_out: Vec<u32> = Vec::new();
+            let mut min: Option<Instant> = None;
             for (idx, deadline) in self.driver.connect_deadlines.iter().enumerate() {
-                if let Some(dl) = deadline
-                    && now >= *dl
-                {
-                    timed_out.push(idx as u32);
+                if let Some(dl) = *deadline {
+                    if now >= dl {
+                        timed_out.push(idx as u32);
+                    } else {
+                        min = Some(min.map_or(dl, |m| m.min(dl)));
+                    }
                 }
             }
+            self.driver.connect_deadline_min = min;
             for conn_index in timed_out {
                 self.driver.connect_deadlines[conn_index as usize] = None;
                 self.driver.connect_pending -= 1;
@@ -1849,21 +1795,26 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         }
     }
 
-    /// Compute the poll timeout from the nearest timer deadline (heap
-    /// peek — no pool scan).
-    fn compute_poll_timeout(&mut self) -> Duration {
-        let default = Duration::from_millis(10); // default tick interval
-        let deadline = match (
+    /// The bound on the backend's wait: the earliest of the next tick
+    /// (`ConfigBuilder::tick_timeout_us`), the earliest timer (a heap peek),
+    /// TLS handshake deadline, connect deadline and close deadline. `None`,
+    /// a wait with no bound, when there is no tick and no deadline. The
+    /// io_uring driver bounds its wait the same way (`wait_bound`).
+    fn compute_poll_timeout(&mut self) -> Option<Duration> {
+        let deadline = [
             self.executor.timer_pool.next_deadline(),
             self.driver.handshake_deadlines.next_deadline(),
-        ) {
-            (Some(a), Some(b)) => a.min(b),
-            (Some(d), None) | (None, Some(d)) => d,
-            (None, None) => return default,
-        };
-        deadline
-            .saturating_duration_since(Instant::now())
-            .min(default)
+            self.driver.next_connect_deadline(),
+            self.driver.next_close_deadline(),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
+        let until = deadline.map(|d| d.saturating_duration_since(Instant::now()));
+        match (until, self.tick) {
+            (Some(until), Some(tick)) => Some(until.min(tick)),
+            (until, tick) => until.or(tick),
+        }
     }
 
     /// Close every TLS connection whose handshake has not completed by its
@@ -2141,8 +2092,9 @@ mod tests {
 
     /// Build an event loop with no acceptor and no optional subsystems.
     ///
-    /// `prepare_run` is deliberately not called (it only registers the wake
-    /// pipe, which nothing here polls). As in `driver::tests::test_driver`,
+    /// `prepare_run` is deliberately not called (it only registers Ringkern's
+    /// completion ring, on Hermit with the `ringkern` feature, which nothing
+    /// here uses). As in `driver::tests::test_driver`,
     /// the returned `WakeHandle` must stay bound for the loop's lifetime.
     fn test_loop(config: &Config) -> (AsyncEventLoop<NoopHandler>, crate::wakeup::WakeHandle) {
         test_loop_with_accept(config, None)
@@ -2331,12 +2283,11 @@ mod tests {
         handler: H,
         accept_rx: Option<crate::handoff::Receiver<crate::acceptor::AcceptedConn>>,
     ) -> (AsyncEventLoop<H>, crate::wakeup::WakeHandle) {
-        let (read_fd, handle) = crate::wakeup::create_wake_fd().expect("wake fd");
+        let ((), handle) = crate::wakeup::create_wake_fd().expect("wake fd");
         let event_loop = AsyncEventLoop::new(
             config,
             handler,
             accept_rx,
-            read_fd,
             handle.as_wake_fd(),
             Arc::new(AtomicBool::new(false)),
             None,
@@ -2354,7 +2305,7 @@ mod tests {
     }
 
     /// `drain_channels` clears the disk-I/O wake flag, so a completion queued
-    /// after it writes the wake pipe.
+    /// after it wakes the worker.
     #[test]
     fn drain_channels_clears_the_disk_io_wake_flag() {
         let config = test_config();
@@ -2926,7 +2877,11 @@ mod tests {
     /// A connected socket pair; the server end is handed over as a raw fd
     /// (as the acceptor thread does), the client end returned so the test
     /// keeps the connection alive.
-    fn accepted_socket() -> (RawFd, std::net::TcpStream, std::net::SocketAddr) {
+    fn accepted_socket() -> (
+        std::os::fd::RawFd,
+        std::net::TcpStream,
+        std::net::SocketAddr,
+    ) {
         use std::os::fd::IntoRawFd;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
         let addr = listener.local_addr().expect("listener address");
@@ -3219,7 +3174,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         while !done(el) {
             assert!(Instant::now() < deadline, "the loop never got there");
-            el.wait_for_io(Duration::from_millis(10))
+            el.wait_for_io(Some(Duration::from_millis(10)))
                 .expect("wait_for_io");
         }
     }
@@ -3646,7 +3601,7 @@ mod tests {
             "the send is still queued when the connection task returns"
         );
         for _ in 0..5 {
-            el.wait_for_io(Duration::from_millis(10))
+            el.wait_for_io(Some(Duration::from_millis(10)))
                 .expect("wait_for_io");
             el.drain_send_completions();
             el.drain_pending_closes();
@@ -3791,7 +3746,7 @@ mod tests {
         client.write_all(b"hello").expect("client write");
         pump_until(&mut el, |el| el.driver.backend_conns[idx].data_waiting);
         for _ in 0..3 {
-            el.wait_for_io(Duration::from_millis(5))
+            el.wait_for_io(Some(Duration::from_millis(5)))
                 .expect("wait_for_io");
         }
         assert_eq!(el.driver.backend_conns[idx].arm, RecvArm::Idle);
@@ -3930,7 +3885,7 @@ mod tests {
             idx,
             crate::backend::mio::driver::PendingSend::plain(vec![7u8; len]),
         );
-        el.wait_for_io(Duration::from_millis(10))
+        el.wait_for_io(Some(Duration::from_millis(10)))
             .expect("wait_for_io");
         assert!(
             matches!(el.driver.backend_conns[idx].send, SendSide::Send { .. }),
@@ -3970,7 +3925,7 @@ mod tests {
             idx,
             crate::backend::mio::driver::PendingSend::plain(vec![7u8; 16 << 20]),
         );
-        el.wait_for_io(Duration::from_millis(10))
+        el.wait_for_io(Some(Duration::from_millis(10)))
             .expect("wait_for_io");
         assert!(
             matches!(el.driver.backend_conns[idx].send, SendSide::Send { .. }),
@@ -4427,7 +4382,7 @@ mod tests {
         el.driver.close_connection(conn_index);
         el.drain_pending_closes();
         assert!(
-            el.driver.tcp_streams[conn_index as usize].is_none(),
+            el.driver.stream_fd(conn_index as usize).is_none(),
             "the close finalized"
         );
         assert_eq!(
@@ -4609,7 +4564,7 @@ mod tests {
         });
         assert!(el.driver.backend_conns[idx].shutdown_due);
         for _ in 0..50 {
-            el.wait_for_io(Duration::from_millis(10))
+            el.wait_for_io(Some(Duration::from_millis(10)))
                 .expect("wait_for_io");
             el.finalize_closes();
             if !el.driver.pending_closes.contains(&conn_index) {
@@ -4621,7 +4576,7 @@ mod tests {
             "the close waited for the shutdown behind the Writable"
         );
         // The backend runs the `Close` in its next wait.
-        el.wait_for_io(Duration::ZERO).expect("wait_for_io");
+        el.wait_for_io(Some(Duration::ZERO)).expect("wait_for_io");
         // Graceful: the peer reads its bytes and then a FIN, not a reset.
         client
             .set_read_timeout(Some(Duration::from_secs(5)))
@@ -4650,7 +4605,7 @@ mod tests {
         let (seen, _) = gate_task(&mut el, ctx);
         assert_eq!(seen.get(), None, "the gate waits for its Writable");
         for _ in 0..50 {
-            el.wait_for_io(Duration::from_millis(10))
+            el.wait_for_io(Some(Duration::from_millis(10)))
                 .expect("wait_for_io");
             if el.driver.backend_conns[idx].writable_event.is_some() {
                 break;
@@ -4668,7 +4623,7 @@ mod tests {
             "the event from before the send is dropped"
         );
         for _ in 0..50 {
-            el.wait_for_io(Duration::from_millis(10))
+            el.wait_for_io(Some(Duration::from_millis(10)))
                 .expect("wait_for_io");
             el.poll_ready_tasks();
             if seen.get().is_some() {
@@ -4914,5 +4869,150 @@ mod tests {
             "the second gate's drop cleared the first's registration"
         );
         assert_eq!(first.get(), None);
+    }
+
+    /// An outbound connection whose `Connect` completes is open, its waiter
+    /// woken, its send side free for what was queued during the connect, and
+    /// its receive side watched by a `Hangup`.
+    #[test]
+    fn a_completed_connect_opens_the_connection_and_arms_its_hangup() {
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let conn = el
+            .driver
+            .make_ctx()
+            .start_connect(listener.local_addr().expect("address"))
+            .expect("connect");
+        let idx = conn.index as usize;
+        el.executor.connect_waiters[idx] = true;
+        assert!(matches!(
+            el.driver.backend_conns[idx].send,
+            SendSide::Connect { .. }
+        ));
+        pump_until(&mut el, |el| {
+            el.driver
+                .connections
+                .get(conn.index)
+                .is_some_and(|c| c.established)
+        });
+        assert_eq!(el.driver.backend_conns[idx].send, SendSide::Idle);
+        assert!(
+            matches!(
+                el.executor.io_results[idx],
+                Some(crate::runtime::IoResult::Connect(Ok(())))
+            ),
+            "the waiter was woken with the connection"
+        );
+        // The pass before the next wait arms the `Hangup`.
+        el.wait_for_io(Some(Duration::ZERO)).expect("wait_for_io");
+        assert_eq!(el.driver.backend_conns[idx].arm, RecvArm::Hangup);
+        assert!(el.driver.connect_slots.iter().all(Option::is_none));
+    }
+
+    /// A connection closed while its `Connect` is in flight: the `Close`
+    /// cancels the `Connect`, whose completion gives back its slot and wakes
+    /// no one.
+    #[test]
+    fn a_connect_cancelled_by_its_close_gives_back_its_slot() {
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let conn = el
+            .driver
+            .make_ctx()
+            .start_connect(listener.local_addr().expect("address"))
+            .expect("connect");
+        let slot = match el.driver.backend_conns[conn.index as usize].send {
+            SendSide::Connect { slot } => slot,
+            other => panic!("no Connect in flight: {other:?}"),
+        };
+        el.driver.close_connection(conn.index);
+        el.drain_pending_closes();
+        assert!(el.driver.connections.get(conn.index).is_none(), "released");
+        assert!(
+            el.driver.connect_slots[slot as usize].is_some(),
+            "in flight"
+        );
+        el.wait_for_io(Some(Duration::from_millis(10)))
+            .expect("wait_for_io");
+        assert!(el.driver.connect_slots[slot as usize].is_none());
+        assert_eq!(el.driver.connect_slots_free, vec![slot]);
+        assert!(el.executor.io_results[conn.index as usize].is_none());
+    }
+
+    /// The wait's bound with no tick: none with nothing due, then a connect
+    /// deadline, then a close deadline.
+    #[test]
+    fn the_wait_is_bounded_by_connect_and_close_deadlines_and_not_otherwise() {
+        let mut config = test_config();
+        config.tick_timeout_us = 0;
+        let (mut el, _wake) = test_loop(&config);
+        assert_eq!(el.compute_poll_timeout(), None, "no tick and nothing due");
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let conn = el
+            .driver
+            .make_ctx()
+            .start_connect(listener.local_addr().expect("address"))
+            .expect("connect");
+        el.driver.make_ctx().arm_connect_timeout(conn.index, 60_000);
+        let bound = el.compute_poll_timeout().expect("the connect deadline");
+        assert!(bound > Duration::from_secs(50) && bound <= Duration::from_secs(60));
+
+        // A close before the connect completes has a close deadline
+        // (`CLOSE_NOTIFY_TIMEOUT`), which is earlier.
+        el.driver.close_connection(conn.index);
+        let bound = el.compute_poll_timeout().expect("the close deadline");
+        assert!(bound <= crate::handler::CLOSE_NOTIFY_TIMEOUT, "{bound:?}");
+    }
+
+    /// When a connect with the earliest deadline completes, the next pass's
+    /// scan raises the cached minimum to the earliest deadline still armed,
+    /// so the wait is not bounded by a deadline that no longer exists.
+    #[test]
+    fn a_completed_connect_no_longer_bounds_the_wait() {
+        let mut config = test_config();
+        config.tick_timeout_us = 0;
+        let (mut el, _wake) = test_loop(&config);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let conn = el
+            .driver
+            .make_ctx()
+            .start_connect(listener.local_addr().expect("address"))
+            .expect("connect");
+        el.driver.make_ctx().arm_connect_timeout(conn.index, 100);
+        // A later deadline on a slot with no connect stands for a connect
+        // still in flight: no completion clears it.
+        let other = conn.index + 1;
+        el.driver.make_ctx().arm_connect_timeout(other, 60_000);
+        assert_eq!(el.driver.connect_pending, 2);
+        let start = Instant::now();
+        while el.driver.connect_pending == 2 {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "the connect did not complete"
+            );
+            el.wait_for_io(Some(Duration::from_millis(10)))
+                .expect("wait");
+        }
+        el.fire_expired_timers();
+        // The connection has no task, so it is closing and its close
+        // deadline bounds the wait; the connect term is checked alone.
+        let until = el
+            .driver
+            .next_connect_deadline()
+            .expect("the other deadline")
+            .saturating_duration_since(Instant::now());
+        assert!(until > Duration::from_secs(50), "{until:?}");
+    }
+
+    /// The configured tick bounds the wait, whatever its length.
+    #[test]
+    fn the_wait_is_bounded_by_the_configured_tick() {
+        let mut config = test_config();
+        config.tick_timeout_us = 250_000;
+        let (mut el, _wake) = test_loop(&config);
+        assert_eq!(el.compute_poll_timeout(), Some(Duration::from_millis(250)));
     }
 }

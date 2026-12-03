@@ -327,10 +327,9 @@ impl Runtime {
     /// out of range.
     ///
     /// The returned handle can be cloned and moved to other threads, and
-    /// stays valid past [`Runtime`] drop — the underlying fd is
-    /// reference-counted and closes only when the last clone is dropped.
-    /// After workers join, calling [`wake`](crate::WakeHandle::wake) is a
-    /// no-op write into an fd nobody is reading.
+    /// stays valid past [`Runtime`] drop: what it wakes through is
+    /// reference-counted and released when the last clone drops. After the
+    /// workers join, [`wake`](crate::WakeHandle::wake) has no effect.
     pub fn worker_wake_handle(&self, idx: usize) -> Option<crate::wakeup::WakeHandle> {
         self.worker_wake_handles.get(idx).cloned()
     }
@@ -1108,9 +1107,9 @@ impl Drop for Runtime {
         //     is a no-op.
         //   * `ListenerSockets::shut_down` only sets a socket option and
         //     calls `shutdown(SHUT_RD)`, both of which can repeat.
-        //   * `WakeHandle::wake` after the workers have joined writes
-        //     into a wake fd that is still open but unread; it never
-        //     errors.
+        //   * `WakeHandle::wake` after the workers have joined goes to an
+        //     eventfd (io_uring) or a backend waker (mio) that is still
+        //     open but unread, and reports no error.
         // Calling it unconditionally here makes the RAII idiom work
         // while leaving the explicit `.shutdown()` path unchanged.
         self.shutdown();
@@ -1753,7 +1752,6 @@ impl RinglineBuilder {
                         &config,
                         handler,
                         accept_rx,
-                        eventfd.0,
                         eventfd.1,
                         shutdown_flag,
                         resolve_rx,
@@ -1869,7 +1867,7 @@ impl RinglineBuilder {
                 Config,
                 Option<crate::handoff::Receiver<crate::acceptor::AcceptedConn>>,
                 Option<crate::handoff::Receiver<crate::park::ParkedFd>>,
-                (RawFd, crate::wakeup::WakeFd),
+                (crate::wakeup::WakeSource, crate::wakeup::WakeFd),
                 Arc<AtomicBool>,
                 Option<crossbeam_channel::Receiver<crate::resolver::ResolveResponse>>,
                 Option<crossbeam_channel::Sender<crate::resolver::ResolveResponse>>,
@@ -1991,7 +1989,7 @@ impl RinglineBuilder {
 
         crate::metrics::init_metadata();
 
-        // Create per-worker channels and wake fds. `worker_wake_handles`
+        // Create per-worker channels and wake handles. `worker_wake_handles`
         // (Arc-based) is what `Runtime` keeps and what
         // `worker_wake_handle()` hands out to users; `worker_wake_fds`
         // (Copy) is what internal request structs and peer handoff use on hot
@@ -2015,8 +2013,9 @@ impl RinglineBuilder {
                 crate::wakeup::create_wake_fd().map_err(crate::error::Error::Io)?;
             worker_txs.push(tx);
             worker_rxs.push(rx);
-            // Not owning: `wake_handle` owns the read side (the eventfd on
-            // io_uring, the pipe's read end on mio) and closes it.
+            // Not owning: on io_uring `wake_handle` owns the eventfd and
+            // closes it. On mio there is nothing to pass: the worker installs
+            // its backend's waker into `wake_handle`.
             worker_eventfds.push(read_fd);
             worker_wake_fds.push(wake_handle.as_wake_fd());
             worker_wake_handles.push(wake_handle);
@@ -2233,10 +2232,10 @@ impl RinglineBuilder {
                 .map(|(idx, sockets, _)| (*idx, Arc::clone(sockets)))
                 .collect();
             config.merged_accept_live = merged_live.clone();
-            // The worker's hold on every wake fd: `config` lives in the worker
-            // thread until it exits. Its event loop reads its own wake fd by
-            // number (the eventfd on io_uring, the pipe's read end on mio), and
-            // in merged accept mode (io_uring) it wakes peers.
+            // The worker's hold on every wake handle: `config` lives in the worker
+            // thread until it exits. On io_uring its event loop reads its own
+            // eventfd by number, and in merged accept mode it wakes peers. On
+            // mio its driver installs its backend's waker through a `WakeFd`.
             config.wake_keep_alive = Some(wake_keep_alive.clone());
             config.runtime_shutdown = Some(runtime_shutdown.clone());
             config.accept_state = Some(Arc::clone(&runtime_shutdown.accept));
@@ -2267,11 +2266,10 @@ impl RinglineBuilder {
                 None
             };
             let rx = worker_rxs.remove(0);
-            // (read end for polling, write end for cross-thread wakes —
-            // on the mio backend these are the two ends of a pipe; the
-            // disk-I/O pool must write the WRITE end. It used to be handed
-            // the read end, so every fs completion wake was an EBADF no-op
-            // and completions were only noticed at the poll timeout.)
+            // (`WakeSource` and the carrier other threads wake through: on
+            // io_uring the eventfd the loop reads and a `WakeFd` on it; on
+            // mio `()` and a `WakeFd` the driver installs its backend's
+            // waker into.)
             let eventfd = (worker_eventfds.remove(0), worker_wake_fds[worker_id]);
             let worker_shutdown_flag = shutdown_flag.clone();
             let worker_listen_gates = listen_gates.clone();

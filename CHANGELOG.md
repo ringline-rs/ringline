@@ -641,6 +641,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `shutdown_write`, after `abort`, or after a send failed.
 - mio: at worker exit, the queued sends the sockets have room for are
   written before the connections close.
+- **Breaking:** mio: `ConfigBuilder::tick_timeout_us` takes effect. A
+  worker's wait for I/O lasts at most the tick, or, with
+  `tick_timeout_us(0)`, until a completion, a cross-thread wake or its
+  earliest timer, TLS handshake, connect or close deadline, as on io_uring.
+  Before, the wait was at most 10 ms whatever the setting, so `on_tick` ran
+  at least every 10 ms on an idle worker; with the default (10 ms) nothing
+  changes. A connect timeout and a close deadline now end the wait at their
+  own time, where they waited for the next 10 ms tick.
+- mio: an error `connect(2)` returns at once for `ringline::connect` (for
+  example `ENETUNREACH`) resolves the connect future with that error's kind.
+  Before, it was wrapped in an error of kind `Other`.
+- mio: a worker is woken from other threads through its poller's waker
+  (`mio::Waker`: an eventfd on epoll, a `kevent` user event on kqueue)
+  instead of a pipe, so each worker holds two descriptors fewer (the pipe's
+  ends), and the worker makes no `read()` per wake on epoll or kqueue.
+  `Runtime::worker_wake_handle` is unchanged.
 
 - **Breaking:** mio: a plaintext TCP or Unix connection reads only while a
   read is parked (`with_data`, `with_bytes`, `recv_ready`, a `ConnStream`
@@ -885,8 +901,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   tick for most, four for a Close or `shutdown`, and 64 for a park drain.
   An idle worker used 3.5% of a core at 1 ms and 0.5% at 10 ms (one pinned
   worker, Linux 6.12 VM, 5 runs). A handler that uses `on_tick` as a 1 ms
-  periodic callback on io_uring sets `tick_timeout_us(1000)`. The setting
-  has no effect on mio, whose wait is at most 10 ms.
+  periodic callback on io_uring sets `tick_timeout_us(1000)`. mio honours
+  the setting too (below).
 - io_uring: the connect timeout and the send backstop no longer use the ring
   either (#838), so the worker submits no timeout of any kind. A connect
   timeout is a deadline in a per-worker heap that bounds the wait for I/O,
@@ -958,8 +974,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   names as `ringline-worker`, `ringline-accept`, `ringline-resolv`,
   `ringline-spawne`, `ringline-blocki` and `ringline-disk-i`, with no index.
   Tooling that matches on those prefixes needs the new ones.
-- mio: a burst of disk-I/O completions writes the worker's wake pipe once
-  instead of once per completion, and the event loop reuses one events
+- mio: a burst of disk-I/O completions wakes the worker once instead of
+  once per completion, and the event loop reuses one events
   `Vec` instead of allocating one per iteration. A serial `fs::read_into`
   makes one allocation per operation instead of two. Finding P1 of
   `docs/journal/2026-11-file-io-audit.md` (#875).
@@ -2831,8 +2847,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   That kills a process whose SIGPIPE disposition is the default; Rust programs
   ignore SIGPIPE unless they reset it. Calling `shutdown()`, joining the
   workers and then dropping the `Runtime` was enough, because the worker
-  closed its wake pipe's read end on exit. The `WakeHandle` now owns both ends
-  of the pipe.
+  closed its wake pipe's read end on exit. The `WakeHandle` now keeps the
+  worker's wake mechanism open, and mio workers no longer wake through a pipe
+  (see the `mio::Waker` entry under Changed).
 
 - Docs: `send_backpressured`'s documented error set omitted
   `io::ErrorKind::NotConnected`, which is what a waiter actually gets when the

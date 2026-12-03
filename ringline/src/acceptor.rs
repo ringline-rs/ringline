@@ -18,7 +18,7 @@ pub struct AcceptedConn {
 /// The runtime's signal to its acceptors to stop: raised by shutdown and by
 /// `Runtime::stop_accepting`.
 ///
-/// An fd from [`create_wake_fd`](crate::wakeup::create_wake_fd) that is
+/// An fd from [`create_signal_fd`](crate::wakeup::create_signal_fd) that is
 /// written and never read, so once raised it stays readable. Every acceptor
 /// polls it beside its listening socket. Clones share the fd, which stays
 /// open while any clone is held.
@@ -30,7 +30,7 @@ pub(crate) struct StopSignal {
 
 impl StopSignal {
     pub(crate) fn new() -> std::io::Result<Self> {
-        let (fd, handle) = crate::wakeup::create_wake_fd()?;
+        let (fd, handle) = crate::wakeup::create_signal_fd()?;
         Ok(StopSignal { fd, handle })
     }
 
@@ -150,8 +150,8 @@ pub struct AcceptorConfig {
     /// Per-worker channels that carry each `AcceptedConn`.
     pub worker_channels: Vec<Sender<AcceptedConn>>,
     /// Per-worker wake handles to wake the event loop after sending a
-    /// connection. Owning, so a worker's wake fd stays open while this
-    /// acceptor can still write to it.
+    /// connection. Owning, so a worker's wake handle stays alive while this
+    /// acceptor can still wake it.
     pub worker_wake_handles: Vec<crate::wakeup::WakeHandle>,
     /// Shared flag set by `Runtime::shutdown` to signal the acceptor to stop.
     pub shutdown_flag: Arc<AtomicBool>,
@@ -723,6 +723,20 @@ mod tests {
         use std::time::Duration;
 
         let (read_fd, wake) = crate::wakeup::create_wake_fd().expect("wake fd");
+        // Whether the worker was woken: on io_uring the eventfd reads a
+        // count; without io_uring no worker installed a waker, so the handle
+        // counts the wake.
+        #[cfg(has_io_uring)]
+        let woken = move || {
+            let mut counter = [0u8; 8];
+            unsafe { libc::read(read_fd, counter.as_mut_ptr().cast(), counter.len()) > 0 }
+        };
+        #[cfg(not(has_io_uring))]
+        let woken = {
+            let () = read_fd;
+            let probe = wake.clone();
+            move || probe.take_early_wakes() > 0
+        };
         let (addr, sockets, gates, rx, config) = acceptor_with_a_full_queue(wake);
         let shutdown_flag = Arc::clone(&config.shutdown_flag);
         let stop = config.stop.clone();
@@ -756,8 +770,7 @@ mod tests {
         // The fd is non-blocking and the `WakeHandle` owns it. The wake
         // follows the send, so it may land just after the receive above.
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        let mut counter = [0u8; 8];
-        while unsafe { libc::read(read_fd, counter.as_mut_ptr().cast(), counter.len()) } <= 0 {
+        while !woken() {
             assert!(
                 std::time::Instant::now() < deadline,
                 "the worker was not woken"

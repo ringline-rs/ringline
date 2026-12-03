@@ -149,8 +149,8 @@ fn a_sleep_shorter_than_the_tick_fires_at_its_deadline() {
 
 /// A pending sleep far past the engine's one-hour cap on a timed wait does
 /// not spin the worker. `on_tick` runs once per loop iteration, so it counts
-/// them: with no tick and nothing else pending an io_uring worker iterates
-/// about once per hour-long wait, and a mio worker about every 10 ms. A
+/// them: with no tick and nothing else pending a worker iterates about once
+/// per hour-long wait on io_uring, and once per timer deadline on mio. A
 /// worker whose wait returned at once would iterate thousands of times in
 /// 300 ms.
 #[test]

@@ -21,25 +21,6 @@ use crate::runtime::send_completion::SendId;
 
 use mio::Interest;
 
-/// What a connecting stream, the only stream the driver registers itself,
-/// is registered for: WRITABLE reports the end of the connect, and READABLE
-/// an error. `PRIORITY` reports a TCP urgent mark on Linux and Android.
-/// Once connected, the stream moves to the backend.
-#[cfg(all(
-    any(target_os = "linux", target_os = "android"),
-    not(mio_unsupported_force_poll_poll)
-))]
-pub(crate) const CONNECT_INTEREST: mio::Interest = mio::Interest::READABLE
-    .add(mio::Interest::WRITABLE)
-    .add(mio::Interest::PRIORITY);
-/// See the Linux definition.
-#[cfg(not(all(
-    any(target_os = "linux", target_os = "android"),
-    not(mio_unsupported_force_poll_poll)
-)))]
-pub(crate) const CONNECT_INTEREST: mio::Interest =
-    mio::Interest::READABLE.add(mio::Interest::WRITABLE);
-
 /// Whether mio uses its poll selector: on Hermit, and on a Unix target built
 /// with `--cfg mio_unsupported_force_poll_poll`. That selector clears an
 /// interest when it fires and restores it when an operation through mio
@@ -48,13 +29,11 @@ pub(crate) const CONNECT_INTEREST: mio::Interest =
 pub(crate) const MIO_POLL_SELECTOR: bool =
     cfg!(any(target_os = "hermit", mio_unsupported_force_poll_poll));
 
-/// mio token 0 is reserved for the wake pipe.
-pub(crate) const WAKE_TOKEN: mio::Token = mio::Token(0);
-
 /// The kind of operation a completion's `user_data` names, in its top 8
 /// bits. Bits 32 to 55 carry the connection index and bits 0 to 31 the
 /// payload: the `Driver::recv_slots` index for [`UD_RECV`], the
-/// `Driver::send_slots` index for [`UD_SEND`], the connection's generation
+/// `Driver::send_slots` index for [`UD_SEND`], the `Driver::connect_slots`
+/// index for [`UD_CONNECT`], the connection's generation
 /// for [`UD_HANGUP`], [`UD_WRITABLE`] and [`UD_SHUTDOWN`].
 pub(crate) const UD_RECV: u8 = 1;
 /// See [`UD_RECV`].
@@ -67,6 +46,9 @@ pub(crate) const UD_CLOSE: u8 = 4;
 pub(crate) const UD_SEND: u8 = 5;
 /// See [`UD_RECV`]: a `ShutdownWrite`.
 pub(crate) const UD_SHUTDOWN: u8 = 6;
+/// See [`UD_RECV`]: a `Connect`. The payload is the `Driver::connect_slots`
+/// index.
+pub(crate) const UD_CONNECT: u8 = 7;
 
 /// The most queued entries one `SendV` carries.
 const MAX_SEND_IOVECS: usize = 1024;
@@ -119,17 +101,22 @@ pub(crate) enum SendSide {
     Writable,
     /// A `ShutdownWrite`.
     Shutdown,
+    /// The `Connect` of an outbound connection, whose entry
+    /// `Driver::connect_slots` holds at `slot` until the completion. No
+    /// receive is armed and nothing is sent until it completes.
+    Connect { slot: u32 },
 }
 
 /// Per-connection state of a stream registered with the worker's
-/// [`MioBackend`] (`Driver::attach_recv_stream`). The backend receives on
-/// it and writes to it. The driver reads `SO_SNDBUF` through `fd`'s raw
-/// descriptor (`SendHalf::send_buffer_size`), which stays open until the
-/// `Close` that `finish_close` submits runs.
+/// [`MioBackend`]: an accepted stream (`Driver::attach_recv_stream`), or an
+/// outbound one from its `Connect` on (`DriverCtx::start_connect`). The
+/// backend connects it, receives on it and writes to it. The driver reads
+/// `SO_SNDBUF` through `fd`'s raw descriptor (`SendHalf::send_buffer_size`),
+/// which stays open until the `Close` that `finish_close` submits runs.
 #[derive(Default)]
 pub(crate) struct BackendConn {
-    /// The backend's descriptor and its raw fd. `None` for a connection
-    /// still connecting, whose stream the driver holds in `tcp_streams`.
+    /// The backend's descriptor and its raw fd. `None` once `finish_close`
+    /// has submitted the `Close`.
     pub(crate) fd: Option<(MioFd, RawFd)>,
     /// A TLS connection: its `Recv` writes ciphertext where its TLS engine
     /// says (`crate::tls::tls_recv_arm`), not into the accumulator.
@@ -205,6 +192,17 @@ pub(crate) struct InFlightRecv {
     pub(crate) buf: RecvBuf,
 }
 
+/// A `Connect` in flight. Kept apart from the connection, as a `Recv`'s
+/// buffer is, so that the address it names stays put until the completion
+/// even when the connection's slot is reused first.
+pub(crate) struct InFlightConnect {
+    pub(crate) conn_index: u32,
+    pub(crate) generation: u32,
+    /// The address the operation names. Boxed: `Driver::connect_slots` can
+    /// grow while the operation is in flight.
+    pub(crate) addr: Box<libc::sockaddr_storage>,
+}
+
 /// The buffer an in-flight `Recv` writes into.
 pub(crate) enum RecvBuf {
     /// A plaintext connection's buffer, detached from its accumulator
@@ -226,19 +224,6 @@ impl RecvBuf {
             RecvBuf::Accumulator(buf) => buf,
             RecvBuf::Tls(_) => panic!("a TLS receive"),
         }
-    }
-}
-
-/// The raw descriptor of connection `idx`'s stream: the driver's own
-/// stream while it connects, or the one registered with the backend.
-pub(crate) fn stream_raw_fd(
-    tcp_streams: &[Option<mio::net::TcpStream>],
-    backend_conns: &[BackendConn],
-    idx: usize,
-) -> Option<RawFd> {
-    match &tcp_streams[idx] {
-        Some(stream) => Some(stream.as_raw_fd()),
-        None => backend_conns[idx].fd.map(|(_, raw)| raw),
     }
 }
 
@@ -404,9 +389,9 @@ pub(crate) struct Driver {
     /// This worker's index into `accept_state`.
     pub(crate) worker_index: usize,
     pub(crate) wake_handle: crate::wakeup::WakeFd,
-    /// Set by a disk-I/O pool thread that wrote the wake pipe, cleared by
+    /// Set by a disk-I/O pool thread that woke the worker, cleared by
     /// `drain_channels` before it reads the responses, so a burst of
-    /// completions writes the pipe once (`disk_io_pool::wake_coalesced`).
+    /// completions wakes the worker once (`disk_io_pool::wake_coalesced`).
     pub(crate) disk_io_wake_pending: Arc<AtomicBool>,
     pub(crate) shutdown_flag: Arc<AtomicBool>,
     pub(crate) shutdown_local: bool,
@@ -415,11 +400,13 @@ pub(crate) struct Driver {
     #[cfg(test)]
     pub(crate) test_fault: Option<std::sync::Arc<crate::config::TestFault>>,
     pub(crate) tls_table: Option<crate::tls::TlsTable>,
-    pub(crate) connect_addrs: Vec<libc::sockaddr_storage>,
+    /// `Connect` operations in flight, indexed by the slot their
+    /// `user_data` carries; `connect_slots_free` lists the empty slots.
+    pub(crate) connect_slots: Vec<Option<InFlightConnect>>,
+    pub(crate) connect_slots_free: Vec<u32>,
     /// The worker's backend. Its `Poll` also carries the sources the driver
     /// handles itself, registered through `MioBackend::registry` with
-    /// tokens below its `managed_tokens`: the wake pipe (`WAKE_TOKEN`),
-    /// connections (`index + 1`) that are connecting, UDP sockets
+    /// tokens outside its `managed_tokens`: UDP sockets
     /// (`udp_token_base + i`) and, with the `ringkern` feature on Hermit, the
     /// completion ring. Their events come back from
     /// `MioBackend::take_raw_events`.
@@ -452,9 +439,6 @@ pub(crate) struct Driver {
     pub(crate) blocking_pool: Option<Arc<crate::blocking::BlockingPool>>,
 
     // ── mio-specific state ───────────────────────────────────────────
-    /// Per-connection mio TcpStream storage, for a connection still
-    /// connecting.
-    pub(crate) tcp_streams: Vec<Option<mio::net::TcpStream>>,
     /// Per connection: sends not yet submitted, in order. `DriverCtx::send`
     /// and the TLS paths push here; `submit_sends` moves a batch into one
     /// `Send` or `SendV` whenever the connection has no send-side operation
@@ -493,13 +477,17 @@ pub(crate) struct Driver {
     pub(crate) connect_pending: u32,
     /// Per-connection connect timeout deadline (None if no timeout or not connecting).
     pub(crate) connect_deadlines: Vec<Option<std::time::Instant>>,
+    /// No later than the earliest of `connect_deadlines`: lowered when a
+    /// deadline is armed (and reset first when none was armed), and set to
+    /// the exact minimum by the scan in the event loop's
+    /// `fire_expired_timers`. A connect that completes or
+    /// closes leaves it as it was, so it can be earlier than every armed
+    /// deadline; the wait it bounds then ends early, and that pass's scan
+    /// corrects it.
+    pub(crate) connect_deadline_min: Option<std::time::Instant>,
     /// TLS handshakes in progress and their deadlines.
     pub(crate) handshake_deadlines: crate::tls::handshake_deadline::HandshakeDeadlines,
-    /// The wake pipe's read end, registered with mio as `WAKE_TOKEN`. Not
-    /// owned: the worker's `WakeHandle` owns it, and `Config::wake_keep_alive`
-    /// holds that handle until the worker exits.
-    pub(crate) wake_pipe_fd: RawFd,
-    /// Whether to set TCP_NODELAY on accepted connections.
+    /// Whether to set TCP_NODELAY on accepted and outbound connections.
     pub(crate) tcp_nodelay: bool,
     /// Connections whose teardown has been requested (`close_pending`),
     /// awaiting executor cleanup and slot release by the event loop's
@@ -572,8 +560,7 @@ pub(crate) struct Driver {
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) udp_gro: bool,
     /// First mio token used for UDP sockets. UDP socket `i` has token
-    /// `udp_token_base + i`. Tokens below this are WAKE_TOKEN (0) and
-    /// TCP connections (1..=max_connections).
+    /// `udp_token_base + i`.
     pub(crate) udp_token_base: usize,
 
     // ── Disk I/O pool state ─────────���───────────────────────────────
@@ -759,7 +746,6 @@ impl Driver {
     pub(crate) fn new(
         config: &Config,
         accept_rx: Option<crate::handoff::Receiver<crate::acceptor::AcceptedConn>>,
-        eventfd: RawFd,
         wake_fd: crate::wakeup::WakeFd,
         shutdown_flag: Arc<AtomicBool>,
         resolve_rx: Option<crossbeam_channel::Receiver<crate::resolver::ResolveResponse>>,
@@ -777,6 +763,9 @@ impl Driver {
     ) -> io::Result<Self> {
         let max_conn = config.max_connections as usize;
         let backend = MioBackend::setup(&backend_limits(max_conn))?;
+        // Wakes from other threads end this worker's `wait` from here on,
+        // and one made before now is delivered.
+        wake_fd.install(backend.waker());
         let infer_send_waits = !backend.caps().contains(Caps::SEND_WAITED);
 
         let tls_table = {
@@ -806,9 +795,8 @@ impl Driver {
             }
         };
 
-        // UDP token range starts after WAKE_TOKEN (0) and TCP connections
-        // (1..=max_connections).
-        let udp_token_base = max_conn + 2;
+        // The UDP sockets are the only sources with low tokens.
+        let udp_token_base = 0;
 
         // Bind UDP sockets and register with mio poll.
         //
@@ -876,11 +864,8 @@ impl Driver {
             accept_rx,
             accept_state: config.accept_state.clone(),
             worker_index: config.worker_index,
-            // The pipe's WRITE end: handed to worker-pool threads (disk I/O,
-            // resolver, spawner) so their completion wakes actually reach
-            // this worker. `eventfd` is the READ end (polled by the loop) —
-            // it used to be wrapped here, making every pool wake an EBADF
-            // no-op observed only at the poll timeout (~10 ms).
+            // Handed to worker-pool threads (disk I/O, resolver, spawner) so
+            // their completion wakes reach this worker.
             wake_handle: wake_fd,
             disk_io_wake_pending: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
@@ -893,7 +878,8 @@ impl Driver {
             shutdown_flag,
             shutdown_local: false,
             tls_table,
-            connect_addrs: vec![unsafe { std::mem::zeroed() }; max_conn],
+            connect_slots: Vec::new(),
+            connect_slots_free: Vec::new(),
             backend,
             backend_conns: (0..max_conn).map(|_| BackendConn::default()).collect(),
             recv_slots: Vec::new(),
@@ -909,7 +895,6 @@ impl Driver {
             blocking_rx,
             blocking_tx,
             blocking_pool,
-            tcp_streams: (0..max_conn).map(|_| None).collect(),
             pending_closes: Vec::new(),
             queued_sends: (0..max_conn).map(|_| VecDeque::new()).collect(),
             send_slots: Vec::new(),
@@ -922,11 +907,11 @@ impl Driver {
             tls_out: Vec::new(),
             connect_pending: 0,
             connect_deadlines: vec![None; max_conn],
+            connect_deadline_min: None,
             handshake_deadlines: crate::tls::handshake_deadline::HandshakeDeadlines::new(
                 config.tls_handshake_timeout,
                 config.max_connections,
             ),
-            wake_pipe_fd: eventfd,
             tcp_nodelay: config.tcp_nodelay,
             forward_conn: (0..max_conn).map(|_| None).collect(),
             forward_done: vec![None; max_conn],
@@ -1007,7 +992,8 @@ impl Driver {
             send_copy_pool: &mut self.send_copy_pool,
             tls_table: tls_ptr,
             shutdown_requested: &mut self.shutdown_local,
-            connect_addrs: &mut self.connect_addrs,
+            connect_slots: &mut self.connect_slots,
+            connect_slots_free: &mut self.connect_slots_free,
             tcp_nodelay: self.tcp_nodelay,
             send_queues: &mut self.send_queues,
             queued_sends: &mut self.queued_sends,
@@ -1015,12 +1001,12 @@ impl Driver {
             sends_dirty_flag: &mut self.sends_dirty_flag,
             connect_pending: &mut self.connect_pending,
             pending_closes: &mut self.pending_closes,
-            tcp_streams: &mut self.tcp_streams,
             backend_conns: &mut self.backend_conns,
-            registry: self.backend.registry(),
+            backend: &mut self.backend,
             settled_sends: &mut self.settled_sends,
             capacity_released: &mut self.capacity_released,
             connect_deadlines: &mut self.connect_deadlines,
+            connect_deadline_min: &mut self.connect_deadline_min,
             disk_io_pool: &self.disk_io_pool,
             disk_io_tx: &self.disk_io_tx,
             wake_handle: self.wake_handle,
@@ -1041,8 +1027,8 @@ impl Driver {
         }
     }
 
-    /// Register `fd`, connection `conn_index`'s stream, with the backend,
-    /// which receives on it and writes to it from here on; `tls` says
+    /// Register `fd`, accepted connection `conn_index`'s stream, with the
+    /// backend, which receives on it and writes to it from here on; `tls` says
     /// whether the connection is a TLS one. The connection starts with its
     /// receive side idle, so a `Hangup` is armed before the next wait unless a
     /// receive is armed first: by a reader that parks, or, on a TLS
@@ -1063,15 +1049,15 @@ impl Driver {
             ..BackendConn::default()
         };
         self.queue_recv_idle(conn_index);
-        // TLS output queued before the stream moved here (a client's
-        // ClientHello) goes out now.
+        // Anything queued before the stream was registered goes out now.
         if !self.queued_sends[idx].is_empty() {
             self.mark_send_dirty(idx);
         }
         Ok(())
     }
 
-    /// Whether the backend receives on `conn_index`'s stream.
+    /// Whether `conn_index`'s stream is registered with the backend.
+    #[cfg(test)]
     pub(crate) fn recv_on_backend(&self, conn_index: u32) -> bool {
         self.backend_conns
             .get(conn_index as usize)
@@ -1099,7 +1085,7 @@ impl Driver {
 
     /// The raw descriptor of connection `idx`'s stream, if it has one.
     pub(crate) fn stream_fd(&self, idx: usize) -> Option<RawFd> {
-        stream_raw_fd(&self.tcp_streams, &self.backend_conns, idx)
+        self.backend_conns[idx].fd.map(|(_, raw)| raw)
     }
 
     /// Put `conn_index` on `recv_idle`, once.
@@ -1404,12 +1390,31 @@ impl Driver {
         self.pending_closes.push(conn_index);
     }
 
+    /// A bound on the earliest connect deadline (`arm_connect_timeout`), if
+    /// a connect has one: `connect_deadline_min`, which is never later than
+    /// it and may be earlier.
+    pub(crate) fn next_connect_deadline(&self) -> Option<std::time::Instant> {
+        if self.connect_pending == 0 {
+            return None;
+        }
+        self.connect_deadline_min
+    }
+
+    /// The earliest close deadline (`close_notify_deadline`) among the
+    /// connections whose close waits for its sends (`pending_closes`):
+    /// `drain_pending_closes` stops waiting once it passes.
+    pub(crate) fn next_close_deadline(&self) -> Option<std::time::Instant> {
+        self.pending_closes
+            .iter()
+            .filter_map(|&i| self.send_queues[i as usize].close_notify_deadline)
+            .min()
+    }
+
     /// `abort`: fail the connection's queued and in-flight sends with
     /// `ConnectionAborted`, returning their copy-pool permits, and request
     /// its close. `submit_sends` submits nothing more for it, and
     /// `finish_close` closes it with a reset, which discards the data queued
-    /// in the socket. A connection still connecting is the driver's own
-    /// stream, which gets `SO_LINGER {1, 0}` here instead. Returns `false`,
+    /// in the socket, also on a connection still connecting. Returns `false`,
     /// having done nothing, when the connection is gone or was aborted
     /// already. The caller (`ConnCtx::abort`) has failed the reader and the
     /// sends waiting for capacity.
@@ -1421,25 +1426,6 @@ impl Driver {
         self.send_queues[idx].aborted = true;
         self.fail_in_flight_sends(idx, crate::handler::aborted_error);
         self.clear_pending_sends(idx, crate::handler::aborted_error);
-        if let Some(stream) = self.tcp_streams[idx].as_ref() {
-            let linger = crate::sys::linger {
-                l_onoff: 1,
-                l_linger: 0,
-            };
-            // A failure leaves an ordinary close, which still releases the
-            // queued sends: they were failed above.
-            // SAFETY: the driver's own open socket, and `linger` outlives the
-            // call.
-            unsafe {
-                libc::setsockopt(
-                    stream.as_raw_fd(),
-                    libc::SOL_SOCKET,
-                    libc::SO_LINGER,
-                    (&raw const linger).cast(),
-                    std::mem::size_of::<crate::sys::linger>() as libc::socklen_t,
-                );
-            }
-        }
         // Does nothing for a connection already closing, which is on
         // `pending_closes` until `finish_close`.
         self.close_connection(conn_index);
@@ -1499,15 +1485,10 @@ impl Driver {
         // its buffer.
         self.release_tls_state(conn_index);
 
-        // Deregister from poll and drop the TcpStream.
-        if let Some(mut stream) = self.tcp_streams[idx].take() {
-            let _ = self.backend.registry().deregister(&mut stream);
-            // stream is dropped here, closing the fd
-        }
-        // A backend connection: the backend completes the operations in
-        // flight with `-ECANCELED`, then closes the descriptor. A `Recv`'s
-        // buffer stays in `recv_slots`, and a `Send`'s bytes in
-        // `send_slots`, until the completion.
+        // The backend completes the operations in flight with `-ECANCELED`,
+        // a `Connect` among them, then closes the descriptor. A `Recv`'s
+        // buffer stays in `recv_slots`, a `Send`'s bytes in `send_slots` and
+        // a `Connect`'s address in `connect_slots`, until the completion.
         if let Some((fd, _)) = std::mem::take(&mut self.backend_conns[idx]).fd {
             let user_data = encode_user_data(UD_CLOSE, conn_index, 0);
             let reset = aborted || abandoned;
@@ -2295,10 +2276,58 @@ impl Drop for Driver {
                 pool.release_reservation(permit);
             }
         }
-
-        // `WakeHandle` owns and closes both ends of the wake pipe; closing the
-        // read end here as well would close it twice.
     }
+}
+
+/// A new TCP socket for an outbound connection to `addr`, neither bound nor
+/// connected, with `TCP_NODELAY` set when `nodelay` is: the backend's
+/// `Connect` connects it, and the option is set here because nothing outside
+/// the backend makes a system call on its descriptor once it is registered
+/// (contract 6 in `completion_backend`). A failure to set the option is
+/// ignored. The backend makes the socket nonblocking when it registers it.
+pub(crate) fn connect_socket(addr: &SocketAddr, nodelay: bool) -> io::Result<OwnedFd> {
+    use std::os::fd::FromRawFd;
+
+    let domain = if addr.is_ipv4() {
+        libc::AF_INET
+    } else {
+        libc::AF_INET6
+    };
+    // `SOCK_CLOEXEC` is Linux-only; elsewhere `FD_CLOEXEC` is set with
+    // `fcntl`, as for the UDP sockets below.
+    #[cfg(target_os = "linux")]
+    let sock_type = libc::SOCK_STREAM | libc::SOCK_CLOEXEC;
+    #[cfg(not(target_os = "linux"))]
+    let sock_type = libc::SOCK_STREAM;
+    // SAFETY: no pointers.
+    let raw = unsafe { libc::socket(domain, sock_type, 0) };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `raw` is the socket just created, and nothing else owns it.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    #[cfg(not(target_os = "linux"))]
+    {
+        // SAFETY: `fd` is open; no pointers.
+        let flags = unsafe { libc::fcntl(raw, libc::F_GETFD, 0) };
+        if flags < 0 || unsafe { libc::fcntl(raw, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    if nodelay {
+        let one: libc::c_int = 1;
+        // SAFETY: `one` outlives the call.
+        unsafe {
+            libc::setsockopt(
+                raw,
+                libc::IPPROTO_TCP,
+                libc::TCP_NODELAY,
+                (&raw const one).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    }
+    Ok(fd)
 }
 
 /// Create and bind a UDP socket with `SO_REUSEPORT` enabled, returning a
@@ -2473,16 +2502,14 @@ pub(crate) mod tests {
     /// Build a `Driver` with no acceptor, resolver, spawner, blocking or
     /// disk-I/O plumbing — every optional subsystem is `None`.
     ///
-    /// The returned `WakeHandle` owns both ends of the wake pipe and must be
-    /// bound for the lifetime of the driver
-    /// (`let (mut driver, _wake) = test_driver(&config);`); dropping it closes
-    /// the read end the driver holds.
+    /// The returned `WakeHandle` owns what the driver's `WakeFd` points to
+    /// and must be bound for the lifetime of the driver
+    /// (`let (mut driver, _wake) = test_driver(&config);`).
     fn test_driver(config: &Config) -> (Driver, crate::wakeup::WakeHandle) {
-        let (read_fd, handle) = crate::wakeup::create_wake_fd().expect("wake fd");
+        let ((), handle) = crate::wakeup::create_wake_fd().expect("wake fd");
         let driver = Driver::new(
             config,
             None,
-            read_fd,
             handle.as_wake_fd(),
             Arc::new(AtomicBool::new(false)),
             None,
@@ -3784,7 +3811,7 @@ pub(crate) mod tests {
         let (conn_index, client) = attach_conn(&mut driver);
         let idx = conn_index as usize;
         let conn = token(&driver, conn_index);
-        let raw = stream_raw_fd(&driver.tcp_streams, &driver.backend_conns, idx).expect("an fd");
+        let raw = driver.stream_fd(idx).expect("an fd");
         // Fill the socket with writes on its descriptor, which the backend
         // does not see; contract 6 does not hold for this test.
         let filled = crate::backend::completion_backend::contract::fill_send_buffer(raw);
@@ -4447,6 +4474,39 @@ pub(crate) mod tests {
                     "the permit was released before the close"
                 );
             }
+        }
+    }
+
+    /// `TCP_NODELAY` on an outbound socket, set before its `Connect` since
+    /// the driver makes no system call on it once registered: on with
+    /// `tcp_nodelay`, off without.
+    #[test]
+    fn an_outbound_socket_has_tcp_nodelay_as_configured() {
+        for nodelay in [true, false] {
+            let mut config = test_config();
+            config.tcp_nodelay = nodelay;
+            let (mut driver, _wake) = test_driver(&config);
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            let conn = driver
+                .make_ctx()
+                .start_connect(listener.local_addr().expect("address"))
+                .expect("connect");
+            let raw = driver.stream_fd(conn.index as usize).expect("an fd");
+            let mut value: libc::c_int = -1;
+            let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            // SAFETY: `value` and `len` outlive the call; the read is a
+            // test's, outside the contract.
+            let rc = unsafe {
+                libc::getsockopt(
+                    raw,
+                    libc::IPPROTO_TCP,
+                    libc::TCP_NODELAY,
+                    (&raw mut value).cast(),
+                    &mut len,
+                )
+            };
+            assert_eq!(rc, 0, "getsockopt: {}", io::Error::last_os_error());
+            assert_eq!(value != 0, nodelay, "tcp_nodelay = {nodelay}");
         }
     }
 }

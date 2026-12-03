@@ -301,7 +301,7 @@ pub struct Config {
     /// bound-but-unlistening socket fails with `EINVAL`.
     pub(crate) merged_accept_live: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// Every worker's wake handle. Set by `launch()`; the worker's `Config`
-    /// holds every wake fd open until the worker exits, and the mio backend
+    /// keeps every wake handle alive until the worker exits, and the mio backend
     /// passes it to the per-worker disk-I/O pool, whose threads can outlive
     /// the worker.
     pub(crate) wake_keep_alive: Option<crate::wakeup::WakeKeepAlive>,
@@ -1533,9 +1533,9 @@ impl ConfigBuilder {
     /// Set the tick interval in microseconds: the longest a worker waits for
     /// I/O before calling [`on_tick`](crate::AsyncEventHandler::on_tick)
     /// again (default 10,000, 10 ms). 0 = no tick: the wait ends only at a
-    /// completion or the worker's earliest timer, TLS handshake or close
-    /// deadline. Timers fire at their own deadlines whatever this is. On mio
-    /// this setting has no effect: the wait is at most 10 ms.
+    /// completion, a cross-thread wake, or the worker's earliest timer, TLS
+    /// handshake, connect or close deadline. Timers fire at their own deadlines
+    /// whatever this is. Both backends honour it.
     ///
     /// On io_uring the tick also sets how often a worker publishes its
     /// connection count to the other workers, which merged accept mode reads

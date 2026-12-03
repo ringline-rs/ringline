@@ -13,9 +13,8 @@ use std::time::Duration;
 
 use ringline::{AsyncEventHandler, Config, ConfigBuilder, Connection, RinglineBuilder};
 
-/// No tick: an idle io_uring worker blocks until something arrives, so a
-/// cross-thread wake must reach it through its wake fd. (mio polls with a
-/// 10 ms cap regardless.)
+/// No tick: an idle worker blocks until something arrives, so a cross-thread
+/// wake must reach it through its wake handle.
 fn config(workers: usize) -> Config {
     ConfigBuilder::new()
         .workers(workers)
