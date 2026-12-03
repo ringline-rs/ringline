@@ -1743,6 +1743,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- A `Drop` that used a connection while its worker was exiting panicked
+  with "called outside executor": a worker drops its remaining tasks after
+  its driver is gone, so a value held by a connection's task that called
+  `send`, `send_parts().build`, `submit_batch`, `forward_recv_buf`,
+  `shutdown_write`, `eof_truncated`, `tls_info`, `peer_addr`, `listener`,
+  `is_outbound` or `try_with_data` from its `Drop` panicked the worker
+  thread. With no worker running, the sends now return `NotConnected`
+  ("ringline worker has exited"), `shutdown_write` does nothing, and the
+  others return `false` or `None`. Both backends; not checked against
+  releases. (#1038)
+
 - `bind_unix` deleted whatever file was at its path before binding, a
   regular file included. It now removes only a socket; with a file of any
   other type at the path, a symbolic link included (even one to a stale
