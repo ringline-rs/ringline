@@ -1489,13 +1489,13 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                         self.executor.wake_udp_recv(udp_index);
                     }
                 }
-                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                // A connected socket reports an ICMP port-unreachable once,
-                // on the next recv, ahead of any datagram queued behind it.
-                // Stopping here would leave that datagram unread until
-                // another one arrives.
-                Err(ref e) if e.kind() == io::ErrorKind::ConnectionRefused => continue,
-                Err(_) => break,
+                Err(e) => match udp_drain_action(&e) {
+                    DrainAction::Retry | DrainAction::Skip => continue,
+                    DrainAction::Stop => {
+                        log_udp_drain_error(udp_index, &e);
+                        break;
+                    }
+                },
             }
         }
     }
@@ -1539,9 +1539,13 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 Ok(n) => n,
                 // A connected socket reports an ICMP port-unreachable once;
                 // read on to the datagrams behind it.
-                Err(e) if e.raw_os_error() == Some(libc::ECONNREFUSED) => continue,
-                // EWOULDBLOCK / EAGAIN ends the drain; other errors too.
-                Err(_) => break,
+                Err(e) => match udp_drain_action(&e) {
+                    DrainAction::Retry | DrainAction::Skip => continue,
+                    DrainAction::Stop => {
+                        log_udp_drain_error(udp_index, &e);
+                        break;
+                    }
+                },
             };
             let peer = match crate::backend::sockaddr_to_socket_addr(&name, msg.msg_namelen) {
                 Some(p) => p,
@@ -2039,6 +2043,49 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     }
 }
 
+/// What a UDP drain loop does with a `recv_from` / `recvmsg` error.
+#[derive(Debug, PartialEq, Eq)]
+enum DrainAction {
+    /// End the drain.
+    Stop,
+    /// Repeat the receive: the call was interrupted before it took anything.
+    Retry,
+    /// Read on: the error reports an earlier event, not the state of the
+    /// socket, and datagrams may be queued behind it.
+    Skip,
+}
+
+/// Decides what a UDP drain does with `e`.
+///
+/// Readiness is edge-triggered, so ending a drain while datagrams are queued
+/// leaves them unread until another datagram arrives. A connected UDP socket
+/// reports an ICMP error once, on the next receive, and that receive takes no
+/// datagram, so the drain skips `ECONNREFUSED` (port unreachable),
+/// `ECONNRESET`, `EHOSTUNREACH` and `ENETUNREACH`. `EINTR` is retried. Any
+/// other error ends the drain: skipping a persistent error such as `EBADF`
+/// or `ENOMEM` would spin the worker.
+fn udp_drain_action(e: &io::Error) -> DrainAction {
+    if e.kind() == io::ErrorKind::WouldBlock {
+        return DrainAction::Stop;
+    }
+    if e.kind() == io::ErrorKind::Interrupted {
+        return DrainAction::Retry;
+    }
+    match e.raw_os_error() {
+        Some(libc::ECONNREFUSED | libc::ECONNRESET | libc::EHOSTUNREACH | libc::ENETUNREACH) => {
+            DrainAction::Skip
+        }
+        _ => DrainAction::Stop,
+    }
+}
+
+/// Logs the error that ended a UDP drain. `WouldBlock` is the normal end.
+fn log_udp_drain_error(udp_index: u32, e: &io::Error) {
+    if e.kind() != io::ErrorKind::WouldBlock {
+        log::warn!("udp socket {udp_index}: receive failed, drain stopped: {e}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     //! Event-loop tests for the bounded-send path.
@@ -2053,6 +2100,25 @@ mod tests {
     //! driver tests.
 
     use super::*;
+
+    #[test]
+    fn udp_drain_action_by_errno() {
+        let os = |c: i32| io::Error::from_raw_os_error(c);
+        assert_eq!(udp_drain_action(&os(libc::EWOULDBLOCK)), DrainAction::Stop);
+        assert_eq!(udp_drain_action(&os(libc::EINTR)), DrainAction::Retry);
+        for c in [
+            libc::ECONNREFUSED,
+            libc::ECONNRESET,
+            libc::EHOSTUNREACH,
+            libc::ENETUNREACH,
+        ] {
+            assert_eq!(udp_drain_action(&os(c)), DrainAction::Skip, "errno {c}");
+        }
+        // Persistent errors must stop the drain, not spin it.
+        for c in [libc::EBADF, libc::ENOTSOCK, libc::ENOMEM, libc::EINVAL] {
+            assert_eq!(udp_drain_action(&os(c)), DrainAction::Stop, "errno {c}");
+        }
+    }
     use crate::backend::completion_backend::F_WAITED;
     use crate::backend::mio::driver::tests::{
         attach_backend_conn, attach_backend_conn_with, attach_conn, token,

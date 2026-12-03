@@ -1192,6 +1192,16 @@ The code path is real; the trigger was not produced.
   edge-triggered registration, a datagram queued behind an ICMP error other
   than port-unreachable would wait for the next edge. The ICMP error was
   not produced.
+
+  Fixed on the RINGLINE-19 branch (PR number to be filled in by the
+  reviewer). Both mio UDP drain loops (`recv_from` and the GRO `recvmsg`)
+  ask `udp_drain_action` in `backend/mio/event_loop.rs`: `WouldBlock` stops,
+  `EINTR` retries, `ECONNREFUSED`, `ECONNRESET`, `EHOSTUNREACH` and
+  `ENETUNREACH` are skipped, and any other error is logged once at `warn`
+  and stops the drain, so a persistent error (`EBADF`, `ENOTSOCK`, `ENOMEM`)
+  cannot spin the worker. The unit test `udp_drain_action_by_errno` fails
+  with only `ECONNREFUSED` skipped and `EINTR` stopping. No integration test
+  produces the ICMP error.
 - **PL5** After an ICMP port-unreachable, a connected `send_to` is retried
   once on mio (`io.rs:5651–5658`) and on io_uring fails in its CQE with the
   caller already holding `Ok(())` (`uring/event_loop.rs:4171–4173`). Which
