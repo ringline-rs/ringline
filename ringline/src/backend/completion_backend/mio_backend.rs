@@ -192,7 +192,7 @@ impl Wake for MioWaker {
         // reads it makes both wakers' earlier writes visible. The acquire half
         // pairs with the release half of `wait`'s swaps: when this swap
         // follows the worker's pre-poll swap, the notify write below comes
-        // after the drain in `advance_dirty`.
+        // after the drain in the `advance_dirty` call that starts `wait`.
         self.woken.swap(true, Ordering::AcqRel);
         // An error leaves the wait to end at its timeout; there is no one
         // to report it to.
@@ -1173,11 +1173,10 @@ impl CompletionBackend for MioBackend {
             Some(Duration::ZERO)
         };
         self.poll_events(timeout)?;
-        // Every waker publishes what it wakes for (an inbox id, a channel
-        // message, the shutdown flag, or state the handler reads in
-        // `on_tick`) before it sets the flag, and the event loop reads all of
-        // them, and calls `on_tick`, after every wait, so clearing the flag
-        // here loses nothing and saves the next wait a zero-timeout poll.
+        // A wake whose flag this swap clears was made before this `wait`
+        // returns, which satisfies `Wake`; the acquire makes the waker's
+        // earlier writes visible to the caller. A wake after this swap leaves
+        // the flag set for the next wait.
         self.woken.swap(false, Ordering::AcqRel);
         self.advance_dirty();
         self.collect(out);

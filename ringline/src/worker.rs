@@ -327,10 +327,9 @@ impl Runtime {
     /// out of range.
     ///
     /// The returned handle can be cloned and moved to other threads, and
-    /// stays valid past [`Runtime`] drop — the underlying fd is
-    /// reference-counted and closes only when the last clone is dropped.
-    /// After workers join, calling [`wake`](crate::WakeHandle::wake) is a
-    /// no-op write into an fd nobody is reading.
+    /// stays valid past [`Runtime`] drop: what it wakes through is
+    /// reference-counted and released when the last clone drops. After the
+    /// workers join, [`wake`](crate::WakeHandle::wake) has no effect.
     pub fn worker_wake_handle(&self, idx: usize) -> Option<crate::wakeup::WakeHandle> {
         self.worker_wake_handles.get(idx).cloned()
     }
