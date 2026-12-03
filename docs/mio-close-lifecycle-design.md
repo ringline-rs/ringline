@@ -160,8 +160,8 @@ In `ringline/tests/echo.rs`, all run on both backends:
 The `close_connection`/`finish_close` flag behaviour is covered by the
 integration tests above plus a `debug_assert!` in `drain_pending_closes` that
 every entry carries `close_pending`. (`backend/portable/driver.rs` and
-`backend/portable/event_loop.rs` have `#[cfg(test)]` modules now; they were added
-after this design.)
+`backend/portable/event_loop.rs` have `#[cfg(test)]` modules now; they were
+added after this design.)
 
 ## Docs
 

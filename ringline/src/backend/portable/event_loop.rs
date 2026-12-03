@@ -2027,9 +2027,9 @@ mod tests {
     //! Event-loop tests for the bounded-send path.
     //!
     //! The driver-level bounded-send tests live in
-    //! `backend/portable/driver.rs`. The ones here need an `Executor` as well —
-    //! the two orders in which a completion and a teardown can reach it
-    //! (the close route and the returning-task route), and the capacity
+    //! `backend/portable/driver.rs`. The ones here need an `Executor` as
+    //! well — the two orders in which a completion and a teardown can reach
+    //! it (the close route and the returning-task route), and the capacity
     //! wake the loop issues once per iteration — so they build a whole
     //! `AsyncEventLoop` and call the run-loop steps directly. The
     //! connection scaffolding (`attach_conn`, `token`) is shared with the

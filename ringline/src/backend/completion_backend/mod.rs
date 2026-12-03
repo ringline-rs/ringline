@@ -162,16 +162,16 @@
 //!
 //! # Backends
 //!
-//! `crate::backend::portable::mio::MioBackend` implements the trait over
-//! mio's readiness events, in builds without io_uring, and runs the suite on loopback
+//! `crate::backend::portable::mio::MioBackend` implements the trait over mio's
+//! readiness events, in builds without io_uring, and runs the suite on loopback
 //! sockets. The mio driver connects, receives on, sends on, shuts down and
-//! closes its streams, plaintext and TLS, through it, receives and sends on
-//! its UDP sockets through it, and reads `SO_SNDBUF` through it. On Hermit
-//! with the `ringkern` feature the backend also runs reads and writes on
-//! block devices in Ringkern's completion ring. Its wait, with the driver's
-//! nearest deadline as the timeout, is the worker's only wait, and its
-//! waker carries every cross-thread wake (`crate::wakeup`). No module of
-//! the mio driver outside `backend::portable::mio` names a `mio` item.
+//! closes its streams, plaintext and TLS, through it, receives and sends on its
+//! UDP sockets through it, and reads `SO_SNDBUF` through it. On Hermit with the
+//! `ringkern` feature the backend also runs reads and writes on block devices
+//! in Ringkern's completion ring. Its wait, with the driver's nearest deadline
+//! as the timeout, is the worker's only wait, and its waker carries every
+//! cross-thread wake (`crate::wakeup`). No module of the mio driver outside
+//! `backend::portable::mio` names a `mio` item.
 
 // The mio driver uses the trait except `Fsync`, which it sends to the
 // disk-I/O pool; the io_uring build uses none of it. Tests use the rest.

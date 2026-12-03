@@ -1,8 +1,8 @@
 // Shared sockaddr helpers used by both backends.
 pub(crate) mod sockaddr;
 
-// The per-operation backend trait. No driver uses it yet; it compiles in
-// every build so that both backends' CI jobs check it.
+// The per-operation backend trait, which the portable driver runs on; it
+// compiles in every build so that both backends' CI jobs check it.
 // `macro_use` carries `contract_tests!` to `portable::mio`'s tests.
 #[cfg_attr(test, macro_use)]
 pub(crate) mod completion_backend;

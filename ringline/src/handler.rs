@@ -3086,8 +3086,8 @@ impl<'a> DriverCtx<'a> {
 
     /// Discard every queued send for `idx`, failing each bounded entry's id
     /// with `err()` and returning its permit — the `DriverCtx` form of
-    /// [`crate::backend::portable::driver::Driver::clear_pending_sends`]. A bare
-    /// `queued_sends[idx].clear()` would drop live `SlotReservation`s.
+    /// [`crate::backend::portable::driver::Driver::clear_pending_sends`]. A
+    /// bare `queued_sends[idx].clear()` would drop live `SlotReservation`s.
     fn clear_pending_sends(&mut self, idx: usize, err: impl Fn() -> io::Error) {
         crate::backend::portable::driver::clear_pending_sends_into(
             &mut self.queued_sends[idx],
