@@ -64,9 +64,9 @@
 //!
 //! [`CompletionBackend::try_send_to`] makes one `sendto`, or a `send` when
 //! the driver says the peer is the one it connected the socket to (macOS
-//! refuses `sendto` with an address on a connected socket). A connected
-//! socket reports an earlier ICMP port-unreachable once, on the next send,
-//! which then sends nothing; that send is made again.
+//! refuses `sendto` with an address on a connected socket). A send to the
+//! connected peer that reports an earlier ICMP port-unreachable, and so
+//! sends nothing, is made again.
 //!
 //! The backend sets [`F_WAITED`] on every `Send` or `SendV` that found the
 //! socket full, on its progress completions and its final one, and reports
@@ -1365,7 +1365,7 @@ impl CompletionBackend for MioBackend {
         fd: MioFd,
         data: &[u8],
         peer: &SocketAddr,
-        to_connected: bool,
+        connected: bool,
     ) -> io::Result<usize> {
         let slot = self
             .live_slot(fd)
@@ -1384,7 +1384,7 @@ impl CompletionBackend for MioBackend {
         let send = || {
             // SAFETY: `data` and `addr` outlive the call.
             let n = unsafe {
-                if to_connected {
+                if connected {
                     // macOS refuses `sendto` with an address on a connected
                     // socket (`EISCONN`).
                     libc::send(fd, data.as_ptr().cast(), data.len(), 0)
@@ -1409,7 +1409,7 @@ impl CompletionBackend for MioBackend {
             // A connected socket reports an earlier ICMP port-unreachable
             // once, on the next send, which then sends nothing. The error is
             // cleared, so send again.
-            Err(e) if to_connected && e.raw_os_error() == Some(libc::ECONNREFUSED) => send(),
+            Err(e) if connected && e.raw_os_error() == Some(libc::ECONNREFUSED) => send(),
             other => other,
         }
     }

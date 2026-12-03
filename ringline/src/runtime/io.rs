@@ -7287,8 +7287,9 @@ impl UdpSendHalf {
                     "invalid UDP socket index",
                 )));
             }
-            // The backend sends to a connected socket's peer with `send`
-            // and sends again after a reported ICMP error.
+            // A send to the configured peer goes out with `send`
+            // (`try_send_to`'s `connected`); the backend sends it again
+            // after a reported ICMP error.
             let fd = driver.udp_sockets[idx].fd;
             let connected = driver.udp_sockets[idx].peer == Some(peer);
             use crate::backend::completion_backend::CompletionBackend as _;
