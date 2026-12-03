@@ -44,24 +44,26 @@
 //!    safe only for `MioBackend`, whose descriptors stay open until it runs
 //!    their `Close`; the driver drops its copy of the descriptor when it
 //!    submits the `Close`.
-//! 7. [`F_MORE`] and [`F_EOF`] are hints a backend is free never to set. A
-//!    backend without [`Caps::SEND_WAITED`] is free never to set
-//!    [`F_WAITED`]. A `Recv` that returns 0 is the authoritative end of
-//!    stream, and the driver is correct without `F_MORE` and `F_EOF`. Without `F_WAITED`, `SendCompletion::waited_for_room` misses
-//!    a send that found the socket full and completed within the same
-//!    backend wait. A backend that sets `F_WAITED` on every `Send` and
-//!    `SendV` that waited for room may report `Caps::SEND_WAITED`, and the
-//!    driver then marks a send as waited only from the flag. Without the
-//!    capability the driver also marks every `Send` and `SendV` still in
-//!    flight after the wait that followed its submission. That inference
-//!    holds only for a backend that attempts each send within that wait: for
-//!    such a backend, a send still in flight after the wait found the socket
-//!    full. A backend that can keep a send in flight while the socket has
-//!    room must report `Caps::SEND_WAITED`, or the driver reports waits that
-//!    did not happen, and under `SendAdmissionOrder::Budget` admits sends in
-//!    a different order from io_uring. With the capability the driver learns
-//!    of a wait only from the completion, so `SendCompletion::waited_for_room`
-//!    read before the send settles reads false.
+//! 7. [`F_MORE`] and [`F_EOF`] are hints a backend is free never to set: a
+//!    `Recv` that returns 0 is the authoritative end of stream, and the
+//!    driver is correct without them. A backend without
+//!    [`Caps::SEND_WAITED`] is free never to set [`F_WAITED`]. Without
+//!    `F_WAITED`, `SendCompletion::waited_for_room` misses a send that found
+//!    the socket full and completed within the same backend wait. A backend
+//!    that sets `F_WAITED` on every `Send` and `SendV` that waited for room
+//!    may report `Caps::SEND_WAITED`, and the driver then marks a send as
+//!    waited only from the flag. Without the capability the driver also
+//!    marks every `Send` and `SendV` still in flight after the wait that
+//!    followed its submission. That inference holds only for a backend that
+//!    attempts each send within that wait: for such a backend, a send still
+//!    in flight after the wait found the socket full. A backend that can
+//!    keep a send in flight while the socket has room must report
+//!    `Caps::SEND_WAITED`, or the driver reports waits that did not happen,
+//!    and under `SendAdmissionOrder::Budget` admits sends in a different
+//!    order from io_uring. With the capability a send is marked no earlier
+//!    than the completion of the operation that waited, so
+//!    `SendCompletion::waited_for_room` read while that operation is in
+//!    flight reads false.
 //! 8. After [`CompletionBackend::drain`] returns, no operation reads or
 //!    writes driver memory except the buffers of operations whose completion
 //!    it has not returned; `drain` returns how many there are. A backend
