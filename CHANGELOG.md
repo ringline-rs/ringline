@@ -1729,10 +1729,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - io_uring: a launch with UDP sockets, NVMe devices, fs or direct I/O
   configured could fail with EMFILE ("io_uring refused N entries") whenever
-  the limit check had to raise the `RLIMIT_NOFILE` soft limit, for example
-  from the usual 1024. It raised it to `max_connections` plus overhead, while
-  each worker's fixed file table also holds one slot per UDP socket, NVMe
-  device, fs file and direct I/O file. With one worker, the default
+  the `RLIMIT_NOFILE` soft limit ended up below `max_connections` plus those
+  subsystems' slots, for example after the check raised it from the usual
+  1024 to `max_connections` plus overhead. Each worker's fixed file table also
+  holds one slot per UDP socket, NVMe device, fs file and direct I/O file. With one worker, the default
   `max_connections` and fs on, more than 8 UDP sockets was enough. The check
   now counts those slots. On mio it counts the descriptors they hold in each
   worker, which raises the requirement by 64 per worker with the default fs
