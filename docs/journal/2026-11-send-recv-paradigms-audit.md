@@ -1202,7 +1202,10 @@ The code path is real; the trigger was not produced.
   `EHOSTDOWN`, `ENONET`, `EPROTO`, `EMSGSIZE`, `EACCES`; from the kernel
   source's `harderr` paths and `icmp_err_convert`/`tab_unreach`, not run).
   Any other error is logged at `warn` and stops the drain, so a persistent
-  error (`EBADF`, `ENOTSOCK`, `ENOMEM`) cannot spin the worker. The unit
+  error (`EBADF`, `ENOTSOCK`, `ENOMEM`) cannot spin the worker. So do 16
+  errors with no datagram between them (`MAX_DRAIN_ERRORS`), since a
+  security module that denies the read returns `EACCES` from
+  `security_socket_recvmsg` on every call. The unit
   test `udp_drain_action_by_errno` fails with only `ECONNREFUSED` skipped
   and `EINTR` stopping. No integration test produces these errors.
   `probe_closed_peer` in `tests/udp.rs` covers the `ECONNREFUSED` path. No

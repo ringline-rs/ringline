@@ -1750,7 +1750,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   IPv6 administratively prohibited, as a firewall's reject sends) waited
   until another datagram arrived. The loop now reads on past each errno
   Linux reports for a hard ICMP error, retries `EINTR`, and stops on any
-  other error, logging it at `warn`. Connected binds have been connected
+  other error, or after 16 errors with no datagram between them, logging
+  the error at `warn`. Connected binds have been connected
   on mio since #573, which is not released, so no release is affected.
   (#1039)
 
