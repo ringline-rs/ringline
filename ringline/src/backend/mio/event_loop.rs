@@ -1537,8 +1537,6 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 }
             }) {
                 Ok(n) => n,
-                // A connected socket reports an ICMP port-unreachable once;
-                // read on to the datagrams behind it.
                 Err(e) => match udp_drain_action(&e) {
                     DrainAction::Retry | DrainAction::Skip => continue,
                     DrainAction::Stop => {
@@ -2101,6 +2099,15 @@ mod tests {
 
     use super::*;
 
+    use crate::backend::completion_backend::F_WAITED;
+    use crate::backend::mio::driver::tests::{
+        attach_backend_conn, attach_backend_conn_with, attach_conn, token,
+    };
+    use crate::config::ConfigBuilder;
+
+    use std::future::Future;
+    use std::io::Read;
+
     #[test]
     fn udp_drain_action_by_errno() {
         let os = |c: i32| io::Error::from_raw_os_error(c);
@@ -2119,14 +2126,6 @@ mod tests {
             assert_eq!(udp_drain_action(&os(c)), DrainAction::Stop, "errno {c}");
         }
     }
-    use crate::backend::completion_backend::F_WAITED;
-    use crate::backend::mio::driver::tests::{
-        attach_backend_conn, attach_backend_conn_with, attach_conn, token,
-    };
-    use crate::config::ConfigBuilder;
-
-    use std::future::Future;
-    use std::io::Read;
 
     /// A handler that does nothing: these tests never accept a connection
     /// through the loop, they attach one directly.
