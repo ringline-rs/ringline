@@ -624,7 +624,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   with waits from 50 µs doubling to 10 ms, until the ring takes it (the
   connect then proceeds) or `d` runs out (`TimedOut`). Without a timeout
   it resolves `WouldBlock` at once, with no `raw_os_error()`. Before,
-  either case resolved at once with kind `Other`.
+  either case resolved at once with kind `Other`. (#1046)
 
 - **Breaking:** On Linux, the default worker count, `physical_core_count()`
   and worker pinning count only the CPUs in the process's affinity mask (the
