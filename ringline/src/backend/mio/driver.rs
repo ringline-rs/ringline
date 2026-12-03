@@ -11,7 +11,7 @@ use bytes::BytesMut;
 
 use crate::accumulator::AccumulatorTable;
 use crate::backend::completion_backend::mio_backend::{MioBackend, MioFd};
-use crate::backend::completion_backend::{CompletionBackend, FdKind, Limits, Op};
+use crate::backend::completion_backend::{Caps, CompletionBackend, FdKind, Limits, Op};
 use crate::buffer::send_copy::{SendCopyPool, SlotReservation};
 use crate::config::Config;
 use crate::connection::{ConnectionTable, Lifecycle, WriteHalf};
@@ -453,9 +453,14 @@ pub(crate) struct Driver {
     pub(crate) send_slots_free: Vec<u32>,
     /// `send_slots` entries submitted since the last backend wait. After the
     /// next wait, those still in flight waited for room
-    /// (`note_sends_waited`); one that completed in the wait reports it with
-    /// `F_WAITED`.
+    /// (`note_sends_waited`), unless `infer_send_waits` is off; one that
+    /// completed in the wait reports it with `F_WAITED`.
     pub(crate) sends_submitted: Vec<u32>,
+    /// Whether `note_sends_waited` marks a send still in flight after the
+    /// wait that followed its submission as one that waited for room: set
+    /// when the backend does not report `Caps::SEND_WAITED` (contract 7).
+    /// Off, only `F_WAITED` marks a send.
+    pub(crate) infer_send_waits: bool,
     /// The most bytes one `Send` or `SendV` carries: [`MAX_SEND_BYTES`],
     /// which a unit test lowers.
     pub(crate) max_send_bytes: usize,
@@ -759,6 +764,7 @@ impl Driver {
     ) -> io::Result<Self> {
         let max_conn = config.max_connections as usize;
         let backend = MioBackend::setup(&backend_limits(max_conn))?;
+        let infer_send_waits = !backend.caps().contains(Caps::SEND_WAITED);
 
         let tls_table = {
             let server_config = config.tls.as_ref().map(|t| t.rustls_config().clone());
@@ -896,6 +902,7 @@ impl Driver {
             send_slots: Vec::new(),
             send_slots_free: Vec::new(),
             sends_submitted: Vec::new(),
+            infer_send_waits,
             max_send_bytes: MAX_SEND_BYTES,
             sends_dirty: Vec::new(),
             sends_dirty_flag: vec![false; max_conn],
@@ -2078,8 +2085,10 @@ impl Driver {
 
     /// After a backend wait, with its completions handled: a `Send` or
     /// `SendV` submitted before the wait and still in flight waited for room
-    /// in the socket, since the backend starts every operation in the wait
-    /// that follows its submission. Each awaited send then in flight or
+    /// in the socket, for a backend without `Caps::SEND_WAITED`, which
+    /// attempts every send in the wait that follows its submission
+    /// (contract 7). With the capability this only clears `submitted`. Each
+    /// awaited send then in flight or
     /// queued on its connection is marked for
     /// `SendCompletion::waited_for_room`, once, and under
     /// `SendAdmissionOrder::Budget` the connection's `room_waited` is set,
@@ -2090,6 +2099,10 @@ impl Driver {
     /// socket full and completed within the wait is marked from its
     /// completion's `F_WAITED` instead (`complete_send`).
     pub(crate) fn note_sends_waited(&mut self, submitted: &mut Vec<u32>) {
+        if !self.infer_send_waits {
+            submitted.clear();
+            return;
+        }
         for slot in submitted.drain(..) {
             let Some(mut in_flight) = self.send_slots[slot as usize].take() else {
                 continue;
@@ -2981,6 +2994,43 @@ pub(crate) mod tests {
         let mut got = [0u8; 3];
         client.read_exact(&mut got).expect("the client reads it");
         assert_eq!(&got, b"abc");
+    }
+
+    /// A send in flight across a backend wait, in a socket with room, as a
+    /// backend reporting `Caps::SEND_WAITED` may leave one: calling
+    /// `note_sends_waited` before the backend has attempted the send models
+    /// that wait. With the capability (`infer_send_waits` off) the send is
+    /// not marked, and the connection is idle once it completes without
+    /// `F_WAITED`. Without it, the same sequence marks the send, which is
+    /// right only for a backend that attempts every send within the wait.
+    #[test]
+    fn a_send_in_flight_across_a_wait_with_room_is_marked_only_without_send_waited() {
+        for infer in [false, true] {
+            let (mut driver, _wake, conn_index, mut client) = idle_order_driver();
+            driver.infer_send_waits = infer;
+            let conn = token(&driver, conn_index);
+            let ids = bounded_ids(1);
+            driver
+                .make_ctx()
+                .send_awaited(conn, b"abc", ids[0])
+                .expect("queued");
+            driver.submit_dirty_sends();
+            let mut submitted = std::mem::take(&mut driver.sends_submitted);
+            assert!(
+                driver.sends_outstanding(conn_index as usize),
+                "the send is in flight and not yet attempted"
+            );
+            driver.note_sends_waited(&mut submitted);
+            assert!(submitted.is_empty());
+            let marked: &[SendId] = if infer { &ids } else { &[] };
+            assert_eq!(driver.room_waited_sends, marked, "infer = {infer}");
+            assert_eq!(
+                driver.send_queues[conn_index as usize].room_waited, infer,
+                "infer = {infer}"
+            );
+            drain(&mut driver, conn_index, &mut client, 3);
+            assert_eq!(driver.send_idle(conn_index), !infer, "infer = {infer}");
+        }
     }
 
     /// A send without an id ends no wait: once it drains the connection is

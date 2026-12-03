@@ -48,7 +48,21 @@
 //!    never to set them. A `Recv` that returns 0 is the authoritative end of
 //!    stream, and the driver is correct without the hints. Without
 //!    `F_WAITED`, `SendCompletion::waited_for_room` misses a send that found
-//!    the socket full and completed within the same backend wait.
+//!    the socket full and completed within the same backend wait. A backend
+//!    that sets `F_WAITED` on every `Send` and `SendV` that waited for room
+//!    may report [`Caps::SEND_WAITED`], and the driver then marks a send as
+//!    waited only from the flag. Without the capability the driver also
+//!    marks every `Send` and `SendV` still in flight after the wait that
+//!    followed its submission. That inference holds only for a backend that
+//!    attempts each send within that wait, so a send in flight after it found
+//!    the socket full. A backend that can keep a send in flight while the
+//!    socket has room must report `Caps::SEND_WAITED`, or the driver reports
+//!    waits that did not happen, and under `SendAdmissionOrder::Budget`
+//!    admits sends in a different order from io_uring. With the capability
+//!    the driver learns of a wait only from the completion, so
+//!    `SendCompletion::waited_for_room` read before the send settles reads
+//!    false, and `send_idle` treats the connection's waiting send as one that
+//!    has not waited until it completes.
 //! 8. After [`CompletionBackend::drain`] returns, no operation reads or
 //!    writes driver memory except the buffers of operations whose completion
 //!    it has not returned; `drain` returns how many there are. A backend
@@ -243,8 +257,8 @@ pub(crate) const F_EOF: u32 = 1 << 1;
 pub(crate) const F_NOTIF: u32 = 1 << 2;
 /// Hint after a `Send` or `SendV`: the socket was full at some point before
 /// the operation completed, so the send waited for room. A backend may
-/// never set it; the mio driver then infers the wait from an operation
-/// still in flight after a wait.
+/// never set it. Without [`Caps::SEND_WAITED`] the mio driver also infers
+/// the wait from an operation still in flight after a wait (contract 7).
 pub(crate) const F_WAITED: u32 = 1 << 3;
 
 /// Optional operations and hints a backend implements. A driver must not
@@ -258,6 +272,11 @@ impl Caps {
     /// The backend may set [`F_MORE`] and [`F_EOF`]. Without it, it sets no
     /// completion flag.
     pub(crate) const RECV_HINTS: Caps = Caps(1 << 0);
+    /// The backend sets [`F_WAITED`] on every `Send` and `SendV` that waited
+    /// for room, and may keep a send in flight across a wait while the
+    /// socket has room. The driver infers no wait from a send in flight
+    /// (contract 7).
+    pub(crate) const SEND_WAITED: Caps = Caps(1 << 1);
 
     #[inline]
     pub(crate) const fn union(self, other: Caps) -> Caps {

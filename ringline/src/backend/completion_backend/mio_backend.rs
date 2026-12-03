@@ -49,7 +49,14 @@
 //! - `Read`, `Write` and `Fsync` complete with `-EOPNOTSUPP`: `file_ops` is
 //!   false, so a caller does not submit them here.
 //!
-//! The backend sets no completion flags and reports [`Caps::NONE`].
+//! The backend sets [`F_WAITED`] on a `Send` or `SendV` that found the socket
+//! full, and reports [`Caps::NONE`]. It sets `F_WAITED` on every send that
+//! waited, but it does not report [`Caps::SEND_WAITED`]: it attempts every
+//! send in the wait that follows its submission, so the mio driver's
+//! inference from a send still in flight after a wait holds, and that
+//! inference marks a waiting send before it completes, which
+//! `SendCompletion::waited_for_room` read before the send settles needs
+//! (contract 7).
 //!
 //! A descriptor is registered with mio the first time an operation on it
 //! waits for a flag, not in [`CompletionBackend::register`]. An unconnected
