@@ -623,7 +623,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             self.drain_send_pollout_retries();
             self.retry_recv_arms();
             self.driver.ring.retry_disk_pushes();
-            self.retry_unix_connects(std::time::Instant::now());
+            self.retry_connects(std::time::Instant::now());
             // Set the wait before the next retry of what the ring refused
             // again, or reset it once nothing is owed.
             self.driver.after_push_retries(std::time::Instant::now());
@@ -4311,7 +4311,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                         && matches!(c.peer_addr, Some(crate::connection::PeerAddr::Unix(_)))
                 })
             {
-                self.driver.schedule_unix_connect_retry(
+                self.driver.schedule_connect_retry(
                     conn_index,
                     ud.payload(),
                     std::time::Instant::now(),
@@ -4445,9 +4445,10 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         self.executor.wake_connect(conn_index, Ok(()));
     }
 
-    /// Time out every connect whose deadline has passed: cancel its Connect,
-    /// drop its TLS state, wake the connect with `TimedOut` and close the
-    /// connection. A cancel the SQ has no room for is retried on the next
+    /// Time out every connect whose deadline has passed: cancel its Connect
+    /// if one is in the kernel, drop its TLS state, wake the connect with
+    /// `TimedOut` and close the connection, which releases the slot and its
+    /// fixed file. A cancel the SQ has no room for is retried on the next
     /// iteration.
     fn check_connect_deadlines(&mut self) {
         self.retry_connect_cancels();
@@ -4461,12 +4462,28 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 cs.connect_deadline = None;
                 cs.connect_timed_out = true;
             }
-            let connect_ud = UserData::encode(OpTag::Connect, conn_index, generation);
-            if self
+            // A connect waiting for its next push (`connect_retries`, with
+            // `next_at` set) has no Connect in the kernel, so there is
+            // nothing to cancel.
+            let retry = self
                 .driver
-                .ring
-                .submit_async_cancel(connect_ud.raw(), conn_index)
-                .is_err()
+                .connect_retries
+                .iter()
+                .position(|r| r.conn_index == conn_index && r.generation == generation);
+            let in_kernel = match retry {
+                Some(pos) => {
+                    let entry = self.driver.connect_retries.swap_remove(pos);
+                    entry.next_at.is_none()
+                }
+                None => true,
+            };
+            let connect_ud = UserData::encode(OpTag::Connect, conn_index, generation);
+            if in_kernel
+                && self
+                    .driver
+                    .ring
+                    .submit_async_cancel(connect_ud.raw(), conn_index)
+                    .is_err()
             {
                 self.driver
                     .pending_connect_cancels
@@ -4484,42 +4501,50 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         }
     }
 
-    /// Resubmit the Unix connects a full backlog refused whose retry is due
-    /// (`Driver::unix_connect_retries`).
+    /// Push again the Connects whose retry is due (`Driver::connect_retries`):
+    /// those the ring refused to take, and Unix connects a full backlog
+    /// refused.
     ///
     /// An entry is dropped when its slot no longer holds the connect (a
-    /// later generation, a completed or closed connect, a fired timeout),
-    /// and when its deadline has passed, which `check_connect_deadlines`
-    /// resolves `TimedOut` in the same iteration. An entry whose
+    /// later generation, a completed or closed connect, a fired timeout).
+    /// One whose deadline has passed is not pushed: `check_connect_deadlines`
+    /// removes it and resolves the connect `TimedOut` in the same iteration.
+    /// An entry whose
     /// `ConnectFuture` was dropped closes its connection, as the completion
     /// handler does for an orphaned connect, since no completion is coming.
-    /// A resubmit the SQ has no room for waits for the next retry.
-    pub(crate) fn retry_unix_connects(&mut self, now: std::time::Instant) {
+    /// A push the ring refuses again waits twice as long for the next retry.
+    pub(crate) fn retry_connects(&mut self, now: std::time::Instant) {
         let mut i = 0;
-        while i < self.driver.unix_connect_retries.len() {
-            let entry = self.driver.unix_connect_retries[i];
+        while i < self.driver.connect_retries.len() {
+            let entry = self.driver.connect_retries[i];
             let ci = entry.conn_index;
-            let deadline = match self.driver.connections.get(ci) {
-                Some(c)
-                    if c.generation == entry.generation
-                        && matches!(c.lifecycle, Lifecycle::Connecting)
-                        && !c.connect_timed_out =>
-                {
-                    c.connect_deadline
-                }
-                _ => None,
-            };
-            let Some(deadline) = deadline else {
-                self.driver.unix_connect_retries.swap_remove(i);
+            let live = self.driver.connections.get(ci).is_some_and(|c| {
+                c.generation == entry.generation
+                    && matches!(c.lifecycle, Lifecycle::Connecting)
+                    && !c.connect_timed_out
+            });
+            if !live {
+                self.driver.connect_retries.swap_remove(i);
                 continue;
-            };
+            }
             if !self.executor.connect_waiters[ci as usize] {
-                self.driver.unix_connect_retries.swap_remove(i);
+                self.driver.connect_retries.swap_remove(i);
                 self.driver.close_connection(ci);
                 continue;
             }
-            if deadline <= now {
-                self.driver.unix_connect_retries.swap_remove(i);
+            // A deadline past what `Instant` holds is not armed
+            // (`arm_connect_timeout`); such a connect retries until it is
+            // pushed.
+            let expired = self
+                .driver
+                .connections
+                .get(ci)
+                .and_then(|c| c.connect_deadline)
+                .is_some_and(|d| d <= now);
+            if expired {
+                // Left for `check_connect_deadlines`, which removes it and
+                // sees from it whether a Connect is in the kernel to cancel.
+                i += 1;
                 continue;
             }
             match entry.next_at {
@@ -4537,12 +4562,19 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                     )
                     .ok()
                 }
+                Some(Some(crate::connection::PeerAddr::Tcp(addr))) => {
+                    Some(crate::backend::socket_addr_to_sockaddr(
+                        *addr,
+                        &mut self.driver.connect_addrs[ci as usize],
+                    ))
+                }
                 _ => None,
             };
             let Some(addrlen) = addrlen else {
-                // Not reached: the path fitted when the connect was first
-                // submitted. Leave the connect to its deadline.
-                self.driver.unix_connect_retries.swap_remove(i);
+                // Not reached: the start functions set the peer address, and
+                // a Unix path fitted when the connect was set up. Leave the
+                // connect to its deadline.
+                self.driver.connect_retries.swap_remove(i);
                 continue;
             };
             let pushed = self.driver.ring.submit_connect(
@@ -4551,11 +4583,11 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 &self.driver.connect_addrs[ci as usize] as *const _ as *const libc::sockaddr,
                 addrlen,
             );
-            let entry = &mut self.driver.unix_connect_retries[i];
             if pushed.is_ok() {
-                entry.next_at = None;
+                self.driver.connect_retries[i].next_at = None;
             } else {
-                entry.next_at = Some(now + entry.delay);
+                self.driver
+                    .schedule_connect_retry(ci, entry.generation, now);
             }
             i += 1;
         }
@@ -16190,10 +16222,8 @@ mod tests {
         assert!(el.executor.io_results[conn_index as usize].is_none());
         let conn = el.driver.connections.get(conn_index).unwrap();
         assert!(matches!(conn.lifecycle, Lifecycle::Connecting));
-        assert_eq!(el.driver.unix_connect_retries.len(), 1);
-        let due = el.driver.unix_connect_retries[0]
-            .next_at
-            .expect("scheduled");
+        assert_eq!(el.driver.connect_retries.len(), 1);
+        let due = el.driver.connect_retries[0].next_at.expect("scheduled");
         assert!(due >= before + PUSH_RETRY_BACKOFF_MIN);
         assert!(
             el.driver.next_deadline().is_some_and(|d| d <= due),
@@ -16202,27 +16232,25 @@ mod tests {
 
         // Not yet due: nothing is pushed.
         el.driver.ring.last_pushed = None;
-        el.retry_unix_connects(before);
+        el.retry_connects(before);
         assert!(el.driver.ring.last_pushed.is_none());
         // Due: the Connect is resubmitted under the same user_data.
-        el.retry_unix_connects(due);
+        el.retry_connects(due);
         let pushed = el.driver.ring.last_pushed.expect("a Connect was pushed");
         assert_eq!(pushed.user_data, ud.raw());
-        assert!(el.driver.unix_connect_retries[0].next_at.is_none());
+        assert!(el.driver.connect_retries[0].next_at.is_none());
 
         // A second EAGAIN waits twice as long.
         let again = Instant::now();
         el.test_dispatch_cqe(ud.raw(), -libc::EAGAIN, 0);
-        let due = el.driver.unix_connect_retries[0]
-            .next_at
-            .expect("scheduled");
+        let due = el.driver.connect_retries[0].next_at.expect("scheduled");
         assert!(due >= again + 2 * PUSH_RETRY_BACKOFF_MIN);
 
         // Success resolves the connect and the entry is dropped.
         el.test_dispatch_cqe(ud.raw(), 0, 0);
         assert!(!el.executor.connect_waiters[conn_index as usize]);
-        el.retry_unix_connects(Instant::now());
-        assert!(el.driver.unix_connect_retries.is_empty());
+        el.retry_connects(Instant::now());
+        assert!(el.driver.connect_retries.is_empty());
     }
 
     /// Without a timeout, or on a TCP connect, EAGAIN resolves the connect
@@ -16245,13 +16273,14 @@ mod tests {
                 Some(io::ErrorKind::WouldBlock),
                 "unix={unix} timeout={timeout}"
             );
-            assert!(el.driver.unix_connect_retries.is_empty());
+            assert!(el.driver.connect_retries.is_empty());
         }
     }
 
-    /// A retrying Unix connect whose deadline passes is dropped from the
-    /// retry list unsubmitted and resolved `TimedOut` by the deadline check;
-    /// one whose `ConnectFuture` was dropped closes its connection.
+    /// A retrying Unix connect whose deadline passes is not resubmitted; the
+    /// deadline check drops it from the retry list, cancels nothing and
+    /// resolves it `TimedOut`. One whose `ConnectFuture` was dropped closes
+    /// its connection.
     #[test]
     fn a_retrying_unix_connect_stops_at_its_deadline_or_when_abandoned() {
         let mut el = make_test_loop();
@@ -16261,13 +16290,17 @@ mod tests {
         let ud = UserData::encode(OpTag::Connect, conn_index, generation);
         el.test_dispatch_cqe(ud.raw(), -libc::EAGAIN, 0);
         el.driver.ring.last_pushed = None;
-        el.retry_unix_connects(Instant::now() + std::time::Duration::from_secs(1));
+        el.retry_connects(Instant::now() + std::time::Duration::from_secs(1));
         assert!(
             el.driver.ring.last_pushed.is_none(),
             "resubmitted past the deadline"
         );
-        assert!(el.driver.unix_connect_retries.is_empty());
         el.check_connect_deadlines();
+        assert!(el.driver.connect_retries.is_empty());
+        assert!(
+            el.driver.ring.pushed_cancels.is_empty(),
+            "cancelled a Connect that is not in the kernel"
+        );
         assert_eq!(
             connect_error_kind(&el, conn_index),
             Some(io::ErrorKind::TimedOut)
@@ -16280,13 +16313,181 @@ mod tests {
         let ud = UserData::encode(OpTag::Connect, conn_index, generation);
         el.test_dispatch_cqe(ud.raw(), -libc::EAGAIN, 0);
         el.executor.connect_waiters[conn_index as usize] = false;
-        el.retry_unix_connects(Instant::now());
-        assert!(el.driver.unix_connect_retries.is_empty());
+        el.retry_connects(Instant::now());
+        assert!(el.driver.connect_retries.is_empty());
         let conn = el.driver.connections.get(conn_index);
         assert!(
             conn.is_none_or(|c| c.close_requested()),
             "an abandoned retrying connect is closed"
         );
+    }
+
+    /// The targets the refused-push tests start: a TCP connect to a local
+    /// listener, and a Unix connect to a path. The connect never runs, since
+    /// no test here submits the ring.
+    enum PushTarget {
+        Tcp(std::net::SocketAddr),
+        Unix(std::path::PathBuf),
+    }
+
+    fn push_targets(listener: &std::net::TcpListener) -> [PushTarget; 2] {
+        [
+            PushTarget::Tcp(listener.local_addr().unwrap()),
+            PushTarget::Unix(std::path::PathBuf::from("/tmp/ringline-39.sock")),
+        ]
+    }
+
+    /// Start `target`'s connect through the driver, as `ConnectFuture::submit`
+    /// does, and register its waiter on success.
+    fn start_push_target(
+        el: &mut AsyncEventLoop<NoopHandler>,
+        target: &PushTarget,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<crate::handler::ConnId, crate::error::Error> {
+        let mut ctx = el.driver.make_ctx();
+        let token = match target {
+            PushTarget::Tcp(addr) => ctx.start_connect(*addr, timeout),
+            PushTarget::Unix(path) => ctx.start_connect_unix(path, timeout),
+        }?;
+        // Both targets are plaintext, which `ConnectFuture::submit` marks
+        // direct.
+        el.driver
+            .connections
+            .get_mut(token.index)
+            .unwrap()
+            .recv_direct = true;
+        el.executor.connect_waiters[token.index as usize] = true;
+        Ok(token)
+    }
+
+    /// The index the next outbound connect is given.
+    fn next_outbound_index(el: &mut AsyncEventLoop<NoopHandler>) -> u32 {
+        let index = el.driver.connections.allocate_outbound().unwrap();
+        el.driver.connections.release(index);
+        index
+    }
+
+    /// With a timeout, a Connect push the ring refuses keeps its slot and is
+    /// scheduled for another push that bounds the worker's wait. A second
+    /// refusal doubles the wait; once the ring takes the push, the Connect is
+    /// in the kernel under the slot's user_data and the connect proceeds.
+    #[test]
+    fn a_refused_connect_push_with_a_timeout_is_retried() {
+        use crate::backend::uring::driver::PUSH_RETRY_BACKOFF_MIN;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        for target in push_targets(&listener) {
+            let mut el = make_test_loop();
+            el.driver.ring.force_push_failures(1);
+            let before = Instant::now();
+            let token =
+                start_push_target(&mut el, &target, Some(std::time::Duration::from_secs(60)))
+                    .expect("a refused push with a timeout is not an error");
+            let ci = token.index;
+            let conn = el.driver.connections.get(ci).expect("the slot is kept");
+            assert!(matches!(conn.lifecycle, Lifecycle::Connecting));
+            assert!(conn.connect_deadline.is_some(), "the deadline is armed");
+            assert!(el.executor.io_results[ci as usize].is_none());
+            assert_eq!(el.driver.connect_retries.len(), 1);
+            let due = el.driver.connect_retries[0].next_at.expect("scheduled");
+            assert!(due >= before + PUSH_RETRY_BACKOFF_MIN);
+            assert!(
+                el.driver.next_deadline().is_some_and(|d| d <= due),
+                "the retry bounds the wait"
+            );
+
+            // Not yet due: nothing is pushed.
+            el.driver.ring.last_pushed = None;
+            el.retry_connects(before);
+            assert!(el.driver.ring.last_pushed.is_none());
+
+            // Due, and refused again: the next wait is twice as long.
+            el.driver.ring.force_push_failures(1);
+            el.retry_connects(due);
+            assert!(el.driver.ring.last_pushed.is_none());
+            let again = el.driver.connect_retries[0].next_at.expect("rescheduled");
+            assert!(again >= due + 2 * PUSH_RETRY_BACKOFF_MIN);
+
+            // Due, and taken: the Connect is in the kernel.
+            el.retry_connects(again);
+            let pushed = el.driver.ring.last_pushed.expect("a Connect was pushed");
+            let ud = UserData::encode(OpTag::Connect, ci, token.generation);
+            assert_eq!(pushed.user_data, ud.raw());
+            assert!(el.driver.connect_retries[0].next_at.is_none());
+
+            // Its completion connects it, and the entry is dropped.
+            el.test_dispatch_cqe(ud.raw(), 0, 0);
+            assert!(matches!(
+                el.executor.io_results[ci as usize],
+                Some(crate::runtime::IoResult::Connect(Ok(())))
+            ));
+            el.retry_connects(Instant::now());
+            assert!(el.driver.connect_retries.is_empty());
+        }
+    }
+
+    /// A connect whose push is still refused when its deadline passes is not
+    /// pushed, cancels nothing (no Connect is in the kernel), resolves
+    /// `TimedOut`, and is closed: the Close releases the fixed file and its
+    /// completion the slot.
+    #[test]
+    fn a_refused_connect_push_times_out_at_its_deadline() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        for target in push_targets(&listener) {
+            let mut el = make_test_loop();
+            el.driver.ring.force_push_failures(1);
+            let token = start_push_target(&mut el, &target, Some(std::time::Duration::ZERO))
+                .expect("a refused push with a timeout is not an error");
+            let ci = token.index;
+            el.driver.ring.last_pushed = None;
+            el.retry_connects(Instant::now() + std::time::Duration::from_secs(1));
+            assert!(
+                el.driver.ring.last_pushed.is_none(),
+                "pushed past the deadline"
+            );
+
+            el.check_connect_deadlines();
+            assert_eq!(connect_error_kind(&el, ci), Some(io::ErrorKind::TimedOut));
+            assert!(
+                el.driver.ring.pushed_cancels.is_empty(),
+                "cancelled a Connect that is not in the kernel"
+            );
+            assert!(el.driver.connect_retries.is_empty());
+
+            el.finalize_pending_closes();
+            assert!(
+                el.driver.ring.pushed_closes.iter().any(|&(i, _)| i == ci),
+                "the fixed file is closed"
+            );
+            let close = UserData::encode(OpTag::Close, ci, token.generation);
+            el.test_dispatch_cqe(close.raw(), 0, 0);
+            assert!(el.driver.connections.get(ci).is_none(), "the slot is freed");
+        }
+    }
+
+    /// Without a timeout, a Connect push the ring refuses resolves
+    /// `WouldBlock` at once, schedules nothing, clears the slot's fixed file
+    /// and releases the slot.
+    #[test]
+    fn a_refused_connect_push_without_a_timeout_is_would_block() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        for target in push_targets(&listener) {
+            let mut el = make_test_loop();
+            let ci = next_outbound_index(&mut el);
+            el.driver.ring.force_push_failures(1);
+            let err = match start_push_target(&mut el, &target, None) {
+                Err(crate::error::Error::Io(e)) => e,
+                other => panic!("expected an io error, got {other:?}"),
+            };
+            assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+            assert!(el.driver.connect_retries.is_empty());
+            assert!(el.driver.connections.get(ci).is_none(), "the slot is kept");
+            let updates = el.driver.ring.files_updates.lock().unwrap();
+            assert_eq!(
+                updates.last(),
+                Some(&(ci, vec![-1])),
+                "the fixed file is not cleared"
+            );
+        }
     }
 
     /// A close requested while the Connect is in the kernel (here by the

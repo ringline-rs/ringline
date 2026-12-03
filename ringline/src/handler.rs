@@ -634,6 +634,9 @@ pub(crate) struct DriverCtx<'a> {
     #[cfg(has_io_uring)]
     pub(crate) connect_deadlines:
         &'a mut crate::backend::uring::connect_deadlines::ConnectDeadlines,
+    /// The worker's connects to push again (`Driver::connect_retries`).
+    #[cfg(has_io_uring)]
+    pub(crate) connect_retries: &'a mut Vec<crate::backend::uring::driver::ConnectRetry>,
     /// Per-connection send queues for serializing sends.
     pub(crate) send_queues: &'a mut Vec<ConnSendState>,
     /// Connection indices with armed `close_notify_deadline`s. See the
@@ -1493,11 +1496,15 @@ impl<'a> DriverCtx<'a> {
         }
     }
 
-    /// Start an outbound TCP connection. Returns its token immediately; the
-    /// caller registers the waiter that takes the connection.
+    /// Start an outbound TCP connection, with its connect deadline `timeout`
+    /// from now when one is given. Returns its token immediately; the caller
+    /// registers the waiter that takes the connection. A Connect push the ring
+    /// refuses is retried until the deadline with a timeout, and is
+    /// `WouldBlock` without one (`push_connect`).
     pub(crate) fn start_connect(
         &mut self,
         addr: SocketAddr,
+        timeout: Option<std::time::Duration>,
     ) -> Result<ConnId, crate::error::Error> {
         let conn_index = self
             .connections
@@ -1560,30 +1567,24 @@ impl<'a> DriverCtx<'a> {
             &mut self.connect_addrs[conn_index as usize],
         );
 
-        // Submit the async connect.
-        if let Err(e) = self.ring.submit_connect(
-            conn_index,
-            generation,
-            &self.connect_addrs[conn_index as usize] as *const _ as *const libc::sockaddr,
-            addrlen,
-        ) {
+        if let Err(e) = self.push_connect(conn_index, generation, addrlen, timeout) {
             // Stale fixed file entry is overwritten when the slot is reused.
             let _ = self.ring.register_files_update(conn_index, &[-1]);
             self.connections.release(conn_index);
-            // A refused push is the ring's backpressure, not an OS verdict
-            // on the connect: keep it kind `Other` so a caller does not
-            // read it as a full Unix backlog (`WouldBlock`).
-            return Err(crate::error::Error::Io(io::Error::other(e)));
+            return Err(crate::error::Error::Io(e));
         }
 
         Ok(ConnId::new(conn_index, generation))
     }
 
-    /// Start an outbound Unix domain socket connection. Returns its token
+    /// Start an outbound Unix domain socket connection, with its connect
+    /// deadline `timeout` from now when one is given. Returns its token
     /// immediately; the caller registers the waiter that takes the connection.
+    /// A refused push is handled as in `start_connect`.
     pub(crate) fn start_connect_unix(
         &mut self,
         path: &std::path::Path,
+        timeout: Option<std::time::Duration>,
     ) -> Result<ConnId, crate::error::Error> {
         // Reject a path that does not fit before taking a slot.
         let mut addr: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
@@ -1629,32 +1630,25 @@ impl<'a> DriverCtx<'a> {
         // Fill sockaddr_storage for the connect SQE.
         self.connect_addrs[conn_index as usize] = addr;
 
-        // Submit the async connect.
-        if let Err(e) = self.ring.submit_connect(
-            conn_index,
-            generation,
-            &self.connect_addrs[conn_index as usize] as *const _ as *const libc::sockaddr,
-            addrlen,
-        ) {
+        if let Err(e) = self.push_connect(conn_index, generation, addrlen, timeout) {
             // Stale fixed file entry is overwritten when the slot is reused.
             let _ = self.ring.register_files_update(conn_index, &[-1]);
             self.connections.release(conn_index);
-            // A refused push is the ring's backpressure, not an OS verdict
-            // on the connect: keep it kind `Other` so a caller does not
-            // read it as a full Unix backlog (`WouldBlock`).
-            return Err(crate::error::Error::Io(io::Error::other(e)));
+            return Err(crate::error::Error::Io(e));
         }
 
         Ok(ConnId::new(conn_index, generation))
     }
 
-    /// Start an outbound TLS connection. Returns its token immediately; the
-    /// caller registers the waiter that takes the connection once both
-    /// handshakes complete.
+    /// Start an outbound TLS connection, with its connect deadline `timeout`
+    /// from now when one is given. Returns its token immediately; the caller
+    /// registers the waiter that takes the connection once both handshakes
+    /// complete. A refused push is handled as in `start_connect`.
     pub(crate) fn start_connect_tls(
         &mut self,
         addr: SocketAddr,
         server_name: &str,
+        timeout: Option<std::time::Duration>,
     ) -> Result<ConnId, crate::error::Error> {
         if self.tls_table.is_null() {
             return Err(crate::error::Error::RingSetup(
@@ -1746,24 +1740,67 @@ impl<'a> DriverCtx<'a> {
             &mut self.connect_addrs[conn_index as usize],
         );
 
-        // Submit the async connect.
-        if let Err(e) = self.ring.submit_connect(
-            conn_index,
-            generation,
-            &self.connect_addrs[conn_index as usize] as *const _ as *const libc::sockaddr,
-            addrlen,
-        ) {
+        if let Err(e) = self.push_connect(conn_index, generation, addrlen, timeout) {
             tls_table.remove(conn_index);
             // Stale fixed file entry is overwritten when the slot is reused.
             let _ = self.ring.register_files_update(conn_index, &[-1]);
             self.connections.release(conn_index);
-            // A refused push is the ring's backpressure, not an OS verdict
-            // on the connect: keep it kind `Other` so a caller does not
-            // read it as a full Unix backlog (`WouldBlock`).
-            return Err(crate::error::Error::Io(io::Error::other(e)));
+            return Err(crate::error::Error::Io(e));
         }
 
         Ok(ConnId::new(conn_index, generation))
+    }
+
+    /// Arm the connect deadline of the connect a `start_connect*` set up in
+    /// `conn_index` (its socket registered, `connect_addrs` filled), when
+    /// `timeout` is given, and push its Connect.
+    ///
+    /// A push the ring refuses (`Ring::submit_connect` returns the
+    /// `io_uring_enter` error, for example `EAGAIN` or `EBUSY` under
+    /// backpressure; any push error counts as a refusal) has
+    /// committed nothing. With a timeout the slot is kept and the push is
+    /// retried from `connect_retries` until it succeeds or the deadline passes
+    /// (`AsyncEventLoop::retry_connects`, `check_connect_deadlines`). Without
+    /// one this returns `WouldBlock`, and the caller releases the slot.
+    fn push_connect(
+        &mut self,
+        conn_index: u32,
+        generation: u32,
+        addrlen: libc::socklen_t,
+        timeout: Option<std::time::Duration>,
+    ) -> io::Result<()> {
+        if let Some(timeout) = timeout {
+            let ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+            self.arm_connect_timeout(conn_index, ms);
+        }
+        // `connect_addrs[conn_index]` stays untouched until the slot is
+        // released, which happens only after the Connect SQE has been
+        // submitted; the kernel copies the address at submission (Domain
+        // Invariant 1).
+        let Err(e) = self.ring.submit_connect(
+            conn_index,
+            generation,
+            &self.connect_addrs[conn_index as usize] as *const _ as *const libc::sockaddr,
+            addrlen,
+        ) else {
+            return Ok(());
+        };
+        if timeout.is_some() {
+            crate::backend::uring::driver::schedule_connect_retry(
+                self.connect_retries,
+                conn_index,
+                generation,
+                std::time::Instant::now(),
+            );
+            return Ok(());
+        }
+        if let Some(cs) = self.connections.get_mut(conn_index) {
+            cs.connect_deadline = None;
+        }
+        Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            format!("the io_uring submission queue refused the connect: {e}"),
+        ))
     }
 
     // ── NVMe passthrough methods ──────────────────────────────────────────
@@ -2699,10 +2736,11 @@ impl<'a> DriverCtx<'a> {
         }
     }
 
-    /// Arm a connect timeout on a connect that has already been submitted. Does
+    /// Arm a connect timeout on a connect a `start_connect*` has set up. Does
     /// not depend on the transport.
     ///
-    /// The connect builders call this after the base connect (#528).
+    /// `push_connect` calls this before pushing the Connect, so a push the
+    /// ring refuses has its deadline (#528).
     ///
     /// The deadline goes into the worker's connect deadline heap, which bounds
     /// the worker's wait; nothing is submitted. A deadline past what `Instant`
@@ -3203,10 +3241,12 @@ impl<'a> DriverCtx<'a> {
     /// submitted, so the backend makes the `connect(2)` call, in its next
     /// wait. Its completion (`AsyncEventLoop::complete_connect`) resolves
     /// the connect; an error `connect(2)` returns at once, such as
-    /// `ENETUNREACH`, reaches the caller that way too.
+    /// `ENETUNREACH`, reaches the caller that way too. With `timeout`, the
+    /// connect's deadline is armed that far from now (`arm_connect_timeout`).
     pub(crate) fn start_connect(
         &mut self,
         addr: SocketAddr,
+        timeout: Option<std::time::Duration>,
     ) -> Result<ConnId, crate::error::Error> {
         use crate::backend::completion_backend::{CompletionBackend, FdKind, Op};
         use crate::backend::mio::driver::{
@@ -3289,6 +3329,10 @@ impl<'a> DriverCtx<'a> {
         if let Some(cs) = self.connections.get_mut(conn_index) {
             cs.peer_addr = Some(crate::connection::PeerAddr::Tcp(addr));
         }
+        if let Some(timeout) = timeout {
+            let ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+            self.arm_connect_timeout(conn_index, ms);
+        }
 
         Ok(ConnId::new(conn_index, generation))
     }
@@ -3297,6 +3341,7 @@ impl<'a> DriverCtx<'a> {
     pub(crate) fn start_connect_unix(
         &mut self,
         _path: &std::path::Path,
+        _timeout: Option<std::time::Duration>,
     ) -> Result<ConnId, crate::error::Error> {
         Err(crate::error::Error::Io(io::Error::other(
             "mio connect_unix not yet implemented",
@@ -3305,7 +3350,7 @@ impl<'a> DriverCtx<'a> {
 
     /// Arm a connect timeout on a connect that has already been submitted. Does
     /// not depend on the transport. Mirrors the io_uring method of the same
-    /// name (#528).
+    /// name (#528). `start_connect` calls it.
     pub(crate) fn arm_connect_timeout(&mut self, conn_index: u32, timeout_ms: u64) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
         // With no deadline armed, the cached minimum may be a deadline of a
@@ -3332,6 +3377,7 @@ impl<'a> DriverCtx<'a> {
         &mut self,
         addr: SocketAddr,
         server_name: &str,
+        timeout: Option<std::time::Duration>,
     ) -> Result<ConnId, crate::error::Error> {
         if self.tls_table.is_null() {
             return Err(crate::error::Error::RingSetup(
@@ -3346,7 +3392,7 @@ impl<'a> DriverCtx<'a> {
         }
 
         // Perform the TCP connect first.
-        let token = self.start_connect(addr)?;
+        let token = self.start_connect(addr, timeout)?;
 
         // Create TLS client state (buffers ClientHello internally). On
         // failure the already-established TCP connection must be torn down —

@@ -131,6 +131,11 @@ pub struct Ring {
     /// Test-only: the connection index of every lone disconnect pushed.
     #[cfg(test)]
     pub(crate) pushed_lone_disconnects: Vec<u32>,
+    /// Test-only: every successful `register_files_update`, in order: its
+    /// offset and its descriptors, so a test can check that a slot's fixed
+    /// file was cleared (`-1`).
+    #[cfg(test)]
+    pub(crate) files_updates: std::sync::Mutex<Vec<(u32, Vec<RawFd>)>>,
 }
 
 impl Ring {
@@ -148,6 +153,8 @@ impl Ring {
             pushed_cancels: Vec::new(),
             #[cfg(test)]
             pushed_closes: Vec::new(),
+            #[cfg(test)]
+            files_updates: std::sync::Mutex::new(Vec::new()),
             #[cfg(test)]
             pushed_lone_disconnects: Vec::new(),
         })
@@ -191,7 +198,13 @@ impl Ring {
 
     /// See [`Engine::register_files_update`].
     pub fn register_files_update(&self, offset: u32, fds: &[RawFd]) -> io::Result<()> {
-        self.engine.register_files_update(offset, fds)
+        self.engine.register_files_update(offset, fds)?;
+        #[cfg(test)]
+        self.files_updates
+            .lock()
+            .unwrap()
+            .push((offset, fds.to_vec()));
+        Ok(())
     }
 
     /// See [`Engine::register_buf_ring`].
