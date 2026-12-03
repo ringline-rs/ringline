@@ -72,7 +72,19 @@ fn memoffset(sa: &crate::sys::sockaddr_un) -> usize {
 pub(crate) fn unix_path_to_sockaddr(
     path: &std::path::Path,
     storage: &mut libc::sockaddr_storage,
-) -> u32 {
+) -> std::io::Result<u32> {
+    let sa = storage as *mut _ as *mut crate::sys::sockaddr_un;
+    let path_bytes = path.as_os_str().as_encoded_bytes();
+    let max_len = std::mem::size_of_val(unsafe { &(*sa).sun_path }) - 1;
+    if path_bytes.len() > max_len {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "unix socket path is {} bytes; the limit is {max_len}",
+                path_bytes.len()
+            ),
+        ));
+    }
     unsafe {
         std::ptr::write_bytes(
             storage as *mut _ as *mut u8,
@@ -80,13 +92,10 @@ pub(crate) fn unix_path_to_sockaddr(
             std::mem::size_of::<libc::sockaddr_storage>(),
         );
     }
-    let sa = storage as *mut _ as *mut crate::sys::sockaddr_un;
     unsafe {
         (*sa).sun_family = crate::sys::AF_UNIX as libc::sa_family_t;
     }
-    let path_bytes = path.as_os_str().as_encoded_bytes();
-    let max_len = std::mem::size_of_val(unsafe { &(*sa).sun_path }) - 1;
-    let copy_len = path_bytes.len().min(max_len);
+    let copy_len = path_bytes.len();
     #[allow(clippy::unnecessary_cast)]
     unsafe {
         std::ptr::copy_nonoverlapping(
@@ -97,7 +106,7 @@ pub(crate) fn unix_path_to_sockaddr(
     }
     let sa_ref = unsafe { &*sa };
     let offset = memoffset(sa_ref);
-    (offset + copy_len + 1) as u32
+    Ok((offset + copy_len + 1) as u32)
 }
 
 /// Write a SocketAddr into a sockaddr_storage, return the address length.
@@ -151,4 +160,34 @@ pub(crate) fn getpeername_peer_addr(fd: std::os::fd::RawFd) -> Option<crate::con
         return None;
     }
     sockaddr_to_peer_addr(&storage, len)
+}
+
+#[cfg(test)]
+mod unix_path_tests {
+    use super::*;
+    use std::path::Path;
+
+    fn max_path_len() -> usize {
+        let sa: crate::sys::sockaddr_un = unsafe { std::mem::zeroed() };
+        std::mem::size_of_val(&sa.sun_path) - 1
+    }
+
+    #[test]
+    fn unix_path_that_fits_is_written_whole() {
+        let name = "a".repeat(max_path_len());
+        let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        let len = unix_path_to_sockaddr(Path::new(&name), &mut storage).unwrap();
+        let sa = &storage as *const _ as *const crate::sys::sockaddr_un;
+        let base = sa as usize;
+        let path_off = unsafe { (*sa).sun_path.as_ptr() as usize } - base;
+        assert_eq!(len as usize, path_off + name.len() + 1);
+    }
+
+    #[test]
+    fn unix_path_too_long_is_invalid_input() {
+        let name = "a".repeat(max_path_len() + 1);
+        let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        let err = unix_path_to_sockaddr(Path::new(&name), &mut storage).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
 }

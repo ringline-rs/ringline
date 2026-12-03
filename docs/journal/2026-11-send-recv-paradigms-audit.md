@@ -884,6 +884,16 @@ one.
 Proposed fix: return `InvalidInput` for a path that does not fit, from
 `launch` and from the `connect_unix` future.
 
+Fixed by #1036 (2026-12-03, after the f03eb85d reconciliation).
+`unix_path_to_sockaddr` returns `InvalidInput` for a path longer than
+`sun_path` less one byte (103 bytes on macOS, 107 on Linux).
+`create_unix_listener` builds the address before it unlinks anything, so an
+over-long `bind_unix` path fails `launch` and removes nothing. On io_uring
+`start_connect_unix` builds it before taking a connection slot; no test
+covers that path, since mio does not implement `connect_unix`.
+`tests/echo.rs` `bind_unix_rejects_a_path_that_does_not_fit` and the unit
+test `unix_path_too_long_is_invalid_input` fail with the check removed.
+
 ### F18 — `bind_unix` deletes a regular file at the path (both backends; UX17). Confirmed (run).
 
 `worker.rs:2399–2400` runs `remove_file(path)` unconditionally; the rustdoc
@@ -894,6 +904,14 @@ file is not removed at shutdown, and no doc says so.
 
 Proposed fix: unlink only when the path is a socket; otherwise let `bind`
 fail. Whether that is wanted is L12.
+
+Fixed by #1036 (2026-12-03, after the f03eb85d reconciliation), as proposed:
+`create_unix_listener` unlinks the path only when `symlink_metadata` reports
+a socket, and `bind` fails with `EADDRINUSE` on any other file. The
+`bind_unix` rustdoc says so. `tests/echo.rs`
+`bind_unix_does_not_delete_a_regular_file` fails with an unconditional
+unlink. L12 (whether to unlink a socket at all) has no owner decision; the
+socket file is still not removed at shutdown.
 
 ### F19 — On mio a send waiting on a Unix peer is not failed when the peer shuts down (mio; counterpart of UX2 and UX3). Confirmed (run).
 

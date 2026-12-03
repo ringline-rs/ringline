@@ -1472,7 +1472,10 @@ impl RinglineBuilder {
     /// Set the bind path for a Unix domain socket listener. If not set, no
     /// listener or acceptor thread is created (client-only mode).
     ///
-    /// Any existing socket file at the given path is unlinked before binding.
+    /// An existing socket file at the given path is unlinked before binding.
+    /// A file of another type is left in place and the launch fails. A path
+    /// longer than `sun_path` allows (103 bytes on macOS, 107 on Linux) fails
+    /// with `InvalidInput`.
     pub fn bind_unix(mut self, path: impl AsRef<Path>) -> Self {
         self.listeners.push(ListenerSpec {
             addr: BindAddr::Unix(path.as_ref().to_path_buf()),
@@ -3329,16 +3332,26 @@ pub(crate) fn create_listener(addr: SocketAddr) -> Result<OwnedFd, crate::error:
 
 /// Create a Unix domain socket listener at the given path.
 ///
-/// Unlinks any existing socket file before binding.
+/// Unlinks an existing socket file at `path` before binding. A file of any
+/// other type is left in place and `bind` fails with `EADDRINUSE`. A path
+/// that does not fit in `sockaddr_un` fails with `InvalidInput`.
 fn create_unix_listener(path: &Path) -> Result<OwnedFd, crate::error::Error> {
-    // Remove existing socket file if present (ignore errors — path may not exist).
-    let _ = std::fs::remove_file(path);
+    use std::os::unix::fs::FileTypeExt;
+
+    // Build the address first: an over-long path must fail before anything
+    // is unlinked.
+    let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let addr_len = crate::backend::unix_path_to_sockaddr(path, &mut storage)
+        .map_err(crate::error::Error::Io)?;
+
+    // Remove a stale socket file; leave anything else for bind to refuse.
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_socket()
+    {
+        let _ = std::fs::remove_file(path);
+    }
 
     let fd = stream_socket(crate::sys::AF_UNIX).map_err(crate::error::Error::Io)?;
-
-    // Bind using the driver's sockaddr helper.
-    let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
-    let addr_len = crate::backend::unix_path_to_sockaddr(path, &mut storage);
 
     let ret = unsafe {
         libc::bind(

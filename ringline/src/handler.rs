@@ -1582,6 +1582,11 @@ impl<'a> DriverCtx<'a> {
         &mut self,
         path: &std::path::Path,
     ) -> Result<ConnId, crate::error::Error> {
+        // Reject a path that does not fit before taking a slot.
+        let mut addr: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        let addrlen = crate::backend::unix_path_to_sockaddr(path, &mut addr)
+            .map_err(crate::error::Error::Io)?;
+
         let conn_index = self
             .connections
             .allocate_outbound()
@@ -1619,10 +1624,7 @@ impl<'a> DriverCtx<'a> {
         }
 
         // Fill sockaddr_storage for the connect SQE.
-        let addrlen = crate::backend::unix_path_to_sockaddr(
-            path,
-            &mut self.connect_addrs[conn_index as usize],
-        );
+        self.connect_addrs[conn_index as usize] = addr;
 
         // Submit the async connect.
         if let Err(e) = self.ring.submit_connect(
