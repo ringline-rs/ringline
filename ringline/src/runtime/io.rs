@@ -764,6 +764,12 @@ pub fn connect(addr: SocketAddr) -> TcpConnect {
 /// `SocketAddr` connections only, so TLS over a Unix socket cannot be
 /// expressed.
 ///
+/// The mio backend does not implement Unix-domain connects: awaiting the
+/// builder resolves to an error there, on every platform that uses mio
+/// (macOS, `force-mio`). On io_uring, a path longer than `sun_path` allows
+/// (107 bytes) resolves to an error of kind `Other` whose inner error
+/// (`get_ref`) is a `ringline::Error::Io` of kind `InvalidInput`.
+///
 /// ```ignore
 /// let conn = connect_unix(path).await?;
 /// let conn = connect_unix(path).timeout(Duration::from_millis(500)).await?;
