@@ -1100,9 +1100,10 @@ fn encrypt_reports_a_dropped_queued_record() {
 /// machine once more after a receive error. The record that failed is still
 /// in the buffer; a call into rustls would deframe it again and queue a
 /// second fatal alert, which rustls debug-asserts against, so the engine
-/// answers without entering the machine. mio takes this path on every
-/// receive error (`close_connection` → `finish_close` →
-/// `flush_tls_output_mio_direct`).
+/// answers without entering the machine. mio takes this path when a
+/// connection whose receive failed is closed with its write half open and
+/// no failed send (`drain_pending_closes` → `Driver::queue_close_notify` →
+/// `close_notify_mio`).
 #[test]
 fn a_close_after_a_receive_error_does_not_re_enter_the_deframer() {
     let (mut server, mut client) = handshaked_pair();

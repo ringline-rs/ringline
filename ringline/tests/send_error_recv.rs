@@ -5,8 +5,9 @@
 //! bytes can still be queued in the socket when a send fails. The send
 //! failure reads the socket before it ends the read half.
 //!
-//! io_uring only: on mio the reset is read as soon as it arrives, which
-//! closes the connection and drops the handler's task before it sends.
+//! io_uring only: on mio a failed send ends the read half at once
+//! (`fail_connection_on_send_error`), without reading the bytes still in the
+//! socket.
 
 #![cfg(all(target_os = "linux", has_io_uring))]
 #![allow(clippy::manual_async_fn)]

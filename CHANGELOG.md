@@ -623,6 +623,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   host. Threads and processes started from a closure inherit `SCHED_BATCH`
   where they inherited `SCHED_IDLE`.
 
+- **Breaking:** mio: a TLS send made after the connection's close_notify
+  alert is queued returns `NotConnected`, as on io_uring. Before, it went out
+  ahead of the alert. The alert is queued once the sends made before the
+  close are written, so a send made after `close()` and before then is still
+  accepted and goes out ahead of the alert. A bounded send (`send_admitted`,
+  `send_backpressured`, `submit_batch_admitted`) still waiting for send-pool
+  capacity when the alert is queued also fails with `NotConnected`.
+- **Breaking:** mio: a TLS connection closed before its handshake completed,
+  or after a TLS encrypt error, whose sends are not all written within 5 s
+  is reset, and the sends left fail with `ConnectionAborted`. Before, the
+  worker made one more non-blocking write of them and closed with a FIN.
+- mio: a TLS connection's close waits up to 5 s for its close_notify alert
+  to be written. An alert not written by then is dropped and the connection
+  closes with a FIN. Before, the worker wrote the alert once without
+  waiting, and a socket without room dropped it. No alert is sent after
+  `shutdown_write`, after `abort`, or after a send failed.
+- **Breaking:** mio: an awaited send resolves, and a bounded send returns
+  its copy-pool permit, once the whole write that carries it is in the
+  socket. A connection has one write in flight at a time. A write carries
+  the sends queued when it is submitted, up to 1024. Sends queued while a
+  write is in flight go in the next write. Before, each send resolved and
+  returned its permit when its own last byte was written. On io_uring each
+  send still resolves when its own last byte is written. An awaited send
+  stays pending while the sends behind it in the same write do not fit in
+  the socket's send buffer. It resolves once the peer has read enough for
+  them to fit, and never if the peer stops reading.
+- mio: at worker exit, the queued sends the sockets have room for are
+  written before the connections close.
+
 - **Breaking:** mio: a plaintext TCP or Unix connection reads only while a
   read is parked (`with_data`, `with_bytes`, `recv_ready`, a `ConnStream`
   read) or a `forward_to_conn` from it runs, as on io_uring.

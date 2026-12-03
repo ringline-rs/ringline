@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use super::test_backend::{TestBackend, TestFd, TestOptions};
 use super::{
-    Caps, Completion, CompletionBackend, F_EOF, F_MORE, F_NOTIF, FdKind, Limits, Op, Wake,
+    Caps, Completion, CompletionBackend, F_EOF, F_MORE, F_NOTIF, F_WAITED, FdKind, Limits, Op, Wake,
 };
 
 /// What the peer of a stream socket sees once it has read every byte sent
@@ -907,7 +907,7 @@ pub(crate) fn wait_returns_at_its_timeout<H: Harness>(h: &mut H) {
 }
 
 /// `F_MORE` and `F_EOF` appear only when `caps()` reports them, `F_NOTIF`
-/// never, and the end of stream is the `Recv` that returns 0 (contract 7).
+/// and `F_WAITED` never, and the end of stream is the `Recv` that returns 0 (contract 7).
 pub(crate) fn recv_hints_are_optional<H: Harness>(h: &mut H) {
     let mut got = Vec::new();
     let mut out = Vec::new();
@@ -942,7 +942,7 @@ pub(crate) fn recv_hints_are_optional<H: Harness>(h: &mut H) {
             c.flags,
             b.caps()
         );
-        assert_eq!(c.flags & F_NOTIF, 0);
+        assert_eq!(c.flags & (F_NOTIF | F_WAITED), 0);
         assert!(c.result >= 0, "{c:?}");
         if c.result == 0 {
             assert_eq!(got, b"abc");

@@ -582,13 +582,13 @@ pub(super) fn encrypt_to_sends_buffered(
 
 /// Buffered-engine half of [`super::backend_mio::feed_tls_received_mio`]:
 /// feed received ciphertext into the TLS connection, decrypt plaintext into the
-/// accumulator, and queue any TLS output (handshake responses, alerts) onto
-/// the connection's send FIFO.
+/// accumulator, and append any TLS output (handshake responses, alerts) to
+/// `out`, for the caller to queue as sends.
 #[cfg(not(has_io_uring))]
 pub(super) fn feed_tls_recv_mio_buffered(
     tls_table: &mut TlsTable,
     accumulators: &mut AccumulatorTable,
-    pending: &mut std::collections::VecDeque<crate::backend::mio::driver::PendingSend>,
+    out: &mut Vec<Vec<u8>>,
     conn_index: u32,
     ciphertext: &[u8],
 ) -> TlsRecvResult {
@@ -624,7 +624,7 @@ pub(super) fn feed_tls_recv_mio_buffered(
             Err(e) => {
                 // Try to flush alert before returning error.
                 if tls_conn.conn.wants_write() {
-                    flush_tls_output_mio_inner(tls_conn, &mut tls_table.write_buf, pending);
+                    flush_tls_output_mio_inner(tls_conn, &mut tls_table.write_buf, out);
                 }
                 return TlsRecvResult::Error(super::record_layer_error(e));
             }
@@ -639,7 +639,7 @@ pub(super) fn feed_tls_recv_mio_buffered(
 
         // Queue any TLS output (handshake messages, alerts, etc.).
         if tls_conn.conn.wants_write() {
-            flush_tls_output_mio_inner(tls_conn, &mut tls_table.write_buf, pending);
+            flush_tls_output_mio_inner(tls_conn, &mut tls_table.write_buf, out);
         }
 
         if state.peer_has_closed() {
@@ -663,30 +663,27 @@ pub(super) fn feed_tls_recv_mio_buffered(
 }
 
 /// Buffered-engine half of [`super::backend_mio::flush_tls_output_mio_queued`]:
-/// drain rustls' pending TLS output onto the connection's send FIFO.
+/// append rustls' pending TLS output to `out`.
 #[cfg(not(has_io_uring))]
 pub(super) fn flush_tls_output_mio_queued_buffered(
     tls_table: &mut TlsTable,
-    pending: &mut std::collections::VecDeque<crate::backend::mio::driver::PendingSend>,
+    out: &mut Vec<Vec<u8>>,
     conn_index: u32,
 ) {
     let (conn_slot, write_buf) = borrow_conn_and_buf(tls_table, conn_index);
     if let Some(tls_conn) = conn_slot {
-        flush_tls_output_mio_inner(tls_conn, write_buf, pending);
+        flush_tls_output_mio_inner(tls_conn, write_buf, out);
     }
 }
 
-/// Inner flush for mio: queue ciphertext into the connection's pending-send
-/// FIFO instead of writing to the stream directly. Direct writes dropped
-/// the unwritten remainder on WouldBlock — losing handshake/alert bytes
-/// with no retry (a truncated TLS record stalls the peer's handshake) —
-/// and could reorder records around ciphertext already sitting in
-/// pending_sends.
+/// Inner flush for mio: append rustls' output to `out`, which the driver
+/// queues on the connection behind the ciphertext already queued there, so
+/// records keep their order.
 #[cfg(not(has_io_uring))]
 fn flush_tls_output_mio_inner(
     tls_conn: &mut TlsConn,
     write_buf: &mut Vec<u8>,
-    pending: &mut std::collections::VecDeque<crate::backend::mio::driver::PendingSend>,
+    out: &mut Vec<Vec<u8>>,
 ) {
     write_buf.clear();
     if drain_tls_output(tls_conn, write_buf).is_err() {
@@ -697,9 +694,7 @@ fn flush_tls_output_mio_inner(
         return;
     }
 
-    pending.push_back(crate::backend::mio::driver::PendingSend::plain(
-        std::mem::take(write_buf),
-    ));
+    out.push(std::mem::take(write_buf));
 }
 
 /// Append all of rustls' pending TLS output to `buf`. One `write_tls` call
@@ -717,30 +712,27 @@ fn drain_tls_output(tls_conn: &mut TlsConn, buf: &mut Vec<u8>) -> io::Result<()>
     Ok(())
 }
 
-/// Buffered-engine half of [`super::backend_mio::flush_tls_output_mio_direct`]:
-/// direct-write flush for close paths (close_notify). The connection is being
-/// torn down, so best-effort nonblocking writes are appropriate — there is no
-/// later flush opportunity. The alert itself was queued by the caller's
-/// `send_close_notify`; this only drains what rustls already holds.
+/// Buffered-engine half of [`super::backend_mio::close_notify_mio`]: queue
+/// the alert on the rustls connection and return what rustls holds, the
+/// alert last.
 #[cfg(not(has_io_uring))]
-pub(super) fn flush_tls_output_mio_direct_buffered(
+pub(super) fn close_notify_mio_buffered(
     tls_table: &mut TlsTable,
-    fd: std::os::fd::RawFd,
     conn_index: u32,
-) {
+) -> Option<Vec<u8>> {
     let (conn_slot, write_buf) = borrow_conn_and_buf(tls_table, conn_index);
-    let Some(tls_conn) = conn_slot else { return };
+    let tls_conn = conn_slot.as_mut()?;
+    buffered_mut(tls_conn).send_close_notify();
     write_buf.clear();
     if drain_tls_output(tls_conn, write_buf).is_err() || write_buf.is_empty() {
-        return;
+        return None;
     }
-    super::backend_mio::write_best_effort(fd, write_buf);
+    Some(std::mem::take(write_buf))
 }
 
 /// Buffered-engine half of [`super::backend_mio::encrypt_for_send_mio`]:
-/// encrypt plaintext and return the ciphertext bytes. The caller pushes the
-/// result into the pending_sends queue for the event loop to flush when the
-/// socket is writable.
+/// encrypt plaintext and return the ciphertext bytes, which the caller
+/// queues on the connection.
 #[cfg(not(has_io_uring))]
 pub(super) fn encrypt_for_send_mio_buffered(
     tls_table: &mut TlsTable,
@@ -1028,11 +1020,11 @@ mod mio_flush_tests {
                 .write_all(&[0x5A; 10])
                 .unwrap();
         }
-        let mut pending = std::collections::VecDeque::new();
+        let mut out = Vec::new();
         let mut buf = Vec::new();
-        flush_tls_output_mio_inner(&mut tls_conn, &mut buf, &mut pending);
+        flush_tls_output_mio_inner(&mut tls_conn, &mut buf, &mut out);
         assert!(!tls_conn.conn.wants_write(), "output left in rustls");
-        let cipher: Vec<u8> = pending.iter().flat_map(|p| p.data.clone()).collect();
+        let cipher: Vec<u8> = out.concat();
         assert_eq!(decrypted_len(&mut client, &cipher), 1000);
     }
 

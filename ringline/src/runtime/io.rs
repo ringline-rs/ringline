@@ -3406,10 +3406,12 @@ impl SendHalf {
     ///
     /// `NotConnected` if this handle is stale (its connection closed and
     /// the slot may hold another). `ConnectionAborted` after
-    /// [`abort`](Self::abort). On io_uring also `NotConnected` once the
-    /// connection's Close has been submitted and, on a TLS connection, once
-    /// its close_notify has been queued; on mio a send made after `close` is
-    /// queued and flushed or discarded with the connection. On io_uring,
+    /// [`abort`](Self::abort). `NotConnected` on a TLS connection once its
+    /// close_notify has been queued: on io_uring `close` queues it, and on
+    /// mio it is queued once the sends queued before `close` are written,
+    /// so a send made between the two is queued ahead of it. On io_uring
+    /// also `NotConnected` once the connection's Close has been submitted.
+    /// On io_uring,
     /// `Other` if the send copy
     /// pool cannot admit the whole buffer (retryable once in-flight sends
     /// complete) and `InvalidInput` if the buffer is wider than the entire
@@ -3709,16 +3711,24 @@ impl SendHalf {
     /// fails with `NotConnected` ("connection is closing"). The drain has no
     /// time bound: a peer that stops reading holds the connection until it reads, resets, or the worker
     /// exits. On io_uring, if a close is already pending, for example after
-    /// a read error, this sends no alert; mio writes the alert at teardown
-    /// regardless. No alert follows a write shutdown
-    /// (`shutdown_write`).
+    /// a read error, this sends no alert; mio queues the alert in that case
+    /// too, unless the connection was aborted or a send failed. No alert
+    /// follows a write shutdown (`shutdown_write`). On mio the close waits
+    /// up to 5 s for the alert to be written; it then drops the alert and
+    /// closes the connection with a FIN.
     ///
-    /// On io_uring a TLS send made after `close()` returns `NotConnected`,
-    /// because it would follow the alert. On mio it is queued and sent ahead of
-    /// the alert, which mio writes once the queue drains.
+    /// A TLS send made after the alert is queued returns `NotConnected`,
+    /// because it would follow the alert. On io_uring `close()` queues the
+    /// alert, so every TLS send after `close()` is refused. On mio the alert
+    /// is queued once the sends queued before it are written: a TLS send
+    /// made before then is queued ahead of the alert, and a bounded send
+    /// still waiting for send-pool slots when the alert is queued fails
+    /// with `NotConnected`.
     ///
     /// The connection's task is dropped when the close completes, once the
-    /// queued sends have drained: on mio in that event-loop iteration, on
+    /// queued sends have drained (and, on mio, a queued close_notify has
+    /// been written or its 5 s bound has passed): on mio in that event-loop
+    /// iteration, on
     /// io_uring when the Close CQE lands, usually the next. Code after
     /// `close()` is guaranteed to run only until
     /// its next `.await`; the task may be dropped there without another poll.
@@ -4299,10 +4309,10 @@ struct WritableFuture {
     generation: u32,
     /// The future's task is registered as the connection's `writable_task`.
     waiting: bool,
-    /// io_uring: the future has started its wait on the socket, with nothing
-    /// queued or waiting for room on the connection: it armed or joined the
-    /// connection's poll, or armed a probe.
-    #[cfg_attr(not(has_io_uring), allow(dead_code))]
+    /// The future has started its wait on the socket, with nothing queued or
+    /// waiting for room on the connection: on io_uring it armed or joined
+    /// the connection's poll, or armed a probe; on mio it armed or joined
+    /// the connection's `Writable`.
     armed: bool,
     /// io_uring: the future got `Recheck`: a send that waited for room, or
     /// one parked on a retry list, went into the kernel. Until the future
@@ -4459,6 +4469,13 @@ impl WritableFuture {
         #[cfg(has_io_uring)]
         if matches!(state.writable_event, Some((owner, _)) if Some(owner) == task) {
             state.writable_event = None;
+        }
+        #[cfg(not(has_io_uring))]
+        {
+            let conn = &mut driver.backend_conns[self.conn_index as usize];
+            if matches!(conn.writable_event, Some((owner, _)) if Some(owner) == task) {
+                conn.writable_event = None;
+            }
         }
     }
 }
@@ -4651,51 +4668,54 @@ impl Future for WritableFuture {
             #[cfg(not(has_io_uring))]
             {
                 let ci = this.conn_index as usize;
-                // Bytes queued go first: until they are written the
-                // connection is not writable. The flush that empties the
-                // queue wakes the task.
-                if !driver.pending_sends[ci].is_empty() {
+                // Bytes queued or in flight go first: until the backend has
+                // taken them the connection is not writable. The completion
+                // that leaves none wakes the task. A `Writable` completion
+                // this future took meanwhile came before those bytes and
+                // does not count.
+                if driver.sends_outstanding(ci) {
+                    let state = &mut driver.backend_conns[ci];
+                    if matches!(state.writable_event, Some((owner, _)) if Some(owner) == this.task)
+                    {
+                        state.writable_event = None;
+                    }
+                    this.armed = false;
                     this.register(driver, task, true);
                     return pending(cx);
                 }
-                let Some(fd) = driver.stream_fd(ci) else {
+                let state = &mut driver.backend_conns[ci];
+                let ours =
+                    matches!(state.writable_event, Some((owner, _)) if Some(owner) == this.task);
+                if ours && let Some((_, result)) = state.writable_event.take() {
+                    this.stop_waiting(driver);
+                    if result >= 0 {
+                        return Poll::Ready(Ok(()));
+                    }
+                    let e =
+                        writable_error(driver, executor, this.conn_index, this.generation, -result);
+                    return Poll::Ready(Err(e));
+                }
+                // The `Writable` this future armed or joined is still in
+                // flight; its completion wakes the task.
+                if this.armed
+                    && driver.backend_conns[ci].send
+                        == crate::backend::mio::driver::SendSide::Writable
+                {
+                    this.register(driver, task, false);
+                    return pending(cx);
+                }
+                // Start the wait on the socket with a `Writable`, or join the
+                // one in flight. A send-side operation that is not a send
+                // (`ShutdownWrite`) ends the write half, which the refusal
+                // above reports.
+                if !driver.want_writable(this.conn_index) {
                     this.stop_waiting(driver);
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::NotConnected,
                         "connection closed",
                     )));
-                };
-                let mut pfd = libc::pollfd {
-                    fd,
-                    events: libc::POLLOUT,
-                    revents: 0,
-                };
-                // SAFETY: one valid `pollfd` for the call, and a zero timeout.
-                let n = unsafe { libc::poll(&mut pfd, 1, 0) };
-                if n < 0 {
-                    this.stop_waiting(driver);
-                    return Poll::Ready(Err(io::Error::last_os_error()));
                 }
-                let revents = pfd.revents;
-                if revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
-                    let errno = if revents & libc::POLLHUP != 0 && revents & libc::POLLERR == 0 {
-                        libc::EPIPE
-                    } else {
-                        libc::ECONNRESET
-                    };
-                    let e =
-                        writable_error(driver, executor, this.conn_index, this.generation, errno);
-                    this.stop_waiting(driver);
-                    return Poll::Ready(Err(e));
-                }
-                if revents & libc::POLLOUT != 0 {
-                    this.stop_waiting(driver);
-                    return Poll::Ready(Ok(()));
-                }
-                // The connection waits with a `Writable`, whose completion
-                // wakes the task.
-                driver.writable[ci] = false;
-                driver.want_writable(this.conn_index);
+                this.armed = true;
                 this.register(driver, task, false);
                 pending(cx)
             }
@@ -4762,8 +4782,8 @@ enum AdmissionState {
 /// `InvalidInput` for a message that can never fit the pool, `BrokenPipe`
 /// for a write half that is shut down, `ConnectionAborted` for a connection
 /// that was aborted ([`SendHalf::abort`]) or released while waiting,
-/// `NotConnected` for a send waiting when [`SendHalf::close`] is called and,
-/// on io_uring, for a TLS connection whose close_notify is queued and for any
+/// `NotConnected` for a send waiting when [`SendHalf::close`] is called, for
+/// a TLS connection whose close_notify is queued and, on io_uring, for any
 /// connection whose close was committed before or while it waited, and
 /// anything the submission itself reports. Errors after
 /// submission come from the [`SendCompletion`].
@@ -4880,6 +4900,10 @@ impl Future for Admission<'_> {
                         .as_ref()
                         .is_some_and(|t| t.close_notify_sent(this.conn_index))
                     {
+                        return this.finish(Err(crate::handler::close_notify_sent_error()));
+                    }
+                    #[cfg(not(has_io_uring))]
+                    if driver.backend_conns[this.conn_index as usize].close_notify_queued {
                         return this.finish(Err(crate::handler::close_notify_sent_error()));
                     }
                     let needed = {
@@ -5385,6 +5409,10 @@ impl<'a> Future for BatchAdmission<'a> {
                     {
                         return this.refuse(crate::handler::close_notify_sent_error());
                     }
+                    #[cfg(not(has_io_uring))]
+                    if driver.backend_conns[this.conn_index as usize].close_notify_queued {
+                        return this.refuse(crate::handler::close_notify_sent_error());
+                    }
                     let total = total_part_len(&this.parts);
                     if total == 0 {
                         return this.refuse(io::Error::new(
@@ -5547,9 +5575,10 @@ enum BackpressuredState<'a> {
 /// - [`ConnectionAborted`](io::ErrorKind::ConnectionAborted) — the connection
 ///   was aborted ([`SendHalf::abort`]), or released while waiting or in flight.
 /// - [`NotConnected`](io::ErrorKind::NotConnected) — `close()` was called
-///   while this send waited for capacity. On io_uring also: the
-///   connection is TLS and its close_notify is already queued (`close()`, a
-///   handler return or a fatal encrypt error); or the connection's close was
+///   while this send waited for capacity; or the connection is TLS and its
+///   close_notify is already queued (on io_uring by `close()`, a handler
+///   return or a fatal encrypt error; on mio once the sends queued before
+///   the close are written). On io_uring also: the connection's close was
 ///   committed before or while this send waited for capacity. A waiter in the
 ///   admission FIFO is neither in flight nor in the per-connection send queue,
 ///   so it does not hold off `try_finalize_close`; if the close is finalized
@@ -5704,7 +5733,9 @@ impl SendCompletion {
     /// connection found the socket full while the send was in flight, that
     /// is, admitted and not settled. On io_uring that is a send of the
     /// connection that came back short or with `EAGAIN`, including one
-    /// that took no byte; on mio a flush write that returned `WouldBlock`.
+    /// that took no byte; on mio a `Send` or `SendV` of the connection
+    /// that found the socket full, or that was submitted before a backend
+    /// wait and was still in flight after it.
     /// Once true it stays true, and it can be read before the send settles.
     ///
     /// The flag is per connection at the moment of the write: every awaited
