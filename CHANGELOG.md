@@ -1743,6 +1743,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- mio: a UDP socket's receive loop stopped at the first receive error other
+  than `WouldBlock` and `ECONNREFUSED`, including `EINTR` and the other ICMP
+  errors a connected socket reports once (`ECONNRESET`, `EHOSTUNREACH`,
+  `ENETUNREACH`). Readiness is
+  edge-triggered, so datagrams already queued behind the error waited until
+  another datagram arrived. The loop now retries `EINTR`, reads on past
+  `ECONNREFUSED`, `ECONNRESET`, `EHOSTUNREACH` and `ENETUNREACH`, and stops
+  on any other error, logging it at `warn`. In 0.3.0 to 0.6.12 it stopped on
+  `ECONNREFUSED` too. (#1039)
+
 - A `Drop` that used a connection while its worker was exiting panicked
   with "called outside executor". A worker drops its remaining tasks after
   its driver is gone, so a value held by a connection's task whose `Drop`
