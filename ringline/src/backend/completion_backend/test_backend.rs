@@ -6,7 +6,8 @@
 //! (`peer_write`, `peer_close`, `peer_reset`, `take_sent`, `peer_state`,
 //! `peer_send_datagram`, `fail_next`). Options reorder each batch of
 //! completions, hold `Close` completions back for some polls, set the
-//! receive hints, and split sends into chunks internally.
+//! receive hints, and split sends into chunks internally. It reports
+//! `Caps::SEND_WAITED`.
 //!
 //! It also checks the caller: `register`, `submit`, `wait` or `poll` after
 //! `drain`, and a drop with operations in flight and no `drain`, panic.
@@ -517,11 +518,15 @@ impl CompletionBackend for TestBackend {
         self.state(fd).kind == FdKind::File
     }
 
+    /// Reports [`Caps::SEND_WAITED`]: no send waits for room here, so the
+    /// backend sets `F_WAITED` on none, and with `send_chunk` a send stays in
+    /// flight across polls although nothing is full.
     fn caps(&self) -> Caps {
+        let caps = Caps::NONE.union(Caps::SEND_WAITED);
         if self.opts.hints {
-            Caps::NONE.union(Caps::RECV_HINTS)
+            caps.union(Caps::RECV_HINTS)
         } else {
-            Caps::NONE
+            caps
         }
     }
 

@@ -132,8 +132,9 @@ pub(crate) struct ConnSendState {
     /// each send CQE registers the connection on that list again
     /// until the serialized `submit_next_queued` cycle drains the queue and
     /// the in-flight slot. mio: `drain_pending_closes` retains the entry
-    /// until `pending_sends` is empty, then runs executor cleanup and
-    /// `finish_close`. Without the deferral, queued bytes were silently
+    /// until the connection's sends have completed (and a TLS connection's
+    /// close_notify behind them) or its close deadline has passed, then runs
+    /// executor cleanup and `finish_close`. Without the deferral, queued bytes were silently
     /// truncated when the fd closed. The connection-level state is
     /// `Lifecycle::Closing` (`connection.rs`); this flag is its "waiting
     /// for the drain" sub-state.
@@ -149,11 +150,13 @@ pub(crate) struct ConnSendState {
     #[cfg_attr(not(has_io_uring), allow(dead_code))]
     pub close_submitted: bool,
     /// Set to `CLOSE_NOTIFY_TIMEOUT` from now by `DriverCtx::close` on a TLS
-    /// connection (io_uring), whether or not it queued an alert, and by
+    /// connection, whether or not it queued an alert, and by
     /// `close_connection` on a connection whose handshake or connect has not
-    /// completed (both backends). When the deadline passes with
-    /// `close_pending` still true, the runtime closes the connection without
-    /// its queued sends.
+    /// completed (both backends); on mio also when the close queues a TLS
+    /// close_notify and none is set (`Driver::queue_close_notify`). When the
+    /// deadline passes with `close_pending` still true, the runtime closes
+    /// the connection without its queued sends (on mio with a reset, or
+    /// with a FIN when only a queued close_notify is left).
     pub close_notify_deadline: Option<std::time::Instant>,
     /// Whether a `Shutdown` for the current occupant has been requested and
     /// its CQE has not arrived: the SQE is in the kernel, or parked on
@@ -196,8 +199,8 @@ pub(crate) struct ConnSendState {
     pub sealed: Option<SealedOutput>,
     /// `abort` ran for the current occupant (`SendHalf::abort`). Every send
     /// started afterwards is refused with `ConnectionAborted`
-    /// ([`closing_refusal`](Self::closing_refusal)), and on mio the close
-    /// skips the flush and the close_notify. Cleared by `reset_send_state`
+    /// ([`closing_refusal`](Self::closing_refusal)), and on mio no more
+    /// sends are submitted and no close_notify is queued. Cleared by `reset_send_state`
     /// at slot reactivation (io_uring) and by `finish_close` (mio).
     pub aborted: bool,
     /// The state of the disconnect `abort` submits on a TCP connection.
@@ -208,8 +211,9 @@ pub(crate) struct ConnSendState {
     /// connection for room in its socket. Taken when the task is woken: on
     /// io_uring by the completion that ends the wait (a `POLLOUT`, an error,
     /// a hangup or a cancel) and by the completion or push that leaves no
-    /// send queued or waiting, on mio by any event on the connection and by
-    /// the flush that empties its queue, and on both by `abort`, by `close`,
+    /// send queued or waiting, on mio by the `Writable` completion, by the
+    /// `Send` completion that leaves nothing outstanding and by a failed
+    /// send or receive (`abort_connection`), and on both by `abort`, by `close`,
     /// by a close that dropping the last half requests, and at the slot's
     /// release. The future registers again if it is polled before its wait
     /// has ended.
@@ -260,10 +264,11 @@ pub(crate) struct ConnSendState {
     /// What counts as having waited follows how each backend writes. On
     /// io_uring a send waited if an SQE of it came back short or with
     /// `EAGAIN` (`wait_for_room`); the sends queued behind it had not been
-    /// submitted. On mio a send waited if it was queued when a flush write
-    /// returned `WouldBlock` (`waited_entries`): that write carried the
-    /// queued sends, up to the 1024 iovecs one flush write takes, and mio counts
-    /// every queued send, those past the first 1024 too.
+    /// submitted. On mio a send waited if it was in flight or queued when a
+    /// `Send` or `SendV` found the socket full: the operation completed with
+    /// `F_WAITED`, or was submitted before a backend wait and still in
+    /// flight after it (`Driver::mark_waited`). `waited_entries` counts
+    /// those sends.
     pub room_waited: bool,
     /// A send since the last completion that settled an awaited send waited
     /// for room. On io_uring `wait_for_room` sets it and
@@ -271,10 +276,10 @@ pub(crate) struct ConnSendState {
     /// that completes after waiting sets it, and an awaited one moves it.
     /// Kept only while the driver's `track_room_waits` is set.
     pub send_waited: bool,
-    /// mio: how many sends at the front of the queue were queued when a
-    /// flush write last returned `WouldBlock`, and so waited for room; each
-    /// that completes counts one off. Kept only while the driver's
-    /// `track_room_waits` is set.
+    /// mio: how many sends at the front of the connection's sends were in
+    /// flight or queued when a send last waited for room
+    /// (`Driver::mark_waited`); each that completes counts one off. Kept
+    /// only while the driver's `track_room_waits` is set.
     #[cfg(not(has_io_uring))]
     pub waited_entries: usize,
 }
@@ -461,10 +466,11 @@ pub(crate) const ZERO_COPY_CAP_REFUSAL: &str =
     "send slab entries held by the connection at zero_copy_hold_cap";
 
 /// How long a close waits for its queued sends to drain before the
-/// connection is closed without them: a close after a fatal encrypt error
-/// (io_uring), with its close_notify, and a close before the handshake
-/// completes (both backends), with the rest of the handshake flight and any
-/// alert.
+/// connection is closed without them: a close after a fatal encrypt error,
+/// with its close_notify, and a close before the handshake completes, with
+/// the rest of the handshake flight and any alert (both backends). On mio
+/// also how long a TLS close waits for its close_notify to be written
+/// (`Driver::queue_close_notify`), when no deadline is set already.
 pub(crate) const CLOSE_NOTIFY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Identifies which listener a connection arrived on.
@@ -701,7 +707,6 @@ pub(crate) struct DriverCtx<'a> {
 
 /// The refusal of a TLS send made after this side's close_notify was queued:
 /// the record would follow the alert, and the peer discards it.
-#[cfg(has_io_uring)]
 pub(crate) fn close_notify_sent_error() -> io::Error {
     io::Error::new(
         io::ErrorKind::NotConnected,
@@ -2715,24 +2720,24 @@ pub(crate) struct DriverCtx<'a> {
     pub(crate) connect_addrs: &'a mut Vec<libc::sockaddr_storage>,
     pub(crate) tcp_nodelay: bool,
     pub(crate) send_queues: &'a mut Vec<ConnSendState>,
-    /// Per-connection pending send buffers (mio backend).
-    /// DriverCtx::send() pushes data here; the event loop flushes on writable.
-    pub(crate) pending_sends:
+    /// Per-connection sends not yet submitted (mio backend; see
+    /// `Driver::queued_sends`). `DriverCtx::send` pushes here; the pass
+    /// before each wait submits them.
+    pub(crate) queued_sends:
         &'a mut Vec<std::collections::VecDeque<crate::backend::mio::driver::PendingSend>>,
-    /// Per-connection mio TcpStream storage (for connect / shutdown_write).
+    /// Per-connection mio TcpStream storage, for a connection still
+    /// connecting.
     pub(crate) tcp_streams: &'a mut Vec<Option<mio::net::TcpStream>>,
-    /// Per connection: its stream on the backend, when the backend receives
-    /// on it (for shutdown_write).
-    pub(crate) backend_conns: &'a [crate::backend::mio::driver::BackendConn],
+    /// Per connection: its stream's state on the backend (for
+    /// `shutdown_write`).
+    pub(crate) backend_conns: &'a mut Vec<crate::backend::mio::driver::BackendConn>,
     /// The backend's registry (for registering new connections).
     pub(crate) registry: &'a mio::Registry,
     pub(crate) pending_closes: &'a mut Vec<u32>,
-    /// Per-connection writable flag.
-    pub(crate) writable: &'a mut Vec<bool>,
     /// Worker-wide bounded-send results, keyed by the id the submitting
     /// future holds (see `Driver::settled_sends`). `send_bounded`
     /// pushes here only when it completes an operation without queueing it;
-    /// the normal completion comes from `Driver::flush_sends`.
+    /// the normal completion comes from `Driver::complete_send`.
     pub(crate) settled_sends: &'a mut std::collections::VecDeque<(
         crate::runtime::send_completion::SendId,
         io::Result<u32>,
@@ -2802,7 +2807,7 @@ impl<'a> DriverCtx<'a> {
     /// Send data on a connection (copy into pending send buffer).
     ///
     /// The data is buffered in the per-connection send queue. The event loop
-    /// flushes it when the socket becomes writable.
+    /// submits it to the backend as a `Send` or `SendV` before its next wait.
     ///
     /// On a TLS connection the data is encrypted into a `Vec` and queued the
     /// same way; nothing is written in this call. Every public send attaches
@@ -2848,6 +2853,11 @@ impl<'a> DriverCtx<'a> {
         if let Some(e) = self.send_queues[conn.index as usize].closing_refusal() {
             return Err(e);
         }
+        // As the io_uring `send`: a record queued after the close_notify
+        // would follow the alert, and the peer discards it.
+        if self.backend_conns[conn.index as usize].close_notify_queued {
+            return Err(close_notify_sent_error());
+        }
         // Every non-waiting mio send comes through here and is queued in
         // order on the connection, so each is refused behind a waiting one,
         // guards included. `forward_to_conn` queues its chunks from the event loop
@@ -2887,7 +2897,7 @@ impl<'a> DriverCtx<'a> {
             None if tls && bytes.is_empty() => return Ok(()),
             None => crate::backend::mio::driver::PendingSend::plain(bytes),
         };
-        self.pending_sends[idx].push_back(entry);
+        self.queued_sends[idx].push_back(entry);
         self.mark_send_dirty(idx);
         Ok(())
     }
@@ -2905,9 +2915,10 @@ impl<'a> DriverCtx<'a> {
     ///
     /// Nothing is written synchronously: admission *is* the reservation.
     /// On `Ok` the operation is queued and exactly one completion for `id`
-    /// will reach `Driver::settled_sends` — `Ok(len)` when its
-    /// last byte reaches the socket (`Driver::flush_sends`), `Err` if it is
-    /// discarded first (`Driver::clear_pending_sends`). On `Err` nothing was
+    /// will reach `Driver::settled_sends` — `Ok(len)` when the operation
+    /// carrying its last byte completes (`Driver::complete_send`), `Err` if
+    /// it is discarded first (`Driver::clear_pending_sends`,
+    /// `Driver::fail_in_flight_sends`). On `Err` nothing was
     /// reserved or queued and no completion for `id` will ever be produced,
     /// so the caller owns the failure.
     ///
@@ -2933,11 +2944,14 @@ impl<'a> DriverCtx<'a> {
         }
         // Same refusal, kind and message as the io_uring `send`. On mio only
         // `abort` sets a flag it reads: `close_submitted` is set by the
-        // io_uring close path alone (a mio close defers teardown until
-        // `pending_sends` drains, and `clear_pending_sends` fails whatever is
+        // io_uring close path alone (a mio close defers teardown until the
+        // connection's sends complete, and `finish_close` fails whatever is
         // still queued).
         if let Some(e) = self.send_queues[conn.index as usize].closing_refusal() {
             return Err(e);
+        }
+        if self.backend_conns[conn.index as usize].close_notify_queued {
+            return Err(close_notify_sent_error());
         }
 
         let idx = conn.index as usize;
@@ -2978,7 +2992,7 @@ impl<'a> DriverCtx<'a> {
         // TLS: encrypt first, then carry the id and permit on the ciphertext
         // entry. The permit was sized by the conservative bound above; once
         // the records exist the true cost is known, so the surplus goes back
-        // to the pool rather than sitting on a queued entry until it flushes.
+        // to the pool rather than sitting on a queued entry until it is sent.
         if let Some(bound) = tls_bound {
             let tls_table = unsafe { &mut *self.tls_table };
             let ciphertext = match crate::tls::encrypt_for_send_mio(tls_table, conn.index, data) {
@@ -3023,7 +3037,7 @@ impl<'a> DriverCtx<'a> {
                 // Slots came back, so the send-capacity head may now fit.
                 *self.capacity_released = true;
             }
-            self.pending_sends[idx].push_back(crate::backend::mio::driver::PendingSend::bounded(
+            self.queued_sends[idx].push_back(crate::backend::mio::driver::PendingSend::bounded(
                 ciphertext, id, len, permit,
             ));
             self.mark_send_dirty(idx);
@@ -3031,15 +3045,14 @@ impl<'a> DriverCtx<'a> {
         }
 
         if data.is_empty() {
-            // A zero-length entry would produce no iovec and be swept by
-            // `flush_sends`'s empty-iovec bail-out as an error. Complete it
-            // here instead.
+            // Nothing to write, so no operation would carry it: complete it
+            // here.
             self.release_permit(permit);
             self.settled_sends.push_back((id, Ok(0)));
             return Ok(());
         }
 
-        self.pending_sends[idx].push_back(crate::backend::mio::driver::PendingSend::bounded(
+        self.queued_sends[idx].push_back(crate::backend::mio::driver::PendingSend::bounded(
             data.to_vec(),
             id,
             len,
@@ -3059,10 +3072,10 @@ impl<'a> DriverCtx<'a> {
     /// Discard every queued send for `idx`, failing each bounded entry's id
     /// with `err()` and returning its permit — the `DriverCtx` form of
     /// [`crate::backend::mio::driver::Driver::clear_pending_sends`]. A bare
-    /// `pending_sends[idx].clear()` would drop live `SlotReservation`s.
+    /// `queued_sends[idx].clear()` would drop live `SlotReservation`s.
     fn clear_pending_sends(&mut self, idx: usize, err: impl Fn() -> io::Error) {
         crate::backend::mio::driver::clear_pending_sends_into(
-            &mut self.pending_sends[idx],
+            &mut self.queued_sends[idx],
             self.send_copy_pool,
             self.settled_sends,
             self.capacity_released,
@@ -3070,8 +3083,8 @@ impl<'a> DriverCtx<'a> {
         );
     }
 
-    /// Record `idx` in the dirty-sends list so the event loop's flush pass
-    /// visits it. Invariant: non-empty `pending_sends[idx]` ⇒ flag set.
+    /// Record `idx` in the dirty-sends list so the pass before the next
+    /// wait submits its sends (`Driver::mark_send_dirty`).
     fn mark_send_dirty(&mut self, idx: usize) {
         if !self.sends_dirty_flag[idx] {
             self.sends_dirty_flag[idx] = true;
@@ -3083,6 +3096,11 @@ impl<'a> DriverCtx<'a> {
     /// buffers, executor cleanup, slot release) to the event loop's
     /// drain_pending_closes — releasing the slot here left the executor's
     /// parked future and waiter flags alive into the slot's next occupant.
+    ///
+    /// On a TLS connection the close waits for the queued sends and the
+    /// close_notify behind them until `CLOSE_NOTIFY_TIMEOUT` from now, as on
+    /// io_uring; a plaintext connection's waits for its queued sends with no
+    /// deadline.
     pub fn close(&mut self, conn: ConnId) {
         if let Some(cs) = self.connections.get_mut(conn.index) {
             if cs.generation != conn.generation {
@@ -3095,7 +3113,12 @@ impl<'a> DriverCtx<'a> {
         } else {
             return;
         }
-        self.send_queues[conn.index as usize].close_pending = true;
+        let tls = !self.tls_table.is_null() && unsafe { (*self.tls_table).has(conn.index) };
+        let state = &mut self.send_queues[conn.index as usize];
+        state.close_pending = true;
+        if tls && state.close_notify_deadline.is_none() {
+            state.close_notify_deadline = Some(std::time::Instant::now() + CLOSE_NOTIFY_TIMEOUT);
+        }
         self.pending_closes.push(conn.index);
     }
 
@@ -3114,9 +3137,11 @@ impl<'a> DriverCtx<'a> {
 
     /// Shut down the write half of a connection.
     ///
-    /// Issues the half-close now if nothing is queued; otherwise records
-    /// `WriteHalf::ShutdownPending` and `flush_sends` issues it once the
-    /// queue drains.
+    /// With nothing queued or in flight, marks the write half `Shutdown`
+    /// and leaves a `ShutdownWrite` due, which goes out before the next wait
+    /// ahead of any send queued after this call. Otherwise records
+    /// `WriteHalf::ShutdownPending`, and `Driver::submit_sends` submits the
+    /// `ShutdownWrite` once the queue drains.
     pub fn shutdown_write(&mut self, conn: ConnId) {
         let idx = conn.index as usize;
         let Some(cs) = self.connections.get_mut(conn.index) else {
@@ -3129,22 +3154,29 @@ impl<'a> DriverCtx<'a> {
         if !matches!(cs.write, crate::connection::WriteHalf::Open) || cs.close_requested() {
             return;
         }
-        if self.pending_sends[idx].is_empty() {
+        if !crate::backend::mio::driver::sends_outstanding(
+            &self.queued_sends[idx],
+            &self.backend_conns[idx],
+        ) {
             cs.write = crate::connection::WriteHalf::Shutdown;
-            if let Some(fd) =
-                crate::backend::mio::driver::stream_raw_fd(self.tcp_streams, self.backend_conns, idx)
-                // SAFETY: `fd` is the connection's open socket.
-                && unsafe { libc::shutdown(fd, libc::SHUT_WR) } < 0
-            {
-                crate::metrics::CONNECTIONS.increment(crate::metrics::conn::SHUTDOWN_FAILED);
+            if let Some(stream) = self.tcp_streams[idx].as_ref() {
+                // Still connecting: the stream is the driver's own.
+                // SAFETY: the connection's open socket.
+                if unsafe { libc::shutdown(std::os::fd::AsRawFd::as_raw_fd(stream), libc::SHUT_WR) }
+                    < 0
+                {
+                    crate::metrics::CONNECTIONS.increment(crate::metrics::conn::SHUTDOWN_FAILED);
+                }
+            } else {
+                self.backend_conns[idx].shutdown_due = true;
             }
         } else {
-            // Defer the FIN until flush_sends drains the queue. Dirty the
-            // queue so the flush pass visits it; the write that drains it
-            // issues the shutdown.
+            // Defer the FIN until the queue drains: the completion of the
+            // send that drains it marks the connection, and the pass that
+            // submits sends the `ShutdownWrite`.
             cs.write = crate::connection::WriteHalf::ShutdownPending;
-            self.mark_send_dirty(idx);
         }
+        self.mark_send_dirty(idx);
     }
 
     /// Start an outbound TCP connection. Returns its token immediately; the
@@ -3178,7 +3210,6 @@ impl<'a> DriverCtx<'a> {
 
         let idx = conn_index as usize;
         self.tcp_streams[idx] = Some(mio_stream);
-        self.writable[idx] = false;
         // Defensive, as at accept: a freshly allocated slot should have an
         // empty send queue, but anything left must go through the
         // permit-aware clear rather than being dropped.

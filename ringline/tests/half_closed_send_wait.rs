@@ -10,15 +10,20 @@
 //! thread.
 //!
 //! The tests share counters, so they take a lock.
+//!
+//! On mio, which has no io-wq, the tests that stall a send check that every
+//! byte arrives once the peer reads. Tests of io_uring mechanisms (the
+//! zero-copy send, the multishot poll, the `MSG_WAITALL` control) run on
+//! io_uring only, and so do the Unix `SHUT_RD` tests: mio's backend retries
+//! a waiting send only on a writable event, which a peer's `SHUT_RD` does
+//! not produce, and it has no send backstop.
 
-#![cfg(has_io_uring)]
 #![allow(clippy::manual_async_fn)]
 
 use std::future::Future;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::os::fd::AsRawFd;
-use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -44,6 +49,16 @@ const CHUNK: usize = 16 * 1024;
 /// Holds one TLS record.
 const SLOT: u32 = 32 * 1024;
 const CONNS: usize = 16;
+/// Peers of the tests that stall a payload larger than a socket can buffer.
+/// Four keep a TLS test's records within `config(4096)`'s pool.
+const LARGE_CONNS: usize = 4;
+/// A payload larger than a loopback connection buffers, with a peer that does
+/// not read, at macOS's default autotune maxima (`net.inet.tcp.autosndbufmax`
+/// and `autorcvbufmax`, 4 MiB each) and Linux's default `tcp_wmem` and
+/// `tcp_rmem` maxima (4 MiB and 6 MiB). At 4 MiB a send could be written in
+/// full before the peer read, and finish inside the test's check that none
+/// has.
+const LARGE: usize = 12 << 20;
 
 const SINGLE_SLOT: u8 = 0;
 const SPANS_SLOTS: u8 = 1;
@@ -59,7 +74,15 @@ fn payload(start: usize, len: usize) -> Vec<u8> {
     (start..start + len).map(pattern).collect()
 }
 
+/// The `iou-wrk` threads of this process. The mio backend has no io-wq, so
+/// none.
+#[cfg(not(has_io_uring))]
+fn iou_threads() -> usize {
+    0
+}
+
 /// The `iou-wrk` threads of this process.
+#[cfg(has_io_uring)]
 fn iou_threads() -> usize {
     std::fs::read_dir("/proc/self/task")
         .unwrap()
@@ -241,9 +264,9 @@ impl<const MODE: u8> AsyncEventHandler for SendOnByte<MODE> {
     }
 }
 
-/// `CONNS` half-closed peers stall `len` bytes each, with no thread, and every
+/// `conns` half-closed peers stall `len` bytes each, with no thread, and every
 /// byte arrives once they read.
-fn stalled_peers_hold_no_thread<H: AsyncEventHandler>(config: Config, len: usize) {
+fn stalled_peers_hold_no_thread<H: AsyncEventHandler>(config: Config, conns: usize, len: usize) {
     let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     reset(len);
     let (runtime, handles) = RinglineBuilder::new(config)
@@ -251,7 +274,7 @@ fn stalled_peers_hold_no_thread<H: AsyncEventHandler>(config: Config, len: usize
         .launch::<H>()
         .expect("launch");
     let addr = runtime.bound_addr().expect("bound address");
-    let mut peers: Vec<TcpStream> = (0..CONNS).map(|_| connect(addr)).collect();
+    let mut peers: Vec<TcpStream> = (0..conns).map(|_| connect(addr)).collect();
     for peer in &mut peers {
         peer.write_all(b"go").unwrap();
         peer.shutdown(Shutdown::Write).unwrap();
@@ -265,7 +288,7 @@ fn stalled_peers_hold_no_thread<H: AsyncEventHandler>(config: Config, len: usize
     for peer in &mut peers {
         read_payload(peer, len, "half-closed peer");
     }
-    wait_for_done(CONNS);
+    wait_for_done(conns);
     drop(peers);
     stop(&runtime, handles);
 }
@@ -316,18 +339,18 @@ fn a_fin_during_a_single_slot_send_holds_no_thread() {
 
 #[test]
 fn coalesced_sends_to_half_closed_peers_hold_no_thread() {
-    stalled_peers_hold_no_thread::<SendAfterFin<SPANS_SLOTS>>(config(4096), 4 << 20);
+    stalled_peers_hold_no_thread::<SendAfterFin<SPANS_SLOTS>>(config(4096), LARGE_CONNS, LARGE);
 }
 
 #[test]
 fn guard_sends_to_half_closed_peers_hold_no_thread() {
-    stalled_peers_hold_no_thread::<SendAfterFin<GUARD>>(config(64), 8 << 20);
+    stalled_peers_hold_no_thread::<SendAfterFin<GUARD>>(config(64), LARGE_CONNS, LARGE);
 }
 
 #[test]
 fn tls_sends_to_half_closed_peers_hold_no_thread() {
     let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let len = 4 << 20;
+    let len = LARGE;
     reset(len);
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
     let key = PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
@@ -350,7 +373,7 @@ fn tls_sends_to_half_closed_peers_hold_no_thread() {
             .with_root_certificates(roots)
             .with_no_client_auth(),
     );
-    let mut peers: Vec<_> = (0..CONNS)
+    let mut peers: Vec<_> = (0..LARGE_CONNS)
         .map(|_| {
             let name: ServerName<'_> = "localhost".try_into().unwrap();
             let mut tls = rustls::ClientConnection::new(client.clone(), name).unwrap();
@@ -372,7 +395,7 @@ fn tls_sends_to_half_closed_peers_hold_no_thread() {
     for (tls, tcp) in &mut peers {
         read_payload(&mut rustls::Stream::new(tls, tcp), len, "TLS peer");
     }
-    wait_for_done(CONNS);
+    wait_for_done(LARGE_CONNS);
     drop(peers);
     stop(&runtime, handles);
 }
@@ -382,6 +405,7 @@ fn tls_sends_to_half_closed_peers_hold_no_thread() {
 /// least 64 MiB, which CI's unlimited limit meets, it also checks that the send
 /// stayed zero-copy.
 #[test]
+#[cfg(has_io_uring)]
 fn a_zero_copy_send_to_a_half_closed_peer_holds_no_thread() {
     use ringline::metrics::{POOL, pool};
     let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -419,8 +443,10 @@ fn a_zero_copy_send_to_a_half_closed_peer_holds_no_thread() {
 }
 
 /// A peer that reads paces a large send, half-closed (`fin`) or not. It stops
-/// and starts the poll hundreds of times. The time limit fails a transfer that
-/// is held to the 1 s backstop.
+/// and starts the poll hundreds of times. On io_uring the time limit fails a
+/// transfer that is held to the 1 s backstop. mio has no backstop, and the
+/// limit is not checked there: on a loaded macOS host the 64 MiB transfer has
+/// taken 12.9 s.
 fn paced_send_arrives_intact<H: AsyncEventHandler>(fin: bool) {
     let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let len = 64 << 20;
@@ -455,10 +481,13 @@ fn paced_send_arrives_intact<H: AsyncEventHandler>(fin: bool) {
     if let Some(i) = (0..len).find(|&i| head[i] != pattern(i)) {
         panic!("paced peer: payload differs at byte {i}");
     }
+    #[cfg(has_io_uring)]
     assert!(
         took < Duration::from_secs(10),
         "held to the backstop: {took:?}"
     );
+    #[cfg(not(has_io_uring))]
+    let _ = took;
     drop(peer);
     stop(&runtime, handles);
 }
@@ -476,6 +505,7 @@ fn a_paced_send_arrives_intact_without_a_fin() {
 /// The socket closes once the send that waited on a multishot poll finishes:
 /// the poll does not hold it open.
 #[test]
+#[cfg(has_io_uring)]
 fn a_connection_with_a_multishot_poll_closes() {
     let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let len = 8 << 20;
@@ -523,6 +553,7 @@ fn a_connection_with_a_multishot_poll_closes() {
 /// A poll does not report a Unix peer's `SHUT_RD`, where a send fails `EPIPE`.
 /// The backstop finds it.
 #[test]
+#[cfg(has_io_uring)]
 fn a_unix_peers_shut_rd_fails_the_send() {
     unix_peers_shut_rd_fails_the_send(1000);
 }
@@ -530,11 +561,15 @@ fn a_unix_peers_shut_rd_fails_the_send() {
 /// The same with no tick: nothing but the backstop's own deadline ends the
 /// worker's wait, so the send fails only if that deadline bounds it.
 #[test]
+#[cfg(has_io_uring)]
 fn a_unix_peers_shut_rd_fails_the_send_without_a_tick() {
     unix_peers_shut_rd_fails_the_send(0);
 }
 
+#[cfg(has_io_uring)]
 fn unix_peers_shut_rd_fails_the_send(tick_us: u64) {
+    use std::os::unix::net::UnixStream;
+
     let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     reset(8 << 20);
     let dir = std::env::temp_dir().join(format!("ringline-605-{}-{tick_us}", std::process::id()));
@@ -565,6 +600,7 @@ fn unix_peers_shut_rd_fails_the_send(tick_us: u64) {
 /// with no runtime, on a full socket whose peer has half-closed holds an
 /// `iou-wrk` thread. It shows `iou_threads` counts them.
 #[test]
+#[cfg(has_io_uring)]
 fn a_waitall_send_on_a_half_closed_peer_holds_a_thread() {
     use io_uring::{IoUring, opcode, types};
     let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());

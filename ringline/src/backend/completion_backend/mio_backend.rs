@@ -49,7 +49,14 @@
 //! - `Read`, `Write` and `Fsync` complete with `-EOPNOTSUPP`: `file_ops` is
 //!   false, so a caller does not submit them here.
 //!
-//! The backend sets no completion flags and reports [`Caps::NONE`].
+//! The backend sets [`F_WAITED`] on every `Send` or `SendV` that found the
+//! socket full, and reports [`Caps::NONE`]. It does not report
+//! [`Caps::SEND_WAITED`], so the mio driver infers waits. The backend
+//! attempts every send in the wait that follows its submission, so a send
+//! still in flight after that wait found the socket full. The driver then
+//! marks the send as waited before it completes, so
+//! `SendCompletion::waited_for_room` reads true before the send settles
+//! (contract 7).
 //!
 //! A descriptor is registered with mio the first time an operation on it
 //! waits for a flag, not in [`CompletionBackend::register`]. An unconnected
@@ -67,6 +74,12 @@
 //! arms exactly the directions that pending operations wait for, with
 //! `reregister`, or with `register` again after a drop.
 //!
+//! `wait` starts the submitted operations first. When some complete at
+//! once (a send to a socket with room), it returns them without polling
+//! for events, unless the previous `wait` returned that way too, so a
+//! worker that submits a send on every pass does not add an
+//! `epoll_wait(0)` to each and still polls on every other pass.
+//!
 //! A caller can keep its own sources on the same `Poll` through
 //! [`MioBackend::registry`], with tokens outside
 //! [`MioBackend::managed_tokens`]. Their events are kept for
@@ -83,17 +96,18 @@ use std::time::{Duration, Instant};
 use mio::event::Event;
 use mio::{Events, Interest, Poll, Registry, Token};
 
-use super::{Caps, Completion, CompletionBackend, FdKind, Limits, Op, Wake};
-use crate::backend::mio::driver::{MIO_POLL_SELECTOR, write_iovecs};
+use super::{Caps, Completion, CompletionBackend, F_WAITED, FdKind, Limits, Op, Wake};
+use crate::backend::mio::driver::MIO_POLL_SELECTOR;
 
 /// The first token the backend uses: its waker's. Descriptor tokens follow
 /// (see [`MioBackend::managed_tokens`]).
 const FIRST_MANAGED_TOKEN: usize = usize::MAX / 2;
 const WAKE_TOKEN: Token = Token(FIRST_MANAGED_TOKEN);
 
-/// The most iovecs passed to one `writev`/`sendmsg`; a `SendV` with more
-/// slices takes several calls.
-const IOV_BATCH: usize = 64;
+/// The most iovecs passed to one `writev`/`sendmsg`: `IOV_MAX` on Linux and
+/// macOS, and the most entries the mio driver puts in one `SendV`. A
+/// `SendV` with more slices takes several calls.
+const IOV_BATCH: usize = 1024;
 
 /// Whether `Hangup` reads into a staging buffer instead of peeking: on
 /// Hermit, whose `recv` takes no flags, and in a build with
@@ -186,6 +200,10 @@ struct Pending {
     progress: usize,
     /// The total length of a `Send` or `SendV`.
     total: usize,
+    /// A `Send` or `SendV` found the socket full: a write took less than it
+    /// offered or returned `EAGAIN`, or the socket was already full when
+    /// the operation started ([`F_WAITED`]).
+    waited: bool,
 }
 
 #[derive(Default)]
@@ -246,6 +264,10 @@ pub(crate) struct MioBackend {
     hangup_staging: bool,
     /// Where a staging `Hangup` reads, [`STAGE_LEN`] bytes once allocated.
     stage_scratch: Box<[u8]>,
+    /// The last `wait` returned completions without polling for events.
+    skipped_poll: bool,
+    /// The iovecs of one `write_from` call, kept for its capacity.
+    iov_scratch: Vec<libc::iovec>,
 }
 
 fn errno() -> i32 {
@@ -295,7 +317,7 @@ fn set_linger_zero(fd: RawFd) {
 
 /// Apple sockets: `write_iovecs` uses `writev`, which cannot carry
 /// `MSG_NOSIGNAL`, so a write after a reset would raise SIGPIPE without
-/// `SO_NOSIGPIPE`, as the mio driver sets on its sockets.
+/// `SO_NOSIGPIPE`.
 #[cfg(target_vendor = "apple")]
 fn set_nosigpipe(fd: RawFd) {
     let on: libc::c_int = 1;
@@ -314,36 +336,70 @@ fn set_nosigpipe(fd: RawFd) {
 #[cfg(not(target_vendor = "apple"))]
 fn set_nosigpipe(_fd: RawFd) {}
 
+/// Write `iovecs` to the socket `fd` in one call, without raising SIGPIPE when
+/// the socket's write side is shut down or the peer has reset it.
+///
+/// On Linux and Android this is `sendmsg` with `MSG_NOSIGNAL`, so the write
+/// fails with `EPIPE` instead. `writev` cannot carry the flag. Elsewhere it is
+/// `writev`. Apple sockets are protected with `SO_NOSIGPIPE`, which
+/// `register` sets, as std and mio do. Hermit has neither `sendmsg` nor
+/// signals. Other Unix targets are not protected.
+fn write_iovecs(fd: RawFd, iovecs: &[libc::iovec]) -> isize {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        // SAFETY: a zeroed `msghdr` is valid (no name, no control data).
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_iov = iovecs.as_ptr() as *mut libc::iovec;
+        msg.msg_iovlen = iovecs.len() as _;
+        // SAFETY: every iovec points into an operation's buffer, which
+        // outlives the call.
+        unsafe { libc::sendmsg(fd, &msg, libc::MSG_NOSIGNAL) }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        // SAFETY: as above.
+        unsafe { libc::writev(fd, iovecs.as_ptr(), iovecs.len() as _) }
+    }
+}
+
 /// Write the bytes of `iov` after the first `skip`, in one call of at most
-/// `IOV_BATCH` slices. `Err` carries the errno.
+/// `IOV_BATCH` slices, built in `batch`. Returns the bytes written and
+/// whether the socket took fewer than the call offered, which on a
+/// non-blocking socket means it was full. `Err` carries the errno.
 ///
 /// # Safety
 ///
 /// Every slice in `iov` is valid for reads.
-unsafe fn write_from(fd: RawFd, iov: &[libc::iovec], mut skip: usize) -> Result<usize, i32> {
-    let mut batch = [libc::iovec {
-        iov_base: std::ptr::null_mut(),
-        iov_len: 0,
-    }; IOV_BATCH];
-    let mut n = 0;
+unsafe fn write_from(
+    fd: RawFd,
+    iov: &[libc::iovec],
+    mut skip: usize,
+    batch: &mut Vec<libc::iovec>,
+) -> Result<(usize, bool), i32> {
+    batch.clear();
+    let mut offered = 0usize;
     for v in iov {
-        if n == IOV_BATCH {
+        if batch.len() == IOV_BATCH {
             break;
         }
         if skip >= v.iov_len {
             skip -= v.iov_len;
             continue;
         }
-        batch[n] = libc::iovec {
+        batch.push(libc::iovec {
             // SAFETY: `skip < iov_len`, so the pointer stays in the slice.
             iov_base: unsafe { (v.iov_base as *mut u8).add(skip) }.cast(),
             iov_len: v.iov_len - skip,
-        };
+        });
+        offered += v.iov_len - skip;
         skip = 0;
-        n += 1;
     }
-    let r = write_iovecs(fd, &batch[..n]);
-    if r < 0 { Err(errno()) } else { Ok(r as usize) }
+    let r = write_iovecs(fd, batch);
+    if r < 0 {
+        Err(errno())
+    } else {
+        Ok((r as usize, (r as usize) < offered))
+    }
 }
 
 impl MioBackend {
@@ -618,6 +674,7 @@ impl MioBackend {
 
     fn run_send_side(&mut self, slot: usize) {
         let s = &mut self.slots[slot];
+        let batch = &mut self.iov_scratch;
         let fd = s.sock.as_ref().map_or(-1, Sock::raw);
         let mut done = Vec::new();
         'ops: while let Some(p) = s.send.front_mut() {
@@ -647,14 +704,19 @@ impl MioBackend {
                             break p.total as i32;
                         }
                         if !s.writable {
+                            p.waited = true;
                             break 'ops;
                         }
                         // SAFETY: the slices are the operation's buffers.
-                        match unsafe { write_from(fd, iov, p.progress) } {
-                            Ok(n) => p.progress += n,
+                        match unsafe { write_from(fd, iov, p.progress, batch) } {
+                            Ok((n, short)) => {
+                                p.progress += n;
+                                p.waited |= short;
+                            }
                             Err(libc::EINTR) => {}
                             Err(e) if would_block(e) => {
                                 s.writable = false;
+                                p.waited = true;
                                 break 'ops;
                             }
                             Err(e) => break -e,
@@ -739,12 +801,15 @@ impl MioBackend {
                 }
                 _ => unreachable!("only send-side operations are queued here"),
             };
+            let flags = if p.waited { F_WAITED } else { 0 };
             s.send.pop_front();
-            done.push((ud, result));
+            done.push(Completion {
+                user_data: ud,
+                result,
+                flags,
+            });
         }
-        for (ud, result) in done {
-            self.complete(ud, result);
-        }
+        self.ready.append(&mut done);
     }
 
     /// Register or arm mio for the directions that pending operations on
@@ -878,6 +943,8 @@ impl CompletionBackend for MioBackend {
             drained: false,
             hangup_staging: HANGUP_STAGING,
             stage_scratch: Box::default(),
+            skipped_poll: false,
+            iov_scratch: Vec::new(),
         })
     }
 
@@ -978,6 +1045,7 @@ impl CompletionBackend for MioBackend {
             op,
             progress: 0,
             total,
+            waited: false,
         };
         if recv_side {
             s.recv.push_back(p);
@@ -1020,9 +1088,19 @@ impl CompletionBackend for MioBackend {
         }
     }
 
+    /// Completions that the operations started here produce at once (a send
+    /// to a socket with room) are returned without a poll for events, unless
+    /// the previous `wait` returned that way too: a worker that submits on
+    /// every pass still polls on every other one.
     fn wait(&mut self, out: &mut Vec<Completion>, timeout: Option<Duration>) -> io::Result<()> {
         debug_assert!(!self.drained, "wait after drain (contract 8)");
         self.advance_dirty();
+        if !self.ready.is_empty() && !self.skipped_poll {
+            self.skipped_poll = true;
+            self.collect(out);
+            return Ok(());
+        }
+        self.skipped_poll = false;
         let timeout = if self.ready.is_empty() && self.raw.is_empty() {
             timeout
         } else {
@@ -1331,6 +1409,12 @@ mod tests {
         all[0].result
     }
 
+    fn flags(out: &[Completion], user_data: u64) -> u32 {
+        let all: Vec<_> = out.iter().filter(|c| c.user_data == user_data).collect();
+        assert_eq!(all.len(), 1, "user_data {user_data} in {out:?}");
+        all[0].flags
+    }
+
     fn position(out: &[Completion], user_data: u64) -> usize {
         out.iter().position(|c| c.user_data == user_data).unwrap()
     }
@@ -1577,7 +1661,7 @@ mod tests {
 
     /// Contract 4 against a peer that stops reading: the `Send` stays
     /// pending while the socket is full, and once the peer reads, completes
-    /// with its full length and every byte in order.
+    /// with its full length and every byte in order, carrying `F_WAITED`.
     #[test]
     fn a_send_to_a_peer_that_does_not_read_waits_and_is_never_short() {
         let data: Vec<u8> = (0..4 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
@@ -1610,12 +1694,43 @@ mod tests {
         });
         wait_until(&mut b, &mut out, || {}, |o| has(o, 1));
         assert_eq!(result(&out, 1), data.len() as i32);
+        assert_eq!(flags(&out, 1), F_WAITED, "the send found the socket full");
         // SAFETY: the operation names no memory.
         unsafe { b.submit(Op::Close { fd, reset: false }, 2).unwrap() };
         wait_until(&mut b, &mut out, || {}, |o| has(o, 2));
         let got = reader.join().unwrap();
         assert_eq!(got.len(), data.len());
         assert!(got == data, "the peer's bytes differ from the send");
+        finish(b, &mut out);
+    }
+
+    /// A `Send` the socket takes whole completes without `F_WAITED`.
+    #[test]
+    fn a_send_the_socket_takes_whole_carries_no_f_waited() {
+        let data = [9u8; 64];
+        let mut out = Vec::new();
+        let mut b = MioBackend::setup(&limits()).unwrap();
+        let (fd, mut server) = small_buffered_stream(&mut b);
+        // SAFETY: `data` outlives the backend, which is drained below.
+        unsafe {
+            b.submit(
+                Op::Send {
+                    fd,
+                    buf: data.as_ptr(),
+                    len: data.len() as u32,
+                },
+                1,
+            )
+            .unwrap();
+        }
+        wait_until(&mut b, &mut out, || {}, |o| has(o, 1));
+        assert_eq!(result(&out, 1), data.len() as i32);
+        assert_eq!(flags(&out, 1), 0);
+        let mut got = [0u8; 64];
+        server.read_exact(&mut got).unwrap();
+        // SAFETY: the operation names no memory.
+        unsafe { b.submit(Op::Close { fd, reset: false }, 2).unwrap() };
+        wait_until(&mut b, &mut out, || {}, |o| has(o, 2));
         finish(b, &mut out);
     }
 

@@ -4,14 +4,19 @@
 //! The accepted connections here are plaintext, so they receive directly: a
 //! receive is armed when a read parks, and a reader that does not read takes
 //! nothing off the socket.
-#![cfg(has_io_uring)]
+//!
+//! The tests that need a `forward_recv_buf` to stop receiving at
+//! `forward_hold_cap` run on io_uring only: on mio a `forward_recv_buf` is a
+//! copy send, and no cap holds its connection's receive, so a peer that does
+//! not read the replies never stalls.
+
 #![allow(clippy::manual_async_fn)]
 
 use std::future::Future;
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use ringline::{AsyncEventHandler, ConfigBuilder, Connection, ParseResult, RinglineBuilder};
 
@@ -207,12 +212,14 @@ fn unread_forward_to_peers_are_throttled_alone() {
 /// receiving once its sends to a peer that does not read are queued to the
 /// hold cap, so that peer's writes stall (#733).
 #[test]
+#[cfg(has_io_uring)]
 fn an_unread_forward_recv_buf_is_throttled_alone() {
     idle_peer_is_throttled_alone(b'R');
 }
 
 /// Several such peers on one worker, which share its send slab.
 #[test]
+#[cfg(has_io_uring)]
 fn unread_forward_recv_bufs_are_throttled_alone() {
     idle_peers_are_throttled_alone(b'R', 3);
 }
@@ -231,6 +238,7 @@ fn unread_forward_to_peers_at_the_zero_copy_cap_copy_and_are_throttled_alone() {
 /// `forward_recv_buf` is not refused at the zero-copy cap, so each connection
 /// still reaches the hold cap and stops receiving.
 #[test]
+#[cfg(has_io_uring)]
 fn unread_forward_recv_bufs_are_throttled_alone_with_the_zero_copy_cap_below_the_hold_cap() {
     idle_peers_are_throttled_alone_with(b'R', 3, Some(4));
 }
@@ -238,7 +246,11 @@ fn unread_forward_recv_bufs_are_throttled_alone_with_the_zero_copy_cap_below_the
 /// A peer that closes during a hold fails its queued sends, which releases their
 /// slab entries, so the held read sees the close and the task ends.
 #[test]
+#[cfg(has_io_uring)]
 fn a_held_forward_recv_buf_ends_when_its_peer_closes() {
+    use std::sync::atomic::AtomicBool;
+    use std::time::Instant;
+
     static ENDED: AtomicBool = AtomicBool::new(false);
 
     struct EndFlag;
@@ -348,7 +360,9 @@ fn a_lone_peer_can_write_a_batch_before_reading() {
     }
 }
 
-/// A peer that reads again gets every byte it wrote: the held receive resumes.
+/// A peer that writes 32 MiB and starts reading 200 ms later gets every byte
+/// back. On io_uring the receive held at `forward_hold_cap` resumes; on mio
+/// nothing holds it.
 #[test]
 fn a_held_forward_recv_buf_resumes_when_its_peer_reads() {
     const TOTAL: usize = 32 << 20;

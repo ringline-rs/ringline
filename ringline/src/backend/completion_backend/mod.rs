@@ -39,14 +39,31 @@
 //! 5. Completions of different operations arrive in any order.
 //! 6. Nothing outside the backend makes a system call on a registered
 //!    descriptor: no `read`, `write`, `poll`, `getsockopt` or `close`.
-//!    Exception: the mio driver writes, shuts down, sets `SO_LINGER`, polls
-//!    and reads `SO_SNDBUF` on its streams' descriptors, plaintext and TLS,
-//!    through `BackendConn::fd`. This is safe only for `MioBackend`, whose
-//!    descriptors stay open until it runs their `Close`; the driver drops its
-//!    copy of the descriptor when it submits the `Close`.
-//! 7. [`F_MORE`] and [`F_EOF`] are hints. A backend is free never to set
-//!    them. A `Recv` that returns 0 is the authoritative end of stream, and
-//!    the driver is correct without the hints.
+//!    Exception: the mio driver reads `SO_SNDBUF` on a stream's descriptor
+//!    through `BackendConn::fd`, for `SendHalf::send_buffer_size`. This is
+//!    safe only for `MioBackend`, whose descriptors stay open until it runs
+//!    their `Close`; the driver drops its copy of the descriptor when it
+//!    submits the `Close`.
+//! 7. [`F_MORE`] and [`F_EOF`] are hints a backend is free never to set: a
+//!    `Recv` that returns 0 is the authoritative end of stream, and the
+//!    driver is correct without them. A backend without
+//!    [`Caps::SEND_WAITED`] is free never to set [`F_WAITED`]. Without
+//!    `F_WAITED`, `SendCompletion::waited_for_room` misses a send that found
+//!    the socket full and completed within the same backend wait. A backend
+//!    that sets `F_WAITED` on every `Send` and `SendV` that waited for room
+//!    may report `Caps::SEND_WAITED`, and the driver then marks a send as
+//!    waited only from the flag. Without the capability the driver also
+//!    marks every `Send` and `SendV` still in flight after the wait that
+//!    followed its submission. That inference holds only for a backend that
+//!    attempts each send within that wait: for such a backend, a send still
+//!    in flight after the wait found the socket full. A backend that can
+//!    keep a send in flight while the socket has room must report
+//!    `Caps::SEND_WAITED`, or the driver reports waits that did not happen,
+//!    and under `SendAdmissionOrder::Budget` admits sends in a different
+//!    order from io_uring. With the capability a send is marked no earlier
+//!    than the completion of the operation that waited, so
+//!    `SendCompletion::waited_for_room` read while that operation is in
+//!    flight reads false.
 //! 8. After [`CompletionBackend::drain`] returns, no operation reads or
 //!    writes driver memory except the buffers of operations whose completion
 //!    it has not returned; `drain` returns how many there are. A backend
@@ -85,11 +102,12 @@
 //!
 //! `mio_backend::MioBackend` implements the trait over mio's readiness
 //! events, in builds without io_uring, and runs the suite on loopback
-//! sockets. The mio driver receives on its connected streams, plaintext and
-//! TLS, through it.
+//! sockets. The mio driver receives and sends on its connected streams,
+//! plaintext and TLS, through it.
 
-// The mio driver uses part of the trait (`Recv`, `Hangup`, `Writable`,
-// `Close`); the io_uring build uses none of it. Tests use the rest.
+// The mio driver uses part of the trait (`Recv`, `Hangup`, `Send`, `SendV`,
+// `Writable`, `ShutdownWrite`, `Close`); the io_uring build uses none of it.
+// Tests use the rest.
 #![cfg_attr(not(test), allow(dead_code))]
 
 use std::io;
@@ -104,8 +122,8 @@ use crate::RegionId;
 pub(crate) mod contract;
 #[cfg(test)]
 pub(crate) mod test_backend;
-// Uses the mio driver's send helper and selector cfg, so it is compiled
-// where the mio driver is.
+// Uses the mio driver's selector cfg, so it is compiled where the mio driver
+// is.
 #[cfg(not(has_io_uring))]
 pub(crate) mod mio_backend;
 
@@ -226,7 +244,7 @@ pub(crate) struct Completion {
     pub user_data: u64,
     /// Bytes or another non-negative value, or a negated errno.
     pub result: i32,
-    /// Zero or more of [`F_MORE`], [`F_EOF`].
+    /// Zero or more of [`F_MORE`], [`F_EOF`], [`F_WAITED`].
     pub flags: u32,
 }
 
@@ -238,6 +256,12 @@ pub(crate) const F_EOF: u32 = 1 << 1;
 /// Reserved: a zero-copy send's second completion, after which the driver
 /// may reuse the buffer. No backend sets it yet.
 pub(crate) const F_NOTIF: u32 = 1 << 2;
+/// Hint after a `Send` or `SendV`: the socket was full at some point before
+/// the operation completed, so the send waited for room. A backend without
+/// [`Caps::SEND_WAITED`] may leave it unset. For such a backend the mio
+/// driver also infers the wait from an operation still in flight after a
+/// wait (contract 7).
+pub(crate) const F_WAITED: u32 = 1 << 3;
 
 /// Optional operations and hints a backend implements. A driver must not
 /// submit an operation, or rely on a hint, whose bit is absent.
@@ -250,6 +274,11 @@ impl Caps {
     /// The backend may set [`F_MORE`] and [`F_EOF`]. Without it, it sets no
     /// completion flag.
     pub(crate) const RECV_HINTS: Caps = Caps(1 << 0);
+    /// The backend sets [`F_WAITED`] on every `Send` and `SendV` that waited
+    /// for room, and may keep a send in flight across a wait while the
+    /// socket has room. The driver infers no wait from a send in flight
+    /// (contract 7).
+    pub(crate) const SEND_WAITED: Caps = Caps(1 << 1);
 
     #[inline]
     pub(crate) const fn union(self, other: Caps) -> Caps {
