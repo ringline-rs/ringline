@@ -2093,14 +2093,15 @@ f03eb85d, and paths are relative to `ringline/src/` unless they start with
 
 The commits that changed the record:
 
-- #1006 and #1007 fixed parts of D18 and D23.
+- #1006 fixed part of D18 and part of D23; #1007 fixed more of D23.
 - #1008 fixed F6.
 - #1010 fixed F3; #1012 fixed F27 and F28; #1016 fixed F4 and L10 and the
   remaining `total_len` adds of F26 (recorded in the 2026-11-24 section).
-- #1024 to #1026, #1028 and #1029 moved mio's stream receive and send onto a per-operation
-  backend over mio (`backend/completion_backend/mio_backend.rs`). mio now
-  receives a plaintext connection only while a read is parked or a forward
-  runs, as io_uring does. This removed F12, F13 and the plaintext half of L4
+- #1024 to #1026, #1028 and #1029 moved mio's stream receive and send onto
+  a per-operation backend over mio
+  (`backend/completion_backend/mio_backend.rs`). mio now receives a
+  plaintext connection only while a read is parked or a forward runs, as
+  io_uring does. This removed F12, F13 and the plaintext half of L4
   and L5, fixed PL8, and carried F16 and (by reading) F20 to mio.
 - #1032 changed mio's send settlement; it closes no finding.
 
@@ -2135,7 +2136,7 @@ findings are unaffected.
 | F27, F28 | Fixed, #1012 | 2026-11-24 section |
 | PL1 | Open | `handle_hangup_peek` returns on `ECANCELED`, `EAGAIN` or `EINTR` with nothing re-armed (`backend/uring/event_loop.rs:1743–1748`) |
 | PL2 | Open | `handle_recv_msg_udp` returns on `result <= 0` before reading the buffer id (`backend/uring/event_loop.rs:4590–4596`) |
-| PL3 | Open | `handle_shutdown_cqe` (`backend/uring/driver.rs:3624–3650`) has arms only for the stream send tags, none for `SendUdp` or `SendMsgUdp`; the exit condition in `run_shutdown` does not count UDP sends (`:3997–4001`) |
+| PL3 | Open | `handle_shutdown_cqe` (`backend/uring/driver.rs:3624–3748`) has send arms only for the stream sends (`Send`, `TlsSend`, `SendMsgCoalesced`, `SendMsgZc`, `SendMsgZcDrain`), none for `SendUdp` or `SendMsgUdp`; the exit condition in `run_shutdown` does not count UDP sends (`:3997–4001`) |
 | PL4 | Open | mio's UDP drain continues on `ConnectionRefused` and breaks on any other error (`backend/mio/event_loop.rs:1556–1557`, `:1601–1603`) |
 | PL5 | Open | io_uring counts a UDP send error in `SEND_ERRORS` only (`backend/uring/event_loop.rs:4721–4723`) |
 | PL6 (zero-copy half) | Open; needs a Linux run to see a 0 result | `handle_send_msg_zc` settles 0 as `WriteZero` (`backend/uring/event_loop.rs:4252`) and then, under `result >= 0`, counts `total_len` sent and submits the next send (`:4266–4269`) |
