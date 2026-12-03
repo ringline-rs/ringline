@@ -527,6 +527,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         };
 
         // Set peer address.
+        let is_tcp = matches!(peer_addr, crate::connection::PeerAddr::Tcp(..));
         if let Some(cs) = self.driver.connections.get_mut(conn_index) {
             cs.peer_addr = Some(peer_addr);
             cs.listener = Some(listener);
@@ -535,7 +536,10 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         // The backend makes the stream nonblocking and, on Apple targets,
         // sets `SO_NOSIGPIPE` when it registers it.
         let std_stream = unsafe { std::net::TcpStream::from_raw_fd(raw_fd) };
-        if self.driver.tcp_nodelay {
+        // The acceptor thread (`run_acceptor`) has already set
+        // `TCP_NODELAY` on a TCP socket, and a Unix socket takes no TCP
+        // option.
+        if self.driver.tcp_nodelay && is_tcp {
             std_stream.set_nodelay(true).ok();
         }
         let idx = conn_index as usize;

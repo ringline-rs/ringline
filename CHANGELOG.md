@@ -1782,6 +1782,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- A connect whose setup failed with an operating-system error resolved to
+  an `io::Error` of kind `Other` wrapping a `ringline::Error::Io`. It now
+  resolves to that error, with its own kind: `socket(2)` failing (for
+  example `EMFILE`); on io_uring, a fixed-file registration error or, on
+  `connect_unix`, a path too long for `sun_path` (`InvalidInput`); on mio,
+  a backend registration error. A connect the io_uring submission queue
+  refused is still kind `Other`, as are other setup failures such as a
+  full connection table. A caller that downcast `get_ref()` to
+  `ringline::Error::Io` to recognise a setup failure no longer finds one.
+  Every release wrapped these errors as kind `Other`: 0.1.x with a message
+  only, 0.2.0 to 0.6.12 with the inner `ringline::Error`. (#1043)
+
+- A Unix peer address whose path is not valid UTF-8 was reported as
+  `PeerAddr::Unix` with an empty path, the same as an unnamed peer. The
+  path now keeps its bytes. In 0.1.0 to 0.6.12. (#1044)
+
 - mio: the receive loop of a connected UDP bind stopped at the first receive
   error other than `WouldBlock` and `ECONNREFUSED`. Readiness is
   edge-triggered, so the datagrams queued behind a one-shot ICMP error

@@ -1570,7 +1570,10 @@ impl<'a> DriverCtx<'a> {
             // Stale fixed file entry is overwritten when the slot is reused.
             let _ = self.ring.register_files_update(conn_index, &[-1]);
             self.connections.release(conn_index);
-            return Err(crate::error::Error::Io(e));
+            // A refused push is the ring's backpressure, not an OS verdict
+            // on the connect: keep it kind `Other` so a caller does not
+            // read it as a full Unix backlog (`WouldBlock`).
+            return Err(crate::error::Error::Io(io::Error::other(e)));
         }
 
         Ok(ConnId::new(conn_index, generation))
@@ -1636,7 +1639,10 @@ impl<'a> DriverCtx<'a> {
             // Stale fixed file entry is overwritten when the slot is reused.
             let _ = self.ring.register_files_update(conn_index, &[-1]);
             self.connections.release(conn_index);
-            return Err(crate::error::Error::Io(e));
+            // A refused push is the ring's backpressure, not an OS verdict
+            // on the connect: keep it kind `Other` so a caller does not
+            // read it as a full Unix backlog (`WouldBlock`).
+            return Err(crate::error::Error::Io(io::Error::other(e)));
         }
 
         Ok(ConnId::new(conn_index, generation))
@@ -1751,7 +1757,10 @@ impl<'a> DriverCtx<'a> {
             // Stale fixed file entry is overwritten when the slot is reused.
             let _ = self.ring.register_files_update(conn_index, &[-1]);
             self.connections.release(conn_index);
-            return Err(crate::error::Error::Io(e));
+            // A refused push is the ring's backpressure, not an OS verdict
+            // on the connect: keep it kind `Other` so a caller does not
+            // read it as a full Unix backlog (`WouldBlock`).
+            return Err(crate::error::Error::Io(io::Error::other(e)));
         }
 
         Ok(ConnId::new(conn_index, generation))

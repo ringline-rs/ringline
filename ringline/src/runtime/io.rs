@@ -773,8 +773,7 @@ pub fn connect(addr: SocketAddr) -> TcpConnect {
 /// The mio backend does not implement Unix-domain connects: awaiting the
 /// builder resolves to an error there, on every platform that uses mio
 /// (macOS, `force-mio`). On io_uring, a path longer than `sun_path` allows
-/// (107 bytes) resolves to an error of kind `Other` whose inner error
-/// (`get_ref`) is a `ringline::Error::Io` of kind `InvalidInput`.
+/// (107 bytes) resolves to an error of kind `InvalidInput`.
 ///
 /// A listener whose backlog is full refuses the connect with `EAGAIN`, and on
 /// io_uring nothing reports when a backlog slot frees. With a
@@ -6002,6 +6001,15 @@ enum ConnectState {
     Done,
 }
 
+/// The error a connect's setup failure resolves to: an `Io` error keeps
+/// its own kind, and every other variant is wrapped in `io::Error::other`.
+fn connect_setup_error(e: crate::error::Error) -> io::Error {
+    match e {
+        crate::error::Error::Io(e) => e,
+        e => io::Error::other(e),
+    }
+}
+
 impl ConnectFuture {
     /// Submit the connect described by `target` and arm a timeout if one was
     /// set.
@@ -6030,7 +6038,7 @@ impl ConnectFuture {
             } => ctx.start_connect(*addr),
             ConnectTarget::Unix { path } => ctx.start_connect_unix(path.as_path()),
         }
-        .map_err(io::Error::other::<crate::error::Error>)?;
+        .map_err(connect_setup_error)?;
         if let Some(timeout) = timeout {
             let ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
             ctx.arm_connect_timeout(token.index, ms);
@@ -6237,6 +6245,28 @@ impl Future for YieldNow {
         self.yielded = true;
         cx.waker().wake_by_ref();
         Poll::Pending
+    }
+}
+
+#[cfg(test)]
+mod connect_setup_error_tests {
+    use super::*;
+
+    /// An `Io` error from connect setup keeps its own error, kind and all.
+    #[test]
+    fn io_error_keeps_its_kind() {
+        let original = io::Error::new(io::ErrorKind::InvalidInput, "path too long");
+        let err = connect_setup_error(crate::error::Error::Io(original));
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(err.to_string(), "path too long");
+    }
+
+    /// Every other variant is wrapped, so the kind is `Other`.
+    #[test]
+    fn other_variants_are_wrapped_as_other() {
+        let err = connect_setup_error(crate::error::Error::ConnectionLimitReached);
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+        assert!(err.to_string().contains("connection limit reached"));
     }
 }
 

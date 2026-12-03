@@ -51,10 +51,8 @@ pub(crate) fn sockaddr_to_peer_addr(
                     std::slice::from_raw_parts(sa.sun_path.as_ptr() as *const u8, path_len)
                 };
                 let end = bytes.iter().position(|&b| b == 0).unwrap_or(path_len);
-                let path = std::str::from_utf8(&bytes[..end]).unwrap_or("");
-                Some(crate::connection::PeerAddr::Unix(std::path::PathBuf::from(
-                    path,
-                )))
+                let path = unix_path_from_bytes(&bytes[..end]);
+                Some(crate::connection::PeerAddr::Unix(path))
             }
         }
         _ => None,
@@ -107,6 +105,22 @@ pub(crate) fn unix_path_to_sockaddr(
     let sa_ref = unsafe { &*sa };
     let offset = memoffset(sa_ref);
     Ok((offset + copy_len + 1) as u32)
+}
+
+/// Convert raw path bytes from a `sockaddr_un::sun_path` to a `PathBuf`.
+///
+/// On Unix the bytes are kept as they are, through `OsStr`. Hermit has no
+/// Unix-domain sockets (`sys::AF_UNIX`), so the Hermit version is never
+/// called and only has to compile.
+#[cfg(unix)]
+fn unix_path_from_bytes(bytes: &[u8]) -> std::path::PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    std::ffi::OsStr::from_bytes(bytes).to_os_string().into()
+}
+
+#[cfg(not(unix))]
+fn unix_path_from_bytes(bytes: &[u8]) -> std::path::PathBuf {
+    std::str::from_utf8(bytes).unwrap_or("").into()
 }
 
 /// Write a SocketAddr into a sockaddr_storage, return the address length.
@@ -170,6 +184,24 @@ mod unix_path_tests {
     fn max_path_len() -> usize {
         let sa: crate::sys::sockaddr_un = unsafe { std::mem::zeroed() };
         std::mem::size_of_val(&sa.sun_path) - 1
+    }
+
+    /// A peer path that is not valid UTF-8 comes back from
+    /// `sockaddr_to_peer_addr` byte for byte, not as an empty path.
+    #[cfg(unix)]
+    #[test]
+    fn unix_peer_path_keeps_non_utf8_bytes() {
+        use std::os::unix::ffi::OsStrExt;
+        let raw: &[u8] = b"/tmp/ringline-\xff\xfe.sock";
+        let path = Path::new(std::ffi::OsStr::from_bytes(raw));
+        let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        let len = unix_path_to_sockaddr(path, &mut storage).unwrap();
+        match sockaddr_to_peer_addr(&storage, len) {
+            Some(crate::connection::PeerAddr::Unix(p)) => {
+                assert_eq!(p.as_os_str().as_bytes(), raw)
+            }
+            other => panic!("unexpected peer address: {other:?}"),
+        }
     }
 
     #[test]
