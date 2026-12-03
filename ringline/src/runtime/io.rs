@@ -752,6 +752,18 @@ impl<T: 'static> Future for BlockingJoinHandle<T> {
 /// pool slot for a TLS handshake or a first request, all at once:
 /// [`join_all_limited`](crate::join_all_limited) bounds that.
 ///
+/// # Ring backpressure
+///
+/// On io_uring the connect is an SQE, and the submission queue can refuse it
+/// under backpressure (for example `io_uring_enter` returns `EAGAIN` or
+/// `EBUSY`; any push error counts as a refusal). With a
+/// [`timeout`](TcpConnect::timeout), the push is retried, with waits from
+/// 50 µs doubling to 10 ms, until it is taken (the connect then proceeds) or
+/// the timeout runs out (the connect resolves
+/// [`TimedOut`](io::ErrorKind::TimedOut)). Without a timeout the connect
+/// resolves [`WouldBlock`](io::ErrorKind::WouldBlock) at once, with no
+/// `raw_os_error()`. This holds for TLS and for [`connect_unix`] too.
+///
 /// # Panics
 ///
 /// Awaiting outside the ringline async executor panics.
@@ -783,7 +795,9 @@ pub fn connect(addr: SocketAddr) -> TcpConnect {
 /// listener accepts: retries run at most 10 ms apart, and a slot another
 /// client takes first is not reserved for this connect. Without a timeout it
 /// resolves [`WouldBlock`](io::ErrorKind::WouldBlock) (`raw_os_error()` is
-/// `EAGAIN`) at once.
+/// `EAGAIN`) at once. A connect the submission queue refuses is handled the
+/// same way (see [`connect`]'s "Ring backpressure"), except that its
+/// `WouldBlock` has no `raw_os_error()`.
 ///
 /// ```ignore
 /// let conn = connect_unix(path).await?;
@@ -840,6 +854,10 @@ impl TcpConnect {
     /// The duration is truncated to whole milliseconds, because both backends
     /// arm in milliseconds. `Duration::ZERO` arms a timeout that fires
     /// immediately rather than meaning "no timeout"; omit the call for that.
+    ///
+    /// On io_uring a connect whose SQE the submission queue refuses is
+    /// retried until the timeout runs out; without a timeout it resolves
+    /// [`WouldBlock`](io::ErrorKind::WouldBlock) at once (see [`connect`]).
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = Some(timeout);
         self
@@ -860,8 +878,9 @@ impl UnixConnect {
     /// Fail the connect if it has not completed within `timeout`.
     ///
     /// See [`TcpConnect::timeout`] for how the duration is treated. On
-    /// io_uring a full listener backlog is retried until the timeout runs
-    /// out (see [`connect_unix`]).
+    /// io_uring a full listener backlog, and a connect the submission queue
+    /// refuses, are retried until the timeout runs out (see [`connect_unix`]
+    /// and [`connect`]).
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = Some(timeout);
         self
@@ -6011,13 +6030,13 @@ fn connect_setup_error(e: crate::error::Error) -> io::Error {
 }
 
 impl ConnectFuture {
-    /// Submit the connect described by `target` and arm a timeout if one was
+    /// Submit the connect described by `target`, with its timeout if one was
     /// set.
     ///
     /// The driver call is chosen by transport and by whether a server name was
-    /// given. The timeout is armed afterwards by connection index;
-    /// `arm_connect_timeout` does not depend on the transport on either
-    /// backend.
+    /// given. Each arms the timeout itself, before the io_uring backend pushes
+    /// the Connect, so that a push the ring refuses is retried until the
+    /// deadline (and resolves `WouldBlock` without a timeout).
     fn submit(
         target: &ConnectTarget,
         timeout: Option<Duration>,
@@ -6030,19 +6049,15 @@ impl ConnectFuture {
                 addr,
                 server_name: Some(name),
                 ..
-            } => ctx.start_connect_tls(*addr, name),
+            } => ctx.start_connect_tls(*addr, name, timeout),
             ConnectTarget::Tcp {
                 addr,
                 server_name: None,
                 ..
-            } => ctx.start_connect(*addr),
-            ConnectTarget::Unix { path } => ctx.start_connect_unix(path.as_path()),
+            } => ctx.start_connect(*addr, timeout),
+            ConnectTarget::Unix { path } => ctx.start_connect_unix(path.as_path(), timeout),
         }
         .map_err(connect_setup_error)?;
-        if let Some(timeout) = timeout {
-            let ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
-            ctx.arm_connect_timeout(token.index, ms);
-        }
         // A plaintext connection receives directly into its accumulator. A
         // TLS connection receives into its TLS engine's buffer.
         #[cfg(has_io_uring)]
