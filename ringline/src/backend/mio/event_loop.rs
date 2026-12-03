@@ -1971,11 +1971,11 @@ enum DrainAction {
 /// persistent error such as `ENOMEM` would spin the worker.
 ///
 /// `errors` counts the errors the socket has read since its last datagram
-/// or its last delayed receive. When it is [`MAX_DRAIN_ERRORS`] or more, the next receive is delayed
-/// whatever the error: each one-shot ICMP error needs its own ICMP message,
-/// so a longer run is an error the socket returns on every call, such as
-/// the `EACCES` a security module that denies the read returns from
-/// `security_socket_recvmsg`.
+/// or its last delay after a `Stop` error. When it is [`MAX_DRAIN_ERRORS`]
+/// or more, the next receive is delayed whatever the error: each one-shot
+/// ICMP error needs its own ICMP message, so a longer run is an error the
+/// socket returns on every call, such as the `EACCES` a security module
+/// that denies the read returns from `security_socket_recvmsg`.
 fn udp_drain_action(e: &io::Error, errors: u32) -> DrainAction {
     if e.kind() == io::ErrorKind::WouldBlock || errors >= MAX_DRAIN_ERRORS {
         return DrainAction::Stop;
@@ -1989,8 +1989,9 @@ fn udp_drain_action(e: &io::Error, errors: u32) -> DrainAction {
     }
 }
 
-/// Receive errors a UDP socket reads with no datagram between them before
-/// every further error delays its next receive; see [`udp_drain_action`].
+/// Receive errors in a row, with no datagram or delayed receive between
+/// them, before the next error delays the receive; see
+/// [`udp_drain_action`].
 const MAX_DRAIN_ERRORS: u32 = 16;
 
 /// Whether `errno` is one a connected UDP socket reports for a hard ICMP

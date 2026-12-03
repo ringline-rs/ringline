@@ -420,8 +420,8 @@ pub(crate) struct UdpSocketState {
     segment: Box<u16>,
     /// A `RecvFrom` is in flight.
     armed: bool,
-    /// Receive errors since the last datagram or the last delayed receive
-    /// (`udp_drain_action` in the event loop).
+    /// Receive errors since the last datagram or the last delay after a
+    /// `Stop` error (`udp_drain_action` in the event loop).
     pub(crate) errors: u32,
     /// When to arm the next `RecvFrom`, after an error for which
     /// `udp_drain_action` returns `Stop` or a refused submit; `None` when it

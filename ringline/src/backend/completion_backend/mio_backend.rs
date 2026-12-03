@@ -1374,14 +1374,15 @@ impl CompletionBackend for MioBackend {
         // SAFETY: plain data, filled below.
         let mut addr: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
         let len = crate::backend::socket_addr_to_sockaddr(*peer, &mut addr);
-        // A socket connected to the unspecified address reports a loopback
-        // peer (the kernel connects it to a local address), so a send to the
-        // unspecified address of the same family and port goes to the
-        // connected peer too.
+        // On macOS a socket connected to the unspecified address reports a
+        // loopback peer and refuses `sendto` the unspecified address, so a
+        // send there of the same family and port goes to the connected peer.
+        // Linux accepts `sendto` on a connected socket and routes it.
         let to_connected = connected.is_some_and(|c| {
             c == *peer
-                || (peer.ip().is_unspecified()
-                    && c.ip().is_loopback()
+                || (cfg!(target_vendor = "apple")
+                    && peer.ip().is_unspecified()
+                    && c.ip().to_canonical().is_loopback()
                     && c.is_ipv4() == peer.is_ipv4()
                     && c.port() == peer.port())
         });
@@ -2828,17 +2829,45 @@ mod tests {
         finish(b, &mut out);
     }
 
+    /// On macOS an IPv6 socket bound to a v4-mapped address and connected to
+    /// `[::]:p` reports the peer `[::ffff:127.0.0.1]:p`; a send to `[::]:p`
+    /// goes to that peer. Catches a loopback test that misses v4-mapped
+    /// addresses, which leaves the send to `sendto` and `EISCONN`.
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn try_send_to_the_unspecified_address_reaches_a_v4_mapped_connected_peer() {
+        let mut out = Vec::new();
+        let mut h = MioHarness::new();
+        let mut b = h.setup();
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let port = receiver.local_addr().unwrap().port();
+        let mine = UdpSocket::bind("[::ffff:127.0.0.1]:0").unwrap();
+        let to: SocketAddr = (std::net::Ipv6Addr::UNSPECIFIED, port).into();
+        mine.connect(to).unwrap();
+        let fd = b.register(mine.into(), FdKind::Datagram).unwrap();
+        assert_eq!(b.try_send_to(fd, b"one", &to).unwrap(), 3);
+        let mut buf = [0u8; 8];
+        let n = receiver.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"one");
+        finish(b, &mut out);
+    }
+
     /// A send to the unspecified address on a socket connected to a remote
-    /// peer on the same port does not go to that peer: on Linux it reaches
-    /// the local socket on that port, and macOS refuses it (`EISCONN`).
-    /// Catches a backend that sends every unspecified destination with the
-    /// connected port to the connected peer.
+    /// peer on the same port does not go to that peer: Linux sends it to the
+    /// socket's own source address on that port, and macOS refuses it
+    /// (`EISCONN`). Catches a backend that sends every unspecified
+    /// destination with the connected port to the connected peer.
     #[test]
     fn try_send_to_the_unspecified_address_skips_a_remote_connected_peer() {
         let mut out = Vec::new();
         let mut h = MioHarness::new();
         let mut b = h.setup();
-        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        // On the wildcard, so it receives on the source address Linux
+        // chooses for the route to 192.0.2.1.
+        let receiver = UdpSocket::bind("0.0.0.0:0").unwrap();
         receiver
             .set_read_timeout(Some(Duration::from_millis(500)))
             .unwrap();
