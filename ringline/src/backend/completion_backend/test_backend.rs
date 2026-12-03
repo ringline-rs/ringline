@@ -745,60 +745,6 @@ mod tests {
         assert_eq!(b.last_region(fd), Some(RegionId::UNREGISTERED));
     }
 
-    /// A send submitted while the send buffer is full stops before its
-    /// first byte, and reports that stop as progress 0 with `F_WAITED`, once
-    /// (contract 4, with `Caps::SEND_WAITED`).
-    #[test]
-    fn a_send_that_stops_before_its_first_byte_reports_progress_zero() {
-        let mut b = TestBackend::setup(&limits()).unwrap();
-        let fd = b.register(any_fd(), FdKind::Stream).unwrap();
-        let fill = vec![b'f'; SEND_BUFFER];
-        let more = *b"more";
-        let mut out = Vec::new();
-        // SAFETY: `fill` and `more` outlive the completions collected below.
-        unsafe {
-            b.submit(
-                Op::Send {
-                    fd,
-                    buf: fill.as_ptr(),
-                    len: fill.len() as u32,
-                },
-                1,
-            )
-            .unwrap();
-            b.poll(&mut out).unwrap();
-            b.submit(
-                Op::Send {
-                    fd,
-                    buf: more.as_ptr(),
-                    len: more.len() as u32,
-                },
-                2,
-            )
-            .unwrap();
-        }
-        b.poll(&mut out).unwrap();
-        b.poll(&mut out).unwrap();
-        let got: Vec<_> = out
-            .iter()
-            .map(|c| (c.user_data, c.result, c.flags))
-            .collect();
-        assert_eq!(
-            got,
-            [(1, SEND_BUFFER as i32, 0), (2, 0, F_PROGRESS | F_WAITED)]
-        );
-        assert_eq!(b.take_sent(fd).len(), SEND_BUFFER);
-        b.poll(&mut out).unwrap();
-        assert_eq!(
-            out[2],
-            Completion {
-                user_data: 2,
-                result: 4,
-                flags: F_WAITED
-            }
-        );
-    }
-
     #[test]
     #[should_panic(expected = "submit after drain")]
     fn submit_after_drain_panics() {

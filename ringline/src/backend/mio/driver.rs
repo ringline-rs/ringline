@@ -191,7 +191,8 @@ pub(crate) struct InFlightSend {
     pub(crate) partial: bool,
     /// The send waited for room in the socket and its entries are marked
     /// (`Driver::mark_stopped`): it was still in flight after a backend wait
-    /// that followed its submission, or completed with `F_WAITED`.
+    /// that followed its submission, or a completion of it, progress or
+    /// final, carried `F_WAITED`.
     pub(crate) waited: bool,
 }
 
@@ -3921,6 +3922,52 @@ pub(crate) mod tests {
             .read_exact(&mut got)
             .expect("the client reads all three");
         assert_eq!(&got, b"headtailmore");
+    }
+
+    /// A final completion's `F_WAITED` says the socket was full at some
+    /// point, not where, so it marks nothing more once a progress
+    /// completion has marked the operation: the send queued after that
+    /// stop stays unmarked. The final completion is fed by hand, so the
+    /// test ends without pumping the backend, whose own completion for the
+    /// operation would name a freed slot.
+    #[test]
+    fn a_final_completion_after_a_stop_marks_no_later_send() {
+        let config = test_config();
+        let (mut driver, _wake) = test_driver(&config);
+        let (conn_index, _client) = attach_conn(&mut driver);
+        let idx = conn_index as usize;
+        let conn = token(&driver, conn_index);
+        let ids = bounded_ids(3);
+        driver
+            .make_ctx()
+            .send_awaited(conn, b"head", ids[0])
+            .expect("queued");
+        driver
+            .make_ctx()
+            .send_awaited(conn, b"tail", ids[1])
+            .expect("queued");
+        driver.submit_dirty_sends();
+        let SendSide::Send { slot } = driver.backend_conns[idx].send else {
+            panic!("a SendV in flight");
+        };
+        use crate::backend::completion_backend::{F_PROGRESS, F_WAITED};
+        assert!(
+            driver
+                .complete_send(slot, 2, F_PROGRESS | F_WAITED)
+                .is_none()
+        );
+        assert_eq!(driver.room_waited_sends, ids[..2]);
+        driver
+            .make_ctx()
+            .send_awaited(conn, b"more", ids[2])
+            .expect("queued");
+        assert!(driver.complete_send(slot, 8, F_WAITED).is_none());
+        assert_eq!(take_completions(&mut driver).len(), 2);
+        assert_eq!(
+            driver.room_waited_sends,
+            ids[..2],
+            "the third is not marked"
+        );
     }
 
     /// Batching: 20000 awaited sends queued at once go out 1024 to a
