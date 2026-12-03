@@ -49,6 +49,15 @@ const CHUNK: usize = 16 * 1024;
 /// Holds one TLS record.
 const SLOT: u32 = 32 * 1024;
 const CONNS: usize = 16;
+/// Peers of the tests that stall a payload larger than a socket can buffer.
+/// Four keep a TLS test's records within `config(4096)`'s pool.
+const LARGE_CONNS: usize = 4;
+/// A payload no loopback connection can buffer with a peer that does not
+/// read. macOS grows a socket's send and receive buffers to
+/// `net.inet.tcp.autosndbufmax` and `autorcvbufmax`, 4 MiB each by default,
+/// so a 4 MiB payload can be written in full before the peer reads, and the
+/// send then finishes inside the test's check that none has.
+const LARGE: usize = 12 << 20;
 
 const SINGLE_SLOT: u8 = 0;
 const SPANS_SLOTS: u8 = 1;
@@ -254,9 +263,9 @@ impl<const MODE: u8> AsyncEventHandler for SendOnByte<MODE> {
     }
 }
 
-/// `CONNS` half-closed peers stall `len` bytes each, with no thread, and every
+/// `conns` half-closed peers stall `len` bytes each, with no thread, and every
 /// byte arrives once they read.
-fn stalled_peers_hold_no_thread<H: AsyncEventHandler>(config: Config, len: usize) {
+fn stalled_peers_hold_no_thread<H: AsyncEventHandler>(config: Config, conns: usize, len: usize) {
     let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     reset(len);
     let (runtime, handles) = RinglineBuilder::new(config)
@@ -264,7 +273,7 @@ fn stalled_peers_hold_no_thread<H: AsyncEventHandler>(config: Config, len: usize
         .launch::<H>()
         .expect("launch");
     let addr = runtime.bound_addr().expect("bound address");
-    let mut peers: Vec<TcpStream> = (0..CONNS).map(|_| connect(addr)).collect();
+    let mut peers: Vec<TcpStream> = (0..conns).map(|_| connect(addr)).collect();
     for peer in &mut peers {
         peer.write_all(b"go").unwrap();
         peer.shutdown(Shutdown::Write).unwrap();
@@ -278,7 +287,7 @@ fn stalled_peers_hold_no_thread<H: AsyncEventHandler>(config: Config, len: usize
     for peer in &mut peers {
         read_payload(peer, len, "half-closed peer");
     }
-    wait_for_done(CONNS);
+    wait_for_done(conns);
     drop(peers);
     stop(&runtime, handles);
 }
@@ -329,18 +338,18 @@ fn a_fin_during_a_single_slot_send_holds_no_thread() {
 
 #[test]
 fn coalesced_sends_to_half_closed_peers_hold_no_thread() {
-    stalled_peers_hold_no_thread::<SendAfterFin<SPANS_SLOTS>>(config(4096), 4 << 20);
+    stalled_peers_hold_no_thread::<SendAfterFin<SPANS_SLOTS>>(config(4096), LARGE_CONNS, LARGE);
 }
 
 #[test]
 fn guard_sends_to_half_closed_peers_hold_no_thread() {
-    stalled_peers_hold_no_thread::<SendAfterFin<GUARD>>(config(64), 8 << 20);
+    stalled_peers_hold_no_thread::<SendAfterFin<GUARD>>(config(64), LARGE_CONNS, LARGE);
 }
 
 #[test]
 fn tls_sends_to_half_closed_peers_hold_no_thread() {
     let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let len = 4 << 20;
+    let len = LARGE;
     reset(len);
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
     let key = PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
@@ -363,7 +372,7 @@ fn tls_sends_to_half_closed_peers_hold_no_thread() {
             .with_root_certificates(roots)
             .with_no_client_auth(),
     );
-    let mut peers: Vec<_> = (0..CONNS)
+    let mut peers: Vec<_> = (0..LARGE_CONNS)
         .map(|_| {
             let name: ServerName<'_> = "localhost".try_into().unwrap();
             let mut tls = rustls::ClientConnection::new(client.clone(), name).unwrap();
@@ -385,7 +394,7 @@ fn tls_sends_to_half_closed_peers_hold_no_thread() {
     for (tls, tcp) in &mut peers {
         read_payload(&mut rustls::Stream::new(tls, tcp), len, "TLS peer");
     }
-    wait_for_done(CONNS);
+    wait_for_done(LARGE_CONNS);
     drop(peers);
     stop(&runtime, handles);
 }
