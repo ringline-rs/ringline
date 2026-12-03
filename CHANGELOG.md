@@ -623,30 +623,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   host. Threads and processes started from a closure inherit `SCHED_BATCH`
   where they inherited `SCHED_IDLE`.
 
-- mio: a TLS connection's close waits for its close_notify alert. Once the
-  connection's queued sends are written, the alert is queued as a send, and
-  the close finishes when it is written or when the close's 5 s deadline
-  passes (set when the alert is queued, if the close had none); an alert
-  not written by then is dropped and the connection closes with a
-  FIN. Before, the worker wrote the alert once, without waiting, and a
-  socket without room dropped it. A close before the TLS handshake
-  completed or after a TLS encrypt error that has sends left when its 5 s
-  bound passes now resets the connection and fails those sends with
-  `ConnectionAborted`; before, the worker made one more non-blocking write
-  of what was queued and closed with a FIN. No alert is sent after
-  `shutdown_write`, after `abort`, or after a send failed. A TLS send made
-  after the alert is queued returns `NotConnected`, as on io_uring;
-  before, it went out ahead of the alert. mio queues the alert once the
-  sends queued before it are written, so a send made after `close()`
-  before then is still accepted and goes out ahead of the alert; a bounded
-  send (`send_admitted`, `send_backpressured`, `submit_batch_admitted`)
-  still waiting for send-pool capacity when the alert is queued fails with
-  `NotConnected`.
-- mio: a connection has one write in progress at a time, of up to 1024
-  queued sends; sends queued meanwhile go in the next write, once every
-  byte of the current one is in the socket. At worker exit, the queued
-  sends the sockets have room for are written before the connections
-  close.
+- **Breaking:** mio: a TLS send made after the connection's close_notify
+  alert is queued returns `NotConnected`, as on io_uring. Before, it went out
+  ahead of the alert. The alert is queued once the sends made before the
+  close are written, so a send made after `close()` and before then is still
+  accepted and goes out ahead of the alert. A bounded send (`send_admitted`,
+  `send_backpressured`, `submit_batch_admitted`) still waiting for send-pool
+  capacity when the alert is queued also fails with `NotConnected`.
+- **Breaking:** mio: a TLS connection closed before its handshake completed,
+  or after a TLS encrypt error, whose sends are not all written within 5 s
+  is reset, and the sends left fail with `ConnectionAborted`. Before, the
+  worker made one more non-blocking write of them and closed with a FIN.
+- mio: a TLS connection's close waits up to 5 s for its close_notify alert
+  to be written. An alert not written by then is dropped and the connection
+  closes with a FIN. Before, the worker wrote the alert once without
+  waiting, and a socket without room dropped it. No alert is sent after
+  `shutdown_write`, after `abort`, or after a send failed.
+- mio: at worker exit, the queued sends the sockets have room for are
+  written before the connections close.
 
 - **Breaking:** mio: a plaintext TCP or Unix connection reads only while a
   read is parked (`with_data`, `with_bytes`, `recv_ready`, a `ConnStream`
