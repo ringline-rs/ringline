@@ -1195,7 +1195,7 @@ impl ConnCtx {
         &self,
         f: F,
     ) -> Option<ParseResult> {
-        with_state(|driver, _executor| {
+        try_with_state(|driver, _executor| {
             // A stale handle must not read the slot's new occupant — this both
             // hands the caller another connection's bytes and advances that
             // connection's accumulator past them. See #429.
@@ -1225,6 +1225,7 @@ impl ConnCtx {
             arrival_settle(driver, self.conn_index, before, true);
             Some(result)
         })
+        .flatten()
     }
 
     // ── Send from the accumulator ────────────────────────────────────
@@ -1679,35 +1680,38 @@ impl ConnCtx {
 
     /// See [`Connection::listener`].
     pub(crate) fn listener(&self) -> Option<crate::ListenerId> {
-        with_state(|driver, _| {
+        try_with_state(|driver, _| {
             let conn = driver.connections.get(self.conn_index)?;
             if conn.generation != self.generation {
                 return None;
             }
             conn.listener
         })
+        .flatten()
     }
 
     /// See [`Connection::peer_addr`].
     pub(crate) fn peer_addr(&self) -> Option<crate::connection::PeerAddr> {
-        with_state(|driver, _| {
+        try_with_state(|driver, _| {
             let conn = driver.connections.get(self.conn_index)?;
             if conn.generation != self.generation {
                 return None;
             }
             conn.peer_addr.clone()
         })
+        .flatten()
     }
 
     /// See [`Connection::is_outbound`].
     pub(crate) fn is_outbound(&self) -> bool {
-        with_state(|driver, _| {
+        try_with_state(|driver, _| {
             driver
                 .connections
                 .get(self.conn_index)
                 .map(|cs| cs.generation == self.generation && cs.outbound)
                 .unwrap_or(false)
         })
+        .unwrap_or(false)
     }
 
     /// See [`Connection::is_alive`].
@@ -3306,6 +3310,9 @@ impl Connection {
     }
 
     /// Access peer address.
+    ///
+    /// With no worker running on the calling thread (a `Drop` that runs when a
+    /// worker drops its tasks at exit), it returns `None`.
     pub fn peer_addr(&self) -> Option<crate::connection::PeerAddr> {
         self.tx.peer_addr()
     }
@@ -3315,11 +3322,17 @@ impl Connection {
     /// A runtime can bind several listeners and they all feed the same
     /// `on_accept`; this is how a handler tells them apart. Ids follow
     /// `bind()` call order — see [`ListenerId`](crate::ListenerId).
+    ///
+    /// With no worker running on the calling thread (a `Drop` that runs when a
+    /// worker drops its tasks at exit), it returns `None`.
     pub fn listener(&self) -> Option<crate::ListenerId> {
         self.tx.listener()
     }
 
     /// Check if this connection is outbound (initiated via connect).
+    ///
+    /// With no worker running on the calling thread (a `Drop` that runs when a
+    /// worker drops its tasks at exit), it returns `false`.
     pub fn is_outbound(&self) -> bool {
         self.tx.is_outbound()
     }
@@ -3397,6 +3410,9 @@ impl Connection {
 
     /// Non-blocking accumulator access. Calls `f` with buffered data if any,
     /// returning `Some(result)`. Returns `None` if the accumulator is empty.
+    ///
+    /// With no worker running on the calling thread (a `Drop` that runs when a
+    /// worker drops its tasks at exit), it returns `None` without calling `f`.
     pub fn try_with_data<F: FnOnce(&[u8]) -> ParseResult>(&mut self, f: F) -> Option<ParseResult> {
         self.rx.as_conn_ref().try_with_data(f)
     }

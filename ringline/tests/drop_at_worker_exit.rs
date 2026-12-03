@@ -1,9 +1,10 @@
 #![allow(clippy::manual_async_fn)]
-//! A `Drop` that calls `send`, `shutdown_write` or `eof_truncated` on a
-//! connection must not panic when the worker drops its tasks at exit (F24,
+//! A `Drop` that calls `send`, `shutdown_write`, `eof_truncated` or the
+//! connection's accessors must not panic when the worker drops its tasks at exit (F24,
 //! D14 of `docs/journal/2026-11-send-recv-paradigms-audit.md`). Those calls
-//! need the worker's driver, which does not exist at that point; they return
-//! `NotConnected`, do nothing, and return `false`.
+//! need the worker's driver, which does not exist at that point; `send`
+//! returns `NotConnected`, `shutdown_write` does nothing, and the others
+//! return `false` or `None`.
 //!
 //! Its own test binary: the handler reports through the statics below.
 
@@ -25,6 +26,9 @@ static SEND_PARTS: AtomicU8 = AtomicU8::new(0);
 static SHUTDOWN_RETURNED: AtomicBool = AtomicBool::new(false);
 /// 0 unset, 1 false, 2 true.
 static EOF_TRUNCATED: AtomicU8 = AtomicU8::new(0);
+/// Set once `peer_addr`, `listener`, `is_outbound` and `try_with_data`
+/// returned `None`, `None`, `false` and `None`.
+static ACCESSORS_EMPTY: AtomicBool = AtomicBool::new(false);
 
 fn classify<T>(r: io::Result<T>) -> u8 {
     match r {
@@ -48,6 +52,14 @@ impl Drop for UsesConnOnDrop {
         SHUTDOWN_RETURNED.store(true, Ordering::SeqCst);
         let t = self.0.eof_truncated();
         EOF_TRUNCATED.store(if t { 2 } else { 1 }, Ordering::SeqCst);
+        let empty = self.0.peer_addr().is_none()
+            && self.0.listener().is_none()
+            && !self.0.is_outbound()
+            && self
+                .0
+                .try_with_data(|_| ringline::ParseResult::Consumed(0))
+                .is_none();
+        ACCESSORS_EMPTY.store(empty, Ordering::SeqCst);
         DROPPED.store(true, Ordering::SeqCst);
     }
 }
@@ -104,4 +116,8 @@ fn connection_calls_in_a_drop_at_worker_exit_do_not_panic() {
     );
     assert!(SHUTDOWN_RETURNED.load(Ordering::SeqCst));
     assert_eq!(EOF_TRUNCATED.load(Ordering::SeqCst), 1, "eof_truncated");
+    assert!(
+        ACCESSORS_EMPTY.load(Ordering::SeqCst),
+        "peer_addr, listener, is_outbound, try_with_data"
+    );
 }

@@ -1061,8 +1061,12 @@ rustdocs say so. `tests/drop_at_worker_exit.rs` drops a task whose `Drop`
 calls `send`, `send_parts().build`, `shutdown_write` and `eof_truncated`; it
 fails with "called outside executor" with the change reverted (mio, run
 once). The io_uring arms are the same edits and were not built here.
-`close`, `abort`, `is_alive`, `peer_closed` and `is_recv_direct` already used
-`try_with_state`.
+`try_with_data`, `peer_addr`, `listener` and `is_outbound` had the same
+panic and now return `None`, `None`, `None` and `false` there; the test calls
+them too. `close`, `abort`, `is_alive`, `peer_closed` and `is_recv_direct`
+already used `try_with_state`. Not changed: UDP `send_to`, the NVMe
+functions, `spawn_with_handle` and `TaskId::cancel` still call
+`with_state`.
 
 ### F25 — Two UDP unit tests assert nothing (tests). Confirmed (mutation).
 
