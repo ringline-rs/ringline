@@ -657,6 +657,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   instead of a pipe, so each worker holds two descriptors fewer (the pipe's
   ends), and the worker makes no `read()` per wake on epoll or kqueue.
   `Runtime::worker_wake_handle` is unchanged.
+- mio: a UDP socket reads one datagram per pass of the worker's loop, where
+  it read every waiting datagram on each readable event. Datagrams beyond
+  `udp_recv_queue_capacity` are still dropped and counted. The receive
+  buffer is 64 KiB per socket, allocated at launch, instead of on the stack.
+- mio: `SendHalf::send_buffer_size` resolves in the worker's next pass,
+  where it resolved on its first poll; the value is still read from the
+  socket when the future is first polled.
 
 - **Breaking:** mio: a plaintext TCP or Unix connection reads only while a
   read is parked (`with_data`, `with_bytes`, `recv_ready`, a `ConnStream`
