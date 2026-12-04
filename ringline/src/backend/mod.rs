@@ -25,7 +25,10 @@ pub(crate) use sockaddr::unix_path_to_sockaddr;
 pub(crate) mod uring;
 
 #[cfg(has_io_uring)]
-pub(crate) use uring::driver::Driver;
+pub(crate) use uring::ctx::DriverCtx;
+/// The driver this build runs: the io_uring driver.
+#[cfg(has_io_uring)]
+pub(crate) type ActiveDriver = uring::driver::Driver;
 #[cfg(has_io_uring)]
 pub(crate) use uring::event_loop::AsyncEventLoop;
 #[cfg(has_io_uring)]
@@ -39,6 +42,9 @@ pub(crate) use uring::ring::Ring;
 pub(crate) mod portable;
 
 #[cfg(not(has_io_uring))]
-pub(crate) use self::portable::driver::Driver;
+pub(crate) use self::portable::ctx::DriverCtx;
+/// The driver this build runs: the portable (mio) driver.
+#[cfg(not(has_io_uring))]
+pub(crate) type ActiveDriver = self::portable::driver::Driver;
 #[cfg(not(has_io_uring))]
 pub(crate) use self::portable::event_loop::AsyncEventLoop;

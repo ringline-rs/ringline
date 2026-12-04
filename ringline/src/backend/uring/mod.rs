@@ -2,6 +2,7 @@ pub(crate) mod abi;
 #[cfg(test)]
 mod close_tests;
 pub(crate) mod connect_deadlines;
+pub(crate) mod ctx;
 pub(crate) mod driver;
 pub(crate) mod engine;
 pub(crate) mod event_loop;

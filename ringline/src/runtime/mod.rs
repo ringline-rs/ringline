@@ -562,7 +562,7 @@ pub(crate) fn defer_release(orphan: Orphan) {
 
 /// Release what futures dropped outside the executor queued with
 /// [`defer_release`].
-pub(crate) fn release_orphans(driver: &mut crate::backend::Driver, executor: &mut Executor) {
+pub(crate) fn release_orphans(driver: &mut crate::backend::ActiveDriver, executor: &mut Executor) {
     let orphans = ORPHANS.with(|orphans| std::mem::take(&mut *orphans.borrow_mut()));
     for orphan in orphans {
         match orphan {
