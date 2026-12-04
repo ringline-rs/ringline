@@ -157,7 +157,8 @@ never runs on the event loop after startup. The region is divided into
 fixed-size slots.
 
 `launch` checks `RLIMIT_MEMLOCK` before it spawns workers
-(`ensure_memlock_limit` and `memlock_required` in `ringline/src/worker.rs`),
+(`ensure_memlock_limit` in `ringline/src/backend/uring/launch.rs`, and
+`memlock_required` in `ringline/src/memlock.rs`),
 on io_uring builds only and not for a process with `CAP_IPC_LOCK`, and counts
 `registered_regions` and, on a kernel that charges them (see
 `ringline/src/memlock.rs`), the ring and provided buffer rings. A region

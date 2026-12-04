@@ -27,13 +27,13 @@ fn main() {
 /// `IORING_OP_FIXED_FD_INSTALL` (6.8). `IORING_SETUP_DEFER_TASKRUN` and
 /// `IORING_OP_SENDMSG_ZC` are 6.1; multishot recv, provided buffers and
 /// `SINGLE_ISSUER` are 6.0. Launch refuses a running kernel below 6.8 the
-/// same way (`worker::check_kernel_floor`).
+/// same way (`backend::uring::launch::check_kernel_floor`).
 ///
 /// On a Linux build host this reads the host's kernel, which may differ from
 /// the target's: a 6.1 host builds mio even for a 6.8 target. When the file
 /// cannot be read (a non-Linux host, or `/proc` not mounted) the cfg is
 /// emitted, and launch refuses a target kernel below the floor
-/// (`worker::check_kernel_floor`).
+/// (`backend::uring::launch::check_kernel_floor`).
 fn kernel_version_sufficient() -> bool {
     let Ok(release) = std::fs::read_to_string("/proc/sys/kernel/osrelease") else {
         // Not on Linux (cross-compile from macOS) or /proc not mounted.
