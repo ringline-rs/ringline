@@ -2004,7 +2004,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   prefaulted pool, resident in full either way, keeps huge pages. On Unix the
   pool is an anonymous mapping of its own, so the advice covers no other
   memory, and a pool that is not prefaulted has no resident page until a
-  send writes it (#PRNUM). Every 0.6 release took the pool from the heap,
+  send writes it (#1059). Every 0.6 release took the pool from the heap,
   where a 16 MiB pool allocated over freed memory could be written, and so
   resident, at creation.
 - A connection slot no longer holds a recv accumulator allocation while no
