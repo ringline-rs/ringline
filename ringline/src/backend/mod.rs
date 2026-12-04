@@ -33,6 +33,8 @@ pub(crate) use uring::ctx::DriverCtx;
 #[cfg(has_io_uring)]
 pub(crate) type ActiveDriver = uring::driver::Driver;
 #[cfg(has_io_uring)]
+pub use uring::conn_io::ForwardFuture;
+#[cfg(has_io_uring)]
 pub(crate) use uring::event_loop::AsyncEventLoop;
 #[cfg(has_io_uring)]
 pub(crate) use uring::provided::ProvidedBufRing;
@@ -49,5 +51,7 @@ pub(crate) use self::portable::ctx::DriverCtx;
 /// The driver this build runs: the portable (mio) driver.
 #[cfg(not(has_io_uring))]
 pub(crate) type ActiveDriver = self::portable::driver::Driver;
+#[cfg(not(has_io_uring))]
+pub use self::portable::conn_io::ForwardFuture;
 #[cfg(not(has_io_uring))]
 pub(crate) use self::portable::event_loop::AsyncEventLoop;

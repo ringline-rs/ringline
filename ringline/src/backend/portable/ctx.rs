@@ -486,6 +486,33 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
         ))
     }
 
+    /// Every batch is gathered into one copy.
+    #[inline]
+    fn batch_zero_copy(&self, _conn_index: u32) -> bool {
+        false
+    }
+
+    /// Zero-copy batches need the io_uring driver: this driver refuses them.
+    fn batch_zero_copy_slots(&self, _parts: &[crate::handler::SendPart<'_>]) -> io::Result<usize> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "zero-copy sends are not supported on this backend",
+        ))
+    }
+
+    /// Zero-copy batches need the io_uring driver: this driver refuses them.
+    fn submit_batch_zero_copy(
+        &mut self,
+        _conn: ConnId,
+        _parts: &mut Vec<crate::handler::SendPart<'_>>,
+        _id: crate::runtime::send_completion::SendId,
+    ) -> io::Result<usize> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "zero-copy sends are not supported on this backend",
+        ))
+    }
+
     fn send_inner(
         &mut self,
         conn: ConnId,

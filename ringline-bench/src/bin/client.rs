@@ -95,6 +95,12 @@ struct Args {
     /// only)
     #[arg(long, default_value_t = false)]
     tls: bool,
+
+    /// The ringline client's TLS handshake timeout in seconds (at most 60);
+    /// unset keeps ringline's default of 10. A connect whose handshake has
+    /// not completed by then fails. (ringline client only)
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=60))]
+    tls_handshake_timeout: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -189,6 +195,7 @@ fn main() {
         open,
         args.conn_chunk_size,
         args.tls,
+        args.tls_handshake_timeout.map(Duration::from_secs),
     );
 
     let report = ClientReport {

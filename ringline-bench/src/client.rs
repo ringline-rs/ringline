@@ -305,6 +305,9 @@ mod ringline_client {
         /// Connect with TLS, accepting any server certificate (bench-server
         /// generates a self-signed one at startup).
         pub tls: bool,
+        /// The client runtime's `tls_handshake_timeout`; `None` keeps
+        /// ringline's default.
+        pub tls_handshake_timeout: Option<std::time::Duration>,
         /// Connections whose task did not start or that failed to connect,
         /// including a failed TLS handshake.
         pub connect_failures: Arc<AtomicU64>,
@@ -663,6 +666,7 @@ mod ringline_client {
                 msg_size.saturating_mul(state.depth.max(1))
             };
             let tls = state.tls;
+            let tls_handshake_timeout = state.tls_handshake_timeout;
             // The most connections one worker owns: `on_start` hands
             // workers chunks of `conn_chunk_size` in turn, so none gets more
             // than ceil(clients / (workers x chunk)) chunks.
@@ -729,6 +733,9 @@ mod ringline_client {
             if tls {
                 builder = builder.tls_client(no_verify_tls_config());
             }
+            if let Some(timeout) = tls_handshake_timeout {
+                builder = builder.tls_handshake_timeout(timeout);
+            }
             let config = builder.build().expect("valid config");
 
             // Client-only mode: no bind address.
@@ -778,6 +785,7 @@ pub fn run_bench(
     open: Option<OpenLoop>,
     conn_chunk_size: usize,
     tls: bool,
+    tls_handshake_timeout: Option<Duration>,
 ) -> BenchResult {
     assert!(
         ringline_client || !tls,
@@ -802,6 +810,7 @@ pub fn run_bench(
             open,
             conn_chunk_size,
             tls,
+            tls_handshake_timeout,
         )
     } else {
         run_bench_tokio(
@@ -954,6 +963,7 @@ fn run_bench_ringline(
     open: Option<OpenLoop>,
     conn_chunk_size: usize,
     tls: bool,
+    tls_handshake_timeout: Option<Duration>,
 ) -> BenchResult {
     let histograms = Arc::new(Mutex::new(Vec::new()));
     let svc = Arc::new(Mutex::new(Vec::new()));
@@ -976,6 +986,7 @@ fn run_bench_ringline(
         svc: svc.clone(),
         lag: lag.clone(),
         tls,
+        tls_handshake_timeout,
         connect_failures: connect_failures.clone(),
     });
 
