@@ -38,7 +38,7 @@ pub static RECV_RING: ShardedCounterGroup = ShardedCounterGroup::new(recv_ring::
 pub static RECV_DIRECT: ShardedCounterGroup = ShardedCounterGroup::new(recv_direct::COUNT);
 
 #[metric(name = "ringline/udp", description = "UDP counters")]
-pub static UDP: ShardedCounterGroup = ShardedCounterGroup::new(4);
+pub static UDP: ShardedCounterGroup = ShardedCounterGroup::new(5);
 
 /// Why a started park did not complete (tier 3, #443).
 ///
@@ -511,6 +511,10 @@ pub mod udp {
     /// (`pool::BUFFER_RING_EMPTY`), and the kernel drops what does not fit in
     /// the receive buffer, which this counter does not see.
     pub const DATAGRAMS_DROPPED: usize = 3;
+    /// Receive errors that delayed the socket's next receive by
+    /// `UDP_RECV_RETRY` (io_uring only): an errno that is not a one-shot
+    /// ICMP error, or an end that follows `MAX_DRAIN_ERRORS` ends in a row.
+    pub const RECV_DELAYED: usize = 4;
 }
 
 /// Initialize per-entry metadata (labels) for all counter groups.
@@ -724,6 +728,7 @@ pub fn init_metadata() {
         "op".into(),
         "datagrams_dropped".into(),
     );
+    UDP.insert_metadata(udp::RECV_DELAYED, "op".into(), "recv_delayed".into());
 }
 
 #[cfg(test)]
@@ -813,6 +818,7 @@ mod tests {
             udp::DATAGRAMS_SENT,
             udp::SEND_ERRORS,
             udp::DATAGRAMS_DROPPED,
+            udp::RECV_DELAYED,
         ] {
             assert!(UDP.increment(idx), "UDP[{idx}] out of bounds");
         }

@@ -402,15 +402,7 @@ fn backend_limits(config: &Config) -> Limits {
 /// and a GRO-coalesced one.
 const UDP_RECV_LEN: usize = 1 << 16;
 
-/// How long a UDP socket waits before its next receive after an error for
-/// which the event loop's `udp_drain_action` returns `Stop`, or after the
-/// backend refused the receive. A `RecvFrom` armed at once would make the
-/// failing call again on every pass of the loop.
-pub(crate) const UDP_RECV_RETRY: std::time::Duration = std::time::Duration::from_millis(10);
-
-/// The shortest interval between two logged receive failures of one UDP
-/// socket.
-const UDP_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+pub(crate) use crate::backend::udp_drain::{UDP_LOG_INTERVAL, UDP_RECV_RETRY};
 
 /// A bound UDP socket registered with the worker's backend, and the memory
 /// its `RecvFrom` names. Boxed, so the addresses stay put while the
