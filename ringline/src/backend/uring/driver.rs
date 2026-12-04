@@ -36,6 +36,14 @@ pub(crate) struct UdpSendSlot {
     /// `send_to_gso` is used. Heap-stable so the kernel's view (via
     /// `msg_control`) stays valid until the CQE arrives.
     pub send_cmsg_buf: Box<[u8; UDP_GSO_CMSG_LEN]>,
+    /// Whether the datagram in this slot has been sent a second time after
+    /// a one-shot ICMP error on a connected socket (`resend_udp_send`).
+    /// Cleared when `udp_send_to` takes the slot.
+    pub resent: bool,
+    /// Buffer address and length of a `Send` (connected fast path) in
+    /// flight on this slot, which a resend needs. The address is the copy
+    /// pool slot, which stays held until the last attempt completes.
+    pub fast_buf: (usize, u32),
 }
 
 /// Size of the per-slot control-message buffer used for
@@ -1074,6 +1082,11 @@ pub(crate) struct Driver {
     /// them again after each wait, and the wait is bounded by the next retry
     /// (`push_retry`).
     pub(crate) recv_arm_retries: Vec<(u32, u32, Option<usize>)>,
+    /// UDP sends on connected sockets that completed with a one-shot ICMP
+    /// errno and whose second push the ring refused, by user_data. Each
+    /// still holds its send slot and copy-pool slot. `retry_udp_resends`
+    /// pushes them again after each wait, under the same backoff.
+    pub(crate) udp_resend_retries: Vec<UserData>,
     /// The wait between retries of the entries on `recv_arm_retries`,
     /// `pending_send_retries` and `pending_resubmit_retries`
     /// (`after_push_retries`).
@@ -1610,6 +1623,7 @@ impl Driver {
             defer_recv_arm: config.defer_recv_arm,
             deferred_recv_arms: Vec::new(),
             recv_arm_retries: Vec::new(),
+            udp_resend_retries: Vec::new(),
             push_retry: PushRetryBackoff::default(),
             udp_batch_recv_at: std::time::Instant::now(),
             tick_interval: (config.tick_timeout_us > 0)
@@ -1950,6 +1964,7 @@ impl Driver {
     /// (`Ring::disk_retries_pending`).
     pub(crate) fn push_retries_pending(&self) -> usize {
         self.recv_arm_retries.len()
+            + self.udp_resend_retries.len()
             + self.pending_send_retries.len()
             + self.pending_resubmit_retries.len()
             + self
@@ -3430,6 +3445,8 @@ impl Driver {
                 send_iov,
                 send_msghdr,
                 send_cmsg_buf,
+                resent: false,
+                fast_buf: (0, 0),
             });
         }
         let send_slots_box = slots.into_boxed_slice();
@@ -3524,6 +3541,7 @@ impl Driver {
         };
 
         let fd_index = self.udp_sockets[idx].fd_index;
+        self.udp_sockets[idx].send_slots[slot_idx as usize].resent = false;
 
         // Fast path: if the socket is connect(2)ed to this peer and there is
         // no GSO segmenting, skip msghdr setup and submit the lighter `Send`
@@ -3538,6 +3556,7 @@ impl Driver {
         if use_send_fast_path {
             let payload = encode_udp_send_payload(slot_idx, pool_slot);
             let ud = UserData::encode(OpTag::SendUdp, udp_index, payload);
+            self.udp_sockets[idx].send_slots[slot_idx as usize].fast_buf = (ptr as usize, len);
             return match self.ring.submit_send_udp(fd_index, ptr, len, ud) {
                 Ok(()) => {
                     crate::metrics::UDP.increment(crate::metrics::udp::DATAGRAMS_SENT);
@@ -3600,6 +3619,30 @@ impl Driver {
                 self.udp_sockets[idx].send_freelist.push(slot_idx);
                 Err(crate::error::UdpSendError::SubmissionQueueFull)
             }
+        }
+    }
+
+    /// Push the send `ud` (a `SendUdp` or `SendMsgUdp` user_data) again from
+    /// its send slot, which still holds the datagram and its copy-pool slot.
+    /// Returns whether the ring took it.
+    pub(crate) fn push_udp_send(&mut self, ud: UserData) -> bool {
+        let udp_index = ud.conn_index();
+        let (slot_idx, _) = decode_udp_send_payload(ud.payload());
+        let Some(sock) = self.udp_sockets.get(udp_index as usize) else {
+            return true;
+        };
+        let Some(slot) = sock.send_slots.get(slot_idx as usize) else {
+            return true;
+        };
+        let fd_index = sock.fd_index;
+        if ud.tag() == OpTag::SendUdp {
+            let (ptr, len) = slot.fast_buf;
+            self.ring
+                .submit_send_udp(fd_index, ptr as *const u8, len, ud)
+                .is_ok()
+        } else {
+            let msghdr = &*slot.send_msghdr as *const libc::msghdr;
+            self.ring.submit_sendmsg(fd_index, msghdr, ud).is_ok()
         }
     }
 

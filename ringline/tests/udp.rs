@@ -2960,11 +2960,17 @@ fn udp_connected_bind_with_gro_receives_after_peer_was_unreachable() {
 }
 
 /// Sending to a peer whose port was unreachable succeeds, as it does on an
-/// unconnected socket. The worker sends the
-/// probes without yielding, so the second finds the first's ICMP error still
-/// pending: a send path that mishandles it returns `ECONNREFUSED` for the second
-/// probe on mio, or fails a send completion on io_uring (counted as
-/// `SEND_ERRORS`). On io_uring that probe is dropped, not resent.
+/// unconnected socket. The worker sends the probes without yielding, so the
+/// second finds the first's ICMP error still pending. On mio the inline
+/// `sendto` fails with it and is retried, so the call returns `Ok`. On
+/// io_uring `send_to` returns `Ok` at submission, so the result cannot show
+/// the send's fate: the send completes with the pending errno and the worker
+/// sends the datagram again from its slot. A resend that succeeds is not a
+/// send error, so `SEND_ERRORS` stays 0 on both backends; without the resend
+/// the failed completion is counted once.
+///
+/// The peer's port is unreachable for the whole run (it is connected to a
+/// decoy), so the test cannot read the resent datagram at the peer.
 #[test]
 fn udp_connected_bind_sends_after_peer_was_unreachable() {
     let _guard = UDP_SLOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -2976,20 +2982,11 @@ fn udp_connected_bind_sends_after_peer_was_unreachable() {
         .value(ringline::metrics::udp::SEND_ERRORS)
         .unwrap_or(0);
     assert_eq!(results, vec!["Ok(())", "Ok(())"]);
-    // `send_to` returns `Ok` once the datagram is queued on io_uring, so the
-    // return value cannot show what the send did with the pending error. The
-    // completion can: the kernel fails the second probe's send with
-    // `ECONNREFUSED`, and the worker counts it and drops that probe. The mio
-    // backend sends again after the error (checked above through the result
-    // of its inline `sendto`) and counts none.
-    #[cfg(has_io_uring)]
     assert_eq!(
         after - before,
-        1,
-        "the second probe's send should fail once"
+        0,
+        "no send should fail: the pending error belongs to the first probe"
     );
-    #[cfg(not(has_io_uring))]
-    assert_eq!(after - before, 0, "no send should fail");
 }
 
 // ── Moving a half after an abandoned receive ───────────────────────────

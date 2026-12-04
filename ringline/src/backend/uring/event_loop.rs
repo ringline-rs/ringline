@@ -627,6 +627,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             self.drain_disconnect_retries();
             self.drain_send_pollout_retries();
             self.retry_recv_arms();
+            self.retry_udp_resends();
             self.driver.ring.retry_disk_pushes();
             self.retry_connects(std::time::Instant::now());
             // Set the wait before the next retry of what the ring refused
@@ -1923,6 +1924,20 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         });
         list.append(&mut self.driver.hangup_poll_retries);
         self.driver.hangup_poll_retries = list;
+    }
+
+    /// Push the UDP resends the ring refused (`Driver::udp_resend_retries`).
+    /// A push refused again stays on the list.
+    fn retry_udp_resends(&mut self) {
+        if self.driver.udp_resend_retries.is_empty() {
+            return;
+        }
+        let list = std::mem::take(&mut self.driver.udp_resend_retries);
+        for ud in list {
+            if !self.driver.push_udp_send(ud) {
+                self.driver.udp_resend_retries.push(ud);
+            }
+        }
     }
 
     /// Arm the receives the ring refused (`Driver::recv_arm_retries`, #830).
@@ -4959,6 +4974,25 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         let (slot_idx, pool_slot) =
             crate::backend::uring::driver::decode_udp_send_payload(ud.payload());
         let idx = udp_index as usize;
+
+        // A connected socket's send that picks up an earlier datagram's
+        // pending ICMP error fails with it, as the mio backend's `sendto`
+        // does and retries once. Send this datagram again from its slot,
+        // which keeps the slot and its pool memory until the second attempt
+        // completes. A second failure is counted below.
+        if result < 0
+            && crate::backend::udp_drain::is_icmp_error(-result)
+            && let Some(sock) = self.driver.udp_sockets.get_mut(idx)
+            && sock.connected_peer.is_some()
+            && let Some(slot) = sock.send_slots.get_mut(slot_idx as usize)
+            && !slot.resent
+        {
+            slot.resent = true;
+            if !self.driver.push_udp_send(ud) {
+                self.driver.udp_resend_retries.push(ud);
+            }
+            return;
+        }
 
         self.release_pool_slot(pool_slot);
 
