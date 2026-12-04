@@ -14,9 +14,9 @@
 //! On mio, which has no io-wq, the tests that stall a send check that every
 //! byte arrives once the peer reads. Tests of io_uring mechanisms (the
 //! zero-copy send, the multishot poll, the `MSG_WAITALL` control) run on
-//! io_uring only, and so do the Unix `SHUT_RD` tests: mio's backend retries
-//! a waiting send only on a writable event, which a peer's `SHUT_RD` does
-//! not produce, and it has no send backstop.
+//! io_uring only. The Unix shutdown tests run on both backends; their
+//! expectation differs on macOS, whose kernel does not fail a write after a
+//! Unix peer's `SHUT_RD` or full shutdown.
 
 #![allow(clippy::manual_async_fn)]
 
@@ -444,8 +444,8 @@ fn a_zero_copy_send_to_a_half_closed_peer_holds_no_thread() {
 
 /// A peer that reads paces a large send, half-closed (`fin`) or not. It stops
 /// and starts the poll hundreds of times. On io_uring the time limit fails a
-/// transfer that is held to the 1 s backstop. mio has no backstop, and the
-/// limit is not checked there: on a loaded macOS host the 64 MiB transfer has
+/// transfer that is held to the 1 s backstop. On mio the limit is not
+/// checked: on a loaded macOS host the 64 MiB transfer has
 /// taken 12.9 s.
 fn paced_send_arrives_intact<H: AsyncEventHandler>(fin: bool) {
     let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -551,28 +551,125 @@ fn a_connection_with_a_multishot_poll_closes() {
 }
 
 /// A poll does not report a Unix peer's `SHUT_RD`, where a send fails `EPIPE`.
-/// The backstop finds it.
+/// On Linux the backstop finds it. On macOS a write after it returns `EAGAIN`
+/// until the peer closes, so there the send waits for the close.
 #[test]
-#[cfg(has_io_uring)]
 fn a_unix_peers_shut_rd_fails_the_send() {
-    unix_peers_shut_rd_fails_the_send(1000);
+    unix_peer_shutdown_fails_the_send(1000, Shutdown::Read);
 }
 
-/// The same with no tick: nothing but the backstop's own deadline ends the
-/// worker's wait, so the send fails only if that deadline bounds it.
+/// The same with no tick. On Linux nothing but the backstop's own deadline
+/// ends the worker's wait, so the send fails only if that deadline bounds it.
 #[test]
-#[cfg(has_io_uring)]
 fn a_unix_peers_shut_rd_fails_the_send_without_a_tick() {
-    unix_peers_shut_rd_fails_the_send(0);
+    unix_peer_shutdown_fails_the_send(0, Shutdown::Read);
 }
 
-#[cfg(has_io_uring)]
-fn unix_peers_shut_rd_fails_the_send(tick_us: u64) {
+/// A Unix peer's `shutdown(Both)` while a send waits for room fails the send
+/// with `EPIPE`, on macOS once the peer closes.
+#[test]
+fn a_unix_peers_full_shutdown_fails_the_send() {
+    unix_peer_shutdown_fails_the_send(1000, Shutdown::Both);
+}
+
+/// The same with no tick.
+#[test]
+fn a_unix_peers_full_shutdown_fails_the_send_without_a_tick() {
+    unix_peer_shutdown_fails_the_send(0, Shutdown::Both);
+}
+
+/// A TCP peer that does not read shuts down both directions while a send waits
+/// for room. macOS fails the next write with `EPIPE` (the peer's kernel resets
+/// the connection when data arrives after its `SHUT_RD`), and the error reaches
+/// the backend as an event. Linux sends nothing for `SHUT_RD`, so the peer's
+/// window stays closed and the send waits, on both backends, until the peer
+/// closes, which resets the connection because it holds unread data. Either
+/// way the send must fail, never finish, within 3 s of the close, and the
+/// test polls with deadlines, so it cannot hang the run.
+#[test]
+fn a_tcp_peers_full_shutdown_fails_the_send_by_its_close() {
+    let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    reset(LARGE);
+    let (runtime, handles) = RinglineBuilder::new(config(64))
+        .bind("127.0.0.1:0".parse().unwrap())
+        .launch::<SendOnByte<SINGLE_SLOT>>()
+        .expect("launch");
+    let mut peer = connect(runtime.bound_addr().expect("bound address"));
+    peer.write_all(b"go").unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(DONE.load(Ordering::SeqCst), 0, "the send must have stalled");
+    assert_eq!(SEND_ERRNO.load(Ordering::SeqCst), 0);
+
+    peer.shutdown(Shutdown::Both).unwrap();
+    let start = Instant::now();
+    while SEND_ERRNO.load(Ordering::SeqCst) == 0
+        && DONE.load(Ordering::SeqCst) == 0
+        && start.elapsed() < Duration::from_millis(1500)
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let after_shutdown = SEND_ERRNO.load(Ordering::SeqCst);
+    eprintln!(
+        "errno {after_shutdown} {:?} after shutdown(Both)",
+        start.elapsed()
+    );
+    if cfg!(target_vendor = "apple") {
+        assert_eq!(after_shutdown, libc::EPIPE, "macOS fails the write");
+    }
+    drop(peer);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while SEND_ERRNO.load(Ordering::SeqCst) == 0 && DONE.load(Ordering::SeqCst) == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the send neither failed nor finished within 3 s of the peer's close"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(DONE.load(Ordering::SeqCst), 0, "the send must not finish");
+    let errno = SEND_ERRNO.load(Ordering::SeqCst);
+    assert!(
+        errno == libc::EPIPE || errno == libc::ECONNRESET,
+        "the send failed with errno {errno}"
+    );
+    stop(&runtime, handles);
+}
+
+/// Fails the test unless the stalled send fails with `EPIPE` within 3 s. The
+/// test polls with that deadline, so a send that never ends fails the test
+/// instead of hanging the run.
+fn expect_epipe(what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while SEND_ERRNO.load(Ordering::SeqCst) == 0 && DONE.load(Ordering::SeqCst) == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the send neither failed nor finished within 3 s of {what}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(DONE.load(Ordering::SeqCst), 0, "the send must not finish");
+    assert_eq!(SEND_ERRNO.load(Ordering::SeqCst), libc::EPIPE);
+}
+
+/// A handler's send to a Unix peer that does not read stalls, and the peer then
+/// shuts down `how`.
+///
+/// On Linux the send must fail with `EPIPE` within 3 s, on both backends: a
+/// peer's `SHUT_RD` changes no readiness, so the send backstop finds it.
+///
+/// On macOS, a write after a Unix peer's `SHUT_RD` or full shutdown returns
+/// `EAGAIN`, and the kernel reports only end of stream (for `Both`), so the
+/// send must still wait 1.5 s after the shutdown, past one backstop retry. It
+/// must then fail with `EPIPE` within 3 s of the peer's close, which reports
+/// end of stream for writing.
+fn unix_peer_shutdown_fails_the_send(tick_us: u64, how: Shutdown) {
     use std::os::unix::net::UnixStream;
 
     let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     reset(8 << 20);
-    let dir = std::env::temp_dir().join(format!("ringline-605-{}-{tick_us}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "ringline-605-{}-{tick_us}-{how:?}",
+        std::process::id()
+    ));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("sock");
     let (runtime, handles) = RinglineBuilder::new(config_with_tick(64, tick_us))
@@ -583,15 +680,23 @@ fn unix_peers_shut_rd_fails_the_send(tick_us: u64) {
     peer.write_all(b"go").unwrap();
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(DONE.load(Ordering::SeqCst), 0, "the send must have stalled");
+    assert_eq!(SEND_ERRNO.load(Ordering::SeqCst), 0);
 
-    peer.shutdown(Shutdown::Read).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while SEND_ERRNO.load(Ordering::SeqCst) == 0 {
-        assert!(Instant::now() < deadline, "the send did not fail");
-        std::thread::sleep(Duration::from_millis(10));
+    peer.shutdown(how).unwrap();
+    if cfg!(target_vendor = "apple") {
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(DONE.load(Ordering::SeqCst), 0, "the send must still wait");
+        assert_eq!(
+            SEND_ERRNO.load(Ordering::SeqCst),
+            0,
+            "the send must still wait"
+        );
+        drop(peer);
+        expect_epipe("the peer's close");
+    } else {
+        expect_epipe(&format!("the peer's shutdown({how:?})"));
+        drop(peer);
     }
-    assert_eq!(SEND_ERRNO.load(Ordering::SeqCst), libc::EPIPE);
-    drop(peer);
     stop(&runtime, handles);
     let _ = std::fs::remove_dir_all(&dir);
 }

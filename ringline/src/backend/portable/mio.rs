@@ -3,8 +3,8 @@
 //! Each registered descriptor keeps a "may be readable" and a "may be
 //! writable" flag. Both start set. An operation makes its system call while
 //! its flag is set and completes unless the call returns `EAGAIN`, which
-//! clears the flag; an event for that direction, a hang-up or an error sets
-//! it again. Every event is recorded
+//! clears the flag; an event for that direction, a hang-up, an error or the
+//! send backstop sets it again. Every event is recorded
 //! in the flags whether or not an operation is pending, because mio's epoll
 //! and kqueue selectors are edge-triggered and do not report a readiness a
 //! second time.
@@ -68,6 +68,16 @@
 //! refuses `sendto` with an address on a connected socket). A send to the
 //! connected peer that reports an earlier ICMP port-unreachable, and so
 //! sends nothing, is made again.
+//!
+//! A `Send` or `SendV` waiting for room is also retried by a backstop, at
+//! most [`SEND_BACKSTOP_INTERVAL`] after it stopped: the first stop after
+//! the backstop last ran sets the deadline, which every slot shares, and
+//! the deadline bounds `wait`. It is for a state no event
+//! reports: a Unix-domain peer's `shutdown(SHUT_RD)` on Linux makes every
+//! write fail with `EPIPE` and changes no readiness. On macOS a write after
+//! a Unix peer's `SHUT_RD` or full shutdown returns `EAGAIN` until the peer
+//! closes, so there the backstop changes nothing and the send waits for the
+//! close.
 //!
 //! The backend sets [`F_WAITED`] on every `Send` or `SendV` that found the
 //! socket full, on its progress completions and its final one, and reports
@@ -137,6 +147,12 @@ const RING_TOKEN: Token = Token(usize::MAX - 1);
 /// macOS, and the most entries the mio driver puts in one `SendV`. A
 /// `SendV` with more slices takes several calls.
 const IOV_BATCH: usize = 1024;
+
+/// The longest a `Send` or `SendV` waits for room before the backstop
+/// retries it, as io_uring's `SEND_BACKSTOP_INTERVAL` is. The deadline is
+/// shared by every slot, so a send that stops after another has set it is
+/// retried sooner.
+pub(crate) const SEND_BACKSTOP_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Whether `Hangup` reads into a staging buffer instead of peeking: on
 /// Hermit, whose `recv` takes no flags, and in a build with
@@ -330,6 +346,10 @@ pub(crate) struct MioBackend {
     skipped_poll: bool,
     /// The iovecs of one `write_from` call, kept for its capacity.
     iov_scratch: Vec<libc::iovec>,
+    /// When the send backstop next runs: set [`SEND_BACKSTOP_INTERVAL`]
+    /// ahead when a `Send` or `SendV` stops for room and none is set,
+    /// cleared when it runs.
+    send_backstop_at: Option<Instant>,
 }
 
 fn errno() -> i32 {
@@ -613,6 +633,42 @@ impl MioBackend {
         self.dirty = dirty;
     }
 
+    /// Once the backstop's deadline has passed, mark every slot whose first
+    /// send-side operation is a `Send` or `SendV` waiting for room as
+    /// writable, so that `advance_dirty` writes again. A retry that takes no
+    /// byte and gets `EAGAIN` clears the flag, sets the next deadline and
+    /// posts nothing (contract 4).
+    fn run_send_backstop(&mut self) {
+        match self.send_backstop_at {
+            Some(at) if Instant::now() >= at => {}
+            _ => return,
+        }
+        self.send_backstop_at = None;
+        for slot in 0..self.slots.len() {
+            let s = &mut self.slots[slot];
+            let waiting = s.sock.is_some()
+                && s.close.is_none()
+                && !s.writable
+                && !s.connecting
+                && s.send
+                    .front()
+                    .is_some_and(|p| matches!(p.op, Op::Send { .. } | Op::SendV { .. }));
+            if waiting {
+                s.writable = true;
+                self.mark_dirty(slot);
+            }
+        }
+    }
+
+    /// `timeout` bounded by the send backstop's deadline.
+    fn bound_by_backstop(&self, timeout: Option<Duration>) -> Option<Duration> {
+        let Some(at) = self.send_backstop_at else {
+            return timeout;
+        };
+        let left = at.saturating_duration_since(Instant::now());
+        Some(timeout.map_or(left, |t| t.min(left)))
+    }
+
     /// Run every operation on `slot` that can make progress, then arm mio
     /// for the ones that wait.
     fn advance(&mut self, slot: usize) {
@@ -858,6 +914,10 @@ impl MioBackend {
                         Some(result) => result,
                         None => {
                             p.waited = true;
+                            if self.send_backstop_at.is_none() {
+                                self.send_backstop_at =
+                                    Some(Instant::now() + SEND_BACKSTOP_INTERVAL);
+                            }
                             if p.progress > p.reported || !p.posted {
                                 p.reported = p.progress;
                                 p.posted = true;
@@ -1225,6 +1285,7 @@ impl CompletionBackend for MioBackend {
             stage_scratch: Box::default(),
             skipped_poll: false,
             iov_scratch: Vec::new(),
+            send_backstop_at: None,
         })
     }
 
@@ -1436,7 +1497,7 @@ impl CompletionBackend for MioBackend {
         // the poll: nothing between here and `poll_events` registers.
         let woken = self.woken.swap(false, Ordering::AcqRel);
         let timeout = if self.ready.is_empty() && !woken {
-            timeout
+            self.bound_by_backstop(timeout)
         } else {
             Some(Duration::ZERO)
         };
@@ -1446,6 +1507,7 @@ impl CompletionBackend for MioBackend {
         // earlier writes visible to the caller. A wake after this swap leaves
         // the flag set for the next wait.
         self.woken.swap(false, Ordering::AcqRel);
+        self.run_send_backstop();
         self.advance_dirty();
         self.collect(out);
         Ok(())
@@ -1455,6 +1517,7 @@ impl CompletionBackend for MioBackend {
         debug_assert!(!self.drained, "poll after drain (contract 8)");
         self.advance_dirty();
         self.poll_events(Some(Duration::ZERO))?;
+        self.run_send_backstop();
         self.advance_dirty();
         self.collect(out);
         Ok(())
@@ -2225,6 +2288,100 @@ mod tests {
         unsafe { b.submit(Op::Close { fd, reset: false }, 2).unwrap() };
         wait_until(&mut b, &mut out, || {}, |o| has(o, 2));
         assert_eq!(reader.join().unwrap(), data.len());
+        finish(b, &mut out);
+    }
+
+    /// A `Send` waiting for room bounds `wait` by the send backstop: a wait
+    /// with a 5 s timeout returns about [`SEND_BACKSTOP_INTERVAL`] after the
+    /// send stopped, and again one interval later, since a retry that finds
+    /// the socket still full sets the next deadline. The retry takes no byte
+    /// and so posts no completion.
+    #[test]
+    fn a_send_waiting_for_room_bounds_the_wait_by_the_backstop() {
+        let data = vec![5u8; 8 * 1024 * 1024];
+        let mut out = Vec::new();
+        let mut b = MioBackend::setup(&limits()).unwrap();
+        // A Unix-domain pair: its room changes only when the peer reads,
+        // which this one never does.
+        let (ours, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        ours.set_nonblocking(true).unwrap();
+        let fd = b.register(OwnedFd::from(ours), FdKind::Stream).unwrap();
+        // SAFETY: `data` outlives the backend, which is drained below.
+        unsafe {
+            b.submit(
+                Op::Send {
+                    fd,
+                    buf: data.as_ptr(),
+                    len: data.len() as u32,
+                },
+                1,
+            )
+            .unwrap();
+        }
+        for _ in 0..5 {
+            b.wait(&mut out, Some(Duration::from_millis(5))).unwrap();
+        }
+        assert!(!has(&out, 1), "completed against a full socket: {out:?}");
+        let seen = out.len();
+        for round in 0..2 {
+            let start = Instant::now();
+            b.wait(&mut out, Some(Duration::from_secs(5))).unwrap();
+            let waited = start.elapsed();
+            assert!(
+                waited < SEND_BACKSTOP_INTERVAL + Duration::from_millis(1500),
+                "the wait ran {waited:?}, past the backstop"
+            );
+            // The retry that ended the first wait set the next deadline a
+            // whole interval (1 s) ahead, so the second wait sleeps until it.
+            if round == 1 {
+                assert!(
+                    waited >= Duration::from_millis(500),
+                    "the wait ran {waited:?}, short of the backstop interval"
+                );
+            }
+        }
+        assert_eq!(out.len(), seen, "a retry that took nothing posted: {out:?}");
+        // SAFETY: the operation names no memory.
+        unsafe { b.submit(Op::Close { fd, reset: false }, 2).unwrap() };
+        wait_until(&mut b, &mut out, || {}, |o| has(o, 2));
+        finish(b, &mut out);
+    }
+
+    /// On Linux a Unix-domain peer's `shutdown(SHUT_RD)` makes every write
+    /// fail with `EPIPE` and reports no event to the writer, so only the
+    /// send backstop ends a `Send` waiting for room. (macOS returns `EAGAIN`
+    /// to the write until the peer closes.)
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_unix_peers_shut_rd_fails_a_waiting_send_through_the_backstop() {
+        let data = vec![6u8; 8 * 1024 * 1024];
+        let mut out = Vec::new();
+        let mut b = MioBackend::setup(&limits()).unwrap();
+        let (ours, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        ours.set_nonblocking(true).unwrap();
+        let fd = b.register(OwnedFd::from(ours), FdKind::Stream).unwrap();
+        // SAFETY: `data` outlives the backend, which is drained below.
+        unsafe {
+            b.submit(
+                Op::Send {
+                    fd,
+                    buf: data.as_ptr(),
+                    len: data.len() as u32,
+                },
+                1,
+            )
+            .unwrap();
+        }
+        for _ in 0..5 {
+            b.wait(&mut out, Some(Duration::from_millis(5))).unwrap();
+        }
+        assert!(!has(&out, 1), "completed against a full socket: {out:?}");
+        peer.shutdown(std::net::Shutdown::Read).unwrap();
+        wait_until(&mut b, &mut out, || {}, |o| has(o, 1));
+        assert_eq!(result(&out, 1), -libc::EPIPE);
+        // SAFETY: the operation names no memory.
+        unsafe { b.submit(Op::Close { fd, reset: false }, 2).unwrap() };
+        wait_until(&mut b, &mut out, || {}, |o| has(o, 2));
         finish(b, &mut out);
     }
 
