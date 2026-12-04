@@ -112,7 +112,7 @@ echo 1 > /home/anvil/status
   if cmp -s $f /tmp/mut.orig; then echo "RESULT mutation=M1 APPLIED_NOTHING"; else
     cargo test --locked -p ringline --lib -- $NEW > /home/anvil/mut-M1.out 2>&1
     echo "RESULT mutation=M1 rc=$?"
-    grep -E -A1 "^test |test result|error\[|panicked" /home/anvil/mut-M1.out | head -30
+    grep -E "^test |test result|error\[|panicked|left:|right:" /home/anvil/mut-M1.out | head -30
     cp /tmp/mut.orig $f
   fi
 

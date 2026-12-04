@@ -2005,8 +2005,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   pool is an anonymous mapping of its own, so the advice covers no other
   memory, and a pool that is not prefaulted has no resident page until a
   send writes it (#1059). Every 0.6 release allocated the pool with
-  `vec![0; n]`. glibc serves an allocation below 32 MiB from its heap after
-  freeing a larger mapped one, and `calloc` then writes the recycled memory,
+  `vec![0; n]`. Once glibc has freed a mapped allocation of at most 32 MiB,
+  it serves smaller ones from its heap, and `calloc` then writes the recycled memory,
   so the default 16 MiB pool could be resident at creation.
 - A connection slot no longer holds a recv accumulator allocation while no
   connection uses it (#935). Every 0.6 release allocated an accumulator for
