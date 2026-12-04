@@ -10,9 +10,10 @@
 //! here (`open_nvme_device`, `close_nvme_device`, `nvme_lba_size`,
 //! `nvme_flush`); the portable driver's implementations refuse them with
 //! [`io::ErrorKind::Unsupported`]. The trait does not cover every operation:
-//! `nvme_read` and `nvme_write`, and io_uring-only operations such as
-//! `send_parts_awaited`, `zero_copy_over_cap` and the batch checks, are
-//! inherent methods of the `DriverCtx` that has them.
+//! `nvme_read` and `nvme_write` are inherent methods of both contexts, and
+//! io_uring-only operations such as `send_parts_awaited`,
+//! `zero_copy_over_cap` and the batch checks are inherent methods of the
+//! io_uring `DriverCtx`.
 //!
 //! [`DriverCore`] holds the borrows both contexts make of their driver's
 //! state, so an operation whose body is the same on both drivers is a
@@ -27,9 +28,11 @@ use crate::handler::{ConnId, ConnSendState};
 use crate::runtime::DiskIoKey;
 use crate::runtime::send_completion::SendId;
 
-/// The driver state both drivers' `DriverCtx` borrow, under the same names
-/// and types. `make_ctx` fills it from the driver's fields of the same names
-/// (`shutdown_requested` from `shutdown_local`).
+/// The driver state both drivers' `DriverCtx` hold, under the same names and
+/// types. `make_ctx` fills it from the driver's fields of the same names,
+/// except that `shutdown_requested` borrows `shutdown_local`, `tls_table`
+/// points into the driver's `Option<TlsTable>` (null when it is `None`), and
+/// `ticket_waiting` starts `false`.
 pub(crate) struct DriverCore<'a> {
     pub(crate) connections: &'a mut crate::connection::ConnectionTable,
     pub(crate) send_copy_pool: &'a mut SendCopyPool,
