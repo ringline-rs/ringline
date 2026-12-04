@@ -526,6 +526,13 @@ impl Driver {
 /// (`AsyncEventLoop::handle_send_backstop`).
 pub(crate) const SEND_BACKSTOP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// How long a hangup poll waits to be armed again after its connection's
+/// hangup peek returned `-EAGAIN` twice in a row
+/// (`AsyncEventLoop::rearm_hangup_after_eagain`). It bounds how often a
+/// socket whose `EPOLLERR` the peek cannot clear wakes the worker, and how
+/// late a FIN on it is seen while no read parks. The value is a guess.
+pub(crate) const HANGUP_REARM_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// The first wait after a pushed retry the ring refused again: anything
 /// `Driver::push_retries_pending` counts.
 pub(crate) const PUSH_RETRY_BACKOFF_MIN: std::time::Duration = std::time::Duration::from_micros(50);
@@ -1038,6 +1045,16 @@ pub(crate) struct Driver {
     /// `retry_hangup_polls` submits it again while no park is pending, and
     /// drops the entry once it is armed.
     pub(crate) hangup_poll_retries: Vec<(u32, u32)>,
+    /// `(conn_index, generation)` of direct connections whose hangup peek
+    /// returned `-EAGAIN` or `-EINTR` twice in a row
+    /// (`AsyncEventLoop::rearm_hangup_after_eagain`). Their hangup poll is
+    /// armed again at `hangup_rearm_at`. An entry may repeat; the second
+    /// finds the poll armed and is dropped.
+    pub(crate) hangup_rearms: Vec<(u32, u32)>,
+    /// When `hangup_rearms` is armed: set `HANGUP_REARM_DELAY` ahead when an
+    /// entry is added and none is set, and taken when it runs. It bounds the
+    /// run loop's wait (`next_deadline`).
+    pub(crate) hangup_rearm_at: Option<std::time::Instant>,
     /// `Config::recv_direct_region`.
     pub(crate) recv_direct_region: usize,
     /// `Config::defer_recv_arm`.
@@ -1577,6 +1594,8 @@ impl Driver {
             hangup_peek_buf: Box::new([0]),
             hangup_rechecks: Vec::new(),
             hangup_poll_retries: Vec::new(),
+            hangup_rearms: Vec::new(),
+            hangup_rearm_at: None,
             recv_direct_region: config.recv_direct_region,
             defer_recv_arm: config.defer_recv_arm,
             deferred_recv_arms: Vec::new(),
@@ -1892,6 +1911,7 @@ impl Driver {
             self.handshake_deadlines.next_deadline(),
             close,
             self.send_backstop_at,
+            self.hangup_rearm_at,
             self.connect_deadlines.next_deadline(&self.connections),
             self.merged_accept_retry_at,
             push_retry,
