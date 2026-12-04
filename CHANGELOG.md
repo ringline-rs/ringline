@@ -1810,7 +1810,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   mio, a send error on a connection that was already closing was also
   reported to its reader; it no longer is. Both arose in
   `abort_connection`, added after 0.6.12 (#769), so no release is
-  affected. (#PR)
+  affected. (#1050)
 
 - A connect whose setup failed with an operating-system error resolved to
   an `io::Error` of kind `Other` wrapping a `ringline::Error::Io`. It now

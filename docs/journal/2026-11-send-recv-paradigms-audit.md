@@ -658,7 +658,7 @@ reader sees an error for a connection its own task closed.
 
 Proposed fix: the same early return in mio's `abort_connection`.
 
-Fixed on the RINGLINE-13 branch (2026-12-03, after the f03eb85d
+Fixed in #1050 (2026-12-03, after the f03eb85d
 reconciliation), as proposed: mio's `abort_connection`
 (`backend/portable/event_loop.rs`) returns when `close_requested()` is set.
 It still wakes a `writable` gate, because the failed send's queue is gone and
@@ -1048,7 +1048,7 @@ gives the socket's error in both cases. The mio TLS read-error arm
 `wake_connect`, which accounts for mio's `ConnectionAborted` in both of the
 reviewer's forms (by reading; the wake path was not traced).
 
-Traced and closed on the RINGLINE-13 branch (2026-12-03, after the f03eb85d
+Traced and closed in #1050 (2026-12-03, after the f03eb85d
 reconciliation). `ringline/tests/tls_connect_reset.rs` runs 20 outbound TLS
 connects against a peer that resets (`SO_LINGER {on, 0}`) as soon as it
 accepts, and 20 against one that reads the ClientHello and then resets,
@@ -1892,7 +1892,7 @@ reading otherwise.
     (`abort_connection`: `uring/event_loop.rs:3128–3139`,
     `mio/event_loop.rs:742–749`): on io_uring only if no close was already
     requested, on mio always.
-    Fixed on the RINGLINE-13 branch with F7: mio's `abort_connection`
+    Fixed in #1050 with F7: mio's `abort_connection`
     returns when a close is already requested, as io_uring's does.
 
 - **L18** The TLS handshake has no deadline, inbound or outbound
