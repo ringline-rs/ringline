@@ -59,9 +59,16 @@ impl ConnCtx {
                 forwarded: 0,
             });
             driver.forward_feeder[sink_index as usize] = Some(source);
-            // A forward that ended with its slot's previous occupant may have
-            // left a result nobody took; it is not this forward's.
-            driver.forward_done[src] = None;
+            // A result left under this generation (its future was leaked
+            // unpolled) is not this forward's. One under another generation
+            // is left for that occupant's future, which `poll` matches by
+            // generation.
+            if driver.forward_done[src]
+                .as_ref()
+                .is_some_and(|(g, _)| *g == generation)
+            {
+                driver.forward_done[src] = None;
+            }
 
             // Bytes the connection already received but the handler never
             // consumed are part of the forward, as on io_uring, where the
@@ -295,24 +302,37 @@ impl Future for ForwardFuture<'_> {
             let idx = me.conn_index as usize;
             // The terminal result wins over a stale-handle check: the loop
             // records it before teardown releases the slot.
-            match driver.forward_done[idx].take() {
-                Some(ForwardDone::Settled(res)) => return Poll::Ready(res.map(|n| n as usize)),
-                Some(ForwardDone::SourceClosed(n)) => {
-                    return Poll::Ready(
-                        match executor.take_recv_error(me.conn_index, me.generation) {
-                            Some(e) => Err(ForwardError::new(n as usize, e)),
-                            None => Ok(n as usize),
-                        },
-                    );
+            // A result recorded under another generation belongs to another
+            // occupant of the slot and is left alone.
+            if driver.forward_done[idx]
+                .as_ref()
+                .is_some_and(|(g, _)| *g == me.generation)
+            {
+                match driver.forward_done[idx].take().map(|(_, d)| d) {
+                    Some(ForwardDone::Settled(res)) => {
+                        return Poll::Ready(res.map(|n| n as usize));
+                    }
+                    Some(ForwardDone::SourceClosed(n)) => {
+                        return Poll::Ready(
+                            match executor.take_recv_error(me.conn_index, me.generation) {
+                                Some(e) => Err(ForwardError::new(n as usize, e)),
+                                None => Ok(n as usize),
+                            },
+                        );
+                    }
+                    None => {}
                 }
-                None => {}
             }
             if driver.connections.generation(me.conn_index) != me.generation {
-                let forwarded = driver.forward_conn[idx].take().map_or(0, |st| st.forwarded);
+                // Teardown moves an active forward into `forward_done`, so a
+                // `forward_conn` entry under another generation belongs to a
+                // later connection and is not touched. This future's own
+                // result, if any, was overwritten by a later forward on the
+                // slot that settled first; it resolves with 0.
                 return Poll::Ready(
                     match executor.take_recv_error(me.conn_index, me.generation) {
-                        Some(e) => Err(ForwardError::new(forwarded as usize, e)),
-                        None => Ok(forwarded as usize),
+                        Some(e) => Err(ForwardError::new(0, e)),
+                        None => Ok(0),
                     },
                 );
             }

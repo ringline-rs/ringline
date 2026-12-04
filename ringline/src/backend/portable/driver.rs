@@ -582,8 +582,9 @@ pub(crate) struct Driver {
     /// Per-connection `forward_to_conn` state, indexed by the **source**.
     pub(crate) forward_conn: Vec<Option<MioForwardState>>,
     /// Terminal result of a forward, set once by the event loop and consumed
-    /// by the future.
-    pub(crate) forward_done: Vec<Option<ForwardDone>>,
+    /// by the future. Paired with the source's generation when it was
+    /// recorded.
+    pub(crate) forward_done: Vec<Option<(u32, ForwardDone)>>,
     /// Reverse index, sink → source, so a sink's teardown can fail the forward
     /// that feeds it instead of leaving its future parked forever.
     pub(crate) forward_feeder: Vec<Option<u32>>,
@@ -1989,10 +1990,14 @@ impl Driver {
     /// count, or `error` with the count.
     pub(crate) fn finish_forward(&mut self, source: u32, error: Option<io::Error>) {
         let forwarded = self.end_forward(source);
-        self.forward_done[source as usize] = Some(ForwardDone::Settled(match error {
-            None => Ok(forwarded),
-            Some(e) => Err(crate::error::ForwardError::new(forwarded as usize, e)),
-        }));
+        let generation = self.connections.generation(source);
+        self.forward_done[source as usize] = Some((
+            generation,
+            ForwardDone::Settled(match error {
+                None => Ok(forwarded),
+                Some(e) => Err(crate::error::ForwardError::new(forwarded as usize, e)),
+            }),
+        ));
     }
 
     /// Settle a forward whose source is being torn down. The future, when
@@ -2000,7 +2005,9 @@ impl Driver {
     /// a future dropped unpolled leaves that error for the source's reader.
     pub(crate) fn finish_forward_at_close(&mut self, source: u32) {
         let forwarded = self.end_forward(source);
-        self.forward_done[source as usize] = Some(ForwardDone::SourceClosed(forwarded));
+        let generation = self.connections.generation(source);
+        self.forward_done[source as usize] =
+            Some((generation, ForwardDone::SourceClosed(forwarded)));
     }
 
     /// Clear `source`'s forward state and return the count it forwarded.
