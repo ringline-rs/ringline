@@ -781,12 +781,31 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// no `Writable` whose completion would wake it, and `finalize_closes`
     /// polls it before the close drops the connection's task, so it
     /// resolves with the recorded error.
+    ///
+    /// A connection whose close is already requested is left as that close
+    /// left it, as on io_uring: its own task closed it, or an earlier error
+    /// was reported, so the reader does not see this one (F7 in
+    /// `docs/journal/2026-11-send-recv-paradigms-audit.md`).
+    ///
+    /// A connection that is not yet established has no reader: its connect
+    /// waiter, if any, takes `err` (F23), as a failed connect or TLS
+    /// handshake read reports it.
     fn abort_connection(&mut self, conn_index: u32, err: io::Error) {
-        let generation = self.driver.connections.generation(conn_index);
-        if let Some(cs) = self.driver.connections.get_mut(conn_index) {
-            cs.read = ReadHalf::Error;
+        let Some(cs) = self.driver.connections.get_mut(conn_index) else {
+            return;
+        };
+        if cs.close_requested() {
+            self.wake_writable(conn_index);
+            return;
         }
-        self.executor.fail_recv(conn_index, generation, err);
+        let generation = cs.generation;
+        let established = cs.established;
+        cs.read = ReadHalf::Error;
+        if established {
+            self.executor.fail_recv(conn_index, generation, err);
+        } else {
+            self.executor.wake_connect(conn_index, Err(err));
+        }
         self.driver.close_connection(conn_index);
         self.wake_writable(conn_index);
     }
@@ -4305,6 +4324,83 @@ mod tests {
                 assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof);
             }
             _ => panic!("the connect waiter was not given an error"),
+        }
+        let cs = el.driver.connections.get(conn_index).unwrap();
+        assert!(cs.close_requested(), "the failed connect holds no slot");
+    }
+
+    /// A send error on a connection whose own task already closed it is not
+    /// reported to the reader, as on io_uring (F7 in
+    /// `docs/journal/2026-11-send-recv-paradigms-audit.md`): the read half
+    /// stays as the close left it and no receive error is recorded.
+    #[test]
+    fn a_send_error_after_a_local_close_is_not_reported_to_the_reader() {
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, _client) = attach_backend_conn(&mut el.driver);
+        let generation = el.driver.connections.generation(conn_index);
+        el.driver.close_connection(conn_index);
+        el.fail_connection_on_send_error(conn_index, io::Error::from_raw_os_error(libc::EPIPE));
+        let cs = el.driver.connections.get(conn_index).unwrap();
+        assert_eq!(cs.read, ReadHalf::Open, "the local close set no read error");
+        assert!(
+            el.executor
+                .take_recv_error(conn_index, generation)
+                .is_none(),
+            "the reader was given the send error of a connection it closed"
+        );
+    }
+
+    /// A second send error on a connection the first one aborted is not
+    /// reported: the reader sees one error, not one per failed send (F7).
+    #[test]
+    fn a_second_send_error_is_not_reported_again() {
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, _client) = attach_backend_conn(&mut el.driver);
+        let generation = el.driver.connections.generation(conn_index);
+        el.fail_connection_on_send_error(conn_index, io::Error::from_raw_os_error(libc::EPIPE));
+        let first = el
+            .executor
+            .take_recv_error(conn_index, generation)
+            .expect("the first send error is reported");
+        assert_eq!(first.kind(), io::ErrorKind::BrokenPipe);
+        el.fail_connection_on_send_error(
+            conn_index,
+            io::Error::from_raw_os_error(libc::ECONNRESET),
+        );
+        assert!(
+            el.executor
+                .take_recv_error(conn_index, generation)
+                .is_none(),
+            "the second send error was reported too"
+        );
+    }
+
+    /// A send error during an outbound TLS handshake (the ClientHello's
+    /// write meeting a reset) resolves the connect with that error and
+    /// closes the connection (F23's mio half). Without the wake, the close
+    /// recycles the slot and the connect resolves `ConnectionAborted`.
+    #[test]
+    fn a_send_error_before_the_handshake_completes_fails_the_connect_with_it() {
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, _client) = attach_backend_conn_with(&mut el.driver, true);
+        let _peer = install_handshaked_tls(&mut el, conn_index);
+        let cs = el.driver.connections.get_mut(conn_index).unwrap();
+        cs.established = false;
+        cs.outbound = true;
+        el.executor.connect_waiters[conn_index as usize] = true;
+        el.fail_connection_on_send_error(
+            conn_index,
+            io::Error::from_raw_os_error(libc::ECONNRESET),
+        );
+        assert!(!el.executor.connect_waiters[conn_index as usize]);
+        match el.executor.io_results[conn_index as usize].take() {
+            Some(crate::runtime::IoResult::Connect(Err(e))) => {
+                assert_eq!(e.kind(), io::ErrorKind::ConnectionReset);
+            }
+            _ => panic!("the connect waiter was not given the send error"),
         }
         let cs = el.driver.connections.get(conn_index).unwrap();
         assert!(cs.close_requested(), "the failed connect holds no slot");
