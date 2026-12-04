@@ -1,6 +1,6 @@
 # 2026-11: Audit of the send and receive paradigms
 
-- **Status:** open — 28 confirmed findings (F1 to F28), 10 plausible (PL1 to PL10), 23 documentation findings (D1 to D23) and 18 design limitations put to the owner as questions (L1 to L18). Fixed, chosen by the owner from this record: F1 (#849), F2 (#850), PL10 (#886; its trailing open item closed by #903), and L18 answered with a handshake timeout (#868); F27, F28, L18 and PL10 were found while reviewing those fixes. Fixed later, citing this record: F3 (#1010), F27 and F28 (#1012), F4 and L10 (0.7.0-alpha.189: `SendGuard::as_bytes` replaces `as_ptr_len`, read after the guard is stored in its slab entry), F6 (#1008); after the f03eb85d reconciliation, F21 (#1035) and F17, F18 and D23 item 1's rustdoc half (#1036), F24 and D14 (#1038), PL4 (#1039), L12 (#1040), L17 item 1 (#1041), L17 item 2 and the non-UTF-8 half of item 3 (#1044), F10 and F20 (#1049), F7, L17 item 4 and F23 (#1050; F23's io_uring `ConnectionAborted` did not reproduce at bab3b0cd on Linux 6.12 or 7.3; the failed-send arm is fixed on both backends), F16, PL9 and D12 (#1051), PL1, PL2 and the zero-copy half of PL6 (#1052). Fixed by PRs that did not cite this record: F5 (#928), F8 (#857), F14 (#921), D4 (#965), PL8 (#1028). No longer applies: D7 (`send_chain` removed, #986); F12, F13, D15 as written, and the plaintext halves of L4 and L5 (mio's receive rework, #1026). Partly fixed or partly removed: F15 (#921, #925), F22 (#965, #986), F24 (#965; completed by #1038), F26 (#952, #986, #1016; test name open), D19 (#952), PL6 (#954; completed by #1052), D1 (#921, #925, #955), D5 (#986), D18 (#1006), D23 (#1006, #1007). Reconciled against `main` at 146025cc on 2026-11-15, at 97597ea8 on 2026-11-22, at b826b824 (#1016) on 2026-11-24 and at f03eb85d on 2026-12-03, by reading. Open at f03eb85d: 16 confirmed findings, 8 plausible, 21 documentation findings and L1 to L9, L11 to L17 (L12 and L17 item 1 since fixed), with no owner decision recorded on the limitations; the io_uring arm of F23 and PL6's trigger need a Linux run (F23's arm since traced on Linux in #1050; PL6's trigger since read in the kernel source: none on mainline). The invariant list was confirmed by three agents, not agreed line by line with the owner
+- **Status:** open — 28 confirmed findings (F1 to F28), 10 plausible (PL1 to PL10), 23 documentation findings (D1 to D23) and 18 design limitations put to the owner as questions (L1 to L18). Fixed, chosen by the owner from this record: F1 (#849), F2 (#850), PL10 (#886; its trailing open item closed by #903), and L18 answered with a handshake timeout (#868); F27, F28, L18 and PL10 were found while reviewing those fixes. Fixed later, citing this record: F3 (#1010), F27 and F28 (#1012), F4 and L10 (0.7.0-alpha.189: `SendGuard::as_bytes` replaces `as_ptr_len`, read after the guard is stored in its slab entry), F6 (#1008); after the f03eb85d reconciliation, F21 (#1035) and F17, F18 and D23 item 1's rustdoc half (#1036), F24 and D14 (#1038), PL4 (#1039), L12 (#1040), PL7, D17 and L2 (RINGLINE-23 (#1064); L2 by owner decision on 2026-12-04), L17 item 1 (#1041), L17 item 2 and the non-UTF-8 half of item 3 (#1044), F10 and F20 (#1049), F7, L17 item 4 and F23 (#1050; F23's io_uring `ConnectionAborted` did not reproduce at bab3b0cd on Linux 6.12 or 7.3; the failed-send arm is fixed on both backends), F16, PL9 and D12 (#1051), PL1, PL2 and the zero-copy half of PL6 (#1052). Fixed by PRs that did not cite this record: F5 (#928), F8 (#857), F14 (#921), D4 (#965), PL8 (#1028). No longer applies: D7 (`send_chain` removed, #986); F12, F13, D15 as written, and the plaintext halves of L4 and L5 (mio's receive rework, #1026). Partly fixed or partly removed: F15 (#921, #925), F22 (#965, #986), F24 (#965; completed by #1038), F26 (#952, #986, #1016; test name open), D19 (#952), PL6 (#954; completed by #1052), D1 (#921, #925, #955), D5 (#986), D18 (#1006), D23 (#1006, #1007). Reconciled against `main` at 146025cc on 2026-11-15, at 97597ea8 on 2026-11-22, at b826b824 (#1016) on 2026-11-24 and at f03eb85d on 2026-12-03, by reading. Open at f03eb85d: 16 confirmed findings, 8 plausible, 21 documentation findings and L1 to L9, L11 to L17 (L12 and L17 item 1 since fixed), with no owner decision recorded on the limitations; the io_uring arm of F23 and PL6's trigger need a Linux run (F23's arm since traced on Linux in #1050; PL6's trigger since read in the kernel source: none on mainline). The invariant list was confirmed by three agents, not agreed line by line with the owner
 - **Span:** 2026-11-09 to 2026-11-10 · tree 6851de26 (`main`, 0.7.0-alpha.68) · PRs: #849 (F1), #850 (F2), #868 (L18), #886 (PL10); without citing this record: #857 (F8), #921 (F14; F15 and D1 in part), #925 (F15 and D1 in part), #955 (D1 in part), #928 (F5), #952 (F26 and D19 in part), #954 (PL6 in part), #903 (PL10's open item), #965 (D4; F22 and F24 in part), #986 (D7; F22, F26 and D5 in part), #1028 (PL8), #1026 (F12, F13, D15; L4 and L5 in part), #1007 (D23 in part); citing it: #1006 (D18 and D23 in part), #1008 (F6), #1010 (F3), #1012 (F27, F28), #1016 (F4, L10, F26's adds), #1035 (F21), #1036 (F17, F18, D23 in part), #1038 (F24, D14), #1039 (PL4), #1040 (L12), #1041 (L17 item 1), #1044 (L17 items 2, 3) · reconciled 2026-11-15 at 146025cc, 2026-11-22 at 97597ea8, 2026-11-24 at b826b824 (#1016) and 2026-12-03 at f03eb85d
 
 ## Goal
@@ -427,7 +427,7 @@ invariant is about the other backend.
 | U4b | holds | holds |
 | U4c | holds as worded; not sufficient for the documented loop (F10) | holds |
 | UX1 | holds | n/a |
-| UX2, UX3 | hold | the mio counterpart does not hold (F19) |
+| UX2, UX3 | hold | the mio counterpart does not hold (F19); on Linux it holds since RINGLINE-14, on macOS the kernel does not fail the send before the peer closes |
 | UX4 | **broken** (F8) | holds |
 | UX5–UX16, UX18 | hold | hold (UX14: `connect_unix` fails on mio, as recorded) |
 | UX17, UX19 | **broken** (F17, F18) | **broken** (F17, F18) |
@@ -954,6 +954,57 @@ Proposed fix: run the flush once when the event reports a closed side and
 sends are queued; for `SHUT_RD`, add the periodic retry io_uring has, or
 state the difference.
 
+RINGLINE-14 (2026-12-04) splits the finding by kernel. Since #1029 the mio
+backend (`backend/portable/mio.rs`) sets a slot's writable flag on a
+writable, write-closed or error event, so a send waiting for room is
+retried on any of those.
+
+- Linux, `shutdown(Both)`: the peer's full shutdown makes epoll report
+  `EPOLLHUP`, which mio reports as write-closed, and the retried write fails
+  with `EPIPE`. This passed with and without the fix below
+  (`a_unix_peers_full_shutdown_fails_the_send`, both tick variants).
+- Linux, `SHUT_RD`: no event; every write fails with `EPIPE`. Before the fix
+  the send waited until the peer closed. Fixed: `MioBackend` now has a send
+  backstop, `SEND_BACKSTOP_INTERVAL` (1 s) after a `Send` or `SendV` stops
+  for room. It marks every slot whose first send-side operation waits for
+  room as writable and writes again, and the deadline bounds `wait`. A
+  retry that gets `EAGAIN` sets the next deadline and posts nothing. Tests:
+  `a_unix_peers_shut_rd_fails_a_waiting_send_through_the_backstop` (lib,
+  Linux) and `a_unix_peers_shut_rd_fails_the_send*` in
+  `tests/half_closed_send_wait.rs`, now run on both backends.
+- macOS, `SHUT_RD` and `shutdown(Both)`: a kernel limitation. A raw
+  non-blocking write on a Unix socketpair returns `EAGAIN` after the peer's
+  `shutdown(Both)` or `shutdown(Read)`, and kqueue reports only
+  `EVFILT_READ` with `EV_EOF` (for `Both`, the same as for the peer's
+  `SHUT_WR` alone, so the writer cannot tell the two apart). Only the
+  peer's close reports `EVFILT_WRITE` with `EV_EOF`, after which the write
+  fails with `EPIPE`. No retry can fail the send earlier. The Unix shutdown
+  tests assert that on macOS: the send still waits 1.5 s after the shutdown
+  and fails with `EPIPE` within 3 s of the close.
+- TCP, `shutdown(Both)`: `a_tcp_peers_full_shutdown_fails_the_send_by_its_close`.
+  macOS fails the next write with `EPIPE` about 13 ms after the shutdown.
+  Linux sends nothing for `SHUT_RD`, so the peer's window stays closed and
+  the send was still waiting 1.5 s later on both backends; the peer's close,
+  with unread data, resets the connection and fails it. This is flow
+  control and the same on io_uring.
+
+Other states a waiting mio send could miss, by reading: a reset, a
+retransmission or keepalive timeout and a peer close all post an error or
+hangup event (`writable_after_a_peer_reset_reports_it_and_leaves_it_for_recv`
+covers a reset). The `POLLOUT`-threshold gap behind io_uring's backstop
+(Domain Invariant 9) does not arise the same way: the backend writes until
+`EAGAIN`, and a socket that returned `EAGAIN` is woken when room appears; the
+backstop now covers it regardless. A local `ShutdownWrite` is queued behind
+the sends, and a `Close` cancels a waiting send
+(`close_cancels_a_send_waiting_for_room`).
+
+Linux results: SystemsLab experiment 01a2405b-9273-7191-e49a-47d3d4fa0ccc
+(Debian 13, 6.12.116, one run). With the backstop removed, the two new lib
+tests and both `a_unix_peers_shut_rd_fails_the_send*` tests failed, and the
+full-shutdown and TCP tests passed. With only the wait bound removed, the
+wait-bound lib test and the no-tick `SHUT_RD` test failed, and the 1 ms
+tick variant passed.
+
 ### F20 — After a dropped read, `recv_ready` resolves while no reader can see the bytes it counted (io_uring; P4, P5, RL17). Confirmed (run).
 
 `recv_ready` counts `recv_direct_held` (`io.rs:3813–3817`,
@@ -1380,6 +1431,16 @@ The code path is real; the trigger was not produced.
   behaviour. Proposed fix: `forward_push` refuses a sink for which
   `close_requested()` is true, and `forward_take_accumulated`
   (`mio/driver.rs:792–812`) tests the sink before it consumes.
+
+  Fixed by RINGLINE-23 (#1064, 2026-12-04). `forward_push` (`backend/portable/driver.rs`)
+  also refuses a sink whose `close_requested()` is true, which a failed
+  write sets through `fail_connection_on_send_error` without setting
+  `aborted`. `forward_take_accumulated` already called `forward_push`
+  before it consumed, so a refused push leaves the bytes in the source's
+  accumulator, as the second reader required. Test:
+  `a_forward_into_a_sink_whose_write_failed_is_refused` (portable unit
+  test), which fails with the `close_requested()` clause removed. The
+  refusal resolves the forward `EPIPE`, as teardown already did.
 - **PL8** When the mio unbuffered TLS engine has no room for a record it
   reports `InvalidData` (`tls/unbuffered/mod.rs:684–689`,
   `tls/backend_mio.rs:71–72`). io_uring reports the same condition
@@ -1667,6 +1728,15 @@ Receive:
     error handler was not read.
   - The mio section (`io.rs:2465–2471`) does not say what dropping the
     future does; a comment at `io.rs:3553–3561` does.
+
+  Fixed by RINGLINE-23 (#1064, 2026-12-04). The rustdoc (`RecvHalf::forward_to_conn`,
+  `runtime/io.rs`) says `Ok(n)` with `n < len` is a clean end of the
+  source's read half (FIN, close_notify, a truncated TLS FIN, or a local
+  close) and that a failed source resolves `Err(ForwardError)` (L2). The
+  sink paragraph names the backends: io_uring resolves with the failed
+  send's error, or `EPIPE` once the sink's slot is released; mio resolves
+  `EPIPE`, from the sink's failed write on (PL7). A paragraph outside the
+  backend sections says dropping the future stops the relay.
 - **D18** Stale receive design docs, comments and test names:
   - `docs/recv-direct-design.md`. Lines 350–352, 434 and 705–706 say the
     end of the stream closes the connection; line 380 of the same document
@@ -1797,6 +1867,41 @@ reading otherwise.
   dropped before it recorded a result, and the run does not show which
   await it was parked on. Should a failed read resolve the forward with
   the error?
+
+  Owner decision (2026-12-04): yes. A forward returns
+  `Result<usize, ForwardError>`. `ForwardError` has opaque fields with
+  `forwarded()` (bytes forwarded before the error) and `error()` (the
+  source's or the sink's `io::Error`), implements `std::error::Error`, and
+  converts to `io::Error` so `?` works in an `io::Result` function. A clean
+  FIN stays `Ok(forwarded)`. The change is breaking, on main's next minor.
+
+  Implemented by RINGLINE-23 (#1064, 2026-12-04). Both backends read the error
+  `with_data_result` would return, `Executor::take_recv_error` for the
+  source's generation, when the source ends: io_uring in
+  `DirectForward::poll` (`backend/uring/conn_io.rs`) when the source has
+  `recv_finished()` or its slot is stale, mio at teardown in
+  `drain_pending_closes` and in `ForwardFuture::poll`'s stale-slot branch
+  (`backend/portable/`). A FIN records no error, so it resolves `Ok`. The
+  forward takes the error, so a read after it does not return it again.
+  `From<ForwardError> for io::Error` returns the inner error unchanged (the
+  count is dropped), so callers that matched `raw_os_error()` keep the
+  errno. In the new test the mio task is not dropped on the reset: the
+  source is an outbound connection, whose teardown wakes the task that
+  owns it, and that task reads the recorded result. Tests:
+  `ringline/tests/forward_result.rs`, both backends: a source that sends
+  10 bytes and resets resolves `Err` with `forwarded() == 10` and
+  `ECONNRESET`; one that sends 10 bytes and a FIN resolves `Ok(10)`. On
+  mio the reset test fails with the teardown change reverted (it reports
+  `Ok(10)`), and the FIN test fails when the FIN path is mutated to report
+  an error. io_uring (SystemsLab `01a241b0-5f12-71be-2fd1-a04897460450`,
+  Debian 13, Linux 6.12.116, one run): both tests pass, and so do the lib
+  suite (1243 passed), every ringline integration test and the three
+  clippy runs. With the L2 change reverted, the reset test fails reporting
+  `Ok(10)` and the FIN test passes. With the FIN branch made to resolve
+  `Err`, only the FIN test fails. An earlier run,
+  `01a241a9-477e-710b-1e00-cb79069446d8`, gave the same test and mutation
+  results, but its clippy and lib builds failed on an io_uring-only unit
+  test that still read the errno directly.
 - **L3** `recv_ready` resolves when unread bytes exist, including bytes a
   parser has already declined. A loop of `recv_ready().await` then
   `try_with_data`, with a 200-byte message arriving in two writes 200 ms
@@ -2493,7 +2598,7 @@ findings are unaffected.
 | F16 | Open, and since #1026 on mio too; fixed later by RINGLINE-21 (#1051) | `AccumulatorTable::release` pools `acc.buf` without checking `spent` (`accumulator.rs:555–561`); mio's `arm_recv` now calls `detach_for_recv` (`backend/mio/driver.rs:1215–1217`). RINGLINE-21: `release` drops `frozen` and `spent` first, and `DirectPool::put` refuses a shared buffer |
 | F17 | Open | `unix_path_to_sockaddr` truncates to `sun_path - 1` with no error (`backend/sockaddr.rs:87–89`); the limit is 103 bytes on macOS, where `sun_path` is 104 (`sys.rs:28`) |
 | F18 | Open | `create_unix_listener` calls `remove_file(path)` unconditionally (`worker.rs:3337`) |
-| F19 | Open | a waiting send is retried only on a writable, write-closed or error event (`backend/completion_backend/mio_backend.rs:475–476`, `:719–733`); mio has no send backstop, as #1029's PR body states. Whether a peer's `shutdown(Both)` now fails the send is unverified |
+| F19 | Fixed on Linux (RINGLINE-14, #1062): `MioBackend` retries a send waiting for room once a second (`SEND_BACKSTOP_INTERVAL`, `run_send_backstop`), so a Unix peer's `SHUT_RD` fails it with `EPIPE`; a peer's `shutdown(Both)` already did, through `EPOLLHUP`. On macOS the kernel returns `EAGAIN` until the peer closes, so the send waits for the close; tests `a_unix_peers_shut_rd_fails_the_send*`, `a_unix_peers_full_shutdown_fails_the_send*`, `a_tcp_peers_full_shutdown_fails_the_send_by_its_close`, `a_unix_peers_shut_rd_fails_a_waiting_send_through_the_backstop`; see the F19 section | `backend/portable/mio.rs`: `run_send_backstop`, `bound_by_backstop`, `send_backstop_at`; before the fix a waiting send was retried only on a writable, write-closed or error event |
 | F20 | Fixed (RINGLINE-15) on both backends: `RecvReadyFuture` reads `Driver::recv_readable` (accumulator only); tests `recv_ready_ignores_bytes_a_direct_receive_holds` (io_uring), `recv_ready_ignores_bytes_an_in_flight_receive_holds` (mio, fails with the fix reverted) | `RecvReadyFuture::poll` resolves on `recv_buffered > 0` (`runtime/io.rs:4282`), which counts `recv_direct_held` (`backend/uring/driver.rs:2112–2119`); mio's `recv_buffered` now adds `backend_conns[..].held` (`backend/mio/driver.rs:712–714`) |
 | F21 | Open | `WithBytesFuture::poll` reads `recv_finished()` before the callback (`runtime/io.rs:2393`) and uses that value after it (`:2498–2501`) |
 | F22 (part limit) | Open | io_uring refuses more than `MAX_IOVECS` parts (`handler.rs:4091`, `:4125`); mio's `submit_batch` and `build` take any number (`runtime/io.rs:1995–2062`); `send_parts` rustdoc names no backend (`:3454–3455`) |
@@ -2508,7 +2613,7 @@ findings are unaffected.
 | PL4 | Open | mio's UDP drain continues on `ConnectionRefused` and breaks on any other error (`backend/mio/event_loop.rs:1556–1557`, `:1601–1603`) |
 | PL5 | Open | io_uring counts a UDP send error in `SEND_ERRORS` only (`backend/uring/event_loop.rs:4721–4723`) |
 | PL6 (zero-copy half) | Open; needs a Linux run to see a 0 result | `handle_send_msg_zc` settles 0 as `WriteZero` (`backend/uring/event_loop.rs:4252`) and then, under `result >= 0`, counts `total_len` sent and submits the next send (`:4266–4269`) |
-| PL7 | Open; code rewritten by #1026 and #1029 | mio `forward_push` refuses only a stale generation, a missing `stream_fd` or an `aborted` queue (`backend/mio/driver.rs:1654–1668`); a sink write error reaches `close_connection` without setting `aborted` |
+| PL7 | Open; code rewritten by #1026 and #1029; fixed later by RINGLINE-23 (#1064): `forward_push` also refuses a sink with `close_requested()` | mio `forward_push` refuses only a stale generation, a missing `stream_fd` or an `aborted` queue (`backend/mio/driver.rs:1654–1668`); a sink write error reaches `close_connection` without setting `aborted` |
 | PL8 | Fixed, #1028 | when `tls_recv_arm` has no room, mio aborts the receive with `QuotaExceeded` (`backend/mio/driver.rs:1199–1211`), as io_uring does |
 | PL9 | Open; fixed later by RINGLINE-21 (#1051) | `with_bytes` calls the callback between `take_frozen` and `put_back` with no unwind guard (`runtime/io.rs:2440–2490`). RINGLINE-21: `catch_unwind` puts the view back; `with_data` and `try_with_data` clear a forward's count on a panic (io_uring) |
 | D1 | Open | `SendHalf::send` rustdoc still says starvation resolves `Err` and closes the connection (`runtime/io.rs:3433–3437`) |
@@ -2525,7 +2630,7 @@ findings are unaffected.
 | D14 | Open | `eof_truncated` goes through `with_state` (`runtime/io.rs:1563–1564`); its rustdoc (`:3281–3291`) has no Panics section |
 | D15 | No longer applies as written, #1026; replaced by a wrong sentence | mio plaintext now arms a receive on a waiting byte only for a reader, a forward or TLS (`backend/mio/event_loop.rs:1424–1435`), so both backends behave alike; the `peer_closed` rustdoc still says mio receives whenever the socket is readable (`runtime/io.rs:3300–3302`) |
 | D16 | Open | `CLAUDE.md:195` still says "recv → accumulator append"; the growth copy is missing from the io_uring row (`:279`) and, since #1026, the mio row (`:281`) |
-| D17 | Open | `runtime/io.rs:2652` (`< len` means FIN) and `:2673` (`EPIPE` on sink close) unchanged; io_uring returns the send's errno (`:4123–4131`) |
+| D17 | Open; fixed later by RINGLINE-23 (#1064): the rustdoc states the FIN/error split and each backend's sink error | `runtime/io.rs:2652` (`< len` means FIN) and `:2673` (`EPIPE` on sink close) unchanged; io_uring returns the send's errno (`:4123–4131`) |
 | D18 | Partly fixed, #1006 | the TLS truncation comment is fixed (`backend/uring/event_loop.rs:1502–1504`); `docs/recv-direct-design.md:371–372`, `:493`, `:679–681`, `:696`, `:703`, `:766–767`, `:928–932`, `docs/recv-arrival-times-design.md:78`, `:81`, `:125–138`, `:432–459`, `ringline/tests/echo.rs:7754` and the `ringline/tests/recv_direct.rs:1378`, `:1466` test names are unchanged; `docs/recv-direct-design.md:699–701` still says mio reads into an 8 KiB per-worker buffer and appends it (`handle_readable`), a path #1026 removed |
 | D19 | Open | `with_bytes` example uses `Bytes::copy_from_slice` (`runtime/io.rs:2859`) while saying `Bytes::slice()` (`:2838`); `docs/syscalls-and-copies.md:80` against `:76`; test name as F26 |
 | D20 | Open | `runtime/io.rs:7203–7211`, `:7230–7232` say mio behaves identically; mio sends chunk by chunk and stops at the first failure (`:7234–7254`) |
@@ -2533,7 +2638,7 @@ findings are unaffected.
 | D22 | Open | release is queued on `udp_pending_replenish` (`runtime/io.rs:7398–7404`); mio still calls `to_vec()` (`backend/mio/event_loop.rs:1538`, `:1626`) |
 | D23 | The CHANGELOG statement found at 97597ea8 fixed by #1006 (`CHANGELOG.md:36`); item 1's README half and item 2 fixed by #1007 (`README.md:124`); rest open | the `connect_unix` rustdoc (`runtime/io.rs:759–778`) still does not say it fails on mio (`handler.rs:3238–3243`); items 3 to 7 unchanged (e.g. `config.rs:1067`, `acceptor.rs:284`) |
 | L1 | Open | `runtime/stream.rs` has no commits in the range; `poll_read` returns `Ok(0)` (`:126`, `:137`) |
-| L2 | Open | io_uring resolves `Ok(forwarded)` when the source `recv_finished()`, FIN or error (`runtime/io.rs:4161–4168`, `:4207`); mio records `Ok` at teardown (`backend/mio/event_loop.rs:1745–1748`) |
+| L2 | Open; decided by the owner on 2026-12-04 and implemented by RINGLINE-23 (#1064): `Result<usize, ForwardError>`, `Err` on a source or sink error | io_uring resolves `Ok(forwarded)` when the source `recv_finished()`, FIN or error (`runtime/io.rs:4161–4168`, `:4207`); mio records `Ok` at teardown (`backend/mio/event_loop.rs:1745–1748`) |
 | L3 | Open | `recv_ready` is level-triggered on `recv_buffered > 0` (`runtime/io.rs:4281–4283`) |
 | L4 | Plaintext half no longer applies, #1026; TLS half open | mio plaintext reads only for a parked read (`backend/mio/event_loop.rs:1424–1434`); a TLS connection reads with no reader and a reset drops the task with decrypted bytes unread (`:1310–1318`) |
 | L5 | Plaintext half no longer applies on mio, #1026; TLS half open on both backends | mio TLS reads with no reader (`backend/mio/event_loop.rs:1428–1434`); io_uring TLS re-arms after each completion once the hangup poll fired (`backend/uring/event_loop.rs:1655–1659`) |

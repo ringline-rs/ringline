@@ -363,7 +363,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   both backends. On io_uring it sends from the source's accumulator through
   the sink's send queue; on mio it copies the bytes into sends queued on the
   sink. A TLS sink is refused with `EPROTOTYPE`. On mio the source stops
-  reading while the sink has `forward_hold_cap` sends queued.
+  reading while the sink has `forward_hold_cap` sends queued. It resolves
+  `Ok(n)` when `len` bytes are forwarded or the source's read half ends
+  cleanly (a FIN, a TLS close_notify, or a close the handler requested), and
+  `Err(ForwardError)` when the source fails, the sink fails, or the call
+  is refused. `ForwardError::forwarded()` is the count of bytes forwarded
+  before the error and `error()` the `io::Error`; `From<ForwardError> for
+  io::Error` lets `?` work in a function that returns `io::Result`.
 - `metrics::park_abandon::RECEIVE_ARMED` (14, `op=receive_armed` on
   `ringline/park_abandoned`): a park whose install found a receive, hangup
   poll or hangup peek armed.
@@ -1865,6 +1871,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   and unconnected io_uring sockets delivered it. It is now delivered as an
   empty datagram. In 0.2.0 to 0.6.12. (#1058)
 
+- On Linux with the mio backend (a `force-mio` build, or one made on a
+  host with a kernel older than 6.8), a send waiting for room on a
+  Unix-domain connection whose peer called `shutdown(SHUT_RD)` waited until
+  the peer closed: every write fails with `EPIPE`, and no readiness event
+  reports it. The mio backend now retries a send waiting for room once a
+  second, as io_uring's send backstop does, so the send fails with `EPIPE`
+  within about a second. On macOS a write after a Unix peer's `SHUT_RD`
+  returns `EAGAIN` until the peer closes, so there the send still waits
+  for the close. In 0.1.0 to 0.6.12. (#1062)
+
 - A connect whose setup failed with an operating-system error resolved to
   an `io::Error` of kind `Other` wrapping a `ringline::Error::Io`. It now
   resolves to that error, with its own kind: `socket(2)` failing (for
@@ -2001,7 +2017,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   of a 2048 × 64 KiB pool made 32 MiB resident, and 2 MiB under THP
   `never` (Linux 6.12); the cost is per worker. A pool that
   `prefault_buffers` does not prefault is now advised `MADV_NOHUGEPAGE`. A
-  prefaulted pool, resident in full either way, keeps huge pages.
+  prefaulted pool, resident in full either way, keeps huge pages. On Unix the
+  pool is an anonymous mapping of its own, so the advice covers no other
+  memory, and a pool that is not prefaulted has no resident page until a
+  send writes it (#1059). Every 0.6 release allocated the pool with
+  `vec![0; n]`. Once glibc has freed a mapped allocation of at most 32 MiB,
+  it serves smaller ones from its heap, and `calloc` then writes the recycled memory,
+  so the default 16 MiB pool could be resident at creation.
 - A connection slot no longer holds a recv accumulator allocation while no
   connection uses it (#935). Every 0.6 release allocated an accumulator for
   every slot at startup, `recv_accumulator_capacity` bytes on io_uring and

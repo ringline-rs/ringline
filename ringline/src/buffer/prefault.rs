@@ -2,11 +2,10 @@
 //! not prefaulted, advise the kernel not to back it with transparent huge
 //! pages (`no_huge_pages`).
 //!
-//! `vec![0u8; n]` goes through `alloc_zeroed`, which for a large allocation
-//! hands back mapped-but-untouched pages: the mapping exists, but every page is
-//! the shared zero page until something writes to it. The first write takes a
-//! minor fault. For the send copy pool, the only buffer prefaulted, that write
-//! is the first send through a slot.
+//! On Unix the send copy pool's memory is an anonymous mapping of its own
+//! (`buffer::pool_memory`): no page is resident until something writes to it,
+//! and the first write takes a minor fault. For the send copy pool, the only
+//! buffer prefaulted, that write is the first send through a slot.
 //!
 //! Prefaulting moves that cost to launch:
 //!
@@ -82,13 +81,10 @@ pub(crate) fn prefault(buf: &mut [u8]) {
 /// resident in 2 MiB pieces (#936 has measurements). The advice is ignored
 /// where it fails, as on a kernel built without THP. No-op off Linux.
 ///
-/// The advice applies to the memory, not to the allocation. A buffer that
-/// the allocator served from its heap rather than a mapping of its own
-/// leaves the advice on that heap range after it is freed, for whatever
-/// the allocator puts there next. On 64-bit glibc, an allocation below
-/// 32 MiB comes from the heap only after glibc has freed a mapped
-/// allocation of at least that size; one of 32 MiB or more is always
-/// mapped on its own.
+/// The advice applies to the memory, not to the allocation. The send pool
+/// passes its own mapping (`pool_memory`), so the advice ends when the pool
+/// is unmapped; a heap buffer would leave it on heap memory after it is
+/// freed.
 pub(crate) fn no_huge_pages(buf: &mut [u8]) {
     #[cfg(target_os = "linux")]
     {
