@@ -7,6 +7,9 @@ pub(crate) mod sockaddr;
 #[cfg_attr(test, macro_use)]
 pub(crate) mod completion_backend;
 
+// What a UDP socket does after a receive fails (both backends).
+pub(crate) mod udp_drain;
+
 // Shared UDP GRO helpers (cmsg parsing + constants) used by both backends.
 // GRO is a Linux UDP feature (`UDP_GRO`); the module is Linux-only.
 #[cfg(target_os = "linux")]

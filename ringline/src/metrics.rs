@@ -38,7 +38,7 @@ pub static RECV_RING: ShardedCounterGroup = ShardedCounterGroup::new(recv_ring::
 pub static RECV_DIRECT: ShardedCounterGroup = ShardedCounterGroup::new(recv_direct::COUNT);
 
 #[metric(name = "ringline/udp", description = "UDP counters")]
-pub static UDP: ShardedCounterGroup = ShardedCounterGroup::new(4);
+pub static UDP: ShardedCounterGroup = ShardedCounterGroup::new(5);
 
 /// Why a started park did not complete (tier 3, #443).
 ///
@@ -81,8 +81,9 @@ pub static RECV_ARRIVAL: ShardedCounterGroup = ShardedCounterGroup::new(recv_arr
 pub static CONNECTIONS_ACTIVE: Gauge = Gauge::new();
 
 /// io_uring: what the ring refused and a worker is waiting to retry, summed
-/// over workers: stream sends and receive arms on retry lists, UDP re-arms,
-/// merged accept arms, fs, direct I/O and NVMe commands queued for a push,
+/// over workers: stream sends and receive arms on retry lists, hangup polls
+/// whose connection has no park pending, UDP re-arms, merged accept arms,
+/// fs, direct I/O and NVMe commands queued for a push,
 /// and one per worker whose last submit left SQEs queued (refused, or only
 /// some submitted). Nonzero while the kernel refuses submissions; each worker withdraws its share when it exits.
 #[metric(
@@ -377,7 +378,8 @@ pub mod ring {
     /// io_uring: waits a worker set because something the ring refused was
     /// still owed after the retry drains (`ringline/ring/push_retries_pending`
     /// lists what counts). A UDP re-arm or merged accept arm due that
-    /// iteration counts once even when its next push succeeds. The worker
+    /// iteration, or a hangup poll owed from the last one, counts once even
+    /// when its next push succeeds. The worker
     /// blocks until a completion or the retry is due; the wait starts at
     /// 50 µs and doubles up to 10 ms.
     pub const PUSH_RETRY_WAITS: usize = 9;
@@ -509,6 +511,10 @@ pub mod udp {
     /// (`pool::BUFFER_RING_EMPTY`), and the kernel drops what does not fit in
     /// the receive buffer, which this counter does not see.
     pub const DATAGRAMS_DROPPED: usize = 3;
+    /// Receive errors that delayed the socket's next receive by
+    /// `UDP_RECV_RETRY` (io_uring only): an errno that is not a one-shot
+    /// ICMP error, or an end that follows `MAX_DRAIN_ERRORS` ends in a row.
+    pub const RECV_DELAYED: usize = 4;
 }
 
 /// Initialize per-entry metadata (labels) for all counter groups.
@@ -722,6 +728,7 @@ pub fn init_metadata() {
         "op".into(),
         "datagrams_dropped".into(),
     );
+    UDP.insert_metadata(udp::RECV_DELAYED, "op".into(), "recv_delayed".into());
 }
 
 #[cfg(test)]
@@ -811,6 +818,7 @@ mod tests {
             udp::DATAGRAMS_SENT,
             udp::SEND_ERRORS,
             udp::DATAGRAMS_DROPPED,
+            udp::RECV_DELAYED,
         ] {
             assert!(UDP.increment(idx), "UDP[{idx}] out of bounds");
         }

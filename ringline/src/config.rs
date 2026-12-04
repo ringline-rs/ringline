@@ -1549,9 +1549,10 @@ impl ConfigBuilder {
     /// connection count to the other workers, which merged accept mode reads
     /// to place and park connections. On an idle worker it sets how long work
     /// deferred by a full submission queue or a full peer channel waits for
-    /// its retry: one tick for a send, the eventfd read that carries
-    /// cross-thread wakes, a hangup poll or a park hand-off, and four ticks
-    /// for a Close or `shutdown`. A park drain lasts 64 loop iterations, so on
+    /// its retry: one tick for the eventfd read that carries cross-thread
+    /// wakes or a park hand-off, and four ticks for a Close or `shutdown`.
+    /// Sends, receive arms and hangup polls the ring refused are retried on
+    /// the push-retry backoff (50 µs doubling to 10 ms) whatever the tick is. A park drain lasts 64 loop iterations, so on
     /// an idle worker 64 ticks. An idle worker wakes once per tick: at 1 ms
     /// one pinned worker used 3.5% of a core, and at 10 ms 0.5% (Linux 6.12
     /// VM).

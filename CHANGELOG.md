@@ -1842,6 +1842,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   armed again, at once the first time and after 1 s when the next peek
   also finds nothing. Not in a release. (#1052)
 
+- On io_uring, when the ring refused the push of a connection's hangup poll,
+  the worker retried it at its next tick (10 ms by default). With
+  `tick_timeout_us(0)` it retried only after some other event woke it, so a
+  peer's FIN or reset on that connection could go unseen while nothing else
+  happened. The owed push now bounds the worker's wait under the same backoff
+  as the other refused pushes. Not in a release. (#1055)
+
+- On io_uring, a UDP socket whose multishot receive ended with an error
+  that repeats on every re-arm (`EINVAL`, `EFAULT`, `EBADF`, an LSM's
+  `EACCES` or `EPERM`) re-armed at once each time, so the worker spun at
+  full CPU. A receive that ends with an error now re-arms at once only
+  after an ICMP error or `EINTR`, as the mio backend's receive does. After
+  any other error, or at the 17th end in a row with no datagram between
+  them, it re-arms after 10 ms. One `warn` line per second per socket reports the delay, and
+  `ringline/udp` `op=recv_delayed` counts it. The socket is never stopped.
+  In 0.1.1 to 0.6.12. (#1056)
+
 - A connect whose setup failed with an operating-system error resolved to
   an `io::Error` of kind `Other` wrapping a `ringline::Error::Io`. It now
   resolves to that error, with its own kind: `socket(2)` failing (for
