@@ -7349,16 +7349,11 @@ mod tests {
             .user_data
     }
 
-    fn udp_send_errors() -> u64 {
-        crate::metrics::UDP
-            .value(crate::metrics::udp::SEND_ERRORS)
-            .unwrap_or(0)
-    }
-
     /// A send to the connected peer that completes with an earlier
     /// datagram's `ECONNREFUSED` is pushed again once from its slot, which
-    /// holds its send slot and pool slot. A second failure releases both and
-    /// counts one send error.
+    /// holds its send slot and pool slot. A second failure releases both.
+    /// (`SEND_ERRORS` is process-global, so the integration test
+    /// `udp_connected_bind_sends_after_peer_was_unreachable` checks it.)
     #[test]
     fn a_connected_udp_send_refused_by_an_earlier_icmp_error_is_sent_again_once() {
         let (mut el, _) = udp_connected_loop();
@@ -7367,26 +7362,23 @@ mod tests {
         let free_pool = el.driver.send_copy_pool.free_count();
         el.driver.udp_send_to(0, peer, b"datagram", None).unwrap();
         let ud = last_udp_send(&el);
-        let errors = udp_send_errors();
 
         el.driver.ring.last_pushed = None;
         el.test_dispatch_cqe(ud, -libc::ECONNREFUSED, 0);
         assert_eq!(last_udp_send(&el), ud, "the same send is pushed again");
         assert_eq!(el.driver.udp_sockets[0].send_freelist.len(), free_slots - 1);
         assert_eq!(el.driver.send_copy_pool.free_count(), free_pool - 1);
-        assert_eq!(udp_send_errors(), errors, "a resend is not a send error");
 
         el.driver.ring.last_pushed = None;
         el.test_dispatch_cqe(ud, -libc::ECONNREFUSED, 0);
         assert!(el.driver.ring.last_pushed.is_none(), "sent again only once");
         assert_eq!(el.driver.udp_sockets[0].send_freelist.len(), free_slots);
         assert_eq!(el.driver.send_copy_pool.free_count(), free_pool);
-        assert_eq!(udp_send_errors(), errors + 1);
     }
 
     /// Only `ECONNREFUSED` on a send to the connected peer is sent again,
     /// as the mio backend retries: another errno, or a send to another
-    /// address, is released and counted at once.
+    /// address, is released at once.
     #[test]
     fn a_udp_send_is_sent_again_only_for_econnrefused_to_the_connected_peer() {
         let (mut el, _) = udp_connected_loop();
@@ -7396,15 +7388,17 @@ mod tests {
         for (to, errno) in [(peer, libc::EHOSTUNREACH), (other, libc::ECONNREFUSED)] {
             el.driver.udp_send_to(0, to, b"datagram", None).unwrap();
             let ud = last_udp_send(&el);
-            let errors = udp_send_errors();
             el.driver.ring.last_pushed = None;
             el.test_dispatch_cqe(ud, -errno, 0);
             assert!(
                 el.driver.ring.last_pushed.is_none(),
                 "{to} {errno}: not sent again"
             );
-            assert_eq!(el.driver.udp_sockets[0].send_freelist.len(), free_slots);
-            assert_eq!(udp_send_errors(), errors + 1, "{to} {errno}");
+            assert_eq!(
+                el.driver.udp_sockets[0].send_freelist.len(),
+                free_slots,
+                "{to} {errno}: released"
+            );
         }
     }
 
