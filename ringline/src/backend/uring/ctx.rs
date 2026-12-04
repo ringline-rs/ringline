@@ -337,9 +337,7 @@ impl<'a> DriverCtx<'a> {
         conn: ConnId,
         id: crate::runtime::send_completion::SendId,
     ) -> SendBuilder<'_, 'a> {
-        let mut builder = SendBuilder::new(self, conn);
-        builder.send_id = Some(id);
-        builder
+        SendBuilder::new(self, conn).with_send_id(id)
     }
 
     /// The send-pool slots a waiting batch of `parts` on a plaintext

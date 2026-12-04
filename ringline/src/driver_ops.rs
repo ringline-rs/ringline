@@ -6,8 +6,12 @@
 //! call resolves statically to one implementation. Nothing names
 //! `dyn DriverOps`.
 //!
-//! An operation only one driver supports is still a method here: the other
-//! driver's implementation refuses it with [`io::ErrorKind::Unsupported`].
+//! `send_parts` and the NVMe operations, which only the io_uring driver
+//! supports, are methods here; the portable driver refuses them with
+//! [`io::ErrorKind::Unsupported`]. The other io_uring-only operations
+//! (`send_parts_awaited`, `zero_copy_over_cap`, `batch_plain_slots`,
+//! `batch_plain_ready`, `fs_close`) are inherent methods of the io_uring
+//! `DriverCtx`, called from `cfg(has_io_uring)` code.
 //!
 //! [`DriverCore`] holds the borrows both contexts make of their driver's
 //! state, so an operation whose body is the same on both drivers is a
@@ -107,7 +111,9 @@ pub(crate) trait DriverOps<'a> {
     // ── worker ──────────────────────────────────────────────────────────
 
     /// Request shutdown of this worker's event loop.
-    /// The worker stops at its next shutdown check, made once per iteration.
+    /// The worker stops at its next shutdown check. It checks once per
+    /// iteration, after draining the completions its wait returned and before
+    /// polling tasks.
     fn request_shutdown(&mut self) {
         *self.core_mut().shutdown_requested = true;
     }
@@ -116,16 +122,18 @@ pub(crate) trait DriverOps<'a> {
 
     /// Send a copy of `data` on `conn`, unawaited.
     ///
-    /// Admission is transactional: on `Err` nothing has been queued. Every
-    /// public send attaches an id ([`send_awaited`](Self::send_awaited)), so
-    /// only tests call this.
+    /// Admission is transactional: on `Err` nothing has been queued, except
+    /// that a TLS encryption failure closes the connection (see each driver's
+    /// `send_inner`). A send wider than the whole send pool is refused with
+    /// `InvalidInput`. Every public send attaches an id
+    /// ([`send_awaited`](Self::send_awaited)), so only tests call this.
     #[cfg_attr(not(test), allow(dead_code))]
     fn send(&mut self, conn: ConnId, data: &[u8]) -> io::Result<()> {
         self.send_inner(conn, data, None, false)
     }
 
-    /// [`send`](Self::send), with `id` attached to the send's final chunk:
-    /// its completion settles `id` with `data.len()`. On `Err` nothing was
+    /// [`send`](Self::send), with `id` attached to the send: it settles with
+    /// `data.len()` once the send's last byte is written. On `Err` nothing was
     /// queued and `id` is the caller's to cancel.
     fn send_awaited(&mut self, conn: ConnId, data: &[u8], id: SendId) -> io::Result<()> {
         self.send_inner(conn, data, Some(id), false)
