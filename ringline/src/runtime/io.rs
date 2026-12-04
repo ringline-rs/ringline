@@ -52,7 +52,12 @@ pub enum ParseResult {
     /// multi-MB message arriving in chunks).
     ///
     /// `with_data` and `with_bytes` only reserve with `additional`, so an
-    /// `additional` that is too large costs memory.
+    /// `additional` that is too large costs memory. The reservation is at
+    /// most [`recv_accumulator_max`](crate::ConfigBuilder::recv_accumulator_max)
+    /// less the bytes buffered. With that cap disabled (`usize::MAX`) it is
+    /// not bounded: an `additional` above `isize::MAX` panics with a
+    /// capacity overflow, and an allocation the allocator cannot satisfy
+    /// aborts the process.
     NeedAtLeast(usize),
 }
 

@@ -1237,6 +1237,12 @@ impl ConfigBuilder {
     /// plaintext and TLS connections alike. Defaults to 1 GiB;
     /// `usize::MAX` disables the cap. Must be at least 1.
     ///
+    /// The cap also bounds the allocation a parser's
+    /// [`ParseResult::NeedAtLeast`](crate::ParseResult::NeedAtLeast) sizes.
+    /// With the cap disabled that allocation is the buffered bytes plus the
+    /// parser's value, unbounded; a value the allocator cannot satisfy
+    /// aborts the process.
+    ///
     /// Servers accepting data from untrusted peers should set this to
     /// 4–16× the typical request size. The parser must be able to see a
     /// complete message within the cap: protocol clients that parse whole
