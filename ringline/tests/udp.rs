@@ -2838,10 +2838,21 @@ impl AsyncEventHandler for ProbesClosedPeer {
             // port: the kernel answers each probe with ICMP port
             // unreachable, which a connected socket records.
             let mut results = Vec::new();
+            // The probes go out in one poll, with no await between them, so
+            // the worker's receive armed on this socket cannot take the ICMP
+            // error the first probe provokes. On mio each probe is sent
+            // inline, and the error arrives while the task blocks below. On
+            // io_uring both probes are submitted in one `io_uring_enter`
+            // after this poll returns. Either way the second send finds the
+            // error pending.
             for _ in 0..UNREACH_PROBES.load(Ordering::SeqCst) {
                 results.push(format!("{:?}", udp.send_to(peer, b"probe")));
-                ringline::sleep(Duration::from_millis(50)).await;
+                // Blocking on purpose: the worker cannot run its receive
+                // meanwhile, and macOS delivers the ICMP error to the
+                // socket after `send` returns.
+                std::thread::sleep(Duration::from_millis(20));
             }
+            ringline::sleep(Duration::from_millis(50)).await;
             *UNREACH_PROBE_RESULTS.lock().unwrap() = Some(results);
             loop {
                 let (data, _from) = udp.recv_from().await;
@@ -2950,12 +2961,33 @@ fn udp_connected_bind_with_gro_receives_after_peer_was_unreachable() {
 }
 
 /// Sending to a peer whose port was unreachable succeeds, as it does on an
-/// unconnected socket.
+/// unconnected socket. The worker sends the probes without yielding, so the
+/// second finds the first's ICMP error still pending. On mio the inline
+/// `send` fails with it and is retried, so the call returns `Ok`. On
+/// io_uring `send_to` returns `Ok` at submission, so the result cannot show
+/// the send's fate: the send completes with the pending errno and the worker
+/// sends the datagram again from its slot. A resend that succeeds is not a
+/// send error, so `SEND_ERRORS` stays 0 on both backends; without the resend
+/// the failed completion is counted once.
+///
+/// The peer's port is unreachable for the whole run (it is connected to a
+/// decoy), so the test cannot read the resent datagram at the peer.
 #[test]
 fn udp_connected_bind_sends_after_peer_was_unreachable() {
     let _guard = UDP_SLOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let before = ringline::metrics::UDP
+        .value(ringline::metrics::udp::SEND_ERRORS)
+        .unwrap_or(0);
     let (results, _) = probe_closed_peer(2, false);
+    let after = ringline::metrics::UDP
+        .value(ringline::metrics::udp::SEND_ERRORS)
+        .unwrap_or(0);
     assert_eq!(results, vec!["Ok(())", "Ok(())"]);
+    assert_eq!(
+        after - before,
+        0,
+        "no send should fail: the pending error belongs to the first probe"
+    );
 }
 
 // ── Moving a half after an abandoned receive ───────────────────────────
