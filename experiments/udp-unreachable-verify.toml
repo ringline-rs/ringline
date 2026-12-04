@@ -87,6 +87,9 @@ echo 1 > /home/anvil/status
   # The resend's unit tests, then two mutations of them.
   U=sent_again
   cargo test --locked -p ringline --lib -- $U a_refused_udp_resend_is_retried 2>&1 | grep -E "^test |test result|panicked"
+  # Together in one process, 20 times: the tests share no process-global state.
+  ok=0; for i in $(seq 20); do cargo test --locked -q -p ringline --lib -- $U a_refused_udp_resend_is_retried >/dev/null 2>&1 && ok=$((ok+1)); done
+  echo "RESULT unit_together_ok=$ok/20"
   # M2: the slot is never marked resent. Predicted: the sent-again-once test fails.
   sed -i 's/^            slot.resent = true;$/            let _ = slot;/' $e
   if cmp -s $e /tmp/mut.orig; then echo "RESULT mutation=M2 APPLIED_NOTHING"; else
