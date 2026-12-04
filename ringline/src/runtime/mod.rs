@@ -47,8 +47,9 @@ pub(crate) enum IoResult {
 /// On the io_uring backend the buffer is borrowed from the kernel-provided buffer
 /// ring (`Kernel` variant) and the consumer must push the `bid` to the driver's
 /// `udp_pending_replenish` after reading the data so the buffer goes back to the
-/// kernel. On the mio backend the buffer is owned (`Owned` variant) and the
-/// `Vec<u8>` is dropped normally.
+/// kernel; a connected socket's empty datagram is the exception and is `Owned`.
+/// On the mio backend the buffer is owned (`Owned` variant) and the `Vec<u8>` is
+/// dropped normally.
 pub(crate) struct PendingUdpDatagram {
     pub(crate) peer: std::net::SocketAddr,
     pub(crate) buf: PendingUdpBuf,
@@ -71,10 +72,8 @@ pub(crate) struct PendingUdpDatagram {
 }
 
 pub(crate) enum PendingUdpBuf {
-    /// User-owned buffer (mio backend or any path that needed to copy).
-    /// Only constructed by the mio backend; on io_uring this variant is dead
-    /// code (the kernel-buffer path is always used).
-    #[cfg_attr(has_io_uring, allow(dead_code))]
+    /// Owned buffer. The mio backend uses it for every datagram; on io_uring
+    /// only a connected socket's empty datagram (`handle_recv_udp`) uses it.
     Owned(Vec<u8>),
     /// Reference into a kernel-provided buffer (io_uring backend, zero-copy).
     ///
@@ -140,7 +139,7 @@ impl PendingUdpDatagram {
 
     /// If this entry holds a kernel-provided buffer, return the bid so the
     /// caller can push it to `udp_pending_replenish`. Returns `None` for
-    /// owned-buffer entries (mio).
+    /// `Owned` entries.
     #[cfg_attr(not(has_io_uring), allow(clippy::match_single_binding))]
     pub(crate) fn bid_to_release(&self) -> Option<u16> {
         match &self.buf {

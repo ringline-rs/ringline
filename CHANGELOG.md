@@ -1859,6 +1859,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `ringline/udp` `op=recv_delayed` counts it. The socket is never stopped.
   In 0.1.1 to 0.6.12. (#1056)
 
+- On io_uring, a UDP socket bound with `bind_udp_connected` dropped every
+  zero-length datagram from its peer: `recv_from` never returned it and
+  `ringline/udp` `op=datagrams_received` did not count it. The mio backend
+  and unconnected io_uring sockets delivered it. It is now delivered as an
+  empty datagram. In 0.2.0 to 0.6.12. (#1058)
+
 - A connect whose setup failed with an operating-system error resolved to
   an `io::Error` of kind `Other` wrapping a `ringline::Error::Io`. It now
   resolves to that error, with its own kind: `socket(2)` failing (for
