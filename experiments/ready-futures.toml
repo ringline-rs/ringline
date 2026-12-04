@@ -1,0 +1,120 @@
+# Readiness futures resolve only when the next operation can proceed
+# (RINGLINE-15, F10 and F20): UdpSendReadyFuture also needs a copy-pool slot,
+# RecvReadyFuture ignores bytes a direct receive holds.
+#
+# Builds on io_uring, runs clippy (all targets; workspace without
+# ringline-bench; stub engine), the two new lib tests, the whole ringline lib
+# suite, then two mutations, each of which must make the new tests fail:
+#
+#   M1 recv_ready counts held bytes (recv_readable -> recv_buffered)
+#   M2 send_ready ignores the copy pool (drops the free_count check)
+#
+#   git diff <ref>..HEAD > change.patch
+#   systemslab artifact upload change.patch --context "$CTX"
+#   systemslab submit experiments/ready-futures.toml --context "$CTX" \
+#     -p image=<image> -p ref=<commit on {repo}> -p patch_artifact=<artifact id>
+
+name = "ready futures on {image}"
+
+[params]
+image = "debian-13-6.12"
+ref = "bab3b0cd"
+repo = "https://github.com/brayniac/ringline"
+patch_artifact = "set-me"
+
+[[jobs]]
+name = "vm"
+tags = ["validation"]
+
+[[jobs.steps]]
+uses = "anvil-vm"
+
+[jobs.steps.with]
+shape = "z4.c"
+image = "{image}"
+slots = 1
+memory_gib = 8
+ports = 0
+gpu = false
+boot_timeout = 600
+payload_timeout = 5400
+upload = true
+inputs = [{ artifact = "{patch_artifact}", name = "change.patch", dest = "/home/anvil" }]
+artifacts = ["/home/anvil/run.log", "/home/anvil/unit.out", "/home/anvil/lib.out", "/home/anvil/clippy.out"]
+payload = '''
+set -o pipefail
+echo 1 > /home/anvil/status
+{
+  cat /etc/anvil-instance.json 2>/dev/null; echo
+  echo "== guest =="; uname -r; nproc; grep PRETTY /etc/os-release
+  if ! command -v cc >/dev/null || ! command -v git >/dev/null; then
+    sudo apt-get update -qq
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential git curl >/dev/null
+  fi
+  if ! command -v cargo >/dev/null; then
+    curl -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal -c clippy
+    . "$HOME/.cargo/env"
+  fi
+  rustup component add clippy >/dev/null 2>&1
+  rustc -V
+  sysctl kernel.io_uring_disabled 2>/dev/null
+  # A test binary needs a generous RLIMIT_NOFILE, and on kernels that charge
+  # rings to RLIMIT_MEMLOCK the default 8 MiB is too low (CLAUDE.md). This
+  # group is a subshell of the pipeline, so raise its limits, not $$.
+  sudo prlimit --pid $BASHPID --memlock=unlimited:unlimited --nofile=65536:65536 || exit 1
+  ulimit -n; ulimit -l
+  git clone -q {repo} "$HOME/src" || { echo "CLONE FAILED"; exit 1; }
+  cd "$HOME/src" && git checkout -q {ref} || { echo "CHECKOUT FAILED"; exit 1; }
+  git log --oneline -1
+  sha256sum /home/anvil/change.patch
+  if [ -s /home/anvil/change.patch ]; then
+    git apply /home/anvil/change.patch || { echo "PATCH FAILED"; exit 1; }
+  fi
+  git status --short
+  # A mio build would not run the code under test: connect_unix is
+  # unimplemented there.
+  cargo build --locked -q -p ringline-bench --bin bench-server || { echo "BUILD FAILED"; exit 1; }
+  backend=$(./target/debug/bench-server --print-backend)
+  echo "backend=$backend"
+  [ "$backend" = "io_uring" ] || { echo "BACKEND MISMATCH"; exit 1; }
+
+  cargo clippy --locked --all-targets -- -D warnings > /home/anvil/clippy.out 2>&1
+  clippy_rc=$?
+  echo "RESULT clippy_rc=$clippy_rc"
+  [ $clippy_rc -eq 0 ] || tail -40 /home/anvil/clippy.out
+  cargo clippy --locked --workspace --exclude ringline-bench --all-targets -- -D warnings > /home/anvil/clippy2.out 2>&1
+  clippy2_rc=$?
+  echo "RESULT clippy_exclude_bench_rc=$clippy2_rc"
+  [ $clippy2_rc -eq 0 ] || tail -40 /home/anvil/clippy2.out
+  RINGLINE_STUB_ENGINE=1 cargo clippy --locked -p ringline -- -D warnings > /home/anvil/clippy3.out 2>&1
+  clippy3_rc=$?
+  echo "RESULT clippy_stub_rc=$clippy3_rc"
+  [ $clippy3_rc -eq 0 ] || tail -40 /home/anvil/clippy3.out
+
+  cargo test --locked -p ringline --lib -- recv_ready_ignores udp_send_ready_waits > /home/anvil/unit.out 2>&1
+  unit_rc=$?
+  echo "RESULT unit_rc=$unit_rc"
+  grep -E "^test |test result|panicked" /home/anvil/unit.out
+
+  cargo test --locked -p ringline --lib > /home/anvil/lib.out 2>&1
+  lib_rc=$?
+  echo "RESULT lib_rc=$lib_rc"
+  grep -E "FAILED|failed|test result|panicked" /home/anvil/lib.out | tail -40
+
+  mutate() {
+    name=$1; file=$2; expr=$3
+    cp $file /tmp/mut.orig
+    perl -0pi -e "$expr" $file
+    if cmp -s $file /tmp/mut.orig; then echo "RESULT mutation=$name APPLIED_NOTHING"; return; fi
+    cargo test --locked -p ringline --lib -- recv_ready_ignores udp_send_ready_waits > /home/anvil/mut-$name.out 2>&1
+    echo "RESULT mutation=$name rc=$?"
+    grep -E "FAILED|test result|error\[" /home/anvil/mut-$name.out | head -20
+    cp /tmp/mut.orig $file
+  }
+  mutate M1 ringline/src/runtime/io.rs 's/driver\.recv_readable\(self\.conn_index\)/driver.recv_buffered(self.conn_index)/'
+  mutate M2 ringline/src/runtime/io.rs 's/\n\s*&& driver\.send_copy_pool\.free_count\(\) > 0//'
+
+  [ $clippy_rc -eq 0 ] && [ $clippy2_rc -eq 0 ] && [ $clippy3_rc -eq 0 ] && [ $unit_rc -eq 0 ] && [ $lib_rc -eq 0 ] && echo 0 > /home/anvil/status
+} 2>&1 | tee /home/anvil/run.log
+exit "$(cat /home/anvil/status)"
+'''
