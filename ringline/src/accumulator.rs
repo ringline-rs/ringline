@@ -427,11 +427,19 @@ impl DirectPool {
     /// have no room for it, the largest free buffers larger than `buf` are
     /// freed to make room, and `buf` is freed if that is not enough.
     ///
-    /// A buffer recovered from a view (`keep_spent`) starts where the view
-    /// started, so its `capacity()` excludes the bytes before that;
-    /// `try_reclaim` moves its start back to the start of the allocation
-    /// without allocating.
-    fn put(&mut self, mut buf: BytesMut) {
+    /// A buffer that shares its allocation with another handle (a slice a
+    /// parser kept, a view held in `frozen` or `spent`) is not kept: its
+    /// `capacity()` counts only its own part of the allocation, and the pool
+    /// would hold the whole allocation once the other handles drop (F16).
+    ///
+    /// A buffer recovered from a view (`keep_spent`), or the tail left by
+    /// `take_frozen`, starts inside its allocation, so its `capacity()`
+    /// excludes the bytes before that; `try_reclaim` moves its start back to
+    /// the start of the allocation without allocating.
+    fn put(&mut self, buf: BytesMut) {
+        let Ok(mut buf) = buf.freeze().try_into_mut() else {
+            return;
+        };
         buf.clear();
         let _ = buf.try_reclaim(buf.capacity() + 1);
         let cap = buf.capacity();
@@ -555,6 +563,12 @@ impl AccumulatorTable {
     pub fn release(&mut self, index: u32) {
         let acc = &mut self.accumulators[index as usize];
         if acc.own.is_some() {
+            // After `take_frozen`, `buf` is the tail of the allocation that
+            // `frozen` or `spent` views. Drop those first, so that `put`
+            // finds `buf` the only handle when the parser kept no slice, and
+            // counts the whole allocation.
+            acc.frozen = None;
+            acc.spent = None;
             self.direct_pool.put(std::mem::take(&mut acc.buf));
         }
         self.accumulators[index as usize].release();
@@ -1076,6 +1090,51 @@ mod tests {
             table.direct_pool.free_bytes >= mib,
             "the large buffer is in the pool"
         );
+    }
+
+    /// A connection that closes after its parser consumed a message in a
+    /// borrowed buffer leaves `buf` as the tail of that buffer (F16). The
+    /// pool counts the whole allocation or keeps nothing: a 4 MiB buffer
+    /// with a 2 MiB cap is freed, with an 8 MiB cap it is kept and counted
+    /// at 4 MiB, and while the parser holds a slice of it it is freed at
+    /// either cap.
+    #[test]
+    fn release_counts_the_whole_borrowed_allocation_or_keeps_nothing() {
+        let region = 32 * 1024;
+        let msg = (3 << 20) + 1;
+        for (pool_max, keep_slice, expected) in [
+            (2 << 20, false, 0),
+            (2 << 20, true, 0),
+            (8 << 20, false, 4 << 20),
+            (8 << 20, true, 0),
+        ] {
+            let mut table = AccumulatorTable::new(1, 4096);
+            table.set_direct_pool_max(pool_max);
+            let (mut buf, _, _) = table.detach_for_recv(0, region, None).unwrap();
+            buf.extend_from_slice(&[7u8; 1000]);
+            unsafe { table.attach_received(0, buf, 0) };
+            let (mut buf, _, known) = table.detach_for_recv(0, region, Some(msg - 1000)).unwrap();
+            assert!(known);
+            assert_eq!(buf.capacity(), 4 << 20);
+            buf.resize(msg, 7);
+            unsafe { table.attach_received(0, buf, 0) };
+            let frozen = table.take_frozen(0);
+            let kept = keep_slice.then(|| frozen.slice(..10));
+            table.keep_spent(0, frozen);
+            table.release(0);
+            let case = format!("pool_max {pool_max}, keep_slice {keep_slice}");
+            assert_eq!(table.direct_pool.free_bytes, expected, "{case}");
+            assert!(table.direct_pool.free_bytes <= pool_max, "{case}");
+            // Every kept buffer is the whole of its allocation.
+            drop(kept);
+            for list in table.direct_pool.free.values_mut() {
+                for buf in list.iter_mut() {
+                    let before = buf.capacity();
+                    let _ = buf.try_reclaim(before + 1);
+                    assert_eq!(buf.capacity(), before, "{case}");
+                }
+            }
+        }
     }
 
     /// A connection's first direct receive allocates the region, or the

@@ -19,6 +19,7 @@ use crate::runtime::send_completion::{Admit, PoolView, SendAdmissionOrder, SendI
 use crate::runtime::task::TaskId;
 use crate::runtime::waker::{STANDALONE_BIT, pending};
 use crate::runtime::{CURRENT_TASK_ID, Executor, IoResult};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
 /// Result of a parse closure passed to [`Connection::with_data`] or
 /// [`Connection::with_bytes`].
@@ -34,6 +35,11 @@ pub enum ParseResult {
     ///
     /// `Consumed(0)` on non-empty data is treated as "need more data" — the
     /// future will park and retry when additional bytes arrive.
+    ///
+    /// An `n` larger than the bytes the closure was shown counts as all of
+    /// them: the reader consumes and returns the length shown. The empty
+    /// call made at end of stream shows nothing, so the reader returns `0`
+    /// whatever `n` is.
     Consumed(usize),
     /// The closure needs more data before it can make progress.
     NeedMore,
@@ -46,7 +52,12 @@ pub enum ParseResult {
     /// multi-MB message arriving in chunks).
     ///
     /// `with_data` and `with_bytes` only reserve with `additional`, so an
-    /// `additional` that is too large costs memory.
+    /// `additional` that is too large costs memory. The reservation is at
+    /// most [`recv_accumulator_max`](crate::ConfigBuilder::recv_accumulator_max)
+    /// less the bytes buffered. With that cap disabled (`usize::MAX`) it is
+    /// not bounded: an `additional` above `isize::MAX` panics with a
+    /// capacity overflow, and an allocation the allocator cannot satisfy
+    /// aborts the process.
     NeedAtLeast(usize),
 }
 
@@ -1079,6 +1090,17 @@ fn arrival_mark(driver: &Driver, conn_index: u32) -> usize {
     driver.recv_buffered(conn_index)
 }
 
+/// A closure's `Consumed(n)` for a call that showed it `len` bytes, with `n`
+/// clamped to `len`: a closure cannot consume bytes it was not shown, so a
+/// larger `n` consumes all of them, and the reader records and returns `len`
+/// on both backends (D12 in `docs/journal/2026-11-send-recv-paradigms-audit.md`).
+fn clamp_consumed(result: ParseResult, len: usize) -> ParseResult {
+    match result {
+        ParseResult::Consumed(n) if n > len => ParseResult::Consumed(len),
+        other => other,
+    }
+}
+
 /// Settle a reporting reader's resolving poll in the connection's arrival
 /// log. `before` is the poll's [`arrival_mark`]; `report` is false when the
 /// call resolved without reporting (nothing buffered for `try_with_data`, end
@@ -1238,15 +1260,29 @@ impl ConnCtx {
                 arrival_settle(driver, self.conn_index, before, false);
                 return None;
             }
-            let result = {
+            let len = data.len();
+            #[cfg(has_io_uring)]
+            let conn_index = self.conn_index;
+            let result = match catch_unwind(AssertUnwindSafe(|| {
                 #[cfg(has_io_uring)]
-                let _cb = ReaderCallback::enter(self.conn_index);
+                let _cb = ReaderCallback::enter(conn_index);
                 f(data)
+            })) {
+                Ok(result) => result,
+                Err(panic) => {
+                    // A forward inside the closure recorded a count for this
+                    // call's consume; clear it, or the next read consumes
+                    // less than its closure reports (PL9).
+                    #[cfg(has_io_uring)]
+                    take_forward_zc_consumed(driver, conn_index);
+                    resume_unwind(panic)
+                }
             };
             #[cfg(has_io_uring)]
             let forwarded = take_forward_zc_consumed(driver, self.conn_index);
             #[cfg(not(has_io_uring))]
             let forwarded = 0usize;
+            let result = clamp_consumed(result, len);
             if let ParseResult::Consumed(consumed) = result {
                 driver
                     .accumulators
@@ -2314,16 +2350,15 @@ impl<F: FnMut(&[u8]) -> ParseResult + Unpin> WithDataFuture<'_, F> {
                 #[cfg(has_io_uring)]
                 let cb_conn = self.conn_index;
                 let f = self.f.as_mut().expect("WithDataFuture polled after Ready");
-                let result = {
+                let _ = {
                     #[cfg(has_io_uring)]
                     let _cb = ReaderCallback::enter(cb_conn);
                     f(&[])
                 };
                 self.f.take();
-                return Poll::Ready(match result {
-                    ParseResult::Consumed(n) => n,
-                    ParseResult::NeedMore | ParseResult::NeedAtLeast(_) => 0,
-                });
+                // Nothing was shown, so nothing was consumed, whatever the
+                // closure returned (`clamp_consumed`).
+                return Poll::Ready(0);
             }
 
             // No data available — register as recv waiter and park.
@@ -2337,12 +2372,22 @@ impl<F: FnMut(&[u8]) -> ParseResult + Unpin> WithDataFuture<'_, F> {
         // Data available — call closure immediately (zero-overhead hot path).
         #[cfg(has_io_uring)]
         let cb_conn = self.conn_index;
+        let len = data.len();
         let f = self.f.as_mut().expect("WithDataFuture polled after Ready");
-        let result = {
+        let result = match catch_unwind(AssertUnwindSafe(|| {
             #[cfg(has_io_uring)]
             let _cb = ReaderCallback::enter(cb_conn);
             f(data)
+        })) {
+            Ok(result) => result,
+            Err(panic) => {
+                // As in `try_with_data`: clear a forward's count (PL9).
+                #[cfg(has_io_uring)]
+                take_forward_zc_consumed(driver, cb_conn);
+                resume_unwind(panic)
+            }
         };
+        let result = clamp_consumed(result, len);
         #[cfg(has_io_uring)]
         let forwarded = take_forward_zc_consumed(driver, self.conn_index);
         #[cfg(not(has_io_uring))]
@@ -2497,16 +2542,15 @@ impl<F: FnMut(Bytes) -> ParseResult + Unpin> WithBytesFuture<'_, F> {
                 #[cfg(has_io_uring)]
                 let cb_conn = self.conn_index;
                 let f = self.f.as_mut().expect("WithBytesFuture polled after Ready");
-                let result = {
+                let _ = {
                     #[cfg(has_io_uring)]
                     let _cb = ReaderCallback::enter(cb_conn);
                     f(Bytes::new())
                 };
                 self.f.take();
-                return Poll::Ready(match result {
-                    ParseResult::Consumed(n) => n,
-                    ParseResult::NeedMore | ParseResult::NeedAtLeast(_) => 0,
-                });
+                // Nothing was shown, so nothing was consumed, whatever the
+                // closure returned (`clamp_consumed`).
+                return Poll::Ready(0);
             }
 
             park_recv(driver, executor, self.conn_index, None);
@@ -2521,11 +2565,21 @@ impl<F: FnMut(Bytes) -> ParseResult + Unpin> WithBytesFuture<'_, F> {
         let cb_conn = self.conn_index;
         let f = self.f.as_mut().expect("WithBytesFuture polled after Ready");
         // clone is an O(1) Bytes refcount bump; the original `frozen` is retained for the prepend calls below.
-        let result = {
+        let result = match catch_unwind(AssertUnwindSafe(|| {
             #[cfg(has_io_uring)]
             let _cb = ReaderCallback::enter(cb_conn);
             f(frozen.clone())
+        })) {
+            Ok(result) => result,
+            Err(panic) => {
+                // The bytes are out of the accumulator while the callback
+                // runs. Put them back before the panic continues, so a later
+                // read on the connection sees them (PL9).
+                driver.accumulators.put_back(self.conn_index, frozen);
+                resume_unwind(panic)
+            }
         };
+        let result = clamp_consumed(result, len);
 
         match result {
             ParseResult::Consumed(consumed) if consumed > 0 => {
@@ -3132,11 +3186,10 @@ impl Connection {
     ///   `recv_accumulator_max`; bytes it reads count as buffered.
     ///
     /// The error is reported once: a later `with_data_result` on the same
-    /// connection resolves to `Ok(0)`. And `Ok(n)` echoes whatever the
-    /// closure returned, including from the empty-slice call made once the
-    /// connection is closed — a closure that returns `Consumed(n > 0)` for
-    /// empty input will see `Ok(n)` there and the recorded error only on the
-    /// following call.
+    /// connection resolves to `Ok(0)`. `Ok(n)` is at most the number of
+    /// bytes the closure was shown ([`ParseResult::Consumed`]), so the
+    /// empty-slice call made once the connection is closed resolves to
+    /// `Ok(0)` or the recorded error whatever the closure returns.
     ///
     /// A TLS record the engine cannot process (a bad record, a failed
     /// decrypt) closes the connection and is reported as `InvalidData`, with

@@ -1811,6 +1811,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   closing was also reported to its reader; it no longer is (not in any
   release). (#1050)
 
+- A parse closure that returned `Consumed(n)` for more bytes than it was
+  shown made `with_data`, `with_bytes` and `try_with_data` return `n`, and
+  the empty call at end of stream returned the closure's `n` as well; in a
+  debug build `with_data` and `try_with_data` panicked on a
+  `debug_assert!`. In 0.1.0 to 0.6.12. `with_data_result`, which is not in
+  a release, did the same. Every reader now treats such an `n` as the
+  length shown, and the end-of-stream call returns 0. (#1051)
+
+- A `with_bytes` callback that panicked lost the connection's buffered
+  bytes: a task that caught the panic, or another holder of the connection,
+  read again with nothing buffered and waited for more. The bytes are now
+  put back before the panic continues. In 0.1.0 to 0.6.12. On io_uring, a
+  `with_data` or `try_with_data` callback that passed the whole buffer to
+  `forward_recv_buf` and then panicked made the next read deliver its bytes
+  twice; that path is not in a release. (#1051)
+
+- The direct-receive buffer pool could hold more memory than
+  `recv_direct_pool_max`: a connection that closed after reading a message
+  in a borrowed buffer gave the pool the unused tail of that buffer, which
+  the pool counted at the tail's size while it kept the whole allocation
+  (4 MiB counted as 1 MiB under a 2 MiB cap). The pool now counts the whole
+  allocation, and keeps nothing while a slice of it is held. Not in a
+  release. (#1051)
+
 - A connect whose setup failed with an operating-system error resolved to
   an `io::Error` of kind `Other` wrapping a `ringline::Error::Io`. It now
   resolves to that error, with its own kind: `socket(2)` failing (for
