@@ -5,9 +5,10 @@
 # `mode=epoll` (force-mio) or `mode=poll` (force-mio on mio's poll selector).
 # Each side then reruns the tests whose skips changed with --no-capture, so
 # the log shows which of them returned early. The base side has
-# `base-instrument.patch` applied, which adds a `skipped:` line to each
-# `backend()` skip and a `strict recv_at check:` line to the one assertion
-# it tightens; the change has those lines itself.
+# `capability-query-base-instrument.patch` (beside this file) applied, which
+# adds a `skipped:` line to each `backend()` skip and a `strict recv_at
+# check:` line to the one assertion it tightens; the change has those lines
+# itself.
 #
 # Read `RESULT side=... suite_rc=...`, the nextest `Summary` lines and the
 # per-test lines in converted-<side>.out.
@@ -16,7 +17,7 @@
 #     --description-file desc.md --output-format short)
 #   git diff <base>..HEAD > change.patch
 #   systemslab artifact upload change.patch --context "$CTX"
-#   systemslab artifact upload base-instrument.patch --context "$CTX"
+#   systemslab artifact upload experiments/capability-query-base-instrument.patch --context "$CTX"
 #   systemslab submit experiments/capability-query-verify.toml --context "$CTX" \
 #     -p mode=uring -p ref=<base> -p patch_artifact=<id> -p base_artifact=<id>
 

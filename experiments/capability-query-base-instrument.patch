@@ -1,0 +1,108 @@
+diff -ru a/ringline/tests/udp.rs b/ringline/tests/udp.rs
+--- a/ringline/tests/udp.rs
++++ b/ringline/tests/udp.rs
+@@ -772,6 +772,7 @@
+     // means WouldBlock from the kernel, which only triggers under very
+     // different conditions and isn't a meaningful exercise of `send_ready`.
+     if ringline::backend() != ringline::Backend::IoUring {
++        eprintln!("skipped: base backend check");
+         return;
+     }
+     let _guard = UDP_SLOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+@@ -922,6 +923,7 @@
+     // the kernel, which happily accepts datagrams up to ~65 KiB on
+     // loopback, so this scenario doesn't apply there.
+     if ringline::backend() != ringline::Backend::IoUring {
++        eprintln!("skipped: base backend check");
+         return;
+     }
+     let _guard = UDP_SLOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+@@ -1023,6 +1025,7 @@
+ #[test]
+ fn udp_truncated_datagram_recoverable() {
+     if ringline::backend() != ringline::Backend::IoUring {
++        eprintln!("skipped: base backend check");
+         // Only the io_uring backend uses a fixed-size provided buffer per
+         // datagram. mio's recv path uses a 64KiB stack buffer that always
+         // fits the payload, so there's nothing to truncate.
+@@ -1701,6 +1704,7 @@
+ #[test]
+ fn udp_concurrent_inflight_sends_recycle_slots() {
+     if ringline::backend() != ringline::Backend::IoUring {
++        eprintln!("skipped: base backend check");
+         // mio's send is synchronous; there's no slot ring to recycle.
+         return;
+     }
+@@ -1870,6 +1874,7 @@
+ #[test]
+ fn udp_recv_ring_exhaustion_under_burst() {
+     if ringline::backend() != ringline::Backend::IoUring {
++        eprintln!("skipped: base backend check");
+         // mio's recv path uses a 64 KiB stack buffer per call; there's
+         // no buffer ring to exhaust.
+         return;
+@@ -2511,7 +2516,9 @@
+     // it in user code. (On mio the delta is generally near-zero;
+     // accept that path too.)
+     let nonzero = deltas.iter().filter(|d| !d.is_zero()).count();
+-    if ringline::backend() == ringline::Backend::IoUring {
++    let strict = ringline::backend() == ringline::Backend::IoUring;
++    eprintln!("strict recv_at check: {strict}");
++    if strict {
+         assert!(
+             nonzero > 0,
+             "io_uring backend should produce at least one strictly positive recv_at→callback delta; deltas={deltas:?}"
+diff -ru a/ringline-h3/tests/round_trip.rs b/ringline-h3/tests/round_trip.rs
+--- a/ringline-h3/tests/round_trip.rs
++++ b/ringline-h3/tests/round_trip.rs
+@@ -459,6 +459,7 @@
+ #[test]
+ fn h3_request_response() {
+     if ringline::backend() == ringline::Backend::Mio {
++        eprintln!("skipped: base backend check");
+         return;
+     }
+     let _guard = TEST_SERIALIZE.lock().unwrap_or_else(|e| e.into_inner());
+@@ -514,6 +515,7 @@
+ #[test]
+ fn h3_request_with_body() {
+     if ringline::backend() == ringline::Backend::Mio {
++        eprintln!("skipped: base backend check");
+         return;
+     }
+     let _guard = TEST_SERIALIZE.lock().unwrap_or_else(|e| e.into_inner());
+@@ -567,6 +569,7 @@
+ #[test]
+ fn h3_multiple_requests() {
+     if ringline::backend() == ringline::Backend::Mio {
++        eprintln!("skipped: base backend check");
+         return;
+     }
+     let _guard = TEST_SERIALIZE.lock().unwrap_or_else(|e| e.into_inner());
+diff -ru a/ringline-quic/tests/echo.rs b/ringline-quic/tests/echo.rs
+--- a/ringline-quic/tests/echo.rs
++++ b/ringline-quic/tests/echo.rs
+@@ -400,6 +400,7 @@
+ #[test]
+ fn quic_echo() {
+     if ringline::backend() == ringline::Backend::Mio {
++        eprintln!("skipped: base backend check");
+         return;
+     }
+     let _guard = TEST_SERIALIZE.lock().unwrap_or_else(|e| e.into_inner());
+@@ -444,6 +445,7 @@
+ #[test]
+ fn quic_multi_stream() {
+     if ringline::backend() == ringline::Backend::Mio {
++        eprintln!("skipped: base backend check");
+         return;
+     }
+     let _guard = TEST_SERIALIZE.lock().unwrap_or_else(|e| e.into_inner());
+@@ -495,6 +497,7 @@
+ #[test]
+ fn quic_large_message() {
+     if ringline::backend() == ringline::Backend::Mio {
++        eprintln!("skipped: base backend check");
+         return;
+     }
+     let _guard = TEST_SERIALIZE.lock().unwrap_or_else(|e| e.into_inner());

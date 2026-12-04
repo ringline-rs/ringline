@@ -2512,18 +2512,20 @@ fn udp_recv_batch_timed_captures_arrival_before_callback() {
     // RTT estimation. saturating_duration_since returns Duration::ZERO
     // if recv_at were somehow in the future; that would still pass
     // this check but the next assertion catches it: we expect at
-    // least one non-zero delta with a receive buffer ring, because the
-    // driver stamps a whole batch of the ring's receive completions when
-    // it drains them, strictly earlier than we observe it in user code.
-    // (Without the ring the delta is generally near-zero; accept that path
-    // too.)
+    // least one non-zero delta on the io_uring backend, because its
+    // `drain_completions` stamps every completion of a batch with one
+    // `Instant` before reaping them, strictly earlier than we observe it in
+    // user code. (The mio backend stamps each datagram as it completes and
+    // the delta is generally near-zero; accept that path too.) This checks
+    // one driver's event loop rather than a capability, so it compares
+    // `backend()`.
     let nonzero = deltas.iter().filter(|d| !d.is_zero()).count();
-    let strict = ringline::supports(Capability::UdpRecvBufferRing);
+    let strict = ringline::backend() == ringline::Backend::IoUring;
     eprintln!("strict recv_at check: {strict}");
     if strict {
         assert!(
             nonzero > 0,
-            "a backend with a receive buffer ring should produce at least one strictly positive recv_at→callback delta; deltas={deltas:?}"
+            "io_uring backend should produce at least one strictly positive recv_at→callback delta; deltas={deltas:?}"
         );
     }
 }

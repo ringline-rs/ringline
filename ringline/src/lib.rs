@@ -255,34 +255,42 @@ pub enum Capability {
     /// most [`udp_send_slots`](ConfigBuilder::udp_send_slots) sends per socket
     /// are in flight. With no free socket slot or pool slot, `send_to` returns
     /// [`UdpSendError::PoolExhausted`], and [`UdpSendHalf::send_ready`]
-    /// resolves once a completion frees one. A datagram longer than the pool's
-    /// `slot_size` ([`send_pool`](ConfigBuilder::send_pool)) is refused with
-    /// [`UdpSendError::Io`] of kind `InvalidInput`.
+    /// resolves once a completion frees one. A `send_to` datagram, or a
+    /// [`send_to_gso`](UdpSendHalf::send_to_gso) buffer, longer than the
+    /// pool's `slot_size` ([`send_pool`](ConfigBuilder::send_pool)) is refused
+    /// with [`UdpSendError::Io`] of kind `InvalidInput`.
     ///
     /// When false, `send_to` is a synchronous non-blocking send.
     /// `PoolExhausted` means the socket's send buffer is full (`WouldBlock`),
-    /// `send_ready` is ready at once, and the longest datagram is the
-    /// kernel's limit.
+    /// `send_ready` resolves after yielding to the executor once, and the
+    /// longest datagram is the kernel's limit.
     UdpSendSlots,
     /// UDP receives land in a ring of fixed-size buffers.
     ///
     /// When true, each bound UDP socket receives into a ring of `ring_size`
     /// buffers of `buffer_size` bytes
-    /// ([`udp_recv_buffer`](ConfigBuilder::udp_recv_buffer)). A datagram
-    /// longer than `buffer_size` is dropped and the socket keeps receiving.
-    /// While every buffer holds a datagram the task has not received,
-    /// further datagrams wait in the socket's kernel receive buffer, and the
-    /// kernel drops them when it is full.
+    /// ([`udp_recv_buffer`](ConfigBuilder::udp_recv_buffer)). On a socket
+    /// bound with [`udp_bind`](ConfigBuilder::udp_bind), a datagram that does
+    /// not fit in `buffer_size` after the receive header, the address and any
+    /// control data is dropped, and the socket keeps receiving. On a socket bound with
+    /// [`udp_bind_connected`](ConfigBuilder::udp_bind_connected), the first
+    /// `buffer_size` bytes of a longer datagram are delivered and the rest is
+    /// discarded. When
+    /// [`udp_recv_queue_capacity`](ConfigBuilder::udp_recv_queue_capacity) is
+    /// at least `ring_size` and every buffer holds a datagram the task has not
+    /// received, further datagrams wait in the socket's kernel receive buffer,
+    /// and the kernel drops them when it is full.
     ///
     /// When false, each receive reads into a 64 KiB buffer, so a datagram of
-    /// up to 64 KiB arrives whole, and `udp_recv_buffer` has no effect.
+    /// up to 64 KiB arrives whole. `udp_recv_buffer` sets no buffer size,
+    /// though [`ConfigBuilder::build`] still validates it.
     UdpRecvBufferRing,
 }
 
 /// Whether this build's backend has `cap`.
 ///
-/// The answer is fixed at compile time and is the same on every call; it
-/// opens no ring or socket. Use it to choose a code path or skip a test by
+/// The answer is the same on every call in a process, and computing it opens
+/// no ring or socket. Use it to choose a code path or skip a test by
 /// the feature it needs, instead of comparing [`backend`] against a
 /// [`Backend`].
 pub fn supports(cap: Capability) -> bool {

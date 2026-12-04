@@ -16,9 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   variants: `UdpSendSlots` (UDP sends are copied into send slots and
   complete later; `PoolExhausted` means no slot is free and an oversize
   datagram is refused) and `UdpRecvBufferRing` (UDP receives land in a ring
-  of `udp_recv_buffer` buffers; a longer datagram is dropped). Both are true
-  on the io_uring backend and false on mio. The answer is fixed at compile
-  time.
+  of `udp_recv_buffer` buffers, so a datagram longer than a buffer is
+  dropped, or cut short on a connected socket). Both are true on the
+  io_uring backend and false on mio.
 
 - The `ringkern` feature: on Hermit, positional reads and writes (file and
   direct I/O on the mio backend's disk-I/O pool) use the `sys_pread` and
