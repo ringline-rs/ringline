@@ -952,6 +952,12 @@ impl Driver {
         self.accumulators.len(conn_index) + self.backend_conns[conn_index as usize].held
     }
 
+    /// Bytes a consumer can take now: the accumulator, without the bytes an
+    /// armed `Recv`'s buffer holds (`BackendConn::held`).
+    pub(crate) fn recv_readable(&self, conn_index: u32) -> usize {
+        self.accumulators.len(conn_index)
+    }
+
     /// Record `n` bytes delivered to the connection in the current batch.
     /// Runs before the bytes are placed anywhere.
     pub(crate) fn record_arrival(&mut self, conn_index: u32, n: usize) {

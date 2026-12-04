@@ -3811,12 +3811,19 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// its slots are marked in B (`SendCopyPool::begin_passing`) and the pass
     /// is counted. When one was the head, the head has moved, so the wake
     /// runs again for the new head.
+    ///
+    /// It also wakes every task parked in `UdpSendHalf::send_ready`, which
+    /// may now find a pool slot.
     fn wake_capacity_if_released(&mut self) {
         self.driver.sync_sealed(&mut self.executor);
         if !(self.driver.capacity_released || self.executor.send_scan_due()) {
             return;
         }
         self.driver.capacity_released = false;
+        // A pool slot may have come back for a task parked in `send_ready`.
+        for udp_index in 0..self.executor.udp_send_ready_waiters.len() {
+            self.executor.wake_udp_send_ready(udp_index as u32);
+        }
         let mut serve = Vec::new();
         loop {
             let driver = &self.driver;
@@ -15315,6 +15322,55 @@ mod tests {
         );
     }
 
+    /// `send_ready` waits for a copy-pool slot as well as a socket send slot,
+    /// since `send_to` returns `PoolExhausted` without one, and a pool
+    /// release wakes it.
+    #[test]
+    fn udp_send_ready_waits_for_a_copy_pool_slot() {
+        let mut cfg = test_config();
+        cfg.udp_bind = vec!["127.0.0.1:0".parse().unwrap()];
+        let mut el = make_test_loop_with_config(cfg);
+        assert!(!el.driver.udp_sockets[0].send_freelist.is_empty());
+        let mut held = exhaust_send_pool(&mut el);
+
+        let mut sock = crate::runtime::io::UdpSocket::new(0);
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        let mut fut = std::pin::pin!(sock.send_ready());
+        let polled = with_driver_state(&mut el, || fut.as_mut().poll(&mut cx));
+        assert!(polled.is_pending(), "no copy-pool slot is free");
+        assert!(el.executor.udp_send_ready_waiters[0].is_some());
+
+        el.release_pool_slot(held.pop().unwrap());
+        el.wake_capacity_if_released();
+        assert!(
+            el.executor.udp_send_ready_waiters[0].is_none(),
+            "a pool release wakes the waiter"
+        );
+        let polled = with_driver_state(&mut el, || fut.as_mut().poll(&mut cx));
+        assert!(polled.is_ready(), "a pool slot is free");
+    }
+
+    /// `recv_ready` does not resolve on bytes a direct receive holds
+    /// (`recv_direct_held`): a read cannot take them until it completes.
+    #[test]
+    fn recv_ready_ignores_bytes_a_direct_receive_holds() {
+        let mut el = make_test_loop();
+        let conn_index = accept_connection(&mut el);
+        el.driver
+            .connections
+            .get_mut(conn_index)
+            .unwrap()
+            .recv_direct_held = 5;
+        let generation = el.driver.connections.generation(conn_index);
+        let ctx = ConnCtx::new(conn_index, generation);
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        let mut fut = std::pin::pin!(ctx.recv_ready());
+        let polled = with_driver_state(&mut el, || fut.as_mut().poll(&mut cx));
+        assert!(polled.is_pending(), "held bytes are not readable");
+    }
+
     #[test]
     fn udp_send_payload_roundtrip() {
         use crate::backend::uring::driver::{decode_udp_send_payload, encode_udp_send_payload};
@@ -16328,11 +16384,36 @@ mod tests {
     }
 
     /// The targets the refused-push tests start: a TCP connect to a local
-    /// listener, and a Unix connect to a path. The connect never runs, since
+    /// listener, a TLS connect to the same listener, and a Unix connect to a
+    /// path. The connect never runs, since
     /// no test here submits the ring.
     enum PushTarget {
         Tcp(std::net::SocketAddr),
+        /// A TCP connect that sets up TLS client state first
+        /// (`start_connect_tls`); needs a loop from `make_push_loop`.
+        Tls(std::net::SocketAddr),
         Unix(std::path::PathBuf),
+    }
+
+    /// A test loop for `target`: one with a TLS client config when the target
+    /// is TLS.
+    fn make_push_loop(target: &PushTarget) -> AsyncEventLoop<NoopHandler> {
+        match target {
+            PushTarget::Tls(_) => make_test_loop_with_config(
+                test_config_builder()
+                    // A TLS client config needs a slot that holds a whole
+                    // record (`Config::validate`).
+                    .send_pool(16, 16448)
+                    .tls_client(
+                        ringline_tls_config::TlsClientConfig::builder()
+                            .build()
+                            .expect("a default client config builds"),
+                    )
+                    .build()
+                    .expect("valid config"),
+            ),
+            _ => make_test_loop(),
+        }
     }
 
     fn push_targets(listener: &std::net::TcpListener) -> [PushTarget; 2] {
@@ -16352,15 +16433,18 @@ mod tests {
         let mut ctx = el.driver.make_ctx();
         let token = match target {
             PushTarget::Tcp(addr) => ctx.start_connect(*addr, timeout),
+            PushTarget::Tls(addr) => ctx.start_connect_tls(*addr, "localhost", timeout),
             PushTarget::Unix(path) => ctx.start_connect_unix(path, timeout),
         }?;
-        // Both targets are plaintext, which `ConnectFuture::submit` marks
-        // direct.
-        el.driver
-            .connections
-            .get_mut(token.index)
-            .unwrap()
-            .recv_direct = true;
+        // A plaintext target is marked direct, as `ConnectFuture::submit`
+        // does; a TLS one is not.
+        if !matches!(target, PushTarget::Tls(_)) {
+            el.driver
+                .connections
+                .get_mut(token.index)
+                .unwrap()
+                .recv_direct = true;
+        }
         el.executor.connect_waiters[token.index as usize] = true;
         Ok(token)
     }
@@ -16475,8 +16559,10 @@ mod tests {
     #[test]
     fn a_refused_connect_push_without_a_timeout_is_would_block() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        for target in push_targets(&listener) {
-            let mut el = make_test_loop();
+        let mut targets = Vec::from(push_targets(&listener));
+        targets.push(PushTarget::Tls(listener.local_addr().unwrap()));
+        for target in targets {
+            let mut el = make_push_loop(&target);
             let ci = next_outbound_index(&mut el);
             el.driver.ring.force_push_failures(1);
             let err = match start_push_target(&mut el, &target, None) {
@@ -16492,6 +16578,53 @@ mod tests {
                 Some(&(ci, vec![-1])),
                 "the fixed file is not cleared"
             );
+            if matches!(target, PushTarget::Tls(_)) {
+                let tls = el
+                    .driver
+                    .tls_table
+                    .as_ref()
+                    .expect("a TLS loop has a table");
+                assert!(!tls.has(ci), "the TLS state is not removed");
+            }
+        }
+    }
+
+    /// A connect whose retry was pushed (a Connect is in the kernel) and
+    /// whose deadline then passes is cancelled by user_data, like any other
+    /// connect in the kernel, and resolves `TimedOut`.
+    #[test]
+    fn a_pushed_connect_retry_is_cancelled_at_its_deadline() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        for target in push_targets(&listener) {
+            let mut el = make_test_loop();
+            el.driver.ring.force_push_failures(1);
+            let timeout = std::time::Duration::from_millis(100);
+            let token = start_push_target(&mut el, &target, Some(timeout))
+                .expect("a refused push with a timeout is not an error");
+            let ci = token.index;
+            let due = el.driver.connect_retries[0].next_at.expect("scheduled");
+
+            // The retry is taken: the Connect is in the kernel.
+            el.driver.ring.last_pushed = None;
+            el.retry_connects(due);
+            let ud = UserData::encode(OpTag::Connect, ci, token.generation);
+            assert_eq!(
+                el.driver
+                    .ring
+                    .last_pushed
+                    .expect("a Connect was pushed")
+                    .user_data,
+                ud.raw()
+            );
+            assert!(el.driver.connect_retries[0].next_at.is_none());
+
+            // The deadline passes before the Connect completes.
+            std::thread::sleep(timeout + std::time::Duration::from_millis(20));
+            el.driver.ring.pushed_cancels.clear();
+            el.check_connect_deadlines();
+            assert!(el.driver.connect_retries.is_empty());
+            assert_eq!(el.driver.ring.pushed_cancels, vec![ud.raw()]);
+            assert_eq!(connect_error_kind(&el, ci), Some(io::ErrorKind::TimedOut));
         }
     }
 

@@ -197,7 +197,8 @@ Not agreed line by line with the owner; see Method step 1.
   receive holds the buffer and on a stale handle.
 - P4 (C). `recv_ready` consumes nothing and resolves when bytes are buffered
   (including `recv_direct_held`) or the read half has finished; a stale
-  future resolves.
+  future resolves. (F20: since #1049 it counts the accumulator only; held bytes
+  do not count.)
 - P5 (C, I for plain `with_data`). Dropping a pending `with_data`,
   `with_data_result`, `with_bytes`, `recv_ready` or `forward_to_conn` future
   removes no bytes from the connection, except a forward chunk already
@@ -2303,7 +2304,7 @@ findings are unaffected.
 | F6 | Fixed, #1008 (kept by #1029) | `write_iovecs` sends with `sendmsg(.., MSG_NOSIGNAL)` on Linux and Android (`backend/completion_backend/mio_backend.rs:359–375`); `SO_NOSIGPIPE` on Apple targets (`:333–346`, `:995`); test `ringline/tests/send_sigpipe.rs` |
 | F7 | Open | mio `abort_connection` still has no `close_requested()` check (`backend/mio/event_loop.rs:899–907`); a send error reaches it through `fail_connection_on_send_error` (`:1501–1511`) |
 | F9 | Open | `UDP_GRO` set with no connected-socket check (`backend/uring/driver.rs:3204–3219`); `handle_recv_udp` has no truncation check and sets `segment_size: 0` (`backend/uring/event_loop.rs:4751–4765`, `:4809`) |
-| F10 | Open | `UdpSendReadyFuture::poll` reads only `send_freelist` (`runtime/io.rs:7545`); `send_to` returns `PoolExhausted` when `send_copy_pool.copy_in` fails (`backend/uring/driver.rs:3392–3398`) |
+| F10 | Fixed (RINGLINE-15): `UdpSendReadyFuture` also requires `send_copy_pool.free_count() > 0`, and `wake_capacity_if_released` wakes UDP send-ready waiters; test `udp_send_ready_waits_for_a_copy_pool_slot` (io_uring; mio never queues, unchanged) | `UdpSendReadyFuture::poll` reads only `send_freelist` (`runtime/io.rs:7545`); `send_to` returns `PoolExhausted` when `send_copy_pool.copy_in` fails (`backend/uring/driver.rs:3392–3398`) |
 | F11 | Open, both backends | `for_each_segment` chunks from offset 0 and ignores `consumed` (`runtime/mod.rs:112–121`); `recv_batch` calls it (`runtime/io.rs:7459`, `:7516`) |
 | F12 | No longer applies, #1026 | `handle_readable` is gone; `arm_recv` checks `forward_sink_full` before it arms a receive (`backend/mio/driver.rs:1189–1195`) |
 | F13 | No longer applies, #1026 | a parked reader arms its own receive (`park_recv`, `runtime/io.rs:2148`); dropping the forward clears `forward_conn` (`:4022`). Not run |
@@ -2312,7 +2313,7 @@ findings are unaffected.
 | F17 | Open | `unix_path_to_sockaddr` truncates to `sun_path - 1` with no error (`backend/sockaddr.rs:87–89`); the limit is 103 bytes on macOS, where `sun_path` is 104 (`sys.rs:28`) |
 | F18 | Open | `create_unix_listener` calls `remove_file(path)` unconditionally (`worker.rs:3337`) |
 | F19 | Open | a waiting send is retried only on a writable, write-closed or error event (`backend/completion_backend/mio_backend.rs:475–476`, `:719–733`); mio has no send backstop, as #1029's PR body states. Whether a peer's `shutdown(Both)` now fails the send is unverified |
-| F20 | Open on io_uring; mio by reading | `RecvReadyFuture::poll` resolves on `recv_buffered > 0` (`runtime/io.rs:4282`), which counts `recv_direct_held` (`backend/uring/driver.rs:2112–2119`); mio's `recv_buffered` now adds `backend_conns[..].held` (`backend/mio/driver.rs:712–714`) |
+| F20 | Fixed (RINGLINE-15) on both backends: `RecvReadyFuture` reads `Driver::recv_readable` (accumulator only); tests `recv_ready_ignores_bytes_a_direct_receive_holds` (io_uring), `recv_ready_ignores_bytes_an_in_flight_receive_holds` (mio, fails with the fix reverted) | `RecvReadyFuture::poll` resolves on `recv_buffered > 0` (`runtime/io.rs:4282`), which counts `recv_direct_held` (`backend/uring/driver.rs:2112–2119`); mio's `recv_buffered` now adds `backend_conns[..].held` (`backend/mio/driver.rs:712–714`) |
 | F21 | Open | `WithBytesFuture::poll` reads `recv_finished()` before the callback (`runtime/io.rs:2393`) and uses that value after it (`:2498–2501`) |
 | F22 (part limit) | Open | io_uring refuses more than `MAX_IOVECS` parts (`handler.rs:4091`, `:4125`); mio's `submit_batch` and `build` take any number (`runtime/io.rs:1995–2062`); `send_parts` rustdoc names no backend (`:3454–3455`) |
 | F23 | Open; mio half changed by #1028; io_uring half needs a Linux run | mio's TLS read-error arm now passes the errno to `wake_connect` (`backend/mio/event_loop.rs:974–998`). On both backends `abort_connection` closes an unfinished handshake without `wake_connect`, so `ConnectFuture` resolves `ConnectionAborted` (`runtime/io.rs:5966–5971`), by reading. Which arm produced io_uring's `ConnectionAborted` was not traced |
