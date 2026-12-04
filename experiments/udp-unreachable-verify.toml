@@ -1,18 +1,20 @@
 # RINGLINE-44: udp_connected_bind_sends_after_peer_was_unreachable on io_uring.
 # Runs the sends/receives-after-unreachable tests with output, then the full
-# lib and integration suites. Mutation U1 removes the SEND_ERRORS count from the
-# UDP send completion; the test must fail under it.
+# lib and integration suites. Mutation M1 removes the resend of a connected
+# send that completes with a one-shot ICMP errno; the test must fail under it.
 #
+#   git diff <ref>..HEAD -- ringline > change.patch
+#   systemslab artifact upload change.patch --context "$CTX"
 #   systemslab submit experiments/udp-unreachable-verify.toml --context "$CTX" \
-#     -p ref=<commit on {repo}> -p patch_b64=$(git diff <base> -- ringline | base64 -w0)
+#     -p ref=<commit on {repo}> -p patch_artifact=<artifact id>
 
 name = "udp unreachable on {image}"
 
 [params]
 image = "debian-13-6.12"
-ref = "4f7f37d2"
+ref = "88551d94"
 repo = "https://github.com/brayniac/ringline"
-patch_b64 = "set-me"
+patch_artifact = "set-me"
 
 [[jobs]]
 name = "vm"
@@ -31,7 +33,8 @@ gpu = false
 boot_timeout = 600
 payload_timeout = 5400
 upload = false
-artifacts = ["/home/anvil/run.log", "/home/anvil/probe.out", "/home/anvil/lib.out", "/home/anvil/int.out"]
+inputs = [{ artifact = "{patch_artifact}", name = "change.patch", dest = "/home/anvil" }]
+artifacts = ["/home/anvil/run.log", "/home/anvil/probe.out", "/home/anvil/lib.out", "/home/anvil/int.out", "/home/anvil/clippy.out"]
 payload = '''
 set -o pipefail
 echo 1 > /home/anvil/status
@@ -57,7 +60,6 @@ echo 1 > /home/anvil/status
   git clone -q {repo} "$HOME/src" || { echo "CLONE FAILED"; exit 1; }
   cd "$HOME/src" && git checkout -q {ref} || { echo "CHECKOUT FAILED"; exit 1; }
   git log --oneline -1
-  echo "{patch_b64}" | base64 -d > /home/anvil/change.patch
   sha256sum /home/anvil/change.patch
   if [ -s /home/anvil/change.patch ]; then
     git apply /home/anvil/change.patch || { echo "PATCH FAILED"; exit 1; }
@@ -71,16 +73,22 @@ echo 1 > /home/anvil/status
 
   T=udp_connected_bind_sends_after_peer_was_unreachable
   cargo test --locked -p ringline --test udp -- $T 2>&1 | grep -E "^test |test result|panicked"
-  # Mutation U1: the send completion no longer counts an error.
+  # Mutation M1: a failed connected send is not resent.
   e=ringline/src/backend/uring/event_loop.rs
   cp $e /tmp/mut.orig
-  sed -i '/fn handle_send_msg_udp/,/^    }$/ s/metrics::UDP.increment(metrics::udp::SEND_ERRORS);/let _ = 0;/' $e
-  if cmp -s $e /tmp/mut.orig; then echo "RESULT mutation=U1 APPLIED_NOTHING"; else
+  sed -i 's/&& !slot.resent/\&\& false \&\& !slot.resent/' $e
+  if cmp -s $e /tmp/mut.orig; then echo "RESULT mutation=M1 APPLIED_NOTHING"; else
     cargo test --locked -p ringline --test udp -- $T > /home/anvil/probe.out 2>&1
-    echo "RESULT mutation=U1 rc=$?"
+    echo "RESULT mutation=M1 rc=$?"
     grep -E "^test |test result|panicked|should" /home/anvil/probe.out
     cp /tmp/mut.orig $e
   fi
+  {
+    cargo clippy --locked --all-targets -- -D warnings; echo "clippy_uring rc=$?"
+    cargo clippy --locked --all-targets --features force-mio -- -D warnings; echo "clippy_mio rc=$?"
+    RINGLINE_STUB_ENGINE=1 cargo clippy --locked -p ringline -- -D warnings; echo "clippy_stub rc=$?"
+  } > /home/anvil/clippy.out 2>&1
+  grep -E "^error|rc=" /home/anvil/clippy.out
   cargo test --locked -p ringline --lib > /home/anvil/lib.out 2>&1
   echo "RESULT lib_rc=$?"
   cargo test --locked -p ringline --test '*' > /home/anvil/int.out 2>&1
