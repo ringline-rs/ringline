@@ -72,9 +72,8 @@ pub(crate) struct PendingUdpDatagram {
 
 pub(crate) enum PendingUdpBuf {
     /// User-owned buffer (mio backend or any path that needed to copy).
-    /// Only constructed by the mio backend; on io_uring this variant is dead
-    /// code (the kernel-buffer path is always used).
-    #[cfg_attr(has_io_uring, allow(dead_code))]
+    /// On io_uring only a connected socket's empty datagram uses it
+    /// (`handle_recv_udp`); every other datagram is a kernel buffer.
     Owned(Vec<u8>),
     /// Reference into a kernel-provided buffer (io_uring backend, zero-copy).
     ///

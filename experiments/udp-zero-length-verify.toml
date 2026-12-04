@@ -1,0 +1,178 @@
+# A connected UDP socket on io_uring delivers a zero-length datagram
+# (RINGLINE-45: L9 of docs/journal/2026-11-send-recv-paradigms-audit.md).
+#
+# Runs clippy (all targets; the workspace without ringline-bench; the stub
+# engine), the new lib test, the udp integration test, the whole ringline lib
+# suite and every ringline integration test. Then two mutations:
+#
+#   M1 the queueing of the empty datagram is switched off
+#   M2 the same mutation, run against the integration test
+#
+# The job's status covers clippy, the tests and the suites, not the
+# mutations: read each mutation's verdict from its `RESULT mutation=` line.
+#
+#   CTX=$(systemslab context new --name "ringline RINGLINE-42 udp zero-length datagram" \
+#     --description-file desc.md --output-format short)
+#   git diff <ref>..HEAD > change.patch
+#   systemslab artifact upload change.patch --context "$CTX"
+#   systemslab submit experiments/udp-rearm-errno-verify.toml --context "$CTX" \
+#     -p image=<image> -p ref=<commit on {repo}> -p patch_artifact=<artifact id>
+
+name = "udp zero-length datagram on {image}"
+
+[params]
+image = "debian-13-6.12"
+ref = "37807dd4"
+repo = "https://github.com/brayniac/ringline"
+patch_artifact = "set-me"
+
+[[jobs]]
+name = "vm"
+tags = ["validation"]
+
+[[jobs.steps]]
+uses = "anvil-vm"
+
+[jobs.steps.with]
+shape = "z4.c"
+image = "{image}"
+slots = 1
+memory_gib = 16
+ports = 0
+gpu = false
+boot_timeout = 600
+payload_timeout = 5400
+upload = true
+inputs = [{ artifact = "{patch_artifact}", name = "change.patch", dest = "/home/anvil" }]
+artifacts = ["/home/anvil/run.log", "/home/anvil/unit.out", "/home/anvil/lib.out", "/home/anvil/int.out", "/home/anvil/clippy.out", "/home/anvil/udpint.out", "/home/anvil/mut-M1.out", "/home/anvil/mut-M2.out"]
+payload = '''
+set -o pipefail
+echo 1 > /home/anvil/status
+{
+  cat /etc/anvil-instance.json 2>/dev/null; echo
+  echo "== guest =="; uname -r; nproc; grep PRETTY /etc/os-release
+  if ! command -v cc >/dev/null || ! command -v git >/dev/null; then
+    sudo apt-get update -qq
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential git curl >/dev/null
+  fi
+  if ! command -v cargo >/dev/null; then
+    curl -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal -c clippy
+    . "$HOME/.cargo/env"
+  fi
+  rustup component add clippy >/dev/null 2>&1
+  rustc -V
+  sysctl kernel.io_uring_disabled 2>/dev/null
+  # A test binary needs a generous RLIMIT_NOFILE, and on kernels that charge
+  # rings to RLIMIT_MEMLOCK the default 8 MiB is too low (CLAUDE.md). This
+  # group is a subshell of the pipeline, so raise its limits, not $$.
+  sudo prlimit --pid $BASHPID --memlock=unlimited:unlimited --nofile=65536:65536 || exit 1
+  ulimit -n; ulimit -l
+  git clone -q {repo} "$HOME/src" || { echo "CLONE FAILED"; exit 1; }
+  cd "$HOME/src" && git checkout -q {ref} || { echo "CHECKOUT FAILED"; exit 1; }
+  git log --oneline -1
+  sha256sum /home/anvil/change.patch
+  if [ -s /home/anvil/change.patch ]; then
+    git apply /home/anvil/change.patch || { echo "PATCH FAILED"; exit 1; }
+  fi
+  git status --short
+  # A mio build would not run the code under test.
+  cargo build --locked -q -p ringline-bench --bin bench-server || { echo "BUILD FAILED"; exit 1; }
+  backend=$(./target/debug/bench-server --print-backend)
+  echo "backend=$backend"
+  [ "$backend" = "io_uring" ] || { echo "BACKEND MISMATCH"; exit 1; }
+
+  cargo clippy --locked --all-targets -- -D warnings > /home/anvil/clippy.out 2>&1
+  clippy_rc=$?
+  echo "RESULT clippy_rc=$clippy_rc"
+  [ $clippy_rc -eq 0 ] || tail -40 /home/anvil/clippy.out
+  cargo clippy --locked --workspace --exclude ringline-bench --all-targets -- -D warnings > /home/anvil/clippy2.out 2>&1
+  clippy2_rc=$?
+  echo "RESULT clippy_exclude_bench_rc=$clippy2_rc"
+  [ $clippy2_rc -eq 0 ] || tail -40 /home/anvil/clippy2.out
+  RINGLINE_STUB_ENGINE=1 cargo clippy --locked -p ringline -- -D warnings > /home/anvil/clippy3.out 2>&1
+  clippy3_rc=$?
+  echo "RESULT clippy_stub_rc=$clippy3_rc"
+  [ $clippy3_rc -eq 0 ] || tail -40 /home/anvil/clippy3.out
+
+  NEW="a_connected_udp_zero_length_datagram_is_queued a_connected_udp_zero_length_datagram_rearms_at_once a_connected_udp_datagram_resets_the_run_of_ends"
+  cargo test --locked -p ringline --lib -- $NEW > /home/anvil/unit.out 2>&1
+  unit_rc=$?
+  echo "RESULT unit_new_rc=$unit_rc"
+  cargo test --locked -p ringline --test udp udp_connected_receives > /home/anvil/udpint.out 2>&1
+  echo "RESULT udp_int_rc=$?"
+  grep -E "^test |test result|panicked" /home/anvil/unit.out
+
+  cargo test --locked -p ringline --lib > /home/anvil/lib.out 2>&1
+  lib_rc=$?
+  echo "RESULT lib_rc=$lib_rc"
+  cargo test --locked -p ringline --test '*' > /home/anvil/int.out 2>&1
+  int_rc=$?
+  echo "RESULT integration_rc=$int_rc"
+  grep -E "FAILED|panicked|left:|right:" /home/anvil/int.out | head -40
+  grep -E "FAILED|failed|test result|panicked" /home/anvil/lib.out | tail -40
+
+  l=ringline/src/backend/uring/event_loop.rs
+  cp $l /tmp/mut.orig
+  sed -i 's/^            if result == 0 {$/            if result == 0 \&\& false {/' $l
+  if cmp -s $l /tmp/mut.orig; then echo "RESULT mutation=M1 APPLIED_NOTHING"; else
+    cargo test --locked -p ringline --lib -- $NEW > /home/anvil/mut-M1.out 2>&1
+    echo "RESULT mutation=M1 rc=$?"
+    grep -E "^test |test result|error(\[|:)|panicked" /home/anvil/mut-M1.out | head -20
+    cargo test --locked -p ringline --test udp udp_connected_receives > /home/anvil/mut-M2.out 2>&1
+    echo "RESULT mutation=M2 rc=$?"
+    grep -E "^test |test result|error(\[|:)|panicked" /home/anvil/mut-M2.out | head -20
+    cp /tmp/mut.orig $l
+  fi
+
+  [ $clippy_rc -eq 0 ] || tail -40 /home/anvil/clippy.out
+  cargo clippy --locked --workspace --exclude ringline-bench --all-targets -- -D warnings > /home/anvil/clippy2.out 2>&1
+  clippy2_rc=$?
+  echo "RESULT clippy_exclude_bench_rc=$clippy2_rc"
+  [ $clippy2_rc -eq 0 ] || tail -40 /home/anvil/clippy2.out
+  RINGLINE_STUB_ENGINE=1 cargo clippy --locked -p ringline -- -D warnings > /home/anvil/clippy3.out 2>&1
+  clippy3_rc=$?
+  echo "RESULT clippy_stub_rc=$clippy3_rc"
+  [ $clippy3_rc -eq 0 ] || tail -40 /home/anvil/clippy3.out
+
+  NEW="a_connected_udp_zero_length_datagram_is_queued a_connected_udp_zero_length_datagram_rearms_at_once a_connected_udp_datagram_resets_the_run_of_ends"
+  cargo test --locked -p ringline --lib -- $NEW > /home/anvil/unit.out 2>&1
+  unit_rc=$?
+  echo "RESULT unit_new_rc=$unit_rc"
+  cargo test --locked -p ringline --test udp udp_connected_receives > /home/anvil/udpint.out 2>&1
+  echo "RESULT udp_int_rc=$?"
+  grep -E "^test |test result|panicked" /home/anvil/unit.out
+
+  cargo test --locked -p ringline --lib > /home/anvil/lib.out 2>&1
+  lib_rc=$?
+  echo "RESULT lib_rc=$lib_rc"
+  cargo test --locked -p ringline --test '*' > /home/anvil/int.out 2>&1
+  int_rc=$?
+  echo "RESULT integration_rc=$int_rc"
+  grep -E "FAILED|panicked|left:|right:" /home/anvil/int.out | head -40
+  grep -E "FAILED|failed|test result|panicked" /home/anvil/lib.out | tail -40
+
+  e=ringline/src/backend/udp_drain.rs
+  d=ringline/src/backend/uring/driver.rs
+  l=ringline/src/backend/uring/event_loop.rs
+  mutate() {
+    name=$1; file=$2; expr=$3
+    cp $file /tmp/mut.orig
+    sed -i "$expr" $file
+    if cmp -s $file /tmp/mut.orig; then echo "RESULT mutation=$name APPLIED_NOTHING"; return; fi
+    cargo test --locked -p ringline --lib -- $NEW > /home/anvil/mut-$name.out 2>&1
+    echo "RESULT mutation=$name rc=$?"
+    grep -E "^test |test result|error(\[|:)|panicked" /home/anvil/mut-$name.out | head -20
+    cp /tmp/mut.orig $file
+  }
+  mutate M1 $e 's/Some(errno) if is_icmp_error(errno) => DrainAction::Skip,/Some(errno) if is_icmp_error(errno) \&\& false => DrainAction::Skip,/'
+  mutate M2 $d 's/sock.rearm_at = Some(now + UDP_RECV_RETRY);/sock.rearm_at = Some(now);/'
+  mutate M3 $e 's/|| errors >= MAX_DRAIN_ERRORS/|| false/'
+  mutate M4 $l '/fn handle_recv_msg_udp(/,/A datagram ends a run of errors/{/A datagram ends a run of errors/{n;d;};}'
+  mutate M5 $d '/self.next_udp_rearm(),/d'
+  mutate M6 $d 's/^            0 => {$/            0 if false => {/'
+  mutate M7 $l '/fn handle_recv_udp(/,/A datagram ends a run of errors/{/A datagram ends a run of errors/{n;d;};}'
+
+  [ $clippy_rc -eq 0 ] && [ $clippy2_rc -eq 0 ] && [ $clippy3_rc -eq 0 ] && [ $unit_rc -eq 0 ] && [ $lib_rc -eq 0 ] && [ $int_rc -eq 0 ] && echo 0 > /home/anvil/status
+} 2>&1 | tee /home/anvil/run.log
+exit "$(cat /home/anvil/status)"
+'''
