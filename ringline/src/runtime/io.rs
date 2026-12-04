@@ -4398,9 +4398,9 @@ impl Future for RecvReadyFuture {
             if driver.connections.generation(self.conn_index) != self.generation {
                 return Poll::Ready(());
             }
-            // Bytes the driver holds for the connection: the accumulator, and
-            // on io_uring the bytes a direct receive holds (`recv_direct_held`).
-            if driver.recv_buffered(self.conn_index) > 0 {
+            // Bytes a consumer can take now: the accumulator only. Bytes an
+            // in-flight receive holds are not readable until it completes.
+            if driver.recv_readable(self.conn_index) > 0 {
                 return Poll::Ready(());
             }
 
@@ -7304,12 +7304,14 @@ impl UdpSendHalf {
         self.udp_index as usize
     }
 
-    /// Resolve when at least one UDP send slot is available on this socket.
+    /// Resolve when [`UdpSendHalf::send_to`] can take a datagram: this socket
+    /// has a free send slot and the worker's send copy pool has a free slot.
     ///
     /// Use this to back off when [`UdpSendHalf::send_to`] returns
     /// [`crate::error::UdpSendError::PoolExhausted`], rather than busy-looping.
-    /// On the io_uring backend the future suspends until a completion frees
-    /// a slot. On the mio backend sends are synchronous and this future is
+    /// On the io_uring backend the future suspends until a send completion on
+    /// this socket frees a socket slot, or any send on the worker, TCP and TLS
+    /// included, returns a pool slot. On the mio backend sends are synchronous and this future is
     /// always immediately ready — callers can still use it to stay
     /// backend-agnostic.
     pub fn send_ready(&mut self) -> UdpSendReadyFuture<'_> {
@@ -7713,7 +7715,13 @@ impl Future for UdpSendReadyFuture<'_> {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
         with_state(|driver, executor| {
             let idx = self.udp_index as usize;
-            if idx < driver.udp_sockets.len() && !driver.udp_sockets[idx].send_freelist.is_empty() {
+            // `send_to` needs a socket send slot and a copy-pool slot; either
+            // missing returns `PoolExhausted`. A copy-pool release wakes the
+            // waiter (`wake_capacity_if_released`).
+            if idx < driver.udp_sockets.len()
+                && !driver.udp_sockets[idx].send_freelist.is_empty()
+                && driver.send_copy_pool.free_count() > 0
+            {
                 return Poll::Ready(());
             }
             // `&mut self` allows one live future on this half. A dropped future

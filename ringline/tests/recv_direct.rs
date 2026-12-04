@@ -497,9 +497,13 @@ fn a_reset_in_the_middle_of_a_message_is_an_error() {
 static READY: Mutex<Option<Result<(), String>>> = Mutex::new(None);
 
 /// Read part of a message, give up on the rest so the direct receive stays
-/// armed with the part in its buffer, then wait with `recv_ready`, which
-/// resolves at once because the part counts as buffered.
+/// armed with the part in its buffer, then wait with `recv_ready`. No read
+/// can see the part until that receive completes, so `recv_ready` does not
+/// resolve; it resolves once the peer sends the rest.
 struct ReadyWithPart;
+
+/// Set by the client when the peer may send the rest of the message.
+static SEND_REST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 impl AsyncEventHandler for ReadyWithPart {
     fn on_start(&self) -> Option<Pin<Box<dyn Future<Output = ()> + 'static>>> {
@@ -509,9 +513,11 @@ impl AsyncEventHandler for ReadyWithPart {
                 let mut conn = ringline::connect(addr)
                     .await
                     .map_err(|e| format!("connect: {e}"))?;
+                let mut seen = 0;
                 let read = ringline::timeout(
                     Duration::from_millis(300),
                     conn.with_data(|b| {
+                        seen = seen.max(b.len());
                         if b.len() < 200 {
                             ParseResult::NeedMore
                         } else {
@@ -523,11 +529,45 @@ impl AsyncEventHandler for ReadyWithPart {
                 if read.is_ok() {
                     return Err("the read finished without the rest of the message".into());
                 }
+                if seen != 100 {
+                    return Err(format!("saw {seen} bytes before giving up, expected 100"));
+                }
+                if ringline::timeout(Duration::from_millis(300), conn.recv_ready())
+                    .await
+                    .is_ok()
+                {
+                    return Err("recv_ready resolved while only the held part had arrived".into());
+                }
+                SEND_REST.store(true, std::sync::atomic::Ordering::SeqCst);
                 ringline::timeout(Duration::from_secs(2), conn.recv_ready())
                     .await
-                    .map_err(|_| {
-                        "recv_ready did not resolve with part of a message held".to_string()
-                    })
+                    .map_err(|_| "recv_ready did not resolve after the rest arrived".to_string())?;
+                let mut got = Vec::new();
+                ringline::timeout(
+                    Duration::from_secs(2),
+                    conn.with_data(|b| {
+                        if b.len() < 200 {
+                            ParseResult::NeedMore
+                        } else {
+                            got = b.to_vec();
+                            ParseResult::Consumed(b.len())
+                        }
+                    }),
+                )
+                .await
+                .map_err(|_| "the read after recv_ready did not resolve".to_string())?;
+                // The server sends exactly 100 bytes of 7 and then 100 of 8:
+                // the held part delivered once, in order, then the rest.
+                if got.len() != 200
+                    || !got[..100].iter().all(|&x| x == 7)
+                    || !got[100..].iter().all(|&x| x == 8)
+                {
+                    return Err(format!(
+                        "read {} bytes, not 100 of 7 then 100 of 8",
+                        got.len()
+                    ));
+                }
+                Ok(())
             }
             .await;
             *READY.lock().unwrap() = Some(r);
@@ -543,14 +583,22 @@ impl AsyncEventHandler for ReadyWithPart {
 }
 
 #[test]
-fn recv_ready_counts_the_bytes_a_direct_receive_holds() {
+fn recv_ready_waits_for_the_bytes_a_direct_receive_holds() {
     let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     *SERVER.lock().unwrap() = Some(listener.local_addr().unwrap());
     *READY.lock().unwrap() = None;
+    SEND_REST.store(false, std::sync::atomic::Ordering::SeqCst);
     let server = std::thread::spawn(move || {
         let (mut s, _) = listener.accept().unwrap();
         s.write_all(&[7u8; 100]).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !SEND_REST.load(std::sync::atomic::Ordering::SeqCst)
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _ = s.write_all(&[8u8; 100]);
         // Hold the rest until the client has finished or 5 s have passed.
         s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let _ = std::io::Read::read(&mut s, &mut [0u8; 1]);

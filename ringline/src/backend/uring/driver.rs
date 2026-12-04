@@ -2190,6 +2190,12 @@ impl Driver {
                 .map_or(0, |c| c.recv_direct_held)
     }
 
+    /// Bytes a consumer can take now: the accumulator, without the bytes an
+    /// in-flight receive holds (`recv_direct_held`).
+    pub(crate) fn recv_readable(&self, conn_index: u32) -> usize {
+        self.accumulators.len(conn_index)
+    }
+
     /// Record `n` bytes delivered to the connection in the current batch.
     /// Runs before the bytes are placed anywhere.
     pub(crate) fn record_arrival(&mut self, conn_index: u32, n: usize) {
