@@ -658,6 +658,19 @@ reader sees an error for a connection its own task closed.
 
 Proposed fix: the same early return in mio's `abort_connection`.
 
+Fixed on the RINGLINE-13 branch (2026-12-03, after the f03eb85d
+reconciliation), as proposed: mio's `abort_connection`
+(`backend/portable/event_loop.rs`) returns when `close_requested()` is set.
+It still wakes a `writable` gate, because the failed send's queue is gone and
+nothing else wakes it. Two mio unit tests drive
+`fail_connection_on_send_error`:
+`a_send_error_after_a_local_close_is_not_reported_to_the_reader` (close,
+then `EPIPE`: the read half stays `Open` and no receive error is recorded)
+and `a_second_send_error_is_not_reported_again` (`EPIPE`, then
+`ECONNRESET`: the first is reported and the second is not). Both fail with
+the check removed (macOS, `cargo nextest run -p ringline --features
+force-mio send_error`).
+
 ### F8 — A zero-copy guarded send on a Unix connection fails with `EOPNOTSUPP` (io_uring; UX4). Confirmed (run, Linux 7.2.6).
 
 A guarded batch goes to `SendMsgZc` when its total is at or above
@@ -1832,6 +1845,8 @@ reading otherwise.
     (`abort_connection`: `uring/event_loop.rs:3128–3139`,
     `mio/event_loop.rs:742–749`): on io_uring only if no close was already
     requested, on mio always.
+    Fixed on the RINGLINE-13 branch with F7: mio's `abort_connection`
+    returns when a close is already requested, as io_uring's does.
 
 - **L18** The TLS handshake has no deadline, inbound or outbound
   (`TcpConnect::timeout` covers the TCP connect only). A peer that connects
