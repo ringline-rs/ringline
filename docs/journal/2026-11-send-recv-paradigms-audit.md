@@ -1,6 +1,6 @@
 # 2026-11: Audit of the send and receive paradigms
 
-- **Status:** open — 28 confirmed findings (F1 to F28), 10 plausible (PL1 to PL10), 23 documentation findings (D1 to D23) and 18 design limitations put to the owner as questions (L1 to L18). Fixed, chosen by the owner from this record: F1 (#849), F2 (#850), PL10 (#886; its trailing open item closed by #903), and L18 answered with a handshake timeout (#868); F27, F28, L18 and PL10 were found while reviewing those fixes. Fixed later, citing this record: F3 (#1010), F27 and F28 (#1012), F4 and L10 (0.7.0-alpha.189: `SendGuard::as_bytes` replaces `as_ptr_len`, read after the guard is stored in its slab entry), F6 (#1008); after the f03eb85d reconciliation, F21 (#1035) and F17, F18 and D23 item 1's rustdoc half (#1036), F24 and D14 (#1038), PL4 (#1039), L12 (#1040), L17 item 1 (#1041), L17 item 2 and the non-UTF-8 half of item 3 (#1044). Fixed by PRs that did not cite this record: F5 (#928), F8 (#857), F14 (#921), D4 (#965), PL8 (#1028). No longer applies: D7 (`send_chain` removed, #986); F12, F13, D15 as written, and the plaintext halves of L4 and L5 (mio's receive rework, #1026). Partly fixed or partly removed: F15 (#921, #925), F22 (#965, #986), F24 (#965; completed by #1038), F26 (#952, #986, #1016; test name open), D19 (#952), PL6 (#954), D1 (#921, #925, #955), D5 (#986), D18 (#1006), D23 (#1006, #1007). Reconciled against `main` at 146025cc on 2026-11-15, at 97597ea8 on 2026-11-22, at b826b824 (#1016) on 2026-11-24 and at f03eb85d on 2026-12-03, by reading. Open at f03eb85d: 16 confirmed findings, 8 plausible, 21 documentation findings and L1 to L9, L11 to L17 (L12 and L17 item 1 since fixed), with no owner decision recorded on the limitations; the io_uring arm of F23 and PL6's trigger need a Linux run. The invariant list was confirmed by three agents, not agreed line by line with the owner
+- **Status:** open — 28 confirmed findings (F1 to F28), 10 plausible (PL1 to PL10), 23 documentation findings (D1 to D23) and 18 design limitations put to the owner as questions (L1 to L18). Fixed, chosen by the owner from this record: F1 (#849), F2 (#850), PL10 (#886; its trailing open item closed by #903), and L18 answered with a handshake timeout (#868); F27, F28, L18 and PL10 were found while reviewing those fixes. Fixed later, citing this record: F3 (#1010), F27 and F28 (#1012), F4 and L10 (0.7.0-alpha.189: `SendGuard::as_bytes` replaces `as_ptr_len`, read after the guard is stored in its slab entry), F6 (#1008); after the f03eb85d reconciliation, F21 (#1035) and F17, F18 and D23 item 1's rustdoc half (#1036), F24 and D14 (#1038), PL4 (#1039), L12 (#1040), L17 item 1 (#1041), L17 item 2 and the non-UTF-8 half of item 3 (#1044). On the RINGLINE-13 branch, after it: F7, L17 item 4 and F23 (F23's io_uring `ConnectionAborted` did not reproduce at bab3b0cd on Linux 6.12 or 7.3; the failed-send arm is fixed on both backends). Fixed by PRs that did not cite this record: F5 (#928), F8 (#857), F14 (#921), D4 (#965), PL8 (#1028). No longer applies: D7 (`send_chain` removed, #986); F12, F13, D15 as written, and the plaintext halves of L4 and L5 (mio's receive rework, #1026). Partly fixed or partly removed: F15 (#921, #925), F22 (#965, #986), F24 (#965; completed by #1038), F26 (#952, #986, #1016; test name open), D19 (#952), PL6 (#954), D1 (#921, #925, #955), D5 (#986), D18 (#1006), D23 (#1006, #1007). Reconciled against `main` at 146025cc on 2026-11-15, at 97597ea8 on 2026-11-22, at b826b824 (#1016) on 2026-11-24 and at f03eb85d on 2026-12-03, by reading. Open at f03eb85d: 16 confirmed findings, 8 plausible, 21 documentation findings and L1 to L9, L11 to L17 (L12 and L17 item 1 since fixed), with no owner decision recorded on the limitations; the io_uring arm of F23 and PL6's trigger need a Linux run. The invariant list was confirmed by three agents, not agreed line by line with the owner
 - **Span:** 2026-11-09 to 2026-11-10 · tree 6851de26 (`main`, 0.7.0-alpha.68) · PRs: #849 (F1), #850 (F2), #868 (L18), #886 (PL10); without citing this record: #857 (F8), #921 (F14; F15 and D1 in part), #925 (F15 and D1 in part), #955 (D1 in part), #928 (F5), #952 (F26 and D19 in part), #954 (PL6 in part), #903 (PL10's open item), #965 (D4; F22 and F24 in part), #986 (D7; F22, F26 and D5 in part), #1028 (PL8), #1026 (F12, F13, D15; L4 and L5 in part), #1007 (D23 in part); citing it: #1006 (D18 and D23 in part), #1008 (F6), #1010 (F3), #1012 (F27, F28), #1016 (F4, L10, F26's adds), #1035 (F21), #1036 (F17, F18, D23 in part), #1038 (F24, D14), #1039 (PL4), #1040 (L12), #1041 (L17 item 1), #1044 (L17 items 2, 3) · reconciled 2026-11-15 at 146025cc, 2026-11-22 at 97597ea8, 2026-11-24 at b826b824 (#1016) and 2026-12-03 at f03eb85d
 
 ## Goal
@@ -658,6 +658,19 @@ reader sees an error for a connection its own task closed.
 
 Proposed fix: the same early return in mio's `abort_connection`.
 
+Fixed in #1050 (2026-12-03, after the f03eb85d
+reconciliation), as proposed: mio's `abort_connection`
+(`backend/portable/event_loop.rs`) returns when `close_requested()` is set.
+It still wakes a `writable` gate, because the failed send's queue is gone and
+nothing else wakes it. Two mio unit tests drive
+`fail_connection_on_send_error`:
+`a_send_error_after_a_local_close_is_not_reported_to_the_reader` (close,
+then `EPIPE`: the read half stays `Open` and no receive error is recorded)
+and `a_second_send_error_is_not_reported_again` (`EPIPE`, then
+`ECONNRESET`: the first is reported and the second is not). Both fail with
+the check removed (macOS, `cargo nextest run -p ringline --features
+force-mio send_error`).
+
 ### F8 — A zero-copy guarded send on a Unix connection fails with `EOPNOTSUPP` (io_uring; UX4). Confirmed (run, Linux 7.2.6).
 
 A guarded batch goes to `SendMsgZc` when its total is at or above
@@ -1034,6 +1047,53 @@ gives the socket's error in both cases. The mio TLS read-error arm
 (`mio/event_loop.rs:887–896` at `6851de26`) calls `close_connection` with no
 `wake_connect`, which accounts for mio's `ConnectionAborted` in both of the
 reviewer's forms (by reading; the wake path was not traced).
+
+Traced and closed in #1050 (2026-12-03, after the f03eb85d
+reconciliation). `ringline/tests/tls_connect_reset.rs` runs 20 outbound TLS
+connects against a peer that resets (`SO_LINGER {on, 0}`) as soon as it
+accepts, and 20 against one that reads the ClientHello and then resets,
+and asserts each resolves `ConnectionReset` or `BrokenPipe`.
+`experiments/tls-connect-reset-trace.toml` ran it on bab3b0cd in SystemsLab
+context `01a23e7b-f6cc-7082-9b0c-11f7d472ba8f`: 6.12.116+deb13-amd64
+`01a23e7c-0b39-71d7-0287-713ec456258c` and 7.3.4-mainline
+`01a23e7c-0baa-7198-4360-512f422effb9`, amd64. The prediction committed in
+the spec was that the reset-on-accept form would still resolve
+`ConnectionAborted` on io_uring through a failed ClientHello send in
+`abort_connection`. The run refuted it:
+
+- io_uring, three runs per kernel: 40 of 40 connects per run resolved
+  `ConnectionReset` in both forms.
+- A diagnostic build (`eprintln` in io_uring's `abort_connection`, in
+  `Executor::wake_connect` and in `ConnectFuture`'s generation check), one
+  run per kernel: all 40 connects were resolved by `wake_connect` with
+  errno 104 and a waiter registered, which is the TLS receive-error arm
+  (`backend/uring/event_loop.rs`, the `ReadHalf::Error` branch of the TLS
+  receive completion). `abort_connection` and the generation mismatch were
+  never reached. (The count printed was 38: two lines began with the test
+  harness's `test ... ` prefix and did not match `^DIAG`.)
+- mio on Linux, three runs per kernel: 40 of 40 `ConnectionReset`, as on
+  macOS.
+
+So at bab3b0cd neither timing produces `ConnectionAborted` on this host
+class. The audit's 5 of 5 `ConnectionAborted` was on arm64, Linux 7.2.6, at
+6851de26. I did not bisect which change removed it. The TLS receive path
+was rewritten in between: a TLS connection now receives directly into its
+engine's buffer, and the receive-error arm calls `wake_connect`.
+
+The arm the finding proposed fixing is still reachable by reading: a send
+that fails while the handshake runs (the ClientHello's write after the
+reset has arrived) reaches `abort_connection`, which on both backends
+closed the connection without `wake_connect`, so the close recycled the
+slot and `ConnectFuture` resolved `ConnectionAborted`. Both backends'
+`abort_connection` now give a connection that is not established a
+`wake_connect` with the error, and close it. Tests:
+`a_send_error_before_the_handshake_completes_fails_the_connect_with_it`
+(mio) and `handle_tls_send_error_during_the_handshake_fails_the_connect_with_it`
+(io_uring). Each failed with its branch disabled: mio on macOS and on both
+Linux kernels (mutation MM1), io_uring on both Linux kernels (MU1). The
+integration test does not tell the fixed and unfixed code apart on either
+backend: it passed with every mutation, because the receive arm reports
+the reset first at both timings.
 
 ### F24 — A value whose `Drop` calls `send`, `send_nowait` or `shutdown_write` panics when the worker drops its tasks at exit (both backends; SM16, SM20). Confirmed (run for `send_nowait`; `send` and `shutdown_write` by reading).
 
@@ -1832,6 +1892,8 @@ reading otherwise.
     (`abort_connection`: `uring/event_loop.rs:3128–3139`,
     `mio/event_loop.rs:742–749`): on io_uring only if no close was already
     requested, on mio always.
+    Fixed in #1050 with F7: mio's `abort_connection`
+    returns when a close is already requested, as io_uring's does.
 
 - **L18** The TLS handshake has no deadline, inbound or outbound
   (`TcpConnect::timeout` covers the TCP connect only). A peer that connects
@@ -2302,7 +2364,7 @@ findings are unaffected.
 | F3 | Fixed, #1010 | 2026-11-24 section |
 | F4 | Fixed, #1016 | 2026-11-24 section |
 | F6 | Fixed, #1008 (kept by #1029) | `write_iovecs` sends with `sendmsg(.., MSG_NOSIGNAL)` on Linux and Android (`backend/completion_backend/mio_backend.rs:359–375`); `SO_NOSIGPIPE` on Apple targets (`:333–346`, `:995`); test `ringline/tests/send_sigpipe.rs` |
-| F7 | Open | mio `abort_connection` still has no `close_requested()` check (`backend/mio/event_loop.rs:899–907`); a send error reaches it through `fail_connection_on_send_error` (`:1501–1511`) |
+| F7 | Fixed (#1050) | portable `abort_connection` returns when `close_requested()` (it still wakes the `writable` gate); tests `a_send_error_after_a_local_close_is_not_reported_to_the_reader`, `a_second_send_error_is_not_reported_again` |
 | F9 | Open | `UDP_GRO` set with no connected-socket check (`backend/uring/driver.rs:3204–3219`); `handle_recv_udp` has no truncation check and sets `segment_size: 0` (`backend/uring/event_loop.rs:4751–4765`, `:4809`) |
 | F10 | Fixed (RINGLINE-15): `UdpSendReadyFuture` also requires `send_copy_pool.free_count() > 0`, and `wake_capacity_if_released` wakes UDP send-ready waiters; test `udp_send_ready_waits_for_a_copy_pool_slot` (io_uring; mio never queues, unchanged) | `UdpSendReadyFuture::poll` reads only `send_freelist` (`runtime/io.rs:7545`); `send_to` returns `PoolExhausted` when `send_copy_pool.copy_in` fails (`backend/uring/driver.rs:3392–3398`) |
 | F11 | Open, both backends | `for_each_segment` chunks from offset 0 and ignores `consumed` (`runtime/mod.rs:112–121`); `recv_batch` calls it (`runtime/io.rs:7459`, `:7516`) |
@@ -2316,7 +2378,7 @@ findings are unaffected.
 | F20 | Fixed (RINGLINE-15) on both backends: `RecvReadyFuture` reads `Driver::recv_readable` (accumulator only); tests `recv_ready_ignores_bytes_a_direct_receive_holds` (io_uring), `recv_ready_ignores_bytes_an_in_flight_receive_holds` (mio, fails with the fix reverted) | `RecvReadyFuture::poll` resolves on `recv_buffered > 0` (`runtime/io.rs:4282`), which counts `recv_direct_held` (`backend/uring/driver.rs:2112–2119`); mio's `recv_buffered` now adds `backend_conns[..].held` (`backend/mio/driver.rs:712–714`) |
 | F21 | Open | `WithBytesFuture::poll` reads `recv_finished()` before the callback (`runtime/io.rs:2393`) and uses that value after it (`:2498–2501`) |
 | F22 (part limit) | Open | io_uring refuses more than `MAX_IOVECS` parts (`handler.rs:4091`, `:4125`); mio's `submit_batch` and `build` take any number (`runtime/io.rs:1995–2062`); `send_parts` rustdoc names no backend (`:3454–3455`) |
-| F23 | Open; mio half changed by #1028; io_uring half needs a Linux run | mio's TLS read-error arm now passes the errno to `wake_connect` (`backend/mio/event_loop.rs:974–998`). On both backends `abort_connection` closes an unfinished handshake without `wake_connect`, so `ConnectFuture` resolves `ConnectionAborted` (`runtime/io.rs:5966–5971`), by reading. Which arm produced io_uring's `ConnectionAborted` was not traced |
+| F23 | Fixed (#1050), failed-send arm | Both backends' `abort_connection` give an unfinished connect the send's error through `wake_connect`; unit tests `a_send_error_before_the_handshake_completes_fails_the_connect_with_it` (portable) and `handle_tls_send_error_during_the_handshake_fails_the_connect_with_it` (io_uring). The audit's io_uring `ConnectionAborted` at reset-on-accept did not reproduce at bab3b0cd (6.12 and 7.3): every connect resolved `ConnectionReset` through the TLS receive-error arm |
 | F24 (`send`, `shutdown_write`) | Open | both go through `with_state` (`runtime/io.rs:1468–1469`, `:1539–1540`), which panics outside the executor (`:212–214`); `drop_tasks` runs without driver state (`worker.rs:1842`) |
 | F25 | Open | both tests still return early when `udp_sockets.is_empty()` (`backend/uring/event_loop.rs:15117–15123`, `:15155–15160`) |
 | F26 | Adds fixed, #1016; test name open | `SendBuilder::copy` and `guard` use `checked_add` and refuse with `InvalidInput` (`handler.rs:4098–4107`, `:4139–4147`); `ring_drops_after_buffer_pools` (`backend/uring/driver.rs:4285`) still asserts the ring drops first (`:4301–4303`) |
@@ -2367,7 +2429,7 @@ findings are unaffected.
 | L14 | Open | each `udp_send_to` is its own SQE with no link or queue (`backend/uring/driver.rs:3342–3480`) |
 | L15 | Open | `runtime/io.rs:6865–6866` still recommends sending, through `split`, from inside `with_datagram`; `docs/send-writer-design.md:314` says it has not been checked |
 | L16 | Open | the `setsockopt(SO_REUSEPORT)` result is discarded (`backend/uring/driver.rs:3188–3198`) |
-| L17 | Items 1 (#1041) and 2 (#1044) fixed, 3 in part (#1044: non-UTF-8 paths; abstract names still empty); 4 open | `handle_connect` maps `EAGAIN` to `WouldBlock` (`backend/uring/event_loop.rs:4321`); `set_nodelay` on Unix descriptors (`backend/mio/event_loop.rs:637–639`); `from_utf8(..).unwrap_or("")` (`backend/sockaddr.rs:53–55`); mio `abort_connection` lacks the close check (as F7) |
+| L17 | Items 1 (#1041) and 2 (#1044) fixed, 3 in part (#1044: non-UTF-8 paths; abstract names still empty); 4 fixed (#1050, as F7) | `handle_connect` maps `EAGAIN` to `WouldBlock` (`backend/uring/event_loop.rs:4321`); `set_nodelay` on Unix descriptors (`backend/mio/event_loop.rs:637–639`); `from_utf8(..).unwrap_or("")` (`backend/sockaddr.rs:53–55`); portable `abort_connection` returns when `close_requested()` (as F7) |
 
 No owner decision on L1 to L9 or L11 to L17 is recorded in the docs, the
 CHANGELOG or the PR bodies in the range.
