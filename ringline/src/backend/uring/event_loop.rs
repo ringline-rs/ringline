@@ -16323,7 +16323,8 @@ mod tests {
     }
 
     /// The targets the refused-push tests start: a TCP connect to a local
-    /// listener, and a Unix connect to a path. The connect never runs, since
+    /// listener, a TLS connect to the same listener, and a Unix connect to a
+    /// path. The connect never runs, since
     /// no test here submits the ring.
     enum PushTarget {
         Tcp(std::net::SocketAddr),
@@ -16374,13 +16375,15 @@ mod tests {
             PushTarget::Tls(addr) => ctx.start_connect_tls(*addr, "localhost", timeout),
             PushTarget::Unix(path) => ctx.start_connect_unix(path, timeout),
         }?;
-        // Both targets are plaintext, which `ConnectFuture::submit` marks
-        // direct.
-        el.driver
-            .connections
-            .get_mut(token.index)
-            .unwrap()
-            .recv_direct = true;
+        // A plaintext target is marked direct, as `ConnectFuture::submit`
+        // does; a TLS one is not.
+        if !matches!(target, PushTarget::Tls(_)) {
+            el.driver
+                .connections
+                .get_mut(token.index)
+                .unwrap()
+                .recv_direct = true;
+        }
         el.executor.connect_waiters[token.index as usize] = true;
         Ok(token)
     }
@@ -16514,7 +16517,12 @@ mod tests {
                 Some(&(ci, vec![-1])),
                 "the fixed file is not cleared"
             );
-            if let Some(tls) = el.driver.tls_table.as_ref() {
+            if matches!(target, PushTarget::Tls(_)) {
+                let tls = el
+                    .driver
+                    .tls_table
+                    .as_ref()
+                    .expect("a TLS loop has a table");
                 assert!(!tls.has(ci), "the TLS state is not removed");
             }
         }

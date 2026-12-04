@@ -8,7 +8,7 @@
 #     M2 start_connect_tls leaves the TLS state after a refused push
 #        (deletes `tls_table.remove(conn_index);`)
 #
-# Runs the lib tests matching "connect" and both clippy configurations, then
+# Runs the lib tests matching "connect" and three clippy configurations, then
 # each mutation, which must make `cargo test --lib connect` fail.
 #
 #   CTX=$(systemslab context new --name "ringline RINGLINE-40 connect retry tests" \
