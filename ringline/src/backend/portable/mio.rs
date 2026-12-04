@@ -69,9 +69,10 @@
 //! connected peer that reports an earlier ICMP port-unreachable, and so
 //! sends nothing, is made again.
 //!
-//! A `Send` or `SendV` waiting for room is also retried by a backstop,
-//! [`SEND_BACKSTOP_INTERVAL`] after the first stop that no retry has
-//! followed, and the deadline bounds `wait`. It is for a state no event
+//! A `Send` or `SendV` waiting for room is also retried by a backstop, at
+//! most [`SEND_BACKSTOP_INTERVAL`] after it stopped: the first stop after
+//! the backstop last ran sets the deadline, which every slot shares, and
+//! the deadline bounds `wait`. It is for a state no event
 //! reports: a Unix-domain peer's `shutdown(SHUT_RD)` on Linux makes every
 //! write fail with `EPIPE` and changes no readiness. On macOS a write after
 //! a Unix peer's `SHUT_RD` or full shutdown returns `EAGAIN` until the peer
