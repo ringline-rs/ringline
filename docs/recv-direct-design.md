@@ -378,7 +378,13 @@ the runtime submits a non-blocking one-byte `recv` with `MSG_PEEK`
   receive has delivered bytes, and once nothing is buffered and nothing is
   armed, `recheck_hangups` peeks again, so the end is recorded even if no
   read parks after the bytes are consumed.
-- A result of 0 or an error means the stream has ended with nothing queued.
+- `-EAGAIN` or `-EINTR` means nothing is queued and the stream has not
+  ended (the poll fired on `EPOLLERR` for a non-empty error queue). The
+  poll is armed again at once; after a second such peek in a row it is
+  armed `HANGUP_REARM_DELAY` (1 s) later, at `Driver::hangup_rearm_at`,
+  which bounds the worker's wait.
+- A result of 0 or any other error means the stream has ended with nothing
+  queued.
   If no receive is in flight and nothing is buffered in the accumulator, the
   end is recorded on the read half as under a parked read: a FIN finishes
   the read half (`peer_closed()` turns true, the connection stays open for
@@ -410,7 +416,9 @@ whose handshake has not completed, which closes it
 Cost: one `POLL_ADD` SQE per connection, its completion at a hangup or at
 the close's lead (`shutdown` before 6.13 completes it with `POLLHUP`, the
 cancel from 6.13 with `-ECANCELED`), and one peek SQE and completion per
-hangup with no receive in flight, plus one per recheck. While armed, the
+hangup with no receive in flight, plus one per recheck. A socket whose
+error queue stays non-empty costs one poll and one peek per second. While
+armed, the
 poll is on the socket's wait queue, so every wakeup of the socket also runs
 its wake callback, which rejects the event unless it is a hangup. That cost
 is not measured.

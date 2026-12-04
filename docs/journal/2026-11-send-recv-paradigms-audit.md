@@ -1267,7 +1267,10 @@ The code path is real; the trigger was not produced.
   through `next_deadline`. Tests: `a_hangup_peek_that_finds_nothing_rearms_the_hangup_poll`
   and `a_cancelled_hangup_peek_arms_nothing`. In SystemsLab experiment 01a23e7d-febe-71a8-3a71-5edd8a4a31b9 (context 01a23e7d-dd46-705e-4dc7-32e99259c42f, Debian 13, Linux 6.12.116, `experiments/completion-results-verify.toml`) the tests
   pass on io_uring, clippy is clean, and the first test fails with the
-  re-arm removed (M1) and with the deferral removed (M2).
+  re-arm removed (M1) and with the deferral removed (M2). Experiment
+  01a23f08-d5c8-7193-2613-3f97b14b60e3 at the PR head (ccbff397) also ran
+  every ringline integration test: all pass, and M1–M4 each fail their
+  test.
 - **PL2** `handle_recv_msg_udp` returns on `result <= 0`
   (`uring/event_loop.rs:4040–4047`) without returning a selected buffer. A
   unit test dispatching `-EINVAL` with `IORING_CQE_F_BUFFER` and bid 3

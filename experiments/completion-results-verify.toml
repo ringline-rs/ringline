@@ -2,7 +2,7 @@
 # PL6 of docs/journal/2026-11-send-recv-paradigms-audit.md).
 #
 # Builds on io_uring and runs clippy (all targets; the workspace without
-# ringline-bench; the stub engine), the three new lib tests, the whole
+# ringline-bench; the stub engine), the four new lib tests, the whole
 # ringline lib suite and every ringline integration test. Then four mutations, each of which must make the new
 # tests fail:
 #
@@ -10,6 +10,9 @@
 #   M2 PL1 deferral removed: every -EAGAIN re-arms the poll at once
 #   M3 PL2 reverted: a recvmsg error completion returns no buffer
 #   M4 PL6 reverted: a zero-copy send's 0 submits the next queued send
+#
+# The job's status covers clippy, the tests and the suites, not the
+# mutations: read each mutation's verdict from its `RESULT mutation=` line.
 #
 #   CTX=$(systemslab context new --name "ringline RINGLINE-17 completion results" \
 #     --description-file desc.md --output-format short)

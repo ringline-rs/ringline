@@ -1154,8 +1154,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// How long a blocking wait may last: until the next tick
     /// (`Driver::next_tick`), the earliest timer, or the earliest deadline
     /// from `Driver::next_deadline` (a handshake, close or connect deadline,
-    /// the send backstop's next run, the end of a merged accept's backoff,
-    /// or the next retry of what the ring refused), whichever is first.
+    /// the send backstop's next run, the deferred hangup poll re-arms
+    /// (`hangup_rearm_at`), the end of a merged accept's backoff, or the next
+    /// retry of what the ring refused), whichever is first.
     /// Zero when that has passed. `None` when there is no tick and no
     /// deadline: the wait then lasts until a completion.
     fn wait_bound(&mut self) -> Option<std::time::Duration> {
@@ -1825,7 +1826,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// The first such peek re-arms the poll at once. A poll on a socket whose
     /// error queue stays non-empty completes at once (`EPOLLERR` cannot be
     /// masked), so after a second peek in a row returns `-EAGAIN` the re-arm
-    /// waits `HANGUP_REARM_DELAY` (`rearm_deferred_hangups`) instead of
+    /// waits `HANGUP_REARM_DELAY` (`rearm_deferred_hangups_if_due`) instead of
     /// spinning the worker. A peek that returns anything else resets this.
     fn rearm_hangup_after_eagain(&mut self, conn_index: u32) {
         // A pending park waits for nothing to be armed: the adopting

@@ -1886,7 +1886,8 @@ impl Driver {
     /// that has since completed; the wait then ends early), the earliest
     /// close deadline (`close_notify_deadline`) of a connection still
     /// waiting for its sends to drain, the next run of the send backstop, the
-    /// earliest connect deadline, the end of a merged accept's backoff
+    /// deferred hangup poll re-arms (`hangup_rearm_at`), the earliest connect
+    /// deadline, the end of a merged accept's backoff
     /// (`merged_accept_retry_at`), and the next retry of a refused push
     /// (`push_retry`: the next retry, or now until a retry has been
     /// refused), and the next push of a connect whose push the ring refused or
