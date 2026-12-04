@@ -1087,9 +1087,9 @@ pub(crate) struct Driver {
     pub(crate) recv_arm_retries: Vec<(u32, u32, Option<usize>)>,
     /// UDP sends to a connected peer that completed with an earlier
     /// datagram's `ECONNREFUSED` and whose second push the ring refused, by
-    /// user_data. Each
-    /// still holds its send slot and copy-pool slot. `retry_udp_resends`
-    /// pushes them again after each wait, under the same backoff.
+    /// user_data. Each still holds its send slot and copy-pool slot.
+    /// `retry_udp_resends` pushes them again after each wait, under the same
+    /// backoff.
     pub(crate) udp_resend_retries: Vec<UserData>,
     /// The wait between retries of the entries on `recv_arm_retries`,
     /// `pending_send_retries` and `pending_resubmit_retries`

@@ -2849,7 +2849,7 @@ impl AsyncEventHandler for ProbesClosedPeer {
                 results.push(format!("{:?}", udp.send_to(peer, b"probe")));
                 // Blocking on purpose: the worker cannot run its receive
                 // meanwhile, and macOS delivers the ICMP error to the
-                // socket after `sendto` returns.
+                // socket after `send` returns.
                 std::thread::sleep(Duration::from_millis(20));
             }
             ringline::sleep(Duration::from_millis(50)).await;
@@ -2963,7 +2963,7 @@ fn udp_connected_bind_with_gro_receives_after_peer_was_unreachable() {
 /// Sending to a peer whose port was unreachable succeeds, as it does on an
 /// unconnected socket. The worker sends the probes without yielding, so the
 /// second finds the first's ICMP error still pending. On mio the inline
-/// `sendto` fails with it and is retried, so the call returns `Ok`. On
+/// `send` fails with it and is retried, so the call returns `Ok`. On
 /// io_uring `send_to` returns `Ok` at submission, so the result cannot show
 /// the send's fate: the send completes with the pending errno and the worker
 /// sends the datagram again from its slot. A resend that succeeds is not a

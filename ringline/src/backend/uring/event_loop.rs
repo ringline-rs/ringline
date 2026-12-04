@@ -7350,8 +7350,8 @@ mod tests {
     }
 
     /// A send to the connected peer that completes with an earlier
-    /// datagram's `ECONNREFUSED` is pushed again once from its slot, which
-    /// holds its send slot and pool slot. A second failure releases both.
+    /// datagram's `ECONNREFUSED` is pushed again once, and keeps its send
+    /// slot and pool slot until the second completion, which releases both.
     /// (`SEND_ERRORS` is process-global, so the integration test
     /// `udp_connected_bind_sends_after_peer_was_unreachable` checks it.)
     #[test]
