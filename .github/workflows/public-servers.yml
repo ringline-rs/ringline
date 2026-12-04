@@ -1,0 +1,40 @@
+name: Public servers
+
+# The h1, h2 and h3 clients against live third-party endpoints
+# (cloudflare-quic.com, cloudflare.com, www.facebook.com, www.google.com).
+# Those are three independent HTTP/3 implementations. They are outside the
+# project's control, so they run nightly and on demand, not on pull requests.
+# Only ringline-http's client runs on a ringline backend, so only it repeats
+# under force-mio.
+
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  integration-clients:
+    name: Integration (public servers)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked -p ringline-h2 --test public_servers -- --ignored --nocapture
+      - run: cargo test --locked -p ringline-h3 --test public_servers -- --ignored --nocapture
+      - run: cargo test --locked -p ringline-http --test public_servers -- --ignored --nocapture
+
+  integration-clients-mio:
+    name: Integration (public servers, mio)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked -p ringline-http --test public_servers --features ringline-http/force-mio -- --ignored --nocapture

@@ -3,7 +3,8 @@
 //! These tests are `#[ignore]` by default because they require network access
 //! and a Linux kernel with io_uring support.
 //!
-//! Run them manually with:
+//! They run on a schedule (`.github/workflows/public-servers.yml`), not on pull
+//! requests; the per-PR suite is `nginx_servers.rs`. Run them manually with:
 //!
 //!   cargo test -p ringline-http --test public_servers -- --ignored --nocapture
 
