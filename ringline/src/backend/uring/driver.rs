@@ -1928,9 +1928,10 @@ impl Driver {
     /// What the ring refused and the run loop retries under the push-retry
     /// backoff: the entries on `recv_arm_retries`, `pending_send_retries` and
     /// `pending_resubmit_retries`, the hangup polls on `hangup_poll_retries`
-    /// whose connection has no park pending (a pending park ends with an event
-    /// that wakes the worker, and `retry_hangup_polls` leaves those entries
-    /// alone), a submit the kernel refused with SQEs left
+    /// whose connection has no park pending (`retry_hangup_polls` leaves those
+    /// entries alone; an install in flight ends with its completion, and a
+    /// drain ends in `drive_park_drains`, which then re-arms), a submit the
+    /// kernel refused with SQEs left
     /// queued (`Ring::submit_refused`), an unarmed merged accept whose arm is
     /// due (`merged_accept_due`), the UDP sockets whose re-arm is due
     /// (`udp_rearms_due`), and the disk-I/O commands queued on the ring

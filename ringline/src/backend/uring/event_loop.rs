@@ -1211,8 +1211,8 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// until an unrelated completion arrives.
     ///
     /// What the ring refused does not keep the worker from blocking: a
-    /// receive arm, send, UDP re-arm, merged accept arm or disk-I/O command
-    /// the ring could not take, or a submit the kernel refused with SQEs left queued, is
+    /// receive arm, send, hangup poll, UDP re-arm, merged accept arm or
+    /// disk-I/O command the ring could not take, or a submit the kernel refused with SQEs left queued, is
     /// retried after every wait, and the wait is bounded by its next retry
     /// (`Driver::push_retries_pending`, `Driver::push_retry`, part of
     /// `Driver::next_deadline`).
