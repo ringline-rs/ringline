@@ -15,7 +15,7 @@ pub(crate) const UDP_RECV_RETRY: std::time::Duration = std::time::Duration::from
 /// socket.
 pub(crate) const UDP_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// What a UDP socket does after its `RecvFrom` fails.
+/// What a UDP socket does after a receive fails.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum DrainAction {
     /// Arm the next receive after [`UDP_RECV_RETRY`].
@@ -28,7 +28,7 @@ pub(crate) enum DrainAction {
     Skip,
 }
 
-/// Decides what a UDP socket does after its `RecvFrom` fails with `e`.
+/// Decides what a UDP socket does after a receive fails with `e`.
 ///
 /// A connected UDP socket reports a hard ICMP error once, on the next
 /// receive, and that receive takes no datagram (Linux clears `sk_err` as it

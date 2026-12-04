@@ -513,7 +513,7 @@ pub mod udp {
     pub const DATAGRAMS_DROPPED: usize = 3;
     /// Receive errors that delayed the socket's next receive by
     /// `UDP_RECV_RETRY` (io_uring only): an errno that is not a one-shot
-    /// ICMP error, or the end of a run of `MAX_DRAIN_ERRORS`.
+    /// ICMP error, or an end that follows `MAX_DRAIN_ERRORS` ends in a row.
     pub const RECV_DELAYED: usize = 4;
 }
 

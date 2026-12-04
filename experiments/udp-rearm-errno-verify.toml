@@ -3,15 +3,18 @@
 # docs/journal/2026-11-send-recv-paradigms-audit.md).
 #
 # Builds on io_uring and runs clippy (all targets; the workspace without
-# ringline-bench; the stub engine), the four new lib tests, the whole
-# ringline lib suite and every ringline integration test. Then five
+# ringline-bench; the stub engine), the six new lib tests, the whole
+# ringline lib suite and every ringline integration test. Then seven
 # mutations, each of which must make the new tests fail:
 #
 #   M1 an ICMP errno is classified as any other: it re-arms after the delay
 #   M2 the delay is removed: an errno re-arms with no wait
 #   M3 the run of ends is not capped
-#   M4 a datagram does not reset the run
+#   M4 a datagram on the RECVMSG path does not reset the run
 #   M5 the delayed re-arm is left out of Driver::next_deadline
+#   M6 a connected socket's zero-length datagram (errno 0) is classified as
+#      an error
+#   M7 a datagram on a connected socket's RECV path does not reset the run
 #
 # The job's status covers clippy, the tests and the suites, not the
 # mutations: read each mutation's verdict from its `RESULT mutation=` line.
@@ -99,7 +102,7 @@ echo 1 > /home/anvil/status
   echo "RESULT clippy_stub_rc=$clippy3_rc"
   [ $clippy3_rc -eq 0 ] || tail -40 /home/anvil/clippy3.out
 
-  NEW="a_udp_icmp_errno_rearms_at_once a_udp_einval_rearms_only_after_the_delay a_run_of_udp_icmp_ends_delays_the_rearm a_udp_datagram_resets_the_run_of_ends"
+  NEW="a_udp_icmp_errno_rearms_at_once a_udp_einval_rearms_only_after_the_delay a_run_of_udp_icmp_ends_delays_the_rearm a_udp_datagram_resets_the_run_of_ends a_connected_udp_zero_length_datagram_rearms_at_once a_connected_udp_datagram_resets_the_run_of_ends"
   cargo test --locked -p ringline --lib -- $NEW > /home/anvil/unit.out 2>&1
   unit_rc=$?
   echo "RESULT unit_new_rc=$unit_rc"
@@ -130,8 +133,10 @@ echo 1 > /home/anvil/status
   mutate M1 $e 's/Some(errno) if is_icmp_error(errno) => DrainAction::Skip,/Some(errno) if is_icmp_error(errno) \&\& false => DrainAction::Skip,/'
   mutate M2 $d 's/sock.rearm_at = Some(now + UDP_RECV_RETRY);/sock.rearm_at = Some(now);/'
   mutate M3 $e 's/|| errors >= MAX_DRAIN_ERRORS/|| false/'
-  mutate M4 $l '/A datagram ends a run of errors/{n;d;}'
+  mutate M4 $l '/fn handle_recv_msg_udp(/,/A datagram ends a run of errors/{/A datagram ends a run of errors/{n;d;};}'
   mutate M5 $d '/self.next_udp_rearm(),/d'
+  mutate M6 $d 's/^            0 => {$/            0 if false => {/'
+  mutate M7 $l '/fn handle_recv_udp(/,/A datagram ends a run of errors/{/A datagram ends a run of errors/{n;d;};}'
 
   [ $clippy_rc -eq 0 ] && [ $clippy2_rc -eq 0 ] && [ $clippy3_rc -eq 0 ] && [ $unit_rc -eq 0 ] && [ $lib_rc -eq 0 ] && [ $int_rc -eq 0 ] && echo 0 > /home/anvil/status
 } 2>&1 | tee /home/anvil/run.log

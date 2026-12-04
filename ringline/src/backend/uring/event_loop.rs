@@ -534,8 +534,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             // A blocking wait ends by the next tick, the earliest timer, and
             // the earliest deadline from `Driver::next_deadline` (a
             // handshake, close or connect deadline, the send backstop's next
-            // run, the end of a merged accept's backoff, or the next retry of
-            // what the ring refused). The bound is
+            // run, the end of a merged accept's backoff, the next retry of
+            // what the ring refused, or a UDP re-arm delayed after a receive
+            // error). The bound is
             // read here, after every task poll and orphan release of the
             // iteration, so a timer armed in this iteration bounds this wait.
             //
@@ -1158,8 +1159,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// (`Driver::next_tick`), the earliest timer, or the earliest deadline
     /// from `Driver::next_deadline` (a handshake, close or connect deadline,
     /// the send backstop's next run, the deferred hangup poll re-arms
-    /// (`hangup_rearm_at`), the end of a merged accept's backoff, or the next
-    /// retry of what the ring refused), whichever is first.
+    /// (`hangup_rearm_at`), the end of a merged accept's backoff, the next
+    /// retry of what the ring refused, or a UDP re-arm delayed after a receive
+    /// error), whichever is first.
     /// Zero when that has passed. `None` when there is no tick and no
     /// deadline: the wait then lasts until a completion.
     fn wait_bound(&mut self) -> Option<std::time::Duration> {
@@ -7200,6 +7202,47 @@ mod tests {
         }
         // A datagram completion: IORING_CQE_F_BUFFER with bid 3 and
         // IORING_CQE_F_MORE, so the multishot goes on.
+        el.test_dispatch_cqe(ud, 10, 1 | 2 | (3 << 16));
+        assert_eq!(el.driver.udp_sockets[0].recv_errors, 0);
+        for i in 0..n {
+            assert!(end_udp_recv(&mut el, ud, libc::ECONNREFUSED), "end {i}");
+        }
+    }
+
+    /// A loop with one UDP socket connected to a peer, and the user_data of
+    /// the multishot `RECV` that a connected socket arms.
+    fn udp_connected_loop() -> (AsyncEventLoop<NoopHandler>, u64) {
+        let mut cfg = test_config();
+        cfg.udp_bind = vec!["127.0.0.1:0".parse().unwrap()];
+        cfg.udp_connect_peers = vec![Some("127.0.0.1:9".parse().unwrap())];
+        let el = make_test_loop_with_config(cfg);
+        assert!(el.driver.udp_sockets[0].connected_peer.is_some());
+        (el, UserData::encode(OpTag::RecvUdp, 0, 0).raw())
+    }
+
+    /// A connected socket's multishot `RECV` ends with a result of 0 on a
+    /// zero-length datagram. That re-arms at once and ends a run of errors.
+    #[test]
+    fn a_connected_udp_zero_length_datagram_rearms_at_once() {
+        let (mut el, ud) = udp_connected_loop();
+        for _ in 0..crate::backend::udp_drain::MAX_DRAIN_ERRORS {
+            assert!(end_udp_recv(&mut el, ud, libc::ECONNREFUSED));
+        }
+        assert!(end_udp_recv(&mut el, ud, 0));
+        assert!(el.driver.udp_sockets[0].rearm_at.is_none());
+        assert_eq!(el.driver.udp_sockets[0].recv_errors, 0);
+    }
+
+    /// A datagram on a connected socket's multishot `RECV` resets the run
+    /// of ends, as on the `RECVMSG` path.
+    #[test]
+    fn a_connected_udp_datagram_resets_the_run_of_ends() {
+        let (mut el, ud) = udp_connected_loop();
+        let n = crate::backend::udp_drain::MAX_DRAIN_ERRORS - 1;
+        for _ in 0..n {
+            assert!(end_udp_recv(&mut el, ud, libc::ECONNREFUSED));
+        }
+        // IORING_CQE_F_BUFFER with bid 3 and IORING_CQE_F_MORE.
         el.test_dispatch_cqe(ud, 10, 1 | 2 | (3 << 16));
         assert_eq!(el.driver.udp_sockets[0].recv_errors, 0);
         for i in 0..n {

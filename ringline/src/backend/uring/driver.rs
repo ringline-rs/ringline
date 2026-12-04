@@ -78,8 +78,9 @@ pub(crate) struct UdpSocketState {
     /// delivery may carry a `UDP_GRO` control message whose value is the
     /// segment size used to split the coalesced payload back into datagrams.
     pub gro: bool,
-    /// Multishot receives that ended in an error since the last datagram or
-    /// the last delay (`on_udp_recv_ended`).
+    /// Multishot receives that ended in an errno other than `ENOBUFS` or
+    /// `ECANCELED` since the last datagram or the last delay
+    /// (`on_udp_recv_ended`).
     pub recv_errors: u32,
     /// When to re-arm the receive after an error that delays it; `None`
     /// when it is armed or waits for buffers.
@@ -1901,8 +1902,9 @@ impl Driver {
     /// deadline, the end of a merged accept's backoff
     /// (`merged_accept_retry_at`), and the next retry of a refused push
     /// (`push_retry`: the next retry, or now until a retry has been
-    /// refused), and the next push of a connect whose push the ring refused or
-    /// that a full Unix backlog refused (`connect_retries`).
+    /// refused), the next push of a connect whose push the ring refused or
+    /// that a full Unix backlog refused (`connect_retries`), and the earliest
+    /// delayed UDP re-arm after a receive error (`next_udp_rearm`).
     /// Takes `&mut self` to drop connect deadlines that are no longer live.
     pub(crate) fn next_deadline(&mut self) -> Option<std::time::Instant> {
         let push_retry = (self.push_retries_pending() > 0).then(|| {
@@ -3603,17 +3605,26 @@ impl Driver {
 
     /// Handle the end of a socket's UDP multishot. `ENOBUFS` waits for a buffer,
     /// because a re-arm on an empty ring returns `ENOBUFS` at once. `ECANCELED`
-    /// is a quiet teardown during shutdown. Any other errno goes through
-    /// [`udp_drain_action`], as the mio backend's receive errors do: a
+    /// is a quiet teardown during shutdown. An errno of 0 is a connected
+    /// socket's zero-length datagram and re-arms at once. Any other errno goes
+    /// through [`udp_drain_action`], as the mio backend's receive errors do: a
     /// one-shot ICMP errno or `EINTR` re-arms at once, since datagrams may be
-    /// queued behind it, and anything else, or the end of
-    /// [`MAX_DRAIN_ERRORS`] in a row with no datagram between them, re-arms
-    /// after [`UDP_RECV_RETRY`] (`rearm_delayed_udp`). A persistent errno
+    /// queued behind it, and anything else, or an end that follows
+    /// [`MAX_DRAIN_ERRORS`] ends in a row with no datagram between them,
+    /// re-arms after [`UDP_RECV_RETRY`] (`rearm_delayed_udp`). A persistent errno
     /// such as `EINVAL` would otherwise fail every re-arm and spin the worker.
     /// The socket is never stopped for good.
     pub(crate) fn on_udp_recv_ended(&mut self, udp_index: u32, errno: i32) {
         match errno {
             libc::ECANCELED => {}
+            // A connected socket's multishot `RECV` ends on a zero-length
+            // datagram with a result of 0. That is a datagram, not an error.
+            0 => {
+                if let Some(sock) = self.udp_sockets.get_mut(udp_index as usize) {
+                    sock.recv_errors = 0;
+                }
+                self.rearm_udp_recvmsg(udp_index);
+            }
             libc::ENOBUFS => {
                 crate::metrics::POOL.increment(crate::metrics::pool::BUFFER_RING_EMPTY);
                 self.udp_awaiting_buffers.push(udp_index);
@@ -3653,6 +3664,9 @@ impl Driver {
     /// Re-arm the sockets whose delay after an error (`on_udp_recv_ended`)
     /// has passed.
     pub(crate) fn rearm_delayed_udp(&mut self) {
+        if self.udp_sockets.iter().all(|u| u.rearm_at.is_none()) {
+            return;
+        }
         let now = std::time::Instant::now();
         for idx in 0..self.udp_sockets.len() {
             if self.udp_sockets[idx].rearm_at.is_some_and(|at| at <= now) {
