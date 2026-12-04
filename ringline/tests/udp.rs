@@ -3296,3 +3296,85 @@ fn a_socket_out_of_buffers_waits_for_its_reader() {
         h.join().unwrap().unwrap();
     }
 }
+
+// ── Connected socket: zero-length datagram ─────────────────────────────
+
+static EMPTY_PEER: Mutex<Option<SocketAddr>> = Mutex::new(None);
+static EMPTY_RECEIVED: Mutex<Vec<(SocketAddr, usize)>> = Mutex::new(Vec::new());
+
+/// Sends one datagram to `EMPTY_PEER` from its connected UDP socket, so the
+/// peer learns the socket's address, then records the peer and length of
+/// every datagram it receives.
+struct EmptyDatagramRecorder;
+
+impl AsyncEventHandler for EmptyDatagramRecorder {
+    fn on_accept(&self, _conn: Connection) -> impl Future<Output = ()> + 'static {
+        async move {}
+    }
+    fn create_for_worker(_id: usize) -> Self {
+        EmptyDatagramRecorder
+    }
+    fn on_udp_bind(
+        &self,
+        mut udp: ringline::UdpSocket,
+    ) -> Option<Pin<Box<dyn Future<Output = ()> + 'static>>> {
+        Some(Box::pin(async move {
+            let peer = EMPTY_PEER
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .expect("peer address");
+            let _ = udp.send_to(peer, b"hello");
+            loop {
+                let (data, from) = udp.recv_from().await;
+                EMPTY_RECEIVED
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((from, data.len()));
+            }
+        }))
+    }
+}
+
+/// A connected socket receives a zero-length datagram from its peer, and
+/// the datagram after it. On io_uring a connected socket's `RECV` completes
+/// with 0 for an empty datagram.
+#[test]
+fn udp_connected_receives_a_zero_length_datagram() {
+    let _guard = UDP_SLOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    EMPTY_RECEIVED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let peer_addr = peer.local_addr().unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    *EMPTY_PEER.lock().unwrap_or_else(|e| e.into_inner()) = Some(peer_addr);
+
+    let (runtime, handles) = RinglineBuilder::new(base_config())
+        .bind_udp_connected("127.0.0.1:0".parse().unwrap(), peer_addr)
+        .launch::<EmptyDatagramRecorder>()
+        .expect("launch");
+
+    let mut buf = [0u8; 16];
+    let (_, ringline_addr) = peer.recv_from(&mut buf).expect("the hello");
+    peer.send_to(&[], ringline_addr).unwrap();
+    peer.send_to(b"x", ringline_addr).unwrap();
+
+    let want = vec![(peer_addr, 0), (peer_addr, 1)];
+    for _ in 0..500 {
+        if *EMPTY_RECEIVED.lock().unwrap_or_else(|e| e.into_inner()) == want {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let got = EMPTY_RECEIVED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+
+    runtime.shutdown();
+    for h in handles {
+        h.join().unwrap().unwrap();
+    }
+    assert_eq!(got, want);
+}

@@ -3618,8 +3618,8 @@ impl Driver {
         match errno {
             libc::ECANCELED => {}
             // A connected socket's multishot `RECV` ends with a result of 0
-            // on a zero-length datagram. The datagram is not delivered
-            // (RINGLINE-45).
+            // on a zero-length datagram. `handle_recv_udp` has already queued
+            // that datagram; this re-arms the receive.
             0 => {
                 if let Some(sock) = self.udp_sockets.get_mut(udp_index as usize) {
                     sock.recv_errors = 0;
