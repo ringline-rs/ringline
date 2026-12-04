@@ -1792,6 +1792,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- On io_uring, `UdpSocket::send_ready` resolved while the send copy pool had
+  no free slot, so the `send_to` that followed returned `PoolExhausted`. It
+  now waits for a pool slot as well as a socket send slot, and a slot
+  returned to the pool wakes it. In 0.1.1 to 0.6.12. (#PR)
+
+- `recv_ready` resolved on bytes that an in-flight receive held, which a
+  read cannot take until that receive completes. It now counts only the
+  bytes in the connection's accumulator. No release is affected: the held
+  bytes were introduced on io_uring after 0.6.12, and on mio by #1026.
+  (#PR)
+
 - A connect whose setup failed with an operating-system error resolved to
   an `io::Error` of kind `Other` wrapping a `ringline::Error::Io`. It now
   resolves to that error, with its own kind: `socket(2)` failing (for
