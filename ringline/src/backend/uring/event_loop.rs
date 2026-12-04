@@ -16339,6 +16339,9 @@ mod tests {
         match target {
             PushTarget::Tls(_) => make_test_loop_with_config(
                 test_config_builder()
+                    // A TLS client config needs a slot that holds a whole
+                    // record (`Config::validate`).
+                    .send_pool(16, 16448)
                     .tls_client(
                         ringline_tls_config::TlsClientConfig::builder()
                             .build()
