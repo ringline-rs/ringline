@@ -1,7 +1,7 @@
 //! io_uring-facing TLS entry points, dispatching by engine.
 //!
 //! Each function keeps the name and signature the backend already called, so
-//! `backend/uring/event_loop.rs` and `handler.rs` are unaware of which record
+//! `backend/uring/{event_loop,driver,ctx}.rs` are unaware of which record
 //! layer is compiled in. This driver's halves of the buffered engine live in
 //! the child module `buffered_engine` under `*_buffered` names, the same
 //! split `backend_mio` uses; the engine itself is [`super::buffered`].
@@ -480,8 +480,6 @@ impl TlsTable {
             }
             out.place(send_copy_pool, conn_index, generation, &scratch);
         }
-        // Bound as `b`, not `buffered`: the module of that name is used on the
-        // next line, and a value/module name collision here reads as a bug.
         #[cfg(feature = "tls-buffered")]
         {
             let Some(b) = tls_conn.conn.as_buffered_mut() else {

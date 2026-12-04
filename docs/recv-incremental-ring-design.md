@@ -709,8 +709,9 @@ receive queue, and TCP closes the window until the worker re-arms.
 - When `prefault_buffers` is set (off by default), it touches each group's
   memory at startup.
 - `RLIMIT_MEMLOCK`, on a kernel that charges rings, is charged only for entry
-  arrays. The launch preflight (`memlock.rs` `memlock_required`) counts both groups' entries: 4096 + 256 for plain rings; 64,
-  or 64 + 64 with the large group, for INC.
+  arrays. The launch preflight (`memlock.rs` `memlock_required`) counts both
+  groups' entries: 4096 + 256 for plain rings; 64, or 64 + 64 with the large
+  group, for INC.
 - `recv_accumulator_max` must be at least the larger of 1 MiB and every
   configured buffer size (`recv_buffer`, `recv_large_buffer`), since the
   geometry is chosen at runtime; `build()` rejects a smaller value. Today's

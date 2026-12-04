@@ -3,9 +3,9 @@
 //! connection's send queue. The engine itself, and what both drivers share,
 //! is in `tls/buffered.rs`.
 // Without the `tls-buffered` feature, `TlsTable::create`/`create_client`
-// select the unbuffered engine and the dispatcher above never routes here, so
-// every item in this file is compiled-but-unselected, as in
-// `tls/buffered.rs`.
+// select the unbuffered engine and the dispatchers in `tls/backend_mio.rs`
+// never route here, so every item in this file is compiled-but-unselected, as
+// in `tls/buffered.rs`.
 #![cfg_attr(not(feature = "tls-buffered"), allow(dead_code))]
 
 use std::io;

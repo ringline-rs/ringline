@@ -22,8 +22,8 @@ pub(crate) type WakeSource = ();
 /// [`Arc<WakeFdInner>`] held inside [`WakeHandle`] owns. A `WakeFd` must not
 /// be used after the last `WakeHandle` clone drops, so every thread
 /// `launch()` starts that carries one also holds owning handles (a
-/// [`WakeKeepAlive`](crate::wakeup::WakeKeepAlive), or the acceptor's per-worker `WakeHandle`s) for as
-/// long as it runs.
+/// [`WakeKeepAlive`](crate::wakeup::WakeKeepAlive), or the acceptor's
+/// per-worker `WakeHandle`s) for as long as it runs.
 #[derive(Clone, Copy)]
 pub(crate) struct WakeFd {
     inner: std::ptr::NonNull<WakeFdInner>,

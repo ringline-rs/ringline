@@ -7,10 +7,9 @@
 //! differs.
 //!
 //! Each function hides which record layer is compiled in from
-//! `backend/portable/{event_loop,driver}.rs` and `handler.rs`. The buffered
-//! halves of the buffered engine live in the child module
-//! `buffered_engine` under `*_buffered` names; the engine itself is
-//! [`super::buffered`].
+//! `backend/portable/{event_loop,driver,ctx}.rs`. This driver's halves of the
+//! buffered engine live in the child module `buffered_engine` under
+//! `*_buffered` names; the engine itself is [`super::buffered`].
 //!
 //! **Never drive the state machine to "flush" leftovers after encrypting or
 //! queueing an alert.** rustls' `write_fragments` drains `sendable_tls` into
