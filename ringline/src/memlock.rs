@@ -384,6 +384,57 @@ pub(crate) fn fit_ring_sizes(
     Err(FitStop::Floor)
 }
 
+/// The bytes `workers` workers charge to `RLIMIT_MEMLOCK` when they start:
+/// each worker's registered regions, plus its ring and one provided buffer
+/// ring per UDP socket when the kernel charges those (`charges_rings`).
+#[cfg(any(has_io_uring, test))]
+pub(crate) fn memlock_required(
+    config: &crate::config::Config,
+    workers: usize,
+    charges_rings: bool,
+    page: u64,
+) -> u64 {
+    memlock_required_for(
+        config,
+        config.sq_entries,
+        config.cq_entries,
+        workers,
+        charges_rings,
+        page,
+    )
+}
+
+/// [`memlock_required`] with the rings sized `sq_entries` and `cq_entries`.
+#[cfg(any(has_io_uring, test))]
+pub(crate) fn memlock_required_for(
+    config: &crate::config::Config,
+    sq_entries: u32,
+    cq_entries: u32,
+    workers: usize,
+    charges_rings: bool,
+    page: u64,
+) -> u64 {
+    // The kernel pins every page the region touches. This assumes base pages:
+    // a region backed by huge pages is charged in whole huge pages.
+    let regions: u64 = config
+        .registered_regions
+        .iter()
+        .map(|r| {
+            let start = r.ptr() as u64;
+            ((start + r.len() as u64).div_ceil(page) - start / page) * page
+        })
+        .sum();
+    let rings = if charges_rings {
+        let mut bytes = ring_bytes(sq_entries, cq_entries, page);
+        bytes += config.udp_bind.len() as u64
+            * provided_ring_bytes(config.udp_recv_buffer.ring_size, page);
+        bytes
+    } else {
+        0
+    };
+    (regions + rings) * workers as u64
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -690,5 +741,74 @@ mod tests {
             fit_ring_sizes(defaults(), set, under(at_4096 - 1, 1)),
             Err(FitStop::SqEntries { sq_entries: 4096 })
         );
+    }
+}
+
+#[cfg(test)]
+mod memlock_required_tests {
+    use super::memlock_required;
+    use crate::buffer::fixed::MemoryRegion;
+    use crate::config::ConfigBuilder;
+
+    const PAGE: u64 = 4096;
+
+    fn builder() -> ConfigBuilder {
+        // The charges below are worked out for a CQ of 4 × the SQ.
+        ConfigBuilder::new().sq_entries(64).cq_entries(256)
+    }
+
+    #[test]
+    fn rings_count_per_worker_only_when_the_kernel_charges_them() {
+        let config = builder().build().unwrap();
+        // The ring is 5 pages.
+        assert_eq!(memlock_required(&config, 1, true, PAGE), 5 * PAGE);
+        assert_eq!(memlock_required(&config, 4, true, PAGE), 20 * PAGE);
+        assert_eq!(memlock_required(&config, 4, false, PAGE), 0);
+    }
+
+    #[test]
+    fn the_udp_provided_ring_counts_only_with_a_udp_bind() {
+        let without = builder().udp_recv_buffer(512, 2048).build().unwrap();
+        assert_eq!(memlock_required(&without, 1, true, PAGE), 5 * PAGE);
+        let mut with = without.clone();
+        with.udp_bind.push("127.0.0.1:0".parse().unwrap());
+        with.udp_connect_peers.push(None);
+        // + 512 entries * 16 bytes = 2 pages.
+        assert_eq!(memlock_required(&with, 1, true, PAGE), 7 * PAGE);
+        // Each socket has its own ring.
+        with.udp_bind.push("127.0.0.1:0".parse().unwrap());
+        with.udp_connect_peers.push(None);
+        assert_eq!(memlock_required(&with, 1, true, PAGE), 9 * PAGE);
+    }
+
+    /// A region at `addr`, for counting only: `memlock_required` reads its
+    /// address and length and never touches the memory.
+    fn region(addr: u64, len: u64) -> MemoryRegion {
+        // SAFETY: the region is never registered or dereferenced.
+        unsafe { MemoryRegion::new(addr as *mut u8, len as usize) }
+    }
+
+    #[test]
+    fn a_region_costs_the_pages_it_touches() {
+        let aligned = builder().registered_regions(vec![region(16 * PAGE, 3 * PAGE)]);
+        assert_eq!(
+            memlock_required(&aligned.build().unwrap(), 1, false, PAGE),
+            3 * PAGE
+        );
+        let offset = builder().registered_regions(vec![region(16 * PAGE + 16, 3 * PAGE)]);
+        assert_eq!(
+            memlock_required(&offset.build().unwrap(), 1, false, PAGE),
+            4 * PAGE
+        );
+    }
+
+    #[test]
+    fn every_worker_registers_every_region() {
+        let config = builder()
+            .registered_regions(vec![region(16 * PAGE, 3 * PAGE)])
+            .build()
+            .unwrap();
+        assert_eq!(memlock_required(&config, 3, false, PAGE), 9 * PAGE);
+        assert_eq!(memlock_required(&config, 3, true, PAGE), 3 * (3 + 5) * PAGE);
     }
 }

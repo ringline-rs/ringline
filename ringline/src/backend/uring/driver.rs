@@ -1003,7 +1003,7 @@ pub(crate) struct Driver {
     /// Scratch for TLS output sends collected during CQE handling.
     pub(crate) tls_out_scratch: Vec<crate::handler::BuiltSend>,
     /// Scratch for TLS output collected during CQE handling that goes to the
-    /// connection's sealed output (`crate::tls::TlsOutput::held`).
+    /// connection's sealed output (`crate::tls::backend_uring::TlsOutput::held`).
     pub(crate) tls_held_scratch: Vec<u8>,
     /// Connections whose sealed output was created or grew since the last
     /// [`sync_sealed`](Self::sync_sealed).
@@ -2954,7 +2954,7 @@ impl Driver {
                 conn_index,
                 generation,
                 &mut self.send_copy_pool,
-                &mut crate::tls::TlsOutput {
+                &mut crate::tls::backend_uring::TlsOutput {
                     sends: &mut sends,
                     held: &mut held,
                     hold,

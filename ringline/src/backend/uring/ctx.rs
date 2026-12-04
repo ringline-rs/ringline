@@ -162,7 +162,7 @@ impl<'a> DriverCtx<'a> {
                 ));
             }
         };
-        let result = crate::tls::encrypt_to_sends(
+        let result = crate::tls::backend_uring::encrypt_to_sends(
             tls_table,
             self.core.send_copy_pool,
             conn.index,
@@ -1174,7 +1174,7 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
                             conn.index,
                             conn.generation,
                             self.core.send_copy_pool,
-                            &mut crate::tls::TlsOutput {
+                            &mut crate::tls::backend_uring::TlsOutput {
                                 sends: &mut sends,
                                 held: &mut held,
                                 hold,

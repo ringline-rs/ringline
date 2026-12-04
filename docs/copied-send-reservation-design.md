@@ -25,8 +25,9 @@ can never succeed and today fails only after committing the first
 
 The other multi-slot producers are already transactional:
 
-- TLS, both engines (`tls/backend_uring.rs`, `tls/buffered.rs`): stage slots,
-  `release_all` on failure, drain into the send vector only on success.
+- TLS, both engines (`tls/backend_uring.rs`,
+  `tls/backend_uring/buffered_engine.rs`): stage slots, `release_all` on
+  failure, drain into the send vector only on success.
 - `send_parts` / `send_chain` copy parts: one `copy_in_gather` slot, or an
   atomic chain push.
 - mio `DriverCtx::send`: one `Vec<u8>` per logical send.

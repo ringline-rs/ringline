@@ -125,9 +125,14 @@ const CLAIMS: &[Claim] = &[
         meaning: "TLS handshake gates application task",
     },
     Claim {
-        path: "ringline/src/wakeup.rs",
+        path: "ringline/src/backend/uring/wake.rs",
         needle: "pub(crate) fn create_wake_fd",
-        meaning: "cross-thread wake endpoint",
+        meaning: "cross-thread wake endpoint (io_uring)",
+    },
+    Claim {
+        path: "ringline/src/backend/portable/wake.rs",
+        needle: "pub(crate) fn create_wake_fd",
+        meaning: "cross-thread wake endpoint (portable)",
     },
     Claim {
         path: "ringline/src/backend/portable/event_loop.rs",

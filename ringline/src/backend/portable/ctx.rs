@@ -557,7 +557,7 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
             !self.core.tls_table.is_null() && unsafe { (*self.core.tls_table).has(conn.index) };
         let bytes = if tls {
             let tls_table = unsafe { &mut *self.core.tls_table };
-            match crate::tls::encrypt_for_send_mio(tls_table, conn.index, data) {
+            match crate::tls::backend_mio::encrypt_for_send_mio(tls_table, conn.index, data) {
                 Ok(bytes) => bytes,
                 Err(e) => {
                     // The record layer is finished: a record rustls sealed
@@ -687,19 +687,20 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
         // to the pool rather than sitting on a queued entry until it is sent.
         if let Some(bound) = tls_bound {
             let tls_table = unsafe { &mut *self.core.tls_table };
-            let ciphertext = match crate::tls::encrypt_for_send_mio(tls_table, conn.index, data) {
-                Ok(c) => c,
-                Err(e) => {
-                    // rustls has already advanced; nothing is queued, so
-                    // give the permit back and let the caller see the
-                    // error (no completion for `id` is produced). The
-                    // connection is closed for the reason `send_inner`
-                    // gives: a sealed record's sequence number is spent.
-                    self.release_permit(permit);
-                    self.close(conn);
-                    return Err(e);
-                }
-            };
+            let ciphertext =
+                match crate::tls::backend_mio::encrypt_for_send_mio(tls_table, conn.index, data) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        // rustls has already advanced; nothing is queued, so
+                        // give the permit back and let the caller see the
+                        // error (no completion for `id` is produced). The
+                        // connection is closed for the reason `send_inner`
+                        // gives: a sealed record's sequence number is spent.
+                        self.release_permit(permit);
+                        self.close(conn);
+                        return Err(e);
+                    }
+                };
             // The tripwire. Two hazards are modelled rather than measured —
             // unbuffered record waste, and rustls draining a queued alert or
             // key_update into the same destination. A bound checked only by
