@@ -2513,12 +2513,12 @@ fn udp_recv_batch_timed_captures_arrival_before_callback() {
     // if recv_at were somehow in the future; that would still pass
     // this check but the next assertion catches it: we expect at
     // least one non-zero delta on the io_uring backend, because its
-    // `drain_completions` stamps every completion of a batch with one
-    // `Instant` before reaping them, strictly earlier than we observe it in
-    // user code. (The mio backend stamps each datagram as it completes and
-    // the delta is generally near-zero; accept that path too.) This checks
-    // one driver's event loop rather than a capability, so it compares
-    // `backend()`.
+    // `drain_completions` stamps every UDP receive completion of a batch
+    // with one `Instant`, taken before the batch is reaped, strictly
+    // earlier than we observe it in user code. (The mio backend stamps each
+    // datagram as it completes and the delta is generally near-zero; accept
+    // that path too.) This checks one driver's event loop rather than a
+    // capability, so it compares `backend()`.
     let nonzero = deltas.iter().filter(|d| !d.is_zero()).count();
     let strict = ringline::backend() == ringline::Backend::IoUring;
     eprintln!("strict recv_at check: {strict}");
