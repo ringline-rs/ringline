@@ -420,26 +420,41 @@ jobs:
       - run: cargo nextest run --locked --workspace --profile ci --features force-mio --release
       - run: cargo test --locked --workspace --doc --features force-mio --release
 
-  integration-clients:
-    name: Integration (public servers)
+  # The h1, h2 and h3 clients against an nginx started from .github/nginx. The
+  # live third-party endpoints run on a schedule in public-servers.yml: they
+  # failed PRs that could not have caused the failure (#441). nginx is started
+  # by run.sh with `docker run`, not as a `services:` container, because a
+  # service container cannot mount the certificate and nginx.conf.
+  integration-nginx:
+    name: Integration (nginx)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --locked -p ringline-h2 --test public_servers -- --ignored --nocapture
-      - run: cargo test --locked -p ringline-h3 --test public_servers -- --ignored --nocapture
-      - run: cargo test --locked -p ringline-http --test public_servers -- --ignored --nocapture
+      - name: Start nginx
+        run: .github/nginx/run.sh >> "$GITHUB_ENV"
+      - run: cargo test --locked -p ringline-h2 --test nginx_servers -- --ignored --nocapture
+      - run: cargo test --locked -p ringline-h3 --test nginx_servers -- --ignored --nocapture
+      - run: cargo test --locked -p ringline-http --test nginx_servers -- --ignored --nocapture
+      - if: failure()
+        run: docker logs ringline-nginx
 
-  integration-clients-mio:
-    name: Integration (public servers, mio)
+  # ringline-h3's client is quinn-proto over a std UdpSocket and does not run on
+  # a ringline backend, so only h2 and http repeat here.
+  integration-nginx-mio:
+    name: Integration (nginx, mio)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --locked -p ringline-h2 --test public_servers --features ringline/force-mio -- --ignored --nocapture
-      - run: cargo test --locked -p ringline-http --test public_servers --features ringline-http/force-mio -- --ignored --nocapture
+      - name: Start nginx
+        run: .github/nginx/run.sh >> "$GITHUB_ENV"
+      - run: cargo test --locked -p ringline-h2 --test nginx_servers --features ringline/force-mio -- --ignored --nocapture
+      - run: cargo test --locked -p ringline-http --test nginx_servers --features ringline-http/force-mio -- --ignored --nocapture
+      - if: failure()
+        run: docker logs ringline-nginx
 
   integration-services:
     name: Integration (Redis + Memcache)
