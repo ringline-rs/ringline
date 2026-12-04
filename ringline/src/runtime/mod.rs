@@ -621,8 +621,10 @@ pub(crate) struct Executor {
     /// or the reason the runtime closed the connection itself — tagged
     /// with the connection generation it belongs to. Written by
     /// [`fail_recv`](Self::fail_recv), read once by
-    /// [`take_recv_error`](Self::take_recv_error). Only `with_data_result`
-    /// consults it; `with_data` keeps reporting EOF for both cases.
+    /// [`take_recv_error`](Self::take_recv_error): by `with_data_result`, or
+    /// by a `forward_to_conn` whose source ended with it. `with_data` keeps
+    /// reporting EOF for both cases. An error not taken before the slot's
+    /// next occupant records its own is lost.
     ///
     /// Deliberately not cleared by `remove_connection`: the generation tag
     /// already prevents a reused slot from seeing the old error, and leaving

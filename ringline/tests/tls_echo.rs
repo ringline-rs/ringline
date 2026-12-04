@@ -1926,7 +1926,7 @@ impl AsyncEventHandler for TlsSinkRefusedProxy {
             // the case that must be refused.
             let errno = match backend.forward_to_conn(client.send_half(), 16).await {
                 Ok(_) => -1,
-                Err(e) => e.raw_os_error().unwrap_or(-1),
+                Err(e) => e.error().raw_os_error().unwrap_or(-1),
             };
             // Reported over TLS, so a plaintext leak could not masquerade as
             // the answer.

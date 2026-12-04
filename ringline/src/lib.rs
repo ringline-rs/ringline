@@ -270,6 +270,8 @@ pub use recv::arrival::monotonic_ns;
 
 // ── Re-exports: Async API ───────────────────────────────────────────────
 
+/// Error returned by a failed [`RecvHalf::forward_to_conn()`].
+pub use error::ForwardError;
 /// Error returned by [`try_sleep()`] and [`try_timeout()`] when the timer pool is full.
 pub use error::TimerExhausted;
 /// Errors returned by UDP send operations.
