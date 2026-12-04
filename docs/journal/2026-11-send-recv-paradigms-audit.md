@@ -427,7 +427,7 @@ invariant is about the other backend.
 | U4b | holds | holds |
 | U4c | holds as worded; not sufficient for the documented loop (F10) | holds |
 | UX1 | holds | n/a |
-| UX2, UX3 | hold | the mio counterpart does not hold (F19) |
+| UX2, UX3 | hold | the mio counterpart does not hold (F19); on Linux it holds since RINGLINE-14, on macOS the kernel does not fail the send before the peer closes |
 | UX4 | **broken** (F8) | holds |
 | UX5–UX16, UX18 | hold | hold (UX14: `connect_unix` fails on mio, as recorded) |
 | UX17, UX19 | **broken** (F17, F18) | **broken** (F17, F18) |
@@ -953,6 +953,57 @@ on a Unix connection did not fail within 3 s of the peer's
 Proposed fix: run the flush once when the event reports a closed side and
 sends are queued; for `SHUT_RD`, add the periodic retry io_uring has, or
 state the difference.
+
+RINGLINE-14 (2026-12-04) splits the finding by kernel. Since #1029 the mio
+backend (`backend/portable/mio.rs`) sets a slot's writable flag on a
+writable, write-closed or error event, so a send waiting for room is
+retried on any of those.
+
+- Linux, `shutdown(Both)`: the peer's full shutdown makes epoll report
+  `EPOLLHUP`, which mio reports as write-closed, and the retried write fails
+  with `EPIPE`. This passed with and without the fix below
+  (`a_unix_peers_full_shutdown_fails_the_send`, both tick variants).
+- Linux, `SHUT_RD`: no event; every write fails with `EPIPE`. Before the fix
+  the send waited until the peer closed. Fixed: `MioBackend` now has a send
+  backstop, `SEND_BACKSTOP_INTERVAL` (1 s) after a `Send` or `SendV` stops
+  for room. It marks every slot whose first send-side operation waits for
+  room as writable and writes again, and the deadline bounds `wait`. A
+  retry that gets `EAGAIN` sets the next deadline and posts nothing. Tests:
+  `a_unix_peers_shut_rd_fails_a_waiting_send_through_the_backstop` (lib,
+  Linux) and `a_unix_peers_shut_rd_fails_the_send*` in
+  `tests/half_closed_send_wait.rs`, now run on both backends.
+- macOS, `SHUT_RD` and `shutdown(Both)`: a kernel limitation. A raw
+  non-blocking write on a Unix socketpair returns `EAGAIN` after the peer's
+  `shutdown(Both)` or `shutdown(Read)`, and kqueue reports only
+  `EVFILT_READ` with `EV_EOF` (for `Both`, the same as for the peer's
+  `SHUT_WR` alone, so the writer cannot tell the two apart). Only the
+  peer's close reports `EVFILT_WRITE` with `EV_EOF`, after which the write
+  fails with `EPIPE`. No retry can fail the send earlier. The Unix shutdown
+  tests assert that on macOS: the send still waits 1.5 s after the shutdown
+  and fails with `EPIPE` within 3 s of the close.
+- TCP, `shutdown(Both)`: `a_tcp_peers_full_shutdown_fails_the_send_by_its_close`.
+  macOS fails the next write with `EPIPE` about 13 ms after the shutdown.
+  Linux sends nothing for `SHUT_RD`, so the peer's window stays closed and
+  the send was still waiting 1.5 s later on both backends; the peer's close,
+  with unread data, resets the connection and fails it. This is flow
+  control and the same on io_uring.
+
+Other states a waiting mio send could miss, by reading: a reset, a
+retransmission or keepalive timeout and a peer close all post an error or
+hangup event (`writable_after_a_peer_reset_reports_it_and_leaves_it_for_recv`
+covers a reset). The `POLLOUT`-threshold gap behind io_uring's backstop
+(Domain Invariant 9) does not arise the same way: the backend writes until
+`EAGAIN`, and a socket that returned `EAGAIN` is woken when room appears; the
+backstop now covers it regardless. A local `ShutdownWrite` is queued behind
+the sends, and a `Close` cancels a waiting send
+(`close_cancels_a_send_waiting_for_room`).
+
+Linux results: SystemsLab experiment 01a2405b-9273-7191-e49a-47d3d4fa0ccc
+(Debian 13, 6.12.116, one run). With the backstop removed, the two new lib
+tests and both `a_unix_peers_shut_rd_fails_the_send*` tests failed, and the
+full-shutdown and TCP tests passed. With only the wait bound removed, the
+wait-bound lib test and the no-tick `SHUT_RD` test failed, and the 1 ms
+tick variant passed.
 
 ### F20 — After a dropped read, `recv_ready` resolves while no reader can see the bytes it counted (io_uring; P4, P5, RL17). Confirmed (run).
 
@@ -2493,7 +2544,7 @@ findings are unaffected.
 | F16 | Open, and since #1026 on mio too; fixed later by RINGLINE-21 (#1051) | `AccumulatorTable::release` pools `acc.buf` without checking `spent` (`accumulator.rs:555–561`); mio's `arm_recv` now calls `detach_for_recv` (`backend/mio/driver.rs:1215–1217`). RINGLINE-21: `release` drops `frozen` and `spent` first, and `DirectPool::put` refuses a shared buffer |
 | F17 | Open | `unix_path_to_sockaddr` truncates to `sun_path - 1` with no error (`backend/sockaddr.rs:87–89`); the limit is 103 bytes on macOS, where `sun_path` is 104 (`sys.rs:28`) |
 | F18 | Open | `create_unix_listener` calls `remove_file(path)` unconditionally (`worker.rs:3337`) |
-| F19 | Open | a waiting send is retried only on a writable, write-closed or error event (`backend/completion_backend/mio_backend.rs:475–476`, `:719–733`); mio has no send backstop, as #1029's PR body states. Whether a peer's `shutdown(Both)` now fails the send is unverified |
+| F19 | Fixed on Linux (RINGLINE-14, #1062): `MioBackend` retries a send waiting for room once a second (`SEND_BACKSTOP_INTERVAL`, `run_send_backstop`), so a Unix peer's `SHUT_RD` fails it with `EPIPE`; a peer's `shutdown(Both)` already did, through `EPOLLHUP`. On macOS the kernel returns `EAGAIN` until the peer closes, so the send waits for the close; tests `a_unix_peers_shut_rd_fails_the_send*`, `a_unix_peers_full_shutdown_fails_the_send*`, `a_tcp_peers_full_shutdown_fails_the_send_by_its_close`, `a_unix_peers_shut_rd_fails_a_waiting_send_through_the_backstop`; see the F19 section | `backend/portable/mio.rs`: `run_send_backstop`, `bound_by_backstop`, `send_backstop_at`; before the fix a waiting send was retried only on a writable, write-closed or error event |
 | F20 | Fixed (RINGLINE-15) on both backends: `RecvReadyFuture` reads `Driver::recv_readable` (accumulator only); tests `recv_ready_ignores_bytes_a_direct_receive_holds` (io_uring), `recv_ready_ignores_bytes_an_in_flight_receive_holds` (mio, fails with the fix reverted) | `RecvReadyFuture::poll` resolves on `recv_buffered > 0` (`runtime/io.rs:4282`), which counts `recv_direct_held` (`backend/uring/driver.rs:2112–2119`); mio's `recv_buffered` now adds `backend_conns[..].held` (`backend/mio/driver.rs:712–714`) |
 | F21 | Open | `WithBytesFuture::poll` reads `recv_finished()` before the callback (`runtime/io.rs:2393`) and uses that value after it (`:2498–2501`) |
 | F22 (part limit) | Open | io_uring refuses more than `MAX_IOVECS` parts (`handler.rs:4091`, `:4125`); mio's `submit_batch` and `build` take any number (`runtime/io.rs:1995–2062`); `send_parts` rustdoc names no backend (`:3454–3455`) |
