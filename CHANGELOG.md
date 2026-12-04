@@ -1812,11 +1812,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   release). (#1050)
 
 - A parse closure that returned `Consumed(n)` for more bytes than it was
-  shown made `with_data`, `with_data_result`, `with_bytes` and
-  `try_with_data` return `n`, and the empty call at end of stream returned
-  the closure's `n` as well; `with_data` panicked on a `debug_assert!` in a
-  debug build. Every reader now treats such an `n` as the length shown, and
-  the end-of-stream call returns 0. In 0.1.0 to 0.6.12. (#1051)
+  shown made `with_data`, `with_bytes` and `try_with_data` return `n`, and
+  the empty call at end of stream returned the closure's `n` as well; in a
+  debug build `with_data` and `try_with_data` panicked on a
+  `debug_assert!`. In 0.1.0 to 0.6.12. `with_data_result`, which is not in
+  a release, did the same. Every reader now treats such an `n` as the
+  length shown, and the end-of-stream call returns 0. (#1051)
 
 - A `with_bytes` callback that panicked lost the connection's buffered
   bytes: a task that caught the panic, or another holder of the connection,

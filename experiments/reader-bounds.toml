@@ -119,13 +119,16 @@ echo 1 > /home/anvil/status
 
   a=ringline/src/accumulator.rs
   io=ringline/src/runtime/io.rs
+  mut_bad=0
   mutate() {
     name=$1; file=$2; expr=$3; target=$4
     cp $file /tmp/mut.orig
     sed -i "$expr" $file
-    if cmp -s $file /tmp/mut.orig; then echo "RESULT mutation=$name APPLIED_NOTHING"; cp /tmp/mut.orig $file; return; fi
+    if cmp -s $file /tmp/mut.orig; then echo "RESULT mutation=$name APPLIED_NOTHING"; mut_bad=1; cp /tmp/mut.orig $file; return; fi
     cargo test --locked -p ringline $target > /home/anvil/mut-$name.out 2>&1
-    echo "RESULT mutation=$name rc=$?"
+    mrc=$?
+    echo "RESULT mutation=$name rc=$mrc"
+    [ $mrc -eq 101 ] || mut_bad=1
     grep -E "^test .*(ok|FAILED)|test result|error\[|left:|right:" /home/anvil/mut-$name.out | head -20
     cp /tmp/mut.orig $file
   }
@@ -136,7 +139,7 @@ echo 1 > /home/anvil/status
   mutate M5 $io '/^                take_forward_zc_consumed(driver, cb_conn);$/d' "--test reader_bounds a_panicking_with_data_callback"
   mutate M6 $io '/^                    take_forward_zc_consumed(driver, conn_index);$/d' "--test reader_bounds a_panicking_try_with_data"
 
-  [ $clippy_rc -eq 0 ] && [ $clippy2_rc -eq 0 ] && [ $clippy3_rc -eq 0 ] && [ $unit_rc -eq 0 ] && [ $rb_rc -eq 0 ] && [ $lib_rc -eq 0 ] && echo 0 > /home/anvil/status
+  [ $clippy_rc -eq 0 ] && [ $clippy2_rc -eq 0 ] && [ $clippy3_rc -eq 0 ] && [ $unit_rc -eq 0 ] && [ $rb_rc -eq 0 ] && [ $lib_rc -eq 0 ] && [ $it_rc -eq 0 ] && [ $mut_bad -eq 0 ] && echo 0 > /home/anvil/status
 } 2>&1 | tee /home/anvil/run.log
 exit "$(cat /home/anvil/status)"
 '''
