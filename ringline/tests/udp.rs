@@ -2809,7 +2809,8 @@ static UNREACH_PROBE_RESULTS: Mutex<Option<Vec<String>>> = Mutex::new(None);
 static UNREACH_RECEIVED: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 
 /// Greets its peer, then on request sends `UNREACH_PROBES` probes to the
-/// peer, which has gone away, then records every datagram it receives.
+/// peer while its port is unreachable, then records every datagram it
+/// receives.
 struct ProbesClosedPeer;
 
 impl AsyncEventHandler for ProbesClosedPeer {
@@ -2833,8 +2834,9 @@ impl AsyncEventHandler for ProbesClosedPeer {
             while !UNREACH_GO.load(Ordering::SeqCst) {
                 ringline::sleep(Duration::from_millis(5)).await;
             }
-            // The peer's port is closed: the kernel answers each probe with
-            // ICMP port unreachable, which a connected socket records.
+            // No socket accepts datagrams from this address at the peer's
+            // port: the kernel answers each probe with ICMP port
+            // unreachable, which a connected socket records.
             let mut results = Vec::new();
             for _ in 0..UNREACH_PROBES.load(Ordering::SeqCst) {
                 results.push(format!("{:?}", udp.send_to(peer, b"probe")));
@@ -2850,9 +2852,10 @@ impl AsyncEventHandler for ProbesClosedPeer {
 }
 
 /// Launch a connected bind, make its peer's port unreachable (the peer
-/// socket stays bound and is connected to a decoy), have the worker send `probes`
-/// probes to it, then connect the peer back to the worker and send one datagram. Returns
-/// the probes' results and what the worker received.
+/// socket stays bound and is connected to a decoy), have the worker send
+/// `probes` probes to it, then connect the peer back to the worker and
+/// send one datagram. Returns the probes' results and what the worker
+/// received.
 fn probe_closed_peer(probes: usize, gro: bool) -> (Vec<String>, Vec<Vec<u8>>) {
     UNREACH_PROBES.store(probes, Ordering::SeqCst);
     UNREACH_GO.store(false, Ordering::SeqCst);
@@ -2899,7 +2902,7 @@ fn probe_closed_peer(probes: usize, gro: bool) -> (Vec<String>, Vec<Vec<u8>>) {
         .unwrap()
         .clone()
         .expect("probes ran");
-    // Reachable again: connect the same socket back to the worker.
+    // Connect the peer back to the worker, so its port is reachable again.
     peer.connect(server)
         .expect("connect the peer to the worker");
     peer.send(b"one").unwrap();
