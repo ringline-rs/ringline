@@ -14,8 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   test, by the feature it needs rather than by comparing `backend()`
   against a `Backend`. `Capability` is `#[non_exhaustive]` and has two
   variants: `UdpSendSlots` (UDP sends are copied into send slots and
-  complete later; `PoolExhausted` means no slot is free and an oversize
-  datagram is refused) and `UdpRecvBufferRing` (UDP receives land in a ring
+  complete later; `PoolExhausted` means no slot is free, and a datagram
+  longer than a send pool slot is refused with `Io(InvalidInput)`) and `UdpRecvBufferRing` (UDP receives land in a ring
   of `udp_recv_buffer` buffers; on an unconnected socket a datagram that
   does not fit in a buffer with its 144-byte receive header and address
   region is dropped, and on a connected socket a datagram longer than a
@@ -612,9 +612,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
-- **Breaking:** `Backend` is now `#[non_exhaustive]`, so that a backend can be added
-  without a breaking change. An exhaustive `match` on it outside ringline
-  must add a wildcard arm. No variant was added.
+- **Breaking:** `Backend` is now `#[non_exhaustive]`. An exhaustive `match`
+  on it outside ringline must add a wildcard arm. No variant was added.
 
 - **Breaking:** `bind_unix` no longer replaces the socket of a live server.
   It connects to an existing socket file first, removes the file only when

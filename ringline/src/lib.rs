@@ -272,9 +272,9 @@ pub enum Capability {
     /// ([`udp_recv_buffer`](ConfigBuilder::udp_recv_buffer)). On a socket
     /// bound with [`udp_bind`](ConfigBuilder::udp_bind), a datagram longer
     /// than `buffer_size` minus 144 bytes (a 16-byte receive header and a
-    /// 128-byte address region), and minus the control region when
-    /// [`udp_gro`](ConfigBuilder::udp_gro) is on, is dropped, and the socket
-    /// keeps receiving. On a socket bound with
+    /// 128-byte address region), and minus 32 more bytes for the GRO control
+    /// message when [`udp_gro`](ConfigBuilder::udp_gro) is on, is dropped, and
+    /// the socket keeps receiving. On a socket bound with
     /// [`udp_bind_connected`](ConfigBuilder::udp_bind_connected), the first
     /// `buffer_size` bytes of a longer datagram are delivered and the rest is
     /// discarded. When
