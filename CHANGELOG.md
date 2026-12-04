@@ -1803,6 +1803,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   bytes were introduced on io_uring after 0.6.12, and on mio by #1026.
   (#1049)
 
+- An outbound TLS connect whose send failed before the handshake completed
+  (for example the peer reset the connection after the ClientHello) could
+  leave its `ConnectFuture` unresolved on io_uring, or resolve it
+  `ConnectionAborted` on mio; it now resolves with the send's error. On
+  mio, a send error on a connection that was already closing was also
+  reported to its reader; it no longer is. Both arose in
+  `abort_connection`, added after 0.6.12 (#769), so no release is
+  affected. (#PR)
+
 - A connect whose setup failed with an operating-system error resolved to
   an `io::Error` of kind `Other` wrapping a `ringline::Error::Io`. It now
   resolves to that error, with its own kind: `socket(2)` failing (for
