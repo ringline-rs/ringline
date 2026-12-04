@@ -1611,13 +1611,12 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             // than dropped; `remove_connection` re-wakes that owner below, and
             // the future reads the count before checking the generation.
             // A new forward on a reused slot clears the slot's stale result.
-            // A source closed after a failed read resolves with that error
-            // (taken, as `with_data_result` takes it); a local close, or a
-            // close after the peer's FIN, records none and resolves `Ok`.
+            // A source closed after a failed read resolves with that error,
+            // which the future takes when it is polled (as `with_data_result`
+            // takes it); a local close, or a close after the peer's FIN,
+            // records none and resolves `Ok`.
             if self.driver.forward_conn[idx].is_some() {
-                let generation = self.driver.connections.generation(conn_index);
-                let error = self.executor.take_recv_error(conn_index, generation);
-                self.driver.finish_forward(conn_index, error);
+                self.driver.finish_forward_at_close(conn_index);
             }
             self.driver.forward_resume_flag[idx] = false;
             // A `writable` future on another task than the connection's,
@@ -3385,9 +3384,49 @@ mod tests {
         );
         assert!(matches!(
             &el.driver.forward_done[source as usize],
-            Some(Err(e)) if e.error().raw_os_error() == Some(libc::EPIPE)
+            Some(crate::backend::portable::driver::ForwardDone::Settled(Err(e))) if e.error().raw_os_error() == Some(libc::EPIPE)
                 && e.forwarded() == chunk.len()
         ));
+    }
+
+    /// A forward's source torn down after a failed read leaves the error
+    /// recorded: the future takes it when polled, and a future dropped
+    /// unpolled leaves it for the source's reader, as on io_uring.
+    #[test]
+    fn a_forward_sources_teardown_leaves_its_read_error_for_the_future() {
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (source, _client) = attach_conn(&mut el.driver);
+        let (sink, _sink_client) = attach_conn(&mut el.driver);
+        let generation = el.driver.connections.generation(source);
+        el.driver.forward_conn[source as usize] =
+            Some(crate::backend::portable::driver::MioForwardState {
+                sink_index: sink,
+                sink_generation: el.driver.connections.generation(sink),
+                len: 1 << 30,
+                forwarded: 3,
+            });
+        el.driver.forward_feeder[sink as usize] = Some(source);
+        el.executor.fail_recv(
+            source,
+            generation,
+            io::Error::from_raw_os_error(libc::ECONNRESET),
+        );
+        assert!(el.driver.abort(source));
+        el.drain_pending_closes();
+        assert!(matches!(
+            el.driver.forward_done[source as usize],
+            Some(crate::backend::portable::driver::ForwardDone::SourceClosed(
+                3
+            ))
+        ));
+        assert_eq!(
+            el.executor
+                .take_recv_error(source, generation)
+                .and_then(|e| e.raw_os_error()),
+            Some(libc::ECONNRESET),
+            "the teardown took the source's read error"
+        );
     }
 
     /// A sink whose write failed is closing but not aborted: the failed

@@ -298,6 +298,16 @@ impl PendingSend {
     }
 }
 
+/// How a forward ended, as the event loop records it for the future.
+pub(crate) enum ForwardDone {
+    /// The result: the count, or the error with the count.
+    Settled(Result<u64, crate::error::ForwardError>),
+    /// The source was torn down after forwarding this many bytes. The
+    /// future resolves `Err` if the source recorded a receive error for its
+    /// generation, and `Ok` otherwise.
+    SourceClosed(u64),
+}
+
 /// An in-flight `forward_to_conn` on the mio backend, indexed by source.
 ///
 /// The bytes are copied into a queued send on the sink as they are read, so
@@ -572,8 +582,8 @@ pub(crate) struct Driver {
     /// Per-connection `forward_to_conn` state, indexed by the **source**.
     pub(crate) forward_conn: Vec<Option<MioForwardState>>,
     /// Terminal result of a forward, set once by the event loop and consumed
-    /// by the future: `Ok(bytes forwarded)`, or the error with the count.
-    pub(crate) forward_done: Vec<Option<Result<u64, crate::error::ForwardError>>>,
+    /// by the future.
+    pub(crate) forward_done: Vec<Option<ForwardDone>>,
     /// Reverse index, sink → source, so a sink's teardown can fail the forward
     /// that feeds it instead of leaving its future parked forever.
     pub(crate) forward_feeder: Vec<Option<u32>>,
@@ -1978,18 +1988,30 @@ impl Driver {
     /// Settle a forward and leave the result for the waiting future: the
     /// count, or `error` with the count.
     pub(crate) fn finish_forward(&mut self, source: u32, error: Option<io::Error>) {
-        let i = source as usize;
-        let forwarded = match self.forward_conn[i].take() {
+        let forwarded = self.end_forward(source);
+        self.forward_done[source as usize] = Some(ForwardDone::Settled(match error {
+            None => Ok(forwarded),
+            Some(e) => Err(crate::error::ForwardError::new(forwarded as usize, e)),
+        }));
+    }
+
+    /// Settle a forward whose source is being torn down. The future, when
+    /// it is polled, takes the receive error the source recorded, if any;
+    /// a future dropped unpolled leaves that error for the source's reader.
+    pub(crate) fn finish_forward_at_close(&mut self, source: u32) {
+        let forwarded = self.end_forward(source);
+        self.forward_done[source as usize] = Some(ForwardDone::SourceClosed(forwarded));
+    }
+
+    /// Clear `source`'s forward state and return the count it forwarded.
+    fn end_forward(&mut self, source: u32) -> u64 {
+        match self.forward_conn[source as usize].take() {
             Some(st) => {
                 self.forward_feeder[st.sink_index as usize] = None;
                 st.forwarded
             }
             None => 0,
-        };
-        self.forward_done[i] = Some(match error {
-            None => Ok(forwarded),
-            Some(e) => Err(crate::error::ForwardError::new(forwarded as usize, e)),
-        });
+        }
     }
 
     /// Record `idx` in the dirty-sends list so the pass before the next

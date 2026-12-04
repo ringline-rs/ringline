@@ -9,7 +9,7 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use super::driver::Driver;
+use super::driver::{Driver, ForwardDone};
 use crate::driver_ops::{DriverIo, DriverOps as _};
 use crate::error::ForwardError;
 use crate::handler::ConnId;
@@ -295,8 +295,17 @@ impl Future for ForwardFuture<'_> {
             let idx = me.conn_index as usize;
             // The terminal result wins over a stale-handle check: the loop
             // records it before teardown releases the slot.
-            if let Some(res) = driver.forward_done[idx].take() {
-                return Poll::Ready(res.map(|n| n as usize));
+            match driver.forward_done[idx].take() {
+                Some(ForwardDone::Settled(res)) => return Poll::Ready(res.map(|n| n as usize)),
+                Some(ForwardDone::SourceClosed(n)) => {
+                    return Poll::Ready(
+                        match executor.take_recv_error(me.conn_index, me.generation) {
+                            Some(e) => Err(ForwardError::new(n as usize, e)),
+                            None => Ok(n as usize),
+                        },
+                    );
+                }
+                None => {}
             }
             if driver.connections.generation(me.conn_index) != me.generation {
                 let forwarded = driver.forward_conn[idx].take().map_or(0, |st| st.forwarded);

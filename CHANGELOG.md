@@ -363,7 +363,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   both backends. On io_uring it sends from the source's accumulator through
   the sink's send queue; on mio it copies the bytes into sends queued on the
   sink. A TLS sink is refused with `EPROTOTYPE`. On mio the source stops
-  reading while the sink has `forward_hold_cap` sends queued.
+  reading while the sink has `forward_hold_cap` sends queued. It resolves
+  `Ok(n)` when `len` bytes are forwarded or the source's read half ends
+  cleanly (a FIN, a TLS close_notify, or a local close), and
+  `Err(ForwardError)` when the source fails, the sink fails, or the call
+  is refused. `ForwardError::forwarded()` is the count of bytes forwarded
+  before the error and `error()` the `io::Error`; `From<ForwardError> for
+  io::Error` lets `?` work in a function that returns `io::Result`.
 - `metrics::park_abandon::RECEIVE_ARMED` (14, `op=receive_armed` on
   `ringline/park_abandoned`): a park whose install found a receive, hangup
   poll or hangup peek armed.
@@ -592,20 +598,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   atomic refcount operations per GET reply. No mio run has measured it.
 
 ### Changed
-
-- **Breaking:** `forward_to_conn` resolves `Result<usize, ForwardError>`
-  instead of `io::Result<usize>`. A source that fails (a reset, or another
-  read error) now resolves `Err`; before, it resolved `Ok` with the count,
-  as a FIN does, so a proxy could not tell a clean end from a failure. A
-  FIN, a TLS close_notify or a local close of the source still resolves
-  `Ok(forwarded)`. `ForwardError::forwarded()` is the count of bytes
-  forwarded before the error and `ForwardError::error()` the `io::Error`
-  (the source's, the sink's, or the refusal at the call). `From<ForwardError>
-  for io::Error` returns that error unchanged, so `?` in a function that
-  returns `io::Result` still compiles; code that matched on the
-  `io::Error` calls `error()` first. On mio a forward also stops queueing
-  bytes on a sink whose write failed as soon as the write fails, and
-  resolves `EPIPE`, rather than at the end of the event loop's pass.
 
 - **Breaking:** `bind_unix` no longer replaces the socket of a live server.
   It connects to an existing socket file first, removes the file only when

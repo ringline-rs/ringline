@@ -2195,8 +2195,13 @@ impl RecvHalf {
     /// A forward is not checked against waiting bounded sends: its chunks can
     /// go out ahead of one.
     ///
-    /// Dropping the future stops the relay: bytes already queued on the sink
-    /// go out, and no further bytes are taken from the source.
+    /// # Dropping the future
+    ///
+    /// Dropping the future stops the relay. A chunk already submitted
+    /// (io_uring) or bytes already queued on the sink (mio) still go out, and
+    /// no further bytes are taken from the source.
+    ///
+    /// # Outside a worker
     ///
     /// With no worker running on the calling thread (a `Drop` that runs when a
     /// worker drops its tasks at exit), the returned future resolves to an `EPIPE` error.

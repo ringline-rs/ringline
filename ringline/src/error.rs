@@ -835,8 +835,10 @@ pub struct TimerExhausted;
 /// Error returned by a [`forward_to_conn`](crate::RecvHalf::forward_to_conn)
 /// that failed, with the number of bytes it forwarded before the failure.
 ///
-/// The failure is the source's read error (a reset, for example), the
-/// sink's send error, or a refusal at the call (`EBUSY`, `EPIPE`,
+/// The failure is the error that ended the source (the one
+/// `with_data_result` would return: a reset, a failed send on the source,
+/// or a close the runtime made), the sink's send error, or a refusal at the
+/// call (`EBUSY`, `EPIPE`,
 /// `EPROTOTYPE`, with nothing forwarded). A source that ends with a FIN or
 /// a TLS close_notify is not an error: the forward resolves `Ok` with the
 /// count.
@@ -862,7 +864,8 @@ impl ForwardError {
         self.forwarded
     }
 
-    /// The source's read error, the sink's send error, or the refusal.
+    /// The error that ended the source, the sink's send error, or the
+    /// refusal.
     pub fn error(&self) -> &io::Error {
         &self.error
     }
