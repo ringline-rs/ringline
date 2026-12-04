@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 
 use crate::backend::ActiveDriver;
-use crate::driver_ops::DriverOps;
+pub use crate::backend::ForwardFuture;
+use crate::driver_ops::{DriverIo, DriverOps};
 use crate::error::TimerExhausted;
 use crate::handler::ConnId;
 use crate::runtime::send_completion::{Admit, PoolView, SendAdmissionOrder, SendId};
@@ -125,8 +126,8 @@ impl Drop for DriverStateGuard {
 // the request out of the driver before its callback runs. A
 // `forward_recv_buf` that detaches the accumulator takes it out during the
 // callback. `holds_unread` returns false
-// for a request taken out either way (#669).
-#[cfg(has_io_uring)]
+// for a request taken out either way (#669). Recorded only on a driver whose
+// `forward_recv_buf` reads it (`DriverIo::ZERO_COPY_FORWARD`).
 thread_local! {
     static READER_CALLBACK_CONN: std::cell::Cell<Option<u32>> =
         const { std::cell::Cell::new(None) };
@@ -136,17 +137,21 @@ thread_local! {
 /// restores the previous value. Only the innermost running callback is
 /// recorded, so while a nested callback on another connection runs, the
 /// outer connection is not detected.
-#[cfg(has_io_uring)]
 struct ReaderCallback(Option<u32>);
 
-#[cfg(has_io_uring)]
 impl ReaderCallback {
     fn enter(conn_index: u32) -> Self {
         ReaderCallback(READER_CALLBACK_CONN.with(|c| c.replace(Some(conn_index))))
     }
 }
 
-#[cfg(has_io_uring)]
+/// Marks `conn_index`'s reader callback as running until dropped, on a driver
+/// that reads the mark (`DriverIo::ZERO_COPY_FORWARD`); `None` on the others.
+#[inline]
+fn reader_callback(conn_index: u32) -> Option<ReaderCallback> {
+    ActiveDriver::ZERO_COPY_FORWARD.then(|| ReaderCallback::enter(conn_index))
+}
+
 impl Drop for ReaderCallback {
     fn drop(&mut self) {
         READER_CALLBACK_CONN.with(|c| c.set(self.0));
@@ -154,15 +159,16 @@ impl Drop for ReaderCallback {
 }
 
 /// Whether the innermost reader callback running on this thread is
-/// `conn_index`'s.
-#[cfg(has_io_uring)]
+/// `conn_index`'s. Only the io_uring driver asks.
+#[cfg_attr(not(has_io_uring), allow(dead_code))]
 pub(crate) fn in_reader_callback(conn_index: u32) -> bool {
     READER_CALLBACK_CONN.with(|c| c.get() == Some(conn_index))
 }
 
 /// Runs `f` as if inside `conn_index`'s reader callback, for unit tests that
 /// call `forward_recv_buf` directly.
-#[cfg(all(has_io_uring, test))]
+#[cfg(test)]
+#[cfg_attr(not(has_io_uring), allow(dead_code))]
 pub(crate) fn as_reader_callback<R>(conn_index: u32, f: impl FnOnce() -> R) -> R {
     let _cb = ReaderCallback::enter(conn_index);
     f()
@@ -246,7 +252,7 @@ pub(crate) fn try_with_state<R>(
 
 /// The error a send returns when no worker is running on this thread: a task
 /// dropped at worker exit has no driver to send through.
-fn worker_exited() -> io::Error {
+pub(crate) fn worker_exited() -> io::Error {
     io::Error::new(io::ErrorKind::NotConnected, "ringline worker has exited")
 }
 
@@ -1114,46 +1120,6 @@ fn arrival_settle(driver: &mut ActiveDriver, conn_index: u32, before: usize, rep
     driver.arrival[conn_index as usize].settle_read(before, after, report);
 }
 
-/// Bytes a zero-copy `forward_recv_buf` detached from the accumulator during
-/// the closure that just ran, cleared as it is read.
-///
-/// The forward already removed them, so the delivery path must advance by what
-/// the closure reported consuming *minus* this. Read it unconditionally after
-/// every closure call, including the ones that report consuming nothing, or a
-/// stale count would shorten a later consume.
-#[cfg(has_io_uring)]
-#[inline]
-fn take_forward_zc_consumed(driver: &mut crate::backend::ActiveDriver, conn_index: u32) -> usize {
-    let forwarded = std::mem::replace(&mut driver.forward_zc_consumed[conn_index as usize], 0);
-    if forwarded != 0 {
-        // The closure has returned, so nothing borrows the forwarded bytes.
-        driver.forward_zc_held[conn_index as usize] = None;
-    }
-    forwarded as usize
-}
-
-/// Zero-copy send guard over a detached slice of a connection's receive
-/// accumulator.
-///
-/// `forward_recv_buf` uses this when the bytes it was handed are
-/// accumulator-backed rather than a single kernel buffer. Holding the `Bytes`
-/// keeps the allocation alive until the kernel posts the ZC notification (on
-/// a Unix-domain connection, until the plain `sendmsg` completes), so the
-/// message reaches the wire without being copied into a send-pool slot.
-/// The memory is a plain heap allocation, not a registered region.
-#[cfg(has_io_uring)]
-struct AccumulatorGuard(bytes::Bytes);
-
-#[cfg(has_io_uring)]
-impl crate::guard::SendGuard for AccumulatorGuard {
-    fn as_bytes(&self) -> &[u8] {
-        &self.0
-    }
-    fn region(&self) -> crate::buffer::fixed::RegionId {
-        crate::buffer::fixed::RegionId::UNREGISTERED
-    }
-}
-
 impl ConnCtx {
     /// Create a new ConnCtx for the given connection.
     pub(crate) fn new(conn_index: u32, generation: u32) -> Self {
@@ -1168,15 +1134,8 @@ impl ConnCtx {
     #[cfg_attr(not(feature = "unstable-accept"), allow(dead_code))]
     pub(crate) fn offer_for_park(&self, state: Option<crate::park::ParkState>) {
         let _ = try_with_state(|driver, _| {
-            #[cfg(has_io_uring)]
-            {
-                if driver.connections.generation(self.conn_index) == self.generation {
-                    driver.offer_park(self.conn_index, state);
-                }
-            }
-            #[cfg(not(has_io_uring))]
-            {
-                let _ = (driver, state);
+            if driver.connections.generation(self.conn_index) == self.generation {
+                driver.offer_for_park(self.conn_index, state);
             }
         });
     }
@@ -1264,11 +1223,9 @@ impl ConnCtx {
                 return None;
             }
             let len = data.len();
-            #[cfg(has_io_uring)]
             let conn_index = self.conn_index;
             let result = match catch_unwind(AssertUnwindSafe(|| {
-                #[cfg(has_io_uring)]
-                let _cb = ReaderCallback::enter(conn_index);
+                let _cb = reader_callback(conn_index);
                 f(data)
             })) {
                 Ok(result) => result,
@@ -1276,15 +1233,11 @@ impl ConnCtx {
                     // A forward inside the closure recorded a count for this
                     // call's consume; clear it, or the next read consumes
                     // less than its closure reports (PL9).
-                    #[cfg(has_io_uring)]
-                    take_forward_zc_consumed(driver, conn_index);
+                    driver.take_forward_zc_consumed(conn_index);
                     resume_unwind(panic)
                 }
             };
-            #[cfg(has_io_uring)]
-            let forwarded = take_forward_zc_consumed(driver, self.conn_index);
-            #[cfg(not(has_io_uring))]
-            let forwarded = 0usize;
+            let forwarded = driver.take_forward_zc_consumed(self.conn_index);
             let result = clamp_consumed(result, len);
             if let ParseResult::Consumed(consumed) = result {
                 driver
@@ -1314,77 +1267,15 @@ impl ConnCtx {
                     "stale connection",
                 ));
             }
-            // Once the Close is submitted, the copy path's `send` refuses
-            // without committing anything; the zero-copy branch would queue
-            // a send that is never driven.
-            #[cfg(has_io_uring)]
-            let closing = driver.send_queues[conn_index as usize].close_submitted;
-
-            // The bytes are in the accumulator. Copying the whole message into
-            // a send-pool slot is what made ringline lose to its own mio
-            // fallback at 16 KiB (#397) — 93.9% of forwards took this path,
-            // averaging 15 KB copied per operation. Detach the accumulator
-            // instead (O(1) freeze) and send it under a guard, so the message
-            // reaches the wire uncopied.
-            //
-            // Only when the forward covers the whole accumulator: then the
-            // detach is a single `take_frozen` with no remainder to put back,
-            // and "forwarded" and "consumed" cannot disagree about which bytes
-            // went out. Anything else keeps the copy path.
-            //
-            // And only inside this connection's reader closure, whose
-            // delivery path reads `forward_zc_consumed` when it returns. A
-            // slice kept from a `with_bytes` callback can have the range
-            // `put_back` gave the accumulator, so it matches the check below
-            // after the callback has returned; detaching then would leave a
-            // count that makes the next read consume less than its closure
-            // reports, so the read after it delivers those bytes again.
-            #[cfg(has_io_uring)]
-            if !closing && in_reader_callback(conn_index) {
-                let whole = {
-                    let acc = driver.accumulators.data(conn_index);
-                    !acc.is_empty()
-                        && acc.len() == data.len()
-                        && std::ptr::eq(acc.as_ptr(), data.as_ptr())
-                };
-                if whole {
-                    let frozen = driver.accumulators.take_frozen(conn_index);
-                    debug_assert_eq!(frozen.len(), data.len());
-                    // The delivery future must not also advance past these
-                    // bytes — they are no longer in the accumulator.
-                    driver.forward_zc_consumed[conn_index as usize] = frozen.len() as u32;
-                    let token = self.id();
-                    // A refused send drops the guard; this handle puts the
-                    // bytes back, so nothing is committed on `Err`. After a
-                    // send that copied and dropped the guard, it is what
-                    // keeps `data` allocated while the caller's closure runs.
-                    let keep = frozen.clone();
-                    // `guard()` honours `send_zc_threshold`, so a forward below
-                    // it still folds into a copy exactly as before. The id
-                    // settles when the guarded (or folded) send completes.
-                    let id = executor.register_send(conn_index);
-                    let result = send_ctx(driver, executor, conn_index)
-                        .send_parts(token)
-                        .and_then(|builder| {
-                            builder
-                                .without_zero_copy_cap()
-                                .guard(crate::guard::GuardBox::new(AccumulatorGuard(frozen)))
-                                .submit_awaited(id)
-                        });
-                    if let Err(e) = result {
-                        executor.withdraw_send(id);
-                        driver.accumulators.put_back(conn_index, keep);
-                        driver.forward_zc_consumed[conn_index as usize] = 0;
-                        return Err(e);
-                    }
-                    driver.forward_zc_held[conn_index as usize] = Some(keep);
-                    driver.forwards_recv_buf[conn_index as usize] = true;
-                    return Ok(SendCompletion::pending(conn_index, self.generation, id));
-                }
+            // The zero-copy path, which detaches the accumulator: see the
+            // io_uring driver's `forward_recv_buf_zero_copy`.
+            if let Some(result) = driver.forward_recv_buf_zero_copy(executor, self.id(), data) {
+                return result;
             }
 
             // Not the whole accumulator, outside the connection's reader
-            // closure, a submitted Close, or mio: copy send, as `send`.
+            // closure, a submitted Close, or a driver without the zero-copy
+            // path: copy send, as `send`.
             let id = executor.register_send(conn_index);
             let mut ctx = send_ctx(driver, executor, conn_index);
             if let Err(e) = ctx.send_awaited(self.id(), data, id) {
@@ -1396,125 +1287,6 @@ impl ConnCtx {
         .unwrap_or_else(|| Err(worker_exited()))
     }
 
-    /// A forward from this connection to the sink connection that sends from
-    /// this connection's accumulator. Refuses, resolving on the first poll: a
-    /// forward already running from this connection (`EBUSY`), a stale source
-    /// or sink (`EPIPE`) and a TLS sink (`EPROTOTYPE`).
-    #[cfg(has_io_uring)]
-    pub(crate) fn forward_to<'a>(
-        &self,
-        sink_index: u32,
-        sink_generation: u32,
-        len: usize,
-    ) -> ForwardFuture<'a> {
-        let refusal = try_with_state(|driver, _| {
-            let refusal = if driver.connections.generation(self.conn_index) != self.generation {
-                Some(libc::EPIPE)
-            } else if driver
-                .connections
-                .get(self.conn_index)
-                .is_some_and(|c| c.direct_forwarding)
-            {
-                Some(libc::EBUSY)
-            } else if driver.connections.generation(sink_index) != sink_generation {
-                Some(libc::EPIPE)
-            } else if driver.tls_table.as_ref().is_some_and(|t| t.has(sink_index)) {
-                Some(libc::EPROTOTYPE)
-            } else {
-                None
-            };
-            if refusal.is_none()
-                && let Some(cs) = driver.connections.get_mut(self.conn_index)
-            {
-                cs.direct_forwarding = true;
-            }
-            refusal
-        })
-        .unwrap_or(Some(libc::EPIPE));
-        ForwardFuture {
-            conn_index: self.conn_index,
-            generation: self.generation,
-            refused: refusal,
-            direct: refusal.is_none().then_some(DirectForward {
-                sink_index,
-                sink_generation,
-                len: len as u64,
-                forwarded: 0,
-                in_flight: None,
-            }),
-            _borrow: PhantomData,
-            _not_send: PhantomData,
-        }
-    }
-
-    /// See [`RecvHalf::forward_to_conn`].
-    #[cfg(not(has_io_uring))]
-    pub(crate) fn forward_to<'a>(
-        &self,
-        sink_index: u32,
-        sink_generation: u32,
-        len: usize,
-    ) -> ForwardFuture<'a> {
-        let source = self.conn_index;
-        let generation = self.generation;
-        let armed = try_with_state(|driver, executor| {
-            let src = source as usize;
-            if driver.connections.generation(source) != generation
-                || driver.connections.generation(sink_index) != sink_generation
-            {
-                return Err(libc::EPIPE);
-            }
-            // Returned, not asserted: `EBUSY` is a documented error of this
-            // function, and a `debug_assert` here made that documented path
-            // unreachable in every debug build — which is every test run and
-            // all of CI. A caller matching on EBUSY worked in release and
-            // panicked under test.
-            if driver.forward_conn[src].is_some() {
-                return Err(libc::EBUSY);
-            }
-            // A forward writes bytes onto the sink as they are — nothing on
-            // this path encrypts. Queuing plaintext on a TLS connection would
-            // put it on the wire in the clear, so refuse rather than do it.
-            if driver.tls_table.as_ref().is_some_and(|t| t.has(sink_index)) {
-                return Err(libc::EPROTOTYPE);
-            }
-            driver.forward_conn[src] = Some(crate::backend::portable::driver::MioForwardState {
-                sink_index,
-                sink_generation,
-                len: len as u64,
-                forwarded: 0,
-            });
-            driver.forward_feeder[sink_index as usize] = Some(source);
-            // A forward that ended with its slot's previous occupant may have
-            // left a result nobody took; it is not this forward's.
-            driver.forward_done[src] = None;
-
-            // Bytes the connection already received but the handler never
-            // consumed are part of the forward, as on io_uring, where the
-            // forward sends from the accumulator. This
-            // also settles a forward that is satisfied on the spot (`len == 0`,
-            // or the accumulator already covered it), which must not park for a
-            // read that is never coming.
-            driver.forward_take_accumulated(source);
-            // The forward wants the source's bytes: the source's `Recv` is
-            // armed now, or held while the sink is at `forward_hold_cap`.
-            if driver.forward_conn[src].is_some()
-                && let Some(err) = driver.arm_recv(source, None)
-            {
-                executor.fail_recv(source, generation, err);
-            }
-            Ok(())
-        })
-        .unwrap_or(Err(libc::EPIPE));
-        ForwardFuture {
-            conn_index: source,
-            generation,
-            refused: armed.err(),
-            _borrow: PhantomData,
-            _not_send: PhantomData,
-        }
-    }
-
     /// See [`SendHalf::send_pool_held`].
     pub(crate) fn send_pool_held(&self) -> usize {
         try_with_state(|driver, _| {
@@ -1523,33 +1295,6 @@ impl ConnCtx {
                 .held_by(self.conn_index, self.generation)
         })
         .unwrap_or(0)
-    }
-
-    /// See [`SendHalf::zero_copy_capped`].
-    #[cfg(has_io_uring)]
-    pub(crate) fn zero_copy_capped(&self) -> bool {
-        try_with_state(|driver, _| {
-            driver.connections.generation(self.conn_index) == self.generation
-                && !driver
-                    .tls_table
-                    .as_ref()
-                    .is_some_and(|t| t.has(self.conn_index))
-                && driver.send_slab.zero_copy_over_cap(
-                    self.conn_index,
-                    self.generation,
-                    driver.zero_copy_hold_cap,
-                )
-        })
-        .unwrap_or(false)
-    }
-
-    /// See [`SendHalf::send_parts`].
-    #[cfg(has_io_uring)]
-    pub(crate) fn send_parts(&self) -> AsyncSendBuilder {
-        AsyncSendBuilder {
-            token: self.id(),
-            _not_send: PhantomData,
-        }
     }
 
     // ── Send (awaitable) ─────────────────────────────────────────────
@@ -1701,13 +1446,8 @@ impl ConnCtx {
             io::ErrorKind::NotConnected,
             "connection is closing",
         );
-        #[cfg(has_io_uring)]
-        {
-            driver.close_connection_graceful(self.conn_index);
-            driver.sync_sealed(executor);
-        }
-        #[cfg(not(has_io_uring))]
-        driver.close_connection(self.conn_index);
+        driver.close_graceful(self.conn_index);
+        driver.sync_sealed_output(executor);
         // A `writable` future fails once the close is requested; wake it,
         // since the drain may never commit the `Close` that would.
         if let Some(task) = driver.send_queues[self.conn_index as usize]
@@ -1809,40 +1549,28 @@ impl ConnCtx {
 
     /// See [`Connection::is_recv_direct`].
     pub(crate) fn is_recv_direct(&self) -> bool {
-        #[cfg(has_io_uring)]
-        {
-            try_with_state(|driver, _| {
-                driver
-                    .connections
-                    .get(self.conn_index)
-                    .is_some_and(|cs| cs.generation == self.generation && cs.recv_direct)
-            })
-            .unwrap_or(false)
-        }
-        #[cfg(not(has_io_uring))]
-        {
-            try_with_state(|driver, _| {
-                driver
-                    .connections
-                    .get(self.conn_index)
-                    .is_some_and(|cs| cs.generation == self.generation)
-                    && driver.recv_direct(self.conn_index)
-            })
-            .unwrap_or(false)
-        }
+        try_with_state(|driver, _| {
+            driver
+                .connections
+                .get(self.conn_index)
+                .is_some_and(|cs| cs.generation == self.generation)
+                && driver.is_recv_direct(self.conn_index)
+        })
+        .unwrap_or(false)
     }
 }
 
 // ── AsyncSendBuilder ─────────────────────────────────────────────────
 
-#[cfg(has_io_uring)]
 /// Builder for scatter-gather sends in the async API.
 ///
 /// From [`SendHalf::send_parts`]. [`build`](Self::build) takes a closure that
 /// chains `.copy()` and `.guard()` and ends with `.submit()`;
 /// [`submit_batch`](Self::submit_batch) takes pre-classified `SendPart`s. Both
 /// submit the send at the call and return a [`SendCompletion`]; dropping it
-/// does not cancel the send.
+/// does not cancel the send. On the mio backend all parts are copied into a
+/// single buffer and sent as one operation; guards are consumed by copying
+/// their data.
 ///
 /// `!Send`: its connection id names a slot in its worker's table, and a send
 /// through it on another worker would go out on that worker's connection.
@@ -1852,158 +1580,10 @@ impl ConnCtx {
 /// assert_send::<ringline::AsyncSendBuilder>();
 /// ```
 pub struct AsyncSendBuilder {
-    token: ConnId,
+    pub(crate) token: ConnId,
     /// Makes the type `!Send`: a send on another worker would index that
     /// worker's table.
-    _not_send: PhantomData<*const ()>,
-}
-
-#[cfg(has_io_uring)]
-impl AsyncSendBuilder {
-    /// Build and submit the send by calling the provided closure with a
-    /// `SendBuilder`, and return a [`SendCompletion`] that resolves with the
-    /// total length of its parts once the send completes.
-    ///
-    /// The closure chains `.copy()` / `.guard()` calls and ends with
-    /// `.submit()`. `submit` refuses a batch that carries no bytes with
-    /// `InvalidInput`, and refuses with `Other` one that would take a
-    /// send-pool slot while a bounded send waits on the connection. A `build`
-    /// that submits nothing is refused with
-    /// `InvalidInput`: a closure that returns `Ok` without a successful
-    /// `submit`, including one that discards `submit`'s error, sent nothing.
-    ///
-    /// # Example
-    /// ```no_run
-    /// # async fn example(tx: &mut ringline::SendHalf) -> std::io::Result<()> {
-    /// let sent = tx.send_parts().build(|b| {
-    ///     b.copy(b"header").submit()
-    /// })?;
-    /// sent.await?;
-    /// # Ok(())
-    /// # }
-    /// ```
-    ///
-    /// With no worker running on the calling thread (a `Drop` that runs when a
-    /// worker drops its tasks at exit), it returns `NotConnected` and does not
-    /// call the closure.
-    pub fn build<F>(self, f: F) -> io::Result<SendCompletion>
-    where
-        F: FnOnce(crate::handler::SendBuilder<'_, '_>) -> io::Result<()>,
-    {
-        try_with_state(|driver, executor| {
-            let conn_index = self.token.index;
-            let id = executor.register_send(conn_index);
-            let unwinding = WithdrawUnlessDisarmed(Some(id));
-            let mut ctx = send_ctx(driver, executor, conn_index);
-            let builder = ctx.send_parts_awaited(self.token, id);
-            let built = f(builder);
-            unwinding.disarm();
-            if let Err(e) = built {
-                executor.withdraw_send(id);
-                return Err(e);
-            }
-            if !ctx.parts_id_carried {
-                executor.withdraw_send(id);
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "the build closure submitted no send",
-                ));
-            }
-            Ok(SendCompletion::pending(
-                conn_index,
-                self.token.generation,
-                id,
-            ))
-        })
-        .unwrap_or_else(|| Err(worker_exited()))
-    }
-
-    /// Submit a scatter-gather send from pre-classified `SendPart`s, and
-    /// return the number of parts submitted (always `parts.len()`) with a
-    /// [`SendCompletion`] that resolves when the batch has been sent.
-    ///
-    /// This avoids the lifetime constraints of the closure-based [`build()`](Self::build),
-    /// allowing callers to mix copy and guard parts in a single SQE from borrowed data.
-    ///
-    /// All parts go into a single SQE. If the batch exceeds the internal
-    /// iovec or guard limits, or on a plaintext connection its copy parts
-    /// together exceed one send-pool slot, the entire batch is rejected with
-    /// `Err` (`InvalidInput`; nothing is sent, guard parts are dropped): the
-    /// call never consumes a prefix. Callers wanting larger batches should
-    /// split them (ringline-redis flushes at 8 guards or 17 iovecs). A batch
-    /// that is empty or carries no bytes is rejected with `InvalidInput`.
-    /// A batch that needs a send slab entry is rejected with `Other` when the
-    /// slab is full, or when the connection holds
-    /// [`zero_copy_hold_cap`](crate::ConfigBuilder::zero_copy_hold_cap)
-    /// entries while the slab is over half used. A batch that would take a
-    /// send-pool slot (copy parts, any batch on TLS, or one below
-    /// `send_zc_threshold`) is rejected with `Other` while a bounded send
-    /// waits on the connection.
-    ///
-    /// Awaiting the future parks the task until the kernel signals the send,
-    /// which returns control to the event loop so completions are reaped and
-    /// send-pool slots recycled. Awaiting [`yield_now`] is not a substitute:
-    /// the task resumes without waiting for the send to complete.
-    ///
-    /// With no worker running on the calling thread (a `Drop` that runs when a
-    /// worker drops its tasks at exit), it returns `NotConnected`.
-    pub fn submit_batch(
-        self,
-        parts: Vec<crate::handler::SendPart<'_>>,
-    ) -> io::Result<(usize, SendCompletion)> {
-        use crate::handler::SendPart;
-        try_with_state(|driver, executor| {
-            if total_part_len(&parts) == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "empty send batch",
-                ));
-            }
-            let conn_index = self.token.index;
-            let id = executor.register_send(conn_index);
-            // `submit` runs the guards' code: `SendGuard::as_bytes`,
-            // `SendGuard::region`, and each guard's `Drop` when the batch is
-            // refused.
-            let unwinding = WithdrawUnlessDisarmed(Some(id));
-            let mut ctx = send_ctx(driver, executor, conn_index);
-            let mut builder = ctx.send_parts(self.token)?;
-            let mut consumed = 0usize;
-            for part in parts {
-                match part {
-                    SendPart::Copy(data) => {
-                        builder = builder.copy(data);
-                    }
-                    SendPart::Guard(guard) => {
-                        builder = builder.guard(guard);
-                    }
-                }
-                consumed += 1;
-            }
-            let submitted = builder.submit_awaited(id);
-            unwinding.disarm();
-            if let Err(e) = submitted {
-                executor.withdraw_send(id);
-                return Err(e);
-            }
-            Ok((
-                consumed,
-                SendCompletion::pending(conn_index, self.token.generation, id),
-            ))
-        })
-        .unwrap_or_else(|| Err(worker_exited()))
-    }
-
-    /// Submit a batch as [`submit_batch`](Self::submit_batch) does, after
-    /// waiting in the worker's admission FIFO for its send-pool cost; a
-    /// refusal returns every part. See [`BatchAdmission`].
-    ///
-    /// Nothing happens until the future is first polled.
-    pub fn submit_batch_admitted<'a>(
-        self,
-        parts: Vec<crate::handler::SendPart<'a>>,
-    ) -> BatchAdmission<'a> {
-        BatchAdmission::new(self.token, parts)
-    }
+    pub(crate) _not_send: PhantomData<*const ()>,
 }
 
 /// Withdraws a registered send id when dropped, unless disarmed.
@@ -2016,18 +1596,15 @@ impl AsyncSendBuilder {
 /// it for nobody. Dropped while unwinding, this withdraws it, as
 /// `SendCompletion`'s `Drop` cancels its entry, through the thread-local driver
 /// state.
-#[cfg(has_io_uring)]
-struct WithdrawUnlessDisarmed(Option<SendId>);
+pub(crate) struct WithdrawUnlessDisarmed(pub(crate) Option<SendId>);
 
-#[cfg(has_io_uring)]
 impl WithdrawUnlessDisarmed {
     /// The closure returned: its caller withdraws the id if it must.
-    fn disarm(mut self) {
+    pub(crate) fn disarm(mut self) {
         self.0 = None;
     }
 }
 
-#[cfg(has_io_uring)]
 impl Drop for WithdrawUnlessDisarmed {
     fn drop(&mut self) {
         if let Some(id) = self.0 {
@@ -2037,7 +1614,7 @@ impl Drop for WithdrawUnlessDisarmed {
 }
 
 /// Total byte length carried by a batch of send parts.
-fn total_part_len(parts: &[crate::handler::SendPart<'_>]) -> usize {
+pub(crate) fn total_part_len(parts: &[crate::handler::SendPart<'_>]) -> usize {
     use crate::handler::SendPart;
     parts
         .iter()
@@ -2048,200 +1625,7 @@ fn total_part_len(parts: &[crate::handler::SendPart<'_>]) -> usize {
         .sum()
 }
 
-// ── mio AsyncSendBuilder (copy-only fallback) ───────────────────────
-
-#[cfg(not(has_io_uring))]
-/// Builder for scatter-gather sends in the async API (mio fallback).
-///
-/// On the mio backend, all parts are copied into a single buffer and
-/// sent as one operation. Zero-copy guards are consumed by copying their
-/// data.
-///
-/// `!Send`: its connection id names a slot in its worker's table, and a send
-/// through it on another worker would go out on that worker's connection.
-///
-/// ```compile_fail
-/// fn assert_send<T: Send>() {}
-/// assert_send::<ringline::AsyncSendBuilder>();
-/// ```
-pub struct AsyncSendBuilder {
-    token: ConnId,
-    /// Makes the type `!Send`: a send on another worker would index that
-    /// worker's table.
-    _not_send: PhantomData<*const ()>,
-}
-
-#[cfg(not(has_io_uring))]
-impl ConnCtx {
-    /// See [`SendHalf::zero_copy_capped`]: mio has no send slab.
-    pub(crate) fn zero_copy_capped(&self) -> bool {
-        false
-    }
-
-    /// See [`SendHalf::send_parts`].
-    pub(crate) fn send_parts(&self) -> AsyncSendBuilder {
-        AsyncSendBuilder {
-            token: self.id(),
-            _not_send: PhantomData,
-        }
-    }
-}
-
-#[cfg(not(has_io_uring))]
-impl AsyncSendBuilder {
-    /// Build and submit the send by concatenating all parts, and return a
-    /// [`SendCompletion`] that resolves with their total length once the
-    /// bytes have been written to the socket.
-    ///
-    /// The closure chains `.copy()` / `.guard()` calls and ends with
-    /// `.submit()`. `submit` refuses a batch that carries no bytes with
-    /// `InvalidInput`, and a closure that returns `Ok` without a successful
-    /// `submit` sends nothing: `build` returns `InvalidInput`. A `build` made
-    /// while a bounded send waits on the connection is refused with `Other`.
-    ///
-    /// With no worker running on the calling thread (a `Drop` that runs when a
-    /// worker drops its tasks at exit), it returns `NotConnected` and does not
-    /// call the closure.
-    pub fn build<F>(self, f: F) -> io::Result<SendCompletion>
-    where
-        F: FnOnce(MioSendBuilder<'_>) -> io::Result<()>,
-    {
-        try_with_state(|driver, executor| {
-            let mut buf = Vec::new();
-            let mut submitted = false;
-            f(MioSendBuilder {
-                buf: &mut buf,
-                submitted: &mut submitted,
-            })?;
-            if !submitted {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "the build closure submitted no send",
-                ));
-            }
-            let conn_index = self.token.index;
-            let id = executor.register_send(conn_index);
-            let mut ctx = send_ctx(driver, executor, conn_index);
-            if let Err(e) = ctx.send_awaited(self.token, &buf, id) {
-                executor.withdraw_send(id);
-                return Err(e);
-            }
-            Ok(SendCompletion::pending(
-                conn_index,
-                self.token.generation,
-                id,
-            ))
-        })
-        .unwrap_or_else(|| Err(worker_exited()))
-    }
-
-    /// Submit a scatter-gather send from pre-classified `SendPart`s, and
-    /// return the number of parts submitted with a [`SendCompletion`] that
-    /// resolves when the batch has been written to the socket.
-    ///
-    /// On the mio backend, guard data is copied (no kernel zero-copy). A
-    /// batch that is empty or carries no bytes is rejected with
-    /// `InvalidInput`. A batch submitted while a bounded send waits on the
-    /// connection is refused with `Other`.
-    ///
-    /// With no worker running on the calling thread (a `Drop` that runs when a
-    /// worker drops its tasks at exit), it returns `NotConnected`.
-    pub fn submit_batch(
-        self,
-        parts: Vec<crate::handler::SendPart<'_>>,
-    ) -> io::Result<(usize, SendCompletion)> {
-        use crate::handler::SendPart;
-        try_with_state(|driver, executor| {
-            let mut buf = Vec::new();
-            let mut consumed = 0usize;
-            for part in &parts {
-                match part {
-                    SendPart::Copy(data) => buf.extend_from_slice(data),
-                    SendPart::Guard(guard) => buf.extend_from_slice(guard.as_bytes()),
-                }
-                consumed += 1;
-            }
-            if buf.is_empty() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "empty send batch",
-                ));
-            }
-            let conn_index = self.token.index;
-            let id = executor.register_send(conn_index);
-            let mut ctx = send_ctx(driver, executor, conn_index);
-            if let Err(e) = ctx.send_awaited(self.token, &buf, id) {
-                executor.withdraw_send(id);
-                return Err(e);
-            }
-            Ok((
-                consumed,
-                SendCompletion::pending(conn_index, self.token.generation, id),
-            ))
-        })
-        .unwrap_or_else(|| Err(worker_exited()))
-    }
-
-    /// Submit a batch as [`submit_batch`](Self::submit_batch) does, after
-    /// waiting in the worker's admission FIFO for its send-pool cost; a
-    /// refusal returns every part. See [`BatchAdmission`].
-    ///
-    /// Nothing happens until the future is first polled.
-    pub fn submit_batch_admitted<'a>(
-        self,
-        parts: Vec<crate::handler::SendPart<'a>>,
-    ) -> BatchAdmission<'a> {
-        BatchAdmission::new(self.token, parts)
-    }
-}
-
-/// Mio send builder — accumulates parts into a single buffer.
-#[cfg(not(has_io_uring))]
-pub struct MioSendBuilder<'a> {
-    buf: &'a mut Vec<u8>,
-    /// Set by a successful [`submit`](Self::submit); `build` sends only then.
-    submitted: &'a mut bool,
-}
-
-#[cfg(not(has_io_uring))]
-impl<'a> MioSendBuilder<'a> {
-    /// Add a copy part.
-    pub fn copy(self, data: &[u8]) -> Self {
-        self.buf.extend_from_slice(data);
-        self
-    }
-
-    /// Add a guard part (copies the data on mio backend).
-    pub fn guard(self, guard: crate::guard::GuardBox) -> Self {
-        self.buf.extend_from_slice(guard.as_bytes());
-        self
-    }
-
-    /// Submit the accumulated send: `build` sends it once the closure
-    /// returns. A batch that carries no bytes is refused with `InvalidInput`.
-    pub fn submit(self) -> io::Result<()> {
-        if self.buf.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "empty send batch",
-            ));
-        }
-        *self.submitted = true;
-        Ok(())
-    }
-}
-
 // ── WithDataFuture ───────────────────────────────────────────────────
-
-/// Whether `conn_index` receives directly into its accumulator (a plaintext
-/// TCP or Unix connection).
-#[cfg(has_io_uring)]
-fn is_recv_direct(driver: &ActiveDriver, conn_index: u32) -> bool {
-    driver
-        .connections
-        .get(conn_index)
-        .is_some_and(|cs| cs.recv_direct)
-}
 
 /// Register the current task as `conn_index`'s receive waiter and arm the
 /// connection's receive, which the caller does only after its parser has seen
@@ -2249,53 +1633,14 @@ fn is_recv_direct(driver: &ActiveDriver, conn_index: u32) -> bool {
 /// TCP or Unix connection, and into its TLS engine's buffer on a
 /// TLS one. `need` is the parser's `NeedAtLeast` value, if it returned one.
 pub(crate) fn park_recv(
-    #[allow(unused_variables)] driver: &mut ActiveDriver,
+    driver: &mut ActiveDriver,
     executor: &mut Executor,
     conn_index: u32,
-    #[allow(unused_variables)] need: Option<usize>,
+    need: Option<usize>,
 ) {
     executor.owner_task[conn_index as usize] = Some(CURRENT_TASK_ID.with(|c| c.get()));
     executor.recv_waiters[conn_index as usize] = true;
-    // A `Recv` into a plaintext connection's accumulator, or into a TLS
-    // connection's ciphertext buffer.
-    #[cfg(not(has_io_uring))]
-    if let Some(err) = driver.arm_recv(conn_index, need) {
-        // The connection closed instead. Record why for the reader, then
-        // poll again to resolve the read.
-        let generation = driver.connections.generation(conn_index);
-        executor.fail_recv(conn_index, generation, err);
-        executor.wake_recv(conn_index);
-    }
-    #[cfg(has_io_uring)]
-    {
-        if driver.defer_recv_arm
-            && let Some(cs) = driver.connections.get(conn_index)
-            && cs.recv_direct
-        {
-            let generation = cs.generation;
-            driver
-                .deferred_recv_arms
-                .push((conn_index, generation, need));
-            return;
-        }
-        if driver.arm_direct_recv_or_close(conn_index, need) {
-            // The connection closed instead. Record why for the reader, then
-            // poll again to resolve the read.
-            for (index, generation, err) in driver.take_recv_aborts() {
-                executor.fail_recv(index, generation, err);
-            }
-            executor.wake_recv(conn_index);
-        }
-    }
-}
-
-/// Register the current task as `conn_index`'s receive waiter for a mio
-/// `forward_to_conn`, which waits outside [`park_recv`]: the event loop
-/// arms the source's receives itself while the forward runs.
-#[cfg(not(has_io_uring))]
-fn park_forward_waiter(executor: &mut Executor, conn_index: u32) {
-    executor.owner_task[conn_index as usize] = Some(CURRENT_TASK_ID.with(|c| c.get()));
-    executor.recv_waiters[conn_index as usize] = true;
+    driver.arm_reader(executor, conn_index, need);
 }
 
 /// Future returned by [`Connection::with_data`].
@@ -2353,12 +1698,10 @@ impl<F: FnMut(&[u8]) -> ParseResult + Unpin> WithDataFuture<'_, F> {
                 .map(|c| c.recv_finished())
                 .unwrap_or(true); // connection already released
             if is_closed {
-                #[cfg(has_io_uring)]
                 let cb_conn = self.conn_index;
                 let f = self.f.as_mut().expect("WithDataFuture polled after Ready");
                 let _ = {
-                    #[cfg(has_io_uring)]
-                    let _cb = ReaderCallback::enter(cb_conn);
+                    let _cb = reader_callback(cb_conn);
                     f(&[])
                 };
                 self.f.take();
@@ -2376,28 +1719,22 @@ impl<F: FnMut(&[u8]) -> ParseResult + Unpin> WithDataFuture<'_, F> {
         }
 
         // Data available — call closure immediately (zero-overhead hot path).
-        #[cfg(has_io_uring)]
         let cb_conn = self.conn_index;
         let len = data.len();
         let f = self.f.as_mut().expect("WithDataFuture polled after Ready");
         let result = match catch_unwind(AssertUnwindSafe(|| {
-            #[cfg(has_io_uring)]
-            let _cb = ReaderCallback::enter(cb_conn);
+            let _cb = reader_callback(cb_conn);
             f(data)
         })) {
             Ok(result) => result,
             Err(panic) => {
                 // As in `try_with_data`: clear a forward's count (PL9).
-                #[cfg(has_io_uring)]
-                take_forward_zc_consumed(driver, cb_conn);
+                driver.take_forward_zc_consumed(cb_conn);
                 resume_unwind(panic)
             }
         };
         let result = clamp_consumed(result, len);
-        #[cfg(has_io_uring)]
-        let forwarded = take_forward_zc_consumed(driver, self.conn_index);
-        #[cfg(not(has_io_uring))]
-        let forwarded = 0usize;
+        let forwarded = driver.take_forward_zc_consumed(self.conn_index);
         match result {
             ParseResult::Consumed(consumed) if consumed > 0 => {
                 driver
@@ -2545,12 +1882,10 @@ impl<F: FnMut(Bytes) -> ParseResult + Unpin> WithBytesFuture<'_, F> {
         if data.is_empty() {
             // No data yet — check closed state from the lookup above.
             if is_closed {
-                #[cfg(has_io_uring)]
                 let cb_conn = self.conn_index;
                 let f = self.f.as_mut().expect("WithBytesFuture polled after Ready");
                 let _ = {
-                    #[cfg(has_io_uring)]
-                    let _cb = ReaderCallback::enter(cb_conn);
+                    let _cb = reader_callback(cb_conn);
                     f(Bytes::new())
                 };
                 self.f.take();
@@ -2567,13 +1902,11 @@ impl<F: FnMut(Bytes) -> ParseResult + Unpin> WithBytesFuture<'_, F> {
         let frozen = driver.accumulators.take_frozen(self.conn_index);
         let len = frozen.len();
 
-        #[cfg(has_io_uring)]
         let cb_conn = self.conn_index;
         let f = self.f.as_mut().expect("WithBytesFuture polled after Ready");
         // clone is an O(1) Bytes refcount bump; the original `frozen` is retained for the prepend calls below.
         let result = match catch_unwind(AssertUnwindSafe(|| {
-            #[cfg(has_io_uring)]
-            let _cb = ReaderCallback::enter(cb_conn);
+            let _cb = reader_callback(cb_conn);
             f(frozen.clone())
         })) {
             Ok(result) => result,
@@ -2598,16 +1931,7 @@ impl<F: FnMut(Bytes) -> ParseResult + Unpin> WithBytesFuture<'_, F> {
                 } else {
                     // A direct connection's next receive reuses this
                     // allocation if no slice of it is alive by then.
-                    #[cfg(has_io_uring)]
-                    if driver
-                        .connections
-                        .get(self.conn_index)
-                        .is_some_and(|cs| cs.recv_direct)
-                    {
-                        driver.accumulators.keep_spent(self.conn_index, frozen);
-                    }
-                    #[cfg(not(has_io_uring))]
-                    if driver.recv_direct(self.conn_index) {
+                    if driver.is_recv_direct(self.conn_index) {
                         driver.accumulators.keep_spent(self.conn_index, frozen);
                     }
                 }
@@ -4061,14 +3385,11 @@ pub(crate) fn release_half(
     if other.get(idx).copied().unwrap_or(false) {
         return;
     }
-    #[cfg(has_io_uring)]
     if abrupt {
         driver.close_connection(conn_index);
     } else {
-        driver.close_connection_graceful(conn_index);
+        driver.close_graceful(conn_index);
     }
-    #[cfg(not(has_io_uring))]
-    driver.close_connection(conn_index);
 }
 
 /// After a half's release: if the connection's close is now requested, wake
@@ -4122,310 +3443,6 @@ impl Drop for RecvHalf {
 }
 
 // ── Forwarding to a connection ───────────────────────────────────────
-
-/// Future returned by [`RecvHalf::forward_to_conn`].
-///
-/// Parks on the source's recv waiter slot; the event loop resolves it by writing
-/// into `Driver::forward_done` and calling `wake_recv`. Borrows the source and
-/// sink halves for its lifetime.
-///
-/// `!Send`: its connection index names a slot in its worker's table.
-///
-/// ```compile_fail
-/// fn assert_send<T: Send>() {}
-/// assert_send::<ringline::ForwardFuture<'static>>();
-/// ```
-#[cfg(not(has_io_uring))]
-pub struct ForwardFuture<'a> {
-    conn_index: u32,
-    generation: u32,
-    /// Set when the forward could not be installed at all (stale handle, or a
-    /// forward already running); reported on the first poll.
-    refused: Option<i32>,
-    _borrow: PhantomData<&'a ()>,
-    /// Makes the type `!Send`: a poll on another worker would index that
-    /// worker's table.
-    _not_send: PhantomData<*const ()>,
-}
-
-#[cfg(not(has_io_uring))]
-impl Future for ForwardFuture<'_> {
-    type Output = io::Result<usize>;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let me = self.get_mut();
-        if let Some(errno) = me.refused {
-            return Poll::Ready(Err(io::Error::from_raw_os_error(errno)));
-        }
-        with_state(|driver, executor| {
-            let idx = me.conn_index as usize;
-            // The terminal result wins over a stale-handle check: the loop
-            // records it before teardown releases the slot.
-            if let Some(res) = driver.forward_done[idx].take() {
-                return Poll::Ready(match res {
-                    Ok(n) => Ok(n as usize),
-                    Err(errno) => Err(io::Error::from_raw_os_error(errno)),
-                });
-            }
-            if driver.connections.generation(me.conn_index) != me.generation {
-                let forwarded = driver.forward_conn[idx].take().map_or(0, |st| st.forwarded);
-                return Poll::Ready(Ok(forwarded as usize));
-            }
-            park_forward_waiter(executor, idx as u32);
-            pending(cx)
-        })
-    }
-}
-
-#[cfg(not(has_io_uring))]
-impl Drop for ForwardFuture<'_> {
-    /// Cancel a forward that is dropped before it resolves.
-    ///
-    /// This matters more here than on io_uring, where writes only happen while
-    /// the future is being polled. On mio the event loop relays autonomously
-    /// once the forward is installed, so a `select!` or `timeout` that drops
-    /// the future would otherwise leave bytes flowing to the sink with nobody
-    /// waiting for the result. Whatever was already queued on the sink stays
-    /// queued — it is on its way and cannot be recalled — but no further bytes
-    /// are taken from the source.
-    fn drop(&mut self) {
-        // A refused future installed nothing, and a forward running on this
-        // source belongs to another future.
-        if self.refused.is_some() {
-            return;
-        }
-        let _ = try_with_state(|driver, _executor| {
-            let idx = self.conn_index as usize;
-            if driver.connections.generation(self.conn_index) != self.generation {
-                return;
-            }
-            if let Some(st) = driver.forward_conn[idx].take() {
-                driver.forward_feeder[st.sink_index as usize] = None;
-            }
-            driver.forward_done[idx] = None;
-        });
-    }
-}
-
-/// Future returned by [`RecvHalf::forward_to_conn`]. Borrows the source and sink
-/// halves for its lifetime.
-///
-/// `!Send`: its connection index names a slot in its worker's table.
-///
-/// ```compile_fail
-/// fn assert_send<T: Send>() {}
-/// assert_send::<ringline::ForwardFuture<'static>>();
-/// ```
-#[cfg(has_io_uring)]
-pub struct ForwardFuture<'a> {
-    conn_index: u32,
-    generation: u32,
-    /// Set when the forward could not be installed at all — a forward already
-    /// running (`EBUSY`), a stale source or sink slot (`EPIPE`), or a TLS sink
-    /// (`EPROTOTYPE`). Reported on the first poll; nothing was mutated.
-    refused: Option<i32>,
-    /// The running forward; `None` once it resolved or if it was refused.
-    direct: Option<DirectForward>,
-    /// Ties the future to the source and sink the caller borrowed.
-    _borrow: PhantomData<&'a ()>,
-    /// Makes the type `!Send`: a poll on another worker would index that
-    /// worker's table.
-    _not_send: PhantomData<*const ()>,
-}
-
-/// State of a [`ForwardFuture`] that sends from its source's accumulator.
-///
-/// Each step takes the bytes the accumulator holds, up to what is left of
-/// `len`, and sends them on the sink through its send queue under a guard:
-/// zero-copy at or above `send_zc_threshold`, copied into a pool slot below
-/// it. One send is in flight at a time. While it is, the source receives
-/// into an empty accumulator, so at most one more chunk is buffered and the
-/// source's TCP window closes when the sink falls behind.
-#[cfg(has_io_uring)]
-struct DirectForward {
-    sink_index: u32,
-    sink_generation: u32,
-    len: u64,
-    forwarded: u64,
-    /// The send in flight and the chunk it carries.
-    in_flight: Option<(SendCompletion, Bytes)>,
-}
-
-/// Mark the direct forward from `source` ended, so another may start.
-#[cfg(has_io_uring)]
-fn end_direct_forward(source: u32, generation: u32) {
-    let _ = try_with_state(|driver, _| {
-        if let Some(cs) = driver.connections.get_mut(source)
-            && cs.generation == generation
-        {
-            cs.direct_forwarding = false;
-        }
-    });
-}
-
-/// One step of a direct forward, decided under the driver borrow.
-#[cfg(has_io_uring)]
-enum DirectStep {
-    /// The source closed or finished receiving: resolve with the count.
-    Done,
-    /// Nothing buffered; a receive is armed.
-    Park,
-    /// A chunk went to the sink.
-    Sent(SendCompletion, Bytes),
-    Fail(io::Error),
-}
-
-#[cfg(has_io_uring)]
-impl DirectForward {
-    fn poll(
-        &mut self,
-        source: u32,
-        generation: u32,
-        cx: &mut Context<'_>,
-    ) -> Poll<io::Result<usize>> {
-        loop {
-            if let Some((send, chunk)) = self.in_flight.as_mut() {
-                match Pin::new(send).poll(cx) {
-                    Poll::Pending => {
-                        // Receive the next chunk while this one is sent.
-                        with_state(|driver, executor| {
-                            if driver
-                                .connections
-                                .get(source)
-                                .is_some_and(|c| c.generation == generation && !c.recv_finished())
-                                && driver.accumulators.is_empty(source)
-                            {
-                                park_recv(driver, executor, source, None);
-                            }
-                        });
-                        return Poll::Pending;
-                    }
-                    Poll::Ready(Err(e)) => {
-                        let sink_gone = with_state(|driver, _| {
-                            driver.connections.generation(self.sink_index) != self.sink_generation
-                        });
-                        self.in_flight = None;
-                        return Poll::Ready(Err(if sink_gone {
-                            io::Error::from_raw_os_error(libc::EPIPE)
-                        } else {
-                            e
-                        }));
-                    }
-                    Poll::Ready(Ok(_)) => {
-                        let chunk = chunk.clone();
-                        self.forwarded += chunk.len() as u64;
-                        self.in_flight = None;
-                        // The next direct receive reuses the chunk's
-                        // allocation if the guard has released it by then.
-                        with_state(|driver, _| {
-                            if driver.connections.generation(source) == generation
-                                && is_recv_direct(driver, source)
-                            {
-                                driver.accumulators.keep_spent(source, chunk);
-                            }
-                        });
-                    }
-                }
-            }
-            if self.forwarded >= self.len {
-                return Poll::Ready(Ok(self.forwarded as usize));
-            }
-            let step = with_state(|driver, executor| {
-                match driver.connections.get(source) {
-                    Some(c) if c.generation == generation => {}
-                    _ => return DirectStep::Done,
-                }
-                if driver.connections.generation(self.sink_index) != self.sink_generation {
-                    return DirectStep::Fail(io::Error::from_raw_os_error(libc::EPIPE));
-                }
-                if driver.accumulators.is_empty(source) {
-                    if driver
-                        .connections
-                        .get(source)
-                        .is_none_or(|c| c.recv_finished())
-                    {
-                        return DirectStep::Done;
-                    }
-                    park_recv(driver, executor, source, None);
-                    return DirectStep::Park;
-                }
-                let frozen = driver.accumulators.take_frozen(source);
-                let take = (frozen.len() as u64).min(self.len - self.forwarded) as usize;
-                let chunk = frozen.slice(..take);
-                if take < frozen.len() {
-                    driver.accumulators.put_back(source, frozen.slice(take..));
-                }
-                driver.accumulators.note_consumed(source, take);
-                let id = executor.register_send(self.sink_index);
-                let token = ConnId::new(self.sink_index, self.sink_generation);
-                let submitted = {
-                    let mut ctx = send_ctx(driver, executor, self.sink_index);
-                    // At `zero_copy_hold_cap` a guarded send is refused, so the
-                    // chunk is copied into the send pool instead.
-                    if ctx.zero_copy_over_cap(token) {
-                        ctx.send_awaited(token, &chunk, id)
-                    } else {
-                        ctx.send_parts(token).and_then(|builder| {
-                            builder
-                                .guard(crate::guard::GuardBox::new(AccumulatorGuard(chunk.clone())))
-                                .submit_awaited(id)
-                        })
-                    }
-                };
-                match submitted {
-                    Ok(()) => DirectStep::Sent(
-                        SendCompletion::pending(self.sink_index, self.sink_generation, id),
-                        chunk,
-                    ),
-                    Err(e) => {
-                        // Nothing was sent: the chunk goes back in front of
-                        // whatever the accumulator still holds.
-                        executor.withdraw_send(id);
-                        driver.accumulators.prepend(source, &chunk);
-                        DirectStep::Fail(e)
-                    }
-                }
-            });
-            match step {
-                DirectStep::Done => return Poll::Ready(Ok(self.forwarded as usize)),
-                DirectStep::Park => return pending(cx),
-                DirectStep::Fail(e) => return Poll::Ready(Err(e)),
-                DirectStep::Sent(send, chunk) => self.in_flight = Some((send, chunk)),
-            }
-        }
-    }
-}
-
-#[cfg(has_io_uring)]
-impl Drop for ForwardFuture<'_> {
-    /// A chunk already submitted to the sink goes out; the rest stays
-    /// buffered on the source.
-    fn drop(&mut self) {
-        if self.direct.is_some() {
-            end_direct_forward(self.conn_index, self.generation);
-        }
-    }
-}
-
-#[cfg(has_io_uring)]
-impl Future for ForwardFuture<'_> {
-    type Output = io::Result<usize>;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let me = self.get_mut();
-        let Some(direct) = me.direct.as_mut() else {
-            // Refused at the call, or polled again after resolving.
-            let errno = me.refused.unwrap_or(libc::EPIPE);
-            return Poll::Ready(Err(io::Error::from_raw_os_error(errno)));
-        };
-        let poll = direct.poll(me.conn_index, me.generation, cx);
-        if poll.is_ready() {
-            me.direct = None;
-            end_direct_forward(me.conn_index, me.generation);
-        }
-        poll
-    }
-}
 
 // ── RecvReadyFuture ──────────────────────────────────────────────────
 
@@ -4484,18 +3501,19 @@ impl Future for RecvReadyFuture {
 
 // ── Writable ────────────────────────────────────────────────────────────
 
-/// Future returned by [`SendHalf::writable`].
-struct WritableFuture {
-    conn_index: u32,
+/// Future returned by [`SendHalf::writable`]. The driver's `poll_writable`
+/// reads and sets its state.
+pub(crate) struct WritableFuture {
+    pub(crate) conn_index: u32,
     /// See `WithDataFuture` for the role of `generation`.
-    generation: u32,
+    pub(crate) generation: u32,
     /// The future's task is registered as the connection's `writable_task`.
     waiting: bool,
     /// The future has started its wait on the socket, with nothing queued or
     /// waiting for room on the connection: on io_uring it armed or joined
     /// the connection's poll, or armed a probe; on mio it armed or joined
     /// the connection's `Writable`.
-    armed: bool,
+    pub(crate) armed: bool,
     /// io_uring: the future got `Recheck`: a send that waited for room, or
     /// one parked on a retry list, went into the kernel. Until the future
     /// next arms, a send in the kernel also blocks it, so that it arms no
@@ -4505,10 +3523,10 @@ struct WritableFuture {
     /// `POLLOUT` would resubmit it at once, and so on while the socket
     /// reports `POLLOUT` and refuses the send.
     #[cfg_attr(not(has_io_uring), allow(dead_code))]
-    rechecking: bool,
+    pub(crate) rechecking: bool,
     /// The task the future last registered, whose registration and event it
     /// may clear.
-    task: Option<u32>,
+    pub(crate) task: Option<u32>,
     /// Makes the type `!Send`: a poll on another worker would index that
     /// worker's tables.
     _not_send: PhantomData<*const ()>,
@@ -4562,7 +3580,7 @@ fn writable_refusal(
 /// `fail_recv` stored for this generation, which outlives the slot's release
 /// (`Executor::recv_errors`).
 fn recorded_error(
-    #[allow(unused_variables)] driver: &ActiveDriver,
+    driver: &ActiveDriver,
     executor: &Executor,
     conn_index: u32,
     generation: u32,
@@ -4573,18 +3591,8 @@ fn recorded_error(
             None => io::Error::new(e.kind(), e.to_string()),
         }
     }
-    #[cfg(has_io_uring)]
-    if let Some(conn) = driver.connections.get(conn_index)
-        && conn.generation == generation
-    {
-        if conn.hangup_error != 0 {
-            return Some(io::Error::from_raw_os_error(conn.hangup_error));
-        }
-        if conn.abort_draining
-            && let Some(Some(drain)) = driver.abort_drains.get(conn_index as usize)
-        {
-            return Some(copy(&drain.err));
-        }
+    if let Some(e) = driver.recorded_conn_error(conn_index, generation) {
+        return Some(e);
     }
     match executor.recv_errors.get(conn_index as usize) {
         Some(Some((g, e))) if *g == generation => Some(copy(e)),
@@ -4595,7 +3603,7 @@ fn recorded_error(
 /// The error a `writable` future resolves with for `errno`, from a poll's
 /// error, hangup or cancel: a refusal if the connection has one now, then
 /// the error the connection recorded, then `errno`.
-fn writable_error(
+pub(crate) fn writable_error(
     driver: &ActiveDriver,
     executor: &Executor,
     conn_index: u32,
@@ -4611,18 +3619,8 @@ impl WritableFuture {
     /// Register `task` as the task to wake for this connection's socket.
     /// On io_uring `blocked` says whether it waits for queued and waiting
     /// sends rather than on the socket.
-    fn register(
-        &mut self,
-        driver: &mut ActiveDriver,
-        task: u32,
-        #[allow(unused_variables)] blocked: bool,
-    ) {
-        let state = &mut driver.send_queues[self.conn_index as usize];
-        state.writable_task = Some(task);
-        #[cfg(has_io_uring)]
-        {
-            state.writable_blocked = blocked;
-        }
+    pub(crate) fn register(&mut self, driver: &mut ActiveDriver, task: u32, blocked: bool) {
+        driver.register_writable(self.conn_index, task, blocked);
         self.task = Some(task);
         self.waiting = true;
     }
@@ -4630,7 +3628,7 @@ impl WritableFuture {
     /// End the wait. The connection's registration and event are cleared
     /// only while they are still this future's task's, so that a second
     /// future on the connection keeps its own.
-    fn stop_waiting(&mut self, driver: &mut ActiveDriver) {
+    pub(crate) fn stop_waiting(&mut self, driver: &mut ActiveDriver) {
         self.armed = false;
         self.rechecking = false;
         let task = self.task.take();
@@ -4640,25 +3638,7 @@ impl WritableFuture {
         if driver.connections.generation(self.conn_index) != self.generation {
             return;
         }
-        let state = &mut driver.send_queues[self.conn_index as usize];
-        if task.is_some() && state.writable_task == task {
-            state.writable_task = None;
-            #[cfg(has_io_uring)]
-            {
-                state.writable_blocked = false;
-            }
-        }
-        #[cfg(has_io_uring)]
-        if matches!(state.writable_event, Some((owner, _)) if Some(owner) == task) {
-            state.writable_event = None;
-        }
-        #[cfg(not(has_io_uring))]
-        {
-            let conn = &mut driver.backend_conns[self.conn_index as usize];
-            if matches!(conn.writable_event, Some((owner, _)) if Some(owner) == task) {
-                conn.writable_event = None;
-            }
-        }
+        driver.clear_writable(self.conn_index, task);
     }
 }
 
@@ -4681,121 +3661,31 @@ impl Future for SendBufferSize {
         let this = self.get_mut();
         with_state(|driver, executor| {
             if let Some(e) = writable_refusal(driver, executor, this.conn_index, this.generation) {
-                #[cfg(has_io_uring)]
-                if std::mem::take(&mut this.submitted)
-                    && driver.connections.generation(this.conn_index) == this.generation
-                {
-                    driver.send_queues[this.conn_index as usize].send_buf_task = None;
-                }
+                driver.send_buffer_size_refused(
+                    this.conn_index,
+                    this.generation,
+                    &mut this.submitted,
+                );
                 return Poll::Ready(Err(e));
             }
-            #[cfg(has_io_uring)]
-            {
-                let task = CURRENT_TASK_ID.with(|c| c.get());
-                let state = &mut driver.send_queues[this.conn_index as usize];
-                if this.submitted {
-                    if let Some(read) = state.send_buf_result.take() {
-                        this.submitted = false;
-                        return Poll::Ready(
-                            read.map(|v| v as usize)
-                                .map_err(io::Error::from_raw_os_error),
-                        );
-                    }
-                    state.send_buf_task = Some(task);
-                    return pending(cx);
-                }
-                state.send_buf_result = None;
-                driver.submit_send_buf_install(this.conn_index);
-                this.submitted = true;
-                driver.send_queues[this.conn_index as usize].send_buf_task = Some(task);
-                pending(cx)
-            }
-            #[cfg(not(has_io_uring))]
-            {
-                use crate::backend::completion_backend::CompletionBackend as _;
-                let task = CURRENT_TASK_ID.with(|c| c.get());
-                let idx = this.conn_index as usize;
-                if this.submitted {
-                    let read = &mut driver.send_buf_reads[idx];
-                    if let Some(result) = read.result.take() {
-                        this.submitted = false;
-                        read.task = None;
-                        return Poll::Ready(if result < 0 {
-                            Err(io::Error::from_raw_os_error(-result))
-                        } else {
-                            Ok(result as usize)
-                        });
-                    }
-                    read.task = Some(task);
-                    return pending(cx);
-                }
-                let read = driver.send_buf_reads[idx];
-                // A `SockOpt` a dropped future left in flight answers this
-                // one: a connection has at most one in flight.
-                if !(read.in_flight && read.generation == this.generation) {
-                    let Some(fd) = driver.backend_conns[idx].fd else {
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::Unsupported,
-                            "no TCP socket on this connection",
-                        )));
-                    };
-                    let op = crate::backend::completion_backend::Op::SockOpt {
-                        fd,
-                        level: libc::SOL_SOCKET,
-                        name: libc::SO_SNDBUF,
-                    };
-                    let user_data = crate::backend::portable::driver::encode_user_data(
-                        crate::backend::portable::driver::UD_SOCKOPT,
-                        this.conn_index,
-                        this.generation,
-                    );
-                    // SAFETY: the operation names no memory.
-                    if let Err(e) = unsafe { driver.backend.submit(op, user_data) } {
-                        return Poll::Ready(Err(e));
-                    }
-                }
-                driver.send_buf_reads[idx] = crate::backend::portable::driver::SendBufRead {
-                    generation: this.generation,
-                    in_flight: true,
-                    task: Some(task),
-                    result: None,
-                };
-                this.submitted = true;
-                pending(cx)
-            }
+            let task = CURRENT_TASK_ID.with(|c| c.get());
+            driver.poll_send_buffer_size(
+                this.conn_index,
+                this.generation,
+                &mut this.submitted,
+                task,
+                cx,
+            )
         })
     }
 }
 
 impl Drop for SendBufferSize {
     fn drop(&mut self) {
-        // The `SockOpt` may still be in flight: its completion finds no task
-        // and is dropped, or answers the connection's next future.
-        #[cfg(not(has_io_uring))]
         if self.submitted {
             let (conn_index, generation) = (self.conn_index, self.generation);
             let _ = try_with_state(|driver, _| {
-                let read = &mut driver.send_buf_reads[conn_index as usize];
-                if read.generation == generation {
-                    read.task = None;
-                    read.result = None;
-                }
-            });
-        }
-        #[cfg(has_io_uring)]
-        if self.submitted {
-            let (conn_index, generation) = (self.conn_index, self.generation);
-            let _ = try_with_state(|driver, _| {
-                if driver.connections.generation(conn_index) == generation {
-                    let state = &mut driver.send_queues[conn_index as usize];
-                    state.send_buf_task = None;
-                    state.send_buf_result = None;
-                    // An install still queued for a full SQ would otherwise
-                    // be submitted for the next future on the connection.
-                    driver
-                        .pending_send_buf_installs
-                        .retain(|&entry| entry != (conn_index, generation));
-                }
+                driver.send_buffer_size_dropped(conn_index, generation);
             });
         }
     }
@@ -4812,127 +3702,7 @@ impl Future for WritableFuture {
                 return Poll::Ready(Err(e));
             }
             let task = CURRENT_TASK_ID.with(|c| c.get());
-            #[cfg(has_io_uring)]
-            {
-                use crate::handler::{SendPoll, WritableEvent};
-                let ci = this.conn_index as usize;
-                let state = &mut driver.send_queues[ci];
-                let ours =
-                    matches!(state.writable_event, Some((owner, _)) if Some(owner) == this.task);
-                let event = if ours {
-                    state.writable_event.take().map(|(_, event)| event)
-                } else {
-                    None
-                };
-                // An error, a hangup or a cancel ends the wait, whatever is
-                // queued.
-                if let Some(WritableEvent::Failed(errno)) = event {
-                    let e =
-                        writable_error(driver, executor, this.conn_index, this.generation, errno);
-                    this.stop_waiting(driver);
-                    return Poll::Ready(Err(e));
-                }
-                // A send was resubmitted on the `POLLOUT` and may take the
-                // room: look again, from the check below, once it has left
-                // the kernel (`rechecking`).
-                if event == Some(WritableEvent::Recheck) {
-                    this.armed = false;
-                    this.rechecking = true;
-                }
-                // Bytes queued behind a send in the kernel, a send waiting
-                // for room, or its resubmit parked on a retry list go first:
-                // until they are in the kernel the connection is not
-                // writable. After a `Recheck`, so does the send in the
-                // kernel. The completion or push that leaves none wakes the
-                // task. A `POLLOUT` meanwhile is no use.
-                let state = &driver.send_queues[ci];
-                if !state.queue.is_empty()
-                    || state.waiting_send.is_some()
-                    || state.resubmit_queued
-                    || (this.rechecking && state.in_flight)
-                {
-                    this.armed = false;
-                    this.register(driver, task, true);
-                    return pending(cx);
-                }
-                if this.armed {
-                    if event == Some(WritableEvent::Room) {
-                        this.stop_waiting(driver);
-                        return Poll::Ready(Ok(()));
-                    }
-                    this.register(driver, task, false);
-                    return pending(cx);
-                }
-                // Start the wait on the socket. An event taken above came
-                // before it and does not count.
-                let poll = driver.send_queues[ci].send_poll;
-                match poll {
-                    SendPoll::None => driver.arm_send_poll(this.conn_index, false),
-                    // A poll is armed, or queued for retry: its completion
-                    // ends this wait too.
-                    SendPoll::Pending | SendPoll::OneShot => {}
-                    // It reports only changes: ask the socket now.
-                    SendPoll::Multi => driver.arm_send_probe(this.conn_index),
-                }
-                this.armed = true;
-                this.rechecking = false;
-                this.register(driver, task, false);
-                pending(cx)
-            }
-            #[cfg(not(has_io_uring))]
-            {
-                let ci = this.conn_index as usize;
-                // Bytes queued or in flight go first: until the backend has
-                // taken them the connection is not writable. The completion
-                // that leaves none wakes the task. A `Writable` completion
-                // this future took meanwhile came before those bytes and
-                // does not count.
-                if driver.sends_outstanding(ci) {
-                    let state = &mut driver.backend_conns[ci];
-                    if matches!(state.writable_event, Some((owner, _)) if Some(owner) == this.task)
-                    {
-                        state.writable_event = None;
-                    }
-                    this.armed = false;
-                    this.register(driver, task, true);
-                    return pending(cx);
-                }
-                let state = &mut driver.backend_conns[ci];
-                let ours =
-                    matches!(state.writable_event, Some((owner, _)) if Some(owner) == this.task);
-                if ours && let Some((_, result)) = state.writable_event.take() {
-                    this.stop_waiting(driver);
-                    if result >= 0 {
-                        return Poll::Ready(Ok(()));
-                    }
-                    let e =
-                        writable_error(driver, executor, this.conn_index, this.generation, -result);
-                    return Poll::Ready(Err(e));
-                }
-                // The `Writable` this future armed or joined is still in
-                // flight; its completion wakes the task.
-                if this.armed
-                    && driver.backend_conns[ci].send
-                        == crate::backend::portable::driver::SendSide::Writable
-                {
-                    this.register(driver, task, false);
-                    return pending(cx);
-                }
-                // Start the wait on the socket with a `Writable`, or join the
-                // one in flight. A send-side operation that is not a send
-                // (`ShutdownWrite`) ends the write half, which the refusal
-                // above reports.
-                if !driver.want_writable(this.conn_index) {
-                    this.stop_waiting(driver);
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::NotConnected,
-                        "connection closed",
-                    )));
-                }
-                this.armed = true;
-                this.register(driver, task, false);
-                pending(cx)
-            }
+            driver.poll_writable(executor, this, task, cx)
         })
     }
 }
@@ -5047,14 +3817,12 @@ impl Admission<'_> {
 /// bounded send or sealed TLS output waits on the connection
 /// (`DriverCtx::ticket_waiting`). Sealed output is read from the driver, so
 /// output held since the last `Driver::sync_sealed` counts.
-fn send_ctx<'d>(
+pub(crate) fn send_ctx<'d>(
     driver: &'d mut ActiveDriver,
     executor: &Executor,
     conn_index: u32,
 ) -> crate::handler::DriverCtx<'d> {
-    let waiting = executor.send_waiting_on(conn_index);
-    #[cfg(has_io_uring)]
-    let waiting = waiting || driver.sealed_waiting(conn_index);
+    let waiting = executor.send_waiting_on(conn_index) || driver.sealed_output_waiting(conn_index);
     let mut ctx = driver.make_ctx();
     ctx.core.ticket_waiting = waiting;
     ctx
@@ -5108,16 +3876,7 @@ impl Future for Admission<'_> {
                     }
                     // Likewise a TLS connection whose close_notify is queued:
                     // the send would be refused once it won capacity.
-                    #[cfg(has_io_uring)]
-                    if driver
-                        .tls_table
-                        .as_ref()
-                        .is_some_and(|t| t.close_notify_sent(this.conn_index))
-                    {
-                        return this.finish(Err(crate::handler::close_notify_sent_error()));
-                    }
-                    #[cfg(not(has_io_uring))]
-                    if driver.backend_conns[this.conn_index as usize].close_notify_queued {
+                    if driver.close_notify_queued(this.conn_index) {
                         return this.finish(Err(crate::handler::close_notify_sent_error()));
                     }
                     let needed = {
@@ -5251,8 +4010,7 @@ fn admission_decision(
     id: SendId,
     first_poll: bool,
 ) -> Option<Option<usize>> {
-    #[cfg(has_io_uring)]
-    driver.sync_sealed(executor);
+    driver.sync_sealed_output(executor);
     let driver = &*driver;
     let decision = if executor.send_admission_order() == SendAdmissionOrder::Strict {
         let free = driver.send_copy_pool.free_count();
@@ -5435,7 +4193,7 @@ impl<'a> BatchAdmission<'a> {
         std::mem::take(&mut self.parts)
     }
 
-    fn new(token: ConnId, parts: Vec<crate::handler::SendPart<'a>>) -> Self {
+    pub(crate) fn new(token: ConnId, parts: Vec<crate::handler::SendPart<'a>>) -> Self {
         BatchAdmission {
             conn_index: token.index,
             generation: token.generation,
@@ -5521,12 +4279,9 @@ fn batch_slots(
     total: usize,
 ) -> io::Result<usize> {
     let ctx = driver.make_ctx();
-    #[cfg(has_io_uring)]
-    if !batch_is_tls(&ctx, conn_index) {
-        return ctx.batch_plain_slots(parts);
+    if ctx.batch_zero_copy(conn_index) {
+        return ctx.batch_zero_copy_slots(parts);
     }
-    #[cfg(not(has_io_uring))]
-    let _ = parts;
     crate::handler::bounded_send_slots(
         ctx.core.send_copy_pool,
         ctx.core.tls_table,
@@ -5535,22 +4290,14 @@ fn batch_slots(
     )
 }
 
-/// Whether `conn_index` is a TLS connection, whose batches are copied and
-/// encrypted.
-#[cfg(has_io_uring)]
-fn batch_is_tls(ctx: &crate::handler::DriverCtx<'_>, conn_index: u32) -> bool {
-    // SAFETY: read-only probe; see the `tls_table` field's contract.
-    !ctx.core.tls_table.is_null() && unsafe { (*ctx.core.tls_table).has(conn_index) }
-}
-
 /// Submit an admitted batch's `parts` under `id`, and return how many were
 /// submitted. On `Err`, `parts` holds every part: each check runs before a
 /// part is consumed.
 ///
-/// A plaintext io_uring batch goes through `SendBuilder` once
-/// `batch_plain_ready` has checked everything `submit` refuses. Any other
-/// batch is gathered into one buffer, borrowing the guards, and sent with
-/// `send_bounded`; the parts are dropped once it is queued.
+/// A plaintext io_uring batch goes through `SendBuilder`
+/// (`DriverOps::submit_batch_zero_copy`). Any other batch is gathered into one
+/// buffer, borrowing the guards, and sent with `send_bounded`; the parts are
+/// dropped once it is queued.
 fn submit_batch_parts(
     ctx: &mut crate::handler::DriverCtx<'_>,
     token: ConnId,
@@ -5558,23 +4305,8 @@ fn submit_batch_parts(
     id: SendId,
 ) -> io::Result<usize> {
     use crate::handler::SendPart;
-    #[cfg(has_io_uring)]
-    if !batch_is_tls(ctx, token.index) {
-        ctx.batch_plain_ready(token, parts)?;
-        let n = parts.len();
-        let mut builder = ctx.send_parts(token)?;
-        for part in parts.drain(..) {
-            builder = match part {
-                SendPart::Copy(data) => builder.copy(data),
-                SendPart::Guard(guard) => builder.guard(guard),
-            };
-        }
-        let submitted = builder.submit_awaited(id);
-        debug_assert!(
-            submitted.is_ok(),
-            "batch_plain_ready passed a batch that submit refused: {submitted:?}"
-        );
-        return submitted.map(|()| n);
+    if ctx.batch_zero_copy(token.index) {
+        return ctx.submit_batch_zero_copy(token, parts, id);
     }
     let mut buf = Vec::with_capacity(total_part_len(parts));
     for part in parts.iter() {
@@ -5620,16 +4352,7 @@ impl<'a> Future for BatchAdmission<'a> {
                             "write half is shut down",
                         ));
                     }
-                    #[cfg(has_io_uring)]
-                    if driver
-                        .tls_table
-                        .as_ref()
-                        .is_some_and(|t| t.close_notify_sent(this.conn_index))
-                    {
-                        return this.refuse(crate::handler::close_notify_sent_error());
-                    }
-                    #[cfg(not(has_io_uring))]
-                    if driver.backend_conns[this.conn_index as usize].close_notify_queued {
+                    if driver.close_notify_queued(this.conn_index) {
                         return this.refuse(crate::handler::close_notify_sent_error());
                     }
                     let total = total_part_len(&this.parts);
@@ -5647,10 +4370,8 @@ impl<'a> Future for BatchAdmission<'a> {
                         // Guards alone take no pool slot: submit now, as
                         // `submit_batch` does.
                         let id = executor.register_send(this.conn_index);
-                        #[cfg(has_io_uring)]
                         let unwinding = WithdrawUnlessDisarmed(Some(id));
                         let done = this.submit(driver, executor, id, false, None);
-                        #[cfg(has_io_uring)]
                         unwinding.disarm();
                         return done;
                     }
@@ -5925,7 +4646,7 @@ impl fmt::Debug for SendCompletion {
 
 impl SendCompletion {
     /// A future for the send `id` names, which the caller has submitted.
-    fn pending(conn_index: u32, generation: u32, id: SendId) -> Self {
+    pub(crate) fn pending(conn_index: u32, generation: u32, id: SendId) -> Self {
         SendCompletion {
             conn_index,
             generation,
@@ -6126,16 +4847,14 @@ impl ConnectFuture {
         .map_err(connect_setup_error)?;
         // A plaintext connection receives directly into its accumulator. A
         // TLS connection receives into its TLS engine's buffer.
-        #[cfg(has_io_uring)]
         if !matches!(
             target,
             ConnectTarget::Tcp {
                 server_name: Some(_),
                 ..
             }
-        ) && let Some(cs) = driver.connections.get_mut(token.index)
-        {
-            cs.recv_direct = true;
+        ) {
+            driver.mark_recv_direct(token.index);
         }
         let calling_task = CURRENT_TASK_ID.with(|c| c.get());
         executor.owner_task[token.index as usize] = Some(calling_task);
@@ -6852,11 +5571,9 @@ impl Future for DiskIoFuture {
 /// The error a negative disk-I/O result resolves to: for an NVMe command, a
 /// status word the device returned or an errno; otherwise an errno.
 pub(crate) fn disk_io_error(nvme: bool, result: i32) -> io::Error {
-    #[cfg(has_io_uring)]
     if nvme {
         return crate::nvme::error_from_result(result);
     }
-    let _ = nvme;
     io::Error::from_raw_os_error(-result)
 }
 
@@ -7384,51 +6101,21 @@ impl UdpSendHalf {
         UdpSendReadyFuture {
             udp_index: self.udp_index,
             _borrow: PhantomData,
-            #[cfg(not(has_io_uring))]
             yielded: false,
         }
     }
 
     /// Send a datagram to the given peer (fire-and-forget, copying).
     ///
-    /// Copies `data` into the send pool and submits a send SQE; up to
+    /// On the io_uring backend this copies `data` into the send pool and
+    /// submits a send SQE; up to
     /// [`udp_send_slots`](crate::ConfigBuilder::udp_send_slots) sends can be in
-    /// flight per socket.
-    #[cfg(has_io_uring)]
+    /// flight per socket. On the mio backend it is a synchronous non-blocking
+    /// send, and `WouldBlock` is surfaced as
+    /// [`crate::error::UdpSendError::PoolExhausted`] so callers have a single
+    /// "try again later" branch on both backends.
     pub fn send_to(&self, peer: SocketAddr, data: &[u8]) -> Result<(), crate::error::UdpSendError> {
-        with_state(|driver, _executor| driver.udp_send_to(self.udp_index, peer, data, None))
-    }
-
-    /// Send a datagram to the given peer (mio backend — synchronous non-blocking send).
-    ///
-    /// `WouldBlock` is surfaced as [`crate::error::UdpSendError::PoolExhausted`] so callers
-    /// have a single "try again later" branch that matches the io_uring backend.
-    #[cfg(not(has_io_uring))]
-    pub fn send_to(&self, peer: SocketAddr, data: &[u8]) -> Result<(), crate::error::UdpSendError> {
-        with_state(|driver, _executor| {
-            let idx = self.udp_index as usize;
-            if idx >= driver.udp_sockets.len() {
-                return Err(crate::error::UdpSendError::Io(io::Error::other(
-                    "invalid UDP socket index",
-                )));
-            }
-            // A send to the configured peer goes out with `send`
-            // (`try_send_to`'s `connected`); the backend sends it again
-            // after a reported ICMP error.
-            let fd = driver.udp_sockets[idx].fd;
-            let connected = driver.udp_sockets[idx].peer == Some(peer);
-            use crate::backend::completion_backend::CompletionBackend as _;
-            match driver.backend.try_send_to(fd, data, &peer, connected) {
-                Ok(_) => {
-                    crate::metrics::UDP.increment(crate::metrics::udp::DATAGRAMS_SENT);
-                    Ok(())
-                }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    Err(crate::error::UdpSendError::PoolExhausted)
-                }
-                Err(e) => Err(crate::error::UdpSendError::Io(e)),
-            }
-        })
+        with_state(|driver, _executor| driver.udp_send(self.udp_index, peer, data, None))
     }
 
     /// Send `data` segmented into back-to-back `segment_size`-byte UDP
@@ -7454,7 +6141,6 @@ impl UdpSendHalf {
     ///   slot, or if `segment_size` is zero or larger than `data`.
     /// - `PoolExhausted` if no free slot is currently available — wait
     ///   on [`send_ready`](Self::send_ready) and retry.
-    #[cfg(has_io_uring)]
     pub fn send_to_gso(
         &self,
         peer: SocketAddr,
@@ -7462,33 +6148,8 @@ impl UdpSendHalf {
         segment_size: u16,
     ) -> Result<(), crate::error::UdpSendError> {
         with_state(|driver, _executor| {
-            driver.udp_send_to(self.udp_index, peer, data, Some(segment_size))
+            driver.udp_send(self.udp_index, peer, data, Some(segment_size))
         })
-    }
-
-    /// mio fallback for [`send_to_gso`](Self::send_to_gso): emits
-    /// per-segment `send_to` calls. Same observable result, no syscall
-    /// batching benefit.
-    #[cfg(not(has_io_uring))]
-    pub fn send_to_gso(
-        &self,
-        peer: SocketAddr,
-        data: &[u8],
-        segment_size: u16,
-    ) -> Result<(), crate::error::UdpSendError> {
-        if segment_size == 0 || (segment_size as usize) > data.len() {
-            return Err(crate::error::UdpSendError::Io(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "GSO segment_size invalid for data length",
-            )));
-        }
-        let mut offset = 0;
-        while offset < data.len() {
-            let end = (offset + segment_size as usize).min(data.len());
-            self.send_to(peer, &data[offset..end])?;
-            offset = end;
-        }
-        Ok(())
     }
 }
 
@@ -7517,27 +6178,19 @@ impl Future for UdpRecvFuture<'_> {
                     let seg = entry.data()[start..end].to_vec();
                     entry.consumed = end as u32;
                     if entry.exhausted() {
-                        let bid = entry.bid_to_release();
-                        #[cfg(has_io_uring)]
-                        if let Some(bid) = bid {
-                            driver.udp_pending_replenish.push((self.udp_index, bid));
+                        if let Some(bid) = entry.bid_to_release() {
+                            driver.release_udp_buf(self.udp_index, bid);
                         }
-                        #[cfg(not(has_io_uring))]
-                        let _ = bid;
                     } else {
                         executor.udp_recv_queues[idx].push_front(entry);
                     }
-                    let _ = &driver;
                     return Poll::Ready((seg, peer));
                 }
                 let bid = entry.bid_to_release();
                 let owned = entry.into_owned();
-                #[cfg(has_io_uring)]
                 if let Some(bid) = bid {
-                    driver.udp_pending_replenish.push((self.udp_index, bid));
+                    driver.release_udp_buf(self.udp_index, bid);
                 }
-                #[cfg(not(has_io_uring))]
-                let _ = (bid, driver);
                 return Poll::Ready(owned);
             }
             // Register as waiter so the CQE handler wakes us. `&mut self` allows
@@ -7612,9 +6265,7 @@ where
 /// receive callback panics. A task that panics in a callback leaves the worker
 /// running, and a lost buffer shrinks the socket's ring for good.
 struct ReleaseUdpBuf<'a> {
-    #[cfg_attr(not(has_io_uring), allow(dead_code))]
     driver: &'a mut ActiveDriver,
-    #[cfg_attr(not(has_io_uring), allow(dead_code))]
     udp_index: u32,
     /// `None` when the entry goes back on the queue, and on mio.
     bid: Option<u16>,
@@ -7636,11 +6287,8 @@ impl<'a> ReleaseUdpBuf<'a> {
 
 impl Drop for ReleaseUdpBuf<'_> {
     fn drop(&mut self) {
-        #[cfg(has_io_uring)]
         if let Some(bid) = self.bid {
-            self.driver
-                .udp_pending_replenish
-                .push((self.udp_index, bid));
+            self.driver.release_udp_buf(self.udp_index, bid);
         }
     }
 }
@@ -7764,11 +6412,7 @@ where
 /// Future returned by [`UdpSendHalf::send_ready()`].
 pub struct UdpSendReadyFuture<'a> {
     /// Mio: whether this future has yielded once (cooperative backoff).
-    #[cfg(not(has_io_uring))]
     yielded: bool,
-    /// Never read on the mio backend — the future resolves immediately
-    /// without looking at any per-socket state.
-    #[cfg_attr(not(has_io_uring), allow(dead_code))]
     udp_index: u32,
     /// Holds the half's borrow: the socket has one send waiter slot.
     _borrow: PhantomData<&'a mut UdpSendHalf>,
@@ -7777,41 +6421,10 @@ pub struct UdpSendReadyFuture<'a> {
 impl Future for UdpSendReadyFuture<'_> {
     type Output = ();
 
-    #[cfg(has_io_uring)]
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        with_state(|driver, executor| {
-            let idx = self.udp_index as usize;
-            // `send_to` needs a socket send slot and a copy-pool slot; either
-            // missing returns `PoolExhausted`. A copy-pool release wakes the
-            // waiter (`wake_capacity_if_released`).
-            if idx < driver.udp_sockets.len()
-                && !driver.udp_sockets[idx].send_freelist.is_empty()
-                && driver.send_copy_pool.free_count() > 0
-            {
-                return Poll::Ready(());
-            }
-            // `&mut self` allows one live future on this half. A dropped future
-            // leaves its task id here, so an overwrite is correct.
-            let task_id = CURRENT_TASK_ID.with(|c| c.get());
-            if idx < executor.udp_send_ready_waiters.len() {
-                executor.udp_send_ready_waiters[idx] = Some(task_id);
-            }
-            pending(cx)
-        })
-    }
-
-    /// Mio backend: sends are synchronous `send_to` calls that never queue.
-    /// Yield once before resolving: the documented retry pattern
-    /// (`PoolExhausted`/`WouldBlock` → `send_ready().await` → retry) would
-    /// otherwise be a hard busy-loop inside a single task poll,
-    /// monopolizing the worker until the kernel drains the socket buffer.
-    #[cfg(not(has_io_uring))]
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        if !self.yielded {
-            self.yielded = true;
-            cx.waker().wake_by_ref();
-            return Poll::Pending;
-        }
-        Poll::Ready(())
+        let udp_index = self.udp_index;
+        with_state(|driver, executor| {
+            driver.poll_udp_send_ready(executor, udp_index, &mut self.yielded, cx)
+        })
     }
 }

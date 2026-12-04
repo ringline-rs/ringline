@@ -21,11 +21,13 @@
 
 use std::io;
 use std::net::SocketAddr;
+use std::task::{Context, Poll};
 
 use crate::buffer::send_copy::SendCopyPool;
 use crate::fs::FileKind;
 use crate::handler::{ConnId, ConnSendState};
 use crate::runtime::DiskIoKey;
+use crate::runtime::Executor;
 use crate::runtime::send_completion::SendId;
 
 /// The driver state both drivers' `DriverCtx` hold, under the same names and
@@ -162,6 +164,29 @@ pub(crate) trait DriverOps<'a> {
     /// call it.
     #[cfg_attr(not(has_io_uring), allow(dead_code))]
     fn send_parts(&mut self, conn: ConnId) -> io::Result<Self::PartsBuilder<'_>>;
+
+    /// Whether a send batch on `conn_index` goes out through
+    /// [`submit_batch_zero_copy`](Self::submit_batch_zero_copy) rather than
+    /// gathered into one copy: a plaintext connection on a driver with zero-copy
+    /// sends. False on the portable driver.
+    fn batch_zero_copy(&self, conn_index: u32) -> bool;
+
+    /// The send-pool slots a [`batch_zero_copy`](Self::batch_zero_copy)
+    /// batch of `parts` takes. The portable driver refuses it with
+    /// [`io::ErrorKind::Unsupported`].
+    fn batch_zero_copy_slots(&self, parts: &[crate::handler::SendPart<'_>]) -> io::Result<usize>;
+
+    /// Submit a [`batch_zero_copy`](Self::batch_zero_copy) batch of `parts`
+    /// on `conn` under `id` through [`send_parts`](Self::send_parts), and
+    /// return how many parts were submitted. Every check runs before a part
+    /// is consumed, so on `Err` `parts` holds every part. The portable driver
+    /// refuses it with [`io::ErrorKind::Unsupported`].
+    fn submit_batch_zero_copy(
+        &mut self,
+        conn: ConnId,
+        parts: &mut Vec<crate::handler::SendPart<'_>>,
+        id: SendId,
+    ) -> io::Result<usize>;
 
     // ── connection lifecycle ────────────────────────────────────────────
 
@@ -320,4 +345,162 @@ pub(crate) trait DriverOps<'a> {
 
     /// Submit a mkdir of `path`, completing `key`.
     fn fs_mkdir(&mut self, path: &std::path::Path, mode: u32, key: DiskIoKey) -> io::Result<()>;
+}
+
+/// The operations `runtime/io.rs` asks of the driver itself, where it holds
+/// `&mut ActiveDriver` rather than a [`DriverOps`] context.
+///
+/// Both drivers implement it (`backend::uring::conn_io`,
+/// `backend::portable::conn_io`), and shared code reaches the one this build
+/// runs through `backend::ActiveDriver`, so every call resolves statically.
+/// An operation only the io_uring driver has (the zero-copy forward, park
+/// offers, sealed TLS output, a provided-ring UDP buffer) is a no-op or
+/// returns its idle value on the portable driver, as listed on each method.
+///
+/// Shared code reaches two other parts of the drivers without this trait,
+/// because both drivers have them under the same name and type, and the build
+/// of each backend checks that:
+///
+/// - the state both drivers hold (`connections`, `accumulators`,
+///   `send_queues`, `send_copy_pool`, `tls_table`, `arrival`,
+///   `send_half_taken`, `recv_half_taken`), read as fields: shared code
+///   borrows several of them at once, which methods taking `&mut self` would
+///   not allow;
+/// - the inherent methods `make_ctx`, `recv_buffered`, `recv_readable`,
+///   `close_connection`, `abort` and `send_idle`. A trait method of the same
+///   name would never be called, since an inherent method takes precedence.
+pub(crate) trait DriverIo {
+    /// Whether `forward_recv_buf` may detach the accumulator inside a reader
+    /// callback, so the callback must be recorded
+    /// (`runtime::io::in_reader_callback`) and the bytes it forwarded read
+    /// back afterwards ([`take_forward_zc_consumed`](Self::take_forward_zc_consumed)).
+    /// False on the portable driver, which forwards by copying.
+    const ZERO_COPY_FORWARD: bool;
+
+    // ── receive ─────────────────────────────────────────────────────────
+
+    /// Whether `conn_index` receives directly into its accumulator (a
+    /// plaintext TCP or Unix connection). The caller checks the generation.
+    fn is_recv_direct(&self, conn_index: u32) -> bool;
+
+    /// Mark a new outbound plaintext connection as receiving directly into
+    /// its accumulator. A no-op on the portable driver, which derives it.
+    fn mark_recv_direct(&mut self, conn_index: u32);
+
+    /// Arm `conn_index`'s receive for a reader that has seen every buffered
+    /// byte (`runtime::io::park_recv`). If the connection closed instead, the
+    /// reader's error is recorded in `executor` and its task woken.
+    fn arm_reader(&mut self, executor: &mut Executor, conn_index: u32, need: Option<usize>);
+
+    /// Bytes a zero-copy `forward_recv_buf` detached from the accumulator
+    /// during the closure that just ran, cleared as it is read. Always 0 on
+    /// the portable driver.
+    fn take_forward_zc_consumed(&mut self, conn_index: u32) -> usize;
+
+    /// `forward_recv_buf` of `data` on `conn`, whose generation the caller
+    /// checked, sent from the detached accumulator under a guard when `data`
+    /// is the whole accumulator inside the connection's reader callback.
+    /// `None` when that path does not apply and the caller copies; always
+    /// `None` on the portable driver.
+    fn forward_recv_buf_zero_copy(
+        &mut self,
+        executor: &mut Executor,
+        conn: ConnId,
+        data: &[u8],
+    ) -> Option<io::Result<crate::runtime::io::SendCompletion>>;
+
+    // ── connection lifecycle ────────────────────────────────────────────
+
+    /// Close `conn_index` once its queued sends drain, sending a TLS
+    /// connection's close_notify first. On the portable driver this is
+    /// `close_connection`, which queues the close_notify itself.
+    fn close_graceful(&mut self, conn_index: u32);
+
+    /// Offer `conn_index`, whose generation the caller checked, for parking
+    /// on another worker. A no-op on the portable driver, which does not
+    /// park.
+    fn offer_for_park(&mut self, conn_index: u32, state: Option<crate::park::ParkState>);
+
+    // ── sends ───────────────────────────────────────────────────────────
+
+    /// Bring the send queues' sealed TLS output up to date. A no-op on the
+    /// portable driver, which holds no sealed output.
+    fn sync_sealed_output(&mut self, executor: &mut Executor);
+
+    /// Whether sealed TLS output waits on `conn_index`. False on the portable
+    /// driver.
+    fn sealed_output_waiting(&self, conn_index: u32) -> bool;
+
+    /// Whether `conn_index`'s TLS close_notify is queued, after which sends
+    /// are refused.
+    fn close_notify_queued(&self, conn_index: u32) -> bool;
+
+    /// An error the driver recorded for `conn_index` of `generation` outside
+    /// the executor's receive errors: on io_uring, the error a hangup peek
+    /// took from the socket, or the failed send's error while the connection
+    /// reads its socket before closing. `None` on the portable driver.
+    fn recorded_conn_error(&self, conn_index: u32, generation: u32) -> Option<io::Error>;
+
+    // ── writable and send buffer size ───────────────────────────────────
+
+    /// Register `task` as the task a `writable` future on `conn_index` waits
+    /// in. On io_uring `blocked` says whether it waits for queued and
+    /// waiting sends rather than on the socket.
+    fn register_writable(&mut self, conn_index: u32, task: u32, blocked: bool);
+
+    /// Clear `conn_index`'s `writable` registration and event while they are
+    /// still `task`'s. The caller checks the generation.
+    fn clear_writable(&mut self, conn_index: u32, task: Option<u32>);
+
+    /// The body of `WritableFuture::poll` after its refusal check.
+    fn poll_writable(
+        &mut self,
+        executor: &mut Executor,
+        fut: &mut crate::runtime::io::WritableFuture,
+        task: u32,
+        cx: &Context<'_>,
+    ) -> Poll<io::Result<()>>;
+
+    /// The body of `SendBufferSize::poll` after its refusal check.
+    fn poll_send_buffer_size(
+        &mut self,
+        conn_index: u32,
+        generation: u32,
+        submitted: &mut bool,
+        task: u32,
+        cx: &Context<'_>,
+    ) -> Poll<io::Result<usize>>;
+
+    /// A `send_buffer_size` future is refused: clear what its submit
+    /// registered, if the driver clears it here.
+    fn send_buffer_size_refused(&mut self, conn_index: u32, generation: u32, submitted: &mut bool);
+
+    /// A `send_buffer_size` future that submitted is dropped.
+    fn send_buffer_size_dropped(&mut self, conn_index: u32, generation: u32);
+
+    // ── UDP ─────────────────────────────────────────────────────────────
+
+    /// Send `data` to `peer` on socket `udp_index`, in `segment_size`
+    /// datagrams when it is set.
+    fn udp_send(
+        &mut self,
+        udp_index: u32,
+        peer: SocketAddr,
+        data: &[u8],
+        segment_size: Option<u16>,
+    ) -> Result<(), crate::error::UdpSendError>;
+
+    /// Return a received datagram's provided buffer `bid` to socket
+    /// `udp_index`'s ring. The portable driver hands out no such buffer.
+    fn release_udp_buf(&mut self, udp_index: u32, bid: u16);
+
+    /// The body of `UdpSendReadyFuture::poll`. `yielded` is the future's own
+    /// state, which only the portable driver uses.
+    fn poll_udp_send_ready(
+        &mut self,
+        executor: &mut Executor,
+        udp_index: u32,
+        yielded: &mut bool,
+        cx: &Context<'_>,
+    ) -> Poll<()>;
 }
