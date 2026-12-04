@@ -1,5 +1,5 @@
 # A connected UDP socket on io_uring delivers a zero-length datagram
-# (RINGLINE-45: L9 of docs/journal/2026-11-send-recv-paradigms-audit.md).
+# (RINGLINE-45; found in the review of #1056).
 #
 # Runs clippy (all targets; the workspace without ringline-bench; the stub
 # engine), the new lib tests, the udp integration test, the whole ringline
@@ -16,7 +16,7 @@
 #     --description-file desc.md --output-format short)
 #   git diff <ref>..HEAD > change.patch
 #   systemslab artifact upload change.patch --context "$CTX"
-#   systemslab submit experiments/udp-rearm-errno-verify.toml --context "$CTX" \
+#   systemslab submit experiments/udp-zero-length-verify.toml --context "$CTX" \
 #     -p image=<image> -p ref=<commit on {repo}> -p patch_artifact=<artifact id>
 
 name = "udp zero-length datagram on {image}"

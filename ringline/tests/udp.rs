@@ -3337,8 +3337,7 @@ impl AsyncEventHandler for EmptyDatagramRecorder {
 
 /// A connected socket receives a zero-length datagram from its peer, and
 /// the datagram after it. On io_uring a connected socket's `RECV` completes
-/// with 0 for an empty datagram, which used to be re-armed past without
-/// delivering it.
+/// with 0 for an empty datagram.
 #[test]
 fn udp_connected_receives_a_zero_length_datagram() {
     let _guard = UDP_SLOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
