@@ -2001,7 +2001,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   of a 2048 × 64 KiB pool made 32 MiB resident, and 2 MiB under THP
   `never` (Linux 6.12); the cost is per worker. A pool that
   `prefault_buffers` does not prefault is now advised `MADV_NOHUGEPAGE`. A
-  prefaulted pool, resident in full either way, keeps huge pages.
+  prefaulted pool, resident in full either way, keeps huge pages. On Unix the
+  pool is an anonymous mapping of its own, so the advice covers no other
+  memory, and a pool that is not prefaulted has no resident page until a
+  send writes it (#1059). Every 0.6 release allocated the pool with
+  `vec![0; n]`. Once glibc has freed a mapped allocation of at most 32 MiB,
+  it serves smaller ones from its heap, and `calloc` then writes the recycled memory,
+  so the default 16 MiB pool could be resident at creation.
 - A connection slot no longer holds a recv accumulator allocation while no
   connection uses it (#935). Every 0.6 release allocated an accumulator for
   every slot at startup, `recv_accumulator_capacity` bytes on io_uring and

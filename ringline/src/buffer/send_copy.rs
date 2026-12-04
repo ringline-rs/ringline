@@ -1,3 +1,4 @@
+use crate::buffer::pool_memory::PoolMemory;
 use crate::runtime::send_completion::SendId;
 
 /// The connection a pool slot is charged to, as its index and generation.
@@ -89,7 +90,7 @@ pub enum ReserveError {
 /// When `send()` is called, the data is copied into a pool slot so the SQE
 /// points to memory owned by the library. The slot is released on the Send CQE.
 pub struct SendCopyPool {
-    backing: Vec<u8>,
+    backing: PoolMemory,
     slot_size: u32,
     count: u16,
     free_list: Vec<u16>,
@@ -141,13 +142,13 @@ impl SendCopyPool {
     /// the kernel can read it after the driver is gone. Called at worker exit,
     /// when the bound on waiting has run out.
     pub fn leak_backing(&mut self) {
-        std::mem::forget(std::mem::take(&mut self.backing));
+        self.backing.leak();
     }
 
     /// Create a new pool with `count` slots, each `slot_size` bytes.
     pub fn new(count: u16, slot_size: u32) -> Self {
         let total = count as usize * slot_size as usize;
-        let backing = vec![0u8; total];
+        let backing = PoolMemory::new(total);
         let free_list: Vec<u16> = (0..count).rev().collect();
         let n = count as usize;
         SendCopyPool {
@@ -348,7 +349,7 @@ impl SendCopyPool {
     /// [`crate::buffer::prefault`] for why, and why it must run on the worker
     /// thread that owns the pool.
     pub(crate) fn prefault(&mut self) {
-        crate::buffer::prefault::prefault(&mut self.backing);
+        crate::buffer::prefault::prefault(self.backing.as_mut_slice());
     }
 
     /// Advise the kernel not to back the pool with transparent huge pages,
@@ -356,7 +357,7 @@ impl SendCopyPool {
     /// when they do not prefault. See
     /// [`crate::buffer::prefault::no_huge_pages`].
     pub(crate) fn no_huge_pages(&mut self) {
-        crate::buffer::prefault::no_huge_pages(&mut self.backing);
+        crate::buffer::prefault::no_huge_pages(self.backing.as_mut_slice());
     }
 
     /// An address in the middle of the pool's memory. Test-only.
@@ -382,7 +383,7 @@ impl SendCopyPool {
     /// The caller has checked `data.len() <= slot_size`.
     fn fill_slot(&mut self, idx: u16, data: &[u8]) -> (u16, *const u8, u32) {
         let offset = idx as usize * self.slot_size as usize;
-        self.backing[offset..offset + data.len()].copy_from_slice(data);
+        self.backing.as_mut_slice()[offset..offset + data.len()].copy_from_slice(data);
         let ptr = self.backing.as_ptr().wrapping_add(offset);
         self.slot_offset[idx as usize] = 0;
         self.slot_remaining[idx as usize] = data.len() as u32;
@@ -424,7 +425,8 @@ impl SendCopyPool {
         let mut dest_offset = 0;
         for &(ptr, len) in parts {
             let src = unsafe { std::slice::from_raw_parts(ptr, len) };
-            self.backing[base + dest_offset..base + dest_offset + len].copy_from_slice(src);
+            self.backing.as_mut_slice()[base + dest_offset..base + dest_offset + len]
+                .copy_from_slice(src);
             dest_offset += len;
         }
         let out_ptr = self.backing.as_ptr().wrapping_add(base);
@@ -1493,6 +1495,44 @@ mod tests {
 #[cfg(all(test, target_os = "linux"))]
 mod prefault_tests {
     use super::*;
+
+    /// Pages of `[ptr, ptr + len)` that `mincore` reports resident.
+    fn resident_pages(ptr: usize, len: usize) -> usize {
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        let mut vec = vec![0u8; len.div_ceil(page)];
+        // SAFETY: `ptr` is page-aligned, the range lies inside live memory of
+        // this process, and `vec` has one byte per page.
+        let rc = unsafe { libc::mincore(ptr as *mut libc::c_void, len, vec.as_mut_ptr()) };
+        assert_eq!(rc, 0, "mincore: {}", std::io::Error::last_os_error());
+        vec.iter().filter(|b| *b & 1 == 1).count()
+    }
+
+    /// With prefault off, no page of the pool is resident before first use,
+    /// even after the allocator holds recycled, dirty memory of the pool's
+    /// size (#950). `vec![0; n]` over such memory writes every page.
+    #[test]
+    fn a_new_pool_is_not_resident_before_first_use() {
+        // Freeing a mapped 24 MiB allocation raises glibc's dynamic mmap
+        // threshold above the pool's size (a free above 32 MiB would not);
+        // the freed, written 16 MiB is then heap for a `calloc` to recycle.
+        for size in [24usize << 20, 16 << 20] {
+            let mut v = vec![0u8; size];
+            v.iter_mut().for_each(|b| *b = 1);
+            drop(v);
+        }
+        let pool = SendCopyPool::new(256, 64 * 1024); // 16 MiB
+        // `mincore` takes a page-aligned address; a heap allocation does not
+        // start on a page. Check the whole pages inside the pool.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        let base = pool.backing.as_ptr() as usize;
+        let start = base.next_multiple_of(page);
+        let end = (base + pool.backing.len()) / page * page;
+        assert_eq!(
+            resident_pages(start, end - start),
+            0,
+            "pages resident at creation"
+        );
+    }
 
     /// The pool's `prefault` must make *its own* backing resident.
     ///
