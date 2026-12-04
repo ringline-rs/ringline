@@ -3,8 +3,11 @@
 # RecvReadyFuture ignores bytes a direct receive holds.
 #
 # Builds on io_uring, runs clippy (all targets; workspace without
-# ringline-bench; stub engine), the two new lib tests, the whole ringline lib
-# suite, then two mutations, each of which must make the new tests fail:
+# ringline-bench; stub engine), the two new lib tests and
+# `recv_ready_waits_for_the_bytes_a_direct_receive_holds` in
+# `tests/recv_direct.rs`, the whole ringline lib suite and every ringline
+# integration test, then two mutations, each of which must make the new tests
+# fail:
 #
 #   M1 recv_ready counts held bytes (recv_readable -> recv_buffered)
 #   M2 send_ready ignores the copy pool (drops the free_count check)
@@ -40,7 +43,7 @@ boot_timeout = 600
 payload_timeout = 5400
 upload = true
 inputs = [{ artifact = "{patch_artifact}", name = "change.patch", dest = "/home/anvil" }]
-artifacts = ["/home/anvil/run.log", "/home/anvil/unit.out", "/home/anvil/lib.out", "/home/anvil/clippy.out"]
+artifacts = ["/home/anvil/run.log", "/home/anvil/unit.out", "/home/anvil/lib.out", "/home/anvil/int.out", "/home/anvil/clippy.out"]
 payload = '''
 set -o pipefail
 echo 1 > /home/anvil/status
@@ -96,10 +99,20 @@ echo 1 > /home/anvil/status
   echo "RESULT unit_rc=$unit_rc"
   grep -E "^test |test result|panicked" /home/anvil/unit.out
 
+  cargo test --locked -p ringline --test recv_direct recv_ready_waits > /home/anvil/int1.out 2>&1
+  int1_rc=$?
+  echo "RESULT recv_direct_ready_rc=$int1_rc"
+  grep -E "^test |test result|panicked|left:|right:" /home/anvil/int1.out
+
   cargo test --locked -p ringline --lib > /home/anvil/lib.out 2>&1
   lib_rc=$?
   echo "RESULT lib_rc=$lib_rc"
   grep -E "FAILED|failed|test result|panicked" /home/anvil/lib.out | tail -40
+
+  cargo test --locked -p ringline --test '*' > /home/anvil/int.out 2>&1
+  int_rc=$?
+  echo "RESULT integration_rc=$int_rc"
+  grep -E "FAILED|panicked|left:|right:" /home/anvil/int.out | head -40
 
   mutate() {
     name=$1; file=$2; expr=$3
@@ -109,12 +122,17 @@ echo 1 > /home/anvil/status
     cargo test --locked -p ringline --lib -- recv_ready_ignores udp_send_ready_waits > /home/anvil/mut-$name.out 2>&1
     echo "RESULT mutation=$name rc=$?"
     grep -E "FAILED|test result|error\[" /home/anvil/mut-$name.out | head -20
+    if [ "$name" = M1 ]; then
+      cargo test --locked -p ringline --test recv_direct recv_ready_waits > /home/anvil/mut-$name-int.out 2>&1
+      echo "RESULT mutation=$name-int rc=$?"
+      grep -E "FAILED|test result|left:|error\[" /home/anvil/mut-$name-int.out | head -10
+    fi
     cp /tmp/mut.orig $file
   }
   mutate M1 ringline/src/runtime/io.rs 's/driver\.recv_readable\(self\.conn_index\)/driver.recv_buffered(self.conn_index)/'
   mutate M2 ringline/src/runtime/io.rs 's/\n\s*&& driver\.send_copy_pool\.free_count\(\) > 0//'
 
-  [ $clippy_rc -eq 0 ] && [ $clippy2_rc -eq 0 ] && [ $clippy3_rc -eq 0 ] && [ $unit_rc -eq 0 ] && [ $lib_rc -eq 0 ] && echo 0 > /home/anvil/status
+  [ $clippy_rc -eq 0 ] && [ $clippy2_rc -eq 0 ] && [ $clippy3_rc -eq 0 ] && [ $unit_rc -eq 0 ] && [ $int1_rc -eq 0 ] && [ $lib_rc -eq 0 ] && [ $int_rc -eq 0 ] && echo 0 > /home/anvil/status
 } 2>&1 | tee /home/anvil/run.log
 exit "$(cat /home/anvil/status)"
 '''
