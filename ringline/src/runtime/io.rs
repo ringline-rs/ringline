@@ -19,6 +19,7 @@ use crate::runtime::send_completion::{Admit, PoolView, SendAdmissionOrder, SendI
 use crate::runtime::task::TaskId;
 use crate::runtime::waker::{STANDALONE_BIT, pending};
 use crate::runtime::{CURRENT_TASK_ID, Executor, IoResult};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
 /// Result of a parse closure passed to [`Connection::with_data`] or
 /// [`Connection::with_bytes`].
@@ -1255,10 +1256,22 @@ impl ConnCtx {
                 return None;
             }
             let len = data.len();
-            let result = {
+            #[cfg(has_io_uring)]
+            let conn_index = self.conn_index;
+            let result = match catch_unwind(AssertUnwindSafe(|| {
                 #[cfg(has_io_uring)]
-                let _cb = ReaderCallback::enter(self.conn_index);
+                let _cb = ReaderCallback::enter(conn_index);
                 f(data)
+            })) {
+                Ok(result) => result,
+                Err(panic) => {
+                    // A forward inside the closure recorded a count for this
+                    // call's consume; clear it, or the next read consumes
+                    // less than its closure reports (PL9).
+                    #[cfg(has_io_uring)]
+                    take_forward_zc_consumed(driver, conn_index);
+                    resume_unwind(panic)
+                }
             };
             #[cfg(has_io_uring)]
             let forwarded = take_forward_zc_consumed(driver, self.conn_index);
@@ -2356,10 +2369,18 @@ impl<F: FnMut(&[u8]) -> ParseResult + Unpin> WithDataFuture<'_, F> {
         let cb_conn = self.conn_index;
         let len = data.len();
         let f = self.f.as_mut().expect("WithDataFuture polled after Ready");
-        let result = {
+        let result = match catch_unwind(AssertUnwindSafe(|| {
             #[cfg(has_io_uring)]
             let _cb = ReaderCallback::enter(cb_conn);
             f(data)
+        })) {
+            Ok(result) => result,
+            Err(panic) => {
+                // As in `try_with_data`: clear a forward's count (PL9).
+                #[cfg(has_io_uring)]
+                take_forward_zc_consumed(driver, cb_conn);
+                resume_unwind(panic)
+            }
         };
         let result = clamp_consumed(result, len);
         #[cfg(has_io_uring)]
@@ -2539,10 +2560,19 @@ impl<F: FnMut(Bytes) -> ParseResult + Unpin> WithBytesFuture<'_, F> {
         let cb_conn = self.conn_index;
         let f = self.f.as_mut().expect("WithBytesFuture polled after Ready");
         // clone is an O(1) Bytes refcount bump; the original `frozen` is retained for the prepend calls below.
-        let result = {
+        let result = match catch_unwind(AssertUnwindSafe(|| {
             #[cfg(has_io_uring)]
             let _cb = ReaderCallback::enter(cb_conn);
             f(frozen.clone())
+        })) {
+            Ok(result) => result,
+            Err(panic) => {
+                // The bytes are out of the accumulator while the callback
+                // runs. Put them back before the panic continues, so a later
+                // read on the connection sees them (PL9).
+                driver.accumulators.put_back(self.conn_index, frozen);
+                resume_unwind(panic)
+            }
         };
         let result = clamp_consumed(result, len);
 

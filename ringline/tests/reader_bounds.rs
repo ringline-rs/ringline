@@ -131,7 +131,6 @@ async fn first_read(rx: &mut RecvHalf, tx: &mut ringline::SendHalf, mode: u8) ->
             })
             .await;
             assert!(caught.is_err(), "the callback did not panic");
-            drop(fut);
             // The bytes the panicking callback was shown are still buffered.
             read_exact(rx, 5).await.len()
         }
