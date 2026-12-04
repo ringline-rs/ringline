@@ -3815,6 +3815,10 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             return;
         }
         self.driver.capacity_released = false;
+        // A pool slot may have come back for a task parked in `send_ready`.
+        for udp_index in 0..self.executor.udp_send_ready_waiters.len() {
+            self.executor.wake_udp_send_ready(udp_index as u32);
+        }
         let mut serve = Vec::new();
         loop {
             let driver = &self.driver;
@@ -15308,6 +15312,55 @@ mod tests {
             el.executor.udp_send_ready_waiters[0].is_none(),
             "send_ready waiter not cleared after CQE"
         );
+    }
+
+    /// `send_ready` waits for a copy-pool slot as well as a socket send slot,
+    /// since `send_to` returns `PoolExhausted` without one, and a pool
+    /// release wakes it.
+    #[test]
+    fn udp_send_ready_waits_for_a_copy_pool_slot() {
+        let mut cfg = test_config();
+        cfg.udp_bind = vec!["127.0.0.1:0".parse().unwrap()];
+        let mut el = make_test_loop_with_config(cfg);
+        assert!(!el.driver.udp_sockets[0].send_freelist.is_empty());
+        let mut held = exhaust_send_pool(&mut el);
+
+        let mut sock = crate::runtime::io::UdpSocket::new(0);
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        let mut fut = std::pin::pin!(sock.send_ready());
+        let polled = with_driver_state(&mut el, || fut.as_mut().poll(&mut cx));
+        assert!(polled.is_pending(), "no copy-pool slot is free");
+        assert!(el.executor.udp_send_ready_waiters[0].is_some());
+
+        el.release_pool_slot(held.pop().unwrap());
+        el.wake_capacity_if_released();
+        assert!(
+            el.executor.udp_send_ready_waiters[0].is_none(),
+            "a pool release wakes the waiter"
+        );
+        let polled = with_driver_state(&mut el, || fut.as_mut().poll(&mut cx));
+        assert!(polled.is_ready(), "a pool slot is free");
+    }
+
+    /// `recv_ready` does not resolve on bytes a direct receive holds
+    /// (`recv_direct_held`): a read cannot take them until it completes.
+    #[test]
+    fn recv_ready_ignores_bytes_a_direct_receive_holds() {
+        let mut el = make_test_loop();
+        let conn_index = accept_connection(&mut el);
+        el.driver
+            .connections
+            .get_mut(conn_index)
+            .unwrap()
+            .recv_direct_held = 5;
+        let generation = el.driver.connections.generation(conn_index);
+        let ctx = ConnCtx::new(conn_index, generation);
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        let mut fut = std::pin::pin!(ctx.recv_ready());
+        let polled = with_driver_state(&mut el, || fut.as_mut().poll(&mut cx));
+        assert!(polled.is_pending(), "held bytes are not readable");
     }
 
     #[test]

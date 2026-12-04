@@ -3357,6 +3357,38 @@ mod tests {
         );
     }
 
+    /// `recv_ready` does not resolve on bytes an armed `Recv`'s buffer holds
+    /// (`BackendConn::held`): a read cannot take them until the receive
+    /// completes. It resolves once they are in the accumulator.
+    #[test]
+    fn recv_ready_ignores_bytes_an_in_flight_receive_holds() {
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, mut client) = attach_backend_conn(&mut el.driver);
+        let ctx = ConnCtx::new(conn_index, el.driver.connections.generation(conn_index));
+        el.driver.backend_conns[conn_index as usize].held = 5;
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        let mut fut = std::pin::pin!(ctx.recv_ready());
+        assert!(
+            in_poll(&mut el, || fut.as_mut().poll(&mut cx)).is_pending(),
+            "held bytes are not readable"
+        );
+        el.driver.backend_conns[conn_index as usize].held = 0;
+        read_in_batch(
+            &mut el,
+            &mut client,
+            conn_index,
+            b"hello",
+            crate::recv::arrival::monotonic_ns(),
+        );
+        let mut fut = std::pin::pin!(ctx.recv_ready());
+        assert!(
+            in_poll(&mut el, || fut.as_mut().poll(&mut cx)).is_ready(),
+            "accumulated bytes are readable"
+        );
+    }
+
     /// `finish_close` empties the slot's arrival log.
     #[test]
     fn a_closed_slot_releases_its_arrival_log() {
