@@ -267,7 +267,7 @@ fn h2_nginx_rejects_untrusted_certificate() {
     });
     let e = r.expect_err("connected without trusting the CA");
     assert!(
-        e.contains("UnknownIssuer") || e.to_lowercase().contains("certificate"),
+        e.contains("UnknownIssuer"),
         "the connect failed for another reason: {e}"
     );
 }

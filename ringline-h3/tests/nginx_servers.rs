@@ -76,5 +76,5 @@ fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
 
 /// Whether `text` reports a certificate the client does not trust.
 fn names_untrusted_certificate(text: &str) -> bool {
-    text.contains("UnknownIssuer") || text.to_lowercase().contains("certificate")
+    text.contains("UnknownIssuer")
 }
