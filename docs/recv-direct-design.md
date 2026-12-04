@@ -746,9 +746,9 @@ buffered), `POLL_FIRST` (of `ARMED`, receives armed with
     `ConnectionReset`.
   - A plaintext `connect` is direct; every refusal listed above, and a
     `with_data` read on the same connection afterwards.
-  - `recv_ready` resolves at once when a read gave up with part of a message
-    held in the buffer of an armed receive (fails when `recv_buffered` does
-    not count `recv_direct_held`).
+  - `recv_ready` does not resolve while a read that gave up has left part of
+    a message in the buffer of an armed receive, and resolves once the peer
+    sends the rest (fails when `recv_ready` counts `recv_direct_held`).
   - `ConnStream` `read_exact` and `fill_buf` on a direct connection (fail
     when they park without `park_recv`).
   - A `connect_unix` connection is direct and reads what its peer wrote.
