@@ -15,9 +15,9 @@ name=${NGINX_CONTAINER:-ringline-nginx}
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
     -keyout "$dir/key.pem" -out "$dir/cert.pem" -days 2 -subj /CN=localhost \
     -addext subjectAltName=DNS:localhost,IP:127.0.0.1 \
-    -addext basicConstraints=critical,CA:FALSE >/dev/null 2>&1
+    -addext basicConstraints=critical,CA:FALSE >/dev/null
 head -c $((1 << 20)) /dev/zero | tr '\0' 'x' > "$dir/large"
-# The container's nginx user must be able to read the key.
+# nginx's worker runs as the image's nginx user and serves /srv/large.
 chmod 644 "$dir/key.pem" "$dir/cert.pem" "$dir/large"
 
 docker rm -f "$name" >/dev/null 2>&1 || true

@@ -782,8 +782,9 @@ impl Drop for H2StreamingResponse<'_> {
 #[cfg(test)]
 mod tests {
     //! Unit tests for the I/O-free helpers and `PendingStream` state
-    //! machine. The full pump loop is exercised by the public-servers
-    //! integration tests (`tests/public_servers.rs`).
+    //! machine. The integration tests run the full pump loop
+    //! (`tests/nginx_servers.rs` and `tests/h2_plaintext.rs` on every pull
+    //! request, `tests/public_servers.rs` nightly).
 
     use super::*;
 

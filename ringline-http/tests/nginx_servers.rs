@@ -4,8 +4,7 @@
 //! These tests are `#[ignore]` because they need that server. Start it with
 //! `.github/nginx/run.sh`, then run:
 //!
-//!   RINGLINE_TEST_NGINX_ADDR=127.0.0.1:8443 RINGLINE_TEST_NGINX_HOST=localhost \
-//!   RINGLINE_TEST_NGINX_CA=<dir printed by run.sh>/cert.pem \
+//!   set -a; eval "$(.github/nginx/run.sh)"; set +a
 //!   cargo test -p ringline-http --test nginx_servers -- --ignored --nocapture
 
 mod common;
@@ -266,5 +265,9 @@ fn h2_nginx_rejects_untrusted_certificate() {
             }
         })
     });
-    assert!(r.is_err(), "connected without trusting the CA");
+    let e = r.expect_err("connected without trusting the CA");
+    assert!(
+        e.contains("UnknownIssuer") || e.to_lowercase().contains("certificate"),
+        "the connect failed for another reason: {e}"
+    );
 }

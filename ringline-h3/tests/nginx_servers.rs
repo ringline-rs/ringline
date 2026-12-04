@@ -4,8 +4,7 @@
 //! These tests are `#[ignore]` because they need that server. Start it with
 //! `.github/nginx/run.sh`, then run:
 //!
-//!   RINGLINE_TEST_NGINX_ADDR=127.0.0.1:8443 RINGLINE_TEST_NGINX_HOST=localhost \
-//!   RINGLINE_TEST_NGINX_CA=<dir printed by run.sh>/cert.pem \
+//!   set -a; eval "$(.github/nginx/run.sh)"; set +a
 //!   cargo test -p ringline-h3 --test nginx_servers -- --ignored --nocapture
 
 mod support;
@@ -59,5 +58,23 @@ fn h3_nginx_rejects_untrusted_certificate() {
     let r = std::panic::catch_unwind(|| {
         QuicClient::connect(n.addr, &n.host, support::public_roots());
     });
-    assert!(r.is_err(), "handshake succeeded without trusting the CA");
+    let p = r.expect_err("handshake succeeded without trusting the CA");
+    let text = panic_text(&*p);
+    assert!(
+        names_untrusted_certificate(&text),
+        "the handshake failed for another reason: {text}"
+    );
+}
+
+/// The message of a caught panic.
+fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
+    p.downcast_ref::<String>()
+        .cloned()
+        .or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()))
+        .unwrap_or_default()
+}
+
+/// Whether `text` reports a certificate the client does not trust.
+fn names_untrusted_certificate(text: &str) -> bool {
+    text.contains("UnknownIssuer") || text.to_lowercase().contains("certificate")
 }

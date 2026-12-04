@@ -186,8 +186,12 @@ impl QuicClient {
             }
 
             while let Some(event) = self.conn.poll() {
-                if matches!(event, Event::Connected) {
-                    return;
+                match event {
+                    Event::Connected => return,
+                    Event::ConnectionLost { reason } => {
+                        panic!("QUIC connection lost during handshake: {reason}")
+                    }
+                    _ => {}
                 }
             }
 
