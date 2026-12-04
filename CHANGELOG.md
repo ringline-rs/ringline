@@ -1846,7 +1846,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   the worker retried it only after some other event woke it, so a peer's FIN
   or reset on that connection could go unseen while nothing else happened.
   The owed push now bounds the worker's wait under the same backoff as the
-  other refused pushes. Not in a release. (#PRNUM)
+  other refused pushes. Not in a release. (#1055)
 
 - A connect whose setup failed with an operating-system error resolved to
   an `io::Error` of kind `Other` wrapping a `ringline::Error::Io`. It now
