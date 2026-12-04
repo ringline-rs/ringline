@@ -15,7 +15,8 @@ mod imp {
         len: usize,
     }
 
-    // SAFETY: the mapping is owned by this value and reached only through it.
+    // SAFETY: the mapping belongs to the process, not to a thread; this value
+    // owns it as a `Vec<u8>` owns its buffer.
     unsafe impl Send for PoolMemory {}
 
     impl PoolMemory {

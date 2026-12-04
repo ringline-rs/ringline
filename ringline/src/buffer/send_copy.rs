@@ -1500,8 +1500,8 @@ mod prefault_tests {
     fn resident_pages(ptr: usize, len: usize) -> usize {
         let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
         let mut vec = vec![0u8; len.div_ceil(page)];
-        // SAFETY: the range lies inside live memory of this process; `vec`
-        // has one byte per page.
+        // SAFETY: `ptr` is page-aligned, the range lies inside live memory of
+        // this process, and `vec` has one byte per page.
         let rc = unsafe { libc::mincore(ptr as *mut libc::c_void, len, vec.as_mut_ptr()) };
         assert_eq!(rc, 0, "mincore: {}", std::io::Error::last_os_error());
         vec.iter().filter(|b| *b & 1 == 1).count()
@@ -1512,17 +1512,26 @@ mod prefault_tests {
     /// size (#950). `vec![0; n]` over such memory writes every page.
     #[test]
     fn a_new_pool_is_not_resident_before_first_use() {
-        // Raise glibc's dynamic mmap threshold above the pool's size, then
-        // leave freed, written heap behind for a `calloc` to recycle.
-        for size in [48usize << 20, 24 << 20, 16 << 20] {
+        // Freeing a mapped 24 MiB allocation raises glibc's dynamic mmap
+        // threshold above the pool's size (a free above 32 MiB would not);
+        // the freed, written 16 MiB is then heap for a `calloc` to recycle.
+        for size in [24usize << 20, 16 << 20] {
             let mut v = vec![0u8; size];
             v.iter_mut().for_each(|b| *b = 1);
             drop(v);
         }
         let pool = SendCopyPool::new(256, 64 * 1024); // 16 MiB
+        // `mincore` takes a page-aligned address; a heap allocation does not
+        // start on a page. Check the whole pages inside the pool.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
         let base = pool.backing.as_ptr() as usize;
-        let len = pool.backing.len();
-        assert_eq!(resident_pages(base, len), 0, "pages resident at creation");
+        let start = base.next_multiple_of(page);
+        let end = (base + pool.backing.len()) / page * page;
+        assert_eq!(
+            resident_pages(start, end - start),
+            0,
+            "pages resident at creation"
+        );
     }
 
     /// The pool's `prefault` must make *its own* backing resident.

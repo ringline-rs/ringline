@@ -2004,9 +2004,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   prefaulted pool, resident in full either way, keeps huge pages. On Unix the
   pool is an anonymous mapping of its own, so the advice covers no other
   memory, and a pool that is not prefaulted has no resident page until a
-  send writes it (#1059). Every 0.6 release took the pool from the heap,
-  where a 16 MiB pool allocated over freed memory could be written, and so
-  resident, at creation.
+  send writes it (#1059). Every 0.6 release allocated the pool with
+  `vec![0; n]`. glibc serves an allocation below 32 MiB from its heap after
+  freeing a larger mapped one, and `calloc` then writes the recycled memory,
+  so the default 16 MiB pool could be resident at creation.
 - A connection slot no longer holds a recv accumulator allocation while no
   connection uses it (#935). Every 0.6 release allocated an accumulator for
   every slot at startup, `recv_accumulator_capacity` bytes on io_uring and
