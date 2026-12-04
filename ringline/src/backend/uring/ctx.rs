@@ -1100,6 +1100,41 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
         Ok(SendBuilder::new(self, conn))
     }
 
+    /// A plaintext connection's batch goes through `SendBuilder`; a TLS
+    /// connection's is copied and encrypted.
+    #[inline]
+    fn batch_zero_copy(&self, conn_index: u32) -> bool {
+        // SAFETY: read-only probe; see the `tls_table` field's contract.
+        self.core.tls_table.is_null() || !unsafe { (*self.core.tls_table).has(conn_index) }
+    }
+
+    fn batch_zero_copy_slots(&self, parts: &[SendPart<'_>]) -> io::Result<usize> {
+        self.batch_plain_slots(parts)
+    }
+
+    fn submit_batch_zero_copy(
+        &mut self,
+        conn: ConnId,
+        parts: &mut Vec<SendPart<'_>>,
+        id: crate::runtime::send_completion::SendId,
+    ) -> io::Result<usize> {
+        self.batch_plain_ready(conn, parts)?;
+        let n = parts.len();
+        let mut builder = self.send_parts(conn)?;
+        for part in parts.drain(..) {
+            builder = match part {
+                SendPart::Copy(data) => builder.copy(data),
+                SendPart::Guard(guard) => builder.guard(guard),
+            };
+        }
+        let submitted = builder.submit_awaited(id);
+        debug_assert!(
+            submitted.is_ok(),
+            "batch_plain_ready passed a batch that submit refused: {submitted:?}"
+        );
+        submitted.map(|()| n)
+    }
+
     /// Close a connection.
     ///
     /// The close is serialized behind the connection's outstanding work:

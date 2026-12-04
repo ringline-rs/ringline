@@ -1,0 +1,653 @@
+//! The portable driver's side of `runtime/io.rs`: its `DriverIo` impl, and
+//! the connection operations whose form differs on this driver (a forward
+//! the event loop relays, a scatter-gather send builder that copies).
+
+use std::future::Future;
+use std::io;
+use std::marker::PhantomData;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
+use super::driver::Driver;
+use crate::driver_ops::{DriverIo, DriverOps as _};
+use crate::handler::ConnId;
+use crate::runtime::CURRENT_TASK_ID;
+use crate::runtime::Executor;
+use crate::runtime::io::{
+    AsyncSendBuilder, BatchAdmission, ConnCtx, SendCompletion, WritableFuture, send_ctx,
+    try_with_state, with_state, worker_exited, writable_error,
+};
+use crate::runtime::waker::pending;
+
+impl ConnCtx {
+    /// See [`RecvHalf::forward_to_conn`](crate::RecvHalf::forward_to_conn).
+    pub(crate) fn forward_to<'a>(
+        &self,
+        sink_index: u32,
+        sink_generation: u32,
+        len: usize,
+    ) -> ForwardFuture<'a> {
+        let source = self.conn_index;
+        let generation = self.generation;
+        let armed = try_with_state(|driver, executor| {
+            let src = source as usize;
+            if driver.connections.generation(source) != generation
+                || driver.connections.generation(sink_index) != sink_generation
+            {
+                return Err(libc::EPIPE);
+            }
+            // Returned, not asserted: `EBUSY` is a documented error of this
+            // function, and a `debug_assert` here made that documented path
+            // unreachable in every debug build — which is every test run and
+            // all of CI. A caller matching on EBUSY worked in release and
+            // panicked under test.
+            if driver.forward_conn[src].is_some() {
+                return Err(libc::EBUSY);
+            }
+            // A forward writes bytes onto the sink as they are — nothing on
+            // this path encrypts. Queuing plaintext on a TLS connection would
+            // put it on the wire in the clear, so refuse rather than do it.
+            if driver.tls_table.as_ref().is_some_and(|t| t.has(sink_index)) {
+                return Err(libc::EPROTOTYPE);
+            }
+            driver.forward_conn[src] = Some(crate::backend::portable::driver::MioForwardState {
+                sink_index,
+                sink_generation,
+                len: len as u64,
+                forwarded: 0,
+            });
+            driver.forward_feeder[sink_index as usize] = Some(source);
+            // A forward that ended with its slot's previous occupant may have
+            // left a result nobody took; it is not this forward's.
+            driver.forward_done[src] = None;
+
+            // Bytes the connection already received but the handler never
+            // consumed are part of the forward, as on io_uring, where the
+            // forward sends from the accumulator. This
+            // also settles a forward that is satisfied on the spot (`len == 0`,
+            // or the accumulator already covered it), which must not park for a
+            // read that is never coming.
+            driver.forward_take_accumulated(source);
+            // The forward wants the source's bytes: the source's `Recv` is
+            // armed now, or held while the sink is at `forward_hold_cap`.
+            if driver.forward_conn[src].is_some()
+                && let Some(err) = driver.arm_recv(source, None)
+            {
+                executor.fail_recv(source, generation, err);
+            }
+            Ok(())
+        })
+        .unwrap_or(Err(libc::EPIPE));
+        ForwardFuture {
+            conn_index: source,
+            generation,
+            refused: armed.err(),
+            _borrow: PhantomData,
+            _not_send: PhantomData,
+        }
+    }
+}
+
+// ── AsyncSendBuilder (copy-only) ────────────────────────────────────
+impl ConnCtx {
+    /// See [`SendHalf::zero_copy_capped`](crate::SendHalf::zero_copy_capped): mio has no send slab.
+    pub(crate) fn zero_copy_capped(&self) -> bool {
+        false
+    }
+
+    /// See [`SendHalf::send_parts`](crate::SendHalf::send_parts).
+    pub(crate) fn send_parts(&self) -> AsyncSendBuilder {
+        AsyncSendBuilder {
+            token: self.id(),
+            _not_send: PhantomData,
+        }
+    }
+}
+
+impl AsyncSendBuilder {
+    /// Build and submit the send by concatenating all parts, and return a
+    /// [`SendCompletion`] that resolves with their total length once the
+    /// bytes have been written to the socket.
+    ///
+    /// The closure chains `.copy()` / `.guard()` calls and ends with
+    /// `.submit()`. `submit` refuses a batch that carries no bytes with
+    /// `InvalidInput`, and a closure that returns `Ok` without a successful
+    /// `submit` sends nothing: `build` returns `InvalidInput`. A `build` made
+    /// while a bounded send waits on the connection is refused with `Other`.
+    ///
+    /// With no worker running on the calling thread (a `Drop` that runs when a
+    /// worker drops its tasks at exit), it returns `NotConnected` and does not
+    /// call the closure.
+    pub fn build<F>(self, f: F) -> io::Result<SendCompletion>
+    where
+        F: FnOnce(MioSendBuilder<'_>) -> io::Result<()>,
+    {
+        try_with_state(|driver, executor| {
+            let mut buf = Vec::new();
+            let mut submitted = false;
+            f(MioSendBuilder {
+                buf: &mut buf,
+                submitted: &mut submitted,
+            })?;
+            if !submitted {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "the build closure submitted no send",
+                ));
+            }
+            let conn_index = self.token.index;
+            let id = executor.register_send(conn_index);
+            let mut ctx = send_ctx(driver, executor, conn_index);
+            if let Err(e) = ctx.send_awaited(self.token, &buf, id) {
+                executor.withdraw_send(id);
+                return Err(e);
+            }
+            Ok(SendCompletion::pending(
+                conn_index,
+                self.token.generation,
+                id,
+            ))
+        })
+        .unwrap_or_else(|| Err(worker_exited()))
+    }
+
+    /// Submit a scatter-gather send from pre-classified `SendPart`s, and
+    /// return the number of parts submitted with a [`SendCompletion`] that
+    /// resolves when the batch has been written to the socket.
+    ///
+    /// On the mio backend, guard data is copied (no kernel zero-copy). A
+    /// batch that is empty or carries no bytes is rejected with
+    /// `InvalidInput`. A batch submitted while a bounded send waits on the
+    /// connection is refused with `Other`.
+    ///
+    /// With no worker running on the calling thread (a `Drop` that runs when a
+    /// worker drops its tasks at exit), it returns `NotConnected`.
+    pub fn submit_batch(
+        self,
+        parts: Vec<crate::handler::SendPart<'_>>,
+    ) -> io::Result<(usize, SendCompletion)> {
+        use crate::handler::SendPart;
+        try_with_state(|driver, executor| {
+            let mut buf = Vec::new();
+            let mut consumed = 0usize;
+            for part in &parts {
+                match part {
+                    SendPart::Copy(data) => buf.extend_from_slice(data),
+                    SendPart::Guard(guard) => buf.extend_from_slice(guard.as_bytes()),
+                }
+                consumed += 1;
+            }
+            if buf.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "empty send batch",
+                ));
+            }
+            let conn_index = self.token.index;
+            let id = executor.register_send(conn_index);
+            let mut ctx = send_ctx(driver, executor, conn_index);
+            if let Err(e) = ctx.send_awaited(self.token, &buf, id) {
+                executor.withdraw_send(id);
+                return Err(e);
+            }
+            Ok((
+                consumed,
+                SendCompletion::pending(conn_index, self.token.generation, id),
+            ))
+        })
+        .unwrap_or_else(|| Err(worker_exited()))
+    }
+
+    /// Submit a batch as [`submit_batch`](Self::submit_batch) does, after
+    /// waiting in the worker's admission FIFO for its send-pool cost; a
+    /// refusal returns every part. See [`BatchAdmission`].
+    ///
+    /// Nothing happens until the future is first polled.
+    pub fn submit_batch_admitted<'a>(
+        self,
+        parts: Vec<crate::handler::SendPart<'a>>,
+    ) -> BatchAdmission<'a> {
+        BatchAdmission::new(self.token, parts)
+    }
+}
+
+/// Mio send builder — accumulates parts into a single buffer.
+pub struct MioSendBuilder<'a> {
+    buf: &'a mut Vec<u8>,
+    /// Set by a successful [`submit`](Self::submit); `build` sends only then.
+    submitted: &'a mut bool,
+}
+
+impl<'a> MioSendBuilder<'a> {
+    /// Add a copy part.
+    pub fn copy(self, data: &[u8]) -> Self {
+        self.buf.extend_from_slice(data);
+        self
+    }
+
+    /// Add a guard part (copies the data on mio backend).
+    pub fn guard(self, guard: crate::guard::GuardBox) -> Self {
+        self.buf.extend_from_slice(guard.as_bytes());
+        self
+    }
+
+    /// Submit the accumulated send: `build` sends it once the closure
+    /// returns. A batch that carries no bytes is refused with `InvalidInput`.
+    pub fn submit(self) -> io::Result<()> {
+        if self.buf.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "empty send batch",
+            ));
+        }
+        *self.submitted = true;
+        Ok(())
+    }
+}
+
+/// Register the current task as `conn_index`'s receive waiter for a mio
+/// `forward_to_conn`, which waits outside
+/// [`park_recv`](crate::runtime::io::park_recv): the event loop arms the
+/// source's receives itself while the forward runs.
+fn park_forward_waiter(executor: &mut Executor, conn_index: u32) {
+    executor.owner_task[conn_index as usize] = Some(CURRENT_TASK_ID.with(|c| c.get()));
+    executor.recv_waiters[conn_index as usize] = true;
+}
+
+/// Future returned by [`RecvHalf::forward_to_conn`](crate::RecvHalf::forward_to_conn).
+///
+/// Parks on the source's recv waiter slot; the event loop resolves it by writing
+/// into `Driver::forward_done` and calling `wake_recv`. Borrows the source and
+/// sink halves for its lifetime.
+///
+/// `!Send`: its connection index names a slot in its worker's table.
+///
+/// ```compile_fail
+/// fn assert_send<T: Send>() {}
+/// assert_send::<ringline::ForwardFuture<'static>>();
+/// ```
+pub struct ForwardFuture<'a> {
+    conn_index: u32,
+    generation: u32,
+    /// Set when the forward could not be installed at all (stale handle, or a
+    /// forward already running); reported on the first poll.
+    refused: Option<i32>,
+    _borrow: PhantomData<&'a ()>,
+    /// Makes the type `!Send`: a poll on another worker would index that
+    /// worker's table.
+    _not_send: PhantomData<*const ()>,
+}
+
+impl Future for ForwardFuture<'_> {
+    type Output = io::Result<usize>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let me = self.get_mut();
+        if let Some(errno) = me.refused {
+            return Poll::Ready(Err(io::Error::from_raw_os_error(errno)));
+        }
+        with_state(|driver, executor| {
+            let idx = me.conn_index as usize;
+            // The terminal result wins over a stale-handle check: the loop
+            // records it before teardown releases the slot.
+            if let Some(res) = driver.forward_done[idx].take() {
+                return Poll::Ready(match res {
+                    Ok(n) => Ok(n as usize),
+                    Err(errno) => Err(io::Error::from_raw_os_error(errno)),
+                });
+            }
+            if driver.connections.generation(me.conn_index) != me.generation {
+                let forwarded = driver.forward_conn[idx].take().map_or(0, |st| st.forwarded);
+                return Poll::Ready(Ok(forwarded as usize));
+            }
+            park_forward_waiter(executor, idx as u32);
+            pending(cx)
+        })
+    }
+}
+
+impl Drop for ForwardFuture<'_> {
+    /// Cancel a forward that is dropped before it resolves.
+    ///
+    /// This matters more here than on io_uring, where writes only happen while
+    /// the future is being polled. On mio the event loop relays autonomously
+    /// once the forward is installed, so a `select!` or `timeout` that drops
+    /// the future would otherwise leave bytes flowing to the sink with nobody
+    /// waiting for the result. Whatever was already queued on the sink stays
+    /// queued — it is on its way and cannot be recalled — but no further bytes
+    /// are taken from the source.
+    fn drop(&mut self) {
+        // A refused future installed nothing, and a forward running on this
+        // source belongs to another future.
+        if self.refused.is_some() {
+            return;
+        }
+        let _ = try_with_state(|driver, _executor| {
+            let idx = self.conn_index as usize;
+            if driver.connections.generation(self.conn_index) != self.generation {
+                return;
+            }
+            if let Some(st) = driver.forward_conn[idx].take() {
+                driver.forward_feeder[st.sink_index as usize] = None;
+            }
+            driver.forward_done[idx] = None;
+        });
+    }
+}
+
+impl DriverIo for Driver {
+    const ZERO_COPY_FORWARD: bool = false;
+
+    #[inline]
+    fn is_recv_direct(&self, conn_index: u32) -> bool {
+        Driver::recv_direct(self, conn_index)
+    }
+
+    /// This driver derives it from the connection (`Driver::recv_direct`).
+    #[inline]
+    fn mark_recv_direct(&mut self, _conn_index: u32) {}
+
+    /// A `Recv` into a plaintext connection's accumulator, or into a TLS
+    /// connection's ciphertext buffer.
+    #[inline]
+    fn arm_reader(&mut self, executor: &mut Executor, conn_index: u32, need: Option<usize>) {
+        let driver = self;
+        if let Some(err) = driver.arm_recv(conn_index, need) {
+            // The connection closed instead. Record why for the reader, then
+            // poll again to resolve the read.
+            let generation = driver.connections.generation(conn_index);
+            executor.fail_recv(conn_index, generation, err);
+            executor.wake_recv(conn_index);
+        }
+    }
+
+    /// This driver forwards by copying.
+    #[inline]
+    fn take_forward_zc_consumed(&mut self, _conn_index: u32) -> usize {
+        0
+    }
+
+    /// This driver forwards by copying.
+    #[inline]
+    fn forward_recv_buf_zero_copy(
+        &mut self,
+        _executor: &mut Executor,
+        _conn: ConnId,
+        _data: &[u8],
+    ) -> Option<io::Result<SendCompletion>> {
+        None
+    }
+
+    /// The event loop's `drain_pending_closes` queues a TLS connection's
+    /// close_notify once its sends have drained.
+    #[inline]
+    fn close_graceful(&mut self, conn_index: u32) {
+        Driver::close_connection(self, conn_index);
+    }
+
+    /// This driver does not park connections.
+    #[inline]
+    fn offer_for_park(&mut self, _conn_index: u32, _state: Option<crate::park::ParkState>) {}
+
+    /// This driver holds no sealed TLS output.
+    #[inline]
+    fn sync_sealed_output(&mut self, _executor: &mut Executor) {}
+
+    /// This driver holds no sealed TLS output.
+    #[inline]
+    fn sealed_output_waiting(&self, _conn_index: u32) -> bool {
+        false
+    }
+
+    #[inline]
+    fn close_notify_queued(&self, conn_index: u32) -> bool {
+        self.backend_conns[conn_index as usize].close_notify_queued
+    }
+
+    /// This driver records connection errors only in the executor.
+    #[inline]
+    fn recorded_conn_error(&self, _conn_index: u32, _generation: u32) -> Option<io::Error> {
+        None
+    }
+
+    #[inline]
+    fn register_writable(&mut self, conn_index: u32, task: u32, _blocked: bool) {
+        self.send_queues[conn_index as usize].writable_task = Some(task);
+    }
+
+    #[inline]
+    fn clear_writable(&mut self, conn_index: u32, task: Option<u32>) {
+        let state = &mut self.send_queues[conn_index as usize];
+        if task.is_some() && state.writable_task == task {
+            state.writable_task = None;
+        }
+        let conn = &mut self.backend_conns[conn_index as usize];
+        if matches!(conn.writable_event, Some((owner, _)) if Some(owner) == task) {
+            conn.writable_event = None;
+        }
+    }
+
+    fn poll_writable(
+        &mut self,
+        executor: &mut Executor,
+        fut: &mut WritableFuture,
+        task: u32,
+        cx: &Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        let driver = self;
+        let ci = fut.conn_index as usize;
+        // Bytes queued or in flight go first: until the backend has
+        // taken them the connection is not writable. The completion
+        // that leaves none wakes the task. A `Writable` completion
+        // this future took meanwhile came before those bytes and
+        // does not count.
+        if driver.sends_outstanding(ci) {
+            let state = &mut driver.backend_conns[ci];
+            if matches!(state.writable_event, Some((owner, _)) if Some(owner) == fut.task) {
+                state.writable_event = None;
+            }
+            fut.armed = false;
+            fut.register(driver, task, true);
+            return pending(cx);
+        }
+        let state = &mut driver.backend_conns[ci];
+        let ours = matches!(state.writable_event, Some((owner, _)) if Some(owner) == fut.task);
+        if ours && let Some((_, result)) = state.writable_event.take() {
+            fut.stop_waiting(driver);
+            if result >= 0 {
+                return Poll::Ready(Ok(()));
+            }
+            let e = writable_error(driver, executor, fut.conn_index, fut.generation, -result);
+            return Poll::Ready(Err(e));
+        }
+        // The `Writable` this future armed or joined is still in
+        // flight; its completion wakes the task.
+        if fut.armed
+            && driver.backend_conns[ci].send == crate::backend::portable::driver::SendSide::Writable
+        {
+            fut.register(driver, task, false);
+            return pending(cx);
+        }
+        // Start the wait on the socket with a `Writable`, or join the
+        // one in flight. A send-side operation that is not a send
+        // (`ShutdownWrite`) ends the write half, which the refusal
+        // above reports.
+        if !driver.want_writable(fut.conn_index) {
+            fut.stop_waiting(driver);
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "connection closed",
+            )));
+        }
+        fut.armed = true;
+        fut.register(driver, task, false);
+        pending(cx)
+    }
+
+    fn poll_send_buffer_size(
+        &mut self,
+        conn_index: u32,
+        generation: u32,
+        submitted: &mut bool,
+        task: u32,
+        cx: &Context<'_>,
+    ) -> Poll<io::Result<usize>> {
+        use crate::backend::completion_backend::CompletionBackend as _;
+        let driver = self;
+        let idx = conn_index as usize;
+        if *submitted {
+            let read = &mut driver.send_buf_reads[idx];
+            if let Some(result) = read.result.take() {
+                *submitted = false;
+                read.task = None;
+                return Poll::Ready(if result < 0 {
+                    Err(io::Error::from_raw_os_error(-result))
+                } else {
+                    Ok(result as usize)
+                });
+            }
+            read.task = Some(task);
+            return pending(cx);
+        }
+        let read = driver.send_buf_reads[idx];
+        // A `SockOpt` a dropped future left in flight answers this
+        // one: a connection has at most one in flight.
+        if !(read.in_flight && read.generation == generation) {
+            let Some(fd) = driver.backend_conns[idx].fd else {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "no TCP socket on this connection",
+                )));
+            };
+            let op = crate::backend::completion_backend::Op::SockOpt {
+                fd,
+                level: libc::SOL_SOCKET,
+                name: libc::SO_SNDBUF,
+            };
+            let user_data = crate::backend::portable::driver::encode_user_data(
+                crate::backend::portable::driver::UD_SOCKOPT,
+                conn_index,
+                generation,
+            );
+            // SAFETY: the operation names no memory.
+            if let Err(e) = unsafe { driver.backend.submit(op, user_data) } {
+                return Poll::Ready(Err(e));
+            }
+        }
+        driver.send_buf_reads[idx] = crate::backend::portable::driver::SendBufRead {
+            generation,
+            in_flight: true,
+            task: Some(task),
+            result: None,
+        };
+        *submitted = true;
+        pending(cx)
+    }
+
+    /// The `SockOpt` stays registered until the future is dropped.
+    #[inline]
+    fn send_buffer_size_refused(
+        &mut self,
+        _conn_index: u32,
+        _generation: u32,
+        _submitted: &mut bool,
+    ) {
+    }
+
+    /// The `SockOpt` may still be in flight: its completion finds no task and
+    /// is dropped, or answers the connection's next future.
+    fn send_buffer_size_dropped(&mut self, conn_index: u32, generation: u32) {
+        let driver = self;
+        let read = &mut driver.send_buf_reads[conn_index as usize];
+        if read.generation == generation {
+            read.task = None;
+            read.result = None;
+        }
+    }
+
+    /// A synchronous non-blocking send; `WouldBlock` is surfaced as
+    /// `PoolExhausted`. With `segment_size`, one send per segment: the same
+    /// datagrams as the io_uring driver's GSO send, without its syscall
+    /// savings.
+    fn udp_send(
+        &mut self,
+        udp_index: u32,
+        peer: SocketAddr,
+        data: &[u8],
+        segment_size: Option<u16>,
+    ) -> Result<(), crate::error::UdpSendError> {
+        let Some(segment_size) = segment_size else {
+            return udp_send_one(self, udp_index, peer, data);
+        };
+        if segment_size == 0 || (segment_size as usize) > data.len() {
+            return Err(crate::error::UdpSendError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "GSO segment_size invalid for data length",
+            )));
+        }
+        let mut offset = 0;
+        while offset < data.len() {
+            let end = (offset + segment_size as usize).min(data.len());
+            udp_send_one(self, udp_index, peer, &data[offset..end])?;
+            offset = end;
+        }
+        Ok(())
+    }
+
+    /// This driver hands out no provided buffers.
+    #[inline]
+    fn release_udp_buf(&mut self, _udp_index: u32, _bid: u16) {}
+
+    /// Sends are synchronous `send_to` calls that never queue. Yield once
+    /// before resolving: the documented retry pattern
+    /// (`PoolExhausted`/`WouldBlock` → `send_ready().await` → retry) would
+    /// otherwise be a hard busy-loop inside a single task poll, monopolizing
+    /// the worker until the kernel drains the socket buffer.
+    #[inline]
+    fn poll_udp_send_ready(
+        &mut self,
+        _executor: &mut Executor,
+        _udp_index: u32,
+        yielded: &mut bool,
+        cx: &Context<'_>,
+    ) -> Poll<()> {
+        if !*yielded {
+            *yielded = true;
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        Poll::Ready(())
+    }
+}
+
+/// One datagram of [`DriverIo::udp_send`].
+fn udp_send_one(
+    driver: &mut Driver,
+    udp_index: u32,
+    peer: SocketAddr,
+    data: &[u8],
+) -> Result<(), crate::error::UdpSendError> {
+    let idx = udp_index as usize;
+    if idx >= driver.udp_sockets.len() {
+        return Err(crate::error::UdpSendError::Io(io::Error::other(
+            "invalid UDP socket index",
+        )));
+    }
+    // A send to the configured peer goes out with `send`
+    // (`try_send_to`'s `connected`); the backend sends it again
+    // after a reported ICMP error.
+    let fd = driver.udp_sockets[idx].fd;
+    let connected = driver.udp_sockets[idx].peer == Some(peer);
+    use crate::backend::completion_backend::CompletionBackend as _;
+    match driver.backend.try_send_to(fd, data, &peer, connected) {
+        Ok(_) => {
+            crate::metrics::UDP.increment(crate::metrics::udp::DATAGRAMS_SENT);
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+            Err(crate::error::UdpSendError::PoolExhausted)
+        }
+        Err(e) => Err(crate::error::UdpSendError::Io(e)),
+    }
+}

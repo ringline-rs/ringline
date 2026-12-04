@@ -81,6 +81,7 @@ fn run_server_bench(
         None,  // in-process matrix is closed-loop
         1,     // conn_chunk_size: round-robin for in-process matrix
         false, // tls
+        None,  // tls_handshake_timeout
     );
 
     eprintln!(

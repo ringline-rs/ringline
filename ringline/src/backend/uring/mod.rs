@@ -1,6 +1,7 @@
 pub(crate) mod abi;
 #[cfg(test)]
 mod close_tests;
+pub(crate) mod conn_io;
 pub(crate) mod connect_deadlines;
 pub(crate) mod ctx;
 pub(crate) mod driver;
