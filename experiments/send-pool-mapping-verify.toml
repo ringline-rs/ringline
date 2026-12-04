@@ -10,16 +10,16 @@
 # The job's status covers clippy, the tests and the suites, not the mutation:
 # read its verdict from the `RESULT mutation=` line.
 #
-#   git diff 37807dd4..HEAD > change.patch
+#   git diff 4f7f37d2..HEAD > change.patch
 #   systemslab artifact upload change.patch --context "$CTX"
 #   systemslab submit experiments/send-pool-mapping-verify.toml --context "$CTX" \
-#     -p ref=37807dd4 -p patch_artifact=<artifact id>
+#     -p ref=4f7f37d2 -p patch_artifact=<artifact id>
 
 name = "send pool mapping on {image}"
 
 [params]
 image = "debian-13-6.12"
-ref = "37807dd4"
+ref = "4f7f37d2"
 repo = "https://github.com/brayniac/ringline"
 patch_artifact = "set-me"
 
