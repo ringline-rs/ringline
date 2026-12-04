@@ -7779,13 +7779,13 @@ impl AsyncEventHandler for BusyForwardProxy {
             let second = client.forward_to_conn(&mut backend_tx, 16);
             let errno = match second.await {
                 Ok(_) => -1,
-                Err(e) => e.raw_os_error().unwrap_or(-1),
+                Err(e) => e.error().raw_os_error().unwrap_or(-1),
             };
             // Dropping a refused future leaves the leaked forward in place, so
             // the next forward is refused as well.
             let third = match client.forward_to_conn(&mut backend_tx, 0).await {
                 Ok(_) => -1,
-                Err(e) => e.raw_os_error().unwrap_or(-1),
+                Err(e) => e.error().raw_os_error().unwrap_or(-1),
             };
             let errno = if third == errno { errno } else { -1 };
             let _ = BUSY_FORWARD_ERRNO.set(errno);

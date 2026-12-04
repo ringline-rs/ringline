@@ -863,9 +863,8 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// coming, and a truncated forward resolves `Ok` with what it moved (the
     /// io_uring path resolves the same way).
     fn finish_forward_at_eof(&mut self, conn_index: u32) {
-        if let Some(st) = self.driver.forward_conn[conn_index as usize].as_ref() {
-            let forwarded = st.forwarded;
-            self.driver.finish_forward(conn_index, Ok(forwarded));
+        if self.driver.forward_conn[conn_index as usize].is_some() {
+            self.driver.finish_forward(conn_index, None);
             self.executor.wake_recv(conn_index);
         }
     }
@@ -1602,7 +1601,8 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             // its peer goes quiet — so fail it here rather than leave the
             // future parked forever.
             if let Some(source) = self.driver.forward_feeder[idx].take() {
-                self.driver.finish_forward(source, Err(libc::EPIPE));
+                self.driver
+                    .finish_forward(source, Some(io::Error::from_raw_os_error(libc::EPIPE)));
                 self.executor.wake_recv(source);
             }
             // This connection's own forward, if it is a source. The awaiting
@@ -1611,9 +1611,12 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             // than dropped; `remove_connection` re-wakes that owner below, and
             // the future reads the count before checking the generation.
             // A new forward on a reused slot clears the slot's stale result.
-            if let Some(st) = self.driver.forward_conn[idx].take() {
-                self.driver.forward_feeder[st.sink_index as usize] = None;
-                self.driver.forward_done[idx] = Some(Ok(st.forwarded));
+            // A source closed after a failed read resolves with that error,
+            // which the future takes when it is polled (as `with_data_result`
+            // takes it); a local close, or a close after the peer's FIN,
+            // records none and resolves `Ok`.
+            if self.driver.forward_conn[idx].is_some() {
+                self.driver.finish_forward_at_close(conn_index);
             }
             self.driver.forward_resume_flag[idx] = false;
             // A `writable` future on another task than the connection's,
@@ -3379,9 +3382,93 @@ mod tests {
             !el.driver.pending_closes.contains(&sink),
             "the aborted sink's close did not finish"
         );
-        assert_eq!(
+        assert!(matches!(
+            &el.driver.forward_done[source as usize],
+            Some(crate::backend::portable::driver::ForwardDone::Settled(Err(e))) if e.error().raw_os_error() == Some(libc::EPIPE)
+                && e.forwarded() == chunk.len()
+        ));
+    }
+
+    /// A forward's source torn down after a failed read leaves the error
+    /// recorded: the future takes it when polled, and a future dropped
+    /// unpolled leaves it for the source's reader, as on io_uring.
+    #[test]
+    fn a_forward_sources_teardown_leaves_its_read_error_for_the_future() {
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (source, _client) = attach_conn(&mut el.driver);
+        let (sink, _sink_client) = attach_conn(&mut el.driver);
+        let generation = el.driver.connections.generation(source);
+        el.driver.forward_conn[source as usize] =
+            Some(crate::backend::portable::driver::MioForwardState {
+                sink_index: sink,
+                sink_generation: el.driver.connections.generation(sink),
+                len: 1 << 30,
+                forwarded: 3,
+            });
+        el.driver.forward_feeder[sink as usize] = Some(source);
+        el.executor.fail_recv(
+            source,
+            generation,
+            io::Error::from_raw_os_error(libc::ECONNRESET),
+        );
+        assert!(el.driver.abort(source));
+        el.drain_pending_closes();
+        assert!(matches!(
             el.driver.forward_done[source as usize],
-            Some(Err(libc::EPIPE))
+            Some(crate::backend::portable::driver::ForwardDone::SourceClosed(
+                3
+            ))
+        ));
+        assert_eq!(
+            el.executor
+                .take_recv_error(source, generation)
+                .and_then(|e| e.raw_os_error()),
+            Some(libc::ECONNRESET),
+            "the teardown took the source's read error"
+        );
+    }
+
+    /// A sink whose write failed is closing but not aborted: the failed
+    /// write takes `fail_connection_on_send_error`, which requests a close
+    /// without setting `aborted`. A forward into it is refused from then on,
+    /// not only once the close is processed at the end of the pass (PL7).
+    #[test]
+    fn a_forward_into_a_sink_whose_write_failed_is_refused() {
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (source, _client) = attach_conn(&mut el.driver);
+        let (sink, _sink_client) = attach_conn(&mut el.driver);
+        el.driver.forward_conn[source as usize] =
+            Some(crate::backend::portable::driver::MioForwardState {
+                sink_index: sink,
+                sink_generation: el.driver.connections.generation(sink),
+                len: 1 << 30,
+                forwarded: 0,
+            });
+        el.driver.forward_feeder[sink as usize] = Some(source);
+        let chunk = vec![0u8; 64];
+        assert!(el.driver.forward_push(source, &chunk));
+
+        el.fail_connection_on_send_error(sink, io::Error::from_raw_os_error(libc::ECONNRESET));
+        assert!(
+            !el.driver.send_queues[sink as usize].aborted,
+            "precondition: a failed write does not abort the sink"
+        );
+        assert!(
+            el.driver.pending_closes.contains(&sink),
+            "precondition: the sink's close is still pending"
+        );
+        assert!(
+            !el.driver.forward_push(source, &chunk),
+            "a forward into a sink whose write failed is refused"
+        );
+        assert_eq!(
+            el.driver.forward_conn[source as usize]
+                .as_ref()
+                .map(|st| st.forwarded),
+            Some(chunk.len() as u64),
+            "the refused push counts nothing"
         );
     }
 

@@ -13226,7 +13226,7 @@ mod tests {
                 assert_eq!(mark(), before, "a refused forward changed the mark");
                 let mut cx = std::task::Context::from_waker(&waker);
                 match fut.as_mut().poll(&mut cx) {
-                    std::task::Poll::Ready(Err(e)) => e.raw_os_error(),
+                    std::task::Poll::Ready(Err(e)) => e.error().raw_os_error(),
                     other => panic!("not refused: {other:?}"),
                 }
             })
