@@ -513,9 +513,11 @@ impl AsyncEventHandler for ReadyWithPart {
                 let mut conn = ringline::connect(addr)
                     .await
                     .map_err(|e| format!("connect: {e}"))?;
+                let mut seen = 0;
                 let read = ringline::timeout(
                     Duration::from_millis(300),
                     conn.with_data(|b| {
+                        seen = seen.max(b.len());
                         if b.len() < 200 {
                             ParseResult::NeedMore
                         } else {
@@ -527,6 +529,9 @@ impl AsyncEventHandler for ReadyWithPart {
                 if read.is_ok() {
                     return Err("the read finished without the rest of the message".into());
                 }
+                if seen != 100 {
+                    return Err(format!("saw {seen} bytes before giving up, expected 100"));
+                }
                 if ringline::timeout(Duration::from_millis(300), conn.recv_ready())
                     .await
                     .is_ok()
@@ -537,20 +542,30 @@ impl AsyncEventHandler for ReadyWithPart {
                 ringline::timeout(Duration::from_secs(2), conn.recv_ready())
                     .await
                     .map_err(|_| "recv_ready did not resolve after the rest arrived".to_string())?;
-                let read = ringline::timeout(
+                let mut got = Vec::new();
+                ringline::timeout(
                     Duration::from_secs(2),
                     conn.with_data(|b| {
                         if b.len() < 200 {
                             ParseResult::NeedMore
                         } else {
-                            ParseResult::Consumed(200)
+                            got = b.to_vec();
+                            ParseResult::Consumed(b.len())
                         }
                     }),
                 )
                 .await
                 .map_err(|_| "the read after recv_ready did not resolve".to_string())?;
-                if read != 200 {
-                    return Err(format!("read {read} bytes, expected 200"));
+                // The server sends exactly 100 bytes of 7 and then 100 of 8:
+                // the held part delivered once, in order, then the rest.
+                if got.len() != 200
+                    || !got[..100].iter().all(|&x| x == 7)
+                    || !got[100..].iter().all(|&x| x == 8)
+                {
+                    return Err(format!(
+                        "read {} bytes, not 100 of 7 then 100 of 8",
+                        got.len()
+                    ));
                 }
                 Ok(())
             }
@@ -583,7 +598,7 @@ fn recv_ready_waits_for_the_bytes_a_direct_receive_holds() {
         {
             std::thread::sleep(Duration::from_millis(5));
         }
-        s.write_all(&[8u8; 100]).unwrap();
+        let _ = s.write_all(&[8u8; 100]);
         // Hold the rest until the client has finished or 5 s have passed.
         s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let _ = std::io::Read::read(&mut s, &mut [0u8; 1]);

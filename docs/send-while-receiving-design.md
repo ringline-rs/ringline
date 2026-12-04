@@ -9,7 +9,7 @@ Note (2026-10-25): the lent receive buffer (`pending_recv_bufs`) was removed
 with the TCP provided-buffer ring.
 
 Status: Option A implemented (`Client::recv_ready`, and
-`RecvReadyFuture::poll` checks `recv_buffered`); its measurements
+`RecvReadyFuture::poll` checks `recv_readable`, the accumulator only, since #1049); its measurements
 (Measurements) not yet taken. Option B not implemented. The sections below
 describe the code at `cca4a94`.
 

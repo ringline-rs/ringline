@@ -197,7 +197,8 @@ Not agreed line by line with the owner; see Method step 1.
   receive holds the buffer and on a stale handle.
 - P4 (C). `recv_ready` consumes nothing and resolves when bytes are buffered
   (including `recv_direct_held`) or the read half has finished; a stale
-  future resolves.
+  future resolves. (F20: since #1049 it counts the accumulator only; held bytes
+  do not count.)
 - P5 (C, I for plain `with_data`). Dropping a pending `with_data`,
   `with_data_result`, `with_bytes`, `recv_ready` or `forward_to_conn` future
   removes no bytes from the connection, except a forward chunk already

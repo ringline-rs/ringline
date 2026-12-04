@@ -43,7 +43,7 @@ boot_timeout = 600
 payload_timeout = 5400
 upload = true
 inputs = [{ artifact = "{patch_artifact}", name = "change.patch", dest = "/home/anvil" }]
-artifacts = ["/home/anvil/run.log", "/home/anvil/unit.out", "/home/anvil/lib.out", "/home/anvil/int.out", "/home/anvil/clippy.out"]
+artifacts = ["/home/anvil/run.log", "/home/anvil/unit.out", "/home/anvil/lib.out", "/home/anvil/int.out", "/home/anvil/int1.out", "/home/anvil/mut-M1-int.out", "/home/anvil/clippy.out"]
 payload = '''
 set -o pipefail
 echo 1 > /home/anvil/status
