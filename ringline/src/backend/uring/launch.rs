@@ -1,0 +1,410 @@
+//! The io_uring driver's launch steps and region operations
+//! ([`DriverLaunch`]): the kernel floor, `RLIMIT_MEMLOCK` for the rings and
+//! registered regions, the fixed-buffer send probe, and building a worker's
+//! event loop.
+
+use std::io;
+
+use crate::config::Config;
+use crate::driver_ops::DriverLaunch;
+use crate::memlock::{memlock_required, memlock_required_for};
+
+use super::driver::Driver;
+use super::event_loop::AsyncEventLoop;
+
+impl DriverLaunch for Driver {
+    const MERGED_ACCEPT: bool = true;
+    const PER_TABLE_FILES: bool = true;
+
+    fn check_kernel() -> Result<(), crate::error::Error> {
+        check_kernel_floor(crate::memlock::KernelVersion::current())
+    }
+
+    fn ensure_memlock_limit(
+        config: &mut Config,
+        workers: usize,
+    ) -> Result<(), crate::error::Error> {
+        ensure_memlock_limit(config, workers)
+    }
+
+    fn prepare_fixed_buffer_sends(config: &mut Config, workers: usize) {
+        if !config.fixed_buffer_sends {
+            return;
+        }
+        reserve_probe_memlock(config, workers);
+        // Before the workers start, so they read the result.
+        if !config.registered_regions.is_empty() {
+            let results = super::fixed_send::probe_once();
+            let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap_or_default();
+            for (slot, region) in config.registered_regions.iter_mut().enumerate() {
+                region.base_pages = super::fixed_send::in_base_pages_by(&smaps, region);
+                super::fixed_send::log_region(
+                    crate::buffer::fixed::RegionId(slot as u16),
+                    region.len(),
+                    region.base_pages,
+                    &results.for_region(region.base_pages),
+                );
+            }
+        }
+    }
+
+    fn new_event_loop<A: crate::runtime::handler::AsyncEventHandler>(
+        config: &Config,
+        handler: A,
+        accept_rx: Option<crate::handoff::Receiver<crate::acceptor::AcceptedConn>>,
+        park_rx: Option<crate::handoff::Receiver<crate::park::ParkedFd>>,
+        wake: (crate::wakeup::WakeSource, crate::wakeup::WakeFd),
+        shutdown_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        resolve_rx: Option<crossbeam_channel::Receiver<crate::resolver::ResolveResponse>>,
+        resolve_tx: Option<crossbeam_channel::Sender<crate::resolver::ResolveResponse>>,
+        resolver: Option<std::sync::Arc<crate::resolver::ResolverPool>>,
+        spawn_rx: Option<crossbeam_channel::Receiver<crate::spawner::SpawnResponse>>,
+        spawn_tx: Option<crossbeam_channel::Sender<crate::spawner::SpawnResponse>>,
+        spawner: Option<std::sync::Arc<crate::spawner::SpawnerPool>>,
+        blocking_rx: Option<crossbeam_channel::Receiver<crate::blocking::BlockingResponse>>,
+        blocking_tx: Option<crossbeam_channel::Sender<crate::blocking::BlockingResponse>>,
+        blocking_pool: Option<std::sync::Arc<crate::blocking::BlockingPool>>,
+        region_rx: crate::region_registry::RegionControlRx,
+    ) -> Result<AsyncEventLoop<A>, crate::error::Error> {
+        AsyncEventLoop::new(
+            config,
+            handler,
+            accept_rx,
+            park_rx,
+            wake.0,
+            shutdown_flag,
+            resolve_rx,
+            resolve_tx,
+            resolver,
+            spawn_rx,
+            spawn_tx,
+            spawner,
+            blocking_rx,
+            blocking_tx,
+            blocking_pool,
+            region_rx,
+        )
+    }
+
+    fn register_region(
+        registrar: &crate::region_registry::RegionRegistrar,
+        fixed_buffer_sends: bool,
+        mut region: crate::buffer::fixed::MemoryRegion,
+    ) -> io::Result<crate::buffer::fixed::RegionId> {
+        // The probe runs before the first region is registered, so a send
+        // from the region finds its result (`fixed_send::allowed`).
+        if !fixed_buffer_sends {
+            return registrar.register(region);
+        }
+        let results = super::fixed_send::probe_once();
+        region.base_pages = super::fixed_send::in_base_pages(&region);
+        let (len, base_pages) = (region.len(), region.base_pages);
+        let id = registrar.register(region)?;
+        super::fixed_send::log_region(id, len, base_pages, &results.for_region(base_pages));
+        Ok(id)
+    }
+
+    fn fixed_buffer_sends(enabled: bool) -> crate::FixedBufferSends {
+        if enabled {
+            super::fixed_send::probe_once().huge
+        } else {
+            crate::FixedBufferSends::Disabled
+        }
+    }
+
+    fn region_fixed_buffer_sends(
+        registrar: &crate::region_registry::RegionRegistrar,
+        enabled: bool,
+        id: crate::buffer::fixed::RegionId,
+    ) -> Option<crate::FixedBufferSends> {
+        let base_pages = registrar.base_pages(id)?;
+        Some(if enabled {
+            super::fixed_send::probe_once().for_region(base_pages)
+        } else {
+            crate::FixedBufferSends::Disabled
+        })
+    }
+
+    fn unregister_region(
+        registrar: &crate::region_registry::RegionRegistrar,
+        id: crate::buffer::fixed::RegionId,
+    ) -> io::Result<()> {
+        registrar.unregister(id)
+    }
+}
+
+/// Refuse a running kernel below the io_uring backend's floor, naming both.
+/// The backend is chosen when the crate is built, from the build host's
+/// kernel, so a binary built on one host can run on an older one. A kernel
+/// whose version cannot be read passes, and ring setup reports what it
+/// refuses.
+fn check_kernel_floor(
+    kernel: Option<crate::memlock::KernelVersion>,
+) -> Result<(), crate::error::Error> {
+    use crate::memlock::IO_URING_FLOOR;
+    match kernel {
+        Some(kernel) if kernel < IO_URING_FLOOR => Err(crate::error::Error::RingSetup(format!(
+            "this build uses the io_uring backend, which needs Linux {IO_URING_FLOOR} or \
+             later, and the running kernel is Linux {kernel}. Run on Linux {IO_URING_FLOOR} \
+             or later, or build with the `force-mio` feature \
+             (`--features ringline/force-mio`)"
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// Make sure `RLIMIT_MEMLOCK` covers what the workers' rings will charge to it,
+/// before any worker thread exists.
+///
+/// Every worker registers the configured regions as fixed buffers, and on a
+/// kernel that charges rings (see [`crate::memlock`]) each worker's ring and
+/// its UDP provided buffer rings are charged too. The rings are counted
+/// whenever the version may charge them, and the running kernel is tested
+/// (`kernel_charges_rings`) only when that count does not fit the hard limit:
+/// below that, an overcount can only raise the soft limit to the hard limit
+/// where an exact count would have left it. The kernel's default limit is 8 MiB
+/// (64 KiB before Linux 5.16), and it reports a shortfall as a bare `ENOMEM`.
+/// When the hard limit covers the need, this raises the soft limit to the hard
+/// limit, which leaves room for the charges it cannot count. Otherwise it fails
+/// with the fix spelled out.
+///
+/// When the hard limit is too low and the CQ was left at its default, the
+/// rings are fitted to the hard limit instead (`fit_ring_sizes`), which lowers
+/// `cq_entries`, and the `sq_entries` and `max_connections` left at their
+/// defaults, in `config`, and logs one line at `warn` naming the sizes.
+///
+/// The kernel compares the limit with everything the same user has charged in
+/// any process, which this cannot see, so passing here does not rule out an
+/// `ENOMEM` at setup; the setup error names the limit in that case. A region
+/// added later through `Runtime::register_region` is not counted here; if that
+/// call fails with `ENOMEM`, its error names the limit and the regions already
+/// registered.
+fn ensure_memlock_limit(config: &mut Config, workers: usize) -> Result<(), crate::error::Error> {
+    use crate::error::{MemlockLimit, MemlockPlan, describe_memlock_shortfall, memlock_plan};
+    use crate::memlock::{
+        FitStop, KernelVersion, RingCharge, RingSizes, charges_rings_by_version, fit_ring_sizes,
+        has_cap_ipc_lock, kernel_charges_rings,
+    };
+
+    if has_cap_ipc_lock() {
+        return Ok(());
+    }
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
+    let kernel = KernelVersion::current();
+    let mut charge = RingCharge {
+        charged: charges_rings_by_version(kernel),
+        measured: false,
+    };
+    let mut required = memlock_required(config, workers, charge.charged, page);
+    if required == 0 {
+        return Ok(());
+    }
+    let limit = MemlockLimit::read().map_err(crate::error::Error::Io)?;
+    let mut plan = memlock_plan(required, &limit);
+    if plan == MemlockPlan::HardTooLow && charge.charged {
+        charge = kernel_charges_rings();
+        if !charge.charged {
+            required = memlock_required(config, workers, false, page);
+            if required == 0 {
+                return Ok(());
+            }
+            plan = memlock_plan(required, &limit);
+        }
+    }
+    let charges_rings = charge.charged;
+    match plan {
+        MemlockPlan::Sufficient => Ok(()),
+        MemlockPlan::RaiseSoftTo(soft) => {
+            let rlim = libc::rlimit {
+                rlim_cur: soft,
+                rlim_max: limit.hard,
+            };
+            if unsafe { libc::setrlimit(libc::RLIMIT_MEMLOCK, &rlim) } != 0 {
+                return Err(crate::error::Error::Io(io::Error::last_os_error()));
+            }
+            Ok(())
+        }
+        MemlockPlan::HardTooLow => {
+            let current = RingSizes {
+                max_connections: config.max_connections,
+                sq_entries: config.sq_entries,
+                cq_entries: config.cq_entries,
+            };
+            let fit = charges_rings.then(|| {
+                fit_ring_sizes(current, config.sizes_set, |sizes| {
+                    memlock_required_for(
+                        config,
+                        sizes.sq_entries,
+                        sizes.cq_entries,
+                        workers,
+                        true,
+                        page,
+                    ) <= limit.hard
+                })
+            });
+            if let Some(Ok(sizes)) = fit {
+                let rlim = libc::rlimit {
+                    rlim_cur: limit.hard,
+                    rlim_max: limit.hard,
+                };
+                if unsafe { libc::setrlimit(libc::RLIMIT_MEMLOCK, &rlim) } != 0 {
+                    return Err(crate::error::Error::Io(io::Error::last_os_error()));
+                }
+                config.max_connections = sizes.max_connections;
+                config.sq_entries = sizes.sq_entries;
+                config.cq_entries = sizes.cq_entries;
+                log::warn!(
+                    "RLIMIT_MEMLOCK hard limit {} KiB is below the {} KiB that \
+                         {workers} worker(s) need at max_connections {}, sq_entries {}, \
+                         cq_entries {}; using max_connections {}, sq_entries {}, cq_entries {} \
+                         per worker. Raise the limit (`ulimit -l`, or `LimitMEMLOCK=`) to run \
+                         at max_connections {}, sq_entries {}, cq_entries {}, or set \
+                         cq_entries on the builder to fail instead of running smaller.",
+                    limit.hard.div_ceil(1024),
+                    required.div_ceil(1024),
+                    current.max_connections,
+                    current.sq_entries,
+                    current.cq_entries,
+                    sizes.max_connections,
+                    sizes.sq_entries,
+                    sizes.cq_entries,
+                    current.max_connections,
+                    current.sq_entries,
+                    current.cq_entries,
+                );
+                return Ok(());
+            }
+            let stop = fit.and_then(Result::err);
+            let mut what = format!("{workers} worker(s)");
+            if charges_rings {
+                what.push_str(&match kernel {
+                    Some(k) if charge.measured => {
+                        format!(", whose io_uring rings Linux {k} charges to the limit,")
+                    }
+                    _ => ", whose io_uring rings this kernel may charge to the limit,".into(),
+                });
+            }
+            if !config.registered_regions.is_empty() {
+                what.push_str(&format!(
+                    " each registering {} region(s)",
+                    config.registered_regions.len()
+                ));
+            }
+            let mut message = describe_memlock_shortfall(required, &limit, &what);
+            match stop {
+                None => {}
+                Some(FitStop::CqSet) => message.push_str(
+                    " cq_entries was set on the builder, so launch did not lower it to fit the \
+                     limit; left at its default, launch would have tried smaller CQs.",
+                ),
+                Some(FitStop::MaxConnections {
+                    max_connections,
+                    needs_cq,
+                }) => message.push_str(&format!(
+                    " Launch lowers cq_entries left at its default to fit the limit, but \
+                     max_connections {max_connections}, set on the builder, needs a CQ of at \
+                     least {needs_cq} entries (16000 connections per 65536), and that does not \
+                     fit; set a lower max_connections, or leave it at its default."
+                )),
+                Some(FitStop::SqEntries { sq_entries }) => message.push_str(&format!(
+                    " Launch lowers cq_entries left at its default to fit the limit, but \
+                     sq_entries {sq_entries}, set on the builder, needs a CQ at least that \
+                     large, and that does not fit; set a lower sq_entries, or leave it at its \
+                     default."
+                )),
+                Some(FitStop::Floor) => message.push_str(&format!(
+                    " Lowering cq_entries, and the sq_entries and max_connections left at \
+                     their defaults, did not fit the rings either, down to {} CQ entries.",
+                    crate::memlock::FIT_MIN_CQ_ENTRIES
+                )),
+            }
+            Err(crate::error::Error::ResourceLimit(message))
+        }
+    }
+}
+
+/// Make room in `RLIMIT_MEMLOCK` for the fixed-buffer send probe
+/// (`backend/uring/fixed_send.rs`), on top of what the workers need, by
+/// raising the soft limit when the hard limit allows. When it does not, the
+/// probe is told not to run, so its charge cannot take memory the workers or
+/// the regions were given; launch does not fail for it.
+fn reserve_probe_memlock(config: &Config, workers: usize) {
+    use crate::backend::uring::fixed_send;
+    use crate::error::MemlockLimit;
+    use crate::memlock::{
+        KernelVersion, charges_rings_by_version, has_cap_ipc_lock, kernel_charges_rings,
+    };
+
+    if fixed_send::probed() || has_cap_ipc_lock() {
+        fixed_send::allow();
+        return;
+    }
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
+    let Ok(limit) = MemlockLimit::read() else {
+        fixed_send::refuse("RLIMIT_MEMLOCK could not be read".into());
+        return;
+    };
+    let needed = |charges_rings| {
+        let workers = memlock_required(config, workers, charges_rings, page);
+        (
+            workers,
+            workers.saturating_add(fixed_send::memlock_charge(charges_rings, page)),
+        )
+    };
+    // As `ensure_memlock_limit`: the version rule first, and a measurement
+    // of the running kernel when that does not fit.
+    let mut charges_rings = charges_rings_by_version(KernelVersion::current());
+    if charges_rings && needed(true).1 > limit.hard {
+        charges_rings = kernel_charges_rings().charged;
+    }
+    let (workers_need, total) = needed(charges_rings);
+    if limit.soft >= total {
+        fixed_send::allow();
+        return;
+    }
+    if limit.hard >= total {
+        let rlim = libc::rlimit {
+            rlim_cur: total,
+            rlim_max: limit.hard,
+        };
+        if unsafe { libc::setrlimit(libc::RLIMIT_MEMLOCK, &rlim) } == 0 {
+            fixed_send::allow();
+            return;
+        }
+    }
+    fixed_send::refuse(format!(
+        "RLIMIT_MEMLOCK (hard limit {} KiB) has no room for the probe's buffer beside the \
+         {} KiB the workers need",
+        limit.hard.div_ceil(1024),
+        workers_need.div_ceil(1024),
+    ));
+}
+
+#[cfg(test)]
+mod kernel_floor_tests {
+    use super::check_kernel_floor;
+    use crate::memlock::KernelVersion;
+
+    fn k(major: u32, minor: u32) -> Option<KernelVersion> {
+        Some(KernelVersion { major, minor })
+    }
+
+    #[test]
+    fn a_kernel_below_the_floor_is_refused_with_both_versions_named() {
+        let err = check_kernel_floor(k(6, 7)).expect_err("6.7 is below the floor");
+        let crate::error::Error::RingSetup(msg) = err else {
+            panic!("not RingSetup: {err:?}");
+        };
+        assert!(msg.contains("Linux 6.7"), "{msg}");
+        assert!(msg.contains("Linux 6.8 or later"), "{msg}");
+        assert!(msg.contains("force-mio"), "{msg}");
+        assert!(check_kernel_floor(k(5, 15)).is_err());
+    }
+
+    #[test]
+    fn the_floor_and_later_kernels_pass_and_an_unknown_one_is_not_refused() {
+        for kernel in [k(6, 8), k(6, 12), k(7, 0), None] {
+            assert!(check_kernel_floor(kernel).is_ok(), "{kernel:?}");
+        }
+    }
+}

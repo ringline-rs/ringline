@@ -1,0 +1,133 @@
+# RINGLINE-44: udp_connected_bind_sends_after_peer_was_unreachable on io_uring.
+# Runs the sends/receives-after-unreachable tests with output, then the full
+# lib and integration suites. Mutation M1 removes the resend of a send to the
+# connected peer that completes with ECONNREFUSED; the test must fail under
+# it. M2, M3 and M4 mutate the resend's unit tests' subject (see the payload).
+#
+#   git diff <ref>..HEAD -- ringline > change.patch
+#   systemslab artifact upload change.patch --context "$CTX"
+#   systemslab submit experiments/udp-unreachable-verify.toml --context "$CTX" \
+#     -p ref=<commit on {repo}> -p patch_artifact=<artifact id>
+
+name = "udp unreachable on {image}"
+
+[params]
+image = "debian-13-6.12"
+ref = "88551d94"
+repo = "https://github.com/brayniac/ringline"
+patch_artifact = "set-me"
+
+[[jobs]]
+name = "vm"
+tags = ["validation"]
+
+[[jobs.steps]]
+uses = "anvil-vm"
+
+[jobs.steps.with]
+shape = "z4.c"
+image = "{image}"
+slots = 1
+memory_gib = 16
+ports = 0
+gpu = false
+boot_timeout = 600
+payload_timeout = 5400
+upload = false
+inputs = [{ artifact = "{patch_artifact}", name = "change.patch", dest = "/home/anvil" }]
+artifacts = ["/home/anvil/run.log", "/home/anvil/probe.out", "/home/anvil/lib.out", "/home/anvil/int.out", "/home/anvil/clippy.out"]
+payload = '''
+set -o pipefail
+echo 1 > /home/anvil/status
+{
+  cat /etc/anvil-instance.json 2>/dev/null; echo
+  echo "== guest =="; uname -r; nproc; grep PRETTY /etc/os-release
+  if ! command -v cc >/dev/null || ! command -v git >/dev/null; then
+    sudo apt-get update -qq
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential git curl >/dev/null
+  fi
+  if ! command -v cargo >/dev/null; then
+    curl -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal -c clippy
+    . "$HOME/.cargo/env"
+  fi
+  rustup component add clippy >/dev/null 2>&1
+  rustc -V
+  sysctl kernel.io_uring_disabled 2>/dev/null
+  # A test binary needs a generous RLIMIT_NOFILE, and on kernels that charge
+  # rings to RLIMIT_MEMLOCK the default 8 MiB is too low (CLAUDE.md). This
+  # group is a subshell of the pipeline, so raise its limits, not $$.
+  sudo prlimit --pid $BASHPID --memlock=unlimited:unlimited --nofile=65536:65536 || exit 1
+  ulimit -n; ulimit -l
+  git clone -q {repo} "$HOME/src" || { echo "CLONE FAILED"; exit 1; }
+  cd "$HOME/src" && git checkout -q {ref} || { echo "CHECKOUT FAILED"; exit 1; }
+  git log --oneline -1
+  sha256sum /home/anvil/change.patch
+  if [ -s /home/anvil/change.patch ]; then
+    git apply /home/anvil/change.patch || { echo "PATCH FAILED"; exit 1; }
+  fi
+  git status --short
+  # A mio build would not run the code under test.
+  cargo build --locked -q -p ringline-bench --bin bench-server || { echo "BUILD FAILED"; exit 1; }
+  backend=$(./target/debug/bench-server --print-backend)
+  echo "backend=$backend"
+  [ "$backend" = "io_uring" ] || { echo "BACKEND MISMATCH"; exit 1; }
+
+  T=udp_connected_bind_sends_after_peer_was_unreachable
+  cargo test --locked -p ringline --test udp -- $T 2>&1 | grep -E "^test |test result|panicked"
+  # Mutation M1: a failed connected send is not resent.
+  e=ringline/src/backend/uring/event_loop.rs
+  cp $e /tmp/mut.orig
+  sed -i 's/&& !slot.resent/\&\& false \&\& !slot.resent/' $e
+  if cmp -s $e /tmp/mut.orig; then echo "RESULT mutation=M1 APPLIED_NOTHING"; else
+    cargo test --locked -p ringline --test udp -- $T > /home/anvil/probe.out 2>&1
+    echo "RESULT mutation=M1 rc=$?"
+    grep -E "^test |test result|panicked|should" /home/anvil/probe.out
+    cp /tmp/mut.orig $e
+  fi
+  # The resend's unit tests, then two mutations of them.
+  U=sent_again
+  cargo test --locked -p ringline --lib -- $U a_refused_udp_resend_is_retried 2>&1 | grep -E "^test |test result|panicked"
+  # Together in one process, 20 times: the tests share no process-global state.
+  ok=0; for i in $(seq 20); do cargo test --locked -q -p ringline --lib -- $U a_refused_udp_resend_is_retried >/dev/null 2>&1 && ok=$((ok+1)); done
+  echo "RESULT unit_together_ok=$ok/20"
+  # M2: the slot is never marked resent. Predicted: the sent-again-once test fails.
+  sed -i 's/^            slot.resent = true;$/            let _ = slot;/' $e
+  if cmp -s $e /tmp/mut.orig; then echo "RESULT mutation=M2 APPLIED_NOTHING"; else
+    cargo test --locked -p ringline --lib -- $U 2>&1 | grep -E "^test |test result|panicked"
+    echo "RESULT mutation=M2 done"
+    cp /tmp/mut.orig $e
+  fi
+  # M3: any destination counts. Predicted: the only-ECONNREFUSED test fails.
+  sed -i 's/^            && slot.to_connected_peer$/            \&\& (slot.to_connected_peer || true)/' $e
+  if cmp -s $e /tmp/mut.orig; then echo "RESULT mutation=M3 APPLIED_NOTHING"; else
+    cargo test --locked -p ringline --lib -- $U 2>&1 | grep -E "^test |test result|panicked"
+    echo "RESULT mutation=M3 done"
+    cp /tmp/mut.orig $e
+  fi
+  # M4: a resend of a GSO send (SendMsg) pushes nothing. Predicted: the GSO
+  # sent-again test fails.
+  d=ringline/src/backend/uring/driver.rs
+  cp $d /tmp/mut4.orig
+  sed -i 's/^            self.ring.submit_sendmsg(fd_index, msghdr, ud).is_ok()$/            { let _ = (fd_index, msghdr); true }/' $d
+  if cmp -s $d /tmp/mut4.orig; then echo "RESULT mutation=M4 APPLIED_NOTHING"; else
+    cargo test --locked -p ringline --lib -- $U 2>&1 | grep -E "^test |test result|panicked"
+    echo "RESULT mutation=M4 done"
+    cp /tmp/mut4.orig $d
+  fi
+  {
+    cargo clippy --locked --all-targets -- -D warnings; echo "clippy_uring rc=$?"
+    cargo clippy --locked --all-targets --features force-mio -- -D warnings; echo "clippy_mio rc=$?"
+    RINGLINE_STUB_ENGINE=1 cargo clippy --locked -p ringline -- -D warnings; echo "clippy_stub rc=$?"
+  } > /home/anvil/clippy.out 2>&1
+  grep -E "^error|rc=" /home/anvil/clippy.out
+  cargo test --locked -p ringline --lib > /home/anvil/lib.out 2>&1
+  echo "RESULT lib_rc=$?"
+  cargo test --locked -p ringline --test '*' > /home/anvil/int.out 2>&1
+  int_rc=$?
+  echo "RESULT integration_rc=$int_rc"
+  grep -E "FAILED|panicked|left:|right:" /home/anvil/int.out | head -40
+  grep -E "FAILED|failed|test result|panicked" /home/anvil/lib.out | tail -10
+  [ $int_rc -eq 0 ] && echo 0 > /home/anvil/status
+} 2>&1 | tee /home/anvil/run.log
+exit "$(cat /home/anvil/status)"
+'''

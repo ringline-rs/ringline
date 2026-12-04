@@ -919,7 +919,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         // length it was armed with.
         let mut out = std::mem::take(&mut self.driver.tls_out);
         let tls_result = unsafe {
-            crate::tls::feed_tls_received_mio(
+            crate::tls::backend_mio::feed_tls_received_mio(
                 tls_table,
                 &mut self.driver.accumulators,
                 &mut out,
@@ -1132,7 +1132,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         // handshake completes (`apply_tls_recv_result`).
         if tls && let Some(ref mut tls_table) = self.driver.tls_table {
             let mut out = std::mem::take(&mut self.driver.tls_out);
-            crate::tls::flush_tls_output_mio_queued(tls_table, &mut out, conn_index);
+            crate::tls::backend_mio::flush_tls_output_mio_queued(tls_table, &mut out, conn_index);
             for bytes in out.drain(..) {
                 self.driver.queue_send(idx, PendingSend::plain(bytes));
             }

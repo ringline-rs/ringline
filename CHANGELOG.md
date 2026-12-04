@@ -1871,6 +1871,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   and unconnected io_uring sockets delivered it. It is now delivered as an
   empty datagram. In 0.2.0 to 0.6.12. (#1058)
 
+- On io_uring, a datagram sent to the peer of a UDP socket bound with
+  `bind_udp_connected`, while the socket held a pending ICMP error from an
+  earlier datagram (the peer's port was unreachable), was dropped:
+  `send_to` had already returned `Ok`, and the send completed with the
+  earlier datagram's `ECONNREFUSED`, counted in `ringline/udp`
+  `op=send_errors`. Such a send is now made once more, as the mio backend
+  retries it, and counts as a send error only if that also fails. A send
+  to another address on the same socket is not retried, on either
+  backend. The resent datagram can follow sends made after it. In 0.2.0
+  to 0.6.12. (#1063)
+
 - On Linux with the mio backend (a `force-mio` build, or one made on a
   host with a kernel older than 6.8), a send waiting for room on a
   Unix-domain connection whose peer called `shutdown(SHUT_RD)` waited until

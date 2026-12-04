@@ -627,6 +627,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             self.drain_disconnect_retries();
             self.drain_send_pollout_retries();
             self.retry_recv_arms();
+            self.retry_udp_resends();
             self.driver.ring.retry_disk_pushes();
             self.retry_connects(std::time::Instant::now());
             // Set the wait before the next retry of what the ring refused
@@ -1215,8 +1216,8 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// until an unrelated completion arrives.
     ///
     /// What the ring refused does not keep the worker from blocking: a
-    /// receive arm, send, hangup poll, UDP re-arm, merged accept arm or
-    /// disk-I/O command the ring could not take, or a submit the kernel refused with SQEs left queued, is
+    /// receive arm, send, hangup poll, UDP re-arm, UDP resend, merged accept
+    /// arm or disk-I/O command the ring could not take, or a submit the kernel refused with SQEs left queued, is
     /// retried after every wait, and the wait is bounded by its next retry
     /// (`Driver::push_retries_pending`, `Driver::push_retry`, part of
     /// `Driver::next_deadline`).
@@ -1588,7 +1589,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         let Some(tls_table) = self.driver.tls_table.as_mut() else {
             return;
         };
-        let mut out = crate::tls::TlsOutput {
+        let mut out = crate::tls::backend_uring::TlsOutput {
             sends: &mut self.driver.tls_out_scratch,
             held: &mut self.driver.tls_held_scratch,
             hold,
@@ -1597,7 +1598,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         // and the kernel wrote `received` bytes at its target, within the
         // length it was armed with.
         let mut tls_result = unsafe {
-            crate::tls::feed_tls_received(
+            crate::tls::backend_uring::feed_tls_received(
                 tls_table,
                 &mut self.driver.accumulators,
                 &mut self.driver.send_copy_pool,
@@ -1923,6 +1924,20 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         });
         list.append(&mut self.driver.hangup_poll_retries);
         self.driver.hangup_poll_retries = list;
+    }
+
+    /// Push the UDP resends the ring refused (`Driver::udp_resend_retries`).
+    /// A push refused again stays on the list.
+    fn retry_udp_resends(&mut self) {
+        if self.driver.udp_resend_retries.is_empty() {
+            return;
+        }
+        let list = std::mem::take(&mut self.driver.udp_resend_retries);
+        for ud in list {
+            if !self.driver.push_udp_send(ud) {
+                self.driver.udp_resend_retries.push(ud);
+            }
+        }
     }
 
     /// Arm the receives the ring refused (`Driver::recv_arm_retries`, #830).
@@ -4499,12 +4514,12 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         if let Some(ref mut tls_table) = self.driver.tls_table
             && tls_table.get_mut(conn_index).is_some()
         {
-            let mut out = crate::tls::TlsOutput {
+            let mut out = crate::tls::backend_uring::TlsOutput {
                 sends: &mut self.driver.tls_out_scratch,
                 held: &mut self.driver.tls_held_scratch,
                 hold: false,
             };
-            let flushed = crate::tls::flush_tls_output(
+            let flushed = crate::tls::backend_uring::flush_tls_output(
                 tls_table,
                 &mut self.driver.send_copy_pool,
                 conn_index,
@@ -4959,6 +4974,30 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         let (slot_idx, pool_slot) =
             crate::backend::uring::driver::decode_udp_send_payload(ud.payload());
         let idx = udp_index as usize;
+
+        // A connected socket reports an earlier datagram's ICMP
+        // port-unreachable once, to the next send (to any address) or
+        // receive on the socket; a send that takes it sends nothing. A send
+        // to the connected peer is sent again from its slot, once, as the
+        // mio backend retries its `send`; a send to another address is not. The slot and its pool memory
+        // stay held until the second attempt completes, and a second
+        // failure is counted below. The resent datagram can follow sends
+        // made after it.
+        if result == -libc::ECONNREFUSED
+            && let Some(slot) = self
+                .driver
+                .udp_sockets
+                .get_mut(idx)
+                .and_then(|sock| sock.send_slots.get_mut(slot_idx as usize))
+            && slot.to_connected_peer
+            && !slot.resent
+        {
+            slot.resent = true;
+            if !self.driver.push_udp_send(ud) {
+                self.driver.udp_resend_retries.push(ud);
+            }
+            return;
+        }
 
         self.release_pool_slot(pool_slot);
 
@@ -7299,6 +7338,120 @@ mod tests {
         for i in 0..n {
             assert!(end_udp_recv(&mut el, ud, libc::ECONNREFUSED), "end {i}");
         }
+    }
+
+    /// The user_data of the send `udp_send_to` pushed last.
+    fn last_udp_send(el: &AsyncEventLoop<NoopHandler>) -> u64 {
+        el.driver
+            .ring
+            .last_pushed
+            .as_ref()
+            .expect("a send was pushed")
+            .user_data
+    }
+
+    /// A send to the connected peer that completes with an earlier
+    /// datagram's `ECONNREFUSED` is pushed again once, and keeps its send
+    /// slot and pool slot until the second completion, which releases both.
+    /// (`SEND_ERRORS` is process-global, so the integration test
+    /// `udp_connected_bind_sends_after_peer_was_unreachable` checks it.)
+    #[test]
+    fn a_connected_udp_send_refused_by_an_earlier_icmp_error_is_sent_again_once() {
+        let (mut el, _) = udp_connected_loop();
+        let peer = el.driver.udp_sockets[0].connected_peer.unwrap();
+        let free_slots = el.driver.udp_sockets[0].send_freelist.len();
+        let free_pool = el.driver.send_copy_pool.free_count();
+        el.driver.udp_send_to(0, peer, b"datagram", None).unwrap();
+        let ud = last_udp_send(&el);
+
+        el.driver.ring.last_pushed = None;
+        el.test_dispatch_cqe(ud, -libc::ECONNREFUSED, 0);
+        assert_eq!(last_udp_send(&el), ud, "the same send is pushed again");
+        assert_eq!(el.driver.udp_sockets[0].send_freelist.len(), free_slots - 1);
+        assert_eq!(el.driver.send_copy_pool.free_count(), free_pool - 1);
+
+        el.driver.ring.last_pushed = None;
+        el.test_dispatch_cqe(ud, -libc::ECONNREFUSED, 0);
+        assert!(el.driver.ring.last_pushed.is_none(), "sent again only once");
+        assert_eq!(el.driver.udp_sockets[0].send_freelist.len(), free_slots);
+        assert_eq!(el.driver.send_copy_pool.free_count(), free_pool);
+    }
+
+    /// A GSO send to the connected peer goes out as a `SendMsg`, and its
+    /// resend pushes the same `SendMsg` again.
+    #[test]
+    fn a_connected_gso_udp_send_refused_by_an_earlier_icmp_error_is_sent_again_once() {
+        let (mut el, _) = udp_connected_loop();
+        let peer = el.driver.udp_sockets[0].connected_peer.unwrap();
+        let free_slots = el.driver.udp_sockets[0].send_freelist.len();
+        let free_pool = el.driver.send_copy_pool.free_count();
+        el.driver.udp_send_to(0, peer, &[0; 16], Some(8)).unwrap();
+        let ud = last_udp_send(&el);
+        assert_eq!(UserData(ud).tag(), Some(OpTag::SendMsgUdp));
+
+        el.driver.ring.last_pushed = None;
+        el.test_dispatch_cqe(ud, -libc::ECONNREFUSED, 0);
+        let sqe = el
+            .driver
+            .ring
+            .last_pushed
+            .expect("the send is pushed again");
+        assert_eq!(sqe.user_data, ud);
+        assert!(
+            matches!(sqe.op, crate::backend::uring::sqe::Op::SendMsg { .. }),
+            "{:?}",
+            sqe.op
+        );
+
+        el.driver.ring.last_pushed = None;
+        el.test_dispatch_cqe(ud, 16, 0);
+        assert!(el.driver.ring.last_pushed.is_none());
+        assert_eq!(el.driver.udp_sockets[0].send_freelist.len(), free_slots);
+        assert_eq!(el.driver.send_copy_pool.free_count(), free_pool);
+    }
+
+    /// Only `ECONNREFUSED` on a send to the connected peer is sent again,
+    /// as the mio backend retries: another errno, or a send to another
+    /// address, is released at once.
+    #[test]
+    fn a_udp_send_is_sent_again_only_for_econnrefused_to_the_connected_peer() {
+        let (mut el, _) = udp_connected_loop();
+        let peer = el.driver.udp_sockets[0].connected_peer.unwrap();
+        let other: std::net::SocketAddr = "127.0.0.1:7".parse().unwrap();
+        let free_slots = el.driver.udp_sockets[0].send_freelist.len();
+        for (to, errno) in [(peer, libc::EHOSTUNREACH), (other, libc::ECONNREFUSED)] {
+            el.driver.udp_send_to(0, to, b"datagram", None).unwrap();
+            let ud = last_udp_send(&el);
+            el.driver.ring.last_pushed = None;
+            el.test_dispatch_cqe(ud, -errno, 0);
+            assert!(
+                el.driver.ring.last_pushed.is_none(),
+                "{to} {errno}: not sent again"
+            );
+            assert_eq!(
+                el.driver.udp_sockets[0].send_freelist.len(),
+                free_slots,
+                "{to} {errno}: released"
+            );
+        }
+    }
+
+    /// A resend the ring refuses waits on `udp_resend_retries`, keeps the
+    /// worker's wait bounded, and is pushed by `retry_udp_resends`.
+    #[test]
+    fn a_refused_udp_resend_is_retried() {
+        let (mut el, _) = udp_connected_loop();
+        let peer = el.driver.udp_sockets[0].connected_peer.unwrap();
+        el.driver.udp_send_to(0, peer, b"datagram", None).unwrap();
+        let ud = last_udp_send(&el);
+        el.driver.ring.force_push_failures(1);
+        el.driver.ring.last_pushed = None;
+        el.test_dispatch_cqe(ud, -libc::ECONNREFUSED, 0);
+        assert_eq!(el.driver.udp_resend_retries.len(), 1);
+        assert!(el.driver.push_retries_pending() > 0);
+        el.retry_udp_resends();
+        assert!(el.driver.udp_resend_retries.is_empty());
+        assert_eq!(last_udp_send(&el), ud);
     }
 
     /// A UDP re-arm that cannot be submitted stays listed, bounds the

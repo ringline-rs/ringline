@@ -40,6 +40,8 @@ pub(crate) use uring::event_loop::AsyncEventLoop;
 pub(crate) use uring::provided::ProvidedBufRing;
 #[cfg(has_io_uring)]
 pub(crate) use uring::ring::Ring;
+#[cfg(has_io_uring)]
+pub(crate) use uring::wake;
 
 // ── portable backend (cross-platform fallback) ─────────────────────────
 
@@ -55,3 +57,5 @@ pub(crate) type ActiveDriver = self::portable::driver::Driver;
 pub use self::portable::conn_io::ForwardFuture;
 #[cfg(not(has_io_uring))]
 pub(crate) use self::portable::event_loop::AsyncEventLoop;
+#[cfg(not(has_io_uring))]
+pub(crate) use self::portable::wake;
