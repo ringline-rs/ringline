@@ -1893,7 +1893,15 @@ reading otherwise.
   `ECONNRESET`; one that sends 10 bytes and a FIN resolves `Ok(10)`. On
   mio the reset test fails with the teardown change reverted (it reports
   `Ok(10)`), and the FIN test fails when the FIN path is mutated to report
-  an error. io_uring: RINGLINE23_IO_URING_RESULT.
+  an error. io_uring (SystemsLab `01a241b0-5f12-71be-2fd1-a04897460450`,
+  Debian 13, Linux 6.12.116, one run): both tests pass, and so do the lib
+  suite (1243 passed), every ringline integration test and the three
+  clippy runs. With the L2 change reverted, the reset test fails reporting
+  `Ok(10)` and the FIN test passes. With the FIN branch made to resolve
+  `Err`, only the FIN test fails. An earlier run,
+  `01a241a9-477e-710b-1e00-cb79069446d8`, gave the same test and mutation
+  results, but its clippy and lib builds failed on an io_uring-only unit
+  test that still read the errno directly.
 - **L3** `recv_ready` resolves when unread bytes exist, including bytes a
   parser has already declined. A loop of `recv_ready().await` then
   `try_with_data`, with a 200-byte message arriving in two writes 200 ms
