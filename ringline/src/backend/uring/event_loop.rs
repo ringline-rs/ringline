@@ -16327,7 +16327,28 @@ mod tests {
     /// no test here submits the ring.
     enum PushTarget {
         Tcp(std::net::SocketAddr),
+        /// A TCP connect that sets up TLS client state first
+        /// (`start_connect_tls`); needs a loop from `make_push_loop`.
+        Tls(std::net::SocketAddr),
         Unix(std::path::PathBuf),
+    }
+
+    /// A test loop for `target`: one with a TLS client config when the target
+    /// is TLS.
+    fn make_push_loop(target: &PushTarget) -> AsyncEventLoop<NoopHandler> {
+        match target {
+            PushTarget::Tls(_) => make_test_loop_with_config(
+                test_config_builder()
+                    .tls_client(
+                        ringline_tls_config::TlsClientConfig::builder()
+                            .build()
+                            .expect("a default client config builds"),
+                    )
+                    .build()
+                    .expect("valid config"),
+            ),
+            _ => make_test_loop(),
+        }
     }
 
     fn push_targets(listener: &std::net::TcpListener) -> [PushTarget; 2] {
@@ -16347,6 +16368,7 @@ mod tests {
         let mut ctx = el.driver.make_ctx();
         let token = match target {
             PushTarget::Tcp(addr) => ctx.start_connect(*addr, timeout),
+            PushTarget::Tls(addr) => ctx.start_connect_tls(*addr, "localhost", timeout),
             PushTarget::Unix(path) => ctx.start_connect_unix(path, timeout),
         }?;
         // Both targets are plaintext, which `ConnectFuture::submit` marks
@@ -16470,8 +16492,10 @@ mod tests {
     #[test]
     fn a_refused_connect_push_without_a_timeout_is_would_block() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        for target in push_targets(&listener) {
-            let mut el = make_test_loop();
+        let mut targets = Vec::from(push_targets(&listener));
+        targets.push(PushTarget::Tls(listener.local_addr().unwrap()));
+        for target in targets {
+            let mut el = make_push_loop(&target);
             let ci = next_outbound_index(&mut el);
             el.driver.ring.force_push_failures(1);
             let err = match start_push_target(&mut el, &target, None) {
@@ -16487,6 +16511,48 @@ mod tests {
                 Some(&(ci, vec![-1])),
                 "the fixed file is not cleared"
             );
+            if let Some(tls) = el.driver.tls_table.as_ref() {
+                assert!(!tls.has(ci), "the TLS state is not removed");
+            }
+        }
+    }
+
+    /// A connect whose retry was pushed (a Connect is in the kernel) and
+    /// whose deadline then passes is cancelled by user_data, like any other
+    /// connect in the kernel, and resolves `TimedOut`.
+    #[test]
+    fn a_pushed_connect_retry_is_cancelled_at_its_deadline() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        for target in push_targets(&listener) {
+            let mut el = make_test_loop();
+            el.driver.ring.force_push_failures(1);
+            let timeout = std::time::Duration::from_millis(100);
+            let token = start_push_target(&mut el, &target, Some(timeout))
+                .expect("a refused push with a timeout is not an error");
+            let ci = token.index;
+            let due = el.driver.connect_retries[0].next_at.expect("scheduled");
+
+            // The retry is taken: the Connect is in the kernel.
+            el.driver.ring.last_pushed = None;
+            el.retry_connects(due);
+            let ud = UserData::encode(OpTag::Connect, ci, token.generation);
+            assert_eq!(
+                el.driver
+                    .ring
+                    .last_pushed
+                    .expect("a Connect was pushed")
+                    .user_data,
+                ud.raw()
+            );
+            assert!(el.driver.connect_retries[0].next_at.is_none());
+
+            // The deadline passes before the Connect completes.
+            std::thread::sleep(timeout + std::time::Duration::from_millis(20));
+            el.driver.ring.pushed_cancels.clear();
+            el.check_connect_deadlines();
+            assert!(el.driver.connect_retries.is_empty());
+            assert_eq!(el.driver.ring.pushed_cancels, vec![ud.raw()]);
+            assert_eq!(connect_error_kind(&el, ci), Some(io::ErrorKind::TimedOut));
         }
     }
 
