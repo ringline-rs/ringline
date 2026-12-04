@@ -6119,9 +6119,9 @@ impl UdpSendHalf {
     /// [`crate::error::UdpSendError::PoolExhausted`], rather than busy-looping.
     /// On the io_uring backend the future suspends until a send completion on
     /// this socket frees a socket slot, or any send on the worker, TCP and TLS
-    /// included, returns a pool slot. On the mio backend sends are synchronous and this future is
-    /// always immediately ready — callers can still use it to stay
-    /// backend-agnostic.
+    /// included, returns a pool slot. On the mio backend sends are
+    /// synchronous; this future yields to the executor once and then
+    /// resolves, so callers can still use it to stay backend-agnostic.
     pub fn send_ready(&mut self) -> UdpSendReadyFuture<'_> {
         UdpSendReadyFuture {
             udp_index: self.udp_index,

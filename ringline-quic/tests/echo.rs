@@ -399,9 +399,6 @@ impl QuicTestClient {
 
 #[test]
 fn quic_echo() {
-    if ringline::backend() == ringline::Backend::Mio {
-        return;
-    }
     let _guard = TEST_SERIALIZE.lock().unwrap_or_else(|e| e.into_inner());
     let (certs, key) = generate_self_signed();
     let quic_config = server_quic_config(certs.clone(), key);
@@ -443,9 +440,6 @@ fn quic_echo() {
 
 #[test]
 fn quic_multi_stream() {
-    if ringline::backend() == ringline::Backend::Mio {
-        return;
-    }
     let _guard = TEST_SERIALIZE.lock().unwrap_or_else(|e| e.into_inner());
     let (certs, key) = generate_self_signed();
     let quic_config = server_quic_config(certs.clone(), key);
@@ -494,9 +488,6 @@ fn quic_multi_stream() {
 
 #[test]
 fn quic_large_message() {
-    if ringline::backend() == ringline::Backend::Mio {
-        return;
-    }
     let _guard = TEST_SERIALIZE.lock().unwrap_or_else(|e| e.into_inner());
     let (certs, key) = generate_self_signed();
     let quic_config = server_quic_config(certs.clone(), key);
