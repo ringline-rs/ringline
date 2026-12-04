@@ -3809,6 +3809,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// its slots are marked in B (`SendCopyPool::begin_passing`) and the pass
     /// is counted. When one was the head, the head has moved, so the wake
     /// runs again for the new head.
+    ///
+    /// It also wakes every task parked in `UdpSendHalf::send_ready`, which
+    /// may now find a pool slot.
     fn wake_capacity_if_released(&mut self) {
         self.driver.sync_sealed(&mut self.executor);
         if !(self.driver.capacity_released || self.executor.send_scan_due()) {

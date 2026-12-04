@@ -7304,12 +7304,14 @@ impl UdpSendHalf {
         self.udp_index as usize
     }
 
-    /// Resolve when at least one UDP send slot is available on this socket.
+    /// Resolve when [`UdpSendHalf::send_to`] can take a datagram: this socket
+    /// has a free send slot and the worker's send copy pool has a free slot.
     ///
     /// Use this to back off when [`UdpSendHalf::send_to`] returns
     /// [`crate::error::UdpSendError::PoolExhausted`], rather than busy-looping.
-    /// On the io_uring backend the future suspends until a completion frees
-    /// a slot. On the mio backend sends are synchronous and this future is
+    /// On the io_uring backend the future suspends until a send completion on
+    /// this socket frees a socket slot, or any send on the worker, TCP and TLS
+    /// included, returns a pool slot. On the mio backend sends are synchronous and this future is
     /// always immediately ready — callers can still use it to stay
     /// backend-agnostic.
     pub fn send_ready(&mut self) -> UdpSendReadyFuture<'_> {
