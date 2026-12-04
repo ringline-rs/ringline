@@ -1865,6 +1865,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   and unconnected io_uring sockets delivered it. It is now delivered as an
   empty datagram. In 0.2.0 to 0.6.12. (#1058)
 
+- On Linux with `force-mio`, a send waiting for room on a Unix-domain
+  connection whose peer called `shutdown(SHUT_RD)` waited until the peer
+  closed: every write fails with `EPIPE`, and no readiness event reports
+  it. The mio backend now retries a send waiting for room once a second,
+  as io_uring's send backstop does, so the send fails with `EPIPE` within
+  about a second. On macOS a write after a Unix peer's `SHUT_RD` returns
+  `EAGAIN` until the peer closes, so there the send still waits for the
+  close. In 0.6.x and earlier, which retried only on a writable event.
+  (#PRNUM)
+
 - A connect whose setup failed with an operating-system error resolved to
   an `io::Error` of kind `Other` wrapping a `ringline::Error::Io`. It now
   resolves to that error, with its own kind: `socket(2)` failing (for
