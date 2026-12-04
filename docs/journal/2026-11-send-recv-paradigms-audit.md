@@ -2538,7 +2538,7 @@ findings are unaffected.
 | L6 | Open | `runtime/io.rs:4885–4886` says the policy is open; `connection.rs:73–81` unchanged |
 | L7 | Open | `fail_recv` overwrites the stored error (`runtime/mod.rs:952–958`) |
 | L8 | Documented (#1051); the owner chose no bound | `detach_for_recv` has no bound when the cap is `usize::MAX` (`accumulator.rs:783–787`); mio now reaches it through `arm_recv`. The `ParseResult::NeedAtLeast` and `ConfigBuilder::recv_accumulator_max` rustdoc say so |
-| L9 | Open; the owner chose to classify errnos as mio does (RINGLINE-42) | `on_udp_recv_ended` re-arms on any errno other than `ECANCELED` or `ENOBUFS` (`backend/uring/driver.rs:3484–3492`) |
+| L9 | Open; fixed later by RINGLINE-42 (#PRNUM): errnos are classified as mio does | `on_udp_recv_ended` re-arms on any errno other than `ECANCELED` or `ENOBUFS` (`backend/uring/driver.rs:3484–3492`) |
 | L10 | Fixed, #1016 | 2026-11-24 section |
 | L11 | Open | connected UDP sockets are armed with `RecvUdp` (`backend/uring/driver.rs:3543–3547`) |
 | L12 | Fixed, #1040 | probe before removing; own file removed when the acceptor exits |
