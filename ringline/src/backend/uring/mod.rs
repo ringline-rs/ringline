@@ -12,3 +12,4 @@ pub mod provided;
 pub(crate) mod ring;
 pub(crate) mod ring_memory;
 pub(crate) mod sqe;
+pub(crate) mod wake;
