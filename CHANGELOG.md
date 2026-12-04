@@ -1873,7 +1873,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   about a second. On macOS a write after a Unix peer's `SHUT_RD` returns
   `EAGAIN` until the peer closes, so there the send still waits for the
   close. In 0.6.x and earlier, which retried only on a writable event.
-  (#PRNUM)
+  (#1062)
 
 - A connect whose setup failed with an operating-system error resolved to
   an `io::Error` of kind `Other` wrapping a `ringline::Error::Io`. It now
