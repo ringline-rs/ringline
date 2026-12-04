@@ -1,6 +1,6 @@
 # 2026-11: Audit of the send and receive paradigms
 
-- **Status:** open — 28 confirmed findings (F1 to F28), 10 plausible (PL1 to PL10), 23 documentation findings (D1 to D23) and 18 design limitations put to the owner as questions (L1 to L18). Fixed, chosen by the owner from this record: F1 (#849), F2 (#850), PL10 (#886; its trailing open item closed by #903), and L18 answered with a handshake timeout (#868); F27, F28, L18 and PL10 were found while reviewing those fixes. Fixed later, citing this record: F3 (#1010), F27 and F28 (#1012), F4 and L10 (0.7.0-alpha.189: `SendGuard::as_bytes` replaces `as_ptr_len`, read after the guard is stored in its slab entry), F6 (#1008); after the f03eb85d reconciliation, F21 (#1035) and F17, F18 and D23 item 1's rustdoc half (#1036), F24 and D14 (#1038), PL4 (#1039), L12 (#1040), L17 item 1 (#1041), L17 item 2 and the non-UTF-8 half of item 3 (#1044), F10 and F20 (#1049), F7, L17 item 4 and F23 (#1050; F23's io_uring `ConnectionAborted` did not reproduce at bab3b0cd on Linux 6.12 or 7.3; the failed-send arm is fixed on both backends), F16, PL9 and D12 (#1051). Fixed by PRs that did not cite this record: F5 (#928), F8 (#857), F14 (#921), D4 (#965), PL8 (#1028). No longer applies: D7 (`send_chain` removed, #986); F12, F13, D15 as written, and the plaintext halves of L4 and L5 (mio's receive rework, #1026). Partly fixed or partly removed: F15 (#921, #925), F22 (#965, #986), F24 (#965; completed by #1038), F26 (#952, #986, #1016; test name open), D19 (#952), PL6 (#954), D1 (#921, #925, #955), D5 (#986), D18 (#1006), D23 (#1006, #1007). Reconciled against `main` at 146025cc on 2026-11-15, at 97597ea8 on 2026-11-22, at b826b824 (#1016) on 2026-11-24 and at f03eb85d on 2026-12-03, by reading. Open at f03eb85d: 16 confirmed findings, 8 plausible, 21 documentation findings and L1 to L9, L11 to L17 (L12 and L17 item 1 since fixed), with no owner decision recorded on the limitations; the io_uring arm of F23 and PL6's trigger need a Linux run. The invariant list was confirmed by three agents, not agreed line by line with the owner
+- **Status:** open — 28 confirmed findings (F1 to F28), 10 plausible (PL1 to PL10), 23 documentation findings (D1 to D23) and 18 design limitations put to the owner as questions (L1 to L18). Fixed, chosen by the owner from this record: F1 (#849), F2 (#850), PL10 (#886; its trailing open item closed by #903), and L18 answered with a handshake timeout (#868); F27, F28, L18 and PL10 were found while reviewing those fixes. Fixed later, citing this record: F3 (#1010), F27 and F28 (#1012), F4 and L10 (0.7.0-alpha.189: `SendGuard::as_bytes` replaces `as_ptr_len`, read after the guard is stored in its slab entry), F6 (#1008); after the f03eb85d reconciliation, F21 (#1035) and F17, F18 and D23 item 1's rustdoc half (#1036), F24 and D14 (#1038), PL4 (#1039), L12 (#1040), L17 item 1 (#1041), L17 item 2 and the non-UTF-8 half of item 3 (#1044), F10 and F20 (#1049), F7, L17 item 4 and F23 (#1050; F23's io_uring `ConnectionAborted` did not reproduce at bab3b0cd on Linux 6.12 or 7.3; the failed-send arm is fixed on both backends), F16, PL9 and D12 (#1051), PL1, PL2 and the zero-copy half of PL6 (#1052). Fixed by PRs that did not cite this record: F5 (#928), F8 (#857), F14 (#921), D4 (#965), PL8 (#1028). No longer applies: D7 (`send_chain` removed, #986); F12, F13, D15 as written, and the plaintext halves of L4 and L5 (mio's receive rework, #1026). Partly fixed or partly removed: F15 (#921, #925), F22 (#965, #986), F24 (#965; completed by #1038), F26 (#952, #986, #1016; test name open), D19 (#952), PL6 (#954; completed by #1052), D1 (#921, #925, #955), D5 (#986), D18 (#1006), D23 (#1006, #1007). Reconciled against `main` at 146025cc on 2026-11-15, at 97597ea8 on 2026-11-22, at b826b824 (#1016) on 2026-11-24 and at f03eb85d on 2026-12-03, by reading. Open at f03eb85d: 16 confirmed findings, 8 plausible, 21 documentation findings and L1 to L9, L11 to L17 (L12 and L17 item 1 since fixed), with no owner decision recorded on the limitations; the io_uring arm of F23 and PL6's trigger need a Linux run (F23's arm since traced on Linux in #1050; PL6's trigger since read in the kernel source: none on mainline). The invariant list was confirmed by three agents, not agreed line by line with the owner
 - **Span:** 2026-11-09 to 2026-11-10 · tree 6851de26 (`main`, 0.7.0-alpha.68) · PRs: #849 (F1), #850 (F2), #868 (L18), #886 (PL10); without citing this record: #857 (F8), #921 (F14; F15 and D1 in part), #925 (F15 and D1 in part), #955 (D1 in part), #928 (F5), #952 (F26 and D19 in part), #954 (PL6 in part), #903 (PL10's open item), #965 (D4; F22 and F24 in part), #986 (D7; F22, F26 and D5 in part), #1028 (PL8), #1026 (F12, F13, D15; L4 and L5 in part), #1007 (D23 in part); citing it: #1006 (D18 and D23 in part), #1008 (F6), #1010 (F3), #1012 (F27, F28), #1016 (F4, L10, F26's adds), #1035 (F21), #1036 (F17, F18, D23 in part), #1038 (F24, D14), #1039 (PL4), #1040 (L12), #1041 (L17 item 1), #1044 (L17 items 2, 3) · reconciled 2026-11-15 at 146025cc, 2026-11-22 at 97597ea8, 2026-11-24 at b826b824 (#1016) and 2026-12-03 at f03eb85d
 
 ## Goal
@@ -1240,6 +1240,37 @@ The code path is real; the trigger was not produced.
   `-EAGAIN` for a peek that follows a poll completion was not shown. If it
   does, the connection's FIN or reset is not seen until a reader parks
   (R7a).
+
+  Fixed in #1052 (2026-12-03, after the f03eb85d
+  reconciliation). From the Linux
+  source (7.4-rc5, read, not run): the peek is a `MSG_PEEK | MSG_DONTWAIT`
+  receive, so `io_recv_prep` sets `REQ_F_NOWAIT` and `io_queue_async`
+  completes it with `-EAGAIN` instead of polling (io_uring/net.c,
+  io_uring/io_uring.c). `tcp_recvmsg_locked` returns `-EAGAIN` only with
+  nothing queued, no `SOCK_DONE` or `RCV_SHUTDOWN`, no `sk_err` and the
+  socket not closed. A hangup poll still fires in that state in two ways:
+  `tcp_poll` reports `EPOLLERR` while `sk_error_queue` is non-empty
+  (`IP_RECVERR` ICMP reports, TX timestamps), which a receive without
+  `MSG_ERRQUEUE` does not read; and a send can take `sk_err` through
+  `sock_error` between the poll and the peek. `EINTR` was not found on
+  this path (a pending signal with a zero timeout returns `-EAGAIN`), and is
+  treated as `-EAGAIN`. `-ECANCELED` comes only from the close's cancel
+  lead, after which the connection is `Closing`, and from `run_shutdown`'s
+  cancels, so it still changes nothing. `handle_hangup_peek` now passes
+  `-EAGAIN` and `-EINTR` to `rearm_hangup_after_eagain`, which arms the
+  hangup poll again unless a park is pending or the poll is armed. Since
+  `EPOLLERR` cannot be masked, a poll on a socket whose error queue stays
+  non-empty completes at once; so a second such peek in a row
+  (`ConnectionState::hangup_peek_eagain`) defers the re-arm to
+  `Driver::hangup_rearms`, armed at `hangup_rearm_at`, which is
+  `HANGUP_REARM_DELAY` (1 s, a guess) later and bounds the worker's wait
+  through `next_deadline`. Tests: `a_hangup_peek_that_finds_nothing_rearms_the_hangup_poll`
+  and `a_cancelled_hangup_peek_arms_nothing`. In SystemsLab experiment 01a23e7d-febe-71a8-3a71-5edd8a4a31b9 (context 01a23e7d-dd46-705e-4dc7-32e99259c42f, Debian 13, Linux 6.12.116, `experiments/completion-results-verify.toml`) the tests
+  pass on io_uring, clippy is clean, and the first test fails with the
+  re-arm removed (M1) and with the deferral removed (M2). Experiment
+  01a23f08-d5c8-7193-2613-3f97b14b60e3 at the PR head (ccbff397) also ran
+  every ringline integration test: all pass, and M1–M4 each fail their
+  test.
 - **PL2** `handle_recv_msg_udp` returns on `result <= 0`
   (`uring/event_loop.rs:4040–4047`) without returning a selected buffer. A
   unit test dispatching `-EINVAL` with `IORING_CQE_F_BUFFER` and bid 3
@@ -1247,6 +1278,20 @@ The code path is real; the trigger was not produced.
   `(0, 3)`. Whether the kernel posts an error CQE that carries a buffer for
   a multishot `recvmsg` was not shown. If it does, each one leaks a buffer
   from the socket's ring (U2a).
+
+  Fixed in #1052 (2026-12-03). From the Linux source
+  (7.4-rc5, read, not run): on mainline an error completion of a multishot
+  `recvmsg` carries no buffer. `io_recvmsg` calls `io_kbuf_recycle` on
+  every error path before `io_recv_finish`, which clears
+  `REQ_F_BUFFER_RING`, so `io_put_kbuf` sets no `IORING_CQE_F_BUFFER`; the
+  exceptions (`REQ_F_BL_NO_RECYCLE`) are bundles and partial stream
+  retries, which a UDP socket does not take. A result of 0 does not occur:
+  `io_recvmsg_multishot` adds the header length to every datagram,
+  including an empty one. The handler now returns a reported buffer on any
+  `result <= 0`, as `handle_recv_udp` does, so the fix guards against a
+  kernel that differs rather than a path seen on mainline. Test:
+  `a_recvmsg_udp_error_returns_its_buffer`, which fails with the fix
+  reverted (M3 in the PL1 run).
 - **PL3** At worker exit `run_shutdown` does not cancel or wait for UDP
   sends: `handle_shutdown_cqe` has no arm for the UDP tags
   (`uring/driver.rs:2788`), the exit condition does not count them
@@ -1311,6 +1356,21 @@ The code path is real; the trigger was not produced.
   at `:3818–3828` a result of 0 settles the send `WriteZero`, and
   `:3842–3845` then counts `total_len` as sent and submits the next queued
   send.
+
+  The zero-copy half was fixed in #1052 (2026-12-03).
+  From the Linux source (7.4-rc5, read, not run): `SEND_ZC` and
+  `SENDMSG_ZC`, fixed-buffer or not, complete through `io_sendmsg_zc`
+  (a Unix connection's plain `SENDMSG`, which shares the handler, through
+  `io_sendmsg`), whose result is `sock_sendmsg`'s plus `done_io`; `tcp_sendmsg_locked`
+  and `unix_stream_sendmsg` return 0 only for an empty message, and
+  ringline sends nothing empty zero-copy (smaller than `send_zc_threshold`
+  goes through the copy path). So no trigger exists on mainline, and none
+  was run. `handle_send_msg_zc` now submits the next queued send only for
+  `result > 0`; a 0 drains the queue and aborts the connection with
+  `WriteZero`, as `handle_send` does. Test:
+  `handle_send_msg_zc_result_zero_closes_the_connection`, which fails with
+  the fix reverted (M4 in the PL1 run): the send settles `WriteZero` and
+  the connection stays open.
 - **PL7** On mio a forward keeps reading its source into a sink whose
   write has failed until the close is processed at the end of the loop pass
   (`mio/driver.rs:767–771`; order at `mio/event_loop.rs:374–382`), so bytes
@@ -1792,6 +1852,20 @@ reading otherwise.
   `ECANCELED` or `ENOBUFS` is re-armed with no bound and no counter
   (`uring/driver.rs:2555–2564`, `2595–2618`). Whether any errno repeats
   without a peer action is kernel behaviour and was not checked.
+
+  Checked against the Linux source on 2026-12-03 (7.4-rc5, read, not run)
+  for RINGLINE-17. The owner chose to classify the errnos as mio does
+  (RINGLINE-42). Errnos that end the multishot with no peer action, and repeat
+  on every re-arm: `EINVAL` from `io_recvmsg_prep`, `EFAULT` from
+  `io_recvmsg_prep_multishot` when a provided buffer is smaller than the
+  header, name and control space, `EBADF` or `ENOTSOCK` for a fixed file
+  that is gone, and an `EACCES` or `EPERM` from `security_socket_recvmsg`.
+  Errnos reported once per ICMP message, through `sock_error` in
+  `__skb_recv_udp` after `__udp4_lib_err` or `__udp6_lib_err` set
+  `sk_err`: the set mio's `udp_drain_action` skips (#1039). An empty
+  datagram also ends the multishot (`*finished = err <= 0` in
+  `io_recvmsg_multishot`) but with a positive result, which the success
+  path re-arms.
 - **L10** `SendGuard` is a safe trait with an obligation the runtime
   depends on (F4). Should it be an `unsafe trait`, which is a breaking
   change, or should the runtime stop depending on the pointer being stable
@@ -2464,7 +2538,7 @@ findings are unaffected.
 | L6 | Open | `runtime/io.rs:4885–4886` says the policy is open; `connection.rs:73–81` unchanged |
 | L7 | Open | `fail_recv` overwrites the stored error (`runtime/mod.rs:952–958`) |
 | L8 | Documented (#1051); the owner chose no bound | `detach_for_recv` has no bound when the cap is `usize::MAX` (`accumulator.rs:783–787`); mio now reaches it through `arm_recv`. The `ParseResult::NeedAtLeast` and `ConfigBuilder::recv_accumulator_max` rustdoc say so |
-| L9 | Open | `on_udp_recv_ended` re-arms on any errno other than `ECANCELED` or `ENOBUFS` (`backend/uring/driver.rs:3484–3492`) |
+| L9 | Open; the owner chose to classify errnos as mio does (RINGLINE-42) | `on_udp_recv_ended` re-arms on any errno other than `ECANCELED` or `ENOBUFS` (`backend/uring/driver.rs:3484–3492`) |
 | L10 | Fixed, #1016 | 2026-11-24 section |
 | L11 | Open | connected UDP sockets are armed with `RecvUdp` (`backend/uring/driver.rs:3543–3547`) |
 | L12 | Fixed, #1040 | probe before removing; own file removed when the acceptor exits |

@@ -205,6 +205,11 @@ pub struct ConnectionState {
     /// reports this one.
     #[cfg(has_io_uring)]
     pub hangup_error: i32,
+    /// The last hangup peek returned `-EAGAIN` or `-EINTR`, so the next one
+    /// that does defers the hangup poll's re-arm
+    /// (`AsyncEventLoop::rearm_hangup_after_eagain`).
+    #[cfg(has_io_uring)]
+    pub hangup_peek_eagain: bool,
 }
 
 impl Default for ConnectionState {
@@ -259,6 +264,8 @@ impl ConnectionState {
             hangup_seen: false,
             #[cfg(has_io_uring)]
             hangup_error: 0,
+            #[cfg(has_io_uring)]
+            hangup_peek_eagain: false,
         }
     }
 
@@ -342,6 +349,7 @@ impl ConnectionState {
             self.recv_arm_retry = false;
             self.hangup_seen = false;
             self.hangup_error = 0;
+            self.hangup_peek_eagain = false;
         }
         self.generation = self.generation.wrapping_add(1);
     }
