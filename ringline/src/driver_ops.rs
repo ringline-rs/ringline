@@ -6,12 +6,13 @@
 //! call resolves statically to one implementation. Nothing names
 //! `dyn DriverOps`.
 //!
-//! `send_parts` and the NVMe operations, which only the io_uring driver
-//! supports, are methods here; the portable driver refuses them with
-//! [`io::ErrorKind::Unsupported`]. The other io_uring-only operations
-//! (`send_parts_awaited`, `zero_copy_over_cap`, `batch_plain_slots`,
-//! `batch_plain_ready`, `fs_close`) are inherent methods of the io_uring
-//! `DriverCtx`, called from `cfg(has_io_uring)` code.
+//! The io_uring driver alone supports `send_parts` and the NVMe operations
+//! here (`open_nvme_device`, `close_nvme_device`, `nvme_lba_size`,
+//! `nvme_flush`); the portable driver's implementations refuse them with
+//! [`io::ErrorKind::Unsupported`]. The trait does not cover every operation:
+//! `nvme_read` and `nvme_write`, and io_uring-only operations such as
+//! `send_parts_awaited`, `zero_copy_over_cap` and the batch checks, are
+//! inherent methods of the `DriverCtx` that has them.
 //!
 //! [`DriverCore`] holds the borrows both contexts make of their driver's
 //! state, so an operation whose body is the same on both drivers is a
@@ -111,9 +112,8 @@ pub(crate) trait DriverOps<'a> {
     // ── worker ──────────────────────────────────────────────────────────
 
     /// Request shutdown of this worker's event loop.
-    /// The worker stops at its next shutdown check. It checks once per
-    /// iteration, after draining the completions its wait returned and before
-    /// polling tasks.
+    /// The worker stops at its next shutdown check, which each driver's event
+    /// loop makes once per iteration.
     fn request_shutdown(&mut self) {
         *self.core_mut().shutdown_requested = true;
     }
@@ -122,10 +122,9 @@ pub(crate) trait DriverOps<'a> {
 
     /// Send a copy of `data` on `conn`, unawaited.
     ///
-    /// Admission is transactional: on `Err` nothing has been queued, except
-    /// that a TLS encryption failure closes the connection (see each driver's
-    /// `send_inner`). A send wider than the whole send pool is refused with
-    /// `InvalidInput`. Every public send attaches an id
+    /// On `Err` nothing has been queued, except that a TLS encryption failure
+    /// closes the connection. Each driver's `send_inner` states its admission
+    /// rules. Every public send attaches an id
     /// ([`send_awaited`](Self::send_awaited)), so only tests call this.
     #[cfg_attr(not(test), allow(dead_code))]
     fn send(&mut self, conn: ConnId, data: &[u8]) -> io::Result<()> {
