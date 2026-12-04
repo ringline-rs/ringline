@@ -1610,7 +1610,8 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             // owns the upstream connection — so the result is recorded rather
             // than dropped; `remove_connection` re-wakes that owner below, and
             // the future reads the count before checking the generation.
-            // A new forward on a reused slot clears the slot's stale result.
+            // A new forward on a reused slot leaves it; the future matches
+            // results by generation.
             // A source closed after a failed read resolves with that error,
             // which the future takes when it is polled (as `with_data_result`
             // takes it); a local close, or a close after the peer's FIN,
@@ -3384,7 +3385,7 @@ mod tests {
         );
         assert!(matches!(
             &el.driver.forward_done[source as usize],
-            Some(crate::backend::portable::driver::ForwardDone::Settled(Err(e))) if e.error().raw_os_error() == Some(libc::EPIPE)
+            Some((_, crate::backend::portable::driver::ForwardDone::Settled(Err(e)))) if e.error().raw_os_error() == Some(libc::EPIPE)
                 && e.forwarded() == chunk.len()
         ));
     }
@@ -3416,8 +3417,9 @@ mod tests {
         el.drain_pending_closes();
         assert!(matches!(
             el.driver.forward_done[source as usize],
-            Some(crate::backend::portable::driver::ForwardDone::SourceClosed(
-                3
+            Some((
+                _,
+                crate::backend::portable::driver::ForwardDone::SourceClosed(3)
             ))
         ));
         assert_eq!(
@@ -3427,6 +3429,149 @@ mod tests {
             Some(libc::ECONNRESET),
             "the teardown took the source's read error"
         );
+    }
+
+    /// A forward future held unpolled while its source is torn down and the
+    /// slot goes to a new connection with its own forward: polled then, it
+    /// resolves with its own (empty) result and leaves the later forward's
+    /// state and result alone.
+    #[test]
+    fn a_stale_forward_future_does_not_take_a_later_forwards_state() {
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (source, _client) = attach_conn(&mut el.driver);
+        let (sink, _sink_client) = attach_conn(&mut el.driver);
+        let sink_gen = el.driver.connections.generation(sink);
+        let ctx1 = ConnCtx::new(source, el.driver.connections.generation(source));
+        let mut f1 = Box::pin(in_poll(&mut el, || {
+            ctx1.forward_to(sink, sink_gen, 1 << 30)
+        }));
+        assert!(el.driver.forward_conn[source as usize].is_some());
+
+        // F1's source is torn down; its slot goes to a new connection.
+        assert!(el.driver.abort(source));
+        el.drain_pending_closes();
+        let (source2, _client2) = attach_conn(&mut el.driver);
+        assert_eq!(source2, source, "precondition: the slot is reused");
+        let ctx2 = ConnCtx::new(source2, el.driver.connections.generation(source2));
+        assert_ne!(ctx1.generation, ctx2.generation);
+        let mut f2 = Box::pin(in_poll(&mut el, || {
+            ctx2.forward_to(sink, sink_gen, 1 << 30)
+        }));
+        assert!(el.driver.forward_conn[source as usize].is_some());
+
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let r = in_poll(&mut el, || f1.as_mut().poll(&mut cx));
+        assert!(matches!(r, std::task::Poll::Ready(Ok(0))), "{r:?}");
+        assert!(
+            el.driver.forward_conn[source as usize].is_some(),
+            "the stale future took the later forward's state"
+        );
+        assert_eq!(el.driver.forward_feeder[sink as usize], Some(source));
+
+        // F2's source is torn down too; F2 gets its own count, which F1
+        // (polled already) cannot have taken.
+        el.driver.forward_conn[source as usize]
+            .as_mut()
+            .unwrap()
+            .forwarded = 7;
+        assert!(el.driver.abort(source));
+        el.drain_pending_closes();
+        let r = in_poll(&mut el, || f2.as_mut().poll(&mut cx));
+        assert!(matches!(r, std::task::Poll::Ready(Ok(7))), "{r:?}");
+    }
+
+    /// A forward future held unpolled while its source is torn down keeps
+    /// its own count when a new connection on the slot starts a forward
+    /// before it polls.
+    #[test]
+    fn a_stale_forward_future_keeps_its_own_count() {
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (source, _client) = attach_conn(&mut el.driver);
+        let (sink, _sink_client) = attach_conn(&mut el.driver);
+        let sink_gen = el.driver.connections.generation(sink);
+        let ctx1 = ConnCtx::new(source, el.driver.connections.generation(source));
+        let mut f1 = Box::pin(in_poll(&mut el, || {
+            ctx1.forward_to(sink, sink_gen, 1 << 30)
+        }));
+        el.driver.forward_conn[source as usize]
+            .as_mut()
+            .unwrap()
+            .forwarded = 5;
+        assert!(el.driver.abort(source));
+        el.drain_pending_closes();
+
+        let (source2, _client2) = attach_conn(&mut el.driver);
+        assert_eq!(source2, source, "precondition: the slot is reused");
+        let ctx2 = ConnCtx::new(source2, el.driver.connections.generation(source2));
+        let mut f2 = Box::pin(in_poll(&mut el, || {
+            ctx2.forward_to(sink, sink_gen, 1 << 30)
+        }));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let r = in_poll(&mut el, || f2.as_mut().poll(&mut cx));
+        assert!(r.is_pending(), "{r:?}");
+        let r = in_poll(&mut el, || f1.as_mut().poll(&mut cx));
+        assert!(matches!(r, std::task::Poll::Ready(Ok(5))), "{r:?}");
+    }
+
+    /// A result left by a forward whose future was leaked unpolled is not
+    /// taken by the next forward on the same connection.
+    #[test]
+    fn a_new_forward_does_not_take_a_leaked_forwards_result() {
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (source, _client) = attach_conn(&mut el.driver);
+        let (sink, _sink_client) = attach_conn(&mut el.driver);
+        let sink_gen = el.driver.connections.generation(sink);
+        let ctx = ConnCtx::new(source, el.driver.connections.generation(source));
+        // `len == 0` settles on the spot and leaves its result.
+        let f1 = in_poll(&mut el, || ctx.forward_to(sink, sink_gen, 0));
+        assert!(el.driver.forward_done[source as usize].is_some());
+        std::mem::forget(f1);
+
+        let mut f2 = Box::pin(in_poll(&mut el, || ctx.forward_to(sink, sink_gen, 1 << 30)));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let r = in_poll(&mut el, || f2.as_mut().poll(&mut cx));
+        assert!(r.is_pending(), "{r:?}");
+    }
+
+    /// As above, but the later forward's source is torn down too before the
+    /// stale future polls: the stale future leaves the later forward's
+    /// result for it.
+    #[test]
+    fn a_stale_forward_future_does_not_take_a_later_forwards_result() {
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (source, _client) = attach_conn(&mut el.driver);
+        let (sink, _sink_client) = attach_conn(&mut el.driver);
+        let sink_gen = el.driver.connections.generation(sink);
+        let ctx1 = ConnCtx::new(source, el.driver.connections.generation(source));
+        let mut f1 = Box::pin(in_poll(&mut el, || {
+            ctx1.forward_to(sink, sink_gen, 1 << 30)
+        }));
+        assert!(el.driver.abort(source));
+        el.drain_pending_closes();
+
+        let (source2, _client2) = attach_conn(&mut el.driver);
+        assert_eq!(source2, source, "precondition: the slot is reused");
+        let ctx2 = ConnCtx::new(source2, el.driver.connections.generation(source2));
+        let mut f2 = Box::pin(in_poll(&mut el, || {
+            ctx2.forward_to(sink, sink_gen, 1 << 30)
+        }));
+        el.driver.forward_conn[source as usize]
+            .as_mut()
+            .unwrap()
+            .forwarded = 7;
+        assert!(el.driver.abort(source));
+        el.drain_pending_closes();
+        assert!(el.driver.forward_done[source as usize].is_some());
+
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let r = in_poll(&mut el, || f1.as_mut().poll(&mut cx));
+        assert!(matches!(r, std::task::Poll::Ready(Ok(0))), "{r:?}");
+        let r = in_poll(&mut el, || f2.as_mut().poll(&mut cx));
+        assert!(matches!(r, std::task::Poll::Ready(Ok(7))), "{r:?}");
     }
 
     /// A sink whose write failed is closing but not aborted: the failed
