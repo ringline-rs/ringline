@@ -458,9 +458,6 @@ impl H3TestClient {
 
 #[test]
 fn h3_request_response() {
-    if ringline::backend() == ringline::Backend::Mio {
-        return;
-    }
     let _guard = TEST_SERIALIZE.lock().unwrap_or_else(|e| e.into_inner());
     let (certs, key) = generate_self_signed();
     let quic_config = server_quic_config(certs.clone(), key);
@@ -513,9 +510,6 @@ fn h3_request_response() {
 
 #[test]
 fn h3_request_with_body() {
-    if ringline::backend() == ringline::Backend::Mio {
-        return;
-    }
     let _guard = TEST_SERIALIZE.lock().unwrap_or_else(|e| e.into_inner());
     let (certs, key) = generate_self_signed();
     let quic_config = server_quic_config(certs.clone(), key);
@@ -566,9 +560,6 @@ fn h3_request_with_body() {
 
 #[test]
 fn h3_multiple_requests() {
-    if ringline::backend() == ringline::Backend::Mio {
-        return;
-    }
     let _guard = TEST_SERIALIZE.lock().unwrap_or_else(|e| e.into_inner());
     let (certs, key) = generate_self_signed();
     let quic_config = server_quic_config(certs.clone(), key);
