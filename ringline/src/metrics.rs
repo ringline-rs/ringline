@@ -81,8 +81,9 @@ pub static RECV_ARRIVAL: ShardedCounterGroup = ShardedCounterGroup::new(recv_arr
 pub static CONNECTIONS_ACTIVE: Gauge = Gauge::new();
 
 /// io_uring: what the ring refused and a worker is waiting to retry, summed
-/// over workers: stream sends and receive arms on retry lists, UDP re-arms,
-/// merged accept arms, fs, direct I/O and NVMe commands queued for a push,
+/// over workers: stream sends and receive arms on retry lists, hangup polls
+/// whose connection has no park pending, UDP re-arms, merged accept arms,
+/// fs, direct I/O and NVMe commands queued for a push,
 /// and one per worker whose last submit left SQEs queued (refused, or only
 /// some submitted). Nonzero while the kernel refuses submissions; each worker withdraws its share when it exits.
 #[metric(
@@ -377,7 +378,8 @@ pub mod ring {
     /// io_uring: waits a worker set because something the ring refused was
     /// still owed after the retry drains (`ringline/ring/push_retries_pending`
     /// lists what counts). A UDP re-arm or merged accept arm due that
-    /// iteration counts once even when its next push succeeds. The worker
+    /// iteration, or a hangup poll owed from the last one, counts once even
+    /// when its next push succeeds. The worker
     /// blocks until a completion or the retry is due; the wait starts at
     /// 50 µs and doubles up to 10 ms.
     pub const PUSH_RETRY_WAITS: usize = 9;

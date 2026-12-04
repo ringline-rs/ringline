@@ -1211,8 +1211,8 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// until an unrelated completion arrives.
     ///
     /// What the ring refused does not keep the worker from blocking: a
-    /// receive arm, send, UDP re-arm, merged accept arm or disk-I/O command
-    /// the ring could not take, or a submit the kernel refused with SQEs left queued, is
+    /// receive arm, send, hangup poll, UDP re-arm, merged accept arm or
+    /// disk-I/O command the ring could not take, or a submit the kernel refused with SQEs left queued, is
     /// retried after every wait, and the wait is bounded by its next retry
     /// (`Driver::push_retries_pending`, `Driver::push_retry`, part of
     /// `Driver::next_deadline`).
@@ -6264,6 +6264,92 @@ mod tests {
         }
     }
 
+    /// Defer a hangup poll re-arm for `conn_index`, as
+    /// `rearm_hangup_after_eagain` does after a second `-EAGAIN` peek, then
+    /// make it due.
+    fn defer_hangup_rearm(el: &mut AsyncEventLoop<NoopHandler>, conn_index: u32) {
+        let generation = el.driver.connections.generation(conn_index);
+        el.driver.hangup_rearms.push((conn_index, generation));
+        el.driver.hangup_rearm_at = Some(std::time::Instant::now());
+    }
+
+    /// A deferred hangup poll re-arm for a connection that closed and whose
+    /// slot another connection took arms nothing on the new connection
+    /// (the generation check in `rearm_deferred_hangups_if_due`).
+    #[test]
+    fn a_deferred_hangup_rearm_skips_a_recycled_slot() {
+        let mut el = make_test_loop();
+        let conn_index = accept_connection(&mut el);
+        defer_hangup_rearm(&mut el, conn_index);
+        el.driver.connections.release(conn_index);
+        let new_index = accept_connection(&mut el);
+        assert_eq!(new_index, conn_index, "the slot is reused");
+
+        el.rearm_deferred_hangups_if_due();
+        assert!(el.driver.hangup_rearm_at.is_none(), "the re-arm ran");
+        assert!(el.driver.hangup_rearms.is_empty());
+        assert!(
+            !el.driver
+                .connections
+                .get(new_index)
+                .unwrap()
+                .hangup_poll_armed,
+            "the old connection's entry armed the new connection"
+        );
+    }
+
+    /// The same for a connection that is closing. `recv_finished` is true
+    /// for a closing connection, so `abort_draining` (a close after a failed
+    /// send, which still reads) leaves the lifecycle check as the only one
+    /// that skips it.
+    #[test]
+    fn a_deferred_hangup_rearm_skips_a_closing_connection() {
+        let mut el = make_test_loop();
+        let conn_index = accept_connection(&mut el);
+        defer_hangup_rearm(&mut el, conn_index);
+        let cs = el.driver.connections.get_mut(conn_index).unwrap();
+        cs.lifecycle = Lifecycle::Closing;
+        cs.abort_draining = true;
+        assert!(!cs.recv_finished(), "only the lifecycle check applies");
+
+        el.rearm_deferred_hangups_if_due();
+        assert!(el.driver.hangup_rearm_at.is_none(), "the re-arm ran");
+        assert!(
+            !el.driver
+                .connections
+                .get(conn_index)
+                .unwrap()
+                .hangup_poll_armed,
+            "a poll was armed on a closing connection"
+        );
+    }
+
+    /// The same for a connection with a park pending: the install requires
+    /// nothing to be armed.
+    #[test]
+    fn a_deferred_hangup_rearm_skips_a_pending_park() {
+        let mut el = make_test_loop();
+        let conn_index = accept_connection(&mut el);
+        let generation = el.driver.connections.generation(conn_index);
+        defer_hangup_rearm(&mut el, conn_index);
+        el.driver.park_in_flight[conn_index as usize] =
+            Some(crate::backend::uring::driver::ParkInFlight {
+                target: 1,
+                generation,
+            });
+
+        el.rearm_deferred_hangups_if_due();
+        assert!(el.driver.hangup_rearm_at.is_none(), "the re-arm ran");
+        assert!(
+            !el.driver
+                .connections
+                .get(conn_index)
+                .unwrap()
+                .hangup_poll_armed,
+            "a poll was armed while a park was pending"
+        );
+    }
+
     /// A hangup peek cancelled by worker shutdown arms nothing.
     #[test]
     fn a_cancelled_hangup_peek_arms_nothing() {
@@ -8736,6 +8822,86 @@ mod tests {
             el.driver.hangup_poll_retries,
             vec![(conn_index, generation)]
         );
+    }
+
+    /// A refused hangup poll push is owed like the other refused pushes: it
+    /// counts in `push_retries_pending` and bounds the worker's wait, so the
+    /// retry does not wait for another event. A pending park ends with an
+    /// event, so an entry waiting for one is not counted.
+    #[test]
+    fn a_refused_hangup_poll_push_bounds_the_wait() {
+        let mut el = make_test_loop();
+        let conn_index = accept_connection(&mut el);
+        let generation = el.driver.connections.generation(conn_index);
+        el.driver.ring.flush().unwrap();
+        assert_eq!(el.driver.push_retries_pending(), 0);
+        el.driver.ring.force_push_failures(1);
+        el.driver.arm_hangup_poll(conn_index);
+        assert_eq!(el.driver.push_retries_pending(), 1);
+        assert!(el.driver.next_deadline().is_some());
+        el.driver.after_push_retries(std::time::Instant::now());
+        assert!(el.driver.push_retry.next_at.is_some());
+
+        el.driver.park_in_flight[conn_index as usize] =
+            Some(crate::backend::uring::driver::ParkInFlight {
+                target: 1,
+                generation,
+            });
+        assert_eq!(el.driver.push_retries_pending(), 0, "waiting for the park");
+
+        el.driver.park_in_flight[conn_index as usize] = None;
+        el.recheck_hangups();
+        assert!(
+            el.driver
+                .connections
+                .get(conn_index)
+                .unwrap()
+                .hangup_poll_armed
+        );
+        assert_eq!(el.driver.push_retries_pending(), 0);
+        el.driver.unpublish_push_retries();
+    }
+
+    /// Through `run()`: while the ring refuses every push, a hangup poll
+    /// that cannot be submitted is retried on the backoff, not once per
+    /// unrelated event. The only other bound on the wait is a 200 ms timer,
+    /// so a loop with no retry bound makes a handful of iterations.
+    #[test]
+    fn the_run_loop_retries_a_refused_hangup_poll_without_another_event() {
+        let mut cfg = test_config();
+        cfg.tick_timeout_us = 0;
+        let mut el = make_test_loop_with_config(cfg);
+        let conn_index = accept_connection(&mut el);
+        el.driver.ring.flush().unwrap();
+        el.driver.ring.force_push_failures(1);
+        el.driver.arm_hangup_poll(conn_index);
+        assert_eq!(el.driver.hangup_poll_retries.len(), 1);
+        el.driver.ring.force_push_failures(usize::MAX / 2);
+
+        let fault = std::sync::Arc::new(crate::config::TestFault::default());
+        el.driver.test_fault = Some(fault.clone());
+        let stop = fault.clone();
+        let idx = el
+            .executor
+            .standalone_slab
+            .spawn(Box::pin(async move {
+                crate::sleep(std::time::Duration::from_millis(200)).await;
+                stop.error.store(true, std::sync::atomic::Ordering::Release);
+            }))
+            .expect("free standalone slot");
+        el.executor.ready_queue.push_back(idx | STANDALONE_BIT);
+
+        let before = el.driver.tick_count;
+        assert!(el.run().is_err(), "the fault ends the loop");
+        let iterations = el.driver.tick_count - before;
+        assert_eq!(el.driver.hangup_poll_retries.len(), 1, "still owed");
+        assert!(
+            iterations >= 10,
+            "{iterations} iterations in 200 ms: the retry was not bounding the wait"
+        );
+        assert!(iterations < 200, "{iterations} iterations in 200 ms");
+        el.driver.ring.force_push_failures(0);
+        el.driver.unpublish_push_retries();
     }
 
     /// A peek that the hangup poll triggers and that cannot be submitted puts
