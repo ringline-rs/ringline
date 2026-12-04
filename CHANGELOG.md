@@ -593,6 +593,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- **Breaking:** `forward_to_conn` resolves `Result<usize, ForwardError>`
+  instead of `io::Result<usize>`. A source that fails (a reset, or another
+  read error) now resolves `Err`; before, it resolved `Ok` with the count,
+  as a FIN does, so a proxy could not tell a clean end from a failure. A
+  FIN, a TLS close_notify or a local close of the source still resolves
+  `Ok(forwarded)`. `ForwardError::forwarded()` is the count of bytes
+  forwarded before the error and `ForwardError::error()` the `io::Error`
+  (the source's, the sink's, or the refusal at the call). `From<ForwardError>
+  for io::Error` returns that error unchanged, so `?` in a function that
+  returns `io::Result` still compiles; code that matched on the
+  `io::Error` calls `error()` first. On mio a forward also stops queueing
+  bytes on a sink whose write failed as soon as the write fails, and
+  resolves `EPIPE`, rather than at the end of the event loop's pass.
+
 - **Breaking:** `bind_unix` no longer replaces the socket of a live server.
   It connects to an existing socket file first, removes the file only when
   the connection is refused (a stale file), and otherwise fails the launch

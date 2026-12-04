@@ -832,6 +832,64 @@ pub enum UdpSendError {
 #[error("timer slot pool exhausted")]
 pub struct TimerExhausted;
 
+/// Error returned by a [`forward_to_conn`](crate::RecvHalf::forward_to_conn)
+/// that failed, with the number of bytes it forwarded before the failure.
+///
+/// The failure is the source's read error (a reset, for example), the
+/// sink's send error, or a refusal at the call (`EBUSY`, `EPIPE`,
+/// `EPROTOTYPE`, with nothing forwarded). A source that ends with a FIN or
+/// a TLS close_notify is not an error: the forward resolves `Ok` with the
+/// count.
+///
+/// `From<ForwardError> for io::Error` returns [`error`](Self::error)
+/// unchanged, so `?` works in a function that returns `io::Result` and
+/// `raw_os_error` still reports the errno; the count is dropped.
+#[derive(Debug)]
+pub struct ForwardError {
+    forwarded: usize,
+    error: io::Error,
+}
+
+impl ForwardError {
+    pub(crate) fn new(forwarded: usize, error: io::Error) -> Self {
+        Self { forwarded, error }
+    }
+
+    /// Bytes the forward handed to the sink before it failed. On io_uring
+    /// these are bytes whose send completed; on mio, bytes queued on the
+    /// sink.
+    pub fn forwarded(&self) -> usize {
+        self.forwarded
+    }
+
+    /// The source's read error, the sink's send error, or the refusal.
+    pub fn error(&self) -> &io::Error {
+        &self.error
+    }
+}
+
+impl std::fmt::Display for ForwardError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "forward failed after {} bytes: {}",
+            self.forwarded, self.error
+        )
+    }
+}
+
+impl std::error::Error for ForwardError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
+}
+
+impl From<ForwardError> for io::Error {
+    fn from(e: ForwardError) -> Self {
+        e.error
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

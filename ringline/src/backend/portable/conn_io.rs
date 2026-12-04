@@ -11,6 +11,7 @@ use std::task::{Context, Poll};
 
 use super::driver::Driver;
 use crate::driver_ops::{DriverIo, DriverOps as _};
+use crate::error::ForwardError;
 use crate::handler::ConnId;
 use crate::runtime::CURRENT_TASK_ID;
 use crate::runtime::Executor;
@@ -280,26 +281,31 @@ pub struct ForwardFuture<'a> {
 }
 
 impl Future for ForwardFuture<'_> {
-    type Output = io::Result<usize>;
+    type Output = Result<usize, ForwardError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let me = self.get_mut();
         if let Some(errno) = me.refused {
-            return Poll::Ready(Err(io::Error::from_raw_os_error(errno)));
+            return Poll::Ready(Err(ForwardError::new(
+                0,
+                io::Error::from_raw_os_error(errno),
+            )));
         }
         with_state(|driver, executor| {
             let idx = me.conn_index as usize;
             // The terminal result wins over a stale-handle check: the loop
             // records it before teardown releases the slot.
             if let Some(res) = driver.forward_done[idx].take() {
-                return Poll::Ready(match res {
-                    Ok(n) => Ok(n as usize),
-                    Err(errno) => Err(io::Error::from_raw_os_error(errno)),
-                });
+                return Poll::Ready(res.map(|n| n as usize));
             }
             if driver.connections.generation(me.conn_index) != me.generation {
                 let forwarded = driver.forward_conn[idx].take().map_or(0, |st| st.forwarded);
-                return Poll::Ready(Ok(forwarded as usize));
+                return Poll::Ready(
+                    match executor.take_recv_error(me.conn_index, me.generation) {
+                        Some(e) => Err(ForwardError::new(forwarded as usize, e)),
+                        None => Ok(forwarded as usize),
+                    },
+                );
             }
             park_forward_waiter(executor, idx as u32);
             pending(cx)

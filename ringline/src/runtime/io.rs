@@ -2117,7 +2117,17 @@ impl RecvHalf {
     /// client_rx.forward_to_conn(&mut backend_tx, len).await?;
     /// ```
     ///
-    /// A result `< len` means the peer sent FIN first.
+    /// Resolves `Ok(n)` with `n == len` once `len` bytes are forwarded, and
+    /// with `n < len` when the source's read half ends cleanly first: the
+    /// peer's FIN, a TLS peer's close_notify (or a FIN without one, which
+    /// [`eof_truncated`](Self::eof_truncated) reports), or a close of the
+    /// source on this side. A source that fails, such as on a reset, resolves
+    /// `Err` with the error [`with_data_result`](Self::with_data_result) would
+    /// have returned (the failed read's, or a failed send's on the source),
+    /// which the forward takes so a later read does not return it again.
+    /// [`ForwardError::forwarded`](crate::ForwardError::forwarded) gives the
+    /// bytes forwarded before any error, and `?` converts the error to an
+    /// `io::Error`.
     ///
     /// # Thread affinity
     ///
@@ -2138,9 +2148,14 @@ impl RecvHalf {
     /// `EPIPE` if the source or sink slot is already stale, and `EPROTOTYPE` if
     /// the sink is a TLS connection.
     ///
-    /// Resolves `Err(EPIPE)` if the sink connection closes mid-forward. Its slot
-    /// may be reused, and writing to a recycled index would deliver this stream
-    /// to a different peer, so the sink's generation is checked before every
+    /// A sink that fails mid-forward resolves it `Err`. On io_uring a chunk
+    /// whose send fails resolves it with that send's error (`ECONNRESET`, for
+    /// example), and a sink whose slot has been released with `EPIPE`. On mio
+    /// it resolves `EPIPE`: from a write error on the sink, or any close
+    /// requested on it, the forward queues nothing more on the sink, and the
+    /// write's own error goes to the sink's reader. A released slot may be
+    /// reused, and writing to a recycled index would deliver this stream to a
+    /// different peer, so the sink's generation is checked before every
     /// write.
     ///
     /// # The source on io_uring
@@ -2179,6 +2194,9 @@ impl RecvHalf {
     /// than growing the queue without bound, and resumes when the sink drains.
     /// A forward is not checked against waiting bounded sends: its chunks can
     /// go out ahead of one.
+    ///
+    /// Dropping the future stops the relay: bytes already queued on the sink
+    /// go out, and no further bytes are taken from the source.
     ///
     /// With no worker running on the calling thread (a `Drop` that runs when a
     /// worker drops its tasks at exit), the returned future resolves to an `EPIPE` error.

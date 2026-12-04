@@ -572,8 +572,8 @@ pub(crate) struct Driver {
     /// Per-connection `forward_to_conn` state, indexed by the **source**.
     pub(crate) forward_conn: Vec<Option<MioForwardState>>,
     /// Terminal result of a forward, set once by the event loop and consumed
-    /// by the future: `Ok(bytes forwarded)` or `Err(errno)`.
-    pub(crate) forward_done: Vec<Option<Result<u64, i32>>>,
+    /// by the future: `Ok(bytes forwarded)`, or the error with the count.
+    pub(crate) forward_done: Vec<Option<Result<u64, crate::error::ForwardError>>>,
     /// Reverse index, sink → source, so a sink's teardown can fail the forward
     /// that feeds it instead of leaving its future parked forever.
     pub(crate) forward_feeder: Vec<Option<u32>>,
@@ -1169,7 +1169,7 @@ impl Driver {
             ),
             tcp_nodelay: config.tcp_nodelay,
             forward_conn: (0..max_conn).map(|_| None).collect(),
-            forward_done: vec![None; max_conn],
+            forward_done: (0..max_conn).map(|_| None).collect(),
             forward_feeder: vec![None; max_conn],
             forward_resume: Vec::new(),
             forward_resume_flag: vec![false; max_conn],
@@ -1883,7 +1883,9 @@ impl Driver {
     }
 
     /// Queue forwarded bytes on the sink. Returns false if the sink is gone,
-    /// its slot was recycled or it was aborted, which fails the forward.
+    /// its slot was recycled, it was aborted or a close was requested on it
+    /// (a failed write requests one without setting `aborted`), which fails
+    /// the forward.
     pub(crate) fn forward_push(&mut self, source: u32, data: &[u8]) -> bool {
         let Some(st) = self.forward_conn[source as usize].as_ref() else {
             return false;
@@ -1892,6 +1894,10 @@ impl Driver {
         if self.connections.generation(sink) != sink_gen
             || !self.has_stream(sink as usize)
             || self.send_queues[sink as usize].aborted
+            || self
+                .connections
+                .get(sink)
+                .is_none_or(|c| c.close_requested())
         {
             return false;
         }
@@ -1923,7 +1929,7 @@ impl Driver {
             // A refused push leaves the bytes in the accumulator, for
             // whoever reads the connection next.
             if !self.forward_push(source, &head) {
-                self.finish_forward(source, Err(libc::EPIPE));
+                self.finish_forward(source, Some(io::Error::from_raw_os_error(libc::EPIPE)));
                 return Some(Err(libc::EPIPE));
             }
             self.accumulators.consume(source, available);
@@ -1932,7 +1938,7 @@ impl Driver {
             let forwarded = self.forward_conn[source as usize]
                 .as_ref()
                 .map_or(0, |st| st.forwarded);
-            self.finish_forward(source, Ok(forwarded));
+            self.finish_forward(source, None);
             return Some(Ok(forwarded));
         }
         None
@@ -1969,13 +1975,21 @@ impl Driver {
         }
     }
 
-    /// Settle a forward and leave the result for the waiting future.
-    pub(crate) fn finish_forward(&mut self, source: u32, result: Result<u64, i32>) {
+    /// Settle a forward and leave the result for the waiting future: the
+    /// count, or `error` with the count.
+    pub(crate) fn finish_forward(&mut self, source: u32, error: Option<io::Error>) {
         let i = source as usize;
-        if let Some(st) = self.forward_conn[i].take() {
-            self.forward_feeder[st.sink_index as usize] = None;
-        }
-        self.forward_done[i] = Some(result);
+        let forwarded = match self.forward_conn[i].take() {
+            Some(st) => {
+                self.forward_feeder[st.sink_index as usize] = None;
+                st.forwarded
+            }
+            None => 0,
+        };
+        self.forward_done[i] = Some(match error {
+            None => Ok(forwarded),
+            Some(e) => Err(crate::error::ForwardError::new(forwarded as usize, e)),
+        });
     }
 
     /// Record `idx` in the dirty-sends list so the pass before the next
