@@ -3,8 +3,8 @@
 //! Each registered descriptor keeps a "may be readable" and a "may be
 //! writable" flag. Both start set. An operation makes its system call while
 //! its flag is set and completes unless the call returns `EAGAIN`, which
-//! clears the flag; an event for that direction, a hang-up or an error sets
-//! it again. Every event is recorded
+//! clears the flag; an event for that direction, a hang-up, an error or the
+//! send backstop sets it again. Every event is recorded
 //! in the flags whether or not an operation is pending, because mio's epoll
 //! and kqueue selectors are edge-triggered and do not report a readiness a
 //! second time.
@@ -147,8 +147,10 @@ const RING_TOKEN: Token = Token(usize::MAX - 1);
 /// `SendV` with more slices takes several calls.
 const IOV_BATCH: usize = 1024;
 
-/// How long a `Send` or `SendV` waits for room before the backstop retries
-/// it, as io_uring's `SEND_BACKSTOP_INTERVAL` does.
+/// The longest a `Send` or `SendV` waits for room before the backstop
+/// retries it, as io_uring's `SEND_BACKSTOP_INTERVAL` is. The deadline is
+/// shared by every slot, so a send that stops after another has set it is
+/// retried sooner.
 pub(crate) const SEND_BACKSTOP_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Whether `Hangup` reads into a staging buffer instead of peeking: on
@@ -632,9 +634,9 @@ impl MioBackend {
 
     /// Once the backstop's deadline has passed, mark every slot whose first
     /// send-side operation is a `Send` or `SendV` waiting for room as
-    /// writable, so that `advance_dirty` writes again. A write that returns
-    /// `EAGAIN` clears the flag and sets the next deadline, and posts no
-    /// progress completion (contract 4).
+    /// writable, so that `advance_dirty` writes again. A retry that takes no
+    /// byte and gets `EAGAIN` clears the flag, sets the next deadline and
+    /// posts nothing (contract 4).
     fn run_send_backstop(&mut self) {
         match self.send_backstop_at {
             Some(at) if Instant::now() >= at => {}
@@ -2320,7 +2322,7 @@ mod tests {
         }
         assert!(!has(&out, 1), "completed against a full socket: {out:?}");
         let seen = out.len();
-        for _ in 0..2 {
+        for round in 0..2 {
             let start = Instant::now();
             b.wait(&mut out, Some(Duration::from_secs(5))).unwrap();
             let waited = start.elapsed();
@@ -2328,6 +2330,14 @@ mod tests {
                 waited < SEND_BACKSTOP_INTERVAL + Duration::from_millis(1500),
                 "the wait ran {waited:?}, past the backstop"
             );
+            // The retry that ended the first wait set the next deadline a
+            // whole interval (1 s) ahead, so the second wait sleeps until it.
+            if round == 1 {
+                assert!(
+                    waited >= Duration::from_millis(500),
+                    "the wait ran {waited:?}, short of the backstop interval"
+                );
+            }
         }
         assert_eq!(out.len(), seen, "a retry that took nothing posted: {out:?}");
         // SAFETY: the operation names no memory.

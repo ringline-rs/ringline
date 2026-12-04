@@ -1872,7 +1872,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   as io_uring's send backstop does, so the send fails with `EPIPE` within
   about a second. On macOS a write after a Unix peer's `SHUT_RD` returns
   `EAGAIN` until the peer closes, so there the send still waits for the
-  close. In 0.6.x and earlier, which retried only on a writable event.
+  close. In 0.6.12 and earlier.
   (#1062)
 
 - A connect whose setup failed with an operating-system error resolved to

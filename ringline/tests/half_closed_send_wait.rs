@@ -444,8 +444,8 @@ fn a_zero_copy_send_to_a_half_closed_peer_holds_no_thread() {
 
 /// A peer that reads paces a large send, half-closed (`fin`) or not. It stops
 /// and starts the poll hundreds of times. On io_uring the time limit fails a
-/// transfer that is held to the 1 s backstop. mio has no backstop, and the
-/// limit is not checked there: on a loaded macOS host the 64 MiB transfer has
+/// transfer that is held to the 1 s backstop. On mio the limit is not
+/// checked: on a loaded macOS host the 64 MiB transfer has
 /// taken 12.9 s.
 fn paced_send_arrives_intact<H: AsyncEventHandler>(fin: bool) {
     let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -551,15 +551,15 @@ fn a_connection_with_a_multishot_poll_closes() {
 }
 
 /// A poll does not report a Unix peer's `SHUT_RD`, where a send fails `EPIPE`.
-/// The backstop finds it. On macOS a write after it returns `EAGAIN` until the
-/// peer closes, so there the send waits for the close.
+/// On Linux the backstop finds it. On macOS a write after it returns `EAGAIN`
+/// until the peer closes, so there the send waits for the close.
 #[test]
 fn a_unix_peers_shut_rd_fails_the_send() {
     unix_peer_shutdown_fails_the_send(1000, Shutdown::Read);
 }
 
-/// The same with no tick: nothing but the backstop's own deadline ends the
-/// worker's wait, so the send fails only if that deadline bounds it.
+/// The same with no tick. On Linux nothing but the backstop's own deadline
+/// ends the worker's wait, so the send fails only if that deadline bounds it.
 #[test]
 fn a_unix_peers_shut_rd_fails_the_send_without_a_tick() {
     unix_peer_shutdown_fails_the_send(0, Shutdown::Read);
