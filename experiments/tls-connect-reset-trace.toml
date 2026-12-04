@@ -1,0 +1,194 @@
+# Records a one-off run at bab3b0cd. The patches it applies (change.patch,
+# diag.patch, fix.patch) are artifacts in SystemsLab context
+# 01a23e7b-f6cc-7082-9b0c-11f7d472ba8f. At a later commit the fix is in the
+# tree. To re-run, remove the change.patch apply, steps 1 and 2, the
+# fix.patch apply, and the three `inputs` entries, and set `ref`.
+#
+# F23's io_uring arm (RINGLINE-13): which code path resolves an outbound TLS
+# connect `ConnectionAborted` when the peer resets before the handshake
+# completes, and whether giving the connect waiter the error in
+# `abort_connection` fixes it.
+#
+# Prediction, written before the first run: in the baseline the reset-on-
+# accept form resolves `ConnectionAborted` on io_uring; the DIAG lines show
+# `abort_connection ... established=false` for the ClientHello's failed
+# send, with no `wake_connect` carrying an error before it, followed by
+# `connect_future generation mismatch`. With fix.patch every connect resolves
+# `ConnectionReset` or `BrokenPipe`. Refuted if the baseline already passes
+# (nothing to trace at this timing), or if the DIAG lines show a
+# `wake_connect` with an error and a waiter, followed by a generation
+# mismatch (the error is set but the slot recycles before the task polls),
+# or if the baseline fails and fix.patch does not change the result.
+#
+# Steps, each on io_uring unless marked:
+#   1. baseline: change.patch (the mio fix and tests/tls_connect_reset.rs),
+#      the integration test three times
+#   2. diag: diag.patch on top (eprintln in uring abort_connection,
+#      wake_connect and ConnectFuture's generation check), the test once
+#   3. fix: diag.patch removed, fix.patch on top; the test three times, the
+#      lib unit test, clippy (three forms), the lib suite and the TLS and
+#      abort integration tests
+#   4. mutation MU1: fix.patch's branch disabled, the unit test and the
+#      integration test must fail
+#   5. mio on Linux: the integration test three times and the lib tests
+#      matching send_error; MM1 (no wake_connect) and MM2 (no close check)
+#      must each fail a lib test
+#
+#   git add -N ringline/tests/tls_connect_reset.rs
+#   git diff <ref> > change.patch
+#   CTX=$(systemslab context new --name "ringline RINGLINE-13 F23 trace" \
+#     --description-file desc.md --output-format short)
+#   systemslab artifact upload change.patch --context "$CTX"   (and the others)
+#   systemslab submit experiments/tls-connect-reset-trace.toml --context "$CTX" \
+#     -p image=<image> -p ref=<commit on {repo}> -p change_artifact=<id> \
+#     -p diag_artifact=<id> -p fix_artifact=<id>
+
+name = "tls connect reset trace on {image}"
+
+[params]
+image = "debian-13-6.12"
+ref = "bab3b0cd"
+repo = "https://github.com/brayniac/ringline"
+change_artifact = "set-me"
+diag_artifact = "set-me"
+fix_artifact = "set-me"
+
+[[jobs]]
+name = "vm"
+tags = ["validation"]
+
+[[jobs.steps]]
+uses = "anvil-vm"
+
+[jobs.steps.with]
+shape = "z4.c"
+image = "{image}"
+slots = 1
+memory_gib = 8
+ports = 0
+gpu = false
+boot_timeout = 600
+payload_timeout = 5400
+upload = true
+inputs = [
+  { artifact = "{change_artifact}", name = "change.patch", dest = "/home/anvil" },
+  { artifact = "{diag_artifact}", name = "diag.patch", dest = "/home/anvil" },
+  { artifact = "{fix_artifact}", name = "fix.patch", dest = "/home/anvil" },
+]
+artifacts = ["/home/anvil/run.log", "/home/anvil/diag.out", "/home/anvil/lib.out", "/home/anvil/clippy.out"]
+payload = '''
+set -o pipefail
+echo 1 > /home/anvil/status
+{
+  cat /etc/anvil-instance.json 2>/dev/null; echo
+  echo "== guest =="; uname -r; nproc; grep PRETTY /etc/os-release
+  if ! command -v cc >/dev/null || ! command -v git >/dev/null; then
+    sudo apt-get update -qq
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential git curl >/dev/null
+  fi
+  if ! command -v cargo >/dev/null; then
+    curl -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal -c clippy
+    . "$HOME/.cargo/env"
+  fi
+  rustup component add clippy >/dev/null 2>&1
+  rustc -V
+  sysctl kernel.io_uring_disabled 2>/dev/null
+  sudo prlimit --pid $BASHPID --memlock=unlimited:unlimited --nofile=65536:65536 || exit 1
+  ulimit -n; ulimit -l
+  git clone -q {repo} "$HOME/src" || { echo "CLONE FAILED"; exit 1; }
+  cd "$HOME/src" && git checkout -q {ref} || { echo "CHECKOUT FAILED"; exit 1; }
+  git log --oneline -1
+  sha256sum /home/anvil/*.patch
+  git apply /home/anvil/change.patch || { echo "PATCH FAILED change"; exit 1; }
+  git status --short
+  cargo build --locked -q -p ringline-bench --bin bench-server || { echo "BUILD FAILED"; exit 1; }
+  backend=$(./target/debug/bench-server --print-backend)
+  echo "backend=$backend"
+  [ "$backend" = "io_uring" ] || { echo "BACKEND MISMATCH"; exit 1; }
+
+  itest() {
+    label=$1; shift
+    cargo test --locked -p ringline "$@" --test tls_connect_reset -- --nocapture --test-threads=1 > /home/anvil/it-$label.out 2>&1
+    echo "RESULT step=$label rc=$?"
+    grep -E "^test |RESULT counts|panicked|test result" /home/anvil/it-$label.out
+  }
+
+  echo "== 1 baseline =="
+  for i in 1 2 3; do itest baseline-$i; done
+
+  echo "== 2 diag =="
+  git apply /home/anvil/diag.patch || { echo "PATCH FAILED diag"; exit 1; }
+  cargo test --locked -p ringline --test tls_connect_reset -- --nocapture --test-threads=1 > /home/anvil/diag.out 2>&1
+  echo "RESULT step=diag rc=$?"
+  grep -E "^test |RESULT counts|test result" /home/anvil/diag.out
+  echo "-- DIAG line kinds (count) --"
+  grep -E "^DIAG" /home/anvil/diag.out | sed -E 's/idx=[0-9]+ //' | sort | uniq -c | sort -rn
+  echo "-- DIAG sequence, first 60 --"
+  grep -E "^DIAG|^test " /home/anvil/diag.out | head -60
+  git apply -R /home/anvil/diag.patch || { echo "UNPATCH FAILED diag"; exit 1; }
+
+  echo "== 3 fix =="
+  git apply /home/anvil/fix.patch || { echo "PATCH FAILED fix"; exit 1; }
+  for i in 1 2 3; do itest fix-$i; done
+  cargo test --locked -p ringline --lib handle_tls_send_error > /home/anvil/unit.out 2>&1
+  unit_rc=$?
+  echo "RESULT step=unit rc=$unit_rc"
+  grep -E "handle_tls_send_error.*(ok|FAILED)|test result" /home/anvil/unit.out
+  cargo clippy --locked --all-targets -- -D warnings > /home/anvil/clippy.out 2>&1
+  clippy_rc=$?
+  echo "RESULT clippy_rc=$clippy_rc"
+  [ $clippy_rc -eq 0 ] || tail -40 /home/anvil/clippy.out
+  cargo clippy --locked --workspace --exclude ringline-bench --all-targets -- -D warnings > /home/anvil/clippy2.out 2>&1
+  clippy2_rc=$?
+  echo "RESULT clippy_exclude_bench_rc=$clippy2_rc"
+  [ $clippy2_rc -eq 0 ] || tail -40 /home/anvil/clippy2.out
+  RINGLINE_STUB_ENGINE=1 cargo clippy --locked -p ringline -- -D warnings > /home/anvil/clippy3.out 2>&1
+  clippy3_rc=$?
+  echo "RESULT clippy_stub_rc=$clippy3_rc"
+  [ $clippy3_rc -eq 0 ] || tail -40 /home/anvil/clippy3.out
+  cargo test --locked -p ringline --lib > /home/anvil/lib.out 2>&1
+  lib_rc=$?
+  echo "RESULT lib_rc=$lib_rc"
+  grep -E "FAILED|failed|test result|panicked" /home/anvil/lib.out | tail -40
+  cargo test --locked -p ringline --test tls_connect_reset --test tls_handshake_fin --test tls_close_before_handshake --test abort > /home/anvil/its.out 2>&1
+  its_rc=$?
+  echo "RESULT integration_rc=$its_rc"
+  grep -E "FAILED|test result|panicked" /home/anvil/its.out
+
+  echo "== 4 mutation MU1 =="
+  e=ringline/src/backend/uring/event_loop.rs
+  cp $e /tmp/mut.orig
+  sed -i 's/if !cs.established {/if false \&\& !cs.established {/' $e
+  if cmp -s $e /tmp/mut.orig; then echo "RESULT mutation=MU1 APPLIED_NOTHING"; else
+    cargo test --locked -p ringline --lib handle_tls_send_error > /home/anvil/mut-MU1.out 2>&1
+    echo "RESULT mutation=MU1 unit rc=$?"
+    grep -E "FAILED|test result|error\[" /home/anvil/mut-MU1.out | head -10
+    itest MU1
+  fi
+  cp /tmp/mut.orig $e
+
+  echo "== 5 mio on Linux =="
+  for i in 1 2 3; do itest mio-$i --features force-mio; done
+  cargo test --locked -p ringline --features force-mio --lib send_error > /home/anvil/mio-unit.out 2>&1
+  mio_unit_rc=$?
+  echo "RESULT step=mio-unit rc=$mio_unit_rc"
+  grep -E "send_error.*(ok|FAILED)|test result" /home/anvil/mio-unit.out
+  p=ringline/src/backend/portable/event_loop.rs
+  mutate_mio() {
+    name=$1; expr=$2
+    cp $p /tmp/mut.orig
+    sed -i "$expr" $p
+    if cmp -s $p /tmp/mut.orig; then echo "RESULT mutation=$name APPLIED_NOTHING"; cp /tmp/mut.orig $p; return; fi
+    cargo test --locked -p ringline --features force-mio --lib send_error > /home/anvil/mut-$name.out 2>&1
+    echo "RESULT mutation=$name unit rc=$?"
+    grep -E "FAILED|test result|error\[" /home/anvil/mut-$name.out | head -10
+    itest $name --features force-mio
+    cp /tmp/mut.orig $p
+  }
+  mutate_mio MM1 's/^            self.executor.wake_connect(conn_index, Err(err));$/            self.executor.fail_recv(conn_index, generation, err);/'
+  mutate_mio MM2 's/^        if cs.close_requested() {$/        if false \&\& cs.close_requested() {/'
+
+  [ $unit_rc -eq 0 ] && [ $clippy_rc -eq 0 ] && [ $clippy2_rc -eq 0 ] && [ $clippy3_rc -eq 0 ] && [ $lib_rc -eq 0 ] && [ $its_rc -eq 0 ] && [ $mio_unit_rc -eq 0 ] && echo 0 > /home/anvil/status
+} 2>&1 | tee /home/anvil/run.log
+exit "$(cat /home/anvil/status)"
+'''
