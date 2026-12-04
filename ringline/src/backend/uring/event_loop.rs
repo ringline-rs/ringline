@@ -303,8 +303,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             region_rx,
         )?;
         // On io_uring the recv queue holds kernel ring buffer bids
-        // (`PendingUdpBuf::Kernel`), so each queued datagram pins one
-        // buffer of its socket's provided ring until the task consumes it.
+        // (`PendingUdpBuf::Kernel`), so each queued datagram except a
+        // connected socket's empty one pins one buffer of its socket's
+        // provided ring until the task consumes it.
         // Capacity beyond the ring size is unusable: the ring runs out first.
         // (The mio backend copies into owned buffers and keeps the full
         // configured depth.)

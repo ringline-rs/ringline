@@ -115,8 +115,11 @@ echo 1 > /home/anvil/status
 
   l=ringline/src/backend/uring/event_loop.rs
   cp $l /tmp/mut.orig
-  sed -i 's/^            if result == 0 {$/            if result == 0 \&\& false {/' $l
-  if cmp -s $l /tmp/mut.orig; then echo "RESULT mutation=M1 APPLIED_NOTHING"; else
+  # Only the `if result == 0 {` in handle_recv_udp: the line two above the
+  # comment that opens its block.
+  n=$(grep -n 'zero-length datagram (an end of the multishot' $l | cut -d: -f1)
+  sed -i "$((n-2))s/if result == 0 {/if result == 0 \&\& false {/" $l
+  if [ "$(diff $l /tmp/mut.orig | grep -c '^<')" != 1 ]; then echo "RESULT mutation=M1 CHANGED_OTHER_THAN_ONE_LINE"; cp /tmp/mut.orig $l; elif cmp -s $l /tmp/mut.orig; then echo "RESULT mutation=M1 APPLIED_NOTHING"; else
     cargo test --locked -p ringline --lib -- $NEW > /home/anvil/mut-M1.out 2>&1
     echo "RESULT mutation=M1 rc=$?"
     grep -E "^test |test result|error(\[|:)|panicked" /home/anvil/mut-M1.out | head -20
