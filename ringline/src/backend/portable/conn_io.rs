@@ -247,8 +247,9 @@ impl<'a> MioSendBuilder<'a> {
 }
 
 /// Register the current task as `conn_index`'s receive waiter for a mio
-/// `forward_to_conn`, which waits outside [`park_recv`]: the event loop
-/// arms the source's receives itself while the forward runs.
+/// `forward_to_conn`, which waits outside
+/// [`park_recv`](crate::runtime::io::park_recv): the event loop arms the
+/// source's receives itself while the forward runs.
 fn park_forward_waiter(executor: &mut Executor, conn_index: u32) {
     executor.owner_task[conn_index as usize] = Some(CURRENT_TASK_ID.with(|c| c.get()));
     executor.recv_waiters[conn_index as usize] = true;
@@ -378,7 +379,8 @@ impl DriverIo for Driver {
         None
     }
 
-    /// `close_connection` already queues a TLS connection's close_notify.
+    /// The event loop's `drain_pending_closes` queues a TLS connection's
+    /// close_notify once its sends have drained.
     #[inline]
     fn close_graceful(&mut self, conn_index: u32) {
         Driver::close_connection(self, conn_index);

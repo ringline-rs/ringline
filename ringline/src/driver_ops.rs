@@ -361,11 +361,10 @@ pub(crate) trait DriverOps<'a> {
 /// because both drivers have them under the same name and type, and the build
 /// of each backend checks that:
 ///
-/// - the state both drivers hold (`connections`, `accumulators`,
-///   `send_queues`, `send_copy_pool`, `tls_table`, `arrival`,
-///   `send_half_taken`, `recv_half_taken`), read as fields: shared code
-///   borrows several of them at once, which methods taking `&mut self` would
-///   not allow;
+/// - state both drivers hold under the same name and type, read as fields
+///   (`connections`, `accumulators`, `send_queues`, `send_copy_pool`,
+///   `arrival`, `wake_handle` and others): shared code borrows several of
+///   them at once, which methods taking `&mut self` would not allow;
 /// - the inherent methods `make_ctx`, `recv_buffered`, `recv_readable`,
 ///   `close_connection`, `abort` and `send_idle`. A trait method of the same
 ///   name would never be called, since an inherent method takes precedence.
@@ -413,7 +412,8 @@ pub(crate) trait DriverIo {
 
     /// Close `conn_index` once its queued sends drain, sending a TLS
     /// connection's close_notify first. On the portable driver this is
-    /// `close_connection`, which queues the close_notify itself.
+    /// `close_connection`; the event loop's `drain_pending_closes` queues a
+    /// TLS connection's close_notify once its sends have drained.
     fn close_graceful(&mut self, conn_index: u32);
 
     /// Offer `conn_index`, whose generation the caller checked, for parking
