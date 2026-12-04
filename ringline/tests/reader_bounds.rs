@@ -40,6 +40,7 @@ const MODE_BYTES: u8 = 3;
 const MODE_TRY: u8 = 4;
 const MODE_BYTES_PANIC: u8 = 5;
 const MODE_DATA_FORWARD_PANIC: u8 = 6;
+const MODE_TRY_FORWARD_PANIC: u8 = 7;
 
 /// How far past the bytes shown the over-long closures claim to consume.
 const OVER: usize = 100;
@@ -155,8 +156,28 @@ async fn first_read(rx: &mut RecvHalf, tx: &mut ringline::SendHalf, mode: u8) ->
             assert!(caught.is_err(), "the callback did not panic");
             5
         }
+        MODE_TRY_FORWARD_PANIC => loop {
+            rx.recv_ready().await;
+            let caught = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                rx.try_with_data(|d| {
+                    if d.len() < 5 {
+                        return ParseResult::NeedMore;
+                    }
+                    tx.forward_recv_buf(d).expect("forward");
+                    panic!("the parser panics after forwarding (expected by the test)")
+                })
+            }));
+            if caught.is_err() {
+                break 5;
+            }
+        },
         other => panic!("unknown mode {other}"),
     }
+}
+
+/// Whether `mode` forwards `hello` and then panics.
+fn forwards(mode: u8) -> bool {
+    mode == MODE_DATA_FORWARD_PANIC || mode == MODE_TRY_FORWARD_PANIC
 }
 
 /// `Consumed` for `OVER` bytes more than the `len` shown, once `want` bytes
@@ -195,9 +216,9 @@ impl AsyncEventHandler for Reader {
             let run = async {
                 let first = first_read(&mut rx, &mut tx, mode).await;
                 // The peer sends `world` once it reads this byte (after the
-                // forwarded `hello`, in `MODE_DATA_FORWARD_PANIC`).
+                // forwarded `hello`, in the modes `forwards` names).
                 tx.send(b"k").expect("send");
-                if mode == MODE_DATA_FORWARD_PANIC {
+                if forwards(mode) {
                     // Everything delivered from here to the end of stream.
                     let mut second = Vec::new();
                     while rx
@@ -250,14 +271,14 @@ fn run(mode: u8) -> Outcome {
     peer.set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
     peer.write_all(b"hello").unwrap();
-    if mode == MODE_DATA_FORWARD_PANIC {
+    if forwards(mode) {
         let mut echoed = [0u8; 5];
         peer.read_exact(&mut echoed).expect("forwarded bytes");
         assert_eq!(&echoed, b"hello");
     }
     read_byte(&mut peer, b'k');
     peer.write_all(b"world").unwrap();
-    if mode != MODE_DATA_FORWARD_PANIC {
+    if !forwards(mode) {
         read_byte(&mut peer, b'k');
     }
     peer.shutdown(Shutdown::Write).unwrap();
@@ -318,17 +339,25 @@ fn a_panicking_with_bytes_callback_leaves_the_bytes_buffered() {
 /// again; there the test is a control.
 #[test]
 fn a_panicking_with_data_callback_after_a_forward_leaves_no_stale_count() {
-    let after = if cfg!(has_io_uring) {
+    assert_eq!(run(MODE_DATA_FORWARD_PANIC), after_forward());
+}
+
+/// The same for `try_with_data`.
+#[test]
+fn a_panicking_try_with_data_callback_after_a_forward_leaves_no_stale_count() {
+    assert_eq!(run(MODE_TRY_FORWARD_PANIC), after_forward());
+}
+
+/// What the forward tests read after the panic.
+fn after_forward() -> Outcome {
+    let second = if cfg!(has_io_uring) {
         b"world".to_vec()
     } else {
         b"helloworld".to_vec()
     };
-    assert_eq!(
-        run(MODE_DATA_FORWARD_PANIC),
-        Outcome {
-            first: 5,
-            second: after,
-            eof: 0
-        }
-    );
+    Outcome {
+        first: 5,
+        second,
+        eof: 0,
+    }
 }
