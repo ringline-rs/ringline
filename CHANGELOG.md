@@ -365,7 +365,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   sink. A TLS sink is refused with `EPROTOTYPE`. On mio the source stops
   reading while the sink has `forward_hold_cap` sends queued. It resolves
   `Ok(n)` when `len` bytes are forwarded or the source's read half ends
-  cleanly (a FIN, a TLS close_notify, or a local close), and
+  cleanly (a FIN, a TLS close_notify, or a close the handler requested), and
   `Err(ForwardError)` when the source fails, the sink fails, or the call
   is refused. `ForwardError::forwarded()` is the count of bytes forwarded
   before the error and `error()` the `io::Error`; `From<ForwardError> for

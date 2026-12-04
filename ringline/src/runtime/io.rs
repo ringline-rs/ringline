@@ -2121,7 +2121,7 @@ impl RecvHalf {
     /// with `n < len` when the source's read half ends cleanly first: the
     /// peer's FIN, a TLS peer's close_notify (or a FIN without one, which
     /// [`eof_truncated`](Self::eof_truncated) reports), or a close of the
-    /// source on this side. A source that fails, such as on a reset, resolves
+    /// source that the handler requested. A source that fails, such as on a reset, resolves
     /// `Err` with the error [`with_data_result`](Self::with_data_result) would
     /// have returned (the failed read's, or a failed send's on the source),
     /// which the forward takes so a later read does not return it again.
