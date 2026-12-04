@@ -1,7 +1,8 @@
 # RINGLINE-44: udp_connected_bind_sends_after_peer_was_unreachable on io_uring.
 # Runs the sends/receives-after-unreachable tests with output, then the full
-# lib and integration suites. Mutation M1 removes the resend of a connected
-# send that completes with a one-shot ICMP errno; the test must fail under it.
+# lib and integration suites. Mutation M1 removes the resend of a send to the
+# connected peer that completes with ECONNREFUSED; the test must fail under
+# it. M2 and M3 mutate the resend's unit tests' subject (see the payload).
 #
 #   git diff <ref>..HEAD -- ringline > change.patch
 #   systemslab artifact upload change.patch --context "$CTX"
@@ -81,6 +82,23 @@ echo 1 > /home/anvil/status
     cargo test --locked -p ringline --test udp -- $T > /home/anvil/probe.out 2>&1
     echo "RESULT mutation=M1 rc=$?"
     grep -E "^test |test result|panicked|should" /home/anvil/probe.out
+    cp /tmp/mut.orig $e
+  fi
+  # The resend's unit tests, then two mutations of them.
+  U=sent_again
+  cargo test --locked -p ringline --lib -- $U a_refused_udp_resend_is_retried 2>&1 | grep -E "^test |test result|panicked"
+  # M2: the slot is never marked resent. Predicted: the sent-again-once test fails.
+  sed -i 's/^            slot.resent = true;$/            let _ = slot;/' $e
+  if cmp -s $e /tmp/mut.orig; then echo "RESULT mutation=M2 APPLIED_NOTHING"; else
+    cargo test --locked -p ringline --lib -- $U 2>&1 | grep -E "^test |test result|panicked"
+    echo "RESULT mutation=M2 done"
+    cp /tmp/mut.orig $e
+  fi
+  # M3: any destination counts. Predicted: the only-ECONNREFUSED test fails.
+  sed -i 's/^            && slot.to_connected_peer$/            \&\& (slot.to_connected_peer || true)/' $e
+  if cmp -s $e /tmp/mut.orig; then echo "RESULT mutation=M3 APPLIED_NOTHING"; else
+    cargo test --locked -p ringline --lib -- $U 2>&1 | grep -E "^test |test result|panicked"
+    echo "RESULT mutation=M3 done"
     cp /tmp/mut.orig $e
   fi
   {

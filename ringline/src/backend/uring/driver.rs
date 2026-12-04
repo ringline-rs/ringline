@@ -37,9 +37,12 @@ pub(crate) struct UdpSendSlot {
     /// `msg_control`) stays valid until the CQE arrives.
     pub send_cmsg_buf: Box<[u8; UDP_GSO_CMSG_LEN]>,
     /// Whether the datagram in this slot has been sent a second time after
-    /// a one-shot ICMP error on a connected socket (`resend_udp_send`).
-    /// Cleared when `udp_send_to` takes the slot.
+    /// its send failed with an earlier datagram's `ECONNREFUSED`
+    /// (`handle_send_msg_udp`). Cleared when `udp_send_to` takes the slot.
     pub resent: bool,
+    /// Whether the datagram in this slot goes to the peer the socket is
+    /// connected to. Set when `udp_send_to` takes the slot.
+    pub to_connected_peer: bool,
     /// Buffer address and length of a `Send` (connected fast path) in
     /// flight on this slot, which a resend needs. The address is the copy
     /// pool slot, which stays held until the last attempt completes.
@@ -1082,8 +1085,9 @@ pub(crate) struct Driver {
     /// them again after each wait, and the wait is bounded by the next retry
     /// (`push_retry`).
     pub(crate) recv_arm_retries: Vec<(u32, u32, Option<usize>)>,
-    /// UDP sends on connected sockets that completed with a one-shot ICMP
-    /// errno and whose second push the ring refused, by user_data. Each
+    /// UDP sends to a connected peer that completed with an earlier
+    /// datagram's `ECONNREFUSED` and whose second push the ring refused, by
+    /// user_data. Each
     /// still holds its send slot and copy-pool slot. `retry_udp_resends`
     /// pushes them again after each wait, under the same backoff.
     pub(crate) udp_resend_retries: Vec<UserData>,
@@ -3446,6 +3450,7 @@ impl Driver {
                 send_msghdr,
                 send_cmsg_buf,
                 resent: false,
+                to_connected_peer: false,
                 fast_buf: (0, 0),
             });
         }
@@ -3541,17 +3546,19 @@ impl Driver {
         };
 
         let fd_index = self.udp_sockets[idx].fd_index;
-        self.udp_sockets[idx].send_slots[slot_idx as usize].resent = false;
+        let to_connected_peer = self.udp_sockets[idx]
+            .connected_peer
+            .is_some_and(|p| p == peer);
+        let slot = &mut self.udp_sockets[idx].send_slots[slot_idx as usize];
+        slot.resent = false;
+        slot.to_connected_peer = to_connected_peer;
 
         // Fast path: if the socket is connect(2)ed to this peer and there is
         // no GSO segmenting, skip msghdr setup and submit the lighter `Send`
         // opcode. The kernel uses the socket's connected peer and the SQE
         // carries no sockaddr / iovec / cmsg. Saves a kernel msghdr
         // copy_from_user per send.
-        let use_send_fast_path = gso_segment_size.is_none()
-            && self.udp_sockets[idx]
-                .connected_peer
-                .is_some_and(|p| p == peer);
+        let use_send_fast_path = gso_segment_size.is_none() && to_connected_peer;
 
         if use_send_fast_path {
             let payload = encode_udp_send_payload(slot_idx, pool_slot);

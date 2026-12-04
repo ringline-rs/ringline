@@ -1867,10 +1867,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - On io_uring, a datagram sent on a connected UDP socket that held a
   pending ICMP error from an earlier datagram (the peer's port was
   unreachable) was dropped: `send_to` had already returned `Ok`, the send
-  completed with the earlier datagram's errno, and only
-  `ringline/udp` `op=send_errors` counted it. The send is now made once
-  more from its slot, as the mio backend retries its `sendto`, and counts
-  as a send error only if that also fails. In 0.6.12 and earlier. (#1063)
+  completed with the earlier datagram's `ECONNREFUSED`, and only
+  `ringline/udp` `op=send_errors` counted it. A send to the connected peer
+  that completes with `ECONNREFUSED` is now made once more from its slot,
+  as the mio backend retries it, and counts as a send error only if that
+  also fails. The resent datagram can follow sends made after it. In
+  0.2.0 to 0.6.12. (#1063)
 
 - A connect whose setup failed with an operating-system error resolved to
   an `io::Error` of kind `Other` wrapping a `ringline::Error::Io`. It now

@@ -2838,12 +2838,13 @@ impl AsyncEventHandler for ProbesClosedPeer {
             // port: the kernel answers each probe with ICMP port
             // unreachable, which a connected socket records.
             let mut results = Vec::new();
-            // The probes go out in one poll, with no await between them. The
-            // worker's own receive is armed on this socket but cannot complete
-            // until this poll returns, so the ICMP error the first probe
-            // provokes (delivered while the task blocks below) is still
-            // pending when the second probe is sent. Only the send path can
-            // take it.
+            // The probes go out in one poll, with no await between them, so
+            // the worker's receive armed on this socket cannot take the ICMP
+            // error the first probe provokes. On mio each probe is sent
+            // inline, and the error arrives while the task blocks below. On
+            // io_uring both probes are submitted in one `io_uring_enter`
+            // after this poll returns. Either way the second send finds the
+            // error pending.
             for _ in 0..UNREACH_PROBES.load(Ordering::SeqCst) {
                 results.push(format!("{:?}", udp.send_to(peer, b"probe")));
                 // Blocking on purpose: the worker cannot run its receive
