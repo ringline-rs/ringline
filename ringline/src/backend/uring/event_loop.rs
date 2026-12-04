@@ -636,6 +636,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             // Resubmit the sends waiting for room if the backstop is due, and
             // time out the connects whose deadline has passed.
             self.run_send_backstop_if_due();
+            self.rearm_deferred_hangups_if_due();
             self.check_connect_deadlines();
 
             // Check close_notify deadlines: force-close a TLS connection whose
@@ -1153,8 +1154,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// How long a blocking wait may last: until the next tick
     /// (`Driver::next_tick`), the earliest timer, or the earliest deadline
     /// from `Driver::next_deadline` (a handshake, close or connect deadline,
-    /// the send backstop's next run, the end of a merged accept's backoff,
-    /// or the next retry of what the ring refused), whichever is first.
+    /// the send backstop's next run, the deferred hangup poll re-arms
+    /// (`hangup_rearm_at`), the end of a merged accept's backoff, or the next
+    /// retry of what the ring refused), whichever is first.
     /// Zero when that has passed. `None` when there is no tick and no
     /// deadline: the wait then lasts until a completion.
     fn wait_bound(&mut self) -> Option<std::time::Duration> {
@@ -1732,6 +1734,12 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// they are read the recheck peeks again. A peek error is kept in
     /// `hangup_error`, because the peek cleared the socket's pending error
     /// and whatever later finds the end has to report it.
+    ///
+    /// `-EAGAIN` (or `-EINTR`) means the socket has nothing queued, has not
+    /// ended and has no pending error, so the hangup poll is armed again
+    /// (`rearm_hangup_after_eagain`). `-ECANCELED` comes only from the close's
+    /// cancel lead, which has made the connection `Closing`, and from worker
+    /// shutdown, and changes nothing.
     fn handle_hangup_peek(&mut self, ud: UserData, result: i32) {
         let conn_index = ud.conn_index();
         let Some(cs) = self.driver.connections.get_mut(conn_index) else {
@@ -1743,10 +1751,15 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         cs.hangup_peek_armed = false;
         if !matches!(cs.lifecycle, Lifecycle::Open)
             || cs.recv_finished()
-            || matches!(-result, libc::ECANCELED | libc::EAGAIN | libc::EINTR)
+            || result == -libc::ECANCELED
         {
             return;
         }
+        if matches!(-result, libc::EAGAIN | libc::EINTR) {
+            self.rearm_hangup_after_eagain(conn_index);
+            return;
+        }
+        cs.hangup_peek_eagain = false;
         if result > 0 {
             cs.hangup_recheck_due = false;
             if !cs.hangup_recheck {
@@ -1794,6 +1807,79 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             self.driver.close_connection(conn_index);
         }
         self.executor.wake_recv(conn_index);
+    }
+
+    /// Arm the hangup poll of an open connection whose hangup peek returned
+    /// `-EAGAIN` or `-EINTR`. The peek is a `MSG_PEEK | MSG_DONTWAIT` receive,
+    /// which sets `REQ_F_NOWAIT`, so io_uring completes it with `-EAGAIN`
+    /// rather than waiting (`io_recv_prep`, `io_queue_async` in
+    /// io_uring/{net,io_uring}.c). `tcp_recvmsg_locked` returns `-EAGAIN`
+    /// only with nothing queued, no FIN, no pending `sk_err` and the socket
+    /// not closed. After a hangup poll completion, the poll fired on
+    /// something the peek no longer sees: an `sk_err` that a send took first
+    /// (`sock_error` clears it), or `EPOLLERR` for a non-empty
+    /// `sk_error_queue` (`tcp_poll`), which a receive without `MSG_ERRQUEUE`
+    /// does not read. Without a poll, nothing would see a later FIN or reset
+    /// while no read parks (PL1). A recheck peek that finds the poll still
+    /// armed needs nothing.
+    ///
+    /// The first such peek re-arms the poll at once. A poll on a socket whose
+    /// error queue stays non-empty completes at once (`EPOLLERR` cannot be
+    /// masked), so after a second peek in a row returns `-EAGAIN` the re-arm
+    /// waits `HANGUP_REARM_DELAY` (`rearm_deferred_hangups_if_due`) instead of
+    /// spinning the worker. A peek that returns anything else resets this.
+    fn rearm_hangup_after_eagain(&mut self, conn_index: u32) {
+        // A pending park waits for nothing to be armed: the adopting
+        // worker arms its own poll, and an abandoned park re-arms this one
+        // (`rearm_direct_after_park`).
+        if self.driver.park_pending(conn_index) {
+            return;
+        }
+        let Some(cs) = self.driver.connections.get_mut(conn_index) else {
+            return;
+        };
+        if cs.hangup_poll_armed {
+            return;
+        }
+        if !cs.hangup_peek_eagain {
+            cs.hangup_peek_eagain = true;
+            self.driver.arm_hangup_poll(conn_index);
+            return;
+        }
+        let generation = cs.generation;
+        self.driver.hangup_rearms.push((conn_index, generation));
+        if self.driver.hangup_rearm_at.is_none() {
+            self.driver.hangup_rearm_at =
+                Some(std::time::Instant::now() + super::driver::HANGUP_REARM_DELAY);
+        }
+    }
+
+    /// Arm the hangup polls `rearm_hangup_after_eagain` deferred, once
+    /// `Driver::hangup_rearm_at` has passed. Skips connections that closed,
+    /// were recycled, finished reading, have a poll or peek armed, or have a
+    /// park pending.
+    fn rearm_deferred_hangups_if_due(&mut self) {
+        match self.driver.hangup_rearm_at {
+            Some(at) if std::time::Instant::now() >= at => {}
+            _ => return,
+        }
+        self.driver.hangup_rearm_at = None;
+        let list = std::mem::take(&mut self.driver.hangup_rearms);
+        for &(conn_index, generation) in &list {
+            let Some(cs) = self.driver.connections.get(conn_index) else {
+                continue;
+            };
+            if cs.generation != generation
+                || !matches!(cs.lifecycle, Lifecycle::Open)
+                || cs.recv_finished()
+                || cs.hangup_poll_armed
+                || cs.hangup_peek_armed
+                || self.driver.park_pending(conn_index)
+            {
+                continue;
+            }
+            self.driver.arm_hangup_poll(conn_index);
+        }
     }
 
     /// Submit the hangup polls that could not be submitted
@@ -4286,7 +4372,10 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             }
         }
 
-        if result >= 0 {
+        // A result of 0 sent nothing of a non-empty send, so the queued sends
+        // behind it must not go out after the gap: it fails the connection
+        // with `WriteZero`, as `handle_send` does.
+        if result > 0 {
             metrics::BYTES.add(metrics::bytes::SENT, total_len as u64);
             self.driver.submit_next_queued(conn_index);
             self.wake_writable_if_unblocked(conn_index);
@@ -4739,9 +4828,20 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         }
 
         if result <= 0 {
-            let errno = -result;
+            // A multishot `recvmsg` never completes with 0: a datagram,
+            // empty or not, completes with the header length added
+            // (`io_recvmsg_multishot`, io_uring/net.c). An error completion
+            // carries no buffer on mainline, since `io_recvmsg` recycles the
+            // selected buffer before `io_recv_finish` (`io_kbuf_recycle`,
+            // then `io_put_kbuf` finds no buffer flag). A buffer reported
+            // anyway is returned here, as `handle_recv_udp` does, so that no
+            // completion can shrink the socket's ring.
+            if let Some(bid) = cqueue::buffer_select(flags) {
+                self.driver.udp_provided_bufs[idx].on_handout();
+                self.driver.udp_pending_replenish.push((udp_index, bid));
+            }
             if !has_more {
-                self.driver.on_udp_recv_ended(udp_index, errno);
+                self.driver.on_udp_recv_ended(udp_index, -result);
             }
             return;
         }
@@ -6055,6 +6155,125 @@ mod tests {
         assert_half_open(&el, conn_index, false);
     }
 
+    /// Complete `conn_index`'s hangup poll with `EPOLLERR` and the peek it
+    /// submits with `peek_result`.
+    fn hangup_poll_then_peek(
+        el: &mut AsyncEventLoop<NoopHandler>,
+        conn_index: u32,
+        peek_result: i32,
+    ) {
+        let generation = el.driver.connections.generation(conn_index);
+        assert!(
+            el.driver
+                .connections
+                .get(conn_index)
+                .unwrap()
+                .hangup_poll_armed
+        );
+        el.test_dispatch_cqe(
+            UserData::encode(OpTag::HangupPoll, conn_index, generation).raw(),
+            libc::POLLERR as i32,
+            0,
+        );
+        assert!(
+            el.driver
+                .connections
+                .get(conn_index)
+                .unwrap()
+                .hangup_peek_armed,
+            "the poll submitted the peek"
+        );
+        el.test_dispatch_cqe(
+            UserData::encode(OpTag::HangupPeek, conn_index, generation).raw(),
+            peek_result,
+            0,
+        );
+    }
+
+    /// A hangup peek that returns `-EAGAIN` or `-EINTR` (the poll fired on
+    /// something the peek does not see, such as `EPOLLERR` for a non-empty
+    /// error queue) arms the hangup poll again, so a later FIN is still seen
+    /// while no read parks (PL1). A second one in a row defers the re-arm by
+    /// `HANGUP_REARM_DELAY`, which bounds the worker's wait, and the re-arm
+    /// runs once it has passed.
+    #[test]
+    fn a_hangup_peek_that_finds_nothing_rearms_the_hangup_poll() {
+        for errno in [libc::EAGAIN, libc::EINTR] {
+            let mut el = make_test_loop();
+            let conn_index = accept_connection(&mut el);
+            let generation = el.driver.connections.generation(conn_index);
+            el.driver.arm_hangup_poll(conn_index);
+
+            hangup_poll_then_peek(&mut el, conn_index, -errno);
+            let cs = el.driver.connections.get(conn_index).unwrap();
+            assert!(
+                !cs.recv_finished() && !cs.close_requested(),
+                "errno {errno}"
+            );
+            assert!(
+                cs.hangup_poll_armed,
+                "errno {errno}: the poll is armed again"
+            );
+            assert!(el.driver.hangup_rearms.is_empty());
+
+            hangup_poll_then_peek(&mut el, conn_index, -errno);
+            let cs = el.driver.connections.get(conn_index).unwrap();
+            assert!(
+                !cs.hangup_poll_armed,
+                "errno {errno}: a second re-arm waits"
+            );
+            assert_eq!(el.driver.hangup_rearms, vec![(conn_index, generation)]);
+            let at = el
+                .driver
+                .hangup_rearm_at
+                .expect("the deferred re-arm is due");
+            assert!(el.driver.next_deadline().is_some_and(|d| d <= at));
+
+            el.rearm_deferred_hangups_if_due();
+            assert!(
+                !el.driver
+                    .connections
+                    .get(conn_index)
+                    .unwrap()
+                    .hangup_poll_armed
+            );
+            el.driver.hangup_rearm_at = Some(std::time::Instant::now());
+            el.rearm_deferred_hangups_if_due();
+            assert!(
+                el.driver
+                    .connections
+                    .get(conn_index)
+                    .unwrap()
+                    .hangup_poll_armed
+            );
+            assert!(el.driver.hangup_rearms.is_empty());
+            assert!(el.driver.hangup_rearm_at.is_none());
+
+            // A peek that finds bytes resets the count: the next `-EAGAIN`
+            // re-arms at once.
+            hangup_poll_then_peek(&mut el, conn_index, 1);
+            assert!(
+                !el.driver
+                    .connections
+                    .get(conn_index)
+                    .unwrap()
+                    .hangup_peek_eagain
+            );
+        }
+    }
+
+    /// A hangup peek cancelled by worker shutdown arms nothing.
+    #[test]
+    fn a_cancelled_hangup_peek_arms_nothing() {
+        let mut el = make_test_loop();
+        let conn_index = accept_connection(&mut el);
+        el.driver.arm_hangup_poll(conn_index);
+        hangup_poll_then_peek(&mut el, conn_index, -libc::ECANCELED);
+        let cs = el.driver.connections.get(conn_index).unwrap();
+        assert!(!cs.hangup_poll_armed && !cs.hangup_peek_armed);
+        assert!(el.driver.hangup_rearms.is_empty());
+    }
+
     /// A hangup peek that returns the socket's error still closes the
     /// connection, with the read half in error.
     #[test]
@@ -6782,6 +7001,28 @@ mod tests {
         el.arm_merged_accepts();
         assert_eq!(el.driver.merged_accept_pushes, 2);
         assert!(el.may_block());
+    }
+
+    /// An error completion of a UDP multishot `recvmsg` that reports a
+    /// selected buffer returns the buffer to the socket's ring (PL2), as
+    /// `handle_recv_udp` does for a connected socket.
+    #[test]
+    fn a_recvmsg_udp_error_returns_its_buffer() {
+        let mut cfg = test_config();
+        cfg.udp_bind = vec!["127.0.0.1:0".parse().unwrap()];
+        let mut el = make_test_loop_with_config(cfg);
+        let free = el.driver.udp_provided_bufs[0].free();
+        // IORING_CQE_F_BUFFER with bid 3, without IORING_CQE_F_MORE.
+        let flags = 1 | (3 << 16);
+        el.test_dispatch_cqe(
+            UserData::encode(OpTag::RecvMsgUdp, 0, 0).raw(),
+            -libc::EINVAL,
+            flags,
+        );
+        assert_eq!(el.driver.udp_pending_replenish, vec![(0, 3)]);
+        assert_eq!(el.driver.udp_provided_bufs[0].free(), free - 1);
+        el.driver.return_udp_buffers();
+        assert_eq!(el.driver.udp_provided_bufs[0].free(), free);
     }
 
     /// A UDP re-arm that cannot be submitted stays listed, bounds the
@@ -15485,6 +15726,55 @@ mod tests {
                 .raw_os_error(),
             Some(libc::ECONNRESET)
         );
+    }
+
+    /// A zero-copy send that completes with 0 settles `WriteZero` and closes
+    /// the connection, so the sends queued behind it do not go out after
+    /// the unsent bytes (PL6), as `handle_send` does for a plain send.
+    #[test]
+    fn handle_send_msg_zc_result_zero_closes_the_connection() {
+        let mut el = make_test_loop();
+        let conn_index = accept_connection(&mut el);
+
+        let iovecs = [libc::iovec {
+            iov_base: std::ptr::null_mut(),
+            iov_len: 100,
+        }];
+        let guards = [const { None }; crate::buffer::send_slab::MAX_GUARDS];
+        let (slab_idx, _ptr) = el
+            .driver
+            .send_slab
+            .allocate(
+                conn_index,
+                el.driver.connections.generation(conn_index),
+                &iovecs,
+                u16::MAX,
+                guards,
+                0,
+                100,
+            )
+            .unwrap();
+        let id = await_slab(&mut el, conn_index, slab_idx, 100);
+
+        // The kernel sets IORING_CQE_F_MORE on every zero-copy main CQE.
+        let ud = UserData::encode(OpTag::SendMsgZc, conn_index, slab_idx as u32);
+        el.test_dispatch_cqe(ud.raw(), 0, 1 << 1);
+
+        assert_eq!(
+            send_result(&mut el, id)
+                .expect("send result not stored")
+                .expect_err("the send failed")
+                .kind(),
+            io::ErrorKind::WriteZero
+        );
+        let conn = el.driver.connections.get(conn_index);
+        assert!(
+            conn.is_none_or(|c| c.close_requested()),
+            "a zero-byte zero-copy send completion closes the connection"
+        );
+        // The notification releases the entry.
+        el.test_dispatch_cqe(ud.raw(), 0, 1 << 3);
+        assert!(!el.driver.send_slab.in_use(slab_idx));
     }
 
     #[test]
