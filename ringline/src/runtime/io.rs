@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 
-use crate::backend::Driver;
+use crate::backend::ActiveDriver;
+use crate::driver_ops::DriverOps;
 use crate::error::TimerExhausted;
 use crate::handler::ConnId;
 use crate::runtime::send_completion::{Admit, PoolView, SendAdmissionOrder, SendId};
@@ -70,7 +71,7 @@ pub enum ParseResult {
 /// 3. **Clear ownership**: The pointer is set before poll and cleared after,
 ///    in a single-threaded context (no concurrent access)
 pub(crate) struct DriverState {
-    pub(crate) driver: NonNull<Driver>,
+    pub(crate) driver: NonNull<ActiveDriver>,
     pub(crate) executor: NonNull<Executor>,
 }
 
@@ -188,14 +189,14 @@ pub(crate) unsafe fn set_driver_state_guarded(state: &mut DriverState) -> Driver
 /// outside every guard), and it keeps a nested call from clearing the
 /// outer guard.
 pub(crate) fn with_driver_state<R>(
-    driver: &mut Driver,
+    driver: &mut ActiveDriver,
     executor: &mut Executor,
-    f: impl FnOnce(&mut Driver, &mut Executor) -> R,
+    f: impl FnOnce(&mut ActiveDriver, &mut Executor) -> R,
 ) -> R {
     if CURRENT_DRIVER.with(|c| c.get()).is_some() {
         return f(driver, executor);
     }
-    let driver = driver as *mut Driver;
+    let driver = driver as *mut ActiveDriver;
     let executor = executor as *mut Executor;
     // SAFETY: both pointers come from live `&mut` references that outlive
     // this call, and `state` lives on this frame for the guard's lifetime.
@@ -220,7 +221,7 @@ pub(crate) fn with_driver_state<R>(
 /// 1. The pointer is always set before polling and cleared after
 /// 2. Single-threaded execution means no concurrent access
 /// 3. NonNull provides a runtime non-null check in debug builds
-pub(crate) fn with_state<R>(f: impl FnOnce(&mut Driver, &mut Executor) -> R) -> R {
+pub(crate) fn with_state<R>(f: impl FnOnce(&mut ActiveDriver, &mut Executor) -> R) -> R {
     let opt_non_null = CURRENT_DRIVER.with(|c| c.get());
     let mut non_null = opt_non_null.expect("called outside executor");
 
@@ -231,7 +232,9 @@ pub(crate) fn with_state<R>(f: impl FnOnce(&mut Driver, &mut Executor) -> R) -> 
 }
 
 /// Access the thread-local driver state, returning `None` if called outside the executor.
-pub(crate) fn try_with_state<R>(f: impl FnOnce(&mut Driver, &mut Executor) -> R) -> Option<R> {
+pub(crate) fn try_with_state<R>(
+    f: impl FnOnce(&mut ActiveDriver, &mut Executor) -> R,
+) -> Option<R> {
     let opt_non_null = CURRENT_DRIVER.with(|c| c.get());
     let mut non_null = opt_non_null?;
 
@@ -1086,7 +1089,7 @@ pub(crate) struct ConnCtx {
 /// The connection's `recv_buffered` count at the start of a reporting
 /// reader's poll, taken after the generation check
 /// (`docs/recv-arrival-times-design.md`).
-fn arrival_mark(driver: &Driver, conn_index: u32) -> usize {
+fn arrival_mark(driver: &ActiveDriver, conn_index: u32) -> usize {
     driver.recv_buffered(conn_index)
 }
 
@@ -1106,7 +1109,7 @@ fn clamp_consumed(result: ParseResult, len: usize) -> ParseResult {
 /// call resolved without reporting (nothing buffered for `try_with_data`, end
 /// of stream, or a close), which leaves `recv_arrival` at
 /// `None`.
-fn arrival_settle(driver: &mut Driver, conn_index: u32, before: usize, report: bool) {
+fn arrival_settle(driver: &mut ActiveDriver, conn_index: u32, before: usize, report: bool) {
     let after = driver.recv_buffered(conn_index);
     driver.arrival[conn_index as usize].settle_read(before, after, report);
 }
@@ -1120,7 +1123,7 @@ fn arrival_settle(driver: &mut Driver, conn_index: u32, before: usize, report: b
 /// stale count would shorten a later consume.
 #[cfg(has_io_uring)]
 #[inline]
-fn take_forward_zc_consumed(driver: &mut crate::backend::Driver, conn_index: u32) -> usize {
+fn take_forward_zc_consumed(driver: &mut crate::backend::ActiveDriver, conn_index: u32) -> usize {
     let forwarded = std::mem::replace(&mut driver.forward_zc_consumed[conn_index as usize], 0);
     if forwarded != 0 {
         // The closure has returned, so nothing borrows the forwarded bytes.
@@ -1362,9 +1365,12 @@ impl ConnCtx {
                     let id = executor.register_send(conn_index);
                     let result = send_ctx(driver, executor, conn_index)
                         .send_parts(token)
-                        .without_zero_copy_cap()
-                        .guard(crate::guard::GuardBox::new(AccumulatorGuard(frozen)))
-                        .submit_awaited(id);
+                        .and_then(|builder| {
+                            builder
+                                .without_zero_copy_cap()
+                                .guard(crate::guard::GuardBox::new(AccumulatorGuard(frozen)))
+                                .submit_awaited(id)
+                        });
                     if let Err(e) = result {
                         executor.withdraw_send(id);
                         driver.accumulators.put_back(conn_index, keep);
@@ -1960,7 +1966,7 @@ impl AsyncSendBuilder {
             // refused.
             let unwinding = WithdrawUnlessDisarmed(Some(id));
             let mut ctx = send_ctx(driver, executor, conn_index);
-            let mut builder = ctx.send_parts(self.token);
+            let mut builder = ctx.send_parts(self.token)?;
             let mut consumed = 0usize;
             for part in parts {
                 match part {
@@ -2230,7 +2236,7 @@ impl<'a> MioSendBuilder<'a> {
 /// Whether `conn_index` receives directly into its accumulator (a plaintext
 /// TCP or Unix connection).
 #[cfg(has_io_uring)]
-fn is_recv_direct(driver: &Driver, conn_index: u32) -> bool {
+fn is_recv_direct(driver: &ActiveDriver, conn_index: u32) -> bool {
     driver
         .connections
         .get(conn_index)
@@ -2243,7 +2249,7 @@ fn is_recv_direct(driver: &Driver, conn_index: u32) -> bool {
 /// TCP or Unix connection, and into its TLS engine's buffer on a
 /// TLS one. `need` is the parser's `NeedAtLeast` value, if it returned one.
 pub(crate) fn park_recv(
-    #[allow(unused_variables)] driver: &mut Driver,
+    #[allow(unused_variables)] driver: &mut ActiveDriver,
     executor: &mut Executor,
     conn_index: u32,
     #[allow(unused_variables)] need: Option<usize>,
@@ -2333,7 +2339,7 @@ impl<F: FnMut(&[u8]) -> ParseResult + Unpin> WithDataFuture<'_, F> {
     /// `poll` for a future whose generation matches the connection's.
     fn poll_current(
         &mut self,
-        driver: &mut Driver,
+        driver: &mut ActiveDriver,
         executor: &mut Executor,
         cx: &Context<'_>,
     ) -> Poll<usize> {
@@ -2530,7 +2536,7 @@ impl<F: FnMut(Bytes) -> ParseResult + Unpin> WithBytesFuture<'_, F> {
     /// runs.
     fn poll_current(
         &mut self,
-        driver: &mut Driver,
+        driver: &mut ActiveDriver,
         executor: &mut Executor,
         is_closed: bool,
         cx: &Context<'_>,
@@ -4035,7 +4041,7 @@ pub(crate) enum Half {
 /// passes it, so the peer sees a truncated stream, not a clean end. Mio has one
 /// close path, which attempts the alert either way.
 pub(crate) fn release_half(
-    driver: &mut Driver,
+    driver: &mut ActiveDriver,
     conn_index: u32,
     generation: u32,
     half: Half,
@@ -4069,7 +4075,7 @@ pub(crate) fn release_half(
 /// a `writable` future waiting on it, which then fails; the close's drain to
 /// a peer that does not read may never commit the `Close` that would.
 pub(crate) fn wake_writable_if_closing(
-    driver: &mut Driver,
+    driver: &mut ActiveDriver,
     executor: &mut Executor,
     conn_index: u32,
     generation: u32,
@@ -4359,9 +4365,11 @@ impl DirectForward {
                     if ctx.zero_copy_over_cap(token) {
                         ctx.send_awaited(token, &chunk, id)
                     } else {
-                        ctx.send_parts(token)
-                            .guard(crate::guard::GuardBox::new(AccumulatorGuard(chunk.clone())))
-                            .submit_awaited(id)
+                        ctx.send_parts(token).and_then(|builder| {
+                            builder
+                                .guard(crate::guard::GuardBox::new(AccumulatorGuard(chunk.clone())))
+                                .submit_awaited(id)
+                        })
                     }
                 };
                 match submitted {
@@ -4510,7 +4518,7 @@ struct WritableFuture {
 /// looks at the socket, or `None` if it may wait. See
 /// [`SendHalf::writable`].
 fn writable_refusal(
-    driver: &Driver,
+    driver: &ActiveDriver,
     executor: &Executor,
     conn_index: u32,
     generation: u32,
@@ -4554,7 +4562,7 @@ fn writable_refusal(
 /// `fail_recv` stored for this generation, which outlives the slot's release
 /// (`Executor::recv_errors`).
 fn recorded_error(
-    #[allow(unused_variables)] driver: &Driver,
+    #[allow(unused_variables)] driver: &ActiveDriver,
     executor: &Executor,
     conn_index: u32,
     generation: u32,
@@ -4588,7 +4596,7 @@ fn recorded_error(
 /// error, hangup or cancel: a refusal if the connection has one now, then
 /// the error the connection recorded, then `errno`.
 fn writable_error(
-    driver: &Driver,
+    driver: &ActiveDriver,
     executor: &Executor,
     conn_index: u32,
     generation: u32,
@@ -4605,7 +4613,7 @@ impl WritableFuture {
     /// sends rather than on the socket.
     fn register(
         &mut self,
-        driver: &mut Driver,
+        driver: &mut ActiveDriver,
         task: u32,
         #[allow(unused_variables)] blocked: bool,
     ) {
@@ -4622,7 +4630,7 @@ impl WritableFuture {
     /// End the wait. The connection's registration and event are cleared
     /// only while they are still this future's task's, so that a second
     /// future on the connection keeps its own.
-    fn stop_waiting(&mut self, driver: &mut Driver) {
+    fn stop_waiting(&mut self, driver: &mut ActiveDriver) {
         self.armed = false;
         self.rechecking = false;
         let task = self.task.take();
@@ -5040,7 +5048,7 @@ impl Admission<'_> {
 /// (`DriverCtx::ticket_waiting`). Sealed output is read from the driver, so
 /// output held since the last `Driver::sync_sealed` counts.
 fn send_ctx<'d>(
-    driver: &'d mut Driver,
+    driver: &'d mut ActiveDriver,
     executor: &Executor,
     conn_index: u32,
 ) -> crate::handler::DriverCtx<'d> {
@@ -5048,7 +5056,7 @@ fn send_ctx<'d>(
     #[cfg(has_io_uring)]
     let waiting = waiting || driver.sealed_waiting(conn_index);
     let mut ctx = driver.make_ctx();
-    ctx.ticket_waiting = waiting;
+    ctx.core.ticket_waiting = waiting;
     ctx
 }
 
@@ -5115,8 +5123,8 @@ impl Future for Admission<'_> {
                     let needed = {
                         let ctx = driver.make_ctx();
                         crate::handler::bounded_send_slots(
-                            ctx.send_copy_pool,
-                            ctx.tls_table,
+                            ctx.core.send_copy_pool,
+                            ctx.core.tls_table,
                             this.conn_index,
                             this.data.len(),
                         )
@@ -5179,7 +5187,7 @@ impl Admission<'_> {
     /// those slots until they return.
     fn poll_waiting(
         &mut self,
-        driver: &mut Driver,
+        driver: &mut ActiveDriver,
         executor: &mut Executor,
         id: SendId,
         first_poll: bool,
@@ -5192,11 +5200,11 @@ impl Admission<'_> {
         let submit = {
             let mut ctx = driver.make_ctx();
             if passing.is_some() {
-                ctx.send_copy_pool.begin_passing();
+                ctx.core.send_copy_pool.begin_passing();
             }
             let submit = ctx.send_bounded(token, self.data, id);
             if passing.is_some() {
-                ctx.send_copy_pool.end_passing();
+                ctx.core.send_copy_pool.end_passing();
             }
             submit
         };
@@ -5238,7 +5246,7 @@ impl Admission<'_> {
 /// (`Driver::sync_sealed`), so a send is never encrypted ahead of TLS
 /// output held since the last sync.
 fn admission_decision(
-    driver: &mut Driver,
+    driver: &mut ActiveDriver,
     executor: &mut Executor,
     id: SendId,
     first_poll: bool,
@@ -5452,7 +5460,7 @@ impl<'a> BatchAdmission<'a> {
     /// for a batch that passed the head.
     fn submit(
         &mut self,
-        driver: &mut Driver,
+        driver: &mut ActiveDriver,
         executor: &mut Executor,
         id: SendId,
         fifo: bool,
@@ -5466,11 +5474,11 @@ impl<'a> BatchAdmission<'a> {
                 // and `region`). A panic there must not leave the pool
                 // marking every later allocation as passing, so marking ends
                 // before the panic continues.
-                ctx.send_copy_pool.begin_passing();
+                ctx.core.send_copy_pool.begin_passing();
                 let submitted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     submit_batch_parts(&mut ctx, token, &mut self.parts, id)
                 }));
-                ctx.send_copy_pool.end_passing();
+                ctx.core.send_copy_pool.end_passing();
                 submitted.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
             } else {
                 submit_batch_parts(&mut ctx, token, &mut self.parts, id)
@@ -5507,7 +5515,7 @@ impl<'a> BatchAdmission<'a> {
 /// The send-pool slots a waiting batch waits for, or why it is refused
 /// before it waits. Reads the parts and consumes none.
 fn batch_slots(
-    driver: &mut Driver,
+    driver: &mut ActiveDriver,
     conn_index: u32,
     parts: &[crate::handler::SendPart<'_>],
     total: usize,
@@ -5519,7 +5527,12 @@ fn batch_slots(
     }
     #[cfg(not(has_io_uring))]
     let _ = parts;
-    crate::handler::bounded_send_slots(ctx.send_copy_pool, ctx.tls_table, conn_index, total)
+    crate::handler::bounded_send_slots(
+        ctx.core.send_copy_pool,
+        ctx.core.tls_table,
+        conn_index,
+        total,
+    )
 }
 
 /// Whether `conn_index` is a TLS connection, whose batches are copied and
@@ -5527,7 +5540,7 @@ fn batch_slots(
 #[cfg(has_io_uring)]
 fn batch_is_tls(ctx: &crate::handler::DriverCtx<'_>, conn_index: u32) -> bool {
     // SAFETY: read-only probe; see the `tls_table` field's contract.
-    !ctx.tls_table.is_null() && unsafe { (*ctx.tls_table).has(conn_index) }
+    !ctx.core.tls_table.is_null() && unsafe { (*ctx.core.tls_table).has(conn_index) }
 }
 
 /// Submit an admitted batch's `parts` under `id`, and return how many were
@@ -5549,7 +5562,7 @@ fn submit_batch_parts(
     if !batch_is_tls(ctx, token.index) {
         ctx.batch_plain_ready(token, parts)?;
         let n = parts.len();
-        let mut builder = ctx.send_parts(token);
+        let mut builder = ctx.send_parts(token)?;
         for part in parts.drain(..) {
             builder = match part {
                 SendPart::Copy(data) => builder.copy(data),
@@ -5680,7 +5693,7 @@ impl<'a> BatchAdmission<'a> {
     /// The waiting half of `poll`, as `Admission::poll_waiting`.
     fn poll_waiting(
         &mut self,
-        driver: &mut Driver,
+        driver: &mut ActiveDriver,
         executor: &mut Executor,
         id: SendId,
         first_poll: bool,
@@ -6093,7 +6106,7 @@ impl ConnectFuture {
     fn submit(
         target: &ConnectTarget,
         timeout: Option<Duration>,
-        driver: &mut crate::backend::Driver,
+        driver: &mut crate::backend::ActiveDriver,
         executor: &mut crate::runtime::Executor,
     ) -> io::Result<(u32, u32)> {
         let mut ctx = driver.make_ctx();
@@ -6250,7 +6263,7 @@ impl Drop for ConnectFuture {
 /// closes the connection when the connect completes. Already connected (the
 /// future had not been polled since): close it now, since no task will.
 pub(crate) fn release_connect(
-    driver: &mut crate::backend::Driver,
+    driver: &mut crate::backend::ActiveDriver,
     executor: &mut crate::runtime::Executor,
     conn_index: u32,
     generation: u32,
@@ -7600,7 +7613,7 @@ where
 /// running, and a lost buffer shrinks the socket's ring for good.
 struct ReleaseUdpBuf<'a> {
     #[cfg_attr(not(has_io_uring), allow(dead_code))]
-    driver: &'a mut Driver,
+    driver: &'a mut ActiveDriver,
     #[cfg_attr(not(has_io_uring), allow(dead_code))]
     udp_index: u32,
     /// `None` when the entry goes back on the queue, and on mio.
@@ -7609,7 +7622,7 @@ struct ReleaseUdpBuf<'a> {
 
 impl<'a> ReleaseUdpBuf<'a> {
     fn new(
-        driver: &'a mut Driver,
+        driver: &'a mut ActiveDriver,
         udp_index: u32,
         entry: &crate::runtime::PendingUdpDatagram,
     ) -> Self {

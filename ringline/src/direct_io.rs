@@ -41,6 +41,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use crate::buf::{IoBufAligned, IoBufMut};
+use crate::driver_ops::DriverOps;
 use crate::fs::{FileKind, ReadFuture, WriteFuture, submit_with_key};
 use crate::runtime::io::{DiskIoFuture, with_state};
 

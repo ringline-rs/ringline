@@ -121,6 +121,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use bytes::BytesMut;
 
 use crate::buf::{IoBuf, IoBufMut};
+use crate::driver_ops::DriverOps;
 use crate::runtime::CURRENT_TASK_ID;
 use crate::runtime::io::{CURRENT_DRIVER, DiskIoFuture, with_state};
 use crate::runtime::waker::pending;
@@ -916,7 +917,7 @@ impl Drop for OrphanedBuffers {
 /// closes it. A buffer whose operation has completed is dropped now; one still
 /// in flight is parked (`DiskIoEntry::Parked`) until the completion arrives.
 pub(crate) fn release_orphans(
-    driver: &mut crate::backend::Driver,
+    driver: &mut crate::backend::ActiveDriver,
     executor: &mut crate::runtime::Executor,
 ) {
     // Timer slots, spawns, pidfd waits, connects, and blocking and resolve
@@ -1417,7 +1418,7 @@ fn park_or_drop(key: crate::runtime::DiskIoKey, target: u64, buf: Box<dyn std::a
 /// have started yet, and there is nothing to cancel.
 #[cfg_attr(not(has_io_uring), allow(unused_variables))]
 fn park_buffer(
-    driver: &mut crate::backend::Driver,
+    driver: &mut crate::backend::ActiveDriver,
     executor: &mut crate::runtime::Executor,
     key: crate::runtime::DiskIoKey,
     target: u64,

@@ -84,7 +84,7 @@ impl ConnStream {
     }
 
     /// Check whether the connection's recv side is closed.
-    fn is_recv_closed(driver: &mut crate::backend::Driver, conn_index: u32) -> bool {
+    fn is_recv_closed(driver: &mut crate::backend::ActiveDriver, conn_index: u32) -> bool {
         driver
             .connections
             .get(conn_index)

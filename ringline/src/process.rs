@@ -212,7 +212,7 @@ impl Future for WaitFuture {
 /// its completion finds no waiter.
 #[cfg_attr(not(has_io_uring), allow(unused_variables))]
 pub(crate) fn release_wait(
-    driver: &mut crate::backend::Driver,
+    driver: &mut crate::backend::ActiveDriver,
     executor: &mut crate::runtime::Executor,
     seq: u32,
 ) {

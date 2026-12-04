@@ -5,9 +5,11 @@ use std::task::Context;
 use std::time::Instant;
 
 use crate::backend::uring::abi::cqueue;
+#[cfg(test)]
+use crate::driver_ops::DriverOps;
 use crate::handler::{Disconnect, SendPoll, SendProbe, WritableEvent};
 
-use crate::backend::Driver;
+use super::driver::Driver;
 use crate::backend::sockaddr_to_socket_addr;
 use crate::completion::{OpTag, UserData};
 use crate::connection::{Lifecycle, ReadHalf};
@@ -11564,6 +11566,7 @@ mod tests {
         let err = {
             let mut ctx = el.driver.make_ctx();
             ctx.send_parts(token)
+                .unwrap()
                 .copy(&half)
                 .copy(&half)
                 .submit()
@@ -11597,6 +11600,7 @@ mod tests {
         el.driver
             .make_ctx()
             .send_parts(token)
+            .unwrap()
             .copy(b"")
             .submit()
             .expect("nothing to send is not an error");
@@ -11612,6 +11616,7 @@ mod tests {
             .driver
             .make_ctx()
             .send_parts(token)
+            .unwrap()
             .copy(b"")
             .copy(b"")
             .submit_awaited(id)
@@ -17793,6 +17798,7 @@ mod tests {
         let err = {
             let mut ctx = el.driver.make_ctx();
             ctx.send_parts(token)
+                .unwrap()
                 .copy(&big[..8000])
                 .copy(&big[8000..])
                 .submit()

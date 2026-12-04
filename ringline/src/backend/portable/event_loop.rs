@@ -8,9 +8,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Context;
 use std::time::{Duration, Instant};
 
-use crate::backend::Driver;
+use super::driver::Driver;
 use crate::config::Config;
 use crate::connection::{Lifecycle, ReadHalf};
+#[cfg(test)]
+use crate::driver_ops::DriverOps;
 use crate::metrics;
 use crate::runtime::handler::AsyncEventHandler;
 use crate::runtime::io::{ConnCtx, DriverState, UdpSocket, set_driver_state_guarded};

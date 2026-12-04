@@ -171,6 +171,7 @@ pub mod direct_io;
 #[cfg(not(has_io_uring))]
 pub(crate) mod disk_io_pool;
 pub(crate) mod disk_order;
+pub(crate) mod driver_ops;
 #[cfg_attr(not(has_io_uring), allow(dead_code))]
 pub mod fs;
 pub(crate) mod handoff;
