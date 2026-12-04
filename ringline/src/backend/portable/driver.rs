@@ -1821,7 +1821,7 @@ impl Driver {
             return false;
         };
         self.backend_conns[idx].close_notify_queued = true;
-        let Some(alert) = crate::tls::close_notify_mio(tls_table, conn_index) else {
+        let Some(alert) = crate::tls::backend_mio::close_notify_mio(tls_table, conn_index) else {
             return false;
         };
         self.queue_send(idx, PendingSend::plain(alert));

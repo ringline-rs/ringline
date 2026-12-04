@@ -2,8 +2,9 @@
 //!
 //! Each function keeps the name and signature the backend already called, so
 //! `backend/uring/event_loop.rs` and `handler.rs` are unaware of which record
-//! layer is compiled in. The buffered halves live in [`super::buffered`] under
-//! `*_buffered` names — the same split [`super::backend_mio`] uses.
+//! layer is compiled in. This driver's halves of the buffered engine live in
+//! the child module `buffered_engine` under `*_buffered` names, the same
+//! split `backend_mio` uses; the engine itself is [`super::buffered`].
 //!
 //! Unlike mio, ciphertext here lands in [`SendCopyPool`] slots whose lifetime
 //! the completion handlers own, so the contract from
@@ -45,13 +46,11 @@ use crate::buffer::send_copy::{SendCopyPool, SlotOwner, SlotReservation};
 use crate::completion::OpTag;
 use crate::handler::BuiltSend;
 
-use super::{TlsRecvResult, TlsTable, build_pool_send};
-
-#[cfg(feature = "tls-buffered")]
-use super::buffered;
-
+use super::{TlsConn, TlsRecvResult, TlsTable};
 #[cfg(not(feature = "tls-buffered"))]
-use super::unbuffered;
+use super::{TlsConnKind, unbuffered};
+
+mod buffered_engine;
 
 /// Copy `ciphertext` into pool slots and append the resulting sends to `out`,
 /// all tagged [`OpTag::TlsSend`] — this only ever carries handshake records,
@@ -69,7 +68,7 @@ use super::unbuffered;
 /// output comes through here, as does the buffered engine's output that has no
 /// `IoState` to size it (close_notify, `process_new_packets` errors, the
 /// client's first flight); the buffered receive path writes through
-/// `PoolWriter` (`buffered::take_counted_tls_output_sends`).
+/// `PoolWriter` (`buffered_engine::take_counted_tls_output_sends`).
 ///
 /// An empty `ciphertext` appends nothing and succeeds.
 pub(super) fn ciphertext_to_sends(
@@ -225,7 +224,7 @@ pub unsafe fn feed_tls_received(
         // SAFETY: forwarded to the caller; `tls_recv_arm` hands out an
         // empty buffer, so the received bytes start at 0.
         unsafe { buf.set_len(received) };
-        let result = buffered::feed_tls_recv_buffered(
+        let result = buffered_engine::feed_tls_recv_buffered(
             tls_table,
             accumulators,
             send_copy_pool,
@@ -271,7 +270,13 @@ pub fn flush_tls_output(
         true
     }
     #[cfg(feature = "tls-buffered")]
-    buffered::flush_tls_output_buffered(tls_table, send_copy_pool, conn_index, generation, out)
+    buffered_engine::flush_tls_output_buffered(
+        tls_table,
+        send_copy_pool,
+        conn_index,
+        generation,
+        out,
+    )
 }
 
 /// Encrypt application data into pool-backed sends for the per-connection send
@@ -363,7 +368,7 @@ pub fn encrypt_to_sends(
         Ok(built)
     }
     #[cfg(feature = "tls-buffered")]
-    buffered::encrypt_to_sends_buffered(
+    buffered_engine::encrypt_to_sends_buffered(
         tls_table,
         send_copy_pool,
         conn_index,
@@ -379,6 +384,172 @@ pub fn encrypt_to_sends(
 fn release_all(pool: &mut SendCopyPool, filled: &[(u16, u32)]) {
     for &(slot, _) in filled {
         pool.release(slot);
+    }
+}
+
+// TlsTable operations only the io_uring driver uses: park hand-off, sealed
+// output and close_notify through the send pool.
+impl TlsTable {
+    /// Take the TLS state of the connection at `conn_index` out of the table,
+    /// to move it with the connection to another worker (park).
+    pub(crate) fn take(&mut self, conn_index: u32) -> Option<TlsConn> {
+        self.conns[conn_index as usize].take()
+    }
+
+    /// Install TLS state taken from another worker's table ([`Self::take`])
+    /// for the connection at `conn_index`.
+    pub(crate) fn install(&mut self, conn_index: u32, conn: TlsConn) {
+        self.conns[conn_index as usize] = Some(conn);
+    }
+
+    /// Whether the connection at `conn_index` holds decrypted plaintext that
+    /// has not reached its accumulator: plaintext the unbuffered engine
+    /// found on the send path and stashed. The receive path drains it first,
+    /// so it is normally empty.
+    pub(crate) fn has_undelivered_plaintext(&self, conn_index: u32) -> bool {
+        #[cfg(not(feature = "tls-buffered"))]
+        {
+            matches!(
+                self.conns[conn_index as usize].as_ref().map(|c| &c.conn),
+                Some(TlsConnKind::Unbuffered(u)) if u.has_stashed_plaintext()
+            )
+        }
+        // The buffered engine's plaintext is drained into the accumulator
+        // on every feed.
+        #[cfg(feature = "tls-buffered")]
+        {
+            let _ = conn_index;
+            false
+        }
+    }
+
+    /// Whether this side's close_notify has been generated on a connection.
+    pub fn close_notify_sent(&self, conn_index: u32) -> bool {
+        self.conns[conn_index as usize]
+            .as_ref()
+            .is_some_and(|c| c.close_notify_sent)
+    }
+
+    /// Send a TLS close_notify alert, encrypting the ciphertext into
+    /// `BuiltSend`s for the caller to route through the per-connection send
+    /// queue. Serializing through the queue (rather than pushing linked
+    /// SQEs directly) keeps the alert ordered behind any in-flight send and
+    /// lets the deferred Close fire only after it completes.
+    ///
+    /// Generating the alert is engine-specific. `send_close_notify` is
+    /// buffered-only (see `buffered::BufferedKind::send_close_notify`), so that
+    /// arm goes through `as_buffered_mut()` and then drains rustls' output. The
+    /// unbuffered engine has no such call at all -- rustls expresses the
+    /// operation as `WriteTraffic::queue_close_notify`, which encrypts the
+    /// alert into a caller buffer -- so that arm copies the result into pool
+    /// slots itself, per `docs/tls-unbuffered-design.md` ("### close_notify").
+    ///
+    /// A connection that never reached traffic state has no alert to queue;
+    /// records rustls had queued, or generates from input it already holds,
+    /// are placed in `out` all the same. That is not an error: the caller is
+    /// tearing the connection down either way. A connection marked failed
+    /// places nothing: an alert the drive's error path encoded has already
+    /// left, and a failure found on the send path leaves its alert in
+    /// rustls.
+    ///
+    /// The output goes to `out`: as sends when the pool takes it and the
+    /// connection has no sealed output waiting, and otherwise into
+    /// `out.held`, for the caller to append to the connection's sealed
+    /// output, behind the records already waiting there.
+    pub fn send_close_notify_queued(
+        &mut self,
+        conn_index: u32,
+        generation: u32,
+        send_copy_pool: &mut SendCopyPool,
+        out: &mut TlsOutput<'_>,
+    ) {
+        let Some(tls_conn) = self.get_mut(conn_index) else {
+            return;
+        };
+        #[cfg(not(feature = "tls-buffered"))]
+        {
+            // `queue_close_notify` appends anything rustls had already queued
+            // ahead of the alert, and the alert when the connection can send
+            // one; its count is non-zero only when an alert is in `scratch`.
+            // `scratch` is transmitted as-is, and the machine is not driven
+            // afterwards looking for leftovers -- that would put them after
+            // the alert on the wire.
+            let mut scratch = Vec::new();
+            if unbuffered::queue_close_notify(tls_conn, &mut scratch).is_err() {
+                return;
+            }
+            out.place(send_copy_pool, conn_index, generation, &scratch);
+        }
+        // Bound as `b`, not `buffered`: the module of that name is used on the
+        // next line, and a value/module name collision here reads as a bug.
+        #[cfg(feature = "tls-buffered")]
+        {
+            let Some(b) = tls_conn.conn.as_buffered_mut() else {
+                return;
+            };
+            b.send_close_notify();
+            tls_conn.close_notify_sent = true;
+            // The alert leaves rustls when it is drained, so output the pool
+            // has no slot for is kept in `out.held`, as on the unbuffered
+            // engine.
+            let Ok(scratch) = buffered_engine::drain_tls_output(tls_conn) else {
+                return;
+            };
+            out.place(send_copy_pool, conn_index, generation, &scratch);
+        }
+    }
+
+    /// Place a connection's sealed output (`ConnSendState::sealed`):
+    /// appends the sends to `out` and returns `true`, or appends nothing and
+    /// returns `false` if the pool has no slots for all of it or the
+    /// connection has no TLS state.
+    pub fn place_sealed(
+        &mut self,
+        conn_index: u32,
+        generation: u32,
+        send_copy_pool: &mut SendCopyPool,
+        sealed: &[u8],
+        out: &mut Vec<crate::handler::BuiltSend>,
+    ) -> bool {
+        if !self.has(conn_index) {
+            return false;
+        }
+        ciphertext_to_sends(send_copy_pool, conn_index, generation, sealed, out)
+    }
+
+    /// Record that a connection's close_notify was dropped: the peer will
+    /// read a bare FIN, so the connection must not say the alert went out.
+    pub fn close_notify_dropped(&mut self, conn_index: u32) {
+        if let Some(c) = self.get_mut(conn_index) {
+            c.close_notify_sent = false;
+        }
+    }
+}
+
+/// Build a pool-backed send SQE entry without submitting it. The caller
+/// routes it through the per-connection send queue (`submit_or_queue`) so
+/// TLS ciphertext is serialized with every other send on the connection:
+/// io_uring does not order independent SQEs, and a partial-send resubmit of
+/// chunk A after chunk B already transmitted interleaves ciphertext on the
+/// wire (bad_record_mac at the peer).
+pub(super) fn build_pool_send(
+    conn_index: u32,
+    generation: u32,
+    ptr: *const u8,
+    len: u32,
+    pool_slot: u16,
+    tag: crate::completion::OpTag,
+) -> crate::handler::BuiltSend {
+    let user_data = crate::completion::UserData::encode(
+        tag,
+        conn_index,
+        crate::completion::UserData::send_payload(pool_slot, generation),
+    );
+    let entry = crate::backend::uring::sqe::Sqe::stream_send(conn_index, ptr, len, user_data.raw());
+    crate::handler::BuiltSend {
+        entry,
+        pool_slot,
+        slab_idx: u16::MAX,
     }
 }
 

@@ -8,7 +8,9 @@
 //!
 //! Each function hides which record layer is compiled in from
 //! `backend/portable/{event_loop,driver}.rs` and `handler.rs`. The buffered
-//! halves live in [`super::buffered`] under `*_buffered` names.
+//! halves of the buffered engine live in the child module
+//! `buffered_engine` under `*_buffered` names; the engine itself is
+//! [`super::buffered`].
 //!
 //! **Never drive the state machine to "flush" leftovers after encrypting or
 //! queueing an alert.** rustls' `write_fragments` drains `sendable_tls` into
@@ -24,7 +26,9 @@ use std::io;
 
 use crate::accumulator::AccumulatorTable;
 
-use super::{TlsRecvResult, TlsTable, buffered};
+use super::{TlsConn, TlsRecvResult, TlsTable};
+
+mod buffered_engine;
 
 #[cfg(not(feature = "tls-buffered"))]
 use super::unbuffered;
@@ -52,7 +56,7 @@ pub unsafe fn feed_tls_received_mio(
     #[cfg(not(feature = "tls-buffered"))]
     {
         debug_assert!(buf.is_none());
-        let (conn_slot, write_buf) = buffered::borrow_conn_and_buf(tls_table, conn_index);
+        let (conn_slot, write_buf) = borrow_conn_and_buf(tls_table, conn_index);
         let Some(tls_conn) = conn_slot.as_mut() else {
             return TlsRecvResult::Closed;
         };
@@ -90,8 +94,13 @@ pub unsafe fn feed_tls_received_mio(
         // SAFETY: forwarded to the caller; `tls_recv_arm` hands out an
         // empty buffer, so the received bytes start at 0.
         unsafe { buf.set_len(received) };
-        let result =
-            buffered::feed_tls_recv_mio_buffered(tls_table, accumulators, out, conn_index, &buf);
+        let result = buffered_engine::feed_tls_recv_mio_buffered(
+            tls_table,
+            accumulators,
+            out,
+            conn_index,
+            &buf,
+        );
         buf.clear();
         tls_table.recv_buffers.push(buf);
         result
@@ -108,7 +117,7 @@ pub fn flush_tls_output_mio_queued(
 ) {
     #[cfg(not(feature = "tls-buffered"))]
     {
-        let (conn_slot, write_buf) = buffered::borrow_conn_and_buf(tls_table, conn_index);
+        let (conn_slot, write_buf) = borrow_conn_and_buf(tls_table, conn_index);
         let Some(tls_conn) = conn_slot.as_mut() else {
             return;
         };
@@ -122,7 +131,7 @@ pub fn flush_tls_output_mio_queued(
         }
     }
     #[cfg(feature = "tls-buffered")]
-    buffered::flush_tls_output_mio_queued_buffered(tls_table, out, conn_index)
+    buffered_engine::flush_tls_output_mio_queued_buffered(tls_table, out, conn_index)
 }
 
 /// The connection's close_notify, encrypted behind any record rustls had
@@ -139,7 +148,7 @@ pub fn flush_tls_output_mio_queued(
 pub fn close_notify_mio(tls_table: &mut TlsTable, conn_index: u32) -> Option<Vec<u8>> {
     #[cfg(not(feature = "tls-buffered"))]
     {
-        let (conn_slot, write_buf) = buffered::borrow_conn_and_buf(tls_table, conn_index);
+        let (conn_slot, write_buf) = borrow_conn_and_buf(tls_table, conn_index);
         let tls_conn = conn_slot.as_mut()?;
         write_buf.clear();
         if unbuffered::queue_close_notify(tls_conn, write_buf).is_err() || write_buf.is_empty() {
@@ -148,7 +157,7 @@ pub fn close_notify_mio(tls_table: &mut TlsTable, conn_index: u32) -> Option<Vec
         Some(std::mem::take(write_buf))
     }
     #[cfg(feature = "tls-buffered")]
-    buffered::close_notify_mio_buffered(tls_table, conn_index)
+    buffered_engine::close_notify_mio_buffered(tls_table, conn_index)
 }
 
 /// Encrypt application data for the connection's send queue.
@@ -159,7 +168,7 @@ pub fn encrypt_for_send_mio(
 ) -> io::Result<Vec<u8>> {
     #[cfg(not(feature = "tls-buffered"))]
     {
-        let (conn_slot, _) = buffered::borrow_conn_and_buf(tls_table, conn_index);
+        let (conn_slot, _) = borrow_conn_and_buf(tls_table, conn_index);
         let tls_conn = conn_slot.as_mut().ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotConnected, "no TLS state for connection")
         })?;
@@ -168,5 +177,14 @@ pub fn encrypt_for_send_mio(
         Ok(out)
     }
     #[cfg(feature = "tls-buffered")]
-    buffered::encrypt_for_send_mio_buffered(tls_table, conn_index, plaintext)
+    buffered_engine::encrypt_for_send_mio_buffered(tls_table, conn_index, plaintext)
+}
+
+/// Borrow a connection slot and the shared write_buf from a TlsTable simultaneously.
+/// This is the borrow-splitting helper: `conns[i]` and `write_buf` are disjoint fields.
+fn borrow_conn_and_buf(
+    table: &mut TlsTable,
+    conn_index: u32,
+) -> (&mut Option<TlsConn>, &mut Vec<u8>) {
+    (&mut table.conns[conn_index as usize], &mut table.write_buf)
 }
