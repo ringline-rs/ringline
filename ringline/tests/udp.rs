@@ -2838,10 +2838,20 @@ impl AsyncEventHandler for ProbesClosedPeer {
             // port: the kernel answers each probe with ICMP port
             // unreachable, which a connected socket records.
             let mut results = Vec::new();
+            // The probes go out in one poll, with no await between them. The
+            // worker's own receive is armed on this socket but cannot complete
+            // until this poll returns, so the ICMP error the first probe
+            // provokes (delivered while the task blocks below) is still
+            // pending when the second probe is sent. Only the send path can
+            // take it.
             for _ in 0..UNREACH_PROBES.load(Ordering::SeqCst) {
                 results.push(format!("{:?}", udp.send_to(peer, b"probe")));
-                ringline::sleep(Duration::from_millis(50)).await;
+                // Blocking on purpose: the worker cannot run its receive
+                // meanwhile, and macOS delivers the ICMP error to the
+                // socket after `sendto` returns.
+                std::thread::sleep(Duration::from_millis(20));
             }
+            ringline::sleep(Duration::from_millis(50)).await;
             *UNREACH_PROBE_RESULTS.lock().unwrap() = Some(results);
             loop {
                 let (data, _from) = udp.recv_from().await;
@@ -2950,11 +2960,21 @@ fn udp_connected_bind_with_gro_receives_after_peer_was_unreachable() {
 }
 
 /// Sending to a peer whose port was unreachable succeeds, as it does on an
-/// unconnected socket.
+/// unconnected socket. The worker sends the
+/// probes without yielding, so the second finds the first's ICMP error still
+/// pending: a send path that surfaces it returns `ECONNREFUSED` for the second
+/// probe.
 #[test]
 fn udp_connected_bind_sends_after_peer_was_unreachable() {
     let _guard = UDP_SLOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let before = ringline::metrics::UDP
+        .value(ringline::metrics::udp::SEND_ERRORS)
+        .unwrap_or(0);
     let (results, _) = probe_closed_peer(2, false);
+    let after = ringline::metrics::UDP
+        .value(ringline::metrics::udp::SEND_ERRORS)
+        .unwrap_or(0);
+    eprintln!("SEND_ERRORS_DELTA {}", after - before);
     assert_eq!(results, vec!["Ok(())", "Ok(())"]);
 }
 
