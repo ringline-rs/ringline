@@ -1588,8 +1588,10 @@ pub struct AsyncSendBuilder {
 
 /// Withdraws a registered send id when dropped, unless disarmed.
 ///
-/// `AsyncSendBuilder::build` registers the id before its closure runs, and
-/// `AsyncSendBuilder::submit_batch` before the guards' code runs. A panic there
+/// On io_uring, `AsyncSendBuilder::build` registers the id before its closure
+/// runs and `AsyncSendBuilder::submit_batch` before the guards' code runs; on
+/// both drivers, `BatchAdmission`'s immediate submit registers it before the
+/// guards' code runs. A panic there
 /// unwinds past the withdrawal that follows, and the entry would stay in the
 /// completion table for the life of the worker: no future holds it, so nothing
 /// would free it, and a send that was submitted before the panic would settle
