@@ -1216,8 +1216,8 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// until an unrelated completion arrives.
     ///
     /// What the ring refused does not keep the worker from blocking: a
-    /// receive arm, send, hangup poll, UDP re-arm, merged accept arm or
-    /// disk-I/O command the ring could not take, or a submit the kernel refused with SQEs left queued, is
+    /// receive arm, send, hangup poll, UDP re-arm, UDP resend, merged accept
+    /// arm or disk-I/O command the ring could not take, or a submit the kernel refused with SQEs left queued, is
     /// retried after every wait, and the wait is bounded by its next retry
     /// (`Driver::push_retries_pending`, `Driver::push_retry`, part of
     /// `Driver::next_deadline`).
@@ -4976,9 +4976,10 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         let idx = udp_index as usize;
 
         // A connected socket reports an earlier datagram's ICMP
-        // port-unreachable once, on the next send to its peer, which then
-        // sends nothing. Send this datagram again from its slot, once, as
-        // the mio backend retries its `send`. The slot and its pool memory
+        // port-unreachable once, to the next send (to any address) or
+        // receive on the socket; a send that takes it sends nothing. A send
+        // to the connected peer is sent again from its slot, once, as the
+        // mio backend retries its `send`; a send to another address is not. The slot and its pool memory
         // stay held until the second attempt completes, and a second
         // failure is counted below. The resent datagram can follow sends
         // made after it.
@@ -7372,6 +7373,39 @@ mod tests {
         el.driver.ring.last_pushed = None;
         el.test_dispatch_cqe(ud, -libc::ECONNREFUSED, 0);
         assert!(el.driver.ring.last_pushed.is_none(), "sent again only once");
+        assert_eq!(el.driver.udp_sockets[0].send_freelist.len(), free_slots);
+        assert_eq!(el.driver.send_copy_pool.free_count(), free_pool);
+    }
+
+    /// A GSO send to the connected peer goes out as a `SendMsg`, and its
+    /// resend pushes the same `SendMsg` again.
+    #[test]
+    fn a_connected_gso_udp_send_refused_by_an_earlier_icmp_error_is_sent_again_once() {
+        let (mut el, _) = udp_connected_loop();
+        let peer = el.driver.udp_sockets[0].connected_peer.unwrap();
+        let free_slots = el.driver.udp_sockets[0].send_freelist.len();
+        let free_pool = el.driver.send_copy_pool.free_count();
+        el.driver.udp_send_to(0, peer, &[0; 16], Some(8)).unwrap();
+        let ud = last_udp_send(&el);
+        assert_eq!(UserData(ud).tag(), Some(OpTag::SendMsgUdp));
+
+        el.driver.ring.last_pushed = None;
+        el.test_dispatch_cqe(ud, -libc::ECONNREFUSED, 0);
+        let sqe = el
+            .driver
+            .ring
+            .last_pushed
+            .expect("the send is pushed again");
+        assert_eq!(sqe.user_data, ud);
+        assert!(
+            matches!(sqe.op, crate::backend::uring::sqe::Op::SendMsg { .. }),
+            "{:?}",
+            sqe.op
+        );
+
+        el.driver.ring.last_pushed = None;
+        el.test_dispatch_cqe(ud, 16, 0);
+        assert!(el.driver.ring.last_pushed.is_none());
         assert_eq!(el.driver.udp_sockets[0].send_freelist.len(), free_slots);
         assert_eq!(el.driver.send_copy_pool.free_count(), free_pool);
     }

@@ -36,9 +36,9 @@ pub(crate) struct UdpSendSlot {
     /// `send_to_gso` is used. Heap-stable so the kernel's view (via
     /// `msg_control`) stays valid until the CQE arrives.
     pub send_cmsg_buf: Box<[u8; UDP_GSO_CMSG_LEN]>,
-    /// Whether the datagram in this slot has been sent a second time after
-    /// its send failed with an earlier datagram's `ECONNREFUSED`
-    /// (`handle_send_msg_udp`). Cleared when `udp_send_to` takes the slot.
+    /// Whether a second send of this slot's datagram has been pushed, or
+    /// queued on `udp_resend_retries`, after its send failed with an earlier
+    /// datagram's `ECONNREFUSED` (`handle_send_msg_udp`). Cleared when `udp_send_to` takes the slot.
     pub resent: bool,
     /// Whether the datagram in this slot goes to the peer the socket is
     /// connected to. Set when `udp_send_to` takes the slot.
@@ -1092,7 +1092,8 @@ pub(crate) struct Driver {
     /// backoff.
     pub(crate) udp_resend_retries: Vec<UserData>,
     /// The wait between retries of the entries on `recv_arm_retries`,
-    /// `pending_send_retries` and `pending_resubmit_retries`
+    /// `udp_resend_retries`, `pending_send_retries` and
+    /// `pending_resubmit_retries`
     /// (`after_push_retries`).
     pub(crate) push_retry: PushRetryBackoff,
     /// Receives `park_recv` deferred under `defer_recv_arm`, as
@@ -1956,8 +1957,8 @@ impl Driver {
     }
 
     /// What the ring refused and the run loop retries under the push-retry
-    /// backoff: the entries on `recv_arm_retries`, `pending_send_retries` and
-    /// `pending_resubmit_retries`, the hangup polls on `hangup_poll_retries`
+    /// backoff: the entries on `recv_arm_retries`, `udp_resend_retries`,
+    /// `pending_send_retries` and `pending_resubmit_retries`, the hangup polls on `hangup_poll_retries`
     /// whose connection has no park pending (`retry_hangup_polls` leaves those
     /// entries alone; an install in flight ends with its completion, and a
     /// drain ends in `drive_park_drains`, which then re-arms), a submit the

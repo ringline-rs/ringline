@@ -2,7 +2,7 @@
 # Runs the sends/receives-after-unreachable tests with output, then the full
 # lib and integration suites. Mutation M1 removes the resend of a send to the
 # connected peer that completes with ECONNREFUSED; the test must fail under
-# it. M2 and M3 mutate the resend's unit tests' subject (see the payload).
+# it. M2, M3 and M4 mutate the resend's unit tests' subject (see the payload).
 #
 #   git diff <ref>..HEAD -- ringline > change.patch
 #   systemslab artifact upload change.patch --context "$CTX"
@@ -103,6 +103,16 @@ echo 1 > /home/anvil/status
     cargo test --locked -p ringline --lib -- $U 2>&1 | grep -E "^test |test result|panicked"
     echo "RESULT mutation=M3 done"
     cp /tmp/mut.orig $e
+  fi
+  # M4: a resend of a GSO send (SendMsg) pushes nothing. Predicted: the GSO
+  # sent-again test fails.
+  d=ringline/src/backend/uring/driver.rs
+  cp $d /tmp/mut4.orig
+  sed -i 's/^            self.ring.submit_sendmsg(fd_index, msghdr, ud).is_ok()$/            { let _ = (fd_index, msghdr); true }/' $d
+  if cmp -s $d /tmp/mut4.orig; then echo "RESULT mutation=M4 APPLIED_NOTHING"; else
+    cargo test --locked -p ringline --lib -- $U 2>&1 | grep -E "^test |test result|panicked"
+    echo "RESULT mutation=M4 done"
+    cp /tmp/mut4.orig $d
   fi
   {
     cargo clippy --locked --all-targets -- -D warnings; echo "clippy_uring rc=$?"
