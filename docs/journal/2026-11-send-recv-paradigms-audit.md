@@ -1,6 +1,6 @@
 # 2026-11: Audit of the send and receive paradigms
 
-- **Status:** open — 28 confirmed findings (F1 to F28), 10 plausible (PL1 to PL10), 23 documentation findings (D1 to D23) and 18 design limitations put to the owner as questions (L1 to L18). Fixed, chosen by the owner from this record: F1 (#849), F2 (#850), PL10 (#886; its trailing open item closed by #903), and L18 answered with a handshake timeout (#868); F27, F28, L18 and PL10 were found while reviewing those fixes. Fixed later, citing this record: F3 (#1010), F27 and F28 (#1012), F4 and L10 (0.7.0-alpha.189: `SendGuard::as_bytes` replaces `as_ptr_len`, read after the guard is stored in its slab entry), F6 (#1008); after the f03eb85d reconciliation, F21 (#1035) and F17, F18 and D23 item 1's rustdoc half (#1036), F24 and D14 (#1038), PL4 (#1039), L12 (#1040), L17 item 1 (#1041), L17 item 2 and the non-UTF-8 half of item 3 (#1044). On the RINGLINE-13 branch, after it: F7, L17 item 4 and F23 (F23's io_uring `ConnectionAborted` did not reproduce at bab3b0cd on Linux 6.12 or 7.3; the failed-send arm is fixed on both backends). Fixed by PRs that did not cite this record: F5 (#928), F8 (#857), F14 (#921), D4 (#965), PL8 (#1028). No longer applies: D7 (`send_chain` removed, #986); F12, F13, D15 as written, and the plaintext halves of L4 and L5 (mio's receive rework, #1026). Partly fixed or partly removed: F15 (#921, #925), F22 (#965, #986), F24 (#965; completed by #1038), F26 (#952, #986, #1016; test name open), D19 (#952), PL6 (#954), D1 (#921, #925, #955), D5 (#986), D18 (#1006), D23 (#1006, #1007). Reconciled against `main` at 146025cc on 2026-11-15, at 97597ea8 on 2026-11-22, at b826b824 (#1016) on 2026-11-24 and at f03eb85d on 2026-12-03, by reading. Open at f03eb85d: 16 confirmed findings, 8 plausible, 21 documentation findings and L1 to L9, L11 to L17 (L12 and L17 item 1 since fixed), with no owner decision recorded on the limitations; the io_uring arm of F23 and PL6's trigger need a Linux run. The invariant list was confirmed by three agents, not agreed line by line with the owner
+- **Status:** open — 28 confirmed findings (F1 to F28), 10 plausible (PL1 to PL10), 23 documentation findings (D1 to D23) and 18 design limitations put to the owner as questions (L1 to L18). Fixed, chosen by the owner from this record: F1 (#849), F2 (#850), PL10 (#886; its trailing open item closed by #903), and L18 answered with a handshake timeout (#868); F27, F28, L18 and PL10 were found while reviewing those fixes. Fixed later, citing this record: F3 (#1010), F27 and F28 (#1012), F4 and L10 (0.7.0-alpha.189: `SendGuard::as_bytes` replaces `as_ptr_len`, read after the guard is stored in its slab entry), F6 (#1008); after the f03eb85d reconciliation, F21 (#1035) and F17, F18 and D23 item 1's rustdoc half (#1036), F24 and D14 (#1038), PL4 (#1039), L12 (#1040), L17 item 1 (#1041), L17 item 2 and the non-UTF-8 half of item 3 (#1044), F10 and F20 (#1049), F7, L17 item 4 and F23 (#1050; F23's io_uring `ConnectionAborted` did not reproduce at bab3b0cd on Linux 6.12 or 7.3; the failed-send arm is fixed on both backends), F16, PL9 and D12 (RINGLINE-21, PR not yet opened). Fixed by PRs that did not cite this record: F5 (#928), F8 (#857), F14 (#921), D4 (#965), PL8 (#1028). No longer applies: D7 (`send_chain` removed, #986); F12, F13, D15 as written, and the plaintext halves of L4 and L5 (mio's receive rework, #1026). Partly fixed or partly removed: F15 (#921, #925), F22 (#965, #986), F24 (#965; completed by #1038), F26 (#952, #986, #1016; test name open), D19 (#952), PL6 (#954), D1 (#921, #925, #955), D5 (#986), D18 (#1006), D23 (#1006, #1007). Reconciled against `main` at 146025cc on 2026-11-15, at 97597ea8 on 2026-11-22, at b826b824 (#1016) on 2026-11-24 and at f03eb85d on 2026-12-03, by reading. Open at f03eb85d: 16 confirmed findings, 8 plausible, 21 documentation findings and L1 to L9, L11 to L17 (L12 and L17 item 1 since fixed), with no owner decision recorded on the limitations; the io_uring arm of F23 and PL6's trigger need a Linux run. The invariant list was confirmed by three agents, not agreed line by line with the owner
 - **Span:** 2026-11-09 to 2026-11-10 · tree 6851de26 (`main`, 0.7.0-alpha.68) · PRs: #849 (F1), #850 (F2), #868 (L18), #886 (PL10); without citing this record: #857 (F8), #921 (F14; F15 and D1 in part), #925 (F15 and D1 in part), #955 (D1 in part), #928 (F5), #952 (F26 and D19 in part), #954 (PL6 in part), #903 (PL10's open item), #965 (D4; F22 and F24 in part), #986 (D7; F22, F26 and D5 in part), #1028 (PL8), #1026 (F12, F13, D15; L4 and L5 in part), #1007 (D23 in part); citing it: #1006 (D18 and D23 in part), #1008 (F6), #1010 (F3), #1012 (F27, F28), #1016 (F4, L10, F26's adds), #1035 (F21), #1036 (F17, F18, D23 in part), #1038 (F24, D14), #1039 (PL4), #1040 (L12), #1041 (L17 item 1), #1044 (L17 items 2, 3) · reconciled 2026-11-15 at 146025cc, 2026-11-22 at 97597ea8, 2026-11-24 at b826b824 (#1016) and 2026-12-03 at f03eb85d
 
 ## Goal
@@ -885,6 +885,22 @@ kept".
 Proposed fix: in `release`, clear `frozen`, recover the buffer from `spent`
 as `detach_for_recv` does, and pool that or nothing.
 
+Fixed by RINGLINE-21 (2026-12-03, after the f03eb85d reconciliation; branch
+`task/ringline-21`, PR not yet opened). `AccumulatorTable::release` drops
+`frozen` and `spent` before it gives `buf` to the pool, so `DirectPool::put`
+finds the tail the only handle and `try_reclaim` moves it back to the start
+of the allocation, which is then counted whole. `DirectPool::put` refuses a
+buffer that shares its allocation with another handle
+(`freeze().try_into_mut()` fails), since its `capacity()` counts only its
+own part; this covers every caller of `put` on both backends, including a
+slice the parser still holds at release. The unit test
+`release_counts_the_whole_borrowed_allocation_or_keeps_nothing` runs the
+audit's sequence at pool caps of 2 MiB and 8 MiB, with and without a held
+slice. Before the fix it counted 1048575 bytes for the 4 MiB allocation;
+with either half of the fix removed it fails (mio, macOS; io_uring in
+SystemsLab experiment 01a23e81-abeb-7103-9c48-5a588423347a, mutations M1
+and M2).
+
 ### F17 — A Unix path longer than 107 bytes is truncated without an error (both backends; UX17, UX19). Confirmed (run).
 
 `unix_path_to_sockaddr` copies `min(len, 107)` bytes and returns no error
@@ -1319,6 +1335,19 @@ The code path is real; the trigger was not produced.
   (`uring/event_loop.rs:908–920`), so another holder of the handle would
   read with the bytes gone. That sequence was not traced or run. Proposed
   fix: a guard that calls `put_back` on unwind.
+
+  Fixed by RINGLINE-21 (2026-12-03; branch `task/ringline-21`, PR not yet
+  opened). `with_bytes` runs the callback under `catch_unwind`, puts the
+  view back on a panic and resumes the unwind. The same change found a
+  second unwind hazard on io_uring: a `with_data` or `try_with_data`
+  callback that zero-copy forwards the whole accumulator
+  (`forward_recv_buf`) and then panics left `forward_zc_consumed` set, so
+  the next read consumed less than its closure reported and delivered those
+  bytes again. Both readers now clear it on a panic. `tests/reader_bounds.rs`
+  catches each panic in the handler and reads again: the `with_bytes` test
+  timed out before the fix on mio; the forward tests are controls on mio,
+  where the forward copies, and were checked on io_uring by mutation (M4 to
+  M6 in experiment 01a23e81-abeb-7103-9c48-5a588423347a).
 - **PL10** On both backends, a TLS connection closed before its handshake
   completes (#849's FIN arm, the feed-error arms, and the
   `tls_handshake_timeout` expiry) is not torn down while handshake
@@ -1520,6 +1549,20 @@ Receive:
   before it is recorded, and state the rule on `ParseResult`. The clamp
   must exclude the empty-input call, or the `with_data_result` rustdoc
   must change with it.
+
+  Fixed by RINGLINE-21 (2026-12-03; branch `task/ringline-21`, PR not yet
+  opened). `clamp_consumed` in `runtime/io.rs` clamps `n` to the length
+  shown in `with_data` (and so `with_data_result`), `with_bytes` and
+  `try_with_data`, before the reader consumes, calls `note_consumed` or
+  returns, on both backends. The clamp includes the empty-input call: it
+  returns `0` whatever the closure returns, and the `with_data_result`
+  rustdoc changed with it (it now says `Ok(n)` is at most the bytes shown).
+  The rule is on `ParseResult::Consumed`, and
+  `docs/recv-arrival-times-design.md` names `clamp_consumed`. The four
+  `*_clamps_an_over_long_consumed` tests in `tests/reader_bounds.rs` fail
+  without the clamp: on the `consume` assert in a debug build, and with
+  `first: 105` for 5 bytes and `eof: 100` in a release build (mio, macOS;
+  io_uring: mutation M3 in experiment 01a23e81-abeb-7103-9c48-5a588423347a).
 - **D13** `try_with_data` (`io.rs:3062–3063`) states one of the cases that
   return `None`. Unstated: a stale handle; on io_uring, a plaintext
   receive in flight (the accumulator is detached; a TLS receive does not
@@ -1977,6 +2020,8 @@ Proposed fixes a second reader found incomplete:
   has already consumed; it must test the sink first.
 - D12: a clamp must exclude the empty-input end-of-stream call, or the
   `with_data_result` rustdoc (`io.rs:2804–2808`) must change with it.
+  RINGLINE-21 took the second branch: the clamp includes that call and the
+  rustdoc changed.
 - D16: `docs/syscalls-and-copies.md:183` needs the same correction as
   `CLAUDE.md`.
 - F26: the drop-order wording is in five more places (D19).
@@ -2371,7 +2416,7 @@ findings are unaffected.
 | F12 | No longer applies, #1026 | `handle_readable` is gone; `arm_recv` checks `forward_sink_full` before it arms a receive (`backend/mio/driver.rs:1189–1195`) |
 | F13 | No longer applies, #1026 | a parked reader arms its own receive (`park_recv`, `runtime/io.rs:2148`); dropping the forward clears `forward_conn` (`:4022`). Not run |
 | F15 (park drain part) | Open | `may_block` does not read `park_drain_pending` (`backend/uring/event_loop.rs:1214–1222`), nor does `next_deadline` (`backend/uring/driver.rs:1817–1842`); `config.rs:1543–1547` still says one tick |
-| F16 | Open, and since #1026 on mio too | `AccumulatorTable::release` pools `acc.buf` without checking `spent` (`accumulator.rs:555–561`); mio's `arm_recv` now calls `detach_for_recv` (`backend/mio/driver.rs:1215–1217`) |
+| F16 | Open, and since #1026 on mio too; fixed later by RINGLINE-21 | `AccumulatorTable::release` pools `acc.buf` without checking `spent` (`accumulator.rs:555–561`); mio's `arm_recv` now calls `detach_for_recv` (`backend/mio/driver.rs:1215–1217`). RINGLINE-21: `release` drops `frozen` and `spent` first, and `DirectPool::put` refuses a shared buffer |
 | F17 | Open | `unix_path_to_sockaddr` truncates to `sun_path - 1` with no error (`backend/sockaddr.rs:87–89`); the limit is 103 bytes on macOS, where `sun_path` is 104 (`sys.rs:28`) |
 | F18 | Open | `create_unix_listener` calls `remove_file(path)` unconditionally (`worker.rs:3337`) |
 | F19 | Open | a waiting send is retried only on a writable, write-closed or error event (`backend/completion_backend/mio_backend.rs:475–476`, `:719–733`); mio has no send backstop, as #1029's PR body states. Whether a peer's `shutdown(Both)` now fails the send is unverified |
@@ -2391,7 +2436,7 @@ findings are unaffected.
 | PL6 (zero-copy half) | Open; needs a Linux run to see a 0 result | `handle_send_msg_zc` settles 0 as `WriteZero` (`backend/uring/event_loop.rs:4252`) and then, under `result >= 0`, counts `total_len` sent and submits the next send (`:4266–4269`) |
 | PL7 | Open; code rewritten by #1026 and #1029 | mio `forward_push` refuses only a stale generation, a missing `stream_fd` or an `aborted` queue (`backend/mio/driver.rs:1654–1668`); a sink write error reaches `close_connection` without setting `aborted` |
 | PL8 | Fixed, #1028 | when `tls_recv_arm` has no room, mio aborts the receive with `QuotaExceeded` (`backend/mio/driver.rs:1199–1211`), as io_uring does |
-| PL9 | Open | `with_bytes` calls the callback between `take_frozen` and `put_back` with no unwind guard (`runtime/io.rs:2440–2490`) |
+| PL9 | Open; fixed later by RINGLINE-21 | `with_bytes` calls the callback between `take_frozen` and `put_back` with no unwind guard (`runtime/io.rs:2440–2490`). RINGLINE-21: `catch_unwind` puts the view back; `with_data` and `try_with_data` clear a forward's count on a panic (io_uring) |
 | D1 | Open | `SendHalf::send` rustdoc still says starvation resolves `Err` and closes the connection (`runtime/io.rs:3433–3437`) |
 | D2 | Open | `runtime/io.rs:1538` and `:3798` say plain `send` is unaffected by `shutdown_write`; `connection.rs:73–81` says it fails with `EPIPE` on both backends, which the audit measured false on io_uring |
 | D3 | Open | `runtime/stream.rs:1–22` states no error behaviour; `poll_flush` returns `Ready(Ok(()))` (`:225–228`) |
@@ -2401,7 +2446,7 @@ findings are unaffected.
 | D9 | Open | none of the five design docs changed in the range (e.g. `docs/half-closed-send-wait-design.md:237–238`) |
 | D10 | Open | `CHANGELOG.md:1269–1270`, `:1275–1276`, `:1521–1522` still say a FIN closes the connection |
 | D11 | Open | `HANGUP` counted before the `result == 0` branch that closes nothing (`backend/uring/event_loop.rs:1779–1781`); rustdoc `metrics.rs:421–423` says "connections closed" |
-| D12 | Open, and now on mio | no reader clamps `n` (`runtime/io.rs:2252`, `:2279–2285`, `:2434`); since #1026 mio records an over-long `n` in `note_consumed` too (`accumulator.rs:831–834`) |
+| D12 | Open, and now on mio; fixed later by RINGLINE-21 | no reader clamps `n` (`runtime/io.rs:2252`, `:2279–2285`, `:2434`); since #1026 mio records an over-long `n` in `note_consumed` too (`accumulator.rs:831–834`). RINGLINE-21: `clamp_consumed` in every reader, the end-of-stream call included |
 | D13 | Open | `try_with_data` rustdoc names only the empty case (`runtime/io.rs:3347–3348`) |
 | D14 | Open | `eof_truncated` goes through `with_state` (`runtime/io.rs:1563–1564`); its rustdoc (`:3281–3291`) has no Panics section |
 | D15 | No longer applies as written, #1026; replaced by a wrong sentence | mio plaintext now arms a receive on a waiting byte only for a reader, a forward or TLS (`backend/mio/event_loop.rs:1424–1435`), so both backends behave alike; the `peer_closed` rustdoc still says mio receives whenever the socket is readable (`runtime/io.rs:3300–3302`) |
@@ -2420,7 +2465,7 @@ findings are unaffected.
 | L5 | Plaintext half no longer applies on mio, #1026; TLS half open on both backends | mio TLS reads with no reader (`backend/mio/event_loop.rs:1428–1434`); io_uring TLS re-arms after each completion once the hangup poll fired (`backend/uring/event_loop.rs:1655–1659`) |
 | L6 | Open | `runtime/io.rs:4885–4886` says the policy is open; `connection.rs:73–81` unchanged |
 | L7 | Open | `fail_recv` overwrites the stored error (`runtime/mod.rs:952–958`) |
-| L8 | Open | `detach_for_recv` has no bound when the cap is `usize::MAX` (`accumulator.rs:783–787`); mio now reaches it through `arm_recv` |
+| L8 | Open | `detach_for_recv` has no bound when the cap is `usize::MAX` (`accumulator.rs:783–787`); mio now reaches it through `arm_recv`. RINGLINE-21 put a proposed bound to the owner; no decision recorded |
 | L9 | Open | `on_udp_recv_ended` re-arms on any errno other than `ECANCELED` or `ENOBUFS` (`backend/uring/driver.rs:3484–3492`) |
 | L10 | Fixed, #1016 | 2026-11-24 section |
 | L11 | Open | connected UDP sockets are armed with `RecvUdp` (`backend/uring/driver.rs:3543–3547`) |
