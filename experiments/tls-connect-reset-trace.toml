@@ -1,3 +1,8 @@
+# Records a one-off run at bab3b0cd. The patches it applies (change.patch,
+# diag.patch, fix.patch) are artifacts in SystemsLab context
+# 01a23e7b-f6cc-7082-9b0c-11f7d472ba8f. At a later commit the fix is in the
+# tree: drop steps 1 and 2 and the fix.patch apply to re-run it.
+#
 # F23's io_uring arm (RINGLINE-13): which code path resolves an outbound TLS
 # connect `ConnectionAborted` when the peer resets before the handshake
 # completes, and whether giving the connect waiter the error in

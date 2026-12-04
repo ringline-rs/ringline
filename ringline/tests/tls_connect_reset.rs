@@ -7,7 +7,9 @@
 //! its slot recycled because nothing gave the connect waiter the error. Two
 //! timings: the peer resets as soon as it accepts, and the peer reads the
 //! ClientHello and then resets. Each runs `ROUNDS` connects in a row. Both
-//! backends.
+//! backends. Both timings reach the TLS receive-error arm first, so these
+//! tests guard that arm; the failed-send arm in `abort_connection` is covered
+//! by unit tests named in the journal's F23 row.
 #![allow(clippy::manual_async_fn)]
 
 use std::future::Future;
