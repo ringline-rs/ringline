@@ -1857,7 +1857,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   at the 17th end in a row with no datagram between them, it re-arms after
   10 ms. One `warn` line per second per socket reports the delay, and
   `ringline/udp` `op=recv_delayed` counts it. The socket is never stopped.
-  In 0.1.1 to 0.6.12. (#PRNUM)
+  In 0.1.1 to 0.6.12. (#1056)
 
 - A connect whose setup failed with an operating-system error resolved to
   an `io::Error` of kind `Other` wrapping a `ringline::Error::Io`. It now
