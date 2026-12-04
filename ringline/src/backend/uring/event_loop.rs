@@ -3709,6 +3709,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// left it: the close's lead cancelled this send, or the receive that
     /// took the socket's error recorded it first.
     ///
+    /// A connection that is not yet established (an outbound TLS handshake
+    /// in progress) has no reader: its connect waiter, if any, takes `err`.
+    ///
     /// For a plaintext connection whose read half is open, the socket is
     /// read first: a receive arms only when a read parks, so bytes the peer
     /// sent before it reset may still be queued there. The connection moves
@@ -3724,6 +3727,18 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             return;
         };
         if cs.close_requested() {
+            return;
+        }
+        if !cs.established {
+            // No task holds the connection until its connect or TLS
+            // handshake completes, so there is no reader to tell. A pending
+            // connect takes the error; without this, the close recycles
+            // the slot and the connect resolves `ConnectionAborted` (F23).
+            if let Some(cs) = self.driver.connections.get_mut(conn_index) {
+                cs.read = ReadHalf::Error;
+            }
+            self.executor.wake_connect(conn_index, Err(err));
+            self.driver.close_connection(conn_index);
             return;
         }
         let generation = cs.generation;
@@ -13684,6 +13699,44 @@ mod tests {
         assert!(
             conn.is_none() || conn.unwrap().close_requested(),
             "connection not closed after TLS send error"
+        );
+    }
+
+    /// A `TlsSend` that fails during an outbound TLS handshake (the
+    /// ClientHello's write meeting a reset) resolves the connect with the
+    /// send's error and closes the connection (F23 in
+    /// `docs/journal/2026-11-send-recv-paradigms-audit.md`). Without the
+    /// wake, the close recycles the slot and the connect resolves
+    /// `ConnectionAborted`.
+    #[test]
+    fn handle_tls_send_error_during_the_handshake_fails_the_connect_with_it() {
+        let mut el = make_test_loop();
+        let conn_index = accept_connection(&mut el);
+        let cs = el.driver.connections.get_mut(conn_index).unwrap();
+        cs.established = false;
+        cs.outbound = true;
+        el.executor.connect_waiters[conn_index as usize] = true;
+
+        let data = b"client hello";
+        let (slot, _ptr, _len) = el
+            .driver
+            .send_copy_pool
+            .copy_in(crate::buffer::send_copy::SlotOwner::NONE, data)
+            .unwrap();
+        let ud = UserData::encode(OpTag::TlsSend, conn_index, slot as u32);
+        el.test_dispatch_cqe(ud.raw(), -libc::ECONNRESET, 0);
+
+        assert!(!el.executor.connect_waiters[conn_index as usize]);
+        match el.executor.io_results[conn_index as usize].take() {
+            Some(crate::runtime::IoResult::Connect(Err(e))) => {
+                assert_eq!(e.kind(), io::ErrorKind::ConnectionReset);
+            }
+            _ => panic!("the connect waiter was not given the send error"),
+        }
+        let conn = el.driver.connections.get(conn_index);
+        assert!(
+            conn.is_none() || conn.unwrap().close_requested(),
+            "the failed connect holds no slot"
         );
     }
 

@@ -565,6 +565,10 @@ that, a buffer that had held several messages measured under 64 KiB and was
 freed, and every batch of 16 × 4 KiB allocated a new one (C5's 1.94 million
 allocations per run before `try_reclaim` was added, 0 after).
 
+A buffer that shares its allocation with another handle (a slice the
+parser kept, a view still held) is not kept, since its `capacity()` counts
+only its own part. The allocation is freed when its last handle drops.
+
 A receive that ends inside a message leaves that part to be moved to the
 front of the buffer at the next growth. Sizing receives to several messages
 makes that move once per several messages. On loopback with 70,000-byte

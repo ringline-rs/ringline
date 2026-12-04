@@ -151,10 +151,10 @@ its generation check. The poll that returns `Ready` takes
 `before` and `after` around its callback.
 
 `k` is the number of bytes the resolving poll removed, whatever the parser
-returned. It covers bytes put back, the lent-buffer and `with_bytes` paths
-clamping an oversized count, and `forward_recv_buf` taking bytes inside the
-callback. (The accumulator's `consume` clamps in release builds and asserts
-in debug builds.)
+returned. It covers bytes put back and `forward_recv_buf` taking bytes inside
+the callback. Every reader clamps a `Consumed(n)` larger than the bytes it
+showed the callback to the length shown before it consumes or records
+anything (`clamp_consumed` in `runtime/io.rs`).
 
 When `k > 0`, the call:
 
