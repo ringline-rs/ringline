@@ -1,8 +1,8 @@
 //! io_uring-facing TLS entry points, dispatching by engine.
 //!
 //! Each function keeps the name and signature the backend already called, so
-//! `backend/uring/{event_loop,driver,ctx}.rs` are unaware of which record
-//! layer is compiled in. This driver's halves of the buffered engine live in
+//! `backend/uring/{event_loop,driver,ctx}.rs` call these functions whichever
+//! record layer is compiled in. This driver's halves of the buffered engine live in
 //! the child module `buffered_engine` under `*_buffered` names, the same
 //! split `backend_mio` uses; the engine itself is [`super::buffered`].
 //!

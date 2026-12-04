@@ -6,8 +6,9 @@
 //! therefore produce plain byte vectors here; only the engine that fills them
 //! differs.
 //!
-//! Each function hides which record layer is compiled in from
-//! `backend/portable/{event_loop,driver,ctx}.rs`. This driver's halves of the
+//! Each function dispatches on the record layer compiled in, so
+//! `backend/portable/{event_loop,driver,ctx}.rs` call one function for either
+//! engine. This driver's halves of the
 //! buffered engine live in the child module `buffered_engine` under
 //! `*_buffered` names; the engine itself is [`super::buffered`].
 //!

@@ -1995,7 +1995,8 @@ impl RinglineBuilder {
 
         // Region-registry control channels (one per worker). Always built;
         // only the io_uring driver drains them, and the portable driver's
-        // `register_region` refuses before sending on them.
+        // `register_region` and `unregister_region` refuse before sending on
+        // them.
         let (region_txs, region_rxs) = crate::region_registry::build_worker_channels(num_threads);
         let mut region_rxs_iter: Vec<_> = region_rxs.into_iter().map(Some).collect();
 
