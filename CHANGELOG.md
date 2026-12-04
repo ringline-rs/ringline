@@ -1852,10 +1852,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - On io_uring, a UDP socket whose multishot receive ended with an error
   that repeats on every re-arm (`EINVAL`, `EFAULT`, `EBADF`, an LSM's
   `EACCES` or `EPERM`) re-armed at once each time, so the worker spun at
-  full CPU. A receive that ends with an error now re-arms at once only after an ICMP error
-  or `EINTR`, as the mio backend's receive does. After any other error, or
-  at the 17th end in a row with no datagram between them, it re-arms after
-  10 ms. One `warn` line per second per socket reports the delay, and
+  full CPU. A receive that ends with an error now re-arms at once only
+  after an ICMP error or `EINTR`, as the mio backend's receive does. After
+  any other error, or at the 17th end in a row with no datagram between
+  them, it re-arms after 10 ms. One `warn` line per second per socket reports the delay, and
   `ringline/udp` `op=recv_delayed` counts it. The socket is never stopped.
   In 0.1.1 to 0.6.12. (#1056)
 
