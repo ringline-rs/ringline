@@ -1384,7 +1384,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         // produced (cloned per id — `io::Error` is not `Clone`), and every
         // bounded one gives its copy-pool permit back.
         self.driver.clear_pending_sends(conn_index as usize, || {
-            crate::backend::mio::driver::clone_io_error(&e)
+            crate::backend::portable::driver::clone_io_error(&e)
         });
         // The reader learns of the write error too: the connection is going
         // away because of it, not because the peer closed.
@@ -2031,9 +2031,9 @@ mod tests {
     //! Event-loop tests for the bounded-send path.
     //!
     //! The driver-level bounded-send tests live in
-    //! `backend/mio/driver.rs`. The ones here need an `Executor` as well —
-    //! the two orders in which a completion and a teardown can reach it
-    //! (the close route and the returning-task route), and the capacity
+    //! `backend/portable/driver.rs`. The ones here need an `Executor` as
+    //! well — the two orders in which a completion and a teardown can reach
+    //! it (the close route and the returning-task route), and the capacity
     //! wake the loop issues once per iteration — so they build a whole
     //! `AsyncEventLoop` and call the run-loop steps directly. The
     //! connection scaffolding (`attach_conn`, `token`) is shared with the
@@ -2042,7 +2042,7 @@ mod tests {
     use super::*;
 
     use crate::backend::completion_backend::F_WAITED;
-    use crate::backend::mio::driver::tests::{
+    use crate::backend::portable::driver::tests::{
         attach_backend_conn, attach_backend_conn_with, attach_conn, set_socket_buf, token,
     };
     use crate::config::ConfigBuilder;
@@ -3072,7 +3072,7 @@ mod tests {
                 .make_ctx()
                 .send(conn, b"x")
                 .expect("queued");
-            let failed = crate::backend::mio::driver::tests::pump_sends(
+            let failed = crate::backend::portable::driver::tests::pump_sends(
                 &mut event_loop.driver,
                 Duration::ZERO,
             );
@@ -3411,7 +3411,7 @@ mod tests {
         let (source, _client) = attach_conn(&mut el.driver);
         let (sink, _sink_client) = attach_conn(&mut el.driver);
         el.driver.forward_conn[source as usize] =
-            Some(crate::backend::mio::driver::MioForwardState {
+            Some(crate::backend::portable::driver::MioForwardState {
                 sink_index: sink,
                 sink_generation: el.driver.connections.generation(sink),
                 len: 1 << 30,
@@ -3429,7 +3429,7 @@ mod tests {
         // Queued directly, past the `closing_refusal` an aborted connection's
         // sends get, to stand for anything left on the queue at the drain.
         el.driver.queued_sends[sink as usize].push_back(
-            crate::backend::mio::driver::PendingSend::plain(chunk.clone()),
+            crate::backend::portable::driver::PendingSend::plain(chunk.clone()),
         );
         el.drain_pending_closes();
         assert!(
@@ -3453,7 +3453,7 @@ mod tests {
         let (source, mut client) = attach_backend_conn(&mut el.driver);
         let (sink, _sink_client) = attach_conn(&mut el.driver);
         el.driver.forward_conn[source as usize] =
-            Some(crate::backend::mio::driver::MioForwardState {
+            Some(crate::backend::portable::driver::MioForwardState {
                 sink_index: sink,
                 sink_generation: el.driver.connections.generation(sink),
                 len: 1 << 20,
@@ -3872,7 +3872,7 @@ mod tests {
         let (source, _client) = attach_backend_conn(&mut el.driver);
         let (sink, _sink_client) = attach_conn(&mut el.driver);
         el.driver.forward_conn[source as usize] =
-            Some(crate::backend::mio::driver::MioForwardState {
+            Some(crate::backend::portable::driver::MioForwardState {
                 sink_index: sink,
                 sink_generation: el.driver.connections.generation(sink),
                 len: 1 << 20,
@@ -3881,7 +3881,7 @@ mod tests {
         el.driver.forward_feeder[sink as usize] = Some(source);
         for _ in 0..el.driver.forward_hold_cap {
             el.driver.queued_sends[sink as usize].push_back(
-                crate::backend::mio::driver::PendingSend::plain(vec![0u8; 8]),
+                crate::backend::portable::driver::PendingSend::plain(vec![0u8; 8]),
             );
         }
         assert!(el.driver.arm_recv(source, None).is_none());
@@ -3912,7 +3912,7 @@ mod tests {
         let len = 16 << 20;
         el.driver.queue_send(
             idx,
-            crate::backend::mio::driver::PendingSend::plain(vec![7u8; len]),
+            crate::backend::portable::driver::PendingSend::plain(vec![7u8; len]),
         );
         el.wait_for_io(Some(Duration::from_millis(10)))
             .expect("wait_for_io");
@@ -3952,7 +3952,7 @@ mod tests {
         });
         el.driver.queue_send(
             idx,
-            crate::backend::mio::driver::PendingSend::plain(vec![7u8; 16 << 20]),
+            crate::backend::portable::driver::PendingSend::plain(vec![7u8; 16 << 20]),
         );
         el.wait_for_io(Some(Duration::from_millis(10)))
             .expect("wait_for_io");

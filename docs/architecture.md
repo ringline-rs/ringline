@@ -25,9 +25,10 @@ Within the core crate, the main boundaries are:
   `recv/`, `handler.rs`, `buffer/`, and `tls/`.
 - The io_uring backend: `backend/uring/`, with its ring wrapper, the UDP
   provided-buffer ring, driver, and completion-driven event loop.
-- The Mio backend: `backend/mio/`, a driver and event loop that run every
+- The Mio backend: `backend/portable/`, a driver and event loop that run every
   socket operation, TCP and UDP, as a completion on `MioBackend`
-  (`backend/completion_backend/`), which adapts mio's readiness events and,
+  (`backend/portable/mio.rs`, implementing the trait in
+  `backend/completion_backend/`), which adapts mio's readiness events and,
   on Hermit with the `ringkern` feature, runs block-device reads and writes
   in Ringkern's completion ring.
 - Optional services: resolver, process spawner, blocking pool, filesystem,
@@ -129,20 +130,20 @@ The io_uring loop in `backend/uring/event_loop.rs`:
    and takes a fast-path poll pass for tasks they woke.
 6. Calls the synchronous `on_tick` callback.
 
-The Mio loop in `backend/mio/event_loop.rs` fires expired timers and connect
-timeouts, submits queued sends, and calls `MioBackend::wait` with a timeout:
-the earliest of the next tick (`tick_timeout_us`), the earliest timer, and the
-earliest TLS handshake, connect and close deadline, or no timeout with no tick
-and nothing due. It then handles the completions (connect, receive, hangup,
-send, writable, shutdown, close, UDP receive, the `SO_SNDBUF` read behind
-`SendHalf::send_buffer_size`, and on Hermit with the `ringkern` feature the
-reads and writes on block devices), drains cross-thread channels, polls ready
-tasks, finishes deferred closes, and calls `on_tick`. A cross-thread wake ends
-the wait without a completion, so the loop drains every channel on each
-iteration. Outside `MioBackend` the driver makes no system call on a
-descriptor registered with `MioBackend` (rule 6 of the contract in
+The Mio loop in `backend/portable/event_loop.rs` fires expired timers and
+connect timeouts, submits queued sends, and calls `MioBackend::wait` with a
+timeout: the earliest of the next tick (`tick_timeout_us`), the earliest timer,
+and the earliest TLS handshake, connect and close deadline, or no timeout with
+no tick and nothing due. It then handles the completions (connect, receive,
+hangup, send, writable, shutdown, close, UDP receive, the `SO_SNDBUF` read
+behind `SendHalf::send_buffer_size`, and on Hermit with the `ringkern` feature
+the reads and writes on block devices), drains cross-thread channels, polls
+ready tasks, finishes deferred closes, and calls `on_tick`. A cross-thread wake
+ends the wait without a completion, so the loop drains every channel on each
+iteration. Outside `MioBackend` the driver makes no system call on a descriptor
+registered with `MioBackend` (rule 6 of the contract in
 `backend/completion_backend/mod.rs`), and no module outside
-`backend/completion_backend/mio_backend.rs` names a `mio` item.
+`backend/portable/mio.rs` names a `mio` item.
 
 The executor, handler API, connection generations, waiters, accumulators, and
 task-waker scheme are shared. The I/O mechanisms are not:

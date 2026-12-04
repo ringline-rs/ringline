@@ -12,7 +12,7 @@ Status: proposal. Nothing here is implemented.
 
 Ringline has two drivers. The io_uring driver (`backend/uring/`) submits
 SQEs and handles CQEs. The mio driver is a second, readiness-based
-implementation of the same runtime: `backend/mio/`, the mio `DriverCtx`
+implementation of the same runtime: `backend/portable/`, the mio `DriverCtx`
 (about 1,200 lines of `handler.rs`) and `tls/backend_mio.rs`. It has its
 own send queue, recv path, close ordering, timers and teardown. Every
 behaviour exists twice, and the two copies drift. Recent examples:

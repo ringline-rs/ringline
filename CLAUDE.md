@@ -76,7 +76,7 @@ The build.rs version check is a **build-host, compile-time** gate and is necessa
 Ubuntu's 6.8 kernels from 6.8.0-139 on (24.04, and 22.04 HWE) invert the reserved-word check in `IORING_REGISTER_PBUF_RING`, and reportedly in `IORING_UNREGISTER_PBUF_RING`: the standard call, with `resv` zeroed, fails with `EINVAL`. `UringEngine::register_buf_ring` retries once with `resv[0] = 1`, only after an `EINVAL` on a 6.8 kernel, and uses that form for the worker's later registrations; unregistration tries it first and falls back to the standard form (#626). Code that registers a provided buffer ring through the `io-uring` crate directly fails on those kernels.
 
 - **io_uring** (`ringline/src/backend/uring/`) — the production path. Linux 6.8+ (setsockopt on a fixed file is 6.7 and `IORING_OP_FIXED_FD_INSTALL` is 6.8; DEFER_TASKRUN and SendMsgZc are 6.1; multishot recv with provided buffers is 6.0).
-- **mio** (`ringline/src/backend/mio/`) — cross-platform fallback (macOS, containers without io_uring). Zero-copy sends degrade to copies (guards are consumed by copying), NVMe is unsupported, and fs/direct I/O run on a dedicated disk-I/O thread pool (`disk_io_pool.rs`) instead of the ring.
+- **mio** (`ringline/src/backend/portable/`) — cross-platform fallback (macOS, containers without io_uring). Zero-copy sends degrade to copies (guards are consumed by copying), NVMe is unsupported, and fs/direct I/O run on a dedicated disk-I/O thread pool (`disk_io_pool.rs`) instead of the ring.
 
 Development reality on macOS:
 - You are always building/testing the **mio backend**; the io_uring path cannot even be type-checked here (cross-target builds fail in `ring`'s build script, which needs a cross gcc). The authoritative signal for io_uring code is Linux CI or a Linux host.
