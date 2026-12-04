@@ -1870,7 +1870,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   completed with the earlier datagram's errno, and only
   `ringline/udp` `op=send_errors` counted it. The send is now made once
   more from its slot, as the mio backend retries its `sendto`, and counts
-  as a send error only if that also fails. In 0.6.12 and earlier. (#PRNUM)
+  as a send error only if that also fails. In 0.6.12 and earlier. (#1063)
 
 - A connect whose setup failed with an operating-system error resolved to
   an `io::Error` of kind `Other` wrapping a `ringline::Error::Io`. It now
