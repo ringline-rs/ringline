@@ -78,8 +78,8 @@ pub(crate) struct UdpSocketState {
     /// delivery may carry a `UDP_GRO` control message whose value is the
     /// segment size used to split the coalesced payload back into datagrams.
     pub gro: bool,
-    /// Multishot receives that ended in an errno other than `ENOBUFS` or
-    /// `ECANCELED` since the last datagram or the last delay
+    /// Multishot receives that ended in an errno other than 0, `ENOBUFS`
+    /// or `ECANCELED` since the last datagram or the last delay
     /// (`on_udp_recv_ended`).
     pub recv_errors: u32,
     /// When to re-arm the receive after an error that delays it; `None`
@@ -1900,7 +1900,7 @@ impl Driver {
     /// waiting for its sends to drain, the next run of the send backstop, the
     /// deferred hangup poll re-arms (`hangup_rearm_at`), the earliest connect
     /// deadline, the end of a merged accept's backoff
-    /// (`merged_accept_retry_at`), and the next retry of a refused push
+    /// (`merged_accept_retry_at`), the next retry of a refused push
     /// (`push_retry`: the next retry, or now until a retry has been
     /// refused), the next push of a connect whose push the ring refused or
     /// that a full Unix backlog refused (`connect_retries`), and the earliest
@@ -3617,8 +3617,9 @@ impl Driver {
     pub(crate) fn on_udp_recv_ended(&mut self, udp_index: u32, errno: i32) {
         match errno {
             libc::ECANCELED => {}
-            // A connected socket's multishot `RECV` ends on a zero-length
-            // datagram with a result of 0. That is a datagram, not an error.
+            // A connected socket's multishot `RECV` ends with a result of 0
+            // on a zero-length datagram. The datagram is not delivered
+            // (RINGLINE-45).
             0 => {
                 if let Some(sock) = self.udp_sockets.get_mut(udp_index as usize) {
                     sock.recv_errors = 0;
