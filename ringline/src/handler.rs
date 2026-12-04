@@ -605,6 +605,7 @@ pub(crate) fn close_notify_sent_error() -> io::Error {
     )
 }
 
+/// A prepared send operation with its associated resources, ready for submission.
 #[cfg_attr(not(has_io_uring), allow(dead_code))]
 pub(crate) struct BuiltSend {
     /// The io_uring SQE to submit.

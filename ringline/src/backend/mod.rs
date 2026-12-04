@@ -26,8 +26,7 @@ pub(crate) mod uring;
 
 #[cfg(has_io_uring)]
 pub(crate) use uring::ctx::DriverCtx;
-/// The driver this build runs: shared code names it, so every call into the
-/// driver is static.
+/// The driver this build runs: the io_uring driver.
 #[cfg(has_io_uring)]
 pub(crate) type ActiveDriver = uring::driver::Driver;
 #[cfg(has_io_uring)]
@@ -44,8 +43,7 @@ pub(crate) mod portable;
 
 #[cfg(not(has_io_uring))]
 pub(crate) use self::portable::ctx::DriverCtx;
-/// The driver this build runs: shared code names it, so every call into the
-/// driver is static.
+/// The driver this build runs: the portable (mio) driver.
 #[cfg(not(has_io_uring))]
 pub(crate) type ActiveDriver = self::portable::driver::Driver;
 #[cfg(not(has_io_uring))]

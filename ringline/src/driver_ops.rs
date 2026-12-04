@@ -126,8 +126,8 @@ pub(crate) trait DriverOps<'a> {
     /// Send a copy of `data` on `conn`, unawaited.
     ///
     /// On `Err` nothing has been queued, except that a TLS encryption failure
-    /// closes the connection. Each driver's `send_inner` states its admission
-    /// rules. Every public send attaches an id
+    /// closes the connection. The io_uring `send_inner` documents its
+    /// admission rules. Every public send attaches an id
     /// ([`send_awaited`](Self::send_awaited)), so only tests call this.
     #[cfg_attr(not(test), allow(dead_code))]
     fn send(&mut self, conn: ConnId, data: &[u8]) -> io::Result<()> {
@@ -171,8 +171,8 @@ pub(crate) trait DriverOps<'a> {
     /// Shut down `conn`'s write half once its queued sends drain.
     fn shutdown_write(&mut self, conn: ConnId);
 
-    /// The TLS session details of `conn`, if it is a TLS connection whose
-    /// handshake has completed.
+    /// The TLS session details of `conn`, if it is a live TLS connection.
+    /// Fields its handshake has not yet negotiated are `None`.
     fn tls_info(&self, conn: ConnId) -> Option<crate::tls::TlsInfo> {
         let core = self.core();
         let cs = core.connections.get(conn.index)?;
