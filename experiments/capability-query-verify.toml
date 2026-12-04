@@ -1,0 +1,116 @@
+# `ringline::supports(Capability)` replacing `backend()` comparisons in tests.
+#
+# On one VM, runs the whole workspace suite on the base commit and then with
+# the change applied, for one build: `mode=uring` (the io_uring default),
+# `mode=epoll` (force-mio) or `mode=poll` (force-mio on mio's poll selector).
+# Each side then reruns the tests whose skips changed with --no-capture, so
+# the log shows which of them returned early. The base side has
+# `base-instrument.patch` applied, which adds a `skipped:` line to each
+# `backend()` skip and a `strict recv_at check:` line to the one assertion
+# it tightens; the change has those lines itself.
+#
+# Read `RESULT side=... suite_rc=...`, the nextest `Summary` lines and the
+# per-test lines in converted-<side>.out.
+#
+#   CTX=$(systemslab context new --name "ringline capability query" \
+#     --description-file desc.md --output-format short)
+#   git diff <base>..HEAD > change.patch
+#   systemslab artifact upload change.patch --context "$CTX"
+#   systemslab artifact upload base-instrument.patch --context "$CTX"
+#   systemslab submit experiments/capability-query-verify.toml --context "$CTX" \
+#     -p mode=uring -p ref=<base> -p patch_artifact=<id> -p base_artifact=<id>
+
+name = "capability query {mode} on {image}"
+
+[params]
+image = "debian-13-6.12"
+mode = "uring"
+ref = "ece6f6a9"
+repo = "https://github.com/ringline-rs/ringline"
+patch_artifact = "set-me"
+base_artifact = "set-me"
+
+[[jobs]]
+name = "vm"
+tags = ["validation"]
+
+[[jobs.steps]]
+uses = "anvil-vm"
+
+[jobs.steps.with]
+shape = "z4.c"
+image = "{image}"
+slots = 1
+memory_gib = 16
+ports = 0
+gpu = false
+boot_timeout = 600
+payload_timeout = 7000
+upload = true
+inputs = [
+  { artifact = "{patch_artifact}", name = "change.patch", dest = "/home/anvil" },
+  { artifact = "{base_artifact}", name = "base-instrument.patch", dest = "/home/anvil" },
+]
+artifacts = ["/home/anvil/run.log", "/home/anvil/suite-base.out", "/home/anvil/suite-head.out", "/home/anvil/converted-base.out", "/home/anvil/converted-head.out"]
+payload = '''
+set -o pipefail
+echo 1 > /home/anvil/status
+(
+  cat /etc/anvil-instance.json 2>/dev/null; echo
+  echo "== guest =="; uname -r; nproc; grep PRETTY /etc/os-release
+  if ! command -v cc >/dev/null || ! command -v git >/dev/null; then
+    sudo apt-get update -qq
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential git curl >/dev/null
+  fi
+  if ! command -v cargo >/dev/null; then
+    curl -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal
+    . "$HOME/.cargo/env"
+  fi
+  rustc -V
+  mkdir -p "$HOME/.cargo/bin"
+  curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C "$HOME/.cargo/bin" || exit 1
+  cargo nextest --version
+  sysctl kernel.io_uring_disabled 2>/dev/null
+  sudo prlimit --pid $BASHPID --memlock=unlimited:unlimited --nofile=65536:65536 || exit 1
+  ulimit -n; ulimit -l
+  case "{mode}" in
+    uring) FEAT=""; export RUSTFLAGS=""; WANT=io_uring ;;
+    epoll) FEAT="--features force-mio"; export RUSTFLAGS=""; WANT=mio ;;
+    poll) FEAT="--features force-mio"; export RUSTFLAGS="--cfg mio_unsupported_force_poll_poll"; WANT=mio ;;
+    *) echo "BAD MODE"; exit 1 ;;
+  esac
+  echo "mode={mode} FEAT=$FEAT RUSTFLAGS=$RUSTFLAGS"
+  export CARGO_TARGET_DIR="$HOME/target"
+  git clone -q {repo} "$HOME/src" || exit 1
+  cd "$HOME/src" && git checkout -q {ref} || exit 1
+  git log --oneline -1
+  sha256sum /home/anvil/change.patch /home/anvil/base-instrument.patch
+  FILTER='test(/^(udp_send_ready_unblocks_after_exhaustion|udp_oversized_send_does_not_corrupt_state|udp_truncated_datagram_recoverable|udp_concurrent_inflight_sends_recycle_slots|udp_recv_ring_exhaustion_under_burst|udp_recv_batch_timed_captures_arrival_before_callback|quic_echo|quic_multi_stream|quic_large_message|h3_request_response|h3_request_with_body|h3_multiple_requests)$/)'
+  ok=1
+  for side in base head; do
+    git checkout -q -- . && git checkout -q {ref}
+    if [ $side = base ]; then
+      git apply /home/anvil/base-instrument.patch || exit 1
+    else
+      git apply /home/anvil/change.patch || exit 1
+    fi
+    git status --short
+    cargo build --locked -q -p ringline-bench --bin bench-server $FEAT || exit 1
+    got=$("$CARGO_TARGET_DIR/debug/bench-server" --print-backend)
+    echo "side=$side backend=$got"
+    [ "$got" = "$WANT" ] || { echo "BACKEND MISMATCH"; exit 1; }
+    cargo nextest run --workspace --locked --no-fail-fast $FEAT > /home/anvil/suite-$side.out 2>&1
+    rc=$?
+    echo "RESULT side=$side suite_rc=$rc"
+    grep -E "^ +(FAIL|SIGSEGV|SIGABRT|TIMEOUT|FLAKY|LEAK)|Summary| tests run:|^ +Starting" /home/anvil/suite-$side.out | head -40
+    [ $rc -eq 0 ] || ok=0
+    cargo nextest run --workspace --locked $FEAT --no-capture -E "$FILTER" > /home/anvil/converted-$side.out 2>&1
+    crc=$?
+    echo "RESULT side=$side converted_rc=$crc"
+    grep -E "START|skipped:|strict recv_at|PASS|FAIL|Summary" /home/anvil/converted-$side.out
+    [ $crc -eq 0 ] || ok=0
+  done
+  [ $ok -eq 1 ] && echo 0 > /home/anvil/status
+) 2>&1 | tee /home/anvil/run.log
+exit "$(cat /home/anvil/status)"
+'''
