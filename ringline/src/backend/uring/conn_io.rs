@@ -12,6 +12,7 @@ use bytes::Bytes;
 
 use super::driver::Driver;
 use crate::driver_ops::{DriverIo, DriverOps as _};
+use crate::error::ForwardError;
 use crate::handler::ConnId;
 use crate::runtime::CURRENT_TASK_ID;
 use crate::runtime::Executor;
@@ -323,8 +324,10 @@ fn end_direct_forward(source: u32, generation: u32) {
 
 /// One step of a direct forward, decided under the driver borrow.
 enum DirectStep {
-    /// The source closed or finished receiving: resolve with the count.
-    Done,
+    /// The source closed or finished receiving: resolve with the count, or
+    /// with the receive error the source recorded (`Executor::recv_errors`),
+    /// which a FIN does not record.
+    Done(Option<io::Error>),
     /// Nothing buffered; a receive is armed.
     Park,
     /// A chunk went to the sink.
@@ -338,7 +341,7 @@ impl DirectForward {
         source: u32,
         generation: u32,
         cx: &mut Context<'_>,
-    ) -> Poll<io::Result<usize>> {
+    ) -> Poll<Result<usize, ForwardError>> {
         loop {
             if let Some((send, chunk)) = self.in_flight.as_mut() {
                 match Pin::new(send).poll(cx) {
@@ -361,11 +364,12 @@ impl DirectForward {
                             driver.connections.generation(self.sink_index) != self.sink_generation
                         });
                         self.in_flight = None;
-                        return Poll::Ready(Err(if sink_gone {
+                        let e = if sink_gone {
                             io::Error::from_raw_os_error(libc::EPIPE)
                         } else {
                             e
-                        }));
+                        };
+                        return Poll::Ready(Err(ForwardError::new(self.forwarded as usize, e)));
                     }
                     Poll::Ready(Ok(_)) => {
                         let chunk = chunk.clone();
@@ -389,7 +393,7 @@ impl DirectForward {
             let step = with_state(|driver, executor| {
                 match driver.connections.get(source) {
                     Some(c) if c.generation == generation => {}
-                    _ => return DirectStep::Done,
+                    _ => return DirectStep::Done(executor.take_recv_error(source, generation)),
                 }
                 if driver.connections.generation(self.sink_index) != self.sink_generation {
                     return DirectStep::Fail(io::Error::from_raw_os_error(libc::EPIPE));
@@ -400,7 +404,7 @@ impl DirectForward {
                         .get(source)
                         .is_none_or(|c| c.recv_finished())
                     {
-                        return DirectStep::Done;
+                        return DirectStep::Done(executor.take_recv_error(source, generation));
                     }
                     park_recv(driver, executor, source, None);
                     return DirectStep::Park;
@@ -443,9 +447,14 @@ impl DirectForward {
                 }
             });
             match step {
-                DirectStep::Done => return Poll::Ready(Ok(self.forwarded as usize)),
+                DirectStep::Done(None) => return Poll::Ready(Ok(self.forwarded as usize)),
+                DirectStep::Done(Some(e)) => {
+                    return Poll::Ready(Err(ForwardError::new(self.forwarded as usize, e)));
+                }
                 DirectStep::Park => return pending(cx),
-                DirectStep::Fail(e) => return Poll::Ready(Err(e)),
+                DirectStep::Fail(e) => {
+                    return Poll::Ready(Err(ForwardError::new(self.forwarded as usize, e)));
+                }
                 DirectStep::Sent(send, chunk) => self.in_flight = Some((send, chunk)),
             }
         }
@@ -463,14 +472,17 @@ impl Drop for ForwardFuture<'_> {
 }
 
 impl Future for ForwardFuture<'_> {
-    type Output = io::Result<usize>;
+    type Output = Result<usize, ForwardError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let me = self.get_mut();
         let Some(direct) = me.direct.as_mut() else {
             // Refused at the call, or polled again after resolving.
             let errno = me.refused.unwrap_or(libc::EPIPE);
-            return Poll::Ready(Err(io::Error::from_raw_os_error(errno)));
+            return Poll::Ready(Err(ForwardError::new(
+                0,
+                io::Error::from_raw_os_error(errno),
+            )));
         };
         let poll = direct.poll(me.conn_index, me.generation, cx);
         if poll.is_ready() {

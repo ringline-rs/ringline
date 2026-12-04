@@ -1,0 +1,149 @@
+# The mio backend's send backstop (RINGLINE-14, F19 of
+# docs/journal/2026-11-send-recv-paradigms-audit.md).
+#
+# On io_uring: clippy (all targets; the workspace without ringline-bench; the
+# stub engine), the whole ringline lib suite and every ringline integration
+# test. With force-mio: clippy, the lib suite and every integration test.
+# Then two mutations of the mio backend, each run against the new tests:
+#
+#   M1 backstop removed: `run_send_backstop` returns at once and
+#      `bound_by_backstop` leaves the timeout as it is. Predicted to fail
+#      the Linux SHUT_RD unit test, the wait-bound unit test and both
+#      `a_unix_peers_shut_rd_fails_the_send*` integration tests, and to
+#      pass the full-shutdown and TCP tests (controls: an event ends those).
+#   M2 bound removed only. Predicted to fail the wait-bound unit test and
+#      `a_unix_peers_shut_rd_fails_the_send_without_a_tick`, and to pass
+#      `a_unix_peers_shut_rd_fails_the_send` (its 1 ms tick ends the wait).
+#
+# The job's status covers clippy, the tests and the suites, not the
+# mutations: read each mutation's verdict from its `RESULT mutation=` lines.
+#
+#   CTX=$(systemslab context new --name "ringline RINGLINE-14 mio send backstop" \
+#     --description-file desc.md --output-format short)
+#   git diff <ref>..HEAD > change.patch
+#   systemslab artifact upload change.patch --context "$CTX"
+#   systemslab submit experiments/mio-send-backstop-verify.toml --context "$CTX" \
+#     -p image=<image> -p ref=<commit on {repo}> -p patch_artifact=<artifact id>
+
+name = "mio send backstop on {image}"
+
+[params]
+image = "debian-13-6.12"
+ref = "4f7f37d2"
+repo = "https://github.com/brayniac/ringline"
+patch_artifact = "set-me"
+
+[[jobs]]
+name = "vm"
+tags = ["validation"]
+
+[[jobs.steps]]
+uses = "anvil-vm"
+
+[jobs.steps.with]
+shape = "z4.c"
+image = "{image}"
+slots = 1
+memory_gib = 16
+ports = 0
+gpu = false
+boot_timeout = 600
+payload_timeout = 7000
+upload = true
+inputs = [{ artifact = "{patch_artifact}", name = "change.patch", dest = "/home/anvil" }]
+artifacts = ["/home/anvil/run.log", "/home/anvil/lib.out", "/home/anvil/int.out", "/home/anvil/mio-lib.out", "/home/anvil/mio-int.out", "/home/anvil/clippy.out"]
+payload = '''
+set -o pipefail
+echo 1 > /home/anvil/status
+{
+  cat /etc/anvil-instance.json 2>/dev/null; echo
+  echo "== guest =="; uname -r; nproc; grep PRETTY /etc/os-release
+  if ! command -v cc >/dev/null || ! command -v git >/dev/null; then
+    sudo apt-get update -qq
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential git curl >/dev/null
+  fi
+  if ! command -v cargo >/dev/null; then
+    curl -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal -c clippy
+    . "$HOME/.cargo/env"
+  fi
+  rustup component add clippy >/dev/null 2>&1
+  rustc -V
+  sysctl kernel.io_uring_disabled 2>/dev/null
+  # A test binary needs a generous RLIMIT_NOFILE, and on kernels that charge
+  # rings to RLIMIT_MEMLOCK the default 8 MiB is too low (CLAUDE.md). This
+  # group is a subshell of the pipeline, so raise its limits, not $$.
+  sudo prlimit --pid $BASHPID --memlock=unlimited:unlimited --nofile=65536:65536 || exit 1
+  ulimit -n; ulimit -l
+  git clone -q {repo} "$HOME/src" || { echo "CLONE FAILED"; exit 1; }
+  cd "$HOME/src" && git checkout -q {ref} || { echo "CHECKOUT FAILED"; exit 1; }
+  git log --oneline -1
+  sha256sum /home/anvil/change.patch
+  if [ -s /home/anvil/change.patch ]; then
+    git apply /home/anvil/change.patch || { echo "PATCH FAILED"; exit 1; }
+  fi
+  git status --short
+  cargo build --locked -q -p ringline-bench --bin bench-server || { echo "BUILD FAILED"; exit 1; }
+  backend=$(./target/debug/bench-server --print-backend)
+  echo "backend=$backend"
+  [ "$backend" = "io_uring" ] || { echo "BACKEND MISMATCH"; exit 1; }
+
+  cargo clippy --locked --all-targets -- -D warnings > /home/anvil/clippy.out 2>&1
+  clippy_rc=$?
+  echo "RESULT clippy_rc=$clippy_rc"
+  [ $clippy_rc -eq 0 ] || tail -40 /home/anvil/clippy.out
+  cargo clippy --locked --workspace --exclude ringline-bench --all-targets -- -D warnings > /home/anvil/clippy2.out 2>&1
+  clippy2_rc=$?
+  echo "RESULT clippy_exclude_bench_rc=$clippy2_rc"
+  [ $clippy2_rc -eq 0 ] || tail -40 /home/anvil/clippy2.out
+  RINGLINE_STUB_ENGINE=1 cargo clippy --locked -p ringline -- -D warnings > /home/anvil/clippy3.out 2>&1
+  clippy3_rc=$?
+  echo "RESULT clippy_stub_rc=$clippy3_rc"
+  [ $clippy3_rc -eq 0 ] || tail -40 /home/anvil/clippy3.out
+  cargo clippy --locked --all-targets --features force-mio -- -D warnings > /home/anvil/clippy4.out 2>&1
+  clippy4_rc=$?
+  echo "RESULT clippy_mio_rc=$clippy4_rc"
+  [ $clippy4_rc -eq 0 ] || tail -40 /home/anvil/clippy4.out
+
+  cargo test --locked -p ringline --lib > /home/anvil/lib.out 2>&1
+  lib_rc=$?
+  echo "RESULT lib_rc=$lib_rc"
+  grep -E "FAILED|failed|test result|panicked" /home/anvil/lib.out | tail -20
+  cargo test --locked -p ringline --test '*' > /home/anvil/int.out 2>&1
+  int_rc=$?
+  echo "RESULT integration_rc=$int_rc"
+  grep -E "FAILED|panicked|left:|right:" /home/anvil/int.out | head -40
+  cargo test --locked -p ringline --test half_closed_send_wait -- --nocapture --test-threads=1 unix_peers tcp_peers 2>&1 | grep -E "^test |errno|shutdown|panicked"
+
+  cargo test --locked -p ringline --features force-mio --lib > /home/anvil/mio-lib.out 2>&1
+  mio_lib_rc=$?
+  echo "RESULT mio_lib_rc=$mio_lib_rc"
+  grep -E "FAILED|failed|test result|panicked" /home/anvil/mio-lib.out | tail -20
+  grep -E "backstop" /home/anvil/mio-lib.out
+  cargo test --locked -p ringline --features force-mio --test '*' > /home/anvil/mio-int.out 2>&1
+  mio_int_rc=$?
+  echo "RESULT mio_integration_rc=$mio_int_rc"
+  grep -E "FAILED|panicked|left:|right:" /home/anvil/mio-int.out | head -40
+  cargo test --locked -p ringline --features force-mio --test half_closed_send_wait -- --nocapture --test-threads=1 unix_peers tcp_peers 2>&1 | grep -E "^test |errno|shutdown|panicked"
+
+  m=ringline/src/backend/portable/mio.rs
+  mutate() {
+    name=$1; shift
+    cp $m /tmp/mut.orig
+    for expr in "$@"; do sed -i "$expr" $m; done
+    if cmp -s $m /tmp/mut.orig; then echo "RESULT mutation=$name APPLIED_NOTHING"; return; fi
+    git diff --stat
+    cargo test --locked -p ringline --features force-mio --lib -- backstop > /home/anvil/mut-$name-lib.out 2>&1
+    echo "RESULT mutation=$name lib rc=$?"
+    grep -E "^test |test result|error\[|panicked" /home/anvil/mut-$name-lib.out | head -20
+    cargo test --locked -p ringline --features force-mio --test half_closed_send_wait -- --test-threads=1 unix_peers tcp_peers > /home/anvil/mut-$name-int.out 2>&1
+    echo "RESULT mutation=$name integration rc=$?"
+    grep -E "^test |test result|error\[|panicked" /home/anvil/mut-$name-int.out | head -20
+    cp /tmp/mut.orig $m
+  }
+  mutate M1 '/fn run_send_backstop(&mut self) {/a\        if true { return; }' 's/let Some(at) = self.send_backstop_at else {/let Some(at) = None::<Instant> else {/'
+  mutate M2 's/let Some(at) = self.send_backstop_at else {/let Some(at) = None::<Instant> else {/'
+
+  [ $clippy_rc -eq 0 ] && [ $clippy2_rc -eq 0 ] && [ $clippy3_rc -eq 0 ] && [ $clippy4_rc -eq 0 ] && [ $lib_rc -eq 0 ] && [ $int_rc -eq 0 ] && [ $mio_lib_rc -eq 0 ] && [ $mio_int_rc -eq 0 ] && echo 0 > /home/anvil/status
+} 2>&1 | tee /home/anvil/run.log
+exit "$(cat /home/anvil/status)"
+'''

@@ -1589,7 +1589,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         let Some(tls_table) = self.driver.tls_table.as_mut() else {
             return;
         };
-        let mut out = crate::tls::TlsOutput {
+        let mut out = crate::tls::backend_uring::TlsOutput {
             sends: &mut self.driver.tls_out_scratch,
             held: &mut self.driver.tls_held_scratch,
             hold,
@@ -1598,7 +1598,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         // and the kernel wrote `received` bytes at its target, within the
         // length it was armed with.
         let mut tls_result = unsafe {
-            crate::tls::feed_tls_received(
+            crate::tls::backend_uring::feed_tls_received(
                 tls_table,
                 &mut self.driver.accumulators,
                 &mut self.driver.send_copy_pool,
@@ -4514,12 +4514,12 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         if let Some(ref mut tls_table) = self.driver.tls_table
             && tls_table.get_mut(conn_index).is_some()
         {
-            let mut out = crate::tls::TlsOutput {
+            let mut out = crate::tls::backend_uring::TlsOutput {
                 sends: &mut self.driver.tls_out_scratch,
                 held: &mut self.driver.tls_held_scratch,
                 hold: false,
             };
-            let flushed = crate::tls::flush_tls_output(
+            let flushed = crate::tls::backend_uring::flush_tls_output(
                 tls_table,
                 &mut self.driver.send_copy_pool,
                 conn_index,
@@ -13345,7 +13345,7 @@ mod tests {
                 assert_eq!(mark(), before, "a refused forward changed the mark");
                 let mut cx = std::task::Context::from_waker(&waker);
                 match fut.as_mut().poll(&mut cx) {
-                    std::task::Poll::Ready(Err(e)) => e.raw_os_error(),
+                    std::task::Poll::Ready(Err(e)) => e.error().raw_os_error(),
                     other => panic!("not refused: {other:?}"),
                 }
             })

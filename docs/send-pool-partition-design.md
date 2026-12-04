@@ -201,7 +201,7 @@ connection's tickets in queue order.
   bytes `unbuffered::drive` wrote into its scratch buffer
   (`tls/backend_uring.rs`), and with the buffered engine the bytes drained
   from rustls's `sendable_tls` when the ticket is made and when output joins
-  it (`tls/buffered.rs`).
+  it (`tls/backend_uring/buffered_engine.rs`).
 - A connection's ticket holds at most 64 KiB, or one slot if a slot is
   larger, and the worker's tickets together hold at most the pool's total
   bytes (`handler::hold_sealed`). Output that would go past either bound, or
@@ -279,7 +279,8 @@ ones are returned (`release_reservation`) or filled ones are released after
 their send completes, so each slot is counted once. On io_uring, every send
 that can take more than one slot (`DriverCtx::send`, TLS sends, and
 receive-path TLS output) takes its slots this way within one call
-(`handler.rs`, `tls/backend_uring.rs`, `tls/buffered.rs`); a `send_parts`
+(`handler.rs`, `tls/backend_uring.rs`,
+`tls/backend_uring/buffered_engine.rs`); a `send_parts`
 gather (`copy_in_gather`) and a UDP datagram (`copy_in`) pop their one slot
 directly. A mio bounded send holds its reservation until its entry is
 written.
@@ -301,7 +302,7 @@ written.
   receive path reserves from `IoState::tls_bytes_to_write` and writes into
   the slots through `PoolWriter`; a close_notify, a `process_new_packets`
   error and the client's first flight have no `IoState`, so their output is
-  drained into a `Vec` first (`buffered::drain_tls_output`) and reserved
+  drained into a `Vec` first (`buffered_engine::drain_tls_output`) and reserved
   from its length. A close_notify the pool cannot take keeps its bytes for
   the retry on both engines.
 

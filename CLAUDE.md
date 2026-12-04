@@ -67,7 +67,7 @@ within 30 s of the call, so a stuck handler fails the test instead of hanging
 
 ## Platform & Backend Matrix
 
-Ringline has two backends selected at **compile time** by the `has_io_uring` cfg, which `build.rs` emits only when: target is Linux AND the `force-mio` feature is off AND the host kernel is ≥ 6.8. Launch refuses a running kernel below 6.8 with `Error::RingSetup` (`worker::check_kernel_floor`), since a binary built on a 6.8 host can run on an older kernel. There is no runtime backend selection (it would fight the `CURRENT_DRIVER` raw-pointer thread-local design).
+Ringline has two backends selected at **compile time** by the `has_io_uring` cfg, which `build.rs` emits only when: target is Linux AND the `force-mio` feature is off AND the host kernel is ≥ 6.8. Launch refuses a running kernel below 6.8 with `Error::RingSetup` (`backend::uring::launch::check_kernel_floor`), since a binary built on a 6.8 host can run on an older kernel. There is no runtime backend selection (it would fight the `CURRENT_DRIVER` raw-pointer thread-local design).
 
 Within the io_uring backend, `has_io_uring` selects the driver and `uring_engine` (emitted alongside it) runs that driver on the kernel's io_uring through `UringEngine` (`ringline/src/backend/uring/engine/`). The driver builds an `Sqe` per operation and only the engine encodes it, so only `engine/uring.rs` (and tests) use the `io_uring` crate. `RINGLINE_STUB_ENGINE=1 cargo clippy -p ringline` builds the driver on `StubEngine` instead, which fails at setup; CI's `Clippy (stub engine)` job builds and lints the driver that way. The `io_uring` crate is still a dependency of that build, so no CI job checks that the driver does not use it; review does.
 
