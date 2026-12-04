@@ -504,3 +504,104 @@ pub(crate) trait DriverIo {
         cx: &Context<'_>,
     ) -> Poll<()>;
 }
+
+/// What `worker.rs` asks of the driver this build runs: the steps of
+/// `RinglineBuilder::launch` that differ between drivers, a worker's event
+/// loop, and the `Runtime` methods for registered regions and fixed-buffer
+/// sends.
+///
+/// Associated functions and constants of `backend::ActiveDriver`, so every
+/// call resolves statically. The io_uring driver implements it in
+/// `backend::uring::launch`, the portable driver in
+/// `backend::portable::launch`. On the portable driver the launch steps do
+/// nothing and the region operations report
+/// [`Unsupported`](io::ErrorKind::Unsupported) or their idle value, as listed
+/// on each item.
+pub(crate) trait DriverLaunch {
+    /// Whether `AcceptMode::Merged` takes effect: TCP listeners accept on the
+    /// worker rings, and accepted connections can be parked on another
+    /// worker. False on the portable driver, where a merged-mode config
+    /// accepts as in pool mode.
+    const MERGED_ACCEPT: bool;
+
+    /// Whether connections and the extra file slots live in each worker's
+    /// fixed file table, which the kernel checks against `RLIMIT_NOFILE` per
+    /// table, so that the limit does not scale with the worker count. False
+    /// on the portable driver, whose connections are descriptors held in each
+    /// worker.
+    const PER_TABLE_FILES: bool;
+
+    /// Refuse a running kernel the driver cannot run on. Always `Ok` on the
+    /// portable driver.
+    fn check_kernel() -> Result<(), crate::error::Error>;
+
+    /// Make sure `RLIMIT_MEMLOCK` covers what `workers` workers will charge
+    /// to it, fitting the ring sizes in `config` when the hard limit is too
+    /// low. Runs before the descriptor-limit check, since it can lower
+    /// `max_connections`. Always `Ok` on the portable driver.
+    fn ensure_memlock_limit(
+        config: &mut crate::config::Config,
+        workers: usize,
+    ) -> Result<(), crate::error::Error>;
+
+    /// Before the workers start, with
+    /// [`fixed_buffer_sends`](crate::ConfigBuilder::fixed_buffer_sends) on:
+    /// make room in `RLIMIT_MEMLOCK` for the fixed-buffer send probe, and
+    /// with regions configured run the probe and mark which regions lie in
+    /// base pages only. A no-op on the portable driver.
+    fn prepare_fixed_buffer_sends(config: &mut crate::config::Config, workers: usize);
+
+    /// Build worker `config`'s event loop. `wake` is the worker's
+    /// `WakeSource` and the carrier other threads wake it through; each
+    /// driver uses the half it needs. The portable driver drops `park_rx`
+    /// and `region_rx`, which it never reads.
+    #[allow(clippy::too_many_arguments)]
+    fn new_event_loop<A: crate::runtime::handler::AsyncEventHandler>(
+        config: &crate::config::Config,
+        handler: A,
+        accept_rx: Option<crate::handoff::Receiver<crate::acceptor::AcceptedConn>>,
+        park_rx: Option<crate::handoff::Receiver<crate::park::ParkedFd>>,
+        wake: (crate::wakeup::WakeSource, crate::wakeup::WakeFd),
+        shutdown_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        resolve_rx: Option<crossbeam_channel::Receiver<crate::resolver::ResolveResponse>>,
+        resolve_tx: Option<crossbeam_channel::Sender<crate::resolver::ResolveResponse>>,
+        resolver: Option<std::sync::Arc<crate::resolver::ResolverPool>>,
+        spawn_rx: Option<crossbeam_channel::Receiver<crate::spawner::SpawnResponse>>,
+        spawn_tx: Option<crossbeam_channel::Sender<crate::spawner::SpawnResponse>>,
+        spawner: Option<std::sync::Arc<crate::spawner::SpawnerPool>>,
+        blocking_rx: Option<crossbeam_channel::Receiver<crate::blocking::BlockingResponse>>,
+        blocking_tx: Option<crossbeam_channel::Sender<crate::blocking::BlockingResponse>>,
+        blocking_pool: Option<std::sync::Arc<crate::blocking::BlockingPool>>,
+        region_rx: crate::region_registry::RegionControlRx,
+    ) -> Result<crate::backend::AsyncEventLoop<A>, crate::error::Error>;
+
+    /// The body of `Runtime::register_region`. The portable driver refuses
+    /// it with [`Unsupported`](io::ErrorKind::Unsupported).
+    fn register_region(
+        registrar: &crate::region_registry::RegionRegistrar,
+        fixed_buffer_sends: bool,
+        region: crate::buffer::fixed::MemoryRegion,
+    ) -> io::Result<crate::buffer::fixed::RegionId>;
+
+    /// The body of `Runtime::fixed_buffer_sends`, with the setting
+    /// `enabled`. Always
+    /// [`Unsupported`](crate::FixedBufferSends::Unsupported) on the portable
+    /// driver.
+    fn fixed_buffer_sends(enabled: bool) -> crate::FixedBufferSends;
+
+    /// The body of `Runtime::region_fixed_buffer_sends`, with the setting
+    /// `enabled`. Always `None` on the portable driver, where no region is
+    /// registered.
+    fn region_fixed_buffer_sends(
+        registrar: &crate::region_registry::RegionRegistrar,
+        enabled: bool,
+        id: crate::buffer::fixed::RegionId,
+    ) -> Option<crate::FixedBufferSends>;
+
+    /// The body of `Runtime::unregister_region`. The portable driver refuses
+    /// it with [`Unsupported`](io::ErrorKind::Unsupported).
+    fn unregister_region(
+        registrar: &crate::region_registry::RegionRegistrar,
+        id: crate::buffer::fixed::RegionId,
+    ) -> io::Result<()>;
+}

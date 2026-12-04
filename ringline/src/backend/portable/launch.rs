@@ -1,0 +1,101 @@
+//! The portable driver's launch steps and region operations
+//! ([`DriverLaunch`]). It has no kernel floor, nothing charged to
+//! `RLIMIT_MEMLOCK`, no fixed-buffer sends and no registered regions.
+
+use std::io;
+
+use crate::config::Config;
+use crate::driver_ops::DriverLaunch;
+
+use super::driver::Driver;
+use super::event_loop::AsyncEventLoop;
+
+impl DriverLaunch for Driver {
+    const MERGED_ACCEPT: bool = false;
+    const PER_TABLE_FILES: bool = false;
+
+    fn check_kernel() -> Result<(), crate::error::Error> {
+        Ok(())
+    }
+
+    fn ensure_memlock_limit(
+        _config: &mut Config,
+        _workers: usize,
+    ) -> Result<(), crate::error::Error> {
+        Ok(())
+    }
+
+    fn prepare_fixed_buffer_sends(_config: &mut Config, _workers: usize) {}
+
+    fn new_event_loop<A: crate::runtime::handler::AsyncEventHandler>(
+        config: &Config,
+        handler: A,
+        accept_rx: Option<crate::handoff::Receiver<crate::acceptor::AcceptedConn>>,
+        park_rx: Option<crate::handoff::Receiver<crate::park::ParkedFd>>,
+        wake: (crate::wakeup::WakeSource, crate::wakeup::WakeFd),
+        shutdown_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        resolve_rx: Option<crossbeam_channel::Receiver<crate::resolver::ResolveResponse>>,
+        resolve_tx: Option<crossbeam_channel::Sender<crate::resolver::ResolveResponse>>,
+        resolver: Option<std::sync::Arc<crate::resolver::ResolverPool>>,
+        spawn_rx: Option<crossbeam_channel::Receiver<crate::spawner::SpawnResponse>>,
+        spawn_tx: Option<crossbeam_channel::Sender<crate::spawner::SpawnResponse>>,
+        spawner: Option<std::sync::Arc<crate::spawner::SpawnerPool>>,
+        blocking_rx: Option<crossbeam_channel::Receiver<crate::blocking::BlockingResponse>>,
+        blocking_tx: Option<crossbeam_channel::Sender<crate::blocking::BlockingResponse>>,
+        blocking_pool: Option<std::sync::Arc<crate::blocking::BlockingPool>>,
+        region_rx: crate::region_registry::RegionControlRx,
+    ) -> Result<AsyncEventLoop<A>, crate::error::Error> {
+        drop(region_rx);
+        drop(park_rx);
+        AsyncEventLoop::new(
+            config,
+            handler,
+            accept_rx,
+            wake.1,
+            shutdown_flag,
+            resolve_rx,
+            resolve_tx,
+            resolver,
+            spawn_rx,
+            spawn_tx,
+            spawner,
+            blocking_rx,
+            blocking_tx,
+            blocking_pool,
+        )
+        .map_err(crate::error::Error::Io)
+    }
+
+    fn register_region(
+        _registrar: &crate::region_registry::RegionRegistrar,
+        _fixed_buffer_sends: bool,
+        _region: crate::buffer::fixed::MemoryRegion,
+    ) -> io::Result<crate::buffer::fixed::RegionId> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "register_region requires the io_uring backend",
+        ))
+    }
+
+    fn fixed_buffer_sends(_enabled: bool) -> crate::FixedBufferSends {
+        crate::FixedBufferSends::Unsupported
+    }
+
+    fn region_fixed_buffer_sends(
+        _registrar: &crate::region_registry::RegionRegistrar,
+        _enabled: bool,
+        _id: crate::buffer::fixed::RegionId,
+    ) -> Option<crate::FixedBufferSends> {
+        None
+    }
+
+    fn unregister_region(
+        _registrar: &crate::region_registry::RegionRegistrar,
+        _id: crate::buffer::fixed::RegionId,
+    ) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "unregister_region requires the io_uring backend",
+        ))
+    }
+}
