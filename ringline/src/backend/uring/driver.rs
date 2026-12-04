@@ -3635,7 +3635,7 @@ impl Driver {
             return true;
         };
         let fd_index = sock.fd_index;
-        if ud.tag() == OpTag::SendUdp {
+        if ud.tag() == Some(OpTag::SendUdp) {
             let (ptr, len) = slot.fast_buf;
             self.ring
                 .submit_send_udp(fd_index, ptr as *const u8, len, ud)
