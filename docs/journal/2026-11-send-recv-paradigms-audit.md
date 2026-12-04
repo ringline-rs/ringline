@@ -1265,7 +1265,9 @@ The code path is real; the trigger was not produced.
   `Driver::hangup_rearms`, armed at `hangup_rearm_at`, which is
   `HANGUP_REARM_DELAY` (1 s, a guess) later and bounds the worker's wait
   through `next_deadline`. Tests: `a_hangup_peek_that_finds_nothing_rearms_the_hangup_poll`
-  and `a_cancelled_hangup_peek_arms_nothing`.
+  and `a_cancelled_hangup_peek_arms_nothing`. In SystemsLab experiment 01a23e7d-febe-71a8-3a71-5edd8a4a31b9 (context 01a23e7d-dd46-705e-4dc7-32e99259c42f, Debian 13, Linux 6.12.116, `experiments/completion-results-verify.toml`) the tests
+  pass on io_uring, clippy is clean, and the first test fails with the
+  re-arm removed (M1) and with the deferral removed (M2).
 - **PL2** `handle_recv_msg_udp` returns on `result <= 0`
   (`uring/event_loop.rs:4040–4047`) without returning a selected buffer. A
   unit test dispatching `-EINVAL` with `IORING_CQE_F_BUFFER` and bid 3
@@ -1285,7 +1287,8 @@ The code path is real; the trigger was not produced.
   including an empty one. The handler now returns a reported buffer on any
   `result <= 0`, as `handle_recv_udp` does, so the fix guards against a
   kernel that differs rather than a path seen on mainline. Test:
-  `a_recvmsg_udp_error_returns_its_buffer`.
+  `a_recvmsg_udp_error_returns_its_buffer`, which fails with the fix
+  reverted (M3 in the PL1 run).
 - **PL3** At worker exit `run_shutdown` does not cancel or wait for UDP
   sends: `handle_shutdown_cqe` has no arm for the UDP tags
   (`uring/driver.rs:2788`), the exit condition does not count them
@@ -1362,7 +1365,9 @@ The code path is real; the trigger was not produced.
   was run. `handle_send_msg_zc` now submits the next queued send only for
   `result > 0`; a 0 drains the queue and aborts the connection with
   `WriteZero`, as `handle_send` does. Test:
-  `handle_send_msg_zc_result_zero_closes_the_connection`.
+  `handle_send_msg_zc_result_zero_closes_the_connection`, which fails with
+  the fix reverted (M4 in the PL1 run): the send settles `WriteZero` and
+  the connection stays open.
 - **PL7** On mio a forward keeps reading its source into a sink whose
   write has failed until the close is processed at the end of the loop pass
   (`mio/driver.rs:767–771`; order at `mio/event_loop.rs:374–382`), so bytes
