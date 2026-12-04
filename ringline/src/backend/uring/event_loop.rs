@@ -507,6 +507,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             // submits any re-arm, so a socket that ran out of buffers receives
             // again without another completion to wake the worker.
             self.driver.return_udp_buffers();
+            self.driver.rearm_delayed_udp();
             self.resume_forward_recvs();
             // A task polled in the second pass may have consumed the bytes
             // ahead of a hangup; peek before blocking rather than at the next
@@ -4848,6 +4849,8 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             return;
         }
 
+        // A datagram ends a run of errors (`on_udp_recv_ended`).
+        self.driver.udp_sockets[idx].recv_errors = 0;
         let bid = match cqueue::buffer_select(flags) {
             Some(b) => b,
             None => {
@@ -5017,6 +5020,8 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             return;
         }
 
+        // A datagram ends a run of errors (`on_udp_recv_ended`).
+        self.driver.udp_sockets[idx].recv_errors = 0;
         let bid = match cqueue::buffer_select(flags) {
             Some(b) => b,
             None => {
@@ -7111,6 +7116,95 @@ mod tests {
         assert_eq!(el.driver.udp_provided_bufs[0].free(), free - 1);
         el.driver.return_udp_buffers();
         assert_eq!(el.driver.udp_provided_bufs[0].free(), free);
+    }
+
+    /// A loop with one unconnected UDP socket, and the user_data its
+    /// multishot `recvmsg` re-arm carries.
+    fn udp_rearm_loop() -> (AsyncEventLoop<NoopHandler>, u64) {
+        let mut cfg = test_config();
+        cfg.udp_bind = vec!["127.0.0.1:0".parse().unwrap()];
+        let el = make_test_loop_with_config(cfg);
+        (el, UserData::encode(OpTag::RecvMsgUdp, 0, 0).raw())
+    }
+
+    /// End socket 0's multishot with `errno` and report whether a re-arm
+    /// was pushed at once.
+    fn end_udp_recv(el: &mut AsyncEventLoop<NoopHandler>, ud: u64, errno: i32) -> bool {
+        el.driver.ring.last_pushed = None;
+        el.test_dispatch_cqe(ud, -errno, 0);
+        el.driver
+            .ring
+            .last_pushed
+            .is_some_and(|sqe| sqe.user_data == ud)
+    }
+
+    /// A one-shot ICMP errno ends the multishot and re-arms it at once
+    /// (L9): datagrams may be queued behind it.
+    #[test]
+    fn a_udp_icmp_errno_rearms_at_once() {
+        let (mut el, ud) = udp_rearm_loop();
+        for errno in [libc::ECONNREFUSED, libc::EHOSTUNREACH, libc::EINTR] {
+            assert!(end_udp_recv(&mut el, ud, errno), "errno {errno}");
+            assert!(el.driver.udp_sockets[0].rearm_at.is_none());
+        }
+    }
+
+    /// Any other errno re-arms only after `UDP_RECV_RETRY`, through a
+    /// deadline that bounds the worker's wait (L9).
+    #[test]
+    fn a_udp_einval_rearms_only_after_the_delay() {
+        let (mut el, ud) = udp_rearm_loop();
+        let before = std::time::Instant::now();
+        assert!(!end_udp_recv(&mut el, ud, libc::EINVAL));
+        let at = el.driver.udp_sockets[0].rearm_at.expect("a delay is set");
+        assert!(at >= before + crate::backend::udp_drain::UDP_RECV_RETRY);
+        assert!(el.driver.next_deadline().is_some_and(|d| d <= at));
+        // Not due yet: nothing is pushed.
+        el.driver.ring.last_pushed = None;
+        el.driver.rearm_delayed_udp();
+        assert!(el.driver.ring.last_pushed.is_none());
+        assert_eq!(el.driver.udp_sockets[0].rearm_at, Some(at));
+        // Due: the re-arm is pushed and the delay cleared.
+        el.driver.udp_sockets[0].rearm_at = Some(std::time::Instant::now());
+        el.driver.rearm_delayed_udp();
+        assert!(
+            el.driver
+                .ring
+                .last_pushed
+                .is_some_and(|sqe| sqe.user_data == ud)
+        );
+        assert!(el.driver.udp_sockets[0].rearm_at.is_none());
+    }
+
+    /// `MAX_DRAIN_ERRORS` ends in a row with no datagram between them delay
+    /// the next re-arm, whatever the errno (L9).
+    #[test]
+    fn a_run_of_udp_icmp_ends_delays_the_rearm() {
+        let (mut el, ud) = udp_rearm_loop();
+        for i in 0..crate::backend::udp_drain::MAX_DRAIN_ERRORS {
+            assert!(end_udp_recv(&mut el, ud, libc::ECONNREFUSED), "end {i}");
+        }
+        assert!(!end_udp_recv(&mut el, ud, libc::ECONNREFUSED));
+        assert!(el.driver.udp_sockets[0].rearm_at.is_some());
+        // The delay starts a new run.
+        assert_eq!(el.driver.udp_sockets[0].recv_errors, 0);
+    }
+
+    /// A datagram resets the count of ends in a row (L9).
+    #[test]
+    fn a_udp_datagram_resets_the_run_of_ends() {
+        let (mut el, ud) = udp_rearm_loop();
+        let n = crate::backend::udp_drain::MAX_DRAIN_ERRORS - 1;
+        for _ in 0..n {
+            assert!(end_udp_recv(&mut el, ud, libc::ECONNREFUSED));
+        }
+        // A datagram completion: IORING_CQE_F_BUFFER with bid 3 and
+        // IORING_CQE_F_MORE, so the multishot goes on.
+        el.test_dispatch_cqe(ud, 10, 1 | 2 | (3 << 16));
+        assert_eq!(el.driver.udp_sockets[0].recv_errors, 0);
+        for i in 0..n {
+            assert!(end_udp_recv(&mut el, ud, libc::ECONNREFUSED), "end {i}");
+        }
     }
 
     /// A UDP re-arm that cannot be submitted stays listed, bounds the

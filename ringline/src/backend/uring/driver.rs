@@ -12,6 +12,7 @@ use crate::backend::uring::abi::cqueue;
 use crate::accumulator::AccumulatorTable;
 use crate::backend::ProvidedBufRing;
 use crate::backend::Ring;
+use crate::backend::udp_drain::{DrainAction, UDP_LOG_INTERVAL, UDP_RECV_RETRY, udp_drain_action};
 use crate::buffer::fixed::FixedBufferRegistry;
 use crate::buffer::send_copy::SendCopyPool;
 use crate::buffer::send_slab::InFlightSendSlab;
@@ -77,6 +78,14 @@ pub(crate) struct UdpSocketState {
     /// delivery may carry a `UDP_GRO` control message whose value is the
     /// segment size used to split the coalesced payload back into datagrams.
     pub gro: bool,
+    /// Multishot receives that ended in an error since the last datagram or
+    /// the last delay (`on_udp_recv_ended`).
+    pub recv_errors: u32,
+    /// When to re-arm the receive after an error that delays it; `None`
+    /// when it is armed or waits for buffers.
+    pub rearm_at: Option<std::time::Instant>,
+    /// When an error that delayed the receive was last logged.
+    pub logged_at: Option<std::time::Instant>,
     // ── Send state: fixed-size ring of per-SQE slots + a stack-freelist ──
     pub send_slots: Box<[UdpSendSlot]>,
     pub send_freelist: Vec<u16>,
@@ -1919,6 +1928,7 @@ impl Driver {
             self.merged_accept_retry_at,
             push_retry,
             unix_connect,
+            self.next_udp_rearm(),
         ]
         .into_iter()
         .flatten()
@@ -3432,6 +3442,9 @@ impl Driver {
             gro: udp_gro,
             send_slots: send_slots_box,
             send_freelist,
+            recv_errors: 0,
+            rearm_at: None,
+            logged_at: None,
         })
     }
 
@@ -3590,7 +3603,14 @@ impl Driver {
 
     /// Handle the end of a socket's UDP multishot. `ENOBUFS` waits for a buffer,
     /// because a re-arm on an empty ring returns `ENOBUFS` at once. `ECANCELED`
-    /// is a quiet teardown during shutdown.
+    /// is a quiet teardown during shutdown. Any other errno goes through
+    /// [`udp_drain_action`], as the mio backend's receive errors do: a
+    /// one-shot ICMP errno or `EINTR` re-arms at once, since datagrams may be
+    /// queued behind it, and anything else, or the end of
+    /// [`MAX_DRAIN_ERRORS`] in a row with no datagram between them, re-arms
+    /// after [`UDP_RECV_RETRY`] (`rearm_delayed_udp`). A persistent errno
+    /// such as `EINVAL` would otherwise fail every re-arm and spin the worker.
+    /// The socket is never stopped for good.
     pub(crate) fn on_udp_recv_ended(&mut self, udp_index: u32, errno: i32) {
         match errno {
             libc::ECANCELED => {}
@@ -3598,8 +3618,53 @@ impl Driver {
                 crate::metrics::POOL.increment(crate::metrics::pool::BUFFER_RING_EMPTY);
                 self.udp_awaiting_buffers.push(udp_index);
             }
-            _ => self.rearm_udp_recvmsg(udp_index),
+            _ => {
+                let idx = udp_index as usize;
+                if idx >= self.udp_sockets.len() {
+                    return;
+                }
+                let e = io::Error::from_raw_os_error(errno);
+                let errors = self.udp_sockets[idx].recv_errors;
+                match udp_drain_action(&e, errors) {
+                    DrainAction::Retry | DrainAction::Skip => {
+                        self.udp_sockets[idx].recv_errors = errors + 1;
+                        self.rearm_udp_recvmsg(udp_index);
+                    }
+                    DrainAction::Stop => {
+                        let now = std::time::Instant::now();
+                        let sock = &mut self.udp_sockets[idx];
+                        sock.recv_errors = 0;
+                        sock.rearm_at = Some(now + UDP_RECV_RETRY);
+                        let log = sock.logged_at.is_none_or(|at| now >= at + UDP_LOG_INTERVAL);
+                        if log {
+                            sock.logged_at = Some(now);
+                            log::warn!(
+                                "udp socket {udp_index}: receive ended, next receive in {} ms: {e}",
+                                UDP_RECV_RETRY.as_millis()
+                            );
+                        }
+                        crate::metrics::UDP.increment(crate::metrics::udp::RECV_DELAYED);
+                    }
+                }
+            }
         }
+    }
+
+    /// Re-arm the sockets whose delay after an error (`on_udp_recv_ended`)
+    /// has passed.
+    pub(crate) fn rearm_delayed_udp(&mut self) {
+        let now = std::time::Instant::now();
+        for idx in 0..self.udp_sockets.len() {
+            if self.udp_sockets[idx].rearm_at.is_some_and(|at| at <= now) {
+                self.udp_sockets[idx].rearm_at = None;
+                self.rearm_udp_recvmsg(idx as u32);
+            }
+        }
+    }
+
+    /// The earliest time a delayed UDP re-arm is due; bounds the worker's wait.
+    pub(crate) fn next_udp_rearm(&self) -> Option<std::time::Instant> {
+        self.udp_sockets.iter().filter_map(|u| u.rearm_at).min()
     }
 
     /// Return consumed buffers to their rings, and re-arm the sockets that were
