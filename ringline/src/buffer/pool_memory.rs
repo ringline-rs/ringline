@@ -107,17 +107,11 @@ mod imp {
 pub(crate) use imp::PoolMemory;
 
 impl PoolMemory {
-    /// The whole memory.
-    pub(crate) fn as_slice(&self) -> &[u8] {
-        // SAFETY: `len` bytes at `as_ptr` are mapped (or a dangling pointer
-        // with length zero), and `&self` excludes a writer.
-        unsafe { std::slice::from_raw_parts(self.as_ptr(), self.len()) }
-    }
-
     /// The whole memory, mutably.
     pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
         let len = self.len();
-        // SAFETY: as `as_slice`; `&mut self` makes this the only reference.
+        // SAFETY: `len` bytes at `as_mut_ptr` are mapped (or a dangling pointer
+        // with length zero), and `&mut self` makes this the only reference.
         unsafe { std::slice::from_raw_parts_mut(self.as_mut_ptr(), len) }
     }
 }
