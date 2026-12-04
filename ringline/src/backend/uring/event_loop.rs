@@ -6298,13 +6298,19 @@ mod tests {
         );
     }
 
-    /// The same for a connection that is closing.
+    /// The same for a connection that is closing. `recv_finished` is true
+    /// for a closing connection, so `abort_draining` (a close after a failed
+    /// send, which still reads) leaves the lifecycle check as the only one
+    /// that skips it.
     #[test]
     fn a_deferred_hangup_rearm_skips_a_closing_connection() {
         let mut el = make_test_loop();
         let conn_index = accept_connection(&mut el);
         defer_hangup_rearm(&mut el, conn_index);
-        el.driver.connections.get_mut(conn_index).unwrap().lifecycle = Lifecycle::Closing;
+        let cs = el.driver.connections.get_mut(conn_index).unwrap();
+        cs.lifecycle = Lifecycle::Closing;
+        cs.abort_draining = true;
+        assert!(!cs.recv_finished(), "only the lifecycle check applies");
 
         el.rearm_deferred_hangups_if_due();
         assert!(el.driver.hangup_rearm_at.is_none(), "the re-arm ran");
