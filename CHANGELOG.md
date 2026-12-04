@@ -1864,6 +1864,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `ringline/udp` `op=datagrams_received` did not count it. The mio backend
   and unconnected io_uring sockets delivered it. It is now delivered as an
   empty datagram. In 0.2.0 to 0.6.12. (#1058)
+- On io_uring, a datagram sent on a connected UDP socket that held a
+  pending ICMP error from an earlier datagram (the peer's port was
+  unreachable) was dropped: `send_to` had already returned `Ok`, the send
+  completed with the earlier datagram's errno, and only
+  `ringline/udp` `op=send_errors` counted it. The send is now made once
+  more from its slot, as the mio backend retries its `sendto`, and counts
+  as a send error only if that also fails. In 0.6.12 and earlier. (#PRNUM)
 
 - A connect whose setup failed with an operating-system error resolved to
   an `io::Error` of kind `Other` wrapping a `ringline::Error::Io`. It now
