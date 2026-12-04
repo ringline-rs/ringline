@@ -303,8 +303,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             region_rx,
         )?;
         // On io_uring the recv queue holds kernel ring buffer bids
-        // (`PendingUdpBuf::Kernel`), so each queued datagram pins one
-        // buffer of its socket's provided ring until the task consumes it.
+        // (`PendingUdpBuf::Kernel`), so each queued datagram except a
+        // connected socket's empty one pins one buffer of its socket's
+        // provided ring until the task consumes it.
         // Capacity beyond the ring size is unusable: the ring runs out first.
         // (The mio backend copies into owned buffers and keeps the full
         // configured depth.)
@@ -5016,6 +5017,33 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 self.driver.udp_provided_bufs[idx].on_handout();
                 self.driver.udp_pending_replenish.push((udp_index, bid));
             }
+            if result == 0 {
+                // A connected socket's `RECV` completes with 0 for a
+                // zero-length datagram (an end of the multishot, which
+                // `on_udp_recv_ended` re-arms). Deliver it as the mio backend
+                // does: one empty datagram from the peer, counted.
+                metrics::UDP.increment(metrics::udp::DATAGRAMS_RECEIVED);
+                if let Some(peer) = self.driver.udp_sockets[idx].connected_peer
+                    && idx < self.executor.udp_recv_queues.len()
+                {
+                    if self.executor.udp_recv_queues[idx].len()
+                        >= self.executor.udp_recv_queue_capacity
+                    {
+                        metrics::UDP.increment(metrics::udp::DATAGRAMS_DROPPED);
+                    } else {
+                        self.executor.udp_recv_queues[idx].push_back(
+                            crate::runtime::PendingUdpDatagram {
+                                peer,
+                                buf: crate::runtime::PendingUdpBuf::Owned(Vec::new()),
+                                recv_at: batch_recv_at,
+                                segment_size: 0,
+                                consumed: 0,
+                            },
+                        );
+                        self.executor.wake_udp_recv(udp_index);
+                    }
+                }
+            }
             if !has_more {
                 self.driver.on_udp_recv_ended(udp_index, -result);
             }
@@ -7231,6 +7259,29 @@ mod tests {
         assert!(end_udp_recv(&mut el, ud, 0));
         assert!(el.driver.udp_sockets[0].rearm_at.is_none());
         assert_eq!(el.driver.udp_sockets[0].recv_errors, 0);
+    }
+
+    /// A connected socket's multishot `RECV` completes with 0 for a
+    /// zero-length datagram. The datagram is queued from the peer, and the
+    /// receive re-arms.
+    #[test]
+    fn a_connected_udp_zero_length_datagram_is_queued() {
+        let (mut el, ud) = udp_connected_loop();
+        let peer = el.driver.udp_sockets[0].connected_peer.unwrap();
+        assert!(el.executor.udp_recv_queues[0].is_empty());
+        el.driver.ring.last_pushed = None;
+        el.test_dispatch_cqe(ud, 0, 0);
+        assert_eq!(el.executor.udp_recv_queues[0].len(), 1);
+        let d = &el.executor.udp_recv_queues[0][0];
+        assert_eq!(d.peer, peer);
+        assert!(d.data().is_empty());
+        assert!(
+            el.driver
+                .ring
+                .last_pushed
+                .is_some_and(|sqe| sqe.user_data == ud),
+            "the receive re-arms"
+        );
     }
 
     /// A datagram on a connected socket's multishot `RECV` resets the run

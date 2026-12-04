@@ -1865,7 +1865,9 @@ reading otherwise.
   `sk_err`: the set mio's `udp_drain_action` skips (#1039). An empty
   datagram also ends the multishot (`*finished = err <= 0` in
   `io_recvmsg_multishot`) but with a positive result, which the success
-  path re-arms.
+  path re-arms. A connected socket's `RECV` completes with 0 for an empty
+  datagram; `handle_recv_udp` queues and counts that datagram before
+  `on_udp_recv_ended` re-arms (RINGLINE-45).
 - **L10** `SendGuard` is a safe trait with an obligation the runtime
   depends on (F4). Should it be an `unsafe trait`, which is a breaking
   change, or should the runtime stop depending on the pointer being stable
