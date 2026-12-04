@@ -1807,9 +1807,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   (for example the ClientHello's write meeting a reset from the peer)
   resolved its `ConnectFuture` `ConnectionAborted`, on both backends,
   instead of the send's error; it now resolves with the send's error. In
-  0.6.12; earlier releases not checked. On mio, a send error on a
-  connection that was already closing was also reported to its reader; it
-  no longer is (not in any release). (#1050)
+  0.4.0 to 0.6.12. On mio, a send error on a connection that was already
+  closing was also reported to its reader; it no longer is (not in any
+  release). (#1050)
 
 - A connect whose setup failed with an operating-system error resolved to
   an `io::Error` of kind `Other` wrapping a `ringline::Error::Io`. It now
