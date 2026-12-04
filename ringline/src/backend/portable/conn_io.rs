@@ -21,7 +21,7 @@ use crate::runtime::io::{
 use crate::runtime::waker::pending;
 
 impl ConnCtx {
-    /// See [`RecvHalf::forward_to_conn`].
+    /// See [`RecvHalf::forward_to_conn`](crate::RecvHalf::forward_to_conn).
     pub(crate) fn forward_to<'a>(
         &self,
         sink_index: u32,
@@ -91,12 +91,12 @@ impl ConnCtx {
 
 // ── AsyncSendBuilder (copy-only) ────────────────────────────────────
 impl ConnCtx {
-    /// See [`SendHalf::zero_copy_capped`]: mio has no send slab.
+    /// See [`SendHalf::zero_copy_capped`](crate::SendHalf::zero_copy_capped): mio has no send slab.
     pub(crate) fn zero_copy_capped(&self) -> bool {
         false
     }
 
-    /// See [`SendHalf::send_parts`].
+    /// See [`SendHalf::send_parts`](crate::SendHalf::send_parts).
     pub(crate) fn send_parts(&self) -> AsyncSendBuilder {
         AsyncSendBuilder {
             token: self.id(),
@@ -254,7 +254,7 @@ fn park_forward_waiter(executor: &mut Executor, conn_index: u32) {
     executor.recv_waiters[conn_index as usize] = true;
 }
 
-/// Future returned by [`RecvHalf::forward_to_conn`].
+/// Future returned by [`RecvHalf::forward_to_conn`](crate::RecvHalf::forward_to_conn).
 ///
 /// Parks on the source's recv waiter slot; the event loop resolves it by writing
 /// into `Driver::forward_done` and calling `wake_recv`. Borrows the source and
@@ -491,8 +491,8 @@ impl DriverIo for Driver {
         task: u32,
         cx: &Context<'_>,
     ) -> Poll<io::Result<usize>> {
-        let driver = self;
         use crate::backend::completion_backend::CompletionBackend as _;
+        let driver = self;
         let idx = conn_index as usize;
         if *submitted {
             let read = &mut driver.send_buf_reads[idx];

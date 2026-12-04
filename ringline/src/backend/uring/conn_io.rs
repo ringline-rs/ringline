@@ -95,7 +95,7 @@ impl ConnCtx {
 }
 
 impl ConnCtx {
-    /// See [`SendHalf::zero_copy_capped`].
+    /// See [`SendHalf::zero_copy_capped`](crate::SendHalf::zero_copy_capped).
     pub(crate) fn zero_copy_capped(&self) -> bool {
         try_with_state(|driver, _| {
             driver.connections.generation(self.conn_index) == self.generation
@@ -112,7 +112,7 @@ impl ConnCtx {
         .unwrap_or(false)
     }
 
-    /// See [`SendHalf::send_parts`].
+    /// See [`SendHalf::send_parts`](crate::SendHalf::send_parts).
     pub(crate) fn send_parts(&self) -> AsyncSendBuilder {
         AsyncSendBuilder {
             token: self.id(),
@@ -204,7 +204,7 @@ impl AsyncSendBuilder {
     ///
     /// Awaiting the future parks the task until the kernel signals the send,
     /// which returns control to the event loop so completions are reaped and
-    /// send-pool slots recycled. Awaiting [`yield_now`] is not a substitute:
+    /// send-pool slots recycled. Awaiting [`yield_now`](crate::yield_now) is not a substitute:
     /// the task resumes without waiting for the send to complete.
     ///
     /// With no worker running on the calling thread (a `Drop` that runs when a
@@ -268,7 +268,7 @@ impl AsyncSendBuilder {
     }
 }
 
-/// Future returned by [`RecvHalf::forward_to_conn`]. Borrows the source and sink
+/// Future returned by [`RecvHalf::forward_to_conn`](crate::RecvHalf::forward_to_conn). Borrows the source and sink
 /// halves for its lifetime.
 ///
 /// `!Send`: its connection index names a slot in its worker's table.
@@ -535,6 +535,7 @@ impl DriverIo for Driver {
         forwarded as usize
     }
 
+    #[inline]
     fn forward_recv_buf_zero_copy(
         &mut self,
         executor: &mut Executor,
@@ -685,8 +686,8 @@ impl DriverIo for Driver {
         task: u32,
         cx: &Context<'_>,
     ) -> Poll<io::Result<()>> {
-        let driver = self;
         use crate::handler::{SendPoll, WritableEvent};
+        let driver = self;
         let ci = fut.conn_index as usize;
         let state = &mut driver.send_queues[ci];
         let ours = matches!(state.writable_event, Some((owner, _)) if Some(owner) == fut.task);
@@ -753,12 +754,11 @@ impl DriverIo for Driver {
     fn poll_send_buffer_size(
         &mut self,
         conn_index: u32,
-        generation: u32,
+        _generation: u32,
         submitted: &mut bool,
         task: u32,
         cx: &Context<'_>,
     ) -> Poll<io::Result<usize>> {
-        let _ = generation;
         let driver = self;
         let state = &mut driver.send_queues[conn_index as usize];
         if *submitted {
