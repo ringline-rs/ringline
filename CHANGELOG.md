@@ -1839,7 +1839,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   or reset: when its hangup poll fired and the peek that followed found
   nothing to read (`-EAGAIN`), nothing was armed again. The poll is now
   armed again, at once the first time and after 1 s when the next peek also
-  finds nothing. Not in a release. (#PR)
+  finds nothing. Not in a release. (#1052)
 
 - A connect whose setup failed with an operating-system error resolved to
   an `io::Error` of kind `Other` wrapping a `ringline::Error::Io`. It now

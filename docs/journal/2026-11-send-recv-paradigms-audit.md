@@ -1241,8 +1241,8 @@ The code path is real; the trigger was not produced.
   does, the connection's FIN or reset is not seen until a reader parks
   (R7a).
 
-  Fixed on the RINGLINE-17 branch (2026-12-03, after the f03eb85d
-  reconciliation; PR number to be added when it opens). From the Linux
+  Fixed in #1052 (2026-12-03, after the f03eb85d
+  reconciliation). From the Linux
   source (7.4-rc5, read, not run): the peek is a `MSG_PEEK | MSG_DONTWAIT`
   receive, so `io_recv_prep` sets `REQ_F_NOWAIT` and `io_queue_async`
   completes it with `-EAGAIN` instead of polling (io_uring/net.c,
@@ -1276,7 +1276,7 @@ The code path is real; the trigger was not produced.
   a multishot `recvmsg` was not shown. If it does, each one leaks a buffer
   from the socket's ring (U2a).
 
-  Fixed on the RINGLINE-17 branch (2026-12-03). From the Linux source
+  Fixed in #1052 (2026-12-03). From the Linux source
   (7.4-rc5, read, not run): on mainline an error completion of a multishot
   `recvmsg` carries no buffer. `io_recvmsg` calls `io_kbuf_recycle` on
   every error path before `io_recv_finish`, which clears
@@ -1354,7 +1354,7 @@ The code path is real; the trigger was not produced.
   `:3842–3845` then counts `total_len` as sent and submits the next queued
   send.
 
-  The zero-copy half was fixed on the RINGLINE-17 branch (2026-12-03).
+  The zero-copy half was fixed in #1052 (2026-12-03).
   From the Linux source (7.4-rc5, read, not run): `SEND_ZC` and
   `SENDMSG_ZC`, fixed-buffer or not, complete through `io_sendmsg_zc`
   (a Unix connection's plain `SENDMSG`, which shares the handler, through
@@ -1851,8 +1851,8 @@ reading otherwise.
   without a peer action is kernel behaviour and was not checked.
 
   Checked against the Linux source on 2026-12-03 (7.4-rc5, read, not run)
-  for RINGLINE-17; a proposal went to the owner and no decision is
-  recorded. Errnos that end the multishot with no peer action, and repeat
+  for RINGLINE-17. The owner chose to classify the errnos as mio does
+  (RINGLINE-42). Errnos that end the multishot with no peer action, and repeat
   on every re-arm: `EINVAL` from `io_recvmsg_prep`, `EFAULT` from
   `io_recvmsg_prep_multishot` when a provided buffer is smaller than the
   header, name and control space, `EBADF` or `ENOTSOCK` for a fixed file
@@ -2535,7 +2535,7 @@ findings are unaffected.
 | L6 | Open | `runtime/io.rs:4885–4886` says the policy is open; `connection.rs:73–81` unchanged |
 | L7 | Open | `fail_recv` overwrites the stored error (`runtime/mod.rs:952–958`) |
 | L8 | Documented (#1051); the owner chose no bound | `detach_for_recv` has no bound when the cap is `usize::MAX` (`accumulator.rs:783–787`); mio now reaches it through `arm_recv`. The `ParseResult::NeedAtLeast` and `ConfigBuilder::recv_accumulator_max` rustdoc say so |
-| L9 | Open | `on_udp_recv_ended` re-arms on any errno other than `ECANCELED` or `ENOBUFS` (`backend/uring/driver.rs:3484–3492`) |
+| L9 | Open; the owner chose to classify errnos as mio does (RINGLINE-42) | `on_udp_recv_ended` re-arms on any errno other than `ECANCELED` or `ENOBUFS` (`backend/uring/driver.rs:3484–3492`) |
 | L10 | Fixed, #1016 | 2026-11-24 section |
 | L11 | Open | connected UDP sockets are armed with `RecvUdp` (`backend/uring/driver.rs:3543–3547`) |
 | L12 | Fixed, #1040 | probe before removing; own file removed when the acceptor exits |
