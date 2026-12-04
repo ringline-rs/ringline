@@ -4,7 +4,7 @@
 //! given to it (`MADV_NOHUGEPAGE`) cannot land on allocator heap that outlives
 //! the pool, and so that its pages are zero and non-resident until touched
 //! (a recycled `calloc` allocation is written, and so resident, at once).
-//! Elsewhere (Hermit, which is built without `mmap`) it is a `Vec`.
+//! On Hermit, and any other non-Unix target, it is a `Vec`.
 
 #[cfg(all(unix, not(target_os = "hermit")))]
 mod imp {
