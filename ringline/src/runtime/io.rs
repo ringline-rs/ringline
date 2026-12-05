@@ -741,15 +741,15 @@ impl<T: 'static> Future for BlockingJoinHandle<T> {
 /// The poll does not fire on a close_notify sent without a FIN; the alert is
 /// read when a receive next completes.
 ///
-/// On mio, while no receive is in flight on a plaintext connection, the
-/// runtime asks the socket to report the peer's FIN or reset, or queued
-/// bytes. A FIN or reset with no bytes queued is recorded as a parked read
-/// would record it. Queued bytes stay in the socket until a read parks, and a
-/// FIN or reset behind them is seen when a read reaches it. A TLS connection
-/// on mio receives ciphertext into its TLS engine's buffer and decrypts it
-/// into the accumulator: the receive is armed again after each completion
-/// while the handshake runs, and afterwards when a read parks or the check
-/// above reports queued bytes.
+/// On mio, while no receive is in flight on a connection, the runtime asks
+/// the socket to report the peer's FIN or reset, or queued bytes. On a
+/// plaintext connection a FIN or reset with no bytes queued is recorded as a
+/// parked read would record it; queued bytes stay in the socket until a read
+/// parks, and a FIN or reset behind them is seen when a read reaches it. A
+/// TLS connection on mio receives ciphertext into its TLS engine's buffer and
+/// decrypts it into the accumulator: the receive is armed again after each
+/// completion while the handshake runs, and afterwards when a read parks or
+/// the check reports queued bytes, a FIN or a reset.
 ///
 /// # Concurrency
 ///

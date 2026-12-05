@@ -83,8 +83,8 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     }
 
     /// Whether exit left a read or write (`disk_io_borrowing`) running on a
-    /// pool thread or, with the `ringkern` feature on Hermit, in Ringkern's
-    /// completion ring, which can still use memory the event loop and its
+    /// pool thread, on the ring in a `ringline_uring_backend` build, or, with
+    /// the `ringkern` feature on Hermit, in Ringkern's completion ring, which can still use memory the event loop and its
     /// tasks own; the caller must then leak the event loop (#856).
     pub(crate) fn memory_in_use_at_exit(&self) -> bool {
         self.driver.disk_io_outstanding

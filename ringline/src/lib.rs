@@ -153,8 +153,8 @@
 //!
 //! In this crate's documentation, "on io_uring", "the io_uring backend" and
 //! "io_uring only" mean the io_uring backend's driver, the default Linux
-//! build; a statement
-//! made for it does not hold in the `ringline_uring_backend` build. "On mio"
+//! build; a statement made for it says nothing about the
+//! `ringline_uring_backend` build. "On mio"
 //! and "the mio backend" mean the portable driver, in that build too. A
 //! statement that holds only where the portable driver runs on mio itself
 //! (one about mio's readiness polling, or the system calls it makes) names

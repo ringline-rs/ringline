@@ -445,8 +445,8 @@ pub struct Config {
     /// pool runs the blocking file syscalls (open, pread, pwrite, fsync, stat,
     /// lstat, rename, unlink, mkdir) off the event loop. In a
     /// `ringline_uring_backend` build a read or write of at most
-    /// 0x7fff_f000 bytes on a file registered with the ring runs on the ring
-    /// instead.
+    /// 0x7fff_f000 bytes on a file the backend accepted at open runs on the
+    /// ring instead.
     ///
     /// 0 = no pool. On the mio backend `validate` refuses 0 while `fs` (on by
     /// default) or `direct_io` is set. On io_uring the pool is not used.

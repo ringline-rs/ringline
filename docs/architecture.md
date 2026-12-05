@@ -167,6 +167,12 @@ task-waker scheme are shared. The I/O mechanisms are not:
 | File/direct I/O | Submitted through the ring | Dedicated disk-I/O pool; on Hermit with the `ringkern` feature, reads and writes on a block device are `Read` and `Write` operations, which `MioBackend` runs in Ringkern's completion ring |
 | NVMe and registered regions | Supported | Unsupported |
 
+The Mio column describes `MioBackend`. In a `ringline_uring_backend` build
+the portable driver runs on `UringBackend` instead: its cross-thread wake is
+an eventfd, sockets and files take slots in the ring's fixed file table when
+it has room, and file reads and writes of at most 0x7fff_f000 bytes run on
+the ring.
+
 Mio therefore does not emulate CQEs, provided-buffer rings, fixed files, or
 zero-copy sends. Conversely, the io_uring loop is completion-driven rather
 than a readiness loop. Both backends preserve the same user-visible ordering
