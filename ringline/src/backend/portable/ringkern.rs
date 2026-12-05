@@ -21,9 +21,8 @@
 //!   (contract 4).
 //! - `Writable`: a `POLL` for `POLLOUT`. ring2's `POLL` reports an error
 //!   only as `POLLERR`, with no errno. Ringkern sets `POLLERR` on a stream
-//!   socket that is not listening only when the connection was reset
-//!   (received, sent, or after a retransmission timeout), never connected,
-//!   or its TIME-WAIT expired (smoltcp's `Closed` state does not
+//!   socket that is not listening only when a reset was received or sent,
+//!   the socket never connected, or its TIME-WAIT expired (smoltcp's `Closed` state does not
 //!   tell them apart; `tcp::Socket::ring_poll`). The driver arms `Writable`
 //!   only after its connect completes, so the backend completes it with
 //!   `-ECONNRESET` for `POLLERR`, with `-EPIPE` for `POLLHUP` without it,
@@ -198,9 +197,8 @@ impl Ring2Sys for Kernel {
 
 /// The `Writable` result for the events a `POLL` for `POLLOUT` completed
 /// with: `-ECONNRESET` for `POLLERR`, which Ringkern sets on a stream socket
-/// that is not listening only when the connection was reset (received,
-/// sent, or after a retransmission timeout), never connected, or its
-/// TIME-WAIT expired; `-EPIPE` for `POLLHUP`; 0 for
+/// that is not listening only when a reset was received or sent, the
+/// socket never connected, or its TIME-WAIT expired; `-EPIPE` for `POLLHUP`; 0 for
 /// `POLLOUT`.
 pub(crate) fn writable_result(events: u32) -> i32 {
     if events & RING2_POLLERR != 0 {
@@ -355,7 +353,7 @@ impl<S: Ring2Sys> RingkernBackend<S> {
     /// only for an operation naming it, and none is in flight after a
     /// `drain` that returns 0, so the region's `MemoryRegion` contract
     /// (mapped until the runtime drops) is enough then. An operation `drain`
-    /// leaves outstanding can still transfer into its region after the
+    /// leaves outstanding can still transfer to or from its region after the
     /// runtime drops, as it can into its buffer (contract 8).
     pub(crate) fn with_regions(
         limits: &Limits,
