@@ -1468,10 +1468,10 @@ mod tests {
         let mut h = LoopbackHarness::with_setup(small_sq);
         let mut b = h.setup();
         let mut bufs = vec![[0u8; 8]; N];
-        let mut peers = Vec::new();
-        for (i, buf) in bufs.iter_mut().enumerate() {
-            let (fd, peer) = h.stream(&mut b);
-            peers.push(peer);
+        // The harness's `stream` may submit, so the streams are made first and
+        // the receives pushed with nothing submitted between them.
+        let (fds, mut peers): (Vec<_>, Vec<_>) = (0..N).map(|_| h.stream(&mut b)).unzip();
+        for (i, (buf, &fd)) in bufs.iter_mut().zip(&fds).enumerate() {
             let op = Op::Recv {
                 fd,
                 buf: buf.as_mut_ptr(),
