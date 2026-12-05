@@ -1295,10 +1295,10 @@ impl ConfigBuilder {
     /// [`sqpoll`](Self::sqpoll), which cannot use that flag, the worker
     /// always defers and does not block while a deferred receive is waiting.
     ///
-    /// Defaults to `false`. io_uring only: the io_uring driver honours it,
-    /// and so does the portable driver in a build with
-    /// `--cfg ringline_uring_backend`, which runs it on io_uring. The mio
-    /// backend ignores it.
+    /// Defaults to `false`. The io_uring driver honours it, and so does the
+    /// portable driver in a build with `--cfg ringline_uring_backend`, which
+    /// runs it on io_uring. A build in which the portable driver runs on mio
+    /// itself ignores it.
     pub fn defer_recv_arm(mut self, on: bool) -> Self {
         self.config.defer_recv_arm = on;
         self

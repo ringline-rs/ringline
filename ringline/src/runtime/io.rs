@@ -746,8 +746,10 @@ impl<T: 'static> Future for BlockingJoinHandle<T> {
 /// bytes. A FIN or reset with no bytes queued is recorded as a parked read
 /// would record it. Queued bytes stay in the socket until a read parks, and a
 /// FIN or reset behind them is seen when a read reaches it. A TLS connection
-/// on mio reads its socket, 8 KiB at a time, whenever it is readable, and
-/// decrypts into the accumulator.
+/// on mio receives ciphertext into its TLS engine's buffer and decrypts it
+/// into the accumulator: the receive is armed again after each completion
+/// while the handshake runs, and afterwards when a read parks or the check
+/// above reports queued bytes.
 ///
 /// # Concurrency
 ///
@@ -2188,7 +2190,8 @@ impl RecvHalf {
     /// # The source on mio
     ///
     /// Bytes are read into a queued send on the sink and copied on the way.
-    /// This path exists so that a proxy built on ringline runs without io_uring.
+    /// This path lets a proxy built on ringline run where the io_uring driver
+    /// is not compiled.
     /// The source stops reading once it holds the hold cap of entries awaiting
     /// the sink (`forward_hold_cap`), which closes the source's TCP window rather
     /// than growing the queue without bound, and resumes when the sink drains.
@@ -3135,9 +3138,11 @@ impl SendHalf {
     /// reports only changes, so this also arms a one-shot poll of its own.
     /// After the peer half-closes that poll completes at once, with
     /// `POLLOUT` if the socket is writable then; otherwise it completes when
-    /// the socket becomes writable. On mio it checks the socket with a
-    /// zero-timeout `poll(2)`, and otherwise waits for the connection's next
-    /// event, or for its queue to be written, and checks again.
+    /// the socket becomes writable. On mio it asks the completion backend
+    /// whether the socket is writable (a zero-timeout `poll(2)`, or in a
+    /// `ringline_uring_backend` build an io_uring `POLLOUT` poll), and
+    /// otherwise waits for the connection's next event, or for its queue to
+    /// be written, and asks again.
     ///
     /// Bound the wait: a socket whose peer never reads never reports room,
     /// and no backstop ends the wait. A peer's reset or hangup and the
@@ -4729,8 +4734,9 @@ impl SendCompletion {
     /// is, admitted and not settled. On io_uring that is a send of the
     /// connection that came back short or with `EAGAIN`, including one
     /// that took no byte; on mio a `Send` or `SendV` of the connection
-    /// that found the socket full, or that was submitted before a backend
-    /// wait and was still in flight after it.
+    /// that found the socket full, or, except in a `ringline_uring_backend`
+    /// build, one that was submitted before a backend wait and was still in
+    /// flight after it.
     /// Once true it stays true, and it can be read before the send settles.
     ///
     /// The flag is per connection at the moment of the write: every awaited
