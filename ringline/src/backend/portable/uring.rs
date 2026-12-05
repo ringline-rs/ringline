@@ -1446,8 +1446,8 @@ mod tests {
     contract_tests!(loopback, LoopbackHarness::with_setup(UringBackend::setup));
 
     /// A backend whose submission queue holds 8 entries, fewer than the
-    /// harness's 64 operations in flight, so pushes beyond it go through the
-    /// overflow queue (contract 1).
+    /// harness's 64 operations in flight, so pushes find the queue full and
+    /// the engine submits to make room.
     fn small_sq(limits: &Limits) -> io::Result<UringBackend> {
         let config = Config {
             sq_entries: 8,
@@ -1459,18 +1459,18 @@ mod tests {
 
     contract_tests!(small_sq, LoopbackHarness::with_setup(small_sq));
 
-    /// Receives beyond the submission queue's 8 entries wait in the overflow
-    /// queue, and every one of them reaches the kernel and completes.
+    /// Pushes the ring refuses wait in the overflow queue, and the pushes
+    /// after them queue behind them, so `submit` still succeeds (contract 1).
+    /// The next wait pushes them, and every receive completes.
     #[test]
-    fn operations_beyond_the_submission_queue_wait_in_the_overflow_queue() {
+    fn pushes_the_ring_refuses_wait_in_the_overflow_queue() {
         use crate::backend::completion_backend::contract::Harness;
-        const N: usize = 32;
-        let mut h = LoopbackHarness::with_setup(small_sq);
+        const N: usize = 8;
+        let mut h = LoopbackHarness::with_setup(UringBackend::setup);
         let mut b = h.setup();
-        let mut bufs = vec![[0u8; 8]; N];
-        // The harness's `stream` may submit, so the streams are made first and
-        // the receives pushed with nothing submitted between them.
+        let mut bufs = [[0u8; 8]; N];
         let (fds, mut peers): (Vec<_>, Vec<_>) = (0..N).map(|_| h.stream(&mut b)).unzip();
+        b.ring.force_push_failures(2);
         for (i, (buf, &fd)) in bufs.iter_mut().zip(&fds).enumerate() {
             let op = Op::Recv {
                 fd,
@@ -1481,7 +1481,7 @@ mod tests {
             // completes below.
             unsafe { b.submit(op, i as u64) }.expect("submit");
         }
-        assert!(!b.overflow.is_empty(), "no push overflowed");
+        assert_eq!(b.overflow.len(), N, "the refused push and those after it");
         for p in &mut peers {
             h.peer_write(&mut b, p, b"x");
         }
