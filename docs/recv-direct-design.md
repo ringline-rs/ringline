@@ -424,10 +424,9 @@ its wake callback, which rejects the event unless it is a hangup. That cost
 is not measured.
 
 Before 6.13 the kernel frees removed fixed files in order. A request held
-for a connection's life, such as this poll or the ring path's receive,
-keeps every socket closed after it on the same ring from being freed until
-the request completes. The `shutdown` lead still sends the FIN (Domain
-Invariant 8 in CLAUDE.md).
+for a connection's life, such as this poll, keeps every socket closed
+after it on the same ring from being freed until the request completes.
+The `shutdown` lead still sends the FIN (Domain Invariant 8 in CLAUDE.md).
 
 Arming after the parse means no receive is outstanding while `with_bytes`
 holds the accumulator frozen, so the remainder the parser left can be taken
@@ -492,13 +491,14 @@ incremented. The buffer goes to `recycle_direct`: a buffer of at least
 other is freed.
 
 For a live connection, the arrival is recorded first, while
-`recv_direct_held` still counts the bytes the buffer held. `attach_received` then sets the buffer's
-length to include the received bytes and puts it back as the accumulator's
-buffer, without a copy. Then:
+`recv_direct_held` still counts the bytes the buffer held.
+`attach_received` then sets the buffer's length to include the received
+bytes and puts it back as the accumulator's buffer, without a copy. Then:
 
 - `n > 0`: count the bytes and wake the reader.
 - `0`: the peer's FIN; mark EOF and wake the reader. The connection stays
-  open for its task.
+  open for its task. If an earlier hangup peek stored a socket error
+  (`hangup_error`), the `0` is handled as that error, below.
 - `-ECANCELED` or `-EAGAIN`: wake the reader, which re-arms when it parks
   again.
 - Any other error: mark the read half failed, fail the read with the error,
@@ -509,9 +509,8 @@ buffer, without a copy. Then:
 `with_bytes` freezes the accumulator's contents for the parser
 (`take_frozen`) and leaves the accumulator without a handle to the
 allocation. When the parser consumes everything, the frozen view and the
-parser's values are the only references to it. On the ring path the next
-append allocates a small buffer. On a direct connection the next arm
-reserved a buffer of at least the receive size, so a workload whose
+parser's values are the only references to it. On a direct connection the
+next arm reserved a buffer of at least the receive size, so a workload whose
 receives end at message boundaries allocated and freed 64 KiB per receive.
 
 A direct connection's `with_bytes` therefore keeps the view it consumed whole
@@ -642,8 +641,8 @@ against 0.943 with it (C3).
 
 `detach_for_recv` clamps every receive to `recv_accumulator_max` minus the
 bytes buffered. When the accumulator is full and the parser still needs
-more, the connection is closed, as it is on the ring path (`config.rs`
-documents "The connection is closed if the cap is exceeded").
+more, the connection is closed (`config.rs` documents "The connection is
+closed if the cap is exceeded").
 
 ### Close
 
@@ -665,10 +664,10 @@ the hangup poll. The install waits until neither is armed
 (`drive_park_drains`), and `arm_direct_recv_or_close` refuses to arm while a
 park is pending (`Driver::park_pending`), so a reader that polls again in
 that time stays parked with no receive. Bytes received before the cancel
-withdraw the offer, as on the ring path. The adopting worker arms the
-hangup poll when it installs the connection, and its reader arms a receive
-when it parks. An abandoned park arms the hangup poll again and wakes the
-reader (`rearm_direct_after_park`).
+withdraw the offer. The adopting worker arms the hangup poll when it
+installs the connection, and its reader arms a receive when it parks. An
+abandoned park arms the hangup poll again and wakes the reader
+(`rearm_direct_after_park`).
 
 ### Worker exit
 
@@ -932,7 +931,5 @@ closed or merged without a release.
   the receive is armed (a pipelining client, or a message larger than one
   receive), and its saving beyond loopback (Mechanism,
   "Poll first after an empty socket").
-- How a direct forward compares with the ring forward in throughput and CPU;
-  neither has been measured against the other.
 - Whether a cancelled direct receive can still be in flight when the worker
   exit bound runs out.

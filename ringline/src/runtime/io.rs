@@ -2911,12 +2911,12 @@ impl SendHalf {
     /// send-pool slots (under TLS, encrypts it into them) and pushes the send
     /// to the ring at the call, or queues it behind a send already in flight
     /// on the connection; on mio it copies `data` into the connection's send
-    /// queue, or under TLS encrypts it into a buffer that it queues. It returns a future that resolves
-    /// with `data.len()`
-    /// once this send's last byte has gone to the socket, or with the error
-    /// that ended it. Under TLS that is the plaintext length, not the
-    /// ciphertext's. Each future resolves with its own send's result, so
-    /// several may be awaited at once.
+    /// queue, or under TLS encrypts it into a buffer that it queues. It
+    /// returns a future that resolves with `data.len()` once this send's
+    /// last byte has gone to the socket, or with the error that ended it.
+    /// Under TLS that is the plaintext length, not the ciphertext's. Each
+    /// future resolves with its own send's result, so several may be awaited
+    /// at once.
     ///
     /// Dropping the future does not cancel the send: the bytes still go out
     /// and the result is discarded, so `tx.send(data)?;` sends without
@@ -6058,8 +6058,8 @@ impl UdpRecvHalf {
     /// GRO-coalesced buffer holding several datagrams stays held until then;
     /// the worker returns queued buffers once per loop pass. On mio the
     /// backend has already copied the datagram into a `Vec` (`to_vec()`)
-    /// when it received it, and the callback runs over that copy. Either way, any data the caller wants to
-    /// keep must be copied out inside `f`.
+    /// when it received it, and the callback runs over that copy. Either way,
+    /// any data the caller wants to keep must be copied out inside `f`.
     pub fn with_datagram<F, R>(&mut self, f: F) -> UdpWithDatagramFuture<'_, F, R>
     where
         F: FnMut(&[u8], SocketAddr) -> R + Unpin,

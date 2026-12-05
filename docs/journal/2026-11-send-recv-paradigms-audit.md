@@ -2874,8 +2874,8 @@ No behaviour changed.
 - D15: the `peer_closed` rustdoc states mio's arm rule after #1026.
 - D18: `docs/recv-direct-design.md` (end closes the connection, also in the
   completion list and the hangup test summary; `-EAGAIN`; the multishot
-  reference; TLS
-  provided-ring, `handle_readable`, removed segment readers, `cancel`, the
+  reference and the ring-path comparisons; TLS provided-ring,
+  `handle_readable`, removed segment readers, `cancel`, the
   dropped-forward limitation, the removed provided ring) and
   `docs/recv-arrival-times-design.md` (record sites, `segment_hold`,
   `segment_pinned`, segment readers); two `recv_direct.rs` tests renamed from

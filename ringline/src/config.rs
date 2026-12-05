@@ -1430,9 +1430,10 @@ impl ConfigBuilder {
     /// On io_uring, `slot_size` also sizes TLS records: ciphertext is
     /// encrypted into these same slots. On mio records are not written into
     /// slots, but the slot-size check below still applies. One whole
-    /// worst-case record is `F + 29` bytes, where `F` is rustls' `max_fragment_size` minus its 5-byte header (16384 by default)
-    /// and 29 is the header plus the TLS 1.2 GCM nonce and tag, so 16413 bytes
-    /// at the default fragment size. The unbuffered TLS engine (the default)
+    /// worst-case record is `F + 29` bytes, where `F` is rustls'
+    /// `max_fragment_size` minus its 5-byte header (16384 by default) and 29
+    /// is the header plus the TLS 1.2 GCM nonce and tag, so 16413 bytes at
+    /// the default fragment size. The unbuffered TLS engine (the default)
     /// cannot split a record across slots, so a `slot_size` smaller than one
     /// whole record for any configured TLS config is rejected:
     /// [`ConfigBuilder::build`] checks the server and client configs, and
