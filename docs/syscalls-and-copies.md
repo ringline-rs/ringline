@@ -106,8 +106,8 @@ The fallback loop (`ringline/src/backend/portable/event_loop.rs`) is the
 epoll-shaped design the primer models, with the mitigations a careful epoll
 loop can apply. The counts below are for the loop on `MioBackend`. A
 `ringline_uring_backend` build runs the same loop on `UringBackend`
-(`backend/portable/uring.rs`), which submits its receives, sends and connects
-to io_uring; that build is not counted here.
+(`backend/portable/uring.rs`), which submits its stream receives, sends and
+connects to io_uring; that build is not counted here.
 
 | Step | Syscalls | Mechanism |
 |---|---:|---|

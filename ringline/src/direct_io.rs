@@ -18,8 +18,8 @@
 //! `fsync` on the disk-I/O pool, with `F_NOCACHE` set after the open in place
 //! of `O_DIRECT` on macOS. In a `ringline_uring_backend` build a read or
 //! write of at most 0x7fff_f000 bytes is an `IORING_OP_READ` or
-//! `IORING_OP_WRITE` on the worker's ring instead of a `pread` or `pwrite`. Nothing blocks the worker thread. The operations
-//! behave as the [`fs`](crate::fs) functions of the same names do: a dropped
+//! `IORING_OP_WRITE` on the worker's ring instead of a `pread` or `pwrite`.
+//! Nothing blocks the worker thread. The operations behave as the [`fs`](crate::fs) functions of the same names do: a dropped
 //! future keeps its buffer until the kernel is done with it, reads and writes
 //! are independent of each other, and [`fsync`] waits for the writes
 //! submitted before it on the same handle (see the `fs` module docs for

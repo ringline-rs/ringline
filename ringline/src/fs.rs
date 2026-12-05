@@ -110,8 +110,8 @@
 //! it.
 //!
 //! On the mio backend, file I/O that runs on the disk-I/O pool does not delay
-//! a close. In a `ringline_uring_backend` build reads and writes run on the
-//! worker's ring, and a connection close submits an `ASYNC_CANCEL` of the
+//! a close. In a `ringline_uring_backend` build reads and writes of at most
+//! 0x7fff_f000 bytes run on the worker's ring, and a connection close submits an `ASYNC_CANCEL` of the
 //! connection's own requests, then calls `shutdown(2)` (before Linux 6.13)
 //! and `close(2)` directly.
 
