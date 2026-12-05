@@ -284,13 +284,15 @@ primitives; their READMEs carry the full per-path tables. The shape:
 - **Receive is zero-copy except around a put-back remainder.** Both use
   `with_bytes` with `Bytes`-based parsers (`resp-proto`, `memcache-proto`);
   returned values are refcounted slices into the accumulator. When
-  `with_bytes` puts back a remainder (an incomplete reply at the end of a
-  receive), on TLS the plaintext appended behind it is copied when the
-  remainder is merged, and the remainder too while a returned value or
-  another `Bytes` from the same receive is alive. On plaintext, received
-  bytes are not copied, but a remainder that shares its allocation with a
-  live `Bytes` is copied twice before the next receive (the `with_bytes` row
-  in the receive table above).
+  `with_bytes` puts back a remainder (on plaintext, an incomplete reply at
+  the end of a receive; on TLS, any unparsed replies), on TLS the plaintext
+  appended behind it is copied when the remainder is merged, and the
+  remainder too while a returned value or another `Bytes` from the same
+  receive is alive. On plaintext, received bytes are not copied; a remainder
+  is copied once when the accumulator grows for a longer message (the
+  plaintext receive rows), and a remainder that shares its allocation with a
+  live `Bytes` is copied twice before the next receive, once if `realloc`
+  extends in place (the `with_bytes` row in the receive table above).
 - **The command envelope always costs one copy.** Commands are encoded into a
   *reused* scratch buffer (no per-op allocation) and copied into the send
   pool — as are all fired commands coalesced into a batch
