@@ -1333,6 +1333,13 @@ pub(crate) struct ParkInFlight {
     pub generation: u32,
 }
 
+/// How long a worker with a pending park drain waits per loop iteration. A
+/// drain counts down `PARK_DRAIN_TICKS` iterations while it is not ready, so
+/// on an idle worker it is abandoned after about 64 ms whatever
+/// `tick_timeout_us` is. A zero bound would run those iterations back to
+/// back, at full CPU, and give a handler microseconds to re-offer.
+pub(crate) const PARK_DRAIN_POLL: std::time::Duration = std::time::Duration::from_millis(1);
+
 /// A park whose recv-cancel is out, waiting for the handler to re-offer.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ParkDrain {
@@ -1970,7 +1977,8 @@ impl Driver {
     /// waiting for its sends to drain, the next run of the send backstop, the
     /// deferred hangup poll re-arms (`hangup_rearm_at`), the earliest connect
     /// deadline, the end of a merged accept's backoff
-    /// (`merged_accept_retry_at`), the next retry of a refused push
+    /// (`merged_accept_retry_at`), `PARK_DRAIN_POLL` from now while a park
+    /// drain is pending (`park_drain_pending`), the next retry of a refused push
     /// (`push_retry`: the next retry, or now until a retry has been
     /// refused), the next push of a connect whose push the ring refused or
     /// that a full Unix backlog refused (`connect_retries`), and the earliest
@@ -1991,7 +1999,13 @@ impl Driver {
             })
             .min();
         let unix_connect = self.connect_retries.iter().filter_map(|r| r.next_at).min();
+        // A park drain counts down one of its `PARK_DRAIN_TICKS` per loop
+        // iteration, so on an idle worker this bound sets how long the drain
+        // lasts.
+        let park_drain = (!self.park_drain_pending.is_empty())
+            .then(|| std::time::Instant::now() + PARK_DRAIN_POLL);
         [
+            park_drain,
             self.handshake_deadlines.next_deadline(),
             close,
             self.send_backstop_at,
