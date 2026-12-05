@@ -187,13 +187,13 @@ count; zero-copy send is the exception the ZC rows note.
 | Kernel → TLS engine buffer (TLS, mio) | 0 | The `recv()` `MioBackend` makes for a `Recv` of ciphertext (an `IORING_OP_RECV` in a `ringline_uring_backend` build): into the unbuffered engine's `CiphertextBuf`, or with `tls-buffered` into a worker buffer that `read_tls` reads (the TLS receive rows). On Hermit, bytes a `Hangup` read take two more copies, as in the plaintext row. |
 | Kernel → `RecvAccumulator` (plaintext) | 0 | A one-shot receive into the accumulator's free space, armed when a read parks: a `RECV` on io_uring, a `recv()` `MioBackend` makes for its `Recv` (an `IORING_OP_RECV` in a `ringline_uring_backend` build). Growing the accumulator for a longer message can copy the part already received (`docs/recv-direct-design.md`). On Hermit, bytes a `Hangup` read (`MioBackend`'s staging) take two more copies: into a buffer allocated for the connection, and from it into the accumulator; the `Recv` that takes them makes no system call. |
 | Accumulator → `with_data(\|&[u8]\|)` | 0 borrowed | The parser sees a borrowed slice and must copy anything it keeps. When the parser stops at an incomplete message, or `with_data` parks with nothing buffered, the accumulator moves the buffered start of the message (at most a quarter of the capacity it has grown to) to the front of its allocation (`compact_at_message_start`), so that `append` does not move most of a message longer than one `append` (a TLS record's plaintext on a TLS connection) once it reaches the end of the allocation. Bytes moved per plaintext byte over TLS: about 0.01 for 64 KiB messages answered one at a time (`tls_recv_compaction_rr`, both backends), 0.25–0.5 for pipelined 64 KiB frames on io_uring (`tls_recv_compaction`). |
-| Accumulator → `with_bytes(\|Bytes\|)` | 0 | `BytesMut::freeze()` and `Bytes::slice()` are O(1) refcount operations; parsed values are refcounted sub-slices that stay valid after the accumulator advances. |
+| Accumulator → `with_bytes(\|Bytes\|)` | 0, + conditional | `BytesMut::freeze()` and `Bytes::slice()` are O(1) refcount operations. Copies happen later, when a remainder that `put_back` holds is made mutable again. When bytes were appended behind the remainder (TLS plaintext drained into the accumulator, for example), `unfreeze` merges them, called from `data()`, `take_frozen` or `reclaim`: if the remainder is the only reference to its allocation, it copies the `buf.len()` appended bytes, and moves the remainder too when the allocation lacks room for them and the reserve target; if another `Bytes` references the allocation (a slice the parser kept, or a forward's chunk), it copies `rem.len() + buf.len()`. With nothing appended, `detach_for_recv` calls `reclaim` before a receive: if another `Bytes` references the allocation, `reclaim` copies `rem.len()` bytes into a buffer of exactly that size (`detach_for_recv` clears the reserve target first), which `detach_for_recv` then always grows, copying them again unless it grows with `reserve` and `realloc` extends the allocation in place; otherwise `reclaim` copies nothing. `prepend`, called only on io_uring's forward error path, copies the remainder (`rem.len()`, through `unfreeze`) and then the chunk and the remainder again (`chunk.len() + rem.len()`). |
 | TLS receive, unbuffered engine (default) | +1 | The receive writes ciphertext into `CiphertextBuf`. rustls decrypts in place there, and `ReadTraffic::next_record` lends the record from `CiphertextBuf` (ringline-tls 0.1.1, either TLS version); ringline copies it into the accumulator. `CiphertextBuf::make_room` also moves ciphertext: it calls `compact`, which moves the unprocessed bytes to the front of the buffer, when the tail has no room for the next receive and those bytes are no longer than the bytes processed ahead of them. Otherwise it grows the buffer. Measured on io_uring with the default 32 KiB `recv_direct_region`, at 16 KiB records and 64 KiB messages. The buffer starts at 32 KiB and had grown to 64 KiB. `compact` moved 0.25× the ciphertext received when messages were answered one at a time and 0.17–0.29× when pipelined. `tls_recv_compaction*` do not cover these figures. In a `bench-server --tls` echo on io_uring, at 64 KiB messages (256 connections, 30,000 messages/s) and 1 MiB messages (64 connections, 2,000 messages/s), samples with `make_room` on the stack, mostly its memmove, were about 0.7% of the server process's on-CPU samples (user and kernel). On mio the cost is not measured. Neither backend is measured at 1 KiB records. |
 | TLS receive, buffered engine (`tls-buffered`) | +3 | Ciphertext is copied into rustls' deframer buffer (`read_tls`); rustls decrypts in place and copies each record's plaintext into a new `Vec` (`take_received_plaintext`, one allocation per record); `drain_tls_plaintext` copies it into the accumulator. `DeframerVecBuffer::discard` also memmoves the ciphertext behind each processed record: measured 0.12× the payload at 16 KiB records, 2.3× at 1 KiB. |
 
 `with_data` vs `with_bytes` is the single biggest receive-side copy decision a
 client makes: `with_bytes` plus a `Bytes`-aware parser makes value extraction
-fully zero-copy.
+zero-copy, apart from the remainder copies in its row.
 
 ### Send path
 
@@ -284,9 +284,18 @@ server side and TLS 1.2 are from the code). `note_copied` counts only ringline's
 The client crates (`ringline-redis`, `ringline-memcache`) compose these
 primitives; their READMEs carry the full per-path tables. The shape:
 
-- **Receive is fully zero-copy.** Both use `with_bytes` with `Bytes`-based
-  parsers (`resp-proto`, `memcache-proto`); returned values are refcounted
-  slices into the accumulator.
+- **Receive is zero-copy except around a put-back remainder.** Both use
+  `with_bytes` with `Bytes`-based parsers (`resp-proto`, `memcache-proto`);
+  returned values are refcounted slices into the accumulator. When
+  `with_bytes` puts back a remainder (on plaintext, an incomplete reply at
+  the end of a receive; on TLS, any unparsed replies), on TLS the plaintext
+  appended behind it is copied when the remainder is merged, and the
+  remainder too while a returned value or another `Bytes` from the same
+  receive is alive. On plaintext, received bytes are not copied; a remainder
+  is copied once when the accumulator grows for a longer message (the
+  plaintext receive rows), and a remainder that shares its allocation with a
+  live `Bytes` is copied twice before the next receive, once if `realloc`
+  extends in place (the `with_bytes` row in the receive table above).
 - **The command envelope always costs one copy.** Commands are encoded into a
   *reused* scratch buffer (no per-op allocation) and copied into the send
   pool — as are all fired commands coalesced into a batch
