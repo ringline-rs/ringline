@@ -470,9 +470,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             // older entry finds the flag clear.
             self.driver.backend_conns[idx].recv_deferred = false;
             if !self.executor.recv_waiters[idx] {
-                // Nothing is armed now, and `arm_hangups` skipped this
-                // connection while its receive was deferred, so queue it
-                // for a `Hangup` before the next wait.
+                // `arm_hangups` skipped this connection while its receive
+                // was deferred, so queue it again: if nothing else is armed
+                // by the next wait, it gets a `Hangup`.
                 self.driver.queue_recv_idle(conn_index);
                 continue;
             }
@@ -5099,6 +5099,31 @@ mod tests {
         assert!(el.driver.deferred_recv_arms.is_empty(), "not armed");
         assert!(!el.driver.backend_conns[idx].recv_deferred);
         assert_ne!(el.driver.backend_conns[idx].arm, RecvArm::Idle);
+    }
+
+    /// A deferred receive whose reader stopped waiting before it was armed
+    /// leaves the connection queued for a `Hangup`, so a peer that leaves is
+    /// still seen.
+    #[test]
+    fn a_dropped_deferred_recv_arms_a_hangup() {
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, _client) = attach_conn(&mut el.driver);
+        let idx = conn_index as usize;
+        let generation = el.driver.connections.generation(conn_index);
+        el.driver.backend_conns[idx].recv_deferred = true;
+        el.driver
+            .deferred_recv_arms
+            .push((conn_index, generation, None));
+        // The wait's `arm_hangups` takes the connection off `recv_idle` and
+        // arms nothing, since its receive is deferred.
+        el.driver.arm_hangups();
+        assert_eq!(el.driver.backend_conns[idx].arm, RecvArm::Idle);
+        el.executor.recv_waiters[idx] = false;
+        el.arm_deferred_recvs();
+        assert!(!el.driver.backend_conns[idx].recv_deferred);
+        el.driver.arm_hangups();
+        assert_eq!(el.driver.backend_conns[idx].arm, RecvArm::Hangup);
     }
 
     /// `abort` wakes a gate waiting in another task: with no event on the

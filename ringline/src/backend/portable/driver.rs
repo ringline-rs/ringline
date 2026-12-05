@@ -989,7 +989,8 @@ impl Driver {
         if raw < 0 {
             return;
         }
-        // SAFETY: `dup` returned a new descriptor that nothing else owns.
+        // SAFETY: `dup` or `fcntl` returned a new descriptor that nothing
+        // else owns.
         let dup = unsafe { <OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(raw) };
         let Ok(mio_fd) = self.backend.register(dup, FdKind::File) else {
             return;

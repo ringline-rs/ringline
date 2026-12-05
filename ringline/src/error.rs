@@ -55,7 +55,10 @@ pub enum Error {
     /// The backend is chosen at build time by `build.rs` (Linux 6.8+ host
     /// gets io_uring); the only opt-out is the `force-mio` cargo feature,
     /// e.g. `cargo build --features ringline/force-mio` from a dependent
-    /// crate. There is no runtime fallback.
+    /// crate. There is no runtime fallback. In the opt-in
+    /// `--cfg ringline_uring_backend` build, a ring the kernel refuses at
+    /// worker setup is reported as [`Error::Io`] with the same message; the
+    /// kernel-floor check still returns this variant.
     #[error("ring setup: {0}")]
     RingSetup(String),
 
