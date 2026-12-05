@@ -44,6 +44,8 @@
 //!   earlier request on any fixed file, so a graceful close first calls
 //!   `shutdown(SHUT_RDWR)` to send the FIN, and a reset first disconnects
 //!   the socket (`connect` to `AF_UNSPEC`), which sends the reset at once.
+//!   A file's `Close` cancels nothing: its reads, writes and fsyncs complete
+//!   on the open file first, as on `MioBackend`.
 //!
 //! A full submission queue never reaches the driver: an operation the
 //! engine cannot take waits in an overflow queue, pushed again before each
