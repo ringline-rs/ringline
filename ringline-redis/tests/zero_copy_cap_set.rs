@@ -1,9 +1,14 @@
 //! `set_with_guard` on a connection at ringline's `zero_copy_hold_cap` sends
 //! its value as a copy.
 //!
-//! Linux io_uring only (not `force-mio`): on mio a guard is copied and takes
-//! no send slab entry, so the connection never reaches the cap.
-#![cfg(all(target_os = "linux", not(feature = "force-mio")))]
+//! Linux io_uring only (not `force-mio`, and not the portable driver that
+//! `--cfg ringline_uring_backend` builds): on those a guard is copied and
+//! takes no send slab entry, so the connection never reaches the cap.
+#![cfg(all(
+    target_os = "linux",
+    not(feature = "force-mio"),
+    not(ringline_uring_backend)
+))]
 
 mod common;
 

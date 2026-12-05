@@ -1444,4 +1444,55 @@ mod tests {
     use crate::backend::portable::mio::tests::LoopbackHarness;
 
     contract_tests!(loopback, LoopbackHarness::with_setup(UringBackend::setup));
+
+    /// A backend whose submission queue holds 8 entries, fewer than the
+    /// harness's 64 operations in flight, so pushes beyond it go through the
+    /// overflow queue (contract 1).
+    fn small_sq(limits: &Limits) -> io::Result<UringBackend> {
+        let config = Config {
+            sq_entries: 8,
+            cq_entries: 16,
+            ..Config::default()
+        };
+        UringBackend::for_worker(&config, limits)
+    }
+
+    contract_tests!(small_sq, LoopbackHarness::with_setup(small_sq));
+
+    /// Receives beyond the submission queue's 8 entries wait in the overflow
+    /// queue, and every one of them reaches the kernel and completes.
+    #[test]
+    fn operations_beyond_the_submission_queue_wait_in_the_overflow_queue() {
+        use crate::backend::completion_backend::contract::Harness;
+        const N: usize = 32;
+        let mut h = LoopbackHarness::with_setup(small_sq);
+        let mut b = h.setup();
+        let mut bufs = vec![[0u8; 8]; N];
+        let mut peers = Vec::new();
+        for (i, buf) in bufs.iter_mut().enumerate() {
+            let (fd, peer) = h.stream(&mut b);
+            peers.push(peer);
+            let op = Op::Recv {
+                fd,
+                buf: buf.as_mut_ptr(),
+                len: 8,
+            };
+            // SAFETY: `bufs` outlives the backend's use of it: every receive
+            // completes below.
+            unsafe { b.submit(op, i as u64) }.expect("submit");
+        }
+        assert!(!b.overflow.is_empty(), "no push overflowed");
+        for p in &mut peers {
+            h.peer_write(&mut b, p, b"x");
+        }
+        let mut out = Vec::new();
+        let end = Instant::now() + Duration::from_secs(10);
+        while out.len() < N && Instant::now() < end {
+            b.wait(&mut out, Some(Duration::from_millis(100)))
+                .expect("wait");
+        }
+        assert_eq!(out.len(), N, "{out:?}");
+        assert!(out.iter().all(|c| c.result == 1), "{out:?}");
+        assert!(b.overflow.is_empty());
+    }
 }

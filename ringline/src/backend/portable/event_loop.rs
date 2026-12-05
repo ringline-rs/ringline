@@ -296,23 +296,12 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             // event, and a released timer no longer sets the timeout.
             crate::fs::release_orphans(&mut self.driver, &mut self.executor);
             self.executor.collect_wakeups();
-            let mut timeout = if self.executor.ready_queue.is_empty() {
+            let timeout = if self.executor.ready_queue.is_empty() {
                 self.compute_poll_timeout()
             } else {
                 Some(Duration::ZERO)
             };
-            // Under `defer_recv_arm`, a wait with no completion pending would
-            // block, so the deferred receives are armed now and this wait
-            // submits them. Otherwise the wait does not block, and they are
-            // armed after it.
-            if !self.driver.deferred_recv_arms.is_empty() {
-                if timeout != Some(Duration::ZERO) && !self.driver.backend.completion_pending() {
-                    self.arm_deferred_recvs();
-                }
-                if !self.driver.deferred_recv_arms.is_empty() {
-                    timeout = Some(Duration::ZERO);
-                }
-            }
+            let timeout = self.arm_deferred_recvs_before_wait(timeout);
 
             // 3. and 4. Submit queued sends, wait for completions and for
             // the events of the driver's own sources, and handle them. The
@@ -440,6 +429,24 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             if self.wait_for_io(Some(Duration::ZERO)).is_err() {
                 break;
             }
+        }
+    }
+
+    /// Under `defer_recv_arm`, a wait with no completion pending would block,
+    /// so the deferred receives are armed now and the wait submits them.
+    /// Otherwise the wait does not block, and they are armed after it.
+    /// Returns the wait's timeout: zero while receives stay deferred.
+    fn arm_deferred_recvs_before_wait(&mut self, timeout: Option<Duration>) -> Option<Duration> {
+        if self.driver.deferred_recv_arms.is_empty() {
+            return timeout;
+        }
+        if timeout != Some(Duration::ZERO) && !self.driver.backend.completion_pending() {
+            self.arm_deferred_recvs();
+        }
+        if self.driver.deferred_recv_arms.is_empty() {
+            timeout
+        } else {
+            Some(Duration::ZERO)
         }
     }
 
@@ -5032,6 +5039,63 @@ mod tests {
             el.driver.next_udp_retry().is_some(),
             "a run past the cap re-armed at once"
         );
+    }
+
+    /// Over io_uring with `defer_recv_arm`, a deferred receive stays deferred
+    /// while the backend holds a completion, and the wait does not block; once
+    /// no completion is pending it is armed before the wait.
+    #[cfg(uring_engine_only)]
+    #[test]
+    fn a_deferred_recv_waits_while_a_completion_is_pending() {
+        let mut config = test_config();
+        config.defer_recv_arm = true;
+        let (mut el, _wake) = test_loop(&config);
+        assert!(
+            el.driver.defer_recv_arm,
+            "the backend reports DEFER_RECV_ARM"
+        );
+        let (conn_index, _client) = attach_conn(&mut el.driver);
+        let idx = conn_index as usize;
+        let generation = el.driver.connections.generation(conn_index);
+        el.driver.backend_conns[idx].recv_deferred = true;
+        el.driver
+            .deferred_recv_arms
+            .push((conn_index, generation, None));
+        el.executor.recv_waiters[idx] = true;
+        let mut out = Vec::new();
+        el.driver.backend.poll(&mut out).expect("poll");
+
+        // A socket option completes at submit, so its completion is pending.
+        let fd = el.driver.backend_conns[idx].fd.expect("attached");
+        let op = Op::SockOpt {
+            fd,
+            level: libc::SOL_SOCKET,
+            name: libc::SO_SNDBUF,
+        };
+        // SAFETY: the operation names no memory.
+        unsafe {
+            el.driver
+                .backend
+                .submit(op, encode_user_data(UD_CLOSE, 0, 0))
+        }
+        .expect("submit");
+        assert!(el.driver.backend.completion_pending());
+        let wait = Some(Duration::from_secs(1));
+        assert_eq!(
+            el.arm_deferred_recvs_before_wait(wait),
+            Some(Duration::ZERO),
+            "the wait blocks with a receive deferred"
+        );
+        assert_eq!(el.driver.deferred_recv_arms.len(), 1, "armed early");
+        assert!(el.driver.backend_conns[idx].recv_deferred);
+
+        out.clear();
+        el.driver.backend.poll(&mut out).expect("poll");
+        assert!(!el.driver.backend.completion_pending());
+        assert_eq!(el.arm_deferred_recvs_before_wait(wait), wait);
+        assert!(el.driver.deferred_recv_arms.is_empty(), "not armed");
+        assert!(!el.driver.backend_conns[idx].recv_deferred);
+        assert_ne!(el.driver.backend_conns[idx].arm, RecvArm::Idle);
     }
 
     /// `abort` wakes a gate waiting in another task: with no event on the

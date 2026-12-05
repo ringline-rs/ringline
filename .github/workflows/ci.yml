@@ -81,6 +81,21 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --locked -p ringline --all-targets -- -D warnings
 
+  clippy-uring-backend:
+    # The portable driver on UringBackend (`--cfg ringline_uring_backend`).
+    name: Clippy (portable driver on io_uring)
+    runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: --cfg ringline_uring_backend
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo clippy --locked --workspace --exclude ringline-bench --all-targets -- -D warnings
+
   clippy-macos:
     name: Clippy (macOS)
     runs-on: macos-latest
@@ -397,6 +412,26 @@ jobs:
           cargo nextest run --locked --workspace --profile ci --features tls-buffered
           cargo test --locked --workspace --doc --features tls-buffered
           cargo nextest run --locked --workspace --profile ci --features tls-buffered,force-mio
+
+  test-uring-backend:
+    # The full suite on the portable driver over UringBackend
+    # (`--cfg ringline_uring_backend`). The memory limit is lifted for the
+    # same reason as in Test.
+    name: Test (portable driver on io_uring)
+    runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: --cfg ringline_uring_backend
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@cargo-nextest
+      - run: |
+          sudo prlimit --pid $$ --memlock=unlimited:unlimited
+          test "$(cargo run --locked -q -p ringline-bench --bin bench-server -- --print-backend)" = portable-io_uring
+          cargo nextest run --locked --workspace --profile ci
+          cargo test --locked --workspace --doc
+          cargo nextest run --locked -p ringline --profile ci
 
   test-macos:
     name: Test (macOS)

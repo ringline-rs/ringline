@@ -720,8 +720,9 @@ pub(crate) struct Driver {
 }
 
 impl Driver {
-    /// At worker exit: first wait for the reads and writes in flight on the
-    /// backend (`drain_backend_disk_at_exit`, up to its own bound). Then
+    /// At worker exit: first cancel, where the backend can, and wait for the
+    /// reads and writes in flight on the backend (`drain_backend_disk_at_exit`,
+    /// up to its own bound). Then
     /// tell the disk-I/O pool to answer the requests it has
     /// not started with `-ECANCELED`, then wait up to [`DISK_IO_EXIT_BOUND`]
     /// for the started ones that use a caller's buffer (`disk_io_borrowing`).
@@ -761,12 +762,24 @@ impl Driver {
         self.disk_io_outstanding |= !wait.is_empty();
     }
 
-    /// At worker exit: wait for the backend's reads and writes in flight
-    /// ([`UD_DISK`]), which use a caller's buffer, until none is left or
+    /// At worker exit: cancel the backend's reads and writes in flight
+    /// ([`UD_DISK`]) where it can (`Caps::CANCEL`), then wait for them, since
+    /// they use a caller's buffer, until none is left or
     /// [`DISK_IO_EXIT_BOUND`] has passed. Every other completion that
     /// arrives meanwhile is dropped: no task is polled again. Sets
     /// `disk_io_outstanding` if one is still running.
     fn drain_backend_disk_at_exit(&mut self) {
+        if self.backend.caps().contains(Caps::CANCEL) {
+            let in_flight: Vec<(u32, BackendFd)> = self
+                .disk_slots
+                .iter()
+                .enumerate()
+                .filter_map(|(slot, d)| d.map(|(_, fd)| (slot as u32, fd)))
+                .collect();
+            for (slot, fd) in in_flight {
+                self.cancel_disk_slot(slot, fd);
+            }
+        }
         let deadline = std::time::Instant::now() + DISK_IO_EXIT_BOUND;
         let mut done = Vec::new();
         while self.disk_slots_free.len() < self.disk_slots.len() {
@@ -814,7 +827,12 @@ impl Driver {
         else {
             return;
         };
-        let target = encode_user_data(UD_DISK, 0, slot as u32);
+        self.cancel_disk_slot(slot as u32, fd);
+    }
+
+    /// Submit a `Cancel` of the file operation in `disk_slots[slot]`, on `fd`.
+    fn cancel_disk_slot(&mut self, slot: u32, fd: BackendFd) {
+        let target = encode_user_data(UD_DISK, 0, slot);
         // SAFETY: the operation names no memory.
         let _ = unsafe {
             self.backend

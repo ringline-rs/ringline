@@ -26,16 +26,20 @@ ref = "ff5423b9"
 repo = "https://github.com/ringline-rs/ringline"
 patch_artifact = "set-me"
 args = "--workspace"
+# delta by default; `host_tag=host:hv03` with `shape=auto.c` uses hv03's one
+# guest slot when delta is busy.
+host_tag = "validation"
+shape = "z4.c"
 
 [[jobs]]
 name = "vm"
-tags = ["validation"]
+tags = ["{host_tag}"]
 
 [[jobs.steps]]
 uses = "anvil-vm"
 
 [jobs.steps.with]
-shape = "z4.c"
+shape = "{shape}"
 image = "{image}"
 slots = 1
 memory_gib = 16
