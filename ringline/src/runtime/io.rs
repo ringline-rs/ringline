@@ -2907,8 +2907,10 @@ pub struct SendHalf {
 }
 
 impl SendHalf {
-    /// Send data and await completion. On io_uring it copies `data` into the
-    /// send pool and submits the send at the call; on mio it copies `data`
+    /// Send data and await completion. On io_uring it copies `data` into
+    /// send-pool slots (under TLS, encrypts it into them) and pushes the send
+    /// to the ring at the call, or queues it behind a send already in flight
+    /// on the connection; on mio it copies `data` (under TLS, its ciphertext)
     /// into the connection's send queue. It returns a future that resolves
     /// with `data.len()`
     /// once this send's last byte has gone to the socket, or with the error
@@ -2983,8 +2985,11 @@ impl SendHalf {
     /// On an io_uring plaintext connection the copy parts of one batch are
     /// gathered into one send-pool slot, so together they must fit the
     /// `slot_size` given to [`ConfigBuilder::send_pool`](crate::ConfigBuilder::send_pool);
-    /// a wider batch is rejected with `InvalidInput`. On io_uring, up to 32
-    /// parts and 8 guards; more is `InvalidInput`. A batch with guards whose parts
+    /// a wider batch is rejected with `InvalidInput`. On io_uring, `build`,
+    /// `submit_batch` and a plaintext `submit_batch_admitted` take up to 32
+    /// parts and 8 guards; more is `InvalidInput`. A TLS
+    /// `submit_batch_admitted` batch is gathered into one buffer and has no
+    /// part limit. A batch with guards whose parts
     /// together total less than `send_zc_threshold` is gathered, guards
     /// included, into one pool slot and sent as a plain send when a slot is
     /// free and the gather fits it; otherwise, and at or above the
@@ -6046,11 +6051,12 @@ impl UdpRecvHalf {
 
     /// Receive the next datagram and invoke `f(payload, peer)` zero-copy.
     ///
-    /// Unlike [`recv_from()`](Self::recv_from), this call does not allocate a
-    /// `Vec` for the payload. On the io_uring backend the callback runs over
-    /// the kernel-provided buffer directly, and the buffer is queued for
-    /// return to the ring when the callback returns; the worker returns it
-    /// once per loop pass. On the mio backend the backend has already copied
+    /// On io_uring, unlike [`recv_from()`](Self::recv_from), this call does
+    /// not copy the payload into a new `Vec`: the callback runs over the
+    /// kernel-provided buffer directly. The buffer is queued for return to
+    /// the ring when the callback for its last datagram returns, so a
+    /// GRO-coalesced buffer holding several datagrams stays held until then;
+    /// the worker returns queued buffers once per loop pass. On the mio backend the backend has already copied
     /// the datagram into a `Vec` (`to_vec()`) when it received it, and the
     /// callback runs over that copy. Either way, any data the caller wants to
     /// keep must be copied out inside `f`.
@@ -6324,11 +6330,11 @@ impl Future for UdpRecvFuture<'_> {
 
 /// Future returned by [`UdpRecvHalf::with_datagram()`].
 ///
-/// Zero-copy alternative to [`UdpRecvHalf::recv_from()`]: the callback is invoked
-/// over a borrowed slice into the kernel-provided buffer (io_uring) or, on
-/// mio, the `Vec` the backend copied the datagram into when it received it.
-/// On io_uring the buffer is queued for return to the ring when the callback
-/// returns.
+/// The callback is invoked over a borrowed slice into the kernel-provided
+/// buffer (io_uring), which makes it a zero-copy alternative to
+/// [`UdpRecvHalf::recv_from()`], or, on mio, the `Vec` the backend copied the
+/// datagram into when it received it. On io_uring the buffer is queued for
+/// return to the ring when the callback for its last datagram returns.
 pub struct UdpWithDatagramFuture<'a, F, R>
 where
     F: FnMut(&[u8], SocketAddr) -> R + Unpin,
