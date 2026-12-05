@@ -470,6 +470,10 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             // older entry finds the flag clear.
             self.driver.backend_conns[idx].recv_deferred = false;
             if !self.executor.recv_waiters[idx] {
+                // Nothing is armed now, and `arm_hangups` skipped this
+                // connection while its receive was deferred, so queue it
+                // for a `Hangup` before the next wait.
+                self.driver.queue_recv_idle(conn_index);
                 continue;
             }
             if let Some(err) = self.driver.arm_recv(conn_index, need) {

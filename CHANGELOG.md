@@ -31,8 +31,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   opens, fsyncs and the other file operations stay on the disk-I/O thread
   pool. The launch checks the kernel floor and `RLIMIT_MEMLOCK` (for the
   ring) as the io_uring backend does. NVMe passthrough, zero-copy sends and
-  provided-buffer UDP receives are not available in it. Without the cfg,
-  the io_uring and mio builds behave as before.
+  provided-buffer UDP receives are not available in it. A ring setup the
+  kernel refuses is reported as `Error::Io` carrying the same message, not
+  `Error::RingSetup`. Without the cfg, the io_uring and mio builds behave as
+  before.
 
 - `UdpSendHalf::take_error` and `UdpSocket::take_error` return and clear a
   UDP socket's pending send error, as `std::net::UdpSocket::take_error`

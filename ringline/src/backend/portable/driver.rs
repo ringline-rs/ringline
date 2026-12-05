@@ -972,8 +972,8 @@ impl Driver {
         // `dup`, not `OwnedFd::try_clone`: Hermit's `fcntl` has no
         // `F_DUPFD_CLOEXEC`. `dup` leaves `FD_CLOEXEC` clear, which matters
         // only where a process can spawn children: `Caps::FILE_OPS` is set on
-        // Hermit, and by `UringBackend` on Linux, which takes the duplicate
-        // with `F_DUPFD_CLOEXEC`.
+        // Hermit, and by `UringBackend` on Linux; in that build the driver
+        // takes the duplicate with `F_DUPFD_CLOEXEC`.
         #[cfg(not(uring_engine_only))]
         // SAFETY: `fd` is open for the call.
         let raw = unsafe { libc::dup(std::os::fd::AsRawFd::as_raw_fd(fd)) };
