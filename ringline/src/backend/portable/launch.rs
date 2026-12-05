@@ -1,9 +1,9 @@
 //! The portable driver's launch steps and region operations
 //! ([`DriverLaunch`]). It has no fixed-buffer sends and no registered
-//! regions. On mio it has no kernel floor and nothing charged to
-//! `RLIMIT_MEMLOCK`; on io_uring (`uring_engine_only`) it has the io_uring
-//! driver's floor and memlock check, since each worker's ring is charged the
-//! same way.
+//! regions. On `MioBackend` it has no kernel floor and nothing charged to
+//! `RLIMIT_MEMLOCK`; on `UringBackend` (`uring_engine_only`) it has the
+//! io_uring driver's floor and memlock check, since each worker's ring is
+//! charged the same way.
 
 use std::io;
 
