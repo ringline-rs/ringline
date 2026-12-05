@@ -458,7 +458,7 @@ pub(crate) struct SendBufRead {
 /// the same bound the io_uring exit drain uses.
 const DISK_IO_EXIT_BOUND: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Per-worker mio driver state.
+/// Per-worker portable driver state.
 pub(crate) struct Driver {
     pub(crate) connections: ConnectionTable,
     pub(crate) accumulators: AccumulatorTable,
@@ -512,6 +512,10 @@ pub(crate) struct Driver {
     pub(crate) recv_direct_region: usize,
     /// Resolver response channels.
     pub(crate) resolve_rx: Option<crossbeam_channel::Receiver<crate::resolver::ResolveResponse>>,
+    /// This worker's region control messages (`Runtime::register_region`),
+    /// on the Ringkern backend.
+    #[cfg(all(target_os = "hermit", feature = "ringkern-backend"))]
+    pub(crate) region_rx: Option<crate::region_registry::RegionControlRx>,
     pub(crate) resolve_tx: Option<crossbeam_channel::Sender<crate::resolver::ResolveResponse>>,
     pub(crate) resolver: Option<Arc<crate::resolver::ResolverPool>>,
     /// Spawner response channels.
@@ -838,6 +842,30 @@ impl Driver {
             self.backend
                 .submit(Op::Cancel { fd, target }, encode_user_data(UD_CANCEL, 0, 0))
         };
+    }
+
+    /// Register and unregister the regions other threads asked for
+    /// (`Runtime::register_region`) with the backend's ring, and acknowledge
+    /// each.
+    #[cfg(all(target_os = "hermit", feature = "ringkern-backend"))]
+    pub(crate) fn drain_region_control(&mut self) {
+        use crate::region_registry::RegionControlMsg;
+        let Some(rx) = self.region_rx.take() else {
+            return;
+        };
+        while let Ok(msg) = rx.try_recv() {
+            match msg {
+                RegionControlMsg::Register { slot, region, ack } => {
+                    let _ = ack.send(self.backend.register_region(slot, &region));
+                }
+                RegionControlMsg::Unregister { slot, ack }
+                | RegionControlMsg::Release { slot, ack } => {
+                    self.backend.unregister_region(slot);
+                    let _ = ack.send(Ok(()));
+                }
+            }
+        }
+        self.region_rx = Some(rx);
     }
 
     /// Whether `idx`'s stream is registered with the backend.
@@ -1222,6 +1250,8 @@ impl Driver {
             recv_idle: Vec::new(),
             recv_direct_region: config.recv_direct_region,
             resolve_rx,
+            #[cfg(all(target_os = "hermit", feature = "ringkern-backend"))]
+            region_rx: None,
             resolve_tx,
             resolver,
             spawn_rx,

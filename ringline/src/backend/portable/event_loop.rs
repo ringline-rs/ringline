@@ -44,6 +44,13 @@ pub(crate) struct AsyncEventLoop<A: AsyncEventHandler> {
 }
 
 impl<A: AsyncEventHandler> AsyncEventLoop<A> {
+    /// Take this worker's region control messages
+    /// (`Runtime::register_region`), which `drain_channels` handles.
+    #[cfg(all(target_os = "hermit", feature = "ringkern-backend"))]
+    pub(crate) fn set_region_rx(&mut self, rx: crate::region_registry::RegionControlRx) {
+        self.driver.region_rx = Some(rx);
+    }
+
     /// Report the panics caught in the `Drop` of removed futures.
     fn report_drop_panics(&mut self) {
         for payload in self.executor.take_drop_panics() {
@@ -702,6 +709,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 accept.handled(self.driver.worker_index);
             }
         }
+
+        #[cfg(all(target_os = "hermit", feature = "ringkern-backend"))]
+        self.driver.drain_region_control();
 
         // Drain DNS resolve responses.
         if let Some(ref rx) = self.driver.resolve_rx {

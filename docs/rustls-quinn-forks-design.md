@@ -712,8 +712,10 @@ For the default unbuffered engine on io_uring, on a TLS 1.3 connection:
   GCM and ChaCha20 encrypters also override `encrypt_into`; they also build
   a `PrefixedPayload` (rustls `src/crypto/ring/tls12.rs:291,372`). Patch 2
   applies to both versions. Patch 3 as written is TLS 1.3 only.
-- On mio, receive has one more copy: `unbuffered::feed` appends the
-  ciphertext into `CiphertextBuf` (`unbuffered/mod.rs:586-603`).
+- On mio the receive counts are the same: the portable driver's `Recv`
+  writes the ciphertext into `CiphertextBuf` (`Driver::arm_recv` in
+  `backend/portable/driver.rs`, through `tls_recv_arm`), as io_uring's
+  `RECV` does.
 - The `tls-buffered` engine receives through `reader()`, which patch 2 does
   not change.
 - These counts leave out the kernel's own socket copy, which these patches do

@@ -4,10 +4,21 @@ pub(crate) mod driver;
 pub(crate) mod event_loop;
 pub(crate) mod launch;
 // `MioBackend`, the completion backend the driver runs every operation on,
-// except in the `ringline_uring_backend` build. Compiled there too, so its
-// contract tests keep running; the driver does not use it.
-#[cfg_attr(uring_engine_only, allow(dead_code))]
+// except in the `ringline_uring_backend` build and on Hermit with
+// `ringkern-backend`. Compiled there too; the driver does not use it.
+#[cfg_attr(
+    any(
+        uring_engine_only,
+        all(target_os = "hermit", feature = "ringkern-backend")
+    ),
+    allow(dead_code)
+)]
 pub(crate) mod mio;
+// `RingkernBackend`, the completion backend on Ringkern's ring2 ring, which
+// the driver runs on under Hermit with `ringkern-backend`. Tests run it on a
+// scripted ring on every target.
+#[cfg(any(test, all(target_os = "hermit", feature = "ringkern-backend")))]
+pub(crate) mod ringkern;
 // `UringBackend`, the completion backend on io_uring, which the driver runs
 // on in the `ringline_uring_backend` build (`uring_engine_only`).
 #[cfg(uring_engine_only)]
@@ -21,8 +32,15 @@ pub(crate) mod kernel_ring;
 use crate::backend::completion_backend::CompletionBackend;
 
 /// The completion backend this build's portable driver runs on: mio.
-#[cfg(not(uring_engine_only))]
+#[cfg(not(any(
+    uring_engine_only,
+    all(target_os = "hermit", feature = "ringkern-backend")
+)))]
 pub(crate) type PortableBackend = mio::MioBackend;
+/// The completion backend this build's portable driver runs on: Ringkern's
+/// ring2 ring.
+#[cfg(all(target_os = "hermit", feature = "ringkern-backend"))]
+pub(crate) type PortableBackend = ringkern::RingkernBackend<ringkern::Kernel>;
 /// The completion backend this build's portable driver runs on: io_uring.
 #[cfg(uring_engine_only)]
 pub(crate) type PortableBackend = uring::UringBackend;
@@ -33,7 +51,10 @@ pub(crate) type BackendFd = <PortableBackend as CompletionBackend>::Fd;
 pub(crate) type BackendWaker = <PortableBackend as CompletionBackend>::Waker;
 
 /// Create one worker's backend.
-#[cfg(not(uring_engine_only))]
+#[cfg(not(any(
+    uring_engine_only,
+    all(target_os = "hermit", feature = "ringkern-backend")
+)))]
 pub(crate) fn new_backend(
     _config: &crate::config::Config,
     limits: &crate::backend::completion_backend::Limits,
@@ -49,4 +70,14 @@ pub(crate) fn new_backend(
     limits: &crate::backend::completion_backend::Limits,
 ) -> std::io::Result<PortableBackend> {
     PortableBackend::for_worker(config, limits)
+}
+
+/// Create one worker's backend, with `Config::registered_regions`
+/// registered with its ring for NVMe transfers without the bounce buffer.
+#[cfg(all(target_os = "hermit", feature = "ringkern-backend"))]
+pub(crate) fn new_backend(
+    config: &crate::config::Config,
+    limits: &crate::backend::completion_backend::Limits,
+) -> std::io::Result<PortableBackend> {
+    PortableBackend::with_regions(limits, &config.registered_regions)
 }
