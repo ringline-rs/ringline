@@ -9,7 +9,7 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use super::driver::{Driver, ForwardDone};
+use super::driver::{Driver, ForwardDone, RecvArm};
 use crate::driver_ops::{DriverIo, DriverOps as _};
 use crate::error::ForwardError;
 use crate::handler::ConnId;
@@ -388,6 +388,19 @@ impl DriverIo for Driver {
     #[inline]
     fn arm_reader(&mut self, executor: &mut Executor, conn_index: u32, need: Option<usize>) {
         let driver = self;
+        // Under `defer_recv_arm`, a plaintext connection's `Recv` waits for
+        // the event loop's next wait, as on the io_uring driver.
+        if driver.defer_recv_arm
+            && driver.recv_direct(conn_index)
+            && driver.backend_conns[conn_index as usize].arm == RecvArm::Idle
+        {
+            let generation = driver.connections.generation(conn_index);
+            driver.backend_conns[conn_index as usize].recv_deferred = true;
+            driver
+                .deferred_recv_arms
+                .push((conn_index, generation, need));
+            return;
+        }
         if let Some(err) = driver.arm_recv(conn_index, need) {
             // The connection closed instead. Record why for the reader, then
             // poll again to resolve the read.

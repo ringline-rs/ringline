@@ -323,7 +323,7 @@ pub(crate) trait DriverOps<'a> {
     }
 
     /// Submit an fsync of `file`, completing `key`.
-    #[cfg(test)]
+    #[cfg(all(test, not(uring_engine_only)))]
     fn fs_fsync(&mut self, file: crate::fs::File, key: DiskIoKey) -> io::Result<()> {
         self.file_fsync(FileKind::Fs, file.index, file.generation, key)
     }

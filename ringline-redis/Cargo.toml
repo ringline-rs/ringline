@@ -8,6 +8,10 @@ license.workspace = true
 repository.workspace = true
 description = "Redis (RESP) client for the ringline io_uring runtime"
 
+[lints.rust.unexpected_cfgs]
+level = "warn"
+check-cfg = ["cfg(ringline_uring_backend)"]
+
 [features]
 default = ["metrics"]
 metrics = ["dep:histogram"]

@@ -2,11 +2,11 @@
 //! once the read completes, while the worker keeps running (#568).
 //!
 //! Its own test binary: it installs a global allocator that counts frees of
-//! one distinctive allocation size. mio only: the read is queued on the
+//! one distinctive allocation size. Disk-I/O pool only (mio): the read is queued on the
 //! disk-I/O pool behind an open the test holds back. Linux only: it uses
 //! `mkfifo`.
 
-#![cfg(all(target_os = "linux", not(has_io_uring)))]
+#![cfg(all(target_os = "linux", not(has_io_uring), not(uring_engine_only)))]
 #![allow(clippy::manual_async_fn)]
 
 use std::alloc::{GlobalAlloc, Layout, System};

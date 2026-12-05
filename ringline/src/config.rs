@@ -124,7 +124,7 @@ pub struct Config {
     /// Test-only: what goes ahead of a connection's `Close`, in place of the
     /// running kernel's choice, so either kernel's close path can be tested
     /// on one host.
-    #[cfg(all(test, has_io_uring))]
+    #[cfg(all(test, any(has_io_uring, uring_engine_only)))]
     pub(crate) close_lead_override: Option<crate::backend::uring::ring::CloseLead>,
     /// Recv buffer configuration for UDP multishot recvmsg.
     ///
@@ -510,7 +510,7 @@ impl Default for Config {
             sqpoll_cpu: None,
             sq_thread_cpu: None,
             iowq_max_workers: 0,
-            #[cfg(all(test, has_io_uring))]
+            #[cfg(all(test, any(has_io_uring, uring_engine_only)))]
             close_lead_override: None,
             udp_recv_buffer: RecvBufferConfig {
                 ring_size: 128,
@@ -1295,7 +1295,10 @@ impl ConfigBuilder {
     /// [`sqpoll`](Self::sqpoll), which cannot use that flag, the worker
     /// always defers and does not block while a deferred receive is waiting.
     ///
-    /// Defaults to `false`. io_uring only; the mio backend ignores it.
+    /// Defaults to `false`. io_uring only: the io_uring driver honours it,
+    /// and so does the portable driver in a build with
+    /// `--cfg ringline_uring_backend`, which runs it on io_uring. The mio
+    /// backend ignores it.
     pub fn defer_recv_arm(mut self, on: bool) -> Self {
         self.config.defer_recv_arm = on;
         self

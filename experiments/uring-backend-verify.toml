@@ -1,0 +1,99 @@
+# The portable driver on io_uring (`--cfg ringline_uring_backend`).
+#
+# On one VM, applies `change.patch` (an artifact: `git diff <ref>..HEAD`) to
+# `ref` and runs `cargo nextest run {args}` for one build: `mode=portable` (the
+# portable driver on UringBackend), `mode=uring` (the io_uring default),
+# `mode=epoll` (force-mio) or `mode=poll` (force-mio on mio's poll selector).
+# `args` selects the crates and tests, for example `--workspace` or
+# `-p ringline --lib -E test(/uring/)`. Each build first prints the backend
+# `bench-server --print-backend` reports.
+#
+# Read `RESULT mode=... rc=...` and the nextest `Summary` line in run.log.
+#
+#   CTX=$(systemslab context new --name "ringline uring backend" \
+#     --description-file desc.md --output-format short)
+#   git diff <ref>..HEAD > change.patch
+#   systemslab artifact upload change.patch --context "$CTX"
+#   systemslab submit experiments/uring-backend-verify.toml --context "$CTX" \
+#     -p mode=portable -p ref=<ref> -p patch_artifact=<id> -p args="--workspace"
+
+name = "uring backend {mode} {args} on {image}"
+
+[params]
+image = "debian-13-6.12"
+mode = "portable"
+ref = "ff5423b9"
+repo = "https://github.com/ringline-rs/ringline"
+patch_artifact = "set-me"
+args = "--workspace"
+# delta by default; `host_tag=host:hv03` with `shape=auto.c` uses hv03's one
+# guest slot when delta is busy.
+host_tag = "validation"
+shape = "z4.c"
+
+[[jobs]]
+name = "vm"
+tags = ["{host_tag}"]
+
+[[jobs.steps]]
+uses = "anvil-vm"
+
+[jobs.steps.with]
+shape = "{shape}"
+image = "{image}"
+slots = 1
+memory_gib = 16
+ports = 0
+gpu = false
+boot_timeout = 600
+payload_timeout = 7000
+upload = true
+inputs = [
+  { artifact = "{patch_artifact}", name = "change.patch", dest = "/home/anvil" },
+]
+artifacts = ["/home/anvil/run.log", "/home/anvil/suite.out"]
+payload = '''
+set -o pipefail
+echo 1 > /home/anvil/status
+(
+  cat /etc/anvil-instance.json 2>/dev/null; echo
+  echo "== guest =="; uname -r; nproc; grep PRETTY /etc/os-release
+  if ! command -v cc >/dev/null || ! command -v git >/dev/null; then
+    sudo apt-get update -qq
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential git curl >/dev/null
+  fi
+  if ! command -v cargo >/dev/null; then
+    curl -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal
+    . "$HOME/.cargo/env"
+  fi
+  rustc -V
+  mkdir -p "$HOME/.cargo/bin"
+  curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C "$HOME/.cargo/bin" || exit 1
+  cargo nextest --version
+  sudo prlimit --pid $BASHPID --memlock=unlimited:unlimited --nofile=65536:65536 || exit 1
+  ulimit -n; ulimit -l
+  case "{mode}" in
+    portable) FEAT=""; export RUSTFLAGS="--cfg ringline_uring_backend" ;;
+    uring) FEAT=""; export RUSTFLAGS="" ;;
+    epoll) FEAT="--features force-mio"; export RUSTFLAGS="" ;;
+    poll) FEAT="--features force-mio"; export RUSTFLAGS="--cfg mio_unsupported_force_poll_poll" ;;
+    *) echo "BAD MODE"; exit 1 ;;
+  esac
+  echo "mode={mode} FEAT=$FEAT RUSTFLAGS=$RUSTFLAGS"
+  export CARGO_TARGET_DIR="$HOME/target"
+  git clone -q {repo} "$HOME/src" || exit 1
+  cd "$HOME/src" && git checkout -q {ref} || exit 1
+  git log --oneline -1
+  sha256sum /home/anvil/change.patch
+  git apply /home/anvil/change.patch || exit 1
+  git status --short | head -50
+  cargo build --locked -q -p ringline-bench --bin bench-server $FEAT || exit 1
+  echo "backend=$("$CARGO_TARGET_DIR/debug/bench-server" --print-backend)"
+  cargo nextest run --locked --no-fail-fast $FEAT {args} > /home/anvil/suite.out 2>&1
+  rc=$?
+  echo "RESULT mode={mode} rc=$rc"
+  grep -E "^ +(FAIL|SIGSEGV|SIGABRT|SIGKILL|TIMEOUT|FLAKY|LEAK)|Summary| tests run:|^ +Starting" /home/anvil/suite.out | head -80
+  [ $rc -eq 0 ] && echo 0 > /home/anvil/status
+) 2>&1 | tee /home/anvil/run.log
+exit "$(cat /home/anvil/status)"
+'''

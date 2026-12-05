@@ -288,9 +288,21 @@ pub(crate) enum Op<F> {
     /// Flush a file's data and metadata. As `Read` for which files; a
     /// backend may instead complete it with `-EOPNOTSUPP`.
     Fsync { fd: F },
+    /// Ask the backend to end the `Read`, `Write` or `Fsync` on `fd` that was
+    /// submitted with `user_data` `target`. Only with [`Caps::CANCEL`]. The
+    /// target still has its one final completion: `-ECANCELED`, or its own
+    /// result if it finished first or could not be stopped. The `Cancel`
+    /// completes with 0 when the target was in flight and `-ENOENT` when it
+    /// was not, possibly before the target does. On neither side of
+    /// contract 3.
+    #[cfg_attr(
+        not(uring_engine_only),
+        allow(dead_code, reason = "`target` is read only by `UringBackend`")
+    )]
+    Cancel { fd: F, target: u64 },
     // Later extensions add operations here (zero-copy sends, multishot and
     // segmented datagrams, file-system metadata, NVMe passthrough, process
-    // exit, cancel). A backend reports the ones it
+    // exit). A backend reports the ones it
     // implements through `caps()`, and the driver submits no other.
 }
 
@@ -310,7 +322,8 @@ impl<F: Copy> Op<F> {
             | Op::SockOpt { fd, .. }
             | Op::Read { fd, .. }
             | Op::Write { fd, .. }
-            | Op::Fsync { fd } => fd,
+            | Op::Fsync { fd }
+            | Op::Cancel { fd, .. } => fd,
         }
     }
 }
@@ -377,6 +390,23 @@ impl Caps {
     /// pool.
     #[cfg_attr(has_io_uring, allow(dead_code, reason = "read only by the mio driver"))]
     pub(crate) const FILE_OPS: Caps = Caps(1 << 2);
+    /// The backend implements [`Op::Cancel`] for file operations it runs.
+    #[cfg_attr(
+        has_io_uring,
+        allow(dead_code, reason = "read only by the portable driver")
+    )]
+    pub(crate) const CANCEL: Caps = Caps(1 << 3);
+    /// The driver may defer a parked reader's `Recv` past its next `wait`
+    /// (`ConfigBuilder::defer_recv_arm`). Before a `wait` that would block,
+    /// it arms the deferred receives when
+    /// [`CompletionBackend::completion_pending`] is false, and it does not
+    /// block while one stays deferred. Set by a kernel ring configured to
+    /// defer; not reported by the public capability query.
+    #[cfg_attr(
+        has_io_uring,
+        allow(dead_code, reason = "read only by the portable driver")
+    )]
+    pub(crate) const DEFER_RECV_ARM: Caps = Caps(1 << 4);
 
     #[inline]
     pub(crate) const fn union(self, other: Caps) -> Caps {
@@ -445,6 +475,20 @@ pub(crate) trait CompletionBackend: Sized {
 
     /// Which optional operations and hints this backend implements.
     fn caps(&self) -> Caps;
+
+    /// Whether a completion is ready to collect, or the kernel holds work
+    /// for the next `wait` or `poll` to run, so that a `wait` would not
+    /// block. That work may post no completion. A backend that reports
+    /// [`Caps::DEFER_RECV_ARM`] returns true when it cannot tell. The driver
+    /// reads it only under that capability, so the default, `false`, is
+    /// never read.
+    #[cfg_attr(
+        has_io_uring,
+        allow(dead_code, reason = "read only by the portable driver")
+    )]
+    fn completion_pending(&self) -> bool {
+        false
+    }
 
     /// Queue `op`. It starts no later than the next `wait` or `poll`.
     ///

@@ -23,9 +23,9 @@ use crate::runtime::{CURRENT_TASK_ID, Executor};
 use crate::backend::completion_backend::{Completion, CompletionBackend, Op};
 
 use super::driver::{
-    InFlightRecv, PendingSend, RecvArm, RecvBuf, SendSide, UD_CLOSE, UD_CONNECT, UD_DISK,
-    UD_FILE_CLOSE, UD_HANGUP, UD_RECV, UD_SEND, UD_SHUTDOWN, UD_SOCKOPT, UD_UDP_RECV, UD_WRITABLE,
-    decode_user_data, encode_user_data,
+    InFlightRecv, PendingSend, RecvArm, RecvBuf, SendSide, UD_CANCEL, UD_CLOSE, UD_CONNECT,
+    UD_DISK, UD_FILE_CLOSE, UD_HANGUP, UD_RECV, UD_SEND, UD_SHUTDOWN, UD_SOCKOPT, UD_UDP_RECV,
+    UD_WRITABLE, decode_user_data, encode_user_data,
 };
 use crate::backend::udp_drain::{DrainAction, UDP_RECV_RETRY, udp_drain_action};
 
@@ -301,12 +301,14 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             } else {
                 Some(Duration::ZERO)
             };
+            let timeout = self.arm_deferred_recvs_before_wait(timeout);
 
             // 3. and 4. Submit queued sends, wait for completions and for
             // the events of the driver's own sources, and handle them. The
             // sends the completions settled are delivered before step 6
             // polls the tasks that await them.
             self.wait_for_io(timeout)?;
+            self.arm_deferred_recvs();
             self.deliver_settled_sends();
 
             // 5. Drain cross-thread channels unconditionally: a wake ends the
@@ -427,6 +429,61 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             if self.wait_for_io(Some(Duration::ZERO)).is_err() {
                 break;
             }
+        }
+    }
+
+    /// Under `defer_recv_arm`, a wait with no completion pending would block,
+    /// so the deferred receives are armed now and the wait submits them.
+    /// Otherwise the wait does not block, and they are armed after it.
+    /// Returns the wait's timeout: zero while receives stay deferred.
+    fn arm_deferred_recvs_before_wait(&mut self, timeout: Option<Duration>) -> Option<Duration> {
+        if self.driver.deferred_recv_arms.is_empty() {
+            return timeout;
+        }
+        if timeout != Some(Duration::ZERO) && !self.driver.backend.completion_pending() {
+            self.arm_deferred_recvs();
+        }
+        if self.driver.deferred_recv_arms.is_empty() {
+            timeout
+        } else {
+            Some(Duration::ZERO)
+        }
+    }
+
+    /// Arm the receives `arm_reader` deferred (`Config::defer_recv_arm`),
+    /// newest first, for connections still in the slot they were deferred
+    /// in whose reader is still parked. An arm that closes the connection
+    /// fails and wakes the reader.
+    fn arm_deferred_recvs(&mut self) {
+        if self.driver.deferred_recv_arms.is_empty() {
+            return;
+        }
+        let mut arms = std::mem::take(&mut self.driver.deferred_recv_arms);
+        for &(conn_index, generation, need) in arms.iter().rev() {
+            let idx = conn_index as usize;
+            if self.driver.connections.generation(conn_index) != generation
+                || !self.driver.backend_conns[idx].recv_deferred
+            {
+                continue;
+            }
+            // A reader that parked twice arms with its latest `need`; the
+            // older entry finds the flag clear.
+            self.driver.backend_conns[idx].recv_deferred = false;
+            if !self.executor.recv_waiters[idx] {
+                // `arm_hangups` skipped this connection while its receive
+                // was deferred, so queue it again: if nothing else is armed
+                // by the next wait, it gets a `Hangup`.
+                self.driver.queue_recv_idle(conn_index);
+                continue;
+            }
+            if let Some(err) = self.driver.arm_recv(conn_index, need) {
+                self.executor.fail_recv(conn_index, generation, err);
+                self.executor.wake_recv(conn_index);
+            }
+        }
+        arms.clear();
+        if self.driver.deferred_recv_arms.is_empty() {
+            self.driver.deferred_recv_arms = arms;
         }
     }
 
@@ -1185,7 +1242,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             UD_DISK => self.complete_disk(payload, completion.result),
             // Nothing waits on a `Close`: `finish_close` has released the
             // slot, and a file's or UDP socket's handle is gone.
-            UD_CLOSE | UD_FILE_CLOSE => {}
+            UD_CLOSE | UD_FILE_CLOSE | UD_CANCEL => {}
             _ => debug_assert!(false, "unknown completion {completion:?}"),
         }
     }
@@ -2354,6 +2411,10 @@ mod tests {
     /// held, not sent, and is sent once the write completes (#905). The
     /// pool's one thread is held in the open of a FIFO, so the write waits
     /// in the pool's queue.
+    ///
+    /// Pool build only: over io_uring the write runs on the ring, and its
+    /// result arrives through the backend, not the pool's channel.
+    #[cfg(not(uring_engine_only))]
     #[test]
     fn an_fsync_waits_in_the_worker_for_an_earlier_write() {
         let config = ConfigBuilder::new()
@@ -2484,6 +2545,10 @@ mod tests {
     /// and complete while it stays held, and the fsync is sent once the
     /// write before it completes (#905). The earlier write is a stand-in
     /// entry in `write_orders`.
+    ///
+    /// Pool build only: over io_uring the write runs on the ring, and its
+    /// result arrives through the backend, not the pool's channel.
+    #[cfg(not(uring_engine_only))]
     #[test]
     fn a_held_fsync_delays_no_later_write_or_read() {
         let config = ConfigBuilder::new()
@@ -4757,9 +4822,11 @@ mod tests {
         let chunk = [7u8; 1 << 16];
         for _ in 0..500 {
             loop {
-                // SAFETY: `chunk` outlives the call; the socket is
-                // non-blocking.
-                let n = unsafe { libc::send(fd, chunk.as_ptr().cast(), chunk.len(), 0) };
+                // SAFETY: `chunk` outlives the call. `MSG_DONTWAIT`, since
+                // a socket the io_uring backend holds is left blocking.
+                let n = unsafe {
+                    libc::send(fd, chunk.as_ptr().cast(), chunk.len(), libc::MSG_DONTWAIT)
+                };
                 if n < 0 {
                     let e = io::Error::last_os_error();
                     assert_eq!(e.kind(), io::ErrorKind::WouldBlock, "fill: {e}");
@@ -4976,6 +5043,87 @@ mod tests {
             el.driver.next_udp_retry().is_some(),
             "a run past the cap re-armed at once"
         );
+    }
+
+    /// Over io_uring with `defer_recv_arm`, a deferred receive stays deferred
+    /// while the backend holds a completion, and the wait does not block; once
+    /// no completion is pending it is armed before the wait.
+    #[cfg(uring_engine_only)]
+    #[test]
+    fn a_deferred_recv_waits_while_a_completion_is_pending() {
+        let mut config = test_config();
+        config.defer_recv_arm = true;
+        let (mut el, _wake) = test_loop(&config);
+        assert!(
+            el.driver.defer_recv_arm,
+            "the backend reports DEFER_RECV_ARM"
+        );
+        let (conn_index, _client) = attach_conn(&mut el.driver);
+        let idx = conn_index as usize;
+        let generation = el.driver.connections.generation(conn_index);
+        el.driver.backend_conns[idx].recv_deferred = true;
+        el.driver
+            .deferred_recv_arms
+            .push((conn_index, generation, None));
+        el.executor.recv_waiters[idx] = true;
+        let mut out = Vec::new();
+        el.driver.backend.poll(&mut out).expect("poll");
+
+        // A socket option completes at submit, so its completion is pending.
+        let fd = el.driver.backend_conns[idx].fd.expect("attached");
+        let op = Op::SockOpt {
+            fd,
+            level: libc::SOL_SOCKET,
+            name: libc::SO_SNDBUF,
+        };
+        // SAFETY: the operation names no memory.
+        unsafe {
+            el.driver
+                .backend
+                .submit(op, encode_user_data(UD_CLOSE, 0, 0))
+        }
+        .expect("submit");
+        let wait = Some(Duration::from_secs(1));
+        assert_eq!(
+            el.arm_deferred_recvs_before_wait(wait),
+            Some(Duration::ZERO),
+            "the wait blocks with a receive deferred"
+        );
+        assert_eq!(el.driver.deferred_recv_arms.len(), 1, "armed early");
+        assert!(el.driver.backend_conns[idx].recv_deferred);
+
+        out.clear();
+        el.driver.backend.poll(&mut out).expect("poll");
+        assert!(!el.driver.backend.completion_pending());
+        assert_eq!(el.arm_deferred_recvs_before_wait(wait), wait);
+        assert!(el.driver.deferred_recv_arms.is_empty(), "not armed");
+        assert!(!el.driver.backend_conns[idx].recv_deferred);
+        assert_ne!(el.driver.backend_conns[idx].arm, RecvArm::Idle);
+    }
+
+    /// A deferred receive whose reader stopped waiting before it was armed
+    /// leaves the connection queued for a `Hangup`, so a peer that leaves is
+    /// still seen.
+    #[test]
+    fn a_dropped_deferred_recv_arms_a_hangup() {
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, _client) = attach_conn(&mut el.driver);
+        let idx = conn_index as usize;
+        let generation = el.driver.connections.generation(conn_index);
+        el.driver.backend_conns[idx].recv_deferred = true;
+        el.driver
+            .deferred_recv_arms
+            .push((conn_index, generation, None));
+        // The wait's `arm_hangups` takes the connection off `recv_idle` and
+        // arms nothing, since its receive is deferred.
+        el.driver.arm_hangups();
+        assert_eq!(el.driver.backend_conns[idx].arm, RecvArm::Idle);
+        el.executor.recv_waiters[idx] = false;
+        el.arm_deferred_recvs();
+        assert!(!el.driver.backend_conns[idx].recv_deferred);
+        el.driver.arm_hangups();
+        assert_eq!(el.driver.backend_conns[idx].arm, RecvArm::Hangup);
     }
 
     /// `abort` wakes a gate waiting in another task: with no event on the

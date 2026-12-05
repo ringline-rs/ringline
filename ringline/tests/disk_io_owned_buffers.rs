@@ -228,7 +228,7 @@ async fn wait_for_drop() -> Result<(), String> {
 
 /// io_uring: a read of an empty FIFO waits in the kernel. The FIFO is opened
 /// read-write, so the open does not wait for a writer.
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 async fn dropped_read() -> Result<(), String> {
     let fifo_path = dir().join("fifo");
     let fifo = ringline::fs::open(&fifo_path, OpenFlags::READ_WRITE, 0)
@@ -257,7 +257,7 @@ async fn dropped_read() -> Result<(), String> {
 /// mio: `pread` of a FIFO fails at once, so the read is of a regular file,
 /// queued behind an open of the FIFO that holds the pool's one thread until a
 /// writer opens the FIFO.
-#[cfg(not(has_io_uring))]
+#[cfg(not(any(has_io_uring, uring_engine_only)))]
 async fn dropped_read() -> Result<(), String> {
     let dir = dir();
     let fifo_path = dir.join("fifo");

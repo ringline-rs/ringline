@@ -2,16 +2,23 @@
 //! ([`DriverLaunch`]): the kernel floor, `RLIMIT_MEMLOCK` for the rings and
 //! registered regions, the fixed-buffer send probe, and building a worker's
 //! event loop.
+//!
+//! With `uring_engine_only` only the kernel floor and the `RLIMIT_MEMLOCK`
+//! check are compiled, for the portable driver's launch on `UringBackend`.
 
 use std::io;
 
 use crate::config::Config;
+#[cfg(has_io_uring)]
 use crate::driver_ops::DriverLaunch;
 use crate::memlock::{memlock_required, memlock_required_for};
 
+#[cfg(has_io_uring)]
 use super::driver::Driver;
+#[cfg(has_io_uring)]
 use super::event_loop::AsyncEventLoop;
 
+#[cfg(has_io_uring)]
 impl DriverLaunch for Driver {
     const MERGED_ACCEPT: bool = true;
     const PER_TABLE_FILES: bool = true;
@@ -138,7 +145,7 @@ impl DriverLaunch for Driver {
 /// kernel, so a binary built on one host can run on an older one. A kernel
 /// whose version cannot be read passes, and ring setup reports what it
 /// refuses.
-fn check_kernel_floor(
+pub(crate) fn check_kernel_floor(
     kernel: Option<crate::memlock::KernelVersion>,
 ) -> Result<(), crate::error::Error> {
     use crate::memlock::IO_URING_FLOOR;
@@ -179,7 +186,10 @@ fn check_kernel_floor(
 /// added later through `Runtime::register_region` is not counted here; if that
 /// call fails with `ENOMEM`, its error names the limit and the regions already
 /// registered.
-fn ensure_memlock_limit(config: &mut Config, workers: usize) -> Result<(), crate::error::Error> {
+pub(crate) fn ensure_memlock_limit(
+    config: &mut Config,
+    workers: usize,
+) -> Result<(), crate::error::Error> {
     use crate::error::{MemlockLimit, MemlockPlan, describe_memlock_shortfall, memlock_plan};
     use crate::memlock::{
         FitStop, KernelVersion, RingCharge, RingSizes, charges_rings_by_version, fit_ring_sizes,
@@ -328,6 +338,7 @@ fn ensure_memlock_limit(config: &mut Config, workers: usize) -> Result<(), crate
 /// raising the soft limit when the hard limit allows. When it does not, the
 /// probe is told not to run, so its charge cannot take memory the workers or
 /// the regions were given; launch does not fail for it.
+#[cfg(has_io_uring)]
 fn reserve_probe_memlock(config: &Config, workers: usize) {
     use crate::backend::uring::fixed_send;
     use crate::error::MemlockLimit;

@@ -1,6 +1,9 @@
 //! The portable driver's launch steps and region operations
-//! ([`DriverLaunch`]). It has no kernel floor, nothing charged to
-//! `RLIMIT_MEMLOCK`, no fixed-buffer sends and no registered regions.
+//! ([`DriverLaunch`]). It has no fixed-buffer sends and no registered
+//! regions. On mio it has no kernel floor and nothing charged to
+//! `RLIMIT_MEMLOCK`; on io_uring (`uring_engine_only`) it has the io_uring
+//! driver's floor and memlock check, since each worker's ring is charged the
+//! same way.
 
 use std::io;
 
@@ -14,15 +17,38 @@ impl DriverLaunch for Driver {
     const MERGED_ACCEPT: bool = false;
     const PER_TABLE_FILES: bool = false;
 
+    #[cfg(not(uring_engine_only))]
     fn check_kernel() -> Result<(), crate::error::Error> {
         Ok(())
     }
 
+    #[cfg(uring_engine_only)]
+    fn check_kernel() -> Result<(), crate::error::Error> {
+        crate::backend::uring::launch::check_kernel_floor(crate::memlock::KernelVersion::current())
+    }
+
+    #[cfg(not(uring_engine_only))]
     fn ensure_memlock_limit(
         _config: &mut Config,
         _workers: usize,
     ) -> Result<(), crate::error::Error> {
         Ok(())
+    }
+
+    /// As on the io_uring driver, for the ring alone: this driver registers
+    /// neither `registered_regions` nor a provided buffer ring per UDP
+    /// socket, so the count leaves both out.
+    #[cfg(uring_engine_only)]
+    fn ensure_memlock_limit(
+        config: &mut Config,
+        workers: usize,
+    ) -> Result<(), crate::error::Error> {
+        let regions = std::mem::take(&mut config.registered_regions);
+        let udp = std::mem::take(&mut config.udp_bind);
+        let result = crate::backend::uring::launch::ensure_memlock_limit(config, workers);
+        config.registered_regions = regions;
+        config.udp_bind = udp;
+        result
     }
 
     fn prepare_fixed_buffer_sends(_config: &mut Config, _workers: usize) {}

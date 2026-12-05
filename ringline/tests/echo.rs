@@ -414,7 +414,7 @@ fn async_echo_small_message() {
 /// With `defer_recv_arm(true)` messages of every size echo in order, and a
 /// request sent after the worker has blocked in its wait is answered.
 #[test]
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 fn async_echo_with_deferred_recv_arm() {
     // No tick timeout, so only a completion ends a blocking wait.
     let config = test_config_builder()
