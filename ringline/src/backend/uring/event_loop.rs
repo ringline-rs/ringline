@@ -2084,9 +2084,15 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             OpTag::TlsSend => self.handle_send(ud, result),
             OpTag::Connect => self.handle_connect(ud, result),
             OpTag::Cancel => {}
-            OpTag::RecvMsgUdp => self.handle_recv_msg_udp(ud, result, flags),
+            OpTag::RecvMsgUdp => {
+                self.driver.note_udp_recv_cqe(ud.conn_index(), flags);
+                self.handle_recv_msg_udp(ud, result, flags)
+            }
             OpTag::SendMsgUdp => self.handle_send_msg_udp(ud, result),
-            OpTag::RecvUdp => self.handle_recv_udp(ud, result, flags),
+            OpTag::RecvUdp => {
+                self.driver.note_udp_recv_cqe(ud.conn_index(), flags);
+                self.handle_recv_udp(ud, result, flags)
+            }
             OpTag::SendUdp => self.handle_send_udp(ud, result),
             OpTag::NvmeCmd => self.handle_nvme_cmd(ud, result),
             OpTag::FileClose => self.handle_file_close(ud),
@@ -5015,8 +5021,13 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             self.executor.wake_udp_send_ready(udp_index);
         }
 
+        // A failure is reported on a later call (`send_to`, `take_error`),
+        // since `send_to` returned at submission.
         if result < 0 {
             metrics::UDP.increment(metrics::udp::SEND_ERRORS);
+            self.driver.store_udp_send_error(udp_index, -result);
+        } else {
+            metrics::UDP.increment(metrics::udp::DATAGRAMS_SENT);
         }
     }
 
@@ -7433,6 +7444,9 @@ mod tests {
                 free_slots,
                 "{to} {errno}: released"
             );
+            // Reported once, so the next send goes out.
+            let err = el.driver.take_udp_send_error(0).expect("stored");
+            assert_eq!(err.raw_os_error(), Some(errno));
         }
     }
 
@@ -16054,39 +16068,43 @@ mod tests {
         );
     }
 
-    // ── UDP send error metric test ─────────────────────────────────
+    // ── UDP send completions ───────────────────────────────────────
 
+    /// A test loop with one unconnected UDP socket.
+    fn udp_loop() -> AsyncEventLoop<NoopHandler> {
+        let mut cfg = test_config();
+        cfg.udp_bind = vec!["127.0.0.1:0".parse().unwrap()];
+        let el = make_test_loop_with_config(cfg);
+        assert_eq!(el.driver.udp_sockets.len(), 1);
+        el
+    }
+
+    /// A failed UDP send CQE returns the send's copy-pool slot and its socket
+    /// send slot.
     #[test]
     fn handle_send_msg_udp_error_releases_pool_slot() {
-        let mut el = make_test_loop();
-
-        // Set up a UDP socket state (need at least one for the handler).
-        if el.driver.udp_sockets.is_empty() {
-            return; // Skip if no UDP sockets configured.
-        }
+        let mut el = udp_loop();
 
         let data = b"datagram";
+        let free_before = el.driver.send_copy_pool.free_count();
         let (pool_slot, _ptr, _len) = el
             .driver
             .send_copy_pool
             .copy_in(crate::buffer::send_copy::SlotOwner::NONE, data)
             .unwrap();
-        let free_before = el.driver.send_copy_pool.free_count();
 
         // Pop the send slot we'll "simulate" — so the CQE pushes it back cleanly
         // (mirrors the real submit path).
         let slot_idx = el.driver.udp_sockets[0].send_freelist.pop().unwrap();
 
-        // Simulate UDP send CQE (success).
-        let udp_index = 0u32;
         let payload = crate::backend::uring::driver::encode_udp_send_payload(slot_idx, pool_slot);
-        let ud = UserData::encode(OpTag::SendMsgUdp, udp_index, payload);
-        el.test_dispatch_cqe(ud.raw(), data.len() as i32, 0);
+        let ud = UserData::encode(OpTag::SendMsgUdp, 0u32, payload);
+        el.test_dispatch_cqe(ud.raw(), -libc::EIO, 0);
 
         assert_eq!(
             el.driver.send_copy_pool.free_count(),
-            free_before + 1,
-            "pool slot not released after UDP send"
+            free_before,
+            "pool slot not released after a failed UDP send"
         );
         assert!(
             el.driver.udp_sockets[0].send_freelist.contains(&slot_idx),
@@ -16096,11 +16114,7 @@ mod tests {
 
     #[test]
     fn handle_send_msg_udp_wakes_send_ready_waiter() {
-        let mut el = make_test_loop();
-
-        if el.driver.udp_sockets.is_empty() {
-            return;
-        }
+        let mut el = udp_loop();
 
         // Register a waiter as though a task had polled UdpSendHalf::send_ready.
         el.executor.udp_send_ready_waiters[0] = Some(42);
@@ -16121,6 +16135,170 @@ mod tests {
             el.executor.udp_send_ready_waiters[0].is_none(),
             "send_ready waiter not cleared after CQE"
         );
+    }
+
+    /// A UDP send that fails in its completion is reported by the socket's
+    /// next `send_to`, which sends nothing, or by `take_error`. Only the
+    /// first error since the last report is kept, and a report clears it.
+    #[test]
+    fn a_failed_udp_send_is_reported_by_the_next_send_to_or_take_error() {
+        let mut el = udp_loop();
+        let peer: std::net::SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let free_slots = el.driver.udp_sockets[0].send_freelist.len();
+
+        // Two sends in flight, both failing: the first error is kept.
+        el.driver.udp_send_to(0, peer, b"datagram", None).unwrap();
+        let first = last_udp_send(&el);
+        el.driver.udp_send_to(0, peer, b"datagram", None).unwrap();
+        let second = last_udp_send(&el);
+        el.test_dispatch_cqe(first, -libc::EAFNOSUPPORT, 0);
+        el.test_dispatch_cqe(second, -libc::EIO, 0);
+        let err = el.driver.take_udp_send_error(0).expect("an error");
+        assert_eq!(err.raw_os_error(), Some(libc::EAFNOSUPPORT));
+        assert!(el.driver.take_udp_send_error(0).is_none(), "cleared");
+
+        // The next `send_to` returns it and pushes nothing.
+        el.driver.udp_send_to(0, peer, b"datagram", None).unwrap();
+        let ud = last_udp_send(&el);
+        el.test_dispatch_cqe(ud, -libc::EACCES, 0);
+        el.driver.ring.last_pushed = None;
+        match el.driver.udp_send_to(0, peer, b"datagram", None) {
+            Err(crate::error::UdpSendError::Io(e)) => {
+                assert_eq!(e.raw_os_error(), Some(libc::EACCES))
+            }
+            other => panic!("expected the stored error, got {other:?}"),
+        }
+        assert!(el.driver.ring.last_pushed.is_none(), "nothing was sent");
+        assert_eq!(el.driver.udp_sockets[0].send_freelist.len(), free_slots);
+        assert!(el.driver.take_udp_send_error(0).is_none(), "cleared");
+        el.driver.udp_send_to(0, peer, b"datagram", None).unwrap();
+
+        // A success stores nothing.
+        let ud = last_udp_send(&el);
+        el.test_dispatch_cqe(ud, 8, 0);
+        assert!(el.driver.take_udp_send_error(0).is_none());
+    }
+
+    /// An `ECONNREFUSED` on a send to the connected peer that is sent again
+    /// stores no error; the resend's failure does.
+    #[test]
+    fn a_udp_send_error_is_stored_only_for_the_final_attempt() {
+        let (mut el, _) = udp_connected_loop();
+        let peer = el.driver.udp_sockets[0].connected_peer.unwrap();
+        el.driver.udp_send_to(0, peer, b"datagram", None).unwrap();
+        let ud = last_udp_send(&el);
+        el.test_dispatch_cqe(ud, -libc::ECONNREFUSED, 0);
+        assert_eq!(el.driver.udp_sockets[0].send_error, None, "being resent");
+        el.test_dispatch_cqe(ud, -libc::ECONNREFUSED, 0);
+        assert_eq!(
+            el.driver.udp_sockets[0].send_error,
+            Some(libc::ECONNREFUSED)
+        );
+    }
+
+    /// A payload longer than a UDP datagram can carry is refused with
+    /// `EMSGSIZE` by `send_to`, even when it fits a send-pool slot.
+    #[test]
+    fn an_oversized_udp_datagram_is_refused_with_emsgsize() {
+        let mut cfg = test_config();
+        cfg.udp_bind = vec!["127.0.0.1:0".parse().unwrap()];
+        cfg.send_copy_slot_size = 70_000;
+        cfg.send_copy_count = 4;
+        let mut el = make_test_loop_with_config(cfg);
+        let peer: std::net::SocketAddr = "127.0.0.1:9".parse().unwrap();
+        el.driver.ring.last_pushed = None;
+        match el.driver.udp_send_to(0, peer, &[0; 65_508], None) {
+            Err(crate::error::UdpSendError::Io(e)) => {
+                assert_eq!(e.raw_os_error(), Some(libc::EMSGSIZE))
+            }
+            other => panic!("expected EMSGSIZE, got {other:?}"),
+        }
+        assert!(el.driver.ring.last_pushed.is_none());
+        el.driver.udp_send_to(0, peer, &[0; 65_507], None).unwrap();
+    }
+
+    // ── UDP at worker exit ─────────────────────────────────────────
+
+    /// Exit waits for a UDP send in the kernel and returns its slots.
+    #[test]
+    fn shutdown_waits_for_an_in_flight_udp_send() {
+        let mut el = udp_loop();
+        let rx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let free_slots = el.driver.udp_sockets[0].send_freelist.len();
+        let free_pool = el.driver.send_copy_pool.free_count();
+        el.driver
+            .udp_send_to(0, rx.local_addr().unwrap(), b"datagram", None)
+            .unwrap();
+        assert_eq!(el.driver.udp_sockets[0].sends_in_flight(), 1);
+
+        el.driver.run_shutdown();
+        assert_eq!(el.driver.udp_sockets[0].send_freelist.len(), free_slots);
+        assert_eq!(el.driver.send_copy_pool.free_count(), free_pool);
+    }
+
+    /// Exit cancels each UDP socket's multishot receive and waits for its
+    /// last completion, so the provided buffer ring is unregistered with no
+    /// receive armed on it.
+    #[test]
+    fn shutdown_cancels_the_udp_multishot_receive() {
+        let mut el = udp_loop();
+        el.driver.ring.flush().unwrap();
+        assert!(el.driver.udp_sockets[0].recv_armed);
+
+        let start = std::time::Instant::now();
+        el.driver.run_shutdown();
+        assert!(
+            !el.driver.udp_sockets[0].recv_armed,
+            "the receive is still armed"
+        );
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "shutdown waited {:?} for the receive",
+            start.elapsed()
+        );
+    }
+
+    /// A UDP resend the ring refused has nothing in the kernel: exit returns
+    /// its slots at once instead of waiting for a completion.
+    #[test]
+    fn shutdown_releases_a_udp_resend_waiting_for_a_push() {
+        let (mut el, _) = udp_connected_loop();
+        let peer = el.driver.udp_sockets[0].connected_peer.unwrap();
+        let free_slots = el.driver.udp_sockets[0].send_freelist.len();
+        let free_pool = el.driver.send_copy_pool.free_count();
+        el.driver.udp_send_to(0, peer, b"datagram", None).unwrap();
+        let ud = last_udp_send(&el);
+        // Take the send's own CQE out of the ring, then fail it as if it
+        // had picked up an ICMP error, with the resend's push refused.
+        el.driver.ring.flush().unwrap();
+        let mut cqes = Vec::new();
+        for _ in 0..100 {
+            el.driver.ring.reap(&mut cqes);
+            if cqes.iter().any(|(u, _, _)| *u == ud) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(cqes.iter().any(|(u, _, _)| *u == ud), "no send CQE");
+        // The receive's completions (an ICMP error ends it) are handled as
+        // the loop would, so its armed state stays true to the kernel's.
+        for &(u, res, flags) in cqes.iter().filter(|(u, _, _)| *u != ud) {
+            el.test_dispatch_cqe(u, res, flags);
+        }
+        el.driver.ring.force_push_failures(1);
+        el.test_dispatch_cqe(ud, -libc::ECONNREFUSED, 0);
+        assert_eq!(el.driver.udp_resend_retries.len(), 1);
+
+        let start = std::time::Instant::now();
+        el.driver.run_shutdown();
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "shutdown waited {:?} for a resend with nothing in the kernel",
+            start.elapsed()
+        );
+        assert!(el.driver.udp_resend_retries.is_empty());
+        assert_eq!(el.driver.udp_sockets[0].send_freelist.len(), free_slots);
+        assert_eq!(el.driver.send_copy_pool.free_count(), free_pool);
     }
 
     /// `send_ready` waits for a copy-pool slot as well as a socket send slot,

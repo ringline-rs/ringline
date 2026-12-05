@@ -630,6 +630,16 @@ impl DriverIo for Driver {
         Ok(())
     }
 
+    /// The socket's `SO_ERROR`, which reading clears. Sends here are
+    /// synchronous and return their own errors, so this holds only what the
+    /// kernel has queued since, such as an ICMP error on a connected socket.
+    fn udp_take_error(&mut self, udp_index: u32) -> io::Result<Option<io::Error>> {
+        let Some(sock) = self.udp_sockets.get(udp_index as usize) else {
+            return Err(io::Error::other("invalid UDP socket index"));
+        };
+        self.backend.take_socket_error(sock.fd)
+    }
+
     /// This driver hands out no provided buffers.
     #[inline]
     fn release_udp_buf(&mut self, _udp_index: u32, _bid: u16) {}

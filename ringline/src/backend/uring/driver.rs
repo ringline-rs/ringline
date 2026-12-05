@@ -98,9 +98,59 @@ pub(crate) struct UdpSocketState {
     pub rearm_at: Option<std::time::Instant>,
     /// When an error that delayed the receive was last logged.
     pub logged_at: Option<std::time::Instant>,
+    /// Whether the socket's multishot receive is in the kernel: set when its
+    /// push succeeds, cleared by a receive completion without
+    /// `IORING_CQE_F_MORE` (`note_udp_recv_cqe`). `run_shutdown` waits for it
+    /// to clear after cancelling the socket's requests.
+    pub recv_armed: bool,
+    /// The errno of the first send on this socket that failed in its
+    /// completion since the last report. The next `send_to` returns it, and
+    /// so does `UdpSendHalf::take_error`; both clear it.
+    pub send_error: Option<i32>,
     // ── Send state: fixed-size ring of per-SQE slots + a stack-freelist ──
     pub send_slots: Box<[UdpSendSlot]>,
     pub send_freelist: Vec<u16>,
+}
+
+impl UdpSocketState {
+    /// Sends in the kernel or waiting on `udp_resend_retries`: the send
+    /// slots not on the freelist.
+    pub(crate) fn sends_in_flight(&self) -> usize {
+        self.send_slots.len() - self.send_freelist.len()
+    }
+}
+
+/// The largest UDP payload a single datagram, or the whole of a GSO send, can
+/// carry: the 16-bit length of an IPv4 packet less its 20-byte header and the
+/// 8-byte UDP header, or of an IPv6 payload less the UDP header. The kernel
+/// fails a longer send with `EMSGSIZE` (`udp_sendmsg`, `__ip_append_data`,
+/// `__ip6_append_data`).
+pub(crate) fn udp_max_payload(peer: &SocketAddr) -> usize {
+    match peer {
+        SocketAddr::V4(_) => 65_535 - 20 - 8,
+        // A dual-stack socket sends to an IPv4-mapped peer over IPv4.
+        SocketAddr::V6(a) if a.ip().to_ipv4_mapped().is_some() => 65_535 - 20 - 8,
+        SocketAddr::V6(_) => 65_535 - 8,
+    }
+}
+
+/// Set `SO_REUSEPORT` on `fd`.
+pub(crate) fn set_reuseport(fd: libc::c_int) -> io::Result<()> {
+    let optval: libc::c_int = 1;
+    // SAFETY: `optval` outlives the call and the length is its size.
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_REUSEPORT,
+            &optval as *const _ as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// What an adopted connection brings from the worker that parked it.
@@ -1729,6 +1779,7 @@ impl Driver {
                     "failed to submit initial UDP multishot recv: {e}"
                 ))
             })?;
+            driver.udp_sockets[udp_idx].recv_armed = true;
         }
 
         Ok(driver)
@@ -3327,17 +3378,14 @@ impl Driver {
         // with the option set Linux's free-port search can return a port
         // another SO_REUSEPORT socket already holds, so it is left off then.
         // A reserved socket already has it.
-        if !bound && bind_addr.port() != 0 {
-            let optval: libc::c_int = 1;
-            unsafe {
-                libc::setsockopt(
-                    fd,
-                    libc::SOL_SOCKET,
-                    libc::SO_REUSEPORT,
-                    &optval as *const _ as *const libc::c_void,
-                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-                );
-            }
+        // A failure is returned, as on the mio backend: without the option a
+        // second worker's bind of the port fails with `EADDRINUSE`.
+        if !bound
+            && bind_addr.port() != 0
+            && let Err(err) = set_reuseport(fd)
+        {
+            unsafe { libc::close(fd) };
+            return Err(crate::error::Error::Io(err));
         }
 
         // Enable UDP GRO. Opt-in, so a failure is hard rather than silent —
@@ -3470,6 +3518,8 @@ impl Driver {
             recv_errors: 0,
             rearm_at: None,
             logged_at: None,
+            recv_armed: false,
+            send_error: None,
         })
     }
 
@@ -3479,6 +3529,11 @@ impl Driver {
     /// `Config::udp_send_slots`) and submits a `sendmsg` SQE. Multiple sends
     /// can be in flight concurrently; returns `PoolExhausted` when no free
     /// send slot or copy-pool slot is available.
+    ///
+    /// An error an earlier send on the socket completed with
+    /// (`UdpSocketState::send_error`) is returned first, and this datagram is
+    /// not sent. `DATAGRAMS_SENT` is counted when a send completes without
+    /// error (`handle_send_msg_udp`).
     ///
     /// When `gso_segment_size` is `Some(s)`, attaches a `UDP_SEGMENT`
     /// control message: the kernel splits `data` into back-to-back
@@ -3499,6 +3554,18 @@ impl Driver {
             return Err(crate::error::UdpSendError::Io(std::io::Error::other(
                 "invalid UDP socket index",
             )));
+        }
+
+        if let Some(err) = self.take_udp_send_error(udp_index) {
+            return Err(crate::error::UdpSendError::Io(err));
+        }
+
+        // A payload longer than a UDP datagram can carry fails in the kernel
+        // with `EMSGSIZE`; return it now rather than from a later call.
+        if data.len() > udp_max_payload(&peer) {
+            return Err(crate::error::UdpSendError::Io(
+                std::io::Error::from_raw_os_error(libc::EMSGSIZE),
+            ));
         }
 
         // Reject oversize datagrams up front with a non-retryable error so
@@ -3566,10 +3633,7 @@ impl Driver {
             let ud = UserData::encode(OpTag::SendUdp, udp_index, payload);
             self.udp_sockets[idx].send_slots[slot_idx as usize].fast_buf = (ptr as usize, len);
             return match self.ring.submit_send_udp(fd_index, ptr, len, ud) {
-                Ok(()) => {
-                    crate::metrics::UDP.increment(crate::metrics::udp::DATAGRAMS_SENT);
-                    Ok(())
-                }
+                Ok(()) => Ok(()),
                 Err(_) => {
                     self.send_copy_pool.release(pool_slot);
                     self.udp_sockets[idx].send_freelist.push(slot_idx);
@@ -3618,10 +3682,7 @@ impl Driver {
         let ud = UserData::encode(OpTag::SendMsgUdp, udp_index, payload);
 
         match self.ring.submit_sendmsg(fd_index, msghdr_ptr, ud) {
-            Ok(()) => {
-                crate::metrics::UDP.increment(crate::metrics::udp::DATAGRAMS_SENT);
-                Ok(())
-            }
+            Ok(()) => Ok(()),
             Err(_) => {
                 self.send_copy_pool.release(pool_slot);
                 self.udp_sockets[idx].send_freelist.push(slot_idx);
@@ -3794,7 +3855,38 @@ impl Driver {
         // engine.
         if result.is_err() {
             self.udp_awaiting_buffers.push(udp_index);
+        } else {
+            self.udp_sockets[idx].recv_armed = true;
         }
+    }
+
+    /// Record a completion of socket `udp_index`'s multishot receive: one
+    /// without `IORING_CQE_F_MORE` ends it.
+    pub(crate) fn note_udp_recv_cqe(&mut self, udp_index: u32, flags: u32) {
+        if !cqueue::more(flags)
+            && let Some(sock) = self.udp_sockets.get_mut(udp_index as usize)
+        {
+            sock.recv_armed = false;
+        }
+    }
+
+    /// Record the errno of a UDP send that failed in its completion, unless
+    /// an earlier failure on the socket has not been reported yet.
+    pub(crate) fn store_udp_send_error(&mut self, udp_index: u32, errno: i32) {
+        if let Some(sock) = self.udp_sockets.get_mut(udp_index as usize)
+            && sock.send_error.is_none()
+        {
+            sock.send_error = Some(errno);
+        }
+    }
+
+    /// Take the error `store_udp_send_error` recorded on socket `udp_index`.
+    pub(crate) fn take_udp_send_error(&mut self, udp_index: u32) -> Option<io::Error> {
+        self.udp_sockets
+            .get_mut(udp_index as usize)?
+            .send_error
+            .take()
+            .map(io::Error::from_raw_os_error)
     }
 
     /// At shutdown, release a send's pool slot, settling any awaited send it
@@ -3973,6 +4065,12 @@ impl Driver {
                     slab.release(slab_idx);
                 }
             }
+            // Nothing is sent again at shutdown, so a send that failed with
+            // `ECONNREFUSED` releases too.
+            OpTag::SendUdp | OpTag::SendMsgUdp => self.release_udp_send_at_shutdown(ud),
+            // The datagram's provided buffer goes back with the ring, which
+            // is unregistered below.
+            OpTag::RecvUdp | OpTag::RecvMsgUdp => self.note_udp_recv_cqe(ud.conn_index(), flags),
             // Merged accept: nothing will serve the connection.
             OpTag::AcceptMulti if result >= 0 => unsafe {
                 libc::close(result);
@@ -3986,6 +4084,32 @@ impl Driver {
             },
             _ => {}
         }
+    }
+
+    /// At shutdown, return a UDP send's socket send slot and copy-pool slot:
+    /// its operation has completed, or it waits on `udp_resend_retries` and
+    /// has nothing in the kernel.
+    fn release_udp_send_at_shutdown(&mut self, ud: UserData) {
+        let (slot_idx, pool_slot) = decode_udp_send_payload(ud.payload());
+        let Some(sock) = self.udp_sockets.get_mut(ud.conn_index() as usize) else {
+            return;
+        };
+        if (slot_idx as usize) >= sock.send_slots.len() || sock.send_freelist.contains(&slot_idx) {
+            return;
+        }
+        sock.send_freelist.push(slot_idx);
+        if self.send_copy_pool.in_use(pool_slot) {
+            self.send_copy_pool.release(pool_slot);
+        }
+    }
+
+    /// Whether a UDP socket has a send or its multishot receive in the
+    /// kernel. Each names memory this driver owns: the send slot's `msghdr`
+    /// and copy-pool slot, the receive's `msghdr` and provided buffers.
+    fn udp_ops_in_flight(&self) -> bool {
+        self.udp_sockets
+            .iter()
+            .any(|s| s.sends_in_flight() > 0 || s.recv_armed)
     }
 
     /// Close the connections queued for this worker. Dropping a receiver
@@ -4091,6 +4215,16 @@ impl Driver {
         // A parked `Shutdown` has nothing in the kernel either, and the
         // Close below ends the socket.
         self.pending_shutdown_retries.clear();
+        // A UDP resend the ring refused has nothing in the kernel either.
+        for ud in std::mem::take(&mut self.udp_resend_retries) {
+            self.release_udp_send_at_shutdown(ud);
+        }
+        // A UDP re-arm that waits has nothing in the kernel, and none is made
+        // at shutdown.
+        self.udp_awaiting_buffers.clear();
+        for sock in &mut self.udp_sockets {
+            sock.rearm_at = None;
+        }
         // A send waiting for room has nothing in the kernel either.
         let max = self.connections.max_slots();
         for i in 0..max {
@@ -4146,6 +4280,19 @@ impl Driver {
                     // holds no slab entry, and tries again on a refusal.
                     holding_sends.push(i);
                 }
+            }
+        }
+
+        // Cancel every request on each UDP socket's fixed file: its multishot
+        // receive, which otherwise stays armed, and any send waiting for room
+        // in the socket's send buffer. The loop below waits for their
+        // completions, since the requests name memory this driver owns.
+        let mut udp_cancels_to_retry: Vec<u32> = Vec::new();
+        for sock in &self.udp_sockets {
+            if (sock.recv_armed || sock.sends_in_flight() > 0)
+                && self.ring.submit_cancel_all(sock.fd_index).is_err()
+            {
+                udp_cancels_to_retry.push(sock.fd_index);
             }
         }
 
@@ -4213,6 +4360,11 @@ impl Driver {
                     cancels_to_retry.push(i);
                 }
             }
+            for i in std::mem::take(&mut udp_cancels_to_retry) {
+                if self.ring.submit_cancel_all(i).is_err() {
+                    udp_cancels_to_retry.push(i);
+                }
+            }
             // A cancel for a command that has completed since finds nothing.
             for ud in std::mem::take(&mut disk_cancels_to_retry) {
                 if self.ring.submit_async_cancel(ud, 0).is_err() {
@@ -4239,6 +4391,7 @@ impl Driver {
                 && !self.send_slab.has_in_flight()
                 && self.direct_recvs.iter().all(Option::is_none)
                 && !self.disk_commands_in_flight()
+                && !self.udp_ops_in_flight()
             {
                 break;
             }
@@ -4265,6 +4418,13 @@ impl Driver {
             self.send_slab.leak_in_flight();
             self.send_copy_pool.leak_backing();
         }
+        // A UDP operation still in the kernel when the bound ran out can read
+        // or write the copy pool, its socket's `msghdr`s and its provided
+        // buffers after this driver is gone, so they are leaked.
+        let udp_leak = self.udp_ops_in_flight();
+        if udp_leak {
+            self.send_copy_pool.leak_backing();
+        }
         // The memory of a disk command still in flight is spread over this
         // driver (the statx box) and the executor (the buffer a read or
         // write future owns, or parked when it was dropped), so the worker
@@ -4274,10 +4434,19 @@ impl Driver {
         // 4. Unregister the UDP provided buffer rings before Driver is dropped
         // (which munmaps the ring memory). Unregistering releases the
         // kernel's pin on the ring pages.
-        for udp_bufs in &self.udp_provided_bufs {
+        // A ring whose receive is still armed stays registered and is leaked
+        // below.
+        for (udp_bufs, sock) in self.udp_provided_bufs.iter().zip(&self.udp_sockets) {
+            if sock.recv_armed {
+                continue;
+            }
             if self.ring.unregister_buf_ring(udp_bufs.bgid()).is_err() {
                 crate::metrics::RING.increment(crate::metrics::ring::SQE_SUBMIT_FAILURES);
             }
+        }
+        if udp_leak {
+            std::mem::forget(std::mem::take(&mut self.udp_provided_bufs));
+            std::mem::forget(std::mem::take(&mut self.udp_sockets));
         }
 
         // The eventfd is owned by `WakeHandle` (`WakeFdInner` closes it when
@@ -4568,6 +4737,38 @@ mod field_order_tests {
             ring_pos < send_slab_pos,
             "Driver::ring must be declared before Driver::send_slab \
              so the ring is closed before the slab drops",
+        );
+    }
+}
+
+#[cfg(test)]
+mod udp_socket_tests {
+    use super::*;
+
+    /// `set_reuseport` reports a failed `setsockopt`: on a pipe, which is not
+    /// a socket, `ENOTSOCK`. `setup_udp_socket` returns that error.
+    #[test]
+    fn set_reuseport_reports_a_failure() {
+        let mut fds = [0 as libc::c_int; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let err = set_reuseport(fds[0]).expect_err("a pipe takes no SO_REUSEPORT");
+        assert_eq!(err.raw_os_error(), Some(libc::ENOTSOCK));
+        let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        set_reuseport(std::os::fd::AsRawFd::as_raw_fd(&sock)).expect("a UDP socket takes it");
+        unsafe {
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+        }
+    }
+
+    /// The UDP payload bound `send_to` refuses beyond with `EMSGSIZE`.
+    #[test]
+    fn udp_max_payload_by_family() {
+        assert_eq!(udp_max_payload(&"127.0.0.1:1".parse().unwrap()), 65_507);
+        assert_eq!(udp_max_payload(&"[::1]:1".parse().unwrap()), 65_527);
+        assert_eq!(
+            udp_max_payload(&"[::ffff:127.0.0.1]:1".parse().unwrap()),
+            65_507
         );
     }
 }
