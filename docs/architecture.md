@@ -33,7 +33,9 @@ Within the core crate, the main boundaries are:
   in Ringkern's completion ring. In a `ringline_uring_backend` build the
   same driver runs on `UringBackend` (`backend/portable/uring.rs`), which
   submits each operation to io_uring, and `backend/uring/`'s driver is not
-  compiled.
+  compiled. On Hermit with the `ringkern-backend` feature it runs on
+  `RingkernBackend` (`backend/portable/ringkern.rs`), which submits each
+  operation to Ringkern's ring2 kernel ring.
 - Optional services: resolver, process spawner, blocking pool, filesystem,
   direct I/O, NVMe, and registered memory regions.
 
@@ -171,7 +173,12 @@ The Mio column describes `MioBackend`. In a `ringline_uring_backend` build
 the portable driver runs on `UringBackend` instead: its cross-thread wake is
 an eventfd, sockets and files take slots in the ring's fixed file table when
 it has room, and file reads and writes of at most 0x7fff_f000 bytes run on
-the ring.
+the ring. On Hermit with the `ringkern-backend` feature it runs on
+`RingkernBackend`: TCP socket operations and NVMe reads and writes are
+operations on one ring2 ring per worker (fsync runs on the disk-I/O pool),
+the cross-thread wake is `sys_ring2_wake`, regions from
+`Runtime::register_region` are registered with the ring, and UDP is not
+supported.
 
 Mio therefore does not emulate CQEs, provided-buffer rings, fixed files, or
 zero-copy sends. Conversely, the io_uring loop is completion-driven rather

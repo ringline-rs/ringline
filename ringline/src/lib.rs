@@ -150,6 +150,28 @@
 //! the thread pool. Launch checks the kernel version and `RLIMIT_MEMLOCK` as
 //! the io_uring driver does.
 //!
+//! The portable driver on Ringkern: an experimental build for Hermit
+//! unikernels on Ringkern, a Hermit fork. The `ringkern-backend` feature runs
+//! the portable driver on Ringkern's ring2 kernel ring in place of mio, and
+//! [`backend`] returns `Backend::Ringkern`. TCP sockets, and reads and writes
+//! on the NVMe block device, complete on one ring per worker; fsync runs on
+//! the disk-I/O thread pool. UDP is not supported: a UDP bind fails at launch
+//! with `Unsupported`. Regions in [`ConfigBuilder::registered_regions`] are
+//! registered with each worker's ring at launch, and
+//! [`Runtime::register_region`] registers one later. A read or write on the
+//! block device from a buffer in a registered region transfers without the
+//! kernel driver's bounce buffer. A configured region the kernel refuses is
+//! logged and its transfers take the bounce buffer, whereas
+//! `register_region` returns the error. Each worker's ring has a slot for
+//! every operation the worker can have in flight: 7 per connection in
+//! [`ConfigBuilder::max_connections`], plus each enabled fs and direct I/O
+//! subsystem's commands in flight and two per file, up to 262,144. Past
+//! that, operations other than cancels wait in the backend in submission
+//! order for a slot, which an operation queued behind idle receives may
+//! never get. Ringkern allocates the slots' state when the ring is set up,
+//! so a worker's memory grows with `max_connections`. The build needs a
+//! Ringkern kernel built with its `ring2` and `nvme` features to link.
+//!
 //! In this crate's documentation, "on io_uring", "the io_uring backend" and
 //! "io_uring only" mean the io_uring driver, the default Linux build; a
 //! statement made for it says nothing about the `ringline_uring_backend`
@@ -157,7 +179,8 @@
 //! build too. A statement that holds only where the portable driver runs on
 //! mio itself (one about mio's readiness polling, or the system calls it
 //! makes) names the `ringline_uring_backend` build as an exception or
-//! describes it separately.
+//! describes it separately, and so does a statement that does not hold on
+//! the Ringkern build.
 
 // A stub-engine build (`RINGLINE_STUB_ENGINE=1`) only checks that the
 // driver compiles without `UringEngine`; nothing reads the operations it
@@ -240,6 +263,10 @@ pub enum Backend {
     /// `--cfg ringline_uring_backend` (Linux 6.8+). Experimental.
     #[cfg(uring_engine_only)]
     PortableIoUring,
+    /// The portable driver on Ringkern's ring2 kernel ring: Hermit with the
+    /// `ringkern-backend` feature. Experimental.
+    #[cfg(all(target_os = "hermit", feature = "ringkern-backend"))]
+    Ringkern,
 }
 
 impl std::fmt::Display for Backend {
@@ -249,6 +276,8 @@ impl std::fmt::Display for Backend {
             Backend::Mio => f.write_str("mio"),
             #[cfg(uring_engine_only)]
             Backend::PortableIoUring => f.write_str("portable-io_uring"),
+            #[cfg(all(target_os = "hermit", feature = "ringkern-backend"))]
+            Backend::Ringkern => f.write_str("ringkern"),
         }
     }
 }
@@ -263,7 +292,15 @@ pub fn backend() -> Backend {
     {
         Backend::PortableIoUring
     }
-    #[cfg(not(any(has_io_uring, uring_engine_only)))]
+    #[cfg(all(target_os = "hermit", feature = "ringkern-backend"))]
+    {
+        Backend::Ringkern
+    }
+    #[cfg(not(any(
+        has_io_uring,
+        uring_engine_only,
+        all(target_os = "hermit", feature = "ringkern-backend")
+    )))]
     {
         Backend::Mio
     }
@@ -333,7 +370,8 @@ pub fn supports(cap: Capability) -> bool {
         // Properties of the io_uring driver's UDP path. The portable driver
         // sends with a synchronous `send_to` and receives into its own
         // buffer on every backend, io_uring included, so its build never
-        // reports them, even if `has_io_uring` were set beside it.
+        // reports them, even if `has_io_uring` were set beside it. On the
+        // Ringkern backend there is no UDP at all.
         Capability::UdpSendSlots | Capability::UdpRecvBufferRing => {
             cfg!(all(has_io_uring, not(uring_engine_only)))
         }

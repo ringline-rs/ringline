@@ -83,7 +83,11 @@ pub unsafe trait IoBuf: 'static {
     /// the `RegionId`, which names the region on every worker. Unregister a
     /// region only after every buffer that names it has been returned or
     /// dropped: a dropped future keeps its buffer until the operation
-    /// completes. The mio backend ignores the region.
+    /// completes. The mio backend ignores the region, except on Hermit with
+    /// the `ringkern-backend` feature, where a direct I/O read or write on
+    /// the NVMe device from a buffer at a 4-byte aligned address inside the
+    /// region transfers without the kernel driver's bounce buffer, and any
+    /// other runs as if the buffer named no region.
     ///
     /// A type that also implements [`SendGuard`](crate::SendGuard) has two
     /// `region` methods; call them as `IoBuf::region(&v)` and

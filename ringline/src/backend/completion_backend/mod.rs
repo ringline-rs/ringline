@@ -23,10 +23,12 @@
 //!    within the [`Limits`] it passed to [`CompletionBackend::setup`].
 //! 2. [`Op::Close`] completes after every other operation on its descriptor
 //!    has completed, those still pending with `-ECANCELED`. The driver needs
-//!    no link chain to order them. A driver submits a graceful (non-reset)
-//!    `Close` only after the descriptor's sends have completed or its close
-//!    deadline has passed, so a graceful close cancels nothing the driver
-//!    still wants.
+//!    no link chain to order them. On a file the `Close` cancels nothing:
+//!    its `Read`, `Write` and `Fsync` complete with their own results first,
+//!    since one that reached the device has already moved its data. A
+//!    driver submits a graceful (non-reset) `Close` only after the
+//!    descriptor's sends have completed or its close deadline has passed, so
+//!    a graceful close cancels nothing the driver still wants.
 //! 3. A stream socket has at most one receive-side operation ([`Op::Recv`],
 //!    [`Op::Hangup`]) and one send-side operation ([`Op::Send`],
 //!    [`Op::SendV`], [`Op::Writable`], [`Op::ShutdownWrite`],
@@ -172,6 +174,12 @@
 //! as the timeout, is the worker's only wait, and its waker carries every
 //! cross-thread wake (`crate::wakeup`). No module of the portable driver outside
 //! `backend::portable::mio` names a `mio` item.
+//!
+//! `crate::backend::portable::ringkern::RingkernBackend` implements the trait
+//! on Ringkern's ring2 kernel ring, on Hermit with the `ringkern-backend`
+//! feature, where the portable driver runs on it in place of `MioBackend`.
+//! Its tests run it on a scripted ring on every target; the contract suite
+//! needs loopback sockets that a host test cannot hand to ring2.
 
 // The portable driver uses the trait except `Fsync`, which it sends to the
 // disk-I/O pool; the io_uring build uses none of it. Tests use the rest.
@@ -243,10 +251,10 @@ pub(crate) enum Op<F> {
     },
     /// Send a FIN after every byte of earlier sends. Send-side (contract 3).
     ShutdownWrite { fd: F },
-    /// Complete every other operation on `fd` (those not yet complete with
-    /// `-ECANCELED`), close the descriptor, then complete (contract 2). With
-    /// `reset`, the peer gets a reset instead of a FIN. The descriptor is
-    /// not used again after this is submitted.
+    /// Complete every other operation on `fd` (on a socket, those not yet
+    /// complete with `-ECANCELED`), close the descriptor, then complete
+    /// (contract 2). With `reset`, the peer gets a reset instead of a FIN.
+    /// The descriptor is not used again after this is submitted.
     Close { fd: F, reset: bool },
     /// Receive one datagram into `buf` and its source into `addr`. Datagram
     /// sockets only. Result: the datagram's length, at most `len`. When
