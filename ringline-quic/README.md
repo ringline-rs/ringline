@@ -35,10 +35,12 @@ while let Some(event) = quic.poll_event() {
         _ => {}
     }
 }
-// Drain outgoing packets:
+// Drain outgoing packets. On io_uring, `send_to` can return the error of an
+// earlier datagram, so a failure does not belong to this packet: ignore it
+// per packet and keep draining. QUIC retransmits lost packets.
 while let Some(pkt) = quic.poll_send() {
     for datagram in pkt.datagrams() {
-        udp.send_to(pkt.destination, datagram)?;
+        let _ = udp.send_to(pkt.destination, datagram);
     }
 }
 ```

@@ -28,12 +28,14 @@
 //!         _ => {}
 //!     }
 //! }
-//! // Drain outgoing packets:
+//! // Drain outgoing packets. On io_uring, `send_to` can return the error of
+//! // an earlier datagram, so a failure does not belong to this packet:
+//! // ignore it per packet and keep draining. QUIC retransmits lost packets.
 //! while let Some(pkt) = quic.poll_send() {
-//!     match pkt.segment_size {
-//!         Some(seg) => udp.send_to_gso(pkt.destination, &pkt.data, seg)?,
-//!         None => udp.send_to(pkt.destination, &pkt.data)?,
-//!     }
+//!     let _ = match pkt.segment_size {
+//!         Some(seg) => udp.send_to_gso(pkt.destination, &pkt.data, seg),
+//!         None => udp.send_to(pkt.destination, &pkt.data),
+//!     };
 //! }
 //! ```
 

@@ -244,7 +244,8 @@ Tests (from #318, all backends unless noted):
 `..._rejects_oversize_before_writing`,
 `shutdown_drops_parked_backpressured_send_without_hanging`,
 `canceled_submitted_backpressured_send_cannot_complete_the_next_send`,
-`mio_half_close_completes_submitted_send_and_cancels_capacity_waiter` (mio),
+`mio_half_close_completes_submitted_send_and_cancels_capacity_waiter` (mio;
+no test of this name exists),
 and the end-to-end regression for departure 1: forced push failure after
 TLS encryption on a bounded send fails the operation, closes the
 connection, and the peer observes no record gap. Docs: `architecture.md`

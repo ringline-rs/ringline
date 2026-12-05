@@ -234,8 +234,8 @@ once with its full length. `SEND_EAGAIN` is now a normal backpressure count. Str
 - 16 half-closed stalled peers hold no thread, for coalesced, guard and TLS sends.
   Every byte arrives when the peers read.
 - 16 single-slot sends hold no thread while they wait and after their peers
-  half-close. The FIN closes each connection when its send finishes, so a peer sees a
-  prefix of the handler's sends, with no gap.
+  half-close. The FIN closes nothing: each peer reads its whole payload
+  (`a_fin_during_a_single_slot_send_holds_no_thread`).
 - With `MSG_WAITALL` back on stream sends, the single-slot, TLS and 64 MiB half-closed
   reader tests fail, the first with 16 threads for 16 sends. The 16-connection coalesced
   and guard tests still pass, because those sends hold no thread at the stall point.

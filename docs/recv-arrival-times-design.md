@@ -75,12 +75,10 @@ bytes runs before those bytes are placed anywhere, and in this order:
 
 The record sites:
 
-- io_uring `handle_recv_multi`, in the non-TLS arm, once per completion that
-  passes the stale-slot check. The record runs before the branch on receive
-  domain and mode: segment hold, lend, or accumulator.
-- io_uring `handle_recv_fallback`, before the segmented or accumulator
-  append. `fallback_eligible` excludes TLS connections, so the fallback has
-  no TLS arm.
+- io_uring `handle_recv_direct`, once per completion that returns bytes and
+  passes the stale-slot check, for a plaintext connection.
+- io_uring `install_accepted_with_pending`, for the bytes an accepted
+  connection received before its task started.
 - mio `complete_recv`, once per `Recv` completion that returns bytes on a
   non-TLS connection, before the bytes join the accumulator.
 - TLS on both backends, around the feed of one ciphertext completion or read
@@ -121,21 +119,17 @@ unread = delivered - buffered(conn)
 
 `buffered(conn)` is the bytes the connection holds that no consumer has taken:
 
-- io_uring: the accumulator, the buffer a direct receive holds
-  (`recv_direct_held`), the lent buffer in `pending_recv_bufs` and
-  `segment_hold`;
-- mio: the accumulator.
+- io_uring: the accumulator and the buffer a direct receive holds
+  (`recv_direct_held`);
+- mio: the accumulator and the bytes an armed `Recv`'s buffer holds
+  (`BackendConn::held`).
 
 The accumulator term uses a new `AccumulatorTable::len`, which does not merge
 the frozen remainder; `data()` merges it.
 
-`segment_pinned` is not counted. It holds a buffer already handed to a
-`RecvSegment`, so its bytes are consumed. Bytes inside an in-flight forward
-write are not counted either.
+Bytes inside an in-flight forward write are not counted.
 
-`buffered` is one function per backend. `Driver::holds_unread`, which
-`park_blocker` and `offer_park` use, becomes
-`buffered(conn) > 0 || segment_pinned.is_some()`.
+`buffered` is one function per backend, `recv_buffered`.
 
 The held bytes are contiguous and end at `delivered`, except in the cases
 under "Limits". `delivered` does not change during a reader call: completions
@@ -181,8 +175,6 @@ Cases at the edges:
 - A `with_data` callback that calls `forward_recv_buf` and returns `NeedMore`
   removes bytes in a poll that does not resolve. Those bytes are not part of
   any call's range; the call's `start` comes from its resolving poll.
-- `with_segments` closes the connection when the hold overflows and resolves
-  to `Ok(0)` with `k > 0`. It trims by `k` and sets `latest` to `None`.
 
 A range that starts below `base` takes the oldest entry's time for its first
 byte, and a range that ends past `delivered` takes the newest entry's time for
@@ -192,9 +184,8 @@ counter counts only these lookups; the reordering cases under "Limits" return
 wrong times without it.
 
 The reporting readers are the public readers on `Connection` and `RecvHalf`:
-`with_data`, `with_data_result`, `with_bytes`, `with_bytes_segments`,
-`try_with_data`, and, on io_uring, `with_segments`. Forwards, `ConnStream`,
-`SegmentReader::next` and `recv_owned_segment` do not set `latest`.
+`with_data`, `with_data_result`, `with_bytes` and `try_with_data`. Forwards
+and `ConnStream` do not set `latest`.
 
 ### Bounding the log
 
@@ -431,8 +422,7 @@ It is not part of this design.
 - #670 made `park_blocker` refuse a connection with a lent buffer in
   `pending_recv_bufs`.
 - #671 (the fix for #669) added `Driver::holds_unread`, which `park_blocker`
-  and `offer_park` share. It is now `recv_buffered(conn) > 0 ||
-  segment_pinned.is_some()`.
+  and `offer_park` share. It is now `recv_buffered(conn) > 0`.
 
 ## Cost
 
@@ -443,7 +433,7 @@ It is not part of this design.
 - Per TLS feed: two `buffered` sums.
 - Per poll of a reporting reader: one `buffered` sum, and on the resolving
   poll a second, and pops from the front of the log, one per entry dropped.
-  `buffered` is a few lengths plus the entries of `segment_hold`.
+  `buffered` is two lengths.
 - Memory, fixed: about 88 bytes per connection slot (the deque header, four
   `u64`s and `latest`).
 - Allocation: the deque allocates at a connection's first record (capacity
@@ -456,7 +446,7 @@ It is not part of this design.
   16,000.
 - Cache: per connection, the log (at an 88-byte stride, a quarter of the
   slots span three cache lines and the rest two), the front of its deque,
-  and the `segment_hold` header that `recv_buffered` reads are touched per
+  and the accumulator header that `recv_buffered` reads are touched per
   record and per read.
 - Memory, worst case: a connection whose peer sends more than 1024 small
   segments while its parser returns `NeedMore` holds a 16 KiB log, four times
@@ -605,10 +595,7 @@ below or, for a test that names none, removing the record or trim it covers.
   `ConnStream`).
 - A parser that returns more than it was shown, through `with_bytes` and the
   lent-buffer path.
-- Completions recorded while a `RecvSegment` is live, followed by the segment
-  reader dropping, leave the next `with_data`'s `first` at the time of the
-  first byte after the segments handed out.
-- TLS on both backends, segmented reads, the fallback recv path, and mio.
+- TLS on both backends, and mio.
 - 1025 unread batches merge entries, count the merge, and leave 1024 entries.
 - A read whose range starts below `base` or ends past `delivered`, or that
   reads an empty log, counts `CLAMPED` once. Mutation: count once per
