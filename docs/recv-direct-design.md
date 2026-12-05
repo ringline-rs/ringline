@@ -689,7 +689,7 @@ checked whether the cancel can still be pending after 10 s.
   flight, for example after a parked read was dropped, the buffered bytes
   are in that receive's buffer and `try_with_data` returns `None`.
 - `segments`, `recv_owned_segment`, `with_segments`, `with_bytes_segments`
-  and `forward_to` no longer exist (see the note at the top): no read holds
+  and the public `forward_to` no longer exist (see the note at the top): no read holds
   provided buffers.
 - `forward_to_conn` sends from the accumulator (`DirectForward` in
   `runtime/io.rs`): it takes what the accumulator holds, up to what is left

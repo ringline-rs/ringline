@@ -2938,8 +2938,9 @@ impl SendHalf {
     /// record of headroom for a record rustls may have queued ahead of the
     /// data (a key update or an alert), so a message whose ciphertext alone
     /// would exactly fill the pool is refused too. On mio a plaintext or TLS
-    /// `send` takes no send-pool slot, so it never fails for pool reasons.
-    /// (`send_backpressured` does use pool admission on mio.) On both backends, `Other` while a bounded send
+    /// `send` takes no send-pool slot, so it never fails for pool reasons
+    /// (`send_backpressured` does use pool admission on mio). On both
+    /// backends, `Other` while a bounded send
     /// ([`send_admitted`](Self::send_admitted),
     /// [`send_backpressured`](Self::send_backpressured), a waiting batch)
     /// waits for send-pool slots on this connection, so that this send does not
@@ -2974,8 +2975,8 @@ impl SendHalf {
     /// cancel the send. On the mio backend every part is copied: the parts are
     /// gathered into one buffer, which is copied again into the connection's
     /// queue (two copies). On mio the number of parts and guards has no
-    /// limit. A batch
-    /// whose parts carry no bytes is rejected with `InvalidInput`.
+    /// limit. A batch whose parts carry no bytes is rejected with
+    /// `InvalidInput`.
     /// On an io_uring plaintext connection the copy parts of one batch are
     /// gathered into one send-pool slot, so together they must fit the
     /// `slot_size` given to [`ConfigBuilder::send_pool`](crate::ConfigBuilder::send_pool);
@@ -6236,7 +6237,8 @@ impl UdpSendHalf {
     /// the first failure with the earlier chunks already sent, so a retry
     /// after `PoolExhausted` sends those chunks again; io_uring refuses a
     /// send before sending any of it. `DATAGRAMS_SENT` moves once per chunk
-    /// on mio and once per call on io_uring.
+    /// sent on mio, and on io_uring once per GSO send that completes without
+    /// error.
     ///
     /// Errors:
     /// - `Io(InvalidInput)` on io_uring if `data` is too large for the send
@@ -6245,6 +6247,8 @@ impl UdpSendHalf {
     /// - `PoolExhausted` if no free slot is currently available (on mio, if
     ///   a chunk's send would block) — wait on
     ///   [`send_ready`](Self::send_ready) and retry.
+    /// - On io_uring, `SubmissionQueueFull` if the ring refuses the send.
+    /// - On mio, the `Io` error of a chunk's send, as `send_to` describes.
     /// - On io_uring, `Io(EMSGSIZE)` if `data` is longer than one UDP
     ///   datagram can carry, and an earlier send's error, as
     ///   [`send_to`](Self::send_to) describes.

@@ -216,8 +216,9 @@ pub struct Config {
     /// Size this to cover your peak in-flight send count — exhaustion returns an
     /// error to the handler. Memory cost: `send_copy_count * send_copy_slot_size`.
     pub(crate) send_copy_count: u16,
-    /// Size of each copy-send pool slot in bytes. A `send()` wider than one
-    /// slot takes one slot per chunk. On an io_uring plaintext connection the
+    /// Size of each copy-send pool slot in bytes. On io_uring, a `send()`
+    /// wider than one slot takes one slot per chunk. On an io_uring plaintext
+    /// connection the
     /// combined copy parts of one `send_parts()` call must fit in one slot.
     ///
     /// The default is 16448, not 16384, so that one whole worst-case TLS
@@ -1412,10 +1413,11 @@ impl ConfigBuilder {
     /// On io_uring, every copy send takes slots from the pool. On mio, a send
     /// takes no slot: `send` and `send_parts` queue a `Vec`, and the pool
     /// bounds only the admission of
-    /// [`send_admitted`](crate::SendHalf::send_admitted) and
-    /// [`send_backpressured`](crate::SendHalf::send_backpressured) sends,
-    /// which reserve `ceil(len / slot_size)` slots, and the slot size also
-    /// caps one `ConnStream` `poll_write`.
+    /// [`send_admitted`](crate::SendHalf::send_admitted),
+    /// [`send_backpressured`](crate::SendHalf::send_backpressured) and
+    /// `submit_batch_admitted` sends, which reserve `ceil(len / slot_size)`
+    /// slots (on a TLS connection, enough for the ciphertext bound). On both backends the slot size also caps one `ConnStream`
+    /// `poll_write`.
     ///
     /// Default: 1024 slots of 16448 bytes. One slot is consumed per chunk of a
     /// copy send regardless of how few bytes that chunk holds, so `count`

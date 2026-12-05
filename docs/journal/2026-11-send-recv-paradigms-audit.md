@@ -2860,7 +2860,7 @@ No behaviour changed.
   accumulator growth copy in both plaintext receive rows, and words the
   completion-dispatch line without "append".
 - D9: five design docs corrected or annotated (a FIN closes nothing; removed
-  future types; two test names that never existed).
+  future types; a test removed by #921 and one that never existed).
 - D10: left. The released CHANGELOG sections record what shipped.
 - D11: the `HANGUP` metric counts hangup peeks that found the stream ended;
   a FIN closes nothing and an error closes the connection. Same wording in

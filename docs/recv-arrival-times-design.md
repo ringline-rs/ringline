@@ -77,8 +77,8 @@ The record sites:
 
 - io_uring `handle_recv_direct`, once per completion that returns bytes and
   passes the stale-slot check, for a plaintext connection.
-- io_uring `install_accepted_with_pending`, for the bytes an accepted
-  connection received before its task started.
+- io_uring `install_accepted_with_pending`, for the bytes a parked
+  connection carries to the worker that adopts it.
 - mio `complete_recv`, once per `Recv` completion that returns bytes on a
   non-TLS connection, before the bytes join the accumulator.
 - TLS on both backends, around the feed of one ciphertext completion or read
@@ -422,7 +422,8 @@ It is not part of this design.
 - #670 made `park_blocker` refuse a connection with a lent buffer in
   `pending_recv_bufs`.
 - #671 (the fix for #669) added `Driver::holds_unread`, which `park_blocker`
-  and `offer_park` share. It is now `recv_buffered(conn) > 0`.
+  and `offer_park` share. It is now `recv_buffered(conn) > 0`, or the TLS
+  engine holds plaintext not yet delivered to the accumulator.
 
 ## Cost
 
