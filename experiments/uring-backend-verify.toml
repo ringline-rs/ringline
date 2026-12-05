@@ -1,7 +1,7 @@
 # The portable driver on io_uring (`--cfg ringline_uring_backend`).
 #
 # On one VM, applies `change.patch` (an artifact: `git diff <ref>..HEAD`) to
-# `ref` and runs `cargo nextest run {args}` for one build: `mode=p` (the
+# `ref` and runs `cargo nextest run {args}` for one build: `mode=portable` (the
 # portable driver on UringBackend), `mode=uring` (the io_uring default),
 # `mode=epoll` (force-mio) or `mode=poll` (force-mio on mio's poll selector).
 # `args` selects the crates and tests, for example `--workspace` or
@@ -15,13 +15,13 @@
 #   git diff <ref>..HEAD > change.patch
 #   systemslab artifact upload change.patch --context "$CTX"
 #   systemslab submit experiments/uring-backend-verify.toml --context "$CTX" \
-#     -p mode=p -p ref=<ref> -p patch_artifact=<id> -p args="--workspace"
+#     -p mode=portable -p ref=<ref> -p patch_artifact=<id> -p args="--workspace"
 
 name = "uring backend {mode} {args} on {image}"
 
 [params]
 image = "debian-13-6.12"
-mode = "p"
+mode = "portable"
 ref = "ff5423b9"
 repo = "https://github.com/ringline-rs/ringline"
 patch_artifact = "set-me"
@@ -73,7 +73,7 @@ echo 1 > /home/anvil/status
   sudo prlimit --pid $BASHPID --memlock=unlimited:unlimited --nofile=65536:65536 || exit 1
   ulimit -n; ulimit -l
   case "{mode}" in
-    p) FEAT=""; export RUSTFLAGS="--cfg ringline_uring_backend" ;;
+    portable) FEAT=""; export RUSTFLAGS="--cfg ringline_uring_backend" ;;
     uring) FEAT=""; export RUSTFLAGS="" ;;
     epoll) FEAT="--features force-mio"; export RUSTFLAGS="" ;;
     poll) FEAT="--features force-mio"; export RUSTFLAGS="--cfg mio_unsupported_force_poll_poll" ;;

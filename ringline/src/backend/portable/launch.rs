@@ -35,15 +35,20 @@ impl DriverLaunch for Driver {
         Ok(())
     }
 
-    /// As on the io_uring driver. The count includes a provided buffer ring
-    /// per UDP socket, which this driver does not register, so it can ask
-    /// for more than the workers charge.
+    /// As on the io_uring driver, for the ring alone: this driver registers
+    /// neither `registered_regions` nor a provided buffer ring per UDP
+    /// socket, so the count leaves both out.
     #[cfg(uring_engine_only)]
     fn ensure_memlock_limit(
         config: &mut Config,
         workers: usize,
     ) -> Result<(), crate::error::Error> {
-        crate::backend::uring::launch::ensure_memlock_limit(config, workers)
+        let regions = std::mem::take(&mut config.registered_regions);
+        let udp = std::mem::take(&mut config.udp_bind);
+        let result = crate::backend::uring::launch::ensure_memlock_limit(config, workers);
+        config.registered_regions = regions;
+        config.udp_bind = udp;
+        result
     }
 
     fn prepare_fixed_buffer_sends(_config: &mut Config, _workers: usize) {}

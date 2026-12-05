@@ -478,9 +478,10 @@ pub(crate) trait CompletionBackend: Sized {
 
     /// Whether a completion is ready to collect, or the kernel holds work
     /// for the next `wait` or `poll` to run, so that a `wait` would not
-    /// block. That work may post no completion. True when the backend
-    /// cannot tell. Read under [`Caps::DEFER_RECV_ARM`] only; a backend
-    /// without it keeps the default.
+    /// block. That work may post no completion. A backend that reports
+    /// [`Caps::DEFER_RECV_ARM`] returns true when it cannot tell. The driver
+    /// reads it only under that capability, so the default, `false`, is
+    /// never read.
     #[cfg_attr(
         has_io_uring,
         allow(dead_code, reason = "read only by the portable driver")

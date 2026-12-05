@@ -40,10 +40,10 @@
 //!   backend with `-ECANCELED`, cancels its operations in the ring
 //!   (`ASYNC_CANCEL` with `FD | ALL`), and once their completions have
 //!   arrived removes the descriptor from the file table and closes it.
-//!   Before Linux 6.13 a removed fixed file is released only after every
-//!   earlier request on any fixed file, so a graceful close first calls
-//!   `shutdown(SHUT_RDWR)` to send the FIN, and a reset first disconnects
-//!   the socket (`connect` to `AF_UNSPEC`), which sends the reset at once.
+//!   A reset first disconnects the socket (`connect` to `AF_UNSPEC`), which
+//!   sends the reset at once. Before Linux 6.13 a removed fixed file is
+//!   released only after every earlier request on any fixed file, so there
+//!   a graceful close first calls `shutdown(SHUT_RDWR)` to send the FIN.
 //!   A file's `Close` cancels nothing: its reads, writes and fsyncs complete
 //!   on the open file first, as on `MioBackend`.
 //!
@@ -202,9 +202,9 @@ struct Slot {
     fd: Option<OwnedFd>,
     kind: FdKind,
     generation: u32,
-    /// Its index in the fixed file table, when it has one.
+    /// Whether it has an entry in the fixed file table, at its slot index.
     fixed: bool,
-    /// An `AF_UNIX` stream: receives never poll first (see `Kind::Recv`).
+    /// An `AF_UNIX` stream: receives never poll first (see `start_recv`).
     unix: bool,
     /// The last receive left the socket empty.
     recv_drained: bool,
@@ -1093,8 +1093,10 @@ impl CompletionBackend for UringBackend {
             self.complete_now(user_data, -libc::EBADF);
             return Ok(());
         };
-        if self.slots[slot].close.is_some() {
-            // The descriptor is not used after its `Close`.
+        // The descriptor is not used after its `Close`. A `Cancel` names an
+        // operation, not the descriptor, and a file's `Close` waits for its
+        // operations, so a cancel after the close is how they end early.
+        if self.slots[slot].close.is_some() && !matches!(op, Op::Cancel { .. }) {
             self.complete_now(user_data, -libc::EBADF);
             return Ok(());
         }
@@ -1460,6 +1462,57 @@ mod tests {
     }
 
     contract_tests!(small_sq, LoopbackHarness::with_setup(small_sq));
+
+    /// A `Cancel` submitted after a file's `Close` ends the read the close
+    /// waits for, and the close then completes.
+    #[test]
+    fn a_cancel_after_a_files_close_ends_its_read() {
+        use crate::backend::completion_backend::contract::Harness;
+        use std::os::unix::ffi::OsStrExt;
+        let h = LoopbackHarness::with_setup(UringBackend::setup);
+        let mut b = UringBackend::setup(&h.limits()).expect("setup");
+        let path =
+            std::env::temp_dir().join(format!("ringline-uring-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: a valid path string.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0, "mkfifo");
+        // Read-write, so the open does not wait for a writer and a read
+        // waits for data.
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("open the FIFO");
+        let _ = std::fs::remove_file(&path);
+        let fd = b.register(file.into(), FdKind::File).expect("register");
+        let mut buf = [0u8; 8];
+        let read = Op::Read {
+            fd,
+            offset: 0,
+            buf: buf.as_mut_ptr(),
+            len: 8,
+            region: crate::buffer::fixed::RegionId::UNREGISTERED,
+        };
+        // SAFETY: `buf` outlives the read, which completes below.
+        unsafe { b.submit(read, 1) }.expect("read");
+        let mut out = Vec::new();
+        b.wait(&mut out, Some(Duration::from_millis(50)))
+            .expect("wait");
+        assert!(out.is_empty(), "the FIFO read waits: {out:?}");
+        // SAFETY: the operations name no memory.
+        unsafe { b.submit(Op::Close { fd, reset: false }, 2) }.expect("close");
+        unsafe { b.submit(Op::Cancel { fd, target: 1 }, 3) }.expect("cancel");
+        let end = Instant::now() + Duration::from_secs(5);
+        while out.len() < 3 && Instant::now() < end {
+            b.wait(&mut out, Some(Duration::from_millis(100)))
+                .expect("wait");
+        }
+        let result = |ud| out.iter().find(|c| c.user_data == ud).map(|c| c.result);
+        assert_eq!(result(3), Some(0), "the cancel found the read: {out:?}");
+        assert_eq!(result(1), Some(-libc::ECANCELED), "{out:?}");
+        assert_eq!(result(2), Some(0), "{out:?}");
+    }
 
     /// Pushes the ring refuses wait in the overflow queue, and the pushes
     /// after them queue behind them, so `submit` still succeeds (contract 1).
