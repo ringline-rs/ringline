@@ -2671,7 +2671,7 @@ findings are unaffected.
 | D13 | Open at f03eb85d; fixed by RINGLINE-29 (2026-12-04) | `try_with_data` rustdoc names only the empty case (`runtime/io.rs:3347–3348`) |
 | D14 | Open | `eof_truncated` goes through `with_state` (`runtime/io.rs:1563–1564`); its rustdoc (`:3281–3291`) has no Panics section |
 | D15 | No longer applies as written, #1026; the replacement sentence fixed by RINGLINE-29 (2026-12-04) | mio plaintext now arms a receive on a waiting byte only for a reader, a forward or TLS (`backend/mio/event_loop.rs:1424–1435`), so both backends behave alike; the `peer_closed` rustdoc still says mio receives whenever the socket is readable (`runtime/io.rs:3300–3302`) |
-| D16 | Fixed by RINGLINE-29 and this task (RINGLINE-49) | `CLAUDE.md:195` said "recv → accumulator append" and the growth copy was missing from the io_uring and mio rows (RINGLINE-29); the conditional copies in `AccumulatorTable::reclaim` and `unfreeze` were missing from `CLAUDE.md` and `docs/syscalls-and-copies.md` (RINGLINE-49) |
+| D16 | Open at f03eb85d; partly fixed by RINGLINE-29 (2026-12-04); the rest fixed by RINGLINE-49 (2026-12-05) | `CLAUDE.md:195` still says "recv → accumulator append"; the growth copy is missing from the io_uring row (`:279`) and, since #1026, the mio row (`:281`) |
 | D17 | Open; fixed later by RINGLINE-23 (#1064): the rustdoc states the FIN/error split and each backend's sink error | `runtime/io.rs:2652` (`< len` means FIN) and `:2673` (`EPIPE` on sink close) unchanged; io_uring returns the send's errno (`:4123–4131`) |
 | D18 | Partly fixed, #1006; the rest fixed by RINGLINE-29 (2026-12-04) | the TLS truncation comment is fixed (`backend/uring/event_loop.rs:1502–1504`); `docs/recv-direct-design.md:371–372`, `:493`, `:679–681`, `:696`, `:703`, `:766–767`, `:928–932`, `docs/recv-arrival-times-design.md:78`, `:81`, `:125–138`, `:432–459`, `ringline/tests/echo.rs:7754` and the `ringline/tests/recv_direct.rs:1378`, `:1466` test names are unchanged; `docs/recv-direct-design.md:699–701` still says mio reads into an 8 KiB per-worker buffer and appends it (`handle_readable`), a path #1026 removed |
 | D19 | Open at f03eb85d; fixed by RINGLINE-29 (2026-12-04) | `with_bytes` example uses `Bytes::copy_from_slice` (`runtime/io.rs:2859`) while saying `Bytes::slice()` (`:2838`); `docs/syscalls-and-copies.md:80` against `:76`; test name as F26 |
@@ -2860,9 +2860,8 @@ No behaviour changed.
 - D8: `CLAUDE.md` gives 2 copies on mio for `send_parts`, notes the
   accumulator growth copy in both plaintext receive rows, and words the
   completion-dispatch line without "append".
-- D16: the `with_bytes` rows of `CLAUDE.md` and `docs/syscalls-and-copies.md`
-  name the conditional copies in `unfreeze` and `AccumulatorTable::reclaim`
-  while a parser slice is alive, with the bytes each copies (RINGLINE-49).
+- D16: the accumulator growth copy, as D8 above. The conditional copies in
+  `unfreeze` and `AccumulatorTable::reclaim` were left; RINGLINE-49 below.
 - D9: five design docs corrected or annotated (a FIN closes nothing; removed
   future types; a test renamed by #619 whose successor #921 removed, and
   one that never existed).
@@ -2896,3 +2895,20 @@ No behaviour changed.
 
 Not changed: `docs/half-close-design.md` and `docs/ktls-design.md` name
 `handle_readable` in historical text; they were outside the findings.
+
+## RINGLINE-49: the rest of D16 (2026-12-05)
+
+Text only, checked against the code at 388066ee. The `with_bytes` rows of
+`CLAUDE.md` and `docs/syscalls-and-copies.md` now name the copies made when a
+remainder held by `put_back` is merged (`unfreeze`, from `data()`,
+`take_frozen` and `reclaim`) and when `detach_for_recv` reclaims a remainder
+another `Bytes` still references, with the bytes each copies. Two of these
+copy with no parser slice alive: the bytes appended behind a held remainder
+(TLS plaintext, for example), and `detach_for_recv` growing the exact-size
+buffer `reclaim` returned. The summary sentences in both files say the
+receive is zero-copy except for these merges.
+
+Read while checking, not changed: the slow-path comment in `prepend`
+(`accumulator.rs`) says a non-empty `buf` after `unfreeze` cannot happen in
+the single-threaded runtime, but `unfreeze` leaves the merged remainder in
+`buf`, so `prepend` takes that path whenever a remainder was held.
