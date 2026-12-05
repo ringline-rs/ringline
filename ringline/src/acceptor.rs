@@ -724,7 +724,7 @@ mod tests {
 
         let (read_fd, wake) = crate::wakeup::create_wake_fd().expect("wake fd");
         // Whether the worker was woken: on io_uring the eventfd reads a
-        // count; without io_uring no worker installed a waker, so the handle
+        // count; in the portable driver no worker installed a waker, so the handle
         // counts the wake.
         #[cfg(has_io_uring)]
         let woken = move || {

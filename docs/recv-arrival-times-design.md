@@ -348,8 +348,9 @@ for `rx_bytes` and the guarded SET records.
 On both backends the batch time is later than the receipt of each byte it
 covers, by the time from that receipt to the batch's clock read. That delay
 grows when the worker is busy with other completions or tasks. On mio the
-backend makes its `recv()` calls inside its wait, and the batch begins after
-the wait returns. Neither includes the time from the batch
+receives run inside the backend's wait (`MioBackend`'s `recv()` calls, or,
+in a `ringline_uring_backend` build, `UringBackend`'s `IORING_OP_RECV`
+operations), and the batch begins after the wait returns. Neither includes the time from the batch
 until the reading task is polled and parses, which `latency_ns` does.
 
 - TLS: plaintext exists only per decrypted record. A TLS response's first byte

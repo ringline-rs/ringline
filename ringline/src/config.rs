@@ -443,7 +443,10 @@ pub struct Config {
     pub(crate) blocking_threads: usize,
     /// Number of disk I/O threads per worker (mio backend only). Each worker's
     /// pool runs the blocking file syscalls (open, pread, pwrite, fsync, stat,
-    /// lstat, rename, unlink, mkdir) off the event loop.
+    /// lstat, rename, unlink, mkdir) off the event loop. In a
+    /// `ringline_uring_backend` build a read or write of at most
+    /// 0x7fff_f000 bytes on a file the backend accepted at open runs on the
+    /// ring instead.
     ///
     /// 0 = no pool. On the mio backend `validate` refuses 0 while `fs` (on by
     /// default) or `direct_io` is set. On io_uring the pool is not used.
@@ -858,8 +861,10 @@ impl Config {
                 ));
             }
         }
-        // On mio every fs and direct I/O operation runs on the disk-I/O pool,
-        // so either with no pool would fail at the first operation.
+        // On mio fs and direct I/O operations run on the disk-I/O pool, the
+        // opens included (in a `ringline_uring_backend` build reads and writes
+        // can run on the ring), so either with no pool would fail at the
+        // first open.
         if !cfg!(has_io_uring) && self.disk_io_threads == 0 {
             if self.fs.is_some() {
                 return Err(crate::error::Error::RingSetup(
@@ -1039,7 +1044,7 @@ impl ConfigBuilder {
     /// Choose where connections are accepted. Default [`AcceptMode::Pool`].
     ///
     /// [`AcceptMode::Merged`] is io_uring only; on the mio backend it is
-    /// accepted and ignored, since mio has no multishot accept.
+    /// accepted and ignored, since the portable driver has no merged accept.
     ///
     /// Requires the `unstable-accept` feature. Outside semver.
     #[cfg(any(feature = "unstable-accept", test))]
@@ -1106,7 +1111,8 @@ impl ConfigBuilder {
         self
     }
 
-    /// Set the number of CQ entries (io_uring backend only). Must be a power
+    /// Set the number of CQ entries (used by the io_uring driver, and by the
+    /// portable driver in a `ringline_uring_backend` build). Must be a power
     /// of 2, at least [`sq_entries`](Self::sq_entries) and at most 65536, the
     /// largest completion queue Linux allows. Default: 65536.
     ///
@@ -1213,7 +1219,10 @@ impl ConfigBuilder {
     /// that runs on this pool, and a close issued before it finishes waits
     /// for it. See the
     /// [`fs` module docs](crate::fs#blocking-file-io-and-connection-closes-io_uring).
-    /// io_uring backend only; the mio backend ignores it.
+    /// Applies to the io_uring driver, and to the portable driver in a
+    /// `--cfg ringline_uring_backend` build, whose ring is set up the same
+    /// way. A build in which the portable driver runs on mio itself ignores
+    /// it.
     pub fn iowq_max_workers(mut self, n: u32) -> Self {
         self.config.iowq_max_workers = n;
         self
@@ -1267,9 +1276,8 @@ impl ConfigBuilder {
     /// buffer from the worker (see
     /// [`recv_direct_pool_max`](Self::recv_direct_pool_max)), and the bytes
     /// already received for it, at most this many, are copied into it. On
-    /// io_uring a TLS connection receives up to this many bytes of ciphertext
-    /// at a time; on the mio backend it reads 8 KiB at a time. Defaults to
-    /// 32 KiB; must be at least 1.
+    /// both backends a TLS connection receives up to this many bytes of
+    /// ciphertext at a time. Defaults to 32 KiB; must be at least 1.
     pub fn recv_direct_region(mut self, n: usize) -> Self {
         self.config.recv_direct_region = n;
         self
@@ -1295,10 +1303,10 @@ impl ConfigBuilder {
     /// [`sqpoll`](Self::sqpoll), which cannot use that flag, the worker
     /// always defers and does not block while a deferred receive is waiting.
     ///
-    /// Defaults to `false`. io_uring only: the io_uring driver honours it,
-    /// and so does the portable driver in a build with
-    /// `--cfg ringline_uring_backend`, which runs it on io_uring. The mio
-    /// backend ignores it.
+    /// Defaults to `false`. The io_uring driver honours it, and so does the
+    /// portable driver in a build with `--cfg ringline_uring_backend`, which
+    /// runs it on io_uring. A build in which the portable driver runs on mio
+    /// itself ignores it.
     pub fn defer_recv_arm(mut self, on: bool) -> Self {
         self.config.defer_recv_arm = on;
         self
@@ -1688,7 +1696,9 @@ impl ConfigBuilder {
     /// command slab sized by `config`. On io_uring each worker reserves
     /// `max_files` fixed-file slots for it; on mio its operations run on the
     /// disk-I/O pool (with the `ringkern` feature on Hermit, reads and writes
-    /// on a block device run on Ringkern's completion ring).
+    /// on a block device run on Ringkern's completion ring, and in a
+    /// `ringline_uring_backend` build reads and writes of at most
+    /// 0x7fff_f000 bytes run on the worker's ring).
     pub fn direct_io(mut self, config: crate::direct_io::DirectIoConfig) -> Self {
         self.config.direct_io = Some(config);
         self
@@ -1699,7 +1709,8 @@ impl ConfigBuilder {
     /// fixed-file slots and allocates its file table and command slab; on
     /// mio the operations run on the disk-I/O pool (with the `ringkern`
     /// feature on Hermit, reads and writes on a block device on Ringkern's
-    /// completion ring), at most
+    /// completion ring, and in a `ringline_uring_backend` build reads and
+    /// writes of at most 0x7fff_f000 bytes on the worker's ring), at most
     /// [`max_commands_in_flight`](crate::fs::FsConfig::max_commands_in_flight)
     /// in flight. [`no_fs`](Self::no_fs) turns it off.
     pub fn fs(mut self, config: crate::fs::FsConfig) -> Self {

@@ -30,7 +30,10 @@ Within the core crate, the main boundaries are:
   (`backend/portable/mio.rs`, implementing the trait in
   `backend/completion_backend/`), which adapts mio's readiness events and,
   on Hermit with the `ringkern` feature, runs block-device reads and writes
-  in Ringkern's completion ring.
+  in Ringkern's completion ring. In a `ringline_uring_backend` build the
+  same driver runs on `UringBackend` (`backend/portable/uring.rs`), which
+  submits each operation to io_uring, and `backend/uring/`'s driver is not
+  compiled.
 - Optional services: resolver, process spawner, blocking pool, filesystem,
   direct I/O, NVMe, and registered memory regions.
 
@@ -73,8 +76,10 @@ backend poll object. When a stream listener is configured, one centralized
 acceptor accepts from a non-blocking listener until it is empty, then waits in
 `poll` on the listener and the runtime's stop signal. It sends each accepted descriptor through a
 bounded per-worker channel, then wakes that worker: on io_uring it writes the
-worker's eventfd, and on Mio it wakes the worker's `MioBackend` through the
-backend's waker, which the worker installs in its wake handle at startup. Optional
+worker's eventfd, and on Mio it wakes the worker's completion backend
+(`MioBackend`, or `UringBackend`, whose waker is an eventfd, in a
+`ringline_uring_backend` build) through the backend's waker, which the worker
+installs in its wake handle at startup. Optional
 service pools return results through per-worker channels and use the same
 cross-thread wake mechanism. A shared atomic shutdown flag and the per-worker
 wake handles fan shutdown out to all workers. In client-only mode the listener
@@ -161,6 +166,12 @@ task-waker scheme are shared. The I/O mechanisms are not:
 | UDP | Multishot receive with provided buffers; sends as SQEs, up to `udp_send_slots` in flight per socket | One `RecvFrom` in flight per socket, into a 64 KiB buffer; sends through `try_send_to`, synchronous |
 | File/direct I/O | Submitted through the ring | Dedicated disk-I/O pool; on Hermit with the `ringkern` feature, reads and writes on a block device are `Read` and `Write` operations, which `MioBackend` runs in Ringkern's completion ring |
 | NVMe and registered regions | Supported | Unsupported |
+
+The Mio column describes `MioBackend`. In a `ringline_uring_backend` build
+the portable driver runs on `UringBackend` instead: its cross-thread wake is
+an eventfd, sockets and files take slots in the ring's fixed file table when
+it has room, and file reads and writes of at most 0x7fff_f000 bytes run on
+the ring.
 
 Mio therefore does not emulate CQEs, provided-buffer rings, fixed files, or
 zero-copy sends. Conversely, the io_uring loop is completion-driven rather

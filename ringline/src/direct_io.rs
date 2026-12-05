@@ -16,8 +16,10 @@
 //! `IORING_OP_WRITE` and `IORING_OP_FSYNC` on that fixed file, and a close is
 //! an `IORING_OP_CLOSE`. On mio they are `open`, `pread`, `pwrite` and
 //! `fsync` on the disk-I/O pool, with `F_NOCACHE` set after the open in place
-//! of `O_DIRECT` on macOS. Nothing blocks the worker thread. The operations
-//! behave as the [`fs`](crate::fs) functions of the same names do: a dropped
+//! of `O_DIRECT` on macOS. In a `ringline_uring_backend` build a read or
+//! write of at most 0x7fff_f000 bytes is an `IORING_OP_READ` or
+//! `IORING_OP_WRITE` on the worker's ring instead of a `pread` or `pwrite`.
+//! Nothing blocks the worker thread. The operations behave as the [`fs`](crate::fs) functions of the same names do: a dropped
 //! future keeps its buffer until the kernel is done with it, reads and writes
 //! are independent of each other, and [`fsync`] waits for the writes
 //! submitted before it on the same handle (see the `fs` module docs for
@@ -107,7 +109,9 @@ impl DirectIoOpenOptions {
     /// On a Linux block device, io_uring sends each write with the FUA bit
     /// set; when the device does not support FUA, the kernel follows the write
     /// with a cache flush. The mio backend writes with `pwrite(2)`, and for
-    /// that call the kernel also flushes the device's cache after every write.
+    /// that call the kernel also flushes the device's cache after every write
+    /// (in a `ringline_uring_backend` build, a write of at most 0x7fff_f000
+    /// bytes is an `IORING_OP_WRITE` instead).
     /// The kernel sends no FUA and no flush when the device reports a
     /// write-through cache (`/sys/block/<dev>/queue/write_cache`). On a file in
     /// a filesystem, each write also commits the metadata needed to read it
