@@ -331,7 +331,7 @@ the prerequisite for kTLS. See
 [docs/tls-unbuffered-design.md](docs/tls-unbuffered-design.md) and
 [docs/journal/2026-09-unbuffered-tls.md](docs/journal/2026-09-unbuffered-tls.md).
 
-On the mio backend all of these degrade to copy sends (guards are consumed by copying), and a `send_parts` batch costs 2 copies: the gather and the copy into the queued `Vec`. `send_parts` has no part or guard limit on mio; on io_uring, `build` and `submit_batch` take at most `MAX_IOVECS` (32) parts and `MAX_GUARDS` (8) guards on any connection, and a TLS `submit_batch_admitted` batch has no limit.
+On the mio backend all of these degrade to copy sends (guards are consumed by copying), and a plaintext `send_parts` batch costs 2 copies: the gather and the copy into the queued `Vec`. `send_parts` has no part or guard limit on mio; on io_uring, `build`, `submit_batch` and a plaintext `submit_batch_admitted` take at most `MAX_IOVECS` (32) parts and `MAX_GUARDS` (8) guards, and a TLS `submit_batch_admitted` batch is gathered into one buffer and has no part or guard limit, only the pool bound.
 
 **Zero-copy sends**: `SendGuard` keeps user memory alive until the kernel posts a ZC notification CQE confirming the DMA completed. Guards are stored in `InFlightSendSlab` entries and dropped only after all notifications arrive. On a Unix-domain connection guard parts go out with a plain `sendmsg` instead, and the guard drops when the send completes (#829). ZC only pays off above a size threshold: the runtime's `send_zc_threshold` (default 4096, validated by sweep — crossover is 1–4 KiB) routes smaller "guarded" sends through the copy path.
 

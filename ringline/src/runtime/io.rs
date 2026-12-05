@@ -2907,8 +2907,10 @@ pub struct SendHalf {
 }
 
 impl SendHalf {
-    /// Send data and await completion. Copies data into the send pool, submits
-    /// the SQE eagerly, then returns a future that resolves with `data.len()`
+    /// Send data and await completion. On io_uring it copies `data` into the
+    /// send pool and submits the send at the call; on mio it copies `data`
+    /// into the connection's send queue. It returns a future that resolves
+    /// with `data.len()`
     /// once this send's last byte has gone to the socket, or with the error
     /// that ended it. Under TLS that is the plaintext length, not the
     /// ciphertext's. Each future resolves with its own send's result, so
@@ -2939,7 +2941,8 @@ impl SendHalf {
     /// data (a key update or an alert), so a message whose ciphertext alone
     /// would exactly fill the pool is refused too. On mio a plaintext or TLS
     /// `send` takes no send-pool slot, so it never fails for pool reasons
-    /// (`send_backpressured` does use pool admission on mio). On both
+    /// (the bounded sends, `send_admitted`, `send_backpressured` and
+    /// `submit_batch_admitted`, do use pool admission on mio). On both
     /// backends, `Other` while a bounded send
     /// ([`send_admitted`](Self::send_admitted),
     /// [`send_backpressured`](Self::send_backpressured), a waiting batch)
@@ -6322,9 +6325,10 @@ impl Future for UdpRecvFuture<'_> {
 /// Future returned by [`UdpRecvHalf::with_datagram()`].
 ///
 /// Zero-copy alternative to [`UdpRecvHalf::recv_from()`]: the callback is invoked
-/// over a borrowed slice into the kernel-provided buffer (io_uring) or the
-/// owned recv buffer (mio), without ever allocating a `Vec` for the payload.
-/// The buffer is released back to the kernel once the callback returns.
+/// over a borrowed slice into the kernel-provided buffer (io_uring) or, on
+/// mio, the `Vec` the backend copied the datagram into when it received it.
+/// On io_uring the buffer is queued for return to the ring when the callback
+/// returns.
 pub struct UdpWithDatagramFuture<'a, F, R>
 where
     F: FnMut(&[u8], SocketAddr) -> R + Unpin,

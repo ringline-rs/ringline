@@ -1422,13 +1422,14 @@ impl ConfigBuilder {
     /// slots (on a TLS connection, enough for the ciphertext bound). On both backends the slot size also caps one `ConnStream`
     /// `poll_write`.
     ///
-    /// Default: 1024 slots of 16448 bytes. One slot is consumed per chunk of a
-    /// copy send regardless of how few bytes that chunk holds, so `count`
+    /// Default: 1024 slots of 16448 bytes. On io_uring, one slot is consumed
+    /// per chunk of a copy send regardless of how few bytes that chunk holds, so `count`
     /// bounds how many sends can be in flight per worker, and `slot_size`
     /// decides how many slots (and therefore SQEs) a large send costs.
     ///
-    /// `slot_size` also sizes TLS records: ciphertext is encrypted into these
-    /// same slots. One whole worst-case record is `F + 29` bytes, where `F` is
+    /// On io_uring, `slot_size` also sizes TLS records: ciphertext is
+    /// encrypted into these same slots. On mio records are not written into
+    /// slots, but the slot-size check below still applies. One whole worst-case record is `F + 29` bytes, where `F` is
     /// rustls' `max_fragment_size` minus its 5-byte header (16384 by default)
     /// and 29 is the header plus the TLS 1.2 GCM nonce and tag, so 16413 bytes
     /// at the default fragment size. The unbuffered TLS engine (the default)
@@ -1446,7 +1447,9 @@ impl ConfigBuilder {
 
     /// Set the zero-copy guard send threshold in bytes (0 = always zero-copy).
     ///
-    /// io_uring only. On mio every guard is copied, so this has no effect.
+    /// Applies only to the io_uring driver (the default Linux build). On mio,
+    /// and in a `--cfg ringline_uring_backend` build, every guard is copied,
+    /// so this has no effect.
     pub fn send_zc_threshold(mut self, bytes: u32) -> Self {
         self.config.send_zc_threshold = bytes;
         self
@@ -1507,8 +1510,9 @@ impl ConfigBuilder {
 
     /// Set the number of scatter-gather send slab slots.
     ///
-    /// io_uring only. mio has no send slab: the value is validated and
-    /// otherwise unused there.
+    /// Applies only to the io_uring driver (the default Linux build). mio, and
+    /// the portable driver in a `--cfg ringline_uring_backend` build, have no
+    /// send slab: the value is validated and otherwise unused there.
     pub fn send_slab_slots(mut self, n: u16) -> Self {
         self.config.send_slab_slots = n;
         self

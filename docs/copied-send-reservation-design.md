@@ -328,8 +328,9 @@ Parking tests (same file, `send_pool(8, 64)`):
 - `send_retry_cap_fails_the_waiter_and_closes`: `force_push_failures(3)`;
   send with a registered waiter; drain retries three times; the third gives
   up: `io_results[conn] == Err`, queue empty, pool free count restored,
-  `close_requested()` true. No test of this name exists: #921 removed the
-  retry cap, and a refused push is now retried with no limit.
+  `close_requested()` true. No test of this name exists: #619 renamed it,
+  #921 removed the retry cap and the test, and a refused push is now retried
+  with no limit.
 - `parked_send_defers_a_requested_close`: park a send, `close_connection`;
   `try_finalize_close` does not submit Close while parked; after the retry
   pushes it and its CQE lands, the close finalizes.
