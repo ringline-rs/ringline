@@ -41,7 +41,7 @@ impl KernelVersion {
 
     /// The running kernel's version, or `None` if `uname` fails or its
     /// release string does not parse.
-    #[cfg(has_io_uring)]
+    #[cfg(any(has_io_uring, uring_engine_only))]
     pub(crate) fn current() -> Option<Self> {
         let mut uts: libc::utsname = unsafe { std::mem::zeroed() };
         if unsafe { libc::uname(&mut uts) } != 0 {
@@ -60,7 +60,7 @@ impl std::fmt::Display for KernelVersion {
 
 /// The oldest kernel the io_uring backend runs on. `build.rs` builds the
 /// backend only at or above it, and launch refuses a running kernel below it.
-#[cfg_attr(not(has_io_uring), allow(dead_code))]
+#[cfg_attr(not(any(has_io_uring, uring_engine_only)), allow(dead_code))]
 pub(crate) const IO_URING_FLOOR: KernelVersion = KernelVersion { major: 6, minor: 8 };
 
 /// The first kernel that charges io_uring rings against `RLIMIT_MEMLOCK`.
@@ -80,7 +80,7 @@ pub(crate) fn charges_rings_by_version(kernel: Option<KernelVersion>) -> bool {
 
 /// Whether the kernel charges rings and provided buffer rings against
 /// `RLIMIT_MEMLOCK`, and how that was decided.
-#[cfg(any(has_io_uring, test))]
+#[cfg(any(has_io_uring, uring_engine_only, test))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RingCharge {
     /// Whether rings are charged.
@@ -98,7 +98,7 @@ pub(crate) struct RingCharge {
 /// cached. A process holding `CAP_IPC_LOCK` is not charged on any kernel, so
 /// the probe's result would not describe the kernel; for it this returns the
 /// version rule and caches nothing.
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 pub(crate) fn kernel_charges_rings() -> RingCharge {
     static MEASURED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let by_version = || RingCharge {
@@ -143,7 +143,7 @@ pub(crate) fn kernel_charges_rings() -> RingCharge {
 /// `None` when the child cannot be created or reaped (another thread's
 /// `waitpid` with `__WALL` or `__WCLONE` reaps it first), or when the setup
 /// fails with another error (`kernel.io_uring_disabled`, a seccomp filter).
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 pub(crate) fn probe_ring_charge() -> Option<bool> {
     const NOT_CHARGED: libc::c_int = 0;
     const CHARGED: libc::c_int = 1;
@@ -255,7 +255,7 @@ pub(crate) fn provided_ring_bytes(entries: u16, page: u64) -> u64 {
 /// Whether this process holds `CAP_IPC_LOCK` in the initial user namespace,
 /// which exempts it from io_uring's memlock charge. `false` when either part
 /// cannot be read.
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 pub(crate) fn has_cap_ipc_lock() -> bool {
     let initial_ns =
         std::fs::read_to_string("/proc/self/uid_map").is_ok_and(|map| is_initial_uid_map(&map));
@@ -285,7 +285,7 @@ pub(crate) fn cap_eff_has_ipc_lock(status: &str) -> Option<bool> {
 }
 
 /// A worker's connection table and ring queue sizes.
-#[cfg(any(has_io_uring, test))]
+#[cfg(any(has_io_uring, uring_engine_only, test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RingSizes {
     pub(crate) max_connections: u32,
@@ -294,11 +294,11 @@ pub(crate) struct RingSizes {
 }
 
 /// The smallest CQ [`fit_ring_sizes`] tries.
-#[cfg(any(has_io_uring, test))]
+#[cfg(any(has_io_uring, uring_engine_only, test))]
 pub(crate) const FIT_MIN_CQ_ENTRIES: u32 = 1024;
 
 /// Why [`fit_ring_sizes`] found no sizes that fit.
-#[cfg(any(has_io_uring, test))]
+#[cfg(any(has_io_uring, uring_engine_only, test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FitStop {
     /// The caller set `cq_entries`, which is not lowered.
@@ -323,7 +323,7 @@ pub(crate) enum FitStop {
 /// connections. An SQ set by the caller that exceeds a candidate CQ, or a
 /// `max_connections` set by the caller above a candidate's proportion, ends
 /// the search. The error says which rule ended it.
-#[cfg(any(has_io_uring, test))]
+#[cfg(any(has_io_uring, uring_engine_only, test))]
 pub(crate) fn fit_ring_sizes(
     current: RingSizes,
     set: crate::config::SizesSet,
@@ -387,7 +387,7 @@ pub(crate) fn fit_ring_sizes(
 /// The bytes `workers` workers charge to `RLIMIT_MEMLOCK` when they start:
 /// each worker's registered regions, plus its ring and one provided buffer
 /// ring per UDP socket when the kernel charges those (`charges_rings`).
-#[cfg(any(has_io_uring, test))]
+#[cfg(any(has_io_uring, uring_engine_only, test))]
 pub(crate) fn memlock_required(
     config: &crate::config::Config,
     workers: usize,
@@ -405,7 +405,7 @@ pub(crate) fn memlock_required(
 }
 
 /// [`memlock_required`] with the rings sized `sq_entries` and `cq_entries`.
-#[cfg(any(has_io_uring, test))]
+#[cfg(any(has_io_uring, uring_engine_only, test))]
 pub(crate) fn memlock_required_for(
     config: &crate::config::Config,
     sq_entries: u32,
@@ -467,7 +467,7 @@ mod tests {
     /// the version rule where that rule is certain (no charge before 6.14),
     /// and does not leave this process's soft limit at the child's zero.
     /// `memlock_rings` checks its result against what the kernel charges.
-    #[cfg(has_io_uring)]
+    #[cfg(any(has_io_uring, uring_engine_only))]
     #[test]
     fn the_ring_charge_probe_gives_a_result_and_keeps_the_limit() {
         let soft = || {
@@ -483,14 +483,14 @@ mod tests {
         }
     }
 
-    #[cfg(has_io_uring)]
+    #[cfg(any(has_io_uring, uring_engine_only))]
     const PROBE_SIGNAL_CHILD: &str = "memlock::tests::the_ring_charge_probe_sends_no_signal_child";
 
     /// The probe's child sends no signal when it exits. A `SIGCHLD` it sent
     /// while the probe blocks signals would be queued for the process and
     /// could interrupt another thread's blocking call. The check installs a
     /// `SIGCHLD` handler, so it runs in a process of its own.
-    #[cfg(has_io_uring)]
+    #[cfg(any(has_io_uring, uring_engine_only))]
     #[test]
     fn the_ring_charge_probe_sends_no_signal() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -510,7 +510,7 @@ mod tests {
         );
     }
 
-    #[cfg(has_io_uring)]
+    #[cfg(any(has_io_uring, uring_engine_only))]
     #[test]
     #[ignore = "spawned by the_ring_charge_probe_sends_no_signal"]
     fn the_ring_charge_probe_sends_no_signal_child() {

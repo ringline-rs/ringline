@@ -414,7 +414,7 @@ fn async_echo_small_message() {
 /// With `defer_recv_arm(true)` messages of every size echo in order, and a
 /// request sent after the worker has blocked in its wait is answered.
 #[test]
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 fn async_echo_with_deferred_recv_arm() {
     // No tick timeout, so only a completion ends a blocking wait.
     let config = test_config_builder()
@@ -7751,8 +7751,8 @@ fn dropping_a_forward_to_conn_future_cancels_the_relay() {
 /// A forward already running must be refused, not silently replaced.
 ///
 /// mio has always refused it; io_uring armed unconditionally, overwriting
-/// `forward_progress` — which strands the running forward's held bids and
-/// hands its caller a result belonging to a different forward. The contract
+/// the running forward's state, which handed its caller a result belonging
+/// to a different forward. The contract
 /// was stated only on the mio sibling's docs, so the two backends disagreed
 /// behind one signature.
 struct BusyForwardProxy {

@@ -4206,6 +4206,9 @@ mod worker_exit_tests {
 /// Worker exit and the fs, direct I/O and NVMe operations in flight (#824 on
 /// io_uring, #856 on mio).
 #[cfg(test)]
+// The portable driver over io_uring runs only the cancel test, which does not
+// complete the read.
+#[cfg_attr(uring_engine_only, allow(dead_code))]
 mod disk_exit_tests {
     use std::future::Future;
     use std::path::PathBuf;
@@ -4301,9 +4304,9 @@ mod disk_exit_tests {
     /// clearing the pool's hold (mio).
     #[derive(Clone)]
     struct Completer {
-        #[cfg(has_io_uring)]
+        #[cfg(any(has_io_uring, uring_engine_only))]
         fifo: PathBuf,
-        #[cfg(not(has_io_uring))]
+        #[cfg(not(any(has_io_uring, uring_engine_only)))]
         fault: Arc<TestFault>,
     }
 
@@ -4312,7 +4315,7 @@ mod disk_exit_tests {
         /// FIFO the open fails with `ENXIO`, and the caller's assertions report
         /// what happened.
         fn complete(&self) {
-            #[cfg(has_io_uring)]
+            #[cfg(any(has_io_uring, uring_engine_only))]
             {
                 use std::io::Write;
                 use std::os::unix::fs::OpenOptionsExt;
@@ -4325,7 +4328,7 @@ mod disk_exit_tests {
                     let _ = w.write_all(b"done");
                 }
             }
-            #[cfg(not(has_io_uring))]
+            #[cfg(not(any(has_io_uring, uring_engine_only)))]
             self.fault.hold_disk_io.store(false, Ordering::Release);
         }
     }
@@ -4354,12 +4357,12 @@ mod disk_exit_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let target = dir.join("target");
-        #[cfg(has_io_uring)]
+        #[cfg(any(has_io_uring, uring_engine_only))]
         {
             let c = std::ffi::CString::new(target.as_os_str().as_encoded_bytes()).unwrap();
             assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
         }
-        #[cfg(not(has_io_uring))]
+        #[cfg(not(any(has_io_uring, uring_engine_only)))]
         std::fs::write(&target, [7u8; 4096]).unwrap();
         *TARGET.lock().unwrap() = Some(target.clone());
         *SECOND_TARGET.lock().unwrap() = second.then(|| {
@@ -4400,7 +4403,7 @@ mod disk_exit_tests {
             assert!(Instant::now() < deadline, "the files were never opened");
             std::thread::sleep(Duration::from_millis(5));
         }
-        #[cfg(not(has_io_uring))]
+        #[cfg(not(any(has_io_uring, uring_engine_only)))]
         fault.hold_disk_io.store(true, Ordering::Release);
         GO.store(true, Ordering::SeqCst);
         while !READ_QUEUED.load(Ordering::SeqCst) {
@@ -4408,10 +4411,10 @@ mod disk_exit_tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         // io_uring: the read's SQE is submitted at the loop's next flush.
-        #[cfg(has_io_uring)]
+        #[cfg(any(has_io_uring, uring_engine_only))]
         std::thread::sleep(Duration::from_millis(100));
         // mio: the pool thread has started the read and is holding it.
-        #[cfg(not(has_io_uring))]
+        #[cfg(not(any(has_io_uring, uring_engine_only)))]
         while !fault.disk_io_held.load(Ordering::Acquire) {
             assert!(Instant::now() < deadline, "the pool never started the read");
             std::thread::sleep(Duration::from_millis(1));
@@ -4430,9 +4433,9 @@ mod disk_exit_tests {
             runtime,
             handles,
             completer: Completer {
-                #[cfg(has_io_uring)]
+                #[cfg(any(has_io_uring, uring_engine_only))]
                 fifo: target,
-                #[cfg(not(has_io_uring))]
+                #[cfg(not(any(has_io_uring, uring_engine_only)))]
                 fault,
             },
             _client: client,
@@ -4466,7 +4469,7 @@ mod disk_exit_tests {
     /// A read the exit's cancel ends does not hold the worker: it exits at
     /// once and drops its tasks. io_uring only: on mio a started pool request
     /// cannot be cancelled.
-    #[cfg(has_io_uring)]
+    #[cfg(any(has_io_uring, uring_engine_only))]
     #[test]
     fn worker_exit_cancels_a_disk_read_in_flight() {
         let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -4486,6 +4489,11 @@ mod disk_exit_tests {
 
     /// A read the exit does not cancel, which completes during the drain, is
     /// waited for, and the worker then drops its tasks.
+    ///
+    /// Not on the portable driver over io_uring: its exit cancels every ring
+    /// operation, and `TestFault::keep_disk_commands_at_exit` belongs to the
+    /// io_uring driver.
+    #[cfg(not(uring_engine_only))]
     #[test]
     fn worker_exit_waits_for_a_disk_read_it_does_not_cancel() {
         let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -4518,6 +4526,11 @@ mod disk_exit_tests {
 
     /// A read still in flight at the drain's 10 s bound leaves the task that
     /// owns its buffer undropped: the worker leaks its event loop.
+    ///
+    /// Not on the portable driver over io_uring: its exit cancels every ring
+    /// operation, and `TestFault::keep_disk_commands_at_exit` belongs to the
+    /// io_uring driver.
+    #[cfg(not(uring_engine_only))]
     #[test]
     fn worker_exit_leaks_its_tasks_when_a_disk_read_outlasts_the_drain() {
         let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -4540,7 +4553,7 @@ mod disk_exit_tests {
     /// mio: a read still queued for the pool's one thread when the worker exits
     /// is answered without running, so exit waits only for the read the thread
     /// is running.
-    #[cfg(not(has_io_uring))]
+    #[cfg(not(any(has_io_uring, uring_engine_only)))]
     #[test]
     fn worker_exit_skips_a_disk_read_the_pool_has_not_started() {
         let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());

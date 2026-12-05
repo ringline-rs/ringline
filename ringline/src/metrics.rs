@@ -420,8 +420,9 @@ pub mod recv_direct {
     /// Buffers a direct connection borrowed for a large message that were
     /// allocated because no free buffer fit.
     pub const POOL_ALLOCATED: usize = 5;
-    /// Connections closed because their hangup peek found the stream ended
-    /// with no receive in flight and nothing buffered.
+    /// Hangup peeks that found the peer's FIN or a socket error with no
+    /// receive in flight and nothing buffered. A peer's FIN finishes the read
+    /// half and closes nothing; a socket error closes the connection.
     pub const HANGUP: usize = 6;
     /// Of `ARMED`, receives armed with `IORING_RECVSEND_POLL_FIRST`, because
     /// the connection's previous receive left its socket empty.

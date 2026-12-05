@@ -24,7 +24,9 @@ pub(crate) use sockaddr::unix_path_to_sockaddr;
 
 // ── io_uring backend (Linux 6.8+) ──────────────────────────────────────
 
-#[cfg(has_io_uring)]
+// The io_uring driver (`has_io_uring`), or only the ring and engine that
+// `portable::uring::UringBackend` runs on (`uring_engine_only`).
+#[cfg(any(has_io_uring, uring_engine_only))]
 pub(crate) mod uring;
 
 #[cfg(has_io_uring)]
@@ -36,7 +38,7 @@ pub(crate) type ActiveDriver = uring::driver::Driver;
 pub use uring::conn_io::ForwardFuture;
 #[cfg(has_io_uring)]
 pub(crate) use uring::event_loop::AsyncEventLoop;
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 pub(crate) use uring::provided::ProvidedBufRing;
 #[cfg(has_io_uring)]
 pub(crate) use uring::ring::Ring;

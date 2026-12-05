@@ -90,11 +90,8 @@ pub fn serve(
 
 /// The runtime's backend, from `ringline::backend`. This crate has no build
 /// script, so `cfg!(has_io_uring)` is never set here.
-fn backend_name() -> &'static str {
-    match ringline::backend() {
-        ringline::Backend::IoUring => "io_uring",
-        _ => "mio",
-    }
+fn backend_name() -> String {
+    ringline::backend().to_string()
 }
 
 /// This process's CPU time, user plus system, in nanoseconds, from
@@ -186,7 +183,7 @@ pub struct RemoteUdpResult {
     pub server: String,
     pub clients: usize,
     pub msg_size: usize,
-    pub client_backend: &'static str,
+    pub client_backend: String,
     /// The measured window, by the client's clock.
     pub window_ns: u64,
     pub ops_per_sec: f64,

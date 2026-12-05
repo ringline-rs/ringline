@@ -558,6 +558,8 @@ fn dump_runtime_metrics(path: Option<&std::path::Path>) {
 /// The backend this binary was compiled against, as a word.
 const RINGLINE_BACKEND: &str = if cfg!(has_io_uring) {
     "io_uring"
+} else if cfg!(uring_engine_only) {
+    "portable-io_uring"
 } else {
     "mio"
 };

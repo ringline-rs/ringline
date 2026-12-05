@@ -25,7 +25,7 @@ pub(crate) struct DriverCtx<'a> {
     /// `shutdown_write` and `start_connect`).
     pub(crate) backend_conns: &'a mut Vec<crate::backend::portable::driver::BackendConn>,
     /// The worker's backend (for `start_connect`).
-    pub(crate) backend: &'a mut crate::backend::portable::mio::MioBackend,
+    pub(crate) backend: &'a mut crate::backend::portable::PortableBackend,
     pub(crate) pending_closes: &'a mut Vec<u32>,
     /// Per-connection connect timeout deadlines.
     pub(crate) connect_deadlines: &'a mut Vec<Option<std::time::Instant>>,
@@ -65,12 +65,17 @@ pub(crate) struct DriverCtx<'a> {
     /// Direct I/O fds, indexed by file slot.
     pub(crate) direct_io_fds: &'a mut Vec<Option<std::sync::Arc<std::os::fd::OwnedFd>>>,
     /// See `Driver::disk_slots`.
-    pub(crate) disk_slots: &'a mut Vec<Option<crate::runtime::DiskIoKey>>,
+    pub(crate) disk_slots: &'a mut Vec<
+        Option<(
+            crate::runtime::DiskIoKey,
+            crate::backend::portable::BackendFd,
+        )>,
+    >,
     pub(crate) disk_slots_free: &'a mut Vec<u32>,
     /// See `Driver::fs_backend_fds`.
-    pub(crate) fs_backend_fds: &'a mut Vec<Option<crate::backend::portable::mio::MioFd>>,
+    pub(crate) fs_backend_fds: &'a mut Vec<Option<crate::backend::portable::BackendFd>>,
     /// See `Driver::direct_io_backend_fds`.
-    pub(crate) direct_io_backend_fds: &'a mut Vec<Option<crate::backend::portable::mio::MioFd>>,
+    pub(crate) direct_io_backend_fds: &'a mut Vec<Option<crate::backend::portable::BackendFd>>,
 }
 
 impl<'a> DriverCtx<'a> {
@@ -236,9 +241,9 @@ impl<'a> DriverCtx<'a> {
         kind: FileKind,
         index: u16,
         op: impl FnOnce(
-            crate::backend::portable::mio::MioFd,
+            crate::backend::portable::BackendFd,
         )
-            -> crate::backend::completion_backend::Op<crate::backend::portable::mio::MioFd>,
+            -> crate::backend::completion_backend::Op<crate::backend::portable::BackendFd>,
         len: u32,
         order: Option<DiskOrder>,
         key: crate::runtime::DiskIoKey,
@@ -265,7 +270,7 @@ impl<'a> DriverCtx<'a> {
                 (self.disk_slots.len() - 1) as u32
             }
         };
-        self.disk_slots[slot as usize] = Some(key);
+        self.disk_slots[slot as usize] = Some((key, fd));
         let user_data = crate::backend::portable::driver::encode_user_data(
             crate::backend::portable::driver::UD_DISK,
             0,
@@ -413,7 +418,7 @@ impl<'a> DriverCtx<'a> {
     }
 
     /// Submit a filesystem read via the disk I/O pool.
-    #[cfg(test)]
+    #[cfg(all(test, not(uring_engine_only)))]
     pub(crate) unsafe fn fs_read(
         &mut self,
         file: crate::fs::File,
@@ -438,7 +443,7 @@ impl<'a> DriverCtx<'a> {
     }
 
     /// Submit a filesystem write via the disk I/O pool.
-    #[cfg(test)]
+    #[cfg(all(test, not(uring_engine_only)))]
     pub(crate) unsafe fn fs_write(
         &mut self,
         file: crate::fs::File,

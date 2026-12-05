@@ -1,0 +1,130 @@
+# Per-function code size of the default io_uring build, before and after a
+# change.
+#
+# On one VM, builds release binaries at `ref` and again with `change.patch`
+# (an artifact: `git diff <ref>..HEAD`) applied: the `echo` bench,
+# `bench-server` with and without `ringline/tls-buffered`, and the
+# `tls_echo`, `udp` and `direct_io` test binaries. For each binary it lists
+# every text symbol whose demangled name starts with `ringline::` or
+# `<ringline::`, with its size (`nm -S -C`), and prints the symbols whose
+# sizes differ or that exist on one side only. Read `SIZES` lines in run.log.
+#
+#   systemslab submit experiments/uring-backend-sizes.toml --context "$CTX" \
+#     -p ref=<ref> -p patch_artifact=<id>
+
+name = "uring backend symbol sizes on {image}"
+
+[params]
+image = "debian-13-6.12"
+ref = "ff5423b9"
+repo = "https://github.com/ringline-rs/ringline"
+patch_artifact = "set-me"
+host_tag = "validation"
+shape = "z4.c"
+
+[[jobs]]
+name = "vm"
+tags = ["{host_tag}"]
+
+[[jobs.steps]]
+uses = "anvil-vm"
+
+[jobs.steps.with]
+shape = "{shape}"
+image = "{image}"
+slots = 1
+memory_gib = 16
+ports = 0
+gpu = false
+boot_timeout = 600
+payload_timeout = 7000
+upload = true
+inputs = [
+  { artifact = "{patch_artifact}", name = "change.patch", dest = "/home/anvil" },
+]
+artifacts = ["/home/anvil/run.log", "/home/anvil/sizes.txt"]
+payload = '''
+set -o pipefail
+echo 1 > /home/anvil/status
+(
+  uname -r; nproc
+  if ! command -v cargo >/dev/null; then
+    curl -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal
+    . "$HOME/.cargo/env"
+  fi
+  rustc -V
+  export CARGO_TARGET_DIR="$HOME/target"
+  export RUSTFLAGS=""
+  cat > "$HOME/exe.py" <<'PYEOF'
+import json, sys
+for line in sys.stdin:
+    try:
+        m = json.loads(line)
+    except ValueError:
+        continue
+    if m.get("reason") == "compiler-artifact" and m.get("executable"):
+        print(m["target"]["name"], m["executable"])
+PYEOF
+  cat > "$HOME/cmp.py" <<'PYEOF'
+import collections, re, subprocess, sys
+HASH = re.compile(r"::h[0-9a-f]+$")
+def syms(path):
+    out = subprocess.run(["nm", "-S", "--size-sort", "-C", path],
+                         capture_output=True, text=True, check=True).stdout
+    c = collections.Counter()
+    for line in out.splitlines():
+        parts = line.split(" ", 3)
+        if len(parts) < 4 or parts[2] not in ("t", "T"):
+            continue
+        name = HASH.sub("", parts[3])
+        if name.startswith("ringline::") or name.startswith("<ringline::"):
+            c[(name, int(parts[1], 16))] += 1
+    return c
+name, base, head = sys.argv[1], sys.argv[2], sys.argv[3]
+b, h = syms(base), syms(head)
+gone = b - h
+new = h - b
+print("SIZES %s: %d symbols at base, %d with the change, %d bytes at base, %d with the change, %d entries differ"
+      % (name, sum(b.values()), sum(h.values()),
+         sum(s * n for (_, s), n in b.items()), sum(s * n for (_, s), n in h.items()),
+         sum(gone.values()) + sum(new.values())))
+names = sorted(set(k[0] for k in gone) | set(k[0] for k in new))
+for n in names:
+    bs = sorted(s for (m, s), c in gone.items() if m == n for _ in range(c))
+    hs = sorted(s for (m, s), c in new.items() if m == n for _ in range(c))
+    print("  %s: base %s -> head %s" % (n, bs, hs))
+PYEOF
+  cat > "$HOME/build.sh" <<'SHEOF'
+set -o pipefail
+side=$1
+mkdir -p "$HOME/out/$side"
+cargo bench --locked --no-run -p ringline --bench echo --message-format=json \
+  | python3 "$HOME/exe.py" | while read -r n p; do cp "$p" "$HOME/out/$side/$n"; done
+cargo test --locked --release --no-run -p ringline --test tls_echo --test udp --test direct_io \
+  --message-format=json \
+  | python3 "$HOME/exe.py" | while read -r n p; do cp "$p" "$HOME/out/$side/$n"; done
+cargo build --locked --release -p ringline-bench --bin bench-server || exit 1
+cp "$CARGO_TARGET_DIR/release/bench-server" "$HOME/out/$side/bench-server"
+cargo build --locked --release -p ringline-bench --bin bench-server --features ringline/tls-buffered || exit 1
+cp "$CARGO_TARGET_DIR/release/bench-server" "$HOME/out/$side/bench-server-tls-buffered"
+ls -l "$HOME/out/$side"
+SHEOF
+  git clone -q {repo} "$HOME/src" || exit 1
+  cd "$HOME/src" && git checkout -q {ref} || exit 1
+  git log --oneline -1
+  bash "$HOME/build.sh" base || exit 1
+  sha256sum /home/anvil/change.patch
+  git apply /home/anvil/change.patch || exit 1
+  bash "$HOME/build.sh" head || exit 1
+  : > /home/anvil/sizes.txt
+  for f in echo tls_echo udp direct_io bench-server bench-server-tls-buffered; do
+    if [ ! -f "$HOME/out/base/$f" ] || [ ! -f "$HOME/out/head/$f" ]; then
+      echo "MISSING $f"; exit 1
+    fi
+    python3 "$HOME/cmp.py" "$f" "$HOME/out/base/$f" "$HOME/out/head/$f" >> /home/anvil/sizes.txt || exit 1
+  done
+  cat /home/anvil/sizes.txt | head -400
+  echo 0 > /home/anvil/status
+) 2>&1 | tee /home/anvil/run.log
+exit "$(cat /home/anvil/status)"
+'''

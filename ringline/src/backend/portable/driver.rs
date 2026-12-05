@@ -13,7 +13,7 @@ use bytes::BytesMut;
 
 use crate::accumulator::AccumulatorTable;
 use crate::backend::completion_backend::{Caps, CompletionBackend, FdKind, Limits, Op};
-use crate::backend::portable::mio::{MioBackend, MioFd};
+use crate::backend::portable::{BackendFd, PortableBackend};
 use crate::buffer::send_copy::{SendCopyPool, SlotReservation};
 use crate::config::Config;
 use crate::connection::{ConnectionTable, Lifecycle, WriteHalf};
@@ -55,6 +55,9 @@ pub(crate) const UD_DISK: u8 = 10;
 /// See [`UD_RECV`]: the `Close` of a file registered with the backend, or
 /// of a UDP socket at exit. Nothing waits on it.
 pub(crate) const UD_FILE_CLOSE: u8 = 11;
+/// See [`UD_RECV`]: a `Cancel` of a [`UD_DISK`] operation
+/// (`Driver::cancel_backend_disk`). Nothing waits on it.
+pub(crate) const UD_CANCEL: u8 = 12;
 
 /// The most queued entries one `SendV` carries.
 const MAX_SEND_IOVECS: usize = 1024;
@@ -114,7 +117,7 @@ pub(crate) enum SendSide {
 }
 
 /// Per-connection state of a stream registered with the worker's
-/// [`MioBackend`]: an accepted stream (`Driver::attach_recv_stream`), or an
+/// backend ([`PortableBackend`]): an accepted stream (`Driver::attach_recv_stream`), or an
 /// outbound one from its `Connect` on (`DriverCtx::start_connect`). The
 /// backend connects it, receives on it, writes to it and reads its
 /// `SO_SNDBUF` (`SendHalf::send_buffer_size`).
@@ -122,7 +125,7 @@ pub(crate) enum SendSide {
 pub(crate) struct BackendConn {
     /// The backend's descriptor. `None` once `finish_close` has submitted
     /// the `Close`.
-    pub(crate) fd: Option<MioFd>,
+    pub(crate) fd: Option<BackendFd>,
     /// A TLS connection: its `Recv` writes ciphertext where its TLS engine
     /// says (`crate::tls::tls_recv_arm`), not into the accumulator.
     pub(crate) tls: bool,
@@ -152,6 +155,9 @@ pub(crate) struct BackendConn {
     pub(crate) send_failed: bool,
     /// The close_notify was queued at the close (`Driver::queue_close_notify`).
     pub(crate) close_notify_queued: bool,
+    /// A parked reader's `Recv` is deferred past the next wait
+    /// (`Driver::deferred_recv_arms`); no `Hangup` is armed meanwhile.
+    pub(crate) recv_deferred: bool,
 }
 
 /// A `Send` or `SendV` in flight and the entries it writes. Kept apart from
@@ -418,7 +424,7 @@ pub(crate) use crate::backend::udp_drain::{UDP_LOG_INTERVAL, UDP_RECV_RETRY};
 /// its `RecvFrom` names. Boxed, so the addresses stay put while the
 /// operation is in flight.
 pub(crate) struct UdpSocketState {
-    pub(crate) fd: MioFd,
+    pub(crate) fd: BackendFd,
     /// The address the socket was connected to (`udp_bind_connected`).
     pub(crate) peer: Option<SocketAddr>,
     buf: Box<[u8]>,
@@ -487,7 +493,7 @@ pub(crate) struct Driver {
     /// The worker's backend: every connection's stream, every UDP socket
     /// and, where it runs their operations (`Caps::FILE_OPS`), a duplicate
     /// of each opened file's descriptor.
-    pub(crate) backend: MioBackend,
+    pub(crate) backend: PortableBackend,
     /// Per connection: its `send_buffer_size` read.
     pub(crate) send_buf_reads: Vec<SendBufRead>,
     /// Per connection: its stream's state on the backend.
@@ -666,14 +672,22 @@ pub(crate) struct Driver {
     /// the operation's buffer, so the worker leaks its event loop (#856).
     pub(crate) disk_io_outstanding: bool,
     /// The disk-I/O key of each `Read` or `Write` in flight on the backend
-    /// ([`UD_DISK`]), indexed by the slot its `user_data` carries: a key is
-    /// a full `u64` and does not fit beside the tag. `disk_slots_free`
-    /// lists the empty slots.
-    pub(crate) disk_slots: Vec<Option<crate::runtime::DiskIoKey>>,
+    /// ([`UD_DISK`]), and the file it runs on, indexed by the slot its
+    /// `user_data` carries: a key is a full `u64` and does not fit beside
+    /// the tag. `disk_slots_free` lists the empty slots.
+    pub(crate) disk_slots: Vec<Option<(crate::runtime::DiskIoKey, BackendFd)>>,
     pub(crate) disk_slots_free: Vec<u32>,
     /// Whether the backend can run file operations (`Caps::FILE_OPS`); when
     /// set, each opened file is offered to it.
     pub(crate) backend_files: bool,
+    /// `Config::defer_recv_arm`, where the backend supports it
+    /// (`Caps::DEFER_RECV_ARM`).
+    pub(crate) defer_recv_arm: bool,
+    /// Receives `arm_reader` deferred under `defer_recv_arm`, as
+    /// `(conn_index, generation, need)`. The event loop arms them after its
+    /// next wait, or before it when the wait would block
+    /// (`AsyncEventLoop::arm_deferred_recvs`).
+    pub(crate) deferred_recv_arms: Vec<(u32, u32, Option<usize>)>,
 
     // ── Filesystem file management ──────────────────────────────────
     /// Filesystem file table (allocates file slots and generations).
@@ -685,7 +699,7 @@ pub(crate) struct Driver {
     /// Per fs file slot: the backend's descriptor for a duplicate of the
     /// file's fd, when the backend runs the file's reads and writes
     /// (`CompletionBackend::file_ops`).
-    pub(crate) fs_backend_fds: Vec<Option<MioFd>>,
+    pub(crate) fs_backend_fds: Vec<Option<BackendFd>>,
     /// Pending opens of fs and direct I/O files: maps disk-I/O key → (kind,
     /// file_index). On completion, the opened fd (`DiskIoResponse::opened`)
     /// is stored in the kind's fd vector (`fs_fds` or `direct_io_fds`). On
@@ -702,12 +716,13 @@ pub(crate) struct Driver {
     /// operations as `fs_fds` is.
     pub(crate) direct_io_fds: Vec<Option<Arc<OwnedFd>>>,
     /// As `fs_backend_fds`, for direct I/O files.
-    pub(crate) direct_io_backend_fds: Vec<Option<MioFd>>,
+    pub(crate) direct_io_backend_fds: Vec<Option<BackendFd>>,
 }
 
 impl Driver {
-    /// At worker exit: first wait for the reads and writes in flight on the
-    /// backend (`drain_backend_disk_at_exit`, up to its own bound). Then
+    /// At worker exit: first cancel, where the backend can, and wait for the
+    /// reads and writes in flight on the backend (`drain_backend_disk_at_exit`,
+    /// up to its own bound). Then
     /// tell the disk-I/O pool to answer the requests it has
     /// not started with `-ECANCELED`, then wait up to [`DISK_IO_EXIT_BOUND`]
     /// for the started ones that use a caller's buffer (`disk_io_borrowing`).
@@ -747,12 +762,24 @@ impl Driver {
         self.disk_io_outstanding |= !wait.is_empty();
     }
 
-    /// At worker exit: wait for the backend's reads and writes in flight
-    /// ([`UD_DISK`]), which use a caller's buffer, until none is left or
+    /// At worker exit: cancel the backend's reads and writes in flight
+    /// ([`UD_DISK`]) where it can (`Caps::CANCEL`), then wait for them, since
+    /// they use a caller's buffer, until none is left or
     /// [`DISK_IO_EXIT_BOUND`] has passed. Every other completion that
     /// arrives meanwhile is dropped: no task is polled again. Sets
     /// `disk_io_outstanding` if one is still running.
     fn drain_backend_disk_at_exit(&mut self) {
+        if self.backend.caps().contains(Caps::CANCEL) {
+            let in_flight: Vec<(u32, BackendFd)> = self
+                .disk_slots
+                .iter()
+                .enumerate()
+                .filter_map(|(slot, d)| d.map(|(_, fd)| (slot as u32, fd)))
+                .collect();
+            for (slot, fd) in in_flight {
+                self.cancel_disk_slot(slot, fd);
+            }
+        }
         let deadline = std::time::Instant::now() + DISK_IO_EXIT_BOUND;
         let mut done = Vec::new();
         while self.disk_slots_free.len() < self.disk_slots.len() {
@@ -779,9 +806,38 @@ impl Driver {
 
     /// Free `disk_slots[slot]` and return the key it held.
     pub(crate) fn take_disk_slot(&mut self, slot: u32) -> Option<crate::runtime::DiskIoKey> {
-        let key = self.disk_slots.get_mut(slot as usize)?.take()?;
+        let (key, _) = self.disk_slots.get_mut(slot as usize)?.take()?;
         self.disk_slots_free.push(slot);
         Some(key)
+    }
+
+    /// Ask the backend to end the file operation `key` early, when it runs
+    /// there and the backend can cancel (`Caps::CANCEL`). Its completion
+    /// still arrives, with `-ECANCELED` or its own result. For a future
+    /// dropped before its operation completed (`fs::park_buffer`).
+    pub(crate) fn cancel_backend_disk(&mut self, key: crate::runtime::DiskIoKey) {
+        if !self.backend.caps().contains(Caps::CANCEL) {
+            return;
+        }
+        let Some((slot, fd)) = self
+            .disk_slots
+            .iter()
+            .enumerate()
+            .find_map(|(slot, d)| d.filter(|(k, _)| *k == key).map(|(_, fd)| (slot, fd)))
+        else {
+            return;
+        };
+        self.cancel_disk_slot(slot as u32, fd);
+    }
+
+    /// Submit a `Cancel` of the file operation in `disk_slots[slot]`, on `fd`.
+    fn cancel_disk_slot(&mut self, slot: u32, fd: BackendFd) {
+        let target = encode_user_data(UD_DISK, 0, slot);
+        // SAFETY: the operation names no memory.
+        let _ = unsafe {
+            self.backend
+                .submit(Op::Cancel { fd, target }, encode_user_data(UD_CANCEL, 0, 0))
+        };
     }
 
     /// Whether `idx`'s stream is registered with the backend.
@@ -915,14 +971,26 @@ impl Driver {
         }
         // `dup`, not `OwnedFd::try_clone`: Hermit's `fcntl` has no
         // `F_DUPFD_CLOEXEC`. `dup` leaves `FD_CLOEXEC` clear, which matters
-        // only where a process can spawn children; `Caps::FILE_OPS` is set
-        // only on Hermit.
+        // only where a process can spawn children: `Caps::FILE_OPS` is set on
+        // Hermit, and by `UringBackend` on Linux; in that build the driver
+        // takes the duplicate with `F_DUPFD_CLOEXEC`.
+        #[cfg(not(uring_engine_only))]
         // SAFETY: `fd` is open for the call.
         let raw = unsafe { libc::dup(std::os::fd::AsRawFd::as_raw_fd(fd)) };
+        #[cfg(uring_engine_only)]
+        // SAFETY: `fd` is open for the call.
+        let raw = unsafe {
+            libc::fcntl(
+                std::os::fd::AsRawFd::as_raw_fd(fd),
+                libc::F_DUPFD_CLOEXEC,
+                0,
+            )
+        };
         if raw < 0 {
             return;
         }
-        // SAFETY: `dup` returned a new descriptor that nothing else owns.
+        // SAFETY: `dup` or `fcntl` returned a new descriptor that nothing
+        // else owns.
         let dup = unsafe { <OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(raw) };
         let Ok(mio_fd) = self.backend.register(dup, FdKind::File) else {
             return;
@@ -1023,7 +1091,7 @@ impl Driver {
         disk_io_pool: Option<Arc<DiskIoPool>>,
     ) -> io::Result<Self> {
         let max_conn = config.max_connections as usize;
-        let mut backend = MioBackend::setup(&backend_limits(config))?;
+        let mut backend = crate::backend::portable::new_backend(config, &backend_limits(config))?;
         // Wakes from other threads end this worker's `wait` from here on,
         // and one made before now is delivered.
         wake_fd.install(backend.waker());
@@ -1094,6 +1162,7 @@ impl Driver {
             });
         }
         let backend_files = backend.caps().contains(Caps::FILE_OPS);
+        let defer_recv_arm = config.defer_recv_arm && backend.caps().contains(Caps::DEFER_RECV_ARM);
 
         let mut accumulators = AccumulatorTable::new_with_max(
             config.max_connections,
@@ -1208,6 +1277,8 @@ impl Driver {
             disk_slots: Vec::new(),
             disk_slots_free: Vec::new(),
             backend_files,
+            defer_recv_arm,
+            deferred_recv_arms: Vec::new(),
             fs_files: config
                 .fs
                 .as_ref()
@@ -1386,7 +1457,7 @@ impl Driver {
         let Some(fd) = state.fd else {
             return;
         };
-        if state.arm != RecvArm::Idle || state.data_waiting {
+        if state.arm != RecvArm::Idle || state.data_waiting || state.recv_deferred {
             return;
         }
         let Some(cs) = self.connections.get(conn_index) else {
@@ -2219,7 +2290,7 @@ impl Driver {
 
     /// Submit a `ShutdownWrite` on backend connection `conn_index`, whose
     /// write half is marked `Shutdown`.
-    fn submit_shutdown(&mut self, conn_index: u32, fd: MioFd, generation: u32) {
+    fn submit_shutdown(&mut self, conn_index: u32, fd: BackendFd, generation: u32) {
         let user_data = encode_user_data(UD_SHUTDOWN, conn_index, generation);
         // SAFETY: the operation names no memory.
         match unsafe { self.backend.submit(Op::ShutdownWrite { fd }, user_data) } {
@@ -4513,9 +4584,11 @@ pub(crate) mod tests {
         // peer's receive buffer after a full send buffer refuses a write.
         for _ in 0..500 {
             loop {
-                // SAFETY: `chunk` outlives the call; the socket is
-                // non-blocking.
-                let n = unsafe { libc::send(fd, chunk.as_ptr().cast(), chunk.len(), 0) };
+                // SAFETY: `chunk` outlives the call. `MSG_DONTWAIT`, since
+                // a socket the io_uring backend holds is left blocking.
+                let n = unsafe {
+                    libc::send(fd, chunk.as_ptr().cast(), chunk.len(), libc::MSG_DONTWAIT)
+                };
                 if n < 0 {
                     let e = io::Error::last_os_error();
                     assert_eq!(e.kind(), io::ErrorKind::WouldBlock, "fill: {e}");

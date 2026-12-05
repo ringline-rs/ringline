@@ -58,7 +58,7 @@ impl WakeFd {
     /// Route this worker's wakes to `waker`, its backend's, from now on, and
     /// deliver a wake made before this call through it. Called once, by the
     /// worker, when it creates its backend.
-    pub(crate) fn install(&self, waker: crate::backend::portable::mio::MioWaker) {
+    pub(crate) fn install(&self, waker: crate::backend::portable::BackendWaker) {
         self.inner().install(waker);
     }
 }
@@ -68,7 +68,7 @@ pub(crate) enum WakeFdInner {
     /// A worker, through its backend's waker once the worker has installed
     /// it.
     Worker {
-        waker: std::sync::OnceLock<crate::backend::portable::mio::MioWaker>,
+        waker: std::sync::OnceLock<crate::backend::portable::BackendWaker>,
         /// Wakes made before the install, saturating. The install takes
         /// this lock to set the waker, so a wake either finds the waker set
         /// or records itself here before the install reads the count.
@@ -109,7 +109,7 @@ impl WakeFdInner {
         }
     }
 
-    fn install(&self, w: crate::backend::portable::mio::MioWaker) {
+    fn install(&self, w: crate::backend::portable::BackendWaker) {
         use crate::backend::completion_backend::Wake;
         let WakeFdInner::Worker { waker, early } = self else {
             debug_assert!(false, "a waker installed into a signal fd");
@@ -218,10 +218,10 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use crate::backend::completion_backend::{CompletionBackend, Limits};
-    use crate::backend::portable::mio::MioBackend;
+    use crate::backend::portable::PortableBackend;
 
-    fn backend() -> MioBackend {
-        MioBackend::setup(&Limits {
+    fn backend() -> PortableBackend {
+        PortableBackend::setup(&Limits {
             max_fds: 4,
             max_in_flight: 8,
             max_file_ops: 0,
@@ -230,7 +230,7 @@ mod tests {
     }
 
     /// How long `wait(Some(limit))` blocks.
-    fn time_wait(b: &mut MioBackend, limit: Duration) -> Duration {
+    fn time_wait(b: &mut PortableBackend, limit: Duration) -> Duration {
         let mut out = Vec::new();
         let start = Instant::now();
         b.wait(&mut out, Some(limit)).expect("wait");
