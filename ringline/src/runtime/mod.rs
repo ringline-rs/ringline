@@ -2,21 +2,24 @@
 //!
 //! # Portability boundary
 //!
-//! This module is designed so that the core async machinery is portable
-//! across I/O backends (io_uring, mio/epoll, kqueue):
+//! Every submodule is compiled for both the io_uring driver and the portable
+//! driver. The module includes:
 //!
-//! - **Portable** (no io_uring dependency):
-//!   - `task` — `TaskSlab`, `TaskSlot` (slab of per-connection futures)
-//!   - `waker` — `conn_waker()`, thread-local `READY_QUEUE`, cross-thread wake inboxes
-//!   - `mod.rs` — `Executor`, `IoResult` (waiter flags, ready queue, result storage)
-//!   - `handler` — `AsyncEventHandler` trait
+//! - `task` — `TaskSlab`, `TaskSlot` (slab of per-connection futures)
+//! - `waker` — `conn_waker()`, thread-local `READY_QUEUE`, cross-thread wake inboxes
+//! - `mod.rs` — `Executor`, `IoResult` (waiter flags, ready queue, result
+//!   storage); a few of its fields and methods are used by one driver only
+//! - `handler` — `AsyncEventHandler` trait
+//! - `io` — `Connection`, futures (`WithDataFuture`, `SendCompletion`,
+//!   `ConnectFuture`). They reach the worker's driver through the
+//!   `CURRENT_DRIVER` thread-local pointer as `crate::backend::ActiveDriver`,
+//!   and call it through `DriverIo`, which each `Driver` implements, through
+//!   `DriverOps`, which each `DriverCtx` implements (both in
+//!   `driver_ops.rs`), and through inherent methods both drivers define.
 //!
-//! - **Backend-specific** (tied to the concrete `Driver` type):
-//!   - `io` — `Connection`, futures (`WithDataFuture`, `SendCompletion`, `ConnectFuture`)
-//!     accesses `Driver` via thread-local pointer
-//!
-//! A mio backend would provide an alternative `driver.rs`, `async_event_loop.rs`,
-//! and `runtime/io.rs` while reusing everything else unchanged.
+//! Each backend has its own `Driver`, `DriverCtx`, `AsyncEventLoop`, launch,
+//! wake handle and `ForwardFuture`, in `backend/uring/` and
+//! `backend/portable/`; `crate::backend` selects one set at compile time.
 
 pub(crate) mod cancellation;
 pub mod channel;

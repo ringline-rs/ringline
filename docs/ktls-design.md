@@ -257,7 +257,7 @@ probe was run and its output is in the experiment log.
 | P-9 | AES-GCM's confidentiality limit is 2^24 records under rustls; ChaCha20-Poly1305 has none | **Verified** | `rustls-0.23.41/src/crypto/ring/tls13.rs:28` (`u64::MAX` for ChaCha20), `:48` / `:70` (`1 << 24` for AES-256-GCM / AES-128-GCM). rustls' `KernelConnection` explicitly does **not** track this: `src/conn/kernel.rs:37-52` |
 | P-10 | A control record read with plain `recv()` fails with **EIO** | **Verified in source and measured** | `net/tls/tls_sw.c:1752-1772` — `tls_record_content_type` returns `-EIO` when the record is not `TLS_RECORD_TYPE_DATA` and `put_cmsg` failed or `MSG_CTRUNC` is set. hv01 probe: `PASS plain recv() of a control record fails with EIO` |
 | P-11 | `IORING_OP_URING_CMD` / `SOCKET_URING_OP_SETSOCKOPT` accepts **any** level, so kTLS keys can be installed on a **fixed** descriptor | **Verified in source** | `io_uring/uring_cmd.c:313-329` (`io_uring_cmd_setsockopt`) has **no** level check, unlike `io_uring_cmd_getsockopt` at `:287-297` which is `SOL_SOCKET`-only. Exposed by the pinned `io-uring` 0.7.12 crate as `opcode::SetSockOpt`, whose `fd` is `impl sealed::UseFixed` (`opcode.rs:645-673`). `io_uring_cmd_sock` also requires `prot->ioctl` to be non-NULL (`uring_cmd.c:337-341`); the TLS ULP copies the base `tcp_prot` wholesale (`net/tls/tls_main.c:904`, `prot[TLS_BASE][TLS_BASE] = *base;`) and never overrides `.ioctl`, so it survives the ULP swap |
-| P-12 | ringline's TLS recv path is a one-shot buffer-select recv (`RecvSelect`) on io_uring, plaintext TCP is a direct `Recv` into the accumulator, and mio uses `Read::read`; none can carry cmsgs | **Verified** | `arm_recv` (`backend/uring/event_loop.rs`) calls `Driver::submit_tcp_recv` (`backend/uring/driver.rs`), which submits `RecvSelect` for a TLS connection (`backend/uring/ring.rs`); plaintext: `Driver::arm_direct_recv_or_close` submits `Recv` through `Ring::submit_recv_direct` (`backend/uring/ring.rs`); mio `backend/portable/event_loop.rs:751` `handle_readable`, `stream.read` at `:789` and `:937`. The `RecvMsgMulti` TCP path that existed behind the default-off `timestamps` feature (handler `handle_recv_msg_multi_ts`) has been removed; see the CHANGELOG entry for the kernel receive-timestamp mode |
+| P-12 | ringline's TCP receives, TLS and plaintext, are a one-shot `Recv` on io_uring, into the TLS engine's ciphertext buffer or the accumulator; on mio, `MioBackend` calls `libc::recv` for a `Recv` (in a `ringline_uring_backend` build, `UringBackend` submits `IORING_OP_RECV`); none can carry cmsgs | **Verified** | io_uring: `Driver::arm_direct_recv_or_close` and `Driver::begin_abort_drain` (`backend/uring/driver.rs`) submit `Op::Recv` through `Ring::submit_recv_direct` (`backend/uring/ring.rs`), and `handle_recv_direct` (`backend/uring/event_loop.rs`) completes it; a TLS connection's target comes from `tls_recv_arm` (`tls/mod.rs`). mio: `Driver::arm_recv` (`backend/portable/driver.rs`) submits `Op::Recv` with the same `tls_recv_arm` target, and `MioBackend` runs it with `libc::recv` (`backend/portable/mio.rs`). The `RecvMsgMulti` TCP path that existed behind the default-off `timestamps` feature (handler `handle_recv_msg_multi_ts`) has been removed; see the CHANGELOG entry for the kernel receive-timestamp mode |
 | P-13 | ringline has **no** `splice`/`sendfile` path in either direction | **Verified** | `grep -rn 'splice\|sendfile' ringline/src/` returns nothing. `ConnCtx::forward_to` is `opcode::Send` from a provided recv buffer (`backend/uring/ring.rs:340-355`); the file sink is `opcode::Write` (`:364`); NVMe is `IORING_OP_URING_CMD` into user memory (`ring.rs:912`) |
 | P-14 | rustls has a **dedicated kTLS API** that survives the handover and handles key updates and session tickets | **Verified** | `rustls-0.23.41/src/conn/kernel.rs` (whole module); entry points `UnbufferedClientConnection::dangerous_into_kernel_connection` (`src/client/client_conn.rs:944`) and the server twin (`src/server/server_conn.rs:974`). `dangerous_extract_secrets` is **`#[deprecated]`** in favour of it (`client_conn.rs:929-931`) |
 | P-15 | `enable_secret_extraction` is required, defaults to `false`, and ringline never sets it | **Verified** | Gate at `rustls-0.23.41/src/conn.rs:1198-1203`. `grep -rn enable_secret_extraction` over the ringline tree: zero hits. The `TlsConfig` and `TlsClientConfig` builders in `ringline-tls-config` build the rustls config, so a kTLS path can set it there; a config wrapped with `from_rustls` still needs the caller to set it |
@@ -615,9 +615,8 @@ source and measured. So the TCP recv path must become `recvmsg`-shaped.
 
 What exists today is *not* infrastructure to build on:
 
-- **TLS receives are a one-shot buffer-select recv** (`RecvSelect`) and
-  plaintext receives are a direct `Recv` on io_uring; mio uses `Read::read`
-  [P-12]. None can carry cmsgs.
+- TCP receives, TLS and plaintext, are a one-shot `Recv` on io_uring; on
+  mio, `MioBackend` calls `libc::recv` [P-12]. None can carry cmsgs.
 - There is no TCP `recvmsg` path on either backend. The `timestamps`
   feature's `RecvMsgMulti` handler, since removed (see the CHANGELOG entry
   for the kernel receive-timestamp mode), never consulted `tls_table` and
@@ -625,12 +624,13 @@ What exists today is *not* infrastructure to build on:
   hold, so it was not a precedent to build on.
 - A TCP `recvmsg` path must size its msghdr control buffer for TLS control
   records: `MSG_CTRUNC` on a control record is `EIO` [P-10].
-- Two other io_uring TCP recv paths reach the accumulator and bypass the TLS
-  dispatch entirely: `handle_recv_fallback` (`event_loop.rs:862`, appends at
-  `:936`) and `flush_replenish_and_rearm` (`:729`). Both need the kTLS demux
-  too.
-- mio reads TCP through `std::io::Read::read`; its only `recvmsg` is for
-  UDP. A kTLS mio backend needs a TCP `libc::recvmsg` path.
+- Every io_uring TCP receive is submitted through `Ring::submit_recv_direct`
+  and completed in `handle_recv_direct`, so the kTLS demux has one io_uring
+  receive path to change.
+- `MioBackend` receives TCP with `libc::recv`; its only `recvmsg` is for
+  UDP. A kTLS mio backend needs a TCP `recvmsg` path, in `MioBackend` and
+  in `UringBackend` (the `ringline_uring_backend` build), whose stream
+  `Recv` is `IORING_OP_RECV`.
 
 **Size: Large.** This is comparable to, or larger than, the whole unbuffered
 engine, and it touches the recv hot path that segmented recv also wants to

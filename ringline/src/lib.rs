@@ -128,38 +128,36 @@
 //! The backend is selected at build time by `build.rs`: a Linux host whose
 //! kernel is 6.8+ gets the io_uring backend, everything else gets mio.
 //!
-//! io_uring backend: Linux 6.8+. Requires io_uring with multishot recv,
-//! ring-provided buffers, SendMsgZc, fixed file table support, setsockopt on
-//! a fixed file, and fixed-fd install. Launch fails with [`Error::RingSetup`]
-//! when the running kernel is older than 6.8, or when the kernel or a seccomp
-//! profile refuses `io_uring_setup(2)`, naming the cause (for example the
-//! `kernel.io_uring_disabled` sysctl).
+//! io_uring backend: Linux 6.8+. Its driver, the io_uring driver, requires
+//! io_uring with multishot recv, ring-provided buffers, SendMsgZc, fixed file
+//! table support, setsockopt on a fixed file, and fixed-fd install. Launch
+//! fails with [`Error::RingSetup`] when the running kernel is older than 6.8,
+//! or when the kernel or a seccomp profile refuses `io_uring_setup(2)`, naming
+//! the cause (for example the `kernel.io_uring_disabled` sysctl).
 //!
-//! mio backend: works on Linux and macOS; forced on Linux with the
-//! `force-mio` cargo feature (`--features ringline/force-mio` from a
-//! dependent crate). NVMe passthrough and zero-copy sends are not
-//! available. Filesystem and direct I/O operations run on a dedicated thread
-//! pool.
+//! mio backend (the portable driver): works on Linux and macOS; forced on Linux
+//! with the `force-mio` cargo feature (`--features ringline/force-mio` from a
+//! dependent crate). NVMe passthrough and zero-copy sends are not available.
+//! Filesystem and direct I/O operations run on a dedicated thread pool.
 //!
 //! The portable driver on io_uring: an opt-in, experimental build. On a
 //! Linux 6.8+ host, `RUSTFLAGS="--cfg ringline_uring_backend"` builds the
-//! mio backend's driver on io_uring in place of mio, and does not compile
-//! the io_uring backend's driver. [`backend`] then returns
+//! portable driver on io_uring in place of mio, and does not compile the
+//! io_uring driver. [`backend`] then returns
 //! `Backend::PortableIoUring`. As on mio, NVMe passthrough and zero-copy
 //! sends are not available. File reads and writes of up to 0x7fff_f000 bytes
 //! run on the ring, and the other filesystem and direct I/O operations on
 //! the thread pool. Launch checks the kernel version and `RLIMIT_MEMLOCK` as
-//! the io_uring backend does.
+//! the io_uring driver does.
 //!
 //! In this crate's documentation, "on io_uring", "the io_uring backend" and
-//! "io_uring only" mean the io_uring backend's driver, the default Linux
-//! build; a statement made for it says nothing about the
-//! `ringline_uring_backend` build. "On mio"
-//! and "the mio backend" mean the portable driver, in that build too. A
-//! statement that holds only where the portable driver runs on mio itself
-//! (one about mio's readiness polling, or the system calls it makes) names
-//! the `ringline_uring_backend` build as an exception or describes it
-//! separately.
+//! "io_uring only" mean the io_uring driver, the default Linux build; a
+//! statement made for it says nothing about the `ringline_uring_backend`
+//! build. "On mio" and "the mio backend" mean the portable driver, in that
+//! build too. A statement that holds only where the portable driver runs on
+//! mio itself (one about mio's readiness polling, or the system calls it
+//! makes) names the `ringline_uring_backend` build as an exception or
+//! describes it separately.
 
 // A stub-engine build (`RINGLINE_STUB_ENGINE=1`) only checks that the
 // driver compiles without `UringEngine`; nothing reads the operations it

@@ -87,7 +87,7 @@
 //! 6. Nothing outside the backend makes a system call on a registered
 //!    descriptor: no `read`, `write`, `poll`, `connect`, `shutdown`,
 //!    `setsockopt`, `getsockopt` or `close`. A driver sets an option it
-//!    needs before it registers the descriptor: the mio driver sets
+//!    needs before it registers the descriptor: the portable driver sets
 //!    `TCP_NODELAY` on an accepted stream, and on an outbound socket before
 //!    its `Connect`; on a datagram socket it sets `SO_REUSEPORT`, and
 //!    `UDP_GRO` when `udp_gro` is on, and for a connected bind connects it
@@ -119,7 +119,7 @@
 //!    than the first completion carrying `F_WAITED`, progress or final, of
 //!    its own operation or of an operation it was queued behind. On a
 //!    progress completion `F_WAITED` means the operation stopped for room
-//!    after the bytes in its result. The mio driver then marks the sends of
+//!    after the bytes in its result. The portable driver then marks the sends of
 //!    the operation that the completion did not settle, and the sends
 //!    queued behind it. A send it settled was written whole before that
 //!    stop. A send that straddled an earlier stop was marked by the progress
@@ -164,16 +164,16 @@
 //!
 //! `crate::backend::portable::mio::MioBackend` implements the trait over mio's
 //! readiness events, in builds without io_uring, and runs the suite on loopback
-//! sockets. The mio driver connects, receives on, sends on, shuts down and
+//! sockets. The portable driver connects, receives on, sends on, shuts down and
 //! closes its streams, plaintext and TLS, through it, receives and sends on its
 //! UDP sockets through it, and reads `SO_SNDBUF` through it. On Hermit with the
 //! `ringkern` feature the backend also runs reads and writes on block devices
 //! in Ringkern's completion ring. Its wait, with the driver's nearest deadline
 //! as the timeout, is the worker's only wait, and its waker carries every
-//! cross-thread wake (`crate::wakeup`). No module of the mio driver outside
+//! cross-thread wake (`crate::wakeup`). No module of the portable driver outside
 //! `backend::portable::mio` names a `mio` item.
 
-// The mio driver uses the trait except `Fsync`, which it sends to the
+// The portable driver uses the trait except `Fsync`, which it sends to the
 // disk-I/O pool; the io_uring build uses none of it. Tests use the rest.
 #![cfg_attr(not(test), allow(dead_code))]
 
@@ -354,7 +354,7 @@ pub(crate) const F_NOTIF: u32 = 1 << 2;
 /// its result; every stop for room posts one, except as contract 4's bound
 /// on held-back progress completions allows. A backend
 /// without [`Caps::SEND_WAITED`] may leave it unset on a final completion.
-/// For such a backend the mio driver also infers the wait from an operation
+/// For such a backend the portable driver also infers the wait from an operation
 /// still in flight after a wait (contract 7).
 pub(crate) const F_WAITED: u32 = 1 << 3;
 /// A progress completion of a `Send` or `SendV` that is still in flight:
@@ -467,7 +467,7 @@ pub(crate) trait CompletionBackend: Sized {
 
     /// Whether `Read` and `Write` on the registered file `fd` run in the
     /// backend. A backend may also run `Fsync` on it, or complete `Fsync`
-    /// with `-EOPNOTSUPP`; the mio driver sends `Fsync` to the disk-I/O
+    /// with `-EOPNOTSUPP`; the portable driver sends `Fsync` to the disk-I/O
     /// pool. When false the driver submits `fd`'s `Close` and
     /// sends the file's operations elsewhere (the disk-I/O pool). Always
     /// false without [`Caps::FILE_OPS`].

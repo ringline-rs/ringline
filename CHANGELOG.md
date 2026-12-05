@@ -461,10 +461,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `direct_io::open_with`, and `fs::OpenFlags::DSYNC`. Both open with
   `O_DSYNC`, so each write completes only once its data is on stable storage
   (on Linux). On a Linux block device, a direct I/O file opened with `dsync`
-  under io_uring has each write sent with FUA when the device supports it,
-  without a flush of the device's whole cache; the mio backend's
-  `pwrite(2)` is followed by a cache flush on every write, as is every write
-  to an fs file opened with `DSYNC` on both backends.
+  under io_uring has each write sent with FUA, and on a device without FUA
+  the kernel flushes the device's cache after it. The mio backend's
+  `pwrite(2)` is also followed by a cache flush through Linux 7.3, and from
+  7.4 only on a device without FUA. Every write to an fs file opened with
+  `DSYNC` is followed by a cache flush on both backends.
 - `ringline-redis`, `ringline-memcache`: `Client::recv_ready` (and
   `BinaryClient::recv_ready`) sends buffered `fire_*` requests and returns a
   future that resolves when bytes of the next reply have arrived or the

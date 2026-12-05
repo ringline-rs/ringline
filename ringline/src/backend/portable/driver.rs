@@ -458,7 +458,7 @@ pub(crate) struct SendBufRead {
 /// the same bound the io_uring exit drain uses.
 const DISK_IO_EXIT_BOUND: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Per-worker mio driver state.
+/// Per-worker portable driver state.
 pub(crate) struct Driver {
     pub(crate) connections: ConnectionTable,
     pub(crate) accumulators: AccumulatorTable,

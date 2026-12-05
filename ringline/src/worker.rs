@@ -554,7 +554,9 @@ impl Runtime {
     /// 10 s for the disk-I/O pool's reads and writes already running, and in a
     /// `ringline_uring_backend` build first cancelling the reads and writes
     /// that run on the ring and waiting up to 10 s for them, so up to 20 s in
-    /// all), and
+    /// all; with the `ringkern` feature on Hermit, first waiting up to 10 s,
+    /// without cancelling them, for the reads and writes in Ringkern's
+    /// completion ring, so up to 20 s there too), and
     /// exit their event loops returning `Ok(())`, or
     /// [`Error::TaskPanicked`](crate::Error::TaskPanicked) under
     /// [`TaskPanicPolicy::Shutdown`](crate::TaskPanicPolicy::Shutdown) for a
@@ -568,11 +570,12 @@ impl Runtime {
     /// An io_uring worker cancels its file and NVMe operations in
     /// flight; a mio worker has its disk-I/O pool skip the requests it has not
     /// started, and in a `ringline_uring_backend` build also cancels the reads
-    /// and writes running on its ring. If an io_uring operation, a read or
-    /// write on that ring, or a read or write a mio pool thread has started is
-    /// still running when its 10 s run out, or the ring fails during that
-    /// wait, the worker does not drop
-    /// its tasks or its event loop: it leaks them, since the operation can
+    /// and writes running on its ring; with the `ringkern` feature on Hermit it
+    /// cancels nothing in Ringkern's completion ring. If an io_uring
+    /// operation, a read or write on either of those rings, or a read or write
+    /// a mio pool thread has started is still running when its 10 s run out,
+    /// or the ring fails during that wait, the worker does not drop its tasks
+    /// or its event loop: it leaks them, since the operation can
     /// still use their memory, closes its sockets, and logs a line at `warn`.
     /// Its join result is the same as without the leak.
     ///

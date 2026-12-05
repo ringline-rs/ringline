@@ -106,12 +106,17 @@ impl DirectIoOpenOptions {
     /// Open with `O_DSYNC`, so a write completes only once the kernel has sent
     /// its data to the device (on Linux, to stable storage).
     ///
-    /// On a Linux block device, io_uring sends each write with the FUA bit
+    /// On a Linux block device, a write ringline submits to io_uring
+    /// (`IORING_OP_WRITE` or `IORING_OP_WRITE_FIXED`) is sent with the FUA bit
     /// set; when the device does not support FUA, the kernel follows the write
-    /// with a cache flush. The mio backend writes with `pwrite(2)`, and for
-    /// that call the kernel also flushes the device's cache after every write
-    /// (in a `ringline_uring_backend` build, a write of at most 0x7fff_f000
-    /// bytes is an `IORING_OP_WRITE` instead).
+    /// with a cache flush. The mio backend writes with `pwrite(2)`. Through
+    /// Linux 7.3 the kernel sends that write with the FUA bit set and also
+    /// flushes the device's cache after it. From 7.4 it sets the FUA bit when
+    /// the device supports FUA, and otherwise flushes the cache after the write
+    /// (Linux commit 0d492f40c4ad). In a `ringline_uring_backend` build, a
+    /// write of at most 0x7fff_f000 bytes to a file the backend accepted at
+    /// open is an `IORING_OP_WRITE`, as on io_uring; any other write is a
+    /// `pwrite(2)` on the disk-I/O pool.
     /// The kernel sends no FUA and no flush when the device reports a
     /// write-through cache (`/sys/block/<dev>/queue/write_cache`). On a file in
     /// a filesystem, each write also commits the metadata needed to read it

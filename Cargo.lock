@@ -1691,7 +1691,7 @@ dependencies = [
 
 [[package]]
 name = "ringline"
-version = "0.7.0-alpha.238"
+version = "0.7.0-alpha.239"
 dependencies = [
  "bytes",
  "criterion",

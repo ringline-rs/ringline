@@ -465,7 +465,7 @@ pub(crate) fn send_is_never_short<H: Harness>(h: &mut H) {
 /// A `SendV` whose first slice fits in the socket and whose second does
 /// not reports at least the first slice's bytes with `F_PROGRESS` while the
 /// peer reads nothing. Once the peer reads, it completes with its full
-/// length (contract 4). The mio driver settles the first slice's send on
+/// length (contract 4). The portable driver settles the first slice's send on
 /// that progress completion.
 pub(crate) fn send_reports_progress_before_waiting_for_room<H: Harness>(h: &mut H) {
     const SMALL: usize = 10;
