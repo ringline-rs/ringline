@@ -368,8 +368,8 @@ runtime arms a one-shot `POLL_ADD` for `POLLRDHUP` on its fixed file
 reported, so it completes on a FIN, a reset or a socket error, and data
 alone does not complete it. With a receive in flight, that receive returns
 the queued bytes or the end, and the connection goes on
-`Driver::hangup_rechecks`, so an end behind those bytes closes the
-connection once they are read, whether or not a read parks again. With none,
+`Driver::hangup_rechecks`, so an end behind those bytes is recorded once
+they are read, whether or not a read parks again. With none,
 the runtime submits a non-blocking one-byte `recv` with `MSG_PEEK`
 (`OpTag::HangupPeek`), which consumes no bytes.
 
@@ -424,10 +424,9 @@ its wake callback, which rejects the event unless it is a hangup. That cost
 is not measured.
 
 Before 6.13 the kernel frees removed fixed files in order. A request held
-for a connection's life, such as this poll or the ring path's receive,
-keeps every socket closed after it on the same ring from being freed until
-the request completes. The `shutdown` lead still sends the FIN (Domain
-Invariant 8 in CLAUDE.md).
+for a connection's life, such as this poll, keeps every socket closed
+after it on the same ring from being freed until the request completes.
+The `shutdown` lead still sends the FIN (Domain Invariant 8 in CLAUDE.md).
 
 Arming after the parse means no receive is outstanding while `with_bytes`
 holds the accumulator frozen, so the remainder the parser left can be taken
@@ -492,14 +491,16 @@ incremented. The buffer goes to `recycle_direct`: a buffer of at least
 other is freed.
 
 For a live connection, the arrival is recorded first, while
-`recv_direct_held` still counts the bytes the buffer held, as the multishot
-path records it before appending. `attach_received` then sets the buffer's
-length to include the received bytes and puts it back as the accumulator's
-buffer, without a copy. Then:
+`recv_direct_held` still counts the bytes the buffer held.
+`attach_received` then sets the buffer's length to include the received
+bytes and puts it back as the accumulator's buffer, without a copy. Then:
 
 - `n > 0`: count the bytes and wake the reader.
-- `0`: the peer closed; mark EOF, wake the reader, close.
-- `-ECANCELED`: wake the reader, which re-arms when it parks again.
+- `0`: the peer's FIN; mark EOF and wake the reader. The connection stays
+  open for its task. If an earlier hangup peek stored a socket error
+  (`hangup_error`), the `0` is handled as that error, below.
+- `-ECANCELED` or `-EAGAIN`: wake the reader, which re-arms when it parks
+  again.
 - Any other error: mark the read half failed, fail the read with the error,
   close.
 
@@ -508,9 +509,8 @@ buffer, without a copy. Then:
 `with_bytes` freezes the accumulator's contents for the parser
 (`take_frozen`) and leaves the accumulator without a handle to the
 allocation. When the parser consumes everything, the frozen view and the
-parser's values are the only references to it. On the ring path the next
-append allocates a small buffer. On a direct connection the next arm
-reserved a buffer of at least the receive size, so a workload whose
+parser's values are the only references to it. On a direct connection the
+next arm reserved a buffer of at least the receive size, so a workload whose
 receives end at message boundaries allocated and freed 64 KiB per receive.
 
 A direct connection's `with_bytes` therefore keeps the view it consumed whole
@@ -641,8 +641,8 @@ against 0.943 with it (C3).
 
 `detach_for_recv` clamps every receive to `recv_accumulator_max` minus the
 bytes buffered. When the accumulator is full and the parser still needs
-more, the connection is closed, as it is on the ring path (`config.rs`
-documents "The connection is closed if the cap is exceeded").
+more, the connection is closed (`config.rs` documents "The connection is
+closed if the cap is exceeded").
 
 ### Close
 
@@ -664,10 +664,10 @@ the hangup poll. The install waits until neither is armed
 (`drive_park_drains`), and `arm_direct_recv_or_close` refuses to arm while a
 park is pending (`Driver::park_pending`), so a reader that polls again in
 that time stays parked with no receive. Bytes received before the cancel
-withdraw the offer, as on the ring path. The adopting worker arms the
-hangup poll when it installs the connection, and its reader arms a receive
-when it parks. An abandoned park arms the hangup poll again and wakes the
-reader (`rearm_direct_after_park`).
+withdraw the offer. The adopting worker arms the hangup poll when it
+installs the connection, and its reader arms a receive when it parks. An
+abandoned park arms the hangup poll again and wakes the reader
+(`rearm_direct_after_park`).
 
 ### Worker exit
 
@@ -689,8 +689,8 @@ checked whether the cancel can still be pending after 10 s.
   flight, for example after a parked read was dropped, the buffered bytes
   are in that receive's buffer and `try_with_data` returns `None`.
 - `segments`, `recv_owned_segment`, `with_segments`, `with_bytes_segments`
-  and `forward_to` return `io::ErrorKind::Unsupported`. They read held
-  provided buffers, and a direct connection has none.
+  and the public `forward_to` no longer exist (see the note at the top): no read holds
+  provided buffers.
 - `forward_to_conn` sends from the accumulator (`DirectForward` in
   `runtime/io.rs`): it takes what the accumulator holds, up to what is left
   of the length, and sends it on the sink through the sink's send queue
@@ -705,14 +705,12 @@ checked whether the cancel can still be pending after 10 s.
   direct connections. A connection that holds `forward_hold_cap` send slab
   entries after one, with the slab over half used, arms no receive when a read
   parks, and arms it when that changes (#733).
-- TLS: a TLS connection receives through the provided-buffer ring. The
-  kernel's bytes are ciphertext, and rustls copies the plaintext into the
-  accumulator in any case.
-- mio: unchanged. The mio backend reads into one 8 KiB buffer
-  per worker and appends to the accumulator (`handle_readable`); reading
-  plaintext connections into the accumulator's spare capacity is a separate
-  change.
-- `cancel`: finishes the read half and cancels the receive in flight.
+- TLS: a TLS connection receives ciphertext into its TLS engine's buffer
+  with a one-shot `RECV` armed when a read parks, not into the accumulator.
+  rustls decrypts there and ringline copies the plaintext into the
+  accumulator.
+- mio: a plaintext connection also receives into the accumulator's spare
+  capacity, with the `recv()` the backend makes for a `Recv`.
 
 ## API
 
@@ -738,9 +736,9 @@ those, receives into a buffer grown for a `NeedAtLeast` of at least
 `recv_direct_region`), `BYTES` (bytes the kernel wrote into accumulators),
 `STALE` (completions for a closed or reused slot), `POOL_REUSED` and
 `POOL_ALLOCATED` (borrowed buffers that came from the pool, and ones
-allocated because none fit), `HANGUP` (connections closed because a hangup
-peek found the stream ended with no receive in flight and nothing
-buffered), `POLL_FIRST` (of `ARMED`, receives armed with
+allocated because none fit), `HANGUP` (hangup peeks that found the stream
+ended with no receive in flight and nothing buffered; a FIN closes nothing
+and a socket error closes the connection), `POLL_FIRST` (of `ARMED`, receives armed with
 `IORING_RECVSEND_POLL_FIRST`). Copies on a direct connection still count in
 `ringline/recv_ring` `BYTES_COPIED`.
 
@@ -775,8 +773,8 @@ buffered), `POLL_FIRST` (of `ARMED`, receives armed with
     (`a_connection_that_is_not_read_sees_the_peer_close`); a forward
     delivers every byte when the source's peer closed behind them; bytes
     buffered ahead of a FIN or a reset stay readable, and the reset is
-    reported as a reset; the end behind queued or buffered bytes closes a
-    connection that reads them once and does not park again; the recheck
+    reported as a reset; the end behind queued or buffered bytes is seen
+    by a connection that reads them once and does not park again; the recheck
     runs before a worker with no tick blocks; a reset behind buffered bytes
     read once is reported as a reset.
 
@@ -850,8 +848,8 @@ hangup poll and park (decisions 15 to 17).
 1. The cause of `c`'s higher p99 at memcache 4 KiB depth 16, mixed depth 16,
    1 MiB idle and RESP 64 B (Evidence): a profile of the 4 KiB depth-16
    cell. One candidate is the submit round trip of arming a receive only
-   after the reader parks, which the multishot ring does not pay; I have not
-   checked it.
+   after the reader parks, which the multishot ring, removed since, did not
+   pay; I have not checked it.
 2. Accepted connections: measure whether the same decision holds for a
    server.
 3. mio: read plaintext connections into the accumulator (separate PR).
@@ -914,10 +912,6 @@ closed or merged without a release.
 
 ## Not known
 
-- The cost of the TCP provided-buffer ring that every worker still
-  registers (256 × 16 KiB by default) for a server with no TLS listener,
-  which now never receives through it.
-
 - The cost of the hangup poll's wait-queue entry on busy connections (every
   socket wakeup runs its callback), and how much memory the delayed release
   of closed sockets holds before 6.13 on a ring with long-lived idle
@@ -937,12 +931,5 @@ closed or merged without a release.
   the receive is armed (a pipelining client, or a message larger than one
   receive), and its saving beyond loopback (Mechanism,
   "Poll first after an empty socket").
-- A `ForwardToFuture` dropped by `handle_close` (which tears down another
-  connection's task without `CURRENT_DRIVER` set) cannot clear
-  `direct_forwarding`, so later forwards from its source are refused with
-  `EBUSY` until the source's slot resets. The ring forward leaves its
-  `forward_progress` set the same way.
-- How a direct forward compares with the ring forward in throughput and CPU;
-  neither has been measured against the other.
 - Whether a cancelled direct receive can still be in flight when the worker
   exit bound runs out.

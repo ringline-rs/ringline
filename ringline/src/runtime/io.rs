@@ -2345,12 +2345,12 @@ impl RecvHalf {
 ///     fn create_for_worker(_id: usize) -> Self { ZeroCopyHandler }
 /// }
 ///
-/// fn parse_message(data: &[u8]) -> Option<(usize, Bytes)> {
+/// fn parse_message(data: &Bytes) -> Option<(usize, Bytes)> {
 ///     // Parse length-prefixed message: 4-byte big-endian length + payload
 ///     if data.len() < 4 { return None; }
 ///     let len = u32::from_be_bytes([data[0], data[1], data[2], data[3]]) as usize;
 ///     if data.len() < 4 + len { return None; }
-///     let value = Bytes::copy_from_slice(&data[4..4+len]);
+///     let value = data.slice(4..4 + len);
 ///     Some((4 + len, value))
 /// }
 ///
@@ -2803,8 +2803,11 @@ impl Connection {
     /// error whether or not a read is parked (on io_uring through the
     /// `POLLRDHUP` poll, see [`connect`]), so this turns true while a task
     /// does other work. A close_notify is seen when a receive reads it. On
-    /// mio the runtime receives whenever the socket is readable, except
-    /// while a forward from the connection waits on its sink. On io_uring a
+    /// mio a plaintext connection receives when a read is parked or a forward
+    /// from it runs, and a TLS connection receives whenever the socket is
+    /// readable, except while a forward from the connection waits on its sink.
+    /// A FIN that arrives with no byte waiting is seen at once; one behind
+    /// bytes that nothing has read is seen when a read reaches it. On io_uring a
     /// receive is armed during the handshake, when a read parks, and after
     /// each completion once the peer's FIN or a reset has arrived; a
     /// close_notify that arrives after the last receive, while the TCP
@@ -2850,7 +2853,11 @@ impl Connection {
     }
 
     /// Non-blocking accumulator access. Calls `f` with buffered data if any,
-    /// returning `Some(result)`. Returns `None` if the accumulator is empty.
+    /// returning `Some(result)`. Returns `None` without calling `f` if the
+    /// accumulator is empty, if this handle is stale (its connection closed
+    /// and the slot may hold another), or while a plaintext receive is in
+    /// flight, which holds the accumulator's bytes until it completes (on
+    /// both backends; a TLS receive does not).
     ///
     /// With no worker running on the calling thread (a `Drop` that runs when a
     /// worker drops its tasks at exit), it returns `None` without calling `f`.
@@ -2900,12 +2907,16 @@ pub struct SendHalf {
 }
 
 impl SendHalf {
-    /// Send data and await completion. Copies data into the send pool, submits
-    /// the SQE eagerly, then returns a future that resolves with `data.len()`
-    /// once this send's last byte has gone to the socket, or with the error
-    /// that ended it. Under TLS that is the plaintext length, not the
-    /// ciphertext's. Each future resolves with its own send's result, so
-    /// several may be awaited at once.
+    /// Send data and await completion. On io_uring it copies `data` into
+    /// send-pool slots (under TLS, encrypts it into them) and pushes the send
+    /// to the ring at the call, or queues it behind a send already in flight
+    /// on the connection; on mio it copies `data` into the connection's send
+    /// queue, or under TLS encrypts it into a buffer that it queues. It
+    /// returns a future that resolves with `data.len()` once this send's
+    /// last byte has gone to the socket, or with the error that ended it.
+    /// Under TLS that is the plaintext length, not the ciphertext's. Each
+    /// future resolves with its own send's result, so several may be awaited
+    /// at once.
     ///
     /// Dropping the future does not cancel the send: the bytes still go out
     /// and the result is discarded, so `tx.send(data)?;` sends without
@@ -2930,8 +2941,11 @@ impl SendHalf {
     /// bound before anything is encrypted, and that bound includes one
     /// record of headroom for a record rustls may have queued ahead of the
     /// data (a key update or an alert), so a message whose ciphertext alone
-    /// would exactly fill the pool is refused too. On mio a plaintext send never
-    /// fails for pool reasons. On both backends, `Other` while a bounded send
+    /// would exactly fill the pool is refused too. On mio a plaintext or TLS
+    /// `send` takes no send-pool slot, so it never fails for pool reasons
+    /// (the bounded sends, `send_admitted`, `send_backpressured` and
+    /// `submit_batch_admitted`, do use pool admission on mio). On both
+    /// backends, `Other` while a bounded send
     /// ([`send_admitted`](Self::send_admitted),
     /// [`send_backpressured`](Self::send_backpressured), a waiting batch)
     /// waits for send-pool slots on this connection, so that this send does not
@@ -2942,10 +2956,12 @@ impl SendHalf {
     /// record sealed before the failure has spent a sequence number, and
     /// TLS 1.2 cannot rekey, so the buffer cannot be sent again on it.
     /// Submission-queue pressure is not an error: the send is queued and
-    /// retried. Persistent submission-queue starvation is reported like a
-    /// write error: the awaited `SendCompletion` resolves `Err` and the
-    /// connection is closed. With the future dropped, it surfaces only as the
-    /// connection closing.
+    /// retried with no limit on the attempts, so a send the ring keeps
+    /// refusing stays queued until the ring accepts it or the connection
+    /// closes.
+    ///
+    /// An empty `data` queues nothing and its `SendCompletion` resolves
+    /// `Ok(0)`.
     ///
     /// With no worker running on the calling thread, as in a `Drop` that runs
     /// when a worker drops its tasks at exit, it returns `NotConnected`
@@ -2961,13 +2977,19 @@ impl SendHalf {
     /// `.copy(data)` and `.guard(guard)` and ends with `.submit()`.
     /// [`submit_batch`](AsyncSendBuilder::submit_batch) takes pre-classified
     /// `SendPart`s. Both return a [`SendCompletion`]; dropping it does not
-    /// cancel the send. On the mio backend every part is copied. A batch
-    /// whose parts carry no bytes is rejected with `InvalidInput`.
+    /// cancel the send. On the mio backend every part is copied: the parts are
+    /// gathered into one buffer, which is copied again into the connection's
+    /// queue (two copies). On mio the number of parts and guards has no
+    /// limit. A batch whose parts carry no bytes is rejected with
+    /// `InvalidInput`.
     /// On an io_uring plaintext connection the copy parts of one batch are
     /// gathered into one send-pool slot, so together they must fit the
     /// `slot_size` given to [`ConfigBuilder::send_pool`](crate::ConfigBuilder::send_pool);
-    /// a wider batch is rejected with `InvalidInput`. Up to 32 parts and 8
-    /// guards; more is `InvalidInput`. A batch with guards whose parts
+    /// a wider batch is rejected with `InvalidInput`. On io_uring, `build`,
+    /// `submit_batch` and a plaintext `submit_batch_admitted` take up to 32
+    /// parts and 8 guards; more is `InvalidInput`. A TLS
+    /// `submit_batch_admitted` batch is gathered into one buffer and has no
+    /// part limit. A batch with guards whose parts
     /// together total less than `send_zc_threshold` is gathered, guards
     /// included, into one pool slot and sent as a plain send when a slot is
     /// free and the gather fits it; otherwise, and at or above the
@@ -4561,6 +4583,10 @@ enum BackpressuredState<'a> {
 /// `!Send`: its connection index and its place in the admission FIFO belong
 /// to its worker, and a poll on another worker would use that worker's.
 ///
+/// # Panics
+///
+/// Polling it again after it has resolved panics.
+///
 /// ```compile_fail
 /// fn assert_send<T: Send>() {}
 /// assert_send::<ringline::BackpressuredSend<'static>>();
@@ -4625,6 +4651,10 @@ impl Future for BackpressuredSend<'_> {
 ///
 /// `!Send`: its id names an entry in its worker's completion table, and a poll
 /// on another worker would read that worker's.
+///
+/// # Panics
+///
+/// Polling it again after it has resolved panics.
 ///
 /// ```compile_fail
 /// fn assert_send<T: Send>() {}
@@ -6019,14 +6049,17 @@ impl UdpRecvHalf {
         }
     }
 
-    /// Receive the next datagram and invoke `f(payload, peer)` zero-copy.
+    /// Receive the next datagram and invoke `f(payload, peer)` over it.
     ///
-    /// Unlike [`recv_from()`](Self::recv_from), this does not allocate a `Vec`
-    /// for the payload. On the io_uring backend the callback runs over the
-    /// kernel-provided buffer directly; on the mio backend it runs over the
-    /// per-socket recv buffer. Either way, the buffer is released as soon as
-    /// the callback returns, so any data the caller wants to keep must be
-    /// copied out inside `f`.
+    /// On io_uring, unlike [`recv_from()`](Self::recv_from), this call does
+    /// not copy the payload into a new `Vec`: the callback runs over the
+    /// kernel-provided buffer directly. The buffer is queued for return to
+    /// the ring when the callback for its last datagram returns, so a
+    /// GRO-coalesced buffer holding several datagrams stays held until then;
+    /// the worker returns queued buffers once per loop pass. On mio the
+    /// backend has already copied the datagram into a `Vec` (`to_vec()`)
+    /// when it received it, and the callback runs over that copy. Either way,
+    /// any data the caller wants to keep must be copied out inside `f`.
     pub fn with_datagram<F, R>(&mut self, f: F) -> UdpWithDatagramFuture<'_, F, R>
     where
         F: FnMut(&[u8], SocketAddr) -> R + Unpin,
@@ -6093,10 +6126,11 @@ impl UdpRecvHalf {
     /// becomes the bottleneck at packet rates approaching the upper
     /// end of what a single core can process (5K+ pps).
     ///
-    /// Same zero-copy semantics as [`with_datagram()`](Self::with_datagram):
-    /// each invocation of `f` borrows directly from the kernel-provided
-    /// buffer; the buffer is released back to the kernel after `f`
-    /// returns and before the next datagram is dispatched.
+    /// Each invocation of `f` runs over the same buffer
+    /// [`with_datagram()`](Self::with_datagram) uses: on io_uring the
+    /// kernel-provided buffer, which is queued for return after the callback
+    /// for its last datagram and returned once per loop pass; on mio a `Vec`
+    /// the backend copied the datagram into when it received it.
     pub fn recv_batch<F>(&mut self, max: usize, f: F) -> UdpRecvBatchFuture<'_, F>
     where
         F: FnMut(&[u8], SocketAddr) + Unpin,
@@ -6207,15 +6241,24 @@ impl UdpSendHalf {
     /// this is several times faster than calling `send_to` per
     /// datagram. On the mio backend (which doesn't have a built-in
     /// place to bolt on cmsgs), this falls back to calling the
-    /// underlying `send_to` once per `segment_size` chunk; the
-    /// observable behavior is identical to applications, just without
-    /// the syscall savings.
+    /// underlying `send_to` once per `segment_size` chunk, without the
+    /// syscall savings. The two backends differ in these ways. mio has no
+    /// limit on the total length. mio sends chunk by chunk and returns at
+    /// the first failure with the earlier chunks already sent, so a retry
+    /// after `PoolExhausted` sends those chunks again; io_uring refuses a
+    /// send before sending any of it. `DATAGRAMS_SENT` moves once per chunk
+    /// sent on mio, and on io_uring once per GSO send that completes without
+    /// error.
     ///
     /// Errors:
-    /// - `Io(InvalidInput)` if `data` is too large for the send pool
-    ///   slot, or if `segment_size` is zero or larger than `data`.
-    /// - `PoolExhausted` if no free slot is currently available — wait
-    ///   on [`send_ready`](Self::send_ready) and retry.
+    /// - `Io(InvalidInput)` on io_uring if `data` is too large for the send
+    ///   pool slot, and on both backends if `segment_size` is zero or larger
+    ///   than `data`.
+    /// - `PoolExhausted` if no free slot is currently available (on mio, if
+    ///   a chunk's send would block) — wait on
+    ///   [`send_ready`](Self::send_ready) and retry.
+    /// - On io_uring, `SubmissionQueueFull` if the ring refuses the send.
+    /// - On mio, the `Io` error of a chunk's send, as `send_to` describes.
     /// - On io_uring, `Io(EMSGSIZE)` if `data` is longer than one UDP
     ///   datagram can carry, and an earlier send's error, as
     ///   [`send_to`](Self::send_to) describes.
@@ -6288,10 +6331,11 @@ impl Future for UdpRecvFuture<'_> {
 
 /// Future returned by [`UdpRecvHalf::with_datagram()`].
 ///
-/// Zero-copy alternative to [`UdpRecvHalf::recv_from()`]: the callback is invoked
-/// over a borrowed slice into the kernel-provided buffer (io_uring) or the
-/// owned recv buffer (mio), without ever allocating a `Vec` for the payload.
-/// The buffer is released back to the kernel once the callback returns.
+/// The callback is invoked over a borrowed slice into the kernel-provided
+/// buffer (io_uring), which makes it a zero-copy alternative to
+/// [`UdpRecvHalf::recv_from()`], or, on mio, the `Vec` the backend copied the
+/// datagram into when it received it. On io_uring the buffer is queued for
+/// return to the ring when the callback for its last datagram returns.
 pub struct UdpWithDatagramFuture<'a, F, R>
 where
     F: FnMut(&[u8], SocketAddr) -> R + Unpin,

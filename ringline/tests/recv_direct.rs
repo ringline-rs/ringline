@@ -1423,7 +1423,7 @@ impl AsyncEventHandler for ReadOnceThenIdle {
 }
 
 #[test]
-fn the_end_behind_queued_bytes_closes_a_connection_read_once() {
+fn the_end_behind_queued_bytes_is_seen_by_a_connection_read_once() {
     let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     *SERVER.lock().unwrap() = Some(listener.local_addr().unwrap());
@@ -1511,7 +1511,7 @@ impl AsyncEventHandler for BufferedReadOnce {
 }
 
 #[test]
-fn the_end_behind_buffered_bytes_closes_a_connection_read_once() {
+fn the_end_behind_buffered_bytes_is_seen_by_a_connection_read_once() {
     let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     *SERVER.lock().unwrap() = Some(listener.local_addr().unwrap());

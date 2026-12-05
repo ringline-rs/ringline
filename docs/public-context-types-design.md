@@ -59,9 +59,10 @@ that.
   and then a `ConnId` from the rename onward. It only compares the value.
 - `RecvHalf::forward_to_conn` and `Connection::forward_to_conn` return one type
   on both backends, `ForwardFuture<'h>`, borrowing the source half and the sink
-  half for the same lifetime. Today io_uring returns `ForwardToFuture<'h>` and
-  mio returns `ForwardToConnFuture<'s>`. The mio future does not hold the source
-  borrow, so a second forward on one source compiles on mio and not on io_uring.
+  half for the same lifetime. Before this change io_uring returned
+  `ForwardToFuture<'h>` and mio returned `ForwardToConnFuture<'s>`; neither
+  type exists now. The mio future did not hold the source borrow, so a second
+  forward on one source compiled on mio and not on io_uring.
 
 ### What goes away
 

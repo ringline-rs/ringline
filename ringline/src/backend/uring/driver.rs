@@ -4692,7 +4692,7 @@ mod field_order_tests {
     }
 
     #[test]
-    fn ring_drops_after_buffer_pools() {
+    fn ring_drops_before_buffer_pools() {
         // Reset.
         DROP_ORDER.lock().unwrap().clear();
 

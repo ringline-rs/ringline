@@ -153,7 +153,8 @@ From #318's list, both backends unless noted:
 `..._rejects_oversize_before_writing`,
 `shutdown_drops_parked_backpressured_send_without_hanging`,
 `canceled_submitted_backpressured_send_cannot_complete_the_next_send`,
-`mio_half_close_completes_submitted_send_and_cancels_capacity_waiter` (mio),
+`mio_half_close_completes_submitted_send_and_cancels_capacity_waiter` (mio;
+no test of this name exists),
 plus the departure-1 end-to-end regression above, and a test that the
 future's `required_slots` equals what `send_bounded` reserves for the same
 message on a TLS connection — the coupling this PR exists to make structural.
