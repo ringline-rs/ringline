@@ -279,6 +279,9 @@ struct OpEntry {
     user_data: u64,
     fd: u32,
     kind: Kind,
+    /// Passed to the kernel, holding one of its `max_ops` slots. A `CANCEL`
+    /// never is: ring2 completes it at submission without a slot.
+    in_kernel: bool,
 }
 
 struct FdEntry {
@@ -301,9 +304,12 @@ struct FdEntry {
 pub(crate) struct RingkernBackend<S: Ring2Sys> {
     ring: Arc<RingFd>,
     max_ops: usize,
-    /// Submissions not yet passed to the kernel.
+    /// Submissions not yet passed to the kernel, other than `CANCEL`s.
     queued: VecDeque<Ring2Sqe>,
-    /// Submissions passed to the kernel whose final completion has not
+    /// `CANCEL`s for the next enter. Each names an operation already in the
+    /// kernel, and takes no slot, so they bypass `queued`.
+    cancels: Vec<Ring2Sqe>,
+    /// Operations passed to the kernel whose final completion has not
     /// arrived; at most `max_ops`.
     in_kernel: usize,
     /// The submissions of the next enter.
@@ -372,10 +378,11 @@ impl<S: Ring2Sys> RingkernBackend<S> {
             && buf
                 .checked_add(len as usize)
                 .is_some_and(|end| end <= base + size);
-        if inside && buf % 4 == 0 { *id } else { 0 }
+        if inside && buf.is_multiple_of(4) { *id } else { 0 }
     }
 
     /// A UDP socket's pending error. No UDP socket is ever registered here.
+    #[cfg(all(target_os = "hermit", feature = "ringkern-backend"))]
     pub(crate) fn take_socket_error(&self, _fd: RingkernFd) -> io::Result<Option<io::Error>> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -405,6 +412,7 @@ impl<S: Ring2Sys> RingkernBackend<S> {
                     user_data: 0,
                     fd: 0,
                     kind: Kind::Internal,
+                    in_kernel: false,
                 });
                 (self.ops.len() - 1) as u32
             }
@@ -415,6 +423,7 @@ impl<S: Ring2Sys> RingkernBackend<S> {
         e.user_data = user_data;
         e.fd = fd;
         e.kind = kind;
+        e.in_kernel = false;
         self.ring_user_data(index)
     }
 
@@ -430,8 +439,47 @@ impl<S: Ring2Sys> RingkernBackend<S> {
             self.file_ops.insert(user_data, ring_ud as u32);
         }
         sqe.user_data = ring_ud;
-        self.queued.push_back(sqe);
+        if matches!(kind, Kind::Cancel | Kind::Internal) {
+            self.cancels.push(sqe);
+        } else {
+            self.queued.push_back(sqe);
+        }
         ring_ud
+    }
+
+    /// Cancel the operation at `index` for a `Cancel` (`kind`
+    /// [`Kind::Cancel`], with the driver's `user_data`) or for `drain`
+    /// ([`Kind::Internal`]). One still queued in the backend is completed
+    /// here, as ring2 would: with `-ECANCELED`, and the `Cancel` with 0.
+    /// Otherwise a `CANCEL` goes to the kernel.
+    fn cancel_op(&mut self, index: u32, user_data: u64, fd: u32, kind: Kind) {
+        let target = self.ring_user_data(index);
+        if !self.ops[index as usize].in_kernel {
+            if let Some(i) = self.queued.iter().position(|q| q.user_data == target) {
+                self.queued.remove(i);
+            }
+            self.complete(Ring2Cqe {
+                user_data: target,
+                result: -libc::ECANCELED,
+                flags: 0,
+            });
+            if kind == Kind::Cancel {
+                self.ready.push(Completion {
+                    user_data,
+                    result: 0,
+                    flags: 0,
+                });
+            }
+            return;
+        }
+        let sqe = Ring2Sqe {
+            opcode: RING2_OP_CANCEL,
+            // ring2's `CANCEL` names its target by user_data alone.
+            fd: -1,
+            arg: target,
+            ..Default::default()
+        };
+        self.queue(sqe, user_data, fd, kind);
     }
 
     /// Post a `Close`'s completion and free its descriptor's slot, once its
@@ -466,7 +514,7 @@ impl<S: Ring2Sys> RingkernBackend<S> {
         if !op.live || op.generation != generation {
             return;
         }
-        let (user_data, fd, kind) = (op.user_data, op.fd, op.kind);
+        let (user_data, fd, kind, held) = (op.user_data, op.fd, op.kind, op.in_kernel);
         if cqe.flags & RING2_F_PROGRESS != 0 {
             // A progress completion leaves the operation in flight
             // (contract 4). Only sends post them.
@@ -479,7 +527,9 @@ impl<S: Ring2Sys> RingkernBackend<S> {
             }
             return;
         }
-        self.in_kernel -= 1;
+        if held {
+            self.in_kernel -= 1;
+        }
         self.ops[index].live = false;
         self.free_ops.push(index as u32);
         let (result, flags) = match kind {
@@ -522,6 +572,8 @@ impl<S: Ring2Sys> RingkernBackend<S> {
         loop {
             let room = self.max_ops - self.in_kernel;
             self.sqes.clear();
+            self.sqes.append(&mut self.cancels);
+            let cancels = self.sqes.len();
             let take = room.min(self.queued.len());
             self.sqes.extend(self.queued.drain(..take));
             // SAFETY: every submission names memory the driver keeps valid
@@ -539,20 +591,27 @@ impl<S: Ring2Sys> RingkernBackend<S> {
             let n = match n {
                 Ok(n) => n,
                 Err(e) => {
-                    // The kernel takes the submissions before it fails only
-                    // for a bad descriptor or argument; keep them queued.
-                    for sqe in self.sqes.drain(..).rev() {
+                    // The kernel fails the call, before it takes any
+                    // submission, only for a bad descriptor or argument;
+                    // keep them for the next enter.
+                    for sqe in self.sqes.drain(cancels..).rev() {
                         self.queued.push_front(sqe);
                     }
+                    self.cancels.append(&mut self.sqes);
                     return Err(e);
                 }
             };
-            self.in_kernel += self.sqes.len();
+            for i in cancels..self.sqes.len() {
+                let index = self.sqes[i].user_data as u32 as usize;
+                self.ops[index].in_kernel = true;
+            }
+            self.in_kernel += self.sqes.len() - cancels;
             for i in 0..n {
                 let cqe = self.cqes[i];
                 self.complete(cqe);
             }
-            let more_queued = !self.queued.is_empty() && self.in_kernel < self.max_ops;
+            let more_queued = !self.cancels.is_empty()
+                || (!self.queued.is_empty() && self.in_kernel < self.max_ops);
             if n < self.cqes.len() && !more_queued {
                 return Ok(());
             }
@@ -594,6 +653,7 @@ impl<S: Ring2Sys> CompletionBackend for RingkernBackend<S> {
             ring: Arc::new(RingFd(fd)),
             max_ops,
             queued: VecDeque::new(),
+            cancels: Vec::new(),
             in_kernel: 0,
             sqes: Vec::new(),
             cqes: vec![Ring2Cqe::default(); CQE_BATCH],
@@ -819,14 +879,7 @@ impl<S: Ring2Sys> CompletionBackend for RingkernBackend<S> {
                     .filter(|&i| self.ops[i as usize].live && self.ops[i as usize].fd == slot);
                 match index {
                     None => not_here(self, -libc::ENOENT),
-                    Some(index) => {
-                        let sqe = Ring2Sqe {
-                            opcode: RING2_OP_CANCEL,
-                            arg: self.ring_user_data(index),
-                            ..sqe
-                        };
-                        self.queue(sqe, user_data, slot, Kind::Cancel);
-                    }
+                    Some(index) => self.cancel_op(index, user_data, slot, Kind::Cancel),
                 }
             }
         }
@@ -889,14 +942,9 @@ impl<S: Ring2Sys> CompletionBackend for RingkernBackend<S> {
             .map(|(i, o)| (i as u32, o.fd))
             .collect();
         for (index, fd) in targets {
-            // ring2's `CANCEL` names its target by user_data alone.
-            let sqe = Ring2Sqe {
-                opcode: RING2_OP_CANCEL,
-                fd: -1,
-                arg: self.ring_user_data(index),
-                ..Default::default()
-            };
-            self.queue(sqe, 0, fd, Kind::Internal);
+            if self.ops[index as usize].live {
+                self.cancel_op(index, 0, fd, Kind::Internal);
+            }
         }
         let mut result = Ok(());
         loop {
@@ -916,5 +964,627 @@ impl<S: Ring2Sys> CompletionBackend for RingkernBackend<S> {
         }
         self.collect(out);
         result.map(|()| self.outstanding())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::os::unix::net::UnixStream;
+
+    use super::*;
+
+    /// The scripted ring's state, per test thread.
+    #[derive(Default)]
+    struct FakeState {
+        /// Every submission the backend passed to an enter, in order.
+        submitted: Vec<Ring2Sqe>,
+        /// Ring user_data of the submissions without a final completion.
+        pending: Vec<u64>,
+        /// Completions the next enters move out, in order.
+        script: VecDeque<Ring2Cqe>,
+        /// Answer each `CANCEL` as ring2 does for a socket operation: the
+        /// target with `-ECANCELED`, then the `CANCEL` with 0.
+        auto_cancel: bool,
+        /// What `takes` answers.
+        takes: bool,
+        /// `(min_complete, timeout_ns, nsqes)` of each enter.
+        enters: Vec<(u32, u64, usize)>,
+        /// Each wake's descriptor, with its `(st_dev, st_ino)` if it was
+        /// open at the call.
+        wakes: Vec<(RawFd, Option<(u64, u64)>)>,
+        /// `(addr, len)` of each region registered.
+        registered: Vec<(usize, usize)>,
+    }
+
+    thread_local! {
+        static FAKE: RefCell<FakeState> = RefCell::new(FakeState::default());
+    }
+
+    fn fake<R>(f: impl FnOnce(&mut FakeState) -> R) -> R {
+        FAKE.with(|s| f(&mut s.borrow_mut()))
+    }
+
+    fn identity(fd: RawFd) -> Option<(u64, u64)> {
+        // SAFETY: plain data, filled by `fstat`.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `st` outlives the call.
+        (unsafe { libc::fstat(fd, &mut st) } == 0).then_some((st.st_dev as u64, st.st_ino as u64))
+    }
+
+    /// A ring2 ring scripted by the test.
+    struct Fake;
+
+    impl Ring2Sys for Fake {
+        fn setup(_max_ops: u32) -> io::Result<OwnedFd> {
+            let (a, b) = UnixStream::pair()?;
+            drop(b);
+            Ok(a.into())
+        }
+
+        unsafe fn enter(
+            _fd: RawFd,
+            sqes: &[Ring2Sqe],
+            cqes: &mut [Ring2Cqe],
+            min_complete: u32,
+            timeout_ns: u64,
+        ) -> io::Result<usize> {
+            fake(|s| {
+                s.enters.push((min_complete, timeout_ns, sqes.len()));
+                for sqe in sqes {
+                    s.submitted.push(*sqe);
+                    if sqe.opcode == RING2_OP_CLOSE {
+                        // SAFETY: the backend passed ownership with the
+                        // submission, as to the kernel.
+                        unsafe { libc::close(sqe.fd) };
+                    }
+                    if sqe.opcode == RING2_OP_CANCEL && s.auto_cancel {
+                        let cqe = |user_data, result| Ring2Cqe {
+                            user_data,
+                            result,
+                            flags: 0,
+                        };
+                        if let Some(i) = s.pending.iter().position(|&p| p == sqe.arg) {
+                            s.pending.remove(i);
+                            s.script.push_back(cqe(sqe.arg, -libc::ECANCELED));
+                            s.script.push_back(cqe(sqe.user_data, 0));
+                        } else {
+                            s.script.push_back(cqe(sqe.user_data, -libc::ENOENT));
+                        }
+                        continue;
+                    }
+                    s.pending.push(sqe.user_data);
+                }
+                let n = cqes.len().min(s.script.len());
+                for slot in cqes.iter_mut().take(n) {
+                    let cqe = s.script.pop_front().unwrap();
+                    if cqe.flags & RING2_F_PROGRESS == 0 {
+                        s.pending.retain(|&p| p != cqe.user_data);
+                    }
+                    *slot = cqe;
+                }
+                Ok(n)
+            })
+        }
+
+        fn wake(fd: RawFd) {
+            let id = identity(fd);
+            fake(|s| s.wakes.push((fd, id)));
+        }
+
+        unsafe fn register(_fd: RawFd, addr: *mut u8, len: usize) -> io::Result<u16> {
+            fake(|s| {
+                s.registered.push((addr as usize, len));
+                Ok(s.registered.len() as u16)
+            })
+        }
+
+        fn takes(_fd: RawFd) -> bool {
+            fake(|s| s.takes)
+        }
+    }
+
+    type B = RingkernBackend<Fake>;
+
+    fn limits(max_in_flight: usize) -> Limits {
+        Limits {
+            max_fds: 16,
+            max_in_flight,
+            max_file_ops: 4,
+        }
+    }
+
+    fn stream(b: &mut B) -> RingkernFd {
+        let (a, _) = UnixStream::pair().unwrap();
+        b.register(a.into(), FdKind::Stream).unwrap()
+    }
+
+    fn block_file(b: &mut B) -> RingkernFd {
+        fake(|s| s.takes = true);
+        let (a, _) = UnixStream::pair().unwrap();
+        let fd = b.register(a.into(), FdKind::File).unwrap();
+        assert!(b.file_ops(fd));
+        fd
+    }
+
+    /// The ring user_data of the last submission with `opcode`.
+    fn ring_ud(opcode: u8) -> u64 {
+        fake(|s| {
+            s.submitted
+                .iter()
+                .rev()
+                .find(|q| q.opcode == opcode)
+                .expect("submitted")
+                .user_data
+        })
+    }
+
+    fn last_sqe(opcode: u8) -> Ring2Sqe {
+        fake(|s| {
+            *s.submitted
+                .iter()
+                .rev()
+                .find(|q| q.opcode == opcode)
+                .expect("submitted")
+        })
+    }
+
+    fn script(user_data: u64, result: i32, flags: u32) {
+        fake(|s| {
+            s.script.push_back(Ring2Cqe {
+                user_data,
+                result,
+                flags,
+            })
+        });
+    }
+
+    fn poll(b: &mut B) -> Vec<Completion> {
+        let mut out = Vec::new();
+        b.poll(&mut out).unwrap();
+        out
+    }
+
+    fn c(user_data: u64, result: i32) -> Completion {
+        Completion {
+            user_data,
+            result,
+            flags: 0,
+        }
+    }
+
+    fn finish(mut b: B) {
+        fake(|s| s.auto_cancel = true);
+        let mut out = Vec::new();
+        let left = b
+            .drain(&mut out, Instant::now() + Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(left, 0, "nothing outstanding after drain");
+    }
+
+    /// ring2 answers `-EALREADY` to a `CANCEL` of an NVMe operation already
+    /// in the device, which then completes with its own result. The
+    /// contract's `Cancel` completes with 0 for a target in flight, and the
+    /// target keeps its result.
+    #[test]
+    fn cancel_of_an_nvme_operation_in_the_device_completes_with_0() {
+        let mut buf = [0u8; 4096];
+        let mut b = B::setup(&limits(16)).unwrap();
+        let file = block_file(&mut b);
+        let read = Op::Read {
+            fd: file,
+            offset: 0,
+            buf: buf.as_mut_ptr(),
+            len: 4096,
+            region: RegionId::UNREGISTERED,
+        };
+        // SAFETY: `buf` outlives the backend.
+        unsafe { b.submit(read, 7).unwrap() };
+        assert!(poll(&mut b).is_empty());
+        let target = ring_ud(RING2_OP_READ);
+        // SAFETY: names no memory.
+        unsafe {
+            b.submit(
+                Op::Cancel {
+                    fd: file,
+                    target: 7,
+                },
+                8,
+            )
+            .unwrap()
+        };
+        assert!(poll(&mut b).is_empty());
+        assert_eq!(
+            last_sqe(RING2_OP_CANCEL).arg,
+            target,
+            "the CANCEL names the read"
+        );
+        script(ring_ud(RING2_OP_CANCEL), -libc::EALREADY, 0);
+        script(target, 4096, 0);
+        assert_eq!(poll(&mut b), vec![c(8, 0), c(7, 4096)]);
+
+        // A target that is not in flight: `-ENOENT`, with nothing submitted.
+        let before = fake(|s| s.submitted.len());
+        // SAFETY: names no memory.
+        unsafe {
+            b.submit(
+                Op::Cancel {
+                    fd: file,
+                    target: 7,
+                },
+                9,
+            )
+            .unwrap()
+        };
+        assert_eq!(poll(&mut b), vec![c(9, -libc::ENOENT)]);
+        assert_eq!(fake(|s| s.submitted.len()), before);
+        finish(b);
+    }
+
+    /// ring2's `POLL` reports a reset only as `POLLERR`. A `Writable`
+    /// completes with `-ECONNRESET` for it, even beside `POLLOUT`, with
+    /// `-EPIPE` for `POLLHUP` alone, and with 0 for `POLLOUT`.
+    #[test]
+    fn writable_reports_pollerr_as_a_reset() {
+        let mut b = B::setup(&limits(16)).unwrap();
+        let fd = stream(&mut b);
+        let all = RING2_POLLIN | RING2_POLLOUT | RING2_POLLRDHUP | RING2_POLLHUP;
+        for (events, want) in [
+            (RING2_POLLOUT, 0),
+            (all | RING2_POLLERR, -libc::ECONNRESET),
+            (RING2_POLLERR | RING2_POLLHUP, -libc::ECONNRESET),
+            (all, -libc::EPIPE),
+        ] {
+            // SAFETY: names no memory.
+            unsafe { b.submit(Op::Writable { fd }, 1).unwrap() };
+            assert!(poll(&mut b).is_empty());
+            let sqe = last_sqe(RING2_OP_POLL);
+            assert_eq!(sqe.arg, u64::from(RING2_POLLOUT));
+            script(sqe.user_data, events as i32, 0);
+            assert_eq!(poll(&mut b), vec![c(1, want)], "events {events:#x}");
+        }
+        // An error result passes through.
+        // SAFETY: names no memory.
+        unsafe { b.submit(Op::Writable { fd }, 2).unwrap() };
+        poll(&mut b);
+        script(ring_ud(RING2_OP_POLL), -libc::ECANCELED, 0);
+        assert_eq!(poll(&mut b), vec![c(2, -libc::ECANCELED)]);
+        finish(b);
+    }
+
+    /// A `Hangup` completes with 1 for bytes alone and with 0 once the peer
+    /// has finished or reset its side, which Ringkern reports with
+    /// `POLLIN` set.
+    #[test]
+    fn hangup_maps_poll_events() {
+        let mut b = B::setup(&limits(16)).unwrap();
+        let fd = stream(&mut b);
+        for (events, want) in [
+            (RING2_POLLIN, 1),
+            (RING2_POLLIN | RING2_POLLRDHUP, 0),
+            (
+                RING2_POLLIN | RING2_POLLOUT | RING2_POLLRDHUP | RING2_POLLHUP | RING2_POLLERR,
+                0,
+            ),
+        ] {
+            // SAFETY: names no memory.
+            unsafe { b.submit(Op::Hangup { fd }, 3).unwrap() };
+            poll(&mut b);
+            let sqe = last_sqe(RING2_OP_POLL);
+            assert_eq!(sqe.arg, u64::from(RING2_POLLIN | RING2_POLLRDHUP));
+            script(sqe.user_data, events as i32, 0);
+            assert_eq!(poll(&mut b), vec![c(3, want)], "events {events:#x}");
+        }
+        finish(b);
+    }
+
+    /// ring2's `CLOSE` of an NVMe descriptor cancels nothing: its
+    /// operations complete with their own results. The backend keeps them
+    /// and posts the `Close` after the last, even when the ring's `CLOSE`
+    /// completion arrives first.
+    #[test]
+    fn a_file_close_keeps_its_operations_results_and_completes_last() {
+        let buf = [7u8; 4096];
+        let mut b = B::setup(&limits(16)).unwrap();
+        let file = block_file(&mut b);
+        let write = Op::Write {
+            fd: file,
+            offset: 4096,
+            buf: buf.as_ptr(),
+            len: 4096,
+            region: RegionId::UNREGISTERED,
+        };
+        // SAFETY: `buf` outlives the backend.
+        unsafe { b.submit(write, 1).unwrap() };
+        // SAFETY: names no memory.
+        unsafe {
+            b.submit(
+                Op::Close {
+                    fd: file,
+                    reset: false,
+                },
+                2,
+            )
+            .unwrap()
+        };
+        assert!(poll(&mut b).is_empty());
+        let w = last_sqe(RING2_OP_WRITE);
+        assert_eq!((w.arg, w.len, w.region), (4096, 4096, 0));
+        script(ring_ud(RING2_OP_CLOSE), 0, 0);
+        assert!(poll(&mut b).is_empty(), "the Close waits for the write");
+        script(w.user_data, 4096, 0);
+        assert_eq!(poll(&mut b), vec![c(1, 4096), c(2, 0)]);
+        assert!(!b.file_ops(file), "the descriptor is gone");
+        finish(b);
+    }
+
+    /// A stream's `Close` passes ring2's `-ECANCELED` completions of its
+    /// other operations through, before its own; a reset sets the flag.
+    #[test]
+    fn a_stream_close_completes_after_its_cancelled_operations() {
+        let mut buf = [0u8; 64];
+        let mut b = B::setup(&limits(16)).unwrap();
+        let fd = stream(&mut b);
+        let recv = Op::Recv {
+            fd,
+            buf: buf.as_mut_ptr(),
+            len: 64,
+        };
+        // SAFETY: `buf` outlives the backend.
+        unsafe { b.submit(recv, 1).unwrap() };
+        // SAFETY: names no memory.
+        unsafe { b.submit(Op::Close { fd, reset: true }, 2).unwrap() };
+        poll(&mut b);
+        assert_eq!(last_sqe(RING2_OP_CLOSE).flags, RING2_CLOSE_RESET);
+        script(ring_ud(RING2_OP_RECV), -libc::ECANCELED, 0);
+        script(ring_ud(RING2_OP_CLOSE), 0, 0);
+        assert_eq!(poll(&mut b), vec![c(1, -libc::ECANCELED), c(2, 0)]);
+        // The descriptor is gone: an operation on it fails at once.
+        // SAFETY: `buf` outlives the backend.
+        unsafe { b.submit(recv, 3).unwrap() };
+        assert_eq!(poll(&mut b), vec![c(3, -libc::EBADF)]);
+        finish(b);
+    }
+
+    /// Progress completions pass through with their flags and leave the
+    /// send in flight; the final one keeps `F_WAITED`.
+    #[test]
+    fn send_progress_passes_through() {
+        let buf = [1u8; 100];
+        let mut b = B::setup(&limits(16)).unwrap();
+        let fd = stream(&mut b);
+        let send = Op::Send {
+            fd,
+            buf: buf.as_ptr(),
+            len: 100,
+        };
+        // SAFETY: `buf` outlives the backend.
+        unsafe { b.submit(send, 5).unwrap() };
+        poll(&mut b);
+        let ud = ring_ud(RING2_OP_SEND);
+        script(ud, 0, RING2_F_PROGRESS | F_WAITED);
+        script(ud, 60, RING2_F_PROGRESS | F_WAITED);
+        script(ud, 100, F_WAITED);
+        let progress = |result| Completion {
+            user_data: 5,
+            result,
+            flags: F_PROGRESS | F_WAITED,
+        };
+        assert_eq!(
+            poll(&mut b),
+            vec![
+                progress(0),
+                progress(60),
+                Completion {
+                    user_data: 5,
+                    result: 100,
+                    flags: F_WAITED
+                }
+            ]
+        );
+        finish(b);
+    }
+
+    /// ring2 fails an operation beyond `max_ops` in flight with `-EBUSY`,
+    /// which contract 1 does not allow: the backend holds it until a
+    /// completion frees a slot.
+    #[test]
+    fn submissions_beyond_max_ops_wait_in_the_backend() {
+        let mut bufs = [[0u8; 8]; 3];
+        let mut b = B::setup(&limits(2)).unwrap();
+        let fds: Vec<_> = (0..3).map(|_| stream(&mut b)).collect();
+        for (i, (fd, buf)) in fds.iter().zip(bufs.iter_mut()).enumerate() {
+            let recv = Op::Recv {
+                fd: *fd,
+                buf: buf.as_mut_ptr(),
+                len: 8,
+            };
+            // SAFETY: `bufs` outlives the backend.
+            unsafe { b.submit(recv, i as u64).unwrap() };
+        }
+        poll(&mut b);
+        assert_eq!(fake(|s| s.submitted.len()), 2, "two in the kernel");
+        let first = fake(|s| s.submitted[0].user_data);
+        script(first, 8, 0);
+        assert_eq!(poll(&mut b), vec![c(0, 8)]);
+        assert_eq!(fake(|s| s.submitted.len()), 3, "the third went in");
+        finish(b);
+    }
+
+    /// The waker holds the ring's descriptor: after the backend has
+    /// dropped, a wake still names the ring, open, and the descriptor
+    /// closes with the last waker.
+    #[test]
+    fn a_wake_after_the_backend_drops_reaches_the_open_ring() {
+        let b = B::setup(&limits(4)).unwrap();
+        let fd = b.ring.0.as_raw_fd();
+        let id = identity(fd).expect("ring open");
+        let waker = b.waker();
+        let other = waker.clone();
+        finish(b);
+        waker.wake();
+        assert_eq!(fake(|s| s.wakes.last().copied()), Some((fd, Some(id))));
+        drop(waker);
+        assert_eq!(identity(fd), Some(id), "a clone still holds it");
+        other.wake();
+        drop(other);
+        assert_ne!(identity(fd), Some(id), "closed with the last waker");
+    }
+
+    /// `wait`'s timeout reaches the enter: `None` is no limit, and with
+    /// completions already made in the backend the enter does not wait.
+    #[test]
+    fn wait_passes_its_timeout() {
+        let mut b = B::setup(&limits(4)).unwrap();
+        let mut out = Vec::new();
+        b.wait(&mut out, None).unwrap();
+        b.wait(&mut out, Some(Duration::from_millis(5))).unwrap();
+        let fd = stream(&mut b);
+        // SAFETY: names no memory.
+        unsafe {
+            b.submit(
+                Op::SockOpt {
+                    fd,
+                    level: libc::SOL_SOCKET,
+                    name: libc::SO_SNDBUF,
+                },
+                1,
+            )
+            .unwrap()
+        };
+        b.wait(&mut out, None).unwrap();
+        assert_eq!(out.len(), 1);
+        assert!(out[0].result > 0, "SO_SNDBUF {}", out[0].result);
+        assert_eq!(
+            fake(|s| s.enters.clone()),
+            vec![(1, u64::MAX, 0), (1, 5_000_000, 0), (0, 0, 0)]
+        );
+        finish(b);
+    }
+
+    /// `drain` cancels what is in flight and counts what has not completed.
+    #[test]
+    fn drain_cancels_in_flight_operations() {
+        let mut buf = [0u8; 8];
+        let mut b = B::setup(&limits(4)).unwrap();
+        let fd = stream(&mut b);
+        let recv = Op::Recv {
+            fd,
+            buf: buf.as_mut_ptr(),
+            len: 8,
+        };
+        // SAFETY: `buf` outlives the backend.
+        unsafe { b.submit(recv, 1).unwrap() };
+        poll(&mut b);
+        // Without an answer to the cancel, the receive is outstanding.
+        let mut out = Vec::new();
+        let left = b
+            .drain(&mut out, Instant::now() + Duration::from_millis(20))
+            .unwrap();
+        assert_eq!(left, 1);
+        let cancel = last_sqe(RING2_OP_CANCEL);
+        assert_eq!(cancel.arg, ring_ud(RING2_OP_RECV));
+        script(cancel.arg, -libc::ECANCELED, 0);
+        script(cancel.user_data, 0, 0);
+        let left = b
+            .drain(&mut out, Instant::now() + Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(left, 0);
+        assert_eq!(out, vec![c(1, -libc::ECANCELED)]);
+    }
+
+    /// A registered region is used for a transfer inside it at a 4-byte
+    /// aligned address; any other takes the bounce buffer (region 0).
+    #[test]
+    fn reads_inside_a_registered_region_name_it() {
+        let mut arena = vec![0u8; 16384];
+        // SAFETY: `arena` outlives the backend.
+        let region = unsafe { crate::buffer::fixed::MemoryRegion::new(arena.as_mut_ptr(), 8192) };
+        let mut b = B::with_regions(&limits(8), &[region]).unwrap();
+        let file = block_file(&mut b);
+        let base = arena.as_mut_ptr();
+        for (off, len, want) in [(0, 4096, 1), (4096, 4096, 1), (4096, 4097, 0), (2, 512, 0)] {
+            let read = Op::Read {
+                fd: file,
+                offset: 0,
+                // SAFETY: inside `arena`.
+                buf: unsafe { base.add(off) },
+                len,
+                region: RegionId(0),
+            };
+            // SAFETY: `arena` outlives the backend.
+            unsafe { b.submit(read, 1).unwrap() };
+            poll(&mut b);
+            let sqe = last_sqe(RING2_OP_READ);
+            assert_eq!(sqe.region, want, "offset {off} len {len}");
+            script(sqe.user_data, len as i32, 0);
+            poll(&mut b);
+        }
+        finish(b);
+    }
+
+    /// A `Cancel` of a file operation still queued in the backend (the
+    /// kernel's slots were full) completes it with `-ECANCELED` and itself
+    /// with 0, without a submission; the `CANCEL` of one in the kernel
+    /// takes no slot.
+    #[test]
+    fn a_cancel_of_a_queued_operation_completes_it_in_the_backend() {
+        let mut bufs = [[0u8; 512]; 2];
+        let mut b = B::setup(&limits(1)).unwrap();
+        let file = block_file(&mut b);
+        for (i, buf) in bufs.iter_mut().enumerate() {
+            let read = Op::Read {
+                fd: file,
+                offset: 0,
+                buf: buf.as_mut_ptr(),
+                len: 512,
+                region: RegionId::UNREGISTERED,
+            };
+            // SAFETY: `bufs` outlives the backend.
+            unsafe { b.submit(read, 10 + i as u64).unwrap() };
+        }
+        poll(&mut b);
+        assert_eq!(fake(|s| s.submitted.len()), 1, "one slot");
+        // SAFETY: names no memory.
+        unsafe {
+            b.submit(
+                Op::Cancel {
+                    fd: file,
+                    target: 11,
+                },
+                21,
+            )
+            .unwrap()
+        };
+        assert_eq!(poll(&mut b), vec![c(11, -libc::ECANCELED), c(21, 0)]);
+        assert_eq!(fake(|s| s.submitted.len()), 1, "nothing submitted");
+        // SAFETY: names no memory.
+        unsafe {
+            b.submit(
+                Op::Cancel {
+                    fd: file,
+                    target: 10,
+                },
+                20,
+            )
+            .unwrap()
+        };
+        poll(&mut b);
+        let cancel = last_sqe(RING2_OP_CANCEL);
+        assert_eq!(cancel.arg, ring_ud(RING2_OP_READ));
+        script(cancel.arg, -libc::ECANCELED, 0);
+        script(cancel.user_data, 0, 0);
+        assert_eq!(poll(&mut b), vec![c(10, -libc::ECANCELED), c(20, 0)]);
+        finish(b);
+    }
+
+    /// UDP is not supported: a datagram socket is refused.
+    #[test]
+    fn a_datagram_socket_is_refused() {
+        let mut b = B::setup(&limits(4)).unwrap();
+        let (a, _) = UnixStream::pair().unwrap();
+        let err = b.register(a.into(), FdKind::Datagram).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        finish(b);
     }
 }

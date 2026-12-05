@@ -253,7 +253,7 @@ pub(crate) const RING2_OP_FLUSH: u8 = 11;
 #[cfg(any(test, all(target_os = "hermit", feature = "ringkern-backend")))]
 pub(crate) const RING2_CLOSE_RESET: u8 = 1;
 /// `Ring2Setup::version`.
-#[cfg(any(test, all(target_os = "hermit", feature = "ringkern-backend")))]
+#[cfg(all(target_os = "hermit", feature = "ringkern-backend"))]
 pub(crate) const RING2_VERSION: u32 = 1;
 /// The largest `max_ops` `sys_ring2_setup` accepts.
 #[cfg(any(test, all(target_os = "hermit", feature = "ringkern-backend")))]
