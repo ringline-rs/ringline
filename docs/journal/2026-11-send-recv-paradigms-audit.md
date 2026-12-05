@@ -1,6 +1,6 @@
 # 2026-11: Audit of the send and receive paradigms
 
-- **Status:** open — 28 confirmed findings (F1 to F28), 10 plausible (PL1 to PL10), 23 documentation findings (D1 to D23) and 18 design limitations put to the owner as questions (L1 to L18). Fixed, chosen by the owner from this record: F1 (#849), F2 (#850), PL10 (#886; its trailing open item closed by #903), and L18 answered with a handshake timeout (#868); F27, F28, L18 and PL10 were found while reviewing those fixes. Fixed later, citing this record: F3 (#1010), F27 and F28 (#1012), F4 and L10 (0.7.0-alpha.189: `SendGuard::as_bytes` replaces `as_ptr_len`, read after the guard is stored in its slab entry), F6 (#1008); after the f03eb85d reconciliation, F21 (#1035) and F17, F18 and D23 item 1's rustdoc half (#1036), F24 and D14 (#1038), PL4 (#1039), L12 (#1040), PL7, D17 and L2 (RINGLINE-23 (#1064); L2 by owner decision on 2026-12-04), L17 item 1 (#1041), L17 item 2 and the non-UTF-8 half of item 3 (#1044), F10 and F20 (#1049), F7, L17 item 4 and F23 (#1050; F23's io_uring `ConnectionAborted` did not reproduce at bab3b0cd on Linux 6.12 or 7.3; the failed-send arm is fixed on both backends), F16, PL9 and D12 (#1051), PL1, PL2 and the zero-copy half of PL6 (#1052). Fixed by PRs that did not cite this record: F5 (#928), F8 (#857), F14 (#921), D4 (#965), PL8 (#1028). No longer applies: D7 (`send_chain` removed, #986); F12, F13, D15 as written, and the plaintext halves of L4 and L5 (mio's receive rework, #1026). Partly fixed or partly removed: F15 (#921, #925), F22 (#965, #986), F24 (#965; completed by #1038), F26 (#952, #986, #1016; test name open), D19 (#952), PL6 (#954; completed by #1052), D1 (#921, #925, #955), D5 (#986), D18 (#1006), D23 (#1006, #1007). Reconciled against `main` at 146025cc on 2026-11-15, at 97597ea8 on 2026-11-22, at b826b824 (#1016) on 2026-11-24 and at f03eb85d on 2026-12-03, by reading. Open at f03eb85d: 16 confirmed findings, 8 plausible, 21 documentation findings and L1 to L9, L11 to L17 (L12 and L17 item 1 since fixed), with no owner decision recorded on the limitations; the io_uring arm of F23 and PL6's trigger need a Linux run (F23's arm since traced on Linux in #1050; PL6's trigger since read in the kernel source: none on mainline). The invariant list was confirmed by three agents, not agreed line by line with the owner
+- **Status:** open — 28 confirmed findings (F1 to F28), 10 plausible (PL1 to PL10), 23 documentation findings (D1 to D23) and 18 design limitations put to the owner as questions (L1 to L18). Fixed, chosen by the owner from this record: F1 (#849), F2 (#850), PL10 (#886; its trailing open item closed by #903), and L18 answered with a handshake timeout (#868); F27, F28, L18 and PL10 were found while reviewing those fixes. Fixed later, citing this record: F3 (#1010), F27 and F28 (#1012), F4 and L10 (0.7.0-alpha.189: `SendGuard::as_bytes` replaces `as_ptr_len`, read after the guard is stored in its slab entry), F6 (#1008); after the f03eb85d reconciliation, F21 (#1035) and F17, F18 and D23 item 1's rustdoc half (#1036), F24 and D14 (#1038), PL4 (#1039), L12 (#1040), PL7, D17 and L2 (RINGLINE-23 (#1064); L2 by owner decision on 2026-12-04), L17 item 1 (#1041), L17 item 2 and the non-UTF-8 half of item 3 (#1044), F10 and F20 (#1049), F7, L17 item 4 and F23 (#1050; F23's io_uring `ConnectionAborted` did not reproduce at bab3b0cd on Linux 6.12 or 7.3; the failed-send arm is fixed on both backends), F16, PL9 and D12 (#1051), PL1, PL2 and the zero-copy half of PL6 (#1052), F25, PL3 and L16, with L13 implemented by owner decision and L14 measured (RINGLINE-18; see its section at the end). Fixed by PRs that did not cite this record: F5 (#928), F8 (#857), F14 (#921), D4 (#965), PL8 (#1028). No longer applies: D7 (`send_chain` removed, #986); F12, F13, D15 as written, and the plaintext halves of L4 and L5 (mio's receive rework, #1026). Partly fixed or partly removed: F15 (#921, #925), F22 (#965, #986), F24 (#965; completed by #1038), F26 (#952, #986, #1016; test name open), D19 (#952), PL6 (#954; completed by #1052), D1 (#921, #925, #955), D5 (#986), D18 (#1006), D23 (#1006, #1007). Reconciled against `main` at 146025cc on 2026-11-15, at 97597ea8 on 2026-11-22, at b826b824 (#1016) on 2026-11-24 and at f03eb85d on 2026-12-03, by reading. Open at f03eb85d: 16 confirmed findings, 8 plausible, 21 documentation findings and L1 to L9, L11 to L17 (L12 and L17 item 1 since fixed), with no owner decision recorded on the limitations; the io_uring arm of F23 and PL6's trigger need a Linux run (F23's arm since traced on Linux in #1050; PL6's trigger since read in the kernel source: none on mainline). The invariant list was confirmed by three agents, not agreed line by line with the owner
 - **Span:** 2026-11-09 to 2026-11-10 · tree 6851de26 (`main`, 0.7.0-alpha.68) · PRs: #849 (F1), #850 (F2), #868 (L18), #886 (PL10); without citing this record: #857 (F8), #921 (F14; F15 and D1 in part), #925 (F15 and D1 in part), #955 (D1 in part), #928 (F5), #952 (F26 and D19 in part), #954 (PL6 in part), #903 (PL10's open item), #965 (D4; F22 and F24 in part), #986 (D7; F22, F26 and D5 in part), #1028 (PL8), #1026 (F12, F13, D15; L4 and L5 in part), #1007 (D23 in part); citing it: #1006 (D18 and D23 in part), #1008 (F6), #1010 (F3), #1012 (F27, F28), #1016 (F4, L10, F26's adds), #1035 (F21), #1036 (F17, F18, D23 in part), #1038 (F24, D14), #1039 (PL4), #1040 (L12), #1041 (L17 item 1), #1044 (L17 items 2, 3) · reconciled 2026-11-15 at 146025cc, 2026-11-22 at 97597ea8, 2026-11-24 at b826b824 (#1016) and 2026-12-03 at f03eb85d
 
 ## Goal
@@ -1214,6 +1214,13 @@ message. No test asserts on the handling of a failed UDP send CQE;
 Proposed fix: build both loops with a UDP bind and remove the early
 returns.
 
+Fixed by RINGLINE-18 (2026-12-04): both tests build their loop with a UDP
+bind (`udp_loop`) and assert. The error test now dispatches a failed CQE
+(`-EIO`). Removing the pool-slot release fails
+`handle_send_msg_udp_error_releases_pool_slot`, and removing the
+`send_ready` wake fails `handle_send_msg_udp_wakes_send_ready_waiter`
+(mutations M10, M11; SystemsLab 01a242af-7f28-7116-6ccb-aebe4b742f47).
+
 ### F26 — Small items confirmed by reading
 
 - `uring/driver.rs:405` and `:3128–3129` say `ring` drops last. It is the
@@ -1359,6 +1366,22 @@ The code path is real; the trigger was not produced.
   the exit condition and give `handle_shutdown_cqe` arms for `SendUdp` and
   `SendMsgUdp`; without the arms the wait runs to the shutdown bound every
   time.
+
+  Fixed by RINGLINE-18 (2026-12-04). `run_shutdown` pushes an
+  `ASYNC_CANCEL` of every request on each UDP socket's fixed file, which
+  ends the multishot receive and any send waiting for room, and retries a
+  refused push. It returns the slots of resends on `udp_resend_retries`
+  and drops waiting re-arms. `handle_shutdown_cqe` releases a
+  `SendUdp`/`SendMsgUdp` completion's slots, and a receive completion
+  without `IORING_CQE_F_MORE` clears the new `UdpSocketState::recv_armed`.
+  The exit loop also waits for `!udp_ops_in_flight()`. A UDP operation
+  still in flight at the 10 s bound leaks the copy pool, the UDP sockets'
+  `msghdr`s and the provided buffer rings, and a ring whose receive is
+  still armed is not unregistered. Tests:
+  `shutdown_waits_for_an_in_flight_udp_send`,
+  `shutdown_cancels_the_udp_multishot_receive`,
+  `shutdown_releases_a_udp_resend_waiting_for_a_push` (mutations M1 to
+  M4). The leak path has no test.
 - **PL4** mio stops draining a UDP socket on any error other than
   `ECONNREFUSED` (`mio/event_loop.rs:1265`, `1303–1304`). With an
   edge-triggered registration, a datagram queued behind an ICMP error other
@@ -2009,10 +2032,22 @@ reading otherwise.
   (`uring/event_loop.rs:4171–4172`); `DATAGRAMS_SENT` was already counted.
   The same holds for a GSO send the kernel rejects. mio returns the error
   from the call. Is the counter the intended report on io_uring?
+
+  Owner decision (2026-12-04): defer the error. `send_to` stays
+  synchronous and batched; a completion error is stored on the socket
+  (the first since the last report), and the next `send_to` or the new
+  `take_error()` returns and clears it; `DATAGRAMS_SENT` counts a
+  successful completion; an `EMSGSIZE` known from the length is returned
+  at once; mio's `take_error()` reads `SO_ERROR`. Implemented by
+  RINGLINE-18; see its section at the end.
 - **L14** Each UDP `send_to` on io_uring is its own SQE with no
   per-socket queue and no link (`uring/driver.rs:2484–2549`), so the order
   of two sends on the wire is not fixed by ringline. No doc states an
   order. Should one be stated, either way?
+
+  Owner decision (2026-12-04): measure first; do not change send ordering.
+  Measured by RINGLINE-18 on Linux 6.12 and 7.1: with a full send buffer,
+  sends from one socket arrive out of order. See its section at the end.
 - **L15** The `UdpSocket` rustdoc (`io.rs:5346–5347`) recommends `send_to`
   from inside a `with_datagram` closure. That call makes a second
   `&mut Driver` from the thread-local pointer while the first is still in
@@ -2025,6 +2060,13 @@ reading otherwise.
   UDP socket (`uring/driver.rs:2263–2271`); mio returns the error
   (`mio/driver.rs:1067–1082`). The consequence (a second worker's bind
   failing with `EADDRINUSE`) is kernel behaviour and was not run.
+
+  Fixed by RINGLINE-18 (2026-12-04): `setup_udp_socket` returns the error
+  of `set_reuseport`, as mio does. The test
+  `set_reuseport_reports_a_failure` calls `set_reuseport` on a pipe
+  (`ENOTSOCK`); it fails when `set_reuseport` ignores the result (M9). No
+  test makes the call inside `setup_udp_socket` fail, so the propagation
+  there rests on reading.
 - **L17** Unix connections, four smaller behaviours, by reading:
   - `connect_unix(path).timeout(d)` against a listener with a full backlog
     would resolve `WouldBlock` before `d` if the kernel completes the
@@ -2604,12 +2646,12 @@ findings are unaffected.
 | F22 (part limit) | Open | io_uring refuses more than `MAX_IOVECS` parts (`handler.rs:4091`, `:4125`); mio's `submit_batch` and `build` take any number (`runtime/io.rs:1995–2062`); `send_parts` rustdoc names no backend (`:3454–3455`) |
 | F23 | Fixed (#1050), failed-send arm | Both backends' `abort_connection` give an unfinished connect the send's error through `wake_connect`; unit tests `a_send_error_before_the_handshake_completes_fails_the_connect_with_it` (portable) and `handle_tls_send_error_during_the_handshake_fails_the_connect_with_it` (io_uring). The audit's io_uring `ConnectionAborted` at reset-on-accept did not reproduce at bab3b0cd (6.12 and 7.3): every connect resolved `ConnectionReset` through the TLS receive-error arm |
 | F24 (`send`, `shutdown_write`) | Open | both go through `with_state` (`runtime/io.rs:1468–1469`, `:1539–1540`), which panics outside the executor (`:212–214`); `drop_tasks` runs without driver state (`worker.rs:1842`) |
-| F25 | Open | both tests still return early when `udp_sockets.is_empty()` (`backend/uring/event_loop.rs:15117–15123`, `:15155–15160`) |
+| F25 | Open; fixed later by RINGLINE-18 | both tests still return early when `udp_sockets.is_empty()` (`backend/uring/event_loop.rs:15117–15123`, `:15155–15160`) |
 | F26 | Adds fixed, #1016; test name open | `SendBuilder::copy` and `guard` use `checked_add` and refuse with `InvalidInput` (`handler.rs:4098–4107`, `:4139–4147`); `ring_drops_after_buffer_pools` (`backend/uring/driver.rs:4285`) still asserts the ring drops first (`:4301–4303`) |
 | F27, F28 | Fixed, #1012 | 2026-11-24 section |
 | PL1 | Open | `handle_hangup_peek` returns on `ECANCELED`, `EAGAIN` or `EINTR` with nothing re-armed (`backend/uring/event_loop.rs:1743–1748`) |
 | PL2 | Open | `handle_recv_msg_udp` returns on `result <= 0` before reading the buffer id (`backend/uring/event_loop.rs:4590–4596`) |
-| PL3 | Open | `handle_shutdown_cqe` (`backend/uring/driver.rs:3624–3748`) has send arms only for the stream sends (`Send`, `TlsSend`, `SendMsgCoalesced`, `SendMsgZc`, `SendMsgZcDrain`), none for `SendUdp` or `SendMsgUdp`; the exit condition in `run_shutdown` does not count UDP sends (`:3997–4001`) |
+| PL3 | Open; fixed later by RINGLINE-18 | `handle_shutdown_cqe` (`backend/uring/driver.rs:3624–3748`) has send arms only for the stream sends (`Send`, `TlsSend`, `SendMsgCoalesced`, `SendMsgZc`, `SendMsgZcDrain`), none for `SendUdp` or `SendMsgUdp`; the exit condition in `run_shutdown` does not count UDP sends (`:3997–4001`) |
 | PL4 | Open | mio's UDP drain continues on `ConnectionRefused` and breaks on any other error (`backend/mio/event_loop.rs:1556–1557`, `:1601–1603`) |
 | PL5 | Fixed, RINGLINE-44 (#1063) | a send to the connected peer (`UdpSendSlot::to_connected_peer`) that completes with `ECONNREFUSED` is sent again once from its slot (`handle_send_msg_udp`, `Driver::push_udp_send`; a refused push waits on `udp_resend_retries`), the condition under which mio retries its `send`; only a second failure counts in `SEND_ERRORS`. Tests: `udp_connected_bind_sends_after_peer_was_unreachable`, `a_connected_udp_send_refused_by_an_earlier_icmp_error_is_sent_again_once`, `a_udp_send_is_sent_again_only_for_econnrefused_to_the_connected_peer`, `a_refused_udp_resend_is_retried` |
 | PL6 (zero-copy half) | Open; needs a Linux run to see a 0 result | `handle_send_msg_zc` settles 0 as `WriteZero` (`backend/uring/event_loop.rs:4252`) and then, under `result >= 0`, counts `total_len` sent and submits the next send (`:4266–4269`) |
@@ -2649,10 +2691,10 @@ findings are unaffected.
 | L10 | Fixed, #1016 | 2026-11-24 section |
 | L11 | Open | connected UDP sockets are armed with `RecvUdp` (`backend/uring/driver.rs:3543–3547`) |
 | L12 | Fixed, #1040 | probe before removing; own file removed when the acceptor exits |
-| L13 | Open | `DATAGRAMS_SENT` counted at submit (`backend/uring/driver.rs:3416–3418`) |
-| L14 | Open | each `udp_send_to` is its own SQE with no link or queue (`backend/uring/driver.rs:3342–3480`) |
+| L13 | Open; decided by the owner on 2026-12-04 (defer the error) and implemented by RINGLINE-18 | `DATAGRAMS_SENT` counted at submit (`backend/uring/driver.rs:3416–3418`) |
+| L14 | Open; measured by RINGLINE-18 (reorders with a full send buffer); documented in the `send_to` rustdoc by owner decision; RINGLINE-48 evaluates keeping order | each `udp_send_to` is its own SQE with no link or queue (`backend/uring/driver.rs:3342–3480`) |
 | L15 | Open | `runtime/io.rs:6865–6866` still recommends sending, through `split`, from inside `with_datagram`; `docs/send-writer-design.md:314` says it has not been checked |
-| L16 | Open | the `setsockopt(SO_REUSEPORT)` result is discarded (`backend/uring/driver.rs:3188–3198`) |
+| L16 | Open; fixed later by RINGLINE-18 | the `setsockopt(SO_REUSEPORT)` result is discarded (`backend/uring/driver.rs:3188–3198`) |
 | L17 | Items 1 (#1041) and 2 (#1044) fixed, 3 in part (#1044: non-UTF-8 paths; abstract names still empty); 4 fixed (#1050, as F7) | `handle_connect` maps `EAGAIN` to `WouldBlock` (`backend/uring/event_loop.rs:4321`); `set_nodelay` on Unix descriptors (`backend/mio/event_loop.rs:637–639`); `from_utf8(..).unwrap_or("")` (`backend/sockaddr.rs:53–55`); portable `abort_connection` returns when `close_requested()` (as F7) |
 
 No owner decision on L1 to L9 or L11 to L17 is recorded in the docs, the
@@ -2673,3 +2715,130 @@ CHANGELOG or the PR bodies in the range.
   no documentation finding was reopened.
 - Needs a Linux run: the io_uring arm of F23, and whether a zero-copy or
   fixed-buffer `SEND_ZC` ever completes with 0 (PL6).
+
+## RINGLINE-18: io_uring UDP shutdown, send errors and send order (2026-12-04)
+
+Closes F25, PL3 and L16, implements L13 as the owner decided, and measures
+L14. Branch `task/ringline-18`, from `main` at ece6f6a9. Built and run on
+Linux through SystemsLab context 01a242a1-e124-70f4-e334-9a1dd4b95e5d.
+
+### PL3, F25, L16
+
+The fixes are recorded inline under each finding. Verification,
+`experiments/udp-shutdown-errors-verify.toml` on debian-13-6.12
+(01a242af-7f28-7116-6ccb-aebe4b742f47) and debian-13-7.1
+(01a242af-7f91-71f1-6696-46107f6f040c): the new tests pass, then one
+mutation per fix is applied and the named tests run.
+
+| Mutation | What it breaks | Fails |
+|---|---|---|
+| M1 | exit loop ignores UDP operations | `shutdown_waits_for_an_in_flight_udp_send`, `shutdown_cancels_the_udp_multishot_receive` |
+| M2 | no cancel of the UDP sockets' requests | `shutdown_cancels_the_udp_multishot_receive` |
+| M3 | resends on `udp_resend_retries` not released | `shutdown_releases_a_udp_resend_waiting_for_a_push` |
+| M4 | no `SendUdp`/`SendMsgUdp` arm in `handle_shutdown_cqe` | `shutdown_waits_for_an_in_flight_udp_send` |
+| M5 | a failed completion stores nothing | both L13 unit tests and the integration test |
+| M6 | a failed send counted in `DATAGRAMS_SENT` | `a_failed_udp_send_is_reported_by_a_later_call` |
+| M7 | an `ECONNREFUSED` being resent stores an error | `a_udp_send_error_is_stored_only_for_the_final_attempt` |
+| M8 | no `EMSGSIZE` check at submit | `an_oversized_udp_datagram_is_refused_with_emsgsize` |
+| M9 | `set_reuseport` ignores the result | `set_reuseport_reports_a_failure` |
+| M10 | a UDP send CQE keeps its pool slot | `handle_send_msg_udp_error_releases_pool_slot` |
+| M11 | a UDP send CQE wakes no `send_ready` waiter | `handle_send_msg_udp_wakes_send_ready_waiter` |
+
+On both kernels every mutation failed its tests, clippy passed on
+io_uring, mio and the stub engine, the lib suite passed (1256, 2 ignored)
+and every integration test passed. Both runs applied the task's commits
+through bf18eca4 to ece6f6a9; the patch also carried one fork-only change to
+`experiments/arrival-log-ab.toml`, which no test reads. An earlier 6.12 run of ece6f6a9..0ed94dc9
+(01a242a1-fdbf-713d-caa2-01690bd55284) failed two unit tests that sent
+again after a stored error; bf18eca4 takes the error between sends.
+
+### L13 (owner decision: defer)
+
+- `Driver::udp_send_to` returns a stored error first and sends nothing,
+  then refuses a payload above `udp_max_payload` (65,507 bytes to IPv4 or
+  an IPv4-mapped peer, 65,527 to other IPv6) with `EMSGSIZE`, then
+  submits. `DATAGRAMS_SENT` is no
+  longer counted there.
+- `handle_send_msg_udp`, after #1063's resend check, counts
+  `DATAGRAMS_SENT` for a result `>= 0`, and for a negative one counts
+  `SEND_ERRORS` and stores the errno with `store_udp_send_error`, which
+  keeps the first. An `ECONNREFUSED` being resent returns before that, so
+  only the resend's failure is stored.
+- `UdpSendHalf::take_error` / `UdpSocket::take_error` return
+  `io::Result<Option<io::Error>>` through `DriverIo::udp_take_error`. On
+  mio it reads `SO_ERROR` (`MioBackend::take_socket_error`). Measured on
+  macOS: the worker's armed receive on a connected socket takes an ICMP
+  error before `take_error` can, so on mio it usually returns `Ok(None)`;
+  the unit test `take_socket_error_returns_a_pending_error_once` reads it
+  on a socket with no receive armed. The rustdoc says so.
+- Integration test `tests/udp_send_errors.rs` (own binary, since it reads
+  `DATAGRAMS_SENT`): an IPv4 socket sends to `[::1]:9`, which the kernel
+  refuses with `EAFNOSUPPORT` in the completion on io_uring. It checks the
+  call returns `Ok`, `datagrams_sent` does not move, `take_error` returns
+  the error once, the next `send_to` returns the next one and sends
+  nothing, and a good send is counted once it completes. On mio it checks
+  each send returns its own error.
+- GSO sends still count one `DATAGRAMS_SENT` per send on io_uring, while
+  mio counts one per segment. That predates this change and was left.
+
+### L14 (owner decision: measure, do not change)
+
+`tests/udp_send_order.rs` (ignored by default) sends 200,000 numbered
+1,200-byte datagrams from one ringline UDP socket (256 send slots) to a
+local `std` receiver and counts inversions: a datagram arriving after one
+with a higher number. `experiments/udp-send-order.toml` runs it.
+
+The send buffer must fill for sends to wait in the kernel. On loopback
+with `noqueue` it never does (`loopback_xmit` orphans each skb). The first
+attempt used `netem delay 1ms` (01a242a1-fe36-7151-d913-00a6a1f76d61 on
+6.12, 01a242a1-ff04-719a-a3ba-2caa163c9d87 on 7.1). Its elapsed time
+matched the control's (about 1.15 s), because `netem` orphans a delayed skb
+at enqueue (`skb_orphan_partial`), so the buffer did not fill. Those runs
+still showed 0 to 118 inversions per run, with no send waiting, so loopback
+with a timer-driven qdisc reorders after the send path. That attempt does
+not measure L14.
+
+The second attempt uses `tbf rate 2gbit burst 64kb limit 8mb`, which holds
+skbs charged to the socket. Run time rose from about 0.63 s to about 1.0 s
+(less the receiver's 0.5 s idle timeout), the 2 Gbit/s rate, and no
+datagram was lost unpinned, so the socket was held at its send buffer.
+Controls: no qdisc, and the same datagrams from one thread with blocking
+`std` sends, which leave the socket in order. Each case ran unpinned and
+under `taskset -c 0` (sender, completions and receiver on one CPU, which
+removes reordering between CPUs' receive backlogs).
+
+| Case | 6.12 (01a242ae-da18-71ab-8c9c-285294c0fefb) | 7.1 (01a242ae-da93-71f0-1e16-4431e42f9b14) |
+|---|---|---|
+| no qdisc, ringline, 3 runs | 0 inversions in 600,000 | 0 in 600,000 |
+| tbf, ringline, 20 runs | 5 in 4,000,000, max displacement 4 | 12 in 4,000,000, max 4 |
+| tbf, std, 5 runs | 0 in 1,000,000 | 2 in 1,000,000, max 7 |
+| tbf pinned, ringline, 20 runs | 340,767 in 2,759,586 received (12%), max 1,309 | 125,937 in 4,000,000 (3.1%), max 2,053 |
+| tbf pinned, std, 5 runs | 2 in 896,853 received, max 1 | 0 in 1,000,000 |
+
+The pinned 6.12 runs lost about 31% of ringline's datagrams and 10% of
+std's at the receiver, which shared the CPU; a drop removes a datagram and
+cannot make an inversion.
+
+Result: with a full send buffer, io_uring UDP sends from one socket arrive
+out of order on both kernels. Pinned, the rate is 3 to 12% of datagrams
+against at most 2 in about 900,000 for the in-order sender. A displacement
+above the 256 send slots means a send waiting for room was overtaken by
+more sends than were ever in flight at once: later sends kept finding room
+before the waiting one was retried. Unpinned the counts are near the std
+control's (12 against 2 on 7.1) and are not attributed to the send path.
+The mechanism (io_uring retrying a send that got `EAGAIN` from its poll
+wakeup while newer SQEs find room on first issue) is inferred from the
+counts, not traced. Sends that never wait for room (no qdisc) showed no
+inversion in 1.2 million datagrams. #1063's resend also reorders a resent
+datagram behind later sends; these runs used no unreachable peer.
+
+No send ordering was changed. The options for the owner: state in the
+`send_to` rustdoc that io_uring does not keep order when the socket's send
+buffer is full, or keep order (a per-socket queue that holds later sends
+while one waits, or `IOSQE_IO_LINK` chains).
+
+Owner decision (2026-12-04): document now. The `send_to` rustdoc has an
+"Ordering" section and `send_to_gso` points to it; the CHANGELOG has no
+entry, since the behaviour did not change. RINGLINE-48 evaluates a
+per-socket queue, link chains and leaving it as is.
+

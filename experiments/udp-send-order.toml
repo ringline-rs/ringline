@@ -1,0 +1,121 @@
+# RINGLINE-18, L14: arrival order of UDP sends from one io_uring socket
+# whose send buffer is full. Runs tests/udp_send_order.rs (ignored by
+# default), which prints one `udp-send-order:` line per run, in these cases:
+#   control  no qdisc, ringline sender ({control_runs} runs)
+#   tbf      tbf on lo, ringline sender ({runs} runs)
+#   tbf-std  tbf on lo, blocking std sender ({std_runs} runs)
+#   pin      tbf on lo, ringline sender, taskset -c 0 ({runs} runs)
+#   pin-std  tbf on lo, blocking std sender, taskset -c 0 ({std_runs} runs)
+# tbf holds sent skbs without orphaning them, so the socket's send buffer
+# fills and sends wait for room (netem with a delay orphans them at enqueue,
+# so an earlier netem run never filled it). The std sender leaves the socket
+# in order, so its inversions are made after the send path (loopback receive
+# on two CPUs' backlogs); pinning to one CPU removes that path.
+# Prediction: control and pin-std show inversions=0; tbf-std may not. The
+# send path reorders if pin shows inversions where pin-std shows none.
+#
+#   git diff <merge-base>..HEAD > change.patch
+#   systemslab submit experiments/udp-send-order.toml --context "$CTX" \
+#     -p ref=<merge-base on {repo}> -p patch_artifact=<artifact id> -p image=...
+
+name = "udp send order on {image}"
+
+[params]
+image = "debian-13-6.12"
+ref = "ece6f6a9"
+repo = "https://github.com/brayniac/ringline"
+patch_artifact = "set-me"
+runs = "20"
+control_runs = "3"
+std_runs = "5"
+rate = "2gbit"
+count = "200000"
+
+[[jobs]]
+name = "vm"
+tags = ["validation"]
+
+[[jobs.steps]]
+uses = "anvil-vm"
+
+[jobs.steps.with]
+shape = "z4.c"
+image = "{image}"
+slots = 1
+memory_gib = 16
+ports = 0
+gpu = false
+boot_timeout = 600
+payload_timeout = 3600
+upload = false
+inputs = [{ artifact = "{patch_artifact}", name = "change.patch", dest = "/home/anvil" }]
+artifacts = ["/home/anvil/run.log", "/home/anvil/order.out"]
+payload = '''
+set -o pipefail
+echo 1 > /home/anvil/status
+{
+  cat /etc/anvil-instance.json 2>/dev/null; echo
+  echo "== guest =="; uname -r; nproc; grep PRETTY /etc/os-release
+  if ! command -v cc >/dev/null || ! command -v git >/dev/null; then
+    sudo apt-get update -qq
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential git curl >/dev/null
+  fi
+  if ! command -v cargo >/dev/null; then
+    curl -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal -c clippy
+    . "$HOME/.cargo/env"
+  fi
+  rustup component add clippy >/dev/null 2>&1
+  rustc -V
+  sysctl kernel.io_uring_disabled 2>/dev/null
+  # A test binary needs a generous RLIMIT_NOFILE, and on kernels that charge
+  # rings to RLIMIT_MEMLOCK the default 8 MiB is too low (CLAUDE.md). This
+  # group is a subshell of the pipeline, so raise its limits, not $$.
+  sudo prlimit --pid $BASHPID --memlock=unlimited:unlimited --nofile=65536:65536 || exit 1
+  ulimit -n; ulimit -l
+  git clone -q {repo} "$HOME/src" || { echo "CLONE FAILED"; exit 1; }
+  cd "$HOME/src" && git checkout -q {ref} || { echo "CHECKOUT FAILED"; exit 1; }
+  git log --oneline -1
+  sha256sum /home/anvil/change.patch
+  if [ -s /home/anvil/change.patch ]; then
+    git apply /home/anvil/change.patch || { echo "PATCH FAILED"; exit 1; }
+  fi
+  git status --short
+  # A mio build would not run the code under test.
+  cargo build --locked -q -p ringline-bench --bin bench-server || { echo "BUILD FAILED"; exit 1; }
+  backend=$(./target/debug/bench-server --print-backend)
+  echo "backend=$backend"
+  [ "$backend" = "io_uring" ] || { echo "BACKEND MISMATCH"; exit 1; }
+
+  if ! command -v tc >/dev/null; then
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq iproute2 >/dev/null
+  fi
+  sudo modprobe sch_tbf 2>&1 || echo "modprobe sch_tbf failed (may be built in)"
+  cargo test --locked -q -p ringline --test udp_send_order --no-run 2>&1 | tail -3
+  tc qdisc show dev lo
+  : > /home/anvil/order.out
+  # run LABEL N PREFIX ENV: N runs, each line tagged with LABEL.
+  run() {
+    local label=$1 n=$2 prefix=$3 envs=$4
+    for i in $(seq $n); do
+      env UDP_SEND_ORDER_COUNT={count} $envs $prefix cargo test --locked -q -p ringline --test udp_send_order -- --ignored --nocapture 2>&1 \
+        | grep -E "udp-send-order:|panicked|FAILED" | sed "s/^/$label run=$i /" | tee -a /home/anvil/order.out
+    done
+  }
+  run control {control_runs} "" ""
+  sudo tc qdisc add dev lo root tbf rate {rate} burst 64kb limit 8mb || { echo "TC FAILED"; exit 1; }
+  tc qdisc show dev lo
+  run tbf {runs} "" ""
+  run tbf-std {std_runs} "" "UDP_SEND_ORDER_STD=1"
+  run pin {runs} "taskset -c 0" ""
+  run pin-std {std_runs} "taskset -c 0" "UDP_SEND_ORDER_STD=1"
+  tc -s qdisc show dev lo
+  sudo tc qdisc del dev lo root
+  for l in control tbf tbf-std pin pin-std; do
+    awk -v l="$l" '$1==l { for (i=1;i<=NF;i++) { split($i,kv,"="); if (kv[1]=="inversions") inv+=kv[2]; if (kv[1]=="received") rec+=kv[2]; if (kv[1]=="max_displacement" && kv[2]>md) md=kv[2] } n++ }
+      END { printf "RESULT case=%s runs=%d received=%d inversions=%d max_displacement=%d\n", l, n, rec, inv, md }' /home/anvil/order.out
+  done
+  n=$(grep -c "^pin run=.*udp-send-order:" /home/anvil/order.out)
+  [ "$n" -eq {runs} ] && echo 0 > /home/anvil/status
+} 2>&1 | tee /home/anvil/run.log
+exit "$(cat /home/anvil/status)"
+'''

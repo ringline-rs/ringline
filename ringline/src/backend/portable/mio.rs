@@ -1265,6 +1265,35 @@ impl MioBackend {
     }
 }
 
+impl MioBackend {
+    /// Read and clear the pending error (`SO_ERROR`) of the socket `fd`.
+    pub(crate) fn take_socket_error(&self, fd: MioFd) -> io::Result<Option<io::Error>> {
+        let slot = self
+            .live_slot(fd)
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::EBADF))?;
+        let Some(sock) = &self.slots[slot].sock else {
+            return Err(io::Error::from_raw_os_error(libc::EBADF));
+        };
+        let fd = sock.raw();
+        let mut err: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: `err` and `len` outlive the call and `len` is `err`'s size.
+        let r = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_ERROR,
+                (&raw mut err).cast(),
+                &mut len,
+            )
+        };
+        if r < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok((err != 0).then(|| io::Error::from_raw_os_error(err)))
+    }
+}
+
 impl CompletionBackend for MioBackend {
     type Fd = MioFd;
     type Waker = MioWaker;
@@ -3048,6 +3077,32 @@ mod tests {
         // Let the port-unreachable arrive.
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(b.try_send_to(fd, b"two", &peer, true).unwrap(), 3);
+        finish(b, &mut out);
+    }
+
+    /// `take_socket_error` returns a connected socket's queued ICMP error
+    /// (`SO_ERROR`) once.
+    #[test]
+    fn take_socket_error_returns_a_pending_error_once() {
+        let mut out = Vec::new();
+        let mut h = MioHarness::new();
+        let mut b = h.setup();
+        // A peer whose port refuses: bound, but connected to a decoy, so the
+        // port stays held and no other process can take it.
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let decoy = UdpSocket::bind("127.0.0.1:0").unwrap();
+        peer.connect(decoy.local_addr().unwrap()).unwrap();
+        let peer_addr = peer.local_addr().unwrap();
+        let mine = UdpSocket::bind("127.0.0.1:0").unwrap();
+        mine.connect(peer_addr).unwrap();
+        let fd = b.register(mine.into(), FdKind::Datagram).unwrap();
+        assert!(b.take_socket_error(fd).unwrap().is_none());
+        assert_eq!(b.try_send_to(fd, b"one", &peer_addr, true).unwrap(), 3);
+        // Let the port-unreachable arrive.
+        std::thread::sleep(Duration::from_millis(100));
+        let err = b.take_socket_error(fd).unwrap().expect("a pending error");
+        assert_eq!(err.raw_os_error(), Some(libc::ECONNREFUSED));
+        assert!(b.take_socket_error(fd).unwrap().is_none(), "cleared");
         finish(b, &mut out);
     }
 

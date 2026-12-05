@@ -256,9 +256,14 @@ pub enum Capability {
     /// are in flight. With no free socket slot or pool slot, `send_to` returns
     /// [`UdpSendError::PoolExhausted`], and [`UdpSendHalf::send_ready`]
     /// resolves once a completion frees one. A `send_to` datagram, or a
-    /// [`send_to_gso`](UdpSendHalf::send_to_gso) buffer, longer than the
-    /// pool's `slot_size` ([`send_pool`](ConfigBuilder::send_pool)) is refused
-    /// with [`UdpSendError::Io`] of kind `InvalidInput`.
+    /// [`send_to_gso`](UdpSendHalf::send_to_gso) buffer, longer than a UDP
+    /// datagram can carry (65,507 bytes to an IPv4 or IPv4-mapped peer,
+    /// 65,527 to another IPv6 peer) is refused with [`UdpSendError::Io`] of
+    /// `EMSGSIZE`; a shorter one longer than the pool's `slot_size`
+    /// ([`send_pool`](ConfigBuilder::send_pool)) is refused with
+    /// [`UdpSendError::Io`] of kind `InvalidInput`. A send that fails in the
+    /// kernel is reported by a later `send_to` or `send_to_gso`, which returns
+    /// it before any of the checks above, or by [`UdpSendHalf::take_error`].
     ///
     /// When false, `send_to` is a synchronous non-blocking send.
     /// `PoolExhausted` means the socket's send buffer is full (`WouldBlock`),
