@@ -1239,9 +1239,9 @@ struct ListenerHandle {
     steerable: bool,
 }
 
-/// Resolve the actual bound address of a TCP listen fd via `getsockname(2)`.
-/// Returns `None` if the fd is not an IPv4/IPv6 TCP socket or the syscall fails.
-fn getsockname_v4_v6(fd: RawFd) -> Option<SocketAddr> {
+/// Resolve the bound address of a socket via `getsockname(2)`. Returns
+/// `None` if the fd is not an IPv4 or IPv6 socket or the syscall fails.
+pub(crate) fn getsockname_v4_v6(fd: RawFd) -> Option<SocketAddr> {
     use std::mem::{MaybeUninit, size_of};
 
     let mut storage: MaybeUninit<libc::sockaddr_storage> = MaybeUninit::zeroed();
