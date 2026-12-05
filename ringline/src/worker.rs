@@ -411,8 +411,8 @@ impl Runtime {
     /// base pages, which the kernel charges correctly whether or not it
     /// carries the fix to how sends from huge pages are charged; any other
     /// region takes `fixed_buffer_sends`. `None` when `id` names no
-    /// registered region, which on the mio backend, where registration
-    /// fails, is always.
+    /// registered region, and always on the mio backend, which has no
+    /// fixed-buffer sends.
     pub fn region_fixed_buffer_sends(
         &self,
         id: crate::buffer::fixed::RegionId,

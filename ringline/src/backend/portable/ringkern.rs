@@ -20,12 +20,14 @@
 //!   holding the next one back until the previous one has been moved out
 //!   (contract 4).
 //! - `Writable`: a `POLL` for `POLLOUT`. ring2's `POLL` reports an error
-//!   only as `POLLERR`, with no errno, and Ringkern sets `POLLERR` only on a
-//!   socket closed by a reset (`tcp::Socket::ring_poll`), so the backend
-//!   completes the `Writable` with `-ECONNRESET` for `POLLERR`, with
-//!   `-EPIPE` for `POLLHUP` without it, and with 0 for `POLLOUT`
-//!   ([`writable_result`]). Ringkern's `SO_ERROR` is no substitute: it
-//!   reports `ECONNREFUSED` for every closed socket.
+//!   only as `POLLERR`, with no errno. Ringkern sets `POLLERR` on a stream
+//!   socket only when it was closed by a reset or never connected
+//!   (`tcp::Socket::ring_poll`), and the driver arms `Writable` only after
+//!   its connect completes, so the backend completes the `Writable` with
+//!   `-ECONNRESET` for `POLLERR`, with `-EPIPE` for `POLLHUP` without it,
+//!   and with 0 for `POLLOUT` ([`writable_result`]). Ringkern's `SO_ERROR`
+//!   cannot be used instead: it reports `ECONNREFUSED` for every closed
+//!   socket.
 //! - `Hangup`: a `POLL` for `POLLIN | POLLRDHUP`, which completes with 0
 //!   when `POLLRDHUP`, `POLLHUP` or `POLLERR` is set and with 1 when only
 //!   `POLLIN` is ([`hangup_result`]). Ringkern sets `POLLIN` with
@@ -45,9 +47,9 @@
 //!   2): the data of a write that completed has reached the drive, and a
 //!   `-ECANCELED` would report it lost. The backend also holds each
 //!   `Close`'s completion until every other operation on the descriptor
-//!   has completed, so contract 2's order does not rest on the kernel's.
-//!   A file whose operations run on the disk-I/O pool is closed at
-//!   `submit` instead.
+//!   has completed, so contract 2's order does not depend on the kernel's.
+//!   A file with no operation in flight on the ring, which includes every
+//!   file whose operations run on the disk-I/O pool, is closed at `submit`.
 //! - `Read`, `Write`, `Fsync` on a block device: ring2's NVMe `READ`,
 //!   `WRITE` and `FLUSH`. The portable driver sends `Fsync` to the disk-I/O
 //!   pool, so `FLUSH` is used only by a caller of the trait. The regions in
@@ -152,7 +154,8 @@ pub(crate) trait Ring2Sys: 'static {
     /// As [`crate::sys::ring2_register`]'s.
     unsafe fn register(fd: RawFd, addr: *mut u8, len: usize) -> io::Result<u16>;
     /// Whether ring2 runs NVMe operations on the file `fd`: whether it is a
-    /// block device, as for the phase 2 ring (`KernelRing::takes`).
+    /// block device, as `KernelRing::takes` decides for the `ringkern`
+    /// feature's ring.
     fn takes(fd: RawFd) -> bool;
 }
 
@@ -192,8 +195,9 @@ impl Ring2Sys for Kernel {
 }
 
 /// The `Writable` result for the events a `POLL` for `POLLOUT` completed
-/// with: `-ECONNRESET` for `POLLERR`, which Ringkern sets only on a socket
-/// closed by a reset; `-EPIPE` for `POLLHUP`; 0 for `POLLOUT`.
+/// with: `-ECONNRESET` for `POLLERR`, which Ringkern sets on a stream socket
+/// only when it was closed by a reset or never connected; `-EPIPE` for
+/// `POLLHUP`; 0 for `POLLOUT`.
 pub(crate) fn writable_result(events: u32) -> i32 {
     if events & RING2_POLLERR != 0 {
         -libc::ECONNRESET

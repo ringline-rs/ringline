@@ -25,10 +25,10 @@
 //!    has completed, those still pending with `-ECANCELED`. The driver needs
 //!    no link chain to order them. On a file the `Close` cancels nothing:
 //!    its `Read`, `Write` and `Fsync` complete with their own results first,
-//!    since one that reached the device has already moved its data. A driver submits a graceful (non-reset)
-//!    `Close` only after the descriptor's sends have completed or its close
-//!    deadline has passed, so a graceful close cancels nothing the driver
-//!    still wants.
+//!    since one that reached the device has already moved its data. A
+//!    driver submits a graceful (non-reset) `Close` only after the
+//!    descriptor's sends have completed or its close deadline has passed, so
+//!    a graceful close cancels nothing the driver still wants.
 //! 3. A stream socket has at most one receive-side operation ([`Op::Recv`],
 //!    [`Op::Hangup`]) and one send-side operation ([`Op::Send`],
 //!    [`Op::SendV`], [`Op::Writable`], [`Op::ShutdownWrite`],
@@ -253,8 +253,8 @@ pub(crate) enum Op<F> {
     ShutdownWrite { fd: F },
     /// Complete every other operation on `fd` (on a socket, those not yet
     /// complete with `-ECANCELED`), close the descriptor, then complete
-    /// (contract 2). With `reset`, the peer gets a reset instead of a FIN. The descriptor is
-    /// not used again after this is submitted.
+    /// (contract 2). With `reset`, the peer gets a reset instead of a FIN.
+    /// The descriptor is not used again after this is submitted.
     Close { fd: F, reset: bool },
     /// Receive one datagram into `buf` and its source into `addr`. Datagram
     /// sockets only. Result: the datagram's length, at most `len`. When

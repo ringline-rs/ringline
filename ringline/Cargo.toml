@@ -26,8 +26,9 @@ force-mio = []
 # on other targets.
 ringkern = []
 # On Hermit, runs the portable driver on Ringkern's ring2 kernel ring
-# (`RingkernBackend`) instead of mio: TCP sockets and reads, writes and
-# flushes on block devices complete on one ring per worker. UDP is not
+# (`RingkernBackend`) instead of mio: TCP sockets, and reads and writes on
+# block devices, complete on one ring per worker; fsync runs on the disk-I/O
+# thread pool. UDP is not
 # supported: a UDP bind fails at launch with `Unsupported`. Implies
 # `ringkern`. A build with it needs a Ringkern kernel built with its `ring2`
 # and `nvme` features to link. No effect on other targets.

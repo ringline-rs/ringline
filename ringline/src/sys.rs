@@ -197,8 +197,8 @@ pub(crate) fn ring_enter(
     })
 }
 
-/// Ringkern's ring2 calls (`kernel/src/syscalls/mod.rs` in Ringkern, from
-/// 56687e0f): one completion ring for TCP sockets and NVMe. A build with the
+/// Ringkern's ring2 calls, ABI version 1 (`RING2_VERSION`): one completion
+/// ring for TCP sockets and NVMe. A build with the
 /// `ringkern-backend` feature needs a Ringkern kernel built with its `ring2`
 /// feature to link. Each returns a negative errno on failure.
 #[cfg(all(target_os = "hermit", feature = "ringkern-backend"))]
@@ -345,7 +345,7 @@ pub(crate) struct Ring2Enter {
     pub(crate) reserved: [u32; 5],
 }
 
-// The sizes and field offsets of Ringkern's ring2 ABI at 56687e0f.
+// The sizes and field offsets of Ringkern's ring2 ABI, version 1.
 #[cfg(any(test, all(target_os = "hermit", feature = "ringkern-backend")))]
 const _: () = {
     use std::mem::{offset_of, size_of};

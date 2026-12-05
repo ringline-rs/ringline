@@ -38,8 +38,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - The `ringkern-backend` feature (implies `ringkern`; no effect off
   Hermit): on Hermit, runs the portable driver on Ringkern's ring2 kernel
-  ring instead of mio, so TCP sockets and reads, writes and flushes on the
-  NVMe block device complete on one ring per worker, and the worker waits
+  ring instead of mio, so TCP sockets, and reads and writes on the NVMe
+  block device, complete on one ring per worker, and the worker waits
   in one `sys_ring2_enter` instead of `poll(2)`. `backend()` returns
   `Backend::Ringkern` (displayed as `ringkern`), which exists only in that
   build, and `supports()` reports neither UDP capability. UDP is not
@@ -48,8 +48,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   build: it registers the region with each worker's ring, and a direct I/O
   read or write from a buffer in the region transfers without the kernel
   driver's bounce buffer (a transfer at an address that is not 4-byte
-  aligned, or not inside the region, still takes the bounce buffer). fsync
-  stays on the disk-I/O pool. A build with the feature needs a Ringkern
+  aligned, or not inside the region, still takes the bounce buffer).
+  Regions in `ConfigBuilder::registered_regions` are registered at launch;
+  one the kernel refuses is logged and takes the bounce buffer. fsync stays
+  on the disk-I/O pool. Ringkern allocates each ring's slots when it is set
+  up, about 7 per connection in `max_connections` plus the direct I/O
+  commands, so a worker's memory grows with `max_connections`; lower it on
+  a small VM. A build with the feature needs a Ringkern
   kernel built with its `ring2` and `nvme` features to link. Without the
   feature every build is unchanged.
 

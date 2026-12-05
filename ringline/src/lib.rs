@@ -153,13 +153,21 @@
 //! The portable driver on Ringkern: an experimental build for Hermit
 //! unikernels on Ringkern, a Hermit fork. The `ringkern-backend` feature runs
 //! the portable driver on Ringkern's ring2 kernel ring in place of mio, and
-//! [`backend`] returns `Backend::Ringkern`. TCP sockets and reads, writes and
-//! flushes on the NVMe block device complete on one ring per worker. UDP is
-//! not supported: a UDP bind fails at launch with `Unsupported`.
-//! [`Runtime::register_region`] registers a region with each worker's ring,
-//! and a direct I/O read or write from a buffer in it transfers without the
-//! kernel driver's bounce buffer. The build needs a Ringkern kernel built
-//! with its `ring2` and `nvme` features to link.
+//! [`backend`] returns `Backend::Ringkern`. TCP sockets, and reads and writes
+//! on the NVMe block device, complete on one ring per worker; fsync runs on
+//! the disk-I/O thread pool. UDP is not supported: a UDP bind fails at launch
+//! with `Unsupported`. Regions in [`ConfigBuilder::registered_regions`] are
+//! registered with each worker's ring at launch, and
+//! [`Runtime::register_region`] registers one later; a direct I/O read or
+//! write from a buffer in a registered region transfers without the kernel
+//! driver's bounce buffer. A configured region the kernel refuses is logged
+//! and its transfers take the bounce buffer, where `register_region` returns
+//! the error. Each worker's ring has a slot for every operation the worker
+//! can have in flight, about 7 per connection in
+//! [`ConfigBuilder::max_connections`] plus the direct I/O commands, and
+//! Ringkern allocates the slots' state when the ring is set up, so a worker's
+//! memory grows with `max_connections`. The build needs a Ringkern kernel
+//! built with its `ring2` and `nvme` features to link.
 //!
 //! In this crate's documentation, "on io_uring", "the io_uring backend" and
 //! "io_uring only" mean the io_uring driver, the default Linux build; a
