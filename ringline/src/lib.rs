@@ -240,6 +240,10 @@ pub enum Backend {
     /// `--cfg ringline_uring_backend` (Linux 6.8+). Experimental.
     #[cfg(uring_engine_only)]
     PortableIoUring,
+    /// The portable driver on Ringkern's ring2 kernel ring: Hermit with the
+    /// `ringkern-backend` feature. Experimental.
+    #[cfg(all(target_os = "hermit", feature = "ringkern-backend"))]
+    Ringkern,
 }
 
 impl std::fmt::Display for Backend {
@@ -249,6 +253,8 @@ impl std::fmt::Display for Backend {
             Backend::Mio => f.write_str("mio"),
             #[cfg(uring_engine_only)]
             Backend::PortableIoUring => f.write_str("portable-io_uring"),
+            #[cfg(all(target_os = "hermit", feature = "ringkern-backend"))]
+            Backend::Ringkern => f.write_str("ringkern"),
         }
     }
 }
@@ -263,7 +269,15 @@ pub fn backend() -> Backend {
     {
         Backend::PortableIoUring
     }
-    #[cfg(not(any(has_io_uring, uring_engine_only)))]
+    #[cfg(all(target_os = "hermit", feature = "ringkern-backend"))]
+    {
+        Backend::Ringkern
+    }
+    #[cfg(not(any(
+        has_io_uring,
+        uring_engine_only,
+        all(target_os = "hermit", feature = "ringkern-backend")
+    )))]
     {
         Backend::Mio
     }
@@ -333,7 +347,8 @@ pub fn supports(cap: Capability) -> bool {
         // Properties of the io_uring driver's UDP path. The portable driver
         // sends with a synchronous `send_to` and receives into its own
         // buffer on every backend, io_uring included, so its build never
-        // reports them, even if `has_io_uring` were set beside it.
+        // reports them, even if `has_io_uring` were set beside it. On the
+        // Ringkern backend there is no UDP at all.
         Capability::UdpSendSlots | Capability::UdpRecvBufferRing => {
             cfg!(all(has_io_uring, not(uring_engine_only)))
         }

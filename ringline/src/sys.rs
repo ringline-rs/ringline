@@ -197,6 +197,244 @@ pub(crate) fn ring_enter(
     })
 }
 
+/// Ringkern's ring2 calls (`kernel/src/syscalls/mod.rs` in Ringkern, from
+/// 56687e0f): one completion ring for TCP sockets and NVMe. A build with the
+/// `ringkern-backend` feature needs a Ringkern kernel built with its `ring2`
+/// feature to link. Each returns a negative errno on failure.
+#[cfg(all(target_os = "hermit", feature = "ringkern-backend"))]
+mod ring2_sys {
+    unsafe extern "C" {
+        pub(super) fn sys_ring2_setup(args: *const super::Ring2Setup) -> i32;
+        pub(super) fn sys_ring2_enter(fd: i32, args: *mut super::Ring2Enter) -> isize;
+        pub(super) fn sys_ring2_wake(fd: i32) -> i32;
+        pub(super) fn sys_ring2_register(fd: i32, addr: *mut u8, len: usize) -> i32;
+    }
+}
+
+// The ring2 ABI: opcodes, flags and the four structs, as Ringkern's
+// `kernel/src/fd/ring2.rs` defines them. Its module documentation states
+// each operation's semantics. Compiled for tests on every target, where
+// `RingkernBackend` runs on a scripted ring.
+
+/// ring2 `RECV` (`addr`, `len`).
+#[cfg(any(test, all(target_os = "hermit", feature = "ringkern-backend")))]
+pub(crate) const RING2_OP_RECV: u8 = 1;
+/// ring2 `SEND` (`addr`, `len`).
+#[cfg(any(test, all(target_os = "hermit", feature = "ringkern-backend")))]
+pub(crate) const RING2_OP_SEND: u8 = 2;
+/// ring2 `POLL` (`arg` the events).
+#[cfg(any(test, all(target_os = "hermit", feature = "ringkern-backend")))]
+pub(crate) const RING2_OP_POLL: u8 = 3;
+/// ring2 `SENDV` (`addr` an `iovec` array, `len` its count).
+#[cfg(any(test, all(target_os = "hermit", feature = "ringkern-backend")))]
+pub(crate) const RING2_OP_SENDV: u8 = 4;
+/// ring2 `CONNECT` (`addr` a `sockaddr`, `len` its length).
+#[cfg(any(test, all(target_os = "hermit", feature = "ringkern-backend")))]
+pub(crate) const RING2_OP_CONNECT: u8 = 5;
+/// ring2 `SHUTDOWN_WR`.
+#[cfg(any(test, all(target_os = "hermit", feature = "ringkern-backend")))]
+pub(crate) const RING2_OP_SHUTDOWN_WR: u8 = 6;
+/// ring2 `CLOSE` (`flags` [`RING2_CLOSE_RESET`]).
+#[cfg(any(test, all(target_os = "hermit", feature = "ringkern-backend")))]
+pub(crate) const RING2_OP_CLOSE: u8 = 7;
+/// ring2 `CANCEL` (`arg` the target's `user_data`).
+#[cfg(any(test, all(target_os = "hermit", feature = "ringkern-backend")))]
+pub(crate) const RING2_OP_CANCEL: u8 = 8;
+/// ring2 NVMe `READ` (`arg` the offset, `addr`, `len`, `region`).
+#[cfg(any(test, all(target_os = "hermit", feature = "ringkern-backend")))]
+pub(crate) const RING2_OP_READ: u8 = 9;
+/// ring2 NVMe `WRITE`, as `READ`.
+#[cfg(any(test, all(target_os = "hermit", feature = "ringkern-backend")))]
+pub(crate) const RING2_OP_WRITE: u8 = 10;
+/// ring2 NVMe `FLUSH`.
+#[cfg(any(test, all(target_os = "hermit", feature = "ringkern-backend")))]
+pub(crate) const RING2_OP_FLUSH: u8 = 11;
+/// `CLOSE`'s flag: reset the connection instead of closing it with a FIN.
+#[cfg(any(test, all(target_os = "hermit", feature = "ringkern-backend")))]
+pub(crate) const RING2_CLOSE_RESET: u8 = 1;
+/// `Ring2Setup::version`.
+#[cfg(any(test, all(target_os = "hermit", feature = "ringkern-backend")))]
+pub(crate) const RING2_VERSION: u32 = 1;
+/// The largest `max_ops` `sys_ring2_setup` accepts.
+#[cfg(any(test, all(target_os = "hermit", feature = "ringkern-backend")))]
+pub(crate) const RING2_MAX_OPS: u32 = 0x0004_0000;
+/// Completion flag: more bytes are buffered after a `RECV`.
+#[cfg(any(test, all(target_os = "hermit", feature = "ringkern-backend")))]
+pub(crate) const RING2_F_MORE: u32 = 1 << 0;
+/// Completion flag: the peer's FIN has arrived, after a `RECV`.
+#[cfg(any(test, all(target_os = "hermit", feature = "ringkern-backend")))]
+pub(crate) const RING2_F_EOF: u32 = 1 << 1;
+/// Completion flag: the send stopped for room.
+#[cfg(any(test, all(target_os = "hermit", feature = "ringkern-backend")))]
+pub(crate) const RING2_F_WAITED: u32 = 1 << 3;
+/// Completion flag: a progress completion of a `SEND` or `SENDV`.
+#[cfg(any(test, all(target_os = "hermit", feature = "ringkern-backend")))]
+pub(crate) const RING2_F_PROGRESS: u32 = 1 << 4;
+/// Ringkern's poll events (`PollEvent` in its `kernel/src/fd/mod.rs`), which
+/// a `POLL` takes in `arg` and completes with.
+#[cfg(any(test, all(target_os = "hermit", feature = "ringkern-backend")))]
+pub(crate) const RING2_POLLIN: u32 = 0x1;
+#[cfg(any(test, all(target_os = "hermit", feature = "ringkern-backend")))]
+pub(crate) const RING2_POLLOUT: u32 = 0x4;
+#[cfg(any(test, all(target_os = "hermit", feature = "ringkern-backend")))]
+pub(crate) const RING2_POLLERR: u32 = 0x8;
+#[cfg(any(test, all(target_os = "hermit", feature = "ringkern-backend")))]
+pub(crate) const RING2_POLLHUP: u32 = 0x10;
+#[cfg(any(test, all(target_os = "hermit", feature = "ringkern-backend")))]
+pub(crate) const RING2_POLLRDHUP: u32 = 0x2000;
+
+/// A ring2 submission.
+#[cfg(any(test, all(target_os = "hermit", feature = "ringkern-backend")))]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Ring2Sqe {
+    pub(crate) opcode: u8,
+    /// `CLOSE`'s [`RING2_CLOSE_RESET`]; zero otherwise.
+    pub(crate) flags: u8,
+    /// A region from `sys_ring2_register` for `READ` and `WRITE`, or 0.
+    pub(crate) region: u16,
+    pub(crate) fd: i32,
+    /// `POLL`'s events, the offset of `READ` and `WRITE`, `CANCEL`'s target
+    /// `user_data`; zero otherwise.
+    pub(crate) arg: u64,
+    pub(crate) addr: u64,
+    pub(crate) len: u64,
+    pub(crate) user_data: u64,
+}
+
+/// A ring2 completion.
+#[cfg(any(test, all(target_os = "hermit", feature = "ringkern-backend")))]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Ring2Cqe {
+    pub(crate) user_data: u64,
+    /// Bytes, events, or a negative errno.
+    pub(crate) result: i32,
+    pub(crate) flags: u32,
+}
+
+/// `sys_ring2_setup`'s argument.
+#[cfg(any(test, all(target_os = "hermit", feature = "ringkern-backend")))]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Ring2Setup {
+    pub(crate) version: u32,
+    pub(crate) max_ops: u32,
+    pub(crate) flags: u32,
+    /// Must be zero.
+    pub(crate) reserved: [u32; 5],
+}
+
+/// `sys_ring2_enter`'s argument.
+#[cfg(any(test, all(target_os = "hermit", feature = "ringkern-backend")))]
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Ring2Enter {
+    pub(crate) sqes: *const Ring2Sqe,
+    pub(crate) cqes: *mut Ring2Cqe,
+    pub(crate) nsqes: u32,
+    pub(crate) ncqes: u32,
+    pub(crate) min_complete: u32,
+    /// Must be zero.
+    pub(crate) flags: u32,
+    /// `u64::MAX` waits without a limit; 0 polls once and does not wait.
+    pub(crate) timeout_ns: u64,
+    /// Written by the kernel: the slots the enter polled.
+    pub(crate) polled: u32,
+    /// Must be zero.
+    pub(crate) reserved: [u32; 5],
+}
+
+// The sizes and field offsets of Ringkern's ring2 ABI at 56687e0f.
+#[cfg(any(test, all(target_os = "hermit", feature = "ringkern-backend")))]
+const _: () = {
+    use std::mem::{offset_of, size_of};
+    assert!(size_of::<Ring2Sqe>() == 40);
+    assert!(offset_of!(Ring2Sqe, region) == 2);
+    assert!(offset_of!(Ring2Sqe, fd) == 4);
+    assert!(offset_of!(Ring2Sqe, arg) == 8);
+    assert!(offset_of!(Ring2Sqe, user_data) == 32);
+    assert!(size_of::<Ring2Cqe>() == 16);
+    assert!(offset_of!(Ring2Cqe, result) == 8);
+    assert!(offset_of!(Ring2Cqe, flags) == 12);
+    assert!(size_of::<Ring2Setup>() == 32);
+    assert!(size_of::<Ring2Enter>() == 64);
+    assert!(offset_of!(Ring2Enter, nsqes) == 16);
+    assert!(offset_of!(Ring2Enter, timeout_ns) == 32);
+    assert!(offset_of!(Ring2Enter, polled) == 40);
+};
+
+/// `sys_ring2_setup`: a ring with `max_ops` operation slots.
+#[cfg(all(target_os = "hermit", feature = "ringkern-backend"))]
+pub(crate) fn ring2_setup(max_ops: u32) -> io::Result<std::os::fd::OwnedFd> {
+    let args = Ring2Setup {
+        version: RING2_VERSION,
+        max_ops,
+        ..Default::default()
+    };
+    // SAFETY: `args` outlives the call.
+    let fd = unsafe { ring2_sys::sys_ring2_setup(&args) };
+    let fd = hermit_result(fd as isize)? as RawFd;
+    // SAFETY: the kernel returned a new descriptor that nothing else owns.
+    Ok(unsafe { std::os::fd::FromRawFd::from_raw_fd(fd) })
+}
+
+/// `sys_ring2_enter`: submits `sqes`, waits until `min_complete` completions
+/// wait, a wake, or `timeout_ns`, and moves up to `cqes.len()` completions
+/// into `cqes`. Returns the number moved.
+///
+/// # Safety
+///
+/// Every buffer an entry of `sqes` names stays valid until its operation's
+/// final completion has been moved out or the ring is closed.
+#[cfg(all(target_os = "hermit", feature = "ringkern-backend"))]
+pub(crate) unsafe fn ring2_enter(
+    fd: RawFd,
+    sqes: &[Ring2Sqe],
+    cqes: &mut [Ring2Cqe],
+    min_complete: u32,
+    timeout_ns: u64,
+) -> io::Result<usize> {
+    let mut args = Ring2Enter {
+        sqes: sqes.as_ptr(),
+        cqes: cqes.as_mut_ptr(),
+        nsqes: sqes.len() as u32,
+        ncqes: cqes.len() as u32,
+        min_complete,
+        flags: 0,
+        timeout_ns,
+        polled: 0,
+        reserved: [0; 5],
+    };
+    // SAFETY: `args` and the arrays it names outlive the call; the caller
+    // keeps the operations' buffers valid.
+    hermit_result(unsafe { ring2_sys::sys_ring2_enter(fd, &mut args) })
+}
+
+/// `sys_ring2_wake`: ends the current or next enter's wait. Callable from
+/// any thread. An error (a descriptor that is not a ring) is ignored.
+#[cfg(all(target_os = "hermit", feature = "ringkern-backend"))]
+pub(crate) fn ring2_wake(fd: RawFd) {
+    // SAFETY: plain call with an integer argument.
+    unsafe { ring2_sys::sys_ring2_wake(fd) };
+}
+
+/// `sys_ring2_register`: registers `len` bytes at `addr` for NVMe
+/// operations and returns the region id.
+///
+/// # Safety
+///
+/// Ringkern's rule: the memory stays mapped, and is not freed or reused,
+/// until the ring is closed. The kernel records the region's physical page
+/// addresses at registration and uses them only for `READ` and `WRITE`
+/// operations naming the region (Ringkern's `fd::ring2::register`).
+#[cfg(all(target_os = "hermit", feature = "ringkern-backend"))]
+pub(crate) unsafe fn ring2_register(fd: RawFd, addr: *mut u8, len: usize) -> io::Result<u16> {
+    // SAFETY: the caller's obligation.
+    let id = unsafe { ring2_sys::sys_ring2_register(fd, addr, len) };
+    hermit_result(id as isize).map(|id| id as u16)
+}
+
 /// A Hermit kernel call's return value: the value, or the negative errno it
 /// carries as an error.
 #[cfg(target_os = "hermit")]
