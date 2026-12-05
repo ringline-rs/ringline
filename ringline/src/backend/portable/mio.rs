@@ -82,7 +82,7 @@
 //! The backend sets [`F_WAITED`] on every `Send` or `SendV` that found the
 //! socket full, on its progress completions and its final one, and reports
 //! [`Caps::NONE`]. It does not report
-//! [`Caps::SEND_WAITED`], so the mio driver infers waits. The backend
+//! [`Caps::SEND_WAITED`], so the portable driver infers waits. The backend
 //! attempts every send in the wait that follows its submission, so a send
 //! still in flight after that wait found the socket full. The driver then
 //! marks the send as waited before it completes, so
@@ -144,7 +144,7 @@ const WAKE_TOKEN: Token = Token(FIRST_MANAGED_TOKEN);
 const RING_TOKEN: Token = Token(usize::MAX - 1);
 
 /// The most iovecs passed to one `writev`/`sendmsg`: `IOV_MAX` on Linux and
-/// macOS, and the most entries the mio driver puts in one `SendV`. A
+/// macOS, and the most entries the portable driver puts in one `SendV`. A
 /// `SendV` with more slices takes several calls.
 const IOV_BATCH: usize = 1024;
 

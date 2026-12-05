@@ -194,7 +194,7 @@ impl<'a> DriverCtx<'a> {
     /// note that pool capacity came back.
     ///
     /// `DriverCtx` is a borrow of driver fields with no executor access —
-    /// the same reason mio's driver owns a completion queue — so a
+    /// the same reason the portable driver owns a completion queue — so a
     /// synchronous settle goes onto `Driver::settled_sends` for the
     /// event loop to hand to `Executor::complete_send`. The queue
     /// carries successes as well as failures: what unites its entries is

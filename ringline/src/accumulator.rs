@@ -902,9 +902,13 @@ impl AccumulatorTable {
             acc.buf.extend_from_slice(data);
             note_copied(data.len());
         } else {
-            // Slow path: new data already present (cannot happen in the
-            // single-threaded runtime). Prepend by building a new buffer
-            // with remainder first.
+            // `buf` holds the remainder `unfreeze` merged above. The only
+            // caller, the io_uring forward's error path, takes this branch
+            // when the chunk it failed to send was shorter than the bytes
+            // `take_frozen` returned and it put the rest back. Build a new
+            // buffer with the chunk first, copying the chunk and the
+            // remainder (`unfreeze` has already copied the remainder once
+            // while the chunk shared its allocation).
             let mut new_buf = BytesMut::with_capacity(data.len() + acc.buf.len());
             new_buf.extend_from_slice(data);
             new_buf.extend_from_slice(&acc.buf);

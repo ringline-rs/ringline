@@ -635,9 +635,10 @@ fn fold_outcome(last: DriveOutcome, next: DriveOutcome) -> DriveOutcome {
 /// Append received ciphertext and drive the state machine over it.
 ///
 /// `ciphertext` is chunked at [`MAX_SINGLE_APPEND`]: `CiphertextBuf::append`
-/// `debug_assert`s that bound (silent in release). On io_uring the receive
-/// path does not come here: it receives into the buffer
-/// ([`UnbufferedConn::arm_recv`]) and calls [`drive`].
+/// `debug_assert`s that bound (silent in release). Neither driver's receive
+/// path comes here with ciphertext: each receives into the buffer
+/// ([`UnbufferedConn::arm_recv`]) and calls [`drive`]. The drivers call this
+/// with empty `ciphertext` to flush; tests pass ciphertext.
 ///
 /// `append` is all-or-nothing and returns `WouldBlock` when the buffer holds
 /// only live data. That is backpressure, not an error: drive first (which
