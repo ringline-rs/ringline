@@ -21,8 +21,9 @@
 //!   (contract 4).
 //! - `Writable`: a `POLL` for `POLLOUT`. ring2's `POLL` reports an error
 //!   only as `POLLERR`, with no errno. Ringkern sets `POLLERR` on a stream
-//!   socket that is not listening only when the connection was reset, never
-//!   connected, or its TIME-WAIT expired (smoltcp's `Closed` state does not
+//!   socket that is not listening only when the connection was reset
+//!   (received, sent, or after a retransmission timeout), never connected,
+//!   or its TIME-WAIT expired (smoltcp's `Closed` state does not
 //!   tell them apart; `tcp::Socket::ring_poll`). The driver arms `Writable`
 //!   only after its connect completes, so the backend completes it with
 //!   `-ECONNRESET` for `POLLERR`, with `-EPIPE` for `POLLHUP` without it,
@@ -197,8 +198,9 @@ impl Ring2Sys for Kernel {
 
 /// The `Writable` result for the events a `POLL` for `POLLOUT` completed
 /// with: `-ECONNRESET` for `POLLERR`, which Ringkern sets on a stream socket
-/// that is not listening only when the connection was reset, never
-/// connected, or its TIME-WAIT expired; `-EPIPE` for `POLLHUP`; 0 for
+/// that is not listening only when the connection was reset (received,
+/// sent, or after a retransmission timeout), never connected, or its
+/// TIME-WAIT expired; `-EPIPE` for `POLLHUP`; 0 for
 /// `POLLOUT`.
 pub(crate) fn writable_result(events: u32) -> i32 {
     if events & RING2_POLLERR != 0 {
@@ -350,9 +352,11 @@ impl<S: Ring2Sys> RingkernBackend<S> {
     /// Ringkern requires a registered region to stay mapped until the ring
     /// closes, and the ring stays open while a `WakeHandle` clone does,
     /// which can be after the runtime has dropped. The kernel uses a region
-    /// only for an operation naming it, and none is in flight after the
-    /// worker's `drain`, so the region's `MemoryRegion` contract (mapped
-    /// until the runtime drops) is enough.
+    /// only for an operation naming it, and none is in flight after a
+    /// `drain` that returns 0, so the region's `MemoryRegion` contract
+    /// (mapped until the runtime drops) is enough then. An operation `drain`
+    /// leaves outstanding can still transfer into its region after the
+    /// runtime drops, as it can into its buffer (contract 8).
     pub(crate) fn with_regions(
         limits: &Limits,
         regions: &[crate::buffer::fixed::MemoryRegion],
@@ -400,7 +404,8 @@ impl<S: Ring2Sys> RingkernBackend<S> {
     }
 
     /// The ring2 region for a transfer of `len` bytes at `buf` in `region`:
-    /// its id when `region` was registered at setup, the transfer lies
+    /// its id when `region` is registered with the ring (at setup or by
+    /// `Runtime::register_region`), the transfer lies
     /// inside it and `buf` is 4-byte aligned, as ring2 requires; otherwise
     /// 0, the bounce buffer.
     fn ring_region(&self, region: RegionId, buf: usize, len: u32) -> u16 {
@@ -1038,6 +1043,7 @@ mod tests {
     use std::os::unix::net::UnixStream;
 
     use super::*;
+    use crate::sys::{RING2_F_EOF, RING2_F_MORE};
 
     /// The scripted ring's state, per test thread.
     #[derive(Default)]
@@ -1473,6 +1479,80 @@ mod tests {
         script(first, 8, 0);
         assert_eq!(poll(&mut b), vec![c(0, 8)]);
         assert_eq!(fake(|s| s.submitted.len()), 3, "the third went in");
+        finish(b);
+    }
+
+    /// A `Close` waits in the backend's queue behind the operations
+    /// submitted before it, as they do behind each other: in the ring ahead
+    /// of a queued operation on its descriptor, it would remove the
+    /// descriptor first and fail that operation with `-EBADF`.
+    #[test]
+    fn a_close_waits_in_the_queue_behind_earlier_operations() {
+        let mut bufs = [[0u8; 8]; 2];
+        let mut b = B::setup(&limits(1)).unwrap();
+        let a = stream(&mut b);
+        let s = stream(&mut b);
+        for (i, (fd, buf)) in [a, s].iter().zip(bufs.iter_mut()).enumerate() {
+            let recv = Op::Recv {
+                fd: *fd,
+                buf: buf.as_mut_ptr(),
+                len: 8,
+            };
+            // SAFETY: `bufs` outlives the backend.
+            unsafe { b.submit(recv, i as u64 + 1).unwrap() };
+        }
+        // SAFETY: names no memory.
+        unsafe {
+            b.submit(
+                Op::Close {
+                    fd: s,
+                    reset: false,
+                },
+                3,
+            )
+            .unwrap()
+        };
+        let opcodes = || fake(|s| s.submitted.iter().map(|q| q.opcode).collect::<Vec<_>>());
+        poll(&mut b);
+        assert_eq!(opcodes(), vec![RING2_OP_RECV]);
+        script(fake(|s| s.submitted[0].user_data), 8, 0);
+        assert_eq!(poll(&mut b), vec![c(1, 8)]);
+        assert_eq!(opcodes(), vec![RING2_OP_RECV, RING2_OP_RECV]);
+        script(fake(|s| s.submitted[1].user_data), 8, 0);
+        assert_eq!(poll(&mut b), vec![c(2, 8)]);
+        assert_eq!(
+            opcodes(),
+            vec![RING2_OP_RECV, RING2_OP_RECV, RING2_OP_CLOSE]
+        );
+        script(ring_ud(RING2_OP_CLOSE), 0, 0);
+        assert_eq!(poll(&mut b), vec![c(3, 0)]);
+        finish(b);
+    }
+
+    /// A `Recv`'s final completion keeps ring2's `F_MORE` and `F_EOF`
+    /// (`Caps::RECV_HINTS`).
+    #[test]
+    fn recv_hints_pass_through() {
+        let mut buf = [0u8; 8];
+        let mut b = B::setup(&limits(4)).unwrap();
+        let fd = stream(&mut b);
+        let recv = Op::Recv {
+            fd,
+            buf: buf.as_mut_ptr(),
+            len: 8,
+        };
+        // SAFETY: `buf` outlives the backend.
+        unsafe { b.submit(recv, 7).unwrap() };
+        poll(&mut b);
+        script(ring_ud(RING2_OP_RECV), 8, RING2_F_MORE | RING2_F_EOF);
+        assert_eq!(
+            poll(&mut b),
+            vec![Completion {
+                user_data: 7,
+                result: 8,
+                flags: F_MORE | F_EOF
+            }]
+        );
         finish(b);
     }
 

@@ -165,7 +165,9 @@
 //! `register_region` returns the error. Each worker's ring has a slot for
 //! every operation the worker can have in flight: 7 per connection in
 //! [`ConfigBuilder::max_connections`], plus each enabled fs and direct I/O
-//! subsystem's commands in flight and two per file, up to 262,144. Ringkern
+//! subsystem's commands in flight and two per file, up to 262,144; beyond
+//! that, operations wait in the backend in submission order until earlier
+//! ones complete. Ringkern
 //! allocates the slots' state when the ring is set up, so a worker's memory
 //! grows with `max_connections`. The build needs a Ringkern kernel built with
 //! its `ring2` and `nvme` features to link.

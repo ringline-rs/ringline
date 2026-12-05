@@ -54,7 +54,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   on the disk-I/O pool. Ringkern allocates each ring's slots when it is set
   up: 7 per connection in `max_connections`, plus each enabled fs and
   direct I/O subsystem's commands in flight and two per file, up to
-  262,144. A worker's memory therefore grows with `max_connections`; lower
+  262,144; beyond that, operations wait in the backend in submission order
+  until earlier ones complete. A worker's memory therefore grows with `max_connections`; lower
   it on a small VM. A build with the feature needs a Ringkern kernel built
   with its `ring2` and `nvme` features to link. Without the feature every
   build is unchanged.
