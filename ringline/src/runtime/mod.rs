@@ -2,8 +2,8 @@
 //!
 //! # Portability boundary
 //!
-//! This module, all of whose submodules are compiled for both the io_uring
-//! driver and the portable driver, includes:
+//! Every submodule is compiled for both the io_uring driver and the portable
+//! driver. The module includes:
 //!
 //! - `task` — `TaskSlab`, `TaskSlot` (slab of per-connection futures)
 //! - `waker` — `conn_waker()`, thread-local `READY_QUEUE`, cross-thread wake inboxes

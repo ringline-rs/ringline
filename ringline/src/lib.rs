@@ -135,11 +135,10 @@
 //! kernel or a seccomp profile refuses `io_uring_setup(2)`, naming the cause
 //! (for example the `kernel.io_uring_disabled` sysctl).
 //!
-//! mio backend (the portable driver): works on Linux and macOS; forced on
-//! Linux with the `force-mio` cargo feature (`--features ringline/force-mio` from a
-//! dependent crate). NVMe passthrough and zero-copy sends are not
-//! available. Filesystem and direct I/O operations run on a dedicated thread
-//! pool.
+//! mio backend (the portable driver): works on Linux and macOS; forced on Linux
+//! with the `force-mio` cargo feature (`--features ringline/force-mio` from a
+//! dependent crate). NVMe passthrough and zero-copy sends are not available.
+//! Filesystem and direct I/O operations run on a dedicated thread pool.
 //!
 //! The portable driver on io_uring: an opt-in, experimental build. On a
 //! Linux 6.8+ host, `RUSTFLAGS="--cfg ringline_uring_backend"` builds the
