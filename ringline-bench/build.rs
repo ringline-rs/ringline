@@ -12,8 +12,15 @@ fn main() {
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let force_mio = std::env::var("CARGO_FEATURE_FORCE_MIO").is_ok();
 
+    // `--cfg ringline_uring_backend` builds ringline's portable driver on
+    // io_uring instead of its io_uring driver (`uring_engine_only`).
+    let uring_backend = std::env::var_os("CARGO_CFG_RINGLINE_URING_BACKEND").is_some();
     if target_os == "linux" && !force_mio && kernel_version_sufficient() {
-        println!("cargo:rustc-cfg=has_io_uring");
+        if uring_backend {
+            println!("cargo:rustc-cfg=uring_engine_only");
+        } else {
+            println!("cargo:rustc-cfg=has_io_uring");
+        }
     }
 }
 

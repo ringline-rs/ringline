@@ -218,6 +218,10 @@ pub enum Backend {
     IoUring,
     /// mio backend (cross-platform fallback).
     Mio,
+    /// The portable driver on io_uring: the opt-in build with
+    /// `--cfg ringline_uring_backend` (Linux 6.8+). Experimental.
+    #[cfg(uring_engine_only)]
+    PortableIoUring,
 }
 
 impl std::fmt::Display for Backend {
@@ -225,6 +229,8 @@ impl std::fmt::Display for Backend {
         match self {
             Backend::IoUring => f.write_str("io_uring"),
             Backend::Mio => f.write_str("mio"),
+            #[cfg(uring_engine_only)]
+            Backend::PortableIoUring => f.write_str("portable-io_uring"),
         }
     }
 }
@@ -235,7 +241,11 @@ pub fn backend() -> Backend {
     {
         Backend::IoUring
     }
-    #[cfg(not(has_io_uring))]
+    #[cfg(uring_engine_only)]
+    {
+        Backend::PortableIoUring
+    }
+    #[cfg(not(any(has_io_uring, uring_engine_only)))]
     {
         Backend::Mio
     }
@@ -302,7 +312,13 @@ pub enum Capability {
 /// [`Backend`].
 pub fn supports(cap: Capability) -> bool {
     match cap {
-        Capability::UdpSendSlots | Capability::UdpRecvBufferRing => cfg!(has_io_uring),
+        // Properties of the io_uring driver's UDP path. The portable driver
+        // sends with a synchronous `send_to` and receives into its own
+        // buffer on every backend, io_uring included, so its build never
+        // reports them, even if `has_io_uring` were set beside it.
+        Capability::UdpSendSlots | Capability::UdpRecvBufferRing => {
+            cfg!(all(has_io_uring, not(uring_engine_only)))
+        }
     }
 }
 
