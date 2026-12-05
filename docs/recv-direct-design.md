@@ -848,8 +848,8 @@ hangup poll and park (decisions 15 to 17).
 1. The cause of `c`'s higher p99 at memcache 4 KiB depth 16, mixed depth 16,
    1 MiB idle and RESP 64 B (Evidence): a profile of the 4 KiB depth-16
    cell. One candidate is the submit round trip of arming a receive only
-   after the reader parks, which the multishot ring does not pay; I have not
-   checked it.
+   after the reader parks, which the multishot ring, removed since, did not
+   pay; I have not checked it.
 2. Accepted connections: measure whether the same decision holds for a
    server.
 3. mio: read plaintext connections into the accumulator (separate PR).
