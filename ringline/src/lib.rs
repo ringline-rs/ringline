@@ -150,6 +150,17 @@
 //! the thread pool. Launch checks the kernel version and `RLIMIT_MEMLOCK` as
 //! the io_uring driver does.
 //!
+//! The portable driver on Ringkern: an experimental build for Hermit
+//! unikernels on Ringkern, a Hermit fork. The `ringkern-backend` feature runs
+//! the portable driver on Ringkern's ring2 kernel ring in place of mio, and
+//! [`backend`] returns `Backend::Ringkern`. TCP sockets and reads, writes and
+//! flushes on the NVMe block device complete on one ring per worker. UDP is
+//! not supported: a UDP bind fails at launch with `Unsupported`.
+//! [`Runtime::register_region`] registers a region with each worker's ring,
+//! and a direct I/O read or write from a buffer in it transfers without the
+//! kernel driver's bounce buffer. The build needs a Ringkern kernel built
+//! with its `ring2` and `nvme` features to link.
+//!
 //! In this crate's documentation, "on io_uring", "the io_uring backend" and
 //! "io_uring only" mean the io_uring driver, the default Linux build; a
 //! statement made for it says nothing about the `ringline_uring_backend`
@@ -157,7 +168,8 @@
 //! build too. A statement that holds only where the portable driver runs on
 //! mio itself (one about mio's readiness polling, or the system calls it
 //! makes) names the `ringline_uring_backend` build as an exception or
-//! describes it separately.
+//! describes it separately, and so does a statement that does not hold on
+//! the Ringkern build.
 
 // A stub-engine build (`RINGLINE_STUB_ENGINE=1`) only checks that the
 // driver compiles without `UringEngine`; nothing reads the operations it

@@ -369,7 +369,11 @@ impl Runtime {
     ///   total the rings need with this one.
     /// - `io::ErrorKind::Other` if a worker has exited. The slot is not
     ///   reused, so each such failure leaves one fewer free slot.
-    /// - On the mio backend: always returns `io::ErrorKind::Unsupported`.
+    /// - On the mio backend: always returns `io::ErrorKind::Unsupported`,
+    ///   except on Hermit with the `ringkern-backend` feature, where each
+    ///   worker registers the region with its ring2 ring for direct I/O
+    ///   reads and writes, and the first error a worker's ring reports is
+    ///   returned.
     ///
     /// # Caller contract
     ///
@@ -434,7 +438,11 @@ impl Runtime {
     /// submitted after the slot is cleared fails with `EFAULT`, and the
     /// connection closes.
     ///
-    /// On the mio backend, always returns `io::ErrorKind::Unsupported`.
+    /// On the mio backend, always returns `io::ErrorKind::Unsupported`,
+    /// except on Hermit with the `ringkern-backend` feature, where no later
+    /// operation names the region. Ringkern keeps each registration's page
+    /// list until the worker's ring closes, so a worker can make at most
+    /// 65,535 registrations in its life.
     pub fn unregister_region(&self, id: crate::buffer::fixed::RegionId) -> io::Result<()> {
         ActiveDriver::unregister_region(&self.region_registrar, id)
     }
