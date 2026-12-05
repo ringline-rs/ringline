@@ -52,11 +52,12 @@
 //!   `WRITE` and `FLUSH`. The portable driver sends `Fsync` to the disk-I/O
 //!   pool, so `FLUSH` is used only by a caller of the trait. The regions in
 //!   `Config::registered_regions` are registered with the ring at setup
-//!   ([`RingkernBackend::for_worker`]), and a `Read` or `Write` that names
-//!   one, with a buffer inside it at a 4-byte aligned address, transfers to
-//!   or from it directly; any other runs through the kernel driver's bounce
-//!   buffer. `Runtime::register_region` stays unsupported on the portable
-//!   driver, so a region registered after launch is not registered here.
+//!   ([`RingkernBackend::with_regions`]), and so is each region
+//!   `Runtime::register_region` adds. A `Read` or `Write` from a buffer that
+//!   names one (`IoBuf::region`), inside it at a 4-byte aligned address,
+//!   transfers to or from it directly; any other runs through the kernel
+//!   driver's bounce buffer. No buffer of the driver's own takes part in a
+//!   file operation, so only a caller's buffer can name a region.
 //! - `Cancel`: ring2's `CANCEL` of the target. ring2 answers `-EALREADY`
 //!   for an NVMe operation already in the device, which then completes
 //!   normally; the contract has the `Cancel` complete with 0 for a target
@@ -352,18 +353,44 @@ impl<S: Ring2Sys> RingkernBackend<S> {
     ) -> io::Result<Self> {
         let mut b = Self::setup(limits)?;
         for (slot, region) in regions.iter().enumerate() {
-            // SAFETY: see above.
-            let id = unsafe { S::register(b.ring.0.as_raw_fd(), region.ptr(), region.len()) };
-            let entry = match id {
-                Ok(id) => Some((id, region.ptr() as usize, region.len())),
-                Err(e) => {
-                    log::warn!("ring2 refused registered region {slot}: {e}");
-                    None
-                }
-            };
-            b.regions.push(entry);
+            if let Err(e) = b.register_region(slot as u16, region) {
+                log::warn!("ring2 refused registered region {slot}: {e}");
+            }
         }
         Ok(b)
+    }
+
+    /// Register `region` with the ring as `RegionId(slot)`, for
+    /// `Config::registered_regions` and `Runtime::register_region`. The
+    /// caller keeps the memory mapped until it unregisters the slot or the
+    /// runtime has shut down (`MemoryRegion`'s contract); see
+    /// [`with_regions`](Self::with_regions) for why that is enough.
+    pub(crate) fn register_region(
+        &mut self,
+        slot: u16,
+        region: &crate::buffer::fixed::MemoryRegion,
+    ) -> io::Result<()> {
+        // SAFETY: see above.
+        let id = unsafe { S::register(self.ring.0.as_raw_fd(), region.ptr(), region.len()) }?;
+        let slot = usize::from(slot);
+        if self.regions.len() <= slot {
+            self.regions.resize(slot + 1, None);
+        }
+        self.regions[slot] = Some((id, region.ptr() as usize, region.len()));
+        Ok(())
+    }
+
+    /// Stop naming `RegionId(slot)` in operations. ring2 has no unregister:
+    /// the kernel keeps the region's page list until the ring closes and
+    /// uses it only for an operation naming its ring2 id, which no later
+    /// operation does. Each registration takes one of ring2's 65,535 region
+    /// ids for the ring's life, so a worker that registers more than that,
+    /// counting re-registrations, gets `ENOSPC`.
+    #[cfg_attr(test, allow(dead_code))]
+    pub(crate) fn unregister_region(&mut self, slot: u16) {
+        if let Some(r) = self.regions.get_mut(usize::from(slot)) {
+            *r = None;
+        }
     }
 
     /// The ring2 region for a transfer of `len` bytes at `buf` in `region`:
@@ -378,7 +405,11 @@ impl<S: Ring2Sys> RingkernBackend<S> {
             && buf
                 .checked_add(len as usize)
                 .is_some_and(|end| end <= base + size);
-        if inside && buf.is_multiple_of(4) { *id } else { 0 }
+        if inside && buf.is_multiple_of(4) {
+            *id
+        } else {
+            0
+        }
     }
 
     /// A UDP socket's pending error. No UDP socket is ever registered here.
@@ -539,17 +570,45 @@ impl<S: Ring2Sys> RingkernBackend<S> {
                     && let Some((_, r)) = e.close.as_mut()
                 {
                     *r = Some(cqe.result);
+                    if e.ops > 0 {
+                        log::debug!(
+                            "ring2: Close of descriptor {fd} held behind {} operations",
+                            e.ops
+                        );
+                    }
                 }
                 self.finish_close(fd);
                 return;
             }
             Kind::Recv => (cqe.result, cqe.flags & (F_MORE | F_EOF)),
             Kind::Send => (cqe.result, cqe.flags & F_WAITED),
-            Kind::Writable if cqe.result >= 0 => (writable_result(cqe.result as u32), 0),
+            Kind::Writable if cqe.result >= 0 => {
+                let result = writable_result(cqe.result as u32);
+                if result < 0 {
+                    log::debug!("ring2: POLL events {:#x}: Writable {result}", cqe.result);
+                }
+                (result, 0)
+            }
             Kind::Hangup if cqe.result >= 0 => (hangup_result(cqe.result as u32), 0),
-            Kind::Cancel => (cancel_result(cqe.result), 0),
+            Kind::Cancel => {
+                if cqe.result == -libc::EALREADY {
+                    log::debug!("ring2: CANCEL -EALREADY (target in the device): Cancel 0");
+                }
+                (cancel_result(cqe.result), 0)
+            }
             Kind::File => {
                 self.file_ops.remove(&user_data);
+                if self
+                    .fds
+                    .get(fd as usize)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|e| e.close.is_some())
+                {
+                    log::debug!(
+                        "ring2: file operation on closing descriptor {fd}: result {}",
+                        cqe.result
+                    );
+                }
                 (cqe.result, 0)
             }
             Kind::Writable | Kind::Hangup | Kind::Plain => (cqe.result, 0),

@@ -1,6 +1,6 @@
 //! The portable driver's launch steps and region operations
-//! ([`DriverLaunch`]). It has no fixed-buffer sends and no registered
-//! regions. On `MioBackend` it has no kernel floor and nothing charged to
+//! ([`DriverLaunch`]). It has no fixed-buffer sends, and registered regions
+//! only on the Ringkern backend, for NVMe transfers. On `MioBackend` it has no kernel floor and nothing charged to
 //! `RLIMIT_MEMLOCK`; on `UringBackend` (`uring_engine_only`) it has the
 //! io_uring driver's floor and memlock check, since each worker's ring is
 //! charged the same way.
@@ -71,9 +71,14 @@ impl DriverLaunch for Driver {
         blocking_pool: Option<std::sync::Arc<crate::blocking::BlockingPool>>,
         region_rx: crate::region_registry::RegionControlRx,
     ) -> Result<AsyncEventLoop<A>, crate::error::Error> {
+        #[cfg(not(all(target_os = "hermit", feature = "ringkern-backend")))]
         drop(region_rx);
         drop(park_rx);
-        AsyncEventLoop::new(
+        #[cfg_attr(
+            not(all(target_os = "hermit", feature = "ringkern-backend")),
+            allow(unused_mut)
+        )]
+        let mut event_loop = AsyncEventLoop::new(
             config,
             handler,
             accept_rx,
@@ -89,9 +94,24 @@ impl DriverLaunch for Driver {
             blocking_tx,
             blocking_pool,
         )
-        .map_err(crate::error::Error::Io)
+        .map_err(crate::error::Error::Io)?;
+        #[cfg(all(target_os = "hermit", feature = "ringkern-backend"))]
+        event_loop.set_region_rx(region_rx);
+        Ok(event_loop)
     }
 
+    /// On the Ringkern backend each worker registers the region with its
+    /// ring, for NVMe reads and writes without the bounce buffer.
+    #[cfg(all(target_os = "hermit", feature = "ringkern-backend"))]
+    fn register_region(
+        registrar: &crate::region_registry::RegionRegistrar,
+        _fixed_buffer_sends: bool,
+        region: crate::buffer::fixed::MemoryRegion,
+    ) -> io::Result<crate::buffer::fixed::RegionId> {
+        registrar.register(region)
+    }
+
+    #[cfg(not(all(target_os = "hermit", feature = "ringkern-backend")))]
     fn register_region(
         _registrar: &crate::region_registry::RegionRegistrar,
         _fixed_buffer_sends: bool,
@@ -115,6 +135,15 @@ impl DriverLaunch for Driver {
         None
     }
 
+    #[cfg(all(target_os = "hermit", feature = "ringkern-backend"))]
+    fn unregister_region(
+        registrar: &crate::region_registry::RegionRegistrar,
+        id: crate::buffer::fixed::RegionId,
+    ) -> io::Result<()> {
+        registrar.unregister(id)
+    }
+
+    #[cfg(not(all(target_os = "hermit", feature = "ringkern-backend")))]
     fn unregister_region(
         _registrar: &crate::region_registry::RegionRegistrar,
         _id: crate::buffer::fixed::RegionId,
