@@ -18,7 +18,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use futures_util::FutureExt;
-use ringline::{AsyncEventHandler, Config, Connection, ParseResult, RinglineBuilder, UdpSendError};
+use ringline::{
+    AsyncEventHandler, Capability, Config, Connection, ParseResult, RinglineBuilder, UdpSendError,
+};
 
 // ── Helpers ────────────────────────────────────────────────────────────
 
@@ -768,10 +770,11 @@ impl AsyncEventHandler for SendStress {
 
 #[test]
 fn udp_send_ready_unblocks_after_exhaustion() {
-    // io_uring backend only — on mio the send is synchronous and PoolExhausted
-    // means WouldBlock from the kernel, which only triggers under very
-    // different conditions and isn't a meaningful exercise of `send_ready`.
-    if ringline::backend() != ringline::Backend::IoUring {
+    // Without send slots the send is synchronous and PoolExhausted means
+    // WouldBlock from the kernel, which only triggers under very different
+    // conditions and isn't a meaningful exercise of `send_ready`.
+    if !ringline::supports(Capability::UdpSendSlots) {
+        eprintln!("skipped: needs Capability::UdpSendSlots");
         return;
     }
     let _guard = UDP_SLOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -916,12 +919,13 @@ impl AsyncEventHandler for OversizedSend {
 
 #[test]
 fn udp_oversized_send_does_not_corrupt_state() {
-    // Only the io_uring backend funnels sends through `send_copy_pool`,
-    // where oversize datagrams hit the slot-size limit and need an
-    // explicit rejection. The mio backend hands the buffer straight to
-    // the kernel, which happily accepts datagrams up to ~65 KiB on
-    // loopback, so this scenario doesn't apply there.
-    if ringline::backend() != ringline::Backend::IoUring {
+    // Only a backend with send slots funnels sends through
+    // `send_copy_pool`, where oversize datagrams hit the slot-size limit
+    // and need an explicit rejection. Without them the buffer goes straight
+    // to the kernel, which accepts datagrams up to ~65 KiB on loopback, so
+    // this scenario doesn't apply there.
+    if !ringline::supports(Capability::UdpSendSlots) {
+        eprintln!("skipped: needs Capability::UdpSendSlots");
         return;
     }
     let _guard = UDP_SLOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1022,10 +1026,10 @@ impl AsyncEventHandler for CountingEcho {
 
 #[test]
 fn udp_truncated_datagram_recoverable() {
-    if ringline::backend() != ringline::Backend::IoUring {
-        // Only the io_uring backend uses a fixed-size provided buffer per
-        // datagram. mio's recv path uses a 64KiB stack buffer that always
-        // fits the payload, so there's nothing to truncate.
+    if !ringline::supports(Capability::UdpRecvBufferRing) {
+        // Without a buffer ring each receive reads into a 64 KiB buffer
+        // that always fits the payload, so there's nothing to truncate.
+        eprintln!("skipped: needs Capability::UdpRecvBufferRing");
         return;
     }
     let _guard = UDP_SLOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1700,8 +1704,9 @@ impl AsyncEventHandler for ConcurrentSenders {
 
 #[test]
 fn udp_concurrent_inflight_sends_recycle_slots() {
-    if ringline::backend() != ringline::Backend::IoUring {
-        // mio's send is synchronous; there's no slot ring to recycle.
+    if !ringline::supports(Capability::UdpSendSlots) {
+        // The send is synchronous; there's no slot ring to recycle.
+        eprintln!("skipped: needs Capability::UdpSendSlots");
         return;
     }
     let _guard = UDP_SLOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1869,9 +1874,10 @@ impl AsyncEventHandler for BlockedThenEcho {
 
 #[test]
 fn udp_recv_ring_exhaustion_under_burst() {
-    if ringline::backend() != ringline::Backend::IoUring {
-        // mio's recv path uses a 64 KiB stack buffer per call; there's
-        // no buffer ring to exhaust.
+    if !ringline::supports(Capability::UdpRecvBufferRing) {
+        // Each receive reads into a 64 KiB buffer; there's no buffer ring
+        // to exhaust.
+        eprintln!("skipped: needs Capability::UdpRecvBufferRing");
         return;
     }
     let _guard = UDP_SLOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -2506,12 +2512,17 @@ fn udp_recv_batch_timed_captures_arrival_before_callback() {
     // RTT estimation. saturating_duration_since returns Duration::ZERO
     // if recv_at were somehow in the future; that would still pass
     // this check but the next assertion catches it: we expect at
-    // least one non-zero delta on a real io_uring run because the
-    // driver captures the timestamp strictly earlier than we observe
-    // it in user code. (On mio the delta is generally near-zero;
-    // accept that path too.)
+    // least one non-zero delta on the io_uring backend, because its
+    // `drain_completions` stamps every UDP receive completion of a batch
+    // with one `Instant`, taken before the batch is reaped, strictly
+    // earlier than we observe it in user code. (The mio backend stamps each
+    // datagram as it completes and the delta is generally near-zero; accept
+    // that path too.) This checks one driver's event loop rather than a
+    // capability, so it compares `backend()`.
     let nonzero = deltas.iter().filter(|d| !d.is_zero()).count();
-    if ringline::backend() == ringline::Backend::IoUring {
+    let strict = ringline::backend() == ringline::Backend::IoUring;
+    eprintln!("strict recv_at check: {strict}");
+    if strict {
         assert!(
             nonzero > 0,
             "io_uring backend should produce at least one strictly positive recv_at→callback delta; deltas={deltas:?}"

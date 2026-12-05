@@ -1,0 +1,140 @@
+# RINGLINE-18: io_uring UDP shutdown (PL3), deferred send errors (L13),
+# SO_REUSEPORT result (L16) and the two UDP CQE unit tests (F25). Runs the new
+# tests with output, then one mutation per fix, each predicted to fail the
+# named test, then clippy on both backends and the stub engine, and the full
+# lib and integration suites.
+#
+#   git diff <merge-base>..HEAD > change.patch
+#   systemslab artifact upload change.patch --context "$CTX"
+#   systemslab submit experiments/udp-shutdown-errors-verify.toml --context "$CTX" \
+#     -p ref=<merge-base on {repo}> -p patch_artifact=<artifact id>
+
+name = "udp shutdown and send errors on {image}"
+
+
+[params]
+image = "debian-13-6.12"
+ref = "ece6f6a9"
+repo = "https://github.com/brayniac/ringline"
+patch_artifact = "set-me"
+
+[[jobs]]
+name = "vm"
+tags = ["validation"]
+
+[[jobs.steps]]
+uses = "anvil-vm"
+
+[jobs.steps.with]
+shape = "z4.c"
+image = "{image}"
+slots = 1
+memory_gib = 16
+ports = 0
+gpu = false
+boot_timeout = 600
+payload_timeout = 5400
+upload = false
+inputs = [{ artifact = "{patch_artifact}", name = "change.patch", dest = "/home/anvil" }]
+artifacts = ["/home/anvil/run.log", "/home/anvil/mut.out", "/home/anvil/lib.out", "/home/anvil/int.out", "/home/anvil/clippy.out"]
+payload = '''
+set -o pipefail
+echo 1 > /home/anvil/status
+{
+  cat /etc/anvil-instance.json 2>/dev/null; echo
+  echo "== guest =="; uname -r; nproc; grep PRETTY /etc/os-release
+  if ! command -v cc >/dev/null || ! command -v git >/dev/null; then
+    sudo apt-get update -qq
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential git curl >/dev/null
+  fi
+  if ! command -v cargo >/dev/null; then
+    curl -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal -c clippy
+    . "$HOME/.cargo/env"
+  fi
+  rustup component add clippy >/dev/null 2>&1
+  rustc -V
+  sysctl kernel.io_uring_disabled 2>/dev/null
+  # A test binary needs a generous RLIMIT_NOFILE, and on kernels that charge
+  # rings to RLIMIT_MEMLOCK the default 8 MiB is too low (CLAUDE.md). This
+  # group is a subshell of the pipeline, so raise its limits, not $$.
+  sudo prlimit --pid $BASHPID --memlock=unlimited:unlimited --nofile=65536:65536 || exit 1
+  ulimit -n; ulimit -l
+  git clone -q {repo} "$HOME/src" || { echo "CLONE FAILED"; exit 1; }
+  cd "$HOME/src" && git checkout -q {ref} || { echo "CHECKOUT FAILED"; exit 1; }
+  git log --oneline -1
+  sha256sum /home/anvil/change.patch
+  if [ -s /home/anvil/change.patch ]; then
+    git apply /home/anvil/change.patch || { echo "PATCH FAILED"; exit 1; }
+  fi
+  git status --short
+  # A mio build would not run the code under test.
+  cargo build --locked -q -p ringline-bench --bin bench-server || { echo "BUILD FAILED"; exit 1; }
+  backend=$(./target/debug/bench-server --print-backend)
+  echo "backend=$backend"
+  [ "$backend" = "io_uring" ] || { echo "BACKEND MISMATCH"; exit 1; }
+
+  e=ringline/src/backend/uring/event_loop.rs
+  d=ringline/src/backend/uring/driver.rs
+  NEW="shutdown_waits_for_an_in_flight_udp_send shutdown_cancels_the_udp_multishot_receive shutdown_releases_a_udp_resend_waiting_for_a_push a_failed_udp_send_is_reported_by_the_next_send_to_or_take_error a_udp_send_error_is_stored_only_for_the_final_attempt an_oversized_udp_datagram_is_refused_with_emsgsize handle_send_msg_udp_ set_reuseport_reports_a_failure udp_max_payload_by_family sent_again a_refused_udp_resend_is_retried"
+  cargo test --locked -p ringline --lib -- $NEW 2>&1 | grep -E "^test |test result|panicked"
+  cargo test --locked -p ringline --test udp_send_errors -- --nocapture 2>&1 | grep -E "^test |test result|panicked|left|right"
+  cargo test --locked -p ringline --test udp -- shutdown 2>&1 | grep -E "^test |test result|panicked"
+  # mutate NAME FILE KIND EXPR TEST...: apply a sed (KIND=sed) or perl -0 (KIND=perl)
+  # expression to FILE, run the named tests, print each test's line, restore.
+  mutate() {
+    local name=$1 file=$2 kind=$3 expr=$4; shift 4
+    cp $file /tmp/mut.orig
+    if [ "$kind" = sed ]; then sed -i "$expr" $file; else perl -0pi -e "$expr" $file; fi
+    if cmp -s $file /tmp/mut.orig; then echo "RESULT mutation=$name APPLIED_NOTHING"; cp /tmp/mut.orig $file; return; fi
+    echo "== mutation $name ==" >> /home/anvil/mut.out
+    if [ "$1" = "--int" ]; then shift
+      timeout 900 cargo test --locked -p ringline --test "$1" -- --nocapture >> /home/anvil/mut.out 2>&1
+    else
+      timeout 900 cargo test --locked -p ringline --lib -- "$@" >> /home/anvil/mut.out 2>&1
+    fi
+    echo "RESULT mutation=$name rc=$?"
+    cp /tmp/mut.orig $file
+  }
+  : > /home/anvil/mut.out
+  # M1 PL3: the exit loop does not wait for UDP operations.
+  mutate M1 $d sed 's/^                \&\& !self.udp_ops_in_flight()$/                \&\& true/' shutdown_waits_for_an_in_flight_udp_send shutdown_cancels_the_udp_multishot_receive
+  # M2 PL3: no cancel of the UDP sockets' requests. Predicted: the receive test fails after the 10 s bound.
+  mutate M2 $d sed 's/^                \&\& self.ring.submit_cancel_all(sock.fd_index).is_err()$/                \&\& false/' shutdown_cancels_the_udp_multishot_receive
+  # M3 PL3: a resend waiting for a push is not released.
+  mutate M3 $d perl 's/(for ud in std::mem::take\(&mut self.udp_resend_retries\) \{\n\s*)self.release_udp_send_at_shutdown\(ud\);/$1let _ = ud;/' shutdown_releases_a_udp_resend_waiting_for_a_push
+  # M4 PL3: no shutdown arm for UDP sends.
+  mutate M4 $d sed 's/^            OpTag::SendUdp | OpTag::SendMsgUdp => self.release_udp_send_at_shutdown(ud),$//' shutdown_waits_for_an_in_flight_udp_send
+  # M5 L13: a failed completion stores nothing.
+  mutate M5 $e sed 's/^            self.driver.store_udp_send_error(udp_index, -result);$//' a_failed_udp_send_is_reported_by_the_next_send_to_or_take_error a_udp_send_error_is_stored_only_for_the_final_attempt
+  mutate M5i $e sed 's/^            self.driver.store_udp_send_error(udp_index, -result);$//' --int udp_send_errors
+  # M6 L13: a failed send is counted in DATAGRAMS_SENT too.
+  mutate M6 $e sed 's/^            self.driver.store_udp_send_error(udp_index, -result);$/            self.driver.store_udp_send_error(udp_index, -result); metrics::UDP.increment(metrics::udp::DATAGRAMS_SENT);/' --int udp_send_errors
+  # M7 L13: an ECONNREFUSED that is being resent stores an error.
+  mutate M7 $e sed '/^            slot.resent = true;$/a\            self.driver.store_udp_send_error(udp_index, -result);' a_udp_send_error_is_stored_only_for_the_final_attempt
+  # M8 L13: no EMSGSIZE check at submit.
+  mutate M8 $d sed 's/^        if data.len() > udp_max_payload(&peer) {$/        if false \&\& data.len() > udp_max_payload(\&peer) {/' an_oversized_udp_datagram_is_refused_with_emsgsize
+  # M9 L16: set_reuseport ignores the setsockopt result.
+  mutate M9 $d perl 's/(fn set_reuseport.*?)if rc < 0 \{/$1if false \&\& rc < 0 {/s' set_reuseport_reports_a_failure
+  # M10 F25: a UDP send CQE does not release its pool slot.
+  mutate M10 $e perl 's/self.release_pool_slot\(pool_slot\);(\n\n        let mut slot_returned = false;)/let _ = pool_slot;$1/' handle_send_msg_udp_error_releases_pool_slot
+  # M11 F25: a UDP send CQE wakes no send_ready waiter.
+  mutate M11 $e sed 's/^            self.executor.wake_udp_send_ready(udp_index);$//' handle_send_msg_udp_wakes_send_ready_waiter
+  grep -E "^== mutation|^test .*(FAILED|ok)$|panicked" /home/anvil/mut.out | grep -v " ok$" | head -60
+  {
+    cargo clippy --locked --all-targets -- -D warnings; echo "clippy_uring rc=$?"
+    cargo clippy --locked --all-targets --features force-mio -- -D warnings; echo "clippy_mio rc=$?"
+    RINGLINE_STUB_ENGINE=1 cargo clippy --locked -p ringline -- -D warnings; echo "clippy_stub rc=$?"
+  } > /home/anvil/clippy.out 2>&1
+  grep -E "^error|rc=" /home/anvil/clippy.out
+  cargo test --locked -p ringline --lib > /home/anvil/lib.out 2>&1
+  lib_rc=$?
+  echo "RESULT lib_rc=$lib_rc"
+  cargo test --locked -p ringline --test '*' > /home/anvil/int.out 2>&1
+  int_rc=$?
+  echo "RESULT integration_rc=$int_rc"
+  grep -E "FAILED|panicked|left:|right:" /home/anvil/int.out | head -40
+  grep -E "FAILED|failed|test result|panicked" /home/anvil/lib.out | tail -10
+  [ $lib_rc -eq 0 ] && [ $int_rc -eq 0 ] && echo 0 > /home/anvil/status
+} 2>&1 | tee /home/anvil/run.log
+exit "$(cat /home/anvil/status)"
+'''

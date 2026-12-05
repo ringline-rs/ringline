@@ -5991,6 +5991,11 @@ impl UdpSocket {
     ) -> Result<(), crate::error::UdpSendError> {
         self.tx.send_to_gso(peer, data, segment_size)
     }
+
+    /// See [`UdpSendHalf::take_error`].
+    pub fn take_error(&self) -> io::Result<Option<io::Error>> {
+        self.tx.take_error()
+    }
 }
 
 impl UdpRecvHalf {
@@ -6119,9 +6124,9 @@ impl UdpSendHalf {
     /// [`crate::error::UdpSendError::PoolExhausted`], rather than busy-looping.
     /// On the io_uring backend the future suspends until a send completion on
     /// this socket frees a socket slot, or any send on the worker, TCP and TLS
-    /// included, returns a pool slot. On the mio backend sends are synchronous and this future is
-    /// always immediately ready — callers can still use it to stay
-    /// backend-agnostic.
+    /// included, returns a pool slot. On the mio backend sends are
+    /// synchronous; this future yields to the executor once and then
+    /// resolves, so callers can still use it to stay backend-agnostic.
     pub fn send_ready(&mut self) -> UdpSendReadyFuture<'_> {
         UdpSendReadyFuture {
             udp_index: self.udp_index,
@@ -6139,8 +6144,53 @@ impl UdpSendHalf {
     /// send, and `WouldBlock` is surfaced as
     /// [`crate::error::UdpSendError::PoolExhausted`] so callers have a single
     /// "try again later" branch on both backends.
+    ///
+    /// # Errors
+    ///
+    /// On the mio backend the call returns the error of its own send, or an
+    /// ICMP error the kernel has queued on a connected socket from an
+    /// earlier datagram (a send to the connected peer is sent again once
+    /// after an `ECONNREFUSED`).
+    ///
+    /// On the io_uring backend `Ok(())` means the send was submitted. A send
+    /// that then fails in the kernel is reported on a later call, and the
+    /// error is not tied to a datagram: the socket keeps the first such error
+    /// since the last report, and the next `send_to` or `send_to_gso` on the
+    /// socket returns it as [`UdpSendError::Io`](crate::error::UdpSendError::Io)
+    /// without sending its own datagram, as does
+    /// [`take_error`](Self::take_error). Either one clears it. A payload
+    /// longer than a UDP datagram can carry (65,507 bytes to an IPv4 or
+    /// IPv4-mapped IPv6 peer, 65,527 to another IPv6 peer) is refused at
+    /// once with `EMSGSIZE`, on both backends.
+    ///
+    /// The `ringline/udp` `op=datagrams_sent` metric counts a send once it
+    /// has succeeded: at completion on io_uring, at the call on mio.
+    ///
+    /// # Ordering
+    ///
+    /// On the io_uring backend, datagrams sent on one socket can leave, and
+    /// arrive, in a different order from the calls while the socket's send
+    /// buffer is full: sends in flight at once are not ordered with each
+    /// other. On a loopback interface with a rate-limiting qdisc and the
+    /// sender and receiver on one CPU, 3% to 12% of datagrams arrived behind
+    /// a later one. A send to the connected peer that is sent again after an
+    /// `ECONNREFUSED` can also arrive after later sends. The mio backend
+    /// sends during the call, in call order.
     pub fn send_to(&self, peer: SocketAddr, data: &[u8]) -> Result<(), crate::error::UdpSendError> {
         with_state(|driver, _executor| driver.udp_send(self.udp_index, peer, data, None))
+    }
+
+    /// Take the socket's pending send error, clearing it.
+    ///
+    /// On the io_uring backend this is the first error a send on this socket
+    /// completed with since the last report, which the next
+    /// [`send_to`](Self::send_to) would otherwise return. On the mio backend,
+    /// where sends return their own errors, it reads and clears the socket's
+    /// `SO_ERROR`, such as an ICMP error queued on a connected socket; the
+    /// worker's receive on the socket usually takes such an error first, so
+    /// there this usually returns `Ok(None)`. `Ok(None)` when there is none.
+    pub fn take_error(&self) -> io::Result<Option<io::Error>> {
+        with_state(|driver, _executor| driver.udp_take_error(self.udp_index))
     }
 
     /// Send `data` segmented into back-to-back `segment_size`-byte UDP
@@ -6166,6 +6216,12 @@ impl UdpSendHalf {
     ///   slot, or if `segment_size` is zero or larger than `data`.
     /// - `PoolExhausted` if no free slot is currently available — wait
     ///   on [`send_ready`](Self::send_ready) and retry.
+    /// - On io_uring, `Io(EMSGSIZE)` if `data` is longer than one UDP
+    ///   datagram can carry, and an earlier send's error, as
+    ///   [`send_to`](Self::send_to) describes.
+    ///
+    /// Sends on one socket are not ordered on io_uring while its send buffer
+    /// is full; see the Ordering section of [`send_to`](Self::send_to).
     pub fn send_to_gso(
         &self,
         peer: SocketAddr,

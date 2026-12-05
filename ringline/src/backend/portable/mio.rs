@@ -310,6 +310,9 @@ struct Slot {
     close: Option<(u64, bool)>,
     /// On `MioBackend::dirty`.
     dirty: bool,
+    /// On `MioBackend::backstop_list`. Kept across a close, since the
+    /// list entry outlives the slot's contents until the next walk.
+    in_backstop: bool,
     /// Bytes a staging `Hangup` read ([`HANGUP_STAGING`]).
     staged: Option<Staged>,
     /// File operations of this slot in Ringkern's completion ring. Its
@@ -350,6 +353,10 @@ pub(crate) struct MioBackend {
     /// ahead when a `Send` or `SendV` stops for room and none is set,
     /// cleared when it runs.
     send_backstop_at: Option<Instant>,
+    /// Slots whose front send-side operation stopped for room since the
+    /// backstop last ran. The walk re-checks each one, so an entry for a
+    /// slot that has since completed or closed is dropped there.
+    backstop_list: Vec<u32>,
 }
 
 fn errno() -> i32 {
@@ -633,7 +640,7 @@ impl MioBackend {
         self.dirty = dirty;
     }
 
-    /// Once the backstop's deadline has passed, mark every slot whose first
+    /// Once the backstop's deadline has passed, mark every listed slot whose first
     /// send-side operation is a `Send` or `SendV` waiting for room as
     /// writable, so that `advance_dirty` writes again. A retry that takes no
     /// byte and gets `EAGAIN` clears the flag, sets the next deadline and
@@ -644,8 +651,11 @@ impl MioBackend {
             _ => return,
         }
         self.send_backstop_at = None;
-        for slot in 0..self.slots.len() {
+        let mut list = std::mem::take(&mut self.backstop_list);
+        for &slot in &list {
+            let slot = slot as usize;
             let s = &mut self.slots[slot];
+            s.in_backstop = false;
             let waiting = s.sock.is_some()
                 && s.close.is_none()
                 && !s.writable
@@ -658,6 +668,10 @@ impl MioBackend {
                 self.mark_dirty(slot);
             }
         }
+        // A retry that stops for room again lists the slot again.
+        list.clear();
+        debug_assert!(self.backstop_list.is_empty());
+        self.backstop_list = list;
     }
 
     /// `timeout` bounded by the send backstop's deadline.
@@ -707,6 +721,7 @@ impl MioBackend {
         let registered = s.registered;
         *s = Slot {
             generation: s.generation,
+            in_backstop: s.in_backstop,
             ..Slot::default()
         };
         if let Some(mut sock) = sock {
@@ -914,6 +929,10 @@ impl MioBackend {
                         Some(result) => result,
                         None => {
                             p.waited = true;
+                            if !s.in_backstop {
+                                s.in_backstop = true;
+                                self.backstop_list.push(slot as u32);
+                            }
                             if self.send_backstop_at.is_none() {
                                 self.send_backstop_at =
                                     Some(Instant::now() + SEND_BACKSTOP_INTERVAL);
@@ -1246,6 +1265,35 @@ impl MioBackend {
     }
 }
 
+impl MioBackend {
+    /// Read and clear the pending error (`SO_ERROR`) of the socket `fd`.
+    pub(crate) fn take_socket_error(&self, fd: MioFd) -> io::Result<Option<io::Error>> {
+        let slot = self
+            .live_slot(fd)
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::EBADF))?;
+        let Some(sock) = &self.slots[slot].sock else {
+            return Err(io::Error::from_raw_os_error(libc::EBADF));
+        };
+        let fd = sock.raw();
+        let mut err: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: `err` and `len` outlive the call and `len` is `err`'s size.
+        let r = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_ERROR,
+                (&raw mut err).cast(),
+                &mut len,
+            )
+        };
+        if r < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok((err != 0).then(|| io::Error::from_raw_os_error(err)))
+    }
+}
+
 impl CompletionBackend for MioBackend {
     type Fd = MioFd;
     type Waker = MioWaker;
@@ -1286,6 +1334,7 @@ impl CompletionBackend for MioBackend {
             skipped_poll: false,
             iov_scratch: Vec::new(),
             send_backstop_at: None,
+            backstop_list: Vec::new(),
         })
     }
 
@@ -2347,6 +2396,82 @@ mod tests {
         finish(b, &mut out);
     }
 
+    /// The backstop list holds a slot while its send waits for room, once,
+    /// and is empty after the send completes and the backstop runs.
+    #[test]
+    fn the_backstop_list_holds_only_waiting_slots() {
+        let data = vec![5u8; 8 * 1024 * 1024];
+        let mut out = Vec::new();
+        let mut b = MioBackend::setup(&limits()).unwrap();
+        let (ours, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        ours.set_nonblocking(true).unwrap();
+        let (idle, _idle_peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        idle.set_nonblocking(true).unwrap();
+        let _idle_fd = b.register(OwnedFd::from(idle), FdKind::Stream).unwrap();
+        let fd = b.register(OwnedFd::from(ours), FdKind::Stream).unwrap();
+        assert!(b.backstop_list.is_empty());
+        // SAFETY: `data` outlives the backend, which is drained below.
+        unsafe {
+            b.submit(
+                Op::Send {
+                    fd,
+                    buf: data.as_ptr(),
+                    len: data.len() as u32,
+                },
+                1,
+            )
+            .unwrap();
+        }
+        for _ in 0..5 {
+            b.wait(&mut out, Some(Duration::from_millis(5))).unwrap();
+        }
+        assert_eq!(b.backstop_list.len(), 1, "only the waiting slot is listed");
+        // A second stop before the backstop runs: the retry gets `EAGAIN`
+        // again, and the slot stays listed once.
+        let i = fd.slot as usize;
+        b.slots[i].writable = true;
+        b.mark_dirty(i);
+        b.wait(&mut out, Some(Duration::from_millis(5))).unwrap();
+        assert!(!b.slots[i].writable, "the retry did not stop for room");
+        assert_eq!(
+            b.backstop_list.len(),
+            1,
+            "a second stop listed the slot twice"
+        );
+        // Still waiting after a backstop run: the walk ran (it moved the
+        // deadline), and the retry listed the slot once.
+        let before = b.send_backstop_at.expect("a deadline is set");
+        let end = Instant::now() + Duration::from_secs(5);
+        while b.send_backstop_at == Some(before) && Instant::now() < end {
+            b.wait(&mut out, Some(Duration::from_secs(5))).unwrap();
+        }
+        assert!(b.send_backstop_at.expect("a deadline is set") > before);
+        assert_eq!(b.backstop_list.len(), 1);
+        // Drain the peer so the send completes.
+        peer.set_nonblocking(true).unwrap();
+        let mut sink = vec![0u8; 1 << 20];
+        let end = Instant::now() + Duration::from_secs(20);
+        while !has(&out, 1) && Instant::now() < end {
+            loop {
+                match std::io::Read::read(&mut &peer, &mut sink) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+            b.wait(&mut out, Some(Duration::from_millis(20))).unwrap();
+        }
+        assert!(has(&out, 1), "send did not complete");
+        // The backstop runs once more and drops the finished slot.
+        b.send_backstop_at = Some(Instant::now());
+        b.wait(&mut out, Some(Duration::from_millis(5))).unwrap();
+        assert!(b.backstop_list.is_empty(), "{:?}", b.backstop_list);
+        // SAFETY: the operation names no memory.
+        unsafe { b.submit(Op::Close { fd, reset: false }, 2).unwrap() };
+        wait_until(&mut b, &mut out, || {}, |o| has(o, 2));
+        finish(b, &mut out);
+    }
+
     /// On Linux a Unix-domain peer's `shutdown(SHUT_RD)` makes every write
     /// fail with `EPIPE` and reports no event to the writer, so only the
     /// send backstop ends a `Send` waiting for room. (macOS returns `EAGAIN`
@@ -2952,6 +3077,32 @@ mod tests {
         // Let the port-unreachable arrive.
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(b.try_send_to(fd, b"two", &peer, true).unwrap(), 3);
+        finish(b, &mut out);
+    }
+
+    /// `take_socket_error` returns a connected socket's queued ICMP error
+    /// (`SO_ERROR`) once.
+    #[test]
+    fn take_socket_error_returns_a_pending_error_once() {
+        let mut out = Vec::new();
+        let mut h = MioHarness::new();
+        let mut b = h.setup();
+        // A peer whose port refuses: bound, but connected to a decoy, so the
+        // port stays held and no other process can take it.
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let decoy = UdpSocket::bind("127.0.0.1:0").unwrap();
+        peer.connect(decoy.local_addr().unwrap()).unwrap();
+        let peer_addr = peer.local_addr().unwrap();
+        let mine = UdpSocket::bind("127.0.0.1:0").unwrap();
+        mine.connect(peer_addr).unwrap();
+        let fd = b.register(mine.into(), FdKind::Datagram).unwrap();
+        assert!(b.take_socket_error(fd).unwrap().is_none());
+        assert_eq!(b.try_send_to(fd, b"one", &peer_addr, true).unwrap(), 3);
+        // Let the port-unreachable arrive.
+        std::thread::sleep(Duration::from_millis(100));
+        let err = b.take_socket_error(fd).unwrap().expect("a pending error");
+        assert_eq!(err.raw_os_error(), Some(libc::ECONNREFUSED));
+        assert!(b.take_socket_error(fd).unwrap().is_none(), "cleared");
         finish(b, &mut out);
     }
 

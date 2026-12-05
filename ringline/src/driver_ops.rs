@@ -490,6 +490,11 @@ pub(crate) trait DriverIo {
         segment_size: Option<u16>,
     ) -> Result<(), crate::error::UdpSendError>;
 
+    /// Take socket `udp_index`'s pending send error: on the io_uring driver
+    /// the first send completion error since the last report, on the
+    /// portable driver the socket's `SO_ERROR`.
+    fn udp_take_error(&mut self, udp_index: u32) -> io::Result<Option<io::Error>>;
+
     /// Return a received datagram's provided buffer `bid` to socket
     /// `udp_index`'s ring. The portable driver hands out no such buffer.
     fn release_udp_buf(&mut self, udp_index: u32, bid: u16);

@@ -207,7 +207,12 @@ pub(crate) mod worker;
 // ── Backend detection ───────────────────────────────────────────────────
 
 /// The I/O backend selected at compile time.
+///
+/// More backends may be added, so a `match` on it needs a wildcard arm. To
+/// decide whether a feature is available, use [`supports`] rather than
+/// comparing backends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Backend {
     /// io_uring backend (Linux 6.8+).
     IoUring,
@@ -233,6 +238,71 @@ pub fn backend() -> Backend {
     #[cfg(not(has_io_uring))]
     {
         Backend::Mio
+    }
+}
+
+/// A feature that some backends have and others do not. Ask with
+/// [`supports`].
+///
+/// More capabilities may be added, so a `match` on it needs a wildcard arm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Capability {
+    /// UDP sends go through send slots and complete later.
+    ///
+    /// When true, [`UdpSendHalf::send_to`] copies the datagram into a slot of
+    /// the worker's send copy pool and returns before the kernel sends it. At
+    /// most [`udp_send_slots`](ConfigBuilder::udp_send_slots) sends per socket
+    /// are in flight. With no free socket slot or pool slot, `send_to` returns
+    /// [`UdpSendError::PoolExhausted`], and [`UdpSendHalf::send_ready`]
+    /// resolves once a completion frees one. A `send_to` datagram, or a
+    /// [`send_to_gso`](UdpSendHalf::send_to_gso) buffer, longer than a UDP
+    /// datagram can carry (65,507 bytes to an IPv4 or IPv4-mapped peer,
+    /// 65,527 to another IPv6 peer) is refused with [`UdpSendError::Io`] of
+    /// `EMSGSIZE`; a shorter one longer than the pool's `slot_size`
+    /// ([`send_pool`](ConfigBuilder::send_pool)) is refused with
+    /// [`UdpSendError::Io`] of kind `InvalidInput`. A send that fails in the
+    /// kernel is reported by a later `send_to` or `send_to_gso`, which returns
+    /// it before any of the checks above, or by [`UdpSendHalf::take_error`].
+    ///
+    /// When false, `send_to` is a synchronous non-blocking send.
+    /// `PoolExhausted` means the socket's send buffer is full (`WouldBlock`),
+    /// `send_ready` resolves after yielding to the executor once, and the
+    /// longest datagram is the kernel's limit.
+    UdpSendSlots,
+    /// UDP receives land in a ring of fixed-size buffers.
+    ///
+    /// When true, each bound UDP socket receives into a ring of `ring_size`
+    /// buffers of `buffer_size` bytes
+    /// ([`udp_recv_buffer`](ConfigBuilder::udp_recv_buffer)). On a socket
+    /// bound with [`udp_bind`](ConfigBuilder::udp_bind), a datagram longer
+    /// than `buffer_size` minus 144 bytes (a 16-byte receive header and a
+    /// 128-byte address region), and minus 32 more bytes for the GRO control
+    /// message when [`udp_gro`](ConfigBuilder::udp_gro) is on, is dropped, and
+    /// the socket keeps receiving. On a socket bound with
+    /// [`udp_bind_connected`](ConfigBuilder::udp_bind_connected), the first
+    /// `buffer_size` bytes of a longer datagram are delivered and the rest is
+    /// discarded. When
+    /// [`udp_recv_queue_capacity`](ConfigBuilder::udp_recv_queue_capacity) is
+    /// at least `ring_size` and every buffer holds a datagram the task has not
+    /// received, further datagrams wait in the socket's kernel receive buffer,
+    /// and the kernel drops them when it is full.
+    ///
+    /// When false, each receive reads into a 64 KiB buffer, so a datagram of
+    /// up to 64 KiB arrives whole. `udp_recv_buffer` sets no buffer size,
+    /// though [`ConfigBuilder::build`] still validates it.
+    UdpRecvBufferRing,
+}
+
+/// Whether this build's backend has `cap`.
+///
+/// The answer is the same on every call in a process, and computing it opens
+/// no ring or socket. Use it to choose a code path or skip a test by
+/// the feature it needs, instead of comparing [`backend`] against a
+/// [`Backend`].
+pub fn supports(cap: Capability) -> bool {
+    match cap {
+        Capability::UdpSendSlots | Capability::UdpRecvBufferRing => cfg!(has_io_uring),
     }
 }
 

@@ -823,6 +823,13 @@ impl DriverIo for Driver {
         self.udp_send_to(udp_index, peer, data, segment_size)
     }
 
+    fn udp_take_error(&mut self, udp_index: u32) -> io::Result<Option<io::Error>> {
+        if udp_index as usize >= self.udp_sockets.len() {
+            return Err(io::Error::other("invalid UDP socket index"));
+        }
+        Ok(self.take_udp_send_error(udp_index))
+    }
+
     #[inline]
     fn release_udp_buf(&mut self, udp_index: u32, bid: u16) {
         self.udp_pending_replenish.push((udp_index, bid));
