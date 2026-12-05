@@ -63,7 +63,7 @@ impl WakeFd {
     }
 }
 
-/// What a [`WakeHandle`] wakes, without io_uring.
+/// What a [`WakeHandle`] wakes in the portable driver.
 pub(crate) enum WakeFdInner {
     /// A worker, through its backend's waker once the worker has installed
     /// it.

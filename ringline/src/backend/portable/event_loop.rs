@@ -1,4 +1,5 @@
-//! Mio backend event loop — readiness-based I/O dispatch.
+//! The portable driver's event loop: it submits operations to the worker's
+//! completion backend (`PortableBackend`) and dispatches their completions.
 
 use std::io;
 use std::os::fd::{FromRawFd, OwnedFd};

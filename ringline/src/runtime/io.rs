@@ -805,8 +805,9 @@ pub fn connect(addr: SocketAddr) -> TcpConnect {
 /// expressed.
 ///
 /// The mio backend does not implement Unix-domain connects: awaiting the
-/// builder resolves to an error there, on every platform that uses mio
-/// (macOS, `force-mio`). On io_uring, a path longer than `sun_path` allows
+/// builder resolves to an error there, in every build that uses it (macOS,
+/// `force-mio`, and the `ringline_uring_backend` build). On io_uring, a path
+/// longer than `sun_path` allows
 /// (107 bytes) resolves to an error of kind `InvalidInput`.
 ///
 /// A listener whose backlog is full refuses the connect with `EAGAIN`, and on

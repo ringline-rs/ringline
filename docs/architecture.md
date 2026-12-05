@@ -30,7 +30,10 @@ Within the core crate, the main boundaries are:
   (`backend/portable/mio.rs`, implementing the trait in
   `backend/completion_backend/`), which adapts mio's readiness events and,
   on Hermit with the `ringkern` feature, runs block-device reads and writes
-  in Ringkern's completion ring.
+  in Ringkern's completion ring. In a `ringline_uring_backend` build the
+  same driver runs on `UringBackend` (`backend/portable/uring.rs`), which
+  submits each operation to io_uring, and `backend/uring/`'s driver is not
+  compiled.
 - Optional services: resolver, process spawner, blocking pool, filesystem,
   direct I/O, NVMe, and registered memory regions.
 
@@ -73,8 +76,10 @@ backend poll object. When a stream listener is configured, one centralized
 acceptor accepts from a non-blocking listener until it is empty, then waits in
 `poll` on the listener and the runtime's stop signal. It sends each accepted descriptor through a
 bounded per-worker channel, then wakes that worker: on io_uring it writes the
-worker's eventfd, and on Mio it wakes the worker's `MioBackend` through the
-backend's waker, which the worker installs in its wake handle at startup. Optional
+worker's eventfd, and on Mio it wakes the worker's completion backend
+(`MioBackend`, or `UringBackend`, whose waker is an eventfd, in a
+`ringline_uring_backend` build) through the backend's waker, which the worker
+installs in its wake handle at startup. Optional
 service pools return results through per-worker channels and use the same
 cross-thread wake mechanism. A shared atomic shutdown flag and the per-worker
 wake handles fan shutdown out to all workers. In client-only mode the listener

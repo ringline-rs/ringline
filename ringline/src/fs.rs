@@ -6,7 +6,9 @@
 //! on io_uring the kernel completes them inline or on its own threads (see
 //! below); on mio they run on a thread pool, except that with the `ringkern`
 //! feature on Hermit reads and writes on a block device go to Ringkern's
-//! completion ring. On io_uring [`close`] does not
+//! completion ring, and in a `ringline_uring_backend` build reads and writes
+//! of at most 0x7fff_f000 bytes go to the worker's io_uring ring. On io_uring
+//! [`close`] does not
 //! wait for the file to close; on mio it closes the fd on the worker unless
 //! an operation queued on it still holds it.
 //!
@@ -107,8 +109,11 @@
 //! runs on the pool. A close issued before that `shutdown` finishes waits for
 //! it.
 //!
-//! On the mio backend, file I/O runs on a separate thread pool and a close
-//! does not wait for it.
+//! On the mio backend, file I/O that runs on the disk-I/O pool does not delay
+//! a close. In a `ringline_uring_backend` build reads and writes run on the
+//! worker's ring, and a connection close submits an `ASYNC_CANCEL` of the
+//! connection's own requests, then calls `shutdown(2)` (before Linux 6.13)
+//! and `close(2)` directly.
 
 use std::ffi::CString;
 use std::future::Future;

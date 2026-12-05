@@ -309,8 +309,10 @@ impl<'a> DriverCtx<'a> {
         }
     }
 
-    /// Submit a `pread` of `len` bytes at `offset` into `buf` on the pool.
-    /// Nothing is cancelled on mio, so the returned cancel target is 0.
+    /// Submit a read of `len` bytes at `offset` into `buf`: to the backend
+    /// when it runs the file's operations (`submit_backend_file`), otherwise
+    /// as a `pread` on the pool. The returned cancel target is always 0; a
+    /// read the backend runs is cancelled through `Driver::cancel_backend_disk`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) unsafe fn file_read(
         &mut self,
@@ -358,8 +360,11 @@ impl<'a> DriverCtx<'a> {
         Ok(0)
     }
 
-    /// Submit a `pwrite` of `len` bytes from `buf` at `offset` on the pool.
-    /// Nothing is cancelled on mio, so the returned cancel target is 0.
+    /// Submit a write of `len` bytes from `buf` at `offset`: to the backend
+    /// when it runs the file's operations (`submit_backend_file`), otherwise
+    /// as a `pwrite` on the pool. The returned cancel target is always 0; a
+    /// write the backend runs is cancelled through
+    /// `Driver::cancel_backend_disk`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) unsafe fn file_write(
         &mut self,

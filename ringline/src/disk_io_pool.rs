@@ -5,6 +5,9 @@
 //! background threads. Each thread executes one blocking call at a time and
 //! sends the result back via a per-worker crossbeam channel + `WakeFd`,
 //! matching the pattern used by [`BlockingPool`](crate::blocking::BlockingPool).
+//! In a `ringline_uring_backend` build, where the portable driver runs on
+//! io_uring, a read or write of at most 0x7fff_f000 bytes on a file registered
+//! with the ring runs on the ring instead (`DriverCtx::submit_backend_file`).
 //!
 //! These threads keep the scheduling policy of the worker that starts them,
 //! which is the launching thread's (`SCHED_OTHER` by default); the blocking
