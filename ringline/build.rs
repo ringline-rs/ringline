@@ -12,8 +12,19 @@ fn main() {
     // across a kernel upgrade picks up the new kernel at the next edit.
     println!("cargo:rerun-if-changed=src");
     let stub_engine = std::env::var("RINGLINE_STUB_ENGINE").is_ok_and(|v| v == "1");
+    // `--cfg ringline_uring_backend` (in RUSTFLAGS) selects the portable
+    // driver running on io_uring through `UringBackend`: `uring_engine_only`
+    // replaces `has_io_uring`, so the io_uring driver is not compiled and
+    // the portable driver is. Opt-in and experimental.
+    // Cargo passes a `--cfg` set in RUSTFLAGS to the build script as a
+    // `CARGO_CFG_*` variable, as it does the target's cfgs.
+    let uring_backend = std::env::var_os("CARGO_CFG_RINGLINE_URING_BACKEND").is_some();
     if target_os == "linux" && !force_mio && kernel_version_sufficient() {
-        println!("cargo:rustc-cfg=has_io_uring");
+        if uring_backend {
+            println!("cargo:rustc-cfg=uring_engine_only");
+        } else {
+            println!("cargo:rustc-cfg=has_io_uring");
+        }
         if !stub_engine {
             println!("cargo:rustc-cfg=uring_engine");
         }

@@ -1,0 +1,1553 @@
+//! [`UringBackend`]: the [`CompletionBackend`] on io_uring, which the
+//! portable driver runs on in the `ringline_uring_backend` build
+//! (`uring_engine_only`).
+//!
+//! It submits through the io_uring driver's [`Ring`] and engine, so the ring
+//! is set up the same way: `SINGLE_ISSUER`, `DEFER_TASKRUN` and
+//! `COOP_TASKRUN` (or `SQPOLL`), and `TASKRUN_FLAG` under `defer_recv_arm`
+//! without SQPOLL (`engine/uring.rs`). Every opcode it uses is in Linux 6.0
+//! or earlier, below the 6.8 floor that launch checks, so it probes none.
+//!
+//! Each registered descriptor gets a slot in the ring's fixed file table
+//! when the table has room, and is used through its raw descriptor
+//! otherwise. The backend also keeps the raw descriptor, for the calls it
+//! makes itself: `getsockopt`, `shutdown`, `ioctl(FIONREAD)`, datagram
+//! receives and sends, and the close.
+//!
+//! How each operation runs:
+//!
+//! - `Recv`: `IORING_OP_RECV`, with `IORING_RECVSEND_POLL_FIRST` after a
+//!   receive that left a TCP socket empty (as the io_uring driver does).
+//! - `Send`, `SendV`: `IORING_OP_SEND` or `IORING_OP_SENDMSG` with
+//!   `MSG_DONTWAIT`. A short send or `-EAGAIN` posts a progress completion,
+//!   arms a `POLLOUT` poll and sends the remainder when it fires, so the
+//!   driver sees no short send (contract 4). After the peer's FIN a one-shot
+//!   poll completes at once with only `POLLRDHUP`; the wait then moves to a
+//!   multishot poll, which reports later edges. A send can have room while
+//!   the socket does not poll writable, so a send backstop sends again, once
+//!   a second, for every send still waiting.
+//! - `Writable`: the same `POLLOUT` poll.
+//! - `Hangup`: a `POLLIN | POLLRDHUP` poll; when it fires the backend reads
+//!   `FIONREAD`, which leaves the socket's pending error in place, and
+//!   completes with 1 when bytes are waiting.
+//! - `Connect`: `IORING_OP_CONNECT`.
+//! - `ShutdownWrite`, `SockOpt`: `shutdown(2)` and `getsockopt(2)` at once.
+//! - `RecvFrom`: a `POLLIN` poll, then `recvfrom` or `recvmsg` (for the
+//!   `UDP_GRO` segment size) on the raw descriptor.
+//! - `Read`, `Write`, `Fsync`: `IORING_OP_READ`, `IORING_OP_WRITE`,
+//!   `IORING_OP_FSYNC`; `Cancel` is `IORING_OP_ASYNC_CANCEL` of one of them.
+//! - `Close`: completes the descriptor's operations that wait inside the
+//!   backend with `-ECANCELED`, cancels its operations in the ring
+//!   (`ASYNC_CANCEL` with `FD | ALL`), and once their completions have
+//!   arrived removes the descriptor from the file table and closes it.
+//!   A reset first disconnects the socket (`connect` to `AF_UNSPEC`), which
+//!   sends the reset at once. Before Linux 6.13 a removed fixed file is
+//!   released only after every earlier request on any fixed file, so there
+//!   a graceful close first calls `shutdown(SHUT_RDWR)` to send the FIN.
+//!   A file's `Close` cancels nothing: its reads, writes and fsyncs complete
+//!   on the open file first, as on `MioBackend`.
+//!
+//! A full submission queue never reaches the driver: an operation the
+//! engine cannot take waits in an overflow queue, pushed again before each
+//! enter (contract 1). The wake is a read of an eventfd, kept armed.
+
+use std::collections::VecDeque;
+use std::io;
+use std::net::SocketAddr;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use super::mio::{
+    errno, get_int_opt, recv_datagram, send_datagram, set_linger_zero, socket_error, would_block,
+};
+use crate::backend::completion_backend::{
+    Caps, Completion, CompletionBackend, F_PROGRESS, F_WAITED, FdKind, Limits, Op, Wake,
+};
+use crate::backend::uring::abi::cqueue;
+use crate::backend::uring::engine::Engine;
+use crate::backend::uring::ring::{CloseLead, Ring};
+use crate::backend::uring::sqe::{self, Sqe};
+use crate::config::Config;
+
+/// How often a send waiting for room is sent again when no poll has fired
+/// (the io_uring driver's send backstop uses the same interval).
+const SEND_BACKSTOP_INTERVAL: Duration = Duration::from_secs(1);
+
+/// The longest a `wait` blocks while the overflow queue holds operations the
+/// submission queue had no room for.
+const OVERFLOW_RETRY: Duration = Duration::from_millis(1);
+
+// The tag in bits 56..64 of an SQE's user_data. Bits 0..32 are the index in
+// `UringBackend::ops`, and bits 32..56 that entry's generation.
+/// The operation's own SQE (the receive, the send, the connect, the poll of a
+/// `Hangup` or `RecvFrom`, the file operation).
+const TAG_MAIN: u64 = 1;
+/// The `POLLOUT` poll of a `Send`, `SendV` or `Writable` waiting for room.
+const TAG_ROOM: u64 = 2;
+/// The read of the wake eventfd.
+const TAG_WAKE: u64 = 3;
+/// A cancel the backend submitted; its completion is ignored.
+const TAG_IGNORE: u64 = 4;
+
+const GEN_MASK: u32 = (1 << 24) - 1;
+
+fn encode(tag: u64, index: u32, generation: u32) -> u64 {
+    (tag << 56) | (u64::from(generation & GEN_MASK) << 32) | u64::from(index)
+}
+
+fn decode(ud: u64) -> (u64, u32, u32) {
+    (ud >> 56, ud as u32, ((ud >> 32) as u32) & GEN_MASK)
+}
+
+fn to_io(e: crate::error::Error) -> io::Error {
+    match e {
+        crate::error::Error::Io(e) => e,
+        other => io::Error::other(other.to_string()),
+    }
+}
+
+/// A descriptor registered with [`UringBackend`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct UringFd {
+    slot: u32,
+    generation: u32,
+}
+
+/// Wakes a [`UringBackend`]'s worker by writing its eventfd.
+#[derive(Clone)]
+pub(crate) struct UringWaker {
+    efd: Arc<OwnedFd>,
+}
+
+impl Wake for UringWaker {
+    fn wake(&self) {
+        let one: u64 = 1;
+        // A full counter (`EAGAIN`) already wakes the read. After the worker
+        // has exited the eventfd is still open here, and nothing reads it.
+        // SAFETY: `one` outlives the call and the descriptor is open.
+        unsafe {
+            libc::write(self.efd.as_raw_fd(), (&raw const one).cast(), 8);
+        }
+    }
+}
+
+/// The `POLLOUT` poll of an operation waiting for room.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Room {
+    None,
+    OneShot,
+    Multi,
+}
+
+/// A `Send` or `SendV` in progress. Boxed, so `msg` and `cur` stay put while
+/// a `SENDMSG` names them.
+struct SendState {
+    /// The operation's slices: one for a `Send`, a copy of the driver's
+    /// array for a `SendV`.
+    iov: Vec<libc::iovec>,
+    /// Whether to send with `SENDMSG` (a `SendV`).
+    vectored: bool,
+    /// The slices after `progress`, which the in-flight `SENDMSG` names.
+    cur: Vec<libc::iovec>,
+    msg: libc::msghdr,
+    total: usize,
+    progress: usize,
+    /// The count the last progress completion reported.
+    reported: usize,
+    /// Whether a progress completion has been posted.
+    posted: bool,
+    /// Whether the operation has stopped for room (`F_WAITED`).
+    waited: bool,
+    /// A send SQE is in flight.
+    sending: bool,
+    /// Stopped for room, with no send in flight.
+    waiting: bool,
+    /// Listed in `UringBackend::backstop`.
+    in_backstop: bool,
+}
+
+enum Kind {
+    Recv {
+        buf: *mut u8,
+        len: u32,
+    },
+    Hangup,
+    Send(Box<SendState>),
+    Writable,
+    Connect,
+    RecvFrom {
+        buf: *mut u8,
+        len: u32,
+        addr: *mut libc::sockaddr_storage,
+        segment: *mut u16,
+    },
+    File,
+}
+
+struct OpEntry {
+    generation: u32,
+    /// The driver's user_data.
+    user_data: u64,
+    slot: u32,
+    kind: Kind,
+    room: Room,
+    /// SQEs of this operation whose final completion has not arrived.
+    sqes: u32,
+    /// The final completion has been posted.
+    finished: bool,
+}
+
+struct Slot {
+    fd: Option<OwnedFd>,
+    kind: FdKind,
+    generation: u32,
+    /// Whether it has an entry in the fixed file table, at its slot index.
+    fixed: bool,
+    /// An `AF_UNIX` stream: receives never poll first (see `start_recv`).
+    unix: bool,
+    /// The last receive left the socket empty.
+    recv_drained: bool,
+    /// An error read from `SO_ERROR` by a `Writable`, kept for the next
+    /// `Recv`.
+    pending_error: Option<i32>,
+    /// Operations on the descriptor whose final completion is not posted.
+    ops: Vec<u32>,
+    /// SQEs naming the descriptor whose completion has not arrived.
+    sqes: u32,
+    /// A `Close` waiting for `ops` and `sqes` to reach zero.
+    close: Option<(u64, bool)>,
+}
+
+/// The [`CompletionBackend`] on io_uring. See the module documentation.
+pub(crate) struct UringBackend {
+    ring: Ring,
+    caps: Caps,
+    close_lead: CloseLead,
+    limits: Limits,
+    /// Size of the ring's fixed file table; a slot at or past it uses its
+    /// raw descriptor.
+    table: u32,
+    slots: Vec<Slot>,
+    free_slots: Vec<u32>,
+    open: usize,
+    ops: Vec<OpEntry>,
+    free_ops: Vec<u32>,
+    /// Operations submitted whose final completion is not posted.
+    in_flight: usize,
+    /// SQEs pushed (or queued in `overflow`) whose final completion has not
+    /// arrived, the wake read and cancels included.
+    kernel_sqes: usize,
+    /// Operations the submission queue had no room for, in order.
+    overflow: VecDeque<Sqe>,
+    ready: Vec<Completion>,
+    cqes: Vec<(u64, i32, u32)>,
+    efd: Arc<OwnedFd>,
+    wake_buf: Box<u64>,
+    wake_armed: bool,
+    /// Sends that stopped for room since the backstop last ran, as an
+    /// index in `ops` and its generation.
+    backstop: Vec<(u32, u32)>,
+    backstop_at: Option<Instant>,
+    drained: bool,
+}
+
+impl UringBackend {
+    /// Create the backend for one worker, with the ring sized and flagged
+    /// from `config`.
+    pub(crate) fn for_worker(config: &Config, limits: &Limits) -> io::Result<Self> {
+        crate::backend::uring::launch::check_kernel_floor(crate::memlock::KernelVersion::current())
+            .map_err(to_io)?;
+        let ring = Ring::setup(config).map_err(to_io)?;
+        // The kernel refuses a table larger than RLIMIT_NOFILE.
+        let mut rl: libc::rlimit = unsafe { std::mem::zeroed() };
+        // SAFETY: `rl` outlives the call.
+        let nofile = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) } == 0 {
+            rl.rlim_cur
+        } else {
+            0
+        };
+        let table = (limits.max_fds as u64).min(nofile).min(u64::from(u32::MAX)) as u32;
+        if table > 0 {
+            ring.register_files_sparse(table).map_err(to_io)?;
+        }
+        // SAFETY: a new eventfd, owned by the `OwnedFd` below.
+        let efd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        if efd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `efd` is the new descriptor and nothing else owns it.
+        let efd = Arc::new(unsafe { OwnedFd::from_raw_fd(efd) });
+        let mut caps = Caps::SEND_WAITED.union(Caps::FILE_OPS).union(Caps::CANCEL);
+        if config.defer_recv_arm {
+            caps = caps.union(Caps::DEFER_RECV_ARM);
+        }
+        let close_lead = ring.close_lead();
+        let mut b = UringBackend {
+            ring,
+            caps,
+            close_lead,
+            limits: *limits,
+            table,
+            slots: Vec::new(),
+            free_slots: Vec::new(),
+            open: 0,
+            ops: Vec::new(),
+            free_ops: Vec::new(),
+            in_flight: 0,
+            kernel_sqes: 0,
+            overflow: VecDeque::new(),
+            ready: Vec::new(),
+            cqes: Vec::new(),
+            efd,
+            wake_buf: Box::new(0),
+            wake_armed: false,
+            backstop: Vec::new(),
+            backstop_at: None,
+            drained: false,
+        };
+        b.arm_wake();
+        Ok(b)
+    }
+
+    /// The raw descriptor of `fd`, if it is registered.
+    #[cfg(test)]
+    pub(crate) fn raw_fd(&self, fd: UringFd) -> Option<RawFd> {
+        let slot = self.live_slot(fd)?;
+        self.slots[slot].fd.as_ref().map(AsRawFd::as_raw_fd)
+    }
+
+    /// Read and clear the pending error (`SO_ERROR`) of the socket `fd`.
+    pub(crate) fn take_socket_error(&self, fd: UringFd) -> io::Result<Option<io::Error>> {
+        let slot = self
+            .live_slot(fd)
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::EBADF))?;
+        let raw = self.raw(slot);
+        let e = socket_error(raw);
+        if e < 0 {
+            return Err(io::Error::from_raw_os_error(-e));
+        }
+        Ok((e != 0).then(|| io::Error::from_raw_os_error(e)))
+    }
+
+    fn live_slot(&self, fd: UringFd) -> Option<usize> {
+        let s = self.slots.get(fd.slot as usize)?;
+        (s.fd.is_some() && s.generation == fd.generation).then_some(fd.slot as usize)
+    }
+
+    fn raw(&self, slot: usize) -> RawFd {
+        self.slots[slot].fd.as_ref().map_or(-1, AsRawFd::as_raw_fd)
+    }
+
+    fn sqe_fd(&self, slot: usize) -> sqe::Fd {
+        if self.slots[slot].fixed {
+            sqe::Fd::Fixed(slot as u32)
+        } else {
+            sqe::Fd::Raw(self.raw(slot))
+        }
+    }
+
+    /// Push `sqe`, or queue it behind earlier ones the submission queue had
+    /// no room for (contract 1).
+    ///
+    /// # Safety
+    ///
+    /// The memory `sqe` names stays valid until its completion arrives.
+    unsafe fn push(&mut self, sqe: Sqe) {
+        self.kernel_sqes += 1;
+        // SAFETY: the caller's promise.
+        if !self.overflow.is_empty() || unsafe { self.ring.engine.push(&sqe) }.is_err() {
+            self.overflow.push_back(sqe);
+        }
+    }
+
+    /// Push queued operations while the submission queue takes them.
+    fn flush_overflow(&mut self) {
+        while let Some(sqe) = self.overflow.front() {
+            // SAFETY: queued by `push`, whose caller keeps the memory valid.
+            if unsafe { self.ring.engine.push(sqe) }.is_err() {
+                // Submit what the queue holds, to make room, and try once
+                // more; what is left waits for the next enter.
+                let _ = self.ring.submit_and_get_events();
+                let Some(sqe) = self.overflow.front() else {
+                    break;
+                };
+                // SAFETY: as above.
+                if unsafe { self.ring.engine.push(sqe) }.is_err() {
+                    return;
+                }
+            }
+            self.overflow.pop_front();
+        }
+    }
+
+    fn arm_wake(&mut self) {
+        if self.wake_armed || self.drained {
+            return;
+        }
+        self.wake_armed = true;
+        let buf: *mut u64 = &mut *self.wake_buf;
+        let sqe = Sqe::new(
+            sqe::Op::Read {
+                fd: sqe::Fd::Raw(self.efd.as_raw_fd()),
+                buf: buf.cast(),
+                len: 8,
+                offset: 0,
+            },
+            encode(TAG_WAKE, 0, 0),
+        );
+        // SAFETY: `wake_buf` is boxed and outlives the read (or is leaked
+        // with it, see `Drop`).
+        unsafe { self.push(sqe) };
+    }
+
+    fn new_op(&mut self, user_data: u64, slot: usize, kind: Kind) -> u32 {
+        let index = match self.free_ops.pop() {
+            Some(i) => i,
+            None => {
+                self.ops.push(OpEntry {
+                    generation: 0,
+                    user_data: 0,
+                    slot: 0,
+                    kind: Kind::File,
+                    room: Room::None,
+                    sqes: 0,
+                    finished: true,
+                });
+                (self.ops.len() - 1) as u32
+            }
+        };
+        let e = &mut self.ops[index as usize];
+        e.generation = e.generation.wrapping_add(1) & GEN_MASK;
+        e.user_data = user_data;
+        e.slot = slot as u32;
+        e.kind = kind;
+        e.room = Room::None;
+        e.sqes = 0;
+        e.finished = false;
+        self.slots[slot].ops.push(index);
+        index
+    }
+
+    /// Push an SQE of operation `index` that names its descriptor.
+    ///
+    /// # Safety
+    ///
+    /// As [`push`](Self::push).
+    unsafe fn push_op(&mut self, index: u32, tag: u64, op: sqe::Op) {
+        let e = &mut self.ops[index as usize];
+        e.sqes += 1;
+        let ud = encode(tag, index, e.generation);
+        let slot = e.slot as usize;
+        self.slots[slot].sqes += 1;
+        // SAFETY: the caller's promise.
+        unsafe { self.push(Sqe::new(op, ud)) };
+    }
+
+    /// Move the ready completions to `out`. An operation stays counted in
+    /// flight until its final completion is collected, as on `MioBackend`; a
+    /// progress completion leaves it in flight (contract 4).
+    fn collect(&mut self, out: &mut Vec<Completion>) {
+        let ended = self
+            .ready
+            .iter()
+            .filter(|c| c.flags & F_PROGRESS == 0)
+            .count();
+        self.in_flight -= ended;
+        out.append(&mut self.ready);
+    }
+
+    fn complete_now(&mut self, user_data: u64, result: i32) {
+        self.ready.push(Completion {
+            user_data,
+            result,
+            flags: 0,
+        });
+    }
+
+    /// Post operation `index`'s final completion.
+    fn finish(&mut self, index: u32, result: i32, flags: u32) {
+        let e = &mut self.ops[index as usize];
+        debug_assert!(!e.finished);
+        e.finished = true;
+        let (ud, slot) = (e.user_data, e.slot as usize);
+        if e.room != Room::None {
+            // A room poll still armed (a multishot one stays armed until
+            // cancelled) would hold the descriptor's close.
+            let target = encode(TAG_ROOM, index, e.generation);
+            self.push_cancel(target);
+        }
+        self.ready.push(Completion {
+            user_data: ud,
+            result,
+            flags,
+        });
+        let ops = &mut self.slots[slot].ops;
+        if let Some(pos) = ops.iter().position(|&i| i == index) {
+            ops.swap_remove(pos);
+        }
+        self.maybe_free(index);
+        self.try_close(slot);
+    }
+
+    fn maybe_free(&mut self, index: u32) {
+        let e = &mut self.ops[index as usize];
+        if e.finished && e.sqes == 0 {
+            e.kind = Kind::File;
+            self.free_ops.push(index);
+        }
+    }
+
+    fn push_cancel(&mut self, target: u64) {
+        // SAFETY: names no memory.
+        unsafe {
+            self.push(Sqe::new(
+                sqe::Op::Cancel { target },
+                encode(TAG_IGNORE, 0, 0),
+            ))
+        };
+    }
+
+    /// Whether operation `index`'s descriptor is closing or the backend is
+    /// draining, so that it ends with `-ECANCELED` instead of continuing.
+    fn ending(&self, index: u32) -> bool {
+        self.drained
+            || self.slots[self.ops[index as usize].slot as usize]
+                .close
+                .is_some()
+    }
+
+    /// Send the remainder of `Send`/`SendV` `index`.
+    fn start_send(&mut self, index: u32) {
+        let slot = self.ops[index as usize].slot as usize;
+        let fd = self.sqe_fd(slot);
+        let e = &mut self.ops[index as usize];
+        let Kind::Send(st) = &mut e.kind else {
+            unreachable!("start_send on a send")
+        };
+        st.sending = true;
+        st.waiting = false;
+        let op = if !st.vectored {
+            let v = st.iov[0];
+            sqe::Op::Send {
+                fd,
+                // SAFETY: `progress < iov_len`.
+                buf: unsafe { (v.iov_base as *const u8).add(st.progress) },
+                len: (v.iov_len - st.progress) as u32,
+                flags: crate::completion::STREAM_SEND_FLAGS,
+            }
+        } else {
+            st.cur.clear();
+            let mut skip = st.progress;
+            for v in &st.iov {
+                if skip >= v.iov_len {
+                    skip -= v.iov_len;
+                    continue;
+                }
+                st.cur.push(libc::iovec {
+                    // SAFETY: `skip < iov_len`.
+                    iov_base: unsafe { (v.iov_base as *mut u8).add(skip) }.cast(),
+                    iov_len: v.iov_len - skip,
+                });
+                skip = 0;
+            }
+            st.msg.msg_iov = st.cur.as_mut_ptr();
+            st.msg.msg_iovlen = st.cur.len() as _;
+            sqe::Op::SendMsg {
+                fd,
+                msg: &raw const st.msg,
+                flags: crate::completion::STREAM_SEND_FLAGS as u32,
+            }
+        };
+        // SAFETY: the buffers are the driver's until the final completion,
+        // and `msg` and `cur` are in the boxed state, which outlives the SQE.
+        unsafe { self.push_op(index, TAG_MAIN, op) };
+    }
+
+    /// Arm a `POLLOUT` poll for operation `index`.
+    fn arm_room(&mut self, index: u32, multi: bool) {
+        let slot = self.ops[index as usize].slot as usize;
+        let fd = self.sqe_fd(slot);
+        self.ops[index as usize].room = if multi { Room::Multi } else { Room::OneShot };
+        // SAFETY: names no memory.
+        unsafe {
+            self.push_op(
+                index,
+                TAG_ROOM,
+                sqe::Op::PollAdd {
+                    fd,
+                    mask: libc::POLLOUT as u32,
+                    multi,
+                },
+            )
+        };
+    }
+
+    /// Send `index` stopped for room after `progress` bytes (contract 4).
+    fn stop_for_room(&mut self, index: u32) {
+        let e = &mut self.ops[index as usize];
+        let (ud, room, generation) = (e.user_data, e.room, e.generation);
+        let Kind::Send(st) = &mut e.kind else {
+            unreachable!()
+        };
+        st.waited = true;
+        st.waiting = true;
+        let mut progress = None;
+        if st.progress > st.reported || !st.posted {
+            st.reported = st.progress;
+            st.posted = true;
+            progress = Some(st.progress as i32);
+        }
+        let list = !st.in_backstop;
+        st.in_backstop = true;
+        if let Some(p) = progress {
+            self.ready.push(Completion {
+                user_data: ud,
+                result: p,
+                flags: F_PROGRESS | F_WAITED,
+            });
+        }
+        if list {
+            self.backstop.push((index, generation));
+        }
+        if self.backstop_at.is_none() {
+            self.backstop_at = Some(Instant::now() + SEND_BACKSTOP_INTERVAL);
+        }
+        if room == Room::None {
+            self.arm_room(index, false);
+        }
+    }
+
+    /// Once the backstop's deadline has passed, send again every send still
+    /// waiting for room.
+    fn run_backstop(&mut self) {
+        match self.backstop_at {
+            Some(at) if Instant::now() >= at => {}
+            _ => return,
+        }
+        self.backstop_at = None;
+        let list = std::mem::take(&mut self.backstop);
+        for (index, generation) in list {
+            let e = &mut self.ops[index as usize];
+            if e.generation != generation {
+                continue;
+            }
+            let Kind::Send(st) = &mut e.kind else {
+                continue;
+            };
+            st.in_backstop = false;
+            if e.finished || !st.waiting {
+                continue;
+            }
+            // A retry that takes no byte stops again, which lists it again
+            // and posts nothing new.
+            self.start_send(index);
+        }
+    }
+
+    /// The `timeout` of a `wait`, bounded by the send backstop and by a
+    /// non-empty overflow queue.
+    fn bound(&self, timeout: Option<Duration>) -> Option<Duration> {
+        let mut t = timeout;
+        if let Some(at) = self.backstop_at {
+            let left = at.saturating_duration_since(Instant::now());
+            t = Some(t.map_or(left, |t| t.min(left)));
+        }
+        if !self.overflow.is_empty() {
+            t = Some(t.map_or(OVERFLOW_RETRY, |t| t.min(OVERFLOW_RETRY)));
+        }
+        t
+    }
+
+    fn reap(&mut self) {
+        let mut cqes = std::mem::take(&mut self.cqes);
+        self.ring.reap(&mut cqes);
+        for &(ud, res, flags) in &cqes {
+            self.on_cqe(ud, res, flags);
+        }
+        cqes.clear();
+        self.cqes = cqes;
+    }
+
+    fn on_cqe(&mut self, ud: u64, res: i32, flags: u32) {
+        let (tag, index, generation) = decode(ud);
+        match tag {
+            TAG_WAKE => {
+                self.kernel_sqes -= 1;
+                self.wake_armed = false;
+                self.arm_wake();
+                return;
+            }
+            TAG_IGNORE => {
+                self.kernel_sqes -= 1;
+                return;
+            }
+            TAG_MAIN | TAG_ROOM => {}
+            _ => {
+                debug_assert!(false, "unknown completion tag {tag}");
+                return;
+            }
+        }
+        let Some(e) = self.ops.get_mut(index as usize) else {
+            return;
+        };
+        if e.generation != generation {
+            debug_assert!(false, "a completion outlived its operation");
+            return;
+        }
+        let more = tag == TAG_ROOM && cqueue::more(flags);
+        if !more {
+            e.sqes -= 1;
+            self.kernel_sqes -= 1;
+            let slot = e.slot as usize;
+            self.slots[slot].sqes -= 1;
+            if tag == TAG_ROOM {
+                e.room = Room::None;
+            }
+        }
+        let slot = e.slot as usize;
+        if e.finished {
+            self.maybe_free(index);
+            self.try_close(slot);
+            return;
+        }
+        if tag == TAG_ROOM {
+            self.on_room(index, res, more);
+        } else {
+            self.on_main(index, res, flags);
+        }
+        // An SQE that ended without finishing its operation can be the last
+        // one a closing descriptor waited for.
+        self.try_close(slot);
+    }
+
+    fn on_main(&mut self, index: u32, res: i32, flags: u32) {
+        let ending = self.ending(index);
+        let slot = self.ops[index as usize].slot as usize;
+        match &mut self.ops[index as usize].kind {
+            Kind::Recv { .. } => {
+                if (res == -libc::EAGAIN || res == -libc::EINTR) && !ending {
+                    self.start_recv(index);
+                    return;
+                }
+                let s = &mut self.slots[slot];
+                let result = if res > 0 {
+                    s.recv_drained = !cqueue::sock_nonempty(flags);
+                    res
+                } else if res == 0 {
+                    match s.pending_error.take() {
+                        Some(e) => -e,
+                        None => 0,
+                    }
+                } else {
+                    s.pending_error = None;
+                    res
+                };
+                self.finish(index, result, 0);
+            }
+            Kind::Hangup => {
+                if res < 0 {
+                    self.finish(index, res, 0);
+                    return;
+                }
+                let r = if fionread(self.raw(slot)) > 0 { 1 } else { 0 };
+                self.finish(index, r, 0);
+            }
+            Kind::Send(st) => {
+                st.sending = false;
+                if res >= 0 {
+                    st.progress += res as usize;
+                }
+                let (progress, total, waited) = (st.progress, st.total, st.waited);
+                let flags = if waited { F_WAITED } else { 0 };
+                if res >= 0 && progress == total {
+                    self.finish(index, total as i32, flags);
+                } else if res >= 0 || res == -libc::EAGAIN || res == -libc::EINTR {
+                    if ending {
+                        self.finish(index, -libc::ECANCELED, flags);
+                    } else if res == -libc::EINTR {
+                        self.start_send(index);
+                    } else {
+                        self.stop_for_room(index);
+                    }
+                } else {
+                    self.finish(index, res, flags);
+                }
+            }
+            Kind::Connect | Kind::File => self.finish(index, res, 0),
+            Kind::RecvFrom {
+                buf,
+                len,
+                addr,
+                segment,
+            } => {
+                if res < 0 {
+                    self.finish(index, res, 0);
+                    return;
+                }
+                let (buf, len, addr, segment) = (*buf, *len, *addr, *segment);
+                let raw = self.raw(slot);
+                loop {
+                    // SAFETY: the driver keeps the buffers valid until the
+                    // final completion.
+                    let r = unsafe { recv_datagram(raw, buf, len, addr, segment) };
+                    if r >= 0 {
+                        self.finish(index, r as i32, 0);
+                        return;
+                    }
+                    let e = errno();
+                    if e == libc::EINTR {
+                        continue;
+                    }
+                    if would_block(e) {
+                        if ending {
+                            self.finish(index, -libc::ECANCELED, 0);
+                        } else {
+                            self.arm_poll_in(index, libc::POLLIN as u32);
+                        }
+                    } else {
+                        self.finish(index, -e, 0);
+                    }
+                    return;
+                }
+            }
+            Kind::Writable => unreachable!("a Writable has only room polls"),
+        }
+    }
+
+    fn on_room(&mut self, index: u32, res: i32, more: bool) {
+        let ending = self.ending(index);
+        let slot = self.ops[index as usize].slot as usize;
+        let room = self.ops[index as usize].room;
+        let ready = res < 0
+            || res as i16 & (libc::POLLOUT | libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0;
+        match &mut self.ops[index as usize].kind {
+            Kind::Send(st) => {
+                if ending {
+                    let flags = if st.waited { F_WAITED } else { 0 };
+                    if !st.sending {
+                        self.finish(index, -libc::ECANCELED, flags);
+                    }
+                    return;
+                }
+                if ready {
+                    if !st.sending && st.waiting {
+                        self.start_send(index);
+                    }
+                } else if room == Room::None && !more {
+                    // Only `POLLRDHUP`: the peer has half-closed, and a
+                    // one-shot poll would fire at once again. A multishot
+                    // poll reports it once and then the edges.
+                    self.arm_room(index, true);
+                }
+            }
+            Kind::Writable => {
+                if ending {
+                    self.finish(index, -libc::ECANCELED, 0);
+                    return;
+                }
+                if res < 0 {
+                    self.finish(index, res, 0);
+                    return;
+                }
+                let revents = res as i16;
+                if revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+                    let s = &mut self.slots[slot];
+                    let e = match s.pending_error {
+                        Some(e) => e,
+                        None => {
+                            let raw = s.fd.as_ref().map_or(-1, AsRawFd::as_raw_fd);
+                            let e = socket_error(raw);
+                            if e > 0 {
+                                s.pending_error = Some(e);
+                            }
+                            e
+                        }
+                    };
+                    self.finish(index, if e != 0 { -e } else { -libc::EPIPE }, 0);
+                } else if revents & libc::POLLOUT != 0 {
+                    self.finish(index, 0, 0);
+                } else if room == Room::None && !more {
+                    self.arm_room(index, true);
+                }
+            }
+            _ => debug_assert!(false, "a room poll on an operation without one"),
+        }
+    }
+
+    fn start_recv(&mut self, index: u32) {
+        let slot = self.ops[index as usize].slot as usize;
+        let fd = self.sqe_fd(slot);
+        let s = &self.slots[slot];
+        let poll_first = s.recv_drained && !s.unix;
+        let Kind::Recv { buf, len } = self.ops[index as usize].kind else {
+            unreachable!()
+        };
+        // SAFETY: the driver keeps `buf` valid until the final completion.
+        unsafe {
+            self.push_op(
+                index,
+                TAG_MAIN,
+                sqe::Op::Recv {
+                    fd,
+                    buf,
+                    len,
+                    flags: 0,
+                    poll_first,
+                },
+            )
+        };
+    }
+
+    fn arm_poll_in(&mut self, index: u32, mask: u32) {
+        let slot = self.ops[index as usize].slot as usize;
+        let fd = self.sqe_fd(slot);
+        // SAFETY: names no memory.
+        unsafe {
+            self.push_op(
+                index,
+                TAG_MAIN,
+                sqe::Op::PollAdd {
+                    fd,
+                    mask,
+                    multi: false,
+                },
+            )
+        };
+    }
+
+    /// Close `slot` once its `Close` has been submitted and nothing on it is
+    /// left (contract 2).
+    fn try_close(&mut self, slot: usize) {
+        let s = &self.slots[slot];
+        if s.close.is_none() || !s.ops.is_empty() || s.sqes != 0 || self.drained {
+            return;
+        }
+        let (user_data, reset) = self.slots[slot].close.take().unwrap();
+        let s = &mut self.slots[slot];
+        let fd = s.fd.take();
+        if let Some(fd) = &fd {
+            let raw = fd.as_raw_fd();
+            if s.kind == FdKind::Stream {
+                if reset {
+                    set_linger_zero(raw);
+                    disconnect(raw);
+                } else if self.close_lead == CloseLead::Shutdown {
+                    // SAFETY: `raw` is open.
+                    unsafe { libc::shutdown(raw, libc::SHUT_RDWR) };
+                }
+            }
+            if s.fixed {
+                let _ = self.ring.register_files_update(slot as u32, &[-1]);
+            }
+        }
+        drop(fd);
+        let s = &mut self.slots[slot];
+        s.generation = s.generation.wrapping_add(1);
+        s.fixed = false;
+        s.pending_error = None;
+        s.recv_drained = false;
+        self.free_slots.push(slot as u32);
+        self.open -= 1;
+        self.complete_now(user_data, 0);
+    }
+}
+
+/// Bytes waiting in the socket's receive queue (`FIONREAD`), or 0 on error.
+/// Unlike a peek it leaves the socket's pending error in place.
+fn fionread(fd: RawFd) -> i32 {
+    let mut n: libc::c_int = 0;
+    // SAFETY: `n` outlives the call.
+    if unsafe { libc::ioctl(fd, libc::FIONREAD, &mut n) } < 0 {
+        0
+    } else {
+        n
+    }
+}
+
+/// Reset a TCP connection now: `connect` to `AF_UNSPEC` disconnects it and
+/// sends a reset. A failure (on a Unix-domain socket) is ignored; the close
+/// that follows ends the connection.
+fn disconnect(fd: RawFd) {
+    // SAFETY: plain data.
+    let mut addr: libc::sockaddr = unsafe { std::mem::zeroed() };
+    addr.sa_family = libc::AF_UNSPEC as libc::sa_family_t;
+    // SAFETY: `addr` outlives the call.
+    unsafe {
+        libc::connect(
+            fd,
+            &raw const addr,
+            std::mem::size_of::<libc::sockaddr>() as libc::socklen_t,
+        );
+    }
+}
+
+/// Whether `fd` is an `AF_UNIX` socket.
+fn is_unix(fd: RawFd) -> bool {
+    // SAFETY: plain data.
+    let mut addr: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    // SAFETY: `addr` and `len` outlive the call.
+    let r = unsafe { libc::getsockname(fd, (&raw mut addr).cast(), &mut len) };
+    r == 0 && i32::from(addr.ss_family) == libc::AF_UNIX
+}
+
+fn set_nonblocking(fd: RawFd) -> io::Result<()> {
+    // SAFETY: fcntl on an open descriptor.
+    unsafe {
+        let fl = libc::fcntl(fd, libc::F_GETFL);
+        if fl < 0 || libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+impl CompletionBackend for UringBackend {
+    type Fd = UringFd;
+    type Waker = UringWaker;
+
+    /// A backend with the default ring configuration, its queues sized from
+    /// `limits`: a submission queue of twice `max_in_flight` (64 to 4096
+    /// entries) and a completion queue twice that. The driver uses
+    /// [`for_worker`](Self::for_worker).
+    fn setup(limits: &Limits) -> io::Result<Self> {
+        let sq = (2 * limits.max_in_flight.max(1))
+            .next_power_of_two()
+            .clamp(64, 4096) as u32;
+        let config = Config {
+            sq_entries: sq,
+            cq_entries: 2 * sq,
+            ..Config::default()
+        };
+        UringBackend::for_worker(&config, limits)
+    }
+
+    fn register(&mut self, fd: OwnedFd, kind: FdKind) -> io::Result<UringFd> {
+        debug_assert!(!self.drained, "register after drain (contract 8)");
+        if self.open >= self.limits.max_fds {
+            return Err(io::Error::from_raw_os_error(libc::EMFILE));
+        }
+        let raw = fd.as_raw_fd();
+        // Datagram receives and sends run on the raw descriptor.
+        if kind == FdKind::Datagram {
+            set_nonblocking(raw)?;
+        }
+        let slot = match self.free_slots.pop() {
+            Some(slot) => slot,
+            None => {
+                self.slots.push(Slot {
+                    fd: None,
+                    kind,
+                    generation: 0,
+                    fixed: false,
+                    unix: false,
+                    recv_drained: false,
+                    pending_error: None,
+                    ops: Vec::new(),
+                    sqes: 0,
+                    close: None,
+                });
+                (self.slots.len() - 1) as u32
+            }
+        };
+        let fixed = slot < self.table && self.ring.register_files_update(slot, &[raw]).is_ok();
+        let s = &mut self.slots[slot as usize];
+        s.fd = Some(fd);
+        s.kind = kind;
+        s.fixed = fixed;
+        s.unix = kind == FdKind::Stream && is_unix(raw);
+        s.recv_drained = false;
+        s.pending_error = None;
+        self.open += 1;
+        Ok(UringFd {
+            slot,
+            generation: s.generation,
+        })
+    }
+
+    fn file_ops(&mut self, fd: UringFd) -> bool {
+        self.live_slot(fd)
+            .is_some_and(|slot| self.slots[slot].kind == FdKind::File)
+    }
+
+    /// [`Caps::SEND_WAITED`], [`Caps::FILE_OPS`] and [`Caps::CANCEL`]; with
+    /// `defer_recv_arm` configured, also [`Caps::DEFER_RECV_ARM`].
+    fn caps(&self) -> Caps {
+        self.caps
+    }
+
+    /// [`Ring::completion_pending`]: true under SQPOLL, where the ring has no
+    /// `TASKRUN_FLAG` to tell.
+    fn completion_pending(&self) -> bool {
+        !self.ready.is_empty() || self.ring.completion_pending()
+    }
+
+    unsafe fn submit(&mut self, op: Op<UringFd>, user_data: u64) -> io::Result<()> {
+        debug_assert!(!self.drained, "submit after drain (contract 8)");
+        if self.in_flight >= self.limits.max_in_flight {
+            return Err(io::Error::other("in-flight operation limit exceeded"));
+        }
+        self.in_flight += 1;
+        let Some(slot) = self.live_slot(op.fd()) else {
+            self.complete_now(user_data, -libc::EBADF);
+            return Ok(());
+        };
+        // The descriptor is not used after its `Close`. A `Cancel` names an
+        // operation, not the descriptor, and a file's `Close` waits for its
+        // operations, so a cancel after the close is how they end early.
+        if self.slots[slot].close.is_some() && !matches!(op, Op::Cancel { .. }) {
+            self.complete_now(user_data, -libc::EBADF);
+            return Ok(());
+        }
+        let kind = self.slots[slot].kind;
+        let stream = kind == FdKind::Stream;
+        let datagram = kind == FdKind::Datagram;
+        let file = kind == FdKind::File;
+        let raw = self.raw(slot);
+        let fd = self.sqe_fd(slot);
+        match op {
+            Op::Close { reset, .. } => {
+                self.slots[slot].close = Some((user_data, reset));
+                if file {
+                    // A file operation submitted before the `Close` completes
+                    // on the open file, as on `MioBackend`; the close waits
+                    // for it.
+                    self.try_close(slot);
+                    return Ok(());
+                }
+                // Operations waiting inside the backend end here; those in
+                // the ring are cancelled and end at their completion.
+                let waiting: Vec<u32> = self.slots[slot]
+                    .ops
+                    .iter()
+                    .copied()
+                    .filter(|&i| self.ops[i as usize].sqes == 0)
+                    .collect();
+                for i in waiting {
+                    self.finish(i, -libc::ECANCELED, 0);
+                }
+                if self.slots[slot].sqes > 0 {
+                    // SAFETY: names no memory.
+                    unsafe {
+                        self.push(Sqe::new(
+                            sqe::Op::CancelFdAll { fd },
+                            encode(TAG_IGNORE, 0, 0),
+                        ))
+                    };
+                }
+                self.try_close(slot);
+            }
+            Op::Recv { buf, len, .. } if stream => {
+                if let Some(e) = self.slots[slot].pending_error
+                    && fionread(raw) == 0
+                {
+                    self.slots[slot].pending_error = None;
+                    self.complete_now(user_data, -e);
+                    return Ok(());
+                }
+                let index = self.new_op(user_data, slot, Kind::Recv { buf, len });
+                self.start_recv(index);
+            }
+            Op::Hangup { .. } if stream => {
+                if self.slots[slot].pending_error.is_some() {
+                    let r = if fionread(raw) > 0 { 1 } else { 0 };
+                    self.complete_now(user_data, r);
+                    return Ok(());
+                }
+                let index = self.new_op(user_data, slot, Kind::Hangup);
+                self.arm_poll_in(index, (libc::POLLIN | libc::POLLRDHUP) as u32);
+            }
+            Op::Send { buf, len, .. } if stream => {
+                let iov = vec![libc::iovec {
+                    iov_base: buf as *mut libc::c_void,
+                    iov_len: len as usize,
+                }];
+                self.submit_send(user_data, slot, iov, false);
+            }
+            Op::SendV { iov, iovcnt, .. } if stream => {
+                // SAFETY: the iovec array is valid from `submit` on.
+                let iov = unsafe { std::slice::from_raw_parts(iov, iovcnt as usize) }.to_vec();
+                self.submit_send(user_data, slot, iov, true);
+            }
+            Op::Writable { .. } if stream => {
+                let index = self.new_op(user_data, slot, Kind::Writable);
+                self.arm_room(index, false);
+            }
+            Op::ShutdownWrite { .. } if stream => {
+                // SAFETY: `raw` is the slot's open socket.
+                let r = if unsafe { libc::shutdown(raw, libc::SHUT_WR) } < 0 {
+                    -errno()
+                } else {
+                    0
+                };
+                self.complete_now(user_data, r);
+            }
+            Op::Connect { addr, addr_len, .. } if stream => {
+                let index = self.new_op(user_data, slot, Kind::Connect);
+                // SAFETY: the driver keeps `addr` valid until the completion.
+                unsafe {
+                    self.push_op(
+                        index,
+                        TAG_MAIN,
+                        sqe::Op::Connect {
+                            fd,
+                            addr: addr.cast(),
+                            addrlen: addr_len,
+                        },
+                    )
+                };
+            }
+            Op::RecvFrom {
+                buf,
+                len,
+                addr,
+                segment,
+                ..
+            } if datagram => {
+                let index = self.new_op(
+                    user_data,
+                    slot,
+                    Kind::RecvFrom {
+                        buf,
+                        len,
+                        addr,
+                        segment,
+                    },
+                );
+                self.arm_poll_in(index, libc::POLLIN as u32);
+            }
+            Op::SockOpt { level, name, .. } if stream || datagram => {
+                let r = get_int_opt(raw, level, name);
+                self.complete_now(user_data, r);
+            }
+            Op::Read {
+                offset, buf, len, ..
+            } if file => {
+                let index = self.new_op(user_data, slot, Kind::File);
+                // SAFETY: the driver keeps `buf` valid until the completion.
+                unsafe {
+                    self.push_op(
+                        index,
+                        TAG_MAIN,
+                        sqe::Op::Read {
+                            fd,
+                            buf,
+                            len,
+                            offset,
+                        },
+                    )
+                };
+            }
+            Op::Write {
+                offset, buf, len, ..
+            } if file => {
+                let index = self.new_op(user_data, slot, Kind::File);
+                // SAFETY: as for `Read`.
+                unsafe {
+                    self.push_op(
+                        index,
+                        TAG_MAIN,
+                        sqe::Op::Write {
+                            fd,
+                            buf,
+                            len,
+                            offset,
+                        },
+                    )
+                };
+            }
+            Op::Fsync { .. } if file => {
+                let index = self.new_op(user_data, slot, Kind::File);
+                // SAFETY: names no memory.
+                unsafe { self.push_op(index, TAG_MAIN, sqe::Op::Fsync { fd }) };
+            }
+            Op::Cancel { target, .. } if file => {
+                let found = self.slots[slot].ops.iter().copied().find(|&i| {
+                    let e = &self.ops[i as usize];
+                    e.user_data == target && !e.finished && matches!(e.kind, Kind::File)
+                });
+                match found {
+                    Some(i) => {
+                        let target = encode(TAG_MAIN, i, self.ops[i as usize].generation);
+                        self.push_cancel(target);
+                        self.complete_now(user_data, 0);
+                    }
+                    None => self.complete_now(user_data, -libc::ENOENT),
+                }
+            }
+            _ => self.complete_now(user_data, -libc::EINVAL),
+        }
+        Ok(())
+    }
+
+    fn try_send_to(
+        &mut self,
+        fd: UringFd,
+        data: &[u8],
+        peer: &SocketAddr,
+        connected: bool,
+    ) -> io::Result<usize> {
+        let slot = self
+            .live_slot(fd)
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::EBADF))?;
+        if self.slots[slot].kind != FdKind::Datagram {
+            return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        }
+        send_datagram(self.raw(slot), data, peer, connected)
+    }
+
+    fn wait(&mut self, out: &mut Vec<Completion>, timeout: Option<Duration>) -> io::Result<()> {
+        debug_assert!(!self.drained, "wait after drain (contract 8)");
+        self.flush_overflow();
+        self.run_backstop();
+        let r = if !self.ready.is_empty() {
+            self.ring.submit_and_get_events()
+        } else {
+            match self.bound(timeout) {
+                Some(t) if t.is_zero() => self.ring.submit_and_get_events(),
+                Some(t) => self.ring.submit_and_wait_timeout(1, t),
+                None => self.ring.submit_and_wait(1),
+            }
+        };
+        self.reap();
+        self.run_backstop();
+        self.collect(out);
+        r
+    }
+
+    fn poll(&mut self, out: &mut Vec<Completion>) -> io::Result<()> {
+        debug_assert!(!self.drained, "poll after drain (contract 8)");
+        self.flush_overflow();
+        let r = self.ring.submit_and_get_events();
+        self.reap();
+        self.run_backstop();
+        self.collect(out);
+        r
+    }
+
+    fn waker(&self) -> UringWaker {
+        UringWaker {
+            efd: self.efd.clone(),
+        }
+    }
+
+    /// Ends every operation waiting inside the backend with `-ECANCELED`,
+    /// cancels those in the ring and reaps their completions until none is
+    /// left or `deadline` passes. A pending `Close` completes with
+    /// `-ECANCELED`; the descriptors close when the backend drops.
+    fn drain(&mut self, out: &mut Vec<Completion>, deadline: Instant) -> io::Result<usize> {
+        self.drained = true;
+        for slot in 0..self.slots.len() {
+            let waiting: Vec<u32> = self.slots[slot]
+                .ops
+                .iter()
+                .copied()
+                .filter(|&i| self.ops[i as usize].sqes == 0)
+                .collect();
+            for i in waiting {
+                self.finish(i, -libc::ECANCELED, 0);
+            }
+            if self.slots[slot].sqes > 0 && self.slots[slot].fd.is_some() {
+                let fd = self.sqe_fd(slot);
+                // SAFETY: names no memory.
+                unsafe {
+                    self.push(Sqe::new(
+                        sqe::Op::CancelFdAll { fd },
+                        encode(TAG_IGNORE, 0, 0),
+                    ))
+                };
+            }
+        }
+        if self.wake_armed {
+            self.push_cancel(encode(TAG_WAKE, 0, 0));
+        }
+        loop {
+            self.flush_overflow();
+            if self.kernel_sqes == 0 {
+                break;
+            }
+            // Submit the cancels and reap what has already completed even
+            // when the deadline has passed: a caller that drains with an
+            // expired deadline still gets every completion the kernel holds.
+            self.ring.submit_and_get_events()?;
+            let before = self.kernel_sqes;
+            self.reap();
+            if self.kernel_sqes == 0 {
+                break;
+            }
+            if self.kernel_sqes < before {
+                continue;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let left = (deadline - now).min(if self.overflow.is_empty() {
+                Duration::MAX
+            } else {
+                OVERFLOW_RETRY
+            });
+            self.ring.submit_and_wait_timeout(1, left)?;
+            self.reap();
+        }
+        let closes: Vec<u64> = self
+            .slots
+            .iter_mut()
+            .filter_map(|s| s.close.take().map(|(ud, _)| ud))
+            .collect();
+        for ud in closes {
+            self.complete_now(ud, -libc::ECANCELED);
+        }
+        self.collect(out);
+        Ok(self.in_flight)
+    }
+}
+
+impl Drop for UringBackend {
+    /// What the kernel can still write after the ring closes (the wake
+    /// buffer, a send's `msghdr`) is leaked while requests remain.
+    fn drop(&mut self) {
+        if self.kernel_sqes > 0 {
+            std::mem::forget(std::mem::replace(&mut self.wake_buf, Box::new(0)));
+            std::mem::forget(std::mem::take(&mut self.ops));
+        }
+    }
+}
+
+impl UringBackend {
+    fn submit_send(&mut self, user_data: u64, slot: usize, iov: Vec<libc::iovec>, vectored: bool) {
+        let total: usize = iov.iter().map(|v| v.iov_len).sum();
+        if total == 0 {
+            self.complete_now(user_data, 0);
+            return;
+        }
+        let st = Box::new(SendState {
+            iov,
+            vectored,
+            cur: Vec::new(),
+            // SAFETY: a zeroed `msghdr` is valid (no name, no control).
+            msg: unsafe { std::mem::zeroed() },
+            total,
+            progress: 0,
+            reported: 0,
+            posted: false,
+            waited: false,
+            sending: false,
+            waiting: false,
+            in_backstop: false,
+        });
+        let index = self.new_op(user_data, slot, Kind::Send(st));
+        self.start_send(index);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::portable::mio::tests::LoopbackHarness;
+
+    contract_tests!(loopback, LoopbackHarness::with_setup(UringBackend::setup));
+
+    /// A backend whose submission queue holds 8 entries, fewer than the
+    /// harness's 64 operations in flight, so pushes find the queue full and
+    /// the engine submits to make room.
+    fn small_sq(limits: &Limits) -> io::Result<UringBackend> {
+        let config = Config {
+            sq_entries: 8,
+            cq_entries: 16,
+            ..Config::default()
+        };
+        UringBackend::for_worker(&config, limits)
+    }
+
+    contract_tests!(small_sq, LoopbackHarness::with_setup(small_sq));
+
+    /// A `Cancel` submitted after a file's `Close` ends the read the close
+    /// waits for, and the close then completes.
+    #[test]
+    fn a_cancel_after_a_files_close_ends_its_read() {
+        use crate::backend::completion_backend::contract::Harness;
+        use std::os::unix::ffi::OsStrExt;
+        let h = LoopbackHarness::with_setup(UringBackend::setup);
+        let mut b = UringBackend::setup(&h.limits()).expect("setup");
+        let path =
+            std::env::temp_dir().join(format!("ringline-uring-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: a valid path string.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0, "mkfifo");
+        // Read-write, so the open does not wait for a writer and a read
+        // waits for data.
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("open the FIFO");
+        let _ = std::fs::remove_file(&path);
+        let fd = b.register(file.into(), FdKind::File).expect("register");
+        let mut buf = [0u8; 8];
+        let read = Op::Read {
+            fd,
+            offset: 0,
+            buf: buf.as_mut_ptr(),
+            len: 8,
+            region: crate::buffer::fixed::RegionId::UNREGISTERED,
+        };
+        // SAFETY: `buf` outlives the read, which completes below.
+        unsafe { b.submit(read, 1) }.expect("read");
+        let mut out = Vec::new();
+        b.wait(&mut out, Some(Duration::from_millis(50)))
+            .expect("wait");
+        assert!(out.is_empty(), "the FIFO read waits: {out:?}");
+        // SAFETY: the operations name no memory.
+        unsafe { b.submit(Op::Close { fd, reset: false }, 2) }.expect("close");
+        unsafe { b.submit(Op::Cancel { fd, target: 1 }, 3) }.expect("cancel");
+        let end = Instant::now() + Duration::from_secs(5);
+        while out.len() < 3 && Instant::now() < end {
+            b.wait(&mut out, Some(Duration::from_millis(100)))
+                .expect("wait");
+        }
+        let result = |ud| out.iter().find(|c| c.user_data == ud).map(|c| c.result);
+        assert_eq!(result(3), Some(0), "the cancel found the read: {out:?}");
+        assert_eq!(result(1), Some(-libc::ECANCELED), "{out:?}");
+        assert_eq!(result(2), Some(0), "{out:?}");
+    }
+
+    /// Pushes the ring refuses wait in the overflow queue, and the pushes
+    /// after them queue behind them, so `submit` still succeeds (contract 1).
+    /// The next wait pushes them, and every receive completes.
+    #[test]
+    fn pushes_the_ring_refuses_wait_in_the_overflow_queue() {
+        use crate::backend::completion_backend::contract::Harness;
+        const N: usize = 8;
+        let mut h = LoopbackHarness::with_setup(UringBackend::setup);
+        let mut b = h.setup();
+        let mut bufs = [[0u8; 8]; N];
+        let (fds, mut peers): (Vec<_>, Vec<_>) = (0..N).map(|_| h.stream(&mut b)).unzip();
+        b.ring.force_push_failures(2);
+        for (i, (buf, &fd)) in bufs.iter_mut().zip(&fds).enumerate() {
+            let op = Op::Recv {
+                fd,
+                buf: buf.as_mut_ptr(),
+                len: 8,
+            };
+            // SAFETY: `bufs` outlives the backend's use of it: every receive
+            // completes below.
+            unsafe { b.submit(op, i as u64) }.expect("submit");
+        }
+        assert_eq!(b.overflow.len(), N, "the refused push and those after it");
+        for p in &mut peers {
+            h.peer_write(&mut b, p, b"x");
+        }
+        let mut out = Vec::new();
+        let end = Instant::now() + Duration::from_secs(10);
+        while out.len() < N && Instant::now() < end {
+            b.wait(&mut out, Some(Duration::from_millis(100)))
+                .expect("wait");
+        }
+        assert_eq!(out.len(), N, "{out:?}");
+        assert!(out.iter().all(|c| c.result == 1), "{out:?}");
+        assert!(b.overflow.is_empty());
+    }
+}

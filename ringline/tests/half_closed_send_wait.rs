@@ -76,13 +76,13 @@ fn payload(start: usize, len: usize) -> Vec<u8> {
 
 /// The `iou-wrk` threads of this process. The mio backend has no io-wq, so
 /// none.
-#[cfg(not(has_io_uring))]
+#[cfg(not(any(has_io_uring, uring_engine_only)))]
 fn iou_threads() -> usize {
     0
 }
 
 /// The `iou-wrk` threads of this process.
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 fn iou_threads() -> usize {
     std::fs::read_dir("/proc/self/task")
         .unwrap()
@@ -481,12 +481,12 @@ fn paced_send_arrives_intact<H: AsyncEventHandler>(fin: bool) {
     if let Some(i) = (0..len).find(|&i| head[i] != pattern(i)) {
         panic!("paced peer: payload differs at byte {i}");
     }
-    #[cfg(has_io_uring)]
+    #[cfg(any(has_io_uring, uring_engine_only))]
     assert!(
         took < Duration::from_secs(10),
         "held to the backstop: {took:?}"
     );
-    #[cfg(not(has_io_uring))]
+    #[cfg(not(any(has_io_uring, uring_engine_only)))]
     let _ = took;
     drop(peer);
     stop(&runtime, handles);
@@ -505,7 +505,7 @@ fn a_paced_send_arrives_intact_without_a_fin() {
 /// The socket closes once the send that waited on a multishot poll finishes:
 /// the poll does not hold it open.
 #[test]
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 fn a_connection_with_a_multishot_poll_closes() {
     let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let len = 8 << 20;
@@ -705,7 +705,7 @@ fn unix_peer_shutdown_fails_the_send(tick_us: u64, how: Shutdown) {
 /// with no runtime, on a full socket whose peer has half-closed holds an
 /// `iou-wrk` thread. It shows `iou_threads` counts them.
 #[test]
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 fn a_waitall_send_on_a_half_closed_peer_holds_a_thread() {
     use io_uring::{IoUring, opcode, types};
     let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());

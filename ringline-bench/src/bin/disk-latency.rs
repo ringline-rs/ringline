@@ -131,7 +131,7 @@ struct Args {
 struct Report {
     op: Op,
     path: String,
-    backend: &'static str,
+    backend: String,
     qd: usize,
     block_size: usize,
     offset: u64,
@@ -335,10 +335,7 @@ async fn run(args: &Args) -> std::io::Result<Report> {
     Ok(Report {
         op: args.op,
         path: args.path.clone(),
-        backend: match ringline::backend() {
-            ringline::Backend::IoUring => "io_uring",
-            _ => "mio",
-        },
+        backend: ringline::backend().to_string(),
         qd: args.qd,
         block_size: args.block_size,
         offset: args.offset,

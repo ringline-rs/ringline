@@ -55,7 +55,10 @@ pub enum Error {
     /// The backend is chosen at build time by `build.rs` (Linux 6.8+ host
     /// gets io_uring); the only opt-out is the `force-mio` cargo feature,
     /// e.g. `cargo build --features ringline/force-mio` from a dependent
-    /// crate. There is no runtime fallback.
+    /// crate. There is no runtime fallback. In the opt-in
+    /// `--cfg ringline_uring_backend` build, a ring the kernel refuses at
+    /// worker setup is reported as [`Error::Io`] with the same message; the
+    /// kernel-floor check still returns this variant.
     #[error("ring setup: {0}")]
     RingSetup(String),
 
@@ -169,7 +172,7 @@ pub enum Error {
 /// `rings_charged` with [`crate::memlock::kernel_charges_rings`], which creates
 /// the child process of [`crate::memlock::probe_ring_charge`] when no earlier
 /// call has cached a result.
-#[cfg(any(has_io_uring, test))]
+#[cfg(any(has_io_uring, uring_engine_only, test))]
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct RingSetupProbe {
     /// `kernel.io_uring_disabled`: 0 = allowed, 1 = restricted to
@@ -191,7 +194,7 @@ pub(crate) struct RingSetupProbe {
     pub(crate) cap_ipc_lock: bool,
 }
 
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 impl RingSetupProbe {
     /// Read the policy sysctls from `/proc/sys`. Every failure collapses to
     /// `None`; this runs only after `io_uring_setup(2)` has already failed,
@@ -211,13 +214,13 @@ impl RingSetupProbe {
     }
 }
 
-#[cfg(any(has_io_uring, test))]
+#[cfg(any(has_io_uring, uring_engine_only, test))]
 const MIO_HINT: &str = "or build with the `force-mio` cargo feature \
     (`--features ringline/force-mio`) to use the mio backend instead";
 
 /// Name an errno the way strace and the man pages do, so the message can
 /// be searched for. `None` for non-OS errors.
-#[cfg(any(has_io_uring, test))]
+#[cfg(any(has_io_uring, uring_engine_only, test))]
 pub(crate) fn errno_name(err: &io::Error) -> Option<&'static str> {
     Some(match err.raw_os_error()? {
         libc::EPERM => "EPERM",
@@ -241,7 +244,7 @@ pub(crate) fn errno_name(err: &io::Error) -> Option<&'static str> {
 /// `SystemCallFilter=`), and the sysctl value distinguishes the two. The
 /// bare OS error ("Operation not permitted") says none of that, and `sudo`
 /// does not help when the sysctl is 2.
-#[cfg(any(has_io_uring, test))]
+#[cfg(any(has_io_uring, uring_engine_only, test))]
 pub(crate) fn describe_ring_setup_failure(err: &io::Error, probe: &RingSetupProbe) -> String {
     let mut msg = String::from("io_uring_setup(2): ");
     msg.push_str(&err.to_string());
@@ -337,7 +340,7 @@ pub(crate) fn describe_ring_setup_failure(err: &io::Error, probe: &RingSetupProb
 /// the sentence that names the limit as the likely cause of an `ENOMEM` and
 /// says how to raise it. `None` when the charge does not apply: a kernel
 /// that does not charge rings, a process with `CAP_IPC_LOCK`, or no limit.
-#[cfg(any(has_io_uring, test))]
+#[cfg(any(has_io_uring, uring_engine_only, test))]
 fn memlock_cause(probe: &RingSetupProbe, what: &str) -> Option<String> {
     if probe.cap_ipc_lock
         || probe.memlock_soft == Some(libc::RLIM_INFINITY)
@@ -361,12 +364,12 @@ fn memlock_cause(probe: &RingSetupProbe, what: &str) -> Option<String> {
     ))
 }
 
-#[cfg(any(has_io_uring, test))]
+#[cfg(any(has_io_uring, uring_engine_only, test))]
 impl Error {
     /// Wrap an `io_uring_setup(2)` failure as [`Error::RingSetup`] with the
     /// cause and fix spelled out. Probes the policy sysctls on the failure
     /// path only.
-    #[cfg(has_io_uring)]
+    #[cfg(any(has_io_uring, uring_engine_only))]
     pub(crate) fn ring_setup(err: io::Error) -> Self {
         Self::ring_setup_with_probe(err, &RingSetupProbe::read())
     }
@@ -379,7 +382,7 @@ impl Error {
 /// What ringline can read about the machine's CPUs, to say why the kernel
 /// refused an SQPOLL thread's CPU. `None` in a field means it could not be
 /// read.
-#[cfg(any(has_io_uring, test))]
+#[cfg(any(has_io_uring, uring_engine_only, test))]
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SqCpuProbe {
     /// `sysconf(_SC_NPROCESSORS_CONF)`.
@@ -388,7 +391,7 @@ pub(crate) struct SqCpuProbe {
     pub(crate) online: Option<String>,
 }
 
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 impl SqCpuProbe {
     pub(crate) fn read() -> Self {
         let configured = match unsafe { libc::sysconf(libc::_SC_NPROCESSORS_CONF) } {
@@ -402,7 +405,7 @@ impl SqCpuProbe {
 
 /// Whether a kernel CPU list (`0-3,6`) holds `cpu`; `None` if it does not
 /// parse.
-#[cfg(any(has_io_uring, test))]
+#[cfg(any(has_io_uring, uring_engine_only, test))]
 fn cpu_list_contains(list: &str, cpu: u32) -> Option<bool> {
     let mut found = false;
     for part in list.trim().split(',').filter(|p| !p.is_empty()) {
@@ -424,7 +427,7 @@ fn cpu_list_contains(list: &str, cpu: u32) -> Option<bool> {
 /// from 6.11.2, 6.6.54 and 6.1.113, one outside the caller's cpuset
 /// (`io_sq_offload_create`). The cpuset is not read here; it is the reason
 /// given when the other two do not apply.
-#[cfg(any(has_io_uring, test))]
+#[cfg(any(has_io_uring, uring_engine_only, test))]
 pub(crate) fn sq_cpu_reason(cpu: u32, probe: &SqCpuProbe) -> String {
     if let Some(n) = probe.configured
         && cpu as usize >= n
@@ -443,7 +446,7 @@ pub(crate) fn sq_cpu_reason(cpu: u32, probe: &SqCpuProbe) -> String {
 }
 
 /// Where worker `worker`'s SQPOLL CPU came from, for an error message.
-#[cfg(any(has_io_uring, test))]
+#[cfg(any(has_io_uring, uring_engine_only, test))]
 pub(crate) fn sq_cpu_source(spec: Option<&crate::config::SqpollCpus>, worker: usize) -> String {
     match spec {
         Some(crate::config::SqpollCpus::Base(base)) => {
@@ -459,7 +462,7 @@ pub(crate) fn sq_cpu_source(spec: Option<&crate::config::SqpollCpus>, worker: us
 /// The message for an `EINVAL` from `io_uring_setup(2)` on worker `worker`'s
 /// ring, whose SQPOLL thread is pinned to `cpu`, when the kernel refused that
 /// CPU and `problem` says why.
-#[cfg(any(has_io_uring, test))]
+#[cfg(any(has_io_uring, uring_engine_only, test))]
 pub(crate) fn describe_sq_cpu_refused(
     err: &io::Error,
     cpu: u32,
@@ -479,7 +482,7 @@ pub(crate) fn describe_sq_cpu_refused(
 /// ring up without that CPU failed with `retry_err` (not `EINVAL`), so it is
 /// unknown whether the kernel refused the CPU. It names the errno without
 /// parentheses, so the message is not read as an `ENOMEM` from setup.
-#[cfg(any(has_io_uring, test))]
+#[cfg(any(has_io_uring, uring_engine_only, test))]
 pub(crate) fn describe_sq_cpu_unresolved(
     cpu: u32,
     worker: usize,
@@ -497,14 +500,14 @@ pub(crate) fn describe_sq_cpu_unresolved(
 /// (fixed) buffers against it unless the process holds `CAP_IPC_LOCK`, and
 /// distros default it to 8 MiB or 64 MiB, so a large `registered_regions`
 /// config is the usual way to hit it.
-#[cfg(any(has_io_uring, test))]
+#[cfg(any(has_io_uring, uring_engine_only, test))]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct MemlockLimit {
     pub(crate) soft: u64,
     pub(crate) hard: u64,
 }
 
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 impl MemlockLimit {
     pub(crate) fn read() -> io::Result<Self> {
         let mut rlim: libc::rlimit = unsafe { std::mem::zeroed() };
@@ -519,7 +522,7 @@ impl MemlockLimit {
 }
 
 /// What to do about `RLIMIT_MEMLOCK` before registering `required` bytes.
-#[cfg(any(has_io_uring, test))]
+#[cfg(any(has_io_uring, uring_engine_only, test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MemlockPlan {
     Sufficient,
@@ -530,7 +533,7 @@ pub(crate) enum MemlockPlan {
     HardTooLow,
 }
 
-#[cfg(any(has_io_uring, test))]
+#[cfg(any(has_io_uring, uring_engine_only, test))]
 pub(crate) fn memlock_plan(required: u64, limit: &MemlockLimit) -> MemlockPlan {
     if required == 0 || limit.soft >= required {
         MemlockPlan::Sufficient
@@ -541,12 +544,12 @@ pub(crate) fn memlock_plan(required: u64, limit: &MemlockLimit) -> MemlockPlan {
     }
 }
 
-#[cfg(any(has_io_uring, test))]
+#[cfg(any(has_io_uring, uring_engine_only, test))]
 fn kib_ceil(bytes: u64) -> u64 {
     bytes.div_ceil(1024)
 }
 
-#[cfg(any(has_io_uring, test))]
+#[cfg(any(has_io_uring, uring_engine_only, test))]
 fn rlim_kib(v: u64) -> String {
     if v == libc::RLIM_INFINITY {
         "unlimited".to_string()
@@ -557,7 +560,7 @@ fn rlim_kib(v: u64) -> String {
 
 /// The shortfall message shared by the launch-time preflight and a failed
 /// registration. `what` names the memory being pinned ("2 registered regions").
-#[cfg(any(has_io_uring, test))]
+#[cfg(any(has_io_uring, uring_engine_only, test))]
 pub(crate) fn describe_memlock_shortfall(
     required: u64,
     limit: &MemlockLimit,
@@ -580,7 +583,7 @@ pub(crate) fn describe_memlock_shortfall(
 /// What a failed buffer registration pinned: one buffer added to a ring that
 /// may already hold others, or every region registered on a new ring at
 /// setup.
-#[cfg(any(has_io_uring, test))]
+#[cfg(any(has_io_uring, uring_engine_only, test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Pinned {
     Buffer,
@@ -591,7 +594,7 @@ pub(crate) enum Pinned {
 /// kernel compares the limit with this memory plus everything the user has
 /// already charged, so if the limit is the cause, the shortfall is in what was
 /// charged before.
-#[cfg(any(has_io_uring, test))]
+#[cfg(any(has_io_uring, uring_engine_only, test))]
 fn describe_memlock_already_charged(bytes: u64, limit: &MemlockLimit, pinned: Pinned) -> String {
     let kib = kib_ceil(bytes);
     let (subject, earlier) = match pinned {
@@ -661,7 +664,7 @@ pub(crate) fn describe_region_charge(
 /// that cannot stay pinned where it is, and pins again. When a migration
 /// fails, the pin returns `ENOMEM`, or a short count that io_uring reports
 /// as `EFAULT`.
-#[cfg(any(has_io_uring, test))]
+#[cfg(any(has_io_uring, uring_engine_only, test))]
 const LONGTERM_PIN_MIGRATION_HINT: &str = "The kernel fails a registration \
     with this error when it cannot migrate a page it must move before pinning \
     it long-term: pages in ZONE_MOVABLE, or in MIGRATE_CMA or MIGRATE_ISOLATE \
@@ -680,7 +683,7 @@ const LONGTERM_PIN_MIGRATION_HINT: &str = "The kernel fails a registration \
 /// from a buffer larger than 1 GiB or of length 0, from a range that is
 /// unmapped or cannot be pinned for writing, or from that same failed
 /// migration.
-#[cfg(any(has_io_uring, test))]
+#[cfg(any(has_io_uring, uring_engine_only, test))]
 pub(crate) fn describe_buffer_registration_failure(
     err: &io::Error,
     bytes: u64,
@@ -747,8 +750,8 @@ pub(crate) fn describe_buffer_registration_failure(
 /// `memlock_rings` registers one under a one-page limit on those kernels (#426,
 /// #940). There the hint says `ulimit -l` will not help and points at the
 /// cgroup memory limit and the map-count ceiling instead.
-#[cfg(any(has_io_uring, test))]
-#[cfg_attr(not(has_io_uring), allow(dead_code))]
+#[cfg(any(has_io_uring, uring_engine_only, test))]
+#[cfg_attr(not(any(has_io_uring, uring_engine_only)), allow(dead_code))]
 pub(crate) fn provided_ring_enomem_hint(probe: &RingSetupProbe) -> String {
     const OTHER_CAUSES: &str = "the cgroup memory limit (`memory.max` and \
         `memory.events` under /sys/fs/cgroup), which is the usual cause in a \
@@ -775,7 +778,7 @@ pub(crate) fn provided_ring_enomem_hint(probe: &RingSetupProbe) -> String {
     }
 }
 
-#[cfg(any(has_io_uring, test))]
+#[cfg(any(has_io_uring, uring_engine_only, test))]
 impl Error {
     /// Wrap a failed buffer registration as [`Error::BufferRegistration`].
     pub(crate) fn buffer_registration(

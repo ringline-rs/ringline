@@ -20,7 +20,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   does not fit in a buffer with its 144-byte receive header and address
   region is dropped, and on a connected socket a datagram longer than a
   buffer is cut short). Both are true on the io_uring backend and false on
-  mio.
+  mio and on the portable driver over io_uring (below).
+
+- An opt-in build, `RUSTFLAGS="--cfg ringline_uring_backend"` on Linux 6.8
+  or later, runs the portable driver (the one the mio backend uses) on
+  io_uring instead of mio. `backend()` returns `Backend::PortableIoUring`,
+  which exists only in that build. Stream sockets, connects, waits for a
+  datagram to arrive, and fs and direct I/O reads and writes go through the
+  ring; datagram sends and receives are system calls on the socket, and
+  opens, fsyncs and the other file operations stay on the disk-I/O thread
+  pool. The launch checks the kernel floor and `RLIMIT_MEMLOCK` (for the
+  ring) as the io_uring backend does. NVMe passthrough, zero-copy sends and
+  provided-buffer UDP receives are not available in it. A ring setup the
+  kernel refuses is reported as `Error::Io` carrying the same message, not
+  `Error::RingSetup`. Without the cfg, the io_uring and mio builds behave as
+  before.
 
 - `UdpSendHalf::take_error` and `UdpSocket::take_error` return and clear a
   UDP socket's pending send error, as `std::net::UdpSocket::take_error`

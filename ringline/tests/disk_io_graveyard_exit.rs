@@ -4,11 +4,11 @@
 //! `worker::disk_exit_tests`, not here).
 //!
 //! Its own test binary: it installs a global allocator that counts frees of
-//! one distinctive allocation size. mio only: the read is queued on the
+//! one distinctive allocation size. Disk-I/O pool only (mio): the read is queued on the
 //! disk-I/O pool behind an open that is held until after the worker joins.
 //! Linux only: it uses `mkfifo`.
 
-#![cfg(all(target_os = "linux", not(has_io_uring)))]
+#![cfg(all(target_os = "linux", not(has_io_uring), not(uring_engine_only)))]
 #![allow(clippy::manual_async_fn)]
 
 mod common;
