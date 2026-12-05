@@ -65,8 +65,12 @@ pub(crate) struct DriverCtx<'a> {
     /// Direct I/O fds, indexed by file slot.
     pub(crate) direct_io_fds: &'a mut Vec<Option<std::sync::Arc<std::os::fd::OwnedFd>>>,
     /// See `Driver::disk_slots`.
-    pub(crate) disk_slots:
-        &'a mut Vec<Option<(crate::runtime::DiskIoKey, crate::backend::portable::BackendFd)>>,
+    pub(crate) disk_slots: &'a mut Vec<
+        Option<(
+            crate::runtime::DiskIoKey,
+            crate::backend::portable::BackendFd,
+        )>,
+    >,
     pub(crate) disk_slots_free: &'a mut Vec<u32>,
     /// See `Driver::fs_backend_fds`.
     pub(crate) fs_backend_fds: &'a mut Vec<Option<crate::backend::portable::BackendFd>>,
@@ -414,7 +418,7 @@ impl<'a> DriverCtx<'a> {
     }
 
     /// Submit a filesystem read via the disk I/O pool.
-    #[cfg(test)]
+    #[cfg(all(test, not(uring_engine_only)))]
     pub(crate) unsafe fn fs_read(
         &mut self,
         file: crate::fs::File,
@@ -439,7 +443,7 @@ impl<'a> DriverCtx<'a> {
     }
 
     /// Submit a filesystem write via the disk I/O pool.
-    #[cfg(test)]
+    #[cfg(all(test, not(uring_engine_only)))]
     pub(crate) unsafe fn fs_write(
         &mut self,
         file: crate::fs::File,

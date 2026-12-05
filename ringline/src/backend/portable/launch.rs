@@ -24,9 +24,7 @@ impl DriverLaunch for Driver {
 
     #[cfg(uring_engine_only)]
     fn check_kernel() -> Result<(), crate::error::Error> {
-        crate::backend::uring::launch::check_kernel_floor(
-            crate::memlock::KernelVersion::current(),
-        )
+        crate::backend::uring::launch::check_kernel_floor(crate::memlock::KernelVersion::current())
     }
 
     #[cfg(not(uring_engine_only))]

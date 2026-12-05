@@ -88,7 +88,10 @@ fn supports_matches_the_udp_paths_behaviour() {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert!(STARTED.load(Ordering::SeqCst) > 0, "the UDP handler started");
+    assert!(
+        STARTED.load(Ordering::SeqCst) > 0,
+        "the UDP handler started"
+    );
 
     let client = UdpSocket::bind("127.0.0.1:0").unwrap();
     client

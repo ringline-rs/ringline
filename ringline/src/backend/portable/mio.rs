@@ -494,7 +494,6 @@ pub(super) unsafe fn recv_datagram(
     unsafe { libc::recvfrom(fd, buf.cast(), len as usize, 0, addr.cast(), &mut alen) }
 }
 
-
 /// Send one datagram on the socket `fd` now, without waiting:
 /// [`CompletionBackend::try_send_to`] on a descriptor the caller has looked
 /// up. `fd` is non-blocking.
@@ -1882,12 +1881,7 @@ pub(super) mod tests {
             *p = MioPeer::Stream(None);
         }
 
-        fn peer_read(
-            &mut self,
-            _b: &mut B,
-            p: &mut MioPeer,
-            out: &mut Vec<u8>,
-        ) -> PeerState {
+        fn peer_read(&mut self, _b: &mut B, p: &mut MioPeer, out: &mut Vec<u8>) -> PeerState {
             let s = p.stream();
             let mut buf = [0u8; 64 * 1024];
             loop {

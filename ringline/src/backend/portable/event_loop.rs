@@ -23,9 +23,9 @@ use crate::runtime::{CURRENT_TASK_ID, Executor};
 use crate::backend::completion_backend::{Completion, CompletionBackend, Op};
 
 use super::driver::{
-    InFlightRecv, PendingSend, RecvArm, RecvBuf, SendSide, UD_CLOSE, UD_CONNECT, UD_DISK,
-    UD_CANCEL, UD_FILE_CLOSE, UD_HANGUP, UD_RECV, UD_SEND, UD_SHUTDOWN, UD_SOCKOPT, UD_UDP_RECV, UD_WRITABLE,
-    decode_user_data, encode_user_data,
+    InFlightRecv, PendingSend, RecvArm, RecvBuf, SendSide, UD_CANCEL, UD_CLOSE, UD_CONNECT,
+    UD_DISK, UD_FILE_CLOSE, UD_HANGUP, UD_RECV, UD_SEND, UD_SHUTDOWN, UD_SOCKOPT, UD_UDP_RECV,
+    UD_WRITABLE, decode_user_data, encode_user_data,
 };
 use crate::backend::udp_drain::{DrainAction, UDP_RECV_RETRY, udp_drain_action};
 
@@ -2400,6 +2400,10 @@ mod tests {
     /// held, not sent, and is sent once the write completes (#905). The
     /// pool's one thread is held in the open of a FIFO, so the write waits
     /// in the pool's queue.
+    ///
+    /// Pool build only: over io_uring the write runs on the ring, and its
+    /// result arrives through the backend, not the pool's channel.
+    #[cfg(not(uring_engine_only))]
     #[test]
     fn an_fsync_waits_in_the_worker_for_an_earlier_write() {
         let config = ConfigBuilder::new()
@@ -2530,6 +2534,10 @@ mod tests {
     /// and complete while it stays held, and the fsync is sent once the
     /// write before it completes (#905). The earlier write is a stand-in
     /// entry in `write_orders`.
+    ///
+    /// Pool build only: over io_uring the write runs on the ring, and its
+    /// result arrives through the backend, not the pool's channel.
+    #[cfg(not(uring_engine_only))]
     #[test]
     fn a_held_fsync_delays_no_later_write_or_read() {
         let config = ConfigBuilder::new()
@@ -4803,9 +4811,11 @@ mod tests {
         let chunk = [7u8; 1 << 16];
         for _ in 0..500 {
             loop {
-                // SAFETY: `chunk` outlives the call; the socket is
-                // non-blocking.
-                let n = unsafe { libc::send(fd, chunk.as_ptr().cast(), chunk.len(), 0) };
+                // SAFETY: `chunk` outlives the call. `MSG_DONTWAIT`, since
+                // a socket the io_uring backend holds is left blocking.
+                let n = unsafe {
+                    libc::send(fd, chunk.as_ptr().cast(), chunk.len(), libc::MSG_DONTWAIT)
+                };
                 if n < 0 {
                     let e = io::Error::last_os_error();
                     assert_eq!(e.kind(), io::ErrorKind::WouldBlock, "fill: {e}");

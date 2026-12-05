@@ -817,10 +817,8 @@ impl Driver {
         let target = encode_user_data(UD_DISK, 0, slot as u32);
         // SAFETY: the operation names no memory.
         let _ = unsafe {
-            self.backend.submit(
-                Op::Cancel { fd, target },
-                encode_user_data(UD_CANCEL, 0, 0),
-            )
+            self.backend
+                .submit(Op::Cancel { fd, target }, encode_user_data(UD_CANCEL, 0, 0))
         };
     }
 
@@ -964,7 +962,11 @@ impl Driver {
         #[cfg(uring_engine_only)]
         // SAFETY: `fd` is open for the call.
         let raw = unsafe {
-            libc::fcntl(std::os::fd::AsRawFd::as_raw_fd(fd), libc::F_DUPFD_CLOEXEC, 0)
+            libc::fcntl(
+                std::os::fd::AsRawFd::as_raw_fd(fd),
+                libc::F_DUPFD_CLOEXEC,
+                0,
+            )
         };
         if raw < 0 {
             return;
@@ -1141,8 +1143,7 @@ impl Driver {
             });
         }
         let backend_files = backend.caps().contains(Caps::FILE_OPS);
-        let defer_recv_arm =
-            config.defer_recv_arm && backend.caps().contains(Caps::DEFER_RECV_ARM);
+        let defer_recv_arm = config.defer_recv_arm && backend.caps().contains(Caps::DEFER_RECV_ARM);
 
         let mut accumulators = AccumulatorTable::new_with_max(
             config.max_connections,
@@ -4564,9 +4565,11 @@ pub(crate) mod tests {
         // peer's receive buffer after a full send buffer refuses a write.
         for _ in 0..500 {
             loop {
-                // SAFETY: `chunk` outlives the call; the socket is
-                // non-blocking.
-                let n = unsafe { libc::send(fd, chunk.as_ptr().cast(), chunk.len(), 0) };
+                // SAFETY: `chunk` outlives the call. `MSG_DONTWAIT`, since
+                // a socket the io_uring backend holds is left blocking.
+                let n = unsafe {
+                    libc::send(fd, chunk.as_ptr().cast(), chunk.len(), libc::MSG_DONTWAIT)
+                };
                 if n < 0 {
                     let e = io::Error::last_os_error();
                     assert_eq!(e.kind(), io::ErrorKind::WouldBlock, "fill: {e}");

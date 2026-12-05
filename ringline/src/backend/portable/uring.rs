@@ -254,10 +254,8 @@ impl UringBackend {
     /// Create the backend for one worker, with the ring sized and flagged
     /// from `config`.
     pub(crate) fn for_worker(config: &Config, limits: &Limits) -> io::Result<Self> {
-        crate::backend::uring::launch::check_kernel_floor(
-            crate::memlock::KernelVersion::current(),
-        )
-        .map_err(to_io)?;
+        crate::backend::uring::launch::check_kernel_floor(crate::memlock::KernelVersion::current())
+            .map_err(to_io)?;
         let ring = Ring::setup(config).map_err(to_io)?;
         // The kernel refuses a table larger than RLIMIT_NOFILE.
         let mut rl: libc::rlimit = unsafe { std::mem::zeroed() };
@@ -444,8 +442,20 @@ impl UringBackend {
         unsafe { self.push(Sqe::new(op, ud)) };
     }
 
+    /// Move the ready completions to `out`. An operation stays counted in
+    /// flight until its final completion is collected, as on `MioBackend`; a
+    /// progress completion leaves it in flight (contract 4).
+    fn collect(&mut self, out: &mut Vec<Completion>) {
+        let ended = self
+            .ready
+            .iter()
+            .filter(|c| c.flags & F_PROGRESS == 0)
+            .count();
+        self.in_flight -= ended;
+        out.append(&mut self.ready);
+    }
+
     fn complete_now(&mut self, user_data: u64, result: i32) {
-        self.in_flight -= 1;
         self.ready.push(Completion {
             user_data,
             result,
@@ -465,7 +475,6 @@ impl UringBackend {
             let target = encode(TAG_ROOM, index, e.generation);
             self.push_cancel(target);
         }
-        self.in_flight -= 1;
         self.ready.push(Completion {
             user_data: ud,
             result,
@@ -500,7 +509,10 @@ impl UringBackend {
     /// Whether operation `index`'s descriptor is closing or the backend is
     /// draining, so that it ends with `-ECANCELED` instead of continuing.
     fn ending(&self, index: u32) -> bool {
-        self.drained || self.slots[self.ops[index as usize].slot as usize].close.is_some()
+        self.drained
+            || self.slots[self.ops[index as usize].slot as usize]
+                .close
+                .is_some()
     }
 
     /// Send the remainder of `Send`/`SendV` `index`.
@@ -806,9 +818,7 @@ impl UringBackend {
         let slot = self.ops[index as usize].slot as usize;
         let room = self.ops[index as usize].room;
         let ready = res < 0
-            || res as i16
-                & (libc::POLLOUT | libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)
-                != 0;
+            || res as i16 & (libc::POLLOUT | libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0;
         match &mut self.ops[index as usize].kind {
             Kind::Send(st) => {
                 if ending {
@@ -1095,6 +1105,13 @@ impl CompletionBackend for UringBackend {
         match op {
             Op::Close { reset, .. } => {
                 self.slots[slot].close = Some((user_data, reset));
+                if file {
+                    // A file operation submitted before the `Close` completes
+                    // on the open file, as on `MioBackend`; the close waits
+                    // for it.
+                    self.try_close(slot);
+                    return Ok(());
+                }
                 // Operations waiting inside the backend end here; those in
                 // the ring are cancelled and end at their completion.
                 let waiting: Vec<u32> = self.slots[slot]
@@ -1291,7 +1308,7 @@ impl CompletionBackend for UringBackend {
         };
         self.reap();
         self.run_backstop();
-        out.append(&mut self.ready);
+        self.collect(out);
         r
     }
 
@@ -1301,7 +1318,7 @@ impl CompletionBackend for UringBackend {
         let r = self.ring.submit_and_get_events();
         self.reap();
         self.run_backstop();
-        out.append(&mut self.ready);
+        self.collect(out);
         r
     }
 
@@ -1346,6 +1363,18 @@ impl CompletionBackend for UringBackend {
             if self.kernel_sqes == 0 {
                 break;
             }
+            // Submit the cancels and reap what has already completed even
+            // when the deadline has passed: a caller that drains with an
+            // expired deadline still gets every completion the kernel holds.
+            self.ring.submit_and_get_events()?;
+            let before = self.kernel_sqes;
+            self.reap();
+            if self.kernel_sqes == 0 {
+                break;
+            }
+            if self.kernel_sqes < before {
+                continue;
+            }
             let now = Instant::now();
             if now >= deadline {
                 break;
@@ -1366,7 +1395,7 @@ impl CompletionBackend for UringBackend {
         for ud in closes {
             self.complete_now(ud, -libc::ECANCELED);
         }
-        out.append(&mut self.ready);
+        self.collect(out);
         Ok(self.in_flight)
     }
 }
