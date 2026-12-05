@@ -903,7 +903,7 @@ impl AccumulatorTable {
             note_copied(data.len());
         } else {
             // `buf` holds the remainder `unfreeze` merged above. The only
-            // caller, the io_uring forward's error path, takes this branch
+            // non-test caller, the io_uring forward's error path, takes this branch
             // when the chunk it failed to send was shorter than the bytes
             // `take_frozen` returned and it put the rest back. Build a new
             // buffer with the chunk first, copying the chunk and the

@@ -191,7 +191,7 @@ Departure 4 applied in `SendCapacityQueue` (PR 5's module), where
 also called from `poll_ready_tasks`, before the loop's flush.
 Test: `canceled_submitted_backpressured_send_cannot_complete_the_next_send`
 is deferred to PR 9 (needs the future); this PR's tests are `#[cfg(test)]`
-unit tests in the mio driver and event loop that drive `send_bounded`
+unit tests in the portable driver and event loop that drive `send_bounded`
 directly and assert the completion fan-out. No changelog line.
 
 ### PR 7 — io_uring completion identity

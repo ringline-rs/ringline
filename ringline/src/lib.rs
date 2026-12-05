@@ -128,17 +128,15 @@
 //! The backend is selected at build time by `build.rs`: a Linux host whose
 //! kernel is 6.8+ gets the io_uring backend, everything else gets mio.
 //!
-//! io_uring backend: Linux 6.8+. Its driver is the io_uring driver.
-//! Requires io_uring with multishot recv, ring-provided buffers, SendMsgZc,
-//! fixed file table support, setsockopt on a fixed file, and fixed-fd
-//! install. Launch fails with [`Error::RingSetup`] when the running kernel
-//! is older than 6.8, or when the kernel or a seccomp profile refuses
-//! `io_uring_setup(2)`, naming the cause (for example the
-//! `kernel.io_uring_disabled` sysctl).
+//! io_uring backend (the io_uring driver): Linux 6.8+. Requires io_uring with
+//! multishot recv, ring-provided buffers, SendMsgZc, fixed file table support,
+//! setsockopt on a fixed file, and fixed-fd install. Launch fails with
+//! [`Error::RingSetup`] when the running kernel is older than 6.8, or when the
+//! kernel or a seccomp profile refuses `io_uring_setup(2)`, naming the cause
+//! (for example the `kernel.io_uring_disabled` sysctl).
 //!
-//! mio backend: its driver is the mio backend's driver (the portable
-//! driver). Works on Linux and macOS; forced on Linux with the
-//! `force-mio` cargo feature (`--features ringline/force-mio` from a
+//! mio backend (the portable driver): works on Linux and macOS; forced on
+//! Linux with the `force-mio` cargo feature (`--features ringline/force-mio` from a
 //! dependent crate). NVMe passthrough and zero-copy sends are not
 //! available. Filesystem and direct I/O operations run on a dedicated thread
 //! pool.

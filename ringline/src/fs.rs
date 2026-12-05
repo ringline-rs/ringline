@@ -113,8 +113,9 @@
 //! a close. In a `ringline_uring_backend` build reads and writes of at most
 //! 0x7fff_f000 bytes run on the worker's ring, and a connection close submits
 //! an `ASYNC_CANCEL` of the connection's own requests, then, once they have
-//! completed, calls `shutdown(2)` (before Linux 6.13) and `close(2)` on the
-//! worker. File I/O on the ring therefore does not delay the FIN. Before
+//! completed, calls `shutdown(2)` (before Linux 6.13, or when the kernel
+//! version is unknown; a reset close sends a reset instead) and `close(2)` on
+//! the worker. File I/O on the ring therefore does not delay the FIN. Before
 //! Linux 6.13 the fixed file table's reference to the socket is dropped only
 //! after earlier requests on fixed files complete, but the `shutdown(2)` has
 //! already sent the FIN.
