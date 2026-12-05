@@ -24,7 +24,7 @@ use crate::backend::completion_backend::{Completion, CompletionBackend, Op};
 
 use super::driver::{
     InFlightRecv, PendingSend, RecvArm, RecvBuf, SendSide, UD_CLOSE, UD_CONNECT, UD_DISK,
-    UD_FILE_CLOSE, UD_HANGUP, UD_RECV, UD_SEND, UD_SHUTDOWN, UD_SOCKOPT, UD_UDP_RECV, UD_WRITABLE,
+    UD_CANCEL, UD_FILE_CLOSE, UD_HANGUP, UD_RECV, UD_SEND, UD_SHUTDOWN, UD_SOCKOPT, UD_UDP_RECV, UD_WRITABLE,
     decode_user_data, encode_user_data,
 };
 use crate::backend::udp_drain::{DrainAction, UDP_RECV_RETRY, udp_drain_action};
@@ -296,17 +296,30 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             // event, and a released timer no longer sets the timeout.
             crate::fs::release_orphans(&mut self.driver, &mut self.executor);
             self.executor.collect_wakeups();
-            let timeout = if self.executor.ready_queue.is_empty() {
+            let mut timeout = if self.executor.ready_queue.is_empty() {
                 self.compute_poll_timeout()
             } else {
                 Some(Duration::ZERO)
             };
+            // Under `defer_recv_arm`, a wait with no completion pending would
+            // block, so the deferred receives are armed now and this wait
+            // submits them. Otherwise the wait does not block, and they are
+            // armed after it.
+            if !self.driver.deferred_recv_arms.is_empty() {
+                if timeout != Some(Duration::ZERO) && !self.driver.backend.completion_pending() {
+                    self.arm_deferred_recvs();
+                }
+                if !self.driver.deferred_recv_arms.is_empty() {
+                    timeout = Some(Duration::ZERO);
+                }
+            }
 
             // 3. and 4. Submit queued sends, wait for completions and for
             // the events of the driver's own sources, and handle them. The
             // sends the completions settled are delivered before step 6
             // polls the tasks that await them.
             self.wait_for_io(timeout)?;
+            self.arm_deferred_recvs();
             self.deliver_settled_sends();
 
             // 5. Drain cross-thread channels unconditionally: a wake ends the
@@ -427,6 +440,39 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             if self.wait_for_io(Some(Duration::ZERO)).is_err() {
                 break;
             }
+        }
+    }
+
+    /// Arm the receives `arm_reader` deferred (`Config::defer_recv_arm`),
+    /// newest first, for connections still in the slot they were deferred
+    /// in whose reader is still parked. An arm that closes the connection
+    /// fails and wakes the reader.
+    fn arm_deferred_recvs(&mut self) {
+        if self.driver.deferred_recv_arms.is_empty() {
+            return;
+        }
+        let mut arms = std::mem::take(&mut self.driver.deferred_recv_arms);
+        for &(conn_index, generation, need) in arms.iter().rev() {
+            let idx = conn_index as usize;
+            if self.driver.connections.generation(conn_index) != generation
+                || !self.driver.backend_conns[idx].recv_deferred
+            {
+                continue;
+            }
+            // A reader that parked twice arms with its latest `need`; the
+            // older entry finds the flag clear.
+            self.driver.backend_conns[idx].recv_deferred = false;
+            if !self.executor.recv_waiters[idx] {
+                continue;
+            }
+            if let Some(err) = self.driver.arm_recv(conn_index, need) {
+                self.executor.fail_recv(conn_index, generation, err);
+                self.executor.wake_recv(conn_index);
+            }
+        }
+        arms.clear();
+        if self.driver.deferred_recv_arms.is_empty() {
+            self.driver.deferred_recv_arms = arms;
         }
     }
 
@@ -1185,7 +1231,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             UD_DISK => self.complete_disk(payload, completion.result),
             // Nothing waits on a `Close`: `finish_close` has released the
             // slot, and a file's or UDP socket's handle is gone.
-            UD_CLOSE | UD_FILE_CLOSE => {}
+            UD_CLOSE | UD_FILE_CLOSE | UD_CANCEL => {}
             _ => debug_assert!(false, "unknown completion {completion:?}"),
         }
     }

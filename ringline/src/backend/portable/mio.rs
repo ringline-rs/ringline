@@ -359,18 +359,18 @@ pub(crate) struct MioBackend {
     backstop_list: Vec<u32>,
 }
 
-fn errno() -> i32 {
+pub(super) fn errno() -> i32 {
     io::Error::last_os_error()
         .raw_os_error()
         .unwrap_or(libc::EIO)
 }
 
-fn would_block(e: i32) -> bool {
+pub(super) fn would_block(e: i32) -> bool {
     e == libc::EAGAIN || e == libc::EWOULDBLOCK
 }
 
 /// The pending error of a socket (`SO_ERROR`), which reading clears.
-fn socket_error(fd: RawFd) -> i32 {
+pub(super) fn socket_error(fd: RawFd) -> i32 {
     let mut err: libc::c_int = 0;
     let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
     // SAFETY: `err` and `len` outlive the call and `len` is `err`'s size.
@@ -386,7 +386,7 @@ fn socket_error(fd: RawFd) -> i32 {
     if r < 0 { errno() } else { err }
 }
 
-fn set_linger_zero(fd: RawFd) {
+pub(super) fn set_linger_zero(fd: RawFd) {
     let linger = crate::sys::linger {
         l_onoff: 1,
         l_linger: 0,
@@ -427,7 +427,7 @@ fn set_nosigpipe(_fd: RawFd) {}
 
 /// The `int` socket option `name` at `level` on `fd`, at least 0, or a
 /// negated errno.
-fn get_int_opt(fd: RawFd, level: i32, name: i32) -> i32 {
+pub(super) fn get_int_opt(fd: RawFd, level: i32, name: i32) -> i32 {
     let mut value: libc::c_int = 0;
     let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
     // SAFETY: `value` and `len` outlive the call, and `len` is the size of
@@ -446,7 +446,7 @@ fn get_int_opt(fd: RawFd, level: i32, name: i32) -> i32 {
 ///
 /// `buf` is valid for `len` bytes, `addr` for a `sockaddr_storage`, and
 /// `segment` is null or valid for a `u16`.
-unsafe fn recv_datagram(
+pub(super) unsafe fn recv_datagram(
     fd: RawFd,
     buf: *mut u8,
     len: u32,
@@ -492,6 +492,56 @@ unsafe fn recv_datagram(
     let mut alen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
     // SAFETY: the caller's promise for `buf` and `addr`.
     unsafe { libc::recvfrom(fd, buf.cast(), len as usize, 0, addr.cast(), &mut alen) }
+}
+
+
+/// Send one datagram on the socket `fd` now, without waiting:
+/// [`CompletionBackend::try_send_to`] on a descriptor the caller has looked
+/// up. `fd` is non-blocking.
+pub(super) fn send_datagram(
+    fd: RawFd,
+    data: &[u8],
+    peer: &SocketAddr,
+    connected: bool,
+) -> io::Result<usize> {
+    // SAFETY: plain data, filled below.
+    let mut addr: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let len = crate::backend::socket_addr_to_sockaddr(*peer, &mut addr);
+    // Raw calls: mio's `send_to` re-arms the socket's READABLE interest
+    // on `WouldBlock` under the poll selector, and `arm` keeps its own
+    // record of armed interests, which a re-arm it did not make would
+    // leave wrong.
+    let send = || {
+        // SAFETY: `data` and `addr` outlive the call.
+        let n = unsafe {
+            if connected {
+                // macOS refuses `sendto` with an address on a connected
+                // socket (`EISCONN`).
+                libc::send(fd, data.as_ptr().cast(), data.len(), 0)
+            } else {
+                libc::sendto(
+                    fd,
+                    data.as_ptr().cast(),
+                    data.len(),
+                    0,
+                    (&raw const addr).cast(),
+                    len as libc::socklen_t,
+                )
+            }
+        };
+        if n < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(n as usize)
+        }
+    };
+    match send() {
+        // A connected socket reports an earlier ICMP port-unreachable
+        // once, on the next send, which then sends nothing. The error is
+        // cleared, so send again.
+        Err(e) if connected && e.raw_os_error() == Some(libc::ECONNREFUSED) => send(),
+        other => other,
+    }
 }
 
 /// Write `iovecs` to the socket `fd` in one call, without raising SIGPIPE when
@@ -1486,45 +1536,7 @@ impl CompletionBackend for MioBackend {
         let Some(Sock::Datagram(sock)) = &self.slots[slot].sock else {
             return Err(io::Error::from_raw_os_error(libc::EINVAL));
         };
-        let fd = sock.as_raw_fd();
-        // SAFETY: plain data, filled below.
-        let mut addr: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
-        let len = crate::backend::socket_addr_to_sockaddr(*peer, &mut addr);
-        // Raw calls: mio's `send_to` re-arms the socket's READABLE interest
-        // on `WouldBlock` under the poll selector, and `arm` keeps its own
-        // record of armed interests, which a re-arm it did not make would
-        // leave wrong.
-        let send = || {
-            // SAFETY: `data` and `addr` outlive the call.
-            let n = unsafe {
-                if connected {
-                    // macOS refuses `sendto` with an address on a connected
-                    // socket (`EISCONN`).
-                    libc::send(fd, data.as_ptr().cast(), data.len(), 0)
-                } else {
-                    libc::sendto(
-                        fd,
-                        data.as_ptr().cast(),
-                        data.len(),
-                        0,
-                        (&raw const addr).cast(),
-                        len as libc::socklen_t,
-                    )
-                }
-            };
-            if n < 0 {
-                Err(io::Error::last_os_error())
-            } else {
-                Ok(n as usize)
-            }
-        };
-        match send() {
-            // A connected socket reports an earlier ICMP port-unreachable
-            // once, on the next send, which then sends nothing. The error is
-            // cleared, so send again.
-            Err(e) if connected && e.raw_os_error() == Some(libc::ECONNREFUSED) => send(),
-            other => other,
-        }
+        send_datagram(sock.as_raw_fd(), data, peer, connected)
     }
 
     /// Completions that the operations started here produce at once (a send
@@ -1609,7 +1621,7 @@ impl CompletionBackend for MioBackend {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream, UdpSocket};
     use std::os::fd::FromRawFd;
@@ -1639,20 +1651,25 @@ mod tests {
         }
     }
 
-    /// Runs the contract suite on [`MioBackend`] over loopback sockets. A
-    /// stream's send buffer and its peer's receive buffer are
-    /// [`HARNESS_BUFFER`] (Linux doubles both), set before the handshake as
-    /// in [`small_buffered_pair`], so that [`UNSENDABLE_LEN`] fills them.
-    pub(crate) struct MioHarness {
+    /// Runs the contract suite over loopback sockets on the backend its
+    /// `setup` function makes: [`MioBackend`] here, and `UringBackend` in
+    /// the `ringline_uring_backend` build. A stream's send buffer and its
+    /// peer's receive buffer are [`HARNESS_BUFFER`] (Linux doubles both),
+    /// set before the handshake as in [`small_buffered_pair`], so that
+    /// [`UNSENDABLE_LEN`] fills them.
+    pub(crate) struct LoopbackHarness<B> {
         listener: TcpListener,
         /// The connections that keep each `refusing` port in use.
         held: Vec<(TcpStream, TcpStream)>,
-        /// Set up backends whose `Hangup` reads into a staging buffer.
-        staging: bool,
+        setup: fn(&Limits) -> io::Result<B>,
     }
 
-    impl MioHarness {
-        pub(crate) fn new() -> MioHarness {
+    /// The loopback harness on [`MioBackend`].
+    pub(crate) type MioHarness = LoopbackHarness<MioBackend>;
+
+    impl<B> LoopbackHarness<B> {
+        /// A harness whose backends `setup` makes.
+        pub(crate) fn with_setup(setup: fn(&Limits) -> io::Result<B>) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             set_int_opt(
                 listener.as_raw_fd(),
@@ -1660,19 +1677,26 @@ mod tests {
                 libc::SO_RCVBUF,
                 HARNESS_BUFFER,
             );
-            MioHarness {
+            LoopbackHarness {
                 listener,
                 held: Vec::new(),
-                staging: false,
+                setup,
             }
+        }
+    }
+
+    impl LoopbackHarness<MioBackend> {
+        pub(crate) fn new() -> MioHarness {
+            LoopbackHarness::with_setup(MioBackend::setup)
         }
 
         /// A harness whose backends stage `Hangup`'s bytes, as on Hermit.
         pub(crate) fn staging() -> MioHarness {
-            MioHarness {
-                staging: true,
-                ..MioHarness::new()
-            }
+            LoopbackHarness::with_setup(|limits| {
+                let mut b = MioBackend::setup(limits)?;
+                b.stage_hangups();
+                Ok(b)
+            })
         }
     }
 
@@ -1742,8 +1766,8 @@ mod tests {
         ((client, server), port)
     }
 
-    impl Harness for MioHarness {
-        type B = MioBackend;
+    impl<B: CompletionBackend> Harness for LoopbackHarness<B> {
+        type B = B;
         type Peer = MioPeer;
 
         fn limits(&self) -> Limits {
@@ -1754,15 +1778,11 @@ mod tests {
             }
         }
 
-        fn setup(&mut self) -> MioBackend {
-            let mut b = MioBackend::setup(&self.limits()).unwrap();
-            if self.staging {
-                b.stage_hangups();
-            }
-            b
+        fn setup(&mut self) -> B {
+            (self.setup)(&self.limits()).unwrap()
         }
 
-        fn full_stream(&mut self, b: &mut MioBackend) -> (MioFd, MioPeer) {
+        fn full_stream(&mut self, b: &mut B) -> (B::Fd, MioPeer) {
             let client = tcp_socket();
             set_int_opt(
                 client.as_raw_fd(),
@@ -1789,7 +1809,7 @@ mod tests {
             (fd, MioPeer::Stream(Some(server)))
         }
 
-        fn stream(&mut self, b: &mut MioBackend) -> (MioFd, MioPeer) {
+        fn stream(&mut self, b: &mut B) -> (B::Fd, MioPeer) {
             let client = tcp_socket();
             set_int_opt(
                 client.as_raw_fd(),
@@ -1807,19 +1827,19 @@ mod tests {
             (fd, MioPeer::Stream(Some(server)))
         }
 
-        fn unconnected(&mut self, b: &mut MioBackend) -> (MioFd, libc::sockaddr_storage, u32) {
+        fn unconnected(&mut self, b: &mut B) -> (B::Fd, libc::sockaddr_storage, u32) {
             let fd = b.register(tcp_socket(), FdKind::Stream).unwrap();
             let (addr, len) = sockaddr(self.listener.local_addr().unwrap());
             (fd, addr, len)
         }
 
-        fn accept(&mut self, _b: &mut MioBackend, _fd: MioFd) -> MioPeer {
+        fn accept(&mut self, _b: &mut B, _fd: B::Fd) -> MioPeer {
             let (server, _) = self.listener.accept().unwrap();
             server.set_nonblocking(true).unwrap();
             MioPeer::Stream(Some(server))
         }
 
-        fn refusing(&mut self, b: &mut MioBackend) -> (MioFd, libc::sockaddr_storage, u32) {
+        fn refusing(&mut self, b: &mut B) -> (B::Fd, libc::sockaddr_storage, u32) {
             let (held, port) = refusing_port();
             self.held.push(held);
             let fd = b.register(tcp_socket(), FdKind::Stream).unwrap();
@@ -1827,7 +1847,7 @@ mod tests {
             (fd, addr, len)
         }
 
-        fn datagram(&mut self, b: &mut MioBackend) -> (MioFd, MioPeer, SocketAddr) {
+        fn datagram(&mut self, b: &mut B) -> (B::Fd, MioPeer, SocketAddr) {
             let mine = UdpSocket::bind("127.0.0.1:0").unwrap();
             let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
             peer.set_nonblocking(true).unwrap();
@@ -1837,7 +1857,7 @@ mod tests {
             (fd, MioPeer::Datagram { sock: peer, to }, peer_addr)
         }
 
-        fn peer_write(&mut self, _b: &mut MioBackend, p: &mut MioPeer, data: &[u8]) {
+        fn peer_write(&mut self, _b: &mut B, p: &mut MioPeer, data: &[u8]) {
             let s = p.stream();
             let end = Instant::now() + DEADLINE;
             let mut off = 0;
@@ -1853,18 +1873,18 @@ mod tests {
             }
         }
 
-        fn peer_close(&mut self, _b: &mut MioBackend, p: &mut MioPeer) {
+        fn peer_close(&mut self, _b: &mut B, p: &mut MioPeer) {
             p.stream().shutdown(std::net::Shutdown::Write).unwrap();
         }
 
-        fn peer_reset(&mut self, _b: &mut MioBackend, p: &mut MioPeer) {
+        fn peer_reset(&mut self, _b: &mut B, p: &mut MioPeer) {
             set_linger_zero(p.stream().as_raw_fd());
             *p = MioPeer::Stream(None);
         }
 
         fn peer_read(
             &mut self,
-            _b: &mut MioBackend,
+            _b: &mut B,
             p: &mut MioPeer,
             out: &mut Vec<u8>,
         ) -> PeerState {
@@ -1884,14 +1904,14 @@ mod tests {
             }
         }
 
-        fn peer_send_datagram(&mut self, _b: &mut MioBackend, p: &mut MioPeer, data: &[u8]) {
+        fn peer_send_datagram(&mut self, _b: &mut B, p: &mut MioPeer, data: &[u8]) {
             let MioPeer::Datagram { sock, to } = p else {
                 panic!("not a datagram peer");
             };
             assert_eq!(sock.send_to(data, *to).unwrap(), data.len());
         }
 
-        fn peer_recv_datagram(&mut self, _b: &mut MioBackend, p: &mut MioPeer) -> Option<Vec<u8>> {
+        fn peer_recv_datagram(&mut self, _b: &mut B, p: &mut MioPeer) -> Option<Vec<u8>> {
             let MioPeer::Datagram { sock, .. } = p else {
                 panic!("not a datagram peer");
             };

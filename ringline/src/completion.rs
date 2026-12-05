@@ -4,7 +4,7 @@
 /// `MSG_DONTWAIT`: a send takes what the socket has room for and returns, and
 /// never waits on an io-wq worker. A short result or `-EAGAIN` waits for room
 /// behind a `POLLOUT` poll in `AsyncEventLoop::wait_for_room` (#605).
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 pub(crate) const STREAM_SEND_FLAGS: i32 = libc::MSG_DONTWAIT;
 
 /// Operation tags encoded in the upper 8 bits of user_data.

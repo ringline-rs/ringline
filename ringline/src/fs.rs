@@ -1414,8 +1414,10 @@ fn park_or_drop(key: crate::runtime::DiskIoKey, target: u64, buf: Box<dyn std::a
 ///
 /// On io_uring, also submit a best-effort `ASYNC_CANCEL` of `target` to speed
 /// up the completion, which then arrives with `-ECANCELED` or the natural
-/// result. On mio the disk-I/O pool thread runs the operation, which may not
-/// have started yet, and there is nothing to cancel.
+/// result. On the portable driver a disk-I/O pool thread runs the
+/// operation, which may not have started yet, and there is nothing to
+/// cancel, unless the backend runs it and can cancel it (`UringBackend`),
+/// which is then asked to (`Driver::cancel_backend_disk`).
 #[cfg_attr(not(has_io_uring), allow(unused_variables))]
 fn park_buffer(
     driver: &mut crate::backend::ActiveDriver,
@@ -1434,6 +1436,8 @@ fn park_buffer(
     // satisfy `UserData::encode`'s 24-bit guard.
     #[cfg(has_io_uring)]
     let _ = driver.ring.submit_async_cancel(target, 0);
+    #[cfg(not(has_io_uring))]
+    driver.cancel_backend_disk(key);
     None
 }
 

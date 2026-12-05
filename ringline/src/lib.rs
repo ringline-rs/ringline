@@ -177,7 +177,7 @@ pub mod fs;
 pub(crate) mod handoff;
 pub(crate) mod listen_gate;
 pub(crate) mod listener_sockets;
-#[cfg(any(has_io_uring, test))]
+#[cfg(any(has_io_uring, uring_engine_only, test))]
 pub(crate) mod memlock;
 pub mod metrics;
 #[cfg_attr(not(has_io_uring), allow(dead_code))]

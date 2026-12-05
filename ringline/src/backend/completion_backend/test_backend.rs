@@ -58,7 +58,7 @@ impl<F> Op<F> {
             | Op::Connect { .. } => OpSide::Send,
             Op::Close { .. } => OpSide::Close,
             Op::RecvFrom { .. } => OpSide::Datagram,
-            Op::SockOpt { .. } => OpSide::Option,
+            Op::SockOpt { .. } | Op::Cancel { .. } => OpSide::Option,
             Op::Read { .. } | Op::Write { .. } | Op::Fsync { .. } => OpSide::File,
         }
     }
@@ -440,6 +440,8 @@ impl TestBackend {
                 Some((len as i32, 0))
             }
             Op::Fsync { .. } => Some((0, 0)),
+            // Without `Caps::CANCEL` the driver submits no `Cancel`.
+            Op::Cancel { .. } => Some((-libc::EINVAL, 0)),
             // `SO_SNDBUF` reads as the scripted send buffer; the driver
             // reads no other option.
             Op::SockOpt { level, name, .. } => {
