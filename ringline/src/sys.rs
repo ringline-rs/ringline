@@ -198,9 +198,9 @@ pub(crate) fn ring_enter(
 }
 
 /// Ringkern's ring2 calls, ABI version 1 (`RING2_VERSION`): one completion
-/// ring for TCP sockets and NVMe. A build with the
-/// `ringkern-backend` feature needs a Ringkern kernel built with its `ring2`
-/// feature to link. Each returns a negative errno on failure.
+/// ring for TCP sockets and NVMe. A build with the `ringkern-backend` feature
+/// needs a Ringkern kernel built with its `ring2` feature to link. Each
+/// returns a negative errno on failure.
 #[cfg(all(target_os = "hermit", feature = "ringkern-backend"))]
 mod ring2_sys {
     unsafe extern "C" {

@@ -45,18 +45,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   build, and `supports()` reports neither UDP capability. UDP is not
   supported: a UDP bind fails at launch with `Unsupported`; build without
   the feature for UDP on Hermit. `Runtime::register_region` works in this
-  build: it registers the region with each worker's ring, and a direct I/O
-  read or write from a buffer in the region transfers without the kernel
-  driver's bounce buffer (a transfer at an address that is not 4-byte
-  aligned, or not inside the region, still takes the bounce buffer).
+  build: it registers the region with each worker's ring, and a read or
+  write on the block device from a buffer in the region transfers without
+  the kernel driver's bounce buffer (a transfer at an address that is not
+  4-byte aligned, or not inside the region, still takes the bounce buffer).
   Regions in `ConfigBuilder::registered_regions` are registered at launch;
   one the kernel refuses is logged and takes the bounce buffer. fsync stays
   on the disk-I/O pool. Ringkern allocates each ring's slots when it is set
-  up, about 7 per connection in `max_connections` plus the direct I/O
-  commands, so a worker's memory grows with `max_connections`; lower it on
-  a small VM. A build with the feature needs a Ringkern
-  kernel built with its `ring2` and `nvme` features to link. Without the
-  feature every build is unchanged.
+  up: 7 per connection in `max_connections`, plus each enabled fs and
+  direct I/O subsystem's commands in flight and two per file, up to
+  262,144. A worker's memory therefore grows with `max_connections`; lower
+  it on a small VM. A build with the feature needs a Ringkern kernel built
+  with its `ring2` and `nvme` features to link. Without the feature every
+  build is unchanged.
 
 - `UdpSendHalf::take_error` and `UdpSocket::take_error` return and clear a
   UDP socket's pending send error, as `std::net::UdpSocket::take_error`

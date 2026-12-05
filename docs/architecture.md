@@ -175,9 +175,10 @@ an eventfd, sockets and files take slots in the ring's fixed file table when
 it has room, and file reads and writes of at most 0x7fff_f000 bytes run on
 the ring. On Hermit with the `ringkern-backend` feature it runs on
 `RingkernBackend`: TCP socket operations and NVMe reads and writes are
-operations on one ring2 ring per worker (fsync runs on the disk-I/O pool), the cross-thread wake is
-`sys_ring2_wake`, regions from `Runtime::register_region` are registered
-with the ring, and UDP is not supported.
+operations on one ring2 ring per worker (fsync runs on the disk-I/O pool),
+the cross-thread wake is `sys_ring2_wake`, regions from
+`Runtime::register_region` are registered with the ring, and UDP is not
+supported.
 
 Mio therefore does not emulate CQEs, provided-buffer rings, fixed files, or
 zero-copy sends. Conversely, the io_uring loop is completion-driven rather

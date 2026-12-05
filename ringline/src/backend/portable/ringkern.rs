@@ -21,9 +21,10 @@
 //!   (contract 4).
 //! - `Writable`: a `POLL` for `POLLOUT`. ring2's `POLL` reports an error
 //!   only as `POLLERR`, with no errno. Ringkern sets `POLLERR` on a stream
-//!   socket only when it was closed by a reset or never connected
-//!   (`tcp::Socket::ring_poll`), and the driver arms `Writable` only after
-//!   its connect completes, so the backend completes the `Writable` with
+//!   socket that is not listening only when the connection was reset, never
+//!   connected, or its TIME-WAIT expired (smoltcp's `Closed` state does not
+//!   tell them apart; `tcp::Socket::ring_poll`). The driver arms `Writable`
+//!   only after its connect completes, so the backend completes it with
 //!   `-ECONNRESET` for `POLLERR`, with `-EPIPE` for `POLLHUP` without it,
 //!   and with 0 for `POLLOUT` ([`writable_result`]). Ringkern's `SO_ERROR`
 //!   cannot be used instead: it reports `ECONNREFUSED` for every closed
@@ -196,8 +197,8 @@ impl Ring2Sys for Kernel {
 
 /// The `Writable` result for the events a `POLL` for `POLLOUT` completed
 /// with: `-ECONNRESET` for `POLLERR`, which Ringkern sets on a stream socket
-/// only when it was closed by a reset or never connected; `-EPIPE` for
-/// `POLLHUP`; 0 for `POLLOUT`.
+/// only when the connection was reset, never connected, or its TIME-WAIT
+/// expired; `-EPIPE` for `POLLHUP`; 0 for `POLLOUT`.
 pub(crate) fn writable_result(events: u32) -> i32 {
     if events & RING2_POLLERR != 0 {
         -libc::ECONNRESET

@@ -158,16 +158,17 @@
 //! the disk-I/O thread pool. UDP is not supported: a UDP bind fails at launch
 //! with `Unsupported`. Regions in [`ConfigBuilder::registered_regions`] are
 //! registered with each worker's ring at launch, and
-//! [`Runtime::register_region`] registers one later; a direct I/O read or
-//! write from a buffer in a registered region transfers without the kernel
-//! driver's bounce buffer. A configured region the kernel refuses is logged
-//! and its transfers take the bounce buffer, where `register_region` returns
-//! the error. Each worker's ring has a slot for every operation the worker
-//! can have in flight, about 7 per connection in
-//! [`ConfigBuilder::max_connections`] plus the direct I/O commands, and
-//! Ringkern allocates the slots' state when the ring is set up, so a worker's
-//! memory grows with `max_connections`. The build needs a Ringkern kernel
-//! built with its `ring2` and `nvme` features to link.
+//! [`Runtime::register_region`] registers one later. A read or write on the
+//! block device from a buffer in a registered region transfers without the
+//! kernel driver's bounce buffer. A configured region the kernel refuses is
+//! logged and its transfers take the bounce buffer, whereas
+//! `register_region` returns the error. Each worker's ring has a slot for
+//! every operation the worker can have in flight: 7 per connection in
+//! [`ConfigBuilder::max_connections`], plus each enabled fs and direct I/O
+//! subsystem's commands in flight and two per file, up to 262,144. Ringkern
+//! allocates the slots' state when the ring is set up, so a worker's memory
+//! grows with `max_connections`. The build needs a Ringkern kernel built with
+//! its `ring2` and `nvme` features to link.
 //!
 //! In this crate's documentation, "on io_uring", "the io_uring backend" and
 //! "io_uring only" mean the io_uring driver, the default Linux build; a
