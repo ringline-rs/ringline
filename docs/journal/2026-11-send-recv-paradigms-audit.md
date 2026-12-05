@@ -2857,11 +2857,11 @@ No behaviour changed.
   plaintext and TLS `send`, states the empty send resolves `Ok(0)`, and
   `SendCompletion` and `BackpressuredSend` document the panic when polled
   after completion.
-- D8: `CLAUDE.md` gives 2 copies on mio for `send_parts`, notes the
-  accumulator growth copy in both plaintext receive rows, and words the
-  completion-dispatch line without "append".
-- D16: the accumulator growth copy, as D8 above. The conditional copies in
-  `unfreeze` and `AccumulatorTable::reclaim` were left; RINGLINE-49 below.
+- D8: `CLAUDE.md` gives 2 copies on mio for `send_parts`.
+- D16: `CLAUDE.md` notes the accumulator growth copy in both plaintext
+  receive rows and words the completion-dispatch line without "append". The
+  conditional copies in `unfreeze` and `AccumulatorTable::reclaim` were left;
+  RINGLINE-49 below.
 - D9: five design docs corrected or annotated (a FIN closes nothing; removed
   future types; a test renamed by #619 whose successor #921 removed, and
   one that never existed).
@@ -2903,10 +2903,13 @@ Text only, checked against the code at 388066ee. The `with_bytes` rows of
 remainder held by `put_back` is merged (`unfreeze`, from `data()`,
 `take_frozen` and `reclaim`) and when `detach_for_recv` reclaims a remainder
 another `Bytes` still references, with the bytes each copies. Two of these
-copy with no parser slice alive: the bytes appended behind a held remainder
-(TLS plaintext, for example), and `detach_for_recv` growing the exact-size
-buffer `reclaim` returned. The summary sentences in both files say the
-receive is zero-copy except for these merges.
+copy where no parser slice is involved: the bytes appended behind a held
+remainder (TLS plaintext, for example), and the second copy
+`detach_for_recv` makes when it grows the exact-size buffer `reclaim` made of
+a shared remainder, which a forward's chunk can cause as well as a parser
+slice. On plaintext nothing is appended behind a held remainder: the receive
+writes behind it in place after `reclaim`. The summary sentences in both
+files give the plaintext and TLS cases separately.
 
 Read while checking, not changed: the slow-path comment in `prepend`
 (`accumulator.rs`) says a non-empty `buf` after `unfreeze` cannot happen in
