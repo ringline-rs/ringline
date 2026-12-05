@@ -1335,8 +1335,8 @@ pub(crate) struct ParkInFlight {
 
 /// How long a worker with a pending park drain waits per loop iteration. A
 /// drain counts down `PARK_DRAIN_TICKS` iterations while it is not ready, so
-/// on an idle worker it is abandoned after about 64 ms whatever
-/// `tick_timeout_us` is. A zero bound would run those iterations back to
+/// on an idle worker it is abandoned within about 64 ms (sooner at a tick
+/// below 1 ms). A zero bound would run those iterations back to
 /// back, at full CPU, and give a handler microseconds to re-offer.
 pub(crate) const PARK_DRAIN_POLL: std::time::Duration = std::time::Duration::from_millis(1);
 

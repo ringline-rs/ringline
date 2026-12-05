@@ -1574,8 +1574,8 @@ impl ConfigBuilder {
     /// I/O before calling [`on_tick`](crate::AsyncEventHandler::on_tick)
     /// again (default 10,000, 10 ms). 0 = no tick: the wait ends only at a
     /// completion, a cross-thread wake, or the worker's earliest timer or
-    /// deadline. Timers fire at their own deadlines
-    /// whatever this is. Both backends honour it.
+    /// deadline. Timers fire at their own deadlines whatever this is. Both
+    /// backends honour it.
     ///
     /// On io_uring the tick also sets how often a worker publishes its
     /// connection count to the other workers, which merged accept mode reads
@@ -1585,9 +1585,10 @@ impl ConfigBuilder {
     /// wakes or a park hand-off, and four ticks for a Close or `shutdown`.
     /// Sends, receive arms and hangup polls the ring refused are retried on
     /// the push-retry backoff (50 µs doubling to 10 ms) whatever the tick
-    /// is. A park drain lasts 64 loop iterations. While one is pending, a
-    /// worker waits at most 1 ms per iteration whatever the tick is, so on
-    /// an idle worker a drain is abandoned after about 64 ms. An idle worker
+    /// is. A park drain the handler has not re-offered is abandoned after 64
+    /// loop iterations. While one is pending, a worker waits at most 1 ms per
+    /// iteration whatever the tick is, so on an idle worker a drain is
+    /// abandoned within about 64 ms. An idle worker
     /// wakes once per tick: at 1 ms one pinned worker used 3.5% of a core,
     /// and at 10 ms 0.5% (Linux 6.12 VM).
     pub fn tick_timeout_us(mut self, us: u64) -> Self {

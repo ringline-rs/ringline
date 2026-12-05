@@ -9583,7 +9583,7 @@ mod tests {
             .expect("a pending drain bounds the wait");
         assert!(
             at >= before + poll && at <= std::time::Instant::now() + poll,
-            "a zero bound would run the drain's iterations back to back"
+            "the bound is PARK_DRAIN_POLL from now"
         );
         assert!(el.wait_bound().is_some());
         el.driver.set_park_drain(a, None);
