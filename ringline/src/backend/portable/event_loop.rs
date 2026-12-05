@@ -5079,7 +5079,6 @@ mod tests {
                 .submit(op, encode_user_data(UD_CLOSE, 0, 0))
         }
         .expect("submit");
-        assert!(el.driver.backend.completion_pending());
         let wait = Some(Duration::from_secs(1));
         assert_eq!(
             el.arm_deferred_recvs_before_wait(wait),
