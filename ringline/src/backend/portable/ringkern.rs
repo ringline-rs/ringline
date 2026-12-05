@@ -197,8 +197,9 @@ impl Ring2Sys for Kernel {
 
 /// The `Writable` result for the events a `POLL` for `POLLOUT` completed
 /// with: `-ECONNRESET` for `POLLERR`, which Ringkern sets on a stream socket
-/// only when the connection was reset, never connected, or its TIME-WAIT
-/// expired; `-EPIPE` for `POLLHUP`; 0 for `POLLOUT`.
+/// that is not listening only when the connection was reset, never
+/// connected, or its TIME-WAIT expired; `-EPIPE` for `POLLHUP`; 0 for
+/// `POLLOUT`.
 pub(crate) fn writable_result(events: u32) -> i32 {
     if events & RING2_POLLERR != 0 {
         -libc::ECONNRESET
