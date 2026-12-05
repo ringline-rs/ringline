@@ -2910,8 +2910,8 @@ impl SendHalf {
     /// Send data and await completion. On io_uring it copies `data` into
     /// send-pool slots (under TLS, encrypts it into them) and pushes the send
     /// to the ring at the call, or queues it behind a send already in flight
-    /// on the connection; on mio it copies `data` (under TLS, its ciphertext)
-    /// into the connection's send queue. It returns a future that resolves
+    /// on the connection; on mio it copies `data` into the connection's send
+    /// queue, or under TLS encrypts it into a buffer that it queues. It returns a future that resolves
     /// with `data.len()`
     /// once this send's last byte has gone to the socket, or with the error
     /// that ended it. Under TLS that is the plaintext length, not the
@@ -6049,16 +6049,16 @@ impl UdpRecvHalf {
         }
     }
 
-    /// Receive the next datagram and invoke `f(payload, peer)` zero-copy.
+    /// Receive the next datagram and invoke `f(payload, peer)` over it.
     ///
     /// On io_uring, unlike [`recv_from()`](Self::recv_from), this call does
     /// not copy the payload into a new `Vec`: the callback runs over the
     /// kernel-provided buffer directly. The buffer is queued for return to
     /// the ring when the callback for its last datagram returns, so a
     /// GRO-coalesced buffer holding several datagrams stays held until then;
-    /// the worker returns queued buffers once per loop pass. On the mio backend the backend has already copied
-    /// the datagram into a `Vec` (`to_vec()`) when it received it, and the
-    /// callback runs over that copy. Either way, any data the caller wants to
+    /// the worker returns queued buffers once per loop pass. On mio the
+    /// backend has already copied the datagram into a `Vec` (`to_vec()`)
+    /// when it received it, and the callback runs over that copy. Either way, any data the caller wants to
     /// keep must be copied out inside `f`.
     pub fn with_datagram<F, R>(&mut self, f: F) -> UdpWithDatagramFuture<'_, F, R>
     where
@@ -6126,10 +6126,11 @@ impl UdpRecvHalf {
     /// becomes the bottleneck at packet rates approaching the upper
     /// end of what a single core can process (5K+ pps).
     ///
-    /// Same zero-copy semantics as [`with_datagram()`](Self::with_datagram):
-    /// each invocation of `f` borrows directly from the kernel-provided
-    /// buffer; the buffer is released back to the kernel after `f`
-    /// returns and before the next datagram is dispatched.
+    /// Each invocation of `f` runs over the same buffer
+    /// [`with_datagram()`](Self::with_datagram) uses: on io_uring the
+    /// kernel-provided buffer, which is queued for return after the callback
+    /// for its last datagram and returned once per loop pass; on mio a `Vec`
+    /// the backend copied the datagram into when it received it.
     pub fn recv_batch<F>(&mut self, max: usize, f: F) -> UdpRecvBatchFuture<'_, F>
     where
         F: FnMut(&[u8], SocketAddr) + Unpin,

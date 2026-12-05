@@ -1419,18 +1419,18 @@ impl ConfigBuilder {
     /// [`send_admitted`](crate::SendHalf::send_admitted),
     /// [`send_backpressured`](crate::SendHalf::send_backpressured) and
     /// `submit_batch_admitted` sends, which reserve `ceil(len / slot_size)`
-    /// slots (on a TLS connection, enough for the ciphertext bound). On both backends the slot size also caps one `ConnStream`
-    /// `poll_write`.
+    /// slots (on a TLS connection, enough for the ciphertext bound). On both
+    /// backends the slot size also caps one `ConnStream` `poll_write`.
     ///
     /// Default: 1024 slots of 16448 bytes. On io_uring, one slot is consumed
-    /// per chunk of a copy send regardless of how few bytes that chunk holds, so `count`
-    /// bounds how many sends can be in flight per worker, and `slot_size`
+    /// per chunk of a copy send regardless of how few bytes that chunk holds,
+    /// so `count` bounds how many sends can be in flight per worker, and `slot_size`
     /// decides how many slots (and therefore SQEs) a large send costs.
     ///
     /// On io_uring, `slot_size` also sizes TLS records: ciphertext is
     /// encrypted into these same slots. On mio records are not written into
-    /// slots, but the slot-size check below still applies. One whole worst-case record is `F + 29` bytes, where `F` is
-    /// rustls' `max_fragment_size` minus its 5-byte header (16384 by default)
+    /// slots, but the slot-size check below still applies. One whole
+    /// worst-case record is `F + 29` bytes, where `F` is rustls' `max_fragment_size` minus its 5-byte header (16384 by default)
     /// and 29 is the header plus the TLS 1.2 GCM nonce and tag, so 16413 bytes
     /// at the default fragment size. The unbuffered TLS engine (the default)
     /// cannot split a record across slots, so a `slot_size` smaller than one

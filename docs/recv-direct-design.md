@@ -492,14 +492,15 @@ incremented. The buffer goes to `recycle_direct`: a buffer of at least
 other is freed.
 
 For a live connection, the arrival is recorded first, while
-`recv_direct_held` still counts the bytes the buffer held, as the multishot
-path records it before appending. `attach_received` then sets the buffer's
+`recv_direct_held` still counts the bytes the buffer held. `attach_received` then sets the buffer's
 length to include the received bytes and puts it back as the accumulator's
 buffer, without a copy. Then:
 
 - `n > 0`: count the bytes and wake the reader.
-- `0`: the peer closed; mark EOF, wake the reader, close.
-- `-ECANCELED`: wake the reader, which re-arms when it parks again.
+- `0`: the peer's FIN; mark EOF and wake the reader. The connection stays
+  open for its task.
+- `-ECANCELED` or `-EAGAIN`: wake the reader, which re-arms when it parks
+  again.
 - Any other error: mark the read half failed, fail the read with the error,
   close.
 
@@ -773,8 +774,8 @@ and a socket error closes the connection), `POLL_FIRST` (of `ARMED`, receives ar
     (`a_connection_that_is_not_read_sees_the_peer_close`); a forward
     delivers every byte when the source's peer closed behind them; bytes
     buffered ahead of a FIN or a reset stay readable, and the reset is
-    reported as a reset; the end behind queued or buffered bytes closes a
-    connection that reads them once and does not park again; the recheck
+    reported as a reset; the end behind queued or buffered bytes is seen
+    by a connection that reads them once and does not park again; the recheck
     runs before a worker with no tick blocks; a reset behind buffered bytes
     read once is reported as a reset.
 
