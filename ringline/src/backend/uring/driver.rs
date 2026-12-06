@@ -3422,7 +3422,7 @@ impl Driver {
     }
 
     /// Handle one completion in `run_shutdown`.
-    fn handle_shutdown_cqe(&mut self, user_data_raw: u64, result: i32, flags: u32) {
+    pub(crate) fn handle_shutdown_cqe(&mut self, user_data_raw: u64, result: i32, flags: u32) {
         let ud = UserData(user_data_raw);
         let Some(tag) = ud.tag() else {
             return;
@@ -3543,6 +3543,11 @@ impl Driver {
             OpTag::AcceptMulti if result >= 0 => unsafe {
                 libc::close(result);
             },
+            // `send_buffer_size`'s install: the result is a second reference
+            // to the connection's socket, and nothing reads it now.
+            OpTag::SendBufInstall if result >= 0 => unsafe {
+                libc::close(result);
+            },
             _ => {}
         }
     }
@@ -3581,8 +3586,10 @@ impl Driver {
     }
 
     /// Close the fds delivered by completions this worker has not handled:
-    /// the fd of an accepted connection (`AcceptMulti`), which the kernel
-    /// installed in this process when the operation completed. Reads the batch from its cursor and
+    /// the fd of an accepted connection (`AcceptMulti`) and the fd of a
+    /// `send_buffer_size` install (`SendBufInstall`, a second reference to
+    /// the connection's socket), which the kernel installed in this process
+    /// when the operation completed. Reads the batch from its cursor and
     /// reaps the completions in the ring's queue, and handles nothing else.
     /// For a worker that leaks this driver after a panic in its drain:
     /// closing the ring leaves such an fd open, with nothing to serve or
@@ -3593,7 +3600,12 @@ impl Driver {
         batch.drain(..cursor);
         self.ring.reap(&mut batch);
         for (user_data_raw, result, _) in batch {
-            if result >= 0 && matches!(UserData(user_data_raw).tag(), Some(OpTag::AcceptMulti)) {
+            if result >= 0
+                && matches!(
+                    UserData(user_data_raw).tag(),
+                    Some(OpTag::AcceptMulti | OpTag::SendBufInstall)
+                )
+            {
                 // Safety: the completion installed this fd and no handler
                 // has read the completion.
                 unsafe {

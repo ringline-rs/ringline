@@ -249,7 +249,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   wrap it in `ringline::timeout`.
 - `SendHalf::send_buffer_size` and `Connection::send_buffer_size`: the
   socket's `SO_SNDBUF`, for sizing those pieces. On io_uring it is one round
-  trip through the ring (`IORING_OP_FIXED_FD_INSTALL`).
+  trip through the ring (`IORING_OP_FIXED_FD_INSTALL`). Worker exit closes
+  the fd an install completion carries when no handler has read it.
 - `SendCompletion` (`SendFuture` in 0.6) implements `Debug`, showing the
   connection the send targets and whether its result is known.
 - `ringline::buf`: the buffer traits the disk reads and writes take by

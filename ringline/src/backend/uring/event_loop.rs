@@ -159,8 +159,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// use the heap memory this event loop owns until they end, so the caller
     /// leaks it. What other threads are waiting on is released here, and the
     /// fds delivered by completions this loop never handled are closed: an
-    /// accepted connection is an ordinary fd, which closing the ring leaves
-    /// open.
+    /// accepted connection and the fd a `send_buffer_size` install carries
+    /// (a second reference to a connection's socket) are ordinary fds, which
+    /// closing the ring leaves open.
     ///
     /// # Safety
     /// The ring is dropped here, so the caller must leak this event loop.
@@ -20832,6 +20833,58 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A `SendBufInstall` completion the loop never handled carries a second
+    /// reference to a connection's socket, and `close_ring` closes it, so the
+    /// peer reads EOF.
+    #[test]
+    fn close_ring_closes_the_fd_of_an_unhandled_send_buffer_install() {
+        use std::io::Read;
+        use std::os::fd::IntoRawFd;
+        use std::time::Duration;
+
+        let mut el = make_test_loop();
+        let (installed, mut peer) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+        let ud = UserData::encode(OpTag::SendBufInstall, 0, 0).raw();
+        el.driver.cqe_batch.clear();
+        el.driver.cqe_batch.push((ud, installed.into_raw_fd(), 0));
+        el.driver.cqe_cursor = 0;
+
+        // Safety: the loop is leaked below, as the worker leaks it.
+        unsafe { el.close_ring() };
+        std::mem::forget(el);
+
+        peer.set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("read timeout");
+        let got = peer.read(&mut [0u8; 1]);
+        assert!(
+            matches!(got, Ok(0)),
+            "the install's fd was not closed: {got:?}"
+        );
+    }
+
+    /// The shutdown drain closes the fd of a `SendBufInstall` completion, so
+    /// the peer reads EOF.
+    #[test]
+    fn shutdown_closes_the_fd_of_a_send_buffer_install() {
+        use std::io::Read;
+        use std::os::fd::IntoRawFd;
+        use std::time::Duration;
+
+        let mut el = make_test_loop();
+        let (installed, mut peer) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+        let ud = UserData::encode(OpTag::SendBufInstall, 0, 0).raw();
+        el.driver
+            .handle_shutdown_cqe(ud, installed.into_raw_fd(), 0);
+
+        peer.set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("read timeout");
+        let got = peer.read(&mut [0u8; 1]);
+        assert!(
+            matches!(got, Ok(0)),
+            "the install's fd was not closed: {got:?}"
+        );
     }
 
     /// An accept completion the loop never handled carries an ordinary fd the
