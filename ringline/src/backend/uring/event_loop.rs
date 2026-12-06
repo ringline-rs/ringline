@@ -34,74 +34,6 @@ pub(crate) struct AsyncEventLoop<A: AsyncEventHandler> {
 /// handoff costs a channel send and a wake on the far side.
 const HANDOFF_MARGIN: u32 = 2;
 
-/// How far above the least-loaded worker this one must sit before it will
-/// park an established connection (tier 3, #443).
-///
-/// Deliberately wider than [`HANDOFF_MARGIN`]. Tier 1 places a connection
-/// that does not exist yet and costs an integer; tier 3 moves a live one and
-/// costs a round trip through the kernel plus a handler restart. Letting the
-/// cheap mechanism act first, and only escalating when it could not keep up,
-/// is also what stops the two fighting: at this gap tier 1 has already been
-/// placing everything it sees onto the same target and the imbalance is
-/// standing rather than transient.
-const PARK_MARGIN: u32 = 8;
-
-/// A worker will not park below this many connections.
-///
-/// Without a floor, the last few connections ping-pong: a worker at 1 is
-/// always "above" a worker at 0 by whatever margin, so the pair never
-/// settles. It also stops a quiet server draining workers to nothing and
-/// then re-accepting onto them.
-const PARK_FLOOR: u32 = 4;
-
-/// Most parks one worker will start per [`Self::on_tick`] (tier 3, #443).
-///
-/// Park is a repair, not a scheduler. Moving one connection per tick
-/// converges a standing imbalance over a few hundred milliseconds while
-/// keeping the cost per tick bounded and leaving the load table time to
-/// reflect each move — a burst would decide every park from the same stale
-/// snapshot, which is how tier 1 first produced a thundering herd.
-const PARK_PER_TICK: usize = 1;
-
-/// Ticks a drained park waits for the handler to re-offer before giving up.
-///
-/// A handler that reaches a quiescent point re-offers on its very next poll, so
-/// this only has to outlast the in-flight recv CQEs the cancel could not retract
-/// plus one handler turn. It exists because a handler awaiting something
-/// external may never come back, and a connection with no recv armed and no
-/// deadline would wait forever — worse than not parking it.
-const PARK_DRAIN_TICKS: u16 = 64;
-
-/// Pick a worker to park a connection onto, or `None` to stay put.
-///
-/// Pure, like [`choose_placement`], so the policy can be tested without a
-/// ring. It answers only "should this worker shed, and to whom" — *which*
-/// connection to move is a separate question, and the answer there is
-/// whichever one the handler offered.
-fn choose_park_target(loads: &[u32], accepting: &[bool], me: usize, mine: u32) -> Option<usize> {
-    // A worker steered out of the accept rotation (tier 2) has a falling load
-    // precisely because it is being drained. Parking onto it would put back
-    // what steering just took out — the same trap `choose_placement` names.
-    let (min_idx, min_load) = loads
-        .iter()
-        .copied()
-        .enumerate()
-        .filter(|&(i, _)| accepting.get(i).copied().unwrap_or(true))
-        .min_by_key(|&(_, l)| l)?;
-
-    if min_idx == me || mine <= PARK_FLOOR {
-        return None;
-    }
-    // Compared against the *target's* load, not the mean: the question is
-    // whether moving one connection helps this pair, and a mean would keep
-    // firing while every worker was already within a connection of it.
-    if mine >= min_load.saturating_add(PARK_MARGIN) {
-        Some(min_idx)
-    } else {
-        None
-    }
-}
-
 /// The errno a `writable` future reports for a poll's error or hangup when
 /// the connection has recorded no error of its own: `ECONNRESET` for
 /// `POLLERR`, and `EPIPE` for `POLLHUP` alone, which TCP reports once both
@@ -165,16 +97,6 @@ fn sealed_output_too_large() -> io::Error {
 }
 
 impl<A: AsyncEventHandler> AsyncEventLoop<A> {
-    /// [`Driver::park_blocker`], plus a bounded send waiting on the
-    /// connection, which blocks a park as a queued send does
-    /// ([`ParkBlocker::Sends`]): its future lives in a task on this worker.
-    fn park_blocker(&self, conn_index: u32) -> Option<super::driver::ParkBlocker> {
-        self.driver.park_blocker(conn_index).or_else(|| {
-            (self.executor.send_waiting_on(conn_index) || self.driver.sealed_waiting(conn_index))
-                .then_some(super::driver::ParkBlocker::Sends)
-        })
-    }
-
     /// Report the panics caught in the `Drop` of removed futures.
     fn report_drop_panics(&mut self) {
         for payload in self.executor.take_drop_panics() {
@@ -271,7 +193,6 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         config: &crate::config::Config,
         handler: A,
         accept_rx: Option<crate::handoff::Receiver<crate::acceptor::AcceptedConn>>,
-        park_rx: Option<crate::handoff::Receiver<crate::park::ParkedFd>>,
         eventfd: std::os::fd::RawFd,
         shutdown_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
         resolve_rx: Option<crossbeam_channel::Receiver<crate::resolver::ResolveResponse>>,
@@ -288,7 +209,6 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         let driver = Driver::new(
             config,
             accept_rx,
-            park_rx,
             eventfd,
             shutdown_flag,
             resolve_rx,
@@ -536,8 +456,8 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             // the earliest deadline from `Driver::next_deadline` (a
             // handshake, close or connect deadline, the send backstop's next
             // run, the end of a merged accept's backoff, the next retry of
-            // what the ring refused, a UDP re-arm delayed after a receive
-            // error, or the next pass of a pending park drain). The bound is
+            // what the ring refused, or a UDP re-arm delayed after a receive
+            // error). The bound is
             // read here, after every task poll and orphan release of the
             // iteration, so a timer armed in this iteration bounds this wait.
             //
@@ -575,11 +495,6 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             self.drain_completions();
             diag_cqes_1st += self.driver.cqe_batch.len() as u64;
             self.arm_deferred_recvs();
-            // `handle_park_install` fills `park_ready` from the completions
-            // just drained. Hand those over in the same iteration: the
-            // connections have already left this worker and only the
-            // `OwnedFd` is keeping their sockets alive.
-            self.drain_park_ready();
 
             // Check for shutdown after processing completions.
             if self.driver.shutdown_local || self.driver.shutdown_flag.load(Ordering::Relaxed) {
@@ -729,14 +644,6 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 };
             }
             drop(guard);
-
-            // Rebalance after the handler's tick, not before: the tick is
-            // where a handler typically finishes work and offers a connection,
-            // so running first would act on last iteration's offers and always
-            // be one tick stale. After the guard, because `begin_park` takes
-            // `&mut self` and the guard holds a raw pointer to the driver.
-            self.drive_park_drains();
-            self.maybe_park_one();
 
             self.finalize_pending_closes();
 
@@ -1162,8 +1069,8 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// from `Driver::next_deadline` (a handshake, close or connect deadline,
     /// the send backstop's next run, the deferred hangup poll re-arms
     /// (`hangup_rearm_at`), the end of a merged accept's backoff, the next
-    /// retry of what the ring refused, a UDP re-arm delayed after a receive
-    /// error, or the next pass of a pending park drain), whichever is first.
+    /// retry of what the ring refused, or a UDP re-arm delayed after a
+    /// receive error), whichever is first.
     /// Zero when that has passed. `None` when there is no tick and no
     /// deadline: the wait then lasts until a completion.
     fn wait_bound(&mut self) -> Option<std::time::Duration> {
@@ -1379,7 +1286,6 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             {
                 cs.hangup_recheck_due = true;
             }
-            self.withdraw_park_offer(conn_index);
             self.executor.wake_recv(conn_index);
             return;
         }
@@ -1541,7 +1447,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 return;
             }
             if -result == libc::ECANCELED {
-                // Cancelled with the connection open, by a park: the task re-arms when it
+                // Cancelled with the connection open: the task re-arms when it
                 // parks again.
                 self.executor.wake_recv(conn_index);
                 return;
@@ -1581,7 +1487,6 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         let received = result as usize;
         metrics::BYTES.add(metrics::bytes::RECEIVED, received as u64);
         metrics::RECV_DIRECT.add(metrics::recv_direct::BYTES, received as u64);
-        self.withdraw_park_offer(conn_index);
         // The feed's plaintext is recorded as the growth of `recv_buffered`,
         // all at this batch's time.
         let buffered_before_feed = self.driver.arrival_feed_start(conn_index);
@@ -1710,12 +1615,6 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             }
             return;
         }
-        // A pending park waits for nothing to be armed. The hangup stays
-        // pending on the socket: the adopting worker's poll, or this one
-        // re-armed when the park is abandoned, completes at once.
-        if self.driver.park_pending(conn_index) {
-            return;
-        }
         // A peek that cannot be pushed is submitted again by the recheck.
         if !self.driver.submit_hangup_peek(conn_index)
             && let Some(cs) = self.driver.connections.get_mut(conn_index)
@@ -1836,12 +1735,6 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// waits `HANGUP_REARM_DELAY` (`rearm_deferred_hangups_if_due`) instead of
     /// spinning the worker. A peek that returns anything else resets this.
     fn rearm_hangup_after_eagain(&mut self, conn_index: u32) {
-        // A pending park waits for nothing to be armed: the adopting
-        // worker arms its own poll, and an abandoned park re-arms this one
-        // (`rearm_direct_after_park`).
-        if self.driver.park_pending(conn_index) {
-            return;
-        }
         let Some(cs) = self.driver.connections.get_mut(conn_index) else {
             return;
         };
@@ -1863,8 +1756,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
 
     /// Arm the hangup polls `rearm_hangup_after_eagain` deferred, once
     /// `Driver::hangup_rearm_at` has passed. Skips connections that closed,
-    /// were recycled, finished reading, have a poll or peek armed, or have a
-    /// park pending.
+    /// were recycled, finished reading, or have a poll or peek armed.
     fn rearm_deferred_hangups_if_due(&mut self) {
         match self.driver.hangup_rearm_at {
             Some(at) if std::time::Instant::now() >= at => {}
@@ -1881,7 +1773,6 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 || cs.recv_finished()
                 || cs.hangup_poll_armed
                 || cs.hangup_peek_armed
-                || self.driver.park_pending(conn_index)
             {
                 continue;
             }
@@ -1890,8 +1781,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     }
 
     /// Submit the hangup polls that could not be submitted
-    /// (`Driver::hangup_poll_retries`), skipping connections with a park
-    /// pending. Drops entries whose poll is armed and connections that
+    /// (`Driver::hangup_poll_retries`). Drops entries whose poll is armed and connections that
     /// closed, were recycled or finished reading.
     fn retry_hangup_polls(&mut self) {
         if self.driver.hangup_poll_retries.is_empty() {
@@ -1910,9 +1800,6 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                     cs.hangup_poll_retry = false;
                 }
                 return false;
-            }
-            if self.driver.park_pending(conn_index) {
-                return true;
             }
             // Clears `hangup_poll_retry` once the poll is armed; a failed
             // push leaves the entry, and pushes no second one.
@@ -1945,9 +1832,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// is owed: no reader is parked and the connection is not a TLS one that
     /// re-arms after each completion (`rearms_after_completion`).
     /// `arm_direct_recv` drops the rest of the stale cases: a connection
-    /// closing or finished reading, a receive already armed, a park pending
-    /// (`rearm_direct_after_park` wakes the reader when it ends) and a hold
-    /// by `forward_recv_over_cap` (`resume_forward_recvs` arms it). A push
+    /// closing or finished reading, a receive already armed, and a hold by `forward_recv_over_cap` (`resume_forward_recvs` arms it). A push
     /// refused again puts the entry back, and an arm that closes the
     /// connection wakes the reader.
     fn retry_recv_arms(&mut self) {
@@ -1980,7 +1865,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
 
     /// Submit owed hangup polls (`retry_hangup_polls`), then peek again on
     /// the connections in `hangup_rechecks` whose `hangup_recheck_due` is
-    /// set, once nothing is buffered, armed or parking. The end of the
+    /// set, once nothing is buffered or armed. The end of the
     /// stream behind bytes already delivered is then recorded on the read
     /// half even if no read parks after they are consumed. Drops connections
     /// that closed, were recycled or finished reading.
@@ -2008,7 +1893,6 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 && !cs.recv_direct_armed
                 && !cs.hangup_peek_armed
                 && self.driver.recv_buffered(conn_index) == 0
-                && !self.driver.park_pending(conn_index)
                 && self.driver.submit_hangup_peek(conn_index)
                 && let Some(cs) = self.driver.connections.get_mut(conn_index)
             {
@@ -2061,7 +1945,6 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
 
         match tag {
             OpTag::AcceptMulti => self.handle_accept_multi(ud, result, flags),
-            OpTag::ParkInstall => self.handle_park_install(ud, result),
             OpTag::RecvDirect => self.handle_recv_direct(ud, result, flags),
             OpTag::HangupPoll => self.handle_hangup_poll(ud, result),
             OpTag::HangupPeek => self.handle_hangup_peek(ud, result),
@@ -2106,386 +1989,6 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             // No notification follows a plain `send`.
             OpTag::SendMsgZcDrain => self.handle_send_msg_zc(ud, result, 0),
         }
-    }
-
-    /// Install an accepted fd into a connection slot and start serving it.
-    ///
-    /// Shared by the two ways a connection arrives: the acceptor channel (pool
-    /// mode) and a multishot accept CQE (merged mode). Consumes `raw_fd` — it
-    /// is registered into the fixed-file table and then closed, or closed on
-    /// any failure along the way.
-    /// Hand every lifted-off connection to the worker it was parked for.
-    ///
-    /// A connection in `park_ready` has already left this worker: its slot is
-    /// released and its future dropped. Only the `OwnedFd` keeps the socket
-    /// alive, so an entry dropped here closes a live client connection. That
-    /// is why a full channel puts the entry back rather than discarding it —
-    /// the target is busy, not gone, and the next iteration will retry.
-    ///
-    /// A disconnected channel is the one case with no recovery: the target
-    /// worker has exited, so the connection is dropped and the peer sees the
-    /// close. Nothing else can happen to it.
-    fn drain_park_ready(&mut self) {
-        if self.driver.park_ready.is_empty() {
-            return;
-        }
-        let mut retry = Vec::new();
-        for parked in std::mem::take(&mut self.driver.park_ready) {
-            let Some((tx, wake)) = self.driver.peer_park.get(parked.target) else {
-                continue; // no such worker; `parked` drops and closes.
-            };
-            match tx.try_send(parked) {
-                Ok(()) => wake.wake(),
-                Err(crate::handoff::TrySendError::Full(p)) => retry.push(p),
-                // Target gone: nothing to retry onto.
-                Err(crate::handoff::TrySendError::Disconnected(_)) => {}
-            }
-        }
-        self.driver.park_ready = retry;
-    }
-
-    /// Adopt connections other workers parked onto this one.
-    ///
-    /// The parking worker installed the fd only once nothing was armed on the
-    /// socket there: its receive and hangup poll had ended
-    /// (`drive_park_drains`).
-    /// That is what makes it safe to arm here: no other worker is still
-    /// reading this socket.
-    fn drain_adopted(&mut self) {
-        let Some(rx) = self.driver.park_rx.take() else {
-            return;
-        };
-        while let Ok(parked) = rx.try_recv() {
-            let crate::park::ParkedFd {
-                fd,
-                listener,
-                peer,
-                pending,
-                state,
-                tls,
-                ..
-            } = parked;
-            // `install_accepted_with_pending` registers the fd and closes this
-            // handle, exactly as it does for a freshly accepted one.
-            let raw = std::os::fd::IntoRawFd::into_raw_fd(fd);
-            metrics::CONNECTIONS.increment(metrics::conn::ADOPTED);
-            self.install_accepted_with_pending(
-                raw,
-                listener,
-                peer,
-                pending,
-                Some(crate::backend::uring::driver::Adopt { state, tls }),
-            );
-        }
-        self.driver.park_rx = Some(rx);
-    }
-
-    /// Withdraw a park offer because bytes arrived (tier 3, #443).
-    ///
-    /// Arriving bytes mean a new request has begun, so the quiescent point the
-    /// handler offered at is gone. This is what makes `offer_for_park` a
-    /// one-shot: the handler offers once when idle and never has to remember
-    /// to revoke.
-    ///
-    /// **Every path that delivers bytes to a connection must call this**.
-    /// `park_blocker` also returns `ParkBlocker::DataPending` while bytes are
-    /// unconsumed, so a path that misses this call cannot park the connection
-    /// while those bytes sit in the accumulator or a direct receive's
-    /// buffer.
-    fn withdraw_park_offer(&mut self, conn_index: u32) {
-        let idx = conn_index as usize;
-        // Read first: the common case is no offer, and a predictable branch
-        // beats two stores on every delivery.
-        if self.driver.park_offered.contains(conn_index) {
-            // Data reached a connection whose recv was cancelled for a park.
-            // If this tracks `not_offered`, the cancel is not stopping delivery.
-            if self.driver.park_drain.get(idx).and_then(|d| *d).is_some() {
-                metrics::PARK_DIAG.increment(metrics::park_diag::WITHDRAW_WHILE_DRAINING);
-            }
-            self.driver.park_offered.remove(conn_index);
-            self.driver.park_carry.remove(&conn_index);
-        }
-    }
-
-    /// Consider rebalancing one connection off this worker (tier 3, #443).
-    ///
-    /// Called once per tick rather than per completion: park repairs a
-    /// *standing* imbalance, and a decision made on every CQE would act on
-    /// load-table noise.
-    ///
-    /// Does nothing at all unless the kernel supports the fd recovery park
-    /// needs, this worker knows the other workers' loads (merged accept mode),
-    /// and some handler has offered a connection. In pool mode — the default —
-    /// placement is round-robin and there is no imbalance to repair, so this
-    /// returns immediately.
-    /// Finish the parks whose recv-cancel is out, and time out the rest.
-    ///
-    /// A draining connection has no recv armed, so nothing can reach it once the
-    /// CQEs that were already posted have been delivered. When the handler comes
-    /// back to a quiescent point and re-offers, the install can go out and
-    /// cannot lose the race. That ordering is the whole of phase 2; linking the
-    /// install to the cancel is what made 9,427 of 9,427 abandonments
-    /// (`docs/journal/2026-09-two-phase-park.md`).
-    fn drive_park_drains(&mut self) {
-        if self.driver.park_drain_pending.is_empty() {
-            return;
-        }
-        // Visit the list, not `park_drain`: that is sized to `max_connections`
-        // and walking it every tick was most of an idle worker's cycles (#514).
-        let mut pending = std::mem::take(&mut self.driver.park_drain_pending);
-        for &conn_index in &pending {
-            let Some(drain) = self.driver.park_drain[conn_index as usize] else {
-                continue;
-            };
-            // A recycled slot must not inherit someone else's drain.
-            if self.driver.connections.generation(conn_index) != drain.generation {
-                self.driver.set_park_drain(conn_index, None);
-                metrics::PARK_DIAG.increment(metrics::park_diag::DRAIN_STALE);
-                continue;
-            }
-            // Still parkable *and* offered again: the handler is back at a
-            // quiescent point with fresh state deposited, which is exactly the
-            // condition the install needs. The install goes out only with no
-            // receive armed, so it also waits for this park's cancel to end
-            // the receive.
-            let armed =
-                self.driver.connections.get(conn_index).is_some_and(|c| {
-                    c.recv_direct_armed || c.hangup_poll_armed || c.hangup_peek_armed
-                });
-            if !armed && self.park_blocker(conn_index).is_none() {
-                if self
-                    .driver
-                    .ring
-                    .submit_park_install(conn_index, drain.generation)
-                    .is_err()
-                {
-                    // Backpressure: keep the drain and retry next tick.
-                    continue;
-                }
-                self.driver.set_park_drain(conn_index, None);
-                self.driver.park_in_flight[conn_index as usize] =
-                    Some(crate::backend::uring::driver::ParkInFlight {
-                        target: drain.target,
-                        generation: drain.generation,
-                    });
-                metrics::PARK_DIAG.increment(metrics::park_diag::INSTALL_AFTER_DRAIN);
-                // How long the connection sat with no recv armed. One
-                // `Instant::now()` per completed park, not per tick.
-                let held_us = drain
-                    .started
-                    .elapsed()
-                    .as_micros()
-                    .min(u128::from(u64::MAX)) as u64;
-                metrics::PARK_DRAIN_US.increment(metrics::park_drain_us::bucket(held_us));
-                continue;
-            }
-            // Not ready yet. Spend a tick; on the last one give the connection
-            // its recv back rather than leaving it stranded.
-            match drain.ticks_left.checked_sub(1) {
-                Some(0) | None => {
-                    metrics::PARK_DIAG.increment(metrics::park_diag::DRAIN_TIMEOUT);
-                    self.abandon_park_drain(conn_index);
-                }
-                Some(left) => {
-                    self.driver.set_park_drain(
-                        conn_index,
-                        Some(crate::backend::uring::driver::ParkDrain {
-                            ticks_left: left,
-                            ..drain
-                        }),
-                    );
-                }
-            }
-        }
-        // Keep the drains still outstanding, in order, plus any started while
-        // this ran (they went onto the list we swapped in).
-        pending.retain(|&i| self.driver.park_drain[i as usize].is_some());
-        for i in std::mem::take(&mut self.driver.park_drain_pending) {
-            if !pending.contains(&i) {
-                pending.push(i);
-            }
-        }
-        self.driver.park_drain_pending = pending;
-    }
-
-    fn maybe_park_one(&mut self) {
-        if !self.driver.ring.supports_park() || self.driver.park_offered.is_empty() {
-            return;
-        }
-        let Some(loads) = self.driver.worker_loads.clone() else {
-            return;
-        };
-        if self.driver.peer_park.len() != loads.len() {
-            return;
-        }
-        let me = self.driver.worker_index;
-        let snapshot: Vec<u32> = loads
-            .iter()
-            .map(|l| l.load(std::sync::atomic::Ordering::Relaxed))
-            .collect();
-        let accepting: Vec<bool> = match self.driver.worker_accepting {
-            Some(ref flags) => flags
-                .iter()
-                .map(|f| f.load(std::sync::atomic::Ordering::Relaxed))
-                .collect(),
-            None => vec![true; snapshot.len()],
-        };
-        let mine = snapshot.get(me).copied().unwrap_or(0);
-        let Some(target) = choose_park_target(&snapshot, &accepting, me, mine) else {
-            return;
-        };
-
-        // Which connection: one the handler offered. That is the whole of the
-        // "prefer idle connections" guardrail — an offer is only made at a
-        // quiescent point, and it is withdrawn the moment bytes arrive, so an
-        // offered connection is idle by construction rather than by estimate.
-        // Visited by position, stopping once `PARK_PER_TICK` parks have
-        // started. `begin_park` does not change the offers, so the positions
-        // hold for the whole visit.
-        let mut started = 0usize;
-        let mut i = 0;
-        while started < PARK_PER_TICK && i < self.driver.park_offered.len() {
-            let conn_index = self.driver.park_offered.get(i);
-            i += 1;
-            let offers = self.driver.park_offered.len();
-            let began = self.begin_park(conn_index, target);
-            debug_assert_eq!(
-                self.driver.park_offered.len(),
-                offers,
-                "begin_park changed the park offers"
-            );
-            if began {
-                started += 1;
-                // Claim the slot on the target's behalf immediately. The load
-                // table is only refreshed when a worker publishes, so without
-                // this every park in a burst would read the same stale
-                // snapshot and pile onto one target — the thundering herd
-                // tier 1 already hit (#457).
-                loads[target].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-        }
-    }
-
-    /// Begin parking `conn_index` onto worker `target` (tier 3, #443).
-    ///
-    /// Recovering the fd is asynchronous, so this only submits; the decision
-    /// to actually move is taken in [`Self::handle_park_install`] once the
-    /// CQE lands. Returns whether the submission went out.
-    fn begin_park(&mut self, conn_index: u32, target: usize) -> bool {
-        if !self.driver.ring.supports_park() {
-            return false;
-        }
-        if target == self.driver.worker_index {
-            return false;
-        }
-        if self.driver.park_in_flight[conn_index as usize].is_some() {
-            return false;
-        }
-        if self.park_blocker(conn_index).is_some() {
-            return false;
-        }
-        // A hangup peek completes at once and may close the connection; the
-        // next tick decides once it has.
-        if self
-            .driver
-            .connections
-            .get(conn_index)
-            .is_some_and(|c| c.hangup_peek_armed)
-        {
-            return false;
-        }
-        let generation = self.driver.connections.generation(conn_index);
-
-        // Cancel what is armed on the socket before the install. A receive
-        // left armed here would keep reading a socket that now belongs to
-        // another worker. A connection has the direct receive of a parked
-        // read, if one is in flight, and its hangup poll.
-        let mut cancel_targets = [0u64; 2];
-        let mut cancel_count = 0;
-        if let Some(c) = self.driver.connections.get(conn_index) {
-            use crate::completion::{OpTag, UserData};
-            if c.recv_direct_armed {
-                cancel_targets[cancel_count] =
-                    UserData::encode(OpTag::RecvDirect, conn_index, c.recv_direct_slot).raw();
-                cancel_count += 1;
-            }
-            if c.hangup_poll_armed {
-                cancel_targets[cancel_count] =
-                    UserData::encode(OpTag::HangupPoll, conn_index, generation).raw();
-                cancel_count += 1;
-            }
-        }
-
-        // Phase 1: cancel the recv and wait. The install is NOT submitted here
-        // and NOT linked to the cancel — a cancel cannot retract recv CQEs the
-        // kernel already posted, so an install behind it lands while those are
-        // still being delivered and finds the offer withdrawn. Measured: that
-        // accounted for 9,427 of 9,427 abandonments.
-        match cancel_count {
-            1.. => {
-                // SQ pressure is backpressure, not failure (Invariant 7). A
-                // first cancel that fails leaves nothing changed. A second
-                // that fails leaves its target armed, so the drain waits for
-                // it until `DRAIN_TIMEOUT` abandons the park and re-arms.
-                if self
-                    .driver
-                    .ring
-                    .submit_park_recv_cancel(conn_index, cancel_targets[0])
-                    .is_err()
-                {
-                    return false;
-                }
-                for &t in &cancel_targets[1..cancel_count] {
-                    let _ = self.driver.ring.submit_park_recv_cancel(conn_index, t);
-                }
-                metrics::PARK_DIAG.increment(metrics::park_diag::CANCEL_SUBMITTED);
-                self.driver.set_park_drain(
-                    conn_index,
-                    Some(crate::backend::uring::driver::ParkDrain {
-                        target,
-                        generation,
-                        ticks_left: PARK_DRAIN_TICKS,
-                        started: std::time::Instant::now(),
-                    }),
-                );
-            }
-            0 => {
-                // Nothing armed to cancel, so nothing can arrive: install now.
-                metrics::PARK_DIAG.increment(metrics::park_diag::CANCEL_ABSENT);
-                if self
-                    .driver
-                    .ring
-                    .submit_park_install(conn_index, generation)
-                    .is_err()
-                {
-                    return false;
-                }
-                self.driver.park_in_flight[conn_index as usize] =
-                    Some(crate::backend::uring::driver::ParkInFlight { target, generation });
-            }
-        }
-        metrics::CONNECTIONS.increment(metrics::conn::PARK_STARTED);
-        true
-    }
-
-    /// Give up on a draining park: clear the flag and put the recv back.
-    ///
-    /// The `ECANCELED` branch skips its re-arms while `park_drain` is set, so
-    /// whoever stops the park owes the connection a recv. Missing one leaves it
-    /// `Open` with nothing armed and its bytes piling up forever, which is the
-    /// failure the unconditional re-arm existed to prevent.
-    fn abandon_park_drain(&mut self, conn_index: u32) {
-        if self
-            .driver
-            .park_drain
-            .get(conn_index as usize)
-            .and_then(|d| *d)
-            .is_none()
-        {
-            return;
-        }
-        self.driver.set_park_drain(conn_index, None);
-        self.rearm_direct_after_park(conn_index);
     }
 
     /// The `FixedFdInstall` CQE of `send_buffer_size`: read `SO_SNDBUF` from
@@ -2538,184 +2041,22 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         }
     }
 
-    /// The `FixedFdInstall` CQE: decide whether the park still makes sense.
+    /// Install an accepted fd into a connection slot and start serving it.
     ///
-    /// The connection was quiescent when the install was submitted, but it
-    /// stayed fully live across the round trip — data can have arrived, the
-    /// peer can have sent FIN, the handler can have queued a send, and the
-    /// slot can even have been recycled. So the gate is re-checked here, and
-    /// anything short of "still parkable" abandons the move.
-    ///
-    /// `result` is a real fd on success. Every abandon path must close it:
-    /// it is a second reference to the socket, and leaking it would keep the
-    /// peer from ever seeing a FIN.
-    fn handle_park_install(&mut self, ud: crate::completion::UserData, result: i32) {
-        let conn_index = ud.conn_index();
-        let generation = ud.payload();
-        // The slot may have been recycled while the install was in flight.
-        // The payload is the generation at submit, checked before anything on
-        // the slot is touched (Domain Invariant 3): a park in flight, a drain
-        // or an armed poll found here belongs to the slot's current occupant,
-        // not to the connection this CQE answers.
-        if self.driver.connections.generation(conn_index) != generation {
-            metrics::PARK_ABANDONED.increment(metrics::park_abandon::SLOT_RECYCLED);
-            // A second reference to the previous occupant's socket.
-            if result >= 0 {
-                unsafe { libc::close(result) };
-            }
-            return;
-        }
-        let Some(in_flight) = self.driver.park_in_flight[conn_index as usize].take() else {
-            // No park outstanding: a stray or duplicated CQE. Still close the
-            // fd, or the socket reference leaks.
-            if result >= 0 {
-                unsafe { libc::close(result) };
-            }
-            // A draining flag with no park behind it would strand the
-            // connection with no recv armed, so put it back either way.
-            self.abandon_park_drain(conn_index);
-            return;
-        };
-
-        // An entry is set for the slot's current generation and cleared when
-        // the slot is released, so it is the one this CQE answers.
-        debug_assert_eq!(in_flight.generation, generation);
-
-        // A failed install. Not an error: park is best-effort and policy can
-        // try again later. Re-arm the hangup poll and wake the reader.
-        if result < 0 {
-            metrics::PARK_ABANDONED.increment(metrics::park_abandon::INSTALL_FAILED);
-            self.rearm_direct_after_park(conn_index);
-            return;
-        }
-        // SAFETY: a non-negative `FixedFdInstall` result is a fresh fd owned
-        // by this process; nothing else holds it.
-        let fd = {
-            use std::os::fd::FromRawFd;
-            unsafe { std::os::fd::OwnedFd::from_raw_fd(result) }
-        };
-
-        // Quiesce can have broken across the round trip. Record *which* gate
-        // closed: `park_started` minus `park_completed` is a large number under
-        // load and on its own it cannot say why, which left the dominant cause
-        // a matter of inference rather than measurement.
-        if let Some(blocker) = self.park_blocker(conn_index) {
-            metrics::PARK_ABANDONED.increment(blocker.abandon_metric());
-            self.rearm_direct_after_park(conn_index);
-            return; // `fd` drops.
-        }
-        // The install went out with nothing armed, and arms are refused while
-        // the park is pending. One armed now would read on this worker after
-        // the socket moved, so the park is abandoned instead.
-        if self
-            .driver
-            .connections
-            .get(conn_index)
-            .is_some_and(|c| c.recv_direct_armed || c.hangup_poll_armed || c.hangup_peek_armed)
-        {
-            debug_assert!(false, "a receive was armed while the park was pending");
-            metrics::PARK_ABANDONED.increment(metrics::park_abandon::RECEIVE_ARMED);
-            self.rearm_direct_after_park(conn_index);
-            return; // `fd` drops.
-        }
-
-        let (listener, peer) = match self.driver.connections.get(conn_index) {
-            // `park_blocker` refuses a connection with no listener
-            // (`ParkBlocker::Outbound`), so this is unreachable rather than a
-            // default. Fabricating `ListenerId(0)` here is what let an
-            // outbound connection be adopted onto a TLS listener's identity.
-            Some(cs) if cs.listener.is_some() => (
-                cs.listener.expect("checked by the guard above"),
-                cs.peer_addr
-                    .clone()
-                    .unwrap_or(crate::connection::PeerAddr::Tcp(
-                        std::net::SocketAddr::from(([0, 0, 0, 0], 0)),
-                    )),
-            ),
-            // No slot, or an outbound connection that slipped past the gate:
-            // either way `fd` drops and closes this reference.
-            _ => return,
-        };
-        let pending = self.driver.take_pending_for_park(conn_index);
-        let state = self.driver.park_carry.remove(&conn_index);
-        // A TLS connection's session and unprocessed ciphertext move with
-        // it. No receive is in flight (checked above), so the ciphertext
-        // buffer is not being written into.
-        let tls = self
-            .driver
-            .tls_table
-            .as_mut()
-            .and_then(|t| t.take(conn_index));
-
-        // Ordinary teardown. It closes the fixed-file entry and drops the
-        // handler future, but does *not* FIN: `fd` above is a second
-        // reference keeping the socket open, and `socket_handed_off` keeps
-        // the close from shutting the socket down. A connection with a
-        // pending shutdown could not have passed the gate, so no FIN is
-        // queued.
-        if let Some(cs) = self.driver.connections.get_mut(conn_index) {
-            cs.socket_handed_off = true;
-        }
-        self.driver.close_connection(conn_index);
-        // The socket belongs to the target worker from here. Commit the Close
-        // now so every send path refuses (`close_submitted`) instead of
-        // queueing bytes, unencrypted once the TLS state has left, onto it.
-        // The gate guaranteed no sends or shutdown, so this sets
-        // `close_submitted` and pushes the Close, or queues it on
-        // `pending_close_retries` when the SQ is full.
-        self.driver.try_finalize_close(conn_index);
-        debug_assert!(self.driver.send_queues[conn_index as usize].close_submitted);
-
-        metrics::CONNECTIONS.increment(metrics::conn::PARK_COMPLETED);
-        self.driver.park_ready.push(crate::park::ParkedFd {
-            fd,
-            listener,
-            peer,
-            pending,
-            state,
-            tls,
-            target: in_flight.target,
-        });
-    }
-
+    /// Shared by the two ways a connection arrives: the acceptor channel (pool
+    /// mode) and a multishot accept CQE (merged mode). Consumes `raw_fd` — it
+    /// is registered into the fixed-file table and then closed, or closed on
+    /// any failure along the way.
     fn install_accepted(
         &mut self,
         raw_fd: std::os::fd::RawFd,
         listener: crate::ListenerId,
         peer_addr: crate::connection::PeerAddr,
     ) {
-        self.install_accepted_with_pending(raw_fd, listener, peer_addr, Vec::new(), None)
-    }
-
-    /// As [`Self::install_accepted`], but seeds the accumulator with bytes
-    /// that arrived before the connection got here — the unconsumed remainder
-    /// carried by a park (tier 3, #443).
-    ///
-    /// Seeded before any receive is armed (at install for a TLS listener, the
-    /// first parked read for a plaintext one), so a handler polled on this
-    /// worker sees the carried bytes ahead of anything the new receive
-    /// delivers. Appending after would put freshly received bytes in front of
-    /// older ones and reorder the peer's stream.
-    fn install_accepted_with_pending(
-        &mut self,
-        raw_fd: std::os::fd::RawFd,
-        listener: crate::ListenerId,
-        peer_addr: crate::connection::PeerAddr,
-        pending: Vec<bytes::Bytes>,
-        // `Some` when this install is an adopt: what the handler deposited,
-        // recorded per connection for the spawn, and the TLS state that
-        // moved with the connection.
-        adopt: Option<crate::backend::uring::driver::Adopt>,
-    ) {
-        // An adopted connection already ran a handler on the worker that
-        // parked it, so a close here is not a drop at accept.
-        let fresh_accept = adopt.is_none();
         let conn_index = match self.driver.connections.allocate() {
             Some(idx) => idx,
             None => {
-                if fresh_accept {
-                    metrics::CONNECTIONS.increment(metrics::conn::ACCEPT_TABLE_FULL);
-                }
+                metrics::CONNECTIONS.increment(metrics::conn::ACCEPT_TABLE_FULL);
                 unsafe {
                     libc::close(raw_fd);
                 }
@@ -2734,9 +2075,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             .register_files_update(conn_index, &[raw_fd])
             .is_err()
         {
-            if fresh_accept {
-                metrics::CONNECTIONS.increment(metrics::conn::ACCEPT_REGISTER_FAILED);
-            }
+            metrics::CONNECTIONS.increment(metrics::conn::ACCEPT_REGISTER_FAILED);
             self.driver.connections.release(conn_index);
             unsafe {
                 libc::close(raw_fd);
@@ -2750,50 +2089,6 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         self.driver.accumulators.reset(conn_index);
         self.driver.arrival[conn_index as usize].clear();
         self.driver.reset_send_state(conn_index);
-        // A slot is recycled by generation, so without this a new occupant
-        // would inherit the previous one's park offer — and its state.
-        self.driver.park_offered.remove(conn_index);
-        // Cleared, never re-armed here: on the handover path the fd has left
-        // this worker, and on the adopt path the caller arms recv itself.
-        self.driver.set_park_drain(conn_index, None);
-        self.driver.park_carry.remove(&conn_index);
-        let adopted_tls = match adopt {
-            Some(crate::backend::uring::driver::Adopt { state, tls }) => {
-                self.driver.adopt_pending.insert(conn_index, state);
-                tls
-            }
-            None => {
-                self.driver.adopt_pending.remove(&conn_index);
-                None
-            }
-        };
-        // Bytes a park carried arrive here at this batch's time.
-        // `park_blocker` refuses a connection with bytes buffered, so this is
-        // normally zero.
-        self.driver
-            .record_arrival(conn_index, pending.iter().map(bytes::Bytes::len).sum());
-        for chunk in &pending {
-            self.driver.accumulators.append(conn_index, chunk);
-        }
-        // An adopted TLS connection brings its established session: install
-        // it and start the handler, as for an established plaintext one. Its
-        // first parked read arms a receive.
-        if let Some(tls) = adopted_tls {
-            let Some(tls_table) = self.driver.tls_table.as_mut() else {
-                // No TLS on this worker: the session has nowhere to go.
-                self.driver.close_connection(conn_index);
-                return;
-            };
-            tls_table.install(conn_index, tls);
-            if let Some(cs) = self.driver.connections.get_mut(conn_index) {
-                cs.established = true;
-            }
-            self.driver.arm_hangup_poll(conn_index);
-            metrics::CONNECTIONS.increment(metrics::conn::ACCEPTED);
-            metrics::CONNECTIONS_ACTIVE.increment();
-            self.spawn_accept_task(conn_index);
-            return;
-        }
         let tls_listener = self
             .driver
             .tls_table
@@ -3138,10 +2433,6 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     }
 
     fn handle_eventfd_read(&mut self) {
-        // Parked connections share this wake. Drained first: a connection
-        // here has no worker at all until it is installed, where a queued
-        // accept is merely waiting.
-        self.drain_adopted();
         // `launch()` wakes every worker right after it listens on the merged
         // sockets, so this is where the arm actually happens — the call in
         // `run()` runs before the gate is up and is only for a worker that
@@ -3831,8 +3122,8 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// `MSG_DONTWAIT` receives follow while they return bytes, up to
     /// `ABORT_DRAIN_BUDGET` bytes in all. The read half
     /// ends with `err` when the reading ends (`finish_abort_drain`), and the
-    /// Close waits for that. The read half ends at once if a park of the
-    /// connection is pending or no receive can be cancelled or armed.
+    /// Close waits for that. The read half ends at once if no receive can be
+    /// cancelled or armed.
     fn abort_connection(&mut self, conn_index: u32, err: io::Error) {
         let Some(cs) = self.driver.connections.get(conn_index) else {
             return;
@@ -3856,11 +3147,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         // With no receive in flight, `begin_abort_drain` arms a
         // `MSG_DONTWAIT` one.
         let dontwait_armed = !cs.recv_direct_armed;
-        if cs.recv_direct
-            && !cs.recv_finished()
-            && !self.driver.park_pending(conn_index)
-            && self.driver.begin_abort_drain(conn_index)
-        {
+        if cs.recv_direct && !cs.recv_finished() && self.driver.begin_abort_drain(conn_index) {
             self.driver.abort_drains[conn_index as usize] =
                 Some(crate::backend::uring::driver::AbortDrain {
                     generation,
@@ -4221,23 +3508,6 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         }
     }
 
-    /// Give a direct or TLS connection back what a park cancelled or held off: its
-    /// hangup poll, and a wake for a reader that parked during the drain,
-    /// whose receive was refused then and is armed when it polls again. A
-    /// hangup the poll missed while it was cancelled is still pending on the
-    /// socket, so the new poll completes at once. The wake also goes to a
-    /// connection whose read half ended during the drain, so its reader
-    /// resolves.
-    fn rearm_direct_after_park(&mut self, conn_index: u32) {
-        let Some(c) = self.driver.connections.get(conn_index) else {
-            return;
-        };
-        if matches!(c.lifecycle, Lifecycle::Open) && !c.recv_finished() && !c.hangup_poll_armed {
-            self.driver.arm_hangup_poll(conn_index);
-        }
-        self.executor.wake_recv(conn_index);
-    }
-
     fn handle_send_msg_zc(&mut self, ud: UserData, result: i32, flags: u32) {
         let conn_index = ud.conn_index();
         let slab_idx = ud.payload() as u16;
@@ -4508,13 +3778,6 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
 
         self.driver.accumulators.reset(conn_index);
         self.driver.reset_send_state(conn_index);
-        // A slot is recycled by generation, so without this a new occupant
-        // would inherit the previous one's park offer — and its state.
-        self.driver.park_offered.remove(conn_index);
-        // Cleared, never re-armed here: on the handover path the fd has left
-        // this worker, and on the adopt path the caller arms recv itself.
-        self.driver.set_park_drain(conn_index, None);
-        self.driver.park_carry.remove(&conn_index);
 
         // TLS client path
         if let Some(ref mut tls_table) = self.driver.tls_table
@@ -5361,30 +4624,19 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         // not `UnwindSafe`. A panic here closes the connection and goes to
         // `panic_reporter`, which decides under the policy whether the worker
         // keeps running.
-        // An adopted connection gets `on_adopt`, not `on_accept`: it is not a
-        // new connection, and the handler may have state to restore.
-        let adopting = self.driver.adopt_pending.remove(&conn_index);
-        let site = if adopting.is_some() {
-            "handler on_adopt"
-        } else {
-            "handler on_accept"
-        };
-        let future_result =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match adopting {
-                #[cfg(any(feature = "unstable-accept", test))]
-                Some(state) => self.handler.on_adopt(conn, state),
-                #[cfg(not(any(feature = "unstable-accept", test)))]
-                Some(_) => unreachable!("park runs only in merged accept mode"),
-                None => Box::pin(self.handler.on_accept(conn))
-                    as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'static>>,
-            }));
+        let future_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            Box::pin(self.handler.on_accept(conn))
+                as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'static>>
+        }));
         let future = match future_result {
             Ok(f) => f,
             Err(payload) => {
                 // Handler panicked during async-block construction.
                 // Close the connection and skip task setup.
                 self.driver.close_connection(conn_index);
-                self.driver.panic_reporter.report(site, &*payload);
+                self.driver
+                    .panic_reporter
+                    .report("handler on_accept", &*payload);
                 return;
             }
         };
@@ -5800,45 +5052,10 @@ mod tests {
 
     struct NoopHandler;
 
-    // Counts `on_adopt` calls, and records what state arrived with them.
-    // Nothing else proves an adopted connection takes the adopt branch rather
-    // than being handed to `on_accept` like a fresh one — the driver state
-    // looks identical either way.
-    //
-    // Thread-local, not global: more than one test drains an adopt through
-    // `NoopHandler`, and the harness runs them concurrently in one process. As
-    // globals these raced — a second test's adopt could land between the
-    // first's drain and its assertion, so the count read 2 instead of 1 and the
-    // state read `None` instead of what was parked. Measured on real io_uring,
-    // the two tests looped 150 times: 125 failures as globals, 0 as
-    // thread-locals. Each test gets its own thread, and `on_adopt` increments
-    // synchronously on the caller's, so this isolates them without a lock
-    // anyone has to remember to take.
-    //
-    // Plain comments, not doc comments: `thread_local!` does not carry them
-    // into its expansion, so `///` here is an `unused_doc_comments` error under
-    // `-D warnings`.
-    thread_local! {
-        static ADOPTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-        static ADOPTED_STATE: std::cell::RefCell<Option<String>> =
-            const { std::cell::RefCell::new(None) };
-    }
-
     impl AsyncEventHandler for NoopHandler {
         #[allow(clippy::manual_async_fn)]
         fn on_accept(&self, _conn: crate::Connection) -> impl Future<Output = ()> + 'static {
             async {}
-        }
-        fn on_adopt(
-            &self,
-            _conn: crate::Connection,
-            state: Option<crate::park::ParkState>,
-        ) -> std::pin::Pin<Box<dyn Future<Output = ()> + 'static>> {
-            ADOPTS.with(|n| n.set(n.get() + 1));
-            ADOPTED_STATE.with(|c| {
-                *c.borrow_mut() = state.and_then(|s| s.take::<String>());
-            });
-            Box::pin(async {})
         }
         fn create_for_worker(_id: usize) -> Self {
             NoopHandler
@@ -5892,7 +5109,6 @@ mod tests {
             match AsyncEventLoop::new(
                 &config,
                 NoopHandler,
-                None,
                 None,
                 eventfd,
                 shutdown,
@@ -5976,15 +5192,14 @@ mod tests {
     fn accept_connection(el: &mut AsyncEventLoop<NoopHandler>) -> u32 {
         let conn_index = el.driver.connections.allocate().expect("no free slots");
         el.driver.accumulators.reset(conn_index);
-        // As `install_accepted_with_pending` leaves a plaintext connection:
+        // As `install_accepted` leaves a plaintext connection:
         // open and direct, with no receive armed. Its hangup poll is not
         // armed; tests that need it arm it.
         if let Some(cs) = el.driver.connections.get_mut(conn_index) {
             cs.lifecycle = Lifecycle::Open;
             cs.recv_direct = true;
             cs.established = true;
-            // The real install records the listener; without it every test
-            // connection looks outbound, which park now refuses.
+            // The real install records the listener.
             cs.listener = Some(crate::ListenerId::from_index(0));
         }
         conn_index
@@ -6409,32 +5624,6 @@ mod tests {
         );
     }
 
-    /// The same for a connection with a park pending: the install requires
-    /// nothing to be armed.
-    #[test]
-    fn a_deferred_hangup_rearm_skips_a_pending_park() {
-        let mut el = make_test_loop();
-        let conn_index = accept_connection(&mut el);
-        let generation = el.driver.connections.generation(conn_index);
-        defer_hangup_rearm(&mut el, conn_index);
-        el.driver.park_in_flight[conn_index as usize] =
-            Some(crate::backend::uring::driver::ParkInFlight {
-                target: 1,
-                generation,
-            });
-
-        el.rearm_deferred_hangups_if_due();
-        assert!(el.driver.hangup_rearm_at.is_none(), "the re-arm ran");
-        assert!(
-            !el.driver
-                .connections
-                .get(conn_index)
-                .unwrap()
-                .hangup_poll_armed,
-            "a poll was armed while a park was pending"
-        );
-    }
-
     /// A hangup peek cancelled by worker shutdown arms nothing.
     #[test]
     fn a_cancelled_hangup_peek_arms_nothing() {
@@ -6651,245 +5840,7 @@ mod tests {
         el.executor.take_send_result(id)
     }
 
-    // ── Park gate (tier 3, #443) ───────────────────────────────────
-
-    use crate::backend::uring::driver::ParkBlocker;
-
-    /// The baseline every other park test leans on: this harness can produce a
-    /// connection the gate accepts. Without it a blocker test proves nothing —
-    /// it would pass just as well if `park_blocker` always refused.
-    #[test]
-    fn a_quiescent_connection_is_parkable() {
-        let mut el = make_test_loop();
-        let conn_index = accept_connection(&mut el);
-        // Offered: these cover the mechanical blockers, so the opt-in must
-        // be out of the way or every one of them would report NotOffered.
-        el.driver.park_offered.insert(conn_index);
-        assert_eq!(
-            el.driver.park_blocker(conn_index),
-            None,
-            "a freshly accepted, idle connection is the canonical parkable case"
-        );
-        assert!(el.driver.is_parkable(conn_index));
-    }
-
-    #[test]
-    fn an_in_flight_send_blocks_the_park() {
-        let mut el = make_test_loop();
-        let conn_index = accept_connection(&mut el);
-        // Offered: these cover the mechanical blockers, so the opt-in must
-        // be out of the way or every one of them would report NotOffered.
-        el.driver.park_offered.insert(conn_index);
-        el.driver.send_queues[conn_index as usize].in_flight = true;
-        assert_eq!(
-            el.driver.park_blocker(conn_index),
-            Some(ParkBlocker::Sends),
-            "the SQE references this worker's pool slot (Domain Invariant 1)"
-        );
-    }
-
-    #[test]
-    fn a_requested_close_blocks_the_park() {
-        let mut el = make_test_loop();
-        let conn_index = accept_connection(&mut el);
-        el.driver.close_connection(conn_index);
-        assert_eq!(
-            el.driver.park_blocker(conn_index),
-            Some(ParkBlocker::Closing),
-            "park must lose the race to teardown, not run alongside it"
-        );
-    }
-
-    #[test]
-    fn a_connection_still_handshaking_is_not_parkable() {
-        let mut el = make_test_loop();
-        let conn_index = accept_connection(&mut el);
-        if let Some(cs) = el.driver.connections.get_mut(conn_index) {
-            cs.established = false;
-        }
-        assert_eq!(
-            el.driver.park_blocker(conn_index),
-            Some(ParkBlocker::NotOpen),
-            "there is no connection state worth moving until the handshake lands"
-        );
-    }
-
-    // ── Park wiring, end to end within a worker (tier 3, #443) ─────
-
-    /// The claim #469 makes and nothing tested: that the policy actually
-    /// reaches the mechanism. Every other park test is either a pure policy
-    /// function or a hand-driven completion handler — if `maybe_park_one`
-    /// never called `begin_park` (wrong tick position, an inverted gate term,
-    /// a missing precondition), all of them would still pass.
-    #[test]
-    fn the_policy_starts_a_real_park() {
-        let mut el = make_test_loop();
-        if !el.driver.ring.supports_park() {
-            return; // the stub engine, or a kernel without the opcode: no park
-        }
-        let conn_index = accept_connection(&mut el);
-        el.driver.park_offered.insert(conn_index);
-
-        // A standing imbalance: this worker well above the other. Faked,
-        // because tier 1 exists to stop one forming — which is exactly why
-        // park is hard to provoke in a live server and easy to leave untested.
-        let loads = std::sync::Arc::new(vec![AtomicU32::new(40), AtomicU32::new(0)]);
-        el.driver.worker_loads = Some(loads.clone());
-        el.driver.worker_index = 0;
-        let (tx, _rx) = crate::handoff::bounded::<crate::park::ParkedFd>(4);
-        let (_r0, w0) = crate::wakeup::create_wake_fd().expect("wake fd");
-        let (_r1, w1) = crate::wakeup::create_wake_fd().expect("wake fd");
-        el.driver.peer_park = vec![(tx.clone(), w0.as_wake_fd()), (tx, w1.as_wake_fd())];
-
-        assert!(
-            el.driver.park_in_flight[conn_index as usize].is_none(),
-            "precondition: nothing in flight"
-        );
-
-        el.maybe_park_one();
-
-        let started = el.driver.park_in_flight[conn_index as usize]
-            .expect("the policy must actually start a park");
-        assert_eq!(started.target, 1, "onto the least loaded worker");
-        assert_eq!(
-            loads[1].load(Ordering::Relaxed),
-            1,
-            "and claim the target's slot immediately, or a burst would all \
-             pick the same target from one stale snapshot"
-        );
-    }
-
-    /// The balanced case, so the test above cannot pass against a policy that
-    /// parks unconditionally.
-    #[test]
-    fn the_policy_starts_no_park_when_balanced() {
-        let mut el = make_test_loop();
-        if !el.driver.ring.supports_park() {
-            return;
-        }
-        let conn_index = accept_connection(&mut el);
-        el.driver.park_offered.insert(conn_index);
-
-        let loads = std::sync::Arc::new(vec![AtomicU32::new(20), AtomicU32::new(20)]);
-        el.driver.worker_loads = Some(loads);
-        el.driver.worker_index = 0;
-        let (tx, _rx) = crate::handoff::bounded::<crate::park::ParkedFd>(4);
-        let (_r0, w0) = crate::wakeup::create_wake_fd().expect("wake fd");
-        let (_r1, w1) = crate::wakeup::create_wake_fd().expect("wake fd");
-        el.driver.peer_park = vec![(tx.clone(), w0.as_wake_fd()), (tx, w1.as_wake_fd())];
-
-        el.maybe_park_one();
-
-        assert!(
-            el.driver.park_in_flight[conn_index as usize].is_none(),
-            "a balanced fleet must not move anything"
-        );
-    }
-
-    fn direct_flags(el: &AsyncEventLoop<NoopHandler>, conn_index: u32) -> (bool, bool) {
-        let c = el.driver.connections.get(conn_index).unwrap();
-        (c.recv_direct_armed, c.hangup_poll_armed)
-    }
-
-    /// A direct connection with a read parked and its hangup poll armed is
-    /// parked by cancelling both. The install waits until both have ended,
-    /// and no receive is armed in between, even when the reader polls again.
-    #[test]
-    fn a_direct_park_cancels_the_receive_and_the_poll_before_the_install() {
-        let mut el = make_test_loop();
-        if !el.driver.ring.supports_park() {
-            return;
-        }
-        // Another connection's receive takes `direct_recvs` slot 0, so this
-        // connection's slot differs from its generation.
-        let other = accept_connection(&mut el);
-        assert!(!el.driver.arm_direct_recv_or_close(other, None));
-        let conn_index = accept_connection(&mut el);
-        let generation = el.driver.connections.generation(conn_index);
-        el.driver.arm_hangup_poll(conn_index);
-        assert!(!el.driver.arm_direct_recv_or_close(conn_index, None));
-        assert_eq!(direct_flags(&el, conn_index), (true, true), "precondition");
-        let slot = el
-            .driver
-            .connections
-            .get(conn_index)
-            .unwrap()
-            .recv_direct_slot;
-        el.driver.park_offered.insert(conn_index);
-
-        el.driver.ring.pushed_cancels.clear();
-        assert!(el.begin_park(conn_index, 1), "the park starts");
-        assert_eq!(
-            el.driver.ring.pushed_cancels,
-            vec![
-                UserData::encode(OpTag::RecvDirect, conn_index, slot).raw(),
-                UserData::encode(OpTag::HangupPoll, conn_index, generation).raw(),
-            ],
-            "the park cancels the direct receive by its slot and the hangup poll"
-        );
-        assert!(
-            el.driver.park_drain[conn_index as usize].is_some(),
-            "it drains: there was something to cancel"
-        );
-        el.drive_park_drains();
-        assert!(
-            el.driver.park_in_flight[conn_index as usize].is_none(),
-            "no install while the receive and the poll are armed"
-        );
-
-        // The receive ends cancelled; the reader polls again and parks.
-        let recv_ud = UserData::encode(OpTag::RecvDirect, conn_index, slot);
-        el.test_dispatch_cqe(recv_ud.raw(), -libc::ECANCELED, 0);
-        assert!(!el.driver.arm_direct_recv_or_close(conn_index, None));
-        assert_eq!(
-            direct_flags(&el, conn_index),
-            (false, true),
-            "no receive is armed while the park is pending"
-        );
-        el.drive_park_drains();
-        assert!(
-            el.driver.park_in_flight[conn_index as usize].is_none(),
-            "no install while the poll is armed"
-        );
-
-        let poll_ud = UserData::encode(OpTag::HangupPoll, conn_index, generation);
-        el.test_dispatch_cqe(poll_ud.raw(), -libc::ECANCELED, 0);
-        el.drive_park_drains();
-        assert!(
-            el.driver.park_in_flight[conn_index as usize].is_some(),
-            "the install goes out once nothing is armed"
-        );
-        assert!(el.driver.park_drain[conn_index as usize].is_none());
-    }
-
-    /// An abandoned park of a direct connection gives it its hangup poll
-    /// back, and a reader that parked during the drain can arm again.
-    #[test]
-    fn abandoning_a_direct_park_rearms_the_poll_and_allows_a_receive() {
-        let mut el = make_test_loop();
-        let conn_index = accept_connection(&mut el);
-        el.driver
-            .set_park_drain(conn_index, Some(park_drain_for(&el, conn_index)));
-        assert!(!el.driver.arm_direct_recv_or_close(conn_index, None));
-        assert_eq!(
-            direct_flags(&el, conn_index),
-            (false, false),
-            "precondition"
-        );
-
-        el.abandon_park_drain(conn_index);
-
-        assert!(el.driver.park_drain[conn_index as usize].is_none());
-        let (recv, poll) = direct_flags(&el, conn_index);
-        assert!(poll, "the hangup poll is armed again");
-        assert!(!recv, "the abandon itself arms no receive");
-        assert!(!el.driver.arm_direct_recv_or_close(conn_index, None));
-        assert_eq!(
-            direct_flags(&el, conn_index),
-            (true, true),
-            "the reader's next poll arms its receive"
-        );
-    }
+    // ── Accept install ─────────────────────────────────────────────
 
     /// A connection installed on a plaintext listener is direct, with no
     /// receive armed, and its hangup poll is armed.
@@ -6910,89 +5861,6 @@ mod tests {
         assert!(c.recv_direct, "direct");
         assert!(!c.recv_direct_armed, "no receive armed");
         assert!(c.hangup_poll_armed, "the hangup poll is armed");
-    }
-
-    /// No park starts while a hangup peek is in flight, and a peek that
-    /// finds the stream ended finishes the read half, which refuses the park
-    /// too.
-    #[test]
-    fn a_hangup_peek_in_flight_holds_off_the_park() {
-        let mut el = make_test_loop();
-        if !el.driver.ring.supports_park() {
-            return;
-        }
-        let conn_index = accept_connection(&mut el);
-        let generation = el.driver.connections.generation(conn_index);
-        el.driver.park_offered.insert(conn_index);
-        assert!(el.driver.submit_hangup_peek(conn_index));
-        assert!(!el.begin_park(conn_index, 1), "no park behind a peek");
-        assert!(el.driver.park_in_flight[conn_index as usize].is_none());
-        let ud = UserData::encode(OpTag::HangupPeek, conn_index, generation);
-        el.test_dispatch_cqe(ud.raw(), 0, 0);
-        let cs = el.driver.connections.get(conn_index).unwrap();
-        assert_eq!(
-            cs.read,
-            ReadHalf::Eof { truncated: false },
-            "the peek found the end"
-        );
-        assert!(!cs.close_requested(), "the end requested a close");
-        assert!(
-            !el.begin_park(conn_index, 1),
-            "a connection whose read half is finished is not parked"
-        );
-    }
-
-    /// A hangup poll that completes during a park drain pushes no peek: the
-    /// drain waits for nothing to be armed, and the hangup stays pending on
-    /// the socket for the poll armed after the park.
-    #[test]
-    fn a_hangup_during_a_park_drain_pushes_no_peek() {
-        let mut el = make_test_loop();
-        let conn_index = accept_connection(&mut el);
-        let generation = el.driver.connections.generation(conn_index);
-        el.driver.arm_hangup_poll(conn_index);
-        el.driver
-            .set_park_drain(conn_index, Some(park_drain_for(&el, conn_index)));
-        let ud = UserData::encode(OpTag::HangupPoll, conn_index, generation);
-        el.test_dispatch_cqe(ud.raw(), libc::POLLRDHUP as i32, 0);
-        let c = el.driver.connections.get(conn_index).unwrap();
-        assert!(!c.hangup_poll_armed);
-        assert!(!c.hangup_peek_armed, "no peek while the park drains");
-    }
-
-    /// Abandoning a direct park wakes a reader that parked during the drain,
-    /// so it arms its receive.
-    #[test]
-    fn abandoning_a_direct_park_wakes_the_reader() {
-        let mut el = make_test_loop();
-        let conn_index = accept_connection(&mut el);
-        el.driver
-            .set_park_drain(conn_index, Some(park_drain_for(&el, conn_index)));
-        el.executor.recv_waiters[conn_index as usize] = true;
-        el.abandon_park_drain(conn_index);
-        assert!(
-            !el.executor.recv_waiters[conn_index as usize],
-            "the parked reader was woken"
-        );
-    }
-
-    /// A connection holding the error a hangup peek took from its socket is
-    /// not parked: the adopting worker would see a clean end of stream.
-    #[test]
-    fn a_connection_holding_a_hangup_error_is_not_parkable() {
-        let mut el = make_test_loop();
-        let conn_index = accept_connection(&mut el);
-        el.driver.park_offered.insert(conn_index);
-        assert!(el.driver.park_blocker(conn_index).is_none(), "precondition");
-        el.driver
-            .connections
-            .get_mut(conn_index)
-            .unwrap()
-            .hangup_error = libc::ECONNRESET;
-        assert_eq!(
-            el.driver.park_blocker(conn_index),
-            Some(crate::backend::uring::driver::ParkBlocker::Closing)
-        );
     }
 
     /// A test loop serving merged listeners with the given listener indexes,
@@ -9152,42 +8020,13 @@ mod tests {
         el.driver.unpublish_push_retries();
     }
 
-    /// A hangup poll retry waits while a park of the connection is pending:
-    /// the install requires nothing to be armed.
-    #[test]
-    fn a_hangup_poll_retry_waits_for_a_pending_park() {
-        let mut el = make_test_loop();
-        let conn_index = accept_connection(&mut el);
-        let generation = el.driver.connections.generation(conn_index);
-        el.driver.ring.force_push_failures(1);
-        el.driver.arm_hangup_poll(conn_index);
-        el.driver.park_in_flight[conn_index as usize] =
-            Some(crate::backend::uring::driver::ParkInFlight {
-                target: 1,
-                generation,
-            });
-        el.recheck_hangups();
-        let c = el.driver.connections.get(conn_index).unwrap();
-        assert!(
-            !c.hangup_poll_armed,
-            "no poll while the install is in flight"
-        );
-        assert!(c.hangup_poll_retry, "the retry is still owed");
-        assert_eq!(
-            el.driver.hangup_poll_retries,
-            vec![(conn_index, generation)]
-        );
-    }
-
     /// A refused hangup poll push is owed like the other refused pushes: it
     /// counts in `push_retries_pending` and bounds the worker's wait, so the
-    /// retry does not wait for another event. A pending park ends with an
-    /// event, so an entry waiting for one is not counted.
+    /// retry does not wait for another event.
     #[test]
     fn a_refused_hangup_poll_push_bounds_the_wait() {
         let mut el = make_test_loop();
         let conn_index = accept_connection(&mut el);
-        let generation = el.driver.connections.generation(conn_index);
         el.driver.ring.flush().unwrap();
         assert_eq!(el.driver.push_retries_pending(), 0);
         el.driver.ring.force_push_failures(1);
@@ -9197,14 +8036,6 @@ mod tests {
         el.driver.after_push_retries(std::time::Instant::now());
         assert!(el.driver.push_retry.next_at.is_some());
 
-        el.driver.park_in_flight[conn_index as usize] =
-            Some(crate::backend::uring::driver::ParkInFlight {
-                target: 1,
-                generation,
-            });
-        assert_eq!(el.driver.push_retries_pending(), 0, "waiting for the park");
-
-        el.driver.park_in_flight[conn_index as usize] = None;
         el.recheck_hangups();
         assert!(
             el.driver
@@ -9281,631 +8112,34 @@ mod tests {
         assert!(!c.hangup_recheck_due);
     }
 
-    /// No recheck peek is pushed while a park of the connection is pending.
-    #[test]
-    fn a_recheck_waits_for_a_pending_park() {
-        let mut el = make_test_loop();
-        let conn_index = accept_connection(&mut el);
-        let generation = el.driver.connections.generation(conn_index);
-        {
-            let c = el.driver.connections.get_mut(conn_index).unwrap();
-            c.hangup_recheck = true;
-            c.hangup_recheck_due = true;
-        }
-        el.driver.hangup_rechecks.push((conn_index, generation));
-        el.driver.park_in_flight[conn_index as usize] =
-            Some(crate::backend::uring::driver::ParkInFlight {
-                target: 1,
-                generation,
-            });
-        el.recheck_hangups();
-        let c = el.driver.connections.get(conn_index).unwrap();
-        assert!(
-            !c.hangup_peek_armed,
-            "no peek while the install is in flight"
-        );
-        assert!(c.hangup_recheck_due, "the recheck is still owed");
-    }
-
-    /// A direct connection with nothing armed installs at once.
-    #[test]
-    fn a_direct_connection_with_nothing_armed_installs_at_once() {
-        let mut el = make_test_loop();
-        if !el.driver.ring.supports_park() {
-            return;
-        }
-        let conn_index = accept_connection(&mut el);
-        el.driver.park_offered.insert(conn_index);
-        assert!(el.begin_park(conn_index, 1));
-        assert!(el.driver.park_drain[conn_index as usize].is_none());
-        assert!(el.driver.park_in_flight[conn_index as usize].is_some());
-    }
-
-    fn park_drain_for(
-        el: &AsyncEventLoop<NoopHandler>,
-        conn_index: u32,
-    ) -> crate::backend::uring::driver::ParkDrain {
-        crate::backend::uring::driver::ParkDrain {
-            target: 1,
-            generation: el.driver.connections.generation(conn_index),
-            ticks_left: PARK_DRAIN_TICKS,
-            started: std::time::Instant::now(),
-        }
-    }
-
-    fn poll_armed(el: &AsyncEventLoop<NoopHandler>, conn_index: u32) -> bool {
-        el.driver
-            .connections
-            .get(conn_index)
-            .is_some_and(|c| c.hangup_poll_armed)
-    }
-
-    /// An install that fails after the drain gives the connection its
-    /// hangup poll back.
-    #[test]
-    fn a_failed_install_rearms_the_hangup_poll() {
-        let mut el = make_test_loop();
-        let conn_index = accept_connection(&mut el);
-        el.driver
-            .set_park_drain(conn_index, Some(park_drain_for(&el, conn_index)));
-        el.driver.park_offered.insert(conn_index);
-        el.drive_park_drains();
-        assert!(el.driver.park_in_flight[conn_index as usize].is_some());
-        let ud = crate::completion::UserData::encode(
-            crate::completion::OpTag::ParkInstall,
-            conn_index,
-            el.driver.connections.generation(conn_index),
-        );
-        el.handle_park_install(ud, -libc::EBADF);
-        assert!(
-            poll_armed(&el, conn_index),
-            "no hangup poll after the failure"
-        );
-    }
-
-    /// A park install still in flight for a slot's previous occupant does
-    /// not refuse the new occupant's receive, and its stale completion
-    /// leaves that receive armed.
-    #[test]
-    fn a_stale_install_does_not_block_the_next_occupants_receive() {
-        let mut el = make_test_loop();
-        let conn_index = accept_connection(&mut el);
-        let generation = el.driver.connections.generation(conn_index);
-        let stale = generation.wrapping_sub(1);
-        // Written by hand: `clear_conn_claims` leaves no entry for a
-        // previous occupant.
-        el.driver.park_in_flight[conn_index as usize] =
-            Some(crate::backend::uring::driver::ParkInFlight {
-                target: 1,
-                generation: stale,
-            });
-        assert!(!el.driver.arm_direct_recv_or_close(conn_index, None));
-        assert!(
-            el.driver
-                .connections
-                .get(conn_index)
-                .is_some_and(|c| c.recv_direct_armed),
-            "receive refused because of a stale park"
-        );
-        let probe = FdProbe::new();
-        el.handle_park_install(park_install_ud(conn_index, stale), probe.installed);
-        assert!(
-            el.driver
-                .connections
-                .get(conn_index)
-                .is_some_and(|c| c.recv_direct_armed)
-        );
-    }
-
-    /// A failed install for a slot's previous occupant does not arm the new
-    /// occupant's hangup poll.
-    #[test]
-    fn a_stale_failed_install_does_not_rearm_the_next_occupant() {
-        let mut el = make_test_loop();
-        let conn_index = accept_connection(&mut el);
-        let generation = el.driver.connections.generation(conn_index);
-        let stale = generation.wrapping_sub(1);
-        // Written by hand: `clear_conn_claims` leaves no entry for a
-        // previous occupant.
-        el.driver.park_in_flight[conn_index as usize] =
-            Some(crate::backend::uring::driver::ParkInFlight {
-                target: 1,
-                generation: stale,
-            });
-        el.handle_park_install(park_install_ud(conn_index, stale), -libc::EBADF);
-        assert!(
-            !poll_armed(&el, conn_index),
-            "armed the new occupant's hangup poll"
-        );
-    }
-
-    /// An install CQE for a slot's previous occupant lands while the next
-    /// occupant has its own install in flight. The next occupant's park stays
-    /// in flight, and the stale fd is closed.
-    #[test]
-    fn a_stale_install_leaves_the_next_occupants_park_in_flight() {
-        let mut el = make_test_loop();
-        let conn_index = accept_connection(&mut el);
-        let generation = el.driver.connections.generation(conn_index);
-        let stale = generation.wrapping_sub(1);
-        el.driver.park_in_flight[conn_index as usize] =
-            Some(crate::backend::uring::driver::ParkInFlight {
-                target: 1,
-                generation,
-            });
-
-        let probe = FdProbe::new();
-        el.handle_park_install(park_install_ud(conn_index, stale), probe.installed);
-        assert!(probe.was_closed(), "the stale fd was kept");
-        assert_eq!(
-            el.driver.park_in_flight[conn_index as usize].map(|p| p.generation),
-            Some(generation),
-            "the stale install took the next occupant's park"
-        );
-        assert!(el.driver.park_ready.is_empty(), "and must not park");
-
-        // A failed stale install, the same.
-        el.handle_park_install(park_install_ud(conn_index, stale), -libc::ECANCELED);
-        assert_eq!(
-            el.driver.park_in_flight[conn_index as usize].map(|p| p.generation),
-            Some(generation),
-            "the stale failed install took the next occupant's park"
-        );
-        assert!(
-            !poll_armed(&el, conn_index),
-            "armed a poll while the next occupant's install is in flight"
-        );
-    }
-
-    /// An install CQE for a slot's previous occupant lands while the next
-    /// occupant's park is draining. The drain stays, and no poll is armed
-    /// behind the cancel the drain sent.
-    #[test]
-    fn a_stale_install_leaves_the_next_occupants_park_drain_alone() {
-        let mut el = make_test_loop();
-        let conn_index = accept_connection(&mut el);
-        let generation = el.driver.connections.generation(conn_index);
-        let stale = generation.wrapping_sub(1);
-        el.driver.set_park_drain(conn_index, test_drain(generation));
-
-        let probe = FdProbe::new();
-        el.handle_park_install(park_install_ud(conn_index, stale), probe.installed);
-        assert!(probe.was_closed(), "the stale fd was kept");
-        assert_eq!(
-            el.driver.park_drain[conn_index as usize].map(|d| d.generation),
-            Some(generation),
-            "the stale install abandoned the next occupant's drain"
-        );
-        assert!(
-            !poll_armed(&el, conn_index),
-            "armed a poll behind the drain's cancel"
-        );
-    }
-
-    /// Releasing a slot clears the park in flight for its occupant, so the
-    /// next occupant can start a park of its own. `begin_park` refuses while
-    /// an entry is present, whatever generation it carries.
-    #[test]
-    fn a_recycled_slot_does_not_inherit_a_park_in_flight() {
-        let mut el = make_test_loop();
-        let conn_index = accept_connection(&mut el);
-        let generation = el.driver.connections.generation(conn_index);
-        el.driver.park_in_flight[conn_index as usize] =
-            Some(crate::backend::uring::driver::ParkInFlight {
-                target: 1,
-                generation,
-            });
-
-        recycle_connection(&mut el, conn_index);
-
-        assert!(
-            el.driver.park_in_flight[conn_index as usize].is_none(),
-            "the next occupant inherited a park in flight"
-        );
-    }
-
-    /// An install that finds the connection no longer parkable closes the
-    /// installed fd and gives the connection its hangup poll back.
-    #[test]
-    fn a_blocked_install_rearms_the_hangup_poll() {
-        let mut el = make_test_loop();
-        let conn_index = accept_connection(&mut el);
-        let generation = el.driver.connections.generation(conn_index);
-        el.driver.park_in_flight[conn_index as usize] =
-            Some(crate::backend::uring::driver::ParkInFlight {
-                target: 1,
-                generation,
-            });
-        // Not offered: `park_blocker` refuses.
-        el.driver.park_offered.remove(conn_index);
-        let probe = FdProbe::new();
-        el.handle_park_install(park_install_ud(conn_index, generation), probe.installed);
-        assert!(probe.was_closed(), "the installed fd was kept");
-        assert!(
-            poll_armed(&el, conn_index),
-            "no hangup poll after the blocked install"
-        );
-    }
-
-    /// Abandoning when no park is draining is a no-op, so a stray install CQE
-    /// cannot re-arm a connection whose poll was never cancelled.
-    #[test]
-    fn abandoning_without_a_draining_park_changes_nothing() {
-        let mut el = make_test_loop();
-        let conn_index = accept_connection(&mut el);
-        el.driver.set_park_drain(conn_index, None);
-
-        el.abandon_park_drain(conn_index);
-
-        assert!(
-            !poll_armed(&el, conn_index),
-            "no park was draining, so nothing was owed"
-        );
-    }
-
-    fn test_drain(generation: u32) -> Option<crate::backend::uring::driver::ParkDrain> {
-        Some(crate::backend::uring::driver::ParkDrain {
-            target: 1,
-            generation,
-            ticks_left: PARK_DRAIN_TICKS,
-            started: std::time::Instant::now(),
-        })
-    }
-
-    fn live_drains(el: &AsyncEventLoop<NoopHandler>) -> Vec<u32> {
-        (0..el.driver.park_drain.len() as u32)
-            .filter(|&i| el.driver.park_drain[i as usize].is_some())
-            .collect()
-    }
-
-    /// A pending park drain counts down one of its `PARK_DRAIN_TICKS` per loop
-    /// iteration, so it bounds the wait (`Driver::next_deadline`) even with
-    /// no tick (F15). Without the bound an idle worker waits for an unrelated
-    /// completion.
-    #[test]
-    fn pending_park_drain_bounds_the_wait() {
-        let mut el = make_test_loop();
-        el.driver.next_tick = None;
-        el.driver.tick_interval = None;
-        let a = accept_connection(&mut el);
-        assert!(
-            el.wait_bound().is_none(),
-            "control: nothing bounds the wait"
-        );
-        el.driver
-            .set_park_drain(a, test_drain(el.driver.connections.generation(a)));
-        assert!(el.may_block(), "a pending drain does not stop blocking");
-        let poll = crate::backend::uring::driver::PARK_DRAIN_POLL;
-        let before = std::time::Instant::now();
-        let at = el
-            .driver
-            .next_deadline()
-            .expect("a pending drain bounds the wait");
-        assert!(
-            at >= before + poll && at <= std::time::Instant::now() + poll,
-            "the bound is PARK_DRAIN_POLL from now"
-        );
-        assert!(el.wait_bound().is_some());
-        el.driver.set_park_drain(a, None);
-        el.drive_park_drains();
-        assert!(
-            el.wait_bound().is_none(),
-            "a cleared drain still bounds the wait"
-        );
-    }
-
-    /// Every live drain is on the pending list exactly once.
-    fn assert_pending_covers_live(el: &AsyncEventLoop<NoopHandler>) {
-        let pending = &el.driver.park_drain_pending;
-        for i in live_drains(el) {
-            assert_eq!(
-                pending.iter().filter(|&&p| p == i).count(),
-                1,
-                "drain on connection {i} must be pending exactly once"
-            );
-        }
-    }
-
-    /// `park_drain_pending` is what `drive_park_drains` visits instead of
-    /// scanning every slot (#514), so every drain must be on it exactly once
-    /// through set, replace, clear, re-set and close.
-    #[test]
-    fn park_drain_pending_tracks_outstanding_drains() {
-        let mut el = make_test_loop();
-        assert!(el.driver.park_drain_pending.is_empty());
-        let a = accept_connection(&mut el);
-        let b = accept_connection(&mut el);
-        let gen_a = el.driver.connections.generation(a);
-        let gen_b = el.driver.connections.generation(b);
-
-        el.driver.set_park_drain(a, test_drain(gen_a));
-        el.driver.set_park_drain(a, test_drain(gen_a));
-        el.driver.set_park_drain(b, test_drain(gen_b));
-        assert_eq!(el.driver.park_drain_pending, vec![a, b]);
-
-        // Cleared then set again before a drive: still one entry.
-        el.driver.set_park_drain(a, None);
-        el.driver.set_park_drain(a, test_drain(gen_a));
-        assert_eq!(el.driver.park_drain_pending, vec![a, b]);
-        assert_pending_covers_live(&el);
-
-        el.driver.close_connection(b);
-        assert_pending_covers_live(&el);
-    }
-
-    /// With nothing draining, the per-tick drive has nothing to visit; a
-    /// drain left by a recycled slot is found, cleared and dropped from the
-    /// list, and a cleared entry left on the list is dropped too.
-    #[test]
-    fn drive_park_drains_visits_only_the_pending_list() {
-        let mut el = make_test_loop();
-        let a = accept_connection(&mut el);
-        let b = accept_connection(&mut el);
-
-        el.drive_park_drains();
-        assert!(el.driver.park_drain_pending.is_empty());
-        assert!(live_drains(&el).is_empty());
-
-        let stale = el.driver.connections.generation(a).wrapping_add(1);
-        el.driver.set_park_drain(a, test_drain(stale));
-        el.driver
-            .set_park_drain(b, test_drain(el.driver.connections.generation(b)));
-        el.driver.set_park_drain(b, None);
-        assert_eq!(el.driver.park_drain_pending, vec![a, b]);
-
-        el.drive_park_drains();
-        assert!(el.driver.park_drain[a as usize].is_none());
-        assert!(el.driver.park_drain_pending.is_empty());
-    }
-
-    /// Pool mode is the default and has no imbalance to repair. Park must be
-    /// inert there, not merely unlikely.
-    #[test]
-    fn the_policy_is_inert_without_worker_loads() {
-        let mut el = make_test_loop();
-        let conn_index = accept_connection(&mut el);
-        el.driver.park_offered.insert(conn_index);
-        assert!(el.driver.worker_loads.is_none(), "pool mode: no load table");
-
-        el.maybe_park_one();
-
-        assert!(el.driver.park_in_flight[conn_index as usize].is_none());
-    }
-
-    /// An adopted connection must reach `on_adopt`, with its state. The
-    /// driver state after an adopt and after a fresh accept is identical, so
-    /// only the handler can tell the two apart — and nothing was asking it.
-    #[test]
-    fn an_adopted_connection_reaches_on_adopt_with_its_state() {
-        let mut el = make_test_loop();
-        ADOPTS.with(|n| n.set(0));
-        ADOPTED_STATE.with(|c| *c.borrow_mut() = None);
-
-        let (tx, rx) = crate::handoff::bounded::<crate::park::ParkedFd>(4);
-        el.driver.park_rx = Some(rx);
-        let mut entry = parked_entry(0, b"");
-        entry.state = Some(ParkState::new(String::from("session-42")));
-        tx.try_send(entry).expect("queue");
-        drop(tx);
-
-        el.drain_adopted();
-
-        assert_eq!(
-            ADOPTS.with(|n| n.get()),
-            1,
-            "an adopted connection takes on_adopt, not on_accept"
-        );
-        assert_eq!(
-            ADOPTED_STATE.with(|c| c.borrow().clone()).as_deref(),
-            Some("session-42"),
-            "and the handler gets back exactly what it deposited"
-        );
-    }
-
-    // ── Park opt-in and carried state (tier 3, #443) ───────────────
-
-    use crate::park::ParkState;
-
-    /// The opt-in. Every other park test arms the offer by hand, so this is
-    /// the one that proves the default is *refusal* — without it, a gate that
-    /// had forgotten the check would look identical.
-    #[test]
-    fn a_connection_nobody_offered_is_never_parkable() {
-        let mut el = make_test_loop();
-        let conn_index = accept_connection(&mut el);
-        assert_eq!(
-            el.driver.park_blocker(conn_index),
-            Some(ParkBlocker::NotOffered),
-            "park is opt-in: quiescent is not enough"
-        );
-        el.driver.park_offered.insert(conn_index);
-        assert_eq!(
-            el.driver.park_blocker(conn_index),
-            None,
-            "and the offer is the only thing that was missing"
-        );
-    }
-
-    /// The property that makes `offer_for_park` a one-shot: arriving bytes
-    /// mean a new request, so the offer is withdrawn. Without this a park
-    /// could land mid-request and the handler would have to remember to
-    /// revoke at every entry point.
-    #[test]
-    fn arriving_data_withdraws_the_park_offer() {
-        let mut el = make_test_loop();
-        let conn_index = accept_connection(&mut el);
-        el.driver.park_offered.insert(conn_index);
-        el.driver
-            .park_carry
-            .insert(conn_index, ParkState::new(7u32));
-
-        // Drive the real completion path: the withdrawal has to live on the
-        // receive handler, not in a test-only helper.
-        deliver_direct(&mut el, conn_index, b"GET x");
-
-        assert!(
-            !el.driver.park_offered.contains(conn_index),
-            "new data means a new request: the offer must be withdrawn"
-        );
-        assert!(
-            !el.driver.park_carry.contains_key(&conn_index),
-            "and the state with it, or it would be carried at the wrong moment"
-        );
-    }
-
-    /// #669: an offer made while the next request is buffered must not stand
-    /// once the handler reads that request. The handler is mid-request then,
-    /// and a park would drop its future without a reply.
-    #[test]
-    fn an_offer_made_with_a_request_buffered_does_not_survive_the_read() {
-        let mut el = make_test_loop();
-        let conn_index = accept_connection(&mut el);
-        let idx = conn_index as usize;
-
-        // Request 2 arrives while the handler is busy.
-        el.driver.accumulators.append(conn_index, b"GET y");
-
-        // Set a standing offer directly, so the assertions below need
-        // `offer_for_park` to clear it.
-        el.driver.park_offered.insert(idx as u32);
-        el.driver.park_carry.insert(conn_index, ParkState::new(0u8));
-
-        // The handler finishes response 1 and offers, through the public
-        // handle.
-        let ctx = ConnCtx::new(conn_index, el.driver.connections.generation(conn_index));
-        with_driver_state(&mut el, || ctx.offer_for_park(Some(ParkState::new(1u8))));
-
-        // The handler reads request 2.
-        el.driver.accumulators.consume(conn_index, 5);
-
-        assert_eq!(
-            el.driver.park_blocker(conn_index),
-            Some(ParkBlocker::NotOffered),
-            "the handler is mid-request; the offer must not stand"
-        );
-        assert!(
-            !el.driver.park_carry.contains_key(&conn_index),
-            "a declined offer must not leave state to ship"
-        );
-    }
-
-    /// An offer made from inside a `with_data`, `with_bytes` or
-    /// `try_with_data` callback is declined. `with_bytes`, and a
-    /// `forward_recv_buf` of the whole accumulator, take the bytes out of the
-    /// driver before the offer, so only the callback guard catches those
-    /// cases; the plain `with_data` and `try_with_data` cases are also caught
-    /// by `holds_unread` (#669).
-    #[test]
-    fn an_offer_from_inside_a_reader_callback_is_declined() {
-        for reader in [
-            "with_data",
-            "with_data_forward",
-            "with_bytes",
-            "try_with_data",
-            "try_with_data_forward",
-        ] {
-            let mut el = make_test_loop();
-            let conn_index = accept_connection(&mut el);
-            let generation = el.driver.connections.generation(conn_index);
-            el.driver.accumulators.append(conn_index, b"GET z");
-
-            // A standing offer that only `offer_for_park` reaching
-            // `offer_park` clears.
-            el.driver.park_offered.insert(conn_index);
-            el.driver.park_carry.insert(conn_index, ParkState::new(0u8));
-
-            let ctx = ConnCtx::new(conn_index, generation);
-            let waker = noop_waker();
-            let consumed = match reader {
-                "with_data" => {
-                    let mut fut = std::pin::pin!(ctx.with_data(|d| {
-                        ctx.offer_for_park(Some(ParkState::new(3u8)));
-                        crate::runtime::io::ParseResult::Consumed(d.len())
-                    }));
-                    with_driver_state(&mut el, || {
-                        let mut cx = std::task::Context::from_waker(&waker);
-                        fut.as_mut().poll(&mut cx)
-                    })
-                }
-                "with_data_forward" => {
-                    // Forwarding the whole accumulator takes it out of the
-                    // driver, so only the callback guard declines the offer.
-                    let mut fut = std::pin::pin!(ctx.with_data(|d| {
-                        ctx.forward_recv_buf(d).expect("forward");
-                        ctx.offer_for_park(Some(ParkState::new(3u8)));
-                        crate::runtime::io::ParseResult::Consumed(d.len())
-                    }));
-                    with_driver_state(&mut el, || {
-                        let mut cx = std::task::Context::from_waker(&waker);
-                        fut.as_mut().poll(&mut cx)
-                    })
-                }
-                "with_bytes" => {
-                    let mut fut = std::pin::pin!(ctx.with_bytes(|b| {
-                        ctx.offer_for_park(Some(ParkState::new(3u8)));
-                        crate::runtime::io::ParseResult::Consumed(b.len())
-                    }));
-                    with_driver_state(&mut el, || {
-                        let mut cx = std::task::Context::from_waker(&waker);
-                        fut.as_mut().poll(&mut cx)
-                    })
-                }
-                _ => {
-                    let forward = reader == "try_with_data_forward";
-                    let r = with_driver_state(&mut el, || {
-                        ctx.try_with_data(|d| {
-                            if forward {
-                                ctx.forward_recv_buf(d).expect("forward");
-                            }
-                            ctx.offer_for_park(Some(ParkState::new(3u8)));
-                            crate::runtime::io::ParseResult::Consumed(d.len())
-                        })
-                    });
-                    assert!(
-                        matches!(r, Some(crate::runtime::io::ParseResult::Consumed(5))),
-                        "{reader}"
-                    );
-                    std::task::Poll::Ready(5)
-                }
-            };
-            assert!(
-                matches!(consumed, std::task::Poll::Ready(5)),
-                "{reader}: the read resolves with the request"
-            );
-            assert_eq!(
-                el.driver.park_blocker(conn_index),
-                Some(ParkBlocker::NotOffered),
-                "{reader}: an offer from inside the callback must not stand"
-            );
-            assert!(
-                !el.driver.park_carry.contains_key(&conn_index),
-                "{reader}: and must not leave state to ship"
-            );
-        }
-    }
+    // ── Reader callback guard ──────────────────────────────────────
 
     /// A reader callback on another connection, run from inside A's
-    /// callback, restores A as the running callback when it returns. A's
-    /// reader is `with_bytes`, so A's bytes are out of the driver and only the
-    /// restored guard declines the offer.
+    /// callback, restores A as the running callback when it returns, so a
+    /// `forward_recv_buf` that A makes after B's callback can still detach
+    /// A's accumulator (`in_reader_callback`).
     #[test]
     fn a_nested_reader_callback_restores_the_outer_connection() {
+        use crate::runtime::io::in_reader_callback;
         let mut el = make_test_loop();
         let conn_a = accept_connection(&mut el);
         let conn_b = accept_connection(&mut el);
         el.driver.accumulators.append(conn_a, b"GET a");
         el.driver.accumulators.append(conn_b, b"GET b");
-        // A standing offer that only `offer_for_park` reaching `offer_park`
-        // clears.
-        el.driver.park_offered.insert(conn_a);
-        el.driver.park_carry.insert(conn_a, ParkState::new(0u8));
         let ctx_a = ConnCtx::new(conn_a, el.driver.connections.generation(conn_a));
         let ctx_b = ConnCtx::new(conn_b, el.driver.connections.generation(conn_b));
         let waker = noop_waker();
         let mut fut = std::pin::pin!(ctx_a.with_bytes(|b| {
-            let inner = ctx_b.try_with_data(|d| crate::runtime::io::ParseResult::Consumed(d.len()));
+            assert!(in_reader_callback(conn_a), "A's callback is recorded");
+            let inner = ctx_b.try_with_data(|d| {
+                assert!(in_reader_callback(conn_b) && !in_reader_callback(conn_a));
+                crate::runtime::io::ParseResult::Consumed(d.len())
+            });
             assert!(inner.is_some(), "B's callback ran");
-            ctx_a.offer_for_park(Some(ParkState::new(5u8)));
+            assert!(
+                in_reader_callback(conn_a),
+                "A's callback is the running one again once B's returns"
+            );
             crate::runtime::io::ParseResult::Consumed(b.len())
         }));
         let consumed = with_driver_state(&mut el, || {
@@ -9913,677 +8147,7 @@ mod tests {
             fut.as_mut().poll(&mut cx)
         });
         assert!(matches!(consumed, std::task::Poll::Ready(5)));
-        assert!(
-            !el.driver.park_offered.contains(conn_a),
-            "A's callback is still running once B's returns: the offer must not stand"
-        );
-        assert!(!el.driver.park_carry.contains_key(&conn_a));
-    }
-
-    /// A declined offer also clears an offer and deposit already standing.
-    #[test]
-    fn a_declined_offer_clears_an_earlier_offer() {
-        let mut el = make_test_loop();
-        let conn_index = accept_connection(&mut el);
-        assert!(el.driver.offer_park(conn_index, Some(ParkState::new(4u8))));
-        // Bytes reach the slot by a path that does not withdraw the offer.
-        el.driver.accumulators.append(conn_index, b"GET w");
-        assert!(!el.driver.offer_park(conn_index, None));
-        assert!(!el.driver.park_offered.contains(conn_index));
-        assert!(!el.driver.park_carry.contains_key(&conn_index));
-    }
-
-    /// The other half of `offer_park`: at an idle point an offer made
-    /// through the public handle stands and its state is deposited.
-    #[test]
-    fn an_offer_at_an_idle_point_stands() {
-        let mut el = make_test_loop();
-        let conn_index = accept_connection(&mut el);
-        let ctx = ConnCtx::new(conn_index, el.driver.connections.generation(conn_index));
-        with_driver_state(&mut el, || ctx.offer_for_park(Some(ParkState::new(2u8))));
-        assert!(el.driver.park_offered.contains(conn_index));
-        assert!(el.driver.park_carry.contains_key(&conn_index));
-        assert_eq!(el.driver.park_blocker(conn_index), None);
-    }
-
-    /// Slots are recycled by generation. A new occupant inheriting the
-    /// previous one's offer would be parked without asking — and would be
-    /// handed a stranger's session state.
-    #[test]
-    fn a_recycled_slot_does_not_inherit_the_park_offer() {
-        let mut el = make_test_loop();
-        let conn_index = accept_connection(&mut el);
-        el.driver.park_offered.insert(conn_index);
-        el.driver.park_carry.insert(conn_index, ParkState::new(1u8));
-
-        // Exercise the production clear, not a hand-written one: closing is
-        // what a recycled slot actually goes through. The previous version of
-        // this test set the flags itself and so would have passed even with
-        // every clear deleted.
-        el.driver.close_connection(conn_index);
-
-        assert!(
-            !el.driver.park_offered.contains(conn_index),
-            "close must clear the offer"
-        );
-        assert!(
-            !el.driver.park_carry.contains_key(&conn_index),
-            "and release the deposited state rather than hold it until reuse"
-        );
-    }
-
-    /// An established, quiescent TLS connection the handler offered is
-    /// parkable: its session travels with it.
-    #[test]
-    fn a_quiescent_tls_connection_is_parkable() {
-        let mut el = make_test_loop();
-        let conn_index = accept_connection(&mut el);
-        el.driver.park_offered.insert(conn_index);
-        install_handshaked_tls(&mut el, conn_index);
-        assert_eq!(el.driver.park_blocker(conn_index), None);
-    }
-
-    /// Plaintext the unbuffered engine stashed on the send path is unread
-    /// data, so the park waits for the reader.
-    #[cfg(not(feature = "tls-buffered"))]
-    #[test]
-    fn stashed_tls_plaintext_blocks_the_park() {
-        let mut el = make_test_loop();
-        let conn_index = accept_connection(&mut el);
-        el.driver.park_offered.insert(conn_index);
-        install_handshaked_tls(&mut el, conn_index);
-        let (_, _, stash, _) = el
-            .driver
-            .tls_table
-            .as_mut()
-            .unwrap()
-            .get_mut(conn_index)
-            .unwrap()
-            .conn
-            .as_unbuffered_mut()
-            .unwrap()
-            .split_mut();
-        stash.push_back(b"early".to_vec());
-        assert_eq!(
-            el.driver.park_blocker(conn_index),
-            Some(ParkBlocker::DataPending)
-        );
-    }
-
-    /// Park a handshaked TLS connection through `handle_park_install` and
-    /// return what it put on `park_ready`, and the client end of the session.
-    fn park_a_tls_connection(
-        el: &mut AsyncEventLoop<NoopHandler>,
-    ) -> (crate::park::ParkedFd, TlsTestPeer) {
-        let conn_index = accept_connection(el);
-        let peer = install_handshaked_tls_with_peer(el, conn_index);
-        let generation = el.driver.connections.generation(conn_index);
-        el.driver.park_offered.insert(conn_index);
-        el.driver.park_in_flight[conn_index as usize] =
-            Some(crate::backend::uring::driver::ParkInFlight {
-                target: 0,
-                generation,
-            });
-        let probe = FdProbe::new();
-        el.handle_park_install(park_install_ud(conn_index, generation), probe.installed);
-        std::mem::forget(probe); // the fd now belongs to the ParkedFd
-        let parked = el.driver.park_ready.pop().expect("lifted off");
-        assert!(
-            !el.driver.tls_table.as_ref().unwrap().has(conn_index),
-            "the session left this worker's table"
-        );
-        (parked, peer)
-    }
-
-    /// A park of a TLS connection with a receive in flight cancels the
-    /// receive first, and sends the install only once the receive has ended,
-    /// so the ciphertext buffer that moves with the session is not being
-    /// written into.
-    #[test]
-    fn a_tls_park_waits_for_the_receive_to_end() {
-        let mut el = make_test_loop();
-        if !el.driver.ring.supports_park() {
-            return;
-        }
-        let conn_index = accept_connection(&mut el);
-        let (_ours, _peer) = attach_socketpair(&mut el, conn_index);
-        install_handshaked_tls(&mut el, conn_index);
-        assert!(!el.driver.arm_direct_recv_or_close(conn_index, None));
-        el.driver.park_offered.insert(conn_index);
-        let target = if el.driver.worker_index == 0 { 1 } else { 0 };
-        assert!(el.begin_park(conn_index, target), "the park starts");
-        assert!(
-            el.driver.park_in_flight[conn_index as usize].is_none(),
-            "no install while the receive is in flight"
-        );
-        el.drive_park_drains();
-        assert!(el.driver.park_in_flight[conn_index as usize].is_none());
-        let slot = el
-            .driver
-            .connections
-            .get(conn_index)
-            .unwrap()
-            .recv_direct_slot;
-        el.test_dispatch_cqe(
-            UserData::encode(OpTag::RecvDirect, conn_index, slot).raw(),
-            -libc::ECANCELED,
-            0,
-        );
-        el.drive_park_drains();
-        assert!(
-            el.driver.park_in_flight[conn_index as usize].is_some(),
-            "the install goes out once the receive has ended"
-        );
-    }
-
-    /// Once a TLS connection's session has left with the park, a send on the
-    /// parking worker is refused rather than written to the socket, which
-    /// the adopting worker now owns, without encryption.
-    #[test]
-    fn a_send_after_a_tls_park_is_refused() {
-        let mut el = make_test_loop();
-        let conn_index = accept_connection(&mut el);
-        let (_ours, peer) = attach_socketpair(&mut el, conn_index);
-        let generation = el.driver.connections.generation(conn_index);
-        install_handshaked_tls(&mut el, conn_index);
-        el.driver.park_offered.insert(conn_index);
-        el.driver.park_in_flight[conn_index as usize] =
-            Some(crate::backend::uring::driver::ParkInFlight {
-                target: 0,
-                generation,
-            });
-        let probe = FdProbe::new();
-        el.handle_park_install(park_install_ud(conn_index, generation), probe.installed);
-        std::mem::forget(probe); // the fd now belongs to the ParkedFd
-        let _parked = el.driver.park_ready.pop().expect("lifted off");
-        let token = crate::handler::ConnId::new(conn_index, generation);
-        let sent = el.driver.make_ctx().send(token, b"SECRET-PLAINTEXT");
-        assert!(sent.is_err(), "a send after the handoff is refused");
-        el.driver.ring.submit_and_wait(0).unwrap();
-        let mut buf = [0u8; 64];
-        assert_eq!(try_recv(&peer, &mut buf), None, "nothing reached the peer");
-    }
-
-    /// An abandoned TLS park gives the connection back its hangup poll and
-    /// wakes its reader, as for a direct connection, so a reader that parked
-    /// during the drain arms its receive again.
-    #[test]
-    fn an_abandoned_tls_park_rearms_the_hangup_poll() {
-        let mut el = make_test_loop();
-        if !el.driver.ring.supports_park() {
-            return;
-        }
-        let conn_index = accept_connection(&mut el);
-        let (_ours, _peer) = attach_socketpair(&mut el, conn_index);
-        install_handshaked_tls(&mut el, conn_index);
-        assert!(!el.driver.arm_direct_recv_or_close(conn_index, None));
-        el.driver.park_offered.insert(conn_index);
-        let target = if el.driver.worker_index == 0 { 1 } else { 0 };
-        assert!(el.begin_park(conn_index, target));
-        let slot = el
-            .driver
-            .connections
-            .get(conn_index)
-            .unwrap()
-            .recv_direct_slot;
-        el.test_dispatch_cqe(
-            UserData::encode(OpTag::RecvDirect, conn_index, slot).raw(),
-            -libc::ECANCELED,
-            0,
-        );
-        el.drive_park_drains();
-        let generation = el.driver.connections.generation(conn_index);
-        assert!(el.driver.park_in_flight[conn_index as usize].is_some());
-        // The offer is withdrawn across the round trip, so the re-check
-        // abandons the park.
-        el.driver.park_offered.remove(conn_index);
-        let probe = FdProbe::new();
-        el.handle_park_install(park_install_ud(conn_index, generation), probe.installed);
-        assert!(probe.was_closed(), "the installed fd is closed");
-        assert!(el.driver.park_ready.is_empty(), "nothing moved");
-        let cs = el.driver.connections.get(conn_index).expect("still here");
-        assert!(cs.hangup_poll_armed, "the hangup poll is armed again");
-        assert!(
-            el.driver.tls_table.as_ref().unwrap().has(conn_index),
-            "the session stays"
-        );
-    }
-
-    /// The TLS session is taken out of the parking worker's table and put in
-    /// the entry for the adopting worker.
-    #[test]
-    fn the_tls_session_travels_with_the_park() {
-        let mut el = make_test_loop();
-        let (parked, _peer) = park_a_tls_connection(&mut el);
-        assert!(parked.tls.is_some(), "the session travels with the fd");
-    }
-
-    /// Adopt `parked` through the park channel and return the slot it was
-    /// installed in.
-    fn adopt_parked(el: &mut AsyncEventLoop<NoopHandler>, parked: crate::park::ParkedFd) -> u32 {
-        ADOPTS.with(|n| n.set(0));
-        let (tx, rx) = crate::handoff::bounded::<crate::park::ParkedFd>(4);
-        el.driver.park_rx = Some(rx);
-        tx.try_send(parked).expect("queue");
-        drop(tx);
-        el.drain_adopted();
-        assert_eq!(ADOPTS.with(|n| n.get()), 1, "the handler is adopted");
-        let max = el.driver.connections.max_slots();
-        (0..max)
-            .find(|&i| el.driver.tls_table.as_ref().unwrap().has(i))
-            .expect("the session was installed")
-    }
-
-    /// An adopted TLS connection gets the session it had, established, with
-    /// its hangup poll armed, and reaches `on_adopt`.
-    #[test]
-    fn an_adopted_tls_connection_is_installed_established() {
-        let mut el = make_test_loop();
-        let (parked, _peer) = park_a_tls_connection(&mut el);
-        let adopted = adopt_parked(&mut el, parked);
-        let cs = el.driver.connections.get(adopted).expect("open");
-        assert!(cs.established, "no new handshake");
-        assert!(!cs.recv_direct, "a TLS connection, not a plaintext one");
-        assert!(
-            cs.hangup_poll_armed,
-            "a peer close is seen while nothing reads"
-        );
-    }
-
-    /// Records the client sends after the move decrypt on the adopting side,
-    /// so the session's record sequence carried over too.
-    #[cfg(not(feature = "tls-buffered"))]
-    #[test]
-    fn an_adopted_tls_connection_keeps_its_session() {
-        let mut el = make_test_loop();
-        let (parked, mut peer) = park_a_tls_connection(&mut el);
-        let adopted = adopt_parked(&mut el, parked);
-
-        let mut dst = [0u8; 4096];
-        let (_, n) = crate::tls::unbuffered::encrypt_chunk(&mut peer.conn, b"hello", &mut dst)
-            .expect("client encrypts");
-        let tls_conn = el
-            .driver
-            .tls_table
-            .as_mut()
-            .unwrap()
-            .get_mut(adopted)
-            .unwrap();
-        let mut out = Vec::new();
-        let outcome = crate::tls::unbuffered::feed(
-            tls_conn,
-            Some(&mut el.driver.accumulators),
-            &mut out,
-            &dst[..n],
-            adopted,
-        );
-        assert!(
-            !matches!(
-                outcome,
-                crate::tls::unbuffered::DriveOutcome::Error(_)
-                    | crate::tls::unbuffered::DriveOutcome::Overflow
-            ),
-            "{outcome:?}"
-        );
-        assert_eq!(el.driver.accumulators.data(adopted), b"hello");
-    }
-
-    /// The carry round trip had no coverage at all: the deposited state was
-    /// taken on one side and handed to `on_adopt` on the other, and no test
-    /// followed it across. Asserts the state actually reaches the adopting
-    /// worker's slot rather than being dropped somewhere in between.
-    #[test]
-    fn deposited_state_survives_the_park_and_reaches_the_adopt_slot() {
-        let mut el = make_test_loop();
-        let conn_index = accept_connection(&mut el);
-        let generation = el.driver.connections.generation(conn_index);
-        el.driver.park_offered.insert(conn_index);
-        el.driver
-            .park_carry
-            .insert(conn_index, ParkState::new(String::from("session-7")));
-        el.driver.park_in_flight[conn_index as usize] =
-            Some(crate::backend::uring::driver::ParkInFlight {
-                target: 0,
-                generation,
-            });
-
-        let probe = FdProbe::new();
-        el.handle_park_install(park_install_ud(conn_index, generation), probe.installed);
-
-        let parked = el.driver.park_ready.pop().expect("lifted off");
-        let carried = parked
-            .state
-            .expect("the deposit travels with the connection")
-            .take::<String>()
-            .expect("and arrives as the type it was deposited as");
-        assert_eq!(carried, "session-7");
-        assert!(
-            !el.driver.park_carry.contains_key(&conn_index),
-            "and is moved, not copied — the old worker must not retain it"
-        );
-    }
-
-    /// An outbound connection has no listener, so it was never placed by
-    /// accept. Parking one used to fabricate `ListenerId(0)`; if any server
-    /// TLS config existed, the adopting worker would then install a server
-    /// session on an established outbound socket and wedge it.
-    #[test]
-    fn an_outbound_connection_is_never_parkable() {
-        let mut el = make_test_loop();
-        let conn_index = accept_connection(&mut el);
-        el.driver.park_offered.insert(conn_index);
-        if let Some(cs) = el.driver.connections.get_mut(conn_index) {
-            cs.listener = None;
-        }
-        assert_eq!(
-            el.driver.park_blocker(conn_index),
-            Some(ParkBlocker::Outbound),
-            "no listener means nothing for park to rebalance"
-        );
-    }
-
-    /// The backstop for the withdraw rule. Unconsumed bytes mean the
-    /// connection is not idle, whether or not the path that delivered them
-    /// remembered to withdraw the offer — so a delivery path added later
-    /// fails closed instead of parking mid-request.
-    #[test]
-    fn unconsumed_bytes_block_the_park_even_with_a_stale_offer() {
-        let mut el = make_test_loop();
-        let conn_index = accept_connection(&mut el);
-        el.driver.park_offered.insert(conn_index);
-        assert_eq!(el.driver.park_blocker(conn_index), None, "precondition");
-
-        // Data arrives by a path that forgot to withdraw.
-        el.driver.accumulators.append(conn_index, b"half a request");
-
-        assert_eq!(
-            el.driver.park_blocker(conn_index),
-            Some(ParkBlocker::DataPending),
-            "the gate must not rely on every delivery path remembering"
-        );
-    }
-
-    // ── Park handover (tier 3, #443) ───────────────────────────────
-
-    fn parked_entry(target: usize, bytes: &[u8]) -> crate::park::ParkedFd {
-        let probe = FdProbe::new();
-        let fd = unsafe {
-            <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(probe.installed)
-        };
-        std::mem::forget(probe); // the fd now belongs to the ParkedFd
-        crate::park::ParkedFd {
-            fd,
-            listener: crate::ListenerId::from_index(0),
-            peer: crate::connection::PeerAddr::Tcp(std::net::SocketAddr::from(([127, 0, 0, 1], 9))),
-            pending: if bytes.is_empty() {
-                Vec::new()
-            } else {
-                vec![bytes::Bytes::copy_from_slice(bytes)]
-            },
-            state: None,
-            tls: None,
-            target,
-        }
-    }
-
-    /// A full target channel must not drop the entry. The connection has
-    /// already left this worker — its slot is released and its future gone —
-    /// so only the `OwnedFd` keeps the socket alive. Dropping it here hangs
-    /// up on a live client because the target was momentarily busy.
-    #[test]
-    fn a_full_target_channel_retries_rather_than_hanging_up() {
-        let mut el = make_test_loop();
-        let (tx, _rx) = crate::handoff::bounded::<crate::park::ParkedFd>(1);
-        let (_read, wake) = crate::wakeup::create_wake_fd().expect("wake fd");
-        el.driver.peer_park = vec![(tx.clone(), wake.as_wake_fd())];
-
-        // Fill the channel, then queue one more than it can take.
-        tx.try_send(parked_entry(0, b"")).expect("first fits");
-        el.driver.park_ready.push(parked_entry(0, b"carried"));
-
-        el.drain_park_ready();
-
-        assert_eq!(
-            el.driver.park_ready.len(),
-            1,
-            "a busy target means retry next iteration, never drop the connection"
-        );
-    }
-
-    /// A target that no longer exists is the one unrecoverable case, and it
-    /// must not wedge the queue by retrying for ever.
-    #[test]
-    fn a_park_for_a_missing_worker_is_dropped_not_retried() {
-        let mut el = make_test_loop();
-        el.driver.peer_park = Vec::new();
-        el.driver.park_ready.push(parked_entry(7, b""));
-
-        el.drain_park_ready();
-
-        assert!(
-            el.driver.park_ready.is_empty(),
-            "no such worker: retrying would spin for ever"
-        );
-    }
-
-    #[test]
-    fn a_successful_handover_clears_the_queue_and_reaches_the_target() {
-        let mut el = make_test_loop();
-        let (tx, rx) = crate::handoff::bounded::<crate::park::ParkedFd>(4);
-        let (_read, wake) = crate::wakeup::create_wake_fd().expect("wake fd");
-        el.driver.peer_park = vec![(tx, wake.as_wake_fd())];
-        el.driver.park_ready.push(parked_entry(0, b"carried"));
-
-        el.drain_park_ready();
-
-        assert!(el.driver.park_ready.is_empty(), "handed over");
-        let got = rx.try_recv().expect("the target received it");
-        let bytes: Vec<u8> = got.pending.iter().flat_map(|b| b.to_vec()).collect();
-        assert_eq!(bytes, b"carried", "unconsumed bytes travel with it");
-    }
-
-    /// The adopting worker must present carried bytes to the handler before
-    /// anything its own recv delivers. Seeding after `arm_recv` would put
-    /// newer bytes ahead of older ones and silently reorder the stream.
-    #[test]
-    fn an_adopted_connection_starts_with_its_carried_bytes() {
-        let mut el = make_test_loop();
-        let (tx, rx) = crate::handoff::bounded::<crate::park::ParkedFd>(4);
-        el.driver.park_rx = Some(rx);
-        tx.try_send(parked_entry(0, b"before-the-move"))
-            .expect("queue");
-        drop(tx);
-
-        el.drain_adopted();
-
-        // Nothing else has allocated on this loop, so the adopted connection
-        // takes slot 0.
-        let installed = 0u32;
-        assert!(
-            el.driver
-                .connections
-                .get(installed)
-                .is_some_and(|c| c.active && c.peer_addr.is_some()),
-            "the adopted connection took a slot"
-        );
-        assert_eq!(
-            el.driver.accumulators.data(installed),
-            b"before-the-move",
-            "carried bytes are readable before the new recv delivers anything"
-        );
-    }
-
-    // ── Park fd recovery (tier 3, #443) ────────────────────────────
-
-    /// A pipe whose **write** end stands in for the installed fd.
-    ///
-    /// Counting `/proc/self/fd` cannot work here: it is process-wide, and the
-    /// suite runs hundreds of tests in parallel in one process, each opening
-    /// rings and sockets. The count moves under you.
-    ///
-    /// A pipe is local. Hand the write end to the handler; the read end then
-    /// answers the only question that matters — if every write end has been
-    /// closed, a non-blocking read returns EOF; if one is still open it
-    /// returns `EAGAIN`. No other thread can perturb that.
-    struct FdProbe {
-        /// Handed to the code under test as the "installed" fd.
-        installed: i32,
-        read_end: i32,
-    }
-
-    impl FdProbe {
-        fn new() -> Self {
-            let mut fds = [0i32; 2];
-            assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0, "pipe");
-            unsafe {
-                let fl = libc::fcntl(fds[0], libc::F_GETFL, 0);
-                libc::fcntl(fds[0], libc::F_SETFL, fl | libc::O_NONBLOCK);
-            }
-            FdProbe {
-                installed: fds[1],
-                read_end: fds[0],
-            }
-        }
-
-        /// True once the handed-over fd has been closed.
-        fn was_closed(&self) -> bool {
-            let mut b = [0u8; 1];
-            let n = unsafe { libc::read(self.read_end, b.as_mut_ptr() as *mut libc::c_void, 1) };
-            n == 0
-        }
-    }
-
-    impl Drop for FdProbe {
-        fn drop(&mut self) {
-            unsafe { libc::close(self.read_end) };
-        }
-    }
-
-    fn park_install_ud(conn_index: u32, generation: u32) -> crate::completion::UserData {
-        crate::completion::UserData::encode(
-            crate::completion::OpTag::ParkInstall,
-            conn_index,
-            generation,
-        )
-    }
-
-    #[test]
-    fn a_park_install_with_no_park_outstanding_closes_the_fd() {
-        let mut el = make_test_loop();
-        let conn_index = accept_connection(&mut el);
-        let generation = el.driver.connections.generation(conn_index);
-        let probe = FdProbe::new();
-
-        el.handle_park_install(park_install_ud(conn_index, generation), probe.installed);
-
-        assert!(
-            probe.was_closed(),
-            "a stray install CQE must still close the fd it carries"
-        );
-    }
-
-    #[test]
-    fn a_park_install_for_a_recycled_slot_closes_the_fd() {
-        let mut el = make_test_loop();
-        let conn_index = accept_connection(&mut el);
-        let generation = el.driver.connections.generation(conn_index);
-        el.driver.park_in_flight[conn_index as usize] =
-            Some(crate::backend::uring::driver::ParkInFlight {
-                target: 1,
-                generation,
-            });
-        let probe = FdProbe::new();
-
-        // A CQE carrying a stale generation: the slot moved on.
-        el.handle_park_install(
-            park_install_ud(conn_index, generation.wrapping_add(1)),
-            probe.installed,
-        );
-
-        assert!(probe.was_closed(), "stale generation must close it");
-        assert!(el.driver.park_ready.is_empty(), "and must not park");
-    }
-
-    #[test]
-    fn a_park_abandoned_because_quiesce_broke_closes_the_fd() {
-        let mut el = make_test_loop();
-        let conn_index = accept_connection(&mut el);
-        let generation = el.driver.connections.generation(conn_index);
-        el.driver.park_in_flight[conn_index as usize] =
-            Some(crate::backend::uring::driver::ParkInFlight {
-                target: 1,
-                generation,
-            });
-        // Offered, or `NotOffered` short-circuits ahead of the term this
-        // test exists to exercise and it passes for the wrong reason.
-        el.driver.park_offered.insert(conn_index);
-        // Quiesce breaks while the install is in flight.
-        el.driver.send_queues[conn_index as usize].in_flight = true;
-        assert!(el.driver.park_blocker(conn_index).is_some(), "precondition");
-
-        let probe = FdProbe::new();
-        el.handle_park_install(park_install_ud(conn_index, generation), probe.installed);
-
-        assert!(probe.was_closed(), "abandon must close the fd");
-        assert!(el.driver.park_ready.is_empty(), "and must not park");
-    }
-
-    #[test]
-    fn a_failed_park_install_leaves_no_park_outstanding() {
-        let mut el = make_test_loop();
-        let conn_index = accept_connection(&mut el);
-        let generation = el.driver.connections.generation(conn_index);
-        el.driver.park_in_flight[conn_index as usize] =
-            Some(crate::backend::uring::driver::ParkInFlight {
-                target: 1,
-                generation,
-            });
-
-        // A failed install (here ECANCELED); every negative result takes this path.
-        el.handle_park_install(park_install_ud(conn_index, generation), -libc::ECANCELED);
-
-        assert!(
-            el.driver.park_in_flight[conn_index as usize].is_none(),
-            "a failed park must clear its slot, or the connection can never \
-             be parked again"
-        );
-        assert!(el.driver.park_ready.is_empty());
-    }
-
-    #[test]
-    fn a_successful_park_lifts_the_connection_and_keeps_the_socket() {
-        let mut el = make_test_loop();
-        let conn_index = accept_connection(&mut el);
-        let generation = el.driver.connections.generation(conn_index);
-        // Deliberately no buffered bytes: `DataPending` refuses while
-        // anything is unconsumed, so a connection that reaches a successful
-        // park is idle by construction.
-        el.driver.park_offered.insert(conn_index);
-        el.driver.park_in_flight[conn_index as usize] =
-            Some(crate::backend::uring::driver::ParkInFlight {
-                target: 3,
-                generation,
-            });
-
-        let probe = FdProbe::new();
-        el.handle_park_install(park_install_ud(conn_index, generation), probe.installed);
-
-        assert!(
-            !probe.was_closed(),
-            "a parked connection keeps its socket: the fd moves, it does not close"
-        );
-        assert_eq!(el.driver.park_ready.len(), 1, "one connection lifted off");
-        let parked = &el.driver.park_ready[0];
-        assert_eq!(parked.target, 3);
-        assert!(
-            parked.pending.is_empty(),
-            "an idle connection carries no bytes; the drain is defence in \
-             depth, not the normal path"
-        );
-        assert!(
-            el.driver.park_in_flight[conn_index as usize].is_none(),
-            "the in-flight slot clears on success too"
-        );
+        assert!(!in_reader_callback(conn_a), "and none once A's returns");
     }
 
     /// Whether a forced close (`force_finalize_close`, as when a TLS
@@ -10715,164 +8279,6 @@ mod tests {
             crate::backend::uring::ring::CloseLead::Nothing,
             false
         ));
-    }
-
-    /// Committing a parked connection's close does not shut its socket down:
-    /// the socket now belongs to another worker, through the installed fd.
-    /// Before Linux 6.13 other closes lead with a shutdown (#581). The test
-    /// forces that lead, so it checks on every kernel that the park path sets
-    /// `socket_handed_off`.
-    #[test]
-    fn closing_a_parked_slot_leaves_the_handed_off_socket_open() {
-        use std::io::{Read, Write};
-        use std::os::fd::{AsRawFd, IntoRawFd};
-
-        // A shutdown lead, whatever the running kernel, so the test guards
-        // the `socket_handed_off` check on every kernel.
-        let mut config = test_config();
-        config.close_lead_override = Some(crate::backend::uring::ring::CloseLead::Shutdown);
-        let mut el = make_test_loop_with_config(config);
-        let conn_index = accept_connection(&mut el);
-        let generation = el.driver.connections.generation(conn_index);
-
-        // A real connection in the slot, and a second reference to its
-        // socket standing in for the fd that `FIXED_FD_INSTALL` returns.
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let (server, _) = listener.accept().unwrap();
-        let installed = unsafe { libc::dup(server.as_raw_fd()) };
-        assert!(installed >= 0);
-        el.driver
-            .ring
-            .register_files_update(conn_index, &[server.into_raw_fd()])
-            .expect("register the server end");
-
-        el.driver.park_offered.insert(conn_index);
-        el.driver.park_in_flight[conn_index as usize] =
-            Some(crate::backend::uring::driver::ParkInFlight {
-                target: 3,
-                generation,
-            });
-        el.handle_park_install(park_install_ud(conn_index, generation), installed);
-        assert_eq!(
-            el.driver.park_ready.len(),
-            1,
-            "the connection was lifted off"
-        );
-
-        // Commit the close the park requested, and let the kernel run it.
-        let pending = std::mem::take(&mut el.driver.pending_finalize_closes);
-        for c in pending {
-            el.driver.try_finalize_close(c);
-        }
-        // The close can post several CQEs (a recv cancel, a shutdown); wait
-        // for the `Close`.
-        for _ in 0..10 {
-            el.driver.ring.submit_and_wait(1).expect("submit the close");
-            el.drain_completions();
-            if el.driver.connections.get(conn_index).is_none() {
-                break;
-            }
-        }
-        assert!(
-            el.driver.connections.get(conn_index).is_none(),
-            "the slot was released"
-        );
-
-        // The client sees no FIN, and the handed-off socket still carries
-        // data both ways.
-        client
-            .set_read_timeout(Some(std::time::Duration::from_millis(100)))
-            .unwrap();
-        let mut buf = [0u8; 8];
-        let read = client.read(&mut buf);
-        assert!(
-            matches!(&read, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
-            "the client saw {read:?}; the handed-off socket was shut down"
-        );
-        client.write_all(b"ping").unwrap();
-        let parked = &el.driver.park_ready[0];
-        let mut handed_off = std::net::TcpStream::from(parked.fd.try_clone().unwrap());
-        let mut got = [0u8; 4];
-        handed_off.read_exact(&mut got).unwrap();
-        assert_eq!(&got, b"ping");
-        handed_off.write_all(b"pong").unwrap();
-        client.read_exact(&mut got).unwrap();
-        assert_eq!(&got, b"pong");
-    }
-
-    // ── Opcode probe (tier 3, #443) ────────────────────────────────
-
-    /// The guard that makes a *negative* park probe trustworthy.
-    ///
-    /// `Send` is a 5.6 opcode and the crate floor is 6.8, so every kernel
-    /// that can run this backend has it. If this assertion ever fails, the
-    /// probe mechanism itself is broken — and a broken probe does not look
-    /// broken: it reports "unsupported" for everything, silently disabling
-    /// park on kernels that support it perfectly well.
-    #[test]
-    #[cfg(uring_engine)]
-    fn the_opcode_probe_answers_for_an_opcode_every_kernel_has() {
-        let el = make_test_loop();
-        assert!(
-            el.driver.ring.probe_supported(io_uring::opcode::Send::CODE),
-            "the probe reported a 5.6 opcode unsupported on a >=6.8 kernel, \
-             so the probe is broken rather than the kernel being old"
-        );
-    }
-
-    /// Neither of the other two would notice the failure that actually
-    /// matters: a probe that answers correctly for `Send` and is cached
-    /// consistently, but reports `FixedFdInstall` unsupported on a kernel
-    /// that has it. Park would be silently dead everywhere and every test
-    /// would still be green.
-    ///
-    /// So tie the answer to the kernel actually running: at 6.8 or later, which
-    /// every kernel the backend runs on is, the opcode exists and
-    /// `supports_park()` must be true.
-    #[test]
-    fn park_support_agrees_with_the_running_kernel_version() {
-        let release = std::fs::read_to_string("/proc/sys/kernel/osrelease")
-            .expect("every Linux has /proc/sys/kernel/osrelease");
-        let mut parts = release.trim().split(['.', '-', '+']);
-        let major: u32 = parts.next().unwrap_or("0").parse().unwrap_or(0);
-        let minor: u32 = parts.next().unwrap_or("0").parse().unwrap_or(0);
-        let has_opcode = (major, minor) >= (6, 8);
-
-        let el = make_test_loop();
-        assert_eq!(
-            el.driver.ring.supports_park(),
-            has_opcode,
-            "kernel {}.{} (from {release:?}) should{} support FIXED_FD_INSTALL",
-            major,
-            minor,
-            if has_opcode { "" } else { " not" }
-        );
-    }
-
-    /// The stored answer must be the probed answer — catches probing or
-    /// caching the wrong opcode, which no runtime behaviour would reveal
-    /// until park silently never ran.
-    #[test]
-    #[cfg(uring_engine)]
-    fn park_support_matches_a_fresh_probe_of_the_opcode() {
-        let el = make_test_loop();
-        assert_eq!(
-            el.driver.ring.supports_park(),
-            el.driver
-                .ring
-                .probe_supported(io_uring::opcode::FixedFdInstall::CODE),
-        );
-    }
-
-    #[test]
-    fn the_park_drain_of_an_idle_connection_is_empty() {
-        let mut el = make_test_loop();
-        let conn_index = accept_connection(&mut el);
-        assert!(
-            el.driver.take_pending_for_park(conn_index).is_empty(),
-            "no received bytes means no chunks, not one empty chunk"
-        );
     }
 
     // ── Send path tests ────────────────────────────────────────────
@@ -14095,34 +11501,6 @@ mod tests {
         assert_eq!(times(a), Some((at(base, 2), at(base, 2))));
     }
 
-    /// Bytes a park carried are recorded on the adopting worker into a
-    /// cleared log, so the slot's previous occupant leaves nothing behind
-    /// and `delivered` covers what the accumulator holds.
-    #[test]
-    fn an_adopted_connection_records_its_carried_bytes() {
-        let mut el = make_test_loop();
-        // The slot the adopt will take held another connection's log.
-        el.driver
-            .recv_batch
-            .begin_at(crate::recv::arrival::monotonic_ns());
-        el.driver.record_arrival(0, 100);
-        let (tx, rx) = crate::handoff::bounded::<crate::park::ParkedFd>(4);
-        el.driver.park_rx = Some(rx);
-        tx.try_send(parked_entry(0, b"carried\n")).expect("queue");
-        drop(tx);
-        let base = crate::recv::arrival::monotonic_ns();
-        el.driver.recv_batch.begin_at(at(base, 1));
-
-        el.drain_adopted();
-
-        let installed = 0u32;
-        assert_eq!(el.driver.arrival[0].delivered(), 8);
-        assert_eq!(el.driver.recv_buffered(installed), 8);
-        let ctx = ConnCtx::new(installed, el.driver.connections.generation(installed));
-        let (_, a) = read_line(&mut el, ctx);
-        assert_eq!(times(a), Some((at(base, 1), at(base, 1))));
-    }
-
     /// A slot reused by a new connection starts with an empty log, and the
     /// old handle reads `None`, also after the new connection has read.
     #[test]
@@ -15421,7 +12799,7 @@ mod tests {
 
     /// With no room for the cancel, the close stays committed and the retry
     /// submits both. Nothing re-drives a close left uncommitted on an idle
-    /// connection, and a park needs `close_submitted` at once.
+    /// connection.
     #[test]
     fn a_failed_cancel_keeps_the_close_committed() {
         let mut el = make_test_loop();
@@ -16018,58 +13396,6 @@ mod tests {
             el.driver.connections.active_count(),
             0,
             "the refused close was retried and completed"
-        );
-    }
-
-    /// The exit drain closes the fd carried by an install CQE it reaps. The
-    /// fd is a second reference to the socket; the connection's Close
-    /// releases the fixed file, and while that fd stays open the peer sees
-    /// no FIN (#800).
-    #[test]
-    fn shutdown_closes_the_fd_of_an_install_it_drains() {
-        let mut el = make_test_loop();
-        if !el.driver.ring.supports_park() {
-            return; // the stub engine, or a kernel without the opcode: no install
-        }
-        let conn_index = accept_connection(&mut el);
-        let (ours, peer) = attach_socketpair(&mut el, conn_index);
-        let generation = el.driver.connections.generation(conn_index);
-        el.driver
-            .ring
-            .submit_park_install(conn_index, generation)
-            .expect("submit_park_install failed");
-        el.driver.park_in_flight[conn_index as usize] =
-            Some(crate::backend::uring::driver::ParkInFlight {
-                target: 1,
-                generation,
-            });
-        // The install completes inline at submit. Take its CQE, check that
-        // it carries an fd (a failed install would leave `ours` the last
-        // reference and the assertion below true without the drain's arm),
-        // and post it again for the exit drain to reap.
-        el.driver.ring.flush().unwrap();
-        let mut cqes = Vec::new();
-        el.driver.ring.reap(&mut cqes);
-        let ud = UserData::encode(OpTag::ParkInstall, conn_index, generation).raw();
-        let (_, installed, _) = *cqes
-            .iter()
-            .find(|(u, _, _)| *u == ud)
-            .expect("no ParkInstall CQE after the flush");
-        assert!(installed >= 0, "the install failed: {installed}");
-        el.driver.ring.submit_nop_inject(ud, installed).unwrap();
-
-        el.driver.run_shutdown();
-        assert!(el.driver.connections.get(conn_index).is_none());
-
-        // The Close released the fixed file and `ours` is dropped here, so
-        // the installed fd is the last reference to the socket. The peer
-        // reads EOF once it is closed too.
-        drop(ours);
-        let mut buf = [0u8; 1];
-        assert_eq!(
-            try_recv(&peer, &mut buf),
-            Some(0),
-            "the peer saw no FIN: the installed fd is still open"
         );
     }
 
@@ -23703,21 +21029,6 @@ mod tests {
         assert_eq!(el.driver.forward_zc_consumed[conn_index as usize], 0);
     }
 
-    /// A bounded send waiting on an otherwise parkable connection blocks the
-    /// park as a queued send does; once it leaves, the connection is
-    /// parkable again.
-    #[test]
-    fn a_waiting_bounded_send_blocks_the_park() {
-        let mut el = make_test_loop();
-        let conn_index = accept_connection(&mut el);
-        el.driver.park_offered.insert(conn_index);
-        assert_eq!(el.park_blocker(conn_index), None, "precondition");
-        let ticket = wait_a_ticket(&mut el, conn_index);
-        assert_eq!(el.park_blocker(conn_index), Some(ParkBlocker::Sends));
-        el.executor.cancel_send(ticket);
-        assert_eq!(el.park_blocker(conn_index), None);
-    }
-
     // ── Sealed TLS output ────────────────────────────────────────────
 
     /// Ciphertext standing in for receive-path output: what the tests check
@@ -23726,18 +21037,16 @@ mod tests {
 
     /// Output the pool had no slots for refuses a plain send on its
     /// connection before the admission queue has its ticket, and once it
-    /// has, the connection has a send waiting and cannot be parked.
+    /// has, the connection has a send waiting.
     #[test]
-    fn held_tls_output_refuses_a_plain_send_and_blocks_the_park() {
+    fn held_tls_output_refuses_a_plain_send() {
         let mut el = make_test_loop();
         let conn_index = accept_connection(&mut el);
         let _peer = install_handshaked_tls_with_peer(&mut el, conn_index);
         let conn = ConnCtx::new(conn_index, el.driver.connections.generation(conn_index));
-        el.driver.park_offered.insert(conn_index);
         assert!(el.driver.hold_sealed(conn_index, HELD, false, true));
         let refused = with_driver_state(&mut el, || conn.send(b"x"));
         assert!(is_ticket_refusal(&refused), "{:?}", refused.err());
-        assert_eq!(el.park_blocker(conn_index), Some(ParkBlocker::Sends));
         el.driver.sync_sealed(&mut el.executor);
         assert!(el.executor.send_waiting_on(conn_index));
     }
@@ -24108,7 +21417,7 @@ mod tests {
 
 #[cfg(test)]
 mod placement_tests {
-    use super::{HANDOFF_MARGIN, PARK_FLOOR, PARK_MARGIN, choose_park_target, choose_placement};
+    use super::{HANDOFF_MARGIN, choose_placement};
 
     #[test]
     fn keeps_the_connection_when_this_worker_is_the_quietest() {
@@ -24185,82 +21494,6 @@ mod placement_tests {
             loads[dst] += 1;
         }
         served
-    }
-
-    // ── Park policy (tier 3, #443) ─────────────────────────────────
-
-    /// A balanced fleet must not park. Without this, every other policy test
-    /// could pass against a function that always sheds.
-    #[test]
-    fn a_balanced_worker_does_not_park() {
-        let loads = [20, 20, 21, 20];
-        let up = [true; 4];
-        assert_eq!(choose_park_target(&loads, &up, 2, 21), None);
-    }
-
-    #[test]
-    fn a_standing_imbalance_parks_onto_the_least_loaded() {
-        let loads = [40, 8, 30, 31];
-        let up = [true; 4];
-        assert_eq!(choose_park_target(&loads, &up, 0, 40), Some(1));
-    }
-
-    /// Tier 1 places arrivals and costs an integer; tier 3 moves a live
-    /// connection. The wider margin is what keeps the cheap mechanism in
-    /// front, and what stops the two fighting over the same pair.
-    #[test]
-    fn a_gap_tier_one_still_covers_does_not_escalate_to_park() {
-        let loads = [20, 20 - HANDOFF_MARGIN - 1, 20, 20];
-        let up = [true; 4];
-        assert!(
-            choose_placement(&loads, &up, 0, 20).is_some(),
-            "tier 1 acts"
-        );
-        assert_eq!(
-            choose_park_target(&loads, &up, 0, 20),
-            None,
-            "and tier 3 stays out of it"
-        );
-    }
-
-    /// The floor. Without it the last connections ping-pong: a worker at 1 is
-    /// forever "above" a worker at 0 by any margin, so the pair never settles.
-    #[test]
-    fn a_nearly_empty_worker_does_not_park_its_last_connections() {
-        let loads = [PARK_FLOOR, 0, PARK_FLOOR, PARK_FLOOR];
-        let up = [true; 4];
-        assert_eq!(
-            choose_park_target(&loads, &up, 0, PARK_FLOOR),
-            None,
-            "at the floor, hold"
-        );
-        // One above the floor, and far enough above the target, it moves.
-        let loads = [PARK_FLOOR + PARK_MARGIN, 0, 9, 9];
-        assert_eq!(
-            choose_park_target(&loads, &up, 0, PARK_FLOOR + PARK_MARGIN),
-            Some(1)
-        );
-    }
-
-    /// Parking onto a worker steered out of the rotation (tier 2) would put
-    /// back exactly what steering is draining — the trap `choose_placement`
-    /// already names, and it applies identically here.
-    #[test]
-    fn park_never_targets_a_worker_steered_out_of_the_rotation() {
-        let loads = [40, 0, 30, 31];
-        let up = [true, false, true, true];
-        assert_eq!(
-            choose_park_target(&loads, &up, 0, 40),
-            Some(2),
-            "the drained worker is skipped even though it is emptiest"
-        );
-    }
-
-    #[test]
-    fn a_worker_that_is_itself_the_least_loaded_does_not_park() {
-        let loads = [5, 40, 40, 40];
-        let up = [true; 4];
-        assert_eq!(choose_park_target(&loads, &up, 0, 5), None);
     }
 
     #[test]

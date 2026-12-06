@@ -29,12 +29,11 @@ name = "coalesce w{workers} rep{rep}"
 
 [matrix]
 context_name = "ringline: does spreading load cost per-op efficiency? (#443)"
-park = ["off"]
 workers = ["2", "4", "8", "16"]
 rep  = ["1"]
 
 [params]
-# Update to the artifact id of a fresh `ringline park rig build` before each run.
+# Update to the artifact id of a fresh bench-server/bench-client build before each run.
 bins_artifact = "01a0e7a6-6967-739e-391f-c570e688ba41"
 image         = "debian-13-6.12"
 server_ip     = "172.31.0.1"
@@ -45,12 +44,6 @@ rate          = "600000"
 msg_size      = "64"
 warmup        = "5"
 duration      = "90"
-# Readmit at 30s, counted from SERVER PROCESS START -- not from client start.
-# The client only connects after the server-ready barrier, a reachability probe
-# and its warmup, so the steered-out window has to be wide enough to contain
-# all of that or connections land after readmit, where tier 1 spreads them and
-# there is no imbalance left to repair.
-imbalance_ms  = "0"
 
 # ── server: hv02 ───────────────────────────────────────────────────────────
 
@@ -85,11 +78,9 @@ mode = "exec"
 detach = true
 unit = "ringline-server"
 payload = '''
-PARK=""
-[ "{park}" = "on" ] && PARK="--park"
 exec /home/anvil/out/bench-server --runtime ringline --addr {server_ip}:{port} \
   --workers {workers} --msg-size {msg_size} --accept-mode merged \
-  --echo-mode forward $PARK --park-imbalance-ms {imbalance_ms} \
+  --echo-mode forward \
   --metrics-out /home/anvil/metrics.json
 '''
 
@@ -107,16 +98,15 @@ payload = '''
 set -uo pipefail
 cd /home/anvil
 mkdir -p cpu
-echo "park={park} rep={rep} imbalance_ms={imbalance_ms}" > cpu/arm.txt
+echo "workers={workers} rep={rep}" > cpu/arm.txt
 
 # Workers are pinned one per core, so per-core busy IS the per-worker
-# distribution. Two windows, either side of the readmit: the before window
-# establishes that the imbalance was real, the after window is the result.
-sleep 12                       # t=12: load flowing, still steered out
+# distribution. Two windows of steady load, t=12-26 and t=36-86.
+sleep 12                       # t=12: load flowing
 grep '^cpu[0-9]' /proc/stat > cpu/stat-before-open
-sleep 14                       # t=26, still steered out (readmit at t=30)
+sleep 14                       # t=26
 grep '^cpu[0-9]' /proc/stat > cpu/stat-before-close
-sleep 10                       # t=36, readmitted at t=30 plus settling
+sleep 10                       # t=36
 grep '^cpu[0-9]' /proc/stat > cpu/stat-after-open
 sleep 50                       # t=86, client load runs to ~t=97
 grep '^cpu[0-9]' /proc/stat > cpu/stat-after-close
@@ -142,9 +132,9 @@ busy() {
   ' "$1" "$2"
 }
 
-echo "--- before readmit (imbalance being built) ---" | tee -a cpu/per-core.txt
+echo "--- window 1 (t=12-26) ---" | tee -a cpu/per-core.txt
 busy cpu/stat-before-open cpu/stat-before-close | tee -a cpu/per-core.txt
-echo "--- after readmit (park's chance) ---" | tee -a cpu/per-core.txt
+echo "--- window 2 (t=36-86) ---" | tee -a cpu/per-core.txt
 busy cpu/stat-after-open cpu/stat-after-close | tee -a cpu/per-core.txt
 
 cp /home/anvil/metrics.json cpu/ 2>/dev/null || echo "no metrics.json yet" >> cpu/per-core.txt
@@ -166,7 +156,7 @@ payload = '''
 # SIGTERM so the server runs its shutdown path and dumps counters.
 sudo systemctl stop ringline-server 2>/dev/null || true
 sleep 2
-echo "--- park counters ---"
+echo "--- counters ---"
 if command -v python3 >/dev/null 2>&1; then
 python3 - <<'EOF'
 import json,sys
@@ -176,10 +166,10 @@ for e in json.load(open("/home/anvil/metrics.json")):
 def g(n, o):
     return m.get(("ringline/" + n, o))
 acc = g("connections", "accepted")
-for k in ("accepted", "adopted", "park_started", "park_completed"):
+for k in ("accepted",):
     print("%-16s= %s" % (k, g("connections", k)))
 print("%-16s= %s" % ("bytes_received", g("bytes", "received")))
-# The run has to prove it carried load before its park counters mean anything.
+# The run has to prove it carried load before its counters mean anything.
 # accepted==1 is the /dev/tcp reachability probe alone -- the signature of the
 # client never starting, which is what made the first six runs unreadable.
 want = {clients}
@@ -190,7 +180,7 @@ print("workload OK: accepted=%s >= clients=%s" % (acc, want))
 EOF
 rc=$?
 else
-  echo "python3 missing; raw counters:"; grep -E 'park_started|park_completed|adopted|accepted' /home/anvil/metrics.json
+  echo "python3 missing; raw counters:"; grep -E 'accepted' /home/anvil/metrics.json
   rc=0
 fi
 exit $rc
@@ -245,9 +235,8 @@ for i in $(seq 1 120); do
   (exec 3<>/dev/tcp/{server_ip}/{port}) 2>/dev/null && { exec 3>&-; echo "server reachable after ${i}s"; break; }
   sleep 1
 done
-# Connections are opened once and held for the whole run: park repairs a
-# standing imbalance, and a client that reconnects would let tier 1 rebalance
-# instead, which would make the on and off arms indistinguishable.
+# Connections are opened once and held for the whole run, so placement is
+# fixed at accept.
 ./out/bench-client --runtime ringline --addr {server_ip}:{port} --clients {clients} \
   --threads 8 --msg-size {msg_size} --warmup {warmup} --duration {duration} \
   --open --rate {rate} \

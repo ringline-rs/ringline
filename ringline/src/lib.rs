@@ -191,7 +191,6 @@
 pub(crate) mod accept;
 pub(crate) mod acceptor;
 pub(crate) mod accumulator;
-pub(crate) mod park;
 
 /// Internal types re-exported for the crate's own criterion benches.
 /// Not public API — no stability guarantees.
@@ -402,9 +401,6 @@ pub use handler::ConnId;
 pub use handler::ListenerId;
 /// Pre-classified part for scatter-gather sends via `submit_batch`.
 pub use handler::SendPart;
-/// Handler state carried across a park (tier 3, #443).
-#[cfg(any(feature = "unstable-accept", test))]
-pub use park::ParkState;
 /// When the bytes a connection's most recent reader call consumed arrived.
 pub use recv::arrival::RecvArrival;
 /// Nanoseconds on the clock of [`RecvArrival`]'s times.

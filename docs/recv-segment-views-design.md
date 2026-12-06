@@ -1,5 +1,9 @@
 # Segment views: `Bytes` over held receive buffers for segment parsers
 
+Note (2026-12-05): park was removed (RINGLINE-52), with `offer_for_park`,
+`park_blocker`, `offer_park`, `handle_park_install`, `ParkState` and
+`ParkedFd`.
+
 Note (2026-10-25): the segment readers (`segments`, `recv_owned_segment`,
 `with_segments`, `end_segments`, `SegmentReader`, `RecvOwnedSegment`,
 `SegChain`, `SegConsumed`) and landing steps 1 to 3 (the receive views,

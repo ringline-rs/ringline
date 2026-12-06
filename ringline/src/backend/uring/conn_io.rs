@@ -631,11 +631,6 @@ impl DriverIo for Driver {
     }
 
     #[inline]
-    fn offer_for_park(&mut self, conn_index: u32, state: Option<crate::park::ParkState>) {
-        Driver::offer_park(self, conn_index, state);
-    }
-
-    #[inline]
     fn sync_sealed_output(&mut self, executor: &mut Executor) {
         Driver::sync_sealed(self, executor);
     }

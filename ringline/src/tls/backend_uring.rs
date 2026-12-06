@@ -46,9 +46,9 @@ use crate::buffer::send_copy::{SendCopyPool, SlotOwner, SlotReservation};
 use crate::completion::OpTag;
 use crate::handler::BuiltSend;
 
-use super::{TlsConn, TlsRecvResult, TlsTable};
 #[cfg(not(feature = "tls-buffered"))]
-use super::{TlsConnKind, unbuffered};
+use super::unbuffered;
+use super::{TlsRecvResult, TlsTable};
 
 mod buffered_engine;
 
@@ -387,42 +387,9 @@ fn release_all(pool: &mut SendCopyPool, filled: &[(u16, u32)]) {
     }
 }
 
-// TlsTable operations only the io_uring driver uses: park hand-off, sealed
-// output and close_notify through the send pool.
+// TlsTable operations only the io_uring driver uses: sealed output and
+// close_notify through the send pool.
 impl TlsTable {
-    /// Take the TLS state of the connection at `conn_index` out of the table,
-    /// to move it with the connection to another worker (park).
-    pub(crate) fn take(&mut self, conn_index: u32) -> Option<TlsConn> {
-        self.conns[conn_index as usize].take()
-    }
-
-    /// Install TLS state taken from another worker's table ([`Self::take`])
-    /// for the connection at `conn_index`.
-    pub(crate) fn install(&mut self, conn_index: u32, conn: TlsConn) {
-        self.conns[conn_index as usize] = Some(conn);
-    }
-
-    /// Whether the connection at `conn_index` holds decrypted plaintext that
-    /// has not reached its accumulator: plaintext the unbuffered engine
-    /// found on the send path and stashed. The receive path drains it first,
-    /// so it is normally empty.
-    pub(crate) fn has_undelivered_plaintext(&self, conn_index: u32) -> bool {
-        #[cfg(not(feature = "tls-buffered"))]
-        {
-            matches!(
-                self.conns[conn_index as usize].as_ref().map(|c| &c.conn),
-                Some(TlsConnKind::Unbuffered(u)) if u.has_stashed_plaintext()
-            )
-        }
-        // The buffered engine's plaintext is drained into the accumulator
-        // on every feed.
-        #[cfg(feature = "tls-buffered")]
-        {
-            let _ = conn_index;
-            false
-        }
-    }
-
     /// Whether this side's close_notify has been generated on a connection.
     pub fn close_notify_sent(&self, conn_index: u32) -> bool {
         self.conns[conn_index as usize]

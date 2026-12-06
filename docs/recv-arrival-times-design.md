@@ -1,5 +1,9 @@
 # Receive arrival times
 
+Note (2026-12-05): park was removed (RINGLINE-52), with `drain_adopted`,
+`park_blocker` and `Driver::holds_unread`; the park and adopt cases below no
+longer exist.
+
 Note (2026-10-25): `with_bytes_segments`, `with_segments`,
 `SegmentReader`, `RecvSegment` and `recv_owned_segment` were removed; the reporting readers
 are `with_data`, `with_data_result`, `with_bytes` and `try_with_data`.

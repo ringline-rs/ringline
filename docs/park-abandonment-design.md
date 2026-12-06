@@ -1,3 +1,7 @@
+Note (2026-12-05): park was removed from ringline (RINGLINE-52), on the
+evidence below. This note stays as the record of why. The code, counters and
+`experiments/park-*.toml` specs it names no longer exist.
+
 # Why park abandons most of what it starts
 
 Tier 3 park is described in

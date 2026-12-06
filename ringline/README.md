@@ -127,8 +127,8 @@ io_uring backend, each worker also owns:
 
 - The io_uring backend requires Linux 6.8+ on x86_64 or ARM64: worker exit
   resets a connection whose zero-copy send a non-reading peer holds by setting
-  `SO_LINGER` on its fixed file through io_uring (6.7), and park installs a
-  fixed file back into the process (6.8).
+  `SO_LINGER` on its fixed file through io_uring (6.7), and
+  `send_buffer_size` installs a fixed file back into the process (6.8).
 - Backend selection happens at build time in `build.rs`: a Linux host whose
   kernel reports a version older than 6.8 silently gets the Mio backend — no
   feature flag, no error. Verify which backend you built before benchmarking.
