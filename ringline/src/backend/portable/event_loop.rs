@@ -5056,6 +5056,70 @@ mod tests {
         );
     }
 
+    /// After a receive fails with a `Stop` error, the delayed re-arm
+    /// submits a new receive: a datagram sent once the delay has passed
+    /// reaches the receiver's queue. The socket first receives a datagram, so
+    /// on mio's poll selector, which clears a descriptor's interest when it
+    /// fires, the re-arm must re-register it or the socket stays silent.
+    #[test]
+    fn udp_recv_after_a_stop_error_receives_a_later_datagram() {
+        let config = ConfigBuilder::new()
+            .workers(1)
+            .pin_to_core(false)
+            .max_connections(16)
+            .send_pool(4, 64)
+            .no_fs()
+            .udp_bind("127.0.0.1:0".parse().unwrap())
+            .tick_timeout_us(0)
+            .build()
+            .expect("valid test config");
+        let (mut el, _wake) = test_loop(&config);
+        // The kernel chose the port; read it back.
+        let fd = el
+            .driver
+            .backend
+            .raw_fd(el.driver.udp_sockets[0].fd)
+            .expect("the UDP socket has a descriptor");
+        let addr = crate::worker::getsockname_v4_v6(fd).expect("getsockname");
+        assert_ne!(addr.port(), 0);
+        let sender = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind sender");
+
+        // A receive is armed and its event fires, which on the poll selector
+        // clears the socket's interest. Its completion is replaced by a
+        // `Stop` error.
+        el.driver.arm_udp_recv(0);
+        sender.send_to(b"before", addr).expect("send_to");
+        let ud = encode_user_data(UD_UDP_RECV, 0, 0);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut out = Vec::new();
+        while !out.iter().any(|c: &Completion| c.user_data == ud) {
+            assert!(
+                Instant::now() < deadline,
+                "the first receive never completed"
+            );
+            el.driver
+                .backend
+                .wait(&mut out, Some(Duration::from_millis(10)))
+                .expect("wait");
+        }
+        el.complete_udp_recv(0, -libc::ENOMEM);
+
+        let at = el
+            .driver
+            .next_udp_retry()
+            .expect("ENOMEM delays the re-arm");
+        while Instant::now() < at {
+            std::thread::sleep(at - Instant::now());
+        }
+        el.fire_deadlines();
+        assert_eq!(el.driver.next_udp_retry(), None, "not armed when due");
+
+        sender.send_to(b"after-stop", addr).expect("send_to");
+        pump_until(&mut el, |el| !el.executor.udp_recv_queues[0].is_empty());
+        let datagram = el.executor.udp_recv_queues[0].front().unwrap();
+        assert_eq!(datagram.peer, sender.local_addr().unwrap());
+    }
+
     /// Over io_uring with `defer_recv_arm`, a deferred receive stays deferred
     /// while the backend holds a completion, and the wait does not block; once
     /// no completion is pending it is armed before the wait.
