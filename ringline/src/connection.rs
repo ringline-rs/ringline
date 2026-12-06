@@ -176,7 +176,7 @@ pub struct ConnectionState {
     /// found the end with bytes buffered or a receive in flight, the hangup
     /// poll completed with a receive in flight, or the peek the hangup poll
     /// triggered could not be submitted, so the next time nothing is
-    /// buffered, armed or parking, another peek is due.
+    /// buffered or armed, another peek is due.
     #[cfg(has_io_uring)]
     pub hangup_recheck_due: bool,
     /// Set when the hangup poll could not be submitted and cleared when it is;

@@ -1679,8 +1679,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Removed
 
-- Park and adopt, which moved an established connection to another worker in
-  merged accept mode: `offer_for_park` on `Connection`, `SendHalf` and
+- **Breaking:** park and adopt, which moved an established connection to
+  another worker in merged accept mode: `offer_for_park` on `Connection`, `SendHalf` and
   `RecvHalf`, `AsyncEventHandler::on_adopt`, `ParkState`, the
   `ringline/park_abandoned`, `ringline/park_diag` and `ringline/park_drain_us`
   metrics (`metrics::park_abandon`, `park_diag`, `park_drain_us`), and the

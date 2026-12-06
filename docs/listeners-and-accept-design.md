@@ -247,8 +247,10 @@ target, which recreated the handler future (`on_adopt`). It ran only on
 io_uring in merged accept mode, behind `unstable-accept`.
 
 The owner removed it on 2026-12-05. The measurements are in
-[park-abandonment-design.md](park-abandonment-design.md): on a CPU-saturated
-parking worker 98% of parks were abandoned, 94% of those on a withdrawn offer;
+[park-abandonment-design.md](park-abandonment-design.md): at 600,000 and
+1,200,000 requests/s offered, with the parking worker CPU-saturated, 1.6% of
+parks completed; in a saturated run with per-reason counters, 94% of
+abandonments were on a withdrawn offer;
 a connection whose client keeps its pipeline full never reaches an idle point;
 the policy compared connection counts, not load; and the imbalance park
 repaired had to be manufactured for the measurement, since tier 1 prevents it.

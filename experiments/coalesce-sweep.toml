@@ -33,7 +33,7 @@ workers = ["2", "4", "8", "16"]
 rep  = ["1"]
 
 [params]
-# Update to the artifact id of a fresh `ringline park rig build` before each run.
+# Update to the artifact id of a fresh bench-server/bench-client build before each run.
 bins_artifact = "01a0e7a6-6967-739e-391f-c570e688ba41"
 image         = "debian-13-6.12"
 server_ip     = "172.31.0.1"
@@ -101,13 +101,12 @@ mkdir -p cpu
 echo "workers={workers} rep={rep}" > cpu/arm.txt
 
 # Workers are pinned one per core, so per-core busy IS the per-worker
-# distribution. Two windows, either side of the readmit: the before window
-# establishes that the imbalance was real, the after window is the result.
-sleep 12                       # t=12: load flowing, still steered out
+# distribution. Two windows of steady load, t=12-26 and t=36-86.
+sleep 12                       # t=12: load flowing
 grep '^cpu[0-9]' /proc/stat > cpu/stat-before-open
-sleep 14                       # t=26, still steered out (readmit at t=30)
+sleep 14                       # t=26
 grep '^cpu[0-9]' /proc/stat > cpu/stat-before-close
-sleep 10                       # t=36, readmitted at t=30 plus settling
+sleep 10                       # t=36
 grep '^cpu[0-9]' /proc/stat > cpu/stat-after-open
 sleep 50                       # t=86, client load runs to ~t=97
 grep '^cpu[0-9]' /proc/stat > cpu/stat-after-close
@@ -133,9 +132,9 @@ busy() {
   ' "$1" "$2"
 }
 
-echo "--- before readmit (imbalance being built) ---" | tee -a cpu/per-core.txt
+echo "--- window 1 (t=12-26) ---" | tee -a cpu/per-core.txt
 busy cpu/stat-before-open cpu/stat-before-close | tee -a cpu/per-core.txt
-echo "--- after readmit ---" | tee -a cpu/per-core.txt
+echo "--- window 2 (t=36-86) ---" | tee -a cpu/per-core.txt
 busy cpu/stat-after-open cpu/stat-after-close | tee -a cpu/per-core.txt
 
 cp /home/anvil/metrics.json cpu/ 2>/dev/null || echo "no metrics.json yet" >> cpu/per-core.txt
@@ -236,9 +235,8 @@ for i in $(seq 1 120); do
   (exec 3<>/dev/tcp/{server_ip}/{port}) 2>/dev/null && { exec 3>&-; echo "server reachable after ${i}s"; break; }
   sleep 1
 done
-# Connections are opened once and held for the whole run: park repairs a
-# standing imbalance, and a client that reconnects would let tier 1 rebalance
-# instead, which would make the on and off arms indistinguishable.
+# Connections are opened once and held for the whole run, so placement is
+# fixed at accept.
 ./out/bench-client --runtime ringline --addr {server_ip}:{port} --clients {clients} \
   --threads 8 --msg-size {msg_size} --warmup {warmup} --duration {duration} \
   --open --rate {rate} \

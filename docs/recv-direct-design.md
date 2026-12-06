@@ -656,8 +656,9 @@ holds another connection, the generation check treats it as stale.
 
 Park (`offer_for_park`, merged accept mode), which moved an accepted
 connection's socket to another worker, was removed on 2026-12-05 (RINGLINE-52;
-`docs/park-abandonment-design.md`). Decision 17 below records how it carried a
-direct connection while it existed.
+`docs/park-abandonment-design.md`). Decision 17 below records that it carried a
+direct connection rather than refusing it; the mechanism is described in the
+tree at 836f7d93.
 
 ### Worker exit
 
