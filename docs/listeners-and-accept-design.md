@@ -9,9 +9,10 @@ Note (2026-10-25): the TCP provided-buffer ring was removed, with the
 fallback receive and the `pool/recv_parked` and `pool/recv_fallback`
 counters.
 
-- **Status:** listener list and Pool are on main; merged accept, steering and
-  park are implemented behind the `unstable-accept` feature; steps 6 and 7 of
-  Staging are not implemented
+- **Status:** listener list and Pool are on main; merged accept and steering
+  are implemented behind the `unstable-accept` feature; tier 3 (park and
+  adopt, step 5 of Staging) was implemented and then removed on 2026-12-05;
+  steps 6 and 7 of Staging are not implemented
 - **Motivated by:** the single-listener limit found while reviewing whether
   `Connection` should split per transport
 
@@ -238,127 +239,25 @@ One mechanism, two policies.
 **Tier 2 - steer.** Take an overloaded worker out of the accept rotation via
 §5. No closes, no handshakes, reversible.
 
-**Tier 3 - park and adopt.** Move the connection to another worker without the
-client noticing.
+**Tier 3 - park and adopt (removed 2026-12-05).** Park moved an established
+connection to another worker: the handler offered the connection at an idle
+point (`offer_for_park`), the worker cancelled its receive, recovered the fd
+with `IORING_OP_FIXED_FD_INSTALL`, closed its own slot and handed the fd to the
+target, which recreated the handler future (`on_adopt`). It ran only on
+io_uring in merged accept mode, behind `unstable-accept`.
 
-> Park starts far more moves than it completes — 94% of attempts are abandoned
-> on a withdrawn offer rather than on the connection's state, and only when the
-> parking worker is CPU-saturated. Measured in
-> [park-abandonment-design.md](park-abandonment-design.md), which also collects
-> what park structurally cannot do and the case for de-emphasising the tier.
+The owner removed it on 2026-12-05. The measurements are in
+[park-abandonment-design.md](park-abandonment-design.md): on a CPU-saturated
+parking worker 98% of parks were abandoned, 94% of those on a withdrawn offer;
+a connection whose client keeps its pipeline full never reaches an idle point;
+the policy compared connection counts, not load; and the imbalance park
+repaired had to be manufactured for the measurement, since tier 1 prevents it.
+The design and its measurements are recorded in
+[journal/2026-09-tier3-park.md](journal/2026-09-tier3-park.md) and
+[journal/2026-09-two-phase-park.md](journal/2026-09-two-phase-park.md), with
+the condition for reopening it.
 
-Everything the connection *is* can move. Inside one process an fd is an integer,
-so there is no `SCM_RIGHTS` dance; the accumulator is `BytesMut`; the TLS state
-is a `rustls::ServerConnection`. What cannot move is the future `on_accept`
-returned — it is `!Send` and `'static` and lives in worker A's `TaskSlab`.
-Making it `Send` would put `Send` bounds across the whole user-facing API, which
-is the thread-per-core design's entire benefit. So the future is **dropped on A
-and recreated on B**, which makes park a cooperative operation at a point where
-the handler holds no state it cannot hand over.
-
-The quiesce this needs already exists. Deferred teardown is implemented and
-tested — `ctx_close_defers_behind_in_flight_send`,
-`close_defers_while_chain_active`, `close_while_segment_pinned_defers_bid_release`
-— because Domain Invariant 1 requires waiting for in-flight sends, active chains
-and pinned segments before releasing a slot. Park is that path stopped one step
-early: quiesce, then hand the fd over instead of closing it. Fd movement between
-workers is likewise already supported —
-`register_files_update(fd_index, &[fd])` (`backend/uring/driver.rs:2380`) is how
-an fd enters a worker's fixed-file table.
-
-The gate is not new either — it is `try_finalize_close`'s predicate
-(`backend/uring/driver.rs:1670`), which is already the definition of "this
-connection is quiescent":
-
-```rust
-!in_flight && queue.is_empty() && forward_write.is_none() && !chain_table.is_active()
-```
-
-with the terms close does not need.
-
-An earlier draft of this section had park *carry* held buffers: convert every
-`Pinned` bid to `Owned` at move time, on the grounds that waiting for a slow
-reader could make a connection permanently unparkable. **That was wrong, and
-the adversarial review of the API found why.** Unconsumed bytes mean the
-quiescent point the handler offered at has already passed, so carrying them
-ships handler state deposited *before* a request that is now in flight — the
-adopting worker gets a stale session next to a partial message. Nothing
-becomes permanently unparkable either: the handler re-offers at its next idle
-point and the park happens then. Park is best-effort by construction.
-
-So the gate refuses while anything is unconsumed — accumulator, the buffer a
-direct receive holds, a lent buffer in `pending_recv_bufs`, `segment_hold` or
-`segment_pinned` (`ParkBlocker::DataPending`). Stating it as a property of *state* rather than
-as a withdraw hook on each delivery path is deliberate: the review found two
-recv paths that delivered bytes without withdrawing the offer, and a
-state-based gate means the next one added fails closed instead. The refusals
-are the states where the handler or the kernel is mid-operation, and the gate
-names each one (`ParkBlocker`): not open or still handshaking; teardown
-already requested, or a hangup error kept for the reader; queued or in-flight sends; an in-flight Mode A forward
-write; an active send chain; a live `SegmentReader`; an in-flight fallback
-recv.
-
-One non-obvious exclusion. `recv_half_taken` / `send_half_taken` look like
-blockers and are not: since #427 the halves are the normal API and a typical
-handler holds both for the connection's whole life, so gating on them would
-refuse essentially every park. They are owned by the future, which park drops
-as part of the move.
-
-Sequence: quiesce on the predicate above (a hangup peek in flight also
-defers the start) → cancel the direct receive, if one is in flight, and
-the hangup poll → wait until no receive, hangup poll or hangup peek is
-armed and the connection is still parkable (bytes that arrived during the
-cancel withdraw the offer, and the handler must offer again) → install the
-fd → when the install completes, abandon the park if the install failed,
-the slot now holds another connection (generation check), the gate
-(`park_blocker`) refuses, or a receive, hangup poll or hangup peek is
-armed; every abandon except the recycled slot gives the connection its
-receive or hangup poll back → take the leftover accumulator bytes and
-handler payload → close A's fixed-file slot without a shutdown → send
-`(OwnedFd, leftover bytes, ListenerId, PeerAddr, handler payload, TLS state)`, all
-`Send`, over the park channel (`peer_park`) → B allocates a slot,
-registers the fd, seeds the accumulator, arms the hangup poll, and calls
-`on_adopt`; the new task's first parked read arms a receive.
-
-A TLS connection's session moves with it: `handle_park_install` takes its
-`TlsConn` (the rustls session, and with the unbuffered engine the ciphertext
-buffer with any partial record) out of A's TLS table into the `ParkedFd`, and
-B installs it in its own table, marks the connection established and calls
-`on_adopt` without a handshake. The drain has already ended A's receive, so
-nothing is writing into the ciphertext buffer that moves.
-
-**Park is opt-in** (owner decision, 2026-09-23). The future is dropped and
-recreated, so a handler that kept anything — negotiated protocol,
-authenticated identity, subscriptions — has to hand it over or rebuild it. Most
-handlers keep nothing (echo, plain RESP) and would park safely by default, but
-the ones that do keep state would break silently rather than loudly, and a
-runtime that silently discards handler state is not a trade a default should
-make. So `on_adopt` stays off the mandatory `AsyncEventHandler` surface and
-only connections whose handler opts in are ever parked; everything else falls
-through to tier 4 (shed) or is simply left where it is.
-
-`on_adopt` is **optional**, and the handler payload is the new public surface:
-since the future dies, anything the handler kept — negotiated protocol,
-authenticated identity, subscriptions — is rebuilt or carried as an opaque
-`Box<dyn Any + Send>` returned at park and handed back at adopt.
-
-Viability is not cache-versus-web, it is **request/response versus multiplexed**:
-
-| shape | quiescent point | payload | verdict |
-|---|---|---|---|
-| RESP, memcache | after every response | empty, or a DB index / auth flag | easy |
-| HTTP/1.1 keep-alive | after every response | near none | easy |
-| HTTP/2 | zero open streams | `H2Connection` is plain data (`ringline-h2/src/connection.rs:190`) — sans-IO, so it moves | idle connections yes, saturated no |
-| HTTP/3 | — | rides `UdpSocket`, not the connection table; QUIC migrates at the protocol level | out of scope |
-
-The h2 gate predicate is already written and public: `H2Conn::pending_count()`
-(`ringline-http/src/h2_conn.rs:457`). `pending_count() == 0` is the park gate.
-
-The requirement is also less restrictive than it first appears, because **you
-park idle connections, not busy ones**. Rebalancing targets long-lived
-connections, and long-lived connections are idle between bursts.
-
-**Tier 4 - shed.** For handlers that cannot park, hang up slowly so clients
+**Tier 4 - shed.** Hang up slowly so clients
 reconnect elsewhere. A hint, not an action: "graceful" is protocol-specific —
 H2 has GOAWAY, H1 has `Connection: close`, raw TCP has only FIN, and a request
 may be in flight. The runtime knows the load; only the handler knows what a
@@ -367,17 +266,13 @@ polite goodbye looks like.
 Shed is last because it is expensive and imprecise. Each shed connection costs a
 reconnect plus a full TLS handshake — the expense §7 exists to reduce — and
 under an unsteered hash the replacement lands uniformly, so with 8 workers it
-has a 1-in-8 chance of returning to the same worker. Park has neither problem:
-nothing is client-visible, and placement is **exact** because you choose the
-target worker. That is also why park, not steering, is what makes rebalance
-converge.
+has a 1-in-8 chance of returning to the same worker.
 
-Guardrails for tiers 3 and 4: rate limit, hysteresis so it does not oscillate,
+Guardrails for tier 4: rate limit, hysteresis so it does not oscillate,
 prefer idle connections, floor on per-worker count.
 
 **Non-goal, stated so it is not filed as a bug later.** If a worker is hot
-because of *one* saturated connection, none of this helps. Park cannot — there
-is no quiescent point. Shed cannot — it relocates the load and charges a
+because of *one* saturated connection, none of this helps. Shed cannot — it relocates the load and charges a
 handshake for it. Rebalancing addresses **count** imbalance, not **load**
 imbalance from a single heavy connection. That is inherent to thread-per-core
 without work stealing.
@@ -410,7 +305,7 @@ measurement before it is more than a knob.
 3. What happens to connections **already queued** on a socket when it leaves
    the rotation? They stay, so tier 2 needs a drain before any close. Not
    measured.
-4. ~~Does the `tls-unbuffered` engine hold partial-record state that complicates
+4. (Tier 3, removed 2026-12-05.) ~~Does the `tls-unbuffered` engine hold partial-record state that complicates
    moving a `ServerConnection` between workers?~~ **Answered 2026-09-23: it holds
    the state, and it moves anyway.** `UnbufferedConn`
    (`tls/unbuffered/mod.rs:133`) keeps `incoming: CiphertextBuf` — received
@@ -427,7 +322,7 @@ measurement before it is more than a knob.
    rather than reconstructing it. Revisit only if TLS ever gets its own slot
    class, which would invalidate the chunk cache across workers; that is
    already flagged at the field.
-5. ~~Can a `Bytes` handed out by `with_bytes` still be alive at a park
+5. (Tier 3, removed 2026-12-05.) ~~Can a `Bytes` handed out by `with_bytes` still be alive at a park
    point?~~ **Answered 2026-09-23: it can, and it is not the hazard.** The
    accumulator copies into its own `BytesMut` (`accumulator.rs:73`), so a
    `Bytes` from `with_bytes` is a refcounted slice of owned memory — `Send`,
@@ -504,6 +399,9 @@ This clears the distribution half of the default-mode decision. Connect rate was
 unmeasured at this point; see "Connect rate (2026-11-06)".
 
 ### Tier 3 park: converges a standing imbalance, ~free when balanced (2026-09-25)
+
+Park was removed on 2026-12-05 (see §6). This measurement is kept as the
+record; the specs it names were deleted with it.
 
 `experiments/park-imbalance.toml` and `experiments/park-balanced.toml`. Anvil
 guests, 8 workers, 256 held connections, 64 B closed loop at depth 1, n=3 per
@@ -1177,8 +1075,8 @@ rate. With TLS, workers ran at about 0.98 of a core in Pool and 0.93 in merged.
 Why merged is slower there while using less CPU is not known.
 
 Merged accept, steering and park moved behind the `unstable-accept` feature
-after this run. Park runs only in merged mode, so the feature holds both until
-the policy work in `docs/journal/2026-09-two-phase-park.md` is finished.
+after this run. Park was removed on 2026-12-05; merged accept and steering
+remain behind the feature.
 
 ## Staging
 
@@ -1188,7 +1086,8 @@ the policy work in `docs/journal/2026-09-two-phase-park.md` is finished.
 3. Merged accept mode behind config, io_uring multishot; mio keeps the pool.
 4. BPF steering → tier 1 and tier 2 placement. The kernel-behaviour spike is
    done (§5); what remains is wiring it into the runtime.
-5. Park and adopt (tier 3): quiesce reuse, fd handover, `on_adopt`.
+5. ~~Park and adopt (tier 3): quiesce reuse, fd handover, `on_adopt`.~~
+   Implemented, then removed on 2026-12-05 (§6).
 6. Shed hint (tier 4).
 7. Handshake offload knob, gated on its prototype measuring well.
 

@@ -1,5 +1,8 @@
 # One driver: an io_uring engine and a userspace ring emulator
 
+Note (2026-12-05): park was removed (RINGLINE-52), with
+`Ring::submit_park_recv_cancel`.
+
 Note (2026-10-25): segmented recv and `forward_to` were removed.
 
 Note (2026-10-25): the TCP provided-buffer ring was removed, with

@@ -1,5 +1,8 @@
 # Two shared receive rings per worker, consumed incrementally where supported
 
+Note (2026-12-05): park was removed (RINGLINE-52), with
+`Ring::submit_park_recv_cancel` and `park_blocker`.
+
 Note (2026-10-25): the receive views (#677), `with_bytes_segments` (#678),
 and `recv_zc_threshold` and `copy_small_view` (#679) were removed with the
 segment readers.

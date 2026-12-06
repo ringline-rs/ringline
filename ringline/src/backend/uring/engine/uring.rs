@@ -231,14 +231,6 @@ pub(crate) struct UringEngine {
     /// Whether the ring was set up with `IORING_SETUP_TASKRUN_FLAG`, so
     /// `IORING_SQ_TASKRUN` says whether task work is pending.
     taskrun_flag: bool,
-    /// Whether the kernel supports `IORING_OP_FIXED_FD_INSTALL` (6.8+).
-    ///
-    /// Park (tier 3, #443) has to hand a real fd to another worker, but an
-    /// established connection's fd lives only in this ring's fixed-file
-    /// table — `install_accepted` closes the raw fd once it is registered.
-    /// This opcode is the only way to get one back, so it decides whether
-    /// park is available at all. See [`Engine::supports_park`].
-    fixed_fd_install: bool,
     /// What goes ahead of a connection's `Close` on this kernel. See
     /// [`close_lead_for`].
     close_lead: CloseLead,
@@ -391,19 +383,6 @@ impl UringEngine {
         }
         let _ = config;
         close_lead_for(KernelVersion::current())
-    }
-
-    /// Re-probe an arbitrary opcode. Exists so tests can establish that the
-    /// probe mechanism answers at all — a probe that silently reported
-    /// everything unsupported would disable park permanently and look
-    /// exactly like an old kernel.
-    #[cfg(test)]
-    pub(crate) fn probe_supported(&self, code: u8) -> bool {
-        let mut probe = io_uring::Probe::new();
-        match self.ring.submitter().register_probe(&mut probe) {
-            Ok(()) => probe.is_supported(code),
-            Err(_) => false,
-        }
     }
 
     /// The calling thread's io-wq limits, `[bounded, unbounded]`. Passing 0
@@ -602,26 +581,11 @@ impl Engine for UringEngine {
             }
         }
 
-        // Probed once here rather than per park: the answer cannot change for
-        // the life of the ring, and a failed probe is not a setup failure —
-        // it only means park is unavailable.
-        let fixed_fd_install = {
-            let mut probe = io_uring::Probe::new();
-            match ring.submitter().register_probe(&mut probe) {
-                Ok(()) => probe.is_supported(opcode::FixedFdInstall::CODE),
-                // `IORING_REGISTER_PROBE` is 5.6 and the crate floor is 6.8,
-                // so this should not happen — but a refused probe means
-                // "assume not supported", never "fail to start".
-                Err(_) => false,
-            }
-        };
-
         Ok(UringEngine {
             ring,
             chain_scratch: Vec::new(),
             defer_taskrun: !config.sqpoll,
             taskrun_flag: !config.sqpoll && config.defer_recv_arm,
-            fixed_fd_install,
             close_lead: Self::close_lead_from(config),
             dropped_seen: 0,
             submit_refused: std::sync::atomic::AtomicBool::new(false),
@@ -637,17 +601,6 @@ impl Engine for UringEngine {
             #[cfg(test)]
             injected_link_broken: false,
         })
-    }
-
-    /// Whether this kernel can return a registered fd to the process table,
-    /// and so whether park (tier 3, #443) is available.
-    ///
-    /// Requires `IORING_OP_FIXED_FD_INSTALL`, which every kernel the backend
-    /// runs on has (Linux 6.8). The probe stays so that a kernel that reports
-    /// a supported version without the opcode loses park rather than failing
-    /// at the first park.
-    fn supports_park(&self) -> bool {
-        self.fixed_fd_install
     }
 
     /// What goes ahead of a connection's `Close` on the running kernel. See

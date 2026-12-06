@@ -121,13 +121,10 @@ impl Drop for DriverStateGuard {
 
 // The connection whose reader callback is running on this thread, if any.
 //
-// `offer_for_park` declines an offer made from inside the connection's own
-// reader callback, while it is the innermost one running. `with_bytes` takes
-// the request out of the driver before its callback runs. A
-// `forward_recv_buf` that detaches the accumulator takes it out during the
-// callback. `holds_unread` returns false
-// for a request taken out either way (#669). Recorded only on a driver whose
-// `forward_recv_buf` reads it (`DriverIo::ZERO_COPY_FORWARD`).
+// `forward_recv_buf` detaches the accumulator only inside the connection's
+// own reader callback, while it is the innermost one running. Recorded only
+// on a driver whose `forward_recv_buf` reads it
+// (`DriverIo::ZERO_COPY_FORWARD`).
 thread_local! {
     static READER_CALLBACK_CONN: std::cell::Cell<Option<u32>> =
         const { std::cell::Cell::new(None) };
@@ -1133,16 +1130,6 @@ impl ConnCtx {
         }
     }
 
-    /// See `Connection::offer_for_park`.
-    #[cfg_attr(not(feature = "unstable-accept"), allow(dead_code))]
-    pub(crate) fn offer_for_park(&self, state: Option<crate::park::ParkState>) {
-        let _ = try_with_state(|driver, _| {
-            if driver.connections.generation(self.conn_index) == self.generation {
-                driver.offer_for_park(self.conn_index, state);
-            }
-        });
-    }
-
     /// This connection's [`ConnId`].
     pub(crate) fn id(&self) -> ConnId {
         ConnId::new(self.conn_index, self.generation)
@@ -2054,13 +2041,6 @@ impl RecvHalf {
         self.conn.with_bytes(f)
     }
 
-    /// Offer this connection for rebalancing. See
-    /// [`Connection::offer_for_park`].
-    #[cfg(any(feature = "unstable-accept", test))]
-    pub fn offer_for_park(&self, state: Option<crate::park::ParkState>) {
-        self.conn.offer_for_park(state);
-    }
-
     /// See [`Connection::id`].
     pub fn id(&self) -> ConnId {
         self.conn.id()
@@ -2654,62 +2634,6 @@ impl Connection {
     /// See [`SendHalf::abort`].
     pub fn abort(&mut self) {
         self.tx.abort();
-    }
-
-    /// Offer this connection for rebalancing onto a less loaded worker
-    /// (#443), carrying `state` across.
-    ///
-    /// Call it at a point where the handler holds nothing it cannot rebuild —
-    /// after finishing a response, not mid-request. Park drops the future and
-    /// makes a fresh one on the new worker via
-    /// [`AsyncEventHandler::on_adopt`](crate::AsyncEventHandler::on_adopt),
-    /// so `state` is the only thing that survives.
-    ///
-    /// Once the connection is parked, sends on this handle, from the handler,
-    /// a spawned task or `on_tick`, return `NotConnected` until the future is
-    /// dropped.
-    ///
-    /// A connection is parked only if its handler calls this, whatever the load
-    /// imbalance.
-    ///
-    /// The offer is cleared when more data arrives, since that means a new
-    /// request started and the boundary is gone. So a handler offers once per
-    /// idle point and never has to revoke.
-    ///
-    /// Call it outside any reader callback, after the response to every
-    /// request read so far has been queued. An offer is ignored when it
-    /// is made from inside one of the connection's reader callbacks
-    /// (`with_data`, `with_bytes`, `try_with_data`), or
-    /// while the runtime holds received bytes for the connection, such as
-    /// the next request. Offer again at the next idle point.
-    /// A connection whose next request has always arrived by the time the
-    /// handler offers is therefore never parked. Only the innermost
-    /// running callback is detected. An offer for connection A made from
-    /// inside a callback on connection B, itself inside A's callback, is
-    /// declined only while the runtime still holds A's bytes. It does not
-    /// hold them in a `with_bytes` callback, or after a `forward_recv_buf`
-    /// that detached the accumulator.
-    /// `metrics::park_diag::OFFER_DECLINED` counts offers ignored because of
-    /// a running reader callback or held bytes.
-    ///
-    /// The runtime does not see bytes the handler has taken into its own
-    /// memory, for example a `ConnStream`'s buffered data, `Bytes` kept from
-    /// `with_bytes`, or requests the handler has queued. Do not offer while
-    /// holding any.
-    ///
-    /// A TLS connection keeps its TLS session when parked: the session moves
-    /// with it, with any ciphertext received but not yet decrypted, so the
-    /// peer sees no new handshake.
-    ///
-    /// Park also requires the io_uring backend, `AcceptMode::Merged` and a
-    /// kernel with `IORING_OP_FIXED_FD_INSTALL` (mainline 6.8). On mio this
-    /// does nothing; on io_uring without either of the other two the offer
-    /// is recorded and never acted on.
-    ///
-    /// Requires the `unstable-accept` feature. Outside semver.
-    #[cfg(any(feature = "unstable-accept", test))]
-    pub fn offer_for_park(&self, state: Option<crate::park::ParkState>) {
-        self.tx.offer_for_park(state);
     }
 
     /// This connection's [`ConnId`].
@@ -3369,13 +3293,6 @@ impl SendHalf {
     /// See [`Connection::tls_info`].
     pub fn tls_info(&self) -> Option<crate::tls::TlsInfo> {
         self.conn.tls_info()
-    }
-
-    /// Offer this connection for rebalancing. See
-    /// [`Connection::offer_for_park`].
-    #[cfg(any(feature = "unstable-accept", test))]
-    pub fn offer_for_park(&self, state: Option<crate::park::ParkState>) {
-        self.conn.offer_for_park(state);
     }
 
     /// See [`Connection::id`].

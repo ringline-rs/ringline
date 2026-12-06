@@ -345,7 +345,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   warning-level close_notify before TLS 1.3 was negotiated, held its slot
   until the worker exited, because no task holds it before its handshake
   completes. An outbound `connect(..).tls(..)` to such a peer did not
-  resolve. `metrics::conn::TLS_HANDSHAKE_TIMEOUT` (11,
+  resolve. `metrics::conn::TLS_HANDSHAKE_TIMEOUT` (8,
   `op=tls_handshake_timeout` on `ringline/connections`) counts the closes.
   On io_uring the earliest handshake deadline bounds the worker's wait for
   I/O, so it is checked on time whatever `tick_timeout_us` is (#838).
@@ -367,16 +367,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   overlapping ranges), and syscalls per operation at 200k rose from 0.81-0.85
   to 0.96-0.99.
 - The `unstable-accept` feature, off by default and outside semver. It holds
-  `AcceptMode`, `ConfigBuilder::accept_mode`, `Runtime::set_worker_accepting`,
-  `offer_for_park`, `AsyncEventHandler::on_adopt` and `ParkState`. Without it
-  every connection is accepted by the acceptor thread and these items do not
-  exist, so a caller of any of them must enable the feature. Park runs only in
-  merged accept mode, so it moves with that mode. Across 5 runs per cell on
-  Linux 6.12, merged mode did not reach the 10% connect-rate win the default
-  would need: +0.8% without TLS, -5.9% with TLS
-  (`docs/listeners-and-accept-design.md`, "Connect rate"). The park and adopt
-  counters stay in the metrics and read 0 without the feature: the `connections`
-  counters, `metrics::park_diag`, `park_abandon` and `park_drain_us`.
+  `AcceptMode`, `ConfigBuilder::accept_mode` and
+  `Runtime::set_worker_accepting`. Without it every connection is accepted by
+  the acceptor thread and these items do not exist, so a caller of any of them
+  must enable the feature. Across 5 runs per cell on Linux 6.12, merged mode
+  did not reach the 10% connect-rate win the default would need: +0.8% without
+  TLS, -5.9% with TLS (`docs/listeners-and-accept-design.md`, "Connect
+  rate").
 - `Signal::WorkerExited`: `Runtime::wait_on_signal` returns it, and shuts the
   runtime down, when a worker stops on a panic in the runtime or an error from
   its ring or poll. Before, nothing woke `wait_on_signal` for a stopped worker,
@@ -406,17 +403,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   expose a rustls config for what the builders do not cover, such as a
   custom verifier or client certificates. Design:
   `docs/rustls-quinn-forks-design.md`.
-- io_uring, with `unstable-accept`: an accepted TLS connection can be parked
-  (connection
-  rebalancing, #443) once its handshake is done. Its TLS session moves to the
-  adopting worker with it, including ciphertext received but not yet
-  decrypted, and the handler there reads and sends without a new handshake.
-  Plaintext the unbuffered engine decrypted on the send path and has not yet
-  delivered counts as unread data, which blocks an offer or a park. A
-  handler that already calls `offer_for_park` on TLS connections will now
-  see them parked and adopted; before, they were refused. Once the park
-  takes the connection, a send on the parking worker returns `NotConnected`
-  until the handler's future is dropped.
 - `forward_to_conn` on `Connection` and `RecvHalf` forwards the
   next `len` received bytes to another connection on the same worker, on
   both backends. On io_uring it sends from the source's accumulator through
@@ -429,10 +415,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   is refused. `ForwardError::forwarded()` is the count of bytes forwarded
   before the error and `error()` the `io::Error`; `From<ForwardError> for
   io::Error` lets `?` work in a function that returns `io::Result`.
-- `metrics::park_abandon::RECEIVE_ARMED` (14, `op=receive_armed` on
-  `ringline/park_abandoned`): a park whose install found a receive, hangup
-  poll or hangup peek armed.
-- `metrics::conn::SHUTDOWN_FAILED` (8, `op=shutdown_failed` on
+- `metrics::conn::SHUTDOWN_FAILED` (5, `op=shutdown_failed` on
   `ringline/connections`): a `shutdown_write` whose `shutdown(SHUT_WR)` the
   socket refused, usually `ENOTCONN` on a socket already in `TCP_CLOSE`
   after a reset or a retransmission timeout.
@@ -978,7 +961,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   ring setup with `EINVAL`. Every kernel the backend now runs on has
   io_uring's setsockopt command (6.7), so worker exit resets a connection
   whose zero-copy send a non-reading peer holds (#607), and
-  `IORING_OP_FIXED_FD_INSTALL` (6.8), which park uses. Debian 12 (6.1) and
+  `IORING_OP_FIXED_FD_INSTALL` (6.8), which `send_buffer_size` uses. Debian 12 (6.1) and
   Amazon Linux 2023's 6.1 kernel are below the floor; Ubuntu 24.04's 6.8
   kernel is not.
 - **Breaking:** `ConfigBuilder::sq_entries` must be at least 4, up from 1: a
@@ -1040,9 +1023,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   1,000. Timers and TLS handshake and close deadlines have their own
   wake-ups since #838. The tick still sets how often an idle worker calls
   `on_tick`, how often a worker publishes its connection count for merged
-  accept mode's placement and parking, and, on an idle worker, how long a
+  accept mode's placement, and, on an idle worker, how long a
   retry after a full submission queue or a full peer channel waits: one
-  tick for most, four for a Close or `shutdown`, and 64 for a park drain.
+  tick for most, and four for a Close or `shutdown`.
   An idle worker used 3.5% of a core at 1 ms and 0.5% at 10 ms (one pinned
   worker, Linux 6.12 VM, 5 runs). A handler that uses `on_tick` as a 1 ms
   periodic callback on io_uring sets `tick_timeout_us(1000)`. mio honours
@@ -1179,9 +1162,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `connect` still reports `ConnectionReset`. Connection-close audit L7
   (`docs/journal/2026-11-connection-close-audit.md`).
 
-- **Breaking:** `AcceptMode`, `ConfigBuilder::accept_mode`,
-  `Runtime::set_worker_accepting`, `offer_for_park`,
-  `AsyncEventHandler::on_adopt` and `ParkState` need the `unstable-accept`
+- **Breaking:** `AcceptMode`, `ConfigBuilder::accept_mode` and
+  `Runtime::set_worker_accepting` need the `unstable-accept`
   feature. No released version has them, so this affects only callers tracking
   `main`: enable the feature, or remove the calls.
 - **Breaking:** `TaskId` is no longer `Send`. It is a slot in the task slab of
@@ -1418,8 +1400,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   copied into a pool slot. A zero-copy send of such a forward to a sink that
   does not read holds worker exit for up to its bound, as any guarded send
   does.
-- **Breaking:** `metrics::park_abandon::SLOT_RECYCLED` is 12 and
-  `INSTALL_FAILED` 13, after the removal of `DIRECT_ECHO`.
 - **Breaking:** on io_uring, every plaintext connection, accepted or from
   `connect` or `connect_unix`, receives directly into its accumulator (see
   Added), and no option gives it the provided-buffer ring. On such a
@@ -1431,11 +1411,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   before it are queued or buffered, the connection stays open until they
   have been read, and a reset is then reported to the read as an error. A
   poll that cannot be submitted is submitted again before the worker next
-  waits for completions, unless the connection is being parked; a peek, once
+  waits for completions; a peek, once
   nothing is buffered or in flight. A FIN closes the connection even when
-  the task only sends. With `unstable-accept`, a park (`offer_for_park`) cancels the connection's
-  receive and poll before it moves the socket; the adopting worker arms the
-  poll, and the reader's next parked read arms a receive.
+  the task only sends.
 - ringline-http's HTTP/2 connection reads with `with_data` on every backend,
   which a plaintext connection (`H2AsyncConn::from_conn` over `connect`)
   needs. Over TLS it copies as many bytes as before and allocates less.
@@ -1701,6 +1679,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Removed
 
+- Park and adopt, which moved an established connection to another worker in
+  merged accept mode: `offer_for_park` on `Connection`, `SendHalf` and
+  `RecvHalf`, `AsyncEventHandler::on_adopt`, `ParkState`, the
+  `ringline/park_abandoned`, `ringline/park_diag` and `ringline/park_drain_us`
+  metrics (`metrics::park_abandon`, `park_diag`, `park_drain_us`), and the
+  `park_started`, `park_completed` and `adopted` ops of
+  `ringline/connections`. No release shipped them: they were added during 0.7
+  development, and no `v*` tag, 0.6.12 included, has any of them, so nothing
+  changes for a 0.6 user. A caller
+  tracking `main` removes its `offer_for_park` calls and its `on_adopt`
+  implementation. The `connections` ops added since 0.6.12 have new slot
+  numbers: `accept_table_full` 2, `accept_register_failed` 3,
+  `accept_queue_full` 4, `shutdown_failed` 5, `accept_error_backoff` 6,
+  `acceptor_stopped` 7, `tls_handshake_timeout` 8. Merged accept mode, tier 1
+  placement and `Runtime::set_worker_accepting` stay
+  (`docs/park-abandonment-design.md`).
 - **Breaking:** io_uring: `send_chain` on `Connection` and `SendHalf`
   (`send_chain` and `send_chain_nowait` on `ConnCtx` in 0.6), its builders
   `SendChainBuilder` and `ChainPartsBuilder`, and
@@ -1715,8 +1709,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   the first parts before a later one is refused. A chain part's
   `MSG_WAITALL` send held an io-wq thread while it waited on a half-closed
   peer; no send does that now.
-- **Breaking:** `metrics::park_abandon::CHAIN` and the `chain` op of
-  `ringline/park_abandoned`. Slots 8 to 11 are unused.
 
 - **Breaking:** `fs::read` and `fs::write`, which took a raw pointer
   (#825). Use `fs::read_into` and `fs::write_from` (see Changed).
@@ -1753,7 +1745,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   again. A task that closes a connection it does not otherwise own needs the
   `SendHalf`. `peer_addr`, `tls_info`, `listener`, `is_outbound` and
   `is_recv_direct` have to be read from the `Connection` before it goes to a
-  protocol client, and with `unstable-accept`, `offer_for_park` cannot be called on one a client holds.
+  protocol client.
   Design:
   `docs/public-context-types-design.md`.
 - **Breaking:** `Connection::cancel` and `ConnCtx::cancel`. Neither had a
@@ -1830,13 +1822,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   into the caller's buffer, which on mio is one copy more than the sink.
   On io_uring every replacement for `run_direct_echo` wakes a task per
   receive.
-- **Breaking:** `metrics::park_abandon::DIRECT_ECHO` and the `direct_echo`
-  op of `ringline/park_abandoned`.
-- **Breaking:** `metrics::park_abandon::FORWARD_WRITE` and the
-  `forward_write` op of `ringline/park_abandoned`. Slot 8 is unused.
-- **Breaking:** `metrics::park_abandon::TLS_SESSION` and the `tls_session`
-  op of `ringline/park_abandoned`, which counted parks refused for a TLS
-  connection. Slot 5 is unused.
 - **Breaking:** the client methods that read a value from provided-buffer
   segments, which a plaintext connection no longer has:
   ringline-redis `Client::get_stream` and `Pool::get_stream` (and
@@ -2360,7 +2345,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   send-recv paradigms audit
   (`docs/journal/2026-11-send-recv-paradigms-audit.md`, F27 and F28).
 - io_uring: a worker that stops on an error or a panic, and whose exit drain
-  then panics, closes the fds its multishot accept, or a park's install,
+  then panics, closes the fds its multishot accept
   delivered but it never handled. They are ordinary descriptors the kernel
   installed when the operation completed, which closing the ring leaves
   open, so the peer saw neither a reply nor a close. Seen as `Hung` in
@@ -2374,12 +2359,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   its client saw neither a reply nor a close. A `std` receiver drops what is
   queued with itself (#780). The acceptor, while every worker's queue is
   full, retries the queues every millisecond instead of waiting in a select.
-- io_uring: the worker's exit drain closes the fd carried by a park's
-  `FixedFdInstall` CQE. Before, the drain had no arm for it, and the fd of an
-  install whose CQE reached the drain (after a panic in a handler earlier in
-  the same batch, or when the loop stopped on an error with the install still
-  queued) stayed open for the rest of the process, holding the socket open
-  past the connection's Close (#800).
 - mio, TLS: `finish_close` sends no close_notify once a write shutdown has
   been requested, as the io_uring close paths do. The alert was encrypted
   and written to a socket whose write side was shut, where `EPIPE` discarded
@@ -2455,15 +2434,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   stopping after 1 MiB. So bytes the peer sent before it reset reach the
   reader first. Found by the send-recv paradigms audit
   (`docs/journal/2026-11-send-recv-paradigms-audit.md`, F3).
-- io_uring, merged accept mode: a park install CQE for a slot's previous
-  occupant no longer takes the current occupant's park. `handle_park_install`
-  checked the generation after it had taken the slot's `park_in_flight`
-  entry and, with no entry, abandoned the slot's park drain, so a stale CQE
-  could end a park the next occupant had begun; it now checks the generation
-  first and touches nothing of a recycled slot but the fd it carries. A slot
-  release also clears its `park_in_flight` entry, which nothing cleared
-  before. Audit finding F10 of
-  `docs/journal/2026-11-connection-close-audit.md`.
 
 - TLS, unbuffered engine (the default): a receive error now sends the fatal
   alert rustls generated for it before the connection closes, on both
@@ -2795,16 +2765,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `ringline-memcache` `set_with_guard`) record a `CommandResult` when the
   send fails, the read fails, or the server replies with an error. They
   recorded none.
-- io_uring, with `unstable-accept`: a park offer made while the connection holds request bytes the
-  handler has not read, or from inside one of its reader callbacks, is
-  ignored. Such an offer stayed set, so once the handler read the request
-  nothing refused the park. A handler that then awaited something other than
-  the connection (a backend call, for example) could be parked mid-request,
-  and the request got no reply. Offer outside reader callbacks, after the
-  response is queued. A connection whose next request has always arrived by
-  the time the handler offers is not parked.
-  `metrics::park_diag::OFFER_DECLINED` counts ignored offers. Found by
-  reading the code; not observed. Park (#443) is not in a release. (#669)
 - `ringline-memcache`: a client built with `with_metrics()` and no
   `on_result` callback records the latency of `fire_*`/`recv` operations.
   It read the clock only when a callback was set, so those operations
@@ -2960,9 +2920,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   whose connection's task ended, saw no EOF until that request ended. The
   close now hard-links a `shutdown(SHUT_RDWR)` ahead of the `Close`. The
   kernel runs that shutdown on an io-wq thread, so a worker that closes many
-  connections runs more io-wq threads. A connection parked onto another
-  worker is closed without the shutdown, and so are the connections a
-  worker closes when it exits (#581).
+  connections runs more io-wq threads. The connections a
+  worker closes when it exits are closed without the shutdown (#581).
 
 - A connection's task is dropped outside any task poll when the connection
   closes, and several futures it owned released nothing there:
@@ -3176,14 +3135,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   which one a caller sees is a race. This is what made #518 read as a send
   resolving on a live connection (#518).
 
-- io_uring: every event-loop iteration scanned all `max_connections` park
-  drain slots, whether or not any connection was parking. The early return
-  tested `park_drain.is_empty()` on a vector sized to `max_connections`,
-  which is never empty. At the default of 16,000 this was 37% of a client
-  worker's cycles at 64 connections and 100K req/s, and doubled cycles per
-  request at pipeline depth 1. The drive now visits a list of the
-  connections with a drain outstanding, so its cost follows the number of
-  parks in progress. Introduced in #483; not in a release. (#514)
 
 - io_uring: a TLS `send`, `send_nowait` or `send_parts` that ran out of
   send pool partway through encryption corrupted the connection. Slots were

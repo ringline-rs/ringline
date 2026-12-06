@@ -9,9 +9,6 @@
 ```compile_fail,E0432
 use ringline::AcceptMode;
 ```
-```compile_fail,E0432
-use ringline::ParkState;
-```
 ```compile_fail,E0603
 use ringline::config::AcceptMode;
 ```
@@ -23,26 +20,6 @@ fn f(b: ringline::ConfigBuilder) -> ringline::ConfigBuilder {
 ```compile_fail,E0599
 fn f(r: &ringline::Runtime) {
     let _ = r.set_worker_accepting(0, false);
-}
-```
-```compile_fail,E0599
-fn f(c: &ringline::Connection) {
-    c.offer_for_park(None);
-}
-```
-```compile_fail,E0599
-fn f(h: &ringline::RecvHalf) {
-    h.offer_for_park(None);
-}
-```
-```compile_fail,E0599
-fn f(h: &ringline::SendHalf) {
-    h.offer_for_park(None);
-}
-```
-```compile_fail,E0599
-fn f<H: ringline::AsyncEventHandler>() {
-    let _ = H::on_adopt;
 }
 ```
 "#

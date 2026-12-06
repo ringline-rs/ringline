@@ -399,9 +399,9 @@ No receive is armed on the hangup path, so the accumulator does not take
 more than a parked read would. A poll or peek that cannot be pushed is
 counted (`ring::RECV_ARM_FAILURES`). A poll goes on
 `Driver::hangup_poll_retries`, and `retry_hangup_polls`, which runs before
-each wait for completions, submits it again while no park is pending. A
+each wait for completions, submits it again. A
 peek goes on `hangup_rechecks`, and `recheck_hangups` submits it once
-nothing is buffered, armed or parking. A receive that cannot be pushed is
+nothing is buffered or armed. A receive that cannot be pushed is
 counted the same way and closes nothing (#830): its buffer goes back to the
 accumulator or the TLS engine, the reader stays parked, and the connection
 goes on `Driver::recv_arm_retries`, which `retry_recv_arms` arms after each
@@ -648,26 +648,16 @@ closed if the cap is exceeded").
 
 `try_finalize_close` submits no cancel for a receive. The direct receive is
 ended by the close's lead: `shutdown` before 6.13,
-`ASYNC_CANCEL` of every request on the fixed file from 6.13. A handed-off
-socket (park, below) is the only case that closes without a lead, and a
-park ends the receive and the hangup poll before the hand-off. The buffer stays in its slab entry
+`ASYNC_CANCEL` of every request on the fixed file from 6.13. The buffer stays in its slab entry
 until the receive's completion. If that completion arrives after the slot
 holds another connection, the generation check treats it as stale.
 
-### Park
+### Park (removed)
 
-A park (`offer_for_park`, merged accept mode) moves an accepted connection's
-socket to another worker. On a direct connection `begin_park` cancels the
-direct receive of a parked read, if one is in flight (its user_data carries
-the `direct_recvs` index, kept in `ConnectionState::recv_direct_slot`), and
-the hangup poll. The install waits until neither is armed
-(`drive_park_drains`), and `arm_direct_recv_or_close` refuses to arm while a
-park is pending (`Driver::park_pending`), so a reader that polls again in
-that time stays parked with no receive. Bytes received before the cancel
-withdraw the offer. The adopting worker arms the hangup poll when it
-installs the connection, and its reader arms a receive when it parks. An
-abandoned park arms the hangup poll again and wakes the reader
-(`rearm_direct_after_park`).
+Park (`offer_for_park`, merged accept mode), which moved an accepted
+connection's socket to another worker, was removed on 2026-12-05 (RINGLINE-52;
+`docs/park-abandonment-design.md`). Decision 17 below records how it carried a
+direct connection while it existed.
 
 ### Worker exit
 
@@ -905,7 +895,8 @@ Made by the owner on 2026-10-22 and 2026-10-23:
     `set_recv_sink` on both backends: after 15 no io_uring connection
     receives through the path they read, except a TLS one, where they did
     nothing.
-17. Park carries a direct connection, instead of refusing it.
+17. Park carries a direct connection, instead of refusing it. (Park was
+    removed on 2026-12-05, RINGLINE-52.)
 
 Open: whether the scanner PRs in `resp-proto` and `memcache-proto` are
 closed or merged without a release.

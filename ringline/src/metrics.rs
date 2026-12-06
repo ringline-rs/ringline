@@ -12,7 +12,7 @@ use metriken::{Gauge, ShardedCounterGroup, metric};
     name = "ringline/connections",
     description = "Connection lifecycle counters"
 )]
-pub static CONNECTIONS: ShardedCounterGroup = ShardedCounterGroup::new(12);
+pub static CONNECTIONS: ShardedCounterGroup = ShardedCounterGroup::new(9);
 
 #[metric(name = "ringline/bytes", description = "Byte transfer counters")]
 pub static BYTES: ShardedCounterGroup = ShardedCounterGroup::new(2);
@@ -40,18 +40,6 @@ pub static RECV_DIRECT: ShardedCounterGroup = ShardedCounterGroup::new(recv_dire
 #[metric(name = "ringline/udp", description = "UDP counters")]
 pub static UDP: ShardedCounterGroup = ShardedCounterGroup::new(5);
 
-/// Why a started park did not complete (tier 3, #443).
-///
-/// `park_started` minus `park_completed` is a large number under load — a rate
-/// sweep measured ~100% completion while the worker had headroom and ~1.6% once
-/// it was CPU-saturated — and those two counters cannot say which gate closed.
-/// One op per reason turns that gap into a named cause.
-#[metric(
-    name = "ringline/park_abandoned",
-    description = "Started parks that did not complete, by reason"
-)]
-pub static PARK_ABANDONED: ShardedCounterGroup = ShardedCounterGroup::new(park_abandon::COUNT);
-
 /// Receive arrival log lookups and merges (`docs/recv-arrival-times-design.md`).
 #[metric(
     name = "ringline/recv_arrival",
@@ -71,9 +59,7 @@ pub static RECV_ARRIVAL: ShardedCounterGroup = ShardedCounterGroup::new(recv_arr
 /// closes it; on io_uring a connection whose Close has not completed when
 /// the worker's 10 s shutdown bound runs out is not: one holding a zero-copy
 /// entry whose notification has not landed (#607), or one whose Close the
-/// ring refused on every pass of the exit drain (#787). A parked
-/// connection is decremented on the worker it leaves and incremented again
-/// on the worker that adopts it.
+/// ring refused on every pass of the exit drain (#787).
 #[metric(
     name = "ringline/connections/active",
     description = "Established connections not yet torn down"
@@ -81,8 +67,8 @@ pub static RECV_ARRIVAL: ShardedCounterGroup = ShardedCounterGroup::new(recv_arr
 pub static CONNECTIONS_ACTIVE: Gauge = Gauge::new();
 
 /// io_uring: what the ring refused and a worker is waiting to retry, summed
-/// over workers: stream sends and receive arms on retry lists, hangup polls
-/// whose connection has no park pending, UDP re-arms, merged accept arms,
+/// over workers: stream sends and receive arms on retry lists, hangup polls,
+/// UDP re-arms, merged accept arms,
 /// fs, direct I/O and NVMe commands queued for a push,
 /// and one per worker whose last submit left SQEs queued (refused, or only
 /// some submitted). Nonzero while the kernel refuses submissions; each worker withdraws its share when it exits.
@@ -117,70 +103,51 @@ pub static FIXED_BUFFER_SENDS_BASE_PAGES: Gauge = Gauge::new();
 /// Counter slot indices for connection metrics.
 pub mod conn {
     /// Inbound connections that became established: a plaintext accept, or a
-    /// TLS handshake that completed. Outbound connections are not counted. A
-    /// parked connection counts again on the worker that adopts it
-    /// (`ADOPTED` counts those adoptions).
+    /// TLS handshake that completed. Outbound connections are not counted.
     pub const ACCEPTED: usize = 0;
     /// Teardowns of established connections, accepted or outbound. A failed
     /// connect or TLS handshake is not a close; a connection still open when
     /// its worker exits is counted as the worker closes it, with the same
-    /// io_uring exception as the gauge. A parked
-    /// connection counts as a close on the worker it leaves. Same rule on
-    /// both backends;
+    /// io_uring exception as the gauge. Same rule on both backends;
     /// `CONNECTIONS_ACTIVE` decrements under the same conditions.
     pub const CLOSED: usize = 1;
-    /// Parks this worker started (tier 3, #443) — an imbalance it tried to
-    /// repair by moving a connection to a less loaded worker.
-    pub const PARK_STARTED: usize = 2;
-    /// Parks that completed: the connection left this worker.
-    ///
-    /// Reported separately from `PARK_STARTED` because the difference is the
-    /// interesting number. A park is abandoned whenever quiesce breaks across
-    /// the fd-recovery round trip, so a large gap means the policy is picking
-    /// connections that will not hold still, not that the mechanism is
-    /// broken.
-    pub const PARK_COMPLETED: usize = 3;
-    /// Connections adopted from another worker.
-    pub const ADOPTED: usize = 4;
     /// Accepted connections closed before reaching a handler because the
     /// worker's connection table was full (`ConfigBuilder::max_connections`).
-    /// A connection adopted from another worker is not counted here.
-    pub const ACCEPT_TABLE_FULL: usize = 5;
+    pub const ACCEPT_TABLE_FULL: usize = 2;
     /// Accepted connections closed before reaching a handler because the
     /// worker could not register the socket (the io_uring fixed-file table,
-    /// or the mio poll). A connection adopted from another worker is not
-    /// counted here.
-    pub const ACCEPT_REGISTER_FAILED: usize = 6;
+    /// or the mio poll).
+    pub const ACCEPT_REGISTER_FAILED: usize = 3;
     /// The acceptor thread found every live worker's accept queue full
     /// (`ConfigBuilder::accept_queue_capacity`) and held a connection until
     /// one had room. Counted when the wait starts and once per 100 ms of it, so
     /// a wait that does not end counts 10 per second. While it waits,
     /// connections stay in the kernel's listen queue.
-    pub const ACCEPT_QUEUE_FULL: usize = 7;
+    pub const ACCEPT_QUEUE_FULL: usize = 4;
     /// A `shutdown_write` whose `shutdown(SHUT_WR)` failed at the socket:
     /// the Shutdown SQE's CQE on io_uring, the call's result on mio. Usually
     /// `ENOTCONN`: the socket is already in `TCP_CLOSE`, after a reset or a
     /// retransmission timeout.
     /// Nothing else changes: the write half stays `Shutdown`, and on
     /// io_uring the Close it held goes ahead.
-    pub const SHUTDOWN_FAILED: usize = 8;
+    pub const SHUTDOWN_FAILED: usize = 5;
     /// An `accept` on the acceptor thread, or a worker's multishot accept in
     /// merged accept mode, failed with an error that does not end the
     /// listener and is not retried at once (`EMFILE`, `ENFILE`, `ENOBUFS`,
     /// `ENOMEM`, or an errno ringline does not classify). The acceptor
     /// waits 10 ms and accepts again; the worker re-arms the accept after
     /// 10 ms.
-    pub const ACCEPT_ERROR_BACKOFF: usize = 9;
+    pub const ACCEPT_ERROR_BACKOFF: usize = 6;
     /// An acceptor thread stopped because its listening socket can no longer
     /// accept (`EBADF`, `ENOTSOCK`, `EINVAL` outside shutdown). Its listener
     /// accepts nothing afterwards; the error is also logged at `error`. In
     /// merged accept mode, a worker's multishot accept on one listener
     /// stopped outside shutdown for the same errors or `ECANCELED`; that
     /// worker accepts nothing more on that listener, and nothing is logged.
-    pub const ACCEPTOR_STOPPED: usize = 10;
+    pub const ACCEPTOR_STOPPED: usize = 7;
     /// TLS connections, inbound or outbound, closed because their handshake
     /// had not completed within `ConfigBuilder::tls_handshake_timeout`.
-    pub const TLS_HANDSHAKE_TIMEOUT: usize = 11;
+    pub const TLS_HANDSHAKE_TIMEOUT: usize = 8;
 }
 
 /// Completions processed, split by `OpTag`.
@@ -201,141 +168,6 @@ pub mod conn {
     description = "Completions processed, by operation tag"
 )]
 pub static CQE_BY_TAG: ShardedCounterGroup = ShardedCounterGroup::new(cqe_tag::COUNT);
-
-#[metric(
-    name = "ringline/park_diag",
-    description = "Park mechanism diagnostics: did the cancel happen, did the suppression hold"
-)]
-pub static PARK_DIAG: ShardedCounterGroup = ShardedCounterGroup::new(park_diag::COUNT);
-
-#[metric(
-    name = "ringline/park_drain_us",
-    description = "How long a park drain waited before its install went out, bucketed"
-)]
-pub static PARK_DRAIN_US: ShardedCounterGroup = ShardedCounterGroup::new(park_drain_us::COUNT);
-
-/// Wall-clock buckets for a completed park drain, in microseconds.
-///
-/// Bucketed counter slots rather than a metriken histogram on purpose:
-/// `runtime_metrics.rs` skips histograms when it walks the registry, so a
-/// histogram would dump nothing and the measurement would silently not exist.
-///
-/// Wall time rather than ticks, because the question is where 9 ms of p99 went.
-/// Park takes p50 down 43% and p99 up 4x (2.9 ms -> 12 ms), and 230 drains over
-/// 58 s stalling one of 256 connections cannot account for that on their own — so
-/// either drains are individually long, or the tail comes from somewhere the
-/// drain merely triggers. These buckets tell those apart; a tick count could not,
-/// since an event-loop iteration under saturation has no fixed duration.
-pub mod park_drain_us {
-    /// Under 100 us — the drain is not where the tail comes from.
-    pub const LT_100: usize = 0;
-    pub const LT_250: usize = 1;
-    pub const LT_500: usize = 2;
-    pub const LT_1MS: usize = 3;
-    pub const LT_2MS: usize = 4;
-    pub const LT_5MS: usize = 5;
-    pub const LT_10MS: usize = 6;
-    /// 10 ms or more — one drain this long would explain the p99 by itself.
-    pub const GE_10MS: usize = 7;
-
-    /// Number of buckets.
-    pub const COUNT: usize = 8;
-
-    /// The bucket an elapsed drain belongs in.
-    pub fn bucket(micros: u64) -> usize {
-        match micros {
-            0..=99 => LT_100,
-            100..=249 => LT_250,
-            250..=499 => LT_500,
-            500..=999 => LT_1MS,
-            1_000..=1_999 => LT_2MS,
-            2_000..=4_999 => LT_5MS,
-            5_000..=9_999 => LT_10MS,
-            _ => GE_10MS,
-        }
-    }
-}
-
-/// Park diagnostic counters.
-///
-/// The first slots show whether `begin_park` submits a cancel and whether an
-/// arrival withdraws an offer while the connection drains
-/// (`docs/journal/2026-09-two-phase-park.md`). Slot 2 is unused.
-///
-/// `OFFER_DECLINED` counts `offer_for_park` calls declined because bytes were
-/// unread or the connection's reader callback was the innermost one running
-/// (#669).
-pub mod park_diag {
-    /// `begin_park` submitted a cancel, because a receive or the hangup poll
-    /// was armed.
-    pub const CANCEL_SUBMITTED: usize = 0;
-    /// `begin_park` started a park with no cancel, because neither a receive
-    /// nor the hangup poll was armed.
-    pub const CANCEL_ABSENT: usize = 1;
-    // Slot 2 is unused.
-    /// An offer was withdrawn while the connection was marked draining — data
-    /// reached it despite the cancel. If this tracks `not_offered`, the cancel
-    /// is not stopping delivery and the premise is wrong at the root.
-    pub const WITHDRAW_WHILE_DRAINING: usize = 3;
-
-    /// The install went out after a drain, which is the path phase 2 added.
-    pub const INSTALL_AFTER_DRAIN: usize = 4;
-    /// A drain ran out of ticks waiting for the handler to re-offer, so the
-    /// connection got its recv back instead of waiting forever.
-    pub const DRAIN_TIMEOUT: usize = 5;
-    /// A drain was dropped because the slot had been recycled under it.
-    pub const DRAIN_STALE: usize = 6;
-
-    /// `offer_for_park` was ignored: the connection held unread bytes, or its
-    /// reader callback was the innermost one running. A handler whose offers
-    /// all land here is never parked.
-    pub const OFFER_DECLINED: usize = 7;
-
-    /// Number of slots.
-    pub const COUNT: usize = 8;
-}
-
-/// Counter slot indices for park-abandonment reasons.
-///
-/// One slot per `ParkBlocker`, plus the two failures that are not blockers.
-/// Slots 2, 5, 8, 10 and 11 are unused.
-/// Nothing is collapsed: an earlier version grouped the variants believed
-/// unreachable at the install re-check into a single `other_blocker`, and that
-/// slot then absorbed 97.8% of abandonments (18,844 of 19,268 in a saturated
-/// run) -- the collapse hid the entire answer behind an assumption. A slot that
-/// reads zero forever costs nothing; a slot that hides a cause costs a wrong
-/// conclusion.
-pub mod park_abandon {
-    /// Not an established, open connection any more.
-    pub const NOT_OPEN: usize = 0;
-    /// Bytes arrived and were not consumed.
-    pub const DATA_PENDING: usize = 1;
-    // Slot 2 has no blocker.
-    /// An outbound connection, which park does not move.
-    pub const OUTBOUND: usize = 3;
-    /// The handler's offer is no longer standing. The offer is withdrawn the
-    /// moment bytes arrive and is *not* restored when the handler consumes
-    /// them, so this can hold while the connection is otherwise quiescent.
-    pub const NOT_OFFERED: usize = 4;
-    // Slot 5 has no blocker.
-    /// Teardown was requested across the round trip.
-    pub const CLOSING: usize = 6;
-    /// Queued or in-flight sends hold this worker's pool slots.
-    pub const SENDS: usize = 7;
-    // Slots 8 to 11 have no blocker.
-    /// The slot was recycled while the install was in flight.
-    pub const SLOT_RECYCLED: usize = 12;
-    /// The `FixedFdInstall` failed.
-    pub const INSTALL_FAILED: usize = 13;
-    /// A receive, a hangup poll or a hangup peek was armed when the install
-    /// completed. Arms are refused while a park is pending, so this counts
-    /// a path that armed one anyway.
-    pub const RECEIVE_ARMED: usize = 14;
-
-    /// Number of slots. Sizing the group from this keeps the width and the
-    /// range check from drifting apart.
-    pub const COUNT: usize = 15;
-}
 
 /// Counter slot indices for byte metrics.
 pub mod bytes {
@@ -541,9 +373,6 @@ pub fn init_metadata() {
     RECV_RING.insert_metadata(recv_ring::BYTES_COPIED, "op".into(), "bytes_copied".into());
     CONNECTIONS.insert_metadata(conn::ACCEPTED, "op".into(), "accepted".into());
     CONNECTIONS.insert_metadata(conn::CLOSED, "op".into(), "closed".into());
-    CONNECTIONS.insert_metadata(conn::PARK_STARTED, "op".into(), "park_started".into());
-    CONNECTIONS.insert_metadata(conn::PARK_COMPLETED, "op".into(), "park_completed".into());
-    CONNECTIONS.insert_metadata(conn::ADOPTED, "op".into(), "adopted".into());
     CONNECTIONS.insert_metadata(
         conn::ACCEPT_TABLE_FULL,
         "op".into(),
@@ -576,75 +405,8 @@ pub fn init_metadata() {
         "tls_handshake_timeout".into(),
     );
 
-    PARK_DRAIN_US.insert_metadata(park_drain_us::LT_100, "op".into(), "lt_100us".into());
-    PARK_DRAIN_US.insert_metadata(park_drain_us::LT_250, "op".into(), "lt_250us".into());
-    PARK_DRAIN_US.insert_metadata(park_drain_us::LT_500, "op".into(), "lt_500us".into());
-    PARK_DRAIN_US.insert_metadata(park_drain_us::LT_1MS, "op".into(), "lt_1ms".into());
-    PARK_DRAIN_US.insert_metadata(park_drain_us::LT_2MS, "op".into(), "lt_2ms".into());
-    PARK_DRAIN_US.insert_metadata(park_drain_us::LT_5MS, "op".into(), "lt_5ms".into());
-    PARK_DRAIN_US.insert_metadata(park_drain_us::LT_10MS, "op".into(), "lt_10ms".into());
-    PARK_DRAIN_US.insert_metadata(park_drain_us::GE_10MS, "op".into(), "ge_10ms".into());
-
-    PARK_DIAG.insert_metadata(
-        park_diag::CANCEL_SUBMITTED,
-        "op".into(),
-        "cancel_submitted".into(),
-    );
-    PARK_DIAG.insert_metadata(
-        park_diag::CANCEL_ABSENT,
-        "op".into(),
-        "cancel_absent".into(),
-    );
-    PARK_DIAG.insert_metadata(
-        park_diag::WITHDRAW_WHILE_DRAINING,
-        "op".into(),
-        "withdraw_while_draining".into(),
-    );
-    PARK_DIAG.insert_metadata(
-        park_diag::INSTALL_AFTER_DRAIN,
-        "op".into(),
-        "install_after_drain".into(),
-    );
-    PARK_DIAG.insert_metadata(
-        park_diag::DRAIN_TIMEOUT,
-        "op".into(),
-        "drain_timeout".into(),
-    );
-    PARK_DIAG.insert_metadata(park_diag::DRAIN_STALE, "op".into(), "drain_stale".into());
-    PARK_DIAG.insert_metadata(
-        park_diag::OFFER_DECLINED,
-        "op".into(),
-        "offer_declined".into(),
-    );
-
     RECV_ARRIVAL.insert_metadata(recv_arrival::CLAMPED, "op".into(), "clamped".into());
     RECV_ARRIVAL.insert_metadata(recv_arrival::MERGED, "op".into(), "merged".into());
-
-    PARK_ABANDONED.insert_metadata(park_abandon::NOT_OPEN, "op".into(), "not_open".into());
-    PARK_ABANDONED.insert_metadata(
-        park_abandon::DATA_PENDING,
-        "op".into(),
-        "data_pending".into(),
-    );
-    PARK_ABANDONED.insert_metadata(park_abandon::OUTBOUND, "op".into(), "outbound".into());
-    PARK_ABANDONED.insert_metadata(park_abandon::NOT_OFFERED, "op".into(), "not_offered".into());
-    PARK_ABANDONED.insert_metadata(park_abandon::CLOSING, "op".into(), "closing".into());
-    PARK_ABANDONED.insert_metadata(park_abandon::SENDS, "op".into(), "sends".into());
-    PARK_ABANDONED.insert_metadata(
-        park_abandon::SLOT_RECYCLED,
-        "op".into(),
-        "slot_recycled".into(),
-    );
-    PARK_ABANDONED.insert_metadata(
-        park_abandon::INSTALL_FAILED,
-        "op".into(),
-        "install_failed".into(),
-    );
-    PARK_ABANDONED.insert_metadata(
-        park_abandon::RECEIVE_ARMED,
-        "op".into(),
-        "receive_armed".into(),
-    );
 
     BYTES.insert_metadata(bytes::RECEIVED, "op".into(), "received".into());
     BYTES.insert_metadata(bytes::SENT, "op".into(), "sent".into());
@@ -743,9 +505,6 @@ mod tests {
         let mut idx = [
             conn::ACCEPTED,
             conn::CLOSED,
-            conn::PARK_STARTED,
-            conn::PARK_COMPLETED,
-            conn::ADOPTED,
             conn::ACCEPT_TABLE_FULL,
             conn::ACCEPT_REGISTER_FAILED,
             conn::ACCEPT_QUEUE_FULL,
@@ -772,9 +531,6 @@ mod tests {
         for idx in [
             conn::ACCEPTED,
             conn::CLOSED,
-            conn::PARK_STARTED,
-            conn::PARK_COMPLETED,
-            conn::ADOPTED,
             conn::ACCEPT_TABLE_FULL,
             conn::ACCEPT_REGISTER_FAILED,
             conn::ACCEPT_QUEUE_FULL,
@@ -867,34 +623,6 @@ mod tests {
 }
 
 #[cfg(test)]
-mod park_drain_bucket_tests {
-    use super::park_drain_us as pd;
-
-    /// Boundaries, because an off-by-one here silently misattributes the tail —
-    /// the whole point is telling "drains are sub-millisecond" from "a drain is
-    /// the 9 ms".
-    #[test]
-    fn buckets_split_where_they_say_they_do() {
-        assert_eq!(pd::bucket(0), pd::LT_100);
-        assert_eq!(pd::bucket(99), pd::LT_100);
-        assert_eq!(pd::bucket(100), pd::LT_250);
-        assert_eq!(pd::bucket(249), pd::LT_250);
-        assert_eq!(pd::bucket(250), pd::LT_500);
-        assert_eq!(pd::bucket(999), pd::LT_1MS);
-        assert_eq!(pd::bucket(1_000), pd::LT_2MS);
-        assert_eq!(pd::bucket(4_999), pd::LT_5MS);
-        assert_eq!(pd::bucket(5_000), pd::LT_10MS);
-        assert_eq!(pd::bucket(9_999), pd::LT_10MS);
-        assert_eq!(pd::bucket(10_000), pd::GE_10MS);
-        assert_eq!(pd::bucket(u64::MAX), pd::GE_10MS);
-        // every bucket in range
-        for us in [0u64, 100, 250, 500, 1_000, 2_000, 5_000, 10_000] {
-            assert!(pd::bucket(us) < pd::COUNT);
-        }
-    }
-}
-
-#[cfg(test)]
 mod cqe_tag_tests {
     use super::cqe_tag;
     use crate::completion::OpTag;
@@ -929,7 +657,7 @@ mod cqe_tag_tests {
     /// which gaps we expect, rather than letting an unnoticed new one look
     /// normal — an unregistered slot reads as a counter stuck at zero.
     ///
-    /// Slots 0, 1, 9, 11, 12, 20, 25 to 30 have no `OpTag` variant.
+    /// Slots 0, 1, 9, 11, 12, 20, 25 to 30 and 32 have no `OpTag` variant.
     #[test]
     fn expected_slots_are_unused() {
         let unused: Vec<usize> = (0..cqe_tag::COUNT)
@@ -937,7 +665,7 @@ mod cqe_tag_tests {
             .collect();
         assert_eq!(
             unused,
-            vec![0, 1, 9, 11, 12, 20, 25, 26, 27, 28, 29, 30],
+            vec![0, 1, 9, 11, 12, 20, 25, 26, 27, 28, 29, 30, 32],
             "unexpected unused CQE_BY_TAG slots"
         );
     }

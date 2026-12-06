@@ -381,7 +381,7 @@ does not switch a running binary to Mio.
 The 6.8 requirement comes from the facilities Ringline uses: worker exit
 resets a connection whose zero-copy send a non-reading peer holds by setting
 `SO_LINGER` on its fixed file through io_uring's setsockopt command (6.7), and
-park installs a fixed file back into the process with
+`send_buffer_size` installs a fixed file back into the process with
 `IORING_OP_FIXED_FD_INSTALL` (6.8); `SendMsgZc` and
 `IORING_SETUP_DEFER_TASKRUN` are 6.1; multishot receive, provided buffers, and
 `SINGLE_ISSUER` are 6.0. The floor is more useful to an operator than the

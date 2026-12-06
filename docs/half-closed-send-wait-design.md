@@ -3,7 +3,8 @@
 **Status:** implemented, for #605: `MSG_DONTWAIT` on every stream send, with ringline
 doing the waiting. It needed no raise of the kernel floor, which #605 had proposed
 taking to 6.8. The floor later moved to 6.8 for other reasons: worker exit's reset
-of a connection a zero-copy send holds (#607), and park.
+of a connection a zero-copy send holds (#607), and park (since removed;
+`send_buffer_size`'s fixed-file install now needs 6.8).
 
 ## Problem
 

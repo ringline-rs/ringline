@@ -1,6 +1,6 @@
 # 2026-09 — Two-phase park: induce quiescence instead of sampling for it
 
-- **Status:** open — phase 1 shipped and GO; phase 2 not started
+- **Status:** NO-GO — withdrawn 2026-12-05 with park's removal (RINGLINE-52). Phase 1 had shipped and was GO; phase 2 was never started
 - **Span:** Sep 2026 · follows #443 tier 3, #470, #477, #479
 
 ## Goal
@@ -197,3 +197,23 @@ a third change, unscoped here.
 
 Tier 4 shed remains the alternative for handlers that cannot park at all, and is
 still unimplemented.
+
+## Withdrawn (2026-12-05)
+
+Phase 2 (a busyness signal in the policy) was not started and will not be.
+Phase 1's code went with the rest of park.
+
+Park was removed from ringline on 2026-12-05 (RINGLINE-52), by the owner's
+decision, on the evidence in
+[park-abandonment-design.md](../park-abandonment-design.md), "Whether tier 3
+should carry its own weight". The mechanism converged a manufactured imbalance,
+but the cases where rebalancing matters (pipelined connections that are never
+quiescent, heterogeneous per-connection cost, a few expensive connections per
+worker) are ones park could not serve, and the case it did serve, a standing
+imbalance with no new arrivals, is one tier 1 placement prevents in a healthy
+merged-mode fleet and had to be manufactured to measure at all. Its code,
+counters, tests and `experiments/park-*.toml` specs were deleted; this entry is
+the record. Tier 1, steering, `AcceptMode` and listener handoff stay.
+
+**Reopen condition:** a real workload with a standing post-accept imbalance that
+tier 1 cannot fix, whose connections are idle enough to park.

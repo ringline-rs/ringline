@@ -353,8 +353,8 @@ pub(crate) trait DriverOps<'a> {
 /// Both drivers implement it (`backend::uring::conn_io`,
 /// `backend::portable::conn_io`), and shared code reaches the one this build
 /// runs through `backend::ActiveDriver`, so every call resolves statically.
-/// An operation only the io_uring driver has (the zero-copy forward, park
-/// offers, sealed TLS output, a provided-ring UDP buffer) is a no-op or
+/// An operation only the io_uring driver has (the zero-copy forward,
+/// sealed TLS output, a provided-ring UDP buffer) is a no-op or
 /// returns its idle value on the portable driver, as listed on each method.
 ///
 /// Shared code reaches two other parts of the drivers without this trait,
@@ -415,11 +415,6 @@ pub(crate) trait DriverIo {
     /// `close_connection`; the event loop's `drain_pending_closes` queues a
     /// TLS connection's close_notify once its sends have drained.
     fn close_graceful(&mut self, conn_index: u32);
-
-    /// Offer `conn_index`, whose generation the caller checked, for parking
-    /// on another worker. A no-op on the portable driver, which does not
-    /// park.
-    fn offer_for_park(&mut self, conn_index: u32, state: Option<crate::park::ParkState>);
 
     // ── sends ───────────────────────────────────────────────────────────
 
@@ -524,8 +519,7 @@ pub(crate) trait DriverIo {
 /// on each item.
 pub(crate) trait DriverLaunch {
     /// Whether `AcceptMode::Merged` takes effect: TCP listeners accept on the
-    /// worker rings, and accepted connections can be parked on another
-    /// worker. False on the portable driver, where a merged-mode config
+    /// worker rings. False on the portable driver, where a merged-mode config
     /// accepts as in pool mode.
     const MERGED_ACCEPT: bool;
 
@@ -558,14 +552,13 @@ pub(crate) trait DriverLaunch {
 
     /// Build worker `config`'s event loop. `wake` is the worker's
     /// `WakeSource` and the carrier other threads wake it through; each
-    /// driver uses the half it needs. The portable driver drops `park_rx`
-    /// and `region_rx`, which it never reads.
+    /// driver uses the half it needs. The portable driver drops `region_rx`,
+    /// which it never reads.
     #[allow(clippy::too_many_arguments)]
     fn new_event_loop<A: crate::runtime::handler::AsyncEventHandler>(
         config: &crate::config::Config,
         handler: A,
         accept_rx: Option<crate::handoff::Receiver<crate::acceptor::AcceptedConn>>,
-        park_rx: Option<crate::handoff::Receiver<crate::park::ParkedFd>>,
         wake: (crate::wakeup::WakeSource, crate::wakeup::WakeFd),
         shutdown_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
         resolve_rx: Option<crossbeam_channel::Receiver<crate::resolver::ResolveResponse>>,

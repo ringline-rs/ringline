@@ -80,7 +80,7 @@ level = "warn"
 check-cfg = ["cfg(has_io_uring)", "cfg(uring_engine_only)", "cfg(ringline_uring_backend)"]
 
 [dependencies]
-# `bench-server --accept-mode` and `--park` drive the unstable accept API. This
+# `bench-server --accept-mode` drives the unstable accept API. This
 # turns the feature on for every build that includes this crate, `--workspace`
 # among them; a selection that excludes this crate has it off.
 ringline = { workspace = true, features = ["unstable-accept"] }

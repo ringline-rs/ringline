@@ -1,6 +1,6 @@
 # 2026-09 — Tier 3 park: does it repair a standing imbalance?
 
-- **Status:** shipped — mechanism validated; policy metric measured as count-based (2026-09-26)
+- **Status:** NO-GO — park removed 2026-12-05 (RINGLINE-52). Earlier: shipped — mechanism validated; policy metric measured as count-based (2026-09-26)
 - **Span:** Sep 2026 · PRs #464–#469 (mechanism), #470 (rig +
   measurement)
 
@@ -221,3 +221,20 @@ workload shows misdirected parks. Revisit the ~4% penalty bound on a rig with a
 tighter noise floor — the saturated 8-worker regime here was 3.6% run-to-run
 against the 4-worker regime's 1.1%, so a smaller cost is not excluded, only
 unresolved.
+
+## Removed (2026-12-05)
+
+Park was removed from ringline on 2026-12-05 (RINGLINE-52), by the owner's
+decision, on the evidence in
+[park-abandonment-design.md](../park-abandonment-design.md), "Whether tier 3
+should carry its own weight". The mechanism converged a manufactured imbalance,
+but the cases where rebalancing matters (pipelined connections that are never
+quiescent, heterogeneous per-connection cost, a few expensive connections per
+worker) are ones park could not serve, and the case it did serve, a standing
+imbalance with no new arrivals, is one tier 1 placement prevents in a healthy
+merged-mode fleet and had to be manufactured to measure at all. Its code,
+counters, tests and `experiments/park-*.toml` specs were deleted; this entry is
+the record. Tier 1, steering, `AcceptMode` and listener handoff stay.
+
+**Reopen condition:** a real workload with a standing post-accept imbalance that
+tier 1 cannot fix, whose connections are idle enough to park.

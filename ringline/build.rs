@@ -34,7 +34,7 @@ fn main() {
 /// Check that the build host's kernel is 6.8+. Worker exit resets a
 /// connection whose zero-copy send a non-reading peer holds by setting
 /// `SO_LINGER` on its fixed file through io_uring's setsockopt command (6.7),
-/// and park returns a fixed file to the process with
+/// and `send_buffer_size` returns a fixed file to the process with
 /// `IORING_OP_FIXED_FD_INSTALL` (6.8). `IORING_SETUP_DEFER_TASKRUN` and
 /// `IORING_OP_SENDMSG_ZC` are 6.1; multishot recv, provided buffers and
 /// `SINGLE_ISSUER` are 6.0. Launch refuses a running kernel below 6.8 the

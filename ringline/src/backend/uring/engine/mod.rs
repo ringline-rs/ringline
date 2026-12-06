@@ -127,10 +127,6 @@ pub(crate) trait Engine: Sized {
     /// What goes ahead of a connection's `Close`.
     fn close_lead(&self) -> CloseLead;
 
-    /// Whether a registered file can be returned to the process's file
-    /// table (`FIXED_FD_INSTALL`), and so whether park (#443) is available.
-    fn supports_park(&self) -> bool;
-
     /// Test-only: post a completion with `user_data` and `result` as if an
     /// operation had completed. With `linked`, the next operation pushed is
     /// linked to it. Below Linux 6.10 only the next `inject` is, and a chain
