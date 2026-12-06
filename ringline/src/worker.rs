@@ -1676,7 +1676,6 @@ impl RinglineBuilder {
             |worker_id,
              config,
              accept_rx,
-             park_rx,
              eventfd,
              shutdown_flag,
              resolve_rx,
@@ -1695,7 +1694,6 @@ impl RinglineBuilder {
                     &config,
                     handler,
                     accept_rx,
-                    park_rx,
                     eventfd,
                     shutdown_flag,
                     resolve_rx,
@@ -1805,7 +1803,6 @@ impl RinglineBuilder {
                 usize,
                 Config,
                 Option<crate::handoff::Receiver<crate::acceptor::AcceptedConn>>,
-                Option<crate::handoff::Receiver<crate::park::ParkedFd>>,
                 (crate::wakeup::WakeSource, crate::wakeup::WakeFd),
                 Arc<AtomicBool>,
                 Option<crossbeam_channel::Receiver<crate::resolver::ResolveResponse>>,
@@ -1946,33 +1943,6 @@ impl RinglineBuilder {
         // a late wake cannot write into a reused fd number.
         let wake_keep_alive: crate::wakeup::WakeKeepAlive =
             worker_wake_handles.iter().cloned().collect();
-
-        // Park channels (tier 3, #443): a sibling of the accept channels so
-        // the mio backend, which has neither merged accept nor park, is not
-        // made to carry a variant it can never receive. Bounded for the same
-        // reason as the accept channels — a slow worker must apply
-        // backpressure rather than queue connections without limit.
-        //
-        // Created only for merged accept mode. A bounded channel allocates
-        // its capacity upfront, so building these unconditionally
-        // costs `workers * accept_queue_capacity * size_of::<ParkedFd>()` —
-        // hundreds of KiB per runtime at the default 1024 — in pool mode,
-        // which is the default and can never park.
-        let park_enabled = self.config.accept_mode == crate::accept::AcceptMode::Merged
-            && ActiveDriver::MERGED_ACCEPT;
-        let mut park_txs = Vec::new();
-        let mut park_rxs = Vec::new();
-        if park_enabled {
-            park_txs.reserve(num_threads);
-            park_rxs.reserve(num_threads);
-            for _ in 0..num_threads {
-                let (tx, rx) = crate::handoff::bounded::<crate::park::ParkedFd>(
-                    self.config.accept_queue_capacity,
-                );
-                park_txs.push(tx);
-                park_rxs.push(rx);
-            }
-        }
 
         let shutdown_flag = Arc::new(AtomicBool::new(false));
 
@@ -2173,18 +2143,6 @@ impl RinglineBuilder {
                     .zip(worker_wake_fds.iter().copied())
                     .collect();
             }
-            if worker_loads.is_some() {
-                config.peer_park = park_txs
-                    .iter()
-                    .cloned()
-                    .zip(worker_wake_fds.iter().copied())
-                    .collect();
-            }
-            let park_rx = if park_enabled {
-                Some(park_rxs.remove(0))
-            } else {
-                None
-            };
             let rx = worker_rxs.remove(0);
             // (`WakeSource` and the carrier other threads wake through: on
             // io_uring the eventfd the loop reads and a `WakeFd` on it; on
@@ -2288,7 +2246,6 @@ impl RinglineBuilder {
                             worker_id,
                             config,
                             accept_rx,
-                            park_rx,
                             eventfd,
                             worker_shutdown_flag,
                             worker_resolve_rx,
@@ -3112,7 +3069,6 @@ mod startup_gate_tests {
                     move |_,
                           _,
                           accept_rx,
-                          _,
                           _eventfd,
                           _,
                           _,
@@ -3183,7 +3139,7 @@ mod startup_gate_tests {
         let before = fd_count();
         for _ in 0..4 {
             let result = RinglineBuilder::new(one_worker_config()).launch_inner(
-                |_, _, _, _, _eventfd, _, _, _, _, _, _, _, _, _, _, _, startup_tx| {
+                |_, _, _, _eventfd, _, _, _, _, _, _, _, _, _, _, _, startup_tx| {
                     let _ = startup_tx.send(Err(crate::error::Error::Io(io::Error::other(
                         "injected worker startup failure",
                     ))));
@@ -3201,7 +3157,7 @@ mod startup_gate_tests {
     #[test]
     fn startup_returns_the_reported_error_after_rollback() {
         let result = RinglineBuilder::new(one_worker_config()).launch_inner(
-            |_, _, _, _, _eventfd, _, _, _, _, _, _, _, _, _, _, _, startup_tx| {
+            |_, _, _, _eventfd, _, _, _, _, _, _, _, _, _, _, _, startup_tx| {
                 let _ = startup_tx.send(Err(crate::error::Error::Io(io::Error::other(
                     "reported setup failure",
                 ))));
@@ -3224,7 +3180,7 @@ mod startup_gate_tests {
     #[test]
     fn worker_startup_panic_payload_is_preserved() {
         let result = RinglineBuilder::new(one_worker_config()).launch_inner(
-            |_, _, _, _, _eventfd, _, _, _, _, _, _, _, _, _, _, _, _| {
+            |_, _, _, _eventfd, _, _, _, _, _, _, _, _, _, _, _, _| {
                 panic!("injected bootstrap panic")
             },
         );
@@ -3244,7 +3200,7 @@ mod startup_gate_tests {
         let (go_tx, go_rx) = crossbeam_channel::bounded::<()>(1);
         let launched = RinglineBuilder::new(one_worker_config())
             .launch_inner(
-                move |_, _, _, _, _eventfd, _, _, _, _, _, _, _, _, _, _, _, startup_tx| {
+                move |_, _, _, _eventfd, _, _, _, _, _, _, _, _, _, _, _, startup_tx| {
                     let _ = startup_tx.send(Ok(()));
                     drop(startup_tx);
                     let _ = go_rx.recv();

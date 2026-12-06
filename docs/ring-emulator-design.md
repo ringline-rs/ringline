@@ -1,5 +1,9 @@
 # One driver: an io_uring engine and a userspace ring emulator
 
+Note (2026-12-05): park was removed (RINGLINE-52), with
+`Ring::submit_park_recv_cancel`, `Engine::supports_park` and the
+`ParkInstall` op.
+
 Note (2026-10-25): segmented recv and `forward_to` were removed.
 
 Note (2026-10-25): the TCP provided-buffer ring was removed, with
@@ -32,8 +36,7 @@ it:
   pool, and posts the completions the kernel would have posted.
 
 The driver sees the same completions from either engine. It asks the
-engine two capability questions (which close lead to use, and whether
-fds can be parked), as it asks the ring today. On macOS, and on a Linux
+engine which close lead to use, as it asks the ring today. On macOS, and on a Linux
 build with `force-mio`, ringline runs the io_uring driver on the
 emulator.
 
@@ -174,7 +177,7 @@ one engine call:
 |---|---|---|
 | `submit_and_wait_timeout(1, bound)` when nothing is runnable, or `submit_and_wait(1)` when nothing bounds the wait | `wait(Some(bound))`, `wait(None)` | Start queued work; block until a completion is ready or the bound passes. |
 | `submit_and_get_events()` when a task is runnable | `wait(Some(ZERO))` | Start queued work and collect what is ready, without blocking. The emulator polls readiness with a zero timeout here; otherwise it reproduces the worker starvation the comment above that call describes. |
-| `flush()` after the poll pass, and mid-batch | `submit()` | Start queued work: each readiness-driven op that is not linked behind an op still in flight (rule 4) makes its first attempt (rule 2; a multishot recv runs one capped pass), disk-pool ops are handed to the pool, and cancels, Close, Shutdown and ParkInstall run at once. Completions posted by any of these, and disk-pool results already on the channel (rule 5), become visible to the next `reap`. `submit` does not poll readiness and does not resume passes on the cap list. The kernel's `flush()` runs deferred task_work when the SQ is non-empty, including a capped receive's requeue and the recv completions of sockets that became readable. The driver needs neither for correctness: the next `wait` delivers both. |
+| `flush()` after the poll pass, and mid-batch | `submit()` | Start queued work: each readiness-driven op that is not linked behind an op still in flight (rule 4) makes its first attempt (rule 2; a multishot recv runs one capped pass), disk-pool ops are handed to the pool, and cancels, Close, Shutdown and SendBufInstall run at once. Completions posted by any of these, and disk-pool results already on the channel (rule 5), become visible to the next `reap`. `submit` does not poll readiness and does not resume passes on the cap list. The kernel's `flush()` runs deferred task_work when the SQ is non-empty, including a capped receive's requeue and the recv completions of sockets that became readable. The driver needs neither for correctness: the next `wait` delivers both. |
 
 The loop passes its own wake-up deadline (the next tick, the earliest timer,
 the earliest handshake, close or connect deadline, and the send backstop's
@@ -200,7 +203,6 @@ pub(crate) trait Engine {
 
     // Capabilities.
     fn close_lead(&self) -> CloseLead;
-    fn supports_park(&self) -> bool;
     fn incremental_buffers(&self) -> bool;
 
     // Test hooks.
@@ -318,8 +320,7 @@ conformance tests confirm against the real ring first.
 | CloseCancel, Cancel | ASYNC_CANCEL (by user_data; by fixed fd, all) | Exact 64-bit user_data match, or every pending request on the fixed slot. The cancelled request posts `-ECANCELED`; the cancel posts `0` or `-ENOENT`. | B |
 | EventFdRead | READ on the eventfd | The worker's wake fd (a pipe on macOS). Try at arm, then on readable. | A |
 | AcceptMulti | ACCEPT multishot | Try at arm, then on readable: `accept` (with `SOCK_NONBLOCK\|SOCK_CLOEXEC`, or `fcntl` after `accept` where `accept4` is missing) until `EAGAIN`, one CQE per fd with `F_MORE`. | B, P |
-| ParkInstall | FIXED_FD_INSTALL | `fcntl(F_DUPFD_CLOEXEC)` on the slot's fd; post the new fd. The kernel installs it close-on-exec, which #460 relies on. | A |
-| SendBufInstall | FIXED_FD_INSTALL | As ParkInstall; the driver reads `SO_SNDBUF` from the new fd and closes it. | A |
+| SendBufInstall | FIXED_FD_INSTALL | `fcntl(F_DUPFD_CLOEXEC)` on the slot's fd; post the new fd, close-on-exec as the kernel installs it. The driver reads `SO_SNDBUF` from it and closes it. | A |
 | PidfdPoll | POLL_ADD on a pidfd | On Linux, poll the pidfd for readable. Off Linux there are no pidfds: the engine registers `EVFILT_PROC` / `NOTE_EXIT` for the pid on its kqueue and posts the completion when the child exits. `ChildProcess::wait` then works as on Linux. | A, P |
 | SendMsgUdp, SendUdp | SENDMSG (with `UDP_SEGMENT`), SEND | `sendmsg`, with `UDP_SEGMENT` on Linux. Off Linux there is no GSO: the engine sends one datagram per segment and posts one completion with the total. | B, P |
 | Fs, DirectIo | OPENAT (direct install), READ, WRITE, FSYNC, STATX, RENAMEAT, UNLINKAT, MKDIRAT | The disk-I/O thread pool (`disk_io_pool.rs`) runs the call. OPENAT installs into the emulated fixed-file table when reaped. Off Linux: STATX is filled from `fstatat` (fields `stat` lacks are left zero and unmarked in the mask), and direct I/O uses `F_NOCACHE` where Linux uses `O_DIRECT`. | B, P |
@@ -453,7 +454,7 @@ Each step is a separate PR. Steps 1–6 keep both backends working.
    change.
 2. **`Engine`.** Turn `Ring` into `UringEngine` behind the `Engine`
    interface, route both CQ readers through `reap`, and move
-   `close_lead_for` and the park probe behind it. Replace the remaining
+   `close_lead_for` behind it. Replace the remaining
    io_uring types in the driver and its tests (the table above) with
    ringline types. Split the `has_io_uring` cfg in two: one for the
    driver (the io_uring driver, on every platform) and one for the engine
@@ -469,7 +470,7 @@ Each step is a separate PR. Steps 1–6 keep both backends working.
    both engines, and the `tests/echo.rs` tests that use only those ops
    pass on the emulator (the PR names the filter).
 4. **The rest of the table**, op group by op group: accept; coalesced,
-   zero-copy and forward sends; chains; UDP; fs and direct I/O; park;
+   zero-copy and forward sends; chains; UDP; fs and direct I/O;
    process; NVMe on Linux.
 5. **macOS.** Build the io_uring driver on the emulator on macOS and run
    the full suite in CI.
@@ -518,7 +519,3 @@ Each step is a separate PR. Steps 1–6 keep both backends working.
 
 - Fixed: the connect timeout is a userspace deadline (#838) and no
   Timeout SQE is submitted.
-- **A stale comment** in `ring.rs` above `submit_park_recv_cancel`
-  describes an `IO_LINK` from the park recv-cancel to the install, which
-  the code no longer has. The same block carries `submit_async_cancel`'s
-  orphaned summary line.

@@ -168,7 +168,7 @@ for e in json.load(open("/home/anvil/metrics.json")):
 def g(n, o):
     return m.get(("ringline/" + n, o))
 acc = g("connections", "accepted")
-for k in ("accepted", "adopted", "park_started", "park_completed"):
+for k in ("accepted",):
     print("%-16s= %s" % (k, g("connections", k)))
 print("%-16s= %s" % ("bytes_received", g("bytes", "received")))
 # The run has to prove it carried load before any ratio computed from it means

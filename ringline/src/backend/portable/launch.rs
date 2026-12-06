@@ -58,7 +58,6 @@ impl DriverLaunch for Driver {
         config: &Config,
         handler: A,
         accept_rx: Option<crate::handoff::Receiver<crate::acceptor::AcceptedConn>>,
-        park_rx: Option<crate::handoff::Receiver<crate::park::ParkedFd>>,
         wake: (crate::wakeup::WakeSource, crate::wakeup::WakeFd),
         shutdown_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
         resolve_rx: Option<crossbeam_channel::Receiver<crate::resolver::ResolveResponse>>,
@@ -74,7 +73,6 @@ impl DriverLaunch for Driver {
     ) -> Result<AsyncEventLoop<A>, crate::error::Error> {
         #[cfg(not(all(target_os = "hermit", feature = "ringkern-backend")))]
         drop(region_rx);
-        drop(park_rx);
         let event_loop = AsyncEventLoop::new(
             config,
             handler,

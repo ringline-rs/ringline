@@ -1,5 +1,8 @@
 # Removing the public context types
 
+Note (2026-12-05): park was removed (RINGLINE-52), with `offer_for_park`,
+`on_adopt` and `ParkState`; the mentions below describe the code before that.
+
 **Status:** approved, 2026-11-04, including both [owner decisions](#owner-decisions).
 Series for 0.7.0. All six steps landed, in #737, #738, #739, #740, #741 and #743. Follows
 `docs/connection-handle-ownership-design.md`, which moved reading and writing

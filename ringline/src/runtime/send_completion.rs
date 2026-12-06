@@ -1866,8 +1866,7 @@ impl Executor {
     }
 
     /// [`SendCompletions::has_waiting`]. The non-waiting sends' entry
-    /// points, through `send_ctx`, and the io_uring event loop's
-    /// `park_blocker`.
+    /// points, through `send_ctx`.
     pub(crate) fn send_waiting_on(&self, conn_index: u32) -> bool {
         self.send_completions.has_waiting(conn_index)
     }

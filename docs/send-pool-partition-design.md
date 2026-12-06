@@ -1,5 +1,7 @@
 # Send pool: bounded sends, per-connection tickets, and a cap
 
+Note (2026-12-05): park was removed (RINGLINE-52), with `park_blocker`.
+
 Status: proposal. Experiment stage 0 has run
 (`docs/journal/2026-11-send-pool-stage0.md`). Of the runtime changes, only
 the held count per connection (order of work step 2), taking slots before

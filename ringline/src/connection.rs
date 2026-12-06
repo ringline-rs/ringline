@@ -123,12 +123,6 @@ pub struct ConnectionState {
     /// The connect timeout fired: the connect was cancelled and the
     /// connection closed, so its Connect completion changes nothing.
     pub connect_timed_out: bool,
-    /// The socket was handed to another worker (a park install, #443), so
-    /// closing this slot must not shut the socket down. Other closes link a shutdown
-    /// (before Linux 6.13) or a cancel of the connection's requests (from
-    /// 6.13) ahead of closing the fixed descriptor (#581, #586).
-    #[cfg(has_io_uring)]
-    pub socket_handed_off: bool,
     /// The connection receives with one-shot receives into its own
     /// accumulator: every plaintext TCP or Unix connection, accepted or from
     /// `connect` or `connect_unix`. A TLS connection receives into its TLS
@@ -182,7 +176,7 @@ pub struct ConnectionState {
     /// found the end with bytes buffered or a receive in flight, the hangup
     /// poll completed with a receive in flight, or the peek the hangup poll
     /// triggered could not be submitted, so the next time nothing is
-    /// buffered, armed or parking, another peek is due.
+    /// buffered or armed, another peek is due.
     #[cfg(has_io_uring)]
     pub hangup_recheck_due: bool,
     /// Set when the hangup poll could not be submitted and cleared when it is;
@@ -232,8 +226,6 @@ impl ConnectionState {
             listener: None,
             connect_deadline: None,
             connect_timed_out: false,
-            #[cfg(has_io_uring)]
-            socket_handed_off: false,
             #[cfg(has_io_uring)]
             recv_direct: false,
             #[cfg(has_io_uring)]
@@ -333,7 +325,6 @@ impl ConnectionState {
         self.connect_timed_out = false;
         #[cfg(has_io_uring)]
         {
-            self.socket_handed_off = false;
             self.recv_direct = false;
             self.recv_direct_armed = false;
             self.recv_direct_held = 0;

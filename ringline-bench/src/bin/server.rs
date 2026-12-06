@@ -57,10 +57,6 @@ struct EchoCfg {
     defer_recv_arm: bool,
     iowq_max_workers: Option<u32>,
     accept_mode: AcceptModeArg,
-    /// Offer every connection for park after each response.
-    park: bool,
-    /// Steer the upper half of workers out, then back in after this long.
-    park_imbalance_ms: u64,
     /// Terminate TLS on the listener, with a self-signed certificate generated
     /// at startup so nothing has to be staged onto a guest.
     tls: bool,
@@ -104,8 +100,8 @@ enum RegionPages {
     Base,
 }
 
-/// Simulated per-request application work, nanoseconds. Same reason as
-/// `PARK_ENABLED` for being a static: handlers are unit structs.
+/// Simulated per-request application work, nanoseconds. A static because
+/// the handlers are unit structs.
 static SERVICE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Request size, so a recv buffer carrying several pipelined requests can be
 /// charged for each of them rather than once for the buffer.
@@ -280,32 +276,6 @@ struct Args {
     /// io_uring only and is ignored on a mio build.
     #[arg(long, value_enum, default_value_t = AcceptModeArg::Pool)]
     accept_mode: AcceptModeArg,
-
-    /// (ringline only) Offer each connection for rebalancing after every
-    /// response (tier 3 park, #443).
-    ///
-    /// Park is opt-in, so without this nothing in the fleet ever offers and
-    /// the policy cannot fire — a run without it measures park's absence, not
-    /// park. The echo handler keeps no per-connection state, so it deposits
-    /// nothing and lets `on_adopt` default to `on_accept`.
-    #[arg(long, default_value_t = false)]
-    park: bool,
-
-    /// (ringline only) Manufacture a post-accept imbalance for park to
-    /// repair, then hold it: steer the upper half of the workers out of the
-    /// accept rotation at startup and back in after this many milliseconds.
-    /// 0 disables.
-    ///
-    /// Tier 1 places arrivals onto the least loaded worker, so a healthy
-    /// merged-mode fleet is balanced at accept and there is nothing for tier 3
-    /// to do. Park exists for imbalance that appears *after* accept, and this
-    /// is the cheapest way to produce that deterministically: connections open
-    /// while half the fleet is excluded, then the excluded half is readmitted
-    /// with no new arrivals to rebalance through. Without it a park
-    /// measurement reads "never fired", which is indistinguishable from
-    /// "broken".
-    #[arg(long, default_value_t = 0)]
-    park_imbalance_ms: u64,
 
     /// (ringline only) Terminate TLS, with a self-signed certificate
     /// generated at startup.
@@ -662,8 +632,6 @@ fn main() {
             conn_chunk_size: args.conn_chunk_size,
             pin_to_core,
             accept_mode: args.accept_mode,
-            park: args.park,
-            park_imbalance_ms: args.park_imbalance_ms,
             tls: args.tls,
             tick_timeout_us: args.tick_timeout_us,
             service_time_us: args.service_time_us,
@@ -818,8 +786,7 @@ struct SegcacheCfg {
 /// `--protocol segcache` on ringline. The config sets the same send pool,
 /// `sq_entries`, pinning, prefault, `defer_recv_arm`, chunk size and tick as
 /// the plaintext echo arm. `--echo-mode`, `--accept-mode`,
-/// `--iowq-max-workers`, `--park`, `--park-imbalance-ms` and
-/// `--service-time-us` are not applied.
+/// `--iowq-max-workers` and `--service-time-us` are not applied.
 fn run_ringline_segcache(cfg: SegcacheCfg) {
     use ringline::RinglineBuilder;
     use ringline_bench::servers::segcache;
@@ -861,8 +828,6 @@ fn run_ringline(cfg: EchoCfg) {
         defer_recv_arm,
         iowq_max_workers,
         accept_mode,
-        park,
-        park_imbalance_ms,
         tls,
         tick_timeout_us,
         service_time_us,
@@ -904,11 +869,6 @@ fn run_ringline(cfg: EchoCfg) {
         }
     }
 
-    /// Set from `--park`. A static rather than handler state: these handlers
-    /// are unit structs constructed per worker, and a bench switch does not
-    /// justify threading a field through every one of them.
-    static PARK_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
     /// `with_data` + `send`: the bytes are copied into a send, and the
     /// `SendCompletion` is dropped.
     async fn copy_echo_loop(conn: Connection) {
@@ -926,9 +886,6 @@ fn run_ringline(cfg: EchoCfg) {
                 .await;
             if n == 0 {
                 break;
-            }
-            if PARK_ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
-                tx.offer_for_park(None);
             }
         }
     }
@@ -954,13 +911,6 @@ fn run_ringline(cfg: EchoCfg) {
             if n == 0 {
                 break;
             }
-            // The response is queued: the quiescent point park is defined
-            // against. If the next request's bytes are already buffered, the
-            // offer is ignored; otherwise it is withdrawn when they arrive.
-            // Offering after every response is therefore safe.
-            if PARK_ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
-                tx.offer_for_park(None);
-            }
         }
     }
 
@@ -974,8 +924,8 @@ fn run_ringline(cfg: EchoCfg) {
         }
     }
 
-    /// `--admit-limit-ms` and `--settle-limit-ms`, for the same reason as
-    /// `PARK_ENABLED`.
+    /// `--admit-limit-ms` and `--settle-limit-ms`. Statics because the
+    /// handlers are unit structs constructed per worker.
     static ADMIT_LIMIT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     static SETTLE_LIMIT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     /// Replies a `bytes-*` arm could not send, and connections
@@ -1085,7 +1035,6 @@ fn run_ringline(cfg: EchoCfg) {
     ADMIT_LIMIT_MS.store(admit_limit_ms, std::sync::atomic::Ordering::Relaxed);
     SETTLE_LIMIT_MS.store(settle_limit_ms, std::sync::atomic::Ordering::Relaxed);
 
-    PARK_ENABLED.store(park, std::sync::atomic::Ordering::Relaxed);
     // Simulated work is charged per request, so the handler needs the request
     // size as well as the duration.
     SERVICE_NS.store(
@@ -1151,47 +1100,6 @@ fn run_ringline(cfg: EchoCfg) {
         }
     }
     .expect("failed to launch ringline server");
-
-    // Manufacture the imbalance park exists to repair, then stand back.
-    // Steering only affects *new* accepts, so the sequence matters: exclude
-    // first, let the client establish everything on the remaining half, then
-    // readmit. What is left is a standing imbalance with no arrivals — which
-    // tier 1 cannot touch, because tier 1 only acts at accept time.
-    // `set_worker_accepting` is Linux-only, and so is park.
-    #[cfg(target_os = "linux")]
-    let shutdown = if park_imbalance_ms > 0 {
-        let half = workers / 2;
-        // `ringline::Runtime` is not `Clone`, and the readmit has to happen on a
-        // timer while the main thread waits on a signal — so share it.
-        let shutdown = std::sync::Arc::new(shutdown);
-        for w in half..workers {
-            if let Err(e) = shutdown.set_worker_accepting(w, false) {
-                eprintln!("bench-server: could not steer worker {w} out: {e}");
-            }
-        }
-        println!("park-imbalance: workers {half}..{workers} steered out");
-        let readmit = std::sync::Arc::clone(&shutdown);
-        std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(park_imbalance_ms));
-            for w in half..workers {
-                if let Err(e) = readmit.set_worker_accepting(w, true) {
-                    eprintln!("bench-server: could not steer worker {w} back in: {e}");
-                }
-            }
-            // The marker the analysis keys on: everything before this is the
-            // imbalance being built, everything after is park's chance to
-            // repair it.
-            println!("park-imbalance: workers {half}..{workers} readmitted");
-        });
-        shutdown
-    } else {
-        std::sync::Arc::new(shutdown)
-    };
-    #[cfg(not(target_os = "linux"))]
-    let shutdown = {
-        let _ = park_imbalance_ms;
-        shutdown
-    };
 
     if let Some(r) = region {
         region_echo::register(&shutdown, msg_size, r);

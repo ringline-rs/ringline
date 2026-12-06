@@ -1,4 +1,3 @@
-use crate::park::ParkedFd;
 use std::collections::VecDeque;
 use std::io;
 use std::net::SocketAddr;
@@ -153,14 +152,6 @@ pub(crate) fn set_reuseport(fd: libc::c_int) -> io::Result<()> {
     Ok(())
 }
 
-/// What an adopted connection brings from the worker that parked it.
-pub(crate) struct Adopt {
-    /// What the handler deposited via `offer_for_park`.
-    pub(crate) state: Option<crate::park::ParkState>,
-    /// The TLS state of a TLS connection.
-    pub(crate) tls: Option<crate::tls::TlsConn>,
-}
-
 /// An in-flight direct receive: the connection it was armed for and the
 /// buffer the kernel writes into, behind its existing contents.
 pub(crate) struct DirectRecv {
@@ -227,8 +218,8 @@ impl Driver {
 
     /// Arm a direct receive on `conn_index` if it is a direct connection (a
     /// plaintext TCP or Unix connection) or a TLS connection, open, and has
-    /// none in flight, no park of it is pending, and `forward_recv_over_cap` does
-    /// not hold it. Called by a receive future that parks, after its parser has seen every buffered
+    /// none in flight, and `forward_recv_over_cap` does not hold it. Called
+    /// by a receive future that parks, after its parser has seen every buffered
     /// byte: the receive detaches the accumulator's buffer, so arming earlier
     /// would hide buffered bytes from the parser until more arrive. A TLS
     /// connection's receive writes up to `recv_direct_region` bytes of
@@ -264,13 +255,6 @@ impl Driver {
             || !matches!(cs.lifecycle, Lifecycle::Open)
             || cs.recv_finished()
         {
-            return false;
-        }
-        // A pending park moves the socket to another worker once nothing is
-        // armed on it here; a receive armed now would read bytes meant for
-        // that worker. The reader stays parked, and an abandoned park wakes
-        // it (`rearm_direct_after_park`).
-        if self.park_pending(conn_index) {
             return false;
         }
         // A peer that does not read keeps these slab entries. Receiving no more
@@ -712,85 +696,6 @@ pub(crate) enum AcceptArm {
     Stopped,
 }
 
-/// The connections whose handler offered them for parking (#443): membership
-/// in O(1), and the members as a list, so a scan visits the offers rather
-/// than every connection slot (#847).
-pub(crate) struct ParkOffers {
-    /// Whether each slot is offered. Read on every receive delivery
-    /// (`withdraw_park_offer`), so it stays one byte per slot.
-    member: Vec<bool>,
-    /// Each slot's position in `list`, or `ParkOffers::ABSENT`. Read and
-    /// written only on offer and withdrawal.
-    pos: Vec<u32>,
-    /// The offered slots, in no particular order.
-    list: Vec<u32>,
-}
-
-impl ParkOffers {
-    const ABSENT: u32 = u32::MAX;
-
-    pub(crate) fn new(slots: u32) -> Self {
-        ParkOffers {
-            member: vec![false; slots as usize],
-            pos: vec![Self::ABSENT; slots as usize],
-            list: Vec::new(),
-        }
-    }
-
-    /// Whether `conn_index` is offered. False for an index past the table.
-    pub(crate) fn contains(&self, conn_index: u32) -> bool {
-        self.member
-            .get(conn_index as usize)
-            .copied()
-            .unwrap_or(false)
-    }
-
-    /// Offer `conn_index`. Offering it again changes nothing.
-    pub(crate) fn insert(&mut self, conn_index: u32) {
-        let pos = &mut self.pos[conn_index as usize];
-        if *pos == Self::ABSENT {
-            *pos = self.list.len() as u32;
-            self.list.push(conn_index);
-            self.member[conn_index as usize] = true;
-        }
-    }
-
-    /// Withdraw `conn_index`'s offer, if it has one. The last offer takes
-    /// its place in the list.
-    pub(crate) fn remove(&mut self, conn_index: u32) {
-        let pos = std::mem::replace(&mut self.pos[conn_index as usize], Self::ABSENT);
-        if pos == Self::ABSENT {
-            return;
-        }
-        self.member[conn_index as usize] = false;
-        let last = self.list.pop().expect("an offered slot is in the list");
-        if last != conn_index {
-            self.list[pos as usize] = last;
-            self.pos[last as usize] = pos;
-        }
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.list.is_empty()
-    }
-
-    /// How many connections are offered.
-    pub(crate) fn len(&self) -> usize {
-        self.list.len()
-    }
-
-    /// The `i`th offered connection, in list order. `i < len()`.
-    pub(crate) fn get(&self, i: usize) -> u32 {
-        self.list[i]
-    }
-
-    /// The offered connections.
-    #[cfg(test)]
-    pub(crate) fn iter(&self) -> impl Iterator<Item = u32> + '_ {
-        self.list.iter().copied()
-    }
-}
-
 /// I/O driver encapsulating all infrastructure state (ring, buffers, connections).
 ///
 /// `AsyncEventLoop` is composed of a `Driver` + handler + executor.
@@ -865,76 +770,6 @@ pub(crate) struct Driver {
     /// The current completion batch, whose time the arrival logs record. A
     /// batch begins in `drain_completions` after each reap.
     pub(crate) recv_batch: crate::recv::arrival::BatchClock,
-    /// The handler has offered this connection for park (tier 3, #443).
-    ///
-    /// Depositing is the opt-in: a connection whose handler never offered it
-    /// is never parked. Cleared whenever recv delivers, because new data
-    /// means a new request began and the quiescent point the handler offered
-    /// at is gone — so the handler never has to remember to revoke. Set only
-    /// through `offer_park`, which declines while bytes are unread or while
-    /// the innermost running reader callback is this connection's.
-    ///
-    /// A set rather than a dense `Vec<bool>`, so `maybe_park_one` visits the
-    /// offered connections instead of every slot (#847).
-    pub(crate) park_offered: ParkOffers,
-    /// Per connection: a park cancelled this connection's receive and hangup
-    /// poll and is waiting for the handler to come back to a quiescent point.
-    ///
-    /// A cancel cannot retract completions the kernel had already posted, so
-    /// the install is not linked to the cancel: it waits until the handler
-    /// re-offers and nothing is armed. See
-    /// `docs/journal/2026-09-two-phase-park.md`.
-    ///
-    /// Every path that stops a drain must clear this and give the connection
-    /// back its hangup poll (`rearm_direct_after_park`).
-    ///
-    /// Written only through [`Driver::set_park_drain`], which keeps
-    /// `park_drain_pending` in step.
-    pub(crate) park_drain: Vec<Option<ParkDrain>>,
-    /// Connection indices with a drain outstanding, visited by
-    /// `drive_park_drains` each tick instead of scanning `park_drain`.
-    ///
-    /// `park_drain` is sized to `max_connections`, so walking it cost every
-    /// tick 16,000 slot checks per worker at the default with nothing parking,
-    /// measured at 37% of a client worker's cycles (#514). Same shape as the
-    /// retry lists: per-slot state plus a list of the slots with work.
-    ///
-    /// Holds no duplicates. May briefly hold an index whose drain was cleared
-    /// elsewhere; the next drive drops it.
-    pub(crate) park_drain_pending: Vec<u32>,
-    /// State the handler deposited alongside the offer, carried to the
-    /// adopting worker and handed to `on_adopt`.
-    ///
-    /// Sparse on purpose. A dense `Vec<Option<ParkState>>` costs 32 bytes per
-    /// slot — half a megabyte per worker at the default `max_connections`,
-    /// tens of megabytes on a large box — for entries that only exist while a
-    /// handler is actively offering. The hot path never reaches here anyway:
-    /// `park_offered` is the set that gates it.
-    pub(crate) park_carry: std::collections::HashMap<u32, crate::park::ParkState>,
-    /// Per connection: this slot is being adopted, so `spawn_accept_task`
-    /// calls `on_adopt` rather than `on_accept`, with what the handler
-    /// deposited. The outer `Option` is "this install is an adopt"; the inner
-    /// is "and here is the state, if any".
-    ///
-    /// Per-connection rather than a single slot because the install is not
-    /// always synchronous: the TLS branch of `install_accepted_with_pending`
-    /// returns early and defers the spawn until the handshake completes. A
-    /// single slot cleared when the install returned would be empty by then,
-    /// and the adopt would silently become an accept.
-    /// Sparse for the same reason as `park_carry`: an entry exists only
-    /// between an adopt's install and its (possibly deferred) task spawn.
-    pub(crate) adopt_pending: std::collections::HashMap<u32, Option<crate::park::ParkState>>,
-    /// Parks awaiting their `FixedFdInstall` CQE, one slot per connection.
-    /// Also the guard against submitting a second park for the same
-    /// connection while the first is outstanding.
-    pub(crate) park_in_flight: Vec<Option<ParkInFlight>>,
-    /// Every worker's park channel and wake handle.
-    pub(crate) peer_park: Vec<(crate::handoff::Sender<ParkedFd>, crate::wakeup::WakeFd)>,
-    /// This worker's receiving end: connections other workers parked here.
-    pub(crate) park_rx: Option<crate::handoff::Receiver<ParkedFd>>,
-    /// Connections lifted off this worker, waiting to be handed over.
-    /// `OwnedFd` means an entry left here is closed rather than leaked.
-    pub(crate) park_ready: Vec<ParkedFd>,
     /// Per connection index: is a [`RecvHalf`] out? Set when the connection is
     /// delivered and cleared when the half drops. The last half to go closes
     /// the connection (`release_half`).
@@ -1108,13 +943,13 @@ pub(crate) struct Driver {
     /// - the peek the hangup poll triggered could not be submitted.
     ///
     /// `recheck_hangups` peeks again once `hangup_recheck_due` is set and
-    /// nothing is buffered, armed or parking, so the end is seen even if no
+    /// nothing is buffered or armed, so the end is seen even if no
     /// read parks after the bytes are consumed.
     pub(crate) hangup_rechecks: Vec<(u32, u32)>,
     /// `(conn_index, generation)` of direct connections whose hangup poll
     /// could not be submitted (`ConnectionState::hangup_poll_retry`).
-    /// `retry_hangup_polls` submits it again while no park is pending, and
-    /// drops the entry once it is armed.
+    /// `retry_hangup_polls` submits it again and drops the entry once it is
+    /// armed.
     pub(crate) hangup_poll_retries: Vec<(u32, u32)>,
     /// `(conn_index, generation)` of direct connections whose hangup peek
     /// returned `-EAGAIN` or `-EINTR` twice in a row
@@ -1319,159 +1154,12 @@ pub(crate) struct Driver {
     pub(crate) disk_io_outstanding: bool,
 }
 
-/// A park in flight: the `FixedFdInstall` has been submitted and its CQE has
-/// not landed yet.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct ParkInFlight {
-    pub target: usize,
-    /// Generation at submit time, the one the install CQE carries. The entry
-    /// is set for the slot's current generation and cleared by
-    /// `clear_conn_claims` when `handle_close` or `run_shutdown` releases the
-    /// slot; the other release sites free a slot allocated in the same call,
-    /// which no park has reached. So it is always the slot's current
-    /// occupant's.
-    pub generation: u32,
-}
-
-/// How long a worker with a pending park drain waits per loop iteration. A
-/// drain counts down `PARK_DRAIN_TICKS` iterations while it is not ready, so
-/// on an idle worker it is abandoned within about 64 ms (sooner at a tick
-/// below 1 ms). A zero bound would run those iterations back to
-/// back, at full CPU, and give a handler microseconds to re-offer.
-pub(crate) const PARK_DRAIN_POLL: std::time::Duration = std::time::Duration::from_millis(1);
-
-/// A park whose recv-cancel is out, waiting for the handler to re-offer.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct ParkDrain {
-    /// Where the connection is headed once the install completes.
-    pub target: usize,
-    /// Generation at cancel time, so a recycled slot cannot inherit the drain.
-    pub generation: u32,
-    /// Ticks left to wait for a re-offer before giving up and re-arming.
-    ///
-    /// A handler awaiting something external may never come back to a quiescent
-    /// point, and a connection with no recv armed and no deadline would wait
-    /// forever — which is worse than not parking it.
-    pub ticks_left: u16,
-    /// When the cancel went out, so a completed drain can report how long the
-    /// connection was held with no recv armed.
-    ///
-    /// The point of measuring it is that park moves p50 down 43% and p99 up 4x,
-    /// and 230 drains cannot account for 9 ms of tail unless they are individually
-    /// long. This says which.
-    pub started: std::time::Instant,
-}
-
-/// Why a connection cannot be parked (tier 3, #443) right now.
-///
-/// Park moves a live connection to another worker: quiesce, hand the fd over
-/// instead of closing it, drop the `!Send` future here and recreate it on the
-/// target. It is [`Driver::try_finalize_close`]'s path stopped one step early,
-/// so it gates on the same notion of "quiescent".
-///
-/// This names *why* a park was refused rather than returning a bare bool:
-/// every variant is transient, so a policy layer wants to tell "ask again in a
-/// moment" from "this connection is going away", and a failing test wants to
-/// say which term tripped.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ParkBlocker {
-    /// Not an established, open connection — still handshaking, still
-    /// connecting, or already tearing down. Nothing to move yet.
-    NotOpen,
-    /// Bytes have arrived and not been consumed. Whatever the handler
-    /// offered at, this connection is no longer idle.
-    DataPending,
-    /// An outbound connection. It has no listener, so it was never placed by
-    /// accept and there is no placement imbalance for park to repair.
-    Outbound,
-    /// The handler has not offered this connection via `offer_for_park`.
-    /// Park is opt-in, so this is the common answer, not an error.
-    NotOffered,
-    /// Teardown is already requested, or the read or write half is finished.
-    /// Park loses this race deliberately: moving a connection that is closing
-    /// or half-closed buys nothing, and the close path is the one carrying
-    /// the invariants.
-    Closing,
-    /// Queued or in-flight sends. Their SQEs reference *this* worker's
-    /// `SendCopyPool` slots and `InFlightSendSlab` entries, which Domain
-    /// Invariant 1 requires outlive the operation, so the fd cannot leave
-    /// until they land.
-    Sends,
-}
-
-impl ParkBlocker {
-    /// The `ringline/park_abandoned` slot this blocker reports as.
-    ///
-    /// One slot per variant, deliberately. An earlier version collapsed the
-    /// variants believed unreachable at the install re-check into a single
-    /// catch-all, and that catch-all then held 97.8% of abandonments in a
-    /// saturated run — the grouping encoded an assumption and hid the cause it
-    /// was built to expose. Anything worth counting is worth counting
-    /// separately here.
-    pub(crate) fn abandon_metric(self) -> usize {
-        use crate::metrics::park_abandon as pa;
-        match self {
-            ParkBlocker::NotOpen => pa::NOT_OPEN,
-            ParkBlocker::DataPending => pa::DATA_PENDING,
-            ParkBlocker::Outbound => pa::OUTBOUND,
-            ParkBlocker::NotOffered => pa::NOT_OFFERED,
-            ParkBlocker::Closing => pa::CLOSING,
-            ParkBlocker::Sends => pa::SENDS,
-        }
-    }
-}
-
-#[cfg(test)]
-mod park_blocker_tests {
-    use super::*;
-
-    /// Every `ParkBlocker` maps to a distinct in-range slot.
-    ///
-    /// Distinctness is the property that matters: the counters exist to name
-    /// the dominant cause, and two blockers sharing a slot is how the previous
-    /// version lost the answer.
-    #[test]
-    fn every_park_blocker_maps_to_a_distinct_slot() {
-        use crate::metrics::park_abandon as pa;
-        let all = [
-            ParkBlocker::NotOpen,
-            ParkBlocker::DataPending,
-            ParkBlocker::Outbound,
-            ParkBlocker::NotOffered,
-            ParkBlocker::Closing,
-            ParkBlocker::Sends,
-        ];
-        let mut seen = std::collections::HashMap::new();
-        for b in all {
-            let slot = b.abandon_metric();
-            assert!(
-                slot < pa::COUNT,
-                "{b:?} mapped to slot {slot}, outside a group of {}",
-                pa::COUNT
-            );
-            if let Some(prev) = seen.insert(slot, b) {
-                panic!("{b:?} and {prev:?} share slot {slot}");
-            }
-        }
-        // The two non-blocker failures need slots of their own too, and must
-        // not collide with any blocker's.
-        for slot in [pa::SLOT_RECYCLED, pa::INSTALL_FAILED] {
-            assert!(slot < pa::COUNT);
-            assert!(
-                !seen.contains_key(&slot),
-                "slot {slot} is claimed by both a blocker and a failure"
-            );
-        }
-    }
-}
-
 impl Driver {
     /// Create a new driver for a worker thread.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         config: &Config,
         accept_rx: Option<crate::handoff::Receiver<crate::acceptor::AcceptedConn>>,
-        park_rx: Option<crate::handoff::Receiver<ParkedFd>>,
         eventfd: RawFd,
         shutdown_flag: Arc<AtomicBool>,
         resolve_rx: Option<crossbeam_channel::Receiver<crate::resolver::ResolveResponse>>,
@@ -1615,15 +1303,6 @@ impl Driver {
                 .map(|_| crate::recv::arrival::ArrivalLog::default())
                 .collect(),
             recv_batch: crate::recv::arrival::BatchClock::new(),
-            adopt_pending: std::collections::HashMap::new(),
-            park_offered: ParkOffers::new(config.max_connections),
-            park_drain: vec![None; config.max_connections as usize],
-            park_drain_pending: Vec::new(),
-            park_carry: std::collections::HashMap::new(),
-            park_in_flight: vec![None; config.max_connections as usize],
-            park_ready: Vec::new(),
-            peer_park: config.peer_park.clone(),
-            park_rx,
             recv_half_taken: vec![false; config.max_connections as usize],
             send_half_taken: vec![false; config.max_connections as usize],
             accept_rx,
@@ -1914,8 +1593,7 @@ impl Driver {
         self.fail_send_ids(settles, had_queue);
     }
 
-    /// Clear both half flags, and the park in flight, for a slot being
-    /// recycled.
+    /// Clear both half flags for a slot being recycled.
     ///
     /// A half dropped with the task at `handle_close` clears its own flag
     /// (`release_half`, under `with_driver_state`). An occupant that died
@@ -1925,12 +1603,6 @@ impl Driver {
     ///
     /// Clearing here, at the recycle point, makes that impossible regardless of
     /// how the previous occupant died.
-    ///
-    /// A park in flight is likewise indexed by slot. `begin_park` refuses a
-    /// slot with an entry, so one left by the previous occupant would hold
-    /// off the next occupant's park until its CQE lands; `handle_park_install`
-    /// checks the generation before it reads the entry, so a CQE that lands
-    /// after the clear touches nothing on the slot.
     pub(crate) fn clear_conn_claims(&mut self, conn_index: u32) {
         let idx = conn_index as usize;
         if let Some(taken) = self.recv_half_taken.get_mut(idx) {
@@ -1939,35 +1611,6 @@ impl Driver {
         if let Some(taken) = self.send_half_taken.get_mut(idx) {
             *taken = false;
         }
-        if let Some(park) = self.park_in_flight.get_mut(idx) {
-            *park = None;
-        }
-    }
-
-    /// Whether a park of the connection is draining (`park_drain`) or its
-    /// install is in flight (`park_in_flight`, for the connection's current
-    /// generation). While draining, a cancel for its receive has been
-    /// submitted; while the install is in flight, no receive is armed. Arms
-    /// are refused while this holds.
-    pub(crate) fn park_pending(&self, conn_index: u32) -> bool {
-        let ci = conn_index as usize;
-        let generation = self.connections.generation(conn_index);
-        self.park_drain.get(ci).is_some_and(|d| d.is_some())
-            || self
-                .park_in_flight
-                .get(ci)
-                .is_some_and(|p| p.is_some_and(|p| p.generation == generation))
-    }
-
-    /// Set or clear `conn_index`'s park drain. Every write to `park_drain`
-    /// goes through here so every drain is on `park_drain_pending`. Clearing
-    /// leaves the index on the list for `drive_park_drains` to drop.
-    pub(crate) fn set_park_drain(&mut self, conn_index: u32, drain: Option<ParkDrain>) {
-        let slot = &mut self.park_drain[conn_index as usize];
-        if slot.is_none() && drain.is_some() && !self.park_drain_pending.contains(&conn_index) {
-            self.park_drain_pending.push(conn_index);
-        }
-        *slot = drain;
     }
 
     /// The worker's earliest deadline, other than its timers and tick: the
@@ -1977,8 +1620,7 @@ impl Driver {
     /// waiting for its sends to drain, the next run of the send backstop, the
     /// deferred hangup poll re-arms (`hangup_rearm_at`), the earliest connect
     /// deadline, the end of a merged accept's backoff
-    /// (`merged_accept_retry_at`), `PARK_DRAIN_POLL` from now while a park
-    /// drain is pending (`park_drain_pending`), the next retry of a refused push
+    /// (`merged_accept_retry_at`), the next retry of a refused push
     /// (`push_retry`: the next retry, or now until a retry has been
     /// refused), the next push of a connect whose push the ring refused or
     /// that a full Unix backlog refused (`connect_retries`), and the earliest
@@ -1999,13 +1641,7 @@ impl Driver {
             })
             .min();
         let unix_connect = self.connect_retries.iter().filter_map(|r| r.next_at).min();
-        // A park drain counts down one of its `PARK_DRAIN_TICKS` per loop
-        // iteration, so on an idle worker this bound sets how long the drain
-        // lasts.
-        let park_drain = (!self.park_drain_pending.is_empty())
-            .then(|| std::time::Instant::now() + PARK_DRAIN_POLL);
         [
-            park_drain,
             self.handshake_deadlines.next_deadline(),
             close,
             self.send_backstop_at,
@@ -2023,11 +1659,8 @@ impl Driver {
 
     /// What the ring refused and the run loop retries under the push-retry
     /// backoff: the entries on `recv_arm_retries`, `udp_resend_retries`,
-    /// `pending_send_retries` and `pending_resubmit_retries`, the hangup polls on `hangup_poll_retries`
-    /// whose connection has no park pending (`retry_hangup_polls` leaves those
-    /// entries alone; an install in flight ends with its completion, and a
-    /// drain ends in `drive_park_drains`, which then re-arms), a submit the
-    /// kernel refused with SQEs left
+    /// `pending_send_retries` and `pending_resubmit_retries`, the hangup polls
+    /// on `hangup_poll_retries`, a submit the kernel refused with SQEs left
     /// queued (`Ring::submit_refused`), an unarmed merged accept whose arm is
     /// due (`merged_accept_due`), the UDP sockets whose re-arm is due
     /// (`udp_rearms_due`), and the disk-I/O commands queued on the ring
@@ -2037,11 +1670,7 @@ impl Driver {
             + self.udp_resend_retries.len()
             + self.pending_send_retries.len()
             + self.pending_resubmit_retries.len()
-            + self
-                .hangup_poll_retries
-                .iter()
-                .filter(|&&(conn_index, _)| !self.park_pending(conn_index))
-                .count()
+            + self.hangup_poll_retries.len()
             + usize::from(self.ring.submit_refused())
             + usize::from(self.merged_accept_due())
             + self.udp_rearms_due()
@@ -2210,9 +1839,7 @@ impl Driver {
     /// the end-of-iteration drain (`defer_finalize_close`); with nothing
     /// queued or in flight, this method registers it itself. The drain's
     /// `try_finalize_close` commits the Close once no send or
-    /// `Shutdown` is outstanding. Park state is released here, since a slot
-    /// that is never reused would hold a `ParkState` for the life of the
-    /// process.
+    /// `Shutdown` is outstanding.
     pub(crate) fn close_connection(&mut self, conn_index: u32) {
         let established = if let Some(conn) = self.connections.get_mut(conn_index) {
             if conn.close_requested() {
@@ -2234,13 +1861,6 @@ impl Driver {
             let generation = self.connections.generation(conn_index);
             self.writable_close_wakes.push((conn_index, generation));
         }
-        // Release handler state here rather than waiting for the slot to be
-        // reused: a `ParkState` is an arbitrary user value, and a slot that is
-        // never reused would hold it for the life of the process.
-        self.park_offered.remove(conn_index);
-        self.set_park_drain(conn_index, None);
-        self.park_carry.remove(&conn_index);
-        self.adopt_pending.remove(&conn_index);
         // The queue is neither released nor submitted here: entries not yet
         // submitted carry bytes the peer is owed, and io_uring does not
         // order independent SQEs (Domain Invariant 2), so they go out one
@@ -2287,21 +1907,6 @@ impl Driver {
             if !self.pending_finalize_closes.contains(&conn_index) {
                 self.pending_finalize_closes.push(conn_index);
             }
-        }
-    }
-
-    /// Drain the accumulator into owned bytes (tier 3, #443).
-    ///
-    /// Normally returns nothing. `park_blocker` refuses while any bytes are
-    /// unconsumed (`ParkBlocker::DataPending`), so a connection that reaches
-    /// here has an empty accumulator. If bytes do get past that check, they
-    /// travel with the park instead of being discarded.
-    pub(crate) fn take_pending_for_park(&mut self, conn_index: u32) -> Vec<bytes::Bytes> {
-        let acc = self.accumulators.take_frozen(conn_index);
-        if acc.is_empty() {
-            Vec::new()
-        } else {
-            vec![acc]
         }
     }
 
@@ -2366,152 +1971,6 @@ impl Driver {
         self.arrival[conn_index as usize].add(n as u64, &mut self.recv_batch);
     }
 
-    /// Whether the connection holds received bytes that no consumer has
-    /// finished with: `recv_buffered` is nonzero, or its TLS engine holds
-    /// decrypted plaintext not yet delivered to the accumulator.
-    /// `park_blocker` refuses a park while this holds
-    /// (`ParkBlocker::DataPending`), and `offer_park` declines an offer.
-    pub(crate) fn holds_unread(&self, conn_index: u32) -> bool {
-        self.recv_buffered(conn_index) > 0
-            || self
-                .tls_table
-                .as_ref()
-                .is_some_and(|t| t.has_undelivered_plaintext(conn_index))
-    }
-
-    /// Record a handler's park offer, with the state to carry
-    /// (`ConnCtx::offer_for_park`). Returns whether the offer stands.
-    ///
-    /// The offer is declined, and any earlier offer and deposit cleared,
-    /// while the connection holds unread bytes, or while the connection's
-    /// reader callback is the innermost one running on this thread. Either
-    /// way the handler may be partway through a request, so the offer is not
-    /// treated as made at an idle point (#669). An offer that stands
-    /// therefore means the driver held no unread bytes when it was made, and
-    /// arriving bytes withdraw it (`withdraw_park_offer`).
-    pub(crate) fn offer_park(
-        &mut self,
-        conn_index: u32,
-        state: Option<crate::park::ParkState>,
-    ) -> bool {
-        if self.holds_unread(conn_index) || crate::runtime::io::in_reader_callback(conn_index) {
-            self.park_offered.remove(conn_index);
-            self.park_carry.remove(&conn_index);
-            crate::metrics::PARK_DIAG.increment(crate::metrics::park_diag::OFFER_DECLINED);
-            return false;
-        }
-        self.park_offered.insert(conn_index);
-        match state {
-            Some(s) => {
-                self.park_carry.insert(conn_index, s);
-            }
-            // An offer with nothing to carry still clears any earlier
-            // deposit, so a stale one is never shipped.
-            None => {
-                self.park_carry.remove(&conn_index);
-            }
-        }
-        true
-    }
-
-    /// The park gate (tier 3, #443). `None` means quiescent and movable.
-    ///
-    /// `recv_half_taken` / `send_half_taken` are deliberately not blockers.
-    /// Since #427 the halves are the normal API and a typical handler holds
-    /// both for the connection's whole life. They are owned by the future,
-    /// which park drops, so they clear as part of the move rather than
-    /// blocking it.
-    ///
-    /// Unread bytes block as `ParkBlocker::DataPending` (`holds_unread`).
-    ///
-    /// A TLS connection's state moves with it (`ParkedFd::tls`), including
-    /// any ciphertext received but not yet processed.
-    pub(crate) fn park_blocker(&self, conn_index: u32) -> Option<ParkBlocker> {
-        let Some(conn) = self.connections.get(conn_index) else {
-            return Some(ParkBlocker::NotOpen);
-        };
-        // Order matters: teardown sets `Lifecycle::Closing`, which would
-        // otherwise fall into the catch-all below and be reported as
-        // `NotOpen` for a connection that is open and on its way out.
-        if conn.lifecycle == crate::connection::Lifecycle::Closing {
-            return Some(ParkBlocker::Closing);
-        }
-        if !conn.active || !conn.established || conn.lifecycle != crate::connection::Lifecycle::Open
-        {
-            return Some(ParkBlocker::NotOpen);
-        }
-        if conn.read != crate::connection::ReadHalf::Open
-            || conn.write != crate::connection::WriteHalf::Open
-        {
-            return Some(ParkBlocker::Closing);
-        }
-        // A hangup peek took the socket's error and kept it here for the read
-        // that finds the end. The socket no longer holds it, so moving the
-        // connection would turn that error into a clean end of stream.
-        if conn.hangup_error != 0 {
-            return Some(ParkBlocker::Closing);
-        }
-
-        // Park exists to repair accept-time placement, and an outbound
-        // connection was never placed by accept — it has no listener at all.
-        // Refusing here also retires a fabricated identity downstream:
-        // `handle_park_install` used to fall back to `ListenerId(0)` for a
-        // connection that never had one, and if the process has any server
-        // TLS config the adopting worker would then install a *server* rustls
-        // session on an established outbound socket, defer the spawn, and
-        // wedge the connection waiting for a ClientHello.
-        if conn.listener.is_none() {
-            return Some(ParkBlocker::Outbound);
-        }
-
-        // Backstop for the withdraw-on-recv rule, and the reason it is a
-        // state check rather than another event hook: bytes that arrived and
-        // have not been consumed make the connection un-idle whether or not
-        // the path that delivered them remembered to withdraw the offer. A
-        // delivery path added later gets this for free.
-        if self.holds_unread(conn_index) {
-            return Some(ParkBlocker::DataPending);
-        }
-
-        // The handler's offer is the opt-in, and it is checked before any
-        // mechanical term: a connection nobody offered is not "not yet
-        // quiescent", it is simply never going to be parked.
-        if !self.park_offered.contains(conn_index) {
-            return Some(ParkBlocker::NotOffered);
-        }
-
-        let send = &self.send_queues[conn_index as usize];
-        if send.close_pending || send.close_submitted {
-            return Some(ParkBlocker::Closing);
-        }
-        if send.in_flight || !send.queue.is_empty() {
-            return Some(ParkBlocker::Sends);
-        }
-        None
-    }
-
-    /// Convenience over [`Self::park_blocker`] for tests that do not care
-    /// which term tripped.
-    #[cfg(test)]
-    pub(crate) fn is_parkable(&self, conn_index: u32) -> bool {
-        self.park_blocker(conn_index).is_none()
-    }
-
-    /// What goes ahead of this connection's `Close`: the ring's choice for
-    /// the running kernel ([`CloseLead`](super::ring::CloseLead)), or nothing
-    /// for a socket handed to another worker, which must stay open.
-    pub(crate) fn close_lead(&self, conn_index: u32) -> super::ring::CloseLead {
-        let handed_off = self
-            .connections
-            .get(conn_index)
-            .is_some_and(|c| c.socket_handed_off);
-        if handed_off {
-            super::ring::CloseLead::Nothing
-        } else {
-            self.ring.close_lead()
-        }
-    }
-
     /// Disarm `conn_index`'s close_notify deadline: clear it and take the
     /// connection off `close_notify_armed`. `swap_remove` is O(n) over a set
     /// bounded by the concurrent TLS shutdowns.
@@ -2530,8 +1989,7 @@ impl Driver {
     /// `Shutdown` for this connection has finished.
     ///
     /// Called from the event loop's end-of-iteration drain of
-    /// `pending_finalize_closes`, from `force_finalize_close`, and from the
-    /// park install, which commits the Close of a handed-off socket at once.
+    /// `pending_finalize_closes` and from `force_finalize_close`.
     /// The send and `Shutdown` completion handlers do not call this:
     /// they call `defer_finalize_close`, so that when the last gating CQE
     /// lands in the same batch as a read error, the Close is committed after
@@ -2658,7 +2116,7 @@ impl Driver {
         self.send_queues[conn_index as usize].send_probe = SendProbe::None;
         let state = &mut self.send_queues[conn_index as usize];
         let with_disconnect = state.disconnect == Disconnect::WithClose;
-        let lead = self.close_lead(conn_index);
+        let lead = self.ring.close_lead();
         if with_disconnect {
             self.ring.submit_abort_close(conn_index, generation, lead)?;
             self.send_queues[conn_index as usize].disconnect = Disconnect::None;
@@ -2708,11 +2166,6 @@ impl Driver {
         // later is stale.
         conn.abort_draining = false;
         self.abort_drains[ci] = None;
-        // Released here for the reasons `close_connection` gives.
-        self.park_offered.remove(conn_index);
-        self.set_park_drain(conn_index, None);
-        self.park_carry.remove(&conn_index);
-        self.adopt_pending.remove(&conn_index);
         self.send_queues[ci].aborted = true;
         // No close_notify follows an abort, so dropping the sealed output
         // is not counted as a bare-FIN close.
@@ -3021,13 +2474,14 @@ impl Driver {
     /// Queue a TLS connection's close_notify alert through its send queue, so
     /// it goes out after any queued sends and ahead of the FIN. No deadline is
     /// armed: the queue drains however long the peer takes, as for a plaintext
-    /// connection. Does nothing for a plaintext connection, a socket handed off
-    /// to another worker, or one whose write side is shut down or has a
-    /// shutdown pending behind its queued sends.
+    /// connection. Does nothing for a plaintext connection, or one whose write
+    /// side is shut down or has a shutdown pending behind its queued sends.
     fn queue_tls_close_notify(&mut self, conn_index: u32) {
-        if self.connections.get(conn_index).is_some_and(|c| {
-            c.socket_handed_off || !matches!(c.write, crate::connection::WriteHalf::Open)
-        }) {
+        if self
+            .connections
+            .get(conn_index)
+            .is_some_and(|c| !matches!(c.write, crate::connection::WriteHalf::Open))
+        {
             return;
         }
         let generation = self.connections.generation(conn_index);
@@ -4089,13 +3543,6 @@ impl Driver {
             OpTag::AcceptMulti if result >= 0 => unsafe {
                 libc::close(result);
             },
-            // A park's install: the fd is a second reference to a socket
-            // whose Close `run_shutdown` submits, and no worker adopts it
-            // at exit. Left open it holds the socket past the Close, so the
-            // peer sees no FIN (#800).
-            OpTag::ParkInstall if result >= 0 => unsafe {
-                libc::close(result);
-            },
             _ => {}
         }
     }
@@ -4131,13 +3578,11 @@ impl Driver {
     /// `Disconnected` (`crate::handoff`).
     fn close_queued_connections(&mut self) {
         drop(self.accept_rx.take());
-        drop(self.park_rx.take());
     }
 
     /// Close the fds delivered by completions this worker has not handled:
-    /// the fd of an accepted connection (`AcceptMulti`) or of a park's
-    /// install (`ParkInstall`), which the kernel installed in this process
-    /// when the operation completed. Reads the batch from its cursor and
+    /// the fd of an accepted connection (`AcceptMulti`), which the kernel
+    /// installed in this process when the operation completed. Reads the batch from its cursor and
     /// reaps the completions in the ring's queue, and handles nothing else.
     /// For a worker that leaks this driver after a panic in its drain:
     /// closing the ring leaves such an fd open, with nothing to serve or
@@ -4148,12 +3593,7 @@ impl Driver {
         batch.drain(..cursor);
         self.ring.reap(&mut batch);
         for (user_data_raw, result, _) in batch {
-            if result >= 0
-                && matches!(
-                    UserData(user_data_raw).tag(),
-                    Some(OpTag::AcceptMulti | OpTag::ParkInstall)
-                )
-            {
+            if result >= 0 && matches!(UserData(user_data_raw).tag(), Some(OpTag::AcceptMulti)) {
                 // Safety: the completion installed this fd and no handler
                 // has read the completion.
                 unsafe {
@@ -4607,69 +4047,6 @@ pub(crate) fn submit_coalesced_run(
         restore(p.send_copy_pool);
     }
     None
-}
-
-#[cfg(test)]
-mod park_offers_tests {
-    use super::ParkOffers;
-
-    fn members(o: &ParkOffers) -> Vec<u32> {
-        let mut m: Vec<u32> = o.iter().collect();
-        m.sort_unstable();
-        m
-    }
-
-    #[test]
-    fn insert_contains_remove() {
-        let mut o = ParkOffers::new(8);
-        assert!(o.is_empty());
-        o.insert(3);
-        o.insert(3);
-        o.insert(5);
-        assert!(o.contains(3) && o.contains(5) && !o.contains(4));
-        assert_eq!(members(&o), [3, 5], "a second offer adds nothing");
-        o.remove(4);
-        assert_eq!(members(&o), [3, 5], "withdrawing no offer changes nothing");
-        o.remove(3);
-        assert!(!o.contains(3) && o.contains(5));
-        o.remove(5);
-        assert!(o.is_empty());
-        assert!(!o.contains(100), "an index past the table is not offered");
-    }
-
-    /// Removing a member other than the last moves the last into its place,
-    /// and the moved member can still be found and removed.
-    #[test]
-    fn remove_keeps_the_moved_member_findable() {
-        let mut o = ParkOffers::new(8);
-        for i in [1, 2, 6, 7] {
-            o.insert(i);
-        }
-        o.remove(1);
-        assert_eq!(members(&o), [2, 6, 7]);
-        o.remove(7);
-        assert_eq!(members(&o), [2, 6]);
-        o.insert(1);
-        o.remove(6);
-        assert_eq!(members(&o), [1, 2]);
-        for i in 0..8 {
-            assert_eq!(o.contains(i), i == 1 || i == 2, "slot {i}");
-        }
-    }
-
-    /// `get` walks the same members `iter` yields.
-    #[test]
-    fn get_visits_every_member() {
-        let mut o = ParkOffers::new(8);
-        for i in [4, 0, 6] {
-            o.insert(i);
-        }
-        o.remove(0);
-        let mut by_index: Vec<u32> = (0..o.len()).map(|i| o.get(i)).collect();
-        by_index.sort_unstable();
-        assert_eq!(by_index, members(&o));
-        assert_eq!(by_index, [4, 6]);
-    }
 }
 
 #[cfg(test)]

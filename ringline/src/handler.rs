@@ -128,7 +128,7 @@ pub(crate) struct ConnSendState {
     /// driven from the event loop's end-of-iteration drain of
     /// `pending_finalize_closes` (never inside the close request or a send
     /// or `Shutdown` completion, so the task gets its poll window —
-    /// #371; the park install commits at once, see `try_finalize_close`);
+    /// #371);
     /// each send CQE registers the connection on that list again
     /// until the serialized `submit_next_queued` cycle drains the queue and
     /// the in-flight slot. mio: `drain_pending_closes` retains the entry

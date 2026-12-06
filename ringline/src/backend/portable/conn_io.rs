@@ -434,10 +434,6 @@ impl DriverIo for Driver {
         Driver::close_connection(self, conn_index);
     }
 
-    /// This driver does not park connections.
-    #[inline]
-    fn offer_for_park(&mut self, _conn_index: u32, _state: Option<crate::park::ParkState>) {}
-
     /// This driver holds no sealed TLS output.
     #[inline]
     fn sync_sealed_output(&mut self, _executor: &mut Executor) {}

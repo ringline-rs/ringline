@@ -95,10 +95,6 @@ impl Engine for StubEngine {
         unreachable!("the stub engine fails at setup")
     }
 
-    fn supports_park(&self) -> bool {
-        unreachable!("the stub engine fails at setup")
-    }
-
     #[cfg(test)]
     fn inject(&mut self, _user_data: u64, _result: i32, _linked: bool) -> io::Result<()> {
         unreachable!("the stub engine fails at setup")

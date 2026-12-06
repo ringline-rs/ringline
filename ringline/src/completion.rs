@@ -62,11 +62,6 @@ pub enum OpTag {
     /// unused. One CQE per accepted connection; `IORING_CQE_F_MORE` says the
     /// arm is still live, and its absence means re-arm.
     AcceptMulti = 31,
-    /// `IORING_OP_FIXED_FD_INSTALL` issued to recover a real fd for a
-    /// connection being parked onto another worker (tier 3, #443). The
-    /// payload carries the connection generation, so a CQE that outlived
-    /// its slot is rejected.
-    ParkInstall = 32,
     /// `shutdown(SHUT_RDWR)` hard-linked ahead of a connection's `Close`
     /// before Linux 6.13, so the peer gets its FIN even while older in-flight
     /// requests keep the socket from being released (#581), or `SO_LINGER`
@@ -140,7 +135,6 @@ impl OpTag {
             23 => Some(OpTag::SendUdp),
             24 => Some(OpTag::SendMsgCoalesced),
             31 => Some(OpTag::AcceptMulti),
-            32 => Some(OpTag::ParkInstall),
             33 => Some(OpTag::CloseShutdown),
             34 => Some(OpTag::CloseCancel),
             35 => Some(OpTag::SendMsgZcDrain),
@@ -183,7 +177,6 @@ impl OpTag {
             OpTag::SendUdp => "send_udp",
             OpTag::SendMsgCoalesced => "send_msg_coalesced",
             OpTag::AcceptMulti => "accept_multi",
-            OpTag::ParkInstall => "park_install",
             OpTag::CloseShutdown => "close_shutdown",
             OpTag::CloseCancel => "close_cancel",
             OpTag::SendMsgZcDrain => "send_msg_zc_drain",

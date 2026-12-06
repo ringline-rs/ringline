@@ -399,9 +399,7 @@ that saw a panic returns `Error::TaskPanicked`. A panic in a future's `Drop`
 is a task panic wherever the runtime drops the future.
 
 A worker stops on a panic in the runtime's own event loop, or on an error from
-its ring or poll, such as `EBADR` when the kernel dropped completions. A panic
-in the `Drop` of a `ParkState` (`unstable-accept`) the event loop discards stops
-it too. It leaves
+its ring or poll, such as `EBADR` when the kernel dropped completions. It leaves
 the accept rotation, closes its connections (on io_uring through
 `run_shutdown`), and wakes `Runtime::wait_on_signal` with
 `Signal::WorkerExited`, which shuts the runtime down so a supervisor can restart

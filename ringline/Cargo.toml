@@ -1,6 +1,6 @@
 [package]
 name = "ringline"
-version = "0.7.0-alpha.242"
+version = "0.7.0-alpha.243"
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
@@ -47,10 +47,9 @@ tls-buffered = []
 # kept so existing `features = ["tls-unbuffered"]` builds still resolve.
 tls-unbuffered = []
 # Unstable, outside semver. The merged accept mode (`AcceptMode`,
-# `ConfigBuilder::accept_mode`), reuseport steering
-# (`Runtime::set_worker_accepting`) and park and adopt (`offer_for_park`,
-# `on_adopt`, `ParkState`). Park only runs in merged mode. Without this feature
-# connections are accepted by the acceptor thread and none of these items exist.
+# `ConfigBuilder::accept_mode`) and reuseport steering
+# (`Runtime::set_worker_accepting`). Without this feature connections are
+# accepted by the acceptor thread and none of these items exist.
 unstable-accept = []
 
 [dependencies]

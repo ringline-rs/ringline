@@ -62,8 +62,9 @@ static DISCONNECT_ADDR: libc::sockaddr = libc::sockaddr {
 /// What is hard-linked ahead of a connection's `Close`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CloseLead {
-    /// The `Close` alone: a socket handed to another worker, which must stay
-    /// open.
+    /// The `Close` alone. Only tests use it, as the control that shows a
+    /// request in flight holding the socket open.
+    #[cfg(test)]
     Nothing,
     /// `shutdown(SHUT_RDWR)`, before Linux 6.13. Requests on any connection
     /// can hold the socket open after the `Close`; the shutdown queues the
@@ -158,13 +159,6 @@ impl Ring {
             #[cfg(test)]
             pushed_lone_disconnects: Vec::new(),
         })
-    }
-
-    /// Whether this kernel can return a registered fd to the process table,
-    /// and so whether park (tier 3, #443) is available. See
-    /// [`Engine::supports_park`].
-    pub(crate) fn supports_park(&self) -> bool {
-        self.engine.supports_park()
     }
 
     /// What goes ahead of a connection's `Close` on the running kernel. See
@@ -290,13 +284,6 @@ impl Ring {
         result: i32,
     ) -> io::Result<()> {
         self.engine.inject(user_data, result, true)
-    }
-
-    /// Re-probe an arbitrary opcode; see
-    /// `engine::uring::UringEngine::probe_supported`.
-    #[cfg(all(test, uring_engine))]
-    pub(crate) fn probe_supported(&self, code: u8) -> bool {
-        self.engine.probe_supported(code)
     }
 
     /// The calling thread's io-wq limits; see
@@ -678,6 +665,7 @@ impl Ring {
     /// The SQE of `lead`, hard-linked to the next, or `None` for `Nothing`.
     fn close_lead_sqe(&self, conn_index: u32, lead: CloseLead) -> Option<Sqe> {
         let first = match lead {
+            #[cfg(test)]
             CloseLead::Nothing => return None,
             CloseLead::Shutdown => Sqe::new(
                 Op::Shutdown {
@@ -741,44 +729,10 @@ impl Ring {
         Ok(())
     }
 
-    /// Cancel a request on `conn_index` ahead of a park: its direct receive
-    /// or its hangup poll, matched by `cancel_recv_user_data`.
-    ///
-    /// Not linked to the install. A cancel cannot retract completions the
-    /// kernel has already posted, so the install is submitted separately,
-    /// once the handler has drained and re-offered.
-    pub fn submit_park_recv_cancel(
-        &mut self,
-        conn_index: u32,
-        cancel_recv_user_data: u64,
-    ) -> io::Result<()> {
-        let cancel_ud = UserData::encode(OpTag::Cancel, conn_index, 0);
-        let cancel = Sqe::new(
-            Op::Cancel {
-                target: cancel_recv_user_data,
-            },
-            cancel_ud.raw(),
-        );
-        unsafe {
-            self.push_sqe(&cancel)?;
-        }
-        Ok(())
-    }
-
     /// A real fd for the connection's socket, for `send_buffer_size`. The
     /// completion closes it.
     pub fn submit_send_buf_install(&mut self, conn_index: u32, generation: u32) -> io::Result<()> {
         let ud = UserData::encode(OpTag::SendBufInstall, conn_index, generation);
-        let entry = Sqe::new(Op::FixedFdInstall { index: conn_index }, ud.raw());
-        unsafe {
-            self.push_sqe(&entry)?;
-        }
-        Ok(())
-    }
-
-    /// Recover a real fd for a connection whose recv is already cancelled.
-    pub fn submit_park_install(&mut self, conn_index: u32, generation: u32) -> io::Result<()> {
-        let ud = UserData::encode(OpTag::ParkInstall, conn_index, generation);
         let entry = Sqe::new(Op::FixedFdInstall { index: conn_index }, ud.raw());
         unsafe {
             self.push_sqe(&entry)?;

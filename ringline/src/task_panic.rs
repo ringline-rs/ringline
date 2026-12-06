@@ -3,7 +3,7 @@
 //! A panic in user code that the runtime polls or calls on a worker is caught:
 //! connection tasks; standalone tasks from `spawn` and `spawn_with_handle`;
 //! the futures returned by `on_start` and `on_udp_bind`, and the calls that
-//! build them; building the `on_accept` (or `on_adopt`) future; `on_tick`;
+//! build them; building the `on_accept` future; `on_tick`;
 //! `on_notify`; and, on the blocking pool, `spawn_blocking` closures.
 //!
 //! A future's `Drop` is caught wherever the runtime drops a task: after `Ready`,
@@ -13,8 +13,7 @@
 //! dropped, on the worker or on the blocking pool.
 //!
 //! Not covered: the handler's own `Drop` at worker exit, which is reported by
-//! the worker's join handle; the `Drop` of a [`ParkState`](crate::ParkState),
-//! which stops the worker; `create_for_worker`, whose panic fails `launch()`;
+//! the worker's join handle; `create_for_worker`, whose panic fails `launch()`;
 //! and the `wake` of a waker kept for a combinator, whose panic goes to the
 //! panic hook only, under either policy.
 //!
