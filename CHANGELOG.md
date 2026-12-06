@@ -249,7 +249,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   wrap it in `ringline::timeout`.
 - `SendHalf::send_buffer_size` and `Connection::send_buffer_size`: the
   socket's `SO_SNDBUF`, for sizing those pieces. On io_uring it is one round
-  trip through the ring (`IORING_OP_FIXED_FD_INSTALL`).
+  trip through the ring (`IORING_OP_FIXED_FD_INSTALL`). Worker exit closes
+  the fd an install completion carries when no handler has read it.
 - `SendCompletion` (`SendFuture` in 0.6) implements `Debug`, showing the
   connection the send targets and whether its result is known.
 - `ringline::buf`: the buffer traits the disk reads and writes take by
@@ -1871,12 +1872,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   and on TLS or mio it sent nothing.
 
 ### Fixed
-
-- On io_uring, a `send_buffer_size` install completion that no handler read
-  when the worker exited leaked its fd, a second reference to the
-  connection's socket, for the life of the process. Worker exit now closes
-  it, both in the shutdown drain and when the ring is torn down after a
-  drain panic or a command left in flight.
 
 - On io_uring, worker exit did not wait for UDP sends in the kernel or
   cancel a UDP socket's multishot receive: it could free the send copy
