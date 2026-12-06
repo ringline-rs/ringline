@@ -20951,6 +20951,92 @@ mod tests {
         }
     }
 
+    /// An accept completion posted to the ring after the run loop's last
+    /// reap, on a worker with nothing left to drain: `run_shutdown`'s quiet
+    /// check passes before its first wait, and the final reap closes the
+    /// accepted fd, so the peer reads EOF.
+    #[test]
+    fn shutdown_closes_the_fd_of_an_accept_posted_after_the_last_reap() {
+        use std::io::Read;
+        use std::os::fd::IntoRawFd;
+        use std::time::Duration;
+
+        let mut el = make_test_loop();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let mut peer =
+            std::net::TcpStream::connect(listener.local_addr().expect("address")).expect("connect");
+        let accepted = listener.accept().expect("accept").0.into_raw_fd();
+        let ud = UserData::encode(OpTag::AcceptMulti, 0, 0).raw();
+        // As in `close_ring_closes_the_fds_of_unhandled_accepts`: posted to
+        // the ring on Linux 6.10 and later, queued for `reap` before that.
+        el.driver
+            .ring
+            .submit_nop_inject(ud, accepted)
+            .expect("inject");
+        el.driver.ring.submit_and_wait(1).expect("submit_and_wait");
+        el.driver.cqe_batch.clear();
+        el.driver.cqe_cursor = 0;
+
+        el.driver.run_shutdown();
+
+        peer.set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("read timeout");
+        let got = peer.read(&mut [0u8; 1]);
+        assert!(
+            matches!(got, Ok(0)),
+            "the accept's fd was not closed: {got:?}"
+        );
+    }
+
+    /// `run_shutdown` cancels a merged accept that is still armed (as on a
+    /// worker exiting while others keep running, whose socket stays
+    /// listening) and waits for its last completion. A connection that
+    /// arrives after it returns stays in the listener's backlog: no accept
+    /// takes it into a completion that nothing reaps.
+    #[test]
+    fn shutdown_cancels_an_armed_merged_accept() {
+        use crate::backend::uring::driver::AcceptArm;
+        use std::time::Duration;
+
+        let (mut el, listeners) = merged_accept_loop(&[2]);
+        el.arm_merged_accepts();
+        assert_eq!(el.driver.merged_accept_arms, vec![AcceptArm::Armed]);
+        el.driver.ring.flush().expect("flush");
+
+        el.driver.run_shutdown();
+        assert_eq!(
+            el.driver.merged_accept_arms,
+            vec![AcceptArm::Stopped],
+            "the accept's last completion was reaped"
+        );
+
+        let _client = std::net::TcpStream::connect(listeners[0].local_addr().expect("address"))
+            .expect("connect");
+        // Give an accept still armed the connection, and post its completion.
+        let _ = el
+            .driver
+            .ring
+            .submit_and_wait_timeout(1, Duration::from_millis(200));
+        let mut batch = Vec::new();
+        el.driver.ring.reap(&mut batch);
+        let mut accepted = 0;
+        for (ud, result, _) in batch {
+            if UserData(ud).tag() == Some(OpTag::AcceptMulti) && result >= 0 {
+                accepted += 1;
+                // Safety: the completion installed this fd.
+                unsafe {
+                    libc::close(result);
+                }
+            }
+        }
+        assert_eq!(accepted, 0, "an accept was armed after run_shutdown");
+        listeners[0].set_nonblocking(true).expect("nonblocking");
+        assert!(
+            listeners[0].accept().is_ok(),
+            "the connection is in the listener's backlog"
+        );
+    }
+
     // ── Non-waiting sends behind a waiting bounded send ──────────────
 
     /// Put a bounded send on `conn_index`'s ticket queue that waits, owned

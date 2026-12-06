@@ -3539,10 +3539,28 @@ impl Driver {
             // The datagram's provided buffer goes back with the ring, which
             // is unregistered below.
             OpTag::RecvUdp | OpTag::RecvMsgUdp => self.note_udp_recv_cqe(ud.conn_index(), flags),
-            // Merged accept: nothing will serve the connection.
-            OpTag::AcceptMulti if result >= 0 => unsafe {
-                libc::close(result);
-            },
+            // Merged accept: nothing will serve the connection. Without
+            // `IORING_CQE_F_MORE` the accept has ended; nothing re-arms it at
+            // shutdown.
+            OpTag::AcceptMulti => {
+                if result >= 0 {
+                    // Safety: the completion installed this fd and nothing
+                    // else has read the completion.
+                    unsafe {
+                        libc::close(result);
+                    }
+                }
+                if !cqueue::more(flags) {
+                    let listener_index = ud.conn_index();
+                    if let Some(i) = self
+                        .merged_listeners
+                        .iter()
+                        .position(|&(index, _)| index == listener_index)
+                    {
+                        self.merged_accept_arms[i] = AcceptArm::Stopped;
+                    }
+                }
+            }
             // `send_buffer_size`'s install: the result is a second reference
             // to the connection's socket, and nothing reads it now.
             OpTag::SendBufInstall if result >= 0 => unsafe {
@@ -3762,6 +3780,28 @@ impl Driver {
             }
         }
 
+        // Cancel this worker's multishot accept on each merged listener. When
+        // this worker exits while others keep running, its socket stays
+        // listening (`worker_exited` shuts the merged sockets down only when
+        // no worker is left), and an accept left armed posts a completion,
+        // carrying an fd the kernel has installed in this process, for each
+        // connection it takes. In a full shutdown `SHUT_RD` ends the accept
+        // and the cancel finds nothing. The loop below waits for each
+        // accept's last completion (no `IORING_CQE_F_MORE`), so none can
+        // arrive after the final reap.
+        let mut accept_cancels_to_retry: Vec<u64> = Vec::new();
+        for (arm, &(listener_index, _)) in
+            self.merged_accept_arms.iter().zip(&self.merged_listeners)
+        {
+            if *arm != AcceptArm::Armed {
+                continue;
+            }
+            let ud = UserData::encode(OpTag::AcceptMulti, listener_index, 0).raw();
+            if self.ring.submit_async_cancel(ud, listener_index).is_err() {
+                accept_cancels_to_retry.push(ud);
+            }
+        }
+
         // Cancel every fs, direct I/O and NVMe command. A read or write
         // waiting for a pipe or FIFO to become ready ends at once and
         // transfers nothing. An operation already in progress, on io-wq or in
@@ -3831,6 +3871,12 @@ impl Driver {
                     udp_cancels_to_retry.push(i);
                 }
             }
+            for ud in std::mem::take(&mut accept_cancels_to_retry) {
+                let listener_index = UserData(ud).conn_index();
+                if self.ring.submit_async_cancel(ud, listener_index).is_err() {
+                    accept_cancels_to_retry.push(ud);
+                }
+            }
             // A cancel for a command that has completed since finds nothing.
             for ud in std::mem::take(&mut disk_cancels_to_retry) {
                 if self.ring.submit_async_cancel(ud, 0).is_err() {
@@ -3858,6 +3904,7 @@ impl Driver {
                 && self.direct_recvs.iter().all(Option::is_none)
                 && !self.disk_commands_in_flight()
                 && !self.udp_ops_in_flight()
+                && !self.merged_accept_arms.contains(&AcceptArm::Armed)
             {
                 break;
             }
@@ -3878,6 +3925,24 @@ impl Driver {
                 self.cqe_cursor = i + 1;
                 self.handle_shutdown_cqe(user_data_raw, result, flags);
             }
+        }
+
+        // The loop can end with completions in the CQ that it has not
+        // reaped: at the bound, on a ring error, or at the quiet check, which
+        // runs before the pass's wait and so reads nothing posted since the
+        // last reap (by a submit the pushes above made, with SQPOLL by the
+        // kernel at any time, or by the run loop after its last reap). One of
+        // them can carry an fd the kernel installed in this process (a
+        // merged accept, a `send_buffer_size` install), which dropping the
+        // ring leaves open. Reap them without entering the kernel, which
+        // would submit what is still queued.
+        self.cqe_batch.clear();
+        self.cqe_cursor = 0;
+        self.ring.reap(&mut self.cqe_batch);
+        for i in 0..self.cqe_batch.len() {
+            let (user_data_raw, result, flags) = self.cqe_batch[i];
+            self.cqe_cursor = i + 1;
+            self.handle_shutdown_cqe(user_data_raw, result, flags);
         }
 
         if self.send_slab.has_in_flight() {
