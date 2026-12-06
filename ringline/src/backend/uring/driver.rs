@@ -3422,7 +3422,7 @@ impl Driver {
     }
 
     /// Handle one completion in `run_shutdown`.
-    fn handle_shutdown_cqe(&mut self, user_data_raw: u64, result: i32, flags: u32) {
+    pub(crate) fn handle_shutdown_cqe(&mut self, user_data_raw: u64, result: i32, flags: u32) {
         let ud = UserData(user_data_raw);
         let Some(tag) = ud.tag() else {
             return;
