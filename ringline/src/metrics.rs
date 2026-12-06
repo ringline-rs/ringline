@@ -221,7 +221,11 @@ pub mod ring {
     /// counted but never submitted. A send the kernel returns short or refuses
     /// with `EAGAIN` is resent from plain iovecs and still counted once.
     pub const SEND_FIXED_BUFFER: usize = 10;
-    pub const COUNT: usize = 11;
+    /// io_uring: submits a worker made partway through polling its ready
+    /// tasks, because the tasks polled so far had sealed `SUBMIT_AFTER_SEALED`
+    /// (64 KiB) of TLS records. The submit after the last task is not counted.
+    pub const SUBMIT_MID_PASS: usize = 11;
+    pub const COUNT: usize = 12;
 }
 
 /// Slot indices for `RECV_RING`: copies in the receive path.
@@ -458,6 +462,7 @@ pub fn init_metadata() {
         "op".into(),
         "send_fixed_buffer".into(),
     );
+    RING.insert_metadata(ring::SUBMIT_MID_PASS, "op".into(), "submit_mid_pass".into());
 
     POOL.insert_metadata(pool::SEND_EXHAUSTED, "op".into(), "send_exhausted".into());
     POOL.insert_metadata(pool::TIMER_EXHAUSTED, "op".into(), "timer_exhausted".into());
@@ -556,6 +561,7 @@ mod tests {
             ring::SHUTDOWN_STALE,
             ring::PUSH_RETRY_WAITS,
             ring::SEND_FIXED_BUFFER,
+            ring::SUBMIT_MID_PASS,
         ] {
             assert!(RING.increment(idx), "RING[{idx}] out of bounds");
         }
