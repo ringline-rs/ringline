@@ -159,8 +159,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// use the heap memory this event loop owns until they end, so the caller
     /// leaks it. What other threads are waiting on is released here, and the
     /// fds delivered by completions this loop never handled are closed: an
-    /// accepted connection is an ordinary fd, which closing the ring leaves
-    /// open.
+    /// accepted connection and the fd a `send_buffer_size` install carries
+    /// (a second reference to a connection's socket) are ordinary fds, which
+    /// closing the ring leaves open.
     ///
     /// # Safety
     /// The ring is dropped here, so the caller must leak this event loop.
@@ -20832,6 +20833,44 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A `SendBufInstall` completion the loop never handled carries a second
+    /// reference to a connection's socket, and `close_ring` closes it.
+    #[test]
+    fn close_ring_closes_the_fd_of_an_unhandled_send_buffer_install() {
+        let mut el = make_test_loop();
+        let sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+        let fd = unsafe { libc::dup(std::os::fd::AsRawFd::as_raw_fd(&sock)) };
+        assert!(fd >= 0);
+        let ud = UserData::encode(OpTag::SendBufInstall, 0, 0).raw();
+        el.driver.cqe_batch.clear();
+        el.driver.cqe_batch.push((ud, fd, 0));
+        el.driver.cqe_cursor = 0;
+
+        // Safety: the loop is leaked below, as the worker leaks it.
+        unsafe { el.close_ring() };
+        std::mem::forget(el);
+
+        let rc = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        let errno = std::io::Error::last_os_error().raw_os_error();
+        assert_eq!(rc, -1, "the install's fd was not closed");
+        assert_eq!(errno, Some(libc::EBADF));
+    }
+
+    /// The shutdown drain closes the fd of a `SendBufInstall` completion.
+    #[test]
+    fn shutdown_closes_the_fd_of_a_send_buffer_install() {
+        let mut el = make_test_loop();
+        let sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+        let fd = unsafe { libc::dup(std::os::fd::AsRawFd::as_raw_fd(&sock)) };
+        assert!(fd >= 0);
+        let ud = UserData::encode(OpTag::SendBufInstall, 0, 0).raw();
+        el.driver.handle_shutdown_cqe(ud, fd, 0);
+        let rc = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        let errno = std::io::Error::last_os_error().raw_os_error();
+        assert_eq!(rc, -1, "the install's fd was not closed");
+        assert_eq!(errno, Some(libc::EBADF));
     }
 
     /// An accept completion the loop never handled carries an ordinary fd the

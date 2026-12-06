@@ -1872,6 +1872,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- On io_uring, a `send_buffer_size` install completion that no handler read
+  when the worker exited leaked its fd, a second reference to the
+  connection's socket, for the life of the process. Worker exit now closes
+  it, both in the shutdown drain and when the ring is torn down after a
+  drain panic or a command left in flight.
+
 - On io_uring, worker exit did not wait for UDP sends in the kernel or
   cancel a UDP socket's multishot receive: it could free the send copy
   pool, the send slots' `msghdr`s and the receive's provided buffer ring
