@@ -536,8 +536,8 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             // the earliest deadline from `Driver::next_deadline` (a
             // handshake, close or connect deadline, the send backstop's next
             // run, the end of a merged accept's backoff, the next retry of
-            // what the ring refused, or a UDP re-arm delayed after a receive
-            // error). The bound is
+            // what the ring refused, a UDP re-arm delayed after a receive
+            // error, or the next pass of a pending park drain). The bound is
             // read here, after every task poll and orphan release of the
             // iteration, so a timer armed in this iteration bounds this wait.
             //
@@ -1162,8 +1162,8 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// from `Driver::next_deadline` (a handshake, close or connect deadline,
     /// the send backstop's next run, the deferred hangup poll re-arms
     /// (`hangup_rearm_at`), the end of a merged accept's backoff, the next
-    /// retry of what the ring refused, or a UDP re-arm delayed after a receive
-    /// error), whichever is first.
+    /// retry of what the ring refused, a UDP re-arm delayed after a receive
+    /// error, or the next pass of a pending park drain), whichever is first.
     /// Zero when that has passed. `None` when there is no tick and no
     /// deadline: the wait then lasts until a completion.
     fn wait_bound(&mut self) -> Option<std::time::Duration> {
@@ -9556,6 +9556,42 @@ mod tests {
         (0..el.driver.park_drain.len() as u32)
             .filter(|&i| el.driver.park_drain[i as usize].is_some())
             .collect()
+    }
+
+    /// A pending park drain counts down one of its `PARK_DRAIN_TICKS` per loop
+    /// iteration, so it bounds the wait (`Driver::next_deadline`) even with
+    /// no tick (F15). Without the bound an idle worker waits for an unrelated
+    /// completion.
+    #[test]
+    fn pending_park_drain_bounds_the_wait() {
+        let mut el = make_test_loop();
+        el.driver.next_tick = None;
+        el.driver.tick_interval = None;
+        let a = accept_connection(&mut el);
+        assert!(
+            el.wait_bound().is_none(),
+            "control: nothing bounds the wait"
+        );
+        el.driver
+            .set_park_drain(a, test_drain(el.driver.connections.generation(a)));
+        assert!(el.may_block(), "a pending drain does not stop blocking");
+        let poll = crate::backend::uring::driver::PARK_DRAIN_POLL;
+        let before = std::time::Instant::now();
+        let at = el
+            .driver
+            .next_deadline()
+            .expect("a pending drain bounds the wait");
+        assert!(
+            at >= before + poll && at <= std::time::Instant::now() + poll,
+            "the bound is PARK_DRAIN_POLL from now"
+        );
+        assert!(el.wait_bound().is_some());
+        el.driver.set_park_drain(a, None);
+        el.drive_park_drains();
+        assert!(
+            el.wait_bound().is_none(),
+            "a cleared drain still bounds the wait"
+        );
     }
 
     /// Every live drain is on the pending list exactly once.
