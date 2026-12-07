@@ -1451,7 +1451,7 @@ impl RinglineBuilder {
     /// with `InvalidInput`, and so does a path containing a NUL byte at any
     /// position, as `std::os::unix::net::UnixListener::bind` does. A leading
     /// NUL does not select an abstract name; on Linux, use
-    /// [`bind_unix_abstract`](Self::bind_unix_abstract) for that.
+    /// `bind_unix_abstract` for that.
     ///
     /// [`Runtime::bound_addr_of`] reports `None` for a Unix listener.
     pub fn bind_unix(mut self, path: impl AsRef<Path>) -> Self {

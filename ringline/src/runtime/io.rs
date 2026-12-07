@@ -823,7 +823,7 @@ pub fn connect(addr: SocketAddr) -> TcpConnect {
 /// kind `InvalidInput` on both backends, as
 /// `std::os::unix::net::UnixStream::connect` does. A
 /// leading NUL does not select an abstract name; on Linux, use
-/// [`connect_unix_abstract`] for that.
+/// `connect_unix_abstract` for that.
 ///
 /// ```ignore
 /// let conn = connect_unix(path).await?;

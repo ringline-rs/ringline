@@ -10,7 +10,7 @@
 #     mio has no Unix connect),
 #   - the lib unit tests matching `unix` and `connect` (the uring connect
 #     retry now pushes the stored address length, `connect_addr_lens`),
-#   - clippy -D warnings on both backends.
+#   - clippy -D warnings and rustdoc -D warnings on both backends.
 # Then two mutations on io_uring, each of which must fail tests:
 #   - nul: the NUL check in `unix_path_to_sockaddr` disabled.
 #   - trailing: `unix_abstract_to_sockaddr` counts one byte more (a trailing
@@ -25,8 +25,8 @@ name = "unix abstract names verify on {image}"
 
 [params]
 image = "debian-13-6.12"
-ref = "880a074f"
-repo = "https://github.com/brayniac/ringline"
+ref = "880a074f08ca885fd425e5593ca41551cb99f50e"
+repo = "https://github.com/ringline-rs/ringline"
 patch_artifact = "set-me"
 
 [[jobs]]
@@ -87,6 +87,8 @@ echo 1 > /home/anvil/status
     grep -E "^test .*(unix|nul|abstract).* ok$" /home/anvil/$label.out | head -60
     [ $rc -eq 0 ] || { tail -40 /home/anvil/$label.out; ok=0; }
   }
+  RUSTDOCFLAGS="-D warnings" run doc_uring doc --locked --no-deps -p ringline
+  RUSTDOCFLAGS="-D warnings" run doc_mio doc --locked --no-deps -p ringline --features force-mio
   run clippy_uring clippy --locked --all-targets -- -D warnings
   run clippy_mio clippy --locked --all-targets --features force-mio -- -D warnings
   run echo_uring test --locked -p ringline --test echo bind_unix
