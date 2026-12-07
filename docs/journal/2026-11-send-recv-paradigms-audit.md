@@ -2957,7 +2957,7 @@ which calls `close_connection` (`backend/portable/event_loop.rs:960–971`,
 `:1280–1288`). io_uring: `handle_tls_recv_direct`'s error arm calls
 `fail_recv` and `close_connection` (`backend/uring/event_loop.rs:1486–1505`).
 The close tears down through `drain_pending_closes` (mio) or `handle_close`
-(io_uring, `:4040`), both of which call `Executor::remove_connection` and
+(io_uring, `:4041`), both of which call `Executor::remove_connection` and
 drop the task wherever it is parked. A record decrypted before the reset
 sits in the accumulator, and no reader sees it.
 
@@ -2969,7 +2969,14 @@ but a reset fires it: the re-armed receive returns the queued record first
 measured that on io_uring), then `-ECONNRESET`. So the TLS half of L4
 applies to io_uring too; that is by reading and was not run.
 
-MEASURED_PLACEHOLDER
+Measured on mio (macOS, unbuffered engine), with a unit test in
+`backend/portable/event_loop.rs` that was run and not committed: on an
+established TLS connection with no reader (`install_handshaked_tls`), the
+peer sends one 4-byte application-data record; the loop is pumped until
+`recv_buffered` is 4; the peer sets `SO_LINGER {on, 0}` and closes. The
+loop then requested the close with `recv_buffered` still 4 and `read =
+ReadHalf::Error`. The task drop that follows, in `drain_pending_closes`,
+was not observed in that test; it is by reading.
 
 This can be fixed without changing when TLS receives. The rule io_uring
 plaintext already follows in `handle_hangup_peek` is: record the end, and
@@ -2979,11 +2986,24 @@ store the error with `Executor::fail_recv`, wake the reader, and do not call
 `close_connection`. `recv_finished()` is then true, so a reader gets the
 buffered bytes, then the error once (`with_data_result`'s contract, which
 `take_recv_error` already implements), then `Ok(0)`; the connection closes
-when the task returns or drops its halves, as after a peer FIN. A send after
-the reset fails and aborts the connection as it does now. The change is two
-error arms, one per backend, and the same treatment for
-`TlsRecvResult::Error` after good records (a decrypt failure behind valid
-plaintext), which closes through `abort_connection` today. A mio unit test
+when the task returns or drops its halves. Unlike today, a task parked away
+from the connection (on a channel or a timer) then keeps the slot until it
+reads, sends or returns; after a reset the socket cannot send, so this is
+not the same as the state after a peer FIN. The send path needs the same
+rule. A send that fails after the reset, including one queued before it,
+reaches `abort_connection` (`backend/uring/event_loop.rs:3146`, which skips
+the abort drain for a TLS connection because it is not `recv_direct`;
+`backend/portable/event_loop.rs:864`), and that closes the connection
+without looking at the accumulator. `abort_connection` would set `read =
+ReadHalf::Error` and not close while `recv_buffered > 0`, and keep the
+first stored error: `Executor::fail_recv` overwrites it
+(`runtime/mod.rs:956`), so the reader would otherwise see the send's `EPIPE`
+in place of `ECONNRESET`. The fix is then three arms per backend: the
+receive error, `TlsRecvResult::Error` after good records (a decrypt failure
+behind valid plaintext, which closes through `abort_connection` today), and
+`abort_connection`. Not checked: whether the buffered engine
+(`tls-buffered`) can hold plaintext inside rustls, outside the accumulator,
+when the `recv_buffered` check runs. A mio unit test
 (peer record, then `SO_LINGER {on, 0}` close, no reader) fails before the
 fix; the io_uring test needs SystemsLab.
 
@@ -3019,9 +3039,11 @@ Costs, per item:
    queue; `backend/uring/driver.rs:3743–3745` already notes this. Today a
    task that returns without reading after the peer's close_notify and FIN
    closes with a FIN on both backends, because the runtime read them. With
-   the change it closes with an RST: the peer does not get the task's
-   close_notify, and data still in the task's send buffer that the peer has
-   not acknowledged is lost. A peer that half-closes after its request and
+   the change it closes with an RST: the task's close_notify, and any
+   data not yet transmitted, are discarded, and data already in flight is
+   not retransmitted, so the peer may get a truncated response, with or
+   without the close_notify. This is from the kernel's behaviour, not
+   measured here. A peer that half-closes after its request and
    keeps reading the response would see the response cut short. I don't know
    how common that pattern is over TLS. On io_uring the same RST already
    happens today when tickets, a KeyUpdate, or a close_notify without a FIN
@@ -3029,8 +3051,8 @@ Costs, per item:
    `Close` of a TLS connection whose read half has not ended, discarding
    what it reads; on io_uring that is one more request in
    `try_finalize_close`'s chain (Domain Invariant 8), and on mio one `Recv`
-   before the `Close`. Bytes that arrive after the close are reset by the
-   kernel today as well.
+   before the `Close`. Bytes that arrive after the `Close` make the
+   kernel send an RST today as well.
 3. KeyUpdate. A peer's KeyUpdate is processed when a read decrypts it; with
    `update_requested`, rustls queues its reply and sends it ahead of the next
    record the task writes (`perhaps_write_key_update`, see
@@ -3041,8 +3063,10 @@ Costs, per item:
    io_uring has this today; it is a change on mio only. rustls's own
    key update near the confidentiality limit is on the send side and is
    unaffected.
-4. Session tickets. A TLS 1.3 server sends NewSessionTicket after it reads
-   the client's Finished, so the tickets reach a ringline client after its
+4. Session tickets. A TLS 1.3 server usually sends NewSessionTicket after
+   it reads the client's Finished (RFC 8446 section 4.6.1 also lets a server
+   that does not ask for a client certificate send them with its own
+   Finished, and then the handshake's receive stores them), so the tickets reach a ringline client after its
    handshake has completed and its receive has stopped re-arming. The
    builder's `TlsClientConfig` keeps rustls's default in-memory `Resumption`
    for TCP (`ringline-tls-config/src/lib.rs:428–437`), so tickets are stored
@@ -3076,7 +3100,7 @@ What it removes:
   contract change, for example a `Hangup` that reports read-closed
   separately (mio's `Event::is_read_closed`, EPOLLRDHUP or `EV_EOF`), on all
   three backends of the portable driver. This keeps item 2's FIN after a
-  clean peer close and gives up L5's io_uring TLS half.
+  clean peer close and leaves L5's io_uring TLS half unfixed.
 - Document the current behaviour and change nothing, beyond the reset fix.
 
 ### Recommendation
@@ -3088,7 +3112,8 @@ turns the close into an RST, which is a regression on io_uring for the
 common close sequence. With it, the remaining costs are that `peer_closed()`
 reports a clean TLS close only once a read reaches it, and that on mio
 KeyUpdate replies and ticket storage wait for the first read, which io_uring
-already does. The reset loss then needs no separate fix.
+already does. The reset loss then needs no separate fix, where the
+standalone fix would need three arms per backend.
 
 If the owner does not want the extra close-path request, the second choice
 is the status quo plus the reset fix on both backends, and documenting L5's
