@@ -3222,5 +3222,17 @@ was already passing: `handle_recv_udp` queued an empty datagram before this
 change.
 Unit tests: `take_segments_*` in `runtime/mod.rs`,
 `a_connected_udp_socket_rearms_a_multishot_recvmsg` in the io_uring event
-loop. Linux results are in the PR.
+loop.
+
+Linux, one run (Debian 13, kernel 6.12.116, SystemsLab experiment
+01a25270-464e-710e-14fe-5057b8c1eb13, spec
+`experiments/udp-connected-gro-verify.toml`): clippy `-D warnings` clean on
+io_uring and force-mio; `tests/udp.rs` 44 passed on io_uring and 43 on
+force-mio; the lib's `udp`, `take_segments` and `engine` tests pass. With
+the fix reverted (`ringline/src` restored, the new tests kept), all three
+integration tests above fail on io_uring: the GSO send arrived as one
+300-byte datagram, the truncated datagram as 256 bytes before `small`, and
+`recv_batch` handed out `a` again and ran four callbacks for one returned
+count. On force-mio only the `recv_batch` test fails, with the same
+events; the truncation test is skipped there (`UdpRecvBufferRing` is false).
 
