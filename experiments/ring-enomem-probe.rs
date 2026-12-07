@@ -9,7 +9,9 @@
 //! Subcommands (sizes are SQ and CQ entries):
 //!
 //! - `one SQ CQ`: set up one ring and exit; exit status 12 on ENOMEM, after
-//!   printing the state below.
+//!   printing the state below (not with `PROBE_QUIET` set). With
+//!   `PROBE_RETRY_MS` set, a failed setup is retried at that interval for up
+//!   to 5 s and the first success reported.
 //! - `hold N SQ CQ`: set up N rings in this process and keep them; prints
 //!   one line per failure and a summary.
 //! - `churn PROCS ITERS SQ CQ`: PROCS threads each run `one` as a child
@@ -119,7 +121,34 @@ fn main() {
                 Ok(r) => drop(r),
                 Err(e) => {
                     println!("ONE_FAIL sq={sq} cq={cq} err={e}");
-                    state("one-fail");
+                    if std::env::var_os("PROBE_QUIET").is_none() {
+                        state("one-fail");
+                    }
+                    // With PROBE_RETRY_MS set, retry every that many ms (up
+                    // to 5 s) and report when setup first succeeds, to tell a
+                    // transient failure from a lasting one.
+                    if let Some(ms) = std::env::var("PROBE_RETRY_MS")
+                        .ok()
+                        .and_then(|v| v.parse::<u64>().ok())
+                    {
+                        let start = Instant::now();
+                        let mut tries = 0u32;
+                        loop {
+                            std::thread::sleep(Duration::from_millis(ms));
+                            tries += 1;
+                            if ring(sq, cq).is_ok() {
+                                println!(
+                                    "ONE_RETRY_OK tries={tries} ms={}",
+                                    start.elapsed().as_millis()
+                                );
+                                break;
+                            }
+                            if start.elapsed() > Duration::from_secs(5) {
+                                println!("ONE_RETRY_GAVE_UP tries={tries}");
+                                break;
+                            }
+                        }
+                    }
                     std::process::exit(e.raw_os_error().unwrap_or(1));
                 }
             }
@@ -162,8 +191,13 @@ fn main() {
                                 Some(0) => {}
                                 Some(12) => {
                                     enomem += 1;
+                                    let text = String::from_utf8_lossy(&out.stdout);
                                     if enomem <= 2 {
-                                        print!("{}", String::from_utf8_lossy(&out.stdout));
+                                        print!("{text}");
+                                    } else {
+                                        for l in text.lines().filter(|l| l.starts_with("ONE_RETRY")) {
+                                            println!("{l}");
+                                        }
                                     }
                                 }
                                 _ => other += 1,
