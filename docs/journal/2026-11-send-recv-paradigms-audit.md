@@ -2938,8 +2938,8 @@ itself changed no code; the change is RINGLINE-57. Read at
 880a074f (`main`). Paths are relative to `ringline/src/`. "mio" is the
 portable driver (`backend/portable/`); the backend it runs on does not
 change anything below, except that on Ringkern a `Hangup` after the peer's
-FIN completes with 0 even with bytes waiting
-(`backend/portable/ringkern.rs:32–37`), so the `Recv` it arms reads them
+FIN or a reset completes with 0 even with bytes waiting
+(`backend/portable/ringkern.rs:32–37`, `:216–222`), so the `Recv` it arms reads them
 with no reader. Claims are from reading the code unless marked
 measured.
 
@@ -2971,8 +2971,8 @@ drop the task wherever it is parked. A record decrypted before the reset
 sits in the accumulator, and no reader sees it.
 
 mio reaches this with no reader at all: the `Hangup` reports the record, the
-`Recv` decrypts it, and the next `Hangup`, or the `Recv` it arms, reports
-the reset. io_uring reaches it only after the hangup poll fires,
+`Recv` decrypts it, the next `Hangup` completes with 0, and the `Recv`
+that 0 arms returns the reset. io_uring reaches it only after the hangup poll fires,
 but a reset fires it: the re-armed receive returns the queued record first
 (the kernel keeps the receive queue after an RST; the plaintext arm of L4
 measured that on io_uring), then `-ECONNRESET`. So the TLS half of L4
@@ -3042,7 +3042,8 @@ by backend.
   set `read = ReadHalf::Error`, store the error with `Executor::fail_recv`,
   wake the reader, and do not call `close_connection`. The end must be
   recorded there, not left for later: a failing `Recv` clears the
-  backend's stored error (`backend/portable/mio.rs:913–916`).
+  backend's stored error (`backend/portable/mio.rs:899–902`, or `:913–916`
+  where the peek left the socket's error in place).
 
 A plaintext connection has the same losses today: through `abort_connection`
 on both backends (io_uring's abort drain reads the socket but still drops a
@@ -3094,8 +3095,8 @@ Costs, per item:
    lead is an `ASYNC_CANCEL`, which does not cancel a request ahead of it
    in its own chain, so the receive must not block. Worker exit closes
    through `run_shutdown`'s own cancel-lead chain
-   (`backend/uring/driver.rs:3730–3762`, and `:3898` for connections holding
-   zero-copy entries), which this does not cover. On mio,
+   (`backend/uring/driver.rs:3730–3762`, and `:3898` for connections that held
+   slab entries or whose Close push was refused), which this does not cover. On mio,
    `Recv` waits for bytes and `Close` cancels every other operation on the
    fd (`backend/completion_backend/mod.rs:215–217`, `:254–258`), so a
    `Recv` queued with the `Close` is cancelled without reading. The driver
@@ -3138,7 +3139,8 @@ What it removes:
   closed with `QuotaExceeded` while its task is parked elsewhere. On io_uring
   that path exists only after the FIN, bounded by what the peer sent before
   it.
-- Part of L4's TLS half: nothing is decrypted without a parked reader. A
+- Part of L4's TLS half: nothing is decrypted without a parked reader,
+  except on Ringkern after the peer's FIN or a reset (see above). A
   receive can still return more records than the parser takes. Those are
   lost when a failed send reaches `abort_connection` (both backends), or
   when a reset reaches mio's receive error arm through the `Recv` a
