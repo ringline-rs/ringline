@@ -4,7 +4,7 @@
 # Applies the change to {ref} and, on the io_uring build and on force-mio:
 #   - clippy --all-targets -D warnings;
 #   - ringline/tests/udp.rs in full;
-#   - the lib's UDP, take_segments and engine-encoding unit tests (io_uring).
+#   - the ringline lib unit tests in full.
 # Then reverts the fix by restoring {ref}'s ringline/src (tests/udp.rs keeps
 # the new tests) and runs three tests that must fail on io_uring:
 #   udp_gro_splits_a_coalesced_datagram                   (F9, GRO)
@@ -22,7 +22,7 @@ name = "udp connected GRO verify on {image}"
 
 [params]
 image = "debian-13-6.12"
-ref = "880a074f"
+ref = "c720d331"
 repo = "https://github.com/ringline-rs/ringline"
 patch_artifact = "set-me"
 
@@ -86,10 +86,11 @@ set -o pipefail
     grep -E "^test |test result|panicked|assert" /home/anvil/udp-$tag.out
   done
 
-  for filt in udp take_segments engine; do
-    cargo test --locked -p ringline --lib $filt > /home/anvil/lib-$filt.out 2>&1
-    rc=$?; echo "RESULT uring lib_$filt rc=$rc"
-    grep -E "test result|panicked|FAILED" /home/anvil/lib-$filt.out
+  for feat in "" "--features force-mio"; do
+    tag=${feat:+mio}; tag=${tag:-uring}
+    cargo test --locked -p ringline $feat --lib > /home/anvil/lib-$tag.out 2>&1
+    rc=$?; echo "RESULT $tag lib_rc=$rc"
+    grep -E "test result|panicked|FAILED" /home/anvil/lib-$tag.out
   done
 
   # Revert the fix: {ref}'s ringline/src, with the new tests/udp.rs.
