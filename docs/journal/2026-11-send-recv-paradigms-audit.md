@@ -2998,14 +2998,15 @@ without looking at the accumulator. `abort_connection` would set `read =
 ReadHalf::Error` and not close while `recv_buffered > 0`, and keep the
 first stored error: `Executor::fail_recv` overwrites it
 (`runtime/mod.rs:956`), so the reader would otherwise see the send's `EPIPE`
-in place of `ECONNRESET`. The fix is then three arms per backend: the
-receive error, `TlsRecvResult::Error` after good records (a decrypt failure
-behind valid plaintext, which closes through `abort_connection` today), and
-`abort_connection`. Not checked: whether the buffered engine
+in place of `ECONNRESET`. The fix is then two changes per backend: the
+receive error arm, and `abort_connection`, which both a failed send and
+`TlsRecvResult::Error` after good records (a decrypt failure behind valid
+plaintext) reach. Not checked: whether the buffered engine
 (`tls-buffered`) can hold plaintext inside rustls, outside the accumulator,
-when the `recv_buffered` check runs. A mio unit test
-(peer record, then `SO_LINGER {on, 0}` close, no reader) fails before the
-fix; the io_uring test needs SystemsLab.
+when the `recv_buffered` check runs. The measured test
+above, with its assertions reversed (no close requested, `recv_buffered`
+still 4, the reset stored for the reader), would fail before the fix and
+pass after it; that was not run. The io_uring test needs SystemsLab.
 
 Under the parked-only rule proposed below this fix is not needed. Nothing
 is decrypted without a reader, and a reader parks only when its parser has
@@ -3064,10 +3065,11 @@ Costs, per item:
    key update near the confidentiality limit is on the send side and is
    unaffected.
 4. Session tickets. A TLS 1.3 server usually sends NewSessionTicket after
-   it reads the client's Finished (RFC 8446 section 4.6.1 also lets a server
-   that does not ask for a client certificate send them with its own
-   Finished, and then the handshake's receive stores them), so the tickets reach a ringline client after its
-   handshake has completed and its receive has stopped re-arming. The
+   it reads the client's Finished, so the tickets reach a ringline client
+   after its handshake has completed and its receive has stopped re-arming.
+   (RFC 8446 section 4.6.1 also lets a server that does not ask for a client
+   certificate send them with its own Finished; the handshake's receive then
+   stores them, on both backends.) The
    builder's `TlsClientConfig` keeps rustls's default in-memory `Resumption`
    for TCP (`ringline-tls-config/src/lib.rs:428–437`), so tickets are stored
    when a read decrypts them. A client task that reads at least once stores
@@ -3113,7 +3115,7 @@ common close sequence. With it, the remaining costs are that `peer_closed()`
 reports a clean TLS close only once a read reaches it, and that on mio
 KeyUpdate replies and ticket storage wait for the first read, which io_uring
 already does. The reset loss then needs no separate fix, where the
-standalone fix would need three arms per backend.
+standalone fix would need two changes per backend.
 
 If the owner does not want the extra close-path request, the second choice
 is the status quo plus the reset fix on both backends, and documenting L5's
