@@ -15,10 +15,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   against a `Backend`. `Capability` is `#[non_exhaustive]` and has two
   variants: `UdpSendSlots` (UDP sends are copied into send slots and
   complete later; `PoolExhausted` means no slot is free, and a datagram
-  longer than a send pool slot is refused with `Io(InvalidInput)`) and `UdpRecvBufferRing` (UDP receives land in a ring
-  of `udp_recv_buffer` buffers; a datagram that does not fit in a buffer
-  with its 144-byte receive header and address region is dropped). Both are true on the io_uring backend and false on
-  mio and on the portable driver over io_uring (below).
+  longer than a send pool slot is refused with `Io(InvalidInput)`) and
+  `UdpRecvBufferRing` (UDP receives land in a ring of `udp_recv_buffer`
+  buffers; a datagram that does not fit in a buffer with its 144-byte
+  receive header and address region (176 bytes with `udp_gro`) is
+  dropped). Both are true on the io_uring backend and false on mio and on
+  the portable driver over io_uring (below).
 
 - An opt-in build, `RUSTFLAGS="--cfg ringline_uring_backend"` on Linux 6.8
   or later, runs the portable driver (the one the mio backend uses) on

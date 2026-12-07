@@ -3191,8 +3191,8 @@ L11 was decided by the owner: a connected UDP socket on io_uring receives
 through the multishot `recvmsg` path unconnected sockets use, with `UDP_GRO`
 left on. `OpTag::RecvUdp`, `handle_recv_udp`, `Ring::submit_multishot_recv_udp`
 and `sqe::Op::RecvMulti` are removed; `handle_recv_msg_udp` handles every
-socket. The send side is unchanged: a send to the connected peer still uses
-`SendUdp`. That closes F9's three cases on io_uring with one mechanism: the
+socket. The send side is unchanged: a send to the connected peer without
+GSO still uses `SendUdp` (`use_send_fast_path`). That closes F9's three cases on io_uring with one mechanism: the
 `UDP_GRO` control message gives the segment size, `MSG_TRUNC` drops a
 truncated datagram (U3b, as on an unconnected socket), and an empty
 datagram completes with the header length and is queued. The peer address
@@ -3240,20 +3240,22 @@ Consequences recorded from the review, not measured:
 
 - A connected socket's buffer now holds the 144-byte header and address
   region (176 with GRO), so its largest datagram is `buffer_size` minus
-  that, as on an unconnected socket; it was `buffer_size`. `ringline-benchmarks`
-  sizes buffers at `(msg_size + 4096).min(65535)`; above 65391 bytes its
-  unconnected server already dropped the datagram before this change.
+  that, as on an unconnected socket; it was `buffer_size`. The connected UDP
+  benchmark clients (`udp.rs`, `udp_remote.rs`) size buffers at
+  `(msg_size + 4096).min(65535)`, and their unconnected servers at least
+  that; above 65391 bytes the server already dropped the datagram before
+  this change.
 - The source address `recv_from` reports on a connected io_uring socket is
   the kernel's `msg_name`, as on mio, not `connected_peer`. They differ for a
   socket connected to an unspecified address.
 - `ringline-benchmarks`' HTTP/3 benchmark turns on `udp_gro` for messages
-  of 4096 bytes or more and calls `recv_batch_timed(8, ..)`, so a coalesced receive of many segments now
-  takes several passes of its loop instead of one. Compare that benchmark
+  of 4096 bytes or more and calls `recv_batch_timed(8, ..)`, so a coalesced
+  receive of many segments now takes several passes of its loop instead of one. Compare that benchmark
   across this change before quoting numbers from it.
-- The mutations in `experiments/udp-rearm-errno-verify.toml`,
-  `udp-zero-length-verify.toml` and `completion-results-verify.toml` address
-  `handle_recv_udp`, which is removed. Run against a ref at or after this
-  change, those mutations change nothing (`udp-zero-length-verify` reports
-  it as `CHANGED_OTHER_THAN_ONE_LINE`); at their original refs they still
-  apply.
+- M7 in `experiments/udp-rearm-errno-verify.toml`, M3 in
+  `completion-results-verify.toml` and M1 in `udp-zero-length-verify.toml`
+  address `handle_recv_udp`, which is removed. Run against a ref at or after
+  this change, M7 and M3 report `APPLIED_NOTHING` and M1 reports
+  `CHANGED_OTHER_THAN_ONE_LINE`; the other mutations still apply. At their
+  original refs all of them apply.
 
