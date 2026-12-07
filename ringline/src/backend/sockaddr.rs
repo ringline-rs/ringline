@@ -67,6 +67,9 @@ fn memoffset(sa: &crate::sys::sockaddr_un) -> usize {
 }
 
 /// Write a Unix socket path into a sockaddr_storage, return the address length.
+///
+/// A path with a NUL at any position but the first is `InvalidInput`. A
+/// leading NUL is an abstract-namespace name, which only Linux supports.
 pub(crate) fn unix_path_to_sockaddr(
     path: &std::path::Path,
     storage: &mut libc::sockaddr_storage,
@@ -74,6 +77,15 @@ pub(crate) fn unix_path_to_sockaddr(
     let sa = storage as *mut _ as *mut crate::sys::sockaddr_un;
     let path_bytes = path.as_os_str().as_encoded_bytes();
     let max_len = std::mem::size_of_val(unsafe { &(*sa).sun_path }) - 1;
+    // The kernel reads a path up to its first NUL, so `foo\0bar` would bind
+    // or connect at `foo`. A leading NUL is a Linux abstract-namespace name
+    // and is passed through.
+    if path_bytes.iter().skip(1).any(|&b| b == 0) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "unix socket path contains a NUL byte after its first byte",
+        ));
+    }
     if path_bytes.len() > max_len {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -221,5 +233,26 @@ mod unix_path_tests {
         let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
         let err = unix_path_to_sockaddr(Path::new(&name), &mut storage).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_path_with_interior_nul_is_invalid_input() {
+        use std::os::unix::ffi::OsStrExt;
+        for raw in [&b"foo\0bar"[..], b"foo\0", b"\0foo\0bar"] {
+            let path = Path::new(std::ffi::OsStr::from_bytes(raw));
+            let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+            let err = unix_path_to_sockaddr(path, &mut storage).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{raw:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_path_with_leading_nul_is_accepted() {
+        use std::os::unix::ffi::OsStrExt;
+        let path = Path::new(std::ffi::OsStr::from_bytes(b"\0ringline-abstract"));
+        let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        assert!(unix_path_to_sockaddr(path, &mut storage).is_ok());
     }
 }

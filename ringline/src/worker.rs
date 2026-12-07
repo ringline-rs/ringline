@@ -1442,7 +1442,13 @@ impl RinglineBuilder {
     /// process has since bound at the path is not removed. To replace a
     /// running server's socket, remove the file before `launch`. A path
     /// longer than `sun_path` allows (103 bytes on macOS, 107 on Linux) fails
-    /// with `InvalidInput`.
+    /// with `InvalidInput`, and so does a path with a NUL at any position
+    /// but the first (the kernel would cut it short there).
+    ///
+    /// On Linux only, a path whose first byte is NUL is an abstract-namespace
+    /// name: the socket has no file, and nothing is probed or removed. The
+    /// bound name is the bytes after the NUL plus one trailing NUL. Other
+    /// platforms have no abstract names.
     pub fn bind_unix(mut self, path: impl AsRef<Path>) -> Self {
         self.listeners.push(ListenerSpec {
             addr: BindAddr::Unix(path.as_ref().to_path_buf()),

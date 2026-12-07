@@ -819,6 +819,10 @@ pub fn connect(addr: SocketAddr) -> TcpConnect {
 /// same way (see [`connect`]'s "Ring backpressure"), except that its
 /// `WouldBlock` has no `raw_os_error()`.
 ///
+/// A path with a NUL at any position but the first fails with `InvalidInput`.
+/// On Linux only, a path whose first byte is NUL names an abstract-namespace
+/// socket, as in [`bind_unix`](crate::RinglineBuilder::bind_unix).
+///
 /// ```ignore
 /// let conn = connect_unix(path).await?;
 /// let conn = connect_unix(path).timeout(Duration::from_millis(500)).await?;

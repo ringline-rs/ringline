@@ -7909,6 +7909,66 @@ fn bind_unix_does_not_delete_a_regular_file() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// A path with a NUL after its first byte fails the launch with
+/// `InvalidInput`: the kernel would cut it short at the NUL.
+#[test]
+fn bind_unix_rejects_an_interior_nul() {
+    use std::os::unix::ffi::OsStrExt;
+    let raw = format!("/tmp/rl-nul-{}\0tail", std::process::id());
+    let path = std::path::Path::new(std::ffi::OsStr::from_bytes(raw.as_bytes()));
+    let result = RinglineBuilder::new(test_config())
+        .bind_unix(path)
+        .launch::<AsyncEcho>();
+    match result {
+        Ok((shutdown, handles)) => {
+            shutdown.shutdown();
+            for h in handles {
+                let _ = h.join();
+            }
+            panic!("launch succeeded on a path with an interior NUL");
+        }
+        Err(ringline::Error::Io(e)) => {
+            assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{e}")
+        }
+        Err(e) => panic!("unexpected error: {e:?}"),
+    }
+}
+
+/// A leading NUL is a Linux abstract-namespace name: it binds, and a client
+/// connects to it. The name ringline binds is the bytes after the NUL plus
+/// a trailing NUL.
+#[cfg(target_os = "linux")]
+#[test]
+fn bind_unix_abstract_name_echoes_on_linux() {
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::net::{SocketAddr, UnixStream};
+
+    let name = format!("ringline-abstract-{}", std::process::id());
+    let mut raw = vec![0u8];
+    raw.extend_from_slice(name.as_bytes());
+    let path = std::path::Path::new(std::ffi::OsStr::from_bytes(&raw));
+
+    let (shutdown, handles) = RinglineBuilder::new(test_config())
+        .bind_unix(path)
+        .launch::<AsyncEcho>()
+        .expect("launch failed");
+
+    let mut abstract_name = name.into_bytes();
+    abstract_name.push(0);
+    let addr = SocketAddr::from_abstract_name(&abstract_name).unwrap();
+    let mut stream = UnixStream::connect_addr(&addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    stream.write_all(b"abstract").unwrap();
+    let mut buf = [0u8; 8];
+    stream.read_exact(&mut buf).unwrap();
+    assert_eq!(&buf, b"abstract");
+
+    stop_and_join(shutdown, handles);
+}
+
 fn stop_and_join(
     shutdown: ringline::Runtime,
     handles: Vec<std::thread::JoinHandle<Result<(), ringline::Error>>>,
