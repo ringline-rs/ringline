@@ -1,0 +1,100 @@
+# Ring setup ENOMEM right after a large write, by the amount written.
+# Follows experiments/ring-enomem-cache.toml, where refilling the page cache
+# by reading a file (clean cache) and then setting up rings failed 3 of 12,800
+# default-size setups across debian-13-7.1 and ubuntu-26.04-7.0, while
+# ring-enomem-probe.toml's phase P5 (setups straight after writing the file)
+# failed 32 of 1,640 on debian-13-7.1, and the CI reproduction
+# (uring-backend-enomem-repro.toml) failed right after cargo rebuilt ringline
+# with Dirty at 1.2 GiB.
+#
+# Each cell: read the fill file (page cache full, clean), write a new file of
+# `W` GiB without syncing, record Dirty, MemFree and buddyinfo, then run
+# 8 x 400 child processes that each set up one ring; failed setups are retried
+# every 10 ms for up to 5 s. Cells W = 0, 1, 4, 8 at the default size
+# (SQ 4096, CQ 65536), and W = 8 at SQ 256 / CQ 1024. Three rounds.
+#
+# Predictions, written before the first run:
+# - If setup fails because free memory is short of large blocks while
+#   recently written (dirty) page cache cannot yet be reclaimed, ENOMEM rises
+#   with W: about 0 at W = 0, most at W = 8. No rise refutes this.
+# - SQ 256 / CQ 1024 at W = 8 fails about never.
+# - Retries succeed within 5 s.
+#
+#   systemslab submit experiments/ring-enomem-dirty.toml --context "$CTX" \
+#     -p image=ubuntu-26.04-7.0 -p probe_artifact=<id>
+
+name = "ring setup ENOMEM after a write of W GiB on {image}"
+
+[params]
+image = "debian-13-7.1"
+ref = "c720d331"
+repo = "https://github.com/ringline-rs/ringline"
+probe_artifact = "set-me"
+
+[[jobs]]
+name = "vm"
+tags = ["hypervisor", "x86_64"]
+
+[[jobs.steps]]
+uses = "anvil-vm"
+
+[jobs.steps.with]
+shape = "auto.c"
+image = "{image}"
+slots = 1
+memory_gib = 16
+ports = 0
+gpu = false
+boot_timeout = 600
+payload_timeout = 5400
+upload = true
+inputs = [
+  { artifact = "{probe_artifact}", name = "ring-enomem-probe.rs", dest = "/home/anvil" },
+]
+artifacts = ["/home/anvil/run.log"]
+payload = '''
+set -o pipefail
+(
+  echo "== guest =="; uname -r; nproc; grep PRETTY /etc/os-release
+  if ! command -v cc >/dev/null || ! command -v git >/dev/null; then
+    sudo apt-get update -qq
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential git curl >/dev/null
+  fi
+  rustc -V
+  sudo prlimit --pid $BASHPID --memlock=unlimited:unlimited --nofile=65536:65536 || exit 1
+  export CARGO_TARGET_DIR="$HOME/target"
+  git clone -q {repo} "$HOME/src" || exit 1
+  cd "$HOME/src" && git checkout -q {ref} || exit 1
+  cp /home/anvil/ring-enomem-probe.rs ringline/examples/ring_enomem_probe.rs
+  cargo build --locked --release -q -p ringline --example ring_enomem_probe || exit 1
+  cp "$CARGO_TARGET_DIR/release/examples/ring_enomem_probe" /home/anvil/probe
+  P=/home/anvil/probe
+  total_mb=$(( $(grep MemTotal /proc/meminfo | tr -s ' ' | cut -d' ' -f2) / 1024 ))
+  dd if=/dev/zero of=/home/anvil/fill bs=1M count=$total_mb status=none
+  export PROBE_QUIET=1 PROBE_RETRY_MS=10
+  for round in 1 2 3; do
+    for cell in "0 4096 65536" "1 4096 65536" "4 4096 65536" "8 4096 65536" "8 256 1024"; do
+      set -- $cell
+      w=$1; sq=$2; cq=$3
+      rm -f /home/anvil/w; sync
+      cat /home/anvil/fill > /dev/null
+      [ $w -gt 0 ] && dd if=/dev/zero of=/home/anvil/w bs=1M count=$(( w * 1024 )) status=none
+      echo "##### round=$round W=$w size=$sq $cq"
+      grep -E '^(MemFree|MemAvailable|Cached|Dirty|Writeback):' /proc/meminfo | tr -s ' ' | tr '\n' ' '; echo
+      grep Normal /proc/buddyinfo
+      $P churn 8 400 $sq $cq > /home/anvil/churn.out
+      grep '^CHURN' /home/anvil/churn.out
+      echo "retry_ok=$(grep -c ONE_RETRY_OK /home/anvil/churn.out) gave_up=$(grep -c ONE_RETRY_GAVE_UP /home/anvil/churn.out) max_ms=$(grep -o 'ONE_RETRY_OK.*ms=[0-9]*' /home/anvil/churn.out | sed 's/.*ms=//' | sort -n | tail -1)"
+    done
+  done
+  rm -f /home/anvil/w
+  rm -f /home/anvil/fill
+  echo DONE
+) 2>&1 | tee /home/anvil/run.log
+exit 0
+'''
+
+[[jobs.steps]]
+uses = "upload-artifact"
+[jobs.steps.with]
+path = "run.log"
