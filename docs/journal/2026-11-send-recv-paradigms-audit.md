@@ -1,6 +1,6 @@
 # 2026-11: Audit of the send and receive paradigms
 
-- **Status:** open — 28 confirmed findings (F1 to F28), 10 plausible (PL1 to PL10), 23 documentation findings (D1 to D23) and 18 design limitations put to the owner as questions (L1 to L18). Fixed, chosen by the owner from this record: F1 (#849), F2 (#850), PL10 (#886; its trailing open item closed by #903), and L18 answered with a handshake timeout (#868); F27, F28, L18 and PL10 were found while reviewing those fixes. Fixed later, citing this record: F3 (#1010), F27 and F28 (#1012), F4 and L10 (0.7.0-alpha.189: `SendGuard::as_bytes` replaces `as_ptr_len`, read after the guard is stored in its slab entry), F6 (#1008); after the f03eb85d reconciliation, F21 (#1035) and F17, F18 and D23 item 1's rustdoc half (#1036), F24 and D14 (#1038), PL4 (#1039), L12 (#1040), PL7, D17 and L2 (RINGLINE-23 (#1064); L2 by owner decision on 2026-12-04), L17 item 1 (#1041), L17 item 2 and the non-UTF-8 half of item 3 (#1044), F10 and F20 (#1049), F7, L17 item 4 and F23 (#1050; F23's io_uring `ConnectionAborted` did not reproduce at bab3b0cd on Linux 6.12 or 7.3; the failed-send arm is fixed on both backends), F16, PL9 and D12 (#1051), PL1, PL2 and the zero-copy half of PL6 (#1052), F25, PL3 and L16, with L13 implemented by owner decision and L14 measured (RINGLINE-18; see its section at the end), D6, D8, D9, D11, D13, D15, D20 and D22 (RINGLINE-29, documentation; D10 left by owner decision), and by the same task completed D1 (#921, #925, #955), D5 (#986), D18 (#1006), D19 (#952), F22 (#965, #986) and F26 (#952, #986, #1016); D16 (RINGLINE-29 and RINGLINE-49, documentation); F15, completing #921 and #925 (RINGLINE-20, #1076). Fixed by PRs that did not cite this record: F5 (#928), F8 (#857), F14 (#921), D4 (#965), PL8 (#1028). No longer applies: D7 (`send_chain` removed, #986); F12, F13, D15 as written, and the plaintext halves of L4 and L5 (mio's receive rework, #1026). Partly fixed or partly removed: F24 (#965; completed by #1038), PL6 (#954; completed by #1052), D23 (#1006, #1007). Reconciled against `main` at 146025cc on 2026-11-15, at 97597ea8 on 2026-11-22, at b826b824 (#1016) on 2026-11-24 and at f03eb85d on 2026-12-03, by reading. Open at f03eb85d: 16 confirmed findings, 8 plausible, 21 documentation findings and L1 to L9, L11 to L17 (L12 and L17 item 1 since fixed), with no owner decision recorded on the limitations; the io_uring arm of F23 and PL6's trigger need a Linux run (F23's arm since traced on Linux in #1050; PL6's trigger since read in the kernel source: none on mainline). The invariant list was confirmed by three agents, not agreed line by line with the owner. The TLS halves of L4 and L5 were put to the owner as a proposal (RINGLINE-27); the owner chose receiving only for a parked reader, with a bounded receive before a TLS connection's `Close`, on 2026-12-07, implementation RINGLINE-57
+- **Status:** open — 28 confirmed findings (F1 to F28), 10 plausible (PL1 to PL10), 23 documentation findings (D1 to D23) and 18 design limitations put to the owner as questions (L1 to L18). Fixed, chosen by the owner from this record: F1 (#849), F2 (#850), PL10 (#886; its trailing open item closed by #903), and L18 answered with a handshake timeout (#868); F27, F28, L18 and PL10 were found while reviewing those fixes. Fixed later, citing this record: F3 (#1010), F27 and F28 (#1012), F4 and L10 (0.7.0-alpha.189: `SendGuard::as_bytes` replaces `as_ptr_len`, read after the guard is stored in its slab entry), F6 (#1008); after the f03eb85d reconciliation, F21 (#1035) and F17, F18 and D23 item 1's rustdoc half (#1036), F24 and D14 (#1038), PL4 (#1039), L12 (#1040), PL7, D17 and L2 (RINGLINE-23 (#1064); L2 by owner decision on 2026-12-04), L17 item 1 (#1041), L17 item 2 and the non-UTF-8 half of item 3 (#1044), F10 and F20 (#1049), F7, L17 item 4 and F23 (#1050; F23's io_uring `ConnectionAborted` did not reproduce at bab3b0cd on Linux 6.12 or 7.3; the failed-send arm is fixed on both backends), F16, PL9 and D12 (#1051), PL1, PL2 and the zero-copy half of PL6 (#1052), F25, PL3 and L16, with L13 implemented by owner decision and L14 measured (RINGLINE-18; see its section at the end), D6, D8, D9, D11, D13, D15, D20 and D22 (RINGLINE-29, documentation; D10 left by owner decision), and by the same task completed D1 (#921, #925, #955), D5 (#986), D18 (#1006), D19 (#952), F22 (#965, #986) and F26 (#952, #986, #1016); D16 (RINGLINE-29 and RINGLINE-49, documentation); F15, completing #921 and #925 (RINGLINE-20, #1076); F9, F11 and D21, with L11 decided by the owner (RINGLINE-16; see its section at the end). Fixed by PRs that did not cite this record: F5 (#928), F8 (#857), F14 (#921), D4 (#965), PL8 (#1028). No longer applies: D7 (`send_chain` removed, #986); F12, F13, D15 as written, and the plaintext halves of L4 and L5 (mio's receive rework, #1026). Partly fixed or partly removed: F24 (#965; completed by #1038), PL6 (#954; completed by #1052), D23 (#1006, #1007). Reconciled against `main` at 146025cc on 2026-11-15, at 97597ea8 on 2026-11-22, at b826b824 (#1016) on 2026-11-24 and at f03eb85d on 2026-12-03, by reading. Open at f03eb85d: 16 confirmed findings, 8 plausible, 21 documentation findings and L1 to L9, L11 to L17 (L12 and L17 item 1 since fixed), with no owner decision recorded on the limitations; the io_uring arm of F23 and PL6's trigger need a Linux run (F23's arm since traced on Linux in #1050; PL6's trigger since read in the kernel source: none on mainline). The invariant list was confirmed by three agents, not agreed line by line with the owner. The TLS halves of L4 and L5 were put to the owner as a proposal (RINGLINE-27); the owner chose receiving only for a parked reader, with a bounded receive before a TLS connection's `Close`, on 2026-12-07, implementation RINGLINE-57
 - **Span:** 2026-11-09 to 2026-11-10 · tree 6851de26 (`main`, 0.7.0-alpha.68) · PRs: #849 (F1), #850 (F2), #868 (L18), #886 (PL10); without citing this record: #857 (F8), #921 (F14; F15 and D1 in part), #925 (F15 and D1 in part), #955 (D1 in part), #928 (F5), #952 (F26 and D19 in part), #954 (PL6 in part), #903 (PL10's open item), #965 (D4; F22 and F24 in part), #986 (D7; F22, F26 and D5 in part), #1028 (PL8), #1026 (F12, F13, D15; L4 and L5 in part), #1007 (D23 in part); citing it: #1006 (D18 and D23 in part), #1008 (F6), #1010 (F3), #1012 (F27, F28), #1016 (F4, L10, F26's adds), #1035 (F21), #1036 (F17, F18, D23 in part), #1038 (F24, D14), #1039 (PL4), #1040 (L12), #1041 (L17 item 1), #1044 (L17 items 2, 3) · reconciled 2026-11-15 at 146025cc, 2026-11-22 at 97597ea8, 2026-11-24 at b826b824 (#1016) and 2026-12-03 at f03eb85d
 
 ## Goal
@@ -2010,6 +2010,10 @@ reading otherwise.
 - **L11** A connected UDP socket on io_uring is armed with `recv`, not
   `recvmsg`, which is the cause of F9. Is the saved header parse worth the
   three differences, or should connected sockets use `recvmsg`?
+
+  Owner decision (2026-12-07): connected sockets receive through the same
+  multishot `recvmsg` path as unconnected ones and keep `UDP_GRO`. Fixed by
+  RINGLINE-16.
 - **L12** `bind_unix` removes any non-directory file at the path (F18) and
   leaves the socket file at shutdown. Should it refuse a non-socket, and
   should shutdown remove the file?
@@ -2641,9 +2645,9 @@ findings are unaffected.
 | F4 | Fixed, #1016 | 2026-11-24 section |
 | F6 | Fixed, #1008 (kept by #1029) | `write_iovecs` sends with `sendmsg(.., MSG_NOSIGNAL)` on Linux and Android (`backend/completion_backend/mio_backend.rs:359–375`); `SO_NOSIGPIPE` on Apple targets (`:333–346`, `:995`); test `ringline/tests/send_sigpipe.rs` |
 | F7 | Fixed (#1050) | portable `abort_connection` returns when `close_requested()` (it still wakes the `writable` gate); tests `a_send_error_after_a_local_close_is_not_reported_to_the_reader`, `a_second_send_error_is_not_reported_again` |
-| F9 | Open | `UDP_GRO` set with no connected-socket check (`backend/uring/driver.rs:3204–3219`); `handle_recv_udp` has no truncation check and sets `segment_size: 0` (`backend/uring/event_loop.rs:4751–4765`, `:4809`) |
+| F9 | Open; fixed later by RINGLINE-16: connected sockets receive with multishot `recvmsg` | `UDP_GRO` set with no connected-socket check (`backend/uring/driver.rs:3204–3219`); `handle_recv_udp` has no truncation check and sets `segment_size: 0` (`backend/uring/event_loop.rs:4751–4765`, `:4809`) |
 | F10 | Fixed (RINGLINE-15): `UdpSendReadyFuture` also requires `send_copy_pool.free_count() > 0`, and `wake_capacity_if_released` wakes UDP send-ready waiters; test `udp_send_ready_waits_for_a_copy_pool_slot` (io_uring; mio never queues, unchanged) | `UdpSendReadyFuture::poll` reads only `send_freelist` (`runtime/io.rs:7545`); `send_to` returns `PoolExhausted` when `send_copy_pool.copy_in` fails (`backend/uring/driver.rs:3392–3398`) |
-| F11 | Open, both backends | `for_each_segment` chunks from offset 0 and ignores `consumed` (`runtime/mod.rs:112–121`); `recv_batch` calls it (`runtime/io.rs:7459`, `:7516`) |
+| F11 | Open, both backends; fixed later by RINGLINE-16: `take_segments` starts at `consumed` | `for_each_segment` chunks from offset 0 and ignores `consumed` (`runtime/mod.rs:112–121`); `recv_batch` calls it (`runtime/io.rs:7459`, `:7516`) |
 | F12 | No longer applies, #1026 | `handle_readable` is gone; `arm_recv` checks `forward_sink_full` before it arms a receive (`backend/mio/driver.rs:1189–1195`) |
 | F13 | No longer applies, #1026 | a parked reader arms its own receive (`park_recv`, `runtime/io.rs:2148`); dropping the forward clears `forward_conn` (`:4022`). Not run |
 | F15 (park drain part) | Fixed (RINGLINE-20, #1076) | `Driver::next_deadline` returns `PARK_DRAIN_POLL` (1 ms) from now while `park_drain_pending` is non-empty, so on an idle worker a drain is abandoned within about 64 ms (sooner at a tick below 1 ms); `may_block` is unchanged, because a zero bound would run the drain's 64 iterations back to back at full CPU and give a handler microseconds to re-offer. Test `pending_park_drain_bounds_the_wait`; `tick_timeout_us` rustdoc updated |
@@ -2686,7 +2690,7 @@ findings are unaffected.
 | D18 | Partly fixed, #1006; the rest fixed by RINGLINE-29 (2026-12-04) | the TLS truncation comment is fixed (`backend/uring/event_loop.rs:1502–1504`); `docs/recv-direct-design.md:371–372`, `:493`, `:679–681`, `:696`, `:703`, `:766–767`, `:928–932`, `docs/recv-arrival-times-design.md:78`, `:81`, `:125–138`, `:432–459`, `ringline/tests/echo.rs:7754` and the `ringline/tests/recv_direct.rs:1378`, `:1466` test names are unchanged; `docs/recv-direct-design.md:699–701` still says mio reads into an 8 KiB per-worker buffer and appends it (`handle_readable`), a path #1026 removed |
 | D19 | Open at f03eb85d; fixed by RINGLINE-29 (2026-12-04) | `with_bytes` example uses `Bytes::copy_from_slice` (`runtime/io.rs:2859`) while saying `Bytes::slice()` (`:2838`); `docs/syscalls-and-copies.md:80` against `:76`; test name as F26 |
 | D20 | Open at f03eb85d; fixed by RINGLINE-29 (2026-12-04) | `runtime/io.rs:7203–7211`, `:7230–7232` say mio behaves identically; mio sends chunk by chunk and stops at the first failure (`:7234–7254`) |
-| D21 | Open | `recv_batch` rustdocs promise one callback per datagram (`runtime/io.rs:7076–7079`, `:7411–7413`); the loop counts queue entries and fans out GRO segments (`:7449–7460`) |
+| D21 | Open; fixed later by RINGLINE-16: `max` counts datagrams and the rustdoc says so | `recv_batch` rustdocs promise one callback per datagram (`runtime/io.rs:7076–7079`, `:7411–7413`); the loop counts queue entries and fans out GRO segments (`:7449–7460`) |
 | D22 | Open at f03eb85d; fixed by RINGLINE-29 (2026-12-04) | release is queued on `udp_pending_replenish` (`runtime/io.rs:7398–7404`); mio still calls `to_vec()` (`backend/mio/event_loop.rs:1538`, `:1626`) |
 | D23 | The CHANGELOG statement found at 97597ea8 fixed by #1006 (`CHANGELOG.md:36`); item 1's README half and item 2 fixed by #1007 (`README.md:124`); rest open | the `connect_unix` rustdoc (`runtime/io.rs:759–778`) still does not say it fails on mio (`handler.rs:3238–3243`); items 3 to 7 unchanged (e.g. `config.rs:1067`, `acceptor.rs:284`) |
 | L1 | Open | `runtime/stream.rs` has no commits in the range; `poll_read` returns `Ok(0)` (`:126`, `:137`) |
@@ -2699,7 +2703,7 @@ findings are unaffected.
 | L8 | Documented (#1051); the owner chose no bound | `detach_for_recv` has no bound when the cap is `usize::MAX` (`accumulator.rs:783–787`); mio now reaches it through `arm_recv`. The `ParseResult::NeedAtLeast` and `ConfigBuilder::recv_accumulator_max` rustdoc say so |
 | L9 | Open; fixed later by RINGLINE-42 (#1056): errnos are classified as mio does | `on_udp_recv_ended` re-arms on any errno other than `ECANCELED` or `ENOBUFS` (`backend/uring/driver.rs:3484–3492`) |
 | L10 | Fixed, #1016 | 2026-11-24 section |
-| L11 | Open | connected UDP sockets are armed with `RecvUdp` (`backend/uring/driver.rs:3543–3547`) |
+| L11 | Open; decided by the owner on 2026-12-07 (`recvmsg`, keep GRO) and implemented by RINGLINE-16 | connected UDP sockets are armed with `RecvUdp` (`backend/uring/driver.rs:3543–3547`) |
 | L12 | Fixed, #1040 | probe before removing; own file removed when the acceptor exits |
 | L13 | Open; decided by the owner on 2026-12-04 (defer the error) and implemented by RINGLINE-18 | `DATAGRAMS_SENT` counted at submit (`backend/uring/driver.rs:3416–3418`) |
 | L14 | Open; measured by RINGLINE-18 (reorders with a full send buffer); documented in the `send_to` rustdoc by owner decision; RINGLINE-48 evaluates keeping order | each `udp_send_to` is its own SQE with no link or queue (`backend/uring/driver.rs:3342–3480`) |
@@ -3180,3 +3184,43 @@ Not chosen: if the owner did not want the extra close-path request, the second c
 is the status quo plus the reset fix on both backends, and documenting L5's
 TLS half: mio reads with no reader up to `recv_accumulator_max`, and
 io_uring does so after the FIN.
+
+## RINGLINE-16: F9, F11, L11 and D21 (2026-12-07)
+
+L11 was decided by the owner: a connected UDP socket on io_uring receives
+through the multishot `recvmsg` path unconnected sockets use, with `UDP_GRO`
+left on. `OpTag::RecvUdp`, `handle_recv_udp`, `Ring::submit_multishot_recv_udp`
+and `sqe::Op::RecvMulti` are removed; `handle_recv_msg_udp` handles every
+socket. The send side is unchanged: a send to the connected peer still uses
+`SendUdp`. That closes F9's three cases on io_uring with one mechanism: the
+`UDP_GRO` control message gives the segment size, `MSG_TRUNC` drops a
+truncated datagram (U3b, as on an unconnected socket), and an empty
+datagram completes with the header length and is queued. The peer address
+comes from the `recvmsg` name, which the kernel fills for a connected socket
+too. The `udp_connect_peers` and `bind_udp_connected` rustdocs no longer
+claim a 4 µs saving, which was measured for the receive and send opcodes
+together; the saving left on the send side alone was not measured. The cost
+of the change is the per-datagram header parse the connected path skipped;
+it was not measured either.
+
+F11 and D21: `PendingUdpDatagram::for_each_segment` is replaced by
+`take_segments(max, f)`, which starts at `consumed`, stops after `max`
+datagrams and advances `consumed`. `recv_batch` and `recv_batch_timed` pass
+what is left of `max`, so `max` counts datagrams, a GRO entry that `max` ends
+inside goes back to the front of the queue holding its buffer, and the
+return value equals the number of callbacks. This changes the behaviour to
+match the rustdoc's promise ("up to `max` times — once per queued
+datagram"), rather than the rustdoc to match the old loop; the rustdoc now
+also says that a GRO receive holds several datagrams and that each counts.
+
+Tests (`ringline/tests/udp.rs`): `udp_gro_splits_a_coalesced_datagram`, no
+longer ignored on io_uring; `udp_connected_drops_a_truncated_datagram`;
+`udp_recv_batch_after_recv_from_hands_out_each_gro_segment_once` (`recv_from`
+then `recv_batch(2, ..)` twice on a four-segment GSO send, which the audit
+had not run on a live socket). `udp_connected_receives_a_zero_length_datagram`
+was already passing: `handle_recv_udp` queued an empty datagram before this
+change.
+Unit tests: `take_segments_*` in `runtime/mod.rs`,
+`a_connected_udp_socket_rearms_a_multishot_recvmsg` in the io_uring event
+loop. Linux results are in the PR.
+

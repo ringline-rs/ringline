@@ -1602,10 +1602,8 @@ impl RinglineBuilder {
 
     /// Bind a UDP socket on each worker (with `SO_REUSEPORT`) and immediately
     /// `connect(2)` it to `peer`. The kernel then filters incoming datagrams
-    /// to `peer`, on both backends. On io_uring the runtime also uses the
-    /// lighter `RecvUdp`/`SendUdp` opcodes instead of
-    /// `RecvMsgUdp`/`SendMsgUdp`, which saves ~4 microseconds per round trip
-    /// on single-shot client workloads.
+    /// to `peer`, on both backends. On io_uring a send to `peer` also uses a
+    /// plain `send` instead of `sendmsg`.
     ///
     /// `launch` returns an error if `connect(2)` fails, for example when
     /// `peer` is in a different address family from `local`. A `send_to` an

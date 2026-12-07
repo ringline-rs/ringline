@@ -4,6 +4,9 @@ Note (2026-12-05): park was removed (RINGLINE-52), with
 `Ring::submit_park_recv_cancel`, `Engine::supports_park` and the
 `ParkInstall` op.
 
+Note (2026-12-07): `OpTag::RecvUdp` was removed (RINGLINE-16); a
+connected UDP socket receives with `RecvMsgUdp`, as an unconnected one does.
+
 Note (2026-10-25): segmented recv and `forward_to` were removed.
 
 Note (2026-10-25): the TCP provided-buffer ring was removed, with

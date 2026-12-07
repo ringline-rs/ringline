@@ -16,10 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   variants: `UdpSendSlots` (UDP sends are copied into send slots and
   complete later; `PoolExhausted` means no slot is free, and a datagram
   longer than a send pool slot is refused with `Io(InvalidInput)`) and `UdpRecvBufferRing` (UDP receives land in a ring
-  of `udp_recv_buffer` buffers; on an unconnected socket a datagram that
-  does not fit in a buffer with its 144-byte receive header and address
-  region is dropped, and on a connected socket a datagram longer than a
-  buffer is cut short). Both are true on the io_uring backend and false on
+  of `udp_recv_buffer` buffers; a datagram that does not fit in a buffer
+  with its 144-byte receive header and address region is dropped). Both are true on the io_uring backend and false on
   mio and on the portable driver over io_uring (below).
 
 - An opt-in build, `RUSTFLAGS="--cfg ringline_uring_backend"` on Linux 6.8
@@ -652,6 +650,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   atomic refcount operations per GET reply. No mio run has measured it.
 
 ### Changed
+
+- `UdpSocket::recv_batch` and `recv_batch_timed` with `udp_gro` on: `max`
+  now counts datagrams, so a GRO receive holding several datagrams runs the
+  callback at most `max` times and leaves the rest queued for the next call,
+  and the return value is the number of callbacks. In 0.6 `max` counted
+  kernel receives, so the callback could run more than `max` times and the
+  return value was smaller than the number of callbacks.
 
 - **Breaking:** `Backend` is now `#[non_exhaustive]`. An exhaustive `match`
   on it outside ringline must add a wildcard arm. No variant was added.
@@ -1882,6 +1887,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   and on TLS or mio it sent nothing.
 
 ### Fixed
+
+- On io_uring, a UDP socket bound with `udp_bind_connected` received with a
+  plain `recv`: with `udp_gro` on, a coalesced GRO receive was delivered as
+  one datagram with its segments joined, and a datagram longer than a
+  `udp_recv_buffer` buffer was delivered cut short. It now receives with
+  `recvmsg` as an unconnected socket does: GRO segments are delivered one
+  datagram each, and a datagram too long for the buffer is dropped.
+  Affects 0.6.
+
+- With `udp_gro` on, `recv_batch` and `recv_batch_timed` delivered again the
+  segments of a GRO receive that `recv_from` or `with_datagram` had already
+  returned. Both backends; affects 0.6.
 
 - On io_uring, worker exit did not wait for UDP sends in the kernel or
   cancel a UDP socket's multishot receive: it could free the send copy
