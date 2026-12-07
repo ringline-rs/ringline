@@ -7909,49 +7909,48 @@ fn bind_unix_does_not_delete_a_regular_file() {
     let _ = std::fs::remove_file(&path);
 }
 
-/// A path with a NUL after its first byte fails the launch with
-/// `InvalidInput`: the kernel would cut it short at the NUL.
+/// A path containing a NUL byte fails the launch with `InvalidInput`, as
+/// std's `UnixListener::bind` does: an interior NUL would cut the path short,
+/// and a leading one no longer selects a Linux abstract name
+/// (`bind_unix_abstract` does).
 #[test]
-fn bind_unix_rejects_an_interior_nul() {
+fn bind_unix_rejects_a_nul() {
     use std::os::unix::ffi::OsStrExt;
-    let raw = format!("/tmp/rl-nul-{}\0tail", std::process::id());
-    let path = std::path::Path::new(std::ffi::OsStr::from_bytes(raw.as_bytes()));
-    let result = RinglineBuilder::new(test_config())
-        .bind_unix(path)
-        .launch::<AsyncEcho>();
-    match result {
-        Ok((shutdown, handles)) => {
-            shutdown.shutdown();
-            for h in handles {
-                let _ = h.join();
+    let interior = format!("/tmp/rl-nul-{}\0tail", std::process::id());
+    let leading = format!("\0ringline-nul-{}", std::process::id());
+    for raw in [interior, leading] {
+        let path = std::path::Path::new(std::ffi::OsStr::from_bytes(raw.as_bytes()));
+        let result = RinglineBuilder::new(test_config())
+            .bind_unix(path)
+            .launch::<AsyncEcho>();
+        match result {
+            Ok((shutdown, handles)) => {
+                stop_and_join(shutdown, handles);
+                panic!("launch succeeded on {raw:?}");
             }
-            panic!("launch succeeded on a path with an interior NUL");
+            Err(ringline::Error::Io(e)) => {
+                assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{raw:?}: {e}")
+            }
+            Err(e) => panic!("{raw:?}: unexpected error: {e:?}"),
         }
-        Err(ringline::Error::Io(e)) => {
-            assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{e}")
-        }
-        Err(e) => panic!("unexpected error: {e:?}"),
     }
 }
 
-/// A leading NUL is a Linux abstract-namespace name: it binds, and a std
-/// client connects to it by the bytes after the NUL, with nothing appended.
+/// `bind_unix_abstract` binds the name with nothing appended: a std client
+/// connects with `SocketAddr::from_abstract_name` of the same bytes, and the
+/// connection echoes. The runtime reports no address for it, as for a path.
 #[cfg(target_os = "linux")]
 #[test]
-fn bind_unix_abstract_name_echoes_on_linux() {
+fn bind_unix_abstract_echoes_to_a_std_client() {
     use std::os::linux::net::SocketAddrExt;
-    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::net::{SocketAddr, UnixStream};
 
     let name = format!("ringline-abstract-{}", std::process::id());
-    let mut raw = vec![0u8];
-    raw.extend_from_slice(name.as_bytes());
-    let path = std::path::Path::new(std::ffi::OsStr::from_bytes(&raw));
-
     let (shutdown, handles) = RinglineBuilder::new(test_config())
-        .bind_unix(path)
+        .bind_unix_abstract(name.as_bytes())
         .launch::<AsyncEcho>()
         .expect("launch failed");
+    assert_eq!(shutdown.bound_addrs(), vec![None]);
 
     let addr = SocketAddr::from_abstract_name(name.as_bytes()).unwrap();
     let mut stream = UnixStream::connect_addr(&addr).unwrap();
@@ -7964,6 +7963,38 @@ fn bind_unix_abstract_name_echoes_on_linux() {
     assert_eq!(&buf, b"abstract");
 
     stop_and_join(shutdown, handles);
+
+    // The listener's socket is closed, so the name is free again.
+    let rebound = std::os::unix::net::UnixListener::bind_addr(&addr);
+    assert!(rebound.is_ok(), "{rebound:?}");
+}
+
+/// An abstract name another socket holds fails the launch with `AddrInUse`
+/// and leaves that socket alone.
+#[cfg(target_os = "linux")]
+#[test]
+fn bind_unix_abstract_name_in_use_fails() {
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
+
+    let name = format!("ringline-abstract-busy-{}", std::process::id());
+    let addr = SocketAddr::from_abstract_name(name.as_bytes()).unwrap();
+    let holder = UnixListener::bind_addr(&addr).unwrap();
+    let result = RinglineBuilder::new(test_config())
+        .bind_unix_abstract(name.as_bytes())
+        .launch::<AsyncEcho>();
+    match result {
+        Ok((shutdown, handles)) => {
+            stop_and_join(shutdown, handles);
+            panic!("launch succeeded on a name in use");
+        }
+        Err(ringline::Error::Io(e)) => {
+            assert_eq!(e.kind(), std::io::ErrorKind::AddrInUse, "{e}")
+        }
+        Err(e) => panic!("unexpected error: {e:?}"),
+    }
+    UnixStream::connect_addr(&addr).expect("the holder still listens");
+    drop(holder);
 }
 
 fn stop_and_join(

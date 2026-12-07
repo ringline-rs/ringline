@@ -499,6 +499,9 @@ pub use runtime::io::close_nvme_device;
 pub use runtime::io::connect;
 /// Begin an outbound Unix-domain connection; awaiting resolves to a `Connection`.
 pub use runtime::io::connect_unix;
+/// Begin an outbound connection to an abstract Unix-domain name (Linux only).
+#[cfg(target_os = "linux")]
+pub use runtime::io::connect_unix_abstract;
 /// Submit an NVMe flush and return a future for the result.
 pub use runtime::io::nvme_flush;
 /// The logical block size of an NVMe device's namespace.

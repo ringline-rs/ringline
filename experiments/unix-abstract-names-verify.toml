@@ -1,0 +1,124 @@
+# RINGLINE-31: Unix socket paths refuse every NUL byte, and Linux abstract
+# names have their own APIs (`bind_unix_abstract`, `connect_unix_abstract`).
+#
+# On io_uring and on mio (`--features force-mio`), runs:
+#   - ringline/tests/echo.rs `bind_unix*` (bind_unix_rejects_a_nul,
+#     bind_unix_abstract_echoes_to_a_std_client,
+#     bind_unix_abstract_name_in_use_fails, and the existing bind_unix tests),
+#   - ringline/tests/unix_names.rs (connect_unix_rejects_a_nul on both;
+#     connect_unix_abstract_reaches_a_std_listener on io_uring only, since
+#     mio has no Unix connect),
+#   - the lib unit tests matching `unix` and `connect` (the uring connect
+#     retry now pushes the stored address length, `connect_addr_lens`),
+#   - clippy -D warnings on both backends.
+# Then two mutations on io_uring, each of which must fail tests:
+#   - nul: the NUL check in `unix_path_to_sockaddr` disabled.
+#   - trailing: `unix_abstract_to_sockaddr` counts one byte more (a trailing
+#     NUL in the abstract name).
+#
+#   git diff <ref> > change.patch
+#   systemslab artifact upload change.patch --context "$CTX"
+#   systemslab submit experiments/unix-abstract-names-verify.toml --context "$CTX" \
+#     -p ref=<commit on {repo}> -p patch_artifact=<artifact id>
+
+name = "unix abstract names verify on {image}"
+
+[params]
+image = "debian-13-6.12"
+ref = "880a074f"
+repo = "https://github.com/brayniac/ringline"
+patch_artifact = "set-me"
+
+[[jobs]]
+name = "vm"
+tags = ["validation"]
+
+[[jobs.steps]]
+uses = "anvil-vm"
+
+[jobs.steps.with]
+shape = "z4.c"
+image = "{image}"
+slots = 1
+memory_gib = 8
+ports = 0
+gpu = false
+boot_timeout = 600
+payload_timeout = 5400
+upload = true
+inputs = [{ artifact = "{patch_artifact}", name = "change.patch", dest = "/home/anvil" }]
+artifacts = ["/home/anvil/run.log"]
+payload = '''
+set -o pipefail
+echo 1 > /home/anvil/status
+{
+  cat /etc/anvil-instance.json 2>/dev/null; echo
+  echo "== guest =="; uname -r; nproc; grep PRETTY /etc/os-release
+  if ! command -v cc >/dev/null || ! command -v git >/dev/null; then
+    sudo apt-get update -qq
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential git curl >/dev/null
+  fi
+  if ! command -v cargo >/dev/null; then
+    curl -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal -c clippy
+    . "$HOME/.cargo/env"
+  fi
+  rustup component add clippy >/dev/null 2>&1
+  rustc -V
+  sudo prlimit --pid $BASHPID --memlock=unlimited:unlimited --nofile=65536:65536 || exit 1
+  ulimit -n; ulimit -l
+  git clone -q {repo} "$HOME/src" || { echo "CLONE FAILED"; exit 1; }
+  cd "$HOME/src" && git checkout -q {ref} || { echo "CHECKOUT FAILED"; exit 1; }
+  git log --oneline -1
+  sha256sum /home/anvil/change.patch
+  git apply /home/anvil/change.patch || { echo "PATCH FAILED"; exit 1; }
+  git status --short
+  cargo build --locked -q -p ringline-bench --bin bench-server || { echo "BUILD FAILED"; exit 1; }
+  backend=$(./target/debug/bench-server --print-backend)
+  echo "backend=$backend"
+  [ "$backend" = "io_uring" ] || { echo "BACKEND MISMATCH"; exit 1; }
+
+  ok=1
+  run() { # label, cargo args...
+    local label=$1; shift
+    cargo "$@" > /home/anvil/$label.out 2>&1
+    local rc=$?
+    echo "RESULT $label rc=$rc"
+    grep -E "^test .*(ok|FAILED|ignored)$|test result|panicked" /home/anvil/$label.out | grep -vE "^test .* ok$" | head -40
+    grep -E "^test .*(unix|nul|abstract).* ok$" /home/anvil/$label.out | head -60
+    [ $rc -eq 0 ] || { tail -40 /home/anvil/$label.out; ok=0; }
+  }
+  run clippy_uring clippy --locked --all-targets -- -D warnings
+  run clippy_mio clippy --locked --all-targets --features force-mio -- -D warnings
+  run echo_uring test --locked -p ringline --test echo bind_unix
+  run names_uring test --locked -p ringline --test unix_names
+  run lib_unix_uring test --locked -p ringline --lib unix
+  run lib_connect_uring test --locked -p ringline --lib connect
+  run echo_mio test --locked -p ringline --features force-mio --test echo bind_unix
+  run names_mio test --locked -p ringline --features force-mio --test unix_names
+  run lib_unix_mio test --locked -p ringline --features force-mio --lib unix
+
+  f=ringline/src/backend/sockaddr.rs
+  cp $f /tmp/sockaddr.rs.orig
+  n=$(grep -cF 'if path_bytes.contains(&0) {' $f)
+  echo "RESULT mutation=nul sites=$n"
+  sed -i 's/if path_bytes.contains(&0) {/if false \&\& path_bytes.contains(\&0) {/' $f
+  for t in echo unix_names; do
+    cargo test --locked -p ringline --test $t nul > /home/anvil/mut-nul-$t.out 2>&1
+    echo "RESULT mutation=nul test=$t rc=$?"
+    grep -E "^test |test result" /home/anvil/mut-nul-$t.out
+  done
+  cp /tmp/sockaddr.rs.orig $f
+  n=$(grep -cF 'Ok((offset + 1 + name.len()) as u32)' $f)
+  echo "RESULT mutation=trailing sites=$n"
+  sed -i 's/Ok((offset + 1 + name.len()) as u32)/Ok((offset + 2 + name.len()) as u32)/' $f
+  for t in echo unix_names; do
+    cargo test --locked -p ringline --test $t abstract > /home/anvil/mut-trailing-$t.out 2>&1
+    echo "RESULT mutation=trailing test=$t rc=$?"
+    grep -E "^test |test result" /home/anvil/mut-trailing-$t.out
+  done
+  cp /tmp/sockaddr.rs.orig $f
+
+  [ $ok -eq 1 ] && echo 0 > /home/anvil/status
+} 2>&1 | tee /home/anvil/run.log
+exit "$(cat /home/anvil/status)"
+'''

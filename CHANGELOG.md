@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- On Linux, `RinglineBuilder::bind_unix_abstract(name)` adds a Unix-domain
+  listener bound to an abstract name, and `connect_unix_abstract(name)`
+  connects to one, with the same `timeout` builder as `connect_unix`.
+  `name` is the bytes after the leading NUL, as std's
+  `SocketAddr::from_abstract_name` takes it, with no trailing NUL added.
+  An abstract listener has no file, so nothing is probed or removed;
+  `Runtime::bound_addrs` reports `None` for it, as for a path listener. A
+  connection from `connect_unix_abstract` reports `PeerAddr::Unix` with an
+  empty path. `connect_unix_abstract` is not implemented on mio.
+
 - `ringline::supports(Capability) -> bool` reports whether this build's
   backend has a feature, so a caller can choose a code path, or skip a
   test, by the feature it needs rather than by comparing `backend()`
@@ -652,6 +662,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   atomic refcount operations per GET reply. No mio run has measured it.
 
 ### Changed
+
+- **Breaking:** `bind_unix` and `connect_unix` refuse a path containing a
+  NUL byte at any position, with `InvalidInput`, as std's
+  `UnixListener::bind` does. Before, a path such as `foo\0bar` bound or
+  connected at `foo`, and on Linux a path with a leading NUL bound or
+  connected to an abstract name, with a trailing NUL added to the name
+  that std's `SocketAddr::from_abstract_name` does not add. Use
+  `bind_unix_abstract` and `connect_unix_abstract` (below) for abstract
+  names. `connect_unix` on mio, which does not implement Unix connects,
+  now resolves `InvalidInput` for such a path, and for one too long,
+  before its "not implemented" error.
 
 - **Breaking:** `Backend` is now `#[non_exhaustive]`. An exhaustive `match`
   on it outside ringline must add a wildcard arm. No variant was added.

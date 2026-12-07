@@ -833,6 +833,11 @@ pub(crate) struct Driver {
     pub(crate) tls_table: Option<crate::tls::TlsTable>,
     /// Pre-allocated sockaddr storage for outbound connect SQEs.
     pub(crate) connect_addrs: Vec<libc::sockaddr_storage>,
+    /// The length of each `connect_addrs` entry, set with it when the first
+    /// Connect is pushed. `retry_connects` pushes the same address and length
+    /// again: an abstract Unix name cannot be rebuilt from the connection's
+    /// `peer_addr`.
+    pub(crate) connect_addr_lens: Vec<libc::socklen_t>,
     /// Deadlines of outbound connects with a timeout.
     pub(crate) connect_deadlines: crate::backend::uring::connect_deadlines::ConnectDeadlines,
     /// Connect cancels for connects whose timeout fired, which the SQ had no
@@ -1260,6 +1265,8 @@ impl Driver {
             std::mem::zeroed()
         });
 
+        let connect_addr_lens = vec![0; config.max_connections as usize];
+
         let mut send_queues = Vec::with_capacity(config.max_connections as usize);
         for _ in 0..config.max_connections {
             send_queues.push(ConnSendState::new());
@@ -1332,6 +1339,7 @@ impl Driver {
             shutdown_local: false,
             tls_table,
             connect_addrs,
+            connect_addr_lens,
             connect_deadlines: crate::backend::uring::connect_deadlines::ConnectDeadlines::new(),
             pending_connect_cancels: Vec::new(),
             connect_retries: Vec::new(),
@@ -1513,6 +1521,7 @@ impl Driver {
             fixed_buffers: &mut self.fixed_buffers,
             send_slab: &mut self.send_slab,
             connect_addrs: &mut self.connect_addrs,
+            connect_addr_lens: &mut self.connect_addr_lens,
             send_zc_threshold: self.send_zc_threshold,
             fixed_buffer_sends,
             zero_copy_hold_cap: self.zero_copy_hold_cap,

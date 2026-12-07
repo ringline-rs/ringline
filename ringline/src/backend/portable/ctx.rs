@@ -938,12 +938,17 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
         Ok(ConnId::new(conn_index, generation))
     }
 
-    /// Unix domain socket connects are not implemented on mio.
+    /// Unix domain socket connects are not implemented on mio. An address
+    /// that io_uring would refuse (a path with a NUL, or one too long) is
+    /// refused with the same `InvalidInput` first.
     fn start_connect_unix(
         &mut self,
-        _path: &std::path::Path,
+        addr: &crate::backend::UnixAddr,
         _timeout: Option<std::time::Duration>,
     ) -> Result<ConnId, crate::error::Error> {
+        let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        addr.to_sockaddr(&mut storage)
+            .map_err(crate::error::Error::Io)?;
         Err(crate::error::Error::Io(io::Error::other(
             "mio connect_unix not yet implemented",
         )))

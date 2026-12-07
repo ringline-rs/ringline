@@ -3974,29 +3974,10 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                     continue;
                 }
             }
-            let addrlen = match self.driver.connections.get(ci).map(|c| &c.peer_addr) {
-                Some(Some(crate::connection::PeerAddr::Unix(path))) => {
-                    crate::backend::unix_path_to_sockaddr(
-                        path,
-                        &mut self.driver.connect_addrs[ci as usize],
-                    )
-                    .ok()
-                }
-                Some(Some(crate::connection::PeerAddr::Tcp(addr))) => {
-                    Some(crate::backend::socket_addr_to_sockaddr(
-                        *addr,
-                        &mut self.driver.connect_addrs[ci as usize],
-                    ))
-                }
-                _ => None,
-            };
-            let Some(addrlen) = addrlen else {
-                // Not reached: the start functions set the peer address, and
-                // a Unix path fitted when the connect was set up. Leave the
-                // connect to its deadline.
-                self.driver.connect_retries.swap_remove(i);
-                continue;
-            };
+            // `push_connect` filled `connect_addrs[ci]` and its length when
+            // the connect was set up, and neither changes until the slot is
+            // released.
+            let addrlen = self.driver.connect_addr_lens[ci as usize];
             let pushed = self.driver.ring.submit_connect(
                 ci,
                 entry.generation,
@@ -14768,7 +14749,7 @@ mod tests {
     /// leaves it.
     fn make_unix_connect(el: &mut AsyncEventLoop<NoopHandler>, conn_index: u32, path: &str) {
         let path = std::path::PathBuf::from(path);
-        crate::backend::unix_path_to_sockaddr(
+        el.driver.connect_addr_lens[conn_index as usize] = crate::backend::unix_path_to_sockaddr(
             &path,
             &mut el.driver.connect_addrs[conn_index as usize],
         )
@@ -14947,7 +14928,9 @@ mod tests {
         let token = match target {
             PushTarget::Tcp(addr) => ctx.start_connect(*addr, timeout),
             PushTarget::Tls(addr) => ctx.start_connect_tls(*addr, "localhost", timeout),
-            PushTarget::Unix(path) => ctx.start_connect_unix(path, timeout),
+            PushTarget::Unix(path) => {
+                ctx.start_connect_unix(&crate::backend::UnixAddr::Path(path.clone()), timeout)
+            }
         }?;
         // A plaintext target is marked direct, as `ConnectFuture::submit`
         // does; a TLS one is not.
