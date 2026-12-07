@@ -456,9 +456,12 @@ jobs:
           echo "=== /proc/meminfo ==="; cat /proc/meminfo
           echo "=== /proc/buddyinfo ==="; cat /proc/buddyinfo
           echo "=== memory pressure (PSI) ==="; cat /proc/pressure/memory 2>/dev/null || echo "no PSI"
+          # The job's cgroup and each ancestor: a limit on any of them applies.
           cg=$(sed -n 's/^0:://p' /proc/self/cgroup)
           echo "=== cgroup $cg ==="
-          for d in "/sys/fs/cgroup$cg" /sys/fs/cgroup; do
+          dirs=""; d="$cg"
+          while [ -n "$d" ] && [ "$d" != / ]; do dirs="$dirs /sys/fs/cgroup$d"; d=$(dirname "$d"); done
+          for d in $dirs /sys/fs/cgroup; do
             for f in "$d"/memory.*; do
               case "$f" in
                 */memory.stat|*/memory.numa_stat|*/memory.pressure|*/memory.events*|*/memory.max|*/memory.high|*/memory.low|*/memory.min|*/memory.current|*/memory.peak|*/memory.swap.*)
