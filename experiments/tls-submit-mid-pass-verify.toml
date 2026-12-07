@@ -1,0 +1,68 @@
+# The io_uring gate for RINGLINE-55's mid-pass ring submit
+# (`SUBMIT_AFTER_SEALED` in backend/uring/event_loop.rs), on a source tarball
+# staged on the context as {src} (`git archive` of the branch head), in an
+# ephemeral VM on the `validation` agent. macOS cannot type-check the io_uring
+# path (CLAUDE.md, "Verifying io_uring code").
+#
+#   git archive --prefix=src/ -o src.tgz HEAD
+#   systemslab artifact upload src.tgz --name <name> --context <ctx>
+#   systemslab submit experiments/tls-submit-mid-pass-verify.toml --context <ctx> -p src=<name>
+name = "ringline mid-pass submit verify ({src})"
+
+[params]
+src = "ringline-src.tgz"
+
+[[jobs]]
+name = "verify"
+tags = ["validation"]
+
+[[jobs.steps]]
+uses = "systemslab/download-artifact"
+[jobs.steps.with]
+name = "{src}"
+path = "src.tgz"
+
+[[jobs.steps]]
+uses = "anvil-vm"
+[jobs.steps.with]
+shape = "z4.c"
+image = "debian-13-6.12"
+memory_gib = 8
+gpu = false
+payload_timeout = 7200
+inputs = [{ src = "src.tgz", dest = "/home/anvil" }]
+artifacts = ["/home/anvil/verify.log"]
+upload = true
+payload = '''
+set -uo pipefail
+cat /etc/anvil-instance.json 2>/dev/null; echo
+cd /home/anvil
+{
+  uname -srm; rustc -V; cargo --version
+  tar xzf src.tgz && cd src
+  ulimit -Sn 65536; echo "nofile_soft=$(ulimit -Sn) memlock=$(ulimit -l)"
+  cargo build --locked -q -p ringline-bench --bin bench-server
+  got=$(./target/debug/bench-server --print-backend)
+  [ "$got" = "io_uring" ] && echo "gate_backend=0" || echo "gate_backend=1 ($got)"
+  cargo fmt --all --check; echo "gate_fmt=$?"
+  cargo clippy --locked --all-targets -- -D warnings; echo "gate_clippy_uring=$?"
+  cargo clippy --locked --all-targets --features force-mio -- -D warnings; echo "gate_clippy_mio=$?"
+  cargo clippy --locked --all-targets --features tls-buffered -- -D warnings; echo "gate_clippy_tls=$?"
+  RINGLINE_STUB_ENGINE=1 cargo clippy --locked -p ringline -- -D warnings; echo "gate_clippy_stub=$?"
+  RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps -p ringline; echo "gate_doc=$?"
+  cargo test --locked -p ringline > /home/anvil/test.out 2>&1; echo "gate_test_uring=$?"
+  grep -E '^test result|FAILED|panicked' /home/anvil/test.out | head -60
+} 2>&1 | tee /home/anvil/verify.log
+exit 0
+'''
+
+[[jobs.steps]]
+uses = "shell"
+[jobs.steps.with]
+run = '''
+fail=0
+for gate in gate_backend gate_fmt gate_clippy_uring gate_clippy_mio gate_clippy_tls gate_clippy_stub gate_doc gate_test_uring; do
+  if grep -q "^${gate}=0" verify.log; then echo "ok   ${gate}"; else echo "FAIL ${gate}: $(grep -oE "^${gate}=.*" verify.log | head -1)"; fail=1; fi
+done
+exit $fail
+'''
