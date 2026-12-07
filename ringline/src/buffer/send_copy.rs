@@ -118,8 +118,8 @@ pub struct SendCopyPool {
     // reservations. Never more than the slots in use (`debug_assert`ed).
     passing_held: usize,
     // Bytes recorded by `set_filled` (TLS ciphertext sealed into slots)
-    // since the io_uring task pass last submitted the ring; see
-    // `take_sealed_bytes`.
+    // since the start of the current io_uring task pass or its last
+    // mid-pass flush; see `take_sealed_bytes`.
     sealed_bytes: usize,
     // The largest `passing_held` has been.
     passing_peak: usize,
@@ -455,10 +455,9 @@ impl SendCopyPool {
     }
 
     /// The bytes recorded by [`set_filled`](Self::set_filled) since the last
-    /// call, which resets the count. The io_uring task pass uses it to submit
-    /// the ring once tasks have sealed `SUBMIT_AFTER_SEALED` bytes of TLS
-    /// records, so the kernel copies them before later tasks' sealing evicts
-    /// them from the cache.
+    /// call, which resets the count. The io_uring task pass uses it to flush
+    /// the ring before polling the next task once tasks have sealed
+    /// `SUBMIT_AFTER_SEALED` bytes of TLS records.
     #[cfg_attr(not(has_io_uring), allow(dead_code))]
     pub(crate) fn take_sealed_bytes(&mut self) -> usize {
         std::mem::take(&mut self.sealed_bytes)

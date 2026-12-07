@@ -614,8 +614,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - io_uring: a worker submits the ring partway through running its ready
   tasks once they have sealed 64 KiB of TLS records, instead of only after
-  the last task, so the kernel copies a task's records before the next ready
-  task seals its own. `ringline/ring` `op=submit_mid_pass` counts these
+  the last task, so the SQEs pushed so far are submitted before the next
+  task is polled, instead of after every ready task has run. `ringline/ring` `op=submit_mid_pass` counts these
   flushes.
   Measured on a cache server with TLS replies, 4 workers and 128 connections:
   5.7% fewer cycles per request at 64 KiB replies (requests per second

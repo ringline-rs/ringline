@@ -6987,6 +6987,9 @@ mod tests {
         assert_eq!(RECORDS.iter().sum::<u32>() as usize, SUBMIT_AFTER_SEALED);
         let pass = pass_sealing(0, RECORDS, 100);
         assert_eq!(pass.left, 100, "the count was reset before the second task");
+        // The counter is process-global; under `cargo test` another test
+        // can raise it between the reads, so this check is exact only under
+        // nextest (one process per test), as CI runs it.
         assert!(pass.counted >= 1, "the mid-pass submit was not counted");
         assert!(pass.entered, "the pass did not submit the ring");
     }

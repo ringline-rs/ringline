@@ -54,9 +54,9 @@ The worker loop is `AsyncEventLoop::run()` in
 as `Fixed(conn_index)` slots, so no per-operation fd table lookups
 (`engine/uring.rs`).
 
-One loop iteration makes **one to three `io_uring_enter` calls, total,
-regardless of how many connections or requests it services**, plus one for
-each 64 KiB of TLS records its tasks seal (item 4):
+One loop iteration makes **one to three `io_uring_enter` calls**, plus at
+most one between each pair of tasks it polls once 64 KiB of TLS records have
+been sealed since the pass began or since the last such flush (item 4):
 
 1. `submit_and_wait(min_complete)` — the blocking entry. `min_complete` is 0
    when tasks are already runnable (so it only submits and returns) and 1
@@ -69,10 +69,11 @@ each 64 KiB of TLS records its tasks seal (item 4):
    an idle flush.
 3. A second `flush()` only if draining those CQEs woke more tasks whose sends
    should land before the loop blocks again.
-4. A `flush()` inside the task-poll pass each time the tasks polled so far
-   have sealed `SUBMIT_AFTER_SEALED` (64 KiB) of TLS records, before the next
-   task is polled, so the kernel copies those records before the next task
-   seals its own (`ringline/ring` `op=submit_mid_pass`;
+4. A `flush()` inside the task-poll pass, before the next task is polled,
+   each time the tasks polled since the pass began or since the last such
+   flush have sealed `SUBMIT_AFTER_SEALED` (64 KiB) of TLS records, so the
+   SQEs pushed so far are submitted instead of waiting for every ready task
+   to run (`ringline/ring` `op=submit_mid_pass`;
    `docs/journal/2026-12-tls-large-reply-copy-cost.md`). Replies of a few KiB
    rarely reach it.
 
