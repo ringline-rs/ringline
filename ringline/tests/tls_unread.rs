@@ -44,14 +44,12 @@ fn client_tls_config(certs: &[CertificateDer<'static>]) -> Arc<rustls::ClientCon
         .into()
 }
 
+/// The worker threads `launch` returns.
+type Workers = Vec<std::thread::JoinHandle<Result<(), ringline::Error>>>;
+
 /// Launch `H` on a TLS listener; returns the shutdown handle, the worker
 /// handles, the certificates and the listener's address.
-fn launch<H: AsyncEventHandler>() -> (
-    Runtime,
-    Vec<std::thread::JoinHandle<Result<(), ringline::Error>>>,
-    Vec<CertificateDer<'static>>,
-    String,
-) {
+fn launch<H: AsyncEventHandler>() -> (Runtime, Workers, Vec<CertificateDer<'static>>, String) {
     let (certs, key) = generate_self_signed();
     let config = ConfigBuilder::new()
         .workers(1)
@@ -142,7 +140,7 @@ fn wait_recorded<T: Clone>(slot: &Mutex<Option<T>>) -> Option<T> {
     None
 }
 
-fn stop(shutdown: Runtime, handles: Vec<std::thread::JoinHandle<Result<(), ringline::Error>>>) {
+fn stop(shutdown: Runtime, handles: Workers) {
     shutdown.shutdown();
     for h in handles {
         h.join().unwrap().unwrap();
