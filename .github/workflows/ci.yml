@@ -429,10 +429,47 @@ jobs:
       - uses: taiki-e/install-action@cargo-nextest
       - run: |
           sudo prlimit --pid $$ --memlock=unlimited:unlimited
+          # Samples for the failure step below, every second: free memory,
+          # free blocks per order, memory PSI and the cgroup's memory.events.
+          cg=$(sed -n 's/^0:://p' /proc/self/cgroup)
+          ( set +e; while :; do
+              echo "$(date +%T.%N | cut -c1-12) $(grep -E '^(MemFree|MemAvailable|Cached):' /proc/meminfo | tr -s ' ' | tr '\n' ' ')"
+              tr -s ' ' < /proc/buddyinfo
+              echo "psi $(head -1 /proc/pressure/memory 2>/dev/null) events $(tr '\n' ' ' < "/sys/fs/cgroup$cg/memory.events" 2>/dev/null)"
+              sleep 1
+            done ) > "$RUNNER_TEMP/memsample.log" 2>&1 &
           test "$(cargo run --locked -q -p ringline-bench --bin bench-server -- --print-backend)" = portable-io_uring
           cargo nextest run --locked --workspace --profile ci
           cargo test --locked --workspace --doc
           cargo nextest run --locked -p ringline --profile ci
+      # Resource state for an io_uring ENOMEM, as in Test, with the kernel,
+      # meminfo, buddyinfo and the cgroup's memory files. It also prints the
+      # samples the step above records while the tests run: a reading taken
+      # here shows memory after the tests have exited.
+      - name: Resource state (on failure)
+        if: failure()
+        run: |
+          # Nothing here may be fatal: see the same step in Test.
+          set +e
+          echo "=== kernel ==="; uname -a
+          echo "=== limits ==="; ulimit -a
+          echo "=== /proc/meminfo ==="; cat /proc/meminfo
+          echo "=== /proc/buddyinfo ==="; cat /proc/buddyinfo
+          echo "=== memory pressure (PSI) ==="; cat /proc/pressure/memory 2>/dev/null || echo "no PSI"
+          cg=$(sed -n 's/^0:://p' /proc/self/cgroup)
+          echo "=== cgroup $cg ==="
+          for d in "/sys/fs/cgroup$cg" /sys/fs/cgroup; do
+            for f in "$d"/memory.*; do
+              case "$f" in
+                */memory.stat|*/memory.numa_stat|*/memory.pressure|*/memory.events*|*/memory.max|*/memory.high|*/memory.low|*/memory.min|*/memory.current|*/memory.peak|*/memory.swap.*)
+                  [ -r "$f" ] && echo "--- $f ---" && cat "$f" ;;
+              esac
+            done
+          done
+          echo "=== kernel ring buffer ==="
+          (sudo dmesg | tail -60) 2>/dev/null || true
+          echo "=== samples taken during the tests (last 400 lines) ==="
+          tail -400 "$RUNNER_TEMP/memsample.log" 2>/dev/null || echo "no samples"
 
   test-macos:
     name: Test (macOS)
