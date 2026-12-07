@@ -41,11 +41,17 @@ enum AcceptMode {
     Pool,
 }
 
+/// Two workers with small rings. `listener_sockets_close_after_shutdown`
+/// launches this config 42 to 63 times in one process; at the default CQ of
+/// 65536 entries each ring took a free 4 MiB block of memory, and with the
+/// page cache holding most of memory ring setup failed with ENOMEM
+/// (`experiments/ring-enomem-cache.toml`).
 fn config(mode: AcceptMode) -> ringline::Config {
     let builder = ConfigBuilder::new()
         .workers(2)
         .pin_to_core(false)
         .sq_entries(64)
+        .cq_entries(1024)
         .max_connections(16)
         .send_pool(16, 16384)
         .blocking_threads(0)
