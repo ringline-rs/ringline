@@ -1419,7 +1419,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// Completion of a live TLS connection's direct receive
     /// (`tls_recv_arm`): `buf` is what the receive owned, and `result` the
     /// bytes the kernel wrote, or an error. The bytes are fed to the engine,
-    /// and the receive is re-armed while the handshake runs or after a hangup
+    /// and the receive is re-armed while the handshake runs
     /// (`rearms_after_completion`); otherwise the next parked read arms it.
     /// Every path ends the receive in the engine.
     fn handle_tls_recv_direct(
@@ -1474,9 +1474,8 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             if -result == libc::EAGAIN {
                 // A `POLL_FIRST` receive the kernel could not arm a poll for
                 // (io-wq completes it with `-EAGAIN`). Receive again without
-                // `POLL_FIRST`: now, while the handshake runs or after a
-                // hangup, when no task parks to arm it; otherwise when the
-                // task parks again.
+                // `POLL_FIRST`: now, while the handshake runs, when no task
+                // parks to arm it; otherwise when the task parks again.
                 if self.driver.rearms_after_completion(conn_index) {
                     let _ = self.arm_direct_recv(conn_index, None);
                 }
@@ -1542,6 +1541,14 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             tls_result = crate::tls::TlsRecvResult::Error(sealed_output_too_large());
         }
         self.apply_tls_recv_result(conn_index, tls_result);
+        // After a hangup poll found bytes queued ahead of the end, the end is
+        // peeked for again once these are read, whether or not a read parks
+        // (`recheck_hangups`), as on a plaintext connection.
+        if let Some(cs) = self.driver.connections.get_mut(conn_index)
+            && cs.hangup_recheck
+        {
+            cs.hangup_recheck_due = true;
+        }
         if self.driver.rearms_after_completion(conn_index) && self.arm_direct_recv(conn_index, None)
         {
             self.executor.wake_recv(conn_index);
@@ -1588,13 +1595,15 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
 
     /// Completion of a direct or TLS connection's hangup poll
     /// (`OpTag::HangupPoll`): the peer sent a FIN or a reset, or the socket
-    /// has an error. On a TLS connection it sets `hangup_seen` and arms a
-    /// receive, which is then re-armed after each completion until the end
-    /// is read. On a direct connection: with a receive in flight, that
-    /// receive sees it, and the
-    /// connection goes on `hangup_rechecks` in case the receive returns bytes
-    /// queued ahead of the end. With none, the hangup peek finds out whether
-    /// bytes are queued ahead of it.
+    /// has an error. On a TLS connection whose handshake has not completed it
+    /// arms a receive, which re-arms after each completion until the
+    /// handshake ends or the receive reads the end. Otherwise, TLS or
+    /// plaintext (RINGLINE-57): with a receive in flight, that receive sees
+    /// it, and the connection goes on `hangup_rechecks` in case the receive
+    /// returns bytes queued ahead of the end. With none, the hangup peek finds
+    /// out whether bytes are queued ahead of it; on a TLS connection a clean
+    /// close always has its close_notify queued ahead of the FIN, so that end
+    /// is seen when a read reaches it.
     /// `-ECANCELED` comes from the close's cancel lead or worker shutdown and
     /// changes nothing.
     fn handle_hangup_poll(&mut self, ud: UserData, result: i32) {
@@ -1609,11 +1618,10 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         if result < 0 || !matches!(cs.lifecycle, Lifecycle::Open) || cs.recv_finished() {
             return;
         }
-        if !cs.recv_direct {
-            // A TLS connection reads the rest of the stream through its
-            // receive: re-armed after every completion from here until it reads
-            // the close_notify, returns 0 at the FIN, or fails.
-            cs.hangup_seen = true;
+        if !cs.recv_direct && !cs.established {
+            // During the handshake the receive re-arms after every completion
+            // (`rearms_after_completion`); this arms it if none is in flight,
+            // so the end closes the connection.
             if self.arm_direct_recv(conn_index, None) {
                 self.executor.wake_recv(conn_index);
             }
@@ -1716,9 +1724,18 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             _ => result,
         };
         metrics::RECV_DIRECT.increment(metrics::recv_direct::HANGUP);
+        // A FIN with nothing queued ahead of it, on a TLS connection, is a
+        // truncation: the peer's close_notify would have been read first and
+        // finished the read half.
+        let truncated = self
+            .driver
+            .tls_table
+            .as_mut()
+            .and_then(|t| t.get_mut(conn_index))
+            .is_some_and(|tc| !tc.peer_sent_close_notify);
         if let Some(cs) = self.driver.connections.get_mut(conn_index) {
             if result == 0 {
-                cs.note_eof(false);
+                cs.note_eof(truncated);
             } else {
                 cs.read = ReadHalf::Error;
             }
@@ -1981,6 +1998,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             // before the Close CQE, and take each handler's
             // `close_submitted` or closing-connection path.
             OpTag::CloseCancel => {}
+            // Ignored likewise: what it read is discarded, and `-EAGAIN`
+            // (nothing queued) or an error changes nothing.
+            OpTag::CloseDrain => {}
             OpTag::Disconnect => self.handle_disconnect(ud),
             OpTag::EventFdRead => self.handle_eventfd_read(),
             OpTag::TlsSend => self.handle_send(ud, result),
@@ -15771,6 +15791,89 @@ mod tests {
             cs.recv_direct = false;
         }
         peer
+    }
+
+    /// An established TLS connection's hangup poll arms no receive: it
+    /// peeks, as on a plaintext connection, and bytes queued ahead of the end
+    /// stay in the socket until a read reaches them (RINGLINE-57). Before,
+    /// the poll armed a receive that re-armed after every completion, so the
+    /// runtime decrypted what nobody read.
+    #[test]
+    fn an_established_tls_hangup_peeks_and_arms_no_receive() {
+        let mut el = make_test_loop();
+        let conn_index = accept_connection(&mut el);
+        install_handshaked_tls(&mut el, conn_index);
+        el.driver.arm_hangup_poll(conn_index);
+        let generation = el.driver.connections.generation(conn_index);
+        el.test_dispatch_cqe(
+            UserData::encode(OpTag::HangupPoll, conn_index, generation).raw(),
+            libc::POLLRDHUP as i32,
+            0,
+        );
+        let c = el.driver.connections.get(conn_index).unwrap();
+        assert!(!c.recv_direct_armed, "the hangup armed a receive");
+        assert!(c.hangup_peek_armed, "the hangup did not peek");
+        assert!(!el.driver.rearms_after_completion(conn_index));
+        // Bytes are queued ahead of the end: they stay for a read.
+        el.test_dispatch_cqe(
+            UserData::encode(OpTag::HangupPeek, conn_index, generation).raw(),
+            1,
+            0,
+        );
+        let c = el.driver.connections.get(conn_index).unwrap();
+        assert!(!c.recv_direct_armed, "the peek armed a receive");
+        assert!(c.hangup_recheck);
+        assert_eq!(c.read, ReadHalf::Open);
+    }
+
+    /// The peek after an established TLS connection's hangup poll that finds
+    /// the FIN with nothing ahead of it finishes the read half as a
+    /// truncation: a close_notify would have been queued ahead of it.
+    #[test]
+    fn a_tls_fin_alone_after_the_hangup_is_a_truncation() {
+        let mut el = make_test_loop();
+        let conn_index = accept_connection(&mut el);
+        install_handshaked_tls(&mut el, conn_index);
+        el.driver.arm_hangup_poll(conn_index);
+        hangup_poll_then_peek(&mut el, conn_index, 0);
+        assert_half_open(&el, conn_index, true);
+    }
+
+    /// The `Close` of an established TLS connection whose read half is open
+    /// goes behind a `CloseDrain` receive, so a peer's unread close_notify
+    /// and FIN do not turn the close into an RST (RINGLINE-57). One whose
+    /// read half has ended, a plaintext one, and one still in its handshake
+    /// close without it.
+    #[test]
+    fn only_an_open_tls_read_half_drains_before_its_close() {
+        for (tls, read_open, established, drains) in [
+            (true, true, true, true),
+            (true, false, true, false),
+            (false, true, true, false),
+            (true, true, false, false),
+        ] {
+            let mut el = make_test_loop();
+            let conn_index = accept_connection(&mut el);
+            if tls {
+                install_handshaked_tls(&mut el, conn_index);
+            }
+            if let Some(cs) = el.driver.connections.get_mut(conn_index) {
+                cs.established = established;
+                if !read_open {
+                    cs.note_eof(false);
+                }
+                cs.lifecycle = Lifecycle::Closing;
+            }
+            el.driver
+                .submit_committed_close(conn_index)
+                .expect("the close chain is pushed");
+            assert_eq!(el.driver.ring.pushed_closes, vec![(conn_index, false)]);
+            let expected: Vec<u32> = if drains { vec![conn_index] } else { vec![] };
+            assert_eq!(
+                el.driver.ring.pushed_close_drains, expected,
+                "tls {tls}, read open {read_open}, established {established}"
+            );
+        }
     }
 
     /// A Close that completes before the TLS receive it cancelled moves the

@@ -29,6 +29,17 @@ pub(crate) use sockaddr::unix_path_to_sockaddr;
 #[cfg(any(has_io_uring, uring_engine_only))]
 pub(crate) mod uring;
 
+/// The most bytes the receive before a TLS connection's `Close` reads and
+/// discards, on both backends (RINGLINE-57). A TLS connection receives only
+/// for a parked read, so a task that returns without reading can leave the
+/// peer's close_notify, session tickets or a KeyUpdate in the socket, and
+/// Linux's `tcp_close` then sends an RST in place of a FIN, discarding this
+/// side's close_notify and any response not yet transmitted. More than this
+/// is left in the socket, and the close is an RST, as for bytes that arrive
+/// after the `Close`. io_uring: `Ring::submit_close_draining`; mio:
+/// `CloseDrain` in the portable driver.
+pub(crate) const CLOSE_DRAIN_BYTES: usize = 16 * 1024;
+
 #[cfg(has_io_uring)]
 pub(crate) use uring::ctx::DriverCtx;
 /// The driver this build runs: the io_uring driver.

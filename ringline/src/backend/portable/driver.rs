@@ -63,13 +63,7 @@ pub(crate) const UD_CANCEL: u8 = 12;
 /// connection's index and generation.
 pub(crate) const UD_CLOSE_DRAIN: u8 = 13;
 
-/// The most bytes the receive before a TLS connection's `Close` reads and
-/// discards (`CloseDrain`). Linux's `tcp_close` sends an RST in place of a
-/// FIN when unread data is left in the receive queue; this takes the peer's
-/// close_notify and the session tickets and KeyUpdate a task that returned
-/// without reading left there. More than this is left, and the close is an
-/// RST, as for bytes that arrive after the `Close`.
-pub(crate) const CLOSE_DRAIN_BYTES: usize = 16 * 1024;
+pub(crate) use crate::backend::CLOSE_DRAIN_BYTES;
 
 /// How long the portable driver waits for the receive before a TLS
 /// connection's `Close` (`CloseDrain`) before it closes the descriptor

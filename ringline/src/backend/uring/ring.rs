@@ -132,6 +132,10 @@ pub struct Ring {
     /// Test-only: the connection index of every lone disconnect pushed.
     #[cfg(test)]
     pub(crate) pushed_lone_disconnects: Vec<u32>,
+    /// Test-only: the connection index of every `Close` pushed behind a
+    /// `CloseDrain` receive (`submit_close_draining`), in order.
+    #[cfg(test)]
+    pub(crate) pushed_close_drains: Vec<u32>,
     /// Test-only: every successful `register_files_update`, in order: its
     /// offset and its descriptors, so a test can check that a slot's fixed
     /// file was cleared (`-1`).
@@ -158,6 +162,8 @@ impl Ring {
             files_updates: std::sync::Mutex::new(Vec::new()),
             #[cfg(test)]
             pushed_lone_disconnects: Vec::new(),
+            #[cfg(test)]
+            pushed_close_drains: Vec::new(),
         })
     }
 
@@ -599,6 +605,52 @@ impl Ring {
         }
         #[cfg(test)]
         self.pushed_closes.push((conn_index, false));
+        Ok(())
+    }
+
+    /// Submit the `Close` of a TLS connection whose read half is open:
+    /// `lead`, a non-blocking `recv` of at most `len` bytes into `buf`
+    /// (`OpTag::CloseDrain`), and the `Close`, hard-linked so each runs
+    /// whatever the one before it returned, and pushed together through
+    /// `Engine::push_chain`. The `recv` takes what the peer left queued, the
+    /// close_notify and FIN of a clean close among it, so `tcp_close` finds
+    /// no unread data and sends a FIN, not an RST. `MSG_DONTWAIT` sets
+    /// `REQ_F_NOWAIT`, so with nothing queued it completes with `-EAGAIN`
+    /// at once rather than waiting. After a `Shutdown` lead the `recv` still
+    /// returns the queued bytes: `SHUT_RD` on TCP discards nothing.
+    ///
+    /// # Safety
+    /// `buf..buf + len` stays valid until the `recv` completes. Nothing may
+    /// read it: concurrent drains write the same buffer.
+    pub unsafe fn submit_close_draining(
+        &mut self,
+        conn_index: u32,
+        generation: u32,
+        lead: CloseLead,
+        buf: *mut u8,
+        len: u32,
+    ) -> io::Result<()> {
+        let recv = Sqe::new(
+            Op::Recv {
+                fd: sqe::Fd::Fixed(conn_index),
+                buf,
+                len,
+                flags: libc::MSG_DONTWAIT,
+                poll_first: false,
+            },
+            UserData::encode(OpTag::CloseDrain, conn_index, generation).raw(),
+        )
+        .link(Link::Hard);
+        let close = Self::close_sqe(conn_index, generation);
+        match self.close_lead_sqe(conn_index, lead) {
+            None => unsafe { self.engine.push_pair(&recv, &close) }?,
+            Some(lead) => unsafe { self.engine.push_chain(&[lead, recv, close]) }?,
+        }
+        #[cfg(test)]
+        {
+            self.pushed_closes.push((conn_index, false));
+            self.pushed_close_drains.push(conn_index);
+        }
         Ok(())
     }
 
