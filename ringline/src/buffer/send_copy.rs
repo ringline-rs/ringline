@@ -118,8 +118,8 @@ pub struct SendCopyPool {
     // reservations. Never more than the slots in use (`debug_assert`ed).
     passing_held: usize,
     // Bytes recorded by `set_filled` (TLS ciphertext sealed into slots)
-    // since the start of the current io_uring task pass or its last
-    // mid-pass flush; see `take_sealed_bytes`.
+    // since the last `take_sealed_bytes`. The io_uring task pass takes the
+    // count at its start and at each mid-pass flush.
     sealed_bytes: usize,
     // The largest `passing_held` has been.
     passing_peak: usize,

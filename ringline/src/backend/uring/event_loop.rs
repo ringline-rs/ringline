@@ -845,8 +845,8 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
 
         let initial_len = executor.ready_queue.len();
 
-        // Sealing done before this pass is submitted by the flush that
-        // follows the pass, so it does not count towards a flush inside it.
+        // Sealing done before this pass does not count towards a flush
+        // inside it; its SQEs are already queued.
         driver.send_copy_pool.take_sealed_bytes();
 
         let mut i = 0;
@@ -5054,8 +5054,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     }
 }
 
-/// TLS record bytes sealed in one task pass after which the pass submits the
-/// ring before polling its next task. Measured on a cache server with
+/// TLS record bytes sealed since the task pass began or since its last
+/// mid-pass flush, after which the pass flushes the ring before polling its
+/// next task. Measured on a cache server with
 /// 4 workers and 128 TLS connections, 4 runs a side: 5.7% fewer cycles per
 /// request at 64 KiB replies, 1.5% fewer at 1 MiB, and no change at 256 B,
 /// where no pass reached it, or at 4 KiB

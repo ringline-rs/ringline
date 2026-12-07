@@ -54,7 +54,7 @@ The worker loop is `AsyncEventLoop::run()` in
 as `Fixed(conn_index)` slots, so no per-operation fd table lookups
 (`engine/uring.rs`).
 
-One loop iteration makes **one to three `io_uring_enter` calls**, plus at
+One loop iteration makes one to three `io_uring_enter` calls, plus at
 most one between each pair of tasks it polls once 64 KiB of TLS records have
 been sealed since the pass began or since the last such flush (item 4):
 

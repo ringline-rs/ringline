@@ -25,11 +25,12 @@ ringline copying no more bytes. Two hypotheses were given:
    so they have left the cache by the copy.
 2. The send pool's slots are cold when first written.
 
-The metric throughout is server kcyc/req at TLS 1 MiB, with the A-vs-A floor
+The headline metric is server kcyc/req at TLS 1 MiB, with the A-vs-A floor
 of that cell from the comparison study (seed 4 on the SystemsLab context
-below): 1.1% kcyc/req, 1.2% req/s, over 4 reps. "Real" below means a
-difference larger than the cell's A-vs-A spread over 4 runs; "within floor"
-means not.
+below): 1.1% kcyc/req, 1.2% req/s, over 4 reps. In each experiment, "real"
+means the difference between the two arms' medians is larger than the
+larger of the two arms' spreads (max − min over median of that arm's runs)
+in that cell; "within floor" means it is not.
 
 ## What happened
 
@@ -142,11 +143,11 @@ it), because the awaited chunks' extra instructions remain.
 The change replaces the experiment knob. `SendCopyPool::set_filled`, which
 both TLS engines call with each slot's length for application-data records
 (the buffered engine also for handshake and alert output), adds the length
-to a count. `poll_ready_tasks` calls `ring.flush()` before polling the next task
-once the count reaches `SUBMIT_AFTER_SEALED` (64 KiB), resets it, and counts
-the flush in `ringline/ring` `op=submit_mid_pass` (whether or not an SQE is
-queued). It counts bytes, not
-slots, so small replies rarely reach it.
+to a count. `poll_ready_tasks` takes the count at the start of each pass,
+calls `ring.flush()` before polling the next task once the count reaches
+`SUBMIT_AFTER_SEALED` (64 KiB), takes it again, and counts the flush in
+`ringline/ring` `op=submit_mid_pass` (whether or not an SQE is queued). It
+counts bytes, not slots, so small replies rarely reach it.
 
 A first measurement of the change without the counter (dce17b90 on
 `task/ringline-55`, 2 runs per cell, reps 2 and 3 cancelled) showed req/s
@@ -170,7 +171,10 @@ is the case the submit breaks up; 256 B and 4 KiB within the floor.
 | 64 KiB | 48212 | 50761 | +5.3% (within floor) | 411.4 | 387.7 | −5.7% (real) | 0.866 |
 | 1 MiB | 3096 | 3137 | +1.3% (real) | 6086 | 5994 | −1.5% (real) | 0.847 |
 
-Medians of 4 runs; "real" and "within floor" as defined in the goal. The 64 KiB req/s difference is within the floor
+Medians of 4 runs; "real" and "within floor" as defined in the goal.
+Instructions per request (control → change): 256 B 35.54 → 35.59, 4 KiB
+53.99 → 54.06, 64 KiB 267.6 → 263.6 (−1.5%, real), 1 MiB 3774 → 3756
+(−0.5%, within floor). The 64 KiB req/s difference is within the floor
 only because one control run makes that cell's spread 5.7%; the change's
 spread is 0.7%. Requests include the 10% SETs, so 0.85 submits per request
 at 1 MiB is about one per GET.
