@@ -5056,10 +5056,11 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
 }
 
 /// TLS record bytes sealed in one task pass after which the pass submits the
-/// ring before polling its next task. Measured at TLS 1 MiB replies with
-/// 4 workers and 128 connections: submitting after every 4 slots (64 KiB of
-/// records) lowered cycles per request by 7.9% when replies were sent in
-/// 64 KiB pieces and by 1.9% when each was one send.
+/// ring before polling its next task. Measured on a cache server with
+/// 4 workers and 128 TLS connections, 4 runs a side: 5.7% fewer cycles per
+/// request at 64 KiB replies, 1.5% fewer at 1 MiB, and no change at 256 B,
+/// where no pass reached it, or at 4 KiB
+/// (docs/journal/2026-12-tls-large-reply-copy-cost.md).
 const SUBMIT_AFTER_SEALED: usize = 64 * 1024;
 
 #[cfg(test)]

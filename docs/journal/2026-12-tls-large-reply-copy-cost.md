@@ -1,11 +1,14 @@
 # TLS large replies: why ringline's copies cost more per byte than tokio-rustls'
 
 - **Status:** closed. Hypothesis 1 as stated is refuted and hypothesis 2 is not
-  supported. A narrower mechanism (H1') is supported. The change it led to,
-  dce17b90 (a ring submit inside the task pass after 64 KiB of sealed TLS
-  records), closes part of the gap at 64 KiB and 1 MiB.
-- **Span:** Dec 2026 · RINGLINE-55 · experiment commit 89c000c9, superseded by
-  dce17b90 · SystemsLab context `01a23e97-0c6d-7088-8562-f507969fc5ec`
+  supported. A narrower mechanism (H1') is supported. The change it led to
+  (a ring submit inside the task pass after 64 KiB of sealed TLS records)
+  closes part of the gap at 64 KiB and 1 MiB and costs nothing measurable at
+  256 B and 4 KiB.
+- **Span:** Dec 2026 · RINGLINE-55 · experiment commits on the
+  brayniac/ringline branch `task/ringline-55`; the change measured as
+  edf6de24 on `task/ringline-55-pr` · SystemsLab context
+  `01a23e97-0c6d-7088-8562-f507969fc5ec`
 
 ## Goal
 
@@ -70,7 +73,7 @@ Prediction (written first): H1 predicts kcyc/req falls as N shrinks, by
 
 Medians of 2 runs per cell (reps 0 and 1; reps 2 and 3 were cancelled for
 rack time once the trend was many floors wide). Experiments: `01a24c00-dde7`
-to `01a24c00-e0ec`, listed in the pull request.
+to `01a24c00-e0ec` on the context above.
 
 Every chunk size cost more, and more as the chunk shrank. Instructions per
 request rose with the number of chunks: each awaited chunk is one more
@@ -106,7 +109,7 @@ megabytes before any kernel copy. tokio-rustls calls `writev` from inside each
 task's poll. H1': the per-pass batch, not the per-connection gap, evicts the
 sealed records from the 512 KiB L2 before the kernel copies them.
 
-Experiment commit 89c000c9 adds `RINGLINE_EXP_FLUSH_SLOTS=N`. `poll_ready_tasks`
+Experiment commit 89c000c9 (branch `task/ringline-55`) adds `RINGLINE_EXP_FLUSH_SLOTS=N`. `poll_ready_tasks`
 calls `ring.flush()` before polling the next task once tasks have taken N slots
 from `alloc_raw_reserved` (TLS sealing) since the last such flush. It is unset
 by default and not for merging. The arms come from bins-rl55b (ringline
@@ -132,43 +135,47 @@ it), because the awaited chunks' extra instructions remain.
 
 ### Experiment 3: the change itself
 
-dce17b90 replaces the experiment knob. `SendCopyPool::set_filled`, which both
-TLS engines call with each slot's ciphertext length, adds the length to a
-count. `poll_ready_tasks` calls `ring.flush()` before polling the next task
-once the count reaches `SUBMIT_AFTER_SEALED` (64 KiB), and resets it. Bytes,
-not slots, so 256 B replies cost at most one extra `io_uring_enter` per 256
-replies. The control is upstream a57aa470 (bins-rl55a2) and the treatment
-dce17b90 (bins-rl55c). Both `cachebench-ringline` binaries were built the
-same way on the same host, and the other binaries are identical.
+The change replaces the experiment knob. `SendCopyPool::set_filled`, which
+both TLS engines call with each slot's ciphertext length, adds the length to
+a count. `poll_ready_tasks` calls `ring.flush()` before polling the next task
+once the count reaches `SUBMIT_AFTER_SEALED` (64 KiB), resets it, and counts
+the submit in `ringline/ring` `op=submit_mid_pass`. It counts bytes, not
+slots, so small replies rarely reach it.
 
-Prediction (written first): about −2% kcyc/req at 1 MiB; several percent at
-64 KiB, whose ~64 KiB-per-task sealing in a pass is the case the submit
-breaks up; 256 B and 4 KiB within the floor.
+A first measurement of the change without the counter (dce17b90 on
+`task/ringline-55`, 2 runs per cell, reps 2 and 3 cancelled) showed req/s
+0.6-0.8% lower at 256 B and 4 KiB with cycles per request unchanged. The
+measurement below replaces it: 4 interleaved runs per cell, seed 7. The
+control is upstream a57aa470 and the treatment edf6de24, which adds the
+counter. Both `cachebench-ringline` builds run the same once-a-second thread
+that logs the counter (the control logs 0), so the two differ only in
+ringline. Experiments `01a24d4c-4060` to `01a24d4c-50ed` on the context
+above.
 
-| value | control kcyc/req | change kcyc/req | kcyc/req | req/s | earlier 4-run floor (kcyc/req, req/s) |
-|---|---|---|---|---|---|
-| 256 B | 60.25 | 60.56 | +0.5% | −0.8% | 1.2%, 0.5% |
-| 4 KiB | 84.77 | 84.77 | 0.0% | −0.6% | 1.2%, 0.6% |
-| 64 KiB | 408.7 | 388.1 | −5.0% | +5.2% | 0.7%, 0.8% |
-| 1 MiB | 6068 | 5982 | −1.4% | +0.8% | 1.1%, 1.2% |
+Prediction (written first, for the uncounted build): about −2% kcyc/req at
+1 MiB; several percent at 64 KiB, whose ~64 KiB-per-task sealing in a pass
+is the case the submit breaks up; 256 B and 4 KiB within the floor.
 
-Medians of 2 runs per cell (reps 0 and 1); spreads within a cell were at most
-0.9%. Reps 2 and 3 were queued, with IDs in the pull request. The floors are
-the earlier study's 4-run spreads for the same cells. In rep 0 the four
-control arms ran one after another before the four change arms, because the
-change's binaries had not been uploaded and its arms were resubmitted; rep 1
-was interleaved.
+| value | control req/s | change req/s | req/s | control kcyc/req | change kcyc/req | kcyc/req | mid-pass submits per request |
+|---|---|---|---|---|---|---|---|
+| 256 B | 392384 | 393670 | +0.3% (within floor) | 60.42 | 60.33 | −0.2% (within floor) | 0 |
+| 4 KiB | 290054 | 289679 | −0.1% (within floor) | 84.56 | 84.79 | +0.3% (within floor) | 0.0038 |
+| 64 KiB | 48212 | 50761 | +5.3% (within floor) | 411.4 | 387.7 | −5.7% (real) | 0.866 |
+| 1 MiB | 3096 | 3137 | +1.3% (real) | 6086 | 5994 | −1.5% (real) | 0.847 |
 
-At 64 KiB and 1 MiB the change is as predicted. At 64 KiB it is several
-floors wide; at 1 MiB it is just past the floor in kcyc/req (−1.4% against
-1.1%) and inside it in req/s. At 256 B and 4 KiB, cycles per request did not
-change, and requests per second were 0.8% and 0.6% lower. That exceeds the
-2-run spreads and, at 256 B, the earlier 0.5% floor. I don't know the cause.
-By the code, a pass at these sizes seals far less than 64 KiB, so the
-mid-pass submit should almost never fire. The pass resets the count at its
-start, and 32 replies of 256 B seal about 8 KiB. What remains per task is
-one comparison. A counter of mid-pass submits, and reps 2-3, would separate
-a real cost from run-to-run noise and code-layout effects.
+Medians of 4 runs; "real" and "within floor" are `cells.py`'s verdicts
+against the A-vs-A floor. The 64 KiB req/s difference is within the floor
+only because one control run makes that cell's spread 5.7%; the change's
+spread is 0.7%. Requests include the 10% SETs, so 0.85 submits per request
+at 1 MiB is about one per GET.
+
+The prediction held. At 256 B the submit never fired in about 30 million
+requests, and at 4 KiB it fired about once in 270 requests; neither cell
+moved. The 2-run drop at those sizes did not reproduce.
+
+At 1 MiB the submit fires about once per reply. The check runs between
+tasks, so one task seals its whole 1 MiB reply before the submit; the change
+helps only by not making that reply wait for the next tasks' sealing.
 
 ## Outcome
 
@@ -181,12 +188,13 @@ a real cost from run-to-run noise and code-layout effects.
   Every ready task seals its reply before the kernel copies any of them, and
   the sealed records leave the L2 cache in between. Submitting inside the pass
   once 64 KiB of records are sealed lowered cycles per request without
-  changing instructions per request. dce17b90 does this by default.
-- The gap to tokio at 1 MiB is mostly still there. At 64 KiB the change closes about a third of the
-  gap to tokio (408.7 → 388.1 kcyc/req against tokio's about 352 in the
-  earlier study). At 1 MiB it closes under a tenth (6068 → 5982 against 4970).
-- At 256 B and 4 KiB, requests per second were 0.6-0.8% lower with cycles
-  per request unchanged (2 runs). This is unexplained; see experiment 3.
+  changing instructions per request. The change does this by default.
+- The gap to tokio at 1 MiB is mostly still there. At 64 KiB the change
+  closes about two fifths of the gap to tokio (411.4 → 387.7 kcyc/req
+  against tokio's 351.8 in the earlier study). At 1 MiB it closes under a
+  tenth (6086 → 5994 against 4970).
+- At 256 B and 4 KiB the change is within the floor in req/s and kcyc/req
+  (4 runs).
 
 ## Lessons / open questions
 
@@ -206,7 +214,8 @@ a real cost from run-to-run noise and code-layout effects.
   completions, after the socket has room. Sealing later needs the plaintext
   kept until then, which `send` cannot do. `send_backpressured` could do it,
   but another send on the connection can be admitted between pieces, since
-  the future does not borrow the `SendHalf` (prototype fd02e2c8, reverted in
-  e94c2b19).
+  the future does not borrow the `SendHalf` (prototype fd02e2c8 on `task/ringline-55`,
+  reverted there). Sealing one send in pieces from its completions is
+  RINGLINE-56.
 - Reopen hypothesis 2 on a host with LLC-miss counters (vPMU or bare metal),
   measuring misses in the copy into the slot directly.
