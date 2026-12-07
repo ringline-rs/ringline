@@ -3016,17 +3016,29 @@ above, with its assertions reversed (no close requested, `recv_buffered`
 still 4, the reset stored for the reader), would fail before the fix and
 pass after it; that was not run. The io_uring test needs SystemsLab.
 
-Under the parked-only rule proposed below, the receive-error half of this
-fix is not needed. Nothing
-is decrypted without a reader, and a reader parks only when its parser has
-returned `NeedMore`, so what is buffered when a parked read's receive fails
-is a part message the parser has already seen. That is what a plaintext
-connection does on mio today: `fail_read` closes on a receive error
-whatever is buffered. The `abort_connection` half is still needed: one
-receive can return more records than the parser takes, and a send that
-fails after a reset then closes the connection with them unread, as it does
-a plaintext connection's. The whole fix is needed if TLS keeps receiving
-with no reader, on either backend.
+Under the parked-only rule proposed below, what the fix still needs differs
+by backend.
+
+- io_uring: the receive-error half is not needed. The hangup poll is handled
+  with a peek, which leaves the end unrecorded while bytes are buffered, so
+  no receive runs with no reader. The `abort_connection` half is needed: one
+  receive can return more records than the parser takes, and a send that
+  fails after a reset then closes the connection with them unread.
+- mio: both halves are needed. `complete_tls_recv` ends with
+  `queue_recv_idle` (`backend/portable/event_loop.rs:1017`), which arms a
+  `Hangup` after every completion, and `arm_hangup`
+  (`backend/portable/driver.rs:1484–1498`) does not check `recv_buffered`.
+  With records left in the accumulator and the task parked elsewhere, a
+  reset reaches `complete_hangup`'s error arm, or the `Recv` it arms with no
+  reader (`0 => true`, `:1406–1417`), and `fail_read` closes. mio needs the
+  rule of `handle_hangup_peek`: do not record the end or close while
+  `recv_buffered > 0`, in `complete_hangup`'s error arm and in the receive
+  error arm.
+
+A plaintext connection has the same losses today: through `abort_connection`
+on both backends (io_uring's abort drain reads the socket but still drops a
+task parked elsewhere), and through the hangup path on mio. That is
+RINGLINE-58, not part of the TLS change.
 
 ### What receiving only for a parked reader would change
 
@@ -3071,8 +3083,16 @@ Costs, per item:
    receive, hard-linked so that its `-EAGAIN` on an empty socket does not
    cancel the `Close`, into a buffer held until its CQE. From 6.13 the
    lead is an `ASYNC_CANCEL`, which does not cancel a request ahead of it
-   in its own chain, so the receive must not block. On mio it is one `Recv`
-   before the `Close`. Bytes that arrive after that receive and before the
+   in its own chain, so the receive must not block. Worker exit closes
+   through `run_shutdown`'s own cancel-lead chain
+   (`backend/uring/driver.rs:3735–3750`), which this does not cover. On mio,
+   `Recv` waits for bytes and `Close` cancels every other operation on the
+   fd (`backend/completion_backend/mod.rs:215–217`, `:254–258`), so a
+   `Recv` queued with the `Close` is cancelled without reading. The driver
+   would submit the `Close` once that `Recv` completes, once a `Hangup`
+   reports nothing waiting, or after a short bound. The alternative is a
+   non-waiting receive in the completion backend contract, on all three
+   backends. Bytes that arrive after that receive and before the
    `Close`, or data that arrives after the `Close`, still make the kernel
    send an RST, as data after a `Close` does today.
 3. KeyUpdate. A peer's KeyUpdate is processed when a read decrypts it; with
@@ -3108,11 +3128,11 @@ What it removes:
   closed with `QuotaExceeded` while its task is parked elsewhere. On io_uring
   that path exists only after the FIN, bounded by what the peer sent before
   it.
-- L4's TLS half on both backends, to the extent plaintext's is removed:
-  nothing is decrypted without a parked reader. A receive can still return
-  more records than the parser takes, and a failed send (`abort_connection`)
-  then closes the connection with them unread, as it does a plaintext
-  connection's.
+- Part of L4's TLS half: nothing is decrypted without a parked reader. A
+  receive can still return more records than the parser takes. Those are
+  lost when a failed send reaches `abort_connection` (both backends), or
+  when a reset reaches mio's hangup path. The fix needs the changes
+  described under "The reset loss" for those paths.
 - Decryption work for connections whose tasks drop them without reading.
 - The difference between plaintext and TLS receive rules, on both backends.
 
@@ -3138,9 +3158,10 @@ turns the close into an RST, which is a regression on io_uring for the
 common close sequence. With it, the remaining costs are that `peer_closed()`
 reports a clean TLS close only once a read reaches it, and that on mio
 KeyUpdate replies and ticket storage wait for the first read, which io_uring
-already does. Of the reset fix, only the `abort_connection` change is still
-needed, on both backends, as it is for plaintext; the receive-error change is
-not.
+already does. Of the reset fix, the `abort_connection` change is still
+needed on both backends, and the hangup and receive-error changes on mio;
+on io_uring the receive-error change is not needed. The plaintext side of
+the same losses is RINGLINE-58.
 
 Not chosen: if the owner did not want the extra close-path request, the second choice
 is the status quo plus the reset fix on both backends, and documenting L5's
