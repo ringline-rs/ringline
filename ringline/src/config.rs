@@ -351,7 +351,8 @@ pub struct Config {
     /// `udp_bind`. `None` leaves the socket unconnected (the usual UDP
     /// server case); `Some(peer)` calls `connect()` so the kernel filters
     /// incoming datagrams to that peer, and on io_uring a send to the peer
-    /// uses the lighter `SendUdp` opcode instead of `SendMsgUdp`. Receives
+    /// without GSO segmentation uses the lighter `SendUdp` opcode instead of
+    /// `SendMsgUdp`. Receives
     /// use `RecvMsgUdp` on every socket, so that GRO segments, truncation
     /// and empty datagrams are seen (F9 in
     /// `docs/journal/2026-11-send-recv-paradigms-audit.md`).
@@ -1601,8 +1602,8 @@ impl ConfigBuilder {
 
     /// Add a UDP bind address that is then `connect(2)`ed to `peer`. The
     /// kernel filters incoming datagrams to `peer`, on both backends. On
-    /// io_uring a send to `peer` also uses a plain `send` instead of
-    /// `sendmsg`.
+    /// io_uring a send to `peer` without GSO segmentation also uses a plain
+    /// `send` instead of `sendmsg`.
     ///
     /// `launch` returns an error if `connect(2)` fails, for example when
     /// `peer` is in a different address family from `local`. A `send_to` an

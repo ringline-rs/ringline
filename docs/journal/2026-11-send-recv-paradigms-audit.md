@@ -3236,3 +3236,21 @@ integration tests above fail on io_uring: the GSO send arrived as one
 count. On force-mio only the `recv_batch` test fails, with the same
 events; the truncation test is skipped there (`UdpRecvBufferRing` is false).
 
+Consequences recorded from the review, not measured:
+
+- A connected socket's buffer now holds the 144-byte header and address
+  region (176 with GRO), so its largest datagram is `buffer_size` minus
+  that, as on an unconnected socket; it was `buffer_size`. No in-tree caller
+  sizes buffers that close (`ringline-benchmarks` uses `msg_size + 4096`).
+- The source address `recv_from` reports on a connected io_uring socket is
+  the kernel's `msg_name`, as on mio, not `connected_peer`. They differ for a
+  socket connected to an unspecified address.
+- `ringline-benchmarks`' HTTP/3 benchmark turns on `udp_gro` and calls
+  `recv_batch_timed(8, ..)`, so a coalesced receive of many segments now
+  takes several passes of its loop instead of one. Compare that benchmark
+  across this change before quoting numbers from it.
+- The mutations in `experiments/udp-rearm-errno-verify.toml`,
+  `udp-zero-length-verify.toml` and `completion-results-verify.toml` address
+  `handle_recv_udp`, which is removed; rerun as they are, those mutations
+  match nothing.
+

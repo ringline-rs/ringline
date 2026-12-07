@@ -50,7 +50,7 @@ pub(crate) enum IoResult {
 /// On the io_uring backend the buffer is borrowed from the kernel-provided buffer
 /// ring (`Kernel` variant) and the consumer must push the `bid` to the driver's
 /// `udp_pending_replenish` after reading the data so the buffer goes back to the
-/// kernel; a connected socket's empty datagram is the exception and is `Owned`.
+/// kernel.
 /// On the mio backend the buffer is owned (`Owned` variant) and the `Vec<u8>` is
 /// dropped normally.
 pub(crate) struct PendingUdpDatagram {
