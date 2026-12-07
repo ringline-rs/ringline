@@ -651,6 +651,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- On io_uring, a UDP socket bound with `udp_bind_connected` now reserves
+  144 bytes of each `udp_recv_buffer` buffer for the receive header and
+  address (176 with `udp_gro`), as an unconnected socket does. A datagram
+  longer than `buffer_size` minus that, up to `buffer_size`, which 0.6
+  delivered, is now dropped; raise `buffer_size` if a connected socket
+  receives datagrams that long. `recv_from` on such a socket reports the
+  datagram's source address, as on mio, instead of the address passed to
+  `udp_bind_connected`. The two differ when that address is unspecified.
+
 - `UdpSocket::recv_batch` and `recv_batch_timed` with `udp_gro` on: `max`
   now counts datagrams, so a GRO receive holding several datagrams runs the
   callback at most `max` times and leaves the rest queued for the next call,
@@ -1893,14 +1902,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   one datagram with its segments joined, and a datagram longer than a
   `udp_recv_buffer` buffer was delivered cut short. It now receives with
   `recvmsg` as an unconnected socket does: GRO segments are delivered one
-  datagram each, and a datagram too long for the buffer is dropped. Each
-  buffer now holds the same 144 bytes of receive header and address as on an
-  unconnected socket (176 with `udp_gro`), so a datagram longer than
-  `buffer_size` minus that, which 0.6 delivered whole, is dropped; raise
-  `udp_recv_buffer`'s `buffer_size` if a connected socket receives datagrams
-  that long. `recv_from` reports the datagram's source address, as on mio,
-  instead of the configured peer; they differ when the socket was connected
-  to an unspecified address. Affects 0.6.
+  datagram each, and a datagram too long for the buffer is dropped.
+  Affects 0.6.
 
 - With `udp_gro` on, `recv_batch` and `recv_batch_timed` delivered again the
   segments of a GRO receive that `recv_from` or `with_datagram` had already

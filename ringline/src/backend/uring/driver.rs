@@ -75,8 +75,9 @@ pub(crate) struct UdpSocketState {
     #[allow(dead_code)] // stored for diagnostics
     pub local_addr: SocketAddr,
     /// If `Some`, the socket has been `connect(2)`ed to this peer at setup
-    /// time, and a send to the peer uses the lighter `SendUdp` opcode
-    /// instead of `SendMsgUdp`. Receives use `RecvMsgUdp` either way.
+    /// time, and a send to the peer without GSO segmentation uses the lighter
+    /// `SendUdp` opcode instead of `SendMsgUdp`. Receives use `RecvMsgUdp`
+    /// either way.
     pub connected_peer: Option<SocketAddr>,
     /// `msghdr` template used by `IORING_OP_RECVMSG_MULTISHOT`. The kernel
     /// reads its `msg_namelen`/`msg_controllen`/etc. to decide how to carve
@@ -2886,8 +2887,8 @@ impl Driver {
         }
 
         // If a peer was supplied, connect(2) the socket before registering
-        // the fd. The kernel will filter incoming datagrams to this peer and
-        // we can use the lighter Recv/Send opcodes for this socket.
+        // the fd. The kernel filters incoming datagrams to this peer, and a
+        // send to it without GSO uses `SendUdp` (`use_send_fast_path`).
         if let Some(peer) = connect_peer {
             let mut peer_storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
             let peer_len = crate::backend::socket_addr_to_sockaddr(peer, &mut peer_storage);

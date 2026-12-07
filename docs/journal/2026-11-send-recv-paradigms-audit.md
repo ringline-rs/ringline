@@ -3224,8 +3224,8 @@ Unit tests: `take_segments_*` in `runtime/mod.rs`,
 `a_connected_udp_socket_rearms_a_multishot_recvmsg` in the io_uring event
 loop.
 
-Linux, one run (Debian 13, kernel 6.12.116, SystemsLab experiment
-01a25270-464e-710e-14fe-5057b8c1eb13, spec
+Linux, one run of a8d66657 applied to 880a074f (Debian 13, kernel
+6.12.116, SystemsLab experiment 01a25270-464e-710e-14fe-5057b8c1eb13, spec
 `experiments/udp-connected-gro-verify.toml`): clippy `-D warnings` clean on
 io_uring and force-mio; `tests/udp.rs` 44 passed on io_uring and 43 on
 force-mio; the lib's `udp`, `take_segments` and `engine` tests pass. With
@@ -3240,17 +3240,20 @@ Consequences recorded from the review, not measured:
 
 - A connected socket's buffer now holds the 144-byte header and address
   region (176 with GRO), so its largest datagram is `buffer_size` minus
-  that, as on an unconnected socket; it was `buffer_size`. No in-tree caller
-  sizes buffers that close (`ringline-benchmarks` uses `msg_size + 4096`).
+  that, as on an unconnected socket; it was `buffer_size`. `ringline-benchmarks`
+  sizes buffers at `(msg_size + 4096).min(65535)`; above 65391 bytes its
+  unconnected server already dropped the datagram before this change.
 - The source address `recv_from` reports on a connected io_uring socket is
   the kernel's `msg_name`, as on mio, not `connected_peer`. They differ for a
   socket connected to an unspecified address.
-- `ringline-benchmarks`' HTTP/3 benchmark turns on `udp_gro` and calls
-  `recv_batch_timed(8, ..)`, so a coalesced receive of many segments now
+- `ringline-benchmarks`' HTTP/3 benchmark turns on `udp_gro` for messages
+  of 4096 bytes or more and calls `recv_batch_timed(8, ..)`, so a coalesced receive of many segments now
   takes several passes of its loop instead of one. Compare that benchmark
   across this change before quoting numbers from it.
 - The mutations in `experiments/udp-rearm-errno-verify.toml`,
   `udp-zero-length-verify.toml` and `completion-results-verify.toml` address
-  `handle_recv_udp`, which is removed; rerun as they are, those mutations
-  match nothing.
+  `handle_recv_udp`, which is removed. Run against a ref at or after this
+  change, those mutations change nothing (`udp-zero-length-verify` reports
+  it as `CHANGED_OTHER_THAN_ONE_LINE`); at their original refs they still
+  apply.
 

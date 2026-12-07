@@ -352,9 +352,8 @@ pub struct Config {
     /// server case); `Some(peer)` calls `connect()` so the kernel filters
     /// incoming datagrams to that peer, and on io_uring a send to the peer
     /// without GSO segmentation uses the lighter `SendUdp` opcode instead of
-    /// `SendMsgUdp`. Receives
-    /// use `RecvMsgUdp` on every socket, so that GRO segments, truncation
-    /// and empty datagrams are seen (F9 in
+    /// `SendMsgUdp`. Receives use `RecvMsgUdp` on every socket, so that GRO
+    /// segments, truncation and empty datagrams are seen (F9 in
     /// `docs/journal/2026-11-send-recv-paradigms-audit.md`).
     /// Must have the same length as `udp_bind` (enforced at validation).
     pub(crate) udp_connect_peers: Vec<Option<SocketAddr>>,
