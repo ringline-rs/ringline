@@ -1,6 +1,6 @@
 # 2026-11: Audit of the send and receive paradigms
 
-- **Status:** open — 28 confirmed findings (F1 to F28), 10 plausible (PL1 to PL10), 23 documentation findings (D1 to D23) and 18 design limitations put to the owner as questions (L1 to L18). Fixed, chosen by the owner from this record: F1 (#849), F2 (#850), PL10 (#886; its trailing open item closed by #903), and L18 answered with a handshake timeout (#868); F27, F28, L18 and PL10 were found while reviewing those fixes. Fixed later, citing this record: F3 (#1010), F27 and F28 (#1012), F4 and L10 (0.7.0-alpha.189: `SendGuard::as_bytes` replaces `as_ptr_len`, read after the guard is stored in its slab entry), F6 (#1008); after the f03eb85d reconciliation, F21 (#1035) and F17, F18 and D23 item 1's rustdoc half (#1036), F24 and D14 (#1038), PL4 (#1039), L12 (#1040), PL7, D17 and L2 (RINGLINE-23 (#1064); L2 by owner decision on 2026-12-04), L17 item 1 (#1041), L17 item 2 and the non-UTF-8 half of item 3 (#1044), F10 and F20 (#1049), F7, L17 item 4 and F23 (#1050; F23's io_uring `ConnectionAborted` did not reproduce at bab3b0cd on Linux 6.12 or 7.3; the failed-send arm is fixed on both backends), F16, PL9 and D12 (#1051), PL1, PL2 and the zero-copy half of PL6 (#1052), F25, PL3 and L16, with L13 implemented by owner decision and L14 measured (RINGLINE-18; see its section at the end), D6, D8, D9, D11, D13, D15, D20 and D22 (RINGLINE-29, documentation; D10 left by owner decision), and by the same task completed D1 (#921, #925, #955), D5 (#986), D18 (#1006), D19 (#952), F22 (#965, #986) and F26 (#952, #986, #1016); D16 (RINGLINE-29 and RINGLINE-49, documentation); F15, completing #921 and #925 (RINGLINE-20, #1076). Fixed by PRs that did not cite this record: F5 (#928), F8 (#857), F14 (#921), D4 (#965), PL8 (#1028). No longer applies: D7 (`send_chain` removed, #986); F12, F13, D15 as written, and the plaintext halves of L4 and L5 (mio's receive rework, #1026). Partly fixed or partly removed: F24 (#965; completed by #1038), PL6 (#954; completed by #1052), D23 (#1006, #1007). Reconciled against `main` at 146025cc on 2026-11-15, at 97597ea8 on 2026-11-22, at b826b824 (#1016) on 2026-11-24 and at f03eb85d on 2026-12-03, by reading. Open at f03eb85d: 16 confirmed findings, 8 plausible, 21 documentation findings and L1 to L9, L11 to L17 (L12 and L17 item 1 since fixed), with no owner decision recorded on the limitations; the io_uring arm of F23 and PL6's trigger need a Linux run (F23's arm since traced on Linux in #1050; PL6's trigger since read in the kernel source: none on mainline). The invariant list was confirmed by three agents, not agreed line by line with the owner
+- **Status:** open — 28 confirmed findings (F1 to F28), 10 plausible (PL1 to PL10), 23 documentation findings (D1 to D23) and 18 design limitations put to the owner as questions (L1 to L18). Fixed, chosen by the owner from this record: F1 (#849), F2 (#850), PL10 (#886; its trailing open item closed by #903), and L18 answered with a handshake timeout (#868); F27, F28, L18 and PL10 were found while reviewing those fixes. Fixed later, citing this record: F3 (#1010), F27 and F28 (#1012), F4 and L10 (0.7.0-alpha.189: `SendGuard::as_bytes` replaces `as_ptr_len`, read after the guard is stored in its slab entry), F6 (#1008); after the f03eb85d reconciliation, F21 (#1035) and F17, F18 and D23 item 1's rustdoc half (#1036), F24 and D14 (#1038), PL4 (#1039), L12 (#1040), PL7, D17 and L2 (RINGLINE-23 (#1064); L2 by owner decision on 2026-12-04), L17 item 1 (#1041), L17 item 2 and the non-UTF-8 half of item 3 (#1044), F10 and F20 (#1049), F7, L17 item 4 and F23 (#1050; F23's io_uring `ConnectionAborted` did not reproduce at bab3b0cd on Linux 6.12 or 7.3; the failed-send arm is fixed on both backends), F16, PL9 and D12 (#1051), PL1, PL2 and the zero-copy half of PL6 (#1052), F25, PL3 and L16, with L13 implemented by owner decision and L14 measured (RINGLINE-18; see its section at the end), D6, D8, D9, D11, D13, D15, D20 and D22 (RINGLINE-29, documentation; D10 left by owner decision), and by the same task completed D1 (#921, #925, #955), D5 (#986), D18 (#1006), D19 (#952), F22 (#965, #986) and F26 (#952, #986, #1016); D16 (RINGLINE-29 and RINGLINE-49, documentation); F15, completing #921 and #925 (RINGLINE-20, #1076). Fixed by PRs that did not cite this record: F5 (#928), F8 (#857), F14 (#921), D4 (#965), PL8 (#1028). No longer applies: D7 (`send_chain` removed, #986); F12, F13, D15 as written, and the plaintext halves of L4 and L5 (mio's receive rework, #1026). Partly fixed or partly removed: F24 (#965; completed by #1038), PL6 (#954; completed by #1052), D23 (#1006, #1007). Reconciled against `main` at 146025cc on 2026-11-15, at 97597ea8 on 2026-11-22, at b826b824 (#1016) on 2026-11-24 and at f03eb85d on 2026-12-03, by reading. Open at f03eb85d: 16 confirmed findings, 8 plausible, 21 documentation findings and L1 to L9, L11 to L17 (L12 and L17 item 1 since fixed), with no owner decision recorded on the limitations; the io_uring arm of F23 and PL6's trigger need a Linux run (F23's arm since traced on Linux in #1050; PL6's trigger since read in the kernel source: none on mainline). The invariant list was confirmed by three agents, not agreed line by line with the owner. The TLS halves of L4 and L5 are put to the owner as a proposal (RINGLINE-27, 2026-12-07), with no code change
 - **Span:** 2026-11-09 to 2026-11-10 · tree 6851de26 (`main`, 0.7.0-alpha.68) · PRs: #849 (F1), #850 (F2), #868 (L18), #886 (PL10); without citing this record: #857 (F8), #921 (F14; F15 and D1 in part), #925 (F15 and D1 in part), #955 (D1 in part), #928 (F5), #952 (F26 and D19 in part), #954 (PL6 in part), #903 (PL10's open item), #965 (D4; F22 and F24 in part), #986 (D7; F22, F26 and D5 in part), #1028 (PL8), #1026 (F12, F13, D15; L4 and L5 in part), #1007 (D23 in part); citing it: #1006 (D18 and D23 in part), #1008 (F6), #1010 (F3), #1012 (F27, F28), #1016 (F4, L10, F26's adds), #1035 (F21), #1036 (F17, F18, D23 in part), #1038 (F24, D14), #1039 (PL4), #1040 (L12), #1041 (L17 item 1), #1044 (L17 items 2, 3) · reconciled 2026-11-15 at 146025cc, 2026-11-22 at 97597ea8, 2026-11-24 at b826b824 (#1016) and 2026-12-03 at f03eb85d
 
 ## Goal
@@ -1941,6 +1941,9 @@ reading otherwise.
   the error is surfaced" (`io.rs:2800`) holds on mio only for a task
   parked on a read. Is that the intended mio behaviour, to be documented,
   or should mio defer the close as io_uring does?
+  The plaintext half no longer applies (#1026). For the TLS half, which by
+  reading also applies to io_uring once its hangup poll fires, see
+  "RINGLINE-27" at the end of this file: a proposal, no decision yet.
 - **L5** mio reads a connection whose task is not reading, up to
   `recv_accumulator_max`, and then closes it
   (`mio/event_loop.rs:1025–1031`, `1061–1071`); io_uring arms a receive
@@ -1952,6 +1955,9 @@ reading otherwise.
   cap can be reached with no reader. By reading, io_uring TLS after the
   hangup poll fires has the same shape; that was not run. Should mio stop
   reading at the cap and leave the bytes in the socket?
+  The plaintext half no longer applies on mio (#1026). For the TLS half on
+  both backends see "RINGLINE-27" at the end of this file: a proposal, no
+  decision yet.
 - **L6** What should a `send` do after `shutdown_write`? Measured:
   io_uring delivers it (5 of 5); mio fails it with `EPIPE` (5 of 5). In one
   run each, mio also aborted the connection and raised SIGPIPE with the
@@ -2918,3 +2924,173 @@ Read while checking, not changed: the slow-path comment in `prepend`
 (`accumulator.rs`) says a non-empty `buf` after `unfreeze` cannot happen in
 the single-threaded runtime, but `unfreeze` leaves the merged remainder in
 `buf`, so `prepend` takes that path whenever a remainder was held.
+
+## RINGLINE-27: should TLS receive only for a parked reader? (proposal, 2026-12-07)
+
+The TLS halves of L4 and L5, put to the owner as a proposal; the owner
+decided on 2026-12-07 that this task makes no code change. Read at
+880a074f (`main`). Paths are relative to `ringline/src/`. "mio" is the
+portable driver (`backend/portable/`); the backend it runs on does not
+change anything below. Claims are from reading the code unless marked
+measured.
+
+### What each backend does now
+
+| | mio (portable driver) | io_uring |
+|---|---|---|
+| Handshake | `Recv` re-armed after each completion (`Driver::tls_rearms`, `backend/portable/driver.rs:1441`) | same (`Driver::rearms_after_completion`, `backend/uring/driver.rs:549`) |
+| Established, no reader, before the peer's FIN | a `Hangup` that completes with 1 at the first waiting byte arms a `Recv` because the connection is TLS (`complete_hangup`, `backend/portable/event_loop.rs:1397–1405`); after the completion `queue_recv_idle` arms the next `Hangup` | nothing reads; the `POLLRDHUP` hangup poll waits |
+| Established, no reader, after the FIN or a reset | as above | the hangup poll sets `hangup_seen` and arms a receive, re-armed after every completion until the close_notify, 0 or an error (`handle_hangup_poll`, `backend/uring/event_loop.rs:1600`; `handle_tls_recv_direct`, `:1546–1549`) |
+| A plaintext connection, for comparison | `Recv` only for a parked read or a forward; a `Hangup` of 1 sets `data_waiting`, and no `Hangup` is armed again while it is set (`arm_hangup`), so a FIN or reset behind unread bytes is seen when a read reaches it | `RECV` only for a parked read or a forward; the hangup poll is followed by a `MSG_PEEK` (`handle_hangup_peek`), and an end behind queued bytes stays unseen until a read reaches it |
+
+So io_uring TLS already receives only for a reader until the peer's FIN or
+reset; mio TLS receives whatever arrives. The bytes a TLS connection can
+receive with no reader are the peer's application data and the protocol
+records rustls consumes: close_notify and other alerts, a TLS 1.3
+KeyUpdate, and on a client connection NewSessionTicket.
+
+### The reset loss, and whether it can be fixed on its own
+
+Both backends close the connection on a receive error without looking at
+the accumulator. mio: `complete_tls_recv`'s error arm calls `fail_read`,
+which calls `close_connection` (`backend/portable/event_loop.rs:960–971`,
+`:1280–1288`). io_uring: `handle_tls_recv_direct`'s error arm calls
+`fail_recv` and `close_connection` (`backend/uring/event_loop.rs:1486–1505`).
+The close tears down through `drain_pending_closes` (mio) or `handle_close`
+(io_uring, `:4040`), both of which call `Executor::remove_connection` and
+drop the task wherever it is parked. A record decrypted before the reset
+sits in the accumulator, and no reader sees it.
+
+mio reaches this with no reader at all: the `Hangup` reports the record, the
+`Recv` decrypts it, the next `Hangup` reports the reset, the `Recv` it arms
+returns `-ECONNRESET`. io_uring reaches it only after the hangup poll fires,
+but a reset fires it: the re-armed receive returns the queued record first
+(the kernel keeps the receive queue after an RST; the plaintext arm of L4
+measured that on io_uring), then `-ECONNRESET`. So the TLS half of L4
+applies to io_uring too; that is by reading and was not run.
+
+MEASURED_PLACEHOLDER
+
+This can be fixed without changing when TLS receives. The rule io_uring
+plaintext already follows in `handle_hangup_peek` is: record the end, and
+close only when nothing is buffered. For TLS, on an established connection
+whose receive fails while `recv_buffered > 0`: set `read = ReadHalf::Error`,
+store the error with `Executor::fail_recv`, wake the reader, and do not call
+`close_connection`. `recv_finished()` is then true, so a reader gets the
+buffered bytes, then the error once (`with_data_result`'s contract, which
+`take_recv_error` already implements), then `Ok(0)`; the connection closes
+when the task returns or drops its halves, as after a peer FIN. A send after
+the reset fails and aborts the connection as it does now. The change is two
+error arms, one per backend, and the same treatment for
+`TlsRecvResult::Error` after good records (a decrypt failure behind valid
+plaintext), which closes through `abort_connection` today. A mio unit test
+(peer record, then `SO_LINGER {on, 0}` close, no reader) fails before the
+fix; the io_uring test needs SystemsLab.
+
+Under the parked-only rule proposed below this fix is not needed. Nothing
+is decrypted without a reader, and a reader parks only when its parser has
+returned `NeedMore`, so what is buffered when a parked read's receive fails
+is a part message the parser has already seen. That is what a plaintext
+connection does on mio today: `fail_read` closes on a receive error
+whatever is buffered. The fix is needed if TLS keeps receiving with no
+reader, on either backend.
+
+### What receiving only for a parked reader would change
+
+The proposal: a TLS connection, once established, receives only while a
+read is parked or a forward from it runs, on both backends, as a plaintext
+connection does. On mio, `complete_hangup` drops `|| tls` from its arm
+condition. On io_uring, `rearms_after_completion` becomes "handshake not
+complete", and the hangup poll on a TLS connection is handled as on a
+plaintext one: a peek, with an end behind queued bytes left for a read.
+
+Costs, per item:
+
+1. close_notify. A clean close sends close_notify and then the FIN, so there
+   is always a record queued ahead of the FIN. The end would be seen only
+   when a read reaches it, on both backends. Today `peer_closed()` turns true
+   at the close_notify on mio and at the FIN on io_uring while the task does
+   other work. A FIN or reset with nothing queued would still be seen at
+   once (mio's `Hangup` completes with 0; io_uring's peek returns 0 or the
+   error). The `peer_closed` rustdoc (`runtime/io.rs:2729–2742`) would then
+   give one rule for both kinds of connection.
+2. A reset at close in place of a FIN. Linux's `tcp_close` sends an RST
+   when the receive queue holds unread data, and discards the socket's send
+   queue; `backend/uring/driver.rs:3743–3745` already notes this. Today a
+   task that returns without reading after the peer's close_notify and FIN
+   closes with a FIN on both backends, because the runtime read them. With
+   the change it closes with an RST: the peer does not get the task's
+   close_notify, and data still in the task's send buffer that the peer has
+   not acknowledged is lost. A peer that half-closes after its request and
+   keeps reading the response would see the response cut short. I don't know
+   how common that pattern is over TLS. On io_uring the same RST already
+   happens today when tickets, a KeyUpdate, or a close_notify without a FIN
+   are unread at close. Avoiding it needs a bounded receive before the
+   `Close` of a TLS connection whose read half has not ended, discarding
+   what it reads; on io_uring that is one more request in
+   `try_finalize_close`'s chain (Domain Invariant 8), and on mio one `Recv`
+   before the `Close`. Bytes that arrive after the close are reset by the
+   kernel today as well.
+3. KeyUpdate. A peer's KeyUpdate is processed when a read decrypts it; with
+   `update_requested`, rustls queues its reply and sends it ahead of the next
+   record the task writes (`perhaps_write_key_update`, see
+   `tls/unbuffered/mod.rs:880`). A task that only sends would never reply,
+   and the peer keeps decrypting this side's records under the old key. RFC
+   8446 section 4.6.3 sets no deadline for the reply, and the requester's
+   own sending key is already rotated, so this is not a protocol error.
+   io_uring has this today; it is a change on mio only. rustls's own
+   key update near the confidentiality limit is on the send side and is
+   unaffected.
+4. Session tickets. A TLS 1.3 server sends NewSessionTicket after it reads
+   the client's Finished, so the tickets reach a ringline client after its
+   handshake has completed and its receive has stopped re-arming. The
+   builder's `TlsClientConfig` keeps rustls's default in-memory `Resumption`
+   for TCP (`ringline-tls-config/src/lib.rs:428–437`), so tickets are stored
+   when a read decrypts them. A client task that reads at least once stores
+   them then; one that never reads never stores them. io_uring has this
+   today; it is a change on mio only. Unread tickets at close are also item
+   2's RST.
+5. Alerts. A fatal alert from the peer is seen at the next read, which is
+   what io_uring does today until the FIN.
+
+What it removes:
+
+- L5's TLS half on both backends. With no reader the bytes stay in the
+  socket and TCP flow control holds the peer, so the accumulator does not
+  grow to `recv_accumulator_max` (default 1 GiB) and the connection is not
+  closed with `QuotaExceeded` while its task is parked elsewhere. On io_uring
+  that path exists only after the FIN, bounded by what the peer sent before
+  it.
+- L4's TLS half on both backends. Nothing is decrypted without a reader, so
+  a reset cannot find decrypted bytes the task has not asked for.
+- Decryption work for connections whose tasks drop them without reading.
+- The difference between plaintext and TLS receive rules, on both backends.
+
+### Alternatives considered
+
+- Keep io_uring's rule (read to the end once the FIN or reset arrives) and
+  bring mio to it. mio cannot do that within the completion backend
+  contract: `Hangup` completes with 1 at the first waiting byte, or waits for
+  the FIN (`completion_backend/contract.rs:786–807`), so behind a queued
+  close_notify it cannot report the FIN without reading. It would need a
+  contract change, for example a `Hangup` that reports read-closed
+  separately (mio's `Event::is_read_closed`, EPOLLRDHUP or `EV_EOF`), on all
+  three backends of the portable driver. This keeps item 2's FIN after a
+  clean peer close and gives up L5's io_uring TLS half.
+- Document the current behaviour and change nothing, beyond the reset fix.
+
+### Recommendation
+
+Receive only for a parked reader on both backends, together with the
+bounded receive before a TLS connection's `Close` (item 2). Without that
+receive, a clean peer close followed by a task that returns without reading
+turns the close into an RST, which is a regression on io_uring for the
+common close sequence. With it, the remaining costs are that `peer_closed()`
+reports a clean TLS close only once a read reaches it, and that on mio
+KeyUpdate replies and ticket storage wait for the first read, which io_uring
+already does. The reset loss then needs no separate fix.
+
+If the owner does not want the extra close-path request, the second choice
+is the status quo plus the reset fix on both backends, and documenting L5's
+TLS half: mio reads with no reader up to `recv_accumulator_max`, and
+io_uring does so after the FIN.
