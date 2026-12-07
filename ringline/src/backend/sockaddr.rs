@@ -69,7 +69,8 @@ fn memoffset(sa: &crate::sys::sockaddr_un) -> usize {
 /// Write a Unix socket path into a sockaddr_storage, return the address length.
 ///
 /// A path with a NUL at any position but the first is `InvalidInput`. A
-/// leading NUL is an abstract-namespace name, which only Linux supports.
+/// leading NUL is an abstract-namespace name, which only Linux supports; its
+/// length covers exactly the leading NUL and the bytes after it.
 pub(crate) fn unix_path_to_sockaddr(
     path: &std::path::Path,
     storage: &mut libc::sockaddr_storage,
@@ -116,7 +117,11 @@ pub(crate) fn unix_path_to_sockaddr(
     }
     let sa_ref = unsafe { &*sa };
     let offset = memoffset(sa_ref);
-    Ok((offset + copy_len + 1) as u32)
+    // A path's length counts its terminating NUL. An abstract name's does
+    // not: every byte inside the length is part of the name, so counting one
+    // more would bind or connect at the name plus a trailing NUL.
+    let terminator = usize::from(path_bytes.first() != Some(&0));
+    Ok((offset + copy_len + terminator) as u32)
 }
 
 /// Convert raw path bytes from a `sockaddr_un::sun_path` to a `PathBuf`.
@@ -251,8 +256,22 @@ mod unix_path_tests {
     #[test]
     fn unix_path_with_leading_nul_is_accepted() {
         use std::os::unix::ffi::OsStrExt;
-        let path = Path::new(std::ffi::OsStr::from_bytes(b"\0ringline-abstract"));
+        let raw = b"\0ringline-abstract";
+        let path = Path::new(std::ffi::OsStr::from_bytes(raw));
         let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
-        assert!(unix_path_to_sockaddr(path, &mut storage).is_ok());
+        let len = unix_path_to_sockaddr(path, &mut storage).unwrap() as usize;
+        let offset = std::mem::offset_of!(crate::sys::sockaddr_un, sun_path);
+        // No trailing NUL is counted: the abstract name is exactly the bytes
+        // after the leading NUL.
+        assert_eq!(len, offset + raw.len());
+    }
+
+    #[test]
+    fn unix_path_length_counts_its_terminating_nul() {
+        let path = Path::new("/tmp/ringline.sock");
+        let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        let len = unix_path_to_sockaddr(path, &mut storage).unwrap() as usize;
+        let offset = std::mem::offset_of!(crate::sys::sockaddr_un, sun_path);
+        assert_eq!(len, offset + "/tmp/ringline.sock".len() + 1);
     }
 }

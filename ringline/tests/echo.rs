@@ -7934,9 +7934,8 @@ fn bind_unix_rejects_an_interior_nul() {
     }
 }
 
-/// A leading NUL is a Linux abstract-namespace name: it binds, and a client
-/// connects to it. The name ringline binds is the bytes after the NUL plus
-/// a trailing NUL.
+/// A leading NUL is a Linux abstract-namespace name: it binds, and a std
+/// client connects to it by the bytes after the NUL, with nothing appended.
 #[cfg(target_os = "linux")]
 #[test]
 fn bind_unix_abstract_name_echoes_on_linux() {
@@ -7954,9 +7953,7 @@ fn bind_unix_abstract_name_echoes_on_linux() {
         .launch::<AsyncEcho>()
         .expect("launch failed");
 
-    let mut abstract_name = name.into_bytes();
-    abstract_name.push(0);
-    let addr = SocketAddr::from_abstract_name(&abstract_name).unwrap();
+    let addr = SocketAddr::from_abstract_name(name.as_bytes()).unwrap();
     let mut stream = UnixStream::connect_addr(&addr).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))

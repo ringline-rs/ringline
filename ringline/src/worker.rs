@@ -1447,7 +1447,8 @@ impl RinglineBuilder {
     ///
     /// On Linux only, a path whose first byte is NUL is an abstract-namespace
     /// name: the socket has no file, and nothing is probed or removed. The
-    /// bound name is the bytes after the NUL plus one trailing NUL. Other
+    /// bound name is exactly the bytes after the NUL, as
+    /// `std::os::unix::net::SocketAddr::from_abstract_name` takes it. Other
     /// platforms have no abstract names.
     pub fn bind_unix(mut self, path: impl AsRef<Path>) -> Self {
         self.listeners.push(ListenerSpec {
