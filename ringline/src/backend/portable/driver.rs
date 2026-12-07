@@ -58,6 +58,46 @@ pub(crate) const UD_FILE_CLOSE: u8 = 11;
 /// See [`UD_RECV`]: a `Cancel` of a [`UD_DISK`] operation
 /// (`Driver::cancel_backend_disk`). Nothing waits on it.
 pub(crate) const UD_CANCEL: u8 = 12;
+/// See [`UD_RECV`]: the receive a TLS connection's close discards
+/// (`CloseDrain`). The connection index and payload are the closed
+/// connection's index and generation.
+pub(crate) const UD_CLOSE_DRAIN: u8 = 13;
+
+/// The most bytes the receive before a TLS connection's `Close` reads and
+/// discards (`CloseDrain`). Linux's `tcp_close` sends an RST in place of a
+/// FIN when unread data is left in the receive queue; this takes the peer's
+/// close_notify and the session tickets and KeyUpdate a task that returned
+/// without reading left there. More than this is left, and the close is an
+/// RST, as for bytes that arrive after the `Close`.
+pub(crate) const CLOSE_DRAIN_BYTES: usize = 16 * 1024;
+
+/// How long the portable driver waits for the receive before a TLS
+/// connection's `Close` (`CloseDrain`) before it closes the descriptor
+/// anyway, cancelling the receive. The io_uring driver waits for nothing: its
+/// receive takes only what is queued (`MSG_DONTWAIT`). Here the receive can
+/// have to wait for the `Hangup` or `Recv` the connection had in flight, so
+/// it gets this long; a peer that sent nothing holds the descriptor, not the
+/// connection's slot, for this long.
+pub(crate) const CLOSE_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// A closed TLS connection's descriptor, held after its slot was released
+/// until one receive into `Driver::close_drain_buf` has read what the peer
+/// left queued, at most [`CLOSE_DRAIN_BYTES`], or until `deadline`
+/// ([`CLOSE_DRAIN_TIMEOUT`]); then its `Close` is submitted. Without it a
+/// clean peer close (close_notify, then FIN) followed by a task that returns
+/// without reading ends in an RST, which discards the task's own
+/// close_notify and any unsent response (RINGLINE-57).
+pub(crate) struct CloseDrain {
+    pub(crate) fd: BackendFd,
+    pub(crate) conn_index: u32,
+    pub(crate) generation: u32,
+    pub(crate) deadline: std::time::Instant,
+    /// The connection had a `Hangup` or `Recv` in flight at its close, so
+    /// the drain's receive waits for that completion (contract 3: one
+    /// receive-side operation at a time). A `Hangup` that reports bytes
+    /// submits it; a `Recv` that read was the drain's receive.
+    pub(crate) waiting: bool,
+}
 
 /// The most queued entries one `SendV` carries.
 const MAX_SEND_IOVECS: usize = 1024;
@@ -408,8 +448,11 @@ fn backend_limits(config: &Config) -> Limits {
     .map(usize::from)
     .sum();
     Limits {
-        max_fds: 2 * max_connections + udp + 2 * max_files,
-        max_in_flight: 7 * max_connections + 2 * udp + max_file_ops + 2 * max_files,
+        // A closed TLS connection's descriptor can be held for its
+        // `CloseDrain` beside the slot's next occupant: one more descriptor,
+        // and a receive and a `Close`, per connection.
+        max_fds: 3 * max_connections + udp + 2 * max_files,
+        max_in_flight: 9 * max_connections + 2 * udp + max_file_ops + 2 * max_files,
         max_file_ops,
     }
 }
@@ -589,6 +632,14 @@ pub(crate) struct Driver {
     /// occupant), and (b) closes the reuse window between a task closing a
     /// connection and its own post-poll cleanup.
     pub(crate) pending_closes: Vec<u32>,
+    /// Closed TLS connections whose `Close` waits for a receive that
+    /// discards what the peer left queued (`CloseDrain`). At most
+    /// `max_connections` entries; a close beyond that closes at once.
+    pub(crate) close_drains: Vec<CloseDrain>,
+    /// The buffer every `CloseDrain` receive writes into, [`CLOSE_DRAIN_BYTES`]
+    /// long once the first is submitted. Nothing reads it, so the receives
+    /// share it; it is never reallocated while one is in flight.
+    pub(crate) close_drain_buf: Vec<u8>,
     /// Per-connection `forward_to_conn` state, indexed by the **source**.
     pub(crate) forward_conn: Vec<Option<MioForwardState>>,
     /// Terminal result of a forward, set once by the event loop and consumed
@@ -1261,6 +1312,8 @@ impl Driver {
             blocking_tx,
             blocking_pool,
             pending_closes: Vec::new(),
+            close_drains: Vec::new(),
+            close_drain_buf: Vec::new(),
             queued_sends: (0..max_conn).map(|_| VecDeque::new()).collect(),
             send_slots: Vec::new(),
             send_slots_free: Vec::new(),
@@ -1811,6 +1864,135 @@ impl Driver {
         }
     }
 
+    /// Hold `fd`, the descriptor of TLS connection `conn_index` (with
+    /// `generation`) that `finish_close` is closing, for a `CloseDrain`.
+    /// With no receive-side operation in flight (`waiting` false) the
+    /// drain's receive goes now; otherwise that operation's completion
+    /// decides (`close_drain_completed`).
+    fn begin_close_drain(
+        &mut self,
+        fd: BackendFd,
+        conn_index: u32,
+        generation: u32,
+        waiting: bool,
+    ) {
+        self.close_drains.push(CloseDrain {
+            fd,
+            conn_index,
+            generation,
+            deadline: std::time::Instant::now() + CLOSE_DRAIN_TIMEOUT,
+            waiting,
+        });
+        if !waiting && !self.submit_close_drain_recv(fd, conn_index, generation) {
+            self.end_close_drain(self.close_drains.len() - 1);
+        }
+    }
+
+    /// Submit a `CloseDrain`'s receive of at most [`CLOSE_DRAIN_BYTES`] into
+    /// `close_drain_buf`. Returns whether the backend took it.
+    fn submit_close_drain_recv(&mut self, fd: BackendFd, conn_index: u32, generation: u32) -> bool {
+        if self.close_drain_buf.is_empty() {
+            self.close_drain_buf = vec![0; CLOSE_DRAIN_BYTES];
+        }
+        let op = Op::Recv {
+            fd,
+            buf: self.close_drain_buf.as_mut_ptr(),
+            len: CLOSE_DRAIN_BYTES as u32,
+        };
+        let user_data = encode_user_data(UD_CLOSE_DRAIN, conn_index, generation);
+        // SAFETY: `close_drain_buf` is never reallocated once allocated, and
+        // the driver drains the backend before it drops. Nothing reads the
+        // buffer, so concurrent drain receives may write it.
+        match unsafe { self.backend.submit(op, user_data) } {
+            Ok(()) => true,
+            Err(e) => {
+                debug_assert!(false, "CloseDrain Recv refused: {e}");
+                log::warn!("connection {conn_index}: CloseDrain Recv refused: {e}");
+                false
+            }
+        }
+    }
+
+    /// End `close_drains[i]`: submit its descriptor's graceful `Close`.
+    /// A receive still in flight completes with `-ECANCELED` and finds no
+    /// entry.
+    fn end_close_drain(&mut self, i: usize) {
+        let drain = self.close_drains.swap_remove(i);
+        let user_data = encode_user_data(UD_CLOSE, drain.conn_index, 0);
+        // SAFETY: the operation names no memory.
+        if let Err(e) = unsafe {
+            self.backend.submit(
+                Op::Close {
+                    fd: drain.fd,
+                    reset: false,
+                },
+                user_data,
+            )
+        } {
+            debug_assert!(false, "Close refused: {e}");
+            log::warn!("connection {}: Close refused: {e}", drain.conn_index);
+        }
+    }
+
+    /// A receive-side completion for connection `conn_index` with
+    /// `generation` whose slot is gone: the drain's own receive
+    /// ([`UD_CLOSE_DRAIN`], `drain_recv`), or the `Hangup` or `Recv` the
+    /// connection had in flight at its close. A `Hangup` reporting bytes
+    /// (`1`) submits the drain's receive; anything else ends the drain. Does
+    /// nothing when no drain waits on the connection.
+    pub(crate) fn close_drain_completed(
+        &mut self,
+        conn_index: u32,
+        generation: u32,
+        hangup: bool,
+        drain_recv: bool,
+        result: i32,
+    ) {
+        let Some(i) = self
+            .close_drains
+            .iter()
+            .position(|d| d.conn_index == conn_index && d.generation == generation)
+        else {
+            return;
+        };
+        // The connection's own operation completes while the drain waits on
+        // it; the drain's receive, only after.
+        if drain_recv == self.close_drains[i].waiting {
+            return;
+        }
+        if hangup && result == 1 {
+            let fd = self.close_drains[i].fd;
+            self.close_drains[i].waiting = false;
+            if self.submit_close_drain_recv(fd, conn_index, generation) {
+                return;
+            }
+        }
+        self.end_close_drain(i);
+    }
+
+    /// End every `CloseDrain` whose deadline has passed by `now`.
+    pub(crate) fn expire_close_drains(&mut self, now: std::time::Instant) {
+        let mut i = self.close_drains.len();
+        while i > 0 {
+            i -= 1;
+            if now >= self.close_drains[i].deadline {
+                self.end_close_drain(i);
+            }
+        }
+    }
+
+    /// End every `CloseDrain`, at worker exit.
+    pub(crate) fn end_close_drains(&mut self) {
+        while !self.close_drains.is_empty() {
+            self.end_close_drain(self.close_drains.len() - 1);
+        }
+    }
+
+    /// The earliest `CloseDrain` deadline, which bounds the worker's wait.
+    pub(crate) fn next_close_drain_deadline(&self) -> Option<std::time::Instant> {
+        self.close_drains.iter().map(|d| d.deadline).min()
+    }
+
     /// Tear down a closed connection's driver-side state: the `Close` on
     /// the backend, buffer cleanup and slot release. Called by the event
     /// loop's `drain_pending_closes` after `Executor::remove_connection`,
@@ -1853,7 +2035,22 @@ impl Driver {
         // a `Connect` among them, then closes the descriptor. A `Recv`'s
         // buffer stays in `recv_slots`, a `Send`'s bytes in `send_slots` and
         // a `Connect`'s address in `connect_slots`, until the completion.
-        if let Some(fd) = std::mem::take(&mut self.backend_conns[idx]).fd {
+        //
+        // A graceful close of an established TLS connection whose read half
+        // has not ended reads what the peer left queued first (`CloseDrain`).
+        let drain = !(aborted || abandoned)
+            && self.backend_conns[idx].tls
+            && self.connections.get(conn_index).is_some_and(|c| {
+                c.established && matches!(c.read, crate::connection::ReadHalf::Open)
+            })
+            && self.close_drains.len() < self.connections.max_slots() as usize;
+        let generation = self.connections.generation(conn_index);
+        let conn = std::mem::take(&mut self.backend_conns[idx]);
+        if let Some(fd) = conn.fd
+            && drain
+        {
+            self.begin_close_drain(fd, conn_index, generation, conn.arm != RecvArm::Idle);
+        } else if let Some(fd) = conn.fd {
             let user_data = encode_user_data(UD_CLOSE, conn_index, 0);
             let reset = aborted || abandoned;
             // SAFETY: the operation names no memory.
@@ -2625,6 +2822,11 @@ impl Drop for Driver {
         let outstanding = self
             .backend
             .drain(&mut cancelled, std::time::Instant::now());
+        // A `CloseDrain` receive the backend could not end may still be
+        // written by the kernel.
+        if !matches!(outstanding, Ok(0)) {
+            std::mem::forget(std::mem::take(&mut self.close_drain_buf));
+        }
         // A TLS receive into the connection's own ciphertext buffer ends in
         // its engine, which otherwise leaks the buffer as still written to.
         // A receive whose TLS state was released owns its allocation, which

@@ -24,9 +24,9 @@ use crate::runtime::{CURRENT_TASK_ID, Executor};
 use crate::backend::completion_backend::{Completion, CompletionBackend, Op};
 
 use super::driver::{
-    InFlightRecv, PendingSend, RecvArm, RecvBuf, SendSide, UD_CANCEL, UD_CLOSE, UD_CONNECT,
-    UD_DISK, UD_FILE_CLOSE, UD_HANGUP, UD_RECV, UD_SEND, UD_SHUTDOWN, UD_SOCKOPT, UD_UDP_RECV,
-    UD_WRITABLE, decode_user_data, encode_user_data,
+    InFlightRecv, PendingSend, RecvArm, RecvBuf, SendSide, UD_CANCEL, UD_CLOSE, UD_CLOSE_DRAIN,
+    UD_CONNECT, UD_DISK, UD_FILE_CLOSE, UD_HANGUP, UD_RECV, UD_SEND, UD_SHUTDOWN, UD_SOCKOPT,
+    UD_UDP_RECV, UD_WRITABLE, decode_user_data, encode_user_data,
 };
 use crate::backend::udp_drain::{DrainAction, UDP_RECV_RETRY, udp_drain_action};
 
@@ -111,6 +111,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         // and a peer then sees the connection end. Each `Close` cancels the
         // connection's operations and closes its descriptor when the backend
         // runs it, in the `poll` below.
+        self.driver.end_close_drains();
         for idx in 0..self.driver.backend_conns.len() {
             if let Some(fd) = std::mem::take(&mut self.driver.backend_conns[idx]).fd {
                 let user_data = encode_user_data(UD_CLOSE, idx as u32, 0);
@@ -496,12 +497,14 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     }
 
     /// Step 1 of [`run`](Self::run): fire expired timers, close TLS
-    /// connections whose handshake deadline has passed, and arm the UDP
-    /// receives whose retry time has come.
+    /// connections whose handshake deadline has passed, arm the UDP
+    /// receives whose retry time has come, and close the descriptors whose
+    /// `CloseDrain` deadline has passed.
     fn fire_deadlines(&mut self) {
         self.fire_expired_timers();
         self.check_handshake_deadlines();
         self.driver.arm_due_udp_recvs(Instant::now());
+        self.driver.expire_close_drains(Instant::now());
     }
 
     /// Steps 3 and 4 of the run loop: submit the send-side operations of
@@ -1253,6 +1256,13 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             UD_DISK => self.complete_disk(payload, completion.result),
             // Nothing waits on a `Close`: `finish_close` has released the
             // slot, and a file's or UDP socket's handle is gone.
+            UD_CLOSE_DRAIN => self.driver.close_drain_completed(
+                conn_index,
+                payload,
+                false,
+                true,
+                completion.result,
+            ),
             UD_CLOSE | UD_FILE_CLOSE | UD_CANCEL => {}
             _ => debug_assert!(false, "unknown completion {completion:?}"),
         }
@@ -1308,11 +1318,14 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             || self.driver.backend_conns[idx].arm != (RecvArm::Recv { slot })
         {
             // The connection closed while the receive was in flight; its
-            // `Close` cancelled it. A TLS receive's buffer is its own, or
-            // the allocation `release_tls_state` moved into it, and drops.
+            // `Close` cancelled it, or its `CloseDrain` waited for it. A TLS
+            // receive's buffer is its own, or the allocation
+            // `release_tls_state` moved into it, and drops.
             if let RecvBuf::Accumulator(buf) = buf {
                 self.driver.accumulators.recycle_direct(buf);
             }
+            self.driver
+                .close_drain_completed(conn_index, generation, false, false, result);
             return;
         }
         let state = &mut self.driver.backend_conns[idx];
@@ -1385,9 +1398,13 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// and reports to the reader.
     fn complete_hangup(&mut self, conn_index: u32, generation: u32, result: i32) {
         let idx = conn_index as usize;
-        if !self.is_live(conn_index, generation)
-            || self.driver.backend_conns[idx].arm != RecvArm::Hangup
-        {
+        if !self.is_live(conn_index, generation) {
+            // A closed TLS connection's `CloseDrain` may wait on it.
+            self.driver
+                .close_drain_completed(conn_index, generation, true, false, result);
+            return;
+        }
+        if self.driver.backend_conns[idx].arm != RecvArm::Hangup {
             return;
         }
         self.driver.backend_conns[idx].arm = RecvArm::Idle;
@@ -1805,6 +1822,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             self.driver.handshake_deadlines.next_deadline(),
             self.driver.next_connect_deadline(),
             self.driver.next_close_deadline(),
+            self.driver.next_close_drain_deadline(),
             self.driver.next_udp_retry(),
         ]
         .into_iter()
@@ -2065,6 +2083,7 @@ mod tests {
     use super::*;
 
     use crate::backend::completion_backend::F_WAITED;
+    use crate::backend::portable::driver::CLOSE_DRAIN_TIMEOUT;
     use crate::backend::portable::driver::tests::{
         attach_backend_conn, attach_backend_conn_with, attach_conn, set_socket_buf, token,
     };
@@ -4390,6 +4409,125 @@ mod tests {
         });
     }
 
+    /// Close a TLS connection with what its peer sent left unread, and run
+    /// the close until its `finish_close`.
+    fn close_tls_until_finished(el: &mut AsyncEventLoop<NoopHandler>, conn_index: u32) {
+        el.driver.close_connection(conn_index);
+        // The close queues the close_notify and finishes once it is sent.
+        el.drain_pending_closes();
+        pump_until(el, |el| !el.driver.sends_outstanding(conn_index as usize));
+        el.drain_pending_closes();
+        assert!(!el.driver.pending_closes.contains(&conn_index));
+    }
+
+    /// The close of a TLS connection whose peer's close_notify and FIN are
+    /// unread receives them before its `Close`, so Linux sends a FIN, not
+    /// the RST `tcp_close` sends for unread data (RINGLINE-57). The drain's
+    /// buffer holds the peer's close_notify, and the receive's completion,
+    /// not the deadline, ends the drain.
+    #[test]
+    fn a_tls_close_receives_what_the_peer_left_before_its_close() {
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, mut client) = attach_backend_conn_with(&mut el.driver, true);
+        let idx = conn_index as usize;
+        let mut peer = install_handshaked_tls(&mut el, conn_index);
+        let alert = peer.close_notify();
+        std::io::Write::write_all(&mut client, &alert).expect("send the alert");
+        client
+            .shutdown(std::net::Shutdown::Write)
+            .expect("peer half-close");
+        pump_until(&mut el, |el| el.driver.backend_conns[idx].data_waiting);
+        close_tls_until_finished(&mut el, conn_index);
+        assert_eq!(el.driver.close_drains.len(), 1, "no drain began");
+        assert!(!el.driver.close_drains[0].waiting);
+        // No deadline fires here: only the receive's completion ends it.
+        pump_until(&mut el, |el| el.driver.close_drains.is_empty());
+        assert!(
+            el.driver.close_drain_buf.starts_with(&alert),
+            "the drain did not read the peer's close_notify"
+        );
+        // The backend runs the `Close`; the peer reads this side's
+        // close_notify and the end.
+        el.wait_for_io(Some(Duration::ZERO)).expect("wait_for_io");
+        let mut rest = Vec::new();
+        std::io::Read::read_to_end(&mut client, &mut rest).expect("a clean end");
+        assert!(!rest.is_empty(), "no close_notify");
+    }
+
+    /// A drain whose connection had a `Hangup` in flight, with nothing
+    /// queued, waits for it, and closes the descriptor at its deadline.
+    #[test]
+    fn a_tls_close_drain_with_nothing_queued_ends_at_its_deadline() {
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, mut client) = attach_backend_conn_with(&mut el.driver, true);
+        let idx = conn_index as usize;
+        let _peer = install_handshaked_tls(&mut el, conn_index);
+        el.driver.queue_recv_idle(conn_index);
+        el.wait_for_io(Some(Duration::ZERO)).expect("wait_for_io");
+        assert_eq!(el.driver.backend_conns[idx].arm, RecvArm::Hangup);
+        close_tls_until_finished(&mut el, conn_index);
+        assert_eq!(el.driver.close_drains.len(), 1, "no drain began");
+        assert!(el.driver.close_drains[0].waiting);
+        el.wait_for_io(Some(Duration::ZERO)).expect("wait_for_io");
+        assert_eq!(el.driver.close_drains.len(), 1, "ended before its deadline");
+        std::thread::sleep(CLOSE_DRAIN_TIMEOUT);
+        el.fire_deadlines();
+        assert!(el.driver.close_drains.is_empty());
+        el.wait_for_io(Some(Duration::ZERO)).expect("wait_for_io");
+        let mut rest = Vec::new();
+        std::io::Read::read_to_end(&mut client, &mut rest).expect("a clean end");
+    }
+
+    /// An aborted TLS connection, and one whose read half has ended, close
+    /// at once.
+    #[test]
+    fn a_tls_close_drains_only_a_graceful_close_with_the_read_half_open() {
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (aborted, _c1) = attach_backend_conn_with(&mut el.driver, true);
+        let (ended, mut c2) = attach_backend_conn_with(&mut el.driver, true);
+        let mut table = crate::tls::TlsTable::with_listener_configs(
+            el.driver.connections.max_slots(),
+            None,
+            None,
+            Vec::new(),
+        );
+        #[cfg(not(feature = "tls-buffered"))]
+        let mut peer = {
+            let (s1, _p1) = crate::tls::unbuffered::tests::handshaked_pair();
+            let (s2, p2) = crate::tls::unbuffered::tests::handshaked_pair();
+            table.insert_for_test(aborted, s1);
+            table.insert_for_test(ended, s2);
+            TlsPeer::Unbuffered(p2)
+        };
+        #[cfg(feature = "tls-buffered")]
+        let mut peer = {
+            let (s1, _p1) = crate::tls::buffered::test_support::handshaked();
+            let (s2, p2) = crate::tls::buffered::test_support::handshaked();
+            table.insert_for_test(aborted, crate::tls::buffered::test_support::wrap_server(s1));
+            table.insert_for_test(ended, crate::tls::buffered::test_support::wrap_server(s2));
+            TlsPeer::Buffered(p2)
+        };
+        el.driver.tls_table = Some(table);
+        assert!(el.driver.abort(aborted));
+        el.drain_pending_closes();
+        assert!(el.driver.close_drains.is_empty(), "an abort drained");
+        std::io::Write::write_all(&mut c2, &peer.close_notify()).expect("send the alert");
+        el.executor.recv_waiters[ended as usize] = true;
+        assert!(el.driver.arm_recv(ended, None).is_none());
+        pump_until(&mut el, |el| {
+            el.driver
+                .connections
+                .get(ended)
+                .is_some_and(|c| c.recv_finished())
+        });
+        el.executor.recv_waiters[ended as usize] = false;
+        close_tls_until_finished(&mut el, ended);
+        assert!(el.driver.close_drains.is_empty(), "an ended read drained");
+    }
+
     /// Reset a test's client stream: `SO_LINGER {on, 0}`, then close.
     fn reset_stream(client: std::net::TcpStream) {
         use std::os::fd::AsRawFd;
@@ -4467,6 +4605,12 @@ mod tests {
             ),
             "the receive owns its target"
         );
+        // The close's `CloseDrain` waits on the receive; the peer sends
+        // nothing, so its deadline ends it, and the `Close` cancels the
+        // receive.
+        assert!(el.driver.close_drains.len() == 1 && el.driver.close_drains[0].waiting);
+        std::thread::sleep(CLOSE_DRAIN_TIMEOUT);
+        el.fire_deadlines();
         pump_until(&mut el, |el| el.driver.recv_slots[slot as usize].is_none());
     }
 
