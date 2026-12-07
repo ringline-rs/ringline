@@ -27,8 +27,8 @@ ringline copying no more bytes. Two hypotheses were given:
 
 The headline metric is server kcyc/req at TLS 1 MiB, with the A-vs-A floor
 of that cell from the comparison study (seed 4 on the SystemsLab context
-below): 1.1% kcyc/req, 1.2% req/s, over 4 reps. In each experiment, "real"
-means the difference between the two arms' medians is larger than the
+above): 1.1% kcyc/req, 1.2% req/s, over 4 reps; the predictions below use
+this floor. In the result tables, "real" means the difference between the two arms' medians is larger than the
 larger of the two arms' spreads (max − min over median of that arm's runs)
 in that cell; "within floor" means it is not.
 
