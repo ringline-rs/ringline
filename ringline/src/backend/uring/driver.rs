@@ -3527,7 +3527,7 @@ impl Driver {
             OpTag::SendUdp | OpTag::SendMsgUdp => self.release_udp_send_at_shutdown(ud),
             // The datagram's provided buffer goes back with the ring, which
             // is unregistered below.
-            OpTag::RecvUdp | OpTag::RecvMsgUdp => self.note_udp_recv_cqe(ud.conn_index(), flags),
+            OpTag::RecvMsgUdp => self.note_udp_recv_cqe(ud.conn_index(), flags),
             // Merged accept: nothing will serve the connection. Without
             // `IORING_CQE_F_MORE` the accept has ended; nothing re-arms it at
             // shutdown.
