@@ -3189,12 +3189,13 @@ io_uring does so after the FIN.
 
 L11 was decided by the owner: a connected UDP socket on io_uring receives
 through the multishot `recvmsg` path unconnected sockets use, with `UDP_GRO`
-left on. `OpTag::RecvUdp`, `handle_recv_udp`, `Ring::submit_multishot_recv_udp`
-and `sqe::Op::RecvMulti` are removed; `handle_recv_msg_udp` handles every
-socket. The send side is unchanged: a send to the connected peer without
-GSO still uses `SendUdp` (`use_send_fast_path`). That closes F9's three cases on io_uring with one mechanism: the
-`UDP_GRO` control message gives the segment size, `MSG_TRUNC` drops a
-truncated datagram (U3b, as on an unconnected socket), and an empty
+left on. `OpTag::RecvUdp`, `handle_recv_udp`,
+`Ring::submit_multishot_recv_udp` and `sqe::Op::RecvMulti` are removed;
+`handle_recv_msg_udp` handles every socket. The send side is unchanged: a
+send to the connected peer without GSO still uses `SendUdp`
+(`use_send_fast_path`). That closes F9's three cases on io_uring with one
+mechanism: the `UDP_GRO` control message gives the segment size, `MSG_TRUNC`
+drops a truncated datagram (U3b, as on an unconnected socket), and an empty
 datagram completes with the header length and is queued. The peer address
 comes from the `recvmsg` name, which the kernel fills for a connected socket
 too. The `udp_connect_peers` and `bind_udp_connected` rustdocs no longer
@@ -3250,12 +3251,15 @@ Consequences recorded from the review, not measured:
   socket connected to an unspecified address.
 - `ringline-benchmarks`' HTTP/3 benchmark turns on `udp_gro` for messages
   of 4096 bytes or more and calls `recv_batch_timed(8, ..)`, so a coalesced
-  receive of many segments now takes several passes of its loop instead of one. Compare that benchmark
-  across this change before quoting numbers from it.
-- M7 in `experiments/udp-rearm-errno-verify.toml`, M3 in
-  `completion-results-verify.toml` and M1 in `udp-zero-length-verify.toml`
-  address `handle_recv_udp`, which is removed. Run against a ref at or after
-  this change, M7 and M3 report `APPLIED_NOTHING` and M1 reports
-  `CHANGED_OTHER_THAN_ONE_LINE`; the other mutations still apply. At their
-  original refs all of them apply.
-
+  receive of many segments now takes several passes of its loop instead of
+  one. Compare that benchmark across this change before quoting numbers
+  from it.
+- M7 in `experiments/udp-rearm-errno-verify.toml` and M1 in
+  `udp-zero-length-verify.toml` address `handle_recv_udp`, which is removed.
+  M3 in `completion-results-verify.toml` addresses `handle_recv_msg_udp` but
+  anchors its sed range on a comment naming `handle_recv_udp`, which this
+  change rewrote. Run against a ref at or after this change, M7 and M3
+  report `APPLIED_NOTHING`, M1 reports `CHANGED_OTHER_THAN_ONE_LINE`, and M2
+  of `udp-zero-length-verify`, which runs only after M1 applies, does not
+  run; the other mutations still apply. With the patch each spec was written
+  for, all of them apply.
