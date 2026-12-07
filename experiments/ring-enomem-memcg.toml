@@ -20,6 +20,11 @@
 #    the mechanism is the size of the charge, M3 fails less.
 # M4 control, no limit (memory.max = max), as M2: 0 failures expected.
 #
+# The first run (01a252ba-f3c1-7126-bf1e-e8834ed62b19) tested nothing: each
+# probe ran under `prlimit --memlock=unlimited`, which a non-root user cannot
+# set, so no probe started. The limit is now raised once for the payload's
+# shell, which every command inherits.
+#
 #   systemslab submit experiments/ring-enomem-memcg.toml --context "$CTX" \
 #     -p image=ubuntu-26.04-7.0 -p probe_artifact=<id> -p limit=2G
 
@@ -63,6 +68,7 @@ set -o pipefail
     sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential git curl >/dev/null
   fi
   rustc -V
+  sudo prlimit --pid $BASHPID --memlock=unlimited:unlimited --nofile=65536:65536 || exit 1
   export CARGO_TARGET_DIR="$HOME/target"
   git clone -q {repo} "$HOME/src" || exit 1
   cd "$HOME/src" && git checkout -q {ref} || exit 1
@@ -90,13 +96,13 @@ XEOF
     /home/anvil/incg.sh $cg cat /home/anvil/fill > /dev/null
     echo "##### $arm after fill"; memstat $cg
     case $arm in
-      M1) /home/anvil/incg.sh $cg prlimit --memlock=unlimited:unlimited $P hold 40 4096 65536 2>&1 | grep -E '^HOLD|MemFree|Normal|memory\.(current|events):' | head -12 ;;
+      M1) /home/anvil/incg.sh $cg $P hold 40 4096 65536 2>&1 | grep -E '^HOLD|MemFree|Normal|memory\.(current|events):' | head -12 ;;
       *)
         /home/anvil/incg.sh $cg bash -c 'while :; do cat /home/anvil/fill > /dev/null; done' &
         R=$!
         sleep 2
         if [ $arm = M3 ]; then SZ="256 1024"; else SZ="4096 65536"; fi
-        /home/anvil/incg.sh $cg prlimit --memlock=unlimited:unlimited $P churn 8 400 $SZ 2>&1 | grep -E '^CHURN|ONE_FAIL|MemFree|Normal|memory\.(current|events):' | head -12
+        /home/anvil/incg.sh $cg $P churn 8 400 $SZ 2>&1 | grep -E '^CHURN|ONE_FAIL|MemFree|Normal|memory\.(current|events):' | head -12
         kill $R; sleep 1; pkill -f 'cat /home/anvil/fill'
         ;;
     esac
