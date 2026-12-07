@@ -483,7 +483,8 @@ pub use runtime::io::UdpSendReadyFuture;
 pub use runtime::io::UdpSocket;
 /// Future returned by [`UdpRecvHalf::with_datagram()`].
 pub use runtime::io::UdpWithDatagramFuture;
-/// Builder for an outbound Unix-domain connection, from [`connect_unix`].
+/// Builder for an outbound Unix-domain connection, from [`connect_unix`] or,
+/// on Linux, `connect_unix_abstract`.
 pub use runtime::io::UnixConnect;
 /// Future that provides received data as zero-copy `Bytes`.
 pub use runtime::io::WithBytesFuture;

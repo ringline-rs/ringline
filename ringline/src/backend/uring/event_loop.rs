@@ -14748,26 +14748,46 @@ mod tests {
     /// Mark `conn_index` as a Unix connect to `path`, as `start_connect_unix`
     /// leaves it.
     fn make_unix_connect(el: &mut AsyncEventLoop<NoopHandler>, conn_index: u32, path: &str) {
-        let path = std::path::PathBuf::from(path);
-        el.driver.connect_addr_lens[conn_index as usize] = crate::backend::unix_path_to_sockaddr(
-            &path,
-            &mut el.driver.connect_addrs[conn_index as usize],
-        )
-        .unwrap();
-        el.driver.connections.get_mut(conn_index).unwrap().peer_addr =
-            Some(crate::connection::PeerAddr::Unix(path));
+        let addr = crate::backend::UnixAddr::Path(std::path::PathBuf::from(path));
+        make_unix_connect_to(el, conn_index, &addr);
+    }
+
+    /// Mark `conn_index` as a Unix connect to `addr` (a path or an abstract
+    /// name), as `start_connect_unix` leaves it.
+    fn make_unix_connect_to(
+        el: &mut AsyncEventLoop<NoopHandler>,
+        conn_index: u32,
+        addr: &crate::backend::UnixAddr,
+    ) {
+        el.driver.connect_addr_lens[conn_index as usize] = addr
+            .to_sockaddr(&mut el.driver.connect_addrs[conn_index as usize])
+            .unwrap();
+        el.driver.connections.get_mut(conn_index).unwrap().peer_addr = Some(addr.peer_addr());
     }
 
     /// A Unix connect with a timeout that a full backlog refuses with EAGAIN
     /// is not resolved: it is scheduled for a resubmit that bounds the
     /// worker's wait, and once due the drain pushes a Connect for the same
-    /// slot and generation. A second EAGAIN doubles the wait (L17.1).
+    /// slot and generation, with the address's length, for a path and for an
+    /// abstract name. A second EAGAIN doubles the wait (L17.1).
     #[test]
     fn a_unix_connect_with_a_timeout_retries_eagain() {
+        use crate::backend::UnixAddr;
+        for addr in [
+            UnixAddr::Path(std::path::PathBuf::from("/tmp/ringline-l17.sock")),
+            UnixAddr::Abstract(b"ringline-l17\0abstract".to_vec()),
+        ] {
+            unix_connect_with_a_timeout_retries_eagain(&addr);
+        }
+    }
+
+    fn unix_connect_with_a_timeout_retries_eagain(addr: &crate::backend::UnixAddr) {
         use crate::backend::uring::driver::PUSH_RETRY_BACKOFF_MIN;
         let mut el = make_test_loop();
         let (conn_index, generation) = connecting_slot(&mut el);
-        make_unix_connect(&mut el, conn_index, "/tmp/ringline-l17.sock");
+        make_unix_connect_to(&mut el, conn_index, addr);
+        let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        let expected_len = addr.to_sockaddr(&mut storage).unwrap();
         arm_connect_deadline(&mut el, conn_index, std::time::Duration::from_secs(60));
         let ud = UserData::encode(OpTag::Connect, conn_index, generation);
 
@@ -14789,10 +14809,19 @@ mod tests {
         el.driver.ring.last_pushed = None;
         el.retry_connects(before);
         assert!(el.driver.ring.last_pushed.is_none());
-        // Due: the Connect is resubmitted under the same user_data.
+        // Due: the Connect is resubmitted under the same user_data and
+        // with the address's length.
         el.retry_connects(due);
         let pushed = el.driver.ring.last_pushed.expect("a Connect was pushed");
         assert_eq!(pushed.user_data, ud.raw());
+        assert!(
+            matches!(
+                pushed.op,
+                crate::backend::uring::sqe::Op::Connect { addrlen, .. } if addrlen == expected_len
+            ),
+            "{addr:?}: expected addrlen {expected_len}, got {:?}",
+            pushed.op
+        );
         assert!(el.driver.connect_retries[0].next_at.is_none());
 
         // A second EAGAIN waits twice as long.
@@ -14878,15 +14907,46 @@ mod tests {
     }
 
     /// The targets the refused-push tests start: a TCP connect to a local
-    /// listener, a TLS connect to the same listener, and a Unix connect to a
-    /// path. The connect never runs, since
-    /// no test here submits the ring.
+    /// listener, a TLS connect to the same listener, a Unix connect to a
+    /// path, and a Unix connect to an abstract name. The connect never runs,
+    /// since no test here submits the ring.
     enum PushTarget {
         Tcp(std::net::SocketAddr),
         /// A TCP connect that sets up TLS client state first
         /// (`start_connect_tls`); needs a loop from `make_push_loop`.
         Tls(std::net::SocketAddr),
         Unix(std::path::PathBuf),
+        UnixAbstract(Vec<u8>),
+    }
+
+    /// The address length a Connect for `target` must carry, computed apart
+    /// from the driver.
+    fn push_target_addrlen(target: &PushTarget) -> libc::socklen_t {
+        let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        match target {
+            PushTarget::Tcp(addr) | PushTarget::Tls(addr) => {
+                crate::backend::sockaddr::socket_addr_to_sockaddr(*addr, &mut storage)
+            }
+            PushTarget::Unix(path) => crate::backend::UnixAddr::Path(path.clone())
+                .to_sockaddr(&mut storage)
+                .unwrap(),
+            PushTarget::UnixAbstract(name) => crate::backend::UnixAddr::Abstract(name.clone())
+                .to_sockaddr(&mut storage)
+                .unwrap(),
+        }
+    }
+
+    /// Assert that `sqe` is a Connect whose address length is `target`'s.
+    fn assert_connect_addrlen(sqe: &crate::backend::uring::sqe::Sqe, target: &PushTarget) {
+        let expected = push_target_addrlen(target);
+        assert!(
+            matches!(
+                sqe.op,
+                crate::backend::uring::sqe::Op::Connect { addrlen, .. } if addrlen == expected
+            ),
+            "expected a Connect with addrlen {expected}, got {:?}",
+            sqe.op
+        );
     }
 
     /// A test loop for `target`: one with a TLS client config when the target
@@ -14910,10 +14970,11 @@ mod tests {
         }
     }
 
-    fn push_targets(listener: &std::net::TcpListener) -> [PushTarget; 2] {
+    fn push_targets(listener: &std::net::TcpListener) -> [PushTarget; 3] {
         [
             PushTarget::Tcp(listener.local_addr().unwrap()),
             PushTarget::Unix(std::path::PathBuf::from("/tmp/ringline-39.sock")),
+            PushTarget::UnixAbstract(b"ringline-39\0abstract".to_vec()),
         ]
     }
 
@@ -14930,6 +14991,9 @@ mod tests {
             PushTarget::Tls(addr) => ctx.start_connect_tls(*addr, "localhost", timeout),
             PushTarget::Unix(path) => {
                 ctx.start_connect_unix(&crate::backend::UnixAddr::Path(path.clone()), timeout)
+            }
+            PushTarget::UnixAbstract(name) => {
+                ctx.start_connect_unix(&crate::backend::UnixAddr::Abstract(name.clone()), timeout)
             }
         }?;
         // A plaintext target is marked direct, as `ConnectFuture::submit`
@@ -14992,11 +15056,13 @@ mod tests {
             let again = el.driver.connect_retries[0].next_at.expect("rescheduled");
             assert!(again >= due + 2 * PUSH_RETRY_BACKOFF_MIN);
 
-            // Due, and taken: the Connect is in the kernel.
+            // Due, and taken: the Connect is in the kernel, with the
+            // target's address length.
             el.retry_connects(again);
             let pushed = el.driver.ring.last_pushed.expect("a Connect was pushed");
             let ud = UserData::encode(OpTag::Connect, ci, token.generation);
             assert_eq!(pushed.user_data, ud.raw());
+            assert_connect_addrlen(&pushed, &target);
             assert!(el.driver.connect_retries[0].next_at.is_none());
 
             // Its completion connects it, and the entry is dropped.

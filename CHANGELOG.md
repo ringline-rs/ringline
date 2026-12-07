@@ -669,8 +669,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   connected at `foo`, and on Linux a path with a leading NUL bound or
   connected to an abstract name, with a trailing NUL added to the name
   that std's `SocketAddr::from_abstract_name` does not add. Use
-  `bind_unix_abstract` and `connect_unix_abstract` (below) for abstract
-  names. `connect_unix` on mio, which does not implement Unix connects,
+  `bind_unix_abstract` and `connect_unix_abstract` (see Added) for
+  abstract names. Both also refuse an empty path with `InvalidInput`;
+  before, on Linux, it bound or connected to the abstract name of zero
+  bytes. `connect_unix` on mio, which does not implement Unix connects,
   now resolves `InvalidInput` for such a path, and for one too long,
   before its "not implemented" error.
 

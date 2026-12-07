@@ -30,9 +30,10 @@ fn launch<H: AsyncEventHandler>() {
 /// `NUL_PATHS`; `None` for a connect that succeeded.
 static NUL_KINDS: Mutex<Option<Vec<Option<io::ErrorKind>>>> = Mutex::new(None);
 
-/// An interior NUL, which the kernel would cut the path short at, and a
-/// leading one, which on Linux would select an abstract name.
-const NUL_PATHS: [&[u8]; 2] = [b"/tmp/ringline-nul\0tail", b"\0ringline-nul"];
+/// An interior NUL, which the kernel would cut the path short at, a leading
+/// one, which on Linux would select an abstract name, and an empty path,
+/// whose address would be the abstract name of zero bytes.
+const NUL_PATHS: [&[u8]; 3] = [b"/tmp/ringline-nul\0tail", b"\0ringline-nul", b""];
 
 struct NulConnector;
 
@@ -64,7 +65,7 @@ impl AsyncEventHandler for NulConnector {
 }
 
 /// `connect_unix` resolves `InvalidInput` for a path with a NUL at any
-/// position, on both backends.
+/// position, and for an empty path, on both backends.
 #[test]
 fn connect_unix_rejects_a_nul() {
     launch::<NulConnector>();

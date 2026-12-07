@@ -11,10 +11,13 @@
 #   - the lib unit tests matching `unix` and `connect` (the uring connect
 #     retry now pushes the stored address length, `connect_addr_lens`),
 #   - clippy -D warnings and rustdoc -D warnings on both backends.
-# Then two mutations on io_uring, each of which must fail tests:
+# Then mutations on io_uring, each of which must fail tests:
 #   - nul: the NUL check in `unix_path_to_sockaddr` disabled.
+#   - empty: the empty-path check in `unix_path_to_sockaddr` disabled.
 #   - trailing: `unix_abstract_to_sockaddr` counts one byte more (a trailing
 #     NUL in the abstract name).
+#   - retrylen0 / retrylenmax: `retry_connects` pushes an address length of
+#     0, or of `sizeof(sockaddr_storage)`, in place of `connect_addr_lens`.
 #
 #   git diff <ref> > change.patch
 #   systemslab artifact upload change.patch --context "$CTX"
@@ -110,6 +113,18 @@ echo 1 > /home/anvil/status
     grep -E "^test |test result" /home/anvil/mut-nul-$t.out
   done
   cp /tmp/sockaddr.rs.orig $f
+  n=$(grep -cF 'if path_bytes.is_empty() {' $f)
+  echo "RESULT mutation=empty sites=$n"
+  sed -i 's/if path_bytes.is_empty() {/if false \&\& path_bytes.is_empty() {/' $f
+  for t in echo unix_names; do
+    cargo test --locked -p ringline --test $t nul > /home/anvil/mut-empty-$t.out 2>&1
+    echo "RESULT mutation=empty test=$t rc=$?"
+    grep -E "^test |test result" /home/anvil/mut-empty-$t.out
+  done
+  cargo test --locked -p ringline --lib unix_path_empty > /home/anvil/mut-empty-lib.out 2>&1
+  echo "RESULT mutation=empty test=lib rc=$?"
+  grep -E "^test |test result" /home/anvil/mut-empty-lib.out
+  cp /tmp/sockaddr.rs.orig $f
   n=$(grep -cF 'Ok((offset + 1 + name.len()) as u32)' $f)
   echo "RESULT mutation=trailing sites=$n"
   sed -i 's/Ok((offset + 1 + name.len()) as u32)/Ok((offset + 2 + name.len()) as u32)/' $f
@@ -119,6 +134,21 @@ echo 1 > /home/anvil/status
     grep -E "^test |test result" /home/anvil/mut-trailing-$t.out
   done
   cp /tmp/sockaddr.rs.orig $f
+
+  e=ringline/src/backend/uring/event_loop.rs
+  cp $e /tmp/event_loop.rs.orig
+  for m in "retrylen0:0" "retrylenmax:std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t"; do
+    label=${m%%:*}; val=${m#*:}
+    cp /tmp/event_loop.rs.orig $e
+    n=$(grep -cF 'let addrlen = self.driver.connect_addr_lens[ci as usize];' $e)
+    echo "RESULT mutation=$label sites=$n"
+    sed -i "s/let addrlen = self.driver.connect_addr_lens\[ci as usize\];/let addrlen: libc::socklen_t = $val;/" $e
+    grep -n "let addrlen: libc::socklen_t" $e
+    cargo test --locked -p ringline --lib connect > /home/anvil/mut-$label.out 2>&1
+    echo "RESULT mutation=$label test=lib rc=$?"
+    grep -E "^test .*FAILED|test result|panicked" /home/anvil/mut-$label.out | head -20
+  done
+  cp /tmp/event_loop.rs.orig $e
 
   [ $ok -eq 1 ] && echo 0 > /home/anvil/status
 } 2>&1 | tee /home/anvil/run.log

@@ -124,13 +124,20 @@ fn unix_sockaddr(storage: &mut libc::sockaddr_storage) -> (*mut crate::sys::sock
 /// A path containing a NUL byte at any position is `InvalidInput`, as for
 /// `std::os::unix::net::UnixListener::bind`: the kernel reads a path up to
 /// its first NUL, so `foo\0bar` would bind or connect at `foo`, and a leading
-/// NUL would select a Linux abstract name. Abstract names go through
-/// `unix_abstract_to_sockaddr`.
+/// NUL would select a Linux abstract name. An empty path is `InvalidInput`
+/// too: with the terminating NUL counted, its address is the Linux abstract
+/// name of zero bytes. Abstract names go through `unix_abstract_to_sockaddr`.
 pub(crate) fn unix_path_to_sockaddr(
     path: &std::path::Path,
     storage: &mut libc::sockaddr_storage,
 ) -> std::io::Result<u32> {
     let path_bytes = path.as_os_str().as_encoded_bytes();
+    if path_bytes.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "unix socket path is empty",
+        ));
+    }
     if path_bytes.contains(&0) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -337,6 +344,15 @@ mod unix_path_tests {
             let err = unix_path_to_sockaddr(path, &mut storage).unwrap_err();
             assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{raw:?}");
         }
+    }
+
+    /// An empty path is `InvalidInput`: its address would be the Linux
+    /// abstract name of zero bytes.
+    #[test]
+    fn unix_path_empty_is_invalid_input() {
+        let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        let err = unix_path_to_sockaddr(Path::new(""), &mut storage).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     }
 
     /// An abstract name is written after a leading NUL, NUL bytes inside it

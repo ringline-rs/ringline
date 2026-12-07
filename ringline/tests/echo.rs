@@ -7911,14 +7911,15 @@ fn bind_unix_does_not_delete_a_regular_file() {
 
 /// A path containing a NUL byte fails the launch with `InvalidInput`, as
 /// std's `UnixListener::bind` does: an interior NUL would cut the path short,
-/// and a leading one no longer selects a Linux abstract name
-/// (`bind_unix_abstract` does).
+/// and a leading one would select a Linux abstract name. An empty path fails
+/// the same way, since its address would be the abstract name of zero bytes.
+/// Abstract names are bound with `bind_unix_abstract`.
 #[test]
 fn bind_unix_rejects_a_nul() {
     use std::os::unix::ffi::OsStrExt;
     let interior = format!("/tmp/rl-nul-{}\0tail", std::process::id());
     let leading = format!("\0ringline-nul-{}", std::process::id());
-    for raw in [interior, leading] {
+    for raw in [interior, leading, String::new()] {
         let path = std::path::Path::new(std::ffi::OsStr::from_bytes(raw.as_bytes()));
         let result = RinglineBuilder::new(test_config())
             .bind_unix(path)
