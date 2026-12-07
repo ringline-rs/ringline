@@ -221,9 +221,10 @@ pub mod ring {
     /// counted but never submitted. A send the kernel returns short or refuses
     /// with `EAGAIN` is resent from plain iovecs and still counted once.
     pub const SEND_FIXED_BUFFER: usize = 10;
-    /// io_uring: submits a worker made partway through polling its ready
-    /// tasks, because the tasks polled so far had sealed `SUBMIT_AFTER_SEALED`
-    /// (64 KiB) of TLS records. The submit after the last task is not counted.
+    /// io_uring: times a worker's task pass reached 64 KiB of sealed TLS
+    /// records and flushed the ring before polling its next task. A flush
+    /// with no SQE queued makes no system call and is still counted; the
+    /// flush after the last task is not counted.
     pub const SUBMIT_MID_PASS: usize = 11;
     pub const COUNT: usize = 12;
 }

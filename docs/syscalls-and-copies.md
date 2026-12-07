@@ -55,7 +55,8 @@ as `Fixed(conn_index)` slots, so no per-operation fd table lookups
 (`engine/uring.rs`).
 
 One loop iteration makes **one to three `io_uring_enter` calls, total,
-regardless of how many connections or requests it services**:
+regardless of how many connections or requests it services**, plus one for
+each 64 KiB of TLS records its tasks seal (item 4):
 
 1. `submit_and_wait(min_complete)` — the blocking entry. `min_complete` is 0
    when tasks are already runnable (so it only submits and returns) and 1
@@ -68,13 +69,19 @@ regardless of how many connections or requests it services**:
    an idle flush.
 3. A second `flush()` only if draining those CQEs woke more tasks whose sends
    should land before the loop blocks again.
+4. A `flush()` inside the task-poll pass each time the tasks polled so far
+   have sealed `SUBMIT_AFTER_SEALED` (64 KiB) of TLS records, before the next
+   task is polled, so the kernel copies those records before the next task
+   seals its own (`ringline/ring` `op=submit_mid_pass`;
+   `docs/journal/2026-12-tls-large-reply-copy-cost.md`). Replies of a few KiB
+   rarely reach it.
 
 Everything a request needs rides inside those batched enters as SQEs and CQEs:
 
 | Operation | Syscalls per event | Mechanism |
 |---|---:|---|
 | Receive a message | **0** | A plaintext connection submits a one-shot `RECV` into its accumulator when a read parks (`docs/recv-direct-design.md`): 1 SQE per completion, plus one `POLL_ADD(POLLRDHUP)` per connection, armed when it opens. When the poll fires with no receive in flight, a `MSG_PEEK` recv checks for bytes queued ahead of the end. A TLS connection submits the same one-shot `RECV`, into its TLS engine's ciphertext buffer, 1 SQE per completion, submitted by the iteration's shared enter. During the handshake it is re-armed when it completes; after it, when a read parks. It arms the same `POLL_ADD(POLLRDHUP)`, and when the poll fires a receive reads the rest of the stream; there is no peek. |
-| Send a response | **0 dedicated** | `send()` pushes an `opcode::Send` SQE (`MSG_DONTWAIT`, so a short send waits for `POLLOUT` and resubmits, one more ring pass each time), and a send wider than one send-pool slot goes out as `opcode::SendMsg` SQEs of up to 32 slots each (per-slot `opcode::Send`s if the send slab is full); coalesced sends are one `opcode::SendMsg` SQE gathering several queued sends; zero-copy sends are `opcode::SendMsgZc`. All are submitted by the iteration's shared enter. |
+| Send a response | **0 dedicated** | `send()` pushes an `opcode::Send` SQE (`MSG_DONTWAIT`, so a short send waits for `POLLOUT` and resubmits, one more ring pass each time), and a send wider than one send-pool slot goes out as `opcode::SendMsg` SQEs of up to 32 slots each (per-slot `opcode::Send`s if the send slab is full); coalesced sends are one `opcode::SendMsg` SQE gathering several queued sends; zero-copy sends are `opcode::SendMsgZc`. All are submitted by the iteration's shared enter, or by the flush inside the task pass after 64 KiB of sealed TLS records (item 4). |
 | Zero-copy notification | **0** | The "DMA done, guard can drop" signal is a second CQE on the same SQE, not a syscall. |
 | Timer arm/fire | **0** | A deadline in the worker's heap. The earliest deadline, or the next tick if sooner, is the timeout of the blocking `io_uring_enter` (`IORING_ENTER_EXT_ARG`); no SQE or CQE. |
 | Outbound connect | **0 dedicated** | Connect SQE. A connect timeout is a deadline that bounds the worker's wait; when it passes, an `ASYNC_CANCEL` of the connect. The connection, plaintext or TLS, then arms one `POLL_ADD(POLLRDHUP)` SQE (`docs/recv-direct-design.md`). |

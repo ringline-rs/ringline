@@ -6,8 +6,7 @@
   closes part of the gap at 64 KiB and 1 MiB and costs nothing measurable at
   256 B and 4 KiB.
 - **Span:** Dec 2026 · RINGLINE-55 · experiment commits on the
-  brayniac/ringline branch `task/ringline-55`; the change measured as
-  edf6de24 on `task/ringline-55-pr` · SystemsLab context
+  brayniac/ringline branch `task/ringline-55` · SystemsLab context
   `01a23e97-0c6d-7088-8562-f507969fc5ec`
 
 ## Goal
@@ -136,18 +135,20 @@ it), because the awaited chunks' extra instructions remain.
 ### Experiment 3: the change itself
 
 The change replaces the experiment knob. `SendCopyPool::set_filled`, which
-both TLS engines call with each slot's ciphertext length, adds the length to
-a count. `poll_ready_tasks` calls `ring.flush()` before polling the next task
+both TLS engines call with each slot's length for application-data records
+(the buffered engine also for handshake and alert output), adds the length
+to a count. `poll_ready_tasks` calls `ring.flush()` before polling the next task
 once the count reaches `SUBMIT_AFTER_SEALED` (64 KiB), resets it, and counts
-the submit in `ringline/ring` `op=submit_mid_pass`. It counts bytes, not
+the flush in `ringline/ring` `op=submit_mid_pass` (whether or not an SQE is
+queued). It counts bytes, not
 slots, so small replies rarely reach it.
 
 A first measurement of the change without the counter (dce17b90 on
 `task/ringline-55`, 2 runs per cell, reps 2 and 3 cancelled) showed req/s
 0.6-0.8% lower at 256 B and 4 KiB with cycles per request unchanged. The
 measurement below replaces it: 4 interleaved runs per cell, seed 7. The
-control is upstream a57aa470 and the treatment edf6de24, which adds the
-counter. Both `cachebench-ringline` builds run the same once-a-second thread
+control is upstream a57aa470 and the treatment is a57aa470 with this change,
+counter included. Both `cachebench-ringline` builds run the same once-a-second thread
 that logs the counter (the control logs 0), so the two differ only in
 ringline. Experiments `01a24d4c-4060` to `01a24d4c-50ed` on the context
 above.
@@ -170,7 +171,7 @@ spread is 0.7%. Requests include the 10% SETs, so 0.85 submits per request
 at 1 MiB is about one per GET.
 
 The prediction held. At 256 B the submit never fired in about 30 million
-requests, and at 4 KiB it fired about once in 270 requests; neither cell
+requests, and at 4 KiB it fired about once in 260 requests; neither cell
 moved. The 2-run drop at those sizes did not reproduce.
 
 At 1 MiB the submit fires about once per reply. The check runs between
@@ -187,8 +188,9 @@ helps only by not making that reply wait for the next tasks' sealing.
 - The mechanism found is that a worker submits its ring once per task pass.
   Every ready task seals its reply before the kernel copies any of them, and
   the sealed records leave the L2 cache in between. Submitting inside the pass
-  once 64 KiB of records are sealed lowered cycles per request without
-  changing instructions per request. The change does this by default.
+  once 64 KiB of records are sealed lowered cycles per request by more than
+  instructions per request (64 KiB: −5.7% against −1.5%; 1 MiB: −1.5%
+  against −0.5%). The change does this by default.
 - The gap to tokio at 1 MiB is mostly still there. At 64 KiB the change
   closes about two fifths of the gap to tokio (411.4 → 387.7 kcyc/req
   against tokio's 351.8 in the earlier study). At 1 MiB it closes under a
