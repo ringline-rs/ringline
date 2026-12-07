@@ -576,9 +576,10 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             // Release what futures dropped outside the executor left behind
             // (timer slots, spawns, pidfd waits, connects, blocking and resolve
             // entries, abandoned operations' results, abandoned opens' files,
-            // abandoned reads' and writes' buffers). Before the flush below
-            // submits this pass's SQEs, so an open whose future was dropped
-            // during the pass is marked abandoned before it can complete.
+            // abandoned reads' and writes' buffers). Before the drain below
+            // dispatches this pass's completions, so an open whose future was
+            // dropped during the pass is marked abandoned before its
+            // completion is handled.
             crate::fs::release_orphans(&mut self.driver, &mut self.executor);
             self.complete_cancelled_disk();
             self.recheck_hangups();
@@ -844,8 +845,25 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
 
         let initial_len = executor.ready_queue.len();
 
+        // Bytes sealed before this pass (by the previous pass's last tasks,
+        // or while completions were drained) do not count towards a flush
+        // inside it.
+        driver.send_copy_pool.take_sealed_bytes();
+
         let mut i = 0;
         while i < executor.ready_queue.len() {
+            // Once the tasks polled so far have sealed `SUBMIT_AFTER_SEALED`
+            // bytes of TLS records, flush the ring before polling the next
+            // one. The SQEs pushed so far are submitted now, before the next
+            // task seals its records, instead of after every ready task has
+            // sealed (docs/journal/2026-12-tls-large-reply-copy-cost.md).
+            if driver.send_copy_pool.sealed_bytes() >= SUBMIT_AFTER_SEALED {
+                driver.send_copy_pool.take_sealed_bytes();
+                metrics::RING.increment(metrics::ring::SUBMIT_MID_PASS);
+                // A refused submit leaves the SQEs queued for the flush after
+                // the pass, as it does there.
+                let _ = driver.ring.flush();
+            }
             let raw_id = executor.ready_queue[i];
             let in_initial_batch = i < initial_len;
             i += 1;
@@ -5037,6 +5055,15 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     }
 }
 
+/// TLS record bytes sealed since the task pass began or since its last
+/// mid-pass flush, after which the pass flushes the ring before polling its
+/// next task. Measured on a cache server with
+/// 4 workers and 128 TLS connections, 4 runs a side: 5.7% fewer cycles per
+/// request at 64 KiB replies, 1.5% fewer at 1 MiB, and no change at 256 B,
+/// where no pass reached it, or at 4 KiB
+/// (docs/journal/2026-12-tls-large-reply-copy-cost.md).
+const SUBMIT_AFTER_SEALED: usize = 64 * 1024;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6883,6 +6910,101 @@ mod tests {
         el.driver.ring.force_push_failures(0);
         el.driver.unpublish_push_retries();
         finished.load(Ordering::Acquire)
+    }
+
+    /// Seals `len` bytes into one send-pool slot through `set_filled`, as
+    /// `encrypt_to_sends` does for a TLS record, then frees the slot.
+    fn seal_record(len: u32) {
+        crate::runtime::io::with_state(|d, _| seal_into(&mut d.send_copy_pool, len));
+    }
+
+    fn seal_into(pool: &mut crate::buffer::send_copy::SendCopyPool, len: u32) {
+        let mut r = pool
+            .reserve_slots(crate::buffer::send_copy::SlotOwner::NONE, 1)
+            .expect("a free slot");
+        let (slot, _, _) = pool.alloc_raw_reserved(&mut r).expect("reserved slot");
+        pool.set_filled(slot, len);
+        pool.release_reservation(r);
+        pool.release(slot);
+    }
+
+    /// What one task pass did, from `pass_sealing`.
+    struct SealingPass {
+        /// The sealed count left after the pass.
+        left: usize,
+        /// How far `ring::SUBMIT_MID_PASS` rose.
+        counted: u64,
+        /// Whether an enter was made during the pass: an SQE is queued
+        /// before it and the next enter that submits is forced to fail with
+        /// `EAGAIN`, which `submit_refused` records.
+        entered: bool,
+    }
+
+    /// Seals `before` outside any task, then polls two standalone tasks in
+    /// one pass: the first seals `first`, one record per entry, and the
+    /// second seals `second`.
+    fn pass_sealing(before: u32, first: &'static [u32], second: u32) -> SealingPass {
+        use std::os::fd::AsRawFd;
+        let mut el = make_test_loop();
+        el.driver.ring.flush().expect("an empty ring");
+        let (read_end, _write_end) = idle_pipe();
+        el.driver
+            .ring
+            .submit_poll_add(read_end.as_raw_fd(), libc::POLLIN as u32, u64::MAX - 1)
+            .expect("push a poll");
+        el.driver.ring.force_enter_eagain(1);
+        if before > 0 {
+            seal_into(&mut el.driver.send_copy_pool, before);
+        }
+        let counted_before = metrics::RING
+            .value(metrics::ring::SUBMIT_MID_PASS)
+            .unwrap_or(0);
+        for task in [
+            Box::pin(async move { first.iter().for_each(|&len| seal_record(len)) })
+                as crate::runtime::task::BoxFuture,
+            Box::pin(async move { seal_record(second) }),
+        ] {
+            let idx = el.executor.standalone_slab.spawn(task).expect("free slot");
+            el.executor.ready_queue.push_back(idx | STANDALONE_BIT);
+        }
+        el.poll_ready_tasks();
+        let pass = SealingPass {
+            left: el.driver.send_copy_pool.sealed_bytes(),
+            counted: metrics::RING
+                .value(metrics::ring::SUBMIT_MID_PASS)
+                .unwrap_or(0)
+                - counted_before,
+            entered: el.driver.ring.submit_refused(),
+        };
+        el.driver.ring.force_enter_eagain(0);
+        pass
+    }
+
+    /// Once the tasks polled so far have sealed `SUBMIT_AFTER_SEALED` bytes,
+    /// the pass enters the kernel and counts it before polling the next
+    /// task, so only the next task's bytes are left in the sealed count.
+    #[test]
+    fn a_pass_submits_mid_pass_after_64_kib_of_sealed_records() {
+        const RECORDS: &[u32] = &[16384; 4];
+        assert_eq!(RECORDS.iter().sum::<u32>() as usize, SUBMIT_AFTER_SEALED);
+        let pass = pass_sealing(0, RECORDS, 100);
+        assert_eq!(pass.left, 100, "the count was reset before the second task");
+        // The counter is process-global: under `cargo test` this check can
+        // pass on another test's increment; it is reliable only under
+        // nextest (one process per test), as CI runs it.
+        assert!(pass.counted >= 1, "the mid-pass submit was not counted");
+        assert!(pass.entered, "the pass did not submit the ring");
+    }
+
+    /// One byte short of `SUBMIT_AFTER_SEALED`, the pass does not submit
+    /// before the second task, and the count holds both tasks' bytes. Bytes
+    /// sealed before the pass do not count towards it.
+    #[test]
+    fn a_pass_below_64_kib_of_sealed_records_does_not_submit_mid_pass() {
+        const RECORDS: &[u32] = &[16384, 16384, 16384, 16383];
+        let pass = pass_sealing(16384, RECORDS, 100);
+        assert_eq!(pass.left, SUBMIT_AFTER_SEALED - 1 + 100);
+        assert!(!pass.entered, "the pass entered the kernel");
     }
 
     /// Through the run loop: an `fs::stat` whose push the ring refuses
