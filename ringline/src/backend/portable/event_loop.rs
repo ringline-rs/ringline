@@ -461,7 +461,8 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
 
     /// Arm the receives `arm_reader` deferred (`Config::defer_recv_arm`),
     /// newest first, for connections still in the slot they were deferred
-    /// in whose reader is still parked. An arm that closes the connection
+    /// in whose reader is still parked, or that are TLS connections reading
+    /// to the peer's end with no reader (`Driver::tls_rearms`). An arm that closes the connection
     /// fails and wakes the reader.
     fn arm_deferred_recvs(&mut self) {
         if self.driver.deferred_recv_arms.is_empty() {
@@ -478,7 +479,10 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             // A reader that parked twice arms with its latest `need`; the
             // older entry finds the flag clear.
             self.driver.backend_conns[idx].recv_deferred = false;
-            if !self.executor.recv_waiters[idx] {
+            // A TLS connection that has seen the peer's end reads to it with
+            // no reader (`tls_rearms`); its `ReadClosed` completion left the
+            // arm to this deferred one.
+            if !self.executor.recv_waiters[idx] && !self.driver.tls_rearms(conn_index) {
                 // `arm_hangups` skipped this connection while its receive
                 // was deferred, so queue it again: if nothing else is armed
                 // by the next wait, it gets a `Hangup`.
@@ -944,10 +948,11 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// (`crate::tls::tls_recv_arm`), and `result` the bytes the backend wrote,
     /// or an error. The bytes are fed to the connection's TLS engine, which
     /// puts the plaintext in the accumulator and queues its output. The
-    /// receive is armed again at once while the handshake runs
-    /// (`Driver::tls_rearms`) or for a forward; otherwise only a parked read
-    /// arms it, at once or when a `Hangup` reports bytes, as on a plaintext
-    /// connection. Every path ends the receive in the engine.
+    /// receive is armed again at once while the handshake runs, after the
+    /// connection's `ReadClosed` has reported the peer's FIN or reset
+    /// (`Driver::tls_rearms`), or for a forward; otherwise only a parked
+    /// read arms it, at once or when a `Hangup` reports bytes, as on a
+    /// plaintext connection. Every path ends the receive in the engine.
     fn complete_tls_recv(
         &mut self,
         conn_index: u32,
@@ -5574,6 +5579,58 @@ mod tests {
         assert!(!el.driver.backend_conns[idx].recv_deferred);
         el.driver.arm_hangups();
         assert_eq!(el.driver.backend_conns[idx].arm, RecvArm::Hangup);
+    }
+
+    /// A deferred receive on a TLS connection whose `ReadClosed` has
+    /// reported the peer's end is armed even when its reader stopped
+    /// waiting: `complete_read_closed` left the arm to it, and without it
+    /// nothing reads the close_notify, so `peer_closed` never turns true.
+    #[test]
+    fn a_dropped_deferred_recv_after_the_peer_end_still_reads_tls() {
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, _client) = attach_backend_conn_with(&mut el.driver, true);
+        let mut table = crate::tls::TlsTable::with_listener_configs(
+            el.driver.connections.max_slots(),
+            None,
+            None,
+            Vec::new(),
+        );
+        #[cfg(not(feature = "tls-buffered"))]
+        let _peer = {
+            let (s, p) = crate::tls::unbuffered::tests::handshaked_pair();
+            table.insert_for_test(conn_index, s);
+            p
+        };
+        #[cfg(feature = "tls-buffered")]
+        let _peer = {
+            let (s, p) = crate::tls::buffered::test_support::handshaked();
+            table.insert_for_test(
+                conn_index,
+                crate::tls::buffered::test_support::wrap_server(s),
+            );
+            p
+        };
+        el.driver.tls_table = Some(table);
+        let idx = conn_index as usize;
+        let generation = el.driver.connections.generation(conn_index);
+        el.driver.backend_conns[idx].recv_deferred = true;
+        el.driver.backend_conns[idx].data_waiting = true;
+        el.driver
+            .deferred_recv_arms
+            .push((conn_index, generation, None));
+        // The peer's end arrives while the receive is deferred.
+        el.driver.backend_conns[idx].read_closed_armed = true;
+        el.complete_read_closed(conn_index, generation, 0);
+        assert!(el.driver.tls_rearms(conn_index));
+        assert_eq!(el.driver.backend_conns[idx].arm, RecvArm::Idle);
+        el.executor.recv_waiters[idx] = false;
+        el.arm_deferred_recvs();
+        assert!(!el.driver.backend_conns[idx].recv_deferred);
+        assert!(
+            matches!(el.driver.backend_conns[idx].arm, RecvArm::Recv { .. }),
+            "no receive armed after the peer's end"
+        );
     }
 
     /// `abort` wakes a gate waiting in another task: with no event on the

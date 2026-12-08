@@ -42,6 +42,19 @@ pub(crate) mod uring;
 /// `CloseDrain` in the portable driver.
 pub(crate) const CLOSE_DRAIN_BYTES: usize = 16 * 1024;
 
+/// The most descriptors the portable driver's TLS close drains
+/// (`CloseDrain`) hold at once per worker, counting those whose `Close` has
+/// not completed: `max_connections` or 256, whichever is smaller. A drain
+/// holds its descriptor for at most 10 ms after the connection's slot is
+/// released, so 256 covers about 25,600 TLS closes per second per worker; a
+/// close beyond the cap closes at once without draining. Launch adds the cap
+/// to the RLIMIT_NOFILE it requires on mio (`nofile_requirement`), and
+/// `backend_limits` sizes the backend for it. The io_uring driver holds no
+/// descriptor: its drain is a request in the close chain.
+pub(crate) fn close_drain_cap(max_connections: u32) -> usize {
+    (max_connections as usize).min(256)
+}
+
 #[cfg(has_io_uring)]
 pub(crate) use uring::ctx::DriverCtx;
 /// The driver this build runs: the io_uring driver.

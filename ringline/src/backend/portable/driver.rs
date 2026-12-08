@@ -513,6 +513,7 @@ pub(crate) fn sends_outstanding(queue: &VecDeque<PendingSend>, conn: &BackendCon
 /// still be in flight while its slot holds the next file.
 fn backend_limits(config: &Config) -> Limits {
     let max_connections = config.max_connections as usize;
+    let drain_cap = crate::backend::close_drain_cap(config.max_connections);
     let udp = config.udp_bind.len();
     let max_files: usize = [
         config.fs.as_ref().map(|f| f.max_files),
@@ -532,15 +533,15 @@ fn backend_limits(config: &Config) -> Limits {
     .sum();
     // Per connection slot: the live occupant's four operations (receive
     // side, send side, `SockOpt`, `ReadClosed`) and a closed occupant's five
-    // (those and its `Close`). Besides those, at most `max_connections`
+    // (those and its `Close`). Besides those, at most `drain_cap`
     // descriptors a `CloseDrain` holds or held whose `Close` has not
     // completed (`Driver::drains_outstanding`), five operations each: the
     // receive side (the connection's last one, then the drain's), a send
     // still writing the close_notify, a `SockOpt`, a `ReadClosed`, and the
     // `Close`.
     Limits {
-        max_fds: 3 * max_connections + udp + 2 * max_files,
-        max_in_flight: 14 * max_connections + 2 * udp + max_file_ops + 2 * max_files,
+        max_fds: 2 * max_connections + drain_cap + udp + 2 * max_files,
+        max_in_flight: 9 * max_connections + 5 * drain_cap + 2 * udp + max_file_ops + 2 * max_files,
         max_file_ops,
     }
 }
@@ -724,8 +725,9 @@ pub(crate) struct Driver {
     /// discards what the peer left queued (`CloseDrain`).
     pub(crate) close_drains: CloseDrains,
     /// Descriptors a `CloseDrain` holds or held whose `Close` has not
-    /// completed. At most `max_connections`; a close beyond that closes at
-    /// once, so `backend_limits` holds.
+    /// completed. At most `close_drain_cap(max_connections)`; a close
+    /// beyond that closes at once, so `backend_limits` and the launch's
+    /// RLIMIT_NOFILE requirement hold.
     pub(crate) drains_outstanding: usize,
     /// The buffer every `CloseDrain` receive writes into, [`CLOSE_DRAIN_BYTES`]
     /// long once the first is submitted. Nothing reads it, so the receives
@@ -1581,8 +1583,10 @@ impl Driver {
     }
 
     /// Whether a TLS connection's `Recv` is armed again after each
-    /// completion, rather than through a `Hangup`: before its handshake
-    /// completes, when no task reads it yet.
+    /// completion with no reader, rather than through a `Hangup`: before its
+    /// handshake completes, when no task reads it yet, and once its
+    /// `ReadClosed` has reported the peer's FIN or reset (`peer_end`), until
+    /// a receive reads the end.
     pub(crate) fn tls_rearms(&self, conn_index: u32) -> bool {
         let state = &self.backend_conns[conn_index as usize];
         state.tls
@@ -2112,7 +2116,10 @@ impl Driver {
         }
     }
 
-    /// End every `CloseDrain`, at worker exit.
+    /// End every `CloseDrain` by submitting its descriptor's `Close`, for
+    /// `close_ring` when the event loop is leaked. On a normal exit
+    /// `Driver::drop` cancels a drain's receive (`backend.drain`) and the
+    /// backend closes the descriptor when it drops.
     pub(crate) fn end_close_drains(&mut self) {
         while let Some(drain) = self.close_drains.pop_due(None) {
             self.submit_drain_close(drain);
@@ -2174,7 +2181,8 @@ impl Driver {
             && self.connections.get(conn_index).is_some_and(|c| {
                 c.established && matches!(c.read, crate::connection::ReadHalf::Open)
             })
-            && self.drains_outstanding < self.connections.max_slots() as usize;
+            && self.drains_outstanding
+                < crate::backend::close_drain_cap(self.connections.max_slots());
         let generation = self.connections.generation(conn_index);
         let conn = std::mem::take(&mut self.backend_conns[idx]);
         if let Some(fd) = conn.fd

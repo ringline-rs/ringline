@@ -3021,12 +3021,17 @@ it changed, at c720d331 plus that change:
   or `Recv` in flight (one receive-side operation at a time, contract 3),
   submits one `Recv`, and closes at its completion or after
   `CLOSE_DRAIN_TIMEOUT` (10 ms). The drains are kept in deadline order and
-  indexed by connection (`CloseDrains`), and at most `max_connections`
-  descriptors held by a drain may wait for their `Close`
-  (`Driver::drains_outstanding`), which with `ReadClosed` raises the
-  backend's in-flight bound to 14 operations per connection. An `abort` and
-  worker exit (`run_shutdown` on io_uring, `end_close_drains` on mio) close
-  without it. Once the FIN has arrived the read half usually ends before the
+  indexed by connection (`CloseDrains`), and at most `close_drain_cap`
+  descriptors held by a drain (the smaller of `max_connections` and 256)
+  may wait for their `Close` (`Driver::drains_outstanding`); a close past
+  the cap closes at once. With `ReadClosed` the backend's in-flight bound
+  becomes 9 operations per connection plus 5 per drain, and launch adds
+  the cap per worker to the RLIMIT_NOFILE it requires on mio with TLS
+  configured (`nofile_requirement`). An `abort` and
+  worker exit close without it: on io_uring `run_shutdown`; on mio
+  `Driver::drop` cancels a drain's receive and the backend closes the
+  descriptor when it drops (`end_close_drains` closes them only in
+  `close_ring`, when the event loop is leaked). Once the FIN has arrived the read half usually ends before the
   close, so the drain matters for records, a close_notify without a FIN, or
   tickets left unread.
 - A clean TLS close (close_notify, then FIN) turns `peer_closed` true while

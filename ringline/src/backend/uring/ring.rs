@@ -614,9 +614,13 @@ impl Ring {
     /// whatever the one before it returned, and pushed together through
     /// `Engine::push_chain`. The `recv` takes what the peer left queued
     /// (records, a close_notify), so `tcp_close` finds no unread data and
-    /// sends a FIN, not an RST. `MSG_DONTWAIT` sets `REQ_F_NOWAIT`, so with
-    /// nothing queued it completes with `-EAGAIN` at once rather than
-    /// waiting. Before Linux 6.13 the lead is `shutdown(SHUT_RDWR)`, so the
+    /// sends a FIN, not an RST. The `recv` carries `MSG_DONTWAIT` and
+    /// with nothing queued it completes at once rather than waiting: in the
+    /// io_uring runs of the TLS integration tests, a server close with
+    /// nothing queued reaches a client that waits for the FIN without
+    /// sending, and the tests do not hang. The
+    /// completion's result is not checked (`OpTag::CloseDrain` is ignored),
+    /// so which error it returns was not measured. Before Linux 6.13 the lead is `shutdown(SHUT_RDWR)`, so the
     /// `recv` runs after it. On 6.12 this test in `tests/tls_unread.rs`
     /// passes with this chain and fails without the `recv`, so there the
     /// `recv` still takes the queued bytes:
