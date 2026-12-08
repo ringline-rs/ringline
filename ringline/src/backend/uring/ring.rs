@@ -839,29 +839,6 @@ impl Ring {
         Ok(())
     }
 
-    /// Submit a multishot Recv (no peer info, kernel uses the socket's
-    /// connected peer) for a UDP socket. Lighter than `RecvMsgMulti` —
-    /// the CQE buffer contains only the payload, no `io_uring_recvmsg_out`
-    /// header or sockaddr. The socket must already be `connect(2)`ed.
-    pub fn submit_multishot_recv_udp(
-        &mut self,
-        fd_index: u32,
-        bgid: u16,
-        user_data: UserData,
-    ) -> io::Result<()> {
-        let entry = Sqe::new(
-            Op::RecvMulti {
-                fd: sqe::Fd::Fixed(fd_index),
-                buf_group: bgid,
-            },
-            user_data.raw(),
-        );
-        unsafe {
-            self.push_sqe(&entry)?;
-        }
-        Ok(())
-    }
-
     /// Submit a single-shot Send for a connected UDP socket. The data lives
     /// in a `send_copy_pool` slot; the slot index is in the payload of
     /// `user_data` so the CQE handler can release it.

@@ -34,11 +34,6 @@ pub(crate) enum Link {
 /// notification (Domain Invariant 1).
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Op {
-    /// Multishot recv selecting from provided-buffer group `buf_group`.
-    RecvMulti {
-        fd: Fd,
-        buf_group: u16,
-    },
     /// Multishot recvmsg selecting from `buf_group`, laid out by `msg`.
     RecvMsgMulti {
         fd: Fd,
