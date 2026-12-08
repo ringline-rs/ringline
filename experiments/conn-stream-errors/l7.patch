@@ -1,0 +1,13 @@
+diff --git a/ringline/src/runtime/mod.rs b/ringline/src/runtime/mod.rs
+index 44685522..a024c035 100644
+--- a/ringline/src/runtime/mod.rs
++++ b/ringline/src/runtime/mod.rs
+@@ -961,7 +961,7 @@ impl Executor {
+             // would replace the cause. A different generation is a new
+             // connection on a reused slot, and its error replaces the old
+             // one, which only a stale handle could still take.
+-            let keep = matches!(slot, Some((stored, _)) if *stored == generation);
++            let keep = false;
+             if !keep {
+                 *slot = Some((generation, error));
+             }
