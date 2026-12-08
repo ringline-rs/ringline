@@ -765,9 +765,12 @@ fn served_within(addr: &str, certs: &[CertificateDer<'static>], within: Duration
 }
 
 /// With one connection slot: the first client ends and resets as in the
-/// reset-after-end tests, the task's send fails and the task returns, which
-/// drops the connection the failed send kept open. A second client must then
-/// be served.
+/// reset-after-end tests, the task's send fails and the task returns. A second
+/// client must then be served. Two paths close the connection when the task
+/// returns: the event loop closes a finished task's connection, and dropping
+/// the `Connection` releases its half. Removing either one alone does not
+/// fail these tests; a task that drops the connection and keeps running is
+/// not covered.
 fn slot_returns_after_a_failed_send(
     close_notify: bool,
     end_seen: &AtomicBool,
@@ -784,7 +787,7 @@ fn slot_returns_after_a_failed_send(
     assert_reset_after_end(first, !close_notify);
     assert!(
         served,
-        "the slot was still held 3 s after the task dropped the connection"
+        "the slot was still held 3 s after the task returned"
     );
 }
 
@@ -805,8 +808,8 @@ impl AsyncEventHandler for SlotAfterFin {
     }
 }
 
-/// The FIN case: dropping a connection that a failed send kept open frees
-/// its slot (RINGLINE-63).
+/// The FIN case: when the task returns, a connection that a failed send kept
+/// open frees its slot (RINGLINE-63).
 #[test]
 #[cfg_attr(
     all(
@@ -816,7 +819,7 @@ impl AsyncEventHandler for SlotAfterFin {
     ),
     ignore = "mio's poll selector has no ReadClosed, so the FIN is seen only when a read reaches it"
 )]
-fn the_slot_returns_when_a_task_drops_a_connection_kept_open_after_a_fin() {
+fn the_slot_returns_when_the_task_returns_after_a_failed_send_after_a_fin() {
     slot_returns_after_a_failed_send(
         false,
         &SLOT_FIN_END,
@@ -851,7 +854,7 @@ impl AsyncEventHandler for SlotAfterCloseNotify {
 
 /// The close_notify case of the same check.
 #[test]
-fn the_slot_returns_when_a_task_drops_a_connection_kept_open_after_close_notify() {
+fn the_slot_returns_when_the_task_returns_after_a_failed_send_after_close_notify() {
     slot_returns_after_a_failed_send(
         true,
         &SLOT_NOTIFY_END,
