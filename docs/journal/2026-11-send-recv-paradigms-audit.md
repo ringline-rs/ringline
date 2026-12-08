@@ -1987,8 +1987,12 @@ reading otherwise.
   `a_send_after_shutdown_write_is_refused`. `ringline/tests/send_sigpipe.rs`
   now draws `EPIPE` from the socket by sending to a peer that reset the
   connection, since a send after `shutdown_write` no longer reaches the
-  socket; on macOS it dies of SIGPIPE with `SO_NOSIGPIPE` removed. The
-  io_uring run is in the PR.
+  socket; on macOS it dies of SIGPIPE with `SO_NOSIGPIPE` removed. On
+  Linux 6.12.116 (SystemsLab run 01a25358-8e91-711a-6e6a-c1215155694f, at
+  65295ebd) the io_uring lib suite (1187) and integration tests (183), the
+  force-mio lib and integration tests (1067) and clippy on both backends
+  passed; with `ringline/src` at the parent of the fix the new test fails
+  on io_uring (`["ok" x4, "BrokenPipe without EPIPE" x3, "timed out"]`).
 - **L7** `fail_recv` overwrites a stored receive error that an earlier
   generation's reader has not taken (`runtime/mod.rs:865–871`), and
   `take_recv_error` compares generations (`:876–888`), so a late reader of
