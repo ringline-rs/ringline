@@ -31,6 +31,7 @@ impl PoolSlots {
     }
 
     /// The slots, in the entry's order.
+    #[cfg(test)]
     pub fn as_slice(&self) -> &[u16] {
         &self.slots[..self.len as usize]
     }
