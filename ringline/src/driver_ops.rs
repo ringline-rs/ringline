@@ -219,10 +219,10 @@ pub(crate) trait DriverOps<'a> {
         timeout: Option<std::time::Duration>,
     ) -> Result<ConnId, crate::error::Error>;
 
-    /// Start an outbound Unix-domain connect to `path`.
+    /// Start an outbound Unix-domain connect to `addr`.
     fn start_connect_unix(
         &mut self,
-        path: &std::path::Path,
+        addr: &crate::backend::UnixAddr,
         timeout: Option<std::time::Duration>,
     ) -> Result<ConnId, crate::error::Error>;
 

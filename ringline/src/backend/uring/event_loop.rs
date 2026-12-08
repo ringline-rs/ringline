@@ -1991,10 +1991,6 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 self.handle_recv_msg_udp(ud, result, flags)
             }
             OpTag::SendMsgUdp => self.handle_send_msg_udp(ud, result),
-            OpTag::RecvUdp => {
-                self.driver.note_udp_recv_cqe(ud.conn_index(), flags);
-                self.handle_recv_udp(ud, result, flags)
-            }
             OpTag::SendUdp => self.handle_send_udp(ud, result),
             OpTag::NvmeCmd => self.handle_nvme_cmd(ud, result),
             OpTag::FileClose => self.handle_file_close(ud),
@@ -3974,29 +3970,10 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                     continue;
                 }
             }
-            let addrlen = match self.driver.connections.get(ci).map(|c| &c.peer_addr) {
-                Some(Some(crate::connection::PeerAddr::Unix(path))) => {
-                    crate::backend::unix_path_to_sockaddr(
-                        path,
-                        &mut self.driver.connect_addrs[ci as usize],
-                    )
-                    .ok()
-                }
-                Some(Some(crate::connection::PeerAddr::Tcp(addr))) => {
-                    Some(crate::backend::socket_addr_to_sockaddr(
-                        *addr,
-                        &mut self.driver.connect_addrs[ci as usize],
-                    ))
-                }
-                _ => None,
-            };
-            let Some(addrlen) = addrlen else {
-                // Not reached: the start functions set the peer address, and
-                // a Unix path fitted when the connect was set up. Leave the
-                // connect to its deadline.
-                self.driver.connect_retries.swap_remove(i);
-                continue;
-            };
+            // The start function filled `connect_addrs[ci]` and
+            // `push_connect` recorded its length; neither changes until the
+            // slot is released.
+            let addrlen = self.driver.connect_addr_lens[ci as usize];
             let pushed = self.driver.ring.submit_connect(
                 ci,
                 entry.generation,
@@ -4143,8 +4120,8 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             // carries no buffer on mainline, since `io_recvmsg` recycles the
             // selected buffer before `io_recv_finish` (`io_kbuf_recycle`,
             // then `io_put_kbuf` finds no buffer flag). A buffer reported
-            // anyway is returned here, as `handle_recv_udp` does, so that no
-            // completion can shrink the socket's ring.
+            // anyway is returned here, so that no completion can shrink the
+            // socket's ring.
             if let Some(bid) = cqueue::buffer_select(flags) {
                 self.driver.udp_provided_bufs[idx].on_handout();
                 self.driver.udp_pending_replenish.push((udp_index, bid));
@@ -4314,134 +4291,13 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     }
 
     /// Handle a CQE for a `Send` issued on a connected UDP socket (the
-    /// `RecvMsgUdp` fast-path counterpart). Same bookkeeping as
+    /// fast path beside `SendMsgUdp`). Same bookkeeping as
     /// `handle_send_msg_udp`: release the pool slot and per-socket send
     /// slot, wake any task awaiting `send_ready`.
     fn handle_send_udp(&mut self, ud: UserData, result: i32) {
         // Send completion bookkeeping is identical to the sendmsg path —
         // only the SQE opcode differed. Delegate.
         self.handle_send_msg_udp(ud, result);
-    }
-
-    /// Handle a multishot `Recv` CQE for a connected UDP socket. The buffer
-    /// contains only the payload (no `io_uring_recvmsg_out` header / sockaddr,
-    /// since we used `IORING_OP_RECV` rather than `RECVMSG`). The peer is
-    /// known from `UdpSocketState::connected_peer`.
-    fn handle_recv_udp(&mut self, ud: UserData, result: i32, flags: u32) {
-        let batch_recv_at = self.driver.udp_batch_recv_at;
-        let udp_index = ud.conn_index();
-        let idx = udp_index as usize;
-        let has_more = cqueue::more(flags);
-
-        if idx >= self.driver.udp_sockets.len() {
-            return;
-        }
-
-        if result <= 0 {
-            // Defensive: a zero-length datagram (or an error CQE on some
-            // kernels) can still carry a selected buffer — failing to
-            // replenish its bid shrinks the UDP ring by one per occurrence
-            // until ENOBUFS (a remote peer sending empty datagrams could
-            // drain the ring entirely).
-            if let Some(bid) = cqueue::buffer_select(flags) {
-                // Count the handout so the replenish's occupancy decrement is
-                // balanced.
-                self.driver.udp_provided_bufs[idx].on_handout();
-                self.driver.udp_pending_replenish.push((udp_index, bid));
-            }
-            if result == 0 {
-                // A connected socket's `RECV` completes with 0 for a
-                // zero-length datagram (an end of the multishot, which
-                // `on_udp_recv_ended` re-arms). Deliver it as the mio backend
-                // does: one empty datagram from the peer, counted.
-                metrics::UDP.increment(metrics::udp::DATAGRAMS_RECEIVED);
-                if let Some(peer) = self.driver.udp_sockets[idx].connected_peer
-                    && idx < self.executor.udp_recv_queues.len()
-                {
-                    if self.executor.udp_recv_queues[idx].len()
-                        >= self.executor.udp_recv_queue_capacity
-                    {
-                        metrics::UDP.increment(metrics::udp::DATAGRAMS_DROPPED);
-                    } else {
-                        self.executor.udp_recv_queues[idx].push_back(
-                            crate::runtime::PendingUdpDatagram {
-                                peer,
-                                buf: crate::runtime::PendingUdpBuf::Owned(Vec::new()),
-                                recv_at: batch_recv_at,
-                                segment_size: 0,
-                                consumed: 0,
-                            },
-                        );
-                        self.executor.wake_udp_recv(udp_index);
-                    }
-                }
-            }
-            if !has_more {
-                self.driver.on_udp_recv_ended(udp_index, -result);
-            }
-            return;
-        }
-
-        // A datagram ends a run of errors (`on_udp_recv_ended`).
-        self.driver.udp_sockets[idx].recv_errors = 0;
-        let bid = match cqueue::buffer_select(flags) {
-            Some(b) => b,
-            None => {
-                if !has_more {
-                    self.driver.rearm_udp_recvmsg(udp_index);
-                }
-                return;
-            }
-        };
-        // The bid is checked out of the UDP ring; account it against occupancy so
-        // `free()` and the double-replenish tripwire stay accurate. It is
-        // replenished exactly once — queued below on a parse/drop, or when
-        // the consumer reads the queued datagram.
-        self.driver.udp_provided_bufs[idx].on_handout();
-
-        let payload_len = result as u32;
-        let buf_ptr = {
-            let udp_bufs = &self.driver.udp_provided_bufs[idx];
-            let (p, _) = udp_bufs.get_buffer(bid);
-            p
-        };
-
-        metrics::UDP.increment(metrics::udp::DATAGRAMS_RECEIVED);
-
-        let mut handed_to_queue = false;
-        if let Some(peer) = self.driver.udp_sockets[idx].connected_peer
-            && idx < self.executor.udp_recv_queues.len()
-        {
-            if self.executor.udp_recv_queues[idx].len() >= self.executor.udp_recv_queue_capacity {
-                metrics::UDP.increment(metrics::udp::DATAGRAMS_DROPPED);
-            } else {
-                self.executor.udp_recv_queues[idx].push_back(crate::runtime::PendingUdpDatagram {
-                    peer,
-                    buf: crate::runtime::PendingUdpBuf::Kernel {
-                        bid,
-                        ptr: buf_ptr,
-                        payload_len,
-                    },
-                    recv_at: batch_recv_at,
-                    // Connected sockets use the plain `recv` path with no
-                    // msghdr/control region, so the GRO segment size is not
-                    // seen: with `udp_gro` the kernel still coalesces, and the
-                    // coalesced payload reaches the receiver as one datagram.
-                    segment_size: 0,
-                    consumed: 0,
-                });
-                handed_to_queue = true;
-                self.executor.wake_udp_recv(udp_index);
-            }
-        }
-
-        if !handed_to_queue {
-            self.driver.udp_pending_replenish.push((udp_index, bid));
-        }
-
-        if !has_more {
-            self.driver.rearm_udp_recvmsg(udp_index);
-        }
     }
 
     fn handle_nvme_cmd(&mut self, ud: UserData, result: i32) {
@@ -6073,8 +5929,7 @@ mod tests {
     }
 
     /// An error completion of a UDP multishot `recvmsg` that reports a
-    /// selected buffer returns the buffer to the socket's ring (PL2), as
-    /// `handle_recv_udp` does for a connected socket.
+    /// selected buffer returns the buffer to the socket's ring (PL2).
     #[test]
     fn a_recvmsg_udp_error_returns_its_buffer() {
         let mut cfg = test_config();
@@ -6184,20 +6039,37 @@ mod tests {
     }
 
     /// A loop with one UDP socket connected to a peer, and the user_data of
-    /// the multishot `RECV` that a connected socket arms.
+    /// its multishot receive.
     fn udp_connected_loop() -> (AsyncEventLoop<NoopHandler>, u64) {
         let mut cfg = test_config();
         cfg.udp_bind = vec!["127.0.0.1:0".parse().unwrap()];
         cfg.udp_connect_peers = vec![Some("127.0.0.1:9".parse().unwrap())];
         let el = make_test_loop_with_config(cfg);
         assert!(el.driver.udp_sockets[0].connected_peer.is_some());
-        (el, UserData::encode(OpTag::RecvUdp, 0, 0).raw())
+        (el, UserData::encode(OpTag::RecvMsgUdp, 0, 0).raw())
     }
 
-    /// A connected socket's multishot `RECV` ends with a result of 0 on a
-    /// zero-length datagram. That re-arms at once and ends a run of errors.
+    /// A connected socket's receive is a multishot `recvmsg`, as an
+    /// unconnected socket's is, so the `UDP_GRO` segment size and
+    /// `MSG_TRUNC` reach `handle_recv_msg_udp` (F9, L11).
     #[test]
-    fn a_connected_udp_zero_length_datagram_rearms_at_once() {
+    fn a_connected_udp_socket_rearms_a_multishot_recvmsg() {
+        let (mut el, ud) = udp_connected_loop();
+        el.driver.ring.last_pushed = None;
+        el.driver.rearm_udp_recvmsg(0);
+        let sqe = el.driver.ring.last_pushed.expect("a receive was pushed");
+        assert_eq!(sqe.user_data, ud);
+        assert!(
+            matches!(sqe.op, crate::backend::uring::sqe::Op::RecvMsgMulti { .. }),
+            "{:?}",
+            sqe.op
+        );
+    }
+
+    /// An end of the multishot with no errno re-arms at once and ends a run
+    /// of errors.
+    #[test]
+    fn a_udp_recv_end_without_an_errno_rearms_at_once() {
         let (mut el, ud) = udp_connected_loop();
         for _ in 0..crate::backend::udp_drain::MAX_DRAIN_ERRORS {
             assert!(end_udp_recv(&mut el, ud, libc::ECONNREFUSED));
@@ -6205,46 +6077,6 @@ mod tests {
         assert!(end_udp_recv(&mut el, ud, 0));
         assert!(el.driver.udp_sockets[0].rearm_at.is_none());
         assert_eq!(el.driver.udp_sockets[0].recv_errors, 0);
-    }
-
-    /// A connected socket's multishot `RECV` completes with 0 for a
-    /// zero-length datagram. The datagram is queued from the peer, and the
-    /// receive re-arms.
-    #[test]
-    fn a_connected_udp_zero_length_datagram_is_queued() {
-        let (mut el, ud) = udp_connected_loop();
-        let peer = el.driver.udp_sockets[0].connected_peer.unwrap();
-        assert!(el.executor.udp_recv_queues[0].is_empty());
-        el.driver.ring.last_pushed = None;
-        el.test_dispatch_cqe(ud, 0, 0);
-        assert_eq!(el.executor.udp_recv_queues[0].len(), 1);
-        let d = &el.executor.udp_recv_queues[0][0];
-        assert_eq!(d.peer, peer);
-        assert!(d.data().is_empty());
-        assert!(
-            el.driver
-                .ring
-                .last_pushed
-                .is_some_and(|sqe| sqe.user_data == ud),
-            "the receive re-arms"
-        );
-    }
-
-    /// A datagram on a connected socket's multishot `RECV` resets the run
-    /// of ends, as on the `RECVMSG` path.
-    #[test]
-    fn a_connected_udp_datagram_resets_the_run_of_ends() {
-        let (mut el, ud) = udp_connected_loop();
-        let n = crate::backend::udp_drain::MAX_DRAIN_ERRORS - 1;
-        for _ in 0..n {
-            assert!(end_udp_recv(&mut el, ud, libc::ECONNREFUSED));
-        }
-        // IORING_CQE_F_BUFFER with bid 3 and IORING_CQE_F_MORE.
-        el.test_dispatch_cqe(ud, 10, 1 | 2 | (3 << 16));
-        assert_eq!(el.driver.udp_sockets[0].recv_errors, 0);
-        for i in 0..n {
-            assert!(end_udp_recv(&mut el, ud, libc::ECONNREFUSED), "end {i}");
-        }
     }
 
     /// The user_data of the send `udp_send_to` pushed last.
@@ -14767,26 +14599,46 @@ mod tests {
     /// Mark `conn_index` as a Unix connect to `path`, as `start_connect_unix`
     /// leaves it.
     fn make_unix_connect(el: &mut AsyncEventLoop<NoopHandler>, conn_index: u32, path: &str) {
-        let path = std::path::PathBuf::from(path);
-        crate::backend::unix_path_to_sockaddr(
-            &path,
-            &mut el.driver.connect_addrs[conn_index as usize],
-        )
-        .unwrap();
-        el.driver.connections.get_mut(conn_index).unwrap().peer_addr =
-            Some(crate::connection::PeerAddr::Unix(path));
+        let addr = crate::backend::UnixAddr::Path(std::path::PathBuf::from(path));
+        make_unix_connect_to(el, conn_index, &addr);
+    }
+
+    /// Mark `conn_index` as a Unix connect to `addr` (a path or an abstract
+    /// name), as `start_connect_unix` leaves it.
+    fn make_unix_connect_to(
+        el: &mut AsyncEventLoop<NoopHandler>,
+        conn_index: u32,
+        addr: &crate::backend::UnixAddr,
+    ) {
+        el.driver.connect_addr_lens[conn_index as usize] = addr
+            .to_sockaddr(&mut el.driver.connect_addrs[conn_index as usize])
+            .unwrap();
+        el.driver.connections.get_mut(conn_index).unwrap().peer_addr = Some(addr.peer_addr());
     }
 
     /// A Unix connect with a timeout that a full backlog refuses with EAGAIN
     /// is not resolved: it is scheduled for a resubmit that bounds the
     /// worker's wait, and once due the drain pushes a Connect for the same
-    /// slot and generation. A second EAGAIN doubles the wait (L17.1).
+    /// slot and generation, with the address's length, for a path and for an
+    /// abstract name. A second EAGAIN doubles the wait (L17.1).
     #[test]
     fn a_unix_connect_with_a_timeout_retries_eagain() {
+        use crate::backend::UnixAddr;
+        for addr in [
+            UnixAddr::Path(std::path::PathBuf::from("/tmp/ringline-l17.sock")),
+            UnixAddr::Abstract(b"ringline-l17\0abstract".to_vec()),
+        ] {
+            unix_connect_with_a_timeout_retries_eagain(&addr);
+        }
+    }
+
+    fn unix_connect_with_a_timeout_retries_eagain(addr: &crate::backend::UnixAddr) {
         use crate::backend::uring::driver::PUSH_RETRY_BACKOFF_MIN;
         let mut el = make_test_loop();
         let (conn_index, generation) = connecting_slot(&mut el);
-        make_unix_connect(&mut el, conn_index, "/tmp/ringline-l17.sock");
+        make_unix_connect_to(&mut el, conn_index, addr);
+        let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        let expected_len = addr.to_sockaddr(&mut storage).unwrap();
         arm_connect_deadline(&mut el, conn_index, std::time::Duration::from_secs(60));
         let ud = UserData::encode(OpTag::Connect, conn_index, generation);
 
@@ -14808,10 +14660,19 @@ mod tests {
         el.driver.ring.last_pushed = None;
         el.retry_connects(before);
         assert!(el.driver.ring.last_pushed.is_none());
-        // Due: the Connect is resubmitted under the same user_data.
+        // Due: the Connect is resubmitted under the same user_data and
+        // with the address's length.
         el.retry_connects(due);
         let pushed = el.driver.ring.last_pushed.expect("a Connect was pushed");
         assert_eq!(pushed.user_data, ud.raw());
+        assert!(
+            matches!(
+                pushed.op,
+                crate::backend::uring::sqe::Op::Connect { addrlen, .. } if addrlen == expected_len
+            ),
+            "{addr:?}: expected addrlen {expected_len}, got {:?}",
+            pushed.op
+        );
         assert!(el.driver.connect_retries[0].next_at.is_none());
 
         // A second EAGAIN waits twice as long.
@@ -14897,15 +14758,46 @@ mod tests {
     }
 
     /// The targets the refused-push tests start: a TCP connect to a local
-    /// listener, a TLS connect to the same listener, and a Unix connect to a
-    /// path. The connect never runs, since
-    /// no test here submits the ring.
+    /// listener, a TLS connect to the same listener, a Unix connect to a
+    /// path, and a Unix connect to an abstract name. The connect never runs,
+    /// since no test here submits the ring.
     enum PushTarget {
         Tcp(std::net::SocketAddr),
         /// A TCP connect that sets up TLS client state first
         /// (`start_connect_tls`); needs a loop from `make_push_loop`.
         Tls(std::net::SocketAddr),
         Unix(std::path::PathBuf),
+        UnixAbstract(Vec<u8>),
+    }
+
+    /// The address length a Connect for `target` must carry, computed apart
+    /// from the driver.
+    fn push_target_addrlen(target: &PushTarget) -> libc::socklen_t {
+        let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        match target {
+            PushTarget::Tcp(addr) | PushTarget::Tls(addr) => {
+                crate::backend::sockaddr::socket_addr_to_sockaddr(*addr, &mut storage)
+            }
+            PushTarget::Unix(path) => crate::backend::UnixAddr::Path(path.clone())
+                .to_sockaddr(&mut storage)
+                .unwrap(),
+            PushTarget::UnixAbstract(name) => crate::backend::UnixAddr::Abstract(name.clone())
+                .to_sockaddr(&mut storage)
+                .unwrap(),
+        }
+    }
+
+    /// Assert that `sqe` is a Connect whose address length is `target`'s.
+    fn assert_connect_addrlen(sqe: &crate::backend::uring::sqe::Sqe, target: &PushTarget) {
+        let expected = push_target_addrlen(target);
+        assert!(
+            matches!(
+                sqe.op,
+                crate::backend::uring::sqe::Op::Connect { addrlen, .. } if addrlen == expected
+            ),
+            "expected a Connect with addrlen {expected}, got {:?}",
+            sqe.op
+        );
     }
 
     /// A test loop for `target`: one with a TLS client config when the target
@@ -14929,10 +14821,11 @@ mod tests {
         }
     }
 
-    fn push_targets(listener: &std::net::TcpListener) -> [PushTarget; 2] {
+    fn push_targets(listener: &std::net::TcpListener) -> [PushTarget; 3] {
         [
             PushTarget::Tcp(listener.local_addr().unwrap()),
             PushTarget::Unix(std::path::PathBuf::from("/tmp/ringline-39.sock")),
+            PushTarget::UnixAbstract(b"ringline-39\0abstract".to_vec()),
         ]
     }
 
@@ -14947,7 +14840,12 @@ mod tests {
         let token = match target {
             PushTarget::Tcp(addr) => ctx.start_connect(*addr, timeout),
             PushTarget::Tls(addr) => ctx.start_connect_tls(*addr, "localhost", timeout),
-            PushTarget::Unix(path) => ctx.start_connect_unix(path, timeout),
+            PushTarget::Unix(path) => {
+                ctx.start_connect_unix(&crate::backend::UnixAddr::Path(path.clone()), timeout)
+            }
+            PushTarget::UnixAbstract(name) => {
+                ctx.start_connect_unix(&crate::backend::UnixAddr::Abstract(name.clone()), timeout)
+            }
         }?;
         // A plaintext target is marked direct, as `ConnectFuture::submit`
         // does; a TLS one is not.
@@ -15009,11 +14907,13 @@ mod tests {
             let again = el.driver.connect_retries[0].next_at.expect("rescheduled");
             assert!(again >= due + 2 * PUSH_RETRY_BACKOFF_MIN);
 
-            // Due, and taken: the Connect is in the kernel.
+            // Due, and taken: the Connect is in the kernel, with the
+            // target's address length.
             el.retry_connects(again);
             let pushed = el.driver.ring.last_pushed.expect("a Connect was pushed");
             let ud = UserData::encode(OpTag::Connect, ci, token.generation);
             assert_eq!(pushed.user_data, ud.raw());
+            assert_connect_addrlen(&pushed, &target);
             assert!(el.driver.connect_retries[0].next_at.is_none());
 
             // Its completion connects it, and the entry is dropped.
