@@ -35,7 +35,7 @@ cd /home/anvil
   echo "== WITH fix =="
   cargo nextest run -p ringline --locked --test send_after_shutdown_write --test batch_admitted --test send_sigpipe --test abort --test echo 2>&1 | tail -25
   echo "== WITHOUT fix (src reverted to the parent of the fix) =="
-  git checkout -q HEAD~1 -- ringline/src
+  git checkout -q 36a934fe~1 -- ringline/src
   cargo nextest run -p ringline --locked --test send_after_shutdown_write 2>&1 | tail -15
   git checkout -q HEAD -- ringline/src
   echo "== clippy io_uring =="
