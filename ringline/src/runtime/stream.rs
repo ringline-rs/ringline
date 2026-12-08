@@ -14,6 +14,25 @@
 //! (connection task or standalone task). They access the thread-local driver
 //! via [`with_state`] and will panic if called from an external runtime.
 //!
+//! # Errors and flush
+//!
+//! Reads: `poll_read` and `poll_fill_buf` deliver buffered bytes first. With
+//! nothing buffered, a clean end of the stream (a peer FIN or close_notify,
+//! or a local close) resolves `Ok(0)` or an empty slice. A receive that
+//! failed (a reset, an I/O error, the accumulator cap, a TLS record the
+//! engine could not process) resolves `Err` with the recorded error, once;
+//! later reads resolve `Ok(0)`. A stream whose connection slot has been
+//! reused resolves `Ok(0)`.
+//!
+//! Writes: `poll_write` never returns `Pending`. It copies at most one send
+//! pool slot (`send_copy_slot_size`) per call and returns the length copied.
+//! When the pool is exhausted on io_uring it returns an `Err`; on mio the send
+//! queue is unbounded. A write after `poll_close` is accepted and is not
+//! sent on a shut-down connection (the send fails). `poll_flush` resolves
+//! when every send this stream has queued has completed (the kernel took the
+//! bytes), and returns the error of the last send if it failed.
+//! `poll_close` shuts down the write half and does not wait for queued sends.
+//!
 //! # Waker note
 //!
 //! Wakeups are driven by the internal waiter-flag system (`recv_waiters`), which
@@ -24,11 +43,12 @@
 
 use bytes::{Buf, Bytes};
 use futures_io::{AsyncBufRead, AsyncRead, AsyncWrite};
+use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use super::io::{Connection, SendHalf, park_recv, with_state};
+use super::io::{Connection, SendCompletion, SendHalf, park_recv, with_state};
 use super::waker::pending;
 
 /// Wraps a [`Connection`] and implements [`AsyncRead`], [`AsyncWrite`], and
@@ -51,6 +71,10 @@ pub struct ConnStream {
     /// Held until fully consumed, then dropped so new data flows from
     /// the accumulator on the next `poll_fill_buf`.
     fill_buf: Option<Bytes>,
+    /// Completion of the most recent `poll_write`'s send. Sends on one
+    /// connection complete in order, so it settling means every earlier
+    /// write has settled; `poll_flush` waits on it.
+    last_send: Option<SendCompletion>,
 }
 
 impl ConnStream {
@@ -60,6 +84,7 @@ impl ConnStream {
             conn,
             write_closed: false,
             fill_buf: None,
+            last_send: None,
         }
     }
 
@@ -134,7 +159,10 @@ impl AsyncRead for ConnStream {
             }
 
             if Self::is_recv_closed(driver, conn_index) {
-                return Poll::Ready(Ok(0));
+                return Poll::Ready(match executor.take_recv_error(conn_index, generation) {
+                    Some(error) => Err(error),
+                    None => Ok(0),
+                });
             }
 
             park_recv(driver, executor, conn_index, None);
@@ -161,15 +189,18 @@ impl AsyncBufRead for ConnStream {
         let frozen = with_state(|driver, executor| {
             // Stale stream (slot reused) — report EOF; see poll_read.
             if driver.connections.generation(conn_index) != generation {
-                return Ok(None);
+                return Ok(Ok(None));
             }
             let data = driver.accumulators.data(conn_index);
             if !data.is_empty() {
-                return Ok(Some(driver.accumulators.take_frozen(conn_index)));
+                return Ok(Ok(Some(driver.accumulators.take_frozen(conn_index))));
             }
 
             if Self::is_recv_closed(driver, conn_index) {
-                return Ok(None); // EOF
+                return match executor.take_recv_error(conn_index, generation) {
+                    Some(error) => Ok(Err(error)),
+                    None => Ok(Ok(None)), // EOF
+                };
             }
 
             park_recv(driver, executor, conn_index, None);
@@ -178,11 +209,12 @@ impl AsyncBufRead for ConnStream {
 
         match frozen {
             Err(()) => pending(cx),
-            Ok(None) => {
+            Ok(Err(error)) => Poll::Ready(Err(error)),
+            Ok(Ok(None)) => {
                 // EOF — return empty slice.
                 Poll::Ready(Ok(&[]))
             }
-            Ok(Some(bytes)) => {
+            Ok(Ok(Some(bytes))) => {
                 this.fill_buf = Some(bytes);
                 Poll::Ready(Ok(this.fill_buf.as_ref().unwrap().as_ref()))
             }
@@ -202,7 +234,7 @@ impl AsyncBufRead for ConnStream {
 
 impl AsyncWrite for ConnStream {
     fn poll_write(
-        self: Pin<&mut Self>,
+        mut self: Pin<&mut Self>,
         _cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
@@ -217,14 +249,28 @@ impl AsyncWrite for ConnStream {
         let max_len = with_state(|driver, _| driver.send_copy_pool.slot_size() as usize);
         let write_len = buf.len().min(max_len);
 
-        // The completion is dropped: the bytes still go out, and a write
-        // does not wait for them.
-        Poll::Ready(ctx.send(&buf[..write_len]).map(|_| write_len))
+        // A write does not wait for its send; `poll_flush` does, through
+        // the completion kept here.
+        match ctx.send(&buf[..write_len]) {
+            Ok(completion) => {
+                self.last_send = Some(completion);
+                Poll::Ready(Ok(write_len))
+            }
+            Err(e) => Poll::Ready(Err(e)),
+        }
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        // io_uring submits SQEs directly; no userspace buffer to flush.
-        Poll::Ready(Ok(()))
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let Some(completion) = self.last_send.as_mut() else {
+            return Poll::Ready(Ok(()));
+        };
+        match Pin::new(completion).poll(cx) {
+            Poll::Ready(result) => {
+                self.last_send = None;
+                Poll::Ready(result.map(|_| ()))
+            }
+            Poll::Pending => Poll::Pending,
+        }
     }
 
     fn poll_close(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {

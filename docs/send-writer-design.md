@@ -312,7 +312,10 @@ A `send_with` inside a `with_data` closure reaches the driver from inside
 that closure's `with_state`, as `send` already does in the
 documented split-echo pattern (`Connection::split`). Whether that nesting
 is sound under Rust's aliasing rules has not been checked; `send_with`
-nests the same way.
+nests the same way. The UDP equivalent, `send_to` inside `with_datagram`,
+has a test that the receive buffer is unchanged afterwards
+(`udp_send_to_inside_with_datagram_does_not_alias_the_receive_buffer`); it
+shows no visible corruption and does not settle the aliasing question.
 
 ### Commit
 

@@ -1,0 +1,50 @@
+# Build and run the RINGLINE-28 tests on the io_uring backend (Linux, 6.12).
+# Set `branch` to the pushed task branch before submitting.
+name = "ringline conn-stream errors, io_uring"
+
+[params]
+branch = "task/ringline-28"
+repo   = "https://github.com/brayniac/ringline"
+
+[[jobs]]
+name = "test"
+tags = ["validation"]
+
+[[jobs.steps]]
+type = "anvil-vm"
+shape = "z4.c"
+image = "debian-13-6.12"
+slots = 1
+memory_gib = 8
+ports = 0
+gpu = false
+payload_timeout = 3600
+artifacts = ["/home/anvil/test.log"]
+upload = true
+payload = '''
+set -uo pipefail
+cat /etc/anvil-instance.json 2>/dev/null; echo
+rustc -V 2>/dev/null; uname -r
+# nextest runs one process per test; each ring charges RLIMIT_MEMLOCK.
+sudo prlimit --pid $$ --memlock=unlimited:unlimited || true
+ulimit -n 65536 || true
+ulimit -l
+cd /home/anvil
+{
+  git clone -q {repo} src && git -C src checkout -q {branch}
+  cd src && git log --oneline -1
+  cargo nextest run -p ringline --test stream_echo --test udp --locked
+  cargo nextest run -p ringline --lib fail_recv --locked
+  cargo clippy -p ringline --all-targets --locked -- -D warnings
+} 2>&1 | tee /home/anvil/test.log
+rc=${PIPESTATUS[0]}
+echo "test_status=$rc" | tee -a /home/anvil/test.log
+exit 0
+'''
+
+[[jobs.steps]]
+type = "shell"
+command = '''
+grep -q "test_status=0" test.log || { echo "tests failed"; exit 1; }
+echo ok
+'''

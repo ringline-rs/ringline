@@ -653,6 +653,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- `ConnStream` reports a failed receive. With nothing buffered, `poll_read`
+  and `poll_fill_buf` return the recorded error (a reset reads
+  `Err(ConnectionReset)`) once, where they returned `Ok(0)` or an empty
+  slice; a FIN still reads `Ok(0)`. `poll_flush` waits until the stream's
+  last write has been sent, and returns that send's error, where it returned
+  `Ready(Ok(()))` at once. The module doc states the behaviour.
+
 - **Breaking:** `Backend` is now `#[non_exhaustive]`. An exhaustive `match`
   on it outside ringline must add a wildcard arm. No variant was added.
 

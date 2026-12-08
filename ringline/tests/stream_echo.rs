@@ -411,3 +411,190 @@ fn stream_large_payload() {
         h.join().unwrap().unwrap();
     }
 }
+
+// ── Error and flush behaviour (L1, D3) ───────────────────────────────
+
+use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+
+static READ_OUTCOME: Mutex<Option<String>> = Mutex::new(None);
+static FILL_OUTCOME: Mutex<Option<String>> = Mutex::new(None);
+static FLUSHED: AtomicBool = AtomicBool::new(false);
+
+struct ReadOnce;
+
+impl AsyncEventHandler for ReadOnce {
+    fn on_accept(&self, conn: Connection) -> impl Future<Output = ()> + 'static {
+        async move {
+            let mut stream = ConnStream::new(conn);
+            let mut buf = [0u8; 16];
+            let out = match stream.read(&mut buf).await {
+                Ok(n) => format!("Ok({n})"),
+                Err(e) => format!("Err({:?})", e.kind()),
+            };
+            *READ_OUTCOME.lock().unwrap() = Some(out);
+        }
+    }
+    fn create_for_worker(_id: usize) -> Self {
+        ReadOnce
+    }
+}
+
+struct FillOnce;
+
+impl AsyncEventHandler for FillOnce {
+    fn on_accept(&self, conn: Connection) -> impl Future<Output = ()> + 'static {
+        async move {
+            let mut stream = ConnStream::new(conn);
+            let out = match futures_util::AsyncBufReadExt::fill_buf(&mut stream).await {
+                Ok(b) => format!("Ok({})", b.len()),
+                Err(e) => format!("Err({:?})", e.kind()),
+            };
+            *FILL_OUTCOME.lock().unwrap() = Some(out);
+        }
+    }
+    fn create_for_worker(_id: usize) -> Self {
+        FillOnce
+    }
+}
+
+struct WriteFlush;
+
+impl AsyncEventHandler for WriteFlush {
+    fn on_accept(&self, conn: Connection) -> impl Future<Output = ()> + 'static {
+        async move {
+            let mut stream = ConnStream::new(conn);
+            // 3.2 MB: more than the socket buffers on both ends hold while
+            // the peer is not reading.
+            let big = vec![0x5Au8; 200 * 16384];
+            // The probe connection of wait_for_server fails here; ignore it.
+            if stream.write_all(&big).await.is_err() || stream.flush().await.is_err() {
+                return;
+            }
+            FLUSHED.store(true, Ordering::SeqCst);
+            // Keep the connection until the peer closes.
+            let mut b = [0u8; 1];
+            let _ = stream.read(&mut b).await;
+        }
+    }
+    fn create_for_worker(_id: usize) -> Self {
+        WriteFlush
+    }
+}
+
+fn reset_client(addr: &str) {
+    let client = TcpStream::connect(addr).unwrap();
+    let linger = libc::linger {
+        l_onoff: 1,
+        l_linger: 0,
+    };
+    // SAFETY: a valid socket and a `linger` of the size passed.
+    let rc = unsafe {
+        libc::setsockopt(
+            std::os::fd::AsRawFd::as_raw_fd(&client),
+            libc::SOL_SOCKET,
+            libc::SO_LINGER,
+            (&linger as *const libc::linger).cast(),
+            std::mem::size_of::<libc::linger>() as libc::socklen_t,
+        )
+    };
+    assert_eq!(rc, 0, "SO_LINGER");
+    drop(client);
+}
+
+fn wait_outcome(slot: &Mutex<Option<String>>) -> String {
+    for _ in 0..500 {
+        if let Some(s) = slot.lock().unwrap().clone() {
+            return s;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("handler did not record an outcome");
+}
+
+#[test]
+fn stream_poll_read_returns_reset_error() {
+    let (shutdown, handles) = RinglineBuilder::new(test_config())
+        .bind("127.0.0.1:0".parse().unwrap())
+        .launch::<ReadOnce>()
+        .unwrap();
+    let addr = shutdown.bound_addr().expect("bound address").to_string();
+    wait_for_server(&addr);
+    // wait_for_server's own probe connection closes cleanly and may be the
+    // connection the handler records; clear it, then reset a fresh one.
+    std::thread::sleep(Duration::from_millis(200));
+    *READ_OUTCOME.lock().unwrap() = None;
+    reset_client(&addr);
+    let out = wait_outcome(&READ_OUTCOME);
+    assert_eq!(out, "Err(ConnectionReset)");
+    shutdown.shutdown();
+    for h in handles {
+        h.join().unwrap().unwrap();
+    }
+}
+
+#[test]
+fn stream_poll_fill_buf_returns_reset_error() {
+    let (shutdown, handles) = RinglineBuilder::new(test_config())
+        .bind("127.0.0.1:0".parse().unwrap())
+        .launch::<FillOnce>()
+        .unwrap();
+    let addr = shutdown.bound_addr().expect("bound address").to_string();
+    wait_for_server(&addr);
+    std::thread::sleep(Duration::from_millis(200));
+    *FILL_OUTCOME.lock().unwrap() = None;
+    reset_client(&addr);
+    let out = wait_outcome(&FILL_OUTCOME);
+    assert_eq!(out, "Err(ConnectionReset)");
+    shutdown.shutdown();
+    for h in handles {
+        h.join().unwrap().unwrap();
+    }
+}
+
+#[test]
+fn stream_flush_waits_for_queued_sends() {
+    let (shutdown, handles) = RinglineBuilder::new(
+        test_config_builder()
+            .send_pool(256, 16384)
+            .build()
+            .expect("valid config"),
+    )
+    .bind("127.0.0.1:0".parse().unwrap())
+    .launch::<WriteFlush>()
+    .unwrap();
+    let addr = shutdown.bound_addr().expect("bound address").to_string();
+    wait_for_server(&addr);
+    std::thread::sleep(Duration::from_millis(200));
+    FLUSHED.store(false, Ordering::SeqCst);
+
+    let mut client = TcpStream::connect(&addr).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    // Not reading: the queued sends cannot all complete.
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        !FLUSHED.load(Ordering::SeqCst),
+        "flush resolved while the peer had not read the queued bytes"
+    );
+    let mut total = 0usize;
+    let mut buf = vec![0u8; 65536];
+    while total < 200 * 16384 {
+        let n = client.read(&mut buf).unwrap();
+        assert!(n > 0, "early EOF at {total}");
+        total += n;
+    }
+    for _ in 0..200 {
+        if FLUSHED.load(Ordering::SeqCst) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(FLUSHED.load(Ordering::SeqCst), "flush never resolved");
+    drop(client);
+    shutdown.shutdown();
+    for h in handles {
+        h.join().unwrap().unwrap();
+    }
+}
