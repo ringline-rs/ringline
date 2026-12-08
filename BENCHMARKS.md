@@ -197,10 +197,10 @@ arms is not known.
 
 **The closed-loop order is a saturation effect.** ringline arms a connection's
 receive in the same submission as the response it sends, so the receive finds
-the socket empty. The kernel arms a poll and completes the receive later from
-DEFER_TASKRUN task work (`__io_arm_poll_handler`, `io_queue_async`,
-`__io_run_local_work`; perf run `01a1bee6`). The multishot receive that #699
-replaced shows the same poll arm and task work in that profile. That profile
+the socket empty. The profile of perf run `01a1bee6` shows the receive being
+armed as a poll and completing later from DEFER_TASKRUN task work. The
+multishot receive that #699 replaced shows the same poll arm and task work in
+that profile. That profile
 also shows tokio-uring's reads completing inline, with no poll arm. The likely
 reason, not measured directly, is that tokio-uring submits its read one loop
 iteration later, when at saturation the next request has usually arrived.
@@ -230,9 +230,9 @@ reps per open-loop rate, all three arms interleaved):
 | 400,000 offered | 25.37 [25.06–25.76] | 25.63 [25.38–26.12] | 30.30 [29.45–30.48] |
 | 550,000 offered | 22.06 [21.80–22.33] | 22.26 [22.13–22.32] | 23.13 [22.68–23.22] |
 
-In closed loop the option cuts `__io_run_local_work` from 15.8% to 0.7% of
-server samples (inclusive), and `__io_arm_poll_handler` no longer appears in
-the profile. Below saturation the receive still finds the socket empty: the
+In closed loop the option cuts the samples spent in DEFER_TASKRUN task-work
+processing from 15.8% to 0.7% of server samples (inclusive), and the poll arm
+no longer appears in the profile. Below saturation the receive still finds the socket empty: the
 200,000 profiles in runs `01a1c0fb` and `01a1c104` keep the poll arm and the
 task work. There the merged variant costs up to 2% more CPU per operation,
 within the run-to-run range. In run `01a1c104` it measured 34.47 µs/op against

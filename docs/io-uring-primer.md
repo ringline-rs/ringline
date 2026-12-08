@@ -252,8 +252,7 @@ the running kernel when the charge decides whether its rings fit
 (`memlock::kernel_charges_rings`). The charge goes to the user, not the
 process. The kernel adds it to what every process of that user has charged and
 compares the total with the limit of the process making the charge. A process
-with `CAP_IPC_LOCK` in the initial user namespace is not charged. The code is
-in `io_uring/rsrc.c` and `io_uring/memmap.c`, and
+with `CAP_IPC_LOCK` in the initial user namespace is not charged.
 `ringline/tests/memlock_rings.rs` checks the ring sizes against a running
 kernel. Queue depth and outstanding-operation limits therefore require an
 explicit memory budget. A thread-per-connection design can additionally

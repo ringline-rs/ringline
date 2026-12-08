@@ -5,11 +5,12 @@ the kernel behaviour that decides whether a zero-copy send can name a
 registered buffer, what ringline does about each, the settings involved, and
 the send shapes an application needs to benefit.
 
-Sources: `io_uring/net.c` and `io_uring/rsrc.c` read in the stable tree at
-the tags named; the probe's results in the table under "The probe", run in
+Sources: the kernel versions named come from kernel source read before the
+owner's 2026-12-08 rule against reading it, and are not verified by a run
+unless a measurement is cited; the probe's results in the table under "The probe", run in
 SystemsLab guests; and the measurements cited. The kernels listed "with the
 charge fix" are images patched on 2026-11-17 to charge each segment its
-length (`bv_len`), before the fix below was posted. Both remove the
+length, before the fix below was posted. Both remove the
 overcharge. The posted fix charges the whole pages a segment touches, so the
 patched images charge less for any send that does not start and end on a
 page boundary: a 4096-byte send at an offset that is not page-aligned one
@@ -21,18 +22,17 @@ why ringline probes the running kernel instead of reading its version.
 ## What a fixed-buffer send saves
 
 A zero-copy send from plain iovecs (`SENDMSG_ZC`) makes the kernel look up
-and pin the pages of each send (`zerocopy_fill_skb_from_iter`). A send that
+and pin the pages of each send. A send that
 names a registered buffer (`IORING_RECVSEND_FIXED_BUF` with `buf_index`)
 takes the pages from the buffer, which was pinned when it was registered,
-and imports the send against it (`io_import_reg_buf` for `SEND_ZC`,
-`io_import_reg_vec` for `SENDMSG_ZC`).
+and sends from them.
 
 In a cache server's GET replies, perf profiles (one run per arm at 16,000
-and 56,000 bytes) showed `zerocopy_fill_skb_from_iter` at 7.4–7.7% inclusive
+and 56,000 bytes) showed the page-pinning work of the send at 7.4–7.7% inclusive
 of the server's samples, and absent with fixed sends. At 56,000 bytes, on a
 link-bound 40 Gb/s bond, sending from a registered buffer cut server CPU per
 GB sent by 3.4% (four runs a side; a prototype of the path #987 later
-added, on a 7.3 kernel patched to charge `bv_len`). At 16,000 bytes the difference was
+added, on a 7.3 kernel patched to charge each segment its length). At 16,000 bytes the difference was
 inside the run-to-run spread.
 
 ## Kernel behaviour
@@ -41,12 +41,12 @@ inside the run-to-run spread.
 
 | Opcode | Takes `IORING_RECVSEND_FIXED_BUF` from | ringline uses it for |
 |---|---|---|
-| `SEND_ZC` | Linux 6.0 (`io_sendzc_prep`) | a send of one guard |
+| `SEND_ZC` | Linux 6.0 | a send of one guard |
 | `SENDMSG_ZC` | Linux 6.15 (6.14 refuses it with `EINVAL`) | a send of several guards |
 
 A fixed `SENDMSG_ZC` takes one `buf_index`, and every iovec must lie inside
-that registered buffer: `validate_fixed_range` returns `EFAULT` otherwise
-(reached from `io_import_reg_vec` through `io_vec_fill_bvec`). A
+that registered buffer, and the send fails with `EFAULT` otherwise (from
+kernel source, not verified by a run). A
 send whose parts lie in two regions, or that has a copy part (a copy part
 lives in ringline's send pool, which is not registered), cannot name a
 buffer.
@@ -55,8 +55,8 @@ buffer.
 
 | Kernel | Largest registered buffer |
 |---|---|
-| up to 7.1 (6.18 LTS, 7.0.y, 7.1.y included) | 1 GiB (`SZ_1G` in `io_uring/rsrc.c`) |
-| 7.2 and later | 1 TiB (`SZ_1T`, b4e41050b212 "io_uring/rsrc: raise registered buffer 1GB limit") |
+| up to 7.1 (6.18 LTS, 7.0.y, 7.1.y included) | 1 GiB |
+| 7.2 and later | 1 TiB (b4e41050b212) |
 
 None of 6.1.y (6.1.192), 6.6.y (6.6.162), 6.12.y (6.12.118), 6.18.y
 (6.18.64), 7.0.y (7.0.14) or 7.1.y (7.1.13) has the raise. A region larger than 1 GiB is refused before 7.2, so an
@@ -67,15 +67,17 @@ a send can name only one of them.
 
 From Linux 6.3 (57bebf807e2a), a registered buffer that lies inside one
 large folio (a transparent huge page or a hugetlb page) is stored as one
-bvec for the folio; from 6.12 (a8edbb424b13), a buffer spanning several
-large folios is stored as one bvec per folio. This makes registering a
+segment for the folio; from 6.12 (a8edbb424b13), a buffer spanning several
+large folios is stored as one segment per folio. This makes registering a
 buffer on huge pages much cheaper (see below), and it exposes a fault in how
 a send from such a buffer is charged to the socket.
 
-`io_sg_from_iter` adds `PAGE_ALIGN(bv_len + bv_offset)` to the skb's
-truesize, which TCP charges to `sk_wmem_queued`; for a coalesced bvec,
-`bv_offset` is the offset in the folio, not in a page. A 4 KiB send near the end of a 2 MiB page is charged about
-2 MiB. The socket's send buffer then fills after a few sends: over 10 GbE,
+On the affected kernels the charge to the socket's send buffer for a send from
+a coalesced buffer depends on the offset in the folio, not in a page (from
+kernel source). The probe measures the charge as the change in the bytes
+queued in the send buffer (`SO_MEMINFO`): a 4 KiB send near the end of a 2 MiB
+page is charged about 2 MiB. The socket's send buffer then fills after a few
+sends: over 10 GbE,
 16 KiB sends from a THP-backed registered region ran at 1.9 Gb/s instead of
 9.4. With 4 KiB pages the charge is correct.
 
@@ -87,13 +89,13 @@ truesize, which TCP charges to `sk_wmem_queued`; for a coalesced bvec,
 
 The report, with a reproducer:
 <https://lore.kernel.org/io-uring/CAC+fX10wVVSqGnfCg+aazorsCxB34sUDV-XJiBPd6R3Kuqc-7Q@mail.gmail.com/>.
-The fix, which charges `PAGE_ALIGN(bv_len + offset_in_page(bv_offset))` as
-the iovec path does, was posted on 2026-11-19 and is not merged as of
+The fix, which charges the whole pages the segment touches as the iovec path
+does, was posted on 2026-11-19 and is not merged as of
 2026-11-20:
 <https://lore.kernel.org/io-uring/20261119232935.1708458-1-thiery.louis@gmail.com/>.
 It is marked for stable.
 
-With the fix, each bvec segment is charged in whole pages, so a 20-byte
+With the fix, each segment is charged in whole pages, so a 20-byte
 header and a 7-byte trailer sent as their own guards are each charged a
 page, as the same parts are from plain iovecs.
 
@@ -101,24 +103,22 @@ page, as the same parts are from plain iovecs.
 
 Registering a buffer on 4 KiB pages stores one entry per page; a buffer on
 huge pages, coalesced, stores one per folio. A buffer that mixes page sizes
-is not coalesced (`io_check_coalesce_buffer`) and registers one entry per
+is not coalesced and registers one entry per
 4 KiB page: 262,144 per GiB, against 512 on 2 MiB pages. An application that registers a
 large region should have it entirely on huge pages, or entirely not.
 
-Up to 7.1, the accounting of a huge page (`headpage_already_acct`) scans the
-entries already registered on the ring, so each region on huge pages
-registers more slowly than the one before. From 7.2 (df0a52537c0f
-"io_uring/rsrc: add huge page accounting for registered buffers") the ring
-keeps a table of the huge pages it has charged (`hpage_acct_ref`), and the
-cost no longer grows with what the ring holds.
+Up to 7.1, each region on huge pages registers more slowly than the one
+before, because the accounting of a huge page scans the entries already
+registered on the ring. From 7.2 (df0a52537c0f) the ring keeps a table of the
+huge pages it has charged, and the cost no longer grows with what the ring
+holds. Both statements are from kernel source, not verified by a run.
 
 ### `RLIMIT_MEMLOCK`
 
 A registered buffer's pages are charged to the user's `RLIMIT_MEMLOCK` on
 each ring that registers it, unless the process holds `CAP_IPC_LOCK`. A huge
-page already charged on that ring is not charged again (`headpage_already_acct`
-up to 7.1, `hpage_acct_ref` from 7.2); a 4 KiB page is charged on every
-registration (`io_buffer_account_pin`), so registering the same memory twice
+page already charged on that ring is not charged again; a 4 KiB page is
+charged on every registration, so registering the same memory twice
 over 4 KiB pages doubles its charge. Rings themselves are charged from 6.14
 until 7.3 removed it (b59cabf9b4ac), with stable exceptions;
 `memlock::kernel_charges_rings` (`ringline/src/memlock.rs`) tests the
@@ -133,7 +133,7 @@ whether each kind of fixed send is used, for two kinds of region: one in
 base pages only, and any other. It maps two buffers, four base pages advised
 `MADV_NOHUGEPAGE` before they are touched and a 2 MiB transparent huge page,
 registers both on a ring of its own, and on loopback connections whose
-receiver does not read compares the change in `SK_MEMINFO_WMEM_QUEUED`
+receiver does not read compares the change in the bytes queued in the send buffer (`SO_MEMINFO`)
 across a 4 KiB send from plain iovecs with the same send from each buffer's
 last page as a fixed `SEND_ZC` and, when that passes, as a fixed
 `SENDMSG_ZC`. A fixed send that is charged within a page of the plain one

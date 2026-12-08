@@ -3182,8 +3182,8 @@ impl SendHalf {
         self.conn.writable()
     }
 
-    /// The socket's send buffer in bytes (`SO_SNDBUF`; on Linux the kernel's
-    /// `sk_sndbuf`, which grows with the connection while the kernel tunes
+    /// The socket's send buffer in bytes (`SO_SNDBUF`; on Linux the value the kernel
+    /// reports, which grows with the connection while the kernel tunes
     /// it). A server that sends a large reply in pieces gated on
     /// [`writable`](Self::writable) sizes each piece from it: on Linux a
     /// piece whose bytes and per-segment overhead fit in a third of the

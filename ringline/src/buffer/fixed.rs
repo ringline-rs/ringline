@@ -94,7 +94,7 @@ pub enum FixedBufferSends {
     /// page to the socket's send buffer by the send's offset in the page, up
     /// to the page's size, instead of by the bytes sent. Sending from it would
     /// exhaust the send buffer and stall the connection. Linux 6.3 and later
-    /// show this unless they carry the fix to `io_sg_from_iter`'s charge
+    /// show this unless they carry the fix to that charge
     /// (<https://lore.kernel.org/io-uring/20261119232935.1708458-1-thiery.louis@gmail.com/>).
     Overcharged,
     /// The probe could not decide, for the reason given: for example, no

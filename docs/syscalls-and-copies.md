@@ -184,7 +184,7 @@ feature so the same client code can run on either backend on one machine.
 ## Copies per request
 
 The same discipline applied to data movement. Kernel-internal copies
-(skb-to-buffer on receive, buffer-to-skb on plain sends) are outside the
+(socket-to-buffer on receive, buffer-to-socket on plain sends) are outside the
 count; zero-copy send is the exception the ZC rows note.
 
 ### Receive path

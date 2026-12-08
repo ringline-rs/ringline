@@ -738,11 +738,10 @@ impl Engine for UringEngine {
         // to stay mapped until the group is unregistered or the io_uring
         // instance is dropped. `Driver::run_shutdown` meets that. The path
         // after a failed unregister unmaps the ring while its group is still
-        // registered. That frees no memory the kernel reads. Registration pins the ring's pages
-        // (`io_pin_pages`, called from `io_uring/kbuf.c` or
-        // `io_uring/memmap.c`), and the kernel reads entries through its own
-        // mapping of those pages. The kernel unpins them only when the group
-        // is unregistered or the io_uring instance is freed. The buffers the
+        // registered. That frees no memory the kernel reads, on the premise that
+        // registration pins the ring's pages and the kernel reads entries
+        // through its own mapping of them until the group is unregistered or
+        // the io_uring instance is freed (not verified by a test). The buffers the
         // entries point at (`ProvidedBufRing::mem`) are a separate, unpinned
         // allocation that the kernel writes through the user addresses in the
         // entries; this argument does not cover them.
@@ -1816,8 +1815,7 @@ mod encode_tests {
 
     /// A receive with `poll_first` encodes as the same receive without it,
     /// plus `IORING_RECVSEND_POLL_FIRST` (bit 0) in `ioprio`, the `u16` at
-    /// byte offset 2, where the kernel's `io_recvmsg_prep` reads a receive's
-    /// flags (`sr->flags = READ_ONCE(sqe->ioprio)`).
+    /// byte offset 2, which io_uring's SQE layout uses for a receive's flags.
     #[test]
     fn a_poll_first_receive_sets_only_ioprio_bit_zero() {
         let recv = |poll_first| {

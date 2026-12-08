@@ -360,8 +360,7 @@ connection, plain or TLS:
    and purges the socket's write queue,
    so the zero-copy notifications land and the slab entries and their paired
    pool slots are released. Only errors before the protocol is reached, such
-   as `EBADF`, fail it. This is from the Linux 6.8 source (`tcp_disconnect`
-   always returns 0), not a run. A send still in the kernel is expected to
+   as `EBADF`, fail it. No run checked this. A send still in the kernel is expected to
    complete with an error, which `abort` reports as `ConnectionAborted`.
    Experiment A had none in flight at the disconnect, so this is not
    verified, and the tests below check it.
@@ -773,27 +772,27 @@ and `--stream-gate` for the gate:
   edges, so on such a connection the gate first arms a one-shot probe with its
   own tag. The probe completes at once, with `POLLOUT` only if the socket is
   writable now, so it never stays pending. When the socket is not writable,
-  `tcp_poll` sets `SOCK_NOSPACE`, and the multishot poll reports the next
-  `POLLOUT`. The gate resolves on the probe's `POLLOUT`, or else on the
+  the multishot poll reports the next `POLLOUT`. The gate resolves on the probe's `POLLOUT`, or else on the
   multishot poll's next one. On mio the gate polls with a zero timeout, then
   waits for the connection's next writable event. Its tests cover a socket
   already writable, a full socket that drains, a half-closed peer with a full
   socket, filled by a short send and filled by whole sends, an abort and a peer
   reset while waiting, and a connection whose multishot poll is already armed.
-- TCP reports `POLLOUT` when `wmem_queued` is at most two thirds of
-  `sk_sndbuf` (`sk_stream_is_writeable`), and `tcp_sendmsg` queues while
-  `wmem_queued` is below `sk_sndbuf`, checking only before it starts a new
-  segment. Both count truesize: payload plus per-segment overhead. A piece is
-  sure to go in whole when its truesize fits in a third of `sk_sndbuf`. A
-  larger piece goes in whole when the gate opens with less queued, which was
-  the case for a stalled peer's first plaintext pieces in Experiment D, and
-  never for a reader that keeps its buffer near two thirds full. Over TLS
-  with a 256 KiB buffer, a stalled peer's second 128 KiB piece waited for
-  room (Experiment E). On loopback `sk_sndbuf` grows to
-  the `tcp_wmem` maximum at the handshake, so a third is about 341 KiB at
-  1 MiB and about 85 KiB at W2's 256 KiB. Small segments add overhead: a peer
-  with a 4 KiB receive window gets about 2 KiB segments, about 61% payload
-  (derived from the kernel source, not measured). A piece that does not go in
+- Whether a piece goes in whole depends on how much is already queued in the
+  send buffer, relative to `SO_SNDBUF`. The design takes a piece of a third of
+  `SO_SNDBUF` or less as certain to go in whole, and takes `POLLOUT` to need
+  the queued bytes to fall to about two thirds of it; both thresholds were
+  derived from kernel source before the owner's 2026-12-08 rule and are not
+  verified by a run. A larger piece goes in whole when the gate opens with
+  less queued, which was the case for a stalled peer's first plaintext pieces
+  in Experiment D, and never for a reader that keeps its buffer near two
+  thirds full. Over TLS with a 256 KiB buffer, a stalled peer's second 128 KiB
+  piece waited for room (Experiment E). On loopback `SO_SNDBUF` grew to the
+  `tcp_wmem` maximum at the handshake, so a third is about 341 KiB at 1 MiB
+  and about 85 KiB at W2's 256 KiB. Small segments carry overhead that counts
+  against the buffer: a peer with a 4 KiB receive window gets about 2 KiB
+  segments, about 61% payload (derived from kernel source, not measured).
+  A piece that does not go in
   whole holds its slots until the socket takes the rest, as an ungated piece
   does. To a reader that drains, that is until it has read enough for the
   socket to take the rest; to a stalled peer, until the socket takes the
@@ -840,8 +839,8 @@ Arms, in C2's harness, N = 16, a ratio of 1, R = 32, all on D's binaries:
 Before the matrix, a calibration run on io_uring confirms h for a stalled
 3 MiB whole reply and h_p for an ungated stalled piece, from the runtime's
 free-slot count, with one to three stalled peers. It also records
-`ss -tmi` (`sk_sndbuf`, `wmem_queued`) for a stalled socket and for a drainer
-with a 4 KiB receive window, where the truesize ratio matters, and the image's
+`ss -tmi` (the send buffer size and the bytes queued in it) for a stalled socket and for a drainer
+with a 4 KiB receive window, where the ratio of payload to buffer use matters, and the image's
 `rmem_max` and `wmem_max`. W4's values of k follow from it.
 
 Workloads, four repetitions, with two extra repetitions of O0 whole:
@@ -885,7 +884,7 @@ ringline:
 - aborts by cause: admission timeout, room-wait timeout, settlement timeout,
   peer reset;
 - `/proc/net/sockstat` and `TcpExtTCPMemoryPressures` per run, so that memory
-  pressure, which shrinks `sk_sndbuf` and the gate's third with it, would show.
+  pressure, which shrinks `SO_SNDBUF` and the gate's third with it, would show.
 
 Prediction (the author's, before C1 or the rack runs it):
 
@@ -949,7 +948,7 @@ Not tested here:
   send-slab entry, of which a worker has 512 by default; how many a stalled
   peer would hold is not checked;
 - TLS, where a piece's ciphertext is copied into slots as a whole reply's is;
-- a network between server and client, where `sk_sndbuf` starts near 85 KiB
+- a network between server and client, where `SO_SNDBUF` starts near 85 KiB
   and grows with the congestion window, so pieces of 64 or 128 KiB can be
   partly sent early in a connection;
 - mio: `writable` is built and tested on it, and not run on the rack;
@@ -998,7 +997,7 @@ compile.
   half while one waits does not compile. On the branch it borrows nothing,
   and dropping the registered one of two futures left the other unwoken.
 - `SendHalf::send_buffer_size` and `Connection::send_buffer_size` return the
-  socket's `SO_SNDBUF` (the kernel's `sk_sndbuf`). It is a future on both
+  socket's `SO_SNDBUF`. It is a future on both
   backends, since on io_uring it is a round trip through the ring: it installs
   a real descriptor for the fixed file (`IORING_OP_FIXED_FD_INSTALL`), reads
   the option and closes the descriptor; on mio it reads the `TcpStream`'s. A
@@ -1114,7 +1113,7 @@ These are untested, and each is a limit of the specification as written:
   16 has its guarded sends refused, and `submit_batch_admitted` returns the
   parts so the caller can copy them. With the defaults, as few as 17 such
   connections can fill the slab;
-- a network between server and client, where `sk_sndbuf` starts near 85 KiB
+- a network between server and client, where `SO_SNDBUF` starts near 85 KiB
   and grows with the congestion window, so a piece can be partly sent early
   in a connection;
 - mio under load: `writable` is tested on mio but did not run on the rack;
@@ -1197,8 +1196,9 @@ Not asked, and followed as recommended until the owner says otherwise:
 - A progress-based stall deadline in ringline. A chain part is sent with
   `MSG_WAITALL` and completes only when all of it is in the socket
   (completion.rs:10-17). A send waiting for room is retried once a second
-  (`SEND_BACKSTOP_INTERVAL`, udriver.rs:421-423), and `POLLOUT` needs half of
-  `wmem_queued` free. A slow reader can show no progress for longer than a
+  (`SEND_BACKSTOP_INTERVAL`, udriver.rs:421-423), and `POLLOUT` can need more
+  free space in the send buffer than a send does (observed on Linux 6.1 in
+  `half-closed-send-wait-design.md`). A slow reader can show no progress for longer than a
   short deadline. A per-iteration scan over connections has cost about 25% of
   worker CPU before (uloop.rs:5037-5044).
 - A deadline on every `close()`. `half-closed-send-wait-design.md:195-200`

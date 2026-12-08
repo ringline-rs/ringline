@@ -83,7 +83,7 @@ target's client socket before the look after the idle close (see Results).
   once on 7.2; on 6.8 and 6.12 not within 5 s, and at once after the idle
   clients close.
 - `unspec` and `cancel_unspec`: at once on every kernel and idle count,
-  because `tcp_disconnect` resets the socket and purges its write queue
+  because the disconnect resets the socket and discards its queued data
   whatever holds the file.
 - `batch`: every connection reset on every kernel, since every pending request
   is cancelled.
@@ -202,9 +202,9 @@ tables above in every arm:
   long the kernel then keeps the data of a peer that does not read was not
   measured.
 - The completions of the target's own hangup poll and of the connect, which
-  the probe did not record. In the Linux 6.8 source, `tcp_disconnect` returns 0
-  and reports an error on the socket, which should complete the poll; that is
-  from reading, not a run.
+  the probe did not record. A disconnect should complete the poll with an error
+  on the socket (from reading kernel source before the owner's 2026-12-08 rule;
+  not verified by measurement).
 
 ## Lessons / open questions
 

@@ -9,22 +9,22 @@
 //!
 //! The kernel must accept the flag, and must charge a send from a registered
 //! buffer to the socket's send buffer the same as a send of the same bytes
-//! from plain iovecs. From Linux 6.3, a
-//! registered buffer that lies in a large folio is coalesced into one bvec per
-//! folio, and `io_sg_from_iter` charges a send from it by its offset in the
-//! folio: a 4 KiB send near the end of a 2 MiB page is charged about 2 MiB.
-//! The socket then runs out of send buffer after a few sends: over 10 GbE,
+//! from plain iovecs. A report against Linux 6.3 and later
+//! describes a send from a registered buffer in a huge page being charged
+//! by its offset in the page: a 4 KiB send near the end of a 2 MiB page is
+//! charged about 2 MiB. The socket then runs out of send buffer after a few
+//! sends: over 10 GbE,
 //! 16 KiB sends from a THP-backed registered region ran at 1.9 Gb/s instead
 //! of 9.4 (report:
 //! <https://lore.kernel.org/io-uring/CAC+fX10wVVSqGnfCg+aazorsCxB34sUDV-XJiBPd6R3Kuqc-7Q@mail.gmail.com/>).
-//! The fix charges the send's own pages
+//! A patch posted for it charges the send's own pages
 //! (<https://lore.kernel.org/io-uring/20261119232935.1708458-1-thiery.louis@gmail.com/>).
 //! Distribution kernels can carry it, or not, under any version number, so
 //! the probe measures the charge instead of reading the version.
 //!
-//! The fault comes from coalescing, which base pages do not get, so a send
-//! from a region in base pages only is charged correctly on every kernel
-//! that takes the flag. The probe has a result for each kind.
+//! The report concerns THP-backed regions. Whether a send from a region in
+//! base pages only is charged correctly on every kernel that takes the flag
+//! was not verified here; the probe has a result for each kind.
 //!
 //! The probe sends 4 KiB from plain iovecs, then from the last page of each
 //! of two registered buffers, four base pages advised `MADV_NOHUGEPAGE` and a
@@ -32,7 +32,7 @@
 //! as a fixed `SENDMSG_ZC`. Each send is on a fresh loopback connection whose
 //! receiver does not read, and the probe compares the change in
 //! `SK_MEMINFO_WMEM_QUEUED` across each fixed send with the plain one's. The
-//! kernel's fault in the charge raises a fixed send from the huge page by
+//! charge fault the report describes raises a fixed send from the huge page by
 //! about 2 MiB.
 //!
 //! The probe's duration has not been measured. Its waits on the sockets and
@@ -719,8 +719,8 @@ fn next_completion(
 /// queued and unsent, so a send that follows stays in the write queue.
 /// Returns the sending socket and the receiving one.
 ///
-/// The receive buffer is 64 KiB: TCP sizes skbs from the peer's window, and a
-/// much smaller one would split the probe's 4 KiB send into several skbs.
+/// The receive buffer is 64 KiB; a much smaller one could split the probe's
+/// 4 KiB send into several segments (not verified).
 fn stuck_connection() -> Result<(OwnedFd, OwnedFd), String> {
     let err = |what: &str| {
         format!(
@@ -835,7 +835,7 @@ fn stuck_connection() -> Result<(OwnedFd, OwnedFd), String> {
     // SAFETY: `peer` is a new descriptor this function owns.
     let peer = unsafe { OwnedFd::from_raw_fd(peer) };
 
-    // `MSG_EOR` keeps the probe's send out of the prefill's last skb.
+    // `MSG_EOR` keeps the probe's send out of the prefill's last segment.
     let fill = vec![0u8; 192 << 10];
     // SAFETY: `fill` is valid for its length.
     let sent = unsafe {

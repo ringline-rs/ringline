@@ -34,8 +34,8 @@ pub(crate) mod uring;
 /// discards, on both backends (RINGLINE-57). Until the peer's FIN arrives a
 /// TLS connection receives only for a parked read, so a task that returns
 /// without reading can leave records, a close_notify, session tickets or a
-/// KeyUpdate in the socket, and Linux's `tcp_close` then sends an RST in
-/// place of a FIN, discarding this side's close_notify and any response not
+/// KeyUpdate in the socket, and Linux then sends an RST in place of a
+/// FIN when the socket is closed with unread data in its receive queue, discarding this side's close_notify and any response not
 /// yet transmitted. More than this
 /// is left in the socket, and the close is an RST, as for bytes that arrive
 /// after the `Close`. io_uring: `Ring::submit_close_draining`; mio:

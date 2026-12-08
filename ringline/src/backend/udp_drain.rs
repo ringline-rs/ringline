@@ -31,9 +31,9 @@ pub(crate) enum DrainAction {
 /// Decides what a UDP socket does after a receive fails with `e`.
 ///
 /// A connected UDP socket reports a hard ICMP error once, on the next
-/// receive, and that receive takes no datagram (Linux clears `sk_err` as it
-/// reports it), so the errnos Linux's `udp_err` and `__udp6_lib_err` set for
-/// one arm the next receive at once: `ECONNREFUSED` (port unreachable),
+/// receive, and that receive takes no datagram (Linux clears the socket error as it
+/// reports it), so the errnos Linux reports for an ICMP error on a connected
+/// socket arm the next receive at once: `ECONNREFUSED` (port unreachable),
 /// `EHOSTUNREACH`, `ENETUNREACH`, `ENOPROTOOPT` (protocol unreachable),
 /// `EHOSTDOWN`, `ENONET` (Linux and Hermit), `EPROTO` (parameter problem),
 /// `EMSGSIZE` (fragmentation needed, with path MTU discovery on) and

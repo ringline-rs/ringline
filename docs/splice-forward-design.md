@@ -43,7 +43,7 @@ a 3.5x win; counting the kernel threads doing the work turns it into a loss.
 technique is worth +34% to *tokio* at 16 KiB, because tokio's `read`/`write`
 loop copies kernel->user->kernel and splice removes both. Mode A already DMAs
 into a provided buffer and sends from it. Both are zero *user-space* copy —
-socket-to-socket data lands in the destination's skb either way — so what was
+socket-to-socket data lands in the destination socket's send queue either way — so what was
 actually traded was inline completion handling for io-wq, and that trade loses.
 
 **Splice's value is inversely proportional to how good the existing zero-copy

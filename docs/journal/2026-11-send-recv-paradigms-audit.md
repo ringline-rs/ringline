@@ -776,7 +776,7 @@ back (`io.rs:5759–5770`); `recv_batch` then calls `for_each_segment` on it
 
 Unit test: an entry of 2500 bytes with `segment_size` 1000 and `consumed`
 1000 yields `[1000, 1000, 500]`; expected `[1000, 500]`. Both backends.
-The callers were read, not run together.
+The callers were read; they were not run together.
 
 Proposed fix: start the chunking at `consumed`.
 
@@ -1300,18 +1300,14 @@ The code path is real; the trigger was not produced.
   (R7a).
 
   Fixed in #1052 (2026-12-03, after the f03eb85d
-  reconciliation). From the Linux
-  source (7.4-rc5, read, not run): the peek is a `MSG_PEEK | MSG_DONTWAIT`
-  receive, so `io_recv_prep` sets `REQ_F_NOWAIT` and `io_queue_async`
-  completes it with `-EAGAIN` instead of polling (io_uring/net.c,
-  io_uring/io_uring.c). `tcp_recvmsg_locked` returns `-EAGAIN` only with
-  nothing queued, no `SOCK_DONE` or `RCV_SHUTDOWN`, no `sk_err` and the
-  socket not closed. A hangup poll still fires in that state in two ways:
-  `tcp_poll` reports `EPOLLERR` while `sk_error_queue` is non-empty
-  (`IP_RECVERR` ICMP reports, TX timestamps), which a receive without
-  `MSG_ERRQUEUE` does not read; and a send can take `sk_err` through
-  `sock_error` between the poll and the peek. `EINTR` was not found on
-  this path (a pending signal with a zero timeout returns `-EAGAIN`), and is
+  reconciliation). A `MSG_PEEK | MSG_DONTWAIT` receive with nothing queued
+  completes with `-EAGAIN` instead of waiting (recv(2)), and io_uring
+  completes the peek that way instead of polling. A hangup poll still fires
+  with nothing to peek in two ways: `EPOLLERR` is reported while the socket's
+  error queue is non-empty (`IP_RECVERR` ICMP reports, TX timestamps), which
+  a receive without `MSG_ERRQUEUE` does not read; and a send can take the
+  pending socket error between the poll and the peek. Neither was
+  reproduced by measurement. `EINTR` was not expected on this path, and is
   treated as `-EAGAIN`. `-ECANCELED` comes only from the close's cancel
   lead, after which the connection is `Closing`, and from `run_shutdown`'s
   cancels, so it still changes nothing. `handle_hangup_peek` now passes
@@ -1337,15 +1333,11 @@ The code path is real; the trigger was not produced.
   a multishot `recvmsg` was not shown. If it does, each one leaks a buffer
   from the socket's ring (U2a).
 
-  Fixed in #1052 (2026-12-03). From the Linux source
-  (7.4-rc5, read, not run): on mainline an error completion of a multishot
-  `recvmsg` carries no buffer. `io_recvmsg` calls `io_kbuf_recycle` on
-  every error path before `io_recv_finish`, which clears
-  `REQ_F_BUFFER_RING`, so `io_put_kbuf` sets no `IORING_CQE_F_BUFFER`; the
-  exceptions (`REQ_F_BL_NO_RECYCLE`) are bundles and partial stream
-  retries, which a UDP socket does not take. A result of 0 does not occur:
-  `io_recvmsg_multishot` adds the header length to every datagram,
-  including an empty one. The handler now returns a reported buffer on any
+  Fixed in #1052 (2026-12-03). On mainline an error completion of a
+  multishot `recvmsg` was found to carry no buffer, and a result of 0 was not
+  expected, since the result counts the header length even for an empty
+  datagram (from reading kernel source before the owner's 2026-12-08 rule; not verified by measurement). No error completion that carries a buffer was
+  produced on a Linux host. The handler now returns a reported buffer on any
   `result <= 0`, as `handle_recv_udp` does, so the fix guards against a
   kernel that differs rather than a path seen on mainline. Test:
   `a_recvmsg_udp_error_returns_its_buffer`, which fails with the fix
@@ -1432,11 +1424,9 @@ The code path is real; the trigger was not produced.
   send.
 
   The zero-copy half was fixed in #1052 (2026-12-03).
-  From the Linux source (7.4-rc5, read, not run): `SEND_ZC` and
-  `SENDMSG_ZC`, fixed-buffer or not, complete through `io_sendmsg_zc`
-  (a Unix connection's plain `SENDMSG`, which shares the handler, through
-  `io_sendmsg`), whose result is `sock_sendmsg`'s plus `done_io`; `tcp_sendmsg_locked`
-  and `unix_stream_sendmsg` return 0 only for an empty message, and
+  A zero-copy send (`SEND_ZC` or `SENDMSG_ZC`, fixed-buffer or not, and a
+  Unix connection's plain `SENDMSG`) was expected to return 0 only for an
+  empty message (from reading kernel source before the owner's 2026-12-08 rule; not verified by measurement), and
   ringline sends nothing empty zero-copy (smaller than `send_zc_threshold`
   goes through the copy path). So no trigger exists on mainline, and none
   was run. `handle_send_msg_zc` now submits the next queued send only for
@@ -2015,19 +2005,17 @@ reading otherwise.
   (`uring/driver.rs:2555–2564`, `2595–2618`). Whether any errno repeats
   without a peer action is kernel behaviour and was not checked.
 
-  Checked against the Linux source on 2026-12-03 (7.4-rc5, read, not run)
-  for RINGLINE-17. The owner chose to classify the errnos as mio does
+  Checked on 2026-12-03 for RINGLINE-17 by reading kernel source
+  (7.4-rc5; not run, and not verified by measurement, before the owner's
+  2026-12-08 rule). The owner chose to classify the errnos as mio does
   (RINGLINE-42). Errnos that end the multishot with no peer action, and repeat
-  on every re-arm: `EINVAL` from `io_recvmsg_prep`, `EFAULT` from
-  `io_recvmsg_prep_multishot` when a provided buffer is smaller than the
-  header, name and control space, `EBADF` or `ENOTSOCK` for a fixed file
-  that is gone, and an `EACCES` or `EPERM` from `security_socket_recvmsg`.
-  Errnos reported once per ICMP message, through `sock_error` in
-  `__skb_recv_udp` after `__udp4_lib_err` or `__udp6_lib_err` set
-  `sk_err`: the set mio's `udp_drain_action` skips (#1039). An empty
-  datagram also ends the multishot (`*finished = err <= 0` in
-  `io_recvmsg_multishot`) but with a positive result, which the success
-  path re-arms. A connected socket's `RECV` completes with 0 for an empty
+  on every re-arm: `EINVAL` for an invalid receive request, `EFAULT` when a
+  provided buffer is smaller than the header, name and control space,
+  `EBADF` or `ENOTSOCK` for a fixed file that is gone, and `EACCES` or
+  `EPERM` when a security module refuses the receive. Errnos reported once
+  per ICMP message, as a pending socket error: the set mio's
+  `udp_drain_action` skips (#1039). An empty datagram also ends the
+  multishot, but with a positive result, which the success path re-arms. A connected socket's `RECV` completes with 0 for an empty
   datagram; `handle_recv_udp` queues and counts that datagram before
   `on_udp_recv_ended` re-arms (RINGLINE-45).
 - **L10** `SendGuard` is a safe trait with an obligation the runtime
@@ -2837,17 +2825,17 @@ local `std` receiver and counts inversions: a datagram arriving after one
 with a higher number. `experiments/udp-send-order.toml` runs it.
 
 The send buffer must fill for sends to wait in the kernel. On loopback
-with `noqueue` it never does (`loopback_xmit` orphans each skb). The first
+with the default `noqueue` qdisc it never does: no send waited for room. The first
 attempt used `netem delay 1ms` (01a242a1-fe36-7151-d913-00a6a1f76d61 on
 6.12, 01a242a1-ff04-719a-a3ba-2caa163c9d87 on 7.1). Its elapsed time
-matched the control's (about 1.15 s), because `netem` orphans a delayed skb
-at enqueue (`skb_orphan_partial`), so the buffer did not fill. Those runs
+matched the control's (about 1.15 s) and no send waited for room, so the
+buffer did not fill. Those runs
 still showed 0 to 118 inversions per run, with no send waiting, so loopback
 with a timer-driven qdisc reorders after the send path. That attempt does
 not measure L14.
 
-The second attempt uses `tbf rate 2gbit burst 64kb limit 8mb`, which holds
-skbs charged to the socket. Run time rose from about 0.63 s to about 1.0 s
+The second attempt uses `tbf rate 2gbit burst 64kb limit 8mb`, under which
+sends waited for room. Run time rose from about 0.63 s to about 1.0 s
 (less the receiver's 0.5 s idle timeout), the 2 Gbit/s rate, and no
 datagram was lost unpinned, so the socket was held at its send buffer.
 Controls: no qdisc, and the same datagrams from one thread with blocking
@@ -3233,9 +3221,9 @@ Costs, per item:
    once (mio's `Hangup` completes with 0; io_uring's peek returns 0 or the
    error). The `peer_closed` rustdoc (`runtime/io.rs:2729–2742`) would then
    give one rule for both kinds of connection.
-2. A reset at close in place of a FIN. Linux's `tcp_close` sends an RST
-   when the receive queue holds unread data, and discards the socket's send
-   queue; `backend/uring/driver.rs:3743–3745` already notes this. Today a
+2. A reset at close in place of a FIN. Linux sends an RST in place of a FIN
+   when a socket is closed with unread data in its receive queue, and
+   discards the socket's send queue; `backend/uring/driver.rs:3743–3745` already notes this. Today a
    task that returns without reading after the peer's close_notify and FIN
    closes with a FIN on both backends, because the runtime read them. With
    the change it closes with an RST: the task's close_notify, and any
@@ -3782,3 +3770,19 @@ the slot's release: every base step passed, and the read, stale, flush and
 L7 mutations each failed at their assertions (the stale revert failed the
 two `after_close` tests with `Ok(0)`). An earlier run, 01a25317-d019-71b5-10cb-4eb725548309, tested nothing (nextest
 was not installed, and a pipe took clippy's exit status).
+
+## RINGLINE-57: TLS receive only for a reader (owner decisions, 2026-12-08)
+
+The design is in the RINGLINE-27 section above. These two decisions were
+made on 2026-12-08 while reviewing RINGLINE-57.
+
+> **Owner decision (2026-12-08): no close drain at worker exit.** A TLS connection still open when its worker exits is closed without the close drain. Worker exit already cancels every in-flight request on the connection, sends included, so unsent data is discarded on purpose, and a drain would add work inside the 10 s shutdown bound. A connection whose task has finished closes through the normal path, which drains.
+
+> **Owner decision (2026-12-08): no mio abort drain for the poll selector.** Under mio's poll selector (Hermit without `ringkern-backend`), a send that reaches a reset before a read does closes the connection with unread TLS records never decrypted. Main before RINGLINE-57 lost that plaintext too. This stays a documented exception; revisit if RINGLINE-60's fix reads the socket before the send-error close on mio.
+
+## RINGLINE-31: Unix socket paths and abstract names (owner decision, 2026-12-08)
+
+RINGLINE-31 made Unix socket paths match `std` and added the abstract-name
+APIs (`bind_unix_abstract`; #1085).
+
+> **Owner decision (2026-12-08): `bound_addrs` stays TCP-only.** `Runtime::bound_addr`/`bound_addrs` return `std::net::SocketAddr` and do not report Unix listeners. A Unix listener's caller chose its path, and `bind_unix_abstract` takes an explicit name. Revisit only if autobind is added, with a separate `bound_unix_addrs`.

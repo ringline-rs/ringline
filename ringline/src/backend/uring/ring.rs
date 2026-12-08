@@ -613,8 +613,8 @@ impl Ring {
     /// (`OpTag::CloseDrain`), and the `Close`, hard-linked so each runs
     /// whatever the one before it returned, and pushed together through
     /// `Engine::push_chain`. The `recv` takes what the peer left queued
-    /// (records, a close_notify), so `tcp_close` finds no unread data and
-    /// sends a FIN, not an RST. The `recv` carries `MSG_DONTWAIT` and
+    /// (records, a close_notify), so the close finds no unread data and
+    /// Linux sends a FIN, not an RST. The `recv` carries `MSG_DONTWAIT` and
     /// with nothing queued it completes at once rather than waiting: in the
     /// io_uring runs of the TLS integration tests, a server close with
     /// nothing queued reaches a client that waits for the FIN without
@@ -695,9 +695,10 @@ impl Ring {
     }
 
     /// The `IORING_OP_CONNECT` to `AF_UNSPEC` on a connection's fixed file.
-    /// On TCP the kernel's `tcp_disconnect` sends an RST unless the socket is
-    /// already closed, and purges the write queue, so the zero-copy
-    /// notifications of the connection's sends land. Its completion
+    /// On TCP a connect to `AF_UNSPEC` sends an RST unless the socket is
+    /// already closed and drops the unsent data (experiments/abort-close-probe.c
+    /// measures it), so the zero-copy notifications of the connection's sends
+    /// land. Its completion
     /// (`OpTag::Disconnect`, payload the generation) is ignored, except that
     /// a lone one releases the hold on the `Close`.
     fn disconnect_sqe(conn_index: u32, generation: u32) -> Sqe {

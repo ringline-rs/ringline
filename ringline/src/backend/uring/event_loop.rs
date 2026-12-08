@@ -1744,15 +1744,12 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
 
     /// Arm the hangup poll of an open connection whose hangup peek returned
     /// `-EAGAIN` or `-EINTR`. The peek is a `MSG_PEEK | MSG_DONTWAIT` receive,
-    /// which sets `REQ_F_NOWAIT`, so io_uring completes it with `-EAGAIN`
-    /// rather than waiting (`io_recv_prep`, `io_queue_async` in
-    /// io_uring/{net,io_uring}.c). `tcp_recvmsg_locked` returns `-EAGAIN`
-    /// only with nothing queued, no FIN, no pending `sk_err` and the socket
-    /// not closed. After a hangup poll completion, the poll fired on
-    /// something the peek no longer sees: an `sk_err` that a send took first
-    /// (`sock_error` clears it), or `EPOLLERR` for a non-empty
-    /// `sk_error_queue` (`tcp_poll`), which a receive without `MSG_ERRQUEUE`
-    /// does not read. Without a poll, nothing would see a later FIN or reset
+    /// which completes with `-EAGAIN` when nothing is queued (recv(2)). A
+    /// peek that returns `-EAGAIN` sees no data, no FIN and no pending socket
+    /// error. After a hangup poll completion, the poll may have fired on
+    /// something the peek does not see: a socket error that a send took
+    /// first, or `EPOLLERR` for a non-empty error queue, which a receive
+    /// without `MSG_ERRQUEUE` does not read. Without a poll, nothing would see a later FIN or reset
     /// while no read parks (PL1). A recheck peek that finds the poll still
     /// armed needs nothing.
     ///
@@ -1981,7 +1978,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             OpTag::Shutdown => self.handle_shutdown(ud, result),
             // The `Close` CQE releases the slot. A failure of this lead
             // changes nothing and is not counted: `ENOTCONN` when the socket
-            // is already in `TCP_CLOSE` (reset, failed connect, or both FINs
+            // is not connected (reset, failed connect, or both FINs
             // exchanged).
             OpTag::CloseShutdown => {}
             // Ignored likewise: the `Close` CQE releases the slot. The
@@ -4156,11 +4153,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
 
         if result <= 0 {
             // A multishot `recvmsg` never completes with 0: a datagram,
-            // empty or not, completes with the header length added
-            // (`io_recvmsg_multishot`, io_uring/net.c). An error completion
-            // carries no buffer on mainline, since `io_recvmsg` recycles the
-            // selected buffer before `io_recv_finish` (`io_kbuf_recycle`,
-            // then `io_put_kbuf` finds no buffer flag). A buffer reported
+            // empty or not, completes with the header length added.
+            // An error completion is not expected to carry a buffer (not
+            // verified on every kernel). A buffer reported
             // anyway is returned here, so that no completion can shrink the
             // socket's ring.
             if let Some(bid) = cqueue::buffer_select(flags) {

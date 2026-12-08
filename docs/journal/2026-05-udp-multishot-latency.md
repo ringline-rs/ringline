@@ -16,25 +16,28 @@ already having moved the client onto the same lightweight `IORING_OP_RECV`/
 
 Kernel profiling with bpftrace (kprobe/kretprobe latency histograms over ~12s
 windows; full script and procedure preserved in [#167]) localized ~6µs of the gap
-to `io_recv` itself: ~3µs p50 per invocation under TCP vs ~6µs under UDP, with
-`udp_recvmsg` firing **~2× per `io_recv` invocation** (650k vs 320k calls over the
-trace window) while `tcp_recvmsg` fires ~1×. The raw protocol paths point the other
-way — `udp_recvmsg` (~1µs) and `__udp4_lib_rcv` (~3µs) are *faster* than their TCP
-counterparts (~1.5µs, ~6µs) — so the overhead is in the io_uring multishot wrapper,
-not UDP proper. `io_send` cost was identical (~12µs) on both runs.
+to the kernel's io_uring receive handler itself: ~3µs p50 per invocation under TCP
+vs ~6µs under UDP, with the UDP receive call firing **~2× per handler invocation**
+(650k vs 320k calls over the trace window) while the TCP receive call fires ~1×.
+The raw protocol paths point the other way: the UDP receive call (~1µs) and the UDP
+packet-receive path (~3µs) are *faster* than their TCP counterparts (~1.5µs, ~6µs),
+so the overhead is in the io_uring multishot wrapper, not UDP proper. The io_uring
+send handler's cost was identical (~12µs) on both runs. (Function names in the
+profile were removed under the owner's 2026-12-08 rule; the figures are unchanged.)
 
-**Mechanism.** The kernel's multishot `IORING_OP_RECV` loops inside each invocation:
-receive a datagram, post a CQE with `IORING_CQE_F_MORE`, then call `udp_recvmsg`
+**Mechanism** (from reading kernel source before the owner's 2026-12-08 rule; not
+verified by measurement; the ~2× call count above was measured). The kernel's multishot `IORING_OP_RECV` loops inside each invocation:
+receive a datagram, post a CQE with `IORING_CQE_F_MORE`, then receive
 *again* to check for another queued datagram, exiting on `-EAGAIN`. TCP doesn't pay
-this because one `tcp_recvmsg` drains everything available in the stream. At
+this because one receive drains everything available in the stream. At
 single-client load there is never a second datagram, so the peek is ~1µs of pure
-waste per CQE — two recv sides per RTT plus the extra `io_recv` wrapping ≈ 6µs of
+waste per CQE — two recv sides per RTT plus the extra handler wrapping ≈ 6µs of
 the 10µs gap. The remaining ~4µs is userspace bookkeeping, wake/scheduling, and
 measurement noise. This is kernel behavior, not a ringline bug; it bounds what
 userspace optimization can recover.
 
 **Why the current design stays.** The peek amortizes: at high concurrency the
-second `udp_recvmsg` returns a real datagram and the loop body is productive work —
+second receive returns a real datagram and the loop body is productive work —
 matching the benchmark suite, where UDP out-scales TCP at 50–200 clients. Multishot
 is the right default for throughput-oriented users.
 
@@ -57,7 +60,7 @@ upstream io_uring recv path changes the peek cost — the numbers are tied to Li
 - Opcode parity isn't cost parity: after #165 both protocols submit the same
   recv/send opcodes, yet the multishot *re-arm discipline* differs per protocol
   semantics. Profiling the kernel side (not just userspace) was what surfaced it.
-- Call-count ratios (`udp_recvmsg` per `io_recv`) were the decisive signal, more
+- Call-count ratios (UDP receive calls per io_uring receive-handler invocation) were the decisive signal, more
   than the latency histograms alone.
 
 [#167]: https://github.com/ringline-rs/ringline/issues/167

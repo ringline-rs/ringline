@@ -4614,7 +4614,7 @@ mod tests {
 
     /// The close of a TLS connection whose peer's close_notify is unread
     /// receives it before its `Close`, so Linux sends a FIN, not the RST
-    /// `tcp_close` sends for unread data (RINGLINE-57). The peer sends no
+    /// Linux sends when a socket is closed with unread data (RINGLINE-57). The peer sends no
     /// FIN, which would have the connection read to the end before the
     /// close. The drain's buffer holds the peer's close_notify, and the
     /// receive's completion, not the deadline, ends the drain.
