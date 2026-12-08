@@ -870,7 +870,8 @@ why, not silently deleted:
   `mm`-context doubt. The copy path was never entered.
 - **`[U-2]` → [P-22], resolved as a hard NO.** `SEND_ZC`/`SENDMSG_ZC` on a
   kTLS socket is structurally impossible: the measured kTLS `SEND_ZC` returned
-  `-95` against a plain-TCP control that succeeded, and the mechanism (any ULP
+  `-95` against a plain-TCP control that succeeded; `SENDMSG_ZC` was not run,
+  and the mechanism (any ULP
   clearing the socket's zero-copy-support flag, which both opcodes check) is
   from kernel source, unverified by a run. Moot for the design,
   because ordinary `Send` already pins the pages — see 3.6.

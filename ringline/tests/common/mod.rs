@@ -16,10 +16,9 @@ use std::time::{Duration, Instant};
 /// to it instead of refusing, so the connect times out.
 ///
 /// The client end is bound to `127.0.0.1:0` before it connects. Before #990
-/// it was not, and a connect to this port chose the port itself as its
-/// source and connected to itself (TCP simultaneous open; CI run
-/// 44762364482), so `async_outbound_connect_refused` saw a connection
-/// instead of an error.
+/// it was not, and `async_outbound_connect_refused` saw a connection instead
+/// of an error (CI run 44762364482). #990 attributes this to the connect
+/// choosing this port as its source and connecting to itself.
 pub fn refusing_port() -> ((TcpStream, TcpStream), u16) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let client = bound_connect(listener.local_addr().unwrap());

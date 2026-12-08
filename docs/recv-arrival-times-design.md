@@ -373,16 +373,16 @@ The build logs, per record, the connection's socket 4-tuple, the batch time
 record. The log goes into a preallocated in-memory buffer, dumped at exit.
 
 The receipt clock comes from a packet capture on the client host:
-`tcpdump` (or any pcap reader) records each segment's arrival time, TCP
-sequence number and payload length. A segment's sequence number is that of
-its first byte (RFC 793), so the byte offset it ends at is its sequence
-number plus its payload length, less ISN + 1, where ISN is the connection's
-initial sequence number. The capture filters on the server port, and
-connections are keyed by 4-tuple and lifetime, since a 4-tuple can be reused. The capture's clock is
+`tcpdump` (or any pcap reader) records each segment's arrival time, TCP sequence
+number and payload length. A segment's sequence number is that of its first byte
+(RFC 793), so the byte offset it ends at is its sequence number plus its payload
+length, less ISN + 1, where ISN is the connection's initial sequence number. The
+capture filters on the server port, and connections are keyed by 4-tuple and
+lifetime, since a 4-tuple can be reused. The capture's clock is
 `CLOCK_REALTIME`, so the build logs a pair of `CLOCK_MONOTONIC` and
-`CLOCK_REALTIME` readings at the start of the run and another at the end,
-to convert between them and to detect an NTP slew during the run.
-Retransmitted and out-of-order segments are dropped from the join.
+`CLOCK_REALTIME` readings at the start of the run and another at the end, to
+convert between them and to detect an NTP slew during the run. Retransmitted and
+out-of-order segments are dropped from the join.
 
 The gap for each segment is the time from its capture timestamp to the batch
 time of the first record whose `delivered` reaches its end offset. A FIN

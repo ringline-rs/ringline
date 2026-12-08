@@ -1299,12 +1299,12 @@ The code path is real; the trigger was not produced.
   does, the connection's FIN or reset is not seen until a reader parks
   (R7a).
 
-  Fixed in #1052 (2026-12-03, after the f03eb85d reconciliation). A
-  `MSG_PEEK | MSG_DONTWAIT` receive with nothing queued completes with
-  `-EAGAIN` instead of waiting (recv(2)), and io_uring completes the peek
-  that way instead of polling (from reading kernel source before the owner's
-  2026-12-07 rule; not verified by measurement). A hangup poll still fires with nothing to peek in
-  two ways: `EPOLLERR` is reported while the socket's error queue is non-empty
+  Fixed in #1052 (2026-12-03, after the f03eb85d reconciliation). A `MSG_PEEK |
+  MSG_DONTWAIT` receive with nothing queued completes with `-EAGAIN` instead of
+  waiting (recv(2)), and io_uring completes the peek that way instead of polling
+  (from reading kernel source before the owner's 2026-12-07 rule; not verified
+  by measurement). A hangup poll still fires with nothing to peek in two ways:
+  `EPOLLERR` is reported while the socket's error queue is non-empty
   (`IP_RECVERR` ICMP reports, TX timestamps), which a receive without
   `MSG_ERRQUEUE` does not read; and a send can take the pending socket error
   between the poll and the peek. Neither was reproduced by measurement.
