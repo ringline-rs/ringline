@@ -674,7 +674,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   before, on Linux, it bound or connected to the abstract name of zero
   bytes. `connect_unix` on mio, which does not implement Unix connects,
   now resolves `InvalidInput` for such a path, and for one too long,
-  before its "not implemented" error.
+  before its "not implemented" error. To keep reaching a peer that runs an
+  earlier ringline and names an abstract socket with a leading NUL, pass
+  the name with a trailing NUL, e.g. `bind_unix_abstract(b"foo\0")` for
+  the earlier `bind_unix("\0foo")`.
 
 - **Breaking:** `Backend` is now `#[non_exhaustive]`. An exhaustive `match`
   on it outside ringline must add a wildcard arm. No variant was added.

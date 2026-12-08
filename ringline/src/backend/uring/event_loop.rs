@@ -3974,9 +3974,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                     continue;
                 }
             }
-            // `push_connect` filled `connect_addrs[ci]` and its length when
-            // the connect was set up, and neither changes until the slot is
-            // released.
+            // The start function filled `connect_addrs[ci]` and
+            // `push_connect` recorded its length; neither changes until the
+            // slot is released.
             let addrlen = self.driver.connect_addr_lens[ci as usize];
             let pushed = self.driver.ring.submit_connect(
                 ci,

@@ -939,8 +939,8 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
     }
 
     /// Unix domain socket connects are not implemented on mio. An address
-    /// that io_uring would refuse (a path with a NUL, or one too long) is
-    /// refused with the same `InvalidInput` first.
+    /// that io_uring would refuse (an empty path, a path with a NUL, or one
+    /// too long) is refused with the same `InvalidInput` first.
     fn start_connect_unix(
         &mut self,
         addr: &crate::backend::UnixAddr,
