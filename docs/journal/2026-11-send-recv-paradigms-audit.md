@@ -3237,6 +3237,15 @@ integration tests above fail on io_uring: the GSO send arrived as one
 count. On force-mio only the `recv_batch` test fails, with the same
 events; the truncation test is skipped there (`UdpRecvBufferRing` is false).
 
+Linux, one run of the branch rebased onto c720d331 (5d77dc99 applied to
+c720d331; Debian 13, kernel 6.12.116,
+SystemsLab experiment 01a252f1-f50e-7101-c3c5-38e4647a4c8c): clippy
+`-D warnings` clean on io_uring and force-mio; `tests/udp.rs` 44 passed on
+io_uring and 43 on force-mio; the full ringline lib suite 1189 passed (2
+ignored) on io_uring and 902 passed (1 ignored) on force-mio. With the fix
+reverted, the same three tests fail on io_uring and only the `recv_batch`
+test fails on force-mio, as in the first run.
+
 Consequences recorded from the review, not measured:
 
 - A connected socket's buffer now holds the 144-byte header and address
