@@ -42,8 +42,8 @@
 # prediction for arm A; arm C failed on none. Before each drop arm C's
 # guests had 242 to 944 free order-10 blocks in the Normal zone; arm A's
 # guests record no count after a build. Counting only loops not preceded by a drop on
-# the same guest, over this spec and uring-backend-enomem-ab.toml: arm A
-# failed in 6 of 14 loops, arm C in 0 of 5 (01a252eb's loop 1 and the four
+# the same guest, over this spec, uring-backend-enomem-ab.toml and
+# uring-backend-enomem-repro.toml: arm A failed in 6 of 14 loops, arm C in 0 of 5 (01a252eb's loop 1 and the four
 # one-arm guests; 01a252eb's arm C loops 2-5 started with over 1,300 free
 # order-10 blocks, as its arm A loops did, and are excluded too). 0 of 5
 # against 6 of 14 is not significant (about 0.11 by Fisher's exact test, one-sided).

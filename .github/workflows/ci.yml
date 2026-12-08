@@ -444,9 +444,9 @@ jobs:
             done ) > "$RUNNER_TEMP/memsample.log" 2>&1 &
           test "$(cargo run --locked -q -p ringline-bench --bin bench-server -- --print-backend)" = portable-io_uring
           # On 16 GiB SystemsLab guests running these commands (Ubuntu 26.04,
-          # kernel 7.0), every ring-setup ENOMEM had CQ 65536,
-          # MemAvailable over 14 GiB, the page cache at 12.8-14.1 GiB and at
-          # most one free 4 MiB block in the Normal zone. Each selection is
+          # kernel 7.0), every ring-setup ENOMEM had CQ 65536 and at most
+          # one free 4 MiB block in the Normal zone, with MemAvailable over
+          # 14 GiB in each dump whose meminfo was recorded. Each selection is
           # built first, then the page cache is written back and dropped and
           # memory compacted, which left 700 or more such blocks free; the
           # sequence then failed in 0 of 13 loops, against 8 of 22 without

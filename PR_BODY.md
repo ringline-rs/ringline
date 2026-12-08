@@ -8,10 +8,10 @@ CI's "Test (portable driver on io_uring)" (`--cfg ringline_uring_backend`) faile
 
 All on SystemsLab guests with 16 GiB. Each spec in `experiments/` holds its results, and its predictions, written before it ran, except `uring-backend-enomem-repro.toml`, which set out only to reproduce the failure.
 
-The reproduction (`uring-backend-enomem-ab.toml`, `uring-backend-enomem-dropcache.toml`; Ubuntu 26.04, kernel 7.0.0-34) runs the job's command sequence with the same RUSTFLAGS, 4 build jobs and 4 test threads, and a patch that dumps memory state at a ring-setup ENOMEM.
+The reproduction (`uring-backend-enomem-repro.toml`, `uring-backend-enomem-ab.toml`, `uring-backend-enomem-dropcache.toml`; Ubuntu 26.04, kernel 7.0.0-34) runs the job's command sequence with the same RUSTFLAGS, 4 build jobs and 4 test threads, and a patch that dumps memory state at a ring-setup ENOMEM.
 
-- Without any change, the sequence failed with ENOMEM in 8 of 22 loops (counting loops not preceded on the same guest by a page cache drop). Failures were in the unit tests of the portable driver and the portable event loop, and in `listener_sockets` and `mio_short_read`, in both nextest invocations.
-- Every failure dump showed RLIMIT_MEMLOCK unlimited, no memory cgroup limit (memory.events `max` 0), MemAvailable over 14.4 GiB, MemFree 0.3-1.6 GiB, the page cache at 12.8-14.1 GiB, and at most one free order-10 (4 MiB) block in the Normal zone (`/proc/buddyinfo`; one in one dump, none in the rest). Every failing setup asked for CQ 65536 (with SQ 4096, or SQ 64 in `listener_sockets` and `mio_short_read`). Several failures had Dirty under 250 kB, so dirty pages are not required.
+- Without any change, the sequence failed with ENOMEM in 8 of 22 loops (counting loops not preceded on the same guest by a page cache drop). Failures were in the unit tests of the portable driver, and in `listener_sockets` and `mio_short_read`.
+- Every failure dump showed at most one free order-10 (4 MiB) block in the Normal zone (`/proc/buddyinfo`; one in one dump, none in the rest). The dumps whose meminfo is recorded in the specs (`uring-backend-enomem-repro.toml`, `uring-backend-enomem-ab.toml`) showed RLIMIT_MEMLOCK unlimited, no memory cgroup limit (memory.events `max` 0), MemAvailable over 14.4 GiB and MemFree 0.3-1.6 GiB. Every failing setup asked for CQ 65536 (with SQ 4096, or SQ 64 in `listener_sockets` and `mio_short_read`). Several failures had Dirty under 250 kB, so dirty pages are not required.
 
 Probes of ring setup alone (`ring-enomem-probe.toml`, `ring-enomem-cache.toml`; Ubuntu 26.04 with 7.0, Debian 13 with 7.1, Debian 13 with 6.12):
 
