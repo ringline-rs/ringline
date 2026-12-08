@@ -3183,6 +3183,34 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             }
             return;
         }
+        // The read half already ended with the peer's FIN or close_notify, so
+        // the hangup poll no longer reports a reset that came after it
+        // (`handle_hangup_poll`), and this error, a send's in practice, is the
+        // first to report it (RINGLINE-60). Plaintext received before the end
+        // that no task has read stays readable, as behind a receive error: the
+        // write half shuts as above, `send_failed` turns `is_alive` false, and
+        // the reader gets the plaintext and then the end it already had (`0`),
+        // not this error.
+        if cs.established
+            && matches!(cs.read, ReadHalf::Eof { .. })
+            && self
+                .driver
+                .tls_table
+                .as_ref()
+                .is_some_and(|t| t.has(conn_index))
+            && self.driver.recv_buffered(conn_index) > 0
+        {
+            if let Some(cs) = self.driver.connections.get_mut(conn_index) {
+                cs.write = crate::connection::WriteHalf::Shutdown;
+                cs.send_failed = true;
+            }
+            let state = &mut self.driver.send_queues[conn_index as usize];
+            if let Some(task) = state.writable_task.take() {
+                state.writable_blocked = false;
+                self.executor.wake_task(task);
+            }
+            return;
+        }
         if !cs.established {
             // No task holds the connection until its connect or TLS
             // handshake completes, so there is no reader to tell. A pending
