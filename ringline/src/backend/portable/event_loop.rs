@@ -899,7 +899,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         // error, a send's in practice, is the first to report it (RINGLINE-60).
         // Plaintext received before the end that no task has read stays
         // readable, as behind a receive error: the write half shuts as above,
-        // `send_failed` turns `is_alive` false, and the reader gets the
+        // `failed_after_eof` turns `is_alive` false, and the reader gets the
         // plaintext and then the end it already had (`0`), not this error.
         if cs.established
             && matches!(cs.read, ReadHalf::Eof { .. })
@@ -912,7 +912,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         {
             if let Some(cs) = self.driver.connections.get_mut(conn_index) {
                 cs.write = crate::connection::WriteHalf::Shutdown;
-                cs.send_failed = true;
+                cs.failed_after_eof = true;
             }
             self.wake_writable(conn_index);
             return;

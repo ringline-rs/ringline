@@ -95,7 +95,7 @@ pub struct ConnectionState {
     /// had ended, with plaintext no task had read (`abort_connection`). The
     /// connection stays open so its task reads that plaintext, and
     /// `is_alive` reports `false`. Set with `write = WriteHalf::Shutdown`.
-    pub send_failed: bool,
+    pub failed_after_eof: bool,
     /// Whether the connection is active.
     pub active: bool,
     /// Generation counter to detect stale ConnIds.
@@ -223,7 +223,7 @@ impl ConnectionState {
             read: ReadHalf::Open,
             lifecycle: Lifecycle::Inactive,
             write: WriteHalf::Open,
-            send_failed: false,
+            failed_after_eof: false,
             active: false,
             generation: 0,
             outbound: false,
@@ -321,7 +321,7 @@ impl ConnectionState {
         self.lifecycle = Lifecycle::Inactive;
         self.read = ReadHalf::Open;
         self.write = WriteHalf::Open;
-        self.send_failed = false;
+        self.failed_after_eof = false;
         self.outbound = false;
         self.established = false;
         self.peer_addr = None;
