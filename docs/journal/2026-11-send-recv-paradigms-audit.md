@@ -2708,7 +2708,7 @@ findings are unaffected.
 | PL9 | Open; fixed later by RINGLINE-21 (#1051) | `with_bytes` calls the callback between `take_frozen` and `put_back` with no unwind guard (`runtime/io.rs:2440–2490`). RINGLINE-21: `catch_unwind` puts the view back; `with_data` and `try_with_data` clear a forward's count on a panic (io_uring) |
 | D1 | Open at f03eb85d; fixed by RINGLINE-29 (2026-12-04) | `SendHalf::send` rustdoc still says starvation resolves `Err` and closes the connection (`runtime/io.rs:3433–3437`) |
 | D2 | Open | `runtime/io.rs:1538` and `:3798` say plain `send` is unaffected by `shutdown_write`; `connection.rs:73–81` says it fails with `EPIPE` on both backends, which the audit measured false on io_uring |
-| D3 | Open | `runtime/stream.rs:1–22` states no error behaviour; `poll_flush` returns `Ready(Ok(()))` (`:225–228`) |
+| D3 | Open at f03eb85d; fixed by RINGLINE-28 (2026-12-07): the `ConnStream` module doc states the read error, write and flush behaviour | `runtime/stream.rs:1–22` stated no error behaviour; `poll_flush` returns `Ready(Ok(()))` (`:225–228`) |
 | D5 (rest) | Open at f03eb85d; fixed by RINGLINE-29 (2026-12-04) | `send_pool`, `send_zc_threshold`, `send_slab_slots` rustdocs name no backend (`config.rs:1401–1429`, `:1484–1488`); mio plain sends take no slot (`handler.rs:2892–2906`) |
 | D6 | Open at f03eb85d; fixed by RINGLINE-29 (2026-12-04) | `runtime/io.rs:3422–3423` leaves mio TLS unstated; the empty send and the poll-after-completion panic (`:5624`, `:5782`) are in no rustdoc |
 | D8 | Open at f03eb85d; fixed by RINGLINE-29 (2026-12-04) | `CLAUDE.md:297` gives 1 copy for copy-only `send_parts`; mio gathers into a `Vec` (`runtime/io.rs:2042–2048`) and copies again (`handler.rs:2892`) |
@@ -2727,13 +2727,13 @@ findings are unaffected.
 | D21 | Open; fixed later by RINGLINE-16: `max` counts datagrams and the rustdoc says so | `recv_batch` rustdocs promise one callback per datagram (`runtime/io.rs:7076–7079`, `:7411–7413`); the loop counts queue entries and fans out GRO segments (`:7449–7460`) |
 | D22 | Open at f03eb85d; fixed by RINGLINE-29 (2026-12-04) | release is queued on `udp_pending_replenish` (`runtime/io.rs:7398–7404`); mio still calls `to_vec()` (`backend/mio/event_loop.rs:1538`, `:1626`) |
 | D23 | The CHANGELOG statement found at 97597ea8 fixed by #1006 (`CHANGELOG.md:36`); item 1's README half and item 2 fixed by #1007 (`README.md:124`); rest open | the `connect_unix` rustdoc (`runtime/io.rs:759–778`) still does not say it fails on mio (`handler.rs:3238–3243`); items 3 to 7 unchanged (e.g. `config.rs:1067`, `acceptor.rs:284`) |
-| L1 | Open | `runtime/stream.rs` has no commits in the range; `poll_read` returns `Ok(0)` (`:126`, `:137`) |
+| L1 | Open at f03eb85d; decided by the owner on 2026-12-07 and implemented by RINGLINE-28: `poll_read` and `poll_fill_buf` return the stored receive error once instead of `Ok(0)`, and `poll_flush` waits for the stream's last send; `poll_write` is unchanged (it still never returns `Pending`); a stream polled after its connection's slot was released takes the error recorded for its generation too | `runtime/stream.rs` had no commits in the range; `poll_read` returns `Ok(0)` (`:126`, `:137`) |
 | L2 | Open; decided by the owner on 2026-12-04 and implemented by RINGLINE-23 (#1064): `Result<usize, ForwardError>`, `Err` on a source or sink error | io_uring resolves `Ok(forwarded)` when the source `recv_finished()`, FIN or error (`runtime/io.rs:4161–4168`, `:4207`); mio records `Ok` at teardown (`backend/mio/event_loop.rs:1745–1748`) |
 | L3 | Open | `recv_ready` is level-triggered on `recv_buffered > 0` (`runtime/io.rs:4281–4283`) |
 | L4 | Plaintext half no longer applies, #1026; TLS half open | mio plaintext reads only for a parked read (`backend/mio/event_loop.rs:1424–1434`); a TLS connection reads with no reader and a reset drops the task with decrypted bytes unread (`:1310–1318`) |
 | L5 | Plaintext half no longer applies on mio, #1026; TLS half open on both backends | mio TLS reads with no reader (`backend/mio/event_loop.rs:1428–1434`); io_uring TLS re-arms after each completion once the hangup poll fired (`backend/uring/event_loop.rs:1655–1659`) |
 | L6 | Open | `runtime/io.rs:4885–4886` says the policy is open; `connection.rs:73–81` unchanged |
-| L7 | Open | `fail_recv` overwrites the stored error (`runtime/mod.rs:952–958`) |
+| L7 | Open at f03eb85d; decided by the owner on 2026-12-07 and implemented by RINGLINE-28: `fail_recv` keeps the first error stored for a generation; an error for a newer generation on a reused slot still replaces an older generation's | `fail_recv` overwrote the stored error (`runtime/mod.rs:952–958`) |
 | L8 | Documented (#1051); the owner chose no bound | `detach_for_recv` has no bound when the cap is `usize::MAX` (`accumulator.rs:783–787`); mio now reaches it through `arm_recv`. The `ParseResult::NeedAtLeast` and `ConfigBuilder::recv_accumulator_max` rustdoc say so |
 | L9 | Open; fixed later by RINGLINE-42 (#1056): errnos are classified as mio does | `on_udp_recv_ended` re-arms on any errno other than `ECANCELED` or `ENOBUFS` (`backend/uring/driver.rs:3484–3492`) |
 | L10 | Fixed, #1016 | 2026-11-24 section |
@@ -2741,7 +2741,7 @@ findings are unaffected.
 | L12 | Fixed, #1040 | probe before removing; own file removed when the acceptor exits |
 | L13 | Open; decided by the owner on 2026-12-04 (defer the error) and implemented by RINGLINE-18 | `DATAGRAMS_SENT` counted at submit (`backend/uring/driver.rs:3416–3418`) |
 | L14 | Open; measured by RINGLINE-18 (reorders with a full send buffer); documented in the `send_to` rustdoc by owner decision; RINGLINE-48 evaluated keeping order; owner decision (2026-12-07): keep as-is, `udp_send_slots(1)` documented in the `send_to` rustdoc | each `udp_send_to` is its own SQE with no link or queue (`backend/uring/driver.rs:3342–3480`) |
-| L15 | Open | `runtime/io.rs:6865–6866` still recommends sending, through `split`, from inside `with_datagram`; `docs/send-writer-design.md:314` says it has not been checked |
+| L15 | Open at f03eb85d; RINGLINE-28 (2026-12-07) added `udp_send_to_inside_with_datagram_echoes_intact` (`tests/udp.rs`), which passes on mio (macOS) and on io_uring (run in the RINGLINE-28 section); the rustdoc recommendation stays. The test shows the receive buffer is not written; it does not settle whether the nested `&mut ActiveDriver` is sound | `runtime/io.rs:6865–6866` recommended sending, through `split`, from inside `with_datagram`; `docs/send-writer-design.md:314` says it has not been checked |
 | L16 | Open; fixed later by RINGLINE-18 | the `setsockopt(SO_REUSEPORT)` result is discarded (`backend/uring/driver.rs:3188–3198`) |
 | L17 | Items 1 (#1041) and 2 (#1044) fixed, 3 in part (#1044: non-UTF-8 paths; abstract names still empty); 4 fixed (#1050, as F7) | `handle_connect` maps `EAGAIN` to `WouldBlock` (`backend/uring/event_loop.rs:4321`); `set_nodelay` on Unix descriptors (`backend/mio/event_loop.rs:637–639`); `from_utf8(..).unwrap_or("")` (`backend/sockaddr.rs:53–55`); portable `abort_connection` returns when `close_requested()` (as F7) |
 
@@ -3677,3 +3677,71 @@ would make them queue for `send_ready` and a chain would not.
 Not measured: a real NIC (all runs used loopback with tbf), more than one
 socket per worker, GSO sends, and connected sockets (the `Send` fast path;
 the test socket is unconnected and uses `SendMsg`).
+
+## RINGLINE-28: ConnStream errors, receive error kept, with_datagram send (2026-12-07)
+
+Owner decisions of 2026-12-07 on L1, L7 and L15, with D3.
+
+- L1: `ConnStream::poll_read` and `poll_fill_buf` take the receive error
+  (`Executor::take_recv_error`) when nothing is buffered and the receive has
+  finished, so a reset reads `Err(ConnectionReset)` and a FIN reads
+  `Ok(0)`. The error is delivered once; later reads give `Ok(0)`. A stream
+  polled after its connection's slot was released (the generation no longer
+  matches) takes the error recorded for its own generation before reporting
+  EOF, as `WithDataResultFuture` does; it never reads the slot's new
+  occupant. `poll_flush` waits on the `SendCompletion` of the last
+  `poll_write` (sends on a connection complete in order). Tests in
+  `tests/stream_echo.rs`: `stream_poll_read_returns_reset_error`,
+  `stream_poll_fill_buf_returns_reset_error`,
+  `stream_read_after_close_returns_reset_error` and
+  `stream_fill_buf_after_close_returns_reset_error` (the stream is moved
+  into a standalone task that reads once the connection's slot has been
+  released, `is_recv_direct` false; a mutation that reverts only the
+  stale-generation branches fails both),
+  `stream_flush_waits_for_queued_sends` (3.2 MB written to a client whose
+  `SO_RCVBUF` is set to 8192 before connecting, and which does not read for
+  500 ms). The tests make no `wait_for_server` probe, so the test's
+  connection is the only one the handler sees.
+- D3: the module doc has an "Errors and flush" section.
+- L7: `fail_recv` keeps the first error for a generation. The owner's
+  wording was "keeps the first stored error"; a later error for a different
+  generation still replaces it, because a new connection on a reused slot
+  would otherwise read `Ok(0)` for its own reset. Tests:
+  `fail_recv_keeps_first_error_for_a_generation` (fails with the fix
+  reverted) and `fail_recv_newer_generation_replaces_older_error`. No
+  integration test observes L7: no path found records two errors for one
+  generation before a reader takes the first.
+- L15: `udp_send_to_inside_with_datagram_echoes_intact` sends the
+  callback's own slice twice from inside `with_datagram` through a split
+  `UdpSendHalf` and checks the bytes are unchanged and the peer receives
+  both copies intact. The slice is the popped entry's `Vec` on mio and a
+  provided-ring buffer returned only after the callback (`ReleaseUdpBuf`)
+  on io_uring; `udp_send` copies into a send pool slot. So the receive
+  buffer is not written, and the `io.rs` recommendation stays. Whether the
+  second `&mut ActiveDriver` the nested `with_state` makes is sound under
+  Rust's aliasing rules is not settled (Miri cannot set up a ring).
+
+Mutation runs, mio on macOS: reverting the read fix (all four
+`take_recv_error` calls in `stream.rs`) fails the four reset tests and
+nothing else among the RINGLINE-28 tests; reverting the flush fix fails
+`stream_flush_waits_for_queued_sends`; reverting L7 fails
+`fail_recv_keeps_first_error_for_a_generation`. Reverting only the
+stale-generation change fails the two `after_close` tests.
+
+io_uring (Linux 6.12, debian-13-6.12 VM, `experiments/conn-stream-errors-linux.toml`):
+SystemsLab experiment 01a25338-4ac3-7163-331e-504da8e1c7ce, kernel
+6.12.116, rustc 1.100.1, the branch diff applied to c720d331. With the fixes:
+`tests/stream_echo.rs` 12 passed, `tests/udp.rs` 42 passed and 1 ignored
+(`udp_gro_splits_a_coalesced_datagram`, io_uring only), the lib tests
+`fail_recv*`, `conn_stream_size` and `a_stored_reset_error*` 5 passed,
+`cargo clippy -p ringline --all-targets -D warnings` clean, and the two
+integration files with `--features force-mio` 12 and 42 passed. Mutations,
+each a test failure at its assertion: the read revert failed the four
+reset tests, the flush revert failed `stream_flush_waits_for_queued_sends`,
+the L7 revert failed `fail_recv_keeps_first_error_for_a_generation`.
+Experiment 01a25362-61d9-7178-c70b-e7a53afdf57f ran the spec on the pushed
+branch at d5652970, after the after-close tests were changed to wait for
+the slot's release: every base step passed, and the read, stale, flush and
+L7 mutations each failed at their assertions (the stale revert failed the
+two `after_close` tests with `Ok(0)`). An earlier run, 01a25317-d019-71b5-10cb-4eb725548309, tested nothing (nextest
+was not installed, and a pipe took clippy's exit status).

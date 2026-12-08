@@ -713,6 +713,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   on mio it failed at the socket with `EPIPE`; a failure at the socket
   closed the connection.
 
+- **Breaking:** `ConnStream` reports a failed receive. With nothing
+  buffered, `poll_read` and `poll_fill_buf` return the recorded error (a
+  reset reads `Err(ConnectionReset)`) once, where they returned `Ok(0)` or
+  an empty slice; a FIN still reads `Ok(0)`. This holds for a stream polled
+  after its connection was torn down too, unless a later connection on the
+  same slot has recorded an error, which replaces it. `poll_flush` can now
+  return `Pending`: it waits until the stream's last write has been sent,
+  and returns that send's error, where it returned `Ready(Ok(()))` at once.
+  The module doc states the behaviour.
+
 - An established TLS connection now receives only while a read is parked or
   a forward from it runs, as a plaintext connection does, until the peer's
   FIN or a reset arrives; from then on it reads to the end with no reader.

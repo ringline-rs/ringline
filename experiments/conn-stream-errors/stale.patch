@@ -1,0 +1,28 @@
+diff --git a/ringline/src/runtime/stream.rs b/ringline/src/runtime/stream.rs
+index 70eb0dc1..63225c7a 100644
+--- a/ringline/src/runtime/stream.rs
++++ b/ringline/src/runtime/stream.rs
+@@ -154,11 +154,7 @@ impl AsyncRead for ConnStream {
+             // check: the error slot is tagged with the generation and is
+             // not cleared at teardown.
+             if driver.connections.generation(conn_index) != generation {
+-                return Poll::Ready(
+-                    executor
+-                        .take_recv_error(conn_index, generation)
+-                        .map_or(Ok(0), Err),
+-                );
++                return Poll::Ready(Ok(0));
+             }
+             let data = driver.accumulators.data(conn_index);
+             if !data.is_empty() {
+@@ -200,9 +193,7 @@ impl AsyncBufRead for ConnStream {
+             // Stale stream (slot released or reused): the recorded error
+             // or EOF; see poll_read.
+             if driver.connections.generation(conn_index) != generation {
+-                return Ok(executor
+-                    .take_recv_error(conn_index, generation)
+-                    .map_or(Ok(None), Err));
++                return Ok(Ok(None));
+             }
+             let data = driver.accumulators.data(conn_index);
+             if !data.is_empty() {

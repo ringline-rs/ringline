@@ -3571,3 +3571,99 @@ fn udp_recv_batch_after_recv_from_hands_out_each_gro_segment_once() {
         .collect();
     assert!(got == want, "events (kind, len, first byte): {summary:?}");
 }
+
+// ── send_to inside with_datagram (audit L15) ───────────────────────────
+
+static SEND_IN_CALLBACK_STARTED: OnceLock<Arc<AtomicUsize>> = OnceLock::new();
+/// Counts callbacks in which the datagram's bytes changed across a `send_to`
+/// of those same bytes.
+static SEND_IN_CALLBACK_ALIASED: AtomicUsize = AtomicUsize::new(0);
+
+/// Echoes every datagram from inside its `with_datagram` closure, sending
+/// the callback's own slice, and checks the slice is unchanged afterwards.
+struct UdpSendInCallback;
+
+impl AsyncEventHandler for UdpSendInCallback {
+    fn on_accept(&self, _conn: Connection) -> impl Future<Output = ()> + 'static {
+        async move {}
+    }
+
+    fn create_for_worker(_id: usize) -> Self {
+        UdpSendInCallback
+    }
+
+    fn on_udp_bind(
+        &self,
+        udp: ringline::UdpSocket,
+    ) -> Option<Pin<Box<dyn Future<Output = ()> + 'static>>> {
+        let started = SEND_IN_CALLBACK_STARTED
+            .get_or_init(Default::default)
+            .clone();
+        Some(Box::pin(async move {
+            let (tx, mut rx) = udp.split();
+            started.fetch_add(1, Ordering::SeqCst);
+            loop {
+                rx.with_datagram(|data, peer| {
+                    let before = data.to_vec();
+                    // Send the receive buffer's own bytes, twice, so the
+                    // second send reads them after the first has run.
+                    let first = tx.send_to(peer, data);
+                    let second = tx.send_to(peer, data);
+                    if data != before.as_slice() || first.is_err() || second.is_err() {
+                        SEND_IN_CALLBACK_ALIASED.fetch_add(1, Ordering::SeqCst);
+                    }
+                })
+                .await;
+            }
+        }))
+    }
+}
+
+#[test]
+fn udp_send_to_inside_with_datagram_echoes_intact() {
+    let _guard = UDP_SLOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    SEND_IN_CALLBACK_STARTED
+        .get_or_init(Default::default)
+        .store(0, Ordering::SeqCst);
+    SEND_IN_CALLBACK_ALIASED.store(0, Ordering::SeqCst);
+
+    let (shutdown, handles) = RinglineBuilder::new(base_config())
+        .bind_udp("127.0.0.1:0".parse().unwrap())
+        .launch::<UdpSendInCallback>()
+        .expect("launch");
+    let addr: SocketAddr = shutdown.bound_udp_addr().expect("bound UDP address");
+    await_handler_started(SEND_IN_CALLBACK_STARTED.get().unwrap());
+
+    let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+
+    // Distinct, patterned payloads of varying sizes, one at a time so each
+    // is checked byte for byte.
+    for round in 0..200usize {
+        let len = 1 + (round * 37) % 1400;
+        let payload: Vec<u8> = (0..len).map(|i| (i * 7 + round) as u8).collect();
+        client.send_to(&payload, addr).unwrap();
+        for copy in 0..2 {
+            let mut buf = vec![0u8; 2048];
+            let (n, src) = client.recv_from(&mut buf).unwrap();
+            assert_eq!(src, addr);
+            assert_eq!(
+                &buf[..n],
+                payload.as_slice(),
+                "round {round} copy {copy}: echoed bytes differ"
+            );
+        }
+    }
+    assert_eq!(
+        SEND_IN_CALLBACK_ALIASED.load(Ordering::SeqCst),
+        0,
+        "a datagram changed across send_to inside its callback"
+    );
+
+    shutdown.shutdown();
+    for h in handles {
+        h.join().unwrap().unwrap();
+    }
+}

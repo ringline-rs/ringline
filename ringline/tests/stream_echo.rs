@@ -411,3 +411,317 @@ fn stream_large_payload() {
         h.join().unwrap().unwrap();
     }
 }
+
+// ── Error and flush behaviour (L1, D3) ───────────────────────────────
+//
+// These tests make no `wait_for_server` probe: `launch` returns with the
+// listener bound and listening, so the test's own connection is the only one
+// the handler sees, and its outcome is not mixed up with a probe's.
+
+use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+
+static READ_OUTCOME: Mutex<Option<String>> = Mutex::new(None);
+static FILL_OUTCOME: Mutex<Option<String>> = Mutex::new(None);
+static STALE_OUTCOME: Mutex<Option<String>> = Mutex::new(None);
+static STALE_FILL_OUTCOME: Mutex<Option<String>> = Mutex::new(None);
+static FLUSHED: AtomicBool = AtomicBool::new(false);
+
+fn outcome(r: std::io::Result<usize>) -> String {
+    match r {
+        Ok(n) => format!("Ok({n})"),
+        Err(e) => format!("Err({:?})", e.kind()),
+    }
+}
+
+struct ReadOnce;
+
+impl AsyncEventHandler for ReadOnce {
+    fn on_accept(&self, conn: Connection) -> impl Future<Output = ()> + 'static {
+        async move {
+            let mut stream = ConnStream::new(conn);
+            let mut buf = [0u8; 16];
+            let out = outcome(stream.read(&mut buf).await);
+            *READ_OUTCOME.lock().unwrap() = Some(out);
+        }
+    }
+    fn create_for_worker(_id: usize) -> Self {
+        ReadOnce
+    }
+}
+
+struct FillOnce;
+
+impl AsyncEventHandler for FillOnce {
+    fn on_accept(&self, conn: Connection) -> impl Future<Output = ()> + 'static {
+        async move {
+            let mut stream = ConnStream::new(conn);
+            let out = outcome(
+                futures_util::AsyncBufReadExt::fill_buf(&mut stream)
+                    .await
+                    .map(|b| b.len()),
+            );
+            *FILL_OUTCOME.lock().unwrap() = Some(out);
+        }
+    }
+    fn create_for_worker(_id: usize) -> Self {
+        FillOnce
+    }
+}
+
+/// Waits, for at most 5 s, until the stream's connection slot has been
+/// released (`is_recv_direct` turns false), so a read after it takes
+/// `ConnStream`'s stale-generation path.
+async fn wait_for_slot_release(stream: &ConnStream) {
+    for _ in 0..500 {
+        if !stream.is_recv_direct() {
+            return;
+        }
+        ringline::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("connection slot not released within 5 s");
+}
+
+/// Moves the stream into a standalone task that reads only after the peer's
+/// reset has closed the connection and released its slot, so the read takes
+/// `ConnStream`'s stale-generation path.
+struct ReadAfterClose;
+
+impl AsyncEventHandler for ReadAfterClose {
+    fn on_accept(&self, conn: Connection) -> impl Future<Output = ()> + 'static {
+        async move {
+            let mut stream = ConnStream::new(conn);
+            let handle = ringline::spawn_with_handle(async move {
+                wait_for_slot_release(&stream).await;
+                let mut buf = [0u8; 16];
+                let out = outcome(stream.read(&mut buf).await);
+                *STALE_OUTCOME.lock().unwrap() = Some(out);
+            })
+            .expect("spawn");
+            let _ = handle.await;
+        }
+    }
+    fn create_for_worker(_id: usize) -> Self {
+        ReadAfterClose
+    }
+}
+
+/// `ReadAfterClose` with `fill_buf` in place of `read`.
+struct FillAfterClose;
+
+impl AsyncEventHandler for FillAfterClose {
+    fn on_accept(&self, conn: Connection) -> impl Future<Output = ()> + 'static {
+        async move {
+            let mut stream = ConnStream::new(conn);
+            let handle = ringline::spawn_with_handle(async move {
+                wait_for_slot_release(&stream).await;
+                let out = outcome(
+                    futures_util::AsyncBufReadExt::fill_buf(&mut stream)
+                        .await
+                        .map(|b| b.len()),
+                );
+                *STALE_FILL_OUTCOME.lock().unwrap() = Some(out);
+            })
+            .expect("spawn");
+            let _ = handle.await;
+        }
+    }
+    fn create_for_worker(_id: usize) -> Self {
+        FillAfterClose
+    }
+}
+
+struct WriteFlush;
+
+impl AsyncEventHandler for WriteFlush {
+    fn on_accept(&self, conn: Connection) -> impl Future<Output = ()> + 'static {
+        async move {
+            let mut stream = ConnStream::new(conn);
+            // 3.2 MB. The client's receive buffer is set small and the client
+            // does not read at first, so the server's send buffer cannot grow
+            // to hold all of it (Linux sizes it from the congestion window,
+            // which does not grow while the receive window limits the flow).
+            let big = vec![0x5Au8; 200 * 16384];
+            if stream.write_all(&big).await.is_err() || stream.flush().await.is_err() {
+                return;
+            }
+            FLUSHED.store(true, Ordering::SeqCst);
+            // Keep the connection until the peer closes.
+            let mut b = [0u8; 1];
+            let _ = stream.read(&mut b).await;
+        }
+    }
+    fn create_for_worker(_id: usize) -> Self {
+        WriteFlush
+    }
+}
+
+/// `setsockopt` of an `int` or `linger` option, asserting success.
+fn set_opt<T>(fd: std::os::fd::RawFd, name: libc::c_int, value: &T, what: &str) {
+    // SAFETY: `fd` is a valid socket and `value` points to `size_of::<T>()`
+    // readable bytes.
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            name,
+            (value as *const T).cast(),
+            std::mem::size_of::<T>() as libc::socklen_t,
+        )
+    };
+    assert_eq!(rc, 0, "{what}: {}", std::io::Error::last_os_error());
+}
+
+/// Connect to `addr`, setting `SO_RCVBUF` to `rcvbuf` before the connect when
+/// given (the receive window is fixed at the handshake).
+fn connect_with(addr: &str, rcvbuf: Option<libc::c_int>) -> TcpStream {
+    use std::os::fd::FromRawFd;
+    let sa: std::net::SocketAddrV4 = addr.parse().expect("IPv4 address");
+    // SAFETY: plain socket creation; the fd is owned by the TcpStream below.
+    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
+    assert!(fd >= 0, "socket: {}", std::io::Error::last_os_error());
+    // SAFETY: `fd` is a socket this function just created and nothing else owns.
+    let stream = unsafe { TcpStream::from_raw_fd(fd) };
+    if let Some(size) = rcvbuf {
+        set_opt(fd, libc::SO_RCVBUF, &size, "SO_RCVBUF");
+    }
+    // SAFETY: an all-zero sockaddr_in is valid; the fields are set below.
+    let mut sin: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+    {
+        sin.sin_len = std::mem::size_of::<libc::sockaddr_in>() as u8;
+    }
+    sin.sin_family = libc::AF_INET as libc::sa_family_t;
+    sin.sin_port = sa.port().to_be();
+    sin.sin_addr.s_addr = u32::from_ne_bytes(sa.ip().octets());
+    // SAFETY: `sin` is a valid sockaddr_in of the length passed.
+    let rc = unsafe {
+        libc::connect(
+            fd,
+            (&sin as *const libc::sockaddr_in).cast(),
+            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+        )
+    };
+    assert_eq!(rc, 0, "connect: {}", std::io::Error::last_os_error());
+    stream
+}
+
+/// Connect and close with `SO_LINGER {on, 0}`, so the server's connection
+/// receives a reset.
+fn reset_client(addr: &str) {
+    let client = connect_with(addr, None);
+    let linger = libc::linger {
+        l_onoff: 1,
+        l_linger: 0,
+    };
+    set_opt(
+        std::os::fd::AsRawFd::as_raw_fd(&client),
+        libc::SO_LINGER,
+        &linger,
+        "SO_LINGER",
+    );
+    drop(client);
+}
+
+fn wait_outcome(slot: &Mutex<Option<String>>) -> String {
+    for _ in 0..500 {
+        if let Some(s) = slot.lock().unwrap().clone() {
+            return s;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("handler did not record an outcome");
+}
+
+fn reset_outcome<H: AsyncEventHandler>(slot: &Mutex<Option<String>>) -> String {
+    *slot.lock().unwrap() = None;
+    let (shutdown, handles) = RinglineBuilder::new(test_config())
+        .bind("127.0.0.1:0".parse().unwrap())
+        .launch::<H>()
+        .unwrap();
+    let addr = shutdown.bound_addr().expect("bound address").to_string();
+    reset_client(&addr);
+    let out = wait_outcome(slot);
+    shutdown.shutdown();
+    for h in handles {
+        h.join().unwrap().unwrap();
+    }
+    out
+}
+
+#[test]
+fn stream_poll_read_returns_reset_error() {
+    assert_eq!(
+        reset_outcome::<ReadOnce>(&READ_OUTCOME),
+        "Err(ConnectionReset)"
+    );
+}
+
+#[test]
+fn stream_poll_fill_buf_returns_reset_error() {
+    assert_eq!(
+        reset_outcome::<FillOnce>(&FILL_OUTCOME),
+        "Err(ConnectionReset)"
+    );
+}
+
+#[test]
+fn stream_read_after_close_returns_reset_error() {
+    assert_eq!(
+        reset_outcome::<ReadAfterClose>(&STALE_OUTCOME),
+        "Err(ConnectionReset)"
+    );
+}
+
+#[test]
+fn stream_fill_buf_after_close_returns_reset_error() {
+    assert_eq!(
+        reset_outcome::<FillAfterClose>(&STALE_FILL_OUTCOME),
+        "Err(ConnectionReset)"
+    );
+}
+
+#[test]
+fn stream_flush_waits_for_queued_sends() {
+    FLUSHED.store(false, Ordering::SeqCst);
+    let (shutdown, handles) = RinglineBuilder::new(
+        test_config_builder()
+            .send_pool(256, 16384)
+            .build()
+            .expect("valid config"),
+    )
+    .bind("127.0.0.1:0".parse().unwrap())
+    .launch::<WriteFlush>()
+    .unwrap();
+    let addr = shutdown.bound_addr().expect("bound address").to_string();
+
+    let mut client = connect_with(&addr, Some(8192));
+    client
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    // Not reading: the queued sends cannot all complete.
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        !FLUSHED.load(Ordering::SeqCst),
+        "flush resolved while the peer had not read the queued bytes"
+    );
+    let mut total = 0usize;
+    let mut buf = vec![0u8; 65536];
+    while total < 200 * 16384 {
+        let n = client.read(&mut buf).unwrap();
+        assert!(n > 0, "early EOF at {total}");
+        total += n;
+    }
+    for _ in 0..200 {
+        if FLUSHED.load(Ordering::SeqCst) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(FLUSHED.load(Ordering::SeqCst), "flush never resolved");
+    drop(client);
+    shutdown.shutdown();
+    for h in handles {
+        h.join().unwrap().unwrap();
+    }
+}
