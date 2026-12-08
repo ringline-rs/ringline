@@ -2320,9 +2320,9 @@ impl Driver {
     }
 
     /// Queue forwarded bytes on the sink. Returns false if the sink is gone,
-    /// its slot was recycled, it was aborted or a close was requested on it
-    /// (a failed write requests one without setting `aborted`), which fails
-    /// the forward.
+    /// its slot was recycled, it was aborted, its write half is shut down or
+    /// a close was requested on it (a failed write requests one without
+    /// setting `aborted`), which fails the forward.
     pub(crate) fn forward_push(&mut self, source: u32, data: &[u8]) -> bool {
         let Some(st) = self.forward_conn[source as usize].as_ref() else {
             return false;
@@ -2334,7 +2334,7 @@ impl Driver {
             || self
                 .connections
                 .get(sink)
-                .is_none_or(|c| c.close_requested())
+                .is_none_or(|c| c.close_requested() || c.write != WriteHalf::Open)
         {
             return false;
         }
@@ -4048,20 +4048,27 @@ pub(crate) mod tests {
         );
     }
 
-    /// A send queued after `shutdown_write` with nothing queued goes out
-    /// after the FIN, so it fails instead of reaching the peer ahead of it.
+    /// A send made after `shutdown_write` is refused at once with
+    /// `BrokenPipe` (`EPIPE`), queues nothing, and the peer reads the FIN.
     #[test]
-    fn a_send_after_shutdown_write_follows_the_fin() {
+    fn a_send_after_shutdown_write_is_refused() {
         use std::io::Read;
         let config = test_config();
         let (mut driver, _wake) = test_driver(&config);
         let (conn_index, mut client) = attach_conn(&mut driver);
         let conn = token(&driver, conn_index);
         driver.make_ctx().shutdown_write(conn);
-        driver.make_ctx().send(conn, b"late").expect("queued");
-        let failed = pump_until_sent(&mut driver, conn_index);
-        assert_eq!(failed.len(), 1, "{failed:?}");
-        assert_eq!(failed[0].1.kind(), io::ErrorKind::BrokenPipe);
+        let err = driver
+            .make_ctx()
+            .send(conn, b"late")
+            .expect_err("refused after shutdown_write");
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(err.raw_os_error(), Some(libc::EPIPE));
+        assert!(
+            driver.queued_sends[conn_index as usize].is_empty(),
+            "nothing is queued"
+        );
+        assert!(pump_until_sent(&mut driver, conn_index).is_empty());
         let mut buf = [0u8; 8];
         assert_eq!(client.read(&mut buf).expect("read the FIN"), 0);
     }

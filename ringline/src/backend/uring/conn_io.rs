@@ -47,7 +47,8 @@ impl ConnCtx {
     /// A forward from this connection to the sink connection that sends from
     /// this connection's accumulator. Refuses, resolving on the first poll: a
     /// forward already running from this connection (`EBUSY`), a stale source
-    /// or sink (`EPIPE`) and a TLS sink (`EPROTOTYPE`).
+    /// or sink, or a sink whose write half is shut down (`EPIPE`), and a TLS
+    /// sink (`EPROTOTYPE`).
     pub(crate) fn forward_to<'a>(
         &self,
         sink_index: u32,
@@ -63,7 +64,12 @@ impl ConnCtx {
                 .is_some_and(|c| c.direct_forwarding)
             {
                 Some(libc::EBUSY)
-            } else if driver.connections.generation(sink_index) != sink_generation {
+            } else if driver.connections.generation(sink_index) != sink_generation
+                || driver
+                    .connections
+                    .get(sink_index)
+                    .is_some_and(|c| c.write != crate::connection::WriteHalf::Open)
+            {
                 Some(libc::EPIPE)
             } else if driver.tls_table.as_ref().is_some_and(|t| t.has(sink_index)) {
                 Some(libc::EPROTOTYPE)

@@ -350,9 +350,10 @@ pub struct Config {
     /// Optional peer to `connect(2)` each UDP socket to, parallel to
     /// `udp_bind`. `None` leaves the socket unconnected (the usual UDP
     /// server case); `Some(peer)` calls `connect()` so the kernel filters
-    /// incoming datagrams to that peer, and on io_uring the runtime uses the
-    /// lighter `RecvUdp`/`SendUdp` opcodes instead of `RecvMsgUdp`/`SendMsgUdp`.
-    /// Saves ~4 microseconds per round trip on single-shot client workloads.
+    /// incoming datagrams to that peer, and on io_uring a send to the peer
+    /// without GSO segmentation uses the lighter `SendUdp` opcode instead of
+    /// `SendMsgUdp`. Receives use `RecvMsgUdp` on every socket, so that GRO
+    /// segments, truncation and empty datagrams are seen.
     /// Must have the same length as `udp_bind` (enforced at validation).
     pub(crate) udp_connect_peers: Vec<Option<SocketAddr>>,
     /// Sockets `launch` bound for zero-port UDP binds, parallel to
@@ -385,19 +386,20 @@ pub struct Config {
     /// kernel coalesces consecutive same-flow datagrams into one `recvmsg`
     /// delivery, carrying the per-segment size in a control message. The
     /// runtime splits the coalesced payload back into individual datagrams
-    /// transparently, so [`UdpSocket::recv_batch`](crate::UdpSocket::recv_batch) /
-    /// [`recv_batch_timed`](crate::UdpSocket::recv_batch_timed) callbacks still
-    /// fire once per datagram. This cuts per-datagram syscall / wake overhead
-    /// dramatically for high-pps flows (e.g. QUIC at large payloads).
+    /// transparently: `recv_from` and `with_datagram` return one datagram per
+    /// call, and [`UdpSocket::recv_batch`](crate::UdpSocket::recv_batch) /
+    /// [`recv_batch_timed`](crate::UdpSocket::recv_batch_timed) callbacks
+    /// fire once per datagram, each counting against `max`. This cuts
+    /// per-datagram syscall / wake overhead dramatically for high-pps flows
+    /// (e.g. QUIC at large payloads).
     ///
     /// A coalesced datagram can be up to ~64 KiB, and on io_uring the
     /// recvmsg header + sockaddr + control + payload share one provided
     /// buffer, so enabling GRO requires `udp_recv_buffer.buffer_size` to be
     /// large enough to hold a full coalesced datagram (validated at startup);
-    /// otherwise the kernel truncates and the datagram is dropped. On
-    /// io_uring it has no effect on `connect(2)`-ed UDP sockets (they use the
-    /// lighter `recv` path, which carries no control message). Linux-only —
-    /// a no-op on other platforms. Default: false.
+    /// otherwise the kernel truncates and the datagram is dropped. It applies
+    /// to `connect(2)`-ed UDP sockets too. Linux-only — a no-op on other
+    /// platforms. Default: false.
     pub(crate) udp_gro: bool,
     /// Optional NVMe passthrough configuration. When set, enables NVMe device
     /// management and `IORING_OP_URING_CMD` submission for direct NVMe I/O.
@@ -1599,9 +1601,8 @@ impl ConfigBuilder {
 
     /// Add a UDP bind address that is then `connect(2)`ed to `peer`. The
     /// kernel filters incoming datagrams to `peer`, on both backends. On
-    /// io_uring the runtime also uses the lighter `RecvUdp`/`SendUdp`
-    /// opcodes instead of the `RecvMsgUdp`/`SendMsgUdp` pair, which saves
-    /// ~4 microseconds per round trip on single-shot client workloads.
+    /// io_uring a send to `peer` without GSO segmentation also uses a plain
+    /// `send` instead of `sendmsg`.
     ///
     /// `launch` returns an error if `connect(2)` fails, for example when
     /// `peer` is in a different address family from `local`. A `send_to` an

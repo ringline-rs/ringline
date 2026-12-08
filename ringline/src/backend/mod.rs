@@ -15,6 +15,7 @@ pub(crate) mod udp_drain;
 #[cfg(target_os = "linux")]
 pub(crate) mod udp_gro;
 
+pub(crate) use sockaddr::UnixAddr;
 #[allow(unused_imports)]
 pub(crate) use sockaddr::sockaddr_to_peer_addr;
 #[allow(unused_imports)]

@@ -45,9 +45,6 @@ pub enum OpTag {
     /// one at a time, and its `ConnSendState` names the waiting send. Payload =
     /// connection generation.
     SendPollOut = 21,
-    /// Multishot recv on a connected UDP socket (no peer info in CQE,
-    /// kernel filters to the connected peer). Lighter than `RecvMsgUdp`.
-    RecvUdp = 22,
     /// Single-shot send on a connected UDP socket (no msghdr, uses the
     /// socket's connected peer). Lighter than `SendMsgUdp`.
     SendUdp = 23,
@@ -138,7 +135,6 @@ impl OpTag {
             18 => Some(OpTag::Fs),
             19 => Some(OpTag::PidfdPoll),
             21 => Some(OpTag::SendPollOut),
-            22 => Some(OpTag::RecvUdp),
             23 => Some(OpTag::SendUdp),
             24 => Some(OpTag::SendMsgCoalesced),
             31 => Some(OpTag::AcceptMulti),
@@ -181,7 +177,6 @@ impl OpTag {
             OpTag::Fs => "fs",
             OpTag::PidfdPoll => "pidfd_poll",
             OpTag::SendPollOut => "send_poll_out",
-            OpTag::RecvUdp => "recv_udp",
             OpTag::SendUdp => "send_udp",
             OpTag::SendMsgCoalesced => "send_msg_coalesced",
             OpTag::AcceptMulti => "accept_multi",

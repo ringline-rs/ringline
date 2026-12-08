@@ -664,7 +664,7 @@ mod cqe_tag_tests {
     /// which gaps we expect, rather than letting an unnoticed new one look
     /// normal — an unregistered slot reads as a counter stuck at zero.
     ///
-    /// Slots 0, 1, 9, 11, 12, 20, 25 to 30 and 32 have no `OpTag` variant.
+    /// Slots 0, 1, 9, 11, 12, 20, 22, 25 to 30 and 32 have no `OpTag` variant.
     #[test]
     fn expected_slots_are_unused() {
         let unused: Vec<usize> = (0..cqe_tag::COUNT)
@@ -672,7 +672,7 @@ mod cqe_tag_tests {
             .collect();
         assert_eq!(
             unused,
-            vec![0, 1, 9, 11, 12, 20, 25, 26, 27, 28, 29, 30, 32],
+            vec![0, 1, 9, 11, 12, 20, 22, 25, 26, 27, 28, 29, 30, 32],
             "unexpected unused CQE_BY_TAG slots"
         );
     }
