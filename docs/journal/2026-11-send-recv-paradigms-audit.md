@@ -1,6 +1,6 @@
 # 2026-11: Audit of the send and receive paradigms
 
-- **Status:** open — 28 confirmed findings (F1 to F28), 10 plausible (PL1 to PL10), 23 documentation findings (D1 to D23) and 18 design limitations put to the owner as questions (L1 to L18). Fixed, chosen by the owner from this record: F1 (#849), F2 (#850), PL10 (#886; its trailing open item closed by #903), and L18 answered with a handshake timeout (#868); F27, F28, L18 and PL10 were found while reviewing those fixes. Fixed later, citing this record: F3 (#1010), F27 and F28 (#1012), F4 and L10 (0.7.0-alpha.189: `SendGuard::as_bytes` replaces `as_ptr_len`, read after the guard is stored in its slab entry), F6 (#1008); after the f03eb85d reconciliation, F21 (#1035) and F17, F18 and D23 item 1's rustdoc half (#1036), F24 and D14 (#1038), PL4 (#1039), L12 (#1040), PL7, D17 and L2 (RINGLINE-23 (#1064); L2 by owner decision on 2026-12-04), L17 item 1 (#1041), L17 item 2 and the non-UTF-8 half of item 3 (#1044), F10 and F20 (#1049), F7, L17 item 4 and F23 (#1050; F23's io_uring `ConnectionAborted` did not reproduce at bab3b0cd on Linux 6.12 or 7.3; the failed-send arm is fixed on both backends), F16, PL9 and D12 (#1051), PL1, PL2 and the zero-copy half of PL6 (#1052), F25, PL3 and L16, with L13 implemented by owner decision and L14 measured (RINGLINE-18; see its section at the end), D6, D8, D9, D11, D13, D15, D20 and D22 (RINGLINE-29, documentation; D10 left by owner decision), and by the same task completed D1 (#921, #925, #955), D5 (#986), D18 (#1006), D19 (#952), F22 (#965, #986) and F26 (#952, #986, #1016); D16 (RINGLINE-29 and RINGLINE-49, documentation); F15, completing #921 and #925 (RINGLINE-20, #1076). Fixed by PRs that did not cite this record: F5 (#928), F8 (#857), F14 (#921), D4 (#965), PL8 (#1028). No longer applies: D7 (`send_chain` removed, #986); F12, F13, D15 as written, and the plaintext halves of L4 and L5 (mio's receive rework, #1026). Partly fixed or partly removed: F24 (#965; completed by #1038), PL6 (#954; completed by #1052), D23 (#1006, #1007). Reconciled against `main` at 146025cc on 2026-11-15, at 97597ea8 on 2026-11-22, at b826b824 (#1016) on 2026-11-24 and at f03eb85d on 2026-12-03, by reading. Open at f03eb85d: 16 confirmed findings, 8 plausible, 21 documentation findings and L1 to L9, L11 to L17 (L12 and L17 item 1 since fixed), with no owner decision recorded on the limitations; the io_uring arm of F23 and PL6's trigger need a Linux run (F23's arm since traced on Linux in #1050; PL6's trigger since read in the kernel source: none on mainline). The invariant list was confirmed by three agents, not agreed line by line with the owner. The TLS halves of L4 and L5 were put to the owner as a proposal (RINGLINE-27); the owner chose receiving only for a parked reader, with a bounded receive before a TLS connection's `Close`, on 2026-12-07, implementation RINGLINE-57
+- **Status:** open — 28 confirmed findings (F1 to F28), 10 plausible (PL1 to PL10), 23 documentation findings (D1 to D23) and 18 design limitations put to the owner as questions (L1 to L18). Fixed, chosen by the owner from this record: F1 (#849), F2 (#850), PL10 (#886; its trailing open item closed by #903), and L18 answered with a handshake timeout (#868); F27, F28, L18 and PL10 were found while reviewing those fixes. Fixed later, citing this record: F3 (#1010), F27 and F28 (#1012), F4 and L10 (0.7.0-alpha.189: `SendGuard::as_bytes` replaces `as_ptr_len`, read after the guard is stored in its slab entry), F6 (#1008); after the f03eb85d reconciliation, F21 (#1035) and F17, F18 and D23 item 1's rustdoc half (#1036), F24 and D14 (#1038), PL4 (#1039), L12 (#1040), PL7, D17 and L2 (RINGLINE-23 (#1064); L2 by owner decision on 2026-12-04), L17 item 1 (#1041), L17 item 2 and the non-UTF-8 half of item 3 (#1044), F10 and F20 (#1049), F7, L17 item 4 and F23 (#1050; F23's io_uring `ConnectionAborted` did not reproduce at bab3b0cd on Linux 6.12 or 7.3; the failed-send arm is fixed on both backends), F16, PL9 and D12 (#1051), PL1, PL2 and the zero-copy half of PL6 (#1052), F25, PL3 and L16, with L13 implemented by owner decision and L14 measured (RINGLINE-18; see its section at the end; kept as-is by owner decision on 2026-12-07 after RINGLINE-48 evaluated keeping order), D6, D8, D9, D11, D13, D15, D20 and D22 (RINGLINE-29, documentation; D10 left by owner decision), and by the same task completed D1 (#921, #925, #955), D5 (#986), D18 (#1006), D19 (#952), F22 (#965, #986) and F26 (#952, #986, #1016); D16 (RINGLINE-29 and RINGLINE-49, documentation); F15, completing #921 and #925 (RINGLINE-20, #1076). Fixed by PRs that did not cite this record: F5 (#928), F8 (#857), F14 (#921), D4 (#965), PL8 (#1028). No longer applies: D7 (`send_chain` removed, #986); F12, F13, D15 as written, and the plaintext halves of L4 and L5 (mio's receive rework, #1026). Partly fixed or partly removed: F24 (#965; completed by #1038), PL6 (#954; completed by #1052), D23 (#1006, #1007). Reconciled against `main` at 146025cc on 2026-11-15, at 97597ea8 on 2026-11-22, at b826b824 (#1016) on 2026-11-24 and at f03eb85d on 2026-12-03, by reading. Open at f03eb85d: 16 confirmed findings, 8 plausible, 21 documentation findings and L1 to L9, L11 to L17 (L12 and L17 item 1 since fixed), with no owner decision recorded on the limitations; the io_uring arm of F23 and PL6's trigger need a Linux run (F23's arm since traced on Linux in #1050; PL6's trigger since read in the kernel source: none on mainline). The invariant list was confirmed by three agents, not agreed line by line with the owner. The TLS halves of L4 and L5 were put to the owner as a proposal (RINGLINE-27); the owner chose receiving only for a parked reader, with a bounded receive before a TLS connection's `Close`, on 2026-12-07, implementation RINGLINE-57
 - **Span:** 2026-11-09 to 2026-11-10 · tree 6851de26 (`main`, 0.7.0-alpha.68) · PRs: #849 (F1), #850 (F2), #868 (L18), #886 (PL10); without citing this record: #857 (F8), #921 (F14; F15 and D1 in part), #925 (F15 and D1 in part), #955 (D1 in part), #928 (F5), #952 (F26 and D19 in part), #954 (PL6 in part), #903 (PL10's open item), #965 (D4; F22 and F24 in part), #986 (D7; F22, F26 and D5 in part), #1028 (PL8), #1026 (F12, F13, D15; L4 and L5 in part), #1007 (D23 in part); citing it: #1006 (D18 and D23 in part), #1008 (F6), #1010 (F3), #1012 (F27, F28), #1016 (F4, L10, F26's adds), #1035 (F21), #1036 (F17, F18, D23 in part), #1038 (F24, D14), #1039 (PL4), #1040 (L12), #1041 (L17 item 1), #1044 (L17 items 2, 3) · reconciled 2026-11-15 at 146025cc, 2026-11-22 at 97597ea8, 2026-11-24 at b826b824 (#1016) and 2026-12-03 at f03eb85d
 
 ## Goal
@@ -2055,6 +2055,13 @@ reading otherwise.
   Owner decision (2026-12-04): measure first; do not change send ordering.
   Measured by RINGLINE-18 on Linux 6.12 and 7.1: with a full send buffer,
   sends from one socket arrive out of order. See its section at the end.
+
+  Evaluated by RINGLINE-48 (2026-12-07): a queue, link chains, an adaptive
+  mix and one send slot measured, and the refused and overtaken sends
+  counted with bpftrace (every inversion overtook a send the socket had
+  refused for room). Owner decision (2026-12-07): keep as-is; the
+  `send_to` rustdoc documents `udp_send_slots(1)` as the way to keep order,
+  with its measured cost. See its section at the end.
 - **L15** The `UdpSocket` rustdoc (`io.rs:5346–5347`) recommends `send_to`
   from inside a `with_datagram` closure. That call makes a second
   `&mut Driver` from the thread-local pointer while the first is still in
@@ -2702,7 +2709,7 @@ findings are unaffected.
 | L11 | Open | connected UDP sockets are armed with `RecvUdp` (`backend/uring/driver.rs:3543–3547`) |
 | L12 | Fixed, #1040 | probe before removing; own file removed when the acceptor exits |
 | L13 | Open; decided by the owner on 2026-12-04 (defer the error) and implemented by RINGLINE-18 | `DATAGRAMS_SENT` counted at submit (`backend/uring/driver.rs:3416–3418`) |
-| L14 | Open; measured by RINGLINE-18 (reorders with a full send buffer); documented in the `send_to` rustdoc by owner decision; RINGLINE-48 evaluates keeping order | each `udp_send_to` is its own SQE with no link or queue (`backend/uring/driver.rs:3342–3480`) |
+| L14 | Open; measured by RINGLINE-18 (reorders with a full send buffer); documented in the `send_to` rustdoc by owner decision; RINGLINE-48 evaluated keeping order; owner decision (2026-12-07): keep as-is, `udp_send_slots(1)` documented in the `send_to` rustdoc | each `udp_send_to` is its own SQE with no link or queue (`backend/uring/driver.rs:3342–3480`) |
 | L15 | Open | `runtime/io.rs:6865–6866` still recommends sending, through `split`, from inside `with_datagram`; `docs/send-writer-design.md:314` says it has not been checked |
 | L16 | Open; fixed later by RINGLINE-18 | the `setsockopt(SO_REUSEPORT)` result is discarded (`backend/uring/driver.rs:3188–3198`) |
 | L17 | Items 1 (#1041) and 2 (#1044) fixed, 3 in part (#1044: non-UTF-8 paths; abstract names still empty); 4 fixed (#1050, as F7) | `handle_connect` maps `EAGAIN` to `WouldBlock` (`backend/uring/event_loop.rs:4321`); `set_nodelay` on Unix descriptors (`backend/mio/event_loop.rs:637–639`); `from_utf8(..).unwrap_or("")` (`backend/sockaddr.rs:53–55`); portable `abort_connection` returns when `close_requested()` (as F7) |
@@ -2849,8 +2856,9 @@ while one waits, or `IOSQE_IO_LINK` chains).
 
 Owner decision (2026-12-04): document now. The `send_to` rustdoc has an
 "Ordering" section and `send_to_gso` points to it; the CHANGELOG has no
-entry, since the behaviour did not change. RINGLINE-48 evaluates a
-per-socket queue, link chains and leaving it as is.
+entry, since the behaviour did not change. RINGLINE-48 evaluated a
+per-socket queue, link chains and leaving it as is; the owner kept it as
+is (see its section at the end).
 
 ## RINGLINE-29: documentation findings (2026-12-04)
 
@@ -3180,3 +3188,288 @@ Not chosen: if the owner did not want the extra close-path request, the second c
 is the status quo plus the reset fix on both backends, and documenting L5's
 TLS half: mio reads with no reader up to `recv_accumulator_max`, and
 io_uring does so after the FIN.
+
+## RINGLINE-48: keeping UDP send order on io_uring (2026-12-07)
+
+Decision (owner, 2026-12-07): keep as-is; `udp_send_slots(1)` is
+documented in the `send_to` rustdoc.
+
+Evaluates L14's options after RINGLINE-18 measured the reordering: a
+per-socket queue, `IOSQE_IO_LINK` chains, or leaving it as documented.
+Branch `task/ringline-48` from `main` at 880a074f. Everything was built and
+run on Linux through SystemsLab context
+01a25259-2cd7-70d7-3339-4c19263429b6 (debian-13-6.12, kernel
+6.12.116+deb13-amd64; debian-13-7.1, kernel 7.1.13+deb13-amd64). No
+behaviour of `main` changed. The prototype was in the branch history at
+d9efe2e9 (off unless `RINGLINE_UDP_ORDERED` is set) and was removed from the
+driver before merge; it is not proposed for merge as written. Each
+experiment applied `git diff 880a074f..<commit>` to 880a074f: 01a2526d
+applied 102ed8e6, 01a25274 applied f4549af6 and 01a2527f applied bfc88d06.
+The driver code at those three commits is identical to d9efe2e9's; to rerun
+them, use d9efe2e9 as the commit. 01a25262 applied an earlier commit of the
+branch with only the queue and link-chain modes.
+
+### What was observed
+
+ringline pushes each UDP send with `msg_flags` 0 (`Ring::submit_sendmsg`,
+`submit_send_udp`), so the send does not carry `MSG_DONTWAIT`. send(2)
+documents `EAGAIN` for a send that would block on a full send buffer. The
+in-kernel mechanism by which io_uring retries such a send, and why the two
+kernels differ below, was not established; this section reports only what
+was counted.
+
+The counts come from a bpftrace script that read the sequence number from
+each datagram's first 8 bytes on entry to the kernel's UDP send function
+and recorded whether the attempt returned `-EAGAIN`, plus the documented
+`io_uring:io_uring_poll_arm` tracepoint (opcode 9, sendmsg). The script
+attached a kprobe to an internal kernel function, so it is not kept in the
+tree; its output is recorded here. A datagram that leaves the send path
+numbered below the highest already sent is a sent-order inversion. Each
+inversion is classified by whether the overtaken ("late") datagram, and the
+one holding the highest number ("leader"), had a refused attempt first.
+The probes slow the sender below 2 Gbit/s, so the traced runs use
+`tbf rate 500mbit`; one run of 200,000 datagrams per row, trace-only
+experiments 01a25274-7659-71d5-1251-f2471c16cf32 (6.12) and
+01a25274-76cb-713c-20ff-23f37f56f669 (7.1).
+
+| Kernel, case, mode | `-EAGAIN` attempts | poll arms | sent-order inversions | late refused, leader refused | late refused, leader fresh | late fresh | receiver inversions |
+|---|---|---|---|---|---|---|---|
+| 6.12 pinned, as-is | 560,566 | 560,566 | 168,758 | 168,758 | 0 | 0 | 168,758 |
+| 6.12 unpinned, as-is | 556,968 | 556,968 | 169,085 | 169,085 | 0 | 0 | 169,085 |
+| 7.1 pinned, as-is | 593,306 | 593,306 | 143,176 | 0 | 143,176 | 0 | 143,176 |
+| 7.1 unpinned, as-is | 570,522 | 570,522 | 139,918 | 127 | 139,791 | 0 | 139,918 |
+| 6.12 unpinned, queue | 1,418,196 | 2 | 173,856 | 0 | 173,856 | 0 | 173,856 |
+| 7.1 unpinned, queue | 1,610,320 | 5 | 176,217 | 0 | 176,217 | 0 | 176,217 |
+| 6.12 unpinned, link chains | 24,018 | 2 | 0 | 0 | 0 | 0 | 0 |
+| 7.1 unpinned, link chains | 26,265 | 6 | 0 | 0 | 0 | 0 | 0 |
+| 6.12 unpinned, adaptive | 24,335 | 2 | 62 | 0 | 62 | 0 | 62 |
+| 7.1 unpinned, adaptive | 26,772 | 3 | 59 | 0 | 59 | 0 | 59 |
+
+What the trace shows:
+
+- As-is, every `-EAGAIN` attempt was followed by a poll arm, and every
+  inversion has a late datagram that had been refused. No datagram sent on
+  its first attempt was ever overtaken.
+- The receiver's inversion count equals the sent-order count in every row.
+  All of the reordering in these runs happens before the datagram leaves
+  the send path, none in the qdisc or on receive.
+- The two kernels differ in which datagram overtakes. On 6.12 the leader
+  had also been refused; on 7.1 the leader went out on its first attempt.
+  I do not know why the kernels split this way.
+- RINGLINE-18 inferred the mechanism as "io_uring retrying an EAGAIN send
+  from its poll wakeup while newer SQEs find room". The 7.1 counts fit
+  that. On 6.12 the datagram that overtakes had itself been refused first.
+
+### Prototypes
+
+At d9efe2e9, in `ringline/src/backend/uring/` (`UdpSendOrder` in
+`driver.rs`, `note_ordered_udp_completion` in `event_loop.rs`), selected by
+`RINGLINE_UDP_ORDERED` at driver construction:
+
+- Mode 1, queue: sends carry `MSG_DONTWAIT` (send(2): fail with `EAGAIN`
+  rather than block), and the trace shows io_uring then completing them
+  with `-EAGAIN` instead of arming a poll (2 and 5 poll arms against 1.4
+  and 1.6 million refused attempts). From the first `-EAGAIN` the socket
+  is blocked: `send_to` holds new sends in ringline; once every earlier send has
+  completed, the oldest waiting send is pushed alone without
+  `MSG_DONTWAIT` (the head, which waits in the kernel for room), and when
+  it completes the rest are pushed in order. Waiting sends are kept in
+  `send_to` order by a per-slot sequence number.
+- Mode 2, queue and link chains: as mode 1, but the waiting sends are
+  pushed as one `IOSQE_IO_LINK` chain (last entry unlinked), so a send's
+  `-EAGAIN` completes the rest of its chain with `-ECANCELED` and those go
+  back to the queue in order. A socket has at most one chain or head in the
+  kernel, and `send_to` holds every send made while one is.
+- Mode 3, adaptive: mode 1 until a send gets `-EAGAIN`, then mode 2 until
+  8 chains in a row (`UDP_CLEAN_CHAINS`) complete without one.
+
+Unit tests for each mode are in `event_loop.rs` at d9efe2e9
+(`ordered_udp_sends_wait_in_order_after_eagain`,
+`linked_ordered_udp_sends_requeue_a_cancelled_chain_in_order`,
+`adaptive_ordered_udp_sends_link_after_eagain`,
+`shutdown_releases_held_ordered_udp_sends`). Every experiment ran
+`cargo clippy -p ringline --all-targets -D warnings` and the lib's `udp`
+unit tests on io_uring before measuring; both passed on both kernels.
+
+Not covered by the prototype: a push refused partway through a chain splits
+it at the engine's submit-to-make-room, after which the two parts are not
+ordered against each other; mode 3's threshold of 8 was not tuned.
+
+### Measurements
+
+`experiments/udp-send-order-ab.toml` runs `tests/udp_send_order.rs`
+(release build; RINGLINE-18 used a debug build, so its percentages are not
+comparable) with 200,000 numbered 1,200-byte datagrams, 256 send slots.
+Each round runs as-is, queue, as-is again (the A-vs-A floor), link chains
+and adaptive in that order, then a blocking std sender in the tbf cases;
+6 rounds per case. Cases: no qdisc and `tbf rate 2gbit burst 64kb limit
+8mb` on lo, each unpinned and under `taskset -c 0`. Share is inversions
+over datagrams received. send ms is the sender's time from first to last
+`send_to`; krate/s is datagrams received per second of the receiver's span.
+Both are means of 6 runs with the range in brackets.
+
+6.12, experiment 01a2526d-e1fc-7146-b088-582c928d259f:
+
+| Case | Mode | Received | Inversions | Share | Max displacement | send ms | krate/s |
+|---|---|---|---|---|---|---|---|
+| no qdisc | as-is | 1,200,000 | 0 | 0 | 0 | 543.0 [525.5–560.0] | 368.5 [357.1–380.5] |
+| no qdisc | as-is again | 1,200,000 | 0 | 0 | 0 | 547.9 [520.9–582.9] | 365.4 [343.0–383.8] |
+| no qdisc | queue | 1,200,000 | 0 | 0 | 0 | 547.2 [518.8–569.5] | 365.9 [351.1–385.4] |
+| no qdisc | link chains | 1,200,000 | 0 | 0 | 0 | 755.7 [748.2–764.5] | 264.3 [261.3–267.0] |
+| no qdisc | adaptive | 1,200,000 | 0 | 0 | 0 | 531.3 [524.7–552.7] | 376.4 [361.8–381.1] |
+| no qdisc, pinned | as-is | 537,433 | 0 | 0 | 0 | 776.1 [773.0–785.1] | 115.7 [115.2–116.6] |
+| no qdisc, pinned | as-is again | 538,764 | 0 | 0 | 0 | 777.4 [774.6–780.4] | 115.8 [114.7–117.2] |
+| no qdisc, pinned | queue | 539,365 | 0 | 0 | 0 | 775.1 [772.5–777.5] | 116.3 [115.4–117.6] |
+| no qdisc, pinned | link chains | 770,507 | 0 | 0 | 0 | 1162.8 [1154.1–1168.4] | 110.5 [109.2–111.3] |
+| no qdisc, pinned | adaptive | 538,460 | 0 | 0 | 0 | 775.4 [774.2–777.3] | 116.0 [115.4–117.1] |
+| tbf | as-is | 1,200,000 | 79,448 | 6.62% | 2,844 | 992.7 | 201.3 |
+| tbf | as-is again | 1,200,000 | 59,148 | 4.93% | 2,388 | 993.0 | 201.3 |
+| tbf | queue | 1,200,000 | 62,494 | 5.21% | 336 | 992.7 | 201.3 |
+| tbf | link chains | 1,200,000 | 1 | 0.00% | 2 | 992.3 | 201.3 |
+| tbf | adaptive | 1,200,000 | 9,690 | 0.81% | 216 | 993.4 | 201.2 |
+| tbf | std | 1,200,000 | 7 | 0.00% | 4 | 993.6 | 201.3 |
+| tbf, pinned | as-is | 874,939 | 280,618 | 32.07% | 1,905 | 1084.2 [1079.4–1092.9] | 134.6 [132.0–136.6] |
+| tbf, pinned | as-is again | 873,942 | 282,036 | 32.27% | 951 | 1084.4 [1077.7–1093.9] | 134.4 [131.7–136.8] |
+| tbf, pinned | queue | 843,131 | 138,516 | 16.43% | 406 | 1107.5 [1102.1–1116.1] | 127.0 [124.6–128.7] |
+| tbf, pinned | link chains | 882,081 | 2 | 0.00% | 3 | 1360.3 [1349.4–1368.9] | 108.2 [107.3–109.4] |
+| tbf, pinned | adaptive | 871,896 | 10,789 | 1.24% | 229 | 1280.2 [1273.8–1285.8] | 113.5 [112.2–114.5] |
+| tbf, pinned | std | 1,079,831 | 0 | 0 | 0 | 1222.9 [1207.8–1239.0] | 147.2 [146.1–148.2] |
+
+7.1, experiment 01a2526d-e2aa-717a-9b6c-f0ac50ab8893:
+
+| Case | Mode | Received | Inversions | Share | Max displacement | send ms | krate/s |
+|---|---|---|---|---|---|---|---|
+| no qdisc | as-is | 1,200,000 | 0 | 0 | 0 | 676.0 [672.2–679.2] | 295.8 [294.4–297.4] |
+| no qdisc | as-is again | 1,200,000 | 0 | 0 | 0 | 674.8 [669.2–682.8] | 296.3 [292.8–298.8] |
+| no qdisc | queue | 1,200,000 | 0 | 0 | 0 | 678.0 [669.5–685.9] | 294.9 [291.5–298.6] |
+| no qdisc | link chains | 1,200,000 | 0 | 0 | 0 | 767.0 [761.4–772.4] | 260.4 [258.6–262.4] |
+| no qdisc | adaptive | 1,200,000 | 0 | 0 | 0 | 681.9 [677.4–686.8] | 293.2 [291.1–295.2] |
+| no qdisc, pinned | as-is | 1,200,000 | 0 | 0 | 0 | 570.4 [568.3–573.9] | 350.7 [348.5–351.9] |
+| no qdisc, pinned | as-is again | 1,200,000 | 0 | 0 | 0 | 569.8 [566.9–573.9] | 351.1 [348.5–352.9] |
+| no qdisc, pinned | queue | 1,200,000 | 0 | 0 | 0 | 570.8 [564.3–575.6] | 350.4 [347.5–354.5] |
+| no qdisc, pinned | link chains | 1,200,000 | 0 | 0 | 0 | 1444.3 [1428.1–1469.7] | 138.3 [135.9–139.9] |
+| no qdisc, pinned | adaptive | 1,200,000 | 0 | 0 | 0 | 568.4 [565.5–571.7] | 351.9 [349.9–353.7] |
+| tbf | as-is | 1,200,000 | 113,652 | 9.47% | 5,309 | 992.6 | 201.3 |
+| tbf | as-is again | 1,200,000 | 162,429 | 13.54% | 6,067 | 992.4 | 201.3 |
+| tbf | queue | 1,200,000 | 136,577 | 11.38% | 359 | 992.8 | 201.3 |
+| tbf | link chains | 1,200,000 | 0 | 0 | 0 | 992.7 | 201.2 |
+| tbf | adaptive | 1,200,000 | 13,780 | 1.15% | 225 | 992.6 | 201.3 |
+| tbf | std | 1,200,000 | 2 | 0.00% | 4 | 993.4 | 201.3 |
+| tbf, pinned | as-is | 1,200,000 | 180,660 | 15.05% | 5,221 | 992.7 | 201.3 |
+| tbf, pinned | as-is again | 1,200,000 | 183,371 | 15.28% | 5,205 | 992.8 | 201.3 |
+| tbf, pinned | queue | 1,200,000 | 247,216 | 20.60% | 376 | 993.0 | 201.3 |
+| tbf, pinned | link chains | 1,200,000 | 0 | 0 | 0 | 1546.4 [1542.0–1549.0] | 129.2 [129.0–129.6] |
+| tbf, pinned | adaptive | 1,200,000 | 17,265 | 1.44% | 232 | 1450.8 [1446.2–1458.3] | 137.7 [137.0–138.2] |
+| tbf, pinned | std | 1,200,000 | 1 | 0.00% | 2 | 1341.3 [1331.3–1357.4] | 149.1 [147.3–150.2] |
+
+An earlier experiment with as-is, queue and link chains only
+(01a25262-092f-717b-dbc6-8d4db95bce3d on 6.12,
+01a25262-09be-7134-ad08-562fb9499e83 on 7.1) gave the same picture: link chains 1 inversion on 6.12 and 0 on
+7.1 with tbf, queue 3.8% and 10.7% unpinned with tbf, and link-chain send
+times within 1% of these.
+
+Reading the tables:
+
+- A-vs-A floor: no qdisc, as-is runs agree within 1% on send ms
+  (543.0/547.9, 676.0/674.8). Inversion counts under tbf vary much more
+  between the two as-is sets: 6.62% against 4.93% on 6.12, 9.47% against
+  13.54% on 7.1. A difference in inversion share smaller than about 4
+  points, unpinned, is inside the floor.
+- Queue alone does not keep order. It caps the displacement near the 256
+  slots (336–406 against 951–6,067), and changes the share by less than the
+  floor unpinned; pinned it halves the share on 6.12 and raises it from 15%
+  to 21% on 7.1. In the trace every remaining inversion is a refused
+  datagram overtaken by a later one that went out on its first attempt.
+- Link chains keep order: 3 inversions in 8.9 million datagrams received
+  across both kernels and all four cases, the std sender's level (10 in
+  4.7 million).
+  The cost, when the send buffer never fills: sender time +39% on 6.12 and
+  +13% on 7.1 unpinned, +50% on 6.12 and +153% on 7.1 pinned. With a full
+  buffer and pinned, receive rate falls 20% (6.12) and 36% (7.1) against
+  as-is; on 7.1 it no longer reaches the 2 Gbit/s tbf rate. The cost comes
+  from one chain per socket in flight, which also wakes the sending task
+  once per freed slot (the `waits` count rises from 781 to about 198,000
+  per run with no qdisc). Where in the chain the time goes was not
+  measured.
+- Adaptive is no slower than as-is in all four no-qdisc rows. With a full buffer it cuts the share
+  about tenfold (to 0.8–1.4%), and caps displacement near 230. In the
+  trace every remaining inversion is a refused datagram overtaken by one
+  sent on its first attempt; I take these to be the batch in flight at
+  each switch from unlinked to linked, which was not traced directly. Pinned with a full buffer, receive
+  rate falls 16% (6.12) and 32% (7.1).
+
+One send slot, as-is driver: `udp_send_slots(1)` (`UDP_SEND_ORDER_SLOTS=1`
+in the test) leaves one send in the kernel at a time, so the next is pushed
+only after the previous completed. Rounds of as-is, one slot, as-is again,
+6 rounds, experiments 01a2527f-fe96-71a8-7346-1902e004c99d (6.12) and
+01a2527f-ff2e-7139-a891-1f19fa770eef (7.1):
+
+| Kernel | Case | as-is send ms | as-is again send ms | one slot send ms | one slot inversions | as-is krate/s | one slot krate/s |
+|---|---|---|---|---|---|---|---|
+| 6.12 | no qdisc | 546.9 | 541.1 | 760.3 | 0 | 365.7 | 263.0 |
+| 6.12 | no qdisc, pinned | 784.2 | 785.7 | 1196.7 | 0 | 115.2 | 111.3 |
+| 6.12 | tbf | 992.7 | 992.7 | 993.8 | 3 in 1.2 M | 201.3 | 201.2 |
+| 6.12 | tbf, pinned | 1086.2 | 1086.6 | 1387.5 | 0 | 133.7 | 109.6 |
+| 7.1 | no qdisc | 668.0 | 673.0 | 765.8 | 0 | 299.4 | 261.2 |
+| 7.1 | no qdisc, pinned | 563.2 | 562.8 | 1453.0 | 0 | 355.1 | 137.7 |
+| 7.1 | tbf | 993.0 | 993.0 | 996.8 | 6 in 1.2 M | 201.3 | 200.6 |
+| 7.1 | tbf, pinned | 992.4 | 992.9 | 1551.3 | 0 | 201.3 | 129.0 |
+
+One slot kept order (the std sender showed 1 and 4 inversions in the same
+tbf runs) at the same cost as link chains, within 3% on every row: 760.3
+against 755.7 ms, 1196.7 against 1162.8, 1453.0 against 1444.3, 1551.3
+against 1546.4, and 129.0 against 129.2 krate/s. In this one-sender test
+the link-chain prototype gains nothing over a setting that already exists.
+The as-is inversion shares in these runs (3.2%/2.2% on 6.12, 4.6%/5.8% on
+7.1, unpinned) are lower than in 01a2526d, which again puts the unpinned
+run-to-run spread at several points.
+
+### #1063's resend
+
+`handle_send_msg_udp` sends a datagram again, once, when its send to the
+connected peer completed with an earlier datagram's `ECONNREFUSED`. As-is,
+the resend is pushed when the completion is handled, behind every send made
+since, so it can arrive after them. In modes 1 to 3 the resend goes back to
+the queue in its `send_to` place and blocks the socket like an `-EAGAIN`,
+so it is pushed before sends made after it. In mode 1 a later send of the
+same batch may already have been issued, so it is still overtaken. In
+mode 2 the `ECONNREFUSED` breaks the chain, the rest come back with
+`-ECANCELED`, and the order is kept. No run here used an unreachable peer;
+this is from reading the prototype.
+
+### Recommendation and decision
+
+Recommended, and accepted by the owner on 2026-12-07: keep as-is, with the
+"Ordering" section RINGLINE-18 added to the `send_to` rustdoc. Do not merge
+the queue (mode 1): it does not keep order and on 7.1 pinned made it worse.
+
+Reasons. UDP promises no order, and the reordering appears only while the
+socket's send buffer is full, that is, while the application sends faster
+than the path drains. The option that keeps order, link chains, costs 13%
+to 153% of sender time when the buffer never fills, which is the common
+case, so it cannot be the default; and in this test it cost the same as
+`udp_send_slots(1)`, which keeps order with no driver change. Adaptive
+removes the cost when the buffer never fills but still reorders about 1% of
+datagrams with displacement in the hundreds, so it cannot be documented as
+ordered, and it still costs 16 to 32% under a full buffer pinned.
+
+The proposal also had two rustdoc additions. The owner accepted the first:
+the `send_to` rustdoc's "Ordering" section now says that
+`udp_send_slots(1)` keeps a socket's sends in call order on io_uring, with
+the one-slot cost measured above against 256 slots (the default of 64 was
+not measured): 14% to 158% more sender time with no qdisc (one-slot send
+ms against the mean of the two as-is sets, 7.1 unpinned to 7.1 pinned), and
+18% (6.12) to 36% (7.1) lower receive rate with tbf, pinned (krate/s
+against the first as-is set). The second, that pacing below the path's rate avoids the
+full buffer that causes the reordering, was not part of the decision and
+was not added.
+
+If ordering in the driver is wanted later, link chains (mode 2) are
+the option that delivered it, as a per-socket opt-in, off by default, with
+the chain-splitting case above handled. Before choosing it over one slot,
+measure a workload where several tasks send on one socket, where one slot
+would make them queue for `send_ready` and a chain would not.
+
+Not measured: a real NIC (all runs used loopback with tbf), more than one
+socket per worker, GSO sends, and connected sockets (the `Send` fast path;
+the test socket is unconnected and uses `SendMsg`).

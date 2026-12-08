@@ -6134,6 +6134,16 @@ impl UdpSendHalf {
     /// a later one. A send to the connected peer that is sent again after an
     /// `ECONNREFUSED` can also arrive after later sends. The mio backend
     /// sends during the call, in call order.
+    ///
+    /// With [`udp_send_slots`](crate::ConfigBuilder::udp_send_slots) set to
+    /// 1, a socket's sends leave in call order on io_uring: the next send is
+    /// submitted only after the previous one completes, so `send_to` returns
+    /// [`PoolExhausted`](crate::error::UdpSendError::PoolExhausted) until
+    /// then. In a loopback test of one task sending 1,200-byte datagrams
+    /// (Linux 6.12 and 7.1, release build), one slot took 14% to 158% longer
+    /// than 256 slots to send 200,000 datagrams when the send buffer never
+    /// filled, and with a full send buffer and sender and receiver on one CPU
+    /// it received 18% to 36% fewer datagrams per second.
     pub fn send_to(&self, peer: SocketAddr, data: &[u8]) -> Result<(), crate::error::UdpSendError> {
         with_state(|driver, _executor| driver.udp_send(self.udp_index, peer, data, None))
     }
