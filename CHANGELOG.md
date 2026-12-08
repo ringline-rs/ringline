@@ -697,6 +697,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `max` times and the return value was smaller than the number of
   callbacks.
 
+- **Breaking:** after `shutdown_write`, every send (`send`, `send_parts`,
+  `send_admitted`, `send_backpressured`, `submit_batch_admitted`,
+  `forward_recv_buf`, `forward_to_conn` with the connection as the sink,
+  `ConnStream::poll_write`) fails with `EPIPE` (`BrokenPipe`) before
+  anything is queued, on both backends, and the connection stays open.
+  `send`, `send_parts` (`build`, `submit_batch`), `forward_recv_buf` and
+  `ConnStream::poll_write` return the error from the call;
+  `send_admitted`, `send_backpressured`, `submit_batch_admitted` and
+  `forward_to_conn` resolve to it on their first poll. A send queued before `shutdown_write`
+  is not affected and goes out ahead of the FIN. Before, a send made while
+  earlier sends were still queued was delivered ahead of the FIN. With
+  nothing queued, a later send on io_uring raced the Shutdown and could be
+  delivered (it was in 5 of 5 runs) or fail at the socket with `EPIPE`, and
+  on mio it failed at the socket with `EPIPE`; a failure at the socket
+  closed the connection.
+
 - **Breaking:** `ConnStream` reports a failed receive. With nothing
   buffered, `poll_read` and `poll_fill_buf` return the recorded error (a
   reset reads `Err(ConnectionReset)`) once, where they returned `Ok(0)` or
@@ -723,6 +739,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   send to the connected peer is sent again once after an `ECONNREFUSED`).
   A caller that stops on any `send_to` error now also stops on an earlier
   datagram's.
+
+- Documentation: the `UdpSendHalf::send_to` rustdoc's "Ordering" section
+  now says that `udp_send_slots(1)` keeps a socket's sends in call order on
+  io_uring, at a measured cost of 14% to 158% more sender time with no
+  qdisc on the interface and 18% to 36% lower receive rate when the send
+  buffer is full and the sender and receiver share one CPU (loopback,
+  against 256 slots). Behaviour is unchanged.
 
 - On io_uring, `ringline/udp` `op=datagrams_sent` counts a UDP send when it
   completes without error; it counted every send at submission, including
@@ -1738,8 +1761,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - Internal: the write half is explicit state on both backends
   (`ConnectionState::write`: `Open` / `ShutdownPending` / `Shutdown`),
-  replacing the `shutdown_pending` flag on the send state. No policy
-  change: sends after `shutdown_write` still fail at the socket. Design:
+  replacing the `shutdown_pending` flag on the send state. The policy for a
+  send after `shutdown_write` is the **Breaking:** entry above. Design:
   `docs/write-half-design.md`.
 
 ### Removed
@@ -2494,14 +2517,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - io_uring: a send that fails (`EPIPE`, `ECONNRESET`, a resubmit the ring
   refused twice) closes the connection and reports the error to a reader
   parked on `with_data_result`, as mio does for an established connection.
-  This includes a plaintext `send` made after `shutdown_write`, which fails
-  at the socket with `EPIPE` and before left the connection open on io_uring, its
-  reader still reading the peer's reply. A plaintext send, a zero-copy
-  send and a plaintext coalesced run left the connection open after
-  draining the queue behind the failed send, so a later send reached the
-  peer after a gap; a TLS chunk and a TLS run closed it without recording
-  why. Whichever of a send and a receive on a reset socket the
-  kernel runs first takes the socket's error and the other reports a plain
+  A plaintext send, a zero-copy send and a plaintext coalesced run left
+  the connection open after draining the queue behind the failed send, so
+  a later send reached the peer after a gap; a TLS chunk and a TLS run
+  closed it without recording why. Whichever of a send and a receive on a
+  reset socket the kernel runs first takes the socket's error and the other reports a plain
   end of stream, so a reader whose connection's send took the error
   resolved `Ok(0)`, documented as a clean peer close. Found by the
   connection-close audit (`docs/journal/2026-11-connection-close-audit.md`,

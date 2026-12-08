@@ -29,9 +29,9 @@
 //! Writes: `poll_write` never returns `Pending`. It copies at most one send
 //! pool slot (`send_copy_slot_size`) per call and returns the length copied.
 //! When the pool is exhausted on io_uring it returns an `Err`; on mio the send
-//! queue is unbounded. A write after `poll_close` is accepted. If earlier
-//! sends were still queued, it is sent ahead of the FIN; otherwise it fails
-//! on the shut-down socket. `poll_flush` resolves
+//! queue is unbounded. A write after `poll_close` fails with `BrokenPipe`
+//! (`EPIPE`), on both backends, because `poll_close` calls `shutdown_write`;
+//! writes made before it still go out ahead of the FIN. `poll_flush` resolves
 //! when every send this stream has queued has completed (the kernel took the
 //! bytes), and returns the error of the last send if it failed.
 //! `poll_close` shuts down the write half and does not wait for queued sends.

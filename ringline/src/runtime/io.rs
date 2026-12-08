@@ -1398,9 +1398,19 @@ impl ConnCtx {
     ///
     /// Any `send_backpressured` still waiting for pool capacity on this
     /// connection fails with [`BrokenPipe`](io::ErrorKind::BrokenPipe) rather
-    /// than waiting for a turn it could no longer use. Already-submitted sends
-    /// are left alone: their bytes may already be on the way, and the FIN is
-    /// ordered behind them. Plain `send` is unaffected either way.
+    /// than waiting for a turn it could no longer use. Sends queued or
+    /// submitted before this call are not affected: their bytes may already be
+    /// on the way, and the FIN is ordered behind them.
+    ///
+    /// A send made after this call fails at once with `EPIPE`
+    /// ([`BrokenPipe`](io::ErrorKind::BrokenPipe)), on both backends, before
+    /// anything is queued, and the connection stays open. This covers every
+    /// send entry point: `send`, `send_parts` (`build` and `submit_batch`)
+    /// and `forward_recv_buf` return the `Err` from the call;
+    /// `send_admitted`, `send_backpressured` and `submit_batch_admitted`
+    /// resolve to it on their first poll; `forward_to_conn` with this
+    /// connection as the sink resolves to it on its first poll; and
+    /// `ConnStream::poll_write` returns it.
     pub(crate) fn shutdown_write(&self) {
         try_with_state(|driver, executor| {
             let mut ctx = driver.make_ctx();
@@ -2167,7 +2177,8 @@ impl RecvHalf {
     ///
     /// Refused at the call, resolving on the first poll without having installed
     /// anything: `EBUSY` if a forward is already running on this connection,
-    /// `EPIPE` if the source or sink slot is already stale, and `EPROTOTYPE` if
+    /// `EPIPE` if the source or sink slot is already stale or the sink's write
+    /// half is shut down ([`SendHalf::shutdown_write`]), and `EPROTOTYPE` if
     /// the sink is a TLS connection.
     ///
     /// A sink that fails mid-forward resolves it `Err`. On io_uring a chunk
@@ -3309,9 +3320,19 @@ impl SendHalf {
     ///
     /// Any `send_backpressured` still waiting for pool capacity on this
     /// connection fails with [`BrokenPipe`](io::ErrorKind::BrokenPipe) rather
-    /// than waiting for a turn it could no longer use. Already-submitted sends
-    /// are left alone: their bytes may already be on the way, and the FIN is
-    /// ordered behind them. Plain `send` is unaffected either way.
+    /// than waiting for a turn it could no longer use. Sends queued or
+    /// submitted before this call are not affected: their bytes may already be
+    /// on the way, and the FIN is ordered behind them.
+    ///
+    /// A send made after this call fails at once with `EPIPE`
+    /// ([`BrokenPipe`](io::ErrorKind::BrokenPipe)), on both backends, before
+    /// anything is queued, and the connection stays open. This covers every
+    /// send entry point: `send`, `send_parts` (`build` and `submit_batch`)
+    /// and `forward_recv_buf` return the `Err` from the call;
+    /// `send_admitted`, `send_backpressured` and `submit_batch_admitted`
+    /// resolve to it on their first poll; `forward_to_conn` with this
+    /// connection as the sink resolves to it on its first poll; and
+    /// `ConnStream::poll_write` returns it.
     ///
     /// On io_uring the shutdown runs on the worker's io-wq pool, and a close
     /// issued before it finishes waits for it; see
@@ -3573,11 +3594,8 @@ fn writable_refusal(
             }),
         );
     }
-    if conn.write != crate::connection::WriteHalf::Open {
-        return Some(io::Error::new(
-            io::ErrorKind::BrokenPipe,
-            "write half is shut down",
-        ));
+    if let Some(e) = crate::handler::write_shutdown_refusal(conn.write) {
+        return Some(e);
     }
     None
 }
@@ -3873,15 +3891,14 @@ impl Future for Admission<'_> {
                     // Waiting for capacity in order to write to a half-closed
                     // socket is never useful, and a doomed entry at the head
                     // of a shared FIFO delays every other connection on this
-                    // worker. `WriteHalf`'s docs leave this policy open for
-                    // plain sends; bounded sends decide it here.
-                    if let Some(conn) = driver.connections.get(this.conn_index)
-                        && conn.write != crate::connection::WriteHalf::Open
+                    // worker. Every send entry point refuses here, or at its
+                    // `DriverCtx` check (`write_shutdown_refusal`).
+                    if let Some(e) = driver
+                        .connections
+                        .get(this.conn_index)
+                        .and_then(|c| crate::handler::write_shutdown_refusal(c.write))
                     {
-                        return this.finish(Err(io::Error::new(
-                            io::ErrorKind::BrokenPipe,
-                            "write half is shut down",
-                        )));
+                        return this.finish(Err(e));
                     }
                     // Likewise a TLS connection whose close_notify is queued:
                     // the send would be refused once it won capacity.
@@ -4353,13 +4370,12 @@ impl<'a> Future for BatchAdmission<'a> {
                     {
                         return this.refuse(e);
                     }
-                    if let Some(conn) = driver.connections.get(this.conn_index)
-                        && conn.write != crate::connection::WriteHalf::Open
+                    if let Some(e) = driver
+                        .connections
+                        .get(this.conn_index)
+                        .and_then(|c| crate::handler::write_shutdown_refusal(c.write))
                     {
-                        return this.refuse(io::Error::new(
-                            io::ErrorKind::BrokenPipe,
-                            "write half is shut down",
-                        ));
+                        return this.refuse(e);
                     }
                     if driver.close_notify_queued(this.conn_index) {
                         return this.refuse(crate::handler::close_notify_sent_error());
@@ -6173,11 +6189,23 @@ impl UdpSendHalf {
     /// On the io_uring backend, datagrams sent on one socket can leave, and
     /// arrive, in a different order from the calls while the socket's send
     /// buffer is full: sends in flight at once are not ordered with each
-    /// other. On a loopback interface with a rate-limiting qdisc and the
-    /// sender and receiver on one CPU, 3% to 12% of datagrams arrived behind
-    /// a later one. A send to the connected peer that is sent again after an
-    /// `ECONNREFUSED` can also arrive after later sends. The mio backend
-    /// sends during the call, in call order.
+    /// other. On a loopback interface with a rate-limiting qdisc, 2% to 14%
+    /// of datagrams arrived behind a later one (release build, Linux 6.12 and
+    /// 7.1), and 15% to 32% with the sender and receiver on one CPU. A send
+    /// to the connected peer that is sent again after an `ECONNREFUSED` can
+    /// also arrive after later sends. The mio backend sends during the call,
+    /// in call order.
+    ///
+    /// With [`udp_send_slots`](crate::ConfigBuilder::udp_send_slots) set to
+    /// 1, a socket's sends leave in call order on io_uring: the next send is
+    /// submitted only after the previous one completes, so `send_to` returns
+    /// [`PoolExhausted`](crate::error::UdpSendError::PoolExhausted) until
+    /// then. In a loopback test of one task sending 1,200-byte datagrams
+    /// (Linux 6.12 and 7.1, release build), one slot took 14% to 158% longer
+    /// than 256 slots to send 200,000 datagrams with no qdisc on the
+    /// interface, where the send buffer did not fill, and with a full send
+    /// buffer and sender and receiver on one CPU it received 18% to 36% fewer
+    /// datagrams per second.
     pub fn send_to(&self, peer: SocketAddr, data: &[u8]) -> Result<(), crate::error::UdpSendError> {
         with_state(|driver, _executor| driver.udp_send(self.udp_index, peer, data, None))
     }

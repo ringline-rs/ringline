@@ -38,6 +38,15 @@ impl ConnCtx {
             {
                 return Err(libc::EPIPE);
             }
+            // A sink whose write half is shut down refuses every send, a
+            // forward's included, as on io_uring.
+            if driver
+                .connections
+                .get(sink_index)
+                .is_some_and(|c| c.write != crate::connection::WriteHalf::Open)
+            {
+                return Err(libc::EPIPE);
+            }
             // Returned, not asserted: `EBUSY` is a documented error of this
             // function, and a `debug_assert` here made that documented path
             // unreachable in every debug build — which is every test run and
