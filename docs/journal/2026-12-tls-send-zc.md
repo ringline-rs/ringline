@@ -103,7 +103,43 @@ control at 1 MiB for an A-vs-A floor; 4 interleaved reps.
 
 ## What happened
 
-(in progress)
+### Verification
+
+The io_uring gate (`experiments/tls-send-zc-verify.toml`, Linux 6.12) passed
+at ada86efc, run `01a2573d-f3c1-71df-b475-bcd5651b1a37`: fmt, clippy with
+`-D warnings` on io_uring, `force-mio`, `tls-buffered` and the stub engine,
+rustdoc, `cargo test -p ringline` on io_uring, and the lib TLS tests with
+`tls-buffered`. The tests are in `event_loop.rs` under "Zero-copy TLS
+ciphertext runs (RINGLINE-62)". One sends two TLS replies as zero-copy runs
+over a loopback TCP connection through the kernel, decrypts what arrives at a
+rustls peer, and checks every pool slot comes back after the notifications.
+The others inject completions: the slots are held from the operation CQE to
+the notification, a short run settles the send it covered and waits for both
+notifications, a run that outlives its connection, an abort, and worker
+exit release every slot, and a run below the threshold, with the threshold
+off, on a Unix-domain connection, at `zero_copy_hold_cap`, or on a plaintext
+connection is copied.
+
+Each of five mutations, applied in the same run, turned a test red
+(`cargo test --lib tls_run` exit 101):
+
+| mutation | |
+|---|---|
+| `release` returns only an entry's own slot, not a run's | 5 tests fail |
+| no run goes zero-copy | 5 tests fail |
+| every run goes zero-copy, whatever the threshold | `tls_runs_below_the_threshold_on_unix_or_at_the_cap_are_copied` |
+| a Unix-domain connection goes zero-copy | same test |
+| a short run settles nothing until its last byte | `a_short_zero_copy_tls_run_settles_what_it_sent_and_waits_for_every_notification` |
+
+The first gate run (`01a25700-e3b5-7193-0f10-2a5a9ddda7b1`) failed clippy on
+an unused accessor and two tests under `tls-buffered`, whose test peer read
+plaintext only after all the ciphertext, so 40 KB overflowed rustls'
+received-plaintext buffer. Both were test-side (ada86efc).
+
+### Measurement
+
+(in progress: 40 cell arms and 5 profiled arms on the pilot context, IDs
+in `experiments/tls-send-zc-arms/`)
 
 ## Outcome
 
