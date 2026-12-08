@@ -439,14 +439,11 @@ jobs:
               sleep 1
             done ) > "$RUNNER_TEMP/memsample.log" 2>&1 &
           test "$(cargo run --locked -q -p ringline-bench --bin bench-server -- --print-backend)" = portable-io_uring
-          # On 16 GiB SystemsLab guests running these commands (Ubuntu 26.04,
-          # kernel 7.0), every ring-setup ENOMEM had CQ 65536 and at most
-          # one free 4 MiB block in the Normal zone, with MemAvailable over
-          # 14 GiB in each dump whose meminfo was recorded. Each selection is
+          # io_uring_setup at CQ 65536 can fail with ENOMEM when the page cache a
+          # build leaves behind holds the free 4 MiB blocks. Each selection is
           # built first, then the page cache is written back and dropped and
-          # memory compacted, which left 700 or more such blocks free; the
-          # sequence then failed in 0 of 13 loops, against 8 of 22 without
-          # (experiments/uring-backend-enomem-dropcache.toml).
+          # memory compacted, so the tests start with those blocks free.
+          # Evidence: experiments/uring-backend-enomem-dropcache.toml.
           free_blocks() {
             sync
             echo 3 | sudo tee /proc/sys/vm/drop_caches > /dev/null
@@ -470,7 +467,7 @@ jobs:
           # Nothing here may be fatal: see the same step in Test.
           set +e
           echo "=== kernel ==="; uname -a
-          echo "=== limits ==="; ulimit -a
+          echo "=== limits of this step's shell (the test step raised memlock to unlimited) ==="; ulimit -a
           echo "=== /proc/meminfo ==="; cat /proc/meminfo
           echo "=== /proc/buddyinfo ==="; cat /proc/buddyinfo
           echo "=== memory pressure (PSI) ==="; cat /proc/pressure/memory 2>/dev/null || echo "no PSI"

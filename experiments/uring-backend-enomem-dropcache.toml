@@ -12,9 +12,11 @@
 # separate checkouts and target directories. Read `LOOP i arm=...
 # cmd=... rc=... enomem=...` lines in run.log, failures in fails.out.
 #
-# Submit with
+# Run each arm on its own fresh guest with one loop: an arm A loop that
+# follows a drop on the same guest is not a control. Submit once per arm with
 #   systemslab submit experiments/uring-backend-enomem-dropcache.toml \
-#     -p ref=<commit on {repo}> -p patch_artifact=<artifact id>
+#     -p ref=<commit on {repo}> -p patch_artifact=<artifact id> -p arms=A
+# and again with `-p arms=C`
 # where the artifact is a git diff against `ref` that prints `ENOMEM_STATE`
 # lines (meminfo, buddyinfo, limits, cgroup memory files) when ring setup
 # fails with ENOMEM. That diff is not committed; the spec stops if it does
@@ -95,8 +97,8 @@ label = "base"
 ref = "c720d331"
 repo = "https://github.com/ringline-rs/ringline"
 patch_artifact = "set-me"
-loops = "3"
-arms = "A C"
+loops = "1"
+arms = "A"
 threads = "4"
 jobs = "4"
 
