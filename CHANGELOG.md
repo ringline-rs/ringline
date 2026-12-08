@@ -1998,9 +1998,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   the send and does not close the connection; later sends fail at once with
   `EPIPE` (`BrokenPipe`), and `is_alive()` is false from the reset on. The
   connection closes when the task drops it. A reset that arrives after the
-  runtime has read the peer's FIN is not seen by a receive: the next send
-  reports it and closes the connection, and plaintext the task has not read
-  is still lost.
+  runtime has read the peer's end (its FIN, or a close_notify) is not seen
+  by a receive: the next send reports it and closes the connection, and
+  plaintext the task has not read by the time the close completes is still
+  lost.
 
 - On io_uring, a UDP socket bound with `udp_bind_connected` received with a
   plain `recv`: with `udp_gro` on, a coalesced GRO receive was delivered as

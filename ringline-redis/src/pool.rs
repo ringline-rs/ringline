@@ -189,9 +189,9 @@ impl Drop for PooledClient {
         };
         // `is_alive()` gates each close below. It is false once the connection
         // is closing or its slot has been released, once the server has
-        // closed or reset its side, and outside the executor. `close` does nothing in
-        // the first and last cases; in the peer-closed case the client's
-        // drop releases its halves, which closes the connection.
+        // closed or reset its side, and outside the executor. `close` does
+        // nothing in the first and last cases; in the peer-closed case the
+        // client's drop releases its halves, which closes the connection.
         //
         // A client that read a desynced reply has called `close()`, which marks
         // the driver connection closing synchronously, so `is_alive` is false

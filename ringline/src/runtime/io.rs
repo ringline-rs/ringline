@@ -2717,7 +2717,8 @@ impl Connection {
     /// shuts the write half, and later sends fail at once with `EPIPE`
     /// (`BrokenPipe`). The connection closes when the task drops it. So
     /// `false` does not mean nothing is left to read: a task that wants that
-    /// plaintext reads until the reader returns the error.
+    /// plaintext reads until the read resolves `0` (`with_data`,
+    /// `with_bytes`) or the error (`with_data_result`).
     ///
     /// The runtime sees a reset on io_uring through the `POLLRDHUP` poll
     /// every plaintext or TLS connection arms. On mio it sees it through the
@@ -2728,9 +2729,11 @@ impl Connection {
     /// arrives behind bytes a plaintext task has not read is seen when a read
     /// reaches it, as is one behind unread TLS bytes under the poll selector
     /// (Hermit without `ringkern-backend`), which has no `ReadClosed`.
-    /// After the peer's FIN the runtime arms no receive for the socket; a
-    /// reset that arrives then is reported by the next send, which closes
-    /// the connection, on TLS too: plaintext no task has read is then lost.
+    /// After the runtime has read the peer's end (its FIN, or a
+    /// close_notify), it arms no receive for the socket; a reset that arrives
+    /// then is reported by the next send, which closes the connection, on TLS
+    /// too: plaintext no task has read by the time the close completes is
+    /// then lost.
     ///
     /// A client deciding whether to reuse a connection checks both:
     /// `is_alive() && !peer_closed()`.
