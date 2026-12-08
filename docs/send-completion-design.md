@@ -172,3 +172,31 @@ encryption is closed on io_uring: `encrypt_tls_send` reserves the slots of
 `TlsTable::ciphertext_capacity` before encrypting and encrypts into them. A
 failure after rustls has sealed a record still fails the operation and closes
 the connection.
+
+## 6. Zero-copy runs of TLS ciphertext
+
+`ConfigBuilder::tls_send_zc_threshold` (default 0, off) sends a coalesced run
+of TLS ciphertext slots as one `SENDMSG_ZC` when the run holds at least that
+many bytes (RINGLINE-62; `docs/journal/2026-12-tls-send-zc.md`).
+
+- `submit_coalesced_run` builds the same slab entry and msghdr for either
+  form; only the opcode and the tag differ (`SendMsgZc` against
+  `SendMsgCoalesced`). The run is one operation at the head of the
+  connection's send queue, and the next run is pushed from its operation
+  CQE, so record order is the queue's order as for the copying form.
+- The run's pool slots stay with the slab entry until its last
+  notification lands, not its operation CQE (Domain Invariant 1).
+  `InFlightSendSlab::release` returns every pool slot an entry holds, so the
+  zero-copy release paths (completion, a completion that outlived its
+  connection, an abandoned retry, worker exit) free a run's slots.
+- An awaited send settles at the operation CQE, as a zero-copy `send_parts`
+  does; a short result settles the sends whose bytes are all sent.
+- A Unix-domain connection, which refuses `SENDMSG_ZC` (#829), and a
+  connection holding `zero_copy_hold_cap` slab entries while the slab is
+  over half used, send the run with the copying `sendmsg`. Nothing is
+  refused, since the ciphertext is already in the pool.
+- From Linux 6.15 the send is charged to `RLIMIT_MEMLOCK` while in flight
+  (unless the process has `CAP_IPC_LOCK`); an `-ENOMEM` takes the plain
+  `send` path of section 4.
+- The pool is not a registered buffer, so the kernel pins the run's pages
+  per send.
