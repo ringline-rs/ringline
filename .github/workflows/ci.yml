@@ -439,8 +439,24 @@ jobs:
               sleep 1
             done ) > "$RUNNER_TEMP/memsample.log" 2>&1 &
           test "$(cargo run --locked -q -p ringline-bench --bin bench-server -- --print-backend)" = portable-io_uring
+          # A ring at the default sizes (CQ 65536) needs a free 4 MiB block.
+          # After a build the page cache holds most of the runner's memory and
+          # none may be free; ring setups then failed with ENOMEM while
+          # MemAvailable was over 14 GiB (experiments/uring-backend-enomem-*.toml).
+          # So each selection is built first, then the page cache is written
+          # back and dropped and memory compacted, then the tests run.
+          free_blocks() {
+            sync
+            echo 3 | sudo tee /proc/sys/vm/drop_caches > /dev/null
+            echo 1 | sudo tee /proc/sys/vm/compact_memory > /dev/null
+            grep Normal /proc/buddyinfo
+          }
+          cargo nextest run --locked --workspace --profile ci --no-run
+          free_blocks
           cargo nextest run --locked --workspace --profile ci
           cargo test --locked --workspace --doc
+          cargo nextest run --locked -p ringline --profile ci --no-run
+          free_blocks
           cargo nextest run --locked -p ringline --profile ci
       # Resource state for an io_uring ENOMEM, as in Test, with the kernel,
       # meminfo, buddyinfo and the cgroup's memory files. It also prints the

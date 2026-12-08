@@ -34,10 +34,20 @@
 # ENOMEM on at least half of its guests (loop 1 failed on all three earlier
 # guests: 01a252b6-8df4, 01a252cc-1030, 01a252eb-92a3); arm C on none.
 #
+# One-arm rerun of 2026-12-08, four guests per arm (A: 01a25307-1fa9,
+# -20d4, -21e5, -22fa; C: 01a25307-2053, -214d, -2262, -2378): arm A failed
+# with ENOMEM on one guest of four (`pr`, 01a25307-1fa9), which refutes the
+# prediction for arm A; arm C failed on none. Before each drop the Normal
+# zone had 242 to 944 free order-10 blocks on these guests, against 0 at
+# every recorded failure, so these guests reached the failing state less
+# often than the earlier ones. Over all runs of this spec and of
+# uring-backend-enomem-ab.toml, arm A (no drop, in loops not preceded by a
+# drop on the same guest) failed in 6 of 14 loops and arm C in 0 of 9.
+#
 # Prediction for the first run, written before it ran: arm A fails with
 # ENOMEM in at least 2 of the loops across both VMs (about half the loops,
-# as above); arm C fails in none, and its `DROP` lines show over 100 free order-10 blocks after the
-# drop. Arm C failing with ENOMEM in any loop refutes the drop as a fix (the
+# as above); arm C fails in none, and its `DROP` lines show over 100 free
+# order-10 blocks after the drop. Arm C failing with ENOMEM in any loop refutes the drop as a fix (the
 # condition is not only reclaimable page cache at the moment the tests
 # start). Arm A failing in none means the sweep did not reproduce the
 # condition and says nothing about arm C.
