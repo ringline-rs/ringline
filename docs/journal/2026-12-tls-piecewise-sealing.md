@@ -1,11 +1,12 @@
 # TLS large replies: sealing one send in pieces
 
 - **Status:** closed. NO-GO: at TLS 1 MiB the prototype is 14.4% slower in
-  req/s and costs 15.8% more cycles per request than its control.
+  req/s and costs 15.8% more cycles per request than its control. A profile
+  puts most of the loss on the prototype's copy of the unsealed plaintext.
 - **Span:** Dec 2026 · RINGLINE-56 · prototype 96742917 on edf6de24 (RINGLINE-55);
   the measured binary was built at f8a1015e, whose library code is 96742917's ·
   SystemsLab contexts `01a24ef9-ce2f-701b-bc64-5aa913a211a9` (io_uring gate) and
-  `01a23e97-0c6d-7088-8562-f507969fc5ec` (cachebench arms)
+  `01a23e97-0c6d-7088-8562-f507969fc5ec` (cachebench arms and the profiled arms)
 - **Where the code is:** the prototype, its tests, the experiment specs and
   the arm lists under `experiments/tls-piecewise-arms/` are on
   brayniac/ringline branch `task/ringline-56` (head 4002f432), not on main. Paths
@@ -15,7 +16,7 @@
 
 RINGLINE-55 (`2026-12-tls-large-reply-copy-cost.md`) found that at large TLS
 replies the kernel's send copy costs about 3x tokio-rustls' per byte, because
-the records have left the cache by the time `tcp_sendmsg` copies them. Its
+the records have left the cache by the time the kernel copies them. Its
 change, edf6de24, submits the ring inside a task pass once 64 KiB of records
 are sealed. That caps sealing across tasks. One `send` of a 1 MiB reply still
 seals all of its ~65 records (`encrypt_to_sends`) before any reaches the
@@ -178,25 +179,76 @@ The 64 KiB cell, where a reply is sealed whole, did not move, so the cost at
 sign to the prediction (-5 to -12% kcyc/req), which refutes it.
 Instructions per request rose 7.7%, above the predicted 1-4%.
 
-No counter or profile was captured. The cachebench server prints ring
-counters only when built with a logging feature, and `bins-rl56a` was not,
-so `op=tls_piece_sealed` and `op=submit_mid_drain` were not observed.
-No arm was profiled: cachebench's `rack/arm.toml` defaults `profile = "0"`
-for measured arms, and a profile needs separate arms with `"profile": "1"`
-left out of the cells. That the mechanism
-engaged rests on the 1 MiB difference and on the knob's default
-(`tls_send_piece`, 64 KiB when `RINGLINE_EXP_TLS_PIECE` is unset).
+No counter was captured. The cachebench server prints ring counters only
+when built with a logging feature, and `bins-rl56a` was not, so
+`op=tls_piece_sealed` and `op=submit_mid_drain` were not observed. The
+measured arms were not profiled (`rack/arm.toml` defaults `profile = "0"`);
+the profile below comes from four separate arms.
+
+### Profile
+
+Four more arms on the same context, with the same bins, profiled and left
+out of the cells (bakeoff be41bca `rack/arm.toml` with `profile = "1"`),
+in the order piecewise, control, control, piecewise:
+
+- `p0-rl56pw` `01a2524c-c9d5-713b-152d-8c05aaf21f44`
+- `p1-rl56ctl` `01a2524c-cadc-7143-e9bf-b383c4a798d9`
+- `p2-rl56ctl` `01a2524c-cb82-7180-3b13-1bb7f8db1190`
+- `p3-rl56pw` `01a2524c-ccaa-712a-e112-662039a518b2`
+
+All four passed cachebench's gates (no errors, 100% hits, client under 10%
+busy, 4.0 server cores). Piecewise ran 2,684 and 2,676 req/s, the control
+3,129 and 3,120: -14.3%, against -14.4% in the unprofiled cells. kcyc/req
+from the PMU counters was 7,281 and 7,382 piecewise, 6,400 and 6,396
+control; profiling raises both against the unprofiled cells.
+
+Method: `perf record -e cpu-clock` at 999 Hz with DWARF call graphs, about
+7,960 samples per arm. µs/req is a bucket's share of samples times server
+cores over req/s. libc's memcpy and memmove are unresolved, so each copy is
+attributed to the nearest named caller. `cpu-clock` in a KVM guest counts
+time, not cycles. The two reps of each side agree within about 10 µs/req on
+every line; the table gives their means.
+
+| µs/req | piecewise | control | difference |
+|---|---|---|---|
+| total | 1,492 | 1,279 | +213 |
+| AES-GCM | 254 | 250 | +4 |
+| user-space copies | 622 | 441 | +182 |
+| of which `tail_buffer` (the copy of the unsealed rest) | 152 | 0 | +152 |
+| of which the seal copy (`tls13_record_in`) | 211 | 177 | +34 |
+| of which the cache's value copy | 203 | 206 | -4 |
+| kernel copies | 79 | 184 | -105 |
+| of which the copy into the socket on send | 44 | 149 | -105 |
+| page zeroing (under `io_uring_enter`) | 149 | 141 | +8 |
+| other kernel network and io_uring time | 294 | 190 | +105 |
+| other | 94 | 76 | +18 |
+
+What it shows:
+
+- The tail copy is the largest added cost: 152 µs/req, a copy the control
+  does not make. The seal copy also rises by 34 µs/req. The later pieces are
+  sealed from the copied buffer; that the rise comes from reading that
+  buffer outside the cache is not measured.
+- The saving the design was after is there: the kernel's copy of the same
+  bytes into the socket falls from 149 to 44 µs/req. This is the effect
+  RINGLINE-55 inferred, now measured on ringline.
+- Other kernel time in the send path rises by 105 µs/req, spread with no
+  leaf above +9. `io_uring_enter` is flat inclusive (about 490 µs/req) while
+  its send part falls by about 40, so about 40 of the 105 is other work
+  inside it and the rest is outside it. This fits about 16 sends per reply
+  in place of about 3; sends per request were not counted.
+- AES-GCM, the cache's value copy, receive copies and page zeroing do not
+  move beyond the reps.
 
 ## Outcome
 
 NO-GO for sealing a large TLS send one 64 KiB piece per send completion.
 
-Likely mechanism, not measured. Both arms ran at 4.00 cores, so the req/s
-loss is the rise in cycles per request (6000/6948 predicts -13.6% against
--14.4% measured), not idle time waiting on completions. Instructions rose
-7.7% (+287k per request) and cycles per instruction rose from 1.60 to 1.72:
-about half the added cycles come from the worse ratio, not from the extra
-instructions. Two causes fit and these runs do not separate them:
+Both arms ran at 4.00 cores, so the req/s loss is the rise in cycles per
+request (6000/6948 predicts -13.6% against -14.4% measured), not idle time
+waiting on completions. Instructions rose 7.7% (+287k per request) and
+cycles per instruction rose from 1.60 to 1.72. Two causes were proposed
+before the profile:
 
 1. Per-piece overhead. The control queues a 1 MiB reply's ~65 sealed slots
    at once, and `submit_coalesced_run` sends up to `MAX_IOVECS` (32) slots,
@@ -209,14 +261,19 @@ instructions. Two causes fit and these runs do not separate them:
    seals the later pieces from that buffer after it has left the cache.
    This can cancel the cache saving the design was meant to get.
 
-A profile of both builds would separate them.
+The profile shows both, and the tail copy costs more. Against the
+control, piecewise adds 152 µs/req in the tail copy, 34 in the seal copy
+and about 105 of other kernel send-path time, and saves 105 in the kernel's
+send copy: +213 µs/req in all.
 
-Reopen when a profile of both builds shows the loss comes from per-piece
-sends rather than the tail copy, with a design that keeps more than one
-piece queued (for example, sealing piece N+1 when piece N is pushed rather
-than when it completes). Or reopen with a send API that keeps the caller's
-buffer alive across completions, so the rest of the reply is not copied.
-Pieces larger than 64 KiB (`RINGLINE_EXP_TLS_PIECE`) were not measured;
+Reopen only with a design that removes both costs: one that seals later
+pieces from the caller's buffer without copying it, which needs a send API
+that keeps that buffer alive across completions, and that keeps more than
+one piece queued so a reply still leaves in a few sends. The profile bounds
+what that could gain (inferred, not tested): with the tail copy, the seal
+copy's rise and the extra send-path time all gone and the kernel saving
+kept, a 1 MiB reply would cost about 80 µs/req less than the control, about
+6% of its 1,279. Pieces larger than 64 KiB (`RINGLINE_EXP_TLS_PIECE`) were not measured;
 tokio's data puts most of the cache cost already at 256 KiB, so a 256 KiB
 piece would recover little of what this was after.
 
