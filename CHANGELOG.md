@@ -9,18 +9,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- On Linux, `RinglineBuilder::bind_unix_abstract(name)` adds a Unix-domain
+  listener bound to an abstract name, and `connect_unix_abstract(name)`
+  connects to one, with the same `timeout` builder as `connect_unix`.
+  `name` is the bytes after the leading NUL, as std's
+  `SocketAddr::from_abstract_name` takes it, with no trailing NUL added.
+  An abstract listener has no file, so nothing is probed or removed;
+  `Runtime::bound_addrs` reports `None` for it, as for a path listener. A
+  connection from `connect_unix_abstract` reports `PeerAddr::Unix` with an
+  empty path. `connect_unix_abstract` is not implemented on mio.
+
 - `ringline::supports(Capability) -> bool` reports whether this build's
   backend has a feature, so a caller can choose a code path, or skip a
   test, by the feature it needs rather than by comparing `backend()`
   against a `Backend`. `Capability` is `#[non_exhaustive]` and has two
   variants: `UdpSendSlots` (UDP sends are copied into send slots and
   complete later; `PoolExhausted` means no slot is free, and a datagram
-  longer than a send pool slot is refused with `Io(InvalidInput)`) and `UdpRecvBufferRing` (UDP receives land in a ring
-  of `udp_recv_buffer` buffers; on an unconnected socket a datagram that
-  does not fit in a buffer with its 144-byte receive header and address
-  region is dropped, and on a connected socket a datagram longer than a
-  buffer is cut short). Both are true on the io_uring backend and false on
-  mio and on the portable driver over io_uring (below).
+  longer than a send pool slot is refused with `Io(InvalidInput)`) and
+  `UdpRecvBufferRing` (UDP receives land in a ring of `udp_recv_buffer`
+  buffers; a datagram that does not fit in a buffer with its 144-byte
+  receive header and address region (176 bytes with `udp_gro`) is
+  dropped). Both are true on the io_uring backend and false on mio and on
+  the portable driver over io_uring (below).
 
 - An opt-in build, `RUSTFLAGS="--cfg ringline_uring_backend"` on Linux 6.8
   or later, runs the portable driver (the one the mio backend uses) on
@@ -652,6 +662,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   atomic refcount operations per GET reply. No mio run has measured it.
 
 ### Changed
+
+- **Breaking:** `bind_unix` and `connect_unix` refuse a path containing a
+  NUL byte at any position, with `InvalidInput`, as std's
+  `UnixListener::bind` does. Before, a path such as `foo\0bar` bound or
+  connected at `foo`, and on Linux a path with a leading NUL bound or
+  connected to an abstract name, with a trailing NUL added to the name
+  that std's `SocketAddr::from_abstract_name` does not add. Use
+  `bind_unix_abstract` and `connect_unix_abstract` (see Added) for
+  abstract names. Both also refuse an empty path with `InvalidInput`;
+  before, on Linux, it bound or connected to the abstract name of zero
+  bytes. `connect_unix` on mio, which does not implement Unix connects,
+  now resolves `InvalidInput` for such a path, and for one too long,
+  before its "not implemented" error. To keep reaching a peer that runs an
+  earlier ringline and names an abstract socket with a leading NUL, pass
+  the name with a trailing NUL, e.g. `bind_unix_abstract(b"foo\0")` for
+  the earlier `bind_unix("\0foo")`.
+
+- **Breaking:** On io_uring, a UDP socket bound with `udp_bind_connected`
+  now reserves 144 bytes of each `udp_recv_buffer` buffer for the receive
+  header and address (176 with `udp_gro`), as an unconnected socket does. A
+  datagram longer than `buffer_size` minus that, up to `buffer_size`, which
+  0.6 delivered, is now dropped, and no metric counts the drop; raise
+  `buffer_size` if a connected socket receives datagrams that long.
+  `recv_from` on such a socket reports the datagram's source address, as on
+  mio, instead of the address passed to `udp_bind_connected`. The two differ
+  when that address is unspecified.
+
+- **Breaking:** `UdpSocket::recv_batch` and `recv_batch_timed` with
+  `udp_gro` on: `max` now counts datagrams, so a GRO receive holding several
+  datagrams runs the callback at most `max` times and leaves the rest queued
+  for the next call, and the return value is the number of callbacks. In
+  0.6 `max` counted kernel receives, so the callback could run more than
+  `max` times and the return value was smaller than the number of
+  callbacks.
 
 - **Breaking:** `ConnStream` reports a failed receive. With nothing
   buffered, `poll_read` and `poll_fill_buf` return the recorded error (a
@@ -1891,6 +1935,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   and on TLS or mio it sent nothing.
 
 ### Fixed
+
+- On io_uring, a UDP socket bound with `udp_bind_connected` received with a
+  plain `recv`: with `udp_gro` on, a coalesced GRO receive was delivered as
+  one datagram with its segments joined, and a datagram longer than a
+  `udp_recv_buffer` buffer was delivered cut short. It now receives with
+  `recvmsg` as an unconnected socket does: GRO segments are delivered one
+  datagram each, and a datagram too long for the buffer is dropped. In
+  0.6.12 and earlier.
+
+- With `udp_gro` on, `recv_batch` and `recv_batch_timed` delivered again the
+  segments of a GRO receive that `recv_from` or `with_datagram` had already
+  returned. Both backends; affects 0.6.
 
 - On io_uring, worker exit did not wait for UDP sends in the kernel or
   cancel a UDP socket's multishot receive: it could free the send copy

@@ -7909,6 +7909,95 @@ fn bind_unix_does_not_delete_a_regular_file() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// A path containing a NUL byte fails the launch with `InvalidInput`, as
+/// std's `UnixListener::bind` does: an interior NUL would cut the path short,
+/// and a leading one would select a Linux abstract name. An empty path fails
+/// the same way, since its address would be the abstract name of zero bytes.
+/// Abstract names are bound with `bind_unix_abstract`.
+#[test]
+fn bind_unix_rejects_a_nul() {
+    use std::os::unix::ffi::OsStrExt;
+    let interior = format!("/tmp/rl-nul-{}\0tail", std::process::id());
+    let leading = format!("\0ringline-nul-{}", std::process::id());
+    for raw in [interior, leading, String::new()] {
+        let path = std::path::Path::new(std::ffi::OsStr::from_bytes(raw.as_bytes()));
+        let result = RinglineBuilder::new(test_config())
+            .bind_unix(path)
+            .launch::<AsyncEcho>();
+        match result {
+            Ok((shutdown, handles)) => {
+                stop_and_join(shutdown, handles);
+                panic!("launch succeeded on {raw:?}");
+            }
+            Err(ringline::Error::Io(e)) => {
+                assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{raw:?}: {e}")
+            }
+            Err(e) => panic!("{raw:?}: unexpected error: {e:?}"),
+        }
+    }
+}
+
+/// `bind_unix_abstract` binds the name with nothing appended: a std client
+/// connects with `SocketAddr::from_abstract_name` of the same bytes, and the
+/// connection echoes. The runtime reports no address for it, as for a path.
+#[cfg(target_os = "linux")]
+#[test]
+fn bind_unix_abstract_echoes_to_a_std_client() {
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::net::{SocketAddr, UnixStream};
+
+    let name = format!("ringline-abstract-{}", std::process::id());
+    let (shutdown, handles) = RinglineBuilder::new(test_config())
+        .bind_unix_abstract(name.as_bytes())
+        .launch::<AsyncEcho>()
+        .expect("launch failed");
+    assert_eq!(shutdown.bound_addrs(), vec![None]);
+
+    let addr = SocketAddr::from_abstract_name(name.as_bytes()).unwrap();
+    let mut stream = UnixStream::connect_addr(&addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    stream.write_all(b"abstract").unwrap();
+    let mut buf = [0u8; 8];
+    stream.read_exact(&mut buf).unwrap();
+    assert_eq!(&buf, b"abstract");
+
+    stop_and_join(shutdown, handles);
+
+    // The listener's socket is closed, so the name is free again.
+    let rebound = std::os::unix::net::UnixListener::bind_addr(&addr);
+    assert!(rebound.is_ok(), "{rebound:?}");
+}
+
+/// An abstract name another socket holds fails the launch with `AddrInUse`
+/// and leaves that socket alone.
+#[cfg(target_os = "linux")]
+#[test]
+fn bind_unix_abstract_name_in_use_fails() {
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
+
+    let name = format!("ringline-abstract-busy-{}", std::process::id());
+    let addr = SocketAddr::from_abstract_name(name.as_bytes()).unwrap();
+    let holder = UnixListener::bind_addr(&addr).unwrap();
+    let result = RinglineBuilder::new(test_config())
+        .bind_unix_abstract(name.as_bytes())
+        .launch::<AsyncEcho>();
+    match result {
+        Ok((shutdown, handles)) => {
+            stop_and_join(shutdown, handles);
+            panic!("launch succeeded on a name in use");
+        }
+        Err(ringline::Error::Io(e)) => {
+            assert_eq!(e.kind(), std::io::ErrorKind::AddrInUse, "{e}")
+        }
+        Err(e) => panic!("unexpected error: {e:?}"),
+    }
+    UnixStream::connect_addr(&addr).expect("the holder still listens");
+    drop(holder);
+}
+
 fn stop_and_join(
     shutdown: ringline::Runtime,
     handles: Vec<std::thread::JoinHandle<Result<(), ringline::Error>>>,

@@ -1,0 +1,109 @@
+# Connected UDP receive and GRO segment hand-out on Linux (RINGLINE-16: F9,
+# F11, L11 and D21 in docs/journal/2026-11-send-recv-paradigms-audit.md).
+#
+# Applies the change to {ref} and, on the io_uring build and on force-mio:
+#   - clippy --all-targets -D warnings;
+#   - ringline/tests/udp.rs in full;
+#   - the ringline lib unit tests in full.
+# Then reverts the fix by restoring {ref}'s ringline/src (tests/udp.rs keeps
+# the new tests) and runs three tests that must fail on io_uring:
+#   udp_gro_splits_a_coalesced_datagram                   (F9, GRO)
+#   udp_connected_drops_a_truncated_datagram              (F9, MSG_TRUNC)
+#   udp_recv_batch_after_recv_from_hands_out_each_gro_segment_once (F11, D21)
+# On force-mio only the third must fail: mio already received connected
+# sockets with recvmsg, and has no buffer ring to truncate into.
+#
+#   git diff <ref> HEAD > change.patch
+#   systemslab artifact upload change.patch --context "$CTX"
+#   systemslab submit experiments/udp-connected-gro-verify.toml --context "$CTX" \
+#     -p image=<image> -p ref=<commit on {repo}> -p patch_artifact=<artifact id>
+
+name = "udp connected GRO verify on {image}"
+
+[params]
+image = "debian-13-6.12"
+ref = "c720d331"
+repo = "https://github.com/ringline-rs/ringline"
+patch_artifact = "set-me"
+
+[[jobs]]
+name = "vm"
+tags = ["validation"]
+
+[[jobs.steps]]
+uses = "anvil-vm"
+
+[jobs.steps.with]
+shape = "z4.c"
+image = "{image}"
+slots = 1
+memory_gib = 8
+ports = 0
+gpu = false
+boot_timeout = 600
+payload_timeout = 5400
+upload = true
+inputs = [{ artifact = "{patch_artifact}", name = "change.patch", dest = "/home/anvil" }]
+artifacts = ["/home/anvil/run.log"]
+payload = '''
+set -o pipefail
+{
+  cat /etc/anvil-instance.json 2>/dev/null; echo
+  echo "== guest =="; uname -r; nproc; grep PRETTY /etc/os-release
+  if ! command -v cc >/dev/null || ! command -v git >/dev/null; then
+    sudo apt-get update -qq
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential git curl >/dev/null
+  fi
+  if ! command -v cargo >/dev/null; then
+    curl -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal -c clippy
+    . "$HOME/.cargo/env"
+  fi
+  rustup component add clippy >/dev/null 2>&1
+  rustc -V
+  sysctl kernel.io_uring_disabled 2>/dev/null
+  sudo prlimit --pid $BASHPID --memlock=unlimited:unlimited --nofile=65536:65536 || exit 1
+  ulimit -n; ulimit -l
+  git clone -q {repo} "$HOME/src" || { echo "CLONE FAILED"; exit 1; }
+  cd "$HOME/src" && git checkout -q {ref} || { echo "CHECKOUT FAILED"; exit 1; }
+  git log --oneline -1
+  sha256sum /home/anvil/change.patch
+  git apply /home/anvil/change.patch || { echo "PATCH FAILED"; exit 1; }
+  git status --short
+  cargo build --locked -q -p ringline-bench --bin bench-server || { echo "BUILD FAILED"; exit 1; }
+  backend=$(./target/debug/bench-server --print-backend)
+  echo "backend=$backend"
+  [ "$backend" = "io_uring" ] || { echo "BACKEND MISMATCH"; exit 1; }
+
+  NEW="udp_gro_splits_a_coalesced_datagram udp_connected_drops_a_truncated_datagram udp_recv_batch_after_recv_from_hands_out_each_gro_segment_once"
+
+  for feat in "" "--features force-mio"; do
+    tag=${feat:+mio}; tag=${tag:-uring}
+    cargo clippy --locked --all-targets $feat -- -D warnings > /home/anvil/clippy-$tag.out 2>&1
+    rc=$?; echo "RESULT $tag clippy_rc=$rc"
+    [ $rc -eq 0 ] || tail -40 /home/anvil/clippy-$tag.out
+    cargo test --locked -p ringline $feat --test udp > /home/anvil/udp-$tag.out 2>&1
+    rc=$?; echo "RESULT $tag udp_rc=$rc"
+    grep -E "^test |test result|panicked|assert" /home/anvil/udp-$tag.out
+  done
+
+  for feat in "" "--features force-mio"; do
+    tag=${feat:+mio}; tag=${tag:-uring}
+    cargo test --locked -p ringline $feat --lib > /home/anvil/lib-$tag.out 2>&1
+    rc=$?; echo "RESULT $tag lib_rc=$rc"
+    grep -E "test result|panicked|FAILED" /home/anvil/lib-$tag.out
+  done
+
+  # Revert the fix: {ref}'s ringline/src, with the new tests/udp.rs.
+  git checkout -q {ref} -- ringline/src
+  git status --short
+  for feat in "" "--features force-mio"; do
+    tag=${feat:+mio}; tag=${tag:-uring}
+    for t in $NEW; do
+      cargo test --locked -p ringline $feat --test udp -- --exact $t > /home/anvil/rev-$tag-$t.out 2>&1
+      rc=$?; echo "RESULT reverted $tag $t rc=$rc"
+      grep -E "^test |panicked|left:|right:|events|lengths" /home/anvil/rev-$tag-$t.out | head -8
+    done
+  done
+} 2>&1 | tee /home/anvil/run.log
+exit 0
+'''
