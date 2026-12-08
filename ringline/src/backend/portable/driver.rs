@@ -2884,22 +2884,10 @@ pub(crate) mod tests {
     /// The returned `WakeHandle` owns what the driver's `WakeFd` points to
     /// and must be bound for the lifetime of the driver
     /// (`let (mut driver, _wake) = test_driver(&config);`).
-    ///
-    /// The driver's ring, on a `ringline_uring_backend` build, is set up at
-    /// SQ 256 and CQ 1024 whatever `config` asks for (no test here depends on
-    /// the sizes). At the defaults, SQ 4096 and CQ 65536, each ring took one
-    /// free 4 MiB block of memory, and with the page cache holding most of
-    /// memory, as on a CI runner after a cargo build, ring setup failed with
-    /// ENOMEM while gigabytes were reclaimable
-    /// (`experiments/ring-enomem-cache.toml`). These tests set up about 37
-    /// rings in a burst.
     fn test_driver(config: &Config) -> (Driver, crate::wakeup::WakeHandle) {
-        let mut config = config.clone();
-        config.sq_entries = 256;
-        config.cq_entries = 1024;
         let ((), handle) = crate::wakeup::create_wake_fd().expect("wake fd");
         let driver = Driver::new(
-            &config,
+            config,
             None,
             handle.as_wake_fd(),
             Arc::new(AtomicBool::new(false)),
