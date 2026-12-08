@@ -127,7 +127,7 @@ Written after 107 of the 140 matrix runs, before this arm ran. In W4 with
 `tcp_wmem` at 256 KiB, TLS gated 128 KiB pieces failed (fast small p99 about
 929 ms, 1,890 of 7,680 stalled peers' pieces waited for room), while TLS
 gated 64 KiB and plaintext gated 128 KiB pieces passed. The stalled peers'
-sockets had `sk_sndbuf` 262,144. A server that sizes pieces as a third of
+sockets had `SO_SNDBUF` 262,144. A server that sizes pieces as a third of
 the send buffer, at most 128 KiB, as Experiment D recommended, sends 85 KiB
 pieces on these sockets, a size the matrix did not run.
 
@@ -192,8 +192,8 @@ Plaintext, on the same binaries and hosts:
   5,080 ended that way and 40 in a settlement abort, a piece the socket
   never finished taking. A piece counts as waiting for room when a send of
   it came back short (`SendCompletion::waited_for_room`). The stalled peers'
-  server-side sockets had `sk_sndbuf` 262,144 and about 235 KB queued
-  (`wmem_queued`, from `ss`), in the TLS and plaintext arms alike, and each
+  server-side sockets had `SO_SNDBUF` 262,144 and about 235 KB queued
+  in the send buffer (`ss -tm`), in the TLS and plaintext arms alike, and each
   stalled peer was sent two pieces in both. Over plaintext no second piece
   waited for room. In every other TLS gated cell, and in the 85 KiB and
   64 KiB arms of this one, no stalled peer's piece waited (0 of 15,360 at
@@ -263,12 +263,13 @@ encrypts the next, which whole replies do not allow.
   piece is partly sent and holds its 9 slots until the kernel takes its last
   byte, and 128 stalled peers' pieces exceed the pool. I do not know why a TLS
   piece is partly sent where a plaintext piece of the same size is not. It is
-  not one send per record: on io_uring `submit_coalesced_run` sends a run of
-  up to 32 queued copy sends, plaintext or ciphertext, as one `sendmsg`, so a
-  128 KiB piece is one `sendmsg` of eight slots either way (131,072 bytes of
+  not one send per record: on io_uring `submit_coalesced_run` sends a run of up
+  to 32 queued copy sends, plaintext or ciphertext, as one `sendmsg`, so a 128
+  KiB piece is one `sendmsg` of eight slots either way (131,072 bytes of
   plaintext, or eight records of 16,413 bytes). A trace of the bytes each
-  `sendmsg` returned, with `wmem_queued` and `sk_sndbuf` before it, for one
-  stalled peer in each transport would separate the candidates.
+  `sendmsg` returned, with the bytes queued in the send buffer and `SO_SNDBUF`
+  before it, for one stalled peer in each transport would separate the
+  candidates.
 - A piece of a third of the send buffer, at most 128 KiB, passed in every cell
   it ran, at 85 KiB on 256 KiB buffers and at 128 KiB on 1 MiB buffers. That
   is the sizing the design specifies, min(`send_buffer_size` / 3, 128 KiB)

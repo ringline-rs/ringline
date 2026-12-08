@@ -219,7 +219,7 @@ every line; the table gives their means.
 | of which the seal copy (`tls13_record_in`) | 211 | 177 | +34 |
 | of which the cache server's value copy (cachebench's store) | 203 | 206 | -4 |
 | kernel copies | 79 | 184 | -105 |
-| of which the copy into the socket on send | 44 | 149 | -105 |
+| of which the copy into the socket on send (perf symbol `tcp_sendmsg_locked`) | 44 | 149 | -105 |
 | page zeroing (under `io_uring_enter`) | 149 | 141 | +8 |
 | other kernel network and io_uring time | 294 | 190 | +105 |
 | other | 94 | 76 | +18 |

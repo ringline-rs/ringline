@@ -1164,8 +1164,8 @@ impl ConfigBuilder {
     /// thread from a list instead; of the two, the last one called applies.
     ///
     /// The kernel refuses, with `EINVAL`, a CPU at or beyond its CPU count or
-    /// offline, and from Linux 6.12, and in the stable series from 6.11.2,
-    /// 6.6.54 and 6.1.113, a CPU outside the process's cpuset.
+    /// offline, and on recent kernels a CPU outside the process's cpuset
+    /// (versions in `docs/worker-startup-errors-design.md`).
     /// [`launch`](crate::RinglineBuilder::launch) then fails with
     /// [`Error::RingSetup`](crate::Error::RingSetup) naming the worker and
     /// the CPU. `build()` does not check the CPU, since the worker count can

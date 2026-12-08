@@ -84,11 +84,11 @@ Stream sends carry `MSG_DONTWAIT`. A send that cannot finish waits in ringline:
 6. The poll stays armed until the connection closes, when `try_finalize_close`, or
    worker exit, cancels it. Since `docs/half-close-design.md` a half-closed connection
    is not closing, so the poll can be armed for the rest of the connection's life.
-   TCP wakes `POLLOUT` waiters only after a send found no room (`tcp_check_space`
-   calls `sk_write_space` only with `SOCK_NOSPACE` set; read from the kernel
-   source, not measured), so the armed poll posts nothing while sends fit, and
-   `wait_for_room` uses it when a send next waits. A
-   poll armed for step 2 costs one ignored CQE per edge. Cancelling when each send
+   TCP is expected to wake `POLLOUT` waiters only after a send found no room
+   (from reading kernel source before the owner's 2026-12-07 rule; not
+   verified by measurement), so the armed poll posts nothing while sends fit,
+   and `wait_for_room` uses it when a send next waits. A poll armed for
+   step 2 costs one ignored CQE per edge. Cancelling when each send
    finishes would race the next send's arm: every poll of a connection has the same
    user_data.
 7. A backstop resubmits every waiting send once a second, whichever poll it waits on.
@@ -177,18 +177,21 @@ send. A control that drops one `POLLOUT` CQE has to be reported as stuck.
 
 6.12 ran once. 6.1 ran twice, and neither run had a stuck or corrupt transfer.
 
-On 6.1 TCP, the send after the FIN returned 32,768 bytes, where 6.12 and 7.2.6 return
-`-EAGAIN`, and the poll stayed silent. `SO_MEMINFO` shows this is the `POLLOUT`
-threshold and no lost edge. `wmem_queued` fell from 136,192 to 120,448 after the socket
-filled, with `sndbuf` 131,072. `send` needs `wmem_queued < sndbuf`, which held.
-`POLLOUT` needs free space of at least `wmem_queued / 2`, which was 10,624 against
-60,224 and did not hold. The next send returned `-EAGAIN`, and `POLLOUT` arrived when
-the reader drained. What freed the 15,744 bytes was not observed; the FIN's ACK is the
-likely source.
+On 6.1 TCP, the send after the FIN returned 32,768 bytes, where 6.12 and 7.2.6
+return `-EAGAIN`, and the poll stayed silent. The bytes queued in the send
+buffer (`SO_MEMINFO`) fell from 136,192 to 120,448 after the socket filled,
+with `SO_SNDBUF` 131,072, so 10,624 bytes of the buffer were free and a send
+took data. The socket did not poll writable at that point. The next send
+returned `-EAGAIN`, and `POLLOUT` arrived when the reader drained. The
+10,624 bytes free were less than half the 120,448 queued. Taking `POLLOUT` to
+need free space of at least half the bytes queued (from reading kernel source
+before the owner's 2026-12-07 rule; not verified by measurement), that
+explains the silence without a lost edge. What freed the 15,744 bytes was not
+observed; the FIN's ACK is the likely source.
 
-So a send can have room while the socket does not poll writable. Step 4 waits in that
-state, the room stays unused until the reader frees enough to reach the threshold, and
-the wait ends when it does.
+So a send can have room while the socket does not poll writable. Step 4
+waits in that state, the room stays unused until the reader frees enough to
+reach the threshold, and the wait ends when it does.
 
 ## Options not chosen
 

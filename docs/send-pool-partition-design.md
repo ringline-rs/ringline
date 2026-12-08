@@ -595,18 +595,19 @@ one bounded send waits per connection; section 3), so neither is built.
 ## Prior art
 
 Most mechanisms here have a precedent; none is listed for the TLS ordering.
-The sources were read on 2026-11-18; where only part of a claim could be
+The sources were read on 2026-11-18. Where only part of a claim could be
 checked, the entry says so.
 
-- Per-socket send buffers in Linux TCP. A socket's queued bytes are limited
-  by `sk_sndbuf` (`SO_SNDBUF`, `net.ipv4.tcp_wmem`), and `tcp_mem` limits
-  all TCP sockets together. A socket at its limit is not reported writable
-  again until its free space is at least half its queued bytes
-  (`__sk_stream_is_writeable`, `sk_stream_min_wspace`,
-  `include/net/sock.h`), so it becomes writable again once its queued bytes
-  fall to about two thirds of `sk_sndbuf`. The cap here is the per-socket
-  limit applied to the send pool, and open question 3 asks whether to copy
-  the gap between the limit and the point at which a connection resumes.
+- Per-socket send buffers in Linux TCP. A socket's queued bytes are limited by
+  `SO_SNDBUF` (`net.ipv4.tcp_wmem`), and `tcp_mem` limits all TCP sockets
+  together (tcp(7)). A socket at its limit is not reported writable again until
+  its free space is at least half its queued bytes, so it becomes writable again
+  once its queued bytes fall to about two thirds of `SO_SNDBUF` (from reading
+  kernel source before the owner's 2026-12-07 rule; not verified by
+  measurement). The cap here is the per-socket limit applied to the send pool,
+  and open question 3 asks whether to copy the gap between the limit and the
+  point at
+  which a connection resumes.
 - Netty's `WriteBufferWaterMark`. A channel becomes unwritable when its
   outbound buffer's pending bytes exceed the high mark (64 KiB by default)
   and writable again when they fall below the low mark (32 KiB), and the
@@ -637,7 +638,7 @@ checked, the entry says so.
   over connections (section 3, not built) would be Nagle's scheme, and turns
   weighted by slots DRR. Linux's `fq` qdisc combines both with a per-flow limit:
   per-flow queues served round-robin with a quantum of two MTUs, and a packet
-  dropped once its flow holds 100 (`flow_limit`, `net/sched/sch_fq.c`). The
+  dropped once its flow holds 100 (tc-fq(8): `quantum`, `flow_limit`). The
   per-flow limit there is the cap here, with a refusal or a wait in place of a
   drop.
 - EASY backfilling (Lifka, "The ANL/IBM SP Scheduling System", 1995;

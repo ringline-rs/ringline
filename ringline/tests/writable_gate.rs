@@ -59,7 +59,7 @@ struct Seen {
     /// socket, began the gate), and when the gate resolved.
     filled_at: Option<Instant>,
     resolved_at: Option<Instant>,
-    /// `send_buffer_size`, and the server socket's `sk_sndbuf` read through
+    /// `send_buffer_size`, and the server socket's `sndbuf` read through
     /// netlink just before and just after it.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     send_buffer: Option<(usize, u32, u32)>,
@@ -69,7 +69,7 @@ struct Seen {
     /// Whether a send of the second fill, which should go in whole, waited.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     refill_waited: Option<bool>,
-    /// The server socket's (`sk_wmem_queued`, `sk_sndbuf`) when the gate
+    /// The server socket's (bytes queued, `SO_SNDBUF`) when the gate
     /// started, after the second fill.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     skmem_at_gate: Option<(u32, u32)>,
@@ -335,12 +335,13 @@ async fn probe_on_a_drained_multishot_connection(conn: &mut Connection) {
 
 /// Linux: with the peer half-closed, fill the socket until a send waits,
 /// which leaves the connection's poll multishot; let the client read it all,
-/// so the poll reports POLLOUT; then fill it again with whole sends until
-/// the kernel's figures say the socket is not writable (`sk_wmem_queued`
-/// above two thirds of `sk_sndbuf`), with no send waiting. The gate must
-/// wait until the client reads again. If the gate resolves and the socket
-/// has become writable meanwhile, as when the autotuner grows `sk_sndbuf`,
-/// it fills again and looks again: the second fill and up to three more.
+/// so the poll reports POLLOUT; then fill it again with whole sends until,
+/// by the threshold `kernel_writable` takes, the socket is not writable
+/// (bytes queued above two thirds of `SO_SNDBUF`), with no send waiting.
+/// The gate must wait until the client reads again. If the gate resolves
+/// and the socket has become writable meanwhile, as when the autotuner grows
+/// `sndbuf`, it fills again and looks again: the second fill and up to three
+/// more.
 #[cfg(target_os = "linux")]
 async fn whole_sends_fill(conn: &mut Connection) {
     static CHUNK: [u8; CHUNK_LEN] = [7; CHUNK_LEN];
@@ -360,12 +361,12 @@ async fn whole_sends_fill(conn: &mut Connection) {
     // queued copy send holds its pool slots until its bytes are in the
     // socket, and the socket can take several MiB. The kernel's figures
     // decide when to stop: the first fill's size counts the client's
-    // receive buffer as well, and `sk_sndbuf` autotunes between the fills.
+    // receive buffer as well, and `sndbuf` autotunes between the fills.
     let ports = (
         SERVER_PORT.load(Ordering::SeqCst),
         CLIENT_PORT.load(Ordering::SeqCst),
     );
-    // The autotuner can grow `sk_sndbuf`, up to tcp_wmem's maximum, while
+    // The autotuner can grow `sndbuf`, up to tcp_wmem's maximum, while
     // the gate waits, which makes the socket writable again: that says
     // nothing of the gate, so fill again and look again, a few times.
     const REFILL_ATTEMPTS: u32 = 4;
@@ -913,7 +914,7 @@ fn a_socket_filled_by_whole_sends_is_not_writable() {
     common::join_workers(&runtime, handles);
 }
 
-/// `send_buffer_size` reads the socket's `sk_sndbuf`, as the kernel reports
+/// `send_buffer_size` reads the socket's `sndbuf`, as `ss -tmi` reports
 /// it through netlink just before or just after.
 #[cfg(target_os = "linux")]
 #[test]
@@ -940,16 +941,18 @@ fn send_buffer_size_is_the_kernel_s_sndbuf() {
     common::join_workers(&runtime, handles);
 }
 
-/// Whether the kernel reports `POLLOUT` for a TCP socket with
-/// (`sk_wmem_queued`, `sk_sndbuf`) `mem`: `__sk_stream_is_writeable`, free
-/// space at least half of what is queued (`tcp_notsent_lowat` at its
-/// default, which never binds).
+/// The threshold this test takes for `POLLOUT` on a TCP socket with
+/// (bytes queued, `SO_SNDBUF`) `mem`: free space at least half of what is
+/// queued (the design docs' assumption; the 6.1 run in
+/// `docs/half-closed-send-wait-design.md` and Experiment D's gate run in
+/// `docs/journal/2026-11-send-admission-d.md` agreed with it).
+/// `tcp_notsent_lowat` stays at its default and is not varied.
 #[cfg(target_os = "linux")]
 fn kernel_writable((queued, sndbuf): (u32, u32)) -> bool {
     i64::from(sndbuf) - i64::from(queued) >= i64::from(queued >> 1)
 }
 
-/// The (`sk_wmem_queued`, `sk_sndbuf`) of the IPv4 TCP socket from local
+/// The (bytes queued, `SO_SNDBUF`) of the IPv4 TCP socket from local
 /// port `local` to remote port `remote`, read as `ss -tmi` reads them: an
 /// `inet_diag` dump over `NETLINK_SOCK_DIAG` with `INET_DIAG_SKMEMINFO`. On
 /// io_uring the runtime's sockets are fixed files, with no fd to read

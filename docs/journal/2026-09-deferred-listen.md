@@ -307,12 +307,12 @@ claim was in doubt.
 
 The fix above claimed `SO_REUSEADDR`'s TIME_WAIT tolerance is needed "at bind
 time" only. **It is not.** Linux runs the port conflict check again inside
-`listen(2)` (`inet_csk_listen_start` → `get_port`), using the socket's flag as
-it is *at that moment*. With the flag cleared, a TIME_WAIT connection on the
-port, such as one a previous instance of the server left behind, fails the
-listen with `EADDRINUSE`. That is a restart within the TIME_WAIT period
-failing `launch()`, and it hit every listener, gated or not, because every
-listener goes through `ListenGates`.
+`listen(2)`, using the socket's flag as it is *at that moment* (the flake below
+shows `listen(2)` failing with `EADDRINUSE`). With the flag cleared, a TIME_WAIT
+connection on the port, such as one a previous instance of the server left
+behind, fails the listen with `EADDRINUSE`. That is a restart within the
+TIME_WAIT period failing `launch()`, and it hit every listener, gated or not,
+because every listener goes through `ListenGates`.
 
 This is what the `AddrInUse` flake was. The first run on Linux after the
 syscall-naming change reported it twice, both

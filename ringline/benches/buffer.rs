@@ -38,7 +38,7 @@ impl AsyncEventHandler for EchoHandler {
 
 fn bench_ringline_buffer_sizes(c: &mut Criterion) {
     // Server ports must stay BELOW Linux's default ephemeral-port range
-    // (/proc/sys/net/ipv4/ip_local_port_range, typically 32768-60999).
+    // (the ip_local_port_range sysctl, typically 32768-60999).
     // Each iteration does tens of thousands of client TCP connects from
     // this same process; their source ports get drawn from the
     // ephemeral range and linger in TIME_WAIT for ~60s after close. If

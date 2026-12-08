@@ -463,8 +463,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             // iteration, so a timer armed in this iteration bounds this wait.
             //
             // A zero bound (a deadline has passed) takes the non-blocking
-            // enter: the kernel would arm an hrtimer and schedule even for a
-            // timeout already past.
+            // enter: there is nothing to wait for.
             if self.may_block() {
                 match self.wait_bound() {
                     Some(bound) if bound.is_zero() => {
@@ -1744,17 +1743,14 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
 
     /// Arm the hangup poll of an open connection whose hangup peek returned
     /// `-EAGAIN` or `-EINTR`. The peek is a `MSG_PEEK | MSG_DONTWAIT` receive,
-    /// which sets `REQ_F_NOWAIT`, so io_uring completes it with `-EAGAIN`
-    /// rather than waiting (`io_recv_prep`, `io_queue_async` in
-    /// io_uring/{net,io_uring}.c). `tcp_recvmsg_locked` returns `-EAGAIN`
-    /// only with nothing queued, no FIN, no pending `sk_err` and the socket
-    /// not closed. After a hangup poll completion, the poll fired on
-    /// something the peek no longer sees: an `sk_err` that a send took first
-    /// (`sock_error` clears it), or `EPOLLERR` for a non-empty
-    /// `sk_error_queue` (`tcp_poll`), which a receive without `MSG_ERRQUEUE`
-    /// does not read. Without a poll, nothing would see a later FIN or reset
-    /// while no read parks (PL1). A recheck peek that finds the poll still
-    /// armed needs nothing.
+    /// which completes with `-EAGAIN` when nothing is queued (recv(2)). A peek
+    /// that returns `-EAGAIN` sees no data, no FIN and no pending socket error.
+    /// After a hangup poll completion, the poll may have fired on something the
+    /// peek does not see: a socket error that a send took first, or `EPOLLERR`
+    /// for a non-empty error queue, which a receive without `MSG_ERRQUEUE` does
+    /// not read. Without a poll, nothing would see a later FIN or reset while
+    /// no read parks (PL1). A recheck peek that finds the poll still armed
+    /// needs nothing.
     ///
     /// The first such peek re-arms the poll at once. A poll on a socket whose
     /// error queue stays non-empty completes at once (`EPOLLERR` cannot be
@@ -1981,7 +1977,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             OpTag::Shutdown => self.handle_shutdown(ud, result),
             // The `Close` CQE releases the slot. A failure of this lead
             // changes nothing and is not counted: `ENOTCONN` when the socket
-            // is already in `TCP_CLOSE` (reset, failed connect, or both FINs
+            // is not connected (reset, failed connect, or both FINs
             // exchanged).
             OpTag::CloseShutdown => {}
             // Ignored likewise: the `Close` CQE releases the slot. The
@@ -3616,11 +3612,12 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         }
 
         // Count a pending notification exactly when the kernel says one is
-        // coming: IORING_CQE_F_MORE on the main CQE. It is set on error and on
-        // a zero result too (`io_sendrecv_fail`, `io_sendmsg_zc`), so keying on
-        // `result > 0` released the entry early, and the late notification
-        // then decremented whichever send reused it (#487). Without F_MORE no
-        // notification follows, and counting one would leak the entry.
+        // coming: IORING_CQE_F_MORE on the main CQE. #488 found that a main
+        // CQE with an error or a zero result can carry F_MORE; keying on
+        // `result > 0` released the entry then, and a late notification
+        // decremented whichever send reused it (#487's notification-underflow
+        // panic). Without F_MORE no notification follows, and counting one
+        // would leak the entry.
         if cqueue::more(flags) {
             self.driver.send_slab.inc_pending_notifs(slab_idx);
         }
@@ -4155,14 +4152,13 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         }
 
         if result <= 0 {
-            // A multishot `recvmsg` never completes with 0: a datagram,
-            // empty or not, completes with the header length added
-            // (`io_recvmsg_multishot`, io_uring/net.c). An error completion
-            // carries no buffer on mainline, since `io_recvmsg` recycles the
-            // selected buffer before `io_recv_finish` (`io_kbuf_recycle`,
-            // then `io_put_kbuf` finds no buffer flag). A buffer reported
-            // anyway is returned here, so that no completion can shrink the
-            // socket's ring.
+            // A multishot `recvmsg` result counts the header length, so an
+            // empty datagram does not complete with 0
+            // (`udp_echo_zero_byte_datagram` in `tests/udp.rs` receives one;
+            // docs/journal/2026-11-send-recv-paradigms-audit.md, PL2). An
+            // error completion is not expected to carry a buffer (not
+            // verified by a run). A buffer reported anyway is returned
+            // here, so that no completion can shrink the socket's ring.
             if let Some(bid) = cqueue::buffer_select(flags) {
                 self.driver.udp_provided_bufs[idx].on_handout();
                 self.driver.udp_pending_replenish.push((udp_index, bid));
@@ -8235,8 +8231,8 @@ mod tests {
             events: libc::POLLRDHUP,
             revents: 0,
         };
-        // Linux 6.1 releases a closed fixed file about 1.1 s later (`HZ` in
-        // `io_rsrc_node_ref_zero`), measured on 6.1.159.
+        // Linux 6.1 releases a closed fixed file about 1.1 s later, measured
+        // on 6.1.159.
         let n = unsafe { libc::poll(&mut pfd, 1, 2500) };
         n > 0 && pfd.revents & (libc::POLLRDHUP | libc::POLLHUP) != 0
     }
@@ -10007,10 +10003,12 @@ mod tests {
     const CQE_F_MORE: u32 = 1 << 1; // IORING_CQE_F_MORE
     const CQE_F_NOTIF: u32 = 1 << 3; // IORING_CQE_F_NOTIF
 
-    /// The kernel posts a ZC notification whenever the main CQE carries
-    /// `IORING_CQE_F_MORE` -- including on error (`io_sendrecv_fail`) and on
-    /// a zero result (`io_sendmsg_zc` sets it unconditionally). The entry must
-    /// stay in use until that notification arrives.
+    /// A ZC notification follows whenever the main CQE carries
+    /// `IORING_CQE_F_MORE`, whatever its result. #488 found that a main CQE
+    /// with an error or a zero result can carry F_MORE; releasing the entry
+    /// then let a late notification decrement whichever send reused it
+    /// (#487's notification-underflow panic). The entry must stay in use until
+    /// that notification arrives.
     #[test]
     fn handle_send_msg_zc_error_with_f_more_waits_for_its_notification() {
         for result in [-libc::ECONNRESET, 0] {

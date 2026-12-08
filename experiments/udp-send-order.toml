@@ -6,9 +6,9 @@
 #   tbf-std  tbf on lo, blocking std sender ({std_runs} runs)
 #   pin      tbf on lo, ringline sender, taskset -c 0 ({runs} runs)
 #   pin-std  tbf on lo, blocking std sender, taskset -c 0 ({std_runs} runs)
-# tbf holds sent skbs without orphaning them, so the socket's send buffer
-# fills and sends wait for room (netem with a delay orphans them at enqueue,
-# so an earlier netem run never filled it). The std sender leaves the socket
+# On loopback with the default noqueue qdisc no send waited for room, and
+# with netem delay 1ms none did either; with tbf the socket's send buffer
+# filled and sends waited (RINGLINE-18 runs). The std sender leaves the socket
 # in order, so its inversions are made after the send path (loopback receive
 # on two CPUs' backlogs); pinning to one CPU removes that path.
 # Prediction: control and pin-std show inversions=0; tbf-std may not. The

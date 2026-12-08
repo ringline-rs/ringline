@@ -11,12 +11,9 @@
 //! higher number. It asserts nothing about the order; it prints one line
 //! starting `udp-send-order:` for the experiment to collect.
 //!
-//! The send buffer only fills when something holds the sent skbs charged
-//! to the socket. On loopback with the default `noqueue` qdisc,
-//! `loopback_xmit` orphans each skb at transmit, so no send waits. `netem`
-//! with a delay does not help: it orphans the skb at enqueue
-//! (`skb_orphan_partial`). `tbf` holds skbs without orphaning them, so the
-//! socket's send buffer fills and sends wait for room. Run it as root:
+//! On loopback with the default `noqueue` qdisc no send waited for room, and
+//! with `netem` delay 1ms none did either; with `tbf` the socket's send
+//! buffer filled and sends waited (RINGLINE-18 runs). Run it as root:
 //!
 //! ```text
 //! tc qdisc add dev lo root tbf rate 2gbit burst 64kb limit 8mb

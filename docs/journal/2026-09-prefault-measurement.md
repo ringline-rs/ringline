@@ -9,7 +9,7 @@
 
 `vec![0u8; n]` goes through `alloc_zeroed`, so a large pool is mapped but
 untouched — every page is the shared zero page until written. On the recv path
-that first write is the *kernel* copying an skb in, so the minor fault lands on
+that first write is the *kernel* copying received data in, so the minor fault lands on
 the completion path rather than at startup.
 
 #419 added `ConfigBuilder::prefault_buffers(bool)`, default off, claiming it

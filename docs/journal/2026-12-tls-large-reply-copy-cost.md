@@ -18,8 +18,8 @@ with about equal instructions per request (3881k against 3782k). The setup: 4
 workers, 128 connections, 90/10 GET/SET, closed loop, TLS 1.3 AES-128-GCM with
 the `ring` provider, server in a 12-core guest on a Threadripper 1950X (8 MiB L3
 shared by the 4 workers), SMT off. Profiles put the difference in copies. The
-kernel's `tcp_sendmsg` copy cost about 3x tokio's per AES-sealed byte, with
-ringline copying no more bytes. Two hypotheses were given:
+kernel's copy under the perf symbol `tcp_sendmsg` cost about 3x tokio's per
+AES-sealed byte, with ringline copying no more bytes. Two hypotheses were given:
 
 1. Records are sealed into send-pool slots long before the kernel copies them,
    so they have left the cache by the copy.
@@ -51,9 +51,9 @@ in that cell; "within floor" means it is not.
   after every ready task has run (`poll_ready_tasks`, then `ring.flush()` in
   `AsyncEventLoop::run`).
 - The kernel copy runs inline in `io_uring_enter` on the worker thread
-  (profile stacks: `io_submit_sqes` → `io_issue_sqe` → `io_sendmsg` →
-  `tcp_sendmsg` → `_copy_from_iter`), not on an io-wq thread. It is not a
-  cross-core copy.
+  (perf stacks in experiments `01a24c39-a686` and `01a24c39-a714`:
+  `io_submit_sqes` → `io_issue_sqe` → `io_sendmsg` → `tcp_sendmsg` →
+  `_copy_from_iter`), not on an io-wq thread. It is not a cross-core copy.
 
 ### Experiment 1: bound how far sealing runs ahead, per connection
 
@@ -90,7 +90,7 @@ sealing is the same work per byte in both:
 
 | per AES-seal sample | chunk 0 | chunk 64K | tokio (comparison study) |
 |---|---|---|---|
-| kernel `tcp_sendmsg` copy | 0.74 | 0.64 | 0.22 |
+| kernel copy under `tcp_sendmsg` | 0.74 | 0.64 | 0.22 |
 | plaintext copy into slot | 0.76 | 0.93 | 0.51 (2 copies) |
 | other kernel | 0.58 | 1.02 | |
 | page zeroing in sendmsg | 0.53 | 0.49 | 0.42 |
@@ -218,8 +218,9 @@ helps only by not making that reply wait for the next tasks' sealing.
 - Where the ring is submitted affects cache behaviour as well as syscall
   count.
   `flush()` after the pass was placed to save `io_uring_enter` calls; with
-  large sends that batching costs cycles in `tcp_sendmsg`, which we infer
-  are cache misses.
+  large sends that batching costs cycles under `tcp_sendmsg` (perf symbol,
+  experiments `01a24c39-a686` and `01a24c39-a714`), which we infer are cache
+  misses.
 - Not tested: thresholds other than 4 slots (stand-in) and 64 KiB (change);
   whether a `Config` knob is worth having; plaintext copy sends, which go
   through `copy_in`, not `set_filled`, and are not counted; the mio backend

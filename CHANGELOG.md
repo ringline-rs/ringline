@@ -135,15 +135,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     whichever comes first. The kernel must take the flag on the send's
     opcode (`SEND_ZC` from Linux 6.0, `SENDMSG_ZC` from 6.15). It must also
     charge such a send to the socket's send buffer by the bytes sent:
-    from Linux 6.3, kernels without the fix to `io_sg_from_iter` charge a send
-    from a huge page by its offset in the page, which stalls the connection.
+    some kernels without the fix to this accounting (6.6.13 among them,
+    6.1 not; `docs/fixed-buffer-sends.md`) charge a send from a huge page
+    by its offset in the page, which stalls the connection.
     On those kernels sends from a region keep using plain iovecs, unless the
     region is in base pages only: private anonymous memory advised
     `MADV_NOHUGEPAGE` before it was first touched, with no huge page in it,
     as `/proc/self/smaps` shows at registration, while no multi-page folio
-    size below a PMD is set to `always`. Sends from such a region are
-    charged correctly on every kernel and use its buffer wherever the kernel
-    takes the flag and the probe's base-page result is `Enabled`.
+    size below a PMD is set to `always`. Sends from such a region were
+    charged correctly on every kernel the probe was run on, and use its
+    buffer wherever the kernel takes the flag and the probe's base-page
+    result is `Enabled`.
   - Each registration logs one line through the `log` crate saying whether
     the region's sends use its buffer, for which sends, and if not why (at
     `debug` when they do; when they do not, at `warn` for the first region
@@ -326,8 +328,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   worker's SQ CPU with `EINVAL`, `launch` fails with an `Error::RingSetup`
   naming the worker and the CPU, instead of the generic `EINVAL` message
   about a missing setup flag. The kernel refuses a CPU at or beyond its
-  CPU count or offline, and from Linux 6.12, and in the stable series from
-  6.11.2, 6.6.54 and 6.1.113, one outside the process's cpuset.
+  CPU count or offline, and on recent kernels a CPU outside the process's
+  cpuset (versions in `docs/worker-startup-errors-design.md`).
 - On io_uring, when `RLIMIT_MEMLOCK`'s hard limit is too low for the
   workers' rings and `cq_entries` was left at its default, launch fits the
   rings to the limit instead of failing with `Error::ResourceLimit`. It halves
@@ -1134,9 +1136,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     resolves to `Ok(bytes transferred)` instead of `Ok(0)`. A namespace
     whose LBA format carries metadata is refused.
   - If Identify Namespace fails at open, the device still opens, and
-    `nvme_read`, `nvme_write` and `nvme_lba_size` return its error. Below
-    Linux 6.2 it needs `CAP_SYS_ADMIN`, as every NVMe passthrough command
-    does there; from 6.2 it needs none.
+    `nvme_read`, `nvme_write` and `nvme_lba_size` return its error. Older
+    kernels require `CAP_SYS_ADMIN` for it, as for every NVMe passthrough
+    command; newer ones do not.
 - io_uring: the default `tick_timeout_us` is 10,000 (10 ms) instead of
   1,000. Timers and TLS handshake and close deadlines have their own
   wake-ups since #838. The tick still sets how often an idle worker calls

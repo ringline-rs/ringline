@@ -84,3 +84,22 @@ validation host for the `has_io_uring` branches (`ensure_memlock_limit`,
 ## Docs
 
 CHANGELOG Fixed; series journal PR 2 bullet.
+
+## An SQ CPU the kernel refuses
+
+With `sqpoll_cpu` or `sqpoll_cpus` (#834), ring setup fails with `EINVAL`
+when the kernel refuses a worker's SQ CPU. ringline then sets the ring up
+once more without the CPU, and when that succeeds, `sq_cpu_reason`
+(`ringline/src/error.rs`) names the cause. It checks two causes it can
+read: a CPU at or beyond the configured CPU count, and a CPU listed as
+offline. Otherwise it gives the cpuset as the cause, without reading the
+cpuset.
+
+The kernel refuses a CPU outside the caller's cpuset from Linux 6.12, and
+in the stable series from 6.11.2, 6.6.54 and 6.1.113 (from reading kernel
+source before the owner's 2026-12-07 rule; not verified by measurement).
+No run has placed an SQ CPU outside the cpuset. The rustdoc of
+`ConfigBuilder::sqpoll_cpu` and `Error::RingSetup` says "on recent kernels"
+and points here. The message `sq_cpu_reason` returns still states these
+versions as fact; it is a string literal, which RINGLINE-61 left unchanged,
+and is a known leftover.

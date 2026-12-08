@@ -128,9 +128,10 @@
 //! run, which is why it is reported apart from the fast connections'. With
 //! `--pipeline 1` a slow reader holds at most one reply.
 //!
-//! A send waiting for room is woken by `POLLOUT`, which needs free space of
-//! half the bytes queued (`docs/send-admission-design.md`, Alternatives
-//! considered): from a full send buffer, once about a third of it has drained.
+//! A send waiting for room is woken by `POLLOUT`, which the design assumes
+//! needs free space of half the bytes queued (`docs/send-admission-design.md`,
+//! Alternatives considered): from a full send buffer, once about a third of it
+//! has drained.
 //! So a slow reader's replies settle in bursts about a third of a send buffer
 //! apart. The server times each reply from when the one before it settled and
 //! aborts the connection when that reaches `--settle-limit-ms`, so a reader

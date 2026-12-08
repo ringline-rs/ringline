@@ -2,13 +2,12 @@
 //! limit before any worker exists and an `ENOMEM` can name the cause.
 //!
 //! Registered (fixed) buffers are charged on every kernel. On a kernel that
-//! charges rings, the SQ/CQ ring region, the SQE array and each provided
-//! buffer ring are charged too: `io_create_region` (`io_uring/memmap.c`)
-//! charges their pages. Linux 6.14 to 7.2 charge rings, except 7.2.y from
-//! 7.2.11 and 6.18.y from 6.18.58, which carry 7.3's b59cabf9b4ac ("io_uring:
-//! do not charge the SQ/CQ rings to RLIMIT_MEMLOCK"). Kernels before 6.14 and
-//! from 7.3 do not. A distribution kernel can carry that change under any
-//! version, so [`kernel_charges_rings`] tests the running kernel.
+//! charges rings, the SQ/CQ ring region, the SQE array and each provided buffer
+//! ring are charged too, by their pages. Linux 6.14 to 7.2 charge rings, except
+//! 7.2.y from 7.2.11 and 6.18.y from 6.18.58, which carry 7.3's b59cabf9b4ac
+//! ("io_uring: do not charge the SQ/CQ rings to RLIMIT_MEMLOCK"). Kernels
+//! before 6.14 and from 7.3 do not. A distribution kernel can carry that change
+//! under any version, so [`kernel_charges_rings`] tests the running kernel.
 //!
 //! Where rings are charged, each ring's charge is added separately; rings do
 //! not share one. The kernel adds every charge to what the same user has
@@ -235,9 +234,9 @@ fn page_align(bytes: u64, page: u64) -> u64 {
 /// The kernel rounds both entry counts up to a power of two, then charges two
 /// regions, each rounded up to whole pages:
 ///
-/// - the ring region: the 64-byte `struct io_rings` header plus the CQEs,
+/// - the ring region: the 64-byte ring header plus the CQEs,
 ///   doubled for 32-byte CQEs and aligned to a 64-byte cache line, followed by
-///   a 4-byte index per SQ entry (`rings_size` in `io_uring/io_uring.c`);
+///   a 4-byte index per SQ entry;
 /// - the SQE array: 128 bytes per SQ entry.
 pub(crate) fn ring_bytes(sq_entries: u32, cq_entries: u32, page: u64) -> u64 {
     let sq = u64::from(sq_entries.max(1).next_power_of_two());
@@ -545,7 +544,7 @@ mod tests {
         );
     }
 
-    /// Worked through `rings_size` and `io_allocate_scq_urings` by hand. The
+    /// Worked out by hand from the ring layout. The
     /// `memlock_rings` integration test checks the same numbers against a
     /// running kernel that charges rings.
     #[test]

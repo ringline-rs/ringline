@@ -98,8 +98,11 @@ a half-closed peer, even one that is reading. `send_parts` waits for room.
 
 From Linux 6.15, a `SendMsgZc` from memory that is not a registered buffer
 charges `len / page_size + 2` pages to the user's `RLIMIT_MEMLOCK` while it is
-in flight. On a kernel that charges rings (`ringline/src/memlock.rs`) the same
-limit also holds every io_uring ring. When the pages do not fit, the operation
+in flight (the `-ENOMEM` is tested in `tests/zc_send_enomem.rs`; the formula is
+from reading kernel source before the owner's 2026-12-07 rule; not verified by
+measurement). On a kernel that charges rings (`ringline/src/memlock.rs`) the
+same limit also holds every io_uring ring. When the pages do not fit, the
+operation
 fails with `-ENOMEM` and sends nothing. The handler sends that entry with a
 plain `send` of its first non-empty unsent iovec, under the `SendMsgZcDrain`
 tag, and marks the entry so that the rest of it, including a resubmission that

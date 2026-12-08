@@ -6,14 +6,15 @@ it, later changes in behaviour, and fixed bugs, with the fixing commit, the
 first mainline release that has it, and the stable releases that got it.
 
 Sources: the stable tree (branches `linux-6.1.y` at 6.1.189, `linux-6.6.y`,
-`linux-6.12.y` at 6.12.112, `linux-6.18.y`, `linux-7.1.y` at 7.1.13 and
-mainline at 7.3-rc6), the kernel CVE records (`vulns.git`), and Ubuntu's
-`noble` kernel git. A stable version is the first stable tag that has the
-backport; a dash means none was found. Claims marked "unverified" rest on a
-secondary source. The rest were read from the commit, its diff or the source
-at the named tag. For two older fixes listed here, 561e4f9451d and
-b00c51ef8f7, only the mapping from the mainline commit to its stable
-backport was checked. The Debian package versions come from Debian's
+`linux-6.12.y` at 6.12.112, `linux-6.18.y`, `linux-7.1.y` at 7.1.13 and mainline
+at 7.3-rc6), the kernel CVE records (`vulns.git`), and Ubuntu's `noble` kernel
+git. A stable version is the first stable tag that has the backport; a dash
+means none was found. Claims marked "unverified" rest on a secondary source. The
+rest were read from the commit, its diff or the source at the named tag (from
+reading kernel source before the owner's 2026-12-07 rule; not verified by
+measurement), except where a run is cited. For two older fixes listed here,
+561e4f9451d and b00c51ef8f7, only the mapping from the mainline commit to its
+stable backport was checked. The Debian package versions come from Debian's
 security tracker. Commits are at `https://git.kernel.org/torvalds/c/<id>`.
 
 Version numbers do not identify the fix level of a distribution kernel,
@@ -246,24 +247,16 @@ from 6.13. That was not checked here.
 ## Ubuntu 6.8: inverted reserved-word check
 
 Ubuntu's `noble` commit cff3ace786c7 backports upstream 172484907285
-("io_uring/kbuf: use mem_is_zero()") by replacing `mem_is_zero()` with
-`memchr_inv()` and keeping the negation:
-
-```c
-if (!memchr_inv(reg.resv, 0, sizeof(reg.resv)))
-	return -EINVAL;
-```
-
-`memchr_inv` returns NULL when every byte is zero, so registration fails
-exactly when the reserved words are zero, the form every other kernel
-requires. `IORING_UNREGISTER_PBUF_RING` and `IORING_REGISTER_PBUF_STATUS`
-have the same inversion. It is in tags Ubuntu-6.8.0-136 through
-Ubuntu-6.8.0-148 and `master-next`, and not in 6.8.0-130. It came with
-Launchpad bug 2156956 (the stable patchset of 2026-06-16). No Launchpad bug
-for the regression was found, and whether a fix is queued was not
-established. Reports from netty (#17636,
-on `6.8.0-1064-azure`) suggest the cloud derivatives have it too
-(unverified).
+("io_uring/kbuf: use mem_is_zero()") with the check inverted: on those kernels
+`IORING_REGISTER_PBUF_RING` fails with `EINVAL` exactly when the reserved words
+are zero, the form every other kernel requires (from reading the commit's diff
+before the owner's 2026-12-07 rule). `IORING_UNREGISTER_PBUF_RING` and
+`IORING_REGISTER_PBUF_STATUS` have the same inversion. It is in tags
+Ubuntu-6.8.0-136 through Ubuntu-6.8.0-148 and `master-next`, and not in
+6.8.0-130. It came with Launchpad bug 2156956 (the stable patchset of
+2026-06-16). No Launchpad bug for the regression was found, and whether a fix is
+queued was not established. Reports from netty (#17636, on `6.8.0-1064-azure`)
+suggest the cloud derivatives have it too (unverified).
 
 ringline retries a registration that failed with `EINVAL` on a 6.8 kernel
 with `resv[0]` set, and unregisters the same way after such a registration
@@ -298,7 +291,7 @@ By base version; a distribution kernel can differ.
   is queued, and which derivative kernels have it.
 - Which receive fixes RHEL 10 and Amazon Linux 2023 carry beyond their base
   versions.
-- Whether `tcp_inq` reports 1 when only a FIN is pending.
+- Whether TCP reports `SOCK_NONEMPTY` when only a FIN is pending.
 - Whether 6028b543884f matters for TCP.
 - Non-LTS stable lines 6.13–6.17 and 6.19 were not examined, except where a
   CVE record names them.
