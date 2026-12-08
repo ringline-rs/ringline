@@ -2073,9 +2073,12 @@ impl Driver {
     /// A receive-side completion for connection `conn_index` with
     /// `generation` whose slot is gone: the drain's own receive
     /// ([`UD_CLOSE_DRAIN`], `drain_recv`), or the `Hangup` or `Recv` the
-    /// connection had in flight at its close. A `Hangup` reporting bytes
-    /// (`1`) submits the drain's receive; anything else ends the drain. Does
-    /// nothing when no drain waits on the connection.
+    /// connection had in flight at its close. A `Hangup` that completed
+    /// (any result `>= 0`) submits the drain's receive, since a backend may
+    /// report the peer's end with bytes still queued ahead of it
+    /// (`RingkernBackend` reports `0` whenever `POLLRDHUP` is set); with
+    /// nothing queued the receive returns `0` at once. Anything else ends
+    /// the drain. Does nothing when no drain waits on the connection.
     pub(crate) fn close_drain_completed(
         &mut self,
         conn_index: u32,
@@ -2092,7 +2095,7 @@ impl Driver {
         if drain_recv == drain.waiting {
             return;
         }
-        if hangup && result == 1 {
+        if hangup && result >= 0 {
             drain.waiting = false;
             let fd = drain.fd;
             if self.submit_close_drain_recv(fd, conn_index, generation) {
@@ -3364,8 +3367,62 @@ pub(crate) mod tests {
         assert_eq!(driver.accumulators.data(source), b"hello");
     }
 
+    /// A `Hangup` that reports the peer's end (`0`) while the drain waits on
+    /// it submits the drain's receive, as one reporting bytes (`1`) does:
+    /// `RingkernBackend` reports `0` whenever `POLLRDHUP` is set, even with a
+    /// close_notify queued ahead of the FIN. A cancelled `Hangup` ends the
+    /// drain.
+    #[test]
+    fn close_drain_reads_after_a_hangup_reporting_the_end() {
+        let config = test_config();
+        let (mut driver, _wake) = test_driver(&config);
+        for (result, reads) in [(1, true), (0, true), (-libc::ECANCELED, false)] {
+            let (conn_index, _client) = attach_backend_conn_with(&mut driver, true);
+            let generation = driver.connections.generation(conn_index);
+            let fd = std::mem::take(&mut driver.backend_conns[conn_index as usize])
+                .fd
+                .expect("fd");
+            driver.begin_close_drain(fd, conn_index, generation, true);
+            driver.close_drain_completed(conn_index, generation, true, false, result);
+            let drain = driver.close_drains.get_mut(conn_index, generation);
+            assert_eq!(
+                drain.as_ref().map(|d| d.waiting),
+                reads.then_some(false),
+                "Hangup result {result}"
+            );
+            driver.end_close_drain(conn_index, generation);
+            driver.connections.release(conn_index);
+        }
+    }
+
     /// Smoke test for the scaffolding itself: a plain send queues on the
     /// connection, a `Send` writes it all, and the peer reads the bytes.
+    #[test]
+    fn test_driver_builds_and_sends_a_plain_send() {
+        let config = test_config();
+        let (mut driver, _wake) = test_driver(&config);
+        let (conn_index, mut client) = attach_conn(&mut driver);
+        let idx = conn_index as usize;
+
+        let conn = token(&driver, conn_index);
+        driver
+            .make_ctx()
+            .send(conn, b"hello")
+            .expect("queue a plain send");
+        assert_eq!(
+            driver.queued_sends[idx].len(),
+            1,
+            "mio sends are queued, never written inline"
+        );
+
+        assert!(pump_until_sent(&mut driver, conn_index).is_empty());
+        assert!(driver.queued_sends[idx].is_empty());
+
+        let mut buf = [0u8; 5];
+        client.read_exact(&mut buf).expect("read the sent bytes");
+        assert_eq!(&buf, b"hello");
+    }
+
     /// `CloseDrains` keeps drains in deadline order, finds one by its
     /// connection's index and generation, and skips drains that ended
     /// early, so ending one in the middle costs no scan.
@@ -3413,32 +3470,6 @@ pub(crate) mod tests {
         assert!(drains.is_empty());
         assert!(drains.queue.is_empty());
         assert_eq!(drains.next_deadline(), None);
-    }
-
-    #[test]
-    fn test_driver_builds_and_sends_a_plain_send() {
-        let config = test_config();
-        let (mut driver, _wake) = test_driver(&config);
-        let (conn_index, mut client) = attach_conn(&mut driver);
-        let idx = conn_index as usize;
-
-        let conn = token(&driver, conn_index);
-        driver
-            .make_ctx()
-            .send(conn, b"hello")
-            .expect("queue a plain send");
-        assert_eq!(
-            driver.queued_sends[idx].len(),
-            1,
-            "mio sends are queued, never written inline"
-        );
-
-        assert!(pump_until_sent(&mut driver, conn_index).is_empty());
-        assert!(driver.queued_sends[idx].is_empty());
-
-        let mut buf = [0u8; 5];
-        client.read_exact(&mut buf).expect("read the sent bytes");
-        assert_eq!(&buf, b"hello");
     }
 
     /// Mint `n` distinct [`SendId`]s.

@@ -1335,9 +1335,6 @@ mod tests {
         finish(b);
     }
 
-    /// A `Hangup` completes with 1 for bytes alone and with 0 once the peer
-    /// has finished or reset its side, which Ringkern reports with
-    /// `POLLIN` set.
     /// `ReadClosed` polls for the peer's end alone, so bytes waiting do not
     /// fire it, and completes with 0 for whatever end it reports.
     #[test]
@@ -1364,6 +1361,9 @@ mod tests {
         finish(b);
     }
 
+    /// A `Hangup` completes with 1 for bytes alone and with 0 once the peer
+    /// has finished or reset its side, which Ringkern reports with
+    /// `POLLIN` set.
     #[test]
     fn hangup_maps_poll_events() {
         let mut b = B::setup(&limits(16)).unwrap();
