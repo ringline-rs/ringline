@@ -2736,8 +2736,6 @@ fn send_gso(sock: &UdpSocket, to: SocketAddr, data: &[u8], seg: u16) {
 /// socket with `UDP_GRO` as one coalesced datagram with its segment size,
 /// so a receive path that drops the segment size hands the receiver one
 /// 300-byte datagram instead.
-/// On io_uring this failed while a connected socket received with a plain
-/// multishot `RECV` (F9).
 #[cfg(target_os = "linux")]
 #[test]
 fn udp_gro_splits_a_coalesced_datagram() {
@@ -3423,9 +3421,8 @@ fn udp_connected_receives_a_zero_length_datagram() {
 
 /// A connected socket drops a datagram too long for its receive buffer, as
 /// an unconnected one does (`udp_truncated_datagram_recoverable`), and
-/// receives the datagram after it. On io_uring a connected socket received
-/// with a plain multishot `RECV`, which has no `MSG_TRUNC`, and delivered
-/// the first 256 bytes of the long datagram as a whole one (F9).
+/// receives the datagram after it, rather than delivering the first 256
+/// bytes of the long one as a whole datagram (F9).
 #[test]
 fn udp_connected_drops_a_truncated_datagram() {
     if !ringline::supports(Capability::UdpRecvBufferRing) {

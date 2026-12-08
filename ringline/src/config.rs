@@ -389,8 +389,9 @@ pub struct Config {
     /// transparently: `recv_from` and `with_datagram` return one datagram per
     /// call, and [`UdpSocket::recv_batch`](crate::UdpSocket::recv_batch) /
     /// [`recv_batch_timed`](crate::UdpSocket::recv_batch_timed) callbacks
-    /// fire once per datagram, each counting against `max`. This cuts per-datagram syscall / wake overhead
-    /// dramatically for high-pps flows (e.g. QUIC at large payloads).
+    /// fire once per datagram, each counting against `max`. This cuts
+    /// per-datagram syscall / wake overhead dramatically for high-pps flows
+    /// (e.g. QUIC at large payloads).
     ///
     /// A coalesced datagram can be up to ~64 KiB, and on io_uring the
     /// recvmsg header + sockaddr + control + payload share one provided
