@@ -313,6 +313,19 @@ static RESET_GO: AtomicBool = AtomicBool::new(false);
 #[allow(clippy::type_complexity)]
 static RESET_SEEN: Mutex<Option<(Vec<u8>, Result<usize, ErrorKind>)>> = Mutex::new(None);
 
+/// What the task saw of its sends after the reset.
+#[derive(Clone, Debug, PartialEq)]
+struct ResetSends {
+    /// `is_alive()` once the runtime has seen the reset.
+    alive: bool,
+    /// The `writable` future's result, or `None` if it was not woken within
+    /// 1 s.
+    writable: Option<Result<(), ErrorKind>>,
+    /// A send after the first send failed.
+    later: Result<(), ErrorKind>,
+}
+static RESET_SENDS: Mutex<Option<ResetSends>> = Mutex::new(None);
+
 struct SleepThenReadAfterReset;
 
 impl AsyncEventHandler for SleepThenReadAfterReset {
@@ -321,11 +334,33 @@ impl AsyncEventHandler for SleepThenReadAfterReset {
         async move {
             let _ = conn.send(b"hi");
             wait_for(&RESET_GO).await;
+            let alive = conn.is_alive();
             // A send to the reset socket fails; its error must not replace
             // the reset the read half holds (`Executor::fail_recv` keeps the
-            // first error).
+            // first error). The second send queues behind the first, so the
+            // `writable` future waits for the queue, and the failure of the
+            // first must wake it.
             let _ = conn.send(b"after the reset");
-            ringline::sleep(Duration::from_millis(50)).await;
+            let _ = conn.send(b"queued behind it");
+            // `timeout` polls the future again when its sleep fires, and the
+            // future then sees the shut write half, so a missing wake shows
+            // only in the time taken.
+            let start = std::time::Instant::now();
+            let writable = ringline::timeout(Duration::from_secs(2), conn.writable())
+                .await
+                .ok()
+                .filter(|_| start.elapsed() < Duration::from_secs(1))
+                .map(|r| r.map_err(|e| e.kind()));
+            // The failed send shut the write half: a later send is refused.
+            let later = conn
+                .send(b"after the failure")
+                .map(|_| ())
+                .map_err(|e| e.kind());
+            *RESET_SENDS.lock().unwrap() = Some(ResetSends {
+                alive,
+                writable,
+                later,
+            });
             let seen = read_to_end(&mut conn).await;
             *RESET_SEEN.lock().unwrap() = Some(seen);
         }
@@ -342,6 +377,10 @@ impl AsyncEventHandler for SleepThenReadAfterReset {
 /// task reads the record and then the reset, also after a send that fails
 /// on the reset socket. Closing there dropped the task with the plaintext
 /// unread.
+///
+/// `is_alive()` is false once the reset is seen. The failed send wakes a
+/// `writable` future waiting behind it, and shuts the write half: the
+/// future and a later send fail with `BrokenPipe`.
 #[test]
 fn a_reset_behind_an_unread_record_loses_no_plaintext() {
     let (shutdown, handles, certs, addr) = launch::<SleepThenReadAfterReset>();
@@ -356,7 +395,16 @@ fn a_reset_behind_an_unread_record_loses_no_plaintext() {
     std::thread::sleep(Duration::from_millis(100));
     RESET_GO.store(true, Ordering::Release);
     let seen = wait_recorded(&RESET_SEEN);
+    let sends = RESET_SENDS.lock().unwrap().clone();
     stop(shutdown, handles);
+    assert_eq!(
+        sends.expect("the task never finished its sends"),
+        ResetSends {
+            alive: false,
+            writable: Some(Err(ErrorKind::BrokenPipe)),
+            later: Err(ErrorKind::BrokenPipe),
+        }
+    );
     let (data, end) = seen.expect("the task was dropped before its read finished");
     assert_eq!(data, b"ping", "the record was lost");
     assert_eq!(end, Err(ErrorKind::ConnectionReset));

@@ -3166,8 +3166,21 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         // no task has read (`handle_tls_recv_direct`), and the connection
         // stays open so its task reads that plaintext and then that error.
         // A later error, such as a send to the reset socket, fails only the
-        // sends.
+        // sends, and shuts the write half: later sends fail at once with
+        // `EPIPE` (`write_shutdown_refusal`) instead of each being queued to
+        // fail on the socket. No Shutdown SQE is submitted; a pending one is
+        // dropped with the queue. A `writable` future is woken to resolve
+        // with that `EPIPE`, as the close path wakes it
+        // (`wake_writable_on_close`).
         if cs.established && matches!(cs.read, ReadHalf::Error) {
+            if let Some(cs) = self.driver.connections.get_mut(conn_index) {
+                cs.write = crate::connection::WriteHalf::Shutdown;
+            }
+            let state = &mut self.driver.send_queues[conn_index as usize];
+            if let Some(task) = state.writable_task.take() {
+                state.writable_blocked = false;
+                self.executor.wake_task(task);
+            }
             return;
         }
         if !cs.established {

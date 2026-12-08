@@ -884,8 +884,13 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         // The read half already ended with a receive error behind plaintext
         // no task has read (`complete_tls_recv`), and the connection stays
         // open so its task reads that plaintext and then that error. A later
-        // error, such as a send to the reset socket, fails only the sends.
+        // error, such as a send to the reset socket, fails only the sends,
+        // and shuts the write half: later sends fail at once with `EPIPE`
+        // (`write_shutdown_refusal`) instead of each being queued to fail on
+        // the socket. No `ShutdownWrite` is submitted; a pending one is
+        // dropped with the queue.
         if cs.established && matches!(cs.read, ReadHalf::Error) {
+            cs.write = crate::connection::WriteHalf::Shutdown;
             self.wake_writable(conn_index);
             return;
         }
