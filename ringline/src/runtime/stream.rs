@@ -37,9 +37,9 @@
 //! queue is unbounded. A write after `poll_close` on an open connection fails
 //! with `BrokenPipe` (`EPIPE`), on both backends, because `poll_close` calls
 //! `shutdown_write`; writes made before it still go out ahead of the FIN.
-//! `poll_flush` resolves
-//! when every send this stream has queued has completed (the kernel took the
-//! bytes), and returns the error of the last send if it failed.
+//! `poll_flush` resolves when every send this stream has queued has
+//! completed (the kernel took the bytes), and returns the error of the last
+//! send if it failed.
 //! `poll_close` shuts down the write half and does not wait for queued sends.
 //!
 //! # Waker note
