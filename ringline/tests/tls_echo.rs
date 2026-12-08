@@ -1847,9 +1847,9 @@ impl AsyncEventHandler for TlsCloseWatcher {
     }
 }
 
-/// Connect to a `TlsCloseWatcher`, complete the handshake, end the stream
-/// with a close_notify first or not, and return what the watcher saw.
-fn watch_tls_peer_close(close_notify: bool) -> CloseSeen {
+/// Connect to a `TlsCloseWatcher`, complete the handshake, send a
+/// close_notify or not and a FIN or not, and return what the watcher saw.
+fn watch_tls_peer_close(close_notify: bool, fin: bool) -> CloseSeen {
     *TLS_CLOSE_SEEN.lock().unwrap() = None;
     let (certs, key) = generate_self_signed();
     let config = test_config_builder()
@@ -1879,7 +1879,9 @@ fn watch_tls_peer_close(close_notify: bool) -> CloseSeen {
             tls_conn.write_tls(&mut tcp).unwrap();
         }
     }
-    tcp.shutdown(std::net::Shutdown::Write).unwrap();
+    if fin {
+        tcp.shutdown(std::net::Shutdown::Write).unwrap();
+    }
 
     let deadline = Instant::now() + Duration::from_secs(10);
     let seen = loop {
@@ -1896,13 +1898,33 @@ fn watch_tls_peer_close(close_notify: bool) -> CloseSeen {
     seen
 }
 
-/// A TLS peer's close_notify and FIN stay in the socket while nothing reads
-/// (RINGLINE-57): `peer_closed` stays false, and the task's next read reaches
-/// them and sees a clean end, with the connection alive.
+/// A TLS peer's close_notify and FIN are seen while nothing reads: the FIN
+/// has the runtime read to the end with no reader (the hangup poll on
+/// io_uring, `ReadClosed` on mio), so `peer_closed` turns true on an idle
+/// connection, cleanly, and the connection stays alive (RINGLINE-57).
 #[test]
-fn a_tls_peer_close_notify_is_seen_at_the_next_read() {
+fn a_tls_peer_close_is_seen_while_nothing_reads() {
     let _guard = TEST_SERIALIZE.lock().unwrap_or_else(|e| e.into_inner());
-    let seen = watch_tls_peer_close(true);
+    let seen = watch_tls_peer_close(true, true);
+    assert_eq!(
+        seen,
+        CloseSeen {
+            while_idle: true,
+            read: Ok(0),
+            peer_closed: true,
+            alive: true,
+            truncated: false,
+        }
+    );
+}
+
+/// A TLS peer's close_notify without a FIN stays in the socket while
+/// nothing reads (RINGLINE-57): `peer_closed` stays false, and the task's
+/// next read reaches it and sees a clean end, with the connection alive.
+#[test]
+fn a_tls_close_notify_without_a_fin_is_seen_at_the_next_read() {
+    let _guard = TEST_SERIALIZE.lock().unwrap_or_else(|e| e.into_inner());
+    let seen = watch_tls_peer_close(true, false);
     assert_eq!(
         seen,
         CloseSeen {
@@ -1916,12 +1938,12 @@ fn a_tls_peer_close_notify_is_seen_at_the_next_read() {
 }
 
 /// A TLS peer's FIN with nothing queued ahead of it is seen while nothing
-/// reads (the `Hangup` on mio, the hangup poll and peek on io_uring), as a
-/// truncation, and the connection stays alive.
+/// reads (the `Hangup` or `ReadClosed` on mio, the hangup poll on io_uring),
+/// as a truncation, and the connection stays alive.
 #[test]
 fn a_bare_tls_fin_is_seen_while_nothing_reads() {
     let _guard = TEST_SERIALIZE.lock().unwrap_or_else(|e| e.into_inner());
-    let seen = watch_tls_peer_close(false);
+    let seen = watch_tls_peer_close(false, true);
     assert_eq!(
         seen,
         CloseSeen {
