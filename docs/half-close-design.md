@@ -42,7 +42,10 @@ read: the error ends the read half and the connection stays open, so the
 task reads the plaintext and then the error. A send that fails on that
 connection fails the sends and shuts the write half (`WriteHalf::Shutdown`,
 with no `shutdown(2)` issued), so later sends fail at once with `EPIPE`, and
-`is_alive()` is false. The connection closes when the task drops it.
+`is_alive()` is false. The connection closes when the task drops it. A
+reset that arrives after the receive has read the peer's FIN is not a read
+error: the next send reports it and closes the connection, on TLS too, and
+plaintext the task has not read is lost.
 
 One FIN still closes: a FIN on a TLS connection whose handshake has not
 completed. No task holds the connection until then (an inbound connection's

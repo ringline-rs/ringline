@@ -189,7 +189,7 @@ impl Drop for PooledClient {
         };
         // `is_alive()` gates each close below. It is false once the connection
         // is closing or its slot has been released, once the server has
-        // closed its side, and outside the executor. `close` does nothing in
+        // closed or reset its side, and outside the executor. `close` does nothing in
         // the first and last cases; in the peer-closed case the client's
         // drop releases its halves, which closes the connection.
         //
