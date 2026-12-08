@@ -4434,6 +4434,10 @@ mod tests {
     /// the close_notify and FIN finish the read half cleanly, so
     /// `peer_closed` turns true while the connection is idle (RINGLINE-57).
     #[test]
+    #[cfg_attr(
+        all(mio_unsupported_force_poll_poll, not(uring_engine_only)),
+        ignore = "mio's poll selector has no ReadClosed; see the poll-selector variant below"
+    )]
     fn an_unread_tls_connection_reads_to_the_end_after_the_peers_fin() {
         let config = test_config();
         let (mut el, _wake) = test_loop(&config);
@@ -4469,6 +4473,60 @@ mod tests {
         assert_half_open(&el, conn_index, false);
     }
 
+    /// Under mio's poll selector, which has no `ReadClosed`, the peer's FIN
+    /// behind a record nobody has read is seen only when a read reaches it:
+    /// nothing is decrypted after the FIN arrives, and a reader that parks
+    /// then gets the record and a clean end.
+    #[test]
+    #[cfg(all(mio_unsupported_force_poll_poll, not(uring_engine_only)))]
+    fn under_the_poll_selector_an_unread_tls_fin_is_seen_at_the_next_read() {
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, mut client) = attach_backend_conn_with(&mut el.driver, true);
+        let idx = conn_index as usize;
+        let mut peer = install_handshaked_tls(&mut el, conn_index);
+        assert!(!el.driver.backend_conns[idx].read_closed_armed);
+        std::io::Write::write_all(&mut client, &peer.app_data(b"ping")).expect("send a record");
+        std::io::Write::write_all(&mut client, &peer.close_notify()).expect("send the alert");
+        client
+            .shutdown(std::net::Shutdown::Write)
+            .expect("peer half-close");
+        pump_until(&mut el, |el| el.driver.backend_conns[idx].data_waiting);
+        for _ in 0..3 {
+            el.wait_for_io(Some(Duration::from_millis(5)))
+                .expect("wait_for_io");
+        }
+        assert_eq!(el.driver.recv_buffered(conn_index), 0, "nothing decrypted");
+        assert!(
+            !el.driver
+                .connections
+                .get(conn_index)
+                .is_some_and(|c| c.recv_finished()),
+            "the FIN was read with no reader"
+        );
+        // A reader parks, and parks again each time a receive wakes it, as
+        // a task's read does: a staging `Hangup` (Hermit) can take the
+        // record alone, and its receive wakes the reader before the
+        // close_notify is read.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !el
+            .driver
+            .connections
+            .get(conn_index)
+            .is_some_and(|c| c.recv_finished())
+        {
+            assert!(Instant::now() < deadline, "the read never reached the end");
+            if !el.executor.recv_waiters[idx] && el.driver.backend_conns[idx].arm == RecvArm::Idle {
+                el.executor.recv_waiters[idx] = true;
+                assert!(el.driver.arm_recv(conn_index, None).is_none());
+            }
+            el.wait_for_io(Some(Duration::from_millis(10)))
+                .expect("wait_for_io");
+        }
+        assert_eq!(el.driver.accumulators.data(conn_index), b"ping");
+        assert_half_open(&el, conn_index, false);
+    }
+
     /// A reset behind a record nobody has read loses no plaintext. The
     /// reset reports the peer's end (`ReadClosed`), so the runtime reads to
     /// it with no reader: the record is decrypted, and the reset ends the
@@ -4476,6 +4534,10 @@ mod tests {
     /// the reader, which gets it and then the error. Closing there dropped
     /// the task with the plaintext unread.
     #[test]
+    #[cfg_attr(
+        all(mio_unsupported_force_poll_poll, not(uring_engine_only)),
+        ignore = "mio's poll selector has no ReadClosed, so nothing reads to a reset with no reader"
+    )]
     fn a_reset_behind_an_unread_tls_record_loses_no_plaintext() {
         let config = test_config();
         let (mut el, _wake) = test_loop(&config);
@@ -4497,6 +4559,10 @@ mod tests {
     /// both, loses no plaintext either: the record decrypted with no reader
     /// stays for the reader, whatever the receive finds after it.
     #[test]
+    #[cfg_attr(
+        all(mio_unsupported_force_poll_poll, not(uring_engine_only)),
+        ignore = "mio's poll selector has no ReadClosed, so nothing reads to a reset with no reader"
+    )]
     fn a_reset_after_the_tls_peers_fin_loses_no_plaintext() {
         let config = test_config();
         let (mut el, _wake) = test_loop(&config);

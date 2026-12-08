@@ -1902,14 +1902,22 @@ fn watch_tls_peer_close(close_notify: bool, fin: bool) -> CloseSeen {
 /// has the runtime read to the end with no reader (the hangup poll on
 /// io_uring, `ReadClosed` on mio), so `peer_closed` turns true on an idle
 /// connection, cleanly, and the connection stays alive (RINGLINE-57).
+///
+/// Under mio's poll selector, which has no `ReadClosed`, the end is seen
+/// only when the task's read reaches it, as a close_notify without a FIN is.
 #[test]
 fn a_tls_peer_close_is_seen_while_nothing_reads() {
     let _guard = TEST_SERIALIZE.lock().unwrap_or_else(|e| e.into_inner());
     let seen = watch_tls_peer_close(true, true);
+    let poll_selector = cfg!(all(
+        mio_unsupported_force_poll_poll,
+        not(has_io_uring),
+        not(uring_engine_only)
+    ));
     assert_eq!(
         seen,
         CloseSeen {
-            while_idle: true,
+            while_idle: !poll_selector,
             read: Ok(0),
             peer_closed: true,
             alive: true,

@@ -285,6 +285,14 @@ impl AsyncEventHandler for WatchIdleClose {
 /// connection is idle. This is what lets a client pool notice a server that
 /// closed an idle TLS connection.
 #[test]
+#[cfg_attr(
+    all(
+        mio_unsupported_force_poll_poll,
+        not(has_io_uring),
+        not(uring_engine_only)
+    ),
+    ignore = "mio's poll selector has no ReadClosed, so the FIN is seen only when a read reaches it"
+)]
 fn after_the_peers_fin_an_idle_connection_reads_to_the_end() {
     let (shutdown, handles, certs, addr) = launch::<WatchIdleClose>();
     let (mut tls, mut tcp) = connect(&addr, &certs);
@@ -382,6 +390,14 @@ impl AsyncEventHandler for SleepThenReadAfterReset {
 /// `writable` future waiting behind it, and shuts the write half: the
 /// future and a later send fail with `BrokenPipe`.
 #[test]
+#[cfg_attr(
+    all(
+        mio_unsupported_force_poll_poll,
+        not(has_io_uring),
+        not(uring_engine_only)
+    ),
+    ignore = "mio's poll selector has no ReadClosed, so a send reports the reset and closes the connection with the record unread"
+)]
 fn a_reset_behind_an_unread_record_loses_no_plaintext() {
     let (shutdown, handles, certs, addr) = launch::<SleepThenReadAfterReset>();
     let (mut tls, mut tcp) = connect(&addr, &certs);
