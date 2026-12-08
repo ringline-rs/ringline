@@ -40,9 +40,20 @@
 # prediction for arm A; arm C failed on none. Before each drop the Normal
 # zone had 242 to 944 free order-10 blocks on these guests, against 0 at
 # every recorded failure, so these guests reached the failing state less
-# often than the earlier ones. Over all runs of this spec and of
-# uring-backend-enomem-ab.toml, arm A (no drop, in loops not preceded by a
-# drop on the same guest) failed in 6 of 14 loops and arm C in 0 of 9.
+# often than the earlier ones. Counting only loops not preceded by a drop on
+# the same guest, over this spec and uring-backend-enomem-ab.toml: arm A
+# failed in 6 of 14 loops, arm C in 0 of 5 (01a252eb's loop 1 and the four
+# one-arm guests; 01a252eb's arm C loops 2-5 started with over 1,300 free
+# order-10 blocks, as its arm A loops did, and are excluded too). 0 of 5
+# against 6 of 14 is not significant (about 0.11 by Fisher's exact test).
+#
+# Prediction for the second one-arm batch (eight guests per arm, labels
+# two-A-n and two-C-n), written before it ran: arm A fails with ENOMEM on
+# at least two guests; arm C on none. Arm C failing on any guest refutes
+# the drop as a fix. With these and the first batch, arm A at its rate so
+# far (about 0.4 per loop) would leave 13 C guests failure-free by chance
+# about 0.1% of the time. Arm A failing on fewer than two guests means the
+# batch says little about arm C.
 #
 # Prediction for the first run, written before it ran: arm A fails with
 # ENOMEM in at least 2 of the loops across both VMs (about half the loops,
