@@ -469,6 +469,19 @@ impl AsyncEventHandler for FillOnce {
     }
 }
 
+/// Waits, for at most 5 s, until the stream's connection slot has been
+/// released (`is_recv_direct` turns false), so a read after it takes
+/// `ConnStream`'s stale-generation path.
+async fn wait_for_slot_release(stream: &ConnStream) {
+    for _ in 0..500 {
+        if !stream.is_recv_direct() {
+            return;
+        }
+        ringline::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("connection slot not released within 5 s");
+}
+
 /// Moves the stream into a standalone task that reads only after the peer's
 /// reset has closed the connection and released its slot, so the read takes
 /// `ConnStream`'s stale-generation path.
@@ -479,7 +492,7 @@ impl AsyncEventHandler for ReadAfterClose {
         async move {
             let mut stream = ConnStream::new(conn);
             let handle = ringline::spawn_with_handle(async move {
-                ringline::sleep(Duration::from_millis(500)).await;
+                wait_for_slot_release(&stream).await;
                 let mut buf = [0u8; 16];
                 let out = outcome(stream.read(&mut buf).await);
                 *STALE_OUTCOME.lock().unwrap() = Some(out);
@@ -501,7 +514,7 @@ impl AsyncEventHandler for FillAfterClose {
         async move {
             let mut stream = ConnStream::new(conn);
             let handle = ringline::spawn_with_handle(async move {
-                ringline::sleep(Duration::from_millis(500)).await;
+                wait_for_slot_release(&stream).await;
                 let out = outcome(
                     futures_util::AsyncBufReadExt::fill_buf(&mut stream)
                         .await

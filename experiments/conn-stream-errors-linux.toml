@@ -1,6 +1,6 @@
 # Build and run the RINGLINE-28 tests on the io_uring backend (Linux 6.12),
 # then the same tests with each part of the fix reverted: the mutation
-# patches in experiments/conn-stream-errors/ (read, flush, l7).
+# patches in experiments/conn-stream-errors/ (read, stale, flush, l7).
 # Set `branch` to the pushed branch (or merge commit) to test.
 name = "ringline RINGLINE-28 ConnStream errors, io_uring, with mutations"
 
@@ -50,6 +50,8 @@ run base-clippy cargo clippy --locked -p ringline --all-targets -- -D warnings
 run base-mio-integration cargo test --locked -p ringline --features force-mio --test stream_echo --test udp
 git apply experiments/conn-stream-errors/read.patch && run mut-read cargo test --locked -p ringline --test stream_echo -- reset_error
 git checkout -q -- ringline/src
+git apply experiments/conn-stream-errors/stale.patch && run mut-stale cargo test --locked -p ringline --test stream_echo -- after_close
+git checkout -q -- ringline/src
 git apply experiments/conn-stream-errors/flush.patch && run mut-flush cargo test --locked -p ringline --test stream_echo -- flush_waits
 git checkout -q -- ringline/src
 git apply experiments/conn-stream-errors/l7.patch && run mut-l7 cargo test --locked -p ringline --lib -- fail_recv_keeps_first
@@ -67,7 +69,7 @@ bad=0
 for s in clone checkout base-integration base-lib base-clippy base-mio-integration; do
   grep -qx "RESULT $s 0" test.log || { echo "FAIL: $s did not pass"; bad=1; }
 done
-for s in mut-read mut-flush mut-l7; do
+for s in mut-read mut-stale mut-flush mut-l7; do
   grep -q "^RESULT $s " test.log || { echo "FAIL: $s did not run"; bad=1; continue; }
   grep -qx "RESULT $s 0" test.log && { echo "FAIL: $s passed with the fix reverted"; bad=1; }
 done
