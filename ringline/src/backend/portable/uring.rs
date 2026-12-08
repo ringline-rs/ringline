@@ -30,6 +30,8 @@
 //! - `Hangup`: a `POLLIN | POLLRDHUP` poll; when it fires the backend reads
 //!   `FIONREAD`, which leaves the socket's pending error in place, and
 //!   completes with 1 when bytes are waiting.
+//! - `ReadClosed`: a `POLLRDHUP` poll, which also fires for `POLLERR` and
+//!   `POLLHUP`; it completes with 0.
 //! - `Connect`: `IORING_OP_CONNECT`.
 //! - `ShutdownWrite`, `SockOpt`: `shutdown(2)` and `getsockopt(2)` at once.
 //! - `RecvFrom`: a `POLLIN` poll, then `recvfrom` or `recvmsg` (for the
@@ -173,6 +175,7 @@ enum Kind {
         len: u32,
     },
     Hangup,
+    ReadClosed,
     Send(Box<SendState>),
     Writable,
     Connect,
@@ -278,7 +281,10 @@ impl UringBackend {
         }
         // SAFETY: `efd` is the new descriptor and nothing else owns it.
         let efd = Arc::new(unsafe { OwnedFd::from_raw_fd(efd) });
-        let mut caps = Caps::SEND_WAITED.union(Caps::FILE_OPS).union(Caps::CANCEL);
+        let mut caps = Caps::SEND_WAITED
+            .union(Caps::FILE_OPS)
+            .union(Caps::CANCEL)
+            .union(Caps::READ_CLOSED);
         if config.defer_recv_arm {
             caps = caps.union(Caps::DEFER_RECV_ARM);
         }
@@ -753,6 +759,8 @@ impl UringBackend {
                 let r = if fionread(self.raw(slot)) > 0 { 1 } else { 0 };
                 self.finish(index, r, 0);
             }
+            // The poll fired: the peer's end or an error.
+            Kind::ReadClosed => self.finish(index, res.min(0), 0),
             Kind::Send(st) => {
                 st.sending = false;
                 if res >= 0 {
@@ -1071,7 +1079,8 @@ impl CompletionBackend for UringBackend {
             .is_some_and(|slot| self.slots[slot].kind == FdKind::File)
     }
 
-    /// [`Caps::SEND_WAITED`], [`Caps::FILE_OPS`] and [`Caps::CANCEL`]; with
+    /// [`Caps::SEND_WAITED`], [`Caps::FILE_OPS`], [`Caps::CANCEL`] and
+    /// [`Caps::READ_CLOSED`]; with
     /// `defer_recv_arm` configured, also [`Caps::DEFER_RECV_ARM`].
     fn caps(&self) -> Caps {
         self.caps
@@ -1157,6 +1166,11 @@ impl CompletionBackend for UringBackend {
                 }
                 let index = self.new_op(user_data, slot, Kind::Hangup);
                 self.arm_poll_in(index, (libc::POLLIN | libc::POLLRDHUP) as u32);
+            }
+            Op::ReadClosed { .. } if stream => {
+                // `POLLERR` and `POLLHUP` are reported whatever the mask.
+                let index = self.new_op(user_data, slot, Kind::ReadClosed);
+                self.arm_poll_in(index, libc::POLLRDHUP as u32);
             }
             Op::Send { buf, len, .. } if stream => {
                 let iov = vec![libc::iovec {

@@ -50,7 +50,7 @@ pub(crate) enum IoResult {
 /// On the io_uring backend the buffer is borrowed from the kernel-provided buffer
 /// ring (`Kernel` variant) and the consumer must push the `bid` to the driver's
 /// `udp_pending_replenish` after reading the data so the buffer goes back to the
-/// kernel; a connected socket's empty datagram is the exception and is `Owned`.
+/// kernel.
 /// On the mio backend the buffer is owned (`Owned` variant) and the `Vec<u8>` is
 /// dropped normally.
 pub(crate) struct PendingUdpDatagram {
@@ -68,15 +68,16 @@ pub(crate) struct PendingUdpDatagram {
     /// this size (the last chunk may be shorter), invoking the recv callback
     /// once per chunk. Zero means a single, un-coalesced datagram.
     pub(crate) segment_size: u32,
-    /// Bytes already handed out by segment-wise consumers
-    /// (`recv_from`/`with_datagram` on a GRO-coalesced entry). Zero for
-    /// whole-entry consumers (`recv_batch`, non-GRO paths).
+    /// Bytes of a GRO-coalesced entry already handed out (`recv_from`,
+    /// `with_datagram`, and `recv_batch` when `max` ends inside the entry).
+    /// Zero for non-GRO entries.
     pub(crate) consumed: u32,
 }
 
 pub(crate) enum PendingUdpBuf {
     /// Owned buffer. The mio backend uses it for every datagram; on io_uring
-    /// only a connected socket's empty datagram (`handle_recv_udp`) uses it.
+    /// only unit tests build it.
+    #[cfg_attr(has_io_uring, allow(dead_code))]
     Owned(Vec<u8>),
     /// Reference into a kernel-provided buffer (io_uring backend, zero-copy).
     ///
@@ -107,19 +108,25 @@ impl PendingUdpDatagram {
         }
     }
 
-    /// Invoke `f` once per contained datagram: once for an un-coalesced
-    /// entry, or once per `segment_size` chunk (last chunk possibly shorter)
-    /// for a GRO-coalesced entry. Centralises the split so both drain loops
-    /// share it and neither risks a `chunks(0)` panic.
-    pub(crate) fn for_each_segment<F: FnMut(&[u8])>(&self, mut f: F) {
-        let data = self.data();
-        if self.segment_size == 0 {
-            f(data);
-        } else {
-            for chunk in data.chunks(self.segment_size as usize) {
-                f(chunk);
+    /// Run `f` on each datagram not yet handed out, in order, at most `max`
+    /// of them, and advance `consumed` past each one `f` saw. Returns how
+    /// many ran. An un-coalesced entry holds one datagram; a GRO-coalesced
+    /// entry holds one per `segment_size` chunk (the last possibly shorter),
+    /// starting at `consumed`, since `recv_from` and `with_datagram` may
+    /// already have handed out the first ones (F11). The entry is used up
+    /// when [`exhausted`](Self::exhausted) returns true afterwards.
+    pub(crate) fn take_segments<F: FnMut(&[u8])>(&mut self, max: usize, mut f: F) -> usize {
+        let mut taken = 0;
+        while taken < max {
+            let (start, end) = self.next_segment_range();
+            f(&self.data()[start..end]);
+            self.consumed = end as u32;
+            taken += 1;
+            if self.exhausted() {
+                break;
             }
         }
+        taken
     }
 
     /// Byte range of the next un-consumed datagram: the whole payload for
@@ -632,10 +639,8 @@ pub(crate) struct Executor {
     /// Deliberately not cleared by `remove_connection`: the generation tag
     /// already prevents a reused slot from seeing the old error, and leaving
     /// it lets a task that polls after teardown learn the cause instead of a
-    /// bare `0`. The next `fail_recv` on the slot overwrites it, whatever its
-    /// generation (last writer wins; every backend error site is terminal
-    /// for the connection, so a second error for the same generation does
-    /// not occur in practice).
+    /// bare `0`. `fail_recv` keeps the first error stored for a generation,
+    /// and an error for any other generation replaces it.
     ///
     /// Contract for readers: `WithDataResultFuture` consults this slot with
     /// the generation it captured at construction, *after* the inner
@@ -952,11 +957,21 @@ impl Executor {
     /// runtime closes the connection on its own account (a failed write, the
     /// accumulator cap, a TLS record the engine could not process). `with_data`
     /// callers still observe EOF; `with_data_result` callers observe the
-    /// error via [`take_recv_error`](Self::take_recv_error).
+    /// error via [`take_recv_error`](Self::take_recv_error). If an error is
+    /// already stored for the same generation and not yet taken, it is kept
+    /// and `error` is dropped.
     pub(crate) fn fail_recv(&mut self, conn_index: u32, generation: u32, error: stdio::Error) {
         let idx = conn_index as usize;
-        if idx < self.recv_errors.len() {
-            self.recv_errors[idx] = Some((generation, error));
+        if let Some(slot) = self.recv_errors.get_mut(idx) {
+            // Keep the first error of a generation: a later failure is a
+            // consequence of the first (a close after a reset, say) and
+            // would replace the cause. A different generation is a new
+            // connection on a reused slot, and its error replaces the old
+            // one, which only a stale handle could still take.
+            let keep = matches!(slot, Some((stored, _)) if *stored == generation);
+            if !keep {
+                *slot = Some((generation, error));
+            }
         }
         self.wake_recv(conn_index);
     }
@@ -1301,6 +1316,24 @@ mod tests {
     }
 
     #[test]
+    fn fail_recv_keeps_first_error_for_a_generation() {
+        let mut exec = Executor::new(8, 8, 8, 0, 0);
+        exec.fail_recv(4, 7, stdio::Error::from_raw_os_error(libc::ECONNRESET));
+        exec.fail_recv(4, 7, stdio::Error::from_raw_os_error(libc::EPIPE));
+        let err = exec.take_recv_error(4, 7).expect("error recorded");
+        assert_eq!(err.raw_os_error(), Some(libc::ECONNRESET));
+    }
+
+    #[test]
+    fn fail_recv_newer_generation_replaces_older_error() {
+        let mut exec = Executor::new(8, 8, 8, 0, 0);
+        exec.fail_recv(4, 7, stdio::Error::from_raw_os_error(libc::ECONNRESET));
+        exec.fail_recv(4, 8, stdio::Error::from_raw_os_error(libc::EPIPE));
+        let err = exec.take_recv_error(4, 8).expect("new generation's error");
+        assert_eq!(err.raw_os_error(), Some(libc::EPIPE));
+    }
+
+    #[test]
     fn take_recv_error_rejects_other_generation() {
         let mut exec = Executor::new(8, 8, 8, 0, 0);
         exec.fail_recv(3, 7, stdio::Error::from_raw_os_error(libc::EPIPE));
@@ -1381,32 +1414,64 @@ mod tests {
         }
     }
 
-    #[test]
-    fn for_each_segment_no_gro_yields_whole_payload() {
-        let entry = owned_datagram(vec![7u8; 1200], 0);
+    /// Lengths of the datagrams `take_segments(max, ..)` hands out.
+    fn take_lens(entry: &mut PendingUdpDatagram, max: usize) -> Vec<usize> {
         let mut lens = Vec::new();
-        entry.for_each_segment(|s| lens.push(s.len()));
-        assert_eq!(lens, vec![1200]);
+        let n = entry.take_segments(max, |s| lens.push(s.len()));
+        assert_eq!(n, lens.len());
+        lens
     }
 
     #[test]
-    fn for_each_segment_splits_coalesced_payload() {
+    fn take_segments_no_gro_yields_whole_payload() {
+        let mut entry = owned_datagram(vec![7u8; 1200], 0);
+        assert_eq!(take_lens(&mut entry, usize::MAX), vec![1200]);
+        assert!(entry.exhausted());
+    }
+
+    #[test]
+    fn take_segments_yields_an_empty_datagram_once() {
+        let mut entry = owned_datagram(Vec::new(), 0);
+        assert_eq!(take_lens(&mut entry, usize::MAX), vec![0]);
+        assert!(entry.exhausted());
+    }
+
+    #[test]
+    fn take_segments_splits_coalesced_payload() {
         // 2.5 segments of 1000 → chunks 1000, 1000, 500.
-        let entry = owned_datagram(vec![0u8; 2500], 1000);
-        let mut lens = Vec::new();
-        entry.for_each_segment(|s| lens.push(s.len()));
-        assert_eq!(lens, vec![1000, 1000, 500]);
+        let mut entry = owned_datagram(vec![0u8; 2500], 1000);
+        assert_eq!(take_lens(&mut entry, usize::MAX), vec![1000, 1000, 500]);
+        assert!(entry.exhausted());
     }
 
     #[test]
-    fn for_each_segment_exact_multiple() {
-        let entry = owned_datagram(vec![0u8; 3000], 1500);
-        let mut count = 0;
-        entry.for_each_segment(|s| {
-            assert_eq!(s.len(), 1500);
-            count += 1;
-        });
-        assert_eq!(count, 2);
+    fn take_segments_exact_multiple() {
+        let mut entry = owned_datagram(vec![0u8; 3000], 1500);
+        assert_eq!(take_lens(&mut entry, usize::MAX), vec![1500, 1500]);
+        assert!(entry.exhausted());
+    }
+
+    /// A datagram `recv_from` or `with_datagram` already handed out is not
+    /// handed out again (F11).
+    #[test]
+    fn take_segments_starts_at_consumed() {
+        let mut entry = owned_datagram((0..2500u32).map(|i| (i / 1000) as u8).collect(), 1000);
+        entry.consumed = 1000;
+        let mut segs = Vec::new();
+        entry.take_segments(usize::MAX, |s| segs.push(s.to_vec()));
+        assert_eq!(segs, vec![vec![1u8; 1000], vec![2u8; 500]]);
+    }
+
+    /// `max` counts datagrams, so a coalesced entry can be taken in parts
+    /// (D21).
+    #[test]
+    fn take_segments_stops_at_max_inside_an_entry() {
+        let mut entry = owned_datagram(vec![0u8; 2500], 1000);
+        assert_eq!(take_lens(&mut entry, 2), vec![1000, 1000]);
+        assert!(!entry.exhausted());
+        assert_eq!(entry.consumed, 2000);
+        assert_eq!(take_lens(&mut entry, 2), vec![500]);
+        assert!(entry.exhausted());
     }
 
     #[test]

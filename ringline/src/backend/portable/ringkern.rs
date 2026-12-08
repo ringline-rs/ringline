@@ -37,6 +37,8 @@
 //!   allows; the driver then arms a `Recv`, which reads them. A `Recv`
 //!   after a reset completes with the bytes buffered before it and then
 //!   `-ECONNRESET`, so the `Hangup` consumes no error.
+//! - `ReadClosed`: a `POLL` for `POLLRDHUP | POLLHUP | POLLERR`, which
+//!   completes with 0 when it fires.
 //! - `Close`: ring2's `CLOSE`, which completes the descriptor's other
 //!   operations on the ring with `-ECANCELED` before its own completion, and
 //!   with [`RING2_CLOSE_RESET`] for a reset. The descriptor's number passes
@@ -269,6 +271,7 @@ enum Kind {
     Send,
     Writable,
     Hangup,
+    ReadClosed,
     /// `Connect` and `ShutdownWrite`, whose results pass through.
     Plain,
     Close,
@@ -599,6 +602,7 @@ impl<S: Ring2Sys> RingkernBackend<S> {
                 (result, 0)
             }
             Kind::Hangup if cqe.result >= 0 => (hangup_result(cqe.result as u32), 0),
+            Kind::ReadClosed if cqe.result >= 0 => (0, 0),
             Kind::Cancel => {
                 if cqe.result == -libc::EALREADY {
                     log::debug!("ring2: CANCEL -EALREADY (target in the device): Cancel 0");
@@ -620,7 +624,7 @@ impl<S: Ring2Sys> RingkernBackend<S> {
                 }
                 (cqe.result, 0)
             }
-            Kind::Writable | Kind::Hangup | Kind::Plain => (cqe.result, 0),
+            Kind::Writable | Kind::Hangup | Kind::ReadClosed | Kind::Plain => (cqe.result, 0),
         };
         self.ready.push(Completion {
             user_data,
@@ -772,7 +776,9 @@ impl<S: Ring2Sys> CompletionBackend for RingkernBackend<S> {
     }
 
     fn caps(&self) -> Caps {
-        let caps = Caps::RECV_HINTS.union(Caps::SEND_WAITED);
+        let caps = Caps::RECV_HINTS
+            .union(Caps::SEND_WAITED)
+            .union(Caps::READ_CLOSED);
         if self.files {
             caps.union(Caps::FILE_OPS).union(Caps::CANCEL)
         } else {
@@ -853,6 +859,14 @@ impl<S: Ring2Sys> CompletionBackend for RingkernBackend<S> {
                     ..sqe
                 };
                 self.queue(sqe, user_data, slot, Kind::Hangup);
+            }
+            Op::ReadClosed { .. } => {
+                let sqe = Ring2Sqe {
+                    opcode: RING2_OP_POLL,
+                    arg: u64::from(RING2_POLLRDHUP | RING2_POLLHUP | RING2_POLLERR),
+                    ..sqe
+                };
+                self.queue(sqe, user_data, slot, Kind::ReadClosed);
             }
             Op::Connect { addr, addr_len, .. } => {
                 let sqe = Ring2Sqe {
@@ -1318,6 +1332,32 @@ mod tests {
         poll(&mut b);
         script(ring_ud(RING2_OP_POLL), -libc::ECANCELED, 0);
         assert_eq!(poll(&mut b), vec![c(2, -libc::ECANCELED)]);
+        finish(b);
+    }
+
+    /// `ReadClosed` polls for the peer's end alone, so bytes waiting do not
+    /// fire it, and completes with 0 for whatever end it reports.
+    #[test]
+    fn read_closed_polls_for_the_end_and_completes_with_0() {
+        let mut b = B::setup(&limits(16)).unwrap();
+        assert!(b.caps().contains(Caps::READ_CLOSED));
+        let fd = stream(&mut b);
+        for events in [
+            RING2_POLLIN | RING2_POLLRDHUP,
+            RING2_POLLHUP,
+            RING2_POLLERR | RING2_POLLHUP,
+        ] {
+            // SAFETY: names no memory.
+            unsafe { b.submit(Op::ReadClosed { fd }, 3).unwrap() };
+            poll(&mut b);
+            let sqe = last_sqe(RING2_OP_POLL);
+            assert_eq!(
+                sqe.arg,
+                u64::from(RING2_POLLRDHUP | RING2_POLLHUP | RING2_POLLERR)
+            );
+            script(sqe.user_data, events as i32, 0);
+            assert_eq!(poll(&mut b), vec![c(3, 0)], "events {events:#x}");
+        }
         finish(b);
     }
 

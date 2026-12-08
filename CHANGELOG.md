@@ -9,18 +9,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- On Linux, `RinglineBuilder::bind_unix_abstract(name)` adds a Unix-domain
+  listener bound to an abstract name, and `connect_unix_abstract(name)`
+  connects to one, with the same `timeout` builder as `connect_unix`.
+  `name` is the bytes after the leading NUL, as std's
+  `SocketAddr::from_abstract_name` takes it, with no trailing NUL added.
+  An abstract listener has no file, so nothing is probed or removed;
+  `Runtime::bound_addrs` reports `None` for it, as for a path listener. A
+  connection from `connect_unix_abstract` reports `PeerAddr::Unix` with an
+  empty path. `connect_unix_abstract` is not implemented on mio.
+
 - `ringline::supports(Capability) -> bool` reports whether this build's
   backend has a feature, so a caller can choose a code path, or skip a
   test, by the feature it needs rather than by comparing `backend()`
   against a `Backend`. `Capability` is `#[non_exhaustive]` and has two
   variants: `UdpSendSlots` (UDP sends are copied into send slots and
   complete later; `PoolExhausted` means no slot is free, and a datagram
-  longer than a send pool slot is refused with `Io(InvalidInput)`) and `UdpRecvBufferRing` (UDP receives land in a ring
-  of `udp_recv_buffer` buffers; on an unconnected socket a datagram that
-  does not fit in a buffer with its 144-byte receive header and address
-  region is dropped, and on a connected socket a datagram longer than a
-  buffer is cut short). Both are true on the io_uring backend and false on
-  mio and on the portable driver over io_uring (below).
+  longer than a send pool slot is refused with `Io(InvalidInput)`) and
+  `UdpRecvBufferRing` (UDP receives land in a ring of `udp_recv_buffer`
+  buffers; a datagram that does not fit in a buffer with its 144-byte
+  receive header and address region (176 bytes with `udp_gro`) is
+  dropped). Both are true on the io_uring backend and false on mio and on
+  the portable driver over io_uring (below).
 
 - An opt-in build, `RUSTFLAGS="--cfg ringline_uring_backend"` on Linux 6.8
   or later, runs the portable driver (the one the mio backend uses) on
@@ -653,6 +663,96 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- **Breaking:** `bind_unix` and `connect_unix` refuse a path containing a
+  NUL byte at any position, with `InvalidInput`, as std's
+  `UnixListener::bind` does. Before, a path such as `foo\0bar` bound or
+  connected at `foo`, and on Linux a path with a leading NUL bound or
+  connected to an abstract name, with a trailing NUL added to the name
+  that std's `SocketAddr::from_abstract_name` does not add. Use
+  `bind_unix_abstract` and `connect_unix_abstract` (see Added) for
+  abstract names. Both also refuse an empty path with `InvalidInput`;
+  before, on Linux, it bound or connected to the abstract name of zero
+  bytes. `connect_unix` on mio, which does not implement Unix connects,
+  now resolves `InvalidInput` for such a path, and for one too long,
+  before its "not implemented" error. To keep reaching a peer that runs an
+  earlier ringline and names an abstract socket with a leading NUL, pass
+  the name with a trailing NUL, e.g. `bind_unix_abstract(b"foo\0")` for
+  the earlier `bind_unix("\0foo")`.
+
+- **Breaking:** On io_uring, a UDP socket bound with `udp_bind_connected`
+  now reserves 144 bytes of each `udp_recv_buffer` buffer for the receive
+  header and address (176 with `udp_gro`), as an unconnected socket does. A
+  datagram longer than `buffer_size` minus that, up to `buffer_size`, which
+  0.6 delivered, is now dropped, and no metric counts the drop; raise
+  `buffer_size` if a connected socket receives datagrams that long.
+  `recv_from` on such a socket reports the datagram's source address, as on
+  mio, instead of the address passed to `udp_bind_connected`. The two differ
+  when that address is unspecified.
+
+- **Breaking:** `UdpSocket::recv_batch` and `recv_batch_timed` with
+  `udp_gro` on: `max` now counts datagrams, so a GRO receive holding several
+  datagrams runs the callback at most `max` times and leaves the rest queued
+  for the next call, and the return value is the number of callbacks. In
+  0.6 `max` counted kernel receives, so the callback could run more than
+  `max` times and the return value was smaller than the number of
+  callbacks.
+
+- **Breaking:** after `shutdown_write`, every send (`send`, `send_parts`,
+  `send_admitted`, `send_backpressured`, `submit_batch_admitted`,
+  `forward_recv_buf`, `forward_to_conn` with the connection as the sink,
+  `ConnStream::poll_write`) fails with `EPIPE` (`BrokenPipe`) before
+  anything is queued, on both backends, and the connection stays open.
+  `send`, `send_parts` (`build`, `submit_batch`), `forward_recv_buf` and
+  `ConnStream::poll_write` return the error from the call;
+  `send_admitted`, `send_backpressured`, `submit_batch_admitted` and
+  `forward_to_conn` resolve to it on their first poll. A send queued before `shutdown_write`
+  is not affected and goes out ahead of the FIN. Before, a send made while
+  earlier sends were still queued was delivered ahead of the FIN. With
+  nothing queued, a later send on io_uring raced the Shutdown and could be
+  delivered (it was in 5 of 5 runs) or fail at the socket with `EPIPE`, and
+  on mio it failed at the socket with `EPIPE`; a failure at the socket
+  closed the connection.
+
+- **Breaking:** `ConnStream` reports a failed receive. With nothing
+  buffered, `poll_read` and `poll_fill_buf` return the recorded error (a
+  reset reads `Err(ConnectionReset)`) once, where they returned `Ok(0)` or
+  an empty slice; a FIN still reads `Ok(0)`. This holds for a stream polled
+  after its connection was torn down too, unless a later connection on the
+  same slot has recorded an error, which replaces it. `poll_flush` can now
+  return `Pending`: it waits until the stream's last write has been sent,
+  and returns that send's error, where it returned `Ready(Ok(()))` at once.
+  The module doc states the behaviour.
+
+- An established TLS connection now receives only while a read is parked or
+  a forward from it runs, as a plaintext connection does, until the peer's
+  FIN or a reset arrives; from then on it reads to the end with no reader.
+  This holds on both backends; before, mio decrypted whatever arrived. A
+  task parked away from a TLS connection no longer lets its peer fill the
+  accumulator to `recv_accumulator_max` and close it with `QuotaExceeded`,
+  until the peer's FIN.
+  Behaviour a task can see on mio: a close_notify without a FIN, a KeyUpdate
+  reply and session-ticket storage wait for the next read, as they already
+  did on io_uring. A clean TLS close (close_notify, then FIN) still turns
+  `peer_closed()` true on an idle connection, so the pools in ringline-redis,
+  ringline-memcache, ringline-http and ringline-ping still replace a TLS
+  connection the server closed while it sat idle. Under mio's poll selector
+  (Hermit without `ringkern-backend`) that holds only when no unread bytes
+  are queued ahead of the FIN.
+
+- The graceful close of an established TLS connection whose read half is
+  open first reads and discards up to 16 KiB that the peer left queued, so a
+  task that returns without reading the peer's last records still ends with
+  a FIN, not the RST Linux sends for unread data, which discards any of the
+  task's reply not yet transmitted. On io_uring that receive takes only what
+  is already queued; on mio it waits at most 10 ms, so when the peer has
+  sent nothing more and not closed, the FIN reaches the peer up to 10 ms
+  later than before. A client that waits for TCP EOF, such as an HTTP/1
+  client after `Connection: close`, sees that delay. On mio each worker
+  holds at most 256 (or `max_connections`, if smaller) such descriptors at
+  once, and closes beyond that skip the receive; launch adds that many
+  descriptors per worker to the RLIMIT_NOFILE it requires when TLS is
+  configured.
+
 - **Breaking:** `Backend` is now `#[non_exhaustive]`. An exhaustive `match`
   on it outside ringline must add a wildcard arm. No variant was added.
 
@@ -669,6 +769,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   send to the connected peer is sent again once after an `ECONNREFUSED`).
   A caller that stops on any `send_to` error now also stops on an earlier
   datagram's.
+
+- Documentation: the `UdpSendHalf::send_to` rustdoc's "Ordering" section
+  now says that `udp_send_slots(1)` keeps a socket's sends in call order on
+  io_uring, at a measured cost of 14% to 158% more sender time with no
+  qdisc on the interface and 18% to 36% lower receive rate when the send
+  buffer is full and the sender and receiver share one CPU (loopback,
+  against 256 slots). Behaviour is unchanged.
 
 - On io_uring, `ringline/udp` `op=datagrams_sent` counts a UDP send when it
   completes without error; it counted every send at submission, including
@@ -1684,8 +1791,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - Internal: the write half is explicit state on both backends
   (`ConnectionState::write`: `Open` / `ShutdownPending` / `Shutdown`),
-  replacing the `shutdown_pending` flag on the send state. No policy
-  change: sends after `shutdown_write` still fail at the socket. Design:
+  replacing the `shutdown_pending` flag on the send state. The policy for a
+  send after `shutdown_write` is the **Breaking:** entry above. Design:
   `docs/write-half-design.md`.
 
 ### Removed
@@ -1882,6 +1989,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   and on TLS or mio it sent nothing.
 
 ### Fixed
+
+- On both backends, a reset (`ECONNRESET`) that arrived on a TLS connection
+  whose task had not yet read all the decrypted plaintext closed the
+  connection with that plaintext unread. Now the read half ends with the error and the
+  connection stays open, so the task reads the plaintext and then gets
+  `ECONNRESET`. A send that fails on the reset socket after that fails
+  the send and does not close the connection; later sends fail at once with
+  `EPIPE` (`BrokenPipe`), and `is_alive()` is false from the reset on. The
+  connection closes when the task drops it. A reset that arrives after the
+  runtime has read the peer's end (its FIN, or a close_notify) is not seen
+  by a receive: the next send reports it and closes the connection, and
+  plaintext the task has not read by the time the close completes is still
+  lost. Under mio's poll selector (Hermit without `ringkern-backend`) a reset
+  behind TLS records nothing has read is seen only when a read or a send
+  reaches it, and a send that reaches it first closes the connection with
+  those records never decrypted.
+
+- On io_uring, a UDP socket bound with `udp_bind_connected` received with a
+  plain `recv`: with `udp_gro` on, a coalesced GRO receive was delivered as
+  one datagram with its segments joined, and a datagram longer than a
+  `udp_recv_buffer` buffer was delivered cut short. It now receives with
+  `recvmsg` as an unconnected socket does: GRO segments are delivered one
+  datagram each, and a datagram too long for the buffer is dropped. In
+  0.6.12 and earlier.
+
+- With `udp_gro` on, `recv_batch` and `recv_batch_timed` delivered again the
+  segments of a GRO receive that `recv_from` or `with_datagram` had already
+  returned. Both backends; affects 0.6.
 
 - On io_uring, worker exit did not wait for UDP sends in the kernel or
   cancel a UDP socket's multishot receive: it could free the send copy
@@ -2428,14 +2563,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - io_uring: a send that fails (`EPIPE`, `ECONNRESET`, a resubmit the ring
   refused twice) closes the connection and reports the error to a reader
   parked on `with_data_result`, as mio does for an established connection.
-  This includes a plaintext `send` made after `shutdown_write`, which fails
-  at the socket with `EPIPE` and before left the connection open on io_uring, its
-  reader still reading the peer's reply. A plaintext send, a zero-copy
-  send and a plaintext coalesced run left the connection open after
-  draining the queue behind the failed send, so a later send reached the
-  peer after a gap; a TLS chunk and a TLS run closed it without recording
-  why. Whichever of a send and a receive on a reset socket the
-  kernel runs first takes the socket's error and the other reports a plain
+  A plaintext send, a zero-copy send and a plaintext coalesced run left
+  the connection open after draining the queue behind the failed send, so
+  a later send reached the peer after a gap; a TLS chunk and a TLS run
+  closed it without recording why. Whichever of a send and a receive on a
+  reset socket the kernel runs first takes the socket's error and the other reports a plain
   end of stream, so a reader whose connection's send took the error
   resolved `Ok(0)`, documented as a clean peer close. Found by the
   connection-close audit (`docs/journal/2026-11-connection-close-audit.md`,

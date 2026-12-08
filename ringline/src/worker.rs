@@ -1074,6 +1074,10 @@ impl Drop for Runtime {
 enum BindAddr {
     Tcp(SocketAddr),
     Unix(PathBuf),
+    /// An abstract name from `RinglineBuilder::bind_unix_abstract`: the bytes
+    /// after the leading NUL.
+    #[cfg(target_os = "linux")]
+    UnixAbstract(Vec<u8>),
     /// A socket from `RinglineBuilder::bind_fd`.
     Fd(OwnedFd),
 }
@@ -1083,6 +1087,8 @@ impl BindAddr {
         match self {
             BindAddr::Tcp(_) => false,
             BindAddr::Unix(_) => true,
+            #[cfg(target_os = "linux")]
+            BindAddr::UnixAbstract(_) => true,
             BindAddr::Fd(fd) => socket_family(fd.as_raw_fd()) == Some(crate::sys::AF_UNIX),
         }
     }
@@ -1442,10 +1448,42 @@ impl RinglineBuilder {
     /// process has since bound at the path is not removed. To replace a
     /// running server's socket, remove the file before `launch`. A path
     /// longer than `sun_path` allows (103 bytes on macOS, 107 on Linux) fails
-    /// with `InvalidInput`.
+    /// with `InvalidInput`, and so does a path containing a NUL byte at any
+    /// position, as `std::os::unix::net::UnixListener::bind` does. A leading
+    /// NUL does not select an abstract name; on Linux, use
+    /// `bind_unix_abstract` for that. An empty path fails with
+    /// `InvalidInput` too.
+    ///
+    /// [`Runtime::bound_addr_of`] reports `None` for a Unix listener.
     pub fn bind_unix(mut self, path: impl AsRef<Path>) -> Self {
         self.listeners.push(ListenerSpec {
             addr: BindAddr::Unix(path.as_ref().to_path_buf()),
+            tls: None,
+            defer_listen: false,
+        });
+        self
+    }
+
+    /// Add a Unix-domain socket listener bound to an abstract name (Linux
+    /// only). Accumulates like [`bind`](Self::bind).
+    ///
+    /// `name` is the bytes after the leading NUL, as
+    /// `std::os::unix::net::SocketAddr::from_abstract_name` takes it, and may
+    /// contain NUL bytes. No trailing NUL is added, so a client that passes
+    /// the same bytes to `from_abstract_name`, or to
+    /// [`connect_unix_abstract`](crate::connect_unix_abstract), reaches the
+    /// listener. A name longer than 107 bytes fails the launch with
+    /// `InvalidInput`.
+    ///
+    /// An abstract name has no file: nothing is probed or removed before the
+    /// bind or at shutdown. A name another socket holds fails the launch with
+    /// `AddrInUse`, and the name is released when the listener's socket
+    /// closes. [`Runtime::bound_addr_of`] reports `None`, as for
+    /// [`bind_unix`](Self::bind_unix).
+    #[cfg(target_os = "linux")]
+    pub fn bind_unix_abstract(mut self, name: impl AsRef<[u8]>) -> Self {
+        self.listeners.push(ListenerSpec {
+            addr: BindAddr::UnixAbstract(name.as_ref().to_vec()),
             tls: None,
             defer_listen: false,
         });
@@ -1602,10 +1640,8 @@ impl RinglineBuilder {
 
     /// Bind a UDP socket on each worker (with `SO_REUSEPORT`) and immediately
     /// `connect(2)` it to `peer`. The kernel then filters incoming datagrams
-    /// to `peer`, on both backends. On io_uring the runtime also uses the
-    /// lighter `RecvUdp`/`SendUdp` opcodes instead of
-    /// `RecvMsgUdp`/`SendMsgUdp`, which saves ~4 microseconds per round trip
-    /// on single-shot client workloads.
+    /// to `peer`, on both backends. On io_uring a send to `peer` without GSO
+    /// segmentation also uses a plain `send` instead of `sendmsg`.
     ///
     /// `launch` returns an error if `connect(2)` fails, for example when
     /// `peer` is in a different address family from `local`. A `send_to` an
@@ -2376,6 +2412,10 @@ impl RinglineBuilder {
                     (BindAddr::Unix(path), _) => {
                         create_unix_listener(&path).map(|sockets| (sockets, None))
                     }
+                    #[cfg(target_os = "linux")]
+                    (BindAddr::UnixAbstract(name), _) => {
+                        create_unix_abstract_listener(&name).map(|sockets| (sockets, None))
+                    }
                     // Checked by `validate_listeners`. A socket received from
                     // systemd may not be close-on-exec.
                     (BindAddr::Fd(fd), _) => {
@@ -2591,7 +2631,9 @@ fn ensure_nofile_limit(
 /// `num_workers` workers. On io_uring, connections and the extra slots live
 /// in each worker's fixed file table, and the kernel checks the limit per
 /// table, so neither scales with the worker count. On mio they are real
-/// descriptors held in each worker.
+/// descriptors held in each worker, and with TLS configured each worker can
+/// also hold the descriptors of closed TLS connections whose close drain
+/// runs (`backend::close_drain_cap`).
 #[cfg_attr(target_os = "hermit", allow(dead_code))]
 fn nofile_requirement(config: &crate::config::Config, num_workers: usize) -> u64 {
     let conn_fds = config.max_connections as u64;
@@ -2599,8 +2641,13 @@ fn nofile_requirement(config: &crate::config::Config, num_workers: usize) -> u64
     let (conn_fds, extra_slots) = if ActiveDriver::PER_TABLE_FILES {
         (conn_fds, extra_slots)
     } else {
+        let drain_fds = if config.tls.is_some() || config.tls_client.is_some() {
+            crate::backend::close_drain_cap(config.max_connections) as u64
+        } else {
+            0
+        };
         (
-            conn_fds * num_workers as u64,
+            (conn_fds + drain_fds) * num_workers as u64,
             extra_slots * num_workers as u64,
         )
     };
@@ -3021,6 +3068,28 @@ fn create_unix_listener(path: &Path) -> Result<Arc<ListenerSockets>, crate::erro
         Ok(ListenerSockets::new_unix(fd, path.to_path_buf(), file_id))
     }
     #[cfg(not(unix))]
+    Ok(ListenerSockets::new(vec![fd]))
+}
+
+/// Create a Unix domain socket listener bound to the abstract name `name`
+/// (the bytes after the leading NUL). There is no file, so nothing is probed
+/// before the bind and nothing is recorded for shutdown to remove.
+#[cfg(target_os = "linux")]
+fn create_unix_abstract_listener(name: &[u8]) -> Result<Arc<ListenerSockets>, crate::error::Error> {
+    let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let addr_len = crate::backend::sockaddr::unix_abstract_to_sockaddr(name, &mut storage)
+        .map_err(crate::error::Error::Io)?;
+    let fd = stream_socket(crate::sys::AF_UNIX).map_err(crate::error::Error::Io)?;
+    let ret = unsafe {
+        libc::bind(
+            fd.as_raw_fd(),
+            &storage as *const _ as *const libc::sockaddr,
+            addr_len,
+        )
+    };
+    if ret < 0 {
+        return Err(crate::error::Error::Io(io::Error::last_os_error()));
+    }
     Ok(ListenerSockets::new(vec![fd]))
 }
 
@@ -4641,6 +4710,40 @@ mod nofile_tests {
         assert_eq!(required, 100 + 5 + 4 * 8 + 64, "per-ring table slots");
         #[cfg(not(has_io_uring))]
         assert_eq!(required, 4 * (100 + 5) + 4 * 8 + 64, "real fds per worker");
+    }
+
+    /// On mio a closed TLS connection's descriptor can be held for its
+    /// close drain after its slot is released, so with TLS configured each
+    /// worker needs room for `close_drain_cap` more descriptors.
+    #[test]
+    fn nofile_requirement_counts_tls_close_drains() {
+        let tls = |max_connections| {
+            nofile_builder(max_connections, 0, 3)
+                .send_pool(16, 16448)
+                .tls_client(
+                    ringline_tls_config::TlsClientConfig::builder()
+                        .build()
+                        .expect("a default client config builds"),
+                )
+                .build()
+                .unwrap()
+        };
+        let small = nofile_requirement(&tls(100), 2);
+        let large = nofile_requirement(&tls(1000), 2);
+        #[cfg(has_io_uring)]
+        {
+            assert_eq!(small, 100 + 3 + 2 * 8 + 64, "no descriptor held");
+            assert_eq!(large, 1000 + 3 + 2 * 8 + 64, "no descriptor held");
+        }
+        #[cfg(not(has_io_uring))]
+        {
+            assert_eq!(
+                small,
+                2 * (100 + 100 + 3) + 2 * 8 + 64,
+                "cap = max_connections"
+            );
+            assert_eq!(large, 2 * (1000 + 256 + 3) + 2 * 8 + 64, "cap = 256");
+        }
     }
 
     #[test]

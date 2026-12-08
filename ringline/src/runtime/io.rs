@@ -735,6 +735,8 @@ impl<T: 'static> Future for BlockingJoinHandle<T> {
 /// When the `POLLRDHUP` poll fires because the peer sent a FIN or reset while
 /// nothing reads, the runtime arms one and re-arms it after each completion
 /// until the receive reads the close_notify, returns 0 at the FIN, or fails.
+/// A receive error behind plaintext no task has read ends the read half and
+/// leaves the connection open (see [`Connection::is_alive`]).
 /// The poll does not fire on a close_notify sent without a FIN; the alert is
 /// read when a receive next completes.
 ///
@@ -803,9 +805,9 @@ pub fn connect(addr: SocketAddr) -> TcpConnect {
 ///
 /// The mio backend does not implement Unix-domain connects: awaiting the
 /// builder resolves to an error there, in every build that uses it (macOS,
-/// `force-mio`, and the `ringline_uring_backend` build). On io_uring, a path
-/// longer than `sun_path` allows
-/// (107 bytes) resolves to an error of kind `InvalidInput`.
+/// `force-mio`, and the `ringline_uring_backend` build). On both backends, a
+/// path longer than `sun_path` allows (103 bytes on macOS, 107 on Linux)
+/// resolves to an error of kind `InvalidInput`.
 ///
 /// A listener whose backlog is full refuses the connect with `EAGAIN`, and on
 /// io_uring nothing reports when a backlog slot frees. With a
@@ -819,6 +821,13 @@ pub fn connect(addr: SocketAddr) -> TcpConnect {
 /// same way (see [`connect`]'s "Ring backpressure"), except that its
 /// `WouldBlock` has no `raw_os_error()`.
 ///
+/// A path containing a NUL byte, at any position, resolves to an error of
+/// kind `InvalidInput` on both backends, as
+/// `std::os::unix::net::UnixStream::connect` does. A
+/// leading NUL does not select an abstract name; on Linux, use
+/// `connect_unix_abstract` for that. An empty path resolves to
+/// `InvalidInput` too.
+///
 /// ```ignore
 /// let conn = connect_unix(path).await?;
 /// let conn = connect_unix(path).timeout(Duration::from_millis(500)).await?;
@@ -829,7 +838,38 @@ pub fn connect(addr: SocketAddr) -> TcpConnect {
 /// Awaiting outside the ringline async executor panics.
 pub fn connect_unix(path: impl AsRef<std::path::Path>) -> UnixConnect {
     UnixConnect {
-        path: path.as_ref().to_path_buf(),
+        addr: crate::backend::UnixAddr::Path(path.as_ref().to_path_buf()),
+        timeout: None,
+    }
+}
+
+/// Begin an outbound connection to a Unix-domain socket bound to an abstract
+/// name (Linux only).
+///
+/// `name` is the bytes after the leading NUL, as
+/// `std::os::unix::net::SocketAddr::from_abstract_name` takes it, and may
+/// contain NUL bytes. No trailing NUL is added, so this reaches a listener
+/// that std, or [`RinglineBuilder::bind_unix_abstract`](crate::RinglineBuilder::bind_unix_abstract),
+/// bound to the same bytes. A name longer than 107 bytes resolves to an error
+/// of kind `InvalidInput`.
+///
+/// Everything else is as for [`connect_unix`]: the same
+/// [`timeout`](UnixConnect::timeout) and full-backlog handling, and the mio
+/// backend does not implement it. The connection's
+/// [`peer_addr`](crate::Connection::peer_addr) is
+/// [`PeerAddr::Unix`](crate::PeerAddr::Unix) with an empty path.
+///
+/// ```ignore
+/// let conn = connect_unix_abstract(b"my-server").await?;
+/// ```
+///
+/// # Panics
+///
+/// Awaiting outside the ringline async executor panics.
+#[cfg(target_os = "linux")]
+pub fn connect_unix_abstract(name: impl AsRef<[u8]>) -> UnixConnect {
+    UnixConnect {
+        addr: crate::backend::UnixAddr::Abstract(name.as_ref().to_vec()),
         timeout: None,
     }
 }
@@ -884,13 +924,14 @@ impl TcpConnect {
     }
 }
 
-/// Builder for an outbound Unix-domain connection, from [`connect_unix`].
+/// Builder for an outbound Unix-domain connection, from [`connect_unix`] or,
+/// on Linux, `connect_unix_abstract`.
 ///
 /// Nothing is submitted until the builder is awaited. There is no `tls` method;
 /// see [`connect_unix`].
 #[must_use = "a connect builder does nothing until awaited"]
 pub struct UnixConnect {
-    path: std::path::PathBuf,
+    addr: crate::backend::UnixAddr,
     timeout: Option<Duration>,
 }
 
@@ -931,7 +972,7 @@ impl std::future::IntoFuture for UnixConnect {
     fn into_future(self) -> ConnectFuture {
         ConnectFuture {
             state: ConnectState::Unsubmitted {
-                target: ConnectTarget::Unix { path: self.path },
+                target: ConnectTarget::Unix { addr: self.addr },
                 timeout: self.timeout,
             },
         }
@@ -945,7 +986,7 @@ enum ConnectTarget {
         server_name: Option<String>,
     },
     Unix {
-        path: std::path::PathBuf,
+        addr: crate::backend::UnixAddr,
     },
 }
 
@@ -1359,9 +1400,19 @@ impl ConnCtx {
     ///
     /// Any `send_backpressured` still waiting for pool capacity on this
     /// connection fails with [`BrokenPipe`](io::ErrorKind::BrokenPipe) rather
-    /// than waiting for a turn it could no longer use. Already-submitted sends
-    /// are left alone: their bytes may already be on the way, and the FIN is
-    /// ordered behind them. Plain `send` is unaffected either way.
+    /// than waiting for a turn it could no longer use. Sends queued or
+    /// submitted before this call are not affected: their bytes may already be
+    /// on the way, and the FIN is ordered behind them.
+    ///
+    /// A send made after this call fails at once with `EPIPE`
+    /// ([`BrokenPipe`](io::ErrorKind::BrokenPipe)), on both backends, before
+    /// anything is queued, and the connection stays open. This covers every
+    /// send entry point: `send`, `send_parts` (`build` and `submit_batch`)
+    /// and `forward_recv_buf` return the `Err` from the call;
+    /// `send_admitted`, `send_backpressured` and `submit_batch_admitted`
+    /// resolve to it on their first poll; `forward_to_conn` with this
+    /// connection as the sink resolves to it on its first poll; and
+    /// `ConnStream::poll_write` returns it.
     pub(crate) fn shutdown_write(&self) {
         try_with_state(|driver, executor| {
             let mut ctx = driver.make_ctx();
@@ -1531,7 +1582,11 @@ impl ConnCtx {
             driver
                 .connections
                 .get(self.conn_index)
-                .map(|cs| cs.generation == self.generation && !cs.close_requested())
+                .map(|cs| {
+                    cs.generation == self.generation
+                        && !cs.close_requested()
+                        && cs.read != crate::connection::ReadHalf::Error
+                })
                 .unwrap_or(false)
         })
         .unwrap_or(false)
@@ -2128,7 +2183,8 @@ impl RecvHalf {
     ///
     /// Refused at the call, resolving on the first poll without having installed
     /// anything: `EBUSY` if a forward is already running on this connection,
-    /// `EPIPE` if the source or sink slot is already stale, and `EPROTOTYPE` if
+    /// `EPIPE` if the source or sink slot is already stale or the sink's write
+    /// half is shut down ([`SendHalf::shutdown_write`]), and `EPROTOTYPE` if
     /// the sink is a TLS connection.
     ///
     /// A sink that fails mid-forward resolves it `Err`. On io_uring a chunk
@@ -2651,19 +2707,38 @@ impl Connection {
     ///
     /// The peer's FIN or close_notify does not change this: the read half is
     /// finished, the connection stays open for the task, and
-    /// [`peer_closed`](Self::peer_closed) reports the end. A reset or a socket
-    /// error seen while the read half is open closes the connection, and this
-    /// returns `false` once the runtime has seen it, whether or not a read is
-    /// parked: on io_uring through the `POLLRDHUP` poll every plaintext or
-    /// TLS connection arms, and on mio through the check a plaintext
-    /// connection's socket gets while no receive is in flight, or a TLS
-    /// connection's reads (see [`connect`]). On mio a reset that arrives
-    /// behind bytes the task has not read is seen when a read reaches it.
-    /// After the peer's FIN the
-    /// runtime arms no receive for the socket; a reset that arrives then is
-    /// reported by the next send, which closes the connection. A client
-    /// deciding whether to reuse
-    /// a connection checks both: `is_alive() && !peer_closed()`.
+    /// [`peer_closed`](Self::peer_closed) reports the end. A reset or a
+    /// socket error seen while the read half is open makes this return
+    /// `false` once the runtime has seen it, whether or not a read is parked.
+    /// On a plaintext connection the runtime closes the connection then. On a
+    /// TLS connection whose plaintext no task has read, it ends the read half
+    /// with the error and leaves the connection open, so the task reads that
+    /// plaintext and then the error; a send that fails on that connection
+    /// shuts the write half, and later sends fail at once with `EPIPE`
+    /// (`BrokenPipe`). The connection closes when the task drops it. So
+    /// `false` does not mean nothing is left to read: a task that wants that
+    /// plaintext reads until the read resolves `0` (`with_data`,
+    /// `with_bytes`) or the error (`with_data_result`).
+    ///
+    /// The runtime sees a reset on io_uring through the `POLLRDHUP` poll
+    /// every plaintext or TLS connection arms. On mio it sees it through the
+    /// `Hangup` check a plaintext connection's socket gets while no receive
+    /// is in flight, and on an established TLS connection through the
+    /// `Hangup` and `ReadClosed` operations that watch it while it is idle,
+    /// after which it reads the socket to the reset. On mio a reset that
+    /// arrives behind bytes a plaintext task has not read is seen when a read
+    /// reaches it, as is one behind unread TLS bytes under the poll selector
+    /// (Hermit without `ringkern-backend`), which has no `ReadClosed`. There
+    /// a send can reach the reset first: its error closes the connection,
+    /// and the TLS records still in the socket are never decrypted.
+    /// After the runtime has read the peer's end (its FIN, or a
+    /// close_notify), it arms no receive for the socket; a reset that arrives
+    /// then is reported by the next send, which closes the connection, on TLS
+    /// too: plaintext no task has read by the time the close completes is
+    /// then lost.
+    ///
+    /// A client deciding whether to reuse a connection checks both:
+    /// `is_alive() && !peer_closed()`.
     pub fn is_alive(&self) -> bool {
         self.tx.is_alive()
     }
@@ -2727,19 +2802,22 @@ impl Connection {
     }
 
     /// Whether the peer has finished sending: its FIN or close_notify has
-    /// arrived, or the read side failed. The runtime sees a FIN or a read
-    /// error whether or not a read is parked (on io_uring through the
-    /// `POLLRDHUP` poll, see [`connect`]), so this turns true while a task
-    /// does other work. A close_notify is seen when a receive reads it. On
-    /// mio a plaintext connection receives when a read is parked or a forward
-    /// from it runs, and a TLS connection receives whenever the socket is
-    /// readable, except while a forward from the connection waits on its sink.
-    /// A FIN that arrives with no byte waiting is seen at once; one behind
-    /// bytes that nothing has read is seen when a read reaches it. On io_uring a
-    /// receive is armed during the handshake, when a read parks, and after
-    /// each completion once the peer's FIN or a reset has arrived; a
-    /// close_notify that arrives after the last receive, while the TCP
-    /// stream stays open and no read is parked, is seen once a read parks.
+    /// arrived, or the read side failed. On both backends an established
+    /// connection, plaintext or TLS, receives only while a read is parked or
+    /// a forward from it runs, until the peer's FIN or a reset arrives. A
+    /// FIN, reset or socket error with no byte waiting ahead of it is seen
+    /// whether or not a read is parked (on io_uring through the `POLLRDHUP`
+    /// poll, see [`connect`]), so this can turn true while a task does other
+    /// work. On a plaintext connection, one behind bytes that nothing has
+    /// read is seen when a read reaches it. A TLS connection, once the
+    /// peer's FIN or a reset has arrived, receives to the end with no reader,
+    /// even behind bytes nothing has read: a clean TLS close (close_notify,
+    /// then FIN) turns this true while the connection is idle, and the
+    /// plaintext received ahead of it waits for the next read. A close_notify
+    /// without a FIN is seen only when a read reaches it. The exception is
+    /// mio's poll selector (Hermit without the `ringkern-backend` feature),
+    /// whose backend does not report a FIN behind bytes nothing has read:
+    /// there such a FIN on a TLS connection is seen when a read reaches it.
     ///
     /// The peer's end does not close the connection. The task may keep
     /// sending, and the connection closes when the task returns, drops the
@@ -3270,9 +3348,19 @@ impl SendHalf {
     ///
     /// Any `send_backpressured` still waiting for pool capacity on this
     /// connection fails with [`BrokenPipe`](io::ErrorKind::BrokenPipe) rather
-    /// than waiting for a turn it could no longer use. Already-submitted sends
-    /// are left alone: their bytes may already be on the way, and the FIN is
-    /// ordered behind them. Plain `send` is unaffected either way.
+    /// than waiting for a turn it could no longer use. Sends queued or
+    /// submitted before this call are not affected: their bytes may already be
+    /// on the way, and the FIN is ordered behind them.
+    ///
+    /// A send made after this call fails at once with `EPIPE`
+    /// ([`BrokenPipe`](io::ErrorKind::BrokenPipe)), on both backends, before
+    /// anything is queued, and the connection stays open. This covers every
+    /// send entry point: `send`, `send_parts` (`build` and `submit_batch`)
+    /// and `forward_recv_buf` return the `Err` from the call;
+    /// `send_admitted`, `send_backpressured` and `submit_batch_admitted`
+    /// resolve to it on their first poll; `forward_to_conn` with this
+    /// connection as the sink resolves to it on its first poll; and
+    /// `ConnStream::poll_write` returns it.
     ///
     /// On io_uring the shutdown runs on the worker's io-wq pool, and a close
     /// issued before it finishes waits for it; see
@@ -3534,11 +3622,8 @@ fn writable_refusal(
             }),
         );
     }
-    if conn.write != crate::connection::WriteHalf::Open {
-        return Some(io::Error::new(
-            io::ErrorKind::BrokenPipe,
-            "write half is shut down",
-        ));
+    if let Some(e) = crate::handler::write_shutdown_refusal(conn.write) {
+        return Some(e);
     }
     None
 }
@@ -3834,15 +3919,14 @@ impl Future for Admission<'_> {
                     // Waiting for capacity in order to write to a half-closed
                     // socket is never useful, and a doomed entry at the head
                     // of a shared FIFO delays every other connection on this
-                    // worker. `WriteHalf`'s docs leave this policy open for
-                    // plain sends; bounded sends decide it here.
-                    if let Some(conn) = driver.connections.get(this.conn_index)
-                        && conn.write != crate::connection::WriteHalf::Open
+                    // worker. Every send entry point refuses here, or at its
+                    // `DriverCtx` check (`write_shutdown_refusal`).
+                    if let Some(e) = driver
+                        .connections
+                        .get(this.conn_index)
+                        .and_then(|c| crate::handler::write_shutdown_refusal(c.write))
                     {
-                        return this.finish(Err(io::Error::new(
-                            io::ErrorKind::BrokenPipe,
-                            "write half is shut down",
-                        )));
+                        return this.finish(Err(e));
                     }
                     // Likewise a TLS connection whose close_notify is queued:
                     // the send would be refused once it won capacity.
@@ -4314,13 +4398,12 @@ impl<'a> Future for BatchAdmission<'a> {
                     {
                         return this.refuse(e);
                     }
-                    if let Some(conn) = driver.connections.get(this.conn_index)
-                        && conn.write != crate::connection::WriteHalf::Open
+                    if let Some(e) = driver
+                        .connections
+                        .get(this.conn_index)
+                        .and_then(|c| crate::handler::write_shutdown_refusal(c.write))
                     {
-                        return this.refuse(io::Error::new(
-                            io::ErrorKind::BrokenPipe,
-                            "write half is shut down",
-                        ));
+                        return this.refuse(e);
                     }
                     if driver.close_notify_queued(this.conn_index) {
                         return this.refuse(crate::handler::close_notify_sent_error());
@@ -4821,7 +4904,7 @@ impl ConnectFuture {
                 server_name: None,
                 ..
             } => ctx.start_connect(*addr, timeout),
-            ConnectTarget::Unix { path } => ctx.start_connect_unix(path.as_path(), timeout),
+            ConnectTarget::Unix { addr } => ctx.start_connect_unix(addr, timeout),
         }
         .map_err(connect_setup_error)?;
         // A plaintext connection receives directly into its accumulator. A
@@ -6027,7 +6110,12 @@ impl UdpRecvHalf {
     ///
     /// Resolves once at least one datagram is available. On poll-Ready,
     /// the callback is invoked up to `max` times — once per queued
-    /// datagram — before the future returns the count drained. This
+    /// datagram — before the future returns the count drained, which is the
+    /// number of times the callback ran. With
+    /// [`udp_gro`](crate::ConfigBuilder::udp_gro), one kernel receive can
+    /// hold several datagrams; each is a separate callback and counts
+    /// against `max`, and the datagrams after the `max`th stay queued for
+    /// the next call. This
     /// collapses what would otherwise be N task wake-cycles into one
     /// and is the high-throughput counterpart to
     /// [`with_datagram()`](Self::with_datagram).
@@ -6129,11 +6217,23 @@ impl UdpSendHalf {
     /// On the io_uring backend, datagrams sent on one socket can leave, and
     /// arrive, in a different order from the calls while the socket's send
     /// buffer is full: sends in flight at once are not ordered with each
-    /// other. On a loopback interface with a rate-limiting qdisc and the
-    /// sender and receiver on one CPU, 3% to 12% of datagrams arrived behind
-    /// a later one. A send to the connected peer that is sent again after an
-    /// `ECONNREFUSED` can also arrive after later sends. The mio backend
-    /// sends during the call, in call order.
+    /// other. On a loopback interface with a rate-limiting qdisc, 2% to 14%
+    /// of datagrams arrived behind a later one (release build, Linux 6.12 and
+    /// 7.1), and 15% to 32% with the sender and receiver on one CPU. A send
+    /// to the connected peer that is sent again after an `ECONNREFUSED` can
+    /// also arrive after later sends. The mio backend sends during the call,
+    /// in call order.
+    ///
+    /// With [`udp_send_slots`](crate::ConfigBuilder::udp_send_slots) set to
+    /// 1, a socket's sends leave in call order on io_uring: the next send is
+    /// submitted only after the previous one completes, so `send_to` returns
+    /// [`PoolExhausted`](crate::error::UdpSendError::PoolExhausted) until
+    /// then. In a loopback test of one task sending 1,200-byte datagrams
+    /// (Linux 6.12 and 7.1, release build), one slot took 14% to 158% longer
+    /// than 256 slots to send 200,000 datagrams with no qdisc on the
+    /// interface, where the send buffer did not fill, and with a full send
+    /// buffer and sender and receiver on one CPU it received 18% to 36% fewer
+    /// datagrams per second.
     pub fn send_to(&self, peer: SocketAddr, data: &[u8]) -> Result<(), crate::error::UdpSendError> {
         with_state(|driver, _executor| driver.udp_send(self.udp_index, peer, data, None))
     }
@@ -6345,7 +6445,8 @@ impl Drop for ReleaseUdpBuf<'_> {
 /// Future returned by [`UdpRecvHalf::recv_batch()`].
 ///
 /// Drains up to `max` queued datagrams on the first poll where at
-/// least one is available. Returns the count of datagrams drained
+/// least one is available, one callback per datagram, counting each GRO
+/// segment as a datagram. Returns the count of datagrams drained
 /// (between 1 and `max`). See [`UdpRecvHalf::recv_batch`] for the rationale
 /// on choosing `max`.
 pub struct UdpRecvBatchFuture<'a, F>
@@ -6384,16 +6485,19 @@ where
 
             let mut drained: usize = 0;
             while drained < this.max
-                && let Some(entry) = executor.udp_recv_queues[idx].pop_front()
+                && let Some(mut entry) = executor.udp_recv_queues[idx].pop_front()
             {
-                let _release = ReleaseUdpBuf::new(driver, this.udp_index, &entry);
+                let mut release = ReleaseUdpBuf::new(driver, this.udp_index, &entry);
                 let peer = entry.peer;
-                // One callback per datagram: GRO-coalesced entries fan out
-                // into per-segment slices here. `drained` counts entries
-                // (kernel recv completions), so the bid lifetime stays simple
-                // — released once after the whole entry is consumed.
-                entry.for_each_segment(|seg| f(seg, peer));
-                drained += 1;
+                // One callback per datagram, and `max` counts datagrams: a
+                // GRO-coalesced entry is split into its segments, and one
+                // that `max` ends inside goes back on the queue holding its
+                // buffer (D21).
+                drained += entry.take_segments(this.max - drained, |seg| f(seg, peer));
+                if !entry.exhausted() {
+                    release.bid = None;
+                    executor.udp_recv_queues[idx].push_front(entry);
+                }
             }
             this.f.take();
             Poll::Ready(drained)
@@ -6441,16 +6545,18 @@ where
 
             let mut drained: usize = 0;
             while drained < this.max
-                && let Some(entry) = executor.udp_recv_queues[idx].pop_front()
+                && let Some(mut entry) = executor.udp_recv_queues[idx].pop_front()
             {
-                let _release = ReleaseUdpBuf::new(driver, this.udp_index, &entry);
+                let mut release = ReleaseUdpBuf::new(driver, this.udp_index, &entry);
                 let recv_at = entry.recv_at;
                 let peer = entry.peer;
-                // One callback per datagram; GRO-coalesced entries fan out
-                // into per-segment slices, all sharing this entry's arrival
-                // timestamp. `drained` counts entries, not segments.
-                entry.for_each_segment(|seg| f(seg, peer, recv_at));
-                drained += 1;
+                // As in `UdpRecvBatchFuture`; the segments of a coalesced
+                // entry share its arrival timestamp.
+                drained += entry.take_segments(this.max - drained, |seg| f(seg, peer, recv_at));
+                if !entry.exhausted() {
+                    release.bid = None;
+                    executor.udp_recv_queues[idx].push_front(entry);
+                }
             }
             this.f.take();
             Poll::Ready(drained)

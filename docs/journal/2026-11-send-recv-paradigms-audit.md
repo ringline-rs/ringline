@@ -1,6 +1,6 @@
 # 2026-11: Audit of the send and receive paradigms
 
-- **Status:** open — 28 confirmed findings (F1 to F28), 10 plausible (PL1 to PL10), 23 documentation findings (D1 to D23) and 18 design limitations put to the owner as questions (L1 to L18). Fixed, chosen by the owner from this record: F1 (#849), F2 (#850), PL10 (#886; its trailing open item closed by #903), and L18 answered with a handshake timeout (#868); F27, F28, L18 and PL10 were found while reviewing those fixes. Fixed later, citing this record: F3 (#1010), F27 and F28 (#1012), F4 and L10 (0.7.0-alpha.189: `SendGuard::as_bytes` replaces `as_ptr_len`, read after the guard is stored in its slab entry), F6 (#1008); after the f03eb85d reconciliation, F21 (#1035) and F17, F18 and D23 item 1's rustdoc half (#1036), F24 and D14 (#1038), PL4 (#1039), L12 (#1040), PL7, D17 and L2 (RINGLINE-23 (#1064); L2 by owner decision on 2026-12-04), L17 item 1 (#1041), L17 item 2 and the non-UTF-8 half of item 3 (#1044), F10 and F20 (#1049), F7, L17 item 4 and F23 (#1050; F23's io_uring `ConnectionAborted` did not reproduce at bab3b0cd on Linux 6.12 or 7.3; the failed-send arm is fixed on both backends), F16, PL9 and D12 (#1051), PL1, PL2 and the zero-copy half of PL6 (#1052), F25, PL3 and L16, with L13 implemented by owner decision and L14 measured (RINGLINE-18; see its section at the end), D6, D8, D9, D11, D13, D15, D20 and D22 (RINGLINE-29, documentation; D10 left by owner decision), and by the same task completed D1 (#921, #925, #955), D5 (#986), D18 (#1006), D19 (#952), F22 (#965, #986) and F26 (#952, #986, #1016); D16 (RINGLINE-29 and RINGLINE-49, documentation); F15, completing #921 and #925 (RINGLINE-20, #1076). Fixed by PRs that did not cite this record: F5 (#928), F8 (#857), F14 (#921), D4 (#965), PL8 (#1028). No longer applies: D7 (`send_chain` removed, #986); F12, F13, D15 as written, and the plaintext halves of L4 and L5 (mio's receive rework, #1026). Partly fixed or partly removed: F24 (#965; completed by #1038), PL6 (#954; completed by #1052), D23 (#1006, #1007). Reconciled against `main` at 146025cc on 2026-11-15, at 97597ea8 on 2026-11-22, at b826b824 (#1016) on 2026-11-24 and at f03eb85d on 2026-12-03, by reading. Open at f03eb85d: 16 confirmed findings, 8 plausible, 21 documentation findings and L1 to L9, L11 to L17 (L12 and L17 item 1 since fixed), with no owner decision recorded on the limitations; the io_uring arm of F23 and PL6's trigger need a Linux run (F23's arm since traced on Linux in #1050; PL6's trigger since read in the kernel source: none on mainline). The invariant list was confirmed by three agents, not agreed line by line with the owner
+- **Status:** open — 28 confirmed findings (F1 to F28), 10 plausible (PL1 to PL10), 23 documentation findings (D1 to D23) and 18 design limitations put to the owner as questions (L1 to L18). Fixed, chosen by the owner from this record: F1 (#849), F2 (#850), PL10 (#886; its trailing open item closed by #903), and L18 answered with a handshake timeout (#868); F27, F28, L18 and PL10 were found while reviewing those fixes. Fixed later, citing this record: F3 (#1010), F27 and F28 (#1012), F4 and L10 (0.7.0-alpha.189: `SendGuard::as_bytes` replaces `as_ptr_len`, read after the guard is stored in its slab entry), F6 (#1008); after the f03eb85d reconciliation, F21 (#1035) and F17, F18 and D23 item 1's rustdoc half (#1036), F24 and D14 (#1038), PL4 (#1039), L12 (#1040), PL7, D17 and L2 (RINGLINE-23 (#1064); L2 by owner decision on 2026-12-04), L17 item 1 (#1041), L17 item 2 and the non-UTF-8 half of item 3 (#1044), F10 and F20 (#1049), F7, L17 item 4 and F23 (#1050; F23's io_uring `ConnectionAborted` did not reproduce at bab3b0cd on Linux 6.12 or 7.3; the failed-send arm is fixed on both backends), F16, PL9 and D12 (#1051), PL1, PL2 and the zero-copy half of PL6 (#1052), F25, PL3 and L16, with L13 implemented by owner decision and L14 measured (RINGLINE-18; see its section at the end; kept as-is by owner decision on 2026-12-07 after RINGLINE-48 evaluated keeping order), D6, D8, D9, D11, D13, D15, D20 and D22 (RINGLINE-29, documentation; D10 left by owner decision), and by the same task completed D1 (#921, #925, #955), D5 (#986), D18 (#1006), D19 (#952), F22 (#965, #986) and F26 (#952, #986, #1016); D16 (RINGLINE-29 and RINGLINE-49, documentation); F15, completing #921 and #925 (RINGLINE-20, #1076); F9, F11 and D21, with L11 decided by the owner (RINGLINE-16; see its section at the end). Fixed by PRs that did not cite this record: F5 (#928), F8 (#857), F14 (#921), D4 (#965), PL8 (#1028). No longer applies: D7 (`send_chain` removed, #986); F12, F13, D15 as written, and the plaintext halves of L4 and L5 (mio's receive rework, #1026). Partly fixed or partly removed: F24 (#965; completed by #1038), PL6 (#954; completed by #1052), D23 (#1006, #1007). Reconciled against `main` at 146025cc on 2026-11-15, at 97597ea8 on 2026-11-22, at b826b824 (#1016) on 2026-11-24 and at f03eb85d on 2026-12-03, by reading. Open at f03eb85d: 16 confirmed findings, 8 plausible, 21 documentation findings and L1 to L9, L11 to L17 (L12 and L17 item 1 since fixed), with no owner decision recorded on the limitations; the io_uring arm of F23 and PL6's trigger need a Linux run (F23's arm since traced on Linux in #1050; PL6's trigger since read in the kernel source: none on mainline). The invariant list was confirmed by three agents, not agreed line by line with the owner. The TLS halves of L4 and L5 were put to the owner as a proposal (RINGLINE-27); the owner chose receiving only for a parked reader, with a bounded receive before a TLS connection's `Close`, on 2026-12-07, amended the same day to receive to the end with no reader once the peer's FIN arrives; RINGLINE-57 implemented it, which closes the TLS halves of L4 and L5 on both backends
 - **Span:** 2026-11-09 to 2026-11-10 · tree 6851de26 (`main`, 0.7.0-alpha.68) · PRs: #849 (F1), #850 (F2), #868 (L18), #886 (PL10); without citing this record: #857 (F8), #921 (F14; F15 and D1 in part), #925 (F15 and D1 in part), #955 (D1 in part), #928 (F5), #952 (F26 and D19 in part), #954 (PL6 in part), #903 (PL10's open item), #965 (D4; F22 and F24 in part), #986 (D7; F22, F26 and D5 in part), #1028 (PL8), #1026 (F12, F13, D15; L4 and L5 in part), #1007 (D23 in part); citing it: #1006 (D18 and D23 in part), #1008 (F6), #1010 (F3), #1012 (F27, F28), #1016 (F4, L10, F26's adds), #1035 (F21), #1036 (F17, F18, D23 in part), #1038 (F24, D14), #1039 (PL4), #1040 (L12), #1041 (L17 item 1), #1044 (L17 items 2, 3) · reconciled 2026-11-15 at 146025cc, 2026-11-22 at 97597ea8, 2026-11-24 at b826b824 (#1016) and 2026-12-03 at f03eb85d
 
 ## Goal
@@ -1571,6 +1571,8 @@ Send:
   with sends queued the shutdown is deferred (`handler.rs:1199–1204`).
   Neither sentence describes both backends. The replacement depends on the
   answer to L6.
+  **Fixed (RINGLINE-26)** with L6: the three sentences (`io.rs` twice,
+  `connection.rs`) now say what L6's decision makes true.
 - **D3** The `ConnStream` module doc (`stream.rs:1–23`, `34–46`) names no
   error behaviour.
   - Read side: with nothing buffered, `poll_read` and `poll_fill_buf`
@@ -1941,6 +1943,10 @@ reading otherwise.
   the error is surfaced" (`io.rs:2800`) holds on mio only for a task
   parked on a read. Is that the intended mio behaviour, to be documented,
   or should mio defer the close as io_uring does?
+  The plaintext half no longer applies (#1026). For the TLS half, which by
+  reading also applies to io_uring once its hangup poll fires, see
+  "RINGLINE-27" at the end of this file: implemented by RINGLINE-57, which
+  closes it on both backends.
 - **L5** mio reads a connection whose task is not reading, up to
   `recv_accumulator_max`, and then closes it
   (`mio/event_loop.rs:1025–1031`, `1061–1071`); io_uring arms a receive
@@ -1952,6 +1958,9 @@ reading otherwise.
   cap can be reached with no reader. By reading, io_uring TLS after the
   hangup poll fires has the same shape; that was not run. Should mio stop
   reading at the cap and leave the bytes in the socket?
+  The plaintext half no longer applies on mio (#1026). For the TLS half on
+  both backends see "RINGLINE-27" at the end of this file: implemented by
+  RINGLINE-57, which closes it on both backends.
 - **L6** What should a `send` do after `shutdown_write`? Measured:
   io_uring delivers it (5 of 5); mio fails it with `EPIPE` (5 of 5). In one
   run each, mio also aborted the connection and raised SIGPIPE with the
@@ -1959,6 +1968,31 @@ reading otherwise.
   Shutdown SQE is not linked to the later Send SQE when no send is queued;
   that their order in the kernel is a race is inferred, not verified.
   `send_backpressured` refuses in that state.
+  **Decided by the owner on 2026-12-07 and implemented (RINGLINE-26):** after
+  `shutdown_write`, every send entry point fails at once with `EPIPE`
+  (`BrokenPipe`) on both backends, before anything is queued, and the
+  connection stays open; the API types are unchanged. `send`, `send_parts`
+  (`build`, `submit_batch`) and `forward_recv_buf` return the error from the
+  call; `send_admitted`, `send_backpressured`, `submit_batch_admitted` and
+  `forward_to_conn` with the shut connection as the sink resolve to it on
+  their first poll; `ConnStream::poll_write` returns it. A send queued
+  before `shutdown_write` is not affected. The check is
+  `handler::write_shutdown_refusal`, called after `closing_refusal` in the
+  `DriverCtx` send entry points of both backends and in the admission
+  futures; `forward_to_conn` refuses a shut sink at the call on both
+  backends, and mio's `Driver::forward_push` refuses one too. Tests:
+  `ringline/tests/send_after_shutdown_write.rs` (eight entry points; on
+  mio, with the check and the forward refusal removed, seven return `Ok`
+  and the forward times out) and the mio lib test
+  `a_send_after_shutdown_write_is_refused`. `ringline/tests/send_sigpipe.rs`
+  now draws `EPIPE` from the socket by sending to a peer that reset the
+  connection, since a send after `shutdown_write` no longer reaches the
+  socket; on macOS it dies of SIGPIPE with `SO_NOSIGPIPE` removed. On
+  Linux 6.12.116 (SystemsLab run 01a25358-8e91-711a-6e6a-c1215155694f, at
+  65295ebd) the io_uring lib suite (1187) and integration tests (183), the
+  force-mio lib and integration tests (1067) and clippy on both backends
+  passed; with `ringline/src` at the parent of the fix the new test fails
+  on io_uring (`["ok" x4, "BrokenPipe without EPIPE" x3, "timed out"]`).
 - **L7** `fail_recv` overwrites a stored receive error that an earlier
   generation's reader has not taken (`runtime/mod.rs:865–871`), and
   `take_recv_error` compares generations (`:876–888`), so a late reader of
@@ -2003,6 +2037,10 @@ reading otherwise.
 - **L11** A connected UDP socket on io_uring is armed with `recv`, not
   `recvmsg`, which is the cause of F9. Is the saved header parse worth the
   three differences, or should connected sockets use `recvmsg`?
+
+  Owner decision (2026-12-07): connected sockets receive through the same
+  multishot `recvmsg` path as unconnected ones and keep `UDP_GRO`. Fixed by
+  RINGLINE-16.
 - **L12** `bind_unix` removes any non-directory file at the path (F18) and
   leaves the socket file at shutdown. Should it refuse a non-socket, and
   should shutdown remove the file?
@@ -2048,6 +2086,13 @@ reading otherwise.
   Owner decision (2026-12-04): measure first; do not change send ordering.
   Measured by RINGLINE-18 on Linux 6.12 and 7.1: with a full send buffer,
   sends from one socket arrive out of order. See its section at the end.
+
+  Evaluated by RINGLINE-48 (2026-12-07): a queue, link chains, an adaptive
+  mix and one send slot measured, and the refused and overtaken sends
+  counted with bpftrace (every inversion overtook a send the socket had
+  refused for room). Owner decision (2026-12-07): keep as-is; the
+  `send_to` rustdoc documents `udp_send_slots(1)` as the way to keep order,
+  with its measured cost. See its section at the end.
 - **L15** The `UdpSocket` rustdoc (`io.rs:5346–5347`) recommends `send_to`
   from inside a `with_datagram` closure. That call makes a second
   `&mut Driver` from the thread-local pointer while the first is still in
@@ -2634,9 +2679,9 @@ findings are unaffected.
 | F4 | Fixed, #1016 | 2026-11-24 section |
 | F6 | Fixed, #1008 (kept by #1029) | `write_iovecs` sends with `sendmsg(.., MSG_NOSIGNAL)` on Linux and Android (`backend/completion_backend/mio_backend.rs:359–375`); `SO_NOSIGPIPE` on Apple targets (`:333–346`, `:995`); test `ringline/tests/send_sigpipe.rs` |
 | F7 | Fixed (#1050) | portable `abort_connection` returns when `close_requested()` (it still wakes the `writable` gate); tests `a_send_error_after_a_local_close_is_not_reported_to_the_reader`, `a_second_send_error_is_not_reported_again` |
-| F9 | Open | `UDP_GRO` set with no connected-socket check (`backend/uring/driver.rs:3204–3219`); `handle_recv_udp` has no truncation check and sets `segment_size: 0` (`backend/uring/event_loop.rs:4751–4765`, `:4809`) |
+| F9 | Open; fixed later by RINGLINE-16: connected sockets receive with multishot `recvmsg` | `UDP_GRO` set with no connected-socket check (`backend/uring/driver.rs:3204–3219`); `handle_recv_udp` has no truncation check and sets `segment_size: 0` (`backend/uring/event_loop.rs:4751–4765`, `:4809`) |
 | F10 | Fixed (RINGLINE-15): `UdpSendReadyFuture` also requires `send_copy_pool.free_count() > 0`, and `wake_capacity_if_released` wakes UDP send-ready waiters; test `udp_send_ready_waits_for_a_copy_pool_slot` (io_uring; mio never queues, unchanged) | `UdpSendReadyFuture::poll` reads only `send_freelist` (`runtime/io.rs:7545`); `send_to` returns `PoolExhausted` when `send_copy_pool.copy_in` fails (`backend/uring/driver.rs:3392–3398`) |
-| F11 | Open, both backends | `for_each_segment` chunks from offset 0 and ignores `consumed` (`runtime/mod.rs:112–121`); `recv_batch` calls it (`runtime/io.rs:7459`, `:7516`) |
+| F11 | Open, both backends; fixed later by RINGLINE-16: `take_segments` starts at `consumed` | `for_each_segment` chunks from offset 0 and ignores `consumed` (`runtime/mod.rs:112–121`); `recv_batch` calls it (`runtime/io.rs:7459`, `:7516`) |
 | F12 | No longer applies, #1026 | `handle_readable` is gone; `arm_recv` checks `forward_sink_full` before it arms a receive (`backend/mio/driver.rs:1189–1195`) |
 | F13 | No longer applies, #1026 | a parked reader arms its own receive (`park_recv`, `runtime/io.rs:2148`); dropping the forward clears `forward_conn` (`:4022`). Not run |
 | F15 (park drain part) | Fixed (RINGLINE-20, #1076) | `Driver::next_deadline` returns `PARK_DRAIN_POLL` (1 ms) from now while `park_drain_pending` is non-empty, so on an idle worker a drain is abandoned within about 64 ms (sooner at a tick below 1 ms); `may_block` is unchanged, because a zero bound would run the drain's 64 iterations back to back at full CPU and give a handler microseconds to re-offer. Test `pending_park_drain_bounds_the_wait`; `tick_timeout_us` rustdoc updated |
@@ -2663,7 +2708,7 @@ findings are unaffected.
 | PL9 | Open; fixed later by RINGLINE-21 (#1051) | `with_bytes` calls the callback between `take_frozen` and `put_back` with no unwind guard (`runtime/io.rs:2440–2490`). RINGLINE-21: `catch_unwind` puts the view back; `with_data` and `try_with_data` clear a forward's count on a panic (io_uring) |
 | D1 | Open at f03eb85d; fixed by RINGLINE-29 (2026-12-04) | `SendHalf::send` rustdoc still says starvation resolves `Err` and closes the connection (`runtime/io.rs:3433–3437`) |
 | D2 | Open | `runtime/io.rs:1538` and `:3798` say plain `send` is unaffected by `shutdown_write`; `connection.rs:73–81` says it fails with `EPIPE` on both backends, which the audit measured false on io_uring |
-| D3 | Open | `runtime/stream.rs:1–22` states no error behaviour; `poll_flush` returns `Ready(Ok(()))` (`:225–228`) |
+| D3 | Open at f03eb85d; fixed by RINGLINE-28 (2026-12-07): the `ConnStream` module doc states the read error, write and flush behaviour | `runtime/stream.rs:1–22` stated no error behaviour; `poll_flush` returns `Ready(Ok(()))` (`:225–228`) |
 | D5 (rest) | Open at f03eb85d; fixed by RINGLINE-29 (2026-12-04) | `send_pool`, `send_zc_threshold`, `send_slab_slots` rustdocs name no backend (`config.rs:1401–1429`, `:1484–1488`); mio plain sends take no slot (`handler.rs:2892–2906`) |
 | D6 | Open at f03eb85d; fixed by RINGLINE-29 (2026-12-04) | `runtime/io.rs:3422–3423` leaves mio TLS unstated; the empty send and the poll-after-completion panic (`:5624`, `:5782`) are in no rustdoc |
 | D8 | Open at f03eb85d; fixed by RINGLINE-29 (2026-12-04) | `CLAUDE.md:297` gives 1 copy for copy-only `send_parts`; mio gathers into a `Vec` (`runtime/io.rs:2042–2048`) and copies again (`handler.rs:2892`) |
@@ -2679,24 +2724,24 @@ findings are unaffected.
 | D18 | Partly fixed, #1006; the rest fixed by RINGLINE-29 (2026-12-04) | the TLS truncation comment is fixed (`backend/uring/event_loop.rs:1502–1504`); `docs/recv-direct-design.md:371–372`, `:493`, `:679–681`, `:696`, `:703`, `:766–767`, `:928–932`, `docs/recv-arrival-times-design.md:78`, `:81`, `:125–138`, `:432–459`, `ringline/tests/echo.rs:7754` and the `ringline/tests/recv_direct.rs:1378`, `:1466` test names are unchanged; `docs/recv-direct-design.md:699–701` still says mio reads into an 8 KiB per-worker buffer and appends it (`handle_readable`), a path #1026 removed |
 | D19 | Open at f03eb85d; fixed by RINGLINE-29 (2026-12-04) | `with_bytes` example uses `Bytes::copy_from_slice` (`runtime/io.rs:2859`) while saying `Bytes::slice()` (`:2838`); `docs/syscalls-and-copies.md:80` against `:76`; test name as F26 |
 | D20 | Open at f03eb85d; fixed by RINGLINE-29 (2026-12-04) | `runtime/io.rs:7203–7211`, `:7230–7232` say mio behaves identically; mio sends chunk by chunk and stops at the first failure (`:7234–7254`) |
-| D21 | Open | `recv_batch` rustdocs promise one callback per datagram (`runtime/io.rs:7076–7079`, `:7411–7413`); the loop counts queue entries and fans out GRO segments (`:7449–7460`) |
+| D21 | Open; fixed later by RINGLINE-16: `max` counts datagrams and the rustdoc says so | `recv_batch` rustdocs promise one callback per datagram (`runtime/io.rs:7076–7079`, `:7411–7413`); the loop counts queue entries and fans out GRO segments (`:7449–7460`) |
 | D22 | Open at f03eb85d; fixed by RINGLINE-29 (2026-12-04) | release is queued on `udp_pending_replenish` (`runtime/io.rs:7398–7404`); mio still calls `to_vec()` (`backend/mio/event_loop.rs:1538`, `:1626`) |
 | D23 | The CHANGELOG statement found at 97597ea8 fixed by #1006 (`CHANGELOG.md:36`); item 1's README half and item 2 fixed by #1007 (`README.md:124`); rest open | the `connect_unix` rustdoc (`runtime/io.rs:759–778`) still does not say it fails on mio (`handler.rs:3238–3243`); items 3 to 7 unchanged (e.g. `config.rs:1067`, `acceptor.rs:284`) |
-| L1 | Open | `runtime/stream.rs` has no commits in the range; `poll_read` returns `Ok(0)` (`:126`, `:137`) |
+| L1 | Open at f03eb85d; decided by the owner on 2026-12-07 and implemented by RINGLINE-28: `poll_read` and `poll_fill_buf` return the stored receive error once instead of `Ok(0)`, and `poll_flush` waits for the stream's last send; `poll_write` is unchanged (it still never returns `Pending`); a stream polled after its connection's slot was released takes the error recorded for its generation too | `runtime/stream.rs` had no commits in the range; `poll_read` returns `Ok(0)` (`:126`, `:137`) |
 | L2 | Open; decided by the owner on 2026-12-04 and implemented by RINGLINE-23 (#1064): `Result<usize, ForwardError>`, `Err` on a source or sink error | io_uring resolves `Ok(forwarded)` when the source `recv_finished()`, FIN or error (`runtime/io.rs:4161–4168`, `:4207`); mio records `Ok` at teardown (`backend/mio/event_loop.rs:1745–1748`) |
 | L3 | Open | `recv_ready` is level-triggered on `recv_buffered > 0` (`runtime/io.rs:4281–4283`) |
 | L4 | Plaintext half no longer applies, #1026; TLS half open | mio plaintext reads only for a parked read (`backend/mio/event_loop.rs:1424–1434`); a TLS connection reads with no reader and a reset drops the task with decrypted bytes unread (`:1310–1318`) |
 | L5 | Plaintext half no longer applies on mio, #1026; TLS half open on both backends | mio TLS reads with no reader (`backend/mio/event_loop.rs:1428–1434`); io_uring TLS re-arms after each completion once the hangup poll fired (`backend/uring/event_loop.rs:1655–1659`) |
 | L6 | Open | `runtime/io.rs:4885–4886` says the policy is open; `connection.rs:73–81` unchanged |
-| L7 | Open | `fail_recv` overwrites the stored error (`runtime/mod.rs:952–958`) |
+| L7 | Open at f03eb85d; decided by the owner on 2026-12-07 and implemented by RINGLINE-28: `fail_recv` keeps the first error stored for a generation; an error for a newer generation on a reused slot still replaces an older generation's | `fail_recv` overwrote the stored error (`runtime/mod.rs:952–958`) |
 | L8 | Documented (#1051); the owner chose no bound | `detach_for_recv` has no bound when the cap is `usize::MAX` (`accumulator.rs:783–787`); mio now reaches it through `arm_recv`. The `ParseResult::NeedAtLeast` and `ConfigBuilder::recv_accumulator_max` rustdoc say so |
 | L9 | Open; fixed later by RINGLINE-42 (#1056): errnos are classified as mio does | `on_udp_recv_ended` re-arms on any errno other than `ECANCELED` or `ENOBUFS` (`backend/uring/driver.rs:3484–3492`) |
 | L10 | Fixed, #1016 | 2026-11-24 section |
-| L11 | Open | connected UDP sockets are armed with `RecvUdp` (`backend/uring/driver.rs:3543–3547`) |
+| L11 | Open; decided by the owner on 2026-12-07 (`recvmsg`, keep GRO) and implemented by RINGLINE-16 | connected UDP sockets are armed with `RecvUdp` (`backend/uring/driver.rs:3543–3547`) |
 | L12 | Fixed, #1040 | probe before removing; own file removed when the acceptor exits |
 | L13 | Open; decided by the owner on 2026-12-04 (defer the error) and implemented by RINGLINE-18 | `DATAGRAMS_SENT` counted at submit (`backend/uring/driver.rs:3416–3418`) |
-| L14 | Open; measured by RINGLINE-18 (reorders with a full send buffer); documented in the `send_to` rustdoc by owner decision; RINGLINE-48 evaluates keeping order | each `udp_send_to` is its own SQE with no link or queue (`backend/uring/driver.rs:3342–3480`) |
-| L15 | Open | `runtime/io.rs:6865–6866` still recommends sending, through `split`, from inside `with_datagram`; `docs/send-writer-design.md:314` says it has not been checked |
+| L14 | Open; measured by RINGLINE-18 (reorders with a full send buffer); documented in the `send_to` rustdoc by owner decision; RINGLINE-48 evaluated keeping order; owner decision (2026-12-07): keep as-is, `udp_send_slots(1)` documented in the `send_to` rustdoc | each `udp_send_to` is its own SQE with no link or queue (`backend/uring/driver.rs:3342–3480`) |
+| L15 | Open at f03eb85d; RINGLINE-28 (2026-12-07) added `udp_send_to_inside_with_datagram_echoes_intact` (`tests/udp.rs`), which passes on mio (macOS) and on io_uring (run in the RINGLINE-28 section); the rustdoc recommendation stays. The test shows the receive buffer is not written; it does not settle whether the nested `&mut ActiveDriver` is sound | `runtime/io.rs:6865–6866` recommended sending, through `split`, from inside `with_datagram`; `docs/send-writer-design.md:314` says it has not been checked |
 | L16 | Open; fixed later by RINGLINE-18 | the `setsockopt(SO_REUSEPORT)` result is discarded (`backend/uring/driver.rs:3188–3198`) |
 | L17 | Items 1 (#1041) and 2 (#1044) fixed, 3 in part (#1044: non-UTF-8 paths; abstract names still empty); 4 fixed (#1050, as F7) | `handle_connect` maps `EAGAIN` to `WouldBlock` (`backend/uring/event_loop.rs:4321`); `set_nodelay` on Unix descriptors (`backend/mio/event_loop.rs:637–639`); `from_utf8(..).unwrap_or("")` (`backend/sockaddr.rs:53–55`); portable `abort_connection` returns when `close_requested()` (as F7) |
 
@@ -2829,6 +2874,9 @@ above the 256 send slots means a send waiting for room was overtaken by
 more sends than were ever in flight at once: later sends kept finding room
 before the waiting one was retried. Unpinned the counts are near the std
 control's (12 against 2 on 7.1) and are not attributed to the send path.
+Correction (RINGLINE-48): the release-build runs there measured 2.2% to
+13.5% unpinned with tbf, against 1 to 7 in 1.2 million for the std sender,
+and the unpinned trace runs place that reordering in the send path.
 The mechanism (io_uring retrying a send that got `EAGAIN` from its poll
 wakeup while newer SQEs find room on first issue) is inferred from the
 counts, not traced. Sends that never wait for room (no qdisc) showed no
@@ -2842,8 +2890,9 @@ while one waits, or `IOSQE_IO_LINK` chains).
 
 Owner decision (2026-12-04): document now. The `send_to` rustdoc has an
 "Ordering" section and `send_to_gso` points to it; the CHANGELOG has no
-entry, since the behaviour did not change. RINGLINE-48 evaluates a
-per-socket queue, link chains and leaving it as is.
+entry, since the behaviour did not change. RINGLINE-48 evaluated a
+per-socket queue, link chains and leaving it as is; the owner kept it as
+is (see its section at the end).
 
 ## RINGLINE-29: documentation findings (2026-12-04)
 
@@ -2918,3 +2967,818 @@ Read while checking, not changed: the slow-path comment in `prepend`
 (`accumulator.rs`) says a non-empty `buf` after `unfreeze` cannot happen in
 the single-threaded runtime, but `unfreeze` leaves the merged remainder in
 `buf`, so `prepend` takes that path whenever a remainder was held.
+
+## RINGLINE-27: should TLS receive only for a parked reader? (proposal and owner decision, 2026-12-07)
+
+Decision (owner, 2026-12-07): the recommendation below. TLS receives only
+for a parked reader on both backends, with a bounded receive before a TLS
+connection's `Close`. Amended by the owner the same day: the pools in
+ringline-redis, ringline-memcache, ringline-http (h1, h2) and ringline-ping
+check `tx.is_alive() && !rx.peer_closed()` before handing out a connection,
+and with no receive until a read parks they would not see a TLS server that
+closed an idle connection cleanly, and would hand out a dead connection. So
+before the peer's FIN a TLS connection receives only for a parked reader;
+once the FIN (or a reset) has arrived it receives and decrypts to the end
+with no reader. RINGLINE-57 implemented this (PR opened by the lead). What
+it changed, at c720d331 plus that change:
+
+- mio: `complete_hangup` arms a `Recv` only for a parked read, a forward,
+  or once the peer's end has arrived (`Driver::tls_rearms`). `MioBackend`'s
+  `Hangup` completes with 1 at the first waiting byte, so it cannot report a
+  FIN that arrives after it completed. A new completion-backend operation,
+  `Op::ReadClosed` (`Caps::READ_CLOSED`), completes at the peer's FIN, reset
+  or a socket error whether or not bytes wait; the portable driver submits
+  it when a TLS handshake completes (`Driver::submit_read_closed`), and its
+  completion arms the receive with no reader. `MioBackend` implements it
+  with a flag set from mio's read-closed and error events (edge-triggered
+  epoll and kqueue registrations report them whether or not a receive
+  waits); `UringBackend` with a `POLLRDHUP` poll; `RingkernBackend` with a
+  ring2 `POLL` for `POLLRDHUP | POLLHUP | POLLERR`. Under mio's poll selector
+  (Hermit without `ringkern-backend`) interest in reading is armed only
+  while a receive waits, so `MioBackend` does not set the cap there, and a
+  FIN behind TLS bytes nothing has read is seen when a read reaches it.
+  Ringkern's `Hangup` completes with 0 after a FIN even with bytes waiting,
+  but only if it is in flight when the FIN arrives; one that completed with
+  1 earlier leaves nothing to report a later FIN, so Ringkern needed
+  `ReadClosed` too.
+- io_uring: `rearms_after_completion` stays as it was on main
+  (`!established || hangup_seen`): the hangup poll of an established TLS
+  connection arms a receive that is re-armed after each completion until it
+  reads the end. io_uring therefore needed no receive-rule change.
+- Both backends: a receive error on an established TLS connection whose
+  accumulator holds plaintext no task has read ends the read half with the
+  error and leaves the connection open, so the task reads the plaintext and
+  then the error. Before, the connection closed and the task was dropped
+  with the plaintext unread, which a receive with no reader after the FIN
+  or a reset makes reachable. A later error on that connection, such as a
+  send to the reset socket, fails only the sends (`abort_connection` on
+  both backends): before that rule, a send the task made before reading
+  closed the connection on both backends and the task lost the plaintext
+  (found by adding a send to
+  `a_reset_behind_an_unread_record_loses_no_plaintext`; the io_uring gate's
+  mutation step `info_uring_send_after_reset` failed too). That send also
+  shuts the write half (`WriteHalf::Shutdown`, no `shutdown(2)` issued), so
+  later sends fail at once with `EPIPE` instead of each being sealed,
+  queued and failed on the socket, and a `writable` future waiting behind
+  the failed queue is woken (io_uring woke nothing there before).
+  `is_alive()` is false once the read half has ended with the error. The
+  test asserts all three; each fails with its part reverted.
+- The bounded receive before the `Close` (item 2 below), on a graceful
+  close of an established TLS connection whose read half is open, reads
+  and discards at most `CLOSE_DRAIN_BYTES` (16 KiB, `backend/mod.rs`).
+  io_uring: a `MSG_DONTWAIT` `RECV` hard-linked between the close lead and
+  the `Close` (`Ring::submit_close_draining`, `OpTag::CloseDrain`); it
+  waits for nothing. mio: `CloseDrain` (`backend/portable/driver.rs`)
+  holds the descriptor after the slot is released, waits for the `Hangup`
+  or `Recv` in flight (one receive-side operation at a time, contract 3),
+  submits one `Recv`, and closes at its completion or after
+  `CLOSE_DRAIN_TIMEOUT` (10 ms). The drains are kept in deadline order and
+  indexed by connection (`CloseDrains`), and at most `close_drain_cap`
+  descriptors held by a drain (the smaller of `max_connections` and 256)
+  may wait for their `Close` (`Driver::drains_outstanding`); a close past
+  the cap closes at once. With `ReadClosed` the backend's in-flight bound
+  becomes 9 operations per connection plus 5 per drain, and launch adds
+  the cap per worker to the RLIMIT_NOFILE it requires on mio with TLS
+  configured (`nofile_requirement`). An `abort` and
+  worker exit close without it: on io_uring `run_shutdown`; on mio
+  `Driver::drop` cancels a drain's receive and the backend closes the
+  descriptor when it drops (`end_close_drains` closes them only in
+  `close_ring`, when the event loop is leaked). Once the FIN has arrived the read half usually ends before the
+  close, so the drain matters for records, a close_notify without a FIN, or
+  tickets left unread.
+- A clean TLS close (close_notify, then FIN) turns `peer_closed` true while
+  the connection is idle; a close_notify without a FIN is reported only
+  when a read reaches it (`tests/tls_echo.rs`:
+  `a_tls_peer_close_is_seen_while_nothing_reads`,
+  `a_tls_close_notify_without_a_fin_is_seen_at_the_next_read`,
+  `a_bare_tls_fin_is_seen_while_nothing_reads`).
+- Tests: `ringline/tests/tls_unread.rs` (both backends: nothing decrypted
+  with no reader and no FIN; after the FIN an idle connection reads to the
+  end; a reset behind an unread record, with or without a FIN between them,
+  loses no plaintext; unread records followed by a large reply and a task
+  that returns without reading end in a FIN, with the whole reply and this
+  side's close_notify); `ringline-memcache/tests/pool_idle_close_tls.rs`
+  (a TLS pool replaces a connection the server closed cleanly while idle);
+  the `ReadClosed` contract tests (`completion_backend/contract.rs`); unit
+  tests in each driver's event loop. The large-reply test can fail only on
+  Linux: macOS does not reset a close with unread data. It uses a reply
+  much larger than the client's 32 KiB receive buffer, read slowly, so that
+  most of the reply is still in the server's send buffer when the server
+  closes: an RST then discards it, which shows as `ECONNRESET` or a short
+  reply even when a `shutdown(SHUT_RDWR)` lead (Linux before 6.13) has
+  queued a FIN behind it. The earlier version of the test, a 3-byte reply,
+  read a FIN on 6.12 with the drain removed, because the shutdown lead
+  sends the FIN before the `Close` resets the connection.
+- Under mio's poll selector (CI job `Test (mio, poll selector)`, `--cfg
+  mio_unsupported_force_poll_poll`, with and without `--cfg
+  ringline_hangup_staging`) there is no `ReadClosed`, so six tests that
+  rely on it failed on the first CI run of the PR. The FIN tests have
+  poll-selector variants (`under_the_poll_selector_an_unread_tls_fin_is_seen_at_the_next_read`,
+  and `a_tls_peer_close_is_seen_while_nothing_reads` expects the end at the
+  read there); the reset tests are ignored under the poll selector, with
+  the reason. Probed on macOS: with a record unread and then a reset, the
+  task's first send reaches the reset (`EPIPE`), and the ordinary send-error
+  path closes the connection with the record still in the socket, so the
+  task's read gets no bytes and `BrokenPipe`. A send made right after the
+  `writable` future resolved with `BrokenPipe` was accepted, and the
+  connection closed on a later pass (a 20 ms sleep after it found the task
+  dropped). From the code, not traced: the future resolves from the
+  `Writable` probe's `POLLHUP` before the send's failure is processed. On
+  main at 7786586d under the poll selector the same test also loses the
+  record: the receive decrypts it, the receive error closes the connection,
+  and the task is dropped before it reads. So the branch loses no more there
+  than main did; it does lose idle detection of a FIN behind unread TLS bytes,
+  which main had because it read whatever arrived.
+
+The text below is the proposal as written, before the change; "What each
+backend does now" describes the code before RINGLINE-57.
+
+The TLS halves of L4 and L5, put to the owner as a proposal. RINGLINE-27
+itself changed no code; the change is RINGLINE-57. Read at
+880a074f (`main`). Paths are relative to `ringline/src/`. "mio" is the
+portable driver (`backend/portable/`); the backend it runs on does not
+change anything below, except that on Ringkern a `Hangup` after the peer's
+FIN or a reset completes with 0 even with bytes waiting
+(`backend/portable/ringkern.rs:32–37`, `:216–222`), so the `Recv` it arms reads them
+with no reader. Claims are from reading the code unless marked
+measured.
+
+### What each backend does now
+
+| | mio (portable driver) | io_uring |
+|---|---|---|
+| Handshake | `Recv` re-armed after each completion (`Driver::tls_rearms`, `backend/portable/driver.rs:1441`) | same (`Driver::rearms_after_completion`, `backend/uring/driver.rs:549`) |
+| Established, no reader, before the peer's FIN | a `Hangup` that completes with 1 at the first waiting byte arms a `Recv` because the connection is TLS (`complete_hangup`, `backend/portable/event_loop.rs:1397–1405`); after the completion `queue_recv_idle` arms the next `Hangup` | nothing reads; the `POLLRDHUP` hangup poll waits |
+| Established, no reader, after the FIN or a reset | as above | the hangup poll sets `hangup_seen` and arms a receive, re-armed after every completion until the close_notify, 0 or an error (`handle_hangup_poll`, `backend/uring/event_loop.rs:1600`; `handle_tls_recv_direct`, `:1546–1549`) |
+| A plaintext connection, for comparison | `Recv` only for a parked read or a forward; a `Hangup` of 1 sets `data_waiting`, and no `Hangup` is armed again while it is set (`arm_hangup`), so a FIN or reset behind unread bytes is seen when a read reaches it | `RECV` only for a parked read or a forward; the hangup poll is followed by a `MSG_PEEK` (`handle_hangup_peek`), and an end behind queued bytes stays unseen until a read reaches it |
+
+So io_uring TLS already receives only for a reader until the peer's FIN or
+reset; mio TLS receives whatever arrives. The bytes a TLS connection can
+receive with no reader are the peer's application data and the protocol
+records rustls consumes: close_notify and other alerts, a TLS 1.3
+KeyUpdate, and on a client connection NewSessionTicket.
+
+### The reset loss, and whether it can be fixed on its own
+
+Both backends close the connection on a receive error without looking at
+the accumulator. mio: `complete_tls_recv`'s error arm calls `fail_read`,
+which calls `close_connection` (`backend/portable/event_loop.rs:960–971`,
+`:1280–1288`). io_uring: `handle_tls_recv_direct`'s error arm calls
+`fail_recv` and `close_connection` (`backend/uring/event_loop.rs:1486–1505`).
+The close tears down through `drain_pending_closes` (mio) or `handle_close`
+(io_uring, `:4041`), both of which call `Executor::remove_connection` and
+drop the task wherever it is parked. A record decrypted before the reset
+sits in the accumulator, and no reader sees it.
+
+mio reaches this with no reader at all: the `Hangup` reports the record, the
+`Recv` decrypts it, the next `Hangup` completes with 0, and the `Recv`
+that 0 arms returns the reset. io_uring reaches it only after the hangup poll fires,
+but a reset fires it: the re-armed receive returns the queued record first
+(the kernel keeps the receive queue after an RST; the plaintext arm of L4
+measured that on io_uring), then `-ECONNRESET`. So the TLS half of L4
+applies to io_uring too; that is by reading and was not run.
+
+Measured on mio (macOS, unbuffered engine), with a unit test in
+`backend/portable/event_loop.rs` that was run and not committed: on an
+established TLS connection with no reader (`install_handshaked_tls`), the
+peer sends one 4-byte application-data record; the loop is pumped until
+`recv_buffered` is 4; the peer sets `SO_LINGER {on, 0}` and closes. The
+loop then requested the close with `recv_buffered` still 4 and `read =
+ReadHalf::Error`. The task drop that follows, in `drain_pending_closes`,
+was not observed in that test; it is by reading.
+
+This can be fixed without changing when TLS receives. io_uring plaintext,
+in `handle_hangup_peek`, leaves the end unrecorded while bytes are buffered
+(keeping a peek error in `hangup_error`), and records it, closing on an
+error, once they are read. The fix proposed for TLS records the end at
+once and defers only the close: on an established connection
+whose receive fails while `recv_buffered > 0`: set `read = ReadHalf::Error`,
+store the error with `Executor::fail_recv`, wake the reader, and do not call
+`close_connection`. `recv_finished()` is then true, so a reader gets the
+buffered bytes, then the error once (`with_data_result`'s contract, which
+`take_recv_error` already implements), then `Ok(0)`; the connection closes
+when the task returns or drops its halves. Unlike today, a task parked away
+from the connection (on a channel or a timer) then keeps the slot until it
+reads, sends or returns; after a reset the socket cannot send, so this is
+not the same as the state after a peer FIN. The send path needs the same
+rule. A send that fails after the reset, including one queued before it,
+reaches `abort_connection` (`backend/uring/event_loop.rs:3146`, which skips
+the abort drain for a TLS connection because it is not `recv_direct`;
+`backend/portable/event_loop.rs:864`), and that closes the connection
+without looking at the accumulator. `abort_connection` would set `read =
+ReadHalf::Error` and not close while `recv_buffered > 0`, and keep the
+first stored error: `Executor::fail_recv` overwrites it
+(`runtime/mod.rs:956`), so the reader would otherwise see the send's `EPIPE`
+in place of `ECONNRESET`. The fix is then two changes per backend: the
+receive error arm, and `abort_connection`, which both a failed send and
+`TlsRecvResult::Error` after good records (a decrypt failure behind valid
+plaintext) reach. Not checked: whether the buffered engine
+(`tls-buffered`) can hold plaintext inside rustls, outside the accumulator,
+when the `recv_buffered` check runs. The measured test
+above, with its assertions reversed (no close requested, `recv_buffered`
+still 4, the reset stored for the reader), would fail before the fix and
+pass after it; that was not run. The io_uring test needs SystemsLab.
+
+Under the parked-only rule proposed below, what the fix still needs differs
+by backend.
+
+- io_uring: the receive-error half is not needed. Under the proposal the
+  hangup poll on a TLS connection is handled with a peek, which leaves the
+  end unrecorded while bytes are buffered, so no receive runs with no
+  reader. The `abort_connection` half is needed: one receive can return
+  more records than the parser takes, and a send that fails after a reset
+  then closes the connection with them unread.
+- mio: both halves are needed. `complete_tls_recv` ends with
+  `queue_recv_idle` (`backend/portable/event_loop.rs:1010–1018`), which, on
+  an established connection with no forward, queues a `Hangup` that
+  `arm_hangups` arms before the next wait; `arm_hangup`
+  (`backend/portable/driver.rs:1484–1498`) does not check `recv_buffered`.
+  A reset completes that `Hangup` with 0 and keeps the error for the next
+  `Recv` (`backend/portable/mio.rs:897–912`). The 0 arms a `Recv` with no
+  reader (`0 => true`, `backend/portable/event_loop.rs:1406–1417`), the
+  `Recv` returns the error, and `complete_tls_recv`'s error arm calls
+  `fail_read`, which closes. mio therefore needs the receive-error change
+  described above: on an established connection with `recv_buffered > 0`,
+  set `read = ReadHalf::Error`, store the error with `Executor::fail_recv`,
+  wake the reader, and do not call `close_connection`. The end must be
+  recorded there, not left for later: a failing `Recv` clears the
+  backend's stored error (`backend/portable/mio.rs:899–902`, or `:913–916`
+  where the peek left the socket's error in place).
+
+A plaintext connection has the same losses today: through `abort_connection`
+on both backends (io_uring's abort drain reads the socket but still drops a
+task parked elsewhere), and through the hangup path on mio. That is
+RINGLINE-58, not part of the TLS change.
+
+### What receiving only for a parked reader would change
+
+The proposal: a TLS connection, once established, receives only while a
+read is parked or a forward from it runs, on both backends, as a plaintext
+connection does. On mio, `complete_hangup` drops `|| tls` from its arm
+condition. On io_uring, `rearms_after_completion` becomes "handshake not
+complete", and the hangup poll on a TLS connection is handled as on a
+plaintext one: a peek, with an end behind queued bytes left for a read.
+Two differences from plaintext: ciphertext buffered in the TLS engine
+(`CiphertextBuf`) counts as buffered, which `recv_buffered` does not see,
+and a FIN without close_notify records the end as truncated, as
+`handle_tls_recv_direct` does.
+
+Costs, per item:
+
+1. close_notify. A clean close sends close_notify and then the FIN, so there
+   is always a record queued ahead of the FIN. The end would be seen only
+   when a read reaches it, on both backends. Today `peer_closed()` turns true
+   at the close_notify on mio and at the FIN on io_uring while the task does
+   other work. A FIN or reset with nothing queued would still be seen at
+   once (mio's `Hangup` completes with 0; io_uring's peek returns 0 or the
+   error). The `peer_closed` rustdoc (`runtime/io.rs:2729–2742`) would then
+   give one rule for both kinds of connection.
+2. A reset at close in place of a FIN. Linux's `tcp_close` sends an RST
+   when the receive queue holds unread data, and discards the socket's send
+   queue; `backend/uring/driver.rs:3743–3745` already notes this. Today a
+   task that returns without reading after the peer's close_notify and FIN
+   closes with a FIN on both backends, because the runtime read them. With
+   the change it closes with an RST: the task's close_notify, and any
+   data not yet transmitted, are discarded, and data already in flight is
+   not retransmitted, so the peer may get a truncated response, with or
+   without the close_notify. This is from the kernel's behaviour, not
+   measured here. A peer that half-closes after its request and
+   keeps reading the response would see the response cut short. I don't know
+   how common that pattern is over TLS. On io_uring the same RST already
+   happens today when tickets, a KeyUpdate, or a close_notify without a FIN
+   are unread at close. Avoiding it needs a bounded receive before the
+   `Close` of a TLS connection whose read half has not ended, discarding
+   what it reads. On io_uring that is one more request in
+   `try_finalize_close`'s chain (Domain Invariant 8): a `MSG_DONTWAIT`
+   receive, hard-linked so that its `-EAGAIN` on an empty socket does not
+   cancel the `Close`, into a buffer held until its CQE. From 6.13 the
+   lead is an `ASYNC_CANCEL`, which does not cancel a request ahead of it
+   in its own chain, so the receive must not block. Worker exit closes
+   through `run_shutdown`'s own cancel-lead chain
+   (`backend/uring/driver.rs:3730–3762`, and `:3898` for connections that held
+   slab entries or whose Close push was refused), which this does not cover. On mio,
+   `Recv` waits for bytes and `Close` cancels every other operation on the
+   fd (`backend/completion_backend/mod.rs:215–217`, `:254–258`), so a
+   `Recv` queued with the `Close` is cancelled without reading. The driver
+   would submit the `Close` once that `Recv` completes, once a `Hangup`
+   reports nothing waiting, or after a short bound. The alternative is a
+   non-waiting receive in the completion backend contract, on all three
+   backends. Bytes that arrive after that receive and before the
+   `Close`, or data that arrives after the `Close`, still make the kernel
+   send an RST, as data after a `Close` does today.
+3. KeyUpdate. A peer's KeyUpdate is processed when a read decrypts it; with
+   `update_requested`, rustls queues its reply and sends it ahead of the next
+   record the task writes (`perhaps_write_key_update`, see
+   `tls/unbuffered/mod.rs:881`). A task that only sends would never reply,
+   and the peer keeps decrypting this side's records under the old key. RFC
+   8446 section 4.6.3 sets no deadline for the reply, and the requester's
+   own sending key is already rotated, so this is not a protocol error.
+   io_uring has this today; it is a change on mio only. rustls's own
+   key update near the confidentiality limit is on the send side and is
+   unaffected.
+4. Session tickets. A TLS 1.3 server usually sends NewSessionTicket after
+   it reads the client's Finished, so the tickets reach a ringline client
+   after its handshake has completed and its receive has stopped re-arming.
+   (RFC 8446 section 4.6.1 also lets a server that does not ask for a client
+   certificate send them with its own Finished; the handshake's receive then
+   stores them, on both backends.) The
+   builder's `TlsClientConfig` keeps rustls's default in-memory `Resumption`
+   for TCP (`ringline-tls-config/src/lib.rs:428–437`), so tickets are stored
+   when a read decrypts them. A client task that reads at least once stores
+   them then; one that never reads never stores them. io_uring has this
+   today; it is a change on mio only. Unread tickets at close are also item
+   2's RST.
+5. Alerts. A fatal alert from the peer is seen at the next read, which is
+   what io_uring does today until the FIN.
+
+What it removes:
+
+- L5's TLS half on both backends. With no reader the bytes stay in the
+  socket and TCP flow control holds the peer, so the accumulator does not
+  grow to `recv_accumulator_max` (default 1 GiB) and the connection is not
+  closed with `QuotaExceeded` while its task is parked elsewhere. On io_uring
+  that path exists only after the FIN, bounded by what the peer sent before
+  it.
+- Part of L4's TLS half: nothing is decrypted without a parked reader,
+  except on Ringkern after the peer's FIN or a reset (see above). A
+  receive can still return more records than the parser takes. Those are
+  lost when a failed send reaches `abort_connection` (both backends), or
+  when a reset reaches mio's receive error arm through the `Recv` a
+  `Hangup` of 0 arms. The fix needs the changes described under "The reset
+  loss" for those paths.
+- Decryption work for connections whose tasks drop them without reading.
+- The difference between plaintext and TLS receive rules, on both backends.
+
+### Alternatives considered
+
+- Keep io_uring's rule (read to the end once the FIN or reset arrives) and
+  bring mio to it. mio cannot do that within the completion backend
+  contract: `Hangup` completes with 1 at the first waiting byte, or waits for
+  the FIN (`backend/completion_backend/contract.rs:786–807`), so behind a queued
+  close_notify it cannot report the FIN without reading. It would need a
+  contract change, for example a `Hangup` that reports read-closed
+  separately (mio's `Event::is_read_closed`, EPOLLRDHUP or `EV_EOF`), on all
+  three backends of the portable driver. This keeps item 2's FIN after a
+  clean peer close and leaves L5's io_uring TLS half unfixed.
+- Document the current behaviour and change nothing, beyond the reset fix.
+
+### Recommendation
+
+Receive only for a parked reader on both backends, together with the
+bounded receive before a TLS connection's `Close` (item 2). Without that
+receive, a clean peer close followed by a task that returns without reading
+turns the close into an RST, which is a regression on io_uring for the
+common close sequence. With it, the remaining costs are that `peer_closed()`
+reports a clean TLS close only once a read reaches it, and that on mio
+KeyUpdate replies and ticket storage wait for the first read, which io_uring
+already does. Of the reset fix, the `abort_connection` change is still
+needed on both backends, and the receive-error change on mio; on io_uring
+the receive-error change is not needed. The plaintext side of
+the same losses is RINGLINE-58.
+
+Not chosen: if the owner did not want the extra close-path request, the second choice
+is the status quo plus the reset fix on both backends, and documenting L5's
+TLS half: mio reads with no reader up to `recv_accumulator_max`, and
+io_uring does so after the FIN.
+
+## RINGLINE-16: F9, F11, L11 and D21 (2026-12-07)
+
+L11 was decided by the owner: a connected UDP socket on io_uring receives
+through the multishot `recvmsg` path unconnected sockets use, with `UDP_GRO`
+left on. `OpTag::RecvUdp`, `handle_recv_udp`,
+`Ring::submit_multishot_recv_udp` and `sqe::Op::RecvMulti` are removed;
+`handle_recv_msg_udp` handles every socket. The send side is unchanged: a
+send to the connected peer without GSO still uses `SendUdp`
+(`use_send_fast_path`). That closes F9's three cases on io_uring with one
+mechanism: the `UDP_GRO` control message gives the segment size, `MSG_TRUNC`
+drops a truncated datagram (U3b, as on an unconnected socket), and an empty
+datagram completes with the header length and is queued. The peer address
+comes from the `recvmsg` name, which the kernel fills for a connected socket
+too. The `udp_connect_peers` and `bind_udp_connected` rustdocs no longer
+claim a 4 µs saving, which was measured for the receive and send opcodes
+together; the saving left on the send side alone was not measured. The cost
+of the change is the per-datagram header parse the connected path skipped;
+it was not measured either.
+
+F11 and D21: `PendingUdpDatagram::for_each_segment` is replaced by
+`take_segments(max, f)`, which starts at `consumed`, stops after `max`
+datagrams and advances `consumed`. `recv_batch` and `recv_batch_timed` pass
+what is left of `max`, so `max` counts datagrams, a GRO entry that `max` ends
+inside goes back to the front of the queue holding its buffer, and the
+return value equals the number of callbacks. This changes the behaviour to
+match the rustdoc's promise ("up to `max` times — once per queued
+datagram"), rather than the rustdoc to match the old loop; the rustdoc now
+also says that a GRO receive holds several datagrams and that each counts.
+
+Tests (`ringline/tests/udp.rs`): `udp_gro_splits_a_coalesced_datagram`, no
+longer ignored on io_uring; `udp_connected_drops_a_truncated_datagram`;
+`udp_recv_batch_after_recv_from_hands_out_each_gro_segment_once` (`recv_from`
+then `recv_batch(2, ..)` twice on a four-segment GSO send, which the audit
+had not run on a live socket). `udp_connected_receives_a_zero_length_datagram`
+was already passing: `handle_recv_udp` queued an empty datagram before this
+change.
+Unit tests: `take_segments_*` in `runtime/mod.rs`,
+`a_connected_udp_socket_rearms_a_multishot_recvmsg` in the io_uring event
+loop.
+
+Linux, one run of a8d66657 applied to 880a074f (Debian 13, kernel
+6.12.116, SystemsLab experiment 01a25270-464e-710e-14fe-5057b8c1eb13, spec
+`experiments/udp-connected-gro-verify.toml`): clippy `-D warnings` clean on
+io_uring and force-mio; `tests/udp.rs` 44 passed on io_uring and 43 on
+force-mio; the lib's `udp`, `take_segments` and `engine` tests pass. With
+the fix reverted (`ringline/src` restored, the new tests kept), all three
+integration tests above fail on io_uring: the GSO send arrived as one
+300-byte datagram, the truncated datagram as 256 bytes before `small`, and
+`recv_batch` handed out `a` again and ran four callbacks for one returned
+count. On force-mio only the `recv_batch` test fails, with the same
+events; the truncation test is skipped there (`UdpRecvBufferRing` is false).
+
+Linux, one run of the branch rebased onto c720d331 (5d77dc99 applied to
+c720d331; Debian 13, kernel 6.12.116,
+SystemsLab experiment 01a252f1-f50e-7101-c3c5-38e4647a4c8c): clippy
+`-D warnings` clean on io_uring and force-mio; `tests/udp.rs` 44 passed on
+io_uring and 43 on force-mio; the full ringline lib suite 1189 passed (2
+ignored) on io_uring and 902 passed (1 ignored) on force-mio. With the fix
+reverted, the same three tests fail on io_uring and only the `recv_batch`
+test fails on force-mio, as in the first run.
+
+Consequences recorded from the review, not measured:
+
+- A connected socket's buffer now holds the 144-byte header and address
+  region (176 with GRO), so its largest datagram is `buffer_size` minus
+  that, as on an unconnected socket; it was `buffer_size`. The connected UDP
+  benchmark clients (`udp.rs`, `udp_remote.rs`) size buffers at
+  `(msg_size + 4096).min(65535)`, and their unconnected servers at least
+  that; above 65391 bytes the server already dropped the datagram before
+  this change.
+- The source address `recv_from` reports on a connected io_uring socket is
+  the kernel's `msg_name`, as on mio, not `connected_peer`. They differ for a
+  socket connected to an unspecified address.
+- `ringline-benchmarks`' HTTP/3 benchmark turns on `udp_gro` for messages
+  of 4096 bytes or more and calls `recv_batch_timed(8, ..)`, so a coalesced
+  receive of many segments now takes several passes of its loop instead of
+  one. Compare that benchmark across this change before quoting numbers
+  from it.
+- M7 in `experiments/udp-rearm-errno-verify.toml` and M1 in
+  `udp-zero-length-verify.toml` address `handle_recv_udp`, which is removed.
+  M3 in `completion-results-verify.toml` addresses `handle_recv_msg_udp` but
+  anchors its sed range on a comment naming `handle_recv_udp`, which this
+  change rewrote. Run against a ref at or after this change, M7 and M3
+  report `APPLIED_NOTHING`, M1 reports `CHANGED_OTHER_THAN_ONE_LINE`, and M2
+  of `udp-zero-length-verify`, which runs only after M1 applies, does not
+  run; the other mutations still apply. With the patch each spec was written
+  for, all of them apply.
+
+## RINGLINE-48: keeping UDP send order on io_uring (2026-12-07)
+
+Decision (owner, 2026-12-07): keep as-is; `udp_send_slots(1)` is
+documented in the `send_to` rustdoc.
+
+Evaluates L14's options after RINGLINE-18 measured the reordering: a
+per-socket queue, `IOSQE_IO_LINK` chains, or leaving it as documented.
+Branch `task/ringline-48` from `main` at 880a074f. Everything was built and
+run on Linux through SystemsLab context
+01a25259-2cd7-70d7-3339-4c19263429b6 (debian-13-6.12, kernel
+6.12.116+deb13-amd64; debian-13-7.1, kernel 7.1.13+deb13-amd64). No
+behaviour of `main` changed. The prototype was in the branch history at
+d9efe2e9 (off unless `RINGLINE_UDP_ORDERED` is set) and was removed from the
+driver before merge; it is not proposed for merge as written. Each
+experiment applied `git diff 880a074f..<commit>` to 880a074f: 01a2526d
+applied 102ed8e6, 01a25274 applied f4549af6 and 01a2527f applied bfc88d06.
+The driver code at those three commits is identical to d9efe2e9's; to rerun
+them, use d9efe2e9, which the tag `ringline-48-prototype` on
+brayniac/ringline keeps reachable. 01a25262 applied an earlier commit of the
+branch with only the queue and link-chain modes.
+
+### What was observed
+
+ringline pushes each UDP send with `msg_flags` 0 (`Ring::submit_sendmsg`,
+`submit_send_udp`), so the send does not carry `MSG_DONTWAIT`. send(2)
+documents `EAGAIN` for a send that would block on a full send buffer. The
+in-kernel mechanism by which io_uring retries such a send, and why the two
+kernels differ below, was not established; this section reports only what
+was counted.
+
+The counts come from a bpftrace script, not kept in the tree, that
+recorded each datagram's sequence number and whether its send attempt
+returned `-EAGAIN`, plus the `io_uring:io_uring_poll_arm` tracepoint
+(opcode 9, sendmsg); its output is recorded here. A datagram that leaves the send path
+numbered below the highest already sent is a sent-order inversion. Each
+inversion is classified by whether the overtaken ("late") datagram, and the
+one holding the highest number ("leader"), had a refused attempt first.
+The probes slow the sender below 2 Gbit/s, so the traced runs use
+`tbf rate 500mbit`; one run of 200,000 datagrams per row, trace-only
+experiments 01a25274-7659-71d5-1251-f2471c16cf32 (6.12) and
+01a25274-76cb-713c-20ff-23f37f56f669 (7.1).
+
+| Kernel, case, mode | `-EAGAIN` attempts | poll arms | sent-order inversions | late refused, leader refused | late refused, leader fresh | late fresh | receiver inversions |
+|---|---|---|---|---|---|---|---|
+| 6.12 pinned, as-is | 560,566 | 560,566 | 168,758 | 168,758 | 0 | 0 | 168,758 |
+| 6.12 unpinned, as-is | 556,968 | 556,968 | 169,085 | 169,085 | 0 | 0 | 169,085 |
+| 7.1 pinned, as-is | 593,306 | 593,306 | 143,176 | 0 | 143,176 | 0 | 143,176 |
+| 7.1 unpinned, as-is | 570,522 | 570,522 | 139,918 | 127 | 139,791 | 0 | 139,918 |
+| 6.12 unpinned, queue | 1,418,196 | 2 | 173,856 | 0 | 173,856 | 0 | 173,856 |
+| 7.1 unpinned, queue | 1,610,320 | 5 | 176,217 | 0 | 176,217 | 0 | 176,217 |
+| 6.12 unpinned, link chains | 24,018 | 2 | 0 | 0 | 0 | 0 | 0 |
+| 7.1 unpinned, link chains | 26,265 | 6 | 0 | 0 | 0 | 0 | 0 |
+| 6.12 unpinned, adaptive | 24,335 | 2 | 62 | 0 | 62 | 0 | 62 |
+| 7.1 unpinned, adaptive | 26,772 | 3 | 59 | 0 | 59 | 0 | 59 |
+
+What the trace shows:
+
+- As-is, every `-EAGAIN` attempt was followed by a poll arm, and every
+  inversion has a late datagram that had been refused. No datagram sent on
+  its first attempt was ever overtaken.
+- The receiver's inversion count equals the sent-order count in every row.
+  All of the reordering in these runs happens before the datagram leaves
+  the send path, none in the qdisc or on receive.
+- The two kernels differ in which datagram overtakes. On 6.12 the leader
+  had also been refused; on 7.1 the leader went out on its first attempt.
+  I do not know why the kernels split this way.
+- RINGLINE-18 inferred the mechanism as "io_uring retrying an EAGAIN send
+  from its poll wakeup while newer SQEs find room". The 7.1 counts fit
+  that. On 6.12 the datagram that overtakes had itself been refused first.
+
+### Prototypes
+
+At d9efe2e9, in `ringline/src/backend/uring/` (`UdpSendOrder` in
+`driver.rs`, `note_ordered_udp_completion` in `event_loop.rs`), selected by
+`RINGLINE_UDP_ORDERED` at driver construction:
+
+- Mode 1, queue: sends carry `MSG_DONTWAIT` (send(2): fail with `EAGAIN`
+  rather than block), and the trace shows io_uring then completing them
+  with `-EAGAIN` instead of arming a poll (2 and 5 poll arms against 1.4
+  and 1.6 million refused attempts). From the first `-EAGAIN` the socket
+  is blocked: `send_to` holds new sends in ringline; once every earlier send has
+  completed, the oldest waiting send is pushed alone without
+  `MSG_DONTWAIT` (the head, which waits in the kernel for room), and when
+  it completes the rest are pushed in order. Waiting sends are kept in
+  `send_to` order by a per-slot sequence number.
+- Mode 2, queue and link chains: as mode 1, but the waiting sends are
+  pushed as one `IOSQE_IO_LINK` chain (last entry unlinked), so a send's
+  `-EAGAIN` completes the rest of its chain with `-ECANCELED` and those go
+  back to the queue in order. A socket has at most one chain or head in the
+  kernel, and `send_to` holds every send made while one is.
+- Mode 3, adaptive: mode 1 until a send gets `-EAGAIN`, then mode 2 until
+  8 chains in a row (`UDP_CLEAN_CHAINS`) complete without one.
+
+Unit tests for each mode are in `event_loop.rs` at d9efe2e9
+(`ordered_udp_sends_wait_in_order_after_eagain`,
+`linked_ordered_udp_sends_requeue_a_cancelled_chain_in_order`,
+`adaptive_ordered_udp_sends_link_after_eagain`,
+`shutdown_releases_held_ordered_udp_sends`). Every experiment ran
+`cargo clippy -p ringline --all-targets -D warnings` and the lib's `udp`
+unit tests on io_uring before measuring; both passed on both kernels.
+
+Not covered by the prototype: a push refused partway through a chain splits
+it at the engine's submit-to-make-room, after which the two parts are not
+ordered against each other; mode 3's threshold of 8 was not tuned.
+
+### Measurements
+
+`experiments/udp-send-order-ab.toml` runs `tests/udp_send_order.rs`
+(release build; RINGLINE-18 used a debug build, so its percentages are not
+comparable) with 200,000 numbered 1,200-byte datagrams, 256 send slots.
+Each round runs as-is, queue, as-is again (the A-vs-A floor), link chains
+and adaptive in that order, then a blocking std sender in the tbf cases;
+6 rounds per case. Cases: no qdisc and `tbf rate 2gbit burst 64kb limit
+8mb` on lo, each unpinned and under `taskset -c 0`. Share is inversions
+over datagrams received. send ms is the sender's time from first to last
+`send_to`; krate/s is datagrams received per second of the receiver's span.
+Both are means of 6 runs with the range in brackets. The logs of 01a2526d
+and 01a2527f also hold one traced run per tbf case at 500 Mbit/s, without
+`run=`; it is not in these means.
+
+6.12, experiment 01a2526d-e1fc-7146-b088-582c928d259f:
+
+| Case | Mode | Received | Inversions | Share | Max displacement | send ms | krate/s |
+|---|---|---|---|---|---|---|---|
+| no qdisc | as-is | 1,200,000 | 0 | 0 | 0 | 543.0 [525.5–560.0] | 368.5 [357.1–380.5] |
+| no qdisc | as-is again | 1,200,000 | 0 | 0 | 0 | 547.9 [520.9–582.9] | 365.4 [343.0–383.8] |
+| no qdisc | queue | 1,200,000 | 0 | 0 | 0 | 547.2 [518.8–569.5] | 365.9 [351.1–385.4] |
+| no qdisc | link chains | 1,200,000 | 0 | 0 | 0 | 755.7 [748.2–764.5] | 264.3 [261.3–267.0] |
+| no qdisc | adaptive | 1,200,000 | 0 | 0 | 0 | 531.3 [524.7–552.7] | 376.4 [361.8–381.1] |
+| no qdisc, pinned | as-is | 537,433 | 0 | 0 | 0 | 776.1 [773.0–785.1] | 115.7 [115.2–116.6] |
+| no qdisc, pinned | as-is again | 538,764 | 0 | 0 | 0 | 777.4 [774.6–780.4] | 115.8 [114.7–117.2] |
+| no qdisc, pinned | queue | 539,365 | 0 | 0 | 0 | 775.1 [772.5–777.5] | 116.3 [115.4–117.6] |
+| no qdisc, pinned | link chains | 770,507 | 0 | 0 | 0 | 1162.8 [1154.1–1168.4] | 110.5 [109.2–111.3] |
+| no qdisc, pinned | adaptive | 538,460 | 0 | 0 | 0 | 775.4 [774.2–777.3] | 116.0 [115.4–117.1] |
+| tbf | as-is | 1,200,000 | 79,448 | 6.62% | 2,844 | 992.7 | 201.3 |
+| tbf | as-is again | 1,200,000 | 59,148 | 4.93% | 2,388 | 993.0 | 201.3 |
+| tbf | queue | 1,200,000 | 62,494 | 5.21% | 336 | 992.7 | 201.3 |
+| tbf | link chains | 1,200,000 | 1 | 0.00% | 2 | 992.3 | 201.3 |
+| tbf | adaptive | 1,200,000 | 9,690 | 0.81% | 216 | 993.4 | 201.2 |
+| tbf | std | 1,200,000 | 7 | 0.00% | 4 | 993.6 | 201.3 |
+| tbf, pinned | as-is | 874,939 | 280,618 | 32.07% | 1,905 | 1084.2 [1079.4–1092.9] | 134.6 [132.0–136.6] |
+| tbf, pinned | as-is again | 873,942 | 282,036 | 32.27% | 951 | 1084.4 [1077.7–1093.9] | 134.4 [131.7–136.8] |
+| tbf, pinned | queue | 843,131 | 138,516 | 16.43% | 406 | 1107.5 [1102.1–1116.1] | 127.0 [124.6–128.7] |
+| tbf, pinned | link chains | 882,081 | 2 | 0.00% | 3 | 1360.3 [1349.4–1368.9] | 108.2 [107.3–109.4] |
+| tbf, pinned | adaptive | 871,896 | 10,789 | 1.24% | 229 | 1280.2 [1273.8–1285.8] | 113.5 [112.2–114.5] |
+| tbf, pinned | std | 1,079,831 | 0 | 0 | 0 | 1222.9 [1207.8–1239.0] | 147.2 [146.1–148.2] |
+
+7.1, experiment 01a2526d-e2aa-717a-9b6c-f0ac50ab8893:
+
+| Case | Mode | Received | Inversions | Share | Max displacement | send ms | krate/s |
+|---|---|---|---|---|---|---|---|
+| no qdisc | as-is | 1,200,000 | 0 | 0 | 0 | 676.0 [672.2–679.2] | 295.8 [294.4–297.4] |
+| no qdisc | as-is again | 1,200,000 | 0 | 0 | 0 | 674.8 [669.2–682.8] | 296.3 [292.8–298.8] |
+| no qdisc | queue | 1,200,000 | 0 | 0 | 0 | 678.0 [669.5–685.9] | 294.9 [291.5–298.6] |
+| no qdisc | link chains | 1,200,000 | 0 | 0 | 0 | 767.0 [761.4–772.4] | 260.4 [258.6–262.4] |
+| no qdisc | adaptive | 1,200,000 | 0 | 0 | 0 | 681.9 [677.4–686.8] | 293.2 [291.1–295.2] |
+| no qdisc, pinned | as-is | 1,200,000 | 0 | 0 | 0 | 570.4 [568.3–573.9] | 350.7 [348.5–351.9] |
+| no qdisc, pinned | as-is again | 1,200,000 | 0 | 0 | 0 | 569.8 [566.9–573.9] | 351.1 [348.5–352.9] |
+| no qdisc, pinned | queue | 1,200,000 | 0 | 0 | 0 | 570.8 [564.3–575.6] | 350.4 [347.5–354.5] |
+| no qdisc, pinned | link chains | 1,200,000 | 0 | 0 | 0 | 1444.3 [1428.1–1469.7] | 138.3 [135.9–139.9] |
+| no qdisc, pinned | adaptive | 1,200,000 | 0 | 0 | 0 | 568.4 [565.5–571.7] | 351.9 [349.9–353.7] |
+| tbf | as-is | 1,200,000 | 113,652 | 9.47% | 5,309 | 992.6 | 201.3 |
+| tbf | as-is again | 1,200,000 | 162,429 | 13.54% | 6,067 | 992.4 | 201.3 |
+| tbf | queue | 1,200,000 | 136,577 | 11.38% | 359 | 992.8 | 201.3 |
+| tbf | link chains | 1,200,000 | 0 | 0 | 0 | 992.7 | 201.2 |
+| tbf | adaptive | 1,200,000 | 13,780 | 1.15% | 225 | 992.6 | 201.3 |
+| tbf | std | 1,200,000 | 2 | 0.00% | 4 | 993.4 | 201.3 |
+| tbf, pinned | as-is | 1,200,000 | 180,660 | 15.05% | 5,221 | 992.7 | 201.3 |
+| tbf, pinned | as-is again | 1,200,000 | 183,371 | 15.28% | 5,205 | 992.8 | 201.3 |
+| tbf, pinned | queue | 1,200,000 | 247,216 | 20.60% | 376 | 993.0 | 201.3 |
+| tbf, pinned | link chains | 1,200,000 | 0 | 0 | 0 | 1546.4 [1542.0–1549.0] | 129.2 [129.0–129.6] |
+| tbf, pinned | adaptive | 1,200,000 | 17,265 | 1.44% | 232 | 1450.8 [1446.2–1458.3] | 137.7 [137.0–138.2] |
+| tbf, pinned | std | 1,200,000 | 1 | 0.00% | 2 | 1341.3 [1331.3–1357.4] | 149.1 [147.3–150.2] |
+
+An earlier experiment with as-is, queue and link chains only
+(01a25262-092f-717b-dbc6-8d4db95bce3d on 6.12,
+01a25262-09be-7134-ad08-562fb9499e83 on 7.1) gave the same picture: link chains 1 inversion on 6.12 and 0 on
+7.1 with tbf, queue 3.8% and 10.7% unpinned with tbf, and link-chain send
+times within 1% of these.
+
+Reading the tables:
+
+- A-vs-A floor: no qdisc, as-is runs agree within 1% on send ms
+  (543.0/547.9, 676.0/674.8). Inversion counts under tbf vary much more
+  between the two as-is sets: 6.62% against 4.93% on 6.12, 9.47% against
+  13.54% on 7.1. A difference in inversion share smaller than about 4
+  points, unpinned, is inside the floor.
+- Queue alone does not keep order. It caps the displacement near the 256
+  slots (336–406 against 951–6,067), and changes the share by less than the
+  floor unpinned; pinned it halves the share on 6.12 and raises it from 15%
+  to 21% on 7.1. In the unpinned trace runs every remaining inversion is a
+  refused datagram overtaken by a later one that went out on its first attempt.
+- Link chains keep order: 3 inversions in 8.9 million datagrams received
+  across both kernels and all four cases, the std sender's level (10 in
+  4.7 million).
+  The cost, when the send buffer never fills: sender time +39% on 6.12 and
+  +13% on 7.1 unpinned, +50% on 6.12 and +153% on 7.1 pinned. With a full
+  buffer and pinned, receive rate falls 20% (6.12) and 36% (7.1) against
+  as-is; on 7.1 it no longer reaches the 2 Gbit/s tbf rate. The cost comes
+  from one chain per socket in flight, which also wakes the sending task
+  once per freed slot (the `waits` count rises from 781 to about 198,000
+  per run with no qdisc). Where in the chain the time goes was not
+  measured.
+- Adaptive is within the 1% A-vs-A floor of as-is in all four no-qdisc
+  rows. With a full buffer it cuts the share about tenfold (to 0.8–1.4%),
+  and caps displacement near 230. In the trace every remaining inversion is a refused datagram overtaken by one
+  sent on its first attempt; I take these to be the batch in flight at
+  each switch from unlinked to linked, which was not traced directly. Pinned with a full buffer, receive
+  rate falls 16% (6.12) and 32% (7.1).
+
+One send slot, as-is driver: `udp_send_slots(1)` (`UDP_SEND_ORDER_SLOTS=1`
+in the test) leaves one send in the kernel at a time, so the next is pushed
+only after the previous completed. Rounds of as-is, one slot, as-is again,
+6 rounds, experiments 01a2527f-fe96-71a8-7346-1902e004c99d (6.12) and
+01a2527f-ff2e-7139-a891-1f19fa770eef (7.1):
+
+| Kernel | Case | as-is send ms | as-is again send ms | one slot send ms | one slot inversions | as-is krate/s | one slot krate/s |
+|---|---|---|---|---|---|---|---|
+| 6.12 | no qdisc | 546.9 | 541.1 | 760.3 | 0 | 365.7 | 263.0 |
+| 6.12 | no qdisc, pinned | 784.2 | 785.7 | 1196.7 | 0 | 115.2 | 111.3 |
+| 6.12 | tbf | 992.7 | 992.7 | 993.8 | 3 in 1.2 M | 201.3 | 201.2 |
+| 6.12 | tbf, pinned | 1086.2 | 1086.6 | 1387.5 | 0 | 133.7 | 109.6 |
+| 7.1 | no qdisc | 668.0 | 673.0 | 765.8 | 0 | 299.4 | 261.2 |
+| 7.1 | no qdisc, pinned | 563.2 | 562.8 | 1453.0 | 0 | 355.1 | 137.7 |
+| 7.1 | tbf | 993.0 | 993.0 | 996.8 | 6 in 1.2 M | 201.3 | 200.6 |
+| 7.1 | tbf, pinned | 992.4 | 992.9 | 1551.3 | 0 | 201.3 | 129.0 |
+
+One slot kept order (the std sender showed 1 and 4 inversions in the same
+tbf runs) at the same cost as link chains, within 3% on every row: 760.3
+against 755.7 ms, 1196.7 against 1162.8, 1453.0 against 1444.3, 1551.3
+against 1546.4, and 129.0 against 129.2 krate/s. In this one-sender test
+the link-chain prototype gains nothing over a setting that already exists.
+The as-is inversion shares in these runs (3.2%/2.2% on 6.12, 4.6%/5.8% on
+7.1, unpinned) are lower than in 01a2526d, which again puts the unpinned
+run-to-run spread at several points.
+
+### #1063's resend
+
+`handle_send_msg_udp` sends a datagram again, once, when its send to the
+connected peer completed with an earlier datagram's `ECONNREFUSED`. As-is,
+the resend is pushed when the completion is handled, behind every send made
+since, so it can arrive after them. In modes 1 to 3 the resend goes back to
+the queue in its `send_to` place and blocks the socket like an `-EAGAIN`,
+so it is pushed before sends made after it. In mode 1 a later send of the
+same batch may already have been issued, so it is still overtaken. In
+mode 2 the `ECONNREFUSED` breaks the chain, the rest come back with
+`-ECANCELED`, and the order is kept. No run here used an unreachable peer;
+this is from reading the prototype.
+
+### Recommendation and decision
+
+Recommended, and accepted by the owner on 2026-12-07: keep as-is, with the
+"Ordering" section RINGLINE-18 added to the `send_to` rustdoc. Do not merge
+the queue (mode 1): it does not keep order and on 7.1 pinned made it worse.
+
+Reasons. UDP promises no order, and the reordering appears only while the
+socket's send buffer is full, that is, while the application sends faster
+than the path drains. The option that keeps order, link chains, costs 13%
+to 153% of sender time when the buffer never fills, which is the common
+case, so it cannot be the default; and in this test it cost the same as
+`udp_send_slots(1)`, which keeps order with no driver change. Adaptive
+removes the cost when the buffer never fills but still reorders about 1% of
+datagrams with displacement in the hundreds, so it cannot be documented as
+ordered, and it still costs 16 to 32% under a full buffer pinned.
+
+The proposal also had two rustdoc additions. The owner accepted the first:
+the `send_to` rustdoc's "Ordering" section now says that
+`udp_send_slots(1)` keeps a socket's sends in call order on io_uring, with
+the one-slot cost measured above against 256 slots (the default of 64 was
+not measured): 14% to 158% more sender time with no qdisc (one-slot send
+ms against the mean of the two as-is sets, 7.1 unpinned to 7.1 pinned), and
+18% (6.12) to 36% (7.1) lower receive rate with tbf, pinned (krate/s
+against the first as-is set). The second, that pacing below the path's rate avoids the
+full buffer that causes the reordering, was not part of the decision and
+was not added.
+
+If ordering in the driver is wanted later, link chains (mode 2) are
+the option that delivered it, as a per-socket opt-in, off by default, with
+the chain-splitting case above handled. Before choosing it over one slot,
+measure a workload where several tasks send on one socket, where one slot
+would make them queue for `send_ready` and a chain would not.
+
+Not measured: a real NIC (all runs used loopback with tbf), more than one
+socket per worker, GSO sends, and connected sockets (the `Send` fast path;
+the test socket is unconnected and uses `SendMsg`).
+
+## RINGLINE-28: ConnStream errors, receive error kept, with_datagram send (2026-12-07)
+
+Owner decisions of 2026-12-07 on L1, L7 and L15, with D3.
+
+- L1: `ConnStream::poll_read` and `poll_fill_buf` take the receive error
+  (`Executor::take_recv_error`) when nothing is buffered and the receive has
+  finished, so a reset reads `Err(ConnectionReset)` and a FIN reads
+  `Ok(0)`. The error is delivered once; later reads give `Ok(0)`. A stream
+  polled after its connection's slot was released (the generation no longer
+  matches) takes the error recorded for its own generation before reporting
+  EOF, as `WithDataResultFuture` does; it never reads the slot's new
+  occupant. `poll_flush` waits on the `SendCompletion` of the last
+  `poll_write` (sends on a connection complete in order). Tests in
+  `tests/stream_echo.rs`: `stream_poll_read_returns_reset_error`,
+  `stream_poll_fill_buf_returns_reset_error`,
+  `stream_read_after_close_returns_reset_error` and
+  `stream_fill_buf_after_close_returns_reset_error` (the stream is moved
+  into a standalone task that reads once the connection's slot has been
+  released, `is_recv_direct` false; a mutation that reverts only the
+  stale-generation branches fails both),
+  `stream_flush_waits_for_queued_sends` (3.2 MB written to a client whose
+  `SO_RCVBUF` is set to 8192 before connecting, and which does not read for
+  500 ms). The tests make no `wait_for_server` probe, so the test's
+  connection is the only one the handler sees.
+- D3: the module doc has an "Errors and flush" section.
+- L7: `fail_recv` keeps the first error for a generation. The owner's
+  wording was "keeps the first stored error"; a later error for a different
+  generation still replaces it, because a new connection on a reused slot
+  would otherwise read `Ok(0)` for its own reset. Tests:
+  `fail_recv_keeps_first_error_for_a_generation` (fails with the fix
+  reverted) and `fail_recv_newer_generation_replaces_older_error`. No
+  integration test observes L7: no path found records two errors for one
+  generation before a reader takes the first.
+- L15: `udp_send_to_inside_with_datagram_echoes_intact` sends the
+  callback's own slice twice from inside `with_datagram` through a split
+  `UdpSendHalf` and checks the bytes are unchanged and the peer receives
+  both copies intact. The slice is the popped entry's `Vec` on mio and a
+  provided-ring buffer returned only after the callback (`ReleaseUdpBuf`)
+  on io_uring; `udp_send` copies into a send pool slot. So the receive
+  buffer is not written, and the `io.rs` recommendation stays. Whether the
+  second `&mut ActiveDriver` the nested `with_state` makes is sound under
+  Rust's aliasing rules is not settled (Miri cannot set up a ring).
+
+Mutation runs, mio on macOS: reverting the read fix (all four
+`take_recv_error` calls in `stream.rs`) fails the four reset tests and
+nothing else among the RINGLINE-28 tests; reverting the flush fix fails
+`stream_flush_waits_for_queued_sends`; reverting L7 fails
+`fail_recv_keeps_first_error_for_a_generation`. Reverting only the
+stale-generation change fails the two `after_close` tests.
+
+io_uring (Linux 6.12, debian-13-6.12 VM, `experiments/conn-stream-errors-linux.toml`):
+SystemsLab experiment 01a25338-4ac3-7163-331e-504da8e1c7ce, kernel
+6.12.116, rustc 1.100.1, the branch diff applied to c720d331. With the fixes:
+`tests/stream_echo.rs` 12 passed, `tests/udp.rs` 42 passed and 1 ignored
+(`udp_gro_splits_a_coalesced_datagram`, io_uring only), the lib tests
+`fail_recv*`, `conn_stream_size` and `a_stored_reset_error*` 5 passed,
+`cargo clippy -p ringline --all-targets -D warnings` clean, and the two
+integration files with `--features force-mio` 12 and 42 passed. Mutations,
+each a test failure at its assertion: the read revert failed the four
+reset tests, the flush revert failed `stream_flush_waits_for_queued_sends`,
+the L7 revert failed `fail_recv_keeps_first_error_for_a_generation`.
+Experiment 01a25362-61d9-7178-c70b-e7a53afdf57f ran the spec on the pushed
+branch at d5652970, after the after-close tests were changed to wait for
+the slot's release: every base step passed, and the read, stale, flush and
+L7 mutations each failed at their assertions (the stale revert failed the
+two `after_close` tests with `Ok(0)`). An earlier run, 01a25317-d019-71b5-10cb-4eb725548309, tested nothing (nextest
+was not installed, and a pipe took clippy's exit status).

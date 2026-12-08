@@ -1254,9 +1254,6 @@ impl Sqe {
             };
         }
         let e = match self.op {
-            Op::RecvMulti { fd, buf_group } => {
-                on!(fd, |t| opcode::RecvMulti::new(t, buf_group).build())
-            }
             Op::RecvMsgMulti { fd, msg, buf_group } => {
                 on!(fd, |t| opcode::RecvMsgMulti::new(t, msg, buf_group).build())
             }
@@ -1481,16 +1478,6 @@ mod encode_tests {
         let raw = types::Fd(11);
         let e = |x: Entry| -> Entry128 { x.user_data(ud).into() };
         let cases: Vec<(Sqe, Entry128)> = vec![
-            (
-                Sqe::new(
-                    Op::RecvMulti {
-                        fd: Fd::Fixed(9),
-                        buf_group: 3,
-                    },
-                    ud,
-                ),
-                e(opcode::RecvMulti::new(fx, 3).build()),
-            ),
             (
                 Sqe::new(
                     Op::RecvMsgMulti {

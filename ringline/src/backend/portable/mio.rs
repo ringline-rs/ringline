@@ -39,6 +39,13 @@
 //!   stream completes it with 0, and an error is kept as a peek's is. While
 //!   bytes are staged, a `Hangup` completes with 1 and a `Recv` returns
 //!   staged bytes, and only those, without a system call.
+//! - `ReadClosed` completes with 0 once mio has reported the read side
+//!   closed (`EPOLLRDHUP` or `EPOLLHUP` on epoll, `EV_EOF` on kqueue) or an
+//!   error for the socket, or a receive-side call has returned end of stream
+//!   or an error. mio registers a stream for reading and writing once,
+//!   edge-triggered, so the event arrives whether or not a receive waits.
+//!   Not under the poll selector (Hermit): there interest in reading is
+//!   armed only while a receive waits, and [`Caps::READ_CLOSED`] is not set.
 //! - A socket error that a `Hangup` peek or a `Writable` probe reads may
 //!   have been cleared by that read (`SO_ERROR` always, a peek on Linux),
 //!   so the backend keeps it, and a following `Recv` reports it after any
@@ -315,6 +322,13 @@ struct Slot {
     in_backstop: bool,
     /// Bytes a staging `Hangup` read ([`HANGUP_STAGING`]).
     staged: Option<Staged>,
+    /// The peer's end has arrived: an event reported the read side closed
+    /// or an error, or a receive-side call returned end of stream or an
+    /// error. Never cleared while the socket is open.
+    read_closed: bool,
+    /// The `user_data` of the `ReadClosed` in flight, completed once
+    /// `read_closed` is set.
+    read_closed_op: Option<u64>,
     /// File operations of this slot in Ringkern's completion ring. Its
     /// `Close` waits for them (contract 2).
     ring_ops: u32,
@@ -658,6 +672,7 @@ impl MioBackend {
         }
         s.readable |= r.readable || r.read_closed || r.error;
         s.writable |= r.writable || r.write_closed || r.error;
+        s.read_closed |= r.read_closed || r.error;
         if MIO_POLL_SELECTOR {
             if r.readable || r.read_closed {
                 s.armed_read = false;
@@ -752,6 +767,12 @@ impl MioBackend {
         }
         self.run_recv_side(slot);
         self.run_send_side(slot);
+        let s = &mut self.slots[slot];
+        if s.read_closed
+            && let Some(ud) = s.read_closed_op.take()
+        {
+            self.complete(ud, 0);
+        }
         self.arm(slot);
     }
 
@@ -764,6 +785,7 @@ impl MioBackend {
             .drain(..)
             .chain(s.send.drain(..))
             .map(|p| p.user_data)
+            .chain(s.read_closed_op.take())
             .collect();
         let sock = s.sock.take();
         s.generation = s.generation.wrapping_add(1);
@@ -881,6 +903,9 @@ impl MioBackend {
                 _ => unreachable!("only receive-side operations are queued here"),
             };
             let hangup = matches!(op, Op::Hangup { .. });
+            if r == 0 || (r < 0 && !would_block(errno()) && errno() != libc::EINTR) {
+                s.read_closed = true;
+            }
             let result = if r > 0 {
                 // Bytes come before a stored error, which stays stored.
                 if hangup { 1 } else { r as i32 }
@@ -1092,7 +1117,10 @@ impl MioBackend {
     /// `slot` wait for. A registration error fails the waiting operations.
     fn arm(&mut self, slot: usize) {
         let s = &mut self.slots[slot];
-        let need_read = !s.recv.is_empty() && !s.readable;
+        // A `ReadClosed` waits for the read-closed event, so the socket must
+        // be registered; it is never pending under the poll selector.
+        let need_read =
+            (!s.recv.is_empty() && !s.readable) || (s.read_closed_op.is_some() && !s.read_closed);
         let need_write = !s.send.is_empty() && !s.writable;
         if !need_read && !need_write {
             return;
@@ -1440,11 +1468,19 @@ impl CompletionBackend for MioBackend {
 
     /// [`Caps::FILE_OPS`] with Ringkern's completion ring; otherwise none.
     fn caps(&self) -> Caps {
+        // Under the poll selector, interest in reading is armed only while a
+        // receive waits, and polling for it with bytes waiting would return
+        // at once each time, so nothing would report the end.
+        let read_closed = if MIO_POLL_SELECTOR {
+            Caps::NONE
+        } else {
+            Caps::READ_CLOSED
+        };
         #[cfg(all(target_os = "hermit", feature = "ringkern"))]
         if self.ring.is_some() {
-            return Caps::FILE_OPS;
+            return Caps::FILE_OPS.union(read_closed);
         }
-        Caps::NONE
+        read_closed
     }
 
     unsafe fn submit(&mut self, op: Op<MioFd>, user_data: u64) -> io::Result<()> {
@@ -1489,6 +1525,16 @@ impl CompletionBackend for MioBackend {
                 let fd = s.sock.as_ref().map_or(-1, Sock::raw);
                 let result = get_int_opt(fd, level, name);
                 self.complete(user_data, result);
+                return Ok(());
+            }
+            Op::ReadClosed { .. } if stream && !MIO_POLL_SELECTOR => {
+                if s.read_closed_op.is_some() {
+                    self.complete(user_data, -libc::EBUSY);
+                    return Ok(());
+                }
+                s.read_closed_op = Some(user_data);
+                // `advance` completes it if the end has already arrived.
+                self.mark_dirty(slot);
                 return Ok(());
             }
             Op::Read { .. } | Op::Write { .. } | Op::Fsync { .. } => {
@@ -1606,7 +1652,8 @@ impl CompletionBackend for MioBackend {
                 s.recv
                     .drain(..)
                     .chain(s.send.drain(..))
-                    .map(|p| p.user_data),
+                    .map(|p| p.user_data)
+                    .chain(s.read_closed_op.take()),
             );
             closes.extend(s.close.take().map(|(ud, _)| ud));
         }

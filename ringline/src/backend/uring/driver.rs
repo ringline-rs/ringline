@@ -75,8 +75,9 @@ pub(crate) struct UdpSocketState {
     #[allow(dead_code)] // stored for diagnostics
     pub local_addr: SocketAddr,
     /// If `Some`, the socket has been `connect(2)`ed to this peer at setup
-    /// time and the runtime uses the lighter `RecvUdp`/`SendUdp` opcodes
-    /// instead of `RecvMsgUdp`/`SendMsgUdp`.
+    /// time, and a send to the peer without GSO segmentation uses the lighter
+    /// `SendUdp` opcode instead of `SendMsgUdp`. Receives use `RecvMsgUdp`
+    /// either way.
     pub connected_peer: Option<SocketAddr>,
     /// `msghdr` template used by `IORING_OP_RECVMSG_MULTISHOT`. The kernel
     /// reads its `msg_namelen`/`msg_controllen`/etc. to decide how to carve
@@ -542,10 +543,15 @@ impl Driver {
     }
 
     /// Whether a TLS connection's receive that completed should be re-armed
-    /// at once: during the handshake and after its hangup poll has completed.
-    /// Otherwise its next parked read arms the receive, so a task that does
-    /// not read stops its peer. False for a connection with no TLS state,
-    /// such as one whose completion closed it.
+    /// at once: during the handshake, and once its hangup poll has completed
+    /// (the peer's FIN, a reset or a socket error has arrived), until the
+    /// receive reads the end. Before the hangup an established connection's
+    /// next parked read arms the receive, as on a plaintext connection, so
+    /// nothing is decrypted that no task asked for and a task that does not
+    /// read stops its peer. After it the receive reads to the end with no
+    /// reader, so `peer_closed` turns true while the connection is idle
+    /// (RINGLINE-57). False for a connection with no TLS state, such as one
+    /// whose completion closed it.
     pub(crate) fn rearms_after_completion(&self, conn_index: u32) -> bool {
         let tls = self.tls_table.as_ref().is_some_and(|t| t.has(conn_index));
         if !tls {
@@ -833,6 +839,11 @@ pub(crate) struct Driver {
     pub(crate) tls_table: Option<crate::tls::TlsTable>,
     /// Pre-allocated sockaddr storage for outbound connect SQEs.
     pub(crate) connect_addrs: Vec<libc::sockaddr_storage>,
+    /// The length of each `connect_addrs` entry, set with it when the first
+    /// Connect is pushed. `retry_connects` pushes the same address and length
+    /// again: an abstract Unix name cannot be rebuilt from the connection's
+    /// `peer_addr`.
+    pub(crate) connect_addr_lens: Vec<libc::socklen_t>,
     /// Deadlines of outbound connects with a timeout.
     pub(crate) connect_deadlines: crate::backend::uring::connect_deadlines::ConnectDeadlines,
     /// Connect cancels for connects whose timeout fired, which the SQ had no
@@ -932,6 +943,11 @@ pub(crate) struct Driver {
     /// never read; it only has to stay valid while a peek is in flight, which
     /// a buffer the driver owns does.
     pub(crate) hangup_peek_buf: Box<[u8; 1]>,
+    /// Destination of every `CloseDrain` receive (`submit_committed_close`),
+    /// `CLOSE_DRAIN_BYTES` long. Never read, so concurrent drains share it;
+    /// each completes without waiting (`MSG_DONTWAIT`), and the driver owns
+    /// it past every one.
+    pub(crate) close_drain_buf: Box<[u8]>,
     /// `(conn_index, generation)` of direct connections that need another
     /// hangup peek once their bytes are read
     /// (`ConnectionState::hangup_recheck`). A connection goes on it when:
@@ -1260,6 +1276,8 @@ impl Driver {
             std::mem::zeroed()
         });
 
+        let connect_addr_lens = vec![0; config.max_connections as usize];
+
         let mut send_queues = Vec::with_capacity(config.max_connections as usize);
         for _ in 0..config.max_connections {
             send_queues.push(ConnSendState::new());
@@ -1332,6 +1350,7 @@ impl Driver {
             shutdown_local: false,
             tls_table,
             connect_addrs,
+            connect_addr_lens,
             connect_deadlines: crate::backend::uring::connect_deadlines::ConnectDeadlines::new(),
             pending_connect_cancels: Vec::new(),
             connect_retries: Vec::new(),
@@ -1356,6 +1375,7 @@ impl Driver {
             direct_recvs: Vec::new(),
             direct_recv_free: Vec::new(),
             hangup_peek_buf: Box::new([0]),
+            close_drain_buf: vec![0; crate::backend::CLOSE_DRAIN_BYTES].into_boxed_slice(),
             hangup_rechecks: Vec::new(),
             hangup_poll_retries: Vec::new(),
             hangup_rearms: Vec::new(),
@@ -1439,27 +1459,20 @@ impl Driver {
             region_rx,
         };
 
-        // Arm multishot recv for each UDP socket against the UDP buffer
+        // Arm multishot recvmsg for each UDP socket against its buffer
         // group. One SQE per socket stays live in the kernel and fans out a
-        // CQE per datagram until the socket's buffer ring is exhausted. Connected
-        // sockets use the lighter `RecvUdp` opcode (no recvmsg metadata);
-        // unconnected sockets use `RecvMsgUdp` so the kernel returns the
-        // peer address in each CQE buffer.
+        // CQE per datagram until the socket's buffer ring is exhausted.
+        // Connected sockets use `RecvMsgUdp` too: a plain multishot `RECV`
+        // carries no `UDP_GRO` control message and no `MSG_TRUNC` flag, and
+        // completes an empty datagram with 0, which ends the multishot (F9).
         for udp_idx in 0..driver.udp_sockets.len() {
             let udp_bgid = driver.udp_provided_bufs[udp_idx].bgid();
             let fd_index = driver.udp_sockets[udp_idx].fd_index;
-            let result = if driver.udp_sockets[udp_idx].connected_peer.is_some() {
-                let ud = UserData::encode(OpTag::RecvUdp, udp_idx as u32, 0);
-                driver
-                    .ring
-                    .submit_multishot_recv_udp(fd_index, udp_bgid, ud)
-            } else {
-                let ud = UserData::encode(OpTag::RecvMsgUdp, udp_idx as u32, 0);
-                let msghdr_ptr = &*driver.udp_sockets[udp_idx].recv_msghdr as *const libc::msghdr;
-                driver
-                    .ring
-                    .submit_recvmsg_multishot(fd_index, msghdr_ptr, udp_bgid, ud)
-            };
+            let ud = UserData::encode(OpTag::RecvMsgUdp, udp_idx as u32, 0);
+            let msghdr_ptr = &*driver.udp_sockets[udp_idx].recv_msghdr as *const libc::msghdr;
+            let result = driver
+                .ring
+                .submit_recvmsg_multishot(fd_index, msghdr_ptr, udp_bgid, ud);
             result.map_err(|e| {
                 crate::error::Error::RingSetup(format!(
                     "failed to submit initial UDP multishot recv: {e}"
@@ -1513,6 +1526,7 @@ impl Driver {
             fixed_buffers: &mut self.fixed_buffers,
             send_slab: &mut self.send_slab,
             connect_addrs: &mut self.connect_addrs,
+            connect_addr_lens: &mut self.connect_addr_lens,
             send_zc_threshold: self.send_zc_threshold,
             fixed_buffer_sends,
             zero_copy_hold_cap: self.zero_copy_hold_cap,
@@ -2122,7 +2136,31 @@ impl Driver {
             self.send_queues[conn_index as usize].disconnect = Disconnect::None;
             return Ok(());
         }
+        if self.close_drains(conn_index) {
+            let buf = self.close_drain_buf.as_mut_ptr();
+            let len = self.close_drain_buf.len() as u32;
+            // SAFETY: `close_drain_buf` is the driver's and never read; the
+            // receive completes without waiting.
+            return unsafe {
+                self.ring
+                    .submit_close_draining(conn_index, generation, lead, buf, len)
+            };
+        }
         self.ring.submit_close(conn_index, generation, lead)
+    }
+
+    /// Whether `conn_index`'s `Close` goes behind a `CloseDrain` receive
+    /// (`Ring::submit_close_draining`): an established TLS connection whose
+    /// read half is open. Until the peer's FIN arrives a TLS connection
+    /// receives only for a parked read, so records, a close_notify, tickets
+    /// or a KeyUpdate can be queued unread when its task returns
+    /// (RINGLINE-57). An `abort` closes
+    /// through `submit_abort_close`, whose reset discards them anyway.
+    fn close_drains(&self, conn_index: u32) -> bool {
+        self.tls_table.as_ref().is_some_and(|t| t.has(conn_index))
+            && self.connections.get(conn_index).is_some_and(|c| {
+                c.established && matches!(c.read, crate::connection::ReadHalf::Open)
+            })
     }
 
     /// `abort`: close `conn_index` now, failing its queued sends and
@@ -2893,8 +2931,8 @@ impl Driver {
         }
 
         // If a peer was supplied, connect(2) the socket before registering
-        // the fd. The kernel will filter incoming datagrams to this peer and
-        // we can use the lighter Recv/Send opcodes for this socket.
+        // the fd. The kernel filters incoming datagrams to this peer, and a
+        // send to it without GSO uses `SendUdp` (`use_send_fast_path`).
         if let Some(peer) = connect_peer {
             let mut peer_storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
             let peer_len = crate::backend::socket_addr_to_sockaddr(peer, &mut peer_storage);
@@ -3185,8 +3223,8 @@ impl Driver {
 
     /// Handle the end of a socket's UDP multishot. `ENOBUFS` waits for a buffer,
     /// because a re-arm on an empty ring returns `ENOBUFS` at once. `ECANCELED`
-    /// is a quiet teardown during shutdown. An errno of 0 is a connected
-    /// socket's zero-length datagram and re-arms at once. Any other errno goes
+    /// is a quiet teardown during shutdown. An errno of 0, which a multishot
+    /// `recvmsg` does not produce on mainline, re-arms at once. Any other errno goes
     /// through [`udp_drain_action`], as the mio backend's receive errors do: a
     /// one-shot ICMP errno or `EINTR` re-arms at once, since datagrams may be
     /// queued behind it, and anything else, or an end that follows
@@ -3197,9 +3235,9 @@ impl Driver {
     pub(crate) fn on_udp_recv_ended(&mut self, udp_index: u32, errno: i32) {
         match errno {
             libc::ECANCELED => {}
-            // A connected socket's multishot `RECV` ends with a result of 0
-            // on a zero-length datagram. `handle_recv_udp` has already queued
-            // that datagram; this re-arms the receive.
+            // A multishot `recvmsg` completes even an empty datagram with the
+            // header length added (`handle_recv_msg_udp`), so a 0 is not
+            // expected. It carries no error, so re-arm at once.
             0 => {
                 if let Some(sock) = self.udp_sockets.get_mut(udp_index as usize) {
                     sock.recv_errors = 0;
@@ -3310,15 +3348,11 @@ impl Driver {
         self.udp_sockets[idx].recv_msghdr.msg_namelen =
             std::mem::size_of::<libc::sockaddr_storage>() as u32;
         let fd_index = self.udp_sockets[idx].fd_index;
-        let result = if self.udp_sockets[idx].connected_peer.is_some() {
-            let ud = UserData::encode(OpTag::RecvUdp, udp_index, 0);
-            self.ring.submit_multishot_recv_udp(fd_index, bgid, ud)
-        } else {
-            let ud = UserData::encode(OpTag::RecvMsgUdp, udp_index, 0);
-            let msghdr_ptr = &*self.udp_sockets[idx].recv_msghdr as *const libc::msghdr;
-            self.ring
-                .submit_recvmsg_multishot(fd_index, msghdr_ptr, bgid, ud)
-        };
+        let ud = UserData::encode(OpTag::RecvMsgUdp, udp_index, 0);
+        let msghdr_ptr = &*self.udp_sockets[idx].recv_msghdr as *const libc::msghdr;
+        let result = self
+            .ring
+            .submit_recvmsg_multishot(fd_index, msghdr_ptr, bgid, ud);
         // A refused push is counted in `ring::SQE_SUBMIT_FAILURES` by the
         // engine.
         if result.is_err() {
@@ -3538,7 +3572,7 @@ impl Driver {
             OpTag::SendUdp | OpTag::SendMsgUdp => self.release_udp_send_at_shutdown(ud),
             // The datagram's provided buffer goes back with the ring, which
             // is unregistered below.
-            OpTag::RecvUdp | OpTag::RecvMsgUdp => self.note_udp_recv_cqe(ud.conn_index(), flags),
+            OpTag::RecvMsgUdp => self.note_udp_recv_cqe(ud.conn_index(), flags),
             // Merged accept: nothing will serve the connection. Without
             // `IORING_CQE_F_MORE` the accept has ended; nothing re-arms it at
             // shutdown.

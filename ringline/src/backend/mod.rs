@@ -15,6 +15,7 @@ pub(crate) mod udp_drain;
 #[cfg(target_os = "linux")]
 pub(crate) mod udp_gro;
 
+pub(crate) use sockaddr::UnixAddr;
 #[allow(unused_imports)]
 pub(crate) use sockaddr::sockaddr_to_peer_addr;
 #[allow(unused_imports)]
@@ -28,6 +29,32 @@ pub(crate) use sockaddr::unix_path_to_sockaddr;
 // `portable::uring::UringBackend` runs on (`uring_engine_only`).
 #[cfg(any(has_io_uring, uring_engine_only))]
 pub(crate) mod uring;
+
+/// The most bytes the receive before a TLS connection's `Close` reads and
+/// discards, on both backends (RINGLINE-57). Until the peer's FIN arrives a
+/// TLS connection receives only for a parked read, so a task that returns
+/// without reading can leave records, a close_notify, session tickets or a
+/// KeyUpdate in the socket, and Linux's `tcp_close` then sends an RST in
+/// place of a FIN, discarding this side's close_notify and any response not
+/// yet transmitted. More than this
+/// is left in the socket, and the close is an RST, as for bytes that arrive
+/// after the `Close`. io_uring: `Ring::submit_close_draining`; mio:
+/// `CloseDrain` in the portable driver.
+pub(crate) const CLOSE_DRAIN_BYTES: usize = 16 * 1024;
+
+/// The most descriptors the portable driver's TLS close drains
+/// (`CloseDrain`) hold at once per worker, counting those whose `Close` has
+/// not completed: `max_connections` or 256, whichever is smaller. A drain
+/// holds its descriptor for at most 10 ms after the connection's slot is
+/// released, so 256 covers about 25,600 TLS closes per second per worker; a
+/// close beyond the cap closes at once without draining. When `tls` or
+/// `tls_client` is configured, launch adds the cap to the RLIMIT_NOFILE it
+/// requires on mio (`nofile_requirement`); `backend_limits` sizes the backend
+/// for it in every configuration. The io_uring driver holds no
+/// descriptor: its drain is a request in the close chain.
+pub(crate) fn close_drain_cap(max_connections: u32) -> usize {
+    (max_connections as usize).min(256)
+}
 
 #[cfg(has_io_uring)]
 pub(crate) use uring::ctx::DriverCtx;

@@ -338,15 +338,11 @@ pub enum Capability {
     ///
     /// When true, each bound UDP socket receives into a ring of `ring_size`
     /// buffers of `buffer_size` bytes
-    /// ([`udp_recv_buffer`](ConfigBuilder::udp_recv_buffer)). On a socket
-    /// bound with [`udp_bind`](ConfigBuilder::udp_bind), a datagram longer
-    /// than `buffer_size` minus 144 bytes (a 16-byte receive header and a
-    /// 128-byte address region), and minus 32 more bytes for the GRO control
-    /// message when [`udp_gro`](ConfigBuilder::udp_gro) is on, is dropped, and
-    /// the socket keeps receiving. On a socket bound with
-    /// [`udp_bind_connected`](ConfigBuilder::udp_bind_connected), the first
-    /// `buffer_size` bytes of a longer datagram are delivered and the rest is
-    /// discarded. When
+    /// ([`udp_recv_buffer`](ConfigBuilder::udp_recv_buffer)). On every bound
+    /// socket, a datagram longer than `buffer_size` minus 144 bytes (a 16-byte
+    /// receive header and a 128-byte address region), and minus 32 more bytes
+    /// for the GRO control message when [`udp_gro`](ConfigBuilder::udp_gro) is
+    /// on, is dropped, and the socket keeps receiving. When
     /// [`udp_recv_queue_capacity`](ConfigBuilder::udp_recv_queue_capacity) is
     /// at least `ring_size` and every buffer holds a datagram the task has not
     /// received, further datagrams wait in the socket's kernel receive buffer,
@@ -483,7 +479,8 @@ pub use runtime::io::UdpSendReadyFuture;
 pub use runtime::io::UdpSocket;
 /// Future returned by [`UdpRecvHalf::with_datagram()`].
 pub use runtime::io::UdpWithDatagramFuture;
-/// Builder for an outbound Unix-domain connection, from [`connect_unix`].
+/// Builder for an outbound Unix-domain connection, from [`connect_unix`] or,
+/// on Linux, `connect_unix_abstract`.
 pub use runtime::io::UnixConnect;
 /// Future that provides received data as zero-copy `Bytes`.
 pub use runtime::io::WithBytesFuture;
@@ -499,6 +496,9 @@ pub use runtime::io::close_nvme_device;
 pub use runtime::io::connect;
 /// Begin an outbound Unix-domain connection; awaiting resolves to a `Connection`.
 pub use runtime::io::connect_unix;
+/// Begin an outbound connection to an abstract Unix-domain name (Linux only).
+#[cfg(target_os = "linux")]
+pub use runtime::io::connect_unix_abstract;
 /// Submit an NVMe flush and return a future for the result.
 pub use runtime::io::nvme_flush;
 /// The logical block size of an NVMe device's namespace.

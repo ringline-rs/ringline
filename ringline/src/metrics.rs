@@ -284,14 +284,14 @@ pub mod recv_arrival {
 /// Slot indices for per-`OpTag` completion counters: the slot *is* the
 /// discriminant.
 pub mod cqe_tag {
-    /// One past the largest `OpTag` discriminant (`SendBufInstall = 41`).
+    /// One past the largest `OpTag` discriminant (`CloseDrain = 42`).
     ///
     /// Deliberately not derived from the enum: `ShardedCounterGroup::new` needs
     /// a const, and there is no const way to ask an enum for its maximum
     /// discriminant. `count_covers_every_tag` in the tests below fails if a new
     /// tag is added above this, which is the case that would otherwise drop
     /// completions silently.
-    pub const COUNT: usize = 42;
+    pub const COUNT: usize = 43;
 }
 
 /// Counter slot indices for pool exhaustion metrics.
@@ -664,7 +664,7 @@ mod cqe_tag_tests {
     /// which gaps we expect, rather than letting an unnoticed new one look
     /// normal — an unregistered slot reads as a counter stuck at zero.
     ///
-    /// Slots 0, 1, 9, 11, 12, 20, 25 to 30 and 32 have no `OpTag` variant.
+    /// Slots 0, 1, 9, 11, 12, 20, 22, 25 to 30 and 32 have no `OpTag` variant.
     #[test]
     fn expected_slots_are_unused() {
         let unused: Vec<usize> = (0..cqe_tag::COUNT)
@@ -672,7 +672,7 @@ mod cqe_tag_tests {
             .collect();
         assert_eq!(
             unused,
-            vec![0, 1, 9, 11, 12, 20, 25, 26, 27, 28, 29, 30, 32],
+            vec![0, 1, 9, 11, 12, 20, 22, 25, 26, 27, 28, 29, 30, 32],
             "unexpected unused CQE_BY_TAG slots"
         );
     }
