@@ -612,12 +612,15 @@ impl Ring {
     /// `lead`, a non-blocking `recv` of at most `len` bytes into `buf`
     /// (`OpTag::CloseDrain`), and the `Close`, hard-linked so each runs
     /// whatever the one before it returned, and pushed together through
-    /// `Engine::push_chain`. The `recv` takes what the peer left queued, the
-    /// close_notify and FIN of a clean close among it, so `tcp_close` finds
-    /// no unread data and sends a FIN, not an RST. `MSG_DONTWAIT` sets
-    /// `REQ_F_NOWAIT`, so with nothing queued it completes with `-EAGAIN`
-    /// at once rather than waiting. After a `Shutdown` lead the `recv` still
-    /// returns the queued bytes: `SHUT_RD` on TCP discards nothing.
+    /// `Engine::push_chain`. The `recv` takes what the peer left queued
+    /// (records, a close_notify), so `tcp_close` finds no unread data and
+    /// sends a FIN, not an RST. `MSG_DONTWAIT` sets `REQ_F_NOWAIT`, so with
+    /// nothing queued it completes with `-EAGAIN` at once rather than
+    /// waiting. Before Linux 6.13 the lead is `shutdown(SHUT_RDWR)`, so the
+    /// `recv` runs after it. On 6.12 this test in `tests/tls_unread.rs`
+    /// passes with this chain and fails without the `recv`, so there the
+    /// `recv` still takes the queued bytes:
+    /// `unread_records_then_a_reply_and_a_return_end_in_a_fin`.
     ///
     /// # Safety
     /// `buf..buf + len` stays valid until the `recv` completes. Nothing may

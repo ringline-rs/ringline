@@ -112,7 +112,7 @@ pub enum OpTag {
     SendBufInstall = 41,
     /// The non-blocking `recv` hard-linked between the close lead and the
     /// `Close` of a TLS connection whose read half is open
-    /// (`Ring::submit_close` with `drain`), into `Driver::close_drain_buf`.
+    /// (`Ring::submit_close_draining`), into `Driver::close_drain_buf`.
     /// It discards what the peer left queued, so the `Close` sends a FIN, not
     /// the RST Linux sends for unread data. Its completion is ignored.
     /// Payload = connection generation.

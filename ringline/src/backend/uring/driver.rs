@@ -225,7 +225,7 @@ impl Driver {
     /// connection's receive writes up to `recv_direct_region` bytes of
     /// ciphertext where its TLS engine says
     /// ([`tls_recv_arm`](crate::tls::tls_recv_arm)); it is also armed during
-    /// the handshake (see `rearms_after_completion`).
+    /// the handshake and after a hangup (see `rearms_after_completion`).
     ///
     /// `need` is the parser's `NeedAtLeast` value, if it returned one. When
     /// it is at least `recv_direct_region`, a plaintext connection's buffer is
@@ -542,11 +542,15 @@ impl Driver {
     }
 
     /// Whether a TLS connection's receive that completed should be re-armed
-    /// at once: during the handshake, when no task reads it yet. Once it is
-    /// established its next parked read arms the receive, as on a plaintext
-    /// connection, so a task that does not read stops its peer and nothing
-    /// is decrypted that no task asked for (RINGLINE-57). False for a
-    /// connection with no TLS state, such as one whose completion closed it.
+    /// at once: during the handshake, and once its hangup poll has completed
+    /// (the peer's FIN, a reset or a socket error has arrived), until the
+    /// receive reads the end. Before the hangup an established connection's
+    /// next parked read arms the receive, as on a plaintext connection, so
+    /// nothing is decrypted that no task asked for and a task that does not
+    /// read stops its peer. After it the receive reads to the end with no
+    /// reader, so `peer_closed` turns true while the connection is idle
+    /// (RINGLINE-57). False for a connection with no TLS state, such as one
+    /// whose completion closed it.
     pub(crate) fn rearms_after_completion(&self, conn_index: u32) -> bool {
         let tls = self.tls_table.as_ref().is_some_and(|t| t.has(conn_index));
         if !tls {
@@ -554,7 +558,7 @@ impl Driver {
         }
         self.connections
             .get(conn_index)
-            .is_some_and(|c| !c.established)
+            .is_some_and(|c| !c.established || c.hangup_seen)
     }
 
     /// Submit a hangup peek on `conn_index` (`OpTag::HangupPeek`) and record
@@ -2144,9 +2148,10 @@ impl Driver {
 
     /// Whether `conn_index`'s `Close` goes behind a `CloseDrain` receive
     /// (`Ring::submit_close_draining`): an established TLS connection whose
-    /// read half is open. A TLS connection receives only for a parked read,
-    /// so the peer's close_notify and FIN, tickets or a KeyUpdate can be
-    /// queued unread when its task returns (RINGLINE-57). An `abort` closes
+    /// read half is open. Until the peer's FIN arrives a TLS connection
+    /// receives only for a parked read, so records, a close_notify, tickets
+    /// or a KeyUpdate can be queued unread when its task returns
+    /// (RINGLINE-57). An `abort` closes
     /// through `submit_abort_close`, whose reset discards them anyway.
     fn close_drains(&self, conn_index: u32) -> bool {
         self.tls_table.as_ref().is_some_and(|t| t.has(conn_index))
