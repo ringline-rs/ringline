@@ -1,8 +1,9 @@
 # TLS large replies: sealing one send in pieces
 
 - **Status:** closed. NO-GO: at TLS 1 MiB the prototype is 14.4% slower in
-  req/s and costs 15.8% more cycles per request than its control. A profile
-  puts most of the loss on the prototype's copy of the unsealed plaintext.
+  req/s and costs 15.8% more cycles per request than its control. In a
+  profile, the largest added cost (152 of +213 µs/req) is the prototype's
+  copy of the unsealed plaintext.
 - **Span:** Dec 2026 · RINGLINE-56 · prototype 96742917 on edf6de24 (RINGLINE-55);
   the measured binary was built at f8a1015e, whose library code is 96742917's ·
   SystemsLab contexts `01a24ef9-ce2f-701b-bc64-5aa913a211a9` (io_uring gate) and
@@ -198,7 +199,7 @@ in the order piecewise, control, control, piecewise:
 
 All four passed cachebench's gates (no errors, 100% hits, client under 10%
 busy, 4.0 server cores). Piecewise ran 2,684 and 2,676 req/s, the control
-3,129 and 3,120: -14.3%, against -14.4% in the unprofiled cells. kcyc/req
+3,129 and 3,120: -14.2%, against -14.4% in the unprofiled cells. kcyc/req
 from the PMU counters was 7,281 and 7,382 piecewise, 6,400 and 6,396
 control; profiling raises both against the unprofiled cells.
 
@@ -206,7 +207,7 @@ Method: `perf record -e cpu-clock` at 999 Hz with DWARF call graphs, about
 7,960 samples per arm. µs/req is a bucket's share of samples times server
 cores over req/s. libc's memcpy and memmove are unresolved, so each copy is
 attributed to the nearest named caller. `cpu-clock` in a KVM guest counts
-time, not cycles. The two reps of each side agree within about 10 µs/req on
+time, not cycles. The two reps of each side agree within 13 µs/req on
 every line; the table gives their means.
 
 | µs/req | piecewise | control | difference |
@@ -216,7 +217,7 @@ every line; the table gives their means.
 | user-space copies | 622 | 441 | +182 |
 | of which `tail_buffer` (the copy of the unsealed rest) | 152 | 0 | +152 |
 | of which the seal copy (`tls13_record_in`) | 211 | 177 | +34 |
-| of which the cache's value copy | 203 | 206 | -4 |
+| of which the cache server's value copy (cachebench's store) | 203 | 206 | -4 |
 | kernel copies | 79 | 184 | -105 |
 | of which the copy into the socket on send | 44 | 149 | -105 |
 | page zeroing (under `io_uring_enter`) | 149 | 141 | +8 |
@@ -229,15 +230,16 @@ What it shows:
   does not make. The seal copy also rises by 34 µs/req. The later pieces are
   sealed from the copied buffer; that the rise comes from reading that
   buffer outside the cache is not measured.
-- The saving the design was after is there: the kernel's copy of the same
-  bytes into the socket falls from 149 to 44 µs/req. This is the effect
-  RINGLINE-55 inferred, now measured on ringline.
+- The kernel's copy of the same bytes into the socket falls from 149 to
+  44 µs/req, which is the saving the design aimed at. RINGLINE-55
+  attributed this copy's cost to cache misses; that is still inferred,
+  since no cache-miss counter was captured.
 - Other kernel time in the send path rises by 105 µs/req, spread with no
   leaf above +9. `io_uring_enter` is flat inclusive (about 490 µs/req) while
   its send part falls by about 40, so about 40 of the 105 is other work
   inside it and the rest is outside it. This fits about 16 sends per reply
   in place of about 3; sends per request were not counted.
-- AES-GCM, the cache's value copy, receive copies and page zeroing do not
+- AES-GCM, the cache server's value copy, receive copies and page zeroing do not
   move beyond the reps.
 
 ## Outcome
@@ -261,10 +263,12 @@ before the profile:
    seals the later pieces from that buffer after it has left the cache.
    This can cancel the cache saving the design was meant to get.
 
-The profile shows both, and the tail copy costs more. Against the
+The profile fits both and puts more on the tail copy. Against the
 control, piecewise adds 152 µs/req in the tail copy, 34 in the seal copy
 and about 105 of other kernel send-path time, and saves 105 in the kernel's
-send copy: +213 µs/req in all.
+send copy: +213 µs/req in all. That the 105 comes from per-piece sends, and
+that the seal copy rises because the tail buffer has left the cache, are
+inferred.
 
 Reopen only with a design that removes both costs: one that seals later
 pieces from the caller's buffer without copying it, which needs a send API
@@ -273,9 +277,12 @@ one piece queued so a reply still leaves in a few sends. The profile bounds
 what that could gain (inferred, not tested): with the tail copy, the seal
 copy's rise and the extra send-path time all gone and the kernel saving
 kept, a 1 MiB reply would cost about 80 µs/req less than the control, about
-6% of its 1,279. Pieces larger than 64 KiB (`RINGLINE_EXP_TLS_PIECE`) were not measured;
-tokio's data puts most of the cache cost already at 256 KiB, so a 256 KiB
-piece would recover little of what this was after.
+6% of its 1,279. This assumes a design that sends a reply in a few sends
+and still keeps the kernel saving; queueing more sealed pieces works
+against that saving, so 80 µs/req is an upper bound. Pieces larger than
+64 KiB (`RINGLINE_EXP_TLS_PIECE`) were not measured; tokio's data puts most
+of the cache cost already at 256 KiB, so a 256 KiB piece would recover
+little of what this was after.
 
 The prototype stays on brayniac/ringline branch `task/ringline-56`
 (prototype 96742917, head 4002f432); it is not merged.
