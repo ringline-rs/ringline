@@ -2728,7 +2728,9 @@ impl Connection {
     /// after which it reads the socket to the reset. On mio a reset that
     /// arrives behind bytes a plaintext task has not read is seen when a read
     /// reaches it, as is one behind unread TLS bytes under the poll selector
-    /// (Hermit without `ringkern-backend`), which has no `ReadClosed`.
+    /// (Hermit without `ringkern-backend`), which has no `ReadClosed`. There
+    /// a send can reach the reset first: its error closes the connection,
+    /// and the TLS records still in the socket are never decrypted.
     /// After the runtime has read the peer's end (its FIN, or a
     /// close_notify), it arms no receive for the socket; a reset that arrives
     /// then is reported by the next send, which closes the connection, on TLS

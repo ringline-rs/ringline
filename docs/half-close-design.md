@@ -46,7 +46,11 @@ with no `shutdown(2)` issued), so later sends fail at once with `EPIPE`, and
 reset that arrives after the receive has read the peer's end (its FIN, or a
 close_notify) is not a read error: the next send reports it and closes the
 connection, on TLS too, and plaintext the task has not read by the time the
-close completes is lost.
+close completes is lost. Under mio's poll selector (Hermit without
+`ringkern-backend`), which has no `ReadClosed`, nothing reads to a reset
+behind TLS records no task has read; a read or a send sees it, and a send
+that sees it first closes the connection with those records never
+decrypted.
 
 One FIN still closes: a FIN on a TLS connection whose handshake has not
 completed. No task holds the connection until then (an inbound connection's

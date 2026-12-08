@@ -3069,6 +3069,24 @@ it changed, at c720d331 plus that change:
   queued a FIN behind it. The earlier version of the test, a 3-byte reply,
   read a FIN on 6.12 with the drain removed, because the shutdown lead
   sends the FIN before the `Close` resets the connection.
+- Under mio's poll selector (CI job `Test (mio, poll selector)`, `--cfg
+  mio_unsupported_force_poll_poll`, with and without `--cfg
+  ringline_hangup_staging`) there is no `ReadClosed`, so six tests that
+  rely on it failed on the first CI run of the PR. The FIN tests have
+  poll-selector variants (`under_the_poll_selector_an_unread_tls_fin_is_seen_at_the_next_read`,
+  and `a_tls_peer_close_is_seen_while_nothing_reads` expects the end at the
+  read there); the reset tests are ignored under the poll selector, with
+  the reason. Probed on macOS: with a record unread and then a reset, the
+  task's first send reaches the reset (`EPIPE`), and the ordinary send-error
+  path closes the connection with the record still in the socket, so the
+  task's read gets no bytes and `BrokenPipe`. A `writable` future behind the
+  queue resolves first, from the `Writable` probe's `POLLHUP`, so a send made
+  right after it is accepted and the connection closes on the next pass. On
+  main at 7786586d under the poll selector the same test also loses the
+  record: the receive decrypts it, the receive error closes the connection,
+  and the task is dropped before it reads. So the branch loses no more there
+  than main did; it does lose idle detection of a FIN behind unread TLS bytes,
+  which main had because it read whatever arrived.
 
 The text below is the proposal as written, before the change; "What each
 backend does now" describes the code before RINGLINE-57.
