@@ -894,6 +894,32 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             self.wake_writable(conn_index);
             return;
         }
+        // The read half already ended with the peer's FIN or close_notify,
+        // so no receive is armed to see a reset that came after it, and this
+        // send is the first to report it (RINGLINE-60). Plaintext received
+        // before the end that no task has read stays readable, as behind a
+        // receive error: the write half shuts as above, `send_failed` turns
+        // `is_alive` false, and the reader gets the plaintext and then the
+        // end it already had (`0`), not this error.
+        if cs.established
+            && matches!(cs.read, ReadHalf::Eof { .. })
+            && self
+                .driver
+                .tls_table
+                .as_ref()
+                .is_some_and(|t| t.has(conn_index))
+            && self.driver.recv_buffered(conn_index) > 0
+        {
+            if let Some(cs) = self.driver.connections.get_mut(conn_index) {
+                cs.write = crate::connection::WriteHalf::Shutdown;
+                cs.send_failed = true;
+            }
+            self.wake_writable(conn_index);
+            return;
+        }
+        let Some(cs) = self.driver.connections.get_mut(conn_index) else {
+            return;
+        };
         let generation = cs.generation;
         let established = cs.established;
         cs.read = ReadHalf::Error;

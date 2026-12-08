@@ -474,6 +474,367 @@ fn a_reset_after_the_fin_loses_no_plaintext() {
     );
 }
 
+// --- A reset after the peer's end, reported by a send --------------------
+
+/// The plaintext the peer sends before its end: long enough that a reader
+/// taking one byte per call has some left when the end is seen.
+const AFTER_END_LEN: usize = 1000;
+
+/// What a task saw when a send reported a reset that arrived after the
+/// peer's end.
+#[derive(Clone, Debug, PartialEq)]
+struct ResetAfterEnd {
+    /// Plaintext bytes the task had read when it saw the end.
+    read_before_end: usize,
+    /// `is_alive()` and `peer_closed()` after the send failed.
+    alive: bool,
+    peer_closed: bool,
+    /// The `writable` future's result, or `None` if it was not woken within
+    /// 1 s.
+    writable: Option<Result<(), ErrorKind>>,
+    /// A send after the first send failed.
+    later: Result<(), ErrorKind>,
+    /// How many plaintext bytes the task read in all, all of them `p`, and
+    /// how the read ended.
+    data_len: usize,
+    all_p: bool,
+    end: Result<usize, ErrorKind>,
+    truncated: bool,
+}
+
+/// The task's half of the reset-after-end tests. It reaches the peer's end
+/// without reading all of the plaintext, sets `end_seen`, and waits for
+/// `go`, which the test sets once it has reset the stream. Then it sends,
+/// which reports the reset, and reads the rest.
+///
+/// With `read_one_at_a_time`, the task reads one byte per call until
+/// `peer_closed()`, which a close_notify without a FIN needs; otherwise it
+/// reads nothing and waits for `peer_closed()`, which a FIN gives on an idle
+/// connection.
+async fn reset_after_end(
+    mut conn: Connection,
+    read_one_at_a_time: bool,
+    end_seen: &AtomicBool,
+    go: &AtomicBool,
+    out: &Mutex<Option<ResetAfterEnd>>,
+) {
+    let _ = conn.send(b"hi");
+    let mut data = Vec::new();
+    for _ in 0..500 {
+        if conn.peer_closed() {
+            break;
+        }
+        if read_one_at_a_time {
+            let _ = conn
+                .with_data(|d| {
+                    data.push(d[0]);
+                    ParseResult::Consumed(1)
+                })
+                .await;
+        } else {
+            ringline::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    let read_before_end = data.len();
+    end_seen.store(true, Ordering::Release);
+    wait_for(go).await;
+    // The first send fails on the reset socket; the second queues behind it,
+    // so `writable` waits for the queue and the failure must wake it.
+    let _ = conn.send(b"after the reset");
+    let _ = conn.send(b"queued behind it");
+    let start = std::time::Instant::now();
+    let writable = ringline::timeout(Duration::from_secs(2), conn.writable())
+        .await
+        .ok()
+        .filter(|_| start.elapsed() < Duration::from_secs(1))
+        .map(|r| r.map_err(|e| e.kind()));
+    let later = conn
+        .send(b"after the failure")
+        .map(|_| ())
+        .map_err(|e| e.kind());
+    let alive = conn.is_alive();
+    let peer_closed = conn.peer_closed();
+    // Without the fix the failed send closes the connection; give the close
+    // time to complete, so that reading now finds whatever it left.
+    ringline::sleep(Duration::from_millis(200)).await;
+    let (rest, end) = read_to_end(&mut conn).await;
+    data.extend_from_slice(&rest);
+    *out.lock().unwrap() = Some(ResetAfterEnd {
+        read_before_end,
+        alive,
+        peer_closed,
+        writable,
+        later,
+        data_len: data.len(),
+        all_p: data.iter().all(|&b| b == b'p'),
+        end,
+        truncated: conn.eof_truncated(),
+    });
+}
+
+/// The client's side: send [`AFTER_END_LEN`] bytes of plaintext and its end
+/// (close_notify without a FIN, or a FIN without a close_notify), wait for
+/// the task to see the end, reset, and let the task send.
+fn send_end_then_reset(
+    addr: &str,
+    certs: &[CertificateDer<'static>],
+    close_notify: bool,
+    end_seen: &AtomicBool,
+    go: &AtomicBool,
+) {
+    let (mut tls, mut tcp) = connect(addr, certs);
+    tls.writer().write_all(&[b'p'; AFTER_END_LEN]).unwrap();
+    if close_notify {
+        tls.send_close_notify();
+    }
+    // One write, so the end arrives with the plaintext.
+    let mut flight = Vec::new();
+    while tls.wants_write() {
+        tls.write_tls(&mut flight).unwrap();
+    }
+    tcp.write_all(&flight).unwrap();
+    tcp.flush().unwrap();
+    if !close_notify {
+        tcp.shutdown(std::net::Shutdown::Write).unwrap();
+    }
+    for _ in 0..500 {
+        if end_seen.load(Ordering::Acquire) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    reset(tcp);
+    // Let the reset reach the server's socket before the task sends.
+    std::thread::sleep(Duration::from_millis(100));
+    go.store(true, Ordering::Release);
+}
+
+/// What both reset-after-end tests expect; `truncated` is whether the end
+/// was a FIN without a close_notify.
+fn assert_reset_after_end(seen: Option<ResetAfterEnd>, truncated: bool) {
+    let seen = seen.expect("the task was dropped before its read finished");
+    assert!(
+        seen.read_before_end < AFTER_END_LEN,
+        "the task read everything before the end: the test did not test"
+    );
+    assert_eq!(
+        seen,
+        ResetAfterEnd {
+            read_before_end: seen.read_before_end,
+            alive: false,
+            peer_closed: true,
+            writable: Some(Err(ErrorKind::BrokenPipe)),
+            later: Err(ErrorKind::BrokenPipe),
+            data_len: AFTER_END_LEN,
+            all_p: true,
+            end: Ok(0),
+            truncated,
+        }
+    );
+}
+
+static FIN_THEN_RESET_END: AtomicBool = AtomicBool::new(false);
+static FIN_THEN_RESET_GO: AtomicBool = AtomicBool::new(false);
+static FIN_THEN_RESET_SEEN: Mutex<Option<ResetAfterEnd>> = Mutex::new(None);
+
+struct ResetAfterFin;
+
+impl AsyncEventHandler for ResetAfterFin {
+    #[allow(clippy::manual_async_fn)]
+    fn on_accept(&self, conn: Connection) -> impl Future<Output = ()> + 'static {
+        reset_after_end(
+            conn,
+            false,
+            &FIN_THEN_RESET_END,
+            &FIN_THEN_RESET_GO,
+            &FIN_THEN_RESET_SEEN,
+        )
+    }
+
+    fn create_for_worker(_id: usize) -> Self {
+        ResetAfterFin
+    }
+}
+
+/// The peer sends plaintext and its FIN; the runtime reads them with no
+/// reader. The peer then resets, and nothing reports it until the task's
+/// send fails. The plaintext stays readable: the task reads all of it and
+/// then the end it already had, `0`, truncated since no close_notify came.
+/// The failed send shuts the write half and wakes `writable`; `is_alive()`
+/// is false. Closing there dropped the task with the plaintext unread
+/// (RINGLINE-60).
+#[test]
+#[cfg_attr(
+    all(
+        mio_unsupported_force_poll_poll,
+        not(has_io_uring),
+        not(uring_engine_only)
+    ),
+    ignore = "mio's poll selector has no ReadClosed, so the FIN is seen only when a read reaches it"
+)]
+fn a_reset_after_the_fin_reported_by_a_send_loses_no_plaintext() {
+    let (shutdown, handles, certs, addr) = launch::<ResetAfterFin>();
+    send_end_then_reset(
+        &addr,
+        &certs,
+        false,
+        &FIN_THEN_RESET_END,
+        &FIN_THEN_RESET_GO,
+    );
+    let seen = wait_recorded(&FIN_THEN_RESET_SEEN);
+    stop(shutdown, handles);
+    assert_reset_after_end(seen, true);
+}
+
+static NOTIFY_THEN_RESET_END: AtomicBool = AtomicBool::new(false);
+static NOTIFY_THEN_RESET_GO: AtomicBool = AtomicBool::new(false);
+static NOTIFY_THEN_RESET_SEEN: Mutex<Option<ResetAfterEnd>> = Mutex::new(None);
+
+struct ResetAfterCloseNotify;
+
+impl AsyncEventHandler for ResetAfterCloseNotify {
+    #[allow(clippy::manual_async_fn)]
+    fn on_accept(&self, conn: Connection) -> impl Future<Output = ()> + 'static {
+        reset_after_end(
+            conn,
+            true,
+            &NOTIFY_THEN_RESET_END,
+            &NOTIFY_THEN_RESET_GO,
+            &NOTIFY_THEN_RESET_SEEN,
+        )
+    }
+
+    fn create_for_worker(_id: usize) -> Self {
+        ResetAfterCloseNotify
+    }
+}
+
+/// The peer sends plaintext and close_notify, without a FIN, and the task's
+/// first read decrypts both. The peer then resets, and nothing reports it
+/// until the task's send fails. The plaintext the task had not read stays
+/// readable, then the clean end, `0`. Closing there dropped the task with
+/// the plaintext unread (RINGLINE-60).
+#[test]
+fn a_reset_after_close_notify_reported_by_a_send_loses_no_plaintext() {
+    let (shutdown, handles, certs, addr) = launch::<ResetAfterCloseNotify>();
+    send_end_then_reset(
+        &addr,
+        &certs,
+        true,
+        &NOTIFY_THEN_RESET_END,
+        &NOTIFY_THEN_RESET_GO,
+    );
+    let seen = wait_recorded(&NOTIFY_THEN_RESET_SEEN);
+    stop(shutdown, handles);
+    assert_reset_after_end(seen, false);
+}
+
+// --- A reset behind an unread record, with a read parked -----------------
+
+/// What a task with a read parked saw of a reset behind a record its parser
+/// had not taken.
+#[derive(Clone, Debug, PartialEq)]
+struct ParkedReset {
+    /// The parked read's result.
+    parked: Result<usize, ErrorKind>,
+    /// `is_alive()`, `peer_closed()`, and whether the task still held the
+    /// connection's slot (`peer_addr()` is `Some`), after the parked read.
+    alive: bool,
+    peer_closed: bool,
+    open: bool,
+    /// Every plaintext byte the task read, and how reading to the end then
+    /// ended.
+    data: Vec<u8>,
+    end: Result<usize, ErrorKind>,
+}
+
+static PARKED_RESET_SEEN: Mutex<Option<ParkedReset>> = Mutex::new(None);
+
+struct ParkedReadNeedsMore;
+
+impl AsyncEventHandler for ParkedReadNeedsMore {
+    #[allow(clippy::manual_async_fn)]
+    fn on_accept(&self, mut conn: Connection) -> impl Future<Output = ()> + 'static {
+        async move {
+            let _ = conn.send(b"hi");
+            // Parked before the record arrives. The parser declines its
+            // first look at the record, as a framing parser does with a
+            // partial frame, so the read parks again with the record unread,
+            // which arms the receive that finds the reset. It takes the
+            // record on its next look.
+            let mut data = Vec::new();
+            let mut declined = false;
+            let parked = conn
+                .with_data_result(|d| {
+                    if !declined {
+                        declined = true;
+                        return ParseResult::Consumed(0);
+                    }
+                    data.extend_from_slice(d);
+                    ParseResult::Consumed(d.len())
+                })
+                .await
+                .map_err(|e| e.kind());
+            let alive = conn.is_alive();
+            let peer_closed = conn.peer_closed();
+            let open = conn.peer_addr().is_some();
+            // Without the receive error keeping the connection open, the
+            // close would complete here and take the record with it.
+            ringline::sleep(Duration::from_millis(200)).await;
+            let (rest, end) = read_to_end(&mut conn).await;
+            data.extend_from_slice(&rest);
+            *PARKED_RESET_SEEN.lock().unwrap() = Some(ParkedReset {
+                parked,
+                alive,
+                peer_closed,
+                open,
+                data,
+                end,
+            });
+        }
+    }
+
+    fn create_for_worker(_id: usize) -> Self {
+        ParkedReadNeedsMore
+    }
+}
+
+/// The task has a read parked when the peer sends a record, which the
+/// parser declines on its first look, then resets. The read, parked again,
+/// arms the receive that finds the reset, behind the record no task has
+/// read: the read half ends with the reset, the connection stays open, and
+/// the task reads the record and then `ConnectionReset`. This holds on every backend, including mio's poll
+/// selector, where `a_reset_behind_an_unread_record_loses_no_plaintext`
+/// does not run because there nothing reads to the reset without a reader.
+#[test]
+fn a_reset_behind_an_unread_record_with_a_read_parked_loses_no_plaintext() {
+    let (shutdown, handles, certs, addr) = launch::<ParkedReadNeedsMore>();
+    let (mut tls, mut tcp) = connect(&addr, &certs);
+    // Let the task park its read.
+    std::thread::sleep(Duration::from_millis(50));
+    tls.writer().write_all(b"ping").unwrap();
+    while tls.wants_write() {
+        tls.write_tls(&mut tcp).unwrap();
+    }
+    tcp.flush().unwrap();
+    // Let the record reach the parked read before the reset.
+    std::thread::sleep(Duration::from_millis(50));
+    reset(tcp);
+    let seen = wait_recorded(&PARKED_RESET_SEEN);
+    stop(shutdown, handles);
+    assert_eq!(
+        seen.expect("the task was dropped before its read finished"),
+        ParkedReset {
+            parked: Ok(4),
+            alive: false,
+            peer_closed: true,
+            open: true,
+            data: b"ping".to_vec(),
+            end: Err(ErrorKind::ConnectionReset),
+        }
+    );
+}
+
 // --- A clean peer close, and a task that returns without reading ---------
 
 static RETURN_GO: AtomicBool = AtomicBool::new(false);
