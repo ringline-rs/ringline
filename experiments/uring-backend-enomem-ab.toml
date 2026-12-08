@@ -1,0 +1,150 @@
+# Reproduce CI's "Test (portable driver on io_uring)" job sequence on one VM,
+# `loops` times, recording memory state at each ring-setup ENOMEM, for two
+# trees in turn: `ref` plus `control_artifact` (arm A) and `ref` plus
+# `patch_artifact` (arm B), each in its own checkout and target directory.
+# Each loop runs arm A's three commands, then arm B's, so the arms alternate
+# on the same guest.
+#
+# The patches (`git diff` against `ref`) may add a state dump at ring setup
+# ENOMEM (lines starting `ENOMEM_STATE`). A sampler records meminfo,
+# buddyinfo, memory PSI and the session cgroup's memory.events every 0.5 s
+# into sampler.log. Each loop runs the job's three test commands in order,
+# with RUSTFLAGS="--cfg ringline_uring_backend", so the `-p ringline` build
+# that rebuilds ringline without `unstable-accept` comes between them, as in
+# CI. `threads` and `jobs` stand in for the runner's 4 vCPUs.
+#
+# Read `LOOP i arm=... cmd=... rc=... enomem=...` lines in run.log.
+#
+# Predecessor run (uring-backend-enomem-repro.toml, experiment
+# 01a252b6-8df4-7114-12cd-eb310ecfbf2a, main c720d331 plus the dump): loop 1
+# of 3 failed five portable-driver unit tests with ENOMEM in the `pr`
+# command, MemFree 0.93-1.44 GiB, MemAvailable
+# 14.5 GiB, Dirty 1.2 GiB, no free order-10 block in the Normal zone.
+#
+# Prediction for the A/B (arm A: main plus the dump; arm B: the fix plus the
+# dump), written before the run: arm A fails in some loops at about the rate
+# above (one in three); arm B fails in none. Arm A failing in none means the
+# sweep did not reproduce the condition and says nothing about arm B.
+#
+# Result (01a252cc-1030-716f-c5d2-2469253e8422, 6 loops, the second guest
+# 01a252cc-10e2 cancelled): arm A failed with ENOMEM in loops 1, 2 and 3 (4
+# of 18 commands: driver tests, listener_sockets, mio_short_read at SQ 64
+# CQ 65536); arm B in loop 1 (1 of 18: the portable event loop's unit tests,
+# which the patch did not change). The prediction for arm B is refuted:
+# small rings in the driver tests alone do not remove the failure. Every
+# dump: MemFree 0.3-1.6 GiB, MemAvailable 14.4-14.6 GiB, no free order-10
+# block in Normal; 8 of 11 with Dirty under 250 kB (3 of the 5 failing
+# commands).
+
+name = "uring backend ENOMEM repro A/B {label} on {image}"
+
+[params]
+image = "ubuntu-26.04-7.0"
+label = "base"
+ref = "c720d331"
+repo = "https://github.com/ringline-rs/ringline"
+patch_artifact = "set-me"
+control_artifact = "set-me"
+loops = "3"
+threads = "4"
+jobs = "4"
+
+[[jobs]]
+name = "vm"
+tags = ["hypervisor", "x86_64"]
+
+[[jobs.steps]]
+uses = "anvil-vm"
+
+[jobs.steps.with]
+shape = "auto.c"
+image = "{image}"
+slots = 1
+memory_gib = 16
+ports = 0
+gpu = false
+boot_timeout = 600
+payload_timeout = 7000
+upload = true
+inputs = [
+  { artifact = "{control_artifact}", name = "A.patch", dest = "/home/anvil" },
+  { artifact = "{patch_artifact}", name = "B.patch", dest = "/home/anvil" },
+]
+artifacts = ["/home/anvil/run.log", "/home/anvil/sampler.log", "/home/anvil/fails.out"]
+payload = '''
+set -o pipefail
+echo 1 > /home/anvil/status
+(
+  cat /etc/anvil-instance.json 2>/dev/null; echo
+  echo "== guest =="; uname -r; nproc; grep PRETTY /etc/os-release; free -m
+  if ! command -v cc >/dev/null || ! command -v git >/dev/null; then
+    sudo apt-get update -qq
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential git curl >/dev/null
+  fi
+  if ! command -v cargo >/dev/null; then
+    curl -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal
+    . "$HOME/.cargo/env"
+  fi
+  rustc -V
+  mkdir -p "$HOME/.cargo/bin"
+  curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C "$HOME/.cargo/bin" || exit 1
+  sudo prlimit --pid $BASHPID --memlock=unlimited:unlimited --nofile=65536:65536 || exit 1
+  ulimit -l; ulimit -n
+  cat /proc/self/cgroup
+  CG=$(sed -n 's/^0:://p' /proc/self/cgroup)
+  ( while true; do
+      echo "S $(date +%s.%N) $(grep -E '^(MemFree|MemAvailable|Cached):' /proc/meminfo | tr -s ' ' | tr '\n' ' ')"
+      echo "B $(grep Normal /proc/buddyinfo | tr -s ' ')"
+      echo "P $(head -1 /proc/pressure/memory)"
+      echo "E $(tr '\n' ' ' < /sys/fs/cgroup$CG/memory.events 2>/dev/null)"
+      sleep 0.5
+    done ) > /home/anvil/sampler.log 2>&1 &
+  export RUSTFLAGS="--cfg ringline_uring_backend"
+  export CARGO_BUILD_JOBS={jobs}
+  export NEXTEST_TEST_THREADS={threads}
+  for arm in A B; do
+    git clone -q {repo} "$HOME/src$arm" || exit 1
+    git -C "$HOME/src$arm" checkout -q {ref} || exit 1
+    git -C "$HOME/src$arm" apply /home/anvil/$arm.patch || exit 1
+    echo "arm $arm: $(git -C "$HOME/src$arm" status --short | tr '\n' ' ')"
+  done
+  cd "$HOME/srcA"
+  CARGO_TARGET_DIR="$HOME/targetA" cargo run --locked -q -p ringline-bench --bin bench-server -- --print-backend || exit 1
+  : > /home/anvil/fails.out
+  for i in $(seq 1 {loops}); do
+    for arm in A B; do
+      cd "$HOME/src$arm"
+      export CARGO_TARGET_DIR="$HOME/target$arm"
+      for c in ws doc pr; do
+        case $c in
+          ws) cargo nextest run --locked --workspace --profile ci > /home/anvil/out 2>&1 ;;
+          doc) cargo test --locked --workspace --doc > /home/anvil/out 2>&1 ;;
+          pr) cargo nextest run --locked -p ringline --profile ci > /home/anvil/out 2>&1 ;;
+        esac
+        rc=$?
+        n=$(grep -c 'Cannot allocate memory' /home/anvil/out)
+        echo "LOOP $i arm=$arm cmd=$c rc=$rc enomem=$n end=$(date +%s.%N) $(grep -E 'Summary|test result: FAILED' /home/anvil/out | tail -1)"
+        grep -E '^ +FAIL |ENOMEM_STATE|Cannot allocate' /home/anvil/out | sed "s/^/[$i $arm $c] /" >> /home/anvil/fails.out
+      done
+    done
+  done
+  echo 0 > /home/anvil/status
+  echo DONE
+) 2>&1 | tee /home/anvil/run.log
+exit 0
+'''
+
+[[jobs.steps]]
+uses = "upload-artifact"
+[jobs.steps.with]
+path = "run.log"
+
+[[jobs.steps]]
+uses = "upload-artifact"
+[jobs.steps.with]
+path = "sampler.log"
+
+[[jobs.steps]]
+uses = "upload-artifact"
+[jobs.steps.with]
+path = "fails.out"
