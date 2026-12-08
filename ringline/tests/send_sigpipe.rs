@@ -3,7 +3,11 @@
 //!
 //! The client connects and closes at once. The handler reads to EOF, sends one
 //! byte and waits for it, so the closed peer answers with a reset, then sends
-//! again: that send reaches the socket, which refuses it. A send after
+//! again: that send reaches the socket, which refuses it. On macOS the
+//! refusal is `EPIPE`, the case that raises SIGPIPE, and the test asserts
+//! it. On Linux the socket can refuse with `ECONNRESET` instead, which
+//! raises no signal, so there the test checks only that the send fails and
+//! the process survives. A send after
 //! `shutdown_write` would not test this, because ringline refuses it before
 //! any system call.
 //!
@@ -119,6 +123,9 @@ fn a_send_the_socket_refuses_fails_without_sigpipe() {
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
 
     let outcome = run::<SendToResetPeer>(drop);
+    #[cfg(target_vendor = "apple")]
+    assert_eq!(outcome, "BrokenPipe", "a send to a reset peer");
+    #[cfg(not(target_vendor = "apple"))]
     assert!(
         outcome == "BrokenPipe" || outcome == "ConnectionReset",
         "a send to a reset peer: {outcome}"

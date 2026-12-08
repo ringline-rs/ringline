@@ -702,8 +702,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `forward_recv_buf`, `forward_to_conn` with the connection as the sink,
   `ConnStream::poll_write`) fails with `EPIPE` (`BrokenPipe`) before
   anything is queued, on both backends, and the connection stays open.
-  `send` and `send_parts` return the error from the call; the futures
-  resolve to it on their first poll. A send queued before `shutdown_write`
+  `send`, `send_parts` (`build`, `submit_batch`), `forward_recv_buf` and
+  `ConnStream::poll_write` return the error from the call;
+  `send_admitted`, `send_backpressured`, `submit_batch_admitted` and
+  `forward_to_conn` resolve to it on their first poll. A send queued before `shutdown_write`
   is not affected and goes out ahead of the FIN. Before, a send made while
   earlier sends were still queued was delivered ahead of the FIN. With
   nothing queued, a later send on io_uring raced the Shutdown and could be
@@ -2498,12 +2500,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - io_uring: a send that fails (`EPIPE`, `ECONNRESET`, a resubmit the ring
   refused twice) closes the connection and reports the error to a reader
   parked on `with_data_result`, as mio does for an established connection.
-  A plaintext send, a zero-copy
-  send and a plaintext coalesced run left the connection open after
-  draining the queue behind the failed send, so a later send reached the
-  peer after a gap; a TLS chunk and a TLS run closed it without recording
-  why. Whichever of a send and a receive on a reset socket the
-  kernel runs first takes the socket's error and the other reports a plain
+  A plaintext send, a zero-copy send and a plaintext coalesced run left
+  the connection open after draining the queue behind the failed send, so
+  a later send reached the peer after a gap; a TLS chunk and a TLS run
+  closed it without recording why. Whichever of a send and a receive on a
+  reset socket the kernel runs first takes the socket's error and the other reports a plain
   end of stream, so a reader whose connection's send took the error
   resolved `Ok(0)`, documented as a clean peer close. Found by the
   connection-close audit (`docs/journal/2026-11-connection-close-audit.md`,
