@@ -3010,7 +3010,11 @@ it changed, at c720d331 plus that change:
   error and leaves the connection open, so the task reads the plaintext and
   then the error. Before, the connection closed and the task was dropped
   with the plaintext unread, which a receive with no reader after the FIN
-  or a reset makes reachable.
+  or a reset makes reachable. A later error on that connection, such as a
+  send to the reset socket, fails only the sends (`abort_connection` on
+  both backends): before that rule, a send the task made before reading
+  closed the connection on mio and the task lost the plaintext (found by
+  adding a send to `a_reset_behind_an_unread_record_loses_no_plaintext`).
 - The bounded receive before the `Close` (item 2 below), on a graceful
   close of an established TLS connection whose read half is open, reads
   and discards at most `CLOSE_DRAIN_BYTES` (16 KiB, `backend/mod.rs`).

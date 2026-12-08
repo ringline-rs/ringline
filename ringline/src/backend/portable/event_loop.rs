@@ -868,11 +868,24 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// A connection that is not yet established has no reader: its connect
     /// waiter, if any, takes `err` (F23), as a failed connect or TLS
     /// handshake read reports it.
+    ///
+    /// An established connection whose read half already ended with an
+    /// error and that is not closing (a TLS receive error behind unread
+    /// plaintext) stays open: `err` is not reported to the reader and the
+    /// task closes the connection.
     fn abort_connection(&mut self, conn_index: u32, err: io::Error) {
         let Some(cs) = self.driver.connections.get_mut(conn_index) else {
             return;
         };
         if cs.close_requested() {
+            self.wake_writable(conn_index);
+            return;
+        }
+        // The read half already ended with a receive error behind plaintext
+        // no task has read (`complete_tls_recv`), and the connection stays
+        // open so its task reads that plaintext and then that error. A later
+        // error, such as a send to the reset socket, fails only the sends.
+        if cs.established && matches!(cs.read, ReadHalf::Error) {
             self.wake_writable(conn_index);
             return;
         }

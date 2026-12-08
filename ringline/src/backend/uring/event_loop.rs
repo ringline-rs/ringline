@@ -3150,11 +3150,24 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// ends with `err` when the reading ends (`finish_abort_drain`), and the
     /// Close waits for that. The read half ends at once if no receive can be
     /// cancelled or armed.
+    ///
+    /// An established connection whose read half already ended with an
+    /// error and that is not closing (a TLS receive error behind unread
+    /// plaintext) stays open: `err` is not reported to the reader and the
+    /// task closes the connection.
     fn abort_connection(&mut self, conn_index: u32, err: io::Error) {
         let Some(cs) = self.driver.connections.get(conn_index) else {
             return;
         };
         if cs.close_requested() {
+            return;
+        }
+        // The read half already ended with a receive error behind plaintext
+        // no task has read (`handle_tls_recv_direct`), and the connection
+        // stays open so its task reads that plaintext and then that error.
+        // A later error, such as a send to the reset socket, fails only the
+        // sends.
+        if cs.established && matches!(cs.read, ReadHalf::Error) {
             return;
         }
         if !cs.established {

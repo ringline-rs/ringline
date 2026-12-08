@@ -321,6 +321,11 @@ impl AsyncEventHandler for SleepThenReadAfterReset {
         async move {
             let _ = conn.send(b"hi");
             wait_for(&RESET_GO).await;
+            // A send to the reset socket fails; its error must not replace
+            // the reset the read half holds (`Executor::fail_recv` keeps the
+            // first error).
+            let _ = conn.send(b"after the reset");
+            ringline::sleep(Duration::from_millis(50)).await;
             let seen = read_to_end(&mut conn).await;
             *RESET_SEEN.lock().unwrap() = Some(seen);
         }
@@ -334,8 +339,9 @@ impl AsyncEventHandler for SleepThenReadAfterReset {
 /// The peer sends a record and resets while the task sleeps. The reset has
 /// the runtime read to it with no reader, which decrypts the record; the
 /// reset then ends the read half without closing the connection, so the
-/// task reads the record and then the reset. Closing there dropped the task
-/// with the plaintext unread.
+/// task reads the record and then the reset, also after a send that fails
+/// on the reset socket. Closing there dropped the task with the plaintext
+/// unread.
 #[test]
 fn a_reset_behind_an_unread_record_loses_no_plaintext() {
     let (shutdown, handles, certs, addr) = launch::<SleepThenReadAfterReset>();

@@ -728,7 +728,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   FIN or a reset arrives; from then on it reads to the end with no reader.
   This holds on both backends; before, mio decrypted whatever arrived. A
   task parked away from a TLS connection no longer lets its peer fill the
-  accumulator to `recv_accumulator_max` and close it with `QuotaExceeded`.
+  accumulator to `recv_accumulator_max` and close it with `QuotaExceeded`,
+  until the peer's FIN.
   Behaviour a task can see on mio: a close_notify without a FIN, a KeyUpdate
   reply and session-ticket storage wait for the next read, as they already
   did on io_uring. A clean TLS close (close_notify, then FIN) still turns
@@ -738,17 +739,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   (Hermit without `ringkern-backend`) that holds only when no unread bytes
   are queued ahead of the FIN.
 
-- A reset that arrives behind plaintext a TLS task has not read no longer
-  drops it: the read half ends with the error and the connection stays open,
-  so the task reads the plaintext and then gets the error. Before, the
-  connection closed and the task was dropped with the plaintext unread.
-
 - The graceful close of an established TLS connection whose read half is
   open first reads and discards up to 16 KiB that the peer left queued, so a
   task that returns without reading the peer's last records still ends with
   a FIN, not the RST Linux sends for unread data, which discards any of the
   task's reply not yet transmitted. On io_uring that receive takes only what
-  is already queued; on mio it waits at most 10 ms.
+  is already queued; on mio it waits at most 10 ms, so when the peer has
+  sent nothing more and not closed, the FIN reaches the peer up to 10 ms
+  later than before. A client that waits for TCP EOF, such as an HTTP/1
+  client after `Connection: close`, sees that delay. On mio each worker
+  holds at most 256 (or `max_connections`, if smaller) such descriptors at
+  once, and closes beyond that skip the receive; launch adds that many
+  descriptors per worker to the RLIMIT_NOFILE it requires when TLS is
+  configured.
 
 - **Breaking:** `Backend` is now `#[non_exhaustive]`. An exhaustive `match`
   on it outside ringline must add a wildcard arm. No variant was added.
@@ -1986,6 +1989,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   and on TLS or mio it sent nothing.
 
 ### Fixed
+
+- On both backends, a reset (`ECONNRESET`) that arrived on a TLS connection
+  whose task had not yet read all the decrypted plaintext closed the
+  connection with that plaintext unread. Now the read half ends with the error and the
+  connection stays open, so the task reads the plaintext and then gets
+  `ECONNRESET`. A send that fails on the reset socket after that fails
+  only the send and does not close the connection.
 
 - On io_uring, a UDP socket bound with `udp_bind_connected` received with a
   plain `recv`: with `udp_gro` on, a coalesced GRO receive was delivered as
