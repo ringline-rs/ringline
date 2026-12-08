@@ -22,6 +22,11 @@
 #
 #   systemslab submit experiments/ring-enomem-dirty.toml --context "$CTX" \
 #     -p image=ubuntu-26.04-7.0 -p probe_artifact=<id>
+#
+# Not run: both experiments (01a252cc-7a29, 01a252cc-7aea) were cancelled
+# before any result was read, after a failure in the CI reproduction with
+# Dirty at 16 kB (uring-backend-enomem-ab.toml) showed that dirty pages are
+# not required.
 
 name = "ring setup ENOMEM after a write of W GiB on {image}"
 

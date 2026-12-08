@@ -1,7 +1,7 @@
 # io_uring_setup ENOMEM in a memory cgroup whose usage is at its limit and
 # mostly page cache, as a CI job's cgroup is after cargo builds. Follows
 # experiments/ring-enomem-probe.toml, whose phase P4 showed that rings are
-# charged to the memory cgroup (about 4.6 MiB per default ring) and that
+# charged to the memory cgroup (14 default rings fit under 64 MiB) and that
 # setup fails with ENOMEM at the cgroup's memory.max.
 #
 # Predictions, written before the first run. The cgroup has memory.max =
@@ -23,7 +23,10 @@
 # The first run (01a252ba-f3c1-7126-bf1e-e8834ed62b19) tested nothing: each
 # probe ran under `prlimit --memlock=unlimited`, which a non-root user cannot
 # set, so no probe started. The limit is now raised once for the payload's
-# shell, which every command inherits.
+# shell, which every command inherits. The second run (01a252d2-26ec) was
+# cancelled before any result was read: the GitHub runner's job cgroup and the
+# CI reproduction's both had no memory limit, so this condition does not apply
+# to the CI failure. No results.
 #
 #   systemslab submit experiments/ring-enomem-memcg.toml --context "$CTX" \
 #     -p image=ubuntu-26.04-7.0 -p probe_artifact=<id> -p limit=2G

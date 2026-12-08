@@ -27,6 +27,21 @@
 #    Reclaimable cache should not make setup fail; failures here, with MemFree
 #    low and Cached high, would mean setup does not reclaim.
 #
+# Results, 2026-12-07, 16 GiB guests (01a252b4-6745 ubuntu-26.04-7.0,
+# kernel 7.0.0-34; 01a252b5-06b1 debian-13-7.1, 7.1.13; 01a252b5-05ca
+# debian-13-6.12, 6.12.116):
+#
+# P1 40 of 40 on all three. On 7.0 the Normal zone's free order-10 count
+#    fell from 2,631 to 2,588 while the 40 rings were held.
+# P2 0 ENOMEM in 3,200 on all three.
+# P3 0 failures on all three (40 + 800 default, 40 small).
+# P4 on 7.0 and 7.1 setup failed with ENOMEM from the 15th ring on (14 fit
+#    under 64 MiB, about 4.6 MiB each); on 6.12 the probe was OOM-killed
+#    (memory.events max 72, oom_kill 1). Rings are charged to the memcg.
+# P5 7.1: 39 of 40 held and 31 of 1,600 churned setups failed with ENOMEM
+#    (32 of 1,640), MemFree 1.2 GiB, no free order-10 block in Normal. 7.0
+#    and 6.12: no failures.
+#
 #   CTX=$(systemslab context new --name "ring setup ENOMEM probe" \
 #     --description-file desc.md --output-format short)
 #   systemslab artifact upload experiments/ring-enomem-probe.rs --context "$CTX"

@@ -24,6 +24,15 @@
 # dump), written before the run: arm A fails in some loops at about the rate
 # above (one in three); arm B fails in none. Arm A failing in none means the
 # sweep did not reproduce the condition and says nothing about arm B.
+#
+# Result (01a252cc-1030-716f-c5d2-2469253e8422, 6 loops, the second guest
+# 01a252cc-10e2 cancelled): arm A failed with ENOMEM in loops 1, 2 and 3 (4
+# of 18 commands: driver tests, listener_sockets, mio_short_read at SQ 64
+# CQ 65536); arm B in loop 1 (1 of 18: the portable event loop's unit tests,
+# which the patch did not change). The prediction for arm B is refuted:
+# small rings in the driver tests alone do not remove the failure. Every
+# dump: MemFree 1.0-1.7 GiB, no free order-10 block in Normal, one with
+# Dirty at 16 kB.
 
 name = "uring backend ENOMEM repro A/B {label} on {image}"
 

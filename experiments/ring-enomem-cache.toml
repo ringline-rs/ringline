@@ -21,6 +21,13 @@
 # - debian-13-6.12 failed nothing in the earlier probe; if it again fails
 #   nothing at CQ 65536, the behaviour differs by kernel version.
 #
+# Results, 2026-12-07 (01a252bd-2474 debian-13-7.1, 01a252bd-2542
+# ubuntu-26.04-7.0, 01a252bd-2643 debian-13-6.12): at CQ 65536, 1 ENOMEM in
+# 12,800 setups on 7.1 (SQ 32, round 2), 2 on 7.0 (SQ 4096, round 2), 0 on
+# 6.12; at CQ 32768 and below, 0 in 25,600 on each kernel. Every failed
+# setup succeeded on its first retry, 10 ms later. Too few failures to show
+# a fall with CQ size; they are consistent with it.
+#
 #   systemslab submit experiments/ring-enomem-cache.toml --context "$CTX" \
 #     -p image=debian-13-7.1 -p probe_artifact=<id>
 
