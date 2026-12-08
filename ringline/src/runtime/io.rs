@@ -6066,7 +6066,12 @@ impl UdpRecvHalf {
     ///
     /// Resolves once at least one datagram is available. On poll-Ready,
     /// the callback is invoked up to `max` times — once per queued
-    /// datagram — before the future returns the count drained. This
+    /// datagram — before the future returns the count drained, which is the
+    /// number of times the callback ran. With
+    /// [`udp_gro`](crate::ConfigBuilder::udp_gro), one kernel receive can
+    /// hold several datagrams; each is a separate callback and counts
+    /// against `max`, and the datagrams after the `max`th stay queued for
+    /// the next call. This
     /// collapses what would otherwise be N task wake-cycles into one
     /// and is the high-throughput counterpart to
     /// [`with_datagram()`](Self::with_datagram).
@@ -6384,7 +6389,8 @@ impl Drop for ReleaseUdpBuf<'_> {
 /// Future returned by [`UdpRecvHalf::recv_batch()`].
 ///
 /// Drains up to `max` queued datagrams on the first poll where at
-/// least one is available. Returns the count of datagrams drained
+/// least one is available, one callback per datagram, counting each GRO
+/// segment as a datagram. Returns the count of datagrams drained
 /// (between 1 and `max`). See [`UdpRecvHalf::recv_batch`] for the rationale
 /// on choosing `max`.
 pub struct UdpRecvBatchFuture<'a, F>
@@ -6423,16 +6429,19 @@ where
 
             let mut drained: usize = 0;
             while drained < this.max
-                && let Some(entry) = executor.udp_recv_queues[idx].pop_front()
+                && let Some(mut entry) = executor.udp_recv_queues[idx].pop_front()
             {
-                let _release = ReleaseUdpBuf::new(driver, this.udp_index, &entry);
+                let mut release = ReleaseUdpBuf::new(driver, this.udp_index, &entry);
                 let peer = entry.peer;
-                // One callback per datagram: GRO-coalesced entries fan out
-                // into per-segment slices here. `drained` counts entries
-                // (kernel recv completions), so the bid lifetime stays simple
-                // — released once after the whole entry is consumed.
-                entry.for_each_segment(|seg| f(seg, peer));
-                drained += 1;
+                // One callback per datagram, and `max` counts datagrams: a
+                // GRO-coalesced entry is split into its segments, and one
+                // that `max` ends inside goes back on the queue holding its
+                // buffer (D21).
+                drained += entry.take_segments(this.max - drained, |seg| f(seg, peer));
+                if !entry.exhausted() {
+                    release.bid = None;
+                    executor.udp_recv_queues[idx].push_front(entry);
+                }
             }
             this.f.take();
             Poll::Ready(drained)
@@ -6480,16 +6489,18 @@ where
 
             let mut drained: usize = 0;
             while drained < this.max
-                && let Some(entry) = executor.udp_recv_queues[idx].pop_front()
+                && let Some(mut entry) = executor.udp_recv_queues[idx].pop_front()
             {
-                let _release = ReleaseUdpBuf::new(driver, this.udp_index, &entry);
+                let mut release = ReleaseUdpBuf::new(driver, this.udp_index, &entry);
                 let recv_at = entry.recv_at;
                 let peer = entry.peer;
-                // One callback per datagram; GRO-coalesced entries fan out
-                // into per-segment slices, all sharing this entry's arrival
-                // timestamp. `drained` counts entries, not segments.
-                entry.for_each_segment(|seg| f(seg, peer, recv_at));
-                drained += 1;
+                // As in `UdpRecvBatchFuture`; the segments of a coalesced
+                // entry share its arrival timestamp.
+                drained += entry.take_segments(this.max - drained, |seg| f(seg, peer, recv_at));
+                if !entry.exhausted() {
+                    release.bid = None;
+                    executor.udp_recv_queues[idx].push_front(entry);
+                }
             }
             this.f.take();
             Poll::Ready(drained)
