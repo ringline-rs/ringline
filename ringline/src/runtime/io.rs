@@ -803,9 +803,9 @@ pub fn connect(addr: SocketAddr) -> TcpConnect {
 ///
 /// The mio backend does not implement Unix-domain connects: awaiting the
 /// builder resolves to an error there, in every build that uses it (macOS,
-/// `force-mio`, and the `ringline_uring_backend` build). On io_uring, a path
-/// longer than `sun_path` allows
-/// (107 bytes) resolves to an error of kind `InvalidInput`.
+/// `force-mio`, and the `ringline_uring_backend` build). On both backends, a
+/// path longer than `sun_path` allows (103 bytes on macOS, 107 on Linux)
+/// resolves to an error of kind `InvalidInput`.
 ///
 /// A listener whose backlog is full refuses the connect with `EAGAIN`, and on
 /// io_uring nothing reports when a backlog slot frees. With a
@@ -819,6 +819,13 @@ pub fn connect(addr: SocketAddr) -> TcpConnect {
 /// same way (see [`connect`]'s "Ring backpressure"), except that its
 /// `WouldBlock` has no `raw_os_error()`.
 ///
+/// A path containing a NUL byte, at any position, resolves to an error of
+/// kind `InvalidInput` on both backends, as
+/// `std::os::unix::net::UnixStream::connect` does. A
+/// leading NUL does not select an abstract name; on Linux, use
+/// `connect_unix_abstract` for that. An empty path resolves to
+/// `InvalidInput` too.
+///
 /// ```ignore
 /// let conn = connect_unix(path).await?;
 /// let conn = connect_unix(path).timeout(Duration::from_millis(500)).await?;
@@ -829,7 +836,38 @@ pub fn connect(addr: SocketAddr) -> TcpConnect {
 /// Awaiting outside the ringline async executor panics.
 pub fn connect_unix(path: impl AsRef<std::path::Path>) -> UnixConnect {
     UnixConnect {
-        path: path.as_ref().to_path_buf(),
+        addr: crate::backend::UnixAddr::Path(path.as_ref().to_path_buf()),
+        timeout: None,
+    }
+}
+
+/// Begin an outbound connection to a Unix-domain socket bound to an abstract
+/// name (Linux only).
+///
+/// `name` is the bytes after the leading NUL, as
+/// `std::os::unix::net::SocketAddr::from_abstract_name` takes it, and may
+/// contain NUL bytes. No trailing NUL is added, so this reaches a listener
+/// that std, or [`RinglineBuilder::bind_unix_abstract`](crate::RinglineBuilder::bind_unix_abstract),
+/// bound to the same bytes. A name longer than 107 bytes resolves to an error
+/// of kind `InvalidInput`.
+///
+/// Everything else is as for [`connect_unix`]: the same
+/// [`timeout`](UnixConnect::timeout) and full-backlog handling, and the mio
+/// backend does not implement it. The connection's
+/// [`peer_addr`](crate::Connection::peer_addr) is
+/// [`PeerAddr::Unix`](crate::PeerAddr::Unix) with an empty path.
+///
+/// ```ignore
+/// let conn = connect_unix_abstract(b"my-server").await?;
+/// ```
+///
+/// # Panics
+///
+/// Awaiting outside the ringline async executor panics.
+#[cfg(target_os = "linux")]
+pub fn connect_unix_abstract(name: impl AsRef<[u8]>) -> UnixConnect {
+    UnixConnect {
+        addr: crate::backend::UnixAddr::Abstract(name.as_ref().to_vec()),
         timeout: None,
     }
 }
@@ -884,13 +922,14 @@ impl TcpConnect {
     }
 }
 
-/// Builder for an outbound Unix-domain connection, from [`connect_unix`].
+/// Builder for an outbound Unix-domain connection, from [`connect_unix`] or,
+/// on Linux, `connect_unix_abstract`.
 ///
 /// Nothing is submitted until the builder is awaited. There is no `tls` method;
 /// see [`connect_unix`].
 #[must_use = "a connect builder does nothing until awaited"]
 pub struct UnixConnect {
-    path: std::path::PathBuf,
+    addr: crate::backend::UnixAddr,
     timeout: Option<Duration>,
 }
 
@@ -931,7 +970,7 @@ impl std::future::IntoFuture for UnixConnect {
     fn into_future(self) -> ConnectFuture {
         ConnectFuture {
             state: ConnectState::Unsubmitted {
-                target: ConnectTarget::Unix { path: self.path },
+                target: ConnectTarget::Unix { addr: self.addr },
                 timeout: self.timeout,
             },
         }
@@ -945,7 +984,7 @@ enum ConnectTarget {
         server_name: Option<String>,
     },
     Unix {
-        path: std::path::PathBuf,
+        addr: crate::backend::UnixAddr,
     },
 }
 
@@ -4821,7 +4860,7 @@ impl ConnectFuture {
                 server_name: None,
                 ..
             } => ctx.start_connect(*addr, timeout),
-            ConnectTarget::Unix { path } => ctx.start_connect_unix(path.as_path(), timeout),
+            ConnectTarget::Unix { addr } => ctx.start_connect_unix(addr, timeout),
         }
         .map_err(connect_setup_error)?;
         // A plaintext connection receives directly into its accumulator. A

@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- On Linux, `RinglineBuilder::bind_unix_abstract(name)` adds a Unix-domain
+  listener bound to an abstract name, and `connect_unix_abstract(name)`
+  connects to one, with the same `timeout` builder as `connect_unix`.
+  `name` is the bytes after the leading NUL, as std's
+  `SocketAddr::from_abstract_name` takes it, with no trailing NUL added.
+  An abstract listener has no file, so nothing is probed or removed;
+  `Runtime::bound_addrs` reports `None` for it, as for a path listener. A
+  connection from `connect_unix_abstract` reports `PeerAddr::Unix` with an
+  empty path. `connect_unix_abstract` is not implemented on mio.
+
 - `ringline::supports(Capability) -> bool` reports whether this build's
   backend has a feature, so a caller can choose a code path, or skip a
   test, by the feature it needs rather than by comparing `backend()`
@@ -652,6 +662,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   atomic refcount operations per GET reply. No mio run has measured it.
 
 ### Changed
+
+- **Breaking:** `bind_unix` and `connect_unix` refuse a path containing a
+  NUL byte at any position, with `InvalidInput`, as std's
+  `UnixListener::bind` does. Before, a path such as `foo\0bar` bound or
+  connected at `foo`, and on Linux a path with a leading NUL bound or
+  connected to an abstract name, with a trailing NUL added to the name
+  that std's `SocketAddr::from_abstract_name` does not add. Use
+  `bind_unix_abstract` and `connect_unix_abstract` (see Added) for
+  abstract names. Both also refuse an empty path with `InvalidInput`;
+  before, on Linux, it bound or connected to the abstract name of zero
+  bytes. `connect_unix` on mio, which does not implement Unix connects,
+  now resolves `InvalidInput` for such a path, and for one too long,
+  before its "not implemented" error. To keep reaching a peer that runs an
+  earlier ringline and names an abstract socket with a leading NUL, pass
+  the name with a trailing NUL, e.g. `bind_unix_abstract(b"foo\0")` for
+  the earlier `bind_unix("\0foo")`.
 
 - **Breaking:** On io_uring, a UDP socket bound with `udp_bind_connected`
   now reserves 144 bytes of each `udp_recv_buffer` buffer for the receive

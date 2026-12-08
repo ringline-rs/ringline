@@ -1074,6 +1074,10 @@ impl Drop for Runtime {
 enum BindAddr {
     Tcp(SocketAddr),
     Unix(PathBuf),
+    /// An abstract name from `RinglineBuilder::bind_unix_abstract`: the bytes
+    /// after the leading NUL.
+    #[cfg(target_os = "linux")]
+    UnixAbstract(Vec<u8>),
     /// A socket from `RinglineBuilder::bind_fd`.
     Fd(OwnedFd),
 }
@@ -1083,6 +1087,8 @@ impl BindAddr {
         match self {
             BindAddr::Tcp(_) => false,
             BindAddr::Unix(_) => true,
+            #[cfg(target_os = "linux")]
+            BindAddr::UnixAbstract(_) => true,
             BindAddr::Fd(fd) => socket_family(fd.as_raw_fd()) == Some(crate::sys::AF_UNIX),
         }
     }
@@ -1442,10 +1448,42 @@ impl RinglineBuilder {
     /// process has since bound at the path is not removed. To replace a
     /// running server's socket, remove the file before `launch`. A path
     /// longer than `sun_path` allows (103 bytes on macOS, 107 on Linux) fails
-    /// with `InvalidInput`.
+    /// with `InvalidInput`, and so does a path containing a NUL byte at any
+    /// position, as `std::os::unix::net::UnixListener::bind` does. A leading
+    /// NUL does not select an abstract name; on Linux, use
+    /// `bind_unix_abstract` for that. An empty path fails with
+    /// `InvalidInput` too.
+    ///
+    /// [`Runtime::bound_addr_of`] reports `None` for a Unix listener.
     pub fn bind_unix(mut self, path: impl AsRef<Path>) -> Self {
         self.listeners.push(ListenerSpec {
             addr: BindAddr::Unix(path.as_ref().to_path_buf()),
+            tls: None,
+            defer_listen: false,
+        });
+        self
+    }
+
+    /// Add a Unix-domain socket listener bound to an abstract name (Linux
+    /// only). Accumulates like [`bind`](Self::bind).
+    ///
+    /// `name` is the bytes after the leading NUL, as
+    /// `std::os::unix::net::SocketAddr::from_abstract_name` takes it, and may
+    /// contain NUL bytes. No trailing NUL is added, so a client that passes
+    /// the same bytes to `from_abstract_name`, or to
+    /// [`connect_unix_abstract`](crate::connect_unix_abstract), reaches the
+    /// listener. A name longer than 107 bytes fails the launch with
+    /// `InvalidInput`.
+    ///
+    /// An abstract name has no file: nothing is probed or removed before the
+    /// bind or at shutdown. A name another socket holds fails the launch with
+    /// `AddrInUse`, and the name is released when the listener's socket
+    /// closes. [`Runtime::bound_addr_of`] reports `None`, as for
+    /// [`bind_unix`](Self::bind_unix).
+    #[cfg(target_os = "linux")]
+    pub fn bind_unix_abstract(mut self, name: impl AsRef<[u8]>) -> Self {
+        self.listeners.push(ListenerSpec {
+            addr: BindAddr::UnixAbstract(name.as_ref().to_vec()),
             tls: None,
             defer_listen: false,
         });
@@ -2374,6 +2412,10 @@ impl RinglineBuilder {
                     (BindAddr::Unix(path), _) => {
                         create_unix_listener(&path).map(|sockets| (sockets, None))
                     }
+                    #[cfg(target_os = "linux")]
+                    (BindAddr::UnixAbstract(name), _) => {
+                        create_unix_abstract_listener(&name).map(|sockets| (sockets, None))
+                    }
                     // Checked by `validate_listeners`. A socket received from
                     // systemd may not be close-on-exec.
                     (BindAddr::Fd(fd), _) => {
@@ -3019,6 +3061,28 @@ fn create_unix_listener(path: &Path) -> Result<Arc<ListenerSockets>, crate::erro
         Ok(ListenerSockets::new_unix(fd, path.to_path_buf(), file_id))
     }
     #[cfg(not(unix))]
+    Ok(ListenerSockets::new(vec![fd]))
+}
+
+/// Create a Unix domain socket listener bound to the abstract name `name`
+/// (the bytes after the leading NUL). There is no file, so nothing is probed
+/// before the bind and nothing is recorded for shutdown to remove.
+#[cfg(target_os = "linux")]
+fn create_unix_abstract_listener(name: &[u8]) -> Result<Arc<ListenerSockets>, crate::error::Error> {
+    let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let addr_len = crate::backend::sockaddr::unix_abstract_to_sockaddr(name, &mut storage)
+        .map_err(crate::error::Error::Io)?;
+    let fd = stream_socket(crate::sys::AF_UNIX).map_err(crate::error::Error::Io)?;
+    let ret = unsafe {
+        libc::bind(
+            fd.as_raw_fd(),
+            &storage as *const _ as *const libc::sockaddr,
+            addr_len,
+        )
+    };
+    if ret < 0 {
+        return Err(crate::error::Error::Io(io::Error::last_os_error()));
+    }
     Ok(ListenerSockets::new(vec![fd]))
 }
 

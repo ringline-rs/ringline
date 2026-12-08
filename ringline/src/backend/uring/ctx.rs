@@ -19,6 +19,8 @@ pub(crate) struct DriverCtx<'a> {
     pub(crate) send_slab: &'a mut InFlightSendSlab,
     /// Pre-allocated sockaddr storage for outbound connect SQEs.
     pub(crate) connect_addrs: &'a mut Vec<libc::sockaddr_storage>,
+    /// The length of each `connect_addrs` entry (`Driver::connect_addr_lens`).
+    pub(crate) connect_addr_lens: &'a mut Vec<libc::socklen_t>,
     /// Guard sends below this total length fall back to copy (0 = always ZC).
     pub(crate) send_zc_threshold: u32,
     /// Which guard-only sends whose guards all lie in one registered region
@@ -497,7 +499,8 @@ impl<'a> DriverCtx<'a> {
         // `connect_addrs[conn_index]` stays untouched until the slot is
         // released, which happens only after the Connect SQE has been
         // submitted; the kernel copies the address at submission (Domain
-        // Invariant 1).
+        // Invariant 1). A retry pushes it again with this length.
+        self.connect_addr_lens[conn_index as usize] = addrlen;
         let Err(e) = self.ring.submit_connect(
             conn_index,
             generation,
@@ -1360,12 +1363,13 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
     /// A refused push is handled as in `start_connect`.
     fn start_connect_unix(
         &mut self,
-        path: &std::path::Path,
+        target: &crate::backend::UnixAddr,
         timeout: Option<std::time::Duration>,
     ) -> Result<ConnId, crate::error::Error> {
-        // Reject a path that does not fit before taking a slot.
+        // Reject an address that does not fit before taking a slot.
         let mut addr: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
-        let addrlen = crate::backend::unix_path_to_sockaddr(path, &mut addr)
+        let addrlen = target
+            .to_sockaddr(&mut addr)
             .map_err(crate::error::Error::Io)?;
 
         let conn_index = self
@@ -1377,7 +1381,7 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
 
         // Store peer address.
         if let Some(cs) = self.core.connections.get_mut(conn_index) {
-            cs.peer_addr = Some(crate::connection::PeerAddr::Unix(path.to_path_buf()));
+            cs.peer_addr = Some(target.peer_addr());
         }
 
         // Create AF_UNIX socket.
