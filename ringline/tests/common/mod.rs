@@ -15,9 +15,11 @@ use std::time::{Duration, Instant};
 /// A bound socket that never listens does not work here: macOS drops a SYN
 /// to it instead of refusing, so the connect times out.
 ///
-/// The client end is bound to `127.0.0.1:0` before it connects. Binding the
-/// client end reserves the port, so no later connect can choose it as a
-/// source port and connect to itself (TCP simultaneous open).
+/// The client end is bound to `127.0.0.1:0` before it connects. Before #990
+/// it was not, and a connect to this port chose the port itself as its
+/// source and connected to itself (TCP simultaneous open; CI run
+/// 44762364482), so `async_outbound_connect_refused` saw a connection
+/// instead of an error.
 pub fn refusing_port() -> ((TcpStream, TcpStream), u16) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let client = bound_connect(listener.local_addr().unwrap());

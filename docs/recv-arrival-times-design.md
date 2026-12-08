@@ -377,8 +377,8 @@ The receipt clock comes from a packet capture on the client host:
 sequence number and payload length. A segment's sequence number is that of
 its first byte (RFC 793), so the byte offset it ends at is its sequence
 number plus its payload length, less ISN + 1, where ISN is the connection's
-initial sequence number. The capture filters on the server port, and connections are keyed by
-4-tuple and lifetime, since a 4-tuple can be reused. The capture's clock is
+initial sequence number. The capture filters on the server port, and
+connections are keyed by 4-tuple and lifetime, since a 4-tuple can be reused. The capture's clock is
 `CLOCK_REALTIME`, so the build logs a pair of `CLOCK_MONOTONIC` and
 `CLOCK_REALTIME` readings at the start of the run and another at the end,
 to convert between them and to detect an NTP slew during the run.

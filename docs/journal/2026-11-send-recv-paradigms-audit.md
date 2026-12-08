@@ -1301,9 +1301,9 @@ The code path is real; the trigger was not produced.
 
   Fixed in #1052 (2026-12-03, after the f03eb85d reconciliation). A
   `MSG_PEEK | MSG_DONTWAIT` receive with nothing queued completes with
-  `-EAGAIN` instead of waiting (recv(2)), and io_uring completes the peek that way instead of
-  polling (from reading kernel source before the owner's 2026-12-07 rule; not
-  verified by measurement). A hangup poll still fires with nothing to peek in
+  `-EAGAIN` instead of waiting (recv(2)), and io_uring completes the peek
+  that way instead of polling (from reading kernel source before the owner's
+  2026-12-07 rule; not verified by measurement). A hangup poll still fires with nothing to peek in
   two ways: `EPOLLERR` is reported while the socket's error queue is non-empty
   (`IP_RECVERR` ICMP reports, TX timestamps), which a receive without
   `MSG_ERRQUEUE` does not read; and a send can take the pending socket error
@@ -1327,8 +1327,8 @@ The code path is real; the trigger was not produced.
   clippy is clean, and the first test fails with the re-arm removed (M1) and
   with the deferral removed (M2). Experiment
   01a23f08-d5c8-7193-2613-3f97b14b60e3 at the PR head (ccbff397) also ran
-  every ringline integration test: all pass, and M1–M4 each fail their test. -
-  **PL2** `handle_recv_msg_udp` returns on `result <= 0`
+  every ringline integration test: all pass, and M1–M4 each fail their test.
+- **PL2** `handle_recv_msg_udp` returns on `result <= 0`
   (`uring/event_loop.rs:4040–4047`) without returning a selected buffer. A
   unit test dispatching `-EINVAL` with `IORING_CQE_F_BUFFER` and bid 3 leaves
   `udp_pending_replenish` empty; the same CQE under `RecvUdp` queues `(0, 3)`.

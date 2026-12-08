@@ -3612,12 +3612,12 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         }
 
         // Count a pending notification exactly when the kernel says one is
-        // coming: IORING_CQE_F_MORE on the main CQE. It is set on error and on
-        // a zero result too: a late notification after such a result caused
-        // #487's notification-underflow panic, when keying on `result > 0`
-        // had released the entry early and the notification then decremented
-        // whichever send reused it. Without F_MORE no notification follows,
-        // and counting one would leak the entry.
+        // coming: IORING_CQE_F_MORE on the main CQE. Keying on `result > 0`
+        // released the entry when the main CQE failed or returned 0 and still
+        // had F_MORE set; a late notification then decremented whichever send
+        // reused it (#487's notification-underflow panic, fixed by #488).
+        // Without F_MORE no notification follows, and counting one would leak
+        // the entry.
         if cqueue::more(flags) {
             self.driver.send_slab.inc_pending_notifs(slab_idx);
         }
@@ -4155,7 +4155,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             // A multishot `recvmsg` result counts the header length, so an
             // empty datagram does not complete with 0
             // (`udp_echo_zero_byte_datagram` in `tests/udp.rs` receives one;
-            // docs/journal/2026-11-send-recv-paradigms-audit.md, PL1). An
+            // docs/journal/2026-11-send-recv-paradigms-audit.md, PL2). An
             // error completion is not expected to carry a buffer (not
             // verified on every kernel). A buffer reported anyway is returned
             // here, so that no completion can shrink the socket's ring.
@@ -10004,9 +10004,10 @@ mod tests {
     const CQE_F_NOTIF: u32 = 1 << 3; // IORING_CQE_F_NOTIF
 
     /// A ZC notification follows whenever the main CQE carries
-    /// `IORING_CQE_F_MORE`, on error and on a zero result too: a late
-    /// notification after such a result caused #487's notification-underflow
-    /// panic. The entry must stay in use until that notification arrives.
+    /// `IORING_CQE_F_MORE`, whatever its result. Releasing the entry on a
+    /// failed main CQE let a late notification decrement whichever send reused
+    /// it (#487's notification-underflow panic, fixed by #488). The entry must
+    /// stay in use until that notification arrives.
     #[test]
     fn handle_send_msg_zc_error_with_f_more_waits_for_its_notification() {
         for result in [-libc::ECONNRESET, 0] {
