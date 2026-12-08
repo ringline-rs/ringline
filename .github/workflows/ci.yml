@@ -443,19 +443,18 @@ jobs:
               sleep 1
             done ) > "$RUNNER_TEMP/memsample.log" 2>&1 &
           test "$(cargo run --locked -q -p ringline-bench --bin bench-server -- --print-backend)" = portable-io_uring
-          # On SystemsLab guests running these commands (16 GiB, kernel 7.0),
-          # the portable driver's tests failed ring setup with ENOMEM after a
-          # build, with MemAvailable over 14 GiB, the page cache holding most
-          # of memory and no free 4 MiB block; each ring at the default sizes
-          # (CQ 65536) took one such block. So each selection is built first,
-          # then the page cache is written back and dropped and memory
-          # compacted, then the tests run: 0 failures in 9 loops, against 6
-          # in 14 without (experiments/uring-backend-enomem-dropcache.toml).
+          # A ring at the default sizes (CQ 65536) took one free 4 MiB block
+          # on 16 GiB SystemsLab guests running these commands (kernel 7.0).
+          # After a build the page cache left none free, and ring setup failed
+          # with ENOMEM while MemAvailable was over 14 GiB. So each selection
+          # is built first, then the page cache is written back and dropped
+          # and memory compacted, then the tests run
+          # (experiments/uring-backend-enomem-dropcache.toml).
           free_blocks() {
             sync
             echo 3 | sudo tee /proc/sys/vm/drop_caches > /dev/null
             echo 1 | sudo tee /proc/sys/vm/compact_memory > /dev/null
-            grep Normal /proc/buddyinfo
+            grep Normal /proc/buddyinfo || cat /proc/buddyinfo
           }
           cargo nextest run --locked --workspace --profile ci --no-run
           free_blocks
@@ -493,8 +492,8 @@ jobs:
           done
           echo "=== kernel ring buffer ==="
           (sudo dmesg | tail -60) 2>/dev/null || true
-          echo "=== samples taken during the tests (last 400 lines) ==="
-          tail -400 "$RUNNER_TEMP/memsample.log" 2>/dev/null || echo "no samples"
+          echo "=== samples taken during the tests ==="
+          cat "$RUNNER_TEMP/memsample.log" 2>/dev/null || echo "no samples"
 
   test-macos:
     name: Test (macOS)
