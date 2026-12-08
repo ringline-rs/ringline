@@ -2001,9 +2001,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `EPIPE` (`BrokenPipe`), and `is_alive()` is false from the reset on. The
   connection closes when the task drops it. A reset that arrives after the
   runtime has read the peer's end (its FIN, or a close_notify) is not seen
-  by a receive: the next send reports it and closes the connection, and
-  plaintext the task has not read by the time the close completes is still
-  lost. Under mio's poll selector (Hermit without `ringkern-backend`) a reset
+  by a receive, and the next send reports it. That send closed the
+  connection, and plaintext the task had not read by the time the close
+  completed was lost. Now it shuts the write half in the same way and the
+  connection stays open, `is_alive()` turns false, and the task reads the
+  plaintext and then `0`, the end it had before the reset. Under mio's poll selector (Hermit without `ringkern-backend`) a reset
   behind TLS records nothing has read is seen only when a read or a send
   reaches it, and a send that reaches it first closes the connection with
   those records never decrypted.

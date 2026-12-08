@@ -2734,9 +2734,12 @@ impl Connection {
     /// and the TLS records still in the socket are never decrypted.
     /// After the runtime has read the peer's end (its FIN, or a
     /// close_notify), it arms no receive for the socket; a reset that arrives
-    /// then is reported by the next send, which closes the connection, on TLS
-    /// too: plaintext no task has read by the time the close completes is
-    /// then lost.
+    /// then is reported by the next send. On a plaintext connection, or a TLS
+    /// connection with no plaintext left unread, that send closes the
+    /// connection. On a TLS connection with plaintext no task has read, it
+    /// shuts the write half as above and this returns `false`; the
+    /// connection stays open, and the task reads the plaintext and then `0`,
+    /// the end it had before the reset.
     ///
     /// A client deciding whether to reuse a connection checks both:
     /// `is_alive() && !peer_closed()`.
