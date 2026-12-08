@@ -463,9 +463,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             // iteration, so a timer armed in this iteration bounds this wait.
             //
             // A zero bound (a deadline has passed) takes the non-blocking
-            // enter: the kernel would arm a timer and schedule even for a
-            // timeout already past (from reading kernel source before the
-            // owner's 2026-12-07 rule; not verified by measurement).
+            // enter: there is nothing to wait for.
             if self.may_block() {
                 match self.wait_bound() {
                     Some(bound) if bound.is_zero() => {
@@ -3615,11 +3613,11 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
 
         // Count a pending notification exactly when the kernel says one is
         // coming: IORING_CQE_F_MORE on the main CQE. It is set on error and on
-        // a zero result too (from reading kernel source before the owner's
-        // 2026-12-07 rule; #487 is the bug it caused), so keying on
-        // `result > 0` released the entry early, and the late notification
-        // then decremented whichever send reused it (#487). Without F_MORE no
-        // notification follows, and counting one would leak the entry.
+        // a zero result too: a late notification after such a result caused
+        // #487's notification-underflow panic, when keying on `result > 0`
+        // had released the entry early and the notification then decremented
+        // whichever send reused it. Without F_MORE no notification follows,
+        // and counting one would leak the entry.
         if cqueue::more(flags) {
             self.driver.send_slab.inc_pending_notifs(slab_idx);
         }
@@ -4154,12 +4152,13 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         }
 
         if result <= 0 {
-            // A multishot `recvmsg` never completes with 0: a datagram,
-            // empty or not, completes with the header length added.
-            // An error completion is not expected to carry a buffer (not
-            // verified on every kernel). A buffer reported
-            // anyway is returned here, so that no completion can shrink the
-            // socket's ring.
+            // A multishot `recvmsg` result counts the header length, so an
+            // empty datagram does not complete with 0
+            // (`udp_echo_zero_byte_datagram` in `tests/udp.rs` receives one;
+            // docs/journal/2026-11-send-recv-paradigms-audit.md, PL1). An
+            // error completion is not expected to carry a buffer (not
+            // verified on every kernel). A buffer reported anyway is returned
+            // here, so that no completion can shrink the socket's ring.
             if let Some(bid) = cqueue::buffer_select(flags) {
                 self.driver.udp_provided_bufs[idx].on_handout();
                 self.driver.udp_pending_replenish.push((udp_index, bid));
@@ -10004,10 +10003,10 @@ mod tests {
     const CQE_F_MORE: u32 = 1 << 1; // IORING_CQE_F_MORE
     const CQE_F_NOTIF: u32 = 1 << 3; // IORING_CQE_F_NOTIF
 
-    /// The kernel posts a ZC notification whenever the main CQE carries
-    /// `IORING_CQE_F_MORE` -- including on error and on a zero result (from
-    /// reading kernel source before the owner's 2026-12-07 rule). The entry
-    /// must stay in use until that notification arrives.
+    /// A ZC notification follows whenever the main CQE carries
+    /// `IORING_CQE_F_MORE`, on error and on a zero result too: a late
+    /// notification after such a result caused #487's notification-underflow
+    /// panic. The entry must stay in use until that notification arrives.
     #[test]
     fn handle_send_msg_zc_error_with_f_more_waits_for_its_notification() {
         for result in [-libc::ECONNRESET, 0] {

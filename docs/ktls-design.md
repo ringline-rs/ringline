@@ -140,20 +140,25 @@ ringline's own `STREAM_SEND_FLAGS` cannot be used verbatim. On hv01, at 1 KiB /
 What ran was **not** the allocation counter and cold-payload control specified
 above. It was better, and the swap is worth recording as method: instead of
 *inferring* from userspace whether a copy happened, the probe **attached ftrace
-kprobes to the kernel functions that decide it** — the one that pins the
-caller's pages (the pinned-pages path), the one that copies them (the copy
-path), the kTLS sendmsg entry, the generic socket sendmsg and the io_uring
-zero-copy send entry — and counted calls and return values directly.
+kprobes to five kernel functions** — `sk_msg_zerocopy_from_iter`,
+`sk_msg_memcopy_from_iter`, `tls_sw_sendmsg`, `sock_sendmsg` and
+`io_send_zc`, the probe targets runs `01a07207-…` and `01a0720b-…` recorded
+— and counted calls and return values directly. In this document "the
+pinned-pages path" means calls to `sk_msg_zerocopy_from_iter` and "the copy
+path" calls to `sk_msg_memcopy_from_iter`. That the first hangs the caller's
+pages off the record and the second copies the plaintext into the kernel is
+from reading kernel source before the owner's 2026-12-07 rule; not verified
+by measurement.
 
 An allocation counter can only say "userspace allocated less". A kretprobe on
-the pinned-pages function says *which kernel branch executed*, which is the
+`sk_msg_zerocopy_from_iter` says *which kernel branch executed*, which is the
 actual question. Where a cheaper direct observation of the mechanism exists,
 prefer it to a proxy — the previous effort's proxy was a timing table, and it
 took an allocation counter to overturn it.
 
 The kprobe targets were chosen by reading kernel source. The owner's
 2026-12-07 rule excludes that for new work, so later measurements use
-`/proc/net/tls_stat`, documented tracepoints or userspace counts instead.
+`/proc/net/tls_stat` or userspace counts instead.
 G0's counts stand as measured.
 
 Results (experiment `01a07207-0da5-714b-fcce-7e5bb5898f50`, hv02, Linux
@@ -167,16 +172,16 @@ Results (experiment `01a07207-0da5-714b-fcce-7e5bb5898f50`, hv02, Linux
 | io_uring `SEND` + `IOSQE_ASYNC` | 50 | — | 200 | 800 |
 | idle control | 0 | | | |
 
-Those are call counts of the pinned-pages function. Reading them:
+Those are `sk_msg_zerocopy_from_iter` call counts. Reading them:
 
 - **Every count is exactly `iters × ceil(size / 16 KiB)`** — one call per TLS
   record, no more, no fewer, and summed `bytes` matches the payload exactly.
-- **The copy-path probe produced no `COUNT` row in any arm**: the copy
+- **`sk_msg_memcopy_from_iter` produced no `COUNT` row in any arm**: the copy
   path was never entered.
 - **Every kretprobe returned 0** (`g0zcr ... bytes=0`, i.e. the summed return
   value). A non-zero return sends the kernel to the copy
-  path (from kernel source, unverified by a run); the copy-path probe never
-  fired.
+  path (from reading kernel source before the owner's 2026-12-07 rule; not
+  verified by measurement); `sk_msg_memcopy_from_iter` was never called.
 - **The `IOSQE_ASYNC` arm is the one that matters most.** The doubt recorded in
   the original `[U-1]` was that pinning the caller's pages needs the
   submitting task's `mm`, and io-wq offload might run elsewhere. Forcing every send onto
@@ -236,7 +241,7 @@ Those are call counts of the pinned-pages function. Reading them:
   decision ([`send-completion-design.md`](send-completion-design.md) §2), and
   it is **now quantified** [P-24]: under a 64 KiB `SO_SNDBUF` with a slow
   reader, **20 logical 256 KiB sends cost 74 SQEs — 54 of them short sends**,
-  with the kTLS sendmsg entered 127 times. That is the cost G2 has to absorb,
+  with `tls_sw_sendmsg` entered 127 times. That is the cost G2 has to absorb,
   and it lands on exactly the backpressured connections `MSG_WAITALL` was
   introduced to help. **This is now the leading NO-GO candidate**, because it
   is a measured cost on the same axis as the measured win.
@@ -277,10 +282,11 @@ only a probe or trace counts as measurement.
 | P-18 | The unbuffered engine's rustls connection is in a **consumable owned position** | **Verified** | `TlsTable.conns: Vec<Option<TlsConn>>` (`tls/mod.rs:244`) → `TlsConn.conn: TlsConnKind` (`:224`) → `TlsConnKind::Unbuffered(UnbufferedConn)` (`:123`) → `UnbufferedConn.kind: UnbufferedKind` (`unbuffered/mod.rs:129`) → the rustls type. No `Rc`/`Arc`/pin/slab indirection. Only the *accessors* are `&mut`-only |
 | P-19 | **kTLS rejects `MSG_WAITALL` outright.** The kTLS software and device sends fail any flag outside a small allow-list with `-EOPNOTSUPP`, and ringline sets `MSG_WAITALL` on every stream send | **Measured on hv01; allow-list from kernel source, unverified** | Probe on hv01: `IORING_OP_SEND` with `MSG_WAITALL` on a kTLS fixed descriptor returned **-95 (`EOPNOTSUPP`)**. ringline: `STREAM_SEND_FLAGS = libc::MSG_WAITALL` (`ringline/src/completion.rs:1-10`), used by every stream send builder. The allow-list (`MSG_MORE`, `MSG_DONTWAIT`, `MSG_NOSIGNAL`, `MSG_EOR` and others) is from kernel source at v6.12 and v6.17, read before the owner's 2026-12-07 rule; the device offload send is narrower still on the same reading |
 | P-20 | kTLS keys can be installed on an io_uring **fixed** descriptor | **Measured on hv01** | Probe: `IORING_OP_URING_CMD/SOCKET_URING_OP_SETSOCKOPT set SOL_TCP/TCP_ULP="tls" on a FIXED descriptor (res=0)` and `SetSockOpt(SOL_TLS, TLS_TX, aes-128-gcm) accepted on a FIXED descriptor (res=0)`. Confirms P-11 end to end. Experiment `01a07047-d6c4-719f-645b-f9e926bcc2b0` |
-| P-21 | **io_uring `SEND` on a kTLS socket takes the pinned-pages path, always — including on a fixed descriptor and under forced io-wq offload.** *(Was `[U-1]`, the document's largest unverified premise.)* | **MEASURED** | ftrace kprobes, experiment `01a07207-0da5-714b-fcce-7e5bb5898f50`, hv02, Linux 6.12.74. The pinned-pages function was called exactly `iters × ceil(size / 16 KiB)` times in every mode (`send(2)`, io_uring raw fd, io_uring **fixed** fd, io_uring + `IOSQE_ASYNC`); the copy function was **never called**; every kretprobe returned 0, so the fallback to the copy path never fired; `total_overrun=0`; `/proc/net/tls_stat` `TlsTxSw 0→15`, `TlsTxDevice 0`. The `IOSQE_ASYNC` arm specifically retires the `mm`-context doubt |
-| P-22 | **`SEND_ZC` / `SENDMSG_ZC` on a kTLS socket is structurally impossible, not merely unsupported.** *(Was `[U-2]`.)* | **Measured; mechanism from kernel source, unverified** | Measured (`01a0720b-...`): kTLS `SEND_ZC` → `-95` with the io_uring zero-copy send entry probed and entered and the generic socket sendmsg never reached; a **plain-TCP control arm, same binary, same opcode, succeeded 3/3** with notification CQEs. Attributable, not inferred. From kernel source, read before the owner's 2026-12-07 rule: attaching any ULP clears the socket's zero-copy-support flag, and both zero-copy send opcodes refuse on it |
+| P-21 | **io_uring `SEND` on a kTLS socket takes the pinned-pages path, always — including on a fixed descriptor and under forced io-wq offload.** *(Was `[U-1]`, the document's largest unverified premise.)* | **MEASURED** | ftrace kprobes, experiment `01a07207-0da5-714b-fcce-7e5bb5898f50`, hv02, Linux 6.12.74. `sk_msg_zerocopy_from_iter` was called exactly `iters × ceil(size / 16 KiB)` times in every mode (`send(2)`, io_uring raw fd, io_uring **fixed** fd, io_uring + `IOSQE_ASYNC`); `sk_msg_memcopy_from_iter` was **never called**; every kretprobe returned 0, so the fallback to the copy path never fired (that a non-zero return falls back is from kernel source, read before the owner's 2026-12-07 rule); `total_overrun=0`; `/proc/net/tls_stat` `TlsTxSw 0→15`, `TlsTxDevice 0`. The `IOSQE_ASYNC` arm specifically retires the `mm`-context doubt |
+| P-22 | **`SEND_ZC` / `SENDMSG_ZC` on a kTLS socket is structurally impossible, not merely unsupported.** *(Was `[U-2]`.)* | **Measured; mechanism from kernel source, unverified** | Measured (`01a0720b-...`): kTLS `SEND_ZC` → `-95` with `io_send_zc` probed and entered and `sock_sendmsg` never reached; a **plain-TCP control arm, same binary, same opcode, succeeded 3/3** with notification CQEs. Attributable, not inferred. From kernel source, read before the owner's 2026-12-07 rule: attaching any ULP clears the socket's zero-copy-support flag, and both zero-copy send opcodes refuse on it |
 | P-23 | A plain `IORING_OP_SEND` (no flags) on a kTLS **fixed** descriptor round-trips correctly | **Measured** | `01a07207-...` and `01a0720b-...`: every arm reports `rx_bytes == sent` with `rx_corrupt_reads=0` (e.g. `uring-fixed size=65536 iters=20 sqes=20 sent=1310720 rx_bytes=1310720 short_sends=0`) |
-| P-24 | The `MSG_WAITALL` loss [P-19] has a measured cost under backpressure | **Measured** | `01a0720b-...`, `mode=backpressure`: 64 KiB `SO_SNDBUF`, slow reader, 20 logical 256 KiB sends → `sqes=74 short_sends=54`, the kTLS sendmsg entered 127 times, first CQEs `[131072, 16384, 98304, 16384]`. The pinned-pages path held throughout (320 calls, all returns 0), so this is purely resubmit overhead, not a copy regression |
+| P-24 | The `MSG_WAITALL` loss [P-19] has a measured cost under backpressure | **Measured** | `01a0720b-...`, `mode=backpressure`: 64 KiB `SO_SNDBUF`, slow reader, 20 logical 256 KiB sends → `sqes=74 short_sends=54`, `tls_sw_sendmsg` entered 127 times, first CQEs `[131072, 16384, 98304, 16384]`. The pinned-pages path held throughout (320 `sk_msg_zerocopy_from_iter` calls, all
+returns 0), so this is purely resubmit overhead, not a copy regression |
 | U-3 | The cost of a copy at 400/800 GbE | **UNVERIFIED, and out of reach** | Inherited verbatim from `tls-unbuffered-design.md:122-133`. The one number this project has is ~3.2 GiB/s/core on 200 GbE Graviton4. Do not extrapolate it into a core count |
 | U-4 | Whether kTLS helps or hurts at ringline's *actual* payload sizes | **UNVERIFIED** | Every effect described here scales with payload. ringline's shipped benchmarks are dominated by 64 B–1 KiB ops, where per-syscall and per-record overhead dominate copies. G2 exists because of this |
 | U-5 | Whether G0's result reproduces on the **6.12.90** target kernel | **UNVERIFIED — different host, different point release** | G0 ran on **hv02**, Linux **6.12.74**, because hv01 has been stuck `busy` with no scheduled job for ~8 h. hv01 is 6.12.90. Same series and the v6.12 source read throughout this document is identical for every function cited, so the result is expected to hold — but the exact-host cross-check has not been done, and "expected to hold" is this register's phrase for unverified. Rerun `experiments/` G0 on `z2.baremetal` when hv01 frees |
@@ -364,12 +370,13 @@ runs in a different `mm` context than the submitting task.
 
 G0 settled it by attaching kprobes to the branch itself rather than inferring
 from userspace. In every mode — `send(2)`, io_uring `SEND` on a raw fd, on a
-**fixed** fd, and with `IOSQE_ASYNC` forcing io-wq — the pinned-pages function
-was called exactly `iters × ceil(size / 16 KiB)` times, the copy function was
-**never called**, and every return was 0, so the fallback to the copy path
-never fired. The `IOSQE_ASYNC` arm retires the
-`mm` doubt directly: io-wq workers are threads of the submitting process and
-share its address space, and forcing offload changed nothing.
+**fixed** fd, and with `IOSQE_ASYNC` forcing io-wq —
+`sk_msg_zerocopy_from_iter` was called exactly `iters × ceil(size / 16 KiB)`
+times, `sk_msg_memcopy_from_iter` was **never called**, and every return was
+0, so the fallback to the copy path never fired. The `IOSQE_ASYNC` arm
+retires the `mm` doubt directly: io-wq workers are threads of the
+submitting process and share its address space, and forcing offload changed
+nothing.
 
 **So the send-path count above is a measurement, not a prediction.** The
 discipline that produced it is worth keeping: where a direct observation of the
@@ -669,9 +676,11 @@ Under kTLS:
   zero-copy, since the kernel takes plaintext.
 
   **The route is now known, and it is not the obvious one.** `SendMsgZc` — what
-  ringline uses for guards today — is *structurally unavailable* on a kTLS
-  socket: a kTLS socket refused zero-copy sends: `SEND_ZC` returned `-95`
-  against a plain-TCP control that succeeded [P-22]. But it is also unnecessary,
+  ringline uses for guards today — is unavailable on a kTLS socket: `SEND_ZC`
+  returned `-95` against a plain-TCP control that succeeded [P-22]; that
+  `SENDMSG_ZC` is refused the same way is from reading kernel source before
+  the owner's 2026-12-07 rule; not verified by measurement. But it is also
+  unnecessary,
   because ordinary `IORING_OP_SEND` already pins the caller's pages [P-21]. So a
   guarded send under kTLS is a **plain `Send` from the guard's memory, with the
   guard held until the CQE** — the same lifetime rule Domain Invariant 1 already
@@ -777,9 +786,10 @@ what a "logical send" means on the wire.
 **The cost is now measured, and it is not small** [P-24]. Under a 64 KiB
 `SO_SNDBUF` with a deliberately slow reader (experiment
 `01a0720b-b6ad-7169-1266-9ffa39288117`, `mode=backpressure`), **20 logical
-256 KiB sends cost 74 SQEs, 54 of them short sends**, with the kTLS sendmsg
+256 KiB sends cost 74 SQEs, 54 of them short sends**, with `tls_sw_sendmsg`
 entered 127 times and first CQEs of `[131072, 16384, 98304, 16384]`. The
-pinned-pages path held throughout (320 calls, all returns 0), so this is pure
+pinned-pages path held throughout (320 `sk_msg_zerocopy_from_iter` calls, all
+returns 0), so this is pure
 resubmit overhead — not a copy regression, and not something the copy win
 offsets automatically.
 
@@ -882,12 +892,11 @@ quoted as a result:**
    visible at 64 B. This is now the largest open question on the win side.
 3. **The entire receive-path analysis.** The receive-side direct-decrypt
    decision was never traced; `TLS_RX_EXPECT_NO_PAD` was shown only to be
-   *accepted* [P-16], not to change the copy count. `/proc/net/tls_stat`,
-   documented tracepoints, or a copy count measured from userspace (cycles and
-   cache misses per received byte, `TLS_RX_EXPECT_NO_PAD` on and off) would
-   settle it without the send side's kprobes, whose targets were named from
-   kernel source and which the owner's 2026-12-07 rule excludes. It has not been
-   done.
+   *accepted* [P-16], not to change the copy count. `/proc/net/tls_stat` and
+   a copy count measured from userspace (cycles and cache misses per received
+   byte, `TLS_RX_EXPECT_NO_PAD` on and off) would bound it without the send
+   side's kprobes, whose targets were named from kernel source and which the
+   owner's 2026-12-07 rule excludes. It has not been done.
 4. **[U-5] Whether G0 reproduces on the 6.12.90 target.** G0 ran on **hv02**,
    Linux **6.12.74** — not hv01's 6.12.90 — because hv01 has been stuck `busy`
    with no scheduled job for ~8 h. Same series, and the kernel source read

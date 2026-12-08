@@ -721,8 +721,10 @@ fn next_completion(
 /// queued and unsent, so a send that follows stays in the write queue.
 /// Returns the sending socket and the receiving one.
 ///
-/// The receive buffer is 64 KiB; a much smaller one could split the probe's
-/// 4 KiB send into several segments (not verified).
+/// The receive buffer is 64 KiB. A much smaller one could split the probe's
+/// 4 KiB send into several segments: Experiment D's calibration recorded an
+/// MSS of 2,048 for a peer with a 4 KiB receive window
+/// (docs/journal/2026-11-send-admission-d.md).
 fn stuck_connection() -> Result<(OwnedFd, OwnedFd), String> {
     let err = |what: &str| {
         format!(

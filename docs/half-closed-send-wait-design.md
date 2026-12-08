@@ -182,16 +182,16 @@ return `-EAGAIN`, and the poll stayed silent. The bytes queued in the send
 buffer (`SO_MEMINFO`) fell from 136,192 to 120,448 after the socket filled,
 with `SO_SNDBUF` 131,072, so 10,624 bytes of the buffer were free and a send
 took data. The socket did not poll writable at that point. The next send
-returned `-EAGAIN`, and `POLLOUT` arrived when the reader drained.
-`SO_MEMINFO` showed 10,624 bytes free against 120,448 queued, less than half
-the bytes queued. Taking `POLLOUT` to need free space of at least half the
-bytes queued (from kernel source, not measured), that explains the silence
-without a lost edge. What freed the 15,744 bytes was not observed; the FIN's
-ACK is the likely source.
+returned `-EAGAIN`, and `POLLOUT` arrived when the reader drained. The
+10,624 bytes free were less than half the 120,448 queued. Taking `POLLOUT` to
+need free space of at least half the bytes queued (from reading kernel source
+before the owner's 2026-12-07 rule; not verified by measurement), that
+explains the silence without a lost edge. What freed the 15,744 bytes was not
+observed; the FIN's ACK is the likely source.
 
-So a send can have room while the socket does not poll writable. Step 4 waits in that
-state, the room stays unused until the reader frees enough to reach the threshold, and
-the wait ends when it does.
+So a send can have room while the socket does not poll writable. Step 4
+waits in that state, the room stays unused until the reader frees enough to
+reach the threshold, and the wait ends when it does.
 
 ## Options not chosen
 

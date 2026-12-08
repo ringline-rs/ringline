@@ -3109,10 +3109,10 @@ impl SendHalf {
     /// A server that sends a large reply in pieces awaits this before each
     /// piece, so that a piece takes send-pool slots only once its socket has
     /// room for it, and a peer that stops reading holds no slots for the
-    /// pieces it has not taken. On Linux, TCP reports `POLLOUT` once the
-    /// memory queued in the socket is at most two thirds of its send buffer,
-    /// so a piece whose bytes and per-segment overhead fit in a third of the
-    /// buffer goes into the socket whole.
+    /// pieces it has not taken. A piece of at most a third of the send buffer
+    /// ([`send_buffer_size`](Self::send_buffer_size)) is expected to go into
+    /// the socket whole once this resolves; `docs/send-admission-design.md`
+    /// says what that rests on and what was measured.
     ///
     /// Bytes this connection has queued and not yet handed to the socket
     /// come first: while sends are queued (on io_uring, behind the one in the
@@ -3185,9 +3185,8 @@ impl SendHalf {
     /// The socket's send buffer in bytes (`SO_SNDBUF`; on Linux the value the
     /// kernel reports, which grows with the connection while the kernel tunes
     /// it). A server that sends a large reply in pieces gated on
-    /// [`writable`](Self::writable) sizes each piece from it: on Linux a piece
-    /// whose bytes and per-segment overhead fit in a third of the buffer goes
-    /// into the socket whole once the gate opens.
+    /// [`writable`](Self::writable) sizes each piece from it, as described
+    /// there.
     ///
     /// On io_uring the socket is a fixed file, so this installs a real
     /// descriptor for it with `IORING_OP_FIXED_FD_INSTALL`, reads the option

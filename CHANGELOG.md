@@ -135,15 +135,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     whichever comes first. The kernel must take the flag on the send's
     opcode (`SEND_ZC` from Linux 6.0, `SENDMSG_ZC` from 6.15). It must also
     charge such a send to the socket's send buffer by the bytes sent:
-    from Linux 6.3, kernels without the fix charge a send from a huge page
-    by its offset in the page, which stalls the connection.
+    from Linux 6.3, kernels without the fix to this accounting charge a
+    send from a huge page by its offset in the page, which stalls the
+    connection.
     On those kernels sends from a region keep using plain iovecs, unless the
     region is in base pages only: private anonymous memory advised
     `MADV_NOHUGEPAGE` before it was first touched, with no huge page in it,
     as `/proc/self/smaps` shows at registration, while no multi-page folio
-    size below a PMD is set to `always`. Sends from such a region are
-    charged correctly on every kernel and use its buffer wherever the kernel
-    takes the flag and the probe's base-page result is `Enabled`.
+    size below a PMD is set to `always`. Sends from such a region were
+    charged correctly on every kernel the probe was run on, and use its
+    buffer wherever the kernel takes the flag and the probe's base-page
+    result is `Enabled`.
   - Each registration logs one line through the `log` crate saying whether
     the region's sends use its buffer, for which sends, and if not why (at
     `debug` when they do; when they do not, at `warn` for the first region

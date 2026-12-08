@@ -132,14 +132,16 @@ mechanism and can be verified by reading the code:
 > - The "Unbuffered" row is falsified: it is 2, not 1, and the "Today
 >   (buffered)" row misattributes the first copy — see the correction at the
 >   top of this document.
-> - **"kTLS, software" is better than 1, not equal to it.** `sendmsg` does
->   *not* copy the plaintext in: software kTLS pins the caller's pages and
->   encrypts from them into separate ciphertext pages. Measured on hv02
+> - **"kTLS, software" is better than 1, not equal to it.** Measured on hv02
 >   (Linux 6.12.74, experiment `01a07207-0da5-714b-fcce-7e5bb5898f50`;
->   `ktls-design.md` P-3 and P-21): the pinned-pages path was taken
->   `iters × ceil(size / 16 KiB)` times in every send mode, including on an
->   io_uring fixed descriptor and under forced `IOSQE_ASYNC` offload, and the
->   copy path was never entered.
+>   `ktls-design.md` P-3 and P-21): kprobes counted which branch each send
+>   took. `sk_msg_zerocopy_from_iter` was called `iters × ceil(size / 16 KiB)`
+>   times in every send mode, including on an io_uring fixed descriptor and
+>   under forced `IOSQE_ASYNC` offload, and `sk_msg_memcopy_from_iter` was
+>   never called. That the first branch pins the caller's pages and encrypts
+>   from them into separate ciphertext pages, so `sendmsg` does not copy the
+>   plaintext in, is from reading kernel source before the owner's 2026-12-07
+>   rule; not verified by measurement.
 > - **"kTLS + NIC offload (`TLS_HW`)" is not 0.** The ordinary `sendmsg` path
 >   of device offload copies the plaintext into the kernel; device offload
 >   removes the CPU *crypto*, not the copy (`ktls-design.md` P-6: from

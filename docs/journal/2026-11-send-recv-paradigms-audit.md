@@ -1299,39 +1299,42 @@ The code path is real; the trigger was not produced.
   does, the connection's FIN or reset is not seen until a reader parks
   (R7a).
 
-  Fixed in #1052 (2026-12-03, after the f03eb85d
-  reconciliation). A `MSG_PEEK | MSG_DONTWAIT` receive with nothing queued
-  completes with `-EAGAIN` instead of waiting (recv(2)), and io_uring
-  completes the peek that way instead of polling. A hangup poll still fires
-  with nothing to peek in two ways: `EPOLLERR` is reported while the socket's
-  error queue is non-empty (`IP_RECVERR` ICMP reports, TX timestamps), which
-  a receive without `MSG_ERRQUEUE` does not read; and a send can take the
-  pending socket error between the poll and the peek. Neither was
-  reproduced by measurement. `EINTR` was not expected on this path, and is
-  treated as `-EAGAIN`. `-ECANCELED` comes only from the close's cancel
-  lead, after which the connection is `Closing`, and from `run_shutdown`'s
-  cancels, so it still changes nothing. `handle_hangup_peek` now passes
-  `-EAGAIN` and `-EINTR` to `rearm_hangup_after_eagain`, which arms the
-  hangup poll again unless a park is pending or the poll is armed. Since
-  `EPOLLERR` cannot be masked, a poll on a socket whose error queue stays
-  non-empty completes at once; so a second such peek in a row
-  (`ConnectionState::hangup_peek_eagain`) defers the re-arm to
-  `Driver::hangup_rearms`, armed at `hangup_rearm_at`, which is
+  Fixed in #1052 (2026-12-03, after the f03eb85d reconciliation). A
+  `MSG_PEEK | MSG_DONTWAIT` receive with nothing queued completes with
+  `-EAGAIN` instead of waiting (recv(2)), and io_uring completes the peek that way instead of
+  polling (from reading kernel source before the owner's 2026-12-07 rule; not
+  verified by measurement). A hangup poll still fires with nothing to peek in
+  two ways: `EPOLLERR` is reported while the socket's error queue is non-empty
+  (`IP_RECVERR` ICMP reports, TX timestamps), which a receive without
+  `MSG_ERRQUEUE` does not read; and a send can take the pending socket error
+  between the poll and the peek. Neither was reproduced by measurement.
+  `EINTR` was not expected on this path, and is treated as `-EAGAIN`.
+  `-ECANCELED` comes only from the close's cancel lead, after which the
+  connection is `Closing`, and from `run_shutdown`'s cancels, so it still
+  changes nothing. `handle_hangup_peek` now passes `-EAGAIN` and `-EINTR` to
+  `rearm_hangup_after_eagain`, which arms the hangup poll again unless a park
+  is pending or the poll is armed. Since `EPOLLERR` cannot be masked, a poll
+  on a socket whose error queue stays non-empty completes at once; so a second
+  such peek in a row (`ConnectionState::hangup_peek_eagain`) defers the re-arm
+  to `Driver::hangup_rearms`, armed at `hangup_rearm_at`, which is
   `HANGUP_REARM_DELAY` (1 s, a guess) later and bounds the worker's wait
-  through `next_deadline`. Tests: `a_hangup_peek_that_finds_nothing_rearms_the_hangup_poll`
-  and `a_cancelled_hangup_peek_arms_nothing`. In SystemsLab experiment 01a23e7d-febe-71a8-3a71-5edd8a4a31b9 (context 01a23e7d-dd46-705e-4dc7-32e99259c42f, Debian 13, Linux 6.12.116, `experiments/completion-results-verify.toml`) the tests
-  pass on io_uring, clippy is clean, and the first test fails with the
-  re-arm removed (M1) and with the deferral removed (M2). Experiment
+  through `next_deadline`. Tests:
+  `a_hangup_peek_that_finds_nothing_rearms_the_hangup_poll` and
+  `a_cancelled_hangup_peek_arms_nothing`. In SystemsLab experiment
+  01a23e7d-febe-71a8-3a71-5edd8a4a31b9 (context
+  01a23e7d-dd46-705e-4dc7-32e99259c42f, Debian 13, Linux 6.12.116,
+  `experiments/completion-results-verify.toml`) the tests pass on io_uring,
+  clippy is clean, and the first test fails with the re-arm removed (M1) and
+  with the deferral removed (M2). Experiment
   01a23f08-d5c8-7193-2613-3f97b14b60e3 at the PR head (ccbff397) also ran
-  every ringline integration test: all pass, and M1–M4 each fail their
-  test.
-- **PL2** `handle_recv_msg_udp` returns on `result <= 0`
+  every ringline integration test: all pass, and M1–M4 each fail their test. -
+  **PL2** `handle_recv_msg_udp` returns on `result <= 0`
   (`uring/event_loop.rs:4040–4047`) without returning a selected buffer. A
-  unit test dispatching `-EINVAL` with `IORING_CQE_F_BUFFER` and bid 3
-  leaves `udp_pending_replenish` empty; the same CQE under `RecvUdp` queues
-  `(0, 3)`. Whether the kernel posts an error CQE that carries a buffer for
-  a multishot `recvmsg` was not shown. If it does, each one leaks a buffer
-  from the socket's ring (U2a).
+  unit test dispatching `-EINVAL` with `IORING_CQE_F_BUFFER` and bid 3 leaves
+  `udp_pending_replenish` empty; the same CQE under `RecvUdp` queues `(0, 3)`.
+  Whether the kernel posts an error CQE that carries a buffer for a multishot
+  `recvmsg` was not shown. If it does, each one leaks a buffer from the
+  socket's ring (U2a).
 
   Fixed in #1052 (2026-12-03). On mainline an error completion of a multishot
   `recvmsg` was found to carry no buffer, and a result of 0 was not expected,

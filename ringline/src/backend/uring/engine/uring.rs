@@ -849,16 +849,10 @@ impl Engine for UringEngine {
 
     /// Submit all pending SQEs and wait for at least `min_complete` CQEs or
     /// until `timeout` has passed, in one `io_uring_enter` with
-    /// `IORING_ENTER_EXT_ARG` (Linux 5.11). The kernel applies no timer slack
-    /// to the wait (from reading kernel source before the owner's 2026-12-07
-    /// rule; not verified by measurement).
+    /// `IORING_ENTER_EXT_ARG` (Linux 5.11).
     ///
-    /// `timeout` is capped at [`MAX_WAIT`]. Without the cap, a timeout near
-    /// the largest the kernel's 64-bit nanosecond clock holds (about 9.2e9 s)
-    /// overflows when the kernel adds it to the current time, and the wait
-    /// does not end at once but can end at any timer interrupt on the CPU
-    /// (from reading kernel source before the owner's 2026-12-07 rule; not
-    /// verified by measurement).
+    /// `timeout` is capped at [`MAX_WAIT`] (1 h); longer bounds are not
+    /// needed or tested.
     ///
     /// Errors as [`submit_and_wait`](Self::submit_and_wait), except:
     /// - `ETIME`: the timeout passed with fewer than `min_complete` CQEs

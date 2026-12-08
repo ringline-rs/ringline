@@ -355,15 +355,18 @@ connection, plain or TLS:
    the result, clears the hold and calls `defer_finalize_close`, as
    `handle_shutdown` does (uloop.rs:2813-2814), so the `Close` commits after
    the disconnect has run.
-4. On TCP the disconnect returns 0 for an established, closing or
-   peer-reset socket. It sends an RST unless the socket is already closed,
-   and purges the socket's write queue,
-   so the zero-copy notifications land and the slab entries and their paired
-   pool slots are released. Only errors before the protocol is reached, such
-   as `EBADF`, fail it. No run checked this. A send still in the kernel is expected to
-   complete with an error, which `abort` reports as `ConnectionAborted`.
-   Experiment A had none in flight at the disconnect, so this is not
-   verified, and the tests below check it.
+4. On TCP, with the peer not reading, the disconnect landed the target's
+   zero-copy notification at once on 6.8, 6.12 and 7.2, and the peer read
+   `ECONNRESET` (Experiment A, `docs/journal/2026-11-abort-close.md`), so
+   the slab entries and their paired pool slots are released. That the
+   disconnect returns 0 for an established, closing or peer-reset socket,
+   that it purges the socket's write queue, and that only errors before the
+   protocol is reached, such as `EBADF`, fail it, is from reading kernel
+   source before the owner's 2026-12-07 rule; not verified by measurement.
+   A send still in the kernel is expected to complete with an error, which
+   `abort` reports as `ConnectionAborted`. Experiment A had none in flight
+   at the disconnect, so this is not verified, and the tests below check
+   it.
 5. The `Close`'s completion releases the slot at once (`handle_close`,
    uloop.rs:4026). The kernel releases the socket later (before 6.13,
    after older requests on other connections end), but nothing the
@@ -782,9 +785,9 @@ and `--stream-gate` for the gate:
 - Whether a piece goes in whole depends on how much is already queued in the
   send buffer, relative to `SO_SNDBUF`. The design takes a piece of a third of
   `SO_SNDBUF` or less as certain to go in whole, and takes `POLLOUT` to need
-  the queued bytes to fall to about two thirds of it; both thresholds were
-  derived from kernel source before the owner's 2026-12-07 rule and are not
-  verified by a run. A larger piece goes in whole when the gate opens with
+  the queued bytes to fall to about two thirds of it (both from reading
+  kernel source before the owner's 2026-12-07 rule; not verified by
+  measurement). A larger piece goes in whole when the gate opens with
   less queued, which was the case for a stalled peer's first plaintext pieces
   in Experiment D, and never for a reader that keeps its buffer near two
   thirds full. Over TLS with a 256 KiB buffer, a stalled peer's second 128 KiB

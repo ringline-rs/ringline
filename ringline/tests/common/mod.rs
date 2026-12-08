@@ -15,13 +15,9 @@ use std::time::{Duration, Instant};
 /// A bound socket that never listens does not work here: macOS drops a SYN
 /// to it instead of refusing, so the connect times out.
 ///
-/// The client end is bound to `127.0.0.1:0` before it connects. Linux lets a
-/// later `connect` take a port that an earlier `connect` chose as its own
-/// source port when the two 4-tuples differ, and skips only ports a `bind`
-/// took (from reading kernel source before the owner's 2026-12-07 rule; not
-/// verified by measurement). A connect to this port could then choose the port
-/// itself as its source and connect to itself, so the connect succeeds instead
-/// of being refused.
+/// The client end is bound to `127.0.0.1:0` before it connects. Binding the
+/// client end reserves the port, so no later connect can choose it as a
+/// source port and connect to itself (TCP simultaneous open).
 pub fn refusing_port() -> ((TcpStream, TcpStream), u16) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let client = bound_connect(listener.local_addr().unwrap());

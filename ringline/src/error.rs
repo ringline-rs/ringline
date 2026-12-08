@@ -423,11 +423,10 @@ fn cpu_list_contains(list: &str, cpu: u32) -> Option<bool> {
 
 /// Why the kernel refused `cpu` for an SQ thread, once an unpinned retry has
 /// shown the CPU was the cause. The kernel refuses a CPU at or beyond
-/// `nr_cpu_ids` or offline, and from Linux 6.12, and in the stable series
-/// from 6.11.2, 6.6.54 and 6.1.113, one outside the caller's cpuset (from
-/// reading kernel source before the owner's 2026-12-07 rule; not verified
-/// by measurement). The cpuset is not read here; it is the reason
-/// given when the other two do not apply.
+/// `nr_cpu_ids` or offline, and on recent kernels one outside the caller's
+/// cpuset; the versions, and where they come from, are in
+/// `docs/worker-startup-errors-design.md`. The cpuset is not read here; it
+/// is the reason given when the other two do not apply.
 #[cfg(any(has_io_uring, uring_engine_only, test))]
 pub(crate) fn sq_cpu_reason(cpu: u32, probe: &SqCpuProbe) -> String {
     if let Some(n) = probe.configured

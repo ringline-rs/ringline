@@ -28,8 +28,10 @@ takes the pages from the buffer, which was pinned when it was registered,
 and sends from them.
 
 In a cache server's GET replies, perf profiles (one run per arm at 16,000 and
-56,000 bytes) showed the page-pinning work of the send at 7.4–7.7% inclusive of
-the server's samples, and absent with fixed sends. At 56,000 bytes, on a
+56,000 bytes) showed `zerocopy_fill_skb_from_iter` at 7.4–7.7% inclusive of
+the server's samples, and absent with fixed sends. That this symbol is the
+page lookup and pinning described above is from reading kernel source before
+the owner's 2026-12-07 rule; not verified by measurement. At 56,000 bytes, on a
 link-bound 40 Gb/s bond, sending from a registered buffer cut server CPU per GB
 sent by 3.4% (four runs a side; a prototype of the path #987 later added, on a
 7.3 kernel patched to charge each segment its length). At 16,000 bytes the

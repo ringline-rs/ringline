@@ -410,7 +410,7 @@ impl ringline::AsyncEventHandler for H3EchoHandler {
                 // ACK or two queued each time, produced 3-4-segment GSO
                 // buffers and ~10× the `sendmsg` syscalls). At 32 KiB the
                 // per-datagram drain spent ~20% of CPU under the perf
-                // symbol `io_sendmsg`.
+                // symbol `io_sendmsg` (the profile behind #198).
                 // The recv callback reaches `handle_datagram` through the
                 // guard's `DerefMut`, so the batch stays open across recv.
                 {
@@ -564,10 +564,10 @@ impl ringline::AsyncEventHandler for RinglineH3Bench {
                 // `handle_datagram` — which, with only an ACK or two queued
                 // each time, produced 3-4-segment GSO buffers and ~10× the
                 // `sendmsg` syscalls (~20% of CPU under the perf symbol
-                // `io_sendmsg` at 32 KiB). The recv callback reaches
-                // `handle_datagram` through the guard's `DerefMut`. See the
-                // H3 server above for the matching change; both ends needed
-                // it.
+                // `io_sendmsg` at 32 KiB, in the profile behind #198). The
+                // recv callback reaches `handle_datagram` through the guard's
+                // `DerefMut`. See the H3 server above for the matching change;
+                // both ends needed it.
                 let mut stop = false;
                 {
                     let mut batch = quic.batch(Instant::now());

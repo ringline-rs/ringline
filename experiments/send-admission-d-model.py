@@ -29,9 +29,10 @@ whole replies, O0 with ungated 128 KiB pieces, O0 with gated pieces of
   dashes to its value, true for a flag that takes none.
 
 Socket parameters at tcp_wmem T (see the model's module docs, Send-buffer
-charge). They are derived from Linux 6.12's source, read before the owner's
-2026-12-07 rule against reading it, not measured; Experiment D's
-calibration run measures them:
+charge). They are derived from Linux 6.12 (from reading kernel source
+before the owner's 2026-12-07 rule; not verified by measurement);
+Experiment D's calibration run measures them
+(docs/journal/2026-11-send-admission-d.md):
 - SO_SNDBUF is T for every connection, as loopback raises it to the
   tcp_wmem maximum at the handshake.
 - The send-buffer overhead is 896 B per segment.
