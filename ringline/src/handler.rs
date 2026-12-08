@@ -413,6 +413,21 @@ impl ConnSendState {
     }
 }
 
+/// The refusal of a send made after `shutdown_write`: the FIN is queued or
+/// sent, so the bytes could never reach the peer in order. `None` while the
+/// write half is open. A send queued before `shutdown_write` is not affected;
+/// only a new one is refused, before anything is queued.
+pub(crate) fn write_shutdown_refusal(write: crate::connection::WriteHalf) -> Option<io::Error> {
+    if write == crate::connection::WriteHalf::Open {
+        None
+    } else {
+        Some(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "write half is shut down",
+        ))
+    }
+}
+
 /// `len` as the `u32` a send completion reports, or `InvalidInput` when it
 /// does not fit.
 pub(crate) fn send_len(len: usize) -> io::Result<u32> {
@@ -817,6 +832,9 @@ impl<'b, 'a> SendBuilder<'b, 'a> {
         // Aborted, or the Close already submitted — a new send SQE would
         // race it.
         if let Some(e) = self.ctx.core.send_queues[self.conn.index as usize].closing_refusal() {
+            return Err(e);
+        }
+        if let Some(e) = write_shutdown_refusal(conn_state.write) {
             return Err(e);
         }
 

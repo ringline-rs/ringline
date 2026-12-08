@@ -548,6 +548,9 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
         if let Some(e) = self.core.send_queues[conn.index as usize].closing_refusal() {
             return Err(e);
         }
+        if let Some(e) = crate::handler::write_shutdown_refusal(conn_state.write) {
+            return Err(e);
+        }
         // As the io_uring `send`: a record queued after the close_notify
         // would follow the alert, and the peer discards it.
         if self.backend_conns[conn.index as usize].close_notify_queued {
@@ -646,6 +649,9 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
         // connection's sends complete, and `finish_close` fails whatever is
         // still queued).
         if let Some(e) = self.core.send_queues[conn.index as usize].closing_refusal() {
+            return Err(e);
+        }
+        if let Some(e) = crate::handler::write_shutdown_refusal(conn_state.write) {
             return Err(e);
         }
         if self.backend_conns[conn.index as usize].close_notify_queued {

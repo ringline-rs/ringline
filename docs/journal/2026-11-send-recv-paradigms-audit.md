@@ -1571,6 +1571,8 @@ Send:
   with sends queued the shutdown is deferred (`handler.rs:1199–1204`).
   Neither sentence describes both backends. The replacement depends on the
   answer to L6.
+  **Fixed (RINGLINE-26)** with L6: the three sentences (`io.rs` twice,
+  `connection.rs`) now say what L6's decision makes true.
 - **D3** The `ConnStream` module doc (`stream.rs:1–23`, `34–46`) names no
   error behaviour.
   - Read side: with nothing buffered, `poll_read` and `poll_fill_buf`
@@ -1966,6 +1968,17 @@ reading otherwise.
   Shutdown SQE is not linked to the later Send SQE when no send is queued;
   that their order in the kernel is a race is inferred, not verified.
   `send_backpressured` refuses in that state.
+  **Decided by the owner on 2026-12-07 and implemented (RINGLINE-26):** after
+  `shutdown_write`, `send`, `send_parts` (`build`, `submit_batch`),
+  `send_admitted`, `send_backpressured` and `forward_recv_buf` fail at once
+  with `BrokenPipe` on both backends, before anything is queued; the API
+  types are unchanged. A send queued before `shutdown_write` is not
+  affected. The check is `handler::write_shutdown_refusal`, called after
+  `closing_refusal` in the `DriverCtx` send entry points of both backends
+  (the bounded futures already checked). Test:
+  `ringline/tests/send_after_shutdown_write.rs`, which fails on mio with the
+  check removed (all four calls return `Ok`) and passes with it. The
+  io_uring run is in the PR.
 - **L7** `fail_recv` overwrites a stored receive error that an earlier
   generation's reader has not taken (`runtime/mod.rs:865–871`), and
   `take_recv_error` compares generations (`:876–888`), so a late reader of

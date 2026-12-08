@@ -427,6 +427,9 @@ impl<'a> DriverCtx<'a> {
         if let Some(e) = self.core.send_queues[conn.index as usize].closing_refusal() {
             return Err(e);
         }
+        if let Some(e) = crate::handler::write_shutdown_refusal(conn_state.write) {
+            return Err(e);
+        }
         let needed = self.batch_plain_slots(parts)?;
         let free = self.core.send_copy_pool.free_count();
         if free < needed {
@@ -935,6 +938,9 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
         // drain skips connections whose Close is committed). Same refusal as
         // `send_parts`.
         if let Some(e) = self.core.send_queues[conn.index as usize].closing_refusal() {
+            return Err(e);
+        }
+        if let Some(e) = crate::handler::write_shutdown_refusal(conn_state.write) {
             return Err(e);
         }
         if !bounded && self.core.ticket_waiting {

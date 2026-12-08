@@ -1359,9 +1359,16 @@ impl ConnCtx {
     ///
     /// Any `send_backpressured` still waiting for pool capacity on this
     /// connection fails with [`BrokenPipe`](io::ErrorKind::BrokenPipe) rather
-    /// than waiting for a turn it could no longer use. Already-submitted sends
-    /// are left alone: their bytes may already be on the way, and the FIN is
-    /// ordered behind them. Plain `send` is unaffected either way.
+    /// than waiting for a turn it could no longer use. Sends queued or
+    /// submitted before this call are not affected: their bytes may already be
+    /// on the way, and the FIN is ordered behind them.
+    ///
+    /// A send made after this call, by `send`, `send_parts` (`build` and
+    /// `submit_batch`), `send_admitted`, `send_backpressured`,
+    /// `forward_recv_buf` or any other send entry point, fails at once with
+    /// [`BrokenPipe`](io::ErrorKind::BrokenPipe) (`EPIPE`), on both backends,
+    /// before anything is queued. `send` and `send_parts` return the `Err`
+    /// from the call, not through the `SendCompletion`.
     pub(crate) fn shutdown_write(&self) {
         try_with_state(|driver, executor| {
             let mut ctx = driver.make_ctx();
@@ -3270,9 +3277,16 @@ impl SendHalf {
     ///
     /// Any `send_backpressured` still waiting for pool capacity on this
     /// connection fails with [`BrokenPipe`](io::ErrorKind::BrokenPipe) rather
-    /// than waiting for a turn it could no longer use. Already-submitted sends
-    /// are left alone: their bytes may already be on the way, and the FIN is
-    /// ordered behind them. Plain `send` is unaffected either way.
+    /// than waiting for a turn it could no longer use. Sends queued or
+    /// submitted before this call are not affected: their bytes may already be
+    /// on the way, and the FIN is ordered behind them.
+    ///
+    /// A send made after this call, by `send`, `send_parts` (`build` and
+    /// `submit_batch`), `send_admitted`, `send_backpressured`,
+    /// `forward_recv_buf` or any other send entry point, fails at once with
+    /// [`BrokenPipe`](io::ErrorKind::BrokenPipe) (`EPIPE`), on both backends,
+    /// before anything is queued. `send` and `send_parts` return the `Err`
+    /// from the call, not through the `SendCompletion`.
     ///
     /// On io_uring the shutdown runs on the worker's io-wq pool, and a close
     /// issued before it finishes waits for it; see
@@ -3834,8 +3848,8 @@ impl Future for Admission<'_> {
                     // Waiting for capacity in order to write to a half-closed
                     // socket is never useful, and a doomed entry at the head
                     // of a shared FIFO delays every other connection on this
-                    // worker. `WriteHalf`'s docs leave this policy open for
-                    // plain sends; bounded sends decide it here.
+                    // worker. Every send entry point refuses here, or at its
+                    // `DriverCtx` check (`write_shutdown_refusal`).
                     if let Some(conn) = driver.connections.get(this.conn_index)
                         && conn.write != crate::connection::WriteHalf::Open
                     {
