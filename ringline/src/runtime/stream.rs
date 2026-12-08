@@ -18,20 +18,26 @@
 //!
 //! Reads: `poll_read` and `poll_fill_buf` deliver buffered bytes first. With
 //! nothing buffered, a clean end of the stream (a peer FIN or close_notify,
-//! or a local close) resolves `Ok(0)` or an empty slice. A receive that
-//! failed (a reset, an I/O error, the accumulator cap, a TLS record the
-//! engine could not process) resolves `Err` with the recorded error, once;
-//! later reads resolve `Ok(0)`. A stream polled after its connection has
-//! been torn down (its slot released, and possibly reused) resolves the
-//! error its connection recorded, once, and otherwise `Ok(0)`; it never
-//! reads the slot's new occupant.
+//! or a local close) resolves `Ok(0)` or an empty slice. When the
+//! connection recorded an error, the read resolves `Err` with it, once, and
+//! later reads resolve `Ok(0)`. The recorded error is that of a receive
+//! that failed (a reset, an I/O error, the accumulator cap, a TLS record
+//! the engine could not process), of a send that failed and closed the
+//! connection, or `ConnectionAborted` after `SendHalf::abort`, so a read
+//! after a clean end can still return the error of a later failed send. A
+//! stream polled after its connection has been torn down (its slot
+//! released, and possibly reused) resolves the error its connection
+//! recorded, once, unless a later connection on the same slot has recorded
+//! an error, which replaces it; otherwise it resolves `Ok(0)`. It never
+//! reads the error of the slot's new occupant.
 //!
 //! Writes: `poll_write` never returns `Pending`. It copies at most one send
 //! pool slot (`send_copy_slot_size`) per call and returns the length copied.
 //! When the pool is exhausted on io_uring it returns an `Err`; on mio the send
-//! queue is unbounded. A write after `poll_close` fails with `BrokenPipe`
-//! (`EPIPE`), on both backends, because `poll_close` calls `shutdown_write`;
-//! writes made before it still go out ahead of the FIN. `poll_flush` resolves
+//! queue is unbounded. A write after `poll_close` on an open connection fails
+//! with `BrokenPipe` (`EPIPE`), on both backends, because `poll_close` calls
+//! `shutdown_write`; writes made before it still go out ahead of the FIN.
+//! `poll_flush` resolves
 //! when every send this stream has queued has completed (the kernel took the
 //! bytes), and returns the error of the last send if it failed.
 //! `poll_close` shuts down the write half and does not wait for queued sends.

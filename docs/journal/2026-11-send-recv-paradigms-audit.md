@@ -3657,6 +3657,10 @@ SystemsLab experiment 01a25338-4ac3-7163-331e-504da8e1c7ce, kernel
 integration files with `--features force-mio` 12 and 42 passed. Mutations,
 each a test failure at its assertion: the read revert failed the four
 reset tests, the flush revert failed `stream_flush_waits_for_queued_sends`,
-the L7 revert failed `fail_recv_keeps_first_error_for_a_generation`. An
-earlier run, 01a25317-d019-71b5-10cb-4eb725548309, tested nothing (nextest
+the L7 revert failed `fail_recv_keeps_first_error_for_a_generation`.
+Experiment 01a25362-61d9-7178-c70b-e7a53afdf57f ran the spec on the pushed
+branch at d5652970, after the after-close tests were changed to wait for
+the slot's release: every base step passed, and the read, stale, flush and
+L7 mutations each failed at their assertions (the stale revert failed the
+two `after_close` tests with `Ok(0)`). An earlier run, 01a25317-d019-71b5-10cb-4eb725548309, tested nothing (nextest
 was not installed, and a pipe took clippy's exit status).
