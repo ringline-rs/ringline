@@ -2,9 +2,8 @@
 """Summarise udp-send-order lines (RINGLINE-48) per case and variant.
 
 Reads lines as written by experiments/trace/udp-send-order-ab.sh
-("<case> run=<i> variant=<v> ... udp-send-order: k=v ...", or without
-"run=<i>" for a single traced run) from the files
-given or stdin. Prints, per case and variant: runs, datagrams received,
+("<case> run=<i> variant=<v> ... udp-send-order: k=v ...") from the files
+given or stdin. A line without "run=<i>" (a traced run) is skipped. Prints, per case and variant: runs, datagrams received,
 inversions and their share of received, the largest displacement, the mean
 and range of the sender's time (send_ms) and of the receive rate
 (received datagrams per second of the receiver's span)."""
@@ -15,7 +14,7 @@ from collections import defaultdict
 rows = defaultdict(list)
 for line in (open(f) for f in sys.argv[1:]) if sys.argv[1:] else [sys.stdin]:
     for l in line:
-        m = re.match(r"(\S+)(?: run=\d+)? variant=(\S+) .*udp-send-order: (.*)", l)
+        m = re.match(r"(\S+) run=\d+ variant=(\S+) .*udp-send-order: (.*)", l)
         if not m:
             continue
         kv = dict(p.split("=", 1) for p in m.group(3).split() if "=" in p)

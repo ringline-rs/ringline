@@ -12,8 +12,8 @@
 # and tbf on lo, each unpinned and under taskset -c 0; the tbf cases add a
 # blocking std sender per round. The trace-only runs the journal records
 # (01a25274-7659-71d5-1251-f2471c16cf32, 01a25274-76cb-713c-20ff-23f37f56f669)
-# also ran a bpftrace script, since removed because it used a kprobe on an
-# internal kernel function; this spec no longer traces.
+# also ran a bpftrace script, not kept in the tree; this spec no longer
+# traces.
 #
 # Before running, also lints the io_uring build and runs the lib's UDP unit
 # tests, which include the prototype's.

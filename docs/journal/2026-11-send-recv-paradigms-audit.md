@@ -3206,7 +3206,8 @@ driver before merge; it is not proposed for merge as written. Each
 experiment applied `git diff 880a074f..<commit>` to 880a074f: 01a2526d
 applied 102ed8e6, 01a25274 applied f4549af6 and 01a2527f applied bfc88d06.
 The driver code at those three commits is identical to d9efe2e9's; to rerun
-them, use d9efe2e9 as the commit. 01a25262 applied an earlier commit of the
+them, use d9efe2e9, which the tag `ringline-48-prototype` on
+brayniac/ringline keeps reachable. 01a25262 applied an earlier commit of the
 branch with only the queue and link-chain modes.
 
 ### What was observed
@@ -3218,12 +3219,10 @@ in-kernel mechanism by which io_uring retries such a send, and why the two
 kernels differ below, was not established; this section reports only what
 was counted.
 
-The counts come from a bpftrace script that read the sequence number from
-each datagram's first 8 bytes on entry to the kernel's UDP send function
-and recorded whether the attempt returned `-EAGAIN`, plus the documented
-`io_uring:io_uring_poll_arm` tracepoint (opcode 9, sendmsg). The script
-attached a kprobe to an internal kernel function, so it is not kept in the
-tree; its output is recorded here. A datagram that leaves the send path
+The counts come from a bpftrace script, not kept in the tree, that
+recorded each datagram's sequence number and whether its send attempt
+returned `-EAGAIN`, plus the `io_uring:io_uring_poll_arm` tracepoint
+(opcode 9, sendmsg); its output is recorded here. A datagram that leaves the send path
 numbered below the highest already sent is a sent-order inversion. Each
 inversion is classified by whether the overtaken ("late") datagram, and the
 one holding the highest number ("leader"), had a refused attempt first.
@@ -3306,7 +3305,9 @@ and adaptive in that order, then a blocking std sender in the tbf cases;
 8mb` on lo, each unpinned and under `taskset -c 0`. Share is inversions
 over datagrams received. send ms is the sender's time from first to last
 `send_to`; krate/s is datagrams received per second of the receiver's span.
-Both are means of 6 runs with the range in brackets.
+Both are means of 6 runs with the range in brackets. The logs of 01a2526d
+and 01a2527f also hold one traced run per tbf case at 500 Mbit/s, without
+`run=`; it is not in these means.
 
 6.12, experiment 01a2526d-e1fc-7146-b088-582c928d259f:
 
@@ -3378,8 +3379,8 @@ Reading the tables:
 - Queue alone does not keep order. It caps the displacement near the 256
   slots (336–406 against 951–6,067), and changes the share by less than the
   floor unpinned; pinned it halves the share on 6.12 and raises it from 15%
-  to 21% on 7.1. In the trace every remaining inversion is a refused
-  datagram overtaken by a later one that went out on its first attempt.
+  to 21% on 7.1. In the unpinned trace runs every remaining inversion is a
+  refused datagram overtaken by a later one that went out on its first attempt.
 - Link chains keep order: 3 inversions in 8.9 million datagrams received
   across both kernels and all four cases, the std sender's level (10 in
   4.7 million).

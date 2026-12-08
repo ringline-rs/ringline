@@ -6141,9 +6141,10 @@ impl UdpSendHalf {
     /// [`PoolExhausted`](crate::error::UdpSendError::PoolExhausted) until
     /// then. In a loopback test of one task sending 1,200-byte datagrams
     /// (Linux 6.12 and 7.1, release build), one slot took 14% to 158% longer
-    /// than 256 slots to send 200,000 datagrams when the send buffer never
-    /// filled, and with a full send buffer and sender and receiver on one CPU
-    /// it received 18% to 36% fewer datagrams per second.
+    /// than 256 slots to send 200,000 datagrams with no qdisc on the
+    /// interface, where the send buffer did not fill, and with a full send
+    /// buffer and sender and receiver on one CPU it received 18% to 36% fewer
+    /// datagrams per second.
     pub fn send_to(&self, peer: SocketAddr, data: &[u8]) -> Result<(), crate::error::UdpSendError> {
         with_state(|driver, _executor| driver.udp_send(self.udp_index, peer, data, None))
     }

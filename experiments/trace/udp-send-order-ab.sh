@@ -6,9 +6,8 @@
 #
 # The traced runs recorded in the journal (experiments
 # 01a25274-7659-71d5-1251-f2471c16cf32 and
-# 01a25274-76cb-713c-20ff-23f37f56f669) used a bpftrace script with a
-# kprobe on an internal kernel function; it is not kept in the tree, and
-# this script no longer runs a trace.
+# 01a25274-76cb-713c-20ff-23f37f56f669) also ran a bpftrace script, not
+# kept in the tree; this script no longer runs a trace.
 #
 # Env: ROUNDS, COUNT, RATE, OUT (results file), BIN (test binary),
 # VARIANTS (see one below).
