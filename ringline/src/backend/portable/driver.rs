@@ -62,6 +62,9 @@ pub(crate) const UD_CANCEL: u8 = 12;
 /// (`CloseDrain`). The connection index and payload are the closed
 /// connection's index and generation.
 pub(crate) const UD_CLOSE_DRAIN: u8 = 13;
+/// See [`UD_RECV`]: an established TLS connection's `ReadClosed`
+/// (`Driver::submit_read_closed`). Payload = connection generation.
+pub(crate) const UD_READ_CLOSED: u8 = 14;
 
 pub(crate) use crate::backend::CLOSE_DRAIN_BYTES;
 
@@ -91,6 +94,83 @@ pub(crate) struct CloseDrain {
     /// receive-side operation at a time). A `Hangup` that reports bytes
     /// submits it; a `Recv` that read was the drain's receive.
     pub(crate) waiting: bool,
+}
+
+/// `Close` payload of a descriptor a [`CloseDrain`] held, so its completion
+/// releases its place in `Driver::drains_outstanding`.
+pub(crate) const CLOSE_PAYLOAD_DRAIN: u32 = 1;
+
+/// The [`CloseDrain`]s in flight. Every deadline is its begin time plus
+/// [`CLOSE_DRAIN_TIMEOUT`], so the queue is in deadline order; each entry is
+/// also indexed by its connection's index and generation, so a burst of N
+/// closes costs O(N), not O(N²).
+#[derive(Default)]
+pub(crate) struct CloseDrains {
+    /// In deadline order. `None` for a drain that ended before its deadline;
+    /// none is at the front.
+    queue: VecDeque<Option<CloseDrain>>,
+    /// The sequence number of `queue[0]`.
+    head: u64,
+    /// `(conn_index, generation)` → the sequence number of its entry.
+    index: std::collections::HashMap<(u32, u32), u64>,
+}
+
+impl CloseDrains {
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.index.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.index.is_empty()
+    }
+
+    fn push(&mut self, drain: CloseDrain) {
+        let seq = self.head + self.queue.len() as u64;
+        self.index.insert((drain.conn_index, drain.generation), seq);
+        self.queue.push_back(Some(drain));
+    }
+
+    pub(crate) fn get_mut(&mut self, conn_index: u32, generation: u32) -> Option<&mut CloseDrain> {
+        let seq = *self.index.get(&(conn_index, generation))?;
+        self.queue[(seq - self.head) as usize].as_mut()
+    }
+
+    fn remove(&mut self, conn_index: u32, generation: u32) -> Option<CloseDrain> {
+        let seq = self.index.remove(&(conn_index, generation))?;
+        let drain = self.queue[(seq - self.head) as usize].take();
+        self.trim();
+        drain
+    }
+
+    /// Remove and return the front drain if its deadline has passed by
+    /// `now`, or any drain with `now` `None`.
+    fn pop_due(&mut self, now: Option<std::time::Instant>) -> Option<CloseDrain> {
+        let front = self.queue.front()?.as_ref()?;
+        if now.is_some_and(|now| now < front.deadline) {
+            return None;
+        }
+        let (conn_index, generation) = (front.conn_index, front.generation);
+        self.remove(conn_index, generation)
+    }
+
+    fn next_deadline(&self) -> Option<std::time::Instant> {
+        self.queue.front()?.as_ref().map(|d| d.deadline)
+    }
+
+    /// The first drain in deadline order.
+    #[cfg(test)]
+    pub(crate) fn first(&self) -> Option<&CloseDrain> {
+        self.queue.front()?.as_ref()
+    }
+
+    fn trim(&mut self) {
+        while matches!(self.queue.front(), Some(None)) {
+            self.queue.pop_front();
+            self.head += 1;
+        }
+    }
 }
 
 /// The most queued entries one `SendV` carries.
@@ -192,6 +272,13 @@ pub(crate) struct BackendConn {
     /// A parked reader's `Recv` is deferred past the next wait
     /// (`Driver::deferred_recv_arms`); no `Hangup` is armed meanwhile.
     pub(crate) recv_deferred: bool,
+    /// A TLS connection's `ReadClosed` is in flight
+    /// (`Driver::submit_read_closed`).
+    pub(crate) read_closed_armed: bool,
+    /// A TLS connection's `ReadClosed` completed: the peer's FIN or reset
+    /// has arrived. Its `Recv` is then armed after each completion, with no
+    /// reader, until it reads the end (`Driver::tls_rearms`).
+    pub(crate) peer_end: bool,
 }
 
 /// A `Send` or `SendV` in flight and the entries it writes. Kept apart from
@@ -415,9 +502,11 @@ pub(crate) fn sends_outstanding(queue: &VecDeque<PendingSend>, conn: &BackendCon
 /// one receive-side operation, one send-side operation and its `Close` in
 /// flight; a closed connection's operations can still be in flight while its
 /// slot holds the next connection, whose descriptor is registered before the
-/// old one's `Close` has run.
+/// old one's `Close` has run. A closed TLS connection's descriptor can also
+/// be held for its `CloseDrain` (`Driver::drains_outstanding`).
 ///
-/// A connection also has at most one `SockOpt` in flight. A UDP socket has
+/// A connection also has at most one `SockOpt` and one `ReadClosed` in
+/// flight. A UDP socket has
 /// one `RecvFrom` and, at exit, its `Close`. A file registered with the
 /// backend has its `Read`s and `Write`s, bounded by its subsystem's
 /// `max_commands_in_flight`, and its `Close`; a closed file's operations can
@@ -441,12 +530,17 @@ fn backend_limits(config: &Config) -> Limits {
     .flatten()
     .map(usize::from)
     .sum();
+    // Per connection slot: the live occupant's four operations (receive
+    // side, send side, `SockOpt`, `ReadClosed`) and a closed occupant's five
+    // (those and its `Close`). Besides those, at most `max_connections`
+    // descriptors a `CloseDrain` holds or held whose `Close` has not
+    // completed (`Driver::drains_outstanding`), five operations each: the
+    // receive side (the connection's last one, then the drain's), a send
+    // still writing the close_notify, a `SockOpt`, a `ReadClosed`, and the
+    // `Close`.
     Limits {
-        // A closed TLS connection's descriptor can be held for its
-        // `CloseDrain` beside the slot's next occupant: one more descriptor,
-        // and a receive and a `Close`, per connection.
         max_fds: 3 * max_connections + udp + 2 * max_files,
-        max_in_flight: 9 * max_connections + 2 * udp + max_file_ops + 2 * max_files,
+        max_in_flight: 14 * max_connections + 2 * udp + max_file_ops + 2 * max_files,
         max_file_ops,
     }
 }
@@ -627,9 +721,12 @@ pub(crate) struct Driver {
     /// connection and its own post-poll cleanup.
     pub(crate) pending_closes: Vec<u32>,
     /// Closed TLS connections whose `Close` waits for a receive that
-    /// discards what the peer left queued (`CloseDrain`). At most
-    /// `max_connections` entries; a close beyond that closes at once.
-    pub(crate) close_drains: Vec<CloseDrain>,
+    /// discards what the peer left queued (`CloseDrain`).
+    pub(crate) close_drains: CloseDrains,
+    /// Descriptors a `CloseDrain` holds or held whose `Close` has not
+    /// completed. At most `max_connections`; a close beyond that closes at
+    /// once, so `backend_limits` holds.
+    pub(crate) drains_outstanding: usize,
     /// The buffer every `CloseDrain` receive writes into, [`CLOSE_DRAIN_BYTES`]
     /// long once the first is submitted. Nothing reads it, so the receives
     /// share it; it is never reallocated while one is in flight.
@@ -1306,7 +1403,8 @@ impl Driver {
             blocking_tx,
             blocking_pool,
             pending_closes: Vec::new(),
-            close_drains: Vec::new(),
+            close_drains: CloseDrains::default(),
+            drains_outstanding: 0,
             close_drain_buf: Vec::new(),
             queued_sends: (0..max_conn).map(|_| VecDeque::new()).collect(),
             send_slots: Vec::new(),
@@ -1486,11 +1584,42 @@ impl Driver {
     /// completion, rather than through a `Hangup`: before its handshake
     /// completes, when no task reads it yet.
     pub(crate) fn tls_rearms(&self, conn_index: u32) -> bool {
-        self.backend_conns[conn_index as usize].tls
+        let state = &self.backend_conns[conn_index as usize];
+        state.tls
             && self
                 .connections
                 .get(conn_index)
-                .is_some_and(|c| !c.established)
+                .is_some_and(|c| !c.established || state.peer_end)
+    }
+
+    /// Submit an established TLS connection's `ReadClosed`, once, when the
+    /// backend implements it ([`Caps::READ_CLOSED`]). Its completion at the
+    /// peer's FIN or reset arms the receive with no reader, so the
+    /// close_notify ahead of the FIN is read and `peer_closed` turns true
+    /// while the connection is idle (RINGLINE-57). Before it, the connection
+    /// receives only for a parked read or a forward.
+    pub(crate) fn submit_read_closed(&mut self, conn_index: u32) {
+        let idx = conn_index as usize;
+        if !self.backend.caps().contains(Caps::READ_CLOSED) {
+            return;
+        }
+        let state = &self.backend_conns[idx];
+        let Some(fd) = state.fd else {
+            return;
+        };
+        if !state.tls || state.read_closed_armed || state.peer_end {
+            return;
+        }
+        let generation = self.connections.generation(conn_index);
+        let user_data = encode_user_data(UD_READ_CLOSED, conn_index, generation);
+        // SAFETY: the operation names no memory.
+        match unsafe { self.backend.submit(Op::ReadClosed { fd }, user_data) } {
+            Ok(()) => self.backend_conns[idx].read_closed_armed = true,
+            Err(e) => {
+                debug_assert!(false, "ReadClosed refused: {e}");
+                log::warn!("connection {conn_index}: ReadClosed refused: {e}");
+            }
+        }
     }
 
     /// The raw descriptor of connection `idx`'s stream, if it has one.
@@ -1870,6 +1999,7 @@ impl Driver {
         generation: u32,
         waiting: bool,
     ) {
+        self.drains_outstanding += 1;
         self.close_drains.push(CloseDrain {
             fd,
             conn_index,
@@ -1878,7 +2008,7 @@ impl Driver {
             waiting,
         });
         if !waiting && !self.submit_close_drain_recv(fd, conn_index, generation) {
-            self.end_close_drain(self.close_drains.len() - 1);
+            self.end_close_drain(conn_index, generation);
         }
     }
 
@@ -1907,12 +2037,17 @@ impl Driver {
         }
     }
 
-    /// End `close_drains[i]`: submit its descriptor's graceful `Close`.
-    /// A receive still in flight completes with `-ECANCELED` and finds no
-    /// entry.
-    fn end_close_drain(&mut self, i: usize) {
-        let drain = self.close_drains.swap_remove(i);
-        let user_data = encode_user_data(UD_CLOSE, drain.conn_index, 0);
+    /// End the drain of `conn_index` with `generation`: submit its
+    /// descriptor's graceful `Close`. A receive still in flight completes
+    /// with `-ECANCELED` and finds no entry.
+    fn end_close_drain(&mut self, conn_index: u32, generation: u32) {
+        if let Some(drain) = self.close_drains.remove(conn_index, generation) {
+            self.submit_drain_close(drain);
+        }
+    }
+
+    fn submit_drain_close(&mut self, drain: CloseDrain) {
+        let user_data = encode_user_data(UD_CLOSE, drain.conn_index, CLOSE_PAYLOAD_DRAIN);
         // SAFETY: the operation names no memory.
         if let Err(e) = unsafe {
             self.backend.submit(
@@ -1925,7 +2060,14 @@ impl Driver {
         } {
             debug_assert!(false, "Close refused: {e}");
             log::warn!("connection {}: Close refused: {e}", drain.conn_index);
+            self.drains_outstanding -= 1;
         }
+    }
+
+    /// The `Close` of a descriptor a `CloseDrain` held completed.
+    pub(crate) fn drain_close_completed(&mut self) {
+        debug_assert!(self.drains_outstanding > 0);
+        self.drains_outstanding = self.drains_outstanding.saturating_sub(1);
     }
 
     /// A receive-side completion for connection `conn_index` with
@@ -1942,49 +2084,41 @@ impl Driver {
         drain_recv: bool,
         result: i32,
     ) {
-        let Some(i) = self
-            .close_drains
-            .iter()
-            .position(|d| d.conn_index == conn_index && d.generation == generation)
-        else {
+        let Some(drain) = self.close_drains.get_mut(conn_index, generation) else {
             return;
         };
         // The connection's own operation completes while the drain waits on
         // it; the drain's receive, only after.
-        if drain_recv == self.close_drains[i].waiting {
+        if drain_recv == drain.waiting {
             return;
         }
         if hangup && result == 1 {
-            let fd = self.close_drains[i].fd;
-            self.close_drains[i].waiting = false;
+            drain.waiting = false;
+            let fd = drain.fd;
             if self.submit_close_drain_recv(fd, conn_index, generation) {
                 return;
             }
         }
-        self.end_close_drain(i);
+        self.end_close_drain(conn_index, generation);
     }
 
     /// End every `CloseDrain` whose deadline has passed by `now`.
     pub(crate) fn expire_close_drains(&mut self, now: std::time::Instant) {
-        let mut i = self.close_drains.len();
-        while i > 0 {
-            i -= 1;
-            if now >= self.close_drains[i].deadline {
-                self.end_close_drain(i);
-            }
+        while let Some(drain) = self.close_drains.pop_due(Some(now)) {
+            self.submit_drain_close(drain);
         }
     }
 
     /// End every `CloseDrain`, at worker exit.
     pub(crate) fn end_close_drains(&mut self) {
-        while !self.close_drains.is_empty() {
-            self.end_close_drain(self.close_drains.len() - 1);
+        while let Some(drain) = self.close_drains.pop_due(None) {
+            self.submit_drain_close(drain);
         }
     }
 
     /// The earliest `CloseDrain` deadline, which bounds the worker's wait.
     pub(crate) fn next_close_drain_deadline(&self) -> Option<std::time::Instant> {
-        self.close_drains.iter().map(|d| d.deadline).min()
+        self.close_drains.next_deadline()
     }
 
     /// Tear down a closed connection's driver-side state: the `Close` on
@@ -2037,7 +2171,7 @@ impl Driver {
             && self.connections.get(conn_index).is_some_and(|c| {
                 c.established && matches!(c.read, crate::connection::ReadHalf::Open)
             })
-            && self.close_drains.len() < self.connections.max_slots() as usize;
+            && self.drains_outstanding < self.connections.max_slots() as usize;
         let generation = self.connections.generation(conn_index);
         let conn = std::mem::take(&mut self.backend_conns[idx]);
         if let Some(fd) = conn.fd
@@ -3232,6 +3366,55 @@ pub(crate) mod tests {
 
     /// Smoke test for the scaffolding itself: a plain send queues on the
     /// connection, a `Send` writes it all, and the peer reads the bytes.
+    /// `CloseDrains` keeps drains in deadline order, finds one by its
+    /// connection's index and generation, and skips drains that ended
+    /// early, so ending one in the middle costs no scan.
+    #[test]
+    fn close_drains_keep_deadline_order_and_find_by_connection() {
+        let config = test_config();
+        let (mut driver, _wake) = test_driver(&config);
+        let (conn_index, _client) = attach_backend_conn_with(&mut driver, true);
+        let fd = driver.backend_conns[conn_index as usize].fd.expect("fd");
+        let t0 = std::time::Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let mut drains = CloseDrains::default();
+        for i in 0..4u32 {
+            drains.push(CloseDrain {
+                fd,
+                conn_index: i,
+                generation: 7,
+                deadline: ms(u64::from(i)),
+                waiting: false,
+            });
+        }
+        // The same index with another generation is another drain.
+        drains.push(CloseDrain {
+            fd,
+            conn_index: 1,
+            generation: 8,
+            deadline: ms(10),
+            waiting: true,
+        });
+        assert_eq!(drains.len(), 5);
+        assert!(drains.get_mut(1, 8).expect("found").waiting);
+        assert!(!drains.get_mut(1, 7).expect("found").waiting);
+        assert!(drains.remove(0, 7).is_some(), "the front");
+        assert!(drains.remove(2, 7).is_some(), "the middle");
+        assert!(drains.remove(2, 7).is_none(), "removed twice");
+        assert!(drains.get_mut(2, 7).is_none());
+        assert_eq!(drains.next_deadline(), Some(ms(1)));
+        let due: Vec<(u32, u32)> = std::iter::from_fn(|| drains.pop_due(Some(ms(3))))
+            .map(|d| (d.conn_index, d.generation))
+            .collect();
+        assert_eq!(due, [(1, 7), (3, 7)]);
+        assert_eq!(drains.next_deadline(), Some(ms(10)));
+        let rest = drains.pop_due(None).map(|d| (d.conn_index, d.generation));
+        assert_eq!(rest, Some((1, 8)));
+        assert!(drains.is_empty());
+        assert!(drains.queue.is_empty());
+        assert_eq!(drains.next_deadline(), None);
+    }
+
     #[test]
     fn test_driver_builds_and_sends_a_plain_send() {
         let config = test_config();

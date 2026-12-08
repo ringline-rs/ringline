@@ -25,8 +25,8 @@ use crate::backend::completion_backend::{Completion, CompletionBackend, Op};
 
 use super::driver::{
     InFlightRecv, PendingSend, RecvArm, RecvBuf, SendSide, UD_CANCEL, UD_CLOSE, UD_CLOSE_DRAIN,
-    UD_CONNECT, UD_DISK, UD_FILE_CLOSE, UD_HANGUP, UD_RECV, UD_SEND, UD_SHUTDOWN, UD_SOCKOPT,
-    UD_UDP_RECV, UD_WRITABLE, decode_user_data, encode_user_data,
+    UD_CONNECT, UD_DISK, UD_FILE_CLOSE, UD_HANGUP, UD_READ_CLOSED, UD_RECV, UD_SEND, UD_SHUTDOWN,
+    UD_SOCKOPT, UD_UDP_RECV, UD_WRITABLE, decode_user_data, encode_user_data,
 };
 use crate::backend::udp_drain::{DrainAction, UDP_RECV_RETRY, udp_drain_action};
 
@@ -971,6 +971,19 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                         self.executor
                             .wake_connect(conn_index, Err(io::Error::from_raw_os_error(-e)));
                     }
+                    // Plaintext no task has read yet stays readable: the
+                    // read half ends with the error, which a reader gets
+                    // after the plaintext, and the connection stays open
+                    // until its task closes it. A receive armed with no
+                    // reader after the peer's end can decrypt records ahead
+                    // of a reset (RINGLINE-57).
+                    if established && self.driver.recv_buffered(conn_index) > 0 {
+                        if let Some(cs) = self.driver.connections.get_mut(conn_index) {
+                            cs.read = ReadHalf::Error;
+                        }
+                        self.fail_reader(conn_index, io::Error::from_raw_os_error(-e));
+                        return;
+                    }
                     self.fail_read(conn_index, -e);
                 }
             }
@@ -1071,6 +1084,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 if let Some(cs) = self.driver.connections.get_mut(conn_index) {
                     cs.established = true;
                 }
+                self.driver.submit_read_closed(conn_index);
                 if is_outbound {
                     // Counted in with `established`; `finish_close` counts
                     // out.
@@ -1263,6 +1277,10 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 true,
                 completion.result,
             ),
+            UD_READ_CLOSED => self.complete_read_closed(conn_index, payload, completion.result),
+            UD_CLOSE if payload == super::driver::CLOSE_PAYLOAD_DRAIN => {
+                self.driver.drain_close_completed();
+            }
             UD_CLOSE | UD_FILE_CLOSE | UD_CANCEL => {}
             _ => debug_assert!(false, "unknown completion {completion:?}"),
         }
@@ -1415,9 +1433,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 // A TLS connection is read under the same rule as a plaintext
                 // one: the bytes stay in the socket until a read parks or a
                 // forward runs, so nothing is decrypted that no task asked
-                // for. A close_notify and FIN queued behind them are seen
-                // when a read reaches them.
-                self.executor.recv_waiters[idx] || forwarding
+                // for. Once its `ReadClosed` has reported the peer's end,
+                // it reads to the end with no reader (`tls_rearms`).
+                self.executor.recv_waiters[idx] || forwarding || self.driver.tls_rearms(conn_index)
             }
             0 => true,
             e if e == -libc::ECANCELED => false,
@@ -1431,6 +1449,33 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             if let Some(err) = self.driver.arm_recv(conn_index, need) {
                 self.fail_reader(conn_index, err);
             }
+        }
+    }
+
+    /// A TLS connection's `ReadClosed` completed: the peer's FIN or reset
+    /// has arrived, or the socket has an error. The connection then receives
+    /// with no reader until it reads the end (`Driver::tls_rearms`): the
+    /// receive is armed now if none is in flight, and re-armed after each
+    /// completion. An error result changes nothing; a receive reports it.
+    fn complete_read_closed(&mut self, conn_index: u32, generation: u32, result: i32) {
+        if !self.is_live(conn_index, generation) {
+            return;
+        }
+        let idx = conn_index as usize;
+        let state = &mut self.driver.backend_conns[idx];
+        state.read_closed_armed = false;
+        if result != 0 {
+            return;
+        }
+        state.peer_end = true;
+        if state.arm != RecvArm::Idle || state.recv_deferred {
+            // A `Recv` in flight re-arms when it completes; a `Hangup`
+            // completes now that the end has arrived.
+            return;
+        }
+        let need = state.need;
+        if let Some(err) = self.driver.arm_recv(conn_index, need) {
+            self.fail_reader(conn_index, err);
         }
     }
 
@@ -4323,20 +4368,17 @@ mod tests {
         pump_until(&mut el, |el| el.driver.accumulators.len(conn_index) == 4);
     }
 
-    /// The peer's close_notify and FIN stay in the socket of an established
-    /// TLS connection that nobody reads; a parked read reaches them and
-    /// finishes the read half cleanly.
+    /// The peer's close_notify without a FIN stays in the socket of an
+    /// established TLS connection that nobody reads; a parked read reaches it
+    /// and finishes the read half cleanly.
     #[test]
-    fn an_unread_tls_connection_sees_the_peers_close_at_its_next_read() {
+    fn an_unread_tls_close_notify_without_a_fin_is_seen_at_the_next_read() {
         let config = test_config();
         let (mut el, _wake) = test_loop(&config);
         let (conn_index, mut client) = attach_backend_conn_with(&mut el.driver, true);
         let idx = conn_index as usize;
         let mut peer = install_handshaked_tls(&mut el, conn_index);
         std::io::Write::write_all(&mut client, &peer.close_notify()).expect("send the alert");
-        client
-            .shutdown(std::net::Shutdown::Write)
-            .expect("peer half-close");
         pump_until(&mut el, |el| el.driver.backend_conns[idx].data_waiting);
         for _ in 0..3 {
             el.wait_for_io(Some(Duration::from_millis(5)))
@@ -4347,7 +4389,7 @@ mod tests {
                 .connections
                 .get(conn_index)
                 .is_some_and(|c| c.recv_finished()),
-            "the end was read with no reader"
+            "the close_notify was read with no reader"
         );
         el.executor.recv_waiters[idx] = true;
         assert!(el.driver.arm_recv(conn_index, None).is_none());
@@ -4360,12 +4402,53 @@ mod tests {
         assert_half_open(&el, conn_index, false);
     }
 
-    /// A reset behind a record nobody has read loses no plaintext: the
-    /// record and the reset stay in the socket, and a reader that parks
-    /// gets the record before the reset closes the connection. Before
-    /// RINGLINE-57 the `Hangup` armed a `Recv`, which decrypted the record,
-    /// and the next one read the reset and closed the connection with the
-    /// plaintext unread.
+    /// Once the peer's FIN arrives, an established TLS connection that
+    /// nobody reads receives to the end: its `ReadClosed` arms the `Recv`,
+    /// the record ahead of the end is decrypted into the accumulator, and
+    /// the close_notify and FIN finish the read half cleanly, so
+    /// `peer_closed` turns true while the connection is idle (RINGLINE-57).
+    #[test]
+    fn an_unread_tls_connection_reads_to_the_end_after_the_peers_fin() {
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, mut client) = attach_backend_conn_with(&mut el.driver, true);
+        let idx = conn_index as usize;
+        let mut peer = install_handshaked_tls(&mut el, conn_index);
+        assert!(el.driver.backend_conns[idx].read_closed_armed);
+        // The record arrives first and is left unread.
+        std::io::Write::write_all(&mut client, &peer.app_data(b"ping")).expect("send a record");
+        pump_until(&mut el, |el| el.driver.backend_conns[idx].data_waiting);
+        for _ in 0..3 {
+            el.wait_for_io(Some(Duration::from_millis(5)))
+                .expect("wait_for_io");
+        }
+        assert_eq!(
+            el.driver.recv_buffered(conn_index),
+            0,
+            "decrypted before the FIN"
+        );
+        // Then the close_notify and the FIN.
+        std::io::Write::write_all(&mut client, &peer.close_notify()).expect("send the alert");
+        client
+            .shutdown(std::net::Shutdown::Write)
+            .expect("peer half-close");
+        pump_until(&mut el, |el| {
+            el.driver
+                .connections
+                .get(conn_index)
+                .is_some_and(|c| c.recv_finished())
+        });
+        assert!(!el.executor.recv_waiters[idx]);
+        assert_eq!(el.driver.accumulators.data(conn_index), b"ping");
+        assert_half_open(&el, conn_index, false);
+    }
+
+    /// A reset behind a record nobody has read loses no plaintext. The
+    /// reset reports the peer's end (`ReadClosed`), so the runtime reads to
+    /// it with no reader: the record is decrypted, and the reset ends the
+    /// read half without closing the connection, so the record stays for
+    /// the reader, which gets it and then the error. Closing there dropped
+    /// the task with the plaintext unread.
     #[test]
     fn a_reset_behind_an_unread_tls_record_loses_no_plaintext() {
         let config = test_config();
@@ -4375,38 +4458,55 @@ mod tests {
         let mut peer = install_handshaked_tls(&mut el, conn_index);
         std::io::Write::write_all(&mut client, &peer.app_data(b"ping")).expect("send a record");
         pump_until(&mut el, |el| el.driver.backend_conns[idx].data_waiting);
-        reset_stream(client);
-        // Let the reset land, and give the loop the chance to act on it.
-        std::thread::sleep(Duration::from_millis(20));
-        for _ in 0..3 {
-            el.wait_for_io(Some(Duration::from_millis(5)))
-                .expect("wait_for_io");
-        }
-        let cs = el.driver.connections.get(conn_index).expect("slot held");
-        assert_eq!(cs.lifecycle, Lifecycle::Open, "the reset closed it unread");
-        assert_eq!(el.driver.recv_buffered(conn_index), 0, "nothing decrypted");
-        // A reader parks: it gets the record first.
-        el.executor.recv_waiters[idx] = true;
-        assert!(el.driver.arm_recv(conn_index, None).is_none());
-        pump_until(&mut el, |el| el.driver.accumulators.len(conn_index) == 4);
-        assert_eq!(el.driver.accumulators.data(conn_index), b"ping");
-        assert!(
-            !el.driver
-                .connections
-                .get(conn_index)
-                .unwrap()
-                .close_requested(),
-            "the connection closed with the record unread"
+        assert_eq!(
+            el.driver.recv_buffered(conn_index),
+            0,
+            "decrypted before the reset"
         );
-        // The reader consumes it and parks again: the reset ends the read.
-        el.driver.accumulators.consume(conn_index, 4);
-        assert!(el.driver.arm_recv(conn_index, None).is_none());
-        pump_until(&mut el, |el| {
+        reset_stream(client);
+        assert_reset_keeps_the_plaintext(&mut el, conn_index);
+    }
+
+    /// A reset that arrives behind the peer's FIN, with a record ahead of
+    /// both, loses no plaintext either: the record decrypted with no reader
+    /// stays for the reader, whatever the receive finds after it.
+    #[test]
+    fn a_reset_after_the_tls_peers_fin_loses_no_plaintext() {
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, mut client) = attach_backend_conn_with(&mut el.driver, true);
+        let mut peer = install_handshaked_tls(&mut el, conn_index);
+        std::io::Write::write_all(&mut client, &peer.app_data(b"ping")).expect("send a record");
+        client
+            .shutdown(std::net::Shutdown::Write)
+            .expect("peer half-close");
+        reset_stream(client);
+        assert_reset_keeps_the_plaintext(&mut el, conn_index);
+    }
+
+    /// Run the loop until `conn_index`'s read half ends, with no reader,
+    /// and check the record `ping` is in the accumulator and the connection
+    /// still open; a reader then gets the record, and any error after it.
+    fn assert_reset_keeps_the_plaintext(el: &mut AsyncEventLoop<NoopHandler>, conn_index: u32) {
+        pump_until(el, |el| {
             el.driver
                 .connections
                 .get(conn_index)
-                .is_none_or(|c| c.read == ReadHalf::Error)
+                .is_none_or(|c| c.recv_finished())
         });
+        let cs = el.driver.connections.get(conn_index).expect("slot held");
+        assert_eq!(cs.lifecycle, Lifecycle::Open, "the reset closed it unread");
+        assert!(!cs.close_requested(), "the reset closed it unread");
+        assert_eq!(el.driver.accumulators.data(conn_index), b"ping");
+        if cs.read == ReadHalf::Error {
+            let generation = cs.generation;
+            assert!(
+                el.executor
+                    .take_recv_error(conn_index, generation)
+                    .is_some(),
+                "the reader would not see the reset"
+            );
+        }
     }
 
     /// Close a TLS connection with what its peer sent left unread, and run
@@ -4420,11 +4520,12 @@ mod tests {
         assert!(!el.driver.pending_closes.contains(&conn_index));
     }
 
-    /// The close of a TLS connection whose peer's close_notify and FIN are
-    /// unread receives them before its `Close`, so Linux sends a FIN, not
-    /// the RST `tcp_close` sends for unread data (RINGLINE-57). The drain's
-    /// buffer holds the peer's close_notify, and the receive's completion,
-    /// not the deadline, ends the drain.
+    /// The close of a TLS connection whose peer's close_notify is unread
+    /// receives it before its `Close`, so Linux sends a FIN, not the RST
+    /// `tcp_close` sends for unread data (RINGLINE-57). The peer sends no
+    /// FIN, which would have the connection read to the end before the
+    /// close. The drain's buffer holds the peer's close_notify, and the
+    /// receive's completion, not the deadline, ends the drain.
     #[test]
     fn a_tls_close_receives_what_the_peer_left_before_its_close() {
         let config = test_config();
@@ -4434,13 +4535,10 @@ mod tests {
         let mut peer = install_handshaked_tls(&mut el, conn_index);
         let alert = peer.close_notify();
         std::io::Write::write_all(&mut client, &alert).expect("send the alert");
-        client
-            .shutdown(std::net::Shutdown::Write)
-            .expect("peer half-close");
         pump_until(&mut el, |el| el.driver.backend_conns[idx].data_waiting);
         close_tls_until_finished(&mut el, conn_index);
         assert_eq!(el.driver.close_drains.len(), 1, "no drain began");
-        assert!(!el.driver.close_drains[0].waiting);
+        assert!(!el.driver.close_drains.first().unwrap().waiting);
         // No deadline fires here: only the receive's completion ends it.
         pump_until(&mut el, |el| el.driver.close_drains.is_empty());
         assert!(
@@ -4469,13 +4567,17 @@ mod tests {
         assert_eq!(el.driver.backend_conns[idx].arm, RecvArm::Hangup);
         close_tls_until_finished(&mut el, conn_index);
         assert_eq!(el.driver.close_drains.len(), 1, "no drain began");
-        assert!(el.driver.close_drains[0].waiting);
+        assert!(el.driver.close_drains.first().unwrap().waiting);
         el.wait_for_io(Some(Duration::ZERO)).expect("wait_for_io");
         assert_eq!(el.driver.close_drains.len(), 1, "ended before its deadline");
+        assert_eq!(el.driver.drains_outstanding, 1);
         std::thread::sleep(CLOSE_DRAIN_TIMEOUT);
         el.fire_deadlines();
         assert!(el.driver.close_drains.is_empty());
-        el.wait_for_io(Some(Duration::ZERO)).expect("wait_for_io");
+        // The descriptor counts against the bound until its `Close`
+        // completes.
+        assert_eq!(el.driver.drains_outstanding, 1);
+        pump_until(&mut el, |el| el.driver.drains_outstanding == 0);
         let mut rest = Vec::new();
         std::io::Read::read_to_end(&mut client, &mut rest).expect("a clean end");
     }
@@ -4608,7 +4710,9 @@ mod tests {
         // The close's `CloseDrain` waits on the receive; the peer sends
         // nothing, so its deadline ends it, and the `Close` cancels the
         // receive.
-        assert!(el.driver.close_drains.len() == 1 && el.driver.close_drains[0].waiting);
+        assert!(
+            el.driver.close_drains.len() == 1 && el.driver.close_drains.first().unwrap().waiting
+        );
         std::thread::sleep(CLOSE_DRAIN_TIMEOUT);
         el.fire_deadlines();
         pump_until(&mut el, |el| el.driver.recv_slots[slot as usize].is_none());
@@ -4686,6 +4790,8 @@ mod tests {
             TlsPeer::Buffered(client)
         };
         el.driver.tls_table = Some(table);
+        // As the handshake's completion does (`apply_tls_recv_result`).
+        el.driver.submit_read_closed(conn_index);
         peer
     }
 
