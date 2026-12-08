@@ -98,13 +98,13 @@ a handler that wants the old behaviour returns when a read resolves `0`.
 - `with_data`, `with_bytes` and `with_data_result` resolve `0` once the
   read half is finished, as before; buffered bytes are delivered first.
   Nothing in the readers changes: `recv_finished()` already gates them.
-- - `is_alive()` is `!close_requested()`, and also false once the read half has
+- `is_alive()` is `!close_requested()`, and also false once the read half has
   ended with an error (which leaves the connection open only on TLS with unread
   plaintext, above), or once a send has failed after the peer's end on TLS with
   unread plaintext (`send_failed`, above). It no longer turns false at the
   peer's FIN. Code that used it to detect a departed peer checks
   `peer_closed()`.
-- - New: `Connection::peer_closed()`, `RecvHalf::peer_closed()` and
+- New: `Connection::peer_closed()`, `RecvHalf::peer_closed()` and
   `SendHalf::peer_closed()`: the peer's FIN or close_notify has arrived, or the
   read failed. True once a read would resolve `0` or an error without parking,
   and while the slot is held by this connection; false before that and outside

@@ -2005,9 +2005,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   and leaves the connection open, so `is_alive()` turns false and the task
   reads the plaintext and then `0`, the end it had before the reset. Under
   mio's poll selector (Hermit without `ringkern-backend`) a reset behind TLS
-  records nothing has read is seen only when a read or a send
-  reaches it, and a send that reaches it first closes the connection with
-  those records never decrypted.
+  records nothing has read is seen only when a read or a send reaches it,
+  and a send that reaches it first closes the connection with those records
+  never decrypted.
 
 - On io_uring, a UDP socket bound with `udp_bind_connected` received with a
   plain `recv`: with `udp_gro` on, a coalesced GRO receive was delivered as
