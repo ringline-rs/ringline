@@ -78,4 +78,6 @@ sequence on fresh guests. Arm A is the control; arm C drops the page cache and
 compacts memory before each test selection. Arm A reproduces `io_uring_setup`
 ENOMEM at CQ 65536 (8 of 22 loops over it and
 `uring-backend-enomem-{repro,ab}.toml`); arm C failed in 0 of 13. No CPU
-clamping is needed.
+clamping is needed. It defaults to `ref = "c720d331"`, not `main`, and needs a
+`patch_artifact` that adds the ENOMEM state dump; its header says how to submit
+it.
