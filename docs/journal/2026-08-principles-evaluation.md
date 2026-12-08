@@ -60,15 +60,15 @@ TLS output queueing) and the gate removed — only the comment claiming the
 phantom bug survived. A stated difference that is no longer real misleads the
 same way an unstated one does.
 
-The close-out then bit back (see Lessons): strengthening the test with a
-1 MiB payload hung the io_uring CI jobs for six hours (run 33052650385). The
-mechanism, verified on hv01 against real io_uring: the test config's send
-pool (64×16 KiB) is exactly 1 MiB, the synchronous client writes the whole
-payload before reading so >64 echo chunks are in flight at peak,
-`TlsEchoHandler` swallows `send_nowait` errors — so pool exhaustion silently
-dropped chunks — and the client's unbounded `WouldBlock` retry burned the
-full 10s `SO_RCVTIMEO` per attempt. The runtime itself was healthy (worker
-parked in `io_cqring_wait`; `send_nowait` had correctly reported exhaustion —
+The close-out then bit back (see Lessons): strengthening the test with a 1 MiB
+payload hung the io_uring CI jobs for six hours (run 33052650385). The
+mechanism, verified on hv01 against real io_uring: the test config's send pool
+(64×16 KiB) is exactly 1 MiB, the synchronous client writes the whole payload
+before reading so >64 echo chunks are in flight at peak, `TlsEchoHandler`
+swallows `send_nowait` errors — so pool exhaustion silently dropped chunks — and
+the client's unbounded `WouldBlock` retry burned the full 10s `SO_RCVTIMEO` per
+attempt. The runtime itself was healthy (worker parked in `io_cqring_wait`, the
+symbol in its kernel stack; `send_nowait` had correctly reported exhaustion —
 the *test* swallowed it). Fixed with 4× pool headroom and a 30s no-progress
 deadline in the read loop.
 

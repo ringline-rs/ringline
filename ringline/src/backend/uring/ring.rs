@@ -696,9 +696,9 @@ impl Ring {
 
     /// The `IORING_OP_CONNECT` to `AF_UNSPEC` on a connection's fixed file.
     /// On TCP a connect to `AF_UNSPEC` sends an RST unless the socket is
-    /// already closed and drops the unsent data (experiments/abort-close-probe.c
-    /// measures it), so the zero-copy notifications of the connection's sends
-    /// land. Its completion
+    /// already closed, and drops the unsent data
+    /// (experiments/abort-close-probe.c measures it), so the zero-copy
+    /// notifications of the connection's sends land. Its completion
     /// (`OpTag::Disconnect`, payload the generation) is ignored, except that
     /// a lone one releases the hold on the `Close`.
     fn disconnect_sqe(conn_index: u32, generation: u32) -> Sqe {

@@ -6,18 +6,18 @@ registered buffer, what ringline does about each, the settings involved, and
 the send shapes an application needs to benefit.
 
 Sources: the kernel versions named come from kernel source read before the
-owner's 2026-12-08 rule against reading it, and are not verified by a run
-unless a measurement is cited; the probe's results in the table under "The probe", run in
-SystemsLab guests; and the measurements cited. The kernels listed "with the
-charge fix" are images patched on 2026-11-17 to charge each segment its
-length, before the fix below was posted. Both remove the
-overcharge. The posted fix charges the whole pages a segment touches, so the
-patched images charge less for any send that does not start and end on a
-page boundary: a 4096-byte send at an offset that is not page-aligned one
-page less, a 20-byte guard 20 bytes instead of a page. The probe's send is
-one aligned page, which both charge the same. A distribution kernel can
-carry any of these changes, or lack them, under any version number, which is
-why ringline probes the running kernel instead of reading its version.
+owner's 2026-12-07 rule against reading it, and are not verified by a run unless
+a measurement is cited; the probe's results in the table under "The probe", run
+in SystemsLab guests; and the measurements cited. The kernels listed "with the
+charge fix" are images patched on 2026-11-17 to charge each segment its length,
+before the fix below was posted. Both remove the overcharge. The posted fix
+charges the whole pages a segment touches, so the patched images charge less for
+any send that does not start and end on a page boundary: a 4096-byte send at an
+offset that is not page-aligned one page less, a 20-byte guard 20 bytes instead
+of a page. The probe's send is one aligned page, which both charge the same. A
+distribution kernel can carry any of these changes, or lack them, under any
+version number, which is why ringline probes the running kernel instead of
+reading its version.
 
 ## What a fixed-buffer send saves
 
@@ -27,13 +27,13 @@ names a registered buffer (`IORING_RECVSEND_FIXED_BUF` with `buf_index`)
 takes the pages from the buffer, which was pinned when it was registered,
 and sends from them.
 
-In a cache server's GET replies, perf profiles (one run per arm at 16,000
-and 56,000 bytes) showed the page-pinning work of the send at 7.4–7.7% inclusive
-of the server's samples, and absent with fixed sends. At 56,000 bytes, on a
-link-bound 40 Gb/s bond, sending from a registered buffer cut server CPU per
-GB sent by 3.4% (four runs a side; a prototype of the path #987 later
-added, on a 7.3 kernel patched to charge each segment its length). At 16,000 bytes the difference was
-inside the run-to-run spread.
+In a cache server's GET replies, perf profiles (one run per arm at 16,000 and
+56,000 bytes) showed the page-pinning work of the send at 7.4–7.7% inclusive of
+the server's samples, and absent with fixed sends. At 56,000 bytes, on a
+link-bound 40 Gb/s bond, sending from a registered buffer cut server CPU per GB
+sent by 3.4% (four runs a side; a prototype of the path #987 later added, on a
+7.3 kernel patched to charge each segment its length). At 16,000 bytes the
+difference was inside the run-to-run spread.
 
 ## Kernel behaviour
 
@@ -128,18 +128,19 @@ running kernel.
 
 ### The probe
 
-`ringline/src/backend/uring/fixed_send.rs` decides, once per process,
-whether each kind of fixed send is used, for two kinds of region: one in
-base pages only, and any other. It maps two buffers, four base pages advised
+`ringline/src/backend/uring/fixed_send.rs` decides, once per process, whether
+each kind of fixed send is used, for two kinds of region: one in base pages
+only, and any other. It maps two buffers, four base pages advised
 `MADV_NOHUGEPAGE` before they are touched and a 2 MiB transparent huge page,
-registers both on a ring of its own, and on loopback connections whose
-receiver does not read compares the change in the bytes queued in the send buffer (`SO_MEMINFO`)
-across a 4 KiB send from plain iovecs with the same send from each buffer's
-last page as a fixed `SEND_ZC` and, when that passes, as a fixed
+registers both on a ring of its own, and on loopback connections whose receiver
+does not read compares the change in the bytes queued in the send buffer
+(`SO_MEMINFO`) across a 4 KiB send from plain iovecs with the same send from
+each buffer's last page as a fixed `SEND_ZC` and, when that passes, as a fixed
 `SENDMSG_ZC`. A fixed send that is charged within a page of the plain one
-passes; one charged about the folio's size more is the fault above. Base
-pages are not coalesced, so sends from them are charged correctly whether
-or not the kernel has the fix, and a kernel that takes the flag passes them.
+passes; one charged about the folio's size more is the fault above. Sends from
+base pages passed on every kernel measured, with and without the fix (`Enabled`
+in the base-pages column of "Measured results" below); other kernels are not
+measured.
 
 A region is in base pages only when, at its registration (or at launch, for
 `registered_regions`), `/proc/self/smaps` shows every mapping that overlaps

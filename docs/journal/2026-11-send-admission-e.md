@@ -263,12 +263,13 @@ encrypts the next, which whole replies do not allow.
   piece is partly sent and holds its 9 slots until the kernel takes its last
   byte, and 128 stalled peers' pieces exceed the pool. I do not know why a TLS
   piece is partly sent where a plaintext piece of the same size is not. It is
-  not one send per record: on io_uring `submit_coalesced_run` sends a run of
-  up to 32 queued copy sends, plaintext or ciphertext, as one `sendmsg`, so a
-  128 KiB piece is one `sendmsg` of eight slots either way (131,072 bytes of
+  not one send per record: on io_uring `submit_coalesced_run` sends a run of up
+  to 32 queued copy sends, plaintext or ciphertext, as one `sendmsg`, so a 128
+  KiB piece is one `sendmsg` of eight slots either way (131,072 bytes of
   plaintext, or eight records of 16,413 bytes). A trace of the bytes each
-  `sendmsg` returned, with the bytes queued in the send buffer and `SO_SNDBUF` before it, for one
-  stalled peer in each transport would separate the candidates.
+  `sendmsg` returned, with the bytes queued in the send buffer and `SO_SNDBUF`
+  before it, for one stalled peer in each transport would separate the
+  candidates.
 - A piece of a third of the send buffer, at most 128 KiB, passed in every cell
   it ran, at 85 KiB on 256 KiB buffers and at 128 KiB on 1 MiB buffers. That
   is the sizing the design specifies, min(`send_buffer_size` / 3, 128 KiB)

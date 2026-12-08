@@ -13,9 +13,9 @@
 //!   them, loses no plaintext: the task reads the record, then the end.
 //! - A peer that leaves records unread when the task replies and returns
 //!   without reading gets the whole reply, this side's close_notify and a
-//!   FIN. Without the receive before the `Close`, Linux sends an RST
-//!   when a socket is closed with unread bytes, which discards the part of the reply not
-//!   yet transmitted; macOS does not, so there the test passes either way.
+//!   FIN. Without the receive before the `Close`, Linux sends an RST when a
+//!   socket is closed with unread bytes, which discards the part of the reply
+//!   not yet transmitted; macOS does not, so there the test passes either way.
 
 mod common;
 

@@ -30,23 +30,23 @@ pub(crate) enum DrainAction {
 
 /// Decides what a UDP socket does after a receive fails with `e`.
 ///
-/// A connected UDP socket reports a hard ICMP error once, on the next
-/// receive, and that receive takes no datagram (Linux clears the socket error as it
+/// A connected UDP socket reports a hard ICMP error once, on the next receive,
+/// and that receive takes no datagram (Linux clears the socket error as it
 /// reports it), so the errnos Linux reports for an ICMP error on a connected
 /// socket arm the next receive at once: `ECONNREFUSED` (port unreachable),
 /// `EHOSTUNREACH`, `ENETUNREACH`, `ENOPROTOOPT` (protocol unreachable),
 /// `EHOSTDOWN`, `ENONET` (Linux and Hermit), `EPROTO` (parameter problem),
-/// `EMSGSIZE` (fragmentation needed, with path MTU discovery on) and
-/// `EACCES` (IPv6 administratively prohibited). `EINTR` is retried. Any
-/// other error delays the next receive: arming it at once after a
-/// persistent error such as `ENOMEM` would spin the worker.
+/// `EMSGSIZE` (fragmentation needed, with path MTU discovery on) and `EACCES`
+/// (IPv6 administratively prohibited). `EINTR` is retried. Any other error
+/// delays the next receive: arming it at once after a persistent error such as
+/// `ENOMEM` would spin the worker.
 ///
 /// `errors` counts the errors the socket has read since its last datagram
 /// or its last delay after a `Stop` error. When it is [`MAX_DRAIN_ERRORS`]
 /// or more, the next receive is delayed whatever the error: each one-shot
 /// ICMP error needs its own ICMP message, so a longer run is an error the
 /// socket returns on every call, such as the `EACCES` a security module
-/// that denies the read returns from `security_socket_recvmsg`.
+/// that denies the read returns.
 pub(crate) fn udp_drain_action(e: &io::Error, errors: u32) -> DrainAction {
     if e.kind() == io::ErrorKind::WouldBlock || errors >= MAX_DRAIN_ERRORS {
         return DrainAction::Stop;

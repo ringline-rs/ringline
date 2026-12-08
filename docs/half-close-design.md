@@ -136,16 +136,16 @@ io_uring:
 5. The multishot `POLLOUT` poll (`docs/half-closed-send-wait-design.md`
    step 6) stays armed until the connection closes, as before. Before, a
    half-closed connection was always closing; now the poll can be armed for
-   the rest of the connection's life. A TCP socket wakes `POLLOUT` waiters
-   only after a send found no room (`tcp_check_space` runs `sk_write_space`
-   only with `SOCK_NOSPACE` set), so an armed poll on a connection whose
-   sends fit posts no CQE, and when a send next waits, `wait_for_room` uses
-   the armed poll instead of arming another. Cancelling the poll when a
-   send finishes was rejected: every poll of a connection has the same
-   user_data, so a cancel in flight would also cancel the poll the next
-   waiting send arms. The per-edge cost rests on reading `tcp_check_space`
-   and on the measurement in the send-wait design, not on a new
-   measurement.
+   the rest of the connection's life. TCP is expected to wake `POLLOUT`
+   waiters only after a send found no room (from reading kernel source
+   before the owner's 2026-12-07 rule; not verified by measurement), so an
+   armed poll on a connection whose sends fit posts no CQE, and when a send
+   next waits, `wait_for_room` uses the armed poll instead of arming
+   another. Cancelling the poll when a send finishes was rejected: every
+   poll of a connection has the same user_data, so a cancel in flight would
+   also cancel the poll the next waiting send arms. The per-edge cost rests
+   on that expectation and on the measurement in the send-wait design, not
+   on a new measurement.
 6. `close_connection_graceful` after a FIN queues close_notify on a TLS
    connection (no close was requested before), so the task's return sends
    close_notify then the FIN. mio already did.

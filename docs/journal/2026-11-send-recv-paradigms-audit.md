@@ -1,6 +1,6 @@
 # 2026-11: Audit of the send and receive paradigms
 
-- **Status:** open — 28 confirmed findings (F1 to F28), 10 plausible (PL1 to PL10), 23 documentation findings (D1 to D23) and 18 design limitations put to the owner as questions (L1 to L18). Fixed, chosen by the owner from this record: F1 (#849), F2 (#850), PL10 (#886; its trailing open item closed by #903), and L18 answered with a handshake timeout (#868); F27, F28, L18 and PL10 were found while reviewing those fixes. Fixed later, citing this record: F3 (#1010), F27 and F28 (#1012), F4 and L10 (0.7.0-alpha.189: `SendGuard::as_bytes` replaces `as_ptr_len`, read after the guard is stored in its slab entry), F6 (#1008); after the f03eb85d reconciliation, F21 (#1035) and F17, F18 and D23 item 1's rustdoc half (#1036), F24 and D14 (#1038), PL4 (#1039), L12 (#1040), PL7, D17 and L2 (RINGLINE-23 (#1064); L2 by owner decision on 2026-12-04), L17 item 1 (#1041), L17 item 2 and the non-UTF-8 half of item 3 (#1044), F10 and F20 (#1049), F7, L17 item 4 and F23 (#1050; F23's io_uring `ConnectionAborted` did not reproduce at bab3b0cd on Linux 6.12 or 7.3; the failed-send arm is fixed on both backends), F16, PL9 and D12 (#1051), PL1, PL2 and the zero-copy half of PL6 (#1052), F25, PL3 and L16, with L13 implemented by owner decision and L14 measured (RINGLINE-18; see its section at the end; kept as-is by owner decision on 2026-12-07 after RINGLINE-48 evaluated keeping order), D6, D8, D9, D11, D13, D15, D20 and D22 (RINGLINE-29, documentation; D10 left by owner decision), and by the same task completed D1 (#921, #925, #955), D5 (#986), D18 (#1006), D19 (#952), F22 (#965, #986) and F26 (#952, #986, #1016); D16 (RINGLINE-29 and RINGLINE-49, documentation); F15, completing #921 and #925 (RINGLINE-20, #1076); F9, F11 and D21, with L11 decided by the owner (RINGLINE-16; see its section at the end). Fixed by PRs that did not cite this record: F5 (#928), F8 (#857), F14 (#921), D4 (#965), PL8 (#1028). No longer applies: D7 (`send_chain` removed, #986); F12, F13, D15 as written, and the plaintext halves of L4 and L5 (mio's receive rework, #1026). Partly fixed or partly removed: F24 (#965; completed by #1038), PL6 (#954; completed by #1052), D23 (#1006, #1007). Reconciled against `main` at 146025cc on 2026-11-15, at 97597ea8 on 2026-11-22, at b826b824 (#1016) on 2026-11-24 and at f03eb85d on 2026-12-03, by reading. Open at f03eb85d: 16 confirmed findings, 8 plausible, 21 documentation findings and L1 to L9, L11 to L17 (L12 and L17 item 1 since fixed), with no owner decision recorded on the limitations; the io_uring arm of F23 and PL6's trigger need a Linux run (F23's arm since traced on Linux in #1050; PL6's trigger since read in the kernel source: none on mainline). The invariant list was confirmed by three agents, not agreed line by line with the owner. The TLS halves of L4 and L5 were put to the owner as a proposal (RINGLINE-27); the owner chose receiving only for a parked reader, with a bounded receive before a TLS connection's `Close`, on 2026-12-07, amended the same day to receive to the end with no reader once the peer's FIN arrives; RINGLINE-57 implemented it, which closes the TLS halves of L4 and L5 on both backends
+- **Status:** open — 28 confirmed findings (F1 to F28), 10 plausible (PL1 to PL10), 23 documentation findings (D1 to D23) and 18 design limitations put to the owner as questions (L1 to L18). Fixed, chosen by the owner from this record: F1 (#849), F2 (#850), PL10 (#886; its trailing open item closed by #903), and L18 answered with a handshake timeout (#868); F27, F28, L18 and PL10 were found while reviewing those fixes. Fixed later, citing this record: F3 (#1010), F27 and F28 (#1012), F4 and L10 (0.7.0-alpha.189: `SendGuard::as_bytes` replaces `as_ptr_len`, read after the guard is stored in its slab entry), F6 (#1008); after the f03eb85d reconciliation, F21 (#1035) and F17, F18 and D23 item 1's rustdoc half (#1036), F24 and D14 (#1038), PL4 (#1039), L12 (#1040), PL7, D17 and L2 (RINGLINE-23 (#1064); L2 by owner decision on 2026-12-04), L17 item 1 (#1041), L17 item 2 and the non-UTF-8 half of item 3 (#1044), F10 and F20 (#1049), F7, L17 item 4 and F23 (#1050; F23's io_uring `ConnectionAborted` did not reproduce at bab3b0cd on Linux 6.12 or 7.3; the failed-send arm is fixed on both backends), F16, PL9 and D12 (#1051), PL1, PL2 and the zero-copy half of PL6 (#1052), F25, PL3 and L16, with L13 implemented by owner decision and L14 measured (RINGLINE-18; see its section at the end; kept as-is by owner decision on 2026-12-07 after RINGLINE-48 evaluated keeping order), D6, D8, D9, D11, D13, D15, D20 and D22 (RINGLINE-29, documentation; D10 left by owner decision), and by the same task completed D1 (#921, #925, #955), D5 (#986), D18 (#1006), D19 (#952), F22 (#965, #986) and F26 (#952, #986, #1016); D16 (RINGLINE-29 and RINGLINE-49, documentation); F15, completing #921 and #925 (RINGLINE-20, #1076); F9, F11 and D21, with L11 decided by the owner (RINGLINE-16; see its section at the end). Fixed by PRs that did not cite this record: F5 (#928), F8 (#857), F14 (#921), D4 (#965), PL8 (#1028). No longer applies: D7 (`send_chain` removed, #986); F12, F13, D15 as written, and the plaintext halves of L4 and L5 (mio's receive rework, #1026). Partly fixed or partly removed: F24 (#965; completed by #1038), PL6 (#954; completed by #1052), D23 (#1006, #1007). Reconciled against `main` at 146025cc on 2026-11-15, at 97597ea8 on 2026-11-22, at b826b824 (#1016) on 2026-11-24 and at f03eb85d on 2026-12-03, by reading. Open at f03eb85d: 16 confirmed findings, 8 plausible, 21 documentation findings and L1 to L9, L11 to L17 (L12 and L17 item 1 since fixed), with no owner decision recorded on the limitations; the io_uring arm of F23 and PL6's trigger need a Linux run (F23's arm since traced on Linux in #1050; PL6's trigger since read in the kernel source, before the owner's 2026-12-07 rule: none on mainline; not verified by measurement). The invariant list was confirmed by three agents, not agreed line by line with the owner. The TLS halves of L4 and L5 were put to the owner as a proposal (RINGLINE-27); the owner chose receiving only for a parked reader, with a bounded receive before a TLS connection's `Close`, on 2026-12-07, amended the same day to receive to the end with no reader once the peer's FIN arrives; RINGLINE-57 implemented it, which closes the TLS halves of L4 and L5 on both backends
 - **Span:** 2026-11-09 to 2026-11-10 · tree 6851de26 (`main`, 0.7.0-alpha.68) · PRs: #849 (F1), #850 (F2), #868 (L18), #886 (PL10); without citing this record: #857 (F8), #921 (F14; F15 and D1 in part), #925 (F15 and D1 in part), #955 (D1 in part), #928 (F5), #952 (F26 and D19 in part), #954 (PL6 in part), #903 (PL10's open item), #965 (D4; F22 and F24 in part), #986 (D7; F22, F26 and D5 in part), #1028 (PL8), #1026 (F12, F13, D15; L4 and L5 in part), #1007 (D23 in part); citing it: #1006 (D18 and D23 in part), #1008 (F6), #1010 (F3), #1012 (F27, F28), #1016 (F4, L10, F26's adds), #1035 (F21), #1036 (F17, F18, D23 in part), #1038 (F24, D14), #1039 (PL4), #1040 (L12), #1041 (L17 item 1), #1044 (L17 items 2, 3) · reconciled 2026-11-15 at 146025cc, 2026-11-22 at 97597ea8, 2026-11-24 at b826b824 (#1016) and 2026-12-03 at f03eb85d
 
 ## Goal
@@ -1333,15 +1333,15 @@ The code path is real; the trigger was not produced.
   a multishot `recvmsg` was not shown. If it does, each one leaks a buffer
   from the socket's ring (U2a).
 
-  Fixed in #1052 (2026-12-03). On mainline an error completion of a
-  multishot `recvmsg` was found to carry no buffer, and a result of 0 was not
-  expected, since the result counts the header length even for an empty
-  datagram (from reading kernel source before the owner's 2026-12-08 rule; not verified by measurement). No error completion that carries a buffer was
-  produced on a Linux host. The handler now returns a reported buffer on any
-  `result <= 0`, as `handle_recv_udp` does, so the fix guards against a
-  kernel that differs rather than a path seen on mainline. Test:
-  `a_recvmsg_udp_error_returns_its_buffer`, which fails with the fix
-  reverted (M3 in the PL1 run).
+  Fixed in #1052 (2026-12-03). On mainline an error completion of a multishot
+  `recvmsg` was found to carry no buffer, and a result of 0 was not expected,
+  since the result counts the header length even for an empty datagram (from
+  reading kernel source before the owner's 2026-12-07 rule; not verified by
+  measurement). No error completion that carries a buffer was produced on a
+  Linux host. The handler now returns a reported buffer on any `result <= 0`, as
+  `handle_recv_udp` does, so the fix guards against a kernel that differs rather
+  than a path seen on mainline. Test: `a_recvmsg_udp_error_returns_its_buffer`,
+  which fails with the fix reverted (M3 in the PL1 run).
 - **PL3** At worker exit `run_shutdown` does not cancel or wait for UDP
   sends: `handle_shutdown_cqe` has no arm for the UDP tags
   (`uring/driver.rs:2788`), the exit condition does not count them
@@ -1383,16 +1383,17 @@ The code path is real; the trigger was not produced.
   Fixed by #1039 (2026-12-03, after the f03eb85d reconciliation). Both mio
   UDP drain loops (`recv_from` and the GRO `recvmsg`)
   ask `udp_drain_action` in `backend/mio/event_loop.rs`: `WouldBlock` stops,
-  `EINTR` retries, and the errnos Linux's `udp_err` and `__udp6_lib_err`
-  report once for a hard ICMP error on a connected socket are skipped
-  (`ECONNREFUSED`, `EHOSTUNREACH`, `ENETUNREACH`, `ENOPROTOOPT`,
-  `EHOSTDOWN`, `ENONET`, `EPROTO`, `EMSGSIZE`, `EACCES`; from the kernel
-  source's `harderr` paths and `icmp_err_convert`/`tab_unreach`, not run).
-  Any other error is logged at `warn` and stops the drain, so a persistent
+  `EINTR` retries, and the errnos Linux reports once, on the next receive,
+  for a hard ICMP error on a connected socket are skipped (`ECONNREFUSED`,
+  `EHOSTUNREACH`, `ENETUNREACH`, `ENOPROTOOPT`, `EHOSTDOWN`, `ENONET`,
+  `EPROTO`, `EMSGSIZE`, `EACCES`; the list is from reading kernel source
+  before the owner's 2026-12-07 rule; not verified by measurement). Any
+  other error is logged at `warn` and stops the drain, so a persistent
   error (`EBADF`, `ENOTSOCK`, `ENOMEM`) cannot spin the worker. So do 16
   errors with no datagram between them (`MAX_DRAIN_ERRORS`), since a
-  security module that denies the read returns `EACCES` from
-  `security_socket_recvmsg` on every call. The unit
+  security module that denies the read returns `EACCES` on every call (from
+  reading kernel source before the owner's 2026-12-07 rule; not verified by
+  measurement). The unit
   test `udp_drain_action_by_errno` fails with only `ECONNREFUSED` skipped
   and `EINTR` stopping. No integration test produces these errors.
   `probe_closed_peer` in `tests/udp.rs` covers the `ECONNREFUSED` path. No
@@ -1423,18 +1424,18 @@ The code path is real; the trigger was not produced.
   `:3842–3845` then counts `total_len` as sent and submits the next queued
   send.
 
-  The zero-copy half was fixed in #1052 (2026-12-03).
-  A zero-copy send (`SEND_ZC` or `SENDMSG_ZC`, fixed-buffer or not, and a
-  Unix connection's plain `SENDMSG`) was expected to return 0 only for an
-  empty message (from reading kernel source before the owner's 2026-12-08 rule; not verified by measurement), and
-  ringline sends nothing empty zero-copy (smaller than `send_zc_threshold`
-  goes through the copy path). So no trigger exists on mainline, and none
-  was run. `handle_send_msg_zc` now submits the next queued send only for
-  `result > 0`; a 0 drains the queue and aborts the connection with
-  `WriteZero`, as `handle_send` does. Test:
-  `handle_send_msg_zc_result_zero_closes_the_connection`, which fails with
-  the fix reverted (M4 in the PL1 run): the send settles `WriteZero` and
-  the connection stays open.
+  The zero-copy half was fixed in #1052 (2026-12-03). A zero-copy send
+  (`SEND_ZC` or `SENDMSG_ZC`, fixed-buffer or not, and a Unix connection's plain
+  `SENDMSG`) was expected to return 0 only for an empty message (from reading
+  kernel source before the owner's 2026-12-07 rule; not verified by
+  measurement), and ringline sends nothing empty zero-copy (smaller than
+  `send_zc_threshold` goes through the copy path). So no trigger exists on
+  mainline, and none was run. `handle_send_msg_zc` now submits the next queued
+  send only for `result > 0`; a 0 drains the queue and aborts the connection
+  with `WriteZero`, as `handle_send` does. Test:
+  `handle_send_msg_zc_result_zero_closes_the_connection`, which fails with the
+  fix reverted (M4 in the PL1 run): the send settles `WriteZero` and the
+  connection stays open.
 - **PL7** On mio a forward keeps reading its source into a sink whose
   write has failed until the close is processed at the end of the loop pass
   (`mio/driver.rs:767–771`; order at `mio/event_loop.rs:374–382`), so bytes
@@ -2005,19 +2006,19 @@ reading otherwise.
   (`uring/driver.rs:2555–2564`, `2595–2618`). Whether any errno repeats
   without a peer action is kernel behaviour and was not checked.
 
-  Checked on 2026-12-03 for RINGLINE-17 by reading kernel source
-  (7.4-rc5; not run, and not verified by measurement, before the owner's
-  2026-12-08 rule). The owner chose to classify the errnos as mio does
-  (RINGLINE-42). Errnos that end the multishot with no peer action, and repeat
-  on every re-arm: `EINVAL` for an invalid receive request, `EFAULT` when a
-  provided buffer is smaller than the header, name and control space,
-  `EBADF` or `ENOTSOCK` for a fixed file that is gone, and `EACCES` or
-  `EPERM` when a security module refuses the receive. Errnos reported once
-  per ICMP message, as a pending socket error: the set mio's
-  `udp_drain_action` skips (#1039). An empty datagram also ends the
-  multishot, but with a positive result, which the success path re-arms. A connected socket's `RECV` completes with 0 for an empty
-  datagram; `handle_recv_udp` queues and counts that datagram before
-  `on_udp_recv_ended` re-arms (RINGLINE-45).
+  Checked on 2026-12-03 for RINGLINE-17 by reading kernel source (7.4-rc5; not
+  run, and not verified by measurement, before the owner's 2026-12-07 rule). The
+  owner chose to classify the errnos as mio does (RINGLINE-42). Errnos that end
+  the multishot with no peer action, and repeat on every re-arm: `EINVAL` for an
+  invalid receive request, `EFAULT` when a provided buffer is smaller than the
+  header, name and control space, `EBADF` or `ENOTSOCK` for a fixed file that is
+  gone, and `EACCES` or `EPERM` when a security module refuses the receive.
+  Errnos reported once per ICMP message, as a pending socket error: the set
+  mio's `udp_drain_action` skips (#1039). An empty datagram also ends the
+  multishot, but with a positive result, which the success path re-arms. A
+  connected socket's `RECV` completes with 0 for an empty datagram;
+  `handle_recv_udp` queues and counts that datagram before `on_udp_recv_ended`
+  re-arms (RINGLINE-45).
 - **L10** `SendGuard` is a safe trait with an obligation the runtime
   depends on (F4). Should it be an `unsafe trait`, which is a breaking
   change, or should the runtime stop depending on the pointer being stable
@@ -3221,39 +3222,37 @@ Costs, per item:
    once (mio's `Hangup` completes with 0; io_uring's peek returns 0 or the
    error). The `peer_closed` rustdoc (`runtime/io.rs:2729–2742`) would then
    give one rule for both kinds of connection.
-2. A reset at close in place of a FIN. Linux sends an RST in place of a FIN
-   when a socket is closed with unread data in its receive queue, and
-   discards the socket's send queue; `backend/uring/driver.rs:3743–3745` already notes this. Today a
-   task that returns without reading after the peer's close_notify and FIN
-   closes with a FIN on both backends, because the runtime read them. With
-   the change it closes with an RST: the task's close_notify, and any
-   data not yet transmitted, are discarded, and data already in flight is
-   not retransmitted, so the peer may get a truncated response, with or
-   without the close_notify. This is from the kernel's behaviour, not
-   measured here. A peer that half-closes after its request and
-   keeps reading the response would see the response cut short. I don't know
-   how common that pattern is over TLS. On io_uring the same RST already
-   happens today when tickets, a KeyUpdate, or a close_notify without a FIN
-   are unread at close. Avoiding it needs a bounded receive before the
-   `Close` of a TLS connection whose read half has not ended, discarding
-   what it reads. On io_uring that is one more request in
-   `try_finalize_close`'s chain (Domain Invariant 8): a `MSG_DONTWAIT`
-   receive, hard-linked so that its `-EAGAIN` on an empty socket does not
-   cancel the `Close`, into a buffer held until its CQE. From 6.13 the
-   lead is an `ASYNC_CANCEL`, which does not cancel a request ahead of it
-   in its own chain, so the receive must not block. Worker exit closes
-   through `run_shutdown`'s own cancel-lead chain
-   (`backend/uring/driver.rs:3730–3762`, and `:3898` for connections that held
-   slab entries or whose Close push was refused), which this does not cover. On mio,
-   `Recv` waits for bytes and `Close` cancels every other operation on the
-   fd (`backend/completion_backend/mod.rs:215–217`, `:254–258`), so a
-   `Recv` queued with the `Close` is cancelled without reading. The driver
-   would submit the `Close` once that `Recv` completes, once a `Hangup`
-   reports nothing waiting, or after a short bound. The alternative is a
-   non-waiting receive in the completion backend contract, on all three
-   backends. Bytes that arrive after that receive and before the
-   `Close`, or data that arrives after the `Close`, still make the kernel
-   send an RST, as data after a `Close` does today.
+2. A reset at close in place of a FIN. Linux sends an RST in place of a FIN when
+   a socket is closed with unread data in its receive queue, and discards the
+   socket's send queue; `backend/uring/driver.rs:3743–3745` already notes this.
+   Today a task that returns without reading after the peer's close_notify and
+   FIN closes with a FIN on both backends, because the runtime read them. With
+   the change it closes with an RST: the task's close_notify, and any data not
+   yet transmitted, are discarded, and data already in flight is not
+   retransmitted, so the peer may get a truncated response, with or without the
+   close_notify. This is from the kernel's behaviour, not measured here. A peer
+   that half-closes after its request and keeps reading the response would see
+   the response cut short. I don't know how common that pattern is over TLS. On
+   io_uring the same RST already happens today when tickets, a KeyUpdate, or a
+   close_notify without a FIN are unread at close. Avoiding it needs a bounded
+   receive before the `Close` of a TLS connection whose read half has not ended,
+   discarding what it reads. On io_uring that is one more request in
+   `try_finalize_close`'s chain (Domain Invariant 8): a `MSG_DONTWAIT` receive,
+   hard-linked so that its `-EAGAIN` on an empty socket does not cancel the
+   `Close`, into a buffer held until its CQE. From 6.13 the lead is an
+   `ASYNC_CANCEL`, which does not cancel a request ahead of it in its own chain,
+   so the receive must not block. Worker exit closes through `run_shutdown`'s
+   own cancel-lead chain (`backend/uring/driver.rs:3730–3762`, and `:3898` for
+   connections that held slab entries or whose Close push was refused), which
+   this does not cover. On mio, `Recv` waits for bytes and `Close` cancels every
+   other operation on the fd (`backend/completion_backend/mod.rs:215–217`,
+   `:254–258`), so a `Recv` queued with the `Close` is cancelled without
+   reading. The driver would submit the `Close` once that `Recv` completes, once
+   a `Hangup` reports nothing waiting, or after a short bound. The alternative
+   is a non-waiting receive in the completion backend contract, on all three
+   backends. Bytes that arrive after that receive and before the `Close`, or
+   data that arrives after the `Close`, still make the kernel send an RST, as
+   data after a `Close` does today.
 3. KeyUpdate. A peer's KeyUpdate is processed when a read decrypts it; with
    `update_requested`, rustls queues its reply and sends it ahead of the next
    record the task writes (`perhaps_write_key_update`, see

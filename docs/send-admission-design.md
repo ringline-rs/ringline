@@ -762,27 +762,28 @@ and `--stream-gate` for the gate:
 - The gate is `SendHalf::writable`, a hidden method built for D and not yet in
   ringline. On io_uring it uses the connection's `SendPollOut`, the poll the
   wait for room uses, so the cancel that `close` and `abort` already issue
-  covers it, and a pending poll cannot hold the socket past its `Close`. With
-  no poll armed, the gate arms it one-shot; today a `POLLOUT` that arrives with
-  no send waiting is dropped, and `handle_send_pollout` instead wakes a waiting
+  covers it, and a pending poll cannot hold the socket past its `Close`. With no
+  poll armed, the gate arms it one-shot; today a `POLLOUT` that arrives with no
+  send waiting is dropped, and `handle_send_pollout` instead wakes a waiting
   gate. The gate resolves on `POLLOUT`, fails on `POLLERR` or `POLLHUP`, and is
   failed by `abort` as a parked reader is. After the peer half-closes, a
   one-shot poll completes at once with `POLLRDHUP`, so the connection's poll
   becomes multishot, as for the wait for room. A multishot poll reports only
   edges, so on such a connection the gate first arms a one-shot probe with its
   own tag. The probe completes at once, with `POLLOUT` only if the socket is
-  writable now, so it never stays pending. When the socket is not writable,
-  the multishot poll reports the next `POLLOUT`. The gate resolves on the probe's `POLLOUT`, or else on the
-  multishot poll's next one. On mio the gate polls with a zero timeout, then
-  waits for the connection's next writable event. Its tests cover a socket
-  already writable, a full socket that drains, a half-closed peer with a full
-  socket, filled by a short send and filled by whole sends, an abort and a peer
-  reset while waiting, and a connection whose multishot poll is already armed.
+  writable now, so it never stays pending. When the socket is not writable, the
+  multishot poll reports the next `POLLOUT`. The gate resolves on the probe's
+  `POLLOUT`, or else on the multishot poll's next one. On mio the gate polls
+  with a zero timeout, then waits for the connection's next writable event. Its
+  tests cover a socket already writable, a full socket that drains, a
+  half-closed peer with a full socket, filled by a short send and filled by
+  whole sends, an abort and a peer reset while waiting, and a connection whose
+  multishot poll is already armed.
 - Whether a piece goes in whole depends on how much is already queued in the
   send buffer, relative to `SO_SNDBUF`. The design takes a piece of a third of
   `SO_SNDBUF` or less as certain to go in whole, and takes `POLLOUT` to need
   the queued bytes to fall to about two thirds of it; both thresholds were
-  derived from kernel source before the owner's 2026-12-08 rule and are not
+  derived from kernel source before the owner's 2026-12-07 rule and are not
   verified by a run. A larger piece goes in whole when the gate opens with
   less queued, which was the case for a stalled peer's first plaintext pieces
   in Experiment D, and never for a reader that keeps its buffer near two
@@ -836,12 +837,12 @@ Arms, in C2's harness, N = 16, a ratio of 1, R = 32, all on D's binaries:
   decision. The order is set per worker, so if TLS on the same worker uses
   C's order, plaintext pieces run under it.
 
-Before the matrix, a calibration run on io_uring confirms h for a stalled
-3 MiB whole reply and h_p for an ungated stalled piece, from the runtime's
-free-slot count, with one to three stalled peers. It also records
-`ss -tmi` (the send buffer size and the bytes queued in it) for a stalled socket and for a drainer
-with a 4 KiB receive window, where the ratio of payload to buffer use matters, and the image's
-`rmem_max` and `wmem_max`. W4's values of k follow from it.
+Before the matrix, a calibration run on io_uring confirms h for a stalled 3 MiB
+whole reply and h_p for an ungated stalled piece, from the runtime's free-slot
+count, with one to three stalled peers. It also records `ss -tmi` (the send
+buffer size and the bytes queued in it) for a stalled socket and for a drainer
+with a 4 KiB receive window, where the ratio of payload to buffer use matters,
+and the image's `rmem_max` and `wmem_max`. W4's values of k follow from it.
 
 Workloads, four repetitions, with two extra repetitions of O0 whole:
 

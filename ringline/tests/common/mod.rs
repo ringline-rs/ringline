@@ -17,8 +17,9 @@ use std::time::{Duration, Instant};
 ///
 /// The client end is bound to `127.0.0.1:0` before it connects. Linux lets a
 /// later `connect` take a port that an earlier `connect` chose as its own
-/// source port when the two 4-tuples differ (`__inet_hash_connect` skips only
-/// ports a `bind` took). A connect to this port could then choose the port
+/// source port when the two 4-tuples differ, and skips only ports a `bind`
+/// took (from reading kernel source before the owner's 2026-12-07 rule; not
+/// verified by measurement). A connect to this port could then choose the port
 /// itself as its source and connect to itself, so the connect succeeds instead
 /// of being refused.
 pub fn refusing_port() -> ((TcpStream, TcpStream), u16) {

@@ -365,36 +365,44 @@ until the reading task is polled and parses, which `latency_ns` does.
 
 I don't know how large the gap between receipt and batch time is under a
 loaded client. Measuring it needs a build used only for the measurement and
-a bpftrace script. Neither exists yet; the rest of this section describes them
-as proposed.
+a second clock on receipt. Neither exists yet; the rest of this section
+describes them as proposed.
 
 The build logs, per record, the connection's socket 4-tuple, the batch time
 (already `CLOCK_MONOTONIC` nanoseconds on Linux) and `delivered` after the
 record. The log goes into a preallocated in-memory buffer, dumped at exit.
 
-A bpftrace script reads `tcp_sock::bytes_received`, the count of in-order
-bytes received, at `fentry:tcp_rcv_established`, keyed by socket. At
-`fexit:tcp_rcv_established` it emits a sample only if the count increased: the
-4-tuple, `nsecs` (also `CLOCK_MONOTONIC`) and the new count. Pure ACKs, window
-updates, out-of-order segments and duplicates do not advance the count, so they
-emit nothing. The script filters on the server port, and connections are keyed
-by 4-tuple and lifetime, since a 4-tuple can be reused.
+An earlier version of this section proposed a bpftrace probe on an internal
+TCP receive function, reading a field of the kernel's TCP socket structure.
+Both names came from kernel source, and that design is withdrawn under the
+owner's 2026-12-07 rule against reading it.
 
-The gap for each sample is the time from its `nsecs` to the batch time of the
-first record whose `delivered` reaches its count. A FIN adds one to the count
-and matches no record. Unmatched samples are counted and reported. On
-io_uring every matched gap must be at least zero: the softirq holds the socket
-lock through `fexit`, and the receive copy needs that lock, so the clock read
-comes later. A negative gap means the join is wrong. Mio has no such check,
-since its batch time can precede receipt. The measurement uses plaintext
-connections, since TLS offsets count plaintext and `bytes_received` counts
-ciphertext. Whether `fexit:tcp_rcv_established` attaches on the rig's guest
-kernel is checked with `bpftrace -l` first.
+The receipt clock comes from a packet capture on the client host instead:
+`tcpdump` (or any pcap reader) records each segment's arrival time and TCP
+sequence number, and the sequence number less the connection's initial
+sequence number is the byte offset the segment ends at. The capture filters
+on the server port, and connections are keyed by 4-tuple and lifetime, since
+a 4-tuple can be reused. The capture's clock is `CLOCK_REALTIME`, so the
+build also logs one pair of `CLOCK_MONOTONIC` and `CLOCK_REALTIME` readings
+to convert between them. Retransmitted and out-of-order segments are
+dropped from the join.
 
-The probe time is when TCP processed the data, which under GRO or the socket
-backlog is later than wire arrival. If the median gap under load is more than
-10% of the median `ttfb_ns`, the batch time is a poor proxy for receipt, and a
-kernel timestamp on the shared receive path is worth designing.
+The gap for each segment is the time from its capture timestamp to the batch
+time of the first record whose `delivered` reaches its end offset. A FIN
+adds one to the sequence space and matches no record. Unmatched segments are
+counted and reported. A negative gap on io_uring means the join or the clock
+conversion is wrong; mio has no such check, since its batch time can precede
+receipt. The measurement uses plaintext connections, since TLS offsets count
+plaintext and sequence numbers count ciphertext.
+
+The capture timestamp is taken where the packet tap sees the segment, before
+TCP processes it, and under GRO one captured packet can carry several
+segments. Whether that is close enough to receipt for this purpose is not
+measured. If the median
+gap under load is more than 10% of the median `ttfb_ns`, the batch time is a
+poor proxy for receipt, and a receive timestamp on the shared receive path
+(`SO_TIMESTAMPING`, documented in the kernel's timestamping interface) is
+worth designing.
 
 ## Streaming clients
 

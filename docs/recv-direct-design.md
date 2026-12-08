@@ -446,11 +446,13 @@ returned 0 or failed leaves the flag clear, as does a new connection. If
 bytes are already queued when a `POLL_FIRST` receive is armed, arming the
 poll finds the socket readable and the kernel issues the receive from
 task_work without waiting for the socket's wakeup. A Unix-domain connection
-never polls first: af_unix reports no `msg_inq` before 6.17, so on those
-kernels io_uring does not report `SOCK_NONEMPTY` for it, and ringline
-excludes Unix-domain connections on every kernel. `SOCK_NONEMPTY` is also
-set when only a FIN is queued (`tcp_inq_hint` reports 1 after a FIN); the
-next receive then tries first and returns 0.
+never polls first: before Linux 6.17 io_uring does not report
+`SOCK_NONEMPTY` for a Unix-domain socket (from reading kernel source before
+the owner's 2026-12-07 rule; not verified by measurement), and ringline
+excludes Unix-domain connections on every kernel. `SOCK_NONEMPTY` can also
+be set when only a FIN is queued (the commit message of 2c7f02321996 in
+`docs/recv-kernel-errata.md`; not measured here); the next receive then
+tries first and returns 0.
 
 If the kernel cannot allocate the poll, it hands the receive to io-wq,
 which issues it once and, since `POLL_FIRST` refuses the first attempt,

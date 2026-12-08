@@ -64,7 +64,7 @@ Parameters the model assumes, derived, not measured:
   530 µs apart, because the worker builds each 3 MiB reply; the model has no
   CPU time.
 - 896 B of send-buffer overhead per segment (from reading kernel source
-  before the owner's 2026-12-08 rule; not verified by measurement). That
+  before the owner's 2026-12-07 rule; not verified by measurement). That
   gives 69.6% payload at 2 KiB segments. The design's 61% corresponds to an
   overhead of 1,280 B per segment. An overhead of 1,280 B changes no outcome
   below.
@@ -149,9 +149,10 @@ of 512, and the stalled peers' sockets from `ss -tmi` every 100 ms:
   the 3 MiB. h_p = 8 slots per stalled ungated piece, the whole run, as the
   model had it. The ungated limit is floor(504 / 8) = 63, so W4 runs k = 4,
   56, 72 and 128 as planned.
-- A stalled peer's socket: `SO_SNDBUF` (`ss -tm`, tb) 1,048,576 and bytes
-  queued in the send buffer 1,078,336, one segment past the buffer. Its MSS is 32,768, the case in which the model predicts
-  that 128 KiB gated pieces pass W4 at 256 KiB (they fail at 4 and 8 KiB).
+- A stalled peer's socket: `SO_SNDBUF` (`ss -tm`, tb) 1,048,576 and bytes queued
+  in the send buffer 1,078,336, one segment past the buffer. Its MSS is 32,768,
+  the case in which the model predicts that 128 KiB gated pieces pass W4 at 256
+  KiB (they fail at 4 and 8 KiB).
 - The drainer (CAL-DRAIN, 3 MiB at 512 KiB/s, 4 KiB receive window): MSS
   2,048 and `snd_wnd` 4,096, as derived. Whole replies aborted its three
   replies at `settle_limit`; ungated pieces completed all three, 30 of 72
@@ -181,10 +182,10 @@ each episode, so the matrix stays on its build and the gate's fixes go with the
 fast-path specification's PR.
 
 On the build with the first fix, the whole-sends test read the kernel's figures
-through `NETLINK_SOCK_DIAG`: the gate started on a socket with 1,761,664
-bytes queued in the send buffer and `SO_SNDBUF` 2,626,560, not writable, and by
-the time it resolved `SO_SNDBUF` had grown to 4,194,304 and the socket was writable. The gate was
-right; loopback's autotuning moved the threshold.
+through `NETLINK_SOCK_DIAG`: the gate started on a socket with 1,761,664 bytes
+queued in the send buffer and `SO_SNDBUF` 2,626,560, not writable, and by the
+time it resolved `SO_SNDBUF` had grown to 4,194,304 and the socket was writable.
+The gate was right; loopback's autotuning moved the threshold.
 
 A pilot on the matrix's build checked the gate in D's own setting before the
 matrix: W4 with 128 stalled peers and gated 128 KiB pieces, one run each at
@@ -315,8 +316,10 @@ whole, O0 ungated 128 KiB and O0 gated 128 KiB (`01a1e3df-70e8` to
 recorded nothing: the image has no `perf`, and `apt-get install` needs an
 `apt-get update` first. Samples are bucketed per reply by
 `send-admission-d-profile-buckets.py`; a sample goes to the first bucket whose
-frames are in its stack: loopback receive (the kernel's network receive path), the kernel's TCP send path, poll, other io_uring, then
-user space. Profiled replies took longer than unprofiled ones (O0 whole's p50
+frames are in its stack: loopback receive (`net_rx_action`, `tcp_v4_rcv` and
+the like), kernel send (`tcp_sendmsg` and the like), poll, other io_uring,
+then user space. The frame names are perf symbols the script matches in
+these runs' stacks. Profiled replies took longer than unprofiled ones (O0 whole's p50
 3,212 against 2,813 µs), so only the shares are used.
 
 Prediction, written before these runs:
@@ -343,7 +346,8 @@ CPU 0's busy time per reply (µs, mean of two runs; idle excluded):
 | total busy | 3,215 | 4,342 | 4,557 | +1,342 |
 
 The reader-wakeup row is the samples whose leaf is
-`_raw_spin_unlock_irqrestore` called from `sock_def_readable`: cpu-clock
+`_raw_spin_unlock_irqrestore` called from `sock_def_readable` (perf symbols
+in runs `01a1e3df-70e8` to `01a1e3df-7319`): cpu-clock
 samples taken with interrupts off are recorded where they are re-enabled, so
 the leaf stands for the wakeup of the client's reading thread on another
 CPU, an IPI. The widest run-to-run spreads are gated's loopback receive
@@ -354,8 +358,9 @@ each run's range.
   on the sending CPU, and three quarters of that is waking the reader:
   in pieces the reader drains the socket and sleeps between sends, so it is
   woken more often. Over a NIC this work runs on the client's machine.
-- Kernel send grows 359 µs per reply, about 225 of it in the kernel zeroing
-  new pages (page zeroing in the send path): 687 against 912 µs.
+- Kernel send grows 359 µs per reply, about 225 of it in `clear_page_rep`
+  under `prep_new_page` from `sk_page_frag_refill` (perf stack in the same
+  runs), page zeroing: 687 against 912 µs.
 - The copy into send slots costs 313 µs less per reply in 128 KiB pieces. I
   infer that a 128 KiB piece's slots are still in cache when they are
   reused, where a 7 MiB reply's are not; I did not measure cache misses.

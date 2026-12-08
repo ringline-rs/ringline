@@ -123,8 +123,7 @@ impl UdpSocketState {
 /// The largest UDP payload a single datagram, or the whole of a GSO send, can
 /// carry: the 16-bit length of an IPv4 packet less its 20-byte header and the
 /// 8-byte UDP header, or of an IPv6 payload less the UDP header. The kernel
-/// fails a longer send with `EMSGSIZE` (`udp_sendmsg`, `__ip_append_data`,
-/// `__ip6_append_data`).
+/// fails a longer send with `EMSGSIZE` (udp(7)).
 pub(crate) fn udp_max_payload(peer: &SocketAddr) -> usize {
     match peer {
         SocketAddr::V4(_) => 65_535 - 20 - 8,

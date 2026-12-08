@@ -203,7 +203,7 @@ tables above in every arm:
   measured.
 - The completions of the target's own hangup poll and of the connect, which
   the probe did not record. A disconnect should complete the poll with an error
-  on the socket (from reading kernel source before the owner's 2026-12-08 rule;
+  on the socket (from reading kernel source before the owner's 2026-12-07 rule;
   not verified by measurement).
 
 ## Lessons / open questions

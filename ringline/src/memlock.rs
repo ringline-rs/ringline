@@ -2,12 +2,12 @@
 //! limit before any worker exists and an `ENOMEM` can name the cause.
 //!
 //! Registered (fixed) buffers are charged on every kernel. On a kernel that
-//! charges rings, the SQ/CQ ring region, the SQE array and each provided
-//! buffer ring are charged too, by their pages. Linux 6.14 to 7.2 charge rings, except 7.2.y from
-//! 7.2.11 and 6.18.y from 6.18.58, which carry 7.3's b59cabf9b4ac ("io_uring:
-//! do not charge the SQ/CQ rings to RLIMIT_MEMLOCK"). Kernels before 6.14 and
-//! from 7.3 do not. A distribution kernel can carry that change under any
-//! version, so [`kernel_charges_rings`] tests the running kernel.
+//! charges rings, the SQ/CQ ring region, the SQE array and each provided buffer
+//! ring are charged too, by their pages. Linux 6.14 to 7.2 charge rings, except
+//! 7.2.y from 7.2.11 and 6.18.y from 6.18.58, which carry 7.3's b59cabf9b4ac
+//! ("io_uring: do not charge the SQ/CQ rings to RLIMIT_MEMLOCK"). Kernels
+//! before 6.14 and from 7.3 do not. A distribution kernel can carry that change
+//! under any version, so [`kernel_charges_rings`] tests the running kernel.
 //!
 //! Where rings are charged, each ring's charge is added separately; rings do
 //! not share one. The kernel adds every charge to what the same user has

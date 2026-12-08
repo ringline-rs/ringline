@@ -463,8 +463,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             // iteration, so a timer armed in this iteration bounds this wait.
             //
             // A zero bound (a deadline has passed) takes the non-blocking
-            // enter: the kernel would arm an hrtimer and schedule even for a
-            // timeout already past.
+            // enter: the kernel would arm a timer and schedule even for a
+            // timeout already past (from reading kernel source before the
+            // owner's 2026-12-07 rule; not verified by measurement).
             if self.may_block() {
                 match self.wait_bound() {
                     Some(bound) if bound.is_zero() => {
@@ -1744,14 +1745,14 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
 
     /// Arm the hangup poll of an open connection whose hangup peek returned
     /// `-EAGAIN` or `-EINTR`. The peek is a `MSG_PEEK | MSG_DONTWAIT` receive,
-    /// which completes with `-EAGAIN` when nothing is queued (recv(2)). A
-    /// peek that returns `-EAGAIN` sees no data, no FIN and no pending socket
-    /// error. After a hangup poll completion, the poll may have fired on
-    /// something the peek does not see: a socket error that a send took
-    /// first, or `EPOLLERR` for a non-empty error queue, which a receive
-    /// without `MSG_ERRQUEUE` does not read. Without a poll, nothing would see a later FIN or reset
-    /// while no read parks (PL1). A recheck peek that finds the poll still
-    /// armed needs nothing.
+    /// which completes with `-EAGAIN` when nothing is queued (recv(2)). A peek
+    /// that returns `-EAGAIN` sees no data, no FIN and no pending socket error.
+    /// After a hangup poll completion, the poll may have fired on something the
+    /// peek does not see: a socket error that a send took first, or `EPOLLERR`
+    /// for a non-empty error queue, which a receive without `MSG_ERRQUEUE` does
+    /// not read. Without a poll, nothing would see a later FIN or reset while
+    /// no read parks (PL1). A recheck peek that finds the poll still armed
+    /// needs nothing.
     ///
     /// The first such peek re-arms the poll at once. A poll on a socket whose
     /// error queue stays non-empty completes at once (`EPOLLERR` cannot be
@@ -3614,7 +3615,8 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
 
         // Count a pending notification exactly when the kernel says one is
         // coming: IORING_CQE_F_MORE on the main CQE. It is set on error and on
-        // a zero result too (`io_sendrecv_fail`, `io_sendmsg_zc`), so keying on
+        // a zero result too (from reading kernel source before the owner's
+        // 2026-12-07 rule; #487 is the bug it caused), so keying on
         // `result > 0` released the entry early, and the late notification
         // then decremented whichever send reused it (#487). Without F_MORE no
         // notification follows, and counting one would leak the entry.
@@ -8230,8 +8232,8 @@ mod tests {
             events: libc::POLLRDHUP,
             revents: 0,
         };
-        // Linux 6.1 releases a closed fixed file about 1.1 s later (`HZ` in
-        // `io_rsrc_node_ref_zero`), measured on 6.1.159.
+        // Linux 6.1 releases a closed fixed file about 1.1 s later, measured
+        // on 6.1.159.
         let n = unsafe { libc::poll(&mut pfd, 1, 2500) };
         n > 0 && pfd.revents & (libc::POLLRDHUP | libc::POLLHUP) != 0
     }
@@ -10003,9 +10005,9 @@ mod tests {
     const CQE_F_NOTIF: u32 = 1 << 3; // IORING_CQE_F_NOTIF
 
     /// The kernel posts a ZC notification whenever the main CQE carries
-    /// `IORING_CQE_F_MORE` -- including on error (`io_sendrecv_fail`) and on
-    /// a zero result (`io_sendmsg_zc` sets it unconditionally). The entry must
-    /// stay in use until that notification arrives.
+    /// `IORING_CQE_F_MORE` -- including on error and on a zero result (from
+    /// reading kernel source before the owner's 2026-12-07 rule). The entry
+    /// must stay in use until that notification arrives.
     #[test]
     fn handle_send_msg_zc_error_with_f_more_waits_for_its_notification() {
         for result in [-libc::ECONNRESET, 0] {

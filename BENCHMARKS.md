@@ -197,11 +197,12 @@ arms is not known.
 
 **The closed-loop order is a saturation effect.** ringline arms a connection's
 receive in the same submission as the response it sends, so the receive finds
-the socket empty. The profile of perf run `01a1bee6` shows the receive being
-armed as a poll and completing later from DEFER_TASKRUN task work. The
-multishot receive that #699 replaced shows the same poll arm and task work in
-that profile. That profile
-also shows tokio-uring's reads completing inline, with no poll arm. The likely
+the socket empty. In the profile of perf run `01a1bee6` the receive's samples
+fall under the perf symbols `__io_arm_poll_handler`, `io_queue_async` and
+`__io_run_local_work`: a poll arm, and completion later from task work. The
+multishot receive that #699 replaced shows the same symbols in that profile.
+That profile also shows tokio-uring's reads completing inline, with no poll
+arm. The likely
 reason, not measured directly, is that tokio-uring submits its read one loop
 iteration later, when at saturation the next request has usually arrived.
 Offered a fixed rate below saturation, tokio-uring costs more per operation
@@ -230,16 +231,16 @@ reps per open-loop rate, all three arms interleaved):
 | 400,000 offered | 25.37 [25.06–25.76] | 25.63 [25.38–26.12] | 30.30 [29.45–30.48] |
 | 550,000 offered | 22.06 [21.80–22.33] | 22.26 [22.13–22.32] | 23.13 [22.68–23.22] |
 
-In closed loop the option cuts the samples spent in DEFER_TASKRUN task-work
-processing from 15.8% to 0.7% of server samples (inclusive), and the poll arm
-no longer appears in the profile. Below saturation the receive still finds the socket empty: the
-200,000 profiles in runs `01a1c0fb` and `01a1c104` keep the poll arm and the
-task work. There the merged variant costs up to 2% more CPU per operation,
-within the run-to-run range. In run `01a1c104` it measured 34.47 µs/op against
-33.77 without the flag at 200,000 offered, and 25.66 against 25.41 at 400,000.
-At 200,000 it also issued 0.96–0.99 syscalls/op against 0.81–0.85. The earlier
-variant's 200,000 range in that run sits entirely above `uring-fwd`'s
-(34.21–35.39 against 33.35–34.10).
+In the closed-loop profiles of these runs the option cuts the perf symbol
+`__io_run_local_work` from 15.8% to 0.7% of server samples (inclusive), and
+`__io_arm_poll_handler` no longer appears. Below saturation the receive still
+finds the socket empty: the 200,000 profiles in runs `01a1c0fb` and `01a1c104`
+keep the poll arm and the task work. There the merged variant costs up to 2%
+more CPU per operation, within the run-to-run range. In run `01a1c104` it
+measured 34.47 µs/op against 33.77 without the flag at 200,000 offered, and
+25.66 against 25.41 at 400,000. At 200,000 it also issued 0.96–0.99 syscalls/op
+against 0.81–0.85. The earlier variant's 200,000 range in that run sits entirely
+above `uring-fwd`'s (34.21–35.39 against 33.35–34.10).
 
 **Syscall count is not what separates the runtimes.** `tokio-pc` and `mio`
 issue 2.01 syscalls per operation against `uring-fwd`'s 0.03, and cost within

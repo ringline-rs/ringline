@@ -9,11 +9,12 @@
 //!
 //! The kernel must accept the flag, and must charge a send from a registered
 //! buffer to the socket's send buffer the same as a send of the same bytes
-//! from plain iovecs. A report against Linux 6.3 and later
-//! describes a send from a registered buffer in a huge page being charged
-//! by its offset in the page: a 4 KiB send near the end of a 2 MiB page is
-//! charged about 2 MiB. The socket then runs out of send buffer after a few
-//! sends: over 10 GbE,
+//! from plain iovecs. On kernels without the charge fix, a send from a
+//! registered buffer in a huge page is charged by its offset in the page: a
+//! 4 KiB send near the end of a 2 MiB page is charged about 2 MiB. The
+//! probe measured this as `Overcharged` on Debian 6.12 and kernel.org 7.3.4
+//! (the "Measured results" table in `docs/fixed-buffer-sends.md`). The
+//! socket then runs out of send buffer after a few sends: over 10 GbE,
 //! 16 KiB sends from a THP-backed registered region ran at 1.9 Gb/s instead
 //! of 9.4 (report:
 //! <https://lore.kernel.org/io-uring/CAC+fX10wVVSqGnfCg+aazorsCxB34sUDV-XJiBPd6R3Kuqc-7Q@mail.gmail.com/>).
@@ -22,9 +23,10 @@
 //! Distribution kernels can carry it, or not, under any version number, so
 //! the probe measures the charge instead of reading the version.
 //!
-//! The report concerns THP-backed regions. Whether a send from a region in
-//! base pages only is charged correctly on every kernel that takes the flag
-//! was not verified here; the probe has a result for each kind.
+//! On the same two kernels, without the fix, the probe measured sends from
+//! a region in base pages only as `Enabled`: they were charged as plain
+//! sends. Other kernels are not measured, so the probe has a result for
+//! each kind of region.
 //!
 //! The probe sends 4 KiB from plain iovecs, then from the last page of each
 //! of two registered buffers, four base pages advised `MADV_NOHUGEPAGE` and a

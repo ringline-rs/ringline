@@ -133,20 +133,20 @@ mechanism and can be verified by reading the code:
 >   (buffered)" row misattributes the first copy — see the correction at the
 >   top of this document.
 > - **"kTLS, software" is better than 1, not equal to it.** `sendmsg` does
->   *not* copy the plaintext in. `tls_sw_sendmsg_locked` takes
->   `sk_msg_zerocopy_from_iter` (`net/tls/tls_sw.c:1103-1106`), which pins the
->   caller's pages with `iov_iter_get_pages2`; the AEAD then reads those pages
->   directly and writes separately allocated ciphertext pages. The plaintext
->   never enters the kernel. Measured, not inferred: kprobes on hv02 counted
->   that branch taken `iters × ceil(size / 16 KiB)` times in every send mode —
->   including on an io_uring fixed descriptor and under forced `IOSQE_ASYNC`
->   offload — with the copy path never entered.
-> - **"kTLS + NIC offload (`TLS_HW`)" is not 0.** `tls_device_sendmsg`'s
->   ordinary path calls `tls_device_copy_data`
->   (`net/tls/tls_device.c:493-524`), which is `copy_from_iter` +
->   `copy_from_iter_nocache`. Device offload removes the CPU *crypto*, not the
->   copy. Zero is reachable only via `MSG_SPLICE_PAGES`, which does not compose
->   with ringline's pool-slot send path. This row was wrong in the same
+>   *not* copy the plaintext in: software kTLS pins the caller's pages and
+>   encrypts from them into separate ciphertext pages. Measured on hv02
+>   (Linux 6.12.74, experiment `01a07207-0da5-714b-fcce-7e5bb5898f50`;
+>   `ktls-design.md` P-3 and P-21): the pinned-pages path was taken
+>   `iters × ceil(size / 16 KiB)` times in every send mode, including on an
+>   io_uring fixed descriptor and under forced `IOSQE_ASYNC` offload, and the
+>   copy path was never entered.
+> - **"kTLS + NIC offload (`TLS_HW`)" is not 0.** The ordinary `sendmsg` path
+>   of device offload copies the plaintext into the kernel; device offload
+>   removes the CPU *crypto*, not the copy (`ktls-design.md` P-6: from
+>   reading kernel source before the owner's 2026-12-07 rule; not verified by
+>   measurement, since no host we own has `TLS_HW`). Zero is reachable only
+>   via `MSG_SPLICE_PAGES`, which does not compose with ringline's pool-slot
+>   send path. This row was wrong in the same
 >   direction as the 1-copy claim already retracted above, and it was the
 >   number the whole 800 GbE argument below was aimed at.
 
@@ -166,7 +166,7 @@ citations.
 | TLS send path | userspace | kernel | total | status |
 |---|---|---|---|---|
 | Today, buffered **or** unbuffered engine | 2 | 1 | **3** | measured (allocation counter, #351) |
-| kTLS_SW, pinned-pages path | 1 (pool slot) | 0 | **1** | measured (kprobes, hv02) |
+| kTLS_SW, pinned-pages path | 1 (pool slot) | 0 | **1** | measured (kprobes, hv02, experiment `01a07207-0da5-714b-fcce-7e5bb5898f50`) |
 | kTLS_SW, ordinary path | 1 (pool slot) | 1 | **2** | source; the fallback if the page pin fails |
 | kTLS_HW (`TLS_HW`) | 1 (pool slot) | 1 | **2**, and no CPU crypto | source; unreachable on any host we own |
 | kTLS + `MSG_SPLICE_PAGES` | 0 | 0 | **0** | does not compose with pool-slot sends |
@@ -650,7 +650,9 @@ a detour.
 > 2. **Software kTLS does help, and `TLS_HW` does not reach zero.** The kernel
 >    pins the caller's pages rather than copying them in, so software kTLS is
 >    the *cheapest* row in the table and needs no special hardware; `TLS_HW`
->    still copies via `tls_device_copy_data` and removes only the CPU crypto.
+>    still copies the plaintext in and removes only the CPU crypto (from
+>    reading kernel source before the owner's 2026-12-07 rule; not verified
+>    by measurement).
 >
 > The structural case for kTLS below is therefore real, but it points at
 > **software** kTLS on commodity NICs rather than at an offload endpoint. That

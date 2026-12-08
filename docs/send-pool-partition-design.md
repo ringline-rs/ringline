@@ -595,18 +595,18 @@ one bounded send waits per connection; section 3), so neither is built.
 ## Prior art
 
 Most mechanisms here have a precedent; none is listed for the TLS ordering.
-The sources were read on 2026-11-18, before the owner's 2026-12-08 rule against
+The sources were read on 2026-11-18, before the owner's 2026-12-07 rule against
 reading kernel source; where only part of a claim could be checked, the entry
 says so, and no kernel claim here is verified by a run.
 
-- Per-socket send buffers in Linux TCP. A socket's queued bytes are limited
-  by `SO_SNDBUF` (`net.ipv4.tcp_wmem`), and `tcp_mem` limits all TCP sockets
-  together (tcp(7)). A socket at its limit is not reported writable again
-  until its free space is a fraction of its queued bytes; the design took
-  that to mean it becomes writable once its queued bytes fall to about two
-  thirds of `SO_SNDBUF` (from kernel source, unverified by a run). The cap here is the per-socket
-  limit applied to the send pool, and open question 3 asks whether to copy
-  the gap between the limit and the point at which a connection resumes.
+- Per-socket send buffers in Linux TCP. A socket's queued bytes are limited by
+  `SO_SNDBUF` (`net.ipv4.tcp_wmem`), and `tcp_mem` limits all TCP sockets
+  together (tcp(7)). A socket at its limit is not reported writable again until
+  its free space is at least half its queued bytes, so once its queued bytes
+  fall to about two thirds of `SO_SNDBUF` (from kernel source, unverified by a
+  run). The cap here is the per-socket limit applied to the send pool, and open
+  question 3 asks whether to copy the gap between the limit and the point at
+  which a connection resumes.
 - Netty's `WriteBufferWaterMark`. A channel becomes unwritable when its
   outbound buffer's pending bytes exceed the high mark (64 KiB by default)
   and writable again when they fall below the low mark (32 KiB), and the

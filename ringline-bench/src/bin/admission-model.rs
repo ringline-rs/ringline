@@ -37,24 +37,23 @@
 //! in the buffer, which is when its `SendCompletion` resolves, and is
 //! delivered when the peer has read its last byte.
 //!
-//! Send-buffer charge. The paragraph above is the model at its defaults. Given a peer
-//! receive window W (`--rwnd` and the per-kind `--*-rwnd`, part of K), a
-//! segment size (`--seg` and `--*-seg`) and `--skb-overhead`, K splits into
-//! the peer's receive buffer, W bytes of payload, and the send queue,
-//! `sndbuf` = K - W bytes of send-buffer charge. Bytes leave the send queue once the
-//! peer's receive buffer takes them: by time t, the first
-//! min(written, read(t) + W) bytes, with no delay, as on loopback. The
-//! queue's charge, q, is its payload plus `--skb-overhead` for each segment
-//! not wholly out of the queue. A write first tops up the queue's last
-//! segment to the segment size, then starts each new segment only while
-//! q < `sndbuf`, so the last segment can take q past `sndbuf` by up to one
-//! segment; a stalled peer's socket showed the bytes queued 1,078,336 against
-//! `sndbuf` 1,048,576 (`docs/journal/2026-11-send-admission-d.md`).
-//! `POLLOUT` holds while q <= `--writable` x `sndbuf`; at the default of 2/3
-//! that is q + q / 2 <= `sndbuf` to within a byte, the rule
-//! `writable_gate.rs` applies.
-//! With a segment size of 0, a write is cut at the buffer's limit and q is
-//! the payload alone, which with W = 0 is the model above.
+//! Send-buffer charge. The paragraph above is the model at its defaults. Given
+//! a peer receive window W (`--rwnd` and the per-kind `--*-rwnd`, part of K), a
+//! segment size (`--seg` and `--*-seg`) and `--skb-overhead`, K splits into the
+//! peer's receive buffer, W bytes of payload, and the send queue,
+//! `sndbuf` = K - W bytes of send-buffer charge. Bytes leave the send queue
+//! once the peer's receive buffer takes them: by time t, the first
+//! min(written, read(t) + W) bytes, with no delay, as on loopback. The queue's
+//! charge, q, is its payload plus `--skb-overhead` for each segment not wholly
+//! out of the queue. A write first tops up the queue's last segment to the
+//! segment size, then starts each new segment only while q < `sndbuf`, so the
+//! last segment can take q past `sndbuf` by up to one segment; a stalled peer's
+//! socket showed the bytes queued 1,078,336 against `sndbuf` 1,048,576
+//! (`docs/journal/2026-11-send-admission-d.md`). `POLLOUT` holds while q <=
+//! `--writable` x `sndbuf`; at the default of 2/3 that is q + q / 2 <= `sndbuf`
+//! to within a byte, the rule `writable_gate.rs` applies. With a segment size
+//! of 0, a write is cut at the buffer's limit and q is the payload alone, which
+//! with W = 0 is the model above.
 //!
 //! Server. As `admission-server`, one task per connection: it reads a
 //! request, builds the reply, waits in the FIFO for admission, and reads the
@@ -262,7 +261,8 @@ struct Args {
     #[arg(long, default_value_t = 1000)]
     backstop_ms: u64,
     /// Payload bytes of `--kbuf` that the peer's receive buffer of a
-    /// fast-reading connection takes (see Send-buffer charge in the module docs).
+    /// fast-reading connection takes (see Send-buffer charge in the module
+    /// docs).
     #[arg(long, default_value_t = 0)]
     rwnd: u64,
     /// Largest segment payload on fast-reading connections; 0: no segments.
@@ -1204,7 +1204,7 @@ impl Conn {
         self.read_at(t) + self.rwnd
     }
 
-    /// The send queue's charge at `t` ((bytes queued in the send buffer)).
+    /// The send queue's charge at `t` (the bytes queued in the send buffer).
     fn queued(&self, t: u64) -> u64 {
         let acked = self.written.min(self.ack_limit(t));
         let gone = self.segs.partition_point(|&end| end <= acked);

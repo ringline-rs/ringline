@@ -3182,12 +3182,12 @@ impl SendHalf {
         self.conn.writable()
     }
 
-    /// The socket's send buffer in bytes (`SO_SNDBUF`; on Linux the value the kernel
-    /// reports, which grows with the connection while the kernel tunes
+    /// The socket's send buffer in bytes (`SO_SNDBUF`; on Linux the value the
+    /// kernel reports, which grows with the connection while the kernel tunes
     /// it). A server that sends a large reply in pieces gated on
-    /// [`writable`](Self::writable) sizes each piece from it: on Linux a
-    /// piece whose bytes and per-segment overhead fit in a third of the
-    /// buffer goes into the socket whole once the gate opens.
+    /// [`writable`](Self::writable) sizes each piece from it: on Linux a piece
+    /// whose bytes and per-segment overhead fit in a third of the buffer goes
+    /// into the socket whole once the gate opens.
     ///
     /// On io_uring the socket is a fixed file, so this installs a real
     /// descriptor for it with `IORING_OP_FIXED_FD_INSTALL`, reads the option
