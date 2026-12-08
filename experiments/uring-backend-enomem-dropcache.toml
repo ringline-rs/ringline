@@ -1,0 +1,212 @@
+# CI's "Test (portable driver on io_uring)" job sequence on one VM, `loops`
+# times, for each arm in `arms`, on the same tree (`ref` plus `patch_artifact`, which
+# adds a state dump at ring-setup ENOMEM, lines starting `ENOMEM_STATE`):
+#
+# - arm A runs the job's three commands as CI does today;
+# - arm C builds each nextest selection first (`--no-run`), then runs
+#   `sync`, drops the clean page cache (`vm.drop_caches=3`) and compacts
+#   memory (`vm.compact_memory=1`), then runs the tests. Buddyinfo's Normal
+#   zone line is logged before and after the drop (`DROP` lines).
+#
+# `arms` lists the arms the guest runs. Each loop runs them in that order, in
+# separate checkouts and target directories. Read `LOOP i arm=...
+# cmd=... rc=... enomem=...` lines in run.log, failures in fails.out.
+#
+# Run each arm on its own fresh guest with one loop: an arm A loop that
+# follows a drop on the same guest is not a control. Submit once per arm with
+#   systemslab submit experiments/uring-backend-enomem-dropcache.toml \
+#     -p ref=<commit on {repo}> -p patch_artifact=<artifact id> -p arms=A
+# and again with `-p arms=C`. `patch_artifact` is a git diff against `ref`
+# that prints `ENOMEM_STATE`
+# lines (meminfo, buddyinfo, limits, cgroup memory files) when ring setup
+# fails with ENOMEM. That diff is not committed; the spec stops if it does
+# not apply.
+#
+# Background: the A/B of experiments/uring-backend-enomem-ab.toml (experiment
+# 01a252cc-1030-716f-c5d2-2469253e8422, 6 loops, Ubuntu 26.04 kernel 7.0)
+# failed with ring-setup ENOMEM in 4 of 18 control commands (loops 1-3) and in
+# 1 of 18 commands of the arm that set up small rings in the portable driver's
+# unit tests (portable event_loop tests failed instead). Every failure dump
+# showed MemAvailable over 14.4 GiB, MemFree 0.3-1.6 GiB, no free order-10
+# (4 MiB) block in the Normal zone, no cgroup limit, memlock unlimited;
+# several showed Dirty under 250 kB, so dirty pages are not required. Failed
+# setups asked for CQ 65536 (SQ 4096, or SQ 64 in listener_sockets and
+# mio_short_read). (The MemFree, MemAvailable and Dirty figures here were
+# corrected after a check of every dump's `ENOMEM_STATE` lines.)
+#
+# Run of 2026-12-08 (experiment 01a252eb-92a3-71ae-8d63-47f69b77d725, arms
+# "A C", 5 loops): arm A failed with ENOMEM in loop 1 (`pr`), arm C in none.
+# Before the first drop the Normal zone had 1 free order-10 block; after it,
+# 700. The drop also freed memory for arm A's later loops: from loop 2 on,
+# every `before` line showed over 1,300 free order-10 blocks, so arm A's
+# loops 2-5 were not controls. Hence the rerun with one arm per fresh guest
+# and one loop (`arms = "A"` or `"C"`, `loops = 1`).
+#
+# Prediction for the one-arm rerun, written before it ran: arm A fails with
+# ENOMEM on at least half of its guests (loop 1 failed on all three earlier
+# guests: 01a252b6-8df4, 01a252cc-1030, 01a252eb-92a3); arm C on none.
+#
+# One-arm rerun of 2026-12-08, four guests per arm (A: 01a25307-1fa9, -20d4,
+# -21e5, -22fa; C: 01a25307-2053, -214d, -2262, -2378): arm A failed with
+# ENOMEM on one guest of four (`pr`, 01a25307-1fa9), which refutes the
+# prediction for arm A; arm C failed on none. Before each drop arm C's guests
+# had 242 to 944 free order-10 blocks in the Normal zone; arm A's guests
+# record no count after a build. Counting only loops not preceded by a drop on
+# the same guest, over this spec, uring-backend-enomem-ab.toml and
+# uring-backend-enomem-repro.toml: arm A failed in 6 of 14 loops, arm C in 0
+# of 5 (01a252eb's loop 1 and the four one-arm guests; 01a252eb's arm C loops
+# 2-5 started with over 1,300 free order-10 blocks, as its arm A loops did,
+# and are excluded too). 0 of 5 against 6 of 14 is not significant (about 0.11
+# by Fisher's exact test, one-sided).
+#
+# Prediction for the second one-arm batch (eight guests per arm, labels
+# two-A-n and two-C-n), written before it ran: arm A fails with ENOMEM on
+# at least two guests; arm C on none. Arm C failing on any guest refutes
+# the drop as a fix. With these and the first batch, arm A at its rate so
+# far (about 0.4 per loop) would leave 13 C guests failure-free by chance
+# about 0.1% of the time. Arm A failing on fewer than two guests means the
+# batch says little about arm C.
+#
+# Second one-arm batch, 2026-12-08 (A: 01a25330-da28, -dd64, -e0a1, -e225,
+# -e3f1, -e597, -ea6a, -ed3d; C: 01a25330-db58, -df2d, -e191, -e2fa, -e49e,
+# -e702, -eb88, -eeb3): arm A failed with ENOMEM on two guests (`pr`,
+# 01a25330-e225 and -ed3d), arm C on none; the prediction held. At the
+# failures the Normal zone had at most one free order-10 block (one in
+# 01a25330-e225's listener_sockets failure, none in the rest of the dumps).
+# Arm A never records buddyinfo after a build, so its count when a build
+# ends is not known. Arm C, before its drops, had 242 to 461 after the first
+# build on a fresh guest, 811 to 944 after the second (which follows a drop
+# and the `ws` tests), and 1 on 01a252eb, where arm A had run first. Totals,
+# counting loops not preceded by a drop: arm A 8 of 22, arm C 0 of 13 (about
+# 0.014 by Fisher's exact test, one-sided). Over those 13 loops of arm C, 700
+# to 1,793 order-10 blocks were free after each drop.
+#
+# Prediction for the first run, written before it ran: arm A fails with ENOMEM
+# in at least 2 of the loops across both VMs (about half the loops, as above);
+# arm C fails in none, and its `DROP` lines show over 100 free order-10 blocks
+# after the drop. Arm C failing with ENOMEM in any loop refutes the drop as a
+# fix (the condition is not only reclaimable page cache at the moment the
+# tests start). Arm A failing in none means the sweep did not reproduce the
+# condition and says nothing about arm C.
+
+name = "uring backend ENOMEM drop-cache A/C {label} on {image}"
+
+[params]
+image = "ubuntu-26.04-7.0"
+label = "base"
+ref = "c720d331"
+repo = "https://github.com/ringline-rs/ringline"
+patch_artifact = "set-me"
+loops = "1"
+arms = "A"
+threads = "4"
+jobs = "4"
+
+[[jobs]]
+name = "vm"
+tags = ["hypervisor", "x86_64"]
+
+[[jobs.steps]]
+uses = "anvil-vm"
+
+[jobs.steps.with]
+shape = "auto.c"
+image = "{image}"
+slots = 1
+memory_gib = 16
+ports = 0
+gpu = false
+boot_timeout = 600
+payload_timeout = 7000
+upload = true
+inputs = [
+  { artifact = "{patch_artifact}", name = "dump.patch", dest = "/home/anvil" },
+]
+artifacts = ["/home/anvil/run.log", "/home/anvil/sampler.log", "/home/anvil/fails.out"]
+payload = '''
+set -o pipefail
+echo 1 > /home/anvil/status
+(
+  cat /etc/anvil-instance.json 2>/dev/null; echo
+  echo "== guest =="; uname -r; nproc; grep PRETTY /etc/os-release; free -m
+  if ! command -v cc >/dev/null || ! command -v git >/dev/null; then
+    sudo apt-get update -qq
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential git curl >/dev/null
+  fi
+  if ! command -v cargo >/dev/null; then
+    curl -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal
+    . "$HOME/.cargo/env"
+  fi
+  rustc -V
+  mkdir -p "$HOME/.cargo/bin"
+  curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C "$HOME/.cargo/bin" || exit 1
+  sudo prlimit --pid $BASHPID --memlock=unlimited:unlimited --nofile=65536:65536 || exit 1
+  ulimit -l; ulimit -n
+  cat /proc/self/cgroup
+  CG=$(sed -n 's/^0:://p' /proc/self/cgroup)
+  ( while true; do
+      echo "S $(date +%s.%N) $(grep -E '^(MemFree|MemAvailable|Cached):' /proc/meminfo | tr -s ' ' | tr '\n' ' ')"
+      echo "B $(grep Normal /proc/buddyinfo | tr -s ' ')"
+      echo "P $(head -1 /proc/pressure/memory)"
+      echo "E $(tr '\n' ' ' < /sys/fs/cgroup$CG/memory.events 2>/dev/null)"
+      sleep 0.5
+    done ) > /home/anvil/sampler.log 2>&1 &
+  export RUSTFLAGS="--cfg ringline_uring_backend"
+  export CARGO_BUILD_JOBS={jobs}
+  export NEXTEST_TEST_THREADS={threads}
+  drop() {
+    echo "DROP $1 before $(grep Normal /proc/buddyinfo | tr -s ' ')"
+    sync
+    echo 3 | sudo tee /proc/sys/vm/drop_caches >/dev/null
+    echo 1 | sudo tee /proc/sys/vm/compact_memory >/dev/null
+    echo "DROP $1 after  $(grep Normal /proc/buddyinfo | tr -s ' ') $(grep MemFree /proc/meminfo | tr -s ' ')"
+  }
+  for arm in {arms}; do
+    git clone -q {repo} "$HOME/src$arm" || exit 1
+    git -C "$HOME/src$arm" checkout -q {ref} || exit 1
+    git -C "$HOME/src$arm" apply /home/anvil/dump.patch || exit 1
+    echo "arm $arm: $(git -C "$HOME/src$arm" status --short | tr '\n' ' ')"
+  done
+  first=$(echo {arms} | cut -d' ' -f1)
+  cd "$HOME/src$first"
+  CARGO_TARGET_DIR="$HOME/target$first" cargo run --locked -q -p ringline-bench --bin bench-server -- --print-backend || exit 1
+  : > /home/anvil/fails.out
+  for i in $(seq 1 {loops}); do
+    for arm in {arms}; do
+      cd "$HOME/src$arm"
+      export CARGO_TARGET_DIR="$HOME/target$arm"
+      for c in ws doc pr; do
+        case $c in
+          ws) if [ $arm = C ]; then cargo nextest run --locked --workspace --profile ci --no-run > /home/anvil/out 2>&1; drop "$i ws"; fi
+              cargo nextest run --locked --workspace --profile ci > /home/anvil/out 2>&1 ;;
+          doc) cargo test --locked --workspace --doc > /home/anvil/out 2>&1 ;;
+          pr) if [ $arm = C ]; then cargo nextest run --locked -p ringline --profile ci --no-run > /home/anvil/out 2>&1; drop "$i pr"; fi
+              cargo nextest run --locked -p ringline --profile ci > /home/anvil/out 2>&1 ;;
+        esac
+        rc=$?
+        n=$(grep -c 'Cannot allocate memory' /home/anvil/out)
+        echo "LOOP $i arm=$arm cmd=$c rc=$rc enomem=$n end=$(date +%s.%N) $(grep -E 'Summary|test result: FAILED' /home/anvil/out | tail -1)"
+        grep -E '^ +FAIL |ENOMEM_STATE|Cannot allocate' /home/anvil/out | sed "s/^/[$i $arm $c] /" >> /home/anvil/fails.out
+      done
+    done
+  done
+  echo 0 > /home/anvil/status
+  echo DONE
+) 2>&1 | tee /home/anvil/run.log
+exit 0
+'''
+
+[[jobs.steps]]
+uses = "upload-artifact"
+[jobs.steps.with]
+path = "run.log"
+
+[[jobs.steps]]
+uses = "upload-artifact"
+[jobs.steps.with]
+path = "sampler.log"
+
+[[jobs.steps]]
+uses = "upload-artifact"
+[jobs.steps.with]
+path = "fails.out"

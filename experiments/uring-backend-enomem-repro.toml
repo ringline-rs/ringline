@@ -1,0 +1,128 @@
+# Reproduce CI's "Test (portable driver on io_uring)" job sequence on one VM,
+# `loops` times, recording memory state at each ring-setup ENOMEM.
+#
+# The patch artifact (`git diff` against `ref`) may add a state dump at ring
+# setup ENOMEM (lines starting `ENOMEM_STATE`). A sampler records meminfo,
+# buddyinfo, memory PSI and the session cgroup's memory.events every 0.5 s
+# into sampler.log. Each loop runs the job's three test commands in order,
+# with RUSTFLAGS="--cfg ringline_uring_backend", so the `-p ringline` build
+# that rebuilds ringline without `unstable-accept` comes between them, as in
+# CI. `threads` and `jobs` stand in for the runner's 4 vCPUs.
+#
+# Read `LOOP i cmd=... rc=... enomem=...` lines in run.log.
+#
+# No prediction was written for this run; it set out only to reproduce the
+# failure and record state. Result (01a252b6-8df4-7114-12cd-eb310ecfbf2a,
+# main c720d331 plus the dump, Ubuntu 26.04, kernel 7.0.0-34, 3 loops): loop
+# 1 failed five portable-driver unit tests with ENOMEM in the `-p ringline`
+# command, within 0.1 s of each other; loops 2 and 3 passed. At the failures:
+# sq 4096, cq 65536, RLIMIT_MEMLOCK unlimited, memory.max max, memory.events
+# max 0, MemFree 0.93-1.44 GiB, MemAvailable 14.5 GiB, Dirty 1.2 GiB, no free
+# order-10 block in the Normal zone. Its successor with a control and a fix
+# arm is uring-backend-enomem-ab.toml.
+
+name = "uring backend ENOMEM repro {label} on {image}"
+
+[params]
+image = "ubuntu-26.04-7.0"
+label = "base"
+ref = "c720d331"
+repo = "https://github.com/ringline-rs/ringline"
+patch_artifact = "set-me"
+loops = "3"
+threads = "4"
+jobs = "4"
+
+[[jobs]]
+name = "vm"
+tags = ["hypervisor", "x86_64"]
+
+[[jobs.steps]]
+uses = "anvil-vm"
+
+[jobs.steps.with]
+shape = "auto.c"
+image = "{image}"
+slots = 1
+memory_gib = 16
+ports = 0
+gpu = false
+boot_timeout = 600
+payload_timeout = 7000
+upload = true
+inputs = [
+  { artifact = "{patch_artifact}", name = "change.patch", dest = "/home/anvil" },
+]
+artifacts = ["/home/anvil/run.log", "/home/anvil/sampler.log", "/home/anvil/fails.out"]
+payload = '''
+set -o pipefail
+echo 1 > /home/anvil/status
+(
+  cat /etc/anvil-instance.json 2>/dev/null; echo
+  echo "== guest =="; uname -r; nproc; grep PRETTY /etc/os-release; free -m
+  if ! command -v cc >/dev/null || ! command -v git >/dev/null; then
+    sudo apt-get update -qq
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential git curl >/dev/null
+  fi
+  if ! command -v cargo >/dev/null; then
+    curl -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal
+    . "$HOME/.cargo/env"
+  fi
+  rustc -V
+  mkdir -p "$HOME/.cargo/bin"
+  curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C "$HOME/.cargo/bin" || exit 1
+  sudo prlimit --pid $BASHPID --memlock=unlimited:unlimited --nofile=65536:65536 || exit 1
+  ulimit -l; ulimit -n
+  cat /proc/self/cgroup
+  CG=$(sed -n 's/^0:://p' /proc/self/cgroup)
+  ( while true; do
+      echo "S $(date +%s.%N) $(grep -E '^(MemFree|MemAvailable|Cached):' /proc/meminfo | tr -s ' ' | tr '\n' ' ')"
+      echo "B $(grep Normal /proc/buddyinfo | tr -s ' ')"
+      echo "P $(head -1 /proc/pressure/memory)"
+      echo "E $(tr '\n' ' ' < /sys/fs/cgroup$CG/memory.events 2>/dev/null)"
+      sleep 0.5
+    done ) > /home/anvil/sampler.log 2>&1 &
+  export RUSTFLAGS="--cfg ringline_uring_backend"
+  export CARGO_TARGET_DIR="$HOME/target"
+  export CARGO_BUILD_JOBS={jobs}
+  export NEXTEST_TEST_THREADS={threads}
+  git clone -q {repo} "$HOME/src" || exit 1
+  cd "$HOME/src" && git checkout -q {ref} || exit 1
+  git log --oneline -1
+  git apply /home/anvil/change.patch || exit 1
+  git status --short | head
+  test "$(cargo run --locked -q -p ringline-bench --bin bench-server -- --print-backend)" = portable-io_uring || exit 1
+  : > /home/anvil/fails.out
+  for i in $(seq 1 {loops}); do
+    for c in ws doc pr; do
+      case $c in
+        ws) cargo nextest run --locked --workspace --profile ci > /home/anvil/out 2>&1 ;;
+        doc) cargo test --locked --workspace --doc > /home/anvil/out 2>&1 ;;
+        pr) cargo nextest run --locked -p ringline --profile ci > /home/anvil/out 2>&1 ;;
+      esac
+      rc=$?
+      n=$(grep -c 'Cannot allocate memory' /home/anvil/out)
+      echo "LOOP $i cmd=$c rc=$rc enomem=$n end=$(date +%s.%N) $(grep -E 'Summary|test result: FAILED' /home/anvil/out | tail -1)"
+      grep -E '^ +FAIL |ENOMEM_STATE|Cannot allocate' /home/anvil/out | sed "s/^/[$i $c] /" >> /home/anvil/fails.out
+    done
+  done
+  echo 0 > /home/anvil/status
+  echo DONE
+) 2>&1 | tee /home/anvil/run.log
+exit 0
+'''
+
+[[jobs.steps]]
+uses = "upload-artifact"
+[jobs.steps.with]
+path = "run.log"
+
+[[jobs.steps]]
+uses = "upload-artifact"
+[jobs.steps.with]
+path = "sampler.log"
+
+[[jobs.steps]]
+uses = "upload-artifact"
+[jobs.steps.with]
+path = "fails.out"
