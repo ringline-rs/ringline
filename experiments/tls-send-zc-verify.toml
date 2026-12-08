@@ -1,0 +1,109 @@
+# The io_uring gate for RINGLINE-62's zero-copy TLS ciphertext runs
+# (`ConfigBuilder::tls_send_zc_threshold`, `submit_coalesced_run`), on a
+# source tarball staged on the context as {src} (`git archive` of the branch
+# head), in an ephemeral VM on the `validation` agent. macOS cannot
+# type-check the io_uring path (CLAUDE.md, "Verifying io_uring code"). After
+# the gates, each mutation breaks the change on purpose and must turn a test
+# red.
+#
+#   git archive --prefix=src/ -o src.tgz HEAD
+#   systemslab artifact upload src.tgz --name <name> --context <ctx>
+#   systemslab submit experiments/tls-send-zc-verify.toml --context <ctx> -p src=<name>
+name = "ringline TLS send zero-copy verify ({src})"
+
+[params]
+src = "ringline-src.tgz"
+image = "debian-13-6.12"
+
+[[jobs]]
+name = "verify"
+tags = ["validation"]
+
+[[jobs.steps]]
+uses = "systemslab/download-artifact"
+[jobs.steps.with]
+name = "{src}"
+path = "src.tgz"
+
+[[jobs.steps]]
+uses = "anvil-vm"
+[jobs.steps.with]
+shape = "z4.c"
+image = "{image}"
+memory_gib = 8
+gpu = false
+payload_timeout = 7200
+inputs = [{ src = "src.tgz", dest = "/home/anvil" }]
+artifacts = ["/home/anvil/verify.log", "/home/anvil/test.out"]
+upload = true
+payload = '''
+set -uo pipefail
+cat /etc/anvil-instance.json 2>/dev/null; echo
+cd /home/anvil
+sudo prlimit --pid $$ --memlock=unlimited:unlimited || true
+mutate() {
+  # mutate NAME FILE FILTER FROM TO: replace FROM by TO once in FILE, run the
+  # lib tests matching FILTER, restore FILE, and report the exit code.
+  local name=$1 file=$2 filter=$3
+  cp "$file" /tmp/orig
+  FROM="$4" TO="$5" python3 -c 'import os,sys; p=sys.argv[1]; s=open(p).read(); f=os.environ["FROM"]; assert s.count(f)==1, "mutation anchor"; open(p,"w").write(s.replace(f,os.environ["TO"]))' "$file" || { echo "mutation_$name=anchor"; return; }
+  cargo test --locked -q -p ringline --lib "$filter" > /home/anvil/mut-$name.out 2>&1
+  local rc=$?
+  grep -E '^test result|panicked' /home/anvil/mut-$name.out | head -5
+  cp /tmp/orig "$file"
+  echo "mutation_$name=$rc"
+}
+{
+  uname -srm; rustc -V; cargo --version
+  tar xzf src.tgz && cd src
+  ulimit -Sn 65536; echo "nofile_soft=$(ulimit -Sn) memlock=$(ulimit -l)"
+  cargo build --locked -q -p ringline-bench --bin bench-server
+  got=$(./target/debug/bench-server --print-backend)
+  [ "$got" = "io_uring" ] && echo "gate_backend=0" || echo "gate_backend=1 ($got)"
+  cargo fmt --all --check; echo "gate_fmt=$?"
+  cargo clippy --locked --all-targets -- -D warnings; echo "gate_clippy_uring=$?"
+  cargo clippy --locked --all-targets --features force-mio -- -D warnings; echo "gate_clippy_mio=$?"
+  cargo clippy --locked --all-targets --features tls-buffered -- -D warnings; echo "gate_clippy_tls=$?"
+  RINGLINE_STUB_ENGINE=1 cargo clippy --locked -p ringline -- -D warnings; echo "gate_clippy_stub=$?"
+  RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps -p ringline; echo "gate_doc=$?"
+  cargo test --locked -p ringline > /home/anvil/test.out 2>&1; echo "gate_test_uring=$?"
+  grep -E 'FAILED|panicked|^failures:|^    [a-z_:]+$|error\[|^error' /home/anvil/test.out | head -80
+  grep -c '^test result: ok' /home/anvil/test.out
+  cargo test --locked -p ringline --features tls-buffered --lib tls > /home/anvil/test-buf.out 2>&1; echo "gate_test_tls_buffered=$?"
+  grep -E '^test result|FAILED|panicked' /home/anvil/test-buf.out | head -20
+  grep -E 'tls_run|release_returns_a_coalesced' /home/anvil/test.out | head -20
+  D=ringline/src/backend/uring/driver.rs
+  E=ringline/src/backend/uring/event_loop.rs
+  S=ringline/src/buffer/send_slab.rs
+  # Releasing an entry returns only its own pool slot, not a run's.
+  mutate run_slots_kept $S tls_run 'for &slot in &entry.pool_slots[..entry.pool_slot_count as usize] {' 'for &slot in &entry.pool_slots[..0] {'
+  # No run goes zero-copy.
+  mutate never_zc $D tls_run 'let zero_copy = p.zc_min != 0 && total >= p.zc_min;' 'let zero_copy = false;'
+  # Every run goes zero-copy, whatever the threshold.
+  mutate always_zc $D tls_run 'let zero_copy = p.zc_min != 0 && total >= p.zc_min;' 'let zero_copy = true;'
+  # A Unix-domain connection is sent zero-copy.
+  mutate unix_zc $D tls_run 'if threshold == 0 || !is_tls || is_unix || over_cap() {' 'if threshold == 0 || !is_tls || over_cap() {'
+  # A short zero-copy run settles nothing until its last byte.
+  mutate no_partial_settle $E tls_run 'entry carries at most one, which ends with the entry.
+                let mut ended = false;
+                for (id, len) in self.driver.send_slab.take_sent_sends(slab_idx) {' 'entry carries at most one, which ends with the entry.
+                let mut ended = false;
+                for (id, len) in self.driver.send_slab.take_sent_sends(slab_idx).take(0) {'
+} 2>&1 | tee /home/anvil/verify.log
+exit 0
+'''
+
+[[jobs.steps]]
+uses = "shell"
+[jobs.steps.with]
+run = '''
+fail=0
+for gate in gate_backend gate_fmt gate_clippy_uring gate_clippy_mio gate_clippy_tls gate_clippy_stub gate_doc gate_test_uring gate_test_tls_buffered; do
+  if grep -q "^${gate}=0" verify.log; then echo "ok   ${gate}"; else echo "FAIL ${gate}: $(grep -oE "^${gate}=.*" verify.log | head -1)"; fail=1; fi
+done
+for m in run_slots_kept never_zc always_zc unix_zc no_partial_settle; do
+  v=$(grep -oE "^mutation_${m}=.*" verify.log | head -1 | cut -d= -f2)
+  if [ -n "$v" ] && [ "$v" != "0" ] && [ "$v" != "anchor" ]; then echo "ok   mutation_${m} caught ($v)"; else echo "FAIL mutation_${m} not caught ($v)"; fail=1; fi
+done
+exit $fail
+'''
