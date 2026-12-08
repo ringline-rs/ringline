@@ -654,21 +654,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ### Changed
 
 - An established TLS connection now receives only while a read is parked or
-  a forward from it runs, on both backends, as a plaintext connection does.
-  Before, mio decrypted whatever arrived, and io_uring did so after the
-  peer's FIN or a reset. So a reset behind data the task had not read no
-  longer drops that data with the connection (the task reads it, then the
-  error), and a task parked away from a connection no longer lets its peer
-  fill the accumulator to `recv_accumulator_max` and close it with
-  `QuotaExceeded`. Behaviour a task can see: a clean TLS close (close_notify,
-  then FIN) turns `peer_closed()` true only once a read reaches it; on mio a
-  KeyUpdate reply and session-ticket storage wait for the next read, as they
-  already did on io_uring. The graceful close of an established TLS
-  connection whose read half is open first reads and discards up to 16 KiB
-  that the peer left queued, so a task that returns without reading after
-  the peer's close still ends with a FIN, not the RST Linux sends for
-  unread data. On io_uring that receive takes only what is already queued;
-  on mio it waits at most 10 ms.
+  a forward from it runs, as a plaintext connection does, until the peer's
+  FIN or a reset arrives; from then on it reads to the end with no reader.
+  This holds on both backends; before, mio decrypted whatever arrived. A
+  task parked away from a TLS connection no longer lets its peer fill the
+  accumulator to `recv_accumulator_max` and close it with `QuotaExceeded`.
+  Behaviour a task can see on mio: a close_notify without a FIN, a KeyUpdate
+  reply and session-ticket storage wait for the next read, as they already
+  did on io_uring. A clean TLS close (close_notify, then FIN) still turns
+  `peer_closed()` true on an idle connection, so the pools in ringline-redis,
+  ringline-memcache, ringline-http and ringline-ping still replace a TLS
+  connection the server closed while it sat idle. Under mio's poll selector
+  (Hermit without `ringkern-backend`) that holds only when no unread bytes
+  are queued ahead of the FIN.
+
+- A reset that arrives behind plaintext a TLS task has not read no longer
+  drops it: the read half ends with the error and the connection stays open,
+  so the task reads the plaintext and then gets the error. Before, the
+  connection closed and the task was dropped with the plaintext unread.
+
+- The graceful close of an established TLS connection whose read half is
+  open first reads and discards up to 16 KiB that the peer left queued, so a
+  task that returns without reading the peer's last records still ends with
+  a FIN, not the RST Linux sends for unread data, which discards any of the
+  task's reply not yet transmitted. On io_uring that receive takes only what
+  is already queued; on mio it waits at most 10 ms.
 
 - **Breaking:** `Backend` is now `#[non_exhaustive]`. An exhaustive `match`
   on it outside ringline must add a wildcard arm. No variant was added.

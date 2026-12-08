@@ -2727,16 +2727,22 @@ impl Connection {
     }
 
     /// Whether the peer has finished sending: its FIN or close_notify has
-    /// arrived, or the read side failed. On both backends, and for plaintext
-    /// and TLS connections alike, an established connection receives only
-    /// while a read is parked or a forward from it runs. A FIN, reset or
-    /// socket error that arrives with no byte waiting is seen whether or not a
-    /// read is parked (on io_uring through the `POLLRDHUP` poll, see
-    /// [`connect`]), so this can turn true while a task does other work. One
-    /// behind bytes that nothing has read is seen when a read reaches it. A
-    /// close_notify is seen when a receive reads it, and a clean TLS close
-    /// always queues the close_notify ahead of the FIN, so a clean TLS close is
-    /// reported only once a read reaches it.
+    /// arrived, or the read side failed. On both backends an established
+    /// connection, plaintext or TLS, receives only while a read is parked or
+    /// a forward from it runs, until the peer's FIN or a reset arrives. A
+    /// FIN, reset or socket error with no byte waiting ahead of it is seen
+    /// whether or not a read is parked (on io_uring through the `POLLRDHUP`
+    /// poll, see [`connect`]), so this can turn true while a task does other
+    /// work. On a plaintext connection, one behind bytes that nothing has
+    /// read is seen when a read reaches it. A TLS connection, once the
+    /// peer's FIN or a reset has arrived, receives to the end with no reader,
+    /// even behind bytes nothing has read: a clean TLS close (close_notify,
+    /// then FIN) turns this true while the connection is idle, and the
+    /// plaintext received ahead of it waits for the next read. A close_notify
+    /// without a FIN is seen only when a read reaches it. The exception is
+    /// mio's poll selector (Hermit without the `ringkern-backend` feature),
+    /// whose backend does not report a FIN behind bytes nothing has read:
+    /// there such a FIN on a TLS connection is seen when a read reaches it.
     ///
     /// The peer's end does not close the connection. The task may keep
     /// sending, and the connection closes when the task returns, drops the
