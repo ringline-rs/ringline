@@ -1,6 +1,8 @@
-# RINGLINE-26 (L6): a send after shutdown_write fails with EPIPE at once on
-# io_uring. Runs the new test and the neighbouring send tests on the branch,
-# and io_uring clippy. Pass branch=task/ringline-26 (or the merge commit).
+# RINGLINE-26 (L6): after shutdown_write every send entry point fails with
+# EPIPE at once. On io_uring (and with force-mio on Linux) runs the new test,
+# the neighbouring send tests and the lib suite on the branch, a control with
+# ringline/src reverted to the parent of the fix (36a934fe~1), and clippy on
+# both backends. Each step prints `RESULT <step> <rc>`.
 name = "ringline send after shutdown_write on io_uring"
 
 [params]
@@ -16,10 +18,10 @@ type = "anvil-vm"
 shape = "z4.c"
 image = "debian-13-6.12"
 slots = 1
-memory_gib = 8
+memory_gib = 16
 ports = 0
 gpu = false
-payload_timeout = 3600
+payload_timeout = 5400
 artifacts = ["/home/anvil/l6.log"]
 upload = true
 payload = '''
@@ -32,14 +34,27 @@ cd /home/anvil
   ulimit -n; ulimit -l
   git clone -q {repo} src && cd src && git checkout -q {branch} && git log --oneline -2
   cargo install cargo-nextest --locked -q || true
-  echo "== WITH fix =="
-  cargo nextest run -p ringline --locked --test send_after_shutdown_write --test batch_admitted --test send_sigpipe --test abort --test echo 2>&1 | tail -25
-  echo "== WITHOUT fix (src reverted to the parent of the fix) =="
-  git checkout -q 36a934fe~1 -- ringline/src
-  cargo nextest run -p ringline --locked --test send_after_shutdown_write 2>&1 | tail -15
-  git checkout -q HEAD -- ringline/src
+  TESTS="--test send_after_shutdown_write --test batch_admitted --test send_sigpipe --test abort --test combinators --test echo"
+  echo "== io_uring: integration tests WITH fix =="
+  cargo nextest run -p ringline --locked --no-fail-fast $TESTS > it.log 2>&1; rc=$?
+  tail -25 it.log; echo "RESULT uring_integration $rc"
+  echo "== io_uring: lib tests WITH fix =="
+  cargo nextest run -p ringline --locked --no-fail-fast --lib > lib.log 2>&1; rc=$?
+  grep -E "FAIL|SIGPIPE|TIMEOUT" lib.log | head -40; tail -5 lib.log; echo "RESULT uring_lib $rc"
+  echo "== force-mio: lib and integration tests WITH fix =="
+  cargo nextest run -p ringline --locked --no-fail-fast --features force-mio --lib $TESTS > mio.log 2>&1; rc=$?
+  grep -E "FAIL|SIGPIPE|TIMEOUT" mio.log | head -40; tail -5 mio.log; echo "RESULT mio_all $rc"
   echo "== clippy io_uring =="
-  cargo clippy -p ringline --all-targets --locked -- -D warnings 2>&1 | tail -5
+  cargo clippy -p ringline --all-targets --locked -- -D warnings > clippy.log 2>&1; rc=$?
+  tail -5 clippy.log; echo "RESULT clippy_uring $rc"
+  echo "== clippy force-mio =="
+  cargo clippy -p ringline --all-targets --locked --features force-mio -- -D warnings > clippy_mio.log 2>&1; rc=$?
+  tail -5 clippy_mio.log; echo "RESULT clippy_mio $rc"
+  echo "== CONTROL io_uring: src reverted to the parent of the fix (expect FAIL) =="
+  git checkout -q 36a934fe~1 -- ringline/src
+  cargo nextest run -p ringline --locked --test send_after_shutdown_write > ctl.log 2>&1; rc=$?
+  grep -A4 "left:" ctl.log | head -8; tail -4 ctl.log; echo "RESULT control_uring $rc"
+  git checkout -q HEAD -- ringline/src
 } 2>&1 | tee /home/anvil/l6.log
 exit 0
 '''
