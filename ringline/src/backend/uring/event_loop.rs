@@ -2667,7 +2667,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         self.driver.drain_conn_send_queue(conn_index);
         // A failed send ends the connection: the queue behind it is gone, so
         // a later send would reach the peer after a gap, and the reader is
-        // told why.
+        // told why. On a TLS connection whose read half already ended with a
+        // receive error behind unread plaintext, it ends only the write half
+        // (`abort_connection`).
         self.abort_connection(conn_index, Self::send_error(result));
         self.driver.defer_finalize_close(conn_index);
 
@@ -2884,8 +2886,10 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// Fail the send `ud` names, through the completion path it would have
     /// taken, and so with what that path does: on a connection whose close is
     /// not yet requested, the connection closes and the reader is handed the
-    /// error (`abort_connection`); on one already closing, nothing is
-    /// recorded; a zero-copy entry stays for its notifications.
+    /// error (`abort_connection`), except an established TLS connection whose
+    /// read half already ended with a receive error behind unread plaintext,
+    /// which stays open with its write half shut; on one already closing,
+    /// nothing is recorded; a zero-copy entry stays for its notifications.
     fn fail_waiting_send(&mut self, ud: UserData, result: i32) {
         match ud.tag() {
             Some(OpTag::Send) => self.handle_send(ud, result),

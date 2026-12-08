@@ -3013,8 +3013,16 @@ it changed, at c720d331 plus that change:
   or a reset makes reachable. A later error on that connection, such as a
   send to the reset socket, fails only the sends (`abort_connection` on
   both backends): before that rule, a send the task made before reading
-  closed the connection on mio and the task lost the plaintext (found by
-  adding a send to `a_reset_behind_an_unread_record_loses_no_plaintext`).
+  closed the connection on both backends and the task lost the plaintext
+  (found by adding a send to
+  `a_reset_behind_an_unread_record_loses_no_plaintext`; the io_uring gate's
+  mutation step `info_uring_send_after_reset` failed too). That send also
+  shuts the write half (`WriteHalf::Shutdown`, no `shutdown(2)` issued), so
+  later sends fail at once with `EPIPE` instead of each being sealed,
+  queued and failed on the socket, and a `writable` future waiting behind
+  the failed queue is woken (io_uring woke nothing there before).
+  `is_alive()` is false once the read half has ended with the error. The
+  test asserts all three; each fails with its part reverted.
 - The bounded receive before the `Close` (item 2 below), on a graceful
   close of an established TLS connection whose read half is open, reads
   and discards at most `CLOSE_DRAIN_BYTES` (16 KiB, `backend/mod.rs`).

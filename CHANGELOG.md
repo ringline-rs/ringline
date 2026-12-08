@@ -1995,7 +1995,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   connection with that plaintext unread. Now the read half ends with the error and the
   connection stays open, so the task reads the plaintext and then gets
   `ECONNRESET`. A send that fails on the reset socket after that fails
-  only the send and does not close the connection.
+  the send and does not close the connection; later sends fail at once with
+  `EPIPE` (`BrokenPipe`), and `is_alive()` is false from the reset on. The
+  connection closes when the task drops it.
 
 - On io_uring, a UDP socket bound with `udp_bind_connected` received with a
   plain `recv`: with `udp_gro` on, a coalesced GRO receive was delivered as

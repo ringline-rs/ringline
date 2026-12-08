@@ -1550,8 +1550,11 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
 
     /// A send failed (`EPIPE`, `ECONNRESET`): fail the sends still queued
     /// behind it, wake the recv side so the owning task observes the close,
-    /// and tear the connection down. `Driver::complete_send` failed the
-    /// failed operation's own sends.
+    /// and tear the connection down. On a TLS connection whose read half
+    /// already ended with a receive error behind unread plaintext, the
+    /// connection stays open and only its write half is shut
+    /// (`abort_connection`). `Driver::complete_send` failed the failed
+    /// operation's own sends.
     fn fail_connection_on_send_error(&mut self, conn_index: u32, e: io::Error) {
         // Every queued awaited send fails with the same error the write
         // produced (cloned per id — `io::Error` is not `Clone`), and every

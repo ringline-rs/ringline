@@ -735,6 +735,8 @@ impl<T: 'static> Future for BlockingJoinHandle<T> {
 /// When the `POLLRDHUP` poll fires because the peer sent a FIN or reset while
 /// nothing reads, the runtime arms one and re-arms it after each completion
 /// until the receive reads the close_notify, returns 0 at the FIN, or fails.
+/// A receive error behind plaintext no task has read ends the read half and
+/// leaves the connection open (see [`Connection::is_alive`]).
 /// The poll does not fire on a close_notify sent without a FIN; the alert is
 /// read when a receive next completes.
 ///

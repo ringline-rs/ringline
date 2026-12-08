@@ -36,7 +36,13 @@ error, a write error or a TLS failure (`abort_connection`,
 `DriverCtx::close`), and worker exit.
 
 Read errors are unchanged: a reset or a socket error still sets
-`ReadHalf::Error`, reports to the reader and closes.
+`ReadHalf::Error`, reports to the reader and closes. The exception is an
+established TLS connection whose accumulator holds plaintext no task has
+read: the error ends the read half and the connection stays open, so the
+task reads the plaintext and then the error. A send that fails on that
+connection fails the sends and shuts the write half (`WriteHalf::Shutdown`,
+with no `shutdown(2)` issued), so later sends fail at once with `EPIPE`, and
+`is_alive()` is false. The connection closes when the task drops it.
 
 One FIN still closes: a FIN on a TLS connection whose handshake has not
 completed. No task holds the connection until then (an inbound connection's
@@ -76,8 +82,9 @@ a handler that wants the old behaviour returns when a read resolves `0`.
 - `with_data`, `with_bytes` and `with_data_result` resolve `0` once the
   read half is finished, as before; buffered bytes are delivered first.
   Nothing in the readers changes: `recv_finished()` already gates them.
-- `is_alive()` stays `!close_requested()`. It no longer turns false at the
-  peer's FIN, only when a close has been requested. Code that used it to
+- `is_alive()` is `!close_requested()`, and also false once the read half
+  has ended with an error (which leaves the connection open only on TLS with
+  unread plaintext, above). It no longer turns false at the peer's FIN. Code that used it to
   detect a departed peer checks `peer_closed()`.
 - New: `Connection::peer_closed()`, `RecvHalf::peer_closed()` and
   `SendHalf::peer_closed()`: the peer's FIN or close_notify has arrived, or
@@ -85,8 +92,9 @@ a handler that wants the old behaviour returns when a read resolves `0`.
   parking, and while the slot is held by this connection; false before that
   and outside the executor. After the end the runtime arms no receive for
   the socket, so a reset that arrives then is seen by the next send, which
-  closes the
-  connection. `eof_truncated()` keeps its meaning (a FIN with no
+  closes the connection. When the read half ended with an error on a TLS
+  connection with unread plaintext, that send shuts the write half instead
+  (above). `eof_truncated()` keeps its meaning (a FIN with no
   close_notify on TLS).
 - `recv_ready` resolves at the FIN, as before.
 - Sends after the FIN go to the wire. A peer that fully closed answers with
