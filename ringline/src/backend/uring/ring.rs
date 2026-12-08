@@ -132,6 +132,10 @@ pub struct Ring {
     /// Test-only: the connection index of every lone disconnect pushed.
     #[cfg(test)]
     pub(crate) pushed_lone_disconnects: Vec<u32>,
+    /// Test-only: the connection index of every `Close` pushed behind a
+    /// `CloseDrain` receive (`submit_close_draining`), in order.
+    #[cfg(test)]
+    pub(crate) pushed_close_drains: Vec<u32>,
     /// Test-only: every successful `register_files_update`, in order: its
     /// offset and its descriptors, so a test can check that a slot's fixed
     /// file was cleared (`-1`).
@@ -158,6 +162,8 @@ impl Ring {
             files_updates: std::sync::Mutex::new(Vec::new()),
             #[cfg(test)]
             pushed_lone_disconnects: Vec::new(),
+            #[cfg(test)]
+            pushed_close_drains: Vec::new(),
         })
     }
 
@@ -599,6 +605,59 @@ impl Ring {
         }
         #[cfg(test)]
         self.pushed_closes.push((conn_index, false));
+        Ok(())
+    }
+
+    /// Submit the `Close` of a TLS connection whose read half is open:
+    /// `lead`, a non-blocking `recv` of at most `len` bytes into `buf`
+    /// (`OpTag::CloseDrain`), and the `Close`, hard-linked so each runs
+    /// whatever the one before it returned, and pushed together through
+    /// `Engine::push_chain`. The `recv` takes what the peer left queued
+    /// (records, a close_notify), so `tcp_close` finds no unread data and
+    /// sends a FIN, not an RST. The `recv` carries `MSG_DONTWAIT` and
+    /// with nothing queued it completes at once rather than waiting: in the
+    /// io_uring runs of the TLS integration tests, a server close with
+    /// nothing queued reaches a client that waits for the FIN without
+    /// sending, and the tests do not hang. The
+    /// completion's result is not checked (`OpTag::CloseDrain` is ignored),
+    /// so which error it returns was not measured. Before Linux 6.13 the lead is `shutdown(SHUT_RDWR)`, so the
+    /// `recv` runs after it. On 6.12 this test in `tests/tls_unread.rs`
+    /// passes with this chain and fails without the `recv`, so there the
+    /// `recv` still takes the queued bytes:
+    /// `unread_records_then_a_reply_and_a_return_end_in_a_fin`.
+    ///
+    /// # Safety
+    /// `buf..buf + len` stays valid until the `recv` completes. Nothing may
+    /// read it: concurrent drains write the same buffer.
+    pub unsafe fn submit_close_draining(
+        &mut self,
+        conn_index: u32,
+        generation: u32,
+        lead: CloseLead,
+        buf: *mut u8,
+        len: u32,
+    ) -> io::Result<()> {
+        let recv = Sqe::new(
+            Op::Recv {
+                fd: sqe::Fd::Fixed(conn_index),
+                buf,
+                len,
+                flags: libc::MSG_DONTWAIT,
+                poll_first: false,
+            },
+            UserData::encode(OpTag::CloseDrain, conn_index, generation).raw(),
+        )
+        .link(Link::Hard);
+        let close = Self::close_sqe(conn_index, generation);
+        match self.close_lead_sqe(conn_index, lead) {
+            None => unsafe { self.engine.push_pair(&recv, &close) }?,
+            Some(lead) => unsafe { self.engine.push_chain(&[lead, recv, close]) }?,
+        }
+        #[cfg(test)]
+        {
+            self.pushed_closes.push((conn_index, false));
+            self.pushed_close_drains.push(conn_index);
+        }
         Ok(())
     }
 

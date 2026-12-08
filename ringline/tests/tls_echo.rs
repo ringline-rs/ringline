@@ -1797,40 +1797,48 @@ fn a_tls_reader_that_does_not_read_stops_its_peer() {
     );
 }
 
-/// Acks the handshake with one byte, then watches `peer_closed` without
-/// reading.
+/// Watches for the peer's end without reading for 300 ms, then reads.
 struct TlsCloseWatcher;
 
-static TLS_CLOSE_SEEN: Mutex<Option<bool>> = Mutex::new(None);
-
-/// Reports a failure if the runtime drops the watcher's task before it sees
-/// the end: the peer's close finishes the read half and drops nothing.
-struct ReportCloseOnDrop;
-
-impl Drop for ReportCloseOnDrop {
-    fn drop(&mut self) {
-        let mut seen = TLS_CLOSE_SEEN.lock().unwrap();
-        if seen.is_none() {
-            *seen = Some(false);
-        }
-    }
+/// What the watcher saw: whether `peer_closed` turned true while nothing
+/// read, and after its read: the read's result, `peer_closed`, `is_alive`
+/// and `eof_truncated`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CloseSeen {
+    while_idle: bool,
+    read: Result<usize, std::io::ErrorKind>,
+    peer_closed: bool,
+    alive: bool,
+    truncated: bool,
 }
+
+static TLS_CLOSE_SEEN: Mutex<Option<CloseSeen>> = Mutex::new(None);
 
 impl AsyncEventHandler for TlsCloseWatcher {
     #[allow(clippy::manual_async_fn)]
     fn on_accept(&self, mut conn: Connection) -> impl Future<Output = ()> + 'static {
         async move {
-            let _report = ReportCloseOnDrop;
             let _ = conn.send(b"a");
             let started = Instant::now();
-            while started.elapsed() < Duration::from_secs(5) {
+            let mut while_idle = false;
+            while started.elapsed() < Duration::from_millis(300) {
                 if conn.peer_closed() {
-                    *TLS_CLOSE_SEEN.lock().unwrap() = Some(conn.is_alive());
-                    return;
+                    while_idle = true;
+                    break;
                 }
                 ringline::sleep(Duration::from_millis(10)).await;
             }
-            *TLS_CLOSE_SEEN.lock().unwrap() = Some(false);
+            let read = conn
+                .with_data_result(|d| ParseResult::Consumed(d.len()))
+                .await
+                .map_err(|e| e.kind());
+            *TLS_CLOSE_SEEN.lock().unwrap() = Some(CloseSeen {
+                while_idle,
+                read,
+                peer_closed: conn.peer_closed(),
+                alive: conn.is_alive(),
+                truncated: conn.eof_truncated(),
+            });
         }
     }
 
@@ -1839,12 +1847,9 @@ impl AsyncEventHandler for TlsCloseWatcher {
     }
 }
 
-/// A TLS connection that nothing reads sees its peer's close_notify and FIN:
-/// the hangup poll arms a receive, so `peer_closed` turns true while the
-/// task runs on and the connection stays alive.
-#[test]
-fn a_tls_peer_close_is_seen_while_nothing_reads() {
-    let _guard = TEST_SERIALIZE.lock().unwrap_or_else(|e| e.into_inner());
+/// Connect to a `TlsCloseWatcher`, complete the handshake, send a
+/// close_notify or not and a FIN or not, and return what the watcher saw.
+fn watch_tls_peer_close(close_notify: bool, fin: bool) -> CloseSeen {
     *TLS_CLOSE_SEEN.lock().unwrap() = None;
     let (certs, key) = generate_self_signed();
     let config = test_config_builder()
@@ -1868,11 +1873,15 @@ fn a_tls_peer_close_is_seen_while_nothing_reads() {
         let mut ack = [0u8; 1];
         stream.read_exact(&mut ack).expect("handshake ack");
     }
-    tls_conn.send_close_notify();
-    while tls_conn.wants_write() {
-        tls_conn.write_tls(&mut tcp).unwrap();
+    if close_notify {
+        tls_conn.send_close_notify();
+        while tls_conn.wants_write() {
+            tls_conn.write_tls(&mut tcp).unwrap();
+        }
     }
-    drop(tcp);
+    if fin {
+        tcp.shutdown(std::net::Shutdown::Write).unwrap();
+    }
 
     let deadline = Instant::now() + Duration::from_secs(10);
     let seen = loop {
@@ -1886,9 +1895,72 @@ fn a_tls_peer_close_is_seen_while_nothing_reads() {
     for h in handles {
         h.join().expect("worker panicked").expect("worker failed");
     }
-    assert!(
+    seen
+}
+
+/// A TLS peer's close_notify and FIN are seen while nothing reads: the FIN
+/// has the runtime read to the end with no reader (the hangup poll on
+/// io_uring, `ReadClosed` on mio), so `peer_closed` turns true on an idle
+/// connection, cleanly, and the connection stays alive (RINGLINE-57).
+///
+/// Under mio's poll selector, which has no `ReadClosed`, the end is seen
+/// only when the task's read reaches it, as a close_notify without a FIN is.
+#[test]
+fn a_tls_peer_close_is_seen_while_nothing_reads() {
+    let _guard = TEST_SERIALIZE.lock().unwrap_or_else(|e| e.into_inner());
+    let seen = watch_tls_peer_close(true, true);
+    let poll_selector = cfg!(all(
+        mio_unsupported_force_poll_poll,
+        not(has_io_uring),
+        not(uring_engine_only)
+    ));
+    assert_eq!(
         seen,
-        "the TLS connection did not see its peer close with the task alive"
+        CloseSeen {
+            while_idle: !poll_selector,
+            read: Ok(0),
+            peer_closed: true,
+            alive: true,
+            truncated: false,
+        }
+    );
+}
+
+/// A TLS peer's close_notify without a FIN stays in the socket while
+/// nothing reads (RINGLINE-57): `peer_closed` stays false, and the task's
+/// next read reaches it and sees a clean end, with the connection alive.
+#[test]
+fn a_tls_close_notify_without_a_fin_is_seen_at_the_next_read() {
+    let _guard = TEST_SERIALIZE.lock().unwrap_or_else(|e| e.into_inner());
+    let seen = watch_tls_peer_close(true, false);
+    assert_eq!(
+        seen,
+        CloseSeen {
+            while_idle: false,
+            read: Ok(0),
+            peer_closed: true,
+            alive: true,
+            truncated: false,
+        }
+    );
+}
+
+/// A TLS peer's FIN with nothing queued ahead of it is seen while nothing
+/// reads (the `Hangup` or `ReadClosed` on mio, the hangup poll on io_uring),
+/// as a truncation, and the connection stays alive.
+#[test]
+fn a_bare_tls_fin_is_seen_while_nothing_reads() {
+    let _guard = TEST_SERIALIZE.lock().unwrap_or_else(|e| e.into_inner());
+    let seen = watch_tls_peer_close(false, true);
+    assert_eq!(
+        seen,
+        CloseSeen {
+            while_idle: true,
+            read: Ok(0),
+            peer_closed: true,
+            alive: true,
+            truncated: true,
+        }
     );
 }
 

@@ -41,7 +41,7 @@ enum OpSide {
     Close,
     /// `RecvFrom`.
     Datagram,
-    /// `SockOpt`, on any socket.
+    /// `SockOpt` and `ReadClosed`, on any socket.
     Option,
     /// `Read`, `Write`, `Fsync`.
     File,
@@ -58,7 +58,7 @@ impl<F> Op<F> {
             | Op::Connect { .. } => OpSide::Send,
             Op::Close { .. } => OpSide::Close,
             Op::RecvFrom { .. } => OpSide::Datagram,
-            Op::SockOpt { .. } | Op::Cancel { .. } => OpSide::Option,
+            Op::SockOpt { .. } | Op::Cancel { .. } | Op::ReadClosed { .. } => OpSide::Option,
             Op::Read { .. } | Op::Write { .. } | Op::Fsync { .. } => OpSide::File,
         }
     }
@@ -377,6 +377,7 @@ impl TestBackend {
                     None
                 }
             }
+            Op::ReadClosed { .. } => (s.eof || s.reset).then_some((0, 0)),
             Op::ShutdownWrite { .. } => {
                 s.shut_write = true;
                 Some((0, 0))
@@ -597,7 +598,7 @@ impl CompletionBackend for TestBackend {
     /// carries `F_WAITED`, and with `send_chunk` a send stays in flight
     /// across polls although nothing is full.
     fn caps(&self) -> Caps {
-        let caps = Caps::NONE.union(Caps::SEND_WAITED);
+        let caps = Caps::NONE.union(Caps::SEND_WAITED).union(Caps::READ_CLOSED);
         if self.opts.hints {
             caps.union(Caps::RECV_HINTS)
         } else {
