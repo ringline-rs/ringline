@@ -1,0 +1,77 @@
+# Build and run the RINGLINE-28 tests on the io_uring backend (Linux 6.12),
+# then the same tests with each part of the fix reverted: the mutation
+# patches in experiments/conn-stream-errors/ (read, stale, flush, l7).
+# Set `branch` to the pushed branch (or merge commit) to test.
+name = "ringline RINGLINE-28 ConnStream errors, io_uring, with mutations"
+
+[params]
+branch = "task/ringline-28"
+repo   = "https://github.com/brayniac/ringline"
+
+[[jobs]]
+name = "test"
+tags = ["validation"]
+
+[[jobs.steps]]
+type = "anvil-vm"
+label = "build, test, mutate"
+shape = "z4.c"
+image = "debian-13-6.12"
+slots = 1
+memory_gib = 16
+ports = 0
+gpu = false
+payload_timeout = 5400
+artifacts = ["/home/anvil/test.log"]
+upload = true
+payload = '''
+set -uo pipefail
+exec > >(tee /home/anvil/test.log) 2>&1
+cat /etc/anvil-instance.json 2>/dev/null; echo
+rustc -V; uname -r
+sudo prlimit --pid $$ --memlock=unlimited:unlimited --nofile=65536:65536
+ulimit -l; ulimit -n
+fails=0
+run() {
+  local name=$1; shift
+  echo "=== $name: $*"
+  "$@"
+  local rc=$?
+  echo "RESULT $name $rc"
+}
+cd /home/anvil
+run clone git clone -q {repo} src
+cd src
+run checkout git checkout -q {branch}
+git log --oneline -1
+run base-integration cargo test --locked -p ringline --test stream_echo --test udp
+run base-lib cargo test --locked -p ringline --lib -- fail_recv conn_stream_size a_stored_reset_error
+run base-clippy cargo clippy --locked -p ringline --all-targets -- -D warnings
+run base-mio-integration cargo test --locked -p ringline --features force-mio --test stream_echo --test udp
+git apply experiments/conn-stream-errors/read.patch && run mut-read cargo test --locked -p ringline --test stream_echo -- reset_error
+git checkout -q -- ringline/src
+git apply experiments/conn-stream-errors/stale.patch && run mut-stale cargo test --locked -p ringline --test stream_echo -- after_close
+git checkout -q -- ringline/src
+git apply experiments/conn-stream-errors/flush.patch && run mut-flush cargo test --locked -p ringline --test stream_echo -- flush_waits
+git checkout -q -- ringline/src
+git apply experiments/conn-stream-errors/l7.patch && run mut-l7 cargo test --locked -p ringline --lib -- fail_recv_keeps_first
+git checkout -q -- ringline/src
+grep "^RESULT" /home/anvil/test.log
+exit 0
+'''
+
+[[jobs.steps]]
+type = "shell"
+label = "check RESULT lines"
+command = '''
+cat test.log | grep "^RESULT" || { echo "no RESULT lines"; exit 1; }
+bad=0
+for s in clone checkout base-integration base-lib base-clippy base-mio-integration; do
+  grep -qx "RESULT $s 0" test.log || { echo "FAIL: $s did not pass"; bad=1; }
+done
+for s in mut-read mut-stale mut-flush mut-l7; do
+  grep -q "^RESULT $s " test.log || { echo "FAIL: $s did not run"; bad=1; continue; }
+  grep -qx "RESULT $s 0" test.log && { echo "FAIL: $s passed with the fix reverted"; bad=1; }
+done
+exit $bad
+'''

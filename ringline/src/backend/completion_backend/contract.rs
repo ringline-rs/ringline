@@ -149,6 +149,9 @@ macro_rules! contract_tests {
             recv_reports_a_peer_reset,
             hangup_completes_with_0_on_a_peer_reset,
             recv_after_a_hangup_on_a_peer_reset_reports_the_reset,
+            read_closed_waits_behind_bytes_for_the_fin,
+            read_closed_completes_on_a_peer_reset,
+            read_closed_is_cancelled_by_close,
             connect_reaches_a_listener,
             connect_reports_a_refusal,
             completions_may_arrive_in_any_order,
@@ -888,6 +891,100 @@ pub(crate) fn recv_after_a_hangup_on_a_peer_reset_reports_the_reset<H: Harness>(
     };
     wait_for(h, &mut b, &mut out, no_pump, |o| has(o, 2));
     assert_eq!(find(&out, 2).1.result, -libc::ECONNRESET, "{out:?}");
+    finish(b, &mut out);
+}
+
+/// With [`Caps::READ_CLOSED`], a `ReadClosed` stays pending while bytes
+/// wait unread, completes with 0 at the peer's FIN, beside a pending
+/// `Hangup`'s completion, and leaves the bytes for the next `Recv`.
+pub(crate) fn read_closed_waits_behind_bytes_for_the_fin<H: Harness>(h: &mut H) {
+    let mut buf = [0u8; 16];
+    let mut out = Vec::new();
+    let mut b = h.setup();
+    if !b.caps().contains(Caps::READ_CLOSED) {
+        finish(b, &mut out);
+        return;
+    }
+    let (fd, mut peer) = h.stream(&mut b);
+    unsafe { b.submit(Op::ReadClosed { fd }, 1).unwrap() };
+    h.peer_write(&mut b, &mut peer, b"data");
+    let t = Instant::now();
+    while t.elapsed() < QUIET {
+        b.wait(&mut out, Some(Duration::from_millis(10))).unwrap();
+    }
+    assert!(!has(&out, 1), "bytes completed ReadClosed: {out:?}");
+    h.peer_close(&mut b, &mut peer);
+    wait_for(h, &mut b, &mut out, no_pump, |o| has(o, 1));
+    assert_eq!(find(&out, 1).1.result, 0, "{out:?}");
+    unsafe {
+        b.submit(
+            Op::Recv {
+                fd,
+                buf: buf.as_mut_ptr(),
+                len: buf.len() as u32,
+            },
+            2,
+        )
+        .unwrap()
+    };
+    wait_for(h, &mut b, &mut out, no_pump, |o| has(o, 2));
+    let r = find(&out, 2).1.result;
+    assert!(
+        r > 0 && buf[..r as usize] == b"data"[..r as usize],
+        "{out:?}"
+    );
+    finish(b, &mut out);
+}
+
+/// With [`Caps::READ_CLOSED`], a peer reset completes a `ReadClosed` with
+/// 0, and the `Recv` after it reports the reset.
+pub(crate) fn read_closed_completes_on_a_peer_reset<H: Harness>(h: &mut H) {
+    let mut buf = [0u8; 16];
+    let mut out = Vec::new();
+    let mut b = h.setup();
+    if !b.caps().contains(Caps::READ_CLOSED) {
+        finish(b, &mut out);
+        return;
+    }
+    let (fd, mut peer) = h.stream(&mut b);
+    unsafe { b.submit(Op::ReadClosed { fd }, 1).unwrap() };
+    b.poll(&mut out).unwrap();
+    assert!(!has(&out, 1), "{out:?}");
+    h.peer_reset(&mut b, &mut peer);
+    wait_for(h, &mut b, &mut out, no_pump, |o| has(o, 1));
+    assert_eq!(find(&out, 1).1.result, 0, "{out:?}");
+    unsafe {
+        b.submit(
+            Op::Recv {
+                fd,
+                buf: buf.as_mut_ptr(),
+                len: 16,
+            },
+            2,
+        )
+        .unwrap()
+    };
+    wait_for(h, &mut b, &mut out, no_pump, |o| has(o, 2));
+    assert_eq!(find(&out, 2).1.result, -libc::ECONNRESET, "{out:?}");
+    finish(b, &mut out);
+}
+
+/// With [`Caps::READ_CLOSED`], a `Close` completes a pending `ReadClosed`
+/// with `-ECANCELED` before its own completion (contract 2).
+pub(crate) fn read_closed_is_cancelled_by_close<H: Harness>(h: &mut H) {
+    let mut out = Vec::new();
+    let mut b = h.setup();
+    if !b.caps().contains(Caps::READ_CLOSED) {
+        finish(b, &mut out);
+        return;
+    }
+    let (fd, _peer) = h.stream(&mut b);
+    unsafe { b.submit(Op::ReadClosed { fd }, 1).unwrap() };
+    b.poll(&mut out).unwrap();
+    unsafe { b.submit(Op::Close { fd, reset: false }, 2).unwrap() };
+    wait_for(h, &mut b, &mut out, no_pump, |o| has(o, 2));
+    assert_eq!(find(&out, 1).1.result, -libc::ECANCELED, "{out:?}");
+    assert!(find(&out, 1).0 < find(&out, 2).0, "{out:?}");
     finish(b, &mut out);
 }
 

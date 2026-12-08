@@ -713,6 +713,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   on mio it failed at the socket with `EPIPE`; a failure at the socket
   closed the connection.
 
+- **Breaking:** `ConnStream` reports a failed receive. With nothing
+  buffered, `poll_read` and `poll_fill_buf` return the recorded error (a
+  reset reads `Err(ConnectionReset)`) once, where they returned `Ok(0)` or
+  an empty slice; a FIN still reads `Ok(0)`. This holds for a stream polled
+  after its connection was torn down too, unless a later connection on the
+  same slot has recorded an error, which replaces it. `poll_flush` can now
+  return `Pending`: it waits until the stream's last write has been sent,
+  and returns that send's error, where it returned `Ready(Ok(()))` at once.
+  The module doc states the behaviour.
+
+- An established TLS connection now receives only while a read is parked or
+  a forward from it runs, as a plaintext connection does, until the peer's
+  FIN or a reset arrives; from then on it reads to the end with no reader.
+  This holds on both backends; before, mio decrypted whatever arrived. A
+  task parked away from a TLS connection no longer lets its peer fill the
+  accumulator to `recv_accumulator_max` and close it with `QuotaExceeded`,
+  until the peer's FIN.
+  Behaviour a task can see on mio: a close_notify without a FIN, a KeyUpdate
+  reply and session-ticket storage wait for the next read, as they already
+  did on io_uring. A clean TLS close (close_notify, then FIN) still turns
+  `peer_closed()` true on an idle connection, so the pools in ringline-redis,
+  ringline-memcache, ringline-http and ringline-ping still replace a TLS
+  connection the server closed while it sat idle. Under mio's poll selector
+  (Hermit without `ringkern-backend`) that holds only when no unread bytes
+  are queued ahead of the FIN.
+
+- The graceful close of an established TLS connection whose read half is
+  open first reads and discards up to 16 KiB that the peer left queued, so a
+  task that returns without reading the peer's last records still ends with
+  a FIN, not the RST Linux sends for unread data, which discards any of the
+  task's reply not yet transmitted. On io_uring that receive takes only what
+  is already queued; on mio it waits at most 10 ms, so when the peer has
+  sent nothing more and not closed, the FIN reaches the peer up to 10 ms
+  later than before. A client that waits for TCP EOF, such as an HTTP/1
+  client after `Connection: close`, sees that delay. On mio each worker
+  holds at most 256 (or `max_connections`, if smaller) such descriptors at
+  once, and closes beyond that skip the receive; launch adds that many
+  descriptors per worker to the RLIMIT_NOFILE it requires when TLS is
+  configured.
+
 - **Breaking:** `Backend` is now `#[non_exhaustive]`. An exhaustive `match`
   on it outside ringline must add a wildcard arm. No variant was added.
 
@@ -1949,6 +1989,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   and on TLS or mio it sent nothing.
 
 ### Fixed
+
+- On both backends, a reset (`ECONNRESET`) that arrived on a TLS connection
+  whose task had not yet read all the decrypted plaintext closed the
+  connection with that plaintext unread. Now the read half ends with the error and the
+  connection stays open, so the task reads the plaintext and then gets
+  `ECONNRESET`. A send that fails on the reset socket after that fails
+  the send and does not close the connection; later sends fail at once with
+  `EPIPE` (`BrokenPipe`), and `is_alive()` is false from the reset on. The
+  connection closes when the task drops it. A reset that arrives after the
+  runtime has read the peer's end (its FIN, or a close_notify) is not seen
+  by a receive: the next send reports it and closes the connection, and
+  plaintext the task has not read by the time the close completes is still
+  lost. Under mio's poll selector (Hermit without `ringkern-backend`) a reset
+  behind TLS records nothing has read is seen only when a read or a send
+  reaches it, and a send that reaches it first closes the connection with
+  those records never decrypted.
 
 - On io_uring, a UDP socket bound with `udp_bind_connected` received with a
   plain `recv`: with `udp_gro` on, a coalesced GRO receive was delivered as

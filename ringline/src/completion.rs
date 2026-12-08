@@ -107,6 +107,13 @@ pub enum OpTag {
     /// connection's socket, read with `getsockopt(SO_SNDBUF)` and closed in
     /// the completion. Payload = connection generation.
     SendBufInstall = 41,
+    /// The non-blocking `recv` hard-linked between the close lead and the
+    /// `Close` of a TLS connection whose read half is open
+    /// (`Ring::submit_close_draining`), into `Driver::close_drain_buf`.
+    /// It discards what the peer left queued, so the `Close` sends a FIN, not
+    /// the RST Linux sends for unread data. Its completion is ignored.
+    /// Payload = connection generation.
+    CloseDrain = 42,
 }
 
 impl OpTag {
@@ -140,6 +147,7 @@ impl OpTag {
             39 => Some(OpTag::Disconnect),
             40 => Some(OpTag::SendPollProbe),
             41 => Some(OpTag::SendBufInstall),
+            42 => Some(OpTag::CloseDrain),
             _ => None,
         }
     }
@@ -181,6 +189,7 @@ impl OpTag {
             OpTag::Disconnect => "disconnect",
             OpTag::SendPollProbe => "send_poll_probe",
             OpTag::SendBufInstall => "send_buf_install",
+            OpTag::CloseDrain => "close_drain",
         }
     }
 }

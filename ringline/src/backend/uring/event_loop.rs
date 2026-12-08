@@ -1500,6 +1500,14 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 generation,
                 io::Error::from_raw_os_error(-result),
             );
+            // Plaintext no task has read yet stays readable: the read half
+            // ends with the error, which a reader gets after the plaintext,
+            // and the connection stays open until its task closes it. A
+            // receive armed with no reader after the hangup can decrypt
+            // records ahead of a reset (RINGLINE-57).
+            if established && self.driver.recv_buffered(conn_index) > 0 {
+                return;
+            }
             self.driver.close_connection(conn_index);
             return;
         }
@@ -1981,6 +1989,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             // before the Close CQE, and take each handler's
             // `close_submitted` or closing-connection path.
             OpTag::CloseCancel => {}
+            // Ignored likewise: what it read is discarded, and `-EAGAIN`
+            // (nothing queued) or an error changes nothing.
+            OpTag::CloseDrain => {}
             OpTag::Disconnect => self.handle_disconnect(ud),
             OpTag::EventFdRead => self.handle_eventfd_read(),
             OpTag::TlsSend => self.handle_send(ud, result),
@@ -2656,7 +2667,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         self.driver.drain_conn_send_queue(conn_index);
         // A failed send ends the connection: the queue behind it is gone, so
         // a later send would reach the peer after a gap, and the reader is
-        // told why.
+        // told why. On a TLS connection whose read half already ended with a
+        // receive error behind unread plaintext, it ends only the write half
+        // (`abort_connection`).
         self.abort_connection(conn_index, Self::send_error(result));
         self.driver.defer_finalize_close(conn_index);
 
@@ -2873,8 +2886,10 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// Fail the send `ud` names, through the completion path it would have
     /// taken, and so with what that path does: on a connection whose close is
     /// not yet requested, the connection closes and the reader is handed the
-    /// error (`abort_connection`); on one already closing, nothing is
-    /// recorded; a zero-copy entry stays for its notifications.
+    /// error (`abort_connection`), except an established TLS connection whose
+    /// read half already ended with a receive error behind unread plaintext,
+    /// which stays open with its write half shut; on one already closing,
+    /// nothing is recorded; a zero-copy entry stays for its notifications.
     fn fail_waiting_send(&mut self, ud: UserData, result: i32) {
         match ud.tag() {
             Some(OpTag::Send) => self.handle_send(ud, result),
@@ -3139,11 +3154,37 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// ends with `err` when the reading ends (`finish_abort_drain`), and the
     /// Close waits for that. The read half ends at once if no receive can be
     /// cancelled or armed.
+    ///
+    /// An established connection whose read half already ended with an
+    /// error and that is not closing (a TLS receive error behind unread
+    /// plaintext) stays open: `err` is not reported to the reader and the
+    /// task closes the connection.
     fn abort_connection(&mut self, conn_index: u32, err: io::Error) {
         let Some(cs) = self.driver.connections.get(conn_index) else {
             return;
         };
         if cs.close_requested() {
+            return;
+        }
+        // The read half already ended with a receive error behind plaintext
+        // no task has read (`handle_tls_recv_direct`), and the connection
+        // stays open so its task reads that plaintext and then that error.
+        // A later error, such as a send to the reset socket, fails only the
+        // sends, and shuts the write half: later sends fail at once with
+        // `EPIPE` (`write_shutdown_refusal`) instead of each being queued to
+        // fail on the socket. No Shutdown SQE is submitted; a pending one is
+        // dropped with the queue. A `writable` future is woken to resolve
+        // with that `EPIPE`, as the close path wakes it
+        // (`wake_writable_on_close`).
+        if cs.established && matches!(cs.read, ReadHalf::Error) {
+            if let Some(cs) = self.driver.connections.get_mut(conn_index) {
+                cs.write = crate::connection::WriteHalf::Shutdown;
+            }
+            let state = &mut self.driver.send_queues[conn_index as usize];
+            if let Some(task) = state.writable_task.take() {
+                state.writable_blocked = false;
+                self.executor.wake_task(task);
+            }
             return;
         }
         if !cs.established {
@@ -15671,6 +15712,43 @@ mod tests {
             cs.recv_direct = false;
         }
         peer
+    }
+
+    /// The `Close` of an established TLS connection whose read half is open
+    /// goes behind a `CloseDrain` receive, so a peer's unread close_notify
+    /// and FIN do not turn the close into an RST (RINGLINE-57). One whose
+    /// read half has ended, a plaintext one, and one still in its handshake
+    /// close without it.
+    #[test]
+    fn only_an_open_tls_read_half_drains_before_its_close() {
+        for (tls, read_open, established, drains) in [
+            (true, true, true, true),
+            (true, false, true, false),
+            (false, true, true, false),
+            (true, true, false, false),
+        ] {
+            let mut el = make_test_loop();
+            let conn_index = accept_connection(&mut el);
+            if tls {
+                install_handshaked_tls(&mut el, conn_index);
+            }
+            if let Some(cs) = el.driver.connections.get_mut(conn_index) {
+                cs.established = established;
+                if !read_open {
+                    cs.note_eof(false);
+                }
+                cs.lifecycle = Lifecycle::Closing;
+            }
+            el.driver
+                .submit_committed_close(conn_index)
+                .expect("the close chain is pushed");
+            assert_eq!(el.driver.ring.pushed_closes, vec![(conn_index, false)]);
+            let expected: Vec<u32> = if drains { vec![conn_index] } else { vec![] };
+            assert_eq!(
+                el.driver.ring.pushed_close_drains, expected,
+                "tls {tls}, read open {read_open}, established {established}"
+            );
+        }
     }
 
     /// A Close that completes before the TLS receive it cancelled moves the

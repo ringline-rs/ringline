@@ -543,10 +543,15 @@ impl Driver {
     }
 
     /// Whether a TLS connection's receive that completed should be re-armed
-    /// at once: during the handshake and after its hangup poll has completed.
-    /// Otherwise its next parked read arms the receive, so a task that does
-    /// not read stops its peer. False for a connection with no TLS state,
-    /// such as one whose completion closed it.
+    /// at once: during the handshake, and once its hangup poll has completed
+    /// (the peer's FIN, a reset or a socket error has arrived), until the
+    /// receive reads the end. Before the hangup an established connection's
+    /// next parked read arms the receive, as on a plaintext connection, so
+    /// nothing is decrypted that no task asked for and a task that does not
+    /// read stops its peer. After it the receive reads to the end with no
+    /// reader, so `peer_closed` turns true while the connection is idle
+    /// (RINGLINE-57). False for a connection with no TLS state, such as one
+    /// whose completion closed it.
     pub(crate) fn rearms_after_completion(&self, conn_index: u32) -> bool {
         let tls = self.tls_table.as_ref().is_some_and(|t| t.has(conn_index));
         if !tls {
@@ -938,6 +943,11 @@ pub(crate) struct Driver {
     /// never read; it only has to stay valid while a peek is in flight, which
     /// a buffer the driver owns does.
     pub(crate) hangup_peek_buf: Box<[u8; 1]>,
+    /// Destination of every `CloseDrain` receive (`submit_committed_close`),
+    /// `CLOSE_DRAIN_BYTES` long. Never read, so concurrent drains share it;
+    /// each completes without waiting (`MSG_DONTWAIT`), and the driver owns
+    /// it past every one.
+    pub(crate) close_drain_buf: Box<[u8]>,
     /// `(conn_index, generation)` of direct connections that need another
     /// hangup peek once their bytes are read
     /// (`ConnectionState::hangup_recheck`). A connection goes on it when:
@@ -1365,6 +1375,7 @@ impl Driver {
             direct_recvs: Vec::new(),
             direct_recv_free: Vec::new(),
             hangup_peek_buf: Box::new([0]),
+            close_drain_buf: vec![0; crate::backend::CLOSE_DRAIN_BYTES].into_boxed_slice(),
             hangup_rechecks: Vec::new(),
             hangup_poll_retries: Vec::new(),
             hangup_rearms: Vec::new(),
@@ -2125,7 +2136,31 @@ impl Driver {
             self.send_queues[conn_index as usize].disconnect = Disconnect::None;
             return Ok(());
         }
+        if self.close_drains(conn_index) {
+            let buf = self.close_drain_buf.as_mut_ptr();
+            let len = self.close_drain_buf.len() as u32;
+            // SAFETY: `close_drain_buf` is the driver's and never read; the
+            // receive completes without waiting.
+            return unsafe {
+                self.ring
+                    .submit_close_draining(conn_index, generation, lead, buf, len)
+            };
+        }
         self.ring.submit_close(conn_index, generation, lead)
+    }
+
+    /// Whether `conn_index`'s `Close` goes behind a `CloseDrain` receive
+    /// (`Ring::submit_close_draining`): an established TLS connection whose
+    /// read half is open. Until the peer's FIN arrives a TLS connection
+    /// receives only for a parked read, so records, a close_notify, tickets
+    /// or a KeyUpdate can be queued unread when its task returns
+    /// (RINGLINE-57). An `abort` closes
+    /// through `submit_abort_close`, whose reset discards them anyway.
+    fn close_drains(&self, conn_index: u32) -> bool {
+        self.tls_table.as_ref().is_some_and(|t| t.has(conn_index))
+            && self.connections.get(conn_index).is_some_and(|c| {
+                c.established && matches!(c.read, crate::connection::ReadHalf::Open)
+            })
     }
 
     /// `abort`: close `conn_index` now, failing its queued sends and

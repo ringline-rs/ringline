@@ -735,6 +735,8 @@ impl<T: 'static> Future for BlockingJoinHandle<T> {
 /// When the `POLLRDHUP` poll fires because the peer sent a FIN or reset while
 /// nothing reads, the runtime arms one and re-arms it after each completion
 /// until the receive reads the close_notify, returns 0 at the FIN, or fails.
+/// A receive error behind plaintext no task has read ends the read half and
+/// leaves the connection open (see [`Connection::is_alive`]).
 /// The poll does not fire on a close_notify sent without a FIN; the alert is
 /// read when a receive next completes.
 ///
@@ -1580,7 +1582,11 @@ impl ConnCtx {
             driver
                 .connections
                 .get(self.conn_index)
-                .map(|cs| cs.generation == self.generation && !cs.close_requested())
+                .map(|cs| {
+                    cs.generation == self.generation
+                        && !cs.close_requested()
+                        && cs.read != crate::connection::ReadHalf::Error
+                })
                 .unwrap_or(false)
         })
         .unwrap_or(false)
@@ -2701,19 +2707,38 @@ impl Connection {
     ///
     /// The peer's FIN or close_notify does not change this: the read half is
     /// finished, the connection stays open for the task, and
-    /// [`peer_closed`](Self::peer_closed) reports the end. A reset or a socket
-    /// error seen while the read half is open closes the connection, and this
-    /// returns `false` once the runtime has seen it, whether or not a read is
-    /// parked: on io_uring through the `POLLRDHUP` poll every plaintext or
-    /// TLS connection arms, and on mio through the check a plaintext
-    /// connection's socket gets while no receive is in flight, or a TLS
-    /// connection's reads (see [`connect`]). On mio a reset that arrives
-    /// behind bytes the task has not read is seen when a read reaches it.
-    /// After the peer's FIN the
-    /// runtime arms no receive for the socket; a reset that arrives then is
-    /// reported by the next send, which closes the connection. A client
-    /// deciding whether to reuse
-    /// a connection checks both: `is_alive() && !peer_closed()`.
+    /// [`peer_closed`](Self::peer_closed) reports the end. A reset or a
+    /// socket error seen while the read half is open makes this return
+    /// `false` once the runtime has seen it, whether or not a read is parked.
+    /// On a plaintext connection the runtime closes the connection then. On a
+    /// TLS connection whose plaintext no task has read, it ends the read half
+    /// with the error and leaves the connection open, so the task reads that
+    /// plaintext and then the error; a send that fails on that connection
+    /// shuts the write half, and later sends fail at once with `EPIPE`
+    /// (`BrokenPipe`). The connection closes when the task drops it. So
+    /// `false` does not mean nothing is left to read: a task that wants that
+    /// plaintext reads until the read resolves `0` (`with_data`,
+    /// `with_bytes`) or the error (`with_data_result`).
+    ///
+    /// The runtime sees a reset on io_uring through the `POLLRDHUP` poll
+    /// every plaintext or TLS connection arms. On mio it sees it through the
+    /// `Hangup` check a plaintext connection's socket gets while no receive
+    /// is in flight, and on an established TLS connection through the
+    /// `Hangup` and `ReadClosed` operations that watch it while it is idle,
+    /// after which it reads the socket to the reset. On mio a reset that
+    /// arrives behind bytes a plaintext task has not read is seen when a read
+    /// reaches it, as is one behind unread TLS bytes under the poll selector
+    /// (Hermit without `ringkern-backend`), which has no `ReadClosed`. There
+    /// a send can reach the reset first: its error closes the connection,
+    /// and the TLS records still in the socket are never decrypted.
+    /// After the runtime has read the peer's end (its FIN, or a
+    /// close_notify), it arms no receive for the socket; a reset that arrives
+    /// then is reported by the next send, which closes the connection, on TLS
+    /// too: plaintext no task has read by the time the close completes is
+    /// then lost.
+    ///
+    /// A client deciding whether to reuse a connection checks both:
+    /// `is_alive() && !peer_closed()`.
     pub fn is_alive(&self) -> bool {
         self.tx.is_alive()
     }
@@ -2777,19 +2802,22 @@ impl Connection {
     }
 
     /// Whether the peer has finished sending: its FIN or close_notify has
-    /// arrived, or the read side failed. The runtime sees a FIN or a read
-    /// error whether or not a read is parked (on io_uring through the
-    /// `POLLRDHUP` poll, see [`connect`]), so this turns true while a task
-    /// does other work. A close_notify is seen when a receive reads it. On
-    /// mio a plaintext connection receives when a read is parked or a forward
-    /// from it runs, and a TLS connection receives whenever the socket is
-    /// readable, except while a forward from the connection waits on its sink.
-    /// A FIN that arrives with no byte waiting is seen at once; one behind
-    /// bytes that nothing has read is seen when a read reaches it. On io_uring a
-    /// receive is armed during the handshake, when a read parks, and after
-    /// each completion once the peer's FIN or a reset has arrived; a
-    /// close_notify that arrives after the last receive, while the TCP
-    /// stream stays open and no read is parked, is seen once a read parks.
+    /// arrived, or the read side failed. On both backends an established
+    /// connection, plaintext or TLS, receives only while a read is parked or
+    /// a forward from it runs, until the peer's FIN or a reset arrives. A
+    /// FIN, reset or socket error with no byte waiting ahead of it is seen
+    /// whether or not a read is parked (on io_uring through the `POLLRDHUP`
+    /// poll, see [`connect`]), so this can turn true while a task does other
+    /// work. On a plaintext connection, one behind bytes that nothing has
+    /// read is seen when a read reaches it. A TLS connection, once the
+    /// peer's FIN or a reset has arrived, receives to the end with no reader,
+    /// even behind bytes nothing has read: a clean TLS close (close_notify,
+    /// then FIN) turns this true while the connection is idle, and the
+    /// plaintext received ahead of it waits for the next read. A close_notify
+    /// without a FIN is seen only when a read reaches it. The exception is
+    /// mio's poll selector (Hermit without the `ringkern-backend` feature),
+    /// whose backend does not report a FIN behind bytes nothing has read:
+    /// there such a FIN on a TLS connection is seen when a read reaches it.
     ///
     /// The peer's end does not close the connection. The task may keep
     /// sending, and the connection closes when the task returns, drops the

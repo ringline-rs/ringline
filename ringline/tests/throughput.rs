@@ -148,11 +148,9 @@ fn run_tcp_echo_chunked(addr: &str, payload: &[u8], chunk_size: usize) -> (Durat
 
 // ── TCP echo through ringline ──────────────────────────────────────────
 
-/// Echoes via [`ConnStream`] so write calls block on send-pool
-/// availability rather than silently dropping bytes — required for
-/// sustained-throughput round-trips. (`with_data` + `send`
-/// loses bytes when the pool fills, which is fine for tiny payloads
-/// but breaks 8 MiB transfers.)
+/// Echoes via [`ConnStream`]'s `AsyncRead`/`AsyncWrite`. `poll_write` copies
+/// at most one send-pool slot per call; on io_uring an exhausted pool fails
+/// the write as it fails `send`.
 struct AsyncTcpEcho;
 
 impl AsyncEventHandler for AsyncTcpEcho {

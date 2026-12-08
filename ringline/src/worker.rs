@@ -2631,7 +2631,9 @@ fn ensure_nofile_limit(
 /// `num_workers` workers. On io_uring, connections and the extra slots live
 /// in each worker's fixed file table, and the kernel checks the limit per
 /// table, so neither scales with the worker count. On mio they are real
-/// descriptors held in each worker.
+/// descriptors held in each worker, and with TLS configured each worker can
+/// also hold the descriptors of closed TLS connections whose close drain
+/// runs (`backend::close_drain_cap`).
 #[cfg_attr(target_os = "hermit", allow(dead_code))]
 fn nofile_requirement(config: &crate::config::Config, num_workers: usize) -> u64 {
     let conn_fds = config.max_connections as u64;
@@ -2639,8 +2641,13 @@ fn nofile_requirement(config: &crate::config::Config, num_workers: usize) -> u64
     let (conn_fds, extra_slots) = if ActiveDriver::PER_TABLE_FILES {
         (conn_fds, extra_slots)
     } else {
+        let drain_fds = if config.tls.is_some() || config.tls_client.is_some() {
+            crate::backend::close_drain_cap(config.max_connections) as u64
+        } else {
+            0
+        };
         (
-            conn_fds * num_workers as u64,
+            (conn_fds + drain_fds) * num_workers as u64,
             extra_slots * num_workers as u64,
         )
     };
@@ -4703,6 +4710,40 @@ mod nofile_tests {
         assert_eq!(required, 100 + 5 + 4 * 8 + 64, "per-ring table slots");
         #[cfg(not(has_io_uring))]
         assert_eq!(required, 4 * (100 + 5) + 4 * 8 + 64, "real fds per worker");
+    }
+
+    /// On mio a closed TLS connection's descriptor can be held for its
+    /// close drain after its slot is released, so with TLS configured each
+    /// worker needs room for `close_drain_cap` more descriptors.
+    #[test]
+    fn nofile_requirement_counts_tls_close_drains() {
+        let tls = |max_connections| {
+            nofile_builder(max_connections, 0, 3)
+                .send_pool(16, 16448)
+                .tls_client(
+                    ringline_tls_config::TlsClientConfig::builder()
+                        .build()
+                        .expect("a default client config builds"),
+                )
+                .build()
+                .unwrap()
+        };
+        let small = nofile_requirement(&tls(100), 2);
+        let large = nofile_requirement(&tls(1000), 2);
+        #[cfg(has_io_uring)]
+        {
+            assert_eq!(small, 100 + 3 + 2 * 8 + 64, "no descriptor held");
+            assert_eq!(large, 1000 + 3 + 2 * 8 + 64, "no descriptor held");
+        }
+        #[cfg(not(has_io_uring))]
+        {
+            assert_eq!(
+                small,
+                2 * (100 + 100 + 3) + 2 * 8 + 64,
+                "cap = max_connections"
+            );
+            assert_eq!(large, 2 * (1000 + 256 + 3) + 2 * 8 + 64, "cap = 256");
+        }
     }
 
     #[test]

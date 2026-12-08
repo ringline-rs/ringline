@@ -37,9 +37,9 @@
 //!    submits none. `ShutdownWrite` is send-side, so the driver submits it
 //!    after the previous send-side operation has completed. A datagram
 //!    socket has at most one [`Op::RecvFrom`] in flight; its sends go
-//!    through [`CompletionBackend::try_send_to`]. [`Op::SockOpt`] is on
-//!    neither side: a descriptor has at most one in flight, beside its
-//!    receive-side and send-side operations.
+//!    through [`CompletionBackend::try_send_to`]. [`Op::SockOpt`] and
+//!    [`Op::ReadClosed`] are on neither side: a descriptor has at most one
+//!    of each in flight, beside its receive-side and send-side operations.
 //! 4. `Send` and `SendV` are never short. A send waits for room inside the
 //!    backend; the driver never resubmits a remainder. At every stop for room a
 //!    backend first posts a progress completion: [`F_PROGRESS`] and
@@ -242,6 +242,15 @@ pub(crate) enum Op<F> {
     /// Completing does not consume the socket's pending error; a following
     /// `Recv` reports it after any bytes received before the error.
     Hangup { fd: F },
+    /// Complete with 0 once the peer of a stream socket has finished or
+    /// reset its side, or the socket has an error, whether or not bytes are
+    /// waiting ahead of the end; or with a negated errno. It consumes no
+    /// bytes and no pending error. Unlike [`Op::Hangup`], bytes that arrive
+    /// before the end do not complete it, so the driver learns of a FIN that
+    /// arrives behind bytes nobody has read. On neither side of contract 3;
+    /// a descriptor has at most one in flight. Only with
+    /// [`Caps::READ_CLOSED`].
+    ReadClosed { fd: F },
     /// Connect a socket registered unconnected. Result: 0 or a negated errno
     /// such as `-ECONNREFUSED`.
     Connect {
@@ -323,6 +332,7 @@ impl<F: Copy> Op<F> {
             | Op::SendV { fd, .. }
             | Op::Writable { fd }
             | Op::Hangup { fd }
+            | Op::ReadClosed { fd }
             | Op::Connect { fd, .. }
             | Op::ShutdownWrite { fd }
             | Op::Close { fd, .. }
@@ -415,6 +425,14 @@ impl Caps {
         allow(dead_code, reason = "read only by the portable driver")
     )]
     pub(crate) const DEFER_RECV_ARM: Caps = Caps(1 << 4);
+    /// The backend implements [`Op::ReadClosed`]. Without it the driver
+    /// learns of a peer's FIN behind unread bytes only when a `Recv` reaches
+    /// it.
+    #[cfg_attr(
+        has_io_uring,
+        allow(dead_code, reason = "read only by the portable driver")
+    )]
+    pub(crate) const READ_CLOSED: Caps = Caps(1 << 5);
 
     #[inline]
     pub(crate) const fn union(self, other: Caps) -> Caps {
