@@ -466,7 +466,7 @@ jobs:
           cargo nextest run --locked -p ringline --profile ci
       # Resource state for an io_uring ENOMEM, as in Test, with the kernel,
       # meminfo, buddyinfo and the cgroup's memory files. It also prints the
-      # samples the step above records while the tests run: a reading taken
+      # samples the step above records while the builds and tests run: a reading taken
       # here shows memory after the tests have exited.
       - name: Resource state (on failure)
         if: failure()

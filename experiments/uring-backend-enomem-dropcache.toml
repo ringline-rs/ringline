@@ -17,7 +17,7 @@
 # failed with ring-setup ENOMEM in 4 of 18 control commands (loops 1-3) and in
 # 1 of 18 commands of the arm that set up small rings in the portable driver's
 # unit tests (portable event_loop tests failed instead). Every failure dump
-# showed MemAvailable over 14.4 GiB, MemFree 0.3-1.7 GiB, no free order-10
+# showed MemAvailable over 14.4 GiB, MemFree 0.3-1.6 GiB, no free order-10
 # (4 MiB) block in the Normal zone, no cgroup limit, memlock unlimited;
 # several showed Dirty under 250 kB, so dirty pages are not required. Failed
 # setups asked for CQ 65536 (SQ 4096, or SQ 64 in listener_sockets and
@@ -60,11 +60,13 @@
 # Second one-arm batch, 2026-12-08 (A: 01a25330-da28, -dd64, -e0a1, -e225,
 # -e3f1, -e597, -ea6a, -ed3d; C: 01a25330-db58, -df2d, -e191, -e2fa, -e49e,
 # -e702, -eb88, -eeb3): arm A failed with ENOMEM on two guests (`pr`,
-# 01a25330-e225 and -ed3d), arm C on none; the prediction held. Before the
-# drops, after each build, the Normal zone had 250 to 888 free order-10
-# blocks; at the failures it had at most one (one in 01a25330-e225's
-# listener_sockets failure, none in the rest of the dumps). What takes them
-# between the end of a build and the failure was not measured. Totals,
+# 01a25330-e225 and -ed3d), arm C on none; the prediction held. At the
+# failures the Normal zone had at most one free order-10 block (one in
+# 01a25330-e225's listener_sockets failure, none in the rest of the dumps).
+# Arm A never records buddyinfo after a build, so its count when a build
+# ends is not known. Arm C, before its drops, had 242 to 461 after the first
+# build on a fresh guest, 811 to 944 after the second (which follows a drop
+# and the `ws` tests), and 1 on 01a252eb, where arm A had run first. Totals,
 # counting loops not preceded by a drop: arm A 8 of 22, arm C 0 of 13 (about
 # 0.014 by Fisher's exact test, one-sided). Over those 13 loops of arm C, 700
 # to 1,793 order-10 blocks were free after each drop.

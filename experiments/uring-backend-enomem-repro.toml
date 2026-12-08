@@ -17,7 +17,7 @@
 # 1 failed five portable-driver unit tests with ENOMEM in the `-p ringline`
 # command, within 0.1 s of each other; loops 2 and 3 passed. At the failures:
 # sq 4096, cq 65536, RLIMIT_MEMLOCK unlimited, memory.max max, memory.events
-# max 0, MemFree 0.93-0.95 GiB, MemAvailable 14.5 GiB, Dirty 1.2 GiB, no free
+# max 0, MemFree 0.93-1.44 GiB, MemAvailable 14.5 GiB, Dirty 1.2 GiB, no free
 # order-10 block in the Normal zone. Its successor with a control and a fix
 # arm is uring-backend-enomem-ab.toml.
 

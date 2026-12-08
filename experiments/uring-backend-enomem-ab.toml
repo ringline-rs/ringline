@@ -15,9 +15,10 @@
 #
 # Read `LOOP i arm=... cmd=... rc=... enomem=...` lines in run.log.
 #
-# Run of 2026-12-07 (experiment 01a252b6-8df4-7114-12cd-eb310ecfbf2a, one arm,
-# main c720d331 plus the dump): loop 1 of 3 failed five portable-driver unit
-# tests with ENOMEM in the `pr` command, MemFree 0.93-0.95 GiB, MemAvailable
+# Predecessor run (uring-backend-enomem-repro.toml, experiment
+# 01a252b6-8df4-7114-12cd-eb310ecfbf2a, main c720d331 plus the dump): loop 1
+# of 3 failed five portable-driver unit tests with ENOMEM in the `pr`
+# command, MemFree 0.93-1.44 GiB, MemAvailable
 # 14.5 GiB, Dirty 1.2 GiB, no free order-10 block in the Normal zone.
 #
 # Prediction for the A/B (arm A: main plus the dump; arm B: the fix plus the
@@ -31,8 +32,9 @@
 # CQ 65536); arm B in loop 1 (1 of 18: the portable event loop's unit tests,
 # which the patch did not change). The prediction for arm B is refuted:
 # small rings in the driver tests alone do not remove the failure. Every
-# dump: MemFree 0.3-1.7 GiB, MemAvailable 14.4-14.6 GiB, no free order-10
-# block in Normal; four with Dirty under 250 kB.
+# dump: MemFree 0.3-1.6 GiB, MemAvailable 14.4-14.6 GiB, no free order-10
+# block in Normal; 8 of 11 with Dirty under 250 kB (3 of the 5 failing
+# commands).
 
 name = "uring backend ENOMEM repro A/B {label} on {image}"
 
