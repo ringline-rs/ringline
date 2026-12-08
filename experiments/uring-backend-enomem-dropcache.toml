@@ -8,8 +8,8 @@
 #   memory (`vm.compact_memory=1`), then runs the tests. Buddyinfo's Normal
 #   zone line is logged before and after the drop (`DROP` lines).
 #
-# Each loop runs arm A, then arm C, in separate checkouts and target
-# directories, so the arms alternate on the same guest. Read `LOOP i arm=...
+# `arms` lists the arms the guest runs. Each loop runs them in that order, in
+# separate checkouts and target directories. Read `LOOP i arm=...
 # cmd=... rc=... enomem=...` lines in run.log, failures in fails.out.
 #
 # Background: the A/B of experiments/uring-backend-enomem-ab.toml (experiment
@@ -22,9 +22,21 @@
 # showed Dirty 16 kB, so dirty pages are not required. Failed setups asked
 # for CQ 65536 (SQ 4096 or 64).
 #
-# Prediction, written before the run: arm A fails with ENOMEM in at least 2 of
-# the loops across both VMs (about half the loops, as above); arm C fails in
-# none, and its `DROP` lines show over 100 free order-10 blocks after the
+# Run of 2026-12-08 (experiment 01a252eb-92a3-71ae-8d63-47f69b77d725, arms
+# "A C", 5 loops): arm A failed with ENOMEM in loop 1 (`pr`), arm C in none.
+# Before the first drop the Normal zone had 1 free order-10 block; after it,
+# 700. The drop also freed memory for arm A's later loops: from loop 2 on,
+# every `before` line showed over 1,300 free order-10 blocks, so arm A's
+# loops 2-5 were not controls. Hence the rerun with one arm per fresh guest
+# and one loop (`arms = "A"` or `"C"`, `loops = 1`).
+#
+# Prediction for the one-arm rerun, written before it ran: arm A fails with
+# ENOMEM on at least half of its guests (loop 1 failed on all three earlier
+# guests: 01a252b6-8df4, 01a252cc-1030, 01a252eb-92a3); arm C on none.
+#
+# Prediction for the first run, written before it ran: arm A fails with
+# ENOMEM in at least 2 of the loops across both VMs (about half the loops,
+# as above); arm C fails in none, and its `DROP` lines show over 100 free order-10 blocks after the
 # drop. Arm C failing with ENOMEM in any loop refutes the drop as a fix (the
 # condition is not only reclaimable page cache at the moment the tests
 # start). Arm A failing in none means the sweep did not reproduce the
@@ -39,6 +51,7 @@ ref = "c720d331"
 repo = "https://github.com/ringline-rs/ringline"
 patch_artifact = "set-me"
 loops = "3"
+arms = "A C"
 threads = "4"
 jobs = "4"
 
@@ -101,17 +114,18 @@ echo 1 > /home/anvil/status
     echo 1 | sudo tee /proc/sys/vm/compact_memory >/dev/null
     echo "DROP $1 after  $(grep Normal /proc/buddyinfo | tr -s ' ') $(grep MemFree /proc/meminfo | tr -s ' ')"
   }
-  for arm in A C; do
+  for arm in {arms}; do
     git clone -q {repo} "$HOME/src$arm" || exit 1
     git -C "$HOME/src$arm" checkout -q {ref} || exit 1
     git -C "$HOME/src$arm" apply /home/anvil/dump.patch || exit 1
     echo "arm $arm: $(git -C "$HOME/src$arm" status --short | tr '\n' ' ')"
   done
-  cd "$HOME/srcA"
-  CARGO_TARGET_DIR="$HOME/targetA" cargo run --locked -q -p ringline-bench --bin bench-server -- --print-backend || exit 1
+  first=$(echo {arms} | cut -d' ' -f1)
+  cd "$HOME/src$first"
+  CARGO_TARGET_DIR="$HOME/target$first" cargo run --locked -q -p ringline-bench --bin bench-server -- --print-backend || exit 1
   : > /home/anvil/fails.out
   for i in $(seq 1 {loops}); do
-    for arm in A C; do
+    for arm in {arms}; do
       cd "$HOME/src$arm"
       export CARGO_TARGET_DIR="$HOME/target$arm"
       for c in ws doc pr; do
