@@ -10,6 +10,41 @@ pub(crate) const MAX_IOVECS: usize = 32;
 /// `Option<GuardBox>` slots (64 B).
 pub(crate) const MAX_GUARDS: usize = 8;
 
+/// The `SendCopyPool` slots a released slab entry held
+/// ([`InFlightSendSlab::release`]): at most one copy slot of a `send_parts`
+/// entry, or the slots of a coalesced run.
+#[derive(Clone, Copy, Debug)]
+pub struct PoolSlots {
+    slots: [u16; MAX_IOVECS + 1],
+    len: u8,
+}
+
+impl PoolSlots {
+    const EMPTY: Self = PoolSlots {
+        slots: [u16::MAX; MAX_IOVECS + 1],
+        len: 0,
+    };
+
+    fn push(&mut self, slot: u16) {
+        self.slots[self.len as usize] = slot;
+        self.len += 1;
+    }
+
+    /// The slots, in the entry's order.
+    pub fn as_slice(&self) -> &[u16] {
+        &self.slots[..self.len as usize]
+    }
+}
+
+impl IntoIterator for PoolSlots {
+    type Item = u16;
+    type IntoIter = std::iter::Take<std::array::IntoIter<u16, { MAX_IOVECS + 1 }>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.slots.into_iter().take(self.len as usize)
+    }
+}
+
 /// Slab for in-flight scatter-gather sends with zero-copy guards.
 ///
 /// Each entry tracks iovecs (copy parts + guard parts), an msghdr for the kernel,
@@ -33,9 +68,11 @@ struct InFlightSendEntry {
     msghdr: libc::msghdr,
     /// SendCopyPool slot index. u16::MAX means no pool slot.
     pool_slot: u16,
-    /// Additional SendCopyPool slots backing a coalesced (non-ZC) send — one per
-    /// gathered message. Released together on the operation CQE. Empty for the
-    /// ZC-guard path (which uses `pool_slot` + `guards`).
+    /// SendCopyPool slots backing a coalesced send, one per gathered
+    /// message, released together when the entry is: at the operation CQE
+    /// of a copying `sendmsg`, or once the notifications of a `SENDMSG_ZC`
+    /// of TLS ciphertext land (`ConfigBuilder::tls_send_zc_threshold`).
+    /// Empty for the ZC-guard path (which uses `pool_slot` + `guards`).
     pool_slots: [u16; MAX_IOVECS],
     pool_slot_count: u8,
     guards: [Option<GuardBox>; MAX_GUARDS],
@@ -168,9 +205,11 @@ impl InFlightSendSlab {
         Some((idx, msghdr))
     }
 
-    /// Allocate a slot for a coalesced (non-ZC) send: one `sendmsg` whose iovecs
-    /// point into `pool_slots` (one per gathered message). No guards, no ZC
-    /// notifications — the pool slots are released together on the operation CQE.
+    /// Allocate a slot for a coalesced send: one `sendmsg`, or `SENDMSG_ZC`
+    /// for a run of TLS ciphertext at `tls_send_zc_threshold`, whose iovecs
+    /// point into `pool_slots` (one per gathered message). No guards. The pool
+    /// slots are released together with the entry
+    /// ([`release`](Self::release)).
     /// `iovecs_slice` and `pool_slots` must be the same length and <= MAX_IOVECS.
     pub fn allocate_coalesced(
         &mut self,
@@ -218,13 +257,6 @@ impl InFlightSendSlab {
         let msghdr = &entry.msghdr as *const libc::msghdr;
         self.count_held(conn_index, generation);
         Some((idx, msghdr))
-    }
-
-    /// The coalesced (non-ZC) pool slots backing this entry, to be released into
-    /// the `SendCopyPool` by the caller. Empty for ZC entries.
-    pub fn coalesced_pool_slots(&self, idx: u16) -> &[u16] {
-        let entry = &self.entries[idx as usize];
-        &entry.pool_slots[..entry.pool_slot_count as usize]
     }
 
     /// Advance past `bytes_sent` bytes in the iovec array.
@@ -341,12 +373,23 @@ impl InFlightSendSlab {
         entry.pending_notifs == 0 && entry.awaiting_notifications
     }
 
-    /// Release a slab entry. Drops guards, returns the pool_slot, pushes to free list.
-    pub fn release(&mut self, idx: u16) -> u16 {
+    /// Release a slab entry. Drops guards, pushes it to the free list, and
+    /// returns every `SendCopyPool` slot it held: its `pool_slot` and the
+    /// slots of a coalesced run. The caller returns them to the pool, except
+    /// where the `BuiltSend`s still queued own them (a coalesced push the
+    /// ring refused).
+    #[must_use = "the entry's pool slots must be released, or deliberately kept"]
+    pub fn release(&mut self, idx: u16) -> PoolSlots {
         let entry = &mut self.entries[idx as usize];
         debug_assert!(entry.in_use);
 
-        let pool_slot = entry.pool_slot;
+        let mut slots = PoolSlots::EMPTY;
+        if entry.pool_slot != u16::MAX {
+            slots.push(entry.pool_slot);
+        }
+        for &slot in &entry.pool_slots[..entry.pool_slot_count as usize] {
+            slots.push(slot);
+        }
         if let Some((generation, held)) = self.held.get_mut(entry.conn_index as usize)
             && *generation == entry.generation
         {
@@ -372,7 +415,7 @@ impl InFlightSendSlab {
         entry.pending_notifs = 0;
 
         self.free_list.push(idx);
-        pool_slot
+        slots
     }
 
     /// Entries the connection holds, including those that wait for a
@@ -562,9 +605,9 @@ mod tests {
         // The old occupant's entry is released after the next one starts.
         let new = held(&mut slab, 2);
         assert_eq!(slab.held_by(0, 2), 1);
-        slab.release(old);
+        let _ = slab.release(old);
         assert_eq!(slab.held_by(0, 2), 1);
-        slab.release(new);
+        let _ = slab.release(new);
         assert_eq!(slab.held_by(0, 2), 0);
     }
 
@@ -619,7 +662,7 @@ mod tests {
         let mark_and_release = |slab: &mut InFlightSendSlab, idx: u16| {
             slab.set_plain_send(idx);
             slab.set_plain_msg(idx);
-            slab.release(idx);
+            let _ = slab.release(idx);
         };
 
         let (idx, _) = slab
@@ -687,7 +730,7 @@ mod tests {
             iov_base: std::ptr::null_mut(),
             iov_len: 0,
         }];
-        slab.release(idx);
+        let _ = slab.release(idx);
         let (idx, _) = slab.allocate(1, 1, &empty, u16::MAX, guards, 0, 0).unwrap();
         assert_eq!(slab.first_unsent(idx), None, "no bytes left to send");
     }
@@ -710,9 +753,25 @@ mod tests {
         assert_eq!(slab.conn_index(idx), 42);
         assert_eq!(slab.total_len(idx), 100);
 
-        let pool_slot = slab.release(idx);
-        assert_eq!(pool_slot, u16::MAX);
+        let pool_slots = slab.release(idx);
+        assert!(pool_slots.as_slice().is_empty());
         assert_eq!(slab.free_count(), 4);
+    }
+
+    /// A coalesced entry's release hands back every pool slot of the run, so
+    /// an entry released at a zero-copy notification frees them all.
+    #[test]
+    fn release_returns_a_coalesced_runs_slots() {
+        let mut slab = InFlightSendSlab::new(2);
+        let iovecs = [libc::iovec {
+            iov_base: std::ptr::null_mut(),
+            iov_len: 1,
+        }; 3];
+        let (idx, _) = slab
+            .allocate_coalesced(0, 0, &iovecs, &[4, 9, 2], 3, std::iter::empty())
+            .unwrap();
+        assert_eq!(slab.release(idx).as_slice(), &[4, 9, 2]);
+        assert_eq!(slab.free_count(), 2);
     }
 
     #[test]
@@ -755,7 +814,7 @@ mod tests {
         let result = slab.try_advance(idx, 40);
         assert!(result.is_none()); // Fully sent
 
-        slab.release(idx);
+        let _ = slab.release(idx);
     }
 
     #[test]
@@ -783,7 +842,7 @@ mod tests {
         assert_eq!(slab.dec_pending_notifs(idx), 0);
         assert!(slab.should_release(idx));
 
-        slab.release(idx);
+        let _ = slab.release(idx);
     }
 
     #[test]
@@ -813,8 +872,8 @@ mod tests {
         let (idx, _) = slab.allocate(0, 0, &iovecs, 5, guards, 2, 10).unwrap();
 
         assert_eq!(counter.load(Ordering::SeqCst), 0);
-        let pool_slot = slab.release(idx);
-        assert_eq!(pool_slot, 5);
+        let pool_slots = slab.release(idx);
+        assert_eq!(pool_slots.as_slice(), &[5]);
         assert_eq!(counter.load(Ordering::SeqCst), 2);
     }
 
@@ -858,7 +917,7 @@ mod tests {
         let sent = unsafe { std::slice::from_raw_parts(placed.iov_base as *const u8, 10) };
         assert!(sent.iter().all(|&b| b == 0xCD));
         assert_eq!(slab.iovec(idx, 0).iov_base as *const u8, copy.as_ptr());
-        slab.release(idx);
+        let _ = slab.release(idx);
         assert_eq!(counter.load(Ordering::SeqCst), 1);
     }
 
@@ -938,7 +997,7 @@ mod tests {
             "slab entry should be releasable when no notifications are pending"
         );
 
-        slab.release(idx);
+        let _ = slab.release(idx);
         assert_eq!(slab.free_count(), 4);
     }
 
@@ -964,7 +1023,7 @@ mod tests {
             slab.should_release(idx),
             "slab entry should be releasable on error (no notification expected)"
         );
-        slab.release(idx);
+        let _ = slab.release(idx);
         assert_eq!(slab.free_count(), 4);
     }
 
@@ -996,7 +1055,7 @@ mod tests {
         // Clean up: manually decrement so we don't leak in the test.
         slab.dec_pending_notifs(idx);
         assert!(slab.should_release(idx));
-        slab.release(idx);
+        let _ = slab.release(idx);
     }
 
     /// One entry reused more often than a run holds sends: each release
@@ -1021,7 +1080,7 @@ mod tests {
                 assert_eq!(taken.next(), Some((id, 4)));
                 assert_eq!(taken.next(), None);
             }
-            slab.release(idx);
+            let _ = slab.release(idx);
         }
     }
 

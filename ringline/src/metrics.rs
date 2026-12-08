@@ -226,7 +226,12 @@ pub mod ring {
     /// with no SQE queued makes no system call and is still counted; the
     /// flush after the last task is not counted.
     pub const SUBMIT_MID_PASS: usize = 11;
-    pub const COUNT: usize = 12;
+    /// io_uring: coalesced runs of TLS ciphertext slots pushed as
+    /// `SENDMSG_ZC` (`ConfigBuilder::tls_send_zc_threshold`), counted once
+    /// per run when first pushed; the resubmission of a short send's rest
+    /// is not counted.
+    pub const TLS_SEND_ZC: usize = 12;
+    pub const COUNT: usize = 13;
 }
 
 /// Slot indices for `RECV_RING`: copies in the receive path.
@@ -464,6 +469,7 @@ pub fn init_metadata() {
         "send_fixed_buffer".into(),
     );
     RING.insert_metadata(ring::SUBMIT_MID_PASS, "op".into(), "submit_mid_pass".into());
+    RING.insert_metadata(ring::TLS_SEND_ZC, "op".into(), "tls_send_zc".into());
 
     POOL.insert_metadata(pool::SEND_EXHAUSTED, "op".into(), "send_exhausted".into());
     POOL.insert_metadata(pool::TIMER_EXHAUSTED, "op".into(), "timer_exhausted".into());
@@ -563,6 +569,7 @@ mod tests {
             ring::PUSH_RETRY_WAITS,
             ring::SEND_FIXED_BUFFER,
             ring::SUBMIT_MID_PASS,
+            ring::TLS_SEND_ZC,
         ] {
             assert!(RING.increment(idx), "RING[{idx}] out of bounds");
         }

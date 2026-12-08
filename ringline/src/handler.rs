@@ -1194,8 +1194,7 @@ impl<'b, 'a> SendBuilder<'b, 'a> {
     /// Release slab entry `slab_idx`, which was never submitted, and its
     /// pool slot.
     fn release_unsent(&mut self, slab_idx: u16) {
-        let slot = self.ctx.send_slab.release(slab_idx);
-        if slot != u16::MAX {
+        for slot in self.ctx.send_slab.release(slab_idx) {
             self.ctx.core.send_copy_pool.release(slot);
         }
     }

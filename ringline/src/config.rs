@@ -240,6 +240,10 @@ pub struct Config {
     /// Sends at or above the threshold, or that don't fit a send pool slot,
     /// use the zero-copy path as before. Default: `4096`.
     pub(crate) send_zc_threshold: u32,
+    /// The smallest coalesced run of TLS ciphertext slots sent as
+    /// `SENDMSG_ZC`; 0 sends every run with a copying `sendmsg`. See
+    /// [`ConfigBuilder::tls_send_zc_threshold`].
+    pub(crate) tls_send_zc_threshold: u32,
     /// Whether a guard-only send from one registered region names that
     /// region's buffer. See [`ConfigBuilder::fixed_buffer_sends`].
     pub(crate) fixed_buffer_sends: bool,
@@ -533,6 +537,7 @@ impl Default for Config {
             send_copy_count: 1024,
             send_copy_slot_size: 16448,
             send_zc_threshold: 4096,
+            tls_send_zc_threshold: 0,
             fixed_buffer_sends: true,
             send_slab_slots: 512,
             send_admission_order: crate::SendAdmissionOrder::Budget { slots: 32 },
@@ -619,6 +624,12 @@ impl Config {
     /// [`ConfigBuilder::send_zc_threshold`].
     pub fn send_zc_threshold(&self) -> u32 {
         self.send_zc_threshold
+    }
+
+    /// The smallest run of TLS ciphertext sent zero-copy, in bytes; 0 when
+    /// off. See [`ConfigBuilder::tls_send_zc_threshold`].
+    pub fn tls_send_zc_threshold(&self) -> u32 {
+        self.tls_send_zc_threshold
     }
 
     /// Whether guard-only sends from one registered region may use the
@@ -1451,6 +1462,32 @@ impl ConfigBuilder {
     /// so this has no effect.
     pub fn send_zc_threshold(mut self, bytes: u32) -> Self {
         self.config.send_zc_threshold = bytes;
+        self
+    }
+
+    /// Send sealed TLS records zero-copy (`SENDMSG_ZC`) when the run of
+    /// send-pool slots queued on a connection holds at least `bytes`; `0`
+    /// (the default) turns this off.
+    ///
+    /// On io_uring a TLS send seals its records into send-pool slots, and
+    /// consecutive queued slots go out as one `sendmsg` of up to 32 slots.
+    /// A copying `sendmsg` has the kernel copy the ciphertext into socket
+    /// buffers. A zero-copy one has the NIC read the slots instead, and
+    /// holds them until the kernel's notification, which comes after the
+    /// peer has acknowledged the bytes, so more of the pool is in use at
+    /// once. The run is still one operation in the connection's send queue,
+    /// so records stay in order. A run on a Unix-domain connection, and a
+    /// run on a connection that holds `zero_copy_hold_cap` send slab entries
+    /// while the slab is over half used, is sent with a copying `sendmsg`.
+    /// From Linux 6.15 a zero-copy send is charged to `RLIMIT_MEMLOCK`
+    /// while in flight, unless the process has `CAP_IPC_LOCK`; a send that
+    /// does not fit is sent with plain `send`s and counted in `ringline/pool`
+    /// `send_zc_enomem`.
+    ///
+    /// Applies only to the io_uring driver (the default Linux build); on
+    /// mio, and in a `--cfg ringline_uring_backend` build, it has no effect.
+    pub fn tls_send_zc_threshold(mut self, bytes: u32) -> Self {
+        self.config.tls_send_zc_threshold = bytes;
         self
     }
 

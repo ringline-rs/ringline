@@ -3377,16 +3377,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// the slab release clears the entry's id silently (no tripwire, unlike
     /// the copy pool's).
     fn release_coalesced(&mut self, slab_idx: u16) {
-        let mut slots = [u16::MAX; crate::buffer::send_slab::MAX_IOVECS];
-        let mut n = 0;
-        for &s in self.driver.send_slab.coalesced_pool_slots(slab_idx) {
-            slots[n] = s;
-            n += 1;
-        }
-        for &s in &slots[..n] {
+        for s in self.driver.send_slab.release(slab_idx) {
             self.release_pool_slot(s);
         }
-        self.driver.send_slab.release(slab_idx);
     }
 
     /// Handle completion of a coalesced copy `sendmsg` of plaintext or TLS
@@ -3620,8 +3613,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 self.driver.send_slab.mark_awaiting_notifications(slab_idx);
             }
             if self.driver.send_slab.should_release(slab_idx) {
-                let ps = self.driver.send_slab.release(slab_idx);
-                if ps != u16::MAX {
+                for ps in self.driver.send_slab.release(slab_idx) {
                     self.release_pool_slot(ps);
                 }
             }
@@ -3631,8 +3623,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         if cqueue::notif(flags) {
             self.driver.send_slab.dec_pending_notifs(slab_idx);
             if self.driver.send_slab.should_release(slab_idx) {
-                let pool_slot = self.driver.send_slab.release(slab_idx);
-                if pool_slot != u16::MAX {
+                for pool_slot in self.driver.send_slab.release(slab_idx) {
                     self.release_pool_slot(pool_slot);
                 }
             }
@@ -3700,6 +3691,17 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 .try_advance(slab_idx, result as u32)
                 .is_some()
             {
+                // A coalesced run of TLS slots sent zero-copy can carry
+                // several sends: those whose bytes are all on the wire settle
+                // now, as in `handle_send_msg_coalesced`. A `send_parts`
+                // entry carries at most one, which ends with the entry.
+                let mut ended = false;
+                for (id, len) in self.driver.send_slab.take_sent_sends(slab_idx) {
+                    if !std::mem::replace(&mut ended, true) {
+                        self.driver.end_logical_send(conn_index);
+                    }
+                    self.settle_send(id, Ok(len));
+                }
                 // Never resubmit a partial past a submitted Close: mirror the
                 // completion path's notification accounting minus the queue
                 // bookkeeping (the notification for the sent prefix
@@ -3708,8 +3710,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                     self.settle_slab_err(slab_idx, io::Error::from_raw_os_error(libc::ECANCELED));
                     self.driver.send_slab.mark_awaiting_notifications(slab_idx);
                     if self.driver.send_slab.should_release(slab_idx) {
-                        let ps = self.driver.send_slab.release(slab_idx);
-                        if ps != u16::MAX {
+                        for ps in self.driver.send_slab.release(slab_idx) {
                             self.release_pool_slot(ps);
                         }
                     }
@@ -3744,8 +3745,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         let should_release = self.driver.send_slab.should_release(slab_idx);
 
         if should_release {
-            let pool_slot = self.driver.send_slab.release(slab_idx);
-            if pool_slot != u16::MAX {
+            for pool_slot in self.driver.send_slab.release(slab_idx) {
                 self.release_pool_slot(pool_slot);
             }
         }
@@ -4693,8 +4693,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     fn release_zc_slab(&mut self, slab_idx: u16) {
         self.driver.send_slab.mark_awaiting_notifications(slab_idx);
         if self.driver.send_slab.should_release(slab_idx) {
-            let pool_slot = self.driver.send_slab.release(slab_idx);
-            if pool_slot != u16::MAX {
+            for pool_slot in self.driver.send_slab.release(slab_idx) {
                 self.release_pool_slot(pool_slot);
             }
         }
@@ -15740,6 +15739,396 @@ mod tests {
         peer
     }
 
+    // ---- Zero-copy TLS ciphertext runs (RINGLINE-62) ----
+
+    const ZC_F_MORE: u32 = 2; // IORING_CQE_F_MORE
+    const ZC_F_NOTIF: u32 = 8; // IORING_CQE_F_NOTIF
+    /// Three records' worth: three send-pool slots of 16448 bytes.
+    const ZC_PLAINTEXT: usize = 40_000;
+
+    /// A loop with 16448-byte slots, room for several three-record sends,
+    /// and TLS runs of at least `threshold` bytes sent zero-copy.
+    fn tls_zc_test_loop(threshold: u32) -> AsyncEventLoop<NoopHandler> {
+        make_test_loop_with_config(
+            test_config_builder()
+                .send_pool(32, 16448)
+                .tls_send_zc_threshold(threshold)
+                .build()
+                .expect("valid config"),
+        )
+    }
+
+    /// An established TLS connection on `el`, with its token and peer.
+    fn tls_zc_conn(
+        el: &mut AsyncEventLoop<NoopHandler>,
+    ) -> (u32, crate::handler::ConnId, TlsTestPeer) {
+        let conn_index = accept_connection(el);
+        let generation = el.driver.connections.generation(conn_index);
+        let token = crate::handler::ConnId::new(conn_index, generation);
+        let peer = install_handshaked_tls_with_peer(el, conn_index);
+        (conn_index, token, peer)
+    }
+
+    /// Admit an awaited TLS send of `len` bytes of `byte` against its
+    /// ciphertext bound.
+    fn admit_tls_send(
+        el: &mut AsyncEventLoop<NoopHandler>,
+        token: crate::handler::ConnId,
+        byte: u8,
+        len: usize,
+    ) -> SendId {
+        let slots = el
+            .driver
+            .tls_table
+            .as_ref()
+            .unwrap()
+            .ciphertext_capacity(token.index, len)
+            .expect("TLS state")
+            .slots(16448)
+            .expect("a bound");
+        admit_bounded_send(el, token, &vec![byte; len], slots)
+    }
+
+    /// The bytes the iovecs of slab entry `slab_idx` describe, in order.
+    fn slab_entry_bytes(el: &AsyncEventLoop<NoopHandler>, slab_idx: u16, iovs: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        for i in 0..iovs {
+            let iov = el.driver.send_slab.iovec(slab_idx, i);
+            // SAFETY: the entry is in use and its iovecs point into pool
+            // slots it holds.
+            out.extend_from_slice(unsafe {
+                std::slice::from_raw_parts(iov.iov_base as *const u8, iov.iov_len)
+            });
+        }
+        out
+    }
+
+    /// A TLS send whose run reaches the threshold goes out as one
+    /// `SENDMSG_ZC` over its slots, in record order. The send settles at the
+    /// operation CQE, and the slots stay held until the notification lands.
+    #[test]
+    fn a_tls_run_at_the_threshold_is_sent_zero_copy_and_holds_its_slots_until_notified() {
+        let mut el = tls_zc_test_loop(1);
+        let (conn_index, token, mut peer) = tls_zc_conn(&mut el);
+        let free_before = el.driver.send_copy_pool.free_count();
+        let zc_before = metrics::RING.value(metrics::ring::TLS_SEND_ZC).unwrap_or(0);
+
+        let id = admit_tls_send(&mut el, token, b'q', ZC_PLAINTEXT);
+        let pushed = UserData(el.driver.ring.last_pushed.as_ref().unwrap().user_data);
+        assert_eq!(pushed.tag(), Some(OpTag::SendMsgZc));
+        assert!(matches!(
+            last_pushed_op(&el),
+            crate::backend::uring::sqe::Op::SendMsgZc { .. }
+        ));
+        assert!(metrics::RING.value(metrics::ring::TLS_SEND_ZC).unwrap_or(0) > zc_before);
+        let slab_idx = pushed.payload() as u16;
+        let held = free_before - el.driver.send_copy_pool.free_count();
+        assert_eq!(held, 3, "three records, three slots");
+        let total = el.driver.send_slab.total_len(slab_idx);
+        let wire = slab_entry_bytes(&el, slab_idx, held);
+        assert_eq!(wire.len(), total as usize);
+        assert_eq!(
+            peer.decrypt(&wire).as_deref(),
+            Ok(&vec![b'q'; ZC_PLAINTEXT][..]),
+            "the run's records decrypt in order"
+        );
+
+        el.test_dispatch_cqe(pushed.raw(), total as i32, ZC_F_MORE);
+        el.drain_settled_sends();
+        assert_eq!(
+            el.executor
+                .take_send_result(id)
+                .expect("settled at the operation CQE")
+                .expect("succeeded"),
+            ZC_PLAINTEXT as u32
+        );
+        assert!(!el.driver.send_queues[conn_index as usize].in_flight);
+        assert!(el.driver.send_slab.in_use(slab_idx));
+        assert_eq!(
+            free_before - el.driver.send_copy_pool.free_count(),
+            3,
+            "the slots wait for the notification"
+        );
+
+        el.test_dispatch_cqe(pushed.raw(), 0, ZC_F_NOTIF);
+        assert!(!el.driver.send_slab.in_use(slab_idx));
+        assert_eq!(
+            el.driver.send_copy_pool.free_count(),
+            free_before,
+            "every slot of the run is released with the entry"
+        );
+    }
+
+    /// A short zero-copy run waits for room and goes on zero-copy; a send
+    /// whose bytes were all in the short part settles at once, and the slots
+    /// are released only after the notification of each operation.
+    #[test]
+    fn a_short_zero_copy_tls_run_settles_what_it_sent_and_waits_for_every_notification() {
+        let mut el = tls_zc_test_loop(1);
+        let (conn_index, token, _peer) = tls_zc_conn(&mut el);
+        let free_before = el.driver.send_copy_pool.free_count();
+        // Two sends queued behind an in-flight one go out as one run.
+        el.driver.send_queues[conn_index as usize].in_flight = true;
+        let first = admit_tls_send(&mut el, token, b'a', ZC_PLAINTEXT);
+        let second = admit_tls_send(&mut el, token, b'b', ZC_PLAINTEXT);
+        assert_eq!(el.driver.send_queues[conn_index as usize].queue.len(), 6);
+        assert!(el.driver.submit_next_queued(conn_index));
+        let pushed = UserData(el.driver.ring.last_pushed.as_ref().unwrap().user_data);
+        assert_eq!(pushed.tag(), Some(OpTag::SendMsgZc));
+        let slab_idx = pushed.payload() as u16;
+        let total = el.driver.send_slab.total_len(slab_idx);
+        let first_len = slab_entry_bytes(&el, slab_idx, 3).len() as i32;
+
+        // The first send's records and nothing more.
+        el.test_dispatch_cqe(pushed.raw(), first_len, ZC_F_MORE);
+        el.drain_settled_sends();
+        assert_eq!(
+            el.executor.take_send_result(first).unwrap().unwrap(),
+            ZC_PLAINTEXT as u32
+        );
+        assert!(el.executor.take_send_result(second).is_none());
+        assert_waits_on_poll(&el, conn_index, false);
+        let poll = pollout_ud(&el, conn_index);
+        el.test_dispatch_cqe(poll, libc::POLLOUT as i32, 0);
+        assert!(
+            matches!(
+                last_pushed_op(&el),
+                crate::backend::uring::sqe::Op::SendMsgZc { .. }
+            ),
+            "the rest goes zero-copy too"
+        );
+        el.test_dispatch_cqe(pushed.raw(), total as i32 - first_len, ZC_F_MORE);
+        el.drain_settled_sends();
+        assert_eq!(
+            el.executor.take_send_result(second).unwrap().unwrap(),
+            ZC_PLAINTEXT as u32
+        );
+        el.test_dispatch_cqe(pushed.raw(), 0, ZC_F_NOTIF);
+        assert!(
+            el.driver.send_slab.in_use(slab_idx),
+            "one notification is still owed"
+        );
+        assert_eq!(free_before - el.driver.send_copy_pool.free_count(), 6);
+        el.test_dispatch_cqe(pushed.raw(), 0, ZC_F_NOTIF);
+        assert!(!el.driver.send_slab.in_use(slab_idx));
+        assert_eq!(el.driver.send_copy_pool.free_count(), free_before);
+    }
+
+    /// A zero-copy run whose completions outlive the connection (closed and
+    /// its slot reused) releases its entry and every slot once the
+    /// notification lands, and touches nothing of the new occupant.
+    #[test]
+    fn a_zero_copy_tls_run_that_outlives_its_connection_releases_its_slots() {
+        let mut el = tls_zc_test_loop(1);
+        let (conn_index, token, _peer) = tls_zc_conn(&mut el);
+        let free_before = el.driver.send_copy_pool.free_count();
+        let _id = admit_tls_send(&mut el, token, b'c', ZC_PLAINTEXT);
+        let pushed = UserData(el.driver.ring.last_pushed.as_ref().unwrap().user_data);
+        assert_eq!(pushed.tag(), Some(OpTag::SendMsgZc));
+        let slab_idx = pushed.payload() as u16;
+        let total = el.driver.send_slab.total_len(slab_idx);
+
+        el.driver.connections.release(conn_index);
+        assert_eq!(el.driver.connections.allocate(), Some(conn_index));
+
+        el.test_dispatch_cqe(pushed.raw(), total as i32, ZC_F_MORE);
+        assert!(el.driver.send_slab.in_use(slab_idx));
+        assert_eq!(free_before - el.driver.send_copy_pool.free_count(), 3);
+        el.test_dispatch_cqe(pushed.raw(), 0, ZC_F_NOTIF);
+        assert!(!el.driver.send_slab.in_use(slab_idx));
+        assert_eq!(el.driver.send_copy_pool.free_count(), free_before);
+    }
+
+    /// An abort while a zero-copy run is in the kernel fails nothing twice
+    /// and leaks nothing: the run's error completion settles its send, and
+    /// the notification releases the slots.
+    #[test]
+    fn an_abort_during_a_zero_copy_tls_run_releases_its_slots_after_the_notification() {
+        let mut el = tls_zc_test_loop(1);
+        let (conn_index, token, _peer) = tls_zc_conn(&mut el);
+        let free_before = el.driver.send_copy_pool.free_count();
+        let id = admit_tls_send(&mut el, token, b'd', ZC_PLAINTEXT);
+        let pushed = UserData(el.driver.ring.last_pushed.as_ref().unwrap().user_data);
+        let slab_idx = pushed.payload() as u16;
+
+        assert!(el.driver.abort(conn_index));
+        el.test_dispatch_cqe(pushed.raw(), -libc::ECANCELED, ZC_F_MORE);
+        el.drain_settled_sends();
+        assert!(el.executor.take_send_result(id).expect("settled").is_err());
+        assert!(el.driver.send_slab.in_use(slab_idx));
+        el.test_dispatch_cqe(pushed.raw(), 0, ZC_F_NOTIF);
+        assert!(!el.driver.send_slab.in_use(slab_idx));
+        assert_eq!(el.driver.send_copy_pool.free_count(), free_before);
+    }
+
+    /// At worker exit a zero-copy run's slots are released once its
+    /// notification lands, as a guarded send's entry is.
+    #[test]
+    fn a_zero_copy_tls_run_at_shutdown_releases_its_slots_after_the_notification() {
+        let mut el = tls_zc_test_loop(1);
+        let (_conn_index, token, _peer) = tls_zc_conn(&mut el);
+        let free_before = el.driver.send_copy_pool.free_count();
+        let _id = admit_tls_send(&mut el, token, b'e', ZC_PLAINTEXT);
+        let pushed = UserData(el.driver.ring.last_pushed.as_ref().unwrap().user_data);
+        let slab_idx = pushed.payload() as u16;
+        let total = el.driver.send_slab.total_len(slab_idx);
+        el.driver
+            .handle_shutdown_cqe(pushed.raw(), total as i32, ZC_F_MORE);
+        assert!(el.driver.send_slab.in_use(slab_idx));
+        el.driver.handle_shutdown_cqe(pushed.raw(), 0, ZC_F_NOTIF);
+        assert!(!el.driver.send_slab.in_use(slab_idx));
+        assert_eq!(el.driver.send_copy_pool.free_count(), free_before);
+    }
+
+    /// A run goes out with a copying `sendmsg` below the threshold, with the
+    /// threshold off, on a Unix-domain connection, and on a connection at
+    /// `zero_copy_hold_cap`, and so does a plaintext run at the threshold.
+    #[test]
+    fn tls_runs_below_the_threshold_on_unix_or_at_the_cap_are_copied() {
+        let run_tag = |el: &mut AsyncEventLoop<NoopHandler>, token| {
+            let _id = admit_tls_send(el, token, b'f', ZC_PLAINTEXT);
+            UserData(el.driver.ring.last_pushed.as_ref().unwrap().user_data).tag()
+        };
+        // Below the threshold, and off.
+        for threshold in [ZC_PLAINTEXT as u32 * 2, 0] {
+            let mut el = tls_zc_test_loop(threshold);
+            let (_c, token, _peer) = tls_zc_conn(&mut el);
+            assert_eq!(
+                run_tag(&mut el, token),
+                Some(OpTag::SendMsgCoalesced),
+                "threshold {threshold}"
+            );
+        }
+        // Unix-domain.
+        {
+            let mut el = tls_zc_test_loop(1);
+            let (conn_index, token, _peer) = tls_zc_conn(&mut el);
+            el.driver.connections.get_mut(conn_index).unwrap().peer_addr =
+                Some(crate::connection::PeerAddr::Unix("/tmp/rl62".into()));
+            assert_eq!(run_tag(&mut el, token), Some(OpTag::SendMsgCoalesced));
+        }
+        // At the cap: the slab (8 entries) over half used, all of them this
+        // connection's.
+        {
+            let mut el = make_test_loop_with_config(
+                test_config_builder()
+                    .send_pool(32, 16448)
+                    .tls_send_zc_threshold(1)
+                    .zero_copy_hold_cap(1)
+                    .build()
+                    .expect("valid config"),
+            );
+            let (conn_index, token, _peer) = tls_zc_conn(&mut el);
+            let generation = token.generation;
+            let iov = [libc::iovec {
+                iov_base: std::ptr::null_mut(),
+                iov_len: 1,
+            }];
+            for _ in 0..5 {
+                el.driver
+                    .send_slab
+                    .allocate(
+                        conn_index,
+                        generation,
+                        &iov,
+                        u16::MAX,
+                        [const { None }; crate::buffer::send_slab::MAX_GUARDS],
+                        0,
+                        1,
+                    )
+                    .expect("a free entry");
+            }
+            assert_eq!(run_tag(&mut el, token), Some(OpTag::SendMsgCoalesced));
+        }
+        // Plaintext.
+        {
+            let mut el = tls_zc_test_loop(1);
+            let conn_index = accept_connection(&mut el);
+            let generation = el.driver.connections.generation(conn_index);
+            let token = crate::handler::ConnId::new(conn_index, generation);
+            el.driver
+                .make_ctx()
+                .send(token, &[b'p'; ZC_PLAINTEXT])
+                .expect("send");
+            assert_eq!(
+                UserData(el.driver.ring.last_pushed.as_ref().unwrap().user_data).tag(),
+                Some(OpTag::SendMsgCoalesced)
+            );
+        }
+    }
+
+    /// End to end over loopback TCP: two TLS sends sent as zero-copy runs
+    /// reach a rustls peer in order, every record decrypts, and every slot
+    /// comes back once the kernel's notifications land.
+    #[test]
+    fn zero_copy_tls_runs_reach_a_tcp_peer_in_order_and_return_every_slot() {
+        use std::os::fd::{AsRawFd, OwnedFd};
+        let mut el = tls_zc_test_loop(1);
+        let (conn_index, token, mut peer) = tls_zc_conn(&mut el);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).expect("connect");
+        let (server, _) = listener.accept().expect("accept");
+        el.driver
+            .ring
+            .register_files_update(conn_index, &[server.as_raw_fd()])
+            .expect("register_files_update failed");
+        let peer_fd = OwnedFd::from(client);
+        let free_before = el.driver.send_copy_pool.free_count();
+
+        let first = admit_tls_send(&mut el, token, b'x', ZC_PLAINTEXT);
+        assert_eq!(
+            UserData(el.driver.ring.last_pushed.as_ref().unwrap().user_data).tag(),
+            Some(OpTag::SendMsgZc)
+        );
+        let second = admit_tls_send(&mut el, token, b'y', ZC_PLAINTEXT);
+        let mut wire = Vec::new();
+        let mut buf = vec![0u8; 1 << 16];
+        for _ in 0..256 {
+            if !el.driver.send_queues[conn_index as usize].in_flight
+                && el.driver.send_copy_pool.free_count() == free_before
+            {
+                break;
+            }
+            while let Some(n) = try_recv(&peer_fd, &mut buf) {
+                if n == 0 {
+                    break;
+                }
+                wire.extend_from_slice(&buf[..n]);
+            }
+            el.driver
+                .ring
+                .submit_and_wait_timeout(1, std::time::Duration::from_millis(10))
+                .ok();
+            el.drain_completions();
+        }
+        while let Some(n) = try_recv(&peer_fd, &mut buf) {
+            if n == 0 {
+                break;
+            }
+            wire.extend_from_slice(&buf[..n]);
+        }
+        el.drain_settled_sends();
+        for id in [first, second] {
+            assert_eq!(
+                el.executor
+                    .take_send_result(id)
+                    .expect("settled")
+                    .expect("ok"),
+                ZC_PLAINTEXT as u32
+            );
+        }
+        let mut expect = vec![b'x'; ZC_PLAINTEXT];
+        expect.extend_from_slice(&[b'y'; ZC_PLAINTEXT]);
+        assert_eq!(peer.decrypt(&wire).as_deref(), Ok(&expect[..]));
+        assert_eq!(
+            el.driver.send_copy_pool.free_count(),
+            free_before,
+            "every slot came back after the notifications"
+        );
+        assert_eq!(el.driver.send_slab.free_count(), 8);
+        drop(server);
+    }
+
     /// The `Close` of an established TLS connection whose read half is open
     /// goes behind a `CloseDrain` receive, so a peer's unread close_notify
     /// and FIN do not turn the close into an RST (RINGLINE-57). One whose
@@ -20706,7 +21095,7 @@ mod tests {
                             // Error path: mark_awaiting + should_release.
                             // May need explicit release if should_release is true.
                             if el.driver.send_slab.in_use(slab_idx) && el.driver.send_slab.should_release(slab_idx) {
-                                el.driver.send_slab.release(slab_idx);
+                                let _ = el.driver.send_slab.release(slab_idx);
                             }
                         }
                         ZcAction::ErrorThenNotif => {
@@ -20720,7 +21109,7 @@ mod tests {
                         ZcAction::Zero => {
                             el.test_dispatch_cqe(ud.raw(), 0, 0);
                             if el.driver.send_slab.in_use(slab_idx) && el.driver.send_slab.should_release(slab_idx) {
-                                el.driver.send_slab.release(slab_idx);
+                                let _ = el.driver.send_slab.release(slab_idx);
                             }
                         }
                     }
