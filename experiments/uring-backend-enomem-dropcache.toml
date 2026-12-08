@@ -17,10 +17,12 @@
 # failed with ring-setup ENOMEM in 4 of 18 control commands (loops 1-3) and in
 # 1 of 18 commands of the arm that set up small rings in the portable driver's
 # unit tests (portable event_loop tests failed instead). Every failure dump
-# showed MemAvailable over 14.5 GiB, MemFree 1.0-1.7 GiB, no free order-10
-# (4 MiB) block in the Normal zone, no cgroup limit, memlock unlimited; one
-# showed Dirty 16 kB, so dirty pages are not required. Failed setups asked
-# for CQ 65536 (SQ 4096 or 64).
+# showed MemAvailable over 14.4 GiB, MemFree 0.3-1.7 GiB, no free order-10
+# (4 MiB) block in the Normal zone, no cgroup limit, memlock unlimited;
+# several showed Dirty under 250 kB, so dirty pages are not required. Failed
+# setups asked for CQ 65536 (SQ 4096, or SQ 64 in listener_sockets and
+# mio_short_read). (The MemFree, MemAvailable and Dirty figures here were
+# corrected after a check of every dump's `ENOMEM_STATE` lines.)
 #
 # Run of 2026-12-08 (experiment 01a252eb-92a3-71ae-8d63-47f69b77d725, arms
 # "A C", 5 loops): arm A failed with ENOMEM in loop 1 (`pr`), arm C in none.
@@ -45,7 +47,7 @@
 # failed in 6 of 14 loops, arm C in 0 of 5 (01a252eb's loop 1 and the four
 # one-arm guests; 01a252eb's arm C loops 2-5 started with over 1,300 free
 # order-10 blocks, as its arm A loops did, and are excluded too). 0 of 5
-# against 6 of 14 is not significant (about 0.11 by Fisher's exact test).
+# against 6 of 14 is not significant (about 0.11 by Fisher's exact test, one-sided).
 #
 # Prediction for the second one-arm batch (eight guests per arm, labels
 # two-A-n and two-C-n), written before it ran: arm A fails with ENOMEM on
@@ -60,10 +62,12 @@
 # -e702, -eb88, -eeb3): arm A failed with ENOMEM on two guests (`pr`,
 # 01a25330-e225 and -ed3d), arm C on none; the prediction held. Before the
 # drops, after each build, the Normal zone had 250 to 888 free order-10
-# blocks; at every recorded failure it had none. What takes them between the
-# end of a build and the failure was not measured. Totals, counting loops not
-# preceded by a drop: arm A 8 of 22, arm C 0 of 13 (about 0.014 by Fisher's
-# exact test).
+# blocks; at the failures it had at most one (one in 01a25330-e225's
+# listener_sockets failure, none in the rest of the dumps). What takes them
+# between the end of a build and the failure was not measured. Totals,
+# counting loops not preceded by a drop: arm A 8 of 22, arm C 0 of 13 (about
+# 0.014 by Fisher's exact test, one-sided). Over those 13 loops of arm C, 700
+# to 1,793 order-10 blocks were free after each drop.
 #
 # Prediction for the first run, written before it ran: arm A fails with
 # ENOMEM in at least 2 of the loops across both VMs (about half the loops,

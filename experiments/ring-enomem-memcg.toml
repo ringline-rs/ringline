@@ -1,6 +1,6 @@
 # io_uring_setup ENOMEM in a memory cgroup whose usage is at its limit and
-# mostly page cache, as a CI job's cgroup is after cargo builds. Follows
-# experiments/ring-enomem-probe.toml, whose phase P4 showed that rings are
+# mostly page cache, the condition first suspected for the CI job's cgroup.
+# Follows experiments/ring-enomem-probe.toml, whose phase P4 showed that rings are
 # charged to the memory cgroup (14 default rings fit under 64 MiB) and that
 # setup fails with ENOMEM at the cgroup's memory.max.
 #
