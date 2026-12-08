@@ -475,8 +475,8 @@ fn run_bench_ringline(
     let mut builder = ringline::RinglineBuilder::new(config);
     for _ in 0..num_clients {
         // Each client binds an ephemeral local port and `connect()`s to the
-        // server. On io_uring, connected sockets get the lighter
-        // RecvUdp/SendUdp opcode path inside the runtime.
+        // server. On io_uring, a connected socket sends to its peer with a
+        // plain `send` instead of `sendmsg`.
         builder = builder.bind_udp_connected(port_manager.next_addr(), server_addr);
     }
 
