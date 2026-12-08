@@ -1,4 +1,11 @@
-//! A send after `shutdown_write` must fail with an error, not raise SIGPIPE.
+//! A send that the socket refuses with `EPIPE` must fail with an error, not
+//! raise SIGPIPE.
+//!
+//! The client connects and closes at once. The handler reads to EOF, sends one
+//! byte and waits for it, so the closed peer answers with a reset, then sends
+//! again: that send reaches the socket, which refuses it. A send after
+//! `shutdown_write` would not test this, because ringline refuses it before
+//! any system call.
 //!
 //! The Rust runtime sets SIGPIPE to ignored before `main`; a process that resets
 //! it to `SIG_DFL`, or a C program embedding ringline, is killed by one. This
@@ -11,12 +18,13 @@
 #![allow(clippy::manual_async_fn)]
 
 use std::future::Future;
-use std::io::Read;
 use std::net::TcpStream;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use ringline::{AsyncEventHandler, Config, ConfigBuilder, Connection, RinglineBuilder};
+use ringline::{
+    AsyncEventHandler, Config, ConfigBuilder, Connection, ParseResult, RinglineBuilder,
+};
 
 /// The result of the handler's last send, as an `io::ErrorKind` name, or
 /// `"ok"`.
@@ -41,16 +49,30 @@ fn record(result: std::io::Result<u32>) {
     *OUTCOME.lock().unwrap() = Some(outcome);
 }
 
-/// Shuts its write side down, then sends.
-struct SendAfterShutdownWrite;
+/// Reads to EOF, sends once so the peer answers with a reset, then sends
+/// again.
+struct SendToResetPeer;
 
-impl AsyncEventHandler for SendAfterShutdownWrite {
+impl AsyncEventHandler for SendToResetPeer {
     fn on_accept(&self, mut conn: Connection) -> impl Future<Output = ()> + 'static {
         async move {
-            conn.shutdown_write();
-            // Let the shutdown reach the socket before the send is queued.
-            ringline::sleep(Duration::from_millis(50)).await;
-            let result = match conn.send(b"x") {
+            while conn
+                .with_data(|data| ParseResult::Consumed(data.len()))
+                .await
+                > 0
+            {}
+            // The peer has closed; this byte draws its reset.
+            let first = match conn.send(b"x") {
+                Ok(done) => done.await,
+                Err(e) => Err(e),
+            };
+            if first.is_err() {
+                record(first);
+                return;
+            }
+            // Let the reset arrive before the next send reaches the socket.
+            ringline::sleep(Duration::from_millis(100)).await;
+            let result = match conn.send(b"y") {
                 Ok(done) => done.await,
                 Err(e) => Err(e),
             };
@@ -59,7 +81,7 @@ impl AsyncEventHandler for SendAfterShutdownWrite {
     }
 
     fn create_for_worker(_id: usize) -> Self {
-        SendAfterShutdownWrite
+        SendToResetPeer
     }
 }
 
@@ -93,17 +115,12 @@ fn run<H: AsyncEventHandler>(client: impl FnOnce(TcpStream)) -> String {
 }
 
 #[test]
-fn a_send_after_shutdown_write_fails_without_sigpipe() {
+fn a_send_the_socket_refuses_fails_without_sigpipe() {
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
 
-    let outcome = run::<SendAfterShutdownWrite>(|mut client| {
-        // Hold the connection open until the server's FIN arrives.
-        client
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        let mut buf = [0u8; 16];
-        let _ = client.read(&mut buf);
-        std::thread::sleep(Duration::from_millis(200));
-    });
-    assert_eq!(outcome, "BrokenPipe", "a send after shutdown_write");
+    let outcome = run::<SendToResetPeer>(drop);
+    assert!(
+        outcome == "BrokenPipe" || outcome == "ConnectionReset",
+        "a send to a reset peer: {outcome}"
+    );
 }

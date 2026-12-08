@@ -653,6 +653,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- **Breaking:** after `shutdown_write`, every send (`send`, `send_parts`,
+  `send_admitted`, `send_backpressured`, `submit_batch_admitted`,
+  `forward_recv_buf`, `forward_to_conn` with the connection as the sink,
+  `ConnStream::poll_write`) fails with `EPIPE` (`BrokenPipe`) before
+  anything is queued, on both backends, and the connection stays open.
+  `send` and `send_parts` return the error from the call; the futures
+  resolve to it on their first poll. A send queued before `shutdown_write`
+  is not affected and goes out ahead of the FIN. Before, a send made while
+  earlier sends were still queued was delivered ahead of the FIN. With
+  nothing queued, a later send on io_uring raced the Shutdown and could be
+  delivered (it was in 5 of 5 runs) or fail at the socket with `EPIPE`, and
+  on mio it failed at the socket with `EPIPE`; a failure at the socket
+  closed the connection.
+
 - **Breaking:** `Backend` is now `#[non_exhaustive]`. An exhaustive `match`
   on it outside ringline must add a wildcard arm. No variant was added.
 
@@ -1684,8 +1698,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - Internal: the write half is explicit state on both backends
   (`ConnectionState::write`: `Open` / `ShutdownPending` / `Shutdown`),
-  replacing the `shutdown_pending` flag on the send state. No policy
-  change: sends after `shutdown_write` still fail at the socket. Design:
+  replacing the `shutdown_pending` flag on the send state. The policy for a
+  send after `shutdown_write` is the **Breaking:** entry above. Design:
   `docs/write-half-design.md`.
 
 ### Removed
@@ -2428,9 +2442,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - io_uring: a send that fails (`EPIPE`, `ECONNRESET`, a resubmit the ring
   refused twice) closes the connection and reports the error to a reader
   parked on `with_data_result`, as mio does for an established connection.
-  This includes a plaintext `send` made after `shutdown_write`, which fails
-  at the socket with `EPIPE` and before left the connection open on io_uring, its
-  reader still reading the peer's reply. A plaintext send, a zero-copy
+  A plaintext send, a zero-copy
   send and a plaintext coalesced run left the connection open after
   draining the queue behind the failed send, so a later send reached the
   peer after a gap; a TLS chunk and a TLS run closed it without recording

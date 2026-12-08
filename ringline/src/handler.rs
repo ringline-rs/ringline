@@ -421,10 +421,9 @@ pub(crate) fn write_shutdown_refusal(write: crate::connection::WriteHalf) -> Opt
     if write == crate::connection::WriteHalf::Open {
         None
     } else {
-        Some(io::Error::new(
-            io::ErrorKind::BrokenPipe,
-            "write half is shut down",
-        ))
+        // `EPIPE` maps to `ErrorKind::BrokenPipe` on every supported target,
+        // and keeps `raw_os_error()` as the docs state it.
+        Some(io::Error::from_raw_os_error(libc::EPIPE))
     }
 }
 

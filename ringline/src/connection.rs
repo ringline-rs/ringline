@@ -72,11 +72,14 @@ pub enum WriteHalf {
     /// `ENOTCONN` on a socket already closed, is counted in
     /// `connections{op="shutdown_failed"}` and leaves this state as it is.
     /// In this state and in `ShutdownPending`, every new send (`send`,
-    /// `send_parts`, `send_admitted`, `send_backpressured` and the rest) fails
-    /// at once with `BrokenPipe` (`EPIPE`), on both backends, before anything
-    /// is queued. A send queued before `shutdown_write` is not affected: it is
-    /// delivered ahead of the FIN, though a short send's remainder can still
-    /// fail at the socket behind it.
+    /// `send_parts`, `send_admitted`, `send_backpressured`, `forward_to_conn`
+    /// to this connection, and the rest) fails at once with `EPIPE`
+    /// (`BrokenPipe`), on both backends, before anything is queued, and the
+    /// connection stays open; see `SendHalf::shutdown_write` for which calls
+    /// return the error and which resolve to it. A send queued before
+    /// `shutdown_write` is not affected: both backends send the FIN only
+    /// after the queue and the send in flight drain, so it is delivered
+    /// ahead of the FIN.
     Shutdown,
 }
 

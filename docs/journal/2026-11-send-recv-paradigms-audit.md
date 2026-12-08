@@ -1969,15 +1969,25 @@ reading otherwise.
   that their order in the kernel is a race is inferred, not verified.
   `send_backpressured` refuses in that state.
   **Decided by the owner on 2026-12-07 and implemented (RINGLINE-26):** after
-  `shutdown_write`, `send`, `send_parts` (`build`, `submit_batch`),
-  `send_admitted`, `send_backpressured` and `forward_recv_buf` fail at once
-  with `BrokenPipe` on both backends, before anything is queued; the API
-  types are unchanged. A send queued before `shutdown_write` is not
-  affected. The check is `handler::write_shutdown_refusal`, called after
-  `closing_refusal` in the `DriverCtx` send entry points of both backends
-  (the bounded futures already checked). Test:
-  `ringline/tests/send_after_shutdown_write.rs`, which fails on mio with the
-  check removed (all four calls return `Ok`) and passes with it. The
+  `shutdown_write`, every send entry point fails at once with `EPIPE`
+  (`BrokenPipe`) on both backends, before anything is queued, and the
+  connection stays open; the API types are unchanged. `send`, `send_parts`
+  (`build`, `submit_batch`) and `forward_recv_buf` return the error from the
+  call; `send_admitted`, `send_backpressured`, `submit_batch_admitted` and
+  `forward_to_conn` with the shut connection as the sink resolve to it on
+  their first poll; `ConnStream::poll_write` returns it. A send queued
+  before `shutdown_write` is not affected. The check is
+  `handler::write_shutdown_refusal`, called after `closing_refusal` in the
+  `DriverCtx` send entry points of both backends and in the admission
+  futures; `forward_to_conn` refuses a shut sink at the call on both
+  backends, and mio's `Driver::forward_push` refuses one too. Tests:
+  `ringline/tests/send_after_shutdown_write.rs` (eight entry points; on
+  mio, with the check and the forward refusal removed, seven return `Ok`
+  and the forward times out) and the mio lib test
+  `a_send_after_shutdown_write_is_refused`. `ringline/tests/send_sigpipe.rs`
+  now draws `EPIPE` from the socket by sending to a peer that reset the
+  connection, since a send after `shutdown_write` no longer reaches the
+  socket; on macOS it dies of SIGPIPE with `SO_NOSIGPIPE` removed. The
   io_uring run is in the PR.
 - **L7** `fail_recv` overwrites a stored receive error that an earlier
   generation's reader has not taken (`runtime/mod.rs:865–871`), and

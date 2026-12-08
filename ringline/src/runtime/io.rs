@@ -1363,12 +1363,15 @@ impl ConnCtx {
     /// submitted before this call are not affected: their bytes may already be
     /// on the way, and the FIN is ordered behind them.
     ///
-    /// A send made after this call, by `send`, `send_parts` (`build` and
-    /// `submit_batch`), `send_admitted`, `send_backpressured`,
-    /// `forward_recv_buf` or any other send entry point, fails at once with
-    /// [`BrokenPipe`](io::ErrorKind::BrokenPipe) (`EPIPE`), on both backends,
-    /// before anything is queued. `send` and `send_parts` return the `Err`
-    /// from the call, not through the `SendCompletion`.
+    /// A send made after this call fails at once with `EPIPE`
+    /// ([`BrokenPipe`](io::ErrorKind::BrokenPipe)), on both backends, before
+    /// anything is queued, and the connection stays open. This covers every
+    /// send entry point: `send`, `send_parts` (`build` and `submit_batch`)
+    /// and `forward_recv_buf` return the `Err` from the call;
+    /// `send_admitted`, `send_backpressured` and `submit_batch_admitted`
+    /// resolve to it on their first poll; `forward_to_conn` with this
+    /// connection as the sink resolves to it on its first poll; and
+    /// `ConnStream::poll_write` returns it.
     pub(crate) fn shutdown_write(&self) {
         try_with_state(|driver, executor| {
             let mut ctx = driver.make_ctx();
@@ -2135,7 +2138,8 @@ impl RecvHalf {
     ///
     /// Refused at the call, resolving on the first poll without having installed
     /// anything: `EBUSY` if a forward is already running on this connection,
-    /// `EPIPE` if the source or sink slot is already stale, and `EPROTOTYPE` if
+    /// `EPIPE` if the source or sink slot is already stale or the sink's write
+    /// half is shut down ([`SendHalf::shutdown_write`]), and `EPROTOTYPE` if
     /// the sink is a TLS connection.
     ///
     /// A sink that fails mid-forward resolves it `Err`. On io_uring a chunk
@@ -3281,12 +3285,15 @@ impl SendHalf {
     /// submitted before this call are not affected: their bytes may already be
     /// on the way, and the FIN is ordered behind them.
     ///
-    /// A send made after this call, by `send`, `send_parts` (`build` and
-    /// `submit_batch`), `send_admitted`, `send_backpressured`,
-    /// `forward_recv_buf` or any other send entry point, fails at once with
-    /// [`BrokenPipe`](io::ErrorKind::BrokenPipe) (`EPIPE`), on both backends,
-    /// before anything is queued. `send` and `send_parts` return the `Err`
-    /// from the call, not through the `SendCompletion`.
+    /// A send made after this call fails at once with `EPIPE`
+    /// ([`BrokenPipe`](io::ErrorKind::BrokenPipe)), on both backends, before
+    /// anything is queued, and the connection stays open. This covers every
+    /// send entry point: `send`, `send_parts` (`build` and `submit_batch`)
+    /// and `forward_recv_buf` return the `Err` from the call;
+    /// `send_admitted`, `send_backpressured` and `submit_batch_admitted`
+    /// resolve to it on their first poll; `forward_to_conn` with this
+    /// connection as the sink resolves to it on its first poll; and
+    /// `ConnStream::poll_write` returns it.
     ///
     /// On io_uring the shutdown runs on the worker's io-wq pool, and a close
     /// issued before it finishes waits for it; see
@@ -3548,11 +3555,8 @@ fn writable_refusal(
             }),
         );
     }
-    if conn.write != crate::connection::WriteHalf::Open {
-        return Some(io::Error::new(
-            io::ErrorKind::BrokenPipe,
-            "write half is shut down",
-        ));
+    if let Some(e) = crate::handler::write_shutdown_refusal(conn.write) {
+        return Some(e);
     }
     None
 }
@@ -3850,13 +3854,12 @@ impl Future for Admission<'_> {
                     // of a shared FIFO delays every other connection on this
                     // worker. Every send entry point refuses here, or at its
                     // `DriverCtx` check (`write_shutdown_refusal`).
-                    if let Some(conn) = driver.connections.get(this.conn_index)
-                        && conn.write != crate::connection::WriteHalf::Open
+                    if let Some(e) = driver
+                        .connections
+                        .get(this.conn_index)
+                        .and_then(|c| crate::handler::write_shutdown_refusal(c.write))
                     {
-                        return this.finish(Err(io::Error::new(
-                            io::ErrorKind::BrokenPipe,
-                            "write half is shut down",
-                        )));
+                        return this.finish(Err(e));
                     }
                     // Likewise a TLS connection whose close_notify is queued:
                     // the send would be refused once it won capacity.
@@ -4328,13 +4331,12 @@ impl<'a> Future for BatchAdmission<'a> {
                     {
                         return this.refuse(e);
                     }
-                    if let Some(conn) = driver.connections.get(this.conn_index)
-                        && conn.write != crate::connection::WriteHalf::Open
+                    if let Some(e) = driver
+                        .connections
+                        .get(this.conn_index)
+                        .and_then(|c| crate::handler::write_shutdown_refusal(c.write))
                     {
-                        return this.refuse(io::Error::new(
-                            io::ErrorKind::BrokenPipe,
-                            "write half is shut down",
-                        ));
+                        return this.refuse(e);
                     }
                     if driver.close_notify_queued(this.conn_index) {
                         return this.refuse(crate::handler::close_notify_sent_error());
