@@ -1571,6 +1571,8 @@ Send:
   with sends queued the shutdown is deferred (`handler.rs:1199–1204`).
   Neither sentence describes both backends. The replacement depends on the
   answer to L6.
+  **Fixed (RINGLINE-26)** with L6: the three sentences (`io.rs` twice,
+  `connection.rs`) now say what L6's decision makes true.
 - **D3** The `ConnStream` module doc (`stream.rs:1–23`, `34–46`) names no
   error behaviour.
   - Read side: with nothing buffered, `poll_read` and `poll_fill_buf`
@@ -1966,6 +1968,31 @@ reading otherwise.
   Shutdown SQE is not linked to the later Send SQE when no send is queued;
   that their order in the kernel is a race is inferred, not verified.
   `send_backpressured` refuses in that state.
+  **Decided by the owner on 2026-12-07 and implemented (RINGLINE-26):** after
+  `shutdown_write`, every send entry point fails at once with `EPIPE`
+  (`BrokenPipe`) on both backends, before anything is queued, and the
+  connection stays open; the API types are unchanged. `send`, `send_parts`
+  (`build`, `submit_batch`) and `forward_recv_buf` return the error from the
+  call; `send_admitted`, `send_backpressured`, `submit_batch_admitted` and
+  `forward_to_conn` with the shut connection as the sink resolve to it on
+  their first poll; `ConnStream::poll_write` returns it. A send queued
+  before `shutdown_write` is not affected. The check is
+  `handler::write_shutdown_refusal`, called after `closing_refusal` in the
+  `DriverCtx` send entry points of both backends and in the admission
+  futures; `forward_to_conn` refuses a shut sink at the call on both
+  backends, and mio's `Driver::forward_push` refuses one too. Tests:
+  `ringline/tests/send_after_shutdown_write.rs` (eight entry points; on
+  mio, with the check and the forward refusal removed, seven return `Ok`
+  and the forward times out) and the mio lib test
+  `a_send_after_shutdown_write_is_refused`. `ringline/tests/send_sigpipe.rs`
+  now draws `EPIPE` from the socket by sending to a peer that reset the
+  connection, since a send after `shutdown_write` no longer reaches the
+  socket; on macOS it dies of SIGPIPE with `SO_NOSIGPIPE` removed. On
+  Linux 6.12.116 (SystemsLab run 01a25358-8e91-711a-6e6a-c1215155694f, at
+  65295ebd) the io_uring lib suite (1187) and integration tests (183), the
+  force-mio lib and integration tests (1067) and clippy on both backends
+  passed; with `ringline/src` at the parent of the fix the new test fails
+  on io_uring (`["ok" x4, "BrokenPipe without EPIPE" x3, "timed out"]`).
 - **L7** `fail_recv` overwrites a stored receive error that an earlier
   generation's reader has not taken (`runtime/mod.rs:865–871`), and
   `take_recv_error` compares generations (`:876–888`), so a late reader of
