@@ -2,7 +2,7 @@
 
 - **Status:** closed. NO-GO: at TLS 1 MiB the prototype is 14.4% slower in
   req/s and costs 15.8% more cycles per request than its control. In a
-  profile, the largest added cost (152 of +213 µs/req) is the prototype's
+  profile, the largest added cost (152 µs/req of a net +213) is the prototype's
   copy of the unsealed plaintext.
 - **Span:** Dec 2026 · RINGLINE-56 · prototype 96742917 on edf6de24 (RINGLINE-55);
   the measured binary was built at f8a1015e, whose library code is 96742917's ·
@@ -16,9 +16,9 @@
 ## Goal
 
 RINGLINE-55 (`2026-12-tls-large-reply-copy-cost.md`) found that at large TLS
-replies the kernel's send copy costs about 3x tokio-rustls' per byte, because
-the records have left the cache by the time the kernel copies them. Its
-change, edf6de24, submits the ring inside a task pass once 64 KiB of records
+replies the kernel's send copy costs about 3x tokio-rustls' per byte, and
+inferred that the records have left the cache by the time the kernel copies
+them. Its change, edf6de24, submits the ring inside a task pass once 64 KiB of records
 are sealed. That caps sealing across tasks. One `send` of a 1 MiB reply still
 seals all of its ~65 records (`encrypt_to_sends`) before any reaches the
 kernel, and 1 MiB is twice the 512 KiB L2.
