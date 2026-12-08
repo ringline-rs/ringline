@@ -93,9 +93,10 @@ pub enum FixedBufferSends {
     /// The kernel charges a send from a registered buffer that lies in a huge
     /// page to the socket's send buffer by the send's offset in the page, up
     /// to the page's size, instead of by the bytes sent. Sending from it would
-    /// exhaust the send buffer and stall the connection. Linux 6.3 and later
-    /// show this unless they carry the fix to that charge
-    /// (<https://lore.kernel.org/io-uring/20261119232935.1708458-1-thiery.louis@gmail.com/>).
+    /// exhaust the send buffer and stall the connection. The probe measured
+    /// this on 6.6.13 and not on 6.1; the kernels measured are listed in
+    /// `docs/fixed-buffer-sends.md`. The fix to that charge is
+    /// <https://lore.kernel.org/io-uring/20261119232935.1708458-1-thiery.louis@gmail.com/>.
     Overcharged,
     /// The probe could not decide, for the reason given: for example, no
     /// transparent huge page was available for its buffer, or

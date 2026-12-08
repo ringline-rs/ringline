@@ -338,9 +338,10 @@ async fn probe_on_a_drained_multishot_connection(conn: &mut Connection) {
 /// so the poll reports POLLOUT; then fill it again with whole sends until,
 /// by the threshold `kernel_writable` takes, the socket is not writable
 /// (bytes queued above two thirds of `SO_SNDBUF`), with no send waiting.
-/// The gate must wait until the client reads again. If the gate resolves and the socket
-/// has become writable meanwhile, as when the autotuner grows `sndbuf`,
-/// it fills again and looks again: the second fill and up to three more.
+/// The gate must wait until the client reads again. If the gate resolves
+/// and the socket has become writable meanwhile, as when the autotuner grows
+/// `sndbuf`, it fills again and looks again: the second fill and up to three
+/// more.
 #[cfg(target_os = "linux")]
 async fn whole_sends_fill(conn: &mut Connection) {
     static CHUNK: [u8; CHUNK_LEN] = [7; CHUNK_LEN];

@@ -435,7 +435,7 @@ Send path:
 - UX3. A send waiting when a Unix peer does `SHUT_RD` is reported by no poll and fails `EPIPE` within the 1 s backstop. C `event_loop.rs:3037-3039` "a poll does not report a Unix peer's `SHUT_RD`, where a send fails `EPIPE`." D design doc 93-95, 122, 248. T `ringline/tests/half_closed_send_wait.rs:520-523`.
 - UX4. Zero-copy: a guarded send at or above `send_zc_threshold` on a Unix connection delivers its bytes. Inferred, not stated.
   - `SendMsgZc` is chosen by size only, and the only fallback is `-ENOMEM` (`event_loop.rs:3505-3511`).
-  - `docs/ktls-design.md` P-22 records that a kTLS socket refused `SEND_ZC` with `-95` (`EOPNOTSUPP`) while a plain-TCP control succeeded; that the refusal comes from a per-socket zero-copy-support flag is not measured (from reading kernel source before the owner's 2026-12-07 rule; not verified by measurement).
+  - `docs/ktls-design.md` P-22 records that a kTLS socket refused `SEND_ZC` with `-95` (`EOPNOTSUPP`) while a plain-TCP control succeeded; that the refusal comes from a per-socket zero-copy-support flag is (from reading kernel source before the owner's 2026-12-07 rule; not verified by measurement).
   - Whether AF_UNIX stream sockets accept zero-copy sends is not stated in the repo. I believe they do not, which would make the send fail `-EOPNOTSUPP` with no fallback. Unverified.
   - No test sends a guard on a Unix connection. This needs a test, then an owner decision.
 - UX5. `TCP_NODELAY` is never set on an accepted Unix connection or a `connect_unix` socket. C `acceptor.rs:143-144`. C `worker.rs:1890-1891` (E) "A Unix listener has no TCP_NODELAY to set." D `CHANGELOG.md:788-789`.

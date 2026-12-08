@@ -1389,8 +1389,9 @@ The code path is real; the trigger was not produced.
   `EINTR` retries, and the errnos Linux reports once, on the next receive,
   for a hard ICMP error on a connected socket are skipped (`ECONNREFUSED`,
   `EHOSTUNREACH`, `ENETUNREACH`, `ENOPROTOOPT`, `EHOSTDOWN`, `ENONET`,
-  `EPROTO`, `EMSGSIZE`, `EACCES`; the list is from reading kernel source
-  before the owner's 2026-12-07 rule; not verified by measurement). Any
+  `EPROTO`, `EMSGSIZE`, `EACCES`; the list, and that each error is reported
+  once, are from reading kernel source before the owner's 2026-12-07 rule;
+  not verified by measurement). Any
   other error is logged at `warn` and stops the drain, so a persistent
   error (`EBADF`, `ENOTSOCK`, `ENOMEM`) cannot spin the worker. So do 16
   errors with no datagram between them (`MAX_DRAIN_ERRORS`), since a
@@ -3794,5 +3795,7 @@ APIs (`bind_unix_abstract`; #1085).
 > **Owner rule (2026-12-07): nobody working on ringline reads Linux kernel source.** Kernel behaviour is established by running it, or taken from what a man page or other kernel documentation states.
 
 > **Owner decision (2026-12-08): source-derived prose goes.** Existing text that names kernel internals or states a mechanism read from kernel source is replaced with the observed or documented behaviour. In journals and design docs, a claim that cannot be replaced is kept and marked "(from reading kernel source before the owner's 2026-12-07 rule; not verified by measurement)". Code comments and rustdoc carry no marker; they state observed or documented behaviour, or point to the doc that holds the marked claim.
+
+> **Owner decision (2026-12-08): two reference docs may carry the marker.** `docs/fixed-buffer-sends.md` and `docs/recv-kernel-errata.md` describe kernel behaviour, and their marked claims stay beside the measurements they explain.
 
 > **Owner decision (2026-12-08): observed symbols stay.** A kernel symbol that a profiler or tracer recorded in a named run is a measurement and stays, cited with that run. A description of what the function does, taken from source, does not.

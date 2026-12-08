@@ -282,7 +282,7 @@ rule; not verified by measurement)".
 | P-14 | rustls has a **dedicated kTLS API** that survives the handover and handles key updates and session tickets | **Verified** | `rustls-0.23.41/src/conn/kernel.rs` (whole module); entry points `UnbufferedClientConnection::dangerous_into_kernel_connection` (`src/client/client_conn.rs:944`) and the server twin (`src/server/server_conn.rs:974`). `dangerous_extract_secrets` is **`#[deprecated]`** in favour of it (`client_conn.rs:929-931`) |
 | P-15 | `enable_secret_extraction` is required, defaults to `false`, and ringline never sets it | **Verified** | Gate at `rustls-0.23.41/src/conn.rs:1198-1203`. `grep -rn enable_secret_extraction` over the ringline tree: zero hits. The `TlsConfig` and `TlsClientConfig` builders in `ringline-tls-config` build the rustls config, so a kTLS path can set it there; a config wrapped with `from_rustls` still needs the caller to set it |
 | P-16 | TLS 1.3 RX decrypt-straight-into-the-caller's-buffer needs `TLS_RX_EXPECT_NO_PAD` | **Option accepted: measured. Requirement: from kernel source, unverified** | hv01 probe: `PASS TLS_RX_EXPECT_NO_PAD accepted`. That the direct decrypt requires it on TLS 1.3 is from kernel source (v6.12) read before the owner's 2026-12-07 rule; no run traced the decision |
-| P-17 | The kernel's cipher set covers everything rustls can hand it | **AES-128-GCM measured; the rest from kernel source, unverified** | Kernel (from source, v6.12): AES-GCM-128/256, AES-CCM-128, ChaCha20-Poly1305, SM4-GCM/CCM, ARIA-GCM-128/256. rustls: `ConnectionTrafficSecrets` has exactly three variants — `Aes128Gcm`, `Aes256Gcm`, `Chacha20Poly1305` (`src/suites.rs:218-242`). The kernel supports all three on that reading. The probe installed `aes-128-gcm` |
+| P-17 | The kernel's cipher set covers everything rustls can hand it | **AES-128-GCM measured; the rest from kernel source, unverified** | Kernel (from kernel source, unverified; v6.12): AES-GCM-128/256, AES-CCM-128, ChaCha20-Poly1305, SM4-GCM/CCM, ARIA-GCM-128/256. rustls: `ConnectionTrafficSecrets` has exactly three variants — `Aes128Gcm`, `Aes256Gcm`, `Chacha20Poly1305` (`src/suites.rs:218-242`). The kernel supports all three on that reading. The probe installed `aes-128-gcm` |
 | P-18 | The unbuffered engine's rustls connection is in a **consumable owned position** | **Verified** | `TlsTable.conns: Vec<Option<TlsConn>>` (`tls/mod.rs:244`) → `TlsConn.conn: TlsConnKind` (`:224`) → `TlsConnKind::Unbuffered(UnbufferedConn)` (`:123`) → `UnbufferedConn.kind: UnbufferedKind` (`unbuffered/mod.rs:129`) → the rustls type. No `Rc`/`Arc`/pin/slab indirection. Only the *accessors* are `&mut`-only |
 | P-19 | **kTLS rejects `MSG_WAITALL` outright.** The kTLS software and device sends fail any flag outside a small allow-list with `-EOPNOTSUPP`, and ringline sets `MSG_WAITALL` on every stream send | **Measured on hv01; allow-list from kernel source, unverified** | Probe on hv01: `IORING_OP_SEND` with `MSG_WAITALL` on a kTLS fixed descriptor returned **-95 (`EOPNOTSUPP`)**. ringline: `STREAM_SEND_FLAGS = libc::MSG_WAITALL` (`ringline/src/completion.rs:1-10`), used by every stream send builder. The allow-list (`MSG_MORE`, `MSG_DONTWAIT`, `MSG_NOSIGNAL`, `MSG_EOR` and others) is from kernel source at v6.12 and v6.17, read before the owner's 2026-12-07 rule; the device offload send is narrower still on the same reading |
 | P-20 | kTLS keys can be installed on an io_uring **fixed** descriptor | **Measured on hv01** | Probe: `IORING_OP_URING_CMD/SOCKET_URING_OP_SETSOCKOPT set SOL_TCP/TCP_ULP="tls" on a FIXED descriptor (res=0)` and `SetSockOpt(SOL_TLS, TLS_TX, aes-128-gcm) accepted on a FIXED descriptor (res=0)`. Confirms P-11 end to end. Experiment `01a07047-d6c4-719f-645b-f9e926bcc2b0` |
@@ -350,9 +350,8 @@ bytes are copied into a `SendCopyPool` slot (**pass 1**) — Domain Invariant 1,
 unchanged. The kernel then copies the slot into pages that it encrypts in
 place (**pass 2**). That is one pass fewer than ringline pays today, and it is
 the case the prior design doc described. It was right about this path and
-wrong to think userspace matched it. [P-2] This count is unmeasured (from
-reading kernel source before the owner's 2026-12-07 rule; not verified by
-measurement).
+wrong to think userspace matched it. [P-2] This count is from reading kernel
+source before the owner's 2026-12-07 rule; not verified by measurement.
 
 **kTLS_SW pinned-pages = 1, and this is the interesting one.** The kernel can
 instead pin the caller's pages and encrypt from them into separately allocated
@@ -621,8 +620,9 @@ This is the item most likely to be underestimated.
   kernel refuses a second `TLS_TX`/`TLS_RX` with `EBUSY`** [P-5]. The 6.12
   refusal is measured. TLS 1.3 `KeyUpdate` is therefore *unimplementable*; the
   only correct response is to tear the connection down.
-- Rekey landed in **6.14** (absent in 6.13, present in v6.14-rc1; from kernel
-  source, unverified by a run), TLS 1.3
+- Rekey landed in **6.14** (absent in 6.13, present in v6.14-rc1; from
+  reading kernel source before the owner's 2026-12-07 rule; not verified by
+  measurement), TLS 1.3
   only, same version and cipher required. So kTLS-with-rekey needs a kernel
   ringline cannot currently test on.
 - rustls' `KernelConnection` **does not track the confidentiality limit** and

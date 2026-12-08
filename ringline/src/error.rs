@@ -422,9 +422,10 @@ fn cpu_list_contains(list: &str, cpu: u32) -> Option<bool> {
 }
 
 /// Why the kernel refused `cpu` for an SQ thread, once an unpinned retry has
-/// shown the CPU was the cause. The kernel refuses a CPU at or beyond the
-/// configured CPU count or offline, and on recent kernels one outside the caller's
-/// cpuset; the versions, and where they come from, are in
+/// shown the CPU was the cause. The kernel refuses a CPU the machine does
+/// not have (this compares against `_SC_NPROCESSORS_CONF`) or one that is
+/// offline, and on recent kernels one outside the caller's cpuset; the
+/// versions, and where they come from, are in
 /// `docs/worker-startup-errors-design.md`. The cpuset is not read here; it
 /// is the reason given when the other two do not apply.
 #[cfg(any(has_io_uring, uring_engine_only, test))]

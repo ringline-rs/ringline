@@ -98,7 +98,7 @@ must flush **both** sides.
 
 Changes touching backend-shared code must compile and pass clippy on **both** backends. Behavior-sensitive tests that only make sense on one backend are gated with `#[cfg(has_io_uring)]` / `#[cfg(not(has_io_uring))]`.
 
-Do not read Linux kernel source; establish kernel behaviour by running it or from man pages. Legacy claims read from source before the rule are marked "(from reading kernel source before the owner's 2026-12-07 rule; not verified by measurement)", in journals and design docs only, never in code comments. Kernel symbols a profiler or tracer recorded stay, cited with their run. See the RINGLINE-61 entry at the end of `docs/journal/2026-11-send-recv-paradigms-audit.md`.
+Do not read Linux kernel source; establish kernel behaviour by running it, or from what a man page or other kernel documentation states. Legacy claims read from source before the rule are marked "(from reading kernel source before the owner's 2026-12-07 rule; not verified by measurement)", only in journals, design docs, `docs/fixed-buffer-sends.md` and `docs/recv-kernel-errata.md`, never in code comments or rustdoc. Kernel symbols a profiler or tracer recorded stay, cited with their run. See the RINGLINE-61 entry at the end of `docs/journal/2026-11-send-recv-paradigms-audit.md`.
 
 ### Verifying io_uring code
 
