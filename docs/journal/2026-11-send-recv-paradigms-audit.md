@@ -3079,9 +3079,11 @@ it changed, at c720d331 plus that change:
   the reason. Probed on macOS: with a record unread and then a reset, the
   task's first send reaches the reset (`EPIPE`), and the ordinary send-error
   path closes the connection with the record still in the socket, so the
-  task's read gets no bytes and `BrokenPipe`. A `writable` future behind the
-  queue resolves first, from the `Writable` probe's `POLLHUP`, so a send made
-  right after it is accepted and the connection closes on the next pass. On
+  task's read gets no bytes and `BrokenPipe`. A send made right after the
+  `writable` future resolved with `BrokenPipe` was accepted, and the
+  connection closed on a later pass (a 20 ms sleep after it found the task
+  dropped). From the code, not traced: the future resolves from the
+  `Writable` probe's `POLLHUP` before the send's failure is processed. On
   main at 7786586d under the poll selector the same test also loses the
   record: the receive decrypts it, the receive error closes the connection,
   and the task is dropped before it reads. So the branch loses no more there
