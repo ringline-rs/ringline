@@ -795,7 +795,8 @@ and `--stream-gate` for the gate:
   `tcp_wmem` maximum at the handshake, so a third is about 341 KiB at 1 MiB
   and about 85 KiB at W2's 256 KiB. Small segments carry overhead that counts
   against the buffer: a peer with a 4 KiB receive window gets about 2 KiB
-  segments, about 61% payload (derived from kernel source, not measured).
+  segments, about 61% payload (derived; from reading kernel source before
+  the owner's 2026-12-07 rule; not verified by measurement).
   A piece that does not go in
   whole holds its slots until the socket takes the rest, as an ungated piece
   does. To a reader that drains, that is until it has read enough for the

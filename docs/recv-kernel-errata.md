@@ -10,9 +10,9 @@ Sources: the stable tree (branches `linux-6.1.y` at 6.1.189, `linux-6.6.y`,
 at 7.3-rc6), the kernel CVE records (`vulns.git`), and Ubuntu's `noble` kernel
 git. A stable version is the first stable tag that has the backport; a dash
 means none was found. Claims marked "unverified" rest on a secondary source. The
-rest were read from the commit, its diff or the source at the named tag, before
-the owner's 2026-12-07 rule against reading kernel source, and are not verified
-by measurement unless a run is cited. For two older fixes listed here,
+rest were read from the commit, its diff or the source at the named tag (from
+reading kernel source before the owner's 2026-12-07 rule; not verified by
+measurement), except where a run is cited. For two older fixes listed here,
 561e4f9451d and b00c51ef8f7, only the mapping from the mainline commit to its
 stable backport was checked. The Debian package versions come from Debian's
 security tracker. Commits are at `https://git.kernel.org/torvalds/c/<id>`.

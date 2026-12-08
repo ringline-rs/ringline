@@ -328,8 +328,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   worker's SQ CPU with `EINVAL`, `launch` fails with an `Error::RingSetup`
   naming the worker and the CPU, instead of the generic `EINVAL` message
   about a missing setup flag. The kernel refuses a CPU at or beyond its
-  CPU count or offline, and from Linux 6.12, and in the stable series from
-  6.11.2, 6.6.54 and 6.1.113, one outside the process's cpuset.
+  CPU count or offline, and on recent kernels a CPU outside the process's
+  cpuset (versions in `docs/worker-startup-errors-design.md`).
 - On io_uring, when `RLIMIT_MEMLOCK`'s hard limit is too low for the
   workers' rings and `cq_entries` was left at its default, launch fits the
   rings to the limit instead of failing with `Error::ResourceLimit`. It halves

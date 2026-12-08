@@ -335,10 +335,10 @@ async fn probe_on_a_drained_multishot_connection(conn: &mut Connection) {
 
 /// Linux: with the peer half-closed, fill the socket until a send waits,
 /// which leaves the connection's poll multishot; let the client read it all,
-/// so the poll reports POLLOUT; then fill it again with whole sends until
-/// the kernel's figures say the socket is not writable (bytes queued
-/// above two thirds of `SO_SNDBUF`), with no send waiting. The gate must
-/// wait until the client reads again. If the gate resolves and the socket
+/// so the poll reports POLLOUT; then fill it again with whole sends until,
+/// by the threshold `kernel_writable` takes, the socket is not writable
+/// (bytes queued above two thirds of `SO_SNDBUF`), with no send waiting.
+/// The gate must wait until the client reads again. If the gate resolves and the socket
 /// has become writable meanwhile, as when the autotuner grows `sndbuf`,
 /// it fills again and looks again: the second fill and up to three more.
 #[cfg(target_os = "linux")]
@@ -940,10 +940,12 @@ fn send_buffer_size_is_the_kernel_s_sndbuf() {
     common::join_workers(&runtime, handles);
 }
 
-/// Whether the kernel reports `POLLOUT` for a TCP socket with
-/// (bytes queued, `SO_SNDBUF`) `mem`: free space at least half of
-/// what is queued, the rule this test applies (`tcp_notsent_lowat` stays at
-/// its default and is not varied).
+/// The threshold this test takes for `POLLOUT` on a TCP socket with
+/// (bytes queued, `SO_SNDBUF`) `mem`: free space at least half of what is
+/// queued (the design docs' assumption; the 6.1 run in
+/// `docs/half-closed-send-wait-design.md` and Experiment D's gate run in
+/// `docs/journal/2026-11-send-admission-d.md` agreed with it).
+/// `tcp_notsent_lowat` stays at its default and is not varied.
 #[cfg(target_os = "linux")]
 fn kernel_writable((queued, sndbuf): (u32, u32)) -> bool {
     i64::from(sndbuf) - i64::from(queued) >= i64::from(queued >> 1)

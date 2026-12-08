@@ -228,7 +228,7 @@ L1 to L5 were decided by the owner on 2026-11-12; L6 was answered in #862. Each 
 ## What the audit did not cover
 
 - Nothing ran on io_uring except the reproduction run named below; every other io_uring statement is a trace. The NVMe path ran on no device.
-- The kernel claims in the fs module doc: which filesystems give `FMODE_NOWAIT` (overlayfs, tmpfs), the io-wq pool-size formula, and the measured delay table (no spec or run in the repository); and `DirectIoOpenOptions::dsync`'s FUA and flush claims (`direct_io.rs:51-62`) under io_uring versus `pwrite`. Reviewers checked them against memory of the kernel source and said so (before the owner's 2026-12-07 rule; not verified by measurement).
+- The kernel claims in the fs module doc: which filesystems give `FMODE_NOWAIT` (overlayfs, tmpfs), the io-wq pool-size formula, and the measured delay table (no spec or run in the repository); and `DirectIoOpenOptions::dsync`'s FUA and flush claims (`direct_io.rs:51-62`) under io_uring versus `pwrite`. Reviewers checked them against what they remembered of the kernel source (from reading kernel source before the owner's 2026-12-07 rule; not verified by measurement).
 - A profile of the mio worker under pipelined disk I/O (P1's depth-64 figures are measured; what bounds them is not).
 - Registered buffers for direct I/O and NVMe (#841) beyond the reviewer's estimate; SQE/CQE sizing (#837).
 - `fs::rename`, `remove`, `mkdir` and `stat` beyond their docs and error paths; the `Metadata` conversions were compared field by field but not run against unusual inodes (devices, sockets).

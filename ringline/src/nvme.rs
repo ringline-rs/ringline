@@ -281,9 +281,9 @@ struct NvmePassthruCmd {
 
 /// The logical block size of namespace `nsid` on the NVMe-generic character
 /// device `fd`, from Identify Namespace (CNS 0) through
-/// `NVME_IOCTL_ADMIN_CMD`. Below Linux 6.2 it needs `CAP_SYS_ADMIN`, as
-/// every NVMe passthrough command does there; from 6.2 the kernel allows it
-/// without (`nvme_cmd_allowed`).
+/// `NVME_IOCTL_ADMIN_CMD`. Older kernels require `CAP_SYS_ADMIN` for every
+/// NVMe passthrough command, this one included, and newer ones allow it
+/// without; no run has established at which version that changed.
 #[cfg_attr(not(has_io_uring), allow(dead_code))]
 pub(crate) fn identify_lba_size(fd: libc::c_int, nsid: u32) -> std::io::Result<u32> {
     // NVMe passthrough is a Linux ioctl; the mio backends, Hermit's among

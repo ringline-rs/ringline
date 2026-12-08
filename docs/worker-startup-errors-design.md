@@ -99,5 +99,7 @@ The kernel refuses a CPU outside the caller's cpuset from Linux 6.12, and
 in the stable series from 6.11.2, 6.6.54 and 6.1.113 (from reading kernel
 source before the owner's 2026-12-07 rule; not verified by measurement).
 No run has placed an SQ CPU outside the cpuset. The rustdoc of
-`ConfigBuilder::sqpoll_cpu` and `Error::RingSetup`, and the message
-`sq_cpu_reason` returns, give the same versions.
+`ConfigBuilder::sqpoll_cpu` and `Error::RingSetup` says "on recent kernels"
+and points here. The message `sq_cpu_reason` returns still states these
+versions as fact; it is a string literal, which RINGLINE-61 left unchanged,
+and is a known leftover.

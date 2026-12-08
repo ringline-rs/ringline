@@ -266,9 +266,9 @@ struct Args {
     #[arg(long, default_value_t = 0)]
     rwnd: u64,
     /// Largest segment payload on fast-reading connections; 0: no segments.
-    /// The runs this model was checked against used the MSS, at most half the
-    /// largest window the peer advertised (65,483 B to fast readers, 32 KiB to
-    /// stalled peers; `docs/journal/2026-11-send-admission-d.md`).
+    /// The runs in `docs/journal/2026-11-send-admission-d.md` passed 65,483 B
+    /// for fast readers (derived, not measured) and 32 KiB for stalled peers,
+    /// the MSS `ss -tmi` recorded for one.
     #[arg(long, default_value_t = 0)]
     seg: u64,
     /// Per-segment overhead charged to the send buffer in bytes, on

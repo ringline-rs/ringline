@@ -21,7 +21,7 @@ whole replies, O0 with ungated 128 KiB pieces, O0 with gated pieces of
 - "sensitivity": W4 at 256 KiB, k = 128, under O0 with gated pieces of
   64 KiB and 128 KiB, with the stalled peers' segment size at 2, 4, 8, 16
   and 32 KiB and 65,483 B; the same cell and W2 with six slow readers under
-  those two arms with an skb overhead of 1280 B; and W4 at 1 MiB under O0
+  those two arms with --skb-overhead 1280; and W4 at 1 MiB under O0
   with whole replies at k = 4, 16 and 128, with the stalled peers' gap at 0,
   40 and 530 us and admit_ms at 999, 1000 and 1001.
 - any other value: a JSON file holding a list of cells, each
@@ -29,18 +29,19 @@ whole replies, O0 with ungated 128 KiB pieces, O0 with gated pieces of
   dashes to its value, true for a flag that takes none.
 
 Socket parameters at tcp_wmem T (see the model's module docs, Send-buffer
-charge). They are derived from Linux 6.12 (from reading kernel source
-before the owner's 2026-12-07 rule; not verified by measurement);
-Experiment D's calibration run measures them
-(docs/journal/2026-11-send-admission-d.md):
+charge). They are the model's assumptions for Linux 6.12, not verified by
+measurement (provenance in docs/journal/2026-11-send-admission-d.md); the
+calibration run measured SO_SNDBUF and the MSS for a stalled peer and a
+drainer:
 - SO_SNDBUF is T for every connection, as loopback raises it to the
   tcp_wmem maximum at the handshake.
 - The send-buffer overhead is 896 B per segment.
-- A segment carries the MSS, at most half the largest window the peer has
-  advertised: 65,483 B for fast readers, whose windows autotune; 32 KiB for
-  stalled peers, which set SO_RCVBUF after the connect and so advertised a
-  64 KiB window at the handshake; 2 KiB for drainers and slow readers, which set
-  SO_RCVBUF 4096 before the connect and advertise about 4 KiB.
+- A segment carries the MSS, which the model assumes is at most half the
+  largest window the peer has advertised: 65,483 B for fast readers, whose
+  windows autotune; 32 KiB for stalled peers, which set SO_RCVBUF after the
+  connect and so advertised a 64 KiB window at the handshake; 2 KiB for
+  drainers and slow readers, which set SO_RCVBUF 4096 before the connect
+  and advertise about 4 KiB.
 - Stalled peers, drainers and slow readers take 4 KiB into their receive
   buffers (K = T + 4 KiB, as Experiment C's model has it); fast readers
   none (K = T).

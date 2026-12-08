@@ -53,7 +53,7 @@ Calibration runs (workloads CAL and CAL-DRAIN) also get, per run with no
 drainer: the fewest free main-region slots over the load's window and,
 divided over the stalled peers, the slots each held (h for whole replies,
 h_p for pieces); and for every calibration run, from ss.log, the largest
-sk_sndbuf (tb) and wmem_queued (w) seen for the first stalled peer and the
+snd_buf (tb) and wmem_queued (w) seen for the first stalled peer and the
 first drainer.
 
 U's cost comes first: each arm's CPU per byte against O0 whole's, and the

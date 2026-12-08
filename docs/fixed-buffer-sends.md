@@ -5,9 +5,9 @@ the kernel behaviour that decides whether a zero-copy send can name a
 registered buffer, what ringline does about each, the settings involved, and
 the send shapes an application needs to benefit.
 
-Sources: the kernel versions named come from kernel source read before the
-owner's 2026-12-07 rule against reading it, and are not verified by a run unless
-a measurement is cited; the probe's results in the table under "The probe", run
+Sources: the kernel versions named (from reading kernel source before the
+owner's 2026-12-07 rule; not verified by measurement), except where a
+measurement is cited; the probe's results in the table under "The probe", run
 in SystemsLab guests; and the measurements cited. The kernels listed "with the
 charge fix" are images patched on 2026-11-17 to charge each segment its length,
 before the fix below was posted. Both remove the overcharge. The posted fix
@@ -48,10 +48,10 @@ difference was inside the run-to-run spread.
 
 A fixed `SENDMSG_ZC` takes one `buf_index`, and every iovec must lie inside
 that registered buffer, and the send fails with `EFAULT` otherwise (from
-kernel source, not verified by a run). A
-send whose parts lie in two regions, or that has a copy part (a copy part
-lives in ringline's send pool, which is not registered), cannot name a
-buffer.
+reading kernel source before the owner's 2026-12-07 rule; not verified by
+measurement). A send whose parts lie in two regions, or that has a copy
+part (a copy part lives in ringline's send pool, which is not registered),
+cannot name a buffer.
 
 ### The size of one registered buffer
 
@@ -76,12 +76,14 @@ a send from such a buffer is charged to the socket.
 
 On the affected kernels the charge to the socket's send buffer for a send from
 a coalesced buffer depends on the offset in the folio, not in a page (from
-kernel source). The probe measures the charge as the change in the bytes
+reading kernel source before the owner's 2026-12-07 rule; not verified by
+measurement). The probe measures the charge as the change in the bytes
 queued in the send buffer (`SO_MEMINFO`): a 4 KiB send near the end of a 2 MiB
 page is charged about 2 MiB. The socket's send buffer then fills after a few
 sends: over 10 GbE,
 16 KiB sends from a THP-backed registered region ran at 1.9 Gb/s instead of
-9.4. With 4 KiB pages the charge is correct.
+9.4. With 4 KiB pages the probe measured the charge as correct on Debian
+6.12 and kernel.org 7.3.4.
 
 | Kernel | One-folio buffer | Buffer over several folios |
 |---|---|---|
@@ -113,7 +115,8 @@ Up to 7.1, each region on huge pages registers more slowly than the one
 before, because the accounting of a huge page scans the entries already
 registered on the ring. From 7.2 (df0a52537c0f) the ring keeps a table of the
 huge pages it has charged, and the cost no longer grows with what the ring
-holds. Both statements are from kernel source, not verified by a run.
+holds (both statements from reading kernel source before the owner's
+2026-12-07 rule; not verified by measurement).
 
 ### `RLIMIT_MEMLOCK`
 

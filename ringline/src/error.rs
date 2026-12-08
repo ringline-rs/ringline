@@ -42,11 +42,11 @@ pub enum Error {
     ///   (`DEFER_TASKRUN` and `SendMsgZc` are 6.1 features), or, with
     ///   [`ConfigBuilder::sqpoll_cpu`](crate::ConfigBuilder::sqpoll_cpu) or
     ///   [`sqpoll_cpus`](crate::ConfigBuilder::sqpoll_cpus), a worker's SQPOLL
-    ///   CPU the kernel refuses: at or beyond its CPU count, offline, or, from
-    ///   Linux 6.12 and in the stable series from 6.11.2, 6.6.54 and 6.1.113,
-    ///   outside the process's cpuset. After an `EINVAL` on a ring with an SQ
-    ///   CPU, ringline sets the ring up once more without the CPU; the message
-    ///   names the CPU and the worker when that succeeds.
+    ///   CPU the kernel refuses: at or beyond its CPU count, offline, and on
+    ///   recent kernels a CPU outside the process's cpuset (versions in
+    ///   `docs/worker-startup-errors-design.md`). After an `EINVAL` on a ring
+    ///   with an SQ CPU, ringline sets the ring up once more without the CPU;
+    ///   the message names the CPU and the worker when that succeeds.
     ///
     /// Also returned before any ring is set up when the running kernel is
     /// below Linux 6.8, the io_uring backend's floor; the message names both
@@ -422,8 +422,8 @@ fn cpu_list_contains(list: &str, cpu: u32) -> Option<bool> {
 }
 
 /// Why the kernel refused `cpu` for an SQ thread, once an unpinned retry has
-/// shown the CPU was the cause. The kernel refuses a CPU at or beyond
-/// `nr_cpu_ids` or offline, and on recent kernels one outside the caller's
+/// shown the CPU was the cause. The kernel refuses a CPU at or beyond the
+/// configured CPU count or offline, and on recent kernels one outside the caller's
 /// cpuset; the versions, and where they come from, are in
 /// `docs/worker-startup-errors-design.md`. The cpuset is not read here; it
 /// is the reason given when the other two do not apply.

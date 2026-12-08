@@ -199,8 +199,10 @@ arms is not known.
 receive in the same submission as the response it sends, so the receive finds
 the socket empty. In the profile of perf run `01a1bee6` the receive's samples
 fall under the perf symbols `__io_arm_poll_handler`, `io_queue_async` and
-`__io_run_local_work`: a poll arm, and completion later from task work. The
-multishot receive that #699 replaced shows the same symbols in that profile.
+`__io_run_local_work`: a poll arm, and completion later from task work
+(that reading of the symbols is from reading kernel source before the
+owner's 2026-12-07 rule; not verified by measurement). The multishot
+receive that #699 replaced shows the same symbols in that profile.
 That profile also shows tokio-uring's reads completing inline, with no poll
 arm. The likely
 reason, not measured directly, is that tokio-uring submits its read one loop

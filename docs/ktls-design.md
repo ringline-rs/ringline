@@ -7,8 +7,8 @@
 > strategy. Its cost is paid with or without kTLS, so N5 is no longer a cost of
 > kTLS, and G2 asks whether the kTLS win holds with that cost in both arms. P-24
 > has not been repeated. kTLS software and device sends are expected to allow
-> `MSG_DONTWAIT` at Linux 6.1, 6.12 and 6.18 (from kernel source read before the
-> owner's 2026-12-07 rule; not verified by a run). A `send_chain` part with
+> `MSG_DONTWAIT` at Linux 6.1, 6.12 and 6.18 (from reading kernel source before
+> the owner's 2026-12-07 rule; not verified by measurement). A `send_chain` part with
 > `MSG_WAITALL` would still get `-EOPNOTSUPP`, so kTLS has to refuse
 > `send_chain` or gather its parts into one queued send, as a TLS connection
 > does today.
@@ -72,7 +72,8 @@ are the two that mattered most:
 > (`tls-unbuffered-design.md:121`, `:143`, `:598`.) `TLS_HW` does **not** reach
 > zero copies on the ordinary `sendmsg` path: device offload copies plaintext
 > into the kernel exactly as software kTLS does, and the NIC encrypts during DMA
-> (from kernel source read before the owner's 2026-12-07 rule; not verified by a run).
+> (from reading kernel source before the owner's 2026-12-07 rule; not verified
+> by measurement).
 > Zero requires `MSG_SPLICE_PAGES`, which is a `sendfile`/`vmsplice` path
 > ringline does not have and cannot easily get (see
 > [Question 4](#4-what-breaks)). `TLS_HW`'s win is **removing the CPU
@@ -123,7 +124,8 @@ ringline's own `STREAM_SEND_FLAGS` cannot be used verbatim. On hv01, at 1 KiB /
 16 KiB / 64 KiB / 256 KiB / 1 MiB, report:
 
 - **bytes allocated per operation inside the measured call**, the number that
-  settled the last effort. Prediction from source: the kTLS arm allocates
+  settled the last effort. Prediction (from reading kernel source before the
+  owner's 2026-12-07 rule; not verified by measurement): the kTLS arm allocates
   approximately **zero** in userspace, against ~264,000 for both rustls
   engines at 256 KiB. If the kTLS arm's allocation is comparable to the rustls
   arms, [P-1]/[P-2] are wrong and the effort stops here.
@@ -257,8 +259,10 @@ Every claim the design rests on, its verification status, and where to check it.
 "Verified" means the primary source was opened and the cited lines read, or the
 probe was run and its output is in the experiment log. A claim about kernel
 behaviour from reading kernel source was made before the owner's 2026-12-07
-rule against reading it; those claims are marked as unverified by a run, and
-only a probe or trace counts as measurement.
+rule against reading it, and only a probe or trace counts as measurement. In
+this table, "from kernel source" and "from kernel source, unverified" stand
+for the marker "(from reading kernel source before the owner's 2026-12-07
+rule; not verified by measurement)".
 
 | # | Premise | Status | Source |
 |---|---|---|---|
@@ -346,20 +350,23 @@ bytes are copied into a `SendCopyPool` slot (**pass 1**) — Domain Invariant 1,
 unchanged. The kernel then copies the slot into pages that it encrypts in
 place (**pass 2**). That is one pass fewer than ringline pays today, and it is
 the case the prior design doc described. It was right about this path and
-wrong to think userspace matched it. [P-2] This count is from kernel source
-read before the owner's 2026-12-07 rule; no run measured it.
+wrong to think userspace matched it. [P-2] This count is unmeasured (from
+reading kernel source before the owner's 2026-12-07 rule; not verified by
+measurement).
 
 **kTLS_SW pinned-pages = 1, and this is the interesting one.** The kernel can
 instead pin the caller's pages and encrypt from them into separately allocated
 ciphertext pages, so the plaintext is never copied into the kernel. Whether a
-send takes that path depends on conditions in the kernel (from source:
-the buffer is a user pointer, the send sets no `MSG_MORE`, and the kernel's
-encryption is synchronous, which AES-NI gives); ringline's sends are expected
-to meet them. [P-3] From source, the send also waits for the encryption before
-it completes, so the pool slot is free when the CQE lands and ringline's slot
-lifecycle is unaffected; a send that exceeds the kernel's per-record page
-limit, or fails to pin, falls back to the 2-pass path. None of these
-conditions was measured one by one; the branch taken was.
+send takes that path depends on conditions in the kernel: the buffer is a
+user pointer, the send sets no `MSG_MORE`, and the kernel's encryption is
+synchronous, which AES-NI gives; ringline's sends are expected to meet them.
+[P-3] The send also waits for the encryption before it completes, so the pool
+slot is free when the CQE lands and ringline's slot lifecycle is unaffected;
+a send that exceeds the kernel's per-record page limit, or fails to pin,
+falls back to the 2-pass path. The conditions, the wait and the fallback are
+from reading kernel source before the owner's 2026-12-07 rule; not verified
+by measurement. None of the conditions was measured one by one; the branch
+taken was.
 
 **This was the unverified step the design rested on, and it is now measured.**
 [P-21] When this section was first written, reading the source suggested the
@@ -394,8 +401,9 @@ plaintext is copied into the `RecvAccumulator` (**pass 2**).
 Under kTLS RX, the kernel can decrypt **directly into the caller's buffer** —
 straight into ringline's provided buffer — and `CiphertextBuf` disappears
 entirely (**pass 1**: provided buffer → `RecvAccumulator`, which the plaintext
-path already pays). From kernel source, that requires `TLS_RX_EXPECT_NO_PAD`
-on TLS 1.3, which hv01 accepts [P-16]. Without it, the kernel decrypts into
+path already pays). That requires `TLS_RX_EXPECT_NO_PAD` on TLS 1.3 (from
+reading kernel source before the owner's 2026-12-07 rule; not verified by
+measurement), which hv01 accepts [P-16]. Without it, the kernel decrypts into
 socket buffer pages and copies to the user buffer — still 2 passes, i.e. no
 worse than today.
 
@@ -418,8 +426,9 @@ Send: G0 observed the kernel branch directly, in four send modes, with the
 copy path never entered. That is as settled as this document can make it short
 of running ringline itself.
 
-Recv: everything in the previous subsection is still *structural, from source,
-and unmeasured*. The receive-side direct-decrypt decision was never traced;
+Recv: everything in the previous subsection is still unmeasured (from reading
+kernel source before the owner's 2026-12-07 rule; not verified by
+measurement). The receive-side direct-decrypt decision was never traced;
 `TLS_RX_EXPECT_NO_PAD` was only
 shown to be **accepted** [P-16], not shown to change the copy count. A
 recv-side G0 measured without naming kernel internals is the obvious next
@@ -451,8 +460,9 @@ noise at 1 KiB, which is where ringline's benchmarks live.
 
 ### What exists in-tree
 
-Four drivers implement device offload in Linux 6.12 [P-7], from kernel source
-read before the owner's 2026-12-07 rule and not verified by a run:
+Four drivers implement device offload in Linux 6.12 [P-7] (from reading
+kernel source before the owner's 2026-12-07 rule; not verified by
+measurement):
 
 | Driver | Direction | Hardware |
 |---|---|---|
@@ -475,8 +485,8 @@ set** [P-8], and the kernel community treats it as legacy.)
 | Rig | NIC | Driver | `TLS_HW`? |
 |---|---|---|---|
 | **hv01** (`z2.baremetal`, the kTLS-capable host) | Intel X710 ×3, Aquantia AQC 10G, Intel i350, Intel VFs | `i40e`, `atlantic`, `igb`, `iavf` | **No** — every interface reports `tls-hw-tx-offload: off [fixed]`, `tls-hw-rx-offload: off [fixed]`, `tls-hw-record: off [fixed]` |
-| **hv02** (`z1.baremetal`) | X710 (same fabric, per `experiments/tcp-fanin-audit-ab.toml:14-18`) | `i40e` | **No**, by inference: the i40e driver is not among the four that implement device offload in v6.12 (P-7; kernel source, unverified). *Not probed — not measured on the host* |
-| **AWS** (`z1.g.small`, `z2.g.medium`, and the Graviton4 c8gn rigs) | ENA | `ena` | **No**, by inference: the ena driver is not among the four that implement device offload in v6.12 (P-7; kernel source, unverified). *Not probed — not measured on the host* |
+| **hv02** (`z1.baremetal`) | X710 (same fabric, per `experiments/tcp-fanin-audit-ab.toml:14-18`) | `i40e` | **No**, by inference: the i40e driver is not among the four that implement device offload in v6.12 (P-7; from reading kernel source before the owner's 2026-12-07 rule; not verified by measurement). *Not probed — not measured on the host* |
+| **AWS** (`z1.g.small`, `z2.g.medium`, and the Graviton4 c8gn rigs) | ENA | `ena` | **No**, by inference: the ena driver is not among the four that implement device offload in v6.12 (P-7; from reading kernel source before the owner's 2026-12-07 rule; not verified by measurement). *Not probed — not measured on the host* |
 
 `[fixed]` in `ethtool -k` output means the driver does not implement the
 feature at all — it is not a configuration that can be turned on. Measured, not
@@ -511,7 +521,7 @@ reference point.
 | 1 | `enable_secret_extraction` on the rustls config | **Small** | It gates everything [P-15] and defaults false. The `ringline-tls-config` builders build the rustls config, so they can set it when kTLS is enabled. A config wrapped with `from_rustls` needs the caller to set it, and kTLS would silently stay off if the caller does not |
 | 2 | By-value access to the rustls connection | **Small** | Two accessors: `TlsTable::take(conn_index) -> Option<TlsConn>` and `UnbufferedConn::into_kind(self)`. The ownership chain is already consumable [P-18] |
 | 3 | TCP `RecvMsgMulti` on **both** backends | **Large** | See 3.3 |
-| 4 | `setsockopt` on a fixed descriptor | **Small** | `opcode::SetSockOpt` exists in the pinned `io-uring` 0.7.12 and takes `impl UseFixed` [P-11]; the kernel imposes no level restriction on the setsockopt direction (from kernel source, unverified [P-11]), and both `TCP_ULP` and `TLS_TX` were **measured** installing successfully on a fixed descriptor [P-20]. Note the `optval` (which holds **key material**) must satisfy Domain Invariant 1 — live until the CQE — and be zeroized after |
+| 4 | `setsockopt` on a fixed descriptor | **Small** | `opcode::SetSockOpt` exists in the pinned `io-uring` 0.7.12 and takes `impl UseFixed` [P-11]; the kernel imposes no level restriction on the setsockopt direction (from reading kernel source before the owner's 2026-12-07 rule; not verified by measurement; [P-11]), and both `TCP_ULP` and `TLS_TX` were **measured** installing successfully on a fixed descriptor [P-20]. Note the `optval` (which holds **key material**) must satisfy Domain Invariant 1 — live until the CQE — and be zeroized after |
 | 5 | A second short-send strategy | **Medium, and unbudgeted anywhere** | kTLS refuses `MSG_WAITALL` [P-19], so kTLS connections need the userspace partial-resubmit loop that `MSG_WAITALL` was landed to remove. Two strategies coexisting in `submit_next_queued`/`handle_send`, keyed on connection type |
 | 6 | A cmsg helper | **Small** | The one cmsg parser, `backend/udp_gro.rs:21-52`, reads a single hardcoded option. Extract an iterator from it |
 
@@ -750,9 +760,9 @@ Checked against `CLAUDE.md`'s *Domain Invariants* and
 ### `MSG_WAITALL` is refused, and that undoes a shipped decision
 
 kTLS rejects any send flag outside a small allow-list (`MSG_MORE`,
-`MSG_DONTWAIT`, `MSG_NOSIGNAL`, `MSG_EOR` and a few others; from kernel source
-at v6.12 and v6.17, read before the owner's 2026-12-07 rule, not verified by a
-run), and device offload is narrower still. `MSG_WAITALL` is not in it.
+`MSG_DONTWAIT`, `MSG_NOSIGNAL`, `MSG_EOR` and a few others, at v6.12 and
+v6.17; from reading kernel source before the owner's 2026-12-07 rule; not
+verified by measurement), and device offload is narrower still. `MSG_WAITALL` is not in it.
 ringline's `STREAM_SEND_FLAGS` **is** `MSG_WAITALL`
 (`ringline/src/completion.rs:1-10`), set by every stream send builder — so
 **every ringline send on a kTLS socket fails immediately with `EOPNOTSUPP`**.
@@ -849,7 +859,8 @@ investigation"*. Investigated:
 2. **NVMe passthrough reads into user memory** (`ring.rs:912`,
    `IORING_OP_URING_CMD`), so there is no page-cache page to splice.
 3. `MSG_SPLICE_PAGES` — the flag both software and device kTLS honour for a
-   genuine zero-copy send (from kernel source, unverified by a run) — is not
+   genuine zero-copy send (from reading kernel source before the owner's
+   2026-12-07 rule; not verified by measurement) — is not
    settable from `IORING_OP_SEND`; it is what `sendfile`/`vmsplice` set
    internally.
 
@@ -873,7 +884,8 @@ why, not silently deleted:
   `-95` against a plain-TCP control that succeeded; `SENDMSG_ZC` was not run,
   and the mechanism (any ULP
   clearing the socket's zero-copy-support flag, which both opcodes check) is
-  from kernel source, unverified by a run. Moot for the design,
+  unmeasured (from reading kernel source before the owner's 2026-12-07 rule;
+  not verified by measurement). Moot for the design,
   because ordinary `Send` already pins the pages — see 3.6.
 - **Question (a) → [P-23].** A plain `IORING_OP_SEND` on a kTLS fixed
   descriptor round-trips correctly: `rx_bytes == sent`, `rx_corrupt_reads=0`,
@@ -899,9 +911,10 @@ quoted as a result:**
    owner's 2026-12-07 rule excludes. It has not been done.
 4. **[U-5] Whether G0 reproduces on the 6.12.90 target.** G0 ran on **hv02**,
    Linux **6.12.74** — not hv01's 6.12.90 — because hv01 has been stuck `busy`
-   with no scheduled job for ~8 h. Same series, and the kernel source read
-   before the owner's 2026-12-07 rule was identical across the two point
-   releases for every function traced, so the result is expected to hold.
+   with no scheduled job for ~8 h. Same series, and every function traced
+   was identical across the two point releases (from reading kernel source
+   before the owner's 2026-12-07 rule; not verified by measurement), so the
+   result is expected to hold.
    "Expected to hold" is this document's phrase for unverified. Rerun on
    `z2.baremetal` when hv01 frees.
 5. **Whether any *other* in-tree driver implements TLS offload under a filename

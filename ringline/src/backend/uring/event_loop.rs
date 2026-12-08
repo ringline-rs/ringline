@@ -4157,7 +4157,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             // (`udp_echo_zero_byte_datagram` in `tests/udp.rs` receives one;
             // docs/journal/2026-11-send-recv-paradigms-audit.md, PL2). An
             // error completion is not expected to carry a buffer (not
-            // verified on every kernel). A buffer reported anyway is returned
+            // verified by a run). A buffer reported anyway is returned
             // here, so that no completion can shrink the socket's ring.
             if let Some(bid) = cqueue::buffer_select(flags) {
                 self.driver.udp_provided_bufs[idx].on_handout();
