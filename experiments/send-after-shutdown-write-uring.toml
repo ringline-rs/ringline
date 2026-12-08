@@ -1,0 +1,45 @@
+# RINGLINE-26 (L6): a send after shutdown_write fails with EPIPE at once on
+# io_uring. Runs the new test and the neighbouring send tests on the branch,
+# and io_uring clippy. Pass branch=task/ringline-26 (or the merge commit).
+name = "ringline send after shutdown_write on io_uring"
+
+[params]
+branch = "task/ringline-26"
+repo   = "https://github.com/brayniac/ringline"
+
+[[jobs]]
+name = "l6"
+tags = ["validation"]
+
+[[jobs.steps]]
+type = "anvil-vm"
+shape = "z4.c"
+image = "debian-13-6.12"
+slots = 1
+memory_gib = 8
+ports = 0
+gpu = false
+payload_timeout = 3600
+artifacts = ["/home/anvil/l6.log"]
+upload = true
+payload = '''
+set -uo pipefail
+cd /home/anvil
+{
+  uname -r; rustc -V
+  ulimit -n 65536 || true
+  ulimit -l unlimited || sudo -n prlimit --pid $$ --memlock=unlimited:unlimited || true
+  ulimit -n; ulimit -l
+  git clone -q {repo} src && cd src && git checkout -q {branch} && git log --oneline -2
+  cargo install cargo-nextest --locked -q || true
+  echo "== WITH fix =="
+  cargo nextest run -p ringline --locked --test send_after_shutdown_write --test batch_admitted --test send_sigpipe --test abort --test echo 2>&1 | tail -25
+  echo "== WITHOUT fix (src reverted to the parent of the fix) =="
+  git checkout -q HEAD~1 -- ringline/src
+  cargo nextest run -p ringline --locked --test send_after_shutdown_write 2>&1 | tail -15
+  git checkout -q HEAD -- ringline/src
+  echo "== clippy io_uring =="
+  cargo clippy -p ringline --all-targets --locked -- -D warnings 2>&1 | tail -5
+} 2>&1 | tee /home/anvil/l6.log
+exit 0
+'''
