@@ -2843,6 +2843,9 @@ above the 256 send slots means a send waiting for room was overtaken by
 more sends than were ever in flight at once: later sends kept finding room
 before the waiting one was retried. Unpinned the counts are near the std
 control's (12 against 2 on 7.1) and are not attributed to the send path.
+Correction (RINGLINE-48): the release-build runs there measured 2.2% to
+13.5% unpinned with tbf, against 1 to 7 in 1.2 million for the std sender,
+and the unpinned trace runs place that reordering in the send path.
 The mechanism (io_uring retrying a send that got `EAGAIN` from its poll
 wakeup while newer SQEs find room on first issue) is inferred from the
 counts, not traced. Sends that never wait for room (no qdisc) showed no
@@ -3392,9 +3395,9 @@ Reading the tables:
   once per freed slot (the `waits` count rises from 781 to about 198,000
   per run with no qdisc). Where in the chain the time goes was not
   measured.
-- Adaptive is no slower than as-is in all four no-qdisc rows. With a full buffer it cuts the share
-  about tenfold (to 0.8–1.4%), and caps displacement near 230. In the
-  trace every remaining inversion is a refused datagram overtaken by one
+- Adaptive is within the 1% A-vs-A floor of as-is in all four no-qdisc
+  rows. With a full buffer it cuts the share about tenfold (to 0.8–1.4%),
+  and caps displacement near 230. In the trace every remaining inversion is a refused datagram overtaken by one
   sent on its first attempt; I take these to be the batch in flight at
   each switch from unlinked to linked, which was not traced directly. Pinned with a full buffer, receive
   rate falls 16% (6.12) and 32% (7.1).

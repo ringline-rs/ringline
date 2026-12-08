@@ -3,7 +3,8 @@
 
 Reads lines as written by experiments/trace/udp-send-order-ab.sh
 ("<case> run=<i> variant=<v> ... udp-send-order: k=v ...") from the files
-given or stdin. A line without "run=<i>" (a traced run) is skipped. Prints, per case and variant: runs, datagrams received,
+given or stdin. A line without "run=<i>" (a traced run) is skipped.
+Prints, per case and variant: runs, datagrams received,
 inversions and their share of received, the largest displacement, the mean
 and range of the sender's time (send_ms) and of the receive rate
 (received datagrams per second of the receiver's span)."""

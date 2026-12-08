@@ -6129,9 +6129,9 @@ impl UdpSendHalf {
     /// On the io_uring backend, datagrams sent on one socket can leave, and
     /// arrive, in a different order from the calls while the socket's send
     /// buffer is full: sends in flight at once are not ordered with each
-    /// other. On a loopback interface with a rate-limiting qdisc and the
-    /// sender and receiver on one CPU, 3% to 12% of datagrams arrived behind
-    /// a later one. A send to the connected peer that is sent again after an
+    /// other. On a loopback interface with a rate-limiting qdisc, 2% to 14%
+    /// of datagrams arrived behind a later one (release build, Linux 6.12 and
+    /// 7.1), and 15% to 32% with the sender and receiver on one CPU. A send to the connected peer that is sent again after an
     /// `ECONNREFUSED` can also arrive after later sends. The mio backend
     /// sends during the call, in call order.
     ///
