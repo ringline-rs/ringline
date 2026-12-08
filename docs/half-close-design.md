@@ -47,7 +47,7 @@ reset that arrives after the receive has read the peer's end (its FIN, or a
 close_notify) is not a read error, since no receive is armed to see it: the
 next send reports it. On an established TLS connection whose accumulator
 holds plaintext no task has read, that send shuts the write half in the same
-way, sets `ConnectionState::send_failed` so that `is_alive()` is false, and
+way, sets `ConnectionState::failed_after_eof` so that `is_alive()` is false, and
 leaves the connection open; otherwise it closes the connection
 (`abort_connection`, RINGLINE-60). The reader gets the plaintext and then
 `0`, the end it already had, not the send's error. The read half had ended
@@ -101,7 +101,7 @@ a handler that wants the old behaviour returns when a read resolves `0`.
 - `is_alive()` is `!close_requested()`, and also false once the read half has
   ended with an error (which leaves the connection open only on TLS with unread
   plaintext, above), or once a send has failed after the peer's end on TLS with
-  unread plaintext (`send_failed`, above). It no longer turns false at the
+  unread plaintext (`failed_after_eof`, above). It no longer turns false at the
   peer's FIN. Code that used it to detect a departed peer checks
   `peer_closed()`.
 - New: `Connection::peer_closed()`, `RecvHalf::peer_closed()` and
