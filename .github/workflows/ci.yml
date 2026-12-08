@@ -439,8 +439,8 @@ jobs:
               sleep 1
             done ) > "$RUNNER_TEMP/memsample.log" 2>&1 &
           test "$(cargo run --locked -q -p ringline-bench --bin bench-server -- --print-backend)" = portable-io_uring
-          # io_uring_setup at CQ 65536 can fail with ENOMEM when the page cache a
-          # build leaves behind holds the free 4 MiB blocks. Each selection is
+          # io_uring_setup at CQ 65536 failed with ENOMEM after a build, with page
+          # cache occupying the memory free 4 MiB blocks would come from. Each selection is
           # built first, then the page cache is written back and dropped and
           # memory compacted, so the tests start with those blocks free.
           # Evidence: experiments/uring-backend-enomem-dropcache.toml.

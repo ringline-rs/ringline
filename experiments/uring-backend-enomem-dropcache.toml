@@ -1,5 +1,5 @@
 # CI's "Test (portable driver on io_uring)" job sequence on one VM, `loops`
-# times, for two arms on the same tree (`ref` plus `patch_artifact`, which
+# times, for each arm in `arms`, on the same tree (`ref` plus `patch_artifact`, which
 # adds a state dump at ring-setup ENOMEM, lines starting `ENOMEM_STATE`):
 #
 # - arm A runs the job's three commands as CI does today;
@@ -16,8 +16,8 @@
 # follows a drop on the same guest is not a control. Submit once per arm with
 #   systemslab submit experiments/uring-backend-enomem-dropcache.toml \
 #     -p ref=<commit on {repo}> -p patch_artifact=<artifact id> -p arms=A
-# and again with `-p arms=C`
-# where the artifact is a git diff against `ref` that prints `ENOMEM_STATE`
+# and again with `-p arms=C`. `patch_artifact` is a git diff against `ref`
+# that prints `ENOMEM_STATE`
 # lines (meminfo, buddyinfo, limits, cgroup memory files) when ring setup
 # fails with ENOMEM. That diff is not committed; the spec stops if it does
 # not apply.

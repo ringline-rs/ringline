@@ -74,8 +74,8 @@ the wrong reason. Every spec gates on the backend.
 ## io_uring ring setup ENOMEM after a build
 
 `uring-backend-enomem-dropcache.toml` runs the `test-uring-backend` CI command
-sequence, one arm per fresh guest with one loop. Arm A is the control; arm C drops the page cache and
-compacts memory before each test selection. Arm A reproduces `io_uring_setup`
+sequence, one arm per fresh guest with one loop. Arm A is the control; arm C
+drops the page cache and compacts memory before each test selection. Arm A reproduces `io_uring_setup`
 ENOMEM at CQ 65536 (8 of 22 loops over it and
 `uring-backend-enomem-{repro,ab}.toml`); arm C failed in 0 of 13. No CPU
 clamping is needed. It defaults to `ref = "c720d331"`, not `main`, and needs a
