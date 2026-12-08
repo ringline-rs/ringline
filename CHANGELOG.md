@@ -730,6 +730,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   A caller that stops on any `send_to` error now also stops on an earlier
   datagram's.
 
+- Documentation: the `UdpSendHalf::send_to` rustdoc's "Ordering" section
+  now says that `udp_send_slots(1)` keeps a socket's sends in call order on
+  io_uring, at a measured cost of 14% to 158% more sender time with no
+  qdisc on the interface and 18% to 36% lower receive rate when the send
+  buffer is full and the sender and receiver share one CPU (loopback,
+  against 256 slots). Behaviour is unchanged.
+
 - On io_uring, `ringline/udp` `op=datagrams_sent` counts a UDP send when it
   completes without error; it counted every send at submission, including
   ones that then failed. On mio it still counts at the call, for a send

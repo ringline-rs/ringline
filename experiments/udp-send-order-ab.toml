@@ -1,0 +1,134 @@
+# RINGLINE-48: io_uring UDP send order, as-is against the ordered-send
+# prototype: RINGLINE_UDP_ORDERED=1 ("ordered": MSG_DONTWAIT sends, a
+# per-socket queue in ringline behind the first -EAGAIN, one head send
+# waiting in the kernel) and =2 ("linked": the same, with the waiting sends
+# pushed as one IOSQE_IO_LINK chain and one chain in flight per socket) and
+# =3 ("adaptive": as ordered until a send gets -EAGAIN, then as linked until
+# 8 chains in a row complete without one).
+# Runs tests/udp_send_order.rs (release build) through
+# experiments/trace/udp-send-order-ab.sh: {rounds} interleaved rounds of
+# as-is, ordered, as-is again (the A-vs-A floor), linked, adaptive, in four
+# cases: no qdisc
+# and tbf on lo, each unpinned and under taskset -c 0; the tbf cases add a
+# blocking std sender per round. The trace-only runs the journal records
+# (01a25274-7659-71d5-1251-f2471c16cf32, 01a25274-76cb-713c-20ff-23f37f56f669)
+# also ran a bpftrace script, not kept in the tree; this spec no longer
+# traces.
+#
+# Before running, also lints the io_uring build and runs the lib's UDP unit
+# tests, which include the prototype's.
+#
+# Predictions (written before the first run):
+#  (first run, 01a2525a-c2ec: the queue alone, "ordered", roughly halved
+#  the pinned inversions and capped displacement near the 256 send slots,
+#  so a second reorder remains; "linked" was added for this run.)
+#  - trace, as-is: io_uring_poll_arm fires for sendmsg, and nearly every
+#    sent-order inversion has a late datagram that got -EAGAIN first.
+#    Inversions with a fresh late datagram would refute the mechanism.
+#  - trace, ordered: sent-order inversions remain, with late datagrams that
+#    got -EAGAIN while a later datagram of the same batch found room.
+#  - trace and receiver, linked: no sent-order inversions; receiver
+#    inversions at the std sender's level. Any would refute the claim that
+#    links plus one chain per socket keep order.
+#  (second run, 01a25262-092f, 6.12: linked kept order, 1 inversion in 1.2M
+#  unpinned and 0 pinned, but cost 43-49% sender time with no qdisc;
+#  "adaptive" was added for this run.)
+#  - adaptive: no-qdisc cases within the A-vs-A floor of as-is; tbf cases
+#    near linked, with a residue from the batch in flight at each switch.
+#  - throughput: no-qdisc cases within the A-vs-A floor (no -EAGAIN, the
+#    prototype adds a branch); tbf cases bounded by the 2 Gbit/s rate on both.
+#
+# The prototype is not on main: it is at d9efe2e9 (RINGLINE-48). The ordered,
+# linked and adaptive variants need it, and the payload fails with
+# "PROTOTYPE MISSING" if they are requested without it. Without the patch,
+# pass -p variants="asis slots1 asis2".
+#   git diff 880a074f..d9efe2e9 > change.patch
+#   systemslab submit experiments/udp-send-order-ab.toml --context "$CTX" \
+#     -p ref=<base> -p patch_artifact=<artifact id> -p image=...
+
+name = "udp send order A/B on {image}"
+
+[params]
+image = "debian-13-6.12"
+ref = "880a074f"
+repo = "https://github.com/ringline-rs/ringline"
+patch_artifact = "set-me"
+rounds = "6"
+rate = "2gbit"
+variants = "asis ordered asis2 linked adaptive"
+count = "200000"
+
+[[jobs]]
+name = "vm"
+tags = ["validation"]
+
+[[jobs.steps]]
+uses = "anvil-vm"
+
+[jobs.steps.with]
+shape = "z4.c"
+image = "{image}"
+slots = 1
+memory_gib = 16
+ports = 0
+gpu = false
+boot_timeout = 600
+payload_timeout = 5400
+upload = false
+inputs = [{ artifact = "{patch_artifact}", name = "change.patch", dest = "/home/anvil" }]
+artifacts = ["/home/anvil/run.log", "/home/anvil/order.out"]
+payload = '''
+set -o pipefail
+echo 1 > /home/anvil/status
+{
+  cat /etc/anvil-instance.json 2>/dev/null; echo
+  echo "== guest =="; uname -r; nproc; grep PRETTY /etc/os-release
+  if ! command -v cc >/dev/null || ! command -v git >/dev/null; then
+    sudo apt-get update -qq
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential git curl >/dev/null
+  fi
+  if ! command -v cargo >/dev/null; then
+    curl -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal -c clippy
+    . "$HOME/.cargo/env"
+  fi
+  rustup component add clippy >/dev/null 2>&1
+  rustc -V
+  sysctl kernel.io_uring_disabled 2>/dev/null
+  sudo prlimit --pid $BASHPID --memlock=unlimited:unlimited --nofile=65536:65536 || exit 1
+  ulimit -n; ulimit -l
+  git clone -q {repo} "$HOME/src" || { echo "CLONE FAILED"; exit 1; }
+  cd "$HOME/src" && git checkout -q {ref} || { echo "CHECKOUT FAILED"; exit 1; }
+  git log --oneline -1
+  sha256sum /home/anvil/change.patch
+  if [ -s /home/anvil/change.patch ]; then
+    git apply /home/anvil/change.patch || { echo "PATCH FAILED"; exit 1; }
+  fi
+  git status --short
+  case " {variants} " in
+  *" ordered "*|*" linked "*|*" adaptive "*)
+    grep -rq RINGLINE_UDP_ORDERED ringline/src || { echo "PROTOTYPE MISSING"; exit 1; } ;;
+  esac
+  cargo build --locked -q -p ringline-bench --bin bench-server || { echo "BUILD FAILED"; exit 1; }
+  backend=$(./target/debug/bench-server --print-backend)
+  echo "backend=$backend"
+  [ "$backend" = "io_uring" ] || { echo "BACKEND MISMATCH"; exit 1; }
+  cargo clippy --locked -q -p ringline --all-targets -- -D warnings || { echo "CLIPPY FAILED"; exit 1; }
+  echo "clippy ok"
+  # pipefail is set, so the pipeline fails with cargo.
+  cargo test --locked -q -p ringline --lib udp 2>&1 | tail -20 || { echo "UNIT TESTS FAILED"; exit 1; }
+  echo "unit tests ok"
+
+  if ! command -v tc >/dev/null; then
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq iproute2 >/dev/null
+  fi
+  sudo modprobe sch_tbf 2>&1 || echo "modprobe sch_tbf failed (may be built in)"
+  # The image may set CARGO_TARGET_DIR, so ask cargo for the path.
+  BIN=$(cargo test --locked --release -q -p ringline --test udp_send_order --no-run --message-format=json | grep -o '"executable":"[^"]*"' | tail -1 | cut -d'"' -f4)
+  echo "BIN=$BIN"
+  [ -x "$BIN" ] || { echo "NO TEST BINARY"; exit 1; }
+  ROUNDS={rounds} COUNT={count} RATE={rate} VARIANTS="{variants}" BIN="$BIN" bash experiments/trace/udp-send-order-ab.sh
+  n=$(grep -c "^pin run=.* variant=asis2 .*udp-send-order:" /home/anvil/order.out)
+  [ "$n" -eq {rounds} ] && echo 0 > /home/anvil/status
+} 2>&1 | tee /home/anvil/run.log
+exit "$(cat /home/anvil/status)"
+'''
