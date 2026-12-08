@@ -6175,9 +6175,10 @@ impl UdpSendHalf {
     /// buffer is full: sends in flight at once are not ordered with each
     /// other. On a loopback interface with a rate-limiting qdisc, 2% to 14%
     /// of datagrams arrived behind a later one (release build, Linux 6.12 and
-    /// 7.1), and 15% to 32% with the sender and receiver on one CPU. A send to the connected peer that is sent again after an
-    /// `ECONNREFUSED` can also arrive after later sends. The mio backend
-    /// sends during the call, in call order.
+    /// 7.1), and 15% to 32% with the sender and receiver on one CPU. A send
+    /// to the connected peer that is sent again after an `ECONNREFUSED` can
+    /// also arrive after later sends. The mio backend sends during the call,
+    /// in call order.
     ///
     /// With [`udp_send_slots`](crate::ConfigBuilder::udp_send_slots) set to
     /// 1, a socket's sends leave in call order on io_uring: the next send is
