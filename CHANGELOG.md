@@ -135,9 +135,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     whichever comes first. The kernel must take the flag on the send's
     opcode (`SEND_ZC` from Linux 6.0, `SENDMSG_ZC` from 6.15). It must also
     charge such a send to the socket's send buffer by the bytes sent:
-    some kernels without the fix to this accounting (6.6.13 measured; 6.1
-    measured correct; `docs/fixed-buffer-sends.md`) charge a send from a
-    huge page by its offset in the page, which stalls the connection.
+    some kernels without the fix to this accounting (6.6.13 among them,
+    6.1 not; `docs/fixed-buffer-sends.md`) charge a send from a huge page
+    by its offset in the page, which stalls the connection.
     On those kernels sends from a region keep using plain iovecs, unless the
     region is in base pages only: private anonymous memory advised
     `MADV_NOHUGEPAGE` before it was first touched, with no huge page in it,
