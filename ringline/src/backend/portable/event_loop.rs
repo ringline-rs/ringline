@@ -894,13 +894,13 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             self.wake_writable(conn_index);
             return;
         }
-        // The read half already ended with the peer's FIN or close_notify,
-        // so no receive is armed to see a reset that came after it, and this
-        // send is the first to report it (RINGLINE-60). Plaintext received
-        // before the end that no task has read stays readable, as behind a
-        // receive error: the write half shuts as above, `send_failed` turns
-        // `is_alive` false, and the reader gets the plaintext and then the
-        // end it already had (`0`), not this error.
+        // The read half already ended with the peer's FIN or close_notify, so
+        // no receive is armed to see a reset that came after it, and this
+        // error, a send's in practice, is the first to report it (RINGLINE-60).
+        // Plaintext received before the end that no task has read stays
+        // readable, as behind a receive error: the write half shuts as above,
+        // `send_failed` turns `is_alive` false, and the reader gets the
+        // plaintext and then the end it already had (`0`), not this error.
         if cs.established
             && matches!(cs.read, ReadHalf::Eof { .. })
             && self

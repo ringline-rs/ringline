@@ -54,12 +54,11 @@ leaves the connection open; otherwise it closes the connection
 cleanly before the reset arrived, `eof_truncated()` keeps reporting how it
 ended, and the send that hit the reset has already returned its error, so
 reporting the reset to the reader as well would change a result the task may
-already have acted on (`peer_closed()` was true). `read` stays `Eof`, which
-is why `is_alive()` needs the separate flag. Under mio's poll selector (Hermit without
-`ringkern-backend`), which has no `ReadClosed`, nothing reads to a reset
-behind TLS records no task has read; a read or a send sees it, and a send
-that sees it first closes the connection with those records never
-decrypted.
+already have acted on (`peer_closed()` was true). `read` stays `Eof`, which is
+why `is_alive()` needs the separate flag. Under mio's poll selector (Hermit
+without `ringkern-backend`), which has no `ReadClosed`, nothing reads to a
+reset behind TLS records no task has read; a read or a send sees it, and a send
+that sees it first closes the connection with those records never decrypted.
 
 One FIN still closes: a FIN on a TLS connection whose handshake has not
 completed. No task holds the connection until then (an inbound connection's
@@ -99,20 +98,21 @@ a handler that wants the old behaviour returns when a read resolves `0`.
 - `with_data`, `with_bytes` and `with_data_result` resolve `0` once the
   read half is finished, as before; buffered bytes are delivered first.
   Nothing in the readers changes: `recv_finished()` already gates them.
-- `is_alive()` is `!close_requested()`, and also false once the read half
-  has ended with an error (which leaves the connection open only on TLS with
-  unread plaintext, above), or once a send has failed after the peer's end
-  on TLS with unread plaintext (`send_failed`, above). It no longer turns false at the peer's FIN. Code that used it to
-  detect a departed peer checks `peer_closed()`.
-- New: `Connection::peer_closed()`, `RecvHalf::peer_closed()` and
-  `SendHalf::peer_closed()`: the peer's FIN or close_notify has arrived, or
-  the read failed. True once a read would resolve `0` or an error without
-  parking, and while the slot is held by this connection; false before that
-  and outside the executor. After the end the runtime arms no receive for
-  the socket, so a reset that arrives then is seen by the next send, which
-  closes the connection. On a TLS connection with unread plaintext, whether
-  the read half ended with an error or with the peer's end, that send shuts
-  the write half instead (above). `eof_truncated()` keeps its meaning (a FIN with no
+- - `is_alive()` is `!close_requested()`, and also false once the read half has
+  ended with an error (which leaves the connection open only on TLS with unread
+  plaintext, above), or once a send has failed after the peer's end on TLS with
+  unread plaintext (`send_failed`, above). It no longer turns false at the
+  peer's FIN. Code that used it to detect a departed peer checks
+  `peer_closed()`.
+- - New: `Connection::peer_closed()`, `RecvHalf::peer_closed()` and
+  `SendHalf::peer_closed()`: the peer's FIN or close_notify has arrived, or the
+  read failed. True once a read would resolve `0` or an error without parking,
+  and while the slot is held by this connection; false before that and outside
+  the executor. After the end the runtime arms no receive for the socket, so a
+  reset that arrives then is seen by the next send, which closes the
+  connection. On a TLS connection with unread plaintext, whether the read half
+  ended with an error or with the peer's end, that send shuts the write half
+  instead (above). `eof_truncated()` keeps its meaning (a FIN with no
   close_notify on TLS).
 - `recv_ready` resolves at the FIN, as before.
 - Sends after the FIN go to the wire. A peer that fully closed answers with

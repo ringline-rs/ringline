@@ -749,6 +749,9 @@ struct ParkedReset {
 }
 
 static PARKED_RESET_SEEN: Mutex<Option<ParkedReset>> = Mutex::new(None);
+/// Set when the parser has declined its first look at the record, so the
+/// peer resets only after the record has reached the parked read.
+static PARKED_RESET_DECLINED: AtomicBool = AtomicBool::new(false);
 
 struct ParkedReadNeedsMore;
 
@@ -768,6 +771,7 @@ impl AsyncEventHandler for ParkedReadNeedsMore {
                 .with_data_result(|d| {
                     if !declined {
                         declined = true;
+                        PARKED_RESET_DECLINED.store(true, Ordering::Release);
                         return ParseResult::Consumed(0);
                     }
                     data.extend_from_slice(d);
@@ -803,22 +807,31 @@ impl AsyncEventHandler for ParkedReadNeedsMore {
 /// parser declines on its first look, then resets. The read, parked again,
 /// arms the receive that finds the reset, behind the record no task has
 /// read: the read half ends with the reset, the connection stays open, and
-/// the task reads the record and then `ConnectionReset`. This holds on every backend, including mio's poll
-/// selector, where `a_reset_behind_an_unread_record_loses_no_plaintext`
-/// does not run because there nothing reads to the reset without a reader.
+/// the task reads the record and then `ConnectionReset`. The peer resets only
+/// after the parser has declined the record; a reset that reached the socket
+/// before that look would be read with no reader on kqueue and io_uring, and
+/// the parked read would return it first. This holds on every backend,
+/// including mio's poll selector, where
+/// `a_reset_behind_an_unread_record_loses_no_plaintext` does not run because
+/// there nothing reads to the reset without a reader.
 #[test]
 fn a_reset_behind_an_unread_record_with_a_read_parked_loses_no_plaintext() {
     let (shutdown, handles, certs, addr) = launch::<ParkedReadNeedsMore>();
     let (mut tls, mut tcp) = connect(&addr, &certs);
-    // Let the task park its read.
-    std::thread::sleep(Duration::from_millis(50));
     tls.writer().write_all(b"ping").unwrap();
     while tls.wants_write() {
         tls.write_tls(&mut tcp).unwrap();
     }
     tcp.flush().unwrap();
-    // Let the record reach the parked read before the reset.
-    std::thread::sleep(Duration::from_millis(50));
+    // Reset only once the parser has declined the record.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !PARKED_RESET_DECLINED.load(Ordering::Acquire) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the parser never saw the record"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
     reset(tcp);
     let seen = wait_recorded(&PARKED_RESET_SEEN);
     stop(shutdown, handles);
