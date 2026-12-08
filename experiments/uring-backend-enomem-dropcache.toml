@@ -55,6 +55,16 @@
 # about 0.1% of the time. Arm A failing on fewer than two guests means the
 # batch says little about arm C.
 #
+# Second one-arm batch, 2026-12-08 (A: 01a25330-da28, -dd64, -e0a1, -e225,
+# -e3f1, -e597, -ea6a, -ed3d; C: 01a25330-db58, -df2d, -e191, -e2fa, -e49e,
+# -e702, -eb88, -eeb3): arm A failed with ENOMEM on two guests (`pr`,
+# 01a25330-e225 and -ed3d), arm C on none; the prediction held. Before the
+# drops, after each build, the Normal zone had 250 to 888 free order-10
+# blocks; at every recorded failure it had none. What takes them between the
+# end of a build and the failure was not measured. Totals, counting loops not
+# preceded by a drop: arm A 8 of 22, arm C 0 of 13 (about 0.014 by Fisher's
+# exact test).
+#
 # Prediction for the first run, written before it ran: arm A fails with
 # ENOMEM in at least 2 of the loops across both VMs (about half the loops,
 # as above); arm C fails in none, and its `DROP` lines show over 100 free
