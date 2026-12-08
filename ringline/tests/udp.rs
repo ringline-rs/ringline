@@ -3470,7 +3470,7 @@ impl AsyncEventHandler for UdpSendInCallback {
 }
 
 #[test]
-fn udp_send_to_inside_with_datagram_does_not_alias_the_receive_buffer() {
+fn udp_send_to_inside_with_datagram_echoes_intact() {
     let _guard = UDP_SLOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     SEND_IN_CALLBACK_STARTED
         .get_or_init(Default::default)

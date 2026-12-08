@@ -312,10 +312,19 @@ A `send_with` inside a `with_data` closure reaches the driver from inside
 that closure's `with_state`, as `send` already does in the
 documented split-echo pattern (`Connection::split`). Whether that nesting
 is sound under Rust's aliasing rules has not been checked; `send_with`
-nests the same way. The UDP equivalent, `send_to` inside `with_datagram`,
-has a test that the receive buffer is unchanged afterwards
-(`udp_send_to_inside_with_datagram_does_not_alias_the_receive_buffer`); it
-shows no visible corruption and does not settle the aliasing question.
+nests the same way.
+
+The UDP equivalent, `send_to` inside `with_datagram`, has a test
+(`udp_send_to_inside_with_datagram_echoes_intact`, `ringline/tests/udp.rs`).
+The callback's slice is the popped queue entry's own `Vec` on mio, and on
+io_uring a provided-ring buffer that goes back to the ring only after the
+callback returns (`ReleaseUdpBuf`). `send_to` copies the bytes into a send
+pool slot and returns no ring buffer, so it does not write the memory the
+slice points to. The test sends the slice twice from inside the callback
+and checks that the slice is unchanged and that the peer receives both
+copies intact. It does not settle whether the second `&mut ActiveDriver`
+that `send_to` takes from the thread-local pointer is sound under Rust's
+aliasing rules.
 
 ### Commit
 

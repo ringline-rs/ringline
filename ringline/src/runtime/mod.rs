@@ -632,10 +632,8 @@ pub(crate) struct Executor {
     /// Deliberately not cleared by `remove_connection`: the generation tag
     /// already prevents a reused slot from seeing the old error, and leaving
     /// it lets a task that polls after teardown learn the cause instead of a
-    /// bare `0`. The next `fail_recv` on the slot overwrites it, whatever its
-    /// generation (last writer wins; every backend error site is terminal
-    /// for the connection, so a second error for the same generation does
-    /// not occur in practice).
+    /// bare `0`. `fail_recv` keeps the first error stored for a generation,
+    /// and an error for any other generation replaces it.
     ///
     /// Contract for readers: `WithDataResultFuture` consults this slot with
     /// the generation it captured at construction, *after* the inner

@@ -21,14 +21,17 @@
 //! or a local close) resolves `Ok(0)` or an empty slice. A receive that
 //! failed (a reset, an I/O error, the accumulator cap, a TLS record the
 //! engine could not process) resolves `Err` with the recorded error, once;
-//! later reads resolve `Ok(0)`. A stream whose connection slot has been
-//! reused resolves `Ok(0)`.
+//! later reads resolve `Ok(0)`. A stream polled after its connection has
+//! been torn down (its slot released, and possibly reused) resolves the
+//! error its connection recorded, once, and otherwise `Ok(0)`; it never
+//! reads the slot's new occupant.
 //!
 //! Writes: `poll_write` never returns `Pending`. It copies at most one send
 //! pool slot (`send_copy_slot_size`) per call and returns the length copied.
 //! When the pool is exhausted on io_uring it returns an `Err`; on mio the send
-//! queue is unbounded. A write after `poll_close` is accepted and is not
-//! sent on a shut-down connection (the send fails). `poll_flush` resolves
+//! queue is unbounded. A write after `poll_close` is accepted. If earlier
+//! sends were still queued, it is sent ahead of the FIN; otherwise it fails
+//! on the shut-down socket. `poll_flush` resolves
 //! when every send this stream has queued has completed (the kernel took the
 //! bytes), and returns the error of the last send if it failed.
 //! `poll_close` shuts down the write half and does not wait for queued sends.
@@ -37,9 +40,9 @@
 //!
 //! Wakeups are driven by the internal waiter-flag system (`recv_waiters`), which
 //! is set inside `poll_read` before it returns `Poll::Pending`. `waker::pending`
-//! keeps the `Context`'s waker if it is not the task's own. `poll_write` copies
-//! into the send pool with `send` and drops the returned `SendCompletion`, so
-//! it does not wait for the send to complete.
+//! keeps the `Context`'s waker if it is not the task's own. `poll_write`
+//! keeps the returned `SendCompletion` for `poll_flush` and does not wait
+//! for it.
 
 use bytes::{Buf, Bytes};
 use futures_io::{AsyncBufRead, AsyncRead, AsyncWrite};
@@ -145,10 +148,17 @@ impl AsyncRead for ConnStream {
             // Stale stream: the connection this stream was created for is
             // gone and the slot may belong to a new connection. Reading the
             // accumulator or registering waiters here would leak another
-            // connection's bytes and hijack its recv wakeups. Report EOF,
-            // mirroring WithDataFuture's generation check.
+            // connection's bytes and hijack its recv wakeups. Report the
+            // error this connection recorded, or EOF, as
+            // WithDataResultFuture does after WithDataFuture's generation
+            // check: the error slot is tagged with the generation and is
+            // not cleared at teardown.
             if driver.connections.generation(conn_index) != generation {
-                return Poll::Ready(Ok(0));
+                return Poll::Ready(
+                    executor
+                        .take_recv_error(conn_index, generation)
+                        .map_or(Ok(0), Err),
+                );
             }
             let data = driver.accumulators.data(conn_index);
             if !data.is_empty() {
@@ -187,9 +197,12 @@ impl AsyncBufRead for ConnStream {
 
         // Try to detach the accumulator as a refcounted Bytes (O(1)).
         let frozen = with_state(|driver, executor| {
-            // Stale stream (slot reused) — report EOF; see poll_read.
+            // Stale stream (slot released or reused): the recorded error
+            // or EOF; see poll_read.
             if driver.connections.generation(conn_index) != generation {
-                return Ok(Ok(None));
+                return Ok(executor
+                    .take_recv_error(conn_index, generation)
+                    .map_or(Ok(None), Err));
             }
             let data = driver.accumulators.data(conn_index);
             if !data.is_empty() {
@@ -291,7 +304,10 @@ mod tests {
 
     #[test]
     fn conn_stream_size() {
-        // ConnStream should be small: Connection (16 bytes) + bool + Option<Bytes>.
-        assert!(std::mem::size_of::<ConnStream>() <= 56);
+        // Connection (16 bytes) + bool + Option<Bytes> (32) +
+        // Option<SendCompletion> (32), padded: 88 bytes on 64-bit targets.
+        // One per connection, inside the task's future; `last_send` is not
+        // boxed because a box would allocate on every `poll_write`.
+        assert!(std::mem::size_of::<ConnStream>() <= 88);
     }
 }
