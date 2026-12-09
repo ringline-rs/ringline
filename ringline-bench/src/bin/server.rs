@@ -60,6 +60,8 @@ struct EchoCfg {
     /// Terminate TLS on the listener, with a self-signed certificate generated
     /// at startup so nothing has to be staged onto a guest.
     tls: bool,
+    /// Smallest coalesced TLS run sent with `SENDMSG_ZC`; 0 is off.
+    tls_send_zc_threshold: u32,
     /// Event-loop tick interval, microseconds.
     tick_timeout_us: u64,
     /// Simulated per-request application work, microseconds.
@@ -281,6 +283,12 @@ struct Args {
     /// generated at startup.
     #[arg(long, default_value_t = false)]
     tls: bool,
+
+    /// (ringline only, with --tls) Send TLS ciphertext runs of at least this
+    /// many bytes with `SENDMSG_ZC` (`ConfigBuilder::tls_send_zc_threshold`);
+    /// 0 sends them with a copying `sendmsg`.
+    #[arg(long, default_value_t = 0)]
+    tls_send_zc_threshold: u32,
 
     /// (ringline only) Event-loop tick interval in microseconds. Exposed to
     /// tell a stall that is waiting for the periodic tick from one that is
@@ -633,6 +641,7 @@ fn main() {
             pin_to_core,
             accept_mode: args.accept_mode,
             tls: args.tls,
+            tls_send_zc_threshold: args.tls_send_zc_threshold,
             tick_timeout_us: args.tick_timeout_us,
             service_time_us: args.service_time_us,
             admit_limit_ms: args.admit_limit_ms,
@@ -829,6 +838,7 @@ fn run_ringline(cfg: EchoCfg) {
         iowq_max_workers,
         accept_mode,
         tls,
+        tls_send_zc_threshold,
         tick_timeout_us,
         service_time_us,
         admit_limit_ms,
@@ -1061,6 +1071,7 @@ fn run_ringline(cfg: EchoCfg) {
         )
         .conn_chunk_size(conn_chunk_size)
         .accept_mode(accept_mode.into())
+        .tls_send_zc_threshold(tls_send_zc_threshold)
         .tick_timeout_us(tick_timeout_us);
     let staged = match iowq_max_workers {
         Some(n) => staged.iowq_max_workers(n),

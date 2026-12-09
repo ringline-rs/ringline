@@ -109,7 +109,9 @@ tag, and marks the entry so that the rest of it, including a resubmission that
 waited on a full SQ or for room, also goes out as plain `send`s rather than as
 further `SendMsgZc`s. A plain `send` pins no memory and posts no notification.
 Each send therefore takes at most one `-ENOMEM`, counted by the
-`ringline/pool` counter `send_zc_enomem`. A process with `CAP_IPC_LOCK` in the
+`ringline/pool` counter `send_zc_enomem`. A zero-copy run of TLS ciphertext
+(section 6) is the exception to the plain `send`s: its slots hold the bytes,
+and it is resent with one copying `sendmsg` of the iovecs not yet sent. A process with `CAP_IPC_LOCK` in the
 initial user namespace is not charged and does not reach this path. Inside a
 `send_chain`, `-ENOMEM` fails the chain and closes the connection (#642,
 #734).
@@ -125,7 +127,8 @@ zero-copy entries parked on `pending_resubmit_retries`, with no operation in
 flight, are released first; a copy send parked there keeps its pool slot until
 the pool drops with the driver, since nothing in the kernel can read it. It then waits,
 for at most 10 s (`SHUTDOWN_BOUND`), until every connection's `Close` has completed and
-every send-slab entry is released. A zero-copy entry is
+every send-slab entry is released. A zero-copy entry, a
+zero-copy run of TLS ciphertext (section 6) included, is
 released only once its notifications land, and the kernel posts them when the
 peer has acknowledged the data and the kernel has freed it. A peer that does
 not read keeps that data queued, so a connection whose entries are not released
@@ -191,12 +194,24 @@ many bytes (RINGLINE-62; `docs/journal/2026-12-tls-send-zc.md`).
   connection, an abandoned retry, worker exit) free a run's slots.
 - An awaited send settles at the operation CQE, as a zero-copy `send_parts`
   does; a short result settles the sends whose bytes are all sent.
-- A Unix-domain connection, which refuses `SENDMSG_ZC` (#829), and a
+- The threshold applies to runs of two or more queued slots only.
+  `submit_coalesced_run` coalesces when n >= 2, so a one-record send is a
+  copying `TlsSend`.
+- A Unix-domain connection, which refuses `SENDMSG_ZC` (#829), a
   connection holding `zero_copy_hold_cap` slab entries while the slab is
-  over half used, send the run with the copying `sendmsg`. Nothing is
-  refused, since the ciphertext is already in the pool.
+  over half used, and any run submitted while fewer than half of the
+  `SendCopyPool` slots are free, send the run with the copying `sendmsg`
+  (`tls_zc_min`, on both submit paths). Nothing is refused, since the
+  ciphertext is already in the pool. The pool rule is needed because a run
+  holds 4 to 32 slots against one slab entry, so the cap on entries does
+  not bound the pool: peers that stop reading could hold every slot until
+  their bytes are acknowledged or the connection is reset. With the rule,
+  half the pool stays available to copying sends on every worker.
 - From Linux 6.15 the send is charged to `RLIMIT_MEMLOCK` while in flight
-  (unless the process has `CAP_IPC_LOCK`); an `-ENOMEM` takes the plain
-  `send` path of section 4.
+  (unless the process has `CAP_IPC_LOCK` in the initial user namespace). On
+  `-ENOMEM` the run is sent with one copying `sendmsg` of its remaining
+  iovecs (`set_plain_msg`, the path of a Unix-domain connection), not the
+  per-iovec plain `send`s of section 4. A main CQE with `-ENOMEM` can carry
+  `F_MORE`; its notification is counted and still releases the slots.
 - The pool is not a registered buffer, so the kernel pins the run's pages
   per send.

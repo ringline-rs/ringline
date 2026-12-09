@@ -82,7 +82,11 @@ mutate() {
   # Every run goes zero-copy, whatever the threshold.
   mutate always_zc $D tls_run 'let zero_copy = p.zc_min != 0 && total >= p.zc_min;' 'let zero_copy = true;'
   # A Unix-domain connection is sent zero-copy.
-  mutate unix_zc $D tls_run 'if threshold == 0 || !is_tls || is_unix || over_cap() {' 'if threshold == 0 || !is_tls || over_cap() {'
+  mutate unix_zc $D tls_run 'if threshold == 0 || !is_tls || is_unix || over_cap() || pool_over_half() {' 'if threshold == 0 || !is_tls || over_cap() || pool_over_half() {'
+  # A run goes zero-copy while the pool is over half used.
+  mutate no_pool_bound $D tls_run 'if threshold == 0 || !is_tls || is_unix || over_cap() || pool_over_half() {' 'if threshold == 0 || !is_tls || is_unix || over_cap() {'
+  # -ENOMEM on a TLS run takes the per-iovec plain sends, not one sendmsg.
+  mutate enomem_per_slot $E tls_run 'let resubmitted = if self.driver.send_slab.is_pool_run(slab_idx)' 'let resubmitted = if false && self.driver.send_slab.is_pool_run(slab_idx)'
   # A short zero-copy run settles nothing until its last byte.
   mutate no_partial_settle $E tls_run 'entry carries at most one, which ends with the entry.
                 let mut ended = false;
@@ -101,7 +105,7 @@ fail=0
 for gate in gate_backend gate_fmt gate_clippy_uring gate_clippy_mio gate_clippy_tls gate_clippy_stub gate_doc gate_test_uring gate_test_tls_buffered; do
   if grep -q "^${gate}=0" verify.log; then echo "ok   ${gate}"; else echo "FAIL ${gate}: $(grep -oE "^${gate}=.*" verify.log | head -1)"; fail=1; fi
 done
-for m in run_slots_kept never_zc always_zc unix_zc no_partial_settle; do
+for m in run_slots_kept never_zc always_zc unix_zc no_pool_bound enomem_per_slot no_partial_settle; do
   v=$(grep -oE "^mutation_${m}=.*" verify.log | head -1 | cut -d= -f2)
   if [ -n "$v" ] && [ "$v" != "0" ] && [ "$v" != "anchor" ]; then echo "ok   mutation_${m} caught ($v)"; else echo "FAIL mutation_${m} not caught ($v)"; fail=1; fi
 done

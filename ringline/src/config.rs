@@ -1412,7 +1412,9 @@ impl ConfigBuilder {
     /// (send_slab_slots / 2) / cap` connections whose peers do not read can
     /// fill it (17 with the defaults). After that, a guarded send on any
     /// connection is refused because the slab is full. `usize::MAX` turns the
-    /// cap off. On mio, which has no send slab, the cap has no effect.
+    /// cap off. A TLS run at the cap is sent with a copying `sendmsg`
+    /// ([`tls_send_zc_threshold`](Self::tls_send_zc_threshold)). On mio,
+    /// which has no send slab, the cap has no effect.
     ///
     /// Default: 16.
     pub fn zero_copy_hold_cap(mut self, cap: usize) -> Self {
@@ -1472,17 +1474,24 @@ impl ConfigBuilder {
     /// On io_uring a TLS send seals its records into send-pool slots, and
     /// consecutive queued slots go out as one `sendmsg` of up to 32 slots.
     /// A copying `sendmsg` has the kernel copy the ciphertext into socket
-    /// buffers. A zero-copy one has the NIC read the slots instead, and
-    /// holds them until the kernel's notification, which comes after the
-    /// peer has acknowledged the bytes, so more of the pool is in use at
-    /// once. The run is still one operation in the connection's send queue,
-    /// so records stay in order. A run on a Unix-domain connection, and a
-    /// run on a connection that holds `zero_copy_hold_cap` send slab entries
-    /// while the slab is over half used, is sent with a copying `sendmsg`.
+    /// buffers. A zero-copy one has the kernel send from the slots instead
+    /// of copying them (a device without scatter-gather, and loopback, still
+    /// copy), and holds them until the kernel's notification, which comes
+    /// after the peer has acknowledged the bytes, so more of the pool is in
+    /// use at once. The run is still one operation in the connection's send
+    /// queue, so records stay in order.
+    ///
+    /// The threshold applies only to runs of two or more queued slots; a
+    /// send of one record is always a copying send. A run is sent with a
+    /// copying `sendmsg` instead when the connection is Unix-domain, when
+    /// the connection holds `zero_copy_hold_cap` send slab entries while the
+    /// slab is over half used, or when fewer than half of the send-pool
+    /// slots are free, so zero-copy runs waiting for notifications cannot
+    /// take the pool from the worker's other sends.
     /// From Linux 6.15 a zero-copy send is charged to `RLIMIT_MEMLOCK`
-    /// while in flight, unless the process has `CAP_IPC_LOCK`; a send that
-    /// does not fit is sent with plain `send`s and counted in `ringline/pool`
-    /// `send_zc_enomem`.
+    /// while in flight, unless the process has `CAP_IPC_LOCK` in the initial
+    /// user namespace; a run that does not fit is sent with one copying
+    /// `sendmsg` and counted in `ringline/pool` `send_zc_enomem`.
     ///
     /// Applies only to the io_uring driver (the default Linux build); on
     /// mio, and in a `--cfg ringline_uring_backend` build, it has no effect.
