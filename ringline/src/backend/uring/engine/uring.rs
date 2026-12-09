@@ -2275,6 +2275,7 @@ mod completion_pending_tests {
 #[cfg(test)]
 mod sparse_table_limit_tests {
     use super::*;
+    use crate::backend::uring::ring::is_memlock_enomem;
     use crate::config::{ConfigBuilder, MAX_REGISTERED_BUFFERS};
     use std::time::Duration;
 
