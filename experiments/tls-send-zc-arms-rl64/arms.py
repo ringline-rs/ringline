@@ -46,6 +46,10 @@ else:
     for rep in range(4):
         order = cells[:]; rng.shuffle(order)
         out += [{**c, "label": f"r{rep}-{c['label']}"} for c in order]
+if "--json" in sys.argv:
+    path = sys.argv[sys.argv.index("--json") + 1]
+    json.dump(out, open(path, "w"), indent=1)
+    sys.exit(0)
 print(f"# {len(out)} arms", flush=True)
 for arm in out:
     cmd = ["systemslab", "submit", ARM, "--context", CTX]
