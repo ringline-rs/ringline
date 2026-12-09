@@ -2025,10 +2025,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
-- A `max_registered_regions` above 16384, the most slots the kernel's
-  registered-buffer table has, is refused by `build()` instead of failing
-  every worker's ring setup with `EINVAL`. `registers_send_pool` now needs
-  `max_registered_regions` below 16384 in place of below 65535.
+- A `max_registered_regions` above 16384, the most slots io_uring's
+  registered-buffer table has, is refused by `build()` on every backend,
+  instead of failing every worker's ring setup on io_uring with `EINVAL`.
+  A mio build that set a larger value now fails at `build()`.
 
 - On both backends, a reset (`ECONNRESET`) that arrived on a TLS connection
   whose task had not yet read all the decrypted plaintext closed the

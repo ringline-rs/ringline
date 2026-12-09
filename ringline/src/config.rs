@@ -82,7 +82,8 @@ const MAX_SQ_ENTRIES: u32 = 32768;
 /// The most slots a sparse fixed-buffer table can have. The kernel refuses a
 /// larger table with `EINVAL`; the io_uring test
 /// `sparse_buffer_table_limit_is_16384` in `backend/uring/engine/uring.rs`
-/// registers 16384 and 16385 slots to confirm it.
+/// registers 16384 and 16385 slots to confirm it (passes on Linux 6.12 and
+/// 7.3.4).
 pub(crate) const MAX_REGISTERED_BUFFERS: u16 = 16384;
 
 /// The largest `cq_entries` Linux accepts (`IORING_MAX_CQ_ENTRIES`), and the
@@ -660,9 +661,9 @@ impl Config {
     /// pool.
     /// `max_registered_regions` must be below 16384, the most slots a
     /// fixed-buffer table has, which leaves the slot past them for the pool.
-    /// Launch clears `tls_send_zc_registered`
-    /// when the probe did not pass a fixed `SENDMSG_ZC` for the pool's kind
-    /// of memory, so this is then false too.
+    /// Launch clears `tls_send_zc_registered` when the probe did not pass a
+    /// fixed `SENDMSG_ZC` for the pool's kind of memory, so this is then
+    /// false too.
     #[cfg_attr(not(any(has_io_uring, test)), allow(dead_code))]
     pub(crate) fn registers_send_pool(&self) -> bool {
         cfg!(has_io_uring)
@@ -1970,13 +1971,14 @@ impl ConfigBuilder {
     }
 
     /// Set the maximum number of fixed-buffer slots to reserve. Must be
-    /// `>= registered_regions.len()` and at most 16384, the most slots the
-    /// kernel's registered-buffer table has; `build()` refuses a larger value.
-    /// The registered send pool
+    /// `>= registered_regions.len()` and at most 16384, the most slots
+    /// io_uring's registered-buffer table has; `build()` refuses a larger
+    /// value on every backend. The registered send pool
     /// ([`tls_send_zc_registered`](Self::tls_send_zc_registered)) uses one
     /// more slot, so it is registered only when this is below 16384. The
     /// io_uring test `sparse_buffer_table_limit_is_16384` registers 16384
-    /// slots (accepted) and 16385 (`EINVAL`). Default: 64.
+    /// slots (accepted) and 16385 (`EINVAL`) on Linux 6.12 and 7.3.4.
+    /// Default: 64.
     pub fn max_registered_regions(mut self, n: u16) -> Self {
         self.config.max_registered_regions = n;
         self
