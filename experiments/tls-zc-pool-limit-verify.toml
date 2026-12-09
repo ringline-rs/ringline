@@ -80,6 +80,8 @@ mutate() {
   # A pushed run is never counted, so ZeroCopyHeld sees no slots held.
   mutate not_counted $D zero_copy_held 'p.send_slab.note_run_pushed(slab_idx, zero_copy);' 'let _ = zero_copy;'
   # A zero-copy run waiting for notifications is not counted as such.
+  # A server whose TLS is only on a bind_tls listener does not register the pool.
+  mutate listener_tls ringline/src/config.rs registered_only_with_tls '|| self.listener_tls.iter().any(Option::is_some))' ')'
   mutate notif_uncounted $S run_slots_are_counted 'self.zc_notif_slots += entry.pool_slot_count as u32;' 'let _ = 0;'
 } 2>&1 | tee /home/anvil/verify.log
 exit 0
@@ -94,7 +96,7 @@ for gate in gate_backend gate_fmt gate_clippy_uring gate_clippy_mio gate_clippy_
   if grep -q "^${gate}=0" verify.log; then echo "ok   ${gate}"; else echo "FAIL ${gate}: $(grep -oE "^${gate}=.*" verify.log | head -1)"; fail=1; fi
 done
 [ "{mutations}" = "1" ] || exit $fail
-for m in held_unbounded used_ignored not_counted notif_uncounted; do
+for m in held_unbounded used_ignored not_counted notif_uncounted listener_tls; do
   v=$(grep -oE "^mutation_${m}=.*" verify.log | head -1 | cut -d= -f2)
   if [ -n "$v" ] && [ "$v" != "0" ] && [ "$v" != "anchor" ]; then echo "ok   mutation_${m} caught ($v)"; else echo "FAIL mutation_${m} not caught ($v)"; fail=1; fi
 done

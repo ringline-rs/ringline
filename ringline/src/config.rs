@@ -678,8 +678,9 @@ impl Config {
     /// Whether each worker registers its send pool as a fixed buffer: the
     /// io_uring driver, with [`tls_send_zc_registered`](Self::tls_send_zc_registered),
     /// a non-zero `tls_send_zc_threshold`, `fixed_buffer_sends` on, and TLS
-    /// configured (`tls` or `tls_client`); a plaintext runtime registers no
-    /// pool.
+    /// configured (`tls`, `tls_client`, or a listener bound with
+    /// `RinglineBuilder::bind_tls`, which launch copies into `listener_tls`
+    /// before it calls this); a plaintext runtime registers no pool.
     /// `max_registered_regions` must be below `u16::MAX`, which leaves the
     /// slot past them for the pool. Launch clears `tls_send_zc_registered`
     /// when the probe did not pass a fixed `SENDMSG_ZC` for the pool's kind
@@ -690,7 +691,9 @@ impl Config {
             && self.tls_send_zc_registered
             && self.tls_send_zc_threshold != 0
             && self.fixed_buffer_sends
-            && (self.tls.is_some() || self.tls_client.is_some())
+            && (self.tls.is_some()
+                || self.tls_client.is_some()
+                || self.listener_tls.iter().any(Option::is_some))
             && self.max_registered_regions < u16::MAX
     }
 
@@ -1638,7 +1641,8 @@ impl ConfigBuilder {
     /// `registered_regions`.
     ///
     /// Applies only to the io_uring driver (the default Linux build), and
-    /// only when `tls` or `tls_client` is configured; on mio, in a
+    /// only when `tls` or `tls_client` is configured or a listener is bound
+    /// with `RinglineBuilder::bind_tls`; on mio, in a
     /// `--cfg ringline_uring_backend` build, and without TLS it has no effect.
     pub fn tls_send_zc_registered(mut self, on: bool) -> Self {
         self.config.tls_send_zc_registered = on;
@@ -2340,6 +2344,13 @@ mod tests {
         assert_eq!(client.registers_send_pool(), cfg!(has_io_uring));
         let server = base().tls(tls_server_config(None)).build().unwrap();
         assert_eq!(server.registers_send_pool(), cfg!(has_io_uring));
+        // TLS only on a listener bound with `bind_tls` (RINGLINE-65: before
+        // this, such a server never registered the pool).
+        let mut listener = base().build().unwrap();
+        listener.listener_tls = vec![None, Some(tls_server_config(None))];
+        assert_eq!(listener.registers_send_pool(), cfg!(has_io_uring));
+        listener.listener_tls = vec![None];
+        assert!(!listener.registers_send_pool());
     }
 
     /// A TLS server config with `max_fragment_size` pinned, for the slot-size
