@@ -158,9 +158,10 @@ actual question. Where a cheaper direct observation of the mechanism exists,
 prefer it to a proxy — the previous effort's proxy was a timing table, and it
 took an allocation counter to overturn it.
 
-The kprobe targets were chosen by reading kernel source. The owner's
-2026-12-07 rule excludes that for new work, so later measurements use
-`/proc/net/tls_stat` or userspace counts instead.
+The kprobe targets were chosen by reading kernel source before any
+measurement, which the rule in CLAUDE.md does not allow. Later
+measurements use `/proc/net/tls_stat`, userspace counts, or probes chosen
+from source read after a measurement to explain it.
 G0's counts stand as measured.
 
 Results (experiment `01a07207-0da5-714b-fcce-7e5bb5898f50`, hv02, Linux
