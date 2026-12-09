@@ -1481,8 +1481,9 @@ impl ConfigBuilder {
     /// use at once. The run is still one operation in the connection's send
     /// queue, so records stay in order.
     ///
-    /// The threshold applies only to runs of two or more queued slots; a
-    /// send of one record is always a copying send. A run is sent with a
+    /// The threshold applies only to runs of two or more queued slots,
+    /// whichever sends the slots came from; a slot sent alone is always
+    /// sent with a copying `send`. A run is sent with a
     /// copying `sendmsg` instead when the connection is Unix-domain, when
     /// the connection holds `zero_copy_hold_cap` send slab entries while the
     /// slab is over half used, or when fewer than half of the send-pool
@@ -1490,8 +1491,8 @@ impl ConfigBuilder {
     /// take the pool from the worker's other sends.
     /// From Linux 6.15 a zero-copy send is charged to `RLIMIT_MEMLOCK`
     /// while in flight, unless the process has `CAP_IPC_LOCK` in the initial
-    /// user namespace; a run that does not fit is sent with one copying
-    /// `sendmsg` and counted in `ringline/pool` `send_zc_enomem`.
+    /// user namespace; a run that does not fit is sent with copying
+    /// `sendmsg`s, one per attempt as room appears, and counted in `ringline/pool` `send_zc_enomem`.
     ///
     /// Applies only to the io_uring driver (the default Linux build); on
     /// mio, and in a `--cfg ringline_uring_backend` build, it has no effect.

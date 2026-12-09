@@ -2371,15 +2371,15 @@ impl Driver {
         state.queue.is_empty() && !state.in_flight && !state.room_waited
     }
 
-    /// [`submit_next_queued`](Self::submit_next_queued) without clearing the
-    /// finished send's wait state, for `drain_send_retries`, which re-pushes
-    /// a parked head and has no finished send.
     /// Whether the connection is Unix-domain. The kernel refuses `SENDMSG_ZC`
     /// on a Unix socket with `EOPNOTSUPP` (#829).
     pub(crate) fn conn_peer_is_unix(&self, conn_index: u32) -> bool {
         conn_is_unix(self.connections.get(conn_index))
     }
 
+    /// [`submit_next_queued`](Self::submit_next_queued) without clearing the
+    /// finished send's wait state, for `drain_send_retries`, which re-pushes
+    /// a parked head and has no finished send.
     pub(crate) fn submit_next_queued_inner(&mut self, conn_index: u32) -> bool {
         let ci = conn_index as usize;
 
