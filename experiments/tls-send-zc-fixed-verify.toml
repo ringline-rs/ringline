@@ -99,7 +99,7 @@ mutate() {
   # The pool is registered but runs never name it.
   mutate never_named $D registered 'tls_zc_fixed_buf = Some(slot);' 'let _ = slot;'
   # Launch keeps tls_send_zc_registered when the probe refused the pool's kind.
-  mutate decide_keeps $L send_pool_registration 'config.tls_send_zc_registered = false;' 'let _ = 0;'
+  mutate decide_keeps $L send_pool_registration $'\n    );\n    config.tls_send_zc_registered = false;' $'\n    );\n    let _ = 0;'
   # The huge-page pool is not rounded up to 2 MiB. (Not alignment: a kernel
   # may return a large anonymous mapping 2 MiB-aligned on its own.)
   mutate huge_unaligned $M huge_page_send_pool 'let keep = len.next_multiple_of(HUGE);' 'let keep = len;'
