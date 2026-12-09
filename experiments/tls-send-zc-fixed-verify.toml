@@ -80,7 +80,7 @@ mutate() {
   grep -c '^test result: ok' /home/anvil/test.out
   cargo test --locked -p ringline --features tls-buffered --lib tls > /home/anvil/test-buf.out 2>&1; echo "gate_test_tls_buffered=$?"
   grep -E '^test result|FAILED|panicked' /home/anvil/test-buf.out | head -20
-  grep -E 'tls_run|registered_pool|tls_send_zc_registered|registered_send_pool|huge_page_send_pool|send_pool_registration|probe:' /home/anvil/test.out | head -20
+  grep -E 'tls_run|registered_pool|tls_send_zc_registered|registered_send_pool|huge_page_send_pool|send_pool_registration|short_fixed_tls_run|probe:' /home/anvil/test.out | head -20
   cargo test --locked -q -p ringline --lib -- --nocapture tls_send_zc_registered_registers huge_page_send_pool send_pool_registration 2>&1 | grep -E 'probe:|THP|huge pages|test result'
   [ "{mutations}" = "1" ] || exit 0
   D=ringline/src/backend/uring/driver.rs
@@ -92,6 +92,8 @@ mutate() {
   mutate submit_unfixed $D registered 'match p.zc_fixed_buf {' 'match None::<u16> {'
   # The rest of a short run is resent from plain iovecs.
   mutate resubmit_unfixed $E registered '} else if let Some(buf_index) = self.driver.send_slab.fixed_buf(slab_idx) {' '} else if let Some(buf_index) = None::<u16> {'
+  # The same, seen by the kernel short-send test alone.
+  mutate resubmit_unfixed_kernel $E short_fixed_tls_run '} else if let Some(buf_index) = self.driver.send_slab.fixed_buf(slab_idx) {' '} else if let Some(buf_index) = None::<u16> {'
   # The pool is not advised MADV_NOHUGEPAGE before it is registered.
   mutate no_advice $P registered 'len.next_multiple_of(page),' '0,'
   # The pool is registered but runs never name it.
@@ -116,7 +118,7 @@ for gate in gate_backend gate_fmt gate_clippy_uring gate_clippy_mio gate_clippy_
   if grep -q "^${gate}=0" verify.log; then echo "ok   ${gate}"; else echo "FAIL ${gate}: $(grep -oE "^${gate}=.*" verify.log | head -1)"; fail=1; fi
 done
 [ "{mutations}" = "1" ] || exit $fail
-for m in submit_unfixed resubmit_unfixed no_advice never_named decide_keeps huge_unaligned always_zc; do
+for m in submit_unfixed resubmit_unfixed resubmit_unfixed_kernel no_advice never_named decide_keeps huge_unaligned always_zc; do
   v=$(grep -oE "^mutation_${m}=.*" verify.log | head -1 | cut -d= -f2)
   if [ -n "$v" ] && [ "$v" != "0" ] && [ "$v" != "anchor" ]; then echo "ok   mutation_${m} caught ($v)"; else echo "FAIL mutation_${m} not caught ($v)"; fail=1; fi
 done
