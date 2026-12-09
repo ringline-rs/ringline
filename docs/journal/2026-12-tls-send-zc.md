@@ -239,7 +239,7 @@ and the 4 MiB pool question are answered.
   pages it wrote into (125 µs/req). Pinning the pages costs 56 µs/req.
 - Against main's send path: +12.7% req/s at 64 KiB, +35.3% at 1 MiB,
   +32.9% at 4 MiB, with kcyc/req -11.3%, -14.3% and -21.8% (4 runs a side,
-  floor under 1.5% at 1 MiB).
+  spreads at most 1.8% at 1 MiB).
 - Against tokio-rustls, the gap this work started from (tokio +14%, +32%
   and +36% req/s at main) is closed: zero-copy is within the floor at 64 KiB
   and 4 MiB and 2.7% ahead at 1 MiB.
