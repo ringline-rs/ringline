@@ -93,10 +93,7 @@ impl<'a> DriverCtx<'a> {
     /// on a Unix socket with `EOPNOTSUPP`, so its guard sends go out as plain
     /// `sendmsg`s (#829).
     pub(crate) fn conn_is_unix(&self, conn_index: u32) -> bool {
-        self.core
-            .connections
-            .get(conn_index)
-            .is_some_and(|c| matches!(c.peer_addr, Some(crate::connection::PeerAddr::Unix(_))))
+        crate::backend::uring::driver::conn_is_unix(self.core.connections.get(conn_index))
     }
 
     /// Encrypt a TLS send into pool-backed sends, taking the slots its
@@ -318,6 +315,7 @@ impl<'a> DriverCtx<'a> {
                 self.send_slab
                     .zero_copy_over_cap(conn_index, generation, self.zero_copy_hold_cap)
             },
+            || self.core.send_copy_pool.over_half_used(),
         );
         let pushed = crate::backend::uring::driver::submit_coalesced_run(
             crate::backend::uring::driver::RunParts {

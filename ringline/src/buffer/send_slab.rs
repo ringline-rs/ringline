@@ -336,6 +336,14 @@ impl InFlightSendSlab {
         self.entries[idx as usize].plain_msg = true;
     }
 
+    /// Whether entry `idx` is a coalesced run of pool slots with no guards:
+    /// its bytes are in the `SendCopyPool`, so a plain `sendmsg` of its
+    /// iovecs sends them in one call.
+    pub fn is_pool_run(&self, idx: u16) -> bool {
+        let entry = &self.entries[idx as usize];
+        entry.pool_slot_count > 0 && entry.guard_count == 0
+    }
+
     /// Whether entry `idx` is sent with a plain `sendmsg`
     /// ([`set_plain_msg`](Self::set_plain_msg)).
     pub fn plain_msg(&self, idx: u16) -> bool {

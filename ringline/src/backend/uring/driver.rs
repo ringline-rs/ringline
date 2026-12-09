@@ -761,8 +761,7 @@ pub(crate) struct Driver {
     /// `ConfigBuilder::zero_copy_hold_cap`.
     pub(crate) zero_copy_hold_cap: usize,
     /// The smallest coalesced run of TLS ciphertext sent as `SENDMSG_ZC`; 0
-    /// when off. `ConfigBuilder::tls_send_zc_threshold`, or the experiment
-    /// override `RINGLINE_EXP_TLS_ZC` (RINGLINE-62).
+    /// when off. `ConfigBuilder::tls_send_zc_threshold` (RINGLINE-62).
     pub(crate) tls_send_zc_threshold: u32,
     /// Per-connection: a `forward_recv_buf` of the whole accumulator has
     /// queued a send.
@@ -1316,10 +1315,7 @@ impl Driver {
             forward_zc_held: vec![None; config.max_connections as usize],
             forward_hold_cap: config.forward_hold_cap,
             zero_copy_hold_cap: config.zero_copy_hold_cap,
-            tls_send_zc_threshold: std::env::var("RINGLINE_EXP_TLS_ZC")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(config.tls_send_zc_threshold),
+            tls_send_zc_threshold: config.tls_send_zc_threshold,
             forwards_recv_buf: vec![false; config.max_connections as usize],
             forward_recv_held: vec![false; config.max_connections as usize],
             forward_recv_held_conns: Vec::new(),
@@ -2235,10 +2231,7 @@ impl Driver {
         }
         self.fail_send_ids(settles, had_queue);
         self.disarm_close_notify_deadline(conn_index);
-        let tcp = !self
-            .connections
-            .get(conn_index)
-            .is_some_and(|c| matches!(c.peer_addr, Some(crate::connection::PeerAddr::Unix(_))));
+        let tcp = !self.conn_peer_is_unix(conn_index);
         let state = &mut self.send_queues[ci];
         if state.shutdown_inflight {
             // An open connection has no close pending yet; the `Shutdown`'s
@@ -2381,6 +2374,12 @@ impl Driver {
     /// [`submit_next_queued`](Self::submit_next_queued) without clearing the
     /// finished send's wait state, for `drain_send_retries`, which re-pushes
     /// a parked head and has no finished send.
+    /// Whether the connection is Unix-domain. The kernel refuses `SENDMSG_ZC`
+    /// on a Unix socket with `EOPNOTSUPP` (#829).
+    pub(crate) fn conn_peer_is_unix(&self, conn_index: u32) -> bool {
+        conn_is_unix(self.connections.get(conn_index))
+    }
+
     pub(crate) fn submit_next_queued_inner(&mut self, conn_index: u32) -> bool {
         let ci = conn_index as usize;
 
@@ -2388,13 +2387,12 @@ impl Driver {
         let zc_min = tls_zc_min(
             self.tls_send_zc_threshold,
             self.tls_table.as_ref().is_some_and(|t| t.has(conn_index)),
-            self.connections
-                .get(conn_index)
-                .is_some_and(|c| matches!(c.peer_addr, Some(crate::connection::PeerAddr::Unix(_)))),
+            self.conn_peer_is_unix(conn_index),
             || {
                 self.send_slab
                     .zero_copy_over_cap(conn_index, generation, self.zero_copy_hold_cap)
             },
+            || self.send_copy_pool.over_half_used(),
         );
         if let Some(pushed) = submit_coalesced_run(
             RunParts {
@@ -4041,19 +4039,29 @@ pub(crate) struct RunParts<'a> {
     pub(crate) zc_min: u32,
 }
 
+/// Whether a connection's peer is a Unix-domain socket. The one test every
+/// path that picks `SENDMSG_ZC` uses.
+pub(crate) fn conn_is_unix(c: Option<&crate::connection::ConnectionState>) -> bool {
+    c.is_some_and(|c| matches!(c.peer_addr, Some(crate::connection::PeerAddr::Unix(_))))
+}
+
 /// The `zc_min` of a run on a connection (`RunParts::zc_min`): the TLS
 /// zero-copy threshold for a TLS connection that is not Unix-domain and is
 /// not at `zero_copy_hold_cap`, and 0 otherwise. A Unix socket refuses
 /// `SENDMSG_ZC` (#829). At the cap a run goes out as a copying `sendmsg`,
 /// whose entry is released at its CQE, since the ciphertext is already in
-/// the pool and nothing needs refusing.
+/// the pool and nothing needs refusing. A run also goes out copying while
+/// the `SendCopyPool` has fewer than half its slots free (`pool_over_half`),
+/// so zero-copy runs awaiting notifications cannot take the pool from the
+/// worker's other sends.
 pub(crate) fn tls_zc_min(
     threshold: u32,
     is_tls: bool,
     is_unix: bool,
     over_cap: impl FnOnce() -> bool,
+    pool_over_half: impl FnOnce() -> bool,
 ) -> u32 {
-    if threshold == 0 || !is_tls || is_unix || over_cap() {
+    if threshold == 0 || !is_tls || is_unix || over_cap() || pool_over_half() {
         0
     } else {
         threshold

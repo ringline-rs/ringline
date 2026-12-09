@@ -3666,11 +3666,24 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             if !self.driver.send_slab.plain_msg(slab_idx) {
                 metrics::POOL.increment(metrics::pool::SEND_ZC_ENOMEM);
             }
-            self.driver.send_slab.set_plain_send(slab_idx);
-            if self
-                .submit_slab_drain(OpTag::SendMsgZcDrain, conn_index, slab_idx)
-                .is_err()
+            // A coalesced run of TLS ciphertext (RINGLINE-62) is sent with
+            // one copying `sendmsg` of its remaining iovecs, the path of a
+            // Unix-domain connection (#829): one send and no per-slot wait
+            // for room. Other entries, and an entry whose plain `sendmsg`
+            // already failed with `ENOMEM`, go through plain `send`s.
+            let resubmitted = if self.driver.send_slab.is_pool_run(slab_idx)
+                && !self.driver.send_slab.plain_msg(slab_idx)
             {
+                self.driver.send_slab.set_plain_msg(slab_idx);
+                let msg_ptr = self.driver.send_slab.msghdr_ptr(slab_idx);
+                self.driver
+                    .ring
+                    .submit_send_msg(conn_index, msg_ptr, slab_idx)
+            } else {
+                self.driver.send_slab.set_plain_send(slab_idx);
+                self.submit_slab_drain(OpTag::SendMsgZcDrain, conn_index, slab_idx)
+            };
+            if resubmitted.is_err() {
                 // SQ full: retry next tick (`drain_resubmit_retries`), as for
                 // a partial. Until it goes, a `writable` future counts it as
                 // queued.
@@ -15976,6 +15989,119 @@ mod tests {
             .handle_shutdown_cqe(pushed.raw(), total as i32, ZC_F_MORE);
         assert!(el.driver.send_slab.in_use(slab_idx));
         el.driver.handle_shutdown_cqe(pushed.raw(), 0, ZC_F_NOTIF);
+        assert!(!el.driver.send_slab.in_use(slab_idx));
+        assert_eq!(el.driver.send_copy_pool.free_count(), free_before);
+    }
+
+    /// A run goes out copying while the pool has fewer than half its slots
+    /// free, so zero-copy runs awaiting notifications cannot take the pool,
+    /// and goes zero-copy again once notifications return slots.
+    #[test]
+    fn a_tls_run_is_copied_while_the_pool_is_over_half_used() {
+        let mut el = tls_zc_test_loop(1);
+        let (_conn_index, token, _peer) = tls_zc_conn(&mut el);
+        let owner = crate::buffer::send_copy::SlotOwner::NONE;
+        // 32 slots; a three-slot run leaves 29 free, so hold 14 to leave 15.
+        let hoard: Vec<u16> = (0..14)
+            .map(|_| {
+                el.driver
+                    .send_copy_pool
+                    .copy_in(owner, &[0u8; 8])
+                    .expect("a free slot")
+                    .0
+            })
+            .collect();
+        let _a = admit_tls_send(&mut el, token, b'g', ZC_PLAINTEXT);
+        let first = UserData(el.driver.ring.last_pushed.as_ref().unwrap().user_data);
+        assert_eq!(
+            first.tag(),
+            Some(OpTag::SendMsgCoalesced),
+            "15 of 32 slots free after the run: sent copying"
+        );
+        let total = el.driver.send_slab.total_len(first.payload() as u16);
+        el.test_dispatch_cqe(first.raw(), total as i32, 0);
+        for slot in hoard {
+            el.driver.send_copy_pool.release(slot);
+        }
+        let _b = admit_tls_send(&mut el, token, b'h', ZC_PLAINTEXT);
+        let second = UserData(el.driver.ring.last_pushed.as_ref().unwrap().user_data);
+        assert_eq!(
+            second.tag(),
+            Some(OpTag::SendMsgZc),
+            "the slots are back, so the next run is zero-copy"
+        );
+    }
+
+    /// The path that submits a queued run (`Driver::submit_next_queued`)
+    /// also sends a Unix-domain connection's run copying.
+    #[test]
+    fn a_queued_tls_run_on_a_unix_connection_is_copied() {
+        let mut el = tls_zc_test_loop(1);
+        let (conn_index, token, _peer) = tls_zc_conn(&mut el);
+        el.driver.connections.get_mut(conn_index).unwrap().peer_addr =
+            Some(crate::connection::PeerAddr::Unix("/tmp/rl62".into()));
+        el.driver.send_queues[conn_index as usize].in_flight = true;
+        let _a = admit_tls_send(&mut el, token, b'a', ZC_PLAINTEXT);
+        let _b = admit_tls_send(&mut el, token, b'b', ZC_PLAINTEXT);
+        assert!(el.driver.submit_next_queued(conn_index));
+        assert_eq!(
+            UserData(el.driver.ring.last_pushed.as_ref().unwrap().user_data).tag(),
+            Some(OpTag::SendMsgCoalesced)
+        );
+    }
+
+    /// `-ENOMEM` on a zero-copy TLS run (with `F_MORE`, as the kernel can
+    /// post it) sends the rest with one copying `sendmsg`, settles both sends
+    /// in order, and frees all six slots once the notification lands.
+    #[test]
+    fn a_zero_copy_tls_run_refused_with_enomem_is_sent_with_one_copying_sendmsg() {
+        let mut el = tls_zc_test_loop(1);
+        let (conn_index, token, _peer) = tls_zc_conn(&mut el);
+        let free_before = el.driver.send_copy_pool.free_count();
+        el.driver.send_queues[conn_index as usize].in_flight = true;
+        let first = admit_tls_send(&mut el, token, b'a', ZC_PLAINTEXT);
+        let second = admit_tls_send(&mut el, token, b'b', ZC_PLAINTEXT);
+        assert!(el.driver.submit_next_queued(conn_index));
+        let pushed = UserData(el.driver.ring.last_pushed.as_ref().unwrap().user_data);
+        assert_eq!(pushed.tag(), Some(OpTag::SendMsgZc));
+        let slab_idx = pushed.payload() as u16;
+        let total = el.driver.send_slab.total_len(slab_idx);
+        let enomem_before = metrics::POOL
+            .value(metrics::pool::SEND_ZC_ENOMEM)
+            .unwrap_or(0);
+
+        el.test_dispatch_cqe(pushed.raw(), -libc::ENOMEM, ZC_F_MORE);
+        assert!(
+            matches!(
+                last_pushed_op(&el),
+                crate::backend::uring::sqe::Op::SendMsg { .. }
+            ),
+            "one plain sendmsg of the whole run"
+        );
+        assert!(
+            metrics::POOL
+                .value(metrics::pool::SEND_ZC_ENOMEM)
+                .unwrap_or(0)
+                > enomem_before
+        );
+        assert!(!el.driver.send_queues[conn_index as usize].room_waited);
+
+        el.test_dispatch_cqe(pushed.raw(), total as i32, 0);
+        el.drain_settled_sends();
+        assert_eq!(
+            el.executor.take_send_result(first).unwrap().unwrap(),
+            ZC_PLAINTEXT as u32
+        );
+        assert_eq!(
+            el.executor.take_send_result(second).unwrap().unwrap(),
+            ZC_PLAINTEXT as u32
+        );
+        assert!(
+            el.driver.send_slab.in_use(slab_idx),
+            "the notification of the refused attempt is still owed"
+        );
+        assert_eq!(free_before - el.driver.send_copy_pool.free_count(), 6);
+        el.test_dispatch_cqe(pushed.raw(), 0, ZC_F_NOTIF);
         assert!(!el.driver.send_slab.in_use(slab_idx));
         assert_eq!(el.driver.send_copy_pool.free_count(), free_before);
     }
