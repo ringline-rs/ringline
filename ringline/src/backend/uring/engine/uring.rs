@@ -2271,3 +2271,45 @@ mod completion_pending_tests {
         assert!(e.completion_pending());
     }
 }
+
+#[cfg(test)]
+mod sparse_table_limit_tests {
+    use super::*;
+    use crate::config::{ConfigBuilder, MAX_REGISTERED_BUFFERS};
+    use std::time::Duration;
+
+    fn fresh_engine() -> UringEngine {
+        let config = ConfigBuilder::new()
+            .workers(1)
+            .build()
+            .expect("valid config");
+        // Up to 5 s for earlier rings' memlock charge to be released (#589).
+        for _ in 0..50 {
+            match UringEngine::setup(&config) {
+                Err(e) if is_memlock_enomem(&e) => std::thread::sleep(Duration::from_millis(100)),
+                result => return result.expect("ring"),
+            }
+        }
+        UringEngine::setup(&config).expect("ring")
+    }
+
+    /// The kernel accepts a sparse fixed-buffer table of 16384 slots and
+    /// refuses 16385 with `EINVAL`. `MAX_REGISTERED_BUFFERS` and the
+    /// `max_registered_regions` validation rest on this measurement.
+    #[test]
+    fn sparse_buffer_table_limit_is_16384() {
+        let max = u32::from(MAX_REGISTERED_BUFFERS);
+        let ok = fresh_engine();
+        ok.ring
+            .submitter()
+            .register_buffers_sparse(max)
+            .expect("16384 slots register");
+        let over = fresh_engine();
+        let err = over
+            .ring
+            .submitter()
+            .register_buffers_sparse(max + 1)
+            .expect_err("16385 slots are refused");
+        assert_eq!(err.raw_os_error(), Some(libc::EINVAL), "{err}");
+    }
+}

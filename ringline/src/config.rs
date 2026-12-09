@@ -79,6 +79,12 @@ impl TestFault {
 /// The largest `sq_entries` Linux accepts (`IORING_MAX_ENTRIES`).
 const MAX_SQ_ENTRIES: u32 = 32768;
 
+/// The most slots a sparse fixed-buffer table can have. The kernel refuses a
+/// larger table with `EINVAL`; the io_uring test
+/// `sparse_buffer_table_limit_is_16384` in `backend/uring/engine/uring.rs`
+/// registers 16384 and 16385 slots to confirm it.
+pub(crate) const MAX_REGISTERED_BUFFERS: u16 = 16384;
+
 /// The largest `cq_entries` Linux accepts (`IORING_MAX_CQ_ENTRIES`), and the
 /// default.
 pub(crate) const MAX_CQ_ENTRIES: u32 = 65536;
@@ -652,8 +658,8 @@ impl Config {
     /// a non-zero `tls_send_zc_threshold`, `fixed_buffer_sends` on, and TLS
     /// configured (`tls` or `tls_client`); a plaintext runtime registers no
     /// pool.
-    /// `max_registered_regions` must be below `u16::MAX`, which leaves the
-    /// slot past them for the pool. Launch clears `tls_send_zc_registered`
+    /// `max_registered_regions` must be below 16384, the most slots a
+    /// fixed-buffer table has, which leaves the slot past them for the pool. Launch clears `tls_send_zc_registered`
     /// when the probe did not pass a fixed `SENDMSG_ZC` for the pool's kind
     /// of memory, so this is then false too.
     #[cfg_attr(not(any(has_io_uring, test)), allow(dead_code))]
@@ -663,7 +669,7 @@ impl Config {
             && self.tls_send_zc_threshold != 0
             && self.fixed_buffer_sends
             && (self.tls.is_some() || self.tls_client.is_some())
-            && self.max_registered_regions < u16::MAX
+            && self.max_registered_regions < MAX_REGISTERED_BUFFERS
     }
 
     /// Whether the registered send pool is mapped on huge pages. See
@@ -848,6 +854,12 @@ impl Config {
             return Err(crate::error::Error::RingSetup(
                 "standalone_task_capacity must be < 2^31".into(),
             ));
+        }
+        if self.max_registered_regions > MAX_REGISTERED_BUFFERS {
+            return Err(crate::error::Error::RingSetup(format!(
+                "max_registered_regions ({}) exceeds the kernel's limit of {} registered-buffer slots",
+                self.max_registered_regions, MAX_REGISTERED_BUFFERS,
+            )));
         }
         if self.registered_regions.len() > self.max_registered_regions as usize {
             return Err(crate::error::Error::RingSetup(format!(
@@ -1565,7 +1577,7 @@ impl ConfigBuilder {
     /// Takes effect only with a non-zero `tls_send_zc_threshold`,
     /// [`fixed_buffer_sends`](Self::fixed_buffer_sends) on, and
     /// [`max_registered_regions`](Self::max_registered_regions) below
-    /// `u16::MAX`, since the pool takes the slot past the regions'. Launch
+    /// 16384, since the pool takes the slot past the regions'. Launch
     /// runs the fixed-buffer send probe before it checks `RLIMIT_MEMLOCK`.
     /// When the probe did not pass a fixed `SENDMSG_ZC` for the pool's kind
     /// of memory (base pages, or huge pages with
@@ -1957,7 +1969,13 @@ impl ConfigBuilder {
     }
 
     /// Set the maximum number of fixed-buffer slots to reserve. Must be
-    /// `>= registered_regions.len()`. Default: 64.
+    /// `>= registered_regions.len()` and at most 16384, the most slots the
+    /// kernel's registered-buffer table has; `build()` refuses a larger value.
+    /// The registered send pool
+    /// ([`tls_send_zc_registered`](Self::tls_send_zc_registered)) uses one
+    /// more slot, so it is registered only when this is below 16384. The
+    /// io_uring test `sparse_buffer_table_limit_is_16384` registers 16384
+    /// slots (accepted) and 16385 (`EINVAL`). Default: 64.
     pub fn max_registered_regions(mut self, n: u16) -> Self {
         self.config.max_registered_regions = n;
         self
@@ -2294,6 +2312,35 @@ mod tests {
         assert_eq!(client.registers_send_pool(), cfg!(has_io_uring));
         let server = base().tls(tls_server_config(None)).build().unwrap();
         assert_eq!(server.registers_send_pool(), cfg!(has_io_uring));
+    }
+
+    #[test]
+    fn max_registered_regions_is_bounded_by_the_kernel_table() {
+        assert!(
+            ConfigBuilder::new()
+                .max_registered_regions(16384)
+                .build()
+                .is_ok()
+        );
+        let err = ConfigBuilder::new()
+            .max_registered_regions(16385)
+            .build()
+            .err()
+            .expect("16385 is refused")
+            .to_string();
+        assert!(err.contains("max_registered_regions (16385)"), "{err}");
+        assert!(err.contains("16384"), "{err}");
+        let tls = |n| {
+            ConfigBuilder::new()
+                .tls_send_zc_threshold(65536)
+                .tls_send_zc_registered(true)
+                .tls(tls_server_config(None))
+                .max_registered_regions(n)
+                .build()
+                .unwrap()
+        };
+        assert!(!tls(16384).registers_send_pool());
+        assert_eq!(tls(16383).registers_send_pool(), cfg!(has_io_uring));
     }
 
     /// A TLS server config with `max_fragment_size` pinned, for the slot-size

@@ -2025,6 +2025,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- A `max_registered_regions` above 16384, the most slots the kernel's
+  registered-buffer table has, is refused by `build()` instead of failing
+  every worker's ring setup with `EINVAL`. `registers_send_pool` now needs
+  `max_registered_regions` below 16384 in place of below 65535.
+
 - On both backends, a reset (`ECONNRESET`) that arrived on a TLS connection
   whose task had not yet read all the decrypted plaintext closed the
   connection with that plaintext unread. Now the read half ends with the error and the
