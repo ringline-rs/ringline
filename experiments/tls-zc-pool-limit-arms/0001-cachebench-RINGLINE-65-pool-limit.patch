@@ -1,8 +1,8 @@
 From 672d95a531f3f04be534d2a29465d1564b428c5c Mon Sep 17 00:00:00 2001
 From: Brian Martin <brayniac@gmail.com>
 Date: Wed, 9 Dec 2026 07:16:06 -0800
-Subject: [PATCH] cachebench: RINGLINE-65 zero-copy pool limit arm parameter
- and tls_zc_pool counters; pin ringline 650c76ac
+Subject: [PATCH 1/2] cachebench: RINGLINE-65 zero-copy pool limit arm
+ parameter and tls_zc_pool counters; pin ringline 650c76ac
 
 ---
  cachebench/Cargo.lock                  |  2 +-
@@ -216,6 +216,45 @@ index 9e7d471..8582275 100644
              );
              std::thread::sleep(std::time::Duration::from_secs(1));
          }
+-- 
+2.54.0 (Apple Git-157)
+
+
+From d23fe9c89743b1081f4a0ee0226264354009c4c1 Mon Sep 17 00:00:00 2001
+From: Brian Martin <brayniac@gmail.com>
+Date: Wed, 9 Dec 2026 11:26:37 -0800
+Subject: [PATCH 2/2] cachebench: pin ringline 7fc2bb94 (RINGLINE-65: bind_tls
+ listeners register the send pool)
+
+---
+ cachebench/rack/pins                  | 2 +-
+ cachebench/server-ringline/Cargo.toml | 2 +-
+ 2 files changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/cachebench/rack/pins b/cachebench/rack/pins
+index 36615b1..4d88cce 100644
+--- a/cachebench/rack/pins
++++ b/cachebench/rack/pins
+@@ -5,7 +5,7 @@
+ # repository it is published in. lthiery/rustls is the rustls fork that
+ # tokio-multiring's TlsStream needs (branch output-buffer, which is rebased,
+ # so it is packed here rather than fetched by cargo).
+-brayniac/ringline   650c76ac9952d91711f923a0ef6e5c5a69e126d5  https://github.com/ringline-rs/ringline
++brayniac/ringline   7fc2bb94e32093e2abea7fecaf2bda80cccf81a5  https://github.com/ringline-rs/ringline
+ tokio-multiring     baa18dc3a2547478317b7db6863779e7bd4e96ad  https://github.com/tokio-multiring/tokio-multiring
+ lthiery/rustls      7a60a6d80a4c9ee49e9935b2182d7edf70eff563  https://github.com/lthiery/rustls
+ brayniac/crucible   e5b2ccffe7f43af263325a171aad90443bf7a7a9  https://github.com/brayniac/crucible
+diff --git a/cachebench/server-ringline/Cargo.toml b/cachebench/server-ringline/Cargo.toml
+index a81b69d..77db226 100644
+--- a/cachebench/server-ringline/Cargo.toml
++++ b/cachebench/server-ringline/Cargo.toml
+@@ -38,5 +38,5 @@ tls-send-zc-huge = ["tls-send-zc-fixed", "dep:log"]
+ # Also set ConfigBuilder::tls_send_zc_pool_limit from
+ # RINGLINE_EXP_TLS_ZC_POOL_LIMIT (pool-used | zero-copy-held), and log the
+ # metrics::TLS_ZC_POOL counters on the counter line. Needs ringline
+-# RINGLINE-65 (fba24893 or later).
++# RINGLINE-65 (7fc2bb94 or later).
+ tls-send-zc-limit = ["tls-send-zc-huge"]
 -- 
 2.54.0 (Apple Git-157)
 
