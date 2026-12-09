@@ -39,7 +39,15 @@ impl DriverLaunch for Driver {
             return;
         }
         reserve_probe_memlock(config, workers);
-        // Before the workers start, so they read the result.
+        // Before the workers start, so they read the result. A worker that
+        // registers its send pool reads it for the pool's region.
+        if config.registers_send_pool() {
+            let results = super::fixed_send::probe_once();
+            log::debug!(
+                "TLS zero-copy runs from the registered send pool: regions in base pages: {:?}",
+                results.base
+            );
+        }
         if !config.registered_regions.is_empty() {
             let results = super::fixed_send::probe_once();
             let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap_or_default();
@@ -297,6 +305,9 @@ pub(crate) fn ensure_memlock_limit(
                     " each registering {} region(s)",
                     config.registered_regions.len()
                 ));
+            }
+            if config.registers_send_pool() {
+                what.push_str(" each registering its send pool (tls_send_zc_registered)");
             }
             let mut message = describe_memlock_shortfall(required, &limit, &what);
             match stop {

@@ -477,6 +477,22 @@ impl Ring {
         Ok(())
     }
 
+    /// Submit a SendMsgZc operation whose iovecs all lie inside registered
+    /// buffer `buf_index` (`IORING_RECVSEND_FIXED_BUF`, Linux 6.15), tagged
+    /// as [`submit_send_msg_zc`](Self::submit_send_msg_zc) is, so its
+    /// completion is handled the same way.
+    pub fn submit_send_msg_zc_fixed(
+        &mut self,
+        conn_index: u32,
+        msg: *const libc::msghdr,
+        buf_index: u16,
+        slab_idx: u16,
+    ) -> io::Result<()> {
+        let user_data = UserData::encode(OpTag::SendMsgZc, conn_index, slab_idx as u32);
+        let entry = Sqe::send_msg_zc_fixed(conn_index, msg, buf_index, user_data.raw());
+        unsafe { self.push_sqe(&entry) }
+    }
+
     /// Submit a coalesced copy send (plaintext or TLS ciphertext): one plain
     /// (non-ZC) `sendmsg` whose
     /// iovecs gather several queued sends. The slab index is in the payload.

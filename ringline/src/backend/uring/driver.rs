@@ -763,6 +763,11 @@ pub(crate) struct Driver {
     /// The smallest coalesced run of TLS ciphertext sent as `SENDMSG_ZC`; 0
     /// when off. `ConfigBuilder::tls_send_zc_threshold` (RINGLINE-62).
     pub(crate) tls_send_zc_threshold: u32,
+    /// The registered buffer that holds the send pool, when TLS zero-copy
+    /// runs name it (`ConfigBuilder::tls_send_zc_registered`, RINGLINE-64):
+    /// the pool is registered and the probe passed a fixed `SENDMSG_ZC` for
+    /// a region of its kind. `None` sends runs from plain iovecs.
+    pub(crate) tls_zc_fixed_buf: Option<u16>,
     /// Per-connection: a `forward_recv_buf` of the whole accumulator has
     /// queued a send.
     pub(crate) forwards_recv_buf: Vec<bool>,
@@ -1193,8 +1198,38 @@ impl Driver {
         config.validate()?;
         let mut ring = Ring::setup(config)?;
 
-        let fixed_buffers =
+        let mut fixed_buffers =
             FixedBufferRegistry::new(&config.registered_regions, config.max_registered_regions);
+
+        let mut send_copy_pool =
+            SendCopyPool::new(config.send_copy_count, config.send_copy_slot_size);
+        // With `tls_send_zc_registered`, the pool takes one registered buffer
+        // past the regions' slots, advised `MADV_NOHUGEPAGE` before anything
+        // touches it, so smaps shows it in base pages (RINGLINE-64). Runs name
+        // it only when the probe passed a fixed `SENDMSG_ZC` for its kind.
+        let mut tls_zc_fixed_buf = None;
+        if config.registers_send_pool() && config.max_registered_regions < u16::MAX {
+            let mut region = send_copy_pool.registration_region();
+            if config.prefault_buffers {
+                send_copy_pool.prefault();
+            }
+            region.base_pages = crate::backend::uring::fixed_send::in_base_pages(&region);
+            let slot = fixed_buffers.push_send_pool(&region);
+            let modes = crate::backend::uring::fixed_send::allowed().for_region(region.base_pages);
+            if modes.multi {
+                tls_zc_fixed_buf = Some(slot);
+            } else {
+                log::debug!(
+                    "send pool registered (base pages: {}), but the probe did not pass a \
+                     fixed SENDMSG_ZC for it: TLS zero-copy runs are sent from plain iovecs",
+                    region.base_pages
+                );
+            }
+        } else if config.prefault_buffers {
+            send_copy_pool.prefault();
+        } else {
+            send_copy_pool.no_huge_pages();
+        }
 
         let udp_count = config.udp_bind.len() as u32;
         let udp_provided_bufs = (0..udp_count)
@@ -1221,13 +1256,6 @@ impl Driver {
         }
 
         let connections = ConnectionTable::new(config.max_connections);
-        let mut send_copy_pool =
-            SendCopyPool::new(config.send_copy_count, config.send_copy_slot_size);
-        if config.prefault_buffers {
-            send_copy_pool.prefault();
-        } else {
-            send_copy_pool.no_huge_pages();
-        }
         if config.send_admission_order.lets_pass() {
             send_copy_pool.track_passing();
         }
@@ -1316,6 +1344,7 @@ impl Driver {
             forward_hold_cap: config.forward_hold_cap,
             zero_copy_hold_cap: config.zero_copy_hold_cap,
             tls_send_zc_threshold: config.tls_send_zc_threshold,
+            tls_zc_fixed_buf,
             forwards_recv_buf: vec![false; config.max_connections as usize],
             forward_recv_held: vec![false; config.max_connections as usize],
             forward_recv_held_conns: Vec::new(),
@@ -1533,6 +1562,7 @@ impl Driver {
             fixed_buffer_sends,
             zero_copy_hold_cap: self.zero_copy_hold_cap,
             tls_send_zc_threshold: self.tls_send_zc_threshold,
+            tls_zc_fixed_buf: self.tls_zc_fixed_buf,
             connect_deadlines: &mut self.connect_deadlines,
             connect_retries: &mut self.connect_retries,
             close_notify_armed: &mut self.close_notify_armed,
@@ -2402,6 +2432,7 @@ impl Driver {
                 send_queues: &mut self.send_queues,
                 pending_send_retries: &mut self.pending_send_retries,
                 zc_min,
+                zc_fixed_buf: self.tls_zc_fixed_buf,
             },
             conn_index,
             generation,
@@ -4037,6 +4068,9 @@ pub(crate) struct RunParts<'a> {
     /// The smallest run sent as `SENDMSG_ZC` on this connection; 0 sends
     /// every run with a copying `sendmsg`. From [`tls_zc_min`].
     pub(crate) zc_min: u32,
+    /// The registered buffer holding the send pool, which a zero-copy run
+    /// names (`Driver::tls_zc_fixed_buf`); `None` sends it from plain iovecs.
+    pub(crate) zc_fixed_buf: Option<u16>,
 }
 
 /// Whether a connection's peer is a Unix-domain socket. The one test every
@@ -4163,7 +4197,18 @@ pub(crate) fn submit_coalesced_run(
         ) {
             let zero_copy = p.zc_min != 0 && total >= p.zc_min;
             let pushed = if zero_copy {
-                p.ring.submit_send_msg_zc(conn_index, msg_ptr, slab_idx)
+                match p.zc_fixed_buf {
+                    // Every iovec is a pool slot, inside the pool's buffer, so
+                    // the kernel takes the pages from the registration. The
+                    // entry records the buffer so a short send's rest is
+                    // resent naming it (`resubmit_send`).
+                    Some(buf_index) => {
+                        p.send_slab.set_fixed_buf(slab_idx, buf_index);
+                        p.ring
+                            .submit_send_msg_zc_fixed(conn_index, msg_ptr, buf_index, slab_idx)
+                    }
+                    None => p.ring.submit_send_msg_zc(conn_index, msg_ptr, slab_idx),
+                }
             } else {
                 p.ring
                     .submit_send_msg_coalesced(conn_index, msg_ptr, slab_idx)
@@ -4172,6 +4217,9 @@ pub(crate) fn submit_coalesced_run(
                 Ok(()) => {
                     if zero_copy {
                         crate::metrics::RING.increment(crate::metrics::ring::TLS_SEND_ZC);
+                        if p.zc_fixed_buf.is_some() {
+                            crate::metrics::RING.increment(crate::metrics::ring::TLS_SEND_ZC_FIXED);
+                        }
                     }
                     // Pushed: the slab entry now owns the run's pool
                     // slots (released by the coalesced completion).

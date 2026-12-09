@@ -62,6 +62,9 @@ struct EchoCfg {
     tls: bool,
     /// Smallest coalesced TLS run sent with `SENDMSG_ZC`; 0 is off.
     tls_send_zc_threshold: u32,
+    /// Send those runs from the registered send pool (fixed-buffer
+    /// `SENDMSG_ZC`, Linux 6.15+).
+    tls_send_zc_registered: bool,
     /// Event-loop tick interval, microseconds.
     tick_timeout_us: u64,
     /// Simulated per-request application work, microseconds.
@@ -88,6 +91,13 @@ struct SqpollArgs {
 struct RegionArgs {
     pages: RegionPages,
     parts: usize,
+}
+
+/// A switch given as `on` or `off`, so a spec names the arm it runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum OnOff {
+    On,
+    Off,
 }
 
 /// What memory backs the `--registered-region` reply buffer. The fixed-buffer
@@ -289,6 +299,14 @@ struct Args {
     /// 0 sends them with a copying `sendmsg`.
     #[arg(long, default_value_t = 0)]
     tls_send_zc_threshold: u32,
+
+    /// (ringline only, with --tls-send-zc-threshold) `on` registers each
+    /// worker's send pool as a fixed buffer and sends the zero-copy runs as
+    /// a fixed-buffer `SENDMSG_ZC` where the kernel's probe passes it
+    /// (`ConfigBuilder::tls_send_zc_registered`, Linux 6.15+); `off` sends
+    /// them from plain iovecs, which the kernel pins per send.
+    #[arg(long, value_enum, default_value_t = OnOff::Off)]
+    tls_send_zc_registered: OnOff,
 
     /// (ringline only) Event-loop tick interval in microseconds. Exposed to
     /// tell a stall that is waiting for the periodic tick from one that is
@@ -642,6 +660,7 @@ fn main() {
             accept_mode: args.accept_mode,
             tls: args.tls,
             tls_send_zc_threshold: args.tls_send_zc_threshold,
+            tls_send_zc_registered: args.tls_send_zc_registered == OnOff::On,
             tick_timeout_us: args.tick_timeout_us,
             service_time_us: args.service_time_us,
             admit_limit_ms: args.admit_limit_ms,
@@ -839,6 +858,7 @@ fn run_ringline(cfg: EchoCfg) {
         accept_mode,
         tls,
         tls_send_zc_threshold,
+        tls_send_zc_registered,
         tick_timeout_us,
         service_time_us,
         admit_limit_ms,
@@ -1072,6 +1092,7 @@ fn run_ringline(cfg: EchoCfg) {
         .conn_chunk_size(conn_chunk_size)
         .accept_mode(accept_mode.into())
         .tls_send_zc_threshold(tls_send_zc_threshold)
+        .tls_send_zc_registered(tls_send_zc_registered)
         .tick_timeout_us(tick_timeout_us);
     let staged = match iowq_max_workers {
         Some(n) => staged.iowq_max_workers(n),

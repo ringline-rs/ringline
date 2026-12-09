@@ -2869,6 +2869,13 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                         .ring
                         .submit_send_msg(conn_index, msg_ptr, slab_idx)
                         .is_ok()
+                } else if let Some(buf_index) = self.driver.send_slab.fixed_buf(slab_idx) {
+                    // A zero-copy run from the registered send pool
+                    // (RINGLINE-64): the rest still lies in the pool's buffer.
+                    self.driver
+                        .ring
+                        .submit_send_msg_zc_fixed(conn_index, msg_ptr, buf_index, slab_idx)
+                        .is_ok()
                 } else {
                     self.driver
                         .ring
@@ -16188,8 +16195,16 @@ mod tests {
     /// comes back once the kernel's notifications land.
     #[test]
     fn zero_copy_tls_runs_reach_a_tcp_peer_in_order_and_return_every_slot() {
+        zero_copy_tls_runs_reach_a_tcp_peer(tls_zc_test_loop(1));
+    }
+
+    /// The loopback test of
+    /// `zero_copy_tls_runs_reach_a_tcp_peer_in_order_and_return_every_slot`
+    /// on `el`. A run names the registered send pool when `el` has one
+    /// (`tls_zc_fixed_buf`), so the kernel took the fixed-buffer
+    /// `SENDMSG_ZC` if the records arrive.
+    fn zero_copy_tls_runs_reach_a_tcp_peer(mut el: AsyncEventLoop<NoopHandler>) {
         use std::os::fd::{AsRawFd, OwnedFd};
-        let mut el = tls_zc_test_loop(1);
         let (conn_index, token, mut peer) = tls_zc_conn(&mut el);
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).expect("connect");
@@ -16206,6 +16221,19 @@ mod tests {
             UserData(el.driver.ring.last_pushed.as_ref().unwrap().user_data).tag(),
             Some(OpTag::SendMsgZc)
         );
+        match el.driver.tls_zc_fixed_buf {
+            Some(buf) => assert!(
+                matches!(
+                    last_pushed_op(&el),
+                    crate::backend::uring::sqe::Op::SendMsgZcFixed { buf_index, .. } if buf_index == buf
+                ),
+                "the run names the registered send pool"
+            ),
+            None => assert!(matches!(
+                last_pushed_op(&el),
+                crate::backend::uring::sqe::Op::SendMsgZc { .. }
+            )),
+        }
         let second = admit_tls_send(&mut el, token, b'y', ZC_PLAINTEXT);
         let mut wire = Vec::new();
         let mut buf = vec![0u8; 1 << 16];
@@ -16253,6 +16281,116 @@ mod tests {
         );
         assert_eq!(el.driver.send_slab.free_count(), 8);
         drop(server);
+    }
+
+    /// A loop as `tls_zc_test_loop(1)` that registers its send pool
+    /// (`tls_send_zc_registered`, RINGLINE-64), after the fixed-buffer send
+    /// probe has run, as launch runs it before the workers start.
+    fn tls_zc_registered_test_loop() -> AsyncEventLoop<NoopHandler> {
+        let _ = crate::backend::uring::fixed_send::probe_once();
+        make_test_loop_with_config(
+            test_config_builder()
+                .send_pool(32, 16448)
+                .tls_send_zc_threshold(1)
+                .tls_send_zc_registered(true)
+                .max_registered_regions(4)
+                .build()
+                .expect("valid config"),
+        )
+    }
+
+    /// With `tls_send_zc_registered`, the worker registers its send pool in
+    /// the slot past `max_registered_regions`, in base pages, and runs name
+    /// it exactly when the probe passed a fixed `SENDMSG_ZC` for a region in
+    /// base pages (Linux 6.15 and later). Without the setting nothing is
+    /// added to the table.
+    #[test]
+    fn tls_send_zc_registered_registers_the_send_pool_in_base_pages() {
+        let el = tls_zc_registered_test_loop();
+        let iovecs = el.driver.fixed_buffers.iovecs();
+        assert_eq!(iovecs.len(), 5, "four region slots and the pool's");
+        let pool = iovecs[4];
+        let mid = el.driver.send_copy_pool.backing_mid();
+        assert!(
+            (pool.iov_base as usize) < mid && mid < pool.iov_base as usize + pool.iov_len,
+            "slot 4 is the send pool's memory"
+        );
+        assert_eq!(pool.iov_len, 32 * 16448);
+        if !crate::smaps::small_folios_always() {
+            assert!(
+                el.driver.fixed_buffers.base_pages(4),
+                "the pool was advised MADV_NOHUGEPAGE before it was touched"
+            );
+        }
+        let multi = crate::backend::uring::fixed_send::allowed()
+            .for_region(el.driver.fixed_buffers.base_pages(4))
+            .multi;
+        assert_eq!(el.driver.tls_zc_fixed_buf, multi.then_some(4));
+        eprintln!(
+            "probe: fixed SENDMSG_ZC from the pool {}",
+            if multi { "passes" } else { "does not pass" }
+        );
+
+        let plain = tls_zc_test_loop(1);
+        assert_eq!(plain.driver.fixed_buffers.iovecs().len(), 64);
+        assert_eq!(plain.driver.tls_zc_fixed_buf, None);
+    }
+
+    /// The loopback test with the registered send pool: on a kernel whose
+    /// probe passes a fixed `SENDMSG_ZC` the runs name the pool and the
+    /// kernel sends them; on one where it does not they go out from plain
+    /// iovecs, as without the setting.
+    #[test]
+    fn zero_copy_tls_runs_from_the_registered_pool_reach_a_tcp_peer_in_order() {
+        zero_copy_tls_runs_reach_a_tcp_peer(tls_zc_registered_test_loop());
+    }
+
+    /// A zero-copy run on a worker whose send pool is registered names its
+    /// buffer, and the rest of a short send is resent naming it too. A run
+    /// refused with `ENOMEM` still goes out as a copying `sendmsg`.
+    #[test]
+    fn a_zero_copy_tls_run_names_the_registered_pool_and_resends_its_rest_from_it() {
+        use crate::backend::uring::sqe::Op;
+        let mut el = tls_zc_test_loop(1);
+        // A buffer index the kernel never sees: nothing here is submitted.
+        el.driver.tls_zc_fixed_buf = Some(7);
+        let (conn_index, token, _peer) = tls_zc_conn(&mut el);
+        let fixed_before = metrics::RING
+            .value(metrics::ring::TLS_SEND_ZC_FIXED)
+            .unwrap_or(0);
+        el.driver.send_queues[conn_index as usize].in_flight = true;
+        let first = admit_tls_send(&mut el, token, b'a', ZC_PLAINTEXT);
+        let _second = admit_tls_send(&mut el, token, b'b', ZC_PLAINTEXT);
+        assert!(el.driver.submit_next_queued(conn_index));
+        let pushed = UserData(el.driver.ring.last_pushed.as_ref().unwrap().user_data);
+        assert_eq!(pushed.tag(), Some(OpTag::SendMsgZc));
+        assert!(matches!(
+            last_pushed_op(&el),
+            Op::SendMsgZcFixed { buf_index: 7, .. }
+        ));
+        assert!(
+            metrics::RING
+                .value(metrics::ring::TLS_SEND_ZC_FIXED)
+                .unwrap_or(0)
+                > fixed_before
+        );
+        let slab_idx = pushed.payload() as u16;
+        let first_len = slab_entry_bytes(&el, slab_idx, 3).len() as i32;
+        el.test_dispatch_cqe(pushed.raw(), first_len, ZC_F_MORE);
+        el.drain_settled_sends();
+        assert_eq!(
+            el.executor.take_send_result(first).unwrap().unwrap(),
+            ZC_PLAINTEXT as u32
+        );
+        let poll = pollout_ud(&el, conn_index);
+        el.test_dispatch_cqe(poll, libc::POLLOUT as i32, 0);
+        assert!(
+            matches!(last_pushed_op(&el), Op::SendMsgZcFixed { buf_index: 7, .. }),
+            "the rest names the pool too"
+        );
+        // A memlock refusal of the rest: a copying `sendmsg`, never fixed.
+        el.test_dispatch_cqe(pushed.raw(), -libc::ENOMEM, 0);
+        assert!(matches!(last_pushed_op(&el), Op::SendMsg { .. }));
     }
 
     /// The `Close` of an established TLS connection whose read half is open

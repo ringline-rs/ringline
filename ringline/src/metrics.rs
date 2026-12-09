@@ -231,7 +231,11 @@ pub mod ring {
     /// per run when first pushed; the resubmission of a short send's rest
     /// is not counted.
     pub const TLS_SEND_ZC: usize = 12;
-    pub const COUNT: usize = 13;
+    /// io_uring: the runs counted in `TLS_SEND_ZC` that named the registered
+    /// send pool (`ConfigBuilder::tls_send_zc_registered`), counted once
+    /// per run when first pushed.
+    pub const TLS_SEND_ZC_FIXED: usize = 13;
+    pub const COUNT: usize = 14;
 }
 
 /// Slot indices for `RECV_RING`: copies in the receive path.
@@ -470,6 +474,11 @@ pub fn init_metadata() {
     );
     RING.insert_metadata(ring::SUBMIT_MID_PASS, "op".into(), "submit_mid_pass".into());
     RING.insert_metadata(ring::TLS_SEND_ZC, "op".into(), "tls_send_zc".into());
+    RING.insert_metadata(
+        ring::TLS_SEND_ZC_FIXED,
+        "op".into(),
+        "tls_send_zc_fixed".into(),
+    );
 
     POOL.insert_metadata(pool::SEND_EXHAUSTED, "op".into(), "send_exhausted".into());
     POOL.insert_metadata(pool::TIMER_EXHAUSTED, "op".into(), "timer_exhausted".into());
@@ -570,6 +579,7 @@ mod tests {
             ring::SEND_FIXED_BUFFER,
             ring::SUBMIT_MID_PASS,
             ring::TLS_SEND_ZC,
+            ring::TLS_SEND_ZC_FIXED,
         ] {
             assert!(RING.increment(idx), "RING[{idx}] out of bounds");
         }

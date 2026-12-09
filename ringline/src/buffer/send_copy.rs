@@ -373,6 +373,36 @@ impl SendCopyPool {
         crate::buffer::prefault::no_huge_pages(self.backing.as_mut_slice());
     }
 
+    /// Advise the whole of the pool's mapping, its partial last page
+    /// included, `MADV_NOHUGEPAGE`, and return it as a region to register
+    /// (`ConfigBuilder::tls_send_zc_registered`). Call it before anything
+    /// touches the pool, so no page is faulted in as part of a huge page and
+    /// `/proc/self/smaps` shows the mapping in base pages only, which decides
+    /// the probe result that applies to it.
+    #[cfg(target_os = "linux")]
+    #[allow(dead_code)] // unused on the mio backend
+    pub(crate) fn registration_region(&mut self) -> crate::buffer::fixed::MemoryRegion {
+        let ptr = self.backing.as_mut_ptr();
+        let len = self.backing.len();
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as usize;
+        if len != 0 {
+            // SAFETY: `PoolMemory` maps `len` bytes from a page boundary, so
+            // the mapping covers `len` rounded up to a page; the advice
+            // changes no contents.
+            unsafe {
+                libc::madvise(
+                    ptr.cast(),
+                    len.next_multiple_of(page),
+                    libc::MADV_NOHUGEPAGE,
+                );
+            }
+        }
+        // SAFETY: the pool owns `len` mapped bytes at `ptr` until it drops or
+        // leaks them; the driver drops the ring, which holds the
+        // registration, before the pool (`field_order_tests`).
+        unsafe { crate::buffer::fixed::MemoryRegion::new(ptr, len) }
+    }
+
     /// An address in the middle of the pool's memory. Test-only.
     #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn backing_mid(&self) -> usize {

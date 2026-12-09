@@ -244,6 +244,10 @@ pub struct Config {
     /// `SENDMSG_ZC`; 0 sends every run with a copying `sendmsg`. See
     /// [`ConfigBuilder::tls_send_zc_threshold`].
     pub(crate) tls_send_zc_threshold: u32,
+    /// Whether the send pool is registered as a fixed buffer so that TLS
+    /// zero-copy runs name it. See
+    /// [`ConfigBuilder::tls_send_zc_registered`].
+    pub(crate) tls_send_zc_registered: bool,
     /// Whether a guard-only send from one registered region names that
     /// region's buffer. See [`ConfigBuilder::fixed_buffer_sends`].
     pub(crate) fixed_buffer_sends: bool,
@@ -538,6 +542,7 @@ impl Default for Config {
             send_copy_slot_size: 16448,
             send_zc_threshold: 4096,
             tls_send_zc_threshold: 0,
+            tls_send_zc_registered: false,
             fixed_buffer_sends: true,
             send_slab_slots: 512,
             send_admission_order: crate::SendAdmissionOrder::Budget { slots: 32 },
@@ -630,6 +635,23 @@ impl Config {
     /// off. See [`ConfigBuilder::tls_send_zc_threshold`].
     pub fn tls_send_zc_threshold(&self) -> u32 {
         self.tls_send_zc_threshold
+    }
+
+    /// Whether TLS zero-copy runs may be sent from the send pool registered
+    /// as a fixed buffer. See [`ConfigBuilder::tls_send_zc_registered`].
+    pub fn tls_send_zc_registered(&self) -> bool {
+        self.tls_send_zc_registered
+    }
+
+    /// Whether each worker registers its send pool as a fixed buffer: the
+    /// io_uring driver, with [`tls_send_zc_registered`](Self::tls_send_zc_registered),
+    /// a non-zero `tls_send_zc_threshold`, and `fixed_buffer_sends` on.
+    #[cfg_attr(not(any(has_io_uring, test)), allow(dead_code))]
+    pub(crate) fn registers_send_pool(&self) -> bool {
+        cfg!(has_io_uring)
+            && self.tls_send_zc_registered
+            && self.tls_send_zc_threshold != 0
+            && self.fixed_buffer_sends
     }
 
     /// Whether guard-only sends from one registered region may use the
@@ -1499,6 +1521,36 @@ impl ConfigBuilder {
     /// mio, and in a `--cfg ringline_uring_backend` build, it has no effect.
     pub fn tls_send_zc_threshold(mut self, bytes: u32) -> Self {
         self.config.tls_send_zc_threshold = bytes;
+        self
+    }
+
+    /// Register each worker's send pool as a fixed buffer, and send the TLS
+    /// zero-copy runs of [`tls_send_zc_threshold`](Self::tls_send_zc_threshold)
+    /// as a `SENDMSG_ZC` that names it (`IORING_RECVSEND_FIXED_BUF`), so the
+    /// kernel takes the pages from the registration instead of looking up and
+    /// pinning them on each send. Default: `false`.
+    ///
+    /// Takes effect only with a non-zero `tls_send_zc_threshold` and
+    /// [`fixed_buffer_sends`](Self::fixed_buffer_sends) on. Launch then runs
+    /// the fixed-buffer send probe, each worker advises its pool
+    /// `MADV_NOHUGEPAGE` before touching it and registers it in one slot
+    /// past [`max_registered_regions`](Self::max_registered_regions), and a
+    /// run names the pool only when the probe passed a fixed `SENDMSG_ZC`
+    /// for a region of the pool's kind (in base pages only, by
+    /// `/proc/self/smaps`, or not). That needs Linux 6.15 or later; on an
+    /// earlier kernel, or when the probe did not pass, runs go out as the
+    /// unregistered `SENDMSG_ZC` they use without this setting.
+    ///
+    /// The registration pins the whole pool, `count * slot_size` bytes per
+    /// worker (16 MiB at the default [`send_pool`](Self::send_pool)), and
+    /// charges it to `RLIMIT_MEMLOCK` unless the process has `CAP_IPC_LOCK`
+    /// in the initial user namespace. Launch counts it in the limit it
+    /// raises or reports, as it does for `registered_regions`.
+    ///
+    /// Applies only to the io_uring driver (the default Linux build); on
+    /// mio, and in a `--cfg ringline_uring_backend` build, it has no effect.
+    pub fn tls_send_zc_registered(mut self, on: bool) -> Self {
+        self.config.tls_send_zc_registered = on;
         self
     }
 

@@ -103,6 +103,11 @@ struct InFlightSendEntry {
     /// #829): the entry is sent, and resent after a partial send, with a plain
     /// `sendmsg`.
     plain_msg: bool,
+    /// The registered buffer every iovec of the entry lies in, when the entry
+    /// is a zero-copy run of `SendCopyPool` slots sent as a fixed-buffer
+    /// `SENDMSG_ZC` (RINGLINE-64), so the rest of a short send is resent
+    /// naming it too; `u16::MAX` otherwise.
+    fixed_buf: u16,
     /// One per main CQE with `IORING_CQE_F_MORE`, so a short send adds one.
     pending_notifs: u32,
     awaiting_notifications: bool,
@@ -134,6 +139,7 @@ impl InFlightSendSlab {
                 sent: 0,
                 plain_send: false,
                 plain_msg: false,
+                fixed_buf: u16::MAX,
                 pending_notifs: 0,
                 awaiting_notifications: false,
                 in_use: false,
@@ -192,6 +198,7 @@ impl InFlightSendSlab {
         entry.sent = 0;
         entry.plain_send = false;
         entry.plain_msg = false;
+        entry.fixed_buf = u16::MAX;
         entry.pending_notifs = 0;
         entry.awaiting_notifications = false;
         entry.in_use = true;
@@ -247,6 +254,7 @@ impl InFlightSendSlab {
         entry.sent = 0;
         entry.plain_send = false;
         entry.plain_msg = false;
+        entry.fixed_buf = u16::MAX;
         entry.pending_notifs = 0;
         entry.awaiting_notifications = false;
         entry.in_use = true;
@@ -334,6 +342,19 @@ impl InFlightSendSlab {
     /// `sendmsg` instead of `SendMsgZc`.
     pub fn set_plain_msg(&mut self, idx: u16) {
         self.entries[idx as usize].plain_msg = true;
+    }
+
+    /// Record that entry `idx` is sent, and its rest after a partial send is
+    /// resent, as a `SENDMSG_ZC` naming registered buffer `buf_index`.
+    pub fn set_fixed_buf(&mut self, idx: u16, buf_index: u16) {
+        self.entries[idx as usize].fixed_buf = buf_index;
+    }
+
+    /// The registered buffer entry `idx` is sent from
+    /// ([`set_fixed_buf`](Self::set_fixed_buf)), if any.
+    pub fn fixed_buf(&self, idx: u16) -> Option<u16> {
+        let b = self.entries[idx as usize].fixed_buf;
+        (b != u16::MAX).then_some(b)
     }
 
     /// Whether entry `idx` is a coalesced run of pool slots with no guards:

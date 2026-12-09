@@ -423,6 +423,16 @@ pub(crate) fn memlock_required_for(
             ((start + r.len() as u64).div_ceil(page) - start / page) * page
         })
         .sum();
+    // The send pool, when each worker registers it for TLS zero-copy runs
+    // (`ConfigBuilder::tls_send_zc_registered`); its mapping starts on a
+    // page, and the pool is in base pages.
+    let regions = regions
+        + if config.registers_send_pool() {
+            (config.send_copy_count as u64 * config.send_copy_slot_size as u64).div_ceil(page)
+                * page
+        } else {
+            0
+        };
     let rings = if charges_rings {
         let mut bytes = ring_bytes(sq_entries, cq_entries, page);
         bytes += config.udp_bind.len() as u64
@@ -809,5 +819,19 @@ mod memlock_required_tests {
             .unwrap();
         assert_eq!(memlock_required(&config, 3, false, PAGE), 9 * PAGE);
         assert_eq!(memlock_required(&config, 3, true, PAGE), 3 * (3 + 5) * PAGE);
+    }
+
+    /// With `tls_send_zc_registered` and a threshold, every worker on the
+    /// io_uring driver registers its send pool, rounded up to pages; without
+    /// the threshold it registers nothing (RINGLINE-64).
+    #[test]
+    fn a_registered_send_pool_counts_per_worker_on_io_uring() {
+        let pool = |b: ConfigBuilder| b.send_pool(3, 5000).tls_send_zc_registered(true);
+        let off = pool(builder()).build().unwrap();
+        assert_eq!(memlock_required(&off, 2, false, PAGE), 0);
+        let on = pool(builder()).tls_send_zc_threshold(1).build().unwrap();
+        // 15000 bytes is 4 pages.
+        let expect = if cfg!(has_io_uring) { 2 * 4 * PAGE } else { 0 };
+        assert_eq!(memlock_required(&on, 2, false, PAGE), expect);
     }
 }
