@@ -1,0 +1,221 @@
+From 672d95a531f3f04be534d2a29465d1564b428c5c Mon Sep 17 00:00:00 2001
+From: Brian Martin <brayniac@gmail.com>
+Date: Wed, 9 Dec 2026 07:16:06 -0800
+Subject: [PATCH] cachebench: RINGLINE-65 zero-copy pool limit arm parameter
+ and tls_zc_pool counters; pin ringline 650c76ac
+
+---
+ cachebench/Cargo.lock                  |  2 +-
+ cachebench/rack/arm.toml               |  3 +-
+ cachebench/rack/ec2-arm.jsonnet        |  5 ++-
+ cachebench/rack/ec2-server.sh          |  5 ++-
+ cachebench/rack/pins                   |  2 +-
+ cachebench/rack/server.sh              |  4 +-
+ cachebench/server-ringline/Cargo.toml  |  5 +++
+ cachebench/server-ringline/src/main.rs | 52 +++++++++++++++++++++++++-
+ 8 files changed, 67 insertions(+), 11 deletions(-)
+
+diff --git a/cachebench/Cargo.lock b/cachebench/Cargo.lock
+index 1e510ee..7dee6e0 100644
+--- a/cachebench/Cargo.lock
++++ b/cachebench/Cargo.lock
+@@ -811,7 +811,7 @@ dependencies = [
+ 
+ [[package]]
+ name = "ringline"
+-version = "0.7.0-alpha.261"
++version = "0.7.0-alpha.262"
+ dependencies = [
+  "bytes",
+  "crossbeam-channel",
+diff --git a/cachebench/rack/arm.toml b/cachebench/rack/arm.toml
+index 27f96f0..86db80b 100644
+--- a/cachebench/rack/arm.toml
++++ b/cachebench/rack/arm.toml
+@@ -15,6 +15,7 @@ send_slots = "2048"      # ringline only: send pool slots of 16448 B per worker
+ exp_tls_zc = "0"         # ringline only (feature tls-send-zc): RINGLINE_EXP_TLS_ZC, smallest TLS run sent SENDMSG_ZC; 0 = off
+ exp_tls_zc_registered = "0"  # ringline only (feature tls-send-zc-fixed): 1 sends those runs from the registered send pool (RINGLINE-64)
+ exp_tls_zc_pool_pages = "base"  # ringline only (feature tls-send-zc-huge): base | huge, the memory of that registered pool
++exp_tls_zc_pool_limit = "pool-used"  # ringline only (feature tls-send-zc-limit): pool-used | zero-copy-held, ConfigBuilder::tls_send_zc_pool_limit (RINGLINE-65)
+ tls_provider = "ring"    # ring | aws-lc-rs (ringline only; the other servers refuse it)
+ tls_buffer_limit = "0"   # tokio and tokio-pc only: rustls buffer limit in bytes; 0 leaves rustls's default
+ tls = "0"
+@@ -91,7 +92,7 @@ payload = '''
+ cd ~ && tar xzf bins.tgz && tar xzf certs.tgz && tar xzf rack.tgz
+ export RUNTIME={runtime} POLLED={polled} TLS={tls} TIER={tier} VALUE={value} RAM={ram}
+ export DISK_SIZE={disk_size} WORKERS={workers} ZERO_COPY={zero_copy} BUDGET_GB={budget_gb}
+-export SEGMENT_SIZE={segment_size} HASH_POWER={hash_power} SEND_SLOTS={send_slots} EXP_TLS_ZC={exp_tls_zc} EXP_TLS_ZC_REGISTERED={exp_tls_zc_registered} EXP_TLS_ZC_POOL_PAGES={exp_tls_zc_pool_pages} TLS_PROVIDER={tls_provider}
++export SEGMENT_SIZE={segment_size} HASH_POWER={hash_power} SEND_SLOTS={send_slots} EXP_TLS_ZC={exp_tls_zc} EXP_TLS_ZC_REGISTERED={exp_tls_zc_registered} EXP_TLS_ZC_POOL_PAGES={exp_tls_zc_pool_pages} EXP_TLS_ZC_POOL_LIMIT={exp_tls_zc_pool_limit} TLS_PROVIDER={tls_provider}
+ export TLS_BUFFER_LIMIT={tls_buffer_limit}
+ export SERVER_IP={server_ip} DONE_PORT={done_port} PROFILE={profile}
+ echo "arm label={label}"
+diff --git a/cachebench/rack/ec2-arm.jsonnet b/cachebench/rack/ec2-arm.jsonnet
+index bc37fc6..36a28c6 100644
+--- a/cachebench/rack/ec2-arm.jsonnet
++++ b/cachebench/rack/ec2-arm.jsonnet
+@@ -31,6 +31,7 @@ function(
+   exp_tls_zc='0',
+   exp_tls_zc_registered='0',
+   exp_tls_zc_pool_pages='base',
++  exp_tls_zc_pool_limit='pool-used',
+   tls='0',
+   value='4096',
+   keys='1000000',
+@@ -81,7 +82,7 @@ function(
+             export RUNTIME=%(runtime)s POLLED=%(polled)s TLS=%(tls)s VALUE=%(value)s RAM=%(ram)s
+             export WORKERS=%(workers)s ZERO_COPY=%(zero_copy)s SEGMENT_SIZE=%(segment_size)s
+             export HASH_POWER=%(hash_power)s SEND_SLOTS=%(send_slots)s TLS_PROVIDER=%(tls_provider)s
+-            export TLS_BUFFER_LIMIT=%(tls_buffer_limit)s TLS_RECORDS=%(tls_records)s EXP_TLS_ZC=%(exp_tls_zc)s EXP_TLS_ZC_REGISTERED=%(exp_tls_zc_registered)s EXP_TLS_ZC_POOL_PAGES=%(exp_tls_zc_pool_pages)s DONE_PORT=%(done_port)s PROFILE=%(profile)s
++            export TLS_BUFFER_LIMIT=%(tls_buffer_limit)s TLS_RECORDS=%(tls_records)s EXP_TLS_ZC=%(exp_tls_zc)s EXP_TLS_ZC_REGISTERED=%(exp_tls_zc_registered)s EXP_TLS_ZC_POOL_PAGES=%(exp_tls_zc_pool_pages)s EXP_TLS_ZC_POOL_LIMIT=%(exp_tls_zc_pool_limit)s DONE_PORT=%(done_port)s PROFILE=%(profile)s
+             echo "arm label=%(label)s"
+             mkdir -p job; touch job/{setup.log,server.log,samples.tsv,perf.txt,perf.folded,perf-record.log,perf-stat.csv,perf-list.txt,perf-script.log,frags.txt,bpftrace.log}
+             rc=0; { %(unpack)s && bash rack/ec2-server.sh; } || rc=$?; echo $rc > job/rc
+@@ -89,7 +90,7 @@ function(
+             runtime: s(runtime), polled: s(polled), tls: s(tls), value: s(value), ram: s(ram),
+             workers: s(workers), zero_copy: s(zero_copy), segment_size: s(segment_size),
+             hash_power: s(hash_power), send_slots: s(send_slots), tls_provider: s(tls_provider),
+-            tls_buffer_limit: s(tls_buffer_limit), tls_records: s(tls_records), exp_tls_zc: s(exp_tls_zc), exp_tls_zc_registered: s(exp_tls_zc_registered), exp_tls_zc_pool_pages: s(exp_tls_zc_pool_pages), done_port: s(done_port), profile: s(profile),
++            tls_buffer_limit: s(tls_buffer_limit), tls_records: s(tls_records), exp_tls_zc: s(exp_tls_zc), exp_tls_zc_registered: s(exp_tls_zc_registered), exp_tls_zc_pool_pages: s(exp_tls_zc_pool_pages), exp_tls_zc_pool_limit: s(exp_tls_zc_pool_limit), done_port: s(done_port), profile: s(profile),
+             label: s(label), unpack: unpack,
+           }, label='run the server'),
+         ] + [upload('job/' + f) for f in ['setup.log', 'server.log', 'samples.tsv', 'perf.txt', 'perf.folded', 'perf-record.log', 'perf-stat.csv', 'perf-list.txt', 'perf-script.log', 'frags.txt', 'bpftrace.log']] + [
+diff --git a/cachebench/rack/ec2-server.sh b/cachebench/rack/ec2-server.sh
+index e5bf4aa..5c8f75a 100755
+--- a/cachebench/rack/ec2-server.sh
++++ b/cachebench/rack/ec2-server.sh
+@@ -102,10 +102,11 @@ if [ "${TLS_RECORDS:-0}" != 0 ]; then args+=(--tls-records "$TLS_RECORDS"); fi
+ # ciphertext sent with SENDMSG_ZC (0 is off), and RINGLINE_EXP_TLS_ZC_REGISTERED
+ # (1 sends those runs from the registered send pool), and
+ # RINGLINE_EXP_TLS_ZC_POOL_PAGES (huge or base, the registered pool's pages).
++# RINGLINE_EXP_TLS_ZC_POOL_LIMIT (pool-used or zero-copy-held, RINGLINE-65).
+ # The server reads them with features tls-send-zc, tls-send-zc-fixed and
+ # tls-send-zc-huge.
+-say "cachebench-$RUNTIME ${args[*]} exp_tls_zc=${EXP_TLS_ZC:-0} exp_tls_zc_registered=${EXP_TLS_ZC_REGISTERED:-0} exp_tls_zc_pool_pages=${EXP_TLS_ZC_POOL_PAGES:-base}"
+-sudo prlimit --memlock=unlimited -- env RINGLINE_EXP_TLS_ZC="${EXP_TLS_ZC:-0}" RINGLINE_EXP_TLS_ZC_REGISTERED="${EXP_TLS_ZC_REGISTERED:-0}" RINGLINE_EXP_TLS_ZC_POOL_PAGES="${EXP_TLS_ZC_POOL_PAGES:-base}" taskset -c "$MASK" "$B/cachebench-$RUNTIME" "${args[@]}" > "$J/server.log" 2>&1 &
++say "cachebench-$RUNTIME ${args[*]} exp_tls_zc=${EXP_TLS_ZC:-0} exp_tls_zc_registered=${EXP_TLS_ZC_REGISTERED:-0} exp_tls_zc_pool_pages=${EXP_TLS_ZC_POOL_PAGES:-base} exp_tls_zc_pool_limit=${EXP_TLS_ZC_POOL_LIMIT:-pool-used}"
++sudo prlimit --memlock=unlimited -- env RINGLINE_EXP_TLS_ZC="${EXP_TLS_ZC:-0}" RINGLINE_EXP_TLS_ZC_REGISTERED="${EXP_TLS_ZC_REGISTERED:-0}" RINGLINE_EXP_TLS_ZC_POOL_PAGES="${EXP_TLS_ZC_POOL_PAGES:-base}" RINGLINE_EXP_TLS_ZC_POOL_LIMIT="${EXP_TLS_ZC_POOL_LIMIT:-pool-used}" taskset -c "$MASK" "$B/cachebench-$RUNTIME" "${args[@]}" > "$J/server.log" 2>&1 &
+ sleep 2
+ PID=$(pgrep -n -f "bins/cachebench-$RUNTIME")
+ if [ -z "$PID" ] || ! alive "$PID"; then
+diff --git a/cachebench/rack/pins b/cachebench/rack/pins
+index 531feb5..36615b1 100644
+--- a/cachebench/rack/pins
++++ b/cachebench/rack/pins
+@@ -5,7 +5,7 @@
+ # repository it is published in. lthiery/rustls is the rustls fork that
+ # tokio-multiring's TlsStream needs (branch output-buffer, which is rebased,
+ # so it is packed here rather than fetched by cargo).
+-brayniac/ringline   372a59e2c5a8f914af4a6f87416f6115d3ffb17b  https://github.com/ringline-rs/ringline
++brayniac/ringline   650c76ac9952d91711f923a0ef6e5c5a69e126d5  https://github.com/ringline-rs/ringline
+ tokio-multiring     baa18dc3a2547478317b7db6863779e7bd4e96ad  https://github.com/tokio-multiring/tokio-multiring
+ lthiery/rustls      7a60a6d80a4c9ee49e9935b2182d7edf70eff563  https://github.com/lthiery/rustls
+ brayniac/crucible   e5b2ccffe7f43af263325a171aad90443bf7a7a9  https://github.com/brayniac/crucible
+diff --git a/cachebench/rack/server.sh b/cachebench/rack/server.sh
+index 0ad4c4c..cca72b7 100644
+--- a/cachebench/rack/server.sh
++++ b/cachebench/rack/server.sh
+@@ -218,8 +218,8 @@ if [ "${SEND_SLOTS:-2048}" != 2048 ]; then args+=(--send-slots "$SEND_SLOTS"); f
+ if [ "${TLS_PROVIDER:-ring}" != ring ]; then args+=(--tls-provider "$TLS_PROVIDER"); fi
+ if [ "${TLS_BUFFER_LIMIT:-0}" != 0 ]; then args+=(--tls-buffer-limit "$TLS_BUFFER_LIMIT"); fi
+ say "cachebench-$RUNTIME ${args[*]}"
+-say "exp_tls_zc=${EXP_TLS_ZC:-0} exp_tls_zc_registered=${EXP_TLS_ZC_REGISTERED:-0} exp_tls_zc_pool_pages=${EXP_TLS_ZC_POOL_PAGES:-base}"
+-sudo prlimit --memlock=unlimited -- env RINGLINE_EXP_TLS_ZC="${EXP_TLS_ZC:-0}" RINGLINE_EXP_TLS_ZC_REGISTERED="${EXP_TLS_ZC_REGISTERED:-0}" RINGLINE_EXP_TLS_ZC_POOL_PAGES="${EXP_TLS_ZC_POOL_PAGES:-base}" taskset -c "$MASK" "$B/cachebench-$RUNTIME" "${args[@]}" > $J/server.log 2>&1 &
++say "exp_tls_zc=${EXP_TLS_ZC:-0} exp_tls_zc_registered=${EXP_TLS_ZC_REGISTERED:-0} exp_tls_zc_pool_pages=${EXP_TLS_ZC_POOL_PAGES:-base} exp_tls_zc_pool_limit=${EXP_TLS_ZC_POOL_LIMIT:-pool-used}"
++sudo prlimit --memlock=unlimited -- env RINGLINE_EXP_TLS_ZC="${EXP_TLS_ZC:-0}" RINGLINE_EXP_TLS_ZC_REGISTERED="${EXP_TLS_ZC_REGISTERED:-0}" RINGLINE_EXP_TLS_ZC_POOL_PAGES="${EXP_TLS_ZC_POOL_PAGES:-base}" RINGLINE_EXP_TLS_ZC_POOL_LIMIT="${EXP_TLS_ZC_POOL_LIMIT:-pool-used}" taskset -c "$MASK" "$B/cachebench-$RUNTIME" "${args[@]}" > $J/server.log 2>&1 &
+ sleep 2
+ # sudo, prlimit and taskset exec in turn, so the newest process with the
+ # binary's path in its command line is the server.
+diff --git a/cachebench/server-ringline/Cargo.toml b/cachebench/server-ringline/Cargo.toml
+index b260b4a..a81b69d 100644
+--- a/cachebench/server-ringline/Cargo.toml
++++ b/cachebench/server-ringline/Cargo.toml
+@@ -35,3 +35,8 @@ tls-send-zc-fixed = ["tls-send-zc"]
+ # lines (the registered send pool's line per worker) to stderr. Needs ringline
+ # 372a59e2 or later.
+ tls-send-zc-huge = ["tls-send-zc-fixed", "dep:log"]
++# Also set ConfigBuilder::tls_send_zc_pool_limit from
++# RINGLINE_EXP_TLS_ZC_POOL_LIMIT (pool-used | zero-copy-held), and log the
++# metrics::TLS_ZC_POOL counters on the counter line. Needs ringline
++# RINGLINE-65 (fba24893 or later).
++tls-send-zc-limit = ["tls-send-zc-huge"]
+diff --git a/cachebench/server-ringline/src/main.rs b/cachebench/server-ringline/src/main.rs
+index 9e7d471..8582275 100644
+--- a/cachebench/server-ringline/src/main.rs
++++ b/cachebench/server-ringline/src/main.rs
+@@ -668,7 +668,12 @@ impl log::Log for StderrLogger {
+     }
+     fn log(&self, record: &log::Record) {
+         if self.enabled(record.metadata()) {
+-            eprintln!("ringline {} {}: {}", record.level(), record.target(), record.args());
++            eprintln!(
++                "ringline {} {}: {}",
++                record.level(),
++                record.target(),
++                record.args()
++            );
+         }
+     }
+     fn flush(&self) {}
+@@ -766,6 +771,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
+             eprintln!("tls_send_zc_pool_huge_pages={huge}");
+             config.tls_send_zc_pool_huge_pages(huge)
+         };
++        #[cfg(feature = "tls-send-zc-limit")]
++        let config = {
++            let held =
++                std::env::var("RINGLINE_EXP_TLS_ZC_POOL_LIMIT").as_deref() == Ok("zero-copy-held");
++            eprintln!("tls_send_zc_pool_limit_held={held}");
++            config.tls_send_zc_pool_limit(if held {
++                ringline::TlsSendZcPoolLimit::ZeroCopyHeld
++            } else {
++                ringline::TlsSendZcPoolLimit::PoolUsed
++            })
++        };
+         config
+     };
+     let config = config.build()?;
+@@ -860,8 +876,40 @@ fn log_submit_mid_pass() {
+                 .unwrap_or(0);
+             #[cfg(not(feature = "tls-send-zc-fixed"))]
+             let zc_fixed = 0u64;
++            // RINGLINE-65: what holds the send pool at zero-copy checks.
++            #[cfg(feature = "tls-send-zc-limit")]
++            let pool = {
++                use ringline::metrics::{TLS_ZC_POOL, tls_zc_pool as m};
++                let names = [
++                    (m::CHECKED, "checked"),
++                    (m::REFUSED, "refused"),
++                    (m::USED_AT_CHECK, "used_at_check"),
++                    (m::ZC_AT_CHECK, "zc_at_check"),
++                    (m::ZC_NOTIF_AT_CHECK, "zc_notif_at_check"),
++                    (m::COPY_RUN_AT_CHECK, "copy_run_at_check"),
++                    (m::USED_AT_REFUSAL, "used_at_refusal"),
++                    (m::ZC_AT_REFUSAL, "zc_at_refusal"),
++                    (m::ZC_NOTIF_AT_REFUSAL, "zc_notif_at_refusal"),
++                    (m::COPY_RUN_AT_REFUSAL, "copy_run_at_refusal"),
++                    (m::RESERVED_AT_REFUSAL, "reserved_at_refusal"),
++                    (m::ZC_OP_DONE, "zc_op_done"),
++                    (m::ZC_OP_NS, "zc_op_ns"),
++                    (m::ZC_RELEASED, "zc_released"),
++                    (m::ZC_NOTIF_NS, "zc_notif_ns"),
++                ];
++                let mut out = String::new();
++                for (idx, name) in names {
++                    out.push_str(&format!(
++                        " zcpool_{name}={}",
++                        TLS_ZC_POOL.value(idx).unwrap_or(0)
++                    ));
++                }
++                out
++            };
++            #[cfg(not(feature = "tls-send-zc-limit"))]
++            let pool = String::new();
+             eprintln!(
+-                "submit_mid_pass ms={ms} count={count} tls_send_zc={zc} send_zc_enomem={enomem} tls_send_zc_fixed={zc_fixed}"
++                "submit_mid_pass ms={ms} count={count} tls_send_zc={zc} send_zc_enomem={enomem} tls_send_zc_fixed={zc_fixed}{pool}"
+             );
+             std::thread::sleep(std::time::Duration::from_secs(1));
+         }
+-- 
+2.54.0 (Apple Git-157)
+
