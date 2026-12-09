@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- `ConfigBuilder::tls_send_zc_threshold(bytes)` sends sealed TLS records
+  zero-copy (`SENDMSG_ZC`) on io_uring when the run of send-pool slots
+  queued on a connection holds at least `bytes`. Default 0, off. A
+  zero-copy run holds its slots until the kernel's notification, after the
+  peer has acknowledged the bytes, so more of the pool is in use at once.
+  Unix-domain connections, and connections at `zero_copy_hold_cap`, keep
+  the copying send. On a two-machine cache benchmark at 1 MiB TLS replies
+  a threshold of 65536 raised requests per second by 35% and cut cycles
+  per request by 14%. `ringline/ring` `op=tls_send_zc` counts the runs.
+  No effect on mio.
+
 - On Linux, `RinglineBuilder::bind_unix_abstract(name)` adds a Unix-domain
   listener bound to an abstract name, and `connect_unix_abstract(name)`
   connects to one, with the same `timeout` builder as `connect_unix`.
