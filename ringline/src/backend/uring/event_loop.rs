@@ -16403,6 +16403,138 @@ mod tests {
         zero_copy_tls_runs_reach_a_tcp_peer(tls_zc_registered_test_loop());
     }
 
+    /// Over loopback with small socket buffers, a fixed-buffer run goes short
+    /// (or waits on `EAGAIN`) while the peer does not read; once it reads,
+    /// the rest is resent naming the pool from where the short send stopped,
+    /// partway into a slot, and every record arrives in order. Skipped where
+    /// the probe does not pass a fixed `SENDMSG_ZC` from base pages.
+    #[test]
+    fn a_short_fixed_tls_run_is_resent_from_the_pool_and_arrives_in_order() {
+        use crate::backend::uring::sqe::Op;
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        let mut el = tls_zc_registered_test_loop();
+        let Some(buf) = el.driver.tls_zc_fixed_buf else {
+            eprintln!("skipped: the probe did not pass a fixed SENDMSG_ZC from base pages");
+            return;
+        };
+        let (conn_index, token, mut peer) = tls_zc_conn(&mut el);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let small: libc::c_int = 4096;
+        // SAFETY: plain socket calls on a descriptor this test owns; the
+        // receive buffer is set before `connect` so the window starts small.
+        let client = unsafe {
+            let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+            assert!(fd >= 0, "socket");
+            let len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                (&small as *const libc::c_int).cast(),
+                len,
+            );
+            let mut sa: libc::sockaddr_in = std::mem::zeroed();
+            sa.sin_family = libc::AF_INET as libc::sa_family_t;
+            sa.sin_port = port.to_be();
+            sa.sin_addr.s_addr = u32::from_ne_bytes([127, 0, 0, 1]);
+            let rc = libc::connect(
+                fd,
+                (&sa as *const libc::sockaddr_in).cast(),
+                std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+            );
+            assert_eq!(rc, 0, "connect: {}", std::io::Error::last_os_error());
+            OwnedFd::from_raw_fd(fd)
+        };
+        let (server, _) = listener.accept().expect("accept");
+        // SAFETY: as above, on the accepted socket.
+        unsafe {
+            let len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            libc::setsockopt(
+                server.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUF,
+                (&small as *const libc::c_int).cast(),
+                len,
+            );
+        }
+        el.driver
+            .ring
+            .register_files_update(conn_index, &[server.as_raw_fd()])
+            .expect("register_files_update failed");
+        let free_before = el.driver.send_copy_pool.free_count();
+
+        let first = admit_tls_send(&mut el, token, b'm', ZC_PLAINTEXT);
+        assert!(
+            matches!(last_pushed_op(&el), Op::SendMsgZcFixed { buf_index, .. } if buf_index == buf)
+        );
+        let second = admit_tls_send(&mut el, token, b'n', ZC_PLAINTEXT);
+        // The peer does not read yet: the run cannot all go.
+        let mut short = false;
+        for _ in 0..100 {
+            el.driver
+                .ring
+                .submit_and_wait_timeout(1, std::time::Duration::from_millis(10))
+                .ok();
+            el.drain_completions();
+            if el.driver.send_queues[conn_index as usize]
+                .waiting_send
+                .is_some()
+            {
+                short = true;
+                break;
+            }
+        }
+        assert!(short, "a run waits for room behind a full socket");
+        let mut wire = Vec::new();
+        let mut rbuf = vec![0u8; 1 << 16];
+        let mut resent_fixed = false;
+        let mut resent_plain = false;
+        for _ in 0..2000 {
+            if !el.driver.send_queues[conn_index as usize].in_flight
+                && el.driver.send_copy_pool.free_count() == free_before
+            {
+                break;
+            }
+            while let Some(n) = try_recv(&client, &mut rbuf) {
+                if n == 0 {
+                    break;
+                }
+                wire.extend_from_slice(&rbuf[..n]);
+            }
+            el.driver
+                .ring
+                .submit_and_wait_timeout(1, std::time::Duration::from_millis(5))
+                .ok();
+            el.drain_completions();
+            resent_fixed |= matches!(last_pushed_op(&el), Op::SendMsgZcFixed { buf_index, .. } if buf_index == buf);
+            resent_plain |= matches!(last_pushed_op(&el), Op::SendMsgZc { .. });
+        }
+        while let Some(n) = try_recv(&client, &mut rbuf) {
+            if n == 0 {
+                break;
+            }
+            wire.extend_from_slice(&rbuf[..n]);
+        }
+        assert!(resent_fixed, "the rest is resent naming the pool");
+        assert!(!resent_plain, "no resend fell back to plain iovecs");
+        el.drain_settled_sends();
+        for id in [first, second] {
+            assert_eq!(
+                el.executor
+                    .take_send_result(id)
+                    .expect("settled")
+                    .expect("ok"),
+                ZC_PLAINTEXT as u32
+            );
+        }
+        let mut expect = vec![b'm'; ZC_PLAINTEXT];
+        expect.extend_from_slice(&[b'n'; ZC_PLAINTEXT]);
+        assert_eq!(peer.decrypt(&wire).as_deref(), Ok(&expect[..]));
+        assert_eq!(el.driver.send_copy_pool.free_count(), free_before);
+        drop(server);
+    }
+
     /// A zero-copy run on a worker whose send pool is registered names its
     /// buffer, and the rest of a short send is resent naming it too. A run
     /// refused with `ENOMEM` still goes out as a copying `sendmsg`.
