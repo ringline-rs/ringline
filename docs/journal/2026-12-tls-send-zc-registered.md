@@ -125,6 +125,63 @@ at 4 MiB, against 7.1-7.3 in 64ce4238 (RINGLINE-62, before the half-pool
 rule); at 1 MiB they are 1.80 in every build. At 4 MiB the half-pool rule
 sends most runs copying. The rack's 4 MiB cells agree (next section).
 
+### EC2 pool size at 4 MiB (BAKEOFF, from the lead)
+
+Source: bakeoff 37e0b3d, `cachebench/results/ec2-rl64/cells-pool.tsv`.
+7.3.4 with the truesize patch, ringline 372a59e2, registered huge-page
+pool, 4 workers with 32 connections each, 4 reps, all arms valid.
+
+| send_slots | zc runs/req | kcyc/req | req/s | GET p99 |
+|---|---|---|---|---|
+| 2048 | 0.81-0.90 | 7578 | 1904 | 47.4 ms |
+| 4096 | 5.29-5.90 | 7153 | 2041 | 44.0 ms |
+| 8192 | 7.17-7.20 | 6690 | 2165 | 38.5 ms |
+| zc off, 2048 | - | 8216 | 1740 | 51.1 ms |
+
+- 8192 against 2048 slots: -11.7% kcyc/req, +13.7% req/s. Against zc
+  off: -18.6% kcyc/req, +24% req/s.
+- At 8192 slots (about 128 MiB a worker charged to `RLIMIT_MEMLOCK`) the
+  half-pool rule stops binding at this connection count; 7.2 runs/req is
+  RINGLINE-62's figure before the rule.
+- What the rule counts, against pool size, is RINGLINE-65.
+
+### Rack A/B (cachebench, Debian 7.1 guests)
+
+Context `01a23e97-0c6d-7088-8562-f507969fc5ec`, arms in
+`experiments/tls-send-zc-arms-rl64/`, read with bakeoff `rack/cells.py`.
+4 workers, 128 connections, 2048 send slots, base-page pool, 4 shuffled
+reps a cell. "main" is 45687c75; unreg, unreg2 and fixed are db27d695.
+
+| cell | 1 MiB req/s (spread) | 1 MiB kcyc/req (spread) | 4 MiB req/s (spread) | 4 MiB kcyc/req (spread) |
+|---|---|---|---|---|
+| main zc off | 3130 (1.1%) | 5976 (1.6%) | 738 (1.5%) | 25531 (1.1%) |
+| main zc | 4184 (0.5%) | 5121 (2.1%) | 758 (1.3%) | 25086 (2.2%) |
+| tokio | 4126 (5.2%) | 5038 (2.7%) | 997 (1.4%) | 20352 (0.9%) |
+| unreg | 4175 (1.9%) | 5179 (3.8%) | 761.5 (1.1%) | 25098 (1.3%) |
+| unreg2 | 4190 (1.3%) | 5163 (2.1%) | 759.5 (0.5%) | 25011 (2.2%) |
+| fixed | 4224 (0.4%) | 5182 (1.7%) | 756 (0.8%) | 25176 (0.8%) |
+
+- Every fixed arm had `tls_send_zc_fixed` equal to `tls_send_zc` and
+  `send_zc_enomem` 0, so all its zero-copy runs named the pool.
+- Floor, unreg against unreg2: +0.4% req/s and -0.3% kcyc/req at 1 MiB;
+  -0.3% and -0.3% at 4 MiB.
+- Baseline (acceptance criterion 1). Main zc against main off: +33.7%
+  req/s and -14.3% kcyc/req at 1 MiB, so RINGLINE-62's +35% survives the
+  half-pool rule there. At 4 MiB: +2.7% req/s and -1.7% kcyc/req (within
+  the floor), against RINGLINE-62's +32.9% before the rule: the rule removes
+  almost all of it. Zero-copy runs per request were 1.67-1.76 at 1 MiB and
+  0.48-0.79 at 4 MiB.
+- Main zc against tokio: within the floor at 1 MiB. At 4 MiB tokio is
+  ahead by 31.5% req/s and 18.9% kcyc/req: the gap RINGLINE-62 measured
+  at main with zc off (tokio +36.1% req/s), which its zero-copy arm had
+  closed (978.5 req/s, 64ce4238, before the rule) and the half-pool rule
+  reopens (758 req/s here).
+- Fixed against unreg: -0.1% kcyc/req and +1.2% req/s at 1 MiB, +0.3%
+  kcyc/req and -0.7% req/s at 4 MiB, all within the floor. The prediction
+  (-2 to -6% kcyc/req at 1 MiB) is refuted on the rack, though met on EC2
+  (-6.8%). I do not know why the two differ; the profiled arms below test
+  whether the pinning frames left the rack profile.
+
 ### Which kernels take which path
 
 | kernel | pool registered | pages | measured on |
