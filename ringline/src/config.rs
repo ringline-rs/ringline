@@ -659,7 +659,8 @@ impl Config {
     /// configured (`tls` or `tls_client`); a plaintext runtime registers no
     /// pool.
     /// `max_registered_regions` must be below 16384, the most slots a
-    /// fixed-buffer table has, which leaves the slot past them for the pool. Launch clears `tls_send_zc_registered`
+    /// fixed-buffer table has, which leaves the slot past them for the pool.
+    /// Launch clears `tls_send_zc_registered`
     /// when the probe did not pass a fixed `SENDMSG_ZC` for the pool's kind
     /// of memory, so this is then false too.
     #[cfg_attr(not(any(has_io_uring, test)), allow(dead_code))]
