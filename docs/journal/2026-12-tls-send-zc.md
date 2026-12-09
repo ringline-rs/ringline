@@ -299,7 +299,15 @@ branch.
 
 ### Gate on the merged head
 
-See the entry below, filled in when the gate finishes.
+Experiment 01a25893-16a3-71f4-ff73-a64eb421402e (context
+01a25893-064a-702a-5031-00708e4e47e7) runs `experiments/tls-send-zc-verify.toml`
+on a tarball of 5044b150 (upstream/main merged in). At 2026-12-09T03:12Z it
+was still unscheduled, 60th of 100 in the queue. Its result is not recorded
+here: the gates and the seven mutations (`run_slots_kept`, `never_zc`,
+`always_zc`, `unix_zc`, `no_pool_bound`, `enomem_per_slot`,
+`no_partial_settle`) have not been seen to pass. The new unit tests were
+written without a compile on Linux (macOS cannot build the io_uring path),
+so a compile error in them is possible.
 
 ## Lessons / open questions
 
