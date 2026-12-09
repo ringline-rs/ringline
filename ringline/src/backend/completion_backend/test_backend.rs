@@ -705,7 +705,7 @@ impl CompletionBackend for TestBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::completion_backend::contract::{TestHarness, any_fd};
+    use crate::backend::completion_backend::contract::{self, TestHarness, any_fd};
 
     contract_tests!(fifo, TestHarness::new(TestOptions::default()));
     contract_tests!(
@@ -726,6 +726,42 @@ mod tests {
             send_buffer: SEND_BUFFER,
         })
     );
+
+    /// `contract::all` and `contract_tests!` expand the same name list, in
+    /// the same order, so a name added to it is in both.
+    #[test]
+    fn all_lists_the_contract_tests() {
+        let all: Vec<&str> = contract::all::<TestHarness>()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(all, fifo::NAMES);
+        assert_eq!(all, reversed_with_hints::NAMES);
+        for name in contract::DATAGRAM_TESTS {
+            assert!(all.contains(name), "{name} is not a contract test");
+        }
+    }
+
+    /// Each entry of `contract::all` runs its function on a new harness:
+    /// every one passes on the default `TestBackend`, and the ones that call
+    /// `Harness::datagram` are exactly `contract::DATAGRAM_TESTS`, which a
+    /// harness without datagram sockets skips.
+    #[test]
+    fn all_runs_each_contract_test() {
+        let mut datagram = Vec::new();
+        for (name, run) in contract::all::<TestHarness>() {
+            eprintln!("contract: {name}");
+            contract::DATAGRAM_CALLED.set(false);
+            run();
+            if contract::DATAGRAM_CALLED.get() {
+                datagram.push(name);
+            }
+        }
+        let mut listed = contract::DATAGRAM_TESTS.to_vec();
+        datagram.sort_unstable();
+        listed.sort_unstable();
+        assert_eq!(datagram, listed);
+    }
 
     fn limits() -> Limits {
         Limits {
