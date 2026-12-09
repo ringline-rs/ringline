@@ -98,6 +98,24 @@ pub(crate) struct SizesSet {
     pub(crate) cq_entries: bool,
 }
 
+/// What limits the send-pool slots that TLS zero-copy runs hold; see
+/// [`ConfigBuilder::tls_send_zc_pool_limit`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TlsSendZcPoolLimit {
+    /// A run goes out copying while fewer than half the pool's slots are
+    /// free, whatever holds them: queued ciphertext, copying sends in the
+    /// kernel, reservations and zero-copy runs alike (RINGLINE-62).
+    #[default]
+    PoolUsed,
+    /// A run goes out copying when the slots held by zero-copy runs, from
+    /// their push to their last notification, would exceed half the pool
+    /// with the run's own slots added (RINGLINE-65). Ciphertext queued
+    /// behind a connection's send in the kernel, and copying sends, do not
+    /// count.
+    ZeroCopyHeld,
+}
+
 /// Configuration for the io_uring driver.
 #[derive(Clone)]
 pub struct Config {
@@ -248,6 +266,9 @@ pub struct Config {
     /// zero-copy runs name it. See
     /// [`ConfigBuilder::tls_send_zc_registered`].
     pub(crate) tls_send_zc_registered: bool,
+    /// What limits the pool slots zero-copy runs hold. See
+    /// [`ConfigBuilder::tls_send_zc_pool_limit`].
+    pub(crate) tls_send_zc_pool_limit: TlsSendZcPoolLimit,
     /// Whether the registered send pool is mapped on 2 MiB huge pages. See
     /// [`ConfigBuilder::tls_send_zc_pool_huge_pages`].
     pub(crate) tls_send_zc_pool_huge_pages: bool,
@@ -545,6 +566,7 @@ impl Default for Config {
             send_copy_slot_size: 16448,
             send_zc_threshold: 4096,
             tls_send_zc_threshold: 0,
+            tls_send_zc_pool_limit: TlsSendZcPoolLimit::PoolUsed,
             tls_send_zc_registered: false,
             tls_send_zc_pool_huge_pages: false,
             fixed_buffer_sends: true,
@@ -639,6 +661,12 @@ impl Config {
     /// off. See [`ConfigBuilder::tls_send_zc_threshold`].
     pub fn tls_send_zc_threshold(&self) -> u32 {
         self.tls_send_zc_threshold
+    }
+
+    /// What limits the pool slots TLS zero-copy runs hold. See
+    /// [`ConfigBuilder::tls_send_zc_pool_limit`].
+    pub fn tls_send_zc_pool_limit(&self) -> TlsSendZcPoolLimit {
+        self.tls_send_zc_pool_limit
     }
 
     /// Whether TLS zero-copy runs may be sent from the send pool registered
@@ -1553,6 +1581,24 @@ impl ConfigBuilder {
     /// mio, and in a `--cfg ringline_uring_backend` build, it has no effect.
     pub fn tls_send_zc_threshold(mut self, bytes: u32) -> Self {
         self.config.tls_send_zc_threshold = bytes;
+        self
+    }
+
+    /// Choose what limits the send-pool slots held by the TLS zero-copy runs
+    /// of [`tls_send_zc_threshold`](Self::tls_send_zc_threshold). Default:
+    /// [`TlsSendZcPoolLimit::PoolUsed`].
+    ///
+    /// A zero-copy run holds its slots until the kernel's notification,
+    /// which comes after the peer acknowledges the bytes, so peers that do
+    /// not read could hold the whole pool. Each limit keeps them to half of
+    /// it. `PoolUsed` counts every slot in use, so ciphertext sealed ahead of
+    /// the wire also turns zero-copy off; `ZeroCopyHeld` counts only slots
+    /// held by zero-copy runs.
+    ///
+    /// Applies only to the io_uring driver (the default Linux build); on
+    /// mio, and in a `--cfg ringline_uring_backend` build, it has no effect.
+    pub fn tls_send_zc_pool_limit(mut self, limit: TlsSendZcPoolLimit) -> Self {
+        self.config.tls_send_zc_pool_limit = limit;
         self
     }
 

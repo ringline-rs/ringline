@@ -625,6 +625,8 @@ pub use buffer::fixed::RegionId;
 pub use config::Config;
 /// Builder for [`Config`] with discoverable methods and `build()` validation.
 pub use config::ConfigBuilder;
+/// What limits the send-pool slots TLS zero-copy runs hold.
+pub use config::TlsSendZcPoolLimit;
 /// Direct I/O configuration.
 pub use direct_io::DirectIoConfig;
 /// Direct I/O file handle.
