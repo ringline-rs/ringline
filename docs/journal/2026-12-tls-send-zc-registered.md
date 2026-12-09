@@ -1,7 +1,8 @@
 # TLS zero-copy runs from a registered send pool
 
-- **Status:** open. Proposal 1 built and gated on kernel.org 7.3.4; rack
-  arms submitted.
+- **Status:** closed. Registration: GO, opt-in. Huge-page pool: GO,
+  opt-in, where the probe passes huge pages. Proposal 2: NO-GO for now.
+  The half-pool rule at 4 MiB moves to RINGLINE-65.
 - **Span:** Dec 2026 · RINGLINE-64 · branch `task/ringline-64`, based on
   45687c75 (RINGLINE-62 merged) · SystemsLab contexts
   `01a2596f-1ba3-70e7-e9ff-98e6925f8bbf` (io_uring gate) and
@@ -125,6 +126,46 @@ at 4 MiB, against 7.1-7.3 in 64ce4238 (RINGLINE-62, before the half-pool
 rule); at 1 MiB they are 1.80 in every build. At 4 MiB the half-pool rule
 sends most runs copying. The rack's 4 MiB cells agree (next section).
 
+### Rack profiles at 1 MiB
+
+Two profiled arms a side (`submitted-rl64-prof.txt`, `perf.folded`), db27d695.
+Microseconds per request are the sample share times 4 cores over the arm's
+req/s. Profiled arms: fixed 4204 req/s and 5392 kcyc/req, unreg 4186 and
+5425 (2 reps each).
+
+| frames (inclusive share of samples) | unreg | fixed |
+|---|---|---|
+| `gup_fast_fallback` | 4.86-5.07% | 0.00% |
+| `zerocopy_fill_skb_from_iter` | 5.66-5.85% | 0.03-0.04% |
+| `io_sendmsg_zc` | 12.13% | 6.78% |
+| `io_import_reg_vec` | 0 | 0.64% |
+| `sk_page_frag_refill` | 0.20% | 1.12% |
+| `__skb_zcopy_downgrade_managed` | 0 | 0.14% |
+
+| bucket, µs/req | unreg | fixed |
+|---|---|---|
+| total | 956 | 951 |
+| `io_sendmsg_zc` | 116 | 65 |
+| copying `tcp_sendmsg` | 11 | 36 |
+| libc | 414 | 425 |
+| ringline and server code | 72 | 81 |
+| AES-GCM | 257 | 256 |
+| receive | 69 | 69 |
+
+- The pinning frames are absent from the fixed profile on the rack too.
+- The zero-copy send costs 51 µs/req less, and the copying `sendmsg`
+  25 µs/req more. Zero-copy runs per request were 1.66 in both fixed
+  arms against 1.77 in both unreg arms, so more of the fixed arms' runs
+  went out copying. `sk_page_frag_refill` (page allocation for copied
+  bytes, most of it in `kernel_init_pages`) is part of that.
+- I do not know why the fixed arms send fewer runs zero-copy. One
+  untested explanation: notifications for runs from the registered pool
+  arrive later, so the half-pool rule binds more often. Recording
+  notification latency per run kind would test it.
+- So on the rack the saving is real at the send but is offset elsewhere,
+  and kcyc/req does not move. On EC2 the same build gained 6.8%. The
+  difference between the two is not explained.
+
 ### EC2 pool size at 4 MiB (BAKEOFF, from the lead)
 
 Source: bakeoff 37e0b3d, `cachebench/results/ec2-rl64/cells-pool.tsv`.
@@ -213,3 +254,28 @@ set.
   follows the bytes per `sendmsg` call) was not tested and is not needed:
   fixed sends from base pages left segment length unchanged, and huge pages
   restored it.
+
+## Decision
+
+- Registered send pool (`tls_send_zc_registered`): GO, off by default.
+  On EC2 7.3.4 at 1 MiB it cut kcyc/req 6.8% and raised req/s 6.0%
+  against unregistered zero-copy, and closed the gap to multiring to
+  within the floor. At 4 MiB on EC2 it cut kcyc/req 2.4%. On the rack
+  (Debian 7.1) it removed the pinning frames but moved neither kcyc/req
+  nor req/s outside the floor at either size. It made nothing worse
+  anywhere it was measured. It stays off by default because it charges
+  each worker's whole pool to `RLIMIT_MEMLOCK` (16,842,752 bytes at the
+  default pool) and the rack shows no gain.
+- Huge-page pool (`tls_send_zc_pool_huge_pages`): GO, off by default.
+  On a kernel whose probe passes huge pages (EC2 `k734ts`) it cut
+  kcyc/req another 4.4% against the base-page pool and restored wire
+  segment length to a copying sender's. Kernel.org 7.3.4 refuses it, and
+  launch then registers nothing and logs why.
+- Proposal 2 (contiguous sealing for kernels before 6.15): NO-GO for now.
+  The per-send pinning it would remove cost 0-7% of kcyc/req where
+  registration removed it (rack and EC2), while at 4 MiB the half-pool
+  rule decides more (RINGLINE-65: up to 11.7% kcyc/req from pool size
+  alone). Reopen if RINGLINE-65 makes zero-copy carry most bytes at
+  4 MiB and 6.12 deployments still matter.
+- Shorter wire segments: caused by one frag per base page against the
+  17-frag skb cap; huge pages fix it, registration alone does not.
