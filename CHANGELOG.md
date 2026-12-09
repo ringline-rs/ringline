@@ -59,7 +59,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   exceed half the pool, so ciphertext queued behind a connection's send no
   longer turns zero-copy off. With 4 MiB TLS replies, 32 connections a
   worker and 2048 slots, `PoolUsed` sent 0.8-0.9 runs per request zero-copy
-  and `ZeroCopyHeld` 6.5 (one run of each). The `ringline/tls_zc_pool`
+  and `ZeroCopyHeld` 6.5 (two `PoolUsed` runs and one `ZeroCopyHeld`
+  run). The `ringline/tls_zc_pool`
   counters record the runs checked and refused and the slots in use at
   each. No effect on mio. bench-server takes
   `--tls-send-zc-pool-limit pool-used|zero-copy-held` and

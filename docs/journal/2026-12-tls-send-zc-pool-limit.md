@@ -104,7 +104,7 @@ pool line at all. `Config::registers_send_pool` required `tls` or
 `RinglineBuilder::bind_tls`, which fills `listener_tls` instead. So on
 merged main (c061e18f) a server whose TLS is per-listener never registers
 the pool, and `tls_send_zc_registered` has no effect. The TLS check came in
-56c7c66d (RINGLINE-64's second review round), after the builds RINGLINE-64
+a6dca1c1 (RINGLINE-64's second review round), after the builds RINGLINE-64
 measured (db27d695, 372a59e2), so its numbers stand. bench-server sets
 `tls` and was not affected. 7fc2bb94 counts `listener_tls`; launch fills it
 before the memlock count and the probe (`worker.rs`). Only three arms of
@@ -127,7 +127,7 @@ counter line (`pool.py`):
 Reservations were 0 at every refusal. Queued ciphertext, sealed and waiting
 behind the connection's send in the kernel, is about 79% of the used slots
 when the rule refuses; zero-copy runs hold under 3%. Prediction 1 holds in
-all three arms. With 32 connections a worker and 256 slots a reply, eight
+all three arms. With 32 connections a worker and 256 slots a reply, four
 sealed replies fill half the pool.
 
 ### What zero-copy runs hold when nothing limits them
@@ -153,14 +153,14 @@ Round b, context `01a23e97-0c6d-7088-8562-f507969fc5ec`, bins `bins-rl65b`
 | used2 (the same) | 0.80 | 763 | 24894 | 264 ms |
 | held (`ZeroCopyHeld`, 2048) | 6.47 | 988 | 21414 | 160 ms |
 | used8k (`PoolUsed`, 8192) | 7.15 | 1025 | 21100 | 255 ms |
-| off (zc off, 2048) | 0 | 739 | 25894 | 296 ms |
+| off (zc off, 2048), `01a25c4a-f552` | 0 | 739 | 25894 | 296 ms |
 
 - used against used2 (A-vs-A, one run each): -0.1% req/s, -0.2% kcyc/req.
 - held against used: +29.3% req/s, -14.1% kcyc/req. Prediction 3 holds
   (6.47 runs/req, within 3-7).
 - held against used8k: -3.6% req/s, +1.5% kcyc/req. At 2048 slots
   `ZeroCopyHeld` comes within 4% of the 8192-slot pool, without the
-  extra 101 MiB a worker of registered memory.
+  extra 96 MiB a worker of registered memory.
 - used8k against used: +34.2% req/s, -15.4% kcyc/req, the rack's
   counterpart of EC2's -11.7%.
 - RINGLINE-64 measured tokio at 997 req/s and 20352 kcyc/req on the same

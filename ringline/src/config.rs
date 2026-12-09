@@ -112,14 +112,13 @@ pub(crate) struct SizesSet {
 pub enum TlsSendZcPoolLimit {
     /// A run goes out copying while fewer than half the pool's slots are
     /// free, whatever holds them: queued ciphertext, copying sends in the
-    /// kernel, reservations and zero-copy runs alike (RINGLINE-62).
+    /// kernel, reservations and zero-copy runs alike.
     #[default]
     PoolUsed,
     /// A run goes out copying when the slots held by zero-copy runs, from
     /// their push to their last notification, would exceed half the pool
-    /// with the run's own slots added (RINGLINE-65). Ciphertext queued
-    /// behind a connection's send in the kernel, and copying sends, do not
-    /// count.
+    /// with the run's own slots added. Ciphertext queued behind a
+    /// connection's send in the kernel, and copying sends, do not count.
     ZeroCopyHeld,
 }
 
@@ -1554,9 +1553,9 @@ impl ConfigBuilder {
     /// With [`tls_send_zc_threshold`](Self::tls_send_zc_threshold) set, a
     /// zero-copy run keeps its slots until the peer acknowledges its bytes,
     /// and [`tls_send_zc_pool_limit`](Self::tls_send_zc_pool_limit) keeps
-    /// such runs to half the pool; size `count` from the connections a worker
-    /// serves and the bytes each keeps unacknowledged in its socket (that
-    /// method's documentation has measured figures). With
+    /// such runs to half the pool; size `count` from the slots zero-copy runs
+    /// hold, which the `ringline/tls_zc_pool` counters report (that method's
+    /// documentation has measured figures). With
     /// [`tls_send_zc_registered`](Self::tls_send_zc_registered) each slot is
     /// charged to `RLIMIT_MEMLOCK`.
     pub fn send_pool(mut self, count: u16, slot_size: u32) -> Self {
@@ -1627,11 +1626,14 @@ impl ConfigBuilder {
     /// slots, sealed ciphertext waiting behind each connection's send held
     /// about 79% of the slots in use when `PoolUsed` refused a run, and
     /// zero-copy runs under 3%: `PoolUsed` sent 0.8-0.9 runs per request
-    /// zero-copy, `ZeroCopyHeld` 6.5 (one run of each on a rack, RINGLINE-65).
-    /// Unlimited (8192 slots), zero-copy runs held about 1390 slots a worker
-    /// there, about 700 KiB a connection. Under `ZeroCopyHeld` a pool of about
-    /// twice what zero-copy runs hold never refuses; under `PoolUsed` the
-    /// pool must also hold the ciphertext sealed ahead of the wire. Neither
+    /// zero-copy, `ZeroCopyHeld` 6.5 (two `PoolUsed` runs and one
+    /// `ZeroCopyHeld` run, on a rack). With 8192 slots, where `PoolUsed`
+    /// refused 0.4% of runs, zero-copy runs held 1390 slots a worker on
+    /// average at a check, about 700 KiB a connection (one run). Under
+    /// `ZeroCopyHeld` a pool smaller than twice the peak holdings refuses
+    /// some runs, so twice the mean is a lower bound for sizing; under
+    /// `PoolUsed` the pool must also hold the ciphertext sealed ahead of the
+    /// wire. Neither
     /// limit allocates anything. `ringline/tls_zc_pool` counts the runs each
     /// limit checks and refuses, and the slots held at each.
     ///

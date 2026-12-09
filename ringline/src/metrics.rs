@@ -48,8 +48,8 @@ pub static UDP: ShardedCounterGroup = ShardedCounterGroup::new(5);
 pub static RECV_ARRIVAL: ShardedCounterGroup = ShardedCounterGroup::new(recv_arrival::COUNT);
 
 /// io_uring: what holds the send pool when a TLS run is checked against the
-/// zero-copy pool limit (`ConfigBuilder::tls_send_zc_pool_limit`,
-/// RINGLINE-65). See [`tls_zc_pool`].
+/// zero-copy pool limit (`ConfigBuilder::tls_send_zc_pool_limit`). See
+/// [`tls_zc_pool`].
 #[metric(
     name = "ringline/tls_zc_pool",
     description = "TLS zero-copy runs checked against the pool limit, refusals, and the send-pool slots held at each check"
@@ -305,10 +305,13 @@ pub mod recv_arrival {
 /// `zero_copy_hold_cap`). The `*_AT_CHECK` sums are taken at every check
 /// and the `*_AT_REFUSAL` sums at the checks the limit refused; divided by
 /// `CHECKED` or `REFUSED` they give the mean slots held. The run's own slots
-/// are counted in `USED_*`. Slots in use that are held neither by a run in
-/// the send slab nor by a reservation are ciphertext queued on a connection
-/// and not yet submitted, the slot of a single copying send in flight, and
-/// slots being filled.
+/// are counted in `USED_*`. A run whose push the ring refused is checked
+/// again when the push is retried. Slots in use that are held neither by a
+/// run in the send slab nor by a reservation are bytes queued on a
+/// connection and not yet submitted (ciphertext on a TLS connection), the
+/// slot of a single copying send in flight, the slot of a send slab entry
+/// that is not a run (a mixed `send_parts` or a forward, which holds it
+/// until its notifications), and slots being filled.
 pub mod tls_zc_pool {
     /// Runs checked against the pool limit.
     pub const CHECKED: usize = 0;
@@ -322,7 +325,8 @@ pub mod tls_zc_pool {
     /// The part of `ZC_AT_CHECK` held by runs whose operation completed and
     /// which wait only for notifications.
     pub const ZC_NOTIF_AT_CHECK: usize = 4;
-    /// Sum of the slots held by copying runs in the kernel at each check.
+    /// Sum of the slots held by copying runs at each check, in the kernel
+    /// or waiting for room to resubmit.
     pub const COPY_RUN_AT_CHECK: usize = 5;
     /// `USED_AT_CHECK` at refusals only.
     pub const USED_AT_REFUSAL: usize = 6;
@@ -337,10 +341,12 @@ pub mod tls_zc_pool {
     /// Zero-copy runs whose operation completed, and the sum of nanoseconds
     /// from each one's first push to that completion.
     pub const ZC_OP_DONE: usize = 11;
+    /// The nanoseconds of `ZC_OP_DONE`.
     pub const ZC_OP_NS: usize = 12;
     /// Zero-copy runs released after their last notification, and the sum of
     /// nanoseconds from each one's operation completion to that release.
     pub const ZC_RELEASED: usize = 13;
+    /// The nanoseconds of `ZC_RELEASED`.
     pub const ZC_NOTIF_NS: usize = 14;
     pub const COUNT: usize = 15;
 }

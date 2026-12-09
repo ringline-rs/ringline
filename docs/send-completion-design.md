@@ -229,14 +229,17 @@ many bytes (RINGLINE-62; `docs/journal/2026-12-tls-send-zc.md`).
   connection's send in the kernel held about 79% of the used slots when
   `PoolUsed` refused a run, and zero-copy runs under 3%, so `PoolUsed`
   sent 0.8-0.9 runs per request zero-copy against 6.5 under
-  `ZeroCopyHeld` (one rack rep; the journal has the arms).
-- Sizing the pool. Under `ZeroCopyHeld` zero-copy stops binding once the
-  pool is about twice what zero-copy runs hold unconstrained, which is
-  about the bytes each connection has in its socket unacknowledged, times
-  the connections a worker serves. Measured at 4 MiB replies, 32
-  connections a worker: 1390 slots (22 MiB) a worker with an 8192-slot
-  pool. Under `PoolUsed` the pool must also hold the ciphertext sealed
-  ahead of the wire, up to a whole reply per connection. With
+  `ZeroCopyHeld` (two `PoolUsed` runs and one `ZeroCopyHeld` run, on a
+  rack; the journal has the arms).
+- Sizing the pool. Under `ZeroCopyHeld` a run is refused when zero-copy
+  holdings, with the run, would pass half the pool, so a pool smaller
+  than twice the peak holdings refuses some runs. Measured at 4 MiB
+  replies, 32 connections a worker, with an 8192-slot pool under
+  `PoolUsed` (which refused 0.4% of runs): zero-copy runs held 1390 slots
+  (22 MiB) a worker on average at a check (one run). Twice that mean is a
+  lower bound; `ringline/tls_zc_pool` reports the holdings of a given
+  workload. Under `PoolUsed` the pool must also hold the ciphertext sealed
+  ahead of the wire, the replies queued on each connection. With
   `tls_send_zc_registered` every slot is registered and charged to
   `RLIMIT_MEMLOCK` (16448 B a slot at the default slot size); the limit
   itself allocates nothing. `ringline/tls_zc_pool` shows how often the
@@ -299,8 +302,7 @@ effect only with a non-zero `tls_send_zc_threshold`,
   the pool; the threshold, the Unix-domain rule, `zero_copy_hold_cap` and
   the pool limit decide that exactly as above.
 - TLS configured on a listener with `RinglineBuilder::bind_tls` counts as
-  TLS configured (`listener_tls`). Before 7fc2bb94 it did not, and such a
-  server never registered the pool (RINGLINE-65).
+  TLS configured (`listener_tls`).
 - Record order is unchanged (Domain Invariant 2): the run is still one
   operation at the head of the connection's send queue, built by
   `submit_coalesced_run` with the same slab entry and msghdr; only the
