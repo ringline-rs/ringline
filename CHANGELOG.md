@@ -27,7 +27,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `SENDMSG_ZC` for it (Linux 6.15 and later); elsewhere runs are sent as
   without the setting: launch runs the probe first and, when it did not
   pass, turns the setting off with a `warn` line, and the pool is neither
-  registered nor charged. Otherwise the registration charges the whole pool
+  registered nor charged. Launch also turns it off, with a `warn` line,
+  when `RLIMIT_MEMLOCK`'s hard limit has no room for the probe beside what
+  the workers need at the default ring sizes. Otherwise the registration charges the whole pool
   (`count * slot_size`, rounded up to a page per worker, or to 2 MiB per
   worker with `tls_send_zc_pool_huge_pages`) to
   `RLIMIT_MEMLOCK`, which launch counts, and each worker logs one `info`

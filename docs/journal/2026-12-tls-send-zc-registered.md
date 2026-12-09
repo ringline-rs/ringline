@@ -5,7 +5,8 @@
   The half-pool rule at 4 MiB moves to RINGLINE-65.
 - **Span:** Dec 2026 · RINGLINE-64 · branch `task/ringline-64`, based on
   45687c75 (RINGLINE-62 merged) · SystemsLab contexts
-  `01a2596f-1ba3-70e7-e9ff-98e6925f8bbf` (io_uring gate) and
+  `01a2596f-1ba3-70e7-e9ff-98e6925f8bbf` and
+  `01a25a7f-fb79-705e-3477-574b446ead71` (io_uring gate) and
   `01a23e97-0c6d-7088-8562-f507969fc5ec` (cachebench arms, shared with
   RINGLINE-62; RINGLINE-64 arms are labelled `rl64`)
 
@@ -48,18 +49,19 @@ zc unregistered (twice, for the A-vs-A floor) and zc fixed.
 
 ### Verification
 
-`experiments/tls-send-zc-fixed-verify.toml`, context
-`01a2596f-1ba3-70e7-e9ff-98e6925f8bbf`:
+`experiments/tls-send-zc-fixed-verify.toml`, contexts
+`01a2596f-1ba3-70e7-e9ff-98e6925f8bbf` and (56c7c66d)
+`01a25a7f-fb79-705e-3477-574b446ead71`, in commit order:
 
 | commit | image | experiment | result |
 |---|---|---|---|
 | db27d695 | kernel.org 7.3.4 (`debian-13-7.3-mainline`) | `01a2596f-2d6f` | all gates pass; 5 of 5 mutations caught; probe passes a fixed `SENDMSG_ZC` from base pages, and the loopback test's runs go out fixed and decrypt in order |
 | db27d695 | Debian 6.12 | `01a2596f-2dd3` | all gates pass; the probe does not pass a fixed `SENDMSG_ZC` (6.12 is before 6.15), so runs use plain iovecs |
-| 56c7c66d | kernel.org 7.3.4 | `01a25a92-f060` | all gates pass; 10 of 10 mutations caught, including `no_tls_check` and `refused_runs_probe` (review round 2) |
-| 56c7c66d | Debian 6.12 | `01a25a92-f0d8` | all gates pass; runs use plain iovecs |
+| 372a59e2 | kernel.org 7.3.4 | `01a25999-1186` | all gates pass; 7 of 7 mutations caught; base pages pass, huge pages are refused (this image has no charge fix); the huge-page pool was 6144 of 6144 kB `AnonHugePages` under THP `always` |
 | 372a59e2 | Debian 6.12 | `01a25999-11e6` | all gates pass; the probe does not pass a fixed `SENDMSG_ZC`, so runs use plain iovecs |
 | 29283685 | kernel.org 7.3.4 | `01a259bf-150c` | all gates pass; 8 of 8 mutations caught |
-| 372a59e2 | kernel.org 7.3.4 | `01a25999-1186` | all gates pass; 7 of 7 mutations caught; base pages pass, huge pages are refused (this image has no charge fix); the huge-page pool was 6144 of 6144 kB `AnonHugePages` under THP `always` |
+| 56c7c66d | kernel.org 7.3.4 | `01a25a92-f060` | all gates pass; 10 of 10 mutations caught, including `no_tls_check` and `refused_runs_probe` (review round 2) |
+| 56c7c66d | Debian 6.12 | `01a25a92-f0d8` | all gates pass; runs use plain iovecs |
 
 Each mutation failed a test on an assertion, not a compile error. The
 `no_advice` mutation is caught because `base_pages_in` requires `nh`
@@ -235,7 +237,7 @@ reps a cell. "main" is 45687c75; unreg, unreg2 and fixed are db27d695.
 | 6.15+ without the huge-page charge fix (kernel.org 7.3.4) | yes, base-page pool only; a huge-page pool is refused at launch and runs are unregistered | base | gate `01a25999-1186`, EC2 `k734` |
 | with the charge fix (`k734ts`) | yes, either kind | base or huge | EC2 `k734ts` |
 
-So most users of 6.15+ kernels get the base-page path. The huge-page path
+Kernel.org 7.3.4 without the charge fix takes the base-page path. The huge-page path
 needs a kernel whose probe passes huge pages, and `tls_send_zc_pool_huge_pages`
 set.
 

@@ -227,8 +227,8 @@ run as a `SENDMSG_ZC` that names the send pool as a registered buffer
 (`IORING_RECVSEND_FIXED_BUF`), so the kernel takes the pages from the
 registration instead of looking them up and pinning them per send
 (RINGLINE-64; `docs/journal/2026-12-tls-send-zc-registered.md`). It takes
-effect only with a non-zero `tls_send_zc_threshold` and
-`fixed_buffer_sends` on.
+effect only with a non-zero `tls_send_zc_threshold`,
+`fixed_buffer_sends` on, and `tls` or `tls_client` configured.
 
 - Registration is decided at launch. Before it counts `RLIMIT_MEMLOCK`,
   launch runs the fixed-buffer send probe (`decide_send_pool_registration`
@@ -290,8 +290,7 @@ effect only with a non-zero `tls_send_zc_threshold` and
   6.15 a base-page pool is registered where the probe passes it (measured
   on kernel.org 7.3.4). A huge-page pool is registered only on a kernel
   with the huge-page charge fix: kernel.org 7.3.4 refuses it, and a 7.3.4
-  build carrying the truesize patch passes it. Kernel.org 7.3.4 takes the
-  base-page path.
+  build carrying the truesize patch passes it.
 - Pages and segment length. A zero-copy skb takes one frag per page. From
   a base-page pool a 64 KB skb needs 16 or more frags and stops at the
   17-frag cap, so GSO cuts short segments; from a huge-page pool the
@@ -302,8 +301,9 @@ effect only with a non-zero `tls_send_zc_threshold` and
 #### The half-pool rule at 4 MiB replies
 
 At 4 MiB the half-pool rule sends most runs copying (0.5-0.95
-zero-copy runs per request, against 7.1-7.3 before the rule), so
-registration gains 2.3% kcyc/req there against 6.8% at 1 MiB.
+zero-copy runs per request, against 7.1-7.3 before the rule). On EC2
+7.3.4, registration gains 2.3% kcyc/req there against 6.8% at 1 MiB; on
+the rack neither size moved outside the floor.
 `over_half_used` counts every pool slot in use, including queued
 ciphertext. RINGLINE-65 tracks changing what it counts or how the pool is
 sized.

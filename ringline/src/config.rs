@@ -1573,7 +1573,9 @@ impl ConfigBuilder {
     /// which needs Linux 6.15 or later, launch turns this setting off, logs
     /// the reason at `warn`, and runs go out as the unregistered
     /// `SENDMSG_ZC` they use without it; the pool is then neither registered
-    /// nor charged.
+    /// nor charged. Launch also turns it off, with a `warn` line, when
+    /// `RLIMIT_MEMLOCK`'s hard limit has no room for the probe beside what
+    /// the workers need at the default ring sizes.
     ///
     /// Otherwise each worker maps its pool (on base pages: advised
     /// `MADV_NOHUGEPAGE` before anything touches it), registers it, and logs
