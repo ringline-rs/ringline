@@ -59,6 +59,27 @@ pub struct InFlightSendSlab {
     /// occupant of the slot, which can wait for notifications after it closes,
     /// do not count against the next. Grows to the highest index seen.
     held: Vec<(u32, u16)>,
+    /// Pool slots held by entries pushed as zero-copy runs of TLS ciphertext
+    /// ([`note_run_pushed`](Self::note_run_pushed)), from the push to the
+    /// release after the last notification.
+    zc_slots: u32,
+    /// The part of `zc_slots` whose operation has completed, so the entries
+    /// wait only for notifications.
+    zc_notif_slots: u32,
+    /// Pool slots held by entries pushed as copying runs, from the push to
+    /// the release at the operation's completion.
+    copy_slots: u32,
+}
+
+/// How an entry's coalesced run was first pushed
+/// ([`InFlightSendSlab::note_run_pushed`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RunKind {
+    /// Not a run counted in the slab's run totals (a `send_parts` or forward
+    /// entry, or a run not yet pushed).
+    None,
+    Copy,
+    ZeroCopy,
 }
 
 struct InFlightSendEntry {
@@ -112,6 +133,12 @@ struct InFlightSendEntry {
     pending_notifs: u32,
     awaiting_notifications: bool,
     in_use: bool,
+    /// How the run was first pushed; counted in the slab's run totals until
+    /// the entry is released.
+    run_kind: RunKind,
+    /// `monotonic_ns` at a zero-copy run's first push, then at its operation's
+    /// completion; for `ringline/tls_zc_pool` `zc_op_ns` and `zc_notif_ns`.
+    run_ns: u64,
 }
 
 impl InFlightSendSlab {
@@ -143,6 +170,8 @@ impl InFlightSendSlab {
                 pending_notifs: 0,
                 awaiting_notifications: false,
                 in_use: false,
+                run_kind: RunKind::None,
+                run_ns: 0,
             });
         }
         let free_list: Vec<u16> = (0..capacity).rev().collect();
@@ -150,6 +179,9 @@ impl InFlightSendSlab {
             entries,
             free_list,
             held: Vec::new(),
+            zc_slots: 0,
+            zc_notif_slots: 0,
+            copy_slots: 0,
         }
     }
 
@@ -202,6 +234,7 @@ impl InFlightSendSlab {
         entry.pending_notifs = 0;
         entry.awaiting_notifications = false;
         entry.in_use = true;
+        entry.run_kind = RunKind::None;
 
         // Build msghdr
         entry.msghdr = unsafe { std::mem::zeroed() };
@@ -258,6 +291,7 @@ impl InFlightSendSlab {
         entry.pending_notifs = 0;
         entry.awaiting_notifications = false;
         entry.in_use = true;
+        entry.run_kind = RunKind::None;
 
         entry.msghdr = unsafe { std::mem::zeroed() };
         entry.msghdr.msg_iov = entry.iovecs.as_mut_ptr();
@@ -394,7 +428,52 @@ impl InFlightSendSlab {
 
     /// Mark that the operation CQE has been received and we're waiting for notifications.
     pub fn mark_awaiting_notifications(&mut self, idx: u16) {
-        self.entries[idx as usize].awaiting_notifications = true;
+        let entry = &mut self.entries[idx as usize];
+        if entry.run_kind == RunKind::ZeroCopy && !entry.awaiting_notifications {
+            self.zc_notif_slots += entry.pool_slot_count as u32;
+            let now = crate::recv::arrival::monotonic_ns();
+            crate::metrics::TLS_ZC_POOL.increment(crate::metrics::tls_zc_pool::ZC_OP_DONE);
+            crate::metrics::TLS_ZC_POOL.add(
+                crate::metrics::tls_zc_pool::ZC_OP_NS,
+                now.saturating_sub(entry.run_ns),
+            );
+            entry.run_ns = now;
+        }
+        entry.awaiting_notifications = true;
+    }
+
+    /// Count a coalesced run (`allocate_coalesced`) as pushed, as a
+    /// zero-copy run or a copying one, in the slab's run totals
+    /// ([`zc_slots`](Self::zc_slots), [`copy_slots`](Self::copy_slots))
+    /// until its release. Called once, at the run's first push.
+    pub fn note_run_pushed(&mut self, idx: u16, zero_copy: bool) {
+        let entry = &mut self.entries[idx as usize];
+        debug_assert_eq!(entry.run_kind, RunKind::None);
+        let n = entry.pool_slot_count as u32;
+        if zero_copy {
+            entry.run_kind = RunKind::ZeroCopy;
+            entry.run_ns = crate::recv::arrival::monotonic_ns();
+            self.zc_slots += n;
+        } else {
+            entry.run_kind = RunKind::Copy;
+            self.copy_slots += n;
+        }
+    }
+
+    /// Pool slots held by zero-copy runs, from their push to their release.
+    pub fn zc_slots(&self) -> usize {
+        self.zc_slots as usize
+    }
+
+    /// The part of [`zc_slots`](Self::zc_slots) held by runs that wait only
+    /// for notifications.
+    pub fn zc_notif_slots(&self) -> usize {
+        self.zc_notif_slots as usize
+    }
+
+    /// Pool slots held by copying runs, from their push to their release.
+    pub fn copy_slots(&self) -> usize {
+        self.copy_slots as usize
     }
 
     /// Check if this entry should be released (all notifications received after operation complete).
@@ -412,6 +491,24 @@ impl InFlightSendSlab {
     pub fn release(&mut self, idx: u16) -> PoolSlots {
         let entry = &mut self.entries[idx as usize];
         debug_assert!(entry.in_use);
+
+        let n = entry.pool_slot_count as u32;
+        match entry.run_kind {
+            RunKind::None => {}
+            RunKind::Copy => self.copy_slots -= n,
+            RunKind::ZeroCopy => {
+                self.zc_slots -= n;
+                if entry.awaiting_notifications {
+                    self.zc_notif_slots -= n;
+                    crate::metrics::TLS_ZC_POOL.increment(crate::metrics::tls_zc_pool::ZC_RELEASED);
+                    crate::metrics::TLS_ZC_POOL.add(
+                        crate::metrics::tls_zc_pool::ZC_NOTIF_NS,
+                        crate::recv::arrival::monotonic_ns().saturating_sub(entry.run_ns),
+                    );
+                }
+            }
+        }
+        entry.run_kind = RunKind::None;
 
         let mut slots = PoolSlots::EMPTY;
         if entry.pool_slot != u16::MAX {
@@ -607,6 +704,52 @@ impl InFlightSendSlab {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A zero-copy run's slots count in `zc_slots` from its push to its
+    /// release, and in `zc_notif_slots` once its operation completes; a
+    /// copying run's count in `copy_slots` until its release; an unpushed
+    /// entry counts nowhere.
+    #[test]
+    fn run_slots_are_counted_from_push_to_release() {
+        let mut slab = InFlightSendSlab::new(4);
+        let iov = [libc::iovec {
+            iov_base: std::ptr::null_mut(),
+            iov_len: 1,
+        }; 3];
+        let (zc, _) = slab
+            .allocate_coalesced(0, 0, &iov, &[1, 2, 3], 3, [])
+            .unwrap();
+        let (copy, _) = slab
+            .allocate_coalesced(1, 0, &iov[..2], &[4, 5], 2, [])
+            .unwrap();
+        let (refused, _) = slab
+            .allocate_coalesced(2, 0, &iov[..2], &[6, 7], 2, [])
+            .unwrap();
+        assert_eq!((slab.zc_slots(), slab.copy_slots()), (0, 0));
+        slab.note_run_pushed(zc, true);
+        slab.note_run_pushed(copy, false);
+        assert_eq!(
+            (slab.zc_slots(), slab.zc_notif_slots(), slab.copy_slots()),
+            (3, 0, 2)
+        );
+        slab.mark_awaiting_notifications(zc);
+        slab.mark_awaiting_notifications(zc);
+        assert_eq!(slab.zc_notif_slots(), 3, "counted once");
+        let _ = slab.release(refused);
+        let _ = slab.release(copy);
+        assert_eq!((slab.zc_slots(), slab.copy_slots()), (3, 0));
+        let _ = slab.release(zc);
+        assert_eq!(
+            (slab.zc_slots(), slab.zc_notif_slots(), slab.copy_slots()),
+            (0, 0, 0)
+        );
+        // A recycled entry starts uncounted.
+        let (again, _) = slab
+            .allocate_coalesced(0, 1, &iov, &[1, 2, 3], 3, [])
+            .unwrap();
+        let _ = slab.release(again);
+        assert_eq!(slab.zc_slots(), 0);
+    }
 
     #[test]
     fn a_slots_next_occupant_does_not_inherit_its_entries() {

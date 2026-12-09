@@ -200,16 +200,55 @@ many bytes (RINGLINE-62; `docs/journal/2026-12-tls-send-zc.md`).
   sends the slots came from. `submit_coalesced_run` coalesces when n >= 2,
   so a slot sent alone, including the head of a run when the send slab is
   full, is a copying `send` (`OpTag::Send` or `TlsSend`).
-- A Unix-domain connection, which refuses `SENDMSG_ZC` (#829), a
+- A Unix-domain connection, which refuses `SENDMSG_ZC` (#829), and a
   connection holding `zero_copy_hold_cap` slab entries while the slab is
-  over half used, and any run submitted while fewer than half of the
-  `SendCopyPool` slots are free, send the run with the copying `sendmsg`
-  (`tls_zc_min`, on both submit paths). Nothing is refused, since the
-  ciphertext is already in the pool. The pool rule is needed because a run
-  holds 2 to 32 slots against one slab entry, so the cap on entries does
-  not bound the pool: peers that stop reading could hold every slot until
-  their bytes are acknowledged or the connection is reset. With the rule,
-  half the pool stays available to copying sends on every worker.
+  over half used, send the run with the copying `sendmsg` (`tls_zc_min`,
+  on both submit paths). So does a run the pool limit refuses
+  (`zc_pool_allows`, called from `submit_coalesced_run`, where the run's
+  slot count is known). Nothing is refused, since the ciphertext is
+  already in the pool. The pool limit is needed because a run holds 2 to
+  32 slots against one slab entry, so the cap on entries does not bound
+  the pool: peers that stop reading could hold every slot until their
+  bytes are acknowledged or the connection is reset.
+- The pool limit (`ConfigBuilder::tls_send_zc_pool_limit`, RINGLINE-65;
+  `docs/journal/2026-12-tls-send-zc-pool-limit.md`). `PoolUsed`, the
+  default, copies a run while fewer than half the pool's slots are free,
+  whatever holds them. `ZeroCopyHeld` copies a run when the slots held by
+  zero-copy runs, with the run's own, would exceed half the pool.
+  `InFlightSendSlab` counts those slots from the run's first push
+  (`note_run_pushed`) to its release after the last notification, so the
+  count includes runs still in the kernel and runs waiting only for
+  notifications, and a run sent copying after `-ENOMEM` stays counted
+  until its release. Under either limit zero-copy runs hold at most half
+  the pool, and the other half is left to queued ciphertext, copying sends
+  and reservations; the non-reading-peer test
+  (`under_zero_copy_held_a_peer_that_does_not_read_holds_at_most_half_the_pool`)
+  shows a peer whose notifications never come holding 15 of 32 slots
+  while another connection takes 16. At 4 MiB replies with 2048 slots and
+  32 connections a worker, sealed ciphertext queued behind each
+  connection's send in the kernel held about 79% of the used slots when
+  `PoolUsed` refused a run, and zero-copy runs under 3%, so `PoolUsed`
+  sent 0.8-0.9 runs per request zero-copy against 6.5 under
+  `ZeroCopyHeld` (two `PoolUsed` runs and one `ZeroCopyHeld` run, on a
+  rack; the journal has the arms).
+- Sizing the pool. Under `ZeroCopyHeld` a run is refused when zero-copy
+  holdings, with the run, would pass half the pool, so a pool smaller
+  than twice the peak holdings refuses some runs. Measured at 4 MiB
+  replies, 32 connections a worker, with an 8192-slot pool under
+  `PoolUsed` (which refused 0.4% of runs): zero-copy runs held 1390 slots
+  (22 MiB) a worker on average at a check (one run). Twice that mean is a
+  lower bound; `ringline/tls_zc_pool` reports the mean holdings of a given
+  workload. Under `PoolUsed` the pool must also hold the ciphertext sealed
+  ahead of the wire, the replies queued on each connection. With
+  `tls_send_zc_registered` every slot is registered and charged to
+  `RLIMIT_MEMLOCK` (16448 B a slot at the default slot size); the limit
+  itself allocates nothing. `ringline/tls_zc_pool` shows how often the
+  limit refuses and what holds the pool when it does.
+- Domain Invariants 1-4 are unchanged by the limit: it only chooses the
+  opcode before the push. The run's slots stay with the slab entry until
+  its last notification (1); the run is one operation at the head of the
+  queue (2); its completions are validated as before (3); a copied run is
+  still a pool-backed send that needs its CQE (4).
 - From Linux 6.15 the send is charged to `RLIMIT_MEMLOCK` while in flight
   (unless the process has `CAP_IPC_LOCK` in the initial user namespace). On
   `-ENOMEM` the run is sent with a copying `sendmsg` of its remaining iovecs
@@ -261,7 +300,9 @@ effect only with a non-zero `tls_send_zc_threshold`,
   (`memlock_required_for`, `Config::send_pool_mapping_bytes`).
 - Which runs name it. Only a run that would go zero-copy anyway names
   the pool; the threshold, the Unix-domain rule, `zero_copy_hold_cap` and
-  the half-pool rule decide that exactly as above.
+  the pool limit decide that exactly as above.
+- TLS configured on a listener with `RinglineBuilder::bind_tls` counts as
+  TLS configured (`listener_tls`).
 - Record order is unchanged (Domain Invariant 2): the run is still one
   operation at the head of the connection's send queue, built by
   `submit_coalesced_run` with the same slab entry and msghdr; only the
@@ -280,8 +321,8 @@ effect only with a non-zero `tls_send_zc_threshold`,
   with entries still unreleased after the shutdown bound, the pool's
   memory is leaked as before, so a send the kernel still holds reads
   mapped memory.
-- The half-pool rule is independent of registration: the whole pool is
-  registered, so a run that the rule sends copying goes out as a plain
+- The pool limit is independent of registration: the whole pool is
+  registered, so a run that the limit sends copying goes out as a plain
   `sendmsg` from registered memory, which the kernel copies as from any
   other memory. Registration does not change how many slots a run holds
   or for how long.
@@ -306,5 +347,5 @@ zero-copy runs per request, against 7.1-7.3 before the rule). On EC2
 7.3.4, registration gains 2.3% kcyc/req there against 6.8% at 1 MiB; on
 the rack neither size moved outside the floor.
 `over_half_used` counts every pool slot in use, including queued
-ciphertext. RINGLINE-65 tracks changing what it counts or how the pool is
-sized.
+ciphertext. RINGLINE-65 measured what holds the pool at a refusal and
+added `TlsSendZcPoolLimit::ZeroCopyHeld` (the pool-limit bullet above).

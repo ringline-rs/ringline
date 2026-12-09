@@ -16039,6 +16039,94 @@ mod tests {
         );
     }
 
+    /// As [`tls_zc_test_loop`], under `TlsSendZcPoolLimit::ZeroCopyHeld`.
+    fn tls_zc_held_test_loop() -> AsyncEventLoop<NoopHandler> {
+        make_test_loop_with_config(
+            test_config_builder()
+                .send_pool(32, 16448)
+                .tls_send_zc_threshold(1)
+                .tls_send_zc_pool_limit(crate::config::TlsSendZcPoolLimit::ZeroCopyHeld)
+                .build()
+                .expect("valid config"),
+        )
+    }
+
+    /// Under `ZeroCopyHeld`, slots held by other sends do not turn zero-copy
+    /// off: with 15 of 32 slots free, the case that
+    /// `a_tls_run_is_copied_while_the_pool_is_over_half_used` copies, the
+    /// run goes zero-copy.
+    #[test]
+    fn under_zero_copy_held_other_slots_do_not_turn_zero_copy_off() {
+        let mut el = tls_zc_held_test_loop();
+        let (_conn_index, token, _peer) = tls_zc_conn(&mut el);
+        let owner = crate::buffer::send_copy::SlotOwner::NONE;
+        let _hoard: Vec<u16> = (0..14)
+            .map(|_| {
+                el.driver
+                    .send_copy_pool
+                    .copy_in(owner, &[0u8; 8])
+                    .expect("a free slot")
+                    .0
+            })
+            .collect();
+        let _a = admit_tls_send(&mut el, token, b'g', ZC_PLAINTEXT);
+        let first = UserData(el.driver.ring.last_pushed.as_ref().unwrap().user_data);
+        assert_eq!(first.tag(), Some(OpTag::SendMsgZc));
+        assert_eq!(el.driver.send_slab.zc_slots(), 3);
+    }
+
+    /// Under `ZeroCopyHeld`, a peer that stops reading cannot take the pool
+    /// from other connections: its zero-copy runs, whose notifications never
+    /// land, hold at most half the pool, its later runs go out copying and
+    /// return their slots at their completion, and another connection can
+    /// then take the other half.
+    #[test]
+    fn under_zero_copy_held_a_peer_that_does_not_read_holds_at_most_half_the_pool() {
+        let mut el = tls_zc_held_test_loop();
+        let (_conn_index, token, _peer) = tls_zc_conn(&mut el);
+        let mut zero_copy = 0;
+        let mut copied = 0;
+        // Eight three-slot sends, 24 slots: more than half of the 32.
+        for byte in 0..8u8 {
+            let _id = admit_tls_send(&mut el, token, b'a' + byte, ZC_PLAINTEXT);
+            let pushed = UserData(el.driver.ring.last_pushed.as_ref().unwrap().user_data);
+            let total = el.driver.send_slab.total_len(pushed.payload() as u16);
+            // The operation completes; for a zero-copy run the notification
+            // never comes, as for a peer that leaves the bytes unacknowledged.
+            match pushed.tag() {
+                Some(OpTag::SendMsgZc) => {
+                    zero_copy += 1;
+                    el.test_dispatch_cqe(pushed.raw(), total as i32, ZC_F_MORE);
+                }
+                Some(OpTag::SendMsgCoalesced) => {
+                    copied += 1;
+                    el.test_dispatch_cqe(pushed.raw(), total as i32, 0);
+                }
+                other => panic!("unexpected op {other:?}"),
+            }
+            el.drain_settled_sends();
+            assert!(
+                el.driver.send_slab.zc_slots() * 2 <= el.driver.send_copy_pool.slot_count(),
+                "zero-copy runs hold {} of {} slots",
+                el.driver.send_slab.zc_slots(),
+                el.driver.send_copy_pool.slot_count()
+            );
+        }
+        assert_eq!(
+            (zero_copy, copied),
+            (5, 3),
+            "15 slots zero-copy, then copying"
+        );
+        assert_eq!(el.driver.send_slab.zc_notif_slots(), 15);
+        assert!(el.driver.send_copy_pool.free_count() >= 16);
+        // Another connection's 16-slot send is admitted.
+        let other = accept_connection(&mut el);
+        let other = crate::handler::ConnId::new(other, el.driver.connections.generation(other));
+        let free = el.driver.send_copy_pool.free_count();
+        let _b = admit_bounded_send(&mut el, other, &vec![b'z'; 16 * 16448], 16);
+        assert_eq!(free - el.driver.send_copy_pool.free_count(), 16);
+    }
+
     /// The path that submits a queued run (`Driver::submit_next_queued`)
     /// also sends a Unix-domain connection's run copying.
     #[test]

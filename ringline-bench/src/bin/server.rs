@@ -67,6 +67,10 @@ struct EchoCfg {
     tls_send_zc_registered: bool,
     /// Map that registered pool on huge pages.
     tls_send_zc_pool_huge: bool,
+    /// What limits the pool slots those runs hold.
+    tls_send_zc_pool_limit: ringline::TlsSendZcPoolLimit,
+    /// Send pool slots per worker.
+    send_pool_slots: u16,
     /// Event-loop tick interval, microseconds.
     tick_timeout_us: u64,
     /// Simulated per-request application work, microseconds.
@@ -100,6 +104,16 @@ struct RegionArgs {
 enum OnOff {
     On,
     Off,
+}
+
+/// `--tls-send-zc-pool-limit`: `ConfigBuilder::tls_send_zc_pool_limit`.
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum ZcPoolLimit {
+    /// `TlsSendZcPoolLimit::PoolUsed`: copy while half the pool is in use.
+    PoolUsed,
+    /// `TlsSendZcPoolLimit::ZeroCopyHeld`: copy while zero-copy runs hold
+    /// half the pool.
+    ZeroCopyHeld,
 }
 
 /// What memory backs the `--registered-region` reply buffer. The fixed-buffer
@@ -317,6 +331,19 @@ struct Args {
     /// with the charge fix; elsewhere the probe refuses them.
     #[arg(long, value_enum, default_value_t = RegionPages::Base)]
     tls_send_zc_pool_pages: RegionPages,
+
+    /// (ringline only, with --tls-send-zc-threshold) What limits the send
+    /// pool slots zero-copy runs hold (`ConfigBuilder::tls_send_zc_pool_limit`):
+    /// `pool-used` copies a run while fewer than half the slots are free;
+    /// `zero-copy-held` copies it when zero-copy runs would hold more than
+    /// half.
+    #[arg(long, value_enum, default_value_t = ZcPoolLimit::PoolUsed)]
+    tls_send_zc_pool_limit: ZcPoolLimit,
+
+    /// (ringline only) Send pool slots per worker (`ConfigBuilder::send_pool`);
+    /// `--proxy-backend` and `--protocol segcache` use 512.
+    #[arg(long, default_value_t = 512)]
+    send_pool_slots: u16,
 
     /// (ringline only) Event-loop tick interval in microseconds. Exposed to
     /// tell a stall that is waiting for the periodic tick from one that is
@@ -699,6 +726,11 @@ fn main() {
             tls_send_zc_threshold: args.tls_send_zc_threshold,
             tls_send_zc_registered: args.tls_send_zc_registered == OnOff::On,
             tls_send_zc_pool_huge: args.tls_send_zc_pool_pages == RegionPages::Huge,
+            tls_send_zc_pool_limit: match args.tls_send_zc_pool_limit {
+                ZcPoolLimit::PoolUsed => ringline::TlsSendZcPoolLimit::PoolUsed,
+                ZcPoolLimit::ZeroCopyHeld => ringline::TlsSendZcPoolLimit::ZeroCopyHeld,
+            },
+            send_pool_slots: args.send_pool_slots,
             tick_timeout_us: args.tick_timeout_us,
             service_time_us: args.service_time_us,
             admit_limit_ms: args.admit_limit_ms,
@@ -898,6 +930,8 @@ fn run_ringline(cfg: EchoCfg) {
         tls_send_zc_threshold,
         tls_send_zc_registered,
         tls_send_zc_pool_huge,
+        tls_send_zc_pool_limit,
+        send_pool_slots,
         tick_timeout_us,
         service_time_us,
         admit_limit_ms,
@@ -1123,7 +1157,7 @@ fn run_ringline(cfg: EchoCfg) {
         // With --tls the slot must hold one whole TLS record (16413 bytes at
         // the default fragment size), which the unbuffered engine requires.
         .send_pool(
-            512,
+            send_pool_slots,
             msg_size
                 .next_power_of_two()
                 .max(if tls { 16448 } else { 4096 }) as u32,
@@ -1133,6 +1167,7 @@ fn run_ringline(cfg: EchoCfg) {
         .tls_send_zc_threshold(tls_send_zc_threshold)
         .tls_send_zc_registered(tls_send_zc_registered)
         .tls_send_zc_pool_huge_pages(tls_send_zc_pool_huge)
+        .tls_send_zc_pool_limit(tls_send_zc_pool_limit)
         .tick_timeout_us(tick_timeout_us);
     let staged = match iowq_max_workers {
         Some(n) => staged.iowq_max_workers(n),

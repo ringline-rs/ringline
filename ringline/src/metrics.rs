@@ -47,6 +47,15 @@ pub static UDP: ShardedCounterGroup = ShardedCounterGroup::new(5);
 )]
 pub static RECV_ARRIVAL: ShardedCounterGroup = ShardedCounterGroup::new(recv_arrival::COUNT);
 
+/// io_uring: what holds the send pool when a TLS run is checked against the
+/// zero-copy pool limit (`ConfigBuilder::tls_send_zc_pool_limit`). See
+/// [`tls_zc_pool`].
+#[metric(
+    name = "ringline/tls_zc_pool",
+    description = "TLS zero-copy runs checked against the pool limit, refusals, and the send-pool slots held at each check"
+)]
+pub static TLS_ZC_POOL: ShardedCounterGroup = ShardedCounterGroup::new(tls_zc_pool::COUNT);
+
 // ── Gauge (not sharded) ─────────────────────────────────────────
 
 /// Established connections, accepted or outbound, not yet torn down.
@@ -290,6 +299,61 @@ pub mod recv_arrival {
     pub const COUNT: usize = 2;
 }
 
+/// Slot indices for `TLS_ZC_POOL`. A run is checked when it is a coalesced
+/// run of TLS ciphertext that would otherwise go out as `SENDMSG_ZC` (at
+/// least `tls_send_zc_threshold` bytes, not Unix-domain, not at
+/// `zero_copy_hold_cap`). The `*_AT_CHECK` sums are taken at every check
+/// and the `*_AT_REFUSAL` sums at the checks the limit refused; divided by
+/// `CHECKED` or `REFUSED` they give the mean slots held. The run's own slots
+/// are counted in `USED_*`. A run whose push the ring refused is checked
+/// again when the push is retried. Slots in use that are held neither by a
+/// run in the send slab nor by a reservation are bytes queued on a
+/// connection and not yet submitted (ciphertext on a TLS connection), the
+/// slot of a single copying send in flight, the slot of a send slab entry
+/// that is not a run (a `send_parts` with both copy and guard parts, which
+/// holds it until the send completes or its notifications land), and slots
+/// being filled.
+pub mod tls_zc_pool {
+    /// Runs checked against the pool limit.
+    pub const CHECKED: usize = 0;
+    /// Checked runs the limit sent with a copying `sendmsg`.
+    pub const REFUSED: usize = 1;
+    /// Sum of the pool's slots in use (reservations included) at each check.
+    pub const USED_AT_CHECK: usize = 2;
+    /// Sum of the slots held by zero-copy runs (in the kernel or waiting for
+    /// their notifications) at each check.
+    pub const ZC_AT_CHECK: usize = 3;
+    /// The part of `ZC_AT_CHECK` held by runs whose operation completed and
+    /// which wait only for notifications.
+    pub const ZC_NOTIF_AT_CHECK: usize = 4;
+    /// Sum of the slots held by copying runs at each check, in the kernel
+    /// or waiting for room to resubmit.
+    pub const COPY_RUN_AT_CHECK: usize = 5;
+    /// `USED_AT_CHECK` at refusals only.
+    pub const USED_AT_REFUSAL: usize = 6;
+    /// `ZC_AT_CHECK` at refusals only.
+    pub const ZC_AT_REFUSAL: usize = 7;
+    /// `ZC_NOTIF_AT_CHECK` at refusals only.
+    pub const ZC_NOTIF_AT_REFUSAL: usize = 8;
+    /// `COPY_RUN_AT_CHECK` at refusals only.
+    pub const COPY_RUN_AT_REFUSAL: usize = 9;
+    /// Sum of the slots promised to reservations at each refusal.
+    pub const RESERVED_AT_REFUSAL: usize = 10;
+    /// Zero-copy runs whose operation completed, and the sum of nanoseconds
+    /// from each one's first push to that completion.
+    pub const ZC_OP_DONE: usize = 11;
+    /// Sum of nanoseconds from each `ZC_OP_DONE` run's first push to its
+    /// operation completion.
+    pub const ZC_OP_NS: usize = 12;
+    /// Zero-copy runs released after their last notification, and the sum of
+    /// nanoseconds from each one's operation completion to that release.
+    pub const ZC_RELEASED: usize = 13;
+    /// Sum of nanoseconds from each `ZC_RELEASED` run's operation completion
+    /// to its release.
+    pub const ZC_NOTIF_NS: usize = 14;
+    pub const COUNT: usize = 15;
+}
+
 /// Slot indices for per-`OpTag` completion counters: the slot *is* the
 /// discriminant.
 pub mod cqe_tag {
@@ -420,6 +484,25 @@ pub fn init_metadata() {
     );
 
     RECV_ARRIVAL.insert_metadata(recv_arrival::CLAMPED, "op".into(), "clamped".into());
+    for (idx, name) in [
+        (tls_zc_pool::CHECKED, "checked"),
+        (tls_zc_pool::REFUSED, "refused"),
+        (tls_zc_pool::USED_AT_CHECK, "used_at_check"),
+        (tls_zc_pool::ZC_AT_CHECK, "zc_at_check"),
+        (tls_zc_pool::ZC_NOTIF_AT_CHECK, "zc_notif_at_check"),
+        (tls_zc_pool::COPY_RUN_AT_CHECK, "copy_run_at_check"),
+        (tls_zc_pool::USED_AT_REFUSAL, "used_at_refusal"),
+        (tls_zc_pool::ZC_AT_REFUSAL, "zc_at_refusal"),
+        (tls_zc_pool::ZC_NOTIF_AT_REFUSAL, "zc_notif_at_refusal"),
+        (tls_zc_pool::COPY_RUN_AT_REFUSAL, "copy_run_at_refusal"),
+        (tls_zc_pool::RESERVED_AT_REFUSAL, "reserved_at_refusal"),
+        (tls_zc_pool::ZC_OP_DONE, "zc_op_done"),
+        (tls_zc_pool::ZC_OP_NS, "zc_op_ns"),
+        (tls_zc_pool::ZC_RELEASED, "zc_released"),
+        (tls_zc_pool::ZC_NOTIF_NS, "zc_notif_ns"),
+    ] {
+        TLS_ZC_POOL.insert_metadata(idx, "op".into(), name.into());
+    }
     RECV_ARRIVAL.insert_metadata(recv_arrival::MERGED, "op".into(), "merged".into());
 
     BYTES.insert_metadata(bytes::RECEIVED, "op".into(), "received".into());
@@ -633,6 +716,14 @@ mod tests {
                     .load_metadata(idx)
                     .is_some_and(|m| m.contains_key("op")),
                 "RECV_RING[{idx}] has no op label"
+            );
+        }
+        for idx in 0..tls_zc_pool::COUNT {
+            assert!(
+                TLS_ZC_POOL
+                    .load_metadata(idx)
+                    .is_some_and(|m| m.contains_key("op")),
+                "TLS_ZC_POOL[{idx}] has no op label"
             );
         }
         for idx in 0..recv_arrival::COUNT {

@@ -105,6 +105,23 @@ pub(crate) struct SizesSet {
     pub(crate) cq_entries: bool,
 }
 
+/// What limits the send-pool slots that TLS zero-copy runs hold; see
+/// [`ConfigBuilder::tls_send_zc_pool_limit`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TlsSendZcPoolLimit {
+    /// A run goes out copying while fewer than half the pool's slots are
+    /// free, whatever holds them: queued ciphertext, copying sends in the
+    /// kernel, reservations and zero-copy runs alike.
+    #[default]
+    PoolUsed,
+    /// A run goes out copying when the slots held by zero-copy runs, from
+    /// their push to their last notification, would exceed half the pool
+    /// with the run's own slots added. Ciphertext queued behind a
+    /// connection's send in the kernel, and copying sends, do not count.
+    ZeroCopyHeld,
+}
+
 /// Configuration for the io_uring driver.
 #[derive(Clone)]
 pub struct Config {
@@ -255,6 +272,9 @@ pub struct Config {
     /// zero-copy runs name it. See
     /// [`ConfigBuilder::tls_send_zc_registered`].
     pub(crate) tls_send_zc_registered: bool,
+    /// What limits the pool slots zero-copy runs hold. See
+    /// [`ConfigBuilder::tls_send_zc_pool_limit`].
+    pub(crate) tls_send_zc_pool_limit: TlsSendZcPoolLimit,
     /// Whether the registered send pool is mapped on 2 MiB huge pages. See
     /// [`ConfigBuilder::tls_send_zc_pool_huge_pages`].
     pub(crate) tls_send_zc_pool_huge_pages: bool,
@@ -552,6 +572,7 @@ impl Default for Config {
             send_copy_slot_size: 16448,
             send_zc_threshold: 4096,
             tls_send_zc_threshold: 0,
+            tls_send_zc_pool_limit: TlsSendZcPoolLimit::PoolUsed,
             tls_send_zc_registered: false,
             tls_send_zc_pool_huge_pages: false,
             fixed_buffer_sends: true,
@@ -648,6 +669,12 @@ impl Config {
         self.tls_send_zc_threshold
     }
 
+    /// What limits the pool slots TLS zero-copy runs hold. See
+    /// [`ConfigBuilder::tls_send_zc_pool_limit`].
+    pub fn tls_send_zc_pool_limit(&self) -> TlsSendZcPoolLimit {
+        self.tls_send_zc_pool_limit
+    }
+
     /// Whether TLS zero-copy runs may be sent from the send pool registered
     /// as a fixed buffer. See [`ConfigBuilder::tls_send_zc_registered`].
     pub fn tls_send_zc_registered(&self) -> bool {
@@ -657,8 +684,9 @@ impl Config {
     /// Whether each worker registers its send pool as a fixed buffer: the
     /// io_uring driver, with [`tls_send_zc_registered`](Self::tls_send_zc_registered),
     /// a non-zero `tls_send_zc_threshold`, `fixed_buffer_sends` on, and TLS
-    /// configured (`tls` or `tls_client`); a plaintext runtime registers no
-    /// pool.
+    /// configured (`tls`, `tls_client`, or a listener bound with
+    /// `RinglineBuilder::bind_tls`, which launch copies into `listener_tls`
+    /// before it calls this); a plaintext runtime registers no pool.
     /// `max_registered_regions` must be below 16384, the most slots a
     /// fixed-buffer table has, which leaves the slot past them for the pool.
     /// Launch clears `tls_send_zc_registered` when the probe did not pass a
@@ -670,7 +698,9 @@ impl Config {
             && self.tls_send_zc_registered
             && self.tls_send_zc_threshold != 0
             && self.fixed_buffer_sends
-            && (self.tls.is_some() || self.tls_client.is_some())
+            && (self.tls.is_some()
+                || self.tls_client.is_some()
+                || self.listener_tls.iter().any(Option::is_some))
             && self.max_registered_regions < MAX_REGISTERED_BUFFERS
     }
 
@@ -1519,6 +1549,16 @@ impl ConfigBuilder {
     /// `launch()` checks each `bind_tls` listener's. The default of 16448
     /// holds one whole record at the default fragment size. With the
     /// `tls-buffered` feature any `slot_size` works with TLS.
+    ///
+    /// With [`tls_send_zc_threshold`](Self::tls_send_zc_threshold) set, a
+    /// zero-copy run keeps its slots until the peer acknowledges its bytes,
+    /// and [`tls_send_zc_pool_limit`](Self::tls_send_zc_pool_limit) keeps
+    /// such runs to half the pool; size `count` from the slots zero-copy runs
+    /// hold: `ringline/tls_zc_pool` gives their mean at a check, and the pool
+    /// needs at least twice that (that method's documentation has measured
+    /// figures). With
+    /// [`tls_send_zc_registered`](Self::tls_send_zc_registered) each slot is
+    /// charged to `RLIMIT_MEMLOCK`.
     pub fn send_pool(mut self, count: u16, slot_size: u32) -> Self {
         self.config.send_copy_count = count;
         self.config.send_copy_slot_size = slot_size;
@@ -1554,9 +1594,11 @@ impl ConfigBuilder {
     /// sent with a copying `send`. A run is sent with a
     /// copying `sendmsg` instead when the connection is Unix-domain, when
     /// the connection holds `zero_copy_hold_cap` send slab entries while the
-    /// slab is over half used, or when fewer than half of the send-pool
-    /// slots are free, so zero-copy runs waiting for notifications cannot
-    /// take the pool from the worker's other sends.
+    /// slab is over half used, or when the
+    /// [`tls_send_zc_pool_limit`](Self::tls_send_zc_pool_limit) refuses it, so
+    /// zero-copy runs waiting for notifications cannot take the pool from the
+    /// worker's other sends. Size [`send_pool`](Self::send_pool) for the
+    /// slots zero-copy runs hold; see `tls_send_zc_pool_limit`.
     /// From Linux 6.15 a zero-copy send is charged to `RLIMIT_MEMLOCK`
     /// while in flight, unless the process has `CAP_IPC_LOCK` in the initial
     /// user namespace; a run that does not fit is sent with copying
@@ -1567,6 +1609,39 @@ impl ConfigBuilder {
     /// mio, and in a `--cfg ringline_uring_backend` build, it has no effect.
     pub fn tls_send_zc_threshold(mut self, bytes: u32) -> Self {
         self.config.tls_send_zc_threshold = bytes;
+        self
+    }
+
+    /// Choose what limits the send-pool slots held by the TLS zero-copy runs
+    /// of [`tls_send_zc_threshold`](Self::tls_send_zc_threshold). Default:
+    /// [`TlsSendZcPoolLimit::PoolUsed`].
+    ///
+    /// A zero-copy run holds its slots until the kernel's notification,
+    /// which comes after the peer acknowledges the bytes, so peers that do
+    /// not read could hold the whole pool. Each limit keeps them to half of
+    /// it. `PoolUsed` counts every slot in use, so ciphertext sealed ahead of
+    /// the wire also turns zero-copy off; `ZeroCopyHeld` counts only slots
+    /// held by zero-copy runs, from their push to their last notification.
+    ///
+    /// Sizing. With TLS replies of 4 MiB, 32 connections a worker and 2048
+    /// slots, sealed ciphertext waiting behind each connection's send held
+    /// about 79% of the slots in use when `PoolUsed` refused a run, and
+    /// zero-copy runs under 3%: `PoolUsed` sent 0.8-0.9 runs per request
+    /// zero-copy, `ZeroCopyHeld` 6.5 (two `PoolUsed` runs and one
+    /// `ZeroCopyHeld` run, on a rack). With 8192 slots, where `PoolUsed`
+    /// refused 0.4% of runs, zero-copy runs held 1390 slots a worker on
+    /// average at a check, about 700 KiB a connection (one run). Under
+    /// `ZeroCopyHeld` a pool smaller than twice the peak holdings refuses
+    /// some runs, so twice the mean is a lower bound for sizing; under
+    /// `PoolUsed` the pool must also hold the ciphertext sealed ahead of the
+    /// wire. Neither
+    /// limit allocates anything. `ringline/tls_zc_pool` counts the runs each
+    /// limit checks and refuses, and the slots held at each.
+    ///
+    /// Applies only to the io_uring driver (the default Linux build); on
+    /// mio, and in a `--cfg ringline_uring_backend` build, it has no effect.
+    pub fn tls_send_zc_pool_limit(mut self, limit: TlsSendZcPoolLimit) -> Self {
+        self.config.tls_send_zc_pool_limit = limit;
         self
     }
 
@@ -1606,7 +1681,8 @@ impl ConfigBuilder {
     /// `registered_regions`.
     ///
     /// Applies only to the io_uring driver (the default Linux build), and
-    /// only when `tls` or `tls_client` is configured; on mio, in a
+    /// only when `tls` or `tls_client` is configured or a listener is bound
+    /// with `RinglineBuilder::bind_tls`; on mio, in a
     /// `--cfg ringline_uring_backend` build, and without TLS it has no effect.
     pub fn tls_send_zc_registered(mut self, on: bool) -> Self {
         self.config.tls_send_zc_registered = on;
@@ -2315,6 +2391,13 @@ mod tests {
         assert_eq!(client.registers_send_pool(), cfg!(has_io_uring));
         let server = base().tls(tls_server_config(None)).build().unwrap();
         assert_eq!(server.registers_send_pool(), cfg!(has_io_uring));
+        // TLS only on a listener bound with `bind_tls` (RINGLINE-65: before
+        // this, such a server never registered the pool).
+        let mut listener = base().build().unwrap();
+        listener.listener_tls = vec![None, Some(tls_server_config(None))];
+        assert_eq!(listener.registers_send_pool(), cfg!(has_io_uring));
+        listener.listener_tls = vec![None];
+        assert!(!listener.registers_send_pool());
     }
 
     #[test]
