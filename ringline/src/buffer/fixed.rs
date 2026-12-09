@@ -148,6 +148,21 @@ impl FixedBufferRegistry {
         FixedBufferRegistry { iovecs, base_pages }
     }
 
+    /// Append a slot past the `max_regions` slots for the send pool's memory
+    /// (`ConfigBuilder::tls_send_zc_registered`), and return its index. No
+    /// region id names it: `RegionRegistrar` hands out ids below
+    /// `max_regions` only. Called once, before the table is registered.
+    #[allow(dead_code)] // unused on the mio backend
+    pub(crate) fn push_send_pool(&mut self, region: &MemoryRegion) -> u16 {
+        let slot = self.iovecs.len() as u16;
+        self.iovecs.push(libc::iovec {
+            iov_base: region.ptr() as *mut _,
+            iov_len: region.len(),
+        });
+        self.base_pages.push(region.base_pages);
+        slot
+    }
+
     /// Get the full iovec slice, including empty slots. Used by the kernel
     /// sparse-registration path.
     pub fn iovecs(&self) -> &[libc::iovec] {
@@ -218,7 +233,8 @@ impl FixedBufferRegistry {
             .filter(|iov| !iov.iov_base.is_null())
     }
 
-    /// Total number of slots (occupied or not). Equal to `max_regions`.
+    /// Total number of slots (occupied or not). Equal to `max_regions`, or
+    /// `max_regions + 1` when the send pool is registered.
     #[cfg(test)]
     pub fn total_count(&self) -> usize {
         self.iovecs.len()

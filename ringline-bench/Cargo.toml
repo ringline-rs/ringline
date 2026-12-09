@@ -89,6 +89,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 metriken = "0.11.3"
 libc = { workspace = true }
+# A stderr logger for ringline's `info` and `warn` lines (the registered
+# send pool's line per worker, RINGLINE-64).
+log = "0.4"
 clap = { version = "4", features = ["derive"] }
 bytes = { workspace = true }
 # For the connect-rate arm: a self-signed cert generated at startup, so nothing

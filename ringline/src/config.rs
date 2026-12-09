@@ -244,6 +244,13 @@ pub struct Config {
     /// `SENDMSG_ZC`; 0 sends every run with a copying `sendmsg`. See
     /// [`ConfigBuilder::tls_send_zc_threshold`].
     pub(crate) tls_send_zc_threshold: u32,
+    /// Whether the send pool is registered as a fixed buffer so that TLS
+    /// zero-copy runs name it. See
+    /// [`ConfigBuilder::tls_send_zc_registered`].
+    pub(crate) tls_send_zc_registered: bool,
+    /// Whether the registered send pool is mapped on 2 MiB huge pages. See
+    /// [`ConfigBuilder::tls_send_zc_pool_huge_pages`].
+    pub(crate) tls_send_zc_pool_huge_pages: bool,
     /// Whether a guard-only send from one registered region names that
     /// region's buffer. See [`ConfigBuilder::fixed_buffer_sends`].
     pub(crate) fixed_buffer_sends: bool,
@@ -538,6 +545,8 @@ impl Default for Config {
             send_copy_slot_size: 16448,
             send_zc_threshold: 4096,
             tls_send_zc_threshold: 0,
+            tls_send_zc_registered: false,
+            tls_send_zc_pool_huge_pages: false,
             fixed_buffer_sends: true,
             send_slab_slots: 512,
             send_admission_order: crate::SendAdmissionOrder::Budget { slots: 32 },
@@ -630,6 +639,51 @@ impl Config {
     /// off. See [`ConfigBuilder::tls_send_zc_threshold`].
     pub fn tls_send_zc_threshold(&self) -> u32 {
         self.tls_send_zc_threshold
+    }
+
+    /// Whether TLS zero-copy runs may be sent from the send pool registered
+    /// as a fixed buffer. See [`ConfigBuilder::tls_send_zc_registered`].
+    pub fn tls_send_zc_registered(&self) -> bool {
+        self.tls_send_zc_registered
+    }
+
+    /// Whether each worker registers its send pool as a fixed buffer: the
+    /// io_uring driver, with [`tls_send_zc_registered`](Self::tls_send_zc_registered),
+    /// a non-zero `tls_send_zc_threshold`, `fixed_buffer_sends` on, and TLS
+    /// configured (`tls` or `tls_client`); a plaintext runtime registers no
+    /// pool.
+    /// `max_registered_regions` must be below `u16::MAX`, which leaves the
+    /// slot past them for the pool. Launch clears `tls_send_zc_registered`
+    /// when the probe did not pass a fixed `SENDMSG_ZC` for the pool's kind
+    /// of memory, so this is then false too.
+    #[cfg_attr(not(any(has_io_uring, test)), allow(dead_code))]
+    pub(crate) fn registers_send_pool(&self) -> bool {
+        cfg!(has_io_uring)
+            && self.tls_send_zc_registered
+            && self.tls_send_zc_threshold != 0
+            && self.fixed_buffer_sends
+            && (self.tls.is_some() || self.tls_client.is_some())
+            && self.max_registered_regions < u16::MAX
+    }
+
+    /// Whether the registered send pool is mapped on huge pages. See
+    /// [`ConfigBuilder::tls_send_zc_pool_huge_pages`].
+    pub fn tls_send_zc_pool_huge_pages(&self) -> bool {
+        self.tls_send_zc_pool_huge_pages
+    }
+
+    /// The bytes the registered send pool's mapping covers, which is what
+    /// the registration pins: `count * slot_size` rounded up to the base
+    /// page, or to 2 MiB on huge pages.
+    #[cfg_attr(not(any(has_io_uring, test)), allow(dead_code))]
+    pub(crate) fn send_pool_mapping_bytes(&self, page: u64) -> u64 {
+        let bytes = self.send_copy_count as u64 * self.send_copy_slot_size as u64;
+        let unit = if self.tls_send_zc_pool_huge_pages {
+            crate::buffer::pool_memory::HUGE_PAGE as u64
+        } else {
+            page
+        };
+        bytes.div_ceil(unit) * unit
     }
 
     /// Whether guard-only sends from one registered region may use the
@@ -1502,6 +1556,68 @@ impl ConfigBuilder {
         self
     }
 
+    /// Register each worker's send pool as a fixed buffer, and send the TLS
+    /// zero-copy runs of [`tls_send_zc_threshold`](Self::tls_send_zc_threshold)
+    /// as a `SENDMSG_ZC` that names it (`IORING_RECVSEND_FIXED_BUF`), so the
+    /// kernel takes the pages from the registration instead of looking up and
+    /// pinning them on each send. Default: `false`.
+    ///
+    /// Takes effect only with a non-zero `tls_send_zc_threshold`,
+    /// [`fixed_buffer_sends`](Self::fixed_buffer_sends) on, and
+    /// [`max_registered_regions`](Self::max_registered_regions) below
+    /// `u16::MAX`, since the pool takes the slot past the regions'. Launch
+    /// runs the fixed-buffer send probe before it checks `RLIMIT_MEMLOCK`.
+    /// When the probe did not pass a fixed `SENDMSG_ZC` for the pool's kind
+    /// of memory (base pages, or huge pages with
+    /// [`tls_send_zc_pool_huge_pages`](Self::tls_send_zc_pool_huge_pages)),
+    /// which needs Linux 6.15 or later, launch turns this setting off, logs
+    /// the reason at `warn`, and runs go out as the unregistered
+    /// `SENDMSG_ZC` they use without it; the pool is then neither registered
+    /// nor charged. Launch also turns it off, with a `warn` line, when
+    /// `RLIMIT_MEMLOCK`'s hard limit has no room for the probe beside what
+    /// the workers need at the default ring sizes.
+    ///
+    /// Otherwise each worker maps its pool (on base pages: advised
+    /// `MADV_NOHUGEPAGE` before anything touches it), registers it, and logs
+    /// one line at `info` with the pool's size, whether `/proc/self/smaps`
+    /// shows it in base pages, its `AnonHugePages`, and whether runs name
+    /// it. If smaps shows the pool in the other kind of memory than the
+    /// probe passed, runs do not name it and the line says so.
+    ///
+    /// The registration pins the whole pool mapping, `count * slot_size`
+    /// rounded up to a page per worker (16,842,752 bytes at the default
+    /// [`send_pool`](Self::send_pool)), and charges it to `RLIMIT_MEMLOCK`
+    /// unless the process has `CAP_IPC_LOCK` in the initial user namespace.
+    /// Launch counts it in the limit it raises or reports, as it does for
+    /// `registered_regions`.
+    ///
+    /// Applies only to the io_uring driver (the default Linux build), and
+    /// only when `tls` or `tls_client` is configured; on mio, in a
+    /// `--cfg ringline_uring_backend` build, and without TLS it has no effect.
+    pub fn tls_send_zc_registered(mut self, on: bool) -> Self {
+        self.config.tls_send_zc_registered = on;
+        self
+    }
+
+    /// Map the registered send pool of
+    /// [`tls_send_zc_registered`](Self::tls_send_zc_registered) on 2 MiB
+    /// transparent huge pages: 2 MiB-aligned, its length rounded up to
+    /// 2 MiB, advised `MADV_HUGEPAGE` and prefaulted before it is
+    /// registered. Default: `false` (base pages).
+    ///
+    /// A fixed send from huge pages is charged to the socket's send buffer
+    /// by its offset in the huge page on kernels without the fix described
+    /// in `docs/fixed-buffer-sends.md`; the probe measures that charge, and
+    /// on such a kernel launch turns `tls_send_zc_registered` off. Whether
+    /// the kernel backs the pool with huge pages depends on THP's `enabled`
+    /// (`madvise` or `always`) and `defrag` settings and on free memory;
+    /// the worker's `info` line gives the pool's `AnonHugePages`. The
+    /// memlock charge is the mapping, rounded up to 2 MiB per worker.
+    pub fn tls_send_zc_pool_huge_pages(mut self, on: bool) -> Self {
+        self.config.tls_send_zc_pool_huge_pages = on;
+        self
+    }
+
     /// Whether a send whose parts are all guards in one registered region
     /// names that region's buffer (`IORING_RECVSEND_FIXED_BUF`), so the kernel
     /// does not look up and pin the pages of each send. A send of one guard
@@ -2158,6 +2274,26 @@ mod tests {
                 .validate()
                 .is_err()
         );
+    }
+
+    /// The send pool is registered only with TLS configured: a plaintext
+    /// runtime with the same options registers and charges nothing.
+    #[test]
+    fn the_send_pool_is_registered_only_with_tls() {
+        let base = || {
+            ConfigBuilder::new()
+                .tls_send_zc_threshold(65536)
+                .tls_send_zc_registered(true)
+        };
+        let plain = base().build().unwrap();
+        assert!(!plain.registers_send_pool());
+        let client = base()
+            .tls_client(TlsClientConfig::builder().build().unwrap())
+            .build()
+            .unwrap();
+        assert_eq!(client.registers_send_pool(), cfg!(has_io_uring));
+        let server = base().tls(tls_server_config(None)).build().unwrap();
+        assert_eq!(server.registers_send_pool(), cfg!(has_io_uring));
     }
 
     /// A TLS server config with `max_fragment_size` pinned, for the slot-size

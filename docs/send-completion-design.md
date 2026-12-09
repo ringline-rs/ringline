@@ -217,5 +217,93 @@ many bytes (RINGLINE-62; `docs/journal/2026-12-tls-send-zc.md`).
   result resubmits another such `sendmsg`; it does not take the per-iovec
   plain `send`s of section 4. A main CQE with `-ENOMEM` can carry
   `F_MORE`; its notification is counted and still releases the slots.
-- The pool is not a registered buffer, so the kernel pins the run's pages
-  per send.
+- Without `tls_send_zc_registered` the pool is not a registered buffer,
+  so the kernel looks up and pins the run's pages on each send.
+
+### Runs from the registered send pool
+
+`ConfigBuilder::tls_send_zc_registered` (default false) sends a zero-copy
+run as a `SENDMSG_ZC` that names the send pool as a registered buffer
+(`IORING_RECVSEND_FIXED_BUF`), so the kernel takes the pages from the
+registration instead of looking them up and pinning them per send
+(RINGLINE-64; `docs/journal/2026-12-tls-send-zc-registered.md`). It takes
+effect only with a non-zero `tls_send_zc_threshold`,
+`fixed_buffer_sends` on, and `tls` or `tls_client` configured.
+
+- Registration is decided at launch. Before it counts `RLIMIT_MEMLOCK`,
+  launch runs the fixed-buffer send probe (`decide_send_pool_registration`
+  in `backend/uring/launch.rs`) and turns `tls_send_zc_registered` off,
+  logging the reason at `warn`, unless the probe passed a fixed
+  `SENDMSG_ZC` for the pool's kind of memory: base pages by default, huge
+  pages with `tls_send_zc_pool_huge_pages`. With it off nothing is
+  registered or charged, and runs go out as the unregistered `SENDMSG_ZC`
+  above. That covers kernels before 6.15 (see
+  `docs/fixed-buffer-sends.md`), a huge-page pool on a kernel without the
+  charge fix, and a probe that could not run. A `max_registered_regions` of
+  `u16::MAX` leaves no slot for the pool, and the setting has no effect.
+- With it on, each worker, in `Driver::new`, maps its pool and registers
+  it before the first send. On base pages the whole mapping is advised
+  `MADV_NOHUGEPAGE` before anything touches it
+  (`SendCopyPool::registration_region`) and prefaulted only with
+  `prefault_buffers`. On huge pages the mapping is 2 MiB-aligned, rounded
+  up to 2 MiB, advised `MADV_HUGEPAGE` (`PoolMemory::new_huge`) and
+  prefaulted. The worker reads `/proc/self/smaps` and registers the pool
+  only if it is in the kind of memory the probe passed; a huge-page pool
+  shows as not in base pages whether or not THP backed it, and its
+  `AnonHugePages` says how much THP backed. A registered pool takes the
+  slot past `max_registered_regions` (`FixedBufferRegistry::push_send_pool`),
+  so no `RegionId` names it, and `Driver::tls_zc_fixed_buf` holds that
+  slot. The worker logs one line with the pool's size, the kind
+  requested, `base_pages`, `AnonHugePages`, and whether runs name the pool:
+  at `info` when they do, at `warn` when not. Launch counts the pool
+  mapping per worker in the `RLIMIT_MEMLOCK` it raises or reports
+  (`memlock_required_for`, `Config::send_pool_mapping_bytes`).
+- Which runs name it. Only a run that would go zero-copy anyway names
+  the pool; the threshold, the Unix-domain rule, `zero_copy_hold_cap` and
+  the half-pool rule decide that exactly as above.
+- Record order is unchanged (Domain Invariant 2): the run is still one
+  operation at the head of the connection's send queue, built by
+  `submit_coalesced_run` with the same slab entry and msghdr; only the
+  opcode's flag and `buf_index` differ. It carries the `SendMsgZc` tag, so
+  `handle_send_msg_zc` handles its completion and notifications as for an
+  unregistered run.
+- A short send. The slab entry records the buffer
+  (`InFlightSendSlab::set_fixed_buf`), and `resubmit_send` resends the rest
+  as a fixed `SENDMSG_ZC`: the advanced iovecs still lie in the pool. An
+  `-ENOMEM` sets `plain_msg`, which `resubmit_send` checks first, so the
+  rest goes out as a copying `sendmsg` as for an unregistered run.
+- Buffer lifetime (Domain Invariant 1). The slots stay with the slab entry
+  until its last notification, as for an unregistered run; registration
+  changes nothing there. The registration lasts as long as the ring, and
+  the ring drops before the pool (`field_order_tests`). At worker exit
+  with entries still unreleased after the shutdown bound, the pool's
+  memory is leaked as before, so a send the kernel still holds reads
+  mapped memory.
+- The half-pool rule is independent of registration: the whole pool is
+  registered, so a run that the rule sends copying goes out as a plain
+  `sendmsg` from registered memory, which the kernel copies as from any
+  other memory. Registration does not change how many slots a run holds
+  or for how long.
+- `ringline/ring` `op=tls_send_zc_fixed` counts runs that named the pool;
+  `op=tls_send_zc` counts every zero-copy run.
+- Which path a kernel takes. Before 6.15 nothing is registered. From
+  6.15 a base-page pool is registered where the probe passes it (measured
+  on kernel.org 7.3.4). A huge-page pool is registered only on a kernel
+  with the huge-page charge fix: kernel.org 7.3.4 refuses it, and a 7.3.4
+  build carrying the truesize patch passes it.
+- Pages and segment length. A zero-copy skb takes one frag per page. From
+  a base-page pool a 64 KB skb needs 16 or more frags and stops at the
+  17-frag cap, so GSO cuts short segments; from a huge-page pool the
+  segments match a copying sender's (about 8,000 B against 7,250 B on
+  EC2; the journal has the counts). Registration by itself does not change
+  segment length.
+
+#### The half-pool rule at 4 MiB replies
+
+At 4 MiB the half-pool rule sends most runs copying (0.5-0.95
+zero-copy runs per request, against 7.1-7.3 before the rule). On EC2
+7.3.4, registration gains 2.3% kcyc/req there against 6.8% at 1 MiB; on
+the rack neither size moved outside the floor.
+`over_half_used` counts every pool slot in use, including queued
+ciphertext. RINGLINE-65 tracks changing what it counts or how the pool is
+sized.
