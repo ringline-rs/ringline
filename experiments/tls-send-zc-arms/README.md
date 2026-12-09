@@ -13,8 +13,12 @@ ringline at 64ce4238, plus `bakeoff-be41bca.patch`:
   `send_zc_enomem`.
 - `Cargo.lock` takes ringline's version at 64ce4238 (alpha.259).
 
-The library code at 64ce4238 is the branch's; later commits change tests,
-docs and experiments only.
+The library code at 64ce4238 is the first attempt's: it has the
+`RINGLINE_EXP_TLS_ZC` override, which later commits remove, and neither the
+half-pool rule nor the one-`sendmsg` `-ENOMEM` path. Arms for the merged
+code set the threshold with `bench-server --tls-send-zc-threshold`, or with
+`ConfigBuilder::tls_send_zc_threshold` in the harness; the bakeoff patch
+needs that change before it can build against a later commit.
 
 - `arms.py` submits TLS memory-tier arms at 64 KiB, 1 MiB and 4 MiB:
   ringline control (`exp_tls_zc=0`; twice at 1 MiB, `ctl` and `ctl2`, for an

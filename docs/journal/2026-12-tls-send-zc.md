@@ -55,8 +55,10 @@ The change (64ce4238):
   coalesced run on a TLS connection holds at least `bytes`,
   `submit_coalesced_run` pushes it as `SENDMSG_ZC` tagged `SendMsgZc`
   instead of `sendmsg` tagged `SendMsgCoalesced`. The slab entry and its
-  msghdr are the same. `RINGLINE_EXP_TLS_ZC` overrides the threshold, so
-  one binary measures both arms (experiment knob, not for merging).
+  msghdr are the same. The measured arms (64ce4238) used an
+  `RINGLINE_EXP_TLS_ZC` override of the threshold so one binary measured
+  both; it was removed before merge (see Review findings), and
+  `bench-server` has `--tls-send-zc-threshold` instead.
 - Order: unchanged. The run is still one operation at the head of the
   connection's queue, and the next run is pushed from its operation CQE,
   not from its notification.
@@ -250,8 +252,54 @@ and the 4 MiB pool question are answered.
   it was meant to close is closed, and RINGLINE-56 measured its one tried
   form as NO-GO.
 
-Before merge: the `RINGLINE_EXP_TLS_ZC` override in `Driver::new` is an
-experiment knob.
+The `RINGLINE_EXP_TLS_ZC` override was removed before merge; the rack arms
+stay on 64ce4238, which has it.
+
+### Review findings and fixes
+
+The lead's review of the first attempt found two blocking problems, and
+asked for docs and cleanup changes. All are fixed on this branch:
+
+- Pool bound. `zero_copy_over_cap` counts slab entries, and a zero-copy run
+  holds 4 to 32 pool slots against one entry. At the defaults (512 entries,
+  1024 slots, cap 16) the pool runs out before the cap applies, so peers
+  that stop reading could hold a worker's whole pool until their bytes are
+  acknowledged or reset. `tls_zc_min` now also returns 0 while
+  `SendCopyPool::over_half_used` (fewer than half the slots free), on both
+  paths (`DriverCtx` and `Driver::submit_next_queued_inner`). Test:
+  `a_tls_run_is_copied_while_the_pool_is_over_half_used`; mutation
+  `no_pool_bound`.
+- `-ENOMEM`. A coalesced run refused by the memlock charge used to go out as
+  per-iovec plain `send`s, one send and one POLLOUT wait per slot, and set
+  the room-wait flags though no socket was full. It now takes one copying
+  `sendmsg` of its remaining iovecs (`set_plain_msg`, the Unix-domain
+  path). Test:
+  `a_zero_copy_tls_run_refused_with_enomem_is_sent_with_one_copying_sendmsg`;
+  mutation `enomem_per_slot`. The `send_zc_enomem` count is kept.
+- The Unix-domain test is one helper (`conn_is_unix` in `driver.rs`), and
+  the `Driver` path has a test
+  (`a_queued_tls_run_on_a_unix_connection_is_copied`).
+- Docs: `CAP_IPC_LOCK` is qualified as in the initial user namespace; the
+  threshold applies only to runs of two or more slots; the wording "NIC
+  reads the slots" became "the kernel sends from the slots instead of
+  copying them" (loopback and devices without scatter-gather still copy).
+
+### Pool test (4 MiB, 4096 send slots)
+
+Two arms were submitted before the pool bound existed; they ran without it,
+and the half-pool rule changes their behaviour (with 4096 slots a run that
+finds under 2048 free is now copied). Their results do not describe this
+branch.
+
+- 01a257b8-cac2-7154-8a35-80dd1c7945ae (label s0, `exp_tls_zc=65536`,
+  `send_slots=4096`): finished, success, at 2026-12-09T02:09Z. Its numbers
+  have not been extracted into this entry.
+- 01a257b8-cb29-7156-d937-f80dd04bd3f5 (label s1, same parameters): still
+  running at 2026-12-09T02:10Z.
+
+### Gate on the merged head
+
+See the entry below, filled in when the gate finishes.
 
 ## Lessons / open questions
 
