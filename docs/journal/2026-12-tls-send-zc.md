@@ -138,8 +138,92 @@ received-plaintext buffer. Both were test-side (ada86efc).
 
 ### Measurement
 
-(in progress: 40 cell arms and 5 profiled arms on the pilot context, IDs
-in `experiments/tls-send-zc-arms/`)
+40 arms on context `01a23e97-0c6d-7088-8562-f507969fc5ec`, 4 reps a cell,
+each rep shuffled (seed 62); IDs in `experiments/tls-send-zc-arms/`
+(`submitted-rl62.txt`, list `arms-rl62.json`). All 40 succeeded and passed
+cachebench's gates. Both ringline arms run the same binary (bins-rl62a,
+ringline 64ce4238, bakeoff be41bca plus `bakeoff-be41bca.patch`); only
+`RINGLINE_EXP_TLS_ZC` differs. tokio is the comparison server from the same
+bins. Cells from bakeoff be41bca's `cachebench/rack/cells.py`. "real" means
+the difference of medians exceeds the larger of the two cells' spreads
+((max-min)/median).
+
+| value | arm | req/s | kcyc/req | kins/req | GET p99 us | cores |
+|---|---|---|---|---|---|---|
+| 64 KiB | control | 50,899 | 386.9 | 264.1 | 2,670 | 4.00 |
+| 64 KiB | zero-copy | 57,340 | 343.1 | 270.4 | 2,400 | 4.00 |
+| 64 KiB | tokio | 58,036 | 347.7 | 265.5 | 3,825 | 3.94 |
+| 1 MiB | control | 3,140 | 5,984 | 3,750 | 31,456 | 4.00 |
+| 1 MiB | control 2 | 3,142 | 5,950 | 3,745 | 31,719 | 4.00 |
+| 1 MiB | zero-copy | 4,250 | 5,131 | 4,009 | 50,331 | 4.00 |
+| 1 MiB | tokio | 4,138 | 4,997 | 3,889 | 61,342 | 4.00 |
+| 4 MiB | control | 736 | 25,550 | 15,183 | 203,948 | 4.00 |
+| 4 MiB | zero-copy | 978.5 | 19,992 | 15,975 | 343,932 | 3.56 |
+| 4 MiB | tokio | 1,002 | 20,383 | 15,391 | 266,862 | 4.00 |
+
+Spreads: req/s 0.4-2.0% at 64 KiB and 1 MiB, 4.2% for zero-copy at 4 MiB;
+kcyc/req 1.0-3.3%. The two 1 MiB controls differ by 0.1% in req/s and
+0.6% in kcyc/req (within the floor).
+
+| comparison | value | req/s | kcyc/req | kins/req | GET p99 |
+|---|---|---|---|---|---|
+| zero-copy against control | 64 KiB | +12.7% (real) | -11.3% (real) | +2.4% (real) | -10.1% (within) |
+| | 1 MiB | +35.3% (real) | -14.3% (real) | +6.9% (real) | +60.0% (real) |
+| | 4 MiB | +32.9% (real) | -21.8% (real) | +5.2% (real) | +68.6% (within) |
+| zero-copy against tokio | 64 KiB | -1.2% (within) | -1.3% (within) | +1.9% (real) | -37.3% (real) |
+| | 1 MiB | +2.7% (real) | +2.7% (real) | +3.1% (real) | -17.9% (within) |
+| | 4 MiB | -2.3% (within) | -1.9% (within) | +3.8% (real) | +28.9% (real) |
+| control against tokio (the gap at main) | 64 KiB | tokio +14.0% | tokio -10.1% | | |
+| | 1 MiB | tokio +31.8% | tokio -16.5% | | |
+| | 4 MiB | tokio +36.1% | tokio -20.2% | | |
+
+The prediction (-3 to -8% kcyc/req at 1 MiB) is beaten: -14.3%. At 64 KiB
+and 1 MiB the arms are CPU-bound (4.00 cores) and req/s follows cycles. GET
+p99 rose at 1 MiB with throughput, since each of the 128 closed-loop
+connections now waits behind more completed requests per second; it stays
+below tokio's.
+
+At 4 MiB the zero-copy arms used 3.35-3.58 cores (the control 4.00), so
+req/s rose less than cycles fell, and GET p99 rose 69%. The hypothesis is
+send-pool exhaustion: a 4 MiB reply takes 256 of a worker's 2,048 slots,
+and zero-copy holds them until the peer acknowledges the bytes instead of
+until the kernel copies them. See the pool test below.
+
+### Profile
+
+Five more arms at 1 MiB, profiled and left out of the cells (`profile=1`;
+`submitted-rl62-prof.txt`): zero-copy `01a2573e-3ed5`, control `01a2573e-3f46`,
+tokio `01a2573e-3fb5`, control `01a2573e-4022`, zero-copy `01a2573e-408e`.
+`perf record -e cpu-clock` with DWARF call graphs, about 7,960 samples
+each; µs/req is a bucket's share of samples times 4 cores over the arm's
+req/s. The two reps of each ringline side agree within 6 µs/req on every
+line; the table gives their means. Profiled req/s: zero-copy 4,224 and 4,225,
+control 3,135 and 3,124, tokio 4,040.
+
+| µs/req | zero-copy | control | tokio |
+|---|---|---|---|
+| total | 947 | 1,278 | 990 |
+| AES-GCM | 260 | 254 | 286 |
+| the copy into the socket (copy leaf under `tcp_sendmsg`) | 1 | 152 | 48 |
+| page zeroing for socket buffers (`kernel_init_pages` under `tcp_sendmsg`) | 0 | 125 | 109 |
+| other `tcp_sendmsg` | 62 | 126 | 110 |
+| zero-copy page pinning and skb setup (`gup_fast_fallback`, `zerocopy_fill_skb_from_iter`) | 56 | 0 | 0 |
+| everything else | 568 | 621 | 437 |
+
+- The kernel's copy of the ciphertext into the socket is gone from the
+  profile: 152 to 1 µs/req. The acceptance criterion holds on the rack.
+- Zero-copy also removes the allocation and zeroing of the socket-buffer
+  pages that the copy writes into (`kernel_init_pages`, 125 µs/req; the
+  guest kernel zeroes pages on allocation). tokio pays it too (109).
+- Pinning the pages per send costs 56 µs/req, most of it in
+  `gup_fast_fallback`. A registered send pool (fixed-buffer `SENDMSG_ZC`,
+  Linux 6.15) would avoid it; not tried.
+- The notification completions do not show as a bucket of their own; the
+  rise in instructions per request (+6.9%) is not attributed.
+- Bucketing is by stack keywords (`bucket.py` logic: copy leaf under
+  `tcp_sendmsg`, `kernel_init_pages`, `aes`/`gcm`, the zero-copy kernel
+  functions); "everything else" includes user-space copies attributed to
+  libc.
 
 ## Outcome
 
