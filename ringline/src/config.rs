@@ -649,7 +649,9 @@ impl Config {
 
     /// Whether each worker registers its send pool as a fixed buffer: the
     /// io_uring driver, with [`tls_send_zc_registered`](Self::tls_send_zc_registered),
-    /// a non-zero `tls_send_zc_threshold`, and `fixed_buffer_sends` on.
+    /// a non-zero `tls_send_zc_threshold`, `fixed_buffer_sends` on, and TLS
+    /// configured (`tls` or `tls_client`); a plaintext runtime registers no
+    /// pool.
     /// `max_registered_regions` must be below `u16::MAX`, which leaves the
     /// slot past them for the pool. Launch clears `tls_send_zc_registered`
     /// when the probe did not pass a fixed `SENDMSG_ZC` for the pool's kind
@@ -660,6 +662,7 @@ impl Config {
             && self.tls_send_zc_registered
             && self.tls_send_zc_threshold != 0
             && self.fixed_buffer_sends
+            && (self.tls.is_some() || self.tls_client.is_some())
             && self.max_registered_regions < u16::MAX
     }
 
@@ -1586,8 +1589,9 @@ impl ConfigBuilder {
     /// Launch counts it in the limit it raises or reports, as it does for
     /// `registered_regions`.
     ///
-    /// Applies only to the io_uring driver (the default Linux build); on
-    /// mio, and in a `--cfg ringline_uring_backend` build, it has no effect.
+    /// Applies only to the io_uring driver (the default Linux build), and
+    /// only when `tls` or `tls_client` is configured; on mio, in a
+    /// `--cfg ringline_uring_backend` build, and without TLS it has no effect.
     pub fn tls_send_zc_registered(mut self, on: bool) -> Self {
         self.config.tls_send_zc_registered = on;
         self
@@ -2268,6 +2272,26 @@ mod tests {
                 .validate()
                 .is_err()
         );
+    }
+
+    /// The send pool is registered only with TLS configured: a plaintext
+    /// runtime with the same options registers and charges nothing.
+    #[test]
+    fn the_send_pool_is_registered_only_with_tls() {
+        let base = || {
+            ConfigBuilder::new()
+                .tls_send_zc_threshold(65536)
+                .tls_send_zc_registered(true)
+        };
+        let plain = base().build().unwrap();
+        assert!(!plain.registers_send_pool());
+        let client = base()
+            .tls_client(TlsClientConfig::builder().build().unwrap())
+            .build()
+            .unwrap();
+        assert_eq!(client.registers_send_pool(), cfg!(has_io_uring));
+        let server = base().tls(tls_server_config(None)).build().unwrap();
+        assert_eq!(server.registers_send_pool(), cfg!(has_io_uring));
     }
 
     /// A TLS server config with `max_fragment_size` pinned, for the slot-size

@@ -233,7 +233,8 @@ impl FixedBufferRegistry {
             .filter(|iov| !iov.iov_base.is_null())
     }
 
-    /// Total number of slots (occupied or not). Equal to `max_regions`.
+    /// Total number of slots (occupied or not). Equal to `max_regions`, or
+    /// `max_regions + 1` when the send pool is registered.
     #[cfg(test)]
     pub fn total_count(&self) -> usize {
         self.iovecs.len()

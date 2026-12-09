@@ -41,7 +41,7 @@ impl DriverLaunch for Driver {
         if !config.fixed_buffer_sends {
             return;
         }
-        reserve_probe_memlock(config, workers);
+        let _ = reserve_probe_memlock(config, workers);
         // Before the workers start, so they read the result. The probe has
         // already run if `decide_send_pool_registration` needed it.
         if !config.registered_regions.is_empty() {
@@ -352,17 +352,49 @@ pub(crate) fn ensure_memlock_limit(
 /// a low hard limit would fail for it.
 #[cfg(has_io_uring)]
 fn decide_send_pool_registration(config: &mut Config, workers: usize) {
+    use crate::backend::uring::fixed_send;
+    // Room for the probe beside what the workers need with the pool, so the
+    // probe ring's charge, which is released asynchronously on kernels that
+    // charge rings, does not eat into the pool's; failing that, beside what
+    // they need without it.
+    let with = config.clone();
+    let mut without = config.clone();
+    without.tls_send_zc_registered = false;
+    decide_with(
+        config,
+        || reserve_probe_memlock(&with, workers) || reserve_probe_memlock(&without, workers),
+        |base_pages| fixed_send::probe_once().for_region(base_pages),
+    );
+}
+
+/// `decide_send_pool_registration` with the reservation and the probe passed
+/// in. `probe` is not called when `reserve` returns false.
+#[cfg(has_io_uring)]
+fn decide_with(
+    config: &mut Config,
+    reserve: impl FnOnce() -> bool,
+    probe: impl FnOnce(bool) -> crate::FixedBufferSends,
+) {
     use crate::FixedBufferSends;
     use crate::backend::uring::fixed_send;
     if !config.registers_send_pool() {
         return;
     }
-    // Room for the probe beside what the workers need without the pool.
-    let mut without = config.clone();
-    without.tls_send_zc_registered = false;
-    reserve_probe_memlock(&without, workers);
+    if !reserve() {
+        // The probe has no room yet. Running it now would cache an
+        // inconclusive result for the process and turn off fixed sends for
+        // `registered_regions` too; `prepare_fixed_buffer_sends` reserves
+        // again after `ensure_memlock_limit` has fitted the rings.
+        log::warn!(
+            "tls_send_zc_registered turned off: RLIMIT_MEMLOCK has no room for the \
+             fixed-buffer send probe; TLS zero-copy runs are sent from plain iovecs and the \
+             send pool is not registered"
+        );
+        config.tls_send_zc_registered = false;
+        return;
+    }
     let base_pages = !config.tls_send_zc_pool_huge_pages;
-    let result = fixed_send::probe_once().for_region(base_pages);
+    let result = probe(base_pages);
     let kind = if base_pages {
         "base pages"
     } else {
@@ -390,7 +422,7 @@ fn decide_send_pool_registration(config: &mut Config, workers: usize) {
 /// probe is told not to run, so its charge cannot take memory the workers or
 /// the regions were given; launch does not fail for it.
 #[cfg(has_io_uring)]
-fn reserve_probe_memlock(config: &Config, workers: usize) {
+fn reserve_probe_memlock(config: &Config, workers: usize) -> bool {
     use crate::backend::uring::fixed_send;
     use crate::error::MemlockLimit;
     use crate::memlock::{
@@ -399,12 +431,12 @@ fn reserve_probe_memlock(config: &Config, workers: usize) {
 
     if fixed_send::probed() || has_cap_ipc_lock() {
         fixed_send::allow();
-        return;
+        return true;
     }
     let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
     let Ok(limit) = MemlockLimit::read() else {
         fixed_send::refuse("RLIMIT_MEMLOCK could not be read".into());
-        return;
+        return false;
     };
     let needed = |charges_rings| {
         let workers = memlock_required(config, workers, charges_rings, page);
@@ -422,7 +454,7 @@ fn reserve_probe_memlock(config: &Config, workers: usize) {
     let (workers_need, total) = needed(charges_rings);
     if limit.soft >= total {
         fixed_send::allow();
-        return;
+        return true;
     }
     if limit.hard >= total {
         let rlim = libc::rlimit {
@@ -431,7 +463,7 @@ fn reserve_probe_memlock(config: &Config, workers: usize) {
         };
         if unsafe { libc::setrlimit(libc::RLIMIT_MEMLOCK, &rlim) } == 0 {
             fixed_send::allow();
-            return;
+            return true;
         }
     }
     fixed_send::refuse(format!(
@@ -440,6 +472,7 @@ fn reserve_probe_memlock(config: &Config, workers: usize) {
         limit.hard.div_ceil(1024),
         workers_need.div_ceil(1024),
     ));
+    false
 }
 
 #[cfg(test)]
@@ -477,11 +510,31 @@ mod kernel_floor_tests {
 /// (RINGLINE-64).
 #[cfg(all(test, has_io_uring))]
 mod send_pool_registration_tests {
-    use super::decide_send_pool_registration;
+    use super::{decide_send_pool_registration, decide_with};
     use crate::FixedBufferSends;
     use crate::backend::uring::fixed_send;
     use crate::config::ConfigBuilder;
     use crate::memlock::memlock_required;
+
+    /// When the probe has no room in `RLIMIT_MEMLOCK` yet, the option is
+    /// turned off without running the probe, which would cache an
+    /// inconclusive result for user `registered_regions` too.
+    #[test]
+    fn a_refused_reservation_turns_registration_off_without_running_the_probe() {
+        let mut config = ConfigBuilder::new()
+            .tls_send_zc_threshold(65536)
+            .tls_send_zc_registered(true)
+            .tls_client(
+                ringline_tls_config::TlsClientConfig::builder()
+                    .build()
+                    .unwrap(),
+            )
+            .build()
+            .unwrap();
+        assert!(config.registers_send_pool());
+        decide_with(&mut config, || false, |_| panic!("the probe ran"));
+        assert!(!config.tls_send_zc_registered());
+    }
 
     #[test]
     fn registration_follows_the_probe_for_the_pools_kind_of_memory() {
@@ -490,6 +543,11 @@ mod send_pool_registration_tests {
                 .send_pool(64, 16448)
                 .tls_send_zc_threshold(65536)
                 .tls_send_zc_registered(true)
+                .tls_client(
+                    ringline_tls_config::TlsClientConfig::builder()
+                        .build()
+                        .unwrap(),
+                )
                 .tls_send_zc_pool_huge_pages(huge)
                 .build()
                 .unwrap();

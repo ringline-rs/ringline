@@ -28,7 +28,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   without the setting: launch runs the probe first and, when it did not
   pass, turns the setting off with a `warn` line, and the pool is neither
   registered nor charged. Otherwise the registration charges the whole pool
-  (`count * slot_size`, rounded up to a page, per worker) to
+  (`count * slot_size`, rounded up to a page per worker, or to 2 MiB per
+  worker with `tls_send_zc_pool_huge_pages`) to
   `RLIMIT_MEMLOCK`, which launch counts, and each worker logs one `info`
   line describing the pool. `ConfigBuilder::tls_send_zc_pool_huge_pages`
   maps that pool 2 MiB-aligned on transparent huge pages instead; fixed

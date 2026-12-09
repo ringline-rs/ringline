@@ -105,6 +105,10 @@ mutate() {
   mutate huge_unaligned $M huge_page_send_pool 'let keep = len.next_multiple_of(HUGE);' 'let keep = len;'
   # A run on the registered pool goes zero-copy even below the threshold (RINGLINE-62's gate).
   mutate always_zc $D tls_run 'let zero_copy = p.zc_min != 0 && total >= p.zc_min;' 'let zero_copy = true;'
+  # A plaintext runtime registers the pool.
+  mutate no_tls_check ringline/src/config.rs registered_only_with_tls '&& (self.tls.is_some() || self.tls_client.is_some())' '&& true'
+  # A refused probe reservation runs the probe anyway.
+  mutate refused_runs_probe $L refused_reservation 'if !reserve() {' 'if !reserve() && false {'
 } 2>&1 | tee /home/anvil/verify.log
 exit 0
 '''
@@ -118,7 +122,7 @@ for gate in gate_backend gate_fmt gate_clippy_uring gate_clippy_mio gate_clippy_
   if grep -q "^${gate}=0" verify.log; then echo "ok   ${gate}"; else echo "FAIL ${gate}: $(grep -oE "^${gate}=.*" verify.log | head -1)"; fail=1; fi
 done
 [ "{mutations}" = "1" ] || exit $fail
-for m in submit_unfixed resubmit_unfixed resubmit_unfixed_kernel no_advice never_named decide_keeps huge_unaligned always_zc; do
+for m in submit_unfixed resubmit_unfixed resubmit_unfixed_kernel no_advice never_named decide_keeps huge_unaligned always_zc no_tls_check refused_runs_probe; do
   v=$(grep -oE "^mutation_${m}=.*" verify.log | head -1 | cut -d= -f2)
   if [ -n "$v" ] && [ "$v" != "0" ] && [ "$v" != "anchor" ]; then echo "ok   mutation_${m} caught ($v)"; else echo "FAIL mutation_${m} not caught ($v)"; fail=1; fi
 done

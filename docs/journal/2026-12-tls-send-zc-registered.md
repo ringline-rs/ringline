@@ -55,6 +55,8 @@ zc unregistered (twice, for the A-vs-A floor) and zc fixed.
 |---|---|---|---|
 | db27d695 | kernel.org 7.3.4 (`debian-13-7.3-mainline`) | `01a2596f-2d6f` | all gates pass; 5 of 5 mutations caught; probe passes a fixed `SENDMSG_ZC` from base pages, and the loopback test's runs go out fixed and decrypt in order |
 | db27d695 | Debian 6.12 | `01a2596f-2dd3` | all gates pass; the probe does not pass a fixed `SENDMSG_ZC` (6.12 is before 6.15), so runs use plain iovecs |
+| 372a59e2 | Debian 6.12 | `01a25999-11e6` | all gates pass; the probe does not pass a fixed `SENDMSG_ZC`, so runs use plain iovecs |
+| 29283685 | kernel.org 7.3.4 | `01a259bf-150c` | all gates pass; 8 of 8 mutations caught |
 | 372a59e2 | kernel.org 7.3.4 | `01a25999-1186` | all gates pass; 7 of 7 mutations caught; base pages pass, huge pages are refused (this image has no charge fix); the huge-page pool was 6144 of 6144 kB `AnonHugePages` under THP `always` |
 
 Each mutation failed a test on an assertion, not a compile error. The
@@ -90,7 +92,7 @@ equalled `tls_send_zc` and `send_zc_enomem` stayed 0. Source: bakeoff
 
 - Fixed against unregistered: -6.8% kcyc/req, +6.0% req/s, both outside
   the spreads. The prediction (-2 to -6%) is met at its upper end.
-- Fixed against multiring: +2.8% kcyc/req, inside multiring's spread. The
+- Fixed against multiring: +2.7% kcyc/req, inside multiring's spread. The
   11% gap of RINGLINE-62's EC2 runs is closed to within the floor.
 - Merged main against this branch's unregistered path: within the floor;
   the half-pool rule does not show at 1 MiB on EC2.
@@ -120,7 +122,7 @@ Source: bakeoff 71e584a, `cachebench/results/ec2-rl64/`; RINGLINE doc
 - Huge against base pages: -4.4% kcyc/req, +6.2% req/s.
 
 4 MiB on 7.3.4, ringline db27d695: zc fixed 7947, zc unregistered 8138,
-zc off 8295 kcyc/req. Fixed against unregistered is -2.4%; unregistered
+zc off 8295 kcyc/req. Fixed against unregistered is -2.3%; unregistered
 against off is within the floor. Zero-copy runs per request are 0.76-0.95
 at 4 MiB, against 7.1-7.3 in 64ce4238 (RINGLINE-62, before the half-pool
 rule); at 1 MiB they are 1.80 in every build. At 4 MiB the half-pool rule
@@ -204,8 +206,8 @@ reps a cell. "main" is 45687c75; unreg, unreg2 and fixed are db27d695.
 
 - Every fixed arm had `tls_send_zc_fixed` equal to `tls_send_zc` and
   `send_zc_enomem` 0, so all its zero-copy runs named the pool.
-- Floor, unreg against unreg2: +0.4% req/s and -0.3% kcyc/req at 1 MiB;
-  -0.3% and -0.3% at 4 MiB.
+- Floor, unreg against unreg2: -0.4% req/s and +0.3% kcyc/req at 1 MiB;
+  +0.3% and +0.3% at 4 MiB.
 - Baseline (acceptance criterion 1). Main zc against main off: +33.7%
   req/s and -14.3% kcyc/req at 1 MiB, so RINGLINE-62's +35% survives the
   half-pool rule there. At 4 MiB: +2.7% req/s and -1.7% kcyc/req (within
@@ -217,7 +219,7 @@ reps a cell. "main" is 45687c75; unreg, unreg2 and fixed are db27d695.
   at main with zc off (tokio +36.1% req/s), which its zero-copy arm had
   closed (978.5 req/s, 64ce4238, before the rule) and the half-pool rule
   reopens (758 req/s here).
-- Fixed against unreg: -0.1% kcyc/req and +1.2% req/s at 1 MiB, +0.3%
+- Fixed against unreg: +0.1% kcyc/req and +1.2% req/s at 1 MiB, +0.3%
   kcyc/req and -0.7% req/s at 4 MiB, all within the floor. The prediction
   (-2 to -6% kcyc/req at 1 MiB) is refuted on the rack, though met on EC2
   (-6.8%). I do not know why the two differ; the profiled arms below test
@@ -255,12 +257,44 @@ set.
   fixed sends from base pages left segment length unchanged, and huge pages
   restored it.
 
+### Half-pool rule at 4 MiB: options and inference (RINGLINE-65)
+
+What the design doc records is the measured behaviour. The rest is
+inference, not measured. The rule exists to bound the slots that
+zero-copy runs hold past their operation CQE while a peer leaves bytes
+unacknowledged, but `over_half_used` counts every slot in use: queued
+ciphertext not yet submitted, copying sends in flight and zero-copy runs
+awaiting notifications. At 2048 slots a worker and 32 connections a worker,
+eight 4 MiB replies (256 slots each) sealed ahead of the wire fill half the
+pool. I infer that queued ciphertext, not unacknowledged zero-copy runs,
+trips the rule at 4 MiB; the 8192-slot cell above (the rule stops binding)
+is consistent with that and does not show it.
+
+Options, in the order recommended:
+
+1. Count only slots held by zero-copy entries. `InFlightSendSlab` keeps a
+   count of pool slots held by entries submitted as `SENDMSG_ZC` (raised in
+   `submit_coalesced_run`, lowered in `release`), and `tls_zc_min` copies a
+   run when that count plus the run's slots would exceed half the pool.
+   Peers that stop reading still cannot hold more than half the pool
+   through notifications. The check is O(1). It needs a test that a
+   non-reading peer's runs stop going zero-copy at half the pool, and a
+   rack A/B at 1 MiB and 4 MiB against the current rule.
+2. A larger default pool when `tls_send_zc_registered` is on. Each slot is
+   registered and charged to `RLIMIT_MEMLOCK` per worker, and queued
+   ciphertext scales with connections times reply size (32 connections with
+   4 MiB replies is 128 MiB a worker), so any fixed size is tripped by a
+   large enough load. It moves the threshold and leaves the cause.
+3. A rule based on bytes in flight rather than slots. Slots are fixed size,
+   so this equals option 1 unless it also counts copying sends, which
+   brings back the problem.
+
 ## Decision
 
 - Registered send pool (`tls_send_zc_registered`): GO, off by default.
   On EC2 7.3.4 at 1 MiB it cut kcyc/req 6.8% and raised req/s 6.0%
   against unregistered zero-copy, and closed the gap to multiring to
-  within the floor. At 4 MiB on EC2 it cut kcyc/req 2.4%. On the rack
+  within the floor. At 4 MiB on EC2 it cut kcyc/req 2.3%. On the rack
   (Debian 7.1) it removed the pinning frames but moved neither kcyc/req
   nor req/s outside the floor at either size. It made nothing worse
   anywhere it was measured. It stays off by default because it charges

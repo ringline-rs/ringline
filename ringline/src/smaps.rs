@@ -57,7 +57,9 @@ pub(crate) fn base_pages_in(smaps: &str, start: usize, len: usize, thp: bool) ->
 
 /// The `AnonHugePages` of every mapping that overlaps `start..start + len`,
 /// in KiB, summed. A mapping that extends past the range counts in full, so
-/// the range should be a mapping of its own (the send pool's is).
+/// the range should be a mapping of its own. The send pool's mapping may
+/// merge with an adjacent worker's huge-page pool, so a figure for a pool
+/// covers the mapping that holds it.
 #[allow(dead_code)] // used by the io_uring driver only
 pub(crate) fn anon_huge_kib_in(smaps: &str, start: usize, len: usize) -> u64 {
     let end = start.saturating_add(len);

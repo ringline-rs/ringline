@@ -16293,6 +16293,11 @@ mod tests {
                 .send_pool(32, 16448)
                 .tls_send_zc_threshold(1)
                 .tls_send_zc_registered(true)
+                .tls_client(
+                    ringline_tls_config::TlsClientConfig::builder()
+                        .build()
+                        .unwrap(),
+                )
                 .max_registered_regions(4)
                 .build()
                 .expect("valid config"),
@@ -16358,6 +16363,11 @@ mod tests {
                 .send_pool(256, 16448)
                 .tls_send_zc_threshold(1)
                 .tls_send_zc_registered(true)
+                .tls_client(
+                    ringline_tls_config::TlsClientConfig::builder()
+                        .build()
+                        .unwrap(),
+                )
                 .tls_send_zc_pool_huge_pages(true)
                 .max_registered_regions(4)
                 .build()

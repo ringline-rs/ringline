@@ -826,26 +826,36 @@ mod memlock_required_tests {
     #[test]
     fn a_registered_send_pool_counts_per_worker_on_io_uring() {
         let pool = |b: ConfigBuilder| b.send_pool(3, 5000).tls_send_zc_registered(true);
-        let off = pool(builder()).build().unwrap();
+        // Built without TLS, as the slot is below a TLS record; the TLS
+        // config goes in after validation.
+        let tls = |mut c: crate::config::Config| {
+            c.tls_client = Some(
+                ringline_tls_config::TlsClientConfig::builder()
+                    .build()
+                    .unwrap(),
+            );
+            c
+        };
+        let off = tls(pool(builder()).build().unwrap());
         assert_eq!(memlock_required(&off, 2, false, PAGE), 0);
-        let on = pool(builder()).tls_send_zc_threshold(1).build().unwrap();
+        let on = tls(pool(builder()).tls_send_zc_threshold(1).build().unwrap());
         // 15000 bytes is 4 pages.
         let expect = if cfg!(has_io_uring) { 2 * 4 * PAGE } else { 0 };
         assert_eq!(memlock_required(&on, 2, false, PAGE), expect);
         // On huge pages the mapping is rounded up to 2 MiB.
-        let huge = pool(builder())
+        let huge = tls(pool(builder())
             .tls_send_zc_threshold(1)
             .tls_send_zc_pool_huge_pages(true)
             .build()
-            .unwrap();
+            .unwrap());
         let expect = if cfg!(has_io_uring) { 2 * (2 << 20) } else { 0 };
         assert_eq!(memlock_required(&huge, 2, false, PAGE), expect);
         // No slot past the regions: not registered, not counted.
-        let full = pool(builder())
+        let full = tls(pool(builder())
             .tls_send_zc_threshold(1)
             .max_registered_regions(u16::MAX)
             .build()
-            .unwrap();
+            .unwrap());
         assert_eq!(memlock_required(&full, 2, false, PAGE), 0);
     }
 }
