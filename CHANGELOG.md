@@ -2025,6 +2025,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- A `max_registered_regions` above 16384, the most slots io_uring's
+  registered-buffer table has, is refused by `build()` on every backend,
+  instead of failing every worker's ring setup on io_uring with `EINVAL`.
+  A mio build that set a larger value now fails at `build()`.
+
 - On both backends, a reset (`ECONNRESET`) that arrived on a TLS connection
   whose task had not yet read all the decrypted plaintext closed the
   connection with that plaintext unread. Now the read half ends with the error and the

@@ -853,7 +853,7 @@ mod memlock_required_tests {
         // No slot past the regions: not registered, not counted.
         let full = tls(pool(builder())
             .tls_send_zc_threshold(1)
-            .max_registered_regions(u16::MAX)
+            .max_registered_regions(crate::config::MAX_REGISTERED_BUFFERS)
             .build()
             .unwrap());
         assert_eq!(memlock_required(&full, 2, false, PAGE), 0);
