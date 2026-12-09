@@ -55,6 +55,8 @@ zc unregistered (twice, for the A-vs-A floor) and zc fixed.
 |---|---|---|---|
 | db27d695 | kernel.org 7.3.4 (`debian-13-7.3-mainline`) | `01a2596f-2d6f` | all gates pass; 5 of 5 mutations caught; probe passes a fixed `SENDMSG_ZC` from base pages, and the loopback test's runs go out fixed and decrypt in order |
 | db27d695 | Debian 6.12 | `01a2596f-2dd3` | all gates pass; the probe does not pass a fixed `SENDMSG_ZC` (6.12 is before 6.15), so runs use plain iovecs |
+| 56c7c66d | kernel.org 7.3.4 | `01a25a92-f060` | all gates pass; 10 of 10 mutations caught, including `no_tls_check` and `refused_runs_probe` (review round 2) |
+| 56c7c66d | Debian 6.12 | `01a25a92-f0d8` | all gates pass; runs use plain iovecs |
 | 372a59e2 | Debian 6.12 | `01a25999-11e6` | all gates pass; the probe does not pass a fixed `SENDMSG_ZC`, so runs use plain iovecs |
 | 29283685 | kernel.org 7.3.4 | `01a259bf-150c` | all gates pass; 8 of 8 mutations caught |
 | 372a59e2 | kernel.org 7.3.4 | `01a25999-1186` | all gates pass; 7 of 7 mutations caught; base pages pass, huge pages are refused (this image has no charge fix); the huge-page pool was 6144 of 6144 kB `AnonHugePages` under THP `always` |
