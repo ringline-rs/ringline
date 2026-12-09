@@ -391,6 +391,7 @@ jobs:
       - run: cargo check -p ringline --target x86_64-unknown-hermit -Zbuild-std=std,panic_abort --config "patch.crates-io.linkme-impl.path='$LINKME_IMPL'"
       - run: cargo check -p ringline --target x86_64-unknown-hermit -Zbuild-std=std,panic_abort --features ringkern --config "patch.crates-io.linkme-impl.path='$LINKME_IMPL'"
       - run: cargo check -p ringline --target x86_64-unknown-hermit -Zbuild-std=std,panic_abort --features ringkern-backend --config "patch.crates-io.linkme-impl.path='$LINKME_IMPL'"
+      - run: cargo check -p ringline --target x86_64-unknown-hermit -Zbuild-std=std,panic_abort --features ringkern-backend,contract-suite --config "patch.crates-io.linkme-impl.path='$LINKME_IMPL'"
 
   test-tls-buffered:
     name: Test (tls-buffered)

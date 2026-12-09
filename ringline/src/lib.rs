@@ -199,6 +199,32 @@ pub mod bench_internal {
     pub use crate::accumulator::AccumulatorTable;
 }
 
+/// The completion-backend contract suite on the Ringkern backend, for a
+/// guest application that runs it inside a Ringkern unikernel. The
+/// `contract-suite` feature is for backend test harnesses and is outside
+/// semver.
+#[cfg(all(
+    target_os = "hermit",
+    feature = "ringkern-backend",
+    feature = "contract-suite"
+))]
+#[doc(hidden)]
+pub mod __contract {
+    /// Each contract function by name, as a `fn()` that builds a new
+    /// harness and runs it, panicking on a failure. The kernel must use its
+    /// loopback network device (no NIC driver) and boot with
+    /// `ip=127.0.0.1/8`: the harness connects over `127.0.0.1`. Omits [`ringkern_skipped`].
+    pub fn ringkern_tests() -> Vec<(&'static str, fn())> {
+        crate::backend::portable::ringkern::contract_harness::tests()
+    }
+
+    /// The contract functions [`ringkern_tests`] omits: those that need a
+    /// datagram socket, which the Ringkern backend refuses.
+    pub fn ringkern_skipped() -> &'static [&'static str] {
+        crate::backend::completion_backend::contract::DATAGRAM_TESTS
+    }
+}
+
 pub(crate) mod backend;
 pub(crate) mod blocking;
 pub mod buf;

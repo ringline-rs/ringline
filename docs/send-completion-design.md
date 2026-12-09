@@ -276,7 +276,8 @@ effect only with a non-zero `tls_send_zc_threshold`,
   above. That covers kernels before 6.15 (see
   `docs/fixed-buffer-sends.md`), a huge-page pool on a kernel without the
   charge fix, and a probe that could not run. A `max_registered_regions` of
-  `u16::MAX` leaves no slot for the pool, and the setting has no effect.
+  16384 (the most `build()` accepts) leaves no slot for the pool, and the
+  setting has no effect.
 - With it on, each worker, in `Driver::new`, maps its pool and registers
   it before the first send. On base pages the whole mapping is advised
   `MADV_NOHUGEPAGE` before anything touches it

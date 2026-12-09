@@ -1049,6 +1049,376 @@ impl<S: Ring2Sys> CompletionBackend for RingkernBackend<S> {
     }
 }
 
+/// The completion-backend contract suite on [`RingkernBackend`] over
+/// loopback TCP inside one Ringkern guest, for a guest application to run
+/// through `ringline::__contract::ringkern_tests`.
+#[cfg(all(
+    target_os = "hermit",
+    feature = "ringkern-backend",
+    feature = "contract-suite"
+))]
+pub(crate) mod contract_harness {
+    use std::io::{self, Write};
+    use std::mem::ManuallyDrop;
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::sync::atomic::{AtomicU16, Ordering};
+    use std::time::{Duration, Instant};
+
+    use super::{Kernel, RingkernBackend, RingkernFd};
+    use crate::backend::completion_backend::contract::{
+        self, DATAGRAM_TESTS, Harness, PeerState, fill_send_buffer,
+    };
+    use crate::backend::completion_backend::{Completion, CompletionBackend, FdKind, Limits, Op};
+
+    /// How long a peer write, FIN or reset waits before the harness fails.
+    const DEADLINE: Duration = Duration::from_secs(10);
+
+    /// The contract functions this harness runs: every one except
+    /// [`DATAGRAM_TESTS`], since [`RingkernBackend::register`] refuses
+    /// datagram sockets.
+    pub(crate) fn tests() -> Vec<(&'static str, fn())> {
+        contract::all::<Ring2Harness>()
+            .into_iter()
+            .filter(|(name, _)| !DATAGRAM_TESTS.contains(name))
+            .collect()
+    }
+
+    /// Each test's harness: a loopback listener that every stream's peer
+    /// connects to or is accepted from, and a ring of its own for the
+    /// peers' FINs and resets. The kernel uses its loopback device when it
+    /// is built without a NIC driver.
+    ///
+    /// Each peer's socket is registered with the harness's ring, which owns
+    /// the descriptor. Ringkern's `shutdown(2)` does nothing and it has no
+    /// `SO_LINGER`, so a peer sends its FIN with ring2's `SHUTDOWN_WR` and
+    /// resets with ring2's `CLOSE` with a reset. Its `read(2)` returns 0 on
+    /// a socket closed by a reset and fails with `EIO` after the socket's
+    /// own FIN, so a peer reads with ring2's `RECV`, which reports
+    /// `-ECONNRESET` and the end of the stream. A peer writes with
+    /// `write(2)`, through a [`TcpStream`] on the same descriptor that does
+    /// not close it.
+    pub(crate) struct Ring2Harness {
+        listener: TcpListener,
+        addr: SocketAddr,
+        peers: RingkernBackend<Kernel>,
+        /// The peers' receive state, by [`Peer::slot`]. A `RECV` writes into
+        /// a slot's buffer, so the slots outlive the ring's operations
+        /// (`Drop` drains the ring).
+        slots: Vec<PeerSlot>,
+        /// Completions from `peers` not yet claimed.
+        done: Vec<Completion>,
+        next_user_data: u64,
+    }
+
+    /// The far end of a registered socket.
+    pub(crate) struct Peer {
+        /// Writes on the descriptor `fd` names; `None` once the peer has
+        /// reset the connection, which closes the descriptor.
+        stream: Option<ManuallyDrop<TcpStream>>,
+        fd: RingkernFd,
+        slot: usize,
+    }
+
+    /// One peer's receive: the buffer of its `RECV`, the `RECV`'s
+    /// `user_data` while it is in flight, and what the peer saw after the
+    /// last byte once the stream has ended.
+    struct PeerSlot {
+        buf: Box<[u8]>,
+        recv: Option<u64>,
+        end: Option<PeerState>,
+    }
+
+    /// Bytes per peer `RECV`.
+    const PEER_RECV: usize = 64 * 1024;
+
+    /// The next loopback port a harness uses. Ringkern cannot listen on a
+    /// socket bound to port 0 (`listen` fails with `EIO`), so the harness
+    /// picks ports itself, below the ports Ringkern gives its first 16,383
+    /// connects (49153 to 65535; it then wraps to 1024). The tests run one
+    /// at a time in one guest, so nothing else takes them.
+    fn next_port() -> u16 {
+        static NEXT: AtomicU16 = AtomicU16::new(20000);
+        let port = NEXT.fetch_add(1, Ordering::Relaxed);
+        assert!(port < 49152, "the harness ran out of loopback ports");
+        port
+    }
+
+    fn limits() -> Limits {
+        Limits {
+            max_fds: 64,
+            max_in_flight: 64,
+            max_file_ops: 0,
+        }
+    }
+
+    impl Default for Ring2Harness {
+        fn default() -> Self {
+            let addr = SocketAddr::from(([127, 0, 0, 1], next_port()));
+            Ring2Harness {
+                listener: TcpListener::bind(addr).expect("bind a loopback listener"),
+                addr,
+                peers: RingkernBackend::<Kernel>::setup(&limits()).expect("ring2 setup"),
+                slots: Vec::new(),
+                done: Vec::new(),
+                next_user_data: 0,
+            }
+        }
+    }
+
+    impl Drop for Ring2Harness {
+        /// Cancel the peers' `RECV`s and wait for them, so that no operation
+        /// writes into a slot's buffer after it is freed.
+        fn drop(&mut self) {
+            let left = self
+                .peers
+                .drain(&mut self.done, Instant::now() + DEADLINE)
+                .unwrap_or(usize::MAX);
+            if left != 0 {
+                // A buffer an operation may still write into must not be
+                // freed.
+                std::mem::forget(std::mem::take(&mut self.slots));
+            }
+        }
+    }
+
+    fn sockaddr(addr: SocketAddr) -> (libc::sockaddr_storage, u32) {
+        // SAFETY: plain data.
+        let mut s: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        let len = crate::backend::socket_addr_to_sockaddr(addr, &mut s);
+        (s, len)
+    }
+
+    /// A new IPv4 stream socket that is neither bound nor connected.
+    fn tcp_socket() -> OwnedFd {
+        // SAFETY: a new socket, owned by the returned `OwnedFd`.
+        let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
+        assert!(fd >= 0, "socket: {}", io::Error::last_os_error());
+        // SAFETY: `fd` is the new socket and nothing else owns it.
+        unsafe { OwnedFd::from_raw_fd(fd) }
+    }
+
+    impl Ring2Harness {
+        /// `s` as a peer: non-blocking, registered with the peers' ring.
+        fn peer(&mut self, s: TcpStream) -> Peer {
+            s.set_nonblocking(true).unwrap();
+            // SAFETY: the stream is never dropped, so it does not close the
+            // descriptor the ring owns, and it is not used after the
+            // descriptor is closed: by the peer's `Close` (`peer_reset`
+            // takes the stream first), or when the harness drops `peers`,
+            // which no `Peer` outlives (`contract::all` keeps the harness
+            // alive until the contract function returns).
+            let stream = ManuallyDrop::new(unsafe { TcpStream::from_raw_fd(s.as_raw_fd()) });
+            let fd = self.peers.register(s.into(), FdKind::Stream).unwrap();
+            self.slots.push(PeerSlot {
+                buf: vec![0; PEER_RECV].into_boxed_slice(),
+                recv: None,
+                end: None,
+            });
+            Peer {
+                stream: Some(stream),
+                fd,
+                slot: self.slots.len() - 1,
+            }
+        }
+
+        fn user_data(&mut self) -> u64 {
+            self.next_user_data += 1;
+            self.next_user_data
+        }
+
+        /// The final result of the peers' operation `user_data`, if it has
+        /// completed; removes it from `done`.
+        fn take(&mut self, user_data: u64) -> Option<i32> {
+            let i = self.done.iter().position(|c| c.user_data == user_data)?;
+            Some(self.done.swap_remove(i).result)
+        }
+
+        /// A connected pair on the listener: the accepted end, and the
+        /// connecting end as the peer.
+        fn pair(&mut self) -> (TcpStream, Peer) {
+            let peer = TcpStream::connect(self.addr).expect("connect");
+            let (mine, _) = self.listener.accept().expect("accept");
+            (mine, self.peer(peer))
+        }
+
+        /// Run `op`, which names no memory, on the peers' ring and return
+        /// its result.
+        fn peer_op(&mut self, op: Op<RingkernFd>) -> i32 {
+            let user_data = self.user_data();
+            // SAFETY: `op` names no memory.
+            unsafe { self.peers.submit(op, user_data).unwrap() };
+            let end = Instant::now() + DEADLINE;
+            loop {
+                if let Some(r) = self.take(user_data) {
+                    return r;
+                }
+                assert!(Instant::now() < end, "the peer's {op:?} did not complete");
+                self.peers
+                    .wait(&mut self.done, Some(Duration::from_millis(10)))
+                    .unwrap();
+            }
+        }
+    }
+
+    fn stream_of(p: &mut Peer) -> &mut TcpStream {
+        p.stream.as_mut().expect("the peer has been reset")
+    }
+
+    impl Harness for Ring2Harness {
+        type B = RingkernBackend<Kernel>;
+        type Peer = Peer;
+
+        fn limits(&self) -> Limits {
+            limits()
+        }
+
+        fn setup(&mut self) -> Self::B {
+            RingkernBackend::<Kernel>::setup(&self.limits()).expect("ring2 setup")
+        }
+
+        fn stream(&mut self, b: &mut Self::B) -> (RingkernFd, Peer) {
+            let (mine, peer) = self.pair();
+            let fd = b.register(mine.into(), FdKind::Stream).unwrap();
+            (fd, peer)
+        }
+
+        fn unconnected(&mut self, b: &mut Self::B) -> (RingkernFd, libc::sockaddr_storage, u32) {
+            let fd = b.register(tcp_socket(), FdKind::Stream).unwrap();
+            let (addr, len) = sockaddr(self.addr);
+            (fd, addr, len)
+        }
+
+        fn accept(&mut self, _b: &mut Self::B, _fd: RingkernFd) -> Peer {
+            let (s, _) = self.listener.accept().expect("accept");
+            self.peer(s)
+        }
+
+        /// A loopback port nothing has listened on. Ringkern answers a SYN
+        /// to it with a reset.
+        fn refusing(&mut self, b: &mut Self::B) -> (RingkernFd, libc::sockaddr_storage, u32) {
+            let port = next_port();
+            let fd = b.register(tcp_socket(), FdKind::Stream).unwrap();
+            let (addr, len) = sockaddr(SocketAddr::from(([127, 0, 0, 1], port)));
+            (fd, addr, len)
+        }
+
+        fn datagram(&mut self, _b: &mut Self::B) -> (RingkernFd, Peer, SocketAddr) {
+            unimplemented!("RingkernBackend refuses datagram sockets")
+        }
+
+        fn peer_write(&mut self, _b: &mut Self::B, p: &mut Peer, data: &[u8]) {
+            let s = stream_of(p);
+            let end = Instant::now() + DEADLINE;
+            let mut off = 0;
+            while off < data.len() {
+                match s.write(&data[off..]) {
+                    Ok(0) => panic!("the peer's write returned 0"),
+                    Ok(n) => off += n,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        assert!(Instant::now() < end, "the peer could not write");
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(e) => panic!("peer write: {e}"),
+                }
+            }
+        }
+
+        fn peer_close(&mut self, _b: &mut Self::B, p: &mut Peer) {
+            let r = self.peer_op(Op::ShutdownWrite { fd: p.fd });
+            assert_eq!(r, 0, "the peer's SHUTDOWN_WR");
+        }
+
+        fn peer_reset(&mut self, _b: &mut Self::B, p: &mut Peer) {
+            p.stream.take().expect("the peer has been reset");
+            let r = self.peer_op(Op::Close {
+                fd: p.fd,
+                reset: true,
+            });
+            assert_eq!(r, 0, "the peer's CLOSE with a reset");
+            // The `CLOSE` completed the peer's `RECV`, if one was in flight,
+            // with `-ECANCELED`.
+            let slot = &mut self.slots[p.slot];
+            let recv = slot.recv.take();
+            slot.end = Some(PeerState::Reset);
+            if let Some(user_data) = recv {
+                self.take(user_data);
+            }
+        }
+
+        /// Keeps a `RECV` in flight on the peer's socket and moves out what
+        /// each one returns. The `RECV` stays armed after this returns, so
+        /// the peer goes on reading up to `PEER_RECV` bytes until the next
+        /// call.
+        fn peer_read(&mut self, _b: &mut Self::B, p: &mut Peer, out: &mut Vec<u8>) -> PeerState {
+            loop {
+                if let Some(end) = self.slots[p.slot].end {
+                    return end;
+                }
+                let user_data = match self.slots[p.slot].recv {
+                    Some(u) => u,
+                    None => {
+                        let user_data = self.user_data();
+                        let slot = &mut self.slots[p.slot];
+                        // SAFETY: the slot's buffer outlives the operation:
+                        // slots are freed only after `Drop` drains the ring.
+                        unsafe {
+                            self.peers
+                                .submit(
+                                    Op::Recv {
+                                        fd: p.fd,
+                                        buf: slot.buf.as_mut_ptr(),
+                                        len: PEER_RECV as u32,
+                                    },
+                                    user_data,
+                                )
+                                .unwrap();
+                        }
+                        slot.recv = Some(user_data);
+                        user_data
+                    }
+                };
+                self.peers.poll(&mut self.done).unwrap();
+                let Some(r) = self.take(user_data) else {
+                    return PeerState::Open;
+                };
+                let slot = &mut self.slots[p.slot];
+                slot.recv = None;
+                match r {
+                    0 => slot.end = Some(PeerState::Eof),
+                    r if r == -libc::ECONNRESET => slot.end = Some(PeerState::Reset),
+                    r if r > 0 => out.extend_from_slice(&slot.buf[..r as usize]),
+                    r => panic!("the peer's RECV: {}", io::Error::from_raw_os_error(-r)),
+                }
+            }
+        }
+
+        fn peer_send_datagram(&mut self, _b: &mut Self::B, _p: &mut Peer, _data: &[u8]) {
+            unimplemented!("RingkernBackend refuses datagram sockets")
+        }
+
+        fn peer_recv_datagram(&mut self, _b: &mut Self::B, _p: &mut Peer) -> Option<Vec<u8>> {
+            unimplemented!("RingkernBackend refuses datagram sockets")
+        }
+
+        /// Ringkern sizes each TCP socket's send and receive buffers at
+        /// `max(64 KiB, 4 * MTU)`, and its loopback device's MTU is 65,535,
+        /// so the send buffer and the peer's receive buffer hold 524,280
+        /// bytes together.
+        fn unsendable_len(&self) -> usize {
+            1 << 20
+        }
+
+        fn full_stream(&mut self, b: &mut Self::B) -> (RingkernFd, Peer) {
+            let (mine, peer) = self.pair();
+            mine.set_nonblocking(true).unwrap();
+            fill_send_buffer(mine.as_raw_fd());
+            let fd = b.register(mine.into(), FdKind::Stream).unwrap();
+            (fd, peer)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
