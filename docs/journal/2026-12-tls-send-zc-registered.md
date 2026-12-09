@@ -97,6 +97,46 @@ equalled `tls_send_zc` and `send_zc_enomem` stayed 0. Source: bakeoff
   4.86% of samples, `io_sg_from_iter_iovec` 0.00% against 5.15%. The
   acceptance criterion (the pinning frames absent at 1 MiB on 7.3.4) holds.
 
+### EC2 huge pages and 4 MiB (BAKEOFF-20, from the lead)
+
+Source: bakeoff 71e584a, `cachebench/results/ec2-rl64/`; RINGLINE doc
+`notes/ringline-64-ec2-kernels` v5. 4 reps a cell.
+
+1 MiB on `k734ts` (7.3.4 with the truesize patch), ringline 372a59e2:
+
+| cell | kcyc/req (spread) |
+|---|---|
+| zc fixed, huge-page pool | 1688 (2.9%) |
+| zc fixed, base-page pool | 1766 (2.8%) |
+| zc unregistered | 1833 (25.8%; one rep at 2304, the other three 1830-1833) |
+| zc off | 1972 |
+
+- Every huge-page arm logged a 35,651,584-byte pool with
+  `AnonHugePages=34816 kB`, `base_pages=false`, runs naming the pool, and
+  `tls_send_zc_fixed` equal to `tls_send_zc`. The probe passed huge-page
+  fixed sends on `k734ts`; it refused them on plain 7.3.4 in our gate
+  (`01a25999-1186`).
+- Huge against base pages: -4.4% kcyc/req, +6.2% req/s.
+
+4 MiB on 7.3.4, ringline db27d695: zc fixed 7947, zc unregistered 8138,
+zc off 8295 kcyc/req. Fixed against unregistered is -2.4%; unregistered
+against off is within the floor. Zero-copy runs per request are 0.76-0.95
+at 4 MiB, against 7.1-7.3 in 64ce4238 (RINGLINE-62, before the half-pool
+rule); at 1 MiB they are 1.80 in every build. At 4 MiB the half-pool rule
+sends most runs copying. The rack's 4 MiB cells agree (next section).
+
+### Which kernels take which path
+
+| kernel | pool registered | pages | measured on |
+|---|---|---|---|
+| before 6.15 (Debian 6.12) | no; runs are unregistered `SENDMSG_ZC` | n/a | gate `01a25999-11e6` |
+| 6.15+ without the huge-page charge fix (kernel.org 7.3.4) | yes, base-page pool only; a huge-page pool is refused at launch and runs are unregistered | base | gate `01a25999-1186`, EC2 `k734` |
+| with the charge fix (`k734ts`) | yes, either kind | base or huge | EC2 `k734ts` |
+
+So most users of 6.15+ kernels get the base-page path. The huge-page path
+needs a kernel whose probe passes huge pages, and `tls_send_zc_pool_huge_pages`
+set.
+
 ### Shorter wire segments
 
 - zc ringline's wire segments are about 10% shorter than multiring's on
@@ -104,9 +144,15 @@ equalled `tls_send_zc` and `send_zc_enomem` stayed 0. Source: bakeoff
   7981-8040 B; BAKEOFF-19), so the kernel version is not the cause.
 - The fixed arm's frags probe showed 14.8 frags/skb and 7256 B segments,
   the same as unregistered, so pinning is not the cause either.
-- Not tested: whether segment length follows the bytes each zero-copy
-  `sendmsg` call carries. A ringline run is at most 32 slots (about
-  525 KB) and is cut short when the socket buffer fills; multiring sends a
-  1 MiB buffer per call. A test would record each `SendMsgZc` completion's
-  result next to the frags probe's segment lengths, and repeat with a
-  larger `MAX_IOVECS` or slot size. I have not run it.
+- The cause is the pages behind the iovecs (BAKEOFF-20, lead's analysis of
+  the frags probe). A zero-copy skb takes one frag per 4 KiB page, so a
+  base-page skb reaches the 17-frag cap (`MAX_SKB_FRAGS`; median bucket 17)
+  before 64 KB, and GSO leaves a short last segment. From a huge-page pool
+  the skb has 4.2 frags and 8014 B mean segments, against 14.7 and 7254 B
+  from base pages. Segments under 4 KiB fall from about 991k to 123k, and
+  the remaining ones are 64-128 B in both cells. multiring's segments are
+  8032 B.
+- The hypothesis in the previous build of this entry (segment length
+  follows the bytes per `sendmsg` call) was not tested and is not needed:
+  fixed sends from base pages left segment length unchanged, and huge pages
+  restored it.

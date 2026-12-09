@@ -286,3 +286,51 @@ effect only with a non-zero `tls_send_zc_threshold` and
   or for how long.
 - `ringline/ring` `op=tls_send_zc_fixed` counts runs that named the pool;
   `op=tls_send_zc` counts every zero-copy run.
+- Which path a kernel takes. Before 6.15 nothing is registered. From
+  6.15 a base-page pool is registered where the probe passes it (measured
+  on kernel.org 7.3.4). A huge-page pool is registered only on a kernel
+  with the huge-page charge fix: kernel.org 7.3.4 refuses it, and a 7.3.4
+  build carrying the truesize patch passes it. Most 6.15+ users therefore
+  get the base-page path.
+- Pages and segment length. A zero-copy skb takes one frag per page. From
+  a base-page pool a 64 KB skb needs 16 or more frags and stops at the
+  17-frag cap, so GSO cuts short segments; from a huge-page pool the
+  segments match a copying sender's (about 8,000 B against 7,250 B on
+  EC2; the journal has the counts). Registration by itself does not change
+  segment length.
+
+#### Open: the half-pool rule at 4 MiB replies
+
+Measured on EC2 and the rack (journal): at 4 MiB the half-pool rule sends
+most runs copying (0.5-0.95 zero-copy runs per request, against 7.1-7.3
+before the rule), so registration gains 2.4% kcyc/req there against 6.8%
+at 1 MiB. `over_half_used` counts every pool slot in use: ciphertext
+queued and not yet submitted, copying sends in flight, and zero-copy runs
+awaiting notifications. The rule's purpose is the last kind only, because
+only a zero-copy run holds slots past its operation CQE, for as long as a
+peer leaves its bytes unacknowledged. At 2048 slots a worker and 32
+connections a worker, eight 4 MiB replies (256 slots each) sealed ahead
+of the wire fill half the pool. I infer, without having measured it, that
+queued ciphertext rather than unacknowledged zero-copy runs is what trips
+the rule at 4 MiB.
+
+Options, in the order I recommend them:
+
+1. Count only slots held by zero-copy entries. `InFlightSendSlab` keeps
+   a count of pool slots held by entries submitted as `SENDMSG_ZC`
+   (raised in `submit_coalesced_run`, lowered in `release`), and
+   `tls_zc_min` copies a run when that count plus the run's slots would
+   exceed half the pool. Peers that stop reading still cannot hold more
+   than half the pool through notifications, which is the property the
+   rule exists for. The check is O(1). It needs a test that a non-reading
+   peer's runs stop going zero-copy at half the pool, and a rack A/B at
+   1 MiB and 4 MiB against the current rule.
+2. A larger default pool when `tls_send_zc_registered` is on. Each slot
+   is registered and charged to `RLIMIT_MEMLOCK` per worker, and queued
+   ciphertext scales with connections times reply size (32 connections
+   with 4 MiB replies is 128 MiB a worker), so any fixed size is tripped
+   by a large enough load. It moves the threshold rather than removing
+   the cause.
+3. A rule based on bytes in flight rather than slots. Slots are fixed
+   size, so this is the same as option 1 unless it also counts copying
+   sends, which brings back the problem.
