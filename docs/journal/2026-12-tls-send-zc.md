@@ -1,6 +1,10 @@
 # TLS large replies: zero-copy sends of the sealed ciphertext
 
-- **Status:** open.
+- **Status:** closed on the rack. GO for zero-copy runs of TLS ciphertext,
+  default off. At TLS 1 MiB a 64 KiB threshold gives +35.3% req/s and
+  -14.3% kcyc/req against main's send path, and closes the gap to
+  tokio-rustls (+2.7% req/s); the kernel's copy into the socket falls from
+  152 to 1 µs/req. EC2 cells are pending.
 - **Span:** Dec 2026 · RINGLINE-62 · branch `task/ringline-62-b-*` on
   brayniac/ringline, based on 250aa400 · SystemsLab contexts
   `01a25700-d240-70ec-77e0-db678dabcba8` (io_uring gate) and
@@ -227,4 +231,38 @@ control 3,135 and 3,124, tokio 4,040.
 
 ## Outcome
 
-(open)
+GO for the mechanism, with the default left at 0 (off) until the EC2 cells
+and the 4 MiB pool question are answered.
+
+- The kernel's copy of the ciphertext into the socket is gone from the
+  profile (152 to 1 µs/req at 1 MiB), and so is the zeroing of the socket
+  pages it wrote into (125 µs/req). Pinning the pages costs 56 µs/req.
+- Against main's send path: +12.7% req/s at 64 KiB, +35.3% at 1 MiB,
+  +32.9% at 4 MiB, with kcyc/req -11.3%, -14.3% and -21.8% (4 runs a side,
+  floor under 1.5% at 1 MiB).
+- Against tokio-rustls, the gap this work started from (tokio +14%, +32%
+  and +36% req/s at main) is closed: zero-copy is within the floor at 64 KiB
+  and 4 MiB and 2.7% ahead at 1 MiB.
+- At 4 MiB the zero-copy arms were not CPU-bound (3.56 cores). That a
+  2,048-slot pool runs out because slots are held until the peer's ACK is a
+  hypothesis; see the pool test.
+- Proposal 2 (sealing bounded ahead of the socket) is not pursued: the gap
+  it was meant to close is closed, and RINGLINE-56 measured its one tried
+  form as NO-GO.
+
+Before merge: the `RINGLINE_EXP_TLS_ZC` override in `Driver::new` is an
+experiment knob.
+
+## Lessons / open questions
+
+- The copy's cost included the page allocation and zeroing behind it,
+  which the earlier profiles counted as "other kernel send-path time". A
+  remedy that removes the copy removes both; one that warms the copy
+  (RINGLINE-55, RINGLINE-56) removes neither.
+- Instructions per request rose 5-7% with zero-copy; the profile does not
+  attribute them (the notification completions are a candidate).
+- A registered send pool (fixed-buffer `SENDMSG_ZC`) would remove the
+  pinning; not tried.
+- Plaintext copy sends of large buffers would take the same kernel copy;
+  the threshold applies to TLS connections only, and plaintext is not
+  measured.
