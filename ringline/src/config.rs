@@ -1554,8 +1554,9 @@ impl ConfigBuilder {
     /// zero-copy run keeps its slots until the peer acknowledges its bytes,
     /// and [`tls_send_zc_pool_limit`](Self::tls_send_zc_pool_limit) keeps
     /// such runs to half the pool; size `count` from the slots zero-copy runs
-    /// hold, which the `ringline/tls_zc_pool` counters report (that method's
-    /// documentation has measured figures). With
+    /// hold: `ringline/tls_zc_pool` gives their mean at a check, and the pool
+    /// needs at least twice that (that method's documentation has measured
+    /// figures). With
     /// [`tls_send_zc_registered`](Self::tls_send_zc_registered) each slot is
     /// charged to `RLIMIT_MEMLOCK`.
     pub fn send_pool(mut self, count: u16, slot_size: u32) -> Self {

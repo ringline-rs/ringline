@@ -237,7 +237,7 @@ many bytes (RINGLINE-62; `docs/journal/2026-12-tls-send-zc.md`).
   replies, 32 connections a worker, with an 8192-slot pool under
   `PoolUsed` (which refused 0.4% of runs): zero-copy runs held 1390 slots
   (22 MiB) a worker on average at a check (one run). Twice that mean is a
-  lower bound; `ringline/tls_zc_pool` reports the holdings of a given
+  lower bound; `ringline/tls_zc_pool` reports the mean holdings of a given
   workload. Under `PoolUsed` the pool must also hold the ciphertext sealed
   ahead of the wire, the replies queued on each connection. With
   `tls_send_zc_registered` every slot is registered and charged to

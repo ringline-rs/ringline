@@ -341,7 +341,7 @@ struct Args {
     tls_send_zc_pool_limit: ZcPoolLimit,
 
     /// (ringline only) Send pool slots per worker (`ConfigBuilder::send_pool`);
-    /// `--proxy` and `--segcache` keep 512.
+    /// `--proxy-backend` and `--protocol segcache` use 512.
     #[arg(long, default_value_t = 512)]
     send_pool_slots: u16,
 

@@ -471,7 +471,7 @@ impl InFlightSendSlab {
         self.zc_notif_slots as usize
     }
 
-    /// Pool slots held by copying runs in the kernel.
+    /// Pool slots held by copying runs, from their push to their release.
     pub fn copy_slots(&self) -> usize {
         self.copy_slots as usize
     }

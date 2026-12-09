@@ -310,8 +310,9 @@ pub mod recv_arrival {
 /// run in the send slab nor by a reservation are bytes queued on a
 /// connection and not yet submitted (ciphertext on a TLS connection), the
 /// slot of a single copying send in flight, the slot of a send slab entry
-/// that is not a run (a mixed `send_parts` or a forward, which holds it
-/// until its notifications), and slots being filled.
+/// that is not a run (a `send_parts` with both copy and guard parts, which
+/// holds it until the send completes or its notifications land), and slots
+/// being filled.
 pub mod tls_zc_pool {
     /// Runs checked against the pool limit.
     pub const CHECKED: usize = 0;
@@ -341,12 +342,14 @@ pub mod tls_zc_pool {
     /// Zero-copy runs whose operation completed, and the sum of nanoseconds
     /// from each one's first push to that completion.
     pub const ZC_OP_DONE: usize = 11;
-    /// The nanoseconds of `ZC_OP_DONE`.
+    /// Sum of nanoseconds from each `ZC_OP_DONE` run's first push to its
+    /// operation completion.
     pub const ZC_OP_NS: usize = 12;
     /// Zero-copy runs released after their last notification, and the sum of
     /// nanoseconds from each one's operation completion to that release.
     pub const ZC_RELEASED: usize = 13;
-    /// The nanoseconds of `ZC_RELEASED`.
+    /// Sum of nanoseconds from each `ZC_RELEASED` run's operation completion
+    /// to its release.
     pub const ZC_NOTIF_NS: usize = 14;
     pub const COUNT: usize = 15;
 }
