@@ -3666,10 +3666,10 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             if !self.driver.send_slab.plain_msg(slab_idx) {
                 metrics::POOL.increment(metrics::pool::SEND_ZC_ENOMEM);
             }
-            // A coalesced run of TLS ciphertext (RINGLINE-62) is sent with
-            // one copying `sendmsg` of its remaining iovecs, the path of a
-            // Unix-domain connection (#829): one send and no per-slot wait
-            // for room. Other entries, and an entry whose plain `sendmsg`
+            // A coalesced run of TLS ciphertext (RINGLINE-62) is sent with a
+            // copying `sendmsg` of its remaining iovecs, the path of a
+            // Unix-domain connection (#829), resubmitted the same way after a
+            // short result, with no per-slot wait for room. Other entries, and an entry whose plain `sendmsg`
             // already failed with `ENOMEM`, go through plain `send`s.
             let resubmitted = if self.driver.send_slab.is_pool_run(slab_idx)
                 && !self.driver.send_slab.plain_msg(slab_idx)

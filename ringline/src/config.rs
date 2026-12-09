@@ -1492,7 +1492,8 @@ impl ConfigBuilder {
     /// From Linux 6.15 a zero-copy send is charged to `RLIMIT_MEMLOCK`
     /// while in flight, unless the process has `CAP_IPC_LOCK` in the initial
     /// user namespace; a run that does not fit is sent with copying
-    /// `sendmsg`s, one per attempt as room appears, and counted in `ringline/pool` `send_zc_enomem`.
+    /// `sendmsg`s, one per attempt as room appears, and counted in
+    /// `ringline/pool` `send_zc_enomem`.
     ///
     /// Applies only to the io_uring driver (the default Linux build); on
     /// mio, and in a `--cfg ringline_uring_backend` build, it has no effect.

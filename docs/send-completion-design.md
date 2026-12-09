@@ -114,8 +114,8 @@ Each send therefore takes at most one memlock `-ENOMEM`, counted by the
 bytes, and it is resent with a copying `sendmsg` of the iovecs not yet
 sent. If that `sendmsg` also fails with `-ENOMEM` (an allocation failure,
 not counted), the rest goes out as plain `send`s. A process with
-`CAP_IPC_LOCK` in the initial user namespace is not charged and does not reach this path. Inside a
-`send_chain`, `-ENOMEM` fails the chain and closes the connection (#642,
+`CAP_IPC_LOCK` in the initial user namespace is not charged and does not
+reach this path. Inside a `send_chain`, `-ENOMEM` fails the chain and closes the connection (#642,
 #734).
 
 ### At worker shutdown
@@ -198,7 +198,8 @@ many bytes (RINGLINE-62; `docs/journal/2026-12-tls-send-zc.md`).
   does; a short result settles the sends whose bytes are all sent.
 - The threshold applies to runs of two or more queued slots only, whichever
   sends the slots came from. `submit_coalesced_run` coalesces when n >= 2,
-  so a slot alone at the head of the queue is a copying `TlsSend`.
+  so a slot sent alone, including the head of a run when the send slab is
+  full, is a copying `send` (`OpTag::Send` or `TlsSend`).
 - A Unix-domain connection, which refuses `SENDMSG_ZC` (#829), a
   connection holding `zero_copy_hold_cap` slab entries while the slab is
   over half used, and any run submitted while fewer than half of the
@@ -211,9 +212,10 @@ many bytes (RINGLINE-62; `docs/journal/2026-12-tls-send-zc.md`).
   half the pool stays available to copying sends on every worker.
 - From Linux 6.15 the send is charged to `RLIMIT_MEMLOCK` while in flight
   (unless the process has `CAP_IPC_LOCK` in the initial user namespace). On
-  `-ENOMEM` the run is sent with a copying `sendmsg` of its remaining
-  iovecs, resubmitted the same way after a short result, (`set_plain_msg`, the path of a Unix-domain connection), not the
-  per-iovec plain `send`s of section 4. A main CQE with `-ENOMEM` can carry
+  `-ENOMEM` the run is sent with a copying `sendmsg` of its remaining iovecs
+  (`set_plain_msg`, the path of a Unix-domain connection), and a short
+  result resubmits another such `sendmsg`; it does not take the per-iovec
+  plain `send`s of section 4. A main CQE with `-ENOMEM` can carry
   `F_MORE`; its notification is counted and still releases the slots.
 - The pool is not a registered buffer, so the kernel pins the run's pages
   per send.

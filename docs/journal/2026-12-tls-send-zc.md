@@ -261,7 +261,8 @@ The lead's review of the first attempt found two blocking problems, and
 asked for docs and cleanup changes. All are fixed on this branch:
 
 - Pool bound. `zero_copy_over_cap` counts slab entries, and a zero-copy run
-  holds 4 to 32 pool slots against one entry. At the defaults (512 entries,
+  holds 2 to 32 pool slots against one entry (4 or more at a 65536
+  threshold). At the defaults (512 entries,
   1024 slots, cap 16) the pool runs out before the cap applies, so peers
   that stop reading could hold a worker's whole pool until their bytes are
   acknowledged or reset. `tls_zc_min` now also returns 0 while
@@ -271,8 +272,8 @@ asked for docs and cleanup changes. All are fixed on this branch:
   `no_pool_bound`.
 - `-ENOMEM`. A coalesced run refused by the memlock charge used to go out as
   per-iovec plain `send`s, one send and one POLLOUT wait per slot, and set
-  the room-wait flags though no socket was full. It now takes one copying
-  `sendmsg` of its remaining iovecs (`set_plain_msg`, the Unix-domain
+  the room-wait flags though no socket was full. It now takes a copying
+  `sendmsg` of its remaining iovecs, one per attempt, (`set_plain_msg`, the Unix-domain
   path). Test:
   `a_zero_copy_tls_run_refused_with_enomem_is_sent_with_one_copying_sendmsg`;
   mutation `enomem_per_slot`. The `send_zc_enomem` count is kept.

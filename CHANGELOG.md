@@ -12,9 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `ConfigBuilder::tls_send_zc_threshold(bytes)` sends sealed TLS records
   zero-copy (`SENDMSG_ZC`) on io_uring when a run of two or more send-pool
   slots queued on a connection holds at least `bytes`, whichever sends the
-  slots came from; a slot sent alone is always copied. Default 0, off. A zero-copy run holds its slots until the
-  kernel's notification, after the peer has acknowledged the bytes, so more
-  of the pool is in use at once. Unix-domain connections, connections at
+  slots came from; a slot sent alone is always copied. Default 0, off. A
+  zero-copy run holds its slots until the kernel's notification, after the
+  peer has acknowledged the bytes, so more of the pool is in use at once. Unix-domain connections, connections at
   `zero_copy_hold_cap`, and runs submitted while fewer than half the send
   pool's slots are free, keep the copying send.
   `ringline/ring` `op=tls_send_zc` counts the runs. No effect on mio.
