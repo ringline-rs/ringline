@@ -217,5 +217,68 @@ many bytes (RINGLINE-62; `docs/journal/2026-12-tls-send-zc.md`).
   result resubmits another such `sendmsg`; it does not take the per-iovec
   plain `send`s of section 4. A main CQE with `-ENOMEM` can carry
   `F_MORE`; its notification is counted and still releases the slots.
-- The pool is not a registered buffer, so the kernel pins the run's pages
-  per send.
+- Without `tls_send_zc_registered` the pool is not a registered buffer,
+  so the kernel looks up and pins the run's pages on each send.
+
+### Runs from the registered send pool
+
+`ConfigBuilder::tls_send_zc_registered` (default false) sends a zero-copy
+run as a `SENDMSG_ZC` that names the send pool as a registered buffer
+(`IORING_RECVSEND_FIXED_BUF`), so the kernel takes the pages from the
+registration instead of looking them up and pinning them per send
+(RINGLINE-64; `docs/journal/2026-12-tls-send-zc-registered.md`). It takes
+effect only with a non-zero `tls_send_zc_threshold` and
+`fixed_buffer_sends` on.
+
+- Registration. Launch runs the fixed-buffer send probe
+  (`fixed_send::probe_once`) before the workers start. Each worker, in
+  `Driver::new`, advises the whole pool mapping `MADV_NOHUGEPAGE` before
+  anything touches it (`SendCopyPool::registration_region`), prefaults it
+  if `prefault_buffers` is set, reads `/proc/self/smaps` to decide whether
+  it is in base pages only, and appends it to the registered-buffer table
+  one slot past `max_registered_regions`
+  (`FixedBufferRegistry::push_send_pool`), so no `RegionId` names it. The
+  table is registered once, with the pool in it, before the first send.
+  Launch counts the pool, `count * slot_size` rounded up to pages per
+  worker, in the `RLIMIT_MEMLOCK` it raises or reports
+  (`memlock_required_for`).
+- Which runs name it. `Driver::tls_zc_fixed_buf` holds the pool's slot
+  when the probe passed a fixed `SENDMSG_ZC` for a region of the pool's
+  kind (`fixed_send::allowed().for_region(base_pages).multi`), and is
+  `None` otherwise. Only a run that would go zero-copy anyway names it;
+  the threshold, the Unix-domain rule, `zero_copy_hold_cap` and the
+  half-pool rule decide that exactly as above.
+- Fallback. On a kernel without a fixed `SENDMSG_ZC` (before 6.15; see
+  `docs/fixed-buffer-sends.md`), or one the probe found overcharging a region
+  of the pool's kind, or when the probe could not run,
+  `tls_zc_fixed_buf` is `None` and runs go out as the unregistered
+  `SENDMSG_ZC` above. The pool stays registered, which costs its memlock
+  charge and nothing on the send path. A worker logs at `debug` when it
+  registered the pool but runs will not name it. A
+  `max_registered_regions` of `u16::MAX` leaves no slot, and the pool is
+  not registered.
+- Record order is unchanged (Domain Invariant 2): the run is still one
+  operation at the head of the connection's send queue, built by
+  `submit_coalesced_run` with the same slab entry and msghdr; only the
+  opcode's flag and `buf_index` differ. It carries the `SendMsgZc` tag, so
+  `handle_send_msg_zc` handles its completion and notifications as for an
+  unregistered run.
+- A short send. The slab entry records the buffer
+  (`InFlightSendSlab::set_fixed_buf`), and `resubmit_send` resends the rest
+  as a fixed `SENDMSG_ZC`: the advanced iovecs still lie in the pool. An
+  `-ENOMEM` sets `plain_msg`, which `resubmit_send` checks first, so the
+  rest goes out as a copying `sendmsg` as for an unregistered run.
+- Buffer lifetime (Domain Invariant 1). The slots stay with the slab entry
+  until its last notification, as for an unregistered run; registration
+  changes nothing there. The registration lasts as long as the ring, and
+  the ring drops before the pool (`field_order_tests`). At worker exit
+  with entries still unreleased after the shutdown bound, the pool's
+  memory is leaked as before, so a send the kernel still holds reads
+  mapped memory.
+- The half-pool rule is independent of registration: the whole pool is
+  registered, so a run that the rule sends copying goes out as a plain
+  `sendmsg` from registered memory, which the kernel copies as from any
+  other memory. Registration does not change how many slots a run holds
+  or for how long.
+- `ringline/ring` `op=tls_send_zc_fixed` counts runs that named the pool;
+  `op=tls_send_zc` counts every zero-copy run.
