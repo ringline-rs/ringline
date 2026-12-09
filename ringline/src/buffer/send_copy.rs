@@ -152,7 +152,19 @@ impl SendCopyPool {
     /// Create a new pool with `count` slots, each `slot_size` bytes.
     pub fn new(count: u16, slot_size: u32) -> Self {
         let total = count as usize * slot_size as usize;
-        let backing = PoolMemory::new(total);
+        Self::with_backing(count, slot_size, PoolMemory::new(total))
+    }
+
+    /// As [`new`](Self::new), on a mapping aligned to and rounded up to 2 MiB
+    /// and advised `MADV_HUGEPAGE` (`PoolMemory::new_huge`), for a pool
+    /// registered on huge pages (`ConfigBuilder::tls_send_zc_pool_huge_pages`).
+    #[allow(dead_code)] // unused on the mio backend
+    pub(crate) fn new_huge(count: u16, slot_size: u32) -> Self {
+        let total = count as usize * slot_size as usize;
+        Self::with_backing(count, slot_size, PoolMemory::new_huge(total))
+    }
+
+    fn with_backing(count: u16, slot_size: u32, backing: PoolMemory) -> Self {
         let free_list: Vec<u16> = (0..count).rev().collect();
         let n = count as usize;
         SendCopyPool {
@@ -374,18 +386,21 @@ impl SendCopyPool {
     }
 
     /// Advise the whole of the pool's mapping, its partial last page
-    /// included, `MADV_NOHUGEPAGE`, and return it as a region to register
+    /// included, `MADV_NOHUGEPAGE`, and return the mapping as a region to register
     /// (`ConfigBuilder::tls_send_zc_registered`). Call it before anything
     /// touches the pool, so no page is faulted in as part of a huge page and
     /// `/proc/self/smaps` shows the mapping in base pages only, which decides
     /// the probe result that applies to it.
+    ///
+    /// With `huge`, the pool was made by [`new_huge`](Self::new_huge), whose
+    /// mapping is already advised `MADV_HUGEPAGE`, and no advice is given.
     #[cfg(target_os = "linux")]
     #[allow(dead_code)] // unused on the mio backend
-    pub(crate) fn registration_region(&mut self) -> crate::buffer::fixed::MemoryRegion {
+    pub(crate) fn registration_region(&mut self, huge: bool) -> crate::buffer::fixed::MemoryRegion {
         let ptr = self.backing.as_mut_ptr();
         let len = self.backing.len();
         let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as usize;
-        if len != 0 {
+        if len != 0 && !huge {
             // SAFETY: `PoolMemory` maps `len` bytes from a page boundary, so
             // the mapping covers `len` rounded up to a page; the advice
             // changes no contents.
@@ -401,6 +416,12 @@ impl SendCopyPool {
         // leaks them; the driver drops the ring, which holds the
         // registration, before the pool (`field_order_tests`).
         unsafe { crate::buffer::fixed::MemoryRegion::new(ptr, len) }
+    }
+
+    /// The start and length of the pool's mapping. Test-only.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn backing_range(&self) -> (usize, usize) {
+        (self.backing.as_ptr() as usize, self.backing.len())
     }
 
     /// An address in the middle of the pool's memory. Test-only.

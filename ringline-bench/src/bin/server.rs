@@ -65,6 +65,8 @@ struct EchoCfg {
     /// Send those runs from the registered send pool (fixed-buffer
     /// `SENDMSG_ZC`, Linux 6.15+).
     tls_send_zc_registered: bool,
+    /// Map that registered pool on huge pages.
+    tls_send_zc_pool_huge: bool,
     /// Event-loop tick interval, microseconds.
     tick_timeout_us: u64,
     /// Simulated per-request application work, microseconds.
@@ -307,6 +309,14 @@ struct Args {
     /// them from plain iovecs, which the kernel pins per send.
     #[arg(long, value_enum, default_value_t = OnOff::Off)]
     tls_send_zc_registered: OnOff,
+
+    /// (ringline only, with --tls-send-zc-registered on) What memory backs
+    /// the registered send pool (`ConfigBuilder::tls_send_zc_pool_huge_pages`):
+    /// `base` pages advised `MADV_NOHUGEPAGE`, or `huge`, 2 MiB-aligned and
+    /// advised `MADV_HUGEPAGE`. Fixed sends from huge pages need a kernel
+    /// with the charge fix; elsewhere the probe refuses them.
+    #[arg(long, value_enum, default_value_t = RegionPages::Base)]
+    tls_send_zc_pool_pages: RegionPages,
 
     /// (ringline only) Event-loop tick interval in microseconds. Exposed to
     /// tell a stall that is waiting for the periodic tick from one that is
@@ -560,7 +570,34 @@ const RINGLINE_BACKEND: &str = if cfg!(has_io_uring) {
     "mio"
 };
 
+/// Prints ringline's log lines at `info` and above to stderr, so a run's
+/// log shows what each worker reports at startup (for example the registered
+/// send pool's line).
+struct StderrLogger;
+
+impl log::Log for StderrLogger {
+    fn enabled(&self, metadata: &log::Metadata) -> bool {
+        metadata.level() <= log::Level::Info
+    }
+    fn log(&self, record: &log::Record) {
+        if self.enabled(record.metadata()) {
+            eprintln!(
+                "bench-server: {} {}: {}",
+                record.level(),
+                record.target(),
+                record.args()
+            );
+        }
+    }
+    fn flush(&self) {}
+}
+
+static LOGGER: StderrLogger = StderrLogger;
+
 fn main() {
+    if log::set_logger(&LOGGER).is_ok() {
+        log::set_max_level(log::LevelFilter::Info);
+    }
     let args = Args::parse();
 
     if args.print_backend {
@@ -661,6 +698,7 @@ fn main() {
             tls: args.tls,
             tls_send_zc_threshold: args.tls_send_zc_threshold,
             tls_send_zc_registered: args.tls_send_zc_registered == OnOff::On,
+            tls_send_zc_pool_huge: args.tls_send_zc_pool_pages == RegionPages::Huge,
             tick_timeout_us: args.tick_timeout_us,
             service_time_us: args.service_time_us,
             admit_limit_ms: args.admit_limit_ms,
@@ -859,6 +897,7 @@ fn run_ringline(cfg: EchoCfg) {
         tls,
         tls_send_zc_threshold,
         tls_send_zc_registered,
+        tls_send_zc_pool_huge,
         tick_timeout_us,
         service_time_us,
         admit_limit_ms,
@@ -1093,6 +1132,7 @@ fn run_ringline(cfg: EchoCfg) {
         .accept_mode(accept_mode.into())
         .tls_send_zc_threshold(tls_send_zc_threshold)
         .tls_send_zc_registered(tls_send_zc_registered)
+        .tls_send_zc_pool_huge_pages(tls_send_zc_pool_huge)
         .tick_timeout_us(tick_timeout_us);
     let staged = match iowq_max_workers {
         Some(n) => staged.iowq_max_workers(n),

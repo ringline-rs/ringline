@@ -31,6 +31,9 @@ impl DriverLaunch for Driver {
         config: &mut Config,
         workers: usize,
     ) -> Result<(), crate::error::Error> {
+        // Before the limit is counted, so a pool no send would name is
+        // neither counted nor registered.
+        decide_send_pool_registration(config, workers);
         ensure_memlock_limit(config, workers)
     }
 
@@ -39,15 +42,8 @@ impl DriverLaunch for Driver {
             return;
         }
         reserve_probe_memlock(config, workers);
-        // Before the workers start, so they read the result. A worker that
-        // registers its send pool reads it for the pool's region.
-        if config.registers_send_pool() {
-            let results = super::fixed_send::probe_once();
-            log::debug!(
-                "TLS zero-copy runs from the registered send pool: regions in base pages: {:?}",
-                results.base
-            );
-        }
+        // Before the workers start, so they read the result. The probe has
+        // already run if `decide_send_pool_registration` needed it.
         if !config.registered_regions.is_empty() {
             let results = super::fixed_send::probe_once();
             let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap_or_default();
@@ -300,14 +296,18 @@ pub(crate) fn ensure_memlock_limit(
                     _ => ", whose io_uring rings this kernel may charge to the limit,".into(),
                 });
             }
+            let mut registers = Vec::new();
             if !config.registered_regions.is_empty() {
-                what.push_str(&format!(
-                    " each registering {} region(s)",
-                    config.registered_regions.len()
-                ));
+                registers.push(format!("{} region(s)", config.registered_regions.len()));
             }
             if config.registers_send_pool() {
-                what.push_str(" each registering its send pool (tls_send_zc_registered)");
+                registers.push(format!(
+                    "its send pool ({} bytes, tls_send_zc_registered)",
+                    config.send_pool_mapping_bytes(page)
+                ));
+            }
+            if !registers.is_empty() {
+                what.push_str(&format!(" each registering {}", registers.join(" and ")));
             }
             let mut message = describe_memlock_shortfall(required, &limit, &what);
             match stop {
@@ -340,6 +340,48 @@ pub(crate) fn ensure_memlock_limit(
             Err(crate::error::Error::ResourceLimit(message))
         }
     }
+}
+
+/// With `tls_send_zc_registered` in effect (`Config::registers_send_pool`),
+/// run the fixed-buffer send probe now, before `RLIMIT_MEMLOCK` is counted,
+/// and turn the setting off unless the probe passed a fixed `SENDMSG_ZC`
+/// for the pool's kind of memory (base pages, or huge pages with
+/// `tls_send_zc_pool_huge_pages`). The reason is logged at `warn`. Without
+/// this, a kernel that cannot name the pool (before 6.15, or overcharging
+/// huge pages) would register and charge it for nothing, and a launch under
+/// a low hard limit would fail for it.
+#[cfg(has_io_uring)]
+fn decide_send_pool_registration(config: &mut Config, workers: usize) {
+    use crate::FixedBufferSends;
+    use crate::backend::uring::fixed_send;
+    if !config.registers_send_pool() {
+        return;
+    }
+    // Room for the probe beside what the workers need without the pool.
+    let mut without = config.clone();
+    without.tls_send_zc_registered = false;
+    reserve_probe_memlock(&without, workers);
+    let base_pages = !config.tls_send_zc_pool_huge_pages;
+    let result = fixed_send::probe_once().for_region(base_pages);
+    let kind = if base_pages {
+        "base pages"
+    } else {
+        "huge pages"
+    };
+    if matches!(result, FixedBufferSends::Enabled { multi_guard: true }) {
+        log::info!(
+            "tls_send_zc_registered: the probe passed a fixed SENDMSG_ZC from {kind}; \
+             each worker registers its send pool"
+        );
+        return;
+    }
+    log::warn!(
+        "tls_send_zc_registered turned off: the probe did not pass a fixed SENDMSG_ZC from \
+         {kind} ({}); TLS zero-copy runs are sent from plain iovecs and the send pool is not \
+         registered",
+        fixed_send::describe(&result)
+    );
+    config.tls_send_zc_registered = false;
 }
 
 /// Make room in `RLIMIT_MEMLOCK` for the fixed-buffer send probe
@@ -425,6 +467,46 @@ mod kernel_floor_tests {
     fn the_floor_and_later_kernels_pass_and_an_unknown_one_is_not_refused() {
         for kernel in [k(6, 8), k(6, 12), k(7, 0), None] {
             assert!(check_kernel_floor(kernel).is_ok(), "{kernel:?}");
+        }
+    }
+}
+
+/// `decide_send_pool_registration` keeps `tls_send_zc_registered` exactly
+/// when the probe passed a fixed `SENDMSG_ZC` for the pool's kind of memory,
+/// and `memlock_required` then counts the pool only when it is kept
+/// (RINGLINE-64).
+#[cfg(all(test, has_io_uring))]
+mod send_pool_registration_tests {
+    use super::decide_send_pool_registration;
+    use crate::FixedBufferSends;
+    use crate::backend::uring::fixed_send;
+    use crate::config::ConfigBuilder;
+    use crate::memlock::memlock_required;
+
+    #[test]
+    fn registration_follows_the_probe_for_the_pools_kind_of_memory() {
+        for huge in [false, true] {
+            let mut config = ConfigBuilder::new()
+                .send_pool(64, 16448)
+                .tls_send_zc_threshold(65536)
+                .tls_send_zc_registered(true)
+                .tls_send_zc_pool_huge_pages(huge)
+                .build()
+                .unwrap();
+            decide_send_pool_registration(&mut config, 2);
+            let passes = matches!(
+                fixed_send::probe_once().for_region(!huge),
+                FixedBufferSends::Enabled { multi_guard: true }
+            );
+            eprintln!("huge pages {huge}: probe passes {passes}");
+            assert_eq!(config.tls_send_zc_registered(), passes, "huge pages {huge}");
+            assert_eq!(config.registers_send_pool(), passes);
+            let pool = if passes {
+                2 * config.send_pool_mapping_bytes(4096)
+            } else {
+                0
+            };
+            assert_eq!(memlock_required(&config, 2, false, 4096), pool);
         }
     }
 }

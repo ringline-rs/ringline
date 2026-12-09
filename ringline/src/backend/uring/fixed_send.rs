@@ -284,7 +284,7 @@ pub(crate) fn log_region(
 }
 
 /// The probe's result in words, for the line `probe_once` logs.
-fn describe(result: &FixedBufferSends) -> String {
+pub(crate) fn describe(result: &FixedBufferSends) -> String {
     const DOC: &str =
         "https://github.com/ringline-rs/ringline/blob/main/docs/fixed-buffer-sends.md";
     const SAME: &str = "sends use plain iovecs as before";

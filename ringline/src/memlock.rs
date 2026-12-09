@@ -424,12 +424,11 @@ pub(crate) fn memlock_required_for(
         })
         .sum();
     // The send pool, when each worker registers it for TLS zero-copy runs
-    // (`ConfigBuilder::tls_send_zc_registered`); its mapping starts on a
-    // page, and the pool is in base pages.
+    // (`ConfigBuilder::tls_send_zc_registered`): its whole mapping, which
+    // starts on a page (or a 2 MiB huge page) and is rounded up to one.
     let regions = regions
         + if config.registers_send_pool() {
-            (config.send_copy_count as u64 * config.send_copy_slot_size as u64).div_ceil(page)
-                * page
+            config.send_pool_mapping_bytes(page)
         } else {
             0
         };
@@ -833,5 +832,20 @@ mod memlock_required_tests {
         // 15000 bytes is 4 pages.
         let expect = if cfg!(has_io_uring) { 2 * 4 * PAGE } else { 0 };
         assert_eq!(memlock_required(&on, 2, false, PAGE), expect);
+        // On huge pages the mapping is rounded up to 2 MiB.
+        let huge = pool(builder())
+            .tls_send_zc_threshold(1)
+            .tls_send_zc_pool_huge_pages(true)
+            .build()
+            .unwrap();
+        let expect = if cfg!(has_io_uring) { 2 * (2 << 20) } else { 0 };
+        assert_eq!(memlock_required(&huge, 2, false, PAGE), expect);
+        // No slot past the regions: not registered, not counted.
+        let full = pool(builder())
+            .tls_send_zc_threshold(1)
+            .max_registered_regions(u16::MAX)
+            .build()
+            .unwrap();
+        assert_eq!(memlock_required(&full, 2, false, PAGE), 0);
     }
 }

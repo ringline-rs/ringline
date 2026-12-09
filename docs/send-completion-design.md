@@ -230,33 +230,37 @@ registration instead of looking them up and pinning them per send
 effect only with a non-zero `tls_send_zc_threshold` and
 `fixed_buffer_sends` on.
 
-- Registration. Launch runs the fixed-buffer send probe
-  (`fixed_send::probe_once`) before the workers start. Each worker, in
-  `Driver::new`, advises the whole pool mapping `MADV_NOHUGEPAGE` before
-  anything touches it (`SendCopyPool::registration_region`), prefaults it
-  if `prefault_buffers` is set, reads `/proc/self/smaps` to decide whether
-  it is in base pages only, and appends it to the registered-buffer table
-  one slot past `max_registered_regions`
-  (`FixedBufferRegistry::push_send_pool`), so no `RegionId` names it. The
-  table is registered once, with the pool in it, before the first send.
-  Launch counts the pool, `count * slot_size` rounded up to pages per
-  worker, in the `RLIMIT_MEMLOCK` it raises or reports
-  (`memlock_required_for`).
-- Which runs name it. `Driver::tls_zc_fixed_buf` holds the pool's slot
-  when the probe passed a fixed `SENDMSG_ZC` for a region of the pool's
-  kind (`fixed_send::allowed().for_region(base_pages).multi`), and is
-  `None` otherwise. Only a run that would go zero-copy anyway names it;
-  the threshold, the Unix-domain rule, `zero_copy_hold_cap` and the
-  half-pool rule decide that exactly as above.
-- Fallback. On a kernel without a fixed `SENDMSG_ZC` (before 6.15; see
-  `docs/fixed-buffer-sends.md`), or one the probe found overcharging a region
-  of the pool's kind, or when the probe could not run,
-  `tls_zc_fixed_buf` is `None` and runs go out as the unregistered
-  `SENDMSG_ZC` above. The pool stays registered, which costs its memlock
-  charge and nothing on the send path. A worker logs at `debug` when it
-  registered the pool but runs will not name it. A
-  `max_registered_regions` of `u16::MAX` leaves no slot, and the pool is
-  not registered.
+- Registration is decided at launch. Before it counts `RLIMIT_MEMLOCK`,
+  launch runs the fixed-buffer send probe (`decide_send_pool_registration`
+  in `backend/uring/launch.rs`) and turns `tls_send_zc_registered` off,
+  logging the reason at `warn`, unless the probe passed a fixed
+  `SENDMSG_ZC` for the pool's kind of memory: base pages by default, huge
+  pages with `tls_send_zc_pool_huge_pages`. With it off nothing is
+  registered or charged, and runs go out as the unregistered `SENDMSG_ZC`
+  above. That covers kernels before 6.15 (see
+  `docs/fixed-buffer-sends.md`), a huge-page pool on a kernel without the
+  charge fix, and a probe that could not run. A `max_registered_regions` of
+  `u16::MAX` leaves no slot for the pool, and the setting has no effect.
+- With it on, each worker, in `Driver::new`, maps its pool and registers
+  it before the first send. On base pages the whole mapping is advised
+  `MADV_NOHUGEPAGE` before anything touches it
+  (`SendCopyPool::registration_region`) and prefaulted only with
+  `prefault_buffers`. On huge pages the mapping is 2 MiB-aligned, rounded
+  up to 2 MiB, advised `MADV_HUGEPAGE` (`PoolMemory::new_huge`) and
+  prefaulted. The worker reads `/proc/self/smaps` and registers the pool
+  only if it is in the kind of memory the probe passed; a huge-page pool
+  shows as not in base pages whether or not THP backed it, and its
+  `AnonHugePages` says how much THP backed. A registered pool takes the
+  slot past `max_registered_regions` (`FixedBufferRegistry::push_send_pool`),
+  so no `RegionId` names it, and `Driver::tls_zc_fixed_buf` holds that
+  slot. The worker logs one line with the pool's size, the kind
+  requested, `base_pages`, `AnonHugePages`, and whether runs name the pool:
+  at `info` when they do, at `warn` when not. Launch counts the pool
+  mapping per worker in the `RLIMIT_MEMLOCK` it raises or reports
+  (`memlock_required_for`, `Config::send_pool_mapping_bytes`).
+- Which runs name it. Only a run that would go zero-copy anyway names
+  the pool; the threshold, the Unix-domain rule, `zero_copy_hold_cap` and
+  the half-pool rule decide that exactly as above.
 - Record order is unchanged (Domain Invariant 2): the run is still one
   operation at the head of the connection's send queue, built by
   `submit_coalesced_run` with the same slab entry and msghdr; only the

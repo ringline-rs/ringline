@@ -16299,33 +16299,42 @@ mod tests {
         )
     }
 
-    /// With `tls_send_zc_registered`, the worker registers its send pool in
-    /// the slot past `max_registered_regions`, in base pages, and runs name
-    /// it exactly when the probe passed a fixed `SENDMSG_ZC` for a region in
-    /// base pages (Linux 6.15 and later). Without the setting nothing is
-    /// added to the table.
+    /// With `tls_send_zc_registered`, a worker whose probe passed a fixed
+    /// `SENDMSG_ZC` from base pages (Linux 6.15 and later) registers its send
+    /// pool in the slot past `max_registered_regions`, in base pages, and runs
+    /// name it; on a kernel where the probe did not pass, the pool is not
+    /// registered. Without the setting nothing is added to the table.
     #[test]
     fn tls_send_zc_registered_registers_the_send_pool_in_base_pages() {
         let el = tls_zc_registered_test_loop();
-        let iovecs = el.driver.fixed_buffers.iovecs();
-        assert_eq!(iovecs.len(), 5, "four region slots and the pool's");
-        let pool = iovecs[4];
-        let mid = el.driver.send_copy_pool.backing_mid();
-        assert!(
-            (pool.iov_base as usize) < mid && mid < pool.iov_base as usize + pool.iov_len,
-            "slot 4 is the send pool's memory"
-        );
-        assert_eq!(pool.iov_len, 32 * 16448);
+        let (start, len) = el.driver.send_copy_pool.backing_range();
+        assert_eq!(len, 32 * 16448);
         if !crate::smaps::small_folios_always() {
+            let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
             assert!(
-                el.driver.fixed_buffers.base_pages(4),
+                crate::smaps::base_pages_in(&smaps, start, len, crate::smaps::thp_configured()),
                 "the pool was advised MADV_NOHUGEPAGE before it was touched"
             );
         }
-        let multi = crate::backend::uring::fixed_send::allowed()
-            .for_region(el.driver.fixed_buffers.base_pages(4))
-            .multi;
-        assert_eq!(el.driver.tls_zc_fixed_buf, multi.then_some(4));
+        let multi = crate::backend::uring::fixed_send::allowed().base.multi;
+        let iovecs = el.driver.fixed_buffers.iovecs();
+        if multi {
+            assert_eq!(iovecs.len(), 5, "four region slots and the pool's");
+            assert_eq!(
+                iovecs[4].iov_base as usize, start,
+                "slot 4 is the send pool"
+            );
+            assert_eq!(iovecs[4].iov_len, len);
+            assert!(el.driver.fixed_buffers.base_pages(4));
+            assert_eq!(el.driver.tls_zc_fixed_buf, Some(4));
+        } else {
+            assert_eq!(
+                iovecs.len(),
+                4,
+                "a pool no run would name is not registered"
+            );
+            assert_eq!(el.driver.tls_zc_fixed_buf, None);
+        }
         eprintln!(
             "probe: fixed SENDMSG_ZC from the pool {}",
             if multi { "passes" } else { "does not pass" }
@@ -16334,6 +16343,55 @@ mod tests {
         let plain = tls_zc_test_loop(1);
         assert_eq!(plain.driver.fixed_buffers.iovecs().len(), 64);
         assert_eq!(plain.driver.tls_zc_fixed_buf, None);
+    }
+
+    /// With `tls_send_zc_pool_huge_pages`, the pool is mapped 2 MiB-aligned
+    /// and rounded up to 2 MiB, and where THP is `madvise` or `always` smaps
+    /// shows huge pages in it. It is registered and named exactly when the
+    /// probe passed a fixed `SENDMSG_ZC` from huge pages, which needs a kernel
+    /// with the charge fix (`docs/fixed-buffer-sends.md`).
+    #[test]
+    fn a_huge_page_send_pool_is_in_huge_pages_and_named_only_where_the_probe_passes() {
+        let _ = crate::backend::uring::fixed_send::probe_once();
+        let el = make_test_loop_with_config(
+            test_config_builder()
+                .send_pool(256, 16448)
+                .tls_send_zc_threshold(1)
+                .tls_send_zc_registered(true)
+                .tls_send_zc_pool_huge_pages(true)
+                .max_registered_regions(4)
+                .build()
+                .expect("valid config"),
+        );
+        let (start, len) = el.driver.send_copy_pool.backing_range();
+        assert_eq!(start % (2 << 20), 0, "2 MiB-aligned");
+        assert_eq!(len, (256usize * 16448).next_multiple_of(2 << 20));
+        let enabled = std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/enabled")
+            .unwrap_or_default();
+        let thp = enabled.contains("[always]") || enabled.contains("[madvise]");
+        let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+        let kib = crate::smaps::anon_huge_kib_in(&smaps, start, len);
+        eprintln!(
+            "THP enabled: {}; pool AnonHugePages {kib} kB of {} kB",
+            enabled.trim(),
+            len / 1024
+        );
+        if thp {
+            assert!(kib > 0, "THP {enabled} backs the pool with huge pages");
+        }
+        let multi = crate::backend::uring::fixed_send::allowed().huge.multi;
+        let base_pages =
+            crate::smaps::base_pages_in(&smaps, start, len, crate::smaps::thp_configured());
+        assert!(!base_pages);
+        assert_eq!(el.driver.tls_zc_fixed_buf, multi.then_some(4));
+        assert_eq!(
+            el.driver.fixed_buffers.iovecs().len(),
+            if multi { 5 } else { 4 }
+        );
+        eprintln!(
+            "probe: fixed SENDMSG_ZC from huge pages {}",
+            if multi { "passes" } else { "does not pass" }
+        );
     }
 
     /// The loopback test with the registered send pool: on a kernel whose

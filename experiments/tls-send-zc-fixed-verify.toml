@@ -5,6 +5,15 @@
 # SENDMSG_ZC from base pages) with mutations=1, and on Debian 6.12 (where it
 # does not, so runs fall back to plain iovecs) with mutations=0.
 #
+# The no_advice mutation is caught only where THP would otherwise back the
+# unadvised pool or smaps lacks `nh` for it: base_pages_in requires `nh`
+# whenever THP is configured, so it fails on any image built with THP, which
+# both images are. The huge-page test asserts AnonHugePages > 0 only when THP
+# `enabled` is `madvise` or `always`. Neither image carries the charge fix, so
+# the probe refuses fixed sends from huge pages on both and the huge-page
+# pool is not registered; the path where it is registered is measured on a
+# kernel with the fix (BAKEOFF's k734ts image).
+#
 #   git archive --prefix=src/ -o src.tgz HEAD
 #   systemslab artifact upload src.tgz --name <name> --context <ctx>
 #   systemslab submit experiments/tls-send-zc-fixed-verify.toml --context <ctx> -p src=<name>
@@ -71,12 +80,14 @@ mutate() {
   grep -c '^test result: ok' /home/anvil/test.out
   cargo test --locked -p ringline --features tls-buffered --lib tls > /home/anvil/test-buf.out 2>&1; echo "gate_test_tls_buffered=$?"
   grep -E '^test result|FAILED|panicked' /home/anvil/test-buf.out | head -20
-  grep -E 'tls_run|registered_pool|tls_send_zc_registered|registered_send_pool|probe:' /home/anvil/test.out | head -20
-  cargo test --locked -q -p ringline --lib tls_send_zc_registered_registers -- --nocapture 2>&1 | grep -E 'probe:|test result'
+  grep -E 'tls_run|registered_pool|tls_send_zc_registered|registered_send_pool|huge_page_send_pool|send_pool_registration|probe:' /home/anvil/test.out | head -20
+  cargo test --locked -q -p ringline --lib -- --nocapture tls_send_zc_registered_registers huge_page_send_pool send_pool_registration 2>&1 | grep -E 'probe:|THP|huge pages|test result'
   [ "{mutations}" = "1" ] || exit 0
   D=ringline/src/backend/uring/driver.rs
   E=ringline/src/backend/uring/event_loop.rs
   P=ringline/src/buffer/send_copy.rs
+  L=ringline/src/backend/uring/launch.rs
+  M=ringline/src/buffer/pool_memory.rs
   # A run ignores the registered pool and goes out from plain iovecs.
   mutate submit_unfixed $D registered 'match p.zc_fixed_buf {' 'match None::<u16> {'
   # The rest of a short run is resent from plain iovecs.
@@ -85,6 +96,11 @@ mutate() {
   mutate no_advice $P registered 'len.next_multiple_of(page),' '0,'
   # The pool is registered but runs never name it.
   mutate never_named $D registered 'tls_zc_fixed_buf = Some(slot);' 'let _ = slot;'
+  # Launch keeps tls_send_zc_registered when the probe refused the pool's kind.
+  mutate decide_keeps $L send_pool_registration 'config.tls_send_zc_registered = false;' 'let _ = 0;'
+  # The huge-page pool is not rounded up to 2 MiB. (Not alignment: a kernel
+  # may return a large anonymous mapping 2 MiB-aligned on its own.)
+  mutate huge_unaligned $M huge_page_send_pool 'let keep = len.next_multiple_of(HUGE);' 'let keep = len;'
   # A run on the registered pool goes zero-copy even below the threshold (RINGLINE-62's gate).
   mutate always_zc $D tls_run 'let zero_copy = p.zc_min != 0 && total >= p.zc_min;' 'let zero_copy = true;'
 } 2>&1 | tee /home/anvil/verify.log
@@ -100,7 +116,7 @@ for gate in gate_backend gate_fmt gate_clippy_uring gate_clippy_mio gate_clippy_
   if grep -q "^${gate}=0" verify.log; then echo "ok   ${gate}"; else echo "FAIL ${gate}: $(grep -oE "^${gate}=.*" verify.log | head -1)"; fail=1; fi
 done
 [ "{mutations}" = "1" ] || exit $fail
-for m in submit_unfixed resubmit_unfixed no_advice never_named always_zc; do
+for m in submit_unfixed resubmit_unfixed no_advice never_named decide_keeps huge_unaligned always_zc; do
   v=$(grep -oE "^mutation_${m}=.*" verify.log | head -1 | cut -d= -f2)
   if [ -n "$v" ] && [ "$v" != "0" ] && [ "$v" != "anchor" ]; then echo "ok   mutation_${m} caught ($v)"; else echo "FAIL mutation_${m} not caught ($v)"; fail=1; fi
 done

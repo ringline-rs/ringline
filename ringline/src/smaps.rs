@@ -55,6 +55,33 @@ pub(crate) fn base_pages_in(smaps: &str, start: usize, len: usize, thp: bool) ->
     false
 }
 
+/// The `AnonHugePages` of every mapping that overlaps `start..start + len`,
+/// in KiB, summed. A mapping that extends past the range counts in full, so
+/// the range should be a mapping of its own (the send pool's is).
+#[allow(dead_code)] // used by the io_uring driver only
+pub(crate) fn anon_huge_kib_in(smaps: &str, start: usize, len: usize) -> u64 {
+    let end = start.saturating_add(len);
+    let mut total = 0;
+    let mut inside = false;
+    for line in smaps.lines() {
+        if let Some((vstart, vend, _)) = parse_header(line) {
+            inside = vend > start && vstart < end;
+            continue;
+        }
+        if !inside {
+            continue;
+        }
+        if let Some(v) = line.strip_prefix("AnonHugePages:") {
+            total += v
+                .split_ascii_whitespace()
+                .next()
+                .and_then(|n| n.parse::<u64>().ok())
+                .unwrap_or(0);
+        }
+    }
+    total
+}
+
 /// `start-end perms offset dev inode [path]`, as hexadecimal addresses and a
 /// decimal inode.
 fn parse_header(line: &str) -> Option<(usize, usize, u64)> {
@@ -196,6 +223,17 @@ mod tests {
 
     const A: usize = 0x7f00_0000_0000;
     const M: usize = 1 << 20;
+
+    /// `anon_huge_kib_in` sums the mappings that overlap the range only.
+    #[test]
+    fn anon_huge_pages_are_summed_over_the_overlapping_mappings() {
+        let smaps = vma(A, A + 4 * M, 0, 2048, "hg")
+            + &vma(A + 4 * M, A + 8 * M, 0, 4096, "hg")
+            + &vma(A + 8 * M, A + 10 * M, 0, 2048, "hg");
+        assert_eq!(anon_huge_kib_in(&smaps, A, 8 * M), 6144);
+        assert_eq!(anon_huge_kib_in(&smaps, A + 4 * M, 4 * M), 4096);
+        assert_eq!(anon_huge_kib_in(&smaps, A + 10 * M, M), 0);
+    }
 
     #[test]
     fn an_advised_anonymous_mapping_is_base_pages() {

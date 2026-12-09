@@ -1201,34 +1201,70 @@ impl Driver {
         let mut fixed_buffers =
             FixedBufferRegistry::new(&config.registered_regions, config.max_registered_regions);
 
-        let mut send_copy_pool =
-            SendCopyPool::new(config.send_copy_count, config.send_copy_slot_size);
-        // With `tls_send_zc_registered`, the pool takes one registered buffer
-        // past the regions' slots, advised `MADV_NOHUGEPAGE` before anything
-        // touches it, so smaps shows it in base pages (RINGLINE-64). Runs name
-        // it only when the probe passed a fixed `SENDMSG_ZC` for its kind.
+        // With `tls_send_zc_registered` in effect (launch turned it off unless
+        // the probe passed a fixed `SENDMSG_ZC` for the pool's kind of
+        // memory), the pool takes one registered buffer past the regions'
+        // slots (RINGLINE-64). On base pages it is advised `MADV_NOHUGEPAGE`
+        // before anything touches it; on huge pages it is mapped 2 MiB-aligned,
+        // advised `MADV_HUGEPAGE` and prefaulted. Registered only if smaps then
+        // shows it in the kind of memory the probe passed.
         let mut tls_zc_fixed_buf = None;
-        if config.registers_send_pool() && config.max_registered_regions < u16::MAX {
-            let mut region = send_copy_pool.registration_region();
-            if config.prefault_buffers {
+        let mut send_copy_pool;
+        if config.registers_send_pool() {
+            let huge = config.tls_send_zc_pool_huge_pages;
+            send_copy_pool = if huge {
+                SendCopyPool::new_huge(config.send_copy_count, config.send_copy_slot_size)
+            } else {
+                SendCopyPool::new(config.send_copy_count, config.send_copy_slot_size)
+            };
+            let mut region = send_copy_pool.registration_region(huge);
+            if huge || config.prefault_buffers {
                 send_copy_pool.prefault();
             }
-            region.base_pages = crate::backend::uring::fixed_send::in_base_pages(&region);
-            let slot = fixed_buffers.push_send_pool(&region);
+            let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap_or_default();
+            region.base_pages =
+                crate::backend::uring::fixed_send::in_base_pages_by(&smaps, &region);
+            let anon_huge_kib =
+                crate::smaps::anon_huge_kib_in(&smaps, region.ptr() as usize, region.len());
             let modes = crate::backend::uring::fixed_send::allowed().for_region(region.base_pages);
-            if modes.multi {
-                tls_zc_fixed_buf = Some(slot);
+            let names = if !modes.multi {
+                format!(
+                    "no: the probe did not pass a fixed SENDMSG_ZC for {} ({}); the pool is not \
+                     registered and runs are sent from plain iovecs",
+                    if region.base_pages {
+                        "base pages"
+                    } else {
+                        "memory not in base pages"
+                    },
+                    crate::backend::uring::fixed_send::describe(
+                        &crate::backend::uring::fixed_send::probe_once()
+                            .for_region(region.base_pages)
+                    )
+                )
             } else {
-                log::debug!(
-                    "send pool registered (base pages: {}), but the probe did not pass a \
-                     fixed SENDMSG_ZC for it: TLS zero-copy runs are sent from plain iovecs",
-                    region.base_pages
-                );
+                let slot = fixed_buffers.push_send_pool(&region);
+                tls_zc_fixed_buf = Some(slot);
+                format!("yes, registered buffer {slot}")
+            };
+            let line = format!(
+                "send pool for TLS zero-copy runs: {} bytes, {} requested, base_pages={}, \
+                 AnonHugePages={anon_huge_kib} kB; runs name the pool: {names}",
+                region.len(),
+                if huge { "huge pages" } else { "base pages" },
+                region.base_pages,
+            );
+            if modes.multi {
+                log::info!("{line}");
+            } else {
+                log::warn!("{line}");
             }
-        } else if config.prefault_buffers {
-            send_copy_pool.prefault();
         } else {
-            send_copy_pool.no_huge_pages();
+            send_copy_pool = SendCopyPool::new(config.send_copy_count, config.send_copy_slot_size);
+            if config.prefault_buffers {
+                send_copy_pool.prefault();
+            } else {
+                send_copy_pool.no_huge_pages();
+            }
         }
 
         let udp_count = config.udp_bind.len() as u32;

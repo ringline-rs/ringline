@@ -25,10 +25,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   not look up and pin the pages on each send. Default false. A run names
   the pool only where the fixed-buffer send probe passes a fixed
   `SENDMSG_ZC` for it (Linux 6.15 and later); elsewhere runs are sent as
-  without the setting. The registration charges the whole pool
-  (`count * slot_size` per worker) to `RLIMIT_MEMLOCK`, which launch
-  counts. `ringline/ring` `op=tls_send_zc_fixed` counts the runs that
-  named the pool. No effect on mio.
+  without the setting: launch runs the probe first and, when it did not
+  pass, turns the setting off with a `warn` line, and the pool is neither
+  registered nor charged. Otherwise the registration charges the whole pool
+  (`count * slot_size`, rounded up to a page, per worker) to
+  `RLIMIT_MEMLOCK`, which launch counts, and each worker logs one `info`
+  line describing the pool. `ConfigBuilder::tls_send_zc_pool_huge_pages`
+  maps that pool 2 MiB-aligned on transparent huge pages instead; fixed
+  sends from it need a kernel with the fix to how they are charged
+  (`docs/fixed-buffer-sends.md`). `ringline/ring` `op=tls_send_zc_fixed`
+  counts the runs that named the pool. No effect on mio. bench-server
+  takes `--tls-send-zc-registered on|off` and
+  `--tls-send-zc-pool-pages base|huge`, and prints ringline's `info` and
+  `warn` log lines to stderr.
 
 - On Linux, `RinglineBuilder::bind_unix_abstract(name)` adds a Unix-domain
   listener bound to an abstract name, and `connect_unix_abstract(name)`

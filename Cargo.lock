@@ -1721,6 +1721,7 @@ dependencies = [
  "bytes",
  "clap",
  "libc",
+ "log",
  "metriken",
  "rcgen",
  "ringline",
