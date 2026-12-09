@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- The `contract-suite` feature, for backend test harnesses and outside
+  semver, compiles the completion-backend contract suite into the library.
+  On Hermit with `ringkern-backend`, the hidden
+  `ringline::__contract::ringkern_tests()` returns the suite's functions on
+  the Ringkern backend over loopback TCP, for an application to run inside a
+  Ringkern guest whose kernel uses its loopback device and boots with
+  `ip=127.0.0.1/8`. On other targets, and on Hermit without
+  `ringkern-backend`, the feature adds no public item.
+
 - `ConfigBuilder::tls_send_zc_threshold(bytes)` sends sealed TLS records
   zero-copy (`SENDMSG_ZC`) on io_uring when a run of two or more send-pool
   slots queued on a connection holds at least `bytes`, whichever sends the

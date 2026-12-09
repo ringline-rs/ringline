@@ -159,6 +159,9 @@
 //! `contract` holds a test suite generic over a `contract::Harness`, which
 //! sets up one backend and drives the peer ends of its sockets. Each backend
 //! runs the suite through `contract_tests!` with its own harness.
+//! `contract::all` lists the same functions for a backend whose tests cannot
+//! run under libtest; both expand one name list. With the `contract-suite`
+//! feature the module is compiled outside tests.
 //! `test_backend::TestBackend` is a scripted backend that meets the contract
 //! and runs the suite in several completion orders.
 //!
@@ -178,8 +181,11 @@
 //! `crate::backend::portable::ringkern::RingkernBackend` implements the trait
 //! on Ringkern's ring2 kernel ring, on Hermit with the `ringkern-backend`
 //! feature, where the portable driver runs on it in place of `MioBackend`.
-//! Its tests run it on a scripted ring on every target; the contract suite
-//! needs loopback sockets that a host test cannot hand to ring2.
+//! Its tests run it on a scripted ring on every target. A host test cannot
+//! hand loopback sockets to ring2, so the contract suite runs on it inside a
+//! Ringkern guest: with `contract-suite`, `ringline::__contract` returns the
+//! suite's functions on `contract_harness::Ring2Harness`, for a guest
+//! application to run, except the datagram test.
 
 // The portable driver uses the trait except `Fsync`, which it sends to the
 // disk-I/O pool; the io_uring build uses none of it. Tests use the rest.
@@ -192,7 +198,7 @@ use std::time::{Duration, Instant};
 
 use crate::RegionId;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "contract-suite"))]
 #[macro_use]
 pub(crate) mod contract;
 #[cfg(test)]

@@ -16,14 +16,11 @@
 //! extension) and adds its own.
 
 use std::net::SocketAddr;
-use std::os::fd::OwnedFd;
-use std::os::unix::net::{UnixDatagram, UnixStream};
 use std::time::{Duration, Instant};
 
-use super::test_backend::{TestBackend, TestFd, TestOptions};
 use super::{
-    Caps, Completion, CompletionBackend, F_EOF, F_MORE, F_NOTIF, F_PROGRESS, F_WAITED, FdKind,
-    Limits, Op, Wake,
+    Caps, Completion, CompletionBackend, F_EOF, F_MORE, F_NOTIF, F_PROGRESS, F_WAITED, Limits, Op,
+    Wake,
 };
 
 /// What the peer of a stream socket sees once it has read every byte sent
@@ -93,12 +90,15 @@ pub(crate) trait Harness {
 type Fd<H> = <<H as Harness>::B as CompletionBackend>::Fd;
 
 /// Fill the send buffer of the stream socket `fd`, which must be
-/// non-blocking, and return the bytes written. Each round writes 4096-byte
-/// chunks and then single bytes until `EAGAIN`: macOS refuses a write when
-/// the free space is smaller than both the write and `SO_SNDLOWAT`, so
-/// single bytes take what the chunks leave. Rounds repeat 200 ms apart until
-/// one writes nothing. The socket stays full only for a while: on macOS
-/// loopback a 4-byte send succeeded again about 4.7 s after the fill.
+/// non-blocking, and return the bytes written. On Hermit the send passes no
+/// flags: libc defines no `MSG_DONTWAIT` there, and Ringkern's `send`
+/// ignores its flags, so only the socket's non-blocking mode keeps it from
+/// blocking. Each round writes 4096-byte chunks and then single bytes until
+/// `EAGAIN`: macOS refuses a write when the free space is smaller than both
+/// the write and `SO_SNDLOWAT`, so single bytes take what the chunks leave.
+/// Rounds repeat 200 ms apart until one writes nothing. The socket stays
+/// full only for a while: on macOS loopback a 4-byte send succeeded again
+/// about 4.7 s after the fill.
 #[cfg_attr(has_io_uring, allow(dead_code))]
 pub(crate) fn fill_send_buffer(fd: std::os::fd::RawFd) -> usize {
     let mut filled = 0;
@@ -108,7 +108,7 @@ pub(crate) fn fill_send_buffer(fd: std::os::fd::RawFd) -> usize {
             let chunk = [b'f'; 4096];
             loop {
                 // SAFETY: `chunk` is valid for `len <= 4096` bytes.
-                let n = unsafe { libc::send(fd, chunk.as_ptr().cast(), len, libc::MSG_DONTWAIT) };
+                let n = unsafe { libc::send(fd, chunk.as_ptr().cast(), len, SEND_FLAGS) };
                 if n <= 0 {
                     break;
                 }
@@ -123,6 +123,11 @@ pub(crate) fn fill_send_buffer(fd: std::os::fd::RawFd) -> usize {
     }
 }
 
+#[cfg(not(target_os = "hermit"))]
+const SEND_FLAGS: libc::c_int = libc::MSG_DONTWAIT;
+#[cfg(target_os = "hermit")]
+const SEND_FLAGS: libc::c_int = 0;
+
 /// How long a test waits for a completion before failing.
 const DEADLINE: Duration = Duration::from_secs(10);
 /// A bound well under `DEADLINE` for a wait that should end early.
@@ -130,10 +135,13 @@ const PROMPT: Duration = Duration::from_secs(5);
 /// How long a test watches for something that should not happen.
 const QUIET: Duration = Duration::from_millis(50);
 
-/// Generate one `#[test]` per contract function for a harness expression.
-macro_rules! contract_tests {
-    ($name:ident, $harness:expr) => {
-        contract_tests!(@tests $name, $harness,
+/// Expand `$mac!($($args)* name, name, ...,)` with the name of every
+/// contract function. `contract_tests!` and [`all`] both take their names
+/// from here, so a function added to this list is a `#[test]` for every
+/// harness that runs `contract_tests!` and an entry of [`all`].
+macro_rules! with_contract_names {
+    ($mac:ident!($($args:tt)*)) => {
+        $mac!($($args)*
             each_operation_completes_once,
             recv_fills_the_submitted_buffer,
             send_is_never_short,
@@ -166,10 +174,22 @@ macro_rules! contract_tests {
             sock_opt_reads_beside_a_pending_recv,
         );
     };
+}
+
+/// Generate one `#[test]` per contract function for a harness expression.
+/// The module also gets `NAMES`, the functions in the order of the list.
+#[cfg_attr(not(test), allow(unused_macros))]
+macro_rules! contract_tests {
+    ($name:ident, $harness:expr) => {
+        with_contract_names!(contract_tests!(@tests $name, $harness,));
+    };
     (@tests $name:ident, $harness:expr, $($test:ident,)*) => {
         mod $name {
             #[allow(unused_imports)]
             use super::*;
+
+            #[allow(dead_code)]
+            pub(super) const NAMES: &[&str] = &[$(stringify!($test),)*];
 
             $(
                 #[test]
@@ -180,6 +200,24 @@ macro_rules! contract_tests {
         }
     };
 }
+
+/// The contract functions that call [`Harness::datagram`]. A harness for a
+/// backend that refuses datagram sockets skips them.
+pub(crate) const DATAGRAM_TESTS: &[&str] = &["one_recv_from_at_a_time"];
+
+macro_rules! contract_list {
+    ($($test:ident,)*) => {
+        /// Every contract function, by name, each as a `fn()` that runs it
+        /// on a new `H::default()`. For a backend that cannot run
+        /// `contract_tests!`'s `#[test]`s, such as one that runs only inside
+        /// a unikernel guest. Includes [`DATAGRAM_TESTS`].
+        pub(crate) fn all<H: Harness + Default>() -> Vec<(&'static str, fn())> {
+            vec![$((stringify!($test), (|| $test::<H>(&mut H::default())) as fn()),)*]
+        }
+    };
+}
+
+with_contract_names!(contract_list!());
 
 /// A progress completion of a `Send` or `SendV` (contract 4), which leaves
 /// the operation in flight.
@@ -1437,121 +1475,159 @@ pub(crate) fn sock_opt_reads_beside_a_pending_recv<H: Harness>(h: &mut H) {
     finish(b, &mut out);
 }
 
-/// A descriptor for a backend that never uses it.
-pub(crate) fn any_fd() -> OwnedFd {
-    UnixStream::pair().unwrap().0.into()
-}
+// The harness for `TestBackend`, and `any_fd`, use Unix-domain sockets, which
+// Hermit does not have; they serve only `test_backend.rs`'s tests.
+#[cfg(test)]
+pub(crate) use test_harness::{DATAGRAM_CALLED, TestHarness, any_fd};
 
-/// Runs the suite on [`TestBackend`] with the given options.
-pub(crate) struct TestHarness {
-    opts: TestOptions,
-}
+#[cfg(test)]
+mod test_harness {
+    use std::net::SocketAddr;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::{UnixDatagram, UnixStream};
+    use std::time::Instant;
 
-impl TestHarness {
-    pub(crate) fn new(opts: TestOptions) -> TestHarness {
-        TestHarness { opts }
+    use super::super::FdKind;
+    use super::super::test_backend::{TestBackend, TestFd, TestOptions};
+    use super::{
+        Completion, CompletionBackend, DEADLINE, Harness, Limits, Op, PeerState, is_progress,
+    };
+
+    /// A descriptor for a backend that never uses it.
+    pub(crate) fn any_fd() -> OwnedFd {
+        UnixStream::pair().unwrap().0.into()
     }
-}
 
-impl Harness for TestHarness {
-    type B = TestBackend;
-    type Peer = TestFd;
+    thread_local! {
+        /// Set by [`TestHarness`]'s `datagram`, so a test can tell which
+        /// contract functions call it.
+        pub(crate) static DATAGRAM_CALLED: std::cell::Cell<bool> =
+            const { std::cell::Cell::new(false) };
+    }
 
-    fn limits(&self) -> Limits {
-        Limits {
-            max_fds: 64,
-            max_in_flight: 64,
-            max_file_ops: 0,
+    /// Runs the suite on [`TestBackend`] with the given options.
+    pub(crate) struct TestHarness {
+        opts: TestOptions,
+    }
+
+    impl TestHarness {
+        pub(crate) fn new(opts: TestOptions) -> TestHarness {
+            TestHarness { opts }
         }
     }
 
-    fn setup(&mut self) -> TestBackend {
-        TestBackend::new(self.limits(), self.opts)
-    }
-
-    fn stream(&mut self, b: &mut TestBackend) -> (TestFd, TestFd) {
-        let fd = b.register(any_fd(), FdKind::Stream).unwrap();
-        (fd, fd)
-    }
-
-    fn unconnected(&mut self, b: &mut TestBackend) -> (TestFd, libc::sockaddr_storage, u32) {
-        let fd = b.register(any_fd(), FdKind::Stream).unwrap();
-        // SAFETY: sockaddr_storage is plain data.
-        let mut addr: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
-        addr.ss_family = libc::AF_INET as libc::sa_family_t;
-        (fd, addr, std::mem::size_of::<libc::sockaddr_in>() as u32)
-    }
-
-    fn accept(&mut self, _b: &mut TestBackend, fd: TestFd) -> TestFd {
-        fd
-    }
-
-    fn refusing(&mut self, b: &mut TestBackend) -> (TestFd, libc::sockaddr_storage, u32) {
-        let (fd, addr, len) = self.unconnected(b);
-        b.fail_next(fd, libc::ECONNREFUSED);
-        (fd, addr, len)
-    }
-
-    fn datagram(&mut self, b: &mut TestBackend) -> (TestFd, TestFd, SocketAddr) {
-        let fd: OwnedFd = UnixDatagram::pair().unwrap().0.into();
-        let fd = b.register(fd, FdKind::Datagram).unwrap();
-        (fd, fd, SocketAddr::from(([127, 0, 0, 1], 9)))
-    }
-
-    fn peer_write(&mut self, b: &mut TestBackend, p: &mut TestFd, data: &[u8]) {
-        b.peer_write(*p, data);
-    }
-
-    fn peer_close(&mut self, b: &mut TestBackend, p: &mut TestFd) {
-        b.peer_close(*p);
-    }
-
-    fn peer_reset(&mut self, b: &mut TestBackend, p: &mut TestFd) {
-        b.peer_reset(*p);
-    }
-
-    fn peer_read(&mut self, b: &mut TestBackend, p: &mut TestFd, out: &mut Vec<u8>) -> PeerState {
-        out.extend(b.take_sent(*p));
-        b.peer_state(*p)
-    }
-
-    fn peer_send_datagram(&mut self, b: &mut TestBackend, p: &mut TestFd, data: &[u8]) {
-        b.peer_send_datagram(*p, data);
-    }
-
-    fn peer_recv_datagram(&mut self, b: &mut TestBackend, p: &mut TestFd) -> Option<Vec<u8>> {
-        b.take_sent_datagram(*p)
-    }
-
-    fn unsendable_len(&self) -> usize {
-        2 * self.opts.send_buffer
-    }
-
-    fn full_stream(&mut self, b: &mut TestBackend) -> (TestFd, TestFd) {
-        const FILL: u64 = u64::MAX;
-        let (fd, peer) = self.stream(b);
-        let fill = vec![b'f'; self.opts.send_buffer];
-        let mut out = Vec::new();
-        // SAFETY: `fill` outlives the send's final completion, awaited below.
-        unsafe {
-            b.submit(
-                Op::Send {
-                    fd,
-                    buf: fill.as_ptr(),
-                    len: fill.len() as u32,
-                },
-                FILL,
-            )
-            .unwrap()
-        };
-        let end = Instant::now() + DEADLINE;
-        while !out
-            .iter()
-            .any(|c: &Completion| c.user_data == FILL && !is_progress(c))
-        {
-            assert!(Instant::now() < end, "the fill never completed: {out:?}");
-            b.poll(&mut out).unwrap();
+    impl Default for TestHarness {
+        fn default() -> TestHarness {
+            TestHarness::new(TestOptions::default())
         }
-        (fd, peer)
+    }
+
+    impl Harness for TestHarness {
+        type B = TestBackend;
+        type Peer = TestFd;
+
+        fn limits(&self) -> Limits {
+            Limits {
+                max_fds: 64,
+                max_in_flight: 64,
+                max_file_ops: 0,
+            }
+        }
+
+        fn setup(&mut self) -> TestBackend {
+            TestBackend::new(self.limits(), self.opts)
+        }
+
+        fn stream(&mut self, b: &mut TestBackend) -> (TestFd, TestFd) {
+            let fd = b.register(any_fd(), FdKind::Stream).unwrap();
+            (fd, fd)
+        }
+
+        fn unconnected(&mut self, b: &mut TestBackend) -> (TestFd, libc::sockaddr_storage, u32) {
+            let fd = b.register(any_fd(), FdKind::Stream).unwrap();
+            // SAFETY: sockaddr_storage is plain data.
+            let mut addr: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+            addr.ss_family = libc::AF_INET as libc::sa_family_t;
+            (fd, addr, std::mem::size_of::<libc::sockaddr_in>() as u32)
+        }
+
+        fn accept(&mut self, _b: &mut TestBackend, fd: TestFd) -> TestFd {
+            fd
+        }
+
+        fn refusing(&mut self, b: &mut TestBackend) -> (TestFd, libc::sockaddr_storage, u32) {
+            let (fd, addr, len) = self.unconnected(b);
+            b.fail_next(fd, libc::ECONNREFUSED);
+            (fd, addr, len)
+        }
+
+        fn datagram(&mut self, b: &mut TestBackend) -> (TestFd, TestFd, SocketAddr) {
+            DATAGRAM_CALLED.set(true);
+            let fd: OwnedFd = UnixDatagram::pair().unwrap().0.into();
+            let fd = b.register(fd, FdKind::Datagram).unwrap();
+            (fd, fd, SocketAddr::from(([127, 0, 0, 1], 9)))
+        }
+
+        fn peer_write(&mut self, b: &mut TestBackend, p: &mut TestFd, data: &[u8]) {
+            b.peer_write(*p, data);
+        }
+
+        fn peer_close(&mut self, b: &mut TestBackend, p: &mut TestFd) {
+            b.peer_close(*p);
+        }
+
+        fn peer_reset(&mut self, b: &mut TestBackend, p: &mut TestFd) {
+            b.peer_reset(*p);
+        }
+
+        fn peer_read(
+            &mut self,
+            b: &mut TestBackend,
+            p: &mut TestFd,
+            out: &mut Vec<u8>,
+        ) -> PeerState {
+            out.extend(b.take_sent(*p));
+            b.peer_state(*p)
+        }
+
+        fn peer_send_datagram(&mut self, b: &mut TestBackend, p: &mut TestFd, data: &[u8]) {
+            b.peer_send_datagram(*p, data);
+        }
+
+        fn peer_recv_datagram(&mut self, b: &mut TestBackend, p: &mut TestFd) -> Option<Vec<u8>> {
+            b.take_sent_datagram(*p)
+        }
+
+        fn unsendable_len(&self) -> usize {
+            2 * self.opts.send_buffer
+        }
+
+        fn full_stream(&mut self, b: &mut TestBackend) -> (TestFd, TestFd) {
+            const FILL: u64 = u64::MAX;
+            let (fd, peer) = self.stream(b);
+            let fill = vec![b'f'; self.opts.send_buffer];
+            let mut out = Vec::new();
+            // SAFETY: `fill` outlives the send's final completion, awaited below.
+            unsafe {
+                b.submit(
+                    Op::Send {
+                        fd,
+                        buf: fill.as_ptr(),
+                        len: fill.len() as u32,
+                    },
+                    FILL,
+                )
+                .unwrap()
+            };
+            let end = Instant::now() + DEADLINE;
+            while !out
+                .iter()
+                .any(|c: &Completion| c.user_data == FILL && !is_progress(c))
+            {
+                assert!(Instant::now() < end, "the fill never completed: {out:?}");
+                b.poll(&mut out).unwrap();
+            }
+            (fd, peer)
+        }
     }
 }
