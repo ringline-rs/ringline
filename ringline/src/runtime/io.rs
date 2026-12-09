@@ -1586,7 +1586,7 @@ impl ConnCtx {
                     cs.generation == self.generation
                         && !cs.close_requested()
                         && cs.read != crate::connection::ReadHalf::Error
-                        && !cs.send_failed
+                        && !cs.failed_after_eof
                 })
                 .unwrap_or(false)
         })

@@ -61,12 +61,20 @@ fn launch<H: AsyncEventHandler>() -> (Runtime, Workers, Vec<CertificateDer<'stat
 fn launch_with_pool<H: AsyncEventHandler>(
     slots: u16,
 ) -> (Runtime, Workers, Vec<CertificateDer<'static>>, String) {
+    launch_with::<H>(slots, 64)
+}
+
+/// [`launch_with_pool`] with `max_connections` connection slots.
+fn launch_with<H: AsyncEventHandler>(
+    slots: u16,
+    max_connections: u32,
+) -> (Runtime, Workers, Vec<CertificateDer<'static>>, String) {
     let (certs, key) = generate_self_signed();
     let config = ConfigBuilder::new()
         .workers(1)
         .pin_to_core(false)
         .sq_entries(64)
-        .max_connections(64)
+        .max_connections(max_connections)
         // One whole TLS record per slot, which the unbuffered engine needs.
         .send_pool(slots, 16448)
         .tls(
@@ -727,6 +735,138 @@ fn a_reset_after_close_notify_reported_by_a_send_loses_no_plaintext() {
     let seen = wait_recorded(&NOTIFY_THEN_RESET_SEEN);
     stop(shutdown, handles);
     assert_reset_after_end(seen, false);
+}
+
+// --- The slot of a connection kept open after a failed send -------------
+
+/// Whether a new TLS client completes a handshake and gets the server's `hi`
+/// within `within`. A connection that arrives while the table is full is
+/// dropped, so each attempt has its own short timeout and failures retry.
+fn served_within(addr: &str, certs: &[CertificateDer<'static>], within: Duration) -> bool {
+    let deadline = std::time::Instant::now() + within;
+    while std::time::Instant::now() < deadline {
+        let server_name: ServerName<'_> = "localhost".try_into().unwrap();
+        let mut tls = rustls::ClientConnection::new(client_tls_config(certs), server_name).unwrap();
+        let Ok(mut tcp) = TcpStream::connect(addr) else {
+            continue;
+        };
+        tcp.set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        tcp.set_write_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let mut buf = [0u8; 2];
+        let got = rustls::Stream::new(&mut tls, &mut tcp).read_exact(&mut buf);
+        if got.is_ok() && &buf == b"hi" {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    false
+}
+
+/// With one connection slot: the first client ends and resets as in the
+/// reset-after-end tests, the task's send fails and the task returns. A second
+/// client must then be served. Two paths close the connection when the task
+/// returns: the event loop closes a finished task's connection, and dropping
+/// the `Connection` releases its half. Removing either one alone does not
+/// fail these tests; a task that drops the connection and keeps running is
+/// not covered.
+fn slot_returns_after_a_failed_send(
+    close_notify: bool,
+    end_seen: &AtomicBool,
+    go: &AtomicBool,
+    seen: &Mutex<Option<ResetAfterEnd>>,
+    launch_one: fn() -> (Runtime, Workers, Vec<CertificateDer<'static>>, String),
+) {
+    let (shutdown, handles, certs, addr) = launch_one();
+    send_end_then_reset(&addr, &certs, close_notify, end_seen, go);
+    let first = wait_recorded(seen);
+    let served = served_within(&addr, &certs, Duration::from_secs(3));
+    stop(shutdown, handles);
+    // The connection was in the failed-after-end state when the task ended.
+    assert_reset_after_end(first, !close_notify);
+    assert!(
+        served,
+        "the slot was still held 3 s after the task returned"
+    );
+}
+
+static SLOT_FIN_END: AtomicBool = AtomicBool::new(false);
+static SLOT_FIN_GO: AtomicBool = AtomicBool::new(false);
+static SLOT_FIN_SEEN: Mutex<Option<ResetAfterEnd>> = Mutex::new(None);
+
+struct SlotAfterFin;
+
+impl AsyncEventHandler for SlotAfterFin {
+    #[allow(clippy::manual_async_fn)]
+    fn on_accept(&self, conn: Connection) -> impl Future<Output = ()> + 'static {
+        reset_after_end(conn, false, &SLOT_FIN_END, &SLOT_FIN_GO, &SLOT_FIN_SEEN)
+    }
+
+    fn create_for_worker(_id: usize) -> Self {
+        SlotAfterFin
+    }
+}
+
+/// The FIN case: when the task returns, a connection that a failed send kept
+/// open frees its slot (RINGLINE-63).
+#[test]
+#[cfg_attr(
+    all(
+        mio_unsupported_force_poll_poll,
+        not(has_io_uring),
+        not(uring_engine_only)
+    ),
+    ignore = "mio's poll selector has no ReadClosed, so the FIN is seen only when a read reaches it"
+)]
+fn the_slot_returns_when_the_task_returns_after_a_failed_send_after_a_fin() {
+    slot_returns_after_a_failed_send(
+        false,
+        &SLOT_FIN_END,
+        &SLOT_FIN_GO,
+        &SLOT_FIN_SEEN,
+        launch_one_slot::<SlotAfterFin>,
+    );
+}
+
+static SLOT_NOTIFY_END: AtomicBool = AtomicBool::new(false);
+static SLOT_NOTIFY_GO: AtomicBool = AtomicBool::new(false);
+static SLOT_NOTIFY_SEEN: Mutex<Option<ResetAfterEnd>> = Mutex::new(None);
+
+struct SlotAfterCloseNotify;
+
+impl AsyncEventHandler for SlotAfterCloseNotify {
+    #[allow(clippy::manual_async_fn)]
+    fn on_accept(&self, conn: Connection) -> impl Future<Output = ()> + 'static {
+        reset_after_end(
+            conn,
+            true,
+            &SLOT_NOTIFY_END,
+            &SLOT_NOTIFY_GO,
+            &SLOT_NOTIFY_SEEN,
+        )
+    }
+
+    fn create_for_worker(_id: usize) -> Self {
+        SlotAfterCloseNotify
+    }
+}
+
+/// The close_notify case of the same check.
+#[test]
+fn the_slot_returns_when_the_task_returns_after_a_failed_send_after_close_notify() {
+    slot_returns_after_a_failed_send(
+        true,
+        &SLOT_NOTIFY_END,
+        &SLOT_NOTIFY_GO,
+        &SLOT_NOTIFY_SEEN,
+        launch_one_slot::<SlotAfterCloseNotify>,
+    );
+}
+
+fn launch_one_slot<H: AsyncEventHandler>()
+-> (Runtime, Workers, Vec<CertificateDer<'static>>, String) {
+    launch_with::<H>(64, 1)
 }
 
 // --- A reset behind an unread record, with a read parked -----------------
