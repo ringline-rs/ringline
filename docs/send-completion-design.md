@@ -299,7 +299,7 @@ effect only with a non-zero `tls_send_zc_threshold` and
   EC2; the journal has the counts). Registration by itself does not change
   segment length.
 
-#### Open: the half-pool rule at 4 MiB replies
+#### Open: the half-pool rule at 4 MiB replies (RINGLINE-65)
 
 Measured on EC2 and the rack (journal): at 4 MiB the half-pool rule sends
 most runs copying (0.5-0.95 zero-copy runs per request, against 7.1-7.3
@@ -313,6 +313,9 @@ connections a worker, eight 4 MiB replies (256 slots each) sealed ahead
 of the wire fill half the pool. I infer, without having measured it, that
 queued ciphertext rather than unacknowledged zero-copy runs is what trips
 the rule at 4 MiB.
+
+The change is follow-up task RINGLINE-65; this branch leaves the rule as
+it is.
 
 Options, in the order I recommend them:
 
