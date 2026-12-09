@@ -258,18 +258,23 @@ pub(crate) mod test_support {
     pub(crate) fn decrypt_at(to: &mut BufferedKind, ciphertext: &[u8]) -> Result<Vec<u8>, String> {
         use std::io::Read;
         let mut cursor = Cursor::new(ciphertext);
+        let mut out = Vec::new();
+        // Plaintext is read after each batch: rustls stops taking ciphertext
+        // once its received-plaintext buffer is full.
+        let drain = |to: &mut BufferedKind, out: &mut Vec<u8>| match to.reader().read_to_end(out) {
+            Ok(_) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(()),
+            Err(e) => Err(e.to_string()),
+        };
         while (cursor.position() as usize) < ciphertext.len() {
             if to.read_tls(&mut cursor).map_err(|e| e.to_string())? == 0 {
                 break;
             }
             to.process_new_packets().map_err(|e| e.to_string())?;
+            drain(to, &mut out)?;
         }
-        let mut out = Vec::new();
-        match to.reader().read_to_end(&mut out) {
-            Ok(_) => Ok(out),
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(out),
-            Err(e) => Err(e.to_string()),
-        }
+        drain(to, &mut out)?;
+        Ok(out)
     }
 
     pub(crate) fn wrap_server(server: BufferedKind) -> TlsConn {

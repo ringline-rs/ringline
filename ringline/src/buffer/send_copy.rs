@@ -177,6 +177,14 @@ impl SendCopyPool {
         }
     }
 
+    /// Whether fewer than half the slots are free, not counting slots
+    /// promised to reservations. A TLS zero-copy run holds its slots until
+    /// the kernel's notification, so [`tls_zc_min`](crate::backend::uring::driver::tls_zc_min)
+    /// sends a run with a copying `sendmsg` while this is true (RINGLINE-62).
+    pub fn over_half_used(&self) -> bool {
+        self.free_count() * 2 < self.count as usize
+    }
+
     /// Keep a mark on each slot a send admitted past a waiting head takes, so
     /// that [`passing_held`](Self::passing_held) counts them. The drivers
     /// call this at creation when the worker's `SendAdmissionOrder` is

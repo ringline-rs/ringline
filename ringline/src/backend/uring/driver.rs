@@ -760,6 +760,9 @@ pub(crate) struct Driver {
     /// refused, once the slab is over half used. See
     /// `ConfigBuilder::zero_copy_hold_cap`.
     pub(crate) zero_copy_hold_cap: usize,
+    /// The smallest coalesced run of TLS ciphertext sent as `SENDMSG_ZC`; 0
+    /// when off. `ConfigBuilder::tls_send_zc_threshold` (RINGLINE-62).
+    pub(crate) tls_send_zc_threshold: u32,
     /// Per-connection: a `forward_recv_buf` of the whole accumulator has
     /// queued a send.
     pub(crate) forwards_recv_buf: Vec<bool>,
@@ -1312,6 +1315,7 @@ impl Driver {
             forward_zc_held: vec![None; config.max_connections as usize],
             forward_hold_cap: config.forward_hold_cap,
             zero_copy_hold_cap: config.zero_copy_hold_cap,
+            tls_send_zc_threshold: config.tls_send_zc_threshold,
             forwards_recv_buf: vec![false; config.max_connections as usize],
             forward_recv_held: vec![false; config.max_connections as usize],
             forward_recv_held_conns: Vec::new(),
@@ -1528,6 +1532,7 @@ impl Driver {
             send_zc_threshold: self.send_zc_threshold,
             fixed_buffer_sends,
             zero_copy_hold_cap: self.zero_copy_hold_cap,
+            tls_send_zc_threshold: self.tls_send_zc_threshold,
             connect_deadlines: &mut self.connect_deadlines,
             connect_retries: &mut self.connect_retries,
             close_notify_armed: &mut self.close_notify_armed,
@@ -2226,10 +2231,7 @@ impl Driver {
         }
         self.fail_send_ids(settles, had_queue);
         self.disarm_close_notify_deadline(conn_index);
-        let tcp = !self
-            .connections
-            .get(conn_index)
-            .is_some_and(|c| matches!(c.peer_addr, Some(crate::connection::PeerAddr::Unix(_))));
+        let tcp = !self.conn_peer_is_unix(conn_index);
         let state = &mut self.send_queues[ci];
         if state.shutdown_inflight {
             // An open connection has no close pending yet; the `Shutdown`'s
@@ -2369,6 +2371,12 @@ impl Driver {
         state.queue.is_empty() && !state.in_flight && !state.room_waited
     }
 
+    /// Whether the connection is Unix-domain. The kernel refuses `SENDMSG_ZC`
+    /// on a Unix socket with `EOPNOTSUPP` (#829).
+    pub(crate) fn conn_peer_is_unix(&self, conn_index: u32) -> bool {
+        conn_is_unix(self.connections.get(conn_index))
+    }
+
     /// [`submit_next_queued`](Self::submit_next_queued) without clearing the
     /// finished send's wait state, for `drain_send_retries`, which re-pushes
     /// a parked head and has no finished send.
@@ -2376,6 +2384,16 @@ impl Driver {
         let ci = conn_index as usize;
 
         let generation = self.connections.generation(conn_index);
+        let zc_min = tls_zc_min(
+            self.tls_send_zc_threshold,
+            self.tls_table.as_ref().is_some_and(|t| t.has(conn_index)),
+            self.conn_peer_is_unix(conn_index),
+            || {
+                self.send_slab
+                    .zero_copy_over_cap(conn_index, generation, self.zero_copy_hold_cap)
+            },
+            || self.send_copy_pool.over_half_used(),
+        );
         if let Some(pushed) = submit_coalesced_run(
             RunParts {
                 ring: &mut self.ring,
@@ -2383,6 +2401,7 @@ impl Driver {
                 send_copy_pool: &mut self.send_copy_pool,
                 send_queues: &mut self.send_queues,
                 pending_send_retries: &mut self.pending_send_retries,
+                zc_min,
             },
             conn_index,
             generation,
@@ -2822,8 +2841,7 @@ impl Driver {
         slab_idx: u16,
     ) {
         if slab_idx != u16::MAX {
-            let ps = send_slab.release(slab_idx);
-            if ps != u16::MAX {
+            for ps in send_slab.release(slab_idx) {
                 send_copy_pool.release(ps);
             }
         } else if pool_slot != u16::MAX {
@@ -3419,8 +3437,7 @@ impl Driver {
         }
         self.send_slab.mark_awaiting_notifications(slab_idx);
         if self.send_slab.should_release(slab_idx) {
-            let pool_slot = self.send_slab.release(slab_idx);
-            if pool_slot != u16::MAX {
+            for pool_slot in self.send_slab.release(slab_idx) {
                 self.send_copy_pool.release(pool_slot);
             }
         }
@@ -3441,16 +3458,9 @@ impl Driver {
                 )),
             ));
         }
-        let mut slots = [u16::MAX; crate::buffer::send_slab::MAX_IOVECS];
-        let mut n = 0;
-        for &slot in self.send_slab.coalesced_pool_slots(slab_idx) {
-            slots[n] = slot;
-            n += 1;
-        }
-        for &slot in &slots[..n] {
+        for slot in self.send_slab.release(slab_idx) {
             self.send_copy_pool.release(slot);
         }
-        self.send_slab.release(slab_idx);
     }
 
     /// Handle one completion in `run_shutdown`.
@@ -3479,8 +3489,7 @@ impl Driver {
                 if cqueue::notif(flags) {
                     self.send_slab.dec_pending_notifs(slab_idx);
                     if self.send_slab.should_release(slab_idx) {
-                        let pool_slot = self.send_slab.release(slab_idx);
-                        if pool_slot != u16::MAX {
+                        for pool_slot in self.send_slab.release(slab_idx) {
                             self.send_copy_pool.release(pool_slot);
                         }
                     }
@@ -3493,8 +3502,7 @@ impl Driver {
                     }
                     self.send_slab.mark_awaiting_notifications(slab_idx);
                     if self.send_slab.should_release(slab_idx) {
-                        let pool_slot = self.send_slab.release(slab_idx);
-                        if pool_slot != u16::MAX {
+                        for pool_slot in self.send_slab.release(slab_idx) {
                             self.send_copy_pool.release(pool_slot);
                         }
                     }
@@ -4026,10 +4034,45 @@ pub(crate) struct RunParts<'a> {
     pub(crate) send_copy_pool: &'a mut crate::buffer::send_copy::SendCopyPool,
     pub(crate) send_queues: &'a mut [crate::handler::ConnSendState],
     pub(crate) pending_send_retries: &'a mut Vec<(u32, u32)>,
+    /// The smallest run sent as `SENDMSG_ZC` on this connection; 0 sends
+    /// every run with a copying `sendmsg`. From [`tls_zc_min`].
+    pub(crate) zc_min: u32,
+}
+
+/// Whether a connection's peer is a Unix-domain socket. The one test every
+/// path that picks `SENDMSG_ZC` uses.
+pub(crate) fn conn_is_unix(c: Option<&crate::connection::ConnectionState>) -> bool {
+    c.is_some_and(|c| matches!(c.peer_addr, Some(crate::connection::PeerAddr::Unix(_))))
+}
+
+/// The `zc_min` of a run on a connection (`RunParts::zc_min`): the TLS
+/// zero-copy threshold for a TLS connection that is not Unix-domain and is
+/// not at `zero_copy_hold_cap`, and 0 otherwise. A Unix socket refuses
+/// `SENDMSG_ZC` (#829). At the cap a run goes out as a copying `sendmsg`,
+/// whose entry is released at its CQE, since the ciphertext is already in
+/// the pool and nothing needs refusing. A run also goes out copying while
+/// the `SendCopyPool` has fewer than half its slots free (`pool_over_half`),
+/// so zero-copy runs awaiting notifications cannot take the pool from the
+/// worker's other sends.
+pub(crate) fn tls_zc_min(
+    threshold: u32,
+    is_tls: bool,
+    is_unix: bool,
+    over_cap: impl FnOnce() -> bool,
+    pool_over_half: impl FnOnce() -> bool,
+) -> u32 {
+    if threshold == 0 || !is_tls || is_unix || over_cap() || pool_over_half() {
+        0
+    } else {
+        threshold
+    }
 }
 
 /// Submit the run of consecutive copy sends at the head of `conn_index`'s
-/// send queue as one `sendmsg`. Returns `None` when the head is not a run
+/// send queue as one `sendmsg`, or as one `SENDMSG_ZC` when the run holds
+/// at least `p.zc_min` bytes and `zc_min` is not 0. The zero-copy form is
+/// tagged `SendMsgZc` and its entry, with the run's pool slots, is released
+/// once its notifications land (`handle_send_msg_zc`). Returns `None` when the head is not a run
 /// of at least two or the send slab is full, with nothing changed, and the
 /// caller submits the head alone. Returns `Some(true)` when the run was
 /// pushed and popped off the queue, and `Some(false)` when the SQ was full:
@@ -4118,11 +4161,18 @@ pub(crate) fn submit_coalesced_run(
                 .flatten()
                 .map(|&(_, id, logical_len, end)| (id, logical_len, end)),
         ) {
-            match p
-                .ring
-                .submit_send_msg_coalesced(conn_index, msg_ptr, slab_idx)
-            {
+            let zero_copy = p.zc_min != 0 && total >= p.zc_min;
+            let pushed = if zero_copy {
+                p.ring.submit_send_msg_zc(conn_index, msg_ptr, slab_idx)
+            } else {
+                p.ring
+                    .submit_send_msg_coalesced(conn_index, msg_ptr, slab_idx)
+            };
+            match pushed {
                 Ok(()) => {
+                    if zero_copy {
+                        crate::metrics::RING.increment(crate::metrics::ring::TLS_SEND_ZC);
+                    }
                     // Pushed: the slab entry now owns the run's pool
                     // slots (released by the coalesced completion).
                     for _ in 0..n {
@@ -4142,7 +4192,8 @@ pub(crate) fn submit_coalesced_run(
                     // for the same reason — the retry re-lifts it, and
                     // if teardown gets there first the slot is what
                     // teardown reads.
-                    p.send_slab.release(slab_idx);
+                    // The queued `BuiltSend`s still own the slots.
+                    let _queued = p.send_slab.release(slab_idx);
                     restore(p.send_copy_pool);
                     p.send_queues[ci].parked = true;
                     p.pending_send_retries.push((conn_index, generation));

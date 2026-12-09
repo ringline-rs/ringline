@@ -1,0 +1,60 @@
+--- server.orig	2026-12-08 12:00:41
++++ rackstage/rack/server.sh	2026-12-08 10:55:08
+@@ -217,7 +217,8 @@
+ if [ "${TLS_PROVIDER:-ring}" != ring ]; then args+=(--tls-provider "$TLS_PROVIDER"); fi
+ if [ "${SEND_CHUNK:-0}" != 0 ]; then args+=(--send-chunk "$SEND_CHUNK"); fi
+ say "cachebench-$RUNTIME ${args[*]}"
+-sudo prlimit --memlock=unlimited -- env RINGLINE_EXP_FLUSH_SLOTS="${EXP_FLUSH_SLOTS:-0}" taskset -c "$MASK" "$B/cachebench-$RUNTIME" "${args[@]}" > $J/server.log 2>&1 &
++say "exp_tls_zc=${EXP_TLS_ZC:-0}"
++sudo prlimit --memlock=unlimited -- env RINGLINE_EXP_FLUSH_SLOTS="${EXP_FLUSH_SLOTS:-0}" RINGLINE_EXP_TLS_ZC="${EXP_TLS_ZC:-0}" taskset -c "$MASK" "$B/cachebench-$RUNTIME" "${args[@]}" > $J/server.log 2>&1 &
+ sleep 2
+ # sudo, prlimit and taskset exec in turn, so the newest process with the
+ # binary's path in its command line is the server.
+--- arm.orig	2026-12-08 12:00:41
++++ rackstage/rack/arm.toml	2026-12-08 10:54:59
+@@ -15,6 +15,7 @@
+ tls_provider = "ring"    # ring | aws-lc-rs (ringline only; the other servers refuse it)
+ send_chunk = "0"         # ringline only: most bytes per send of a reply, each awaited; 0 = one send (RINGLINE-55)
+ exp_flush_slots = "0"    # ringline only: RINGLINE_EXP_FLUSH_SLOTS (RINGLINE-55 experiment); 0 = off
++exp_tls_zc = "0"         # ringline only: RINGLINE_EXP_TLS_ZC (RINGLINE-62), smallest TLS run sent SENDMSG_ZC; 0 = off
+ tls = "0"
+ tier = "memory"          # memory | disk
+ value = "4096"
+@@ -89,7 +90,7 @@
+ cd ~ && tar xzf bins.tgz && tar xzf certs.tgz && tar xzf rack.tgz
+ export RUNTIME={runtime} POLLED={polled} TLS={tls} TIER={tier} VALUE={value} RAM={ram}
+ export DISK_SIZE={disk_size} WORKERS={workers} ZERO_COPY={zero_copy} BUDGET_GB={budget_gb}
+-export SEGMENT_SIZE={segment_size} HASH_POWER={hash_power} SEND_SLOTS={send_slots} TLS_PROVIDER={tls_provider} SEND_CHUNK={send_chunk} EXP_FLUSH_SLOTS={exp_flush_slots}
++export SEGMENT_SIZE={segment_size} HASH_POWER={hash_power} SEND_SLOTS={send_slots} TLS_PROVIDER={tls_provider} SEND_CHUNK={send_chunk} EXP_FLUSH_SLOTS={exp_flush_slots} EXP_TLS_ZC={exp_tls_zc}
+ export SERVER_IP={server_ip} DONE_PORT={done_port} PROFILE={profile}
+ echo "arm label={label}"
+ bash ~/rack/server.sh
+--- -	2026-12-08 12:00:41
++++ cachebench/server-ringline/src/main.rs	2026-12-08 10:54:43
+@@ -791,7 +791,14 @@
+                 .unwrap_or(0);
+             #[cfg(not(feature = "submit-mid-pass"))]
+             let count = 0u64;
+-            eprintln!("submit_mid_pass ms={ms} count={count}");
++            // RINGLINE-62: zero-copy TLS runs and memlock refusals.
++            let zc = ringline::metrics::RING
++                .value(ringline::metrics::ring::TLS_SEND_ZC)
++                .unwrap_or(0);
++            let enomem = ringline::metrics::POOL
++                .value(ringline::metrics::pool::SEND_ZC_ENOMEM)
++                .unwrap_or(0);
++            eprintln!("submit_mid_pass ms={ms} count={count} tls_send_zc={zc} send_zc_enomem={enomem}");
+             std::thread::sleep(std::time::Duration::from_secs(1));
+         }
+     });
+--- /tmp/rl62/Cargo.lock.orig	2026-12-08 10:54:07
++++ cachebench/Cargo.lock	2026-12-08 10:54:08
+@@ -758,7 +758,7 @@
+ 
+ [[package]]
+ name = "ringline"
+-version = "0.7.0-alpha.245"
++version = "0.7.0-alpha.259"
+ dependencies = [
+  "bytes",
+  "crossbeam-channel",

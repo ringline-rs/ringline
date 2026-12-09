@@ -33,6 +33,8 @@ pub(crate) struct DriverCtx<'a> {
     /// refused, once the slab is over half used
     /// (`ConfigBuilder::zero_copy_hold_cap`).
     pub(crate) zero_copy_hold_cap: usize,
+    /// See `Driver::tls_send_zc_threshold`.
+    pub(crate) tls_send_zc_threshold: u32,
     /// The worker's connect deadlines (io_uring only).
     #[cfg(has_io_uring)]
     pub(crate) connect_deadlines:
@@ -91,10 +93,7 @@ impl<'a> DriverCtx<'a> {
     /// on a Unix socket with `EOPNOTSUPP`, so its guard sends go out as plain
     /// `sendmsg`s (#829).
     pub(crate) fn conn_is_unix(&self, conn_index: u32) -> bool {
-        self.core
-            .connections
-            .get(conn_index)
-            .is_some_and(|c| matches!(c.peer_addr, Some(crate::connection::PeerAddr::Unix(_))))
+        crate::backend::uring::driver::conn_is_unix(self.core.connections.get(conn_index))
     }
 
     /// Encrypt a TLS send into pool-backed sends, taking the slots its
@@ -305,6 +304,19 @@ impl<'a> DriverCtx<'a> {
         }
         state.in_flight = true;
         let generation = self.core.connections.generation(conn_index);
+        // SAFETY: read-only probe; see the `tls_table` field's contract.
+        let is_tls =
+            !self.core.tls_table.is_null() && unsafe { (*self.core.tls_table).has(conn_index) };
+        let zc_min = crate::backend::uring::driver::tls_zc_min(
+            self.tls_send_zc_threshold,
+            is_tls,
+            self.conn_is_unix(conn_index),
+            || {
+                self.send_slab
+                    .zero_copy_over_cap(conn_index, generation, self.zero_copy_hold_cap)
+            },
+            || self.core.send_copy_pool.over_half_used(),
+        );
         let pushed = crate::backend::uring::driver::submit_coalesced_run(
             crate::backend::uring::driver::RunParts {
                 ring: self.ring,
@@ -312,6 +324,7 @@ impl<'a> DriverCtx<'a> {
                 send_copy_pool: self.core.send_copy_pool,
                 send_queues: self.core.send_queues,
                 pending_send_retries: self.pending_send_retries,
+                zc_min,
             },
             conn_index,
             generation,
