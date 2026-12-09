@@ -1,0 +1,102 @@
+# The io_uring gate for RINGLINE-65: the TLS zero-copy pool limit
+# (`ConfigBuilder::tls_send_zc_pool_limit`) and the slab's count of slots held
+# by zero-copy and copying runs (`ringline/tls_zc_pool`), on a source tarball
+# staged on the context as {src}, in an ephemeral VM.
+#
+#   git archive --prefix=src/ -o src.tgz HEAD
+#   systemslab artifact upload src.tgz --name <name> --context <ctx>
+#   systemslab submit experiments/tls-zc-pool-limit-verify.toml --context <ctx> -p src=<name>
+name = "ringline TLS zc pool limit verify ({src}, {image})"
+
+[params]
+src = "ringline-src.tgz"
+image = "debian-13-7.3-mainline"
+mutations = "1"
+
+[[jobs]]
+name = "verify"
+tags = ["validation"]
+
+[[jobs.steps]]
+uses = "systemslab/download-artifact"
+[jobs.steps.with]
+name = "{src}"
+path = "src.tgz"
+
+[[jobs.steps]]
+uses = "anvil-vm"
+[jobs.steps.with]
+shape = "z4.c"
+image = "{image}"
+memory_gib = 16
+gpu = false
+payload_timeout = 7200
+inputs = [{ src = "src.tgz", dest = "/home/anvil" }]
+artifacts = ["/home/anvil/verify.log", "/home/anvil/test.out"]
+upload = true
+payload = '''
+set -uo pipefail
+cat /etc/anvil-instance.json 2>/dev/null; echo
+cd /home/anvil
+sudo prlimit --pid $$ --memlock=unlimited:unlimited || true
+mutate() {
+  # mutate NAME FILE FILTER FROM TO: replace FROM by TO once in FILE, run the
+  # lib tests matching FILTER, restore FILE, and report the exit code.
+  local name=$1 file=$2 filter=$3
+  cp "$file" /tmp/orig
+  FROM="$4" TO="$5" python3 -c 'import os,sys; p=sys.argv[1]; s=open(p).read(); f=os.environ["FROM"]; assert s.count(f)==1, "mutation anchor"; open(p,"w").write(s.replace(f,os.environ["TO"]))' "$file" || { echo "mutation_$name=anchor"; return; }
+  cargo test --locked -q -p ringline --lib "$filter" > /home/anvil/mut-$name.out 2>&1
+  local rc=$?
+  grep -E '^test result|panicked' /home/anvil/mut-$name.out | head -5
+  cp /tmp/orig "$file"
+  echo "mutation_$name=$rc"
+}
+{
+  uname -srm; rustc -V; cargo --version
+  tar xzf src.tgz && cd src
+  ulimit -Sn 65536; echo "nofile_soft=$(ulimit -Sn) memlock=$(ulimit -l)"
+  cargo build --locked -q -p ringline-bench --bin bench-server
+  got=$(./target/debug/bench-server --print-backend)
+  [ "$got" = "io_uring" ] && echo "gate_backend=0" || echo "gate_backend=1 ($got)"
+  cargo fmt --all --check; echo "gate_fmt=$?"
+  cargo clippy --locked --all-targets -- -D warnings; echo "gate_clippy_uring=$?"
+  cargo clippy --locked --all-targets --features force-mio -- -D warnings; echo "gate_clippy_mio=$?"
+  cargo clippy --locked --all-targets --features tls-buffered -- -D warnings; echo "gate_clippy_tls=$?"
+  RINGLINE_STUB_ENGINE=1 cargo clippy --locked -p ringline -- -D warnings; echo "gate_clippy_stub=$?"
+  RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps -p ringline; echo "gate_doc=$?"
+  cargo test --locked -p ringline > /home/anvil/test.out 2>&1; echo "gate_test_uring=$?"
+  grep -E 'FAILED|panicked|^failures:|^    [a-z_:]+$|error\[|^error' /home/anvil/test.out | head -80
+  grep -c '^test result: ok' /home/anvil/test.out
+  cargo test --locked -p ringline --features tls-buffered --lib tls > /home/anvil/test-buf.out 2>&1; echo "gate_test_tls_buffered=$?"
+  grep -E '^test result|FAILED|panicked' /home/anvil/test-buf.out | head -20
+  grep -E 'zero_copy_held|over_half_used|run_slots_are_counted|tls_run' /home/anvil/test.out | head -30
+  [ "{mutations}" = "1" ] || exit 0
+  D=ringline/src/backend/uring/driver.rs
+  S=ringline/src/buffer/send_slab.rs
+  # ZeroCopyHeld lets every run go zero-copy.
+  mutate held_unbounded $D zero_copy_held 'TlsSendZcPoolLimit::ZeroCopyHeld => (slab.zc_slots() + run_slots) * 2 <= pool.slot_count(),' 'TlsSendZcPoolLimit::ZeroCopyHeld => true,'
+  # PoolUsed no longer copies at half the pool.
+  mutate used_ignored $D over_half_used 'TlsSendZcPoolLimit::PoolUsed => !pool.over_half_used(),' 'TlsSendZcPoolLimit::PoolUsed => true,'
+  # A pushed run is never counted, so ZeroCopyHeld sees no slots held.
+  mutate not_counted $D zero_copy_held 'p.send_slab.note_run_pushed(slab_idx, zero_copy);' 'let _ = zero_copy;'
+  # A zero-copy run waiting for notifications is not counted as such.
+  mutate notif_uncounted $S run_slots_are_counted 'self.zc_notif_slots += entry.pool_slot_count as u32;' 'let _ = 0;'
+} 2>&1 | tee /home/anvil/verify.log
+exit 0
+'''
+
+[[jobs.steps]]
+uses = "shell"
+[jobs.steps.with]
+run = '''
+fail=0
+for gate in gate_backend gate_fmt gate_clippy_uring gate_clippy_mio gate_clippy_tls gate_clippy_stub gate_doc gate_test_uring gate_test_tls_buffered; do
+  if grep -q "^${gate}=0" verify.log; then echo "ok   ${gate}"; else echo "FAIL ${gate}: $(grep -oE "^${gate}=.*" verify.log | head -1)"; fail=1; fi
+done
+[ "{mutations}" = "1" ] || exit $fail
+for m in held_unbounded used_ignored not_counted notif_uncounted; do
+  v=$(grep -oE "^mutation_${m}=.*" verify.log | head -1 | cut -d= -f2)
+  if [ -n "$v" ] && [ "$v" != "0" ] && [ "$v" != "anchor" ]; then echo "ok   mutation_${m} caught ($v)"; else echo "FAIL mutation_${m} not caught ($v)"; fail=1; fi
+done
+exit $fail
+'''
