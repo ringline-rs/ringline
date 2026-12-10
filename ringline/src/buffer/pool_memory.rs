@@ -51,6 +51,62 @@ mod imp {
             }
         }
 
+        /// Map `len` zeroed bytes rounded up to [`HUGE_PAGE`](super::HUGE_PAGE),
+        /// starting on a `HUGE_PAGE` boundary, and advise the mapping
+        /// `MADV_HUGEPAGE` (Linux), so transparent huge pages can back all of
+        /// it and none of it shares a huge page with other memory. Maps
+        /// `HUGE_PAGE` more than it keeps and unmaps the slack on both sides.
+        /// A mapping failure aborts the process, as in [`new`](Self::new).
+        #[allow(dead_code)] // used by the io_uring driver only
+        pub(crate) fn new_huge(len: usize) -> Self {
+            const HUGE: usize = super::HUGE_PAGE;
+            if len == 0 {
+                return Self::new(0);
+            }
+            let keep = len.next_multiple_of(HUGE);
+            let over = keep + HUGE;
+            // SAFETY: an anonymous private mapping with no address hint.
+            let ptr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    over,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANON,
+                    -1,
+                    0,
+                )
+            };
+            if ptr == libc::MAP_FAILED {
+                std::alloc::handle_alloc_error(
+                    std::alloc::Layout::from_size_align(over, 1).expect("pool layout"),
+                );
+            }
+            let addr = ptr as usize;
+            let aligned = addr.next_multiple_of(HUGE);
+            let head = aligned - addr;
+            let tail = over - head - keep;
+            // SAFETY: both ranges lie inside the mapping made above, on page
+            // boundaries (mmap returns a page-aligned address and every length
+            // here is a multiple of the page size), and nothing uses them.
+            unsafe {
+                if head != 0 {
+                    libc::munmap(ptr, head);
+                }
+                if tail != 0 {
+                    libc::munmap((aligned + keep) as *mut libc::c_void, tail);
+                }
+            }
+            #[cfg(target_os = "linux")]
+            // SAFETY: the kept range is mapped; the advice changes no contents.
+            unsafe {
+                libc::madvise(aligned as *mut libc::c_void, keep, libc::MADV_HUGEPAGE);
+            }
+            PoolMemory {
+                ptr: NonNull::new(aligned as *mut u8).expect("mmap returned null"),
+                len: keep,
+            }
+        }
+
         /// Leave the mapping in place for good.
         pub(crate) fn leak(&mut self) {
             self.len = 0;
@@ -90,6 +146,10 @@ mod imp {
         pub(crate) fn new(len: usize) -> Self {
             PoolMemory { buf: vec![0; len] }
         }
+        #[allow(dead_code)]
+        pub(crate) fn new_huge(len: usize) -> Self {
+            Self::new(len)
+        }
         pub(crate) fn leak(&mut self) {
             std::mem::forget(std::mem::take(&mut self.buf));
         }
@@ -106,6 +166,11 @@ mod imp {
 }
 
 pub(crate) use imp::PoolMemory;
+
+/// The transparent huge page size the huge-page send pool is aligned to
+/// (`ConfigBuilder::tls_send_zc_pool_huge_pages`): 2 MiB, the PMD size on
+/// x86-64 and on arm64 with 4 KiB base pages.
+pub(crate) const HUGE_PAGE: usize = 2 << 20;
 
 impl PoolMemory {
     /// The whole memory, mutably.

@@ -239,7 +239,8 @@ rerun with #627.
 The offset order was checked byte for byte on Linux 6.12 and 7.1 with a
 64-entry CQ and 32-entry SQ, under SQPOLL, with held lends and at 10,000
 connections (journal). The kernel does not run a multishot receive on
-io-wq: `io_wq_submit_work` arms poll for it (6.12 and 7.1 source), so
+io-wq: it arms a poll for it instead (from reading 6.12 and 7.1 kernel
+source before the owner's 2026-12-07 rule; not verified by measurement), so
 `IOSQE_ASYNC` does not change where its data is received.
 
 The conformance tests in `ringline/src/backend/uring/engine/conformance.rs`

@@ -1,0 +1,148 @@
+# io_uring_setup ENOMEM under memory conditions (CI job "Test (portable driver
+# on io_uring)", intermittent ENOMEM at ring setup with the memlock limit
+# lifted). Builds experiments/ring-enomem-probe.rs as a ringline example and
+# sets up rings at ringline's default sizes (SQ 4096, CQ 65536) and small ones
+# (SQ 32, CQ 1024) in five phases, printing buddyinfo, meminfo and the cgroup's
+# memory.* files at each failure.
+#
+# Predictions, written before the first run:
+#
+# P1 hold 40 default rings, idle guest. Every candidate predicts 0 failures; a
+#    failure here means the probe or the guest is wrong.
+# P2 churn: 8 threads x 400 child processes, each sets up one default ring and
+#    exits (nextest's one process per test). Candidate (c), concurrency or
+#    churn alone: ENOMEM > 0. Otherwise 0.
+# P3 fragmented free memory: drop caches, take 95% of MemAvailable, release
+#    every other 4 KiB page, then hold 40 default rings, churn 8 x 100, hold 40
+#    small rings. Candidate (d), a contiguous allocation with free memory
+#    available: default rings fail while MemFree is gigabytes and buddyinfo
+#    shows few free blocks at high orders; small rings fail less or not at all.
+#    No failures refutes (d) on that kernel.
+# P4 memcg: the probe runs in a new cgroup with memory.max = 64M and holds 40
+#    default rings (100 MiB). Candidate (a), rings charged to the memcg: some
+#    rings fail with ENOMEM and memory.events counts max events. 40 ok refutes
+#    (a) on that kernel.
+# P5 page cache: write and read back a file of 90% of MemAvailable so the page
+#    cache holds most of memory, then hold 40 default rings and churn 8 x 200.
+#    Reclaimable cache should not make setup fail; failures here, with MemFree
+#    low and Cached high, would mean setup does not reclaim.
+#
+# Results, 2026-12-07, 16 GiB guests (01a252b4-6745 ubuntu-26.04-7.0,
+# kernel 7.0.0-34; 01a252b5-06b1 debian-13-7.1, 7.1.13; 01a252b5-05ca
+# debian-13-6.12, 6.12.116):
+#
+# P1 40 of 40 on all three. On 7.0 the Normal zone's free order-10 count
+#    fell from 2,631 to 2,588 while the 40 rings were held.
+# P2 0 ENOMEM in 3,200 on all three.
+# P3 0 failures on all three (40 + 800 default, 40 small).
+# P4 on 7.0 and 7.1 setup failed with ENOMEM from the 15th ring on (14 fit
+#    under 64 MiB, about 4.6 MiB each); on 6.12 the probe was OOM-killed
+#    (memory.events max 72, oom_kill 1). Rings are charged to the memcg.
+# P5 7.1: 39 of 40 held and 31 of 1,600 churned setups failed with ENOMEM
+#    (32 of 1,640), MemFree 1.2 GiB, no free order-10 block in Normal. 7.0
+#    and 6.12: no failures.
+#
+#   CTX=$(systemslab context new --name "ring setup ENOMEM probe" \
+#     --description-file desc.md --output-format short)
+#   systemslab artifact upload experiments/ring-enomem-probe.rs --context "$CTX"
+#   systemslab submit experiments/ring-enomem-probe.toml --context "$CTX" \
+#     -p image=ubuntu-26.04-7.0 -p probe_artifact=<id>
+
+name = "ring setup ENOMEM probe on {image}"
+
+[params]
+image = "ubuntu-26.04-7.0"
+ref = "c720d331"
+repo = "https://github.com/ringline-rs/ringline"
+probe_artifact = "set-me"
+
+[[jobs]]
+name = "vm"
+tags = ["hypervisor", "x86_64"]
+
+[[jobs.steps]]
+uses = "anvil-vm"
+
+[jobs.steps.with]
+shape = "auto.c"
+image = "{image}"
+slots = 1
+memory_gib = 16
+ports = 0
+gpu = false
+boot_timeout = 600
+payload_timeout = 5400
+upload = true
+inputs = [
+  { artifact = "{probe_artifact}", name = "ring-enomem-probe.rs", dest = "/home/anvil" },
+]
+artifacts = ["/home/anvil/run.log"]
+payload = '''
+set -o pipefail
+echo 1 > /home/anvil/status
+(
+  cat /etc/anvil-instance.json 2>/dev/null; echo
+  echo "== guest =="; uname -r; nproc; grep PRETTY /etc/os-release
+  cat /proc/sys/kernel/io_uring_disabled | sed 's/^/io_uring_disabled=/'
+  cat /proc/sys/vm/overcommit_memory | sed 's/^/overcommit_memory=/'
+  cat /sys/kernel/mm/transparent_hugepage/enabled | sed 's/^/thp=/'
+  if ! command -v cc >/dev/null || ! command -v git >/dev/null; then
+    sudo apt-get update -qq
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential git curl >/dev/null
+  fi
+  if ! command -v cargo >/dev/null; then
+    curl -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal
+    . "$HOME/.cargo/env"
+  fi
+  rustc -V
+  sudo prlimit --pid $BASHPID --memlock=unlimited:unlimited --nofile=65536:65536 || exit 1
+  ulimit -l
+  export CARGO_TARGET_DIR="$HOME/target"
+  git clone -q {repo} "$HOME/src" || exit 1
+  cd "$HOME/src" && git checkout -q {ref} || exit 1
+  git log --oneline -1
+  cp /home/anvil/ring-enomem-probe.rs ringline/examples/ring_enomem_probe.rs
+  cargo build --locked --release -q -p ringline --example ring_enomem_probe || exit 1
+  P="$CARGO_TARGET_DIR/release/examples/ring_enomem_probe"
+  cp "$P" /home/anvil/probe; P=/home/anvil/probe
+  $P state
+  echo "##### P1 hold 40 default"; $P hold 40 4096 65536
+  echo "##### P2 churn 8x400 default"; $P churn 8 400 4096 65536
+  echo "##### P3 fragmented"
+  sudo sysctl -q vm.drop_caches=3
+  $P frag 95 600 > /home/anvil/frag.out 2>&1 &
+  FRAG=$!
+  for i in $(seq 1 120); do grep -q frag-ready /home/anvil/frag.out && break; sleep 1; done
+  cat /home/anvil/frag.out
+  $P hold 40 4096 65536
+  $P churn 8 100 4096 65536
+  $P hold 40 32 1024 | grep -E '^HOLD |HOLD_FAIL' | tail -3
+  $P state
+  kill $FRAG; wait $FRAG 2>/dev/null
+  sleep 2
+  echo "##### P4 memcg 64M"
+  grep -o memory /sys/fs/cgroup/cgroup.subtree_control | head -1 | sed 's/^/root subtree_control has /'
+  sudo mkdir -p /sys/fs/cgroup/ringprobe
+  echo 64M | sudo tee /sys/fs/cgroup/ringprobe/memory.max >/dev/null
+  echo 0 | sudo tee /sys/fs/cgroup/ringprobe/memory.swap.max >/dev/null 2>&1
+  sudo sh -c 'echo $$ > /sys/fs/cgroup/ringprobe/cgroup.procs; exec prlimit --memlock=unlimited:unlimited /home/anvil/probe hold 40 4096 65536'
+  echo "memcg events after:"; cat /sys/fs/cgroup/ringprobe/memory.events
+  echo "##### P5 page cache"
+  avail_kib=$(grep MemAvailable /proc/meminfo | tr -s ' ' | cut -d' ' -f2)
+  mb=$(( avail_kib * 9 / 10 / 1024 ))
+  dd if=/dev/zero of=/home/anvil/fill bs=1M count=$mb status=none
+  cat /home/anvil/fill > /dev/null
+  $P state | grep -E 'MemFree|Cached|MemAvailable'
+  $P hold 40 4096 65536 | grep -E '^HOLD |HOLD_FAIL|MemFree|Normal' | head -20
+  $P churn 8 200 4096 65536
+  rm -f /home/anvil/fill
+  echo 0 > /home/anvil/status
+  echo DONE
+) 2>&1 | tee /home/anvil/run.log
+exit 0
+'''
+
+[[jobs.steps]]
+uses = "upload-artifact"
+[jobs.steps.with]
+path = "run.log"

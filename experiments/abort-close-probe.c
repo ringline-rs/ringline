@@ -22,8 +22,10 @@
 //   cancel_linger  ASYNC_CANCEL of every request on the slot, then the
 //                  setsockopt, then CLOSE (candidate 1).
 //   unspec         IORING_OP_CONNECT with an AF_UNSPEC address, then CLOSE
-//                  (candidate 2: tcp_disconnect resets and purges the write
-//                  queue whatever holds the file).
+//                  (candidate 2: connect(2) documents AF_UNSPEC
+//                  dissolving the association of a TCP or datagram socket;
+//                  the question is whether it does so whatever holds the
+//                  file).
 //   cancel_unspec  ASYNC_CANCEL, then CONNECT AF_UNSPEC, then CLOSE.
 //   batch          cancel, setsockopt and CLOSE on every connection, idle ones
 //                  included, submitted together: a shutdown that resets every

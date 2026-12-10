@@ -1,0 +1,5 @@
+# 4 arms
+p0-rl64unreg-ringline-tls-memory-1048576 01a25978-6c14-7112-5cd8-2d614ecd1ef0
+p0-rl64fixed-ringline-tls-memory-1048576 01a25978-6c7a-7179-c332-a1755f60517f
+p1-rl64unreg-ringline-tls-memory-1048576 01a25978-6cd9-7186-870f-029699d164ef
+p1-rl64fixed-ringline-tls-memory-1048576 01a25978-6d3b-7175-68c6-e3a8eb177be9

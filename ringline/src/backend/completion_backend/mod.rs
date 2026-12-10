@@ -37,9 +37,9 @@
 //!    submits none. `ShutdownWrite` is send-side, so the driver submits it
 //!    after the previous send-side operation has completed. A datagram
 //!    socket has at most one [`Op::RecvFrom`] in flight; its sends go
-//!    through [`CompletionBackend::try_send_to`]. [`Op::SockOpt`] is on
-//!    neither side: a descriptor has at most one in flight, beside its
-//!    receive-side and send-side operations.
+//!    through [`CompletionBackend::try_send_to`]. [`Op::SockOpt`] and
+//!    [`Op::ReadClosed`] are on neither side: a descriptor has at most one
+//!    of each in flight, beside its receive-side and send-side operations.
 //! 4. `Send` and `SendV` are never short. A send waits for room inside the
 //!    backend; the driver never resubmits a remainder. At every stop for room a
 //!    backend first posts a progress completion: [`F_PROGRESS`] and
@@ -159,6 +159,9 @@
 //! `contract` holds a test suite generic over a `contract::Harness`, which
 //! sets up one backend and drives the peer ends of its sockets. Each backend
 //! runs the suite through `contract_tests!` with its own harness.
+//! `contract::all` lists the same functions for a backend whose tests cannot
+//! run under libtest; both expand one name list. With the `contract-suite`
+//! feature the module is compiled outside tests.
 //! `test_backend::TestBackend` is a scripted backend that meets the contract
 //! and runs the suite in several completion orders.
 //!
@@ -178,8 +181,11 @@
 //! `crate::backend::portable::ringkern::RingkernBackend` implements the trait
 //! on Ringkern's ring2 kernel ring, on Hermit with the `ringkern-backend`
 //! feature, where the portable driver runs on it in place of `MioBackend`.
-//! Its tests run it on a scripted ring on every target; the contract suite
-//! needs loopback sockets that a host test cannot hand to ring2.
+//! Its tests run it on a scripted ring on every target. A host test cannot
+//! hand loopback sockets to ring2, so the contract suite runs on it inside a
+//! Ringkern guest: with `contract-suite`, `ringline::__contract` returns the
+//! suite's functions on `contract_harness::Ring2Harness`, for a guest
+//! application to run, except the datagram test.
 
 // The portable driver uses the trait except `Fsync`, which it sends to the
 // disk-I/O pool; the io_uring build uses none of it. Tests use the rest.
@@ -192,7 +198,7 @@ use std::time::{Duration, Instant};
 
 use crate::RegionId;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "contract-suite"))]
 #[macro_use]
 pub(crate) mod contract;
 #[cfg(test)]
@@ -242,6 +248,15 @@ pub(crate) enum Op<F> {
     /// Completing does not consume the socket's pending error; a following
     /// `Recv` reports it after any bytes received before the error.
     Hangup { fd: F },
+    /// Complete with 0 once the peer of a stream socket has finished or
+    /// reset its side, or the socket has an error, whether or not bytes are
+    /// waiting ahead of the end; or with a negated errno. It consumes no
+    /// bytes and no pending error. Unlike [`Op::Hangup`], bytes that arrive
+    /// before the end do not complete it, so the driver learns of a FIN that
+    /// arrives behind bytes nobody has read. On neither side of contract 3;
+    /// a descriptor has at most one in flight. Only with
+    /// [`Caps::READ_CLOSED`].
+    ReadClosed { fd: F },
     /// Connect a socket registered unconnected. Result: 0 or a negated errno
     /// such as `-ECONNREFUSED`.
     Connect {
@@ -323,6 +338,7 @@ impl<F: Copy> Op<F> {
             | Op::SendV { fd, .. }
             | Op::Writable { fd }
             | Op::Hangup { fd }
+            | Op::ReadClosed { fd }
             | Op::Connect { fd, .. }
             | Op::ShutdownWrite { fd }
             | Op::Close { fd, .. }
@@ -371,9 +387,10 @@ pub(crate) const F_WAITED: u32 = 1 << 3;
 /// length. The final completion follows (contract 4).
 pub(crate) const F_PROGRESS: u32 = 1 << 4;
 
-/// The longest `Read` or `Write`: Linux's `MAX_RW_COUNT`, the most one
-/// `read(2)` or `write(2)` transfers, and the longest Ringkern's ring
-/// accepts. The driver sends a longer transfer to the disk-I/O pool.
+/// The longest `Read` or `Write`: the most one `read(2)` or `write(2)`
+/// transfers on Linux (0x7ffff000 bytes, as read(2) documents), and the
+/// longest Ringkern's ring accepts. The driver sends a longer transfer to the
+/// disk-I/O pool.
 #[cfg_attr(has_io_uring, allow(dead_code, reason = "read only by the mio driver"))]
 pub(crate) const FILE_OP_MAX_LEN: u32 = 0x7fff_f000;
 
@@ -415,6 +432,14 @@ impl Caps {
         allow(dead_code, reason = "read only by the portable driver")
     )]
     pub(crate) const DEFER_RECV_ARM: Caps = Caps(1 << 4);
+    /// The backend implements [`Op::ReadClosed`]. Without it the driver
+    /// learns of a peer's FIN behind unread bytes only when a `Recv` reaches
+    /// it.
+    #[cfg_attr(
+        has_io_uring,
+        allow(dead_code, reason = "read only by the portable driver")
+    )]
+    pub(crate) const READ_CLOSED: Caps = Caps(1 << 5);
 
     #[inline]
     pub(crate) const fn union(self, other: Caps) -> Caps {

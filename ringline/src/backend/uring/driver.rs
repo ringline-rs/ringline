@@ -75,8 +75,9 @@ pub(crate) struct UdpSocketState {
     #[allow(dead_code)] // stored for diagnostics
     pub local_addr: SocketAddr,
     /// If `Some`, the socket has been `connect(2)`ed to this peer at setup
-    /// time and the runtime uses the lighter `RecvUdp`/`SendUdp` opcodes
-    /// instead of `RecvMsgUdp`/`SendMsgUdp`.
+    /// time, and a send to the peer without GSO segmentation uses the lighter
+    /// `SendUdp` opcode instead of `SendMsgUdp`. Receives use `RecvMsgUdp`
+    /// either way.
     pub connected_peer: Option<SocketAddr>,
     /// `msghdr` template used by `IORING_OP_RECVMSG_MULTISHOT`. The kernel
     /// reads its `msg_namelen`/`msg_controllen`/etc. to decide how to carve
@@ -122,8 +123,7 @@ impl UdpSocketState {
 /// The largest UDP payload a single datagram, or the whole of a GSO send, can
 /// carry: the 16-bit length of an IPv4 packet less its 20-byte header and the
 /// 8-byte UDP header, or of an IPv6 payload less the UDP header. The kernel
-/// fails a longer send with `EMSGSIZE` (`udp_sendmsg`, `__ip_append_data`,
-/// `__ip6_append_data`).
+/// fails a longer send with `EMSGSIZE` (send(2)).
 pub(crate) fn udp_max_payload(peer: &SocketAddr) -> usize {
     match peer {
         SocketAddr::V4(_) => 65_535 - 20 - 8,
@@ -271,10 +271,9 @@ impl Driver {
         let generation = cs.generation;
         // After a receive that left the socket empty, the next one would
         // usually find it empty too: POLL_FIRST skips that attempt. A
-        // Unix-domain connection always receives first: af_unix reports no
-        // `msg_inq` before Linux 6.17, so on 6.12 `IORING_CQE_F_SOCK_NONEMPTY`
-        // is never set, which would make every receive poll first, and on
-        // 6.1 the flag comes from a field io_uring does not initialise.
+        // Unix-domain connection always receives first:
+        // `docs/recv-direct-design.md` says why `SOCK_NONEMPTY` cannot be
+        // relied on for one.
         let poll_first = cs.recv_direct_drained
             && !matches!(cs.peer_addr, Some(crate::connection::PeerAddr::Unix(_)));
         let (buf, ptr, len, held, known) = if tls {
@@ -542,10 +541,15 @@ impl Driver {
     }
 
     /// Whether a TLS connection's receive that completed should be re-armed
-    /// at once: during the handshake and after its hangup poll has completed.
-    /// Otherwise its next parked read arms the receive, so a task that does
-    /// not read stops its peer. False for a connection with no TLS state,
-    /// such as one whose completion closed it.
+    /// at once: during the handshake, and once its hangup poll has completed
+    /// (the peer's FIN, a reset or a socket error has arrived), until the
+    /// receive reads the end. Before the hangup an established connection's
+    /// next parked read arms the receive, as on a plaintext connection, so
+    /// nothing is decrypted that no task asked for and a task that does not
+    /// read stops its peer. After it the receive reads to the end with no
+    /// reader, so `peer_closed` turns true while the connection is idle
+    /// (RINGLINE-57). False for a connection with no TLS state, such as one
+    /// whose completion closed it.
     pub(crate) fn rearms_after_completion(&self, conn_index: u32) -> bool {
         let tls = self.tls_table.as_ref().is_some_and(|t| t.has(conn_index));
         if !tls {
@@ -756,6 +760,17 @@ pub(crate) struct Driver {
     /// refused, once the slab is over half used. See
     /// `ConfigBuilder::zero_copy_hold_cap`.
     pub(crate) zero_copy_hold_cap: usize,
+    /// The smallest coalesced run of TLS ciphertext sent as `SENDMSG_ZC`; 0
+    /// when off. `ConfigBuilder::tls_send_zc_threshold` (RINGLINE-62).
+    pub(crate) tls_send_zc_threshold: u32,
+    /// What limits the pool slots zero-copy runs hold.
+    /// `ConfigBuilder::tls_send_zc_pool_limit` (RINGLINE-65).
+    pub(crate) tls_send_zc_pool_limit: crate::config::TlsSendZcPoolLimit,
+    /// The registered buffer that holds the send pool, when TLS zero-copy
+    /// runs name it (`ConfigBuilder::tls_send_zc_registered`, RINGLINE-64):
+    /// the pool is registered and the probe passed a fixed `SENDMSG_ZC` for
+    /// a region of its kind. `None` sends runs from plain iovecs.
+    pub(crate) tls_zc_fixed_buf: Option<u16>,
     /// Per-connection: a `forward_recv_buf` of the whole accumulator has
     /// queued a send.
     pub(crate) forwards_recv_buf: Vec<bool>,
@@ -833,6 +848,11 @@ pub(crate) struct Driver {
     pub(crate) tls_table: Option<crate::tls::TlsTable>,
     /// Pre-allocated sockaddr storage for outbound connect SQEs.
     pub(crate) connect_addrs: Vec<libc::sockaddr_storage>,
+    /// The length of each `connect_addrs` entry, set with it when the first
+    /// Connect is pushed. `retry_connects` pushes the same address and length
+    /// again: an abstract Unix name cannot be rebuilt from the connection's
+    /// `peer_addr`.
+    pub(crate) connect_addr_lens: Vec<libc::socklen_t>,
     /// Deadlines of outbound connects with a timeout.
     pub(crate) connect_deadlines: crate::backend::uring::connect_deadlines::ConnectDeadlines,
     /// Connect cancels for connects whose timeout fired, which the SQ had no
@@ -932,6 +952,11 @@ pub(crate) struct Driver {
     /// never read; it only has to stay valid while a peek is in flight, which
     /// a buffer the driver owns does.
     pub(crate) hangup_peek_buf: Box<[u8; 1]>,
+    /// Destination of every `CloseDrain` receive (`submit_committed_close`),
+    /// `CLOSE_DRAIN_BYTES` long. Never read, so concurrent drains share it;
+    /// each completes without waiting (`MSG_DONTWAIT`), and the driver owns
+    /// it past every one.
+    pub(crate) close_drain_buf: Box<[u8]>,
     /// `(conn_index, generation)` of direct connections that need another
     /// hangup peek once their bytes are read
     /// (`ConnectionState::hangup_recheck`). A connection goes on it when:
@@ -1176,8 +1201,74 @@ impl Driver {
         config.validate()?;
         let mut ring = Ring::setup(config)?;
 
-        let fixed_buffers =
+        let mut fixed_buffers =
             FixedBufferRegistry::new(&config.registered_regions, config.max_registered_regions);
+
+        // With `tls_send_zc_registered` in effect (launch turned it off unless
+        // the probe passed a fixed `SENDMSG_ZC` for the pool's kind of
+        // memory), the pool takes one registered buffer past the regions'
+        // slots (RINGLINE-64). On base pages it is advised `MADV_NOHUGEPAGE`
+        // before anything touches it; on huge pages it is mapped 2 MiB-aligned,
+        // advised `MADV_HUGEPAGE` and prefaulted. Registered only if smaps then
+        // shows it in the kind of memory the probe passed.
+        let mut tls_zc_fixed_buf = None;
+        let mut send_copy_pool;
+        if config.registers_send_pool() {
+            let huge = config.tls_send_zc_pool_huge_pages;
+            send_copy_pool = if huge {
+                SendCopyPool::new_huge(config.send_copy_count, config.send_copy_slot_size)
+            } else {
+                SendCopyPool::new(config.send_copy_count, config.send_copy_slot_size)
+            };
+            let mut region = send_copy_pool.registration_region(huge);
+            if huge || config.prefault_buffers {
+                send_copy_pool.prefault();
+            }
+            let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap_or_default();
+            region.base_pages =
+                crate::backend::uring::fixed_send::in_base_pages_by(&smaps, &region);
+            let anon_huge_kib =
+                crate::smaps::anon_huge_kib_in(&smaps, region.ptr() as usize, region.len());
+            let modes = crate::backend::uring::fixed_send::allowed().for_region(region.base_pages);
+            let names = if !modes.multi {
+                format!(
+                    "no: the probe did not pass a fixed SENDMSG_ZC for {} ({}); the pool is not \
+                     registered and runs are sent from plain iovecs",
+                    if region.base_pages {
+                        "base pages"
+                    } else {
+                        "memory not in base pages"
+                    },
+                    crate::backend::uring::fixed_send::describe(
+                        &crate::backend::uring::fixed_send::probe_once()
+                            .for_region(region.base_pages)
+                    )
+                )
+            } else {
+                let slot = fixed_buffers.push_send_pool(&region);
+                tls_zc_fixed_buf = Some(slot);
+                format!("yes, registered buffer {slot}")
+            };
+            let line = format!(
+                "send pool for TLS zero-copy runs: {} bytes, {} requested, base_pages={}, \
+                 AnonHugePages={anon_huge_kib} kB; runs name the pool: {names}",
+                region.len(),
+                if huge { "huge pages" } else { "base pages" },
+                region.base_pages,
+            );
+            if modes.multi {
+                log::info!("{line}");
+            } else {
+                log::warn!("{line}");
+            }
+        } else {
+            send_copy_pool = SendCopyPool::new(config.send_copy_count, config.send_copy_slot_size);
+            if config.prefault_buffers {
+                send_copy_pool.prefault();
+            } else {
+                send_copy_pool.no_huge_pages();
+            }
+        }
 
         let udp_count = config.udp_bind.len() as u32;
         let udp_provided_bufs = (0..udp_count)
@@ -1204,13 +1295,6 @@ impl Driver {
         }
 
         let connections = ConnectionTable::new(config.max_connections);
-        let mut send_copy_pool =
-            SendCopyPool::new(config.send_copy_count, config.send_copy_slot_size);
-        if config.prefault_buffers {
-            send_copy_pool.prefault();
-        } else {
-            send_copy_pool.no_huge_pages();
-        }
         if config.send_admission_order.lets_pass() {
             send_copy_pool.track_passing();
         }
@@ -1260,6 +1344,8 @@ impl Driver {
             std::mem::zeroed()
         });
 
+        let connect_addr_lens = vec![0; config.max_connections as usize];
+
         let mut send_queues = Vec::with_capacity(config.max_connections as usize);
         for _ in 0..config.max_connections {
             send_queues.push(ConnSendState::new());
@@ -1296,6 +1382,9 @@ impl Driver {
             forward_zc_held: vec![None; config.max_connections as usize],
             forward_hold_cap: config.forward_hold_cap,
             zero_copy_hold_cap: config.zero_copy_hold_cap,
+            tls_send_zc_threshold: config.tls_send_zc_threshold,
+            tls_send_zc_pool_limit: config.tls_send_zc_pool_limit,
+            tls_zc_fixed_buf,
             forwards_recv_buf: vec![false; config.max_connections as usize],
             forward_recv_held: vec![false; config.max_connections as usize],
             forward_recv_held_conns: Vec::new(),
@@ -1332,6 +1421,7 @@ impl Driver {
             shutdown_local: false,
             tls_table,
             connect_addrs,
+            connect_addr_lens,
             connect_deadlines: crate::backend::uring::connect_deadlines::ConnectDeadlines::new(),
             pending_connect_cancels: Vec::new(),
             connect_retries: Vec::new(),
@@ -1356,6 +1446,7 @@ impl Driver {
             direct_recvs: Vec::new(),
             direct_recv_free: Vec::new(),
             hangup_peek_buf: Box::new([0]),
+            close_drain_buf: vec![0; crate::backend::CLOSE_DRAIN_BYTES].into_boxed_slice(),
             hangup_rechecks: Vec::new(),
             hangup_poll_retries: Vec::new(),
             hangup_rearms: Vec::new(),
@@ -1439,27 +1530,20 @@ impl Driver {
             region_rx,
         };
 
-        // Arm multishot recv for each UDP socket against the UDP buffer
+        // Arm multishot recvmsg for each UDP socket against its buffer
         // group. One SQE per socket stays live in the kernel and fans out a
-        // CQE per datagram until the socket's buffer ring is exhausted. Connected
-        // sockets use the lighter `RecvUdp` opcode (no recvmsg metadata);
-        // unconnected sockets use `RecvMsgUdp` so the kernel returns the
-        // peer address in each CQE buffer.
+        // CQE per datagram until the socket's buffer ring is exhausted.
+        // Connected sockets use `RecvMsgUdp` too: a plain multishot `RECV`
+        // carries no `UDP_GRO` control message and no `MSG_TRUNC` flag, and
+        // completes an empty datagram with 0, which ends the multishot (F9).
         for udp_idx in 0..driver.udp_sockets.len() {
             let udp_bgid = driver.udp_provided_bufs[udp_idx].bgid();
             let fd_index = driver.udp_sockets[udp_idx].fd_index;
-            let result = if driver.udp_sockets[udp_idx].connected_peer.is_some() {
-                let ud = UserData::encode(OpTag::RecvUdp, udp_idx as u32, 0);
-                driver
-                    .ring
-                    .submit_multishot_recv_udp(fd_index, udp_bgid, ud)
-            } else {
-                let ud = UserData::encode(OpTag::RecvMsgUdp, udp_idx as u32, 0);
-                let msghdr_ptr = &*driver.udp_sockets[udp_idx].recv_msghdr as *const libc::msghdr;
-                driver
-                    .ring
-                    .submit_recvmsg_multishot(fd_index, msghdr_ptr, udp_bgid, ud)
-            };
+            let ud = UserData::encode(OpTag::RecvMsgUdp, udp_idx as u32, 0);
+            let msghdr_ptr = &*driver.udp_sockets[udp_idx].recv_msghdr as *const libc::msghdr;
+            let result = driver
+                .ring
+                .submit_recvmsg_multishot(fd_index, msghdr_ptr, udp_bgid, ud);
             result.map_err(|e| {
                 crate::error::Error::RingSetup(format!(
                     "failed to submit initial UDP multishot recv: {e}"
@@ -1513,9 +1597,13 @@ impl Driver {
             fixed_buffers: &mut self.fixed_buffers,
             send_slab: &mut self.send_slab,
             connect_addrs: &mut self.connect_addrs,
+            connect_addr_lens: &mut self.connect_addr_lens,
             send_zc_threshold: self.send_zc_threshold,
             fixed_buffer_sends,
             zero_copy_hold_cap: self.zero_copy_hold_cap,
+            tls_send_zc_threshold: self.tls_send_zc_threshold,
+            tls_send_zc_pool_limit: self.tls_send_zc_pool_limit,
+            tls_zc_fixed_buf: self.tls_zc_fixed_buf,
             connect_deadlines: &mut self.connect_deadlines,
             connect_retries: &mut self.connect_retries,
             close_notify_armed: &mut self.close_notify_armed,
@@ -2122,7 +2210,31 @@ impl Driver {
             self.send_queues[conn_index as usize].disconnect = Disconnect::None;
             return Ok(());
         }
+        if self.close_drains(conn_index) {
+            let buf = self.close_drain_buf.as_mut_ptr();
+            let len = self.close_drain_buf.len() as u32;
+            // SAFETY: `close_drain_buf` is the driver's and never read; the
+            // receive completes without waiting.
+            return unsafe {
+                self.ring
+                    .submit_close_draining(conn_index, generation, lead, buf, len)
+            };
+        }
         self.ring.submit_close(conn_index, generation, lead)
+    }
+
+    /// Whether `conn_index`'s `Close` goes behind a `CloseDrain` receive
+    /// (`Ring::submit_close_draining`): an established TLS connection whose
+    /// read half is open. Until the peer's FIN arrives a TLS connection
+    /// receives only for a parked read, so records, a close_notify, tickets
+    /// or a KeyUpdate can be queued unread when its task returns
+    /// (RINGLINE-57). An `abort` closes
+    /// through `submit_abort_close`, whose reset discards them anyway.
+    fn close_drains(&self, conn_index: u32) -> bool {
+        self.tls_table.as_ref().is_some_and(|t| t.has(conn_index))
+            && self.connections.get(conn_index).is_some_and(|c| {
+                c.established && matches!(c.read, crate::connection::ReadHalf::Open)
+            })
     }
 
     /// `abort`: close `conn_index` now, failing its queued sends and
@@ -2190,10 +2302,7 @@ impl Driver {
         }
         self.fail_send_ids(settles, had_queue);
         self.disarm_close_notify_deadline(conn_index);
-        let tcp = !self
-            .connections
-            .get(conn_index)
-            .is_some_and(|c| matches!(c.peer_addr, Some(crate::connection::PeerAddr::Unix(_))));
+        let tcp = !self.conn_peer_is_unix(conn_index);
         let state = &mut self.send_queues[ci];
         if state.shutdown_inflight {
             // An open connection has no close pending yet; the `Shutdown`'s
@@ -2333,6 +2442,12 @@ impl Driver {
         state.queue.is_empty() && !state.in_flight && !state.room_waited
     }
 
+    /// Whether the connection is Unix-domain. The kernel refuses `SENDMSG_ZC`
+    /// on a Unix socket with `EOPNOTSUPP` (#829).
+    pub(crate) fn conn_peer_is_unix(&self, conn_index: u32) -> bool {
+        conn_is_unix(self.connections.get(conn_index))
+    }
+
     /// [`submit_next_queued`](Self::submit_next_queued) without clearing the
     /// finished send's wait state, for `drain_send_retries`, which re-pushes
     /// a parked head and has no finished send.
@@ -2340,6 +2455,15 @@ impl Driver {
         let ci = conn_index as usize;
 
         let generation = self.connections.generation(conn_index);
+        let zc_min = tls_zc_min(
+            self.tls_send_zc_threshold,
+            self.tls_table.as_ref().is_some_and(|t| t.has(conn_index)),
+            self.conn_peer_is_unix(conn_index),
+            || {
+                self.send_slab
+                    .zero_copy_over_cap(conn_index, generation, self.zero_copy_hold_cap)
+            },
+        );
         if let Some(pushed) = submit_coalesced_run(
             RunParts {
                 ring: &mut self.ring,
@@ -2347,6 +2471,9 @@ impl Driver {
                 send_copy_pool: &mut self.send_copy_pool,
                 send_queues: &mut self.send_queues,
                 pending_send_retries: &mut self.pending_send_retries,
+                zc_min,
+                zc_pool_limit: self.tls_send_zc_pool_limit,
+                zc_fixed_buf: self.tls_zc_fixed_buf,
             },
             conn_index,
             generation,
@@ -2786,8 +2913,7 @@ impl Driver {
         slab_idx: u16,
     ) {
         if slab_idx != u16::MAX {
-            let ps = send_slab.release(slab_idx);
-            if ps != u16::MAX {
+            for ps in send_slab.release(slab_idx) {
                 send_copy_pool.release(ps);
             }
         } else if pool_slot != u16::MAX {
@@ -2893,8 +3019,8 @@ impl Driver {
         }
 
         // If a peer was supplied, connect(2) the socket before registering
-        // the fd. The kernel will filter incoming datagrams to this peer and
-        // we can use the lighter Recv/Send opcodes for this socket.
+        // the fd. The kernel filters incoming datagrams to this peer, and a
+        // send to it without GSO uses `SendUdp` (`use_send_fast_path`).
         if let Some(peer) = connect_peer {
             let mut peer_storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
             let peer_len = crate::backend::socket_addr_to_sockaddr(peer, &mut peer_storage);
@@ -3185,8 +3311,8 @@ impl Driver {
 
     /// Handle the end of a socket's UDP multishot. `ENOBUFS` waits for a buffer,
     /// because a re-arm on an empty ring returns `ENOBUFS` at once. `ECANCELED`
-    /// is a quiet teardown during shutdown. An errno of 0 is a connected
-    /// socket's zero-length datagram and re-arms at once. Any other errno goes
+    /// is a quiet teardown during shutdown. An errno of 0, which a multishot
+    /// `recvmsg` does not produce on mainline, re-arms at once. Any other errno goes
     /// through [`udp_drain_action`], as the mio backend's receive errors do: a
     /// one-shot ICMP errno or `EINTR` re-arms at once, since datagrams may be
     /// queued behind it, and anything else, or an end that follows
@@ -3197,9 +3323,9 @@ impl Driver {
     pub(crate) fn on_udp_recv_ended(&mut self, udp_index: u32, errno: i32) {
         match errno {
             libc::ECANCELED => {}
-            // A connected socket's multishot `RECV` ends with a result of 0
-            // on a zero-length datagram. `handle_recv_udp` has already queued
-            // that datagram; this re-arms the receive.
+            // A multishot `recvmsg` completes even an empty datagram with the
+            // header length added (`handle_recv_msg_udp`), so a 0 is not
+            // expected. It carries no error, so re-arm at once.
             0 => {
                 if let Some(sock) = self.udp_sockets.get_mut(udp_index as usize) {
                     sock.recv_errors = 0;
@@ -3310,15 +3436,11 @@ impl Driver {
         self.udp_sockets[idx].recv_msghdr.msg_namelen =
             std::mem::size_of::<libc::sockaddr_storage>() as u32;
         let fd_index = self.udp_sockets[idx].fd_index;
-        let result = if self.udp_sockets[idx].connected_peer.is_some() {
-            let ud = UserData::encode(OpTag::RecvUdp, udp_index, 0);
-            self.ring.submit_multishot_recv_udp(fd_index, bgid, ud)
-        } else {
-            let ud = UserData::encode(OpTag::RecvMsgUdp, udp_index, 0);
-            let msghdr_ptr = &*self.udp_sockets[idx].recv_msghdr as *const libc::msghdr;
-            self.ring
-                .submit_recvmsg_multishot(fd_index, msghdr_ptr, bgid, ud)
-        };
+        let ud = UserData::encode(OpTag::RecvMsgUdp, udp_index, 0);
+        let msghdr_ptr = &*self.udp_sockets[idx].recv_msghdr as *const libc::msghdr;
+        let result = self
+            .ring
+            .submit_recvmsg_multishot(fd_index, msghdr_ptr, bgid, ud);
         // A refused push is counted in `ring::SQE_SUBMIT_FAILURES` by the
         // engine.
         if result.is_err() {
@@ -3387,8 +3509,7 @@ impl Driver {
         }
         self.send_slab.mark_awaiting_notifications(slab_idx);
         if self.send_slab.should_release(slab_idx) {
-            let pool_slot = self.send_slab.release(slab_idx);
-            if pool_slot != u16::MAX {
+            for pool_slot in self.send_slab.release(slab_idx) {
                 self.send_copy_pool.release(pool_slot);
             }
         }
@@ -3409,16 +3530,9 @@ impl Driver {
                 )),
             ));
         }
-        let mut slots = [u16::MAX; crate::buffer::send_slab::MAX_IOVECS];
-        let mut n = 0;
-        for &slot in self.send_slab.coalesced_pool_slots(slab_idx) {
-            slots[n] = slot;
-            n += 1;
-        }
-        for &slot in &slots[..n] {
+        for slot in self.send_slab.release(slab_idx) {
             self.send_copy_pool.release(slot);
         }
-        self.send_slab.release(slab_idx);
     }
 
     /// Handle one completion in `run_shutdown`.
@@ -3447,8 +3561,7 @@ impl Driver {
                 if cqueue::notif(flags) {
                     self.send_slab.dec_pending_notifs(slab_idx);
                     if self.send_slab.should_release(slab_idx) {
-                        let pool_slot = self.send_slab.release(slab_idx);
-                        if pool_slot != u16::MAX {
+                        for pool_slot in self.send_slab.release(slab_idx) {
                             self.send_copy_pool.release(pool_slot);
                         }
                     }
@@ -3461,8 +3574,7 @@ impl Driver {
                     }
                     self.send_slab.mark_awaiting_notifications(slab_idx);
                     if self.send_slab.should_release(slab_idx) {
-                        let pool_slot = self.send_slab.release(slab_idx);
-                        if pool_slot != u16::MAX {
+                        for pool_slot in self.send_slab.release(slab_idx) {
                             self.send_copy_pool.release(pool_slot);
                         }
                     }
@@ -3538,7 +3650,7 @@ impl Driver {
             OpTag::SendUdp | OpTag::SendMsgUdp => self.release_udp_send_at_shutdown(ud),
             // The datagram's provided buffer goes back with the ring, which
             // is unregistered below.
-            OpTag::RecvUdp | OpTag::RecvMsgUdp => self.note_udp_recv_cqe(ud.conn_index(), flags),
+            OpTag::RecvMsgUdp => self.note_udp_recv_cqe(ud.conn_index(), flags),
             // Merged accept: nothing will serve the connection. Without
             // `IORING_CQE_F_MORE` the accept has ended; nothing re-arms it at
             // shutdown.
@@ -3994,10 +4106,88 @@ pub(crate) struct RunParts<'a> {
     pub(crate) send_copy_pool: &'a mut crate::buffer::send_copy::SendCopyPool,
     pub(crate) send_queues: &'a mut [crate::handler::ConnSendState],
     pub(crate) pending_send_retries: &'a mut Vec<(u32, u32)>,
+    /// The smallest run sent as `SENDMSG_ZC` on this connection; 0 sends
+    /// every run with a copying `sendmsg`. From [`tls_zc_min`].
+    pub(crate) zc_min: u32,
+    /// What limits the pool slots zero-copy runs hold; a run the limit
+    /// refuses goes out copying ([`zc_pool_allows`]).
+    pub(crate) zc_pool_limit: crate::config::TlsSendZcPoolLimit,
+    /// The registered buffer holding the send pool, which a zero-copy run
+    /// names (`Driver::tls_zc_fixed_buf`); `None` sends it from plain iovecs.
+    pub(crate) zc_fixed_buf: Option<u16>,
+}
+
+/// Whether a connection's peer is a Unix-domain socket. The one test every
+/// path that picks `SENDMSG_ZC` uses.
+pub(crate) fn conn_is_unix(c: Option<&crate::connection::ConnectionState>) -> bool {
+    c.is_some_and(|c| matches!(c.peer_addr, Some(crate::connection::PeerAddr::Unix(_))))
+}
+
+/// The `zc_min` of a run on a connection (`RunParts::zc_min`): the TLS
+/// zero-copy threshold for a TLS connection that is not Unix-domain and is
+/// not at `zero_copy_hold_cap`, and 0 otherwise. A Unix socket refuses
+/// `SENDMSG_ZC` (#829). At the cap a run goes out as a copying `sendmsg`,
+/// whose entry is released at its CQE, since the ciphertext is already in
+/// the pool and nothing needs refusing. A run that passes this still goes
+/// out copying when the pool limit refuses it ([`zc_pool_allows`]).
+pub(crate) fn tls_zc_min(
+    threshold: u32,
+    is_tls: bool,
+    is_unix: bool,
+    over_cap: impl FnOnce() -> bool,
+) -> u32 {
+    if threshold == 0 || !is_tls || is_unix || over_cap() {
+        0
+    } else {
+        threshold
+    }
+}
+
+/// Whether a run of `run_slots` pool slots that qualifies for zero-copy may
+/// go out as `SENDMSG_ZC` under `limit`, so that zero-copy runs awaiting
+/// notifications cannot take the pool from the worker's other sends.
+/// [`PoolUsed`](crate::config::TlsSendZcPoolLimit::PoolUsed): fewer than
+/// half the pool's slots are free (RINGLINE-62).
+/// [`ZeroCopyHeld`](crate::config::TlsSendZcPoolLimit::ZeroCopyHeld): the
+/// slots zero-copy runs hold, with this run's, would exceed half the pool
+/// (RINGLINE-65). Counts the check in `ringline/tls_zc_pool`.
+pub(crate) fn zc_pool_allows(
+    limit: crate::config::TlsSendZcPoolLimit,
+    pool: &crate::buffer::send_copy::SendCopyPool,
+    slab: &crate::buffer::send_slab::InFlightSendSlab,
+    run_slots: usize,
+) -> bool {
+    use crate::config::TlsSendZcPoolLimit;
+    use crate::metrics::{TLS_ZC_POOL, tls_zc_pool as m};
+    let allowed = match limit {
+        TlsSendZcPoolLimit::PoolUsed => !pool.over_half_used(),
+        TlsSendZcPoolLimit::ZeroCopyHeld => (slab.zc_slots() + run_slots) * 2 <= pool.slot_count(),
+    };
+    let used = (pool.slot_count() - pool.free_count()) as u64;
+    let zc = slab.zc_slots() as u64;
+    let notif = slab.zc_notif_slots() as u64;
+    let copy = slab.copy_slots() as u64;
+    TLS_ZC_POOL.increment(m::CHECKED);
+    TLS_ZC_POOL.add(m::USED_AT_CHECK, used);
+    TLS_ZC_POOL.add(m::ZC_AT_CHECK, zc);
+    TLS_ZC_POOL.add(m::ZC_NOTIF_AT_CHECK, notif);
+    TLS_ZC_POOL.add(m::COPY_RUN_AT_CHECK, copy);
+    if !allowed {
+        TLS_ZC_POOL.increment(m::REFUSED);
+        TLS_ZC_POOL.add(m::USED_AT_REFUSAL, used);
+        TLS_ZC_POOL.add(m::ZC_AT_REFUSAL, zc);
+        TLS_ZC_POOL.add(m::ZC_NOTIF_AT_REFUSAL, notif);
+        TLS_ZC_POOL.add(m::COPY_RUN_AT_REFUSAL, copy);
+        TLS_ZC_POOL.add(m::RESERVED_AT_REFUSAL, pool.reserved() as u64);
+    }
+    allowed
 }
 
 /// Submit the run of consecutive copy sends at the head of `conn_index`'s
-/// send queue as one `sendmsg`. Returns `None` when the head is not a run
+/// send queue as one `sendmsg`, or as one `SENDMSG_ZC` when the run holds
+/// at least `p.zc_min` bytes and `zc_min` is not 0. The zero-copy form is
+/// tagged `SendMsgZc` and its entry, with the run's pool slots, is released
+/// once its notifications land (`handle_send_msg_zc`). Returns `None` when the head is not a run
 /// of at least two or the send slab is full, with nothing changed, and the
 /// caller submits the head alone. Returns `Some(true)` when the run was
 /// pushed and popped off the queue, and `Some(false)` when the SQ was full:
@@ -4086,11 +4276,35 @@ pub(crate) fn submit_coalesced_run(
                 .flatten()
                 .map(|&(_, id, logical_len, end)| (id, logical_len, end)),
         ) {
-            match p
-                .ring
-                .submit_send_msg_coalesced(conn_index, msg_ptr, slab_idx)
-            {
+            let zero_copy = p.zc_min != 0
+                && total >= p.zc_min
+                && zc_pool_allows(p.zc_pool_limit, p.send_copy_pool, p.send_slab, n);
+            let pushed = if zero_copy {
+                match p.zc_fixed_buf {
+                    // Every iovec is a pool slot, inside the pool's buffer, so
+                    // the kernel takes the pages from the registration. The
+                    // entry records the buffer so a short send's rest is
+                    // resent naming it (`resubmit_send`).
+                    Some(buf_index) => {
+                        p.send_slab.set_fixed_buf(slab_idx, buf_index);
+                        p.ring
+                            .submit_send_msg_zc_fixed(conn_index, msg_ptr, buf_index, slab_idx)
+                    }
+                    None => p.ring.submit_send_msg_zc(conn_index, msg_ptr, slab_idx),
+                }
+            } else {
+                p.ring
+                    .submit_send_msg_coalesced(conn_index, msg_ptr, slab_idx)
+            };
+            match pushed {
                 Ok(()) => {
+                    p.send_slab.note_run_pushed(slab_idx, zero_copy);
+                    if zero_copy {
+                        crate::metrics::RING.increment(crate::metrics::ring::TLS_SEND_ZC);
+                        if p.zc_fixed_buf.is_some() {
+                            crate::metrics::RING.increment(crate::metrics::ring::TLS_SEND_ZC_FIXED);
+                        }
+                    }
                     // Pushed: the slab entry now owns the run's pool
                     // slots (released by the coalesced completion).
                     for _ in 0..n {
@@ -4110,7 +4324,8 @@ pub(crate) fn submit_coalesced_run(
                     // for the same reason — the retry re-lifts it, and
                     // if teardown gets there first the slot is what
                     // teardown reads.
-                    p.send_slab.release(slab_idx);
+                    // The queued `BuiltSend`s still own the slots.
+                    let _queued = p.send_slab.release(slab_idx);
                     restore(p.send_copy_pool);
                     p.send_queues[ci].parked = true;
                     p.pending_send_retries.push((conn_index, generation));

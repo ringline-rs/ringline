@@ -1,0 +1,65 @@
+# The io_uring gate for RINGLINE-66: the 16384-slot sparse buffer table limit
+# and the `max_registered_regions` validation, on a source tarball staged on
+# the context as {src}, in an ephemeral VM. Run on `debian-13-7.3-mainline`
+# and on the Debian 6.12 image.
+#
+#   git archive --prefix=src/ -o src.tgz HEAD
+#   systemslab artifact upload src.tgz --name <name> --context <ctx>
+#   systemslab submit experiments/max-registered-regions-verify.toml --context <ctx> -p src=<name> -p image=<image>
+name = "ringline max_registered_regions verify ({src}, {image})"
+
+[params]
+src = "ringline-src.tgz"
+image = "debian-13-7.3-mainline"
+
+[[jobs]]
+name = "verify"
+tags = ["validation"]
+
+[[jobs.steps]]
+uses = "systemslab/download-artifact"
+[jobs.steps.with]
+name = "{src}"
+path = "src.tgz"
+
+[[jobs.steps]]
+uses = "anvil-vm"
+[jobs.steps.with]
+shape = "z4.c"
+image = "{image}"
+memory_gib = 16
+gpu = false
+payload_timeout = 7200
+inputs = [{ src = "src.tgz", dest = "/home/anvil" }]
+artifacts = ["/home/anvil/test.out"]
+upload = true
+payload = '''
+set -uo pipefail
+cd /home/anvil
+sudo prlimit --pid $$ --memlock=unlimited:unlimited || true
+mutate() {
+  # mutate NAME FILE FROM TO: replace FROM by TO once in FILE, run the lib
+  # tests for the setting, restore FILE, report the exit code.
+  local name=$1 file=$2
+  cp "$file" /tmp/orig
+  FROM="$3" TO="$4" python3 -c 'import os,sys; p=sys.argv[1]; s=open(p).read(); f=os.environ["FROM"]; assert s.count(f)==1, "mutation anchor"; open(p,"w").write(s.replace(f,os.environ["TO"]))' "$file" || { echo "mutation_$name=anchor"; return; }
+  cargo test --locked -q -p ringline --lib max_registered_regions_is_bounded > /home/anvil/mut-$name.out 2>&1
+  local rc=$?
+  grep -E '^test result|panicked' /home/anvil/mut-$name.out | head -5
+  cp /tmp/orig "$file"
+  echo "mutation_$name=$rc"
+}
+{
+  uname -srm; rustc -V
+  tar xzf src.tgz && cd src
+  ulimit -Sn 65536; echo "nofile_soft=$(ulimit -Sn) memlock=$(ulimit -l)"
+  cargo clippy --locked --all-targets -- -D warnings; echo "gate_clippy_uring=$?"
+  cargo test --locked -p ringline --lib > /home/anvil/test.out 2>&1; echo "gate_test_lib=$?"
+  grep -E 'sparse_buffer_table_limit|test result|FAILED|panicked' /home/anvil/test.out | head -20
+  cargo test --locked -p ringline --lib sparse_buffer_table_limit_is_16384 -- --nocapture 2>&1 | tail -6
+  C=ringline/src/config.rs
+  mutate bound16385 $C 'self.max_registered_regions > MAX_REGISTERED_BUFFERS {' 'self.max_registered_regions > 16385 {'
+  mutate boundmax $C 'self.max_registered_regions > MAX_REGISTERED_BUFFERS {' 'self.max_registered_regions > u16::MAX {'
+  mutate poolmax $C '&& self.max_registered_regions < MAX_REGISTERED_BUFFERS' '&& self.max_registered_regions < u16::MAX'
+} 2>&1 | tee /home/anvil/verify.log
+'''

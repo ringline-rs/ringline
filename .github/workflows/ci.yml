@@ -391,6 +391,7 @@ jobs:
       - run: cargo check -p ringline --target x86_64-unknown-hermit -Zbuild-std=std,panic_abort --config "patch.crates-io.linkme-impl.path='$LINKME_IMPL'"
       - run: cargo check -p ringline --target x86_64-unknown-hermit -Zbuild-std=std,panic_abort --features ringkern --config "patch.crates-io.linkme-impl.path='$LINKME_IMPL'"
       - run: cargo check -p ringline --target x86_64-unknown-hermit -Zbuild-std=std,panic_abort --features ringkern-backend --config "patch.crates-io.linkme-impl.path='$LINKME_IMPL'"
+      - run: cargo check -p ringline --target x86_64-unknown-hermit -Zbuild-std=std,panic_abort --features ringkern-backend,contract-suite --config "patch.crates-io.linkme-impl.path='$LINKME_IMPL'"
 
   test-tls-buffered:
     name: Test (tls-buffered)
@@ -429,10 +430,65 @@ jobs:
       - uses: taiki-e/install-action@cargo-nextest
       - run: |
           sudo prlimit --pid $$ --memlock=unlimited:unlimited
+          # Samples for the failure step below, every second: free memory,
+          # free blocks per order, memory PSI and the cgroup's memory.events.
+          cg=$(sed -n 's/^0:://p' /proc/self/cgroup)
+          ( set +e; while :; do
+              echo "$(date +%T.%N | cut -c1-12) $(grep -E '^(MemFree|MemAvailable|Cached):' /proc/meminfo | tr -s ' ' | tr '\n' ' ')"
+              tr -s ' ' < /proc/buddyinfo
+              echo "psi $(head -1 /proc/pressure/memory 2>/dev/null) events $(tr '\n' ' ' < "/sys/fs/cgroup$cg/memory.events" 2>/dev/null)"
+              sleep 1
+            done ) > "$RUNNER_TEMP/memsample.log" 2>&1 &
           test "$(cargo run --locked -q -p ringline-bench --bin bench-server -- --print-backend)" = portable-io_uring
+          # io_uring_setup at CQ 65536 failed with ENOMEM after a build, with page
+          # cache occupying the memory free 4 MiB blocks would come from. Each selection is
+          # built first, then the page cache is written back and dropped and
+          # memory compacted, so the tests start with those blocks free.
+          # Evidence: experiments/uring-backend-enomem-dropcache.toml.
+          free_blocks() {
+            sync
+            echo 3 | sudo tee /proc/sys/vm/drop_caches > /dev/null
+            echo 1 | sudo tee /proc/sys/vm/compact_memory > /dev/null
+            grep Normal /proc/buddyinfo || cat /proc/buddyinfo
+          }
+          cargo nextest run --locked --workspace --profile ci --no-run
+          free_blocks
           cargo nextest run --locked --workspace --profile ci
           cargo test --locked --workspace --doc
+          cargo nextest run --locked -p ringline --profile ci --no-run
+          free_blocks
           cargo nextest run --locked -p ringline --profile ci
+      # Resource state for an io_uring ENOMEM, as in Test, with the kernel,
+      # meminfo, buddyinfo and the cgroup's memory files. It also prints the
+      # samples the step above records while the builds and tests run: a reading
+      # taken here shows memory after the tests have exited.
+      - name: Resource state (on failure)
+        if: failure()
+        run: |
+          # Nothing here may be fatal: see the same step in Test.
+          set +e
+          echo "=== kernel ==="; uname -a
+          echo "=== limits of this step's shell (the test step raised memlock to unlimited) ==="; ulimit -a
+          echo "=== /proc/meminfo ==="; cat /proc/meminfo
+          echo "=== /proc/buddyinfo ==="; cat /proc/buddyinfo
+          echo "=== memory pressure (PSI) ==="; cat /proc/pressure/memory 2>/dev/null || echo "no PSI"
+          # The job's cgroup and each ancestor: a limit on any of them applies.
+          cg=$(sed -n 's/^0:://p' /proc/self/cgroup)
+          echo "=== cgroup $cg ==="
+          dirs=""; d="$cg"
+          while [ -n "$d" ] && [ "$d" != / ]; do dirs="$dirs /sys/fs/cgroup$d"; d=$(dirname "$d"); done
+          for d in $dirs /sys/fs/cgroup; do
+            for f in "$d"/memory.*; do
+              case "$f" in
+                */memory.stat|*/memory.numa_stat|*/memory.pressure|*/memory.events*|*/memory.max|*/memory.high|*/memory.low|*/memory.min|*/memory.current|*/memory.peak|*/memory.swap.*)
+                  [ -r "$f" ] && echo "--- $f ---" && cat "$f" ;;
+              esac
+            done
+          done
+          echo "=== kernel ring buffer ==="
+          (sudo dmesg | tail -60) 2>/dev/null || true
+          echo "=== samples taken during the tests ==="
+          cat "$RUNNER_TEMP/memsample.log" 2>/dev/null || echo "no samples"
 
   test-macos:
     name: Test (macOS)

@@ -1691,7 +1691,7 @@ dependencies = [
 
 [[package]]
 name = "ringline"
-version = "0.7.0-alpha.247"
+version = "0.7.0-alpha.267"
 dependencies = [
  "bytes",
  "criterion",
@@ -1721,6 +1721,7 @@ dependencies = [
  "bytes",
  "clap",
  "libc",
+ "log",
  "metriken",
  "rcgen",
  "ringline",
@@ -1836,7 +1837,9 @@ dependencies = [
  "itoa",
  "ketama",
  "memcache-proto",
+ "rcgen",
  "ringline",
+ "rustls-pki-types",
  "thiserror",
 ]
 

@@ -36,7 +36,29 @@ error, a write error or a TLS failure (`abort_connection`,
 `DriverCtx::close`), and worker exit.
 
 Read errors are unchanged: a reset or a socket error still sets
-`ReadHalf::Error`, reports to the reader and closes.
+`ReadHalf::Error`, reports to the reader and closes. The exception is an
+established TLS connection whose accumulator holds plaintext no task has
+read: the error ends the read half and the connection stays open, so the
+task reads the plaintext and then the error. A send that fails on that
+connection fails the sends and shuts the write half (`WriteHalf::Shutdown`,
+with no `shutdown(2)` issued), so later sends fail at once with `EPIPE`, and
+`is_alive()` is false. The connection closes when the task drops it. A
+reset that arrives after the receive has read the peer's end (its FIN, or a
+close_notify) is not a read error, since no receive is armed to see it: the
+next send reports it. On an established TLS connection whose accumulator
+holds plaintext no task has read, that send shuts the write half in the same
+way, sets `ConnectionState::failed_after_eof` so that `is_alive()` is false, and
+leaves the connection open; otherwise it closes the connection
+(`abort_connection`, RINGLINE-60). The reader gets the plaintext and then
+`0`, the end it already had, not the send's error. The read half had ended
+cleanly before the reset arrived, `eof_truncated()` keeps reporting how it
+ended, and the send that hit the reset has already returned its error, so
+reporting the reset to the reader as well would change a result the task may
+already have acted on (`peer_closed()` was true). `read` stays `Eof`, which is
+why `is_alive()` needs the separate flag. Under mio's poll selector (Hermit
+without `ringkern-backend`), which has no `ReadClosed`, nothing reads to a
+reset behind TLS records no task has read; a read or a send sees it, and a send
+that sees it first closes the connection with those records never decrypted.
 
 One FIN still closes: a FIN on a TLS connection whose handshake has not
 completed. No task holds the connection until then (an inbound connection's
@@ -76,17 +98,21 @@ a handler that wants the old behaviour returns when a read resolves `0`.
 - `with_data`, `with_bytes` and `with_data_result` resolve `0` once the
   read half is finished, as before; buffered bytes are delivered first.
   Nothing in the readers changes: `recv_finished()` already gates them.
-- `is_alive()` stays `!close_requested()`. It no longer turns false at the
-  peer's FIN, only when a close has been requested. Code that used it to
-  detect a departed peer checks `peer_closed()`.
+- `is_alive()` is `!close_requested()`, and also false once the read half has
+  ended with an error (which leaves the connection open only on TLS with unread
+  plaintext, above), or once a send has failed after the peer's end on TLS with
+  unread plaintext (`failed_after_eof`, above). It no longer turns false at the
+  peer's FIN. Code that used it to detect a departed peer checks
+  `peer_closed()`.
 - New: `Connection::peer_closed()`, `RecvHalf::peer_closed()` and
-  `SendHalf::peer_closed()`: the peer's FIN or close_notify has arrived, or
-  the read failed. True once a read would resolve `0` or an error without
-  parking, and while the slot is held by this connection; false before that
-  and outside the executor. After the end the runtime arms no receive for
-  the socket, so a reset that arrives then is seen by the next send, which
-  closes the
-  connection. `eof_truncated()` keeps its meaning (a FIN with no
+  `SendHalf::peer_closed()`: the peer's FIN or close_notify has arrived, or the
+  read failed. True once a read would resolve `0` or an error without parking,
+  and while the slot is held by this connection; false before that and outside
+  the executor. After the end the runtime arms no receive for the socket, so a
+  reset that arrives then is seen by the next send, which closes the
+  connection. On a TLS connection with unread plaintext, whether the read half
+  ended with an error or with the peer's end, that send shuts the write half
+  instead (above). `eof_truncated()` keeps its meaning (a FIN with no
   close_notify on TLS).
 - `recv_ready` resolves at the FIN, as before.
 - Sends after the FIN go to the wire. A peer that fully closed answers with
@@ -120,16 +146,16 @@ io_uring:
 5. The multishot `POLLOUT` poll (`docs/half-closed-send-wait-design.md`
    step 6) stays armed until the connection closes, as before. Before, a
    half-closed connection was always closing; now the poll can be armed for
-   the rest of the connection's life. A TCP socket wakes `POLLOUT` waiters
-   only after a send found no room (`tcp_check_space` runs `sk_write_space`
-   only with `SOCK_NOSPACE` set), so an armed poll on a connection whose
-   sends fit posts no CQE, and when a send next waits, `wait_for_room` uses
-   the armed poll instead of arming another. Cancelling the poll when a
-   send finishes was rejected: every poll of a connection has the same
-   user_data, so a cancel in flight would also cancel the poll the next
-   waiting send arms. The per-edge cost rests on reading `tcp_check_space`
-   and on the measurement in the send-wait design, not on a new
-   measurement.
+   the rest of the connection's life. TCP is expected to wake `POLLOUT`
+   waiters only after a send found no room (from reading kernel source
+   before the owner's 2026-12-07 rule; not verified by measurement), so an
+   armed poll on a connection whose sends fit posts no CQE, and when a send
+   next waits, `wait_for_room` uses the armed poll instead of arming
+   another. Cancelling the poll when a send finishes was rejected: every
+   poll of a connection has the same user_data, so a cancel in flight would
+   also cancel the poll the next waiting send arms. The per-edge cost rests
+   on that expectation and on the measurement in the send-wait design, not
+   on a new measurement.
 6. `close_connection_graceful` after a FIN queues close_notify on a TLS
    connection (no close was requested before), so the task's return sends
    close_notify then the FIN. mio already did.

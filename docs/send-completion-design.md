@@ -98,17 +98,24 @@ a half-closed peer, even one that is reading. `send_parts` waits for room.
 
 From Linux 6.15, a `SendMsgZc` from memory that is not a registered buffer
 charges `len / page_size + 2` pages to the user's `RLIMIT_MEMLOCK` while it is
-in flight. On a kernel that charges rings (`ringline/src/memlock.rs`) the same
-limit also holds every io_uring ring. When the pages do not fit, the operation
+in flight (the `-ENOMEM` is tested in `tests/zc_send_enomem.rs`; the formula is
+from reading kernel source before the owner's 2026-12-07 rule; not verified by
+measurement). On a kernel that charges rings (`ringline/src/memlock.rs`) the
+same limit also holds every io_uring ring. When the pages do not fit, the
+operation
 fails with `-ENOMEM` and sends nothing. The handler sends that entry with a
 plain `send` of its first non-empty unsent iovec, under the `SendMsgZcDrain`
 tag, and marks the entry so that the rest of it, including a resubmission that
 waited on a full SQ or for room, also goes out as plain `send`s rather than as
 further `SendMsgZc`s. A plain `send` pins no memory and posts no notification.
-Each send therefore takes at most one `-ENOMEM`, counted by the
-`ringline/pool` counter `send_zc_enomem`. A process with `CAP_IPC_LOCK` in the
-initial user namespace is not charged and does not reach this path. Inside a
-`send_chain`, `-ENOMEM` fails the chain and closes the connection (#642,
+Each send therefore takes at most one memlock `-ENOMEM`, counted by the
+`ringline/pool` counter `send_zc_enomem`. A zero-copy run of TLS ciphertext
+(section 6) is the exception to the plain `send`s: its slots hold the
+bytes, and it is resent with a copying `sendmsg` of the iovecs not yet
+sent. If that `sendmsg` also fails with `-ENOMEM` (an allocation failure,
+not counted), the rest goes out as plain `send`s. A process with
+`CAP_IPC_LOCK` in the initial user namespace is not charged and does not
+reach this path. Inside a `send_chain`, `-ENOMEM` fails the chain and closes the connection (#642,
 #734).
 
 ### At worker shutdown
@@ -122,7 +129,8 @@ zero-copy entries parked on `pending_resubmit_retries`, with no operation in
 flight, are released first; a copy send parked there keeps its pool slot until
 the pool drops with the driver, since nothing in the kernel can read it. It then waits,
 for at most 10 s (`SHUTDOWN_BOUND`), until every connection's `Close` has completed and
-every send-slab entry is released. A zero-copy entry is
+every send-slab entry is released. A zero-copy entry, a
+zero-copy run of TLS ciphertext (section 6) included, is
 released only once its notifications land, and the kernel posts them when the
 peer has acknowledged the data and the kernel has freed it. A peer that does
 not read keeps that data queued, so a connection whose entries are not released
@@ -169,3 +177,193 @@ encryption is closed on io_uring: `encrypt_tls_send` reserves the slots of
 `TlsTable::ciphertext_capacity` before encrypting and encrypts into them. A
 failure after rustls has sealed a record still fails the operation and closes
 the connection.
+
+## 6. Zero-copy runs of TLS ciphertext
+
+`ConfigBuilder::tls_send_zc_threshold` (default 0, off) sends a coalesced run
+of TLS ciphertext slots as one `SENDMSG_ZC` when the run holds at least that
+many bytes (RINGLINE-62; `docs/journal/2026-12-tls-send-zc.md`).
+
+- `submit_coalesced_run` builds the same slab entry and msghdr for either
+  form; only the opcode and the tag differ (`SendMsgZc` against
+  `SendMsgCoalesced`). The run is one operation at the head of the
+  connection's send queue, and the next run is pushed from its operation
+  CQE, so record order is the queue's order as for the copying form.
+- The run's pool slots stay with the slab entry until its last
+  notification lands, not its operation CQE (Domain Invariant 1).
+  `InFlightSendSlab::release` returns every pool slot an entry holds, so the
+  zero-copy release paths (completion, a completion that outlived its
+  connection, an abandoned retry, worker exit) free a run's slots.
+- An awaited send settles at the operation CQE, as a zero-copy `send_parts`
+  does; a short result settles the sends whose bytes are all sent.
+- The threshold applies to runs of two or more queued slots only, whichever
+  sends the slots came from. `submit_coalesced_run` coalesces when n >= 2,
+  so a slot sent alone, including the head of a run when the send slab is
+  full, is a copying `send` (`OpTag::Send` or `TlsSend`).
+- A Unix-domain connection, which refuses `SENDMSG_ZC` (#829), and a
+  connection holding `zero_copy_hold_cap` slab entries while the slab is
+  over half used, send the run with the copying `sendmsg` (`tls_zc_min`,
+  on both submit paths). So does a run the pool limit refuses
+  (`zc_pool_allows`, called from `submit_coalesced_run`, where the run's
+  slot count is known). Nothing is refused, since the ciphertext is
+  already in the pool. The pool limit is needed because a run holds 2 to
+  32 slots against one slab entry, so the cap on entries does not bound
+  the pool: peers that stop reading could hold every slot until their
+  bytes are acknowledged or the connection is reset.
+- The pool limit (`ConfigBuilder::tls_send_zc_pool_limit`, RINGLINE-65 and
+  RINGLINE-68; `docs/journal/2026-12-tls-send-zc-pool-limit.md`).
+  `ZeroCopyHeld`, the default, copies a run when the slots held by
+  zero-copy runs, with the run's own, would exceed half the pool.
+  `PoolUsed` copies a run while fewer than half the pool's slots are free,
+  whatever holds them, queued ciphertext included.
+  `InFlightSendSlab` counts the slots `ZeroCopyHeld` uses from the run's
+  first push (`note_run_pushed`) to its release after the last
+  notification, so the count includes runs still in the kernel and runs
+  waiting only for notifications, and a run sent copying after `-ENOMEM`
+  stays counted until its release. Under either limit zero-copy runs hold
+  at most half the pool, and the other half is left to queued ciphertext,
+  copying sends and reservations; the non-reading-peer test
+  (`under_zero_copy_held_a_peer_that_does_not_read_holds_at_most_half_the_pool`)
+  shows a peer whose notifications never come holding 15 of 32 slots
+  while another connection takes 16. On EC2 (c8gn.8xlarge, Linux 7.3.4
+  patched for the huge-page socket memory charge, 4 MiB replies, 32
+  connections a worker, 2048 slots, 4 repetitions a cell) sealed
+  ciphertext queued behind each connection's send held about 1170 of the
+  1470 used slots when `PoolUsed` refused a run, and zero-copy runs 27-30.
+  `PoolUsed` sent 0.75-0.86 runs per request zero-copy against 7.2 under
+  `ZeroCopyHeld`, which used 12.9% fewer kcyc/req, served 14.8% more
+  requests per second and had a 14.9% lower GET p99, each beyond the
+  spread between repetitions. `ZeroCopyHeld` at 2048 slots matched
+  `PoolUsed` at 8192 slots on kcyc/req (-0.5%, inside the spread) and
+  requests per second (+0.5%); its GET p99 was 6.8% higher, with no p99
+  spread recorded to compare it with. At 1 MiB every pair was inside the
+  spread. Under `ZeroCopyHeld` at 2048 slots, zero-copy runs held about
+  450 slots a check, and a run was refused under 0.1% of checks in the
+  steady-state measurement window; over a whole run it was refused 0-2
+  times at 2048 slots and 10-28 times at 8192 slots (4 MiB). The rack
+  (Debian, Linux 7.1, base-page pool, 4 repetitions a cell, 4 workers,
+  128 connections) agrees: 5.8-6.5 runs per request against 0.76-0.91,
+  27.7% more requests per second, 12.7% fewer kcyc/req. There
+  `ZeroCopyHeld` at 2048 slots reached its 1024-slot bound on 15% of
+  checks; the cause is not known. The journal has the cells and the
+  rack's single-run first look.
+- Sizing the pool. Under `ZeroCopyHeld` a run is refused when zero-copy
+  holdings, with the run, would pass half the pool, so a pool smaller
+  than twice the peak holdings refuses some runs. On the rack at 4 MiB
+  replies with an 8192-slot pool under `PoolUsed` (which refused 0.4% of
+  runs), zero-copy runs held 1440 slots (22.6 MiB) a worker on average at
+  a check (median of 4 repetitions, 4 workers, 128 connections). Twice
+  the mean is a lower bound, and holdings depend on the platform;
+  `ringline/tls_zc_pool` reports the mean holdings of a given workload.
+  Under `PoolUsed` the pool must also hold the ciphertext sealed ahead of
+  the wire, the replies queued on each connection. With
+  `tls_send_zc_registered` every slot is registered and
+  charged to `RLIMIT_MEMLOCK` (16448 B a slot at the default slot size);
+  the limit itself allocates nothing. `ringline/tls_zc_pool` shows how
+  often the limit refuses and what holds the pool when it does.
+- Domain Invariants 1-4 are unchanged by the limit: it only chooses the
+  opcode before the push. The run's slots stay with the slab entry until
+  its last notification (1); the run is one operation at the head of the
+  queue (2); its completions are validated as before (3); a copied run is
+  still a pool-backed send that needs its CQE (4).
+- From Linux 6.15 the send is charged to `RLIMIT_MEMLOCK` while in flight
+  (unless the process has `CAP_IPC_LOCK` in the initial user namespace). On
+  `-ENOMEM` the run is sent with a copying `sendmsg` of its remaining iovecs
+  (`set_plain_msg`, the path of a Unix-domain connection), and a short
+  result resubmits another such `sendmsg`; it does not take the per-iovec
+  plain `send`s of section 4. A main CQE with `-ENOMEM` can carry
+  `F_MORE`; its notification is counted and still releases the slots.
+- Without `tls_send_zc_registered` the pool is not a registered buffer,
+  so the kernel looks up and pins the run's pages on each send.
+
+### Runs from the registered send pool
+
+`ConfigBuilder::tls_send_zc_registered` (default false) sends a zero-copy
+run as a `SENDMSG_ZC` that names the send pool as a registered buffer
+(`IORING_RECVSEND_FIXED_BUF`), so the kernel takes the pages from the
+registration instead of looking them up and pinning them per send
+(RINGLINE-64; `docs/journal/2026-12-tls-send-zc-registered.md`). It takes
+effect only with a non-zero `tls_send_zc_threshold`,
+`fixed_buffer_sends` on, and `tls` or `tls_client` configured.
+
+- Registration is decided at launch. Before it counts `RLIMIT_MEMLOCK`,
+  launch runs the fixed-buffer send probe (`decide_send_pool_registration`
+  in `backend/uring/launch.rs`) and turns `tls_send_zc_registered` off,
+  logging the reason at `warn`, unless the probe passed a fixed
+  `SENDMSG_ZC` for the pool's kind of memory: base pages by default, huge
+  pages with `tls_send_zc_pool_huge_pages`. With it off nothing is
+  registered or charged, and runs go out as the unregistered `SENDMSG_ZC`
+  above. That covers kernels before 6.15 (see
+  `docs/fixed-buffer-sends.md`), a huge-page pool on a kernel without the
+  charge fix, and a probe that could not run. A `max_registered_regions` of
+  16384 (the most `build()` accepts) leaves no slot for the pool, and the
+  setting has no effect.
+- With it on, each worker, in `Driver::new`, maps its pool and registers
+  it before the first send. On base pages the whole mapping is advised
+  `MADV_NOHUGEPAGE` before anything touches it
+  (`SendCopyPool::registration_region`) and prefaulted only with
+  `prefault_buffers`. On huge pages the mapping is 2 MiB-aligned, rounded
+  up to 2 MiB, advised `MADV_HUGEPAGE` (`PoolMemory::new_huge`) and
+  prefaulted. The worker reads `/proc/self/smaps` and registers the pool
+  only if it is in the kind of memory the probe passed; a huge-page pool
+  shows as not in base pages whether or not THP backed it, and its
+  `AnonHugePages` says how much THP backed. A registered pool takes the
+  slot past `max_registered_regions` (`FixedBufferRegistry::push_send_pool`),
+  so no `RegionId` names it, and `Driver::tls_zc_fixed_buf` holds that
+  slot. The worker logs one line with the pool's size, the kind
+  requested, `base_pages`, `AnonHugePages`, and whether runs name the pool:
+  at `info` when they do, at `warn` when not. Launch counts the pool
+  mapping per worker in the `RLIMIT_MEMLOCK` it raises or reports
+  (`memlock_required_for`, `Config::send_pool_mapping_bytes`).
+- Which runs name it. Only a run that would go zero-copy anyway names
+  the pool; the threshold, the Unix-domain rule, `zero_copy_hold_cap` and
+  the pool limit decide that exactly as above.
+- TLS configured on a listener with `RinglineBuilder::bind_tls` counts as
+  TLS configured (`listener_tls`).
+- Record order is unchanged (Domain Invariant 2): the run is still one
+  operation at the head of the connection's send queue, built by
+  `submit_coalesced_run` with the same slab entry and msghdr; only the
+  opcode's flag and `buf_index` differ. It carries the `SendMsgZc` tag, so
+  `handle_send_msg_zc` handles its completion and notifications as for an
+  unregistered run.
+- A short send. The slab entry records the buffer
+  (`InFlightSendSlab::set_fixed_buf`), and `resubmit_send` resends the rest
+  as a fixed `SENDMSG_ZC`: the advanced iovecs still lie in the pool. An
+  `-ENOMEM` sets `plain_msg`, which `resubmit_send` checks first, so the
+  rest goes out as a copying `sendmsg` as for an unregistered run.
+- Buffer lifetime (Domain Invariant 1). The slots stay with the slab entry
+  until its last notification, as for an unregistered run; registration
+  changes nothing there. The registration lasts as long as the ring, and
+  the ring drops before the pool (`field_order_tests`). At worker exit
+  with entries still unreleased after the shutdown bound, the pool's
+  memory is leaked as before, so a send the kernel still holds reads
+  mapped memory.
+- The pool limit is independent of registration: the whole pool is
+  registered, so a run that the limit sends copying goes out as a plain
+  `sendmsg` from registered memory, which the kernel copies as from any
+  other memory. Registration does not change how many slots a run holds
+  or for how long.
+- `ringline/ring` `op=tls_send_zc_fixed` counts runs that named the pool;
+  `op=tls_send_zc` counts every zero-copy run.
+- Which path a kernel takes. Before 6.15 nothing is registered. From
+  6.15 a base-page pool is registered where the probe passes it (measured
+  on kernel.org 7.3.4). A huge-page pool is registered only on a kernel
+  with the huge-page charge fix: kernel.org 7.3.4 refuses it, and a 7.3.4
+  build carrying the truesize patch passes it.
+- Pages and segment length. A zero-copy skb takes one frag per page. From
+  a base-page pool a 64 KB skb needs 16 or more frags and stops at the
+  17-frag cap, so GSO cuts short segments; from a huge-page pool the
+  segments match a copying sender's (about 8,000 B against 7,250 B on
+  EC2; the journal has the counts). Registration by itself does not change
+  segment length.
+
+#### The half-pool rule at 4 MiB replies
+
+At 4 MiB `PoolUsed` sends most runs copying (0.5-0.95
+zero-copy runs per request, against 7.1-7.3 before the rule). On EC2
+7.3.4, registration gains 2.3% kcyc/req there against 6.8% at 1 MiB; on
+the rack neither size moved outside the floor.
+`over_half_used` counts every pool slot in use, including queued
+ciphertext. RINGLINE-65 measured what holds the pool at a refusal and
+added `TlsSendZcPoolLimit::ZeroCopyHeld`, the default since RINGLINE-68 (the
+pool-limit bullet above).

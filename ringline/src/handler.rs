@@ -413,6 +413,20 @@ impl ConnSendState {
     }
 }
 
+/// The refusal of a send made after `shutdown_write`: the FIN is queued or
+/// sent, so the bytes could never reach the peer in order. `None` while the
+/// write half is open. A send queued before `shutdown_write` is not affected;
+/// only a new one is refused, before anything is queued.
+pub(crate) fn write_shutdown_refusal(write: crate::connection::WriteHalf) -> Option<io::Error> {
+    if write == crate::connection::WriteHalf::Open {
+        None
+    } else {
+        // `EPIPE` maps to `ErrorKind::BrokenPipe` on every supported target,
+        // and keeps `raw_os_error()` as the docs state it.
+        Some(io::Error::from_raw_os_error(libc::EPIPE))
+    }
+}
+
 /// `len` as the `u32` a send completion reports, or `InvalidInput` when it
 /// does not fit.
 pub(crate) fn send_len(len: usize) -> io::Result<u32> {
@@ -819,6 +833,9 @@ impl<'b, 'a> SendBuilder<'b, 'a> {
         if let Some(e) = self.ctx.core.send_queues[self.conn.index as usize].closing_refusal() {
             return Err(e);
         }
+        if let Some(e) = write_shutdown_refusal(conn_state.write) {
+            return Err(e);
+        }
 
         // Nothing to send: build no SQE. A zero-length Send SQE completes
         // with 0, which `handle_send` reads as a failed send and drains the
@@ -1177,8 +1194,7 @@ impl<'b, 'a> SendBuilder<'b, 'a> {
     /// Release slab entry `slab_idx`, which was never submitted, and its
     /// pool slot.
     fn release_unsent(&mut self, slab_idx: u16) {
-        let slot = self.ctx.send_slab.release(slab_idx);
-        if slot != u16::MAX {
+        for slot in self.ctx.send_slab.release(slab_idx) {
             self.ctx.core.send_copy_pool.release(slot);
         }
     }

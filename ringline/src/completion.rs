@@ -45,9 +45,6 @@ pub enum OpTag {
     /// one at a time, and its `ConnSendState` names the waiting send. Payload =
     /// connection generation.
     SendPollOut = 21,
-    /// Multishot recv on a connected UDP socket (no peer info in CQE,
-    /// kernel filters to the connected peer). Lighter than `RecvMsgUdp`.
-    RecvUdp = 22,
     /// Single-shot send on a connected UDP socket (no msghdr, uses the
     /// socket's connected peer). Lighter than `SendMsgUdp`.
     SendUdp = 23,
@@ -110,6 +107,13 @@ pub enum OpTag {
     /// connection's socket, read with `getsockopt(SO_SNDBUF)` and closed in
     /// the completion. Payload = connection generation.
     SendBufInstall = 41,
+    /// The non-blocking `recv` hard-linked between the close lead and the
+    /// `Close` of a TLS connection whose read half is open
+    /// (`Ring::submit_close_draining`), into `Driver::close_drain_buf`.
+    /// It discards what the peer left queued, so the `Close` sends a FIN, not
+    /// the RST Linux sends for unread data. Its completion is ignored.
+    /// Payload = connection generation.
+    CloseDrain = 42,
 }
 
 impl OpTag {
@@ -131,7 +135,6 @@ impl OpTag {
             18 => Some(OpTag::Fs),
             19 => Some(OpTag::PidfdPoll),
             21 => Some(OpTag::SendPollOut),
-            22 => Some(OpTag::RecvUdp),
             23 => Some(OpTag::SendUdp),
             24 => Some(OpTag::SendMsgCoalesced),
             31 => Some(OpTag::AcceptMulti),
@@ -144,6 +147,7 @@ impl OpTag {
             39 => Some(OpTag::Disconnect),
             40 => Some(OpTag::SendPollProbe),
             41 => Some(OpTag::SendBufInstall),
+            42 => Some(OpTag::CloseDrain),
             _ => None,
         }
     }
@@ -173,7 +177,6 @@ impl OpTag {
             OpTag::Fs => "fs",
             OpTag::PidfdPoll => "pidfd_poll",
             OpTag::SendPollOut => "send_poll_out",
-            OpTag::RecvUdp => "recv_udp",
             OpTag::SendUdp => "send_udp",
             OpTag::SendMsgCoalesced => "send_msg_coalesced",
             OpTag::AcceptMulti => "accept_multi",
@@ -186,6 +189,7 @@ impl OpTag {
             OpTag::Disconnect => "disconnect",
             OpTag::SendPollProbe => "send_poll_probe",
             OpTag::SendBufInstall => "send_buf_install",
+            OpTag::CloseDrain => "close_drain",
         }
     }
 }

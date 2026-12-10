@@ -1,0 +1,14 @@
+diff --git a/ringline/src/runtime/stream.rs b/ringline/src/runtime/stream.rs
+index 70eb0dc1..896aa696 100644
+--- a/ringline/src/runtime/stream.rs
++++ b/ringline/src/runtime/stream.rs
+@@ -274,6 +274,9 @@ impl AsyncWrite for ConnStream {
+     }
+ 
+     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
++        if true {
++            return Poll::Ready(Ok(()));
++        }
+         let Some(completion) = self.last_send.as_mut() else {
+             return Poll::Ready(Ok(()));
+         };

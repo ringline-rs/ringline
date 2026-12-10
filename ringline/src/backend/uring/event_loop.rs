@@ -463,8 +463,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             // iteration, so a timer armed in this iteration bounds this wait.
             //
             // A zero bound (a deadline has passed) takes the non-blocking
-            // enter: the kernel would arm an hrtimer and schedule even for a
-            // timeout already past.
+            // enter: there is nothing to wait for.
             if self.may_block() {
                 match self.wait_bound() {
                     Some(bound) if bound.is_zero() => {
@@ -1500,6 +1499,14 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 generation,
                 io::Error::from_raw_os_error(-result),
             );
+            // Plaintext no task has read yet stays readable: the read half
+            // ends with the error, which a reader gets after the plaintext,
+            // and the connection stays open until its task closes it. A
+            // receive armed with no reader after the hangup can decrypt
+            // records ahead of a reset (RINGLINE-57).
+            if established && self.driver.recv_buffered(conn_index) > 0 {
+                return;
+            }
             self.driver.close_connection(conn_index);
             return;
         }
@@ -1736,17 +1743,14 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
 
     /// Arm the hangup poll of an open connection whose hangup peek returned
     /// `-EAGAIN` or `-EINTR`. The peek is a `MSG_PEEK | MSG_DONTWAIT` receive,
-    /// which sets `REQ_F_NOWAIT`, so io_uring completes it with `-EAGAIN`
-    /// rather than waiting (`io_recv_prep`, `io_queue_async` in
-    /// io_uring/{net,io_uring}.c). `tcp_recvmsg_locked` returns `-EAGAIN`
-    /// only with nothing queued, no FIN, no pending `sk_err` and the socket
-    /// not closed. After a hangup poll completion, the poll fired on
-    /// something the peek no longer sees: an `sk_err` that a send took first
-    /// (`sock_error` clears it), or `EPOLLERR` for a non-empty
-    /// `sk_error_queue` (`tcp_poll`), which a receive without `MSG_ERRQUEUE`
-    /// does not read. Without a poll, nothing would see a later FIN or reset
-    /// while no read parks (PL1). A recheck peek that finds the poll still
-    /// armed needs nothing.
+    /// which completes with `-EAGAIN` when nothing is queued (recv(2)). A peek
+    /// that returns `-EAGAIN` sees no data, no FIN and no pending socket error.
+    /// After a hangup poll completion, the poll may have fired on something the
+    /// peek does not see: a socket error that a send took first, or `EPOLLERR`
+    /// for a non-empty error queue, which a receive without `MSG_ERRQUEUE` does
+    /// not read. Without a poll, nothing would see a later FIN or reset while
+    /// no read parks (PL1). A recheck peek that finds the poll still armed
+    /// needs nothing.
     ///
     /// The first such peek re-arms the poll at once. A poll on a socket whose
     /// error queue stays non-empty completes at once (`EPOLLERR` cannot be
@@ -1973,7 +1977,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             OpTag::Shutdown => self.handle_shutdown(ud, result),
             // The `Close` CQE releases the slot. A failure of this lead
             // changes nothing and is not counted: `ENOTCONN` when the socket
-            // is already in `TCP_CLOSE` (reset, failed connect, or both FINs
+            // is not connected (reset, failed connect, or both FINs
             // exchanged).
             OpTag::CloseShutdown => {}
             // Ignored likewise: the `Close` CQE releases the slot. The
@@ -1981,6 +1985,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             // before the Close CQE, and take each handler's
             // `close_submitted` or closing-connection path.
             OpTag::CloseCancel => {}
+            // Ignored likewise: what it read is discarded, and `-EAGAIN`
+            // (nothing queued) or an error changes nothing.
+            OpTag::CloseDrain => {}
             OpTag::Disconnect => self.handle_disconnect(ud),
             OpTag::EventFdRead => self.handle_eventfd_read(),
             OpTag::TlsSend => self.handle_send(ud, result),
@@ -1991,10 +1998,6 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 self.handle_recv_msg_udp(ud, result, flags)
             }
             OpTag::SendMsgUdp => self.handle_send_msg_udp(ud, result),
-            OpTag::RecvUdp => {
-                self.driver.note_udp_recv_cqe(ud.conn_index(), flags);
-                self.handle_recv_udp(ud, result, flags)
-            }
             OpTag::SendUdp => self.handle_send_udp(ud, result),
             OpTag::NvmeCmd => self.handle_nvme_cmd(ud, result),
             OpTag::FileClose => self.handle_file_close(ud),
@@ -2660,7 +2663,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         self.driver.drain_conn_send_queue(conn_index);
         // A failed send ends the connection: the queue behind it is gone, so
         // a later send would reach the peer after a gap, and the reader is
-        // told why.
+        // told why. On a TLS connection whose read half already ended with a
+        // receive error behind unread plaintext, it ends only the write half
+        // (`abort_connection`).
         self.abort_connection(conn_index, Self::send_error(result));
         self.driver.defer_finalize_close(conn_index);
 
@@ -2864,6 +2869,13 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                         .ring
                         .submit_send_msg(conn_index, msg_ptr, slab_idx)
                         .is_ok()
+                } else if let Some(buf_index) = self.driver.send_slab.fixed_buf(slab_idx) {
+                    // A zero-copy run from the registered send pool
+                    // (RINGLINE-64): the rest still lies in the pool's buffer.
+                    self.driver
+                        .ring
+                        .submit_send_msg_zc_fixed(conn_index, msg_ptr, buf_index, slab_idx)
+                        .is_ok()
                 } else {
                     self.driver
                         .ring
@@ -2877,8 +2889,10 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// Fail the send `ud` names, through the completion path it would have
     /// taken, and so with what that path does: on a connection whose close is
     /// not yet requested, the connection closes and the reader is handed the
-    /// error (`abort_connection`); on one already closing, nothing is
-    /// recorded; a zero-copy entry stays for its notifications.
+    /// error (`abort_connection`), except an established TLS connection whose
+    /// read half already ended with a receive error behind unread plaintext,
+    /// which stays open with its write half shut; on one already closing,
+    /// nothing is recorded; a zero-copy entry stays for its notifications.
     fn fail_waiting_send(&mut self, ud: UserData, result: i32) {
         match ud.tag() {
             Some(OpTag::Send) => self.handle_send(ud, result),
@@ -3143,11 +3157,65 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// ends with `err` when the reading ends (`finish_abort_drain`), and the
     /// Close waits for that. The read half ends at once if no receive can be
     /// cancelled or armed.
+    ///
+    /// An established connection whose read half already ended with an
+    /// error and that is not closing (a TLS receive error behind unread
+    /// plaintext) stays open: `err` is not reported to the reader and the
+    /// task closes the connection.
     fn abort_connection(&mut self, conn_index: u32, err: io::Error) {
         let Some(cs) = self.driver.connections.get(conn_index) else {
             return;
         };
         if cs.close_requested() {
+            return;
+        }
+        // The read half already ended with a receive error behind plaintext
+        // no task has read (`handle_tls_recv_direct`), and the connection
+        // stays open so its task reads that plaintext and then that error.
+        // A later error, such as a send to the reset socket, fails only the
+        // sends, and shuts the write half: later sends fail at once with
+        // `EPIPE` (`write_shutdown_refusal`) instead of each being queued to
+        // fail on the socket. No Shutdown SQE is submitted; a pending one is
+        // dropped with the queue. A `writable` future is woken to resolve
+        // with that `EPIPE`, as the close path wakes it
+        // (`wake_writable_on_close`).
+        if cs.established && matches!(cs.read, ReadHalf::Error) {
+            if let Some(cs) = self.driver.connections.get_mut(conn_index) {
+                cs.write = crate::connection::WriteHalf::Shutdown;
+            }
+            let state = &mut self.driver.send_queues[conn_index as usize];
+            if let Some(task) = state.writable_task.take() {
+                state.writable_blocked = false;
+                self.executor.wake_task(task);
+            }
+            return;
+        }
+        // The read half already ended with the peer's FIN or close_notify, so
+        // the hangup poll no longer reports a reset that came after it
+        // (`handle_hangup_poll`), and this error, a send's in practice, is the
+        // first to report it (RINGLINE-60). Plaintext received before the end
+        // that no task has read stays readable, as behind a receive error: the
+        // write half shuts as above, `failed_after_eof` turns `is_alive` false, and
+        // the reader gets the plaintext and then the end it already had (`0`),
+        // not this error.
+        if cs.established
+            && matches!(cs.read, ReadHalf::Eof { .. })
+            && self
+                .driver
+                .tls_table
+                .as_ref()
+                .is_some_and(|t| t.has(conn_index))
+            && self.driver.recv_buffered(conn_index) > 0
+        {
+            if let Some(cs) = self.driver.connections.get_mut(conn_index) {
+                cs.write = crate::connection::WriteHalf::Shutdown;
+                cs.failed_after_eof = true;
+            }
+            let state = &mut self.driver.send_queues[conn_index as usize];
+            if let Some(task) = state.writable_task.take() {
+                state.writable_blocked = false;
+                self.executor.wake_task(task);
+            }
             return;
         }
         if !cs.established {
@@ -3316,16 +3384,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// the slab release clears the entry's id silently (no tripwire, unlike
     /// the copy pool's).
     fn release_coalesced(&mut self, slab_idx: u16) {
-        let mut slots = [u16::MAX; crate::buffer::send_slab::MAX_IOVECS];
-        let mut n = 0;
-        for &s in self.driver.send_slab.coalesced_pool_slots(slab_idx) {
-            slots[n] = s;
-            n += 1;
-        }
-        for &s in &slots[..n] {
+        for s in self.driver.send_slab.release(slab_idx) {
             self.release_pool_slot(s);
         }
-        self.driver.send_slab.release(slab_idx);
     }
 
     /// Handle completion of a coalesced copy `sendmsg` of plaintext or TLS
@@ -3559,8 +3620,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 self.driver.send_slab.mark_awaiting_notifications(slab_idx);
             }
             if self.driver.send_slab.should_release(slab_idx) {
-                let ps = self.driver.send_slab.release(slab_idx);
-                if ps != u16::MAX {
+                for ps in self.driver.send_slab.release(slab_idx) {
                     self.release_pool_slot(ps);
                 }
             }
@@ -3570,8 +3630,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         if cqueue::notif(flags) {
             self.driver.send_slab.dec_pending_notifs(slab_idx);
             if self.driver.send_slab.should_release(slab_idx) {
-                let pool_slot = self.driver.send_slab.release(slab_idx);
-                if pool_slot != u16::MAX {
+                for pool_slot in self.driver.send_slab.release(slab_idx) {
                     self.release_pool_slot(pool_slot);
                 }
             }
@@ -3579,11 +3638,12 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         }
 
         // Count a pending notification exactly when the kernel says one is
-        // coming: IORING_CQE_F_MORE on the main CQE. It is set on error and on
-        // a zero result too (`io_sendrecv_fail`, `io_sendmsg_zc`), so keying on
-        // `result > 0` released the entry early, and the late notification
-        // then decremented whichever send reused it (#487). Without F_MORE no
-        // notification follows, and counting one would leak the entry.
+        // coming: IORING_CQE_F_MORE on the main CQE. #488 found that a main
+        // CQE with an error or a zero result can carry F_MORE; keying on
+        // `result > 0` released the entry then, and a late notification
+        // decremented whichever send reused it (#487's notification-underflow
+        // panic). Without F_MORE no notification follows, and counting one
+        // would leak the entry.
         if cqueue::more(flags) {
             self.driver.send_slab.inc_pending_notifs(slab_idx);
         }
@@ -3613,11 +3673,24 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             if !self.driver.send_slab.plain_msg(slab_idx) {
                 metrics::POOL.increment(metrics::pool::SEND_ZC_ENOMEM);
             }
-            self.driver.send_slab.set_plain_send(slab_idx);
-            if self
-                .submit_slab_drain(OpTag::SendMsgZcDrain, conn_index, slab_idx)
-                .is_err()
+            // A coalesced run of TLS ciphertext (RINGLINE-62) is sent with a
+            // copying `sendmsg` of its remaining iovecs, the path of a
+            // Unix-domain connection (#829), resubmitted the same way after a
+            // short result, with no per-slot wait for room. Other entries, and an entry whose plain `sendmsg`
+            // already failed with `ENOMEM`, go through plain `send`s.
+            let resubmitted = if self.driver.send_slab.is_pool_run(slab_idx)
+                && !self.driver.send_slab.plain_msg(slab_idx)
             {
+                self.driver.send_slab.set_plain_msg(slab_idx);
+                let msg_ptr = self.driver.send_slab.msghdr_ptr(slab_idx);
+                self.driver
+                    .ring
+                    .submit_send_msg(conn_index, msg_ptr, slab_idx)
+            } else {
+                self.driver.send_slab.set_plain_send(slab_idx);
+                self.submit_slab_drain(OpTag::SendMsgZcDrain, conn_index, slab_idx)
+            };
+            if resubmitted.is_err() {
                 // SQ full: retry next tick (`drain_resubmit_retries`), as for
                 // a partial. Until it goes, a `writable` future counts it as
                 // queued.
@@ -3638,6 +3711,17 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 .try_advance(slab_idx, result as u32)
                 .is_some()
             {
+                // A coalesced run of TLS slots sent zero-copy can carry
+                // several sends: those whose bytes are all on the wire settle
+                // now, as in `handle_send_msg_coalesced`. A `send_parts`
+                // entry carries at most one, which ends with the entry.
+                let mut ended = false;
+                for (id, len) in self.driver.send_slab.take_sent_sends(slab_idx) {
+                    if !std::mem::replace(&mut ended, true) {
+                        self.driver.end_logical_send(conn_index);
+                    }
+                    self.settle_send(id, Ok(len));
+                }
                 // Never resubmit a partial past a submitted Close: mirror the
                 // completion path's notification accounting minus the queue
                 // bookkeeping (the notification for the sent prefix
@@ -3646,8 +3730,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                     self.settle_slab_err(slab_idx, io::Error::from_raw_os_error(libc::ECANCELED));
                     self.driver.send_slab.mark_awaiting_notifications(slab_idx);
                     if self.driver.send_slab.should_release(slab_idx) {
-                        let ps = self.driver.send_slab.release(slab_idx);
-                        if ps != u16::MAX {
+                        for ps in self.driver.send_slab.release(slab_idx) {
                             self.release_pool_slot(ps);
                         }
                     }
@@ -3682,8 +3765,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         let should_release = self.driver.send_slab.should_release(slab_idx);
 
         if should_release {
-            let pool_slot = self.driver.send_slab.release(slab_idx);
-            if pool_slot != u16::MAX {
+            for pool_slot in self.driver.send_slab.release(slab_idx) {
                 self.release_pool_slot(pool_slot);
             }
         }
@@ -3974,29 +4056,10 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                     continue;
                 }
             }
-            let addrlen = match self.driver.connections.get(ci).map(|c| &c.peer_addr) {
-                Some(Some(crate::connection::PeerAddr::Unix(path))) => {
-                    crate::backend::unix_path_to_sockaddr(
-                        path,
-                        &mut self.driver.connect_addrs[ci as usize],
-                    )
-                    .ok()
-                }
-                Some(Some(crate::connection::PeerAddr::Tcp(addr))) => {
-                    Some(crate::backend::socket_addr_to_sockaddr(
-                        *addr,
-                        &mut self.driver.connect_addrs[ci as usize],
-                    ))
-                }
-                _ => None,
-            };
-            let Some(addrlen) = addrlen else {
-                // Not reached: the start functions set the peer address, and
-                // a Unix path fitted when the connect was set up. Leave the
-                // connect to its deadline.
-                self.driver.connect_retries.swap_remove(i);
-                continue;
-            };
+            // The start function filled `connect_addrs[ci]` and
+            // `push_connect` recorded its length; neither changes until the
+            // slot is released.
+            let addrlen = self.driver.connect_addr_lens[ci as usize];
             let pushed = self.driver.ring.submit_connect(
                 ci,
                 entry.generation,
@@ -4137,14 +4200,13 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         }
 
         if result <= 0 {
-            // A multishot `recvmsg` never completes with 0: a datagram,
-            // empty or not, completes with the header length added
-            // (`io_recvmsg_multishot`, io_uring/net.c). An error completion
-            // carries no buffer on mainline, since `io_recvmsg` recycles the
-            // selected buffer before `io_recv_finish` (`io_kbuf_recycle`,
-            // then `io_put_kbuf` finds no buffer flag). A buffer reported
-            // anyway is returned here, as `handle_recv_udp` does, so that no
-            // completion can shrink the socket's ring.
+            // A multishot `recvmsg` result counts the header length, so an
+            // empty datagram does not complete with 0
+            // (`udp_echo_zero_byte_datagram` in `tests/udp.rs` receives one;
+            // docs/journal/2026-11-send-recv-paradigms-audit.md, PL2). An
+            // error completion is not expected to carry a buffer (not
+            // verified by a run). A buffer reported anyway is returned
+            // here, so that no completion can shrink the socket's ring.
             if let Some(bid) = cqueue::buffer_select(flags) {
                 self.driver.udp_provided_bufs[idx].on_handout();
                 self.driver.udp_pending_replenish.push((udp_index, bid));
@@ -4314,134 +4376,13 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     }
 
     /// Handle a CQE for a `Send` issued on a connected UDP socket (the
-    /// `RecvMsgUdp` fast-path counterpart). Same bookkeeping as
+    /// fast path beside `SendMsgUdp`). Same bookkeeping as
     /// `handle_send_msg_udp`: release the pool slot and per-socket send
     /// slot, wake any task awaiting `send_ready`.
     fn handle_send_udp(&mut self, ud: UserData, result: i32) {
         // Send completion bookkeeping is identical to the sendmsg path —
         // only the SQE opcode differed. Delegate.
         self.handle_send_msg_udp(ud, result);
-    }
-
-    /// Handle a multishot `Recv` CQE for a connected UDP socket. The buffer
-    /// contains only the payload (no `io_uring_recvmsg_out` header / sockaddr,
-    /// since we used `IORING_OP_RECV` rather than `RECVMSG`). The peer is
-    /// known from `UdpSocketState::connected_peer`.
-    fn handle_recv_udp(&mut self, ud: UserData, result: i32, flags: u32) {
-        let batch_recv_at = self.driver.udp_batch_recv_at;
-        let udp_index = ud.conn_index();
-        let idx = udp_index as usize;
-        let has_more = cqueue::more(flags);
-
-        if idx >= self.driver.udp_sockets.len() {
-            return;
-        }
-
-        if result <= 0 {
-            // Defensive: a zero-length datagram (or an error CQE on some
-            // kernels) can still carry a selected buffer — failing to
-            // replenish its bid shrinks the UDP ring by one per occurrence
-            // until ENOBUFS (a remote peer sending empty datagrams could
-            // drain the ring entirely).
-            if let Some(bid) = cqueue::buffer_select(flags) {
-                // Count the handout so the replenish's occupancy decrement is
-                // balanced.
-                self.driver.udp_provided_bufs[idx].on_handout();
-                self.driver.udp_pending_replenish.push((udp_index, bid));
-            }
-            if result == 0 {
-                // A connected socket's `RECV` completes with 0 for a
-                // zero-length datagram (an end of the multishot, which
-                // `on_udp_recv_ended` re-arms). Deliver it as the mio backend
-                // does: one empty datagram from the peer, counted.
-                metrics::UDP.increment(metrics::udp::DATAGRAMS_RECEIVED);
-                if let Some(peer) = self.driver.udp_sockets[idx].connected_peer
-                    && idx < self.executor.udp_recv_queues.len()
-                {
-                    if self.executor.udp_recv_queues[idx].len()
-                        >= self.executor.udp_recv_queue_capacity
-                    {
-                        metrics::UDP.increment(metrics::udp::DATAGRAMS_DROPPED);
-                    } else {
-                        self.executor.udp_recv_queues[idx].push_back(
-                            crate::runtime::PendingUdpDatagram {
-                                peer,
-                                buf: crate::runtime::PendingUdpBuf::Owned(Vec::new()),
-                                recv_at: batch_recv_at,
-                                segment_size: 0,
-                                consumed: 0,
-                            },
-                        );
-                        self.executor.wake_udp_recv(udp_index);
-                    }
-                }
-            }
-            if !has_more {
-                self.driver.on_udp_recv_ended(udp_index, -result);
-            }
-            return;
-        }
-
-        // A datagram ends a run of errors (`on_udp_recv_ended`).
-        self.driver.udp_sockets[idx].recv_errors = 0;
-        let bid = match cqueue::buffer_select(flags) {
-            Some(b) => b,
-            None => {
-                if !has_more {
-                    self.driver.rearm_udp_recvmsg(udp_index);
-                }
-                return;
-            }
-        };
-        // The bid is checked out of the UDP ring; account it against occupancy so
-        // `free()` and the double-replenish tripwire stay accurate. It is
-        // replenished exactly once — queued below on a parse/drop, or when
-        // the consumer reads the queued datagram.
-        self.driver.udp_provided_bufs[idx].on_handout();
-
-        let payload_len = result as u32;
-        let buf_ptr = {
-            let udp_bufs = &self.driver.udp_provided_bufs[idx];
-            let (p, _) = udp_bufs.get_buffer(bid);
-            p
-        };
-
-        metrics::UDP.increment(metrics::udp::DATAGRAMS_RECEIVED);
-
-        let mut handed_to_queue = false;
-        if let Some(peer) = self.driver.udp_sockets[idx].connected_peer
-            && idx < self.executor.udp_recv_queues.len()
-        {
-            if self.executor.udp_recv_queues[idx].len() >= self.executor.udp_recv_queue_capacity {
-                metrics::UDP.increment(metrics::udp::DATAGRAMS_DROPPED);
-            } else {
-                self.executor.udp_recv_queues[idx].push_back(crate::runtime::PendingUdpDatagram {
-                    peer,
-                    buf: crate::runtime::PendingUdpBuf::Kernel {
-                        bid,
-                        ptr: buf_ptr,
-                        payload_len,
-                    },
-                    recv_at: batch_recv_at,
-                    // Connected sockets use the plain `recv` path with no
-                    // msghdr/control region, so the GRO segment size is not
-                    // seen: with `udp_gro` the kernel still coalesces, and the
-                    // coalesced payload reaches the receiver as one datagram.
-                    segment_size: 0,
-                    consumed: 0,
-                });
-                handed_to_queue = true;
-                self.executor.wake_udp_recv(udp_index);
-            }
-        }
-
-        if !handed_to_queue {
-            self.driver.udp_pending_replenish.push((udp_index, bid));
-        }
-
-        if !has_more {
-            self.driver.rearm_udp_recvmsg(udp_index);
-        }
     }
 
     fn handle_nvme_cmd(&mut self, ud: UserData, result: i32) {
@@ -4772,8 +4713,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     fn release_zc_slab(&mut self, slab_idx: u16) {
         self.driver.send_slab.mark_awaiting_notifications(slab_idx);
         if self.driver.send_slab.should_release(slab_idx) {
-            let pool_slot = self.driver.send_slab.release(slab_idx);
-            if pool_slot != u16::MAX {
+            for pool_slot in self.driver.send_slab.release(slab_idx) {
                 self.release_pool_slot(pool_slot);
             }
         }
@@ -6073,8 +6013,7 @@ mod tests {
     }
 
     /// An error completion of a UDP multishot `recvmsg` that reports a
-    /// selected buffer returns the buffer to the socket's ring (PL2), as
-    /// `handle_recv_udp` does for a connected socket.
+    /// selected buffer returns the buffer to the socket's ring (PL2).
     #[test]
     fn a_recvmsg_udp_error_returns_its_buffer() {
         let mut cfg = test_config();
@@ -6184,20 +6123,37 @@ mod tests {
     }
 
     /// A loop with one UDP socket connected to a peer, and the user_data of
-    /// the multishot `RECV` that a connected socket arms.
+    /// its multishot receive.
     fn udp_connected_loop() -> (AsyncEventLoop<NoopHandler>, u64) {
         let mut cfg = test_config();
         cfg.udp_bind = vec!["127.0.0.1:0".parse().unwrap()];
         cfg.udp_connect_peers = vec![Some("127.0.0.1:9".parse().unwrap())];
         let el = make_test_loop_with_config(cfg);
         assert!(el.driver.udp_sockets[0].connected_peer.is_some());
-        (el, UserData::encode(OpTag::RecvUdp, 0, 0).raw())
+        (el, UserData::encode(OpTag::RecvMsgUdp, 0, 0).raw())
     }
 
-    /// A connected socket's multishot `RECV` ends with a result of 0 on a
-    /// zero-length datagram. That re-arms at once and ends a run of errors.
+    /// A connected socket's receive is a multishot `recvmsg`, as an
+    /// unconnected socket's is, so the `UDP_GRO` segment size and
+    /// `MSG_TRUNC` reach `handle_recv_msg_udp` (F9, L11).
     #[test]
-    fn a_connected_udp_zero_length_datagram_rearms_at_once() {
+    fn a_connected_udp_socket_rearms_a_multishot_recvmsg() {
+        let (mut el, ud) = udp_connected_loop();
+        el.driver.ring.last_pushed = None;
+        el.driver.rearm_udp_recvmsg(0);
+        let sqe = el.driver.ring.last_pushed.expect("a receive was pushed");
+        assert_eq!(sqe.user_data, ud);
+        assert!(
+            matches!(sqe.op, crate::backend::uring::sqe::Op::RecvMsgMulti { .. }),
+            "{:?}",
+            sqe.op
+        );
+    }
+
+    /// An end of the multishot with no errno re-arms at once and ends a run
+    /// of errors.
+    #[test]
+    fn a_udp_recv_end_without_an_errno_rearms_at_once() {
         let (mut el, ud) = udp_connected_loop();
         for _ in 0..crate::backend::udp_drain::MAX_DRAIN_ERRORS {
             assert!(end_udp_recv(&mut el, ud, libc::ECONNREFUSED));
@@ -6205,46 +6161,6 @@ mod tests {
         assert!(end_udp_recv(&mut el, ud, 0));
         assert!(el.driver.udp_sockets[0].rearm_at.is_none());
         assert_eq!(el.driver.udp_sockets[0].recv_errors, 0);
-    }
-
-    /// A connected socket's multishot `RECV` completes with 0 for a
-    /// zero-length datagram. The datagram is queued from the peer, and the
-    /// receive re-arms.
-    #[test]
-    fn a_connected_udp_zero_length_datagram_is_queued() {
-        let (mut el, ud) = udp_connected_loop();
-        let peer = el.driver.udp_sockets[0].connected_peer.unwrap();
-        assert!(el.executor.udp_recv_queues[0].is_empty());
-        el.driver.ring.last_pushed = None;
-        el.test_dispatch_cqe(ud, 0, 0);
-        assert_eq!(el.executor.udp_recv_queues[0].len(), 1);
-        let d = &el.executor.udp_recv_queues[0][0];
-        assert_eq!(d.peer, peer);
-        assert!(d.data().is_empty());
-        assert!(
-            el.driver
-                .ring
-                .last_pushed
-                .is_some_and(|sqe| sqe.user_data == ud),
-            "the receive re-arms"
-        );
-    }
-
-    /// A datagram on a connected socket's multishot `RECV` resets the run
-    /// of ends, as on the `RECVMSG` path.
-    #[test]
-    fn a_connected_udp_datagram_resets_the_run_of_ends() {
-        let (mut el, ud) = udp_connected_loop();
-        let n = crate::backend::udp_drain::MAX_DRAIN_ERRORS - 1;
-        for _ in 0..n {
-            assert!(end_udp_recv(&mut el, ud, libc::ECONNREFUSED));
-        }
-        // IORING_CQE_F_BUFFER with bid 3 and IORING_CQE_F_MORE.
-        el.test_dispatch_cqe(ud, 10, 1 | 2 | (3 << 16));
-        assert_eq!(el.driver.udp_sockets[0].recv_errors, 0);
-        for i in 0..n {
-            assert!(end_udp_recv(&mut el, ud, libc::ECONNREFUSED), "end {i}");
-        }
     }
 
     /// The user_data of the send `udp_send_to` pushed last.
@@ -8362,8 +8278,8 @@ mod tests {
             events: libc::POLLRDHUP,
             revents: 0,
         };
-        // Linux 6.1 releases a closed fixed file about 1.1 s later (`HZ` in
-        // `io_rsrc_node_ref_zero`), measured on 6.1.159.
+        // Linux 6.1 releases a closed fixed file about 1.1 s later, measured
+        // on 6.1.159.
         let n = unsafe { libc::poll(&mut pfd, 1, 2500) };
         n > 0 && pfd.revents & (libc::POLLRDHUP | libc::POLLHUP) != 0
     }
@@ -10134,10 +10050,12 @@ mod tests {
     const CQE_F_MORE: u32 = 1 << 1; // IORING_CQE_F_MORE
     const CQE_F_NOTIF: u32 = 1 << 3; // IORING_CQE_F_NOTIF
 
-    /// The kernel posts a ZC notification whenever the main CQE carries
-    /// `IORING_CQE_F_MORE` -- including on error (`io_sendrecv_fail`) and on
-    /// a zero result (`io_sendmsg_zc` sets it unconditionally). The entry must
-    /// stay in use until that notification arrives.
+    /// A ZC notification follows whenever the main CQE carries
+    /// `IORING_CQE_F_MORE`, whatever its result. #488 found that a main CQE
+    /// with an error or a zero result can carry F_MORE; releasing the entry
+    /// then let a late notification decrement whichever send reused it
+    /// (#487's notification-underflow panic). The entry must stay in use until
+    /// that notification arrives.
     #[test]
     fn handle_send_msg_zc_error_with_f_more_waits_for_its_notification() {
         for result in [-libc::ECONNRESET, 0] {
@@ -14767,26 +14685,46 @@ mod tests {
     /// Mark `conn_index` as a Unix connect to `path`, as `start_connect_unix`
     /// leaves it.
     fn make_unix_connect(el: &mut AsyncEventLoop<NoopHandler>, conn_index: u32, path: &str) {
-        let path = std::path::PathBuf::from(path);
-        crate::backend::unix_path_to_sockaddr(
-            &path,
-            &mut el.driver.connect_addrs[conn_index as usize],
-        )
-        .unwrap();
-        el.driver.connections.get_mut(conn_index).unwrap().peer_addr =
-            Some(crate::connection::PeerAddr::Unix(path));
+        let addr = crate::backend::UnixAddr::Path(std::path::PathBuf::from(path));
+        make_unix_connect_to(el, conn_index, &addr);
+    }
+
+    /// Mark `conn_index` as a Unix connect to `addr` (a path or an abstract
+    /// name), as `start_connect_unix` leaves it.
+    fn make_unix_connect_to(
+        el: &mut AsyncEventLoop<NoopHandler>,
+        conn_index: u32,
+        addr: &crate::backend::UnixAddr,
+    ) {
+        el.driver.connect_addr_lens[conn_index as usize] = addr
+            .to_sockaddr(&mut el.driver.connect_addrs[conn_index as usize])
+            .unwrap();
+        el.driver.connections.get_mut(conn_index).unwrap().peer_addr = Some(addr.peer_addr());
     }
 
     /// A Unix connect with a timeout that a full backlog refuses with EAGAIN
     /// is not resolved: it is scheduled for a resubmit that bounds the
     /// worker's wait, and once due the drain pushes a Connect for the same
-    /// slot and generation. A second EAGAIN doubles the wait (L17.1).
+    /// slot and generation, with the address's length, for a path and for an
+    /// abstract name. A second EAGAIN doubles the wait (L17.1).
     #[test]
     fn a_unix_connect_with_a_timeout_retries_eagain() {
+        use crate::backend::UnixAddr;
+        for addr in [
+            UnixAddr::Path(std::path::PathBuf::from("/tmp/ringline-l17.sock")),
+            UnixAddr::Abstract(b"ringline-l17\0abstract".to_vec()),
+        ] {
+            unix_connect_with_a_timeout_retries_eagain(&addr);
+        }
+    }
+
+    fn unix_connect_with_a_timeout_retries_eagain(addr: &crate::backend::UnixAddr) {
         use crate::backend::uring::driver::PUSH_RETRY_BACKOFF_MIN;
         let mut el = make_test_loop();
         let (conn_index, generation) = connecting_slot(&mut el);
-        make_unix_connect(&mut el, conn_index, "/tmp/ringline-l17.sock");
+        make_unix_connect_to(&mut el, conn_index, addr);
+        let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        let expected_len = addr.to_sockaddr(&mut storage).unwrap();
         arm_connect_deadline(&mut el, conn_index, std::time::Duration::from_secs(60));
         let ud = UserData::encode(OpTag::Connect, conn_index, generation);
 
@@ -14808,10 +14746,19 @@ mod tests {
         el.driver.ring.last_pushed = None;
         el.retry_connects(before);
         assert!(el.driver.ring.last_pushed.is_none());
-        // Due: the Connect is resubmitted under the same user_data.
+        // Due: the Connect is resubmitted under the same user_data and
+        // with the address's length.
         el.retry_connects(due);
         let pushed = el.driver.ring.last_pushed.expect("a Connect was pushed");
         assert_eq!(pushed.user_data, ud.raw());
+        assert!(
+            matches!(
+                pushed.op,
+                crate::backend::uring::sqe::Op::Connect { addrlen, .. } if addrlen == expected_len
+            ),
+            "{addr:?}: expected addrlen {expected_len}, got {:?}",
+            pushed.op
+        );
         assert!(el.driver.connect_retries[0].next_at.is_none());
 
         // A second EAGAIN waits twice as long.
@@ -14897,15 +14844,46 @@ mod tests {
     }
 
     /// The targets the refused-push tests start: a TCP connect to a local
-    /// listener, a TLS connect to the same listener, and a Unix connect to a
-    /// path. The connect never runs, since
-    /// no test here submits the ring.
+    /// listener, a TLS connect to the same listener, a Unix connect to a
+    /// path, and a Unix connect to an abstract name. The connect never runs,
+    /// since no test here submits the ring.
     enum PushTarget {
         Tcp(std::net::SocketAddr),
         /// A TCP connect that sets up TLS client state first
         /// (`start_connect_tls`); needs a loop from `make_push_loop`.
         Tls(std::net::SocketAddr),
         Unix(std::path::PathBuf),
+        UnixAbstract(Vec<u8>),
+    }
+
+    /// The address length a Connect for `target` must carry, computed apart
+    /// from the driver.
+    fn push_target_addrlen(target: &PushTarget) -> libc::socklen_t {
+        let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        match target {
+            PushTarget::Tcp(addr) | PushTarget::Tls(addr) => {
+                crate::backend::sockaddr::socket_addr_to_sockaddr(*addr, &mut storage)
+            }
+            PushTarget::Unix(path) => crate::backend::UnixAddr::Path(path.clone())
+                .to_sockaddr(&mut storage)
+                .unwrap(),
+            PushTarget::UnixAbstract(name) => crate::backend::UnixAddr::Abstract(name.clone())
+                .to_sockaddr(&mut storage)
+                .unwrap(),
+        }
+    }
+
+    /// Assert that `sqe` is a Connect whose address length is `target`'s.
+    fn assert_connect_addrlen(sqe: &crate::backend::uring::sqe::Sqe, target: &PushTarget) {
+        let expected = push_target_addrlen(target);
+        assert!(
+            matches!(
+                sqe.op,
+                crate::backend::uring::sqe::Op::Connect { addrlen, .. } if addrlen == expected
+            ),
+            "expected a Connect with addrlen {expected}, got {:?}",
+            sqe.op
+        );
     }
 
     /// A test loop for `target`: one with a TLS client config when the target
@@ -14929,10 +14907,11 @@ mod tests {
         }
     }
 
-    fn push_targets(listener: &std::net::TcpListener) -> [PushTarget; 2] {
+    fn push_targets(listener: &std::net::TcpListener) -> [PushTarget; 3] {
         [
             PushTarget::Tcp(listener.local_addr().unwrap()),
             PushTarget::Unix(std::path::PathBuf::from("/tmp/ringline-39.sock")),
+            PushTarget::UnixAbstract(b"ringline-39\0abstract".to_vec()),
         ]
     }
 
@@ -14947,7 +14926,12 @@ mod tests {
         let token = match target {
             PushTarget::Tcp(addr) => ctx.start_connect(*addr, timeout),
             PushTarget::Tls(addr) => ctx.start_connect_tls(*addr, "localhost", timeout),
-            PushTarget::Unix(path) => ctx.start_connect_unix(path, timeout),
+            PushTarget::Unix(path) => {
+                ctx.start_connect_unix(&crate::backend::UnixAddr::Path(path.clone()), timeout)
+            }
+            PushTarget::UnixAbstract(name) => {
+                ctx.start_connect_unix(&crate::backend::UnixAddr::Abstract(name.clone()), timeout)
+            }
         }?;
         // A plaintext target is marked direct, as `ConnectFuture::submit`
         // does; a TLS one is not.
@@ -15009,11 +14993,13 @@ mod tests {
             let again = el.driver.connect_retries[0].next_at.expect("rescheduled");
             assert!(again >= due + 2 * PUSH_RETRY_BACKOFF_MIN);
 
-            // Due, and taken: the Connect is in the kernel.
+            // Due, and taken: the Connect is in the kernel, with the
+            // target's address length.
             el.retry_connects(again);
             let pushed = el.driver.ring.last_pushed.expect("a Connect was pushed");
             let ud = UserData::encode(OpTag::Connect, ci, token.generation);
             assert_eq!(pushed.user_data, ud.raw());
+            assert_connect_addrlen(&pushed, &target);
             assert!(el.driver.connect_retries[0].next_at.is_none());
 
             // Its completion connects it, and the entry is dropped.
@@ -15771,6 +15757,973 @@ mod tests {
             cs.recv_direct = false;
         }
         peer
+    }
+
+    // ---- Zero-copy TLS ciphertext runs (RINGLINE-62) ----
+
+    const ZC_F_MORE: u32 = 2; // IORING_CQE_F_MORE
+    const ZC_F_NOTIF: u32 = 8; // IORING_CQE_F_NOTIF
+    /// Three records' worth: three send-pool slots of 16448 bytes.
+    const ZC_PLAINTEXT: usize = 40_000;
+
+    /// A loop with 16448-byte slots, room for several three-record sends,
+    /// and TLS runs of at least `threshold` bytes sent zero-copy.
+    fn tls_zc_test_loop(threshold: u32) -> AsyncEventLoop<NoopHandler> {
+        make_test_loop_with_config(
+            test_config_builder()
+                .send_pool(32, 16448)
+                .tls_send_zc_threshold(threshold)
+                .build()
+                .expect("valid config"),
+        )
+    }
+
+    /// An established TLS connection on `el`, with its token and peer.
+    fn tls_zc_conn(
+        el: &mut AsyncEventLoop<NoopHandler>,
+    ) -> (u32, crate::handler::ConnId, TlsTestPeer) {
+        let conn_index = accept_connection(el);
+        let generation = el.driver.connections.generation(conn_index);
+        let token = crate::handler::ConnId::new(conn_index, generation);
+        let peer = install_handshaked_tls_with_peer(el, conn_index);
+        (conn_index, token, peer)
+    }
+
+    /// Admit an awaited TLS send of `len` bytes of `byte` against its
+    /// ciphertext bound.
+    fn admit_tls_send(
+        el: &mut AsyncEventLoop<NoopHandler>,
+        token: crate::handler::ConnId,
+        byte: u8,
+        len: usize,
+    ) -> SendId {
+        let slots = el
+            .driver
+            .tls_table
+            .as_ref()
+            .unwrap()
+            .ciphertext_capacity(token.index, len)
+            .expect("TLS state")
+            .slots(16448)
+            .expect("a bound");
+        admit_bounded_send(el, token, &vec![byte; len], slots)
+    }
+
+    /// The bytes the iovecs of slab entry `slab_idx` describe, in order.
+    fn slab_entry_bytes(el: &AsyncEventLoop<NoopHandler>, slab_idx: u16, iovs: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        for i in 0..iovs {
+            let iov = el.driver.send_slab.iovec(slab_idx, i);
+            // SAFETY: the entry is in use and its iovecs point into pool
+            // slots it holds.
+            out.extend_from_slice(unsafe {
+                std::slice::from_raw_parts(iov.iov_base as *const u8, iov.iov_len)
+            });
+        }
+        out
+    }
+
+    /// A TLS send whose run reaches the threshold goes out as one
+    /// `SENDMSG_ZC` over its slots, in record order. The send settles at the
+    /// operation CQE, and the slots stay held until the notification lands.
+    #[test]
+    fn a_tls_run_at_the_threshold_is_sent_zero_copy_and_holds_its_slots_until_notified() {
+        let mut el = tls_zc_test_loop(1);
+        let (conn_index, token, mut peer) = tls_zc_conn(&mut el);
+        let free_before = el.driver.send_copy_pool.free_count();
+        let zc_before = metrics::RING.value(metrics::ring::TLS_SEND_ZC).unwrap_or(0);
+
+        let id = admit_tls_send(&mut el, token, b'q', ZC_PLAINTEXT);
+        let pushed = UserData(el.driver.ring.last_pushed.as_ref().unwrap().user_data);
+        assert_eq!(pushed.tag(), Some(OpTag::SendMsgZc));
+        assert!(matches!(
+            last_pushed_op(&el),
+            crate::backend::uring::sqe::Op::SendMsgZc { .. }
+        ));
+        assert!(metrics::RING.value(metrics::ring::TLS_SEND_ZC).unwrap_or(0) > zc_before);
+        let slab_idx = pushed.payload() as u16;
+        let held = free_before - el.driver.send_copy_pool.free_count();
+        assert_eq!(held, 3, "three records, three slots");
+        let total = el.driver.send_slab.total_len(slab_idx);
+        let wire = slab_entry_bytes(&el, slab_idx, held);
+        assert_eq!(wire.len(), total as usize);
+        assert_eq!(
+            peer.decrypt(&wire).as_deref(),
+            Ok(&vec![b'q'; ZC_PLAINTEXT][..]),
+            "the run's records decrypt in order"
+        );
+
+        el.test_dispatch_cqe(pushed.raw(), total as i32, ZC_F_MORE);
+        el.drain_settled_sends();
+        assert_eq!(
+            el.executor
+                .take_send_result(id)
+                .expect("settled at the operation CQE")
+                .expect("succeeded"),
+            ZC_PLAINTEXT as u32
+        );
+        assert!(!el.driver.send_queues[conn_index as usize].in_flight);
+        assert!(el.driver.send_slab.in_use(slab_idx));
+        assert_eq!(
+            free_before - el.driver.send_copy_pool.free_count(),
+            3,
+            "the slots wait for the notification"
+        );
+
+        el.test_dispatch_cqe(pushed.raw(), 0, ZC_F_NOTIF);
+        assert!(!el.driver.send_slab.in_use(slab_idx));
+        assert_eq!(
+            el.driver.send_copy_pool.free_count(),
+            free_before,
+            "every slot of the run is released with the entry"
+        );
+    }
+
+    /// A short zero-copy run waits for room and goes on zero-copy; a send
+    /// whose bytes were all in the short part settles at once, and the slots
+    /// are released only after the notification of each operation.
+    #[test]
+    fn a_short_zero_copy_tls_run_settles_what_it_sent_and_waits_for_every_notification() {
+        let mut el = tls_zc_test_loop(1);
+        let (conn_index, token, _peer) = tls_zc_conn(&mut el);
+        let free_before = el.driver.send_copy_pool.free_count();
+        // Two sends queued behind an in-flight one go out as one run.
+        el.driver.send_queues[conn_index as usize].in_flight = true;
+        let first = admit_tls_send(&mut el, token, b'a', ZC_PLAINTEXT);
+        let second = admit_tls_send(&mut el, token, b'b', ZC_PLAINTEXT);
+        assert_eq!(el.driver.send_queues[conn_index as usize].queue.len(), 6);
+        assert!(el.driver.submit_next_queued(conn_index));
+        let pushed = UserData(el.driver.ring.last_pushed.as_ref().unwrap().user_data);
+        assert_eq!(pushed.tag(), Some(OpTag::SendMsgZc));
+        let slab_idx = pushed.payload() as u16;
+        let total = el.driver.send_slab.total_len(slab_idx);
+        let first_len = slab_entry_bytes(&el, slab_idx, 3).len() as i32;
+
+        // The first send's records and nothing more.
+        el.test_dispatch_cqe(pushed.raw(), first_len, ZC_F_MORE);
+        el.drain_settled_sends();
+        assert_eq!(
+            el.executor.take_send_result(first).unwrap().unwrap(),
+            ZC_PLAINTEXT as u32
+        );
+        assert!(el.executor.take_send_result(second).is_none());
+        assert_waits_on_poll(&el, conn_index, false);
+        let poll = pollout_ud(&el, conn_index);
+        el.test_dispatch_cqe(poll, libc::POLLOUT as i32, 0);
+        assert!(
+            matches!(
+                last_pushed_op(&el),
+                crate::backend::uring::sqe::Op::SendMsgZc { .. }
+            ),
+            "the rest goes zero-copy too"
+        );
+        el.test_dispatch_cqe(pushed.raw(), total as i32 - first_len, ZC_F_MORE);
+        el.drain_settled_sends();
+        assert_eq!(
+            el.executor.take_send_result(second).unwrap().unwrap(),
+            ZC_PLAINTEXT as u32
+        );
+        el.test_dispatch_cqe(pushed.raw(), 0, ZC_F_NOTIF);
+        assert!(
+            el.driver.send_slab.in_use(slab_idx),
+            "one notification is still owed"
+        );
+        assert_eq!(free_before - el.driver.send_copy_pool.free_count(), 6);
+        el.test_dispatch_cqe(pushed.raw(), 0, ZC_F_NOTIF);
+        assert!(!el.driver.send_slab.in_use(slab_idx));
+        assert_eq!(el.driver.send_copy_pool.free_count(), free_before);
+    }
+
+    /// A zero-copy run whose completions outlive the connection (closed and
+    /// its slot reused) releases its entry and every slot once the
+    /// notification lands, and touches nothing of the new occupant.
+    #[test]
+    fn a_zero_copy_tls_run_that_outlives_its_connection_releases_its_slots() {
+        let mut el = tls_zc_test_loop(1);
+        let (conn_index, token, _peer) = tls_zc_conn(&mut el);
+        let free_before = el.driver.send_copy_pool.free_count();
+        let _id = admit_tls_send(&mut el, token, b'c', ZC_PLAINTEXT);
+        let pushed = UserData(el.driver.ring.last_pushed.as_ref().unwrap().user_data);
+        assert_eq!(pushed.tag(), Some(OpTag::SendMsgZc));
+        let slab_idx = pushed.payload() as u16;
+        let total = el.driver.send_slab.total_len(slab_idx);
+
+        el.driver.connections.release(conn_index);
+        assert_eq!(el.driver.connections.allocate(), Some(conn_index));
+
+        el.test_dispatch_cqe(pushed.raw(), total as i32, ZC_F_MORE);
+        assert!(el.driver.send_slab.in_use(slab_idx));
+        assert_eq!(free_before - el.driver.send_copy_pool.free_count(), 3);
+        el.test_dispatch_cqe(pushed.raw(), 0, ZC_F_NOTIF);
+        assert!(!el.driver.send_slab.in_use(slab_idx));
+        assert_eq!(el.driver.send_copy_pool.free_count(), free_before);
+    }
+
+    /// An abort while a zero-copy run is in the kernel fails nothing twice
+    /// and leaks nothing: the run's error completion settles its send, and
+    /// the notification releases the slots.
+    #[test]
+    fn an_abort_during_a_zero_copy_tls_run_releases_its_slots_after_the_notification() {
+        let mut el = tls_zc_test_loop(1);
+        let (conn_index, token, _peer) = tls_zc_conn(&mut el);
+        let free_before = el.driver.send_copy_pool.free_count();
+        let id = admit_tls_send(&mut el, token, b'd', ZC_PLAINTEXT);
+        let pushed = UserData(el.driver.ring.last_pushed.as_ref().unwrap().user_data);
+        let slab_idx = pushed.payload() as u16;
+
+        assert!(el.driver.abort(conn_index));
+        el.test_dispatch_cqe(pushed.raw(), -libc::ECANCELED, ZC_F_MORE);
+        el.drain_settled_sends();
+        assert!(el.executor.take_send_result(id).expect("settled").is_err());
+        assert!(el.driver.send_slab.in_use(slab_idx));
+        el.test_dispatch_cqe(pushed.raw(), 0, ZC_F_NOTIF);
+        assert!(!el.driver.send_slab.in_use(slab_idx));
+        assert_eq!(el.driver.send_copy_pool.free_count(), free_before);
+    }
+
+    /// At worker exit a zero-copy run's slots are released once its
+    /// notification lands, as a guarded send's entry is.
+    #[test]
+    fn a_zero_copy_tls_run_at_shutdown_releases_its_slots_after_the_notification() {
+        let mut el = tls_zc_test_loop(1);
+        let (_conn_index, token, _peer) = tls_zc_conn(&mut el);
+        let free_before = el.driver.send_copy_pool.free_count();
+        let _id = admit_tls_send(&mut el, token, b'e', ZC_PLAINTEXT);
+        let pushed = UserData(el.driver.ring.last_pushed.as_ref().unwrap().user_data);
+        let slab_idx = pushed.payload() as u16;
+        let total = el.driver.send_slab.total_len(slab_idx);
+        el.driver
+            .handle_shutdown_cqe(pushed.raw(), total as i32, ZC_F_MORE);
+        assert!(el.driver.send_slab.in_use(slab_idx));
+        el.driver.handle_shutdown_cqe(pushed.raw(), 0, ZC_F_NOTIF);
+        assert!(!el.driver.send_slab.in_use(slab_idx));
+        assert_eq!(el.driver.send_copy_pool.free_count(), free_before);
+    }
+
+    /// Under `PoolUsed`, a run goes out copying while the pool has fewer than
+    /// half its slots free, so zero-copy runs awaiting notifications cannot take the pool,
+    /// and goes zero-copy again once notifications return slots.
+    #[test]
+    fn a_tls_run_is_copied_while_the_pool_is_over_half_used() {
+        let mut el = make_test_loop_with_config(
+            test_config_builder()
+                .send_pool(32, 16448)
+                .tls_send_zc_threshold(1)
+                .tls_send_zc_pool_limit(crate::config::TlsSendZcPoolLimit::PoolUsed)
+                .build()
+                .expect("valid config"),
+        );
+        let (_conn_index, token, _peer) = tls_zc_conn(&mut el);
+        let owner = crate::buffer::send_copy::SlotOwner::NONE;
+        // 32 slots; a three-slot run leaves 29 free, so hold 14 to leave 15.
+        let hoard: Vec<u16> = (0..14)
+            .map(|_| {
+                el.driver
+                    .send_copy_pool
+                    .copy_in(owner, &[0u8; 8])
+                    .expect("a free slot")
+                    .0
+            })
+            .collect();
+        let _a = admit_tls_send(&mut el, token, b'g', ZC_PLAINTEXT);
+        let first = UserData(el.driver.ring.last_pushed.as_ref().unwrap().user_data);
+        assert_eq!(
+            first.tag(),
+            Some(OpTag::SendMsgCoalesced),
+            "15 of 32 slots free after the run: sent copying"
+        );
+        let total = el.driver.send_slab.total_len(first.payload() as u16);
+        el.test_dispatch_cqe(first.raw(), total as i32, 0);
+        for slot in hoard {
+            el.driver.send_copy_pool.release(slot);
+        }
+        let _b = admit_tls_send(&mut el, token, b'h', ZC_PLAINTEXT);
+        let second = UserData(el.driver.ring.last_pushed.as_ref().unwrap().user_data);
+        assert_eq!(
+            second.tag(),
+            Some(OpTag::SendMsgZc),
+            "the slots are back, so the next run is zero-copy"
+        );
+    }
+
+    /// As [`tls_zc_test_loop`], with `TlsSendZcPoolLimit::ZeroCopyHeld` set
+    /// explicitly so the tests do not depend on the default.
+    fn tls_zc_held_test_loop() -> AsyncEventLoop<NoopHandler> {
+        make_test_loop_with_config(
+            test_config_builder()
+                .send_pool(32, 16448)
+                .tls_send_zc_threshold(1)
+                .tls_send_zc_pool_limit(crate::config::TlsSendZcPoolLimit::ZeroCopyHeld)
+                .build()
+                .expect("valid config"),
+        )
+    }
+
+    /// Under `ZeroCopyHeld`, slots held by other sends do not turn zero-copy
+    /// off: with 15 of 32 slots free, the case that
+    /// `a_tls_run_is_copied_while_the_pool_is_over_half_used` copies, the
+    /// run goes zero-copy.
+    #[test]
+    fn under_zero_copy_held_other_slots_do_not_turn_zero_copy_off() {
+        let mut el = tls_zc_held_test_loop();
+        let (_conn_index, token, _peer) = tls_zc_conn(&mut el);
+        let owner = crate::buffer::send_copy::SlotOwner::NONE;
+        let _hoard: Vec<u16> = (0..14)
+            .map(|_| {
+                el.driver
+                    .send_copy_pool
+                    .copy_in(owner, &[0u8; 8])
+                    .expect("a free slot")
+                    .0
+            })
+            .collect();
+        let _a = admit_tls_send(&mut el, token, b'g', ZC_PLAINTEXT);
+        let first = UserData(el.driver.ring.last_pushed.as_ref().unwrap().user_data);
+        assert_eq!(first.tag(), Some(OpTag::SendMsgZc));
+        assert_eq!(el.driver.send_slab.zc_slots(), 3);
+    }
+
+    /// Under `ZeroCopyHeld`, a peer that stops reading cannot take the pool
+    /// from other connections: its zero-copy runs, whose notifications never
+    /// land, hold at most half the pool, its later runs go out copying and
+    /// return their slots at their completion, and another connection can
+    /// then take the other half.
+    #[test]
+    fn under_zero_copy_held_a_peer_that_does_not_read_holds_at_most_half_the_pool() {
+        let mut el = tls_zc_held_test_loop();
+        let (_conn_index, token, _peer) = tls_zc_conn(&mut el);
+        let mut zero_copy = 0;
+        let mut copied = 0;
+        // Eight three-slot sends, 24 slots: more than half of the 32.
+        for byte in 0..8u8 {
+            let _id = admit_tls_send(&mut el, token, b'a' + byte, ZC_PLAINTEXT);
+            let pushed = UserData(el.driver.ring.last_pushed.as_ref().unwrap().user_data);
+            let total = el.driver.send_slab.total_len(pushed.payload() as u16);
+            // The operation completes; for a zero-copy run the notification
+            // never comes, as for a peer that leaves the bytes unacknowledged.
+            match pushed.tag() {
+                Some(OpTag::SendMsgZc) => {
+                    zero_copy += 1;
+                    el.test_dispatch_cqe(pushed.raw(), total as i32, ZC_F_MORE);
+                }
+                Some(OpTag::SendMsgCoalesced) => {
+                    copied += 1;
+                    el.test_dispatch_cqe(pushed.raw(), total as i32, 0);
+                }
+                other => panic!("unexpected op {other:?}"),
+            }
+            el.drain_settled_sends();
+            assert!(
+                el.driver.send_slab.zc_slots() * 2 <= el.driver.send_copy_pool.slot_count(),
+                "zero-copy runs hold {} of {} slots",
+                el.driver.send_slab.zc_slots(),
+                el.driver.send_copy_pool.slot_count()
+            );
+        }
+        assert_eq!(
+            (zero_copy, copied),
+            (5, 3),
+            "15 slots zero-copy, then copying"
+        );
+        assert_eq!(el.driver.send_slab.zc_notif_slots(), 15);
+        assert!(el.driver.send_copy_pool.free_count() >= 16);
+        // Another connection's 16-slot send is admitted.
+        let other = accept_connection(&mut el);
+        let other = crate::handler::ConnId::new(other, el.driver.connections.generation(other));
+        let free = el.driver.send_copy_pool.free_count();
+        let _b = admit_bounded_send(&mut el, other, &vec![b'z'; 16 * 16448], 16);
+        assert_eq!(free - el.driver.send_copy_pool.free_count(), 16);
+    }
+
+    /// The path that submits a queued run (`Driver::submit_next_queued`)
+    /// also sends a Unix-domain connection's run copying.
+    #[test]
+    fn a_queued_tls_run_on_a_unix_connection_is_copied() {
+        let mut el = tls_zc_test_loop(1);
+        let (conn_index, token, _peer) = tls_zc_conn(&mut el);
+        el.driver.connections.get_mut(conn_index).unwrap().peer_addr =
+            Some(crate::connection::PeerAddr::Unix("/tmp/rl62".into()));
+        el.driver.send_queues[conn_index as usize].in_flight = true;
+        let _a = admit_tls_send(&mut el, token, b'a', ZC_PLAINTEXT);
+        let _b = admit_tls_send(&mut el, token, b'b', ZC_PLAINTEXT);
+        assert!(el.driver.submit_next_queued(conn_index));
+        assert_eq!(
+            UserData(el.driver.ring.last_pushed.as_ref().unwrap().user_data).tag(),
+            Some(OpTag::SendMsgCoalesced)
+        );
+    }
+
+    /// `-ENOMEM` on a zero-copy TLS run (with `F_MORE`, as the kernel can
+    /// post it) sends the rest with one copying `sendmsg`, settles both sends
+    /// in order, and frees all six slots once the notification lands.
+    #[test]
+    fn a_zero_copy_tls_run_refused_with_enomem_is_sent_with_one_copying_sendmsg() {
+        let mut el = tls_zc_test_loop(1);
+        let (conn_index, token, _peer) = tls_zc_conn(&mut el);
+        let free_before = el.driver.send_copy_pool.free_count();
+        el.driver.send_queues[conn_index as usize].in_flight = true;
+        let first = admit_tls_send(&mut el, token, b'a', ZC_PLAINTEXT);
+        let second = admit_tls_send(&mut el, token, b'b', ZC_PLAINTEXT);
+        assert!(el.driver.submit_next_queued(conn_index));
+        let pushed = UserData(el.driver.ring.last_pushed.as_ref().unwrap().user_data);
+        assert_eq!(pushed.tag(), Some(OpTag::SendMsgZc));
+        let slab_idx = pushed.payload() as u16;
+        let total = el.driver.send_slab.total_len(slab_idx);
+        let enomem_before = metrics::POOL
+            .value(metrics::pool::SEND_ZC_ENOMEM)
+            .unwrap_or(0);
+
+        el.test_dispatch_cqe(pushed.raw(), -libc::ENOMEM, ZC_F_MORE);
+        assert!(
+            matches!(
+                last_pushed_op(&el),
+                crate::backend::uring::sqe::Op::SendMsg { .. }
+            ),
+            "one plain sendmsg of the whole run"
+        );
+        assert!(
+            metrics::POOL
+                .value(metrics::pool::SEND_ZC_ENOMEM)
+                .unwrap_or(0)
+                > enomem_before
+        );
+        assert!(!el.driver.send_queues[conn_index as usize].room_waited);
+
+        el.test_dispatch_cqe(pushed.raw(), total as i32, 0);
+        el.drain_settled_sends();
+        assert_eq!(
+            el.executor.take_send_result(first).unwrap().unwrap(),
+            ZC_PLAINTEXT as u32
+        );
+        assert_eq!(
+            el.executor.take_send_result(second).unwrap().unwrap(),
+            ZC_PLAINTEXT as u32
+        );
+        assert!(
+            el.driver.send_slab.in_use(slab_idx),
+            "the notification of the refused attempt is still owed"
+        );
+        assert_eq!(free_before - el.driver.send_copy_pool.free_count(), 6);
+        el.test_dispatch_cqe(pushed.raw(), 0, ZC_F_NOTIF);
+        assert!(!el.driver.send_slab.in_use(slab_idx));
+        assert_eq!(el.driver.send_copy_pool.free_count(), free_before);
+    }
+
+    /// A run goes out with a copying `sendmsg` below the threshold, with the
+    /// threshold off, on a Unix-domain connection, and on a connection at
+    /// `zero_copy_hold_cap`, and so does a plaintext run at the threshold.
+    #[test]
+    fn tls_runs_below_the_threshold_on_unix_or_at_the_cap_are_copied() {
+        let run_tag = |el: &mut AsyncEventLoop<NoopHandler>, token| {
+            let _id = admit_tls_send(el, token, b'f', ZC_PLAINTEXT);
+            UserData(el.driver.ring.last_pushed.as_ref().unwrap().user_data).tag()
+        };
+        // Below the threshold, and off.
+        for threshold in [ZC_PLAINTEXT as u32 * 2, 0] {
+            let mut el = tls_zc_test_loop(threshold);
+            let (_c, token, _peer) = tls_zc_conn(&mut el);
+            assert_eq!(
+                run_tag(&mut el, token),
+                Some(OpTag::SendMsgCoalesced),
+                "threshold {threshold}"
+            );
+        }
+        // Unix-domain.
+        {
+            let mut el = tls_zc_test_loop(1);
+            let (conn_index, token, _peer) = tls_zc_conn(&mut el);
+            el.driver.connections.get_mut(conn_index).unwrap().peer_addr =
+                Some(crate::connection::PeerAddr::Unix("/tmp/rl62".into()));
+            assert_eq!(run_tag(&mut el, token), Some(OpTag::SendMsgCoalesced));
+        }
+        // At the cap: the slab (8 entries) over half used, all of them this
+        // connection's.
+        {
+            let mut el = make_test_loop_with_config(
+                test_config_builder()
+                    .send_pool(32, 16448)
+                    .tls_send_zc_threshold(1)
+                    .zero_copy_hold_cap(1)
+                    .build()
+                    .expect("valid config"),
+            );
+            let (conn_index, token, _peer) = tls_zc_conn(&mut el);
+            let generation = token.generation;
+            let iov = [libc::iovec {
+                iov_base: std::ptr::null_mut(),
+                iov_len: 1,
+            }];
+            for _ in 0..5 {
+                el.driver
+                    .send_slab
+                    .allocate(
+                        conn_index,
+                        generation,
+                        &iov,
+                        u16::MAX,
+                        [const { None }; crate::buffer::send_slab::MAX_GUARDS],
+                        0,
+                        1,
+                    )
+                    .expect("a free entry");
+            }
+            assert_eq!(run_tag(&mut el, token), Some(OpTag::SendMsgCoalesced));
+        }
+        // Plaintext.
+        {
+            let mut el = tls_zc_test_loop(1);
+            let conn_index = accept_connection(&mut el);
+            let generation = el.driver.connections.generation(conn_index);
+            let token = crate::handler::ConnId::new(conn_index, generation);
+            el.driver
+                .make_ctx()
+                .send(token, &[b'p'; ZC_PLAINTEXT])
+                .expect("send");
+            assert_eq!(
+                UserData(el.driver.ring.last_pushed.as_ref().unwrap().user_data).tag(),
+                Some(OpTag::SendMsgCoalesced)
+            );
+        }
+    }
+
+    /// End to end over loopback TCP: two TLS sends sent as zero-copy runs
+    /// reach a rustls peer in order, every record decrypts, and every slot
+    /// comes back once the kernel's notifications land.
+    #[test]
+    fn zero_copy_tls_runs_reach_a_tcp_peer_in_order_and_return_every_slot() {
+        zero_copy_tls_runs_reach_a_tcp_peer(tls_zc_test_loop(1));
+    }
+
+    /// The loopback test of
+    /// `zero_copy_tls_runs_reach_a_tcp_peer_in_order_and_return_every_slot`
+    /// on `el`. A run names the registered send pool when `el` has one
+    /// (`tls_zc_fixed_buf`), so the kernel took the fixed-buffer
+    /// `SENDMSG_ZC` if the records arrive.
+    fn zero_copy_tls_runs_reach_a_tcp_peer(mut el: AsyncEventLoop<NoopHandler>) {
+        use std::os::fd::{AsRawFd, OwnedFd};
+        let (conn_index, token, mut peer) = tls_zc_conn(&mut el);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).expect("connect");
+        let (server, _) = listener.accept().expect("accept");
+        el.driver
+            .ring
+            .register_files_update(conn_index, &[server.as_raw_fd()])
+            .expect("register_files_update failed");
+        let peer_fd = OwnedFd::from(client);
+        let free_before = el.driver.send_copy_pool.free_count();
+
+        let first = admit_tls_send(&mut el, token, b'x', ZC_PLAINTEXT);
+        assert_eq!(
+            UserData(el.driver.ring.last_pushed.as_ref().unwrap().user_data).tag(),
+            Some(OpTag::SendMsgZc)
+        );
+        match el.driver.tls_zc_fixed_buf {
+            Some(buf) => assert!(
+                matches!(
+                    last_pushed_op(&el),
+                    crate::backend::uring::sqe::Op::SendMsgZcFixed { buf_index, .. } if buf_index == buf
+                ),
+                "the run names the registered send pool"
+            ),
+            None => assert!(matches!(
+                last_pushed_op(&el),
+                crate::backend::uring::sqe::Op::SendMsgZc { .. }
+            )),
+        }
+        let second = admit_tls_send(&mut el, token, b'y', ZC_PLAINTEXT);
+        let mut wire = Vec::new();
+        let mut buf = vec![0u8; 1 << 16];
+        for _ in 0..256 {
+            if !el.driver.send_queues[conn_index as usize].in_flight
+                && el.driver.send_copy_pool.free_count() == free_before
+            {
+                break;
+            }
+            while let Some(n) = try_recv(&peer_fd, &mut buf) {
+                if n == 0 {
+                    break;
+                }
+                wire.extend_from_slice(&buf[..n]);
+            }
+            el.driver
+                .ring
+                .submit_and_wait_timeout(1, std::time::Duration::from_millis(10))
+                .ok();
+            el.drain_completions();
+        }
+        while let Some(n) = try_recv(&peer_fd, &mut buf) {
+            if n == 0 {
+                break;
+            }
+            wire.extend_from_slice(&buf[..n]);
+        }
+        el.drain_settled_sends();
+        for id in [first, second] {
+            assert_eq!(
+                el.executor
+                    .take_send_result(id)
+                    .expect("settled")
+                    .expect("ok"),
+                ZC_PLAINTEXT as u32
+            );
+        }
+        let mut expect = vec![b'x'; ZC_PLAINTEXT];
+        expect.extend_from_slice(&[b'y'; ZC_PLAINTEXT]);
+        assert_eq!(peer.decrypt(&wire).as_deref(), Ok(&expect[..]));
+        assert_eq!(
+            el.driver.send_copy_pool.free_count(),
+            free_before,
+            "every slot came back after the notifications"
+        );
+        assert_eq!(el.driver.send_slab.free_count(), 8);
+        drop(server);
+    }
+
+    /// A loop as `tls_zc_test_loop(1)` that registers its send pool
+    /// (`tls_send_zc_registered`, RINGLINE-64), after the fixed-buffer send
+    /// probe has run, as launch runs it before the workers start.
+    fn tls_zc_registered_test_loop() -> AsyncEventLoop<NoopHandler> {
+        let _ = crate::backend::uring::fixed_send::probe_once();
+        make_test_loop_with_config(
+            test_config_builder()
+                .send_pool(32, 16448)
+                .tls_send_zc_threshold(1)
+                .tls_send_zc_registered(true)
+                .tls_client(
+                    ringline_tls_config::TlsClientConfig::builder()
+                        .build()
+                        .unwrap(),
+                )
+                .max_registered_regions(4)
+                .build()
+                .expect("valid config"),
+        )
+    }
+
+    /// With `tls_send_zc_registered`, a worker whose probe passed a fixed
+    /// `SENDMSG_ZC` from base pages (Linux 6.15 and later) registers its send
+    /// pool in the slot past `max_registered_regions`, in base pages, and runs
+    /// name it; on a kernel where the probe did not pass, the pool is not
+    /// registered. Without the setting nothing is added to the table.
+    #[test]
+    fn tls_send_zc_registered_registers_the_send_pool_in_base_pages() {
+        let el = tls_zc_registered_test_loop();
+        let (start, len) = el.driver.send_copy_pool.backing_range();
+        assert_eq!(len, 32 * 16448);
+        if !crate::smaps::small_folios_always() {
+            let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+            assert!(
+                crate::smaps::base_pages_in(&smaps, start, len, crate::smaps::thp_configured()),
+                "the pool was advised MADV_NOHUGEPAGE before it was touched"
+            );
+        }
+        let multi = crate::backend::uring::fixed_send::allowed().base.multi;
+        let iovecs = el.driver.fixed_buffers.iovecs();
+        if multi {
+            assert_eq!(iovecs.len(), 5, "four region slots and the pool's");
+            assert_eq!(
+                iovecs[4].iov_base as usize, start,
+                "slot 4 is the send pool"
+            );
+            assert_eq!(iovecs[4].iov_len, len);
+            assert!(el.driver.fixed_buffers.base_pages(4));
+            assert_eq!(el.driver.tls_zc_fixed_buf, Some(4));
+        } else {
+            assert_eq!(
+                iovecs.len(),
+                4,
+                "a pool no run would name is not registered"
+            );
+            assert_eq!(el.driver.tls_zc_fixed_buf, None);
+        }
+        eprintln!(
+            "probe: fixed SENDMSG_ZC from the pool {}",
+            if multi { "passes" } else { "does not pass" }
+        );
+
+        let plain = tls_zc_test_loop(1);
+        assert_eq!(plain.driver.fixed_buffers.iovecs().len(), 64);
+        assert_eq!(plain.driver.tls_zc_fixed_buf, None);
+    }
+
+    /// With `tls_send_zc_pool_huge_pages`, the pool is mapped 2 MiB-aligned
+    /// and rounded up to 2 MiB, and where THP is `madvise` or `always` smaps
+    /// shows huge pages in it. It is registered and named exactly when the
+    /// probe passed a fixed `SENDMSG_ZC` from huge pages, which needs a kernel
+    /// with the charge fix (`docs/fixed-buffer-sends.md`).
+    #[test]
+    fn a_huge_page_send_pool_is_in_huge_pages_and_named_only_where_the_probe_passes() {
+        let _ = crate::backend::uring::fixed_send::probe_once();
+        let el = make_test_loop_with_config(
+            test_config_builder()
+                .send_pool(256, 16448)
+                .tls_send_zc_threshold(1)
+                .tls_send_zc_registered(true)
+                .tls_client(
+                    ringline_tls_config::TlsClientConfig::builder()
+                        .build()
+                        .unwrap(),
+                )
+                .tls_send_zc_pool_huge_pages(true)
+                .max_registered_regions(4)
+                .build()
+                .expect("valid config"),
+        );
+        let (start, len) = el.driver.send_copy_pool.backing_range();
+        assert_eq!(start % (2 << 20), 0, "2 MiB-aligned");
+        assert_eq!(len, (256usize * 16448).next_multiple_of(2 << 20));
+        let enabled = std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/enabled")
+            .unwrap_or_default();
+        let thp = enabled.contains("[always]") || enabled.contains("[madvise]");
+        let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+        let kib = crate::smaps::anon_huge_kib_in(&smaps, start, len);
+        eprintln!(
+            "THP enabled: {}; pool AnonHugePages {kib} kB of {} kB",
+            enabled.trim(),
+            len / 1024
+        );
+        if thp {
+            assert!(kib > 0, "THP {enabled} backs the pool with huge pages");
+        }
+        let multi = crate::backend::uring::fixed_send::allowed().huge.multi;
+        let base_pages =
+            crate::smaps::base_pages_in(&smaps, start, len, crate::smaps::thp_configured());
+        assert!(!base_pages);
+        assert_eq!(el.driver.tls_zc_fixed_buf, multi.then_some(4));
+        assert_eq!(
+            el.driver.fixed_buffers.iovecs().len(),
+            if multi { 5 } else { 4 }
+        );
+        eprintln!(
+            "probe: fixed SENDMSG_ZC from huge pages {}",
+            if multi { "passes" } else { "does not pass" }
+        );
+    }
+
+    /// The loopback test with the registered send pool: on a kernel whose
+    /// probe passes a fixed `SENDMSG_ZC` the runs name the pool and the
+    /// kernel sends them; on one where it does not they go out from plain
+    /// iovecs, as without the setting.
+    #[test]
+    fn zero_copy_tls_runs_from_the_registered_pool_reach_a_tcp_peer_in_order() {
+        zero_copy_tls_runs_reach_a_tcp_peer(tls_zc_registered_test_loop());
+    }
+
+    /// Over loopback with small socket buffers, a fixed-buffer run goes short
+    /// (or waits on `EAGAIN`) while the peer does not read; once it reads,
+    /// the rest is resent naming the pool from where the short send stopped,
+    /// partway into a slot, and every record arrives in order. Skipped where
+    /// the probe does not pass a fixed `SENDMSG_ZC` from base pages.
+    #[test]
+    fn a_short_fixed_tls_run_is_resent_from_the_pool_and_arrives_in_order() {
+        use crate::backend::uring::sqe::Op;
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        let mut el = tls_zc_registered_test_loop();
+        let Some(buf) = el.driver.tls_zc_fixed_buf else {
+            eprintln!("skipped: the probe did not pass a fixed SENDMSG_ZC from base pages");
+            return;
+        };
+        let (conn_index, token, mut peer) = tls_zc_conn(&mut el);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let small: libc::c_int = 4096;
+        // SAFETY: plain socket calls on a descriptor this test owns; the
+        // receive buffer is set before `connect` so the window starts small.
+        let client = unsafe {
+            let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+            assert!(fd >= 0, "socket");
+            let len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                (&small as *const libc::c_int).cast(),
+                len,
+            );
+            let mut sa: libc::sockaddr_in = std::mem::zeroed();
+            sa.sin_family = libc::AF_INET as libc::sa_family_t;
+            sa.sin_port = port.to_be();
+            sa.sin_addr.s_addr = u32::from_ne_bytes([127, 0, 0, 1]);
+            let rc = libc::connect(
+                fd,
+                (&sa as *const libc::sockaddr_in).cast(),
+                std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+            );
+            assert_eq!(rc, 0, "connect: {}", std::io::Error::last_os_error());
+            OwnedFd::from_raw_fd(fd)
+        };
+        let (server, _) = listener.accept().expect("accept");
+        // SAFETY: as above, on the accepted socket.
+        unsafe {
+            let len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            libc::setsockopt(
+                server.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUF,
+                (&small as *const libc::c_int).cast(),
+                len,
+            );
+        }
+        el.driver
+            .ring
+            .register_files_update(conn_index, &[server.as_raw_fd()])
+            .expect("register_files_update failed");
+        let free_before = el.driver.send_copy_pool.free_count();
+
+        let first = admit_tls_send(&mut el, token, b'm', ZC_PLAINTEXT);
+        assert!(
+            matches!(last_pushed_op(&el), Op::SendMsgZcFixed { buf_index, .. } if buf_index == buf)
+        );
+        let second = admit_tls_send(&mut el, token, b'n', ZC_PLAINTEXT);
+        // The peer does not read yet: the run cannot all go.
+        let mut short = false;
+        for _ in 0..100 {
+            el.driver
+                .ring
+                .submit_and_wait_timeout(1, std::time::Duration::from_millis(10))
+                .ok();
+            el.drain_completions();
+            if el.driver.send_queues[conn_index as usize]
+                .waiting_send
+                .is_some()
+            {
+                short = true;
+                break;
+            }
+        }
+        assert!(short, "a run waits for room behind a full socket");
+        let mut wire = Vec::new();
+        let mut rbuf = vec![0u8; 1 << 16];
+        let mut resent_fixed = false;
+        let mut resent_plain = false;
+        for _ in 0..2000 {
+            if !el.driver.send_queues[conn_index as usize].in_flight
+                && el.driver.send_copy_pool.free_count() == free_before
+            {
+                break;
+            }
+            while let Some(n) = try_recv(&client, &mut rbuf) {
+                if n == 0 {
+                    break;
+                }
+                wire.extend_from_slice(&rbuf[..n]);
+            }
+            el.driver
+                .ring
+                .submit_and_wait_timeout(1, std::time::Duration::from_millis(5))
+                .ok();
+            el.drain_completions();
+            resent_fixed |= matches!(last_pushed_op(&el), Op::SendMsgZcFixed { buf_index, .. } if buf_index == buf);
+            resent_plain |= matches!(last_pushed_op(&el), Op::SendMsgZc { .. });
+        }
+        while let Some(n) = try_recv(&client, &mut rbuf) {
+            if n == 0 {
+                break;
+            }
+            wire.extend_from_slice(&rbuf[..n]);
+        }
+        assert!(resent_fixed, "the rest is resent naming the pool");
+        assert!(!resent_plain, "no resend fell back to plain iovecs");
+        el.drain_settled_sends();
+        for id in [first, second] {
+            assert_eq!(
+                el.executor
+                    .take_send_result(id)
+                    .expect("settled")
+                    .expect("ok"),
+                ZC_PLAINTEXT as u32
+            );
+        }
+        let mut expect = vec![b'm'; ZC_PLAINTEXT];
+        expect.extend_from_slice(&[b'n'; ZC_PLAINTEXT]);
+        assert_eq!(peer.decrypt(&wire).as_deref(), Ok(&expect[..]));
+        assert_eq!(el.driver.send_copy_pool.free_count(), free_before);
+        drop(server);
+    }
+
+    /// A zero-copy run on a worker whose send pool is registered names its
+    /// buffer, and the rest of a short send is resent naming it too. A run
+    /// refused with `ENOMEM` still goes out as a copying `sendmsg`.
+    #[test]
+    fn a_zero_copy_tls_run_names_the_registered_pool_and_resends_its_rest_from_it() {
+        use crate::backend::uring::sqe::Op;
+        let mut el = tls_zc_test_loop(1);
+        // A buffer index the kernel never sees: nothing here is submitted.
+        el.driver.tls_zc_fixed_buf = Some(7);
+        let (conn_index, token, _peer) = tls_zc_conn(&mut el);
+        let fixed_before = metrics::RING
+            .value(metrics::ring::TLS_SEND_ZC_FIXED)
+            .unwrap_or(0);
+        el.driver.send_queues[conn_index as usize].in_flight = true;
+        let first = admit_tls_send(&mut el, token, b'a', ZC_PLAINTEXT);
+        let _second = admit_tls_send(&mut el, token, b'b', ZC_PLAINTEXT);
+        assert!(el.driver.submit_next_queued(conn_index));
+        let pushed = UserData(el.driver.ring.last_pushed.as_ref().unwrap().user_data);
+        assert_eq!(pushed.tag(), Some(OpTag::SendMsgZc));
+        assert!(matches!(
+            last_pushed_op(&el),
+            Op::SendMsgZcFixed { buf_index: 7, .. }
+        ));
+        assert!(
+            metrics::RING
+                .value(metrics::ring::TLS_SEND_ZC_FIXED)
+                .unwrap_or(0)
+                > fixed_before
+        );
+        let slab_idx = pushed.payload() as u16;
+        let first_len = slab_entry_bytes(&el, slab_idx, 3).len() as i32;
+        el.test_dispatch_cqe(pushed.raw(), first_len, ZC_F_MORE);
+        el.drain_settled_sends();
+        assert_eq!(
+            el.executor.take_send_result(first).unwrap().unwrap(),
+            ZC_PLAINTEXT as u32
+        );
+        let poll = pollout_ud(&el, conn_index);
+        el.test_dispatch_cqe(poll, libc::POLLOUT as i32, 0);
+        assert!(
+            matches!(last_pushed_op(&el), Op::SendMsgZcFixed { buf_index: 7, .. }),
+            "the rest names the pool too"
+        );
+        // A memlock refusal of the rest: a copying `sendmsg`, never fixed.
+        el.test_dispatch_cqe(pushed.raw(), -libc::ENOMEM, 0);
+        assert!(matches!(last_pushed_op(&el), Op::SendMsg { .. }));
+    }
+
+    /// The `Close` of an established TLS connection whose read half is open
+    /// goes behind a `CloseDrain` receive, so a peer's unread close_notify
+    /// and FIN do not turn the close into an RST (RINGLINE-57). One whose
+    /// read half has ended, a plaintext one, and one still in its handshake
+    /// close without it.
+    #[test]
+    fn only_an_open_tls_read_half_drains_before_its_close() {
+        for (tls, read_open, established, drains) in [
+            (true, true, true, true),
+            (true, false, true, false),
+            (false, true, true, false),
+            (true, true, false, false),
+        ] {
+            let mut el = make_test_loop();
+            let conn_index = accept_connection(&mut el);
+            if tls {
+                install_handshaked_tls(&mut el, conn_index);
+            }
+            if let Some(cs) = el.driver.connections.get_mut(conn_index) {
+                cs.established = established;
+                if !read_open {
+                    cs.note_eof(false);
+                }
+                cs.lifecycle = Lifecycle::Closing;
+            }
+            el.driver
+                .submit_committed_close(conn_index)
+                .expect("the close chain is pushed");
+            assert_eq!(el.driver.ring.pushed_closes, vec![(conn_index, false)]);
+            let expected: Vec<u32> = if drains { vec![conn_index] } else { vec![] };
+            assert_eq!(
+                el.driver.ring.pushed_close_drains, expected,
+                "tls {tls}, read open {read_open}, established {established}"
+            );
+        }
     }
 
     /// A Close that completes before the TLS receive it cancelled moves the
@@ -20702,7 +21655,7 @@ mod tests {
                             // Error path: mark_awaiting + should_release.
                             // May need explicit release if should_release is true.
                             if el.driver.send_slab.in_use(slab_idx) && el.driver.send_slab.should_release(slab_idx) {
-                                el.driver.send_slab.release(slab_idx);
+                                let _ = el.driver.send_slab.release(slab_idx);
                             }
                         }
                         ZcAction::ErrorThenNotif => {
@@ -20716,7 +21669,7 @@ mod tests {
                         ZcAction::Zero => {
                             el.test_dispatch_cqe(ud.raw(), 0, 0);
                             if el.driver.send_slab.in_use(slab_idx) && el.driver.send_slab.should_release(slab_idx) {
-                                el.driver.send_slab.release(slab_idx);
+                                let _ = el.driver.send_slab.release(slab_idx);
                             }
                         }
                     }

@@ -19,6 +19,8 @@ pub(crate) struct DriverCtx<'a> {
     pub(crate) send_slab: &'a mut InFlightSendSlab,
     /// Pre-allocated sockaddr storage for outbound connect SQEs.
     pub(crate) connect_addrs: &'a mut Vec<libc::sockaddr_storage>,
+    /// The length of each `connect_addrs` entry (`Driver::connect_addr_lens`).
+    pub(crate) connect_addr_lens: &'a mut Vec<libc::socklen_t>,
     /// Guard sends below this total length fall back to copy (0 = always ZC).
     pub(crate) send_zc_threshold: u32,
     /// Which guard-only sends whose guards all lie in one registered region
@@ -31,6 +33,12 @@ pub(crate) struct DriverCtx<'a> {
     /// refused, once the slab is over half used
     /// (`ConfigBuilder::zero_copy_hold_cap`).
     pub(crate) zero_copy_hold_cap: usize,
+    /// See `Driver::tls_send_zc_threshold`.
+    pub(crate) tls_send_zc_threshold: u32,
+    /// See `Driver::tls_send_zc_pool_limit`.
+    pub(crate) tls_send_zc_pool_limit: crate::config::TlsSendZcPoolLimit,
+    /// See `Driver::tls_zc_fixed_buf`.
+    pub(crate) tls_zc_fixed_buf: Option<u16>,
     /// The worker's connect deadlines (io_uring only).
     #[cfg(has_io_uring)]
     pub(crate) connect_deadlines:
@@ -89,10 +97,7 @@ impl<'a> DriverCtx<'a> {
     /// on a Unix socket with `EOPNOTSUPP`, so its guard sends go out as plain
     /// `sendmsg`s (#829).
     pub(crate) fn conn_is_unix(&self, conn_index: u32) -> bool {
-        self.core
-            .connections
-            .get(conn_index)
-            .is_some_and(|c| matches!(c.peer_addr, Some(crate::connection::PeerAddr::Unix(_))))
+        crate::backend::uring::driver::conn_is_unix(self.core.connections.get(conn_index))
     }
 
     /// Encrypt a TLS send into pool-backed sends, taking the slots its
@@ -303,6 +308,18 @@ impl<'a> DriverCtx<'a> {
         }
         state.in_flight = true;
         let generation = self.core.connections.generation(conn_index);
+        // SAFETY: read-only probe; see the `tls_table` field's contract.
+        let is_tls =
+            !self.core.tls_table.is_null() && unsafe { (*self.core.tls_table).has(conn_index) };
+        let zc_min = crate::backend::uring::driver::tls_zc_min(
+            self.tls_send_zc_threshold,
+            is_tls,
+            self.conn_is_unix(conn_index),
+            || {
+                self.send_slab
+                    .zero_copy_over_cap(conn_index, generation, self.zero_copy_hold_cap)
+            },
+        );
         let pushed = crate::backend::uring::driver::submit_coalesced_run(
             crate::backend::uring::driver::RunParts {
                 ring: self.ring,
@@ -310,6 +327,9 @@ impl<'a> DriverCtx<'a> {
                 send_copy_pool: self.core.send_copy_pool,
                 send_queues: self.core.send_queues,
                 pending_send_retries: self.pending_send_retries,
+                zc_min,
+                zc_pool_limit: self.tls_send_zc_pool_limit,
+                zc_fixed_buf: self.tls_zc_fixed_buf,
             },
             conn_index,
             generation,
@@ -427,6 +447,9 @@ impl<'a> DriverCtx<'a> {
         if let Some(e) = self.core.send_queues[conn.index as usize].closing_refusal() {
             return Err(e);
         }
+        if let Some(e) = crate::handler::write_shutdown_refusal(conn_state.write) {
+            return Err(e);
+        }
         let needed = self.batch_plain_slots(parts)?;
         let free = self.core.send_copy_pool.free_count();
         if free < needed {
@@ -497,7 +520,8 @@ impl<'a> DriverCtx<'a> {
         // `connect_addrs[conn_index]` stays untouched until the slot is
         // released, which happens only after the Connect SQE has been
         // submitted; the kernel copies the address at submission (Domain
-        // Invariant 1).
+        // Invariant 1). A retry pushes it again with this length.
+        self.connect_addr_lens[conn_index as usize] = addrlen;
         let Err(e) = self.ring.submit_connect(
             conn_index,
             generation,
@@ -937,6 +961,9 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
         if let Some(e) = self.core.send_queues[conn.index as usize].closing_refusal() {
             return Err(e);
         }
+        if let Some(e) = crate::handler::write_shutdown_refusal(conn_state.write) {
+            return Err(e);
+        }
         if !bounded && self.core.ticket_waiting {
             return Err(ticket_waiting_error());
         }
@@ -1360,12 +1387,13 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
     /// A refused push is handled as in `start_connect`.
     fn start_connect_unix(
         &mut self,
-        path: &std::path::Path,
+        target: &crate::backend::UnixAddr,
         timeout: Option<std::time::Duration>,
     ) -> Result<ConnId, crate::error::Error> {
-        // Reject a path that does not fit before taking a slot.
+        // Reject an address that does not fit before taking a slot.
         let mut addr: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
-        let addrlen = crate::backend::unix_path_to_sockaddr(path, &mut addr)
+        let addrlen = target
+            .to_sockaddr(&mut addr)
             .map_err(crate::error::Error::Io)?;
 
         let conn_index = self
@@ -1377,7 +1405,7 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
 
         // Store peer address.
         if let Some(cs) = self.core.connections.get_mut(conn_index) {
-            cs.peer_addr = Some(crate::connection::PeerAddr::Unix(path.to_path_buf()));
+            cs.peer_addr = Some(target.peer_addr());
         }
 
         // Create AF_UNIX socket.

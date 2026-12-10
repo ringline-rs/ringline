@@ -30,23 +30,23 @@ pub(crate) enum DrainAction {
 
 /// Decides what a UDP socket does after a receive fails with `e`.
 ///
-/// A connected UDP socket reports a hard ICMP error once, on the next
-/// receive, and that receive takes no datagram (Linux clears `sk_err` as it
-/// reports it), so the errnos Linux's `udp_err` and `__udp6_lib_err` set for
-/// one arm the next receive at once: `ECONNREFUSED` (port unreachable),
-/// `EHOSTUNREACH`, `ENETUNREACH`, `ENOPROTOOPT` (protocol unreachable),
-/// `EHOSTDOWN`, `ENONET` (Linux and Hermit), `EPROTO` (parameter problem),
-/// `EMSGSIZE` (fragmentation needed, with path MTU discovery on) and
-/// `EACCES` (IPv6 administratively prohibited). `EINTR` is retried. Any
-/// other error delays the next receive: arming it at once after a
-/// persistent error such as `ENOMEM` would spin the worker.
+/// A connected UDP socket reports an ICMP error once, on a receive that
+/// takes no datagram, so the errnos for an ICMP error on a connected socket
+/// arm the next receive at once: `ECONNREFUSED`, `EHOSTUNREACH`,
+/// `ENETUNREACH`, `ENOPROTOOPT`, `EHOSTDOWN`, `ENONET` (Linux and Hermit),
+/// `EPROTO`, `EMSGSIZE` and `EACCES`. Only `ECONNREFUSED` has been produced
+/// by a kernel in a test (`probe_closed_peer` in `tests/udp.rs`); where the
+/// rest of the list, and the error being reported once, come from is in
+/// `docs/journal/2026-11-send-recv-paradigms-audit.md`, PL4.
+/// `EINTR` is retried. Any other error delays the next receive: arming it at
+/// once after a persistent error such as `ENOMEM` would spin the worker.
 ///
 /// `errors` counts the errors the socket has read since its last datagram
 /// or its last delay after a `Stop` error. When it is [`MAX_DRAIN_ERRORS`]
 /// or more, the next receive is delayed whatever the error: each one-shot
 /// ICMP error needs its own ICMP message, so a longer run is an error the
 /// socket returns on every call, such as the `EACCES` a security module
-/// that denies the read returns from `security_socket_recvmsg`.
+/// that denies the read returns.
 pub(crate) fn udp_drain_action(e: &io::Error, errors: u32) -> DrainAction {
     if e.kind() == io::ErrorKind::WouldBlock || errors >= MAX_DRAIN_ERRORS {
         return DrainAction::Stop;

@@ -71,15 +71,15 @@ pub enum WriteHalf {
     /// it; mio: `shutdown(Write)` called). A request the socket refuses,
     /// `ENOTCONN` on a socket already closed, is counted in
     /// `connections{op="shutdown_failed"}` and leaves this state as it is.
-    /// `send_backpressured` refuses with
-    /// `BrokenPipe` in this state and in `ShutdownPending`; `send` and
-    /// `send_parts` are accepted: after an accepted Shutdown
-    /// they fail at the socket (`EPIPE`), which closes the connection and
-    /// reports the error to a reader parked on `with_data_result`, on both
-    /// backends; one pushed while the SQE is parked is usually submitted
-    /// ahead of the FIN (both are refused by the same full queue and retried
-    /// on different ticks); a short send's remainder can still fail at the
-    /// socket behind it.
+    /// In this state and in `ShutdownPending`, every new send (`send`,
+    /// `send_parts`, `send_admitted`, `send_backpressured`, `forward_to_conn`
+    /// to this connection, and the rest) fails at once with `EPIPE`
+    /// (`BrokenPipe`), on both backends, before anything is queued, and the
+    /// connection stays open; see `SendHalf::shutdown_write` for which calls
+    /// return the error and which resolve to it. A send queued before
+    /// `shutdown_write` is not affected: both backends send the FIN only
+    /// after the queue and the send in flight drain, so it is delivered
+    /// ahead of the FIN.
     Shutdown,
 }
 
@@ -91,6 +91,11 @@ pub struct ConnectionState {
     pub lifecycle: Lifecycle,
     /// The TCP write half as driven by this end.
     pub write: WriteHalf,
+    /// A send failed on an established TLS connection after its read half
+    /// had ended, with plaintext no task had read (`abort_connection`). The
+    /// connection stays open so its task reads that plaintext, and
+    /// `is_alive` reports `false`. Set with `write = WriteHalf::Shutdown`.
+    pub failed_after_eof: bool,
     /// Whether the connection is active.
     pub active: bool,
     /// Generation counter to detect stale ConnIds.
@@ -218,6 +223,7 @@ impl ConnectionState {
             read: ReadHalf::Open,
             lifecycle: Lifecycle::Inactive,
             write: WriteHalf::Open,
+            failed_after_eof: false,
             active: false,
             generation: 0,
             outbound: false,
@@ -315,6 +321,7 @@ impl ConnectionState {
         self.lifecycle = Lifecycle::Inactive;
         self.read = ReadHalf::Open;
         self.write = WriteHalf::Open;
+        self.failed_after_eof = false;
         self.outbound = false;
         self.established = false;
         self.peer_addr = None;

@@ -26,8 +26,9 @@ part below is general: any ringline server run by systemd with
 2. `ListenerSockets::shut_down` (`ringline/src/listener_sockets.rs`) calls
    `shutdown(SHUT_RD)` on every socket of a listener. On Linux that takes the
    socket out of the listening state for every holder of it, including a copy
-   systemd stores, and resets the connections in its backlog (read from
-   `inet_csk_listen_stop`, not measured). It is called by
+   systemd stores, and resets the connections in its backlog (from reading
+   kernel source before the owner's 2026-12-07 rule; not verified by
+   measurement). It is called by
    `RuntimeShutdown::shutdown` (runtime shutdown, `Drop for Runtime`, a task
    panic under `TaskPanicPolicy::Shutdown`, a worker exit under that policy),
    by the acceptor thread when
@@ -109,7 +110,8 @@ on Linux through SystemsLab.
   TCP readiness probe passes before the gate opens. Opening the gate sets
   `SO_REUSEADDR` and calls `listen(2)`, which on a listening socket sets the
   backlog to `Config::backlog` (65535 by default), replacing systemd's
-  `Backlog=` (read from `__inet_listen_sk`, not measured; macOS not checked).
+  `Backlog=` (from reading kernel source before the owner's 2026-12-07
+  rule; not verified by measurement; macOS not checked).
 - The listener is left `O_NONBLOCK` (PR 1). The flag is on the open file
   description, which systemd's stored copy and the next process share; a
   process given the fd must not assume a blocking socket.

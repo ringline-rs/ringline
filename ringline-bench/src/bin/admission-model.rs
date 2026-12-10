@@ -7,7 +7,8 @@
 //! draining peers, sends outside the FIFO and pipelined replies added, and
 //! reports how long the large reply at the head of the FIFO waits. For
 //! Experiment D it also sends large replies in pieces, optionally gated on
-//! room in the socket, and counts the send queue in truesize.
+//! room in the socket, and counts the send queue by its send-buffer charge
+//! (payload plus per-segment overhead).
 //!
 //! The model reimplements the policy and calls nothing in ringline. Each
 //! order's admission pass is in [`policy`], apart from the event machinery.
@@ -27,33 +28,32 @@
 //!
 //! Kernel buffer. Each connection's kernel buffer holds K bytes and drains
 //! linearly at its peer's read rate; drain times are computed, not stepped. A
-//! send writes while k < K (`wmem_queued < sndbuf`). A send that filled the
-//! buffer resumes when k falls to `--writable` x K (`POLLOUT` needs free space
-//! of at least `wmem_queued / 2`), or at the next tick of ringline's send
+//! send writes while k < K (bytes queued < `SO_SNDBUF`, the figures `ss -tmi`
+//! reports). A send that filled the buffer resumes when k falls to
+//! `--writable` x K (the model takes `POLLOUT` to need free space of at
+//! least half the bytes queued), or at the next tick of ringline's send
 //! backstop (`--backstop-ms`, `SEND_BACKSTOP_INTERVAL`), which resubmits every
 //! waiting send, whichever comes first. A reply settles when its last byte is
 //! in the buffer, which is when its `SendCompletion` resolves, and is
 //! delivered when the peer has read its last byte.
 //!
-//! Truesize. The paragraph above is the model at its defaults. Given a peer
-//! receive window W (`--rwnd` and the per-kind `--*-rwnd`, part of K), a
-//! segment size (`--seg` and `--*-seg`) and `--skb-overhead`, K splits into
-//! the peer's receive buffer, W bytes of payload, and the send queue,
-//! `sk_sndbuf` = K - W bytes of truesize. Bytes leave the send queue once the
-//! peer's receive buffer takes them: by time t, the first
-//! min(written, read(t) + W) bytes, with no delay, as on loopback. The
-//! queue's truesize, q, is its payload plus `--skb-overhead` for each segment
-//! not wholly out of the queue, as `tcp_stream_alloc_skb` charges
-//! `SKB_TRUESIZE` of the skb head and `skb_copy_to_page_nocache` and
-//! `tcp_trim_head` charge and release payload byte for byte. A write first
-//! tops up the queue's last segment to the segment size, then starts each new
-//! segment only while q < `sk_sndbuf`, as `tcp_sendmsg_locked` checks
-//! `sk_stream_memory_free` only at `new_segment`, so the last segment can take
-//! q past `sk_sndbuf` by up to one segment. `POLLOUT` holds while
-//! q <= `--writable` x `sk_sndbuf`; at the default of 2/3 that is
-//! `__sk_stream_is_writeable`'s q + q / 2 <= `sk_sndbuf` to within a byte.
-//! With a segment size of 0, a write is cut at the buffer's limit and q is
-//! the payload alone, which with W = 0 is the model above.
+//! Send-buffer charge. The paragraph above is the model at its defaults. Given
+//! a peer receive window W (`--rwnd` and the per-kind `--*-rwnd`, part of K), a
+//! segment size (`--seg` and `--*-seg`) and `--skb-overhead`, K splits into the
+//! peer's receive buffer, W bytes of payload, and the send queue,
+//! `sndbuf` = K - W bytes of send-buffer charge. Bytes leave the send queue
+//! once the peer's receive buffer takes them: by time t, the first
+//! min(written, read(t) + W) bytes, with no delay, as on loopback. The queue's
+//! charge, q, is its payload plus `--skb-overhead` for each segment not wholly
+//! out of the queue. A write first tops up the queue's last segment to the
+//! segment size, then starts each new segment only while q < `sndbuf`, so the
+//! last segment can take q past `sndbuf` by up to one segment; a stalled peer's
+//! socket showed the bytes queued 1,078,336 against `sndbuf` 1,048,576
+//! (`docs/journal/2026-11-send-admission-d.md`). `POLLOUT` holds while q <=
+//! `--writable` x `sndbuf`; at the default of 2/3 that is q + q / 2 <= `sndbuf`
+//! to within a byte, the rule `writable_gate.rs` applies. With a segment size
+//! of 0, a write is cut at the buffer's limit and q is the payload alone, which
+//! with W = 0 is the model above.
 //!
 //! Server. As `admission-server`, one task per connection: it reads a
 //! request, builds the reply, waits in the FIFO for admission, and reads the
@@ -82,8 +82,8 @@
 //! last piece then counts against `--pipeline` as one reply. Each piece is
 //! timed from its admission, as any reply is, and its connection is aborted
 //! when that reaches `--settle-ms`. With `--stream-gate`, a piece first waits
-//! for `POLLOUT` on its socket, q <= `--writable` x `sk_sndbuf` (see
-//! Truesize), and its connection is aborted when that wait reaches
+//! for `POLLOUT` on its socket, q <= `--writable` x `sndbuf` (see
+//! Send-buffer charge), and its connection is aborted when that wait reaches
 //! `--settle-ms`.
 //!
 //! Load. As `admission-load`: `--small-conns` connections offer requests at
@@ -261,18 +261,20 @@ struct Args {
     #[arg(long, default_value_t = 1000)]
     backstop_ms: u64,
     /// Payload bytes of `--kbuf` that the peer's receive buffer of a
-    /// fast-reading connection takes (see Truesize in the module docs).
+    /// fast-reading connection takes (see Send-buffer charge in the module
+    /// docs).
     #[arg(long, default_value_t = 0)]
     rwnd: u64,
     /// Largest segment payload on fast-reading connections; 0: no segments.
-    /// Linux sizes a segment to the MSS, at most half the largest window
-    /// the peer has advertised (`tcp_bound_to_half_wnd`).
+    /// The runs in `docs/journal/2026-11-send-admission-d.md` passed 65,483 B
+    /// for fast readers (derived, not measured) and 32 KiB for stalled peers,
+    /// the MSS `ss -tmi` recorded for one.
     #[arg(long, default_value_t = 0)]
     seg: u64,
-    /// Truesize of a segment beyond its payload, on connections with
-    /// segments. On Linux 6.12 with `MAX_TCP_HEADER` of 320 B, the skb head
-    /// comes from `skb_small_head_cache` and costs SKB_TRUESIZE(320) = 896 B
-    /// (derived from the source, not measured).
+    /// Per-segment overhead charged to the send buffer in bytes, on
+    /// connections with segments. The runs use 896 B for Linux 6.12, a value
+    /// that was not verified by measurement, and 1280 B as the alternative
+    /// (`docs/journal/2026-11-send-admission-d.md`).
     #[arg(long, default_value_t = 0)]
     skb_overhead: u64,
     /// Large replies of more than this many bytes are sent in pieces of
@@ -1117,13 +1119,13 @@ struct Conn {
     kbuf: u64,
     /// The peer's receive window W, payload bytes of K.
     rwnd: u64,
-    /// `sk_sndbuf`, K - W: the send queue's limit, in truesize.
+    /// `sndbuf`, K - W: the send queue's limit, in send-buffer charge.
     sndbuf: u64,
     /// The largest payload of a segment; 0: no segments.
     seg: u64,
-    /// A segment's truesize beyond its payload.
+    /// A segment's send-buffer charge beyond its payload.
     overhead: u64,
-    /// The send queue's truesize at or below which the socket reports
+    /// The send queue's charge at or below which the socket reports
     /// `POLLOUT`: a send that filled the buffer resumes, and a gated piece
     /// goes on.
     writable: u64,
@@ -1202,7 +1204,7 @@ impl Conn {
         self.read_at(t) + self.rwnd
     }
 
-    /// The send queue's truesize at `t` (`sk_wmem_queued`).
+    /// The send queue's charge at `t` (the bytes queued in the send buffer).
     fn queued(&self, t: u64) -> u64 {
         let acked = self.written.min(self.ack_limit(t));
         let gone = self.segs.partition_point(|&end| end <= acked);
@@ -1217,9 +1219,9 @@ impl Conn {
     }
 
     /// The bytes of a `sendmsg` of `left` bytes at `t` that go into the send
-    /// queue, as `tcp_sendmsg_locked` takes them: without segments, up to the
+    /// queue, as the model assumes they are taken: without segments, up to the
     /// buffer's limit; with them, the last segment topped up to `seg`
-    /// unchecked, then whole segments while the queue's truesize is below
+    /// unchecked, then whole segments while the queue's charge is below
     /// `sndbuf`. Records the segments; the caller advances `written`.
     fn take(&mut self, t: u64, left: u64) -> u64 {
         let ack = self.ack_limit(t);
@@ -1254,7 +1256,7 @@ impl Conn {
         n
     }
 
-    /// When the send queue's truesize falls to `writable`: `t` if it is
+    /// When the send queue's charge falls to `writable`: `t` if it is
     /// there now, and `None` for a reader that does not read.
     fn writable_at(&self, t: u64) -> Option<u64> {
         let acked = self.written.min(self.ack_limit(t));

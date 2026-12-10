@@ -105,7 +105,7 @@ fn probe_sizes(sq_entries: u32, cq_entries: u32) -> (u32, u32) {
 
 /// Whether an `io_uring_enter` failure is temporary, so the caller carries on
 /// and reaps. `EAGAIN`: the kernel could not allocate a request for the first
-/// SQE (`io_submit_sqes`), which stays queued for the next enter. `EBUSY` is
+/// SQE (io_uring_enter(2)), which stays queued for the next enter. `EBUSY` is
 /// handled the same way in case a kernel refuses an enter while completions
 /// are backed up. Linux 6.12 and 7.1 do not: with 400 completions posted to a
 /// 16-entry CQ and not reaped, every submit and push succeeded.
@@ -285,9 +285,10 @@ impl UringEngine {
 
     /// After an enter that did not fail: the refusal ends unless SQEs are
     /// still queued, which on a ring without SQPOLL means the kernel
-    /// submitted only some of them (`io_submit_sqes` stops at a request it
-    /// cannot allocate, or, without `IORING_SETUP_SUBMIT_ALL`, at one that
-    /// fails its prep) and skipped its wait. Under SQPOLL the SQ
+    /// submitted only some of them (it stops at a request it cannot
+    /// allocate, or, without `IORING_SETUP_SUBMIT_ALL`, at one that fails its
+    /// prep; io_uring_setup(2) documents `IORING_SETUP_SUBMIT_ALL`) and
+    /// skipped its wait. Under SQPOLL the SQ
     /// thread consumes the SQ, and queued SQEs are not a refusal.
     fn note_submitted(&self) {
         let partial = !self.ring.params().is_setup_sqpoll() && self.sq_len() > 0;
@@ -732,20 +733,19 @@ impl Engine for UringEngine {
             provided.ring_entries(),
             provided.bgid(),
         );
-        // Safety (every registration in this function): `addr` is
-        // `provided`'s mmap'd ring, mapped at the call. The `io-uring`
-        // crate's contract, which `pbuf_ring_register` repeats, asks for it
-        // to stay mapped until the group is unregistered or the io_uring
-        // instance is dropped. `Driver::run_shutdown` meets that. The path
-        // after a failed unregister unmaps the ring while its group is still
-        // registered. That frees no memory the kernel reads. Registration pins the ring's pages
-        // (`io_pin_pages`, called from `io_uring/kbuf.c` or
-        // `io_uring/memmap.c`), and the kernel reads entries through its own
-        // mapping of those pages. The kernel unpins them only when the group
-        // is unregistered or the io_uring instance is freed. The buffers the
-        // entries point at (`ProvidedBufRing::mem`) are a separate, unpinned
-        // allocation that the kernel writes through the user addresses in the
-        // entries; this argument does not cover them.
+        // Safety (every registration in this function): `addr` is `provided`'s
+        // mmap'd ring, mapped at the call. The `io-uring` crate's contract,
+        // which `pbuf_ring_register` repeats, asks for it to stay mapped until
+        // the group is unregistered or the io_uring instance is dropped.
+        // `Driver::run_shutdown` meets that. The path after a failed unregister
+        // unmaps the ring while its group is still registered. That frees no
+        // memory the kernel reads, on the premise that registration pins the
+        // ring's pages and the kernel reads entries through its own mapping of
+        // them until the group is unregistered or the io_uring instance is
+        // freed (not verified by a test). The buffers the entries point at
+        // (`ProvidedBufRing::mem`) are a separate, unpinned allocation that the
+        // kernel writes through the user addresses in the entries; this
+        // argument does not cover them.
         let first = if self.pbuf_resv_set {
             unsafe { self.register_pbuf_resv_set(addr, entries, bgid) }
         } else {
@@ -849,20 +849,10 @@ impl Engine for UringEngine {
 
     /// Submit all pending SQEs and wait for at least `min_complete` CQEs or
     /// until `timeout` has passed, in one `io_uring_enter` with
-    /// `IORING_ENTER_EXT_ARG` (Linux 5.11). The kernel applies no timer slack
-    /// to the wait (`schedule_hrtimeout` with a delta of 0 through 6.10,
-    /// `hrtimer_set_expires_range_ns(.., 0)` from 6.12).
+    /// `IORING_ENTER_EXT_ARG` (Linux 5.11).
     ///
-    /// `timeout` is capped at [`MAX_WAIT`]. The kernel adds the timeout to
-    /// the current time without saturating (`io_cqring_wait`:
-    /// `ktime_add_ns(timespec64_to_ktime(ts), ktime_get_ns())` in 6.1,
-    /// `ktime_add(iowq.timeout, start_time)` in 6.12), so a timeout of more
-    /// than `KTIME_MAX` (about 9.2e9 s) less the uptime gives a negative
-    /// expiry; one of `KTIME_SEC_MAX` seconds or more is first saturated to
-    /// `KTIME_MAX` by `timespec64_to_ktime`, and wraps as well. `hrtimer_set_expires_range_ns` saturates the hard expiry to
-    /// `KTIME_SEC_MAX` seconds (`ktime_add_safe`) but keeps the negative soft
-    /// expiry, so the wait does not end at once, but can end at any hrtimer
-    /// interrupt on the CPU that finds it first in its clock base.
+    /// `timeout` is capped at [`MAX_WAIT`] (1 h); longer bounds are not
+    /// needed or tested.
     ///
     /// Errors as [`submit_and_wait`](Self::submit_and_wait), except:
     /// - `ETIME`: the timeout passed with fewer than `min_complete` CQEs
@@ -1254,9 +1244,6 @@ impl Sqe {
             };
         }
         let e = match self.op {
-            Op::RecvMulti { fd, buf_group } => {
-                on!(fd, |t| opcode::RecvMulti::new(t, buf_group).build())
-            }
             Op::RecvMsgMulti { fd, msg, buf_group } => {
                 on!(fd, |t| opcode::RecvMsgMulti::new(t, msg, buf_group).build())
             }
@@ -1481,16 +1468,6 @@ mod encode_tests {
         let raw = types::Fd(11);
         let e = |x: Entry| -> Entry128 { x.user_data(ud).into() };
         let cases: Vec<(Sqe, Entry128)> = vec![
-            (
-                Sqe::new(
-                    Op::RecvMulti {
-                        fd: Fd::Fixed(9),
-                        buf_group: 3,
-                    },
-                    ud,
-                ),
-                e(opcode::RecvMulti::new(fx, 3).build()),
-            ),
             (
                 Sqe::new(
                     Op::RecvMsgMulti {
@@ -1829,8 +1806,7 @@ mod encode_tests {
 
     /// A receive with `poll_first` encodes as the same receive without it,
     /// plus `IORING_RECVSEND_POLL_FIRST` (bit 0) in `ioprio`, the `u16` at
-    /// byte offset 2, where the kernel's `io_recvmsg_prep` reads a receive's
-    /// flags (`sr->flags = READ_ONCE(sqe->ioprio)`).
+    /// byte offset 2, which io_uring's SQE layout uses for a receive's flags.
     #[test]
     fn a_poll_first_receive_sets_only_ioprio_bit_zero() {
         let recv = |poll_first| {
@@ -1855,8 +1831,9 @@ mod encode_tests {
 
     /// A fixed-buffer `SENDMSG_ZC` encodes as the plain one with
     /// `IORING_RECVSEND_FIXED_BUF` (1 << 2) in `ioprio`, at byte offset 2,
-    /// and the buffer index in `buf_index`, the `u16` at byte offset 40,
-    /// where the kernel's `io_send_zc_prep` reads them.
+    /// and the buffer index in `buf_index`, the `u16` at byte offset 40, the
+    /// fields of `struct io_uring_sqe` that io_uring_enter(2) documents for
+    /// them.
     #[test]
     fn a_fixed_buffer_sendmsg_zc_sets_ioprio_and_buf_index() {
         let msg = 0x2000 as *const libc::msghdr;
@@ -2292,5 +2269,48 @@ mod completion_pending_tests {
         let mut e = engine(false);
         assert!(e.ring.completion().is_empty());
         assert!(e.completion_pending());
+    }
+}
+
+#[cfg(test)]
+mod sparse_table_limit_tests {
+    use super::*;
+    use crate::backend::uring::ring::is_memlock_enomem;
+    use crate::config::{ConfigBuilder, MAX_REGISTERED_BUFFERS};
+    use std::time::Duration;
+
+    fn fresh_engine() -> UringEngine {
+        let config = ConfigBuilder::new()
+            .workers(1)
+            .build()
+            .expect("valid config");
+        // Up to 5 s for earlier rings' memlock charge to be released (#589).
+        for _ in 0..50 {
+            match UringEngine::setup(&config) {
+                Err(e) if is_memlock_enomem(&e) => std::thread::sleep(Duration::from_millis(100)),
+                result => return result.expect("ring"),
+            }
+        }
+        UringEngine::setup(&config).expect("ring")
+    }
+
+    /// The kernel accepts a sparse fixed-buffer table of 16384 slots and
+    /// refuses 16385 with `EINVAL`. `MAX_REGISTERED_BUFFERS` and the
+    /// `max_registered_regions` validation rest on this measurement.
+    #[test]
+    fn sparse_buffer_table_limit_is_16384() {
+        let max = u32::from(MAX_REGISTERED_BUFFERS);
+        let ok = fresh_engine();
+        ok.ring
+            .submitter()
+            .register_buffers_sparse(max)
+            .expect("16384 slots register");
+        let over = fresh_engine();
+        let err = over
+            .ring
+            .submitter()
+            .register_buffers_sparse(max + 1)
+            .expect_err("16385 slots are refused");
+        assert_eq!(err.raw_os_error(), Some(libc::EINVAL), "{err}");
     }
 }

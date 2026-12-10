@@ -7,9 +7,9 @@
 //! out; without one the connect resolves `WouldBlock` at once.
 //!
 //! Each test binds a listener, sets its backlog to 1 with a second
-//! `listen(2)` (`unix_listen` updates it), and fills it with two blocking std
-//! connects: Linux admits a Unix connection while the queue length is at most
-//! the backlog (`unix_recvq_full` tests `>`). A nonblocking `connect(2)` must
+//! `listen(2)`, and fills it with two blocking std connects: Linux admits a
+//! Unix connection while the queue length is at most the backlog, so a
+//! backlog of 1 admits two. A nonblocking `connect(2)` must
 //! then fail with `EAGAIN`, which the test asserts before it starts ringline.
 //!
 //! `experiments/unix-connect-backlog.toml` runs these on Linux.

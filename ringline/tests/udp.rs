@@ -2738,10 +2738,6 @@ fn send_gso(sock: &UdpSocket, to: SocketAddr, data: &[u8], seg: u16) {
 /// 300-byte datagram instead.
 #[cfg(target_os = "linux")]
 #[test]
-#[cfg_attr(
-    has_io_uring,
-    ignore = "io_uring receives a connected UDP socket with RECV, which drops the GRO segment size"
-)]
 fn udp_gro_splits_a_coalesced_datagram() {
     let _guard = UDP_SLOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     FILTER_RECEIVED.lock().unwrap().clear();
@@ -3379,8 +3375,7 @@ impl AsyncEventHandler for EmptyDatagramRecorder {
 }
 
 /// A connected socket receives a zero-length datagram from its peer, and
-/// the datagram after it. On io_uring a connected socket's `RECV` completes
-/// with 0 for an empty datagram.
+/// the datagram after it.
 #[test]
 fn udp_connected_receives_a_zero_length_datagram() {
     let _guard = UDP_SLOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -3420,4 +3415,255 @@ fn udp_connected_receives_a_zero_length_datagram() {
         h.join().unwrap().unwrap();
     }
     assert_eq!(got, want);
+}
+
+// ── Connected socket: truncated datagram (F9) ──────────────────────────
+
+/// A connected socket drops a datagram too long for its receive buffer, as
+/// an unconnected one does (`udp_truncated_datagram_recoverable`), and
+/// receives the datagram after it, rather than delivering the first 256
+/// bytes of the long one as a whole datagram (F9).
+#[test]
+fn udp_connected_drops_a_truncated_datagram() {
+    if !ringline::supports(Capability::UdpRecvBufferRing) {
+        eprintln!("skipped: needs Capability::UdpRecvBufferRing");
+        return;
+    }
+    let _guard = UDP_SLOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    FILTER_RECEIVED.lock().unwrap().clear();
+    let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let peer_addr = peer.local_addr().unwrap();
+    *FILTER_PEER.lock().unwrap() = Some(peer_addr);
+
+    let config = base_config_builder()
+        .udp_recv_buffer(16, 256)
+        .build()
+        .expect("valid config");
+    let (runtime, handles) = RinglineBuilder::new(config)
+        .bind_udp_connected("127.0.0.1:0".parse().unwrap(), peer_addr)
+        .launch::<ConnectedRecorder>()
+        .expect("launch");
+    let mut buf = [0u8; 64];
+    let (_, server) = peer.recv_from(&mut buf).expect("greeting");
+
+    peer.send_to(&[0xCD; 1500], server).unwrap();
+    peer.send_to(b"small", server).unwrap();
+
+    let mut received = Vec::new();
+    for _ in 0..500 {
+        received = FILTER_RECEIVED.lock().unwrap().clone();
+        if received.last().is_some_and(|d| d == b"small") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    runtime.shutdown();
+    for h in handles {
+        h.join().unwrap().unwrap();
+    }
+    let lens: Vec<usize> = received.iter().map(Vec::len).collect();
+    assert_eq!(
+        received,
+        vec![b"small".to_vec()],
+        "datagram lengths {lens:?}: the truncated datagram was delivered"
+    );
+}
+
+// ── recv_batch after recv_from on a GRO entry (F11, D21) ───────────────
+
+#[cfg(target_os = "linux")]
+/// What `GroBatchReader` saw: `("from", data)` for `recv_from`,
+/// `("batch", data)` for each `recv_batch` callback and `("count", [n])`
+/// for each `recv_batch` return.
+static GRO_BATCH_EVENTS: Mutex<Vec<(&'static str, Vec<u8>)>> = Mutex::new(Vec::new());
+#[cfg(target_os = "linux")]
+static GRO_BATCH_STARTED: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(target_os = "linux")]
+/// Takes one datagram with `recv_from`, then calls `recv_batch(2, ..)`
+/// twice, recording each.
+struct GroBatchReader;
+
+#[cfg(target_os = "linux")]
+impl AsyncEventHandler for GroBatchReader {
+    fn on_accept(&self, _conn: Connection) -> impl Future<Output = ()> + 'static {
+        async move {}
+    }
+    fn create_for_worker(_id: usize) -> Self {
+        GroBatchReader
+    }
+    fn on_udp_bind(
+        &self,
+        mut udp: ringline::UdpSocket,
+    ) -> Option<Pin<Box<dyn Future<Output = ()> + 'static>>> {
+        Some(Box::pin(async move {
+            GRO_BATCH_STARTED.fetch_add(1, Ordering::SeqCst);
+            let (data, _) = udp.recv_from().await;
+            GRO_BATCH_EVENTS.lock().unwrap().push(("from", data));
+            for _ in 0..2 {
+                let n = udp
+                    .recv_batch(2, |d, _| {
+                        GRO_BATCH_EVENTS.lock().unwrap().push(("batch", d.to_vec()));
+                    })
+                    .await;
+                GRO_BATCH_EVENTS
+                    .lock()
+                    .unwrap()
+                    .push(("count", vec![n as u8]));
+            }
+        }))
+    }
+}
+
+/// With `udp_gro`, a GSO send of four segments arrives as one coalesced
+/// queue entry. `recv_from` takes the first segment; `recv_batch` must not
+/// hand it out again (F11), and `recv_batch(2, ..)` runs its callback at
+/// most twice and returns the number of callbacks (D21), leaving the fourth
+/// segment for the next call.
+#[cfg(target_os = "linux")]
+#[test]
+fn udp_recv_batch_after_recv_from_hands_out_each_gro_segment_once() {
+    let _guard = UDP_SLOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    GRO_BATCH_EVENTS.lock().unwrap().clear();
+    GRO_BATCH_STARTED.store(0, Ordering::SeqCst);
+
+    let config = base_config_builder()
+        .udp_gro(true)
+        .udp_recv_buffer(8, 66_048)
+        .build()
+        .expect("valid config");
+    let (runtime, handles) = RinglineBuilder::new(config)
+        .bind_udp("127.0.0.1:0".parse().unwrap())
+        .launch::<GroBatchReader>()
+        .expect("launch");
+    let server = runtime.bound_udp_addr().expect("bound UDP address");
+    await_handler_started(&GRO_BATCH_STARTED);
+
+    let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let data: Vec<u8> = (0..400u32).map(|i| (i / 100) as u8 + b'a').collect();
+    send_gso(&peer, server, &data, 100);
+
+    let seg = |c: u8| vec![c; 100];
+    let want = vec![
+        ("from", seg(b'a')),
+        ("batch", seg(b'b')),
+        ("batch", seg(b'c')),
+        ("count", vec![2]),
+        ("batch", seg(b'd')),
+        ("count", vec![1]),
+    ];
+    let mut got = Vec::new();
+    for _ in 0..500 {
+        got = GRO_BATCH_EVENTS.lock().unwrap().clone();
+        if got.iter().filter(|(k, _)| *k == "count").count() == 2 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    runtime.shutdown();
+    for h in handles {
+        h.join().unwrap().unwrap();
+    }
+    let summary: Vec<(&str, usize, u8)> = got
+        .iter()
+        .map(|(k, d)| (*k, d.len(), d.first().copied().unwrap_or(0)))
+        .collect();
+    assert!(got == want, "events (kind, len, first byte): {summary:?}");
+}
+
+// ── send_to inside with_datagram (audit L15) ───────────────────────────
+
+static SEND_IN_CALLBACK_STARTED: OnceLock<Arc<AtomicUsize>> = OnceLock::new();
+/// Counts callbacks in which the datagram's bytes changed across a `send_to`
+/// of those same bytes.
+static SEND_IN_CALLBACK_ALIASED: AtomicUsize = AtomicUsize::new(0);
+
+/// Echoes every datagram from inside its `with_datagram` closure, sending
+/// the callback's own slice, and checks the slice is unchanged afterwards.
+struct UdpSendInCallback;
+
+impl AsyncEventHandler for UdpSendInCallback {
+    fn on_accept(&self, _conn: Connection) -> impl Future<Output = ()> + 'static {
+        async move {}
+    }
+
+    fn create_for_worker(_id: usize) -> Self {
+        UdpSendInCallback
+    }
+
+    fn on_udp_bind(
+        &self,
+        udp: ringline::UdpSocket,
+    ) -> Option<Pin<Box<dyn Future<Output = ()> + 'static>>> {
+        let started = SEND_IN_CALLBACK_STARTED
+            .get_or_init(Default::default)
+            .clone();
+        Some(Box::pin(async move {
+            let (tx, mut rx) = udp.split();
+            started.fetch_add(1, Ordering::SeqCst);
+            loop {
+                rx.with_datagram(|data, peer| {
+                    let before = data.to_vec();
+                    // Send the receive buffer's own bytes, twice, so the
+                    // second send reads them after the first has run.
+                    let first = tx.send_to(peer, data);
+                    let second = tx.send_to(peer, data);
+                    if data != before.as_slice() || first.is_err() || second.is_err() {
+                        SEND_IN_CALLBACK_ALIASED.fetch_add(1, Ordering::SeqCst);
+                    }
+                })
+                .await;
+            }
+        }))
+    }
+}
+
+#[test]
+fn udp_send_to_inside_with_datagram_echoes_intact() {
+    let _guard = UDP_SLOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    SEND_IN_CALLBACK_STARTED
+        .get_or_init(Default::default)
+        .store(0, Ordering::SeqCst);
+    SEND_IN_CALLBACK_ALIASED.store(0, Ordering::SeqCst);
+
+    let (shutdown, handles) = RinglineBuilder::new(base_config())
+        .bind_udp("127.0.0.1:0".parse().unwrap())
+        .launch::<UdpSendInCallback>()
+        .expect("launch");
+    let addr: SocketAddr = shutdown.bound_udp_addr().expect("bound UDP address");
+    await_handler_started(SEND_IN_CALLBACK_STARTED.get().unwrap());
+
+    let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+
+    // Distinct, patterned payloads of varying sizes, one at a time so each
+    // is checked byte for byte.
+    for round in 0..200usize {
+        let len = 1 + (round * 37) % 1400;
+        let payload: Vec<u8> = (0..len).map(|i| (i * 7 + round) as u8).collect();
+        client.send_to(&payload, addr).unwrap();
+        for copy in 0..2 {
+            let mut buf = vec![0u8; 2048];
+            let (n, src) = client.recv_from(&mut buf).unwrap();
+            assert_eq!(src, addr);
+            assert_eq!(
+                &buf[..n],
+                payload.as_slice(),
+                "round {round} copy {copy}: echoed bytes differ"
+            );
+        }
+    }
+    assert_eq!(
+        SEND_IN_CALLBACK_ALIASED.load(Ordering::SeqCst),
+        0,
+        "a datagram changed across send_to inside its callback"
+    );
+
+    shutdown.shutdown();
+    for h in handles {
+        h.join().unwrap().unwrap();
+    }
 }

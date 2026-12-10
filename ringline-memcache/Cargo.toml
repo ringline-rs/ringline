@@ -26,3 +26,5 @@ thiserror = { workspace = true }
 
 [dev-dependencies]
 ringline = { workspace = true, features = ["testing"] }
+rcgen = { workspace = true }
+rustls-pki-types = { workspace = true }

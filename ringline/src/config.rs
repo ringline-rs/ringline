@@ -79,6 +79,13 @@ impl TestFault {
 /// The largest `sq_entries` Linux accepts (`IORING_MAX_ENTRIES`).
 const MAX_SQ_ENTRIES: u32 = 32768;
 
+/// The most slots a sparse fixed-buffer table can have. The kernel refuses a
+/// larger table with `EINVAL`; the io_uring test
+/// `sparse_buffer_table_limit_is_16384` in `backend/uring/engine/uring.rs`
+/// registers 16384 and 16385 slots to confirm it (passes on Linux 6.12 and
+/// 7.3.4).
+pub(crate) const MAX_REGISTERED_BUFFERS: u16 = 16384;
+
 /// The largest `cq_entries` Linux accepts (`IORING_MAX_CQ_ENTRIES`), and the
 /// default.
 pub(crate) const MAX_CQ_ENTRIES: u32 = 65536;
@@ -96,6 +103,24 @@ pub(crate) struct SizesSet {
     pub(crate) max_connections: bool,
     pub(crate) sq_entries: bool,
     pub(crate) cq_entries: bool,
+}
+
+/// What limits the send-pool slots that TLS zero-copy runs hold; see
+/// [`ConfigBuilder::tls_send_zc_pool_limit`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TlsSendZcPoolLimit {
+    /// A run goes out copying while fewer than half the pool's slots are
+    /// free, whatever holds them: queued ciphertext, copying sends in the
+    /// kernel, reservations and zero-copy runs alike.
+    PoolUsed,
+    /// A run goes out copying when the slots held by zero-copy runs, from
+    /// their push to their last notification, would exceed half the pool
+    /// with the run's own slots added. Ciphertext queued behind a
+    /// connection's send in the kernel, and copying sends, do not count.
+    /// The default.
+    #[default]
+    ZeroCopyHeld,
 }
 
 /// Configuration for the io_uring driver.
@@ -240,6 +265,20 @@ pub struct Config {
     /// Sends at or above the threshold, or that don't fit a send pool slot,
     /// use the zero-copy path as before. Default: `4096`.
     pub(crate) send_zc_threshold: u32,
+    /// The smallest coalesced run of TLS ciphertext slots sent as
+    /// `SENDMSG_ZC`; 0 sends every run with a copying `sendmsg`. See
+    /// [`ConfigBuilder::tls_send_zc_threshold`].
+    pub(crate) tls_send_zc_threshold: u32,
+    /// Whether the send pool is registered as a fixed buffer so that TLS
+    /// zero-copy runs name it. See
+    /// [`ConfigBuilder::tls_send_zc_registered`].
+    pub(crate) tls_send_zc_registered: bool,
+    /// What limits the pool slots zero-copy runs hold. See
+    /// [`ConfigBuilder::tls_send_zc_pool_limit`].
+    pub(crate) tls_send_zc_pool_limit: TlsSendZcPoolLimit,
+    /// Whether the registered send pool is mapped on 2 MiB huge pages. See
+    /// [`ConfigBuilder::tls_send_zc_pool_huge_pages`].
+    pub(crate) tls_send_zc_pool_huge_pages: bool,
     /// Whether a guard-only send from one registered region names that
     /// region's buffer. See [`ConfigBuilder::fixed_buffer_sends`].
     pub(crate) fixed_buffer_sends: bool,
@@ -350,9 +389,10 @@ pub struct Config {
     /// Optional peer to `connect(2)` each UDP socket to, parallel to
     /// `udp_bind`. `None` leaves the socket unconnected (the usual UDP
     /// server case); `Some(peer)` calls `connect()` so the kernel filters
-    /// incoming datagrams to that peer, and on io_uring the runtime uses the
-    /// lighter `RecvUdp`/`SendUdp` opcodes instead of `RecvMsgUdp`/`SendMsgUdp`.
-    /// Saves ~4 microseconds per round trip on single-shot client workloads.
+    /// incoming datagrams to that peer, and on io_uring a send to the peer
+    /// without GSO segmentation uses the lighter `SendUdp` opcode instead of
+    /// `SendMsgUdp`. Receives use `RecvMsgUdp` on every socket, so that GRO
+    /// segments, truncation and empty datagrams are seen.
     /// Must have the same length as `udp_bind` (enforced at validation).
     pub(crate) udp_connect_peers: Vec<Option<SocketAddr>>,
     /// Sockets `launch` bound for zero-port UDP binds, parallel to
@@ -385,19 +425,20 @@ pub struct Config {
     /// kernel coalesces consecutive same-flow datagrams into one `recvmsg`
     /// delivery, carrying the per-segment size in a control message. The
     /// runtime splits the coalesced payload back into individual datagrams
-    /// transparently, so [`UdpSocket::recv_batch`](crate::UdpSocket::recv_batch) /
-    /// [`recv_batch_timed`](crate::UdpSocket::recv_batch_timed) callbacks still
-    /// fire once per datagram. This cuts per-datagram syscall / wake overhead
-    /// dramatically for high-pps flows (e.g. QUIC at large payloads).
+    /// transparently: `recv_from` and `with_datagram` return one datagram per
+    /// call, and [`UdpSocket::recv_batch`](crate::UdpSocket::recv_batch) /
+    /// [`recv_batch_timed`](crate::UdpSocket::recv_batch_timed) callbacks
+    /// fire once per datagram, each counting against `max`. This cuts
+    /// per-datagram syscall / wake overhead dramatically for high-pps flows
+    /// (e.g. QUIC at large payloads).
     ///
     /// A coalesced datagram can be up to ~64 KiB, and on io_uring the
     /// recvmsg header + sockaddr + control + payload share one provided
     /// buffer, so enabling GRO requires `udp_recv_buffer.buffer_size` to be
     /// large enough to hold a full coalesced datagram (validated at startup);
-    /// otherwise the kernel truncates and the datagram is dropped. On
-    /// io_uring it has no effect on `connect(2)`-ed UDP sockets (they use the
-    /// lighter `recv` path, which carries no control message). Linux-only —
-    /// a no-op on other platforms. Default: false.
+    /// otherwise the kernel truncates and the datagram is dropped. It applies
+    /// to `connect(2)`-ed UDP sockets too. Linux-only — a no-op on other
+    /// platforms. Default: false.
     pub(crate) udp_gro: bool,
     /// Optional NVMe passthrough configuration. When set, enables NVMe device
     /// management and `IORING_OP_URING_CMD` submission for direct NVMe I/O.
@@ -531,6 +572,10 @@ impl Default for Config {
             send_copy_count: 1024,
             send_copy_slot_size: 16448,
             send_zc_threshold: 4096,
+            tls_send_zc_threshold: 0,
+            tls_send_zc_pool_limit: TlsSendZcPoolLimit::ZeroCopyHeld,
+            tls_send_zc_registered: false,
+            tls_send_zc_pool_huge_pages: false,
             fixed_buffer_sends: true,
             send_slab_slots: 512,
             send_admission_order: crate::SendAdmissionOrder::Budget { slots: 32 },
@@ -617,6 +662,67 @@ impl Config {
     /// [`ConfigBuilder::send_zc_threshold`].
     pub fn send_zc_threshold(&self) -> u32 {
         self.send_zc_threshold
+    }
+
+    /// The smallest run of TLS ciphertext sent zero-copy, in bytes; 0 when
+    /// off. See [`ConfigBuilder::tls_send_zc_threshold`].
+    pub fn tls_send_zc_threshold(&self) -> u32 {
+        self.tls_send_zc_threshold
+    }
+
+    /// What limits the pool slots TLS zero-copy runs hold. See
+    /// [`ConfigBuilder::tls_send_zc_pool_limit`].
+    pub fn tls_send_zc_pool_limit(&self) -> TlsSendZcPoolLimit {
+        self.tls_send_zc_pool_limit
+    }
+
+    /// Whether TLS zero-copy runs may be sent from the send pool registered
+    /// as a fixed buffer. See [`ConfigBuilder::tls_send_zc_registered`].
+    pub fn tls_send_zc_registered(&self) -> bool {
+        self.tls_send_zc_registered
+    }
+
+    /// Whether each worker registers its send pool as a fixed buffer: the
+    /// io_uring driver, with [`tls_send_zc_registered`](Self::tls_send_zc_registered),
+    /// a non-zero `tls_send_zc_threshold`, `fixed_buffer_sends` on, and TLS
+    /// configured (`tls`, `tls_client`, or a listener bound with
+    /// `RinglineBuilder::bind_tls`, which launch copies into `listener_tls`
+    /// before it calls this); a plaintext runtime registers no pool.
+    /// `max_registered_regions` must be below 16384, the most slots a
+    /// fixed-buffer table has, which leaves the slot past them for the pool.
+    /// Launch clears `tls_send_zc_registered` when the probe did not pass a
+    /// fixed `SENDMSG_ZC` for the pool's kind of memory, so this is then
+    /// false too.
+    #[cfg_attr(not(any(has_io_uring, test)), allow(dead_code))]
+    pub(crate) fn registers_send_pool(&self) -> bool {
+        cfg!(has_io_uring)
+            && self.tls_send_zc_registered
+            && self.tls_send_zc_threshold != 0
+            && self.fixed_buffer_sends
+            && (self.tls.is_some()
+                || self.tls_client.is_some()
+                || self.listener_tls.iter().any(Option::is_some))
+            && self.max_registered_regions < MAX_REGISTERED_BUFFERS
+    }
+
+    /// Whether the registered send pool is mapped on huge pages. See
+    /// [`ConfigBuilder::tls_send_zc_pool_huge_pages`].
+    pub fn tls_send_zc_pool_huge_pages(&self) -> bool {
+        self.tls_send_zc_pool_huge_pages
+    }
+
+    /// The bytes the registered send pool's mapping covers, which is what
+    /// the registration pins: `count * slot_size` rounded up to the base
+    /// page, or to 2 MiB on huge pages.
+    #[cfg_attr(not(any(has_io_uring, test)), allow(dead_code))]
+    pub(crate) fn send_pool_mapping_bytes(&self, page: u64) -> u64 {
+        let bytes = self.send_copy_count as u64 * self.send_copy_slot_size as u64;
+        let unit = if self.tls_send_zc_pool_huge_pages {
+            crate::buffer::pool_memory::HUGE_PAGE as u64
+        } else {
+            page
+        };
+        bytes.div_ceil(unit) * unit
     }
 
     /// Whether guard-only sends from one registered region may use the
@@ -781,6 +887,12 @@ impl Config {
             return Err(crate::error::Error::RingSetup(
                 "standalone_task_capacity must be < 2^31".into(),
             ));
+        }
+        if self.max_registered_regions > MAX_REGISTERED_BUFFERS {
+            return Err(crate::error::Error::RingSetup(format!(
+                "max_registered_regions ({}) exceeds the kernel's limit of {} registered-buffer slots",
+                self.max_registered_regions, MAX_REGISTERED_BUFFERS,
+            )));
         }
         if self.registered_regions.len() > self.max_registered_regions as usize {
             return Err(crate::error::Error::RingSetup(format!(
@@ -1162,8 +1274,8 @@ impl ConfigBuilder {
     /// thread from a list instead; of the two, the last one called applies.
     ///
     /// The kernel refuses, with `EINVAL`, a CPU at or beyond its CPU count or
-    /// offline, and from Linux 6.12, and in the stable series from 6.11.2,
-    /// 6.6.54 and 6.1.113, a CPU outside the process's cpuset.
+    /// offline, and on recent kernels a CPU outside the process's cpuset
+    /// (versions in `docs/worker-startup-errors-design.md`).
     /// [`launch`](crate::RinglineBuilder::launch) then fails with
     /// [`Error::RingSetup`](crate::Error::RingSetup) naming the worker and
     /// the CPU. `build()` does not check the CPU, since the worker count can
@@ -1399,7 +1511,9 @@ impl ConfigBuilder {
     /// (send_slab_slots / 2) / cap` connections whose peers do not read can
     /// fill it (17 with the defaults). After that, a guarded send on any
     /// connection is refused because the slab is full. `usize::MAX` turns the
-    /// cap off. On mio, which has no send slab, the cap has no effect.
+    /// cap off. A TLS run at the cap is sent with a copying `sendmsg`
+    /// ([`tls_send_zc_threshold`](Self::tls_send_zc_threshold)). On mio,
+    /// which has no send slab, the cap has no effect.
     ///
     /// Default: 16.
     pub fn zero_copy_hold_cap(mut self, cap: usize) -> Self {
@@ -1436,6 +1550,17 @@ impl ConfigBuilder {
     /// `launch()` checks each `bind_tls` listener's. The default of 16448
     /// holds one whole record at the default fragment size. With the
     /// `tls-buffered` feature any `slot_size` works with TLS.
+    ///
+    /// With [`tls_send_zc_threshold`](Self::tls_send_zc_threshold) set, a
+    /// zero-copy run keeps its slots until the peer acknowledges its bytes,
+    /// and [`tls_send_zc_pool_limit`](Self::tls_send_zc_pool_limit) keeps
+    /// such runs to half the pool (by default counting only the slots
+    /// zero-copy runs hold); size `count` from the slots zero-copy runs
+    /// hold: `ringline/tls_zc_pool` gives their mean at a check, and the pool
+    /// needs at least twice that (that method's documentation has measured
+    /// figures, from 4 repetitions a cell). With
+    /// [`tls_send_zc_registered`](Self::tls_send_zc_registered) each slot is
+    /// charged to `RLIMIT_MEMLOCK`.
     pub fn send_pool(mut self, count: u16, slot_size: u32) -> Self {
         self.config.send_copy_count = count;
         self.config.send_copy_slot_size = slot_size;
@@ -1449,6 +1574,156 @@ impl ConfigBuilder {
     /// so this has no effect.
     pub fn send_zc_threshold(mut self, bytes: u32) -> Self {
         self.config.send_zc_threshold = bytes;
+        self
+    }
+
+    /// Send sealed TLS records zero-copy (`SENDMSG_ZC`) when the run of
+    /// send-pool slots queued on a connection holds at least `bytes`; `0`
+    /// (the default) turns this off.
+    ///
+    /// On io_uring a TLS send seals its records into send-pool slots, and
+    /// consecutive queued slots go out as one `sendmsg` of up to 32 slots.
+    /// A copying `sendmsg` has the kernel copy the ciphertext into socket
+    /// buffers. A zero-copy one has the kernel send from the slots instead
+    /// of copying them (a device without scatter-gather, and loopback, still
+    /// copy), and holds them until the kernel's notification, which comes
+    /// after the peer has acknowledged the bytes, so more of the pool is in
+    /// use at once. The run is still one operation in the connection's send
+    /// queue, so records stay in order.
+    ///
+    /// The threshold applies only to runs of two or more queued slots,
+    /// whichever sends the slots came from; a slot sent alone is always
+    /// sent with a copying `send`. A run is sent with a
+    /// copying `sendmsg` instead when the connection is Unix-domain, when
+    /// the connection holds `zero_copy_hold_cap` send slab entries while the
+    /// slab is over half used, or when the
+    /// [`tls_send_zc_pool_limit`](Self::tls_send_zc_pool_limit) refuses it, so
+    /// zero-copy runs waiting for notifications cannot take the pool from the
+    /// worker's other sends. Size [`send_pool`](Self::send_pool) for the
+    /// slots zero-copy runs hold; see `tls_send_zc_pool_limit`.
+    /// From Linux 6.15 a zero-copy send is charged to `RLIMIT_MEMLOCK`
+    /// while in flight, unless the process has `CAP_IPC_LOCK` in the initial
+    /// user namespace; a run that does not fit is sent with copying
+    /// `sendmsg`s, one per attempt as room appears, and counted in
+    /// `ringline/pool` `send_zc_enomem`.
+    ///
+    /// Applies only to the io_uring driver (the default Linux build); on
+    /// mio, and in a `--cfg ringline_uring_backend` build, it has no effect.
+    pub fn tls_send_zc_threshold(mut self, bytes: u32) -> Self {
+        self.config.tls_send_zc_threshold = bytes;
+        self
+    }
+
+    /// Choose what limits the send-pool slots held by the TLS zero-copy runs
+    /// of [`tls_send_zc_threshold`](Self::tls_send_zc_threshold). Default:
+    /// [`TlsSendZcPoolLimit::ZeroCopyHeld`].
+    ///
+    /// A zero-copy run holds its slots until the kernel's notification,
+    /// which comes after the peer acknowledges the bytes, so peers that do
+    /// not read could hold the whole pool. Each limit keeps them to half of
+    /// it. `PoolUsed` counts every slot in use, so ciphertext sealed ahead of
+    /// the wire also turns zero-copy off; `ZeroCopyHeld` counts only slots
+    /// held by zero-copy runs, from their push to their last notification.
+    ///
+    /// Sizing. Measured on EC2 (c8gn.8xlarge, Linux 7.3.4 patched for the
+    /// huge-page socket memory charge, which a registered huge-page pool
+    /// needs; 4 repetitions a cell) with 4 MiB TLS replies, 32 connections a
+    /// worker and 2048 slots, `PoolUsed` sent 0.75-0.86 runs per request
+    /// zero-copy and `ZeroCopyHeld` 7.2; `ZeroCopyHeld` used 12.9% fewer
+    /// cycles per request, served 14.8% more requests per second and had a
+    /// 14.9% lower GET p99, each beyond the spread between repetitions. At a
+    /// `PoolUsed` refusal about 1470 slots were in use, 27-30 of them held by
+    /// zero-copy runs and about 1170 holding sealed ciphertext queued behind
+    /// a connection's send. `ZeroCopyHeld` at 2048 slots matched `PoolUsed`
+    /// at 8192 slots on cycles per request (-0.5%, inside the spread) and
+    /// requests per second (+0.5%); its GET p99 was 6.8% higher, and no p99
+    /// spread was recorded to compare that with. At 1 MiB replies every pair
+    /// was inside the spread. Under `ZeroCopyHeld` at 2048 slots, zero-copy
+    /// runs held about 450 slots a check and a run was refused under 0.1% of
+    /// checks in the steady-state measurement window.
+    ///
+    /// On a second testbed (Debian, Linux 7.1, base-page pool, 4 workers, 128
+    /// connections, 4 MiB, 2048 slots, 4 repetitions) `ZeroCopyHeld` sent
+    /// 5.8-6.5 runs per request against 0.76-0.91, with 27.7% more requests
+    /// per second and 12.7% fewer cycles per request than `PoolUsed`, but
+    /// reached its 1024-slot bound on 15% of checks. There, `PoolUsed` with
+    /// 8192 slots (0.4% of runs refused) let zero-copy runs hold 1440 slots a
+    /// worker on average at a check (median of 4 repetitions), about 720 KiB
+    /// a connection. Holdings depend on the platform, so measure them with
+    /// `ringline/tls_zc_pool`. Under `ZeroCopyHeld` a pool smaller than twice
+    /// the peak holdings refuses some runs, so twice the mean is a lower
+    /// bound for sizing; under `PoolUsed` the pool must also hold the
+    /// ciphertext sealed ahead of the wire. Neither limit allocates anything.
+    /// `ringline/tls_zc_pool` counts the runs each limit checks and refuses,
+    /// and the slots held at each.
+    ///
+    /// Applies only to the io_uring driver (the default Linux build); on
+    /// mio, and in a `--cfg ringline_uring_backend` build, it has no effect.
+    pub fn tls_send_zc_pool_limit(mut self, limit: TlsSendZcPoolLimit) -> Self {
+        self.config.tls_send_zc_pool_limit = limit;
+        self
+    }
+
+    /// Register each worker's send pool as a fixed buffer, and send the TLS
+    /// zero-copy runs of [`tls_send_zc_threshold`](Self::tls_send_zc_threshold)
+    /// as a `SENDMSG_ZC` that names it (`IORING_RECVSEND_FIXED_BUF`), so the
+    /// kernel takes the pages from the registration instead of looking up and
+    /// pinning them on each send. Default: `false`.
+    ///
+    /// Takes effect only with a non-zero `tls_send_zc_threshold`,
+    /// [`fixed_buffer_sends`](Self::fixed_buffer_sends) on, and
+    /// [`max_registered_regions`](Self::max_registered_regions) below
+    /// 16384, since the pool takes the slot past the regions'. Launch
+    /// runs the fixed-buffer send probe before it checks `RLIMIT_MEMLOCK`.
+    /// When the probe did not pass a fixed `SENDMSG_ZC` for the pool's kind
+    /// of memory (base pages, or huge pages with
+    /// [`tls_send_zc_pool_huge_pages`](Self::tls_send_zc_pool_huge_pages)),
+    /// which needs Linux 6.15 or later, launch turns this setting off, logs
+    /// the reason at `warn`, and runs go out as the unregistered
+    /// `SENDMSG_ZC` they use without it; the pool is then neither registered
+    /// nor charged. Launch also turns it off, with a `warn` line, when
+    /// `RLIMIT_MEMLOCK`'s hard limit has no room for the probe beside what
+    /// the workers need at the default ring sizes.
+    ///
+    /// Otherwise each worker maps its pool (on base pages: advised
+    /// `MADV_NOHUGEPAGE` before anything touches it), registers it, and logs
+    /// one line at `info` with the pool's size, whether `/proc/self/smaps`
+    /// shows it in base pages, its `AnonHugePages`, and whether runs name
+    /// it. If smaps shows the pool in the other kind of memory than the
+    /// probe passed, runs do not name it and the line says so.
+    ///
+    /// The registration pins the whole pool mapping, `count * slot_size`
+    /// rounded up to a page per worker (16,842,752 bytes at the default
+    /// [`send_pool`](Self::send_pool)), and charges it to `RLIMIT_MEMLOCK`
+    /// unless the process has `CAP_IPC_LOCK` in the initial user namespace.
+    /// Launch counts it in the limit it raises or reports, as it does for
+    /// `registered_regions`.
+    ///
+    /// Applies only to the io_uring driver (the default Linux build), and
+    /// only when `tls` or `tls_client` is configured or a listener is bound
+    /// with `RinglineBuilder::bind_tls`; on mio, in a
+    /// `--cfg ringline_uring_backend` build, and without TLS it has no effect.
+    pub fn tls_send_zc_registered(mut self, on: bool) -> Self {
+        self.config.tls_send_zc_registered = on;
+        self
+    }
+
+    /// Map the registered send pool of
+    /// [`tls_send_zc_registered`](Self::tls_send_zc_registered) on 2 MiB
+    /// transparent huge pages: 2 MiB-aligned, its length rounded up to
+    /// 2 MiB, advised `MADV_HUGEPAGE` and prefaulted before it is
+    /// registered. Default: `false` (base pages).
+    ///
+    /// A fixed send from huge pages is charged to the socket's send buffer
+    /// by its offset in the huge page on kernels without the fix described
+    /// in `docs/fixed-buffer-sends.md`; the probe measures that charge, and
+    /// on such a kernel launch turns `tls_send_zc_registered` off. Whether
+    /// the kernel backs the pool with huge pages depends on THP's `enabled`
+    /// (`madvise` or `always`) and `defrag` settings and on free memory;
+    /// the worker's `info` line gives the pool's `AnonHugePages`. The
+    /// memlock charge is the mapping, rounded up to 2 MiB per worker.
+    pub fn tls_send_zc_pool_huge_pages(mut self, on: bool) -> Self {
+        self.config.tls_send_zc_pool_huge_pages = on;
         self
     }
 
@@ -1599,9 +1874,8 @@ impl ConfigBuilder {
 
     /// Add a UDP bind address that is then `connect(2)`ed to `peer`. The
     /// kernel filters incoming datagrams to `peer`, on both backends. On
-    /// io_uring the runtime also uses the lighter `RecvUdp`/`SendUdp`
-    /// opcodes instead of the `RecvMsgUdp`/`SendMsgUdp` pair, which saves
-    /// ~4 microseconds per round trip on single-shot client workloads.
+    /// io_uring a send to `peer` without GSO segmentation also uses a plain
+    /// `send` instead of `sendmsg`.
     ///
     /// `launch` returns an error if `connect(2)` fails, for example when
     /// `peer` is in a different address family from `local`. A `send_to` an
@@ -1792,7 +2066,14 @@ impl ConfigBuilder {
     }
 
     /// Set the maximum number of fixed-buffer slots to reserve. Must be
-    /// `>= registered_regions.len()`. Default: 64.
+    /// `>= registered_regions.len()` and at most 16384, the most slots
+    /// io_uring's registered-buffer table has; `build()` refuses a larger
+    /// value on every backend. The registered send pool
+    /// ([`tls_send_zc_registered`](Self::tls_send_zc_registered)) uses one
+    /// more slot, so it is registered only when this is below 16384. The
+    /// io_uring test `sparse_buffer_table_limit_is_16384` registers 16384
+    /// slots (accepted) and 16385 (`EINVAL`) on Linux 6.12 and 7.3.4.
+    /// Default: 64.
     pub fn max_registered_regions(mut self, n: u16) -> Self {
         self.config.max_registered_regions = n;
         self
@@ -2109,6 +2390,75 @@ mod tests {
                 .validate()
                 .is_err()
         );
+    }
+
+    #[test]
+    fn the_tls_zero_copy_pool_limit_defaults_to_zero_copy_held() {
+        let config = ConfigBuilder::new().build().unwrap();
+        assert_eq!(
+            config.tls_send_zc_pool_limit(),
+            TlsSendZcPoolLimit::ZeroCopyHeld
+        );
+        assert_eq!(
+            TlsSendZcPoolLimit::default(),
+            TlsSendZcPoolLimit::ZeroCopyHeld
+        );
+    }
+
+    /// The send pool is registered only with TLS configured: a plaintext
+    /// runtime with the same options registers and charges nothing.
+    #[test]
+    fn the_send_pool_is_registered_only_with_tls() {
+        let base = || {
+            ConfigBuilder::new()
+                .tls_send_zc_threshold(65536)
+                .tls_send_zc_registered(true)
+        };
+        let plain = base().build().unwrap();
+        assert!(!plain.registers_send_pool());
+        let client = base()
+            .tls_client(TlsClientConfig::builder().build().unwrap())
+            .build()
+            .unwrap();
+        assert_eq!(client.registers_send_pool(), cfg!(has_io_uring));
+        let server = base().tls(tls_server_config(None)).build().unwrap();
+        assert_eq!(server.registers_send_pool(), cfg!(has_io_uring));
+        // TLS only on a listener bound with `bind_tls` (RINGLINE-65: before
+        // this, such a server never registered the pool).
+        let mut listener = base().build().unwrap();
+        listener.listener_tls = vec![None, Some(tls_server_config(None))];
+        assert_eq!(listener.registers_send_pool(), cfg!(has_io_uring));
+        listener.listener_tls = vec![None];
+        assert!(!listener.registers_send_pool());
+    }
+
+    #[test]
+    fn max_registered_regions_is_bounded_by_the_kernel_table() {
+        assert!(
+            ConfigBuilder::new()
+                .max_registered_regions(16384)
+                .build()
+                .is_ok()
+        );
+        let err = ConfigBuilder::new()
+            .max_registered_regions(16385)
+            .build()
+            .err()
+            .expect("16385 is refused")
+            .to_string();
+        assert!(err.contains("max_registered_regions (16385)"), "{err}");
+        assert!(err.contains("16384"), "{err}");
+        let tls = |n| {
+            ConfigBuilder::new()
+                .tls_send_zc_threshold(65536)
+                .tls_send_zc_registered(true)
+                .tls(tls_server_config(None))
+                .max_registered_regions(n)
+                .build()
+                .unwrap()
+        };
+        assert!(!tls(16384).registers_send_pool());
+        assert_eq!(tls(16383).registers_send_pool(), cfg!(has_io_uring));
     }
 
     /// A TLS server config with `max_fragment_size` pinned, for the slot-size

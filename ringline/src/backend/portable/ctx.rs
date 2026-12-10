@@ -548,6 +548,9 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
         if let Some(e) = self.core.send_queues[conn.index as usize].closing_refusal() {
             return Err(e);
         }
+        if let Some(e) = crate::handler::write_shutdown_refusal(conn_state.write) {
+            return Err(e);
+        }
         // As the io_uring `send`: a record queued after the close_notify
         // would follow the alert, and the peer discards it.
         if self.backend_conns[conn.index as usize].close_notify_queued {
@@ -646,6 +649,9 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
         // connection's sends complete, and `finish_close` fails whatever is
         // still queued).
         if let Some(e) = self.core.send_queues[conn.index as usize].closing_refusal() {
+            return Err(e);
+        }
+        if let Some(e) = crate::handler::write_shutdown_refusal(conn_state.write) {
             return Err(e);
         }
         if self.backend_conns[conn.index as usize].close_notify_queued {
@@ -938,12 +944,17 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
         Ok(ConnId::new(conn_index, generation))
     }
 
-    /// Unix domain socket connects are not implemented on mio.
+    /// Unix domain socket connects are not implemented on mio. An address
+    /// that io_uring would refuse (an empty path, a path with a NUL, or one
+    /// too long) is refused with the same `InvalidInput` first.
     fn start_connect_unix(
         &mut self,
-        _path: &std::path::Path,
+        addr: &crate::backend::UnixAddr,
         _timeout: Option<std::time::Duration>,
     ) -> Result<ConnId, crate::error::Error> {
+        let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        addr.to_sockaddr(&mut storage)
+            .map_err(crate::error::Error::Io)?;
         Err(crate::error::Error::Io(io::Error::other(
             "mio connect_unix not yet implemented",
         )))

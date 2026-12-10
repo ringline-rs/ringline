@@ -132,6 +132,10 @@ pub struct Ring {
     /// Test-only: the connection index of every lone disconnect pushed.
     #[cfg(test)]
     pub(crate) pushed_lone_disconnects: Vec<u32>,
+    /// Test-only: the connection index of every `Close` pushed behind a
+    /// `CloseDrain` receive (`submit_close_draining`), in order.
+    #[cfg(test)]
+    pub(crate) pushed_close_drains: Vec<u32>,
     /// Test-only: every successful `register_files_update`, in order: its
     /// offset and its descriptors, so a test can check that a slot's fixed
     /// file was cleared (`-1`).
@@ -158,6 +162,8 @@ impl Ring {
             files_updates: std::sync::Mutex::new(Vec::new()),
             #[cfg(test)]
             pushed_lone_disconnects: Vec::new(),
+            #[cfg(test)]
+            pushed_close_drains: Vec::new(),
         })
     }
 
@@ -471,6 +477,22 @@ impl Ring {
         Ok(())
     }
 
+    /// Submit a SendMsgZc operation whose iovecs all lie inside registered
+    /// buffer `buf_index` (`IORING_RECVSEND_FIXED_BUF`, Linux 6.15), tagged
+    /// as [`submit_send_msg_zc`](Self::submit_send_msg_zc) is, so its
+    /// completion is handled the same way.
+    pub fn submit_send_msg_zc_fixed(
+        &mut self,
+        conn_index: u32,
+        msg: *const libc::msghdr,
+        buf_index: u16,
+        slab_idx: u16,
+    ) -> io::Result<()> {
+        let user_data = UserData::encode(OpTag::SendMsgZc, conn_index, slab_idx as u32);
+        let entry = Sqe::send_msg_zc_fixed(conn_index, msg, buf_index, user_data.raw());
+        unsafe { self.push_sqe(&entry) }
+    }
+
     /// Submit a coalesced copy send (plaintext or TLS ciphertext): one plain
     /// (non-ZC) `sendmsg` whose
     /// iovecs gather several queued sends. The slab index is in the payload.
@@ -602,6 +624,59 @@ impl Ring {
         Ok(())
     }
 
+    /// Submit the `Close` of a TLS connection whose read half is open:
+    /// `lead`, a non-blocking `recv` of at most `len` bytes into `buf`
+    /// (`OpTag::CloseDrain`), and the `Close`, hard-linked so each runs
+    /// whatever the one before it returned, and pushed together through
+    /// `Engine::push_chain`. The `recv` takes what the peer left queued
+    /// (records, a close_notify), so the close finds no unread data and
+    /// Linux sends a FIN, not an RST. The `recv` carries `MSG_DONTWAIT` and
+    /// with nothing queued it completes at once rather than waiting: in the
+    /// io_uring runs of the TLS integration tests, a server close with
+    /// nothing queued reaches a client that waits for the FIN without
+    /// sending, and the tests do not hang. The
+    /// completion's result is not checked (`OpTag::CloseDrain` is ignored),
+    /// so which error it returns was not measured. Before Linux 6.13 the lead is `shutdown(SHUT_RDWR)`, so the
+    /// `recv` runs after it. On 6.12 this test in `tests/tls_unread.rs`
+    /// passes with this chain and fails without the `recv`, so there the
+    /// `recv` still takes the queued bytes:
+    /// `unread_records_then_a_reply_and_a_return_end_in_a_fin`.
+    ///
+    /// # Safety
+    /// `buf..buf + len` stays valid until the `recv` completes. Nothing may
+    /// read it: concurrent drains write the same buffer.
+    pub unsafe fn submit_close_draining(
+        &mut self,
+        conn_index: u32,
+        generation: u32,
+        lead: CloseLead,
+        buf: *mut u8,
+        len: u32,
+    ) -> io::Result<()> {
+        let recv = Sqe::new(
+            Op::Recv {
+                fd: sqe::Fd::Fixed(conn_index),
+                buf,
+                len,
+                flags: libc::MSG_DONTWAIT,
+                poll_first: false,
+            },
+            UserData::encode(OpTag::CloseDrain, conn_index, generation).raw(),
+        )
+        .link(Link::Hard);
+        let close = Self::close_sqe(conn_index, generation);
+        match self.close_lead_sqe(conn_index, lead) {
+            None => unsafe { self.engine.push_pair(&recv, &close) }?,
+            Some(lead) => unsafe { self.engine.push_chain(&[lead, recv, close]) }?,
+        }
+        #[cfg(test)]
+        {
+            self.pushed_closes.push((conn_index, false));
+            self.pushed_close_drains.push(conn_index);
+        }
+        Ok(())
+    }
+
     /// Submit `abort`'s `Close` of a TCP connection: the disconnect
     /// ([`disconnect_sqe`](Self::disconnect_sqe)), `lead` and the `Close`,
     /// hard-linked so each runs whatever the one before it returned, and
@@ -636,9 +711,10 @@ impl Ring {
     }
 
     /// The `IORING_OP_CONNECT` to `AF_UNSPEC` on a connection's fixed file.
-    /// On TCP the kernel's `tcp_disconnect` sends an RST unless the socket is
-    /// already closed, and purges the write queue, so the zero-copy
-    /// notifications of the connection's sends land. Its completion
+    /// On TCP, with the peer not reading, the probe measured the zero-copy
+    /// notification landing at once on 6.8, 6.12 and 7.2, and the peer
+    /// reading `ECONNRESET` (docs/journal/2026-11-abort-close.md); that the
+    /// unsent data is dropped is inferred, not measured. Its completion
     /// (`OpTag::Disconnect`, payload the generation) is ignored, except that
     /// a lone one releases the hold on the `Close`.
     fn disconnect_sqe(conn_index: u32, generation: u32) -> Sqe {
@@ -830,29 +906,6 @@ impl Ring {
                 fd: sqe::Fd::Fixed(fd_index),
                 msg: msghdr,
                 flags: 0,
-            },
-            user_data.raw(),
-        );
-        unsafe {
-            self.push_sqe(&entry)?;
-        }
-        Ok(())
-    }
-
-    /// Submit a multishot Recv (no peer info, kernel uses the socket's
-    /// connected peer) for a UDP socket. Lighter than `RecvMsgMulti` —
-    /// the CQE buffer contains only the payload, no `io_uring_recvmsg_out`
-    /// header or sockaddr. The socket must already be `connect(2)`ed.
-    pub fn submit_multishot_recv_udp(
-        &mut self,
-        fd_index: u32,
-        bgid: u16,
-        user_data: UserData,
-    ) -> io::Result<()> {
-        let entry = Sqe::new(
-            Op::RecvMulti {
-                fd: sqe::Fd::Fixed(fd_index),
-                buf_group: bgid,
             },
             user_data.raw(),
         );

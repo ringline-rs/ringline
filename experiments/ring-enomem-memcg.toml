@@ -1,0 +1,122 @@
+# io_uring_setup ENOMEM in a memory cgroup whose usage is at its limit and
+# mostly page cache, the condition first suspected for the CI job's cgroup.
+# Follows experiments/ring-enomem-probe.toml, whose phase P4 showed that rings are
+# charged to the memory cgroup (14 default rings fit under 64 MiB) and that
+# setup fails with ENOMEM at the cgroup's memory.max.
+#
+# Predictions, written before the first run. The cgroup has memory.max =
+# {limit}; a file of three times the limit is read inside it so its usage is at
+# the limit and mostly page cache (memory.stat `file`).
+#
+# M1 hold 40 default rings inside the full cgroup. If ring setup reclaims the
+#    cgroup's page cache as an anonymous allocation does: 0 failures, with
+#    memory.events `max` rising. ENOMEM with `file` still large means setup
+#    does not reclaim enough cache before failing.
+# M2 churn 8 x 400 default rings in child processes inside the full cgroup,
+#    while a reader keeps the cgroup's page cache at the limit (cargo writing
+#    and reading the target directory). Same reading as M1; failures here and
+#    none in M1 point at reclaim under concurrent cache refill.
+# M3 as M2 with SQ 256 and CQ 1024 (about 0.1 MiB per ring). If M2 fails and
+#    the mechanism is the size of the charge, M3 fails less.
+# M4 control, no limit (memory.max = max), as M2: 0 failures expected.
+#
+# The first run (01a252ba-f3c1-7126-bf1e-e8834ed62b19) tested nothing: each
+# probe ran under `prlimit --memlock=unlimited`, which a non-root user cannot
+# set, so no probe started. The limit is now raised once for the payload's
+# shell, which every command inherits. The second run (01a252d2-26ec) was
+# cancelled before any result was read: the GitHub runner's job cgroup and the
+# CI reproduction's both had no memory limit, so this condition does not apply
+# to the CI failure. No results.
+#
+#   systemslab submit experiments/ring-enomem-memcg.toml --context "$CTX" \
+#     -p image=ubuntu-26.04-7.0 -p probe_artifact=<id> -p limit=2G
+
+name = "ring setup ENOMEM in a full memcg ({limit}) on {image}"
+
+
+[params]
+image = "ubuntu-26.04-7.0"
+ref = "c720d331"
+repo = "https://github.com/ringline-rs/ringline"
+probe_artifact = "set-me"
+limit = "2G"
+
+[[jobs]]
+name = "vm"
+tags = ["hypervisor", "x86_64"]
+
+[[jobs.steps]]
+uses = "anvil-vm"
+
+[jobs.steps.with]
+shape = "auto.c"
+image = "{image}"
+slots = 1
+memory_gib = 16
+ports = 0
+gpu = false
+boot_timeout = 600
+payload_timeout = 5400
+upload = true
+inputs = [
+  { artifact = "{probe_artifact}", name = "ring-enomem-probe.rs", dest = "/home/anvil" },
+]
+artifacts = ["/home/anvil/run.log"]
+payload = '''
+set -o pipefail
+(
+  echo "== guest =="; uname -r; nproc; grep PRETTY /etc/os-release
+  if ! command -v cc >/dev/null || ! command -v git >/dev/null; then
+    sudo apt-get update -qq
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential git curl >/dev/null
+  fi
+  rustc -V
+  sudo prlimit --pid $BASHPID --memlock=unlimited:unlimited --nofile=65536:65536 || exit 1
+  export CARGO_TARGET_DIR="$HOME/target"
+  git clone -q {repo} "$HOME/src" || exit 1
+  cd "$HOME/src" && git checkout -q {ref} || exit 1
+  cp /home/anvil/ring-enomem-probe.rs ringline/examples/ring_enomem_probe.rs
+  cargo build --locked --release -q -p ringline --example ring_enomem_probe || exit 1
+  cp "$CARGO_TARGET_DIR/release/examples/ring_enomem_probe" /home/anvil/probe
+  P=/home/anvil/probe
+  lim_mb=$(( $(numfmt --from=iec {limit}) / 1048576 ))
+  dd if=/dev/urandom of=/home/anvil/fill bs=1M count=$(( lim_mb * 3 )) status=none
+  sync
+  cat > /home/anvil/incg.sh <<'XEOF'
+#!/bin/bash
+# $1 = cgroup name, rest = command; runs the command as the anvil user inside the cgroup.
+cg=$1; shift
+echo $$ | sudo tee /sys/fs/cgroup/$cg/cgroup.procs >/dev/null
+exec "$@"
+XEOF
+  chmod +x /home/anvil/incg.sh
+  memstat() { echo "  memory.current=$(cat /sys/fs/cgroup/$1/memory.current) max=$(cat /sys/fs/cgroup/$1/memory.max) file=$(grep '^file ' /sys/fs/cgroup/$1/memory.stat | cut -d' ' -f2) anon=$(grep '^anon ' /sys/fs/cgroup/$1/memory.stat | cut -d' ' -f2) events: $(tr '\n' ' ' < /sys/fs/cgroup/$1/memory.events)"; }
+  for arm in M1 M2 M3 M4; do
+    cg=probe$arm
+    sudo mkdir -p /sys/fs/cgroup/$cg
+    if [ $arm = M4 ]; then echo max | sudo tee /sys/fs/cgroup/$cg/memory.max >/dev/null; else echo {limit} | sudo tee /sys/fs/cgroup/$cg/memory.max >/dev/null; fi
+    sudo sysctl -q vm.drop_caches=3
+    /home/anvil/incg.sh $cg cat /home/anvil/fill > /dev/null
+    echo "##### $arm after fill"; memstat $cg
+    case $arm in
+      M1) /home/anvil/incg.sh $cg $P hold 40 4096 65536 2>&1 | grep -E '^HOLD|MemFree|Normal|memory\.(current|events):' | head -12 ;;
+      *)
+        /home/anvil/incg.sh $cg bash -c 'while :; do cat /home/anvil/fill > /dev/null; done' &
+        R=$!
+        sleep 2
+        if [ $arm = M3 ]; then SZ="256 1024"; else SZ="4096 65536"; fi
+        /home/anvil/incg.sh $cg $P churn 8 400 $SZ 2>&1 | grep -E '^CHURN|ONE_FAIL|MemFree|Normal|memory\.(current|events):' | head -12
+        kill $R; sleep 1; pkill -f 'cat /home/anvil/fill'
+        ;;
+    esac
+    echo "##### $arm end"; memstat $cg
+  done
+  echo DONE
+) 2>&1 | tee /home/anvil/run.log
+exit 0
+'''
+
+[[jobs.steps]]
+uses = "upload-artifact"
+[jobs.steps.with]
+path = "run.log"

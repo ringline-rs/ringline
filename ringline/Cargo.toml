@@ -1,6 +1,6 @@
 [package]
 name = "ringline"
-version = "0.7.0-alpha.247"
+version = "0.7.0-alpha.267"
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
@@ -33,6 +33,13 @@ ringkern = []
 # built with its `ring2` and `nvme` features to link. No effect on other
 # targets.
 ringkern-backend = ["ringkern"]
+# For backend test harnesses only; outside semver. Compiles the
+# completion-backend contract suite into the library. With
+# `ringkern-backend` on Hermit, `ringline::__contract::ringkern_tests`
+# returns the suite's functions on `RingkernBackend`, for a guest
+# application to run. On other targets, and on Hermit without
+# `ringkern-backend`, the feature adds no public item.
+contract-suite = []
 testing = []
 # Selects rustls' buffered API (`ServerConnection`/`ClientConnection`,
 # `writer()`/`write_tls()`) for the TLS record layer. Without it the
