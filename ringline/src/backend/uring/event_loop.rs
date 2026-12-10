@@ -3287,6 +3287,21 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         self.driver.capacity_released = true;
     }
 
+    /// One `metrics::send_admission` sample: the send pool's slots in use
+    /// and the connections waiting in the admission FIFO.
+    fn sample_send_admission(&self) {
+        use crate::metrics::{SEND_ADMISSION, send_admission as m};
+        let pool = &self.driver.send_copy_pool;
+        let used = pool.slot_count().saturating_sub(pool.free_count());
+        let waiters = self.executor.send_waiters();
+        SEND_ADMISSION.increment(m::SAMPLES);
+        SEND_ADMISSION.add(m::USED_SUM, used as u64);
+        SEND_ADMISSION.add(m::WAITERS_SUM, waiters as u64);
+        if waiters > 0 {
+            SEND_ADMISSION.increment(m::SAMPLES_WAITING);
+        }
+    }
+
     /// Wake the send-capacity FIFO head if any copy-pool slot came back this
     /// iteration, and clear the flag. Called once, as the last thing in the
     /// run loop; see the call site for why that point.
@@ -3308,21 +3323,6 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     ///
     /// It also wakes every task parked in `UdpSendHalf::send_ready`, which
     /// may now find a pool slot.
-    /// One `metrics::send_admission` sample: the send pool's slots in use
-    /// and the connections waiting in the admission FIFO.
-    fn sample_send_admission(&self) {
-        use crate::metrics::{SEND_ADMISSION, send_admission as m};
-        let pool = &self.driver.send_copy_pool;
-        let used = pool.slot_count().saturating_sub(pool.free_count());
-        let waiters = self.executor.send_waiters();
-        SEND_ADMISSION.increment(m::SAMPLES);
-        SEND_ADMISSION.add(m::USED_SUM, used as u64);
-        SEND_ADMISSION.add(m::WAITERS_SUM, waiters as u64);
-        if waiters > 0 {
-            SEND_ADMISSION.increment(m::SAMPLES_WAITING);
-        }
-    }
-
     fn wake_capacity_if_released(&mut self) {
         self.driver.sync_sealed(&mut self.executor);
         if !(self.driver.capacity_released || self.executor.send_scan_due()) {

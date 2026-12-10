@@ -229,8 +229,10 @@ Prediction results:
    and 1305 slots in use. Admission is the limit there.
 2. The rack reproduces the idle workers (1.9 busy cores of 4) without EC2.
 3. Partly refuted. `piece` and `s8192` both raise req/s far beyond the
-   floor, but `piece` is 4.9% below `s8192` and costs 13% more cycles per
-   request; I predicted it within the floor and within +3% kcyc/req of
+   floor, but `piece` is 4.9% below `s8192` and costs 18% more worker
+   cycles per request (57.0 M against 48.3 M; 14.9% more kcyc/req, which
+   counts every guest CPU; an earlier version of this entry said 13%, which
+   is `s8192`'s 13.0% fewer cycles than `piece` read the wrong way); I predicted it within the floor and within +3% kcyc/req of
    `base`. The extra cost is not instructions (+2% kins/req against
    `s8192`): with pieces more connections drain at once, the slots held by
    zero-copy runs reach `ZeroCopyHeld`'s bound of half the pool, and 26-34%
@@ -260,8 +262,8 @@ counters and on documenting the limit. Reasons:
   `RLIMIT_MEMLOCK` (and on huge pages, rounded up to 2 MiB). On the rack
   it was not registered (see Rack conditions).
 - (a) application pieces through `send_admitted`: +59% with no memory, but
-  13% more cycles per request than 8192 slots, because the zero-copy limit
-  then binds. A ringline-internal version of (a) inside
+  18% more worker cycles per request than 8192 slots, because the zero-copy
+  limit then binds. A ringline-internal version of (a) inside
   `send_backpressured` would admit the same pieces and hit the same bound,
   and would change what the API promises: today a bounded send's bytes go
   out contiguously, while another send made on the connection between two

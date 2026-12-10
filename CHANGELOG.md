@@ -785,8 +785,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   Before, the whole cost was reserved at once, so a few large sends held
   the pool while the worker idled: with 16 MiB TLS replies on a 2048-slot
   pool (ring provider), 99.5% of replies waited 765 ms on average with the
-  workers 1.9 of 4 cores busy. A bounded send larger than the whole pool is now sent
-  instead of refused with `InvalidInput`. While such a send is between
+  workers 1.9 of 4 cores busy. A bounded send larger than the whole pool
+  is now sent instead of refused with `InvalidInput`. While such a send is between
   pieces, a non-waiting send on its connection (`send`, `send_parts`,
   `forward_recv_buf`, `ConnStream` writes, `forward_to_conn` into it) is
   refused with `ErrorKind::Other`, a guard-only `send_parts` included,
@@ -799,8 +799,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `BrokenPipe` and the message `write half shut: a split send was
   cancelled after N of M bytes`, on both backends.
   `shutdown_write` or `abort` between pieces makes later sends fail with
-  `EPIPE` or `ConnectionAborted`, as at any other time. `send_admitted` resolves once
-  the last piece is queued. A send admitted whole behaves as before.
+  `EPIPE` or `ConnectionAborted`, as at any other time. `send_admitted`
+  resolves once the last piece is queued. A bounded send within the pool
+  that costs more than a quarter of it and 32 slots was admitted whole
+  before and is now split, so a timeout or `select!` that drops it
+  between pieces shuts the write half; check for such a drop if the
+  connection is reused afterwards. A smaller send is admitted whole, as
+  before.
 
 - **Breaking:** `bind_unix` and `connect_unix` refuse a path containing a
   NUL byte at any position, with `InvalidInput`, as std's

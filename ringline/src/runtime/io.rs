@@ -4869,15 +4869,15 @@ enum BackpressuredState<'a> {
 /// the default 1024-slot pool such a reply is larger than the pool, and is
 /// sent in pieces.
 /// Sending each reply as pieces of about 1 MiB from the application served
-/// 59% more requests per second, and used 13% more cycles per request than
-/// an 8192-slot pool, since more TLS runs then reached
+/// 59% more requests per second, and used 18% more cycles per request on the
+/// worker CPUs than an 8192-slot pool, since more TLS runs then reached
 /// [`tls_send_zc_pool_limit`](crate::ConfigBuilder::tls_send_zc_pool_limit)
 /// and were copied. Admitted in pieces by ringline, the same replies served
 /// 61% more requests per second at 2048 slots with the workers 3.9 of 4
 /// cores busy, at the same cycles per request as the application's pieces,
 /// and at the default pool 56% more than whole replies at 2048 slots; 1 MiB
 /// and 4 MiB replies, which are not split at 2048 slots, were unchanged.
-/// These runs used the ring crypto provider, the default before aws-lc-rs.
+/// These runs used the ring crypto provider.
 ///
 /// It is [`SendHalf::send_admitted`] followed by awaiting the
 /// [`SendCompletion`] the admission resolves to: use `send_admitted` to time
@@ -4900,6 +4900,14 @@ enum BackpressuredState<'a> {
 /// does a close made between pieces, by [`SendHalf::close`] or by dropping
 /// the connection's last half: the queued pieces go out, and on TLS no
 /// close_notify follows them, so the peer sees the message truncated.
+///
+/// The FIN is requested at the drop: at once when every queued piece has
+/// been written to the socket, otherwise behind the last one. A
+/// [`SendHalf::abort`] made after the drop, as a handler does when a timeout
+/// drops the send, then resets the connection, but the FIN may already be
+/// on the wire, so the peer can read the prefix and the end of the stream
+/// before the reset arrives. A peer that must tell a truncated message from
+/// a whole one needs the message's length.
 ///
 /// The error of a send refused after such a cancellation names it, on both
 /// backends: its message is `write half shut: a split send was cancelled
@@ -5112,6 +5120,9 @@ impl SendCompletion {
     ///
     /// Read outside a task on the send's worker, it returns false until the
     /// future has resolved, and then the value taken with the result.
+    ///
+    /// For a send admitted in pieces (see "Large messages" on
+    /// [`BackpressuredSend`]) it describes the last piece only.
     /// Hidden: `tests/writable_gate.rs` reads it.
     #[doc(hidden)]
     pub fn waited_for_room(&self) -> bool {
@@ -5129,7 +5140,9 @@ impl SendCompletion {
     /// Whether the send was admitted past a waiting head: a `send_admitted`
     /// or `send_backpressured` that [`SendAdmissionOrder::Budget`] let pass a
     /// head that did not fit. False for every other send, and always under
-    /// [`SendAdmissionOrder::Strict`].
+    /// [`SendAdmissionOrder::Strict`]. For a send admitted in pieces (see
+    /// "Large messages" on [`BackpressuredSend`]) it describes the last
+    /// piece only.
     #[doc(hidden)]
     pub fn passed_head(&self) -> bool {
         self.passed_head

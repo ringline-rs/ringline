@@ -553,7 +553,6 @@ static FWD_BETWEEN: Mutex<Option<FwdResult>> = Mutex::new(None);
 
 /// A forward installed before the split send's first poll, which the
 /// borrow rules allow since `send_backpressured` does not hold the half.
-
 struct FwdBetween;
 
 impl AsyncEventHandler for FwdBetween {
@@ -629,7 +628,6 @@ fn a_forward_installed_before_a_split_send_does_not_land_between_pieces() {
 static FWD_AFTER: Mutex<Option<(ErrorKind, Option<i32>, String)>> = Mutex::new(None);
 
 /// A forward running when the split send is dropped between pieces.
-
 struct FwdAfterDrop;
 
 impl AsyncEventHandler for FwdAfterDrop {
