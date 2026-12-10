@@ -285,3 +285,106 @@ out. No default changes memory use.
 - EC2 was not rerun. The rack shows a larger effect (+67% against EC2's
   +12.9% for 8192 slots), and its pool is unregistered; the direction
   agrees.
+
+## Phase 2: ringline admits a large bounded send in pieces
+
+Owner decision, 2026-12-10: ringline splits a large bounded send itself. A
+bounded send near the pool's size is admitted one at a time while the worker
+idles, and only the counters show it; the owner's rule is that a default must
+not degrade silently, and that removing the bad case is preferred to
+reporting it. The counters and the phase 1 measurements above stay.
+
+### Design (written before the code)
+
+Which sends are split:
+
+- A bounded send through `send_backpressured` or `send_admitted` (both are
+  `Admission`, so one path serves both) whose cost
+  (`bounded_send_slots`: on TLS the ciphertext bound) is more than a quarter
+  of the pool's slots, P / 4. Each piece costs at most P / 16 slots, and at
+  least one slot's worth of bytes; the last piece takes what is left.
+  `submit_batch_admitted` is not split: it keeps its `InvalidInput` for a
+  batch larger than the pool.
+- Why P / 4: at 2048 slots, 16 MiB (about 1026 slots, P / 2) left the
+  workers half idle, and 4 MiB (257 slots, P / 8) had 87% of replies waiting
+  with the workers saturated, where pieces cost 1.9% req/s. P / 4 is between
+  the two measured points, so the 4 MiB control at 2048 slots is not split
+  and the 16 MiB cell is. At the default pool (1024 slots) the threshold is
+  256 slots, about 4 MiB of TLS plaintext.
+- Why P / 16 a piece: up to 16 pieces fit the pool at once, so one worker
+  can drain up to 16 connections' pieces at a time. At the default pool a
+  piece is 64 slots, about 1 MiB, the piece size phase 1 measured (+59% at
+  2048 slots). At 2048 slots a piece is 128 slots, about 2 MiB, which phase
+  1 did not measure; the A/B below does.
+- No new `ConfigBuilder` setting: both numbers derive from
+  `send_pool`.
+- The `ringline/send_admission` counters count pieces: `admitted` and
+  `waited` rise once per piece.
+
+Ordering (Domain Invariant 2). A split send's bytes stay contiguous on the
+connection:
+
+- Its next piece's ticket is enqueued in the same poll that admits the piece
+  before it, at the front of its connection's ticket queue (behind any
+  sealed TLS output there, whose records were sealed first). So between
+  pieces a ticket always waits on the connection.
+- A second bounded send on the connection (`send_backpressured`,
+  `send_admitted`, `submit_batch_admitted`) made while a split send is
+  between pieces waits behind the rest of the pieces: only a connection's
+  front ticket is admitted, under both admission orders. That is today's
+  behaviour for a second bounded send behind a waiting one.
+- A non-waiting send (`send`, `send_parts` through `build` or
+  `submit_batch`, `forward_recv_buf`, `ConnStream::poll_write`, and
+  `forward_to_conn` with the connection as the sink) made while a split send
+  is between pieces is refused with the refusal a pool-taking non-waiting
+  send already gets while a bounded send waits on the connection: kind
+  `Other`, "a send waits on this connection" (`ticket_waiting_error`). Today
+  a send that takes no pool slot (a guard-only `send_parts` on io_uring, the
+  zero-copy `forward_recv_buf`, a forward) is not refused behind a waiting
+  bounded send, since it cannot split one; between pieces it would, so the
+  split marker (`ConnSendState::split_open`) refuses it too. I chose the
+  refusal over queueing it behind the pieces because the refusal already
+  exists for the pool-taking sends and a caller already handles it; queueing
+  a non-waiting send would need a second queue on both backends.
+- A caller that does not send concurrently sees no change: its next send is
+  made after the split send resolves, when the marker is clear.
+- Cancellation. Dropping a split send between pieces leaves the pieces
+  already queued to go out, so the peer has a prefix of the message. A later
+  send on the connection would follow that prefix and corrupt the stream, so
+  the drop shuts the write half as `SendHalf::shutdown_write` does: a FIN
+  (on TLS, as `shutdown_write` sends one) follows the queued pieces, a
+  bounded send waiting on the connection fails with `BrokenPipe`, and later
+  sends fail with `EPIPE`. Dropping before the first piece is admitted, or
+  after the last, changes nothing from today.
+
+Fairness:
+
+- Each piece waits in the worker FIFO as its own ticket. When a piece is
+  admitted, the next piece's ticket takes a new place at the back of the
+  worker queue, so the connections waiting ahead of it are served first: a
+  large send takes one piece per pass through the queue and cannot hold the
+  head for its whole length.
+- A large send cannot be starved by small ones: each piece is a FIFO entry,
+  admitted at the head once P / 16 slots are free under `Strict`; under
+  `Budget` the existing bound on passing sends (at most `slots` held by
+  sends that passed the head) applies to each piece as it does to any head.
+
+A send larger than the whole pool: sent in pieces, and the `InvalidInput`
+refusal for a bounded send larger than the pool is removed for
+`send_backpressured` and `send_admitted`. Still refused with `InvalidInput`:
+a TLS send whose slot cannot hold one whole record (the slot-size error), a
+pool too small for one piece's first record, and a message longer than
+`u32::MAX` bytes (the completion reports a `u32`).
+
+Completion. Each piece has its own send id and completion. A connection's
+sends settle in order, and a failed send ends the connection's write
+(io_uring `handle_send`: "A failed send ends the connection: the queue
+behind it is gone"), so the last piece's result is the message's: the future
+reports the length the caller passed on success, and the first error
+otherwise. `send_admitted` resolves once the last piece is admitted and
+queued, with a `SendCompletion` for it that reports the whole length.
+
+Both backends: the split lives in `Admission` (shared code) and in the
+executor's ticket queue; each backend sees ordinary bounded sends through
+`send_bounded`. The non-waiting refusal is added at each backend's
+non-waiting entry points.
