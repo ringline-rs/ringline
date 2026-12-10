@@ -597,8 +597,11 @@ application workaround, and a reply size the default pool refused now
 serves within 3.3% of a pool twice the size. It leaves the cost phase 1
 found: about 18% more worker cycles per request than an 8192-slot pool,
 because 29-46% of zero-copy runs are copied at the `ZeroCopyHeld` limit.
-RINGLINE-71's variant, which shrinks a run the limit refuses, is the
-candidate for that cost; re-measure the 16 MiB cells with it.
+RINGLINE-71 closed NO-GO on the rack for a larger run cap; its run-shrink
+variant is not on main (tag `ringline-71-run-shrink`,
+`docs/journal/2026-12-tls-coalesced-run-cap.md`) and was not measured at
+16 MiB. The copied-run cost at 16 MiB stays open; RINGLINE-74, the run-cap
+sweep after this change, is the place to measure it.
 
 Not measured here: EC2, mio, and pieces of another size at 2048 slots.
 The phase 1 1 MiB pieces and these 2 MiB pieces give the same req/s
