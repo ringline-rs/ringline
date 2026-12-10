@@ -1,0 +1,17 @@
+# 16 arms
+0 r0-rl71bc32s-ringline-tls-memory-4194304 01a25ebd-dd64-71d2-7247-7f848958205d
+1 r0-rl71bc512s-ringline-tls-memory-4194304 01a25ebd-debd-714c-02bc-58523f77f2c3
+2 r0-rl71bc128s-ringline-tls-memory-4194304 01a25ebd-df23-71f9-4fbd-a5a8aa4fff28
+3 r0-rl71bc32-ringline-tls-memory-4194304 01a25ebd-dfb8-712c-895f-4902817ab66a
+4 r1-rl71bc32-ringline-tls-memory-4194304 01a25ebd-e01c-7171-953d-b75437c65769
+5 r1-rl71bc32s-ringline-tls-memory-4194304 01a25ebd-e1d0-7141-d081-4f249caf54f2
+6 r1-rl71bc512s-ringline-tls-memory-4194304 01a25ebd-e279-7175-caec-77b19a33e39f
+7 r1-rl71bc128s-ringline-tls-memory-4194304 01a25ebd-e347-7175-bce0-3dff961621a1
+8 r2-rl71bc32s-ringline-tls-memory-4194304 01a25ebd-e3e3-7130-8d3e-73273052ce86
+9 r2-rl71bc32-ringline-tls-memory-4194304 01a25ebd-e465-7106-8734-f2e9bd33c1dd
+10 r2-rl71bc512s-ringline-tls-memory-4194304 01a25ebd-e4d2-7158-ba12-fc412b7ec34d
+11 r2-rl71bc128s-ringline-tls-memory-4194304 01a25ebd-e642-71a4-41ed-7bf605a7cff5
+12 r3-rl71bc512s-ringline-tls-memory-4194304 01a25ebd-e6a1-7130-c2f0-23a687b6f874
+13 r3-rl71bc32s-ringline-tls-memory-4194304 01a25ebd-e896-7188-fa6a-f44bbd7f4c49
+14 r3-rl71bc32-ringline-tls-memory-4194304 01a25ebd-e8f5-7118-7857-ae3635dcbf71
+15 r3-rl71bc128s-ringline-tls-memory-4194304 01a25ebd-e98d-7193-931a-7fce298016b2
