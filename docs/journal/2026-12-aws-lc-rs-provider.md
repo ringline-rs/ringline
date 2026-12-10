@@ -60,7 +60,55 @@ records the evidence and does not choose.
 
 ## Hermit evidence
 
-PENDING
+aws-lc-sys does not build for `x86_64-unknown-hermit`, with any of the
+builder settings tried. SystemsLab run
+`01a25fb4-7049-7111-8a7e-feb74bb045f8` (spec `experiments/hermit-aws-lc-check.toml`;
+VM image `debian-13-6.12-20261209.1`, kernel 6.12.116, Debian clang 19.1.7,
+cmake installed, `rustc 1.102.0-nightly (3ef0c22cd 2026-11-11)`, the CI
+pin `nightly-2026-11-12`) checked e82ce406 with the linkme-impl patch from
+CI's `check-hermit` job:
+
+    cargo +nightly-2026-11-12 check -p ringline --target x86_64-unknown-hermit \
+        -Zbuild-std=std,panic_abort [--features F] \
+        --config "patch.crates-io.linkme-impl.path='$L'"
+
+| Arm | Provider and environment | Result |
+|---|---|---|
+| control-ring | *ring*, CI env (`CC=clang`, `CFLAGS=-nostdlibinc -DRING_CORE_NOSTDLIBINC=1 -ffreestanding`) | rc 0 |
+| awslc-ci-env-plain, -ringkern, -ringkern-backend, -ringkern-backend,contract-suite | aws-lc-rs, CI env, CI's four feature sets | rc 101 each: `Failed to compile jitterentropy` (`cc_builder.rs:738`), `fatal error: 'stdlib.h' file not found` (6), `'sys/types.h' file not found` (12) |
+| awslc-default-cc | aws-lc-rs, `CC=clang`, no CFLAGS | rc 101: jitterentropy; `'bits/libc-header-start.h' file not found` (6), `'sys/types.h'` (12): the host's glibc headers, which do not fit the target |
+| awslc-nojitter-noasm | CI env, `AWS_LC_SYS_NO_JITTER_ENTROPY=1 AWS_LC_SYS_NO_ASM=1` | rc 101 in the cmake builder (`cmake-0.1.58/src/lib.rs:1132`): `'stdlib.h'` (17), `'assert.h'` (1) |
+| awslc-cmake-nojitter | `CC=clang`, `AWS_LC_SYS_CMAKE_BUILDER=1`, no jitter, no asm | rc 101: `'bits/libc-header-start.h'` (17), `'bits/wordsize.h'` (1) |
+
+The arms switched the provider with sed, the same edit as 49743ffd (an
+earlier attempt at this task): ringline's and ringline-tls-config's
+ringline-tls features and ringline-tls-config's two `default_provider`
+calls. The host `cargo check -p ringline` after that edit finished. A local
+check on macOS in that attempt (same nightly) failed the same way.
+
+The difference from *ring*: *ring* 0.17 has a no-libc mode
+(`RING_CORE_NOSTDLIBINC`, which it uses for wasm32) and CI compiles it with
+`-ffreestanding`; nothing is linked, so the objects only have to compile.
+AWS-LC's C sources include `stdlib.h`, `sys/types.h` and `assert.h`, and its
+jitterentropy source needs them too, so turning jitter entropy off does not
+help. A Hermit build of aws-lc-sys would need a libc for Hermit (headers and,
+to link, an implementation) or AWS-LC changes; I did not try either.
+
+On this branch, Hermit keeps *ring*: the four CI invocations pass locally on
+macOS (nightly-2026-11-12, CI env, linkme patch) at 1f8a9b20, and in the
+validation VM (below).
+
+Options for the owner's later decision, with what this evidence says about
+each:
+
+- *ring* on Hermit only (this branch). Builds today. Hermit has no
+  post-quantum key exchange and stays on a provider rustls has deprecated,
+  so it inherits whatever rustls does with *ring* next.
+- TLS compiled out on Hermit. Not tried, and I did not size the change:
+  ringline's TLS code is not behind a feature today.
+- A pure-Rust provider on Hermit (for example a RustCrypto-based
+  `CryptoProvider`). Not tried; whether one offers ML-KEM and builds for
+  Hermit is unchecked.
 
 ## Build requirements and licences
 
