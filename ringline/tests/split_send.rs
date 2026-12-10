@@ -551,6 +551,13 @@ type FwdResult = (bool, Result<(), String>, Result<(), ErrorKind>);
 
 static FWD_BETWEEN: Mutex<Option<FwdResult>> = Mutex::new(None);
 
+/// The message of [`FwdBetween`]: more than a loopback socket's send and
+/// receive buffers take from a peer that does not read (Linux's `tcp_wmem`
+/// maximum is 4 MiB), so the send is still between pieces when the
+/// forward's bytes arrive. At 2 MiB the message went into the buffers first
+/// on io_uring and the test passed without the split refusal.
+const FWD_LEN: usize = 16 * 1024 * 1024;
+
 /// A forward installed before the split send's first poll, which the
 /// borrow rules allow since `send_backpressured` does not hold the half.
 struct FwdBetween;
@@ -561,7 +568,7 @@ impl AsyncEventHandler for FwdBetween {
             if !go(&mut conn).await {
                 return;
             }
-            let data = pattern(LARGE_LEN);
+            let data = pattern(FWD_LEN);
             let (mut tx, mut rx) = conn.split();
             {
                 let split = tx.send_backpressured(&data);
@@ -583,9 +590,9 @@ impl AsyncEventHandler for FwdBetween {
     }
 }
 
-/// The forward's bytes arrive after the message or not at all: a chunk that
-/// reaches the sink while the split send is between pieces is refused, and
-/// the forward fails with the refusal a plain send gets there (`Other`).
+/// A chunk that reaches the sink while the split send is between pieces is
+/// refused: the forward fails with the refusal a plain send gets there
+/// (`Other`), its bytes never reach the peer, and the message arrives whole.
 #[test]
 fn a_forward_installed_before_a_split_send_does_not_land_between_pieces() {
     let (shutdown, handles) = RinglineBuilder::new(config())
@@ -611,17 +618,13 @@ fn a_forward_installed_before_a_split_send_does_not_land_between_pieces() {
     assert!(pending, "the split send was between pieces");
     assert_eq!(split, Ok(()));
     assert!(
-        pos.is_none() || pos == Some(LARGE_LEN),
+        pos.is_none() || pos == Some(FWD_LEN),
         "forwarded bytes landed inside the message at {pos:?}"
     );
-    assert_eq!(&got[..LARGE_LEN], &pattern(LARGE_LEN)[..]);
-    match fwd {
-        Ok(()) => assert_eq!(pos, Some(LARGE_LEN), "a forward that succeeded"),
-        Err(kind) => {
-            assert_eq!(kind, ErrorKind::Other, "the split refusal");
-            assert_eq!(pos, None);
-        }
-    }
+    assert_eq!(&got[..FWD_LEN], &pattern(FWD_LEN)[..]);
+    eprintln!("forward: {fwd:?}, its bytes at {pos:?}");
+    assert_eq!(fwd, Err(ErrorKind::Other), "the split refusal");
+    assert_eq!(pos, None);
 }
 
 /// The forward's error: its kind, `raw_os_error()` and message.
@@ -636,7 +639,7 @@ impl AsyncEventHandler for FwdAfterDrop {
             if !go(&mut conn).await {
                 return;
             }
-            let data = pattern(LARGE_LEN);
+            let data = pattern(FWD_LEN);
             let (mut tx, mut rx) = conn.split();
             {
                 let mut split = Box::pin(tx.send_backpressured(&data));

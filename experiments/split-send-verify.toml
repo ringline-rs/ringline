@@ -32,7 +32,7 @@ memory_gib = 16
 gpu = false
 payload_timeout = 7200
 inputs = [{ src = "src.tgz", dest = "/home/anvil" }]
-artifacts = ["/home/anvil/verify.log", "/home/anvil/test.out", "/home/anvil/split.out", "/home/anvil/tls-split.out"]
+artifacts = ["/home/anvil/verify.log", "/home/anvil/test.out", "/home/anvil/split.out", "/home/anvil/tls-split.out", "/home/anvil/mut-fwd_split.out"]
 upload = true
 payload = '''
 set -uo pipefail
@@ -129,10 +129,11 @@ mutate() {
   # refusal, and a running forward after a cancellation gets the named
   # BrokenPipe. On io_uring a forward's chunk goes through
   # `SendBuilder::submit`.
-  mutate fwd_split "--test split_send a_forward_installed" ringline/src/handler.rs \
+  mutate fwd_split "--test split_send a_forward_installed -- --nocapture" ringline/src/handler.rs \
     '            .then(ticket_waiting_error)' \
     '            .then(ticket_waiting_error)
             .filter(|_| false)'
+  grep 'forward:' /home/anvil/mut-fwd_split.out
   mutate fwd_named "--test split_send a_running_forward" ringline/src/handler.rs \
     '        if let Some(e) = self.ctx.core.send_queues[self.conn.index as usize]
             .write_shutdown_refusal(conn_state.write, self.conn.generation)' \
