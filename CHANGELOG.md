@@ -19,7 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   elsewhere the future fails with `Unsupported`.
 
 - The `ringline/send_admission` counters: bounded sends (`send_admitted`,
-  `send_backpressured`) admitted, those that waited for send-pool slots,
+  `send_backpressured`), or pieces of a split send, admitted, those that waited for send-pool slots,
   and the nanoseconds and slots they waited for; on io_uring, also a
   per-worker sample once a millisecond of the pool's slots in use and of
   the connections waiting for admission.
@@ -688,14 +688,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `SendHalf::send_backpressured` and `BackpressuredSend`: a send that waits
   for send-pool capacity instead of failing when the pool is full. Under
   `SendAdmissionOrder::Strict` admission is first come first served per
-  worker, so a large message cannot be starved by a stream of small ones; a
-  message that could never fit the pool is rejected with `InvalidInput` before
-  it joins the queue rather than waiting forever. Nothing is submitted until
-  the future is polled, so dropping one you never awaited does nothing;
-  dropping a parked one hands the queue to the next waiter. `send` is
-  unchanged and still fails fast — use it when a full pool means you would
-  rather shed the message than wait. On a TLS connection admission is sized by
-  the *ciphertext* bound. Final PR of the series that lands #318.
+  worker, so a large message cannot be starved by a stream of small ones.
+  Nothing is submitted until the future is polled, so dropping one you never
+  awaited does nothing; dropping a parked one hands the queue to the next
+  waiter. `send` is unchanged and still fails fast — use it when a full pool
+  means you would rather shed the message than wait. On a TLS connection
+  admission is sized by the *ciphertext* bound. Final PR of the series that
+  lands #318.
+
+  A bounded send (`send_backpressured`, `send_admitted`) whose send-pool
+  cost is more than the pool's slots, or more than both a quarter of them
+  and 32 slots, is admitted in pieces of at most a sixteenth of the pool's
+  slots, and at least one slot, each taking a new place at the back of the
+  worker's admission queue. A message larger than the whole pool is sent
+  this way. Reserving the whole cost at once left the worker idle while a
+  few large sends held the pool: with 16 MiB TLS replies on a 2048-slot
+  pool (ring provider), 99.5% of replies waited 765 ms on average with the
+  workers 1.9 of 4 cores busy. While such a send is between pieces, a
+  non-waiting send on its connection (`send`, `send_parts`,
+  `forward_recv_buf`, `ConnStream` writes, `forward_to_conn` into it) is
+  refused with `ErrorKind::Other`, a guard-only `send_parts` included, and
+  a second bounded send or `submit_batch_admitted` waits behind the rest
+  of the pieces. If the send stops between pieces (its future dropped, or a
+  piece failed or refused), the connection's write half is shut: the pieces
+  already queued go out, then a FIN. A close between pieces (`close`, or
+  dropping the connection's last half) does the same, and on TLS sends no
+  close_notify, so the peer sees the message truncated. Every later send on
+  the connection then fails with `BrokenPipe` and the message `write half
+  shut: a split send stopped after N of M bytes`, on both backends.
+  `shutdown_write` or `abort` between pieces makes later sends fail with
+  `EPIPE` or `ConnectionAborted`, as at any other time. `send_admitted`
+  resolves once the last piece is queued. A timeout or `select!` that drops
+  a split send between pieces shuts the write half; check for such a drop
+  if the connection is reused afterwards.
 
 ### Performance
 
@@ -777,35 +802,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     `rustls-aws-lc-rs`, or `rustls-ring` on Hermit.
   - A configuration passed to `TlsConfig::from_rustls` or
     `TlsClientConfig::from_rustls` keeps the provider it was built with.
-
-- A bounded send (`send_backpressured`, `send_admitted`) whose send-pool
-  cost is more than the pool's slots, or more than both a quarter of them
-  and 32 slots, is admitted in pieces of at most a sixteenth of the pool,
-  each taking a new place at the back of the worker's admission queue.
-  Before, the whole cost was reserved at once, so a few large sends held
-  the pool while the worker idled: with 16 MiB TLS replies on a 2048-slot
-  pool (ring provider), 99.5% of replies waited 765 ms on average with the
-  workers 1.9 of 4 cores busy. A bounded send larger than the whole pool
-  is now sent instead of refused with `InvalidInput`. While such a send is between
-  pieces, a non-waiting send on its connection (`send`, `send_parts`,
-  `forward_recv_buf`, `ConnStream` writes, `forward_to_conn` into it) is
-  refused with `ErrorKind::Other`, a guard-only `send_parts` included,
-  and a second bounded send waits behind the rest of the pieces.
-  Dropping it between pieces shuts the connection's write half: the
-  pieces already queued go out, then a FIN. A close between pieces
-  (`close`, or dropping the connection's last half) does the same, and on
-  TLS sends no close_notify, so the peer sees the message truncated.
-  After such a cancellation every later send on the connection fails with
-  `BrokenPipe` and the message `write half shut: a split send was
-  cancelled after N of M bytes`, on both backends.
-  `shutdown_write` or `abort` between pieces makes later sends fail with
-  `EPIPE` or `ConnectionAborted`, as at any other time. `send_admitted`
-  resolves once the last piece is queued. A bounded send within the pool
-  that costs more than a quarter of it and 32 slots was admitted whole
-  before and is now split, so a timeout or `select!` that drops it
-  between pieces shuts the write half; check for such a drop if the
-  connection is reused afterwards. A smaller send is admitted whole, as
-  before.
 
 - **Breaking:** `bind_unix` and `connect_unix` refuse a path containing a
   NUL byte at any position, with `InvalidInput`, as std's

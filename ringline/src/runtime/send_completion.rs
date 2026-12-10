@@ -181,7 +181,11 @@ pub enum SendAdmissionOrder {
 
 impl Default for SendAdmissionOrder {
     fn default() -> Self {
-        SendAdmissionOrder::Budget { slots: 32 }
+        // The allowance equals the largest send admitted whole in any pool
+        // (`SPLIT_MIN_SLOTS`).
+        SendAdmissionOrder::Budget {
+            slots: crate::handler::SPLIT_MIN_SLOTS as u16,
+        }
     }
 }
 

@@ -236,6 +236,14 @@ future moves between tasks. Once `turn` is true the future calls
 `send_bounded` exactly once and then only awaits `take_result`. Re-export
 `BackpressuredSendFuture`; both futures documented (departure 6).
 `shutdown_write` fails waiting entries for that connection.
+
+Note (2026-12-10, RINGLINE-72): a bounded send is no longer refused with
+`InvalidInput` for being larger than the pool. A send whose cost is more
+than the pool, or more than both a quarter of it and 32 slots, is admitted
+in pieces; see "Large messages" on `BackpressuredSend` and
+`docs/journal/2026-12-tls-16mib-admission.md`. `InvalidInput` remains for a
+pool too small for one piece, a TLS slot too small for a whole record, and a
+split message longer than `u32::MAX` bytes.
 Tests (from #318, all backends unless noted):
 `backpressured_send_waits_for_pool_capacity_without_duplication`,
 `..._construction_is_lazy_and_unpolled_drop_is_inert`,

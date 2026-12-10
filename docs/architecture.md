@@ -272,11 +272,12 @@ future is polled, so the message is read at submission time rather than
 copied when the call is made, and a future that is built and dropped without
 being awaited has done nothing at all. A message whose cost is a large share
 of the pool (more than the pool, or more than both a quarter of it and 32
-slots) is admitted in pieces of at most a sixteenth of the pool, each waiting
-in the FIFO as a send of its own and taking a new place at its back. While
-such a message is between pieces, a second bounded send on its connection
-waits behind the rest of the pieces and a non-waiting send is refused, so
-the message's bytes stay contiguous on the connection.
+slots) is admitted in pieces of at most a sixteenth of the pool's slots, and
+at least one slot, each waiting in the FIFO as a send of its own and taking
+a new place at its back. While such a message is between pieces, a second
+bounded send on its connection waits behind the rest of the pieces and a
+non-waiting send is refused, so the message's bytes stay contiguous on the
+connection.
 
 `send_admitted` waits the same way and resolves at admission, once the
 message is queued on the connection, with a `SendCompletion` that resolves

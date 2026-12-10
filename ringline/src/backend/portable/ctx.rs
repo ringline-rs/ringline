@@ -569,6 +569,9 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
             return Err(ticket_waiting_error());
         }
         // A split bounded send between pieces: see `ConnSendState::split_open`.
+        // Defensive: between pieces the next piece waits in the FIFO, so
+        // `ticket_waiting` has refused the send already. This keeps the
+        // refusal if a piece is ever between pieces without a waiting ticket.
         if let Some(e) = self.core.send_queues[conn.index as usize].split_refusal(conn.generation) {
             return Err(e);
         }

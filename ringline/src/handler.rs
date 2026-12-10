@@ -508,14 +508,15 @@ pub(crate) struct SplitProgress {
     pub total: u32,
 }
 
-/// The `BrokenPipe` of a send refused because a split send cancelled between
-/// pieces shut the write half. The kind is the one the plain `EPIPE` has;
+/// The `BrokenPipe` of a send refused because a split send that stopped
+/// between pieces (dropped, or a piece failed or was refused) shut the write
+/// half. The kind is the one the plain `EPIPE` has;
 /// `raw_os_error()` is `None`, since the message is ringline's.
 pub(crate) fn split_truncated_error(s: SplitProgress) -> io::Error {
     io::Error::new(
         io::ErrorKind::BrokenPipe,
         format!(
-            "write half shut: a split send was cancelled after {} of {} bytes",
+            "write half shut: a split send stopped after {} of {} bytes",
             s.queued, s.total
         ),
     )
@@ -697,9 +698,11 @@ pub(crate) const SPLIT_ABOVE_POOL_DIVISOR: usize = 4;
 
 /// A bounded send of at most this many slots that fits the pool is admitted
 /// whole whatever the pool's size. It binds only for pools under 128 slots
-/// (where P / [`SPLIT_ABOVE_POOL_DIVISOR`] is under 32), and is the
-/// default `SendAdmissionOrder::Budget` allowance.
+/// (where P / [`SPLIT_ABOVE_POOL_DIVISOR`] is under 32). The default
+/// `SendAdmissionOrder::Budget` allowance (`SendAdmissionOrder::default`) is
+/// this value.
 pub(crate) const SPLIT_MIN_SLOTS: usize = 32;
+const _: () = assert!(SPLIT_MIN_SLOTS <= u16::MAX as usize);
 
 /// Each piece of a split bounded send costs at most the pool's slots divided
 /// by this, so that the pieces of up to this many connections fit the pool at

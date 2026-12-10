@@ -1450,8 +1450,8 @@ impl ConnCtx {
     /// The write half is also shut when a send admitted in pieces is
     /// cancelled between pieces (see "Cancellation" on
     /// [`BackpressuredSend`]). The same entry points then fail with
-    /// `BrokenPipe` and the message `write half shut: a split send was
-    /// cancelled after N of M bytes`, whose `raw_os_error()` is `None`. A
+    /// `BrokenPipe` and the message `write half shut: a split send
+    /// stopped after N of M bytes`, whose `raw_os_error()` is `None`. A
     /// call to this method records no such cancellation.
     pub(crate) fn shutdown_write(&self) {
         try_with_state(|driver, executor| {
@@ -3483,8 +3483,8 @@ impl SendHalf {
     /// The write half is also shut when a send admitted in pieces is
     /// cancelled between pieces (see "Cancellation" on
     /// [`BackpressuredSend`]). The same entry points then fail with
-    /// `BrokenPipe` and the message `write half shut: a split send was
-    /// cancelled after N of M bytes`, whose `raw_os_error()` is `None`. A
+    /// `BrokenPipe` and the message `write half shut: a split send
+    /// stopped after N of M bytes`, whose `raw_os_error()` is `None`. A
     /// call to this method records no such cancellation.
     ///
     /// On io_uring the shutdown runs on the worker's io-wq pool, and a close
@@ -4226,19 +4226,23 @@ impl Admission<'_> {
                 }
                 return self.finish(Err(e));
             }
-            // Promotes this id to `InFlight` and wakes the new head. From
-            // here the `SendCompletion` owns the id, and its `Drop` cancels
-            // it.
-            let mut sent = SendCompletion::pending(self.conn_index, self.generation, id);
+            // Promotes this id to `InFlight` and wakes the new head.
             self.count_admitted();
-            match passing {
-                None => executor.mark_send_submitted(id),
+            let passed_head = match passing {
+                None => {
+                    executor.mark_send_submitted(id);
+                    false
+                }
                 Some(slots) => {
                     executor.mark_send_passed(id, slots);
-                    sent.passed_head = true;
+                    true
                 }
-            }
+            };
             if last {
+                // From here the `SendCompletion` owns the id, and its `Drop`
+                // cancels it.
+                let mut sent = SendCompletion::pending(self.conn_index, self.generation, id);
+                sent.passed_head = passed_head;
                 if self.piece_len != 0 {
                     // The last piece: the message is queued whole. Sends on
                     // the connection settle in order, and a failed one ends
@@ -4248,10 +4252,13 @@ impl Admission<'_> {
                 }
                 return self.finish(Ok(sent));
             }
-            // More pieces: this piece's completion is not awaited (dropping
-            // it abandons the id, and its completion frees it), and no send
-            // may land on the connection before the next piece.
-            drop(sent);
+            // More pieces: this piece's completion is not awaited. Abandoning
+            // the id here, through `executor`, does what dropping a
+            // `SendCompletion` would (its completion frees the entry) without
+            // the second `&mut Executor` that `SendCompletion::drop` takes
+            // from `CURRENT_DRIVER`. No send may land on the connection
+            // before the next piece.
+            executor.cancel_send(id);
             driver.send_queues[self.conn_index as usize].split_open =
                 Some(crate::handler::SplitProgress {
                     generation: self.generation,
@@ -4852,11 +4859,11 @@ enum BackpressuredState<'a> {
 ///
 /// A message whose cost is more than the pool's slots, or more than both a
 /// quarter of them and 32 slots, is admitted in pieces: each piece costs at
-/// most a sixteenth of the pool's slots, waits in the FIFO as a send of its
+/// most a sixteenth of the pool's slots, and at least one slot, waits in the FIFO as a send of its
 /// own, and is queued on the connection once admitted. The next piece then
 /// takes a place at the back of the FIFO, so other connections' sends
 /// waiting ahead of it are admitted between two pieces of a large message,
-/// and a large message waits for a sixteenth of the pool at a time rather
+/// and a large message waits for one piece's cost at a time rather
 /// than for its whole cost. A message larger than the whole pool is sent
 /// this way. The future resolves when the last piece settles. The
 /// `ringline/send_admission` counters count each piece as an admission.
@@ -4874,22 +4881,8 @@ enum BackpressuredState<'a> {
 /// bounded send. That includes the guard-only and zero-copy sends that a
 /// waiting bounded send does not refuse.
 ///
-/// With 16 MiB TLS replies (about 1026 slots each)
-/// on io_uring with a 2048-slot pool, 4 workers and 128 connections with one
-/// request in flight each, admitting each reply whole left 99.5% of replies
-/// waiting, for 765 ms on average, with the workers 1.9 of 4 cores busy; at
-/// the default 1024-slot pool such a reply is larger than the pool, and is
-/// sent in pieces.
-/// Sending each reply as pieces of about 1 MiB from the application served
-/// 59% more requests per second, and used 18% more cycles per request on the
-/// worker CPUs than an 8192-slot pool, since more TLS runs then reached
-/// [`tls_send_zc_pool_limit`](crate::ConfigBuilder::tls_send_zc_pool_limit)
-/// and were copied. Admitted in pieces by ringline, the same replies served
-/// 61% more requests per second at 2048 slots with the workers 3.9 of 4
-/// cores busy, at the same cycles per request as the application's pieces,
-/// and at the default pool 56% more than whole replies at 2048 slots; 1 MiB
-/// and 4 MiB replies, which are not split at 2048 slots, were unchanged.
-/// These runs used the ring crypto provider.
+/// Measurements of this design and of the ones before it are in
+/// `docs/journal/2026-12-tls-16mib-admission.md`.
 ///
 /// It is [`SendHalf::send_admitted`] followed by awaiting the
 /// [`SendCompletion`] the admission resolves to: use `send_admitted` to time
@@ -4921,9 +4914,9 @@ enum BackpressuredState<'a> {
 /// before the reset arrives. A peer that must tell a truncated message from
 /// a whole one needs the message's length.
 ///
-/// The error of a send refused after such a cancellation names it, on both
-/// backends: its message is `write half shut: a split send was cancelled
-/// after N of M bytes`, where N is the bytes of the pieces queued and M the
+/// The error of a send refused after a split send stopped this way names
+/// it, on both backends: its message is `write half shut: a split send
+/// stopped after N of M bytes`, where N is the bytes of the pieces queued and M the
 /// message's length. Its kind is `BrokenPipe`, and its `raw_os_error()` is
 /// `None`. Every send entry point returns it where it returns `EPIPE` after
 /// [`SendHalf::shutdown_write`]. An explicit `shutdown_write` or
@@ -4941,8 +4934,8 @@ enum BackpressuredState<'a> {
 /// - [`BrokenPipe`](io::ErrorKind::BrokenPipe) — the write half is shut down,
 ///   or was shut down while this send was waiting. When a send admitted in
 ///   pieces was cancelled between pieces on this connection (see
-///   "Cancellation"), the message is `write half shut: a split send was
-///   cancelled after N of M bytes`.
+///   "Cancellation"), the message is `write half shut: a split send
+///   stopped after N of M bytes`.
 /// - [`ConnectionAborted`](io::ErrorKind::ConnectionAborted) — the connection
 ///   was aborted ([`SendHalf::abort`]), or released while waiting or in flight.
 /// - [`NotConnected`](io::ErrorKind::NotConnected) — `close()` was called

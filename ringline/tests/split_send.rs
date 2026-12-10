@@ -347,9 +347,7 @@ const DROPPED_PREFIX: usize = (SLOTS as usize / 4) * PIECE;
 /// What every send after the drop is refused with: the kind of the plain
 /// `EPIPE`, and a message naming the bytes queued and the message's length.
 fn truncated_message() -> String {
-    format!(
-        "write half shut: a split send was cancelled after {DROPPED_PREFIX} of {LARGE_LEN} bytes"
-    )
+    format!("write half shut: a split send stopped after {DROPPED_PREFIX} of {LARGE_LEN} bytes")
 }
 
 /// An entry point's refusal: its name, kind and message.
@@ -748,7 +746,7 @@ fn a_running_forward_after_a_dropped_split_send_names_the_truncation() {
     assert_eq!(kind, ErrorKind::BrokenPipe);
     assert_eq!(raw, None, "ringline's message, not the OS error");
     assert!(
-        msg.starts_with("write half shut: a split send was cancelled after "),
+        msg.starts_with("write half shut: a split send stopped after "),
         "{msg}"
     );
 }

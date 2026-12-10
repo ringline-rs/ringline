@@ -57,11 +57,12 @@ pub static RECV_ARRIVAL: ShardedCounterGroup = ShardedCounterGroup::new(recv_arr
 pub static TLS_ZC_POOL: ShardedCounterGroup = ShardedCounterGroup::new(tls_zc_pool::COUNT);
 
 /// Bounded sends (`send_admitted`, `send_backpressured`) in the worker's
-/// send-pool admission FIFO: how many waited and for how long, and samples
-/// of the pool and the FIFO taken once a millisecond. See [`send_admission`].
+/// send-pool admission FIFO: how many waited and for how long, and, on
+/// io_uring, samples of the pool and the FIFO taken once a millisecond. See
+/// [`send_admission`].
 #[metric(
     name = "ringline/send_admission",
-    description = "Bounded sends admitted and waited, nanoseconds waited, and per-millisecond samples of send-pool slots in use and of connections waiting for admission"
+    description = "Bounded sends admitted and waited, nanoseconds waited, and (io_uring) per-millisecond samples of send-pool slots in use and of connections waiting for admission"
 )]
 pub static SEND_ADMISSION: ShardedCounterGroup = ShardedCounterGroup::new(send_admission::COUNT);
 
@@ -371,8 +372,8 @@ pub mod tls_zc_pool {
 /// wakes. Divided by `SAMPLES` they give the mean slots in use and the mean
 /// connections waiting.
 pub mod send_admission {
-    /// Bounded sends admitted to the send pool, at the head of the FIFO or
-    /// passing it.
+    /// Bounded sends, or pieces of a split send, admitted to the send pool,
+    /// at the head of the FIFO or passing it.
     pub const ADMITTED: usize = 0;
     /// Of those, sends not admitted on their first poll.
     pub const WAITED: usize = 1;
