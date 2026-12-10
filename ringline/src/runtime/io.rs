@@ -4578,6 +4578,27 @@ enum BackpressuredState<'a> {
 /// amount of waiting would help. On a TLS connection the cost is the
 /// *ciphertext* bound, which is larger than `data.len()`.
 ///
+/// # Large messages
+///
+/// The whole cost is reserved at admission, before any of the message is
+/// sent, and slots return only as its bytes are sent (with
+/// [`tls_send_zc_threshold`](crate::ConfigBuilder::tls_send_zc_threshold),
+/// once the peer has acknowledged them). So a message whose cost is a large
+/// share of the pool admits few sends at a time on the worker, and the others
+/// wait even while the worker has nothing to do. Measured with 16 MiB TLS
+/// replies (about 1026 slots each) on io_uring with a 2048-slot pool, 4 workers and 128
+/// connections with one request in flight each: 99.5% of replies waited, for
+/// 765 ms on average, and the workers were 1.9 of 4 cores busy. Two ways out
+/// were measured there. An 8192-slot pool served 67% more requests per
+/// second. Sending each reply as pieces of about 1 MiB through
+/// [`send_admitted`](SendHalf::send_admitted), starting each piece once the
+/// one before it resolves and awaiting the completions after the last,
+/// served 59% more with no more memory, and used 13% more cycles per request
+/// than the larger pool, since more TLS runs then reached
+/// [`tls_send_zc_pool_limit`](crate::ConfigBuilder::tls_send_zc_pool_limit)
+/// and were copied. Pieces keep their order on the connection only while
+/// nothing else sends on it between them.
+///
 /// It is [`SendHalf::send_admitted`] followed by awaiting the
 /// [`SendCompletion`] the admission resolves to: use `send_admitted` to time
 /// the wait for capacity apart from the wait for the peer.

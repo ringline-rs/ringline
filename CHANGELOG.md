@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- The `ringline/send_admission` counters: bounded sends (`send_admitted`,
+  `send_backpressured`) admitted, those that waited for send-pool slots,
+  and the nanoseconds and slots they waited for; on io_uring, also a
+  per-worker sample once a millisecond of the pool's slots in use and of
+  the connections waiting for admission.
+
 - The `contract-suite` feature, for backend test harnesses and outside
   semver, compiles the completion-backend contract suite into the library.
   On Hermit with `ringkern-backend`, the hidden
