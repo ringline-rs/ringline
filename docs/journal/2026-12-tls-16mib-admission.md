@@ -524,6 +524,13 @@ of 2097152 bytes; after `shutdown_write` between pieces, `send` and
 (local): the refusal ignoring the record (both drop tests red);
 `shutdown_write` recording a truncation (the shutdown test red).
 
+io_uring: `experiments/split-send-verify.toml` on 8b033177, Linux 7.3
+(`debian-13-7.3-mainline`), run `01a2611d-5a4f-716c-1dc1-1eaac6061f85`
+(context `01a25fe0-9572-7043-aabd-95d9d3a97468`): every gate of the earlier
+runs passes, and eight mutations turn the tests red (exit 101): the six
+above plus `name_ignored` and `shutdown_records`, the two mio mutations
+here.
+
 ### A/B prediction (written before the arms run)
 
 Arms: `experiments/tls-16mib-admission/submit-p2.py`, the phase 1 cachebench
