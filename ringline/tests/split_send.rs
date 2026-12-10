@@ -331,3 +331,82 @@ fn dropping_a_split_send_between_pieces_returns_its_slots_and_shuts_the_write_ha
         "a prefix of the message"
     );
 }
+
+// ── Shut or aborted between pieces ──────────────────────────────────────
+
+/// Whether the split send was pending after its first poll, and what `send`
+/// and `forward_recv_buf` returned after `shutdown_write` (index 0) or
+/// `abort` (index 1) between its pieces.
+type Refusals = (bool, Option<ErrorKind>, Option<ErrorKind>);
+static ENDED_BETWEEN: Mutex<[Option<Refusals>; 2]> = Mutex::new([None, None]);
+
+/// Starts a split send larger than the pool, and after its first poll shuts
+/// the write half (`ABORT` false) or aborts the connection (`ABORT` true).
+struct EndBetween<const ABORT: bool>;
+
+impl<const ABORT: bool> AsyncEventHandler for EndBetween<ABORT> {
+    fn on_accept(&self, mut conn: Connection) -> impl Future<Output = ()> + 'static {
+        async move {
+            if !go(&mut conn).await {
+                return;
+            }
+            let data = pattern(LARGE_LEN);
+            let mut split = pin!(conn.send_backpressured(&data));
+            let pending = poll_once(&mut split).await;
+            if ABORT {
+                conn.abort();
+            } else {
+                conn.shutdown_write();
+            }
+            let send = conn.send(b"x").err().map(|e| e.kind());
+            let fwd = conn.forward_recv_buf(b"x").err().map(|e| e.kind());
+            ENDED_BETWEEN.lock().unwrap()[ABORT as usize] = Some((pending, send, fwd));
+            let _ = split.await;
+            conn.close();
+        }
+    }
+    fn create_for_worker(_id: usize) -> Self {
+        EndBetween
+    }
+}
+
+/// After `shutdown_write` between pieces, every send entry point returns the
+/// `EPIPE` that `shutdown_write` documents, not the refusal that guards the
+/// pieces.
+#[test]
+fn sends_after_shutdown_write_between_pieces_fail_with_broken_pipe() {
+    let _ = run::<EndBetween<false>>(Duration::from_millis(50));
+    let (pending, send, fwd) = ENDED_BETWEEN.lock().unwrap()[0].take().unwrap();
+    assert!(pending, "the send was split and between pieces");
+    assert_eq!(send, Some(ErrorKind::BrokenPipe), "send");
+    assert_eq!(fwd, Some(ErrorKind::BrokenPipe), "forward_recv_buf");
+}
+
+/// After `abort` between pieces, sends fail with `ConnectionAborted`.
+#[test]
+fn sends_after_abort_between_pieces_fail_with_connection_aborted() {
+    let (shutdown, handles) = RinglineBuilder::new(config())
+        .bind("127.0.0.1:0".parse().unwrap())
+        .launch::<EndBetween<true>>()
+        .expect("launch failed");
+    let addr = shutdown.bound_addr().expect("bound_addr").to_string();
+    wait_for_server(&addr);
+    let mut stream = TcpStream::connect(&addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    stream.write_all(b"g").unwrap();
+    // An abort resets the connection, so the read ends in an error or EOF.
+    let mut got = Vec::new();
+    let _ = stream.read_to_end(&mut got);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while ENDED_BETWEEN.lock().unwrap()[1].is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    shutdown.shutdown();
+    common::join_workers(&shutdown, handles);
+    let (pending, send, fwd) = ENDED_BETWEEN.lock().unwrap()[1].take().unwrap();
+    assert!(pending, "the send was split and between pieces");
+    assert_eq!(send, Some(ErrorKind::ConnectionAborted), "send");
+    assert_eq!(fwd, Some(ErrorKind::ConnectionAborted), "forward_recv_buf");
+}

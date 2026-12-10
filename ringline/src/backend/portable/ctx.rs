@@ -794,9 +794,17 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
             if cs.close_requested() {
                 return;
             }
-            cs.lifecycle = crate::connection::Lifecycle::Closing;
         } else {
             return;
+        }
+        // A split bounded send between pieces: shut the write half first, so
+        // no close_notify follows the queued prefix of its message
+        // (`ConnSendState::take_split_open`).
+        if self.core.send_queues[conn.index as usize].take_split_open(conn.generation) {
+            self.shutdown_write(conn);
+        }
+        if let Some(cs) = self.core.connections.get_mut(conn.index) {
+            cs.lifecycle = crate::connection::Lifecycle::Closing;
         }
         let tls =
             !self.core.tls_table.is_null() && unsafe { (*self.core.tls_table).has(conn.index) };

@@ -1425,6 +1425,10 @@ impl ConnCtx {
     /// `ConnStream::poll_write` returns it.
     pub(crate) fn shutdown_write(&self) {
         try_with_state(|driver, executor| {
+            // A split send between pieces needs no guard from here on: every
+            // later send is refused with `EPIPE`, which is the refusal the
+            // caller is promised, so `split_open` must not refuse it first.
+            driver.send_queues[self.conn_index as usize].take_split_open(self.generation);
             let mut ctx = driver.make_ctx();
             ctx.shutdown_write(self.id());
             executor.fail_waiting_bounded_sends(
@@ -1487,15 +1491,8 @@ impl ConnCtx {
         if driver.connections.generation(self.conn_index) != self.generation {
             return;
         }
-        // A split bounded send between pieces has put a prefix of its
-        // message in the queue. Shut the write half first, as its drop does
-        // (`end_split_truncated`), so that a TLS close sends no close_notify
-        // after the prefix and the peer sees the message as truncated.
-        if driver.send_queues[self.conn_index as usize].split_open == Some(self.generation) {
-            driver.send_queues[self.conn_index as usize].split_open = None;
-            let mut ctx = driver.make_ctx();
-            ctx.shutdown_write(self.id());
-        }
+        // A split bounded send between pieces: `close_graceful` shuts the
+        // write half first (`ConnSendState::take_split_open`).
         // A bounded send still waiting on the connection could only be sent
         // ahead of the close: it fails now
         // (`docs/send-pool-partition-design.md`, "Teardown and parking").
@@ -1530,10 +1527,13 @@ impl ConnCtx {
             if cs.generation != self.generation {
                 return;
             }
-            let state = &driver.send_queues[idx];
+            let state = &mut driver.send_queues[idx];
             if state.aborted || state.close_submitted {
                 return;
             }
+            // As `shutdown_write`: every later send is refused with
+            // `ConnectionAborted`, ahead of the split send's guard.
+            state.take_split_open(self.generation);
             cs.read = crate::connection::ReadHalf::Error;
             executor.fail_recv(
                 self.conn_index,

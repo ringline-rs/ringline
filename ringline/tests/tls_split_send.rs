@@ -162,3 +162,43 @@ fn close_between_pieces_of_a_tls_send_sends_no_close_notify() {
         ErrorKind::UnexpectedEof
     );
 }
+
+/// Whether the split send was pending when `DropConnBetween` dropped the
+/// connection.
+static DROPPED_CONN: Mutex<Option<bool>> = Mutex::new(None);
+
+struct DropConnBetween;
+
+impl AsyncEventHandler for DropConnBetween {
+    fn on_accept(&self, mut conn: Connection) -> impl Future<Output = ()> + 'static {
+        async move {
+            if !go(&mut conn).await {
+                return;
+            }
+            let data = pattern(LEN);
+            let mut split = pin!(conn.send_backpressured(&data));
+            let pending =
+                std::future::poll_fn(|cx| Poll::Ready(split.as_mut().poll(cx).is_pending())).await;
+            *DROPPED_CONN.lock().unwrap() = Some(pending);
+            drop(conn);
+            ringline::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    fn create_for_worker(_id: usize) -> Self {
+        DropConnBetween
+    }
+}
+
+/// Dropping the last half between pieces closes the connection through
+/// `release_half`; that close shuts the write half first, as `close` does, so
+/// the peer reads a truncated message and no close_notify.
+#[test]
+fn dropping_the_connection_between_pieces_sends_no_close_notify() {
+    let (got, end) = run::<DropConnBetween>();
+    assert_eq!(DROPPED_CONN.lock().unwrap().take(), Some(true));
+    assert!(got.len() < LEN, "a prefix: {}", got.len());
+    assert_eq!(
+        end.expect_err("no close_notify after the prefix").kind(),
+        ErrorKind::UnexpectedEof
+    );
+}

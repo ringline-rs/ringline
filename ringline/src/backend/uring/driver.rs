@@ -2588,6 +2588,15 @@ impl Driver {
     /// encryption failure closes through `DriverCtx::close`, which queues one
     /// while the write half is open.
     pub(crate) fn close_connection_graceful(&mut self, conn_index: u32) {
+        // A split bounded send between pieces: shut the write half first, so
+        // no close_notify follows the queued prefix of its message.
+        let generation = self.connections.generation(conn_index);
+        if self.send_queues[conn_index as usize].take_split_open(generation) {
+            crate::driver_ops::DriverOps::shutdown_write(
+                &mut self.make_ctx(),
+                crate::handler::ConnId::new(conn_index, generation),
+            );
+        }
         if self
             .connections
             .get(conn_index)

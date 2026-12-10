@@ -1190,6 +1190,15 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
             if conn_state.close_requested() {
                 return;
             }
+            // A split bounded send between pieces: shut the write half
+            // first, so no close_notify follows the queued prefix of its
+            // message (`ConnSendState::take_split_open`).
+            if self.core.send_queues[conn.index as usize].take_split_open(conn.generation) {
+                self.shutdown_write(conn);
+            }
+            let Some(conn_state) = self.core.connections.get_mut(conn.index) else {
+                return;
+            };
             conn_state.lifecycle = crate::connection::Lifecycle::Closing;
             // No alert once a write shutdown has been requested: the rule
             // `Driver::queue_tls_close_notify` applies to the application's

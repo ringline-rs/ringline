@@ -427,6 +427,19 @@ impl ConnSendState {
     pub(crate) fn split_refusal(&self, generation: u32) -> Option<io::Error> {
         (self.split_open == Some(generation)).then(ticket_waiting_error)
     }
+
+    /// Clear [`split_open`](Self::split_open) if it names the occupant with
+    /// `generation`, and say whether it did. A close calls it before its
+    /// close_notify could be queued: a `true` means a prefix of a split
+    /// message is queued, so the close shuts the write half first and the
+    /// peer sees the message as truncated, not as ended cleanly.
+    pub(crate) fn take_split_open(&mut self, generation: u32) -> bool {
+        let open = self.split_open == Some(generation);
+        if open {
+            self.split_open = None;
+        }
+        open
+    }
 }
 
 /// The refusal of a send made after `shutdown_write`: the FIN is queued or
