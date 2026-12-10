@@ -605,6 +605,52 @@ pool and 32 slots was admitted whole before and is now split;
 client crates' `send_guarded` comments no longer say a copy wider than the
 pool is refused.
 
+### Fourth review (of ba969d73)
+
+A fresh review found no case where another send's bytes land between
+pieces on either backend, and one case where the API differed between
+backends:
+
+- On io_uring a guard-only plaintext `submit_batch_admitted` takes no
+  pool slot (`needed == 0`) and joined no FIFO, so between pieces
+  `batch_plain_ready`'s `split_refusal` refused it with `Other`, while the
+  rustdoc says a second bounded send waits behind the pieces. On mio the
+  same batch is copied, costs its length in slots, and waited behind the
+  pieces already. Fix (4aa822ee): such a batch, made while
+  `split_open` names the connection, waits in the FIFO with no slots to
+  take; `enqueue_next_send_piece` keeps the next piece ahead of it, so it
+  reaches the front only after the last piece is queued. A guard-only
+  batch made with no split send open still goes out at once, as before.
+  Test: `a_guard_only_admitted_batch_between_pieces_waits_behind_them`
+  (`split_send.rs`, both backends); its io_uring mutation is
+  `guard_batch_behind`. On mio the fix is not exercised (the batch takes
+  slots), so the mutation runs only on io_uring.
+- Doc and wording fixes (6c43f1ec): the CHANGELOG folds the split-send
+  entry into the unreleased `send_backpressured` Added entry, since no
+  release contains `send_backpressured`; a piece is "at most a sixteenth of
+  the pool's slots, and at least one slot", since the budget is
+  `(slots / 16).max(1)`; the `BackpressuredSend` rustdoc points here for
+  measurements instead of quoting figures for earlier designs and the ring
+  provider; the default `Budget` allowance is now `SPLIT_MIN_SLOTS` in
+  code; the `send_admission` docs say `ADMITTED` counts pieces and the
+  samples are io_uring only; design docs that said an oversize bounded
+  send is refused with `InvalidInput` carry a dated note.
+- The truncation message is now `write half shut: a split send stopped
+  after N of M bytes`: `end_split_truncated` records it for a piece that
+  failed or was refused as well as for a dropped send. Earlier sections
+  quote the old wording ("was cancelled after"), which was current then.
+- A non-last piece's id was abandoned by dropping a `SendCompletion` while
+  `poll_waiting` held `executor: &mut Executor`; `SendCompletion::drop`
+  derives a second `&mut Executor` from `CURRENT_DRIVER`. The piece now
+  calls `executor.cancel_send(id)` directly, which is what the drop did.
+- Left as is: the `split_refusal` in mio's `send_inner` cannot be reached
+  today, because `ticket_waiting` refuses first while the next piece waits;
+  it stays, with a comment saying it is defensive. The truncation in mio's
+  `DriverCtx::close` is reached only from a TLS encrypt failure during a
+  send, which the public API cannot trigger, so no test covers it.
+
+io_uring: RESULT_PLACEHOLDER
+
 ### A/B prediction (written before the arms run)
 
 Arms: `experiments/tls-16mib-admission/submit-p2.py`, the phase 1 cachebench

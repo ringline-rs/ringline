@@ -301,9 +301,25 @@ impl AsyncEventHandler for GuardBatchBehind {
                 conn.send_parts()
                     .submit_batch_admitted(vec![SendPart::Guard(guard)])
             );
-            let batch_waited = poll_once(&mut batch).await;
+            // Keep a result the first poll resolves to: polling the future
+            // again after that panics.
+            let mut early = None;
+            let batch_waited = std::future::poll_fn(|cx| {
+                Poll::Ready(match batch.as_mut().poll(cx) {
+                    Poll::Pending => true,
+                    Poll::Ready(r) => {
+                        early = Some(r);
+                        false
+                    }
+                })
+            })
+            .await;
             let split_result = split.await;
-            let batch_result = match batch.await {
+            let admitted = match early {
+                Some(r) => r,
+                None => batch.await,
+            };
+            let batch_result = match admitted {
                 Ok((_n, sent)) => sent.await,
                 Err(refused) => Err(refused.error),
             };
