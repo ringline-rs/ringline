@@ -4781,7 +4781,10 @@ enum BackpressuredState<'a> {
 /// drop shuts the write half as [`SendHalf::shutdown_write`] does: a FIN
 /// follows the queued pieces, a bounded send waiting on the connection fails
 /// with [`BrokenPipe`](io::ErrorKind::BrokenPipe), and later sends fail with
-/// `EPIPE`. A piece that is refused or fails ends the message the same way.
+/// `EPIPE`. A piece that is refused or fails ends the message the same way,
+/// and so does [`SendHalf::close`] made between pieces: the queued pieces go
+/// out, and on TLS no close_notify follows them, so the peer sees the
+/// message truncated.
 ///
 /// # Errors
 ///

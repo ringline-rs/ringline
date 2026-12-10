@@ -426,6 +426,16 @@ keeping its worker-queue place (the unit test). The split refusal of a
 guard-only batch can only be seen on io_uring, where the batch takes no
 pool slot: `experiments/split-send-verify.toml` runs that mutation.
 
+Review (a fresh agent, after the tests above) found that `close()` while a
+TLS split send was between pieces queued a close_notify after the prefix,
+so the peer read a clean end. `ConnCtx::close` now shuts the write half
+first, as the drop does. `tests/tls_split_send.rs` covers it (the client's
+read ends with `UnexpectedEof`; red with the fix removed, local mio run) and
+a TLS send larger than the pool, which exercises the ciphertext-bound piece
+search. The same review found a head owned by the polling task was not
+woken when a piece moved its connection to the back of the queue; it now
+is (a delay, not a stall: the next slot release woke it).
+
 ### A/B prediction (written before the arms run)
 
 Arms: `experiments/tls-16mib-admission/submit-p2.py`, the phase 1 cachebench
