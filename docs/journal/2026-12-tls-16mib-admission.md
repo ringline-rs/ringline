@@ -198,11 +198,9 @@ Differences ("real" when beyond the larger spread of the pair):
 | 4 MiB piece vs base | -1.9%, real | +0.7%, within | -38.9%, within |
 | 1 MiB piece vs base | +0.2%, within | -1.1%, within | -18.2%, within |
 
-kcyc/req counts every CPU of the guest over the sample window, including
-the NIC interrupt CPUs; at 16 MiB `base` it is high because idle-time
-cycles of the guest are not in it but the work per request is spread over
-fewer requests. The worker column (`percpu.py`) counts only the 4 worker
-CPUs.
+kcyc/req counts the cycles of every guest CPU over the sample window,
+including the NIC interrupt CPUs. The worker column (`percpu.py`) counts
+only the 4 worker CPUs.
 
 Admission (`adm.py`, medians of 4):
 
@@ -256,7 +254,7 @@ counters and on documenting the limit. Reasons:
   bounded send at all (1026 slots; refused with `InvalidInput`), so no
   library default is what binds here.
 - (b) 8192 slots: +67% req/s at 16 MiB, at 134,742,016 B of pool per worker
-  against 33,685,504 B (+96.3 MiB a worker, +385 MiB for 4 workers). With
+  against 33,685,504 B (+96.4 MiB a worker, +385.5 MiB for 4 workers). With
   `tls_send_zc_registered` in effect the pool is registered and charged to
   `RLIMIT_MEMLOCK` (and on huge pages, rounded up to 2 MiB). On the rack
   it was not registered (see Rack conditions).
