@@ -32,7 +32,7 @@ memory_gib = 16
 gpu = false
 payload_timeout = 7200
 inputs = [{ src = "src.tgz", dest = "/home/anvil" }]
-artifacts = ["/home/anvil/verify.log", "/home/anvil/test.out", "/home/anvil/split.out", "/home/anvil/tls-split.out", "/home/anvil/mut-fwd_split.out"]
+artifacts = ["/home/anvil/verify.log", "/home/anvil/test.out", "/home/anvil/split.out", "/home/anvil/tls-split.out", "/home/anvil/mut-fwd_split.out", "/home/anvil/mut-fwd_split_only.out"]
 upload = true
 payload = '''
 set -uo pipefail
@@ -46,7 +46,9 @@ mutate() {
   local name=$1 args=$2; shift 2
   local files=()
   while [ $# -ge 3 ]; do
-    cp "$1" "/tmp/orig.$(echo "$1" | tr / _)"; files+=("$1")
+    # Save each file once: a second triple on the same file must not save
+    # the first one's mutation as the original.
+    case " ${files[*]-} " in *" $1 "*) ;; *) cp "$1" "/tmp/orig.$(echo "$1" | tr / _)"; files+=("$1");; esac
     FROM="$2" TO="$3" python3 -c 'import os,sys; p=sys.argv[1]; s=open(p).read(); f=os.environ["FROM"]; assert s.count(f)==1, "mutation anchor"; open(p,"w").write(s.replace(f,os.environ["TO"]))' "$1" || { echo "mutation_$name=anchor"; for f in "${files[@]}"; do cp "/tmp/orig.$(echo "$f" | tr / _)" "$f"; done; return; }
     shift 3
   done
@@ -129,10 +131,22 @@ mutate() {
   # refusal, and a running forward after a cancellation gets the named
   # BrokenPipe. On io_uring a forward's chunk goes through
   # `SendBuilder::submit`.
-  mutate fwd_split "--test split_send a_forward_installed -- --nocapture" ringline/src/handler.rs \
+  # With only `split_refusal` disabled the forward is still refused with
+  # `Other` on io_uring (run 01a26161): the 3-byte chunk takes a pool slot,
+  # and `SendBuilder::submit` also refuses such a send behind a waiting
+  # bounded send (`ticket_waiting`). Informational; fwd_split disables both.
+  mutate fwd_split_only "--test split_send a_forward_installed -- --nocapture" ringline/src/handler.rs \
     '            .then(ticket_waiting_error)' \
     '            .then(ticket_waiting_error)
             .filter(|_| false)'
+  grep 'forward:' /home/anvil/mut-fwd_split_only.out
+  mutate fwd_split "--test split_send a_forward_installed -- --nocapture" ringline/src/handler.rs \
+    '            .then(ticket_waiting_error)' \
+    '            .then(ticket_waiting_error)
+            .filter(|_| false)' \
+    ringline/src/handler.rs \
+    '        if self.ctx.core.ticket_waiting && self.takes_pool_slot() {' \
+    '        if false {'
   grep 'forward:' /home/anvil/mut-fwd_split.out
   mutate fwd_named "--test split_send a_running_forward" ringline/src/handler.rs \
     '        if let Some(e) = self.ctx.core.send_queues[self.conn.index as usize]
