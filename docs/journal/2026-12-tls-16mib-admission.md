@@ -1,6 +1,6 @@
 # TLS 16 MiB replies: is send-pool admission the limit?
 
-- **Status:** open
+- **Status:** closed. NO-GO on changing a default; GO on the `ringline/send_admission` counters and the `BackpressuredSend` docs. Admission is the limit at 16 MiB / 2048 slots (99.5% of replies wait, 765 ms mean, 1.9 of 4 cores busy).
 - **Span:** Dec 2026 · RINGLINE-72 · base aefaab26 (0.7.0-alpha.267) ·
   counters b3f822bc · SystemsLab context
   `01a23e97-0c6d-7088-8562-f507969fc5ec`
