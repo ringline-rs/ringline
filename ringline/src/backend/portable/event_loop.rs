@@ -5439,7 +5439,7 @@ mod tests {
         assert_eq!(read(&mut el, ctx), want);
     }
 
-    /// Run a `set_max_pacing_rate` future on `ctx` to completion, checking
+    /// Run a `set_max_pacing_rate` future on `ctx` to completion, asserting
     /// it parks after its first poll on Linux, where the backend sets the
     /// option.
     fn set_pacing(el: &mut AsyncEventLoop<NoopHandler>, ctx: ConnCtx, rate: u64) -> io::Result<()> {
@@ -5456,6 +5456,9 @@ mod tests {
         el.executor.ready_queue.push_back(idx | STANDALONE_BIT);
         el.poll_ready_tasks();
         if let Some(result) = seen.take() {
+            #[cfg(target_os = "linux")]
+            panic!("resolved before its completion: {result:?}");
+            #[cfg(not(target_os = "linux"))]
             return result;
         }
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -5510,6 +5513,82 @@ mod tests {
         }
         set_pacing(&mut el, ctx, u64::MAX).expect("set_max_pacing_rate");
         assert_eq!(rate(fd), unset);
+    }
+
+    /// A `send_buffer_size` future dropped after its first poll leaves its
+    /// `SockOpt` in flight; a `set_max_pacing_rate` started then waits for
+    /// that completion and submits its own `SetSockOpt` afterwards. On Linux
+    /// it resolves `Ok(())` and the rate reads back; off Linux it fails with
+    /// `Unsupported`. Catches a future that takes the stale `SO_SNDBUF`
+    /// result as its own, which resolves `Ok(())` with no rate set.
+    #[test]
+    fn set_max_pacing_rate_waits_for_a_dropped_read() {
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, _client) = attach_conn(&mut el.driver);
+        let ctx = ConnCtx::new(conn_index, el.driver.connections.generation(conn_index));
+        let want: u64 = 3_000_000;
+        type Seen = std::rc::Rc<std::cell::Cell<Option<io::Result<()>>>>;
+        let seen: Seen = std::rc::Rc::new(std::cell::Cell::new(None));
+        let record = seen.clone();
+        let idx = el
+            .executor
+            .standalone_slab
+            .spawn(Box::pin(async move {
+                let mut read = Box::pin(ctx.send_buffer_size());
+                let parked = std::future::poll_fn(|cx| {
+                    std::task::Poll::Ready(read.as_mut().poll(cx).is_pending())
+                })
+                .await;
+                assert!(parked, "send_buffer_size resolved on its first poll");
+                drop(read);
+                record.set(Some(ctx.set_max_pacing_rate(want).await));
+            }))
+            .expect("a free standalone slot");
+        el.executor.ready_queue.push_back(idx | STANDALONE_BIT);
+        el.poll_ready_tasks();
+        assert!(
+            el.driver.sock_opts[conn_index as usize].in_flight,
+            "the dropped read's SockOpt is not in flight"
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let result = loop {
+            if let Some(result) = seen.take() {
+                break result;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "set_max_pacing_rate never resolved"
+            );
+            el.wait_for_io(Some(Duration::from_millis(10)))
+                .expect("wait_for_io");
+            el.executor.collect_wakeups();
+            el.poll_ready_tasks();
+        };
+        #[cfg(target_os = "linux")]
+        {
+            result.expect("set_max_pacing_rate");
+            let fd = el.driver.stream_fd(conn_index as usize).expect("an fd");
+            let mut value: u64 = 0;
+            let mut len = std::mem::size_of::<u64>() as libc::socklen_t;
+            // SAFETY: `value` and `len` outlive the call.
+            let rc = unsafe {
+                libc::getsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_MAX_PACING_RATE,
+                    (&raw mut value).cast(),
+                    &mut len,
+                )
+            };
+            assert_eq!(rc, 0, "getsockopt: {}", io::Error::last_os_error());
+            assert_eq!(value, want);
+        }
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(
+            result.expect_err("no such option").kind(),
+            io::ErrorKind::Unsupported
+        );
     }
 
     /// Off Linux there is no `SO_MAX_PACING_RATE`: the future fails with

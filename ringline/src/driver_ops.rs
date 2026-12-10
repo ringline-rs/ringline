@@ -31,7 +31,9 @@ use crate::runtime::Executor;
 use crate::runtime::send_completion::SendId;
 
 /// The socket option a `SockOptFuture` reads or writes on a TCP connection.
-/// A connection has at most one in flight.
+/// On mio a connection has at most one operation in flight; on io_uring an
+/// install a dropped future left in flight and a new future's install can
+/// both be (`ConnSendState::sockopt_req`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum SockOptReq {
     /// Read `SO_SNDBUF` (`SendHalf::send_buffer_size`).

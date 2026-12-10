@@ -569,6 +569,10 @@ impl DriverIo for Driver {
         // when it is the same request: a connection has at most one in
         // flight. For a different request the task waits for its
         // completion, which wakes it, and submits on the next poll.
+        // `submitted` stays false while it waits, so a future dropped here
+        // leaves its task id in the entry, and that completion wakes the
+        // task holding that id once for nothing, which a task tolerates as
+        // it does any spurious poll.
         let busy = read.in_flight && read.generation == generation;
         if busy && read.req != req {
             driver.sock_opts[idx].task = Some(task);

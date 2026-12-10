@@ -3228,7 +3228,11 @@ impl SendHalf {
     /// and closes the descriptor, one round trip through the ring; a full
     /// submission queue delays the install and does not fail it. On mio the
     /// worker's backend reads the option when the future is first polled,
-    /// and the future resolves in the worker's next pass.
+    /// and the future resolves in the worker's next pass. If an earlier
+    /// `send_buffer_size` or [`set_max_pacing_rate`](Self::set_max_pacing_rate)
+    /// on the connection was dropped while its operation was in flight, a
+    /// future for the same request takes that operation's result, and one
+    /// for a different request waits for that operation to complete first.
     ///
     /// # Errors
     ///
@@ -3250,21 +3254,23 @@ impl SendHalf {
     /// Cap the rate at which the kernel sends this connection's data, in
     /// bytes per second (`SO_MAX_PACING_RATE`, `setsockopt` at `SOL_SOCKET`
     /// with a 64-bit value). `u64::MAX` removes the cap; it is the value a
-    /// socket reports before any rate is set. On Linux 6.12 a rate above
-    /// `u32::MAX` reads back unchanged, and setting `u64::MAX` restores the
-    /// value of a fresh socket (SystemsLab experiment
-    /// 01a25e19-bd8c-71cb-f04a-1b7c3c2365bb). tc-fq(8): the fq qdisc
-    /// enforces the rate by spacing the flow's packets, and a qdisc
-    /// `maxrate` below it takes precedence. From Linux 4.20 TCP sets each
-    /// packet's departure time itself (tc-fq(8)). A server that sends
-    /// large replies as fast as the socket accepts them can set it to
-    /// keep one connection's bursts from overflowing a queue on the path.
+    /// socket reports before any rate is set. Measured on Linux 6.12: a
+    /// rate above `u32::MAX` reads back unchanged, and setting `u64::MAX`
+    /// restores a fresh socket's value. tc-fq(8): the fq qdisc enforces the
+    /// rate by spacing the flow's packets, and a qdisc `maxrate` below it
+    /// takes precedence; tc-fq(8) does not state whether the cap applies
+    /// without fq. A server that sends large replies as fast as the socket
+    /// accepts them can set it to keep one connection's bursts from
+    /// overflowing a queue on the path.
     ///
     /// On io_uring the socket is a fixed file, so this installs a real
     /// descriptor for it with `IORING_OP_FIXED_FD_INSTALL`, sets the option
     /// and closes the descriptor, as [`send_buffer_size`](Self::send_buffer_size)
     /// does. On mio the worker's backend sets the option when the future is
-    /// first polled, and the future resolves in the worker's next pass. A
+    /// first polled, after waiting for the completion of an operation a
+    /// dropped `send_buffer_size` or `set_max_pacing_rate` future left in
+    /// flight for a different request, and the future resolves in the
+    /// worker's next pass. A
     /// future dropped before it resolves may or may not have set the
     /// option.
     ///
