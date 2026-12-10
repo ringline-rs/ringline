@@ -74,20 +74,21 @@ def stats(spec):
         for k in c: c[k] /= n
     return tot, kself, kincl, uself, cover, n
 
-argv = sys.argv[1:]
-i = argv.index("--")
-A, B = argv[i - 1], argv[i + 1]
-top = int(argv[i + 2]) if len(argv) > i + 2 else 40
-a, b = stats(A), stats(B)
-print(f"# runs A={a[5]} B={b[5]}; symbol coverage A: kernel {a[4]['k_sym']}/{a[4]['k_all']}, user {a[4]['u_sym']}/{a[4]['u_all']}; B: kernel {b[4]['k_sym']}/{b[4]['k_all']}, user {b[4]['u_sym']}/{b[4]['u_all']}")
-def table(title, ca, cb, n, sortdiff=True):
-    print(f"\n## {title} (µs/req: A, B, B-A)")
-    keys = set(ca) | set(cb)
-    ks = sorted(keys, key=lambda k: -abs(cb.get(k, 0) - ca.get(k, 0)) if sortdiff else -cb.get(k, 0))
-    for k in ks[:n]:
-        print(f"{ca.get(k,0):8.2f} {cb.get(k,0):8.2f} {cb.get(k,0)-ca.get(k,0):+8.2f}  {' | '.join(map(str, k))}")
-table("CPU time by task group and mode", a[0], b[0], 30, sortdiff=False)
-table("kernel inclusive, largest differences", a[2], b[2], top)
-table("kernel self, largest differences", a[1], b[1], top)
-table("kernel inclusive, largest in B", a[2], b[2], top, sortdiff=False)
-table("user self, largest differences", a[3], b[3], 25)
+if __name__ == "__main__":
+    argv = sys.argv[1:]
+    i = argv.index("--")
+    A, B = argv[i - 1], argv[i + 1]
+    top = int(argv[i + 2]) if len(argv) > i + 2 else 40
+    a, b = stats(A), stats(B)
+    print(f"# runs A={a[5]} B={b[5]}; symbol coverage A: kernel {a[4]['k_sym']}/{a[4]['k_all']}, user {a[4]['u_sym']}/{a[4]['u_all']}; B: kernel {b[4]['k_sym']}/{b[4]['k_all']}, user {b[4]['u_sym']}/{b[4]['u_all']}")
+    def table(title, ca, cb, n, sortdiff=True):
+        print(f"\n## {title} (µs/req: A, B, B-A)")
+        keys = set(ca) | set(cb)
+        ks = sorted(keys, key=lambda k: -abs(cb.get(k, 0) - ca.get(k, 0)) if sortdiff else -cb.get(k, 0))
+        for k in ks[:n]:
+            print(f"{ca.get(k,0):8.2f} {cb.get(k,0):8.2f} {cb.get(k,0)-ca.get(k,0):+8.2f}  {' | '.join(map(str, k))}")
+    table("CPU time by task group and mode", a[0], b[0], 30, sortdiff=False)
+    table("kernel inclusive, largest differences", a[2], b[2], top)
+    table("kernel self, largest differences", a[1], b[1], top)
+    table("kernel inclusive, largest in B", a[2], b[2], top, sortdiff=False)
+    table("user self, largest differences", a[3], b[3], 25)
