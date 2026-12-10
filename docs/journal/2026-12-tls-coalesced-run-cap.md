@@ -9,8 +9,8 @@
   worker cycles per request on the rack, and +3.2% to +3.9% req/s and -3.0%
   to -3.7% worker cycles on EC2. Cutting a refused run to the prefix the
   limit admits (batch b) never fired at cap 128. At cap 512 it cut 20% of
-  refusals and took worker cycles from +12% to +9.4% over cap 32; every cap
-  above 32 still cost more.
+  refusals and took worker cycles from +12-14% to +9.4% over cap 32;
+  every cap above 32 still cost more.
 - **Span:** Dec 2026 · RINGLINE-71 · branch `task/ringline-71-*` on aefaab26
   (0.7.0-alpha.267): 43bcce46 (run cap), d674a7f0 (run shrink) · SystemsLab
   context `01a23e97-0c6d-7088-8562-f507969fc5ec` (cachebench arms labelled
@@ -61,7 +61,8 @@ server in a guest on hv02 (debian-13-7.1), cachecannon on hv01, TLS memory
 tier, 4 workers, 128 connections, one request in flight each, 90/10 GET/SET,
 2048 slots, TLS zero-copy threshold 65536, the default `ZeroCopyHeld`
 limit. One binary (bins-rl71a: cachebench at bakeoff 10cea8c plus the rack
-patch that reads `RINGLINE_EXP_RUN_CAP`, kept in bakeoff, feature
+patch that passes `RINGLINE_EXP_RUN_CAP` to the server, in the context's
+`rack-rl71.tgz` artifact (`arm-rl71.toml` here is its `arm.toml`), feature
 `tls-send-zc-limit`, ringline 43bcce46). 13 cells x 4 reps, each rep
 shuffled (seed 71), 52 arms, all valid.
 
@@ -150,7 +151,8 @@ On EC2, BAKEOFF-22's counter lines (bakeoff
 `cachebench/results/ec2-sizes/zcpool.txt`) show 458-465 slots held per check
 at 4 MiB and 1-4 refusals per 385,000 checks, so a 257-slot run would
 mostly have been admitted there. The refusal rate differs between the
-platforms because zero-copy runs hold their slots longer on the rack (plain iovecs on 7.1 against the registered pool on 7.3.4; the
+platforms because zero-copy runs hold their slots longer on the rack
+(plain iovecs on 7.1 against the registered pool on 7.3.4; the
 notification latency was not compared).
 
 IRQ-CPU cycles per request fell with the cap at 4 MiB (6.63 to 5.50 M) and
@@ -168,8 +170,9 @@ c32's or below at every cap, so the cost of copying no longer grows with
 the cap, and what remains is the per-send saving: at the fitted 25-55 K
 cycles per send, c512 with shrink against c32 would save 0.15-0.4 M cycles
 per request (1-2.5%), near the 1.3% floor. Cells (4 MiB, 4 reps, bins-rl71b,
-rack-rl71b, with bakeoff's rack patch for `RINGLINE_EXP_RUN_SHRINK`): c32
-without shrink (the control against batch a), c32s, c128s, c512s; `submitted-rl71b.txt`.
+rack-rl71b, the rack patch for `RINGLINE_EXP_RUN_SHRINK` in the context's
+`rack-rl71b.tgz` artifact): c32 without shrink (the control against batch
+a), c32s, c128s, c512s; `submitted-rl71b.txt`.
 The cells were queued behind another task's 32 arms on the same hosts and ran
 on 2026-12-10, all 16 valid. Results (`cells-b.tsv`, from `analyze.py` with
 bakeoff main's `cachebench/rack`; medians of 4, min-max in brackets):
@@ -193,7 +196,8 @@ bakeoff main's `cachebench/rack`; medians of 4, min-max in brackets):
   the limit allows. At c512 0.11 runs per request were cut, against 0.56
   refused, which cut copied runs per request from 0.55 (batch a c512) to
   0.45 and worker cycles from 17.11 to 16.60 M, still 9.4% above c32. At
-  c128 the limit's half of the pool was full at every refusal. Zero-copy
+  c128 the limit's half of the pool was within 4 slots of full at every
+  refusal. Zero-copy
   holdings decide when the limit refuses, and a longer run makes each
   refusal copy more bytes
   (copied bytes per request: about 0.87 x 32/257 = 11% of the reply at c32,
@@ -236,22 +240,22 @@ submission.
 - Most of both servers' transmission still runs inside their own
   `tcp_sendmsg` (75.3 and 74.7 us/req). The BAKEOFF-23 premise that
   multiring transmits from the ACK path does not hold at this level.
-  BAKEOFF-24's own decision rule (drop the redesign if worker-side
-  `tcp_write_xmit` stayed near 85 us) did not call for dropping it. The
-  ringline lead's rule, set before the runs, did: the redesign (a
-  per-connection send area of large registered append segments in place of
-  fixed 16448-byte slots, so one send could carry more than a run of slots)
-  was worth designing only if transmission moved to the ACK path. It did
-  not, and cap 128 alone left 0.6 us/req of `tcp_write_xmit` difference to
-  multiring.
+  The rule ringline gave BAKEOFF-24 (its `PREDICTIONS.md`: drop the
+  redesign if worker-side `tcp_write_xmit` stayed near 85 us) did not call
+  for dropping it. Before the runs the ringline lead had also set, and
+  recorded first here, that the redesign (a per-connection send area of
+  large registered append segments in place of fixed 16448-byte slots, so
+  one send could carry more than a run of slots) was worth designing only
+  if transmission moved to the ACK path. It did not, and cap 128 alone
+  left 0.6 us/req of `tcp_write_xmit` difference to multiring.
 - The profiles do not count calls, so how much of the 9.5 us moved to the
   IRQ CPUs and how much went with the 1.8 fewer sends per request is
   unknown.
 - Cap 128 against cap 32: +3.9%, +3.3% and +3.2% req/s and -3.7%, -3.1%
   and -3.0% worker cycles in the three arm pairs. In the unprofiled arm cap
   128 is within 0.5% of multiring in req/s and worker cycles; in the
-  PROFILE=1 and irq arms it is 1.9% and 0.9% below multiring in req/s. With one run per arm and no A-vs-A
-  floor on EC2, these are not resolved.
+  PROFILE=1 and irq arms it is 1.9% and 0.9% below multiring in req/s.
+  With one run per arm and no A-vs-A floor on EC2, these are not resolved.
 - The pool limit refused 4 and 5 of about 157,000 runs in the cap 128
   PROFILE=0 and irq sample windows and none in the other ringline arms,
   unlike the rack at 4 MiB, where refusals were what made a longer cap
@@ -266,9 +270,9 @@ submission.
   4 MiB it costs 2.8-14% worker cycles per request (c64 to c512) because of
   copied runs. At 1 MiB it gains 1.6%, about the size of the floor.
 - The per-send cost on this rack is 25-55 K worker cycles. Removing sends
-  alone cannot close BAKEOFF-22's 0.29 M cycle gap to multiring at 4 MiB unless it removes 5-12
-  sends per request, and with the whole-run refusal it cannot remove them
-  without copying more.
+  alone cannot close BAKEOFF-22's 0.29 M cycle gap to multiring at 4 MiB
+  unless it removes 5-12 sends per request, and with the whole-run
+  refusal it cannot remove them without copying more.
 - On EC2 at 1 MiB, cap 128 brought ringline level with multiring (one run
   per arm, no floor). A larger default cap is undecided until it is
   measured with repeats and a floor at 1 MiB and 4 MiB on EC2, and on the
@@ -292,7 +296,8 @@ submission.
 - Short sends of long runs add `tcp_sendmsg` calls that a count of runs does
   not show; sends per request had to be read from rezolus.
 - Open: why IRQ-CPU cycles fall with longer runs on the rack; on EC2 they
-  fell 1% (0.366 against 0.362 M), within what one run per arm resolves.
+  fell 1% (0.366 against 0.362 M), less than one run per arm can
+  resolve.
 - On the rack at 4 MiB with 2048 slots, zero-copy runs held the limit's
   half of the pool at every refusal at c128 (batch b). Slots stay held until
   the peer acknowledges the bytes, so pool size and acknowledgement time
