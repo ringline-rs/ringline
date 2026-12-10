@@ -733,6 +733,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- The crypto provider of `TlsConfig::builder()` and
+  `TlsClientConfig::builder()` (ringline-tls-config, re-exported as
+  `ringline::tls_config`) is aws-lc-rs instead of *ring*, on every target
+  except Hermit. rustls 0.23.48 deprecates its *ring* provider ("no support
+  for post-quantum algorithms"), and *ring* has no ML-KEM.
+  - Key exchange: the builders offer the post-quantum hybrid group
+    `X25519MLKEM768` first (rustls's `prefer-post-quantum`), then `X25519`,
+    P-256 and P-384. A client's first flight carries an `X25519MLKEM768` key
+    share (1216 bytes of it ML-KEM) next to an `X25519` one, so its
+    ClientHello grows by about 1.2 KB: 1473 bytes against 253 in
+    ringline-tls-config's test configuration. A server that agrees on
+    `X25519MLKEM768` replies with a 1120-byte share in place of 32 bytes. A
+    peer without `X25519MLKEM768` agrees on `X25519` from the client's
+    `X25519` share, with no extra round trip.
+  - Copies: on the unbuffered engine (the default), a TLS 1.3 application-data
+    record on an AES-GCM suite is sealed from the caller's buffer into the
+    send slot, and its plaintext is no longer copied (0 copies, from 1). Two
+    builder peers negotiate `TLS13_AES_256_GCM_SHA384`. ChaCha20-Poly1305 still
+    costs 1 copy, and TLS 1.2 2.
+  - Hermit builds keep *ring*, selected with `cfg(target_os = "hermit")`,
+    because aws-lc-sys does not build for Hermit. They have no post-quantum
+    key exchange.
+  - Building ringline now compiles aws-lc-sys (C, with the `cc` crate; no
+    cmake or nasm on Linux x86_64 or macOS aarch64) in place of *ring*.
+  - ringline-quic's QUIC stack uses ringline-quic-proto's
+    `rustls-aws-lc-rs`, or `rustls-ring` on Hermit.
+  - A configuration passed to `TlsConfig::from_rustls` or
+    `TlsClientConfig::from_rustls` keeps the provider it was built with.
+
 - **Breaking:** `bind_unix` and `connect_unix` refuse a path containing a
   NUL byte at any position, with `InvalidInput`, as std's
   `UnixListener::bind` does. Before, a path such as `foo\0bar` bound or

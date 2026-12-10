@@ -119,7 +119,8 @@ impl TlsVersion {
 
 /// A TLS cipher suite.
 ///
-/// The named variants are the suites rustls's *ring* provider offers. A
+/// The named variants are the suites rustls's aws-lc-rs and *ring*
+/// providers offer (the builders use aws-lc-rs, or *ring* on Hermit). A
 /// suite whose IANA code is not one of these, for example one that only
 /// another provider offers (see [`TlsConfig::from_rustls`]), is
 /// [`Unknown`](Self::Unknown) with its code. To test for a specific suite,
@@ -492,11 +493,21 @@ mod tests {
     }
 
     fn handshake(server: &TlsConfig, client: &TlsClientConfig) -> ringline_tls::ClientConnection {
+        handshake_rounds(server, client).0
+    }
+
+    /// The handshake and the number of client-to-server flights it took.
+    fn handshake_rounds(
+        server: &TlsConfig,
+        client: &TlsClientConfig,
+    ) -> (ringline_tls::ClientConnection, usize) {
+        let mut rounds = 0;
         let name = rustls_pki_types::ServerName::try_from("localhost").unwrap();
         let mut c =
             ringline_tls::ClientConnection::new(client.rustls_config().clone(), name).unwrap();
         let mut s = ringline_tls::ServerConnection::new(server.rustls_config().clone()).unwrap();
         while c.is_handshaking() || s.is_handshaking() {
+            rounds += 1;
             let mut buf = Vec::new();
             c.write_tls(&mut buf).unwrap();
             s.read_tls(&mut buf.as_slice()).unwrap();
@@ -506,7 +517,7 @@ mod tests {
             c.read_tls(&mut buf.as_slice()).unwrap();
             c.process_new_packets().unwrap();
         }
-        c
+        (c, rounds)
     }
 
     fn pair(versions: &[TlsVersion]) -> (TlsConfig, TlsClientConfig) {
@@ -569,34 +580,56 @@ mod tests {
             c.negotiated_key_exchange_group().map(|g| g.name()),
             Some(ringline_tls::NamedGroup::X25519MLKEM768)
         );
+        // An AES-GCM suite, which aws-lc-rs seals without copying the
+        // plaintext (ringline/src/tls/unbuffered/mod.rs).
+        assert_eq!(
+            c.negotiated_cipher_suite().map(|s| s.suite()),
+            Some(ringline_tls::CipherSuite::TLS13_AES_256_GCM_SHA384)
+        );
     }
 
     /// A server without X25519MLKEM768 agrees on X25519 with a builder
-    /// client, from the X25519 share the client sent in its first flight.
+    /// client, from the X25519 share the client sent in its first flight:
+    /// the handshake takes as many flights as with X25519MLKEM768. Control:
+    /// a server offering only P-256, which the client sent no share for,
+    /// asks for one (HelloRetryRequest) and takes one flight more.
     #[cfg(not(target_os = "hermit"))]
     #[test]
     fn builder_client_falls_back_to_x25519() {
+        use ringline_tls::crypto::aws_lc_rs::kx_group;
         let (chain, key) = self_signed();
-        let provider = ringline_tls::crypto::CryptoProvider {
-            kx_groups: vec![ringline_tls::crypto::aws_lc_rs::kx_group::X25519],
-            ..provider_impl::default_provider()
+        let server_with = |group: &'static dyn ringline_tls::crypto::SupportedKxGroup| {
+            let provider = ringline_tls::crypto::CryptoProvider {
+                kx_groups: vec![group],
+                ..provider_impl::default_provider()
+            };
+            let config = ringline_tls::ServerConfig::builder_with_provider(Arc::new(provider))
+                .with_protocol_versions(&[&ringline_tls::version::TLS13])
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(chain.clone(), key.clone_key())
+                .unwrap();
+            TlsConfig::from_rustls(Arc::new(config))
         };
-        let config = ringline_tls::ServerConfig::builder_with_provider(Arc::new(provider))
-            .with_protocol_versions(&[&ringline_tls::version::TLS13])
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(chain.clone(), key)
-            .unwrap();
-        let server = TlsConfig::from_rustls(Arc::new(config));
         let client = TlsClientConfig::builder()
-            .root_certificates(chain)
+            .root_certificates(chain.clone())
             .build()
             .unwrap();
-        let c = handshake(&server, &client);
+        let (_, pq_rounds) = handshake_rounds(&server_with(kx_group::X25519MLKEM768), &client);
+
+        let (c, rounds) = handshake_rounds(&server_with(kx_group::X25519), &client);
         assert_eq!(
             c.negotiated_key_exchange_group().map(|g| g.name()),
             Some(ringline_tls::NamedGroup::X25519)
         );
+        assert_eq!(rounds, pq_rounds);
+
+        let (c, rounds) = handshake_rounds(&server_with(kx_group::SECP256R1), &client);
+        assert_eq!(
+            c.negotiated_key_exchange_group().map(|g| g.name()),
+            Some(ringline_tls::NamedGroup::secp256r1)
+        );
+        assert_eq!(rounds, pq_rounds + 1);
     }
 
     #[test]
