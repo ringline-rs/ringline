@@ -14,7 +14,7 @@ use bytes::Bytes;
 
 use crate::backend::ActiveDriver;
 pub use crate::backend::ForwardFuture;
-use crate::driver_ops::{DriverIo, DriverOps};
+use crate::driver_ops::{DriverIo, DriverOps, SockOptReq};
 use crate::error::TimerExhausted;
 use crate::handler::ConnId;
 use crate::runtime::send_completion::{Admit, PoolView, SendAdmissionOrder, SendId};
@@ -1382,9 +1382,32 @@ impl ConnCtx {
 
     /// See [`SendHalf::send_buffer_size`].
     pub(crate) fn send_buffer_size(&self) -> impl Future<Output = io::Result<usize>> + use<> {
-        SendBufferSize {
+        let read = self.sock_opt(SockOptReq::SendBuffer);
+        async move { read.await.map(|v| v as usize) }
+    }
+
+    /// See [`SendHalf::set_max_pacing_rate`].
+    pub(crate) fn set_max_pacing_rate(
+        &self,
+        bytes_per_sec: u64,
+    ) -> impl Future<Output = io::Result<()>> + use<> {
+        let write = self.sock_opt(SockOptReq::SetMaxPacingRate(bytes_per_sec));
+        async move { write.await.map(drop) }
+    }
+
+    /// `SO_MAX_PACING_RATE` read through the connection's socket-option
+    /// route, for tests on io_uring, where the socket has no descriptor of
+    /// its own.
+    #[cfg(all(test, has_io_uring))]
+    pub(crate) fn max_pacing_rate(&self) -> impl Future<Output = io::Result<u64>> + use<> {
+        self.sock_opt(SockOptReq::MaxPacingRate)
+    }
+
+    fn sock_opt(&self, req: SockOptReq) -> SockOptFuture {
+        SockOptFuture {
             conn_index: self.conn_index,
             generation: self.generation,
+            req,
             submitted: false,
             _not_send: PhantomData,
         }
@@ -2681,6 +2704,14 @@ impl Connection {
         self.tx.send_buffer_size()
     }
 
+    /// See [`SendHalf::set_max_pacing_rate`].
+    pub fn set_max_pacing_rate(
+        &mut self,
+        bytes_per_sec: u64,
+    ) -> impl Future<Output = io::Result<()>> {
+        self.tx.set_max_pacing_rate(bytes_per_sec)
+    }
+
     // ── lifecycle and identity ──────────────────────────────────────────
 
     /// See [`SendHalf::close`].
@@ -3197,7 +3228,12 @@ impl SendHalf {
     /// and closes the descriptor, one round trip through the ring; a full
     /// submission queue delays the install and does not fail it. On mio the
     /// worker's backend reads the option when the future is first polled,
-    /// and the future resolves in the worker's next pass.
+    /// and the future resolves in the worker's next pass. On mio, if an
+    /// earlier `send_buffer_size` or
+    /// [`set_max_pacing_rate`](Self::set_max_pacing_rate) on the connection
+    /// was dropped while its operation was in flight, a
+    /// future for the same request takes that operation's result, and one
+    /// for a different request waits for that operation to complete first.
     ///
     /// # Errors
     ///
@@ -3214,6 +3250,49 @@ impl SendHalf {
     /// ```
     pub fn send_buffer_size(&mut self) -> impl Future<Output = io::Result<usize>> {
         self.conn.send_buffer_size()
+    }
+
+    /// Cap the rate at which the kernel sends this connection's data, in
+    /// bytes per second (`SO_MAX_PACING_RATE`, `setsockopt` at `SOL_SOCKET`
+    /// with a 64-bit value). `u64::MAX` removes the cap; it is the value a
+    /// socket reports before any rate is set. Measured on Linux 6.12: a
+    /// rate above `u32::MAX` reads back unchanged, and setting `u64::MAX`
+    /// restores a fresh socket's value. tc-fq(8): the fq qdisc enforces the
+    /// rate by spacing the flow's packets, and a qdisc `maxrate` below it
+    /// takes precedence; tc-fq(8) does not state whether the cap applies
+    /// without fq. A server that sends large replies as fast as the socket
+    /// accepts them can set it to keep one connection's bursts from
+    /// overflowing a queue on the path.
+    ///
+    /// On io_uring the socket is a fixed file, so this installs a real
+    /// descriptor for it with `IORING_OP_FIXED_FD_INSTALL`, sets the option
+    /// and closes the descriptor, as [`send_buffer_size`](Self::send_buffer_size)
+    /// does. On mio the worker's backend sets the option when the future is
+    /// first polled, after waiting for the completion of an operation a
+    /// dropped `send_buffer_size` or `set_max_pacing_rate` future left in
+    /// flight for a different request, and the future resolves in the
+    /// worker's next pass. A
+    /// future dropped before it resolves may or may not have set the
+    /// option.
+    ///
+    /// # Errors
+    ///
+    /// The refusals of [`writable`](Self::writable), the error the install
+    /// or `setsockopt` returns, and [`io::ErrorKind::Unsupported`] on a
+    /// platform other than Linux, which has no such option.
+    ///
+    /// ```no_run
+    /// # async fn f(tx: &mut ringline::SendHalf) -> std::io::Result<()> {
+    /// // 1 Gbit/s.
+    /// tx.set_max_pacing_rate(125_000_000).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn set_max_pacing_rate(
+        &mut self,
+        bytes_per_sec: u64,
+    ) -> impl Future<Output = io::Result<()>> {
+        self.conn.set_max_pacing_rate(bytes_per_sec)
     }
 
     /// Close this connection now, without draining its sends: for a peer
@@ -3700,36 +3779,36 @@ impl WritableFuture {
     }
 }
 
-/// The future of [`SendHalf::send_buffer_size`].
-struct SendBufferSize {
+/// The future of [`SendHalf::send_buffer_size`] and
+/// [`SendHalf::set_max_pacing_rate`]: reads or writes the socket option
+/// `req` names, resolving with the value read, or 0 for a write.
+struct SockOptFuture {
     conn_index: u32,
     /// See `WithDataFuture` for the role of `generation`.
     generation: u32,
+    req: SockOptReq,
     /// io_uring: the install is in flight, and the task is registered as the
-    /// connection's `send_buf_task`. mio: the connection's `SockOpt` is in
-    /// flight, and the task is registered in its `send_buf_reads` entry.
+    /// connection's `sockopt_task`. mio: the connection's `SockOpt` is in
+    /// flight, and the task is registered in its `sock_opts` entry.
     submitted: bool,
     _not_send: PhantomData<*const ()>,
 }
 
-impl Future for SendBufferSize {
-    type Output = io::Result<usize>;
+impl Future for SockOptFuture {
+    type Output = io::Result<u64>;
 
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<u64>> {
         let this = self.get_mut();
         with_state(|driver, executor| {
             if let Some(e) = writable_refusal(driver, executor, this.conn_index, this.generation) {
-                driver.send_buffer_size_refused(
-                    this.conn_index,
-                    this.generation,
-                    &mut this.submitted,
-                );
+                driver.sock_opt_refused(this.conn_index, this.generation, &mut this.submitted);
                 return Poll::Ready(Err(e));
             }
             let task = CURRENT_TASK_ID.with(|c| c.get());
-            driver.poll_send_buffer_size(
+            driver.poll_sock_opt(
                 this.conn_index,
                 this.generation,
+                this.req,
                 &mut this.submitted,
                 task,
                 cx,
@@ -3738,12 +3817,12 @@ impl Future for SendBufferSize {
     }
 }
 
-impl Drop for SendBufferSize {
+impl Drop for SockOptFuture {
     fn drop(&mut self) {
         if self.submitted {
             let (conn_index, generation) = (self.conn_index, self.generation);
             let _ = try_with_state(|driver, _| {
-                driver.send_buffer_size_dropped(conn_index, generation);
+                driver.sock_opt_dropped(conn_index, generation);
             });
         }
     }

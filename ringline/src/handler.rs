@@ -240,15 +240,22 @@ pub(crate) struct ConnSendState {
     /// `SendPollOut` is multishot.
     #[cfg(has_io_uring)]
     pub send_probe: SendProbe,
-    /// io_uring: the task of a `send_buffer_size` future whose
-    /// `FixedFdInstall` is in flight (`OpTag::SendBufInstall`). The completion
-    /// stores `send_buf_result` and wakes it; the slot's release wakes it too.
+    /// io_uring: the task of a `SockOptFuture` (`send_buffer_size`,
+    /// `set_max_pacing_rate`) whose `FixedFdInstall` is in flight
+    /// (`OpTag::SockOptInstall`). The completion stores `sockopt_result` and
+    /// wakes it; the slot's release wakes it too.
     #[cfg(has_io_uring)]
-    pub send_buf_task: Option<u32>,
-    /// io_uring: `SO_SNDBUF` read by that completion, or the errno that
-    /// failed it, for the future's next poll.
+    pub sockopt_task: Option<u32>,
+    /// io_uring: the option that future reads or writes. The first install
+    /// to complete while it is set performs it on the installed fd; the
+    /// future clears it when it takes the result or is dropped, and an
+    /// install that completes with nothing requested only closes its fd.
     #[cfg(has_io_uring)]
-    pub send_buf_result: Option<Result<u32, i32>>,
+    pub sockopt_req: Option<crate::driver_ops::SockOptReq>,
+    /// io_uring: the value that completion read (0 for a write), or the
+    /// errno that failed it, for the future's next poll.
+    #[cfg(has_io_uring)]
+    pub sockopt_result: Option<Result<u64, i32>>,
     /// The connection's most recent send waited for room in the socket, so
     /// `SendAdmissionOrder::Budget` lets no send on it pass a waiting head.
     /// Kept only while the driver's `track_room_waits` is set.
@@ -385,9 +392,11 @@ impl ConnSendState {
             #[cfg(has_io_uring)]
             send_probe: SendProbe::None,
             #[cfg(has_io_uring)]
-            send_buf_task: None,
+            sockopt_task: None,
             #[cfg(has_io_uring)]
-            send_buf_result: None,
+            sockopt_req: None,
+            #[cfg(has_io_uring)]
+            sockopt_result: None,
             room_waited: false,
             send_waited: false,
             #[cfg(not(has_io_uring))]

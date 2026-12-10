@@ -37,9 +37,10 @@
 //!    submits none. `ShutdownWrite` is send-side, so the driver submits it
 //!    after the previous send-side operation has completed. A datagram
 //!    socket has at most one [`Op::RecvFrom`] in flight; its sends go
-//!    through [`CompletionBackend::try_send_to`]. [`Op::SockOpt`] and
-//!    [`Op::ReadClosed`] are on neither side: a descriptor has at most one
-//!    of each in flight, beside its receive-side and send-side operations.
+//!    through [`CompletionBackend::try_send_to`]. [`Op::SockOpt`] (with
+//!    [`Op::SetSockOpt`]) and [`Op::ReadClosed`] are on neither side: a
+//!    descriptor has at most one of each in flight, beside its receive-side
+//!    and send-side operations.
 //! 4. `Send` and `SendV` are never short. A send waits for room inside the
 //!    backend; the driver never resubmits a remainder. At every stop for room a
 //!    backend first posts a progress completion: [`F_PROGRESS`] and
@@ -95,7 +96,9 @@
 //!    `UDP_GRO` when `udp_gro` is on, and for a connected bind connects it
 //!    to its configured peer, before it registers it. An option it reads
 //!    after registering goes through [`Op::SockOpt`]
-//!    (`SendHalf::send_buffer_size` reads `SO_SNDBUF` that way). A file
+//!    (`SendHalf::send_buffer_size` reads `SO_SNDBUF` that way), and one it
+//!    sets after registering through [`Op::SetSockOpt`]
+//!    (`SendHalf::set_max_pacing_rate`). A file
 //!    the driver registers is a duplicate of the descriptor it keeps; the
 //!    disk-I/O pool's operations run on the kept one, which is never
 //!    registered. Another thread wakes the worker
@@ -288,6 +291,19 @@ pub(crate) enum Op<F> {
     /// when the operation runs, not cached at `register`: `SO_SNDBUF` grows
     /// while the kernel tunes it. On neither side of contract 3.
     SockOpt { fd: F, level: i32, name: i32 },
+    /// Set the socket option `name` at `level` to the 64-bit `value`
+    /// (`setsockopt` with an 8-byte option). Result: 0, or a negated errno.
+    /// The portable driver submits it only on Linux, for
+    /// `SO_MAX_PACING_RATE`. Like `SockOpt`, on neither side of contract 3,
+    /// and a descriptor has at most one `SockOpt` or `SetSockOpt` in flight.
+    // Only the portable driver builds it, and only on Linux.
+    #[cfg_attr(any(not(target_os = "linux"), has_io_uring), allow(dead_code))]
+    SetSockOpt {
+        fd: F,
+        level: i32,
+        name: i32,
+        value: u64,
+    },
     /// Read up to `len` bytes at `offset`; `len` is at most
     /// [`FILE_OP_MAX_LEN`]. Files and block devices, only
     /// where [`CompletionBackend::file_ops`] is true for `fd`. `region` names a
@@ -344,6 +360,7 @@ impl<F: Copy> Op<F> {
             | Op::Close { fd, .. }
             | Op::RecvFrom { fd, .. }
             | Op::SockOpt { fd, .. }
+            | Op::SetSockOpt { fd, .. }
             | Op::Read { fd, .. }
             | Op::Write { fd, .. }
             | Op::Fsync { fd }

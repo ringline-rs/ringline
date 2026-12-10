@@ -1038,9 +1038,9 @@ pub(crate) struct Driver {
     /// `SendPollProbe`s the SQ had no room for: (conn_index, generation).
     /// Drained each tick, with the `SendPollOut` retries.
     pub(crate) pending_send_probe_retries: Vec<(u32, u32)>,
-    /// `send_buffer_size` installs the SQ had no room for:
+    /// `SockOptFuture` installs the SQ had no room for:
     /// (conn_index, generation). Drained each tick, with the probe retries.
-    pub(crate) pending_send_buf_installs: Vec<(u32, u32)>,
+    pub(crate) pending_sockopt_installs: Vec<(u32, u32)>,
     /// (conn_index, generation) of connections whose close was requested
     /// while a `writable` future was registered on them. The event loop
     /// wakes those futures before it polls tasks (`wake_writable_on_close`):
@@ -1468,7 +1468,7 @@ impl Driver {
             pending_resubmit_retries: Vec::new(),
             pending_send_pollout_retries: Vec::new(),
             pending_send_probe_retries: Vec::new(),
-            pending_send_buf_installs: Vec::new(),
+            pending_sockopt_installs: Vec::new(),
             writable_close_wakes: Vec::new(),
             send_backstop_list: Vec::new(),
             send_backstop_scratch: Vec::new(),
@@ -1668,8 +1668,9 @@ impl Driver {
         state.writable_blocked = false;
         state.resubmit_queued = false;
         state.send_probe = SendProbe::None;
-        state.send_buf_task = None;
-        state.send_buf_result = None;
+        state.sockopt_task = None;
+        state.sockopt_req = None;
+        state.sockopt_result = None;
         if self.track_room_waits {
             state.room_waited = false;
             state.send_waited = false;
@@ -2164,18 +2165,17 @@ impl Driver {
         };
     }
 
-    /// Submit the `FixedFdInstall` of a `send_buffer_size` future on
-    /// `conn_index`, or queue it on `pending_send_buf_installs` if the SQ is
+    /// Submit the `FixedFdInstall` of a `SockOptFuture` on
+    /// `conn_index`, or queue it on `pending_sockopt_installs` if the SQ is
     /// full: a full SQ is backpressure, not the future's error.
-    pub(crate) fn submit_send_buf_install(&mut self, conn_index: u32) {
+    pub(crate) fn submit_sockopt_install(&mut self, conn_index: u32) {
         let generation = self.connections.generation(conn_index);
         if self
             .ring
-            .submit_send_buf_install(conn_index, generation)
+            .submit_sockopt_install(conn_index, generation)
             .is_err()
         {
-            self.pending_send_buf_installs
-                .push((conn_index, generation));
+            self.pending_sockopt_installs.push((conn_index, generation));
         }
     }
 
@@ -3673,9 +3673,9 @@ impl Driver {
                     }
                 }
             }
-            // `send_buffer_size`'s install: the result is a second reference
+            // a `SockOptFuture`'s install: the result is a second reference
             // to the connection's socket, and nothing reads it now.
-            OpTag::SendBufInstall if result >= 0 => unsafe {
+            OpTag::SockOptInstall if result >= 0 => unsafe {
                 libc::close(result);
             },
             _ => {}
@@ -3717,7 +3717,7 @@ impl Driver {
 
     /// Close the fds delivered by completions this worker has not handled:
     /// the fd of an accepted connection (`AcceptMulti`) and the fd of a
-    /// `send_buffer_size` install (`SendBufInstall`, a second reference to
+    /// `SockOptFuture` install (`SockOptInstall`, a second reference to
     /// the connection's socket), which the kernel installed in this process
     /// when the operation completed. Reads the batch from its cursor and
     /// reaps the completions in the ring's queue, and handles nothing else.
@@ -3733,7 +3733,7 @@ impl Driver {
             if result >= 0
                 && matches!(
                     UserData(user_data_raw).tag(),
-                    Some(OpTag::AcceptMulti | OpTag::SendBufInstall)
+                    Some(OpTag::AcceptMulti | OpTag::SockOptInstall)
                 )
             {
                 // Safety: the completion installed this fd and no handler
@@ -4045,7 +4045,7 @@ impl Driver {
         // last reap (by a submit the pushes above made, with SQPOLL by the
         // kernel at any time, or by the run loop after its last reap). One of
         // them can carry an fd the kernel installed in this process (a
-        // merged accept, a `send_buffer_size` install), which dropping the
+        // merged accept, a `SockOptFuture` install), which dropping the
         // ring leaves open. Reap them without entering the kernel, which
         // would submit what is still queued.
         self.cqe_batch.clear();

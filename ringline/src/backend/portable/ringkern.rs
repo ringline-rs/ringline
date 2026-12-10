@@ -908,6 +908,8 @@ impl<S: Ring2Sys> CompletionBackend for RingkernBackend<S> {
             Op::SockOpt { level, name, .. } => {
                 not_here(self, super::mio::get_int_opt(raw, level, name));
             }
+            // The portable driver submits `SetSockOpt` only on Linux.
+            Op::SetSockOpt { .. } => not_here(self, -libc::EOPNOTSUPP),
             Op::Read { .. } | Op::Write { .. } | Op::Fsync { .. } if !ring_file => {
                 not_here(self, -libc::EOPNOTSUPP)
             }

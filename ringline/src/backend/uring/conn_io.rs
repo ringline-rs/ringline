@@ -764,51 +764,55 @@ impl DriverIo for Driver {
         pending(cx)
     }
 
-    fn poll_send_buffer_size(
+    fn poll_sock_opt(
         &mut self,
         conn_index: u32,
         _generation: u32,
+        req: crate::driver_ops::SockOptReq,
         submitted: &mut bool,
         task: u32,
         cx: &Context<'_>,
-    ) -> Poll<io::Result<usize>> {
+    ) -> Poll<io::Result<u64>> {
         let driver = self;
         let state = &mut driver.send_queues[conn_index as usize];
         if *submitted {
-            if let Some(read) = state.send_buf_result.take() {
+            if let Some(read) = state.sockopt_result.take() {
                 *submitted = false;
-                return Poll::Ready(
-                    read.map(|v| v as usize)
-                        .map_err(io::Error::from_raw_os_error),
-                );
+                // A later install, one a dropped future left in flight,
+                // finds nothing requested and only closes its fd.
+                state.sockopt_req = None;
+                return Poll::Ready(read.map_err(io::Error::from_raw_os_error));
             }
-            state.send_buf_task = Some(task);
+            state.sockopt_task = Some(task);
             return pending(cx);
         }
-        state.send_buf_result = None;
-        driver.submit_send_buf_install(conn_index);
+        state.sockopt_result = None;
+        state.sockopt_req = Some(req);
+        driver.submit_sockopt_install(conn_index);
         *submitted = true;
-        driver.send_queues[conn_index as usize].send_buf_task = Some(task);
+        driver.send_queues[conn_index as usize].sockopt_task = Some(task);
         pending(cx)
     }
 
     #[inline]
-    fn send_buffer_size_refused(&mut self, conn_index: u32, generation: u32, submitted: &mut bool) {
+    fn sock_opt_refused(&mut self, conn_index: u32, generation: u32, submitted: &mut bool) {
         if std::mem::take(submitted) && self.connections.generation(conn_index) == generation {
-            self.send_queues[conn_index as usize].send_buf_task = None;
+            self.send_queues[conn_index as usize].sockopt_task = None;
+            self.send_queues[conn_index as usize].sockopt_req = None;
         }
     }
 
-    fn send_buffer_size_dropped(&mut self, conn_index: u32, generation: u32) {
+    fn sock_opt_dropped(&mut self, conn_index: u32, generation: u32) {
         let driver = self;
         if driver.connections.generation(conn_index) == generation {
             let state = &mut driver.send_queues[conn_index as usize];
-            state.send_buf_task = None;
-            state.send_buf_result = None;
+            state.sockopt_task = None;
+            state.sockopt_req = None;
+            state.sockopt_result = None;
             // An install still queued for a full SQ would otherwise
             // be submitted for the next future on the connection.
             driver
-                .pending_send_buf_installs
+                .pending_sockopt_installs
                 .retain(|&entry| entry != (conn_index, generation));
         }
     }

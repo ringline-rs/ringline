@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- `SendHalf::set_max_pacing_rate(bytes_per_sec)` and
+  `Connection::set_max_pacing_rate` cap the rate at which the kernel sends
+  a TCP connection's data (`SO_MAX_PACING_RATE`, a 64-bit value in bytes
+  per second; `u64::MAX` removes the cap). A server sending large replies
+  can use it to keep one connection's bursts from overflowing a queue on
+  the path. On io_uring the option is set on a descriptor installed for
+  the fixed file, as `send_buffer_size` reads `SO_SNDBUF`. Linux only:
+  elsewhere the future fails with `Unsupported`.
+
 - The `contract-suite` feature, for backend test harnesses and outside
   semver, compiles the completion-backend contract suite into the library.
   On Hermit with `ringkern-backend`, the hidden
