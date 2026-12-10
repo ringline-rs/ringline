@@ -4762,7 +4762,11 @@ enum BackpressuredState<'a> {
 /// 59% more requests per second, and used 13% more cycles per request than
 /// an 8192-slot pool, since more TLS runs then reached
 /// [`tls_send_zc_pool_limit`](crate::ConfigBuilder::tls_send_zc_pool_limit)
-/// and were copied.
+/// and were copied. Admitted in pieces by ringline, the same replies served
+/// 61% more requests per second at 2048 slots with the workers 3.9 of 4
+/// cores busy, at the same cycles per request as the application's pieces,
+/// and at the default pool 56% more than whole replies at 2048 slots; 1 MiB
+/// and 4 MiB replies, which are not split at 2048 slots, were unchanged.
 ///
 /// It is [`SendHalf::send_admitted`] followed by awaiting the
 /// [`SendCompletion`] the admission resolves to: use `send_admitted` to time
