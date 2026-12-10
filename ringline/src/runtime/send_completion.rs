@@ -3772,4 +3772,37 @@ mod tests {
         assert_eq!(q.counters.tls_output_waited, 1);
         assert_eq!(q.counters.conn_tickets_max, 0);
     }
+
+    /// The next piece of a split send goes behind its connection's sealed
+    /// ticket and ahead of the connection's other waiting send, and the
+    /// connection moves to the back of the worker queue, behind a connection
+    /// that was waiting before the piece was enqueued.
+    #[test]
+    fn the_next_piece_of_a_split_send_keeps_its_connection_s_order_and_queues_last() {
+        const A: u32 = 1;
+        const B: u32 = 2;
+        let mut q = SendCompletions::new();
+        let a1 = q.enqueue(A, 0, 4, task(1));
+        // A second bounded send on A, made while the first piece waited: A
+        // keeps its place at the head of the worker queue through it.
+        let a_later = q.enqueue(A, 0, 1, task(1));
+        let b1 = q.enqueue(B, 0, 4, task(2));
+        assert!(q.turn(a1, 8));
+        q.mark_submitted(a1);
+        let sealed = q.push_sealed(A, 0, 1, true);
+        let piece = q.enqueue_next_piece(A, 0, 4, task(1));
+        assert_eq!(
+            q.tickets[A as usize].queue,
+            VecDeque::from([sealed, piece, a_later]),
+            "behind the sealed ticket, ahead of the later send"
+        );
+        assert_eq!(q.waiting_live, 2, "one live entry for each connection");
+        assert_eq!(q.front(), Some(b1), "B, waiting before the piece, is the head");
+        assert!(q.turn(b1, 8));
+        q.mark_submitted(b1);
+        assert_eq!(q.front(), Some(sealed), "then A, sealed output first");
+        q.remove_sealed(sealed);
+        assert!(q.turn(piece, 8), "the piece before the later send");
+        assert!(!q.turn(a_later, 8));
+    }
 }
