@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Per-arm and per-cell metrics for the RINGLINE-71 arms.
+"""Per-arm and per-cell metrics for the RINGLINE-73 arms (a copy of
+RINGLINE-71's analyze.py; `provider_seen` replaces `cap_seen`).
 
     analyze.py <bakeoff>/cachebench/rack <submitted.txt> [fetch-dir]
 
@@ -17,7 +18,7 @@ import json, os, re, statistics as st, sys
 sys.path.insert(0, sys.argv[1])
 import report  # noqa: E402
 
-out = sys.argv[3] if len(sys.argv) > 3 else "/tmp/rl71-fetch"
+out = sys.argv[3] if len(sys.argv) > 3 else "/tmp/rl73-fetch"
 
 
 def series(rez, q, t0, t1):
@@ -63,9 +64,9 @@ def arm_row(label, exp):
     mask = [int(x) for x in re.search(r"^mask=([\d,]+)", setup, re.M).group(1).split(",")]
     irq = [int(c) for c in re.search(r"nic queues ([\d,]+)", setup).group(1).split(",")
            if c and int(c) not in mask]
-    cap = re.search(r"exp_run_cap=(\S*)", open(os.path.join(d, "setup.log")).read() +
-                    open(os.path.join(d, "server.log"), errors="replace").read())
-    row["cap_seen"] = cap.group(1) if cap else "?"
+    # The provider the server describes itself as running with.
+    prov = re.search(r"tls_provider=(\S+)", open(os.path.join(d, "server.log"), errors="replace").read())
+    row["provider_seen"] = prov.group(1) if prov else "?"
     rez = os.path.join(d, "server.rez")
     cyc = {int(dict(k)["id"]): v for k, v in series(rez, "sum by (id) (rate(cpu_cycles[1s]))", t0, t1).items()}
     row["w_Mcyc"] = sum(cyc.get(c, 0) for c in mask) / rps / 1e6
@@ -101,9 +102,9 @@ for line in open(sys.argv[2]):
         rows.append(arm_row(f[1], f[2]))
     except Exception as e:  # an arm that did not finish
         print(f"# {f[1]} {f[2]}: {e}", file=sys.stderr)
-print("label\texp\tnote\tcap_seen\t" + "\t".join(COLS))
+print("label\texp\tnote\tprovider_seen\t" + "\t".join(COLS))
 for r in rows:
-    print(f"{r['label']}\t{r['exp']}\t{r.get('note','')}\t{r['cap_seen']}\t" +
+    print(f"{r['label']}\t{r['exp']}\t{r.get('note','')}\t{r['provider_seen']}\t" +
           "\t".join(f"{r.get(c, float('nan')):.4g}" for c in COLS))
 print()
 print("cell\tn\t" + "\t".join(COLS))
@@ -111,8 +112,9 @@ cells = {}
 for r in rows:
     cells.setdefault(r["cell"], []).append(r)
 def key(c):
-    m = re.match(r"rl71b?c(\d+)([bs]?)-.*-(\d+)$", c)
-    return (int(m.group(3)), int(m.group(1)), m.group(2)) if m else (0, 0, c)
+    m = re.match(r"rl73(\w+?)-.*-(\d+)$", c)
+    order = {"ring": 0, "ringb": 1, "awslc": 2}
+    return (int(m.group(2)), order.get(m.group(1), 9)) if m else (0, 9)
 for c in sorted(cells, key=key):
     rs = cells[c]
     parts = []
