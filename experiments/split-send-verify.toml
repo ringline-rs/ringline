@@ -1,0 +1,119 @@
+# The io_uring gate for RINGLINE-72 phase 2: large bounded sends admitted in
+# pieces, on a source tarball staged on the context as {src}, in an
+# ephemeral VM. Gates as `send-admission-verify.toml`, plus the split-send
+# tests and the mutations that only the io_uring driver shows (a guard-only
+# batch between pieces goes out without the split refusal).
+#
+#   git archive --prefix=src/ -o src.tgz HEAD
+#   systemslab artifact upload src.tgz --name <name> --context <ctx>
+#   systemslab submit experiments/split-send-verify.toml --context <ctx> -p src=<name>
+name = "ringline split send verify ({src}, {image})"
+
+[params]
+src = "ringline-src.tgz"
+image = "debian-13-7.3-mainline"
+
+[[jobs]]
+name = "verify"
+tags = ["validation"]
+
+[[jobs.steps]]
+uses = "systemslab/download-artifact"
+[jobs.steps.with]
+name = "{src}"
+path = "src.tgz"
+
+[[jobs.steps]]
+uses = "anvil-vm"
+[jobs.steps.with]
+shape = "z4.c"
+image = "{image}"
+memory_gib = 16
+gpu = false
+payload_timeout = 7200
+inputs = [{ src = "src.tgz", dest = "/home/anvil" }]
+artifacts = ["/home/anvil/verify.log", "/home/anvil/test.out", "/home/anvil/split.out"]
+upload = true
+payload = '''
+set -uo pipefail
+cat /etc/anvil-instance.json 2>/dev/null; echo
+cd /home/anvil
+sudo prlimit --pid $$ --memlock=unlimited:unlimited || true
+mutate() {
+  # mutate NAME TESTARGS FILE FROM TO [FILE FROM TO ...]: replace each FROM
+  # by TO once in its FILE, run `cargo test -p ringline TESTARGS`, restore
+  # the files, and report the exit code (non-zero means the tests caught it).
+  local name=$1 args=$2; shift 2
+  local files=()
+  while [ $# -ge 3 ]; do
+    cp "$1" "/tmp/orig.$(echo "$1" | tr / _)"; files+=("$1")
+    FROM="$2" TO="$3" python3 -c 'import os,sys; p=sys.argv[1]; s=open(p).read(); f=os.environ["FROM"]; assert s.count(f)==1, "mutation anchor"; open(p,"w").write(s.replace(f,os.environ["TO"]))' "$1" || { echo "mutation_$name=anchor"; for f in "${files[@]}"; do cp "/tmp/orig.$(echo "$f" | tr / _)" "$f"; done; return; }
+    shift 3
+  done
+  timeout 600 cargo test --locked -q -p ringline $args > /home/anvil/mut-$name.out 2>&1
+  local rc=$?
+  grep -E '^test result|panicked|^test .*FAILED' /home/anvil/mut-$name.out | head -8
+  for f in "${files[@]}"; do cp "/tmp/orig.$(echo "$f" | tr / _)" "$f"; done
+  echo "mutation_$name=$rc"
+}
+{
+  uname -srm; rustc -V; cargo --version
+  tar xzf src.tgz && cd src
+  ulimit -Sn 65536; echo "nofile_soft=$(ulimit -Sn) memlock=$(ulimit -l)"
+  cargo build --locked -q -p ringline-bench --bin bench-server
+  got=$(./target/debug/bench-server --print-backend)
+  [ "$got" = "io_uring" ] && echo "gate_backend=0" || echo "gate_backend=1 ($got)"
+  cargo fmt --all --check; echo "gate_fmt=$?"
+  cargo clippy --locked --all-targets -- -D warnings; echo "gate_clippy_uring=$?"
+  cargo clippy --locked --all-targets --features force-mio -- -D warnings; echo "gate_clippy_mio=$?"
+  cargo clippy --locked --all-targets --features tls-buffered -- -D warnings; echo "gate_clippy_tls=$?"
+  RINGLINE_STUB_ENGINE=1 cargo clippy --locked -p ringline -- -D warnings; echo "gate_clippy_stub=$?"
+  RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps -p ringline; echo "gate_doc=$?"
+  cargo test --locked -p ringline > /home/anvil/test.out 2>&1; echo "gate_test_uring=$?"
+  grep -E 'FAILED|panicked|^failures:|^    [a-z_:]+$|error\[|^error' /home/anvil/test.out | head -80
+  grep -c '^test result: ok' /home/anvil/test.out
+  cargo test --locked -p ringline --features tls-buffered --lib tls > /home/anvil/test-buf.out 2>&1; echo "gate_test_tls_buffered=$?"
+  grep -E '^test result|FAILED|panicked' /home/anvil/test-buf.out | head -20
+  grep -E 'split_send|the_next_piece|larger_than_the_pool' /home/anvil/test.out | head -20
+  cargo test --locked -p ringline --test split_send > /home/anvil/split.out 2>&1; echo "gate_split_send=$?"
+  grep -E '^test |^test result' /home/anvil/split.out
+  mutate no_split "--test split_send" ringline/src/handler.rs \
+    '    if cost <= slots && (cost <= slots / SPLIT_ABOVE_POOL_DIVISOR || cost <= SPLIT_MIN_SLOTS) {' \
+    '    if true {'
+  mutate no_split_refusal "--test split_send no_send_lands" \
+    ringline/src/handler.rs \
+    '            self.ctx.core.send_queues[self.conn.index as usize].split_refusal(self.conn.generation)' \
+    '            None::<std::io::Error>' \
+    ringline/src/backend/uring/ctx.rs \
+    '        if let Some(e) = self.core.send_queues[conn.index as usize].split_refusal(conn.generation) {
+            return Err(e);
+        }
+        let needed = self.batch_plain_slots(parts)?;' \
+    '        let needed = self.batch_plain_slots(parts)?;'
+  mutate drop_no_truncate "--test split_send dropping" ringline/src/runtime/io.rs \
+    '            end_split_truncated(driver, executor, self.conn_index, self.generation);
+        }
+    }
+}' \
+    '            let _ = driver;
+        }
+    }
+}'
+} 2>&1 | tee /home/anvil/verify.log
+'''
+
+[[jobs.steps]]
+uses = "shell"
+[jobs.steps.with]
+run = '''
+fail=0
+for gate in gate_backend gate_fmt gate_clippy_uring gate_clippy_mio gate_clippy_tls gate_clippy_stub gate_doc gate_test_uring gate_test_tls_buffered gate_split_send; do
+  if grep -q "^${gate}=0" verify.log; then echo "ok   ${gate}"; else echo "FAIL ${gate}: $(grep -oE "^${gate}=.*" verify.log | head -1)"; fail=1; fi
+done
+# A mutation must turn the tests red: a non-zero exit code.
+for m in no_split no_split_refusal drop_no_truncate; do
+  rc=$(grep -oE "^mutation_${m}=.*" verify.log | head -1 | cut -d= -f2)
+  if [ -n "$rc" ] && [ "$rc" != "0" ] && [ "$rc" != "anchor" ]; then echo "ok   mutation_${m} (rc=$rc)"; else echo "FAIL mutation_${m}: rc=$rc"; fail=1; fi
+done
+exit $fail
+'''
