@@ -75,6 +75,16 @@ struct Seen {
 
 static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
 
+/// `metrics::send_admission` `[admitted, waited, wait_ns, waited_slots]`
+/// gained between the fill and the waiting send's admission.
+static ADMISSION: Mutex<Option<[u64; 4]>> = Mutex::new(None);
+
+fn admission_counts() -> [u64; 4] {
+    use ringline::metrics::{SEND_ADMISSION, send_admission as m};
+    [m::ADMITTED, m::WAITED, m::WAIT_NS, m::WAITED_SLOTS]
+        .map(|idx| SEND_ADMISSION.value(idx).unwrap_or(0))
+}
+
 /// The result of the bounded send that waited when its connection was
 /// closed.
 static CLOSED: Mutex<Option<String>> = Mutex::new(None);
@@ -114,6 +124,7 @@ impl AsyncEventHandler for Sender {
             }
             static QUEUED_BYTES: [u8; SLOT] = [QUEUED; SLOT];
             static WAITING_BYTES: [u8; 6 * SLOT] = [WAITING; 6 * SLOT];
+            let before = admission_counts();
             fill(&mut conn);
             let mut queued = Vec::new();
             for _ in 0..4 {
@@ -135,6 +146,8 @@ impl AsyncEventHandler for Sender {
                 tickets_waited,
             });
             let admitted = waiting.await.expect("admitted once the peer reads");
+            let after = admission_counts();
+            *ADMISSION.lock().unwrap() = Some(std::array::from_fn(|i| after[i] - before[i]));
             conn.send(TAIL).expect("nothing waits now");
             for send in queued {
                 send.await.expect("sent");
@@ -224,6 +237,13 @@ fn a_plain_send_waits_its_turn_behind_a_waiting_bounded_send() {
     let queued = &rest[rest.len() - 4 * SLOT..];
     assert!(queued.iter().all(|&b| b == QUEUED));
     assert!(rest[..rest.len() - 4 * SLOT].iter().all(|&b| b == FILL));
+
+    // Five bounded sends were admitted; only the last waited, for its six
+    // slots, until the peer read.
+    let [admitted, waited, wait_ns, waited_slots] =
+        ADMISSION.lock().unwrap().take().expect("recorded");
+    assert_eq!((admitted, waited, waited_slots), (5, 1, 6));
+    assert!(wait_ns > 0, "the wait was timed");
 
     runtime.shutdown();
     common::join_workers(&runtime, handles);
