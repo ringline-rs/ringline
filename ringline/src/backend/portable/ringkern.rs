@@ -26,9 +26,8 @@
 //!   tell them apart; `tcp::Socket::ring_poll`). The driver arms `Writable`
 //!   only after its connect completes, so the backend completes it with
 //!   `-ECONNRESET` for `POLLERR`, with `-EPIPE` for `POLLHUP` without it,
-//!   and with 0 for `POLLOUT` ([`writable_result`]). Ringkern's `SO_ERROR`
-//!   cannot be used instead: it reports `ECONNREFUSED` for every closed
-//!   socket.
+//!   and with 0 for `POLLOUT` ([`writable_result`]). The backend reads
+//!   the outcome from the poll mask and does not query `SO_ERROR`.
 //! - `Hangup`: a `POLL` for `POLLIN | POLLRDHUP`, which completes with 0
 //!   when `POLLRDHUP`, `POLLHUP` or `POLLERR` is set and with 1 when only
 //!   `POLLIN` is ([`hangup_result`]). Ringkern sets `POLLIN` with
@@ -1060,7 +1059,7 @@ impl<S: Ring2Sys> CompletionBackend for RingkernBackend<S> {
 pub(crate) mod contract_harness {
     use std::io::{self, Write};
     use std::mem::ManuallyDrop;
-    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::sync::atomic::{AtomicU16, Ordering};
     use std::time::{Duration, Instant};
@@ -1090,14 +1089,13 @@ pub(crate) mod contract_harness {
     /// is built without a NIC driver.
     ///
     /// Each peer's socket is registered with the harness's ring, which owns
-    /// the descriptor. Ringkern's `shutdown(2)` does nothing and it has no
-    /// `SO_LINGER`, so a peer sends its FIN with ring2's `SHUTDOWN_WR` and
-    /// resets with ring2's `CLOSE` with a reset. Its `read(2)` returns 0 on
-    /// a socket closed by a reset and fails with `EIO` after the socket's
-    /// own FIN, so a peer reads with ring2's `RECV`, which reports
-    /// `-ECONNRESET` and the end of the stream. A peer writes with
-    /// `write(2)`, through a [`TcpStream`] on the same descriptor that does
-    /// not close it.
+    /// the descriptor. A peer sends its FIN with `shutdown(2)` and writes
+    /// with `write(2)`, through a [`TcpStream`] on the same descriptor that
+    /// does not close it. Ringkern has no `SO_LINGER`, so a peer resets with
+    /// ring2's `CLOSE` with a reset. Its `read(2)` returns 0 on a socket
+    /// closed by a reset, which it cannot tell from the end of the stream,
+    /// so a peer reads with ring2's `RECV`, which reports `-ECONNRESET` and
+    /// the end of the stream.
     pub(crate) struct Ring2Harness {
         listener: TcpListener,
         addr: SocketAddr,
@@ -1325,8 +1323,9 @@ pub(crate) mod contract_harness {
         }
 
         fn peer_close(&mut self, _b: &mut Self::B, p: &mut Peer) {
-            let r = self.peer_op(Op::ShutdownWrite { fd: p.fd });
-            assert_eq!(r, 0, "the peer's SHUTDOWN_WR");
+            stream_of(p)
+                .shutdown(Shutdown::Write)
+                .expect("the peer's shutdown(SHUT_WR)");
         }
 
         fn peer_reset(&mut self, _b: &mut Self::B, p: &mut Peer) {
