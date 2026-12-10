@@ -1487,6 +1487,15 @@ impl ConnCtx {
         if driver.connections.generation(self.conn_index) != self.generation {
             return;
         }
+        // A split bounded send between pieces has put a prefix of its
+        // message in the queue. Shut the write half first, as its drop does
+        // (`end_split_truncated`), so that a TLS close sends no close_notify
+        // after the prefix and the peer sees the message as truncated.
+        if driver.send_queues[self.conn_index as usize].split_open == Some(self.generation) {
+            driver.send_queues[self.conn_index as usize].split_open = None;
+            let mut ctx = driver.make_ctx();
+            ctx.shutdown_write(self.id());
+        }
         // A bounded send still waiting on the connection could only be sent
         // ahead of the close: it fails now
         // (`docs/send-pool-partition-design.md`, "Teardown and parking").
@@ -2244,7 +2253,9 @@ impl RecvHalf {
     /// the sink (`forward_hold_cap`), which closes the source's TCP window rather
     /// than growing the queue without bound, and resumes when the sink drains.
     /// A forward is not checked against waiting bounded sends: its chunks can
-    /// go out ahead of one.
+    /// go out ahead of one. It is refused, with [`io::ErrorKind::Other`], while
+    /// a bounded send on the sink is between two of its pieces (see "Large
+    /// messages" on [`BackpressuredSend`]).
     ///
     /// # Dropping the future
     ///

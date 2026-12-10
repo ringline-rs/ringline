@@ -1,0 +1,164 @@
+#![allow(clippy::manual_async_fn)]
+//! A TLS bounded send larger than the send pool is admitted in pieces sized
+//! by the ciphertext bound (RINGLINE-72): the peer decrypts the whole message
+//! in order. A `close()` while such a send is between pieces sends no
+//! close_notify after the prefix already queued, so the peer reads the
+//! message as truncated.
+//!
+//! Both backends. The pool is 64 slots of 16448 bytes (one whole record a
+//! slot); a 2 MiB message costs about 130 slots, and a piece at most 4.
+
+mod common;
+
+use std::future::Future;
+use std::io::{ErrorKind, Read, Write};
+use std::net::TcpStream;
+use std::pin::pin;
+use std::sync::{Arc, Mutex};
+use std::task::Poll;
+use std::time::Duration;
+
+use ringline::{AsyncEventHandler, ConfigBuilder, Connection, ParseResult, RinglineBuilder};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
+
+const SLOT: u32 = 16448;
+const SLOTS: u16 = 64;
+const LEN: usize = 2 * 1024 * 1024;
+
+fn pattern(len: usize) -> Vec<u8> {
+    (0..len).map(|i| (i % 251) as u8).collect()
+}
+
+async fn go(conn: &mut Connection) -> bool {
+    conn.with_data(|d| ParseResult::Consumed(d.len())).await != 0
+}
+
+static WHOLE: Mutex<Option<std::io::Result<u32>>> = Mutex::new(None);
+
+struct Whole;
+
+impl AsyncEventHandler for Whole {
+    fn on_accept(&self, mut conn: Connection) -> impl Future<Output = ()> + 'static {
+        async move {
+            if !go(&mut conn).await {
+                return;
+            }
+            let data = pattern(LEN);
+            let result = conn.send_backpressured(&data).await;
+            *WHOLE.lock().unwrap() = Some(result);
+            conn.close();
+        }
+    }
+    fn create_for_worker(_id: usize) -> Self {
+        Whole
+    }
+}
+
+/// Whether the send was between pieces when `close()` was called.
+static CLOSED: Mutex<Option<bool>> = Mutex::new(None);
+
+struct CloseBetween;
+
+impl AsyncEventHandler for CloseBetween {
+    fn on_accept(&self, mut conn: Connection) -> impl Future<Output = ()> + 'static {
+        async move {
+            if !go(&mut conn).await {
+                return;
+            }
+            let data = pattern(LEN);
+            let mut split = pin!(conn.send_backpressured(&data));
+            // The first poll admits pieces until the pool is full.
+            let pending =
+                std::future::poll_fn(|cx| Poll::Ready(split.as_mut().poll(cx).is_pending())).await;
+            *CLOSED.lock().unwrap() = Some(pending);
+            conn.close();
+        }
+    }
+    fn create_for_worker(_id: usize) -> Self {
+        CloseBetween
+    }
+}
+
+fn generate_self_signed() -> (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>) {
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let key = PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
+    (vec![CertificateDer::from(cert.cert)], key.into())
+}
+
+/// Launch `H` with TLS, send the go byte, and read until the stream ends.
+/// Returns the plaintext read and the result of the read that ended it.
+fn run<H: AsyncEventHandler>() -> (Vec<u8>, std::io::Result<usize>) {
+    let (certs, key) = generate_self_signed();
+    let server_tls = ringline::TlsConfig::builder()
+        .cert(certs.clone(), key)
+        .build()
+        .unwrap();
+    let config = ConfigBuilder::new()
+        .workers(1)
+        .pin_to_core(false)
+        .sq_entries(256)
+        .max_connections(16)
+        .send_pool(SLOTS, SLOT)
+        .tls(server_tls)
+        .build()
+        .expect("valid config");
+    let (shutdown, handles) = RinglineBuilder::new(config)
+        .bind("127.0.0.1:0".parse().unwrap())
+        .launch::<H>()
+        .expect("launch failed");
+    let addr = shutdown.bound_addr().expect("bound_addr").to_string();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(certs[0].clone()).unwrap();
+    let client_config = Arc::new(
+        rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    );
+    let server_name: ServerName<'_> = "localhost".try_into().unwrap();
+    let mut tls = rustls::ClientConnection::new(client_config, server_name).unwrap();
+    let mut tcp = TcpStream::connect(&addr).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    let mut stream = rustls::Stream::new(&mut tls, &mut tcp);
+    stream.write_all(b"g").unwrap();
+    stream.flush().unwrap();
+    let mut got = Vec::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let end = loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break Ok(0),
+            Ok(n) => got.extend_from_slice(&buf[..n]),
+            Err(e) => break Err(e),
+        }
+    };
+    shutdown.shutdown();
+    common::join_workers(&shutdown, handles);
+    (got, end)
+}
+
+#[test]
+fn a_tls_send_larger_than_the_pool_arrives_whole() {
+    let (got, end) = run::<Whole>();
+    let result = WHOLE.lock().unwrap().take().expect("handler ran");
+    assert_eq!(result.expect("split TLS send") as usize, LEN);
+    assert!(got == pattern(LEN), "got {} bytes in order", got.len());
+    assert_eq!(end.expect("close_notify"), 0, "a clean close after it");
+}
+
+#[test]
+fn close_between_pieces_of_a_tls_send_sends_no_close_notify() {
+    let (got, end) = run::<CloseBetween>();
+    assert_eq!(
+        CLOSED.lock().unwrap().take(),
+        Some(true),
+        "the send was between pieces"
+    );
+    assert!(
+        !got.is_empty() && got.len() < LEN && got == pattern(LEN)[..got.len()],
+        "a prefix of the message: {} bytes",
+        got.len()
+    );
+    assert_eq!(
+        end.expect_err("no close_notify after the prefix").kind(),
+        ErrorKind::UnexpectedEof
+    );
+}

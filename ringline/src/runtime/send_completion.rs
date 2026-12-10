@@ -1849,8 +1849,11 @@ impl Executor {
         // The connection left its place in the worker queue, so the head may
         // now be another connection's send, which nothing else wakes until
         // slots return.
-        if let Some(head) = self.send_completions.head_task()
-            && head != task_id
+        // Woken even when it is the calling task's: another future that task
+        // polled earlier in this pass may own it and has already returned
+        // pending.
+        if self.send_completions.front() != Some(id)
+            && let Some(head) = self.send_completions.head_task()
         {
             let _ = self.wake_task(head);
         }
