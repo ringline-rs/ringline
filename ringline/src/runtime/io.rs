@@ -1446,6 +1446,13 @@ impl ConnCtx {
     /// resolve to it on their first poll; `forward_to_conn` with this
     /// connection as the sink resolves to it on its first poll; and
     /// `ConnStream::poll_write` returns it.
+    ///
+    /// The write half is also shut when a send admitted in pieces is
+    /// cancelled between pieces (see "Cancellation" on
+    /// [`BackpressuredSend`]). The same entry points then fail with
+    /// `BrokenPipe` and the message `write half shut: a split send was
+    /// cancelled after N of M bytes`, whose `raw_os_error()` is `None`. A
+    /// call to this method records no such cancellation.
     pub(crate) fn shutdown_write(&self) {
         try_with_state(|driver, executor| {
             // A split send between pieces needs no guard from here on: every
@@ -2228,7 +2235,9 @@ impl RecvHalf {
     /// anything: `EBUSY` if a forward is already running on this connection,
     /// `EPIPE` if the source or sink slot is already stale or the sink's write
     /// half is shut down ([`SendHalf::shutdown_write`]), and `EPROTOTYPE` if
-    /// the sink is a TLS connection.
+    /// the sink is a TLS connection. A sink whose write half a cancelled split
+    /// send shut gives `BrokenPipe` with the message `shutdown_write`
+    /// describes.
     ///
     /// A sink that fails mid-forward resolves it `Err`. On io_uring a chunk
     /// whose send fails resolves it with that send's error (`ECONNRESET`, for
@@ -3471,6 +3480,13 @@ impl SendHalf {
     /// connection as the sink resolves to it on its first poll; and
     /// `ConnStream::poll_write` returns it.
     ///
+    /// The write half is also shut when a send admitted in pieces is
+    /// cancelled between pieces (see "Cancellation" on
+    /// [`BackpressuredSend`]). The same entry points then fail with
+    /// `BrokenPipe` and the message `write half shut: a split send was
+    /// cancelled after N of M bytes`, whose `raw_os_error()` is `None`. A
+    /// call to this method records no such cancellation.
+    ///
     /// On io_uring the shutdown runs on the worker's io-wq pool, and a close
     /// issued before it finishes waits for it; see
     /// [the `fs` module docs](crate::fs#blocking-file-io-and-connection-closes-io_uring).
@@ -3926,7 +3942,8 @@ enum AdmissionState {
 ///
 /// Dropping while waiting removes the entry and hands the queue to the next
 /// waiter. Dropping a send admitted in pieces after its first piece and
-/// before its last shuts the connection's write half, as for
+/// before its last shuts the connection's write half, and later sends fail
+/// with a `BrokenPipe` that names the bytes queued, as for
 /// [`BackpressuredSend`]. Once it has resolved, the send is queued and its
 /// bytes go out in order with the connection's other sends; dropping the
 /// [`SendCompletion`] only discards the result.
@@ -4877,12 +4894,23 @@ enum BackpressuredState<'a> {
 /// its last leaves the pieces already queued to go out, so the peer receives
 /// a prefix of the message. A later send would follow that prefix, so the
 /// drop shuts the write half as [`SendHalf::shutdown_write`] does: a FIN
-/// follows the queued pieces, a bounded send waiting on the connection fails
-/// with [`BrokenPipe`](io::ErrorKind::BrokenPipe), and later sends fail with
-/// `EPIPE`. A piece that is refused or fails ends the message the same way,
-/// and so does a close made between pieces, by [`SendHalf::close`] or by
-/// dropping the connection's last half: the queued pieces go out, and on TLS no close_notify follows them, so the peer sees the
-/// message truncated.
+/// follows the queued pieces, and a bounded send waiting on the connection
+/// and every later send fail with [`BrokenPipe`](io::ErrorKind::BrokenPipe).
+/// A piece that is refused or fails ends the message the same way, and so
+/// does a close made between pieces, by [`SendHalf::close`] or by dropping
+/// the connection's last half: the queued pieces go out, and on TLS no
+/// close_notify follows them, so the peer sees the message truncated.
+///
+/// The error of a send refused after such a cancellation names it, on both
+/// backends: its message is `write half shut: a split send was cancelled
+/// after N of M bytes`, where N is the bytes of the pieces queued and M the
+/// message's length. Its kind is `BrokenPipe`, and its `raw_os_error()` is
+/// `None`. Every send entry point returns it where it returns `EPIPE` after
+/// [`SendHalf::shutdown_write`]. An explicit `shutdown_write` or
+/// [`SendHalf::abort`] between pieces is not a cancellation: later sends
+/// fail with the plain `EPIPE` or `ConnectionAborted`. Once a close's
+/// `Close` is committed on io_uring, a send is refused with `NotConnected`
+/// as on any closing connection.
 ///
 /// # Errors
 ///
@@ -4891,7 +4919,10 @@ enum BackpressuredState<'a> {
 ///   record; a pool too small for one piece; or a message admitted in pieces
 ///   that is longer than `u32::MAX` bytes.
 /// - [`BrokenPipe`](io::ErrorKind::BrokenPipe) — the write half is shut down,
-///   or was shut down while this send was waiting.
+///   or was shut down while this send was waiting. When a send admitted in
+///   pieces was cancelled between pieces on this connection (see
+///   "Cancellation"), the message is `write half shut: a split send was
+///   cancelled after N of M bytes`.
 /// - [`ConnectionAborted`](io::ErrorKind::ConnectionAborted) — the connection
 ///   was aborted ([`SendHalf::abort`]), or released while waiting or in flight.
 /// - [`NotConnected`](io::ErrorKind::NotConnected) — `close()` was called

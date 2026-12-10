@@ -795,6 +795,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   pieces already queued go out, then a FIN. A close between pieces
   (`close`, or dropping the connection's last half) does the same, and on
   TLS sends no close_notify, so the peer sees the message truncated.
+  After such a cancellation every later send on the connection fails with
+  `BrokenPipe` and the message `write half shut: a split send was
+  cancelled after N of M bytes`, on both backends.
   `shutdown_write` or `abort` between pieces makes later sends fail with
   `EPIPE` or `ConnectionAborted`, as at any other time. `send_admitted` resolves once
   the last piece is queued. A send admitted whole behaves as before.
