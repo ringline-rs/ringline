@@ -2,7 +2,8 @@
 //! A bounded send whose cost is a large share of the send pool is admitted in
 //! pieces (RINGLINE-72): its bytes arrive in order and whole, no other send on
 //! the connection lands between two pieces, a send larger than the pool is
-//! sent, and dropping the send between pieces returns every slot and shuts
+//! sent, a waiting batch made between pieces follows them, and dropping the
+//! send between pieces returns every slot and shuts
 //! the write half, after which every send fails with a `BrokenPipe` that
 //! names the bytes queued.
 //!
@@ -268,6 +269,70 @@ fn no_send_lands_between_the_pieces_of_a_split_send() {
     assert!(
         got == want,
         "got {} bytes, want the whole message then AFTER ({} bytes)",
+        got.len(),
+        want.len()
+    );
+}
+
+// ── A waiting guard-only batch between pieces ───────────────────────────
+
+/// The bytes of the guard-only batch: above `send_zc_threshold` (4096), so
+/// on io_uring it takes no pool slot and would be submitted at once.
+const GUARD_LEN: usize = 8192;
+
+/// Whether the split send was between pieces, whether the batch then waited,
+/// and the results of the split send and the batch.
+type GuardBehind = (bool, bool, std::io::Result<u32>, std::io::Result<u32>);
+static GUARD_BEHIND: Mutex<Option<GuardBehind>> = Mutex::new(None);
+
+struct GuardBatchBehind;
+
+impl AsyncEventHandler for GuardBatchBehind {
+    fn on_accept(&self, mut conn: Connection) -> impl Future<Output = ()> + 'static {
+        async move {
+            if !go(&mut conn).await {
+                return;
+            }
+            let data = pattern(LARGE_LEN);
+            let mut split = pin!(conn.send_backpressured(&data));
+            let pending = poll_once(&mut split).await;
+            let guard = GuardBox::new(VecGuard(vec![b'G'; GUARD_LEN]));
+            let mut batch = pin!(
+                conn.send_parts()
+                    .submit_batch_admitted(vec![SendPart::Guard(guard)])
+            );
+            let batch_waited = poll_once(&mut batch).await;
+            let split_result = split.await;
+            let batch_result = match batch.await {
+                Ok((_n, sent)) => sent.await,
+                Err(refused) => Err(refused.error),
+            };
+            *GUARD_BEHIND.lock().unwrap() =
+                Some((pending, batch_waited, split_result, batch_result));
+            conn.close();
+        }
+    }
+    fn create_for_worker(_id: usize) -> Self {
+        GuardBatchBehind
+    }
+}
+
+/// A guard-only `submit_batch_admitted` made between pieces waits behind the
+/// rest of them, on io_uring too, where such a batch takes no pool slot.
+#[test]
+fn a_guard_only_admitted_batch_between_pieces_waits_behind_them() {
+    let got = run::<GuardBatchBehind>(Duration::from_millis(100));
+    let (pending, batch_waited, split_result, batch_result) =
+        GUARD_BEHIND.lock().unwrap().take().expect("handler ran");
+    assert!(pending, "the split send was between pieces");
+    assert!(batch_waited, "the batch waited");
+    assert_eq!(split_result.expect("split send") as usize, LARGE_LEN);
+    assert_eq!(batch_result.expect("guard-only batch") as usize, GUARD_LEN);
+    let mut want = pattern(LARGE_LEN);
+    want.extend(std::iter::repeat_n(b'G', GUARD_LEN));
+    assert!(
+        got == want,
+        "got {} bytes, want the whole message then the batch ({} bytes)",
         got.len(),
         want.len()
     );

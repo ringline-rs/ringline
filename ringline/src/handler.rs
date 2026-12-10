@@ -442,9 +442,13 @@ impl ConnSendState {
     /// [`ticket_waiting_error`] a pool-taking send gets behind a waiting
     /// bounded send. `None` otherwise.
     pub(crate) fn split_refusal(&self, generation: u32) -> Option<io::Error> {
-        self.split_open
-            .is_some_and(|s| s.generation == generation)
-            .then(ticket_waiting_error)
+        self.split_open_on(generation).then(ticket_waiting_error)
+    }
+
+    /// Whether a split bounded send on the occupant with `generation` is
+    /// between pieces ([`split_open`](Self::split_open)).
+    pub(crate) fn split_open_on(&self, generation: u32) -> bool {
+        self.split_open.is_some_and(|s| s.generation == generation)
     }
 
     /// Clear [`split_open`](Self::split_open) if it names the occupant with

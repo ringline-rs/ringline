@@ -32,7 +32,7 @@ memory_gib = 16
 gpu = false
 payload_timeout = 7200
 inputs = [{ src = "src.tgz", dest = "/home/anvil" }]
-artifacts = ["/home/anvil/verify.log", "/home/anvil/test.out", "/home/anvil/split.out", "/home/anvil/tls-split.out", "/home/anvil/mut-fwd_split.out", "/home/anvil/mut-fwd_split_only.out"]
+artifacts = ["/home/anvil/verify.log", "/home/anvil/test.out", "/home/anvil/split.out", "/home/anvil/tls-split.out", "/home/anvil/mut-fwd_split.out", "/home/anvil/mut-fwd_split_only.out", "/home/anvil/mut-guard_batch_behind.out"]
 upload = true
 payload = '''
 set -uo pipefail
@@ -69,6 +69,7 @@ mutate() {
   cargo clippy --locked --all-targets -- -D warnings; echo "gate_clippy_uring=$?"
   cargo clippy --locked --all-targets --features force-mio -- -D warnings; echo "gate_clippy_mio=$?"
   cargo clippy --locked --all-targets --features tls-buffered -- -D warnings; echo "gate_clippy_tls=$?"
+  cargo clippy --locked --workspace --exclude ringline-bench --all-targets -- -D warnings; echo "gate_clippy_noaccept=$?"
   RINGLINE_STUB_ENGINE=1 cargo clippy --locked -p ringline -- -D warnings; echo "gate_clippy_stub=$?"
   RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps -p ringline; echo "gate_doc=$?"
   cargo test --locked -p ringline > /home/anvil/test.out 2>&1; echo "gate_test_uring=$?"
@@ -136,14 +137,12 @@ mutate() {
   # and `SendBuilder::submit` also refuses such a send behind a waiting
   # bounded send (`ticket_waiting`). Informational; fwd_split disables both.
   mutate fwd_split_only "--test split_send a_forward_installed -- --nocapture" ringline/src/handler.rs \
-    '            .then(ticket_waiting_error)' \
-    '            .then(ticket_waiting_error)
-            .filter(|_| false)'
+    '        self.split_open_on(generation).then(ticket_waiting_error)' \
+    '        self.split_open_on(generation).then(ticket_waiting_error).filter(|_| false)'
   grep 'forward:' /home/anvil/mut-fwd_split_only.out
   mutate fwd_split "--test split_send a_forward_installed -- --nocapture" ringline/src/handler.rs \
-    '            .then(ticket_waiting_error)' \
-    '            .then(ticket_waiting_error)
-            .filter(|_| false)' \
+    '        self.split_open_on(generation).then(ticket_waiting_error)' \
+    '        self.split_open_on(generation).then(ticket_waiting_error).filter(|_| false)' \
     ringline/src/handler.rs \
     '        if self.ctx.core.ticket_waiting && self.takes_pool_slot() {' \
     '        if false {'
@@ -152,6 +151,14 @@ mutate() {
     '        if let Some(e) = self.ctx.core.send_queues[self.conn.index as usize]
             .write_shutdown_refusal(conn_state.write, self.conn.generation)' \
     '        if let Some(e) = write_shutdown_refusal(conn_state.write)'
+  # Fourth review: a guard-only submit_batch_admitted between pieces waits
+  # behind them on io_uring, where it takes no pool slot.
+  mutate guard_batch_behind "--test split_send a_guard_only" ringline/src/runtime/io.rs \
+    '                    if needed == 0
+                        && !driver.send_queues[this.conn_index as usize]
+                            .split_open_on(this.generation)
+                    {' \
+    '                    if needed == 0 {'
 } 2>&1 | tee /home/anvil/verify.log
 '''
 
@@ -160,11 +167,11 @@ uses = "shell"
 [jobs.steps.with]
 run = '''
 fail=0
-for gate in gate_backend gate_fmt gate_clippy_uring gate_clippy_mio gate_clippy_tls gate_clippy_stub gate_doc gate_test_uring gate_test_tls_buffered gate_split_send gate_tls_split_send; do
+for gate in gate_backend gate_fmt gate_clippy_uring gate_clippy_mio gate_clippy_tls gate_clippy_noaccept gate_clippy_stub gate_doc gate_test_uring gate_test_tls_buffered gate_split_send gate_tls_split_send; do
   if grep -q "^${gate}=0" verify.log; then echo "ok   ${gate}"; else echo "FAIL ${gate}: $(grep -oE "^${gate}=.*" verify.log | head -1)"; fail=1; fi
 done
 # A mutation must turn the tests red: a non-zero exit code.
-for m in no_split no_split_refusal drop_no_truncate close_no_shut shutdown_keeps_split abort_keeps_split name_ignored shutdown_records fwd_split fwd_named; do
+for m in no_split no_split_refusal drop_no_truncate close_no_shut shutdown_keeps_split abort_keeps_split name_ignored shutdown_records fwd_split fwd_named guard_batch_behind; do
   rc=$(grep -oE "^mutation_${m}=.*" verify.log | head -1 | cut -d= -f2)
   if [ -n "$rc" ] && [ "$rc" != "0" ] && [ "$rc" != "anchor" ]; then echo "ok   mutation_${m} (rc=$rc)"; else echo "FAIL mutation_${m}: rc=$rc"; fail=1; fi
 done

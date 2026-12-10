@@ -4448,7 +4448,10 @@ pub type BatchAdmitted<'a> = Result<(usize, SendCompletion), BatchRefused<'a>>;
 ///
 /// - On io_uring, a plaintext batch with copy parts waits for one slot,
 ///   since its copy parts may not exceed one slot together. A batch of
-///   guards alone joins no FIFO and is submitted on its first poll.
+///   guards alone joins no FIFO and is submitted on its first poll, except
+///   while a split send on the connection is between pieces (see
+///   [`BackpressuredSend`]): then it waits in the FIFO, taking no slot,
+///   behind the rest of the pieces.
 /// - On io_uring, a TLS batch is copied and encrypted, and waits for the
 ///   ciphertext bound of its total length, as `send_admitted` does.
 /// - On mio the batch is copied, and waits for its total length, as
@@ -4484,6 +4487,8 @@ pub type BatchAdmitted<'a> = Result<(usize, SendCompletion), BatchRefused<'a>>;
 ///
 /// On a plaintext io_uring connection a batch of guards alone joins no FIFO,
 /// so it can be sent before an earlier waiting send on the same connection.
+/// A split send between pieces is the exception: the batch waits behind its
+/// remaining pieces, so its bytes follow the whole message, on both backends.
 /// If it is shorter than `send_zc_threshold` and fits one slot, it is copied
 /// into a free pool slot when there is one.
 ///
@@ -4709,9 +4714,16 @@ impl<'a> Future for BatchAdmission<'a> {
                         Ok(n) => n,
                         Err(e) => return this.refuse(e),
                     };
-                    if needed == 0 {
-                        // Guards alone take no pool slot: submit now, as
-                        // `submit_batch` does.
+                    // Guards alone take no pool slot: submit now, as
+                    // `submit_batch` does, unless a split send on the
+                    // connection is between pieces. Then the batch waits in
+                    // the FIFO with no slots to take, behind the rest of the
+                    // pieces (`enqueue_next_send_piece`), as a batch that
+                    // takes slots does.
+                    if needed == 0
+                        && !driver.send_queues[this.conn_index as usize]
+                            .split_open_on(this.generation)
+                    {
                         let id = executor.register_send(this.conn_index);
                         let unwinding = WithdrawUnlessDisarmed(Some(id));
                         let done = this.submit(driver, executor, id, false, None);
