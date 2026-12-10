@@ -3228,9 +3228,10 @@ impl SendHalf {
     /// and closes the descriptor, one round trip through the ring; a full
     /// submission queue delays the install and does not fail it. On mio the
     /// worker's backend reads the option when the future is first polled,
-    /// and the future resolves in the worker's next pass. If an earlier
-    /// `send_buffer_size` or [`set_max_pacing_rate`](Self::set_max_pacing_rate)
-    /// on the connection was dropped while its operation was in flight, a
+    /// and the future resolves in the worker's next pass. On mio, if an
+    /// earlier `send_buffer_size` or
+    /// [`set_max_pacing_rate`](Self::set_max_pacing_rate) on the connection
+    /// was dropped while its operation was in flight, a
     /// future for the same request takes that operation's result, and one
     /// for a different request waits for that operation to complete first.
     ///
