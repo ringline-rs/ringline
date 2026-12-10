@@ -3809,6 +3809,11 @@ enum AdmissionState {
 /// send is admitted and queued on the connection, with a [`SendCompletion`]
 /// that resolves when the send settles.
 ///
+/// A send large enough to be admitted in pieces (see "Large messages" on
+/// [`BackpressuredSend`]) resolves once its last piece is admitted and
+/// queued. Its `SendCompletion` resolves when the last piece settles and
+/// reports the whole length.
+///
 /// # Admission
 ///
 /// As for [`BackpressuredSend`]: nothing happens until the first poll, the
@@ -3824,14 +3829,16 @@ enum AdmissionState {
 /// # Cancellation
 ///
 /// Dropping while waiting removes the entry and hands the queue to the next
-/// waiter. Once it has resolved, the send is queued and its bytes go out in
-/// order with the connection's other sends; dropping the [`SendCompletion`]
-/// only discards the result.
+/// waiter. Dropping a send admitted in pieces after its first piece and
+/// before its last shuts the connection's write half, as for
+/// [`BackpressuredSend`]. Once it has resolved, the send is queued and its
+/// bytes go out in order with the connection's other sends; dropping the
+/// [`SendCompletion`] only discards the result.
 ///
 /// # Errors
 ///
 /// The refusals of [`BackpressuredSend`] that come before submission:
-/// `InvalidInput` for a message that can never fit the pool, `BrokenPipe`
+/// `InvalidInput` for a message that can never be admitted, `BrokenPipe`
 /// for a write half that is shut down, `ConnectionAborted` for a connection
 /// that was aborted ([`SendHalf::abort`]) or released while waiting,
 /// `NotConnected` for a send waiting when [`SendHalf::close`] is called, for
@@ -4707,31 +4714,44 @@ enum BackpressuredState<'a> {
 /// on the worker behind it. Poll or drop the future promptly; dropping it
 /// hands the head to the next waiter.
 ///
-/// A message that could never fit the pool — even empty — is rejected with
-/// [`io::ErrorKind::InvalidInput`] before it joins the queue, because no
-/// amount of waiting would help. On a TLS connection the cost is the
-/// *ciphertext* bound, which is larger than `data.len()`.
+/// On a TLS connection the cost is the *ciphertext* bound, which is larger
+/// than `data.len()`.
 ///
 /// # Large messages
 ///
-/// The whole cost is reserved at admission, before any of the message is
-/// sent, and slots return only as its bytes are sent (with
-/// [`tls_send_zc_threshold`](crate::ConfigBuilder::tls_send_zc_threshold),
-/// once the peer has acknowledged them). So a message whose cost is a large
-/// share of the pool admits few sends at a time on the worker, and the others
-/// wait even while the worker has nothing to do. Measured with 16 MiB TLS
-/// replies (about 1026 slots each) on io_uring with a 2048-slot pool, 4 workers and 128
-/// connections with one request in flight each: 99.5% of replies waited, for
-/// 765 ms on average, and the workers were 1.9 of 4 cores busy. Two ways out
-/// were measured there. An 8192-slot pool served 67% more requests per
-/// second. Sending each reply as pieces of about 1 MiB through
-/// [`send_admitted`](SendHalf::send_admitted), starting each piece once the
-/// one before it resolves and awaiting the completions after the last,
-/// served 59% more with no more memory, and used 13% more cycles per request
-/// than the larger pool, since more TLS runs then reached
+/// A message whose cost is more than the pool's slots, or more than both a
+/// quarter of them and 32 slots, is admitted in pieces: each piece costs at
+/// most a sixteenth of the pool's slots, waits in the FIFO as a send of its
+/// own, and is queued on the connection once admitted. The next piece then
+/// takes a place at the back of the FIFO, so other connections' sends
+/// waiting ahead of it are admitted between two pieces of a large message,
+/// and a large message waits for a sixteenth of the pool at a time rather
+/// than for its whole cost. A message larger than the whole pool is sent
+/// this way. The future resolves when the last piece settles. The
+/// `ringline/send_admission` counters count each piece as an admission.
+///
+/// A message's bytes are never interleaved with another send on the
+/// connection. While a message is between pieces, a second bounded send on
+/// the connection ([`send_backpressured`](SendHalf::send_backpressured),
+/// [`send_admitted`](SendHalf::send_admitted),
+/// [`submit_batch_admitted`](AsyncSendBuilder::submit_batch_admitted)) waits
+/// behind the rest of its pieces, and a non-waiting send
+/// ([`send`](SendHalf::send), [`send_parts`](SendHalf::send_parts),
+/// `forward_recv_buf`, [`ConnStream`](crate::ConnStream) writes, and
+/// `forward_to_conn` into the connection) is refused with
+/// [`io::ErrorKind::Other`], the refusal it gets behind any waiting bounded
+/// send.
+///
+/// The reason is measured. With 16 MiB TLS replies (about 1026 slots each)
+/// on io_uring with a 2048-slot pool, 4 workers and 128 connections with one
+/// request in flight each, admitting each reply whole left 99.5% of replies
+/// waiting, for 765 ms on average, with the workers 1.9 of 4 cores busy; at
+/// the default 1024-slot pool such a reply could not be admitted at all.
+/// Sending each reply as pieces of about 1 MiB from the application served
+/// 59% more requests per second, and used 13% more cycles per request than
+/// an 8192-slot pool, since more TLS runs then reached
 /// [`tls_send_zc_pool_limit`](crate::ConfigBuilder::tls_send_zc_pool_limit)
-/// and were copied. Pieces keep their order on the connection only while
-/// nothing else sends on it between them.
+/// and were copied.
 ///
 /// It is [`SendHalf::send_admitted`] followed by awaiting the
 /// [`SendCompletion`] the admission resolves to: use `send_admitted` to time
@@ -4744,10 +4764,20 @@ enum BackpressuredState<'a> {
 /// may not have reached the wire, exactly as for any cancelled write. The
 /// future never submits twice.
 ///
+/// Dropping a message admitted in pieces after its first piece and before
+/// its last leaves the pieces already queued to go out, so the peer receives
+/// a prefix of the message. A later send would follow that prefix, so the
+/// drop shuts the write half as [`SendHalf::shutdown_write`] does: a FIN
+/// follows the queued pieces, a bounded send waiting on the connection fails
+/// with [`BrokenPipe`](io::ErrorKind::BrokenPipe), and later sends fail with
+/// `EPIPE`. A piece that is refused or fails ends the message the same way.
+///
 /// # Errors
 ///
 /// - [`InvalidInput`](io::ErrorKind::InvalidInput) — the message can never
-///   fit this connection's send pool.
+///   be admitted: on a TLS connection, a slot too small to hold one whole
+///   record; a pool too small for one piece; or a message admitted in pieces
+///   that is longer than `u32::MAX` bytes.
 /// - [`BrokenPipe`](io::ErrorKind::BrokenPipe) — the write half is shut down,
 ///   or was shut down while this send was waiting.
 /// - [`ConnectionAborted`](io::ErrorKind::ConnectionAborted) — the connection

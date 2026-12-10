@@ -730,6 +730,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- A bounded send (`send_backpressured`, `send_admitted`) whose send-pool
+  cost is more than the pool's slots, or more than both a quarter of them
+  and 32 slots, is admitted in pieces of at most a sixteenth of the pool,
+  each taking a new place at the back of the worker's admission queue.
+  Before, the whole cost was reserved at once, so a few large sends held
+  the pool while the worker idled: with 16 MiB TLS replies on a 2048-slot
+  pool, 99.5% of replies waited 765 ms on average with the workers 1.9 of
+  4 cores busy. A bounded send larger than the whole pool is now sent
+  instead of refused with `InvalidInput`. While such a send is between
+  pieces, a non-waiting send on its connection (`send`, `send_parts`,
+  `forward_recv_buf`, `ConnStream` writes, `forward_to_conn` into it) is
+  refused with `ErrorKind::Other`, a guard-only `send_parts` included,
+  and a second bounded send waits behind the rest of the pieces.
+  Dropping it between pieces shuts the connection's write half: the
+  pieces already queued go out, then a FIN. `send_admitted` resolves once
+  the last piece is queued. A send admitted whole behaves as before.
+
 - **Breaking:** `bind_unix` and `connect_unix` refuse a path containing a
   NUL byte at any position, with `InvalidInput`, as std's
   `UnixListener::bind` does. Before, a path such as `foo\0bar` bound or

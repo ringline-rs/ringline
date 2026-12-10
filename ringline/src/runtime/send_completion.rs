@@ -3797,7 +3797,11 @@ mod tests {
             "behind the sealed ticket, ahead of the later send"
         );
         assert_eq!(q.waiting_live, 2, "one live entry for each connection");
-        assert_eq!(q.front(), Some(b1), "B, waiting before the piece, is the head");
+        assert_eq!(
+            q.front(),
+            Some(b1),
+            "B, waiting before the piece, is the head"
+        );
         assert!(q.turn(b1, 8));
         q.mark_submitted(b1);
         assert_eq!(q.front(), Some(sealed), "then A, sealed output first");
