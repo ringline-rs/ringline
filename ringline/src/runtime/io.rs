@@ -3250,7 +3250,10 @@ impl SendHalf {
     /// Cap the rate at which the kernel sends this connection's data, in
     /// bytes per second (`SO_MAX_PACING_RATE`, `setsockopt` at `SOL_SOCKET`
     /// with a 64-bit value). `u64::MAX` removes the cap; it is the value a
-    /// socket reports before any rate is set. tc-fq(8): the fq qdisc
+    /// socket reports before any rate is set. On Linux 6.12 a rate above
+    /// `u32::MAX` reads back unchanged, and setting `u64::MAX` restores the
+    /// value of a fresh socket (SystemsLab experiment
+    /// 01a25e19-bd8c-71cb-f04a-1b7c3c2365bb). tc-fq(8): the fq qdisc
     /// enforces the rate by spacing the flow's packets, and a qdisc
     /// `maxrate` below it takes precedence. From Linux 4.20 TCP sets each
     /// packet's departure time itself (tc-fq(8)). A server that sends

@@ -296,7 +296,8 @@ pub(crate) enum Op<F> {
     /// The portable driver submits it only on Linux, for
     /// `SO_MAX_PACING_RATE`. Like `SockOpt`, on neither side of contract 3,
     /// and a descriptor has at most one `SockOpt` or `SetSockOpt` in flight.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    // Only the portable driver builds it, and only on Linux.
+    #[cfg_attr(any(not(target_os = "linux"), has_io_uring), allow(dead_code))]
     SetSockOpt {
         fd: F,
         level: i32,
