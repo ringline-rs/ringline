@@ -2591,7 +2591,7 @@ impl Driver {
         // A split bounded send between pieces: shut the write half first, so
         // no close_notify follows the queued prefix of its message.
         let generation = self.connections.generation(conn_index);
-        if self.send_queues[conn_index as usize].take_split_open(generation) {
+        if self.send_queues[conn_index as usize].truncate_split_open(generation) {
             crate::driver_ops::DriverOps::shutdown_write(
                 &mut self.make_ctx(),
                 crate::handler::ConnId::new(conn_index, generation),

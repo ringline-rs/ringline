@@ -548,7 +548,9 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
         if let Some(e) = self.core.send_queues[conn.index as usize].closing_refusal() {
             return Err(e);
         }
-        if let Some(e) = crate::handler::write_shutdown_refusal(conn_state.write) {
+        if let Some(e) = self.core.send_queues[conn.index as usize]
+            .write_shutdown_refusal(conn_state.write, conn.generation)
+        {
             return Err(e);
         }
         // As the io_uring `send`: a record queued after the close_notify
@@ -655,7 +657,9 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
         if let Some(e) = self.core.send_queues[conn.index as usize].closing_refusal() {
             return Err(e);
         }
-        if let Some(e) = crate::handler::write_shutdown_refusal(conn_state.write) {
+        if let Some(e) = self.core.send_queues[conn.index as usize]
+            .write_shutdown_refusal(conn_state.write, conn.generation)
+        {
             return Err(e);
         }
         if self.backend_conns[conn.index as usize].close_notify_queued {
@@ -799,8 +803,8 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
         }
         // A split bounded send between pieces: shut the write half first, so
         // no close_notify follows the queued prefix of its message
-        // (`ConnSendState::take_split_open`).
-        if self.core.send_queues[conn.index as usize].take_split_open(conn.generation) {
+        // (`ConnSendState::truncate_split_open`).
+        if self.core.send_queues[conn.index as usize].truncate_split_open(conn.generation) {
             self.shutdown_write(conn);
         }
         if let Some(cs) = self.core.connections.get_mut(conn.index) {

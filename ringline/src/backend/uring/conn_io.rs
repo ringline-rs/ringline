@@ -56,23 +56,26 @@ impl ConnCtx {
         len: usize,
     ) -> ForwardFuture<'a> {
         let refusal = try_with_state(|driver, _| {
+            let errno = io::Error::from_raw_os_error;
             let refusal = if driver.connections.generation(self.conn_index) != self.generation {
-                Some(libc::EPIPE)
+                Some(errno(libc::EPIPE))
             } else if driver
                 .connections
                 .get(self.conn_index)
                 .is_some_and(|c| c.direct_forwarding)
             {
-                Some(libc::EBUSY)
-            } else if driver.connections.generation(sink_index) != sink_generation
-                || driver
-                    .connections
-                    .get(sink_index)
-                    .is_some_and(|c| c.write != crate::connection::WriteHalf::Open)
-            {
-                Some(libc::EPIPE)
+                Some(errno(libc::EBUSY))
+            } else if driver.connections.generation(sink_index) != sink_generation {
+                Some(errno(libc::EPIPE))
+            } else if let Some(e) = driver.connections.get(sink_index).and_then(|c| {
+                driver.send_queues[sink_index as usize]
+                    .write_shutdown_refusal(c.write, sink_generation)
+            }) {
+                // A shut sink: `EPIPE`, or the message of a cancelled split
+                // send (`ConnSendState::write_shutdown_refusal`).
+                Some(e)
             } else if driver.tls_table.as_ref().is_some_and(|t| t.has(sink_index)) {
-                Some(libc::EPROTOTYPE)
+                Some(errno(libc::EPROTOTYPE))
             } else {
                 None
             };
@@ -83,12 +86,13 @@ impl ConnCtx {
             }
             refusal
         })
-        .unwrap_or(Some(libc::EPIPE));
+        .unwrap_or_else(|| Some(io::Error::from_raw_os_error(libc::EPIPE)));
+        let installed = refusal.is_none();
         ForwardFuture {
             conn_index: self.conn_index,
             generation: self.generation,
             refused: refusal,
-            direct: refusal.is_none().then_some(DirectForward {
+            direct: installed.then_some(DirectForward {
                 sink_index,
                 sink_generation,
                 len: len as u64,
@@ -291,8 +295,9 @@ pub struct ForwardFuture<'a> {
     generation: u32,
     /// Set when the forward could not be installed at all — a forward already
     /// running (`EBUSY`), a stale source or sink slot (`EPIPE`), or a TLS sink
-    /// (`EPROTOTYPE`). Reported on the first poll; nothing was mutated.
-    refused: Option<i32>,
+    /// (`EPROTOTYPE`), or a shut sink (`EPIPE`, or a cancelled split send's
+    /// message). Reported on the first poll; nothing was mutated.
+    refused: Option<io::Error>,
     /// The running forward; `None` once it resolved or if it was refused.
     direct: Option<DirectForward>,
     /// Ties the future to the source and sink the caller borrowed.
@@ -486,11 +491,11 @@ impl Future for ForwardFuture<'_> {
         let me = self.get_mut();
         let Some(direct) = me.direct.as_mut() else {
             // Refused at the call, or polled again after resolving.
-            let errno = me.refused.unwrap_or(libc::EPIPE);
-            return Poll::Ready(Err(ForwardError::new(
-                0,
-                io::Error::from_raw_os_error(errno),
-            )));
+            let e = me
+                .refused
+                .take()
+                .unwrap_or_else(|| io::Error::from_raw_os_error(libc::EPIPE));
+            return Poll::Ready(Err(ForwardError::new(0, e)));
         };
         let poll = direct.poll(me.conn_index, me.generation, cx);
         if poll.is_ready() {

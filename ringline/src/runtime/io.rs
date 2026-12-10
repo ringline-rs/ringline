@@ -1515,7 +1515,7 @@ impl ConnCtx {
             return;
         }
         // A split bounded send between pieces: `close_graceful` shuts the
-        // write half first (`ConnSendState::take_split_open`).
+        // write half first (`ConnSendState::truncate_split_open`).
         // A bounded send still waiting on the connection could only be sent
         // ahead of the close: it fails now
         // (`docs/send-pool-partition-design.md`, "Teardown and parking").
@@ -3731,7 +3731,7 @@ fn writable_refusal(
             }),
         );
     }
-    if let Some(e) = crate::handler::write_shutdown_refusal(conn.write) {
+    if let Some(e) = state.write_shutdown_refusal(conn.write, generation) {
         return Some(e);
     }
     None
@@ -4064,11 +4064,10 @@ impl Future for Admission<'_> {
                     // of a shared FIFO delays every other connection on this
                     // worker. Every send entry point refuses here, or at its
                     // `DriverCtx` check (`write_shutdown_refusal`).
-                    if let Some(e) = driver
-                        .connections
-                        .get(this.conn_index)
-                        .and_then(|c| crate::handler::write_shutdown_refusal(c.write))
-                    {
+                    if let Some(e) = driver.connections.get(this.conn_index).and_then(|c| {
+                        driver.send_queues[this.conn_index as usize]
+                            .write_shutdown_refusal(c.write, this.generation)
+                    }) {
                         return this.finish(Err(e));
                     }
                     // Likewise a TLS connection whose close_notify is queued:
@@ -4236,7 +4235,12 @@ impl Admission<'_> {
             // it abandons the id, and its completion frees it), and no send
             // may land on the connection before the next piece.
             drop(sent);
-            driver.send_queues[self.conn_index as usize].split_open = Some(self.generation);
+            driver.send_queues[self.conn_index as usize].split_open =
+                Some(crate::handler::SplitProgress {
+                    generation: self.generation,
+                    queued: piece_end as u32,
+                    total: self.data.len() as u32,
+                });
             self.offset = piece_end;
             self.waited_since = 0;
             let needed = {
@@ -4268,9 +4272,13 @@ impl Admission<'_> {
 /// End a split send that stops between pieces (dropped, refused or failed
 /// after a piece was queued). The peer has a prefix of the message, and a
 /// later send would follow it, so the write half is shut as
-/// [`SendHalf::shutdown_write`] does: a FIN follows the queued pieces, a
-/// bounded send waiting on the connection fails with `BrokenPipe`, and later
-/// sends fail with `EPIPE`. Nothing for a connection whose slot was reused.
+/// [`SendHalf::shutdown_write`] does: a FIN follows the queued pieces, and a
+/// bounded send waiting on the connection fails with `BrokenPipe`. When the
+/// split send was still open (no `shutdown_write`, `abort` or close took it
+/// first), its progress is recorded and every later send fails with a
+/// `BrokenPipe` whose message names it (`ConnSendState::split_truncated`);
+/// otherwise later sends get that path's own refusal. Nothing for a
+/// connection whose slot was reused.
 fn end_split_truncated(
     driver: &mut ActiveDriver,
     executor: &mut Executor,
@@ -4281,17 +4289,16 @@ fn end_split_truncated(
         return;
     }
     let state = &mut driver.send_queues[conn_index as usize];
-    if state.split_open == Some(generation) {
-        state.split_open = None;
-    }
+    state.truncate_split_open(generation);
+    let msg = match state.split_truncated {
+        Some(s) if s.generation == generation => {
+            crate::handler::split_truncated_error(s).to_string()
+        }
+        _ => "a split send on this connection stopped between pieces".to_string(),
+    };
     let mut ctx = driver.make_ctx();
     ctx.shutdown_write(ConnId::new(conn_index, generation));
-    executor.fail_waiting_bounded_sends(
-        conn_index,
-        generation,
-        io::ErrorKind::BrokenPipe,
-        "a split send on this connection stopped between pieces",
-    );
+    executor.fail_waiting_bounded_sends(conn_index, generation, io::ErrorKind::BrokenPipe, &msg);
 }
 
 impl Admission<'_> {
@@ -4665,11 +4672,10 @@ impl<'a> Future for BatchAdmission<'a> {
                     {
                         return this.refuse(e);
                     }
-                    if let Some(e) = driver
-                        .connections
-                        .get(this.conn_index)
-                        .and_then(|c| crate::handler::write_shutdown_refusal(c.write))
-                    {
+                    if let Some(e) = driver.connections.get(this.conn_index).and_then(|c| {
+                        driver.send_queues[this.conn_index as usize]
+                            .write_shutdown_refusal(c.write, this.generation)
+                    }) {
                         return this.refuse(e);
                     }
                     if driver.close_notify_queued(this.conn_index) {

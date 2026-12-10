@@ -40,12 +40,11 @@ impl ConnCtx {
             }
             // A sink whose write half is shut down refuses every send, a
             // forward's included, as on io_uring.
-            if driver
-                .connections
-                .get(sink_index)
-                .is_some_and(|c| c.write != crate::connection::WriteHalf::Open)
-            {
-                return Err(io::Error::from_raw_os_error(libc::EPIPE));
+            if let Some(e) = driver.connections.get(sink_index).and_then(|c| {
+                driver.send_queues[sink_index as usize]
+                    .write_shutdown_refusal(c.write, sink_generation)
+            }) {
+                return Err(e);
             }
             // Returned, not asserted: `EBUSY` is a documented error of this
             // function, and a `debug_assert` here made that documented path

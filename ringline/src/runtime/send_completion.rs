@@ -1705,7 +1705,7 @@ impl SendCompletions {
         conn_index: u32,
         generation: u32,
         kind: io::ErrorKind,
-        msg: &'static str,
+        msg: &str,
     ) -> Vec<u32> {
         let mut wakes = Vec::new();
         let old_head = self.front();
@@ -2129,7 +2129,7 @@ impl Executor {
         conn_index: u32,
         generation: u32,
         kind: io::ErrorKind,
-        msg: &'static str,
+        msg: &str,
     ) {
         for task_id in self
             .send_completions

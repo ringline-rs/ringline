@@ -203,13 +203,20 @@ pub(crate) struct ConnSendState {
     /// sends are submitted and no close_notify is queued. Cleared by `reset_send_state`
     /// at slot reactivation (io_uring) and by `finish_close` (mio).
     pub aborted: bool,
-    /// The generation of the occupant on which a split bounded send is
-    /// between pieces (`Admission`, RINGLINE-72), or `None`. While it names
-    /// the current occupant, a non-waiting send is refused
+    /// The split bounded send between pieces on this slot (`Admission`,
+    /// RINGLINE-72), or `None`. While it names the current occupant's
+    /// generation, a non-waiting send is refused
     /// ([`split_refusal`](Self::split_refusal)), so that no send lands between
     /// two pieces. Holding the generation lets a later occupant of the slot
     /// ignore it without a reset.
-    pub split_open: Option<u32>,
+    pub split_open: Option<SplitProgress>,
+    /// The split bounded send whose cancellation between pieces shut the
+    /// write half ([`truncate_split_open`](Self::truncate_split_open)), or
+    /// `None`. While it names the current occupant's generation, the `EPIPE`
+    /// every later send gets names its byte counts
+    /// ([`write_shutdown_refusal`](Self::write_shutdown_refusal)). An
+    /// explicit `shutdown_write` or `abort` does not set it.
+    pub split_truncated: Option<SplitProgress>,
     /// The state of the disconnect `abort` submits on a TCP connection.
     /// io_uring only.
     #[cfg(has_io_uring)]
@@ -388,6 +395,7 @@ impl ConnSendState {
             sealed: None,
             aborted: false,
             split_open: None,
+            split_truncated: None,
             #[cfg(has_io_uring)]
             disconnect: Disconnect::None,
             writable_task: None,
@@ -434,21 +442,79 @@ impl ConnSendState {
     /// [`ticket_waiting_error`] a pool-taking send gets behind a waiting
     /// bounded send. `None` otherwise.
     pub(crate) fn split_refusal(&self, generation: u32) -> Option<io::Error> {
-        (self.split_open == Some(generation)).then(ticket_waiting_error)
+        self.split_open
+            .is_some_and(|s| s.generation == generation)
+            .then(ticket_waiting_error)
     }
 
     /// Clear [`split_open`](Self::split_open) if it names the occupant with
-    /// `generation`, and say whether it did. A close calls it before its
-    /// close_notify could be queued: a `true` means a prefix of a split
-    /// message is queued, so the close shuts the write half first and the
-    /// peer sees the message as truncated, not as ended cleanly.
+    /// `generation`, and say whether it did. For an explicit `shutdown_write`
+    /// or `abort`, whose later refusals keep their plain messages; a
+    /// cancellation calls [`truncate_split_open`](Self::truncate_split_open).
     pub(crate) fn take_split_open(&mut self, generation: u32) -> bool {
-        let open = self.split_open == Some(generation);
+        let open = self.split_open.is_some_and(|s| s.generation == generation);
         if open {
             self.split_open = None;
         }
         open
     }
+
+    /// As [`take_split_open`](Self::take_split_open), and record the split
+    /// send's progress in [`split_truncated`](Self::split_truncated) when it
+    /// was open. Called when a split send is cancelled between pieces (its
+    /// future dropped, or a close) before the write half is shut: a `true`
+    /// means a prefix of the message is queued, so the caller shuts the write
+    /// half and the peer sees the message as truncated, not as ended cleanly.
+    pub(crate) fn truncate_split_open(&mut self, generation: u32) -> bool {
+        match self.split_open {
+            Some(s) if s.generation == generation => {
+                self.split_open = None;
+                self.split_truncated = Some(s);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The refusal of a send made after the write half is shut, on the
+    /// occupant with `generation`: `EPIPE` as [`write_shutdown_refusal`]
+    /// gives it, or, when a cancelled split send shut it
+    /// ([`split_truncated`](Self::split_truncated)), a `BrokenPipe` whose
+    /// message names the bytes queued and the message's length
+    /// ([`split_truncated_error`]). `None` while the write half is open.
+    pub(crate) fn write_shutdown_refusal(
+        &self,
+        write: crate::connection::WriteHalf,
+        generation: u32,
+    ) -> Option<io::Error> {
+        let e = write_shutdown_refusal(write)?;
+        match self.split_truncated {
+            Some(s) if s.generation == generation => Some(split_truncated_error(s)),
+            _ => Some(e),
+        }
+    }
+}
+
+/// How far a split bounded send got: the occupant it was on, the bytes of
+/// the pieces queued, and the message's length.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SplitProgress {
+    pub generation: u32,
+    pub queued: u32,
+    pub total: u32,
+}
+
+/// The `BrokenPipe` of a send refused because a split send cancelled between
+/// pieces shut the write half. The kind is the one the plain `EPIPE` has;
+/// `raw_os_error()` is `None`, since the message is ringline's.
+pub(crate) fn split_truncated_error(s: SplitProgress) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::BrokenPipe,
+        format!(
+            "write half shut: a split send was cancelled after {} of {} bytes",
+            s.queued, s.total
+        ),
+    )
 }
 
 /// The refusal of a send made after `shutdown_write`: the FIN is queued or
@@ -939,7 +1005,9 @@ impl<'b, 'a> SendBuilder<'b, 'a> {
         if let Some(e) = self.ctx.core.send_queues[self.conn.index as usize].closing_refusal() {
             return Err(e);
         }
-        if let Some(e) = write_shutdown_refusal(conn_state.write) {
+        if let Some(e) = self.ctx.core.send_queues[self.conn.index as usize]
+            .write_shutdown_refusal(conn_state.write, self.conn.generation)
+        {
             return Err(e);
         }
 

@@ -3,7 +3,8 @@
 //! pieces (RINGLINE-72): its bytes arrive in order and whole, no other send on
 //! the connection lands between two pieces, a send larger than the pool is
 //! sent, and dropping the send between pieces returns every slot and shuts
-//! the write half.
+//! the write half, after which every send fails with a `BrokenPipe` that
+//! names the bytes queued.
 //!
 //! The pool is 64 slots of 4096 bytes. A plaintext send of more than 32
 //! slots (128 KiB) is split, into pieces of 64 / 16 = 4 slots (16 KiB).
@@ -274,9 +275,48 @@ fn no_send_lands_between_the_pieces_of_a_split_send() {
 
 // ── Dropped between pieces ──────────────────────────────────────────────
 
-/// Whether the send was between pieces, the kind of the send made after the
-/// drop, and whether every slot came back.
-static DROPPED: Mutex<Option<(bool, Option<ErrorKind>, bool)>> = Mutex::new(None);
+/// The bytes the first poll of a split send larger than the pool queues: the
+/// pieces that fit the pool, 64 / 4 of them.
+const DROPPED_PREFIX: usize = (SLOTS as usize / 4) * PIECE;
+
+/// What every send after the drop is refused with: the kind of the plain
+/// `EPIPE`, and a message naming the bytes queued and the message's length.
+fn truncated_message() -> String {
+    format!(
+        "write half shut: a split send was cancelled after {DROPPED_PREFIX} of {LARGE_LEN} bytes"
+    )
+}
+
+/// An entry point's refusal: its name, kind and message.
+type Refusal = (&'static str, ErrorKind, String);
+
+fn refusal(name: &'static str, e: std::io::Error) -> Refusal {
+    (name, e.kind(), e.to_string())
+}
+
+/// Start a split send larger than the pool, poll it once and drop it between
+/// pieces; report whether it was pending.
+async fn drop_between_pieces(conn: &mut Connection) -> bool {
+    let data = pattern(LARGE_LEN);
+    let mut split = pin!(conn.send_backpressured(&data));
+    poll_once(&mut split).await
+}
+
+/// Wait until every pool slot is free again; false after 10 s.
+async fn slots_returned() -> bool {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(10) {
+        if ringline::send_admission_counters().main_free == u64::from(SLOTS) {
+            return true;
+        }
+        ringline::sleep(Duration::from_millis(2)).await;
+    }
+    false
+}
+
+/// Whether the send was between pieces, the refusals of the sends made
+/// after the drop, and whether every slot came back.
+static DROPPED: Mutex<Option<(bool, Vec<Refusal>, bool)>> = Mutex::new(None);
 
 struct Dropped;
 
@@ -286,25 +326,51 @@ impl AsyncEventHandler for Dropped {
             if !go(&mut conn).await {
                 return;
             }
-            let data = pattern(LARGE_LEN);
-            let pending = {
-                let mut split = pin!(conn.send_backpressured(&data));
-                poll_once(&mut split).await
+            let pending = drop_between_pieces(&mut conn).await;
+            let mut refused = Vec::new();
+            let mut push = |name, r: std::io::Result<_>| {
+                if let Err(e) = r {
+                    refused.push(refusal(name, e));
+                }
             };
-            let after = conn.send(b"LATE").err().map(|e| e.kind());
+            push("send", conn.send(b"LATE").map(|_| ()));
+            push(
+                "forward_recv_buf",
+                conn.forward_recv_buf(b"LATE").map(|_| ()),
+            );
+            push(
+                "submit_batch",
+                conn.send_parts()
+                    .submit_batch(vec![SendPart::Copy(b"LATE")])
+                    .map(|_| ()),
+            );
+            push(
+                "build",
+                conn.send_parts()
+                    .build(|b| b.copy(b"LATE").submit())
+                    .map(|_| ()),
+            );
+            push(
+                "send_backpressured",
+                conn.send_backpressured(b"LATE").await.map(|_| ()),
+            );
+            push(
+                "send_admitted",
+                conn.send_admitted(b"LATE").await.map(|_| ()),
+            );
             // The queued pieces go out as the client reads; then every slot
             // is free.
-            let start = Instant::now();
-            let mut returned = false;
-            while start.elapsed() < Duration::from_secs(10) {
-                if ringline::send_admission_counters().main_free == u64::from(SLOTS) {
-                    returned = true;
-                    break;
-                }
-                ringline::sleep(Duration::from_millis(2)).await;
-            }
-            *DROPPED.lock().unwrap() = Some((pending, after, returned));
-            conn.close();
+            let returned = slots_returned().await;
+            let (mut tx, mut rx) = conn.split();
+            push(
+                "forward_to_conn",
+                rx.forward_to_conn(&mut tx, 1)
+                    .await
+                    .map(|_| ())
+                    .map_err(std::io::Error::from),
+            );
+            *DROPPED.lock().unwrap() = Some((pending, refused, returned));
+            tx.close();
         }
     }
     fn create_for_worker(_id: usize) -> Self {
@@ -315,21 +381,72 @@ impl AsyncEventHandler for Dropped {
 #[test]
 fn dropping_a_split_send_between_pieces_returns_its_slots_and_shuts_the_write_half() {
     let got = run::<Dropped>(Duration::from_millis(100));
-    let (pending, after, returned) = DROPPED.lock().unwrap().take().expect("handler ran");
+    let (pending, refused, returned) = DROPPED.lock().unwrap().take().expect("handler ran");
     assert!(pending, "the split send was between pieces");
+    let names: Vec<_> = refused.iter().map(|r| r.0).collect();
     assert_eq!(
-        after,
-        Some(ErrorKind::BrokenPipe),
-        "a send after the drop is refused"
+        names,
+        [
+            "send",
+            "forward_recv_buf",
+            "submit_batch",
+            "build",
+            "send_backpressured",
+            "send_admitted",
+            "forward_to_conn",
+        ],
+        "every send after the drop is refused"
     );
+    for (name, kind, msg) in &refused {
+        assert_eq!(*kind, ErrorKind::BrokenPipe, "{name}");
+        assert_eq!(*msg, truncated_message(), "{name}");
+    }
     assert!(returned, "every pool slot came back");
-    // The first poll admitted the pieces that fit the pool: 64 / 4 of them.
-    let prefix = (SLOTS as usize / 4) * PIECE;
-    assert_eq!(got.len(), prefix, "the queued pieces, then the FIN");
+    assert_eq!(got.len(), DROPPED_PREFIX, "the queued pieces, then the FIN");
     assert!(
-        got == pattern(LARGE_LEN)[..prefix],
+        got == pattern(LARGE_LEN)[..DROPPED_PREFIX],
         "a prefix of the message"
     );
+}
+
+/// The refusal of a `ConnStream` write after a split send was dropped
+/// between pieces.
+static DROPPED_STREAM: Mutex<Option<(bool, Option<Refusal>)>> = Mutex::new(None);
+
+struct DroppedStream;
+
+impl AsyncEventHandler for DroppedStream {
+    fn on_accept(&self, mut conn: Connection) -> impl Future<Output = ()> + 'static {
+        async move {
+            use futures_util::AsyncWriteExt;
+            if !go(&mut conn).await {
+                return;
+            }
+            let pending = drop_between_pieces(&mut conn).await;
+            let mut stream = ringline::ConnStream::new(conn);
+            let refused = stream
+                .write(b"LATE")
+                .await
+                .err()
+                .map(|e| refusal("ConnStream::write", e));
+            *DROPPED_STREAM.lock().unwrap() = Some((pending, refused));
+            stream.send_half().close();
+        }
+    }
+    fn create_for_worker(_id: usize) -> Self {
+        DroppedStream
+    }
+}
+
+#[test]
+fn a_conn_stream_write_after_a_dropped_split_send_names_the_truncation() {
+    let got = run::<DroppedStream>(Duration::from_millis(100));
+    let (pending, refused) = DROPPED_STREAM.lock().unwrap().take().expect("handler ran");
+    assert!(pending, "the split send was between pieces");
+    let (_, kind, msg) = refused.expect("the write is refused");
+    assert_eq!(kind, ErrorKind::BrokenPipe);
+    assert_eq!(msg, truncated_message());
+    assert_eq!(got.len(), DROPPED_PREFIX, "the queued pieces, then the FIN");
 }
 
 // ── Shut or aborted between pieces ──────────────────────────────────────
@@ -337,7 +454,7 @@ fn dropping_a_split_send_between_pieces_returns_its_slots_and_shuts_the_write_ha
 /// Whether the split send was pending after its first poll, and what `send`
 /// and `forward_recv_buf` returned after `shutdown_write` (index 0) or
 /// `abort` (index 1) between its pieces.
-type Refusals = (bool, Option<ErrorKind>, Option<ErrorKind>);
+type Refusals = (bool, Option<std::io::Error>, Option<std::io::Error>);
 static ENDED_BETWEEN: Mutex<[Option<Refusals>; 2]> = Mutex::new([None, None]);
 
 /// Starts a split send larger than the pool, and after its first poll shuts
@@ -358,8 +475,8 @@ impl<const ABORT: bool> AsyncEventHandler for EndBetween<ABORT> {
             } else {
                 conn.shutdown_write();
             }
-            let send = conn.send(b"x").err().map(|e| e.kind());
-            let fwd = conn.forward_recv_buf(b"x").err().map(|e| e.kind());
+            let send = conn.send(b"x").err();
+            let fwd = conn.forward_recv_buf(b"x").err();
             ENDED_BETWEEN.lock().unwrap()[ABORT as usize] = Some((pending, send, fwd));
             let _ = split.await;
             conn.close();
@@ -378,8 +495,13 @@ fn sends_after_shutdown_write_between_pieces_fail_with_broken_pipe() {
     let _ = run::<EndBetween<false>>(Duration::from_millis(50));
     let (pending, send, fwd) = ENDED_BETWEEN.lock().unwrap()[0].take().unwrap();
     assert!(pending, "the send was split and between pieces");
-    assert_eq!(send, Some(ErrorKind::BrokenPipe), "send");
-    assert_eq!(fwd, Some(ErrorKind::BrokenPipe), "forward_recv_buf");
+    // An explicit `shutdown_write` is not a cancellation: the plain `EPIPE`,
+    // whose message names no split send.
+    for (name, e) in [("send", send), ("forward_recv_buf", fwd)] {
+        let e = e.unwrap_or_else(|| panic!("{name} is refused"));
+        assert_eq!(e.kind(), ErrorKind::BrokenPipe, "{name}");
+        assert_eq!(e.raw_os_error(), Some(libc::EPIPE), "{name}: {e}");
+    }
 }
 
 /// After `abort` between pieces, sends fail with `ConnectionAborted`.
@@ -408,7 +530,15 @@ fn sends_after_abort_between_pieces_fail_with_connection_aborted() {
     common::join_workers(&shutdown, handles);
     let (pending, send, fwd) = ENDED_BETWEEN.lock().unwrap()[1].take().unwrap();
     assert!(pending, "the send was split and between pieces");
-    assert_eq!(send, Some(ErrorKind::ConnectionAborted), "send");
-    assert_eq!(fwd, Some(ErrorKind::ConnectionAborted), "forward_recv_buf");
+    assert_eq!(
+        send.map(|e| e.kind()),
+        Some(ErrorKind::ConnectionAborted),
+        "send"
+    );
+    assert_eq!(
+        fwd.map(|e| e.kind()),
+        Some(ErrorKind::ConnectionAborted),
+        "forward_recv_buf"
+    );
     assert!(end.is_err(), "a reset, not a FIN: {end:?}");
 }
