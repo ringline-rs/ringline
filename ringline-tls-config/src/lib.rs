@@ -16,8 +16,11 @@
 //! # Ok::<(), ringline_tls_config::Error>(())
 //! ```
 //!
-//! The builders use rustls's *ring* crypto provider and enable TLS 1.2 and
-//! TLS 1.3.
+//! The builders enable TLS 1.2 and TLS 1.3 and use rustls's aws-lc-rs crypto
+//! provider, which offers the post-quantum hybrid key exchange
+//! `X25519MLKEM768` first and falls back to `X25519`, P-256 or P-384 with a
+//! peer that does not support it. On Hermit, where aws-lc-rs does not build,
+//! they use the *ring* provider, which has no post-quantum key exchange.
 //!
 //! # Escape hatches
 //!
@@ -116,7 +119,8 @@ impl TlsVersion {
 
 /// A TLS cipher suite.
 ///
-/// The named variants are the suites rustls's *ring* provider offers. A
+/// The named variants are the suites rustls's aws-lc-rs and *ring*
+/// providers offer (the builders use aws-lc-rs, or *ring* on Hermit). A
 /// suite whose IANA code is not one of these, for example one that only
 /// another provider offers (see [`TlsConfig::from_rustls`]), is
 /// [`Unknown`](Self::Unknown) with its code. To test for a specific suite,
@@ -442,13 +446,23 @@ fn default_versions() -> Vec<TlsVersion> {
     vec![TlsVersion::Tls13, TlsVersion::Tls12]
 }
 
-/// rustls's *ring* provider, named explicitly. `ServerConfig::builder()`
+/// The builders' crypto provider: aws-lc-rs, or *ring* on Hermit (see
+/// `Cargo.toml`). It is named explicitly because `ServerConfig::builder()`
 /// and the verifier builders panic when no process default provider is
 /// installed and rustls's features do not name exactly one provider (both
 /// `ring` and `aws_lc_rs`, or `custom-provider`).
+// rustls 0.23.48 deprecates `crypto::ring::default_provider` ("no support for
+// post-quantum algorithms"), and ringline-tls inherits that when it merges
+// the release. Hermit has no other provider that builds (see `Cargo.toml`).
+#[cfg_attr(target_os = "hermit", allow(deprecated))]
 fn provider() -> Arc<ringline_tls::crypto::CryptoProvider> {
-    Arc::new(ringline_tls::crypto::ring::default_provider())
+    Arc::new(provider_impl::default_provider())
 }
+
+#[cfg(not(target_os = "hermit"))]
+use ringline_tls::crypto::aws_lc_rs as provider_impl;
+#[cfg(target_os = "hermit")]
+use ringline_tls::crypto::ring as provider_impl;
 
 fn rustls_versions(
     versions: &[TlsVersion],
@@ -483,11 +497,21 @@ mod tests {
     }
 
     fn handshake(server: &TlsConfig, client: &TlsClientConfig) -> ringline_tls::ClientConnection {
+        handshake_rounds(server, client).0
+    }
+
+    /// The handshake and the number of client-to-server flights it took.
+    fn handshake_rounds(
+        server: &TlsConfig,
+        client: &TlsClientConfig,
+    ) -> (ringline_tls::ClientConnection, usize) {
+        let mut rounds = 0;
         let name = rustls_pki_types::ServerName::try_from("localhost").unwrap();
         let mut c =
             ringline_tls::ClientConnection::new(client.rustls_config().clone(), name).unwrap();
         let mut s = ringline_tls::ServerConnection::new(server.rustls_config().clone()).unwrap();
         while c.is_handshaking() || s.is_handshaking() {
+            rounds += 1;
             let mut buf = Vec::new();
             c.write_tls(&mut buf).unwrap();
             s.read_tls(&mut buf.as_slice()).unwrap();
@@ -497,7 +521,7 @@ mod tests {
             c.read_tls(&mut buf.as_slice()).unwrap();
             c.process_new_packets().unwrap();
         }
-        c
+        (c, rounds)
     }
 
     fn pair(versions: &[TlsVersion]) -> (TlsConfig, TlsClientConfig) {
@@ -537,6 +561,80 @@ mod tests {
             Some(TlsVersion::Tls13)
         );
         assert_eq!(c.alpn_protocol(), Some(&b"http/1.1"[..]));
+    }
+
+    /// The builders prefer the post-quantum hybrid group: the client's first
+    /// flight carries an X25519MLKEM768 key share (1216 bytes) next to an
+    /// X25519 one, and two builder peers agree on X25519MLKEM768.
+    #[cfg(not(target_os = "hermit"))]
+    #[test]
+    fn builders_prefer_x25519mlkem768() {
+        let (server, client) = pair(&[TlsVersion::Tls13]);
+        let name = rustls_pki_types::ServerName::try_from("localhost").unwrap();
+        let mut c =
+            ringline_tls::ClientConnection::new(client.rustls_config().clone(), name).unwrap();
+        let mut hello = Vec::new();
+        c.write_tls(&mut hello).unwrap();
+        // 1184 bytes of ML-KEM-768 encapsulation key plus 32 of X25519 in
+        // the 1216-byte hybrid share, and 32 more in the separate X25519
+        // share.
+        assert!(hello.len() > 1184 + 32 + 32, "{}", hello.len());
+
+        let c = handshake(&server, &client);
+        assert_eq!(
+            c.negotiated_key_exchange_group().map(|g| g.name()),
+            Some(ringline_tls::NamedGroup::X25519MLKEM768)
+        );
+        // An AES-GCM suite, which aws-lc-rs seals without copying the
+        // plaintext (ringline/src/tls/unbuffered/mod.rs).
+        assert_eq!(
+            c.negotiated_cipher_suite().map(|s| s.suite()),
+            Some(ringline_tls::CipherSuite::TLS13_AES_256_GCM_SHA384)
+        );
+    }
+
+    /// A server without X25519MLKEM768 agrees on X25519 with a builder
+    /// client, from the X25519 share the client sent in its first flight:
+    /// the handshake takes as many flights as with X25519MLKEM768. Control:
+    /// a server offering only P-256, which the client sent no share for,
+    /// asks for one (HelloRetryRequest) and takes one flight more.
+    #[cfg(not(target_os = "hermit"))]
+    #[test]
+    fn builder_client_falls_back_to_x25519() {
+        use ringline_tls::crypto::aws_lc_rs::kx_group;
+        let (chain, key) = self_signed();
+        let server_with = |group: &'static dyn ringline_tls::crypto::SupportedKxGroup| {
+            let provider = ringline_tls::crypto::CryptoProvider {
+                kx_groups: vec![group],
+                ..provider_impl::default_provider()
+            };
+            let config = ringline_tls::ServerConfig::builder_with_provider(Arc::new(provider))
+                .with_protocol_versions(&[&ringline_tls::version::TLS13])
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(chain.clone(), key.clone_key())
+                .unwrap();
+            TlsConfig::from_rustls(Arc::new(config))
+        };
+        let client = TlsClientConfig::builder()
+            .root_certificates(chain.clone())
+            .build()
+            .unwrap();
+        let (_, pq_rounds) = handshake_rounds(&server_with(kx_group::X25519MLKEM768), &client);
+
+        let (c, rounds) = handshake_rounds(&server_with(kx_group::X25519), &client);
+        assert_eq!(
+            c.negotiated_key_exchange_group().map(|g| g.name()),
+            Some(ringline_tls::NamedGroup::X25519)
+        );
+        assert_eq!(rounds, pq_rounds);
+
+        let (c, rounds) = handshake_rounds(&server_with(kx_group::SECP256R1), &client);
+        assert_eq!(
+            c.negotiated_key_exchange_group().map(|g| g.name()),
+            Some(ringline_tls::NamedGroup::secp256r1)
+        );
+        assert_eq!(rounds, pq_rounds + 1);
     }
 
     #[test]
@@ -604,8 +702,8 @@ mod tests {
     }
 
     #[test]
-    fn every_ring_suite_is_named() {
-        for suite in ringline_tls::crypto::ring::default_provider().cipher_suites {
+    fn every_provider_suite_is_named() {
+        for suite in provider_impl::default_provider().cipher_suites {
             let ours = CipherSuite::from_rustls(suite.suite());
             assert!(
                 !matches!(ours, CipherSuite::Unknown(_)),

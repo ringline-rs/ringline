@@ -104,7 +104,10 @@ records where *measuring* it did.
 > the buffered engine still cost 2. See
 > [`rustls-quinn-forks-design.md`](rustls-quinn-forks-design.md).
 > ringline-tls 0.1.2 seals aws-lc-rs AES-GCM records from the caller's slice
-> outside FIPS mode, so that case costs no copy (2026-11-01).
+> outside FIPS mode, so that case costs no copy (2026-11-01). Since
+> RINGLINE-73 (2026-12-10) the builders use aws-lc-rs on every target except
+> Hermit, so a TLS 1.3 send through them costs no copy; Hermit builds use ring
+> and cost 1.
 
 ## Goal
 

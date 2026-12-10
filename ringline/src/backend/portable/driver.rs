@@ -47,7 +47,7 @@ pub(crate) const UD_SHUTDOWN: u8 = 6;
 pub(crate) const UD_CONNECT: u8 = 7;
 /// See [`UD_RECV`]: a UDP socket's `RecvFrom`.
 pub(crate) const UD_UDP_RECV: u8 = 8;
-/// See [`UD_RECV`]: the `SockOpt` of a `send_buffer_size` future.
+/// See [`UD_RECV`]: the `SockOpt` or `SetSockOpt` of a `SockOptFuture`.
 pub(crate) const UD_SOCKOPT: u8 = 9;
 /// See [`UD_RECV`]: a `Read` or `Write` on a file the backend runs
 /// operations on.
@@ -575,12 +575,15 @@ pub(crate) struct UdpSocketState {
     logged_at: Option<std::time::Instant>,
 }
 
-/// The state of a connection's `send_buffer_size` read
-/// ([`UD_SOCKOPT`]): the `SockOpt` in flight for `generation`, the task to
-/// wake with its result, and the result until that task takes it.
+/// The state of a connection's `SockOptFuture` (`send_buffer_size`,
+/// `set_max_pacing_rate`; [`UD_SOCKOPT`]): the `SockOpt` or `SetSockOpt` in
+/// flight for `generation`, the task to wake with its result, and the
+/// result until that task takes it.
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct SendBufRead {
+pub(crate) struct SockOptState {
     pub(crate) generation: u32,
+    /// The request in flight, or the last one.
+    pub(crate) req: crate::driver_ops::SockOptReq,
     pub(crate) in_flight: bool,
     pub(crate) task: Option<u32>,
     pub(crate) result: Option<i32>,
@@ -626,8 +629,8 @@ pub(crate) struct Driver {
     /// and, where it runs their operations (`Caps::FILE_OPS`), a duplicate
     /// of each opened file's descriptor.
     pub(crate) backend: PortableBackend,
-    /// Per connection: its `send_buffer_size` read.
-    pub(crate) send_buf_reads: Vec<SendBufRead>,
+    /// Per connection: its `SockOptFuture` operation.
+    pub(crate) sock_opts: Vec<SockOptState>,
     /// Per connection: its stream's state on the backend.
     pub(crate) backend_conns: Vec<BackendConn>,
     /// `Recv` operations in flight, indexed by the slot their `user_data`
@@ -1388,7 +1391,7 @@ impl Driver {
             connect_slots_free: Vec::new(),
             backend,
             backend_conns: (0..max_conn).map(|_| BackendConn::default()).collect(),
-            send_buf_reads: vec![SendBufRead::default(); max_conn],
+            sock_opts: vec![SockOptState::default(); max_conn],
             recv_slots: Vec::new(),
             recv_slots_free: Vec::new(),
             recv_idle: Vec::new(),

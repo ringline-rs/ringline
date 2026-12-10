@@ -65,6 +65,8 @@ image = "{image}"
 gpu = false
 data_address = "{server_ip}/24"
 boot_timeout = 600
+# perf record (profile = "1") samples hardware events, which needs a vPMU; without vpmu = true, anvil 0.21.0 and later give no vPMU on a host with the KVM pmc page and an image that records guest_pmc.
+vpmu = true
 
 [[jobs.steps]]
 type = "anvil-vm"

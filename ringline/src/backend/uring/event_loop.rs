@@ -159,7 +159,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// use the heap memory this event loop owns until they end, so the caller
     /// leaks it. What other threads are waiting on is released here, and the
     /// fds delivered by completions this loop never handled are closed: an
-    /// accepted connection and the fd a `send_buffer_size` install carries
+    /// accepted connection and the fd a `SockOptFuture` install carries
     /// (a second reference to a connection's socket) are ordinary fds, which
     /// closing the ring leaves open.
     ///
@@ -2013,17 +2013,18 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             OpTag::PidfdPoll => self.handle_pidfd_poll(ud, result),
             OpTag::SendPollOut => self.handle_send_pollout(ud, result, flags),
             OpTag::SendPollProbe => self.handle_send_poll_probe(ud, result),
-            OpTag::SendBufInstall => self.handle_send_buf_install(ud, result),
+            OpTag::SockOptInstall => self.handle_sockopt_install(ud, result),
             OpTag::SendMsgCoalesced => self.handle_send_msg_coalesced(ud, result),
             // No notification follows a plain `send`.
             OpTag::SendMsgZcDrain => self.handle_send_msg_zc(ud, result, 0),
         }
     }
 
-    /// The `FixedFdInstall` CQE of `send_buffer_size`: read `SO_SNDBUF` from
-    /// the fd, close it, and wake the future. `result` is a real fd on
-    /// success, a second reference to the socket, so every path closes it.
-    fn handle_send_buf_install(&mut self, ud: crate::completion::UserData, result: i32) {
+    /// The `FixedFdInstall` CQE of a `SockOptFuture`: read or write the
+    /// requested option on the fd (`apply_sock_opt`), close it, and wake the
+    /// future. `result` is a real fd on success, a second reference to the
+    /// socket, so every path closes it.
+    fn handle_sockopt_install(&mut self, ud: crate::completion::UserData, result: i32) {
         let conn_index = ud.conn_index();
         let fd = (result >= 0).then(|| {
             use std::os::fd::FromRawFd;
@@ -2036,36 +2037,22 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         if self.driver.connections.generation(conn_index) != ud.payload() {
             return; // `fd` drops.
         }
+        let Some(req) = self.driver.send_queues[conn_index as usize].sockopt_req else {
+            // Nothing requested: a dropped future left this install in
+            // flight, or the future took an earlier install's result.
+            return; // `fd` drops.
+        };
         let read = match &fd {
             Some(fd) => {
                 use std::os::fd::AsRawFd;
-                let mut value: libc::c_int = 0;
-                let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
-                // SAFETY: `value` and `len` outlive the call, and `len` is
-                // the size of `value`.
-                let rc = unsafe {
-                    libc::getsockopt(
-                        fd.as_raw_fd(),
-                        libc::SOL_SOCKET,
-                        libc::SO_SNDBUF,
-                        (&raw mut value).cast(),
-                        &mut len,
-                    )
-                };
-                if rc == 0 {
-                    Ok(value.max(0) as u32)
-                } else {
-                    Err(io::Error::last_os_error()
-                        .raw_os_error()
-                        .unwrap_or(libc::EIO))
-                }
+                apply_sock_opt(fd.as_raw_fd(), req)
             }
             None => Err(-result),
         };
         drop(fd);
         let state = &mut self.driver.send_queues[conn_index as usize];
-        state.send_buf_result = Some(read);
-        if let Some(task) = state.send_buf_task.take() {
+        state.sockopt_result = Some(read);
+        if let Some(task) = state.sockopt_task.take() {
             self.executor.wake_task(task);
         }
     }
@@ -4145,9 +4132,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         // A `writable` future on another task than the connection's, which
         // `remove_connection` drops, polls again and finds the slot released.
         self.end_writable_wait(conn_index, WritableEvent::Failed(libc::ECANCELED));
-        // So does a `send_buffer_size` future whose install is in flight.
+        // So does a `SockOptFuture` whose install is in flight.
         if let Some(task) = self.driver.send_queues[conn_index as usize]
-            .send_buf_task
+            .sockopt_task
             .take()
         {
             self.executor.wake_task(task);
@@ -4903,15 +4890,15 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             }
             self.driver.arm_send_probe(conn_index);
         }
-        for (conn_index, generation) in std::mem::take(&mut self.driver.pending_send_buf_installs) {
+        for (conn_index, generation) in std::mem::take(&mut self.driver.pending_sockopt_installs) {
             if self.driver.connections.generation(conn_index) != generation {
                 continue;
             }
             let state = &self.driver.send_queues[conn_index as usize];
-            if state.send_buf_task.is_none() || state.close_submitted {
+            if state.sockopt_task.is_none() || state.close_submitted {
                 continue;
             }
-            self.driver.submit_send_buf_install(conn_index);
+            self.driver.submit_sockopt_install(conn_index);
         }
     }
 
@@ -5025,6 +5012,68 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
 /// where no pass reached it, or at 4 KiB
 /// (docs/journal/2026-12-tls-large-reply-copy-cost.md).
 const SUBMIT_AFTER_SEALED: usize = 64 * 1024;
+
+/// Read or write the socket option `req` names on `fd`: the value read, 0
+/// after a write, or the errno that failed the call.
+fn apply_sock_opt(fd: std::os::fd::RawFd, req: crate::driver_ops::SockOptReq) -> Result<u64, i32> {
+    use crate::driver_ops::SockOptReq;
+    let errno = || {
+        io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EIO)
+    };
+    match req {
+        SockOptReq::SendBuffer => {
+            let mut value: libc::c_int = 0;
+            let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            // SAFETY: `value` and `len` outlive the call, and `len` is the
+            // size of `value`.
+            let rc = unsafe {
+                libc::getsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_SNDBUF,
+                    (&raw mut value).cast(),
+                    &mut len,
+                )
+            };
+            if rc == 0 {
+                Ok(value.max(0) as u64)
+            } else {
+                Err(errno())
+            }
+        }
+        SockOptReq::SetMaxPacingRate(rate) => {
+            // SAFETY: `rate` outlives the call, and the length is its size.
+            let rc = unsafe {
+                libc::setsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_MAX_PACING_RATE,
+                    (&raw const rate).cast(),
+                    std::mem::size_of::<u64>() as libc::socklen_t,
+                )
+            };
+            if rc == 0 { Ok(0) } else { Err(errno()) }
+        }
+        #[cfg(all(test, has_io_uring))]
+        SockOptReq::MaxPacingRate => {
+            let mut value: u64 = 0;
+            let mut len = std::mem::size_of::<u64>() as libc::socklen_t;
+            // SAFETY: as for `SendBuffer`.
+            let rc = unsafe {
+                libc::getsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_MAX_PACING_RATE,
+                    (&raw mut value).cast(),
+                    &mut len,
+                )
+            };
+            if rc == 0 { Ok(value) } else { Err(errno()) }
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -21333,7 +21382,7 @@ mod tests {
     /// What a `send_buffer_size` task resolved with.
     type SendBufSeen = std::rc::Rc<std::cell::Cell<Option<Result<usize, io::ErrorKind>>>>;
 
-    fn send_buf_task(el: &mut AsyncEventLoop<NoopHandler>, ctx: ConnCtx) -> SendBufSeen {
+    fn sockopt_task(el: &mut AsyncEventLoop<NoopHandler>, ctx: ConnCtx) -> SendBufSeen {
         let seen: SendBufSeen = std::rc::Rc::new(std::cell::Cell::new(None));
         let record = seen.clone();
         run_task(el, async move {
@@ -21352,7 +21401,7 @@ mod tests {
         let conn_index = accept_connection(&mut el);
         let generation = el.driver.connections.generation(conn_index);
         let (ours, _peer) = attach_socketpair(&mut el, conn_index);
-        let seen = send_buf_task(&mut el, ConnCtx::new(conn_index, generation));
+        let seen = sockopt_task(&mut el, ConnCtx::new(conn_index, generation));
         assert!(
             matches!(
                 last_pushed_op(&el),
@@ -21375,7 +21424,7 @@ mod tests {
         assert_eq!(rc, 0);
         let installed = unsafe { libc::dup(ours.as_raw_fd()) };
         assert!(installed >= 0);
-        let ud = UserData::encode(OpTag::SendBufInstall, conn_index, generation).raw();
+        let ud = UserData::encode(OpTag::SockOptInstall, conn_index, generation).raw();
         dispatch_and_poll(&mut el, ud, installed, 0);
         assert_eq!(seen.get(), Some(Ok(expected as usize)));
         // Closed: the number is free, or another test thread has since
@@ -21391,6 +21440,80 @@ mod tests {
         );
     }
 
+    /// A `set_max_pacing_rate` install sets `SO_MAX_PACING_RATE` on the
+    /// installed fd and resolves the future with `Ok`. A second install the
+    /// future left in flight when it took the first result (as a dropped
+    /// future's would) finds nothing requested and changes nothing.
+    #[test]
+    fn set_max_pacing_rate_sets_the_option_on_the_installed_fd() {
+        use std::os::fd::AsRawFd;
+        let mut el = make_test_loop();
+        let conn_index = accept_connection(&mut el);
+        let generation = el.driver.connections.generation(conn_index);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let _client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let rate = |fd: i32| {
+            let mut value: u64 = 0;
+            let mut len = std::mem::size_of::<u64>() as libc::socklen_t;
+            let rc = unsafe {
+                libc::getsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_MAX_PACING_RATE,
+                    (&raw mut value).cast(),
+                    &mut len,
+                )
+            };
+            assert_eq!(rc, 0);
+            value
+        };
+        let seen: std::rc::Rc<std::cell::Cell<Option<Result<(), io::ErrorKind>>>> =
+            std::rc::Rc::new(std::cell::Cell::new(None));
+        let record = seen.clone();
+        let ctx = ConnCtx::new(conn_index, generation);
+        run_task(&mut el, async move {
+            let result = ctx.set_max_pacing_rate(3_000_000).await;
+            record.set(Some(result.map_err(|e| e.kind())));
+        });
+        assert!(
+            matches!(
+                last_pushed_op(&el),
+                crate::backend::uring::sqe::Op::FixedFdInstall { index } if index == conn_index
+            ),
+            "the install was pushed"
+        );
+        assert_eq!(seen.get(), None);
+        let ud = UserData::encode(OpTag::SockOptInstall, conn_index, generation).raw();
+        let installed = unsafe { libc::dup(server.as_raw_fd()) };
+        assert!(installed >= 0);
+        dispatch_and_poll(&mut el, ud, installed, 0);
+        assert_eq!(seen.get(), Some(Ok(())));
+        assert_eq!(rate(server.as_raw_fd()), 3_000_000);
+        assert_eq!(el.driver.send_queues[conn_index as usize].sockopt_req, None);
+
+        // Put the option back by hand; a late install must not set it again.
+        let unlimited = u64::MAX;
+        let rc = unsafe {
+            libc::setsockopt(
+                server.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_MAX_PACING_RATE,
+                (&raw const unlimited).cast(),
+                std::mem::size_of::<u64>() as libc::socklen_t,
+            )
+        };
+        assert_eq!(rc, 0);
+        let late = unsafe { libc::dup(server.as_raw_fd()) };
+        assert!(late >= 0);
+        dispatch_and_poll(&mut el, ud, late, 0);
+        assert_eq!(rate(server.as_raw_fd()), u64::MAX);
+        assert_eq!(
+            el.driver.send_queues[conn_index as usize].sockopt_result,
+            None
+        );
+    }
+
     /// An install the SQ had no room for is submitted by the retry drain
     /// while its future waits, and a failed install fails the future.
     #[test]
@@ -21399,7 +21522,7 @@ mod tests {
         let conn_index = accept_connection(&mut el);
         let generation = el.driver.connections.generation(conn_index);
         el.driver
-            .pending_send_buf_installs
+            .pending_sockopt_installs
             .push((conn_index, generation));
         el.driver.ring.last_pushed = None;
         el.drain_send_pollout_retries();
@@ -21412,11 +21535,11 @@ mod tests {
         // list instead of failing.
         el.driver.ring.last_pushed = None;
         el.driver.ring.force_push_failures(1);
-        let seen = send_buf_task(&mut el, ConnCtx::new(conn_index, generation));
+        let seen = sockopt_task(&mut el, ConnCtx::new(conn_index, generation));
         assert_eq!(seen.get(), None, "a full SQ does not fail the future");
         assert!(el.driver.ring.last_pushed.is_none());
         assert_eq!(
-            el.driver.pending_send_buf_installs,
+            el.driver.pending_sockopt_installs,
             [(conn_index, generation)]
         );
         el.drain_send_pollout_retries();
@@ -21427,7 +21550,7 @@ mod tests {
             ),
             "the retry drain submitted the install"
         );
-        let ud = UserData::encode(OpTag::SendBufInstall, conn_index, generation).raw();
+        let ud = UserData::encode(OpTag::SockOptInstall, conn_index, generation).raw();
         dispatch_and_poll(&mut el, ud, -libc::EINVAL, 0);
         assert_eq!(seen.get(), Some(Err(io::ErrorKind::InvalidInput)));
     }
@@ -21932,7 +22055,7 @@ mod tests {
         }
     }
 
-    /// A `SendBufInstall` completion the loop never handled carries a second
+    /// A `SockOptInstall` completion the loop never handled carries a second
     /// reference to a connection's socket, and `close_ring` closes it, so the
     /// peer reads EOF.
     #[test]
@@ -21943,7 +22066,7 @@ mod tests {
 
         let mut el = make_test_loop();
         let (installed, mut peer) = std::os::unix::net::UnixStream::pair().expect("socketpair");
-        let ud = UserData::encode(OpTag::SendBufInstall, 0, 0).raw();
+        let ud = UserData::encode(OpTag::SockOptInstall, 0, 0).raw();
         el.driver.cqe_batch.clear();
         el.driver.cqe_batch.push((ud, installed.into_raw_fd(), 0));
         el.driver.cqe_cursor = 0;
@@ -21961,7 +22084,7 @@ mod tests {
         );
     }
 
-    /// The shutdown drain closes the fd of a `SendBufInstall` completion, so
+    /// The shutdown drain closes the fd of a `SockOptInstall` completion, so
     /// the peer reads EOF.
     #[test]
     fn shutdown_closes_the_fd_of_a_send_buffer_install() {
@@ -21971,7 +22094,7 @@ mod tests {
 
         let mut el = make_test_loop();
         let (installed, mut peer) = std::os::unix::net::UnixStream::pair().expect("socketpair");
-        let ud = UserData::encode(OpTag::SendBufInstall, 0, 0).raw();
+        let ud = UserData::encode(OpTag::SockOptInstall, 0, 0).raw();
         el.driver
             .handle_shutdown_cqe(ud, installed.into_raw_fd(), 0);
 

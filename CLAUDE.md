@@ -81,7 +81,7 @@ Ubuntu's 6.8 kernels from 6.8.0-139 on (24.04, and 22.04 HWE) invert the reserve
 - **mio** (`ringline/src/backend/portable/`) — cross-platform fallback (macOS, containers without io_uring). Zero-copy sends degrade to copies (guards are consumed by copying), NVMe is unsupported, and fs/direct I/O run on a dedicated disk-I/O thread pool (`disk_io_pool.rs`); in a `ringline_uring_backend` build, reads and writes of at most 0x7fff_f000 bytes run on the ring and the other operations on the pool.
 
 Development reality on macOS:
-- You are always building/testing the **mio backend**; the io_uring path cannot even be type-checked here (cross-target builds fail in `ring`'s build script, which needs a cross gcc). The authoritative signal for io_uring code is Linux CI or a Linux host.
+- You are always building/testing the **mio backend**; the io_uring path cannot even be type-checked here (cross-target builds fail in `aws-lc-sys`'s build script, which needs a cross gcc). The authoritative signal for io_uring code is Linux CI or a Linux host.
 - When piping cargo output (`| tail`, `| grep`), the pipe masks cargo's exit code — check `$pipestatus` (zsh) or avoid the pipe before claiming success. The same trap applies inside an experiment payload: a piped `cargo` there reports success too, so check `${PIPESTATUS[0]}` before a step concludes anything.
 
 The `ringline-quic/tests/peer.rs` `"server should observe FIN"` flake
@@ -302,7 +302,7 @@ The key difference: `with_data(|&[u8]|)` provides a borrowed slice — the parse
 | `send_parts()` with `.guard()` only | Guard memory used in-place via `SendMsgZc` iovec. A send whose guards all lie in one registered region names the region's buffer (`IORING_RECVSEND_FIXED_BUF`) when `fixed_buffer_sends` is on and the kernel probe passed that kind of send (`backend/uring/fixed_send.rs`; the kernel behaviour behind it is in `docs/fixed-buffer-sends.md`): one guard goes out as `SEND_ZC`, several as `SENDMSG_ZC`. The kernel then does not pin the pages per send. On a Unix-domain connection, which refuses `SENDMSG_ZC`, a plain `sendmsg` of the same iovecs: the kernel copies the guard's bytes into the socket, as it does for a copy send (#829). At `zero_copy_hold_cap` the send is refused, not copied; `forward_to_conn` copies its chunk into the pool there (1 copy) | 0 |
 | `send_parts()` mixed `.copy()` + `.guard()` | Copy parts → pool; guard parts zero-copy via iovec (on a Unix-domain connection, a plain `sendmsg`, as above). On mio every part is gathered into one `Vec` and copied again into the queue | 1 (copy parts only; io_uring), 2 (mio) |
 | Any send with TLS (buffered engine, `tls-buffered`) | rustls seals each record in a per-record `PrefixedPayload`; `write_tls` copies it into pool slots through `PoolWriter` (an `io::Write` adapter, no scratch `Vec`) on io_uring, or into the queued `Vec` on mio (`encrypt_for_send_mio_buffered`). `send_parts` first gathers its parts, guard parts included, into a `Vec` (`SendBuilder::submit_tls` on io_uring; `AsyncSendBuilder` on mio), one more copy | 2; 3 through `send_parts` |
-| Application-data send with TLS (unbuffered engine, default) | With ringline-tls and the ring provider, a TLS 1.3 record is copied once: `WriteTraffic::encrypt` → `write_fragments` → `MessageEncrypter::encrypt_into` copies the plaintext into the pool slot (io_uring) or the queued buffer (mio) and seals it there. With the aws-lc-rs provider on an AES-GCM suite, outside FIPS mode, `encrypt_into` seals from the caller's slice into the destination (`seal_out_of_place_scatter`) and copies none of the plaintext (AWS-LC still copies its 288-byte key context per record); aws-lc-rs ChaCha20-Poly1305, or aws-lc-rs in FIPS mode, copies once as ring does. ringline's builders use ring; aws-lc-rs needs a config passed to `TlsConfig::from_rustls`. A TLS 1.2 record, or one from another provider, is sealed in a per-record `PrefixedPayload` and then copied into the destination. `send_parts` first gathers its parts, guard parts included, into a `Vec` (`SendBuilder::submit_tls` on io_uring; `AsyncSendBuilder` on mio), one more copy | 0 (TLS 1.3, aws-lc-rs AES-GCM outside FIPS mode), 1 (other TLS 1.3 with ring or aws-lc-rs), 2 otherwise; `send_parts` +1 |
+| Application-data send with TLS (unbuffered engine, default) | With ringline-tls and the aws-lc-rs provider (the builders' provider on every target except Hermit) on an AES-GCM suite, outside FIPS mode, `WriteTraffic::encrypt` → `write_fragments` → `MessageEncrypter::encrypt_into` seals from the caller's slice into the pool slot (io_uring) or the queued buffer (mio) (`seal_out_of_place_scatter`) and copies none of the plaintext (AWS-LC still copies its 288-byte key context per record). Two builder peers negotiate `TLS13_AES_256_GCM_SHA384`. aws-lc-rs ChaCha20-Poly1305, aws-lc-rs in FIPS mode, and the ring provider (the builders' provider on Hermit) copy the plaintext into the destination once and seal it there. A TLS 1.2 record, or one from another provider, is sealed in a per-record `PrefixedPayload` and then copied into the destination. `send_parts` first gathers its parts, guard parts included, into a `Vec` (`SendBuilder::submit_tls` on io_uring; `AsyncSendBuilder` on mio), one more copy | 0 (TLS 1.3, aws-lc-rs AES-GCM outside FIPS mode: the builders' default off Hermit), 1 (other TLS 1.3 with aws-lc-rs or ring), 2 otherwise; `send_parts` +1 |
 
 The `tls-unbuffered` feature was merged (#350) claiming it took application-data
 sends from 2 copies to 1. **With upstream rustls that claim was false.**
@@ -319,9 +319,10 @@ plaintext on both engines. An allocation counter inside the measured call agrees
 263,976 bytes/op buffered vs 264,000 unbuffered at a 256 KiB payload.
 ringline-tls, ringline's fork of rustls, has `write_fragments` hand the
 destination to `MessageEncrypter::encrypt_into`, which removes the per-record
-buffer for TLS 1.3 with the ring and aws-lc-rs providers: that path costs 1
-copy, and none with aws-lc-rs on an AES-GCM suite outside FIPS mode (the send
-table row above; `docs/rustls-quinn-forks-design.md`).
+buffer for TLS 1.3 with the aws-lc-rs and ring providers: that path costs no
+copy with aws-lc-rs on an AES-GCM suite outside FIPS mode, the builders'
+default except on Hermit, and 1 otherwise (the send table row above;
+`docs/rustls-quinn-forks-design.md`).
 
 What the feature *does* deliver, measured in isolation on hv01 (Linux 6.12,
 rustc 1.98.1, io_uring): a small (~1–2%) send-side bookkeeping win at ≥64 KiB, a 4–8%
@@ -367,14 +368,14 @@ Minimal — `with_data()` recv (pattern-match `PONG\r\n`, no value extraction), 
 
 2. **Send buffer ownership**: Ringline must own all memory referenced by SQEs (the submission must outlive the syscall). `SendCopyPool` provides pre-allocated slots for this. `SendGuard` is the escape hatch for zero-copy — it pins user memory and holds it alive until the kernel confirms completion.
 
-3. **TLS send copies**: encryption must read plaintext and write ciphertext, so `SendGuard` zero-copy is impossible under TLS. Application data through `send` costs 2 copies on the buffered engine and for TLS 1.2; on the unbuffered engine a TLS 1.3 record costs 1 with the ring provider, and with aws-lc-rs on ChaCha20-Poly1305 or in FIPS mode; none with aws-lc-rs on AES-GCM outside FIPS mode. `send_parts` adds one gather copy (see the send table). Records are serialized through the per-connection send queue for ordering.
+3. **TLS send copies**: encryption must read plaintext and write ciphertext, so `SendGuard` zero-copy is impossible under TLS. Application data through `send` costs 2 copies on the buffered engine and for TLS 1.2; on the unbuffered engine a TLS 1.3 record costs none with aws-lc-rs on AES-GCM outside FIPS mode (the builders' default except on Hermit), and 1 with aws-lc-rs on ChaCha20-Poly1305 or in FIPS mode, or with the ring provider (Hermit). `send_parts` adds one gather copy (see the send table). Records are serialized through the per-connection send queue for ordering.
 
    The unbuffered engine (the default; the `tls-buffered` feature selects the
    buffered one) uses rustls' unbuffered API for the record layer. With
-   ringline-tls it seals TLS 1.3 records in the destination (1 copy with the
-   ring provider, and with aws-lc-rs on ChaCha20-Poly1305 or in FIPS mode;
-   none with aws-lc-rs on AES-GCM outside FIPS mode, which seals from the
-   caller's slice) and receives records lent from its
+   ringline-tls it seals TLS 1.3 records in the destination (none with
+   aws-lc-rs on AES-GCM outside FIPS mode, which seals from the caller's
+   slice; 1 copy with aws-lc-rs on ChaCha20-Poly1305 or in FIPS mode, and
+   with the ring provider, which Hermit builds use) and receives records lent from its
    ciphertext buffer; TLS 1.2 sends still cost 2 copies. Recv costs 1 copy
    with this engine on either backend, and 3 with the buffered one.
    Handshake ciphertext on io_uring pays one copy more than the buffered

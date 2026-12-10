@@ -1650,11 +1650,11 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         self.driver.arm_udp_recv(idx);
     }
 
-    /// The `SockOpt` of `conn_index`'s `send_buffer_size` future completed:
-    /// keep the result for the future and wake its task. A future dropped
+    /// The `SockOpt` or `SetSockOpt` of `conn_index`'s `SockOptFuture`
+    /// completed: keep the result for the future and wake its task. A future dropped
     /// meanwhile left no task, and the result is dropped.
     fn complete_sock_opt(&mut self, conn_index: u32, generation: u32, result: i32) {
-        let Some(read) = self.driver.send_buf_reads.get_mut(conn_index as usize) else {
+        let Some(read) = self.driver.sock_opts.get_mut(conn_index as usize) else {
             return;
         };
         if !read.in_flight || read.generation != generation {
@@ -5437,6 +5437,171 @@ mod tests {
         let want = sndbuf(fd);
         assert_ne!(want, first, "the option did not change");
         assert_eq!(read(&mut el, ctx), want);
+    }
+
+    /// Run a `set_max_pacing_rate` future on `ctx` to completion, asserting
+    /// it parks after its first poll on Linux, where the backend sets the
+    /// option.
+    fn set_pacing(el: &mut AsyncEventLoop<NoopHandler>, ctx: ConnCtx, rate: u64) -> io::Result<()> {
+        type Seen = std::rc::Rc<std::cell::Cell<Option<io::Result<()>>>>;
+        let seen: Seen = std::rc::Rc::new(std::cell::Cell::new(None));
+        let record = seen.clone();
+        let idx = el
+            .executor
+            .standalone_slab
+            .spawn(Box::pin(async move {
+                record.set(Some(ctx.set_max_pacing_rate(rate).await));
+            }))
+            .expect("a free standalone slot");
+        el.executor.ready_queue.push_back(idx | STANDALONE_BIT);
+        el.poll_ready_tasks();
+        if let Some(result) = seen.take() {
+            #[cfg(target_os = "linux")]
+            panic!("resolved before its completion: {result:?}");
+            #[cfg(not(target_os = "linux"))]
+            return result;
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            assert!(
+                Instant::now() < deadline,
+                "set_max_pacing_rate never resolved"
+            );
+            el.wait_for_io(Some(Duration::from_millis(10)))
+                .expect("wait_for_io");
+            el.executor.collect_wakeups();
+            el.poll_ready_tasks();
+            if let Some(result) = seen.take() {
+                return result;
+            }
+        }
+    }
+
+    /// `set_max_pacing_rate` sets `SO_MAX_PACING_RATE` on the connection's
+    /// TCP socket through the backend's `SetSockOpt`: `getsockopt` on the
+    /// descriptor reads back each rate set, one above `u32::MAX` included,
+    /// and `u64::MAX` restores the value a fresh socket reports.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn set_max_pacing_rate_sets_the_option_on_the_socket() {
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, _client) = attach_conn(&mut el.driver);
+        let ctx = ConnCtx::new(conn_index, el.driver.connections.generation(conn_index));
+        let fd = el.driver.stream_fd(conn_index as usize).expect("an fd");
+        let rate = |fd| {
+            let mut value: u64 = 0;
+            let mut len = std::mem::size_of::<u64>() as libc::socklen_t;
+            // SAFETY: `value` and `len` outlive the call.
+            let rc = unsafe {
+                libc::getsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_MAX_PACING_RATE,
+                    (&raw mut value).cast(),
+                    &mut len,
+                )
+            };
+            assert_eq!(rc, 0, "getsockopt: {}", io::Error::last_os_error());
+            value
+        };
+        let unset = rate(fd);
+        assert_eq!(unset, u64::MAX, "a fresh socket reports no cap");
+        for want in [1_000_000, 5_000_000_000, 125_000_000] {
+            set_pacing(&mut el, ctx, want).expect("set_max_pacing_rate");
+            assert_eq!(rate(fd), want);
+        }
+        set_pacing(&mut el, ctx, u64::MAX).expect("set_max_pacing_rate");
+        assert_eq!(rate(fd), unset);
+    }
+
+    /// A `send_buffer_size` future dropped after its first poll leaves its
+    /// `SockOpt` in flight; a `set_max_pacing_rate` started then waits for
+    /// that completion and submits its own `SetSockOpt` afterwards. On Linux
+    /// it resolves `Ok(())` and the rate reads back; off Linux it fails with
+    /// `Unsupported`. Catches a future that takes the stale `SO_SNDBUF`
+    /// result as its own, which resolves `Ok(())` with no rate set.
+    #[test]
+    fn set_max_pacing_rate_waits_for_a_dropped_read() {
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, _client) = attach_conn(&mut el.driver);
+        let ctx = ConnCtx::new(conn_index, el.driver.connections.generation(conn_index));
+        let want: u64 = 3_000_000;
+        type Seen = std::rc::Rc<std::cell::Cell<Option<io::Result<()>>>>;
+        let seen: Seen = std::rc::Rc::new(std::cell::Cell::new(None));
+        let record = seen.clone();
+        let idx = el
+            .executor
+            .standalone_slab
+            .spawn(Box::pin(async move {
+                let mut read = Box::pin(ctx.send_buffer_size());
+                let parked = std::future::poll_fn(|cx| {
+                    std::task::Poll::Ready(read.as_mut().poll(cx).is_pending())
+                })
+                .await;
+                assert!(parked, "send_buffer_size resolved on its first poll");
+                drop(read);
+                record.set(Some(ctx.set_max_pacing_rate(want).await));
+            }))
+            .expect("a free standalone slot");
+        el.executor.ready_queue.push_back(idx | STANDALONE_BIT);
+        el.poll_ready_tasks();
+        assert!(
+            el.driver.sock_opts[conn_index as usize].in_flight,
+            "the dropped read's SockOpt is not in flight"
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let result = loop {
+            if let Some(result) = seen.take() {
+                break result;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "set_max_pacing_rate never resolved"
+            );
+            el.wait_for_io(Some(Duration::from_millis(10)))
+                .expect("wait_for_io");
+            el.executor.collect_wakeups();
+            el.poll_ready_tasks();
+        };
+        #[cfg(target_os = "linux")]
+        {
+            result.expect("set_max_pacing_rate");
+            let fd = el.driver.stream_fd(conn_index as usize).expect("an fd");
+            let mut value: u64 = 0;
+            let mut len = std::mem::size_of::<u64>() as libc::socklen_t;
+            // SAFETY: `value` and `len` outlive the call.
+            let rc = unsafe {
+                libc::getsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_MAX_PACING_RATE,
+                    (&raw mut value).cast(),
+                    &mut len,
+                )
+            };
+            assert_eq!(rc, 0, "getsockopt: {}", io::Error::last_os_error());
+            assert_eq!(value, want);
+        }
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(
+            result.expect_err("no such option").kind(),
+            io::ErrorKind::Unsupported
+        );
+    }
+
+    /// Off Linux there is no `SO_MAX_PACING_RATE`: the future fails with
+    /// `Unsupported` without submitting anything.
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn set_max_pacing_rate_is_unsupported_off_linux() {
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, _client) = attach_conn(&mut el.driver);
+        let ctx = ConnCtx::new(conn_index, el.driver.connections.generation(conn_index));
+        let err = set_pacing(&mut el, ctx, 1_000_000).expect_err("no such option");
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
     }
 
     /// A UDP receive the backend refuses is retried after `UDP_RECV_RETRY`,

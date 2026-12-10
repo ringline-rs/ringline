@@ -27,7 +27,7 @@ zstd-sys = { version = "2.1.2", optional = true, default-features = false }
 
 [dev-dependencies]
 ringline = { workspace = true }
-rustls = { workspace = true, features = ["ring", "std", "tls12"] }
+rustls = { workspace = true, features = ["aws_lc_rs", "std", "tls12"] }
 rcgen = { workspace = true }
 rustls-pki-types = { workspace = true }
 webpki-roots = { workspace = true }
