@@ -125,6 +125,18 @@ mutate() {
             let mut ctx' \
     '            driver.send_queues[self.conn_index as usize].truncate_split_open(self.generation);
             let mut ctx'
+  # Third review (3c897576): a forward's chunks between pieces get the split
+  # refusal, and a running forward after a cancellation gets the named
+  # BrokenPipe. On io_uring a forward's chunk goes through
+  # `SendBuilder::submit`.
+  mutate fwd_split "--test split_send a_forward_installed" ringline/src/handler.rs \
+    '            .then(ticket_waiting_error)' \
+    '            .then(ticket_waiting_error)
+            .filter(|_| false)'
+  mutate fwd_named "--test split_send a_running_forward" ringline/src/handler.rs \
+    '        if let Some(e) = self.ctx.core.send_queues[self.conn.index as usize]
+            .write_shutdown_refusal(conn_state.write, self.conn.generation)' \
+    '        if let Some(e) = write_shutdown_refusal(conn_state.write)'
 } 2>&1 | tee /home/anvil/verify.log
 '''
 
@@ -137,7 +149,7 @@ for gate in gate_backend gate_fmt gate_clippy_uring gate_clippy_mio gate_clippy_
   if grep -q "^${gate}=0" verify.log; then echo "ok   ${gate}"; else echo "FAIL ${gate}: $(grep -oE "^${gate}=.*" verify.log | head -1)"; fail=1; fi
 done
 # A mutation must turn the tests red: a non-zero exit code.
-for m in no_split no_split_refusal drop_no_truncate close_no_shut shutdown_keeps_split abort_keeps_split name_ignored shutdown_records; do
+for m in no_split no_split_refusal drop_no_truncate close_no_shut shutdown_keeps_split abort_keeps_split name_ignored shutdown_records fwd_split fwd_named; do
   rc=$(grep -oE "^mutation_${m}=.*" verify.log | head -1 | cut -d= -f2)
   if [ -n "$rc" ] && [ "$rc" != "0" ] && [ "$rc" != "anchor" ]; then echo "ok   mutation_${m} (rc=$rc)"; else echo "FAIL mutation_${m}: rc=$rc"; fail=1; fi
 done
