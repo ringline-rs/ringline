@@ -125,7 +125,7 @@ fixed-send probe refuses a huge-page pool ("Overcharged"), so
 `SENDMSG_ZC` from plain iovecs and the pool is not registered. Every arm has
 that condition, so it does not bias the comparison, but it differs from EC2's
 registered pool. bakeoff's `report.py` marks such an arm `unregistered-io`
-because the warning contains "not registered"; the `rl72` branch (cdc64b1
+because the warning contains "not registered"; the `rl72` branch (cdc64b1)
 excludes that phrase. Segments and read slots are registered in
 every arm.
 
