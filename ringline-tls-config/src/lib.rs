@@ -575,9 +575,10 @@ mod tests {
             ringline_tls::ClientConnection::new(client.rustls_config().clone(), name).unwrap();
         let mut hello = Vec::new();
         c.write_tls(&mut hello).unwrap();
-        // 1216 bytes of ML-KEM-768 encapsulation key plus 32 of X25519 in
-        // the hybrid share, and 32 more in the separate X25519 share.
-        assert!(hello.len() > 1216 + 32 + 32, "{}", hello.len());
+        // 1184 bytes of ML-KEM-768 encapsulation key plus 32 of X25519 in
+        // the 1216-byte hybrid share, and 32 more in the separate X25519
+        // share.
+        assert!(hello.len() > 1184 + 32 + 32, "{}", hello.len());
 
         let c = handshake(&server, &client);
         assert_eq!(

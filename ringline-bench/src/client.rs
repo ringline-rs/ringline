@@ -430,14 +430,14 @@ mod ringline_client {
         }
     }
 
-    /// A client TLS config that accepts any server certificate, on the ring
-    /// provider.
+    /// A client TLS config that accepts any server certificate, on the
+    /// aws-lc-rs provider.
     fn no_verify_tls_config() -> ringline::TlsClientConfig {
         let config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
             rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_safe_default_protocol_versions()
-        .expect("ring supports the default TLS versions")
+        .expect("aws-lc-rs supports the default TLS versions")
         .dangerous()
         .with_custom_certificate_verifier(std::sync::Arc::new(NoVerify))
         .with_no_client_auth();
