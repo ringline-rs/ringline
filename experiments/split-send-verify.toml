@@ -104,8 +104,8 @@ mutate() {
   # Review fixes (ae82393b and later): the close a dropped last half makes
   # shuts the write half first; shutdown_write and abort clear split_open.
   mutate close_no_shut "--test tls_split_send between_pieces" ringline/src/backend/uring/driver.rs \
-    '        if self.send_queues[conn_index as usize].take_split_open(generation) {' \
-    '        if false && self.send_queues[conn_index as usize].take_split_open(generation) {'
+    '        if self.send_queues[conn_index as usize].truncate_split_open(generation) {' \
+    '        if false && self.send_queues[conn_index as usize].truncate_split_open(generation) {'
   mutate shutdown_keeps_split "--test split_send sends_after_shutdown_write" ringline/src/runtime/io.rs \
     '            driver.send_queues[self.conn_index as usize].take_split_open(self.generation);
             let mut ctx' \
@@ -114,6 +114,17 @@ mutate() {
     '            state.take_split_open(self.generation);
 ' \
     ''
+  # The cancellation's byte counts in later sends' errors: the refusal
+  # ignoring the record (both drop tests), and shutdown_write recording one
+  # (the shutdown test, which expects the plain EPIPE).
+  mutate name_ignored "--test split_send dropp" ringline/src/handler.rs \
+    '            Some(s) if s.generation == generation => Some(split_truncated_error(s)),' \
+    '            Some(s) if s.generation == generation && false => Some(split_truncated_error(s)),'
+  mutate shutdown_records "--test split_send sends_after_shutdown_write" ringline/src/runtime/io.rs \
+    '            driver.send_queues[self.conn_index as usize].take_split_open(self.generation);
+            let mut ctx' \
+    '            driver.send_queues[self.conn_index as usize].truncate_split_open(self.generation);
+            let mut ctx'
 } 2>&1 | tee /home/anvil/verify.log
 '''
 
@@ -126,7 +137,7 @@ for gate in gate_backend gate_fmt gate_clippy_uring gate_clippy_mio gate_clippy_
   if grep -q "^${gate}=0" verify.log; then echo "ok   ${gate}"; else echo "FAIL ${gate}: $(grep -oE "^${gate}=.*" verify.log | head -1)"; fail=1; fi
 done
 # A mutation must turn the tests red: a non-zero exit code.
-for m in no_split no_split_refusal drop_no_truncate close_no_shut shutdown_keeps_split abort_keeps_split; do
+for m in no_split no_split_refusal drop_no_truncate close_no_shut shutdown_keeps_split abort_keeps_split name_ignored shutdown_records; do
   rc=$(grep -oE "^mutation_${m}=.*" verify.log | head -1 | cut -d= -f2)
   if [ -n "$rc" ] && [ "$rc" != "0" ] && [ "$rc" != "anchor" ]; then echo "ok   mutation_${m} (rc=$rc)"; else echo "FAIL mutation_${m}: rc=$rc"; fail=1; fi
 done
