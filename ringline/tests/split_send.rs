@@ -542,3 +542,249 @@ fn sends_after_abort_between_pieces_fail_with_connection_aborted() {
     );
     assert!(end.is_err(), "a reset, not a FIN: {end:?}");
 }
+
+// ── Forwards against a split send ───────────────────────────────────────
+
+/// Whether the split send was between pieces after its first poll, its
+/// result, and the forward's result (the error's kind, if it failed).
+type FwdResult = (bool, Result<(), String>, Result<(), ErrorKind>);
+
+static FWD_BETWEEN: Mutex<Option<FwdResult>> = Mutex::new(None);
+
+/// A forward installed before the split send's first poll, which the
+/// borrow rules allow since `send_backpressured` does not hold the half.
+
+struct FwdBetween;
+
+impl AsyncEventHandler for FwdBetween {
+    fn on_accept(&self, mut conn: Connection) -> impl Future<Output = ()> + 'static {
+        async move {
+            if !go(&mut conn).await {
+                return;
+            }
+            let data = pattern(LARGE_LEN);
+            let (mut tx, mut rx) = conn.split();
+            {
+                let split = tx.send_backpressured(&data);
+                let mut split = Box::pin(split);
+                let mut fwd = Box::pin(rx.forward_to_conn(&mut tx, 3));
+                let pending = poll_once(&mut split).await;
+                let (split, fwd) = futures_util::future::join(split, fwd.as_mut()).await;
+                *FWD_BETWEEN.lock().unwrap() = Some((
+                    pending,
+                    split.map(|_| ()).map_err(|e| e.to_string()),
+                    fwd.map(|_| ()).map_err(|e| std::io::Error::from(e).kind()),
+                ));
+            }
+            tx.close();
+        }
+    }
+    fn create_for_worker(_id: usize) -> Self {
+        FwdBetween
+    }
+}
+
+/// The forward's bytes arrive after the message or not at all: a chunk that
+/// reaches the sink while the split send is between pieces is refused, and
+/// the forward fails with the refusal a plain send gets there (`Other`).
+#[test]
+fn a_forward_installed_before_a_split_send_does_not_land_between_pieces() {
+    let (shutdown, handles) = RinglineBuilder::new(config())
+        .bind("127.0.0.1:0".parse().unwrap())
+        .launch::<FwdBetween>()
+        .expect("launch failed");
+    let addr = shutdown.bound_addr().expect("bound_addr").to_string();
+    wait_for_server(&addr);
+    let mut stream = TcpStream::connect(&addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    stream.write_all(b"g").unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    stream.write_all(b"FWD").unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    let mut got = Vec::new();
+    let _ = stream.read_to_end(&mut got);
+    shutdown.shutdown();
+    common::join_workers(&shutdown, handles);
+    let (pending, split, fwd) = FWD_BETWEEN.lock().unwrap().take().expect("handler ran");
+    let pos = got.windows(3).position(|w| w == b"FWD");
+    assert!(pending, "the split send was between pieces");
+    assert_eq!(split, Ok(()));
+    assert!(
+        pos.is_none() || pos == Some(LARGE_LEN),
+        "forwarded bytes landed inside the message at {pos:?}"
+    );
+    assert_eq!(&got[..LARGE_LEN], &pattern(LARGE_LEN)[..]);
+    match fwd {
+        Ok(()) => assert_eq!(pos, Some(LARGE_LEN), "a forward that succeeded"),
+        Err(kind) => {
+            assert_eq!(kind, ErrorKind::Other, "the split refusal");
+            assert_eq!(pos, None);
+        }
+    }
+}
+
+/// The forward's error: its kind, `raw_os_error()` and message.
+static FWD_AFTER: Mutex<Option<(ErrorKind, Option<i32>, String)>> = Mutex::new(None);
+
+/// A forward running when the split send is dropped between pieces.
+
+struct FwdAfterDrop;
+
+impl AsyncEventHandler for FwdAfterDrop {
+    fn on_accept(&self, mut conn: Connection) -> impl Future<Output = ()> + 'static {
+        async move {
+            if !go(&mut conn).await {
+                return;
+            }
+            let data = pattern(LARGE_LEN);
+            let (mut tx, mut rx) = conn.split();
+            {
+                let mut split = Box::pin(tx.send_backpressured(&data));
+                let mut fwd = Box::pin(rx.forward_to_conn(&mut tx, 3));
+                assert!(poll_once(&mut split).await);
+                drop(split);
+                let r = fwd.as_mut().await;
+                let e = std::io::Error::from(r.unwrap_err());
+                *FWD_AFTER.lock().unwrap() = Some((e.kind(), e.raw_os_error(), e.to_string()));
+            }
+            tx.close();
+        }
+    }
+    fn create_for_worker(_id: usize) -> Self {
+        FwdAfterDrop
+    }
+}
+
+/// The forward's next chunk is refused with the truncation message the
+/// other sends get, not a plain `EPIPE`.
+#[test]
+fn a_running_forward_after_a_dropped_split_send_names_the_truncation() {
+    let (shutdown, handles) = RinglineBuilder::new(config())
+        .bind("127.0.0.1:0".parse().unwrap())
+        .launch::<FwdAfterDrop>()
+        .expect("launch failed");
+    let addr = shutdown.bound_addr().expect("bound_addr").to_string();
+    wait_for_server(&addr);
+    let mut stream = TcpStream::connect(&addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    stream.write_all(b"g").unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    stream.write_all(b"FWD").unwrap();
+    let mut got = Vec::new();
+    let _ = stream.read_to_end(&mut got);
+    shutdown.shutdown();
+    common::join_workers(&shutdown, handles);
+    let (kind, raw, msg) = FWD_AFTER.lock().unwrap().take().expect("handler ran");
+    assert_eq!(kind, ErrorKind::BrokenPipe);
+    assert_eq!(raw, None, "ringline's message, not the OS error");
+    assert!(
+        msg.starts_with("write half shut: a split send was cancelled after "),
+        "{msg}"
+    );
+}
+
+/// A peer reset closes the connection and drops its task, the split send
+/// with it: whether the first connection's task ended, its result if it ran
+/// to the end, and, on a second connection, whether every slot had come back
+/// and whether a split send there arrived whole.
+static RESET: Mutex<(bool, Option<String>, Option<bool>)> = Mutex::new((false, None, None));
+
+/// Records that the task holding it ended, by return or by being dropped.
+struct Ended;
+
+impl Drop for Ended {
+    fn drop(&mut self) {
+        RESET.lock().unwrap().0 = true;
+    }
+}
+
+struct ResetBetween;
+
+impl AsyncEventHandler for ResetBetween {
+    fn on_accept(&self, mut conn: Connection) -> impl Future<Output = ()> + 'static {
+        async move {
+            if !go(&mut conn).await {
+                return;
+            }
+            let data = pattern(LARGE_LEN);
+            if RESET.lock().unwrap().0 {
+                // The second connection.
+                let returned = slots_returned().await;
+                RESET.lock().unwrap().2 = Some(returned);
+                let _ = conn.send_backpressured(&data).await;
+                conn.close();
+                return;
+            }
+            let _ended = Ended;
+            let r = conn.send_backpressured(&data).await;
+            let later = conn.send(b"x").err();
+            RESET.lock().unwrap().1 = Some(format!(
+                "split={:?} later={:?}",
+                r.map(|_| ()).map_err(|e| e.to_string()),
+                later.map(|e| (e.kind(), e.to_string()))
+            ));
+        }
+    }
+    fn create_for_worker(_id: usize) -> Self {
+        ResetBetween
+    }
+}
+
+#[test]
+fn a_peer_reset_between_pieces_ends_the_task_and_returns_the_slots() {
+    use std::os::fd::AsRawFd;
+    let (shutdown, handles) = RinglineBuilder::new(config())
+        .bind("127.0.0.1:0".parse().unwrap())
+        .launch::<ResetBetween>()
+        .expect("launch failed");
+    let addr = shutdown.bound_addr().expect("bound_addr").to_string();
+    wait_for_server(&addr);
+    let stream = TcpStream::connect(&addr).unwrap();
+    (&stream).write_all(b"g").unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    let lin = libc::linger {
+        l_onoff: 1,
+        l_linger: 0,
+    };
+    // SAFETY: `lin` outlives the call and the length is its size.
+    unsafe {
+        libc::setsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_LINGER,
+            &lin as *const _ as *const libc::c_void,
+            std::mem::size_of::<libc::linger>() as libc::socklen_t,
+        );
+    }
+    drop(stream);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !RESET.lock().unwrap().0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let mut second = TcpStream::connect(&addr).unwrap();
+    second
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    second.write_all(b"g").unwrap();
+    let mut got = Vec::new();
+    let _ = second.read_to_end(&mut got);
+    shutdown.shutdown();
+    common::join_workers(&shutdown, handles);
+    let (ended, result, returned) = RESET.lock().unwrap().clone();
+    assert!(ended, "the first connection's task did not end");
+    if let Some(r) = result {
+        assert!(
+            !r.contains("cancelled"),
+            "a reset is not a cancellation: {r}"
+        );
+    }
+    assert_eq!(returned, Some(true), "every slot came back");
+    assert!(
+        got == pattern(LARGE_LEN),
+        "the second split send arrived whole"
+    );
+}

@@ -3557,11 +3557,11 @@ mod tests {
             });
         el.driver.forward_feeder[sink as usize] = Some(source);
         let chunk = vec![0u8; 1 << 16];
-        assert!(el.driver.forward_push(source, &chunk));
+        assert!(el.driver.forward_push(source, &chunk).is_ok());
 
         assert!(el.driver.abort(sink));
         assert!(
-            !el.driver.forward_push(source, &chunk),
+            el.driver.forward_push(source, &chunk).is_err(),
             "a forward into an aborted sink is refused"
         );
         // Queued directly, past the `closing_refusal` an aborted connection's
@@ -3784,7 +3784,7 @@ mod tests {
             });
         el.driver.forward_feeder[sink as usize] = Some(source);
         let chunk = vec![0u8; 64];
-        assert!(el.driver.forward_push(source, &chunk));
+        assert!(el.driver.forward_push(source, &chunk).is_ok());
 
         el.fail_connection_on_send_error(sink, io::Error::from_raw_os_error(libc::ECONNRESET));
         assert!(
@@ -3796,7 +3796,7 @@ mod tests {
             "precondition: the sink's close is still pending"
         );
         assert!(
-            !el.driver.forward_push(source, &chunk),
+            el.driver.forward_push(source, &chunk).is_err(),
             "a forward into a sink whose write failed is refused"
         );
         assert_eq!(
