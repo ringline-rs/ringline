@@ -16046,7 +16046,8 @@ mod tests {
         );
     }
 
-    /// As [`tls_zc_test_loop`], under `TlsSendZcPoolLimit::ZeroCopyHeld`.
+    /// As [`tls_zc_test_loop`], with `TlsSendZcPoolLimit::ZeroCopyHeld` set
+    /// explicitly so the tests do not depend on the default.
     fn tls_zc_held_test_loop() -> AsyncEventLoop<NoopHandler> {
         make_test_loop_with_config(
             test_config_builder()

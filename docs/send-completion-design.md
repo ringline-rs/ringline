@@ -225,29 +225,34 @@ many bytes (RINGLINE-62; `docs/journal/2026-12-tls-send-zc.md`).
   copying sends and reservations; the non-reading-peer test
   (`under_zero_copy_held_a_peer_that_does_not_read_holds_at_most_half_the_pool`)
   shows a peer whose notifications never come holding 15 of 32 slots
-  while another connection takes 16. On EC2 (c8gn.8xlarge, Linux 7.3.4,
-  4 MiB replies, 32 connections a worker, 2048 slots, 4 repetitions a
+  while another connection takes 16. On EC2 (c8gn.8xlarge, Linux 7.3.4
+  with the huge-page charge (truesize) patch, 4 MiB replies, 32 connections a worker, 2048 slots, 4 repetitions a
   cell) sealed ciphertext queued behind each connection's send held about
   1170 of the 1470 used slots when `PoolUsed` refused a run, and
   zero-copy runs 27-30. `PoolUsed` sent 0.75-0.86 runs per request
   zero-copy against 7.2 under `ZeroCopyHeld`, which used 12.9% fewer
   kcyc/req, served 14.8% more requests per second and had a 14.9% lower
-  GET p99 (spread between repetitions 4-8%). `ZeroCopyHeld` at 2048 slots
-  matched `PoolUsed` at 8192 slots (-0.5% kcyc/req, inside the spread). At
+  GET p99, each beyond the spread between repetitions. `ZeroCopyHeld` at
+  2048 slots matched `PoolUsed` at 8192 slots on kcyc/req (-0.5%, inside
+  the spread) and requests per second (+0.5%); its GET p99 was 6.8%
+  higher. At
   1 MiB every pair was inside the spread. Under `ZeroCopyHeld` a run was
-  refused under 0.1% of checks in a sample window; over a whole run it was
+  refused under 0.1% of checks in the steady-state measurement window; over a whole run it was
   refused 0-2 times at 2048 slots and 10-28 times at 8192 slots (4 MiB).
-  The rack (4 repetitions a cell, 4 workers, 128 connections) agrees:
-  6.1 runs per request against 0.8, 27.7% more requests per second, 12.7%
-  fewer kcyc/req. The journal has the cells and the rack's single-run
+  The rack (Debian, Linux 7.1, base-page pool, 4 repetitions a cell, 4
+  workers, 128 connections) agrees: 5.8-6.5 runs per request against
+  0.76-0.91, 27.7% more requests per second, 12.7% fewer kcyc/req. There
+  `ZeroCopyHeld` refused 15% of checks at 2048 slots; the cause is not
+  known. The journal has the cells and the rack's single-run
   first look.
 - Sizing the pool. Under `ZeroCopyHeld` a run is refused when zero-copy
   holdings, with the run, would pass half the pool, so a pool smaller
   than twice the peak holdings refuses some runs. On the rack at 4 MiB
   replies with an 8192-slot pool under `PoolUsed` (which refused 0.4% of
-  runs), zero-copy runs held 1440 slots (22 MiB) a worker on average at a
-  check (median of 4 repetitions, 4 workers, 128 connections). Twice that
-  mean is a lower bound; `ringline/tls_zc_pool` reports the mean holdings
+  runs), zero-copy runs held 1440 slots (22.6 MiB) a worker on average at
+  a check (median of 4 repetitions, 4 workers, 128 connections); on EC2 at
+  2048 slots they held about 450. Twice the mean is a lower bound, and
+  holdings depend on the platform; `ringline/tls_zc_pool` reports the mean holdings
   of a given workload. Under `PoolUsed` the pool must also hold the
   ciphertext sealed ahead of the wire, the replies queued on each
   connection. With `tls_send_zc_registered` every slot is registered and
@@ -352,7 +357,7 @@ effect only with a non-zero `tls_send_zc_threshold`,
 
 #### The half-pool rule at 4 MiB replies
 
-At 4 MiB the half-pool rule sends most runs copying (0.5-0.95
+At 4 MiB `PoolUsed` sends most runs copying (0.5-0.95
 zero-copy runs per request, against 7.1-7.3 before the rule). On EC2
 7.3.4, registration gains 2.3% kcyc/req there against 6.8% at 1 MiB; on
 the rack neither size moved outside the floor.

@@ -55,9 +55,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   keeps the TLS zero-copy runs of `tls_send_zc_threshold` to half the send
   pool. `ZeroCopyHeld`, the default, copies a run only when the slots held
   by zero-copy runs, the run's own included, would exceed half the pool, so
-  ciphertext queued behind a connection's send no longer turns zero-copy
+  ciphertext queued behind a connection's send does not turn zero-copy
   off. `PoolUsed` copies a run while fewer than half the pool's slots are
-  free, whatever holds them. On EC2 (c8gn.8xlarge, Linux 7.3.4, 4 MiB TLS
+  free, whatever holds them. On EC2 (c8gn.8xlarge, Linux 7.3.4 with the huge-page charge (truesize) patch, 4 MiB TLS
   replies, 32 connections a worker, 2048 slots, 4 repetitions a cell),
   `PoolUsed` sent 0.75-0.86 runs per request zero-copy and `ZeroCopyHeld`
   7.2, with 12.9% fewer cycles per request, 14.8% more requests per second

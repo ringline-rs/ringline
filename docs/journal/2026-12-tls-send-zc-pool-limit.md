@@ -219,9 +219,10 @@ Validity, from the write-up: in all 32 arms `tls_send_zc_fixed` equals
 | 1 MiB | 8192 | zero-copy-held | 1686 (16.5%) | 8762 | 10846 | 1.80 |
 
 - 4 MiB, 2048 slots, held against used: -12.9% kcyc/req, +14.8% req/s,
-  -14.9% GET p99. All three are beyond the spread.
+  -14.9% GET p99. All three exceed both cells' spreads (the BAKEOFF-21
+  write-up; the table gives only the kcyc/req spread).
 - Held at 2048 slots against used at 8192 slots: -0.5% kcyc/req, within the
-  floor. The limit gets the 8192-slot result from the 2048-slot pool.
+  floor; req/s +0.5%. GET p99 was 6.8% higher (41156 against 38535 us).
 - 1 MiB: every pair is within the floor. The 16.5% spread of 1 MiB held at
   8192 slots comes from one rep (r1, `01a25cc9-a768`).
 - Refusals under `ZeroCopyHeld`: under 0.001 of checks in each sample
@@ -264,16 +265,20 @@ two differ by a sample-window boundary: 194041/194041, 193766/193766,
   floor (used against used2: +0.3% req/s, -0.4% kcyc/req). It confirms
   rep 0 (+29.3%, -14.1%) with three more reps.
 - 4 MiB, held against used8k: req/s 971.5 against 1030 (-5.7%), a real
-  difference; kcyc/req -3.0%, within the floor. On the rack, held at 2048
+  difference; kcyc/req +3.1%, within the floor. On the rack, held at 2048
   slots is within 6% of the 8192-slot pool on throughput.
-- 4 MiB GET p99 spreads 15-67% in every cell, including the A-vs-A pair, so
+- 4 MiB GET p99 spreads 16-67% in every cell, including the A-vs-A pair, so
   the rack says nothing about p99 at 4 MiB. EC2's p99 spreads were smaller.
-- 1 MiB, held against used: +1.7% req/s, +0.2% kcyc/req, both within the
+- 1 MiB, held against used: +1.7% req/s, -0.2% kcyc/req, both within the
   floor. No regression at 1 MiB.
 - The rack's refusals under held at 4 MiB were 15.3% of checks (EC2: under
-  0.1% of checks in a sample window), since the rack's 128 connections over
-  4 workers hold more at the same pool size than EC2's 32 connections a
-  worker. I have not tested that explanation. At a refusal, zero-copy runs
+  0.1% of checks in a sample window). Both run 32 connections a worker (the
+  rack's 128 over 4 workers), so connection count does not explain it. The
+  setups differ in pool pages (base against huge), kernel (Debian 7.1
+  against 7.3.4 with the truesize patch) and hardware; which of these
+  matters is not tested. Zero-copy holdings differ to match: about 450 slots
+  a check on EC2 at 2048 slots, 1440 on the rack under `used8k`. At a
+  refusal, zero-copy runs
   held 1020 slots, at the bound.
 - Memory held by zero-copy runs, `used8k`, 4 MiB: 1440 slots a worker at a
   check (median of 4).
@@ -291,21 +296,24 @@ Evidence:
   on EC2: 1166-1175 of 1465-1475), not zero-copy runs (under 3%). So the
   rule, and not only the pool size, is what costs zero-copy at 4 MiB.
 - EC2, 4 reps a cell, 4 MiB, 2048 slots: held against used is -12.9%
-  kcyc/req, +14.8% req/s, -14.9% GET p99, each beyond the 4-8% spread, and
-  7.2 against 0.75-0.86 zero-copy runs per request. Held at 2048 slots
-  equals used at 8192 slots (-0.5%, within the floor).
+  kcyc/req, +14.8% req/s, -14.9% GET p99, each beyond both cells' spreads
+  (BAKEOFF-21), and 7.2 against 0.75-0.86 zero-copy runs per request. Held
+  at 2048 slots matches used at 8192 slots on kcyc/req (-0.5%, within the
+  floor) and req/s; GET p99 was 6.8% higher.
 - Rack, 4 reps a cell: +27.7% req/s, -12.7% kcyc/req at 4 MiB.
 - 1 MiB, both: within the floor, no regression.
 - The bound holds: zero-copy runs hold at most half the pool (the
   non-reading-peer test, and the verify gate's mutations).
 - Refusals under `ZeroCopyHeld` are under 0.1% of checks on EC2 and 15% on
-  the rack at 4 MiB with 2048 slots. The pool still needs about twice the
-  mean zero-copy holdings: 1440 slots a worker on the rack (`used8k`).
+  the rack at 4 MiB with 2048 slots. Twice the mean holdings is a lower
+  bound for a pool `ZeroCopyHeld` never refuses: 2880 slots a worker on the
+  rack (1440 under `used8k`), while EC2 at 2048 slots refused under 0.1%.
+  The figure depends on the platform; `ringline/tls_zc_pool` measures it.
 
 Not measured: other reply sizes between 1 and 4 MiB, other connection
 counts, and the 8192-slot cells' refusals beyond the figures above.
 
 Prediction results: 1 holds (rack, three arms, and EC2 occupancy);
 2 holds (`used8k` held 1390 slots on rep 0, 1440 over 4 reps); 3 holds (4
-MiB: 6.1 against 0.8 runs/req; 1 MiB within the floor); 4 holds for used8k
+MiB: 5.80-6.47 against 0.76-0.91 runs/req; 1 MiB within the floor); 4 holds for used8k
 and held, not for used.
