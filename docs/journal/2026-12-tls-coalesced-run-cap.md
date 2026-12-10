@@ -299,8 +299,8 @@ submission.
   fell 1% (0.366 against 0.362 M), less than one run per arm can
   resolve.
 - On the rack at 4 MiB with 2048 slots, zero-copy runs held the limit's
-  half of the pool at every refusal at c128 (batch b). Slots stay held until
-  the peer acknowledges the bytes, so pool size and acknowledgement time
+  half of the pool, within 4 slots, at every refusal at c128 (batch b).
+  Slots stay held until the peer acknowledges the bytes, so pool size and acknowledgement time
   decide when the limit refuses, and the run cap decides how many bytes
   each refusal sends copying: about 11% of a 4 MiB reply at cap 32 and 45%
   at cap 512.
