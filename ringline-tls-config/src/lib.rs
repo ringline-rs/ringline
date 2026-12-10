@@ -16,8 +16,11 @@
 //! # Ok::<(), ringline_tls_config::Error>(())
 //! ```
 //!
-//! The builders use rustls's *ring* crypto provider and enable TLS 1.2 and
-//! TLS 1.3.
+//! The builders enable TLS 1.2 and TLS 1.3 and use rustls's aws-lc-rs crypto
+//! provider, which offers the post-quantum hybrid key exchange
+//! `X25519MLKEM768` first and falls back to `X25519`, P-256 or P-384 with a
+//! peer that does not support it. On Hermit, where aws-lc-rs does not build,
+//! they use the *ring* provider, which has no post-quantum key exchange.
 //!
 //! # Escape hatches
 //!
@@ -442,13 +445,19 @@ fn default_versions() -> Vec<TlsVersion> {
     vec![TlsVersion::Tls13, TlsVersion::Tls12]
 }
 
-/// rustls's *ring* provider, named explicitly. `ServerConfig::builder()`
+/// The builders' crypto provider: aws-lc-rs, or *ring* on Hermit (see
+/// `Cargo.toml`). It is named explicitly because `ServerConfig::builder()`
 /// and the verifier builders panic when no process default provider is
 /// installed and rustls's features do not name exactly one provider (both
 /// `ring` and `aws_lc_rs`, or `custom-provider`).
 fn provider() -> Arc<ringline_tls::crypto::CryptoProvider> {
-    Arc::new(ringline_tls::crypto::aws_lc_rs::default_provider())
+    Arc::new(provider_impl::default_provider())
 }
+
+#[cfg(not(target_os = "hermit"))]
+use ringline_tls::crypto::aws_lc_rs as provider_impl;
+#[cfg(target_os = "hermit")]
+use ringline_tls::crypto::ring as provider_impl;
 
 fn rustls_versions(
     versions: &[TlsVersion],
@@ -604,8 +613,8 @@ mod tests {
     }
 
     #[test]
-    fn every_ring_suite_is_named() {
-        for suite in ringline_tls::crypto::aws_lc_rs::default_provider().cipher_suites {
+    fn every_provider_suite_is_named() {
+        for suite in provider_impl::default_provider().cipher_suites {
             let ours = CipherSuite::from_rustls(suite.suite());
             assert!(
                 !matches!(ours, CipherSuite::Unknown(_)),

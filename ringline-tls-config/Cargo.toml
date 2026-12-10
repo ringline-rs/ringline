@@ -10,11 +10,21 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-# ringline-rs/rustls, a fork of rustls; see the workspace Cargo.toml.
-# `tls12` because the builders enable TLS 1.2 next to 1.3 by default.
-ringline-tls = { workspace = true, features = ["std", "aws_lc_rs", "tls12"] }
 rustls-pki-types = { workspace = true }
 thiserror = { workspace = true }
+
+# ringline-rs/rustls, a fork of rustls; see the workspace Cargo.toml.
+# `tls12` because the builders enable TLS 1.2 next to 1.3 by default.
+# ringline-tls's crypto provider is chosen here and in `provider`
+# (src/lib.rs); ringline enables no provider of its own. It is aws-lc-rs, preferring the post-quantum
+# X25519MLKEM768 key exchange, on every target except Hermit. aws-lc-sys
+# does not build for Hermit (it needs libc headers Hermit lacks), so Hermit
+# uses ring, which has no post-quantum key exchange.
+[target.'cfg(not(target_os = "hermit"))'.dependencies]
+ringline-tls = { workspace = true, features = ["std", "aws_lc_rs", "prefer-post-quantum", "tls12"] }
+
+[target.'cfg(target_os = "hermit")'.dependencies]
+ringline-tls = { workspace = true, features = ["std", "ring", "tls12"] }
 
 [dev-dependencies]
 rcgen = { workspace = true }
