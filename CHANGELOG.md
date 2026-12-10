@@ -479,7 +479,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   and key, ALPN, `max_fragment_size` and the TLS versions;
   `TlsClientConfig::builder()` takes root certificates or trust anchors
   (for example `webpki_roots::TLS_SERVER_ROOTS`), ALPN, `max_fragment_size`
-  and the TLS versions. Both select rustls's *ring* provider explicitly.
+  and the TLS versions. Both select their crypto provider explicitly:
+  aws-lc-rs with `X25519MLKEM768` preferred, or *ring* on Hermit.
   `from_rustls`, `rustls_config` and `ringline::tls_config::rustls` wrap or
   expose a rustls config for what the builders do not cover, such as a
   custom verifier or client certificates. Design:
@@ -732,6 +733,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   atomic refcount operations per GET reply. No mio run has measured it.
 
 ### Changed
+
+- The crypto provider of `TlsConfig::builder()` and
+  `TlsClientConfig::builder()` (ringline-tls-config, re-exported as
+  `ringline::tls_config`) is aws-lc-rs instead of *ring*, on every target
+  except Hermit. rustls 0.23.48 deprecates its *ring* provider ("no support
+  for post-quantum algorithms"), and *ring* has no ML-KEM.
+  - Key exchange: the builders offer the post-quantum hybrid group
+    `X25519MLKEM768` first (rustls's `prefer-post-quantum`), then `X25519`,
+    P-256 and P-384. A client's first flight carries an `X25519MLKEM768` key
+    share (1216 bytes, 1184 of them the ML-KEM-768 encapsulation key) next
+    to an `X25519` one, so its ClientHello grows by about 1.2 KB: 1473 bytes
+    against 253 in ringline-tls-config's test configuration. That no longer
+    fits one 1460-byte TCP segment, and a peer or middlebox that expects the
+    ClientHello in one segment can fail the handshake. A builder server
+    negotiates `X25519MLKEM768` with any client that lists it ahead of the
+    other groups the server supports, since rustls follows the client's
+    group order, and replies with a 1120-byte share in place of 32 bytes;
+    the handshake CPU cost was not measured. A peer without
+    `X25519MLKEM768` agrees on `X25519` from the client's `X25519` share,
+    with no extra round trip.
+  - The builders have no option to turn ML-KEM off. Build a config whose
+    provider's `kx_groups` omit `X25519MLKEM768` and pass it to
+    `TlsClientConfig::from_rustls`, or to `TlsConfig::from_rustls` for a
+    server.
+  - Copies: on the unbuffered engine (the default), a TLS 1.3 application-data
+    record on an AES-GCM suite is sealed from the caller's buffer into the
+    send slot, and its plaintext is no longer copied (0 copies, from 1). Two
+    builder peers negotiate `TLS13_AES_256_GCM_SHA384`. ChaCha20-Poly1305 still
+    costs 1 copy, and TLS 1.2 2.
+  - Hermit builds keep *ring*, selected with `cfg(target_os = "hermit")`,
+    because aws-lc-sys does not build for Hermit. They have no post-quantum
+    key exchange.
+  - Building ringline now compiles aws-lc-sys (C, with the `cc` crate; no
+    cmake or nasm on Linux x86_64 or macOS aarch64) in place of *ring*.
+  - ringline-quic's QUIC stack uses ringline-quic-proto's
+    `rustls-aws-lc-rs`, or `rustls-ring` on Hermit.
+  - A configuration passed to `TlsConfig::from_rustls` or
+    `TlsClientConfig::from_rustls` keeps the provider it was built with.
 
 - **Breaking:** `bind_unix` and `connect_unix` refuse a path containing a
   NUL byte at any position, with `InvalidInput`, as std's
@@ -1458,8 +1497,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   aws-lc-rs on an AES-GCM suite outside FIPS mode it costs no copy: rustls
   seals from the plaintext slice into the destination. `send_parts`
   gathers its parts first and costs one more copy in each case.
-  ringline's builders use ring; the aws-lc-rs cases apply to a configuration
-  built with that provider and passed to `TlsConfig::from_rustls`. On
+  The builders use aws-lc-rs except on Hermit (see Changed), so their TLS
+  1.3 AES-GCM sends cost no copy; on Hermit they use ring and cost 1. On
   receive, rustls lends each decrypted record from ringline's ciphertext
   buffer instead of copying it out, on either TLS version and with any
   provider. TLS 1.2, or TLS 1.3 with another provider, still costs 2 copies

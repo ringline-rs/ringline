@@ -1,0 +1,94 @@
+# RINGLINE-73: clean debug build time of the workspace before (ring) and
+# after (aws-lc-rs), one run each in one VM, sccache off; and which builder
+# aws-lc-sys used. A rerun of step 1 and 2 of aws-lc-validation.toml, whose
+# first run printed no times (no `bc` in the image) and globbed the old
+# build-directory layout. Order: after, before, after again, so a drift
+# across the VM's life shows as a difference between the two after runs.
+name = "ringline aws-lc-rs build time, with sccache stats (RINGLINE-73)"
+
+[params]
+src = "src-rl73b.tgz"
+
+[[jobs]]
+name = "build-time"
+tags = ["validation"]
+
+[[jobs.steps]]
+uses = "systemslab/download-artifact"
+[jobs.steps.with]
+name = "{src}"
+path = "src.tgz"
+
+[[jobs.steps]]
+type = "anvil-vm"
+label = "clean builds, before and after"
+shape = "z4.c"
+image = "debian-13-6.12"
+slots = 1
+memory_gib = 16
+ports = 0
+gpu = false
+boot_timeout = 300
+payload_timeout = 5400
+inputs = [{ src = "src.tgz", dest = "/home/anvil" }]
+artifacts = ["/home/anvil/build-time.log"]
+upload = true
+payload = '''
+set -uo pipefail
+cd /home/anvil
+exec > >(tee /home/anvil/build-time.log) 2>&1
+cat /etc/anvil-instance.json 2>/dev/null; echo
+uname -srm; nproc; cargo --version; rustc --version
+echo "cmake: $(command -v cmake || echo absent)"; echo "nasm: $(command -v nasm || echo absent)"
+tar xzf src.tgz && tar xf before.tar && tar xf after.tar
+for t in before after; do (cd $t && cargo fetch --locked -q); done
+export RUSTC_WRAPPER= CARGO_BUILD_RUSTC_WRAPPER=
+run() { # tree, label
+  rm -rf /home/anvil/tgt-$2
+  echo "sccache before $2:"; sccache --show-stats 2>&1 | grep -E 'Compile requests|Cache hits|Cache misses' | head -4
+  local s=$(date +%s%N)
+  (cd $1 && CARGO_TARGET_DIR=/home/anvil/tgt-$2 cargo build --locked --workspace -q --timings); local rc=$?
+  local e=$(date +%s%N)
+  echo "BUILD_TIME $2 rc=$rc ms=$(( (e - s) / 1000000 ))"
+  echo "sccache after $2:"; sccache --show-stats 2>&1 | grep -E 'Compile requests|Cache hits|Cache misses' | head -4
+  # The slowest units and the C crates, from cargo's timing report.
+  f=$(ls -t /home/anvil/tgt-$2/cargo-timings/cargo-timing-*.html 2>/dev/null | head -1)
+  [ -n "$f" ] && python3 - "$f" "$2" <<'PY'
+import json, re, sys
+h = open(sys.argv[1]).read()
+m = re.search(r"const UNIT_DATA = (\[.*?\]);", h, re.S)
+if not m:
+    print("no UNIT_DATA"); sys.exit()
+u = json.loads(m.group(1))
+u.sort(key=lambda x: -x["duration"])
+print(f"TIMINGS {sys.argv[2]} top:", ", ".join(f"{x['name']}{'(' + x['target'].strip() + ')' if x['target'].strip() else ''} {x['duration']:.1f}s" for x in u[:8]))
+for x in u:
+    if x["name"] in ("ring", "aws-lc-sys", "aws-lc-rs"):
+        print(f"TIMINGS {sys.argv[2]} {x['name']}{x['target']} {x['duration']:.1f}s")
+PY
+}
+run after after1
+run before before
+run after after2
+echo "=== aws-lc-sys builder (after2)"
+for d in /home/anvil/tgt-after2/debug/build/aws-lc-sys/*/out /home/anvil/tgt-after2/debug/build/aws-lc-sys-*/out; do
+  [ -d "$d" ] || continue
+  echo "$d: $(find $d -maxdepth 1 -name '*.o' | wc -l) top-level .o files; CMakeCache: $(find $d -name CMakeCache.txt | head -1)"
+done
+for f in /home/anvil/tgt-after2/debug/build/aws-lc-sys/*/run/stdout /home/anvil/tgt-after2/debug/build/aws-lc-sys/*/output; do
+  [ -f "$f" ] && grep -i -E 'Building with|cmake|nasm' "$f" | sort -u | head -8
+done
+echo "=== ring in the before build, aws-lc-sys in after"
+ls -d /home/anvil/tgt-before/debug/build/ring*/ /home/anvil/tgt-before/debug/build/aws-lc-sys*/ 2>&1 | head -4
+ls -d /home/anvil/tgt-after2/debug/build/ring*/ /home/anvil/tgt-after2/debug/build/aws-lc-sys*/ 2>&1 | head -4
+echo DONE
+exit 0
+'''
+
+[[jobs.steps]]
+type = "shell"
+label = "three builds recorded"
+command = '''
+grep '^BUILD_TIME' build-time.log
+[ "$(grep -c '^BUILD_TIME .* rc=0 ms=[0-9]' build-time.log)" -eq 3 ]
+'''

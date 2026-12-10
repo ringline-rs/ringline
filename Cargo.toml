@@ -32,7 +32,7 @@ repository = "https://github.com/ringline-rs/ringline"
 
 [workspace.dependencies]
 # Internal crates
-ringline = { path = "ringline", version = "0.7.0-alpha.269" }
+ringline = { path = "ringline", version = "0.7.0-alpha.270" }
 ringline-tls-config = { path = "ringline-tls-config", version = "0.1.0" }
 ringline-quic = { path = "ringline-quic" }
 ringline-http = { path = "ringline-http" }
@@ -75,7 +75,7 @@ thiserror = "2"
 # Downstream resolvers respect this minimum even though the lockfile may
 # resolve higher.
 # 0.1.0 is based on quinn-proto 0.11.19.
-ringline-quic-proto = { version = "0.1.0", default-features = false, features = ["rustls-ring"] }
+ringline-quic-proto = { version = "0.1.0", default-features = false }
 # ringline-tls (ringline-rs/rustls) is a fork of rustls 0.23 under a new
 # name, with record-layer changes listed in its RINGLINE.md; ringline and
 # ringline-tls-config depend on it. It requires rustls-webpki >= 0.103.16.
@@ -104,10 +104,10 @@ ringline-tls = { version = "0.1.2", default-features = false }
 # ringline-bench's connect-bench client, ringline-benchmarks' tokio
 # comparison clients and its HTTP/2 benchmark server use them. Their floors
 # keep those builds off vulnerable versions.
-quinn-proto = { version = "0.11.19", default-features = false, features = ["rustls-ring"] }
+quinn-proto = { version = "0.11.19", default-features = false, features = ["rustls-aws-lc-rs"] }
 rustls = { version = "0.23.46", default-features = false }
 slab = "0.4"
-rcgen = "0.13"
+rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "pem"] }
 rustls-pki-types = "1"
 # webpki-roots >= 1.0.10 (dev-dependencies and benchmarks only):
 #   RUSTSEC-2026-0381    bundles emSign ECC Root CA - G3, which allows paths
