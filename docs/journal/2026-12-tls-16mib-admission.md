@@ -533,6 +533,78 @@ runs passes, and eight mutations turn the tests red (exit 101): the six
 above plus `name_ignored` and `shutdown_records`, the two mio mutations
 here.
 
+### Third review (of 3c897576)
+
+A fresh review found two defects on mio, both reproduced by its probe
+tests, and doc errors.
+
+- A forward installed before a split send's first poll wrote its bytes
+  between the pieces. `send_backpressured` does not borrow the half, so
+  `rx.forward_to_conn(&mut tx, n)` can be created while the split future is
+  alive. mio checked `split_refusal` only at the forward's install, and
+  `Driver::forward_push`, which queues each forwarded chunk, checked
+  nothing. `forward_push` now returns the refusal a send gets on the sink
+  (`split_refusal`, kind `Other`) and `forward_take_accumulated` ends the
+  forward with it. On io_uring each forwarded chunk goes through
+  `SendBuilder::submit` (or `send_inner` at `zero_copy_hold_cap`), both of
+  which check `split_refusal`; that was read, and the test below runs on
+  io_uring too.
+- A forward running when a split send was cancelled ended with a plain
+  `EPIPE`. `forward_push` now uses `write_shutdown_refusal`, which names
+  the truncation. The other `EPIPE`s on both backends' forward paths are for
+  a stale source or sink slot, which no truncation record applies to.
+
+Tests (`split_send.rs`, both backends):
+`a_forward_installed_before_a_split_send_does_not_land_between_pieces`
+(16 MiB message; the forward fails with `Other` and its bytes never reach
+the peer) and
+`a_running_forward_after_a_dropped_split_send_names_the_truncation`. Each
+is red on mio with its fix removed (local). The first test sent 2 MiB at
+first; on io_uring (run `01a26145-7e2f-71da-a1b3-fc698813f57b`) it stayed
+green with `split_refusal` disabled. I took that to mean the message went
+into loopback's socket buffers before the forward's bytes arrived, and
+raised it to 16 MiB, above Linux's 4 MiB `tcp_wmem` maximum, with the test
+now requiring the forward to fail. The next run
+(`01a26161-edca-7143-16b4-25ffc2ccbf5c`) refuted that guess: with
+`split_refusal` disabled the forward still failed with `Other` and its
+bytes did not reach the peer. On io_uring the 3-byte chunk takes a pool
+slot, and `SendBuilder::submit` also refuses such a send while a bounded
+send waits on the connection (`ticket_waiting`), which the next piece
+does. So io_uring has two refusals for a copied forward chunk, and
+`split_refusal` alone covers a guard-only one (the `no_split_refusal`
+mutation). The 16 MiB size stays, since it makes "between pieces" hold
+on Linux whatever the buffers take.
+`a_peer_reset_between_pieces_ends_the_task_and_returns_the_slots` checks
+that a peer reset between pieces, which closes the connection and drops its
+task (and the split future with it), returns every pool slot, so a split
+send on the next connection arrives whole.
+
+An `abort` after a dropped split send: `end_split_truncated` calls
+`shutdown_write`, which pushes the Shutdown at once when nothing is queued
+or in flight (io_uring) or marks it due before the next wait (mio). An
+`abort` made after the drop, as `admission-server.rs` does after a timeout,
+then resets the connection after the FIN may have gone out, so the peer can
+read the prefix and EOF before the reset. Found by reading the code, not
+tested. The rustdoc Cancellation section now says so; `abort` is unchanged,
+since the FIN is the documented result of the drop.
+
+io_uring: `experiments/split-send-verify.toml` on ad10574d, Linux 7.3.4
+(`debian-13-7.3-mainline`), run `01a26191-5a0a-7184-5097-b7a59f26304a`
+(context `01a25fe0-9572-7043-aabd-95d9d3a97468`): every gate passes, and
+ten mutations turn the tests red (exit 101): the eight above, `fwd_split`
+(both refusals a forwarded chunk meets on io_uring disabled: the forward
+test) and `fwd_named` (the `SendBuilder::submit` write-shutdown check
+returning the plain `EPIPE`: the running-forward test).
+`fwd_split_only` (`split_refusal` alone) stays green, as explained above.
+
+Doc fixes: the application-pieces arm used 18% more worker cycles per
+request than 8192 slots (57.0 M against 48.3 M), not 13% (corrected in
+place above); the CHANGELOG says a bounded send above a quarter of the
+pool and 32 slots was admitted whole before and is now split;
+`passed_head` and `waited_for_room` describe the last piece only; the
+client crates' `send_guarded` comments no longer say a copy wider than the
+pool is refused.
+
 ### A/B prediction (written before the arms run)
 
 Arms: `experiments/tls-16mib-admission/submit-p2.py`, the phase 1 cachebench
