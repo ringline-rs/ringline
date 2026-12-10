@@ -750,8 +750,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     negotiates `X25519MLKEM768` with any client that lists it ahead of the
     other groups the server supports, since rustls follows the client's
     group order, and replies with a 1120-byte share in place of 32 bytes;
-    the handshake CPU cost was not measured. A peer without `X25519MLKEM768` agrees on `X25519` from the
-    client's `X25519` share, with no extra round trip.
+    the handshake CPU cost was not measured. A peer without
+    `X25519MLKEM768` agrees on `X25519` from the client's `X25519` share,
+    with no extra round trip.
   - The builders have no option to turn ML-KEM off. Build a config whose
     provider's `kx_groups` omit `X25519MLKEM768` and pass it to
     `TlsClientConfig::from_rustls`, or to `TlsConfig::from_rustls` for a
