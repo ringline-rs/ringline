@@ -436,6 +436,17 @@ search. The same review found a head owned by the polling task was not
 woken when a piece moved its connection to the back of the queue; it now
 is (a delay, not a stall: the next slot release woke it).
 
+io_uring: `experiments/split-send-verify.toml` on 25c4838e, Linux 7.3
+(`debian-13-7.3-mainline`), run `01a25fe9-76bd-7169-1648-f27ca013bbfe`
+(SystemsLab context `01a25fe0-9572-7043-aabd-95d9d3a97468`): fmt, clippy
+with `-D warnings` on io_uring, `force-mio`, `tls-buffered` and the stub
+engine, rustdoc, `cargo test -p ringline` on io_uring (both new test files
+included) and the `tls-buffered` TLS lib tests pass. Three mutations turn
+`split_send` red there: no split (4 of 4 tests), no split refusal at the
+io_uring `SendBuilder::submit` and `batch_plain_ready` (the no-interleave
+test: the guard-only batch goes out between pieces), no truncation on drop
+(the drop test).
+
 ### A/B prediction (written before the arms run)
 
 Arms: `experiments/tls-16mib-admission/submit-p2.py`, the phase 1 cachebench
