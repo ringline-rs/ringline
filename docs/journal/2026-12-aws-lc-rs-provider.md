@@ -221,7 +221,8 @@ Against the prediction:
   and the stub engine; `cargo test --workspace`, `cargo test -p ringline`
   and doctests, 4,424 passed and 0 failed (the image has no
   cargo-nextest); CI's four Hermit `cargo check`s on *ring*, all rc 0.
-  Later commits change docs, ringline-tls-config's tests and the version.
+  The same checks passed again on 5f0b8139 (run
+  `01a26058-c8e9-7105-7751-d4930dda1ccb`).
 - macOS (mio): fmt; clippy on the workspace, force-mio and
   `--exclude ringline-bench`; nextest workspace 1,892 passed, force-mio
   1,892, `-p ringline` 1,404; doctests 76; doc-diagrams 11; `cargo doc`
