@@ -32,7 +32,7 @@ memory_gib = 16
 gpu = false
 payload_timeout = 7200
 inputs = [{ src = "src.tgz", dest = "/home/anvil" }]
-artifacts = ["/home/anvil/verify.log", "/home/anvil/test.out", "/home/anvil/split.out"]
+artifacts = ["/home/anvil/verify.log", "/home/anvil/test.out", "/home/anvil/split.out", "/home/anvil/tls-split.out"]
 upload = true
 payload = '''
 set -uo pipefail
@@ -77,6 +77,8 @@ mutate() {
   grep -E 'split_send|the_next_piece|larger_than_the_pool' /home/anvil/test.out | head -20
   cargo test --locked -p ringline --test split_send > /home/anvil/split.out 2>&1; echo "gate_split_send=$?"
   grep -E '^test |^test result' /home/anvil/split.out
+  cargo test --locked -p ringline --test tls_split_send > /home/anvil/tls-split.out 2>&1; echo "gate_tls_split_send=$?"
+  grep -E '^test |^test result' /home/anvil/tls-split.out
   mutate no_split "--test split_send" ringline/src/handler.rs \
     '    if cost <= slots && (cost <= slots / SPLIT_ABOVE_POOL_DIVISOR || cost <= SPLIT_MIN_SLOTS) {' \
     '    if true {'
@@ -99,6 +101,19 @@ mutate() {
         }
     }
 }'
+  # Review fixes (ae82393b and later): the close a dropped last half makes
+  # shuts the write half first; shutdown_write and abort clear split_open.
+  mutate close_no_shut "--test tls_split_send between_pieces" ringline/src/backend/uring/driver.rs \
+    '        if self.send_queues[conn_index as usize].take_split_open(generation) {' \
+    '        if false && self.send_queues[conn_index as usize].take_split_open(generation) {'
+  mutate shutdown_keeps_split "--test split_send sends_after_shutdown_write" ringline/src/runtime/io.rs \
+    '            driver.send_queues[self.conn_index as usize].take_split_open(self.generation);
+            let mut ctx' \
+    '            let mut ctx'
+  mutate abort_keeps_split "--test split_send sends_after_abort" ringline/src/runtime/io.rs \
+    '            state.take_split_open(self.generation);
+' \
+    ''
 } 2>&1 | tee /home/anvil/verify.log
 '''
 
@@ -107,11 +122,11 @@ uses = "shell"
 [jobs.steps.with]
 run = '''
 fail=0
-for gate in gate_backend gate_fmt gate_clippy_uring gate_clippy_mio gate_clippy_tls gate_clippy_stub gate_doc gate_test_uring gate_test_tls_buffered gate_split_send; do
+for gate in gate_backend gate_fmt gate_clippy_uring gate_clippy_mio gate_clippy_tls gate_clippy_stub gate_doc gate_test_uring gate_test_tls_buffered gate_split_send gate_tls_split_send; do
   if grep -q "^${gate}=0" verify.log; then echo "ok   ${gate}"; else echo "FAIL ${gate}: $(grep -oE "^${gate}=.*" verify.log | head -1)"; fail=1; fi
 done
 # A mutation must turn the tests red: a non-zero exit code.
-for m in no_split no_split_refusal drop_no_truncate; do
+for m in no_split no_split_refusal drop_no_truncate close_no_shut shutdown_keeps_split abort_keeps_split; do
   rc=$(grep -oE "^mutation_${m}=.*" verify.log | head -1 | cut -d= -f2)
   if [ -n "$rc" ] && [ "$rc" != "0" ] && [ "$rc" != "anchor" ]; then echo "ok   mutation_${m} (rc=$rc)"; else echo "FAIL mutation_${m}: rc=$rc"; fail=1; fi
 done
