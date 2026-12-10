@@ -207,7 +207,9 @@ impl AsyncSendBuilder {
     /// entries while the slab is over half used. A batch that would take a
     /// send-pool slot (copy parts, any batch on TLS, or one below
     /// `send_zc_threshold`) is rejected with `Other` while a bounded send
-    /// waits on the connection.
+    /// waits on the connection. Any batch, a guard-only one included, is
+    /// rejected with `Other` while a bounded send on the connection is
+    /// between two of its pieces.
     ///
     /// Awaiting the future parks the task until the kernel signals the send,
     /// which returns control to the event loop so completions are reaped and

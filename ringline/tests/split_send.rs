@@ -396,9 +396,10 @@ fn sends_after_abort_between_pieces_fail_with_connection_aborted() {
         .set_read_timeout(Some(Duration::from_secs(20)))
         .unwrap();
     stream.write_all(b"g").unwrap();
-    // An abort resets the connection, so the read ends in an error or EOF.
+    // An abort resets the connection and sends no FIN, so the read ends in
+    // an error, not at EOF.
     let mut got = Vec::new();
-    let _ = stream.read_to_end(&mut got);
+    let end = stream.read_to_end(&mut got);
     let deadline = Instant::now() + Duration::from_secs(10);
     while ENDED_BETWEEN.lock().unwrap()[1].is_none() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
@@ -409,4 +410,5 @@ fn sends_after_abort_between_pieces_fail_with_connection_aborted() {
     assert!(pending, "the send was split and between pieces");
     assert_eq!(send, Some(ErrorKind::ConnectionAborted), "send");
     assert_eq!(fwd, Some(ErrorKind::ConnectionAborted), "forward_recv_buf");
+    assert!(end.is_err(), "a reset, not a FIN: {end:?}");
 }

@@ -3029,7 +3029,10 @@ impl SendHalf {
     /// when the connection holds
     /// [`zero_copy_hold_cap`](crate::ConfigBuilder::zero_copy_hold_cap)
     /// entries while the slab is over half used; `NotConnected` as for
-    /// [`send`](Self::send). A TLS batch is gathered,
+    /// [`send`](Self::send). Any batch, guard-only and zero-copy ones
+    /// included, is refused with `Other` while a bounded send on this
+    /// connection is between two of its pieces (see "Large messages" on
+    /// [`send_backpressured`](Self::send_backpressured)). A TLS batch is gathered,
     /// encrypted into as many slots as its ciphertext needs, and queued in
     /// order, sent as one run when the send slab has a free entry.
     pub fn send_parts(&mut self) -> AsyncSendBuilder {
@@ -3357,8 +3360,11 @@ impl SendHalf {
     /// and, when the accumulator is detached, `Other` if the zero-copy send
     /// slab is full. On a plaintext io_uring connection a forward that
     /// detaches the accumulator, at or above `send_zc_threshold`, takes no
-    /// send-pool slot and is not refused while a bounded send waits. Nothing
-    /// is sent or consumed on `Err`.
+    /// send-pool slot and is not refused while a bounded send waits, but is
+    /// refused with `Other` while a bounded send on this connection is
+    /// between two of its pieces (see "Large messages" on
+    /// [`send_backpressured`](Self::send_backpressured)). Nothing is sent or
+    /// consumed on `Err`.
     ///
     /// With no worker running on the calling thread (a `Drop` that runs when a
     /// worker drops its tasks at exit), it returns `NotConnected`.
@@ -4725,7 +4731,7 @@ enum BackpressuredState<'a> {
 /// on the worker behind it. Poll or drop the future promptly; dropping it
 /// hands the head to the next waiter.
 ///
-/// On a TLS connection the cost is the *ciphertext* bound, which is larger
+/// On a TLS connection the cost is the ciphertext bound, which is larger
 /// than `data.len()`.
 ///
 /// # Large messages
@@ -4750,14 +4756,16 @@ enum BackpressuredState<'a> {
 /// ([`send`](SendHalf::send), [`send_parts`](SendHalf::send_parts),
 /// `forward_recv_buf`, [`ConnStream`](crate::ConnStream) writes, and
 /// `forward_to_conn` into the connection) is refused with
-/// [`io::ErrorKind::Other`], the refusal it gets behind any waiting bounded
-/// send.
+/// [`io::ErrorKind::Other`] and the message of the refusal behind a waiting
+/// bounded send. That includes the guard-only and zero-copy sends that a
+/// waiting bounded send does not refuse.
 ///
-/// The reason is measured. With 16 MiB TLS replies (about 1026 slots each)
+/// With 16 MiB TLS replies (about 1026 slots each)
 /// on io_uring with a 2048-slot pool, 4 workers and 128 connections with one
 /// request in flight each, admitting each reply whole left 99.5% of replies
 /// waiting, for 765 ms on average, with the workers 1.9 of 4 cores busy; at
-/// the default 1024-slot pool such a reply could not be admitted at all.
+/// the default 1024-slot pool such a reply is larger than the pool, and is
+/// sent in pieces.
 /// Sending each reply as pieces of about 1 MiB from the application served
 /// 59% more requests per second, and used 13% more cycles per request than
 /// an 8192-slot pool, since more TLS runs then reached
@@ -4767,6 +4775,7 @@ enum BackpressuredState<'a> {
 /// cores busy, at the same cycles per request as the application's pieces,
 /// and at the default pool 56% more than whole replies at 2048 slots; 1 MiB
 /// and 4 MiB replies, which are not split at 2048 slots, were unchanged.
+/// These runs used the ring crypto provider, the default before aws-lc-rs.
 ///
 /// It is [`SendHalf::send_admitted`] followed by awaiting the
 /// [`SendCompletion`] the admission resolves to: use `send_admitted` to time
@@ -4786,8 +4795,8 @@ enum BackpressuredState<'a> {
 /// follows the queued pieces, a bounded send waiting on the connection fails
 /// with [`BrokenPipe`](io::ErrorKind::BrokenPipe), and later sends fail with
 /// `EPIPE`. A piece that is refused or fails ends the message the same way,
-/// and so does [`SendHalf::close`] made between pieces: the queued pieces go
-/// out, and on TLS no close_notify follows them, so the peer sees the
+/// and so does a close made between pieces, by [`SendHalf::close`] or by
+/// dropping the connection's last half: the queued pieces go out, and on TLS no close_notify follows them, so the peer sees the
 /// message truncated.
 ///
 /// # Errors

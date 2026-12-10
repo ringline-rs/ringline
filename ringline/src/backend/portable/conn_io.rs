@@ -183,7 +183,8 @@ impl AsyncSendBuilder {
     /// On the mio backend, guard data is copied (no kernel zero-copy). A
     /// batch that is empty or carries no bytes is rejected with
     /// `InvalidInput`. A batch submitted while a bounded send waits on the
-    /// connection is refused with `Other`.
+    /// connection, or while one is between two of its pieces, is refused
+    /// with `Other`.
     ///
     /// With no worker running on the calling thread (a `Drop` that runs when a
     /// worker drops its tasks at exit), it returns `NotConnected`.
