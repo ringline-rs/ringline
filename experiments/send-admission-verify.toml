@@ -68,6 +68,7 @@ mutate() {
   cargo test --locked -p ringline --features tls-buffered --lib tls > /home/anvil/test-buf.out 2>&1; echo "gate_test_tls_buffered=$?"
   grep -E '^test result|FAILED|panicked' /home/anvil/test-buf.out | head -20
   grep -E 'ticket_order|labelled' /home/anvil/test.out | head -10
+} 2>&1 | tee /home/anvil/verify.log
 '''
 
 [[jobs.steps]]
