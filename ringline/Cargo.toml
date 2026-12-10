@@ -72,7 +72,7 @@ metriken = "0.11.3"
 pin-project-lite = "0.2"
 thiserror = "2"
 # ringline-rs/rustls, a fork of rustls; see the workspace Cargo.toml.
-ringline-tls = { workspace = true, features = ["std", "ring"] }
+ringline-tls = { workspace = true, features = ["std", "aws_lc_rs"] }
 ringline-tls-config = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]

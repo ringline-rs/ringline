@@ -447,7 +447,7 @@ fn default_versions() -> Vec<TlsVersion> {
 /// installed and rustls's features do not name exactly one provider (both
 /// `ring` and `aws_lc_rs`, or `custom-provider`).
 fn provider() -> Arc<ringline_tls::crypto::CryptoProvider> {
-    Arc::new(ringline_tls::crypto::ring::default_provider())
+    Arc::new(ringline_tls::crypto::aws_lc_rs::default_provider())
 }
 
 fn rustls_versions(
@@ -605,7 +605,7 @@ mod tests {
 
     #[test]
     fn every_ring_suite_is_named() {
-        for suite in ringline_tls::crypto::ring::default_provider().cipher_suites {
+        for suite in ringline_tls::crypto::aws_lc_rs::default_provider().cipher_suites {
             let ours = CipherSuite::from_rustls(suite.suite());
             assert!(
                 !matches!(ours, CipherSuite::Unknown(_)),

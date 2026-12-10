@@ -1,0 +1,66 @@
+# RINGLINE-73 step 1: does CI's check-hermit pass when ringline-tls uses
+# aws-lc-rs in place of ring? Control: the unchanged ring build, same env.
+# The aws-lc arms apply the provider switch with sed (ringline and
+# ringline-tls-config features, ringline-tls-config's two default_provider
+# calls), the same edit as the RINGLINE-73 branch.
+name = "ringline hermit check with aws-lc-rs (RINGLINE-73)"
+
+[params]
+commit = "e82ce406"
+repo   = "https://github.com/ringline-rs/ringline"
+
+[[jobs]]
+name = "hermit-check"
+tags = ["validation"]
+
+[[jobs.steps]]
+type = "anvil-vm"
+label = "hermit cargo check, ring vs aws-lc-rs"
+shape = "z4.c"
+image = "debian-13-6.12"
+slots = 1
+memory_gib = 8
+ports = 0
+gpu = false
+payload_timeout = 3600
+artifacts = ["/home/anvil/hermit.log"]
+upload = true
+payload = '''
+set -uo pipefail
+cd /home/anvil
+exec > >(tee /home/anvil/hermit.log) 2>&1
+cat /etc/anvil-instance.json 2>/dev/null; echo; uname -srm
+command -v clang || { sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq clang; }
+clang --version | head -1
+command -v cmake || { sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq cmake; }
+rustup toolchain install nightly-2026-11-12 --profile minimal --component rust-src >/dev/null 2>&1; rustup run nightly-2026-11-12 rustc -V
+git clone -q {repo} src && git -C src checkout -q {commit} && cd src && git log --oneline -1
+v=$(awk '/^name = "linkme-impl"$/ {f=1; next} f && /^version/ {gsub(/"/, "", $3); print $3; exit}' Cargo.lock)
+curl -sSfL -o /tmp/l.crate "https://static.crates.io/crates/linkme-impl/linkme-impl-$v.crate"
+tar -xzf /tmp/l.crate -C /tmp
+sed -i -e 's/target_os = "linux",/target_os = "linux", target_os = "hermit",/g' -e 's/target_os = "linux")/target_os = "linux", target_os = "hermit")/g' /tmp/linkme-impl-$v/src/declaration.rs
+L=/tmp/linkme-impl-$v
+CIENV=(CC_x86_64_unknown_hermit=clang "CFLAGS_x86_64_unknown_hermit=-nostdlibinc -DRING_CORE_NOSTDLIBINC=1 -ffreestanding")
+chk() { # name, features, env...
+  local n=$1 f=$2; shift 2
+  echo "=== $n (features: ${f:-none}) env: $*"
+  env "$@" cargo +nightly-2026-11-12 check -p ringline --target x86_64-unknown-hermit -Zbuild-std=std,panic_abort ${f:+--features $f} --config "patch.crates-io.linkme-impl.path='$L'" > /tmp/$n.log 2>&1
+  local rc=$?
+  echo "RESULT $n rc=$rc"
+  grep -o -E "fatal error: [^\"]*|panicked at [^ ]*|Failed to compile [a-z_-]*|error\[E[0-9]+\][^\"]*|^error: [^\"]*" /tmp/$n.log | sort | uniq -c | head -20
+  [ $rc -eq 0 ] || tail -5 /tmp/$n.log
+}
+chk control-ring "" "${CIENV[@]}"
+sed -i 's/features = \["std", "ring", "tls12"\]/features = ["std", "aws_lc_rs", "tls12"]/' ringline-tls-config/Cargo.toml
+sed -i 's/^ringline-tls = { workspace = true, features = \["std", "ring"\] }/ringline-tls = { workspace = true, features = ["std", "aws_lc_rs"] }/' ringline/Cargo.toml
+sed -i 's/ringline_tls::crypto::ring::default_provider/ringline_tls::crypto::aws_lc_rs::default_provider/' ringline-tls-config/src/lib.rs
+git diff --stat
+cargo check -p ringline 2>&1 | tail -1
+echo "=== host check above must say Finished"
+for f in "" ringkern ringkern-backend ringkern-backend,contract-suite; do chk "awslc-ci-env-${f:-plain}" "$f" "${CIENV[@]}"; done
+chk awslc-default-cc "" CC_x86_64_unknown_hermit=clang
+chk awslc-nojitter-noasm "" "${CIENV[@]}" AWS_LC_SYS_NO_JITTER_ENTROPY=1 AWS_LC_SYS_NO_ASM=1
+chk awslc-cmake-nojitter "" CC_x86_64_unknown_hermit=clang AWS_LC_SYS_CMAKE_BUILDER=1 AWS_LC_SYS_NO_JITTER_ENTROPY=1 AWS_LC_SYS_NO_ASM=1
+echo DONE
+exit 0
+'''
