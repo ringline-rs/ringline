@@ -1871,6 +1871,13 @@ impl Executor {
         self.send_completions.has_waiting(conn_index)
     }
 
+    /// The connections with a send or sealed TLS output waiting in the
+    /// admission FIFO (`metrics::send_admission`).
+    #[cfg_attr(not(has_io_uring), allow(dead_code))]
+    pub(crate) fn send_waiters(&self) -> usize {
+        self.send_completions.waiting_live
+    }
+
     /// [`SendCompletions::count_waited`]. `admission_decision`, when a
     /// bounded send's first poll is told to wait.
     pub(crate) fn count_send_waited(&mut self) {

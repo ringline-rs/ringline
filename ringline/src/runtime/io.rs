@@ -1355,6 +1355,8 @@ impl ConnCtx {
             generation: self.generation,
             data,
             state: AdmissionState::Fresh,
+            needed: 0,
+            waited_since: 0,
             _not_send: PhantomData,
         }
     }
@@ -3844,6 +3846,11 @@ pub struct Admission<'a> {
     generation: u32,
     data: &'a [u8],
     state: AdmissionState,
+    /// The slots the send is admitted against, set at the first poll.
+    needed: usize,
+    /// `monotonic_ns` when the first poll was told to wait, or 0 if it was
+    /// not (`metrics::send_admission`).
+    waited_since: u64,
     /// Makes the type `!Send`: a poll on another worker would index that
     /// worker's tables.
     _not_send: PhantomData<*const ()>,
@@ -3956,6 +3963,7 @@ impl Future for Admission<'_> {
                         needed,
                         task_id,
                     );
+                    this.needed = needed;
                     this.state = AdmissionState::Waiting(id);
                     // Fall through: the pool is usually free, and costing the
                     // common case a wake-up round-trip would be a poor
@@ -4010,6 +4018,9 @@ impl Admission<'_> {
         cx: &Context<'_>,
     ) -> Poll<io::Result<SendCompletion>> {
         let Some(passing) = admission_decision(driver, executor, id, first_poll) else {
+            if first_poll {
+                self.waited_since = crate::recv::arrival::monotonic_ns().max(1);
+            }
             return pending(cx);
         };
         let token = ConnId::new(self.conn_index, self.generation);
@@ -4030,6 +4041,7 @@ impl Admission<'_> {
                 // here the `SendCompletion` owns the id, and its `Drop`
                 // cancels it.
                 let mut sent = SendCompletion::pending(self.conn_index, self.generation, id);
+                self.count_admitted();
                 match passing {
                     None => executor.mark_send_submitted(id),
                     Some(slots) => {
@@ -4045,6 +4057,21 @@ impl Admission<'_> {
                 executor.cancel_send(id);
                 self.finish(Err(e))
             }
+        }
+    }
+}
+
+impl Admission<'_> {
+    /// Count an admission in `metrics::send_admission`, with its wait if the
+    /// first poll waited.
+    fn count_admitted(&self) {
+        use crate::metrics::{SEND_ADMISSION, send_admission as m};
+        SEND_ADMISSION.increment(m::ADMITTED);
+        if self.waited_since != 0 {
+            let waited = crate::recv::arrival::monotonic_ns().saturating_sub(self.waited_since);
+            SEND_ADMISSION.increment(m::WAITED);
+            SEND_ADMISSION.add(m::WAIT_NS, waited);
+            SEND_ADMISSION.add(m::WAITED_SLOTS, self.needed as u64);
         }
     }
 }

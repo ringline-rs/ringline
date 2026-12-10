@@ -362,6 +362,8 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         let mut diag_work_ge_5ms: u64 = 0;
         let mut diag_work_ge_10ms: u64 = 0;
         let mut diag_work_ns_max: u64 = 0;
+        // When the next `metrics::send_admission` sample is due.
+        let mut admission_sample_at = std::time::Instant::now();
 
         loop {
             // Only read the clock when stall instrumentation is enabled.
@@ -547,8 +549,13 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             self.retry_connects(std::time::Instant::now());
             // Set the wait before the next retry of what the ring refused
             // again, or reset it once nothing is owed.
-            self.driver.after_push_retries(std::time::Instant::now());
+            let now = std::time::Instant::now();
+            self.driver.after_push_retries(now);
             self.driver.tick_count += 1;
+            if now >= admission_sample_at {
+                admission_sample_at = now + std::time::Duration::from_millis(1);
+                self.sample_send_admission();
+            }
 
             // Wake the tasks whose timers have expired, and publish the load
             // if a tick is due.
@@ -3314,6 +3321,21 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     ///
     /// It also wakes every task parked in `UdpSendHalf::send_ready`, which
     /// may now find a pool slot.
+    /// One `metrics::send_admission` sample: the send pool's slots in use
+    /// and the connections waiting in the admission FIFO.
+    fn sample_send_admission(&self) {
+        use crate::metrics::{SEND_ADMISSION, send_admission as m};
+        let pool = &self.driver.send_copy_pool;
+        let used = pool.slot_count().saturating_sub(pool.free_count());
+        let waiters = self.executor.send_waiters();
+        SEND_ADMISSION.increment(m::SAMPLES);
+        SEND_ADMISSION.add(m::USED_SUM, used as u64);
+        SEND_ADMISSION.add(m::WAITERS_SUM, waiters as u64);
+        if waiters > 0 {
+            SEND_ADMISSION.increment(m::SAMPLES_WAITING);
+        }
+    }
+
     fn wake_capacity_if_released(&mut self) {
         self.driver.sync_sealed(&mut self.executor);
         if !(self.driver.capacity_released || self.executor.send_scan_due()) {

@@ -56,6 +56,15 @@ pub static RECV_ARRIVAL: ShardedCounterGroup = ShardedCounterGroup::new(recv_arr
 )]
 pub static TLS_ZC_POOL: ShardedCounterGroup = ShardedCounterGroup::new(tls_zc_pool::COUNT);
 
+/// Bounded sends (`send_admitted`, `send_backpressured`) in the worker's
+/// send-pool admission FIFO: how many waited and for how long, and samples
+/// of the pool and the FIFO taken once a millisecond. See [`send_admission`].
+#[metric(
+    name = "ringline/send_admission",
+    description = "Bounded sends admitted and waited, nanoseconds waited, and per-millisecond samples of send-pool slots in use and of connections waiting for admission"
+)]
+pub static SEND_ADMISSION: ShardedCounterGroup = ShardedCounterGroup::new(send_admission::COUNT);
+
 // ── Gauge (not sharded) ─────────────────────────────────────────
 
 /// Established connections, accepted or outbound, not yet torn down.
@@ -354,6 +363,36 @@ pub mod tls_zc_pool {
     pub const COUNT: usize = 15;
 }
 
+/// Slot indices for `SEND_ADMISSION`. The first four count bounded sends
+/// (`send_admitted`, `send_backpressured`; not `submit_batch_admitted`) on
+/// both backends. The `SAMPLE*` and `*_SUM` slots are taken by the io_uring
+/// driver once a millisecond of event-loop time per worker, checked once per
+/// loop iteration, so a worker blocked in its wait takes no sample until it
+/// wakes. Divided by `SAMPLES` they give the mean slots in use and the mean
+/// connections waiting.
+pub mod send_admission {
+    /// Bounded sends admitted to the send pool, at the head of the FIFO or
+    /// passing it.
+    pub const ADMITTED: usize = 0;
+    /// Of those, sends not admitted on their first poll.
+    pub const WAITED: usize = 1;
+    /// Sum of nanoseconds from each `WAITED` send's first poll to its
+    /// admission.
+    pub const WAIT_NS: usize = 2;
+    /// Sum of the slots each `WAITED` send was admitted against.
+    pub const WAITED_SLOTS: usize = 3;
+    /// Samples taken.
+    pub const SAMPLES: usize = 4;
+    /// Sum of the pool's slots in use (reservations included) at each sample.
+    pub const USED_SUM: usize = 5;
+    /// Sum of the connections with a bounded send or sealed TLS output
+    /// waiting in the FIFO at each sample.
+    pub const WAITERS_SUM: usize = 6;
+    /// Samples at which at least one connection was waiting.
+    pub const SAMPLES_WAITING: usize = 7;
+    pub const COUNT: usize = 8;
+}
+
 /// Slot indices for per-`OpTag` completion counters: the slot *is* the
 /// discriminant.
 pub mod cqe_tag {
@@ -504,6 +543,18 @@ pub fn init_metadata() {
         TLS_ZC_POOL.insert_metadata(idx, "op".into(), name.into());
     }
     RECV_ARRIVAL.insert_metadata(recv_arrival::MERGED, "op".into(), "merged".into());
+    for (idx, name) in [
+        (send_admission::ADMITTED, "admitted"),
+        (send_admission::WAITED, "waited"),
+        (send_admission::WAIT_NS, "wait_ns"),
+        (send_admission::WAITED_SLOTS, "waited_slots"),
+        (send_admission::SAMPLES, "samples"),
+        (send_admission::USED_SUM, "used_sum"),
+        (send_admission::WAITERS_SUM, "waiters_sum"),
+        (send_admission::SAMPLES_WAITING, "samples_waiting"),
+    ] {
+        SEND_ADMISSION.insert_metadata(idx, "op".into(), name.into());
+    }
 
     BYTES.insert_metadata(bytes::RECEIVED, "op".into(), "received".into());
     BYTES.insert_metadata(bytes::SENT, "op".into(), "sent".into());
@@ -724,6 +775,14 @@ mod tests {
                     .load_metadata(idx)
                     .is_some_and(|m| m.contains_key("op")),
                 "TLS_ZC_POOL[{idx}] has no op label"
+            );
+        }
+        for idx in 0..send_admission::COUNT {
+            assert!(
+                SEND_ADMISSION
+                    .load_metadata(idx)
+                    .is_some_and(|m| m.contains_key("op")),
+                "SEND_ADMISSION[{idx}] has no op label"
             );
         }
         for idx in 0..recv_arrival::COUNT {
