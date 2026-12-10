@@ -4,7 +4,7 @@
 # first run printed no times (no `bc` in the image) and globbed the old
 # build-directory layout. Order: after, before, after again, so a drift
 # across the VM's life shows as a difference between the two after runs.
-name = "ringline aws-lc-rs build time (RINGLINE-73)"
+name = "ringline aws-lc-rs build time, with sccache stats (RINGLINE-73)"
 
 [params]
 src = "src-rl73b.tgz"
@@ -45,10 +45,27 @@ for t in before after; do (cd $t && cargo fetch --locked -q); done
 export RUSTC_WRAPPER= CARGO_BUILD_RUSTC_WRAPPER=
 run() { # tree, label
   rm -rf /home/anvil/tgt-$2
+  echo "sccache before $2:"; sccache --show-stats 2>&1 | grep -E 'Compile requests|Cache hits|Cache misses' | head -4
   local s=$(date +%s%N)
-  (cd $1 && CARGO_TARGET_DIR=/home/anvil/tgt-$2 cargo build --locked --workspace -q); local rc=$?
+  (cd $1 && CARGO_TARGET_DIR=/home/anvil/tgt-$2 cargo build --locked --workspace -q --timings); local rc=$?
   local e=$(date +%s%N)
   echo "BUILD_TIME $2 rc=$rc ms=$(( (e - s) / 1000000 ))"
+  echo "sccache after $2:"; sccache --show-stats 2>&1 | grep -E 'Compile requests|Cache hits|Cache misses' | head -4
+  # The slowest units and the C crates, from cargo's timing report.
+  f=$(ls -t /home/anvil/tgt-$2/cargo-timings/cargo-timing-*.html 2>/dev/null | head -1)
+  [ -n "$f" ] && python3 - "$f" "$2" <<'PY'
+import json, re, sys
+h = open(sys.argv[1]).read()
+m = re.search(r"const UNIT_DATA = (\[.*?\]);", h, re.S)
+if not m:
+    print("no UNIT_DATA"); sys.exit()
+u = json.loads(m.group(1))
+u.sort(key=lambda x: -x["duration"])
+print(f"TIMINGS {sys.argv[2]} top:", ", ".join(f"{x['name']}{'(' + x['target'].strip() + ')' if x['target'].strip() else ''} {x['duration']:.1f}s" for x in u[:8]))
+for x in u:
+    if x["name"] in ("ring", "aws-lc-sys", "aws-lc-rs"):
+        print(f"TIMINGS {sys.argv[2]} {x['name']}{x['target']} {x['duration']:.1f}s")
+PY
 }
 run after after1
 run before before

@@ -110,9 +110,40 @@ each:
   `CryptoProvider`). Not tried; whether one offers ML-KEM and builds for
   Hermit is unchecked.
 
-## Build requirements and licences
+## Build requirements, build time and licences
 
-PENDING
+- aws-lc-sys 0.47.0 built with the `cc` crate on both hosts tried, with no
+  cmake and no nasm: on Linux x86_64 (validation VM, Debian 13 image,
+  gcc 14.2, nasm absent, cmake installed and unused; the build script
+  printed `Building with: CC`) and on macOS aarch64 (hashed `.o` objects in
+  `out/` and no cmake build directory, though cmake is installed). CI has no
+  Linux aarch64 runner (`ci.yml` uses `ubuntu-latest` and `macos-latest`);
+  aarch64 Linux is not tried.
+- Cross-checking the io_uring path from macOS (`cargo check --target
+  x86_64-unknown-linux-gnu`) still fails, now in aws-lc-sys's build script
+  (`failed to find tool "x86_64-linux-gnu-gcc"`), as it did in *ring*'s.
+- Clean debug `cargo build --locked --workspace` in one 16-vCPU validation
+  VM, sccache off (`RUSTC_WRAPPER=`; per-unit times in cargo's timing report
+  show real compiles), two runs of the order after, before, after
+  (`experiments/aws-lc-build-time.toml`, runs
+  `01a26033-bb05-71f1-f55e-e8f5a2dff9e3` and
+  `01a26038-586c-71e6-6fd5-bdec7b4d695e`):
+
+  | Build | Run 1 | Run 2 |
+  |---|---|---|
+  | after (aws-lc-rs), first | 18.1 s | 18.0 s |
+  | before (*ring*) | 17.8 s | 17.0 s |
+  | after (aws-lc-rs), second | 20.7 s | 25.2 s |
+
+  The C build is the longest unit on both: aws-lc-sys's build script ran
+  6.6 s and 13.5 s in run 2's two after builds, *ring*'s 6.2 s. The after
+  builds differ from each other by more than the first after build differs
+  from the before build, so these runs show aws-lc-rs adding 0-8 s to a
+  clean build and do not pin the number down.
+- Licences: aws-lc-rs 1.19.0 is `ISC AND (Apache-2.0 OR ISC)`; aws-lc-sys
+  0.47.0 is `ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND
+  BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR
+  MIT-0)`. The repository has no `deny.toml`, so nothing checks them.
 
 ## Rack A/B: ring against aws-lc-rs
 
