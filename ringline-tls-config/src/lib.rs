@@ -548,6 +548,57 @@ mod tests {
         assert_eq!(c.alpn_protocol(), Some(&b"http/1.1"[..]));
     }
 
+    /// The builders prefer the post-quantum hybrid group: the client's first
+    /// flight carries an X25519MLKEM768 key share (1216 bytes) next to an
+    /// X25519 one, and two builder peers agree on X25519MLKEM768.
+    #[cfg(not(target_os = "hermit"))]
+    #[test]
+    fn builders_prefer_x25519mlkem768() {
+        let (server, client) = pair(&[TlsVersion::Tls13]);
+        let name = rustls_pki_types::ServerName::try_from("localhost").unwrap();
+        let mut c =
+            ringline_tls::ClientConnection::new(client.rustls_config().clone(), name).unwrap();
+        let mut hello = Vec::new();
+        c.write_tls(&mut hello).unwrap();
+        // 1216 bytes of ML-KEM-768 encapsulation key plus 32 of X25519 in
+        // the hybrid share, and 32 more in the separate X25519 share.
+        assert!(hello.len() > 1216 + 32 + 32, "{}", hello.len());
+
+        let c = handshake(&server, &client);
+        assert_eq!(
+            c.negotiated_key_exchange_group().map(|g| g.name()),
+            Some(ringline_tls::NamedGroup::X25519MLKEM768)
+        );
+    }
+
+    /// A server without X25519MLKEM768 agrees on X25519 with a builder
+    /// client, from the X25519 share the client sent in its first flight.
+    #[cfg(not(target_os = "hermit"))]
+    #[test]
+    fn builder_client_falls_back_to_x25519() {
+        let (chain, key) = self_signed();
+        let provider = ringline_tls::crypto::CryptoProvider {
+            kx_groups: vec![ringline_tls::crypto::aws_lc_rs::kx_group::X25519],
+            ..provider_impl::default_provider()
+        };
+        let config = ringline_tls::ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&ringline_tls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(chain.clone(), key)
+            .unwrap();
+        let server = TlsConfig::from_rustls(Arc::new(config));
+        let client = TlsClientConfig::builder()
+            .root_certificates(chain)
+            .build()
+            .unwrap();
+        let c = handshake(&server, &client);
+        assert_eq!(
+            c.negotiated_key_exchange_group().map(|g| g.name()),
+            Some(ringline_tls::NamedGroup::X25519)
+        );
+    }
+
     #[test]
     fn tls12_is_enabled_by_default() {
         // Neither builder is given `.versions`; each side is paired with a
