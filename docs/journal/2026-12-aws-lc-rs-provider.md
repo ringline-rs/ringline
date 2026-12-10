@@ -1,6 +1,6 @@
 # aws-lc-rs replaces ring as the TLS provider, except on Hermit
 
-- **Status:** open
+- **Status:** closed on the branch; the Hermit provider is open for the owner
 - **Span:** Dec 2026 · RINGLINE-73 · branch `task/ringline-73-*` · SystemsLab
   contexts `01a25fc7-0784-7067-2fed-cdfcd654a94e` (validation),
   `01a23e97-0c6d-7088-8562-f507969fc5ec` (arms)
@@ -147,9 +147,103 @@ each:
 
 ## Rack A/B: ring against aws-lc-rs
 
-PENDING (prediction in `experiments/tls-provider-arms/PREDICTIONS.md`,
-committed in f089ed2a before any arm was submitted).
+Setup and prediction: `experiments/tls-provider-arms/PREDICTIONS.md`,
+committed in f089ed2a before any arm was submitted. In short: RINGLINE-71's
+cachebench arm and binary (`bins-rl71b`, ringline d674a7f0 with its
+experiment knobs unset), TLS 1.3 memory tier, 4 workers, 128 connections,
+one request in flight each, 90/10 GET/SET, TLS zero-copy runs from the
+registered huge-page send pool, `ZeroCopyHeld`, run cap 32. cachebench pins
+TLS13_AES_128_GCM_SHA256 and X25519 on both providers and switches the
+provider at run time (`--tls-provider`), so the arms differ only in the
+provider's code; they do not exercise `TlsConfig::builder()` or
+`X25519MLKEM768`. Cells per value: `ring`, `ringb` (ring again, the A-vs-A
+floor), `awslc`; 4 reps, each rep's 9 cells shuffled (seed 73). 36 arms,
+ids in `submitted-rl73.txt`, per-arm rows and cell medians in
+`cells-rl73.tsv` (`analyze.py`). Every arm's server log names the provider
+it was asked for.
+
+Medians of 4 runs; the floor is `ringb` against `ring`; [min-max] of the
+aws-lc-rs runs where it matters.
+
+| Value | | ring | floor | aws-lc-rs | change |
+|---|---|---|---|---|---|
+| 256 KiB | req/s | 16,820 | +0.5% | 18,040 [17,870-18,110] | +7.3% |
+| | worker Mcycles/req | 0.867 | -0.1% | 0.812 | -6.4% |
+| | worker user µs/req | 175.1 | +0.1% | 157.7 [156.8-158.5] | -17.4 µs (-9.9%) |
+| | worker system µs/req | 62.4 | -2.3% | 64.2 | +1.8 µs (+2.9%) |
+| | GET p99 | 14.6 ms | -2.0% | 16.3 ms | +11.5% |
+| 1 MiB | req/s | 4,216 | +0.3% | 4,456 [4,362-4,473] | +5.7% |
+| | worker Mcycles/req | 3.470 | -0.2% | 3.282 | -5.4% |
+| | worker user µs/req | 742.2 | -0.3% | 673.6 [670.3-705.9] | -68.6 µs (-9.2%) |
+| | worker system µs/req | 206.9 | -0.4% | 224.1 [221.2-252.7] | +17.2 µs (+8.3%) |
+| | GET p99 | 43.8 ms | +22.5% | 75.0 ms | +71% |
+| 4 MiB | req/s | 963 | +0.0% | 1,002 [982-1,008] | +4.0% |
+| | worker Mcycles/req | 15.20 | +0.0% | 14.58 | -4.1% |
+| | worker user µs/req | 3,203 | -0.2% | 2,979 [2,967-3,146] | -224 µs (-7.0%) |
+| | worker system µs/req | 949.7 | +2.3% | 1,060 [996-1,112] | +110 µs (+11.6%) |
+| | GET p99 | 270 ms | +9.9% | 264 ms | -2.1% |
+
+Against the prediction:
+
+- Worker user time per request fell at every size, and every aws-lc-rs run
+  was below every ring and ringb run. The fall scales with the value: 77,
+  76 and 62 µs per MiB of value per GET at 256 KiB, 1 MiB and 4 MiB. The
+  prediction was 25-70 µs per MiB, so the two smaller sizes came in above
+  its upper end; the direction and the dose-response held. That the saving
+  is linear in the value is consistent with the removed plaintext copy; it
+  does not separate the copy from a per-byte difference between the two
+  AES-GCM implementations, which these arms cannot tell apart.
+- Worker system time per request rose, which refutes the prediction that it
+  would not move. At 1 MiB every aws-lc-rs run was above every ring run
+  (+17 µs); at 4 MiB the ranges overlap partly (+110 µs at the median); at
+  256 KiB they overlap (+1.8 µs). At 1 MiB copied (refused) zero-copy runs
+  rose from 0.005 to 0.073 per request, but at 4 MiB they did not change
+  (0.91 against 0.93) and at 256 KiB there are none, so refusals do not
+  explain it. I do not know the cause; no profile was taken.
+- Worker cycles per request fell 6.4%, 5.4% and 4.1%, and req/s rose 7.3%,
+  5.7% and 4.0%, each far outside its floor and with no overlap between the
+  aws-lc-rs and ring runs: the workers are saturated, so req/s rises with
+  the cycles saved, as predicted.
+- GET p99 is not resolved by 4 runs: the ranges overlap at every size. The
+  1 MiB median rose 71% against a floor of +22%, so a p99 rise at 1 MiB is
+  possible and needs more runs to settle.
+- For comparison, BAKEOFF measured aws-lc-rs against ring on an earlier
+  build without TLS zero-copy (bins-12) at -3.1% worker cycles per request
+  at 1 MiB (bakeoff `cachebench/RESULTS.md`, "ringline: aws-lc-rs vs ring");
+  here it is -5.4%.
+
+## Validation
+
+- Linux, validation VM (`experiments/aws-lc-validation.toml`, run
+  `01a25fc8-69ce-71d8-b555-c4dfd28d5082`, Debian 13 image, kernel 6.12.116,
+  16 vCPUs, rustc 1.100.1) on 2f11de89: the backend is io_uring; fmt;
+  clippy `-D warnings` on io_uring, force-mio, `--exclude ringline-bench`
+  and the stub engine; `cargo test --workspace`, `cargo test -p ringline`
+  and doctests, 4,424 passed and 0 failed (the image has no
+  cargo-nextest); CI's four Hermit `cargo check`s on *ring*, all rc 0.
+  Later commits change docs, ringline-tls-config's tests and the version.
+- macOS (mio): fmt; clippy on the workspace, force-mio and
+  `--exclude ringline-bench`; nextest workspace 1,892 passed, force-mio
+  1,892, `-p ringline` 1,404; doctests 76; doc-diagrams 11; `cargo doc`
+  with `-D warnings`.
 
 ## Outcome
 
-PENDING
+**Shipped on the branch; Hermit choice open.** aws-lc-rs is the builders'
+provider on every target except Hermit, with `X25519MLKEM768` preferred.
+On a large-reply TLS cache workload on the rack it raised req/s 4.0-7.3%
+and cut worker cycles per request 4.1-6.4% at 256 KiB to 4 MiB values,
+with worker user time down 62-77 µs per MiB of value per GET and worker
+system time up by an amount not explained here. Hermit keeps *ring*
+because aws-lc-sys does not compile for it.
+
+Open questions:
+
+- Why worker system time rises with aws-lc-rs (a profile of both arms at
+  1 MiB, which shows it most clearly).
+- Whether GET p99 rises at 1 MiB (more runs).
+- The long-term Hermit provider (owner).
+- ringline-tls's daily upstream merge will bring rustls 0.23.48's
+  deprecation of `crypto::ring::default_provider`. `provider()` allows
+  `deprecated` on Hermit only, so the Hermit build does not warn; nothing on
+  this branch tests that, since ringline-tls 0.1.2 has no deprecation yet.

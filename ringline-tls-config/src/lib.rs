@@ -451,6 +451,10 @@ fn default_versions() -> Vec<TlsVersion> {
 /// and the verifier builders panic when no process default provider is
 /// installed and rustls's features do not name exactly one provider (both
 /// `ring` and `aws_lc_rs`, or `custom-provider`).
+// rustls 0.23.48 deprecates `crypto::ring::default_provider` ("no support for
+// post-quantum algorithms"), and ringline-tls inherits that when it merges
+// the release. Hermit has no other provider that builds (see `Cargo.toml`).
+#[cfg_attr(target_os = "hermit", allow(deprecated))]
 fn provider() -> Arc<ringline_tls::crypto::CryptoProvider> {
     Arc::new(provider_impl::default_provider())
 }
