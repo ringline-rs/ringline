@@ -448,6 +448,49 @@ io_uring `SendBuilder::submit` and `batch_plain_ready` (the no-interleave
 test: the guard-only batch goes out between pieces), no truncation on drop
 (the drop test).
 
+A second review (of 6c6bc9e4, after the A/B) found two more defects, both
+reproduced on mio by its probe tests:
+
+- Dropping the connection's last half between pieces closed it through
+  `release_half` and `close_graceful`, which did not shut the write half,
+  so a TLS peer read the prefix and then a close_notify, a clean end. The
+  shut-write-first step moved from `ConnCtx::close` into every graceful
+  close: the io_uring `close_connection_graceful`, the mio
+  `close_connection` (mio's one close path), and both drivers'
+  `DriverCtx::close`, through `ConnSendState::take_split_open`.
+  `tls_split_send::dropping_the_connection_between_pieces_sends_no_close_notify`
+  covers it: on mio the client read ends `Ok(0)` short of the message with
+  the mio step removed, and `UnexpectedEof` with it.
+- After `shutdown_write` between pieces, `forward_recv_buf` returned the
+  between-pieces refusal (`Other`) where `shutdown_write` documents `EPIPE`,
+  because its split check ran before the write-shutdown check.
+  `shutdown_write` and `abort` now clear `split_open`; every later send is
+  refused by the write shutdown or the abort. Tests:
+  `split_send::sends_after_shutdown_write_between_pieces_fail_with_broken_pipe`
+  (red on mio without the clear) and
+  `split_send::sends_after_abort_between_pieces_fail_with_connection_aborted`.
+  On mio the abort test stays green without the clear in `abort`, because
+  mio's `Driver::abort` closes through `close_connection`, which clears it.
+
+The review's rustdoc findings were fixed in the same series. A test for the
+`forward_to_conn` refusal between pieces was not written: it needs a source
+connection and a sink on one worker. The refusal is a `split_refusal`
+check on the sink, in mio's `forward_to_conn` setup
+(`backend/portable/conn_io.rs`) and on io_uring in `send_inner`
+(`backend/uring/ctx.rs`), which each forwarded chunk reaches through
+`send_awaited`, so it is read, not tested.
+
+io_uring: `experiments/split-send-verify.toml` on 65c6c373 (after the merge
+of upstream/main, with aws-lc-rs as the default provider), Linux 7.3.4
+(`debian-13-7.3-mainline`), run `01a260ef-b9e2-71ef-1df5-d3d10f0153b9`
+(same context): every gate of the earlier run passes, and so does
+`tls_split_send`. Six mutations turn the tests red (exit 101): the three
+above, plus no shut-write-first in `close_connection_graceful` (the drop
+test in `tls_split_send`), no clear in `shutdown_write` and no clear in
+`abort` (each `split_send` test of its own; without the clear in `abort`,
+`forward_recv_buf` returns the between-pieces refusal on io_uring, whose
+`Driver::abort` does not close through `close_connection_graceful`).
+
 ### A/B prediction (written before the arms run)
 
 Arms: `experiments/tls-16mib-admission/submit-p2.py`, the phase 1 cachebench
