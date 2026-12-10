@@ -168,3 +168,122 @@ Zero-copy runs (`zcpool.py`):
   slots) and go out as copying `sendmsg`, since more connections drain at
   once. The waits of `s8192` stay long because each 16 MiB reply still
   queues behind whole replies.
+
+### Four reps a side
+
+All 32 arms passed `cells.py`'s gates (no errors, 100% hits, client under
+50% busy, server alive). Arm IDs: `experiments/tls-16mib-admission/submitted-rl72.txt`;
+cell table: `cells-rl72.tsv` there. Medians of 4; spread is (max - min) /
+median, the cell's A-vs-A floor.
+
+| value | cell | req/s (spread) | cores | kcyc/req (spread) | kins/req | worker Mcyc/req | GET p99 ms |
+|---|---|---|---|---|---|---|---|
+| 16 MiB | base | 160 (2.5%) | 1.91 | 65,408 (2.1%) | 61,466 | 44.7 | 1076 |
+| 16 MiB | base2 | 158 (3.2%) | 1.89 | 65,835 (1.1%) | 61,919 | 44.5 | 1111 |
+| 16 MiB | piece | 255 (2.4%) | 3.99 | 85,536 (1.9%) | 65,244 | 57.0 | 744 |
+| 16 MiB | s8192 | 267.5 (2.2%) | 3.51 | 74,427 (1.6%) | 63,964 | 48.3 | 778 |
+| 4 MiB | base | 968.5 (0.7%) | 4.00 | 21,881 (0.8%) | 15,924 | 15.1 | 275 |
+| 4 MiB | piece | 950.5 (0.6%) | 4.00 | 22,041 (1.2%) | 15,906 | 15.4 | 168 |
+| 1 MiB | base | 4223 (1.7%) | 4.00 | 5184 (3.2%) | 4025 | 3.47 | 64 |
+| 1 MiB | piece | 4232 (0.5%) | 4.00 | 5126 (2.3%) | 4008 | 3.45 | 52 |
+
+Differences ("real" when beyond the larger spread of the pair):
+
+| pair | req/s | kcyc/req | GET p99 |
+|---|---|---|---|
+| 16 MiB base2 vs base (A-vs-A) | -1.2%, within | +0.7%, within | +3.3%, within |
+| 16 MiB piece vs base | +59.4%, real | +30.8%, real | -30.8%, real |
+| 16 MiB s8192 vs base | +67.2%, real | +13.8%, real | -27.7%, real |
+| 16 MiB s8192 vs piece | +4.9%, real | -13.0%, real | +4.5%, within |
+| 4 MiB piece vs base | -1.9%, real | +0.7%, within | -38.9%, within |
+| 1 MiB piece vs base | +0.2%, within | -1.1%, within | -18.2%, within |
+
+kcyc/req counts every CPU of the guest over the sample window, including
+the NIC interrupt CPUs; at 16 MiB `base` it is high because idle-time
+cycles of the guest are not in it but the work per request is spread over
+fewer requests. The worker column (`percpu.py`) counts only the 4 worker
+CPUs.
+
+Admission (`adm.py`, medians of 4):
+
+| value | cell | waited/req | mean wait | slots of a waiter | slots in use | connections waiting | samples with a waiter |
+|---|---|---|---|---|---|---|---|
+| 16 MiB | base | 0.996 | 764 ms | 930 | 1304 | 30.0 | 100% |
+| 16 MiB | base2 | 0.995 | 767 ms | 931 | 1307 | 30.0 | 100% |
+| 16 MiB | piece | 14.6 | 21.7 ms | 65 | 1663 | 21.3 | 100% |
+| 16 MiB | s8192 | 0.992 | 303 ms | 932 | 7348 | 20.2 | 100% |
+| 4 MiB | base | 0.873 | 28.7 ms | 236 | 1388 | 6.3 | 90% |
+| 4 MiB | piece | 2.39 | 5.8 ms | 64 | 1347 | 2.9 | 68% |
+| 1 MiB | base | 0 | — | — | 674 | 0 | 0% |
+| 1 MiB | piece | 0 | — | — | 618 | 0 | 0% |
+
+Zero-copy runs refused by `ZeroCopyHeld` (range of 4): 16 MiB base
+11.8-12.1%, piece 26.2-33.5%, s8192 8.8-9.6%; 4 MiB 10-12% in both cells;
+1 MiB under 3%.
+
+## Outcome
+
+Prediction results:
+
+1. Holds in all 8 arms at 16 MiB / 2048: 99.5% of requests wait, for 765 ms
+   on average, with 30 of a worker's 32 connections waiting in every sample
+   and 1305 slots in use. Admission is the limit there.
+2. The rack reproduces the idle workers (1.9 busy cores of 4) without EC2.
+3. Partly refuted. `piece` and `s8192` both raise req/s far beyond the
+   floor, but `piece` is 4.9% below `s8192` and costs 13% more cycles per
+   request; I predicted it within the floor and within +3% kcyc/req of
+   `base`. The extra cost is not instructions (+2% kins/req against
+   `s8192`): with pieces more connections drain at once, the slots held by
+   zero-copy runs reach `ZeroCopyHeld`'s bound of half the pool, and 26-34%
+   of runs go out as copying `sendmsg` (the kernel copies them) against 9%
+   at 8192 slots. Worker cycles per request rise from 48.3 M to 57.0 M and
+   IRQ-CPU cycles from 25.3 M to 27.7 M.
+4. Holds at 1 MiB (a reply is one send in both cells). At 4 MiB `piece`
+   loses 1.9% req/s, beyond the 0.7% floor: workers are saturated in both
+   cells, so the shorter waits buy nothing and the extra admissions cost a
+   little.
+
+Option (c), `Budget` against `Strict`: not run. A 16 MiB reply needs about
+1026 slots and `Budget { slots: 32 }` lets only sends of at most 32 slots
+pass a head, so no 16 MiB reply is admitted differently under either
+order. The order applies on both backends.
+
+Decision: NO-GO on changing a ringline default for this. GO on the
+counters and on documenting the limit. Reasons:
+
+- The fix that wins is the pool size or the shape of the application's
+  sends; ringline's default pool (1024 slots) cannot hold one 16 MiB TLS
+  bounded send at all (1026 slots; refused with `InvalidInput`), so no
+  library default is what binds here.
+- (b) 8192 slots: +67% req/s at 16 MiB, at 134,742,016 B of pool per worker
+  against 33,685,504 B (+96.3 MiB a worker, +385 MiB for 4 workers). With
+  `tls_send_zc_registered` in effect the pool is registered and charged to
+  `RLIMIT_MEMLOCK` (and on huge pages, rounded up to 2 MiB). On the rack
+  it was not registered (see Rack conditions).
+- (a) application pieces through `send_admitted`: +59% with no memory, but
+  13% more cycles per request than 8192 slots, because the zero-copy limit
+  then binds. A ringline-internal version of (a) inside
+  `send_backpressured` would admit the same pieces and hit the same bound,
+  and would change what the API promises: today a bounded send's bytes go
+  out contiguously, while another send made on the connection between two
+  pieces (a plain `send`, or a second bounded send polled while the first
+  is between pieces) would go out between them. That is a public behaviour
+  change and needs the owner. I do not recommend it on this evidence: it
+  adds internal state and, to be useful at other sizes, a piece-size knob.
+
+Recommendation to the owner: merge the `ringline/send_admission` counters,
+and document in `send_backpressured` that a bounded send reserves its whole
+cost before any of it is sealed, with the 16 MiB figures and the two ways
+out. No default changes memory use.
+
+## Lessons / open questions
+
+- The 4 MiB `base` cell has 87% of requests waiting 29 ms with the workers
+  saturated: waits are not a cost when the worker has other work. The
+  admission counters say a send waited; the idle CPU says it mattered.
+- `piece` at 2048 is limited by the zero-copy pool limit next. Whether a
+  pool of about 3000 slots with pieces matches 8192 without pieces was not
+  measured.
+- EC2 was not rerun. The rack shows a larger effect (+67% against EC2's
+  +12.9% for 8192 slots), and its pool is unregistered; the direction
+  agrees.
