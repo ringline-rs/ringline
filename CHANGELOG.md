@@ -746,14 +746,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     to an `X25519` one, so its ClientHello grows by about 1.2 KB: 1473 bytes
     against 253 in ringline-tls-config's test configuration. That no longer
     fits one 1460-byte TCP segment, and a peer or middlebox that expects the
-    ClientHello in one segment can fail the handshake. The builders have no
-    option to turn ML-KEM off: build a config whose provider's `kx_groups`
-    omit `X25519MLKEM768` and pass it to `TlsClientConfig::from_rustls`. A
-    builder server negotiates `X25519MLKEM768` with any client that lists it
-    first, since rustls follows the client's group order, and replies with a
-    1120-byte share in place of 32 bytes; the handshake CPU cost was not
-    measured. A peer without `X25519MLKEM768` agrees on `X25519` from the
+    ClientHello in one segment can fail the handshake. A builder server
+    negotiates `X25519MLKEM768` with any client that lists it ahead of the
+    other groups the server supports, since rustls follows the client's
+    group order, and replies with a 1120-byte share in place of 32 bytes;
+    the handshake CPU cost was not measured. A peer without `X25519MLKEM768` agrees on `X25519` from the
     client's `X25519` share, with no extra round trip.
+  - The builders have no option to turn ML-KEM off. Build a config whose
+    provider's `kx_groups` omit `X25519MLKEM768` and pass it to
+    `TlsClientConfig::from_rustls`, or to `TlsConfig::from_rustls` for a
+    server.
   - Copies: on the unbuffered engine (the default), a TLS 1.3 application-data
     record on an AES-GCM suite is sealed from the caller's buffer into the
     send slot, and its plaintext is no longer copied (0 copies, from 1). Two
