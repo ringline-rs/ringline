@@ -115,3 +115,56 @@ five bounded sends were admitted and one waited for six slots with a
 non-zero wait. With the wait timestamp removed, it fails on mio with
 `(5, 0, 0)` (local run). The per-millisecond samples have no test; their
 readings on the rack are checked against the pool size below.
+
+### Rack conditions
+
+Bins `bins-rl72b` (build `01a25eb2-8478-7109-24f6-706f3a89a9d5`, bakeoff
+`rl72` b30c163, ringline b3f822bc). On the rack's Debian 7.1 guests the
+fixed-send probe refuses a huge-page pool ("Overcharged"), so
+`tls_send_zc_registered` is turned off at launch: zero-copy runs go out as
+`SENDMSG_ZC` from plain iovecs and the pool is not registered. Every arm has
+that condition, so it does not bias the comparison, but it differs from EC2's
+registered pool. bakeoff's `report.py` marks such an arm `unregistered-io`
+because the warning contains "not registered"; the `rl72` branch (b1f5d0e
+or later) excludes that phrase. Segments and read slots are registered in
+every arm.
+
+### Rep 0 at 16 MiB (one run per cell)
+
+`cells.py`, `percpu.py`, `zcpool.py` and `adm.py`
+(`experiments/tls-16mib-admission/`):
+
+| cell | req/s | cores | kcyc/req | worker Mcyc/req | GET p99 ms |
+|---|---|---|---|---|---|
+| base (2048) | 160 | 1.91 | 65,320 | 44.5 | 1107 |
+| piece (2048, 1 MiB + 4 KiB pieces) | 257 | 3.99 | 84,827 | 56.8 | 679 |
+| s8192 | 266 | 3.49 | 75,327 | 48.4 | 801 |
+
+Admission (per request over the sample window; samples per worker):
+
+| cell | waited/req | mean wait | slots of a waiter | mean slots in use | mean connections waiting | samples with a waiter |
+|---|---|---|---|---|---|---|
+| base | 0.99 | 766 ms | 930 | 1310 | 30.0 | 100% |
+| piece | 14.6 | 18.6 ms | 65 | 1587 | 18.6 | 100% |
+| s8192 | 0.99 | 307 ms | 932 | 7357 | 20.2 | 100% |
+
+Zero-copy runs (`zcpool.py`):
+
+| cell | zc runs/req | refused | zc slots per check | zc slots at refusal |
+|---|---|---|---|---|
+| base | 25.3 | 12.0% | 571 | 1024 |
+| piece | 21.2 | 27.8% | 897 | 1018 |
+| s8192 | 26.1 | 9.6% | 2871 | 4096 |
+
+- Prediction 1 holds: nearly every request waits, for 766 ms on average,
+  with 30 of a worker's 32 connections waiting. By Little's law 128
+  requests in flight at 160 req/s is 800 ms each, so admission wait is
+  almost all of the response time.
+- Prediction 2: the rack reproduces the idle workers (1.91 busy cores of 4)
+  without EC2's per-flow conditions, so the rack can answer the question.
+- `piece` brings the workers to saturation (3.99 cores). It costs 17% more
+  worker cycles per request than `s8192` at the same instructions per
+  request: more of its runs reach the `ZeroCopyHeld` bound (half of 2048
+  slots) and go out as copying `sendmsg`, since more connections drain at
+  once. The waits of `s8192` stay long because each 16 MiB reply still
+  queues behind whole replies.
