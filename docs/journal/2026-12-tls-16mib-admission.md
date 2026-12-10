@@ -1,9 +1,10 @@
 # TLS 16 MiB replies: is send-pool admission the limit?
 
-- **Status:** closed. NO-GO on changing a default; GO on the `ringline/send_admission` counters and the `BackpressuredSend` docs. Admission is the limit at 16 MiB / 2048 slots (99.5% of replies wait, 765 ms mean, 1.9 of 4 cores busy).
+- **Status:** closed. Phase 1: NO-GO on changing a default; GO on the `ringline/send_admission` counters. Phase 2: GO. ringline admits a large bounded send in pieces: +60.8% req/s at 16 MiB / 2048 slots, and the default pool, which refused a 16 MiB reply, now serves it.
 - **Span:** Dec 2026 · RINGLINE-72 · base aefaab26 (0.7.0-alpha.267) ·
-  counters b3f822bc · SystemsLab context
-  `01a23e97-0c6d-7088-8562-f507969fc5ec`
+  counters b3f822bc · split ef13a0e2..25c4838e (0.7.0-alpha.270) ·
+  SystemsLab contexts `01a23e97-0c6d-7088-8562-f507969fc5ec` (rack arms),
+  `01a25fe0-9572-7043-aabd-95d9d3a97468` (io_uring verify)
 
 ## Goal
 
@@ -472,3 +473,91 @@ shuffled within each rep.
    the threshold of 512 slots and are not split, so `split` is within the
    floor of `base` in both. A difference beyond the floor there is a cost of
    the new code on the unsplit path.
+
+### What happened (A/B)
+
+33 arms, all run; 32 pass `cells.py`'s gates. The one that fails is the
+single `base` arm at 1024 slots, with 0% hits: every 16 MiB reply was refused
+there, as predicted. Arm IDs are in
+`experiments/tls-16mib-admission/submitted-rl72p2.txt`. The readers' output is
+in `cells-rl72p2.txt`, `percpu-rl72p2.txt`, `zcpool-rl72p2.txt` and
+`adm-rl72p2.txt` in the same directory. Medians of 4; spread is
+(max - min) / median, the cell's A-vs-A floor.
+
+| value | cell (slots) | req/s (spread) | cores | kcyc/req (spread) | kins/req | worker Mcyc/req | GET p99 ms |
+|---|---|---|---|---|---|---|---|
+| 16 MiB | base (2048) | 158 (2.5%) | 1.87 | 64,959 (0.9%) | 61,393 | 44.2 | 1091 |
+| 16 MiB | base2 (2048) | 160 (2.5%) | 1.91 | 65,795 (2.6%) | 61,609 | 44.7 | 1065 |
+| 16 MiB | split (2048) | 254 (1.2%) | 3.94 | 85,024 (2.3%) | 64,660 | 56.9 | 833 |
+| 16 MiB | split (1024) | 246 (7.3%) | 3.89 | 84,802 (6.3%) | 64,145 | 58.0 | 805 |
+| 4 MiB | base (2048) | 960.5 (1.9%) | 4.00 | 22,006 (2.9%) | 15,998 | 15.2 | 285 |
+| 4 MiB | split (2048) | 963.5 (2.5%) | 4.00 | 21,940 (3.5%) | 15,959 | 15.2 | 279 |
+| 1 MiB | base (2048) | 4212 (1.3%) | 4.00 | 5217 (6.2%) | 4043 | 3.48 | 138 |
+| 1 MiB | split (2048) | 4232 (0.4%) | 4.00 | 5096 (1.1%) | 3986 | 3.46 | 46 |
+
+Differences. A difference is real when it is beyond the larger spread of the
+pair.
+
+| pair | req/s | kcyc/req | GET p99 |
+|---|---|---|---|
+| 16 MiB base2 vs base (A-vs-A) | +1.3%, within | +1.3%, within | -2.3%, within |
+| 16 MiB split 2048 vs base | +60.8%, real | +30.9%, real | -23.7%, real |
+| 16 MiB split 1024 vs base (2048) | +55.7%, real | +30.5%, real | -26.2%, within |
+| 16 MiB split 2048 vs split 1024 | +3.3%, within | +0.3%, within | +3.4%, within |
+| 4 MiB split vs base | +0.3%, within | -0.3%, within | -2.2%, within |
+| 1 MiB split vs base | +0.5%, within | -2.3%, within | -66.7%, within (p99 spread 128%) |
+
+Admission (`adm.py`, medians of 4):
+
+| value | cell (slots) | waited/req | admitted/req | mean wait | slots of a waiter | slots in use | connections waiting | samples with a waiter |
+|---|---|---|---|---|---|---|---|---|
+| 16 MiB | base (2048) | 0.998 | 1.005 | 771 ms | 935 | 1305 | 30.1 | 100% |
+| 16 MiB | split (2048) | 8.17 | 8.22 | 42.7 ms | 114 | 1684 | 23.4 | 100% |
+| 16 MiB | split (1024) | 15.4 | 15.4 | 25.9 ms | 61 | 729 | 25.5 | 100% |
+| 4 MiB | base (2048) | 0.933 | 1.001 | 30.8 ms | 237 | 1414 | 7.2 | 95% |
+| 4 MiB | split (2048) | 0.889 | 1.001 | 30.2 ms | 237 | 1401 | 6.7 | 92% |
+| 1 MiB | both | 0 | 1 | — | — | 567-675 | 0 | 0% |
+
+Zero-copy runs refused by `ZeroCopyHeld` and sent as copies, range of 4
+(`zcpool.py`). At 16 MiB: base 11.8-12.2%, split 2048 28.8-38.2%, split
+1024 40.9-45.6%. At 4 MiB: base 11.9-21.1%, split 8.5-16.3%. At 1 MiB:
+under 2% in both. RINGLINE-71's change to `submit_coalesced_run` was not in
+these bins.
+
+## Outcome (phase 2)
+
+Prediction results:
+
+1. Holds. At 16 MiB with 2048 slots, `split` raises req/s by 60.8% against
+   `base`, far beyond the 2.5% floor. The phase 1 application-pieces arm
+   gained 59.4%. The workers are 3.94 of 4 cores busy. Each reply is 8.2
+   admissions, as predicted (128-slot pieces), and the mean wait falls from
+   771 ms to 43 ms. The copied-run share is 29-38%. I predicted it between
+   `base`'s 12% and `piece`'s 26-34%; it overlaps `piece`'s range and goes
+   above it. Worker cycles per request (56.9 M) match phase 1's `piece`
+   (57.0 M), so the extra cost against an 8192-slot pool (48.3 M in phase 1)
+   is the same as with application pieces: more connections drain at once,
+   and more runs reach the zero-copy pool limit and are copied.
+2. Holds. At the default 1024-slot pool, `base` serves no 16 MiB reply.
+   `split` serves 246 req/s, 55.7% above `base` at twice the pool. I
+   predicted it below `split` at 2048 slots; it is 3.3% below, within the
+   7.3% floor of the 1024-slot cell. That cell's spread is the largest here
+   (one rep at 16.8% fewer busy cores), and its copied-run share is higher
+   (41-46%).
+3. Holds. The 1 MiB and 4 MiB controls are not split (one admission per
+   request in both arms) and are within the floor on every metric. The
+   unsplit path has no measurable cost.
+
+Decision: GO. Large bounded sends are admitted in pieces, with no new
+setting, on both backends. At 16 MiB the change matches the phase 1
+application workaround, and a reply size the default pool refused now
+serves within 3.3% of a pool twice the size. It leaves the cost phase 1
+found: about 18% more worker cycles per request than an 8192-slot pool,
+because 29-46% of zero-copy runs are copied at the `ZeroCopyHeld` limit.
+RINGLINE-71's variant, which shrinks a run the limit refuses, is the
+candidate for that cost; re-measure the 16 MiB cells with it.
+
+Not measured here: EC2, mio, and pieces of another size at 2048 slots.
+The phase 1 1 MiB pieces and these 2 MiB pieces give the same req/s
+(+59.4% and +60.8% against base, both runs of 4), so the piece size
+between those two does not matter at this cell.

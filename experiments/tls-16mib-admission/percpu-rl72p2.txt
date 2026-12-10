@@ -1,0 +1,43 @@
+r0-rl72p2base2048-ringline-tls-memory-4194304    Mcyc/req worker=15.292 irq=6.649 other=0.239 worker_GHz/cpu=3.66
+r0-rl72p2base2048-ringline-tls-memory-1048576    Mcyc/req worker=3.473 irq=1.743 other=0.176 worker_GHz/cpu=3.66
+r0-rl72p2split2048-ringline-tls-memory-1048576   Mcyc/req worker=3.446 irq=1.578 other=0.055 worker_GHz/cpu=3.65
+r0-rl72p2split2048-ringline-tls-memory-16777216  Mcyc/req worker=56.903 irq=27.284 other=0.839 worker_GHz/cpu=3.63
+r0-rl72p2split2048-ringline-tls-memory-4194304   Mcyc/req worker=15.057 irq=6.461 other=0.240 worker_GHz/cpu=3.66
+r0-rl72p2base22048-ringline-tls-memory-16777216  Mcyc/req worker=44.807 irq=20.047 other=1.201 worker_GHz/cpu=1.79
+r0-rl72p2base2048-ringline-tls-memory-16777216   Mcyc/req worker=44.270 irq=19.488 other=1.209 worker_GHz/cpu=1.78
+r0-rl72p2split1024-ringline-tls-memory-16777216  Mcyc/req worker=58.717 irq=25.784 other=0.875 worker_GHz/cpu=3.61
+r1-rl72p2base2048-ringline-tls-memory-1048576    Mcyc/req worker=3.500 irq=1.626 other=0.054 worker_GHz/cpu=3.66
+r1-rl72p2split1024-ringline-tls-memory-16777216  Mcyc/req worker=58.905 irq=25.403 other=0.866 worker_GHz/cpu=3.64
+r1-rl72p2split2048-ringline-tls-memory-1048576   Mcyc/req worker=3.458 irq=1.603 other=0.054 worker_GHz/cpu=3.65
+r1-rl72p2base22048-ringline-tls-memory-16777216  Mcyc/req worker=44.821 irq=19.757 other=1.200 worker_GHz/cpu=1.82
+r1-rl72p2split2048-ringline-tls-memory-4194304   Mcyc/req worker=15.323 irq=6.561 other=0.238 worker_GHz/cpu=3.66
+r1-rl72p2base2048-ringline-tls-memory-4194304    Mcyc/req worker=15.436 irq=6.752 other=0.234 worker_GHz/cpu=3.66
+r1-rl72p2split2048-ringline-tls-memory-16777216  Mcyc/req worker=56.967 irq=28.388 other=0.915 worker_GHz/cpu=3.59
+r1-rl72p2base2048-ringline-tls-memory-16777216   Mcyc/req worker=44.098 irq=19.655 other=1.198 worker_GHz/cpu=1.74
+r2-rl72p2base2048-ringline-tls-memory-1048576    Mcyc/req worker=3.479 irq=1.723 other=0.052 worker_GHz/cpu=3.66
+r2-rl72p2split2048-ringline-tls-memory-16777216  Mcyc/req worker=57.089 irq=27.035 other=0.897 worker_GHz/cpu=3.63
+r2-rl72p2base2048-ringline-tls-memory-16777216   Mcyc/req worker=44.353 irq=19.825 other=1.237 worker_GHz/cpu=1.75
+r2-rl72p2split2048-ringline-tls-memory-4194304   Mcyc/req worker=14.899 irq=6.354 other=0.227 worker_GHz/cpu=3.64
+r2-rl72p2base2048-ringline-tls-memory-4194304    Mcyc/req worker=15.152 irq=6.461 other=0.219 worker_GHz/cpu=3.66
+r2-rl72p2base22048-ringline-tls-memory-16777216  Mcyc/req worker=44.006 irq=19.281 other=1.028 worker_GHz/cpu=1.76
+r2-rl72p2split1024-ringline-tls-memory-16777216  Mcyc/req worker=57.276 irq=26.369 other=0.785 worker_GHz/cpu=3.52
+r2-rl72p2split2048-ringline-tls-memory-1048576   Mcyc/req worker=3.469 irq=1.615 other=0.052 worker_GHz/cpu=3.66
+r3-rl72p2split2048-ringline-tls-memory-4194304   Mcyc/req worker=15.345 irq=6.690 other=0.205 worker_GHz/cpu=3.66
+r3-rl72p2split1024-ringline-tls-memory-16777216  Mcyc/req worker=53.266 irq=25.855 other=0.909 worker_GHz/cpu=3.05
+r3-rl72p2base22048-ringline-tls-memory-16777216  Mcyc/req worker=44.658 irq=19.954 other=1.201 worker_GHz/cpu=1.76
+r3-rl72p2base2048-ringline-tls-memory-4194304    Mcyc/req worker=15.177 irq=6.382 other=0.229 worker_GHz/cpu=3.66
+r3-rl72p2base2048-ringline-tls-memory-16777216   Mcyc/req worker=44.028 irq=19.586 other=1.187 worker_GHz/cpu=1.73
+r3-rl72p2split2048-ringline-tls-memory-16777216  Mcyc/req worker=56.279 irq=27.218 other=0.848 worker_GHz/cpu=3.57
+r3-rl72p2base2048-ringline-tls-memory-1048576    Mcyc/req worker=3.453 irq=1.567 other=0.047 worker_GHz/cpu=3.66
+r3-rl72p2split2048-ringline-tls-memory-1048576   Mcyc/req worker=3.456 irq=1.571 other=0.052 worker_GHz/cpu=3.66
+r0-rl72p2base1024-ringline-tls-memory-16777216   Mcyc/req worker=337.897 irq=51.063 other=5.133 worker_GHz/cpu=3.46
+
+rl72p2base1024-ringline-tls-memory-16777216    median Mcyc/req worker=337.897 irq=51.063 other=5.133 worker_GHz=3.46  irq range 51.063-51.063
+rl72p2base2048-ringline-tls-memory-1048576     median Mcyc/req worker=3.476 irq=1.674 other=0.053 worker_GHz=3.66  irq range 1.567-1.743
+rl72p2base2048-ringline-tls-memory-16777216    median Mcyc/req worker=44.184 irq=19.620 other=1.203 worker_GHz=1.75  irq range 19.488-19.825
+rl72p2base2048-ringline-tls-memory-4194304     median Mcyc/req worker=15.234 irq=6.555 other=0.232 worker_GHz=3.66  irq range 6.382-6.752
+rl72p2base22048-ringline-tls-memory-16777216   median Mcyc/req worker=44.733 irq=19.856 other=1.200 worker_GHz=1.78  irq range 19.281-20.047
+rl72p2split1024-ringline-tls-memory-16777216   median Mcyc/req worker=57.996 irq=25.819 other=0.871 worker_GHz=3.57  irq range 25.403-26.369
+rl72p2split2048-ringline-tls-memory-1048576    median Mcyc/req worker=3.457 irq=1.591 other=0.053 worker_GHz=3.66  irq range 1.571-1.615
+rl72p2split2048-ringline-tls-memory-16777216   median Mcyc/req worker=56.935 irq=27.251 other=0.873 worker_GHz=3.61  irq range 27.035-28.388
+rl72p2split2048-ringline-tls-memory-4194304    median Mcyc/req worker=15.190 irq=6.511 other=0.232 worker_GHz=3.66  irq range 6.354-6.690
