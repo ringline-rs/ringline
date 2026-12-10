@@ -104,4 +104,14 @@ shuffled within each rep.
 
 ## What happened
 
-(in progress)
+### Verification
+
+`experiments/send-admission-verify.toml` at a8e71c80 (the counters and the
+`ticket_order` test), Linux 7.3.4 (`debian-13-7.3-mainline`), run
+`01a25ed4-b2b6-7169-6e25-7bd2d91efd07`: fmt, clippy with `-D warnings` on
+io_uring, `force-mio`, `tls-buffered` and the stub engine, rustdoc, and
+`cargo test -p ringline` on io_uring all pass. `ticket_order` asserts that
+five bounded sends were admitted and one waited for six slots with a
+non-zero wait. With the wait timestamp removed, it fails on mio with
+`(5, 0, 0)` (local run). The per-millisecond samples have no test; their
+readings on the rack are checked against the pool size below.
