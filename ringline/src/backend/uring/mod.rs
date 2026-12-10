@@ -29,6 +29,8 @@ pub(crate) mod launch;
 pub mod provided;
 pub(crate) mod ring;
 pub(crate) mod ring_memory;
+#[cfg(all(test, has_io_uring))]
+mod sockopt_tests;
 pub(crate) mod sqe;
 #[cfg(has_io_uring)]
 pub(crate) mod wake;

@@ -103,10 +103,11 @@ pub enum OpTag {
     /// time (`ConnSendState::send_probe`), and its `Close` cancels it.
     /// Payload = connection generation.
     SendPollProbe = 40,
-    /// The `FixedFdInstall` of `send_buffer_size`: a real fd for the
-    /// connection's socket, read with `getsockopt(SO_SNDBUF)` and closed in
-    /// the completion. Payload = connection generation.
-    SendBufInstall = 41,
+    /// The `FixedFdInstall` of a `SockOptFuture` (`send_buffer_size`,
+    /// `set_max_pacing_rate`): a real fd for the connection's socket, on
+    /// which the completion reads or sets the requested option and which it
+    /// then closes. Payload = connection generation.
+    SockOptInstall = 41,
     /// The non-blocking `recv` hard-linked between the close lead and the
     /// `Close` of a TLS connection whose read half is open
     /// (`Ring::submit_close_draining`), into `Driver::close_drain_buf`.
@@ -146,7 +147,7 @@ impl OpTag {
             38 => Some(OpTag::HangupPeek),
             39 => Some(OpTag::Disconnect),
             40 => Some(OpTag::SendPollProbe),
-            41 => Some(OpTag::SendBufInstall),
+            41 => Some(OpTag::SockOptInstall),
             42 => Some(OpTag::CloseDrain),
             _ => None,
         }
@@ -188,7 +189,7 @@ impl OpTag {
             OpTag::HangupPeek => "hangup_peek",
             OpTag::Disconnect => "disconnect",
             OpTag::SendPollProbe => "send_poll_probe",
-            OpTag::SendBufInstall => "send_buf_install",
+            OpTag::SockOptInstall => "sockopt_install",
             OpTag::CloseDrain => "close_drain",
         }
     }

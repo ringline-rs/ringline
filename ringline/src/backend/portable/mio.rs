@@ -62,6 +62,7 @@
 //!   descriptor and completes (contract 2).
 //! - `SockOpt` calls `getsockopt` in `submit`, so the value is the one the
 //!   kernel holds then, and completes in the next `wait` or `poll`.
+//!   `SetSockOpt` calls `setsockopt` in `submit` and completes the same way.
 //! - On Hermit with the `ringkern` feature, when [`Limits::max_file_ops`]
 //!   is not 0, `Read` and `Write` on a registered block device go to
 //!   Ringkern's completion ring (`kernel_ring`) in `submit`, and `wait` and
@@ -448,6 +449,22 @@ pub(super) fn get_int_opt(fd: RawFd, level: i32, name: i32) -> i32 {
     // `value`.
     let rc = unsafe { libc::getsockopt(fd, level, name, (&raw mut value).cast(), &mut len) };
     if rc == 0 { value.max(0) } else { -errno() }
+}
+
+/// Set the 64-bit socket option `name` at `level` on `fd` to `value`.
+/// Returns 0 or a negated errno.
+pub(super) fn set_u64_opt(fd: RawFd, level: i32, name: i32, value: u64) -> i32 {
+    // SAFETY: `value` outlives the call, and the length is its size.
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            level,
+            name,
+            (&raw const value).cast(),
+            std::mem::size_of::<u64>() as libc::socklen_t,
+        )
+    };
+    if rc == 0 { 0 } else { -errno() }
 }
 
 /// One datagram from `fd` into `buf` and its source into `addr`: a
@@ -1524,6 +1541,14 @@ impl CompletionBackend for MioBackend {
             Op::SockOpt { level, name, .. } if stream || datagram => {
                 let fd = s.sock.as_ref().map_or(-1, Sock::raw);
                 let result = get_int_opt(fd, level, name);
+                self.complete(user_data, result);
+                return Ok(());
+            }
+            Op::SetSockOpt {
+                level, name, value, ..
+            } if stream || datagram => {
+                let fd = s.sock.as_ref().map_or(-1, Sock::raw);
+                let result = set_u64_opt(fd, level, name, value);
                 self.complete(user_data, result);
                 return Ok(());
             }

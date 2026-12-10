@@ -30,6 +30,23 @@ use crate::runtime::DiskIoKey;
 use crate::runtime::Executor;
 use crate::runtime::send_completion::SendId;
 
+/// The socket option a `SockOptFuture` reads or writes on a TCP connection.
+/// A connection has at most one in flight.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SockOptReq {
+    /// Read `SO_SNDBUF` (`SendHalf::send_buffer_size`).
+    #[default]
+    SendBuffer,
+    /// Set `SO_MAX_PACING_RATE` to this many bytes per second
+    /// (`SendHalf::set_max_pacing_rate`). Linux only.
+    SetMaxPacingRate(u64),
+    /// Read `SO_MAX_PACING_RATE`, as a 64-bit value. Tests read back what
+    /// `SetMaxPacingRate` set through it on io_uring, where the connection
+    /// has no descriptor of its own to read the option from.
+    #[cfg(all(test, has_io_uring))]
+    MaxPacingRate,
+}
+
 /// The driver state both drivers' `DriverCtx` hold, under the same names and
 /// types. `make_ctx` fills it from the driver's fields of the same names,
 /// except that `shutdown_requested` borrows `shutdown_local`, `tls_table`
@@ -456,22 +473,24 @@ pub(crate) trait DriverIo {
         cx: &Context<'_>,
     ) -> Poll<io::Result<()>>;
 
-    /// The body of `SendBufferSize::poll` after its refusal check.
-    fn poll_send_buffer_size(
+    /// The body of `SockOptFuture::poll` after its refusal check. Resolves
+    /// with the option's value for a read and 0 for a write.
+    fn poll_sock_opt(
         &mut self,
         conn_index: u32,
         generation: u32,
+        req: SockOptReq,
         submitted: &mut bool,
         task: u32,
         cx: &Context<'_>,
-    ) -> Poll<io::Result<usize>>;
+    ) -> Poll<io::Result<u64>>;
 
-    /// A `send_buffer_size` future is refused: clear what its submit
+    /// A `SockOptFuture` is refused: clear what its submit
     /// registered, if the driver clears it here.
-    fn send_buffer_size_refused(&mut self, conn_index: u32, generation: u32, submitted: &mut bool);
+    fn sock_opt_refused(&mut self, conn_index: u32, generation: u32, submitted: &mut bool);
 
-    /// A `send_buffer_size` future that submitted is dropped.
-    fn send_buffer_size_dropped(&mut self, conn_index: u32, generation: u32);
+    /// A `SockOptFuture` that submitted is dropped.
+    fn sock_opt_dropped(&mut self, conn_index: u32, generation: u32);
 
     // ── UDP ─────────────────────────────────────────────────────────────
 
