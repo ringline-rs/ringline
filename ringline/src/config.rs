@@ -1625,34 +1625,35 @@ impl ConfigBuilder {
     /// the wire also turns zero-copy off; `ZeroCopyHeld` counts only slots
     /// held by zero-copy runs, from their push to their last notification.
     ///
-    /// Sizing. Measured on EC2 (c8gn.8xlarge, Linux 7.3.4 with the huge-page charge (truesize) patch,
-    /// 4 repetitions a cell, registered huge-page pool) with 4 MiB TLS replies, 32
-    /// connections a worker and 2048 slots, `PoolUsed` sent 0.75-0.86 runs per
-    /// request zero-copy and `ZeroCopyHeld` 7.2; `ZeroCopyHeld` used 12.9%
-    /// fewer cycles per request, served 14.8% more requests per second and had
-    /// a 14.9% lower GET p99, each beyond the spread between repetitions.
-    /// At a `PoolUsed` refusal about 1470 slots were in use, 27-30 of them held
-    /// by zero-copy runs and about 1170 holding sealed ciphertext queued
-    /// behind a connection's send. `ZeroCopyHeld` at 2048 slots matched
-    /// `PoolUsed` at 8192 slots on cycles per request (-0.5%, inside the
-    /// spread) and requests per second (+0.5%); its GET p99 was 6.8% higher.
-    /// At 1 MiB replies every pair was inside the spread. Under `ZeroCopyHeld`
-    /// a run was refused under 0.1% of checks in the steady-state
-    /// measurement window, and over a whole run 0-2 times at 2048 slots and
-    /// 10-28 times at 8192 slots (at 1 MiB, at most 107 of 375,792 at 2048
-    /// slots). On a second testbed (Debian, Linux 7.1, base-page pool, 4
-    /// workers, 128 connections, 4 MiB, 2048 slots, 4 repetitions)
-    /// `ZeroCopyHeld` sent 5.8-6.5 runs per request against 0.76-0.91, with
-    /// 27.7% more requests per second and 12.7% fewer cycles per request than
-    /// `PoolUsed`, but refused 15% of checks. There, with 8192 slots, where
-    /// `PoolUsed` refused 0.4% of runs, zero-copy runs held 1440 slots a
+    /// Sizing. Measured on EC2 (c8gn.8xlarge, Linux 7.3.4 patched for the
+    /// huge-page socket memory charge, which a registered huge-page pool
+    /// needs; 4 repetitions a cell) with 4 MiB TLS replies, 32 connections a
+    /// worker and 2048 slots, `PoolUsed` sent 0.75-0.86 runs per request
+    /// zero-copy and `ZeroCopyHeld` 7.2; `ZeroCopyHeld` used 12.9% fewer
+    /// cycles per request, served 14.8% more requests per second and had a
+    /// 14.9% lower GET p99, each beyond the spread between repetitions. At a
+    /// `PoolUsed` refusal about 1470 slots were in use, 27-30 of them held by
+    /// zero-copy runs and about 1170 holding sealed ciphertext queued behind
+    /// a connection's send. `ZeroCopyHeld` at 2048 slots matched `PoolUsed`
+    /// at 8192 slots on cycles per request (-0.5%, inside the spread) and
+    /// requests per second (+0.5%); its GET p99 was 6.8% higher, and no p99
+    /// spread was recorded to compare that with. At 1 MiB replies every pair
+    /// was inside the spread. Under `ZeroCopyHeld` at 2048 slots, zero-copy
+    /// runs held about 450 slots a check and a run was refused under 0.1% of
+    /// checks in the steady-state measurement window.
+    ///
+    /// On a second testbed (Debian, Linux 7.1, base-page pool, 4 workers, 128
+    /// connections, 4 MiB, 2048 slots, 4 repetitions) `ZeroCopyHeld` sent
+    /// 5.8-6.5 runs per request against 0.76-0.91, with 27.7% more requests
+    /// per second and 12.7% fewer cycles per request than `PoolUsed`, but
+    /// reached its 1024-slot bound on 15% of checks. There, `PoolUsed` with
+    /// 8192 slots (0.4% of runs refused) let zero-copy runs hold 1440 slots a
     /// worker on average at a check (median of 4 repetitions), about 720 KiB
-    /// a connection; on EC2 at 2048 slots they held about 450. Holdings
-    /// depend on the platform, so measure them with `ringline/tls_zc_pool`.
-    /// Under `ZeroCopyHeld` a pool smaller than twice
-    /// the peak holdings refuses some runs, so twice the mean is a lower bound
-    /// for sizing; under `PoolUsed` the pool must also hold the ciphertext
-    /// sealed ahead of the wire. Neither limit allocates anything.
+    /// a connection. Holdings depend on the platform, so measure them with
+    /// `ringline/tls_zc_pool`. Under `ZeroCopyHeld` a pool smaller than twice
+    /// the peak holdings refuses some runs, so twice the mean is a lower
+    /// bound for sizing; under `PoolUsed` the pool must also hold the
+    /// ciphertext sealed ahead of the wire. Neither limit allocates anything.
     /// `ringline/tls_zc_pool` counts the runs each limit checks and refuses,
     /// and the slots held at each.
     ///
