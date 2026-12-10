@@ -1298,6 +1298,12 @@ impl ConnCtx {
                     "stale connection",
                 ));
             }
+            // Between two pieces of a split bounded send: the zero-copy path
+            // below takes no pool slot and would land between them.
+            if let Some(e) = driver.send_queues[conn_index as usize].split_refusal(self.generation)
+            {
+                return Err(e);
+            }
             // The zero-copy path, which detaches the accumulator: see the
             // io_uring driver's `forward_recv_buf_zero_copy`.
             if let Some(result) = driver.forward_recv_buf_zero_copy(executor, self.id(), data) {
@@ -1357,6 +1363,8 @@ impl ConnCtx {
             state: AdmissionState::Fresh,
             needed: 0,
             waited_since: 0,
+            piece_len: 0,
+            offset: 0,
             _not_send: PhantomData,
         }
     }
@@ -3849,14 +3857,36 @@ pub struct Admission<'a> {
     /// The slots the send is admitted against, set at the first poll.
     needed: usize,
     /// `monotonic_ns` when the first poll was told to wait, or 0 if it was
-    /// not (`metrics::send_admission`).
+    /// not (`metrics::send_admission`). Per piece for a split send.
     waited_since: u64,
+    /// The length of each piece of a split send (the last takes what is
+    /// left), or 0 for a send admitted whole (`bounded_send_piece_len`).
+    piece_len: usize,
+    /// The offset in `data` of the piece waiting now: the bytes of the
+    /// pieces already admitted and queued. 0 for a send admitted whole.
+    offset: usize,
     /// Makes the type `!Send`: a poll on another worker would index that
     /// worker's tables.
     _not_send: PhantomData<*const ()>,
 }
 
 impl Admission<'_> {
+    /// The bytes admitted next: the whole message, or the waiting piece.
+    fn piece(&self) -> &[u8] {
+        if self.piece_len == 0 {
+            self.data
+        } else {
+            let end = self.data.len().min(self.offset + self.piece_len);
+            &self.data[self.offset..end]
+        }
+    }
+
+    /// Whether pieces of this split send are queued and more remain: a send
+    /// on the connection now would land between pieces.
+    fn between_pieces(&self) -> bool {
+        self.offset != 0
+    }
+
     /// Resolve and mark done in one step, so no error path forgets the
     /// transition and leaves `Drop` trying to cancel an id that never was.
     fn finish(&mut self, result: io::Result<SendCompletion>) -> Poll<io::Result<SendCompletion>> {
@@ -3943,13 +3973,35 @@ impl Future for Admission<'_> {
                     if driver.close_notify_queued(this.conn_index) {
                         return this.finish(Err(crate::handler::close_notify_sent_error()));
                     }
+                    // A send whose cost is a large share of the pool is
+                    // admitted in pieces (RINGLINE-72); its completion
+                    // reports the whole length as a `u32`.
+                    let planned = {
+                        let ctx = driver.make_ctx();
+                        crate::handler::bounded_send_piece_len(
+                            ctx.core.send_copy_pool,
+                            ctx.core.tls_table,
+                            this.conn_index,
+                            this.data.len(),
+                        )
+                        .and_then(|piece| {
+                            if piece.is_some() {
+                                crate::handler::send_len(this.data.len())?;
+                            }
+                            Ok(piece)
+                        })
+                    };
+                    match planned {
+                        Ok(piece) => this.piece_len = piece.unwrap_or(0),
+                        Err(e) => return this.finish(Err(e)),
+                    }
                     let needed = {
                         let ctx = driver.make_ctx();
                         crate::handler::bounded_send_slots(
                             ctx.core.send_copy_pool,
                             ctx.core.tls_table,
                             this.conn_index,
-                            this.data.len(),
+                            this.piece().len(),
                         )
                     };
                     let needed = match needed {
@@ -3985,6 +4037,9 @@ impl Future for Admission<'_> {
                     // asking for a turn. A waiting entry is never submitted,
                     // so its result is an error.
                     if let Some(result) = executor.take_send_result(id) {
+                        if this.between_pieces() {
+                            end_split_truncated(driver, executor, this.conn_index, this.generation);
+                        }
                         let result = result.map(|n| {
                             SendCompletion::ready(this.conn_index, this.generation, Ok(n))
                         });
@@ -4009,56 +4064,131 @@ impl Admission<'_> {
     /// decides, and a send it lets pass the head is submitted with the pool
     /// marking what it takes (`SendCopyPool::begin_passing`), so B counts
     /// those slots until they return.
+    ///
+    /// A split send loops here: each piece admitted is queued, the next
+    /// piece's ticket is enqueued in the same poll
+    /// (`Executor::enqueue_next_send_piece`), and the loop asks for its turn
+    /// at once, as a first poll does.
     fn poll_waiting(
         &mut self,
         driver: &mut ActiveDriver,
         executor: &mut Executor,
-        id: SendId,
-        first_poll: bool,
+        mut id: SendId,
+        mut first_poll: bool,
         cx: &Context<'_>,
     ) -> Poll<io::Result<SendCompletion>> {
-        let Some(passing) = admission_decision(driver, executor, id, first_poll) else {
-            if first_poll {
-                self.waited_since = crate::recv::arrival::monotonic_ns().max(1);
-            }
-            return pending(cx);
-        };
-        let token = ConnId::new(self.conn_index, self.generation);
-        let submit = {
-            let mut ctx = driver.make_ctx();
-            if passing.is_some() {
-                ctx.core.send_copy_pool.begin_passing();
-            }
-            let submit = ctx.send_bounded(token, self.data, id);
-            if passing.is_some() {
-                ctx.core.send_copy_pool.end_passing();
-            }
-            submit
-        };
-        match submit {
-            Ok(()) => {
-                // Promotes this id to `InFlight` and wakes the new head. From
-                // here the `SendCompletion` owns the id, and its `Drop`
-                // cancels it.
-                let mut sent = SendCompletion::pending(self.conn_index, self.generation, id);
-                self.count_admitted();
-                match passing {
-                    None => executor.mark_send_submitted(id),
-                    Some(slots) => {
-                        executor.mark_send_passed(id, slots);
-                        sent.passed_head = true;
-                    }
+        loop {
+            let Some(passing) = admission_decision(driver, executor, id, first_poll) else {
+                if first_poll {
+                    self.waited_since = crate::recv::arrival::monotonic_ns().max(1);
                 }
-                self.finish(Ok(sent))
-            }
-            Err(e) => {
+                return pending(cx);
+            };
+            let token = ConnId::new(self.conn_index, self.generation);
+            let piece_end = self.offset + self.piece().len();
+            let last = piece_end == self.data.len();
+            let submit = {
+                let mut ctx = driver.make_ctx();
+                if passing.is_some() {
+                    ctx.core.send_copy_pool.begin_passing();
+                }
+                let submit = ctx.send_bounded(token, self.piece(), id);
+                if passing.is_some() {
+                    ctx.core.send_copy_pool.end_passing();
+                }
+                submit
+            };
+            if let Err(e) = submit {
                 // Nothing was queued and no completion is coming, so the id
                 // has to leave the queue or it holds the head forever.
                 executor.cancel_send(id);
-                self.finish(Err(e))
+                if self.between_pieces() {
+                    end_split_truncated(driver, executor, self.conn_index, self.generation);
+                }
+                return self.finish(Err(e));
             }
+            // Promotes this id to `InFlight` and wakes the new head. From
+            // here the `SendCompletion` owns the id, and its `Drop` cancels
+            // it.
+            let mut sent = SendCompletion::pending(self.conn_index, self.generation, id);
+            self.count_admitted();
+            match passing {
+                None => executor.mark_send_submitted(id),
+                Some(slots) => {
+                    executor.mark_send_passed(id, slots);
+                    sent.passed_head = true;
+                }
+            }
+            if last {
+                if self.piece_len != 0 {
+                    // The last piece: the message is queued whole. Sends on
+                    // the connection settle in order, and a failed one ends
+                    // its write, so this piece's result is the message's.
+                    driver.send_queues[self.conn_index as usize].split_open = None;
+                    sent.reported_len = self.data.len() as u32;
+                }
+                return self.finish(Ok(sent));
+            }
+            // More pieces: this piece's completion is not awaited (dropping
+            // it abandons the id, and its completion frees it), and no send
+            // may land on the connection before the next piece.
+            drop(sent);
+            driver.send_queues[self.conn_index as usize].split_open = Some(self.generation);
+            self.offset = piece_end;
+            self.waited_since = 0;
+            let needed = {
+                let ctx = driver.make_ctx();
+                crate::handler::bounded_send_slots(
+                    ctx.core.send_copy_pool,
+                    ctx.core.tls_table,
+                    self.conn_index,
+                    self.piece().len(),
+                )
+            };
+            let needed = match needed {
+                Ok(n) => n,
+                Err(e) => {
+                    end_split_truncated(driver, executor, self.conn_index, self.generation);
+                    return self.finish(Err(e));
+                }
+            };
+            let task_id = CURRENT_TASK_ID.with(|c| c.get());
+            id =
+                executor.enqueue_next_send_piece(self.conn_index, self.generation, needed, task_id);
+            self.needed = needed;
+            self.state = AdmissionState::Waiting(id);
+            first_poll = true;
         }
     }
+}
+
+/// End a split send that stops between pieces (dropped, refused or failed
+/// after a piece was queued). The peer has a prefix of the message, and a
+/// later send would follow it, so the write half is shut as
+/// [`SendHalf::shutdown_write`] does: a FIN follows the queued pieces, a
+/// bounded send waiting on the connection fails with `BrokenPipe`, and later
+/// sends fail with `EPIPE`. Nothing for a connection whose slot was reused.
+fn end_split_truncated(
+    driver: &mut ActiveDriver,
+    executor: &mut Executor,
+    conn_index: u32,
+    generation: u32,
+) {
+    if driver.connections.generation(conn_index) != generation {
+        return;
+    }
+    let state = &mut driver.send_queues[conn_index as usize];
+    if state.split_open == Some(generation) {
+        state.split_open = None;
+    }
+    let mut ctx = driver.make_ctx();
+    ctx.shutdown_write(ConnId::new(conn_index, generation));
+    executor.fail_waiting_bounded_sends(
+        conn_index,
+        generation,
+        io::ErrorKind::BrokenPipe,
+        "a split send on this connection stopped between pieces",
+    );
 }
 
 impl Admission<'_> {
@@ -4128,6 +4258,10 @@ impl Drop for Admission<'_> {
         let executor = unsafe { &mut *state.executor.as_mut() };
         // Removed, and the next waiter takes the head.
         executor.cancel_send(id);
+        if self.between_pieces() {
+            let driver = unsafe { &mut *state.driver.as_mut() };
+            end_split_truncated(driver, executor, self.conn_index, self.generation);
+        }
     }
 }
 
@@ -4728,6 +4862,11 @@ pub struct SendCompletion {
     /// The send was admitted past a waiting head; see
     /// [`passed_head`](Self::passed_head).
     passed_head: bool,
+    /// The length a successful result reports in place of the send's own:
+    /// the whole message, for the last piece of a split bounded send; 0 for
+    /// none (a split message is never empty). Not an `Option`, which would
+    /// grow the type by 8 bytes.
+    reported_len: u32,
     /// Makes the type `!Send`: a poll on another worker would index that
     /// worker's table.
     _not_send: PhantomData<*const ()>,
@@ -4765,6 +4904,7 @@ impl SendCompletion {
             state: SendCompletionState::Pending(id),
             waited_for_room: false,
             passed_head: false,
+            reported_len: 0,
             _not_send: PhantomData,
         }
     }
@@ -4777,6 +4917,7 @@ impl SendCompletion {
             state: SendCompletionState::Ready(Some(result)),
             waited_for_room: false,
             passed_head: false,
+            reported_len: 0,
             _not_send: PhantomData,
         }
     }
@@ -4847,7 +4988,10 @@ impl Future for SendCompletion {
                 Some(result) => {
                     this.state = SendCompletionState::Ready(None);
                     this.waited_for_room = waited_for_room;
-                    Poll::Ready(result)
+                    Poll::Ready(match this.reported_len {
+                        0 => result,
+                        len => result.map(|_| len),
+                    })
                 }
                 // A recycled slot means teardown ran and left no result for
                 // this id: take the entry off the table and report the

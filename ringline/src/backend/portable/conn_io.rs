@@ -36,7 +36,7 @@ impl ConnCtx {
             if driver.connections.generation(source) != generation
                 || driver.connections.generation(sink_index) != sink_generation
             {
-                return Err(libc::EPIPE);
+                return Err(io::Error::from_raw_os_error(libc::EPIPE));
             }
             // A sink whose write half is shut down refuses every send, a
             // forward's included, as on io_uring.
@@ -45,7 +45,7 @@ impl ConnCtx {
                 .get(sink_index)
                 .is_some_and(|c| c.write != crate::connection::WriteHalf::Open)
             {
-                return Err(libc::EPIPE);
+                return Err(io::Error::from_raw_os_error(libc::EPIPE));
             }
             // Returned, not asserted: `EBUSY` is a documented error of this
             // function, and a `debug_assert` here made that documented path
@@ -53,13 +53,19 @@ impl ConnCtx {
             // all of CI. A caller matching on EBUSY worked in release and
             // panicked under test.
             if driver.forward_conn[src].is_some() {
-                return Err(libc::EBUSY);
+                return Err(io::Error::from_raw_os_error(libc::EBUSY));
             }
             // A forward writes bytes onto the sink as they are — nothing on
             // this path encrypts. Queuing plaintext on a TLS connection would
             // put it on the wire in the clear, so refuse rather than do it.
             if driver.tls_table.as_ref().is_some_and(|t| t.has(sink_index)) {
-                return Err(libc::EPROTOTYPE);
+                return Err(io::Error::from_raw_os_error(libc::EPROTOTYPE));
+            }
+            // A split bounded send is between pieces on the sink: the
+            // forward's bytes would land between them.
+            if let Some(e) = driver.send_queues[sink_index as usize].split_refusal(sink_generation)
+            {
+                return Err(e);
             }
             driver.forward_conn[src] = Some(crate::backend::portable::driver::MioForwardState {
                 sink_index,
@@ -95,10 +101,11 @@ impl ConnCtx {
             }
             Ok(())
         })
-        .unwrap_or(Err(libc::EPIPE));
+        .unwrap_or_else(|| Err(io::Error::from_raw_os_error(libc::EPIPE)));
         ForwardFuture {
             conn_index: source,
             generation,
+            installed: armed.is_ok(),
             refused: armed.err(),
             _borrow: PhantomData,
             _not_send: PhantomData,
@@ -289,7 +296,9 @@ pub struct ForwardFuture<'a> {
     generation: u32,
     /// Set when the forward could not be installed at all (stale handle, or a
     /// forward already running); reported on the first poll.
-    refused: Option<i32>,
+    refused: Option<io::Error>,
+    /// The forward was installed (`refused` was `None` at construction).
+    installed: bool,
     _borrow: PhantomData<&'a ()>,
     /// Makes the type `!Send`: a poll on another worker would index that
     /// worker's table.
@@ -301,11 +310,8 @@ impl Future for ForwardFuture<'_> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let me = self.get_mut();
-        if let Some(errno) = me.refused {
-            return Poll::Ready(Err(ForwardError::new(
-                0,
-                io::Error::from_raw_os_error(errno),
-            )));
+        if let Some(e) = me.refused.take() {
+            return Poll::Ready(Err(ForwardError::new(0, e)));
         }
         with_state(|driver, executor| {
             let idx = me.conn_index as usize;
@@ -364,7 +370,7 @@ impl Drop for ForwardFuture<'_> {
     fn drop(&mut self) {
         // A refused future installed nothing, and a forward running on this
         // source belongs to another future.
-        if self.refused.is_some() {
+        if !self.installed {
             return;
         }
         let _ = try_with_state(|driver, _executor| {

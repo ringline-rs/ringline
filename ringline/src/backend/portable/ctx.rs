@@ -564,6 +564,10 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
         if self.core.ticket_waiting {
             return Err(ticket_waiting_error());
         }
+        // A split bounded send between pieces: see `ConnSendState::split_open`.
+        if let Some(e) = self.core.send_queues[conn.index as usize].split_refusal(conn.generation) {
+            return Err(e);
+        }
 
         // TLS path: encrypt and push ciphertext into the pending send queue.
         let tls =

@@ -203,6 +203,13 @@ pub(crate) struct ConnSendState {
     /// sends are submitted and no close_notify is queued. Cleared by `reset_send_state`
     /// at slot reactivation (io_uring) and by `finish_close` (mio).
     pub aborted: bool,
+    /// The generation of the occupant on which a split bounded send is
+    /// between pieces (`Admission`, RINGLINE-72), or `None`. While it names
+    /// the current occupant, a non-waiting send is refused
+    /// ([`split_refusal`](Self::split_refusal)), so that no send lands between
+    /// two pieces. Holding the generation lets a later occupant of the slot
+    /// ignore it without a reset.
+    pub split_open: Option<u32>,
     /// The state of the disconnect `abort` submits on a TCP connection.
     /// io_uring only.
     #[cfg(has_io_uring)]
@@ -373,6 +380,7 @@ impl ConnSendState {
             #[cfg(has_io_uring)]
             sealed: None,
             aborted: false,
+            split_open: None,
             #[cfg(has_io_uring)]
             disconnect: Disconnect::None,
             writable_task: None,
@@ -410,6 +418,14 @@ impl ConnSendState {
         } else {
             None
         }
+    }
+
+    /// The refusal of a non-waiting send on the occupant with `generation`
+    /// while a split bounded send on it is between pieces: the
+    /// [`ticket_waiting_error`] a pool-taking send gets behind a waiting
+    /// bounded send. `None` otherwise.
+    pub(crate) fn split_refusal(&self, generation: u32) -> Option<io::Error> {
+        (self.split_open == Some(generation)).then(ticket_waiting_error)
     }
 }
 
@@ -567,6 +583,84 @@ pub(crate) fn bounded_send_slots(
     conn_index: u32,
     len: usize,
 ) -> io::Result<usize> {
+    let needed = bounded_send_cost(pool, tls_table, conn_index, len)?;
+    let capacity = pool.slot_count();
+    if needed > capacity {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "a bounded send of {len} bytes needs up to {needed} send-pool slots but the \
+                 pool has {capacity} (raise Config::send_pool)"
+            ),
+        ));
+    }
+    Ok(needed)
+}
+
+/// A bounded send costing more than the pool's slots divided by this is
+/// admitted in pieces (`bounded_send_piece_len`): at 2048 slots a 16 MiB TLS
+/// send (P / 2) left the workers half idle, while a 4 MiB one (P / 8) did not
+/// (`docs/journal/2026-12-tls-16mib-admission.md`).
+pub(crate) const SPLIT_ABOVE_POOL_DIVISOR: usize = 4;
+
+/// A bounded send of at most this many slots that fits the pool is admitted
+/// whole whatever the pool's size. It binds only for pools under 128 slots
+/// (where P / [`SPLIT_ABOVE_POOL_DIVISOR`] is under 32), and is the
+/// default `SendAdmissionOrder::Budget` allowance.
+pub(crate) const SPLIT_MIN_SLOTS: usize = 32;
+
+/// Each piece of a split bounded send costs at most the pool's slots divided
+/// by this, so that the pieces of up to this many connections fit the pool at
+/// once.
+pub(crate) const PIECE_POOL_DIVISOR: usize = 16;
+
+/// The length of each piece a bounded send of `len` bytes on `conn_index` is
+/// admitted in, or `None` to admit it whole.
+///
+/// A send is split when its cost ([`bounded_send_cost`]) is more than the
+/// pool's slot count P, or more than both P / [`SPLIT_ABOVE_POOL_DIVISOR`]
+/// and [`SPLIT_MIN_SLOTS`] slots. A piece is the longest prefix
+/// whose cost is at most P / [`PIECE_POOL_DIVISOR`] slots (at least one
+/// slot). `None` also when no prefix fits that budget; the send is then
+/// admitted whole, or refused by [`bounded_send_slots`] if it exceeds the
+/// pool.
+pub(crate) fn bounded_send_piece_len(
+    pool: &SendCopyPool,
+    tls_table: *mut crate::tls::TlsTable,
+    conn_index: u32,
+    len: usize,
+) -> io::Result<Option<usize>> {
+    let cost = bounded_send_cost(pool, tls_table, conn_index, len)?;
+    let slots = pool.slot_count();
+    if cost <= slots && (cost <= slots / SPLIT_ABOVE_POOL_DIVISOR || cost <= SPLIT_MIN_SLOTS) {
+        return Ok(None);
+    }
+    let budget = (slots / PIECE_POOL_DIVISOR).max(1);
+    // The cost is monotonic in the length: find the longest prefix within
+    // the budget. `lo` fits (0 means none found yet); `hi + 1` does not.
+    let (mut lo, mut hi) = (0usize, len);
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if bounded_send_cost(pool, tls_table, conn_index, mid)? <= budget {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    Ok((lo > 0 && lo < len).then_some(lo))
+}
+
+/// [`bounded_send_slots`] without the check against the pool's size: the
+/// slots a bounded send of `len` bytes can need, which may exceed the pool.
+/// `Admission` uses it to decide whether to split a send into pieces, each
+/// of which `bounded_send_slots` then accepts. Its only error is the TLS
+/// slot-size refusal.
+pub(crate) fn bounded_send_cost(
+    pool: &SendCopyPool,
+    tls_table: *mut crate::tls::TlsTable,
+    conn_index: u32,
+    len: usize,
+) -> io::Result<usize> {
     let slot_size = pool.slot_size() as usize;
     let needed = if tls_table.is_null() {
         len.div_ceil(slot_size)
@@ -598,16 +692,6 @@ pub(crate) fn bounded_send_slots(
             None => len.div_ceil(slot_size),
         }
     };
-    let capacity = pool.slot_count();
-    if needed > capacity {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "a bounded send of {len} bytes needs up to {needed} send-pool slots but the \
-                 pool has {capacity} (raise Config::send_pool)"
-            ),
-        ));
-    }
     Ok(needed)
 }
 
@@ -853,6 +937,13 @@ impl<'b, 'a> SendBuilder<'b, 'a> {
 
         if self.ctx.core.ticket_waiting && self.takes_pool_slot() {
             return Err(ticket_waiting_error());
+        }
+        // Between two pieces of a split bounded send, every non-waiting send
+        // is refused, a guard-only one too: it would land between them.
+        if let Some(e) =
+            self.ctx.core.send_queues[self.conn.index as usize].split_refusal(self.conn.generation)
+        {
+            return Err(e);
         }
 
         // TLS path: gather all data, encrypt, copy-send. Drop guards immediately.
