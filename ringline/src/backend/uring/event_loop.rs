@@ -16000,12 +16000,19 @@ mod tests {
         assert_eq!(el.driver.send_copy_pool.free_count(), free_before);
     }
 
-    /// A run goes out copying while the pool has fewer than half its slots
-    /// free, so zero-copy runs awaiting notifications cannot take the pool,
+    /// Under `PoolUsed`, a run goes out copying while the pool has fewer than
+    /// half its slots free, so zero-copy runs awaiting notifications cannot take the pool,
     /// and goes zero-copy again once notifications return slots.
     #[test]
     fn a_tls_run_is_copied_while_the_pool_is_over_half_used() {
-        let mut el = tls_zc_test_loop(1);
+        let mut el = make_test_loop_with_config(
+            test_config_builder()
+                .send_pool(32, 16448)
+                .tls_send_zc_threshold(1)
+                .tls_send_zc_pool_limit(crate::config::TlsSendZcPoolLimit::PoolUsed)
+                .build()
+                .expect("valid config"),
+        );
         let (_conn_index, token, _peer) = tls_zc_conn(&mut el);
         let owner = crate::buffer::send_copy::SlotOwner::NONE;
         // 32 slots; a three-slot run leaves 29 free, so hold 14 to leave 15.

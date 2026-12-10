@@ -113,12 +113,13 @@ pub enum TlsSendZcPoolLimit {
     /// A run goes out copying while fewer than half the pool's slots are
     /// free, whatever holds them: queued ciphertext, copying sends in the
     /// kernel, reservations and zero-copy runs alike.
-    #[default]
     PoolUsed,
     /// A run goes out copying when the slots held by zero-copy runs, from
     /// their push to their last notification, would exceed half the pool
     /// with the run's own slots added. Ciphertext queued behind a
     /// connection's send in the kernel, and copying sends, do not count.
+    /// The default.
+    #[default]
     ZeroCopyHeld,
 }
 
@@ -572,7 +573,7 @@ impl Default for Config {
             send_copy_slot_size: 16448,
             send_zc_threshold: 4096,
             tls_send_zc_threshold: 0,
-            tls_send_zc_pool_limit: TlsSendZcPoolLimit::PoolUsed,
+            tls_send_zc_pool_limit: TlsSendZcPoolLimit::ZeroCopyHeld,
             tls_send_zc_registered: false,
             tls_send_zc_pool_huge_pages: false,
             fixed_buffer_sends: true,
@@ -1553,10 +1554,11 @@ impl ConfigBuilder {
     /// With [`tls_send_zc_threshold`](Self::tls_send_zc_threshold) set, a
     /// zero-copy run keeps its slots until the peer acknowledges its bytes,
     /// and [`tls_send_zc_pool_limit`](Self::tls_send_zc_pool_limit) keeps
-    /// such runs to half the pool; size `count` from the slots zero-copy runs
+    /// such runs to half the pool (by default counting only the slots
+    /// zero-copy runs hold); size `count` from the slots zero-copy runs
     /// hold: `ringline/tls_zc_pool` gives their mean at a check, and the pool
     /// needs at least twice that (that method's documentation has measured
-    /// figures). With
+    /// figures, from 4 repetitions a cell). With
     /// [`tls_send_zc_registered`](Self::tls_send_zc_registered) each slot is
     /// charged to `RLIMIT_MEMLOCK`.
     pub fn send_pool(mut self, count: u16, slot_size: u32) -> Self {
@@ -1614,7 +1616,7 @@ impl ConfigBuilder {
 
     /// Choose what limits the send-pool slots held by the TLS zero-copy runs
     /// of [`tls_send_zc_threshold`](Self::tls_send_zc_threshold). Default:
-    /// [`TlsSendZcPoolLimit::PoolUsed`].
+    /// [`TlsSendZcPoolLimit::ZeroCopyHeld`].
     ///
     /// A zero-copy run holds its slots until the kernel's notification,
     /// which comes after the peer acknowledges the bytes, so peers that do
@@ -1623,20 +1625,32 @@ impl ConfigBuilder {
     /// the wire also turns zero-copy off; `ZeroCopyHeld` counts only slots
     /// held by zero-copy runs, from their push to their last notification.
     ///
-    /// Sizing. With TLS replies of 4 MiB, 32 connections a worker and 2048
-    /// slots, sealed ciphertext waiting behind each connection's send held
-    /// about 79% of the slots in use when `PoolUsed` refused a run, and
-    /// zero-copy runs under 3%: `PoolUsed` sent 0.8-0.9 runs per request
-    /// zero-copy, `ZeroCopyHeld` 6.5 (two `PoolUsed` runs and one
-    /// `ZeroCopyHeld` run, on a rack). With 8192 slots, where `PoolUsed`
-    /// refused 0.4% of runs, zero-copy runs held 1390 slots a worker on
-    /// average at a check, about 700 KiB a connection (one run). Under
-    /// `ZeroCopyHeld` a pool smaller than twice the peak holdings refuses
-    /// some runs, so twice the mean is a lower bound for sizing; under
-    /// `PoolUsed` the pool must also hold the ciphertext sealed ahead of the
-    /// wire. Neither
-    /// limit allocates anything. `ringline/tls_zc_pool` counts the runs each
-    /// limit checks and refuses, and the slots held at each.
+    /// Sizing. Measured on EC2 (c8gn.8xlarge, Linux 7.3.4, 4 repetitions a
+    /// cell, registered huge-page pool) with 4 MiB TLS replies, 32
+    /// connections a worker and 2048 slots, `PoolUsed` sent 0.75-0.86 runs per
+    /// request zero-copy and `ZeroCopyHeld` 7.2; `ZeroCopyHeld` used 12.9%
+    /// fewer cycles per request, served 14.8% more requests per second and had
+    /// a 14.9% lower GET p99, all beyond the 4-8% spread between repetitions.
+    /// At a `PoolUsed` refusal about 1470 slots were in use, 27-30 of them held
+    /// by zero-copy runs and about 1170 holding sealed ciphertext queued
+    /// behind a connection's send. `ZeroCopyHeld` at 2048 slots matched
+    /// `PoolUsed` at 8192 slots (-0.5% cycles per request, inside the spread).
+    /// At 1 MiB replies every pair was inside the spread. Under `ZeroCopyHeld`
+    /// a run was refused under 0.1% of checks in a sample window, and over a
+    /// whole run 0-2 times at 2048 slots and 10-28 times at 8192 slots (at 1
+    /// MiB, at most 107 of 375,792 at 2048 slots). On the rack (4 workers,
+    /// 128 connections, 4 MiB, 2048 slots, 4 repetitions) it sent 6.1 runs per
+    /// request against 0.8, with 27.7% more requests per second and 12.7%
+    /// fewer cycles per request than `PoolUsed`. With 8192 slots, where
+    /// `PoolUsed` refused 0.4% of runs, zero-copy runs held 1440 slots a
+    /// worker on average at a check on the rack (median of 4 repetitions),
+    /// about 740 KiB a connection (one run).
+    /// Under `ZeroCopyHeld` a pool smaller than twice
+    /// the peak holdings refuses some runs, so twice the mean is a lower bound
+    /// for sizing; under `PoolUsed` the pool must also hold the ciphertext
+    /// sealed ahead of the wire. Neither limit allocates anything.
+    /// `ringline/tls_zc_pool` counts the runs each limit checks and refuses,
+    /// and the slots held at each.
     ///
     /// Applies only to the io_uring driver (the default Linux build); on
     /// mio, and in a `--cfg ringline_uring_backend` build, it has no effect.

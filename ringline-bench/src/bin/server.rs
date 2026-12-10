@@ -335,9 +335,9 @@ struct Args {
     /// (ringline only, with --tls-send-zc-threshold) What limits the send
     /// pool slots zero-copy runs hold (`ConfigBuilder::tls_send_zc_pool_limit`):
     /// `pool-used` copies a run while fewer than half the slots are free;
-    /// `zero-copy-held` copies it when zero-copy runs would hold more than
-    /// half.
-    #[arg(long, value_enum, default_value_t = ZcPoolLimit::PoolUsed)]
+    /// `zero-copy-held` (the default) copies it when zero-copy runs would
+    /// hold more than half.
+    #[arg(long, value_enum, default_value_t = ZcPoolLimit::ZeroCopyHeld)]
     tls_send_zc_pool_limit: ZcPoolLimit,
 
     /// (ringline only) Send pool slots per worker (`ConfigBuilder::send_pool`);
