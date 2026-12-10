@@ -388,3 +388,66 @@ Both backends: the split lives in `Admission` (shared code) and in the
 executor's ticket queue; each backend sees ordinary bounded sends through
 `send_bounded`. The non-waiting refusal is added at each backend's
 non-waiting entry points.
+
+### Changes from the design during implementation
+
+- A floor: a send that fits the pool is split only when its cost is also
+  more than 32 slots (`SPLIT_MIN_SLOTS`). Without it every multi-slot
+  bounded send in the existing admission-order tests (8-slot pools) was
+  split, which changed what those tests exercise. It binds only for pools
+  under 128 slots, where P / 4 is under 32; a send larger than the pool is
+  split whatever its size.
+- mio `forward_to_conn` reported its install refusals as a raw errno;
+  `ForwardFuture::refused` now holds an `io::Error`, so the split refusal
+  reaches the caller as kind `Other`, as on io_uring (where the forward's
+  chunk sends are refused by the send entry points).
+
+### Tests
+
+`ringline/tests/split_send.rs` (both backends): a split send's bytes arrive
+in order and complete with the length passed, counting one admission per
+piece; a send larger than the pool (2 MiB on a 256 KiB pool) is sent, with
+the client reading late so pieces are sent short; between pieces a plain
+send, a guard-only batch and a copy batch are refused with `Other` and a
+second bounded send arrives after the whole message; dropping the send
+between pieces leaves the 16 queued pieces (256 KiB) to arrive, then a FIN,
+returns every pool slot, and refuses a later send with `BrokenPipe`.
+`tests/echo.rs` `backpressured_send_larger_than_the_pool_is_sent_in_pieces`
+replaces the test of the `InvalidInput` refusal. Unit test
+`the_next_piece_of_a_split_send_keeps_its_connection_s_order_and_queues_last`
+(`send_completion.rs`).
+
+Mutations, each turning tests red on mio (local): no split (all five
+integration tests); next piece at the back of its connection's queue (the
+no-interleave test, by its read timeout; the unit test); no truncation on
+drop (the drop test); no whole-length report (the in-order, larger-than-pool
+and echo tests); next piece ahead of a sealed ticket, and the connection
+keeping its worker-queue place (the unit test). The split refusal of a
+guard-only batch can only be seen on io_uring, where the batch takes no
+pool slot: `experiments/split-send-verify.toml` runs that mutation.
+
+### A/B prediction (written before the arms run)
+
+Arms: `experiments/tls-16mib-admission/submit-p2.py`, the phase 1 cachebench
+configuration with one `send_backpressured` per reply in every arm. `base`
+and `base2` are the phase 1 bins (ringline b3f822bc, sends admitted whole);
+`split` is ringline 288d2592. Cells at 2048 slots: 16 MiB (`base`, `base2`,
+`split`), 1 MiB and 4 MiB (`base`, `split`); at 1024 slots (the default
+pool): 16 MiB `split`, and one `base` arm to record its refusal. 4 reps,
+shuffled within each rep.
+
+1. 16 MiB / 2048: `split` raises req/s by more than the `base`/`base2`
+   floor, close to the phase 1 application-pieces arm (+59.4%), and the
+   workers come near 4 busy cores. Pieces are 128 slots (about 2 MiB) here,
+   against the 1 MiB pieces of phase 1, so 8 pieces a reply in place of 16:
+   I expect fewer admissions per request (about 8 waited per request against
+   14.6) and a copied-run share between `base`'s 12% and `piece`'s 26-34%.
+   Refuted if `split` is within the floor of `base`, or more than 10% below
+   +59%.
+2. 16 MiB / 1024: `base` fails every request (refused); `split` serves
+   requests, at a req/s below `split` at 2048 slots (pieces of 64 slots, and
+   half the pool).
+3. Controls at 2048 slots: 1 MiB (65 slots) and 4 MiB (257 slots) are under
+   the threshold of 512 slots and are not split, so `split` is within the
+   floor of `base` in both. A difference beyond the floor there is a cost of
+   the new code on the unsplit path.
