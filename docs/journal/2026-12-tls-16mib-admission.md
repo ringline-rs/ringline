@@ -499,27 +499,27 @@ cancellation is a drop of the future, a close between pieces (`close`, or
 dropping the last half), or a piece refused or failed. `split_open` now
 holds the occupant's generation with the bytes queued and the message's
 length (`SplitProgress`). A cancellation moves it to
-`ConnSendState::split_truncated` (`truncate_split_open`) before shutting
-the write half; `shutdown_write` and `abort` clear it without recording
+`ConnSendState::split_truncated` (`truncate_split_open`) before shutting the
+write half; `shutdown_write` and `abort` clear it without recording
 (`take_split_open`). The write-shutdown refusal at every send entry point
-(`ConnSendState::write_shutdown_refusal`, which replaced the free function
-at the `DriverCtx` send checks, the admission futures, `writable` and both
-`forward_to` setups) returns `BrokenPipe` with the message `write half
-shut: a split send was cancelled after N of M bytes` while the record
-names the current generation, and the plain `EPIPE` otherwise. The kind is
-unchanged; `raw_os_error()` is `None` for the named form, since
-`io::Error` cannot carry both an errno and a message. The io_uring
-`ForwardFuture::refused` became an `io::Error`, as mio's already was, to
-carry the message. A bounded send waiting at the cancellation fails with
-the same message. After an io_uring close's `Close` is committed, sends
+(`ConnSendState::write_shutdown_refusal`, which wraps the free function and
+replaces it at the `DriverCtx` send checks, the admission futures,
+`writable` and both `forward_to` setups) returns `BrokenPipe` with the
+message `write half shut: a split send was cancelled after N of M bytes`
+while the record names the current generation, and the plain `EPIPE`
+otherwise. The kind is unchanged; `raw_os_error()` is `None` for the named
+form, since `io::Error` cannot carry both an errno and a message. The
+io_uring `ForwardFuture::refused` became an `io::Error`, as mio's already
+was, to carry the message. A bounded send waiting at the cancellation fails
+with the same message. After an io_uring close's `Close` is committed, sends
 are refused with `NotConnected` as on any closing connection, before the
 write-shutdown check.
 
 Tests (`split_send.rs`): after a drop between pieces, `send`,
 `forward_recv_buf`, `submit_batch`, `build`, `send_backpressured`,
 `send_admitted` and `forward_to_conn` (into the connection itself), and a
-`ConnStream` write, each fail with `BrokenPipe` and the message for
-262144 of 2097152 bytes; after `shutdown_write` between pieces, `send` and
+`ConnStream` write, each fail with `BrokenPipe` and the message for 262144
+of 2097152 bytes; after `shutdown_write` between pieces, `send` and
 `forward_recv_buf` give `raw_os_error() == Some(EPIPE)`. Mutations on mio
 (local): the refusal ignoring the record (both drop tests red);
 `shutdown_write` recording a truncation (the shutdown test red).
