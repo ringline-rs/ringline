@@ -1130,10 +1130,9 @@ pub(crate) mod contract_harness {
     /// Bytes per peer `RECV`.
     const PEER_RECV: usize = 64 * 1024;
 
-    /// The next loopback port a harness uses. Ringkern cannot listen on a
-    /// socket bound to port 0 (`listen` fails with `EIO`), so the harness
-    /// picks ports itself, below the ports Ringkern gives its first 16,383
-    /// connects (49153 to 65535; it then wraps to 1024). The tests run one
+    /// The next loopback port a harness uses. Ringkern's ephemeral ports are
+    /// 49153 to 65535; the harness picks its ports below that range, which
+    /// also gives `refusing` a port nothing listens on. The tests run one
     /// at a time in one guest, so nothing else takes them.
     fn next_port() -> u16 {
         static NEXT: AtomicU16 = AtomicU16::new(20000);
