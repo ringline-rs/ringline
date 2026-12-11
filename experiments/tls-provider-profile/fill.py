@@ -22,6 +22,6 @@ for args,lab in (([t73,tsv],'both studies, unprofiled'),([tsv],'RINGLINE-75 only
     o=subprocess.run(['python3',__import__('os').path.join(__import__('os').path.dirname(__import__('os').path.abspath(__file__)),'fit2.py')]+args,capture_output=True,text=True).stdout.strip().splitlines()
     fit.append(f"- {lab}: "+'; '.join(o))
 s=open(jpath).read()
-s=re.sub(r"(over cachecannon's window.*?sent with a copying `sendmsg`\)\.\n\n)(.*?)(\n\nRep 2 ran)", lambda m: m.group(1)+table+m.group(3), s, flags=re.S) if 'TABLE75' not in s else s.replace('TABLE75', table)
+s=re.sub(r"(over cachecannon's window.*?sent with a copying `sendmsg`\)\.\n\n)(\| cell \|.*?)(\n\n)", lambda m: m.group(1)+table+m.group(3), s, flags=re.S) if 'TABLE75' not in s else s.replace('TABLE75', table)
 s=re.sub(r"(\(`fit2\.py`\):\n\n)(.*?)(\n\nWith the copied runs)", lambda m: m.group(1)+'\n'.join(fit)+m.group(3), s, flags=re.S) if 'FIT\n' not in s else s.replace('\nFIT\n', '\n'+'\n'.join(fit)+'\n')
 open(jpath,'w').write(s)

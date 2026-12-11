@@ -1,7 +1,7 @@
 # Why worker system time rises with aws-lc-rs at 1 MiB TLS replies
 
 - **Status:** closed; the cause is ringline's `ZeroCopyHeld` refusals, with a
-  residual of 0-7 µs/req not attributed
+  residual of 0-8 µs/req not attributed
 - **Span:** Dec 2026 · RINGLINE-75 · branch `task/ringline-75-*` ·
   SystemsLab context `01a23e97-0c6d-7088-8562-f507969fc5ec`
 
@@ -59,17 +59,17 @@ sent with a copying `sendmsg`).
 |---|---|---|---|---|---|---|---|---|
 | ring | 4 | 4,207 [4,128-4,239] | 3.463 [3.432-3.546] | 751.1 [735.5-817.1] | 208.4 [204.7-225.3] | 0.007 [0.005-0.028] | 1.79 [1.77-1.80] | 51.0 [50.6-79.2] |
 | ringb | 4 | 4,198 [4,159-4,223] | 3.481 [3.463-3.521] | 750.8 [738.6-798.9] | 208.8 [205.3-228.0] | 0.019 [0.003-0.030] | 1.78 [1.77-1.79] | 53.0 [44.6-58.7] |
-| awslc | 3 | 4,448 [4,409-4,490] | 3.291 [3.259-3.291] | 672.2 [670.7-675.9] | 223.0 [218.1-228.5] | 0.088 [0.024-0.129] | 1.71 [1.67-1.77] | 62.9 [48.5-103.8] |
+| awslc | 4 | 4,467 [4,409-4,490] | 3.276 [3.259-3.291] | 672.0 [670.7-675.9] | 221.4 [218.1-228.5] | 0.069 [0.024-0.129] | 1.73 [1.67-1.77] | 59.4 [48.5-103.8] |
 | ringP | 2 | 4,152 [4,130-4,173] | 3.490 [3.467-3.512] | 780.3 [750.5-810.1] | 223.2 [217.6-228.8] | 0.012 [0.004-0.019] | 1.79 [1.78-1.79] | 62.3 [51.6-72.9] |
 | awslcP | 2 | 4,384 [4,367-4,400] | 3.302 [3.283-3.321] | 694.2 [685.6-702.8] | 217.2 [212.6-221.8] | 0.057 [0.021-0.094] | 1.74 [1.71-1.78] | 54.8 [51.4-58.2] |
-| ringS | 1 | 4,205 | 3.458 | 776.6 | 231.6 | 0.006 | 1.79 | 51.1 |
-| awslcS | 1 | 4,443 | 3.291 | 669.6 | 231.1 | 0.067 | 1.74 | 57.7 |
+| ringS | 2 | 4,206 [4,205-4,207] | 3.468 [3.458-3.478] | 759.9 [743.2-776.6] | 219.6 [207.5-231.6] | 0.004 [0.002-0.006] | 1.80 [1.79-1.80] | 46.9 [42.7-51.1] |
+| awslcS | 2 | 4,452 [4,443-4,461] | 3.285 [3.279-3.291] | 673.4 [669.6-677.2] | 225.3 [219.5-231.1] | 0.060 [0.053-0.067] | 1.74 [1.74-1.75] | 59.8 [57.7-61.9] |
 
 The A-vs-A floor (ringb against ring) is +0.4 µs/req of worker system
-time at the median; aws-lc-rs is +14.6 µs/req above ring, against +17.2 in
-RINGLINE-73. Copied runs per request vary 5x within a cell, and in rep 0
-the aws-lc-rs run refused fewer than the ring run (0.024 against 0.028)
-and was 6.5 µs/req above it.
+time at the median; aws-lc-rs is +13.0 µs/req above ring (RINGLINE-73:
++17.2). Copied runs per request vary 5x within a cell, and in rep 0 the
+aws-lc-rs run refused fewer than the ring run (0.024 against 0.028) and was
+6.5 µs/req above it.
 
 Rep 2 ran with every cell's worker system time about 20 µs/req higher
 (ring 225, ringb 228, aws-lc-rs 223 µs/req) and ring's and ringb's user
@@ -80,8 +80,8 @@ Regression of worker system µs/req over the unprofiled 1 MiB arms of both
 studies (RINGLINE-73's 12 and RINGLINE-75's), one offset per study and rep
 (`fit2.py`):
 
-- both studies, unprofiled: n=23 blocks=8 provider only: aws-lc-rs +18.0 ± 3.7 µs/req (dof 14); with copied runs: copied 195 ± 52 µs per run/req; aws-lc-rs +3.6 ± 4.7 µs/req (dof 13)
-- RINGLINE-75 only, unprofiled: n=11 blocks=4 provider only: aws-lc-rs +9.3 ± 4.6 µs/req (dof 6); with copied runs: copied 112 ± 87 µs per run/req; aws-lc-rs +1.8 ± 7.3 µs/req (dof 5)
+- both studies, unprofiled: n=24 blocks=8 provider only: aws-lc-rs +17.3 ± 3.4 µs/req (dof 15); with copied runs: copied 190 ± 49 µs per run/req; aws-lc-rs +4.3 ± 4.1 µs/req (dof 14)
+- RINGLINE-75 only, unprofiled: n=12 blocks=4 provider only: aws-lc-rs +10.1 ± 3.7 µs/req (dof 7); with copied runs: copied 90 ± 79 µs per run/req; aws-lc-rs +4.9 ± 5.9 µs/req (dof 6)
 - RINGLINE-73 only: n=12 blocks=4 provider only: aws-lc-rs +24.6 ± 4.6 µs/req (dof 7); with copied runs: copied 228 ± 22 µs per run/req; aws-lc-rs +6.5 ± 2.1 µs/req (dof 6)
 
 With the copied runs per request in the model, the provider term falls to
@@ -134,7 +134,7 @@ inclusive = the function anywhere on the kernel stack):
   establish it.
 - `tcp_write_xmit` from the workers' own context falls 1.4-4.5 µs/req with
   aws-lc-rs, and bpftrace counts fewer skbs transmitted from the server's
-  context (4.57 against 5.48 per request, one counter run a side), so more
+  context (4.53-4.57 against 5.48-5.60 per request, two counter runs a side), so more
   of the transmission happens elsewhere (softirq on the NIC queue CPUs,
   which is not worker system time).
 - User side, both pairs pooled: libc samples (memcpy, unresolved in the
@@ -142,38 +142,40 @@ inclusive = the function anywhere on the kernel stack):
   in BAKEOFF's profile: the seal now takes the first read of the reply
   data that memcpy used to take.
 - Profiling changed throughput by under 2% (4,152 and 4,384 req/s against
-  4,207 and 4,448 unprofiled); worker system time in the profiled arms
+  4,207 and 4,467 unprofiled); worker system time in the profiled arms
   (223.2 ring, 217.2 aws-lc-rs) lies inside the unprofiled spread.
 
 ### Counters
 
-Per request, one counter run a side (perf stat on the worker CPUs and
-bpftrace on the server pid, 10 s; `stat.py`), and the per-thread snapshots
-from every arm (`counters.py`, cell medians, `ctab.py`):
+Per request, two counter runs a side (perf stat on the worker CPUs and
+bpftrace on the server pid, 10 s; `stat.py`; both runs shown, rep 2 then
+rep 3), and the per-thread snapshots from every arm (`counters.py`, medians
+of the unprofiled cells, `ctab.py`):
 
 | | ring | aws-lc-rs |
 |---|---|---|
-| syscalls (all) | 1.441 | 1.438 |
-| `io_uring_enter` | 1.434 | 1.429 |
-| `getrandom`, `mmap`, `munmap`, `madvise`, `futex`, `sendmsg`, `recvfrom` | 0 | 0 (`brk` 0.00005) |
-| io_uring SENDMSG_ZC requests | 1.870 | 1.831 |
-| io_uring SENDMSG (copied runs) | 0.0057 | 0.062 |
-| io_uring SEND / RECV / POLL_ADD | 1.037 / 4.315 / 0.0052 | 1.046 / 4.328 / 0.0056 |
-| io_uring internal poll arms | 0.19 | 0.39 |
-| `tcp_sendmsg` calls | 3.16 | 3.17 |
-| page faults on the worker CPUs (user + kernel) | 0.0003 | 0.0036 |
-| context switches on the worker CPUs | 0.014 | 0.016 |
-| TLB flushes on the worker CPUs | 0.0011 | 0.0015 |
-| worker threads' voluntary / involuntary switches (every arm, medians) | 0.0002 / 0.0066 | 0.0002 / 0.0070 |
-| worker threads' `stime` µs/req (/proc, every arm, medians) | 204.2 (ring), 204.0 (ringb) | 224.6 |
-| pages allocated, system-wide (`pgalloc_normal`, medians) | 8.1 (ring), 10.1 (ringb) | 19.7 |
+| syscalls (all) | 1.441, 1.431 | 1.438, 1.444 |
+| `io_uring_enter` | 1.434, 1.423 | 1.429, 1.437 |
+| `getrandom`, `mmap`, `munmap`, `madvise`, `futex`, `sendmsg`, `recvfrom` | 0 | 0 (`brk` 0.00005 in one run) |
+| io_uring SENDMSG_ZC requests | 1.870, 1.861 | 1.831, 1.806 |
+| io_uring SENDMSG (copied runs) | 0.0057, 0.0024 | 0.062, 0.055 |
+| io_uring SEND / RECV / POLL_ADD | 1.04 / 4.32 / 0.005; 1.03 / 4.27 / 0.002 | 1.05 / 4.33 / 0.006; 1.03 / 4.30 / 0.002 |
+| io_uring internal poll arms (`io_uring_poll_arm`) | 0.19, 0.17 | 0.39, 0.36 |
+| `tcp_sendmsg` calls | 3.16, 3.14 | 3.17, 3.12 |
+| skbs transmitted from the server's context | 5.48, 5.60 | 4.57, 4.53 |
+| page faults on the worker CPUs (user + kernel) | 0.0003, 0.0004 | 0.0036, 0.0004 |
+| context switches on the worker CPUs | 0.014, 0.014 | 0.016, 0.013 |
+| TLB flushes on the worker CPUs | 0.0011, 0.0011 | 0.0015, 0.0010 |
+| worker threads' voluntary / involuntary switches (/proc) | 0.0002 / 0.0066 | 0.0002 / 0.0066 |
+| worker threads' `stime` µs/req (/proc) | 204.2 (ring), 204.0 (ringb) | 221.0 |
+| pages allocated, system-wide (`pgalloc_normal`) | 8.1 (ring), 10.1 (ringb) | 16.4 |
 
 The worker threads' own `stime` from `/proc` agrees with rezolus's per-CPU
 system time and with the profile's kernel samples on the direction and
 size of the rise, so it is not an artefact of how the guest charges ticks.
-Pages allocated per request rise by about 11 with aws-lc-rs: about 0.08
+Pages allocated per request rise by about 8 with aws-lc-rs: about 0.06
 more copied runs per request of up to 32 slots (about 512 KiB, 128 pages)
-each is 10 pages.
+each is 8 pages.
 
 RINGLINE-73's 12 recordings at 1 MiB, re-read for the same counters
 (`mine.py`, `rl73-rezolus-1048576.tsv`), agree: `io_uring_enter` 1.44 per
@@ -185,10 +187,10 @@ request on both.
 
 | Candidate | Result |
 |---|---|
-| 1. More or longer zero-copy sends, a different `sendmsg` path | Refuted as stated: SENDMSG_ZC per request is lower with aws-lc-rs (1.83 against 1.87) and `io_sendmsg_zc` time falls. The path that changes is the copying one (candidate 4). |
-| 2. Page faults or TLB work | Refuted: 0.004 faults and 0.0015 TLB flushes per request on the worker CPUs; no fault path in the profile. |
+| 1. More or longer zero-copy sends, a different `sendmsg` path | Refuted as stated: SENDMSG_ZC per request is lower with aws-lc-rs (1.81-1.83 against 1.86-1.87) and `io_sendmsg_zc` time falls. The path that changes is the copying one (candidate 4). |
+| 2. Page faults or TLB work | Refuted: at most 0.004 faults and 0.0015 TLB flushes per request on the worker CPUs; no fault path in the profile. |
 | 3. `getrandom` or other syscalls | Refuted: no syscall other than `io_uring_enter` above 0.004 per request on either provider. |
-| 4. More copied runs | Confirmed, and larger than predicted: about 95 µs net kernel time per refused run in the profile (predicted 50-100 µs gross), and in the regression the copied runs account for all but 0-7 µs/req of the rise. |
+| 4. More copied runs | Confirmed, and larger than predicted: about 95 µs net kernel time per refused run in the profile (predicted 50-100 µs gross), and in the regression the copied runs account for all but 0-8 µs/req of the rise. |
 | 5. More context switches or wakeups | Refuted: enters, context switches and wakeups per request equal. |
 | 6. A different skb shape | Not a cause of worker system time: `tcp_sendmsg` calls equal; fewer skbs are transmitted from the workers' context, which lowers worker kernel time. |
 | 7. Accounting or per-cycle effect | Refuted: /proc thread `stime`, rezolus and the cpu-clock profile agree, and with copied runs equal (pair 2) the kernel totals match. |
@@ -212,8 +214,10 @@ slots over time.
 
 The limit is ringline's (`TlsSendZcPoolLimit::ZeroCopyHeld`,
 `ConfigBuilder::tls_send_zc_pool_limit`), independent of the provider.
-*ring* reaches it too (0.003-0.03 copied runs per request in these arms);
-aws-lc-rs reaches it 5-20 times as often at 1 MiB.
+*ring* reaches it too (0.002-0.03 copied runs per request in these arms);
+aws-lc-rs reaches it about 10 times as often at the median at 1 MiB
+(0.069 against 0.007 copied runs per request), and the ranges overlap at
+the low end.
 
 ## Kernel source
 
