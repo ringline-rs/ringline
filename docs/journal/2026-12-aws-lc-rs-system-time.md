@@ -66,9 +66,10 @@ sent with a copying `sendmsg`).
 | awslcS | 1 | 4,443 | 3.291 | 669.6 | 231.1 | 0.067 | 1.74 | 57.7 |
 
 The A-vs-A floor (ringb against ring) is +0.4 µs/req of worker system
-time at the median; aws-lc-rs is FLOORAWS µs/req above ring, against +17.2 in
-RINGLINE-73. Every aws-lc-rs run refused more runs than the ring run of
-its rep.
+time at the median; aws-lc-rs is +14.6 µs/req above ring, against +17.2 in
+RINGLINE-73. Copied runs per request vary 5x within a cell, and in rep 0
+the aws-lc-rs run refused fewer than the ring run (0.024 against 0.028)
+and was 6.5 µs/req above it.
 
 Rep 2 ran with every cell's worker system time about 20 µs/req higher
 (ring 225, ringb 228, aws-lc-rs 223 µs/req) and ring's and ringb's user
