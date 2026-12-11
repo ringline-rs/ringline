@@ -1,7 +1,9 @@
 # RINGLINE-76: the experiment branch's io_uring gates and tests in a guest on
 # hv03. Gates run with no RINGLINE_EXP_* variable set (the build must behave
 # as main). Two informational suites follow, with every send of at least
-# 1 byte flagged IOSQE_ASYNC, and with SQPOLL on: they show by running
+# 1 byte flagged IOSQE_ASYNC (the lib's encode_tests skipped: they
+# pass placeholder msghdr pointers, which the byte count reads), and with
+# SQPOLL on: they show by running
 # whether ringline's ring setup and tests run under each switch.
 name = "ringline-76 exp verify ({src}, {image})"
 
@@ -50,7 +52,7 @@ sudo prlimit --pid $$ --memlock=unlimited:unlimited || true
   grep -E 'FAILED|panicked|^failures:|^    [a-z_:]+$|^error' /home/anvil/test.out | head -60
   grep -c '^test result: ok' /home/anvil/test.out
   grep -c 'exp_config' /home/anvil/test.out
-  RINGLINE_EXP_SEND_ASYNC=1 RINGLINE_EXP_SEND_ASYNC_MIN=1 cargo test --locked -p ringline > /home/anvil/test-async.out 2>&1; echo "info_test_async=$?"
+  RINGLINE_EXP_SEND_ASYNC=1 RINGLINE_EXP_SEND_ASYNC_MIN=1 cargo test --locked -p ringline -- --skip encode_tests > /home/anvil/test-async.out 2>&1; echo "info_test_async=$?"
   grep -E '^test result|FAILED|panicked' /home/anvil/test-async.out | head -40
   grep -m3 'exp_send_async' /home/anvil/test-async.out
   RINGLINE_EXP_SQPOLL=1 cargo test --locked -p ringline > /home/anvil/test-sqpoll.out 2>&1; echo "info_test_sqpoll=$?"

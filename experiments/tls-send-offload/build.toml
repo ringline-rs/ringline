@@ -1,9 +1,9 @@
-# RINGLINE-76: build only cachebench-ringline from {src} (bakeoff rl76 e22d68a, ringline bee30dc0) and swap it into {base_bins}.
+# RINGLINE-76: build only cachebench-ringline from {src} (bakeoff rl76, ringline b6e9a418) and swap it into {base_bins}.
 # other binaries are unchanged. Runs in a guest on hv03 (delta, the only validation host, was queued for hours).
 name = "cachebench-build-ringline-only"
 
 [params]
-src = "rl76-cb-src.tgz"
+src = "rl76b-cb-src.tgz"
 base_bins = "bins-rl71b.tgz"
 features = "tls-send-zc-limit"
 

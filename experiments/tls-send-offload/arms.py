@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """RINGLINE-76 rack arms: TLS memory tier, send offload switches.
 
-One binary (bins-rl76.tgz: cachebench at bakeoff rl76 e22d68a, feature
-tls-send-zc-limit, ringline bee30dc0 on main 746a155e), rack-rl76.tgz (the
+One binary (bins-rl76.tgz: cachebench at bakeoff rl76 1c0d005, feature
+tls-send-zc-limit, ringline b6e9a418 on main 746a155e), rack-rl76.tgz (the
 rack patch that passes RINGLINE_EXP_SEND_ASYNC, RINGLINE_EXP_IOWQ_CPUS,
 RINGLINE_EXP_SQPOLL(_CPUS) and sets tcp_limit_output_bytes), aws-lc-rs,
 threshold 65536, registered pool on huge pages (refused by the 7.1 probe),
