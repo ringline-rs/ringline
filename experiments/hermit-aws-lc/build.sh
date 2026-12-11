@@ -182,15 +182,17 @@ if [ "$STAGES" = all ] || [ "$STAGES" = pte ]; then
 fi
 
 # ---------------------------------------------------------------- Q3 inputs
+if [ "$STAGES" != q4 ]; then
 cd /home/anvil/probe
 cargo +$NIGHTLY build --release > "$OUT/linux-client.log" 2>&1
 echo "RESULT linux-client rc=$?"
 cp "${CARGO_TARGET_DIR:-/nonexistent}/release/awslc-hermit-probe" "$OUT/probe-linux" 2>/dev/null || cp target/release/awslc-hermit-probe "$OUT/probe-linux"
 cp certs/ca.der certs/ca.pem "$OUT/"
 "$OUT/probe-linux" selftest | tail -3
+fi
 
 # ---------------------------------------------------------------- Q4: ringline check-hermit with aws-lc-rs
-if [ "$STAGES" = all ]; then
+if [ "$STAGES" = all ] || [ "$STAGES" = q4 ]; then
   cd /home/anvil
   git clone -q https://github.com/ringline-rs/ringline rl && git -C rl checkout -q "$RINGLINE_COMMIT" && cd rl && git log --oneline -1
   v=$(awk '/^name = "linkme-impl"$/ {f=1; next} f && /^version/ {gsub(/"/, "", $3); print $3; exit}' Cargo.lock)
@@ -198,10 +200,12 @@ if [ "$STAGES" = all ]; then
   tar -xzf /tmp/l.crate -C /tmp
   sed -i -e 's/target_os = "linux",/target_os = "linux", target_os = "hermit",/g' -e 's/target_os = "linux")/target_os = "linux", target_os = "hermit")/g' /tmp/linkme-impl-$v/src/declaration.rs
   L=/tmp/linkme-impl-$v
-  sed -i 's/features = \["std", "ring", "tls12"\]/features = ["std", "aws_lc_rs", "tls12"]/' ringline-tls-config/Cargo.toml
-  sed -i 's/^ringline-tls = { workspace = true, features = \["std", "ring"\] }/ringline-tls = { workspace = true, features = ["std", "aws_lc_rs"] }/' ringline/Cargo.toml
-  sed -i 's/ringline_tls::crypto::ring::default_provider/ringline_tls::crypto::aws_lc_rs::default_provider/' ringline-tls-config/src/lib.rs
+  # Main (cdca28fa) picks the provider by target: switch the Hermit arm to
+  # aws-lc-rs (round 3 used RINGLINE-73's edits, which no longer apply).
+  sed -i 's/^ringline-tls = { workspace = true, features = \["std", "ring", "tls12"\] }/ringline-tls = { workspace = true, features = ["std", "aws_lc_rs", "prefer-post-quantum", "tls12"] }/' ringline-tls-config/Cargo.toml
+  sed -i 's/^use ringline_tls::crypto::ring as provider_impl;/use ringline_tls::crypto::aws_lc_rs as provider_impl;/' ringline-tls-config/src/lib.rs
   git diff --stat
+  grep -c '^name = "ring"$' Cargo.lock | sed 's/^/probe-build: ring packages in Cargo.lock: /'
   for f in "" ringkern ringkern-backend ringkern-backend,contract-suite; do
     env "${CENV[@]}" cargo +$NIGHTLY check -p ringline --target $T -Zbuild-std=std,panic_abort ${f:+--features $f} \
       --config "patch.crates-io.linkme-impl.path='$L'" > "$OUT/ringline-check-${f:-plain}.log" 2>&1
