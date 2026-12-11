@@ -1,0 +1,51 @@
+# RINGLINE-80: can aws-lc-sys compile and link for x86_64-unknown-hermit with
+# Hermit's newlib C toolchain? build.sh beside this file does the work; see
+# its header. Also builds the Hermit image and Linux client that boot.toml
+# runs.
+#
+# Stage this directory on the context first (certs are made in the guest):
+#   tar czf rl80-bundle-<sha>.tgz --exclude probe/certs --exclude probe/target \
+#       -C experiments hermit-aws-lc
+#   systemslab artifact upload rl80-bundle-<sha>.tgz --context <ctx>
+#   systemslab submit experiments/hermit-aws-lc/build.toml --context <ctx> -p BUNDLE=rl80-bundle-<sha>.tgz
+
+name = "ringline-80 hermit aws-lc build probe"
+
+[params]
+BUNDLE = ""
+# all, relink (all link arms and the client) or q4 (only the ringline check)
+PROBE_STAGES = "all"
+
+[[jobs]]
+name = "build"
+tags = ["validation"]
+
+[[jobs.steps]]
+uses = "systemslab/download-artifact"
+label = "fetch the probe bundle"
+name = "${BUNDLE}"
+path = "bundle.tgz"
+
+[[jobs.steps]]
+uses = "anvil-vm"
+label = "compile, inventory symbols, link, build images"
+shape = "auto.c"
+image = "debian-13-6.12"
+slots = 1
+memory_gib = 8
+ports = 0
+inputs = [{ src = "bundle.tgz", dest = "/var/tmp" }]
+artifacts = ["/home/anvil/out.tgz"]
+upload = true
+payload_timeout = 7200
+payload = '''
+set -u
+export TMPDIR=/var/tmp
+cd /home/anvil
+tar xzf /var/tmp/bundle.tgz
+PROBE_STAGES=${PROBE_STAGES} bash hermit-aws-lc/build.sh 2>&1 | tee /home/anvil/build.log
+cp /home/anvil/build.log /home/anvil/out/
+tar czf /home/anvil/out.tgz -C /home/anvil out
+ls -la /home/anvil/out.tgz
+exit 0
+'''
