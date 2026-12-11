@@ -1,0 +1,49 @@
+# RINGLINE-76: build only cachebench-ringline from {src} (bakeoff rl76 e22d68a, ringline bee30dc0) and swap it into {base_bins}.
+# other binaries are unchanged. Runs in a guest on hv03 (delta, the only validation host, was queued for hours).
+name = "cachebench-build-ringline-only"
+
+[params]
+src = "rl76-cb-src.tgz"
+base_bins = "bins-rl71b.tgz"
+features = "tls-send-zc-limit"
+
+[[jobs]]
+name = "build"
+tags = ["host:hv03"]
+
+[[jobs.steps]]
+uses = "systemslab/download-artifact"
+[jobs.steps.with]
+name = "{src}"
+path = "src.tgz"
+
+[[jobs.steps]]
+uses = "systemslab/download-artifact"
+[jobs.steps.with]
+name = "{base_bins}"
+path = "base.tgz"
+
+[[jobs.steps]]
+uses = "anvil-vm"
+[jobs.steps.with]
+shape = "auto.c"
+image = "debian-13-7.1"
+memory_gib = 16
+gpu = false
+boot_timeout = 300
+payload_timeout = 3600
+inputs = [{ src = "src.tgz", dest = "/home/anvil" }, { src = "base.tgz", dest = "/home/anvil" }]
+artifacts = ["/tmp/job/build.log", "/tmp/job/bins.tgz"]
+upload = true
+payload = '''
+set -euo pipefail
+mkdir -p /tmp/job ~/w
+exec > >(tee /tmp/job/build.log) 2>&1
+uname -r; nproc; rustc --version
+tar -C ~/w -xzf ~/src.tgz
+cd ~/w/brayniac/bakeoff/cachebench && cargo build --release --locked -p cachebench-ringline --features "{features}"
+mkdir -p /tmp/job/stage && tar -C /tmp/job/stage -xzf ~/base.tgz
+cp ~/w/brayniac/bakeoff/cachebench/target/release/cachebench-ringline /tmp/job/stage/bins/
+tar -C /tmp/job/stage -czf /tmp/job/bins.tgz bins
+ls -l /tmp/job/stage/bins; sha256sum /tmp/job/stage/bins/*
+'''
