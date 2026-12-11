@@ -71,8 +71,8 @@ impl ConnCtx {
                 driver.send_queues[sink_index as usize]
                     .write_shutdown_refusal(c.write, sink_generation)
             }) {
-                // A shut sink: `EPIPE`, or the message of a cancelled split
-                // send (`ConnSendState::write_shutdown_refusal`).
+                // A shut sink: `EPIPE`, or the message of a split send that
+                // stopped between pieces (`ConnSendState::write_shutdown_refusal`).
                 Some(e)
             } else if driver.tls_table.as_ref().is_some_and(|t| t.has(sink_index)) {
                 Some(errno(libc::EPROTOTYPE))
@@ -295,8 +295,8 @@ pub struct ForwardFuture<'a> {
     generation: u32,
     /// Set when the forward could not be installed at all — a forward already
     /// running (`EBUSY`), a stale source or sink slot (`EPIPE`), or a TLS sink
-    /// (`EPROTOTYPE`), or a shut sink (`EPIPE`, or a cancelled split send's
-    /// message). Reported on the first poll; nothing was mutated.
+    /// (`EPROTOTYPE`), or a shut sink (`EPIPE`, or the message of a split send that
+    /// stopped between pieces). Reported on the first poll; nothing was mutated.
     refused: Option<io::Error>,
     /// The running forward; `None` once it resolved or if it was refused.
     direct: Option<DirectForward>,

@@ -19,7 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   elsewhere the future fails with `Unsupported`.
 
 - The `ringline/send_admission` counters: bounded sends (`send_admitted`,
-  `send_backpressured`), or pieces of a split send, admitted, those that waited for send-pool slots,
+  `send_backpressured`) and pieces of split sends admitted; those that
+  waited for send-pool slots;
   and the nanoseconds and slots they waited for; on io_uring, also a
   per-worker sample once a millisecond of the pool's slots in use and of
   the connections waiting for admission.
@@ -701,10 +702,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   and 32 slots, is admitted in pieces of at most a sixteenth of the pool's
   slots, and at least one slot, each taking a new place at the back of the
   worker's admission queue. A message larger than the whole pool is sent
-  this way. Reserving the whole cost at once left the worker idle while a
-  few large sends held the pool: with 16 MiB TLS replies on a 2048-slot
-  pool (ring provider), 99.5% of replies waited 765 ms on average with the
-  workers 1.9 of 4 cores busy. While such a send is between pieces, a
+  this way. While such a send is between pieces, a
   non-waiting send on its connection (`send`, `send_parts`,
   `forward_recv_buf`, `ConnStream` writes, `forward_to_conn` into it) is
   refused with `ErrorKind::Other`, a guard-only `send_parts` included, and

@@ -67,7 +67,8 @@ refused. A send whose cost is more than the pool, or more than both a
 quarter of it and 32 slots, is admitted in pieces, and `bounded_send_slots`
 is called per piece; see "Large messages" on `BackpressuredSend` and
 `docs/journal/2026-12-tls-16mib-admission.md`. `InvalidInput` remains for a
-pool too small for one piece and a TLS slot too small for a whole record.
+pool too small for one piece, a TLS slot too small for a whole record, and
+a split message longer than `u32::MAX` bytes.
 
 ## The future
 

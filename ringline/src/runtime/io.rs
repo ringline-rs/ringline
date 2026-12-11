@@ -1447,8 +1447,9 @@ impl ConnCtx {
     /// connection as the sink resolves to it on its first poll; and
     /// `ConnStream::poll_write` returns it.
     ///
-    /// The write half is also shut when a send admitted in pieces is
-    /// cancelled between pieces (see "Cancellation" on
+    /// The write half is also shut when a send admitted in pieces stops
+    /// between pieces: its future is dropped, or a piece fails or is
+    /// refused (see "Cancellation" on
     /// [`BackpressuredSend`]). The same entry points then fail with
     /// `BrokenPipe` and the message `write half shut: a split send
     /// stopped after N of M bytes`, whose `raw_os_error()` is `None`. A
@@ -2235,8 +2236,8 @@ impl RecvHalf {
     /// anything: `EBUSY` if a forward is already running on this connection,
     /// `EPIPE` if the source or sink slot is already stale or the sink's write
     /// half is shut down ([`SendHalf::shutdown_write`]), and `EPROTOTYPE` if
-    /// the sink is a TLS connection. A sink whose write half a cancelled split
-    /// send shut gives `BrokenPipe` with the message `shutdown_write`
+    /// the sink is a TLS connection. A sink whose write half a split send that
+    /// stopped between pieces shut gives `BrokenPipe` with the message `shutdown_write`
     /// describes.
     ///
     /// A sink that fails mid-forward resolves it `Err`. On io_uring a chunk
@@ -3480,8 +3481,9 @@ impl SendHalf {
     /// connection as the sink resolves to it on its first poll; and
     /// `ConnStream::poll_write` returns it.
     ///
-    /// The write half is also shut when a send admitted in pieces is
-    /// cancelled between pieces (see "Cancellation" on
+    /// The write half is also shut when a send admitted in pieces stops
+    /// between pieces: its future is dropped, or a piece fails or is
+    /// refused (see "Cancellation" on
     /// [`BackpressuredSend`]). The same entry points then fail with
     /// `BrokenPipe` and the message `write half shut: a split send
     /// stopped after N of M bytes`, whose `raw_os_error()` is `None`. A
@@ -4841,7 +4843,10 @@ enum BackpressuredState<'a> {
 /// on another connection that does not fit. A waiter passes only while the
 /// slots held by sends that passed a head, with its own, are at most
 /// min(`slots`, P - H), where P is the pool's slot count and H the slots the
-/// FIFO's head needs, so those sends never hold more than `slots`. When
+/// FIFO's head needs, so those sends never hold more than `slots`, except
+/// that on io_uring a guard-only plaintext `submit_batch_admitted` that
+/// waited behind a split send's pieces is admitted at no slots, and if it is
+/// short enough to be gathered into a pool slot it holds one slot more. When
 /// `slots` is at most P - H, the head is admitted once the sends that did not
 /// pass hold at most P - H - `slots`; while they hold more, a stream of
 /// passing sends can keep it waiting past the point at which `Strict` would
@@ -4881,8 +4886,8 @@ enum BackpressuredState<'a> {
 /// bounded send. That includes the guard-only and zero-copy sends that a
 /// waiting bounded send does not refuse.
 ///
-/// Measurements of this design and of the ones before it are in
-/// `docs/journal/2026-12-tls-16mib-admission.md`.
+/// Measurements are in `docs/journal/2026-12-tls-16mib-admission.md` in the
+/// repository.
 ///
 /// It is [`SendHalf::send_admitted`] followed by awaiting the
 /// [`SendCompletion`] the admission resolves to: use `send_admitted` to time
@@ -4933,7 +4938,7 @@ enum BackpressuredState<'a> {
 ///   that is longer than `u32::MAX` bytes.
 /// - [`BrokenPipe`](io::ErrorKind::BrokenPipe) — the write half is shut down,
 ///   or was shut down while this send was waiting. When a send admitted in
-///   pieces was cancelled between pieces on this connection (see
+///   pieces stopped between pieces on this connection (see
 ///   "Cancellation"), the message is `write half shut: a split send
 ///   stopped after N of M bytes`.
 /// - [`ConnectionAborted`](io::ErrorKind::ConnectionAborted) — the connection

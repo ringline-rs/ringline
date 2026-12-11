@@ -210,7 +210,7 @@ pub(crate) struct ConnSendState {
     /// two pieces. Holding the generation lets a later occupant of the slot
     /// ignore it without a reset.
     pub split_open: Option<SplitProgress>,
-    /// The split bounded send whose cancellation between pieces shut the
+    /// The split bounded send that stopped between pieces and shut the
     /// write half ([`truncate_split_open`](Self::truncate_split_open)), or
     /// `None`. While it names the current occupant's generation, the `EPIPE`
     /// every later send gets names its byte counts
@@ -465,8 +465,8 @@ impl ConnSendState {
 
     /// As [`take_split_open`](Self::take_split_open), and record the split
     /// send's progress in [`split_truncated`](Self::split_truncated) when it
-    /// was open. Called when a split send is cancelled between pieces (its
-    /// future dropped, or a close) before the write half is shut: a `true`
+    /// was open. Called when a split send stops between pieces (its
+    /// future dropped, a piece failed or was refused, or a close) before the write half is shut: a `true`
     /// means a prefix of the message is queued, so the caller shuts the write
     /// half and the peer sees the message as truncated, not as ended cleanly.
     pub(crate) fn truncate_split_open(&mut self, generation: u32) -> bool {
@@ -482,7 +482,7 @@ impl ConnSendState {
 
     /// The refusal of a send made after the write half is shut, on the
     /// occupant with `generation`: `EPIPE` as [`write_shutdown_refusal`]
-    /// gives it, or, when a cancelled split send shut it
+    /// gives it, or, when a split send that stopped between pieces shut it
     /// ([`split_truncated`](Self::split_truncated)), a `BrokenPipe` whose
     /// message names the bytes queued and the message's length
     /// ([`split_truncated_error`]). `None` while the write half is open.

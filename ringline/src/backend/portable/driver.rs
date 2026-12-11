@@ -2353,7 +2353,7 @@ impl Driver {
     /// was requested on it (a failed write requests one without setting
     /// `aborted`), all `EPIPE`; if its write half is shut down, with the
     /// refusal a send gets there (`write_shutdown_refusal`, which names a
-    /// cancelled split send); or if a split bounded send on it is between
+    /// split send that stopped between pieces); or if a split bounded send on it is between
     /// pieces (`split_refusal`), since the chunk would land between them.
     pub(crate) fn forward_push(&mut self, source: u32, data: &[u8]) -> Result<(), io::Error> {
         let epipe = || io::Error::from_raw_os_error(libc::EPIPE);
