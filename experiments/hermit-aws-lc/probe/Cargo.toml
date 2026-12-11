@@ -13,6 +13,8 @@ publish = false
 shim-getentropy = ["dep:hermit-abi"]
 # Pass `libc` through to the hermit crate (links the toolchain's newlib libc.a).
 libc = ["hermit/libc"]
+# The 12 pthread functions AWS-LC needs, in Rust (src/pthread_shim.rs).
+shim-pthread = []
 newlib = ["hermit/newlib"]
 
 [dependencies]

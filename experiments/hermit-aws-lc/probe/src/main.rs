@@ -13,6 +13,9 @@ use std::sync::Arc;
 #[cfg(target_os = "hermit")]
 use hermit as _;
 
+#[cfg(all(target_os = "hermit", feature = "shim-pthread"))]
+mod pthread_shim;
+
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 use rustls::{ClientConfig, ClientConnection, ServerConfig, ServerConnection};
 

@@ -31,7 +31,7 @@ rustup toolchain install $NIGHTLY --profile minimal --component rust-src >/dev/n
 rustup run $NIGHTLY rustc -V
 
 # ---------------------------------------------------------------- S1 toolchain
-python3 -I "$B/fetch_image.py" hermit-os/hermit-gcc x86_64 /home/anvil/hgcc 2>&1 | tee "$OUT/fetch.txt"
+python3 -I -u "$B/fetch_image.py" hermit-os/hermit-gcc x86_64 /home/anvil/hgcc 2>&1 | tee "$OUT/fetch.txt"
 GCC=$(find /home/anvil/hgcc -path '*/bin/x86_64-hermit-gcc' | head -1)
 say "gcc=$GCC"
 if [ -z "$GCC" ]; then
@@ -58,12 +58,16 @@ say "libc=$LIBC inc=$INC"
 for h in stdlib.h string.h sys/types.h assert.h pthread.h sys/random.h unistd.h fcntl.h sys/socket.h sys/time.h stdatomic.h; do
   [ -e "$INC/$h" ] && say "header $h present" || say "header $h MISSING"
 done
+# What newlib's pthread.h declares for this target (AWS-LC uses pthread_once,
+# rwlocks and thread-specific keys when OPENSSL_THREADS is on).
+printf '#include <pthread.h>\n' | "$GCC" -E -P - 2>&1 | grep -E 'typedef.*pthread_(once|mutex|rwlock|key)_t|pthread_rwlock_rdlock|pthread_once ?\(' | tee "$OUT/pthread-types.txt"
+printf '#include <pthread.h>\n' | "$GCC" -dM -E - 2>&1 | grep -E '_POSIX_THREADS|_POSIX_READER_WRITER_LOCKS|PTHREAD_(ONCE|MUTEX|RWLOCK)_INIT' | tee -a "$OUT/pthread-types.txt"
 nm -g --defined-only "$LIBC" 2>/dev/null | awk 'NF==3 {print $3}' | sort -u > "$OUT/libc-defined.txt"
 say "libc.a defines $(wc -l < "$OUT/libc-defined.txt") symbols"
 for s in malloc free calloc realloc getentropy getrandom open read close pthread_once pthread_mutex_lock pthread_rwlock_rdlock pthread_key_create pthread_getspecific pthread_setspecific fprintf perror abort __errno errno sys_read_entropy; do
   grep -qx "$s" "$OUT/libc-defined.txt" && say "libc defines $s" || say "libc lacks $s"
 done
-nm -u "$LIBC" 2>/dev/null | awk '{print $NF}' | sort -u | comm -23 - "$OUT/libc-defined.txt" > "$OUT/libc-undef.txt"
+nm -u "$LIBC" 2>/dev/null | awk 'NF==2 && $1=="U" {print $2}' | sort -u | comm -23 - "$OUT/libc-defined.txt" > "$OUT/libc-undef.txt"
 say "libc.a leaves $(wc -l < "$OUT/libc-undef.txt") undefined (what the kernel must supply):"
 tr '\n' ' ' < "$OUT/libc-undef.txt" | head -c 4000; echo
 KLIB=$(find "$H" -name libhermit.a | head -1)
@@ -103,7 +107,7 @@ compile() { # arm, env...
   a=$(find /home/anvil/t-$arm -name 'libaws_lc_*_crypto.a' | head -1)
   if [ $rc -eq 0 ] && [ -n "$a" ]; then
     nm --defined-only "$a" 2>/dev/null | awk 'NF==3 {print $3}' | sort -u > "$OUT/awslc-defined-$arm.txt"
-    nm -u "$a" 2>/dev/null | awk '{print $NF}' | sort -u | comm -23 - "$OUT/awslc-defined-$arm.txt" > "$OUT/awslc-undef-$arm.txt"
+    nm -u "$a" 2>/dev/null | awk 'NF==2 && $1=="U" {print $2}' | sort -u | comm -23 - "$OUT/awslc-defined-$arm.txt" > "$OUT/awslc-undef-$arm.txt"
     say "$arm archive $(du -h "$a" | cut -f1); undefined: $(wc -l < "$OUT/awslc-undef-$arm.txt")"
     comm -12 "$OUT/awslc-undef-$arm.txt" "$OUT/libc-defined.txt" > "$OUT/awslc-undef-in-libc-$arm.txt"
     comm -23 "$OUT/awslc-undef-$arm.txt" "$OUT/libc-defined.txt" > "$OUT/awslc-undef-not-libc-$arm.txt"
@@ -114,52 +118,51 @@ compile() { # arm, env...
   return $rc
 }
 OKARM=
-compile gcc CC_$Tl="$GCC" AR_$Tl="$GCCAR" && OKARM=${OKARM:-gcc}
-compile clang CC_$Tl=clang AR_$Tl="$AR_CLANG" CFLAGS_$Tl="-isystem $INC" && OKARM=clang
-compile clang-nojitter CC_$Tl=clang AR_$Tl="$AR_CLANG" CFLAGS_$Tl="-isystem $INC" AWS_LC_SYS_NO_JITTER_ENTROPY=1
-compile clang-cmake CC_$Tl=clang AR_$Tl="$AR_CLANG" CFLAGS_$Tl="-isystem $INC" AWS_LC_SYS_CMAKE_BUILDER=1
-compile gcc-cmake CC_$Tl="$GCC" AR_$Tl="$GCCAR" AWS_LC_SYS_CMAKE_BUILDER=1
+# Round 1 (01a2667b-d8ea-717d-ca3e-d5a0663313e5): gcc failed on in_port_t /
+# in_addr_t (newlib's socket headers, included by crypto/bio) and on
+# sigaction / fileno (crypto/console/console.c); clang searched the host's
+# /usr/include after newlib's. AWS-LC's own switches OPENSSL_NO_SOCK and
+# OPENSSL_NO_TTY drop that code; -nostdlibinc keeps clang off /usr/include.
+XDEF="-DOPENSSL_NO_SOCK -DOPENSSL_NO_TTY"
+CLANGF="-nostdlibinc -isystem $INC $XDEF"
+# Round 1 also found that the cmake builder with Hermit's gcc compiles with no
+# extra flags (gcc-cmake rc 0), so the link arms use that.
+compile gcc CC_$Tl="$GCC" AR_$Tl="$GCCAR" CFLAGS_$Tl="$XDEF"
+compile clang CC_$Tl=clang AR_$Tl="$AR_CLANG" CFLAGS_$Tl="$CLANGF"
+compile clang-cmake CC_$Tl=clang AR_$Tl="$AR_CLANG" CFLAGS_$Tl="$CLANGF" AWS_LC_SYS_CMAKE_BUILDER=1
+compile gcc-cmake CC_$Tl="$GCC" AR_$Tl="$GCCAR" AWS_LC_SYS_CMAKE_BUILDER=1 && OKARM=gcc-cmake
 say "compile arm used for linking: ${OKARM:-none}"
 
 # ---------------------------------------------------------------- Q2 link
 LIBDIR=$(dirname "$LIBC")
-case $OKARM in
-  clang) CENV=(CC_$Tl=clang AR_$Tl="$AR_CLANG" "CFLAGS_$Tl=-isystem $INC") ;;
-  gcc) CENV=(CC_$Tl="$GCC" AR_$Tl="$GCCAR") ;;
-  *) CENV=() ;;
-esac
-HAS_GETENTROPY=0; grep -qx getentropy "$OUT/libc-defined.txt" && HAS_GETENTROPY=1
-link() { # arm, toolchain, features, extra cflags, env...
-  local arm=$1 tc=$2 f=$3 xc=$4; shift 4
-  local cenv=() e
-  for e in "${CENV[@]}"; do
-    case $e in CFLAGS_$Tl=*) ;; *) cenv+=("$e") ;; esac
-  done
-  cenv+=("CFLAGS_$Tl=-isystem $INC $xc")
-  say "=== link $arm toolchain $tc features ${f:-none} cflags-extra ${xc:-none} env: ${cenv[*]} $*"
-  env "${cenv[@]}" "$@" CARGO_TARGET_${TU}_RUSTFLAGS="-L native=$LIBDIR" CARGO_TARGET_DIR=/home/anvil/l-$arm \
+CENV=(CC_$Tl="$GCC" AR_$Tl="$GCCAR" AWS_LC_SYS_CMAKE_BUILDER=1)
+link() { # arm, toolchain, features, extra cflags
+  local arm=$1 tc=$2 f=$3 xc=$4
+  say "=== link $arm toolchain $tc features ${f:-none} cflags ${xc:-none} env: ${CENV[*]}"
+  env "${CENV[@]}" CFLAGS_$Tl="$xc" CARGO_TARGET_${TU}_RUSTFLAGS="-L native=$LIBDIR" CARGO_TARGET_DIR=/home/anvil/l-$arm \
     cargo +$tc build --release --target $T -Zbuild-std=std,panic_abort ${f:+--features $f} > "$OUT/link-$arm.log" 2>&1
   local rc=$?
   echo "RESULT q2 arm=$arm rc=$rc"
   errs "$OUT/link-$arm.log" 60
   grep -o -E 'undefined symbol: [^ ]*' "$OUT/link-$arm.log" | sort -u | sed 's/undefined symbol: //' > "$OUT/link-undef-$arm.txt"
   say "$arm unique undefined: $(wc -l < "$OUT/link-undef-$arm.txt"): $(tr '\n' ' ' < "$OUT/link-undef-$arm.txt" | head -c 3000)"
+  grep -o -E 'duplicate symbol: [^ ]*' "$OUT/link-$arm.log" | sort -u | head -20
   [ $rc -eq 0 ] || grep -E '^error|rust-lld: error' "$OUT/link-$arm.log" | head -5
   local img=/home/anvil/l-$arm/$T/release/awslc-hermit-probe
   if [ $rc -eq 0 ] && [ -f "$img" ]; then
     cp "$img" "$OUT/probe-$arm"
     say "$arm image $(du -h "$img" | cut -f1) sha256 $(sha256sum "$img" | cut -c1-16)"
-    nm "$img" | grep -c -i ' t .*aws_lc' | sed "s/^/probe-build: $arm aws_lc text symbols: /"
+    say "$arm aws_lc symbols in image: $(nm "$img" | grep -c 'aws_lc_0_')"
+    say "$arm pthread/getentropy/open refs: $(nm "$img" | grep -E ' (pthread_once|getentropy|open|sys_read_entropy)$' | tr '\n' ' ')"
   fi
   return $rc
 }
 if [ -n "$OKARM" ]; then
-  link nolibc $NIGHTLY "" ""
   link libc $NIGHTLY libc ""
-  SHIM=libc
-  [ $HAS_GETENTROPY = 1 ] || SHIM=libc,shim-getentropy
-  link libc-getentropy $NIGHTLY $SHIM "-DOPENSSL_WASM"
-  link libc-getentropy-newlib $NIGHTLY $SHIM,newlib "-DOPENSSL_WASM"
+  link shim-urandom $NIGHTLY libc,shim-pthread ""
+  link shim-getentropy $NIGHTLY libc,shim-pthread "-DOPENSSL_WASM"
+  # Not a production setting: AWS-LC without locks.
+  link nothreads-getentropy $NIGHTLY libc "-DOPENSSL_WASM -DOPENSSL_NO_THREADS_CORRUPT_MEMORY_AND_LEAK_SECRETS_IF_THREADED"
 fi
 
 # ---------------------------------------------------------------- Q3 inputs
