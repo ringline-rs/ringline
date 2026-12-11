@@ -709,9 +709,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   a second bounded send or `submit_batch_admitted` waits behind the rest
   of the pieces. On io_uring a guard-only `submit_batch_admitted` waiting
   there waits for one slot if it is below `send_zc_threshold` and fits a
-  slot, since it is gathered into that slot once admitted. If the send stops between pieces (its future dropped, or a
-  piece failed or refused), the connection's write half is shut: the pieces
-  already queued go out, then a FIN. A close between pieces (`close`, or
+  slot, since it is gathered into that slot once admitted. If the send
+  stops between pieces (its future dropped, or a piece failed or refused),
+  the connection's write half is shut: the pieces already queued go out,
+  then a FIN. A close between pieces (`close`, or
   dropping the connection's last half) does the same, and on TLS sends no
   close_notify, so the peer sees the message truncated. Every later send on
   the connection then fails with `BrokenPipe` and the message `write half

@@ -472,7 +472,6 @@ async fn budget_pass(conn: &mut Connection) -> BudgetSeen {
     // The split send: its first poll admits one piece into the 9 free
     // slots. The batch then waits behind the rest of the pieces.
     let data = pattern(BUDGET_SPLIT_LEN);
-    let before = admitted();
     let mut split = pin!(conn.send_backpressured(&data));
     let guard = GuardBox::new(VecGuard(vec![b'G'; SHORT_GUARD_LEN]));
     let mut batch = pin!(
@@ -480,7 +479,17 @@ async fn budget_pass(conn: &mut Connection) -> BudgetSeen {
             .submit_batch_admitted(vec![SendPart::Guard(guard)])
     );
     let mut head = pin!(stalled.send_admitted(&HEAD));
+    // Pieces are admitted only inside a poll of the split send, one at a
+    // time (9 free slots hold one 8-slot piece), so a poll after which the
+    // connection holds more slots than before admitted one. Counted per
+    // connection: the process-wide `admitted` counter also counts the
+    // admissions of tests running beside this one.
+    let mut pieces = 0u64;
+    let held_before = conn.send_pool_held();
     let split_pending = poll_once(&mut split).await;
+    if conn.send_pool_held() > held_before {
+        pieces += 1;
+    }
     if !split_pending {
         seen.failed = Some("the split send finished on its first poll".into());
         return seen;
@@ -499,18 +508,21 @@ async fn budget_pass(conn: &mut Connection) -> BudgetSeen {
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut head_queued = false;
     let split_done = loop {
-        if !head_queued && admitted() - before == BUDGET_PIECES - 2 {
+        if !head_queued && pieces == BUDGET_PIECES - 2 {
             seen.head_waited = poll_once(&mut head).await;
             head_queued = true;
         }
+        let held_before = conn.send_pool_held();
         match std::future::poll_fn(|cx| Poll::Ready(split.as_mut().poll(cx))).await {
             Poll::Ready(r) => break settled(r),
             Poll::Pending => {}
         }
+        if conn.send_pool_held() > held_before {
+            pieces += 1;
+        }
         if Instant::now() >= deadline {
             seen.failed = Some(format!(
-                "the split send did not finish: {} pieces admitted, head queued {head_queued}",
-                admitted() - before
+                "the split send did not finish: {pieces} pieces admitted, head queued {head_queued}"
             ));
             return seen;
         }
@@ -641,16 +653,16 @@ fn a_short_guard_only_batch_passing_a_head_is_charged_its_slot() {
     assert_eq!(seen.idler_passed, Some(true), "{seen:?}");
     assert_eq!(seen.batch_passed, Some(true), "{seen:?}");
     let counters = seen.counters.expect("counters");
-    // The last piece, the idler's send and the batch.
-    assert_eq!(counters.passing_admissions, 3, "{counters:?}");
-    // 1 + 8 + 1: the batch is charged the slot it is gathered into.
-    assert_eq!(counters.passing_slots, 10, "{counters:?}");
     assert!(
         counters.passing_held_max <= u64::from(BUDGET_SLOTS),
         "sends that passed the head held {} slots, more than the allowance of {BUDGET_SLOTS}: \
          {counters:?}",
         counters.passing_held_max
     );
+    // The last piece, the idler's send and the batch.
+    assert_eq!(counters.passing_admissions, 3, "{counters:?}");
+    // 1 + 8 + 1: the batch is charged the slot it is gathered into.
+    assert_eq!(counters.passing_slots, 10, "{counters:?}");
     let mut want = pattern(BUDGET_SPLIT_LEN);
     want.extend(std::iter::repeat_n(b'G', SHORT_GUARD_LEN));
     assert!(

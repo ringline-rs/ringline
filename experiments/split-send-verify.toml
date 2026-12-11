@@ -32,7 +32,7 @@ memory_gib = 16
 gpu = false
 payload_timeout = 7200
 inputs = [{ src = "src.tgz", dest = "/home/anvil" }]
-artifacts = ["/home/anvil/verify.log", "/home/anvil/test.out", "/home/anvil/split.out", "/home/anvil/tls-split.out", "/home/anvil/mut-fwd_split.out", "/home/anvil/mut-fwd_split_only.out", "/home/anvil/mut-guard_batch_behind.out"]
+artifacts = ["/home/anvil/verify.log", "/home/anvil/test.out", "/home/anvil/split.out", "/home/anvil/tls-split.out", "/home/anvil/mut-fwd_split.out", "/home/anvil/mut-fwd_split_only.out", "/home/anvil/mut-guard_batch_behind.out", "/home/anvil/mut-gathered_batch_charge.out"]
 upload = true
 payload = '''
 set -uo pipefail
@@ -154,11 +154,16 @@ mutate() {
   # Fourth review: a guard-only submit_batch_admitted between pieces waits
   # behind them on io_uring, where it takes no pool slot.
   mutate guard_batch_behind "--test split_send a_guard_only" ringline/src/runtime/io.rs \
-    '                    if needed == 0
+    '                    if slots.required == 0
                         && !driver.send_queues[this.conn_index as usize]
                             .split_open_on(this.generation)
                     {' \
-    '                    if needed == 0 {'
+    '                    if slots.required == 0 {'
+  # RINGLINE-79: a short guard-only batch waiting there is charged the slot
+  # it is gathered into, so sends passing a head stay within `Budget`.
+  mutate gathered_batch_charge "--test split_send a_short_guard_only" ringline/src/driver_ops.rs \
+    '        self.required.max(usize::from(self.gathers))' \
+    '        self.required + 0 * usize::from(self.gathers)'
 } 2>&1 | tee /home/anvil/verify.log
 '''
 
@@ -171,7 +176,7 @@ for gate in gate_backend gate_fmt gate_clippy_uring gate_clippy_mio gate_clippy_
   if grep -q "^${gate}=0" verify.log; then echo "ok   ${gate}"; else echo "FAIL ${gate}: $(grep -oE "^${gate}=.*" verify.log | head -1)"; fail=1; fi
 done
 # A mutation must turn the tests red: a non-zero exit code.
-for m in no_split no_split_refusal drop_no_truncate close_no_shut shutdown_keeps_split abort_keeps_split name_ignored shutdown_records fwd_split fwd_named guard_batch_behind; do
+for m in no_split no_split_refusal drop_no_truncate close_no_shut shutdown_keeps_split abort_keeps_split name_ignored shutdown_records fwd_split fwd_named guard_batch_behind gathered_batch_charge; do
   rc=$(grep -oE "^mutation_${m}=.*" verify.log | head -1 | cut -d= -f2)
   if [ -n "$rc" ] && [ "$rc" != "0" ] && [ "$rc" != "anchor" ]; then echo "ok   mutation_${m} (rc=$rc)"; else echo "FAIL mutation_${m}: rc=$rc"; fail=1; fi
 done
