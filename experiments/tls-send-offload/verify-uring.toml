@@ -1,0 +1,75 @@
+# RINGLINE-76: the experiment branch's io_uring gates and tests in a guest on
+# hv03. Gates run with no RINGLINE_EXP_* variable set (the build must behave
+# as main). Two informational suites follow, with every send of at least
+# 1 byte flagged IOSQE_ASYNC (the lib's encode_tests skipped: they
+# pass placeholder msghdr pointers, which the byte count reads), and with
+# SQPOLL on: they show by running
+# whether ringline's ring setup and tests run under each switch.
+name = "ringline-76 exp verify ({src}, {image})"
+
+[params]
+src = "rl76-src.tgz"
+image = "debian-13-7.1"
+
+[[jobs]]
+name = "verify"
+tags = ["host:hv03"]
+
+[[jobs.steps]]
+uses = "systemslab/download-artifact"
+[jobs.steps.with]
+name = "{src}"
+path = "src.tgz"
+
+[[jobs.steps]]
+uses = "anvil-vm"
+[jobs.steps.with]
+shape = "auto.c"
+image = "{image}"
+memory_gib = 16
+gpu = false
+boot_timeout = 600
+payload_timeout = 7200
+inputs = [{ src = "src.tgz", dest = "/home/anvil" }]
+artifacts = ["/home/anvil/verify.log", "/home/anvil/test.out", "/home/anvil/test-async.out", "/home/anvil/test-sqpoll.out"]
+upload = true
+payload = '''
+set -uo pipefail
+cd /home/anvil
+sudo prlimit --pid $$ --memlock=unlimited:unlimited || true
+{
+  uname -srm; rustc -V; cargo --version
+  mkdir src && tar -C src -xzf src.tgz && cd src
+  ulimit -Sn 65536; echo "nofile_soft=$(ulimit -Sn) memlock=$(ulimit -l)"
+  cargo build --locked -q -p ringline-bench --bin bench-server
+  got=$(./target/debug/bench-server --print-backend)
+  [ "$got" = "io_uring" ] && echo "gate_backend=0" || echo "gate_backend=1 ($got)"
+  cargo fmt --all --check; echo "gate_fmt=$?"
+  cargo clippy --locked --all-targets -- -D warnings; echo "gate_clippy_uring=$?"
+  cargo clippy --locked --all-targets --features force-mio -- -D warnings; echo "gate_clippy_mio=$?"
+  RINGLINE_STUB_ENGINE=1 cargo clippy --locked -p ringline -- -D warnings; echo "gate_clippy_stub=$?"
+  cargo test --locked -p ringline > /home/anvil/test.out 2>&1; echo "gate_test_uring=$?"
+  grep -E 'FAILED|panicked|^failures:|^    [a-z_:]+$|^error' /home/anvil/test.out | head -60
+  grep -c '^test result: ok' /home/anvil/test.out
+  grep -c 'exp_config' /home/anvil/test.out
+  RINGLINE_EXP_SEND_ASYNC=1 RINGLINE_EXP_SEND_ASYNC_MIN=1 cargo test --locked -p ringline -- --skip encode_tests > /home/anvil/test-async.out 2>&1; echo "info_test_async=$?"
+  grep -E '^test result|FAILED|panicked' /home/anvil/test-async.out | head -40
+  grep -m3 'exp_send_async' /home/anvil/test-async.out
+  RINGLINE_EXP_SQPOLL=1 cargo test --locked -p ringline > /home/anvil/test-sqpoll.out 2>&1; echo "info_test_sqpoll=$?"
+  grep -E '^test result|FAILED|panicked|^    [a-z_:]+$' /home/anvil/test-sqpoll.out | head -80
+  grep -m3 'exp_ring\|exp_sqpoll' /home/anvil/test-sqpoll.out
+} 2>&1 | tee /home/anvil/verify.log
+exit 0
+'''
+
+[[jobs.steps]]
+uses = "shell"
+[jobs.steps.with]
+run = '''
+fail=0
+for gate in gate_backend gate_fmt gate_clippy_uring gate_clippy_mio gate_clippy_stub gate_test_uring; do
+  if grep -q "^${gate}=0" verify.log; then echo "ok   ${gate}"; else echo "FAIL ${gate}: $(grep -oE "^${gate}=.*" verify.log | head -1)"; fail=1; fi
+done
+grep -E '^info_' verify.log
+exit $fail
+'''

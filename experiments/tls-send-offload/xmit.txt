@@ -1,0 +1,30 @@
+# WARN fetch/01a262aa-c798-7150-b136-1e560ebc010d: tcp_sendmsg_locked at frame 1 of calls with offsets [1747], under tcp_push_one in skbs with []; calls through tcp_push_one are not identified by frame 1
+xmit-rl76base-ringline-tls-memory-1048576  window 10.00 s, 11 req_s samples, 4385 req/s; payload 971.8 kB/req, of which via tcp_write_xmit 0.0000
+  caller                                 kB/req   share  skb/req  kB/skb  xmit/req  kB/xmit  ack/req
+  sendmsg                                 154.4  0.1589     4.12    37.4      2.46     62.8     0.00
+  tcp_v4_rcv                              783.0  0.8058    34.06    23.0     44.65     17.5     0.01
+  tsq                                      34.4  0.0354     1.81    19.0      3.66      9.4     0.00
+  other                                     0.0  0.0000     0.02     2.0      0.01      7.2     0.41
+  send call: tcp_push_one 0.0000 of its bytes; push_one kB per tcp_push_one call 0.0, per skb 0.0
+  send call: tcp_write_xmit calls with frame 1 tcp_sendmsg_locked+1747 (not tcp_push_one): 0.193677/req (8493 in the window)
+# WARN fetch/01a262aa-c7fc-712b-ebe7-622e9080bc88: tcp_sendmsg_locked at frame 1 of calls with offsets [1747], under tcp_push_one in skbs with []; calls through tcp_push_one are not identified by frame 1
+xmit-rl76asyncaff-ringline-tls-memory-1048576  window 10.00 s, 11 req_s samples, 4671 req/s; payload 973.7 kB/req, of which via tcp_write_xmit 0.0000
+  caller                                 kB/req   share  skb/req  kB/skb  xmit/req  kB/xmit  ack/req
+  sendmsg                                 127.8  0.1313     3.61    35.4      2.80     45.6     0.00
+  tcp_v4_rcv                              829.6  0.8520    41.94    19.8     49.66     16.7     0.02
+  tsq                                      16.2  0.0166     1.15    14.0      2.96      5.5     0.00
+  other                                     0.1  0.0001     0.04     2.0      0.01      5.0     0.47
+  send call: tcp_push_one 0.0000 of its bytes; push_one kB per tcp_push_one call 0.0, per skb 0.0
+  send call: tcp_write_xmit calls with frame 1 tcp_sendmsg_locked+1747 (not tcp_push_one): 0.597817/req (27927 in the window)
+# WARN fetch/01a262aa-c86e-7112-de9a-01d67646fce4: tcp_sendmsg_locked at frame 1 of calls with offsets [1747], under tcp_push_one in skbs with []; calls through tcp_push_one are not identified by frame 1
+xmit-rl76sqpoll-ringline-tls-memory-1048576  window 10.00 s, 13 req_s samples, 4916 req/s; payload 965.3 kB/req, of which via tcp_write_xmit 0.0000
+  caller                                 kB/req   share  skb/req  kB/skb  xmit/req  kB/xmit  ack/req
+  sendmsg                                  85.8  0.0889     2.71    31.7      2.72     31.6     0.00
+  tcp_v4_rcv                              846.6  0.8770    40.27    21.0     53.22     15.9     0.12
+  tsq                                      32.9  0.0341     2.68    12.3      6.17      5.3     0.00
+  other                                     0.0  0.0000     0.02     1.6      0.00      7.7     0.69
+  send call: tcp_push_one 0.0000 of its bytes; push_one kB per tcp_push_one call 0.0, per skb 0.0
+  send call: tcp_write_xmit calls with frame 1 tcp_sendmsg_locked+1747 (not tcp_push_one): 0.812413/req (39941 in the window)
+  bpftrace: /home/anvil/rack/xmit.bt:17:30-44: WARNING: File exists
+  bpftrace: Additional Info - helper: map_update_elem, retcode: -17
+  bpftrace: @skb_bytes[kstack(10)] = sum($skb->len);
