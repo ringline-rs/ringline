@@ -1,6 +1,9 @@
-//! The pthread functions AWS-LC calls (crypto/thread_pthread.c), for a Hermit
-//! image: newlib for Hermit declares them in pthread.h and defines none, and
-//! the kernel defines none (RINGLINE-80, run 01a2667b-d8ea-717d-ca3e-d5a0663313e5).
+//! The 12 pthread functions AWS-LC calls with the cmake builder
+//! (crypto/thread_pthread.c), for a Hermit image: newlib for Hermit declares
+//! them in pthread.h and defines none of them (RINGLINE-80, run
+//! 01a2667b-d8ea-717d-ca3e-d5a0663313e5), and neither does the kernel (run
+//! 01a266ae-d929-718e-d9fc-8a3f745adf8c, the link arms without a pthread
+//! implementation).
 //!
 //! Prototype quality. Mutexes, rwlocks and once-objects are keyed by their
 //! address in a global table, so the shim never reads or writes the newlib

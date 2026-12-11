@@ -60,9 +60,9 @@ records the evidence and does not choose.
 
 ## Hermit evidence
 
-RINGLINE-80 later built, linked and ran aws-lc-sys on Hermit with Hermit's
-newlib toolchain; see [2026-12-hermit-aws-lc.md](2026-12-hermit-aws-lc.md), in a probe on
-upstream Hermit with a prototype pthread shim.
+RINGLINE-80 later built, linked and ran aws-lc-sys in a probe on upstream
+Hermit, with Hermit's newlib toolchain and a prototype pthread shim; see
+[2026-12-hermit-aws-lc.md](2026-12-hermit-aws-lc.md).
 Without a C library for Hermit, which is what this section tried,
 aws-lc-sys does not build for `x86_64-unknown-hermit`, with any of the
 builder settings tried. SystemsLab run

@@ -31,11 +31,13 @@ rustup toolchain install $NIGHTLY --profile minimal --component rust-src >/dev/n
 rustup run $NIGHTLY rustc -V
 
 # ---------------------------------------------------------------- S1 toolchain
-python3 -I -u "$B/fetch_image.py" hermit-os/hermit-gcc x86_64 /home/anvil/hgcc 2>&1 | tee "$OUT/fetch.txt"
-# The journal's results were measured on this index digest.
+# The journal's results were measured on this index digest, the x86_64 tag's
+# on 2026-12-11. Fetched by digest; the check below guards against a registry
+# that serves something else.
 HGCC_DIGEST=sha256:f4a0acaff4aa8f707434959554149baf416c653ff0cf96addd0c9fd025622e9f
+python3 -I -u "$B/fetch_image.py" hermit-os/hermit-gcc "$HGCC_DIGEST" /home/anvil/hgcc 2>&1 | tee "$OUT/fetch.txt"
 if ! grep -q "fetch: manifest digest $HGCC_DIGEST" "$OUT/fetch.txt"; then
-  say "hermit-gcc x86_64 is not $HGCC_DIGEST:"; grep 'manifest digest' "$OUT/fetch.txt"; exit 3
+  say "hermit-gcc is not $HGCC_DIGEST:"; grep 'manifest digest' "$OUT/fetch.txt"; exit 3
 fi
 GCC=$(find /home/anvil/hgcc -path '*/bin/x86_64-hermit-gcc' | head -1)
 say "gcc=$GCC"
