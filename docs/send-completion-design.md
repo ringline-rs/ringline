@@ -226,10 +226,10 @@ many bytes (RINGLINE-62; `docs/journal/2026-12-tls-send-zc.md`).
   while another connection takes 16. Only the slots of runs already sent
   zero-copy count, so ciphertext queued behind a connection's send in the
   kernel does not turn zero-copy off. That is the rule RINGLINE-65 chose
-  over one that counted every slot in use: at 4 MiB on EC2 this rule used
-  12.9% fewer cycles per request, and at equal pool size on the rack the
-  other was not better (the journal has the
-  cells). At 2048 slots and 4 MiB replies, zero-copy runs held about
+  over one that counted every slot in use: at 4 MiB and 2048 slots this
+  rule used 12.9% fewer cycles per request on EC2 and 12.7% fewer on the
+  rack, and at 8192 slots on EC2 the two were within 0.1% (the journal has
+  the cells). At 2048 slots and 4 MiB replies, zero-copy runs held about
   450 slots a check, and a run was refused under 0.1% of checks in the
   steady-state measurement window; over a whole run it was refused 0-2
   times at 2048 slots and 10-28 times at 8192 slots (4 MiB). The rack
@@ -303,7 +303,7 @@ effect only with a non-zero `tls_send_zc_threshold`,
   (`memlock_required_for`, `Config::send_pool_mapping_bytes`).
 - Which runs name it. Only a run that would go zero-copy anyway names
   the pool; the threshold, the Unix-domain rule, `zero_copy_hold_cap` and
-  the pool limit decide that exactly as above.
+  the half-pool rule decide that exactly as above.
 - TLS configured on a listener with `RinglineBuilder::bind_tls` counts as
   TLS configured (`listener_tls`).
 - Record order is unchanged (Domain Invariant 2): the run is still one
@@ -324,8 +324,8 @@ effect only with a non-zero `tls_send_zc_threshold`,
   with entries still unreleased after the shutdown bound, the pool's
   memory is leaked as before, so a send the kernel still holds reads
   mapped memory.
-- The pool limit is independent of registration: the whole pool is
-  registered, so a run that the limit sends copying goes out as a plain
+- The half-pool rule is independent of registration: the whole pool is
+  registered, so a run that the rule sends copying goes out as a plain
   `sendmsg` from registered memory, which the kernel copies as from any
   other memory. Registration does not change how many slots a run holds
   or for how long.
@@ -350,6 +350,6 @@ rule and added it (the rule bullet above). At 4 MiB a rule that counted
 every pool slot in use, queued ciphertext included, sent most runs
 copying (0.5-0.95 zero-copy runs per request, against 7.1-7.3 before any
 half-pool rule, at 64ce4238, RINGLINE-62); RINGLINE-69 removed that
-setting, leaving the one rule. On EC2
+rule and the setting that selected it, leaving one rule. On EC2
 7.3.4, registration gains 2.3% kcyc/req at 4 MiB against 6.8% at 1 MiB; on
 the rack neither size moved outside the floor.
