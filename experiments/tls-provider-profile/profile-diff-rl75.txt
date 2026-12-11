@@ -1,3 +1,4 @@
+# prof.py: A = ringP r0 (01a26153-5ba8, 4130 req/s) + ringP r1 (01a26153-5dc6, 4173); B = awslcP r0 (01a26153-5b28, 4400) + awslcP r1 (01a26153-5e58, 4367)
 # runs A=2 B=2; symbol coverage A: kernel 17144/17144, user 28482/62610; B: kernel 18433/18433, user 37764/61322
 
 ## CPU time by task group and mode (µs/req: A, B, B-A)
