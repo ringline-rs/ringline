@@ -45,8 +45,9 @@ and did not reduce it: with no idle IRQ CPUs the sysctl gave -1.9 to
 ### Reading the result
 
 The RINGLINE-76 task body gained a section "Reading the result" at
-2026-12-11T07:29Z, after BAKEOFF-29 reported (about 07:20Z). By then the
-prediction had been committed (fc6345e3) and 33 of the 40 rack arms had
+2026-12-11T07:29Z, after BAKEOFF-29's results reached the lead
+(brayniac/bakeoff PR #20 merged at 07:46Z). By then the prediction had
+been committed (fc6345e3) and 33 of the 40 rack arms had
 finished (the first at 03:34:52Z); no rack or EC2 result for these arms
 had been read or analysed. The rule:
 
