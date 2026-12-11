@@ -45,9 +45,10 @@ and did not reduce it: with no idle IRQ CPUs the sysctl gave -1.9 to
 ### Reading the result
 
 The RINGLINE-76 task body gained a section "Reading the result" at
-2026-12-11T07:29Z, after BAKEOFF-29's results reached the lead
-(brayniac/bakeoff PR #20 merged at 07:46Z). By then the prediction had
-been committed (fc6345e3) and 33 of the 40 rack arms had
+2026-12-11T07:29Z, after BAKEOFF-29's results commit (c69b195c, 07:28:34Z,
+on the branch merged as brayniac/bakeoff PR #20, 955c34b, at 07:46Z). By
+then the prediction had been committed (fc6345e3) and 33 of the 40 rack
+arms had
 finished (the first at 03:34:52Z); no rack or EC2 result for these arms
 had been read or analysed. The rule:
 
@@ -100,17 +101,19 @@ That test reaps CQEs without an enter. io_uring_setup(2) documents that
 `IORING_SETUP_DEFER_TASKRUN` defers completion work until an
 `io_uring_enter(2)` with `IORING_ENTER_GETEVENTS`; the inferred cause is
 that a send punted to io-wq therefore posts its completion only at the
-next such enter. This was not tested further. A production `IOSQE_ASYNC` would have to account for that.
+next such enter. This was not tested further. A production
+`IOSQE_ASYNC` would have to account for that.
 
 ## Setup
 
 Rack (`experiments/tls-send-offload/`): the cachebench arm used for
-RINGLINE-71, patched as `arm-rl76.toml` (bakeoff branch `rl76`, e22d68a
-and 1c0d005 on bakeoff 1d67d3e). Server in a debian-13-7.1 guest (kernel
-7.1.13, SMT off, 12 online CPUs) on hv02, cachecannon in a guest on hv01,
-X710 4x10G LAG. TLS memory tier, 4 workers on CPUs 0,2,4,6, 128
-connections, one request in flight each, 90/10 GET/SET, 2048 send slots,
-TLS zero-copy from 65536 bytes with `ZeroCopyHeld`, registered pool
+RINGLINE-71, patched as `arm-rl76.toml`. The rack scripts as run were an
+unpublished local bakeoff branch; the same harness changes are merged in
+brayniac/bakeoff 13c40d8 (BAKEOFF-31, #22). Server in a debian-13-7.1
+guest (kernel 7.1.13, SMT off, 12 online CPUs) on hv02, cachecannon in a
+guest on hv01, X710 4x10G LAG. TLS memory tier, 4 workers on CPUs 0,2,4,6,
+128 connections, one request in flight each, 90/10 GET/SET, 2048 send
+slots, TLS zero-copy from 65536 bytes with `ZeroCopyHeld`, registered pool
 requested on huge pages (the 7.1 probe refuses fixed-buffer sends, so runs
 go out from plain iovecs), aws-lc-rs, run cap 32. Housekeeping CPUs
 8,10,12,14 were idle in base (0.08 CPUs); NIC queue IRQs on 16-22. The SQ
@@ -129,14 +132,16 @@ Cells, each 4 reps, interleaved, each rep shuffled (seed 76), 36 arms plus
 asyncaff is a fourth arm, added before any run (`PREDICTIONS.md`): each
 ringline worker is pinned to one CPU, and if io-wq workers take the
 creating thread's CPU mask, plain async runs the punted sends on the
-worker's CPU and does not test the hypothesis. Whether they do was not
-known from documentation before the run; the async arm's thread placement
-(below) showed that they do.
+worker's CPU and does not test the hypothesis. io_uring_register(2), under
+`IORING_REGISTER_IOWQ_AFF`, states that io-wq workers inherit the CPU mask
+of their parent; the prediction did not know this, and the async arm's
+thread placement (below) confirmed it.
 
 The `tlo131072` reference cell did not run on the rack: all four arms (and
 its xmit arm) failed at setup because the guest has no `sysctl` binary
-(`rack/server.sh` line 138: "sysctl: command not found"; the read-back then
-refused the arm). It was not resubmitted. EC2 measured that cell.
+("sysctl: command not found" from `rack/server.sh`; the read-back then
+refused the arm; the same calls are lines 140-143 of `rack/server.sh` in
+bakeoff 13c40d8). It was not resubmitted. EC2 measured that cell.
 
 EC2 (BAKEOFF-31): c8gn.8xlarge, kernel 7.3.4-truesize, the same build,
 aws-lc-rs, 4 workers on CPUs 8-11, IRQs on 0-7, SQ threads and io-wq
@@ -147,7 +152,8 @@ Metrics (`analyze.py`, `cells.tsv`): req/s and GET p50/p99 from
 cachecannon over its sample window; from the server guest's rezolus
 recording, cycles and user/system `cpu_usage` per request on the worker,
 housekeeping, IRQ and all CPUs, context switches (`scheduler_context_switch`),
-event-family syscalls, mostly `io_uring_enter` (`syscall{op=event}`); from `threads.tsv`, CPU time
+event-family syscalls, mostly `io_uring_enter` (`syscall{op=event}`);
+from `threads.tsv`, CPU time
 and switches per thread class and the CPU each was last seen on; from
 `server.log`, the flagged share and zero-copy pool counters. Total busy
 µs/req is user plus system time over all CPUs.
@@ -161,8 +167,8 @@ and switches per thread class and the CPU each was last seen on; from
 - sqpoll costs one busy CPU per worker while it polls, so total cycles per
   request rise even if req/s rises; worker `io_uring_enter` calls fall.
 - If io-wq threads created by a pinned worker run only on its CPU, async
-  moves nothing off the worker CPUs and asyncaff is the arm that tests the
-  hypothesis.
+  moves no work off the worker CPUs and its req/s is at best level with
+  base, and asyncaff is the arm that tests the hypothesis.
 - tlo131072 reproduces part of the EC2 gain only if transmission from the
   send call dominates on the rack.
 - 64 KiB control: req/s within the floor for every arm.
@@ -221,7 +227,8 @@ class's CPU time by the CPU group it was last seen on):
 - sqpoll: the iou-sqp threads ran 100% on the housekeeping CPUs. Their
   thread time (`threads.tsv`) was 3.77 CPUs at 1 MiB and 3.78 at 64 KiB
   (medians of 4 arms); housekeeping system time (rezolus) was 808 µs/req
-  at 1 MiB, 3.97 CPUs at both sizes. The four SQ threads were always busy. Worker system time fell
+  at 1 MiB, 3.97 CPUs at both sizes. The four SQ threads were always
+  busy. Worker system time fell
   from 220 to 10 µs/req; IRQ CPU system time rose from 477 to 580.
 
 Flagged sends (async and asyncaff, `exp_send_async`): at 1 MiB 2.81 send
@@ -250,10 +257,10 @@ Gbps, asyncaff 35.5, sqpoll 37.1; 64 KiB base 28.3, sqpoll 36.9.
 
 Who transmits (rack xmit arms, one each, `xmit.txt`; bakeoff
 `rack/xmit.py` run with its arm64 frame-offset check downgraded to a
-warning, since on x86 `tcp_sendmsg_locked` shows a different offset; the
-caller split looks for function names in 10-frame stacks and does not use
-that check). Share of payload bytes by caller, send call / TCP input /
-TSQ:
+warning in an unpublished local copy, since on x86 `tcp_sendmsg_locked`
+shows a different offset; the caller split looks for function names in
+10-frame stacks and does not use that check). Share of payload bytes by
+caller, send call / TCP input / TSQ:
 
 | arm | req/s | send call | TCP input | TSQ |
 | --- | --- | --- | --- | --- |
@@ -333,7 +340,8 @@ used 2.00 CPUs. IRQ CPU time did not change (90.1 against 90.9 µs/req at
 Prediction, scored as written:
 
 1. async: refuted by the committed refutation clause. req/s fell 2.1% on
-   the rack and worker µs/req rose from 896 to 913 (+1.9%); on EC2 req/s
+   the rack and worker-CPU µs/req (rezolus, including the iou-wrk threads
+   that ran on those CPUs) rose from 896 to 913 (+1.9%); on EC2 req/s
    fell 4.6% and worker µs/req rose 4.8%. The prediction's condition, that
    the moved work lands on CPUs with spare time, did not hold: without
    affinity the iou-wrk threads ran on the saturated worker CPUs.
@@ -351,8 +359,8 @@ Prediction, scored as written:
    event-family syscalls per request, mostly `io_uring_enter`, fell 10% at
    1 MiB and 53% at 64 KiB.
 4. The "if" branch holds: io-wq threads ran on the worker's CPU without
-   affinity, on both platforms, so asyncaff is the arm that tests the
-   hypothesis.
+   affinity, on both platforms, and async's req/s was below base (-2.1%
+   rack, -4.6% EC2), so asyncaff is the arm that tests the hypothesis.
 5. Not run on the rack (no `sysctl` in the guest). On EC2 tlo131072 gave
    +16.6%.
 6. Refuted on both platforms: 64 KiB async -8.7% (rack) and -17.6% (EC2),
@@ -403,9 +411,10 @@ No follow-up design task for a default. For an opt-in:
 ## Lessons / open questions
 
 - An io-wq worker created by a ringline worker pinned to one CPU runs on
-  that CPU. `IOSQE_ASYNC` without `IORING_REGISTER_IOWQ_AFF` moves the send
-  work onto the same core and adds about one context switch per punted
-  send (1.15 on the rack at 1 MiB, 0.70 on EC2).
+  that CPU, as io_uring_register(2) (`IORING_REGISTER_IOWQ_AFF`) states.
+  `IOSQE_ASYNC` without `IORING_REGISTER_IOWQ_AFF` moves the send work
+  onto the same core and adds about one context switch per punted send
+  (1.15 on the rack at 1 MiB, 0.70 on EC2).
 - SQPOLL rings with `SINGLE_ISSUER`, `EXT_ARG` waits and registered files
   and buffers set up and served the runs on 7.1 and 7.3. That the kernel
   refuses the task-run flags main drops under SQPOLL comes from main's
