@@ -281,7 +281,7 @@ submission.
   RINGLINE-74 ([2026-12-tls-run-cap-default.md](2026-12-tls-run-cap-default.md))
   ran it with aws-lc-rs and kept the default at 32: on the rack cap 128
   still costs 4.2-5.7% worker cycles at 4 MiB at both pool sizes; on EC2
-  it saves 10% worker cycles at 4 MiB with 2048 slots, moved onto idle IRQ
+  it saves 10% worker cycles at 4 MiB with 2048 slots, moved onto the dedicated IRQ
   CPUs with busy time level, and at the default 1024 slots saves none and
   costs 2.0% more busy time.
 - The append-segment send-pool redesign is dropped: most transmission runs
