@@ -73,10 +73,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   chooses the rule and no effect on mio. On EC2 (c8gn.8xlarge, Linux
   7.3.4 patched for the huge-page socket memory charge, 4 MiB TLS replies,
   32 connections a worker, 2048 slots, 4 repetitions a cell) it sent 7.2
-  runs per request zero-copy, against 0.75-0.86 for a rule that counted
-  every pool slot in use, with 12.9% fewer cycles per request, 14.8% more
-  requests per second and a 14.9% lower GET p99; at 1 MiB the two were
-  within the spread between repetitions. The `ringline/tls_zc_pool`
+  runs per request zero-copy, and zero-copy runs held about 450 slots at a
+  check. The `ringline/tls_zc_pool`
   counters record the runs checked and refused and the slots held at each.
   bench-server takes `--send-pool-slots N`.
 
@@ -2121,12 +2119,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `Ok(0)` for one with no parts; in 0.6 on an io_uring plaintext connection
   one with at least one part took a pool slot and broke the queue (see Fixed),
   and on TLS or mio it sent nothing.
-- **Breaking:** `TlsSendZcPoolLimit` and `ConfigBuilder::tls_send_zc_pool_limit`,
-  and bench-server's `--tls-send-zc-pool-limit`. The TLS zero-copy runs of
-  `tls_send_zc_threshold` are kept to half the send pool by the one rule
-  (Added above), which counts only the slots held by zero-copy runs; no
-  release shipped the setting, so no user has it. Remove the call. The
-  `ringline/tls_zc_pool` counters stay.
 
 ### Fixed
 

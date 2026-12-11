@@ -1586,10 +1586,7 @@ impl ConfigBuilder {
     /// needs; 4 repetitions a cell) with 4 MiB TLS replies, 32 connections a
     /// worker and 2048 slots, the zero-copy runs held about 450 slots a check
     /// and a run was refused under 0.1% of checks in the steady-state
-    /// measurement window; the pool served 14.8% more requests per second and
-    /// had a 14.9% lower GET p99 than a pool of the same size that also
-    /// counted the slots holding ciphertext queued behind the wire. At 1 MiB
-    /// replies the difference was inside the spread between repetitions.
+    /// measurement window.
     ///
     /// On a second testbed (Debian, Linux 7.1, base-page pool, 4 workers, 128
     /// connections, 4 MiB, 2048 slots, 4 repetitions) the zero-copy runs
