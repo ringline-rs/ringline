@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 use std::ffi::{c_int, c_void};
-use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
 use std::sync::{Mutex, Once};
 
 fn table<T: 'static + Sync>(
@@ -109,32 +109,32 @@ pub extern "C" fn pthread_mutex_unlock(m: *mut c_void) -> c_int {
     0
 }
 
-static NEXT_KEY: AtomicU32 = AtomicU32::new(1);
+static NEXT_KEY: AtomicUsize = AtomicUsize::new(1);
 
 thread_local! {
-    static SPECIFIC: std::cell::RefCell<HashMap<u32, usize>> = std::cell::RefCell::new(HashMap::new());
+    static SPECIFIC: std::cell::RefCell<HashMap<usize, usize>> = std::cell::RefCell::new(HashMap::new());
 }
 
-/// Writes a 32-bit key: newlib's generic pthread_key_t is `__uint32_t`. A
-/// wider type would keep its upper bytes, which AWS-LC passes back unchanged.
+/// Newlib for Hermit uses the pthreads-embedded types: `pthread_key_t` is a
+/// pointer (run 01a26681-8605-7155-e77a-3a4f10ed013b, pthread-types.txt).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pthread_key_create(key: *mut u32, _dtor: Option<unsafe extern "C" fn(*mut c_void)>) -> c_int {
+pub unsafe extern "C" fn pthread_key_create(key: *mut usize, _dtor: Option<unsafe extern "C" fn(*mut c_void)>) -> c_int {
     unsafe { key.write(NEXT_KEY.fetch_add(1, Ordering::Relaxed)) };
     0
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn pthread_key_delete(_key: u32) -> c_int {
+pub extern "C" fn pthread_key_delete(_key: usize) -> c_int {
     0
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn pthread_getspecific(key: u32) -> *mut c_void {
+pub extern "C" fn pthread_getspecific(key: usize) -> *mut c_void {
     SPECIFIC.with(|m| m.borrow().get(&key).copied().unwrap_or(0) as *mut c_void)
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn pthread_setspecific(key: u32, value: *const c_void) -> c_int {
+pub extern "C" fn pthread_setspecific(key: usize, value: *const c_void) -> c_int {
     SPECIFIC.with(|m| m.borrow_mut().insert(key, value as usize));
     0
 }

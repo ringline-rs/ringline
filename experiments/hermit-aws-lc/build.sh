@@ -128,8 +128,10 @@ CLANGF="-nostdlibinc -isystem $INC $XDEF"
 # Round 1 also found that the cmake builder with Hermit's gcc compiles with no
 # extra flags (gcc-cmake rc 0), so the link arms use that.
 compile gcc CC_$Tl="$GCC" AR_$Tl="$GCCAR" CFLAGS_$Tl="$XDEF"
-compile clang CC_$Tl=clang AR_$Tl="$AR_CLANG" CFLAGS_$Tl="$CLANGF"
-compile clang-cmake CC_$Tl=clang AR_$Tl="$AR_CLANG" CFLAGS_$Tl="$CLANGF" AWS_LC_SYS_CMAKE_BUILDER=1
+# Round 2: clang still failed: newlib's headers declare the pthread types and
+# sched_yield only under __hermit__, which gcc's x86_64-hermit target defines
+# and clang's x86_64-unknown-hermit target does not.
+compile clang CC_$Tl=clang AR_$Tl="$AR_CLANG" CFLAGS_$Tl="$CLANGF -D__hermit__"
 compile gcc-cmake CC_$Tl="$GCC" AR_$Tl="$GCCAR" AWS_LC_SYS_CMAKE_BUILDER=1 && OKARM=gcc-cmake
 say "compile arm used for linking: ${OKARM:-none}"
 
@@ -158,7 +160,7 @@ link() { # arm, toolchain, features, extra cflags
   return $rc
 }
 if [ -n "$OKARM" ]; then
-  link libc $NIGHTLY libc ""
+  # Round 2 linked libc alone: rc 101 on 11 pthread symbols only.
   link shim-urandom $NIGHTLY libc,shim-pthread ""
   link shim-getentropy $NIGHTLY libc,shim-pthread "-DOPENSSL_WASM"
   # Not a production setting: AWS-LC without locks.
@@ -169,7 +171,7 @@ fi
 cd /home/anvil/probe
 cargo +$NIGHTLY build --release > "$OUT/linux-client.log" 2>&1
 echo "RESULT linux-client rc=$?"
-cp "$CARGO_TARGET_DIR/release/awslc-hermit-probe" "$OUT/probe-linux" 2>/dev/null || cp target/release/awslc-hermit-probe "$OUT/probe-linux"
+cp "${CARGO_TARGET_DIR:-/nonexistent}/release/awslc-hermit-probe" "$OUT/probe-linux" 2>/dev/null || cp target/release/awslc-hermit-probe "$OUT/probe-linux"
 cp certs/ca.der certs/ca.pem "$OUT/"
 "$OUT/probe-linux" selftest | tail -3
 
