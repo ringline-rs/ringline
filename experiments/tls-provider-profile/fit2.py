@@ -1,13 +1,16 @@
 """Worker system µs/req regressed on copied runs/req and provider, with a
-fixed offset per (study, rep) block. fit2.py tsv[...]; profile/stat arms are
-dropped unless --all."""
+fixed offset per (study, rep) block. fit2.py tsv[...] [--all]
+[--drop=prefix,prefix]; profile/stat arms are dropped unless --all, and
+arms whose label starts with a --drop prefix are dropped."""
 import numpy as np, re, sys
 rows=[]
 allarms = "--all" in sys.argv
+drop = [p for a in sys.argv if a.startswith("--drop=") for p in a[7:].split(",") if p]
 for path in [a for a in sys.argv[1:] if not a.startswith("--")]:
     for line in open(path):
         f=line.rstrip("\n").split("\t")
         if f[0].startswith("r") and "1048576" in f[0] and len(f)>15 and len(f[1])==36:
+            if any(f[0].startswith(p) for p in drop): continue
             if not allarms and re.search(r"rl7\d\w+?[PS]-", f[0]): continue
             m=re.match(r"r(\d)-rl(\d\d)", f[0])
             rows.append((m.group(2)+"r"+m.group(1), f[3], float(f[9]), float(f[15])))

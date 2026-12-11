@@ -240,9 +240,10 @@ because aws-lc-sys does not compile for it.
 
 Open questions:
 
-- Why worker system time rises with aws-lc-rs: answered at 1 MiB in
-  `2026-12-aws-lc-rs-system-time.md` (RINGLINE-75): more runs refused by
-  `ZeroCopyHeld` and sent copying. The 4 MiB rise is not explained.
+- Why worker system time rises with aws-lc-rs: partly explained at 1 MiB
+  in `2026-12-aws-lc-rs-system-time.md` (RINGLINE-75). More runs refused
+  by `ZeroCopyHeld` and sent copying account for about 4-6 of the
+  13-17 µs/req; the rest, and the 4 MiB rise, are not explained.
 - Whether GET p99 rises at 1 MiB (more runs).
 - The long-term Hermit provider (owner).
 - ringline-tls's daily upstream merge will bring rustls 0.23.48's
