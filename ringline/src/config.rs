@@ -578,7 +578,7 @@ impl Default for Config {
             tls_send_zc_pool_huge_pages: false,
             fixed_buffer_sends: true,
             send_slab_slots: 512,
-            send_admission_order: crate::SendAdmissionOrder::Budget { slots: 32 },
+            send_admission_order: crate::SendAdmissionOrder::default(),
             flush_interval_us: 100,
             tick_timeout_us: 10_000,
             tls: None,

@@ -1,0 +1,7 @@
+ring notif_ms=7.31[7.04-9.36] op_ms=2.88[2.78-2.95] zc_held_at_check=626[599-729] zc_runs_per_s=7.51e+03[7.4e+03-7.61e+03]
+ringb notif_ms=8.13[6.58-9.39] op_ms=2.84[2.81-2.94] zc_held_at_check=663[581-724] zc_runs_per_s=7.48e+03[7.35e+03-7.56e+03]
+awslc notif_ms=10.2[8.52-11.8] op_ms=2.57[2.54-2.65] zc_held_at_check=792[716-848] zc_runs_per_s=7.72e+03[7.38e+03-7.97e+03]
+ringP notif_ms=7.85[6.7-8.99] op_ms=2.9[2.84-2.95] zc_held_at_check=645[580-710] zc_runs_per_s=7.42e+03[7.41e+03-7.44e+03]
+awslcP notif_ms=9.78[8.53-11] op_ms=2.64[2.58-2.7] zc_held_at_check=761[702-820] zc_runs_per_s=7.64e+03[7.51e+03-7.76e+03]
+ringS notif_ms=6.63[6.3-6.97] op_ms=2.95[2.93-2.96] zc_held_at_check=587[569-605] zc_runs_per_s=7.56e+03[7.55e+03-7.57e+03]
+awslcS notif_ms=9.99[9.86-10.1] op_ms=2.59[2.57-2.62] zc_held_at_check=783[777-789] zc_runs_per_s=7.75e+03[7.71e+03-7.79e+03]
