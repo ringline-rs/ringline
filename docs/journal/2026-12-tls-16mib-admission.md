@@ -659,8 +659,10 @@ its assertion: with the fix removed the batch resolved on its first poll,
 and the test's later `.await` panicked with "polled after completion" in
 the handler. a099b468 keeps the first poll's result, so the mutation fails
 at `assert!(batch_waited)`; re-run on a099b468:
-`01a26245-c14d-71e7-0f9b-7c57757ce520`. `fwd_split_only` stays green, as
-in the third review.
+`01a26245-c14d-71e7-0f9b-7c57757ce520`, in which every gate passes, the
+eleven mutations exit 101, and `guard_batch_behind` fails at
+`assert!(batch_waited)`. `fwd_split_only` stays green in both runs, as in
+the third review.
 
 ### A/B prediction (written before the arms run)
 
