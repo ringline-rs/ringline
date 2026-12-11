@@ -297,9 +297,10 @@ level, and its req/s gains depend on idle IRQ CPUs. What would change it is
 a rack run that separates pool registration from the hardware: c32 against
 c128 at 4 MiB on a rack guest where the fixed-buffer probe passes. If c128
 is level or cheaper in worker time there, the cap could be 128 when
-fixed-buffer sends are active. Making a refused long run cost no more than
-a refused short one (RINGLINE-71's batch-b shrink never fired at c128) would
-remove the rack's loss at any registration.
+fixed-buffer sends are active. RINGLINE-78 is that run. Making a refused
+long run cost no more than a refused short one (RINGLINE-71's batch-b
+shrink never fired at c128) would remove the rack's loss at any
+registration.
 
 A change of default, or a `ConfigBuilder` setting replacing
 `RINGLINE_EXP_RUN_CAP`, goes in a later PR. The experiment build stays on
