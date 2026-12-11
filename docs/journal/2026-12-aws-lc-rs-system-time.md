@@ -3,9 +3,11 @@
 - **Status:** closed, partly explained. The rise replicates (+13.0 µs/req
   by rezolus, +16.8 by the threads' `/proc` stime, unprofiled cells, 4 runs
   a side; floor +0.4). More runs refused by `ZeroCopyHeld` and sent copying
-  account for about 4-6 µs/req of it: about 95 µs of kernel time net per
-  refused run (profile) times 0.062 more copied runs per request. The rest,
-  about 7-13 µs/req, is not attributed to a kernel path. A regression that
+  account for about 3-6 µs/req of it. The 95 µs of kernel time net per
+  refused run derived from the profile's per-run costs, times 0.062 more
+  copied runs per request, gives 6; pair 1's direct net (+4.4 µs/req at
+  0.090 more copied runs, 49 µs per run) scaled to 0.062 gives 3. The rest,
+  about 7-14 µs/req, is not attributed to a kernel path. A regression that
   gives refusals most of the rise rests on one arm. Why zero-copy slots
   wait longer for notification with aws-lc-rs is open.
 - **Span:** Dec 2026 · RINGLINE-75 · branch `task/ringline-75-*` ·
@@ -165,7 +167,8 @@ Pair 1 is ringP r0 against awslcP r0, pair 2 ringP r1 against awslcP r1
   and a zero-copy run about 64 µs in `io_sendmsg_zc` (115 µs/req over 1.79
   runs/req), so a refusal adds about 95 µs net. At the unprofiled cells'
   difference of 0.062 copied runs per request that is about 6 µs/req; in
-  pair 1, at 0.090, about 8.6, against the +4.4 seen directly. The profile
+  pair 1, at 0.090, about 8.6, against the +4.4 seen directly (49 µs net
+  per run). The profile
   shows no other path that rises with copied runs.
 - `io_recv` is 2.0-2.2 µs/req higher with aws-lc-rs in both pairs, whatever
   the copied runs; receives per request are equal (below). It is the one
@@ -173,13 +176,14 @@ Pair 1 is ringP r0 against awslcP r0, pair 2 ringP r1 against awslcP r1
   establish it.
 - `tcp_write_xmit` from the workers' own context falls 1.4-4.5 µs/req with
   aws-lc-rs, and bpftrace counts fewer skbs transmitted from the server's
-  context (4.53-4.57 against 5.48-5.60 per request, two counter runs a side), so more
-  of the transmission happens elsewhere (softirq on the NIC queue CPUs,
-  which is not worker system time).
+  context (4.53-4.57 against 5.48-5.60 per request, two counter runs a side), which
+  suggests that more of the transmission happens elsewhere, presumably in
+  softirq on the NIC queue CPUs, which is not worker system time. Where it
+  moved was not measured.
 - User side, both pairs pooled: libc samples (memcpy, unresolved in the
-  guest) fall 143 µs/req and `_aesni_ctr32_ghash_6x` rises 72 µs/req: the
-  seal now takes the first read of the reply data that memcpy used to
-  take.
+  guest) fall 143 µs/req and `_aesni_ctr32_ghash_6x` rises 72 µs/req. Inferred from those
+  two totals, since libc is unresolved: the seal now takes the first read
+  of the reply data that memcpy used to take.
 - Profiling changed throughput by under 2% (4,152 and 4,384 req/s against
   4,207 and 4,467 unprofiled).
 - The profiled cells do not show the rise. By rezolus, aws-lc-rs is 6.0
@@ -245,11 +249,11 @@ request on both.
 | 3. `getrandom` or other syscalls | Refuted: no syscall other than `io_uring_enter` above 0.004 per request on either provider. |
 | 4. More copied runs | Refuted as the main cause by the stated test, and a contributor. The test was the copy-path difference: under 9 µs/req refutes "main cause", under 1 refutes "contributor". `_copy_from_iter` rose 2.8 µs/req in the pooled profile and 5.7 in pair 1. The copied-send path as a whole (`io_sendmsg`: the copy, page allocation and zeroing) costs about 160 µs gross and 95 µs net per run, about 6 µs/req at the cells' 0.062 more copied runs per request. Copied runs per request again 0.07 against 0.007 (cell medians). |
 | 5. More context switches or wakeups | Refuted on the counts: enters, context switches and wakeups per request are equal to two or three figures. No floor for the counter cells, as for 1. |
-| 6. A different skb shape | Not supported. skbs transmitted from the server's context went the opposite way to the prediction (4.53-4.57 against 5.48-5.60 per request), and worker `tcp_write_xmit` time fell (-1.4 to -4.5 µs/req). io_uring's internal poll arms doubled as predicted (0.36-0.39 against 0.17-0.19 per request), but io_uring poll functions (`io_arm_apoll` and its callees) differ by under 0.2 µs/req; I did not establish what the extra arms are. `tcp_sendmsg` calls and POLL_ADD requests are equal. No floor for the counter cells, as for 1. |
+| 6. A different skb shape | Not supported. skbs transmitted from the server's context went the opposite way to the prediction (4.53-4.57 against 5.48-5.60 per request), and worker `tcp_write_xmit` time fell (-1.4 to -4.5 µs/req). io_uring's internal poll arms doubled as predicted (0.36-0.39 against 0.17-0.19 per request), but io_uring's poll function (`io_arm_apoll`, inclusive) differs by +0.42 and -0.11 µs/req in the two pairs; I did not establish what the extra arms are. `tcp_sendmsg` calls and POLL_ADD requests are equal. No floor for the counter cells, as for 1. |
 | 7. Accounting or per-cycle effect | Refuted for pair 1's difference by the stated test: over half of it lies in the copied-send path, which the copied-run count explains. Not tested for the unprofiled cells' rise, which has no profile: in the profiled cells the three instruments give -6.0 (rezolus), +3.7 (profile) and +6.4 (`/proc`) µs/req, and per run they disagree by up to 24 µs/req. |
 
 My guess before measuring was 4 and 6 together at 8-15 µs/req. 4
-contributes about 4-6 µs/req, 6 contributes nothing measurable, and the
+contributes about 3-6 µs/req, 6 contributes nothing measurable, and the
 rest of the rise has no attributed mechanism.
 
 ## Why aws-lc-rs is refused more often
@@ -260,12 +264,16 @@ already hold half the 2048-slot pool: in awslcP rep 0 the counter line's
 From the code, not measured: a run is admitted only while the slots held
 plus the run's own stay at or under half the pool
 (`(slab.zc_slots() + run_slots) * 2 <= pool.slot_count()`,
-`ringline/src/backend/uring/driver.rs` at d674a7f0, the binary's commit).
+`ringline/src/backend/uring/driver.rs` at d674a7f0, the binary's commit,
+on the RINGLINE-71 experiment branch; main 746a155e has the same rule at
+line 4164).
 A total of exactly 1024 per refusal means every refusal found 1024 slots
 held, so no run of any length could be admitted. This holds in all 20
 arms. Zero-copy runs hold their slots until the kernel's last
-notification for them, so the slots held are about the push rate times
-the time to notification. When the kernel posts that notification
+notification for them, so the slots held scale with the push rate times
+the time to notification. The product predicts the ratio between providers
+(1.43 against 1.27 measured); assuming 32-slot runs, its absolute value is
+20-30% below the slots held that were measured. When the kernel posts that notification
 relative to the peer's acknowledgement was not measured here. The counter
 line has both over cachecannon's window (`holdtime.py`,
 `holdtime-rl75.txt`, medians of the unprofiled cells):
@@ -308,7 +316,7 @@ pages, against about 64 µs for the zero-copy send it replaces. The limit
 and the copying fallback are ringline's. With aws-lc-rs the limit is
 reached more often because slots wait longer for notification, for a
 reason not known. At the measured 95 µs net per run this accounts for
-about 4-6 µs/req of the 13-17 µs/req rise at 1 MiB. Nothing in this
+about 3-6 µs/req of the 13-17 µs/req rise at 1 MiB. Nothing in this
 entry's data points to a per-record syscall, fault or allocation that
 ringline's use of aws-lc-rs adds.
 
@@ -344,7 +352,7 @@ cachecannon's window.
 Why this one: in these arms copied runs and the provider move together,
 so neither the regression nor the profiles separate a refusal cost from a
 provider effect, and the part of the rise this entry does not attribute
-(7-13 µs/req at 1 MiB, most of the 110 µs/req at 4 MiB) has no profile.
+(7-14 µs/req at 1 MiB, most of the 110 µs/req at 4 MiB) has no profile.
 With refusals near zero for both providers, the 4096-slot arms measure
 the provider effect alone and their profiles attribute it. The `ss`
 capture tests whether the longer notification wait is a longer wait for
@@ -353,10 +361,14 @@ something on the server.
 
 Prediction, from the measured per-run cost: at 4096 slots copied runs per
 request fall below 0.01 for both providers. aws-lc-rs's worker system
-time falls by about 6 µs/req against its 2048-slot arms, and ring's by
-under 1. aws-lc-rs then stays 7-11 µs/req above ring at 1 MiB. A fall of
+time falls by about 3-6 µs/req against its 2048-slot arms, and ring's by
+under 1. aws-lc-rs then stays 7-14 µs/req above ring at 1 MiB. A fall of
 12 µs/req or more, to within the floor of ring, would support the
-regression's 190 µs per run over the profile's 95. At 4 MiB the copied
+regression's 190 µs per run over the profile's 95. A fall under 1 µs/req
+with copied runs below 0.01 would refute the refusal account. With 4 runs
+a side the standard error of such a difference is about 4 µs/req (fit2's
+provider term is ±3.4-4.6), so the follow-up needs 8 runs a side, and even
+then a fall between 6 and 12 µs/req decides nothing. At 4 MiB the copied
 runs did not differ by provider in RINGLINE-73 (0.91 against 0.93), so
 the pool size should not change the provider difference there. Cost:
 2048 more slots of 16448 bytes per worker, 32 MiB per worker.
@@ -380,7 +392,7 @@ configuration. Either way it is outside ringline.
 - Copied runs vary 5x between runs of the same cell (0.024-0.129 for
   aws-lc-rs), so any metric that depends on them needs the copied runs
   reported beside it.
-- Open: what makes up the 7-13 µs/req not attributed at 1 MiB; why the
+- Open: what makes up the 7-14 µs/req not attributed at 1 MiB; why the
   time to notification is 25-40% longer with aws-lc-rs; what io_uring's
   extra internal poll arms are; whether the 2 µs/req `io_recv` rise is
   real; the 4 MiB rise (+110 µs/req with copied runs unchanged), which

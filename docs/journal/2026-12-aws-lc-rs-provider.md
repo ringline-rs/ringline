@@ -242,7 +242,7 @@ Open questions:
 
 - Why worker system time rises with aws-lc-rs: partly explained at 1 MiB
   in `2026-12-aws-lc-rs-system-time.md` (RINGLINE-75). More runs refused
-  by `ZeroCopyHeld` and sent copying account for about 4-6 of the
+  by `ZeroCopyHeld` and sent copying account for about 3-6 of the
   13-17 µs/req; the rest, and the 4 MiB rise, are not explained.
 - Whether GET p99 rises at 1 MiB (more runs).
 - The long-term Hermit provider (owner).
