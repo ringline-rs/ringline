@@ -174,21 +174,17 @@ link() { # arm, toolchain, features, extra cflags, extra rustflags
   fi
   return $rc
 }
+# Round 6 (01a266ae-d929-718e-d9fc-8a3f745adf8c), with the source-built
+# kernel: libc alone failed on the pthread functions and on sys_mlock,
+# sys_mlockall, sys_munlock, sys_munlockall (newlib's mman wrappers; the
+# kernel's `mman` feature); libpthread.a also needed sys_clone, sys_getprio,
+# sys_setprio and sys_recmutex_* (the kernel's `newlib` feature).
 if [ "$STAGES" = all ] || [ "$STAGES" = relink ]; then
-  # Round 2 (with the prebuilt kernel on the path) failed on 11 pthread symbols.
-  link libc $NIGHTLY libc ""
-  link shim-urandom $NIGHTLY libc,shim-pthread ""
-  link shim-getentropy $NIGHTLY libc,shim-pthread "-DOPENSSL_WASM"
+  link shim-getentropy $NIGHTLY libc,mman,shim-pthread "-DOPENSSL_WASM"
+  link pte-getentropy $NIGHTLY libc,mman,newlib "-DOPENSSL_WASM" "-C link-arg=-lpthread"
+  link shim-urandom $NIGHTLY libc,mman,shim-pthread ""
   # Not a production setting: AWS-LC without locks.
-  link nothreads-getentropy $NIGHTLY libc "-DOPENSSL_WASM -DOPENSSL_NO_THREADS_CORRUPT_MEMORY_AND_LEAK_SECRETS_IF_THREADED"
-fi
-# The toolchain also ships libpthread.a (pthreads-embedded), which defines
-# all 12 pthread functions AWS-LC calls and needs only kernel sys_* calls;
-# sys_clone, sys_getprio and sys_setprio are behind the kernel's newlib
-# feature (read from the kernel source, not measured).
-if [ "$STAGES" = all ] || [ "$STAGES" = pte ] || [ "$STAGES" = relink ]; then
-  link pte-getentropy $NIGHTLY libc "-DOPENSSL_WASM" "-C link-arg=-lpthread"
-  link pte-newlib-getentropy $NIGHTLY libc,newlib "-DOPENSSL_WASM" "-C link-arg=-lpthread"
+  link nothreads-getentropy $NIGHTLY libc,mman "-DOPENSSL_WASM -DOPENSSL_NO_THREADS_CORRUPT_MEMORY_AND_LEAK_SECRETS_IF_THREADED"
 fi
 
 # ---------------------------------------------------------------- Q3 inputs

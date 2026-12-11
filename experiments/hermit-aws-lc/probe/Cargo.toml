@@ -16,6 +16,9 @@ libc = ["hermit/libc"]
 # The 12 pthread functions AWS-LC needs, in Rust (src/pthread_shim.rs).
 shim-pthread = []
 newlib = ["hermit/newlib"]
+# newlib's libc.a references sys_mlock, sys_mlockall, sys_munlock and
+# sys_munlockall, which the kernel defines only with `mman` (round 6).
+mman = ["hermit/mman"]
 
 [dependencies]
 rustls = { version = "=0.23.46", default-features = false, features = ["std", "aws_lc_rs", "prefer-post-quantum", "tls12"] }
