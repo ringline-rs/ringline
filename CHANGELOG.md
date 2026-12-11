@@ -40,7 +40,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   slots came from; a slot sent alone is always copied. Default 0, off. A
   zero-copy run holds its slots until the kernel's notification, after the
   peer has acknowledged the bytes, so more of the pool is in use at once. Unix-domain connections, connections at
-  `zero_copy_hold_cap`, and runs that `tls_send_zc_pool_limit` refuses
+  `zero_copy_hold_cap`, and runs the half-pool rule refuses
   keep the copying send.
   `ringline/ring` `op=tls_send_zc` counts the runs. No effect on mio.
 
@@ -66,23 +66,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   takes `--tls-send-zc-registered on|off` and
   `--tls-send-zc-pool-pages base|huge`, and prints ringline's `info` and
   `warn` log lines to stderr.
-
-- `ConfigBuilder::tls_send_zc_pool_limit(TlsSendZcPoolLimit)` chooses what
-  keeps the TLS zero-copy runs of `tls_send_zc_threshold` to half the send
-  pool. `ZeroCopyHeld`, the default, copies a run only when the slots held
-  by zero-copy runs, the run's own included, would exceed half the pool, so
-  ciphertext queued behind a connection's send does not turn zero-copy
-  off. `PoolUsed` copies a run while fewer than half the pool's slots are
-  free, whatever holds them. On EC2 (c8gn.8xlarge, Linux 7.3.4 patched
-  for the huge-page socket memory charge, 4 MiB TLS replies, 32 connections a worker, 2048 slots, 4 repetitions a cell),
-  `PoolUsed` sent 0.75-0.86 runs per request zero-copy and `ZeroCopyHeld`
-  7.2, with 12.9% fewer cycles per request, 14.8% more requests per second
-  and a 14.9% lower GET p99; at 1 MiB the two were within the spread
-  between repetitions. The `ringline/tls_zc_pool`
-  counters record the runs checked and refused and the slots in use at
-  each. No effect on mio. bench-server takes
-  `--tls-send-zc-pool-limit pool-used|zero-copy-held` and
-  `--send-pool-slots N`.
+- The TLS zero-copy runs of `tls_send_zc_threshold` are kept to half the
+  send pool: a run goes out copying when the slots held by zero-copy runs,
+  the run's own included, would exceed half the pool, so ciphertext queued
+  behind a connection's send does not turn zero-copy off. No effect on
+  mio. On EC2 (c8gn.8xlarge, Linux 7.3.4 patched for the huge-page socket
+  memory charge, 4 MiB TLS replies, 32 connections a worker, 2048 slots, 4
+  repetitions a cell) it sent 7.2 runs per request zero-copy, and
+  zero-copy runs held about 450 slots at a check. The
+  `ringline/tls_zc_pool` counters record the runs checked and refused and
+  the slots held at each. bench-server takes `--send-pool-slots N`.
 
 - On Linux, `RinglineBuilder::bind_unix_abstract(name)` adds a Unix-domain
   listener bound to an abstract name, and `connect_unix_abstract(name)`
