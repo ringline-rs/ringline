@@ -1,26 +1,29 @@
 # TLS coalesced-run cap: the default, 32 against 128, after RINGLINE-72
 
 - **Status:** closed. Keep the default cap at 32. Cap 128 cut 4 MiB
-  req/s by 4-5% on the rack (worker-bound, zero-copy from plain iovecs)
-  and raised it by 11% on EC2 at 2048 slots (registered pool, idle IRQ
-  CPUs); busy time per request is level at 4 MiB on both platforms and
-  about 2% lower at 1 MiB.
+  req/s by 4.1-5.4% on the rack (zero-copy from plain iovecs, 37-45% of
+  c128's runs copied) and raised it by 11% on EC2 at 2048 slots
+  (registered pool, idle IRQ CPUs). The prediction's EC2 clause fired at
+  2048 slots and says the cap depends on the platform; at the default
+  1024-slot pool EC2 shows no worker-cycle saving and 2.0% more busy time
+  per request, which is why the default stays 32. Busy time per request
+  is level at 4 MiB / 2048 slots on both platforms; its median is about
+  2% lower at 1 MiB, resolved on neither platform.
 - **Span:** Dec 2026 · RINGLINE-74 · experiment build 12c2e211 (main
   15737623, 0.7.0-alpha.273, plus RINGLINE-71's run cap 43bcce46) ·
   SystemsLab contexts `01a23e97-0c6d-7088-8562-f507969fc5ec` (cachebench
   arms labelled `rl74`), `01a262f1-18d0-7049-a2a9-f76becce1c81` (io_uring
   gate) · EC2: BAKEOFF-30, brayniac/bakeoff PR #21 (2622dd0),
-  `cachebench/results/ec2-runcap2/` · autobahn doc
-  `experiments/ringline-74-run-cap-default`
+  `cachebench/results/ec2-runcap2/`
 
 ## Goal
 
 ringline merges at most 32 send-pool slots into one send, the coalesced-run
 cap. RINGLINE-71 ([2026-12-tls-coalesced-run-cap.md](2026-12-tls-coalesced-run-cap.md))
-measured cap 128 against 32 on large TLS replies: +1.7% req/s at 1 MiB on
-the rack, up to 12% more worker cycles per request at 4 MiB on the rack
-(`ZeroCopyHeld` refuses a long run whole and a refused run goes out
-copying), and +3.2 to +3.9% req/s at 1 MiB on EC2 in one run per arm. Since
+measured longer caps against 32 on large TLS replies: at cap 128, +1.7%
+req/s at 1 MiB on the rack and +5.1% worker cycles per request at 4 MiB,
+rising to 12-14% at cap 512 (`ZeroCopyHeld` refuses a long run whole and a
+refused run goes out copying); and at cap 128, +3.2 to +3.9% req/s at 1 MiB on EC2 in one run per arm. Since
 then RINGLINE-72 (#1109) admits a large bounded send in pieces, and
 RINGLINE-73 made aws-lc-rs the default provider, with which `ZeroCopyHeld`
 refuses about 10x more runs at 1 MiB (RINGLINE-75). The question: with
@@ -133,27 +136,45 @@ Floors, as the difference of the A-vs-A pair's medians:
 | multiring 4 MiB mrb / mr | -0.4% | +0.4% | +0.1% |
 
 The spread within a cell is larger than the difference between pair
-medians: req/s ranges are 0.4-2.3% of the median for ringline and 0.4-1.5%
-for multiring; the widest is ringline c32b at 1 MiB (4402-4505). GET p99
-varies by up to 2x within a cell for both servers at both sizes.
+medians: req/s ranges are 0.5-2.3% of the median for ringline and 0.4-1.5%
+for multiring; the widest is ringline c32b at 1 MiB (4402-4505). GET p99's
+max/min ratio within a cell is 1.1-2.3x for ringline and at most 1.6x for
+multiring.
+
+Resolution test, used for every comparison in this entry: a difference is
+resolved when it exceeds the A-vs-A floor for that metric and the per-arm
+ranges of the two cells do not overlap. With two cap-32 cells (c32 and
+c32b), a c128 difference that passes against one and fails against the
+other is not resolved.
+
+Worker time and req/s: in 47 of 52 arms, worker user plus system µs/req
+times req/s is 3.99-4.00 s/s, so the 4 worker CPUs were fully busy and
+req/s follows worker time. Five arms read 4.06-4.44 s/s, above what 4 CPUs
+can supply, which I take as a metering artifact: r1 c32 4 MiB/2048 (4.44),
+r1 c128 4 MiB/1024 (4.31), r0 mrb 1 MiB (4.22), r3 c32b 1 MiB (4.19) and
+r3 c128 4 MiB/2048 (4.06). Each sets the top of its cell's busy range in
+the table (6220, 6302, 1374, 1414, 5818); medians are not affected.
 
 c128 against c32 (and against c32b):
 
 - 1 MiB: req/s +1.2% (+0.5%), worker cycles -1.2% (-0.3%), busy -1.9%
-  (-1.9%). Only busy is outside both floors; its c128 range (1356-1361) is
-  below c32's (1370-1398) and inside c32b's (1352-1414). Sends 2.81 to
-  1.00. Copied runs per request rise from 0.053-0.081 to 0.113, and each
-  is about twice as long. GET p99 not resolved.
+  (-1.9%). Worker cycles are resolved against c32 (floor 0.84%, c128
+  3.229-3.270 against 3.275-3.302) and not against c32b. Busy is outside
+  both floors; its c128 range (1356-1361) is below c32's (1370-1398) and
+  inside c32b's (1352-1414). Neither is resolved by the test above. Sends
+  2.81 to 1.00. Copied runs per request rise from 0.053-0.081 to 0.113,
+  and each is about twice as long. GET p99 not resolved.
 - 4 MiB, 2048 slots: req/s -5.4% (-5.0%), worker cycles +5.7% (+5.2%),
-  the arm ranges not overlapping; busy -0.1% (-0.3%). Worker user plus
-  system time rises from 4021 to 4241 µs per request (+5.5%) and IRQ-CPU
-  time falls from 1790 to 1553 µs, so the total is level. Every arm at
-  every cap kept the 4 worker CPUs fully busy (worker µs/req times req/s is
-  4.0 s/s), so req/s follows worker time. The share of runs copied rises
-  from 16% to 37%. GET p99 271-277 to 161 ms.
+  resolved against both; busy -0.1% (-0.3%). Worker user plus system time
+  rises from 4007 to 4239 µs per request (+5.8%) and IRQ-CPU time falls
+  from 1789 to 1553 µs, so the total is level. The share of runs copied
+  rises from 16% to 37%. GET p99 median 271-277 to 161 ms; the c128 range
+  (141-240) overlaps c32's (188-287) and not c32b's (252-308), so it is
+  not resolved.
 - 4 MiB, 1024 slots: req/s -4.1% (-4.5%), worker cycles +4.2% (+4.6%),
-  ranges not overlapping; busy +0.1% (+0.7%). Copied share 33% to 45%.
-  GET p99 225-278 to 130 ms.
+  resolved against both; busy +0.0% (+0.7%). Copied share 33% to 45%.
+  GET p99 median 225-278 to 130 ms; the c128 range (113-256) is below
+  c32's (259-287) and overlaps c32b's (137-277), so it is not resolved.
 
 At c32, the default 1024-slot pool costs 5.8% req/s at 4 MiB against 2048
 slots (940 against 997.5), with twice the copied runs per request (2.65
@@ -161,7 +182,8 @@ against 1.13). That is outside this task's question.
 
 ringline against multiring on the rack: multiring is ahead by 3.7-4.9%
 req/s at 1 MiB (against c128 and c32) and 8.3% at 4 MiB (c32), with
-0.4-2.4% less busy time at 1 MiB and 5.0% at 4 MiB.
+0.4-2.3% less busy time at 1 MiB (mr against c128 and c32) and 4.7% at
+4 MiB (mr against c32).
 This reverses EC2 (below). It compares aws-lc-rs and zero-copy from plain
 iovecs against ring and copying sends, so it says nothing about the
 runtimes.
@@ -172,30 +194,37 @@ runtimes.
   1.00); 4 MiB 2048 slots 8.475 / 3.237 (8.4 / 3.2); 4 MiB 1024 slots
   8.337 / 4.432 (at least 8.2 / 3.2-4.6).
 - 1 (1 MiB): holds. c128's worker cycles are -1.2% against c32 and -0.3%
-  against c32b, inside the predicted -3% to +1% and inside the floor;
-  copied runs per request at c128 (0.113) exceed c32's.
+  against c32b, inside the predicted -3% to +1%; resolved against c32
+  only. Copied runs per request at c128 (0.113) exceed c32's.
 - 2 (4 MiB, 2048 slots): holds. Worker cycles +5.7%, req/s -5.4%.
   RINGLINE-71 measured +5.1% with ring.
-- 3 (4 MiB, 1024 slots): direction holds, magnitude refuted. c128 costs
-  +4.2% worker cycles, beyond the floor, but less than the +5.7% at 2048
-  slots. RINGLINE-72's 64-slot pieces bound c128's runs at about 64 slots
-  (4.16 runs checked per request against 1.80 at 2048 slots), so a refusal
-  copies less.
-- 4 (GET p99 falls at 4 MiB with c128): holds, at both pool sizes.
-- 5 (IRQ cycles fall with c128): holds at 4 MiB (-10% at both pool sizes);
-  at 1 MiB -3.0% against c32 and -1.2% against c32b, inside the cells'
-  ranges.
+- 3 (4 MiB, 1024 slots): the direction holds (c128 costs +4.2% worker
+  cycles, resolved); the predicted magnitude is not supported. The median
+  is below the +5.7% at 2048 slots, but per-rep c128/c32b ratios overlap
+  (4.0-5.5% at 1024 slots against 3.8-6.5% at 2048); against c32 they do
+  not (3.6-4.4% against 4.8-6.5%). Inferred, not measured: RINGLINE-72's
+  64-slot pieces bound c128's runs at about 64 slots (4.16 runs checked
+  per request against 1.80 at 2048 slots), so each refusal copies fewer
+  bytes.
+- 4 (GET p99 falls at 4 MiB with c128): the medians fall at both pool
+  sizes (271-277 to 161 ms; 225-278 to 130 ms); not resolved at either,
+  since at each the c128 range overlaps one of the two cap-32 cells.
+- 5 (IRQ cycles fall with c128): holds at 4 MiB (-10% at 2048 slots, -8
+  to -10% at 1024, resolved). At 1 MiB -3.0% against c32 (ranges
+  1.646-1.662 against 1.681-1.751, resolved) and -1.2% against c32b,
+  inside the 1.8% IRQ floor; not resolved overall.
 - Floors: ringline within 1.5% as predicted (at most 0.9%). multiring's
   floor is at most 0.5%.
 
-Decision rule: c128 does not lower worker cycles beyond the floor at 1 MiB
-and costs 4-6% at 4 MiB at both pool sizes, so the rule gives 32.
+Decision rule: c128 lowers worker cycles at 1 MiB against c32 but not
+against c32b, and costs 4.2-5.7% at 4 MiB at both pool sizes, beyond the
+floor. The second condition fails on its own, so the rule gives 32.
 
 Against RINGLINE-71 (ring): c32 is faster with aws-lc-rs (4 MiB 997.5
 against 959.5 req/s; 1 MiB 4450 against 4208), and copies more runs at
-1 MiB (0.053-0.081 against 0.014-0.019 per request, as RINGLINE-75
-measured). The cap's effect is about the same: +5.7% worker cycles at
-4 MiB (ring +5.1%), -1.2% at 1 MiB (ring -1.6%).
+1 MiB (0.053-0.081 against RINGLINE-71's 0.014-0.019 per request). The
+cap's effect is about the same: +5.7% worker cycles at 4 MiB (ring +5.1%),
+-1.2% at 1 MiB (ring -1.6%).
 
 ## Results: EC2 (BAKEOFF-30)
 
@@ -225,12 +254,15 @@ brackets; refused is `zcpool_refused` per request and per check.
 | 4 MiB 1024 c128 | 2673 [2651-2685] | 4.163 | 1.633 | 1928.5 | 3.94 | 0.97-1.02 (0.26) | 30.9 |
 
 - 1 MiB: c128 against c32 is +6.1% req/s and -5.7% worker cycles, both
-  resolved; busy -2.2%, the arm ranges not overlapping.
+  resolved; busy -2.2%, not resolved: the c128 range (440.1-456.1 µs) is
+  below c32's (456.5-460.5) and overlaps c32b's (453.9-476.0).
 - 4 MiB, 2048 slots: +11.0% req/s and -10.0% worker cycles, resolved;
   IRQ cycles +30%; busy -0.5%. The worker time saved (145 µs/req)
   reappears on the IRQ CPUs (136 µs/req). GET p99 33.0 to 21.6 ms.
-- 4 MiB, 1024 slots: nothing resolved (req/s +0.9%, worker cycles -0.9%,
-  busy +2.0%); GET p99 35.9 to 30.9 ms.
+- 4 MiB, 1024 slots: req/s +0.9% and worker cycles -0.9%, not resolved.
+  Busy +2.0%, resolved (c128 1919.6-1939.7 µs against c32 1875.4-1906.0
+  and c32b 1874.5-1899.5; floor 0.3%); total cycles +2.0%. GET p99 35.9 to
+  30.9 ms.
 - Floors: ringline c32b/c32 within 0.8% on req/s, worker cycles and busy
   (1.8% on total cycles at 1 MiB); multiring mrb/mr within 0.4%.
 - ringline against multiring: +19 to +32% req/s and -14 to -17% busy.
@@ -241,7 +273,9 @@ brackets; refused is `zcpool_refused` per request and per check.
 BAKEOFF-29 (bakeoff PR #20) found that req/s gained by moving work onto
 dedicated, idle IRQ CPUs disappears when the interrupts share the worker
 cores, and that busy µs/req is the figure that carries across placements.
-The EC2 req/s gains above hold only with idle IRQ CPUs.
+The run cap was not run with shared IRQ placement. That the EC2 req/s
+gains above would not survive it is inferred from BAKEOFF-29, not
+measured.
 
 ### Scored against the EC2 prediction
 
@@ -252,6 +286,13 @@ The EC2 req/s gains above hold only with idle IRQ CPUs.
 - The stated mechanism is refuted: refusals were predicted under 0.1% of
   runs, and c128 at 4 MiB had 5.6-6.6% of checks refused at 2048 slots and
   26% at 1024 slots (c32 12%). Worker cycles fell anyway at 2048 slots.
+- The clause on the platforms differing fired at 2048 slots: EC2 shows
+  c128 cheaper in worker cycles at both sizes (-5.7%, -10.0%, resolved)
+  while the rack shows it dearer at 4 MiB (+5.7%), and runs are refused
+  far more often on the rack (37% of c128's runs at 4 MiB against 6%).
+  By the clause, the recommendation becomes "depends on the platform".
+  At 1024 slots, ringline's default pool, EC2 shows no worker-cycle
+  saving at 4 MiB, so the clause's condition does not hold there.
 
 ## Where the two platforms differ
 
@@ -261,14 +302,16 @@ but in opposite directions at 4 MiB:
 
 - EC2, 2048 slots: 145 µs/req leaves the workers and 136 µs/req appears on
   the IRQ CPUs.
-- Rack, 2048 slots: 220 µs/req appears on the workers and 237 µs/req
+- Rack, 2048 slots: 232 µs/req appears on the workers and 236 µs/req
   leaves the IRQ CPUs.
 
 The rack copies 37% of c128's runs at 4 MiB against 6% on EC2. A copied
-run's bytes are copied by the worker in `sendmsg`; this accounts for the
-direction of the rack's worker increase (RINGLINE-71's fit: about 4.3 M
-cycles to copy a whole 4 MiB reply). Why the IRQ CPUs' time falls on the
-rack and rises on EC2 was not measured. The platforms differ in pool
+run's bytes are copied by the worker in `sendmsg`. The rack's worker
+increase is consistent with that (RINGLINE-71's fit: about 4.3 M cycles to
+copy a whole 4 MiB reply): worker system time rises from 1064 to 1292
+µs/req at 2048 slots while user time is flat (2956 against 2948). It was
+not profiled here. Why the IRQ CPUs' time falls on the rack and rises on
+EC2 was not measured. The platforms differ in pool
 registration (plain iovecs on 7.1, where the fixed-buffer probe fails,
 against the registered pool on 7.3.4), kernel, hardware and NIC, and this
 data does not separate them.
@@ -277,27 +320,36 @@ data does not separate them.
 
 Keep the default coalesced-run cap at 32.
 
-- The rule committed before the runs gives 32: on the rack c128 costs
-  4.2-5.7% worker cycles per request at 4 MiB at both pool sizes, beyond a
-  floor of at most 0.9%, and does not lower them beyond the floor at 1 MiB.
-- On busy µs/req, the figure that carries across IRQ placements, c128 is
-  level with c32 at 4 MiB on both platforms (rack -0.1% and +0.1%; EC2
-  -0.5%, and +2.0% unresolved at 1024 slots) and about 2% lower at 1 MiB
-  on both (rack -1.9%, EC2 -2.2%). It lowers 4 MiB GET p99 on both (rack
-  271-277 to 161 ms and 225-278 to 130 ms; EC2 33.0 to 21.6 ms and 35.9 to
-  30.9 ms). These favour 128.
-- Against that, on a worker-bound host with separate IRQ CPUs and a pool
-  that refuses long runs (the rack), c128 loses 4-5% req/s at 4 MiB,
-  more than the 2% busy saving at 1 MiB. That loss would arrive with no
-  configuration change on such a host. I weighed it above the p99 gain;
-  that weighting is a judgement, not a measurement.
+- The rack part of the rule committed before the runs gives 32: on the
+  rack c128 costs 4.2-5.7% worker cycles per request at 4 MiB at both pool
+  sizes, beyond a floor of at most 0.9%.
+- The rule's EC2 clause fired at 2048 slots (EC2 cheaper at both sizes,
+  rack dearer at 4 MiB) and, as written, changes the recommendation to
+  "depends on the platform". I keep 32 anyway, for two reasons. At the
+  default 1024-slot pool, EC2 shows no worker-cycle saving at 4 MiB and
+  2.0% more busy time per request (resolved). And busy µs/req is level or
+  worse with c128 at 4 MiB on both platforms (rack -0.1% at 2048 slots and
+  +0.0% at 1024; EC2 -0.5% and +2.0%). Busy µs/req as the basis was
+  adopted after the prediction was committed, from BAKEOFF-29; the
+  prediction's rule is written in worker cycles.
+- c128 lowers the median busy µs/req at 1 MiB by about 2% on both
+  platforms (rack -1.9%, EC2 -2.2%); on both it passes the resolution
+  test against c32 and not against c32b. It lowers 4 MiB GET p99 on both
+  (rack medians 271-277 to 161 ms and 225-278 to 130 ms, not resolved; EC2
+  means 33.0 to 21.6 ms and 35.9 to 30.9 ms). These favour 128, weakly
+  where unresolved.
+- Against that, on a host whose pool refuses long runs (the rack, 37-45%
+  of c128's runs copied at 4 MiB), c128 loses 4.1-5.4% req/s at 4 MiB,
+  more than the unresolved 2% busy saving at 1 MiB. That loss would arrive with no
+  configuration change on such a host. I weighed it above the 1 MiB
+  saving and the p99 medians. That weighting is my judgement.
 
-Could the EC2 runs change this? They did not: EC2's busy time at 4 MiB is
-level, and its req/s gains depend on idle IRQ CPUs. What would change it is
-a rack run that separates pool registration from the hardware: c32 against
-c128 at 4 MiB on a rack guest where the fixed-buffer probe passes. If c128
-is level or cheaper in worker time there, the cap could be 128 when
-fixed-buffer sends are active. RINGLINE-78 is that run. Making a refused
+The platform-dependent option the EC2 clause points to is a cap chosen with
+the pool's registration. RINGLINE-78 tests it: c32 against c128 at 4 MiB on
+a rack guest where the fixed-buffer probe passes, which separates pool
+registration from the hardware. If c128 is level or cheaper in worker time
+and busy time there, the cap could be 128 when fixed-buffer sends are
+active. Making a refused
 long run cost no more than a refused short one (RINGLINE-71's batch-b
 shrink never fired at c128) would remove the rack's loss at any
 registration.

@@ -280,9 +280,10 @@ submission.
   changes how often a long run is refused (RINGLINE-74).
   RINGLINE-74 ([2026-12-tls-run-cap-default.md](2026-12-tls-run-cap-default.md))
   ran it with aws-lc-rs and kept the default at 32: on the rack cap 128
-  still costs 4-6% worker cycles at 4 MiB at both pool sizes; on EC2 it
-  saves 10% worker cycles at 4 MiB with 2048 slots, moved onto idle IRQ
-  CPUs, with busy time level on both platforms.
+  still costs 4.2-5.7% worker cycles at 4 MiB at both pool sizes; on EC2
+  it saves 10% worker cycles at 4 MiB with 2048 slots, moved onto idle IRQ
+  CPUs with busy time level, and at the default 1024 slots saves none and
+  costs 2.0% more busy time.
 - The append-segment send-pool redesign is dropped: most transmission runs
   inside `tcp_sendmsg` for both servers (BAKEOFF-24). RINGLINE-72 admits
   large sends in pieces within the existing pool; RINGLINE-74 is the cap
