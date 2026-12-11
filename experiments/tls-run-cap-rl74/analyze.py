@@ -8,8 +8,8 @@ line, so their zero-copy columns are 0).
 For each arm, over cachecannon's sample window (rack/report.py's window):
 req/s and GET p99 (cachecannon); from the server guest's rezolus recording,
 cycles per request on the worker CPUs (setup.log `mask=`) and on the NIC
-queue IRQ CPUs, worker user and system CPU microseconds per request
-(`cpu_usage`, ns/s), `tcp_packets{direction=transmit}` (tcp_sendmsg calls)
+queue IRQ CPUs, worker and IRQ-CPU user and system CPU microseconds per request
+(`cpu_usage`, ns/s) and their sum (busy), `tcp_packets{direction=transmit}` (tcp_sendmsg calls)
 and `syscall{op=event}` (io_uring_enter) per request; from the server's
 counter line, TLS zero-copy runs, ZeroCopyHeld checks and refusals per
 request. Prints one TSV row per arm, then per-cell medians with the
@@ -77,6 +77,11 @@ def arm_row(label, exp):
     for state in ("user", "system"):
         ns = sum(v for k, v in use.items() if dict(k)["state"] == state and int(dict(k)["id"]) in mask)
         row[f"w_{state}_us"] = ns / rps / 1e3
+        ns = sum(v for k, v in use.items() if dict(k)["state"] == state and int(dict(k)["id"]) in irq)
+        row[f"irq_{state}_us"] = ns / rps / 1e3
+    # Busy: user + system on the worker and NIC-queue IRQ CPUs (bakeoff's
+    # percpu.py definition, so it compares with BAKEOFF-30's "busy").
+    row["busy_us"] = row["w_user_us"] + row["w_system_us"] + row["irq_user_us"] + row["irq_system_us"]
     tcp = series(rez, "sum by (direction) (rate(tcp_packets[1s]))", t0, t1)
     row["sends"] = tcp.get((("direction", "transmit"),), 0) / rps
     sc = series(rez, "sum by (op) (rate(syscall[1s]))", t0, t1)
@@ -90,7 +95,7 @@ def arm_row(label, exp):
     return row
 
 
-COLS = ["rps", "get_p99", "w_Mcyc", "irq_Mcyc", "w_user_us", "w_system_us", "sends", "enter",
+COLS = ["rps", "get_p99", "w_Mcyc", "irq_Mcyc", "busy_us", "w_user_us", "w_system_us", "irq_user_us", "irq_system_us", "sends", "enter",
         "zc_runs", "zc_checked", "zc_refused", "copied_runs", "shrunk", "w_GHz"]
 rows = []
 for line in open(sys.argv[2]):
