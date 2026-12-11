@@ -31,20 +31,22 @@ rustup toolchain install $NIGHTLY --profile minimal --component rust-src >/dev/n
 rustup run $NIGHTLY rustc -V
 
 # ---------------------------------------------------------------- S1 toolchain
-python3 -I "$B/fetch_image.py" hermit-os/hermit-gcc latest /home/anvil/hgcc 2>&1 | tee "$OUT/fetch.txt"
+python3 -I "$B/fetch_image.py" hermit-os/hermit-gcc x86_64 /home/anvil/hgcc 2>&1 | tee "$OUT/fetch.txt"
 GCC=$(find /home/anvil/hgcc -path '*/bin/x86_64-hermit-gcc' | head -1)
 say "gcc=$GCC"
 if [ -z "$GCC" ]; then
   say "no x86_64-hermit-gcc in the image"; find /home/anvil/hgcc -maxdepth 3 | head -50
 fi
 H=$(dirname "$(dirname "$GCC")")
+# The image sets LD_LIBRARY_PATH=/opt/hermit/lib for its gcc.
+export LD_LIBRARY_PATH=$H/lib
 ls "$H" "$H"/bin | head -60
 # The image's gcc may need shared libraries the guest lacks.
 CC1=$("$GCC" -print-prog-name=cc1 2>/dev/null)
 ldd "$CC1" 2>&1 | tee "$OUT/cc1-ldd.txt"
 if ldd "$CC1" | grep -q 'not found'; then
   sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq libmpc3 libmpfr6 libgmp10 libisl23 libzstd1 >/dev/null 2>&1
-  ldd "$CC1" | grep 'not found' && export LD_LIBRARY_PATH=/home/anvil/hgcc/usr/lib/x86_64-linux-gnu:/home/anvil/hgcc/lib/x86_64-linux-gnu
+  ldd "$CC1" | grep 'not found' && export LD_LIBRARY_PATH=$H/lib:/home/anvil/hgcc/usr/lib/x86_64-linux-gnu:/home/anvil/hgcc/lib/x86_64-linux-gnu
 fi
 "$GCC" --version | head -1
 "$GCC" -dM -E - </dev/null | grep -i -E 'hermit|__linux|__unix|__ELF' | tee "$OUT/gcc-macros.txt"
@@ -64,6 +66,10 @@ done
 nm -u "$LIBC" 2>/dev/null | awk '{print $NF}' | sort -u | comm -23 - "$OUT/libc-defined.txt" > "$OUT/libc-undef.txt"
 say "libc.a leaves $(wc -l < "$OUT/libc-undef.txt") undefined (what the kernel must supply):"
 tr '\n' ' ' < "$OUT/libc-undef.txt" | head -c 4000; echo
+KLIB=$(find "$H" -name libhermit.a | head -1)
+nm -g --defined-only "$KLIB" 2>/dev/null | awk 'NF==3 {print $3}' | sort -u > "$OUT/kernel-defined.txt"
+say "image libhermit.a ($KLIB) defines $(wc -l < "$OUT/kernel-defined.txt") symbols"
+say "libc.a undefined that the image kernel does not define: $(comm -23 "$OUT/libc-undef.txt" "$OUT/kernel-defined.txt" | tr '\n' ' ' | head -c 3000)"
 
 # ---------------------------------------------------------------- probe source
 gen() { "$B/gen_certs.sh" "$1/certs" >/dev/null 2>&1; }
@@ -103,6 +109,7 @@ compile() { # arm, env...
     comm -23 "$OUT/awslc-undef-$arm.txt" "$OUT/libc-defined.txt" > "$OUT/awslc-undef-not-libc-$arm.txt"
     say "$arm undefined, defined by newlib libc.a: $(tr '\n' ' ' < "$OUT/awslc-undef-in-libc-$arm.txt")"
     say "$arm undefined, NOT in libc.a: $(tr '\n' ' ' < "$OUT/awslc-undef-not-libc-$arm.txt")"
+    say "$arm undefined, in neither libc.a nor the image kernel: $(comm -23 "$OUT/awslc-undef-not-libc-$arm.txt" "$OUT/kernel-defined.txt" | tr '\n' ' ')"
   fi
   return $rc
 }
