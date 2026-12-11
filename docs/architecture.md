@@ -264,10 +264,11 @@ admitted with, which is why the cost is computed up front.
 
 `send_parts().submit_batch_admitted` waits in the same FIFO for a batch's
 own pool cost: one slot for a plaintext io_uring batch with copy parts, none
-for guards alone, the ciphertext bound of its length on TLS and its length on
-Mio. On a plaintext io_uring connection, guards alone join no FIFO except
-behind a split send's pieces, where a batch below `send_zc_threshold` that fits a slot waits for the slot it is
-gathered into. Its refusal returns every part, guards included.
+for guards alone, the ciphertext bound of its length on TLS and its length
+on Mio. On a plaintext io_uring connection, guards alone join no FIFO except
+behind a split send's pieces, where a batch below `send_zc_threshold` that
+fits a slot waits for the slot it is gathered into. Its refusal returns
+every part, guards included.
 
 Two consequences follow from that ordering. Nothing is submitted until the
 future is polled, so the message is read at submission time rather than

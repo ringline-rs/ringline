@@ -702,26 +702,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   and 32 slots, is admitted in pieces of at most a sixteenth of the pool's
   slots, and at least one slot, each taking a new place at the back of the
   worker's admission queue. A message larger than the whole pool is sent
-  this way. While such a send is between pieces, a
-  non-waiting send on its connection (`send`, `send_parts`,
-  `forward_recv_buf`, `ConnStream` writes, `forward_to_conn` into it) is
-  refused with `ErrorKind::Other`, a guard-only `send_parts` included, and
-  a second bounded send or `submit_batch_admitted` waits behind the rest
-  of the pieces. On a plaintext io_uring connection a guard-only
-  `submit_batch_admitted` waiting there waits for one slot if it is below
-  `send_zc_threshold` and fits a slot, since it is gathered into that slot once admitted. If the send
-  stops between pieces (its future dropped, or a piece failed or refused),
-  the connection's write half is shut: the pieces already queued go out,
-  then a FIN. A close between pieces (`close`, or
-  dropping the connection's last half) does the same, and on TLS sends no
-  close_notify, so the peer sees the message truncated. Every later send on
-  the connection then fails with `BrokenPipe` and the message `write half
+  this way. While such a send is between pieces, a non-waiting send on its
+  connection (`send`, `send_parts`, `forward_recv_buf`, `ConnStream`
+  writes, `forward_to_conn` into it) is refused with `ErrorKind::Other`, a
+  guard-only `send_parts` included, and a second bounded send or
+  `submit_batch_admitted` waits behind the rest of the pieces. On a
+  plaintext io_uring connection a guard-only `submit_batch_admitted`
+  waiting there waits for one slot if it is below `send_zc_threshold` and
+  fits a slot, since it is gathered into that slot once admitted. If the
+  send stops between pieces (its future dropped, or a piece failed or
+  refused), the connection's write half is shut: the pieces already queued
+  go out, then a FIN. A close between pieces (`close`, or dropping the
+  connection's last half) does the same, and on TLS sends no close_notify,
+  so the peer sees the message truncated. Every later send on the
+  connection then fails with `BrokenPipe` and the message `write half
   shut: a split send stopped after N of M bytes`, on both backends.
   `shutdown_write` or `abort` between pieces makes later sends fail with
   `EPIPE` or `ConnectionAborted`, as at any other time. `send_admitted`
-  resolves once the last piece is queued. A timeout or `select!` that drops
-  a split send between pieces shuts the write half; check for such a drop
-  if the connection is reused afterwards.
+  resolves once the last piece is queued. A timeout or `select!` that
+  drops a split send between pieces shuts the write half; check for such a
+  drop if the connection is reused afterwards.
 
 ### Performance
 
