@@ -1,0 +1,169 @@
+--- rack/server.sh	2026-12-09 22:56:10
++++ rack/server.sh	2026-12-10 10:58:49
+@@ -4,7 +4,7 @@
+ # POLLED (0|1), TLS (0|1), TIER (memory|disk), VALUE, RAM, DISK_SIZE,
+ # WORKERS, ZERO_COPY (0|1), SEGMENT_SIZE, HASH_POWER, SEND_SLOTS,
+ # TLS_PROVIDER, TLS_BUFFER_LIMIT, SERVER_IP, DONE_PORT, BUDGET_GB,
+-# PROFILE (0|1).
++# PROFILE (0|1|stat).
+ # Writes everything under /tmp/job.
+ #
+ # Sets every knob the arm depends on at its start: the drive's poll queues
+@@ -15,6 +15,8 @@
+ mkdir -p $J
+ # Listed as artifacts in arm.toml; empty unless PROFILE=1.
+ : > $J/perf.txt; : > $J/perf.folded; : > $J/perf-record.log
++# RINGLINE-75: listed too; counters.txt in every arm, the rest for PROFILE=1 or stat.
++: > $J/counters.txt; : > $J/perf.script.gz; : > $J/perf-stat.txt; : > $J/bpf.txt
+ exec > >(tee $J/setup.log) 2>&1
+ B=$HOME/bins
+ 
+@@ -201,10 +203,14 @@
+ U0=$(units)
+ say "data_units_written start $U0 (512000 bytes each), budget $BUDGET_GB GB"
+ 
+-if [ "${PROFILE:-0}" = 1 ]; then
+-  { sudo apt-get update -q && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q linux-perf; } > $J/perf-install.log 2>&1 \
+-    || { say "linux-perf install failed"; tail -20 $J/perf-install.log; exit 1; }
++if [ "${PROFILE:-0}" != 0 ]; then
++  pk=linux-perf; [ "$PROFILE" = stat ] && pk="linux-perf bpftrace"
++  { sudo apt-get update -q && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q $pk; } > $J/perf-install.log 2>&1 \
++    || { say "$pk install failed"; tail -20 $J/perf-install.log; exit 1; }
+   perf --version
++  [ "$PROFILE" = stat ] && bpftrace --version
++  # Kernel symbols and per-CPU sampling for perf run as root.
++  sudo sysctl -q kernel.kptr_restrict=0 kernel.perf_event_paranoid=-1
+ fi
+ 
+ args=(--listen 0.0.0.0:6379 --workers "$WORKERS" --segment-size "$SEGMENT_SIZE" --ram "$RAM"
+@@ -277,21 +283,61 @@
+   done >> $J/samples.tsv
+ ) &
+ 
+-# PROFILE=1: a 10 s cpu-clock profile of the server with DWARF call graphs
+-# (the guest has no vPMU, and the binaries have debug info but no frame
+-# pointers). It starts when the client signals on DONE_PORT+2 that its
+-# measured window has begun (rack/client.sh), so the 10 s fall inside the
+-# measured window (duration, 20 s by default). The client loads the server
+-# from about a second after ready through the prefill and cachecannon's
+-# discarded warm-up (prefill_settle, 60 s by default, then warmup), so the
+-# server's own CPU cannot show when the measured window starts. The job's run
+-# ends tail_sleep seconds after the barrier; perf report and perf script, 240 s
+-# at most each, and the artifact upload must finish before then, so profiled
+-# arms set tail_sleep to 600. perf slows the server, so a profiled arm's
+-# throughput is not a result; the grid runs with PROFILE=0.
+-if [ "${PROFILE:-0}" = 1 ]; then
+-  (
+-    python3 - $((DONE_PORT + 2)) <<'MEASURING' &
++# RINGLINE-75. At the client's measuring signal on DONE_PORT+2 (rack/client.sh
++# sends it one second into cachecannon's measured window, 20 s long), every
++# arm snapshots per-thread and system counters, waits 10 s and snapshots them
++# again (counters.txt; `== snap <ms>` starts each snapshot). With PROFILE=1
++# the 10 s run under a cpu-clock profile of the worker CPUs (-C MASK, every
++# task on them, kernel and user) with frame-pointer call graphs at 997 Hz:
++# kernel stacks are complete; the binaries have no frame pointers, so user
++# stacks are reliable only at the leaf. With PROFILE=stat they run under
++# perf stat over the worker CPUs and bpftrace counts for the server's pid.
++# perf report, perf script and the upload must finish before the job ends
++# tail_sleep seconds after the barrier: instrumented arms set tail_sleep 600.
++snap() {
++  echo "== snap $(date +%s%3N)"
++  for t in /proc/$PID/task/*; do
++    echo "task $(basename $t) $(tr -d '\n' < $t/comm) stat $(cut -d')' -f2- $t/stat 2>/dev/null)"
++    echo "task $(basename $t) status $(grep -E '^(voluntary|nonvoluntary)_ctxt_switches' $t/status 2>/dev/null | awk '{printf "%s=%s ", $1, $2}')"
++  done
++  echo "-- proc_stat"; grep '^cpu' /proc/stat
++  echo "-- vmstat"; grep -E '^(pgfault|pgmajfault|nr_tlb|thp_|pgalloc|pgfree|numa_)' /proc/vmstat
++  echo "-- softirqs"; cat /proc/softirqs
++  echo "-- interrupts"; cat /proc/interrupts
++}
++STAT_EVENTS=""
++if [ "${PROFILE:-0}" = stat ]; then
++  # Keep only events this kernel and perf accept, so one missing tracepoint
++  # does not lose the rest.
++  for ev in task-clock context-switches cpu-migrations page-faults minor-faults major-faults \
++            raw_syscalls:sys_enter syscalls:sys_enter_io_uring_enter syscalls:sys_enter_getrandom \
++            syscalls:sys_enter_futex syscalls:sys_enter_mmap syscalls:sys_enter_munmap \
++            syscalls:sys_enter_madvise syscalls:sys_enter_brk syscalls:sys_enter_mprotect \
++            syscalls:sys_enter_sendmsg syscalls:sys_enter_recvfrom syscalls:sys_enter_epoll_wait \
++            io_uring:io_uring_submit_req io_uring:io_uring_complete io_uring:io_uring_task_add \
++            io_uring:io_uring_poll_arm io_uring:io_uring_short_write io_uring:io_uring_req_failed \
++            exceptions:page_fault_user exceptions:page_fault_kernel tlb:tlb_flush \
++            sched:sched_switch sched:sched_wakeup sched:sched_waking \
++            irq:softirq_entry net:net_dev_xmit skb:kfree_skb skb:consume_skb; do
++    if sudo perf stat -e "$ev" -a -- sleep 0.01 >/dev/null 2>&1; then STAT_EVENTS="$STAT_EVENTS,$ev"; else echo "perf stat: dropped $ev"; fi
++  done
++  STAT_EVENTS=${STAT_EVENTS#,}
++  say "perf stat events: $STAT_EVENTS"
++  cat > /tmp/rl75.bt <<'BT'
++// RINGLINE-75: counts for the server's pid ($1) over 10 s.
++tracepoint:raw_syscalls:sys_enter /pid == $1/ { @sys[args.id] = count(); }
++tracepoint:io_uring:io_uring_submit_req /pid == $1/ { @uring_op[args.opcode] = count(); }
++kprobe:tcp_sendmsg /pid == $1/ { @tcp_sendmsg_n = count(); @tcp_sendmsg_bytes = sum(arg2); @tcp_sendmsg_size = hist(arg2); }
++kprobe:__tcp_transmit_skb /pid == $1/ {
++  $skb = (struct sk_buff *)arg1;
++  if ($skb->len > 0) { @skb_n = count(); @skb_bytes = sum($skb->len); @skb_len = hist($skb->len); } else { @ack_n = count(); }
++}
++software:page-faults:1 /pid == $1/ { @pf[usym(reg("ip"))] = count(); }
++interval:s:10 { printf("elapsed_ns %llu\n", elapsed); exit(); }
++BT
++fi
++(
++  python3 - $((DONE_PORT + 2)) <<'MEASURING' &
+ import socket, sys
+ s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+ s.bind(("0.0.0.0", int(sys.argv[1]))); s.listen(4); s.settimeout(3600)
+@@ -300,21 +346,40 @@
+ except Exception as e:
+     print("== no measuring signal:", e); sys.exit(1)
+ MEASURING
+-    echo $! > /tmp/measuring.pid
+-    wait $! 2>/dev/null
+-    [ $? = 0 ] || exit 0
+-    alive "$PID" || { say "server gone before perf record"; exit 0; }
+-    say "perf record start"
+-    sudo perf record -e cpu-clock -F 199 --call-graph dwarf,8192 -p "$PID" -o /tmp/perf.data -- sleep 10 > $J/perf-record.log 2>&1
+-    say "perf record end"
++  echo $! > /tmp/measuring.pid
++  wait $! 2>/dev/null
++  [ $? = 0 ] || exit 0
++  alive "$PID" || { say "server gone before the measured snapshots"; exit 0; }
++  snap >> $J/counters.txt
++  case "${PROFILE:-0}" in
++    1)
++      say "perf record start"
++      sudo perf record -e cpu-clock -F 997 -g -C "$MASK" -o /tmp/perf.data -- sleep 10 > $J/perf-record.log 2>&1
++      say "perf record end"
++      ;;
++    stat)
++      say "perf stat and bpftrace start"
++      sudo bpftrace /tmp/rl75.bt "$PID" > $J/bpf.txt 2>&1 &
++      BPF=$!
++      sudo perf stat -e "$STAT_EVENTS" -C "$MASK" -x, -o $J/perf-stat.txt -- sleep 10
++      wait $BPF
++      say "perf stat and bpftrace end"
++      ;;
++    *) sleep 10 ;;
++  esac
++  snap >> $J/counters.txt
++  if [ "${PROFILE:-0}" = 1 ]; then
+     # An exit status of 124 is the timeout: the output is then partial.
+-    sudo timeout 240 perf report -i /tmp/perf.data --stdio --no-children -g none --sort dso,sym 2>/dev/null | head -400 > $J/perf.txt
++    sudo timeout 240 perf report -i /tmp/perf.data --stdio --no-children -g none --sort comm,dso,sym 2>/dev/null | head -600 > $J/perf.txt
+     say "perf report exit ${PIPESTATUS[0]}"
+-    sudo timeout 240 perf script -i /tmp/perf.data 2>/dev/null | python3 $HOME/rack/fold.py > $J/perf.folded
+-    say "perf script exit ${PIPESTATUS[0]}, folded $(wc -l < $J/perf.folded) stacks"
+-  ) &
+-  PROF_PID=$!
+-fi
++    sudo timeout 240 perf script -i /tmp/perf.data -F comm,tid,cpu,time,period,event,ip,sym,dso 2>/dev/null > /tmp/perf.script
++    say "perf script exit $?, $(wc -l < /tmp/perf.script) lines"
++    python3 $HOME/rack/fold.py < /tmp/perf.script > $J/perf.folded
++    gzip -c /tmp/perf.script > $J/perf.script.gz
++    say "folded $(wc -l < $J/perf.folded) stacks"
++  fi
++) &
++PROF_PID=$!
+ 
+ # The write budget: stop the server at the start reading plus BUDGET_GB.
+ (
