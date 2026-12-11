@@ -2,11 +2,12 @@
 //! image: newlib for Hermit declares them in pthread.h and defines none, and
 //! the kernel defines none (RINGLINE-80, run 01a2667b-d8ea-717d-ca3e-d5a0663313e5).
 //!
-//! Prototype quality. Every object is keyed by its address in a global table,
-//! so the shim never reads or writes the newlib types' contents and does not
-//! depend on their layout or static initialisers. Locks spin with
-//! `yield_now`. Thread-specific values live in a Rust thread-local; key
-//! destructors are not run.
+//! Prototype quality. Mutexes, rwlocks and once-objects are keyed by their
+//! address in a global table, so the shim never reads or writes the newlib
+//! types' contents and does not depend on their layout; the -1 static
+//! initialisers exist for mutexes and rwlocks only. Locks spin with
+//! `yield_now`. Keys are numbered from a counter (`NEXT_KEY`) and their
+//! values live in a thread-local map; key destructors are not run.
 
 use std::collections::HashMap;
 use std::ffi::{c_int, c_void};
@@ -20,14 +21,18 @@ fn table<T: 'static + Sync>(
 ) -> &'static T {
     let mut g = m.lock().unwrap();
     let map = g.get_or_insert_with(HashMap::new);
-    map.entry(addr).or_insert_with(|| Box::leak(Box::new(make())))
+    map.entry(addr)
+        .or_insert_with(|| Box::leak(Box::new(make())))
 }
 
 static ONCES: Mutex<Option<HashMap<usize, &'static Once>>> = Mutex::new(None);
 static LOCKS: Mutex<Option<HashMap<usize, &'static AtomicIsize>>> = Mutex::new(None);
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pthread_once(ctl: *mut c_void, f: Option<unsafe extern "C" fn()>) -> c_int {
+pub unsafe extern "C" fn pthread_once(
+    ctl: *mut c_void,
+    f: Option<unsafe extern "C" fn()>,
+) -> c_int {
     let once = table(&ONCES, ctl as usize, Once::new);
     once.call_once(|| {
         if let Some(f) = f {
@@ -45,7 +50,10 @@ fn lock_of(p: *mut c_void) -> &'static AtomicIsize {
 fn read_lock(l: &AtomicIsize) {
     loop {
         let v = l.load(Ordering::Relaxed);
-        if v >= 0 && l.compare_exchange_weak(v, v + 1, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+        if v >= 0
+            && l.compare_exchange_weak(v, v + 1, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+        {
             return;
         }
         std::thread::yield_now();
@@ -53,7 +61,10 @@ fn read_lock(l: &AtomicIsize) {
 }
 
 fn write_lock(l: &AtomicIsize) {
-    while l.compare_exchange_weak(0, -1, Ordering::Acquire, Ordering::Relaxed).is_err() {
+    while l
+        .compare_exchange_weak(0, -1, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
         std::thread::yield_now();
     }
 }
@@ -118,7 +129,10 @@ thread_local! {
 /// Newlib for Hermit uses the pthreads-embedded types: `pthread_key_t` is a
 /// pointer (run 01a26681-8605-7155-e77a-3a4f10ed013b, pthread-types.txt).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pthread_key_create(key: *mut usize, _dtor: Option<unsafe extern "C" fn(*mut c_void)>) -> c_int {
+pub unsafe extern "C" fn pthread_key_create(
+    key: *mut usize,
+    _dtor: Option<unsafe extern "C" fn(*mut c_void)>,
+) -> c_int {
     unsafe { key.write(NEXT_KEY.fetch_add(1, Ordering::Relaxed)) };
     0
 }

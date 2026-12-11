@@ -32,6 +32,11 @@ rustup run $NIGHTLY rustc -V
 
 # ---------------------------------------------------------------- S1 toolchain
 python3 -I -u "$B/fetch_image.py" hermit-os/hermit-gcc x86_64 /home/anvil/hgcc 2>&1 | tee "$OUT/fetch.txt"
+# The journal's results were measured on this index digest.
+HGCC_DIGEST=sha256:f4a0acaff4aa8f707434959554149baf416c653ff0cf96addd0c9fd025622e9f
+if ! grep -q "fetch: manifest digest $HGCC_DIGEST" "$OUT/fetch.txt"; then
+  say "hermit-gcc x86_64 is not $HGCC_DIGEST:"; grep 'manifest digest' "$OUT/fetch.txt"; exit 3
+fi
 GCC=$(find /home/anvil/hgcc -path '*/bin/x86_64-hermit-gcc' | head -1)
 say "gcc=$GCC"
 if [ -z "$GCC" ]; then
@@ -120,6 +125,7 @@ compile() { # arm, env...
 OKARM=
 STAGES=${PROBE_STAGES:-all}
 say "stages: $STAGES"
+case "$STAGES" in all|relink|q4) ;; *) say "unknown PROBE_STAGES '$STAGES' (all, relink or q4)"; exit 2 ;; esac
 if [ "$STAGES" = all ]; then
 # Round 1 (01a2667b-d8ea-717d-ca3e-d5a0663313e5): gcc failed on in_port_t /
 # in_addr_t (newlib's socket headers, included by crypto/bio) and on

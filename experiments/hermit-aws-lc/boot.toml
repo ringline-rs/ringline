@@ -8,6 +8,7 @@
 # Stage on the context (from build.toml's out.tgz):
 #   IMAGE  (out/probe-<arm>, renamed with the build's sha), CLIENT (out/probe-linux),
 #   CA     (out/ca.pem), all with unique names.
+# SUBNET_B64 is the base64 of the rack's data-subnet script, which is not in this repository.
 # Run: systemslab submit experiments/hermit-aws-lc/boot.toml --context <ctx> \
 #   -p IMAGE=... -p CLIENT=... -p CA=... \
 #   -p SUBNET_B64=$(base64 < ~/workspace/brayniac/infra/host-setup/data-subnet | tr -d '\n')
@@ -77,11 +78,6 @@ if [ -n "$ok" ]; then
   echo "client-2 rc=$?"; cat results/client-2.txt
 fi
 for i in $(seq 1 120); do [ -e boot/boot.rc ] && break; sleep 1; done
-if [ ! -e boot/boot.rc ]; then
-  dom=$(sudo virsh list --name | grep '^i-' | head -1)
-  echo "guest still up after the clients; destroying $dom"
-  [ -n "$dom" ] && sudo virsh destroy "$dom" >/dev/null 2>&1
-fi
 wait $bootpid
 echo "anvil-boot rc=$(cat boot/boot.rc)"
 sed 's/\x1b\[[0-9;]*m//g' boot/console.log > results/console.log 2>/dev/null

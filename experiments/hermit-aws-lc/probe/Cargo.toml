@@ -8,12 +8,9 @@ publish = false
 [workspace]
 
 [features]
-# Define getentropy(3) in Rust from the Hermit kernel's sys_read_entropy, for a
-# libc that lacks it.
-shim-getentropy = ["dep:hermit-abi"]
 # Pass `libc` through to the hermit crate (links the toolchain's newlib libc.a).
 libc = ["hermit/libc"]
-# The 12 pthread functions AWS-LC needs, in Rust (src/pthread_shim.rs).
+# The 12 pthread functions AWS-LC needs (cmake builder), in Rust (src/pthread_shim.rs).
 shim-pthread = []
 newlib = ["hermit/newlib"]
 # newlib's libc.a references sys_mlock, sys_mlockall, sys_munlock and
@@ -26,7 +23,6 @@ aws-lc-rs = "1"
 
 [target.'cfg(target_os = "hermit")'.dependencies]
 hermit = { git = "https://github.com/hermit-os/hermit-rs", features = ["tcp"] }
-hermit-abi = { version = "0.5", optional = true }
 
 [profile.release]
 debug = 1

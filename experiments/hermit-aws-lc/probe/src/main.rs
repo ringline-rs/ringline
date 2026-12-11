@@ -23,23 +23,6 @@ const CA: &[u8] = include_bytes!("../certs/ca.der");
 const LEAF: &[u8] = include_bytes!("../certs/leaf.der");
 const KEY: &[u8] = include_bytes!("../certs/leaf.key.der");
 
-#[cfg(feature = "shim-getentropy")]
-#[unsafe(no_mangle)]
-pub extern "C" fn getentropy(buf: *mut u8, len: usize) -> i32 {
-    if len > 256 {
-        return -1;
-    }
-    let mut done = 0;
-    while done < len {
-        let n = unsafe { hermit_abi::read_entropy(buf.add(done), len - done, 0) };
-        if n <= 0 {
-            return -1;
-        }
-        done += n as usize;
-    }
-    0
-}
-
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }

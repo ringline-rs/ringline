@@ -13,7 +13,7 @@ name = "ringline-80 hermit aws-lc build probe"
 
 [params]
 BUNDLE = ""
-# all, pte (only the libpthread.a link arms and the client) q4 (only the ringline check) or relink (all link arms and the client)
+# all, relink (all link arms and the client) or q4 (only the ringline check)
 PROBE_STAGES = "all"
 
 [[jobs]]

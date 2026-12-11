@@ -15,6 +15,7 @@ cp "$w/out/probe-linux" "$w/client-$tag"
 cp "$w/out/ca.pem" "$w/ca-$tag.pem"
 systemslab artifact upload "$w/client-$tag" --context "$ctx" >/dev/null
 systemslab artifact upload "$w/ca-$tag.pem" --context "$ctx" >/dev/null
+# The data-subnet script is the rack's and is not in this repository.
 subnet=$(base64 < "$HOME/workspace/brayniac/infra/host-setup/data-subnet" | tr -d '\n')
 for arm in "$@"; do
   cp "$w/out/probe-$arm" "$w/image-$tag-$arm"
