@@ -142,7 +142,15 @@ fi
 say "compile arm used for linking: ${OKARM:-none}"
 
 # ---------------------------------------------------------------- Q2 link
-LIBDIR=$(dirname "$LIBC")
+# Only libc.a and libpthread.a: the toolchain's lib directory also holds a
+# prebuilt libhermit.a (2026-09-14), which rounds 2-4 linked in place of the
+# kernel the hermit crate builds (boot 01a266a2-49bc-71a2-414e-44358baf067b
+# printed "Hermit 0.13.0 ... Built on Mon, 14 Sep 2026").
+LIBDIR=/home/anvil/hlib
+mkdir -p $LIBDIR
+ln -sf "$LIBC" $LIBDIR/libc.a
+ln -sf "$(dirname "$LIBC")/libpthread.a" $LIBDIR/libpthread.a
+ls -la $LIBDIR
 CENV=(CC_$Tl="$GCC" AR_$Tl="$GCCAR" AWS_LC_SYS_CMAKE_BUILDER=1)
 link() { # arm, toolchain, features, extra cflags, extra rustflags
   local arm=$1 tc=$2 f=$3 xc=$4 xr=${5:-}
@@ -161,12 +169,14 @@ link() { # arm, toolchain, features, extra cflags, extra rustflags
     cp "$img" "$OUT/probe-$arm"
     say "$arm image $(du -h "$img" | cut -f1) sha256 $(sha256sum "$img" | cut -c1-16)"
     say "$arm aws_lc symbols in image: $(nm "$img" | grep -c 'aws_lc_0_')"
+    say "$arm kernel strings: $(strings -n 6 "$img" | grep -m4 -E 'warn_prebuilt|Built on|Enabled features' | tr '\n' '|')"
     say "$arm pthread/getentropy/open refs: $(nm "$img" | grep -E ' (pthread_once|getentropy|open|sys_read_entropy)$' | tr '\n' ' ')"
   fi
   return $rc
 }
-if [ "$STAGES" = all ]; then
-  # Round 2 linked libc alone: rc 101 on 11 pthread symbols only.
+if [ "$STAGES" = all ] || [ "$STAGES" = relink ]; then
+  # Round 2 (with the prebuilt kernel on the path) failed on 11 pthread symbols.
+  link libc $NIGHTLY libc ""
   link shim-urandom $NIGHTLY libc,shim-pthread ""
   link shim-getentropy $NIGHTLY libc,shim-pthread "-DOPENSSL_WASM"
   # Not a production setting: AWS-LC without locks.
@@ -176,7 +186,7 @@ fi
 # all 12 pthread functions AWS-LC calls and needs only kernel sys_* calls;
 # sys_clone, sys_getprio and sys_setprio are behind the kernel's newlib
 # feature (read from the kernel source, not measured).
-if [ "$STAGES" = all ] || [ "$STAGES" = pte ]; then
+if [ "$STAGES" = all ] || [ "$STAGES" = pte ] || [ "$STAGES" = relink ]; then
   link pte-getentropy $NIGHTLY libc "-DOPENSSL_WASM" "-C link-arg=-lpthread"
   link pte-newlib-getentropy $NIGHTLY libc,newlib "-DOPENSSL_WASM" "-C link-arg=-lpthread"
 fi
