@@ -47,9 +47,8 @@ pub static UDP: ShardedCounterGroup = ShardedCounterGroup::new(5);
 )]
 pub static RECV_ARRIVAL: ShardedCounterGroup = ShardedCounterGroup::new(recv_arrival::COUNT);
 
-/// io_uring: what holds the send pool when a TLS run is checked against the
-/// zero-copy pool limit (`ConfigBuilder::tls_send_zc_pool_limit`). See
-/// [`tls_zc_pool`].
+/// io_uring: what holds the send pool when a TLS zero-copy run is checked
+/// against the half-pool rule. See [`tls_zc_pool`].
 #[metric(
     name = "ringline/tls_zc_pool",
     description = "TLS zero-copy runs checked against the pool limit, refusals, and the send-pool slots held at each check"
@@ -313,7 +312,7 @@ pub mod recv_arrival {
 /// run of TLS ciphertext that would otherwise go out as `SENDMSG_ZC` (at
 /// least `tls_send_zc_threshold` bytes, not Unix-domain, not at
 /// `zero_copy_hold_cap`). The `*_AT_CHECK` sums are taken at every check
-/// and the `*_AT_REFUSAL` sums at the checks the limit refused; divided by
+/// and the `*_AT_REFUSAL` sums at the checks the rule refused; divided by
 /// `CHECKED` or `REFUSED` they give the mean slots held. The run's own slots
 /// are counted in `USED_*`. A run whose push the ring refused is checked
 /// again when the push is retried. Slots in use that are held neither by a
@@ -324,9 +323,9 @@ pub mod recv_arrival {
 /// holds it until the send completes or its notifications land), and slots
 /// being filled.
 pub mod tls_zc_pool {
-    /// Runs checked against the pool limit.
+    /// Runs checked against the half-pool rule.
     pub const CHECKED: usize = 0;
-    /// Checked runs the limit sent with a copying `sendmsg`.
+    /// Checked runs the rule sent with a copying `sendmsg`.
     pub const REFUSED: usize = 1;
     /// Sum of the pool's slots in use (reservations included) at each check.
     pub const USED_AT_CHECK: usize = 2;
