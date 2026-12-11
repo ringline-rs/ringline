@@ -118,6 +118,9 @@ compile() { # arm, env...
   return $rc
 }
 OKARM=
+STAGES=${PROBE_STAGES:-all}
+say "stages: $STAGES"
+if [ "$STAGES" = all ]; then
 # Round 1 (01a2667b-d8ea-717d-ca3e-d5a0663313e5): gcc failed on in_port_t /
 # in_addr_t (newlib's socket headers, included by crypto/bio) and on
 # sigaction / fileno (crypto/console/console.c); clang searched the host's
@@ -133,15 +136,18 @@ compile gcc CC_$Tl="$GCC" AR_$Tl="$GCCAR" CFLAGS_$Tl="$XDEF"
 # and clang's x86_64-unknown-hermit target does not.
 compile clang CC_$Tl=clang AR_$Tl="$AR_CLANG" CFLAGS_$Tl="$CLANGF -D__hermit__"
 compile gcc-cmake CC_$Tl="$GCC" AR_$Tl="$GCCAR" AWS_LC_SYS_CMAKE_BUILDER=1 && OKARM=gcc-cmake
+else
+  OKARM=gcc-cmake
+fi
 say "compile arm used for linking: ${OKARM:-none}"
 
 # ---------------------------------------------------------------- Q2 link
 LIBDIR=$(dirname "$LIBC")
 CENV=(CC_$Tl="$GCC" AR_$Tl="$GCCAR" AWS_LC_SYS_CMAKE_BUILDER=1)
-link() { # arm, toolchain, features, extra cflags
-  local arm=$1 tc=$2 f=$3 xc=$4
-  say "=== link $arm toolchain $tc features ${f:-none} cflags ${xc:-none} env: ${CENV[*]}"
-  env "${CENV[@]}" CFLAGS_$Tl="$xc" CARGO_TARGET_${TU}_RUSTFLAGS="-L native=$LIBDIR" CARGO_TARGET_DIR=/home/anvil/l-$arm \
+link() { # arm, toolchain, features, extra cflags, extra rustflags
+  local arm=$1 tc=$2 f=$3 xc=$4 xr=${5:-}
+  say "=== link $arm toolchain $tc features ${f:-none} cflags ${xc:-none} rustflags ${xr:-none} env: ${CENV[*]}"
+  env "${CENV[@]}" CFLAGS_$Tl="$xc" CARGO_TARGET_${TU}_RUSTFLAGS="-L native=$LIBDIR $xr" CARGO_TARGET_DIR=/home/anvil/l-$arm \
     cargo +$tc build --release --target $T -Zbuild-std=std,panic_abort ${f:+--features $f} > "$OUT/link-$arm.log" 2>&1
   local rc=$?
   echo "RESULT q2 arm=$arm rc=$rc"
@@ -159,12 +165,20 @@ link() { # arm, toolchain, features, extra cflags
   fi
   return $rc
 }
-if [ -n "$OKARM" ]; then
+if [ "$STAGES" = all ]; then
   # Round 2 linked libc alone: rc 101 on 11 pthread symbols only.
   link shim-urandom $NIGHTLY libc,shim-pthread ""
   link shim-getentropy $NIGHTLY libc,shim-pthread "-DOPENSSL_WASM"
   # Not a production setting: AWS-LC without locks.
   link nothreads-getentropy $NIGHTLY libc "-DOPENSSL_WASM -DOPENSSL_NO_THREADS_CORRUPT_MEMORY_AND_LEAK_SECRETS_IF_THREADED"
+fi
+# The toolchain also ships libpthread.a (pthreads-embedded), which defines
+# all 12 pthread functions AWS-LC calls and needs only kernel sys_* calls;
+# sys_clone, sys_getprio and sys_setprio are behind the kernel's newlib
+# feature (read from the kernel source, not measured).
+if [ "$STAGES" = all ] || [ "$STAGES" = pte ]; then
+  link pte-getentropy $NIGHTLY libc "-DOPENSSL_WASM" "-C link-arg=-lpthread"
+  link pte-newlib-getentropy $NIGHTLY libc,newlib "-DOPENSSL_WASM" "-C link-arg=-lpthread"
 fi
 
 # ---------------------------------------------------------------- Q3 inputs
@@ -176,7 +190,7 @@ cp certs/ca.der certs/ca.pem "$OUT/"
 "$OUT/probe-linux" selftest | tail -3
 
 # ---------------------------------------------------------------- Q4: ringline check-hermit with aws-lc-rs
-if [ -n "$OKARM" ]; then
+if [ "$STAGES" = all ]; then
   cd /home/anvil
   git clone -q https://github.com/ringline-rs/ringline rl && git -C rl checkout -q "$RINGLINE_COMMIT" && cd rl && git log --oneline -1
   v=$(awk '/^name = "linkme-impl"$/ {f=1; next} f && /^version/ {gsub(/"/, "", $3); print $3; exit}' Cargo.lock)

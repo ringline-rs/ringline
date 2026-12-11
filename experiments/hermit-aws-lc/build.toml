@@ -13,6 +13,8 @@ name = "ringline-80 hermit aws-lc build probe"
 
 [params]
 BUNDLE = ""
+# all, or pte (only the libpthread.a link arms and the client)
+PROBE_STAGES = "all"
 
 [[jobs]]
 name = "build"
@@ -41,7 +43,7 @@ set -u
 export TMPDIR=/var/tmp
 cd /home/anvil
 tar xzf /var/tmp/bundle.tgz
-bash hermit-aws-lc/build.sh 2>&1 | tee /home/anvil/build.log
+PROBE_STAGES=${PROBE_STAGES} bash hermit-aws-lc/build.sh 2>&1 | tee /home/anvil/build.log
 cp /home/anvil/build.log /home/anvil/out/
 tar czf /home/anvil/out.tgz -C /home/anvil out
 ls -la /home/anvil/out.tgz
