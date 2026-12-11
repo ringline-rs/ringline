@@ -4459,8 +4459,10 @@ pub type BatchAdmitted<'a> = Result<(usize, SendCompletion), BatchRefused<'a>>;
 ///   since its copy parts may not exceed one slot together. A batch of
 ///   guards alone joins no FIFO and is submitted on its first poll, except
 ///   while a split send on the connection is between pieces (see
-///   [`BackpressuredSend`]): then it waits in the FIFO, taking no slot,
-///   behind the rest of the pieces.
+///   [`BackpressuredSend`]): then it waits in the FIFO behind the rest of
+///   the pieces, for no slot, or for one slot if it is shorter than
+///   `send_zc_threshold` and fits one slot, since it is then gathered into
+///   that slot once admitted.
 /// - On io_uring, a TLS batch is copied and encrypted, and waits for the
 ///   ciphertext bound of its total length, as `send_admitted` does.
 /// - On mio the batch is copied, and waits for its total length, as
@@ -4499,7 +4501,8 @@ pub type BatchAdmitted<'a> = Result<(usize, SendCompletion), BatchRefused<'a>>;
 /// A split send between pieces is the exception: the batch waits behind its
 /// remaining pieces, so its bytes follow the whole message, on both backends.
 /// If it is shorter than `send_zc_threshold` and fits one slot, it is copied
-/// into a free pool slot when there is one.
+/// into a free pool slot when there is one, and otherwise sent zero-copy; one
+/// that waited behind a split send's pieces waited for that slot.
 ///
 /// # Cancellation
 ///
@@ -4629,14 +4632,16 @@ impl<'a> BatchAdmission<'a> {
     }
 }
 
-/// The send-pool slots a waiting batch waits for, or why it is refused
-/// before it waits. Reads the parts and consumes none.
+/// The send-pool slots a batch takes, or why it is refused before it waits.
+/// Reads the parts and consumes none. A batch that is not
+/// [`batch_zero_copy`](crate::driver_ops::DriverOps::batch_zero_copy) is
+/// gathered and sent as a bounded send, and needs its bounded-send cost.
 fn batch_slots(
     driver: &mut ActiveDriver,
     conn_index: u32,
     parts: &[crate::handler::SendPart<'_>],
     total: usize,
-) -> io::Result<usize> {
+) -> io::Result<crate::driver_ops::BatchSlots> {
     let ctx = driver.make_ctx();
     if ctx.batch_zero_copy(conn_index) {
         return ctx.batch_zero_copy_slots(parts);
@@ -4647,6 +4652,7 @@ fn batch_slots(
         conn_index,
         total,
     )
+    .map(crate::driver_ops::BatchSlots::required)
 }
 
 /// Submit an admitted batch's `parts` under `id`, and return how many were
@@ -4719,17 +4725,21 @@ impl<'a> Future for BatchAdmission<'a> {
                             "empty send batch",
                         ));
                     }
-                    let needed = match batch_slots(driver, this.conn_index, &this.parts, total) {
+                    let slots = match batch_slots(driver, this.conn_index, &this.parts, total) {
                         Ok(n) => n,
                         Err(e) => return this.refuse(e),
                     };
-                    // Guards alone take no pool slot: submit now, as
-                    // `submit_batch` does, unless a split send on the
-                    // connection is between pieces. Then the batch waits in
-                    // the FIFO with no slots to take, behind the rest of the
-                    // pieces (`enqueue_next_send_piece`), as a batch that
-                    // takes slots does.
-                    if needed == 0
+                    // Guards alone need no pool slot: submit now, as
+                    // `submit_batch` does (a short batch is gathered into a
+                    // slot if one is free, and goes out zero-copy if not),
+                    // unless a split send on the connection is between
+                    // pieces. Then the batch waits in the FIFO behind the
+                    // rest of the pieces (`enqueue_next_send_piece`), as a
+                    // batch that needs slots does, and is charged the slot a
+                    // gather takes: admitted with a slot free, it is
+                    // gathered, and a charge of 0 would let a send that
+                    // passes the head hold a slot `Budget` did not count.
+                    if slots.required == 0
                         && !driver.send_queues[this.conn_index as usize]
                             .split_open_on(this.generation)
                     {
@@ -4742,7 +4752,7 @@ impl<'a> Future for BatchAdmission<'a> {
                     let id = executor.enqueue_send_capacity(
                         this.conn_index,
                         this.generation,
-                        needed,
+                        slots.taken(),
                         task_id,
                     );
                     this.state = AdmissionState::Waiting(id);
@@ -4843,10 +4853,7 @@ enum BackpressuredState<'a> {
 /// on another connection that does not fit. A waiter passes only while the
 /// slots held by sends that passed a head, with its own, are at most
 /// min(`slots`, P - H), where P is the pool's slot count and H the slots the
-/// FIFO's head needs, so those sends never hold more than `slots`, except
-/// that on io_uring a guard-only plaintext `submit_batch_admitted` that
-/// waited behind a split send's pieces is admitted at no slots, and if it is
-/// short enough to be gathered into a pool slot it holds one slot more. When
+/// FIFO's head needs, so those sends never hold more than `slots`. When
 /// `slots` is at most P - H, the head is admitted once the sends that did not
 /// pass hold at most P - H - `slots`; while they hold more, a stream of
 /// passing sends can keep it waiting past the point at which `Strict` would

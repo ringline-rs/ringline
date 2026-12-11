@@ -354,6 +354,313 @@ fn a_guard_only_admitted_batch_between_pieces_waits_behind_them() {
     );
 }
 
+// ── A short guard-only batch that passes a head under `Budget` ──────────
+
+/// The pool for [`a_short_guard_only_batch_passing_a_head_is_charged_its_slot`]:
+/// 128 slots of 4096 bytes, so a split send's pieces cost 128 / 16 = 8 slots.
+const BUDGET_POOL: u16 = 128;
+/// The `Budget` allowance: one piece, or the idler's send.
+const BUDGET_SLOTS: u16 = 8;
+/// The bytes of one piece in that pool: 8 slots.
+const BUDGET_PIECE: usize = 8 * SLOT as usize;
+/// 33 slots, so split (more than 32 and more than 128 / 4) into four full
+/// pieces and a last piece of 100 bytes.
+const BUDGET_SPLIT_LEN: usize = 4 * BUDGET_PIECE + 100;
+/// The pieces of that send.
+const BUDGET_PIECES: u64 = BUDGET_SPLIT_LEN.div_ceil(BUDGET_PIECE) as u64;
+/// The guard-only batch: below `send_zc_threshold` (4096) and within one
+/// slot, so on io_uring it is gathered into a slot when one is free.
+const SHORT_GUARD_LEN: usize = 1000;
+
+/// What [`BudgetPasser`] saw, for the test thread to check.
+#[derive(Debug, Default)]
+struct BudgetSeen {
+    /// The head on the stalled connection waited on its first poll.
+    head_waited: bool,
+    /// The batch made between pieces waited on its first poll.
+    batch_waited_behind_pieces: bool,
+    /// The split send's result.
+    split: Option<Result<u32, String>>,
+    /// Whether the idler's send and the batch each passed the head.
+    idler_passed: Option<bool>,
+    batch_passed: Option<bool>,
+    /// The results of the idler's send and the batch.
+    idler: Option<Result<u32, String>>,
+    batch: Option<Result<u32, String>>,
+    /// The head still waited at the end.
+    head_waited_last: bool,
+    /// The worker's admission counters once both sends were admitted.
+    counters: Option<ringline::SendAdmissionCounters>,
+    /// Why the task gave up, if it did.
+    failed: Option<String>,
+}
+
+static BUDGET_SEEN: Mutex<Option<BudgetSeen>> = Mutex::new(None);
+
+/// The test thread's listeners: the stalled connection's peer and the
+/// idler's, neither of which reads.
+static BUDGET_PEERS: Mutex<Option<(std::net::SocketAddr, std::net::SocketAddr)>> = Mutex::new(None);
+
+fn settled(r: std::io::Result<u32>) -> Result<u32, String> {
+    r.map_err(|e| format!("{:?}: {e}", e.kind()))
+}
+
+/// Poll `fut` from the calling task until it resolves or 10 s pass,
+/// sleeping 1 ms between polls so the worker runs its completions.
+async fn poll_until_ready<F: Future + Unpin>(fut: &mut F) -> Option<F::Output> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let poll =
+            std::future::poll_fn(|cx| Poll::Ready(std::pin::Pin::new(&mut *fut).poll(cx))).await;
+        if let Poll::Ready(out) = poll {
+            return Some(out);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        ringline::sleep(Duration::from_millis(1)).await;
+    }
+}
+
+struct BudgetPasser;
+
+impl AsyncEventHandler for BudgetPasser {
+    fn on_accept(&self, mut conn: Connection) -> impl Future<Output = ()> + 'static {
+        async move {
+            if !go(&mut conn).await {
+                return;
+            }
+            let seen = budget_pass(&mut conn).await;
+            *BUDGET_SEEN.lock().unwrap() = Some(seen);
+            conn.close();
+        }
+    }
+    fn create_for_worker(_id: usize) -> Self {
+        BudgetPasser
+    }
+}
+
+/// See [`a_short_guard_only_batch_passing_a_head_is_charged_its_slot`].
+async fn budget_pass(conn: &mut Connection) -> BudgetSeen {
+    static HELD: [u8; 32 * SLOT as usize] = [1; 32 * SLOT as usize];
+    static HEAD: [u8; 16 * SLOT as usize] = [2; 16 * SLOT as usize];
+    static IDLER: [u8; BUDGET_PIECE] = [3; BUDGET_PIECE];
+    let mut seen = BudgetSeen::default();
+    let (stalled_addr, idler_addr) = BUDGET_PEERS.lock().unwrap().expect("peers");
+    let mut stalled = ringline::connect(stalled_addr)
+        .await
+        .expect("connect the stalled peer");
+    let mut idler = ringline::connect(idler_addr)
+        .await
+        .expect("connect the idler");
+
+    // Fill the stalled connection's socket, then hold 119 of the 128 slots
+    // in bounded sends queued behind it (each admitted whole, as the head).
+    let fill = GuardBox::new(VecGuard(vec![7; 4 << 20]));
+    let _fill = conn_fill(&mut stalled, fill);
+    let mut held = Vec::new();
+    for slots in [32, 32, 32, 23] {
+        let data = &HELD[..slots * SLOT as usize];
+        held.push(
+            stalled
+                .send_admitted(data)
+                .await
+                .expect("held send admitted"),
+        );
+    }
+
+    // The split send: its first poll admits one piece into the 9 free
+    // slots. The batch then waits behind the rest of the pieces.
+    let data = pattern(BUDGET_SPLIT_LEN);
+    let before = admitted();
+    let mut split = pin!(conn.send_backpressured(&data));
+    let guard = GuardBox::new(VecGuard(vec![b'G'; SHORT_GUARD_LEN]));
+    let mut batch = pin!(
+        conn.send_parts()
+            .submit_batch_admitted(vec![SendPart::Guard(guard)])
+    );
+    let mut head = pin!(stalled.send_admitted(&HEAD));
+    let split_pending = poll_once(&mut split).await;
+    if !split_pending {
+        seen.failed = Some("the split send finished on its first poll".into());
+        return seen;
+    }
+    seen.batch_waited_behind_pieces = poll_once(&mut batch).await;
+    if !seen.batch_waited_behind_pieces {
+        seen.failed = Some("the batch did not wait behind the pieces".into());
+        return seen;
+    }
+
+    // Admit pieces as the head until the second-to-last waits, then queue
+    // the head on the stalled connection behind it: the last piece is
+    // queued behind the head, and so is the batch behind it. The head needs
+    // 16 slots and at most 9 are ever free, so it waits throughout. The
+    // last piece (one slot) passes it.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut head_queued = false;
+    let split_done = loop {
+        if !head_queued && admitted() - before == BUDGET_PIECES - 2 {
+            seen.head_waited = poll_once(&mut head).await;
+            head_queued = true;
+        }
+        match std::future::poll_fn(|cx| Poll::Ready(split.as_mut().poll(cx))).await {
+            Poll::Ready(r) => break settled(r),
+            Poll::Pending => {}
+        }
+        if Instant::now() >= deadline {
+            seen.failed = Some(format!(
+                "the split send did not finish: {} pieces admitted, head queued {head_queued}",
+                admitted() - before
+            ));
+            return seen;
+        }
+        ringline::sleep(Duration::from_millis(1)).await;
+    };
+    seen.split = Some(split_done);
+    if !head_queued {
+        seen.failed = Some("the head was never queued".into());
+        return seen;
+    }
+
+    // The idler's send (eight slots, the whole allowance) and the batch,
+    // on idle connections behind the waiting head, both pass it. With the
+    // batch charged its gathered slot they cannot hold their slots at once.
+    let mut idler_send = pin!(idler.send_admitted(&IDLER));
+    let Some(idler_admitted) = poll_until_ready(&mut idler_send).await else {
+        seen.failed = Some("the idler's send was not admitted".into());
+        return seen;
+    };
+    let idler_completion = match idler_admitted {
+        Ok(c) => c,
+        Err(e) => {
+            seen.idler = Some(settled(Err(e)));
+            return seen;
+        }
+    };
+    seen.idler_passed = Some(idler_completion.passed_head());
+    let Some(batch_admitted) = poll_until_ready(&mut batch).await else {
+        seen.failed = Some("the batch was not admitted".into());
+        return seen;
+    };
+    let batch_completion = match batch_admitted {
+        Ok((_n, c)) => c,
+        Err(refused) => {
+            seen.batch = Some(settled(Err(refused.error)));
+            return seen;
+        }
+    };
+    seen.batch_passed = Some(batch_completion.passed_head());
+    seen.counters = Some(ringline::send_admission_counters());
+    seen.idler = Some(settled(idler_completion.await));
+    seen.batch = Some(settled(batch_completion.await));
+    seen.head_waited_last = poll_once(&mut head).await;
+    stalled.abort();
+    drop(held);
+    seen
+}
+
+/// Queue a guard send on `conn` larger than the loopback socket buffers
+/// hold, so that every send queued behind it holds its slot.
+fn conn_fill(conn: &mut Connection, guard: GuardBox) -> ringline::SendCompletion {
+    conn.send_parts()
+        .build(|b| b.guard(guard).submit())
+        .expect("fill accepted")
+}
+
+/// Under `Budget { slots: 8 }`, a short guard-only `submit_batch_admitted`
+/// made between the pieces of a split send waits behind them, and then
+/// passes a head that does not fit, while another send that passed the head
+/// holds the whole allowance. On io_uring the batch is gathered into a pool
+/// slot, so admission charges it that slot: the sends that passed the head
+/// never hold more than 8 slots (RINGLINE-79). Charged no slot, it passed
+/// beside the idler's send and they held 9.
+///
+/// The pool is 128 slots. A connection whose peer does not read holds 119
+/// of them behind a full socket, and its head needs 16. The split send's
+/// pieces cost 8 slots; the last one passes the head. The idler's send
+/// costs 8 slots, on a connection whose peer does not read but has room.
+#[test]
+fn a_short_guard_only_batch_passing_a_head_is_charged_its_slot() {
+    use std::net::TcpListener;
+    *BUDGET_SEEN.lock().unwrap() = None;
+    let stalled = TcpListener::bind("127.0.0.1:0").expect("bind the stalled peer");
+    let idler = TcpListener::bind("127.0.0.1:0").expect("bind the idler");
+    *BUDGET_PEERS.lock().unwrap() =
+        Some((stalled.local_addr().unwrap(), idler.local_addr().unwrap()));
+    // Neither thread is joined: each holds its connection unread until
+    // released, or for 30 s.
+    let (release_stalled, stalled_held) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        let (_stream, _) = stalled.accept().expect("accept the stalled peer");
+        let _ = stalled_held.recv_timeout(Duration::from_secs(30));
+    });
+    let (release_idler, idler_held) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        let (_stream, _) = idler.accept().expect("accept the idler");
+        let _ = idler_held.recv_timeout(Duration::from_secs(30));
+    });
+
+    let config = ConfigBuilder::new()
+        .workers(1)
+        .pin_to_core(false)
+        .sq_entries(256)
+        .max_connections(16)
+        .send_pool(BUDGET_POOL, SLOT)
+        .send_admission_order(ringline::SendAdmissionOrder::Budget {
+            slots: BUDGET_SLOTS,
+        })
+        .build()
+        .expect("valid config");
+    let (shutdown, handles) = RinglineBuilder::new(config)
+        .bind("127.0.0.1:0".parse().unwrap())
+        .launch::<BudgetPasser>()
+        .expect("launch failed");
+    let addr = shutdown.bound_addr().expect("bound_addr").to_string();
+    wait_for_server(&addr);
+    let mut stream = TcpStream::connect(&addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    stream.write_all(b"g").unwrap();
+    let mut got = Vec::new();
+    let read = stream.read_to_end(&mut got);
+    let _ = release_stalled.send(());
+    let _ = release_idler.send(());
+    shutdown.shutdown();
+    common::join_workers(&shutdown, handles);
+
+    let seen = BUDGET_SEEN.lock().unwrap().take().expect("handler ran");
+    assert_eq!(seen.failed, None, "{seen:?}");
+    read.expect("read to EOF");
+    assert!(seen.batch_waited_behind_pieces, "{seen:?}");
+    assert!(seen.head_waited, "{seen:?}");
+    assert!(seen.head_waited_last, "{seen:?}");
+    assert_eq!(seen.split, Some(Ok(BUDGET_SPLIT_LEN as u32)), "{seen:?}");
+    assert_eq!(seen.idler, Some(Ok(BUDGET_PIECE as u32)), "{seen:?}");
+    assert_eq!(seen.batch, Some(Ok(SHORT_GUARD_LEN as u32)), "{seen:?}");
+    assert_eq!(seen.idler_passed, Some(true), "{seen:?}");
+    assert_eq!(seen.batch_passed, Some(true), "{seen:?}");
+    let counters = seen.counters.expect("counters");
+    // The last piece, the idler's send and the batch.
+    assert_eq!(counters.passing_admissions, 3, "{counters:?}");
+    // 1 + 8 + 1: the batch is charged the slot it is gathered into.
+    assert_eq!(counters.passing_slots, 10, "{counters:?}");
+    assert!(
+        counters.passing_held_max <= u64::from(BUDGET_SLOTS),
+        "sends that passed the head held {} slots, more than the allowance of {BUDGET_SLOTS}: \
+         {counters:?}",
+        counters.passing_held_max
+    );
+    let mut want = pattern(BUDGET_SPLIT_LEN);
+    want.extend(std::iter::repeat_n(b'G', SHORT_GUARD_LEN));
+    assert!(
+        got == want,
+        "got {} bytes, want the whole message then the batch ({} bytes)",
+        got.len(),
+        want.len()
+    );
+}
+
 // ── Dropped between pieces ──────────────────────────────────────────────
 
 /// The bytes the first poll of a split send larger than the pool queues: the

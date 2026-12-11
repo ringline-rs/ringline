@@ -163,10 +163,8 @@ pub enum SendAdmissionOrder {
     ///   connection's last settled send did not wait for room in the socket.
     ///
     /// The second condition bounds how long the head waits on passing
-    /// sends. Passing sends never hold more than `slots` (one more for a
-    /// gathered guard-only batch admitted at no slots; see `BatchAdmission`),
-    /// and when `slots` is
-    /// at most P - H, the head fits once the sends that did not pass hold at
+    /// sends. Passing sends never hold more than `slots`, and when `slots`
+    /// is at most P - H, the head fits once the sends that did not pass hold at
     /// most P - H - `slots` slots, whatever the passing sends hold. A head
     /// that needs more than P - `slots` can also wait for slots that sends
     /// passing an earlier head still hold. The third keeps a send
