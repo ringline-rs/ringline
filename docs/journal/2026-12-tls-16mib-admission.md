@@ -649,7 +649,18 @@ backends:
   `DriverCtx::close` is reached only from a TLS encrypt failure during a
   send, which the public API cannot trigger, so no test covers it.
 
-io_uring: RESULT_PLACEHOLDER
+io_uring: `experiments/split-send-verify.toml` on 6c43f1ec, Linux 7.3.4
+(`debian-13-7.3-mainline`), run `01a261c0-34bb-719a-17c6-d96cb527289b`
+(context `01a25fe0-9572-7043-aabd-95d9d3a97468`): every gate passes,
+including the new `gate_clippy_noaccept` (`--workspace --exclude
+ringline-bench`), and the eleven mutations turn the tests red (exit 101),
+`guard_batch_behind` among them. That one failed for a reason other than
+its assertion: with the fix removed the batch resolved on its first poll,
+and the test's later `.await` panicked with "polled after completion" in
+the handler. a099b468 keeps the first poll's result, so the mutation fails
+at `assert!(batch_waited)`; re-run on a099b468:
+`01a26245-c14d-71e7-0f9b-7c57757ce520`. `fwd_split_only` stays green, as
+in the third review.
 
 ### A/B prediction (written before the arms run)
 
