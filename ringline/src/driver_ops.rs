@@ -30,6 +30,35 @@ use crate::runtime::DiskIoKey;
 use crate::runtime::Executor;
 use crate::runtime::send_completion::SendId;
 
+/// The send-pool slots a send batch takes
+/// ([`DriverOps::batch_zero_copy_slots`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BatchSlots {
+    /// The slots the batch cannot be sent without: on io_uring, one for a
+    /// plaintext batch's copy parts and none for guards alone.
+    pub(crate) required: usize,
+    /// The batch is gathered into one slot when a slot is free: on io_uring,
+    /// a plaintext batch with guards below `send_zc_threshold` that fits a
+    /// slot.
+    pub(crate) gathers: bool,
+}
+
+impl BatchSlots {
+    /// `slots` slots that the batch needs whatever the pool holds.
+    pub(crate) fn required(slots: usize) -> Self {
+        BatchSlots {
+            required: slots,
+            gathers: false,
+        }
+    }
+
+    /// The slots the batch takes when it is submitted with a slot free: what
+    /// admission charges a batch that waits.
+    pub(crate) fn taken(self) -> usize {
+        self.required.max(usize::from(self.gathers))
+    }
+}
+
 /// The socket option a `SockOptFuture` reads or writes on a TCP connection.
 /// On mio a connection has at most one operation in flight; on io_uring an
 /// install a dropped future left in flight and a new future's install can
@@ -193,7 +222,10 @@ pub(crate) trait DriverOps<'a> {
     /// The send-pool slots a [`batch_zero_copy`](Self::batch_zero_copy)
     /// batch of `parts` takes. The portable driver refuses it with
     /// [`io::ErrorKind::Unsupported`].
-    fn batch_zero_copy_slots(&self, parts: &[crate::handler::SendPart<'_>]) -> io::Result<usize>;
+    fn batch_zero_copy_slots(
+        &self,
+        parts: &[crate::handler::SendPart<'_>],
+    ) -> io::Result<BatchSlots>;
 
     /// Submit a [`batch_zero_copy`](Self::batch_zero_copy) batch of `parts`
     /// on `conn` under `id` through [`send_parts`](Self::send_parts), and
