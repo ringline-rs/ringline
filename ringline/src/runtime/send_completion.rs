@@ -163,7 +163,9 @@ pub enum SendAdmissionOrder {
     ///   connection's last settled send did not wait for room in the socket.
     ///
     /// The second condition bounds how long the head waits on passing
-    /// sends. Passing sends never hold more than `slots`, and when `slots` is
+    /// sends. Passing sends never hold more than `slots` (one more for a
+    /// gathered guard-only batch admitted at no slots; see `BatchAdmission`),
+    /// and when `slots` is
     /// at most P - H, the head fits once the sends that did not pass hold at
     /// most P - H - `slots` slots, whatever the passing sends hold. A head
     /// that needs more than P - `slots` can also wait for slots that sends
@@ -181,7 +183,11 @@ pub enum SendAdmissionOrder {
 
 impl Default for SendAdmissionOrder {
     fn default() -> Self {
-        SendAdmissionOrder::Budget { slots: 32 }
+        // The allowance equals the largest send admitted whole in any pool
+        // (`SPLIT_MIN_SLOTS`).
+        SendAdmissionOrder::Budget {
+            slots: crate::handler::SPLIT_MIN_SLOTS as u16,
+        }
     }
 }
 
@@ -782,6 +788,63 @@ impl SendCompletions {
             sealed: false,
         });
         self.push_ticket(conn_index, id);
+        id
+    }
+
+    /// Enqueue the next piece of a split bounded send on `conn_index` and
+    /// return its id (`Admission`, RINGLINE-72).
+    ///
+    /// The piece goes ahead of the connection's other waiting sends, behind
+    /// any sealed tickets at the front (their records were sealed first), so
+    /// a bounded send made between two pieces waits behind the rest of them.
+    /// The connection then takes a new place at the back of the worker
+    /// queue: the connections waiting ahead of it are served before its next
+    /// piece. Its old entry, if any, goes stale and is dropped by `front` or
+    /// `compact`.
+    pub(crate) fn enqueue_next_piece(
+        &mut self,
+        conn_index: u32,
+        generation: u32,
+        required_slots: usize,
+        task_id: u32,
+    ) -> SendId {
+        let id = self.insert(Entry {
+            conn_index,
+            task_id,
+            state: Completion::Waiting {
+                generation,
+                required_slots,
+                woken_in: 0,
+            },
+            waited_for_room: false,
+            sealed: false,
+        });
+        let key = conn_index as usize;
+        if self.tickets.len() <= key {
+            self.tickets.resize_with(key + 1, ConnTickets::default);
+        }
+        let sealed_ahead = {
+            let t = &self.tickets[key];
+            t.queue
+                .iter()
+                .take_while(|q| self.entry(**q).is_some_and(|e| e.sealed))
+                .count()
+        };
+        let t = &mut self.tickets[key];
+        t.queue.insert(sealed_ahead, id);
+        if t.entry == 0 {
+            self.waiting_live += 1;
+        }
+        self.next_token = self.next_token.wrapping_add(1).max(1);
+        t.entry = self.next_token;
+        self.waiting.push_back(WorkerEntry {
+            conn_index,
+            token: t.entry,
+        });
+        let waiting_here = t.queue.len() as u64;
+        self.counters.conn_tickets_max = self.counters.conn_tickets_max.max(waiting_here);
+        self.waiter_left();
+        self.compact_if_mostly_stale();
         id
     }
 
@@ -1648,7 +1711,7 @@ impl SendCompletions {
         conn_index: u32,
         generation: u32,
         kind: io::ErrorKind,
-        msg: &'static str,
+        msg: &str,
     ) -> Vec<u32> {
         let mut wakes = Vec::new();
         let old_head = self.front();
@@ -1774,6 +1837,35 @@ impl Executor {
             .enqueue(conn_index, generation, required_slots, task_id)
     }
 
+    /// [`SendCompletions::enqueue_next_piece`]. `Admission`, after a piece
+    /// of a split send is admitted.
+    pub(crate) fn enqueue_next_send_piece(
+        &mut self,
+        conn_index: u32,
+        generation: u32,
+        required_slots: usize,
+        task_id: u32,
+    ) -> SendId {
+        let id = self.send_completions.enqueue_next_piece(
+            conn_index,
+            generation,
+            required_slots,
+            task_id,
+        );
+        // The connection left its place in the worker queue, so the head may
+        // now be another connection's send, which nothing else wakes until
+        // slots return.
+        // Woken even when it is the calling task's: another future that task
+        // polled earlier in this pass may own it and has already returned
+        // pending.
+        if self.send_completions.front() != Some(id)
+            && let Some(head) = self.send_completions.head_task()
+        {
+            let _ = self.wake_task(head);
+        }
+        id
+    }
+
     /// [`SendCompletions::register`], owned by the polling task. The
     /// awaiting send APIs, before they submit.
     pub(crate) fn register_send(&mut self, conn_index: u32) -> SendId {
@@ -1869,6 +1961,13 @@ impl Executor {
     /// points, through `send_ctx`.
     pub(crate) fn send_waiting_on(&self, conn_index: u32) -> bool {
         self.send_completions.has_waiting(conn_index)
+    }
+
+    /// The connections with a send or sealed TLS output waiting in the
+    /// admission FIFO (`metrics::send_admission`).
+    #[cfg_attr(not(has_io_uring), allow(dead_code))]
+    pub(crate) fn send_waiters(&self) -> usize {
+        self.send_completions.waiting_live
     }
 
     /// [`SendCompletions::count_waited`]. `admission_decision`, when a
@@ -2036,7 +2135,7 @@ impl Executor {
         conn_index: u32,
         generation: u32,
         kind: io::ErrorKind,
-        msg: &'static str,
+        msg: &str,
     ) {
         for task_id in self
             .send_completions
@@ -3681,5 +3780,42 @@ mod tests {
         q.push_sealed(2, 0, 1, false);
         assert_eq!(q.counters.tls_output_waited, 1);
         assert_eq!(q.counters.conn_tickets_max, 0);
+    }
+
+    /// The next piece of a split send goes behind its connection's sealed
+    /// ticket and ahead of the connection's other waiting send, and the
+    /// connection moves to the back of the worker queue, behind a connection
+    /// that was waiting before the piece was enqueued.
+    #[test]
+    fn the_next_piece_of_a_split_send_keeps_its_connection_s_order_and_queues_last() {
+        const A: u32 = 1;
+        const B: u32 = 2;
+        let mut q = SendCompletions::new();
+        let a1 = q.enqueue(A, 0, 4, task(1));
+        // A second bounded send on A, made while the first piece waited: A
+        // keeps its place at the head of the worker queue through it.
+        let a_later = q.enqueue(A, 0, 1, task(1));
+        let b1 = q.enqueue(B, 0, 4, task(2));
+        assert!(q.turn(a1, 8));
+        q.mark_submitted(a1);
+        let sealed = q.push_sealed(A, 0, 1, true);
+        let piece = q.enqueue_next_piece(A, 0, 4, task(1));
+        assert_eq!(
+            q.tickets[A as usize].queue,
+            VecDeque::from([sealed, piece, a_later]),
+            "behind the sealed ticket, ahead of the later send"
+        );
+        assert_eq!(q.waiting_live, 2, "one live entry for each connection");
+        assert_eq!(
+            q.front(),
+            Some(b1),
+            "B, waiting before the piece, is the head"
+        );
+        assert!(q.turn(b1, 8));
+        q.mark_submitted(b1);
+        assert_eq!(q.front(), Some(sealed), "then A, sealed output first");
+        q.remove_sealed(sealed);
+        assert!(q.turn(piece, 8), "the piece before the later send");
+        assert!(!q.turn(a_later, 8));
     }
 }

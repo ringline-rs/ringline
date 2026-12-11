@@ -548,7 +548,9 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
         if let Some(e) = self.core.send_queues[conn.index as usize].closing_refusal() {
             return Err(e);
         }
-        if let Some(e) = crate::handler::write_shutdown_refusal(conn_state.write) {
+        if let Some(e) = self.core.send_queues[conn.index as usize]
+            .write_shutdown_refusal(conn_state.write, conn.generation)
+        {
             return Err(e);
         }
         // As the io_uring `send`: a record queued after the close_notify
@@ -558,11 +560,20 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
         }
         // Every non-waiting mio send comes through here and is queued in
         // order on the connection, so each is refused behind a waiting one,
-        // guards included. `forward_to_conn` queues its chunks from the event loop
-        // (`Driver::forward_push`) and is not refused: it can go out ahead of
-        // a waiting send.
+        // guards included. `forward_to_conn` queues its chunks from the event
+        // loop (`Driver::forward_push`), which does not check
+        // `ticket_waiting`: a chunk can go out ahead of a waiting send, which
+        // has queued nothing. It does check `split_refusal`, since a chunk
+        // queued between two pieces would land inside the message.
         if self.core.ticket_waiting {
             return Err(ticket_waiting_error());
+        }
+        // A split bounded send between pieces: see `ConnSendState::split_open`.
+        // Defensive: between pieces the next piece waits in the FIFO, so
+        // `ticket_waiting` has refused the send already. This keeps the
+        // refusal if a piece is ever between pieces without a waiting ticket.
+        if let Some(e) = self.core.send_queues[conn.index as usize].split_refusal(conn.generation) {
+            return Err(e);
         }
 
         // TLS path: encrypt and push ciphertext into the pending send queue.
@@ -651,7 +662,9 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
         if let Some(e) = self.core.send_queues[conn.index as usize].closing_refusal() {
             return Err(e);
         }
-        if let Some(e) = crate::handler::write_shutdown_refusal(conn_state.write) {
+        if let Some(e) = self.core.send_queues[conn.index as usize]
+            .write_shutdown_refusal(conn_state.write, conn.generation)
+        {
             return Err(e);
         }
         if self.backend_conns[conn.index as usize].close_notify_queued {
@@ -790,9 +803,17 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
             if cs.close_requested() {
                 return;
             }
-            cs.lifecycle = crate::connection::Lifecycle::Closing;
         } else {
             return;
+        }
+        // A split bounded send between pieces: shut the write half first, so
+        // no close_notify follows the queued prefix of its message
+        // (`ConnSendState::truncate_split_open`).
+        if self.core.send_queues[conn.index as usize].truncate_split_open(conn.generation) {
+            self.shutdown_write(conn);
+        }
+        if let Some(cs) = self.core.connections.get_mut(conn.index) {
+            cs.lifecycle = crate::connection::Lifecycle::Closing;
         }
         let tls =
             !self.core.tls_table.is_null() && unsafe { (*self.core.tls_table).has(conn.index) };

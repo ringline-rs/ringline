@@ -1,0 +1,266 @@
+[
+ {
+  "id": "01a25fe5-744e-7121-9c46-f81f9eb73224",
+  "label": "r0-rl72p2base2048-ringline-tls-memory-4194304",
+  "rep": 0,
+  "cell": "base",
+  "value": 4194304,
+  "slots": "2048"
+ },
+ {
+  "id": "01a25fe5-74bb-7162-98f1-c1ab1786a9b6",
+  "label": "r0-rl72p2base2048-ringline-tls-memory-1048576",
+  "rep": 0,
+  "cell": "base",
+  "value": 1048576,
+  "slots": "2048"
+ },
+ {
+  "id": "01a25fe5-7519-7154-9970-5611e096343d",
+  "label": "r0-rl72p2split2048-ringline-tls-memory-1048576",
+  "rep": 0,
+  "cell": "split",
+  "value": 1048576,
+  "slots": "2048"
+ },
+ {
+  "id": "01a25fe5-757e-7136-d900-c8ee5f534257",
+  "label": "r0-rl72p2split2048-ringline-tls-memory-16777216",
+  "rep": 0,
+  "cell": "split",
+  "value": 16777216,
+  "slots": "2048"
+ },
+ {
+  "id": "01a25fe5-75e0-715f-f300-bc977b9bd57d",
+  "label": "r0-rl72p2split2048-ringline-tls-memory-4194304",
+  "rep": 0,
+  "cell": "split",
+  "value": 4194304,
+  "slots": "2048"
+ },
+ {
+  "id": "01a25fe5-764c-71cb-e9db-2569b262b986",
+  "label": "r0-rl72p2base22048-ringline-tls-memory-16777216",
+  "rep": 0,
+  "cell": "base2",
+  "value": 16777216,
+  "slots": "2048"
+ },
+ {
+  "id": "01a25fe5-76ae-7157-f6b1-9f2d8a13ad66",
+  "label": "r0-rl72p2base2048-ringline-tls-memory-16777216",
+  "rep": 0,
+  "cell": "base",
+  "value": 16777216,
+  "slots": "2048"
+ },
+ {
+  "id": "01a25fe5-7713-7156-1908-2ee8d8cc386d",
+  "label": "r0-rl72p2split1024-ringline-tls-memory-16777216",
+  "rep": 0,
+  "cell": "split",
+  "value": 16777216,
+  "slots": "1024"
+ },
+ {
+  "id": "01a25fe5-777d-71e8-f199-6b57e49dbc49",
+  "label": "r1-rl72p2base2048-ringline-tls-memory-1048576",
+  "rep": 1,
+  "cell": "base",
+  "value": 1048576,
+  "slots": "2048"
+ },
+ {
+  "id": "01a25fe5-77e8-71e1-0799-808af3f7a88d",
+  "label": "r1-rl72p2split1024-ringline-tls-memory-16777216",
+  "rep": 1,
+  "cell": "split",
+  "value": 16777216,
+  "slots": "1024"
+ },
+ {
+  "id": "01a25fe5-7854-7188-8a0c-d2811b3673bd",
+  "label": "r1-rl72p2split2048-ringline-tls-memory-1048576",
+  "rep": 1,
+  "cell": "split",
+  "value": 1048576,
+  "slots": "2048"
+ },
+ {
+  "id": "01a25fe5-78be-7175-0d2b-7b5a6dbc05c2",
+  "label": "r1-rl72p2base22048-ringline-tls-memory-16777216",
+  "rep": 1,
+  "cell": "base2",
+  "value": 16777216,
+  "slots": "2048"
+ },
+ {
+  "id": "01a25fe5-792b-71c9-feb8-3ecf91af6b95",
+  "label": "r1-rl72p2split2048-ringline-tls-memory-4194304",
+  "rep": 1,
+  "cell": "split",
+  "value": 4194304,
+  "slots": "2048"
+ },
+ {
+  "id": "01a25fe5-79a8-71e1-d47e-f7c3ce3f7764",
+  "label": "r1-rl72p2base2048-ringline-tls-memory-4194304",
+  "rep": 1,
+  "cell": "base",
+  "value": 4194304,
+  "slots": "2048"
+ },
+ {
+  "id": "01a25fe5-7a27-7184-71d7-e4d539ee4989",
+  "label": "r1-rl72p2split2048-ringline-tls-memory-16777216",
+  "rep": 1,
+  "cell": "split",
+  "value": 16777216,
+  "slots": "2048"
+ },
+ {
+  "id": "01a25fe5-7a9f-71be-4a39-1773e95bc447",
+  "label": "r1-rl72p2base2048-ringline-tls-memory-16777216",
+  "rep": 1,
+  "cell": "base",
+  "value": 16777216,
+  "slots": "2048"
+ },
+ {
+  "id": "01a25fe5-7b0b-715a-6bcb-aa617701d864",
+  "label": "r2-rl72p2base2048-ringline-tls-memory-1048576",
+  "rep": 2,
+  "cell": "base",
+  "value": 1048576,
+  "slots": "2048"
+ },
+ {
+  "id": "01a25fe5-7b5f-71ed-08e6-3abb05bcd1f2",
+  "label": "r2-rl72p2split2048-ringline-tls-memory-16777216",
+  "rep": 2,
+  "cell": "split",
+  "value": 16777216,
+  "slots": "2048"
+ },
+ {
+  "id": "01a25fe5-7cda-7158-36f9-2d5a50898c89",
+  "label": "r2-rl72p2base2048-ringline-tls-memory-16777216",
+  "rep": 2,
+  "cell": "base",
+  "value": 16777216,
+  "slots": "2048"
+ },
+ {
+  "id": "01a25fe5-7d63-71ef-9679-c5c6362b97b2",
+  "label": "r2-rl72p2split2048-ringline-tls-memory-4194304",
+  "rep": 2,
+  "cell": "split",
+  "value": 4194304,
+  "slots": "2048"
+ },
+ {
+  "id": "01a25fe5-7dcb-7117-0130-5f76f322f6e7",
+  "label": "r2-rl72p2base2048-ringline-tls-memory-4194304",
+  "rep": 2,
+  "cell": "base",
+  "value": 4194304,
+  "slots": "2048"
+ },
+ {
+  "id": "01a25fe5-7e3f-71bd-3932-5ada44743340",
+  "label": "r2-rl72p2base22048-ringline-tls-memory-16777216",
+  "rep": 2,
+  "cell": "base2",
+  "value": 16777216,
+  "slots": "2048"
+ },
+ {
+  "id": "01a25fe5-7eb5-717d-630c-d33a5c798c8f",
+  "label": "r2-rl72p2split1024-ringline-tls-memory-16777216",
+  "rep": 2,
+  "cell": "split",
+  "value": 16777216,
+  "slots": "1024"
+ },
+ {
+  "id": "01a25fe5-7f28-71b4-335b-eeff8be50758",
+  "label": "r2-rl72p2split2048-ringline-tls-memory-1048576",
+  "rep": 2,
+  "cell": "split",
+  "value": 1048576,
+  "slots": "2048"
+ },
+ {
+  "id": "01a25fe5-7fa3-7139-1cbb-268a8bdde415",
+  "label": "r3-rl72p2split2048-ringline-tls-memory-4194304",
+  "rep": 3,
+  "cell": "split",
+  "value": 4194304,
+  "slots": "2048"
+ },
+ {
+  "id": "01a25fe5-801a-712c-4058-5c640afc5ef1",
+  "label": "r3-rl72p2split1024-ringline-tls-memory-16777216",
+  "rep": 3,
+  "cell": "split",
+  "value": 16777216,
+  "slots": "1024"
+ },
+ {
+  "id": "01a25fe5-808f-71e5-7fd6-0db63e923355",
+  "label": "r3-rl72p2base22048-ringline-tls-memory-16777216",
+  "rep": 3,
+  "cell": "base2",
+  "value": 16777216,
+  "slots": "2048"
+ },
+ {
+  "id": "01a25fe5-810e-7177-6eba-20817f43fef2",
+  "label": "r3-rl72p2base2048-ringline-tls-memory-4194304",
+  "rep": 3,
+  "cell": "base",
+  "value": 4194304,
+  "slots": "2048"
+ },
+ {
+  "id": "01a25fe5-8178-71bc-6d6f-bdbc05ec3cd4",
+  "label": "r3-rl72p2base2048-ringline-tls-memory-16777216",
+  "rep": 3,
+  "cell": "base",
+  "value": 16777216,
+  "slots": "2048"
+ },
+ {
+  "id": "01a25fe5-81e8-718f-f6b3-60b11199a2e5",
+  "label": "r3-rl72p2split2048-ringline-tls-memory-16777216",
+  "rep": 3,
+  "cell": "split",
+  "value": 16777216,
+  "slots": "2048"
+ },
+ {
+  "id": "01a25fe5-8261-7101-20e2-cdcc8d669e0b",
+  "label": "r3-rl72p2base2048-ringline-tls-memory-1048576",
+  "rep": 3,
+  "cell": "base",
+  "value": 1048576,
+  "slots": "2048"
+ },
+ {
+  "id": "01a25fe5-82e1-7187-75fd-c65201618f26",
+  "label": "r3-rl72p2split2048-ringline-tls-memory-1048576",
+  "rep": 3,
+  "cell": "split",
+  "value": 1048576,
+  "slots": "2048"
+ },
+ {
+  "id": "01a25fe5-8355-71d2-5ec7-ac83d0718f05",
+  "label": "r0-rl72p2base1024-ringline-tls-memory-16777216",
+  "rep": 0,
+  "cell": "base",
+  "value": 16777216,
+  "slots": "1024"
+ }
+]

@@ -447,7 +447,12 @@ impl<'a> DriverCtx<'a> {
         if let Some(e) = self.core.send_queues[conn.index as usize].closing_refusal() {
             return Err(e);
         }
-        if let Some(e) = crate::handler::write_shutdown_refusal(conn_state.write) {
+        if let Some(e) = self.core.send_queues[conn.index as usize]
+            .write_shutdown_refusal(conn_state.write, conn.generation)
+        {
+            return Err(e);
+        }
+        if let Some(e) = self.core.send_queues[conn.index as usize].split_refusal(conn.generation) {
             return Err(e);
         }
         let needed = self.batch_plain_slots(parts)?;
@@ -961,11 +966,20 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
         if let Some(e) = self.core.send_queues[conn.index as usize].closing_refusal() {
             return Err(e);
         }
-        if let Some(e) = crate::handler::write_shutdown_refusal(conn_state.write) {
+        if let Some(e) = self.core.send_queues[conn.index as usize]
+            .write_shutdown_refusal(conn_state.write, conn.generation)
+        {
             return Err(e);
         }
         if !bounded && self.core.ticket_waiting {
             return Err(ticket_waiting_error());
+        }
+        // A split bounded send between pieces: see `ConnSendState::split_open`.
+        if !bounded
+            && let Some(e) =
+                self.core.send_queues[conn.index as usize].split_refusal(conn.generation)
+        {
+            return Err(e);
         }
 
         // SAFETY: read-only probe; see the `tls_table` field's contract.
@@ -1180,6 +1194,15 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
             if conn_state.close_requested() {
                 return;
             }
+            // A split bounded send between pieces: shut the write half
+            // first, so no close_notify follows the queued prefix of its
+            // message (`ConnSendState::truncate_split_open`).
+            if self.core.send_queues[conn.index as usize].truncate_split_open(conn.generation) {
+                self.shutdown_write(conn);
+            }
+            let Some(conn_state) = self.core.connections.get_mut(conn.index) else {
+                return;
+            };
             conn_state.lifecycle = crate::connection::Lifecycle::Closing;
             // No alert once a write shutdown has been requested: the rule
             // `Driver::queue_tls_close_notify` applies to the application's

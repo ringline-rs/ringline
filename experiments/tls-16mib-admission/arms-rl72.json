@@ -1,0 +1,290 @@
+[
+ {
+  "id": "01a25eb6-5ad5-71a3-e7cc-f94440c7cbb7",
+  "label": "r0-rl72base-ringline-tls-memory-16777216",
+  "rep": 0,
+  "cell": "base",
+  "value": 16777216,
+  "slots": "2048",
+  "piece": "0"
+ },
+ {
+  "id": "01a25eb6-5b99-7196-fc39-88ef41e8470f",
+  "label": "r0-rl72piece-ringline-tls-memory-16777216",
+  "rep": 0,
+  "cell": "piece",
+  "value": 16777216,
+  "slots": "2048",
+  "piece": "1052672"
+ },
+ {
+  "id": "01a25eb6-5c25-71c1-833e-bb34a16ede3d",
+  "label": "r0-rl72s8192-ringline-tls-memory-16777216",
+  "rep": 0,
+  "cell": "s8192",
+  "value": 16777216,
+  "slots": "8192",
+  "piece": "0"
+ },
+ {
+  "id": "01a25eb6-5cea-717d-5bde-cc8457910a99",
+  "label": "r0-rl72piece-ringline-tls-memory-1048576",
+  "rep": 0,
+  "cell": "piece",
+  "value": 1048576,
+  "slots": "2048",
+  "piece": "1052672"
+ },
+ {
+  "id": "01a25eb6-649e-7184-ebb1-906bdedd7979",
+  "label": "r0-rl72piece-ringline-tls-memory-4194304",
+  "rep": 0,
+  "cell": "piece",
+  "value": 4194304,
+  "slots": "2048",
+  "piece": "1052672"
+ },
+ {
+  "id": "01a25eb6-6527-7163-6946-772d03c701fb",
+  "label": "r0-rl72base-ringline-tls-memory-1048576",
+  "rep": 0,
+  "cell": "base",
+  "value": 1048576,
+  "slots": "2048",
+  "piece": "0"
+ },
+ {
+  "id": "01a25eb6-65ad-7118-0f7a-d8391df86068",
+  "label": "r0-rl72base-ringline-tls-memory-4194304",
+  "rep": 0,
+  "cell": "base",
+  "value": 4194304,
+  "slots": "2048",
+  "piece": "0"
+ },
+ {
+  "id": "01a25eb6-6658-7172-139d-8fcdd1fc9012",
+  "label": "r0-rl72base2-ringline-tls-memory-16777216",
+  "rep": 0,
+  "cell": "base2",
+  "value": 16777216,
+  "slots": "2048",
+  "piece": "0"
+ },
+ {
+  "id": "01a25eb6-670d-7118-23a6-2806963966d3",
+  "label": "r1-rl72base-ringline-tls-memory-16777216",
+  "rep": 1,
+  "cell": "base",
+  "value": 16777216,
+  "slots": "2048",
+  "piece": "0"
+ },
+ {
+  "id": "01a25eb6-6903-710c-2ee0-14d1ca49b917",
+  "label": "r1-rl72piece-ringline-tls-memory-16777216",
+  "rep": 1,
+  "cell": "piece",
+  "value": 16777216,
+  "slots": "2048",
+  "piece": "1052672"
+ },
+ {
+  "id": "01a25eb6-6998-71e4-d3ad-6c0e71bcb296",
+  "label": "r1-rl72s8192-ringline-tls-memory-16777216",
+  "rep": 1,
+  "cell": "s8192",
+  "value": 16777216,
+  "slots": "8192",
+  "piece": "0"
+ },
+ {
+  "id": "01a25eb6-6ac5-71c7-1468-ef29514e9edb",
+  "label": "r1-rl72base2-ringline-tls-memory-16777216",
+  "rep": 1,
+  "cell": "base2",
+  "value": 16777216,
+  "slots": "2048",
+  "piece": "0"
+ },
+ {
+  "id": "01a25eb6-6b5d-71da-b771-97e5e91cb27f",
+  "label": "r1-rl72piece-ringline-tls-memory-4194304",
+  "rep": 1,
+  "cell": "piece",
+  "value": 4194304,
+  "slots": "2048",
+  "piece": "1052672"
+ },
+ {
+  "id": "01a25eb6-6be1-71db-836f-ab0414f7487d",
+  "label": "r1-rl72base-ringline-tls-memory-4194304",
+  "rep": 1,
+  "cell": "base",
+  "value": 4194304,
+  "slots": "2048",
+  "piece": "0"
+ },
+ {
+  "id": "01a25eb6-6ce1-71ff-b1dc-8827727f63b2",
+  "label": "r1-rl72piece-ringline-tls-memory-1048576",
+  "rep": 1,
+  "cell": "piece",
+  "value": 1048576,
+  "slots": "2048",
+  "piece": "1052672"
+ },
+ {
+  "id": "01a25eb6-6d44-7117-d5f6-02d4984f63a2",
+  "label": "r1-rl72base-ringline-tls-memory-1048576",
+  "rep": 1,
+  "cell": "base",
+  "value": 1048576,
+  "slots": "2048",
+  "piece": "0"
+ },
+ {
+  "id": "01a25eb6-6dc9-71ec-1bbb-92ce68704289",
+  "label": "r2-rl72s8192-ringline-tls-memory-16777216",
+  "rep": 2,
+  "cell": "s8192",
+  "value": 16777216,
+  "slots": "8192",
+  "piece": "0"
+ },
+ {
+  "id": "01a25eb6-6e4b-7158-bcc3-668edf244b66",
+  "label": "r2-rl72base-ringline-tls-memory-1048576",
+  "rep": 2,
+  "cell": "base",
+  "value": 1048576,
+  "slots": "2048",
+  "piece": "0"
+ },
+ {
+  "id": "01a25eb6-6eca-71ee-f79c-f718f0124ae2",
+  "label": "r2-rl72base-ringline-tls-memory-4194304",
+  "rep": 2,
+  "cell": "base",
+  "value": 4194304,
+  "slots": "2048",
+  "piece": "0"
+ },
+ {
+  "id": "01a25eb6-70a0-7177-d2d5-3c1c543aec59",
+  "label": "r2-rl72piece-ringline-tls-memory-1048576",
+  "rep": 2,
+  "cell": "piece",
+  "value": 1048576,
+  "slots": "2048",
+  "piece": "1052672"
+ },
+ {
+  "id": "01a25eb6-796b-71cf-c747-72393ba74d8e",
+  "label": "r2-rl72base-ringline-tls-memory-16777216",
+  "rep": 2,
+  "cell": "base",
+  "value": 16777216,
+  "slots": "2048",
+  "piece": "0"
+ },
+ {
+  "id": "01a25eb6-7ec0-711a-c053-18bd135f7fb0",
+  "label": "r2-rl72base2-ringline-tls-memory-16777216",
+  "rep": 2,
+  "cell": "base2",
+  "value": 16777216,
+  "slots": "2048",
+  "piece": "0"
+ },
+ {
+  "id": "01a25eb6-7f44-7144-806e-65e1e5512daf",
+  "label": "r2-rl72piece-ringline-tls-memory-4194304",
+  "rep": 2,
+  "cell": "piece",
+  "value": 4194304,
+  "slots": "2048",
+  "piece": "1052672"
+ },
+ {
+  "id": "01a25eb6-7fb8-711e-827f-da5ccde7e691",
+  "label": "r2-rl72piece-ringline-tls-memory-16777216",
+  "rep": 2,
+  "cell": "piece",
+  "value": 16777216,
+  "slots": "2048",
+  "piece": "1052672"
+ },
+ {
+  "id": "01a25eb6-8027-714d-0038-8a5d422fadb8",
+  "label": "r3-rl72base2-ringline-tls-memory-16777216",
+  "rep": 3,
+  "cell": "base2",
+  "value": 16777216,
+  "slots": "2048",
+  "piece": "0"
+ },
+ {
+  "id": "01a25eb6-80c5-7109-2941-8127d9f58d70",
+  "label": "r3-rl72base-ringline-tls-memory-1048576",
+  "rep": 3,
+  "cell": "base",
+  "value": 1048576,
+  "slots": "2048",
+  "piece": "0"
+ },
+ {
+  "id": "01a25eb6-813d-7112-6156-7fdb7b1a20b3",
+  "label": "r3-rl72piece-ringline-tls-memory-16777216",
+  "rep": 3,
+  "cell": "piece",
+  "value": 16777216,
+  "slots": "2048",
+  "piece": "1052672"
+ },
+ {
+  "id": "01a25eb6-81c1-71ed-bf70-586e8d7e91d0",
+  "label": "r3-rl72piece-ringline-tls-memory-1048576",
+  "rep": 3,
+  "cell": "piece",
+  "value": 1048576,
+  "slots": "2048",
+  "piece": "1052672"
+ },
+ {
+  "id": "01a25eb6-8251-7154-c98c-e630c323b22f",
+  "label": "r3-rl72base-ringline-tls-memory-4194304",
+  "rep": 3,
+  "cell": "base",
+  "value": 4194304,
+  "slots": "2048",
+  "piece": "0"
+ },
+ {
+  "id": "01a25eb6-82e1-7142-9a90-3dfe28a4a37a",
+  "label": "r3-rl72s8192-ringline-tls-memory-16777216",
+  "rep": 3,
+  "cell": "s8192",
+  "value": 16777216,
+  "slots": "8192",
+  "piece": "0"
+ },
+ {
+  "id": "01a25eb6-837d-7141-a9c8-997175276ee5",
+  "label": "r3-rl72base-ringline-tls-memory-16777216",
+  "rep": 3,
+  "cell": "base",
+  "value": 16777216,
+  "slots": "2048",
+  "piece": "0"
+ },
+ {
+  "id": "01a25eb6-8406-7162-5b38-11e2c19fd1ba",
+  "label": "r3-rl72piece-ringline-tls-memory-4194304",
+  "rep": 3,
+  "cell": "piece",
+  "value": 4194304,
+  "slots": "2048",
+  "piece": "1052672"
+ }
+]
