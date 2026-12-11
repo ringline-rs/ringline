@@ -11,7 +11,7 @@
   arms labelled `rl74`), `01a262f1-18d0-7049-a2a9-f76becce1c81` (io_uring
   gate) · EC2: BAKEOFF-30, brayniac/bakeoff PR #21 (2622dd0),
   `cachebench/results/ec2-runcap2/` · autobahn doc
-  `experiments/RINGLINE-74-run-cap-default`
+  `experiments/ringline-74-run-cap-default`
 
 ## Goal
 
