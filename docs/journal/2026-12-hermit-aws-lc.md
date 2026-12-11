@@ -7,7 +7,7 @@
   data. The prerequisites are newlib, the kernel's `mman` feature, and an
   implementation of 12 pthread functions (with the cmake builder), which
   neither newlib nor the kernel provides. The toolchain's own `libpthread.a` linked but hung at
-  AWS-LC's first initialisation; a 140-line prototype Rust shim worked (uncontended, one thread). Measured on
+  AWS-LC's first initialisation; a prototype Rust shim of about 150 lines worked (uncontended, one thread). Measured on
   upstream Hermit (hermit-rs `571c2d29`), not on Ringkern, and for the
   probe below, not for ringline: ringline's Hermit build with aws-lc-rs was
   only `cargo check`ed. The Hermit provider selection is unchanged here.
@@ -269,7 +269,7 @@ What a switch would cost, inferred from the measurements above:
   candidates are the 12 functions (13 with the cc builder) exported by the kernel with the C ABI
   (the kernel already has semaphores and recursive mutexes), a small shim
   crate built only for Hermit, or a fixed pthreads-embedded. The probe's
-  shim shows the size of the second (140 lines) but is not
+  shim shows the size of the second (about 150 lines) but is not
   production code: no contention testing, no key destructors, a global
   lock table. Ringkern vendors and tests ringline on Hermit, so most of
   this lands in the ringkern repository (private), not here.
