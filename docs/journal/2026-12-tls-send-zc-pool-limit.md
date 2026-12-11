@@ -1,6 +1,6 @@
 # TLS zero-copy at 4 MiB replies: what holds the send pool
 
-- **Status:** closed, GO. `ZeroCopyHeld` is the default (RINGLINE-68); `PoolUsed` stays public, and RINGLINE-69 decides whether to remove it.
+- **Status:** closed, GO. `ZeroCopyHeld` is the default (RINGLINE-68); RINGLINE-69 removed the `PoolUsed` arm and the setting with it (2026-12-11), leaving the rule below unconditional.
 - **Span:** Dec 2026 · RINGLINE-65, closed in RINGLINE-68 · branch `task/ringline-65-*`, based on
   c061e18f (RINGLINE-64 merged, 0.7.0-alpha.262) · SystemsLab contexts
   `01a25b5e-d7d4-7048-dffa-420f6d237421` (io_uring gate) and
@@ -321,3 +321,33 @@ Prediction results: 1 holds (rack, three arms, and EC2 occupancy);
 2 holds (`used8k` held 1390 slots on rep 0, 1440 over 4 reps); 3 holds
 (4 MiB: 5.80-6.47 against 0.76-0.91 runs/req; 1 MiB within the floor); 4
 holds for used8k and held, not for used.
+
+## RINGLINE-69: the setting goes, the rule stays
+
+Owner decision 2026-12-11, before 0.7.0: `TlsSendZcPoolLimit`,
+`Config::tls_send_zc_pool_limit`, `ConfigBuilder::tls_send_zc_pool_limit` and
+the bench server's `--tls-send-zc-pool-limit` are removed (commit e55471b9 on
+branch `task/ringline-69-6b1c459a-27137-0-6fa52eff`, 0.7.0-alpha.276). The
+`ZeroCopyHeld` count — a connection's zero-copy slots plus the run in hand,
+against half the pool — is now the only behaviour and is unconditional
+(`zc_pool_allows` in `ringline/src/backend/uring/driver.rs`). No new
+measurement: the removal rests on the numbers above.
+
+- The enum was unreleased, so removing it is not a breaking change; the
+  CHANGELOG names it under Removed anyway.
+- Kept: `zc_slots`, `zc_notif_slots` and `copy_slots` on the send slab, and the
+  `ringline/tls_zc_pool` metric group. The check still runs on every run, and
+  those are the counters RINGLINE-74 and RINGLINE-76 use to attribute refusals
+  (see `2026-12-tls-coalesced-run-cap.md` and
+  `2026-12-tls-send-offload.md`); this entry's own figures were taken with
+  them.
+- `SendCopyPool::over_half_used()` went with the setting: nothing counted the
+  whole pool any more. `SendSlab`'s `over_half_used()` stays, for the hold cap.
+- The bakeoff harness is a separate repository (`brayniac/bakeoff`). Its BAKEOFF
+  scripts that pass `--tls-send-zc-pool-limit` to ringline-bench, or set
+  `RINGLINE_EXP_TLS_ZC_POOL_LIMIT`, must drop the argument or the arm becomes
+  unbuildable; nothing in this repository reads the environment variable.
+- io_uring was type-checked only, by cross-compiling `x86_64-unknown-linux-gnu`
+  on macOS (a Linux C toolchain is not installed here): the workspace builds and
+  clippy passes with `-D warnings` for that target. The runtime figures remain
+  the rack and EC2 ones above.

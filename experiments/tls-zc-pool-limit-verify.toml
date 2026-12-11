@@ -1,12 +1,13 @@
-# The io_uring gate for RINGLINE-65: the TLS zero-copy pool limit
-# (`ConfigBuilder::tls_send_zc_pool_limit`) and the slab's count of slots held
-# by zero-copy and copying runs (`ringline/tls_zc_pool`), on a source tarball
-# staged on the context as {src}, in an ephemeral VM.
+# The io_uring gate for RINGLINE-65 and RINGLINE-69: the TLS zero-copy rule
+# (`zc_pool_allows` in ringline/src/backend/uring/driver.rs, fixed and
+# unconditional since RINGLINE-69 removed `TlsSendZcPoolLimit`) and the slab's
+# count of slots held by zero-copy and copying runs (`ringline/tls_zc_pool`),
+# on a source tarball staged on the context as {src}, in an ephemeral VM.
 #
 #   git archive --prefix=src/ -o src.tgz HEAD
 #   systemslab artifact upload src.tgz --name <name> --context <ctx>
 #   systemslab submit experiments/tls-zc-pool-limit-verify.toml --context <ctx> -p src=<name>
-name = "ringline TLS zc pool limit verify ({src}, {image})"
+name = "ringline TLS zero-copy rule verify ({src}, {image})"
 
 [params]
 src = "ringline-src.tgz"
@@ -69,14 +70,14 @@ mutate() {
   grep -c '^test result: ok' /home/anvil/test.out
   cargo test --locked -p ringline --features tls-buffered --lib tls > /home/anvil/test-buf.out 2>&1; echo "gate_test_tls_buffered=$?"
   grep -E '^test result|FAILED|panicked' /home/anvil/test-buf.out | head -20
-  grep -E 'zero_copy_held|over_half_used|run_slots_are_counted|tls_run' /home/anvil/test.out | head -30
+  grep -E 'zero_copy_held|half_the_pool|run_slots_are_counted|tls_run' /home/anvil/test.out | head -30
   [ "{mutations}" = "1" ] || exit 0
   D=ringline/src/backend/uring/driver.rs
   S=ringline/src/buffer/send_slab.rs
-  # ZeroCopyHeld lets every run go zero-copy.
-  mutate held_unbounded $D zero_copy_held 'TlsSendZcPoolLimit::ZeroCopyHeld => (slab.zc_slots() + run_slots) * 2 <= pool.slot_count(),' 'TlsSendZcPoolLimit::ZeroCopyHeld => true,'
-  # PoolUsed no longer copies at half the pool.
-  mutate used_ignored $D over_half_used 'TlsSendZcPoolLimit::PoolUsed => !pool.over_half_used(),' 'TlsSendZcPoolLimit::PoolUsed => true,'
+  # The half-pool rule lets every run go zero-copy.
+  mutate held_unbounded $D zero_copy_held 'let allowed = (slab.zc_slots() + run_slots) * 2 <= pool.slot_count();' 'let allowed = true;'
+  # The half-pool rule stops being half: the whole pool is allowed.
+  mutate half_factor_dropped $D half_the_pool 'let allowed = (slab.zc_slots() + run_slots) * 2 <= pool.slot_count();' 'let allowed = slab.zc_slots() + run_slots <= pool.slot_count();'
   # A pushed run is never counted, so ZeroCopyHeld sees no slots held.
   mutate not_counted $D zero_copy_held 'p.send_slab.note_run_pushed(slab_idx, zero_copy);' 'let _ = zero_copy;'
   # A zero-copy run waiting for notifications is not counted as such.
@@ -96,7 +97,7 @@ for gate in gate_backend gate_fmt gate_clippy_uring gate_clippy_mio gate_clippy_
   if grep -q "^${gate}=0" verify.log; then echo "ok   ${gate}"; else echo "FAIL ${gate}: $(grep -oE "^${gate}=.*" verify.log | head -1)"; fail=1; fi
 done
 [ "{mutations}" = "1" ] || exit $fail
-for m in held_unbounded used_ignored not_counted notif_uncounted listener_tls; do
+for m in held_unbounded half_factor_dropped not_counted notif_uncounted listener_tls; do
   v=$(grep -oE "^mutation_${m}=.*" verify.log | head -1 | cut -d= -f2)
   if [ -n "$v" ] && [ "$v" != "0" ] && [ "$v" != "anchor" ]; then echo "ok   mutation_${m} caught ($v)"; else echo "FAIL mutation_${m} not caught ($v)"; fail=1; fi
 done
