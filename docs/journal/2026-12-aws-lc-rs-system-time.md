@@ -177,7 +177,7 @@ Pair 1 is ringP r0 against awslcP r0, pair 2 ringP r1 against awslcP r1
 - `tcp_write_xmit` from the workers' own context falls 1.4-4.5 µs/req with
   aws-lc-rs, and bpftrace counts fewer skbs transmitted from the server's
   context (4.53-4.57 against 5.48-5.60 per request, two counter runs a side), which
-  suggests that more of the transmission happens elsewhere, presumably in
+  suggests that more of the transmission happens elsewhere, in
   softirq on the NIC queue CPUs, which is not worker system time. Where it
   moved was not measured.
 - User side, both pairs pooled: libc samples (memcpy, unresolved in the
@@ -271,9 +271,9 @@ A total of exactly 1024 per refusal means every refusal found 1024 slots
 held, so no run of any length could be admitted. This holds in all 20
 arms. Zero-copy runs hold their slots until the kernel's last
 notification for them, so the slots held scale with the push rate times
-the time to notification. The product predicts the ratio between providers
-(1.43 against 1.27 measured); assuming 32-slot runs, its absolute value is
-20-30% below the slots held that were measured. When the kernel posts that notification
+the time to notification. The product gives a provider ratio of 1.43 against
+1.27 measured; at the 32-slot run cap, an upper bound on slots per run,
+it is 20-30% below the slots held that were measured. When the kernel posts that notification
 relative to the peer's acknowledgement was not measured here. The counter
 line has both over cachecannon's window (`holdtime.py`,
 `holdtime-rl75.txt`, medians of the unprofiled cells):
@@ -333,7 +333,7 @@ Options for the refusal share, untested:
   pool does where refusals happen, as on the rack.
 - A run refused at the limit waits for slots to be released, instead of
   being sent copying. Its saving is bounded by the refusal share above
-  (about 6 µs/req), and it delays the reply by up to the notification
+  (3-6 µs/req), and it delays the reply by up to the notification
   time (7-10 ms here). Not proposed.
 - RINGLINE-71's shrink (`RINGLINE_EXP_RUN_SHRINK`), which sends the prefix
   the limit admits zero-copy: it never fired at cap 32 or 128 on the rack
@@ -343,7 +343,7 @@ Options for the refusal share, untested:
 
 Proposed follow-up task: "RINGLINE-75 follow-up: aws-lc-rs against ring at
 1 MiB and 4 MiB with refusals removed by a 4096-slot pool". Arms on the
-rack: aws-lc-rs and ring at `send_slots` 2048 and 4096, 1 MiB and 4 MiB, 4
+rack: aws-lc-rs and ring at `send_slots` 2048 and 4096, 1 MiB and 4 MiB, 8
 interleaved reps with a ring A-vs-A floor at each pool size; one profiled
 run a side at 4096 slots; and in every arm a per-connection capture of
 RTT, cwnd and bytes in flight (`ss -ti` snapshots, or a bpf probe) over
@@ -365,7 +365,9 @@ time falls by about 3-6 µs/req against its 2048-slot arms, and ring's by
 under 1. aws-lc-rs then stays 7-14 µs/req above ring at 1 MiB. A fall of
 12 µs/req or more, to within the floor of ring, would support the
 regression's 190 µs per run over the profile's 95. A fall under 1 µs/req
-with copied runs below 0.01 would refute the refusal account. With 4 runs
+with copied runs below 0.01 would argue against the refusal account,
+though at 8 runs a side (standard error about 2.8 µs/req) it still
+overlaps the 3 µs/req end. With 4 runs
 a side the standard error of such a difference is about 4 µs/req (fit2's
 provider term is ±3.4-4.6), so the follow-up needs 8 runs a side, and even
 then a fall between 6 and 12 µs/req decides nothing. At 4 MiB the copied
