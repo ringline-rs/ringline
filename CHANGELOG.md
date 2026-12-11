@@ -69,8 +69,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - The TLS zero-copy runs of `tls_send_zc_threshold` are kept to half the
   send pool: a run goes out copying when the slots held by zero-copy runs,
   the run's own included, would exceed half the pool, so ciphertext queued
-  behind a connection's send does not turn zero-copy off. No setting
-  chooses the rule and no effect on mio. On EC2 (c8gn.8xlarge, Linux
+  behind a connection's send does not turn zero-copy off. No effect on
+  mio. On EC2 (c8gn.8xlarge, Linux
   7.3.4 patched for the huge-page socket memory charge, 4 MiB TLS replies,
   32 connections a worker, 2048 slots, 4 repetitions a cell) it sent 7.2
   runs per request zero-copy, and zero-copy runs held about 450 slots at a

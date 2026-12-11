@@ -210,7 +210,7 @@ many bytes (RINGLINE-62; `docs/journal/2026-12-tls-send-zc.md`).
   32 slots against one slab entry, so the cap on entries does not bound
   the pool: peers that stop reading could hold every slot until their
   bytes are acknowledged or the connection is reset.
-- The half-pool rule (RINGLINE-65, fixed by RINGLINE-69;
+- The half-pool rule (RINGLINE-65, made unconditional by RINGLINE-69;
   `docs/journal/2026-12-tls-send-zc-pool-limit.md` has the measurements).
   A run goes out copying when the slots held by zero-copy runs, with the
   run's own, would exceed half the pool.
@@ -226,8 +226,9 @@ many bytes (RINGLINE-62; `docs/journal/2026-12-tls-send-zc.md`).
   while another connection takes 16. Only the slots of runs already sent
   zero-copy count, so ciphertext queued behind a connection's send in the
   kernel does not turn zero-copy off. That is the rule RINGLINE-65 chose
-  over one that counted every slot in use, which was never better on the
-  rack and cost 12.9% kcyc/req at 4 MiB on EC2 (the journal has the
+  over one that counted every slot in use: at 4 MiB on EC2 this rule used
+  12.9% fewer cycles per request, and at equal pool size on the rack the
+  other was not better (the journal has the
   cells). At 2048 slots and 4 MiB replies, zero-copy runs held about
   450 slots a check, and a run was refused under 0.1% of checks in the
   steady-state measurement window; over a whole run it was refused 0-2
@@ -347,8 +348,8 @@ effect only with a non-zero `tls_send_zc_threshold`,
 RINGLINE-65 measured what holds the pool at a refusal of the half-pool
 rule and added it (the rule bullet above). At 4 MiB a rule that counted
 every pool slot in use, queued ciphertext included, sent most runs
-copying (0.5-0.95 zero-copy runs per request, against 7.1-7.3 under the
-rule that counts only zero-copy holdings); RINGLINE-69 removed that
+copying (0.5-0.95 zero-copy runs per request, against 7.1-7.3 before any
+half-pool rule, at 64ce4238, RINGLINE-62); RINGLINE-69 removed that
 setting, leaving the one rule. On EC2
 7.3.4, registration gains 2.3% kcyc/req at 4 MiB against 6.8% at 1 MiB; on
 the rack neither size moved outside the floor.

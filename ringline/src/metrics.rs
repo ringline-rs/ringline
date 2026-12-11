@@ -51,7 +51,7 @@ pub static RECV_ARRIVAL: ShardedCounterGroup = ShardedCounterGroup::new(recv_arr
 /// against the half-pool rule. See [`tls_zc_pool`].
 #[metric(
     name = "ringline/tls_zc_pool",
-    description = "TLS zero-copy runs checked against the pool limit, refusals, and the send-pool slots held at each check"
+    description = "TLS zero-copy runs checked against the half-pool rule, refusals, and the send-pool slots held at each check"
 )]
 pub static TLS_ZC_POOL: ShardedCounterGroup = ShardedCounterGroup::new(tls_zc_pool::COUNT);
 

@@ -70,16 +70,16 @@ mutate() {
   grep -c '^test result: ok' /home/anvil/test.out
   cargo test --locked -p ringline --features tls-buffered --lib tls > /home/anvil/test-buf.out 2>&1; echo "gate_test_tls_buffered=$?"
   grep -E '^test result|FAILED|panicked' /home/anvil/test-buf.out | head -20
-  grep -E 'zero_copy_held|half_the_pool|run_slots_are_counted|tls_run' /home/anvil/test.out | head -30
+  grep -E 'zero_copy_off|half_the_pool|run_slots_are_counted|tls_run' /home/anvil/test.out | head -30
   [ "{mutations}" = "1" ] || exit 0
   D=ringline/src/backend/uring/driver.rs
   S=ringline/src/buffer/send_slab.rs
   # The half-pool rule lets every run go zero-copy.
-  mutate held_unbounded $D zero_copy_held 'let allowed = (slab.zc_slots() + run_slots) * 2 <= pool.slot_count();' 'let allowed = true;'
+  mutate held_unbounded $D half_the_pool 'let allowed = (slab.zc_slots() + run_slots) * 2 <= pool.slot_count();' 'let allowed = true;'
   # The half-pool rule stops being half: the whole pool is allowed.
   mutate half_factor_dropped $D half_the_pool 'let allowed = (slab.zc_slots() + run_slots) * 2 <= pool.slot_count();' 'let allowed = slab.zc_slots() + run_slots <= pool.slot_count();'
-  # A pushed run is never counted, so ZeroCopyHeld sees no slots held.
-  mutate not_counted $D zero_copy_held 'p.send_slab.note_run_pushed(slab_idx, zero_copy);' 'let _ = zero_copy;'
+  # A pushed run is never counted, so the rule sees no slots held.
+  mutate not_counted $D half_the_pool 'p.send_slab.note_run_pushed(slab_idx, zero_copy);' 'let _ = zero_copy;'
   # A zero-copy run waiting for notifications is not counted as such.
   # A server whose TLS is only on a bind_tls listener does not register the pool.
   mutate listener_tls ringline/src/config.rs registered_only_with_tls '|| self.listener_tls.iter().any(Option::is_some))' ')'

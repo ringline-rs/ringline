@@ -328,13 +328,13 @@ Owner decision 2026-12-11, before 0.7.0: `TlsSendZcPoolLimit`,
 `Config::tls_send_zc_pool_limit`, `ConfigBuilder::tls_send_zc_pool_limit` and
 the bench server's `--tls-send-zc-pool-limit` are removed (commit e55471b9 on
 branch `task/ringline-69-6b1c459a-27137-0-6fa52eff`, 0.7.0-alpha.276). The
-`ZeroCopyHeld` count — a connection's zero-copy slots plus the run in hand,
-against half the pool — is now the only behaviour and is unconditional
+`ZeroCopyHeld` count — the worker's slots held by zero-copy runs plus the run
+in hand, against half the pool — is now the only behaviour and is unconditional
 (`zc_pool_allows` in `ringline/src/backend/uring/driver.rs`). No new
 measurement: the removal rests on the numbers above.
 
-- The enum was unreleased, so removing it is not a breaking change; the
-  CHANGELOG names it under Removed anyway.
+- The enum was never released, so the CHANGELOG's Added entry was rewritten
+  to describe the rule, with no Removed entry.
 - Kept: `zc_slots`, `zc_notif_slots` and `copy_slots` on the send slab, and the
   `ringline/tls_zc_pool` metric group. The check still runs on every run, and
   those are the counters RINGLINE-74 and RINGLINE-76 use to attribute refusals
@@ -343,10 +343,12 @@ measurement: the removal rests on the numbers above.
   them.
 - `SendCopyPool::over_half_used()` went with the setting: nothing counted the
   whole pool any more. `SendSlab`'s `over_half_used()` stays, for the hold cap.
-- The bakeoff harness is a separate repository (`brayniac/bakeoff`). Its BAKEOFF
-  scripts that pass `--tls-send-zc-pool-limit` to ringline-bench, or set
-  `RINGLINE_EXP_TLS_ZC_POOL_LIMIT`, must drop the argument or the arm becomes
-  unbuildable; nothing in this repository reads the environment variable.
+- The bakeoff harness is a separate repository (`brayniac/bakeoff`).
+  cachebench-ringline's `tls-send-zc-limit` feature calls
+  `ConfigBuilder::tls_send_zc_pool_limit` and `Config::tls_send_zc_pool_limit`,
+  so a cachebench build with that feature no longer compiles until those calls
+  are removed. ringline-bench rejects `--tls-send-zc-pool-limit` at startup.
+  Nothing in this repository reads `RINGLINE_EXP_TLS_ZC_POOL_LIMIT`.
 - io_uring was type-checked only, by cross-compiling `x86_64-unknown-linux-gnu`
   on macOS (a Linux C toolchain is not installed here): the workspace builds and
   clippy passes with `-D warnings` for that target. The runtime figures remain
