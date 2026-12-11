@@ -5,7 +5,7 @@ use std::io;
 use std::net::SocketAddr;
 
 use crate::buffer::send_slab::{InFlightSendSlab, MAX_GUARDS, MAX_IOVECS};
-use crate::driver_ops::DriverOps;
+use crate::driver_ops::{BatchSlots, DriverOps};
 use crate::fs::FileKind;
 use crate::handler::*;
 
@@ -357,13 +357,15 @@ impl<'a> DriverCtx<'a> {
         SendBuilder::new(self, conn).with_send_id(id)
     }
 
-    /// The send-pool slots a waiting batch of `parts` on a plaintext
-    /// connection waits for, or the refusal [`SendBuilder::submit`] would give it
-    /// for its shape: one slot if it has copy parts, none if it has only
-    /// guards. Reads the parts and consumes nothing, so a refusal can return
-    /// every part.
+    /// The send-pool slots a batch of `parts` on a plaintext connection
+    /// takes, or the refusal [`SendBuilder::submit`] would give it for its
+    /// shape. Copy parts need one slot. A batch with guards whose parts
+    /// together total less than `send_zc_threshold` and fit one slot is
+    /// gathered into one slot when a slot is free (`submit_small_gather`),
+    /// so it takes one slot then even when it has only guards. Reads the
+    /// parts and consumes nothing, so a refusal can return every part.
     #[cfg(has_io_uring)]
-    pub(crate) fn batch_plain_slots(&self, parts: &[SendPart<'_>]) -> io::Result<usize> {
+    pub(crate) fn batch_plain_slots(&self, parts: &[SendPart<'_>]) -> io::Result<BatchSlots> {
         if parts.len() > MAX_IOVECS {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -418,7 +420,15 @@ impl<'a> DriverCtx<'a> {
                 "total copy data exceeds send pool slot size",
             ));
         }
-        Ok(usize::from(copy_len > 0))
+        // `SendBuilder::submit`'s gather condition: below the threshold, and
+        // `copy_in_gather` refuses a gather longer than a slot.
+        let threshold = u64::from(self.send_zc_threshold);
+        Ok(BatchSlots {
+            required: usize::from(copy_len > 0),
+            gathers: guards > 0
+                && total < threshold
+                && total <= u64::from(self.core.send_copy_pool.slot_size()),
+        })
     }
 
     /// Whether [`SendBuilder::submit`] can queue a waiting batch of `parts`
@@ -452,27 +462,15 @@ impl<'a> DriverCtx<'a> {
         if let Some(e) = self.core.send_queues[conn.index as usize].split_refusal(conn.generation) {
             return Err(e);
         }
-        let needed = self.batch_plain_slots(parts)?;
+        let slots = self.batch_plain_slots(parts)?;
         let free = self.core.send_copy_pool.free_count();
-        if free < needed {
+        if free < slots.required {
             return Err(io::Error::other("send copy pool exhausted"));
         }
-        let has_guards = parts.iter().any(|p| matches!(p, SendPart::Guard(_)));
-        if has_guards {
-            let total: usize = parts
-                .iter()
-                .map(|p| match p {
-                    SendPart::Copy(d) => d.len(),
-                    SendPart::Guard(g) => g.as_bytes().len(),
-                })
-                .sum();
+        if parts.iter().any(|p| matches!(p, SendPart::Guard(_))) {
             // `submit_small_gather` takes one slot when one is free and the
             // whole batch fits it; otherwise the batch needs a slab entry.
-            let threshold = self.send_zc_threshold as usize;
-            let gathers = threshold > 0
-                && total < threshold
-                && total <= self.core.send_copy_pool.slot_size() as usize
-                && free >= 1;
+            let gathers = slots.gathers && free >= 1;
             if !gathers && !self.send_slab.has_free() {
                 return Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
@@ -1146,7 +1144,7 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
         self.core.tls_table.is_null() || !unsafe { (*self.core.tls_table).has(conn_index) }
     }
 
-    fn batch_zero_copy_slots(&self, parts: &[SendPart<'_>]) -> io::Result<usize> {
+    fn batch_zero_copy_slots(&self, parts: &[SendPart<'_>]) -> io::Result<BatchSlots> {
         self.batch_plain_slots(parts)
     }
 
