@@ -1,0 +1,27 @@
+[package]
+name = "awslc-hermit-probe"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Not a member of the ringline workspace: built on its own, in a SystemsLab VM.
+[workspace]
+
+[features]
+# Define getentropy(3) in Rust from the Hermit kernel's sys_read_entropy, for a
+# libc that lacks it.
+shim-getentropy = ["dep:hermit-abi"]
+# Pass `libc` through to the hermit crate (links the toolchain's newlib libc.a).
+libc = ["hermit/libc"]
+newlib = ["hermit/newlib"]
+
+[dependencies]
+rustls = { version = "=0.23.46", default-features = false, features = ["std", "aws_lc_rs", "prefer-post-quantum", "tls12"] }
+aws-lc-rs = "1"
+
+[target.'cfg(target_os = "hermit")'.dependencies]
+hermit = { git = "https://github.com/hermit-os/hermit-rs", features = ["tcp"] }
+hermit-abi = { version = "0.5", optional = true }
+
+[profile.release]
+debug = 1
