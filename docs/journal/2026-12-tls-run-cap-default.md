@@ -401,8 +401,10 @@ run reported here. SystemsLab context `01a2695a-ce65-7088-d55b-15d4569fc88c`
 - Placement differs from the 7.1 run above: hv02's server guests now have
   two L3 groups. The 4 workers sit on CPUs 0, 2, 4, 6 as before;
   housekeeping (8) and 3 NIC-queue IRQ CPUs (10, 12, 14) share the second
-  L3 group, where the 7.1 run had 4 IRQ CPUs on their own group. Worker
-  figures compare with the tables above; IRQ-CPU and busy figures do not.
+  L3 group, where the 7.1 run had 4 IRQ CPUs on their own group. IRQ-CPU
+  and busy figures do not compare with the tables above. Worker figures
+  compare only with the caveat under "Scored against the prediction": the
+  committed sends clause fired.
 - Cells, all 4 MiB, 4 reps, each rep shuffled: c32, c32b and c128 at 2048
   and 1024 slots with the registered pool; u32 and u128 at 2048 slots with
   registration off (`exp_tls_zc_registered=0`), so their zero-copy runs go
@@ -411,8 +413,11 @@ run reported here. SystemsLab context `01a2695a-ce65-7088-d55b-15d4569fc88c`
   every c arm's server.log has `tls_send_zc_registered=true` and
   `tls_send_zc_fixed` equal to `tls_send_zc` (above 0); every u arm has
   `tls_send_zc_fixed=0`; every arm's `exp_run_cap` matches its label and
-  its placement line is the one above. All 33 arms ended `success` and all
-  33 passed.
+  its setup.log has the `L3_GROUPS=2` placement line. All 33 arms ended
+  `success` and all 33 passed. The script does not test two further
+  conditions; its printed output shows both held in every arm: every u arm
+  printed `registered=false`, and every arm printed the placement line
+  above.
 
 A first sweep on context `01a26649-1445-7070-b8f4-43c3ec8eb3d2` is
 superseded and not reported: during it hv02's server guests changed from
@@ -444,7 +449,8 @@ share is copied runs over runs checked.
 Floors, c32b against c32: 2048 slots req/s +0.4%, worker -0.4%, IRQ
 +0.5%, busy +0.3%; 1024 slots req/s -0.7%, worker +0.8%, IRQ +3.9%, busy
 +1.6%. In all 32 sweep arms worker user plus system µs/req times req/s is
-3.97-4.00 s/s, so the workers were saturated and req/s follows worker time.
+3.97-4.00 s/s. That the workers were saturated, so req/s follows worker
+time, is an inference from this figure.
 
 c128 against c32 (and against c32b), resolution test as above:
 
@@ -503,10 +509,14 @@ c128 against c32 (and against c32b), resolution test as above:
 - IRQ cycles -8% to -10% predicted: 2048 slots -7.8% and -8.3%, close;
   1024 slots -3.2% and -6.8%, not resolved.
 - Sends per request as tabulated (8.5/3.2 at 2048, 8.3/4.4 at 1024):
-  missed (9.3/4.45 and 8.8/5.05). The committed clause reads this as
-  "something other than the cap splits runs". Runs checked per request
-  match the 7.1 run to within 3%, so the cap splits replies into the same
-  runs; the extra sends come from somewhere else (below).
+  missed (9.3/4.45 and 8.8/5.05). The committed clause therefore fired: it
+  says that the cells are then not comparable to RINGLINE-74's. The
+  comparisons with the 7.1 run above (runs checked, sends, "Against the 7.1
+  run") are reported under that caveat. Runs checked per request match the
+  7.1 run to within 3%, which suggests the cap splits replies into the same
+  runs and the extra sends come from somewhere else (below); that is a basis
+  chosen after the prediction, not a committed criterion. The decision does
+  not depend on it: it rests on comparisons within this sweep.
 - c32b against c32 within 1% on req/s, worker cycles and busy: held at
   2048 slots; at 1024 slots busy +1.6% missed.
 - GET p99: c128's median below c32's at 2048 slots (255 against 279-281);
