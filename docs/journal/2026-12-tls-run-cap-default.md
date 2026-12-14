@@ -498,7 +498,8 @@ c128 against c32 (and against c32b), resolution test as above:
   within the floor: missed; busy rose 2.3-2.6%, beyond the 0.3% floor,
   though not resolved against c32b.
 - 1024 slots: worker cycles +2% to +5% predicted, +5.4% and +4.5%
-  measured; copied shares higher than at 2048 for both caps, held.
+  measured (against c32, just above the range); copied shares higher than
+  at 2048 for both caps, held.
 - IRQ cycles -8% to -10% predicted: 2048 slots -7.8% and -8.3%, close;
   1024 slots -3.2% and -6.8%, not resolved.
 - Sends per request as tabulated (8.5/3.2 at 2048, 8.3/4.4 at 1024):
