@@ -40,7 +40,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   slots came from; a slot sent alone is always copied. Default 0, off. A
   zero-copy run holds its slots until the kernel's notification, after the
   peer has acknowledged the bytes, so more of the pool is in use at once. Unix-domain connections, connections at
-  `zero_copy_hold_cap`, and runs that `tls_send_zc_pool_limit` refuses
+  `zero_copy_hold_cap`, and runs the half-pool rule refuses
   keep the copying send.
   `ringline/ring` `op=tls_send_zc` counts the runs. No effect on mio.
 
@@ -66,23 +66,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   takes `--tls-send-zc-registered on|off` and
   `--tls-send-zc-pool-pages base|huge`, and prints ringline's `info` and
   `warn` log lines to stderr.
-
-- `ConfigBuilder::tls_send_zc_pool_limit(TlsSendZcPoolLimit)` chooses what
-  keeps the TLS zero-copy runs of `tls_send_zc_threshold` to half the send
-  pool. `ZeroCopyHeld`, the default, copies a run only when the slots held
-  by zero-copy runs, the run's own included, would exceed half the pool, so
-  ciphertext queued behind a connection's send does not turn zero-copy
-  off. `PoolUsed` copies a run while fewer than half the pool's slots are
-  free, whatever holds them. On EC2 (c8gn.8xlarge, Linux 7.3.4 patched
-  for the huge-page socket memory charge, 4 MiB TLS replies, 32 connections a worker, 2048 slots, 4 repetitions a cell),
-  `PoolUsed` sent 0.75-0.86 runs per request zero-copy and `ZeroCopyHeld`
-  7.2, with 12.9% fewer cycles per request, 14.8% more requests per second
-  and a 14.9% lower GET p99; at 1 MiB the two were within the spread
-  between repetitions. The `ringline/tls_zc_pool`
-  counters record the runs checked and refused and the slots in use at
-  each. No effect on mio. bench-server takes
-  `--tls-send-zc-pool-limit pool-used|zero-copy-held` and
-  `--send-pool-slots N`.
+- The TLS zero-copy runs of `tls_send_zc_threshold` are kept to half the
+  send pool: a run goes out copying when the slots held by zero-copy runs,
+  the run's own included, would exceed half the pool, so ciphertext queued
+  behind a connection's send does not turn zero-copy off. No effect on
+  mio. On EC2 (c8gn.8xlarge, Linux 7.3.4 patched for the huge-page socket
+  memory charge, 4 MiB TLS replies, 32 connections a worker, 2048 slots, 4
+  repetitions a cell) it sent 7.2 runs per request zero-copy, and
+  zero-copy runs held about 450 slots at a check. The
+  `ringline/tls_zc_pool` counters record the runs checked and refused and
+  the slots held at each. bench-server takes `--send-pool-slots N`.
 
 - On Linux, `RinglineBuilder::bind_unix_abstract(name)` adds a Unix-domain
   listener bound to an abstract name, and `connect_unix_abstract(name)`
@@ -702,23 +695,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   and 32 slots, is admitted in pieces of at most a sixteenth of the pool's
   slots, and at least one slot, each taking a new place at the back of the
   worker's admission queue. A message larger than the whole pool is sent
-  this way. While such a send is between pieces, a
-  non-waiting send on its connection (`send`, `send_parts`,
-  `forward_recv_buf`, `ConnStream` writes, `forward_to_conn` into it) is
-  refused with `ErrorKind::Other`, a guard-only `send_parts` included, and
-  a second bounded send or `submit_batch_admitted` waits behind the rest
-  of the pieces. If the send stops between pieces (its future dropped, or a
-  piece failed or refused), the connection's write half is shut: the pieces
-  already queued go out, then a FIN. A close between pieces (`close`, or
-  dropping the connection's last half) does the same, and on TLS sends no
-  close_notify, so the peer sees the message truncated. Every later send on
-  the connection then fails with `BrokenPipe` and the message `write half
+  this way. While such a send is between pieces, a non-waiting send on its
+  connection (`send`, `send_parts`, `forward_recv_buf`, `ConnStream`
+  writes, `forward_to_conn` into it) is refused with `ErrorKind::Other`, a
+  guard-only `send_parts` included, and a second bounded send or
+  `submit_batch_admitted` waits behind the rest of the pieces. On a
+  plaintext io_uring connection a guard-only `submit_batch_admitted`
+  waiting there waits for one slot if it is below `send_zc_threshold` and
+  fits a slot, since it is gathered into that slot once admitted. If the
+  send stops between pieces (its future dropped, or a piece failed or
+  refused), the connection's write half is shut: the pieces already queued
+  go out, then a FIN. A close between pieces (`close`, or dropping the
+  connection's last half) does the same, and on TLS sends no close_notify,
+  so the peer sees the message truncated. Every later send on the
+  connection then fails with `BrokenPipe` and the message `write half
   shut: a split send stopped after N of M bytes`, on both backends.
   `shutdown_write` or `abort` between pieces makes later sends fail with
   `EPIPE` or `ConnectionAborted`, as at any other time. `send_admitted`
-  resolves once the last piece is queued. A timeout or `select!` that drops
-  a split send between pieces shuts the write half; check for such a drop
-  if the connection is reused afterwards.
+  resolves once the last piece is queued. A timeout or `select!` that
+  drops a split send between pieces shuts the write half; check for such a
+  drop if the connection is reused afterwards.
 
 ### Performance
 

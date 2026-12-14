@@ -763,9 +763,6 @@ pub(crate) struct Driver {
     /// The smallest coalesced run of TLS ciphertext sent as `SENDMSG_ZC`; 0
     /// when off. `ConfigBuilder::tls_send_zc_threshold` (RINGLINE-62).
     pub(crate) tls_send_zc_threshold: u32,
-    /// What limits the pool slots zero-copy runs hold.
-    /// `ConfigBuilder::tls_send_zc_pool_limit` (RINGLINE-65).
-    pub(crate) tls_send_zc_pool_limit: crate::config::TlsSendZcPoolLimit,
     /// The registered buffer that holds the send pool, when TLS zero-copy
     /// runs name it (`ConfigBuilder::tls_send_zc_registered`, RINGLINE-64):
     /// the pool is registered and the probe passed a fixed `SENDMSG_ZC` for
@@ -1383,7 +1380,6 @@ impl Driver {
             forward_hold_cap: config.forward_hold_cap,
             zero_copy_hold_cap: config.zero_copy_hold_cap,
             tls_send_zc_threshold: config.tls_send_zc_threshold,
-            tls_send_zc_pool_limit: config.tls_send_zc_pool_limit,
             tls_zc_fixed_buf,
             forwards_recv_buf: vec![false; config.max_connections as usize],
             forward_recv_held: vec![false; config.max_connections as usize],
@@ -1602,7 +1598,6 @@ impl Driver {
             fixed_buffer_sends,
             zero_copy_hold_cap: self.zero_copy_hold_cap,
             tls_send_zc_threshold: self.tls_send_zc_threshold,
-            tls_send_zc_pool_limit: self.tls_send_zc_pool_limit,
             tls_zc_fixed_buf: self.tls_zc_fixed_buf,
             connect_deadlines: &mut self.connect_deadlines,
             connect_retries: &mut self.connect_retries,
@@ -2472,7 +2467,6 @@ impl Driver {
                 send_queues: &mut self.send_queues,
                 pending_send_retries: &mut self.pending_send_retries,
                 zc_min,
-                zc_pool_limit: self.tls_send_zc_pool_limit,
                 zc_fixed_buf: self.tls_zc_fixed_buf,
             },
             conn_index,
@@ -4118,9 +4112,6 @@ pub(crate) struct RunParts<'a> {
     /// The smallest run sent as `SENDMSG_ZC` on this connection; 0 sends
     /// every run with a copying `sendmsg`. From [`tls_zc_min`].
     pub(crate) zc_min: u32,
-    /// What limits the pool slots zero-copy runs hold; a run the limit
-    /// refuses goes out copying ([`zc_pool_allows`]).
-    pub(crate) zc_pool_limit: crate::config::TlsSendZcPoolLimit,
     /// The registered buffer holding the send pool, which a zero-copy run
     /// names (`Driver::tls_zc_fixed_buf`); `None` sends it from plain iovecs.
     pub(crate) zc_fixed_buf: Option<u16>,
@@ -4138,7 +4129,7 @@ pub(crate) fn conn_is_unix(c: Option<&crate::connection::ConnectionState>) -> bo
 /// `SENDMSG_ZC` (#829). At the cap a run goes out as a copying `sendmsg`,
 /// whose entry is released at its CQE, since the ciphertext is already in
 /// the pool and nothing needs refusing. A run that passes this still goes
-/// out copying when the pool limit refuses it ([`zc_pool_allows`]).
+/// out copying when the pool rule refuses it ([`zc_pool_allows`]).
 pub(crate) fn tls_zc_min(
     threshold: u32,
     is_tls: bool,
@@ -4153,25 +4144,17 @@ pub(crate) fn tls_zc_min(
 }
 
 /// Whether a run of `run_slots` pool slots that qualifies for zero-copy may
-/// go out as `SENDMSG_ZC` under `limit`, so that zero-copy runs awaiting
-/// notifications cannot take the pool from the worker's other sends.
-/// [`PoolUsed`](crate::config::TlsSendZcPoolLimit::PoolUsed): fewer than
-/// half the pool's slots are free (RINGLINE-62).
-/// [`ZeroCopyHeld`](crate::config::TlsSendZcPoolLimit::ZeroCopyHeld): the
-/// slots zero-copy runs hold, with this run's, would exceed half the pool
+/// go out as `SENDMSG_ZC`, so that zero-copy runs awaiting notifications
+/// cannot take the pool from the worker's other sends: the slots held by
+/// zero-copy runs, with this run's, must not exceed half the pool
 /// (RINGLINE-65). Counts the check in `ringline/tls_zc_pool`.
 pub(crate) fn zc_pool_allows(
-    limit: crate::config::TlsSendZcPoolLimit,
     pool: &crate::buffer::send_copy::SendCopyPool,
     slab: &crate::buffer::send_slab::InFlightSendSlab,
     run_slots: usize,
 ) -> bool {
-    use crate::config::TlsSendZcPoolLimit;
     use crate::metrics::{TLS_ZC_POOL, tls_zc_pool as m};
-    let allowed = match limit {
-        TlsSendZcPoolLimit::PoolUsed => !pool.over_half_used(),
-        TlsSendZcPoolLimit::ZeroCopyHeld => (slab.zc_slots() + run_slots) * 2 <= pool.slot_count(),
-    };
+    let allowed = (slab.zc_slots() + run_slots) * 2 <= pool.slot_count();
     let used = (pool.slot_count() - pool.free_count()) as u64;
     let zc = slab.zc_slots() as u64;
     let notif = slab.zc_notif_slots() as u64;
@@ -4287,7 +4270,7 @@ pub(crate) fn submit_coalesced_run(
         ) {
             let zero_copy = p.zc_min != 0
                 && total >= p.zc_min
-                && zc_pool_allows(p.zc_pool_limit, p.send_copy_pool, p.send_slab, n);
+                && zc_pool_allows(p.send_copy_pool, p.send_slab, n);
             let pushed = if zero_copy {
                 match p.zc_fixed_buf {
                     // Every iovec is a pool slot, inside the pool's buffer, so

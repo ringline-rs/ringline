@@ -503,7 +503,10 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
     }
 
     /// Zero-copy batches need the io_uring driver: this driver refuses them.
-    fn batch_zero_copy_slots(&self, _parts: &[crate::handler::SendPart<'_>]) -> io::Result<usize> {
+    fn batch_zero_copy_slots(
+        &self,
+        _parts: &[crate::handler::SendPart<'_>],
+    ) -> io::Result<crate::driver_ops::BatchSlots> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "zero-copy sends are not supported on this backend",

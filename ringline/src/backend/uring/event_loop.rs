@@ -16071,72 +16071,12 @@ mod tests {
         assert_eq!(el.driver.send_copy_pool.free_count(), free_before);
     }
 
-    /// Under `PoolUsed`, a run goes out copying while the pool has fewer than
-    /// half its slots free, so zero-copy runs awaiting notifications cannot take the pool,
-    /// and goes zero-copy again once notifications return slots.
+    /// Slots held by other sends do not turn zero-copy off: with 15 of 32
+    /// slots free the run still goes zero-copy, since the rule counts only
+    /// the slots zero-copy runs hold.
     #[test]
-    fn a_tls_run_is_copied_while_the_pool_is_over_half_used() {
-        let mut el = make_test_loop_with_config(
-            test_config_builder()
-                .send_pool(32, 16448)
-                .tls_send_zc_threshold(1)
-                .tls_send_zc_pool_limit(crate::config::TlsSendZcPoolLimit::PoolUsed)
-                .build()
-                .expect("valid config"),
-        );
-        let (_conn_index, token, _peer) = tls_zc_conn(&mut el);
-        let owner = crate::buffer::send_copy::SlotOwner::NONE;
-        // 32 slots; a three-slot run leaves 29 free, so hold 14 to leave 15.
-        let hoard: Vec<u16> = (0..14)
-            .map(|_| {
-                el.driver
-                    .send_copy_pool
-                    .copy_in(owner, &[0u8; 8])
-                    .expect("a free slot")
-                    .0
-            })
-            .collect();
-        let _a = admit_tls_send(&mut el, token, b'g', ZC_PLAINTEXT);
-        let first = UserData(el.driver.ring.last_pushed.as_ref().unwrap().user_data);
-        assert_eq!(
-            first.tag(),
-            Some(OpTag::SendMsgCoalesced),
-            "15 of 32 slots free after the run: sent copying"
-        );
-        let total = el.driver.send_slab.total_len(first.payload() as u16);
-        el.test_dispatch_cqe(first.raw(), total as i32, 0);
-        for slot in hoard {
-            el.driver.send_copy_pool.release(slot);
-        }
-        let _b = admit_tls_send(&mut el, token, b'h', ZC_PLAINTEXT);
-        let second = UserData(el.driver.ring.last_pushed.as_ref().unwrap().user_data);
-        assert_eq!(
-            second.tag(),
-            Some(OpTag::SendMsgZc),
-            "the slots are back, so the next run is zero-copy"
-        );
-    }
-
-    /// As [`tls_zc_test_loop`], with `TlsSendZcPoolLimit::ZeroCopyHeld` set
-    /// explicitly so the tests do not depend on the default.
-    fn tls_zc_held_test_loop() -> AsyncEventLoop<NoopHandler> {
-        make_test_loop_with_config(
-            test_config_builder()
-                .send_pool(32, 16448)
-                .tls_send_zc_threshold(1)
-                .tls_send_zc_pool_limit(crate::config::TlsSendZcPoolLimit::ZeroCopyHeld)
-                .build()
-                .expect("valid config"),
-        )
-    }
-
-    /// Under `ZeroCopyHeld`, slots held by other sends do not turn zero-copy
-    /// off: with 15 of 32 slots free, the case that
-    /// `a_tls_run_is_copied_while_the_pool_is_over_half_used` copies, the
-    /// run goes zero-copy.
-    #[test]
-    fn under_zero_copy_held_other_slots_do_not_turn_zero_copy_off() {
-        let mut el = tls_zc_held_test_loop();
+    fn other_pool_slots_do_not_turn_zero_copy_off() {
+        let mut el = tls_zc_test_loop(1);
         let (_conn_index, token, _peer) = tls_zc_conn(&mut el);
         let owner = crate::buffer::send_copy::SlotOwner::NONE;
         let _hoard: Vec<u16> = (0..14)
@@ -16154,14 +16094,13 @@ mod tests {
         assert_eq!(el.driver.send_slab.zc_slots(), 3);
     }
 
-    /// Under `ZeroCopyHeld`, a peer that stops reading cannot take the pool
-    /// from other connections: its zero-copy runs, whose notifications never
-    /// land, hold at most half the pool, its later runs go out copying and
-    /// return their slots at their completion, and another connection can
-    /// then take the other half.
+    /// A peer that stops reading cannot take the pool from other connections:
+    /// its zero-copy runs, whose notifications never land, hold at most half
+    /// the pool, its later runs go out copying and return their slots at their
+    /// completion, and another connection can then take the other half.
     #[test]
-    fn under_zero_copy_held_a_peer_that_does_not_read_holds_at_most_half_the_pool() {
-        let mut el = tls_zc_held_test_loop();
+    fn a_peer_that_does_not_read_holds_at_most_half_the_pool() {
+        let mut el = tls_zc_test_loop(1);
         let (_conn_index, token, _peer) = tls_zc_conn(&mut el);
         let mut zero_copy = 0;
         let mut copied = 0;
