@@ -10,13 +10,18 @@
   per request. With the rack result and busy time per request (a basis
   adopted after the prediction), the default stays 32. Busy time per request
   is level at 4 MiB / 2048 slots on both platforms; its median is about
-  2% lower at 1 MiB, resolved on neither platform.
+  2% lower at 1 MiB, resolved on neither platform. RINGLINE-78 (addendum
+  below): on a rack guest where the fixed-buffer probe passes, c128 still
+  costs 4.5-8.1% worker cycles at 4 MiB, with or without registration;
+  the default stays 32 for every registration.
 - **Span:** Dec 2026 · RINGLINE-74 · experiment build 12c2e211 (main
   15737623, 0.7.0-alpha.273, plus RINGLINE-71's run cap 43bcce46) ·
   SystemsLab contexts `01a23e97-0c6d-7088-8562-f507969fc5ec` (cachebench
   arms labelled `rl74`), `01a262f1-18d0-7049-a2a9-f76becce1c81` (io_uring
   gate) · EC2: BAKEOFF-30, brayniac/bakeoff PR #21 (2622dd0),
-  `cachebench/results/ec2-runcap2/`
+  `cachebench/results/ec2-runcap2/` · RINGLINE-78: SystemsLab context
+  `01a2695a-ce65-7088-d55b-15d4569fc88c`, specs in
+  `experiments/tls-run-cap-rl78/`
 
 ## Goal
 
@@ -359,7 +364,9 @@ the pool's registration. RINGLINE-78 tests it: c32 against c128 at 4 MiB on
 a rack guest where the fixed-buffer probe passes, which separates pool
 registration from the hardware. If c128 is level or cheaper in worker time
 and busy time there, the cap could be 128 when fixed-buffer sends are
-active. Making a refused
+active. It was not (see the RINGLINE-78 addendum below): with the
+registered pool on a 7.3.4 guest, c128 still cost 4.5-8.1% worker cycles
+at 4 MiB, so the cap does not depend on registration. Making a refused
 long run cost no more than a refused short one (RINGLINE-71's batch-b
 shrink never fired at c128) would remove the rack's loss at any
 registration.
@@ -369,6 +376,167 @@ A change of default, or a `ConfigBuilder` setting replacing
 brayniac/ringline as `exp/ringline-74-run-cap`, tag `ringline-74-run-cap`
 (12c2e211).
 
+## Addendum: RINGLINE-78, a rack server guest where the fixed-buffer probe passes
+
+Question: on the rack, with a server guest whose fixed-buffer probe passes,
+does cap 128 still cost worker time against cap 32 at 4 MiB? This tests the
+cap tied to pool registration that the Recommendation above leaves open.
+
+### Method
+
+The plan, prediction and decision rule are in
+`experiments/tls-run-cap-rl78/PREDICTIONS.md`, committed in 0834a01c before
+the pilot and in 9ab3cc98 (the 2-L3-group addendum) before any arm of the
+run reported here. SystemsLab context `01a2695a-ce65-7088-d55b-15d4569fc88c`
+(`ringline-78-run-cap-2l3`), whose description carries the same prediction.
+
+- Binary, rack scripts' run-cap passthrough and certificates: RINGLINE-74's,
+  unchanged (`bins-rl74.tgz`, ringline 12c2e211; sha256s in
+  PREDICTIONS.md). Rack scripts: bakeoff `rl78` 6ad346a, which is `rl74`
+  786bdf3 plus only bakeoff's `L3_GROUPS` placement in server.sh.
+- Server guest image: `debian-13-7.3-mainline` (kernel.org 7.3.4) with a
+  base-page pool. A gate chose it: on `debian-13-7.4-rc` with huge pages the
+  probe failed (`Overcharged`, 01a26649-66b4), and on 7.3.4 with base pages
+  it passed (01a26686-387a). The client guest stays on debian-13-7.1.
+- Placement differs from the 7.1 run above: hv02's server guests now have
+  two L3 groups. The 4 workers sit on CPUs 0, 2, 4, 6 as before;
+  housekeeping (8) and 3 NIC-queue IRQ CPUs (10, 12, 14) share the second
+  L3 group, where the 7.1 run had 4 IRQ CPUs on their own group. Worker
+  figures compare with the tables above; IRQ-CPU and busy figures do not.
+- Cells, all 4 MiB, 4 reps, each rep shuffled: c32, c32b and c128 at 2048
+  and 1024 slots with the registered pool; u32 and u128 at 2048 slots with
+  registration off (`exp_tls_zc_registered=0`), so their zero-copy runs go
+  out from plain iovecs on the same kernel. 32 arms, plus one gate arm.
+- Validity (`experiments/tls-run-cap-rl78/check.py ... --l3-groups 2`):
+  every c arm's server.log has `tls_send_zc_registered=true` and
+  `tls_send_zc_fixed` equal to `tls_send_zc` (above 0); every u arm has
+  `tls_send_zc_fixed=0`; every arm's `exp_run_cap` matches its label and
+  its placement line is the one above. All 33 arms ended `success` and all
+  33 passed.
+
+A first sweep on context `01a26649-1445-7070-b8f4-43c3ec8eb3d2` is
+superseded and not reported: during it hv02's server guests changed from
+three L3 groups to two, the rl74 scripts refused the new layout, and only 7
+of 32 arms completed.
+
+### Results (measured)
+
+From
+
+    python3 experiments/tls-run-cap-rl74/analyze.py <bakeoff rl78>/cachebench/rack \
+        experiments/tls-run-cap-rl78/submitted-rl78-2l3.txt
+
+saved in `experiments/tls-run-cap-rl78/cells-rl78-2l3.tsv`. Medians over 4
+reps, min-max in brackets, columns as in the rack table above. The copied
+share is copied runs over runs checked.
+
+| cell | req/s | worker Mcyc | IRQ Mcyc | busy µs | sends | copied runs (share) | GET p99 ms |
+|---|---|---|---|---|---|---|---|
+| 2048 c32 | 1004 [994-1012] | 14.59 [14.47-14.71] | 6.301 [6.206-6.373] | 5793 [5779-5815] | 9.30 | 0.961 [0.757-1.236] (13.3%) | 279 [215-289] |
+| 2048 c32b | 1008 [993-1011] | 14.53 [14.48-14.74] | 6.335 [6.146-6.490] | 5809 [5715-5902] | 9.21 | 0.950 [0.708-1.108] (13.2%) | 281 [277-308] |
+| 2048 c128 | 931 [923-933] | 15.71 [15.66-15.83] | 5.808 [5.772-5.965] | 5943 [5900-6040] | 4.45 | 0.677 [0.658-0.749] (37.5%) | 255 [244-285] |
+| 1024 c32 | 938.5 [921-943] | 15.56 [15.50-15.78] | 6.089 [5.976-6.394] | 6012 [5934-6139] | 8.76 | 2.532 [2.358-2.904] (32.0%) | 156 [129-294] |
+| 1024 c32b | 932 [923-938] | 15.69 [15.59-15.83] | 6.326 [6.139-6.467] | 6107 [5993-6220] | 8.80 | 2.617 [2.590-2.941] (32.9%) | 289 [279-304] |
+| 1024 c128 | 891 [887-892] | 16.40 [16.38-16.47] | 5.895 [5.769-6.176] | 6188 [6148-6281] | 5.05 | 2.048 [1.915-2.142] (47.9%) | 157 [142-300] |
+| 2048 u32 (unregistered) | 997 [988-1004] | 14.68 [14.58-14.81] | 6.305 [6.140-6.464] | 5818 [5749-5922] | 9.16 | 0.757 [0.717-1.073] (10.5%) | 237 [158-304] |
+| 2048 u128 (unregistered) | 924 [919-929] | 15.82 [15.74-15.91] | 5.911 [5.779-5.995] | 6001 [5941-6055] | 4.45 | 0.688 [0.667-0.723] (38.2%) | 276 [250-283] |
+
+Floors, c32b against c32: 2048 slots req/s +0.4%, worker -0.4%, IRQ
++0.5%, busy +0.3%; 1024 slots req/s -0.7%, worker +0.8%, IRQ +3.9%, busy
++1.6%. In all 32 sweep arms worker user plus system µs/req times req/s is
+3.97-4.00 s/s, so the workers were saturated and req/s follows worker time.
+
+c128 against c32 (and against c32b), resolution test as above:
+
+- 2048 slots: req/s -7.3% (-7.6%), worker cycles +7.7% (+8.1%), both
+  resolved against both cap-32 cells. IRQ cycles -7.8% (-8.3%), resolved.
+  Busy +2.6% (+2.3%), beyond the floor; c128's range (5900-6040) is above
+  c32's (5779-5815) and touches c32b's (5715-5902), so it is not resolved.
+  Worker user plus system time rises from 3985 to 4290 µs/req, IRQ-CPU
+  time falls from 1814 to 1647. Copied share 13% to 38%. GET p99 not
+  resolved.
+- 1024 slots: req/s -5.1% (-4.4%), worker cycles +5.4% (+4.5%), both
+  resolved against both. IRQ cycles -3.2% (-6.8%), not resolved (ranges
+  overlap). Busy +2.9% (+1.3%), not resolved (c32b's range overlaps, and
+  +1.3% is inside the 1.6% floor). Copied share 32-33% to 48%. GET p99 not
+  resolved.
+- Registration off, 2048 slots: u128 against u32 req/s -7.3%, worker cycles
+  +7.8%, IRQ -6.2%, busy +3.1%, with no range overlap on any of the four
+  (u has no A-vs-A pair; the c32/c32b floor is used). Copied share 10.5% to
+  38.2%.
+- Registration at the same cap, 2048 slots: c32 against u32 and c128
+  against u128 differ by under 1% in req/s, worker cycles and busy, with
+  overlapping ranges. Worker system time is 9.2% lower with registration at
+  cap 32 (891 against 981 µs/req, ranges overlap) and 3.2% lower at cap 128.
+- Runs checked per request match the 7.1 run: 7.20 (c32) and 1.80 (c128) at
+  2048 slots against 7.21 and 1.80 there; 7.91 and 4.28 at 1024 slots
+  against 7.90 and 4.15. Sends per request do not: 9.30 and 4.45 at 2048
+  slots against 8.48 and 3.24 on 7.1; 8.76 and 5.05 at 1024 against 8.34
+  and 4.43.
+- Against the 7.1 run (not interleaved, days apart, a different kernel and
+  IRQ placement): c32 is within 0.7% on req/s and worker cycles at both
+  pool sizes; c128 is 1.1-1.4% slower and 1.2-1.4% dearer in worker cycles
+  than it was on 7.1.
+- Gate arm (01a2695b-3aff, c32 2048 slots, outside the interleaving, not
+  pooled): 1004 req/s, 14.50 worker Mcyc, 13% of runs copied; its worker
+  time reads 4.45 s/s, the metering artifact seen in five 7.1 arms, so its
+  busy figure (6183) is not used.
+
+### Scored against the prediction
+
+- Registration hypothesis (c128 level or cheaper when runs go out from the
+  registered pool): refuted. At 2048 slots c128's worker cycles are above
+  both cap-32 cells by a resolved margin, and its copied share is 37.5%,
+  not near EC2's 6%.
+- Registration separated from the kernel: u128/u32 (+7.8%) and c128/c32
+  (+7.7%) differ by 0.1 point in worker cycles, so by the committed rule
+  registration does not explain the cost. Copied shares are within 3
+  points of each other (13.3/10.5% and 37.5/38.2%).
+- 2048 slots: copied shares above 25% (c128) and 10% (c32), held. Worker
+  cycles +2% to +6% predicted, +7.7% and +8.1% measured: direction held,
+  size above the range. req/s fell by about as much, held. Busy level
+  within the floor: missed; busy rose 2.3-2.6%, beyond the 0.3% floor,
+  though not resolved against c32b.
+- 1024 slots: worker cycles +2% to +5% predicted, +5.4% and +4.5%
+  measured; copied shares higher than at 2048 for both caps, held.
+- IRQ cycles -8% to -10% predicted: 2048 slots -7.8% and -8.3%, close;
+  1024 slots -3.2% and -6.8%, not resolved.
+- Sends per request as tabulated (8.5/3.2 at 2048, 8.3/4.4 at 1024):
+  missed (9.3/4.45 and 8.8/5.05). The committed clause reads this as
+  "something other than the cap splits runs". Runs checked per request
+  match the 7.1 run to within 3%, so the cap splits replies into the same
+  runs; the extra sends come from somewhere else (below).
+- c32b against c32 within 1% on req/s, worker cycles and busy: held at
+  2048 slots; at 1024 slots busy +1.6% missed.
+- GET p99: c128's median below c32's at 2048 slots (255 against 279-281);
+  at 1024 slots level with c32 (157 against 156) and below c32b (289); not
+  resolved, as predicted.
+
+### Inferred
+
+- The cost of cap 128 at 4 MiB on the rack does not come from runs going
+  out from unregistered iovecs: on one kernel, turning registration on or
+  off moves neither the cost nor the copied share. This rests on the u
+  pair (4 runs a side) against the c pair, one kernel, one host pair.
+- The copied share depends on something other than registration that
+  differs between the rack and EC2: the kernel's truesize patch on EC2,
+  the NIC and its completion timing, or the hardware. This run does not
+  separate them.
+- Sends per request rose on 7.3.4 for both caps while runs per request did
+  not. I read the extra `tcp_packets{direction=transmit}` as more short
+  sends (resubmitted remainders) or a counting difference in the newer
+  kernel; neither was measured.
+
+### Decision
+
+The committed rule recommends a cap that depends on fixed-buffer sends only
+if c128 shows no resolved rise in worker cycles or busy time and no
+resolved fall in req/s at both pool sizes. Worker cycles and req/s are
+resolved against c128 at both. The default stays 32 for every
+registration; no follow-up task for a registration-dependent default is
+filed. The remaining route to cap 128 on the rack is the one named above:
+a refused long run that costs no more than a refused short one.
+
 ## Lessons / open questions
 
 - With dedicated IRQ CPUs, the run cap moves work between the workers and
@@ -376,5 +544,10 @@ brayniac/ringline as `exp/ringline-74-run-cap`, tag `ringline-74-run-cap`
   µs/req next to req/s for any send-path change.
 - Open: why IRQ-CPU time falls with longer runs on the rack and rises on
   EC2.
+- Open: why the rack copies about six times more of c128's runs than EC2
+  does (38% against 6% at 2048 slots), now that registration is ruled out
+  (RINGLINE-78, above).
+- Open: why sends per request at 4 MiB are 5-37% higher on the rack's
+  7.3.4 guest than on 7.1, with the same runs per request.
 - Open: the default 1024-slot pool costs 5.8% req/s at 4 MiB against 2048
   slots on the rack (c32), 2.8% on EC2.
