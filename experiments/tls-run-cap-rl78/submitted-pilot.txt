@@ -1,0 +1,8 @@
+# 2 arms
+0 pilot-rl78c32s2048-debian-13-7.4-rc-huge-ringline-tls-memory-4194304 01a26649-66b4-71ca-bfcc-8f34e6bb2435
+1 pilot-rl78c32s2048-debian-13-7.3-mainline-base-ringline-tls-memory-4194304 01a26649-6736-71a1-5580-c6d881b76b6c
+# Pilot 1 result (2026-12-11): success, but the server log has "tls_send_zc_registered turned off: the probe did not pass a fixed SENDMSG_ZC from huge pages (... Overcharged)", tls_send_zc_fixed=0: fails the gate.
+# Pilot 2 (01a26649-6736) failed before the workload: the hv01 client guest refused the access key ("Permission denied (publickey)"); infrastructure, resubmitted unchanged:
+1r pilot-rl78c32s2048-debian-13-7.3-mainline-base-ringline-tls-memory-4194304 01a26686-387a-7172-d17b-2880c687b7fa
+# 1r result (check.py, 2026-12-11): success; server.log "tls_send_zc_registered: the probe passed a fixed SENDMSG_ZC from base pages";
+# last counter line tls_send_zc=157512 tls_send_zc_fixed=157512: VALID. Image rule selects debian-13-7.3-mainline, base pages.
