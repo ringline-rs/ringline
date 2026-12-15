@@ -434,14 +434,15 @@ impl<'a> DriverCtx<'a> {
     }
 
     /// Classify a batch of `SendPart`s for fixed-buffer sending on
-    /// `UringBackend`. Every guard naming a registered region is validated
-    /// against the worker's fixed-buffer table (returning `InvalidInput` on a
-    /// bad region or out-of-bounds pointer). Returns `Some((region, slices,
-    /// total))` when the send is eligible to be queued as a guard-only
-    /// fixed-buffer send (plaintext, `Caps::FIXED_BUFFER_SENDS`, no non-empty
-    /// copy parts, all guards in one registered region, total at least
-    /// `send_zc_threshold`, at most `MAX_SEND_IOVECS` non-empty slices);
-    /// otherwise `None`, for the caller to gather and copy.
+    /// `UringBackend`. On plaintext connections, every guard naming a
+    /// registered region is validated against the worker's fixed-buffer table
+    /// (returning `InvalidInput` on a bad region or out-of-bounds pointer).
+    /// Returns `Some((region, slices, total))` when the send is eligible to be
+    /// queued as a guard-only fixed-buffer send (plaintext,
+    /// `Caps::FIXED_BUFFER_SENDS`, no non-empty copy parts, all guards in one
+    /// registered region, total at least `send_zc_threshold`, at most
+    /// `MAX_SEND_IOVECS` non-empty slices); otherwise `None`, for the caller
+    /// to gather and copy.
     #[cfg(uring_engine_only)]
     #[allow(clippy::type_complexity)]
     pub(crate) fn classify_fixed_guards_parts(
@@ -457,11 +458,10 @@ impl<'a> DriverCtx<'a> {
     > {
         let tls =
             !self.core.tls_table.is_null() && unsafe { (*self.core.tls_table).has(conn_index) };
-        let classified = self.classify_fixed_guards_parts_plain(parts)?;
         if tls {
             return Ok(None);
         }
-        Ok(classified)
+        self.classify_fixed_guards_parts_plain(parts)
     }
 
     /// Plaintext half of
@@ -479,67 +479,15 @@ impl<'a> DriverCtx<'a> {
             usize,
         )>,
     > {
-        use crate::backend::completion_backend::{Caps, CompletionBackend as _};
-        use crate::buffer::fixed::RegionId;
         use crate::handler::SendPart;
-
-        let mut has_copy = false;
-        let mut common: Option<Option<RegionId>> = Some(None);
-        let mut slices = Vec::new();
-        let mut total = 0usize;
-
-        for part in parts {
-            match part {
-                SendPart::Copy(data) => {
-                    if !data.is_empty() {
-                        has_copy = true;
-                    }
-                }
-                SendPart::Guard(guard) => {
-                    let bytes = guard.as_bytes();
-                    let region = guard.region();
-                    if region == RegionId::UNREGISTERED {
-                        common = None;
-                    } else {
-                        let len = u32::try_from(bytes.len()).map_err(|_| {
-                            io::Error::new(
-                                io::ErrorKind::InvalidInput,
-                                "send batch longer than u32::MAX bytes",
-                            )
-                        })?;
-                        self.backend.validate_region(region, bytes.as_ptr(), len)?;
-                        common = match common {
-                            Some(None) => Some(Some(region)),
-                            Some(Some(r)) if r == region => Some(Some(r)),
-                            _ => None,
-                        };
-                    }
-                    if !bytes.is_empty() {
-                        slices.push((bytes.as_ptr(), bytes.len()));
-                        total = total.checked_add(bytes.len()).ok_or_else(|| {
-                            io::Error::new(
-                                io::ErrorKind::InvalidInput,
-                                "send batch longer than u32::MAX bytes",
-                            )
-                        })?;
-                    }
-                }
-            }
-        }
-
-        if has_copy
-            || !self.backend.caps().contains(Caps::FIXED_BUFFER_SENDS)
-            || total < self.send_zc_threshold
-            || slices.is_empty()
-            || slices.len() > crate::backend::portable::driver::MAX_SEND_IOVECS
-        {
-            return Ok(None);
-        }
-        let Some(region) = common.flatten() else {
-            return Ok(None);
-        };
-        send_len(total)?;
-        Ok(Some((region, slices, total)))
+        let has_copy = parts
+            .iter()
+            .any(|p| matches!(p, SendPart::Copy(d) if !d.is_empty()));
+        let guards = parts.iter().filter_map(|p| match p {
+            SendPart::Guard(g) => Some(g),
+            SendPart::Copy(_) => None,
+        });
+        self.classify_fixed_guards_iter(guards, has_copy)
     }
 
     /// As [`classify_fixed_guards_parts`](Self::classify_fixed_guards_parts),
@@ -557,11 +505,32 @@ impl<'a> DriverCtx<'a> {
             usize,
         )>,
     > {
+        let tls =
+            !self.core.tls_table.is_null() && unsafe { (*self.core.tls_table).has(conn_index) };
+        if tls {
+            return Ok(None);
+        }
+        self.classify_fixed_guards_iter(guards.iter(), false)
+    }
+
+    #[cfg(uring_engine_only)]
+    #[allow(clippy::type_complexity)]
+    fn classify_fixed_guards_iter<'g>(
+        &self,
+        guards: impl Iterator<Item = &'g crate::guard::GuardBox>,
+        has_copy: bool,
+    ) -> io::Result<
+        Option<(
+            crate::buffer::fixed::RegionId,
+            Vec<(*const u8, usize)>,
+            usize,
+        )>,
+    > {
         use crate::backend::completion_backend::{Caps, CompletionBackend as _};
         use crate::buffer::fixed::RegionId;
 
         let mut common: Option<Option<RegionId>> = Some(None);
-        let mut slices = Vec::with_capacity(guards.len());
+        let mut slices = Vec::new();
         let mut total = 0usize;
 
         for guard in guards {
@@ -594,9 +563,7 @@ impl<'a> DriverCtx<'a> {
             }
         }
 
-        let tls =
-            !self.core.tls_table.is_null() && unsafe { (*self.core.tls_table).has(conn_index) };
-        if tls
+        if has_copy
             || !self.backend.caps().contains(Caps::FIXED_BUFFER_SENDS)
             || total < self.send_zc_threshold
             || slices.is_empty()
