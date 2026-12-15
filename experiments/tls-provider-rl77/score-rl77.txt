@@ -231,6 +231,13 @@ Total arms: 100, outside [3.95, 4.05]: 5
   io_sendmsg_zc: release_sock                  1.27     1.59    +0.33
   __io_run_local_work (not recv)               0.98     1.57    +0.59
   TOTAL WORKER KERNEL                        159.68   172.79   +13.10
+  subtree io_sendmsg_zc                       68.08    70.18    +2.10 ( 16.0%)
+  subtree io_recv                             66.19    75.47    +9.28 ( 70.8%)
+  subtree io_sendmsg                           0.00     0.00    +0.00 (  0.0%)
+  sum of 3 subtrees                          134.27   145.64   +11.38 ( 86.8%)
+  sub io_recv/skb_copy_datagram_iter: rep_movs_alternative      33.13    37.18    +4.05
+  sub io_sendmsg_zc/alloc_skb: kmem_cache_alloc_node_noprof     16.48    16.99    +0.51
+  sub io_sendmsg_zc/alloc_skb: memset_orig                      13.76    14.03    +0.27
 
 ### 4 MiB 4096 (r1 ringP vs awslcP)
   ringP  01a27743-3171-718c-8292-e6a4fefa3be7: rps=997 w_sys_rez=645.8 thr_stime=628.1 copied=0.00771
@@ -250,3 +257,10 @@ Total arms: 100, outside [3.95, 4.05]: 5
   io_sendmsg (copied run)                      1.01     9.66    +8.66
   __io_run_local_work (not recv)               3.52     5.12    +1.60
   TOTAL WORKER KERNEL                        618.91   683.26   +64.36
+  subtree io_sendmsg_zc                      257.44   285.25   +27.81 ( 43.2%)
+  subtree io_recv                            297.88   320.90   +23.02 ( 35.8%)
+  subtree io_sendmsg                           1.01     9.66    +8.66 ( 13.5%)
+  sum of 3 subtrees                          556.33   615.82   +59.48 ( 92.4%)
+  sub io_recv/skb_copy_datagram_iter: rep_movs_alternative     145.27   166.01   +20.74
+  sub io_sendmsg_zc/alloc_skb: kmem_cache_alloc_node_noprof     63.38    72.57    +9.19
+  sub io_sendmsg_zc/alloc_skb: memset_orig                      53.32    61.26    +7.94

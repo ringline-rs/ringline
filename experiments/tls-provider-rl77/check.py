@@ -5,8 +5,9 @@ ss.txt, and report whether the arm is valid (PREDICTIONS.md, "Validity"):
 
 - the registered pool was in use: tls_send_zc_registered=true, no
   turned-off line, tls_send_zc > 0 and 0 <= tls_send_zc_fixed - tls_send_zc <= 4
-  (on the last complete submit_mid_pass line; tls_send_zc_fixed increments before
-  tls_send_zc across 4 workers, so a live snapshot can read fx = zc + 1);
+  (on the last complete submit_mid_pass line; the logger reads tls_send_zc
+  before tls_send_zc_fixed while 4 workers concurrently increment both, so a
+  live snapshot can read fx = zc + 1);
 - server.log's describe line has the label's provider (tls_provider=ring
   for ring/ringb/ringP, aws-lc-rs for awslc/awslcP);
 - setup.log's `exp_run_cap=` is empty (ringline's default, 32);

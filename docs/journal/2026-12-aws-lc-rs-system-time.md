@@ -13,8 +13,8 @@
   0.70-1.00 to 0.012-0.056 and drop worker system time by 154-237 µs/req,
   leaving a resolved +53 to +75 µs/req provider gap (+63 to +69 µs/req in
   OLS controlling for copied runs); one 4096-slot profiled pair (+64.4 µs/req
-  in perf) puts 46% of it in `io_sendmsg_zc` (`tcp_stream_alloc_skb`,
-  `skb_zerocopy_iter_stream`, setup/lock), 35% in `io_recv`
+  in perf) puts 43% of it in `io_sendmsg_zc` (`tcp_stream_alloc_skb`,
+  `skb_zerocopy_iter_stream`, setup/lock), 36% in `io_recv`
   (`skb_copy_datagram_iter` / `rep_movs_alternative` on equal receive bytes),
   and 13% in remaining `io_sendmsg` copied runs. Per-connection `ss` shows
   that the longer notification hold time with aws-lc-rs at 1 MiB (+30-45%)
@@ -596,17 +596,20 @@ per cell; OLS over all 48 measured arms per value with per-rep intercepts):
 From `counters_rl77.py` and `ss_analyze.py` (`ss-rl77.tsv`, medians over n=8
 measured arms). Per `ss`'s output format, missing `unacked:`, `notsent:`, and
 `bytes_retrans:` fields are read as `0`. Because more than half of the 128
-connections are between replies at any 1-second snapshot (`unacked > 0` on
-23-46% of connection-samples), the committed per-arm medians of `unacked`,
-`bytes_in_flight`, `notsent`, and `skmem w` are `0` in 95 of 96 measured arms
-(one 1 MiB 4096-slot `awslc` arm had `unacked > 0` on 54.8% of samples and
-median 12). The table therefore reports per-arm means and the nonzero fraction
+connections are between replies at any 1-second snapshot (cell-median
+`unacked > 0` fraction 23-46%), the committed per-arm medians of `unacked`,
+`bytes_in_flight`, and `skmem w` are `0` in 93 of 96 measured arms (and
+`notsent` in 96 of 96); three 1 MiB 4096-slot `awslc` arms had `unacked > 0`
+on more than half of samples (`r1` `01a27743-3327`: 53.6%, median 8; `r2`
+`01a27743-37aa`: 54.8%, median 12; `r4` `01a27743-47be`: 52.8%, median 1),
+leaving all 12 cell medians at `0`. The table therefore reports per-arm means
+and the nonzero fraction
 of `unacked` (post-hoc summaries) alongside the committed medians of `rtt`
 and `cwnd` and the retransmit figures (`bretrans_med` cumulative median per
 connection, and `win_ret%` = windowed `delta bytes_retrans / delta bytes_sent`
 over the ~9 s between samples 1 and 10).
 
-| cell (n=8) | notif ms | op ms | zc_held | rtt med ms | cwnd med | unacked mean (nz%) | notsent mean KiB | skmem w mean KiB | bretrans med MB | win_ret% |
+| cell (n=8) | notif ms | op ms | zc_held | rtt med ms | cwnd med | unacked mean (nz%) | notsent mean kB | skmem w mean kB | bretrans med MB | win_ret% |
 |---|---|---|---|---|---|---|---|---|---|---|
 | 1M 2048 ring | 7.08 | 3.54 | 655 | 0.673 | 84.5 | 16.5 (31.2%) | 81.8 | 133.2 | 4.36 | 1.30% |
 | 1M 2048 ringb | 7.18 | 3.65 | 664 | 0.673 | 85.0 | 17.1 (33.4%) | 82.2 | 134.1 | 4.45 | 1.30% |
@@ -624,7 +627,7 @@ over the ~9 s between samples 1 and 10).
 - At **1 MiB**, aws-lc-rs's longer notification hold time (`+30-31%` at 2048
   slots, `+44-45%` at 4096) is accompanied by `+22-30%` higher median `rtt`,
   `-16-22%` smaller median `cwnd`, `+28-44%` higher mean `unacked` / bytes in
-  flight (`31.8-33.7` vs `23.4-25.9` KiB — 4 to 6 times the `+5.2-6.9%` req/s
+  flight (`31.8-33.7` vs `23.4-25.9` kB — 4 to 6 times the `+5.2-6.9%` req/s
   ratio), `+50-69%` higher mean `notsent`, and `+44-64%` higher mean
   `skmem w`. Individual cell ranges overlap with one of the two ring cells in
   most metrics (e.g., at 1M 4096 slots `awslc` does not overlap `ringb` on
@@ -633,7 +636,7 @@ over the ~9 s between samples 1 and 10).
 - At **4 MiB 4096 slots**, `rtt` (`0.795` vs `0.777-0.790` ms) and mean
   `unacked` (`16.6` vs `17.2-17.4`) are level across providers, while `cwnd`
   sits `-10%` lower (`70.3` vs `78.0-78.3`), `notsent` `+18%` higher (`116`
-  vs `98` KiB), `skmem w` `+12-13%` higher (`176` vs `156` KiB), and
+  vs `98` kB), `skmem w` `+12-13%` higher (`176` vs `156` kB), and
   `notif_ms` `+18-25%` longer (`12.2` vs `9.8-10.4` ms, ranges overlap).
 - **Retransmits do not explain the provider differences**: `win_ret%` is
   level across providers in all four strata (`1.19-1.34%`, overlapping ranges
@@ -667,35 +670,38 @@ one run and is not counted as resolved.
 - In the **4 MiB pair**, all three instruments agree (`+64.4` perf, `+62.7`
   rezolus, `+61.9` `/proc`), matching the 8-rep measured cells (`+53` to
   `+75`). Every one of the four worker threads rose (`+7.4` to `+24.6`
-  µs/req). Three subtrees account for 95% of `+64.36`:
-  1. `io_sendmsg_zc` (`+29.6` inclusive, `+27.8` exclusive): concentrated in
-     `tcp_stream_alloc_skb` / `__alloc_skb` (`+14.2`, of which
-     `kmem_cache_alloc_node_noprof` `+10.0` and `memset_orig` `+8.7`),
-     `skb_zerocopy_iter_stream` (`+5.3`), setup/lock (`+5.5`), and
-     `release_sock` (`+2.2`), while `tcp_write_xmit` fell (`-1.3`, with
-     `__tcp_transmit_skb` `-5.6` and `iavf_xmit_frame` `-4.3`).
-  2. `io_recv` (`+22.8` inclusive, `+23.0` exclusive): concentrated in
-     `skb_copy_datagram_iter` (`+24.4`, of which `rep_movs_alternative`
+  µs/req). Three mutually exclusive kernel-leaf subtrees (`score-rl77.txt`)
+  account for 92% (`+59.5`) of `+64.36`:
+  1. `io_sendmsg_zc` (`+27.8`, 43%; `prof.py` inclusive `+27.7`): concentrated
+     in `tcp_stream_alloc_skb` / `__alloc_skb` (`+14.2`, containing
+     `kmem_cache_alloc_node_noprof` `+9.2`, within which `memset_orig` is
+     `+7.9`; across all worker kernel paths `profile-4m-rl77.txt` has
+     inclusive `+9.3` / `+8.5`), `skb_zerocopy_iter_stream` (`+5.3`),
+     setup/lock (`+5.5`), `release_sock` (`+2.2`), and `io_import_reg_vec`
+     (`+2.0`), while `tcp_write_xmit` fell (`-1.3`, with `__tcp_transmit_skb`
+     `-5.6` and `iavf_xmit_frame` `-4.3` in `profile-4m-rl77.txt`).
+  2. `io_recv` (`+23.0`, 36%; `prof.py` inclusive `+24.0`): concentrated in
+     `skb_copy_datagram_iter` (`+24.4`, containing `rep_movs_alternative`
      `+20.7`, `145.3` to `166.0` µs/req, `+14.3%`). Receive volume and call
-     count did not differ (`rx_KB` `410.4` vs `412.6` KiB/req, `tcp_rx`
-     `13.81` vs `13.87`/req, SET fraction `10.04%` vs `10.05%`).
-  3. `io_sendmsg` (`+8.66` µs/req for the remaining `+0.0432` copied
+     count did not differ (`rx_KiB` `410.4` vs `412.6` KiB/req, `tcp_rx`
+     `13.81` vs `13.87`/req, SET fraction `10.03%` vs `10.05%`, `net-rl77.tsv`).
+  3. `io_sendmsg` (`+8.66`, 13%, for the remaining `+0.0432` copied
      runs/req, `200` µs gross per copied run).
 - In the **1 MiB pair** (0 copied runs on both sides), the profile gap
   (`+13.10` perf, `+8.2` rezolus, `+6.2` `/proc`) sits above the 8-rep
   measured gap (`+3.2` to `+6.2`). `io_sendmsg` is `0.00` on both sides;
-  `io_recv` (`+9.1` inclusive, `skb_copy_datagram_iter` `+7.1`,
-  `rep_movs_alternative` `+4.1`) is again the largest difference, with
-  `io_sendmsg_zc` `+2.0` (`tcp_stream_alloc_skb` `+1.0`, `io_import_reg_vec`
-  `+0.9`, offset by `tcp_write_xmit` `-1.3`).
-- Across the 8-rep measured 4096-slot cells (rezolus `network_host_packets`
-  and `tcp_bytes`), `nic_tx` rises with aws-lc-rs (`40.0`/`39.2` to `43.9`
-  at 1 MiB; `155.8`/`158.3` to `162.8` at 4 MiB, `+4.5%` in medians and
-  `+7.5%` in the 4M profiled pair), and `tcp_tx` (`sends`) rises (`2.97`/`2.98`
-  to `3.14` at 1 MiB; `9.27`/`9.46` to `9.63` at 4 MiB), while `tcp_rx` and
-  `rx_KB` are level (`4.20`/`4.19` vs `4.20` and `102.7`/`102.3` vs `102.6`
-  KiB at 1 MiB; `13.93`/`13.85` vs `13.77` and `414.3`/`411.9` vs `409.4` KiB
-  at 4 MiB).
+  `io_recv` (`+9.3`, `skb_copy_datagram_iter` `+7.1`, `rep_movs_alternative`
+  `+4.1`) is again the largest difference, with `io_sendmsg_zc` `+2.1`
+  (`tcp_stream_alloc_skb` `+1.0`, `io_import_reg_vec` `+0.9`, offset by
+  `tcp_write_xmit` `-1.3`).
+- Across the 8-rep measured 4096-slot cells (`net_stats.py` -> `net-rl77.tsv`,
+  from rezolus `network_host_packets`, `tcp_packets`, and `tcp_bytes`),
+  `nic_tx` rises with aws-lc-rs (`40.0`/`39.2` to `43.9` at 1 MiB;
+  `155.8`/`158.3` to `162.8` at 4 MiB, `+4.5%` in medians and `+7.5%` in the
+  4M profiled pair), and `tcp_tx` (`sends`) rises (`2.97`/`2.98` to `3.14` at
+  1 MiB; `9.27`/`9.46` to `9.63` at 4 MiB), while `tcp_rx` and `rx_KiB` are
+  level (`4.20`/`4.19` vs `4.20` and `102.7`/`102.3` vs `102.6` KiB at 1 MiB;
+  `13.93`/`13.85` vs `13.77` and `414.3`/`411.9` vs `409.4` KiB at 4 MiB).
 
 ### Scored against the prediction (`PREDICTIONS.md`, 6b75ddac)
 
@@ -774,8 +780,8 @@ Pre-run additions in `PREDICTIONS.md` (scored separately):
   same two hot memory-touching paths slow down by ~11-16% — `io_recv`'s
   `skb_copy_datagram_iter` (`rep_movs_alternative` `+20.7` µs/req on
   identical 410-413 KiB/req receive volume) and `io_sendmsg_zc`'s
-  `tcp_stream_alloc_skb` (`kmem_cache_alloc_node_noprof` `+10.0`,
-  `memset_orig` `+8.7`) and `skb_zerocopy_iter_stream` (`+5.3`). Part of the
+  `tcp_stream_alloc_skb` (`+14.2`, containing `kmem_cache_alloc_node_noprof`
+  `+9.2`, within which `memset_orig` is `+7.9`) and `skb_zerocopy_iter_stream` (`+5.3`). Part of the
   `tcp_stream_alloc_skb` rise tracks the `+4.5%` (`+7.5%` in the profiled
   pair) increase in `nic_tx` skbs per request (consistent with smaller `cwnd`
   and more `tcp_tx` retries). The shared ~14% slowdown in `rep_movs_alternative`
@@ -805,5 +811,6 @@ Not read.
 - Per-arm and per-cell metrics: `python3 experiments/tls-provider-rl77/analyze.py <bakeoff rl78>/cachebench/rack experiments/tls-provider-rl77/submitted-rl77.txt /tmp/rl77-data > experiments/tls-provider-rl77/cells-rl77.tsv`
 - `/proc` counters and hold times: `python3 experiments/tls-provider-rl77/counters_rl77.py experiments/tls-provider-rl77/cells-rl77.tsv /tmp/rl77-data > experiments/tls-provider-rl77/counters-rl77.tsv`
 - Per-connection `ss` stats: `python3 experiments/tls-provider-rl77/ss_analyze.py experiments/tls-provider-rl77/cells-rl77.tsv /tmp/rl77-data > experiments/tls-provider-rl77/ss-rl77.tsv`
+- Rezolus network stats and SET fraction: `python3 experiments/tls-provider-rl77/net_stats.py <bakeoff rl78>/cachebench/rack experiments/tls-provider-rl77/submitted-rl77.txt /tmp/rl77-data > experiments/tls-provider-rl77/net-rl77.tsv`
 - Scoring, OLS, and profile breakdown: `python3 experiments/tls-provider-rl77/score.py experiments/tls-provider-rl77 /tmp/rl77-data > experiments/tls-provider-rl77/score-rl77.txt`
 - Profiles: `experiments/tls-provider-profile/prof.py` on the 1 MiB (`01a27743-30fa` vs `01a27743-2c99`) and 4 MiB (`01a27743-3171` vs `01a27743-36d6`) pairs, saved as `profile-1m-rl77.txt` and `profile-4m-rl77.txt`.

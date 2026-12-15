@@ -148,6 +148,7 @@ for title, val in pairs:
     def classify(exp, rps):
         s, _ = load(os.path.join(data_dir, exp, "perf.script.gz"))
         cats = collections.Counter()
+        subs = collections.Counter()
         for comm, per, frames in s:
             if not comm.startswith("rl-work") or not frames or not frames[0][1].startswith("[kernel"):
                 continue
@@ -156,6 +157,8 @@ for title, val in pairs:
             if "io_recv" in syms:
                 if "skb_copy_datagram_iter" in syms:
                     cats["io_recv: skb_copy_datagram_iter"] += us
+                    if "rep_movs_alternative" in syms:
+                        subs["io_recv/skb_copy_datagram_iter: rep_movs_alternative"] += us
                 elif "tcp_write_xmit" in syms or "__tcp_transmit_skb" in syms:
                     cats["io_recv: ack/xmit"] += us
                 else:
@@ -165,6 +168,10 @@ for title, val in pairs:
                     cats["io_sendmsg_zc: tcp_write_xmit"] += us
                 elif "tcp_stream_alloc_skb" in syms or "__alloc_skb" in syms:
                     cats["io_sendmsg_zc: tcp_stream_alloc_skb"] += us
+                    if "kmem_cache_alloc_node_noprof" in syms:
+                        subs["io_sendmsg_zc/alloc_skb: kmem_cache_alloc_node_noprof"] += us
+                    if "memset_orig" in syms:
+                        subs["io_sendmsg_zc/alloc_skb: memset_orig"] += us
                 elif "skb_zerocopy_iter_stream" in syms or "io_sg_from_iter" in syms:
                     cats["io_sendmsg_zc: skb_zerocopy_iter_stream"] += us
                 elif "io_import_reg_vec" in syms:
@@ -183,11 +190,27 @@ for title, val in pairs:
                 cats["io_uring_enter / other syscall"] += us
             else:
                 cats["non-syscall kernel"] += us
-        return cats
-    ca, cb = classify(ra["exp"], ra["rps"]), classify(rb["exp"], rb["rps"])
+        return cats, subs
+    (ca, sa), (cb, sb) = classify(ra["exp"], ra["rps"]), classify(rb["exp"], rb["rps"])
     ta = tb = 0.0
     for k in sorted(set(ca) | set(cb), key=lambda x: -(cb.get(x, 0) + ca.get(x, 0))):
         va, vb = ca.get(k, 0), cb.get(k, 0)
         ta += va; tb += vb
         print(f"  {k:40s} {va:8.2f} {vb:8.2f} {vb-va:+8.2f}")
-    print(f"  {'TOTAL WORKER KERNEL':40s} {ta:8.2f} {tb:8.2f} {tb-ta:+8.2f}")
+    dt = tb - ta
+    print(f"  {'TOTAL WORKER KERNEL':40s} {ta:8.2f} {tb:8.2f} {dt:+8.2f}")
+    zc_a = sum(v for k, v in ca.items() if k.startswith("io_sendmsg_zc:"))
+    zc_b = sum(v for k, v in cb.items() if k.startswith("io_sendmsg_zc:"))
+    rv_a = sum(v for k, v in ca.items() if k.startswith("io_recv:"))
+    rv_b = sum(v for k, v in cb.items() if k.startswith("io_recv:"))
+    sm_a = ca.get("io_sendmsg (copied run)", 0.0)
+    sm_b = cb.get("io_sendmsg (copied run)", 0.0)
+    for nm, a0, b0 in (("subtree io_sendmsg_zc", zc_a, zc_b),
+                       ("subtree io_recv", rv_a, rv_b),
+                       ("subtree io_sendmsg", sm_a, sm_b),
+                       ("sum of 3 subtrees", zc_a + rv_a + sm_a, zc_b + rv_b + sm_b)):
+        pct = 100.0 * (b0 - a0) / dt if dt else 0.0
+        print(f"  {nm:40s} {a0:8.2f} {b0:8.2f} {b0-a0:+8.2f} ({pct:5.1f}%)")
+    for k in sorted(set(sa) | set(sb)):
+        va, vb = sa.get(k, 0.0), sb.get(k, 0.0)
+        print(f"  sub {k:54s} {va:8.2f} {vb:8.2f} {vb-va:+8.2f}")
