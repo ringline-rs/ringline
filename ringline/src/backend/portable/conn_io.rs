@@ -148,9 +148,17 @@ impl AsyncSendBuilder {
     {
         try_with_state(|driver, executor| {
             let mut buf = Vec::new();
+            #[cfg(uring_engine_only)]
+            let mut guards = Vec::new();
+            #[cfg(uring_engine_only)]
+            let mut has_copy = false;
             let mut submitted = false;
             f(MioSendBuilder {
                 buf: &mut buf,
+                #[cfg(uring_engine_only)]
+                guards: &mut guards,
+                #[cfg(uring_engine_only)]
+                has_copy: &mut has_copy,
                 submitted: &mut submitted,
             })?;
             if !submitted {
@@ -160,6 +168,31 @@ impl AsyncSendBuilder {
                 ));
             }
             let conn_index = self.token.index;
+            #[cfg(uring_engine_only)]
+            if !guards.is_empty() {
+                let classified = {
+                    let ctx = send_ctx(driver, executor, conn_index);
+                    ctx.classify_fixed_guards_vec(conn_index, &guards)?
+                };
+                if let Some((region, slices, total)) = classified {
+                    let id = executor.register_send(conn_index);
+                    let mut ctx = send_ctx(driver, executor, conn_index);
+                    if let Err(e) =
+                        ctx.send_fixed_guards(self.token, guards, slices, total, region, id, true)
+                    {
+                        executor.withdraw_send(id);
+                        return Err(e);
+                    }
+                    return Ok(SendCompletion::pending(
+                        conn_index,
+                        self.token.generation,
+                        id,
+                    ));
+                }
+                for guard in &guards {
+                    buf.extend_from_slice(guard.as_bytes());
+                }
+            }
             let id = executor.register_send(conn_index);
             let mut ctx = send_ctx(driver, executor, conn_index);
             if let Err(e) = ctx.send_awaited(self.token, &buf, id) {
@@ -179,10 +212,12 @@ impl AsyncSendBuilder {
     /// return the number of parts submitted with a [`SendCompletion`] that
     /// resolves when the batch has been written to the socket.
     ///
-    /// On the mio backend, guard data is copied (no kernel zero-copy). A
-    /// batch that is empty or carries no bytes is rejected with
-    /// `InvalidInput`. A batch submitted while a bounded send waits on the
-    /// connection, or while one is between two of its pieces, is refused
+    /// On the mio backend, guard data is copied (no kernel zero-copy), except
+    /// in a `ringline_uring_backend` build where a plaintext guard-only send
+    /// from one registered region goes out as a fixed-buffer send when the
+    /// probe enabled it. A batch that is empty or carries no bytes is rejected
+    /// with `InvalidInput`. A batch submitted while a bounded send waits on
+    /// the connection, or while one is between two of its pieces, is refused
     /// with `Other`.
     ///
     /// With no worker running on the calling thread (a `Drop` that runs when a
@@ -193,6 +228,36 @@ impl AsyncSendBuilder {
     ) -> io::Result<(usize, SendCompletion)> {
         use crate::handler::SendPart;
         try_with_state(|driver, executor| {
+            let conn_index = self.token.index;
+            #[cfg(uring_engine_only)]
+            {
+                let classified = {
+                    let ctx = send_ctx(driver, executor, conn_index);
+                    ctx.classify_fixed_guards_parts(conn_index, &parts)?
+                };
+                if let Some((region, slices, total)) = classified {
+                    let consumed = parts.len();
+                    let guards: Vec<_> = parts
+                        .into_iter()
+                        .filter_map(|part| match part {
+                            SendPart::Guard(g) => Some(g),
+                            SendPart::Copy(_) => None,
+                        })
+                        .collect();
+                    let id = executor.register_send(conn_index);
+                    let mut ctx = send_ctx(driver, executor, conn_index);
+                    if let Err(e) =
+                        ctx.send_fixed_guards(self.token, guards, slices, total, region, id, true)
+                    {
+                        executor.withdraw_send(id);
+                        return Err(e);
+                    }
+                    return Ok((
+                        consumed,
+                        SendCompletion::pending(conn_index, self.token.generation, id),
+                    ));
+                }
+            }
             let mut buf = Vec::new();
             let mut consumed = 0usize;
             for part in &parts {
@@ -208,7 +273,6 @@ impl AsyncSendBuilder {
                     "empty send batch",
                 ));
             }
-            let conn_index = self.token.index;
             let id = executor.register_send(conn_index);
             let mut ctx = send_ctx(driver, executor, conn_index);
             if let Err(e) = ctx.send_awaited(self.token, &buf, id) {
@@ -236,9 +300,15 @@ impl AsyncSendBuilder {
     }
 }
 
-/// Mio send builder — accumulates parts into a single buffer.
+/// Mio send builder — accumulates parts into a single buffer (or keeps
+/// registered-region guards for fixed-buffer sends in a
+/// `ringline_uring_backend` build).
 pub struct MioSendBuilder<'a> {
     buf: &'a mut Vec<u8>,
+    #[cfg(uring_engine_only)]
+    guards: &'a mut Vec<crate::guard::GuardBox>,
+    #[cfg(uring_engine_only)]
+    has_copy: &'a mut bool,
     /// Set by a successful [`submit`](Self::submit); `build` sends only then.
     submitted: &'a mut bool,
 }
@@ -246,12 +316,30 @@ pub struct MioSendBuilder<'a> {
 impl<'a> MioSendBuilder<'a> {
     /// Add a copy part.
     pub fn copy(self, data: &[u8]) -> Self {
+        #[cfg(uring_engine_only)]
+        if !data.is_empty() {
+            if !*self.has_copy {
+                for guard in self.guards.drain(..) {
+                    self.buf.extend_from_slice(guard.as_bytes());
+                }
+                *self.has_copy = true;
+            }
+            self.buf.extend_from_slice(data);
+            return self;
+        }
         self.buf.extend_from_slice(data);
         self
     }
 
-    /// Add a guard part (copies the data on mio backend).
+    /// Add a guard part (copies the data on `MioBackend` and
+    /// `RingkernBackend`; kept for fixed-buffer sending on `UringBackend` when
+    /// all parts are guards in one registered region).
     pub fn guard(self, guard: crate::guard::GuardBox) -> Self {
+        #[cfg(uring_engine_only)]
+        if !*self.has_copy {
+            self.guards.push(guard);
+            return self;
+        }
         self.buf.extend_from_slice(guard.as_bytes());
         self
     }
@@ -259,7 +347,11 @@ impl<'a> MioSendBuilder<'a> {
     /// Submit the accumulated send: `build` sends it once the closure
     /// returns. A batch that carries no bytes is refused with `InvalidInput`.
     pub fn submit(self) -> io::Result<()> {
-        if self.buf.is_empty() {
+        #[cfg(uring_engine_only)]
+        let empty = self.buf.is_empty() && self.guards.iter().all(|g| g.as_bytes().is_empty());
+        #[cfg(not(uring_engine_only))]
+        let empty = self.buf.is_empty();
+        if empty {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "empty send batch",

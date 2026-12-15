@@ -148,7 +148,7 @@ impl RegionRegistrar {
 
     /// Whether the region registered as `id` was shown to be in base pages
     /// only; `None` when `id` names no registered region.
-    #[cfg_attr(not(has_io_uring), allow(dead_code))]
+    #[cfg_attr(not(any(has_io_uring, uring_engine_only)), allow(dead_code))]
     pub(crate) fn base_pages(&self, id: RegionId) -> Option<bool> {
         let inner = self.inner.lock().expect("registrar mutex poisoned");
         let slot = id.0 as usize;
@@ -162,19 +162,19 @@ impl RegionRegistrar {
     /// `adding` bytes, when `RLIMIT_MEMLOCK` is finite. The workers' error
     /// names only the one buffer, which alone is usually within the limit.
     fn with_charge(&self, e: io::Error, adding: u64) -> io::Error {
-        #[cfg(has_io_uring)]
+        #[cfg(any(has_io_uring, uring_engine_only))]
         {
             let limit = crate::error::MemlockLimit::read().ok();
             self.with_charge_under(e, adding, limit.as_ref())
         }
-        #[cfg(not(has_io_uring))]
+        #[cfg(not(any(has_io_uring, uring_engine_only)))]
         {
             let _ = adding;
             e
         }
     }
 
-    #[cfg(any(has_io_uring, test))]
+    #[cfg(any(has_io_uring, uring_engine_only, test))]
     fn with_charge_under(
         &self,
         e: io::Error,

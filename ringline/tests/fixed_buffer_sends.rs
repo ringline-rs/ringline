@@ -10,7 +10,7 @@
 //! have them. The op each kind of send is pushed as is checked by the lib test
 //! `a_guard_only_send_from_one_region_uses_its_buffer`.
 
-#![cfg(all(target_os = "linux", has_io_uring))]
+#![cfg(all(target_os = "linux", any(has_io_uring, uring_engine_only)))]
 #![allow(clippy::manual_async_fn)]
 
 mod common;

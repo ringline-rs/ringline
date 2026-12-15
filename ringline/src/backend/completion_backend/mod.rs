@@ -31,8 +31,9 @@
 //!    a graceful close cancels nothing the driver still wants.
 //! 3. A stream socket has at most one receive-side operation ([`Op::Recv`],
 //!    [`Op::Hangup`]) and one send-side operation ([`Op::Send`],
-//!    [`Op::SendV`], [`Op::Writable`], [`Op::ShutdownWrite`],
-//!    [`Op::Connect`]) in flight. This is the caller's obligation. A backend
+//!    [`Op::SendV`], [`Op::SendFixed`], [`Op::SendVFixed`], [`Op::Writable`],
+//!    [`Op::ShutdownWrite`], [`Op::Connect`]) in flight. This is the caller's
+//!    obligation. A backend
 //!    may fail a second operation on the same side or run it; the driver
 //!    submits none. `ShutdownWrite` is send-side, so the driver submits it
 //!    after the previous send-side operation has completed. A datagram
@@ -237,6 +238,43 @@ pub(crate) enum Op<F> {
         iov: *const libc::iovec,
         iovcnt: u32,
     },
+    /// As `Send`, from memory inside registered region `region`. Only with
+    /// [`Caps::FIXED_BUFFER_SENDS`]. Completes with `-EFAULT` when `region` is
+    /// not registered or `buf..buf + len` lies outside it. When the backend's
+    /// fixed-buffer send probe enabled this send for `region`, it names
+    /// `region`'s registered buffer; otherwise it sends as a plain `Send`.
+    #[cfg_attr(
+        not(uring_engine_only),
+        allow(
+            dead_code,
+            reason = "constructed and read only under `uring_engine_only`"
+        )
+    )]
+    SendFixed {
+        fd: F,
+        buf: *const u8,
+        len: u32,
+        region: RegionId,
+    },
+    /// As `SendV`, gathering `iovcnt` slices that all lie inside registered
+    /// region `region`. Only with [`Caps::FIXED_BUFFER_SENDS`]. Completes with
+    /// `-EFAULT` when `region` is not registered or any slice lies outside it.
+    /// When the backend's fixed-buffer send probe enabled multi-guard sends for
+    /// `region`, it names `region`'s registered buffer; otherwise it sends as a
+    /// plain `SendV`.
+    #[cfg_attr(
+        not(uring_engine_only),
+        allow(
+            dead_code,
+            reason = "constructed and read only under `uring_engine_only`"
+        )
+    )]
+    SendVFixed {
+        fd: F,
+        iov: *const libc::iovec,
+        iovcnt: u32,
+        region: RegionId,
+    },
     /// Complete with 0 when the socket can take more bytes, or with a
     /// negated errno when it has an error or is shut down in both
     /// directions (`-EPIPE` when no error is recorded). After only a local
@@ -352,6 +390,8 @@ impl<F: Copy> Op<F> {
             Op::Recv { fd, .. }
             | Op::Send { fd, .. }
             | Op::SendV { fd, .. }
+            | Op::SendFixed { fd, .. }
+            | Op::SendVFixed { fd, .. }
             | Op::Writable { fd }
             | Op::Hangup { fd }
             | Op::ReadClosed { fd }
@@ -457,6 +497,14 @@ impl Caps {
         allow(dead_code, reason = "read only by the portable driver")
     )]
     pub(crate) const READ_CLOSED: Caps = Caps(1 << 5);
+    /// The backend implements [`Op::SendFixed`] and [`Op::SendVFixed`] for
+    /// sends from registered memory regions. Internal; not reported by the
+    /// public capability query.
+    #[cfg_attr(
+        not(uring_engine_only),
+        allow(dead_code, reason = "read only under `uring_engine_only`")
+    )]
+    pub(crate) const FIXED_BUFFER_SENDS: Caps = Caps(1 << 6);
 
     #[inline]
     pub(crate) const fn union(self, other: Caps) -> Caps {

@@ -4,7 +4,7 @@
 //! opcode each submission uses is checked by the lib test
 //! `a_buffer_in_a_registered_region_uses_the_fixed_opcodes`.
 
-#![cfg(all(target_os = "linux", has_io_uring))]
+#![cfg(all(target_os = "linux", any(has_io_uring, uring_engine_only)))]
 #![allow(clippy::manual_async_fn)]
 
 mod common;
