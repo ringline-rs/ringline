@@ -1,0 +1,123 @@
+label	exp	rps	tcp_ret	nic_tx	tcp_rx	rx_KiB	set_pct
+r0-rl77awslcs4096-debian-13-7.3-mainline-base-ringline-tls-memory-4194304	01a27743-2a04-71a0-ab19-c805bc09b8c2	1047	65.09	161.9	13.72	407.7	9.837
+r0-rl77rings2048-debian-13-7.3-mainline-base-ringline-tls-memory-4194304	01a27743-2b21-7148-af5f-fb60a34f45e4	954	57.85	147.8	13.91	413.7	10.04
+r0-rl77rings2048-debian-13-7.3-mainline-base-ringline-tls-memory-1048576	01a27743-2bae-71e7-3bbb-8b05fe44771b	4238	15.74	37.85	4.2	102.6	10.02
+r0-rl77ringbs2048-debian-13-7.3-mainline-base-ringline-tls-memory-4194304	01a27743-2c12-71f2-618b-9c6e3e83dc61	979	62.57	154.7	13.37	396.4	9.572
+r0-rl77awslcPs4096-debian-13-7.3-mainline-base-ringline-tls-memory-1048576	01a27743-2c99-71d4-27be-991d13cbd349	4475	15.79	42.44	4.219	103.2	10.07
+r0-rl77awslcs2048-debian-13-7.3-mainline-base-ringline-tls-memory-4194304	01a27743-2d0d-7100-986f-faca5dddccbc	998	59.04	149.8	13.94	414.7	10.04
+r0-rl77awslcs2048-debian-13-7.3-mainline-base-ringline-tls-memory-1048576	01a27743-2d83-712a-8ddf-917a85904526	4476	16.29	40.83	4.154	101.1	9.859
+r0-rl77ringbs2048-debian-13-7.3-mainline-base-ringline-tls-memory-1048576	01a27743-2de6-7106-cac7-dfd58d746541	4235	15.01	37.82	4.197	102.5	9.98
+r0-rl77rings4096-debian-13-7.3-mainline-base-ringline-tls-memory-4194304	01a27743-2e74-7132-55ee-6e4585027f31	1002	65.63	156.6	14.69	438.7	10.71
+r0-rl77ringbs4096-debian-13-7.3-mainline-base-ringline-tls-memory-4194304	01a27743-2ef2-7115-193a-ca3a1dccc1a4	1008	65.39	158.4	14.28	425.4	10.35
+r0-rl77rings4096-debian-13-7.3-mainline-base-ringline-tls-memory-1048576	01a27743-2f6e-7143-9d6c-4af45fe58b51	4244	16.31	39.98	4.201	102.6	9.996
+r0-rl77awslcs4096-debian-13-7.3-mainline-base-ringline-tls-memory-1048576	01a27743-300f-71c1-a61f-45b386a652db	4526	17.2	41.4	4.142	100.7	9.88
+r0-rl77ringbs4096-debian-13-7.3-mainline-base-ringline-tls-memory-1048576	01a27743-3088-7143-6bee-6c97aae55ec7	4219	16.02	39.09	4.19	102.3	9.942
+r0-rl77ringPs4096-debian-13-7.3-mainline-base-ringline-tls-memory-1048576	01a27743-30fa-714a-ca1b-7647477530d8	4199	15.29	38.76	4.155	101.2	9.838
+r1-rl77ringPs4096-debian-13-7.3-mainline-base-ringline-tls-memory-4194304	01a27743-3171-718c-8292-e6a4fefa3be7	997	66.87	161	13.81	410.4	10.03
+r1-rl77ringbs4096-debian-13-7.3-mainline-base-ringline-tls-memory-4194304	01a27743-31d8-712c-14bf-a12c26fea3f5	1014	68.28	164.4	13.77	409.4	10.05
+r1-rl77awslcs2048-debian-13-7.3-mainline-base-ringline-tls-memory-4194304	01a27743-3262-719e-b2c7-6513ee56dbfa	1013	60.47	147.7	13.45	398.9	9.733
+r1-rl77awslcs4096-debian-13-7.3-mainline-base-ringline-tls-memory-4194304	01a27743-32c8-7119-af8f-1de1f4a74edc	1050	60.39	165.9	13.2	390.9	9.541
+r1-rl77awslcs4096-debian-13-7.3-mainline-base-ringline-tls-memory-1048576	01a27743-3327-7181-aab3-7017e315d9c3	4530	16.62	44.56	4.207	102.8	10.04
+r1-rl77rings4096-debian-13-7.3-mainline-base-ringline-tls-memory-4194304	01a27743-338b-71ea-3d02-a90fe5c3b18a	1011	62.51	151.7	13.92	414	9.95
+r1-rl77ringbs2048-debian-13-7.3-mainline-base-ringline-tls-memory-1048576	01a27743-33ef-719c-b113-6da85e2dac15	4230	16.93	40	4.24	103.9	10.1
+r1-rl77rings2048-debian-13-7.3-mainline-base-ringline-tls-memory-4194304	01a27743-3464-71d0-4f80-aa191ce4db15	981	58.61	145.6	13.35	395.7	9.601
+r1-rl77rings4096-debian-13-7.3-mainline-base-ringline-tls-memory-1048576	01a27743-34cd-71f6-739e-5dd055f49a6c	4240	15.46	37.26	4.179	101.9	9.896
+r1-rl77awslcs2048-debian-13-7.3-mainline-base-ringline-tls-memory-1048576	01a27743-3535-71be-c0ec-d1c9a1b50833	4460	15.94	39.8	4.233	103.6	10.14
+r1-rl77ringbs2048-debian-13-7.3-mainline-base-ringline-tls-memory-4194304	01a27743-359c-7153-ada7-04db09ffde57	974	56.32	144.6	14.09	419.5	10.2
+r1-rl77rings2048-debian-13-7.3-mainline-base-ringline-tls-memory-1048576	01a27743-35f8-7117-bde0-56c50b450b43	4214	16.41	39.08	4.153	101.1	9.855
+r1-rl77ringbs4096-debian-13-7.3-mainline-base-ringline-tls-memory-1048576	01a27743-3666-7150-8127-a1708a5fa88b	4246	15.42	41.59	4.21	102.9	10.05
+r1-rl77awslcPs4096-debian-13-7.3-mainline-base-ringline-tls-memory-4194304	01a27743-36d6-719f-4057-cbac7b85e68d	1038	70.01	173.1	13.87	412.6	10.05
+r2-rl77ringbs4096-debian-13-7.3-mainline-base-ringline-tls-memory-1048576	01a27743-373f-713e-189d-f5d76fed048b	4259	15.83	39.32	4.178	101.9	9.938
+r2-rl77awslcs4096-debian-13-7.3-mainline-base-ringline-tls-memory-1048576	01a27743-37aa-71f3-6f08-135663f5ecaf	4548	14.33	44.34	4.197	102.5	9.977
+r2-rl77awslcs2048-debian-13-7.3-mainline-base-ringline-tls-memory-1048576	01a27743-382c-71a0-9c16-9453a65a43d4	4440	16.48	41.32	4.166	101.5	9.855
+r2-rl77ringbs4096-debian-13-7.3-mainline-base-ringline-tls-memory-4194304	01a27743-3892-71aa-7376-898733b2d8b4	1011	67.07	161.1	13.83	411.2	9.975
+r2-rl77ringbs2048-debian-13-7.3-mainline-base-ringline-tls-memory-1048576	01a27743-3907-7158-b72a-6682dcc3d08a	4264	16.4	40.19	4.182	102	9.924
+r2-rl77rings2048-debian-13-7.3-mainline-base-ringline-tls-memory-4194304	01a27743-3973-710b-01ed-be1c31d9886c	973	62.91	155.1	13.78	409.7	9.963
+r2-rl77rings2048-debian-13-7.3-mainline-base-ringline-tls-memory-1048576	01a27743-39dd-7146-f75b-651ccc9ddf50	4226	15.46	39.46	4.166	101.5	9.919
+r2-rl77awslcs4096-debian-13-7.3-mainline-base-ringline-tls-memory-4194304	01a27743-3a3d-71ac-9ce5-e3b66ba0d326	1044	63.94	164.9	13.68	406.3	9.896
+r2-rl77rings4096-debian-13-7.3-mainline-base-ringline-tls-memory-4194304	01a27743-3aa7-7182-5aee-ab8b92498a02	1006	68.45	163.8	13.94	414.9	10.1
+r2-rl77rings4096-debian-13-7.3-mainline-base-ringline-tls-memory-1048576	01a27743-3e54-7109-a6a0-f409bdb75347	4235	15.91	41.66	4.206	102.8	9.996
+r2-rl77ringbs2048-debian-13-7.3-mainline-base-ringline-tls-memory-4194304	01a27743-3ecb-716d-142a-ec59171d2031	963	65.15	163.1	14.01	417.1	10.14
+r2-rl77awslcs2048-debian-13-7.3-mainline-base-ringline-tls-memory-4194304	01a27743-3f32-71d5-56ec-188950bfd7e4	992	63.73	159.9	13.17	390	9.533
+r3-rl77rings4096-debian-13-7.3-mainline-base-ringline-tls-memory-4194304	01a27743-3f93-7128-672d-bdc1b0b6722f	1010	64.22	158.5	13.53	401.6	9.728
+r3-rl77awslcs2048-debian-13-7.3-mainline-base-ringline-tls-memory-1048576	01a27743-3ffd-719b-0a1a-0fee71537f5e	4441	15.41	40.29	4.23	103.5	10.07
+r3-rl77ringbs2048-debian-13-7.3-mainline-base-ringline-tls-memory-4194304	01a27743-4069-7125-847d-0938b970188a	963	65.39	159.5	13.67	406.2	9.915
+r3-rl77rings2048-debian-13-7.3-mainline-base-ringline-tls-memory-4194304	01a27743-40c7-71a9-3e5b-e8fce1588afd	978	65.14	154.5	13.49	400.3	9.732
+r3-rl77rings2048-debian-13-7.3-mainline-base-ringline-tls-memory-1048576	01a27743-412d-71ce-9f99-a2ea224c68ce	4227	15.96	37.65	4.199	102.6	10.02
+r3-rl77ringbs4096-debian-13-7.3-mainline-base-ringline-tls-memory-4194304	01a27743-4188-71ba-b21b-02818f3ee8b1	1009	64.5	158	13.82	410.8	10.04
+r3-rl77ringbs4096-debian-13-7.3-mainline-base-ringline-tls-memory-1048576	01a27743-41f0-710a-4a7c-5787ad36417d	4212	16.38	38.66	4.153	101.1	9.829
+r3-rl77awslcs2048-debian-13-7.3-mainline-base-ringline-tls-memory-4194304	01a27743-425a-716e-8203-1a8f627cf1b2	996	62.91	153.9	13.91	413.8	10.01
+r3-rl77awslcs4096-debian-13-7.3-mainline-base-ringline-tls-memory-4194304	01a27743-42c8-71f2-6ad0-69dfd770360e	1041	62.38	156.6	14.06	418.6	10.16
+r3-rl77awslcs4096-debian-13-7.3-mainline-base-ringline-tls-memory-1048576	01a27743-432c-715a-0a6a-249fa08f5bd7	4526	16.56	43.53	4.207	103	10.03
+r3-rl77rings4096-debian-13-7.3-mainline-base-ringline-tls-memory-1048576	01a27743-4397-7117-5d7c-866e3d883cfe	4234	17.25	43.5	4.265	104.8	10.2
+r3-rl77ringbs2048-debian-13-7.3-mainline-base-ringline-tls-memory-1048576	01a27743-4404-7160-eca5-0ead250e79f5	4225	16.12	40.17	4.22	103.2	10.07
+r4-rl77awslcs2048-debian-13-7.3-mainline-base-ringline-tls-memory-1048576	01a27743-447a-718f-82f4-4d6e90f4a59f	4420	15.82	41.47	4.211	102.9	10.02
+r4-rl77awslcs4096-debian-13-7.3-mainline-base-ringline-tls-memory-4194304	01a27743-44e3-717f-24d8-53fb9de49113	1051	65.05	165.7	13.16	389.6	9.516
+r4-rl77ringbs2048-debian-13-7.3-mainline-base-ringline-tls-memory-4194304	01a27743-4551-7118-c7b9-4090b1b5ecfd	958	66.92	158.7	13.74	408.4	9.962
+r4-rl77rings4096-debian-13-7.3-mainline-base-ringline-tls-memory-4194304	01a27743-45b0-7194-9a26-7af84ace142c	1012	64.02	154.9	13.62	404.8	9.894
+r4-rl77ringbs4096-debian-13-7.3-mainline-base-ringline-tls-memory-1048576	01a27743-461b-711c-8790-990b9fc50448	4230	14.8	38.36	4.219	103.2	10.08
+r4-rl77rings4096-debian-13-7.3-mainline-base-ringline-tls-memory-1048576	01a27743-467a-71d5-63e9-8e65a4bc919b	4243	15.94	39.26	4.193	102.4	9.97
+r4-rl77rings2048-debian-13-7.3-mainline-base-ringline-tls-memory-4194304	01a27743-46e8-7195-d24d-f9167ff5df3f	977	60.3	148.7	13.83	411.1	10.01
+r4-rl77rings2048-debian-13-7.3-mainline-base-ringline-tls-memory-1048576	01a27743-474e-71df-5305-a9cc69c18526	4222	16.29	42.14	4.131	100.4	9.794
+r4-rl77awslcs4096-debian-13-7.3-mainline-base-ringline-tls-memory-1048576	01a27743-47be-7134-ba97-2b3a080ff2bd	4530	17.98	45.76	4.216	103.1	10.02
+r4-rl77ringbs2048-debian-13-7.3-mainline-base-ringline-tls-memory-1048576	01a27743-4828-7156-ee96-6313fb21aaa5	4247	16.84	40.58	4.13	100.3	9.799
+r4-rl77awslcs2048-debian-13-7.3-mainline-base-ringline-tls-memory-4194304	01a27743-4896-718a-ea29-bc373714ba92	1008	59.67	146.9	14.01	417.1	10.14
+r4-rl77ringbs4096-debian-13-7.3-mainline-base-ringline-tls-memory-4194304	01a27743-490b-71c7-00dd-4b0653b42488	1005	57.03	149.9	14.11	420.1	10.19
+r5-rl77awslcs4096-debian-13-7.3-mainline-base-ringline-tls-memory-1048576	01a27743-497f-7148-1126-35afd5f18177	4534	17.02	43.15	4.208	102.8	10.04
+r5-rl77ringbs4096-debian-13-7.3-mainline-base-ringline-tls-memory-1048576	01a27743-49f6-716c-c88a-fc39b0e60335	4245	16.37	39.54	4.179	101.9	9.944
+r5-rl77ringbs2048-debian-13-7.3-mainline-base-ringline-tls-memory-1048576	01a27743-4a65-7163-74d4-414808ffcd44	4245	15.85	38.65	4.183	102.1	9.949
+r5-rl77ringbs4096-debian-13-7.3-mainline-base-ringline-tls-memory-4194304	01a27743-4ad7-7136-b50d-bc4189437b7d	1006	57.19	156.2	14.11	420.3	10.21
+r5-rl77rings4096-debian-13-7.3-mainline-base-ringline-tls-memory-4194304	01a27743-4b4d-7118-0fee-ebb75047c48e	1015	60.66	154.2	13.47	399.8	9.708
+r5-rl77rings4096-debian-13-7.3-mainline-base-ringline-tls-memory-1048576	01a27743-4bb5-7164-2130-2a4d638d328c	4237	15.3	41.19	4.218	103.2	10.04
+r5-rl77ringbs2048-debian-13-7.3-mainline-base-ringline-tls-memory-4194304	01a27743-4c1b-71f1-c492-d2c53ef8f187	969	55.01	145	13.38	396.7	9.631
+r5-rl77awslcs2048-debian-13-7.3-mainline-base-ringline-tls-memory-4194304	01a27743-4c88-7185-db5f-dc8e47ceebe4	999	65.35	159.5	14.05	418.2	10.13
+r5-rl77rings2048-debian-13-7.3-mainline-base-ringline-tls-memory-1048576	01a27743-4ced-71f9-d0f5-f20cb999254c	4229	15.95	39.81	4.203	102.7	10.01
+r5-rl77awslcs4096-debian-13-7.3-mainline-base-ringline-tls-memory-4194304	01a27743-4d55-71f2-8053-2ed00e86cbc5	1047	63.93	155.3	13.98	415.9	10.19
+r5-rl77awslcs2048-debian-13-7.3-mainline-base-ringline-tls-memory-1048576	01a27743-4dba-7153-3538-41789e15564f	4485	17.37	41.56	4.17	101.7	9.931
+r5-rl77rings2048-debian-13-7.3-mainline-base-ringline-tls-memory-4194304	01a27743-4e2f-71a9-bc54-6219a7ab614a	980	61.72	151.1	13.49	400.1	9.712
+r6-rl77awslcs2048-debian-13-7.3-mainline-base-ringline-tls-memory-1048576	01a27743-4e9d-7166-e425-08a109fdb350	4490	16.93	40.65	4.151	101	9.833
+r6-rl77awslcs4096-debian-13-7.3-mainline-base-ringline-tls-memory-4194304	01a27743-51b5-719e-992a-c07f7b71aa6e	1047	64.76	163.7	13.95	415.1	10.06
+r6-rl77rings2048-debian-13-7.3-mainline-base-ringline-tls-memory-4194304	01a27743-521d-7151-f6b0-de5c9107c989	979	62.42	152.7	13.71	407.4	9.852
+r6-rl77ringbs2048-debian-13-7.3-mainline-base-ringline-tls-memory-1048576	01a27743-5294-716c-01f6-8c6a6b995147	4186	14.84	40.79	4.123	100.3	9.804
+r6-rl77ringbs4096-debian-13-7.3-mainline-base-ringline-tls-memory-4194304	01a27743-52f7-7184-94b3-0e8fd887ad06	1007	65.27	158.3	13.87	412.5	9.981
+r6-rl77rings4096-debian-13-7.3-mainline-base-ringline-tls-memory-1048576	01a27743-535a-7161-ce57-c964be371d4a	4244	16.49	40.08	4.222	103.3	10.05
+r6-rl77awslcs4096-debian-13-7.3-mainline-base-ringline-tls-memory-1048576	01a27743-53c2-7161-a708-bfd530ff8f39	4528	15.09	40.92	4.156	101.2	9.888
+r6-rl77rings2048-debian-13-7.3-mainline-base-ringline-tls-memory-1048576	01a27743-5426-7127-c72b-3eda7ad49ba1	4234	16.5	40.08	4.205	102.8	9.95
+r6-rl77ringbs2048-debian-13-7.3-mainline-base-ringline-tls-memory-4194304	01a27743-548f-7170-1bb9-e8efd6a238b9	977	61.32	154.2	14.05	418.3	10.07
+r6-rl77rings4096-debian-13-7.3-mainline-base-ringline-tls-memory-4194304	01a27743-54ee-719b-4bcb-254b0925b891	1006	62.17	151.8	14.2	423.1	10.31
+r6-rl77awslcs2048-debian-13-7.3-mainline-base-ringline-tls-memory-4194304	01a27743-5551-71fd-5f3a-5f81f5bae285	1017	62.17	151.5	13.38	396.6	9.689
+r6-rl77ringbs4096-debian-13-7.3-mainline-base-ringline-tls-memory-1048576	01a27743-55b2-712b-6f78-d07d851efc8c	4242	16.5	40.56	4.201	102.6	9.994
+r7-rl77ringbs4096-debian-13-7.3-mainline-base-ringline-tls-memory-1048576	01a27743-561b-71a1-31d7-acd40196519e	4079	15.73	38.92	4.19	102.3	9.967
+r7-rl77rings4096-debian-13-7.3-mainline-base-ringline-tls-memory-4194304	01a27743-56a0-7166-4ff8-234e5a7fbb1c	1010	70.08	165.4	13.94	414.6	10.04
+r7-rl77awslcs2048-debian-13-7.3-mainline-base-ringline-tls-memory-1048576	01a27743-570d-7170-8299-ca08558734c1	4415	14.69	39.66	4.127	100.3	9.769
+r7-rl77awslcs2048-debian-13-7.3-mainline-base-ringline-tls-memory-4194304	01a27743-5780-71b5-78e6-515db3680cb1	996	60.41	154	13.73	408	9.945
+r7-rl77ringbs2048-debian-13-7.3-mainline-base-ringline-tls-memory-1048576	01a27743-57e4-71ea-7f5a-ce184899a7fe	4156	16.45	45.71	4.258	104.5	10.19
+r7-rl77rings4096-debian-13-7.3-mainline-base-ringline-tls-memory-1048576	01a27743-5841-71e3-f740-de9c79ca475c	4248	15.86	38.64	4.187	102.2	9.977
+r7-rl77ringbs4096-debian-13-7.3-mainline-base-ringline-tls-memory-4194304	01a27743-58aa-71a1-fad3-d9969475e503	1013	63.79	159	13.75	408.7	9.929
+r7-rl77awslcs4096-debian-13-7.3-mainline-base-ringline-tls-memory-4194304	01a27743-5919-71ca-e48e-affb4426e815	1045	59.76	157.2	13.83	411	9.979
+r7-rl77rings2048-debian-13-7.3-mainline-base-ringline-tls-memory-4194304	01a27743-597d-7182-d20b-95d49a206108	991	63.4	149.1	13.72	407.6	9.926
+r7-rl77awslcs4096-debian-13-7.3-mainline-base-ringline-tls-memory-1048576	01a27743-59e2-713f-256d-b63eadd6c9ff	4522	17.15	44.57	4.178	101.9	9.959
+r7-rl77ringbs2048-debian-13-7.3-mainline-base-ringline-tls-memory-4194304	01a27743-5a41-71c7-3e5c-5132436c8f78	981	61.56	150	13.75	408.7	9.893
+r7-rl77rings2048-debian-13-7.3-mainline-base-ringline-tls-memory-1048576	01a27743-5a9f-71b2-6c78-6d4f6c0cb3c9	4242	16.37	38.42	4.193	102.4	9.965
+
+# Measured cells (profile=0, n=8)
+cell	n	rps	tcp_ret	nic_tx	tcp_rx	rx_KiB	set_pct
+rl77rings2048-debian-13-7.3-mainline-base-ringline-tls-memory-1048576	8	4228 [4214-4242]	16.13 [15.46-16.5]	39.27 [37.65-42.14]	4.196 [4.131-4.205]	102.5 [100.4-102.8]	9.958 [9.794-10.02]
+rl77ringbs2048-debian-13-7.3-mainline-base-ringline-tls-memory-1048576	8	4232 [4156-4264]	16.26 [14.84-16.93]	40.18 [37.82-45.71]	4.19 [4.123-4.258]	102.3 [100.3-104.5]	9.964 [9.799-10.19]
+rl77awslcs2048-debian-13-7.3-mainline-base-ringline-tls-memory-1048576	8	4450 [4415-4490]	16.12 [14.69-17.37]	40.74 [39.66-41.56]	4.168 [4.127-4.233]	101.6 [100.3-103.6]	9.895 [9.769-10.14]
+rl77rings4096-debian-13-7.3-mainline-base-ringline-tls-memory-1048576	8	4242 [4234-4248]	15.93 [15.3-17.25]	40.03 [37.26-43.5]	4.203 [4.179-4.265]	102.7 [101.9-104.8]	9.996 [9.896-10.2]
+rl77ringbs4096-debian-13-7.3-mainline-base-ringline-tls-memory-1048576	8	4236 [4079-4259]	15.93 [14.8-16.5]	39.21 [38.36-41.59]	4.19 [4.153-4.219]	102.3 [101.1-103.2]	9.956 [9.829-10.08]
+rl77awslcs4096-debian-13-7.3-mainline-base-ringline-tls-memory-1048576	8	4529 [4522-4548]	16.82 [14.33-17.98]	43.94 [40.92-45.76]	4.202 [4.142-4.216]	102.6 [100.7-103.1]	9.996 [9.88-10.04]
+rl77rings2048-debian-13-7.3-mainline-base-ringline-tls-memory-4194304	8	978.5 [954-991]	62.07 [57.85-65.14]	150.1 [145.6-155.1]	13.71 [13.35-13.91]	407.5 [395.7-413.7]	9.889 [9.601-10.04]
+rl77ringbs2048-debian-13-7.3-mainline-base-ringline-tls-memory-4194304	8	971.5 [958-981]	62.06 [55.01-66.92]	154.4 [144.6-163.1]	13.75 [13.37-14.09]	408.5 [396.4-419.5]	9.939 [9.572-10.2]
+rl77awslcs2048-debian-13-7.3-mainline-base-ringline-tls-memory-4194304	8	998.5 [992-1017]	61.32 [59.04-65.35]	152.7 [146.9-159.9]	13.82 [13.17-14.05]	410.9 [390-418.2]	9.977 [9.533-10.14]
+rl77rings4096-debian-13-7.3-mainline-base-ringline-tls-memory-4194304	8	1010 [1002-1015]	64.12 [60.66-70.08]	155.8 [151.7-165.4]	13.93 [13.47-14.69]	414.3 [399.8-438.7]	9.994 [9.708-10.71]
+rl77ringbs4096-debian-13-7.3-mainline-base-ringline-tls-memory-4194304	8	1008 [1005-1014]	64.88 [57.03-68.28]	158.3 [149.9-164.4]	13.85 [13.75-14.28]	411.9 [408.7-425.4]	10.05 [9.929-10.35]
+rl77awslcs4096-debian-13-7.3-mainline-base-ringline-tls-memory-4194304	8	1047 [1041-1051]	63.94 [59.76-65.09]	162.8 [155.3-165.9]	13.77 [13.16-14.06]	409.4 [389.6-418.6]	9.937 [9.516-10.19]
+
+# Profiled arms (profile=1, not pooled with measured cells)
+cell	n	rps	tcp_ret	nic_tx	tcp_rx	rx_KiB	set_pct
+rl77ringPs4096-debian-13-7.3-mainline-base-ringline-tls-memory-1048576	1	4199 [4199-4199]	15.29 [15.29-15.29]	38.76 [38.76-38.76]	4.155 [4.155-4.155]	101.2 [101.2-101.2]	9.838 [9.838-9.838]
+rl77awslcPs4096-debian-13-7.3-mainline-base-ringline-tls-memory-1048576	1	4475 [4475-4475]	15.79 [15.79-15.79]	42.44 [42.44-42.44]	4.219 [4.219-4.219]	103.2 [103.2-103.2]	10.07 [10.07-10.07]
+rl77ringPs4096-debian-13-7.3-mainline-base-ringline-tls-memory-4194304	1	997 [997-997]	66.87 [66.87-66.87]	161 [161-161]	13.81 [13.81-13.81]	410.4 [410.4-410.4]	10.03 [10.03-10.03]
+rl77awslcPs4096-debian-13-7.3-mainline-base-ringline-tls-memory-4194304	1	1038 [1038-1038]	70.01 [70.01-70.01]	173.1 [173.1-173.1]	13.87 [13.87-13.87]	412.6 [412.6-412.6]	10.05 [10.05-10.05]

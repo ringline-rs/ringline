@@ -1,0 +1,197 @@
+# runs A=1 B=1; symbol coverage A: kernel 6160/6160, user 13929/33760; B: kernel 7073/7073, user 19812/32887
+
+## CPU time by task group and mode (µs/req: A, B, B-A)
+ 3396.35  3177.64  -218.70  worker | user
+  618.91   683.26   +64.36  worker | kernel
+    1.71     1.35    -0.36  worker | noframe
+    0.00     0.10    +0.10  cachebench-ring | user
+    0.10     0.10    -0.00  kworker | kernel
+    0.00     0.10    +0.10  gmain | kernel
+    0.00     0.10    +0.10  perf | user
+    0.30     0.00    -0.30  migration | kernel
+    0.10     0.00    -0.10  cachebench-ring | kernel
+    0.10     0.00    -0.10  perf | kernel
+    0.20     0.00    -0.20  systemd-timesyn | kernel
+
+## kernel inclusive, largest differences (µs/req: A, B, B-A)
+  597.98   662.87   +64.89  worker | __do_sys_io_uring_enter
+  604.52   669.35   +64.83  worker | do_syscall_64
+  604.52   669.35   +64.83  worker | entry_SYSCALL_64_after_hwframe
+  584.10   648.67   +64.57  worker | io_submit_sqes
+  573.94   635.24   +61.30  worker | io_issue_sqe
+  566.90   627.80   +60.90  worker | __io_issue_sqe
+  227.46   260.99   +33.53  worker | ____sys_sendmsg
+  227.56   261.09   +33.53  worker | __sys_sendmsg_sock
+  231.89   263.41   +31.52  worker | tcp_sendmsg
+  256.64   284.38   +27.74  worker | io_sendmsg_zc
+  219.92   246.60   +26.68  worker | tcp_sendmsg_locked
+  232.79   257.42   +24.62  worker | __skb_datagram_iter
+  290.64   315.11   +24.47  worker | sock_recvmsg
+  233.30   257.61   +24.32  worker | skb_copy_datagram_iter
+  145.77   169.78   +24.00  worker | rep_movs_alternative
+  295.97   319.94   +23.97  worker | io_recv
+  279.68   301.39   +21.71  worker | tcp_recvmsg_locked
+  282.49   303.99   +21.50  worker | tcp_recvmsg
+  165.19   184.27   +19.08  worker | _copy_to_iter
+   94.87   109.29   +14.42  worker | tcp_stream_alloc_skb
+   89.64   103.30   +13.66  worker | __alloc_skb
+   72.43    81.75    +9.31  worker | kmem_cache_alloc_node_noprof
+    1.01     9.66    +8.66  worker | io_sendmsg
+   60.16    68.70    +8.54  worker | memset_orig
+   98.69    93.05    -5.64  worker | __tcp_transmit_skb
+   15.49    20.78    +5.28  worker | skb_zerocopy_iter_stream
+   47.18    42.03    -5.15  worker | sch_direct_xmit
+   37.22    41.74    +4.52  worker | kmalloc_reserve
+   69.11    64.64    -4.47  worker | dev_hard_start_xmit
+   83.00    78.66    -4.34  worker | ip_output
+   33.90    29.57    -4.33  worker | iavf_xmit_frame
+    8.95    13.24    +4.28  worker | release_sock
+    7.04    11.11    +4.07  worker | tcp_rcv_established
+    7.55    11.50    +3.95  worker | tcp_v4_do_rcv
+    7.75    11.69    +3.95  worker | __release_sock
+   77.67    73.82    -3.84  worker | ip_finish_output2
+   75.25    71.51    -3.75  worker | __dev_queue_xmit
+   88.63    84.94    -3.69  worker | __ip_queue_xmit
+    0.50     4.06    +3.56  worker | alloc_pages_noprof
+    0.50     4.06    +3.56  worker | _copy_from_iter
+    0.40     3.87    +3.46  worker | get_page_from_freelist
+    0.91     4.35    +3.44  worker | skb_page_frag_refill
+    0.50     3.87    +3.36  worker | __alloc_frozen_pages_noprof
+    0.50     3.87    +3.36  worker | alloc_pages_mpol
+    1.01     4.35    +3.34  worker | sk_page_frag_refill
+   16.00    12.66    -3.34  worker | dma_map_phys
+   64.08    60.78    -3.30  worker | bond_start_xmit
+    0.40     3.67    +3.27  worker | clear_highpages_kasan_tagged
+   52.72    55.85    +3.14  worker | __check_object_size
+    7.55    10.63    +3.08  worker | __zerocopy_sg_from_iter
+
+## kernel self, largest differences (µs/req: A, B, B-A)
+  144.16   168.52   +24.36  worker | rep_movs_alternative
+   59.66    68.22    +8.56  worker | memset_orig
+   15.90    20.68    +4.78  worker | __alloc_skb
+    0.40     3.67    +3.27  worker | clear_highpages_kasan_tagged
+    6.64     9.66    +3.02  worker | __virt_addr_valid
+   13.98    16.91    +2.93  worker | __skb_datagram_iter
+    4.93     7.83    +2.90  worker | io_sg_from_iter
+    5.63     3.48    -2.16  worker | __tcp_transmit_skb
+   26.06    28.12    +2.06  worker | io_import_reg_vec
+    7.34     9.08    +1.74  worker | tcp_sendmsg_locked
+    5.03     6.76    +1.73  worker | apparmor_socket_recvmsg
+    4.43     5.99    +1.56  worker | io_submit_sqes
+    2.11     3.67    +1.56  worker | io_link_skb
+    4.83     6.38    +1.55  worker | __skb_zcopy_downgrade_managed
+    8.55     7.05    -1.50  worker | tcp_recvmsg_locked
+    5.23     3.77    -1.46  worker | bpf_trace_run2
+   19.62    18.17    -1.45  worker | _copy_to_iter
+    5.63     4.25    -1.38  worker | dma_direct_map_phys
+    2.72     4.06    +1.34  worker | hook_socket_sendmsg
+    4.83     6.09    +1.26  worker | aa_inet_msg_perm
+    6.44     7.63    +1.20  worker | kmem_cache_alloc_node_noprof
+    0.70     1.84    +1.13  worker | __pv_queued_spin_lock_slowpath
+    0.70     1.84    +1.13  worker | page_counter_uncharge
+    1.51     0.39    -1.12  worker | netdev_core_pick_tx
+    7.04     8.12    +1.07  worker | __dev_queue_xmit
+    2.62     3.67    +1.06  worker | __io_submit_flush_completions
+    0.30     1.26    +0.95  worker | ip_send_check
+   16.60    15.65    -0.95  worker | iavf_xmit_frame
+    0.91     1.84    +0.93  worker | mod_memcg_state
+    2.82     1.93    -0.88  worker | trace_call_bpf
+    2.31     3.19    +0.87  worker | skb_attempt_defer_free
+    3.52     2.71    -0.82  worker | tcp_write_xmit
+    3.42     2.61    -0.81  worker | force_dma_unencrypted
+    7.34     6.57    -0.77  worker | sock_from_file
+    0.40     1.16    +0.76  worker | io_send_zc_prep
+    3.22     3.96    +0.74  worker | skb_zerocopy_iter_stream
+    0.91     1.64    +0.74  worker | __qdisc_run
+    5.63     4.93    -0.71  worker | dma_map_phys
+    2.62     1.93    -0.68  worker | fget
+    2.31     1.64    -0.67  worker | __refill_objects_node
+    1.11     1.74    +0.63  worker | io_sendmsg_zc
+    1.31     0.68    -0.63  worker | tcp_established_options
+    1.31     0.68    -0.63  worker | kmalloc_reserve
+    0.80     0.19    -0.61  worker | __local_bh_enable_ip
+    6.84     7.44    +0.60  worker | io_issue_sqe
+    2.62     2.03    -0.59  worker | __ip_queue_xmit
+    0.30     0.87    +0.57  worker | skb_gso_validate_network_len
+    0.40     0.97    +0.56  worker | release_sock
+    0.40     0.97    +0.56  worker | sock_poll
+    0.60     1.16    +0.56  worker | __io_run_local_work
+
+## kernel inclusive, largest in B (µs/req: A, B, B-A)
+  604.52   669.35   +64.83  worker | do_syscall_64
+  604.52   669.35   +64.83  worker | entry_SYSCALL_64_after_hwframe
+  597.98   662.87   +64.89  worker | __do_sys_io_uring_enter
+  584.10   648.67   +64.57  worker | io_submit_sqes
+  573.94   635.24   +61.30  worker | io_issue_sqe
+  566.90   627.80   +60.90  worker | __io_issue_sqe
+  295.97   319.94   +23.97  worker | io_recv
+  290.64   315.11   +24.47  worker | sock_recvmsg
+  282.49   303.99   +21.50  worker | tcp_recvmsg
+  279.68   301.39   +21.71  worker | tcp_recvmsg_locked
+  256.64   284.38   +27.74  worker | io_sendmsg_zc
+  231.89   263.41   +31.52  worker | tcp_sendmsg
+  227.56   261.09   +33.53  worker | __sys_sendmsg_sock
+  227.46   260.99   +33.53  worker | ____sys_sendmsg
+  233.30   257.61   +24.32  worker | skb_copy_datagram_iter
+  232.79   257.42   +24.62  worker | __skb_datagram_iter
+  219.92   246.60   +26.68  worker | tcp_sendmsg_locked
+  165.19   184.27   +19.08  worker | _copy_to_iter
+  145.77   169.78   +24.00  worker | rep_movs_alternative
+   94.87   109.29   +14.42  worker | tcp_stream_alloc_skb
+   89.64   103.30   +13.66  worker | __alloc_skb
+  104.43   103.10    -1.32  worker | tcp_write_xmit
+  104.33   102.91    -1.42  worker | __tcp_push_pending_frames
+   98.69    93.05    -5.64  worker | __tcp_transmit_skb
+   88.63    84.94    -3.69  worker | __ip_queue_xmit
+   72.43    81.75    +9.31  worker | kmem_cache_alloc_node_noprof
+   83.00    78.66    -4.34  worker | ip_output
+   77.67    73.82    -3.84  worker | ip_finish_output2
+   75.25    71.51    -3.75  worker | __dev_queue_xmit
+   60.16    68.70    +8.54  worker | memset_orig
+   69.11    64.64    -4.47  worker | dev_hard_start_xmit
+   64.08    60.78    -3.30  worker | bond_start_xmit
+   53.62    56.24    +2.62  worker | simple_copy_to_iter
+   52.72    55.85    +3.14  worker | __check_object_size
+   47.18    42.03    -5.15  worker | sch_direct_xmit
+   37.22    41.74    +4.52  worker | kmalloc_reserve
+   33.90    29.57    -4.33  worker | iavf_xmit_frame
+   26.36    28.31    +1.95  worker | io_import_reg_vec
+   15.49    20.78    +5.28  worker | skb_zerocopy_iter_stream
+    8.95    13.24    +4.28  worker | release_sock
+   12.78    12.66    -0.12  worker | handle_softirqs
+   16.00    12.66    -3.34  worker | dma_map_phys
+    7.75    11.69    +3.95  worker | __release_sock
+    7.55    11.50    +3.95  worker | tcp_v4_do_rcv
+   12.37    11.40    -0.97  worker | __irq_exit_rcu
+    7.04    11.11    +4.07  worker | tcp_rcv_established
+    7.95    11.02    +3.07  worker | security_socket_recvmsg
+    7.55    10.63    +3.08  worker | __zerocopy_sg_from_iter
+   11.37    10.53    -0.84  worker | io_send
+    8.75     9.95    +1.20  worker | __io_run_local_work
+
+## user self, largest differences (µs/req: A, B, B-A)
+ 1995.05  1263.42  -731.63  worker | [unknown] | libc.so.6
+  983.09  1379.86  +396.77  worker | _aesni_ctr32_ghash_6x | cachebench-ringline
+    0.00    50.44   +50.44  worker | aead_aes_gcm_seal_scatter_impl | cachebench-ringline
+   49.70     0.00   -49.70  worker | _RNvNtNtCs5lQiSdHozrc_12ringline_tls6crypto6cipher15tls13_record_in | cachebench-ringline
+    0.00    43.48   +43.48  worker | _RNvXs5_NtNtNtCs5lQiSdHozrc_12ringline_tls6crypto9aws_lc_rs5tls13NtB5_19GcmMessageEncrypterNtNtB9_6cipher16MessageEncrypter12encrypt_into | cachebench-ringline
+    0.00    23.09   +23.09  worker | aws_lc_0_47_0_aesni_gcm_encrypt | cachebench-ringline
+   17.61     0.00   -17.61  worker | ring_core_0_17_14__gcm_ghash_avx | cachebench-ringline
+    0.00    15.17   +15.17  worker | aws_lc_0_47_0_aes_hw_ctr32_encrypt_blocks | cachebench-ringline
+   14.79     0.00   -14.79  worker | _RNvNtNtCsgEnCEMno30l_4ring4aead7aes_gcm4seal | cachebench-ringline
+    0.00    14.49   +14.49  worker | aws_lc_0_47_0_aes_hw_encrypt | cachebench-ringline
+   11.27     0.00   -11.27  worker | ring_core_0_17_14__aesni_gcm_encrypt | cachebench-ringline
+    0.00    11.02   +11.02  worker | aws_lc_0_47_0_CRYPTO_gcm128_encrypt_ctr32 | cachebench-ringline
+    0.00     9.18    +9.18  worker | aws_lc_0_47_0_gcm_gmult_clmul | cachebench-ringline
+    9.15     0.00    -9.15  worker | ring_core_0_17_14__aes_hw_ctr32_encrypt_blocks | cachebench-ringline
+    0.00     8.99    +8.99  worker | aws_lc_0_47_0_gcm_ghash_avx | cachebench-ringline
+    8.55     0.00    -8.55  worker | _RNvNtNtNtCsgEnCEMno30l_4ring4aead7aes_gcm15aeshwclmulmovbe4seal | cachebench-ringline
+    6.74     0.00    -6.74  worker | bpf_prog_a89ef565d73906c0_tcp_rcv_space_adjust_btf | bpf_prog_a89ef565d73906c0_tcp_rcv_space_adjust_btf
+    6.74     0.00    -6.74  worker | _RNvXs2_NtNtNtCs5lQiSdHozrc_12ringline_tls6crypto4ring5tls13NtB5_21Tls13MessageEncrypterNtNtB9_6cipher16MessageEncrypter12encrypt_into | cachebench-ringline
+    0.00     6.57    +6.57  worker | bpf_prog_6be210642c6334c1_tcp_rcv_space_adjust_btf | bpf_prog_6be210642c6334c1_tcp_rcv_space_adjust_btf
+   45.77    51.60    +5.83  worker | _RNvMs8_NtCs5lQiSdHozrc_12ringline_tls4connINtB5_14ConnectionCoreNtNtNtB7_6server11server_conn20ServerConnectionDataE7deframeB7_.llvm.12754289439312065108 | cachebench-ringline
+    5.43     0.00    -5.43  worker | _RINvNtNtCsgEnCEMno30l_4ring4aead7aes_gcm11seal_finishNtNtNtB4_3aes2hw3KeyNtNtNtB4_3gcm13clmulavxmovbe3KeyEB6_ | cachebench-ringline
+    5.43     0.00    -5.43  worker | _RNvXs3_NtNtNtCs5lQiSdHozrc_12ringline_tls6crypto4ring5tls13NtB5_21Tls13MessageDecrypterNtNtB9_6cipher16MessageDecrypter7decrypt | cachebench-ringline
+    0.00     4.44    +4.44  worker | aead_aes_gcm_open_gather_impl | cachebench-ringline
+   20.02    24.06    +4.04  worker | _RNvMs1_NtNtCsbXN9I4sugct_8ringline6buffer9send_copyNtB5_12SendCopyPool7release | cachebench-ringline
+    0.00     3.77    +3.77  worker | aws_lc_0_47_0_CRYPTO_gcm128_finish | cachebench-ringline
