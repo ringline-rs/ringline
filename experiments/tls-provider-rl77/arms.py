@@ -69,7 +69,7 @@ if "--json" in sys.argv:
     sys.exit(0)
 print(f"# {len(out)} arms", flush=True)
 for i, a in enumerate(out):
-    cmd = ["systemslab", "submit", ARM, "--context", CTX, "--priority", "-1"]
+    cmd = ["systemslab", "submit", ARM, "--context", CTX, "--priority=-1"]
     for k, v in a.items():
         cmd += ["-p", f"{k}={v}"]
     if dry:
