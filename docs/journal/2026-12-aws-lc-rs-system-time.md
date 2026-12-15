@@ -1,17 +1,29 @@
 # Why worker system time rises with aws-lc-rs at 1 MiB TLS replies
 
-- **Status:** closed, partly explained. The rise replicates (+13.0 µs/req
-  by rezolus, +16.8 by the threads' `/proc` stime, unprofiled cells, 4 runs
-  a side; floor +0.4). More runs refused by `ZeroCopyHeld` and sent copying
-  account for about 3-6 µs/req of it. The 95 µs of kernel time net per
-  refused run derived from the profile's per-run costs, times 0.062 more
-  copied runs per request, gives 6; pair 1's direct net (+4.4 µs/req at
-  0.090 more copied runs, 49 µs per run) scaled to 0.062 gives 3. The rest,
-  about 7-14 µs/req, is not attributed to a kernel path. A regression that
-  gives refusals most of the rise rests on one arm. Why zero-copy slots
-  wait longer for notification with aws-lc-rs is open.
-- **Span:** Dec 2026 · RINGLINE-75 · branch `task/ringline-75-*` ·
-  SystemsLab context `01a23e97-0c6d-7088-8562-f507969fc5ec`
+- **Status:** closed, explained at 1 MiB and profiled at 4 MiB (see the
+  RINGLINE-77 addendum below). In RINGLINE-75, the rise replicated
+  (+13.0 µs/req by rezolus, +16.8 by the threads' `/proc` stime, unprofiled
+  cells, 4 runs a side; floor +0.4), with refusals provisionally estimated at
+  3-6 µs/req and 7-14 µs/req unattributed. In RINGLINE-77 (8 reps per cell on
+  kernel 7.3.4 with the registered pool, 2048 vs 4096 send slots), removing
+  refusals at 1 MiB (copied runs 0.071 to 0.000) drops aws-lc-rs worker
+  system time by 16.4-17.0 µs/req (about 215-226 µs per copied run across
+  both sizes and both instruments), leaving only +3.2 to +6.2 µs/req above
+  ring/ringb (not resolved). At 4 MiB, 4096 slots cut copied runs from
+  0.70-1.00 to 0.012-0.056 and drop worker system time by 154-237 µs/req,
+  leaving a resolved +53 to +75 µs/req provider gap (+63 to +69 µs/req in
+  OLS controlling for copied runs); one 4096-slot profiled pair (+64.4 µs/req
+  in perf) puts 46% of it in `io_sendmsg_zc` (`tcp_stream_alloc_skb`,
+  `skb_zerocopy_iter_stream`, setup/lock), 35% in `io_recv`
+  (`skb_copy_datagram_iter` / `rep_movs_alternative` on equal receive bytes),
+  and 13% in remaining `io_sendmsg` copied runs. Per-connection `ss` shows
+  that the longer notification hold time with aws-lc-rs at 1 MiB (+30-45%)
+  is on the TCP/network queue side (`rtt` +22-30%, `cwnd` -16-22%, mean
+  bytes in flight +28-44%, mean `notsent` +50-69%), with retransmit share
+  level across providers (~1.26-1.34%).
+- **Span:** Dec 2026 · RINGLINE-75 · RINGLINE-77 · SystemsLab contexts
+  `01a23e97-0c6d-7088-8562-f507969fc5ec` (RINGLINE-75),
+  `01a27723-6d00-702d-4221-abb092d52605` (RINGLINE-77)
 
 ## Goal
 
@@ -409,3 +421,389 @@ configuration. Either way it is outside ringline.
 - Profiles: `prof.py` over each arm's `perf.script.gz` (SystemsLab
   artifacts of the ids in `submitted-rl75.txt`); outputs committed as
   `profile-diff-rl75.txt` and `profile-pair{1,2}-rl75.txt`.
+
+## Addendum: RINGLINE-77, aws-lc-rs against ring at 2048 and 4096 send slots
+
+Question: with a send pool large enough that `ZeroCopyHeld` refuses almost no
+runs, how much worker system time per request does aws-lc-rs cost over *ring*
+at 1 MiB and 4 MiB TLS replies, where in the kernel does it go, and is the
+longer zero-copy notification wait on the wire/socket queue or in the server's
+notification path?
+
+### Method
+
+The plan, restated prediction, and pre-run additions are in
+`experiments/tls-provider-rl77/PREDICTIONS.md`, committed in 6b75ddac before
+any gate or sweep arm was submitted. SystemsLab context
+`01a27723-6d00-702d-4221-abb092d52605` (`ringline-77-provider-4096-slots`),
+whose description carries the same prediction.
+
+- Server guest on hv02 (`z1.baremetal`), cachecannon on hv01
+  (`z2.baremetal`), reusing RINGLINE-78's image and placement: server image
+  `debian-13-7.3-mainline` (kernel `7.3.4-mainline`), base-page registered
+  send pool, `L3_GROUPS=2` (workers 0, 2, 4, 6; housekeeping 8; NIC-queue IRQ
+  CPUs 10, 12, 14). Client image `debian-13-7.1`.
+- Binary and certificates: RINGLINE-74's, unchanged: `bins-rl74.tgz` (sha256
+  `1ec4b77d2a61d8a4e79d27cb9da54cd5f5d69c63e08d7fe612ea8e1e842e4384`,
+  ringline `12c2e211`, cachebench-ringline with `tls-send-zc-limit`),
+  `certs.tgz` (sha256
+  `0f0fca0821520fd9c945611509dabfeb975959711b20ea6df90f95ca4e916b68`).
+  Provider selected by `--tls-provider` (`tls_provider` parameter), pinned to
+  `TLS13_AES_128_GCM_SHA256` and `X25519`.
+- Rack scripts: `rack-rl77.tgz` (sha256
+  `cce3edd46f2f9e17d0b2af5b001ab4d8e65ecd1c25e774f1f6b12a170e59894a`) =
+  `rack-rl78-2l3.tgz` (bakeoff branch `rl78` `6ad346a`, sha256
+  `b17cad40fd212e2418ffe7ecc97e6b66861b4b2d47fe6e30b3ba00378c23e858`) plus
+  `experiments/tls-provider-rl77/server-rl77.patch`. The patch adds
+  RINGLINE-75's `counters.txt` snapshots and `profile=1` worker-CPU
+  `perf record -e cpu-clock -F 997 -g` (10 s) plus, in every arm,
+  `ss -tinmH state established '( sport = :6379 )'` once a second over those
+  10 s on housekeeping CPU 8 (`ss.txt`). Nothing in bakeoff was changed.
+- Every arm: TLS 1.3, memory tier, 4 workers, 128 connections, 1 request in
+  flight each, 90/10 GET/SET, TLS zero-copy threshold 65536 from the
+  registered base-page pool, default `ZeroCopyHeld` half-pool limit, run cap
+  32 (`exp_run_cap` empty).
+- Design (`experiments/tls-provider-rl77/arms.py`): 12 measured cells
+  (`{1 MiB, 4 MiB} x {2048, 4096 slots} x {ring, ringb, awslc}`), 8
+  interleaved reps shuffled per rep with seed 77 (96 measured arms), plus 4
+  profiled arms (`ringP`, `awslcP` at 4096 slots, 1 MiB in rep 0 and 4 MiB in
+  rep 1, kept out of all measured-cell medians) and 1 gate arm
+  (`01a27723-896d-71b0-0729-ebc7fc08356d`, ring, 4 MiB, 4096 slots,
+  `profile=1`, outside the sweep). Experiment ids in
+  `experiments/tls-provider-rl77/submitted-rl77.txt` and `submitted-gate.txt`.
+- Validity (`experiments/tls-provider-rl77/check.py`): all 101 arms (gate +
+  100 sweep) ended `success` and passed. Every arm ran `7.3.4-mainline` with
+  `L3_GROUPS=2`, empty `exp_run_cap`, the label's `tls_provider`,
+  `tls_send_zc_registered=true` with no turned-off line and
+  `tls_send_zc_fixed` matching `tls_send_zc` (five arms had `fx = zc + 1` on
+  a live snapshot from concurrent reads of the two counters across 4 workers;
+  one arm truncated its final `submit_mid_pass` line on shutdown after the
+  window closed), two counter snapshots, 10 `ss` samples (1,280-1,282
+  connection lines), and non-empty `perf.txt` (600 lines) and `perf.script.gz`
+  (822-925 KB) on all 4 profiled arms and the gate. Pool size was verified in
+  both `setup.log` (`--send-slots 4096` on all 4096-slot arms; omitted at
+  2048 because `server.sh` omits the default) and `server.log` (all 4 workers
+  allocated `33685504` bytes = 2048 × 16,448 at 2048 slots and `67371008`
+  bytes = 4096 × 16,448 at 4096 slots; every arm with refusals logged
+  `zcpool_zc_at_refusal / zcpool_refused` equal to exactly `1024` at 2048
+  slots and `2048` at 4096 slots).
+
+### Results (measured)
+
+#### Measured cells (n=8 per cell, profile=0) and profiled arms (n=1, separate)
+
+From `experiments/tls-provider-rl77/analyze.py` (`cells-rl77.tsv`) and
+`counters_rl77.py` (`counters-rl77.tsv`). Medians over 8 reps with `[min-max]`
+(profiled arms listed separately and never pooled with measured cells). Worker
+system time is shown from both rezolus (`w_sys rez`) and the worker threads'
+`/proc` `stime` (`thr_stime`).
+
+| cell | n | req/s | w_Mcyc | w_user rez µs | w_sys rez µs | thr_stime µs | copied runs/req | busy µs | GET p99 ms |
+|---|---|---|---|---|---|---|---|---|---|
+| 1M 2048 ring | 8 | 4,228 [4,214-4,242] | 3.463 [3.452-3.474] | 778.1 [773.2-786.3] | 167.1 [162.6-172.5] | 161.7 [150.4-170.2] | 0.0101 [0.0029-0.0277] | 1,403 [1,375-1,446] | 50.5 [43.8-66.6] |
+| 1M 2048 ringb | 8 | 4,232 [4,156-4,264] | 3.460 [3.435-3.523] | 777.1 [772.9-867.1] | 168.1 [164.6-205.2] | 163.9 [159.2-179.6] | 0.0099 [0.0050-0.0908] | 1,406 [1,387-1,539] | 55.3 [47.7-223.3] |
+| 1M 2048 awslc | 8 | 4,450 [4,415-4,490] | 3.289 [3.260-3.314] | 712.3 [711.2-719.1] | 187.0 [173.7-196.7] | 181.6 [168.7-189.6] | 0.0710 [0.0345-0.1255] | 1,370 [1,358-1,398] | 54.4 [48.2-76.0] |
+| 1M 4096 ring | 8 | 4,242 [4,234-4,248] | 3.452 [3.447-3.457] | 777.9 [774.7-812.0] | 166.0 [162.4-180.2] | 162.0 [158.1-165.2] | 0.0000 [0-0] | 1,391 [1,376-1,489] | 56.8 [44.0-103.3] |
+| 1M 4096 ringb | 8 | 4,236 [4,079-4,259] | 3.458 [3.439-3.591] | 780.7 [775.5-822.2] | 164.0 [158.1-167.1] | 159.0 [151.4-164.0] | 0.0000 [0-0] | 1,409 [1,386-1,452] | 53.0 [46.4-76.0] |
+| 1M 4096 awslc | 8 | 4,529 [4,522-4,548] | 3.232 [3.219-3.238] | 713.2 [709.7-732.4] | 170.1 [168.0-173.0] | 165.2 [161.1-168.3] | 0.0000 [0-0] | 1,373 [1,356-1,426] | 68.9 [49.8-79.7] |
+| 4M 2048 ring | 8 | 978.5 [954-991] | 14.96 [14.78-15.33] | 3,324 [3,292-3,338] | 766.2 [710.9-895.9] | 740.6 [685.3-873.0] | 0.696 [0.492-1.236] | 5,909 [5,819-6,033] | 289 [172-302] |
+| 4M 2048 ringb | 8 | 971.5 [958-981] | 15.07 [14.93-15.29] | 3,308 [3,288-3,416] | 797.4 [758.6-858.4] | 762.6 [731.5-836.8] | 0.809 [0.632-1.128] | 5,950 [5,862-6,066] | 288 [193-333] |
+| 4M 2048 awslc | 8 | 998.5 [992-1,017] | 14.65 [14.39-14.74] | 3,081 [3,075-3,104] | 920.3 [829.2-947.8] | 892.6 [799.8-929.2] | 1.001 [0.716-1.249] | 5,845 [5,748-5,971] | 281 [166-329] |
+| 4M 4096 ring | 8 | 1,010 [1,002-1,015] | 14.51 [14.44-14.60] | 3,360 [3,340-3,483] | 608.8 [600.5-667.6] | 586.7 [570.3-618.8] | 0.0120 [0.0023-0.0472] | 5,872 [5,796-5,977] | 247 [193-281] |
+| 4M 4096 ringb | 8 | 1,008 [1,005-1,014] | 14.50 [14.45-14.58] | 3,329 [3,311-3,350] | 631.0 [623.8-649.0] | 601.5 [594.2-632.3] | 0.0171 [0.0060-0.0731] | 5,850 [5,760-5,868] | 272 [183-275] |
+| 4M 4096 awslc | 8 | 1,047 [1,041-1,051] | 13.99 [13.94-14.07] | 3,139 [3,112-3,151] | 683.5 [678.3-697.3] | 661.1 [633.7-690.5] | 0.0559 [0.0129-0.1580] | 5,729 [5,674-5,796] | 271 [187-285] |
+| *1M 4096 ringP* | 1 | 4,199 | 3.451 | 785.6 | 166.4 | 163.5 | 0.0000 | 1,493 | 58.7 |
+| *1M 4096 awslcP* | 1 | 4,475 | 3.238 | 719.0 | 174.6 | 169.7 | 0.0000 | 1,442 | 62.9 |
+| *4M 4096 ringP* | 1 | 997 | 14.54 | 3,365 | 645.8 | 628.1 | 0.0077 | 6,030 | 275 |
+| *4M 4096 awslcP* | 1 | 1,038 | 13.87 | 3,126 | 708.5 | 690.0 | 0.0509 | 5,959 | 294 |
+
+Metering-artifact check: in 95 of 100 arms, `(w_user_us + w_system_us) * rps / 1e6`
+lies in `3.99-4.00` cores. Five arms read above 4.05 cores in rezolus (the
+same rezolus metering artifact seen in RINGLINE-74 and RINGLINE-78; `/proc`
+`thr_stime` is unaffected): `r6-ringbs2048` 1M (4.489 cores, rezolus
+`w_sys=205.2`, `/proc=172.3`), `r3-rings4096` 1M (4.201, `180.2` vs `162.9`),
+`r4-rings4096` 4M (4.200, `667.6` vs `598.1`), `r3-awslcs4096` 1M (4.097), and
+`r3-awslcs2048` 1M (4.067). They widen those cells' rezolus maxima; medians
+and `/proc` figures are unaffected.
+
+#### Pool-size effect (2048 to 4096 slots) and OLS separation
+
+From `experiments/tls-provider-rl77/score.py` (`score-rl77.txt`, 8 paired reps
+per cell; OLS over all 48 measured arms per value with per-rep intercepts):
+
+- **1 MiB**:
+  - `awslc`: copied runs fall from `0.0710` to `0.0000` (no overlap). Worker
+    system time falls **-17.0 µs/req** at the median (`-15.6 ± 2.7` paired
+    mean, no overlap) in rezolus and **-16.4 µs/req** (`-15.4 ± 3.0`, no
+    overlap) in `/proc` `thr_stime`. Throughput rises `+78.5 req/s`
+    (`+1.8%`, no overlap), worker Mcycles fall `-0.056` (`-1.7%`, no overlap),
+    and `vm_pgalloc` falls `15.9` to `6.2` pages/req (`-9.7`). Per-copied-run
+    slope: **239 µs/run** by medians (**213 µs/run** by paired means) in
+    rezolus; **231 µs/run** (**211 µs/run** paired) in `/proc`.
+  - `ring` / `ringb`: copied runs fall from `0.0101` / `0.0099` to `0.0000`.
+    Worker system time moves `-1.1` / `-4.1` µs/req rezolus (`+0.2` / `-4.9`
+    `/proc`), overlapping ranges.
+  - **Residual provider gap at 1 MiB, 4096 slots** (0.000 copied runs on both
+    sides): `awslc` is **+4.1 µs/req** above `ring` (`+3.4 ± 2.0` paired,
+    overlapping even without the `r3` artifact: `[162.4-169.6]` vs
+    `[168.0-173.0]`) and **+6.1 µs/req** above `ringb` (`+7.4 ± 0.9`, no
+    overlap) in rezolus (floor `-2.0`). In `/proc` `thr_stime`: **+3.2** above
+    `ring` and **+6.2** above `ringb` (floor `-3.0`), overlapping both. Not
+    resolved by the committed rule.
+- **4 MiB**:
+  - `ring`: copied runs fall `0.696` to `0.0120`; worker system time falls
+    **-157.4 µs/req** (`-162.5 ± 19.3`, no overlap) rezolus and **-154.0**
+    (`/proc`), **230 / 225 µs per copied run** (`225 / 220` paired). `req/s`
+    rises `+31.5` (`+3.2%`, no overlap).
+  - `ringb`: copied runs fall `0.809` to `0.0171`; worker system time falls
+    **-166.4 µs/req** rezolus and **-161.1** (`/proc`), **210 / 203 µs per
+    copied run** (`204 / 198` paired). `req/s` rises `+37.0` (`+3.8%`, no
+    overlap).
+  - `awslc`: copied runs fall `1.001` to `0.0559` (six of eight reps below
+    0.1, `0.0129-0.0855`; `r1` `0.1580` and `r2` `0.1082` above 0.1). Worker
+    system time falls **-236.7 µs/req** (`-216.1 ± 16.1`, no overlap) rezolus
+    and **-231.5** (`/proc`), **250 / 245 µs per copied run** (`241 / 241`
+    paired). `req/s` rises `+48.5` (`+4.9%`, no overlap).
+  - Across all three cells at 4 MiB, `io_uring_enter` per request also falls
+    from `3.31-3.65` to `2.84-2.93` (`-0.47` to `-0.73`), and `vm_pgalloc`
+    falls by `86-124` pages/req (~126-131 pages per eliminated copied run).
+  - **Residual provider gap at 4 MiB, 4096 slots**: `awslc` (`683.5` rezolus,
+    `661.1` `/proc`) stays **+74.8 / +52.6 µs/req** above `ring` / `ringb` in
+    rezolus (`+70.4 ± 9.2` / `+53.3 ± 4.3` paired, floor `+22.2`) and
+    **+74.5 / +59.7 µs/req** above `ring` / `ringb` in `/proc` `thr_stime`
+    (`+73.6 ± 9.9` / `+57.6 ± 8.5`, floor `+14.8`), with zero range overlap
+    against either `ring` or `ringb` in both instruments (**resolved**).
+    (The 22.2 µs/req rezolus A-vs-A floor between `ring` and `ringb` at 4 MiB
+    4096 slots has no parameter difference in `experiment.json` or
+    `cachecannon.toml`, shows identical `rps` 1,010 vs 1,008 and `w_Mcyc`
+    14.51 vs 14.50, and overlaps in `/proc` `thr_stime` and `cpu_sys_us`.)
+- **OLS with `copied_runs` decoupled from provider** (`y ~ awslc + copied_runs + rep`,
+  48 measured arms per value, post-hoc check; clean omits the rezolus
+  metering-artifact arms):
+  - 1 MiB rezolus: `awslc +3.45 ± 1.66` (clean n=44: `+5.35 ± 0.93`, LOO
+    `[+5.01, +5.74]`), `copied +262.2 ± 25.6` (clean: `+216.7 ± 14.7`, LOO
+    `[+208.1, +222.2]`).
+  - 1 MiB `/proc` `thr_stime`: `awslc +5.04 ± 1.28` (LOO `[+4.58, +5.37]`),
+    `copied +218.7 ± 19.7` µs/run (LOO `[+209.3, +225.1]`).
+  - 4 MiB rezolus: `awslc +62.60 ± 4.95` (clean n=47: `+64.08 ± 4.37`, LOO
+    `[+62.56, +65.62]`), `copied +223.9 ± 5.4` µs/run (clean: `+226.0 ± 4.8`,
+    LOO `[+224.8, +229.0]`).
+  - 4 MiB `/proc` `thr_stime`: `awslc +68.66 ± 5.72` (LOO `[+65.96, +72.26]`),
+    `copied +220.2 ± 6.2` µs/run (LOO `[+217.6, +225.4]`).
+
+#### Zero-copy hold times and per-connection TCP state (`ss.txt`)
+
+From `counters_rl77.py` and `ss_analyze.py` (`ss-rl77.tsv`, medians over n=8
+measured arms). Per `ss`'s output format, missing `unacked:`, `notsent:`, and
+`bytes_retrans:` fields are read as `0`. Because more than half of the 128
+connections are between replies at any 1-second snapshot (`unacked > 0` on
+23-46% of connection-samples), the committed per-arm medians of `unacked`,
+`bytes_in_flight`, `notsent`, and `skmem w` are `0` in 95 of 96 measured arms
+(one 1 MiB 4096-slot `awslc` arm had `unacked > 0` on 54.8% of samples and
+median 12). The table therefore reports per-arm means and the nonzero fraction
+of `unacked` (post-hoc summaries) alongside the committed medians of `rtt`
+and `cwnd` and the retransmit figures (`bretrans_med` cumulative median per
+connection, and `win_ret%` = windowed `delta bytes_retrans / delta bytes_sent`
+over the ~9 s between samples 1 and 10).
+
+| cell (n=8) | notif ms | op ms | zc_held | rtt med ms | cwnd med | unacked mean (nz%) | notsent mean KiB | skmem w mean KiB | bretrans med MB | win_ret% |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 1M 2048 ring | 7.08 | 3.54 | 655 | 0.673 | 84.5 | 16.5 (31.2%) | 81.8 | 133.2 | 4.36 | 1.30% |
+| 1M 2048 ringb | 7.18 | 3.65 | 664 | 0.673 | 85.0 | 17.1 (33.4%) | 82.2 | 134.1 | 4.45 | 1.30% |
+| 1M 2048 awslc | 9.31 | 3.67 | 798 | 0.824 | 71.0 | 21.9 (41.5%) | 123.4 | 193.6 | 4.61 | 1.28% |
+| 1M 4096 ring | 7.28 | 3.59 | 673 | 0.696 | 81.5 | 17.9 (33.9%) | 94.0 | 151.4 | 4.33 | 1.27% |
+| 1M 4096 ringb | 7.36 | 3.64 | 683 | 0.677 | 82.0 | 16.1 (31.4%) | 84.0 | 134.6 | 4.34 | 1.26% |
+| 1M 4096 awslc | 10.59 | 3.84 | 947 | 0.879 | 64.0 | 23.3 (46.0%) | 141.8 | 220.8 | 4.92 | 1.34% |
+| 4M 2048 ring | 9.83 | 4.70 | 785 | 0.660 | 78.8 | 14.5 (23.1%) | 100.8 | 149.5 | 3.83 | 1.19% |
+| 4M 2048 ringb | 10.62 | 4.70 | 800 | 0.648 | 75.8 | 14.6 (23.4%) | 109.6 | 162.8 | 3.95 | 1.24% |
+| 4M 2048 awslc | 11.29 | 4.54 | 823 | 0.683 | 75.0 | 14.8 (26.4%) | 122.6 | 178.2 | 4.01 | 1.20% |
+| 4M 4096 ring | 9.81 | 6.54 | 1,007 | 0.777 | 78.3 | 17.4 (29.2%) | 98.0 | 156.5 | 4.06 | 1.25% |
+| 4M 4096 ringb | 10.38 | 6.69 | 1,062 | 0.790 | 78.0 | 17.2 (29.2%) | 98.2 | 156.0 | 4.02 | 1.22% |
+| 4M 4096 awslc | 12.22 | 6.66 | 1,198 | 0.795 | 70.3 | 16.6 (30.9%) | 116.1 | 175.9 | 4.06 | 1.22% |
+
+- At **1 MiB**, aws-lc-rs's longer notification hold time (`+30-31%` at 2048
+  slots, `+44-45%` at 4096) is accompanied by `+22-30%` higher median `rtt`,
+  `-16-22%` smaller median `cwnd`, `+28-44%` higher mean `unacked` / bytes in
+  flight (`31.8-33.7` vs `23.4-25.9` KiB — 4 to 6 times the `+5.2-6.9%` req/s
+  ratio), `+50-69%` higher mean `notsent`, and `+44-64%` higher mean
+  `skmem w`. Individual cell ranges overlap with one of the two ring cells in
+  most metrics (e.g., at 1M 4096 slots `awslc` does not overlap `ringb` on
+  `rtt`, `cwnd`, `unacked_mean`, `notsent_mean`, or `skmem_w_mean`, and
+  overlaps one high `ring` arm), while paired diffs are 4-6 SE above zero.
+- At **4 MiB 4096 slots**, `rtt` (`0.795` vs `0.777-0.790` ms) and mean
+  `unacked` (`16.6` vs `17.2-17.4`) are level across providers, while `cwnd`
+  sits `-10%` lower (`70.3` vs `78.0-78.3`), `notsent` `+18%` higher (`116`
+  vs `98` KiB), `skmem w` `+12-13%` higher (`176` vs `156` KiB), and
+  `notif_ms` `+18-25%` longer (`12.2` vs `9.8-10.4` ms, ranges overlap).
+- **Retransmits do not explain the provider differences**: `win_ret%` is
+  level across providers in all four strata (`1.19-1.34%`, overlapping ranges
+  within 0.08 percentage points; rezolus `tcp_retransmit` per request at 4096
+  slots is `15.93`/`15.93` vs `16.82` at 1 MiB and `64.12`/`64.88` vs `63.94`
+  at 4 MiB, overlapping).
+
+#### 4096-slot profiles (`ringP` vs `awslcP`, n=1 per side)
+
+Mutually exclusive worker-kernel breakdown (`score.py`, `perf.script.gz`,
+100% kernel symbol resolution: 6,694/6,694 and 7,718/7,718 at 1 MiB;
+6,160/6,160 and 7,073/7,073 at 4 MiB; full symbol tables in
+`profile-1m-rl77.txt` and `profile-4m-rl77.txt`). One profiled run a side is
+one run and is not counted as resolved.
+
+| category (µs/req, worker kernel) | 1M ringP | 1M awslcP | 1M B-A | 4M ringP | 4M awslcP | 4M B-A |
+|---|---|---|---|---|---|---|
+| copied runs/req (counter line) | 0.0000 | 0.0000 | 0.0000 | 0.0077 | 0.0509 | +0.0432 |
+| `io_recv`: `skb_copy_datagram_iter` | 52.07 | 59.15 | +7.08 | 233.30 | 257.71 | +24.41 |
+| `io_recv`: other + ack/xmit | 14.12 | 16.32 | +2.20 | 64.59 | 63.19 | -1.40 |
+| `io_sendmsg_zc`: `tcp_stream_alloc_skb` | 22.41 | 23.35 | +0.95 | 86.02 | 100.20 | +14.19 |
+| `io_sendmsg_zc`: `skb_zerocopy_iter_stream` | 4.99 | 5.11 | +0.12 | 15.49 | 20.78 | +5.28 |
+| `io_sendmsg_zc`: `io_import_reg_vec` | 6.35 | 7.28 | +0.93 | 26.36 | 28.31 | +1.95 |
+| `io_sendmsg_zc`: `release_sock` + other | 8.08 | 9.50 | +1.43 | 30.48 | 38.16 | +7.68 |
+| `io_sendmsg_zc`: `tcp_write_xmit` | 26.25 | 24.92 | -1.33 | 99.09 | 97.79 | -1.31 |
+| `io_sendmsg` (copied runs) | 0.00 | 0.00 | 0.00 | 1.01 | 9.66 | +8.66 |
+| `io_send` + `__io_run_local_work` + syscall/other | 25.41 | 27.15 | +1.74 | 62.57 | 67.44 | +4.87 |
+| **worker kernel total (perf)** | **159.68** | **172.79** | **+13.10** | **618.91** | **683.26** | **+64.36** |
+| worker system (rezolus / `/proc`) | 166.4 / 163.5 | 174.6 / 169.7 | +8.2 / +6.2 | 645.8 / 628.1 | 708.5 / 690.0 | +62.7 / +61.9 |
+
+- In the **4 MiB pair**, all three instruments agree (`+64.4` perf, `+62.7`
+  rezolus, `+61.9` `/proc`), matching the 8-rep measured cells (`+53` to
+  `+75`). Every one of the four worker threads rose (`+7.4` to `+24.6`
+  µs/req). Three subtrees account for 95% of `+64.36`:
+  1. `io_sendmsg_zc` (`+29.6` inclusive, `+27.8` exclusive): concentrated in
+     `tcp_stream_alloc_skb` / `__alloc_skb` (`+14.2`, of which
+     `kmem_cache_alloc_node_noprof` `+10.0` and `memset_orig` `+8.7`),
+     `skb_zerocopy_iter_stream` (`+5.3`), setup/lock (`+5.5`), and
+     `release_sock` (`+2.2`), while `tcp_write_xmit` fell (`-1.3`, with
+     `__tcp_transmit_skb` `-5.6` and `iavf_xmit_frame` `-4.3`).
+  2. `io_recv` (`+22.8` inclusive, `+23.0` exclusive): concentrated in
+     `skb_copy_datagram_iter` (`+24.4`, of which `rep_movs_alternative`
+     `+20.7`, `145.3` to `166.0` µs/req, `+14.3%`). Receive volume and call
+     count did not differ (`rx_KB` `410.4` vs `412.6` KiB/req, `tcp_rx`
+     `13.81` vs `13.87`/req, SET fraction `10.04%` vs `10.05%`).
+  3. `io_sendmsg` (`+8.66` µs/req for the remaining `+0.0432` copied
+     runs/req, `200` µs gross per copied run).
+- In the **1 MiB pair** (0 copied runs on both sides), the profile gap
+  (`+13.10` perf, `+8.2` rezolus, `+6.2` `/proc`) sits above the 8-rep
+  measured gap (`+3.2` to `+6.2`). `io_sendmsg` is `0.00` on both sides;
+  `io_recv` (`+9.1` inclusive, `skb_copy_datagram_iter` `+7.1`,
+  `rep_movs_alternative` `+4.1`) is again the largest difference, with
+  `io_sendmsg_zc` `+2.0` (`tcp_stream_alloc_skb` `+1.0`, `io_import_reg_vec`
+  `+0.9`, offset by `tcp_write_xmit` `-1.3`).
+- Across the 8-rep measured 4096-slot cells (rezolus `network_host_packets`
+  and `tcp_bytes`), `nic_tx` rises with aws-lc-rs (`40.0`/`39.2` to `43.9`
+  at 1 MiB; `155.8`/`158.3` to `162.8` at 4 MiB, `+4.5%` in medians and
+  `+7.5%` in the 4M profiled pair), and `tcp_tx` (`sends`) rises (`2.97`/`2.98`
+  to `3.14` at 1 MiB; `9.27`/`9.46` to `9.63` at 4 MiB), while `tcp_rx` and
+  `rx_KB` are level (`4.20`/`4.19` vs `4.20` and `102.7`/`102.3` vs `102.6`
+  KiB at 1 MiB; `13.93`/`13.85` vs `13.77` and `414.3`/`411.9` vs `409.4` KiB
+  at 4 MiB).
+
+### Scored against the prediction (`PREDICTIONS.md`, 6b75ddac)
+
+Filed prediction:
+
+1. **At 4096 slots copied runs/req fall below 0.01 for both providers**:
+   **Holds at 1 MiB** (`0.0000` for `ring`, `ringb`, and `awslc`, all 24
+   measured arms and both profiled arms). **Fails at 4 MiB** (medians
+   `0.0120`, `0.0171`, `0.0559`; six of eight `awslc` reps below 0.1, two
+   above at `0.158` and `0.108`).
+2. **aws-lc-rs 1 MiB worker system time falls ~3-6 µs/req from 2048 to 4096;
+   ring by < 1**: **Refuted in size for aws-lc-rs** — it fell **-17.0 µs/req**
+   rezolus (**-16.4 µs/req** `/proc`, no overlap), 3-5× larger than 3-6.
+   `ring` fell `-1.1` (`+0.2` `/proc`), `ringb` `-4.1` (`-4.9` `/proc`),
+   overlapping.
+3. **aws-lc-rs stays 7-14 µs/req above ring at 1 MiB, 4096 slots**:
+   **Refuted** — it stays only **+4.1 µs/req** above `ring` and **+6.1** above
+   `ringb` (rezolus; **+3.2 / +6.2** `/proc`; OLS `+5.0-5.4`), below 7-14 and
+   not resolved by the committed rule.
+4. **A fall >= 12 µs/req (to within the floor of ring) supports the
+   regression's 190 µs/run over the profile's 95**: **Triggered** — the fall
+   is **16.4-17.0 µs/req**, supporting the ~190-220 µs/run figure on this
+   guest.
+5. **At 4 MiB pool size should not change the provider difference**:
+   **Refuted** — the provider gap narrowed from `+154 / +123 µs/req` at 2048
+   slots (`+152 / +130` `/proc`) to `+74.8 / +52.6` at 4096 slots
+   (`+74.5 / +59.7` `/proc`), because at 2048 slots aws-lc-rs refused more
+   runs than ring (`1.001` vs `0.696-0.809`), unlike RINGLINE-73's 7.1 arms
+   (`0.93` vs `0.91`), and 4096 slots removed almost all of that refusal gap.
+
+Pre-run additions in `PREDICTIONS.md` (scored separately):
+
+- **Per-copied-run slope** (predicted 49-95 µs/run; >= 190 supports the
+  regression): **>= 190 in every stratum with delta >= 0.03** — `239`/`231`
+  µs/run (paired `213`/`211`) for 1 MiB `awslc`; `230`/`225` (`ring`),
+  `210`/`203` (`ringb`), `250`/`245` (`awslc`) at 4 MiB; OLS `217-226` µs/run
+  across both sizes and both instruments.
+- **4 MiB clause-1 expectation** (predicted 0.3-0.5 at 4096; if > 0.1, do not
+  attribute): copied runs fell much further than 0.3-0.5 — to cell medians
+  `0.012`, `0.017`, and `0.056` (profiled pair `0.0077` and `0.0509`),
+  clearing the 0.1 threshold at the cell median and in the profiled pair,
+  though 2 of 8 `awslc` reps exceeded 0.1 (`0.158`, `0.108`). The 4 MiB
+  attribution is therefore reported with that caveat (and the profile
+  isolates the remaining copied runs explicitly as `+8.66` of `+64.36`
+  µs/req).
+- **`ss` test**: at 1 MiB, `rtt`, `cwnd`, mean `unacked`/`bytes_in_flight`
+  (4-6× the req/s ratio), `notsent`, and `skmem w` all move strongly in the
+  direction of longer network/socket queueing, while retransmits are level.
+  At 4 MiB 4096 slots, `rtt` and mean `unacked` are level while `cwnd` (-10%)
+  and `notsent`/`skmem w` (+12-18%) still move modestly.
+
+### Inferred
+
+- **Why a copied run costs ~215-226 µs net here vs RINGLINE-75's profile's
+  95 µs**: two factors, inferred from combining the two profiles and the
+  counter lines (not separately controlled on one kernel). First, with the
+  registered pool on 7.3.4, `gup_fast_fallback` is gone, so `io_sendmsg_zc`
+  falls from ~64 µs/run (RINGLINE-75 on 7.1) to ~36-40 µs/run here, while
+  `io_sendmsg` on 7.3.4 measures ~190-200 µs/run gross (`9.66 / 0.0509` in
+  `4M awslcP`), giving ~155-165 µs/run net directly. Second, eliminating
+  copied runs at 4 MiB also removes 0.47-0.73 `io_uring_enter` calls/req
+  (~0.7-0.8 fewer enters per eliminated copied run) and ~126-131 page
+  allocations per run; the remaining ~55-65 µs/run above the direct
+  `io_sendmsg - io_sendmsg_zc` difference likely includes those extra
+  `io_uring_enter` round-trips and page-allocator/cache side effects.
+- **Why aws-lc-rs holds zero-copy slots longer at 1 MiB**: aws-lc-rs's lower
+  user time drives 5.3-6.8% higher throughput (34.2 vs 32.0 Gbps TX at 1 MiB
+  4096 slots), pushing the bonded link / TCP congestion control harder: `rtt`
+  rises 22-30%, `cwnd` drops 16-22%, and unsent zero-copy ciphertext queues
+  in the socket (`notsent` +50-69%, `skmem w` +44-64%), delaying ACK and
+  notification release by 30-45%. Retransmit rate is unchanged, so it is not
+  a burst of packet loss.
+- **Why aws-lc-rs still costs +53 to +75 µs/req of worker kernel time at
+  4 MiB 4096 slots** (and ~4-6 µs/req at 1 MiB): the 4 MiB profile (n=1 a
+  side) shows no new syscall or provider-specific kernel path; instead, the
+  same two hot memory-touching paths slow down by ~11-16% — `io_recv`'s
+  `skb_copy_datagram_iter` (`rep_movs_alternative` `+20.7` µs/req on
+  identical 410-413 KiB/req receive volume) and `io_sendmsg_zc`'s
+  `tcp_stream_alloc_skb` (`kmem_cache_alloc_node_noprof` `+10.0`,
+  `memset_orig` `+8.7`) and `skb_zerocopy_iter_stream` (`+5.3`). Part of the
+  `tcp_stream_alloc_skb` rise tracks the `+4.5%` (`+7.5%` in the profiled
+  pair) increase in `nic_tx` skbs per request (consistent with smaller `cwnd`
+  and more `tcp_tx` retries). The shared ~14% slowdown in `rep_movs_alternative`
+  on identical receive bytes and in `__alloc_skb`/`memset_orig` is consistent
+  with higher DRAM/L3 cache and slab-working-set pressure on the 4-core
+  shared-L3 Zen 1 CCX (faster request rate +3.7-6.8%, 13-40% more zero-copy
+  slots held simultaneously, 12-64% larger socket write queues). Because this
+  guest has no hardware cache-miss counters, cache/DRAM contention is
+  inferred rather than directly measured.
+- **No ringline code change is called for**: at 1 MiB with refusals removed,
+  the remaining provider system-time difference (~4-6 µs/req) is within noise
+  and dwarfed by aws-lc-rs's `-65` µs/req user-time saving (`+6.8%` req/s);
+  at 4 MiB with 4096 slots, aws-lc-rs still wins `+3.7%` req/s and `-3.6%`
+  worker cycles despite the `+63-69` µs/req kernel-time rise. The practical
+  takeaway is pool sizing: raising `send_slots` from 2048 to 4096 on this
+  rack workload removes virtually all `ZeroCopyHeld` refusals and gains
+  `+1.8%` req/s for aws-lc-rs at 1 MiB and `+3.2-4.9%` req/s for both
+  providers at 4 MiB (costing 32 MiB per worker).
+
+### Kernel source
+
+Not read.
+
+### How to reproduce (RINGLINE-77)
+
+- Validity: `python3 experiments/tls-provider-rl77/check.py experiments/tls-provider-rl77/submitted-rl77.txt /tmp/rl77-fetch`
+- Per-arm and per-cell metrics: `python3 experiments/tls-provider-rl77/analyze.py <bakeoff rl78>/cachebench/rack experiments/tls-provider-rl77/submitted-rl77.txt /tmp/rl77-data > experiments/tls-provider-rl77/cells-rl77.tsv`
+- `/proc` counters and hold times: `python3 experiments/tls-provider-rl77/counters_rl77.py experiments/tls-provider-rl77/cells-rl77.tsv /tmp/rl77-data > experiments/tls-provider-rl77/counters-rl77.tsv`
+- Per-connection `ss` stats: `python3 experiments/tls-provider-rl77/ss_analyze.py experiments/tls-provider-rl77/cells-rl77.tsv /tmp/rl77-data > experiments/tls-provider-rl77/ss-rl77.tsv`
+- Scoring, OLS, and profile breakdown: `python3 experiments/tls-provider-rl77/score.py experiments/tls-provider-rl77 /tmp/rl77-data > experiments/tls-provider-rl77/score-rl77.txt`
+- Profiles: `experiments/tls-provider-profile/prof.py` on the 1 MiB (`01a27743-30fa` vs `01a27743-2c99`) and 4 MiB (`01a27743-3171` vs `01a27743-36d6`) pairs, saved as `profile-1m-rl77.txt` and `profile-4m-rl77.txt`.
