@@ -424,20 +424,20 @@ mod ringline_client {
             Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
         }
         fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-            rustls::crypto::ring::default_provider()
+            rustls::crypto::aws_lc_rs::default_provider()
                 .signature_verification_algorithms
                 .supported_schemes()
         }
     }
 
-    /// A client TLS config that accepts any server certificate, on the ring
-    /// provider.
+    /// A client TLS config that accepts any server certificate, on the
+    /// aws-lc-rs provider.
     fn no_verify_tls_config() -> ringline::TlsClientConfig {
         let config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_safe_default_protocol_versions()
-        .expect("ring supports the default TLS versions")
+        .expect("aws-lc-rs supports the default TLS versions")
         .dangerous()
         .with_custom_certificate_verifier(std::sync::Arc::new(NoVerify))
         .with_no_client_auth();

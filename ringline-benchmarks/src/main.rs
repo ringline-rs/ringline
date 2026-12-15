@@ -162,6 +162,9 @@ fn run_udp_client(args: &Args, server: std::net::SocketAddr) {
 }
 
 fn main() {
+    // reqwest is built without its own provider (it would pull in ring),
+    // and panics at client build unless a process default is installed.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let mut args = Args::parse();
 
     if args.quick {

@@ -1,0 +1,129 @@
+# RINGLINE-73 validation on Linux, from a source tarball (the branch need not
+# be pushed). One VM on the validation agent runs, in order:
+#
+# 1. A clean debug build of the workspace from `before` (ring) and from
+#    `after` (aws-lc-rs), one run each, sccache off, sources fetched first.
+#    The same VM, so the two times are comparable; one run each, so they
+#    carry no noise floor.
+# 2. aws-lc-sys's build requirements: whether cmake and nasm are installed,
+#    and which builder ran (the cc builder leaves hashed .o files in `out/`).
+# 3. The io_uring gate on `after`: fmt, clippy (io_uring, force-mio, stub
+#    engine, without ringline-bench), nextest on io_uring (workspace and
+#    -p ringline), doctests.
+# 4. CI's four Hermit `cargo check`s on `after`, with the linkme-impl patch.
+#
+# Stage: `systemslab artifact upload src.tgz --context <ctx>`, where src.tgz
+# holds after.tar and before.tar (`git archive --prefix=after/` and
+# `--prefix=before/`).
+name = "ringline aws-lc-rs validation (RINGLINE-73)"
+
+[params]
+src = "src-rl73b.tgz"
+
+[[jobs]]
+name = "validate"
+tags = ["validation"]
+
+[[jobs.steps]]
+uses = "systemslab/download-artifact"
+[jobs.steps.with]
+name = "{src}"
+path = "src.tgz"
+
+[[jobs.steps]]
+type = "anvil-vm"
+label = "build time, io_uring gate, Hermit check"
+shape = "z4.c"
+image = "debian-13-6.12"
+slots = 1
+memory_gib = 16
+ports = 0
+gpu = false
+boot_timeout = 300
+payload_timeout = 7200
+inputs = [{ src = "src.tgz", dest = "/home/anvil" }]
+artifacts = ["/home/anvil/validate.log"]
+upload = true
+payload = '''
+set -uo pipefail
+cd /home/anvil
+exec > >(tee /home/anvil/validate.log) 2>&1
+cat /etc/anvil-instance.json 2>/dev/null; echo
+uname -srm; nproc; free -g | head -2
+echo "io_uring_disabled=$(sysctl -n kernel.io_uring_disabled 2>/dev/null || echo unset)"
+cargo --version; rustc --version
+tar xzf src.tgz && tar xf before.tar && tar xf after.tar
+sudo prlimit --pid $$ --memlock=unlimited:unlimited --nofile=65536:65536
+echo "memlock=$(ulimit -l) nofile=$(ulimit -Sn)"
+
+echo "=== build requirements"
+echo "cmake: $(command -v cmake || echo absent)"; echo "nasm: $(command -v nasm || echo absent)"
+echo "cc: $(command -v cc) $(cc --version | head -1)"; echo "clang: $(command -v clang || echo absent)"
+echo "wrapper before: RUSTC_WRAPPER=${RUSTC_WRAPPER:-unset}"; cat ~/.cargo/config.toml 2>/dev/null
+
+echo "=== build time (one clean debug build each, sccache off)"
+for t in before after; do (cd $t && cargo fetch --locked -q); done
+for t in before after; do
+  (cd $t && export RUSTC_WRAPPER= CARGO_BUILD_RUSTC_WRAPPER= CARGO_TARGET_DIR=/home/anvil/tgt-$t
+   s=$(date +%s.%N); cargo build --locked --workspace -q; rc=$?; e=$(date +%s.%N)
+   echo "BUILD_TIME $t rc=$rc seconds=$(echo "$e - $s" | bc)")
+done
+echo "=== aws-lc-sys builder"
+ls -d /home/anvil/tgt-after/debug/build/aws-lc-sys-*/out 2>/dev/null | while read d; do
+  echo "$d: $(ls $d | grep -c '\.o$') .o files, cmake dir: $(ls -d $d/build/CMakeCache.txt 2>/dev/null || echo none)"; done
+grep -h -o 'AWS_LC_SYS_[A-Z_]*' /home/anvil/tgt-after/debug/build/aws-lc-sys-*/output 2>/dev/null | sort -u | head -5
+echo "ring in host tree (after):"; (cd after && cargo tree -i ring --workspace --all-features 2>&1 | head -3)
+
+echo "=== io_uring gate"
+cd /home/anvil/after
+export CARGO_TARGET_DIR=/home/anvil/tgt-after
+cargo build --locked -q -p ringline-bench --bin bench-server
+got=$($CARGO_TARGET_DIR/debug/bench-server --print-backend); echo "backend=$got"
+[ "$got" = io_uring ]; echo "gate_backend=$?"
+cargo fmt --all --check; echo "gate_fmt=$?"
+cargo clippy --locked --all-targets -- -D warnings; echo "gate_clippy_uring=$?"
+cargo clippy --locked --all-targets --features force-mio -- -D warnings; echo "gate_clippy_mio=$?"
+cargo clippy --locked --workspace --exclude ringline-bench --all-targets -- -D warnings; echo "gate_clippy_nobench=$?"
+RINGLINE_STUB_ENGINE=1 cargo clippy --locked -p ringline -- -D warnings; echo "gate_clippy_stub=$?"
+if command -v cargo-nextest >/dev/null; then
+  cargo nextest run --locked --workspace --no-fail-fast; echo "gate_test_uring=$?"
+  cargo nextest run --locked -p ringline --no-fail-fast; echo "gate_test_ringline_only=$?"
+else
+  echo "nextest absent; cargo test"
+  cargo test --locked --workspace --no-fail-fast; echo "gate_test_uring=$?"
+  cargo test --locked -p ringline --no-fail-fast; echo "gate_test_ringline_only=$?"
+fi
+cargo test --locked --workspace --doc; echo "gate_doctest=$?"
+
+echo "=== Hermit check (CI's four invocations)"
+command -v clang >/dev/null || { sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq clang; }
+rustup toolchain install nightly-2026-11-12 --profile minimal --component rust-src >/dev/null 2>&1; rustup run nightly-2026-11-12 rustc -V
+v=$(awk '/^name = "linkme-impl"$/ {f=1; next} f && /^version/ {gsub(/"/, "", $3); print $3; exit}' Cargo.lock)
+curl -sSfL -o /tmp/l.crate "https://static.crates.io/crates/linkme-impl/linkme-impl-$v.crate" && tar -xzf /tmp/l.crate -C /tmp
+sed -i -e 's/target_os = "linux",/target_os = "linux", target_os = "hermit",/g' -e 's/target_os = "linux")/target_os = "linux", target_os = "hermit")/g' /tmp/linkme-impl-$v/src/declaration.rs
+L=/tmp/linkme-impl-$v
+export CC_x86_64_unknown_hermit=clang CFLAGS_x86_64_unknown_hermit="-nostdlibinc -DRING_CORE_NOSTDLIBINC=1 -ffreestanding"
+export CARGO_TARGET_DIR=/home/anvil/tgt-hermit
+i=0
+for f in "" ringkern ringkern-backend ringkern-backend,contract-suite; do
+  i=$((i+1))
+  cargo +nightly-2026-11-12 check -p ringline --target x86_64-unknown-hermit -Zbuild-std=std,panic_abort ${f:+--features $f} --config "patch.crates-io.linkme-impl.path='$L'"
+  echo "gate_hermit_$i=$? (features: ${f:-none})"
+done
+cargo +nightly-2026-11-12 tree -i ring -p ringline --target x86_64-unknown-hermit -e normal --config "patch.crates-io.linkme-impl.path='$L'" 2>&1 | head -8
+cargo +nightly-2026-11-12 tree -i aws-lc-sys -p ringline --target x86_64-unknown-hermit -e normal --config "patch.crates-io.linkme-impl.path='$L'" 2>&1 | head -2
+echo DONE
+exit 0
+'''
+
+[[jobs.steps]]
+type = "shell"
+label = "every gate recorded zero"
+command = '''
+fail=0
+for g in gate_backend gate_fmt gate_clippy_uring gate_clippy_mio gate_clippy_nobench gate_clippy_stub gate_test_uring gate_test_ringline_only gate_doctest gate_hermit_1 gate_hermit_2 gate_hermit_3 gate_hermit_4; do
+  if grep -q "^${g}=0" validate.log; then echo "ok   $g"; else echo "FAIL $g: $(grep -oE "^${g}=[0-9]+" validate.log | head -1)"; fail=1; fi
+done
+grep '^BUILD_TIME' validate.log
+exit $fail
+'''

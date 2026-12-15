@@ -1,0 +1,95 @@
+diff --git a/cachebench/Cargo.lock b/cachebench/Cargo.lock
+index 710a928..1a2f3e3 100644
+--- a/cachebench/Cargo.lock
++++ b/cachebench/Cargo.lock
+@@ -811,7 +811,7 @@ dependencies = [
+ 
+ [[package]]
+ name = "ringline"
+-version = "0.7.0-alpha.269"
++version = "0.7.0-alpha.273"
+ dependencies = [
+  "bytes",
+  "crossbeam-channel",
+diff --git a/cachebench/rack/arm.toml b/cachebench/rack/arm.toml
+index e828658..dfe3be0 100644
+--- a/cachebench/rack/arm.toml
++++ b/cachebench/rack/arm.toml
+@@ -16,6 +16,7 @@ exp_tls_zc = "0"         # ringline only (feature tls-send-zc): RINGLINE_EXP_TLS
+ exp_tls_zc_registered = "0"  # ringline only (feature tls-send-zc-fixed): 1 sends those runs from the registered send pool (RINGLINE-64)
+ exp_tls_zc_pool_pages = "base"  # ringline only (feature tls-send-zc-huge): base | huge, the memory of that registered pool
+ exp_tls_zc_pool_limit = ""  # ringline only (feature tls-send-zc-limit): pool-used | zero-copy-held, ConfigBuilder::tls_send_zc_pool_limit; empty keeps ringline's default
++exp_run_cap = ""         # ringline only (RINGLINE-71/74 experiment builds): RINGLINE_EXP_RUN_CAP, the most pool slots one coalesced send run takes; empty keeps 32
+ tls_provider = "ring"    # ring | aws-lc-rs (ringline only; the other servers refuse it)
+ tls_buffer_limit = "0"   # tokio and tokio-pc only: rustls buffer limit in bytes; 0 leaves rustls's default
+ tls = "0"
+@@ -92,7 +93,7 @@ payload = '''
+ cd ~ && tar xzf bins.tgz && tar xzf certs.tgz && tar xzf rack.tgz
+ export RUNTIME={runtime} POLLED={polled} TLS={tls} TIER={tier} VALUE={value} RAM={ram}
+ export DISK_SIZE={disk_size} WORKERS={workers} ZERO_COPY={zero_copy} BUDGET_GB={budget_gb}
+-export SEGMENT_SIZE={segment_size} HASH_POWER={hash_power} SEND_SLOTS={send_slots} EXP_TLS_ZC={exp_tls_zc} EXP_TLS_ZC_REGISTERED={exp_tls_zc_registered} EXP_TLS_ZC_POOL_PAGES={exp_tls_zc_pool_pages} EXP_TLS_ZC_POOL_LIMIT={exp_tls_zc_pool_limit} TLS_PROVIDER={tls_provider}
++export SEGMENT_SIZE={segment_size} HASH_POWER={hash_power} SEND_SLOTS={send_slots} EXP_TLS_ZC={exp_tls_zc} EXP_TLS_ZC_REGISTERED={exp_tls_zc_registered} EXP_TLS_ZC_POOL_PAGES={exp_tls_zc_pool_pages} EXP_TLS_ZC_POOL_LIMIT={exp_tls_zc_pool_limit} EXP_RUN_CAP={exp_run_cap} TLS_PROVIDER={tls_provider}
+ export TLS_BUFFER_LIMIT={tls_buffer_limit}
+ export SERVER_IP={server_ip} DONE_PORT={done_port} PROFILE={profile}
+ echo "arm label={label}"
+diff --git a/cachebench/rack/build.toml b/cachebench/rack/build.toml
+index 6befaba..90b96a9 100644
+--- a/cachebench/rack/build.toml
++++ b/cachebench/rack/build.toml
+@@ -6,6 +6,7 @@ name = "cachebench-build"
+ 
+ [params]
+ src = "src.tgz"           # the bundle's name on the context
++features = ""             # cargo features of cachebench-ringline, built again after the workspace
+ 
+ [[jobs]]
+ name = "build"
+@@ -36,8 +37,9 @@ exec > >(tee /tmp/job/build.log) 2>&1
+ uname -r; nproc; rustc --version
+ tar -C ~/w -xzf ~/src.tgz
+ cd ~/w/brayniac/bakeoff/cachebench && cargo build --release --locked
++if [ -n "{features}" ]; then cargo build --release --locked -p cachebench-ringline --features "{features}"; fi
+ cargo clippy --release --locked -p cachebench-core -p cachebench-tokio -p cachebench-tokio-uring \
+-  --all-targets -- -D warnings
++  --all-targets -- -D warnings || echo "clippy failed (not fatal on rl74: bakeoff main trips manual_is_multiple_of on this toolchain)"
+ cd ~/w/brayniac/bakeoff/cachebench/server-multiring && cargo build --release --locked
+ cd ~/w/brayniac/cachecannon && cargo build --release --locked --bin cachecannon
+ mkdir -p /tmp/job/bins
+diff --git a/cachebench/rack/pins b/cachebench/rack/pins
+index 18057e0..733f9e6 100644
+--- a/cachebench/rack/pins
++++ b/cachebench/rack/pins
+@@ -5,7 +5,7 @@
+ # repository it is published in. lthiery/rustls is the rustls fork that
+ # tokio-multiring's TlsStream needs (branch output-buffer, which is rebased,
+ # so it is packed here rather than fetched by cargo).
+-brayniac/ringline   e2247ae8d816aff94dd67284645014ca34b02d74  https://github.com/brayniac/ringline
++brayniac/ringline   12c2e21164bf76454d7aa7bb014b533c017a0d15  https://github.com/brayniac/ringline
+ tokio-multiring     baa18dc3a2547478317b7db6863779e7bd4e96ad  https://github.com/tokio-multiring/tokio-multiring
+ lthiery/rustls      7a60a6d80a4c9ee49e9935b2182d7edf70eff563  https://github.com/lthiery/rustls
+ brayniac/crucible   e5b2ccffe7f43af263325a171aad90443bf7a7a9  https://github.com/brayniac/crucible
+diff --git a/cachebench/rack/server.sh b/cachebench/rack/server.sh
+index 7fec9be..bfa75e8 100644
+--- a/cachebench/rack/server.sh
++++ b/cachebench/rack/server.sh
+@@ -3,7 +3,8 @@
+ # spec's parameters): RUNTIME (tokio|tokio-pc|tokio-uring|ringline|multiring),
+ # POLLED (0|1), TLS (0|1), TIER (memory|disk), VALUE, RAM, DISK_SIZE,
+ # WORKERS, ZERO_COPY (0|1), SEGMENT_SIZE, HASH_POWER, SEND_SLOTS,
+-# TLS_PROVIDER, TLS_BUFFER_LIMIT, SERVER_IP, DONE_PORT, BUDGET_GB,
++# TLS_PROVIDER, TLS_BUFFER_LIMIT, EXP_RUN_CAP (ringline experiment builds:
++# RINGLINE_EXP_RUN_CAP; empty keeps 32), SERVER_IP, DONE_PORT, BUDGET_GB,
+ # PROFILE (0|1).
+ # Writes everything under /tmp/job.
+ #
+@@ -218,8 +219,8 @@ if [ "${SEND_SLOTS:-2048}" != 2048 ]; then args+=(--send-slots "$SEND_SLOTS"); f
+ if [ "${TLS_PROVIDER:-ring}" != ring ]; then args+=(--tls-provider "$TLS_PROVIDER"); fi
+ if [ "${TLS_BUFFER_LIMIT:-0}" != 0 ]; then args+=(--tls-buffer-limit "$TLS_BUFFER_LIMIT"); fi
+ say "cachebench-$RUNTIME ${args[*]}"
+-say "exp_tls_zc=${EXP_TLS_ZC:-0} exp_tls_zc_registered=${EXP_TLS_ZC_REGISTERED:-0} exp_tls_zc_pool_pages=${EXP_TLS_ZC_POOL_PAGES:-base} exp_tls_zc_pool_limit=${EXP_TLS_ZC_POOL_LIMIT:-}"
+-sudo prlimit --memlock=unlimited -- env RINGLINE_EXP_TLS_ZC="${EXP_TLS_ZC:-0}" RINGLINE_EXP_TLS_ZC_REGISTERED="${EXP_TLS_ZC_REGISTERED:-0}" RINGLINE_EXP_TLS_ZC_POOL_PAGES="${EXP_TLS_ZC_POOL_PAGES:-base}" RINGLINE_EXP_TLS_ZC_POOL_LIMIT="${EXP_TLS_ZC_POOL_LIMIT:-}" taskset -c "$MASK" "$B/cachebench-$RUNTIME" "${args[@]}" > $J/server.log 2>&1 &
++say "exp_tls_zc=${EXP_TLS_ZC:-0} exp_tls_zc_registered=${EXP_TLS_ZC_REGISTERED:-0} exp_tls_zc_pool_pages=${EXP_TLS_ZC_POOL_PAGES:-base} exp_tls_zc_pool_limit=${EXP_TLS_ZC_POOL_LIMIT:-} exp_run_cap=${EXP_RUN_CAP:-}"
++sudo prlimit --memlock=unlimited -- env RINGLINE_EXP_TLS_ZC="${EXP_TLS_ZC:-0}" RINGLINE_EXP_TLS_ZC_REGISTERED="${EXP_TLS_ZC_REGISTERED:-0}" RINGLINE_EXP_TLS_ZC_POOL_PAGES="${EXP_TLS_ZC_POOL_PAGES:-base}" RINGLINE_EXP_TLS_ZC_POOL_LIMIT="${EXP_TLS_ZC_POOL_LIMIT:-}" RINGLINE_EXP_RUN_CAP="${EXP_RUN_CAP:-}" taskset -c "$MASK" "$B/cachebench-$RUNTIME" "${args[@]}" > $J/server.log 2>&1 &
+ sleep 2
+ # sudo, prlimit and taskset exec in turn, so the newest process with the
+ # binary's path in its command line is the server.

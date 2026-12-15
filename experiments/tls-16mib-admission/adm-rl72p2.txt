@@ -1,0 +1,44 @@
+r0-rl72p2base2048-ringline-tls-memory-4194304 01a25fe5-744e-7121-9c46-f81f9eb73224 reqs=1.82e+04 waited_per_req=0.9516 admitted_per_req=1.002 wait_ms=30.13 waited_slots=236.1 used=1421 waiters=7.183 frac_waiting=0.9715 samples=8921
+r0-rl72p2base2048-ringline-tls-memory-1048576 01a25fe5-74bb-7162-98f1-c1ab1786a9b6 reqs=8.014e+04 waited_per_req=0 admitted_per_req=1 wait_ms=0 waited_slots=0 used=689.3 waiters=0 frac_waiting=0 samples=1.042e+04
+r0-rl72p2split2048-ringline-tls-memory-1048576 01a25fe5-7519-7154-9970-5611e096343d reqs=8.05e+04 waited_per_req=0 admitted_per_req=1 wait_ms=0 waited_slots=0 used=533.6 waiters=0 frac_waiting=0 samples=9615
+r0-rl72p2split2048-ringline-tls-memory-16777216 01a25fe5-757e-7136-d900-c8ee5f534257 reqs=4845 waited_per_req=8.098 admitted_per_req=8.139 wait_ms=39.47 waited_slots=114 used=1656 waiters=21.81 frac_waiting=1 samples=1.354e+04
+r0-rl72p2split2048-ringline-tls-memory-4194304 01a25fe5-75e0-715f-f300-bc977b9bd57d reqs=1.845e+04 waited_per_req=0.8451 admitted_per_req=1.001 wait_ms=28.05 waited_slots=236.5 used=1385 waiters=5.999 frac_waiting=0.8802 samples=8434
+r0-rl72p2base22048-ringline-tls-memory-16777216 01a25fe5-764c-71cb-e9db-2569b262b986 reqs=3042 waited_per_req=0.9911 admitted_per_req=1.005 wait_ms=758.7 waited_slots=936.3 used=1308 waiters=30.02 frac_waiting=1 samples=2.924e+04
+r0-rl72p2base2048-ringline-tls-memory-16777216 01a25fe5-76ae-7157-f6b1-9f2d8a13ad66 reqs=3047 waited_per_req=0.9941 admitted_per_req=1.006 wait_ms=758.9 waited_slots=934.4 used=1310 waiters=30.04 frac_waiting=1 samples=2.926e+04
+r0-rl72p2split1024-ringline-tls-memory-16777216 01a25fe5-7713-7156-1908-2ee8d8cc386d reqs=4678 waited_per_req=15.47 admitted_per_req=15.5 wait_ms=24.03 waited_slots=61 used=682.4 waiters=23.83 frac_waiting=1 samples=1.392e+04
+r1-rl72p2base2048-ringline-tls-memory-1048576 01a25fe5-777d-71e8-f199-6b57e49dbc49 reqs=7.95e+04 waited_per_req=0 admitted_per_req=1 wait_ms=0 waited_slots=0 used=671.7 waiters=0 frac_waiting=0 samples=1.003e+04
+r1-rl72p2split1024-ringline-tls-memory-16777216 01a25fe5-77e8-71e1-0799-808af3f7a88d reqs=4675 waited_per_req=15.32 admitted_per_req=15.34 wait_ms=23.27 waited_slots=60.98 used=683.2 waiters=22.91 frac_waiting=1 samples=1.382e+04
+r1-rl72p2split2048-ringline-tls-memory-1048576 01a25fe5-7854-7188-8a0c-d2811b3673bd reqs=8.032e+04 waited_per_req=0 admitted_per_req=1 wait_ms=0 waited_slots=0 used=574.7 waiters=0 frac_waiting=0 samples=9687
+r1-rl72p2base22048-ringline-tls-memory-16777216 01a25fe5-78be-7175-0d2b-7b5a6dbc05c2 reqs=3071 waited_per_req=0.9906 admitted_per_req=0.9977 wait_ms=754.3 waited_slots=931.1 used=1307 waiters=30.02 frac_waiting=1 samples=2.949e+04
+r1-rl72p2split2048-ringline-tls-memory-4194304 01a25fe5-792b-71c9-feb8-3ecf91af6b95 reqs=1.815e+04 waited_per_req=0.9157 admitted_per_req=1.001 wait_ms=32.44 waited_slots=236.6 used=1418 waiters=7.459 frac_waiting=0.9432 samples=8921
+r1-rl72p2base2048-ringline-tls-memory-4194304 01a25fe5-79a8-71e1-d47e-f7c3ce3f7764 reqs=1.802e+04 waited_per_req=0.9648 admitted_per_req=1 wait_ms=39.08 waited_slots=237.6 used=1474 waiters=9.445 frac_waiting=0.9876 samples=1.025e+04
+r1-rl72p2split2048-ringline-tls-memory-16777216 01a25fe5-7a27-7184-71d7-e4d539ee4989 reqs=4774 waited_per_req=8.181 admitted_per_req=8.24 wait_ms=50.09 waited_slots=114.4 used=1774 waiters=26.54 frac_waiting=1 samples=2.026e+04
+r1-rl72p2base2048-ringline-tls-memory-16777216 01a25fe5-7a9f-71be-4a39-1773e95bc447 reqs=2985 waited_per_req=0.9983 admitted_per_req=1.004 wait_ms=771 waited_slots=934.9 used=1298 waiters=30.08 frac_waiting=1 samples=2.917e+04
+r2-rl72p2base2048-ringline-tls-memory-1048576 01a25fe5-7b0b-715a-6bcb-aa617701d864 reqs=7.993e+04 waited_per_req=0 admitted_per_req=1.001 wait_ms=0 waited_slots=0 used=678.2 waiters=0 frac_waiting=0 samples=1.046e+04
+r2-rl72p2split2048-ringline-tls-memory-16777216 01a25fe5-7b5f-71ed-08e6-3abb05bcd1f2 reqs=4825 waited_per_req=8.163 admitted_per_req=8.192 wait_ms=36.89 waited_slots=113.9 used=1613 waiters=20.58 frac_waiting=1 samples=1.2e+04
+r2-rl72p2base2048-ringline-tls-memory-16777216 01a25fe5-7cda-7158-36f9-2d5a50898c89 reqs=2988 waited_per_req=0.999 admitted_per_req=1.009 wait_ms=771.2 waited_slots=928.2 used=1305 waiters=30.03 frac_waiting=1 samples=2.898e+04
+r2-rl72p2split2048-ringline-tls-memory-4194304 01a25fe5-7d63-71ef-9679-c5c6362b97b2 reqs=1.859e+04 waited_per_req=0.8627 admitted_per_req=1 wait_ms=25.99 waited_slots=236.5 used=1370 waiters=5.64 frac_waiting=0.8965 samples=8158
+r2-rl72p2base2048-ringline-tls-memory-4194304 01a25fe5-7dcb-7117-0130-5f76f322f6e7 reqs=1.834e+04 waited_per_req=0.8909 admitted_per_req=1.002 wait_ms=30.38 waited_slots=237.1 used=1408 waiters=6.97 frac_waiting=0.9213 samples=8737
+r2-rl72p2base22048-ringline-tls-memory-16777216 01a25fe5-7e3f-71bd-3932-5ada44743340 reqs=3017 waited_per_req=0.999 admitted_per_req=1.008 wait_ms=761.6 waited_slots=940.4 used=1305 waiters=30.06 frac_waiting=1 samples=2.883e+04
+r2-rl72p2split1024-ringline-tls-memory-16777216 01a25fe5-7eb5-717d-630c-d33a5c798c8f reqs=4666 waited_per_req=15.45 admitted_per_req=15.5 wait_ms=27.73 waited_slots=61.1 used=775.1 waiters=27.09 frac_waiting=1 samples=1.923e+04
+r2-rl72p2split2048-ringline-tls-memory-1048576 01a25fe5-7f28-71b4-335b-eeff8be50758 reqs=8.019e+04 waited_per_req=0 admitted_per_req=1.001 wait_ms=0 waited_slots=0 used=591.8 waiters=0 frac_waiting=0 samples=9964
+r3-rl72p2split2048-ringline-tls-memory-4194304 01a25fe5-7fa3-7139-1cbb-268a8bdde415 reqs=1.814e+04 waited_per_req=0.9323 admitted_per_req=1 wait_ms=34.35 waited_slots=237.5 used=1436 waiters=8.084 frac_waiting=0.9608 samples=9267
+r3-rl72p2split1024-ringline-tls-memory-16777216 01a25fe5-801a-712c-4058-5c640afc5ef1 reqs=4341 waited_per_req=15.29 admitted_per_req=15.37 wait_ms=32.75 waited_slots=61.18 used=864.3 waiters=28.99 frac_waiting=1 samples=2.807e+04
+r3-rl72p2base22048-ringline-tls-memory-16777216 01a25fe5-808f-71e5-7fd6-0db63e923355 reqs=3002 waited_per_req=0.9917 admitted_per_req=1.003 wait_ms=767.1 waited_slots=933.8 used=1310 waiters=30.03 frac_waiting=1 samples=2.922e+04
+r3-rl72p2base2048-ringline-tls-memory-4194304 01a25fe5-810e-7177-6eba-20817f43fef2 reqs=1.833e+04 waited_per_req=0.9135 admitted_per_req=1.001 wait_ms=31.28 waited_slots=236.9 used=1401 waiters=7.223 frac_waiting=0.9379 samples=8627
+r3-rl72p2base2048-ringline-tls-memory-16777216 01a25fe5-8178-71bc-6d6f-bdbc05ec3cd4 reqs=2981 waited_per_req=0.9973 admitted_per_req=1.004 wait_ms=772.7 waited_slots=944.7 used=1305 waiters=30.07 frac_waiting=1 samples=2.861e+04
+r3-rl72p2split2048-ringline-tls-memory-16777216 01a25fe5-81e8-718f-f6b3-60b11199a2e5 reqs=4818 waited_per_req=8.208 admitted_per_req=8.256 wait_ms=45.89 waited_slots=114.2 used=1713 waiters=24.89 frac_waiting=1 samples=1.621e+04
+r3-rl72p2base2048-ringline-tls-memory-1048576 01a25fe5-8261-7101-20e2-cdcc8d669e0b reqs=8.052e+04 waited_per_req=0 admitted_per_req=1 wait_ms=0 waited_slots=0 used=535.6 waiters=0 frac_waiting=0 samples=9704
+r3-rl72p2split2048-ringline-tls-memory-1048576 01a25fe5-82e1-7187-75fd-c65201618f26 reqs=8.053e+04 waited_per_req=0 admitted_per_req=1 wait_ms=0 waited_slots=0 used=559 waiters=0 frac_waiting=0 samples=9701
+r0-rl72p2base1024-ringline-tls-memory-16777216 01a25fe5-8355-71d2-5ec7-ac83d0718f05 reqs=762 waited_per_req=0 admitted_per_req=1.024 wait_ms=0 waited_slots=0 used=0.9052 waiters=0 frac_waiting=0 samples=1.048e+04
+
+cell	n	waited_per_req	admitted_per_req	wait_ms	waited_slots	used	waiters	frac_waiting
+rl72p2base1024-ringline-tls-memory-16777216	1	0	1.024	0	0	0.9052	0	0
+rl72p2base2048-ringline-tls-memory-1048576	4	0	1	0	0	674.9	0	0
+rl72p2base2048-ringline-tls-memory-16777216	4	0.9978	1.005	771.1	934.7	1305	30.05	1
+rl72p2base2048-ringline-tls-memory-4194304	4	0.9326	1.001	30.83	237	1414	7.203	0.9547
+rl72p2base22048-ringline-tls-memory-16777216	4	0.9914	1.004	760.2	935.1	1307	30.03	1
+rl72p2split1024-ringline-tls-memory-16777216	4	15.39	15.43	25.88	61.05	729.1	25.46	1
+rl72p2split2048-ringline-tls-memory-1048576	4	0	1	0	0	566.8	0	0
+rl72p2split2048-ringline-tls-memory-16777216	4	8.172	8.216	42.68	114.1	1684	23.35	1
+rl72p2split2048-ringline-tls-memory-4194304	4	0.8892	1.001	30.24	236.5	1401	6.729	0.9199

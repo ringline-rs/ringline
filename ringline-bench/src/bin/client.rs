@@ -90,7 +90,7 @@ struct Args {
     conn_chunk_size: usize,
 
     /// Connect with TLS (offers 1.3 and 1.2; bench-server negotiates 1.3) on
-    /// the ring provider, accepting any server certificate
+    /// the aws-lc-rs provider, accepting any server certificate
     /// (`bench-server --tls` generates a self-signed one). (ringline client
     /// only)
     #[arg(long, default_value_t = false)]

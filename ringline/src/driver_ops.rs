@@ -30,6 +30,54 @@ use crate::runtime::DiskIoKey;
 use crate::runtime::Executor;
 use crate::runtime::send_completion::SendId;
 
+/// The send-pool slots a send batch takes
+/// ([`DriverOps::batch_zero_copy_slots`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BatchSlots {
+    /// The slots the batch cannot be sent without: on io_uring, one for a
+    /// plaintext batch's copy parts and none for guards alone.
+    pub(crate) required: usize,
+    /// The batch is gathered into one slot when a slot is free: on io_uring,
+    /// a plaintext batch with guards below `send_zc_threshold` that fits a
+    /// slot.
+    pub(crate) gathers: bool,
+}
+
+impl BatchSlots {
+    /// `slots` slots that the batch needs whatever the pool holds.
+    pub(crate) fn required(slots: usize) -> Self {
+        BatchSlots {
+            required: slots,
+            gathers: false,
+        }
+    }
+
+    /// The slots the batch takes when it is submitted with a slot free: what
+    /// admission charges a batch that waits.
+    pub(crate) fn taken(self) -> usize {
+        self.required.max(usize::from(self.gathers))
+    }
+}
+
+/// The socket option a `SockOptFuture` reads or writes on a TCP connection.
+/// On mio a connection has at most one operation in flight; on io_uring an
+/// install a dropped future left in flight and a new future's install can
+/// both be (`ConnSendState::sockopt_req`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SockOptReq {
+    /// Read `SO_SNDBUF` (`SendHalf::send_buffer_size`).
+    #[default]
+    SendBuffer,
+    /// Set `SO_MAX_PACING_RATE` to this many bytes per second
+    /// (`SendHalf::set_max_pacing_rate`). Linux only.
+    SetMaxPacingRate(u64),
+    /// Read `SO_MAX_PACING_RATE`, as a 64-bit value. Tests read back what
+    /// `SetMaxPacingRate` set through it on io_uring, where the connection
+    /// has no descriptor of its own to read the option from.
+    #[cfg(all(test, has_io_uring))]
+    MaxPacingRate,
+}
+
 /// The driver state both drivers' `DriverCtx` hold, under the same names and
 /// types. `make_ctx` fills it from the driver's fields of the same names,
 /// except that `shutdown_requested` borrows `shutdown_local`, `tls_table`
@@ -174,7 +222,10 @@ pub(crate) trait DriverOps<'a> {
     /// The send-pool slots a [`batch_zero_copy`](Self::batch_zero_copy)
     /// batch of `parts` takes. The portable driver refuses it with
     /// [`io::ErrorKind::Unsupported`].
-    fn batch_zero_copy_slots(&self, parts: &[crate::handler::SendPart<'_>]) -> io::Result<usize>;
+    fn batch_zero_copy_slots(
+        &self,
+        parts: &[crate::handler::SendPart<'_>],
+    ) -> io::Result<BatchSlots>;
 
     /// Submit a [`batch_zero_copy`](Self::batch_zero_copy) batch of `parts`
     /// on `conn` under `id` through [`send_parts`](Self::send_parts), and
@@ -456,22 +507,24 @@ pub(crate) trait DriverIo {
         cx: &Context<'_>,
     ) -> Poll<io::Result<()>>;
 
-    /// The body of `SendBufferSize::poll` after its refusal check.
-    fn poll_send_buffer_size(
+    /// The body of `SockOptFuture::poll` after its refusal check. Resolves
+    /// with the option's value for a read and 0 for a write.
+    fn poll_sock_opt(
         &mut self,
         conn_index: u32,
         generation: u32,
+        req: SockOptReq,
         submitted: &mut bool,
         task: u32,
         cx: &Context<'_>,
-    ) -> Poll<io::Result<usize>>;
+    ) -> Poll<io::Result<u64>>;
 
-    /// A `send_buffer_size` future is refused: clear what its submit
+    /// A `SockOptFuture` is refused: clear what its submit
     /// registered, if the driver clears it here.
-    fn send_buffer_size_refused(&mut self, conn_index: u32, generation: u32, submitted: &mut bool);
+    fn sock_opt_refused(&mut self, conn_index: u32, generation: u32, submitted: &mut bool);
 
-    /// A `send_buffer_size` future that submitted is dropped.
-    fn send_buffer_size_dropped(&mut self, conn_index: u32, generation: u32);
+    /// A `SockOptFuture` that submitted is dropped.
+    fn sock_opt_dropped(&mut self, conn_index: u32, generation: u32);
 
     // ── UDP ─────────────────────────────────────────────────────────────
 

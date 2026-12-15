@@ -16,6 +16,6 @@ ringline-quic = { path = "../ringline-quic", version = "0.6.0" }
 ringline = { workspace = true }
 quinn-proto = { workspace = true }
 rcgen = { workspace = true }
-rustls = { workspace = true, features = ["std", "ring"] }
+rustls = { workspace = true, features = ["std", "aws_lc_rs"] }
 rustls-pki-types = { workspace = true }
 webpki-roots = { workspace = true }

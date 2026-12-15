@@ -3444,8 +3444,9 @@ fn bulk_remainder_hint(bytes: &[u8]) -> Option<usize> {
 /// Send `prefix`, the guard's bytes and `suffix` as one request: zero-copy,
 /// or, when the connection is at ringline's `zero_copy_hold_cap` (where
 /// `build` would refuse the guarded send and drop the guard), as one copy
-/// that waits for send-pool capacity (`send_admitted`). A copy wider than the
-/// whole pool is refused with `InvalidInput`.
+/// that waits for send-pool capacity (`send_admitted`). A copy costing more
+/// than a quarter of the pool's slots and 32 slots, or more than the whole
+/// pool, is admitted in pieces (`BackpressuredSend`, "Large messages").
 async fn send_guarded(
     tx: &mut SendHalf,
     prefix: &[u8],

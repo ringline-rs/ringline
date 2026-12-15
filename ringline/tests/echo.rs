@@ -3228,22 +3228,21 @@ fn backpressured_send_construction_is_lazy_and_unpolled_drop_is_inert() {
     }
 }
 
-/// A message larger than the entire pool can never be admitted, so it must be
-/// refused rather than parked forever — and refused *before* anything is
-/// written, so the peer sees nothing.
+/// A message larger than the entire pool is admitted in pieces (RINGLINE-72)
+/// and arrives whole, followed by the next send.
 struct OversizeHandler;
 
 impl AsyncEventHandler for OversizeHandler {
     fn on_accept(&self, mut conn: Connection) -> impl Future<Output = ()> + 'static {
         async move {
-            // Pool is 8 x 4096 = 32 KiB; ask for 64 KiB.
+            // Pool is 8 x 4096 = 32 KiB; send 64 KiB.
             let huge = vec![b'X'; 64 * 1024];
-            let err = conn
+            let sent = conn
                 .send_backpressured(&huge)
                 .await
-                .expect_err("larger than the whole pool");
-            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{err}");
-            let _ = conn.send_backpressured(b"REFUSED").await;
+                .expect("larger than the whole pool, sent in pieces");
+            assert_eq!(sent as usize, huge.len());
+            let _ = conn.send_backpressured(b"SENT").await;
             conn.shutdown_write();
         }
     }
@@ -3253,7 +3252,7 @@ impl AsyncEventHandler for OversizeHandler {
 }
 
 #[test]
-fn backpressured_send_rejects_oversize_before_writing() {
+fn backpressured_send_larger_than_the_pool_is_sent_in_pieces() {
     let config = test_config_builder()
         .send_pool(8, 4096)
         .build()
@@ -3269,9 +3268,12 @@ fn backpressured_send_rejects_oversize_before_writing() {
         .unwrap();
     let mut got = Vec::new();
     stream.read_to_end(&mut got).expect("read to FIN");
-    assert_eq!(
-        got, b"REFUSED",
-        "the oversize send put nothing on the wire, and the next send still works"
+    let mut want = vec![b'X'; 64 * 1024];
+    want.extend_from_slice(b"SENT");
+    assert!(
+        got == want,
+        "got {} bytes: the whole message, then the next send",
+        got.len()
     );
 
     shutdown.shutdown();

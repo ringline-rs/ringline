@@ -96,7 +96,7 @@ clap = { version = "4", features = ["derive"] }
 bytes = { workspace = true }
 # For the connect-rate arm: a self-signed cert generated at startup, so nothing
 # has to be staged onto a guest.
-rustls = { workspace = true, features = ["ring", "std"] }
+rustls = { workspace = true, features = ["aws_lc_rs", "std"] }
 rustls-pki-types = { workspace = true }
 rcgen = { workspace = true }
 # `bench-server --protocol segcache`: a pre-populated Segcache whose GETs

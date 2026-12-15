@@ -20,7 +20,9 @@ let client = TlsClientConfig::builder()
     .build()?;
 ```
 
-The builders use rustls's *ring* provider and accept TLS 1.2 and TLS 1.3.
+The builders use rustls's aws-lc-rs provider, which offers the post-quantum
+key exchange `X25519MLKEM768` first, and accept TLS 1.2 and TLS 1.3. On
+Hermit they use the *ring* provider, which has no post-quantum key exchange.
 `TlsConfig::from_rustls` and `TlsClientConfig::from_rustls` wrap a
 configuration for what the builders do not cover, such as client
 certificates or a custom verifier. Build it with

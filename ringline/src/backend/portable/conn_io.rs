@@ -36,16 +36,15 @@ impl ConnCtx {
             if driver.connections.generation(source) != generation
                 || driver.connections.generation(sink_index) != sink_generation
             {
-                return Err(libc::EPIPE);
+                return Err(io::Error::from_raw_os_error(libc::EPIPE));
             }
             // A sink whose write half is shut down refuses every send, a
             // forward's included, as on io_uring.
-            if driver
-                .connections
-                .get(sink_index)
-                .is_some_and(|c| c.write != crate::connection::WriteHalf::Open)
-            {
-                return Err(libc::EPIPE);
+            if let Some(e) = driver.connections.get(sink_index).and_then(|c| {
+                driver.send_queues[sink_index as usize]
+                    .write_shutdown_refusal(c.write, sink_generation)
+            }) {
+                return Err(e);
             }
             // Returned, not asserted: `EBUSY` is a documented error of this
             // function, and a `debug_assert` here made that documented path
@@ -53,13 +52,19 @@ impl ConnCtx {
             // all of CI. A caller matching on EBUSY worked in release and
             // panicked under test.
             if driver.forward_conn[src].is_some() {
-                return Err(libc::EBUSY);
+                return Err(io::Error::from_raw_os_error(libc::EBUSY));
             }
             // A forward writes bytes onto the sink as they are — nothing on
             // this path encrypts. Queuing plaintext on a TLS connection would
             // put it on the wire in the clear, so refuse rather than do it.
             if driver.tls_table.as_ref().is_some_and(|t| t.has(sink_index)) {
-                return Err(libc::EPROTOTYPE);
+                return Err(io::Error::from_raw_os_error(libc::EPROTOTYPE));
+            }
+            // A split bounded send is between pieces on the sink: the
+            // forward's bytes would land between them.
+            if let Some(e) = driver.send_queues[sink_index as usize].split_refusal(sink_generation)
+            {
+                return Err(e);
             }
             driver.forward_conn[src] = Some(crate::backend::portable::driver::MioForwardState {
                 sink_index,
@@ -95,10 +100,11 @@ impl ConnCtx {
             }
             Ok(())
         })
-        .unwrap_or(Err(libc::EPIPE));
+        .unwrap_or_else(|| Err(io::Error::from_raw_os_error(libc::EPIPE)));
         ForwardFuture {
             conn_index: source,
             generation,
+            installed: armed.is_ok(),
             refused: armed.err(),
             _borrow: PhantomData,
             _not_send: PhantomData,
@@ -176,7 +182,8 @@ impl AsyncSendBuilder {
     /// On the mio backend, guard data is copied (no kernel zero-copy). A
     /// batch that is empty or carries no bytes is rejected with
     /// `InvalidInput`. A batch submitted while a bounded send waits on the
-    /// connection is refused with `Other`.
+    /// connection, or while one is between two of its pieces, is refused
+    /// with `Other`.
     ///
     /// With no worker running on the calling thread (a `Drop` that runs when a
     /// worker drops its tasks at exit), it returns `NotConnected`.
@@ -289,7 +296,9 @@ pub struct ForwardFuture<'a> {
     generation: u32,
     /// Set when the forward could not be installed at all (stale handle, or a
     /// forward already running); reported on the first poll.
-    refused: Option<i32>,
+    refused: Option<io::Error>,
+    /// The forward was installed (`refused` was `None` at construction).
+    installed: bool,
     _borrow: PhantomData<&'a ()>,
     /// Makes the type `!Send`: a poll on another worker would index that
     /// worker's table.
@@ -301,11 +310,8 @@ impl Future for ForwardFuture<'_> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let me = self.get_mut();
-        if let Some(errno) = me.refused {
-            return Poll::Ready(Err(ForwardError::new(
-                0,
-                io::Error::from_raw_os_error(errno),
-            )));
+        if let Some(e) = me.refused.take() {
+            return Poll::Ready(Err(ForwardError::new(0, e)));
         }
         with_state(|driver, executor| {
             let idx = me.conn_index as usize;
@@ -364,7 +370,7 @@ impl Drop for ForwardFuture<'_> {
     fn drop(&mut self) {
         // A refused future installed nothing, and a forward running on this
         // source belongs to another future.
-        if self.refused.is_some() {
+        if !self.installed {
             return;
         }
         let _ = try_with_state(|driver, _executor| {
@@ -538,45 +544,56 @@ impl DriverIo for Driver {
         pending(cx)
     }
 
-    fn poll_send_buffer_size(
+    fn poll_sock_opt(
         &mut self,
         conn_index: u32,
         generation: u32,
+        req: crate::driver_ops::SockOptReq,
         submitted: &mut bool,
         task: u32,
         cx: &Context<'_>,
-    ) -> Poll<io::Result<usize>> {
+    ) -> Poll<io::Result<u64>> {
         use crate::backend::completion_backend::CompletionBackend as _;
         let driver = self;
         let idx = conn_index as usize;
         if *submitted {
-            let read = &mut driver.send_buf_reads[idx];
+            let read = &mut driver.sock_opts[idx];
             if let Some(result) = read.result.take() {
                 *submitted = false;
                 read.task = None;
                 return Poll::Ready(if result < 0 {
                     Err(io::Error::from_raw_os_error(-result))
                 } else {
-                    Ok(result as usize)
+                    Ok(result as u64)
                 });
             }
             read.task = Some(task);
             return pending(cx);
         }
-        let read = driver.send_buf_reads[idx];
-        // A `SockOpt` a dropped future left in flight answers this
-        // one: a connection has at most one in flight.
-        if !(read.in_flight && read.generation == generation) {
+        let read = driver.sock_opts[idx];
+        // An operation a dropped future left in flight answers this one
+        // when it is the same request: a connection has at most one in
+        // flight. For a different request the task waits for its
+        // completion, which wakes it, and submits on the next poll.
+        // `submitted` stays false while it waits, so a future dropped here
+        // leaves its task id in the entry, and that completion wakes the
+        // task holding that id once for nothing, which a task tolerates as
+        // it does any spurious poll.
+        let busy = read.in_flight && read.generation == generation;
+        if busy && read.req != req {
+            driver.sock_opts[idx].task = Some(task);
+            return pending(cx);
+        }
+        if !busy {
             let Some(fd) = driver.backend_conns[idx].fd else {
                 return Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::Unsupported,
                     "no TCP socket on this connection",
                 )));
             };
-            let op = crate::backend::completion_backend::Op::SockOpt {
-                fd,
-                level: libc::SOL_SOCKET,
-                name: libc::SO_SNDBUF,
+            let op = match sock_opt_op(fd, req) {
+                Ok(op) => op,
+                Err(e) => return Poll::Ready(Err(e)),
             };
             let user_data = crate::backend::portable::driver::encode_user_data(
                 crate::backend::portable::driver::UD_SOCKOPT,
@@ -588,8 +605,9 @@ impl DriverIo for Driver {
                 return Poll::Ready(Err(e));
             }
         }
-        driver.send_buf_reads[idx] = crate::backend::portable::driver::SendBufRead {
+        driver.sock_opts[idx] = crate::backend::portable::driver::SockOptState {
             generation,
+            req,
             in_flight: true,
             task: Some(task),
             result: None,
@@ -598,21 +616,15 @@ impl DriverIo for Driver {
         pending(cx)
     }
 
-    /// The `SockOpt` stays registered until the future is dropped.
+    /// The operation stays registered until the future is dropped.
     #[inline]
-    fn send_buffer_size_refused(
-        &mut self,
-        _conn_index: u32,
-        _generation: u32,
-        _submitted: &mut bool,
-    ) {
-    }
+    fn sock_opt_refused(&mut self, _conn_index: u32, _generation: u32, _submitted: &mut bool) {}
 
-    /// The `SockOpt` may still be in flight: its completion finds no task and
+    /// The operation may still be in flight: its completion finds no task and
     /// is dropped, or answers the connection's next future.
-    fn send_buffer_size_dropped(&mut self, conn_index: u32, generation: u32) {
+    fn sock_opt_dropped(&mut self, conn_index: u32, generation: u32) {
         let driver = self;
-        let read = &mut driver.send_buf_reads[conn_index as usize];
+        let read = &mut driver.sock_opts[conn_index as usize];
         if read.generation == generation {
             read.task = None;
             read.result = None;
@@ -712,5 +724,35 @@ fn udp_send_one(
             Err(crate::error::UdpSendError::PoolExhausted)
         }
         Err(e) => Err(crate::error::UdpSendError::Io(e)),
+    }
+}
+
+/// The backend operation that performs `req` on `fd`. Setting
+/// `SO_MAX_PACING_RATE` is refused with `Unsupported` off Linux, which has
+/// no such option.
+fn sock_opt_op(
+    fd: crate::backend::portable::BackendFd,
+    req: crate::driver_ops::SockOptReq,
+) -> io::Result<crate::backend::completion_backend::Op<crate::backend::portable::BackendFd>> {
+    use crate::backend::completion_backend::Op;
+    use crate::driver_ops::SockOptReq;
+    match req {
+        SockOptReq::SendBuffer => Ok(Op::SockOpt {
+            fd,
+            level: libc::SOL_SOCKET,
+            name: libc::SO_SNDBUF,
+        }),
+        #[cfg(target_os = "linux")]
+        SockOptReq::SetMaxPacingRate(value) => Ok(Op::SetSockOpt {
+            fd,
+            level: libc::SOL_SOCKET,
+            name: libc::SO_MAX_PACING_RATE,
+            value,
+        }),
+        #[cfg(not(target_os = "linux"))]
+        SockOptReq::SetMaxPacingRate(_) => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "SO_MAX_PACING_RATE is Linux-only",
+        )),
     }
 }

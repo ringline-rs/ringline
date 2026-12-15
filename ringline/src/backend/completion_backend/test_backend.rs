@@ -41,7 +41,7 @@ enum OpSide {
     Close,
     /// `RecvFrom`.
     Datagram,
-    /// `SockOpt` and `ReadClosed`, on any socket.
+    /// `SockOpt`, `SetSockOpt` and `ReadClosed`, on any socket.
     Option,
     /// `Read`, `Write`, `Fsync`.
     File,
@@ -58,7 +58,10 @@ impl<F> Op<F> {
             | Op::Connect { .. } => OpSide::Send,
             Op::Close { .. } => OpSide::Close,
             Op::RecvFrom { .. } => OpSide::Datagram,
-            Op::SockOpt { .. } | Op::Cancel { .. } | Op::ReadClosed { .. } => OpSide::Option,
+            Op::SockOpt { .. }
+            | Op::SetSockOpt { .. }
+            | Op::Cancel { .. }
+            | Op::ReadClosed { .. } => OpSide::Option,
             Op::Read { .. } | Op::Write { .. } | Op::Fsync { .. } => OpSide::File,
         }
     }
@@ -452,6 +455,8 @@ impl TestBackend {
                     Some((-libc::ENOPROTOOPT, 0))
                 }
             }
+            // The script holds no options to set.
+            Op::SetSockOpt { .. } => Some((-libc::ENOPROTOOPT, 0)),
             Op::Close { .. } => unreachable!("Close is handled in advance"),
         }
     }

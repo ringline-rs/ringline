@@ -33,7 +33,8 @@
 //! - `ReadClosed`: a `POLLRDHUP` poll, which also fires for `POLLERR` and
 //!   `POLLHUP`; it completes with 0.
 //! - `Connect`: `IORING_OP_CONNECT`.
-//! - `ShutdownWrite`, `SockOpt`: `shutdown(2)` and `getsockopt(2)` at once.
+//! - `ShutdownWrite`, `SockOpt`, `SetSockOpt`: `shutdown(2)`, `getsockopt(2)`
+//!   and `setsockopt(2)` at once.
 //! - `RecvFrom`: a `POLLIN` poll, then `recvfrom` or `recvmsg` (for the
 //!   `UDP_GRO` segment size) on the raw descriptor.
 //! - `Read`, `Write`, `Fsync`: `IORING_OP_READ`, `IORING_OP_WRITE`,
@@ -61,7 +62,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::mio::{
-    errno, get_int_opt, recv_datagram, send_datagram, set_linger_zero, socket_error, would_block,
+    errno, get_int_opt, recv_datagram, send_datagram, set_linger_zero, set_u64_opt, socket_error,
+    would_block,
 };
 use crate::backend::completion_backend::{
     Caps, Completion, CompletionBackend, F_PROGRESS, F_WAITED, FdKind, Limits, Op, Wake,
@@ -1233,6 +1235,12 @@ impl CompletionBackend for UringBackend {
             }
             Op::SockOpt { level, name, .. } if stream || datagram => {
                 let r = get_int_opt(raw, level, name);
+                self.complete_now(user_data, r);
+            }
+            Op::SetSockOpt {
+                level, name, value, ..
+            } if stream || datagram => {
+                let r = set_u64_opt(raw, level, name, value);
                 self.complete_now(user_data, r);
             }
             Op::Read {

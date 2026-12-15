@@ -1,0 +1,169 @@
+# One cachebench arm: a server in a hv02 guest on the 990 PRO, cachecannon in
+# a hv01 guest. Every axis is a parameter; a study is a JSON file of arms
+# submitted one call per arm, in order (rack/study.py).
+#
+# Staged on the context: BINS (bins.tgz from rack/build.toml, renamed), certs.tgz (the
+# throwaway self-signed TLS certificate), and the rack scripts as RACK. The
+# server step lists /tmp/job/perf.* as artifacts, and the step fails when a
+# listed file is missing: RACK must hold a server.sh that creates them.
+name = "cachebench-arm"
+
+[params]
+runtime = "ringline"     # tokio | tokio-pc | tokio-uring | ringline | multiring
+polled = "0"             # multiring only: polled disk rings
+send_slots = "2048"      # ringline only: send pool slots of 16448 B per worker
+exp_tls_zc = "0"         # ringline only (feature tls-send-zc): RINGLINE_EXP_TLS_ZC, smallest TLS run sent SENDMSG_ZC; 0 = off
+exp_tls_zc_registered = "0"  # ringline only (feature tls-send-zc-fixed): 1 sends those runs from the registered send pool (RINGLINE-64)
+exp_tls_zc_pool_pages = "base"  # ringline only (feature tls-send-zc-huge): base | huge, the memory of that registered pool
+exp_tls_zc_pool_limit = ""  # ringline only (feature tls-send-zc-limit): pool-used | zero-copy-held, ConfigBuilder::tls_send_zc_pool_limit; empty keeps ringline's default
+exp_send_async = "0"     # ringline only (RINGLINE-76 branch): 1 sets RINGLINE_EXP_SEND_ASYNC=1, IOSQE_ASYNC on sends of >= 64 KiB
+exp_iowq_hk = "0"        # ringline only (RINGLINE-76 branch): 1 sets RINGLINE_EXP_IOWQ_CPUS to the housekeeping CPUs
+exp_sqpoll = "0"         # ringline only (RINGLINE-76 branch): 1 sets RINGLINE_EXP_SQPOLL=1, one SQ thread per worker on the first WORKERS housekeeping CPUs
+tcp_limit_output_bytes = ""  # net.ipv4.tcp_limit_output_bytes in the server guest; empty keeps the kernel's value
+tls_provider = "ring"    # ring | aws-lc-rs (ringline only; the other servers refuse it)
+tls_buffer_limit = "0"   # tokio and tokio-pc only: rustls buffer limit in bytes; 0 leaves rustls's default
+tls = "0"
+tier = "memory"          # memory | disk
+value = "4096"
+keys = "1000000"
+ram = "48G"
+disk_size = "256G"
+segment_size = "2G"
+hash_power = "22"        # index buckets = 2^hash_power, 8 entries of 8 B each
+profile = "0"            # xmit: rack/xmit.bt over 10 s of the measured window (RINGLINE-76; not for measured arms); 1: perf profile of the server (rack/server.sh); not for measured arms
+tail_sleep = "30"        # seconds the server job stays up after the barrier; 600 for profile=1
+zero_copy = "1"          # plaintext only: disk-tier GET values and memory-tier replies >= 64 KiB (tokio, tokio-pc and tokio-uring ignore it)
+workers = "4"
+conns = "128"
+pipeline = "1"
+threads = "16"
+get = "90"
+set = "10"
+warmup = "5s"
+duration = "20s"
+budget_gb = "100"
+rack = "rack-1.tgz"
+bins = "bins-1.tgz"
+server_ip = "172.31.0.1"
+client_ip = "172.31.0.2"
+done_port = "9099"
+label = ""
+
+[[jobs]]
+name = "server"
+tags = ["z1.baremetal", "nvme:990pro-2tb"]
+
+[[jobs.steps]]
+uses = "systemslab/download-artifact"
+[jobs.steps.with]
+name = "{bins}"
+path = "bins.tgz"
+
+[[jobs.steps]]
+uses = "systemslab/download-artifact"
+[jobs.steps.with]
+name = "certs.tgz"
+path = "certs.tgz"
+
+[[jobs.steps]]
+uses = "systemslab/download-artifact"
+[jobs.steps.with]
+name = "{rack}"
+path = "rack.tgz"
+
+[[jobs.steps]]
+uses = "anvil-vm"
+background = true
+[jobs.steps.with]
+shape = "z1.c"
+image = "debian-13-7.1"
+gpu = false
+guest_pmc = true         # no vPMU; rezolus reads cycles and instructions through
+                         # KVM's pmc page, and the step fails if guest_pmc does not load
+pci_roles = ["990pro-2tb"]
+packages = ["nvme-cli"]
+boot_timeout = 600
+payload_timeout = 5400
+inputs = [
+  { src = "bins.tgz", dest = "/home/anvil" },
+  { src = "certs.tgz", dest = "/home/anvil" },
+  { src = "rack.tgz", dest = "/home/anvil" },
+]
+artifacts = ["/tmp/job/setup.log", "/tmp/job/server.log", "/tmp/job/samples.tsv",
+             "/tmp/job/perf.txt", "/tmp/job/perf.folded", "/tmp/job/perf-record.log",
+             "/tmp/job/threads.tsv", "/tmp/job/xmit.txt", "/tmp/job/bpftrace.log"]
+upload = true
+payload = '''
+cd ~ && tar xzf bins.tgz && tar xzf certs.tgz && tar xzf rack.tgz
+export RUNTIME={runtime} POLLED={polled} TLS={tls} TIER={tier} VALUE={value} RAM={ram}
+export DISK_SIZE={disk_size} WORKERS={workers} ZERO_COPY={zero_copy} BUDGET_GB={budget_gb}
+export SEGMENT_SIZE={segment_size} HASH_POWER={hash_power} SEND_SLOTS={send_slots} EXP_TLS_ZC={exp_tls_zc} EXP_TLS_ZC_REGISTERED={exp_tls_zc_registered} EXP_TLS_ZC_POOL_PAGES={exp_tls_zc_pool_pages} EXP_TLS_ZC_POOL_LIMIT={exp_tls_zc_pool_limit} TLS_PROVIDER={tls_provider}
+export EXP_SEND_ASYNC={exp_send_async} EXP_IOWQ_HK={exp_iowq_hk} EXP_SQPOLL={exp_sqpoll} TCP_LIMIT_OUTPUT_BYTES={tcp_limit_output_bytes}
+export TLS_BUFFER_LIMIT={tls_buffer_limit}
+export SERVER_IP={server_ip} DONE_PORT={done_port} PROFILE={profile}
+echo "arm label={label}"
+bash ~/rack/server.sh
+'''
+
+[[jobs.steps]]
+uses = "barrier"
+name = "cachebench-done"
+timeout = 5400
+
+[[jobs.steps]]
+uses = "shell"
+[jobs.steps.with]
+run = "sleep {tail_sleep}"
+
+[[jobs]]
+name = "client"
+tags = ["z2.baremetal"]
+
+[[jobs.steps]]
+uses = "systemslab/download-artifact"
+[jobs.steps.with]
+name = "{bins}"
+path = "bins.tgz"
+
+[[jobs.steps]]
+uses = "systemslab/download-artifact"
+[jobs.steps.with]
+name = "certs.tgz"
+path = "certs.tgz"
+
+[[jobs.steps]]
+uses = "systemslab/download-artifact"
+[jobs.steps.with]
+name = "{rack}"
+path = "rack.tgz"
+
+[[jobs.steps]]
+uses = "anvil-vm"
+[jobs.steps.with]
+shape = "z2.c"
+image = "debian-13-7.1"
+gpu = false
+guest_pmc = true         # no vPMU; rezolus reads cycles and instructions through
+                         # KVM's pmc page, and the step fails if guest_pmc does not load
+boot_timeout = 600
+payload_timeout = 5400
+inputs = [
+  { src = "bins.tgz", dest = "/home/anvil" },
+  { src = "certs.tgz", dest = "/home/anvil" },
+  { src = "rack.tgz", dest = "/home/anvil" },
+]
+artifacts = ["/tmp/job/client.log", "/tmp/job/cachecannon.toml", "/tmp/job/result.jsonl", "/tmp/job/cachecannon.err", "/tmp/job/client_cpu.tsv"]
+upload = true
+payload = '''
+cd ~ && tar xzf bins.tgz && tar xzf certs.tgz && tar xzf rack.tgz
+export SERVER_IP={server_ip} CLIENT_IP={client_ip} DONE_PORT={done_port} TLS={tls} TIER={tier}
+export VALUE={value} KEYS={keys} GET={get} SET={set} CONNS={conns} PIPELINE={pipeline}
+export THREADS={threads} WARMUP={warmup} DURATION={duration}
+echo "arm label={label}"
+bash ~/rack/client.sh
+'''
+
+[[jobs.steps]]
+uses = "barrier"
+name = "cachebench-done"
+timeout = 5400

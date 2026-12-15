@@ -1,0 +1,101 @@
+# The io_uring gate for RINGLINE-71: the coalesced run cap
+# (`Driver::run_cap`, `MAX_RUN_SLOTS`), on a source tarball staged on the
+# context as {src}, in an ephemeral VM.
+#
+#   git archive --prefix=src/ -o src.tgz HEAD
+#   systemslab artifact upload src.tgz --name <name> --context <ctx>
+#   systemslab submit experiments/run-cap-verify.toml --context <ctx> -p src=<name>
+name = "ringline run cap verify ({src}, {image})"
+
+[params]
+src = "ringline-src.tgz"
+image = "debian-13-7.3-mainline"
+mutations = "1"
+
+[[jobs]]
+name = "verify"
+tags = ["validation"]
+
+[[jobs.steps]]
+uses = "systemslab/download-artifact"
+[jobs.steps.with]
+name = "{src}"
+path = "src.tgz"
+
+[[jobs.steps]]
+uses = "anvil-vm"
+[jobs.steps.with]
+shape = "z4.c"
+image = "{image}"
+memory_gib = 16
+gpu = false
+payload_timeout = 7200
+inputs = [{ src = "src.tgz", dest = "/home/anvil" }]
+artifacts = ["/home/anvil/verify.log", "/home/anvil/test.out"]
+upload = true
+payload = '''
+set -uo pipefail
+cat /etc/anvil-instance.json 2>/dev/null; echo
+cd /home/anvil
+sudo prlimit --pid $$ --memlock=unlimited:unlimited || true
+mutate() {
+  # mutate NAME FILE FILTER FROM TO: replace FROM by TO once in FILE, run the
+  # lib tests matching FILTER, restore FILE, and report the exit code.
+  local name=$1 file=$2 filter=$3
+  cp "$file" /tmp/orig
+  FROM="$4" TO="$5" python3 -c 'import os,sys; p=sys.argv[1]; s=open(p).read(); f=os.environ["FROM"]; assert s.count(f)==1, "mutation anchor"; open(p,"w").write(s.replace(f,os.environ["TO"]))' "$file" || { echo "mutation_$name=anchor"; return; }
+  cargo test --locked -q -p ringline --lib "$filter" > /home/anvil/mut-$name.out 2>&1
+  local rc=$?
+  grep -E '^test result|panicked' /home/anvil/mut-$name.out | head -5
+  cp /tmp/orig "$file"
+  echo "mutation_$name=$rc"
+}
+{
+  uname -srm; rustc -V; cargo --version
+  tar xzf src.tgz && cd src
+  ulimit -Sn 65536; echo "nofile_soft=$(ulimit -Sn) memlock=$(ulimit -l)"
+  cargo build --locked -q -p ringline-bench --bin bench-server
+  got=$(./target/debug/bench-server --print-backend)
+  [ "$got" = "io_uring" ] && echo "gate_backend=0" || echo "gate_backend=1 ($got)"
+  cargo fmt --all --check; echo "gate_fmt=$?"
+  cargo clippy --locked --all-targets -- -D warnings; echo "gate_clippy_uring=$?"
+  cargo clippy --locked --all-targets --features force-mio -- -D warnings; echo "gate_clippy_mio=$?"
+  cargo clippy --locked --all-targets --features tls-buffered -- -D warnings; echo "gate_clippy_tls=$?"
+  RINGLINE_STUB_ENGINE=1 cargo clippy --locked -p ringline -- -D warnings; echo "gate_clippy_stub=$?"
+  RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps -p ringline; echo "gate_doc=$?"
+  cargo test --locked -p ringline > /home/anvil/test.out 2>&1; echo "gate_test_uring=$?"
+  grep -E 'FAILED|panicked|^failures:|^    [a-z_:]+$|error\[|^error' /home/anvil/test.out | head -80
+  grep -c '^test result: ok' /home/anvil/test.out
+  cargo test --locked -p ringline --features tls-buffered --lib tls > /home/anvil/test-buf.out 2>&1; echo "gate_test_tls_buffered=$?"
+  grep -E '^test result|FAILED|panicked' /home/anvil/test-buf.out | head -20
+  grep -E 'more_than_32|longer_than_32|at_most_32|longer_than_max_iovecs|coalesc' /home/anvil/test.out | head -40
+  [ "{mutations}" = "1" ] || exit 0
+  D=ringline/src/backend/uring/driver.rs
+  S=ringline/src/buffer/send_slab.rs
+  # The run cap is ignored: runs stop at 32 slots again.
+  mutate cap_ignored $D more_than_32 '.take(cap)' '.take(32)'
+  # The awaited-send bound is dropped: the 33rd id overflows the entry.
+  mutate ids_unbounded $D at_most_32 'ids <= MAX_RUN_SENDS' 'true'
+  # A long run's slot list is dropped at release.
+  mutate big_dropped $S longer_than_max_iovecs 'slots.big = big;' 'let _ = big;'
+  # A short send's advance stops at the 32nd iovec.
+  mutate advance_capped $S longer_than_32_slots '.enumerate().take(count).skip(start)' '.enumerate().take(count.min(MAX_IOVECS)).skip(start)'
+} 2>&1 | tee /home/anvil/verify.log
+exit 0
+'''
+
+[[jobs.steps]]
+uses = "shell"
+[jobs.steps.with]
+run = '''
+fail=0
+for gate in gate_backend gate_fmt gate_clippy_uring gate_clippy_mio gate_clippy_tls gate_clippy_stub gate_doc gate_test_uring gate_test_tls_buffered; do
+  if grep -q "^${gate}=0" verify.log; then echo "ok   ${gate}"; else echo "FAIL ${gate}: $(grep -oE "^${gate}=.*" verify.log | head -1)"; fail=1; fi
+done
+[ "{mutations}" = "1" ] || exit $fail
+for m in cap_ignored ids_unbounded big_dropped advance_capped; do
+  v=$(grep -oE "^mutation_${m}=.*" verify.log | head -1 | cut -d= -f2)
+  if [ -n "$v" ] && [ "$v" != "0" ] && [ "$v" != "anchor" ]; then echo "ok   mutation_${m} caught ($v)"; else echo "FAIL mutation_${m} not caught ($v)"; fail=1; fi
+done
+exit $fail
+'''

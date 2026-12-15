@@ -56,23 +56,26 @@ impl ConnCtx {
         len: usize,
     ) -> ForwardFuture<'a> {
         let refusal = try_with_state(|driver, _| {
+            let errno = io::Error::from_raw_os_error;
             let refusal = if driver.connections.generation(self.conn_index) != self.generation {
-                Some(libc::EPIPE)
+                Some(errno(libc::EPIPE))
             } else if driver
                 .connections
                 .get(self.conn_index)
                 .is_some_and(|c| c.direct_forwarding)
             {
-                Some(libc::EBUSY)
-            } else if driver.connections.generation(sink_index) != sink_generation
-                || driver
-                    .connections
-                    .get(sink_index)
-                    .is_some_and(|c| c.write != crate::connection::WriteHalf::Open)
-            {
-                Some(libc::EPIPE)
+                Some(errno(libc::EBUSY))
+            } else if driver.connections.generation(sink_index) != sink_generation {
+                Some(errno(libc::EPIPE))
+            } else if let Some(e) = driver.connections.get(sink_index).and_then(|c| {
+                driver.send_queues[sink_index as usize]
+                    .write_shutdown_refusal(c.write, sink_generation)
+            }) {
+                // A shut sink: `EPIPE`, or the message of a split send that
+                // stopped between pieces (`ConnSendState::write_shutdown_refusal`).
+                Some(e)
             } else if driver.tls_table.as_ref().is_some_and(|t| t.has(sink_index)) {
-                Some(libc::EPROTOTYPE)
+                Some(errno(libc::EPROTOTYPE))
             } else {
                 None
             };
@@ -83,12 +86,13 @@ impl ConnCtx {
             }
             refusal
         })
-        .unwrap_or(Some(libc::EPIPE));
+        .unwrap_or_else(|| Some(io::Error::from_raw_os_error(libc::EPIPE)));
+        let installed = refusal.is_none();
         ForwardFuture {
             conn_index: self.conn_index,
             generation: self.generation,
             refused: refusal,
-            direct: refusal.is_none().then_some(DirectForward {
+            direct: installed.then_some(DirectForward {
                 sink_index,
                 sink_generation,
                 len: len as u64,
@@ -207,7 +211,9 @@ impl AsyncSendBuilder {
     /// entries while the slab is over half used. A batch that would take a
     /// send-pool slot (copy parts, any batch on TLS, or one below
     /// `send_zc_threshold`) is rejected with `Other` while a bounded send
-    /// waits on the connection.
+    /// waits on the connection. Any batch, a guard-only one included, is
+    /// rejected with `Other` while a bounded send on the connection is
+    /// between two of its pieces.
     ///
     /// Awaiting the future parks the task until the kernel signals the send,
     /// which returns control to the event loop so completions are reaped and
@@ -289,8 +295,9 @@ pub struct ForwardFuture<'a> {
     generation: u32,
     /// Set when the forward could not be installed at all — a forward already
     /// running (`EBUSY`), a stale source or sink slot (`EPIPE`), or a TLS sink
-    /// (`EPROTOTYPE`). Reported on the first poll; nothing was mutated.
-    refused: Option<i32>,
+    /// (`EPROTOTYPE`), or a shut sink (`EPIPE`, or the message of a split send that
+    /// stopped between pieces). Reported on the first poll; nothing was mutated.
+    refused: Option<io::Error>,
     /// The running forward; `None` once it resolved or if it was refused.
     direct: Option<DirectForward>,
     /// Ties the future to the source and sink the caller borrowed.
@@ -484,11 +491,11 @@ impl Future for ForwardFuture<'_> {
         let me = self.get_mut();
         let Some(direct) = me.direct.as_mut() else {
             // Refused at the call, or polled again after resolving.
-            let errno = me.refused.unwrap_or(libc::EPIPE);
-            return Poll::Ready(Err(ForwardError::new(
-                0,
-                io::Error::from_raw_os_error(errno),
-            )));
+            let e = me
+                .refused
+                .take()
+                .unwrap_or_else(|| io::Error::from_raw_os_error(libc::EPIPE));
+            return Poll::Ready(Err(ForwardError::new(0, e)));
         };
         let poll = direct.poll(me.conn_index, me.generation, cx);
         if poll.is_ready() {
@@ -764,51 +771,55 @@ impl DriverIo for Driver {
         pending(cx)
     }
 
-    fn poll_send_buffer_size(
+    fn poll_sock_opt(
         &mut self,
         conn_index: u32,
         _generation: u32,
+        req: crate::driver_ops::SockOptReq,
         submitted: &mut bool,
         task: u32,
         cx: &Context<'_>,
-    ) -> Poll<io::Result<usize>> {
+    ) -> Poll<io::Result<u64>> {
         let driver = self;
         let state = &mut driver.send_queues[conn_index as usize];
         if *submitted {
-            if let Some(read) = state.send_buf_result.take() {
+            if let Some(read) = state.sockopt_result.take() {
                 *submitted = false;
-                return Poll::Ready(
-                    read.map(|v| v as usize)
-                        .map_err(io::Error::from_raw_os_error),
-                );
+                // A later install, one a dropped future left in flight,
+                // finds nothing requested and only closes its fd.
+                state.sockopt_req = None;
+                return Poll::Ready(read.map_err(io::Error::from_raw_os_error));
             }
-            state.send_buf_task = Some(task);
+            state.sockopt_task = Some(task);
             return pending(cx);
         }
-        state.send_buf_result = None;
-        driver.submit_send_buf_install(conn_index);
+        state.sockopt_result = None;
+        state.sockopt_req = Some(req);
+        driver.submit_sockopt_install(conn_index);
         *submitted = true;
-        driver.send_queues[conn_index as usize].send_buf_task = Some(task);
+        driver.send_queues[conn_index as usize].sockopt_task = Some(task);
         pending(cx)
     }
 
     #[inline]
-    fn send_buffer_size_refused(&mut self, conn_index: u32, generation: u32, submitted: &mut bool) {
+    fn sock_opt_refused(&mut self, conn_index: u32, generation: u32, submitted: &mut bool) {
         if std::mem::take(submitted) && self.connections.generation(conn_index) == generation {
-            self.send_queues[conn_index as usize].send_buf_task = None;
+            self.send_queues[conn_index as usize].sockopt_task = None;
+            self.send_queues[conn_index as usize].sockopt_req = None;
         }
     }
 
-    fn send_buffer_size_dropped(&mut self, conn_index: u32, generation: u32) {
+    fn sock_opt_dropped(&mut self, conn_index: u32, generation: u32) {
         let driver = self;
         if driver.connections.generation(conn_index) == generation {
             let state = &mut driver.send_queues[conn_index as usize];
-            state.send_buf_task = None;
-            state.send_buf_result = None;
+            state.sockopt_task = None;
+            state.sockopt_req = None;
+            state.sockopt_result = None;
             // An install still queued for a full SQ would otherwise
             // be submitted for the next future on the connection.
             driver
-                .pending_send_buf_installs
+                .pending_sockopt_installs
                 .retain(|&entry| entry != (conn_index, generation));
         }
     }

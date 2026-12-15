@@ -1,0 +1,76 @@
+r0-rl72p2base2048-ringline-tls-memory-4194304  zc/req=6.159 b20=6.141 fixed/zc=0.0000 refused=0.146 held=ZeroCopyHeld enomem=0 pools=[]
+                                               run: refused=25262 checked=166775 per check: used=1732 zc=826 copy_run=28 per refusal: used=1855 zc=1024 copy_run=70 reserved=0
+r0-rl72p2base2048-ringline-tls-memory-1048576  zc/req=1.770 b20=1.769 fixed/zc=0.0000 refused=0.017 held=ZeroCopyHeld enomem=0 pools=[]
+                                               run: refused=3310 checked=187933 per check: used=842 zc=729 copy_run=3 per refusal: used=1216 zc=1024 copy_run=41 reserved=0
+r0-rl72p2split2048-ringline-tls-memory-1048576 zc/req=1.798 b20=1.796 fixed/zc=0.0000 refused=0.002 held=ZeroCopyHeld enomem=0 pools=[]
+                                               run: refused=577 checked=190225 per check: used=703 zc=588 copy_run=1 per refusal: used=1335 zc=1024 copy_run=93 reserved=0
+r0-rl72p2split2048-ringline-tls-memory-16777216 zc/req=20.851 b20=20.801 fixed/zc=0.0000 refused=0.290 held=ZeroCopyHeld enomem=0 pools=[]
+                                               run: refused=52918 checked=182307 per check: used=1787 zc=886 copy_run=69 per refusal: used=1937 zc=1013 copy_run=110 reserved=0
+r0-rl72p2split2048-ringline-tls-memory-4194304 zc/req=6.459 b20=6.435 fixed/zc=0.0000 refused=0.101 held=ZeroCopyHeld enomem=0 pools=[]
+                                               run: refused=17752 checked=173172 per check: used=1711 zc=781 copy_run=17 per refusal: used=1863 zc=1024 copy_run=64 reserved=0
+r0-rl72p2base22048-ringline-tls-memory-16777216 zc/req=25.421 b20=25.300 fixed/zc=0.0000 refused=0.122 held=ZeroCopyHeld enomem=0 pools=[]
+                                               run: refused=13451 checked=113655 per check: used=1472 zc=570 copy_run=4 per refusal: used=1623 zc=1024 copy_run=18 reserved=0
+r0-rl72p2base2048-ringline-tls-memory-16777216 zc/req=25.425 b20=25.381 fixed/zc=0.0000 refused=0.122 held=ZeroCopyHeld enomem=0 pools=[]
+                                               run: refused=12973 checked=110836 per check: used=1463 zc=569 copy_run=4 per refusal: used=1620 zc=1024 copy_run=19 reserved=0
+r0-rl72p2split1024-ringline-tls-memory-16777216 zc/req=17.398 b20=17.369 fixed/zc=0.0000 refused=0.418 held=ZeroCopyHeld enomem=0 pools=[]
+                                               run: refused=75984 checked=179881 per check: used=823 zc=447 copy_run=87 per refusal: used=909 zc=501 copy_run=101 reserved=0
+r1-rl72p2base2048-ringline-tls-memory-1048576  zc/req=1.776 b20=1.774 fixed/zc=0.0000 refused=0.015 held=ZeroCopyHeld enomem=0 pools=[]
+                                               run: refused=2818 checked=185963 per check: used=826 zc=712 copy_run=3 per refusal: used=1212 zc=1024 copy_run=37 reserved=0
+r1-rl72p2split1024-ringline-tls-memory-16777216 zc/req=17.467 b20=17.855 fixed/zc=0.0000 refused=0.409 held=ZeroCopyHeld enomem=0 pools=[]
+                                               run: refused=74018 checked=180911 per check: used=824 zc=445 copy_run=84 per refusal: used=917 zc=501 copy_run=97 reserved=0
+r1-rl72p2split2048-ringline-tls-memory-1048576 zc/req=1.797 b20=1.798 fixed/zc=0.0000 refused=0.003 held=ZeroCopyHeld enomem=0 pools=[]
+                                               run: refused=786 checked=184443 per check: used=745 zc=630 copy_run=1 per refusal: used=1311 zc=1024 copy_run=83 reserved=0
+r1-rl72p2base22048-ringline-tls-memory-16777216 zc/req=25.348 b20=25.326 fixed/zc=0.0000 refused=0.118 held=ZeroCopyHeld enomem=0 pools=[]
+                                               run: refused=13191 checked=114789 per check: used=1468 zc=569 copy_run=4 per refusal: used=1627 zc=1024 copy_run=19 reserved=0
+r1-rl72p2split2048-ringline-tls-memory-4194304 zc/req=6.161 b20=6.157 fixed/zc=0.0000 refused=0.145 held=ZeroCopyHeld enomem=0 pools=[]
+                                               run: refused=24816 checked=166869 per check: used=1727 zc=819 copy_run=26 per refusal: used=1851 zc=1024 copy_run=70 reserved=0
+r1-rl72p2base2048-ringline-tls-memory-4194304  zc/req=5.696 b20=5.687 fixed/zc=0.0000 refused=0.211 held=ZeroCopyHeld enomem=0 pools=[]
+                                               run: refused=35746 checked=168059 per check: used=1745 zc=867 copy_run=40 per refusal: used=1841 zc=1024 copy_run=79 reserved=0
+r1-rl72p2split2048-ringline-tls-memory-16777216 zc/req=18.419 b20=18.440 fixed/zc=0.0000 refused=0.382 held=ZeroCopyHeld enomem=0 pools=[]
+                                               run: refused=67187 checked=180508 per check: used=1847 zc=928 copy_run=89 per refusal: used=1930 zc=1014 copy_run=117 reserved=0
+r1-rl72p2base2048-ringline-tls-memory-16777216 zc/req=25.624 b20=25.619 fixed/zc=0.0000 refused=0.119 held=ZeroCopyHeld enomem=0 pools=[]
+                                               run: refused=12975 checked=113130 per check: used=1459 zc=567 copy_run=4 per refusal: used=1622 zc=1024 copy_run=18 reserved=0
+r2-rl72p2base2048-ringline-tls-memory-1048576  zc/req=1.770 b20=1.771 fixed/zc=0.0000 refused=0.016 held=ZeroCopyHeld enomem=0 pools=[]
+                                               run: refused=2897 checked=182437 per check: used=828 zc=716 copy_run=3 per refusal: used=1219 zc=1024 copy_run=42 reserved=0
+r2-rl72p2split2048-ringline-tls-memory-16777216 zc/req=21.077 b20=20.931 fixed/zc=0.0000 refused=0.288 held=ZeroCopyHeld enomem=0 pools=[]
+                                               run: refused=55452 checked=186663 per check: used=1775 zc=887 copy_run=72 per refusal: used=1935 zc=1013 copy_run=115 reserved=0
+r2-rl72p2base2048-ringline-tls-memory-16777216 zc/req=25.397 b20=25.345 fixed/zc=0.0000 refused=0.121 held=ZeroCopyHeld enomem=0 pools=[]
+                                               run: refused=13212 checked=112586 per check: used=1464 zc=568 copy_run=4 per refusal: used=1620 zc=1024 copy_run=19 reserved=0
+r2-rl72p2split2048-ringline-tls-memory-4194304 zc/req=6.583 b20=6.559 fixed/zc=0.0000 refused=0.085 held=ZeroCopyHeld enomem=0 pools=[]
+                                               run: refused=15051 checked=175536 per check: used=1704 zc=764 copy_run=14 per refusal: used=1873 zc=1024 copy_run=59 reserved=0
+r2-rl72p2base2048-ringline-tls-memory-4194304  zc/req=6.354 b20=6.317 fixed/zc=0.0000 refused=0.119 held=ZeroCopyHeld enomem=0 pools=[]
+                                               run: refused=20312 checked=168741 per check: used=1721 zc=799 copy_run=20 per refusal: used=1859 zc=1024 copy_run=65 reserved=0
+r2-rl72p2base22048-ringline-tls-memory-16777216 zc/req=25.751 b20=25.693 fixed/zc=0.0000 refused=0.121 held=ZeroCopyHeld enomem=0 pools=[]
+                                               run: refused=13268 checked=113421 per check: used=1466 zc=571 copy_run=4 per refusal: used=1618 zc=1024 copy_run=18 reserved=0
+r2-rl72p2split1024-ringline-tls-memory-16777216 zc/req=16.269 b20=16.067 fixed/zc=0.0000 refused=0.456 held=ZeroCopyHeld enomem=0 pools=[]
+                                               run: refused=81268 checked=177681 per check: used=854 zc=456 copy_run=85 per refusal: used=919 zc=501 copy_run=98 reserved=0
+r2-rl72p2split2048-ringline-tls-memory-1048576 zc/req=1.789 b20=1.788 fixed/zc=0.0000 refused=0.005 held=ZeroCopyHeld enomem=0 pools=[]
+                                               run: refused=1197 checked=189002 per check: used=759 zc=645 copy_run=1 per refusal: used=1252 zc=1024 copy_run=56 reserved=0
+r3-rl72p2split2048-ringline-tls-memory-4194304 zc/req=6.045 b20=6.014 fixed/zc=0.0000 refused=0.163 held=ZeroCopyHeld enomem=0 pools=[]
+                                               run: refused=27632 checked=172357 per check: used=1734 zc=832 copy_run=29 per refusal: used=1854 zc=1024 copy_run=72 reserved=0
+r3-rl72p2split1024-ringline-tls-memory-16777216 zc/req=17.278 b20=17.114 fixed/zc=0.0000 refused=0.417 held=ZeroCopyHeld enomem=0 pools=[]
+                                               run: refused=68930 checked=165719 per check: used=898 zc=451 copy_run=69 per refusal: used=942 zc=502 copy_run=84 reserved=0
+r3-rl72p2base22048-ringline-tls-memory-16777216 zc/req=25.465 b20=25.502 fixed/zc=0.0000 refused=0.119 held=ZeroCopyHeld enomem=0 pools=[]
+                                               run: refused=12776 checked=110353 per check: used=1466 zc=570 copy_run=4 per refusal: used=1625 zc=1024 copy_run=19 reserved=0
+r3-rl72p2base2048-ringline-tls-memory-4194304  zc/req=6.297 b20=6.279 fixed/zc=0.0000 refused=0.128 held=ZeroCopyHeld enomem=0 pools=[]
+                                               run: refused=21506 checked=170317 per check: used=1721 zc=801 copy_run=21 per refusal: used=1859 zc=1024 copy_run=66 reserved=0
+r3-rl72p2base2048-ringline-tls-memory-16777216 zc/req=25.790 b20=25.699 fixed/zc=0.0000 refused=0.121 held=ZeroCopyHeld enomem=0 pools=[]
+                                               run: refused=13415 checked=113045 per check: used=1468 zc=570 copy_run=4 per refusal: used=1617 zc=1024 copy_run=19 reserved=0
+r3-rl72p2split2048-ringline-tls-memory-16777216 zc/req=20.278 b20=20.142 fixed/zc=0.0000 refused=0.321 held=ZeroCopyHeld enomem=0 pools=[]
+                                               run: refused=60781 checked=188015 per check: used=1807 zc=903 copy_run=78 per refusal: used=1935 zc=1013 copy_run=115 reserved=0
+r3-rl72p2base2048-ringline-tls-memory-1048576  zc/req=1.796 b20=1.798 fixed/zc=0.0000 refused=0.001 held=ZeroCopyHeld enomem=0 pools=[]
+                                               run: refused=542 checked=183770 per check: used=708 zc=593 copy_run=1 per refusal: used=1348 zc=1024 copy_run=102 reserved=0
+r3-rl72p2split2048-ringline-tls-memory-1048576 zc/req=1.798 b20=1.797 fixed/zc=0.0000 refused=0.003 held=ZeroCopyHeld enomem=0 pools=[]
+                                               run: refused=744 checked=185218 per check: used=731 zc=615 copy_run=1 per refusal: used=1316 zc=1024 copy_run=89 reserved=0
+r0-rl72p2base1024-ringline-tls-memory-16777216 zc/req=0.000 b20=n/a fixed/zc=0.0000 refused=0.000 held=ZeroCopyHeld enomem=0 pools=[]
+                                               run: refused=0 checked=0 per check: used=0 zc=0 copy_run=0 per refusal: used=0 zc=0 copy_run=0 reserved=0
+
+rl72p2base1024-ringline-tls-memory-16777216  zc/req 0.00-0.00  refused 0.000-0.000
+rl72p2base2048-ringline-tls-memory-1048576   zc/req 1.77-1.80  refused 0.001-0.017
+rl72p2base2048-ringline-tls-memory-16777216  zc/req 25.40-25.79  refused 0.119-0.122
+rl72p2base2048-ringline-tls-memory-4194304   zc/req 5.70-6.35  refused 0.119-0.211
+rl72p2base22048-ringline-tls-memory-16777216 zc/req 25.35-25.75  refused 0.118-0.122
+rl72p2split1024-ringline-tls-memory-16777216 zc/req 16.27-17.47  refused 0.409-0.456
+rl72p2split2048-ringline-tls-memory-1048576  zc/req 1.79-1.80  refused 0.002-0.005
+rl72p2split2048-ringline-tls-memory-16777216 zc/req 18.42-21.08  refused 0.288-0.382
+rl72p2split2048-ringline-tls-memory-4194304  zc/req 6.04-6.58  refused 0.085-0.163

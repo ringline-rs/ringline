@@ -476,7 +476,7 @@ mod tests {
     /// check and fails quinn-proto's Initial suite lookup.
     #[test]
     fn no_initial_suite_is_refused() {
-        let mut provider = rustls::crypto::ring::default_provider();
+        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
         provider
             .cipher_suites
             .retain(|s| s.suite() == rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256);

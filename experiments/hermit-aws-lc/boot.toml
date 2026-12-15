@@ -1,0 +1,93 @@
+# RINGLINE-80 Q3: boot the Hermit probe image (rustls + aws-lc-rs) built by
+# build.toml and run TLS 1.3 handshakes against it from the host: the Linux
+# probe client (rustls + aws-lc-rs), then openssl s_client limited to
+# X25519MLKEM768, then the probe client again. The image first runs an
+# in-memory handshake and prints "probe: selftest PASS", then serves the three
+# connections and exits, which powers the guest off.
+#
+# Stage on the context (from build.toml's out.tgz):
+#   IMAGE  (out/probe-<arm>, renamed with the build's sha), CLIENT (out/probe-linux),
+#   CA     (out/ca.pem), all with unique names.
+# SUBNET_B64 is the base64 of the rack's data-subnet script, which is not in this repository.
+# Run: systemslab submit experiments/hermit-aws-lc/boot.toml --context <ctx> \
+#   -p IMAGE=... -p CLIENT=... -p CA=... \
+#   -p SUBNET_B64=$(base64 < ~/workspace/brayniac/infra/host-setup/data-subnet | tr -d '\n')
+
+name = "ringline-80 hermit aws-lc boot"
+
+[params]
+IMAGE = ""
+CLIENT = ""
+CA = ""
+SUBNET_B64 = ""
+
+[[jobs]]
+name = "boot"
+tags = ["host:hv03"]
+
+[[jobs.steps]]
+uses = "systemslab/download-artifact"
+label = "fetch the Hermit image"
+name = "${IMAGE}"
+path = "app"
+
+[[jobs.steps]]
+uses = "systemslab/download-artifact"
+label = "fetch the Linux client"
+name = "${CLIENT}"
+path = "client"
+
+[[jobs.steps]]
+uses = "systemslab/download-artifact"
+label = "fetch the CA"
+name = "${CA}"
+path = "ca.pem"
+
+[[jobs.steps]]
+uses = "shell"
+label = "boot and handshake"
+[jobs.steps.with]
+run = '''
+set +e
+curl -sSfL -o loader https://github.com/hermit-os/loader/releases/download/v0.5.8/hermit-loader-x86_64-multiboot
+echo "5c4eb249b05be20c77a333f7ffb73010166dadf8490499825ad02871f2565576  loader" | sha256sum -c - || exit 1
+chmod +x client
+sha256sum loader app client ca.pem
+uname -r; openssl version
+NET=$(echo "${SUBNET_B64}" | base64 -d | bash)
+[ -n "$NET" ] || { echo "SUBNET_B64 is empty"; exit 1; }
+S=$NET.31
+sudo ip addr add $NET.2/24 dev br0 2>/dev/null || true
+mkdir -p boot results
+cp loader app boot/
+( cd boot && printf '{"shape":"auto.c","slots":1,"memory_gib":2,"ports":0,"kernel":"loader","initrd":"app","cmdline":"ip=%s/24 -- 3","timeout":600}' "$S" \
+    | /usr/bin/systemslab-actions/anvil-boot > boot.log 2>&1; echo $? > boot.rc ) &
+bootpid=$!
+ok=
+for i in $(seq 1 300); do
+  ./client client $S:4433 > results/client-1.txt 2>&1 && { ok=1; break; }
+  [ -e boot/boot.rc ] && break
+  sleep 1
+done
+echo "client-1 ok=${ok:-no} after ${i}s"; cat results/client-1.txt
+if [ -n "$ok" ]; then
+  echo "hello from openssl" | timeout 20 openssl s_client -connect $S:4433 -servername probe.test -tls1_3 \
+      -groups X25519MLKEM768 -CAfile ca.pem -verify_return_error -brief > results/openssl.txt 2>&1
+  echo "openssl rc=$?"; cat results/openssl.txt
+  ./client client $S:4433 > results/client-2.txt 2>&1
+  echo "client-2 rc=$?"; cat results/client-2.txt
+fi
+for i in $(seq 1 120); do [ -e boot/boot.rc ] && break; sleep 1; done
+wait $bootpid
+echo "anvil-boot rc=$(cat boot/boot.rc)"
+sed 's/\x1b\[[0-9;]*m//g' boot/console.log > results/console.log 2>/dev/null
+grep -a -E 'probe:|panicked|error|ERROR' results/console.log | head -60
+sudo ip addr del $NET.2/24 dev br0 2>/dev/null || true
+tar czf results.tgz results boot/boot.log
+exit 0
+'''
+
+[[jobs.steps]]
+uses = "systemslab/upload-artifact"
+label = "upload results"
+path = "results.tgz"

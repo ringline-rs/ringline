@@ -62,6 +62,14 @@ between the pre-check and the submission.
 This is a refactor of existing code, not new logic: both `send_bounded`
 implementations already compute exactly this, inline.
 
+Note (2026-12-10, RINGLINE-72): an oversize bounded send is no longer
+refused. A send whose cost is more than the pool, or more than both a
+quarter of it and 32 slots, is admitted in pieces, and `bounded_send_slots`
+is called per piece; see "Large messages" on `BackpressuredSend` and
+`docs/journal/2026-12-tls-16mib-admission.md`. `InvalidInput` remains for a
+pool too small for one piece, a TLS slot too small for a whole record, and
+a split message longer than `u32::MAX` bytes.
+
 ## The future
 
 Lazy by construction (departure 6's spirit): building it touches no runtime

@@ -805,10 +805,10 @@ impl Ring {
         Ok(())
     }
 
-    /// A real fd for the connection's socket, for `send_buffer_size`. The
-    /// completion closes it.
-    pub fn submit_send_buf_install(&mut self, conn_index: u32, generation: u32) -> io::Result<()> {
-        let ud = UserData::encode(OpTag::SendBufInstall, conn_index, generation);
+    /// A real fd for the connection's socket, for a `SockOptFuture`
+    /// (`send_buffer_size`, `set_max_pacing_rate`). The completion closes it.
+    pub fn submit_sockopt_install(&mut self, conn_index: u32, generation: u32) -> io::Result<()> {
+        let ud = UserData::encode(OpTag::SockOptInstall, conn_index, generation);
         let entry = Sqe::new(Op::FixedFdInstall { index: conn_index }, ud.raw());
         unsafe {
             self.push_sqe(&entry)?;

@@ -35,10 +35,10 @@ it (2026-11-01). With aws-lc-rs, the TLS 1.3 AES-GCM encrypter seals a
 single-slice payload with `seal_out_of_place_scatter` from the caller's
 memory into the destination; aws-lc-rs in FIPS mode keeps the copy, because
 whether the FIPS security policy covers the out-of-place seal has not been
-checked. Decision 3 is unchanged: ringline's builders use ring, so the
-out-of-place seal applies only to a configuration built on the aws-lc-rs
-provider, with ringline-tls's `aws_lc_rs` feature, and passed through the
-escape hatches. On the rig, against ringline-tls 0.1.1 with aws-lc-rs, at a
+checked. Since RINGLINE-73 (2026-12-10, decision 3 below) ringline's
+builders use aws-lc-rs on every target except Hermit, so the out-of-place
+seal applies to the builders' configurations; until then it applied only to
+a configuration passed through the escape hatches. On the rig, against ringline-tls 0.1.1 with aws-lc-rs, at a
 fixed request rate (56,000 requests/s at 64 KiB values, 3,600/s at 1 MiB)
 with four measurements of each build, it lowered server user CPU per
 operation 14.2% at 64 KiB and 16.2% at 1 MiB, and user plus system plus
@@ -187,8 +187,9 @@ the fork keeps.
 - The quinn fork depends on `rustls = { package = "ringline-tls" }`. Its
   `rustls::` paths stay as they are, and a binary has one TLS stack for TCP
   and QUIC.
-- ringline enables only quinn-proto's `rustls-ring` feature, with default
-  features off (workspace `Cargo.toml:63`).
+- ringline-quic enables quinn-proto's `rustls-aws-lc-rs` feature, or
+  `rustls-ring` on Hermit, with default features off (`ringline-quic/Cargo.toml`;
+  `rustls-ring` everywhere before RINGLINE-73).
   - The fork keeps `aws-lc-rs`, `qlog` and `arbitrary` optional.
   - It removes the `platform-verifier` feature: `rustls-platform-verifier`
     implements upstream rustls's traits, and quinn-proto's use of it
@@ -199,7 +200,8 @@ the fork keeps.
   - `rustls-pki-types`. Callers load certificates and keys with it, so
     certificate loading keeps working with the rest of the ecosystem.
   - `rustls-webpki`, for certificate path validation. No change is planned.
-  - `ring`, and `aws-lc-rs` if adopted.
+  - `aws-lc-rs`, and `ring` on Hermit (`ring` on every target before
+    RINGLINE-73).
 
   Advisories against these keep reaching users through `cargo audit` as they
   do today.
@@ -311,7 +313,9 @@ TCP, step 1:
   (`config.rs:515`) changes to name the builder method.
 - Build errors are `#[non_exhaustive]` enums that hold no rustls type, so
   they follow `ringline-tls-config`'s semver.
-- The builders select the ring provider explicitly.
+- The builders select their provider explicitly: aws-lc-rs, or ring on
+  Hermit (`provider` in `ringline-tls-config/src/lib.rs`; ring on every
+  target before RINGLINE-73).
   `ServerConfig::builder()`, `ClientConfig::builder()`,
   `WebPkiClientVerifier::builder` and `WebPkiServerVerifier::builder` panic
   when no process default provider is installed and rustls's features do
@@ -848,6 +852,13 @@ Owner, 2026-10-27:
    to 0.24 waits for its release. Updates within the line are automated (see
    "Automated updates").
 3. The crypto provider stays ring until patches 1 and 2 are measured.
+   Replaced on 2026-12-10 (owner, RINGLINE-73): ring has no post-quantum key
+   exchange, and that is reason enough to remove it from every non-Hermit
+   build. The builders use aws-lc-rs with `prefer-post-quantum`, offering
+   `X25519MLKEM768` first. Hermit keeps ring, behind
+   `cfg(target_os = "hermit")`, because aws-lc-sys does not build there; the
+   long-term Hermit choice is open
+   (`docs/journal/2026-12-aws-lc-rs-provider.md`).
 4. The escape hatches stay. ringline's builders are the configuration API
    users are expected to use, and the escape hatches cover everything else.
 5. The forks live in their own repositories under `ringline-rs` (see

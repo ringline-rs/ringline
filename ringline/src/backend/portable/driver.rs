@@ -47,7 +47,7 @@ pub(crate) const UD_SHUTDOWN: u8 = 6;
 pub(crate) const UD_CONNECT: u8 = 7;
 /// See [`UD_RECV`]: a UDP socket's `RecvFrom`.
 pub(crate) const UD_UDP_RECV: u8 = 8;
-/// See [`UD_RECV`]: the `SockOpt` of a `send_buffer_size` future.
+/// See [`UD_RECV`]: the `SockOpt` or `SetSockOpt` of a `SockOptFuture`.
 pub(crate) const UD_SOCKOPT: u8 = 9;
 /// See [`UD_RECV`]: a `Read` or `Write` on a file the backend runs
 /// operations on.
@@ -76,6 +76,11 @@ pub(crate) use crate::backend::CLOSE_DRAIN_BYTES;
 /// it gets this long; a peer that sent nothing holds the descriptor, not the
 /// connection's slot, for this long.
 pub(crate) const CLOSE_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// A forward that `Driver::forward_take_accumulated` ended because the sink
+/// refused its bytes; the error is in `forward_done` for the future.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ForwardRefused;
 
 /// A closed TLS connection's descriptor, held after its slot was released
 /// until one receive into `Driver::close_drain_buf` has read what the peer
@@ -575,12 +580,15 @@ pub(crate) struct UdpSocketState {
     logged_at: Option<std::time::Instant>,
 }
 
-/// The state of a connection's `send_buffer_size` read
-/// ([`UD_SOCKOPT`]): the `SockOpt` in flight for `generation`, the task to
-/// wake with its result, and the result until that task takes it.
+/// The state of a connection's `SockOptFuture` (`send_buffer_size`,
+/// `set_max_pacing_rate`; [`UD_SOCKOPT`]): the `SockOpt` or `SetSockOpt` in
+/// flight for `generation`, the task to wake with its result, and the
+/// result until that task takes it.
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct SendBufRead {
+pub(crate) struct SockOptState {
     pub(crate) generation: u32,
+    /// The request in flight, or the last one.
+    pub(crate) req: crate::driver_ops::SockOptReq,
     pub(crate) in_flight: bool,
     pub(crate) task: Option<u32>,
     pub(crate) result: Option<i32>,
@@ -626,8 +634,8 @@ pub(crate) struct Driver {
     /// and, where it runs their operations (`Caps::FILE_OPS`), a duplicate
     /// of each opened file's descriptor.
     pub(crate) backend: PortableBackend,
-    /// Per connection: its `send_buffer_size` read.
-    pub(crate) send_buf_reads: Vec<SendBufRead>,
+    /// Per connection: its `SockOptFuture` operation.
+    pub(crate) sock_opts: Vec<SockOptState>,
     /// Per connection: its stream's state on the backend.
     pub(crate) backend_conns: Vec<BackendConn>,
     /// `Recv` operations in flight, indexed by the slot their `user_data`
@@ -1388,7 +1396,7 @@ impl Driver {
             connect_slots_free: Vec::new(),
             backend,
             backend_conns: (0..max_conn).map(|_| BackendConn::default()).collect(),
-            send_buf_reads: vec![SendBufRead::default(); max_conn],
+            sock_opts: vec![SockOptState::default(); max_conn],
             recv_slots: Vec::new(),
             recv_slots_free: Vec::new(),
             recv_idle: Vec::new(),
@@ -1911,6 +1919,16 @@ impl Driver {
     /// completed. Marking `Closing` here makes the call idempotent.
     pub(crate) fn close_connection(&mut self, conn_index: u32) {
         let idx = conn_index as usize;
+        // A split bounded send between pieces: shut the write half first, so
+        // no close_notify follows the queued prefix of its message
+        // (`ConnSendState::truncate_split_open`).
+        let generation = self.connections.generation(conn_index);
+        if self.send_queues[idx].truncate_split_open(generation) {
+            crate::driver_ops::DriverOps::shutdown_write(
+                &mut self.make_ctx(),
+                crate::handler::ConnId::new(conn_index, generation),
+            );
+        }
 
         let established = if let Some(conn) = self.connections.get_mut(conn_index) {
             if conn.close_requested() {
@@ -2330,30 +2348,42 @@ impl Driver {
         }
     }
 
-    /// Queue forwarded bytes on the sink. Returns false if the sink is gone,
-    /// its slot was recycled, it was aborted, its write half is shut down or
-    /// a close was requested on it (a failed write requests one without
-    /// setting `aborted`), which fails the forward.
-    pub(crate) fn forward_push(&mut self, source: u32, data: &[u8]) -> bool {
+    /// Queue forwarded bytes on the sink. Refused, which fails the forward,
+    /// if the sink is gone, its slot was recycled, it was aborted or a close
+    /// was requested on it (a failed write requests one without setting
+    /// `aborted`), all `EPIPE`; if its write half is shut down, with the
+    /// refusal a send gets there (`write_shutdown_refusal`, which names a
+    /// split send that stopped between pieces); or if a split bounded send on it is between
+    /// pieces (`split_refusal`), since the chunk would land between them.
+    pub(crate) fn forward_push(&mut self, source: u32, data: &[u8]) -> Result<(), io::Error> {
+        let epipe = || io::Error::from_raw_os_error(libc::EPIPE);
         let Some(st) = self.forward_conn[source as usize].as_ref() else {
-            return false;
+            return Err(epipe());
         };
         let (sink, sink_gen) = (st.sink_index, st.sink_generation);
         if self.connections.generation(sink) != sink_gen
             || !self.has_stream(sink as usize)
             || self.send_queues[sink as usize].aborted
-            || self
-                .connections
-                .get(sink)
-                .is_none_or(|c| c.close_requested() || c.write != WriteHalf::Open)
         {
-            return false;
+            return Err(epipe());
+        }
+        let Some(c) = self.connections.get(sink) else {
+            return Err(epipe());
+        };
+        if let Some(e) = self.send_queues[sink as usize].write_shutdown_refusal(c.write, sink_gen) {
+            return Err(e);
+        }
+        if c.close_requested() {
+            return Err(epipe());
+        }
+        if let Some(e) = self.send_queues[sink as usize].split_refusal(sink_gen) {
+            return Err(e);
         }
         self.queue_send(sink as usize, PendingSend::plain(data.to_vec()));
         if let Some(st) = self.forward_conn[source as usize].as_mut() {
             st.forwarded += data.len() as u64;
         }
-        true
+        Ok(())
     }
 
     /// Move what the accumulator is holding into a running forward, up to its
@@ -2368,7 +2398,10 @@ impl Driver {
     ///
     /// Returns the settled result if the forward ended here, so the caller can
     /// wake the waiting task.
-    pub(crate) fn forward_take_accumulated(&mut self, source: u32) -> Option<Result<u64, i32>> {
+    pub(crate) fn forward_take_accumulated(
+        &mut self,
+        source: u32,
+    ) -> Option<Result<u64, ForwardRefused>> {
         let st = self.forward_conn[source as usize].as_ref()?;
         let remaining = st.len.saturating_sub(st.forwarded) as usize;
         let available = self.accumulators.data(source).len().min(remaining);
@@ -2376,9 +2409,9 @@ impl Driver {
             let head = self.accumulators.data(source)[..available].to_vec();
             // A refused push leaves the bytes in the accumulator, for
             // whoever reads the connection next.
-            if !self.forward_push(source, &head) {
-                self.finish_forward(source, Some(io::Error::from_raw_os_error(libc::EPIPE)));
-                return Some(Err(libc::EPIPE));
+            if let Err(e) = self.forward_push(source, &head) {
+                self.finish_forward(source, Some(e));
+                return Some(Err(ForwardRefused));
             }
             self.accumulators.consume(source, available);
         }
@@ -3370,7 +3403,7 @@ pub(crate) mod tests {
         assert!(driver.abort(sink));
         assert_eq!(
             driver.forward_take_accumulated(source),
-            Some(Err(libc::EPIPE))
+            Some(Err(ForwardRefused))
         );
         assert_eq!(driver.accumulators.data(source), b"hello");
     }
