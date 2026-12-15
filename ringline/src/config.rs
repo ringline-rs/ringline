@@ -1712,7 +1712,8 @@ impl ConfigBuilder {
     /// guards in more than one region uses plain iovecs, as does a send on a
     /// Unix-domain connection. A fixed send that the kernel returns short or
     /// refuses with `EAGAIN` is resent from plain iovecs.
-    /// The mio backend ignores this setting.
+    /// The mio backend ignores this setting outside a
+    /// `ringline_uring_backend` build.
     pub fn fixed_buffer_sends(mut self, enabled: bool) -> Self {
         self.config.fixed_buffer_sends = enabled;
         self

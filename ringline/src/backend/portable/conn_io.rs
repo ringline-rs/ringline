@@ -172,7 +172,7 @@ impl AsyncSendBuilder {
             if !guards.is_empty() {
                 let classified = {
                     let ctx = send_ctx(driver, executor, conn_index);
-                    ctx.classify_fixed_guards_vec(conn_index, &guards)?
+                    ctx.classify_fixed_guards_vec(conn_index, &guards, has_copy)?
                 };
                 if let Some((region, slices, total)) = classified {
                     let id = executor.register_send(conn_index);
@@ -189,8 +189,10 @@ impl AsyncSendBuilder {
                         id,
                     ));
                 }
-                for guard in &guards {
-                    buf.extend_from_slice(guard.as_bytes());
+                if !has_copy {
+                    for guard in &guards {
+                        buf.extend_from_slice(guard.as_bytes());
+                    }
                 }
             }
             let id = executor.register_send(conn_index);
@@ -319,7 +321,9 @@ impl<'a> MioSendBuilder<'a> {
         #[cfg(uring_engine_only)]
         if !data.is_empty() {
             if !*self.has_copy {
-                for guard in self.guards.drain(..) {
+                // Copy prior guards in order while keeping them in `self.guards`
+                // so `build()` still validates any registered-region guards.
+                for guard in self.guards.iter() {
                     self.buf.extend_from_slice(guard.as_bytes());
                 }
                 *self.has_copy = true;
@@ -336,12 +340,18 @@ impl<'a> MioSendBuilder<'a> {
     /// all parts are guards in one registered region).
     pub fn guard(self, guard: crate::guard::GuardBox) -> Self {
         #[cfg(uring_engine_only)]
-        if !*self.has_copy {
+        {
+            if *self.has_copy {
+                self.buf.extend_from_slice(guard.as_bytes());
+            }
             self.guards.push(guard);
             return self;
         }
-        self.buf.extend_from_slice(guard.as_bytes());
-        self
+        #[cfg(not(uring_engine_only))]
+        {
+            self.buf.extend_from_slice(guard.as_bytes());
+            self
+        }
     }
 
     /// Submit the accumulated send: `build` sends it once the closure

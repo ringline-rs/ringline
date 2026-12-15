@@ -491,13 +491,14 @@ impl<'a> DriverCtx<'a> {
     }
 
     /// As [`classify_fixed_guards_parts`](Self::classify_fixed_guards_parts),
-    /// for a slice of guards built through `MioSendBuilder` with no copy parts.
+    /// for a slice of guards built through `MioSendBuilder`.
     #[cfg(uring_engine_only)]
     #[allow(clippy::type_complexity)]
     pub(crate) fn classify_fixed_guards_vec(
         &self,
         conn_index: u32,
         guards: &[crate::guard::GuardBox],
+        has_copy: bool,
     ) -> io::Result<
         Option<(
             crate::buffer::fixed::RegionId,
@@ -510,7 +511,7 @@ impl<'a> DriverCtx<'a> {
         if tls {
             return Ok(None);
         }
-        self.classify_fixed_guards_iter(guards.iter(), false)
+        self.classify_fixed_guards_iter(guards.iter(), has_copy)
     }
 
     #[cfg(uring_engine_only)]
@@ -712,16 +713,15 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
     }
 
     /// Every batch is gathered into one copy, except on `UringBackend`, where
-    /// plaintext guard-only batches from one registered region go out as
-    /// fixed-buffer sends.
+    /// plaintext batches validate registered-region guards and send guard-only
+    /// batches from one registered region as fixed-buffer sends when enabled.
     #[inline]
     fn batch_zero_copy(&self, conn_index: u32) -> bool {
         #[cfg(uring_engine_only)]
         {
-            use crate::backend::completion_backend::{Caps, CompletionBackend as _};
             let tls =
                 !self.core.tls_table.is_null() && unsafe { (*self.core.tls_table).has(conn_index) };
-            !tls && self.backend.caps().contains(Caps::FIXED_BUFFER_SENDS)
+            !tls
         }
         #[cfg(not(uring_engine_only))]
         {

@@ -5,8 +5,11 @@
 //! It submits through the io_uring driver's [`Ring`] and engine, so the ring
 //! is set up the same way: `SINGLE_ISSUER`, `DEFER_TASKRUN` and
 //! `COOP_TASKRUN` (or `SQPOLL`), and `TASKRUN_FLAG` under `defer_recv_arm`
-//! without SQPOLL (`engine/uring.rs`). Every opcode it uses is in Linux 6.0
-//! or earlier, below the 6.8 floor that launch checks, so it probes none.
+//! without SQPOLL (`engine/uring.rs`). Its core opcodes are in Linux 6.0 or
+//! earlier, below the 6.8 floor that launch checks; `SendFixed` and
+//! `SendVFixed` use `IORING_OP_SEND_ZC` (6.0) and `IORING_OP_SENDMSG_ZC` (6.1;
+//! `IORING_RECVSEND_FIXED_BUF` from 6.15), gated by the fixed-buffer send
+//! probe (`backend/uring/fixed_send.rs`).
 //!
 //! Each registered descriptor gets a slot in the ring's fixed file table
 //! when the table has room, and is used through its raw descriptor
@@ -223,8 +226,6 @@ struct OpEntry {
     room: Room,
     /// SQEs of this operation whose final completion has not arrived.
     sqes: u32,
-    /// Registered buffer slot this operation holds in `region_in_flight`.
-    region: Option<u16>,
     /// The final completion has been posted.
     finished: bool,
 }
@@ -261,8 +262,6 @@ pub(crate) struct UringBackend {
     table: u32,
     /// Sparse fixed-buffer table registered on `ring`.
     fixed_buffers: FixedBufferRegistry,
-    /// In-flight operations referencing each registered-buffer slot.
-    region_in_flight: Vec<u32>,
     /// `Config::fixed_buffer_sends`.
     fixed_buffer_sends: bool,
     #[cfg(test)]
@@ -315,7 +314,6 @@ impl UringBackend {
         let fixed_buffers =
             FixedBufferRegistry::new(&config.registered_regions, config.max_registered_regions);
         ring.register_buffers(&fixed_buffers).map_err(to_io)?;
-        let region_in_flight = vec![0u32; fixed_buffers.iovecs().len()];
         // SAFETY: a new eventfd, owned by the `OwnedFd` below.
         let efd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
         if efd < 0 {
@@ -341,7 +339,6 @@ impl UringBackend {
             limits: *limits,
             table,
             fixed_buffers,
-            region_in_flight,
             fixed_buffer_sends: config.fixed_buffer_sends,
             #[cfg(test)]
             probe_override: None,
@@ -406,16 +403,11 @@ impl UringBackend {
         r
     }
 
-    /// Unregister slot `slot` from this worker's fixed-buffer table. Refuses
-    /// with `EBUSY` while an operation referencing `slot` is still in flight.
+    /// Clear the table entry, then the kernel slot. Returns `InvalidInput` if
+    /// the slot is already empty. Matches `backend/uring`: the kernel keeps a
+    /// reference to the old mapped buffer for any already-submitted SQE, and
+    /// later submissions naming the cleared slot are refused.
     pub(crate) fn unregister_region(&mut self, slot: u16) -> io::Result<()> {
-        if self
-            .region_in_flight
-            .get(slot as usize)
-            .is_some_and(|&n| n > 0)
-        {
-            return Err(io::Error::from_raw_os_error(libc::EBUSY));
-        }
         self.fixed_buffers
             .clear_slot(slot)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
@@ -423,8 +415,9 @@ impl UringBackend {
             iov_base: std::ptr::null_mut(),
             iov_len: 0,
         };
-        // SAFETY: `region_in_flight[slot] == 0`, so no SQE references this
-        // slot; clearing a slot references no user memory.
+        // SAFETY: clearing a slot does not reference any user memory; the
+        // caller of `Runtime::unregister_region` guarantees the backing memory
+        // stays valid until any in-flight operations complete.
         unsafe { self.ring.register_buffers_update_one(slot, empty) }
     }
 
@@ -475,11 +468,6 @@ impl UringBackend {
                 Kind::Send(st) if st.notif_pending > 0 || st.zc_in_flight
             )
         })
-    }
-
-    fn bind_region(&mut self, index: u32, slot: u16) {
-        self.ops[index as usize].region = Some(slot);
-        self.region_in_flight[slot as usize] += 1;
     }
 
     /// Read and clear the pending error (`SO_ERROR`) of the socket `fd`.
@@ -577,7 +565,6 @@ impl UringBackend {
                     kind: Kind::File,
                     room: Room::None,
                     sqes: 0,
-                    region: None,
                     finished: true,
                 });
                 (self.ops.len() - 1) as u32
@@ -590,7 +577,6 @@ impl UringBackend {
         e.kind = kind;
         e.room = Room::None;
         e.sqes = 0;
-        e.region = None;
         e.finished = false;
         self.slots[slot].ops.push(index);
         index
@@ -664,9 +650,6 @@ impl UringBackend {
     fn maybe_free(&mut self, index: u32) {
         let e = &mut self.ops[index as usize];
         if e.finished && e.sqes == 0 {
-            if let Some(region_slot) = e.region.take() {
-                self.region_in_flight[region_slot as usize] -= 1;
-            }
             e.kind = Kind::File;
             self.free_ops.push(index);
         }
@@ -1525,7 +1508,7 @@ impl CompletionBackend for UringBackend {
                 region,
                 ..
             } if file => {
-                let (sqe_op, region_slot) = if region != RegionId::UNREGISTERED {
+                let sqe_op = if region != RegionId::UNREGISTERED {
                     if self
                         .fixed_buffers
                         .validate_region_ptr(region, buf, len)
@@ -1534,31 +1517,22 @@ impl CompletionBackend for UringBackend {
                         self.complete_now(user_data, -libc::EINVAL);
                         return Ok(());
                     }
-                    (
-                        sqe::Op::ReadFixed {
-                            fd,
-                            buf,
-                            len,
-                            offset,
-                            buf_index: region.0,
-                        },
-                        Some(region.0),
-                    )
+                    sqe::Op::ReadFixed {
+                        fd,
+                        buf,
+                        len,
+                        offset,
+                        buf_index: region.0,
+                    }
                 } else {
-                    (
-                        sqe::Op::Read {
-                            fd,
-                            buf,
-                            len,
-                            offset,
-                        },
-                        None,
-                    )
+                    sqe::Op::Read {
+                        fd,
+                        buf,
+                        len,
+                        offset,
+                    }
                 };
                 let index = self.new_op(user_data, slot, Kind::File);
-                if let Some(r) = region_slot {
-                    self.bind_region(index, r);
-                }
                 // SAFETY: the driver keeps `buf` valid until the completion.
                 unsafe { self.push_op(index, TAG_MAIN, sqe_op) };
             }
@@ -1569,7 +1543,7 @@ impl CompletionBackend for UringBackend {
                 region,
                 ..
             } if file => {
-                let (sqe_op, region_slot) = if region != RegionId::UNREGISTERED {
+                let sqe_op = if region != RegionId::UNREGISTERED {
                     if self
                         .fixed_buffers
                         .validate_region_ptr(region, buf, len)
@@ -1578,31 +1552,22 @@ impl CompletionBackend for UringBackend {
                         self.complete_now(user_data, -libc::EINVAL);
                         return Ok(());
                     }
-                    (
-                        sqe::Op::WriteFixed {
-                            fd,
-                            buf,
-                            len,
-                            offset,
-                            buf_index: region.0,
-                        },
-                        Some(region.0),
-                    )
+                    sqe::Op::WriteFixed {
+                        fd,
+                        buf,
+                        len,
+                        offset,
+                        buf_index: region.0,
+                    }
                 } else {
-                    (
-                        sqe::Op::Write {
-                            fd,
-                            buf,
-                            len,
-                            offset,
-                        },
-                        None,
-                    )
+                    sqe::Op::Write {
+                        fd,
+                        buf,
+                        len,
+                        offset,
+                    }
                 };
                 let index = self.new_op(user_data, slot, Kind::File);
-                if let Some(r) = region_slot {
-                    self.bind_region(index, r);
-                }
                 // SAFETY: as for `Read`.
                 unsafe { self.push_op(index, TAG_MAIN, sqe_op) };
             }
@@ -1819,9 +1784,6 @@ impl UringBackend {
             done_result: None,
         });
         let index = self.new_op(user_data, slot, Kind::Send(st));
-        if let Some(r) = region {
-            self.bind_region(index, r);
-        }
         self.start_send(index);
     }
 }
@@ -2138,7 +2100,7 @@ mod tests {
     }
 
     #[test]
-    fn unregister_region_while_a_send_is_in_flight_is_refused_until_it_completes() {
+    fn unregister_region_while_a_send_is_in_flight_delivers_it_and_refuses_later_sends() {
         use crate::backend::completion_backend::contract::{Harness, fill_send_buffer};
         let mut h = LoopbackHarness::with_setup(UringBackend::setup);
         let mut b = h.setup();
@@ -2177,27 +2139,11 @@ mod tests {
             "send finished before peer drained: {out:?}"
         );
 
-        let err = b
-            .unregister_region(0)
-            .expect_err("unregister while send is in flight must fail");
-        assert_eq!(err.raw_os_error(), Some(libc::EBUSY), "{err}");
-
-        // Drain the peer so the send finishes and its notification lands.
-        let mut got = Vec::new();
-        let end = Instant::now() + Duration::from_secs(10);
-        let total = filled + buf.len();
-        while got.len() < total {
-            assert!(Instant::now() < end, "peer read timed out");
-            h.peer_read(&mut b, &mut peer, &mut got);
-            b.poll(&mut out).expect("poll");
-        }
-        let c = wait_final(&mut b, 1, &mut out);
-        assert_eq!(c.result, buf.len() as i32);
-        assert_eq!(&got[filled..], buf);
-
+        // Unregistering while the send is in flight clears the slot in the
+        // table and ring; the kernel keeps the old mapped buffer alive for the
+        // already-submitted SQE, while a later send naming the slot is refused.
         b.unregister_region(0)
-            .expect("unregister succeeds once in-flight send finishes");
-        // A later send naming the cleared slot fails with EFAULT.
+            .expect("unregister clears slot while send is in flight");
         unsafe {
             b.submit(
                 Op::SendFixed {
@@ -2212,6 +2158,24 @@ mod tests {
         }
         let c2 = wait_final(&mut b, 2, &mut out);
         assert_eq!(c2.result, -libc::EFAULT);
+
+        // Drain the peer so the already-in-flight send finishes and its
+        // notification lands with all bytes intact.
+        let mut got = Vec::new();
+        let end = Instant::now() + Duration::from_secs(10);
+        let total = filled + buf.len();
+        while got.len() < total {
+            assert!(Instant::now() < end, "peer read timed out");
+            h.peer_read(&mut b, &mut peer, &mut got);
+            b.poll(&mut out).expect("poll");
+        }
+        let c = wait_final(&mut b, 1, &mut out);
+        assert_eq!(c.result, buf.len() as i32);
+        assert_eq!(&got[filled..], buf);
+
+        // The cleared slot can be registered again.
+        b.register_region(0, &region)
+            .expect("re-register cleared slot");
         assert_eq!(
             b.drain(&mut out, Instant::now() + Duration::from_secs(5))
                 .expect("drain"),
@@ -2328,7 +2292,7 @@ mod tests {
             b.poll(&mut out).unwrap();
         }
 
-        // 4. Unix-domain stream socket -> always plain Send even with probe enabled.
+        // 4. Multi-guard on base-page region with multi=true -> SendMsgZcFixed.
         let all = fixed_send::Modes {
             single: true,
             multi: true,
@@ -2337,6 +2301,55 @@ mod tests {
             huge: all,
             base: all,
         });
+        let (fd_multi, mut peer_multi) = h.stream(&mut b);
+        let mut got_multi = Vec::new();
+        unsafe {
+            b.submit(
+                Op::SendVFixed {
+                    fd: fd_multi,
+                    iov: iov.as_ptr(),
+                    iovcnt: 2,
+                    region: RegionId(0),
+                },
+                4,
+            )
+            .unwrap();
+        }
+        assert!(
+            matches!(
+                b.last_pushed_op,
+                Some(sqe::Op::SendMsgZcFixed { buf_index: 0, .. })
+            ),
+            "expected SendMsgZcFixed, got {:?}",
+            b.last_pushed_op
+        );
+        let c_multi = loop {
+            if let Some(pos) = out
+                .iter()
+                .position(|c| c.user_data == 4 && c.flags & F_PROGRESS == 0)
+            {
+                break out.remove(pos);
+            }
+            h.peer_read(&mut b, &mut peer_multi, &mut got_multi);
+            b.poll(&mut out).unwrap();
+        };
+        if fixed_send::probe_once().base.multi {
+            assert_eq!(c_multi.result, 1024);
+            while got_multi.len() < 1024 {
+                h.peer_read(&mut b, &mut peer_multi, &mut got_multi);
+            }
+            assert_eq!(&got_multi[..], &base_buf[..1024]);
+        } else {
+            // Kernels before Linux 6.15 lack IORING_RECVSEND_FIXED_BUF on
+            // SENDMSG_ZC and reject the forced submission with EINVAL.
+            assert!(
+                c_multi.result == 1024 || c_multi.result == -libc::EINVAL,
+                "unexpected SendMsgZcFixed result: {}",
+                c_multi.result
+            );
+        }
+
+        // 5. Unix-domain stream socket -> always plain Send even with probe enabled.
         let mut pair = [0i32; 2];
         assert_eq!(
             unsafe {
@@ -2360,7 +2373,7 @@ mod tests {
                     len: 256,
                     region: RegionId(0),
                 },
-                4,
+                5,
             )
             .unwrap();
         }
@@ -2369,8 +2382,8 @@ mod tests {
             "unix stream must use plain Send, got {:?}",
             b.last_pushed_op
         );
-        let c4 = wait_final(&mut b, 4, &mut out);
-        assert_eq!(c4.result, 256);
+        let c5 = wait_final(&mut b, 5, &mut out);
+        assert_eq!(c5.result, 256);
 
         assert_eq!(
             b.drain(&mut out, Instant::now() + Duration::from_secs(5))
