@@ -3137,7 +3137,7 @@ impl Drop for Driver {
         // backend closes its descriptors when it drops.
         let mut cancelled = Vec::new();
         #[cfg(uring_engine_only)]
-        let drain_deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        let drain_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         #[cfg(not(uring_engine_only))]
         let drain_deadline = std::time::Instant::now();
         let outstanding = self.backend.drain(&mut cancelled, drain_deadline);

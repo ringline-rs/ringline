@@ -1652,6 +1652,7 @@ impl CompletionBackend for UringBackend {
     /// `-ECANCELED`; the descriptors close when the backend drops.
     fn drain(&mut self, out: &mut Vec<Completion>, deadline: Instant) -> io::Result<usize> {
         self.drained = true;
+        let mut zc_deferred = Vec::new();
         for slot in 0..self.slots.len() {
             let waiting: Vec<u32> = self.slots[slot]
                 .ops
@@ -1664,9 +1665,8 @@ impl CompletionBackend for UringBackend {
             }
             if self.slots[slot].sqes > 0 && self.slots[slot].fd.is_some() {
                 if self.slots[slot].kind == FdKind::Stream && self.has_zc_send(slot) {
-                    let raw = self.raw(slot);
-                    set_linger_zero(raw);
-                    disconnect(raw);
+                    zc_deferred.push(slot);
+                    continue;
                 }
                 let fd = self.sqe_fd(slot);
                 // SAFETY: names no memory.
@@ -1681,6 +1681,16 @@ impl CompletionBackend for UringBackend {
         if self.wake_armed {
             self.push_cancel(encode(TAG_WAKE, 0, 0));
         }
+        // Give live peers up to half the drain window to acknowledge any
+        // in-flight zero-copy send cleanly before forcing SO_LINGER=0 and
+        // disconnect, so replies flushed at graceful shutdown are not
+        // truncated with TCP RST.
+        let started = Instant::now();
+        let abort_at = if deadline <= started {
+            started
+        } else {
+            started + (deadline - started) / 2
+        };
         loop {
             self.flush_overflow();
             if self.kernel_sqes == 0 {
@@ -1692,21 +1702,57 @@ impl CompletionBackend for UringBackend {
             self.ring.submit_and_get_events()?;
             let before = self.kernel_sqes;
             self.reap();
+            let mut pushed_cancel = false;
+            if !zc_deferred.is_empty() {
+                let now = Instant::now();
+                let mut still_deferred = Vec::new();
+                for slot in zc_deferred.drain(..) {
+                    if self.slots[slot].sqes == 0 || self.slots[slot].fd.is_none() {
+                        continue;
+                    }
+                    if self.has_zc_send(slot) {
+                        if now < abort_at {
+                            still_deferred.push(slot);
+                            continue;
+                        }
+                        let raw = self.raw(slot);
+                        set_linger_zero(raw);
+                        disconnect(raw);
+                    }
+                    let fd = self.sqe_fd(slot);
+                    // SAFETY: names no memory.
+                    unsafe {
+                        self.push(Sqe::new(
+                            sqe::Op::CancelFdAll { fd },
+                            encode(TAG_IGNORE, 0, 0),
+                        ))
+                    };
+                    pushed_cancel = true;
+                }
+                zc_deferred = still_deferred;
+            }
             if self.kernel_sqes == 0 {
                 break;
             }
-            if self.kernel_sqes < before {
+            if pushed_cancel || self.kernel_sqes < before {
                 continue;
             }
             let now = Instant::now();
             if now >= deadline {
                 break;
             }
-            let left = (deadline - now).min(if self.overflow.is_empty() {
-                Duration::MAX
+            let wait_until = if zc_deferred.is_empty() {
+                deadline
             } else {
-                OVERFLOW_RETRY
-            });
+                abort_at.min(deadline)
+            };
+            let left = wait_until
+                .saturating_duration_since(now)
+                .min(if self.overflow.is_empty() {
+                    Duration::MAX
+                } else {
+                    OVERFLOW_RETRY
+                });
             self.ring.submit_and_wait_timeout(1, left)?;
             self.reap();
         }

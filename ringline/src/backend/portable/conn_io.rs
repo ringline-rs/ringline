@@ -112,7 +112,7 @@ impl ConnCtx {
     }
 }
 
-// ── AsyncSendBuilder (copy-only) ────────────────────────────────────
+// ── AsyncSendBuilder ────────────────────────────────────────────────
 impl ConnCtx {
     /// See [`SendHalf::zero_copy_capped`](crate::SendHalf::zero_copy_capped): mio has no send slab.
     pub(crate) fn zero_copy_capped(&self) -> bool {
@@ -129,9 +129,11 @@ impl ConnCtx {
 }
 
 impl AsyncSendBuilder {
-    /// Build and submit the send by concatenating all parts, and return a
-    /// [`SendCompletion`] that resolves with their total length once the
-    /// bytes have been written to the socket.
+    /// Build and submit the send (concatenating parts on `MioBackend` and
+    /// `RingkernBackend`, or sending plaintext guard-only batches from one
+    /// registered region as fixed-buffer sends on `UringBackend` when the
+    /// probe enabled them), and return a [`SendCompletion`] that resolves with
+    /// their total length once the bytes have been written to the socket.
     ///
     /// The closure chains `.copy()` / `.guard()` calls and ends with
     /// `.submit()`. `submit` refuses a batch that carries no bytes with
@@ -172,7 +174,7 @@ impl AsyncSendBuilder {
             if !guards.is_empty() {
                 let classified = {
                     let ctx = send_ctx(driver, executor, conn_index);
-                    ctx.classify_fixed_guards_vec(conn_index, &guards, has_copy)?
+                    ctx.classify_fixed_guards_vec(self.token, &guards, has_copy)?
                 };
                 if let Some((region, slices, total)) = classified {
                     let id = executor.register_send(conn_index);
@@ -235,7 +237,7 @@ impl AsyncSendBuilder {
             {
                 let classified = {
                     let ctx = send_ctx(driver, executor, conn_index);
-                    ctx.classify_fixed_guards_parts(conn_index, &parts)?
+                    ctx.classify_fixed_guards_parts(self.token, &parts)?
                 };
                 if let Some((region, slices, total)) = classified {
                     let consumed = parts.len();

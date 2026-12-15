@@ -447,7 +447,7 @@ impl<'a> DriverCtx<'a> {
     #[allow(clippy::type_complexity)]
     pub(crate) fn classify_fixed_guards_parts(
         &self,
-        conn_index: u32,
+        conn: ConnId,
         parts: &[crate::handler::SendPart<'_>],
     ) -> io::Result<
         Option<(
@@ -456,8 +456,19 @@ impl<'a> DriverCtx<'a> {
             usize,
         )>,
     > {
+        let conn_state = self
+            .core
+            .connections
+            .get(conn.index)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "invalid connection"))?;
+        if conn_state.generation != conn.generation {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "stale connection",
+            ));
+        }
         let tls =
-            !self.core.tls_table.is_null() && unsafe { (*self.core.tls_table).has(conn_index) };
+            !self.core.tls_table.is_null() && unsafe { (*self.core.tls_table).has(conn.index) };
         if tls {
             return Ok(None);
         }
@@ -496,7 +507,7 @@ impl<'a> DriverCtx<'a> {
     #[allow(clippy::type_complexity)]
     pub(crate) fn classify_fixed_guards_vec(
         &self,
-        conn_index: u32,
+        conn: ConnId,
         guards: &[crate::guard::GuardBox],
         has_copy: bool,
     ) -> io::Result<
@@ -506,8 +517,19 @@ impl<'a> DriverCtx<'a> {
             usize,
         )>,
     > {
+        let conn_state = self
+            .core
+            .connections
+            .get(conn.index)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "invalid connection"))?;
+        if conn_state.generation != conn.generation {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "stale connection",
+            ));
+        }
         let tls =
-            !self.core.tls_table.is_null() && unsafe { (*self.core.tls_table).has(conn_index) };
+            !self.core.tls_table.is_null() && unsafe { (*self.core.tls_table).has(conn.index) };
         if tls {
             return Ok(None);
         }
@@ -778,9 +800,7 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
         #[cfg(uring_engine_only)]
         {
             use crate::handler::SendPart;
-            if let Some((region, slices, total)) =
-                self.classify_fixed_guards_parts(conn.index, parts)?
-            {
+            if let Some((region, slices, total)) = self.classify_fixed_guards_parts(conn, parts)? {
                 let n = parts.len();
                 // Check connection refusals before draining `parts` so a
                 // refusal returns every part to the caller.

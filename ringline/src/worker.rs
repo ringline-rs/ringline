@@ -117,7 +117,7 @@ pub struct Runtime {
     )]
     accepting: Arc<Vec<std::sync::atomic::AtomicBool>>,
     /// Passed to the driver by `register_region`, `unregister_region` and
-    /// `region_fixed_buffer_sends`; the portable driver does not read it.
+    /// `region_fixed_buffer_sends`; `MioBackend` does not read it.
     region_registrar: Arc<crate::region_registry::RegionRegistrar>,
     /// The listen gates, for [`listen_handle`](Self::listen_handle).
     /// `shutdown()` reaches them through `RuntimeShutdown`.
@@ -2019,9 +2019,9 @@ impl RinglineBuilder {
         };
 
         // Region-registry control channels (one per worker). Always built;
-        // only the io_uring driver drains them, and the portable driver's
-        // `register_region` and `unregister_region` refuse before sending on
-        // them.
+        // drained by the io_uring driver, `UringBackend`, and
+        // `RingkernBackend`. `MioBackend`'s `register_region` and
+        // `unregister_region` refuse before sending on them.
         let (region_txs, region_rxs) = crate::region_registry::build_worker_channels(num_threads);
         let mut region_rxs_iter: Vec<_> = region_rxs.into_iter().map(Some).collect();
 
