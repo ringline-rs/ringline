@@ -2238,7 +2238,7 @@ mod tests {
             },
         });
         let (fd, mut peer) = h.stream(&mut b);
-        let mut out = Vec::new();
+        let mut out: Vec<Completion> = Vec::new();
         let mut got = Vec::new();
 
         // 1. Single-guard on base-page region -> SendZcFixed.
