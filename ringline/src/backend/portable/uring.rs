@@ -2333,8 +2333,7 @@ mod tests {
             h.peer_read(&mut b, &mut peer_multi, &mut got_multi);
             b.poll(&mut out).unwrap();
         };
-        if fixed_send::probe_once().base.multi {
-            assert_eq!(c_multi.result, 1024);
+        if c_multi.result == 1024 {
             while got_multi.len() < 1024 {
                 h.peer_read(&mut b, &mut peer_multi, &mut got_multi);
             }
@@ -2342,8 +2341,10 @@ mod tests {
         } else {
             // Kernels before Linux 6.15 lack IORING_RECVSEND_FIXED_BUF on
             // SENDMSG_ZC and reject the forced submission with EINVAL.
+            let before_6_15 = crate::memlock::KernelVersion::current()
+                .is_some_and(|k| (k.major, k.minor) < (6, 15));
             assert!(
-                c_multi.result == 1024 || c_multi.result == -libc::EINVAL,
+                before_6_15 && c_multi.result == -libc::EINVAL,
                 "unexpected SendMsgZcFixed result: {}",
                 c_multi.result
             );

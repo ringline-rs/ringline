@@ -345,7 +345,7 @@ impl<'a> MioSendBuilder<'a> {
                 self.buf.extend_from_slice(guard.as_bytes());
             }
             self.guards.push(guard);
-            return self;
+            self
         }
         #[cfg(not(uring_engine_only))]
         {
