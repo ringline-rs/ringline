@@ -1,0 +1,252 @@
+## 1. Worker busy cores check (metering artifacts)
+Total arms: 100, outside [3.95, 4.05]: 5
+  cores=4.489 r6-rl77ringbs2048-debian-13-7.3-mainline-base-ringline-tls-memory-1048576 01a27743-5294-716c-01f6-8c6a6b995147 w_user=867.1 w_sys=205.2 thr_stime=172.3
+  cores=4.201 r3-rl77rings4096-debian-13-7.3-mainline-base-ringline-tls-memory-1048576 01a27743-4397-7117-5d7c-866e3d883cfe w_user=812.0 w_sys=180.2 thr_stime=162.9
+  cores=4.200 r4-rl77rings4096-debian-13-7.3-mainline-base-ringline-tls-memory-4194304 01a27743-45b0-7194-9a26-7af84ace142c w_user=3483.0 w_sys=667.6 thr_stime=598.1
+  cores=4.097 r3-rl77awslcs4096-debian-13-7.3-mainline-base-ringline-tls-memory-1048576 01a27743-432c-715a-0a6a-249fa08f5bd7 w_user=732.4 w_sys=172.8 thr_stime=163.0
+  cores=4.067 r3-rl77awslcs2048-debian-13-7.3-mainline-base-ringline-tls-memory-1048576 01a27743-3ffd-719b-0a1a-0fee71537f5e w_user=719.1 w_sys=196.7 thr_stime=189.6
+
+## 2. Pool-size effect (4096 - 2048, n=8 measured cells)
+
+### 1 MiB ring
+  copied_runs :  0.01012 ->        0  dmed=-0.01012  paired=-0.01247±0.00332  ov=False
+  w_system_us :    167.1 ->      166  dmed=   -1.05  paired= -0.1625±2.5  ov=True
+  thr_stime   :    161.8 ->    161.9  dmed=    +0.2  paired= +0.5875±2.55  ov=True
+  w_user_us   :      778 ->      778  dmed=    -0.1  paired=   +3.35±4.62  ov=True
+  thr_utime   :    785.1 ->    782.6  dmed=   -2.55  paired=  -3.625±3.41  ov=True
+  w_Mcyc      :    3.463 ->    3.452  dmed= -0.0115  paired=-0.01088±0.00207  ov=True
+  rps         :     4228 ->     4242  dmed=   +13.5  paired=  +11.62±2.68  ov=True
+  busy_us     :     1403 ->     1390  dmed=   -12.5  paired=  +6.125±15.8  ov=True
+  enter       :    1.488 ->    1.494  dmed=  +0.006  paired=+0.01212±0.0058  ov=True
+  vm_pgalloc  :    8.124 ->    6.699  dmed=  -1.425  paired=  -1.683±0.392  ov=False
+
+### 1 MiB ringb
+  copied_runs : 0.009923 ->        0  dmed=-0.009923  paired=-0.02696±0.0116  ov=False
+  w_system_us :    168.1 ->      164  dmed=   -4.05  paired=  -10.69±5.65  ov=True
+  thr_stime   :    163.9 ->      159  dmed=    -4.9  paired=  -7.925±3.46  ov=True
+  w_user_us   :    777.1 ->    780.7  dmed=   +3.55  paired=    -2.2±13  ov=True
+  thr_utime   :    782.1 ->    785.5  dmed=    +3.4  paired=   +9.35±7.07  ov=True
+  w_Mcyc      :     3.46 ->    3.458  dmed= -0.0025  paired=+0.008125±0.0102  ov=True
+  rps         :     4232 ->     4236  dmed=    +3.5  paired=      -7±13.1  ov=True
+  busy_us     :     1406 ->     1408  dmed=    +2.5  paired=   -16.5±14.7  ov=True
+  enter       :    1.491 ->    1.492  dmed=  +0.001  paired=-0.000875±0.00577  ov=True
+  vm_pgalloc  :     8.02 ->     6.79  dmed=   -1.23  paired=  -3.069±1.4  ov=False
+
+### 1 MiB awslc
+  copied_runs :  0.07095 ->        0  dmed=-0.07095  paired=-0.07312±0.0113  ov=False
+  w_system_us :      187 ->    170.1  dmed=  -16.95  paired=   -15.6±2.67  ov=False
+  thr_stime   :    181.6 ->    165.2  dmed=   -16.4  paired=  -15.41±2.99  ov=False
+  w_user_us   :    712.3 ->    713.2  dmed=    +0.9  paired=   +1.05±1.96  ov=True
+  thr_utime   :    717.4 ->    719.1  dmed=    +1.7  paired=   +2.45±2.57  ov=True
+  w_Mcyc      :    3.288 ->    3.232  dmed= -0.0565  paired=-0.05612±0.00771  ov=False
+  rps         :     4450 ->     4529  dmed=   +78.5  paired=  +77.12±10.4  ov=False
+  busy_us     :     1370 ->     1373  dmed=    +3.5  paired=  +7.375±5.62  ov=True
+  enter       :    1.496 ->    1.518  dmed=  +0.022  paired=  +0.049±0.0173  ov=True
+  vm_pgalloc  :    15.88 ->    6.208  dmed=  -9.666  paired=  -9.647±1.42  ov=False
+  -> slope (rezolus): med ratio = 238.9 us/run, paired-mean ratio = 213.3 us/run
+  -> slope (/proc): med ratio = 231.1 us/run, paired-mean ratio = 210.8 us/run
+
+### 4 MiB ring
+  copied_runs :   0.6956 ->  0.01198  dmed= -0.6836  paired= -0.7233±0.0774  ov=False
+  w_system_us :    766.2 ->    608.8  dmed=  -157.4  paired=  -162.5±19.3  ov=False
+  thr_stime   :    740.7 ->    586.7  dmed=    -154  paired=    -159±16.1  ov=False
+  w_user_us   :     3324 ->     3360  dmed=     +36  paired=     +51±16.4  ov=False
+  thr_utime   :     3355 ->     3356  dmed=    +1.5  paired=  +6.125±11.6  ov=True
+  w_Mcyc      :    14.96 ->    14.51  dmed=   -0.45  paired= -0.4775±0.047  ov=False
+  rps         :    978.5 ->     1010  dmed=   +31.5  paired=  +32.38±2.9  ov=False
+  busy_us     :     5908 ->     5872  dmed=   -36.5  paired=  -34.75±24.4  ov=True
+  enter       :    3.309 ->    2.843  dmed=  -0.467  paired= -0.5584±0.109  ov=False
+  vm_pgalloc  :    146.5 ->     60.2  dmed=   -86.3  paired=  -93.92±11  ov=False
+  -> slope (rezolus): med ratio = 230.2 us/run, paired-mean ratio = 224.6 us/run
+  -> slope (/proc): med ratio = 225.2 us/run, paired-mean ratio = 219.8 us/run
+
+### 4 MiB ringb
+  copied_runs :   0.8094 ->  0.01712  dmed= -0.7923  paired= -0.8395±0.0631  ov=False
+  w_system_us :    797.4 ->      631  dmed=  -166.4  paired=  -170.8±13.3  ov=False
+  thr_stime   :    762.6 ->    601.5  dmed=  -161.1  paired=  -166.6±13.4  ov=False
+  w_user_us   :     3308 ->     3329  dmed=   +21.5  paired=   +12.5±11.9  ov=True
+  thr_utime   :     3337 ->     3350  dmed=   +13.5  paired=  +3.375±11.6  ov=True
+  w_Mcyc      :    15.07 ->     14.5  dmed=  -0.565  paired= -0.5725±0.0419  ov=False
+  rps         :    971.5 ->     1008  dmed=     +37  paired=  +38.62±2.76  ov=False
+  busy_us     :     5950 ->     5850  dmed=  -100.5  paired=    -134±37.8  ov=True
+  enter       :    3.497 ->    2.864  dmed= -0.6335  paired= -0.6456±0.0763  ov=False
+  vm_pgalloc  :    160.9 ->    60.78  dmed=  -100.2  paired=  -107.4±8  ov=False
+  -> slope (rezolus): med ratio = 210.0 us/run, paired-mean ratio = 203.5 us/run
+  -> slope (/proc): med ratio = 203.3 us/run, paired-mean ratio = 198.4 us/run
+
+### 4 MiB awslc
+  copied_runs :    1.001 ->  0.05588  dmed= -0.9452  paired= -0.8987±0.0677  ov=False
+  w_system_us :    920.2 ->    683.5  dmed=  -236.7  paired=  -216.1±16.1  ov=False
+  thr_stime   :    892.6 ->    661.1  dmed=  -231.5  paired=  -216.1±19.8  ov=False
+  w_user_us   :     3082 ->     3140  dmed=     +58  paired=     +50±6.76  ov=False
+  thr_utime   :     3115 ->     3168  dmed=   +52.5  paired=  +59.75±12  ov=True
+  w_Mcyc      :    14.65 ->    13.99  dmed=   -0.66  paired= -0.5963±0.0374  ov=False
+  rps         :    998.5 ->     1047  dmed=   +48.5  paired=  +44.12±2.59  ov=False
+  busy_us     :     5846 ->     5728  dmed=    -117  paired=  -121.2±26.6  ov=True
+  enter       :    3.654 ->    2.929  dmed= -0.7255  paired=  -0.693±0.0727  ov=False
+  vm_pgalloc  :    188.1 ->     64.4  dmed=  -123.7  paired=  -118.6±9.69  ov=False
+  -> slope (rezolus): med ratio = 250.4 us/run, paired-mean ratio = 240.5 us/run
+  -> slope (/proc): med ratio = 244.9 us/run, paired-mean ratio = 240.5 us/run
+
+## 3. Provider contrasts (awslc vs ring / ringb, floor ringb - ring, n=8)
+
+### 1 MiB, 2048 slots
+  w_system_us      | flr=      +1 | vs r=  +19.95 (+18.8±3.2 ov=F) | vs rb=  +18.95 (+12.3±6.8 ov=T) | unresolved
+  thr_stime        | flr=   +2.15 | vs r=  +19.85 (+19.2±3.8 ov=T) | vs rb=   +17.7 (+14.3±4 ov=T) | unresolved
+  cpu_sys_us       | flr=    +2.7 | vs r=   +20.2 (+17.3±3.5 ov=T) | vs rb=   +17.5 (+12.9±3.8 ov=T) | unresolved
+  w_user_us        | flr=    -0.9 | vs r=  -65.75 (-64.5±2 ov=F) | vs rb=  -64.85 (-74±11 ov=F) | RESOLVED
+  thr_utime        | flr=   -3.05 | vs r=  -67.75 (-69.5±2.9 ov=F) | vs rb=   -64.7 (-65±3.5 ov=F) | RESOLVED
+  w_Mcyc           | flr=  -0.003 | vs r= -0.1745 (-0.176±0.0076 ov=F) | vs rb= -0.1715 (-0.179±0.011 ov=F) | RESOLVED
+  rps              | flr=    +4.5 | vs r=  +222.5 (+224±11 ov=F) | vs rb=    +218 (+230±15 ov=F) | RESOLVED
+  busy_us          | flr=      +3 | vs r=   -33.5 (-30.1±10 ov=T) | vs rb=   -36.5 (-53.9±20 ov=T) | unresolved
+  irq_system_us    | flr=    +2.2 | vs r=   +19.7 (+16.4±10 ov=T) | vs rb=   +17.5 (+9.24±8.6 ov=T) | unresolved
+  get_p99          | flr=   +4845 | vs r=   +3925 (+5.6e+03±2e+03 ov=T) | vs rb=    -920 (-2.07e+04±2.1e+04 ov=T) | unresolved
+  sends            | flr= +0.0295 | vs r= +0.1025 (+0.0862±0.029 ov=T) | vs rb=  +0.073 (+0.0554±0.031 ov=T) | unresolved
+  enter            | flr=  +0.003 | vs r= +0.0075 (+0.006±0.0046 ov=T) | vs rb= +0.0045 (-0.000375±0.0057 ov=T) | unresolved
+  copied_runs      | flr=-0.000199 | vs r=+0.06083 (+0.0607±0.011 ov=F) | vs rb=+0.06103 (+0.0462±0.014 ov=T) | unresolved
+  notif_ms         | flr=  +0.096 | vs r=  +2.223 (+2.06±0.32 ov=F) | vs rb=  +2.127 (+1.47±0.46 ov=T) | unresolved
+  op_ms            | flr=  +0.108 | vs r=  +0.123 (+0.073±0.1 ov=T) | vs rb=  +0.015 (-0.0886±0.13 ov=T) | unresolved
+  zc_held_at_check | flr=   +8.55 | vs r=  +142.6 (+137±20 ov=F) | vs rb=  +134.1 (+101±26 ov=T) | unresolved
+  rtt_med          | flr= +0.0005 | vs r=  +0.151 (+0.146±0.021 ov=F) | vs rb= +0.1505 (+0.144±0.027 ov=T) | unresolved
+  cwnd_med         | flr=    +0.5 | vs r=   -13.5 (-11.7±2.7 ov=T) | vs rb=     -14 (-12.4±1.7 ov=T) | unresolved
+  unacked_mean     | flr=   +0.65 | vs r=  +5.485 (+4.72±0.9 ov=T) | vs rb=  +4.835 (+4.94±0.74 ov=F) | unresolved
+  unacked_nz_frac  | flr= +0.0223 | vs r= +0.1027 (+0.0922±0.017 ov=T) | vs rb=+0.08045 (+0.0789±0.017 ov=T) | unresolved
+  bif_mean         | flr=    +930 | vs r=   +7935 (+6.84e+03±1.3e+03 ov=T) | vs rb=   +7005 (+7.14e+03±1.1e+03 ov=F) | unresolved
+  notsent_mean     | flr=    +415 | vs r=+4.16e+04 (+3.72e+04±6e+03 ov=T) | vs rb=+4.118e+04 (+3.55e+04±4.9e+03 ov=T) | unresolved
+  skmem_w_mean     | flr=    +850 | vs r=+6.03e+04 (+5.44e+04±8.8e+03 ov=T) | vs rb=+5.945e+04 (+5.25e+04±6.9e+03 ov=T) | unresolved
+  bretrans_med     | flr=+9.15e+04 | vs r=+2.515e+05 (+3.32e+05±1.6e+05 ov=T) | vs rb=+1.6e+05 (+2.95e+05±2.4e+05 ov=T) | unresolved
+  cum_ret_pct      | flr= +0.0185 | vs r=  -0.008 (-0.0104±0.026 ov=T) | vs rb= -0.0265 (-0.0292±0.037 ov=T) | unresolved
+  win_ret_pct      | flr= +0.0015 | vs r=  -0.019 (-0.0205±0.029 ov=T) | vs rb= -0.0205 (-0.0269±0.042 ov=T) | unresolved
+
+### 1 MiB, 4096 slots
+  w_system_us      | flr=      -2 | vs r=   +4.05 (+3.35±2 ov=T) | vs rb=   +6.05 (+7.38±0.93 ov=F) | unresolved
+  thr_stime        | flr=   -2.95 | vs r=   +3.25 (+3.24±1.6 ov=T) | vs rb=    +6.2 (+6.78±1.2 ov=T) | unresolved
+  cpu_sys_us       | flr=    -2.2 | vs r=   +4.25 (+3.95±1.5 ov=T) | vs rb=   +6.45 (+6.44±1.1 ov=T) | unresolved
+  w_user_us        | flr=   +2.75 | vs r=  -64.75 (-66.9±2.1 ov=F) | vs rb=   -67.5 (-70.7±5.6 ov=F) | RESOLVED
+  thr_utime        | flr=    +2.9 | vs r=   -63.5 (-63.5±2.4 ov=F) | vs rb=   -66.4 (-71.9±6.5 ov=F) | RESOLVED
+  w_Mcyc           | flr=  +0.006 | vs r= -0.2195 (-0.221±0.0033 ov=F) | vs rb= -0.2255 (-0.243±0.016 ov=F) | RESOLVED
+  rps              | flr=    -5.5 | vs r=  +287.5 (+290±4.1 ov=F) | vs rb=    +293 (+314±19 ov=F) | RESOLVED
+  busy_us          | flr=     +18 | vs r=   -17.5 (-28.9±13 ov=T) | vs rb=   -35.5 (-30±12 ov=T) | unresolved
+  irq_system_us    | flr=  +13.65 | vs r=   +38.4 (+33.7±11 ov=T) | vs rb=  +24.75 (+33.1±11 ov=T) | unresolved
+  get_p99          | flr=   -3800 | vs r=+1.219e+04 (+782±8.2e+03 ov=T) | vs rb=+1.599e+04 (+1.03e+04±4.5e+03 ov=T) | unresolved
+  sends            | flr= +0.0125 | vs r=  +0.165 (+0.168±0.062 ov=T) | vs rb= +0.1525 (+0.191±0.05 ov=T) | unresolved
+  enter            | flr=  -0.002 | vs r= +0.0235 (+0.0429±0.02 ov=T) | vs rb= +0.0255 (+0.0495±0.018 ov=T) | unresolved
+  copied_runs      | flr=      +0 | vs r=      +0 (+3.01e-06±2e-06 ov=T) | vs rb=      +0 (+1.45e-06±1.5e-06 ov=T) | unresolved
+  notif_ms         | flr= +0.0735 | vs r=  +3.302 (+3.14±0.68 ov=T) | vs rb=  +3.229 (+3.5±0.5 ov=T) | unresolved
+  op_ms            | flr= +0.0495 | vs r= +0.2465 (+0.169±0.22 ov=T) | vs rb=  +0.197 (+0.244±0.16 ov=T) | unresolved
+  zc_held_at_check | flr=  +10.55 | vs r=  +273.8 (+264±56 ov=T) | vs rb=  +263.2 (+295±42 ov=F) | unresolved
+  rtt_med          | flr=-0.01825 | vs r= +0.1838 (+0.189±0.051 ov=T) | vs rb=  +0.202 (+0.204±0.042 ov=F) | unresolved
+  cwnd_med         | flr=    +0.5 | vs r=   -17.5 (-15.6±3.9 ov=T) | vs rb=     -18 (-18.6±2.1 ov=F) | unresolved
+  unacked_mean     | flr=  -1.755 | vs r=   +5.37 (+5.14±1.2 ov=T) | vs rb=  +7.125 (+6.37±0.53 ov=F) | unresolved
+  unacked_nz_frac  | flr=-0.02465 | vs r= +0.1215 (+0.119±0.026 ov=T) | vs rb= +0.1461 (+0.148±0.016 ov=F) | unresolved
+  bif_mean         | flr=   -2535 | vs r=   +7775 (+7.44e+03±1.7e+03 ov=T) | vs rb=+1.031e+04 (+9.22e+03±7.6e+02 ov=F) | unresolved
+  notsent_mean     | flr=   -9990 | vs r=+4.787e+04 (+5.02e+04±1e+04 ov=T) | vs rb=+5.786e+04 (+5.73e+04±7.8e+03 ov=F) | unresolved
+  skmem_w_mean     | flr=-1.68e+04 | vs r=+6.93e+04 (+7.27e+04±1.5e+04 ov=T) | vs rb=+8.61e+04 (+8.36e+04±1e+04 ov=F) | unresolved
+  bretrans_med     | flr=   +9500 | vs r=+5.935e+05 (+4.56e+05±2e+05 ov=T) | vs rb=+5.84e+05 (+4.85e+05±1.8e+05 ov=T) | unresolved
+  cum_ret_pct      | flr=  -0.015 | vs r=  +0.057 (+0.0175±0.049 ov=T) | vs rb=  +0.072 (+0.0425±0.047 ov=T) | unresolved
+  win_ret_pct      | flr= -0.0115 | vs r= +0.0665 (+0.0186±0.051 ov=T) | vs rb=  +0.078 (+0.0415±0.05 ov=T) | unresolved
+
+### 4 MiB, 2048 slots
+  w_system_us      | flr=  +31.15 | vs r=    +154 (+124±24 ov=T) | vs rb=  +122.9 (+98.6±16 ov=T) | unresolved
+  thr_stime        | flr=  +21.95 | vs r=  +151.9 (+131±24 ov=T) | vs rb=    +130 (+107±18 ov=T) | unresolved
+  cpu_sys_us       | flr=   +16.8 | vs r=  +148.3 (+122±22 ov=T) | vs rb=  +131.5 (+103±17 ov=T) | unresolved
+  w_user_us        | flr=     -17 | vs r=    -243 (-236±5.4 ov=F) | vs rb=    -226 (-232±12 ov=F) | RESOLVED
+  thr_utime        | flr=     -18 | vs r=    -240 (-240±9.5 ov=F) | vs rb=    -222 (-237±15 ov=F) | RESOLVED
+  w_Mcyc           | flr=   +0.11 | vs r=   -0.31 (-0.4±0.065 ov=F) | vs rb=   -0.42 (-0.495±0.061 ov=F) | RESOLVED
+  rps              | flr=      -7 | vs r=     +20 (+25.8±4.5 ov=F) | vs rb=     +27 (+31.9±4 ov=F) | RESOLVED
+  busy_us          | flr=     +42 | vs r=     -63 (-58.6±39 ov=T) | vs rb=    -105 (-105±39 ov=T) | unresolved
+  irq_system_us    | flr=      +4 | vs r=     +37 (+49.5±25 ov=T) | vs rb=     +33 (+26.4±24 ov=T) | unresolved
+  get_p99          | flr=   -1050 | vs r=   -8900 (-1.48e+04±2.9e+04 ov=T) | vs rb=   -7850 (-1.26e+04±2.7e+04 ov=T) | unresolved
+  sends            | flr= +0.0775 | vs r=  +0.161 (+0.0493±0.094 ov=T) | vs rb= +0.0835 (+0.0286±0.074 ov=T) | unresolved
+  enter            | flr=  +0.188 | vs r=  +0.345 (+0.218±0.14 ov=T) | vs rb=  +0.157 (+0.0996±0.08 ov=T) | unresolved
+  copied_runs      | flr= +0.1138 | vs r= +0.3054 (+0.229±0.1 ov=T) | vs rb= +0.1917 (+0.102±0.071 ov=T) | unresolved
+  notif_ms         | flr=  +0.781 | vs r=  +1.456 (+0.942±0.55 ov=T) | vs rb=  +0.675 (+0.172±0.4 ov=T) | unresolved
+  op_ms            | flr=  +0.007 | vs r= -0.1595 (-0.184±0.017 ov=F) | vs rb= -0.1665 (-0.195±0.029 ov=F) | RESOLVED
+  zc_held_at_check | flr=  +14.65 | vs r=  +37.75 (+28.2±12 ov=T) | vs rb=   +23.1 (+11±8.5 ov=T) | unresolved
+  rtt_med          | flr=-0.01125 | vs r= +0.0235 (-0.0122±0.023 ov=T) | vs rb=+0.03475 (+0.0171±0.016 ov=T) | unresolved
+  cwnd_med         | flr=      -3 | vs r=   -3.75 (-3.81±0.82 ov=T) | vs rb=   -0.75 (-1.56±1.4 ov=T) | unresolved
+  unacked_mean     | flr=  +0.035 | vs r=   +0.29 (+0.324±1.1 ov=T) | vs rb=  +0.255 (+0.795±0.54 ov=T) | unresolved
+  unacked_nz_frac  | flr=+0.00355 | vs r= +0.0332 (+0.0216±0.013 ov=T) | vs rb=+0.02965 (+0.0159±0.0072 ov=T) | unresolved
+  bif_mean         | flr=     +50 | vs r=    +425 (+470±1.6e+03 ov=T) | vs rb=    +375 (+1.15e+03±7.8e+02 ov=T) | unresolved
+  notsent_mean     | flr=   +8785 | vs r=+2.178e+04 (+2.06e+04±1.1e+04 ov=T) | vs rb=+1.3e+04 (+1.05e+04±5.2e+03 ov=T) | unresolved
+  skmem_w_mean     | flr=+1.33e+04 | vs r=+2.875e+04 (+2.38e+04±1.4e+04 ov=T) | vs rb=+1.545e+04 (+1.27e+04±6.2e+03 ov=T) | unresolved
+  bretrans_med     | flr=+1.21e+05 | vs r=+1.745e+05 (+2.4e+05±1.4e+05 ov=T) | vs rb=+5.35e+04 (+1.87e+05±1.7e+05 ov=T) | unresolved
+  cum_ret_pct      | flr=  +0.007 | vs r=  -0.036 (+0.009±0.021 ov=T) | vs rb=  -0.043 (-0.0125±0.04 ov=T) | unresolved
+  win_ret_pct      | flr= +0.0445 | vs r=  +0.003 (+0.0134±0.02 ov=T) | vs rb= -0.0415 (-0.0206±0.037 ov=T) | unresolved
+
+### 4 MiB, 4096 slots
+  w_system_us      | flr=  +22.15 | vs r=  +74.75 (+70.4±9.2 ov=F) | vs rb=   +52.6 (+53.3±4.3 ov=F) | RESOLVED
+  thr_stime        | flr=   +14.8 | vs r=  +74.45 (+73.6±9.9 ov=F) | vs rb=  +59.65 (+57.6±8.5 ov=F) | RESOLVED
+  cpu_sys_us       | flr=  +13.25 | vs r=  +71.15 (+72.6±7.9 ov=F) | vs rb=   +57.9 (+56.2±7 ov=F) | RESOLVED
+  w_user_us        | flr=   -31.5 | vs r=    -221 (-237±18 ov=F) | vs rb=  -189.5 (-194±6 ov=F) | RESOLVED
+  thr_utime        | flr=      -6 | vs r=    -189 (-187±15 ov=F) | vs rb=    -183 (-181±14 ov=F) | RESOLVED
+  w_Mcyc           | flr=  -0.005 | vs r=   -0.52 (-0.519±0.021 ov=F) | vs rb=  -0.515 (-0.519±0.025 ov=F) | RESOLVED
+  rps              | flr=    -1.5 | vs r=     +37 (+37.5±1.6 ov=F) | vs rb=   +38.5 (+37.4±1.8 ov=F) | RESOLVED
+  busy_us          | flr=     -22 | vs r=  -143.5 (-145±22 ov=T) | vs rb=  -121.5 (-92±27 ov=T) | unresolved
+  irq_system_us    | flr=    +2.5 | vs r=     +41 (+22.5±22 ov=T) | vs rb=   +38.5 (+47.4±29 ov=T) | unresolved
+  get_p99          | flr=+2.465e+04 | vs r=+2.36e+04 (+1.43e+04±1.9e+04 ov=T) | vs rb=   -1050 (-788±1.7e+04 ov=T) | unresolved
+  sends            | flr= +0.1905 | vs r= +0.3565 (+0.323±0.11 ov=T) | vs rb=  +0.166 (+0.118±0.11 ov=T) | unresolved
+  enter            | flr= +0.0215 | vs r= +0.0865 (+0.0836±0.015 ov=T) | vs rb=  +0.065 (+0.0522±0.023 ov=T) | unresolved
+  copied_runs      | flr=+0.00514 | vs r= +0.0439 (+0.0539±0.02 ov=T) | vs rb=+0.03876 (+0.0432±0.021 ov=T) | unresolved
+  notif_ms         | flr= +0.5775 | vs r=  +2.413 (+2.54±0.8 ov=T) | vs rb=  +1.835 (+1.82±0.81 ov=T) | unresolved
+  op_ms            | flr=  +0.143 | vs r= +0.1205 (+0.112±0.13 ov=T) | vs rb= -0.0225 (-0.0661±0.13 ov=T) | unresolved
+  zc_held_at_check | flr=  +54.65 | vs r=  +191.6 (+183±54 ov=T) | vs rb=    +137 (+133±51 ov=T) | unresolved
+  rtt_med          | flr= +0.0135 | vs r=+0.01825 (+0.0562±0.026 ov=T) | vs rb=+0.00475 (+0.0149±0.029 ov=T) | unresolved
+  cwnd_med         | flr=   -0.25 | vs r=      -8 (-6.19±1.6 ov=T) | vs rb=   -7.75 (-6.12±1.3 ov=T) | unresolved
+  unacked_mean     | flr=    -0.2 | vs r=   -0.73 (+0.27±1.1 ov=T) | vs rb=   -0.53 (+0.00625±1 ov=T) | unresolved
+  unacked_nz_frac  | flr=      +0 | vs r= +0.0164 (+0.0307±0.02 ov=T) | vs rb= +0.0164 (+0.0217±0.02 ov=T) | unresolved
+  bif_mean         | flr=    -290 | vs r=   -1055 (+394±1.7e+03 ov=T) | vs rb=    -765 (+11.2±1.5e+03 ov=T) | unresolved
+  notsent_mean     | flr=    +265 | vs r=+1.812e+04 (+1.95e+04±9.5e+03 ov=T) | vs rb=+1.786e+04 (+1.82e+04±1.1e+04 ov=T) | unresolved
+  skmem_w_mean     | flr=    -500 | vs r=+1.94e+04 (+2.44e+04±1.4e+04 ov=T) | vs rb=+1.99e+04 (+2.27e+04±1.6e+04 ov=T) | unresolved
+  bretrans_med     | flr=-3.75e+04 | vs r=   -3500 (-2.75e+04±1.2e+05 ov=T) | vs rb=+3.4e+04 (+1.74e+05±1.3e+05 ov=T) | unresolved
+  cum_ret_pct      | flr= -0.0025 | vs r= -0.0005 (-0.0375±0.032 ov=T) | vs rb=  +0.002 (-0.00388±0.032 ov=T) | unresolved
+  win_ret_pct      | flr= -0.0305 | vs r= -0.0235 (-0.0367±0.03 ov=T) | vs rb=  +0.007 (+0.0111±0.03 ov=T) | unresolved
+
+## 4. OLS regression: y ~ awslc + copied_runs + rep_dummies (n=48 measured arms per value)
+  1M w_system_us all   (n=48, dof=38): awslc= +3.45±1.66 LOO[+2.83,+5.36] | copied=+262.2±25.6 LOO[+221.9,+274.3]
+  1M w_system_us clean (n=44, dof=34): awslc= +5.35±0.93 LOO[+5.01,+5.74] | copied=+216.7±14.7 LOO[+208.1,+222.2]
+  1M thr_stime   all   (n=48, dof=38): awslc= +5.04±1.28 LOO[+4.58,+5.37] | copied=+218.7±19.7 LOO[+209.3,+225.1]
+  1M thr_stime   clean (n=44, dof=34): awslc= +4.88±1.40 LOO[+4.33,+5.39] | copied=+212.1±22.1 LOO[+202.4,+220.2]
+  4M w_system_us all   (n=48, dof=38): awslc=+62.60±4.95 LOO[+61.10,+64.24] | copied=+223.9±5.4 LOO[+222.7,+226.8]
+  4M w_system_us clean (n=47, dof=37): awslc=+64.08±4.37 LOO[+62.56,+65.62] | copied=+226.0±4.8 LOO[+224.8,+229.0]
+  4M thr_stime   all   (n=48, dof=38): awslc=+68.66±5.72 LOO[+65.96,+72.26] | copied=+220.2±6.2 LOO[+217.6,+225.4]
+  4M thr_stime   clean (n=47, dof=37): awslc=+68.97±5.80 LOO[+66.30,+72.59] | copied=+220.6±6.3 LOO[+218.0,+225.9]
+
+## 5. Mutually exclusive kernel profile breakdown (4096-slot profiled pairs, n=1)
+
+### 1 MiB 4096 (r0 ringP vs awslcP)
+  ringP  01a27743-30fa-714a-ca1b-7647477530d8: rps=4199 w_sys_rez=166.4 thr_stime=163.5 copied=-0.00001
+  awslcP 01a27743-2c99-71d4-27be-991d13cbd349: rps=4475 w_sys_rez=174.6 thr_stime=169.7 copied=0.00000
+  io_recv: skb_copy_datagram_iter             52.07    59.15    +7.08
+  io_sendmsg_zc: tcp_write_xmit               26.25    24.92    -1.33
+  io_sendmsg_zc: tcp_stream_alloc_skb         22.41    23.35    +0.95
+  io_uring_enter / other syscall              13.76    14.41    +0.65
+  io_recv: other                              11.85    13.34    +1.49
+  io_send                                      8.19     8.79    +0.59
+  io_sendmsg_zc: other                         6.81     7.91    +1.10
+  io_sendmsg_zc: io_import_reg_vec             6.35     7.28    +0.93
+  io_sendmsg_zc: skb_zerocopy_iter_stream      4.99     5.11    +0.12
+  io_recv: ack/xmit                            2.27     2.98    +0.71
+  non-syscall kernel                           2.48     2.38    -0.11
+  io_sendmsg_zc: release_sock                  1.27     1.59    +0.33
+  __io_run_local_work (not recv)               0.98     1.57    +0.59
+  TOTAL WORKER KERNEL                        159.68   172.79   +13.10
+
+### 4 MiB 4096 (r1 ringP vs awslcP)
+  ringP  01a27743-3171-718c-8292-e6a4fefa3be7: rps=997 w_sys_rez=645.8 thr_stime=628.1 copied=0.00771
+  awslcP 01a27743-36d6-719f-4057-cbac7b85e68d: rps=1038 w_sys_rez=708.5 thr_stime=690.0 copied=0.05089
+  io_recv: skb_copy_datagram_iter            233.30   257.71   +24.41
+  io_sendmsg_zc: tcp_write_xmit               99.09    97.79    -1.31
+  io_sendmsg_zc: tcp_stream_alloc_skb         86.02   100.20   +14.19
+  io_recv: other                              44.97    45.51    +0.54
+  io_uring_enter / other syscall              37.02    40.87    +3.85
+  io_sendmsg_zc: other                        25.05    30.53    +5.48
+  io_sendmsg_zc: io_import_reg_vec            26.36    28.31    +1.95
+  io_recv: ack/xmit                           19.62    17.68    -1.93
+  io_sendmsg_zc: skb_zerocopy_iter_stream     15.49    20.78    +5.28
+  io_send                                     11.47    10.63    -0.84
+  non-syscall kernel                          10.56    10.82    +0.26
+  io_sendmsg_zc: release_sock                  5.43     7.63    +2.20
+  io_sendmsg (copied run)                      1.01     9.66    +8.66
+  __io_run_local_work (not recv)               3.52     5.12    +1.60
+  TOTAL WORKER KERNEL                        618.91   683.26   +64.36
