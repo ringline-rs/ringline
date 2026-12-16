@@ -6659,13 +6659,9 @@ mod tests {
     #[test]
     fn shutdown_write_waits_for_held_sealed_output() {
         use crate::connection::WriteHalf;
-        use crate::driver_ops::DriverCtx;
         let (mut el, ctx, _peer, held) = tls_conn_with_a_full_pool();
         let conn_index = ctx.conn_index;
-        let conn = ConnId {
-            index: conn_index,
-            generation: el.driver.connections.generation(conn_index),
-        };
+        let conn = token(&el.driver, conn_index);
         assert!(
             el.driver
                 .hold_sealed(conn_index, b"sealed-record", false, true)
@@ -6688,8 +6684,10 @@ mod tests {
         );
 
         el.driver.send_copy_pool.release_reservation(held);
-        assert!(el.driver.serve_sealed(conn_index));
-        el.driver.sync_sealed(&mut el.executor);
+        el.driver.capacity_released = true;
+        el.wake_capacity_if_released();
+        assert!(!el.driver.sealed_waiting(conn_index));
+        assert!(!el.executor.send_waiting_on(conn_index));
         el.driver.submit_dirty_sends();
         pump_until(&mut el, |el| {
             el.driver
