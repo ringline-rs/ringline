@@ -293,7 +293,7 @@ pub fn send_admission_counters() -> SendAdmissionCounters {
     super::io::with_state(|driver, executor| {
         let counters = executor.send_admission_counters(&driver.send_copy_pool);
         SendAdmissionCounters {
-            #[cfg(has_io_uring)]
+            #[cfg(any(has_io_uring, uring_engine_only))]
             bare_fin_closes: driver.bare_fin_closes,
             ..counters
         }

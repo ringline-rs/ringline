@@ -584,19 +584,45 @@ impl DriverIo for Driver {
         Driver::close_connection(self, conn_index);
     }
 
-    /// This driver holds no sealed TLS output.
+    /// Bring the executor's sealed-output tickets up to date on `UringBackend`;
+    /// a no-op elsewhere (no sealed TLS output).
     #[inline]
-    fn sync_sealed_output(&mut self, _executor: &mut Executor) {}
+    fn sync_sealed_output(&mut self, executor: &mut Executor) {
+        #[cfg(uring_engine_only)]
+        Driver::sync_sealed(self, executor);
+        #[cfg(not(uring_engine_only))]
+        let _ = executor;
+    }
 
-    /// This driver holds no sealed TLS output.
+    /// Whether `conn_index` has sealed TLS output waiting for send-pool slots
+    /// (`UringBackend` only).
     #[inline]
-    fn sealed_output_waiting(&self, _conn_index: u32) -> bool {
-        false
+    fn sealed_output_waiting(&self, conn_index: u32) -> bool {
+        #[cfg(uring_engine_only)]
+        {
+            Driver::sealed_waiting(self, conn_index)
+        }
+        #[cfg(not(uring_engine_only))]
+        {
+            let _ = conn_index;
+            false
+        }
     }
 
     #[inline]
     fn close_notify_queued(&self, conn_index: u32) -> bool {
-        self.backend_conns[conn_index as usize].close_notify_queued
+        #[cfg(uring_engine_only)]
+        {
+            self.backend_conns[conn_index as usize].close_notify_queued
+                || self
+                    .tls_table
+                    .as_ref()
+                    .is_some_and(|t| t.close_notify_sent(conn_index))
+        }
+        #[cfg(not(uring_engine_only))]
+        {
+            self.backend_conns[conn_index as usize].close_notify_queued
+        }
     }
 
     /// This driver records connection errors only in the executor.

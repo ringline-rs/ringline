@@ -1013,7 +1013,7 @@ pub(crate) const QUEUED_RECORD_ROOM: usize = 64;
 /// partial record on a second call; the reservation covers both calls and up
 /// to [`QUEUED_RECORD_ROOM`] of queued records, so `out` does not grow
 /// part-way through the send.
-#[cfg_attr(has_io_uring, allow(dead_code))]
+#[cfg_attr(any(has_io_uring, uring_engine_only), allow(dead_code))]
 pub(crate) fn encrypt_to_vec(
     tls_conn: &mut TlsConn,
     plaintext: &[u8],
