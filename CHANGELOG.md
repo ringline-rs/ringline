@@ -10,6 +10,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ### Added
 
 - In the opt-in portable-driver build on io_uring
+  (`RUSTFLAGS="--cfg ringline_uring_backend"` on Linux 6.8+), TLS records are
+  sealed into send-pool slots (with receive-path sealed output waiting for
+  slots when the pool is full and `SendHalf::send_pool_held` counting held
+  slots), and `ConfigBuilder::tls_send_zc_threshold`,
+  `tls_send_zc_registered`, and `tls_send_zc_pool_huge_pages` send coalesced
+  runs of two or more TLS ciphertext slots zero-copy (`SENDMSG_ZC`, naming the
+  registered send pool when enabled and permitted by the fixed-buffer send
+  probe) with `F_NOTIF` slot release, the half-pool zero-copy slot limit,
+  `RLIMIT_MEMLOCK` accounting (including per-listener `bind_tls` configs),
+  copying fallback on Unix-domain sockets, `zero_copy_hold_cap`, half-pool
+  refusal, or `-ENOMEM`, and the `ringline/tls_zc_pool` and `ringline/ring`
+  (`tls_send_zc`, `tls_send_zc_fixed`) counters, matching the io_uring driver.
+
+- In the opt-in portable-driver build on io_uring
   (`RUSTFLAGS="--cfg ringline_uring_backend"` on Linux 6.8+), plaintext
   zero-copy sends (`SendHalf::send_parts`, `AsyncSendBuilder::build`,
   `AsyncSendBuilder::submit_batch`, `AsyncSendBuilder::submit_batch_admitted`,

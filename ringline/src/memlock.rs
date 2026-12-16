@@ -840,7 +840,11 @@ mod memlock_required_tests {
         assert_eq!(memlock_required(&off, 2, false, PAGE), 0);
         let on = tls(pool(builder()).tls_send_zc_threshold(1).build().unwrap());
         // 15000 bytes is 4 pages.
-        let expect = if cfg!(has_io_uring) { 2 * 4 * PAGE } else { 0 };
+        let expect = if cfg!(any(has_io_uring, uring_engine_only)) {
+            2 * 4 * PAGE
+        } else {
+            0
+        };
         assert_eq!(memlock_required(&on, 2, false, PAGE), expect);
         // On huge pages the mapping is rounded up to 2 MiB.
         let huge = tls(pool(builder())
@@ -848,7 +852,11 @@ mod memlock_required_tests {
             .tls_send_zc_pool_huge_pages(true)
             .build()
             .unwrap());
-        let expect = if cfg!(has_io_uring) { 2 * (2 << 20) } else { 0 };
+        let expect = if cfg!(any(has_io_uring, uring_engine_only)) {
+            2 * (2 << 20)
+        } else {
+            0
+        };
         assert_eq!(memlock_required(&huge, 2, false, PAGE), expect);
         // No slot past the regions: not registered, not counted.
         let full = tls(pool(builder())

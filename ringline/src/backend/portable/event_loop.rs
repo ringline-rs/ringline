@@ -897,6 +897,17 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         // dropped with the queue.
         if cs.established && matches!(cs.read, ReadHalf::Error) {
             cs.write = crate::connection::WriteHalf::Shutdown;
+            #[cfg(uring_engine_only)]
+            {
+                if self
+                    .driver
+                    .take_sealed(conn_index)
+                    .is_some_and(|s| s.close_notify)
+                {
+                    self.driver.drop_retained_close_notify_flag(conn_index);
+                }
+                self.driver.sync_sealed(&mut self.executor);
+            }
             self.wake_writable(conn_index);
             return;
         }
@@ -919,6 +930,17 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             if let Some(cs) = self.driver.connections.get_mut(conn_index) {
                 cs.write = crate::connection::WriteHalf::Shutdown;
                 cs.failed_after_eof = true;
+            }
+            #[cfg(uring_engine_only)]
+            {
+                if self
+                    .driver
+                    .take_sealed(conn_index)
+                    .is_some_and(|s| s.close_notify)
+                {
+                    self.driver.drop_retained_close_notify_flag(conn_index);
+                }
+                self.driver.sync_sealed(&mut self.executor);
             }
             self.wake_writable(conn_index);
             return;
@@ -1050,30 +1072,69 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         // The feed's plaintext is recorded as the growth of `recv_buffered`,
         // before `apply_tls_recv_result` moves any of it to a forward.
         let buffered_before_feed = self.driver.arrival_feed_start(conn_index);
-        let Some(tls_table) = self.driver.tls_table.as_mut() else {
-            return;
+        #[cfg(not(uring_engine_only))]
+        let tls_result = {
+            let Some(tls_table) = self.driver.tls_table.as_mut() else {
+                return;
+            };
+            // SAFETY: the receive came from `tls_recv_arm` for this connection,
+            // and the backend wrote `received` bytes at its target, within the
+            // length it was armed with.
+            let mut out = std::mem::take(&mut self.driver.tls_out);
+            let tls_result = unsafe {
+                crate::tls::backend_mio::feed_tls_received_mio(
+                    tls_table,
+                    &mut self.driver.accumulators,
+                    &mut out,
+                    conn_index,
+                    buf,
+                    received,
+                )
+            };
+            self.driver
+                .arrival_feed_end(conn_index, buffered_before_feed);
+            // Handshake output and alerts go out behind what is queued.
+            for bytes in out.drain(..) {
+                self.driver.queue_send(idx, PendingSend::plain(bytes));
+            }
+            self.driver.tls_out = out;
+            tls_result
         };
-        // SAFETY: the receive came from `tls_recv_arm` for this connection,
-        // and the backend wrote `received` bytes at its target, within the
-        // length it was armed with.
-        let mut out = std::mem::take(&mut self.driver.tls_out);
-        let tls_result = unsafe {
-            crate::tls::backend_mio::feed_tls_received_mio(
-                tls_table,
-                &mut self.driver.accumulators,
-                &mut out,
-                conn_index,
-                buf,
-                received,
-            )
+        #[cfg(uring_engine_only)]
+        let tls_result = {
+            let hold = self.driver.sealed_waiting(conn_index);
+            let Some(tls_table) = self.driver.tls_table.as_mut() else {
+                return;
+            };
+            let mut out = crate::tls::backend_portable_uring::TlsOutput {
+                chunks: &mut self.driver.tls_out_scratch,
+                held: &mut self.driver.tls_held_scratch,
+                hold,
+            };
+            // SAFETY: the receive came from `tls_recv_arm` for this connection,
+            // and the backend wrote `received` bytes at its target, within the
+            // length it was armed with.
+            let mut tls_result = unsafe {
+                crate::tls::backend_portable_uring::feed_tls_received(
+                    tls_table,
+                    &mut self.driver.accumulators,
+                    &mut self.driver.send_copy_pool,
+                    conn_index,
+                    generation,
+                    buf,
+                    received,
+                    &mut out,
+                )
+            };
+            self.driver
+                .arrival_feed_end(conn_index, buffered_before_feed);
+            if !self.place_tls_output(conn_index) {
+                tls_result = crate::tls::TlsRecvResult::Error(io::Error::other(
+                    "TLS output waiting for send-pool slots is over its limit",
+                ));
+            }
+            tls_result
         };
-        self.driver
-            .arrival_feed_end(conn_index, buffered_before_feed);
-        // Handshake output and alerts go out behind what is queued.
-        for bytes in out.drain(..) {
-            self.driver.queue_send(idx, PendingSend::plain(bytes));
-        }
-        self.driver.tls_out = out;
         self.apply_tls_recv_result(conn_index, tls_result);
         if !self.is_live(conn_index, generation) {
             return;
@@ -1087,6 +1148,34 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         } else {
             self.driver.queue_recv_idle(conn_index);
         }
+    }
+
+    /// Queue TLS output placed in `tls_out_scratch` as pool-backed sends, and
+    /// hold any `tls_held_scratch` bytes behind a sealed ticket in the
+    /// admission queue immediately (`sync_sealed`). Returns `false` if
+    /// `hold_sealed` refuses the held bytes.
+    #[cfg(uring_engine_only)]
+    fn place_tls_output(&mut self, conn_index: u32) -> bool {
+        let idx = conn_index as usize;
+        if !self.driver.tls_out_scratch.is_empty() {
+            let mut chunks = std::mem::take(&mut self.driver.tls_out_scratch);
+            for chunk in chunks.drain(..) {
+                self.driver.queue_send(
+                    idx,
+                    PendingSend::pool_slot(chunk.slot, chunk.ptr, chunk.len as usize, None),
+                );
+            }
+            self.driver.tls_out_scratch = chunks;
+        }
+        if self.driver.tls_held_scratch.is_empty() {
+            return true;
+        }
+        let held = std::mem::take(&mut self.driver.tls_held_scratch);
+        let ok = self.driver.hold_sealed(conn_index, &held, false, true);
+        self.driver.tls_held_scratch = held;
+        self.driver.tls_held_scratch.clear();
+        self.driver.sync_sealed(&mut self.executor);
+        ok
     }
 
     /// A TLS connection's `Recv` returned 0: the peer's FIN. A FIN without
@@ -1270,14 +1359,50 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         // TLS client path: queue the ClientHello and arm the receive for
         // the server's flight; the connect waiter is woken when the
         // handshake completes (`apply_tls_recv_result`).
-        if tls && let Some(ref mut tls_table) = self.driver.tls_table {
-            let mut out = std::mem::take(&mut self.driver.tls_out);
-            crate::tls::backend_mio::flush_tls_output_mio_queued(tls_table, &mut out, conn_index);
-            for bytes in out.drain(..) {
-                self.driver.queue_send(idx, PendingSend::plain(bytes));
-            }
-            self.driver.tls_out = out;
+        if tls && self.driver.tls_table.is_some() {
             let generation = self.driver.connections.generation(conn_index);
+            #[cfg(not(uring_engine_only))]
+            if let Some(ref mut tls_table) = self.driver.tls_table {
+                let mut out = std::mem::take(&mut self.driver.tls_out);
+                crate::tls::backend_mio::flush_tls_output_mio_queued(
+                    tls_table, &mut out, conn_index,
+                );
+                for bytes in out.drain(..) {
+                    self.driver.queue_send(idx, PendingSend::plain(bytes));
+                }
+                self.driver.tls_out = out;
+            }
+            #[cfg(uring_engine_only)]
+            {
+                let hold = self.driver.sealed_waiting(conn_index);
+                let flushed = if let Some(ref mut tls_table) = self.driver.tls_table {
+                    let mut out = crate::tls::backend_portable_uring::TlsOutput {
+                        chunks: &mut self.driver.tls_out_scratch,
+                        held: &mut self.driver.tls_held_scratch,
+                        hold,
+                    };
+                    crate::tls::backend_portable_uring::flush_tls_output(
+                        tls_table,
+                        &mut self.driver.send_copy_pool,
+                        conn_index,
+                        generation,
+                        &mut out,
+                    )
+                } else {
+                    true
+                };
+                let placed = self.place_tls_output(conn_index);
+                if !flushed || !placed {
+                    let err = if !placed {
+                        io::Error::other("TLS output waiting for send-pool slots is over its limit")
+                    } else {
+                        io::Error::other("TLS handshake output failed")
+                    };
+                    self.executor.wake_connect(conn_index, Err(err));
+                    self.driver.close_connection(conn_index);
+                    return;
+                }
+            }
             let driver = &mut self.driver;
             driver
                 .handshake_deadlines
@@ -1596,6 +1721,17 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         self.driver.clear_pending_sends(conn_index as usize, || {
             crate::backend::portable::driver::clone_io_error(&e)
         });
+        #[cfg(uring_engine_only)]
+        {
+            if self
+                .driver
+                .take_sealed(conn_index)
+                .is_some_and(|s| s.close_notify)
+            {
+                self.driver.drop_retained_close_notify_flag(conn_index);
+            }
+            self.driver.sync_sealed(&mut self.executor);
+        }
         // The reader learns of the write error too: the connection is going
         // away because of it, not because the peer closed.
         self.abort_connection(conn_index, e);
@@ -1769,6 +1905,8 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 && !deadline_passed
                 && self.driver.queue_close_notify(conn_index)
             {
+                #[cfg(uring_engine_only)]
+                self.driver.sync_sealed(&mut self.executor);
                 // A bounded send that began waiting for send-pool capacity
                 // after `close()` would be refused behind the alert: fail
                 // it now, so it does not hold the head of the worker's
@@ -1780,8 +1918,57 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                     io::ErrorKind::NotConnected,
                     "connection is closing",
                 );
-                i += 1;
-                continue;
+                #[cfg(not(uring_engine_only))]
+                {
+                    i += 1;
+                    continue;
+                }
+                #[cfg(uring_engine_only)]
+                if self.driver.close_waits_for_sends(idx) {
+                    i += 1;
+                    continue;
+                }
+            }
+            #[cfg(uring_engine_only)]
+            {
+                let send_failed = self.driver.backend_conns[idx].send_failed;
+                let write_shut = self
+                    .driver
+                    .connections
+                    .get(conn_index)
+                    .is_some_and(|c| matches!(c.write, crate::connection::WriteHalf::Shutdown));
+                let has_stream = self.driver.has_stream(idx);
+                if !outstanding
+                    && !aborted
+                    && !deadline_passed
+                    && !send_failed
+                    && !write_shut
+                    && has_stream
+                    && self.driver.place_sealed_at_close(conn_index)
+                {
+                    self.driver.sync_sealed(&mut self.executor);
+                    let generation = self.driver.connections.generation(conn_index);
+                    self.executor.fail_waiting_bounded_sends(
+                        conn_index,
+                        generation,
+                        io::ErrorKind::NotConnected,
+                        "connection is closing",
+                    );
+                    i += 1;
+                    continue;
+                }
+                if aborted || send_failed || !has_stream {
+                    if self
+                        .driver
+                        .take_sealed(conn_index)
+                        .is_some_and(|s| s.close_notify)
+                    {
+                        self.driver.drop_retained_close_notify_flag(conn_index);
+                    }
+                } else if deadline_passed || write_shut {
+                    self.driver.drop_sealed(conn_index);
+                }
+                self.driver.sync_sealed(&mut self.executor);
             }
             self.driver.pending_closes.swap_remove(i);
 
@@ -1837,11 +2024,60 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// queue asks for a scan (`Executor::send_scan_due`): a waiter can become
     /// able to pass the head without any permit coming back.
     fn wake_capacity_if_released(&mut self) {
-        if self.driver.capacity_released || self.executor.send_scan_due() {
-            self.driver.capacity_released = false;
+        #[cfg(uring_engine_only)]
+        self.driver.sync_sealed(&mut self.executor);
+        if !(self.driver.capacity_released || self.executor.send_scan_due()) {
+            return;
+        }
+        self.driver.capacity_released = false;
+        #[cfg(not(uring_engine_only))]
+        {
             let driver = &self.driver;
             self.executor
                 .wake_send_capacity_in(&driver.send_copy_pool, |conn| driver.send_idle(conn));
+        }
+        #[cfg(uring_engine_only)]
+        {
+            let mut serve = Vec::new();
+            loop {
+                let driver = &self.driver;
+                self.executor
+                    .wake_send_capacity_in(&driver.send_copy_pool, |conn| driver.send_idle(conn));
+                self.executor.take_sealed_serve(&mut serve);
+                if serve.is_empty() {
+                    return;
+                }
+                let mut head_served = false;
+                for ticket in serve.drain(..) {
+                    let Some(conn_index) = self.executor.sealed_ticket_conn(ticket) else {
+                        continue;
+                    };
+                    let was_head = self.executor.is_send_head(ticket);
+                    let passing = !was_head
+                        && matches!(
+                            self.executor.send_admission_order(),
+                            crate::SendAdmissionOrder::Budget { .. }
+                        );
+                    if passing {
+                        self.driver.send_copy_pool.begin_passing();
+                    }
+                    let served = self.driver.serve_sealed(conn_index);
+                    if passing {
+                        self.driver.send_copy_pool.end_passing();
+                    }
+                    if served {
+                        if passing {
+                            self.executor.mark_sealed_ticket_passed(ticket);
+                        } else {
+                            self.executor.remove_sealed_ticket(ticket);
+                        }
+                        head_served |= was_head;
+                    }
+                }
+                if !head_served {
+                    return;
+                }
+            }
         }
     }
 
@@ -6202,14 +6438,34 @@ mod tests {
     /// until teardown.
     #[test]
     fn a_bounded_tls_send_waiting_when_the_close_notify_is_queued_fails() {
-        let (mut el, ctx, _peer, held) = tls_conn_with_a_full_pool();
-        let conn_index = ctx.conn_index;
+        let config = ConfigBuilder::new()
+            .workers(1)
+            .pin_to_core(false)
+            .max_connections(16)
+            .send_pool(4, 16448)
+            .no_fs()
+            .build()
+            .expect("valid test config");
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, _client) = attach_conn(&mut el.driver);
+        let _peer = install_handshaked_tls(&mut el, conn_index);
+        let ctx = ConnCtx::new(conn_index, el.driver.connections.generation(conn_index));
+        // Leave one slot free so `queue_close_notify` places the alert into
+        // the send pool on `uring_engine_only`, while a two-slot bounded send
+        // still waits for capacity.
+        let free = el.driver.send_copy_pool.free_count();
+        let held = el
+            .driver
+            .send_copy_pool
+            .reserve_slots(crate::buffer::send_copy::SlotOwner::NONE, free - 1)
+            .expect("all but one free slot");
         el.driver.close_connection(conn_index);
-        let mut send = Box::pin(ctx.send_backpressured(b"after the close"));
+        let payload = [b'a'; 20_000];
+        let mut send = Box::pin(ctx.send_backpressured(&payload));
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
         assert!(
             in_poll(&mut el, || send.as_mut().poll(&mut cx)).is_pending(),
-            "the pool is full"
+            "only one slot is free"
         );
         el.drain_pending_closes();
         assert!(
@@ -6424,5 +6680,168 @@ mod tests {
         config.tick_timeout_us = 250_000;
         let (mut el, _wake) = test_loop(&config);
         assert_eq!(el.compute_poll_timeout(), Some(Duration::from_millis(250)));
+    }
+
+    /// `shutdown_write` defers behind waiting `SealedOutput`, submitting
+    /// `ShutdownWrite` only after the sealed records are placed and drained.
+    #[cfg(uring_engine_only)]
+    #[test]
+    fn shutdown_write_waits_for_held_sealed_output() {
+        use crate::connection::WriteHalf;
+        let (mut el, ctx, _peer, held) = tls_conn_with_a_full_pool();
+        let conn_index = ctx.conn_index;
+        let conn = token(&el.driver, conn_index);
+        assert!(
+            el.driver
+                .hold_sealed(conn_index, b"sealed-record", false, true)
+        );
+        el.driver.sync_sealed(&mut el.executor);
+
+        el.driver.make_ctx().shutdown_write(conn);
+        assert_eq!(
+            el.driver.connections.get(conn_index).unwrap().write,
+            WriteHalf::ShutdownPending,
+            "must defer FIN while sealed output waits"
+        );
+        assert!(!el.driver.backend_conns[conn_index as usize].shutdown_due);
+
+        el.driver.submit_dirty_sends();
+        assert_eq!(
+            el.driver.connections.get(conn_index).unwrap().write,
+            WriteHalf::ShutdownPending,
+            "must not submit ShutdownWrite while sealed output still waits"
+        );
+
+        el.driver.send_copy_pool.release_reservation(held);
+        el.driver.capacity_released = true;
+        el.wake_capacity_if_released();
+        assert!(!el.driver.sealed_waiting(conn_index));
+        assert!(!el.executor.send_waiting_on(conn_index));
+        el.driver.submit_dirty_sends();
+        pump_until(&mut el, |el| {
+            el.driver
+                .connections
+                .get(conn_index)
+                .is_some_and(|c| matches!(c.write, WriteHalf::Shutdown))
+        });
+    }
+
+    /// Keeping an established TLS connection open for unread plaintext in
+    /// `abort_connection` drops any waiting `SealedOutput` and removes its
+    /// ticket, so returning pool slots do not queue onto the dead socket.
+    #[cfg(uring_engine_only)]
+    #[test]
+    fn abort_connection_with_unread_plaintext_drops_held_sealed_output() {
+        use metriken::CounterGroupMetric;
+        let (mut el, ctx, _peer, held) = tls_conn_with_a_full_pool();
+        let conn_index = ctx.conn_index;
+        {
+            let cs = el.driver.connections.get_mut(conn_index).unwrap();
+            cs.read = ReadHalf::Eof { truncated: false };
+        }
+        assert!(el.driver.accumulators.append(conn_index, b"unread"));
+        assert!(el.driver.hold_sealed(conn_index, b"alert", true, false));
+        el.driver.sync_sealed(&mut el.executor);
+        assert!(el.executor.send_waiting_on(conn_index));
+
+        let dropped_before = crate::metrics::POOL
+            .counter_value(crate::metrics::pool::CLOSE_NOTIFY_DROPPED)
+            .unwrap_or(0);
+        el.abort_connection(conn_index, io::Error::from_raw_os_error(libc::EPIPE));
+
+        assert!(el.driver.connections.get(conn_index).is_some());
+        assert!(
+            el.driver
+                .connections
+                .get(conn_index)
+                .unwrap()
+                .failed_after_eof
+        );
+        assert!(!el.driver.sealed_waiting(conn_index));
+        assert!(!el.executor.send_waiting_on(conn_index));
+        assert!(
+            crate::metrics::POOL
+                .counter_value(crate::metrics::pool::CLOSE_NOTIFY_DROPPED)
+                .unwrap_or(0)
+                > dropped_before
+        );
+        el.driver.send_copy_pool.release_reservation(held);
+    }
+
+    /// When a closing TLS connection has no free send-pool slot at the close
+    /// drain, a single `drain_pending_closes` drops the held output behind a
+    /// bare FIN, counts `bare_fin_closes` and `CLOSE_NOTIFY_DROPPED`, clears
+    /// `close_notify_queued`, and removes the ticket.
+    #[cfg(uring_engine_only)]
+    #[test]
+    fn held_tls_output_without_a_slot_at_the_close_drain_ends_with_a_bare_fin() {
+        use metriken::CounterGroupMetric;
+        let (mut el, ctx, _peer, held) = tls_conn_with_a_full_pool();
+        let conn_index = ctx.conn_index;
+        assert!(el.driver.hold_sealed(conn_index, b"sealed", false, true));
+        el.driver.sync_sealed(&mut el.executor);
+        el.driver.close_connection(conn_index);
+
+        let dropped_before = crate::metrics::POOL
+            .counter_value(crate::metrics::pool::CLOSE_NOTIFY_DROPPED)
+            .unwrap_or(0);
+        el.drain_pending_closes();
+
+        assert!(el.driver.pending_closes.is_empty());
+        assert!(!el.driver.sealed_waiting(conn_index));
+        assert_eq!(el.driver.bare_fin_closes, 1);
+        assert!(!el.driver.backend_conns[conn_index as usize].close_notify_queued);
+        assert!(
+            crate::metrics::POOL
+                .counter_value(crate::metrics::pool::CLOSE_NOTIFY_DROPPED)
+                .unwrap_or(0)
+                > dropped_before
+        );
+        assert!(!el.executor.send_waiting_on(conn_index));
+        el.driver.send_copy_pool.release_reservation(held);
+    }
+
+    /// A send error with waiting `SealedOutput` and no unread plaintext drops
+    /// the sealed output immediately without re-queueing it onto the failed
+    /// socket during `drain_pending_closes` or counting `bare_fin_closes`.
+    #[cfg(uring_engine_only)]
+    #[test]
+    fn fail_connection_on_send_error_drops_held_sealed_output_without_bare_fin() {
+        use metriken::CounterGroupMetric;
+        let (mut el, ctx, _peer, held) = tls_conn_with_a_full_pool();
+        let conn_index = ctx.conn_index;
+        el.driver.backend_conns[conn_index as usize].send_failed = true;
+        assert!(el.driver.hold_sealed(conn_index, b"alert", true, false));
+        el.driver.sync_sealed(&mut el.executor);
+        assert!(el.executor.send_waiting_on(conn_index));
+
+        let dropped_before = crate::metrics::POOL
+            .counter_value(crate::metrics::pool::CLOSE_NOTIFY_DROPPED)
+            .unwrap_or(0);
+        el.fail_connection_on_send_error(conn_index, io::Error::from_raw_os_error(libc::EPIPE));
+
+        assert!(!el.driver.sealed_waiting(conn_index));
+        assert!(!el.executor.send_waiting_on(conn_index));
+        assert_eq!(el.driver.bare_fin_closes, 0);
+        assert!(!el.driver.backend_conns[conn_index as usize].close_notify_queued);
+        assert!(
+            crate::metrics::POOL
+                .counter_value(crate::metrics::pool::CLOSE_NOTIFY_DROPPED)
+                .unwrap_or(0)
+                > dropped_before
+        );
+
+        // Even if a late receive places sealed output on a send_failed closing
+        // connection once slots free up, drain_pending_closes drops it without
+        // re-queueing or incrementing bare_fin_closes.
+        el.driver.send_copy_pool.release_reservation(held);
+        assert!(el.driver.hold_sealed(conn_index, b"late", false, false));
+        el.driver.sync_sealed(&mut el.executor);
+        el.drain_pending_closes();
+
+        assert!(el.driver.pending_closes.is_empty());
+        assert!(!el.driver.sealed_waiting(conn_index));
+        assert!(!el.executor.send_waiting_on(conn_index));
+        assert_eq!(el.driver.bare_fin_closes, 0);
     }
 }

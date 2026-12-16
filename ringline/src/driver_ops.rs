@@ -474,11 +474,12 @@ pub(crate) trait DriverIo {
     // ── sends ───────────────────────────────────────────────────────────
 
     /// Bring the send queues' sealed TLS output up to date. A no-op on the
-    /// portable driver, which holds no sealed output.
+    /// portable driver outside `ringline_uring_backend`, which holds no sealed
+    /// output.
     fn sync_sealed_output(&mut self, executor: &mut Executor);
 
-    /// Whether sealed TLS output waits on `conn_index`. False on the portable
-    /// driver.
+    /// Whether sealed TLS output waits on `conn_index`. Always false on the
+    /// portable driver outside `ringline_uring_backend`.
     fn sealed_output_waiting(&self, conn_index: u32) -> bool;
 
     /// Whether `conn_index`'s TLS close_notify is queued, after which sends
