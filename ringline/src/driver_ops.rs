@@ -6,14 +6,18 @@
 //! call resolves statically to one implementation. Nothing names
 //! `dyn DriverOps`.
 //!
-//! The io_uring driver alone supports `send_parts` and the NVMe operations
-//! here (`open_nvme_device`, `close_nvme_device`, `nvme_lba_size`,
-//! `nvme_flush`); the portable driver's implementations refuse them with
-//! [`io::ErrorKind::Unsupported`]. The trait does not cover every operation:
-//! `nvme_read` and `nvme_write` are inherent methods of both contexts, and
-//! io_uring-only operations such as `send_parts_awaited`,
-//! `zero_copy_over_cap` and the batch checks are inherent methods of the
-//! io_uring `DriverCtx`.
+//! The io_uring driver alone supports the NVMe operations here
+//! (`open_nvme_device`, `close_nvme_device`, `nvme_lba_size`, `nvme_flush`);
+//! the portable driver's implementations refuse them with
+//! [`io::ErrorKind::Unsupported`]. `send_parts` and the batch zero-copy
+//! operations are supported on the io_uring driver and on the portable driver
+//! running on `UringBackend` (`uring_engine_only`), and refused with
+//! [`io::ErrorKind::Unsupported`] on `MioBackend` and `RingkernBackend`. The
+//! trait does not cover every operation: `nvme_read` and `nvme_write` are
+//! inherent methods of both contexts, and `send_parts_awaited`,
+//! `zero_copy_over_cap` and the batch checks (`batch_plain_slots`,
+//! `batch_plain_ready`) are inherent methods on `DriverCtx` where zero-copy
+//! sends are compiled (`has_io_uring` and `uring_engine_only`).
 //!
 //! [`DriverCore`] holds the borrows both contexts make of their driver's
 //! state, so an operation whose body is the same on both drivers is a
@@ -207,21 +211,21 @@ pub(crate) trait DriverOps<'a> {
     fn send_bounded(&mut self, conn: ConnId, data: &[u8], id: SendId) -> io::Result<()>;
 
     /// Begin a scatter-gather send of copy and zero-copy guard parts on
-    /// `conn`. A driver without zero-copy sends refuses it with
-    /// [`io::ErrorKind::Unsupported`]; only the io_uring arms of shared code
-    /// call it.
-    #[cfg_attr(not(has_io_uring), allow(dead_code))]
+    /// `conn`. A driver without zero-copy sends (`MioBackend`,
+    /// `RingkernBackend`) refuses it with [`io::ErrorKind::Unsupported`].
+    #[cfg_attr(not(any(has_io_uring, uring_engine_only)), allow(dead_code))]
     fn send_parts(&mut self, conn: ConnId) -> io::Result<Self::PartsBuilder<'_>>;
 
     /// Whether a send batch on `conn_index` goes out through
     /// [`submit_batch_zero_copy`](Self::submit_batch_zero_copy) rather than
     /// gathered into one copy: a plaintext connection on a driver with zero-copy
-    /// sends. False on the portable driver.
+    /// sends (`has_io_uring` or `uring_engine_only`). False on `MioBackend` and
+    /// `RingkernBackend`.
     fn batch_zero_copy(&self, conn_index: u32) -> bool;
 
     /// The send-pool slots a [`batch_zero_copy`](Self::batch_zero_copy)
-    /// batch of `parts` takes. The portable driver refuses it with
-    /// [`io::ErrorKind::Unsupported`].
+    /// batch of `parts` takes. `MioBackend` and `RingkernBackend` refuse it
+    /// with [`io::ErrorKind::Unsupported`].
     fn batch_zero_copy_slots(
         &self,
         parts: &[crate::handler::SendPart<'_>],
@@ -230,8 +234,8 @@ pub(crate) trait DriverOps<'a> {
     /// Submit a [`batch_zero_copy`](Self::batch_zero_copy) batch of `parts`
     /// on `conn` under `id` through [`send_parts`](Self::send_parts), and
     /// return how many parts were submitted. Every check runs before a part
-    /// is consumed, so on `Err` `parts` holds every part. The portable driver
-    /// refuses it with [`io::ErrorKind::Unsupported`].
+    /// is consumed, so on `Err` `parts` holds every part. `MioBackend` and
+    /// `RingkernBackend` refuse it with [`io::ErrorKind::Unsupported`].
     fn submit_batch_zero_copy(
         &mut self,
         conn: ConnId,

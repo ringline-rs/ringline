@@ -823,6 +823,9 @@ pub enum SendPart<'a> {
     Guard(GuardBox),
 }
 
+#[cfg(uring_engine_only)]
+pub use crate::backend::portable::ctx::SendBuilder;
+
 #[cfg(has_io_uring)]
 /// Part type in a scatter-gather send.
 #[derive(Clone, Copy)]

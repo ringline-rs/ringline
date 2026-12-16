@@ -178,7 +178,7 @@ impl CloseDrains {
     }
 }
 
-/// The most queued entries one `SendV` or `SendVFixed` carries.
+/// The most queued entries one `SendV` carries.
 pub(crate) const MAX_SEND_IOVECS: usize = 1024;
 
 /// The most bytes one `Send` or `SendV` carries: a completion reports the
@@ -318,6 +318,10 @@ pub(crate) struct InFlightSend {
     /// that followed its submission, or a completion of it, progress or
     /// final, carried `F_WAITED`.
     pub(crate) waited: bool,
+    /// `Driver::send_slab` entry for an in-flight `Op::SendZc` (including
+    /// while awaiting `F_NOTIF` after the operation completion).
+    #[cfg(uring_engine_only)]
+    pub(crate) zc_slab: Option<u16>,
 }
 
 /// A `Recv` in flight and the buffer it writes into. Kept apart from the
@@ -364,19 +368,27 @@ impl RecvBuf {
     }
 }
 
-/// A guard-only send whose slices all lie inside one registered memory region
-/// (`Op::SendFixed` / `Op::SendVFixed`), held alive until the send's final
-/// completion arrives.
+/// Extra backing for a `PendingSend` on `UringBackend` (`uring_engine_only`)
+/// when the bytes do not live in `PendingSend::data`.
 #[cfg(uring_engine_only)]
-pub(crate) struct FixedGuardSend {
-    /// Guards keeping the underlying memory alive until the send completes.
-    pub(crate) _guards: Vec<crate::guard::GuardBox>,
-    /// Non-empty `(ptr, len)` slices read once when validated.
-    pub(crate) slices: Vec<(*const u8, usize)>,
-    /// Total length across `slices`.
-    pub(crate) total: usize,
-    /// Registered region containing every slice.
-    pub(crate) region: crate::buffer::fixed::RegionId,
+pub(crate) enum SendExtra {
+    /// Single `SendCopyPool` slot from `SendBuilder` copy-only or
+    /// small-gather. The slot is released when the send completes, fails, or
+    /// is discarded — never during `progress_send` while the backend still
+    /// references `ptr`.
+    PoolSlot {
+        slot: u16,
+        ptr: *const u8,
+        len: usize,
+    },
+    /// Zero-copy send held in `Driver::send_slab` at `slab_idx`. `region`
+    /// names the registered region when guard-only from one region, or
+    /// `RegionId::UNREGISTERED` otherwise.
+    ZeroCopy {
+        slab_idx: u16,
+        region: crate::buffer::fixed::RegionId,
+        total: usize,
+    },
 }
 
 /// One queued send: the bytes, and how far into them earlier operations
@@ -396,7 +408,7 @@ pub(crate) struct FixedGuardSend {
 pub(crate) struct PendingSend {
     pub(crate) data: Vec<u8>,
     #[cfg(uring_engine_only)]
-    pub(crate) fixed: Option<FixedGuardSend>,
+    pub(crate) extra: Option<SendExtra>,
     pub(crate) offset: usize,
     pub(crate) send_id: Option<(SendId, u32)>,
     pub(crate) permit: Option<SlotReservation>,
@@ -410,8 +422,10 @@ impl PendingSend {
     /// Byte length of this entry's payload.
     pub(crate) fn byte_len(&self) -> usize {
         #[cfg(uring_engine_only)]
-        if let Some(ref fixed) = self.fixed {
-            return fixed.total;
+        match self.extra {
+            Some(SendExtra::PoolSlot { len, .. }) => return len,
+            Some(SendExtra::ZeroCopy { total, .. }) => return total,
+            None => {}
         }
         self.data.len()
     }
@@ -421,7 +435,7 @@ impl PendingSend {
         Self {
             data,
             #[cfg(uring_engine_only)]
-            fixed: None,
+            extra: None,
             offset: 0,
             send_id: None,
             permit: None,
@@ -435,7 +449,7 @@ impl PendingSend {
         Self {
             data,
             #[cfg(uring_engine_only)]
-            fixed: None,
+            extra: None,
             offset: 0,
             send_id: Some((id, len)),
             permit: None,
@@ -453,7 +467,7 @@ impl PendingSend {
         Self {
             data,
             #[cfg(uring_engine_only)]
-            fixed: None,
+            extra: None,
             offset: 0,
             send_id: Some((id, len)),
             permit: Some(permit),
@@ -461,14 +475,42 @@ impl PendingSend {
         }
     }
 
-    /// An awaited guard-only send from one registered region.
+    /// A send backed by one `SendCopyPool` slot (from `SendBuilder` copy-only
+    /// or small-gather).
     #[cfg(uring_engine_only)]
-    pub(crate) fn fixed_guards(fixed: FixedGuardSend, id: SendId, len: u32) -> Self {
+    pub(crate) fn pool_slot(
+        slot: u16,
+        ptr: *const u8,
+        len: usize,
+        send_id: Option<(SendId, u32)>,
+    ) -> Self {
         Self {
             data: Vec::new(),
-            fixed: Some(fixed),
+            extra: Some(SendExtra::PoolSlot { slot, ptr, len }),
             offset: 0,
-            send_id: Some((id, len)),
+            send_id,
+            permit: None,
+            waited_for_room: false,
+        }
+    }
+
+    /// A zero-copy send held in `Driver::send_slab` at `slab_idx`.
+    #[cfg(uring_engine_only)]
+    pub(crate) fn zero_copy(
+        slab_idx: u16,
+        region: crate::buffer::fixed::RegionId,
+        total: usize,
+        send_id: Option<(SendId, u32)>,
+    ) -> Self {
+        Self {
+            data: Vec::new(),
+            extra: Some(SendExtra::ZeroCopy {
+                slab_idx,
+                region,
+                total,
+            }),
+            offset: 0,
+            send_id,
             permit: None,
             waited_for_room: false,
         }
@@ -524,6 +566,7 @@ pub(crate) fn clone_io_error(e: &io::Error) -> io::Error {
 pub(crate) fn clear_pending_sends_into(
     queue: &mut VecDeque<PendingSend>,
     pool: &mut SendCopyPool,
+    #[cfg(uring_engine_only)] send_slab: &mut crate::buffer::send_slab::InFlightSendSlab,
     completions: &mut VecDeque<(SendId, io::Result<u32>)>,
     capacity_released: &mut bool,
     err: impl Fn() -> io::Error,
@@ -532,6 +575,23 @@ pub(crate) fn clear_pending_sends_into(
         if let Some(permit) = entry.permit {
             pool.release_reservation(permit);
             *capacity_released = true;
+        }
+        #[cfg(uring_engine_only)]
+        match entry.extra {
+            Some(SendExtra::PoolSlot { slot, .. }) => {
+                pool.release(slot);
+                *capacity_released = true;
+            }
+            Some(SendExtra::ZeroCopy { slab_idx, .. }) => {
+                send_slab.mark_awaiting_notifications(slab_idx);
+                if send_slab.should_release(slab_idx) {
+                    for ps in send_slab.release(slab_idx) {
+                        pool.release(ps);
+                        *capacity_released = true;
+                    }
+                }
+            }
+            None => {}
         }
         if let Some((id, _len)) = entry.send_id {
             completions.push_back((id, Err(err())));
@@ -589,9 +649,21 @@ fn backend_limits(config: &Config) -> Limits {
     // receive side (the connection's last one, then the drain's), a send
     // still writing the close_notify, a `SockOpt`, a `ReadClosed`, and the
     // `Close`.
+    // On `UringBackend`, up to `send_slab_slots` zero-copy sends can await
+    // `F_NOTIF` after their operation completion freed the connection's
+    // send-side slot.
+    #[cfg(uring_engine_only)]
+    let zc_notifs = config.send_slab_slots as usize;
+    #[cfg(not(uring_engine_only))]
+    let zc_notifs = 0;
     Limits {
         max_fds: 2 * max_connections + drain_cap + udp + 2 * max_files,
-        max_in_flight: 9 * max_connections + 5 * drain_cap + 2 * udp + max_file_ops + 2 * max_files,
+        max_in_flight: 9 * max_connections
+            + 5 * drain_cap
+            + 2 * udp
+            + max_file_ops
+            + 2 * max_files
+            + zc_notifs,
         max_file_ops,
     }
 }
@@ -704,9 +776,16 @@ pub(crate) struct Driver {
         all(target_os = "hermit", feature = "ringkern-backend")
     ))]
     pub(crate) region_rx: Option<crate::region_registry::RegionControlRx>,
-    /// `Config::send_zc_threshold`, for fixed-buffer sends on `UringBackend`.
+    /// Slab of in-flight zero-copy sends (and their guards/pool slots), held
+    /// until `F_NOTIF` arrives from `UringBackend`.
     #[cfg(uring_engine_only)]
-    pub(crate) send_zc_threshold: usize,
+    pub(crate) send_slab: crate::buffer::send_slab::InFlightSendSlab,
+    /// `Config::send_zc_threshold`, for zero-copy sends on `UringBackend`.
+    #[cfg(uring_engine_only)]
+    pub(crate) send_zc_threshold: u32,
+    /// `Config::zero_copy_hold_cap`, for zero-copy sends on `UringBackend`.
+    #[cfg(uring_engine_only)]
+    pub(crate) zero_copy_hold_cap: usize,
     pub(crate) resolve_tx: Option<crossbeam_channel::Sender<crate::resolver::ResolveResponse>>,
     pub(crate) resolver: Option<Arc<crate::resolver::ResolverPool>>,
     /// Spawner response channels.
@@ -1471,7 +1550,11 @@ impl Driver {
             ))]
             region_rx: None,
             #[cfg(uring_engine_only)]
-            send_zc_threshold: config.send_zc_threshold as usize,
+            send_slab: crate::buffer::send_slab::InFlightSendSlab::new(config.send_slab_slots),
+            #[cfg(uring_engine_only)]
+            send_zc_threshold: config.send_zc_threshold,
+            #[cfg(uring_engine_only)]
+            zero_copy_hold_cap: config.zero_copy_hold_cap,
             resolve_tx,
             resolver,
             spawn_rx,
@@ -1594,7 +1677,13 @@ impl Driver {
             backend_conns: &mut self.backend_conns,
             backend: &mut self.backend,
             #[cfg(uring_engine_only)]
+            send_slab: &mut self.send_slab,
+            #[cfg(uring_engine_only)]
             send_zc_threshold: self.send_zc_threshold,
+            #[cfg(uring_engine_only)]
+            zero_copy_hold_cap: self.zero_copy_hold_cap,
+            #[cfg(uring_engine_only)]
+            parts_id_carried: false,
             connect_deadlines: &mut self.connect_deadlines,
             connect_deadline_min: &mut self.connect_deadline_min,
             disk_io_pool: &self.disk_io_pool,
@@ -2387,6 +2476,8 @@ impl Driver {
         clear_pending_sends_into(
             &mut self.queued_sends[idx],
             &mut self.send_copy_pool,
+            #[cfg(uring_engine_only)]
+            &mut self.send_slab,
             &mut self.settled_sends,
             &mut self.capacity_released,
             err,
@@ -2660,14 +2751,23 @@ impl Driver {
         let mut total = 0usize;
         let mut partial = false;
         #[cfg(uring_engine_only)]
-        let mut fixed_region: Option<crate::buffer::fixed::RegionId> = None;
+        let mut zc_send: Option<(u16, crate::buffer::fixed::RegionId)> = None;
 
         #[cfg(uring_engine_only)]
-        if queue.front().is_some_and(|e| e.fixed.is_some()) {
+        if matches!(
+            queue.front().and_then(|e| e.extra.as_ref()),
+            Some(SendExtra::ZeroCopy { .. })
+        ) {
             let entry = queue.pop_front().expect("front exists");
-            let fixed = entry.fixed.as_ref().expect("fixed entry");
+            let Some(SendExtra::ZeroCopy {
+                slab_idx, region, ..
+            }) = entry.extra
+            else {
+                unreachable!()
+            };
             let mut skip = entry.offset;
-            for &(ptr, len) in &fixed.slices {
+            for v in self.send_slab.iovecs(slab_idx) {
+                let len = v.iov_len;
                 if skip >= len {
                     skip -= len;
                     continue;
@@ -2681,8 +2781,9 @@ impl Driver {
                 let take = avail.min(room);
                 if take > 0 {
                     iov.push(libc::iovec {
-                        // SAFETY: `skip < len` inside a validated region slice.
-                        iov_base: unsafe { ptr.add(skip) } as *mut libc::c_void,
+                        // SAFETY: `skip < len` inside a valid slab iovec.
+                        iov_base: unsafe { (v.iov_base as *const u8).add(skip) }
+                            as *mut libc::c_void,
                         iov_len: take,
                     });
                     total += take;
@@ -2693,23 +2794,40 @@ impl Driver {
                     break;
                 }
             }
-            fixed_region = Some(fixed.region);
+            zc_send = Some((slab_idx, region));
             entries.push(entry);
         }
 
         if entries.is_empty() {
             while let Some(front) = queue.front() {
                 #[cfg(uring_engine_only)]
-                if front.fixed.is_some() {
+                if matches!(front.extra, Some(SendExtra::ZeroCopy { .. })) {
                     break;
                 }
                 if iov.len() == MAX_SEND_IOVECS {
                     break;
                 }
-                let rest = &front.data[front.offset..];
+                #[cfg(uring_engine_only)]
+                let (base_ptr, rest_len) = match front.extra {
+                    Some(SendExtra::PoolSlot { ptr, len, .. }) => (
+                        // SAFETY: `front.offset <= len` inside the pool slot.
+                        unsafe { ptr.add(front.offset) },
+                        len - front.offset,
+                    ),
+                    Some(SendExtra::ZeroCopy { .. }) => unreachable!(),
+                    None => {
+                        let rest = &front.data[front.offset..];
+                        (rest.as_ptr(), rest.len())
+                    }
+                };
+                #[cfg(not(uring_engine_only))]
+                let (base_ptr, rest_len) = {
+                    let rest = &front.data[front.offset..];
+                    (rest.as_ptr(), rest.len())
+                };
                 let room = max_send_bytes - total;
-                let take = if rest.len() <= room {
-                    rest.len()
+                let take = if rest_len <= room {
+                    rest_len
                 } else if entries.is_empty() {
                     // Longer than one operation carries: send the first part,
                     // and put the entry back at the front when it completes.
@@ -2720,7 +2838,7 @@ impl Driver {
                 };
                 if take > 0 {
                     iov.push(libc::iovec {
-                        iov_base: rest.as_ptr() as *mut libc::c_void,
+                        iov_base: base_ptr as *mut libc::c_void,
                         iov_len: take,
                     });
                 }
@@ -2749,6 +2867,8 @@ impl Driver {
             settled: 0,
             settled_bytes: 0,
             written: 0,
+            #[cfg(uring_engine_only)]
+            zc_slab: zc_send.map(|(slab_idx, _)| slab_idx),
         };
         if total == 0 {
             // Only zero-length entries, which nothing writes: settle them
@@ -2756,25 +2876,26 @@ impl Driver {
             // (`DriverCtx::send`) is queued and reaches this.
             self.send_slots_free.push(slot);
             self.settle_entries(idx, &mut in_flight);
+            #[cfg(uring_engine_only)]
+            if let Some((slab_idx, _)) = zc_send {
+                self.send_slab.mark_awaiting_notifications(slab_idx);
+                if self.send_slab.should_release(slab_idx) {
+                    for ps in self.send_slab.release(slab_idx) {
+                        self.send_copy_pool.release(ps);
+                        self.capacity_released = true;
+                    }
+                }
+            }
             self.submit_sends(conn_index);
             return;
         }
         #[cfg(uring_engine_only)]
-        let op = if let Some(region) = fixed_region {
-            if in_flight.iov.len() == 1 {
-                Op::SendFixed {
-                    fd,
-                    buf: in_flight.iov[0].iov_base as *const u8,
-                    len: total as u32,
-                    region,
-                }
-            } else {
-                Op::SendVFixed {
-                    fd,
-                    iov: in_flight.iov.as_ptr(),
-                    iovcnt: in_flight.iov.len() as u32,
-                    region,
-                }
+        let op = if let Some((_, region)) = zc_send {
+            Op::SendZc {
+                fd,
+                iov: in_flight.iov.as_ptr(),
+                iovcnt: in_flight.iov.len() as u32,
+                region,
             }
         } else if in_flight.iov.len() == 1 {
             Op::Send {
@@ -2849,10 +2970,12 @@ impl Driver {
         }
     }
 
-    /// Settle the entries of a completed `Send` or `SendV` that no progress
-    /// completion settled (`settle_entry`). The last entry of a `partial`
-    /// operation goes back to the front of the queue with its offset moved
-    /// on.
+    /// Settle the entries of a completed `Send`, `SendV` or `SendZc` that no
+    /// progress completion settled (`settle_entry`). The last entry of a
+    /// `partial` operation goes back to the front of the queue with its offset
+    /// moved on. Any `SendExtra::PoolSlot` held by completed entries is
+    /// released here (never during `progress_send`, while the backend still
+    /// references the slot's bytes).
     fn settle_entries(&mut self, idx: usize, in_flight: &mut InFlightSend) {
         let mut entries = std::mem::take(&mut in_flight.entries);
         if in_flight.partial
@@ -2861,9 +2984,71 @@ impl Driver {
             last.offset += in_flight.total;
             self.queued_sends[idx].push_front(last);
         }
+        // Release pool slots of completed entries, including any whose send_id
+        // already settled on an earlier progress completion.
+        #[cfg(uring_engine_only)]
+        self.release_pool_slot_entries(&mut entries);
         // The first `settled` settled on progress completions.
         for mut entry in entries.into_iter().skip(in_flight.settled) {
             self.settle_entry(idx, &mut entry);
+        }
+    }
+
+    /// Release every `SendExtra::PoolSlot` in `entries` once the backend's
+    /// operation referencing them has completed.
+    #[cfg(uring_engine_only)]
+    fn release_pool_slot_entries(&mut self, entries: &mut [PendingSend]) {
+        for entry in entries {
+            if let Some(SendExtra::PoolSlot { slot, .. }) = entry.extra.take() {
+                self.send_copy_pool.release(slot);
+                self.capacity_released = true;
+            }
+        }
+    }
+
+    /// Account for the operation completion of a `SendZc` carrying `slab_idx`.
+    /// When `has_more` (`F_MORE`) is set, parks `slot` in `send_slots` until
+    /// `F_NOTIF` lands so the guards and copy slot stay alive; otherwise frees
+    /// `slot` and releases `slab_idx` once no notifications remain.
+    #[cfg(uring_engine_only)]
+    fn finish_zc_slab(
+        &mut self,
+        slot: u32,
+        conn_index: u32,
+        generation: u32,
+        slab_idx: u16,
+        has_more: bool,
+        final_part: bool,
+    ) {
+        if has_more {
+            self.send_slab.inc_pending_notifs(slab_idx);
+            if final_part {
+                self.send_slab.mark_awaiting_notifications(slab_idx);
+            }
+            self.send_slots[slot as usize] = Some(InFlightSend {
+                conn_index,
+                generation,
+                entries: Vec::new(),
+                settled: 0,
+                settled_bytes: 0,
+                written: 0,
+                iov: Vec::new(),
+                total: 0,
+                partial: false,
+                waited: false,
+                zc_slab: Some(slab_idx),
+            });
+        } else {
+            self.send_slots_free.push(slot);
+            if final_part {
+                self.send_slab.mark_awaiting_notifications(slab_idx);
+                if self.send_slab.should_release(slab_idx) {
+                    for pool_slot in self.send_slab.release(slab_idx) {
+                        self.send_copy_pool.release(pool_slot);
+                        self.capacity_released = true;
+                    }
+                }
+            }
         }
     }
 
@@ -2972,28 +3157,57 @@ impl Driver {
         result: i32,
         flags: u32,
     ) -> Option<(u32, io::Error)> {
+        #[cfg(uring_engine_only)]
+        use crate::backend::completion_backend::{F_MORE, F_NOTIF};
         use crate::backend::completion_backend::{F_PROGRESS, F_WAITED};
         let waited = flags & F_WAITED != 0;
         if flags & F_PROGRESS != 0 {
             self.progress_send(slot, result, waited);
             return None;
         }
+        #[cfg(uring_engine_only)]
+        if flags & F_NOTIF != 0 {
+            let Some(in_flight) = self.send_slots[slot as usize].take() else {
+                debug_assert!(false, "a Send F_NOTIF for an empty slot {slot}");
+                return None;
+            };
+            self.send_slots_free.push(slot);
+            if let Some(slab_idx) = in_flight.zc_slab {
+                self.send_slab.dec_pending_notifs(slab_idx);
+                if self.send_slab.should_release(slab_idx) {
+                    for pool_slot in self.send_slab.release(slab_idx) {
+                        self.send_copy_pool.release(pool_slot);
+                        self.capacity_released = true;
+                    }
+                }
+            }
+            return None;
+        }
         let Some(mut in_flight) = self.send_slots[slot as usize].take() else {
             debug_assert!(false, "a Send completion for an empty slot {slot}");
             return None;
         };
+        #[cfg(uring_engine_only)]
+        let (has_more, zc_slab) = (flags & F_MORE != 0, in_flight.zc_slab);
+        #[cfg(uring_engine_only)]
+        if zc_slab.is_none() {
+            self.send_slots_free.push(slot);
+        }
+        #[cfg(not(uring_engine_only))]
         self.send_slots_free.push(slot);
         let conn_index = in_flight.conn_index;
+        let generation = in_flight.generation;
         let idx = conn_index as usize;
         let live = self
             .connections
             .get(conn_index)
-            .is_some_and(|c| c.generation == in_flight.generation)
+            .is_some_and(|c| c.generation == generation)
             && self.backend_conns[idx].send == (SendSide::Send { slot });
         if !live {
             // The connection was torn down while the send was in flight, and
             // its `Close` cancelled it; `fail_in_flight_sends` took the ids
-            // and permits out. The bytes drop here.
+            // and permits out. Release any pool slots and handle the ZC slab
+            // entry (which still waits for `F_NOTIF` when `F_MORE` is set).
             debug_assert!(
                 in_flight
                     .entries
@@ -3001,6 +3215,13 @@ impl Driver {
                     .all(|e| e.send_id.is_none() && e.permit.is_none()),
                 "a stale send still holds an id or a permit"
             );
+            #[cfg(uring_engine_only)]
+            {
+                self.release_pool_slot_entries(&mut in_flight.entries);
+                if let Some(slab_idx) = zc_slab {
+                    self.finish_zc_slab(slot, conn_index, generation, slab_idx, has_more, true);
+                }
+            }
             return None;
         }
         self.backend_conns[idx].send = SendSide::Idle;
@@ -3017,6 +3238,13 @@ impl Driver {
                         .push_back((id, Err(clone_io_error(&err))));
                 }
             }
+            #[cfg(uring_engine_only)]
+            {
+                self.release_pool_slot_entries(&mut in_flight.entries);
+                if let Some(slab_idx) = zc_slab {
+                    self.finish_zc_slab(slot, conn_index, generation, slab_idx, has_more, true);
+                }
+            }
             return Some((conn_index, err));
         }
         debug_assert_eq!(
@@ -3030,7 +3258,13 @@ impl Driver {
         if waited {
             self.mark_waited(&mut in_flight);
         }
+        #[cfg(uring_engine_only)]
+        let partial = in_flight.partial;
         self.settle_entries(idx, &mut in_flight);
+        #[cfg(uring_engine_only)]
+        if let Some(slab_idx) = zc_slab {
+            self.finish_zc_slab(slot, conn_index, generation, slab_idx, has_more, !partial);
+        }
         if self.sends_outstanding(idx)
             || self
                 .connections
@@ -3137,7 +3371,7 @@ impl Drop for Driver {
         // backend closes its descriptors when it drops.
         let mut cancelled = Vec::new();
         #[cfg(uring_engine_only)]
-        let drain_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let drain_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         #[cfg(not(uring_engine_only))]
         let drain_deadline = std::time::Instant::now();
         let outstanding = self.backend.drain(&mut cancelled, drain_deadline);
@@ -3194,11 +3428,16 @@ impl Drop for Driver {
             }
         }
         // Any in-flight send left outstanding after `drain` may still be read
-        // by the kernel (for example, a fixed-buffer zero-copy send whose
-        // notification did not arrive before the deadline); leak its buffers
-        // and guards rather than dropping them (contract 8).
+        // by the kernel (for example, a zero-copy send whose notification did
+        // not arrive before the deadline); leak its buffers, slab entries and
+        // copy-pool memory rather than dropping them (contract 8).
         if !matches!(outstanding, Ok(0)) {
             std::mem::forget(std::mem::take(&mut self.send_slots));
+            #[cfg(uring_engine_only)]
+            {
+                self.send_slab.leak_in_flight();
+                self.send_copy_pool.leak_backing();
+            }
         }
     }
 }

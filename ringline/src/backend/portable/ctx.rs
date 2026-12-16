@@ -26,9 +26,19 @@ pub(crate) struct DriverCtx<'a> {
     pub(crate) backend_conns: &'a mut Vec<crate::backend::portable::driver::BackendConn>,
     /// The worker's backend (for `start_connect`).
     pub(crate) backend: &'a mut crate::backend::portable::PortableBackend,
-    /// `Config::send_zc_threshold`, for fixed-buffer sends on `UringBackend`.
+    /// Slab of in-flight zero-copy sends on `UringBackend`.
     #[cfg(uring_engine_only)]
-    pub(crate) send_zc_threshold: usize,
+    pub(crate) send_slab: &'a mut crate::buffer::send_slab::InFlightSendSlab,
+    /// `Config::send_zc_threshold`, for zero-copy sends on `UringBackend`.
+    #[cfg(uring_engine_only)]
+    pub(crate) send_zc_threshold: u32,
+    /// `Config::zero_copy_hold_cap`, for zero-copy sends on `UringBackend`.
+    #[cfg(uring_engine_only)]
+    pub(crate) zero_copy_hold_cap: usize,
+    /// Set when a [`SendBuilder`] with an awaited id queued or settled that id.
+    /// `AsyncSendBuilder::build` reads it after its closure returns.
+    #[cfg(uring_engine_only)]
+    pub(crate) parts_id_carried: bool,
     pub(crate) pending_closes: &'a mut Vec<u32>,
     /// Per-connection connect timeout deadlines.
     pub(crate) connect_deadlines: &'a mut Vec<Option<std::time::Instant>>,
@@ -97,6 +107,8 @@ impl<'a> DriverCtx<'a> {
         crate::backend::portable::driver::clear_pending_sends_into(
             &mut self.queued_sends[idx],
             self.core.send_copy_pool,
+            #[cfg(uring_engine_only)]
+            self.send_slab,
             self.core.settled_sends,
             self.core.capacity_released,
             err,
@@ -433,188 +445,107 @@ impl<'a> DriverCtx<'a> {
         Ok(0)
     }
 
-    /// Classify a batch of `SendPart`s for fixed-buffer sending on
-    /// `UringBackend`. On plaintext connections, every guard naming a
-    /// registered region is validated against the worker's fixed-buffer table
-    /// (returning `InvalidInput` on a bad region or out-of-bounds pointer).
-    /// Returns `Some((region, slices, total))` when the send is eligible to be
-    /// queued as a guard-only fixed-buffer send (plaintext,
-    /// `Caps::FIXED_BUFFER_SENDS`, no non-empty copy parts, all guards in one
-    /// registered region, total at least `send_zc_threshold`, at most
-    /// `MAX_SEND_IOVECS` non-empty slices); otherwise `None`, for the caller
-    /// to gather and copy.
+    /// [`send_parts`](DriverOps::send_parts), with `id` settled by the send's
+    /// completion once `submit` queues it. `submit` refuses an empty batch
+    /// with `InvalidInput`.
     #[cfg(uring_engine_only)]
-    #[allow(clippy::type_complexity)]
-    pub(crate) fn classify_fixed_guards_parts(
-        &self,
-        conn: ConnId,
-        parts: &[crate::handler::SendPart<'_>],
-    ) -> io::Result<
-        Option<(
-            crate::buffer::fixed::RegionId,
-            Vec<(*const u8, usize)>,
-            usize,
-        )>,
-    > {
-        let conn_state = self
-            .core
-            .connections
-            .get(conn.index)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "invalid connection"))?;
-        if conn_state.generation != conn.generation {
-            return Err(io::Error::new(
-                io::ErrorKind::NotConnected,
-                "stale connection",
-            ));
-        }
-        let tls =
-            !self.core.tls_table.is_null() && unsafe { (*self.core.tls_table).has(conn.index) };
-        if tls {
-            return Ok(None);
-        }
-        self.classify_fixed_guards_parts_plain(parts)
-    }
-
-    /// Plaintext half of
-    /// [`classify_fixed_guards_parts`](Self::classify_fixed_guards_parts),
-    /// called when the caller already checked that the connection is plaintext.
-    #[cfg(uring_engine_only)]
-    #[allow(clippy::type_complexity)]
-    fn classify_fixed_guards_parts_plain(
-        &self,
-        parts: &[crate::handler::SendPart<'_>],
-    ) -> io::Result<
-        Option<(
-            crate::buffer::fixed::RegionId,
-            Vec<(*const u8, usize)>,
-            usize,
-        )>,
-    > {
-        use crate::handler::SendPart;
-        let has_copy = parts
-            .iter()
-            .any(|p| matches!(p, SendPart::Copy(d) if !d.is_empty()));
-        let guards = parts.iter().filter_map(|p| match p {
-            SendPart::Guard(g) => Some(g),
-            SendPart::Copy(_) => None,
-        });
-        self.classify_fixed_guards_iter(guards, has_copy)
-    }
-
-    /// As [`classify_fixed_guards_parts`](Self::classify_fixed_guards_parts),
-    /// for a slice of guards built through `MioSendBuilder`.
-    #[cfg(uring_engine_only)]
-    #[allow(clippy::type_complexity)]
-    pub(crate) fn classify_fixed_guards_vec(
-        &self,
-        conn: ConnId,
-        guards: &[crate::guard::GuardBox],
-        has_copy: bool,
-    ) -> io::Result<
-        Option<(
-            crate::buffer::fixed::RegionId,
-            Vec<(*const u8, usize)>,
-            usize,
-        )>,
-    > {
-        let conn_state = self
-            .core
-            .connections
-            .get(conn.index)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "invalid connection"))?;
-        if conn_state.generation != conn.generation {
-            return Err(io::Error::new(
-                io::ErrorKind::NotConnected,
-                "stale connection",
-            ));
-        }
-        let tls =
-            !self.core.tls_table.is_null() && unsafe { (*self.core.tls_table).has(conn.index) };
-        if tls {
-            return Ok(None);
-        }
-        self.classify_fixed_guards_iter(guards.iter(), has_copy)
-    }
-
-    #[cfg(uring_engine_only)]
-    #[allow(clippy::type_complexity)]
-    fn classify_fixed_guards_iter<'g>(
-        &self,
-        guards: impl Iterator<Item = &'g crate::guard::GuardBox>,
-        has_copy: bool,
-    ) -> io::Result<
-        Option<(
-            crate::buffer::fixed::RegionId,
-            Vec<(*const u8, usize)>,
-            usize,
-        )>,
-    > {
-        use crate::backend::completion_backend::{Caps, CompletionBackend as _};
-        use crate::buffer::fixed::RegionId;
-
-        let mut common: Option<Option<RegionId>> = Some(None);
-        let mut slices = Vec::new();
-        let mut total = 0usize;
-
-        for guard in guards {
-            let bytes = guard.as_bytes();
-            let region = guard.region();
-            if region == RegionId::UNREGISTERED {
-                common = None;
-            } else {
-                let len = u32::try_from(bytes.len()).map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "send batch longer than u32::MAX bytes",
-                    )
-                })?;
-                self.backend.validate_region(region, bytes.as_ptr(), len)?;
-                common = match common {
-                    Some(None) => Some(Some(region)),
-                    Some(Some(r)) if r == region => Some(Some(r)),
-                    _ => None,
-                };
-            }
-            if !bytes.is_empty() {
-                slices.push((bytes.as_ptr(), bytes.len()));
-                total = total.checked_add(bytes.len()).ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "send batch longer than u32::MAX bytes",
-                    )
-                })?;
-            }
-        }
-
-        if has_copy
-            || !self.backend.caps().contains(Caps::FIXED_BUFFER_SENDS)
-            || total < self.send_zc_threshold
-            || slices.is_empty()
-            || slices.len() > crate::backend::portable::driver::MAX_SEND_IOVECS
-        {
-            return Ok(None);
-        }
-        let Some(region) = common.flatten() else {
-            return Ok(None);
-        };
-        send_len(total)?;
-        Ok(Some((region, slices, total)))
-    }
-
-    /// Queue a validated guard-only send from one registered region.
-    #[cfg(uring_engine_only)]
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn send_fixed_guards(
+    pub(crate) fn send_parts_awaited(
         &mut self,
         conn: ConnId,
-        guards: Vec<crate::guard::GuardBox>,
-        slices: Vec<(*const u8, usize)>,
-        total: usize,
-        region: crate::buffer::fixed::RegionId,
         id: crate::runtime::send_completion::SendId,
-        check_ticket_waiting: bool,
-    ) -> io::Result<()> {
-        let len = send_len(total)?;
+    ) -> SendBuilder<'_, 'a> {
+        SendBuilder::new(self, conn).with_send_id(id)
+    }
+
+    /// Whether a zero-copy send on `conn` is refused: the connection holds
+    /// `zero_copy_hold_cap` send slab entries and the slab is over half used.
+    #[cfg(uring_engine_only)]
+    pub(crate) fn zero_copy_over_cap(&self, conn: ConnId) -> bool {
+        self.send_slab
+            .zero_copy_over_cap(conn.index, conn.generation, self.zero_copy_hold_cap)
+    }
+
+    /// The send-pool slots a batch of `parts` on a plaintext connection
+    /// takes, or the refusal [`SendBuilder::submit`] would give it for its
+    /// shape. Copy parts need one slot. A batch with guards whose parts
+    /// together total less than `send_zc_threshold` and fit one slot is
+    /// gathered into one slot when a slot is free (`submit_small_gather`),
+    /// so it takes one slot then even when it has only guards. Reads the
+    /// parts and consumes nothing, so a refusal can return every part.
+    #[cfg(uring_engine_only)]
+    pub(crate) fn batch_plain_slots(
+        &self,
+        parts: &[SendPart<'_>],
+    ) -> io::Result<crate::driver_ops::BatchSlots> {
+        use crate::buffer::send_slab::{MAX_GUARDS, MAX_IOVECS};
+        if parts.len() > MAX_IOVECS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "too many send parts (max 32)",
+            ));
+        }
+        let mut copy_len = 0usize;
+        let mut guards = 0usize;
+        let mut total = 0u64;
+        for part in parts {
+            match part {
+                SendPart::Copy(data) => {
+                    copy_len += data.len();
+                    total += data.len() as u64;
+                }
+                SendPart::Guard(guard) => {
+                    guards += 1;
+                    let bytes = guard.as_bytes();
+                    total += bytes.len() as u64;
+                    let region = guard.region();
+                    if region != crate::buffer::fixed::RegionId::UNREGISTERED {
+                        let len = u32::try_from(bytes.len()).map_err(|_| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                "send batch longer than u32::MAX bytes",
+                            )
+                        })?;
+                        self.backend.validate_region(region, bytes.as_ptr(), len)?;
+                    }
+                }
+            }
+        }
+        if guards > MAX_GUARDS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "too many guards (max 8)",
+            ));
+        }
+        if total > u64::from(u32::MAX) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "send batch longer than u32::MAX bytes",
+            ));
+        }
+        if copy_len > self.core.send_copy_pool.slot_size() as usize {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "total copy data exceeds send pool slot size",
+            ));
+        }
+        let threshold = u64::from(self.send_zc_threshold);
+        Ok(crate::driver_ops::BatchSlots {
+            required: usize::from(copy_len > 0),
+            gathers: guards > 0
+                && total < threshold
+                && total <= u64::from(self.core.send_copy_pool.slot_size()),
+        })
+    }
+
+    /// Whether [`SendBuilder::submit`] can queue a waiting batch of `parts`
+    /// on plaintext connection `conn` now, checked without consuming a part:
+    /// the connection checks, [`batch_plain_slots`](Self::batch_plain_slots),
+    /// a free pool slot for copy parts, and, for a batch with guards that
+    /// does not fit the small-send gather, a free send-slab entry the
+    /// connection may take (`zero_copy_over_cap`). On `Ok`, `submit` does not
+    /// refuse the batch.
+    #[cfg(uring_engine_only)]
+    pub(crate) fn batch_plain_ready(&self, conn: ConnId, parts: &[SendPart<'_>]) -> io::Result<()> {
         let conn_state = self
             .core
             .connections
@@ -637,26 +568,29 @@ impl<'a> DriverCtx<'a> {
         if self.backend_conns[conn.index as usize].close_notify_queued {
             return Err(close_notify_sent_error());
         }
-        if check_ticket_waiting && self.core.ticket_waiting {
-            return Err(ticket_waiting_error());
-        }
-        if check_ticket_waiting
-            && let Some(e) =
-                self.core.send_queues[conn.index as usize].split_refusal(conn.generation)
-        {
+        if let Some(e) = self.core.send_queues[conn.index as usize].split_refusal(conn.generation) {
             return Err(e);
         }
-        let idx = conn.index as usize;
-        let fixed = crate::backend::portable::driver::FixedGuardSend {
-            _guards: guards,
-            slices,
-            total,
-            region,
-        };
-        self.queued_sends[idx].push_back(
-            crate::backend::portable::driver::PendingSend::fixed_guards(fixed, id, len),
-        );
-        self.mark_send_dirty(idx);
+        let slots = self.batch_plain_slots(parts)?;
+        let free = self.core.send_copy_pool.free_count();
+        if free < slots.required {
+            return Err(io::Error::other("send copy pool exhausted"));
+        }
+        if parts.iter().any(|p| matches!(p, SendPart::Guard(_))) {
+            let gathers = slots.gathers && free >= 1;
+            if !gathers && !self.send_slab.has_free() {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "send slab exhausted",
+                ));
+            }
+            if !gathers && self.zero_copy_over_cap(conn) {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    ZERO_COPY_CAP_REFUSAL,
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -712,6 +646,12 @@ impl<'a> DriverCtx<'a> {
 }
 
 impl<'a> DriverOps<'a> for DriverCtx<'a> {
+    #[cfg(uring_engine_only)]
+    type PartsBuilder<'b>
+        = SendBuilder<'b, 'a>
+    where
+        Self: 'b;
+    #[cfg(not(uring_engine_only))]
     type PartsBuilder<'b>
         = std::convert::Infallible
     where
@@ -726,7 +666,15 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
         &mut self.core
     }
 
-    /// Zero-copy sends need the io_uring driver: this driver refuses them.
+    /// Begin building a scatter-gather send with mixed copy + zero-copy guard
+    /// parts on `UringBackend`; refused on `MioBackend` and `RingkernBackend`.
+    #[cfg(uring_engine_only)]
+    fn send_parts(&mut self, conn: ConnId) -> io::Result<SendBuilder<'_, 'a>> {
+        Ok(SendBuilder::new(self, conn))
+    }
+
+    /// Zero-copy sends are not supported on `MioBackend` or `RingkernBackend`.
+    #[cfg(not(uring_engine_only))]
     fn send_parts(&mut self, _conn: ConnId) -> io::Result<std::convert::Infallible> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -735,8 +683,7 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
     }
 
     /// Every batch is gathered into one copy, except on `UringBackend`, where
-    /// plaintext batches validate registered-region guards and send guard-only
-    /// batches from one registered region as fixed-buffer sends when enabled.
+    /// plaintext batches go through `SendBuilder` (`submit_batch_zero_copy`).
     #[inline]
     fn batch_zero_copy(&self, conn_index: u32) -> bool {
         #[cfg(uring_engine_only)]
@@ -760,25 +707,7 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
     ) -> io::Result<crate::driver_ops::BatchSlots> {
         #[cfg(uring_engine_only)]
         {
-            use crate::handler::SendPart;
-            // Validate guards and check if the batch is a fixed-buffer send
-            // (needs 0 pool slots). Plaintext connection (`batch_zero_copy` is
-            // only true on plaintext).
-            if self.classify_fixed_guards_parts_plain(parts)?.is_some() {
-                return Ok(crate::driver_ops::BatchSlots {
-                    required: 0,
-                    gathers: false,
-                });
-            }
-            let total: usize = parts
-                .iter()
-                .map(|p| match p {
-                    SendPart::Copy(d) => d.len(),
-                    SendPart::Guard(g) => g.as_bytes().len(),
-                })
-                .sum();
-            bounded_send_slots(self.core.send_copy_pool, std::ptr::null_mut(), 0, total)
-                .map(crate::driver_ops::BatchSlots::required)
+            self.batch_plain_slots(parts)
         }
         #[cfg(not(uring_engine_only))]
         {
@@ -790,7 +719,8 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
         }
     }
 
-    /// Submit an admitted plaintext batch on `UringBackend`; refused elsewhere.
+    /// Submit an admitted plaintext batch through `SendBuilder` on
+    /// `UringBackend`; refused elsewhere.
     fn submit_batch_zero_copy(
         &mut self,
         conn: ConnId,
@@ -799,59 +729,21 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
     ) -> io::Result<usize> {
         #[cfg(uring_engine_only)]
         {
-            use crate::handler::SendPart;
-            if let Some((region, slices, total)) = self.classify_fixed_guards_parts(conn, parts)? {
-                let n = parts.len();
-                // Check connection refusals before draining `parts` so a
-                // refusal returns every part to the caller.
-                let conn_state = self.core.connections.get(conn.index).ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::NotConnected, "invalid connection")
-                })?;
-                if conn_state.generation != conn.generation {
-                    return Err(io::Error::new(
-                        io::ErrorKind::NotConnected,
-                        "stale connection",
-                    ));
-                }
-                if let Some(e) = self.core.send_queues[conn.index as usize].closing_refusal() {
-                    return Err(e);
-                }
-                if let Some(e) = self.core.send_queues[conn.index as usize]
-                    .write_shutdown_refusal(conn_state.write, conn.generation)
-                {
-                    return Err(e);
-                }
-                if self.backend_conns[conn.index as usize].close_notify_queued {
-                    return Err(close_notify_sent_error());
-                }
-                let guards: Vec<_> = parts
-                    .drain(..)
-                    .filter_map(|p| match p {
-                        SendPart::Guard(g) => Some(g),
-                        SendPart::Copy(_) => None,
-                    })
-                    .collect();
-                self.send_fixed_guards(conn, guards, slices, total, region, id, false)?;
-                return Ok(n);
-            }
-            let total: usize = parts
-                .iter()
-                .map(|p| match p {
-                    SendPart::Copy(d) => d.len(),
-                    SendPart::Guard(g) => g.as_bytes().len(),
-                })
-                .sum();
-            let mut buf = Vec::with_capacity(total);
-            for part in parts.iter() {
-                match part {
-                    SendPart::Copy(data) => buf.extend_from_slice(data),
-                    SendPart::Guard(guard) => buf.extend_from_slice(guard.as_bytes()),
-                }
-            }
-            self.send_bounded(conn, &buf, id)?;
+            self.batch_plain_ready(conn, parts)?;
             let n = parts.len();
-            parts.clear();
-            Ok(n)
+            let mut builder = self.send_parts(conn)?;
+            for part in parts.drain(..) {
+                builder = match part {
+                    SendPart::Copy(data) => builder.copy(data),
+                    SendPart::Guard(guard) => builder.guard(guard),
+                };
+            }
+            let submitted = builder.submit_awaited(id);
+            debug_assert!(
+                submitted.is_ok(),
+                "batch_plain_ready passed a batch that submit refused: {submitted:?}"
+            );
+            submitted.map(|()| n)
         }
         #[cfg(not(uring_engine_only))]
         {
@@ -1716,5 +1608,521 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
             }
         });
         self.submit_disk_io(crate::disk_io_pool::PoolSubsystem::Fs, work, false, key)
+    }
+}
+
+#[cfg(uring_engine_only)]
+/// Part type in a scatter-gather send on `UringBackend`.
+#[derive(Clone, Copy)]
+enum PartSlot {
+    Empty,
+    Copy { slice_idx: u8 },
+    Guard { guard_idx: u8 },
+}
+
+#[cfg(uring_engine_only)]
+/// Builder for scatter-gather sends with mixed copy + zero-copy guard parts
+/// on the portable driver running on `UringBackend`.
+pub struct SendBuilder<'b, 'a> {
+    ctx: &'b mut DriverCtx<'a>,
+    conn: ConnId,
+    parts: [PartSlot; crate::buffer::send_slab::MAX_IOVECS],
+    part_count: u8,
+    copy_slices: [(*const u8, usize); crate::buffer::send_slab::MAX_IOVECS],
+    copy_count: u8,
+    total_copy_len: usize,
+    guards: [Option<crate::guard::GuardBox>; crate::buffer::send_slab::MAX_GUARDS],
+    guard_count: u8,
+    total_len: u32,
+    error: Option<io::Error>,
+    /// Settled by the send's completion; see `submit_awaited`.
+    send_id: Option<crate::runtime::send_completion::SendId>,
+    /// Whether `zero_copy_hold_cap` refuses the send.
+    zero_copy_capped: bool,
+}
+
+#[cfg(uring_engine_only)]
+impl<'b, 'a> SendBuilder<'b, 'a> {
+    /// An empty builder for a send on `conn`.
+    pub(crate) fn new(ctx: &'b mut DriverCtx<'a>, conn: ConnId) -> Self {
+        use crate::buffer::send_slab::{MAX_GUARDS, MAX_IOVECS};
+        SendBuilder {
+            ctx,
+            conn,
+            parts: [PartSlot::Empty; MAX_IOVECS],
+            part_count: 0,
+            copy_slices: [(std::ptr::null(), 0); MAX_IOVECS],
+            copy_count: 0,
+            total_copy_len: 0,
+            guards: [const { None }; MAX_GUARDS],
+            guard_count: 0,
+            total_len: 0,
+            error: None,
+            send_id: None,
+            zero_copy_capped: true,
+        }
+    }
+
+    /// Attach `id`: the send's completion settles it once `submit` queues
+    /// the send.
+    pub(crate) fn with_send_id(mut self, id: crate::runtime::send_completion::SendId) -> Self {
+        self.send_id = Some(id);
+        self
+    }
+
+    /// Add a copy part. The data will be copied into the send pool on `submit()`.
+    /// The data reference must outlive the builder (guaranteed by the `'b` lifetime).
+    pub fn copy(mut self, data: &'b [u8]) -> Self {
+        if self.error.is_some() {
+            return self;
+        }
+        if self.part_count as usize >= crate::buffer::send_slab::MAX_IOVECS {
+            self.error = Some(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "too many send parts (max 32)",
+            ));
+            return self;
+        }
+        let Some(total_len) = u32::try_from(data.len())
+            .ok()
+            .and_then(|len| self.total_len.checked_add(len))
+        else {
+            self.error = Some(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "send batch longer than u32::MAX bytes",
+            ));
+            return self;
+        };
+        let idx = self.copy_count;
+        self.copy_slices[idx as usize] = (data.as_ptr(), data.len());
+        self.copy_count += 1;
+        self.parts[self.part_count as usize] = PartSlot::Copy { slice_idx: idx };
+        self.part_count += 1;
+        self.total_len = total_len;
+        self.total_copy_len += data.len();
+        self
+    }
+
+    /// Add a zero-copy guard part. The guard keeps the memory alive until the
+    /// kernel releases it via the `F_NOTIF` completion, or, on a Unix-domain
+    /// connection, until the plain `sendmsg` that sends it completes.
+    pub fn guard(mut self, guard: crate::guard::GuardBox) -> Self {
+        if self.error.is_some() {
+            return self;
+        }
+        if self.part_count as usize >= crate::buffer::send_slab::MAX_IOVECS {
+            self.error = Some(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "too many send parts (max 32)",
+            ));
+            return self;
+        }
+        if self.guard_count as usize >= crate::buffer::send_slab::MAX_GUARDS {
+            self.error = Some(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "too many guards (max 8)",
+            ));
+            return self;
+        }
+        let Some(total_len) = u32::try_from(guard.as_bytes().len())
+            .ok()
+            .and_then(|len| self.total_len.checked_add(len))
+        else {
+            self.error = Some(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "send batch longer than u32::MAX bytes",
+            ));
+            return self;
+        };
+        let gidx = self.guard_count;
+        self.guards[gidx as usize] = Some(guard);
+        self.guard_count += 1;
+        self.parts[self.part_count as usize] = PartSlot::Guard { guard_idx: gidx };
+        self.part_count += 1;
+        self.total_len = total_len;
+        self
+    }
+
+    /// [`submit`](Self::submit), with `id` settled by the send's completion
+    /// with the total length of its parts. On `Err` nothing was queued and
+    /// `id` is the caller's to cancel.
+    pub(crate) fn submit_awaited(
+        mut self,
+        id: crate::runtime::send_completion::SendId,
+    ) -> io::Result<()> {
+        self.send_id = Some(id);
+        self.submit()
+    }
+
+    /// Submit the scatter-gather send.
+    ///
+    /// A batch with no parts, or whose parts carry no bytes, is refused with
+    /// `InvalidInput` on a live connection; a stale or closing connection is
+    /// reported as `NotConnected`, or `ConnectionAborted` after `abort`, as
+    /// for any batch.
+    pub fn submit(mut self) -> io::Result<()> {
+        if let Some(e) = self.error.take() {
+            return Err(e);
+        }
+
+        // Validate connection + generation.
+        let conn_state = self
+            .ctx
+            .core
+            .connections
+            .get(self.conn.index)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "invalid connection"))?;
+        if conn_state.generation != self.conn.generation {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "stale connection",
+            ));
+        }
+        if let Some(e) = self.ctx.core.send_queues[self.conn.index as usize].closing_refusal() {
+            return Err(e);
+        }
+        if let Some(e) = self.ctx.core.send_queues[self.conn.index as usize]
+            .write_shutdown_refusal(conn_state.write, self.conn.generation)
+        {
+            return Err(e);
+        }
+        if self.ctx.backend_conns[self.conn.index as usize].close_notify_queued {
+            return Err(close_notify_sent_error());
+        }
+
+        if self.part_count == 0 || self.total_len == 0 {
+            if self.send_id.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "empty send batch",
+                ));
+            }
+            return Ok(());
+        }
+
+        if self.ctx.core.ticket_waiting && self.takes_pool_slot() {
+            return Err(ticket_waiting_error());
+        }
+        if let Some(e) =
+            self.ctx.core.send_queues[self.conn.index as usize].split_refusal(self.conn.generation)
+        {
+            return Err(e);
+        }
+
+        // TLS path: gather all data, encrypt, copy-send. Drop guards immediately.
+        if !self.ctx.core.tls_table.is_null() {
+            let tls_table = unsafe { &*self.ctx.core.tls_table };
+            if tls_table.has(self.conn.index) {
+                return self.submit_tls();
+            }
+        }
+
+        // No guards: gather all copy parts into one pool slot, submit as plain Send.
+        if self.guard_count == 0 {
+            return self.submit_copy_only();
+        }
+
+        // Small guard sends: gather everything into one pool slot and submit as
+        // a plain Send. Falls through to zero-copy when the pool is exhausted
+        // or the gather doesn't fit a slot.
+        let threshold = self.ctx.send_zc_threshold;
+        if threshold > 0 && self.total_len < threshold && self.submit_small_gather()? {
+            return Ok(());
+        }
+
+        if self.zero_copy_capped && self.ctx.zero_copy_over_cap(self.conn) {
+            return Err(io::Error::other(ZERO_COPY_CAP_REFUSAL));
+        }
+        self.submit_with_guards()
+    }
+
+    fn takes_pool_slot(&self) -> bool {
+        let tls = !self.ctx.core.tls_table.is_null()
+            && unsafe { (*self.ctx.core.tls_table).has(self.conn.index) };
+        let threshold = self.ctx.send_zc_threshold;
+        tls || self.copy_count > 0 || (threshold > 0 && self.total_len < threshold)
+    }
+
+    fn submit_tls(mut self) -> io::Result<()> {
+        let mut plaintext = Vec::with_capacity(self.total_len as usize);
+        for i in 0..self.part_count as usize {
+            match self.parts[i] {
+                PartSlot::Copy { slice_idx } => {
+                    let (ptr, len) = self.copy_slices[slice_idx as usize];
+                    // SAFETY: copy slices borrow caller data outliving `self`.
+                    let data = unsafe { std::slice::from_raw_parts(ptr, len) };
+                    plaintext.extend_from_slice(data);
+                }
+                PartSlot::Guard { guard_idx } => {
+                    if let Some(ref g) = self.guards[guard_idx as usize] {
+                        plaintext.extend_from_slice(g.as_bytes());
+                    }
+                }
+                PartSlot::Empty => {}
+            }
+        }
+        for g in self.guards.iter_mut() {
+            *g = None;
+        }
+        send_len(plaintext.len())?;
+        self.ctx
+            .send_inner(self.conn, &plaintext, self.send_id, false)?;
+        if self.send_id.is_some() {
+            self.ctx.parts_id_carried = true;
+        }
+        Ok(())
+    }
+
+    fn submit_copy_only(self) -> io::Result<()> {
+        if self.total_copy_len > self.ctx.core.send_copy_pool.slot_size() as usize {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "total copy data exceeds send pool slot size",
+            ));
+        }
+        // SAFETY: every slice in `copy_slices` borrows caller data outliving `self`.
+        let (slot, ptr, len) = unsafe {
+            self.ctx.core.send_copy_pool.copy_in_gather(
+                crate::buffer::send_copy::SlotOwner::conn(self.conn.index, self.conn.generation),
+                &self.copy_slices[..self.copy_count as usize],
+                self.total_copy_len,
+            )
+        }
+        .ok_or_else(|| io::Error::other("send copy pool exhausted"))?;
+
+        let idx = self.conn.index as usize;
+        let entry = crate::backend::portable::driver::PendingSend::pool_slot(
+            slot,
+            ptr,
+            len as usize,
+            self.send_id.map(|id| (id, len)),
+        );
+        self.ctx.queued_sends[idx].push_back(entry);
+        self.ctx.mark_send_dirty(idx);
+        if self.send_id.is_some() {
+            self.ctx.parts_id_carried = true;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::needless_range_loop)]
+    fn submit_small_gather(&mut self) -> io::Result<bool> {
+        use crate::buffer::send_slab::MAX_IOVECS;
+        let mut slices: [(*const u8, usize); MAX_IOVECS] = [(std::ptr::null(), 0); MAX_IOVECS];
+        let mut n = 0usize;
+        for i in 0..self.part_count as usize {
+            match self.parts[i] {
+                PartSlot::Copy { slice_idx } => {
+                    slices[n] = self.copy_slices[slice_idx as usize];
+                    n += 1;
+                }
+                PartSlot::Guard { guard_idx } => {
+                    let g = self.guards[guard_idx as usize]
+                        .as_ref()
+                        .expect("guard slot must be Some in submit_small_gather");
+                    let bytes = g.as_bytes();
+                    slices[n] = (bytes.as_ptr(), bytes.len());
+                    n += 1;
+                }
+                PartSlot::Empty => {}
+            }
+        }
+        let gathered: usize = slices[..n].iter().map(|&(_, len)| len).sum();
+        // SAFETY: copy slices outlive `self` and guard slices borrow `self.guards`.
+        let Some((slot, ptr, len)) = (unsafe {
+            self.ctx.core.send_copy_pool.copy_in_gather(
+                crate::buffer::send_copy::SlotOwner::conn(self.conn.index, self.conn.generation),
+                &slices[..n],
+                gathered,
+            )
+        }) else {
+            return Ok(false);
+        };
+        let idx = self.conn.index as usize;
+        let entry = crate::backend::portable::driver::PendingSend::pool_slot(
+            slot,
+            ptr,
+            len as usize,
+            self.send_id.map(|id| (id, len)),
+        );
+        self.ctx.queued_sends[idx].push_back(entry);
+        self.ctx.mark_send_dirty(idx);
+        if self.send_id.is_some() {
+            self.ctx.parts_id_carried = true;
+        }
+        Ok(true)
+    }
+
+    #[allow(clippy::needless_range_loop)]
+    fn submit_with_guards(mut self) -> io::Result<()> {
+        use crate::buffer::fixed::RegionId;
+        use crate::buffer::send_slab::{MAX_GUARDS, MAX_IOVECS};
+
+        let slot_size = self.ctx.core.send_copy_pool.slot_size() as usize;
+        if self.total_copy_len > slot_size {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "total copy data exceeds send pool slot size",
+            ));
+        }
+
+        let (slot, pool_ptr) = if self.total_copy_len > 0 {
+            // SAFETY: copy slices borrow caller data outliving `self`.
+            let (slot, pool_ptr, _pool_len) = unsafe {
+                self.ctx.core.send_copy_pool.copy_in_gather(
+                    crate::buffer::send_copy::SlotOwner::conn(
+                        self.conn.index,
+                        self.conn.generation,
+                    ),
+                    &self.copy_slices[..self.copy_count as usize],
+                    self.total_copy_len,
+                )
+            }
+            .ok_or_else(|| io::Error::other("send copy pool exhausted"))?;
+            (slot, pool_ptr)
+        } else {
+            (u16::MAX, std::ptr::null())
+        };
+
+        let mut iovecs = [libc::iovec {
+            iov_base: std::ptr::null_mut(),
+            iov_len: 0,
+        }; MAX_IOVECS];
+        let mut guard_iov = [u8::MAX; MAX_GUARDS];
+        let mut copy_offset: usize = 0;
+        for i in 0..self.part_count as usize {
+            match self.parts[i] {
+                PartSlot::Copy { slice_idx } => {
+                    let (_src_ptr, src_len) = self.copy_slices[slice_idx as usize];
+                    iovecs[i] = libc::iovec {
+                        iov_base: pool_ptr.wrapping_add(copy_offset) as *mut _,
+                        iov_len: src_len,
+                    };
+                    copy_offset += src_len;
+                }
+                PartSlot::Guard { guard_idx } => guard_iov[guard_idx as usize] = i as u8,
+                PartSlot::Empty => {}
+            }
+        }
+
+        let guards = std::mem::take(&mut self.guards);
+        let (slab_idx, _msg_ptr) = self
+            .ctx
+            .send_slab
+            .allocate(
+                self.conn.index,
+                self.conn.generation,
+                &iovecs[..self.part_count as usize],
+                slot,
+                guards,
+                self.guard_count,
+                0,
+            )
+            .ok_or_else(|| {
+                if slot != u16::MAX {
+                    self.ctx.core.send_copy_pool.release(slot);
+                    *self.ctx.core.capacity_released = true;
+                }
+                io::Error::other("send slab exhausted")
+            })?;
+
+        let placed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.place_guards(slab_idx, &guard_iov)
+        }));
+        let buf_region = match placed {
+            Ok(Ok(region)) => region,
+            Ok(Err(e)) => {
+                self.release_unsent(slab_idx);
+                return Err(e);
+            }
+            Err(panic) => {
+                self.release_unsent(slab_idx);
+                std::panic::resume_unwind(panic);
+            }
+        };
+
+        if self.total_len == 0 {
+            self.release_unsent(slab_idx);
+            if let Some(id) = self.send_id {
+                self.ctx.core.settled_sends.push_back((id, Ok(0)));
+                self.ctx.parts_id_carried = true;
+            }
+            return Ok(());
+        }
+
+        let region = if slot == u16::MAX {
+            buf_region.unwrap_or(RegionId::UNREGISTERED)
+        } else {
+            RegionId::UNREGISTERED
+        };
+        let idx = self.conn.index as usize;
+        let entry = crate::backend::portable::driver::PendingSend::zero_copy(
+            slab_idx,
+            region,
+            self.total_len as usize,
+            self.send_id.map(|id| (id, self.total_len)),
+        );
+        self.ctx.queued_sends[idx].push_back(entry);
+        self.ctx.mark_send_dirty(idx);
+        if self.send_id.is_some() {
+            self.ctx.parts_id_carried = true;
+        }
+        Ok(())
+    }
+
+    fn place_guards(
+        &mut self,
+        slab_idx: u16,
+        guard_iov: &[u8; crate::buffer::send_slab::MAX_GUARDS],
+    ) -> io::Result<Option<crate::buffer::fixed::RegionId>> {
+        use crate::buffer::fixed::RegionId;
+
+        let guard_bytes = self.ctx.send_slab.place_guards(slab_idx, guard_iov);
+        let too_long = || {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "send batch longer than u32::MAX bytes",
+            )
+        };
+        let total =
+            u32::try_from(guard_bytes + self.total_copy_len as u64).map_err(|_| too_long())?;
+
+        let mut common: Option<Option<RegionId>> = Some(None);
+        for (k, &iov) in guard_iov.iter().enumerate() {
+            if iov == u8::MAX {
+                continue;
+            }
+            let region = self
+                .ctx
+                .send_slab
+                .guard(slab_idx, k)
+                .expect("a guard is stored for each placed iovec")
+                .region();
+            if region == RegionId::UNREGISTERED {
+                common = None;
+                continue;
+            }
+            let placed = self.ctx.send_slab.iovec(slab_idx, iov as usize);
+            let len = u32::try_from(placed.iov_len).map_err(|_| too_long())?;
+            self.ctx
+                .backend
+                .validate_region(region, placed.iov_base as *const u8, len)?;
+            common = match common {
+                Some(None) => Some(Some(region)),
+                Some(Some(prev)) if prev == region => Some(Some(prev)),
+                _ => None,
+            };
+        }
+
+        self.ctx.send_slab.set_total_len(slab_idx, total);
+        self.total_len = total;
+        Ok(common.flatten())
+    }
+
+    fn release_unsent(&mut self, slab_idx: u16) {
+        for ps in self.ctx.send_slab.release(slab_idx) {
+            self.ctx.core.send_copy_pool.release(ps);
+            *self.ctx.core.capacity_released = true;
+        }
     }
 }

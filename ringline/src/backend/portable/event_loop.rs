@@ -1311,7 +1311,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                         .complete_send(payload, completion.result, completion.flags)
                 {
                     self.fail_connection_on_send_error(conn_index, err);
-                } else if !self.driver.sends_outstanding(conn_index as usize) {
+                } else if completion.flags & crate::backend::completion_backend::F_NOTIF == 0
+                    && !self.driver.sends_outstanding(conn_index as usize)
+                {
                     // A `writable` future waits until the queue is written.
                     self.wake_writable(conn_index);
                 }

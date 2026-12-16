@@ -31,11 +31,13 @@
 //!    a graceful close cancels nothing the driver still wants.
 //! 3. A stream socket has at most one receive-side operation ([`Op::Recv`],
 //!    [`Op::Hangup`]) and one send-side operation ([`Op::Send`],
-//!    [`Op::SendV`], [`Op::SendFixed`], [`Op::SendVFixed`], [`Op::Writable`],
+//!    [`Op::SendV`], [`Op::SendZc`], [`Op::Writable`],
 //!    [`Op::ShutdownWrite`], [`Op::Connect`]) in flight. This is the caller's
 //!    obligation. A backend
 //!    may fail a second operation on the same side or run it; the driver
-//!    submits none. `ShutdownWrite` is send-side, so the driver submits it
+//!    submits none. Once an [`Op::SendZc`]'s operation completion has been
+//!    returned, the send side is idle even while its [`F_NOTIF`] completion is
+//!    still pending. `ShutdownWrite` is send-side, so the driver submits it
 //!    after the previous send-side operation has completed. A datagram
 //!    socket has at most one [`Op::RecvFrom`] in flight; its sends go
 //!    through [`CompletionBackend::try_send_to`]. [`Op::SockOpt`] (with
@@ -148,10 +150,11 @@
 //! the relaxation is one visible change:
 //!
 //! - Operations with more than one completion, other than the progress
-//!   completions of contract 4: a zero-copy send
-//!   completes once with its result and again with [`F_NOTIF`], and its
-//!   buffer stays the backend's until the second; a multishot datagram
-//!   receive completes once per datagram.
+//!   completions of contract 4 and zero-copy sends under
+//!   [`Caps::ZERO_COPY_SENDS`] (which complete once with their result and,
+//!   when [`F_MORE`] is set, again with [`F_NOTIF`], keeping their buffers
+//!   the backend's until the second): a multishot datagram receive completes
+//!   once per datagram.
 //! - Buffers the backend lends to the driver: a multishot receive with
 //!   provided buffers names a backend-owned buffer in its completion, which
 //!   the driver returns after use.
@@ -238,11 +241,31 @@ pub(crate) enum Op<F> {
         iov: *const libc::iovec,
         iovcnt: u32,
     },
-    /// As `Send`, from memory inside registered region `region`. Only with
-    /// [`Caps::FIXED_BUFFER_SENDS`]. Completes with `-EFAULT` when `region` is
-    /// not registered or `buf..buf + len` lies outside it. When the backend's
-    /// fixed-buffer send probe enabled this send for `region`, it names
-    /// `region`'s registered buffer; otherwise it sends as a plain `Send`.
+    /// Zero-copy stream send gathering `iovcnt` slices (`iov`), with `region`
+    /// naming a registered memory region containing every slice or
+    /// [`RegionId::UNREGISTERED`] for ordinary memory. Only with
+    /// [`Caps::ZERO_COPY_SENDS`].
+    ///
+    /// Completes with its operation result (the slices' total length, at most
+    /// `i32::MAX`, or a negated errno; never short, with progress completions
+    /// as in contract 4). When the operation completion carries [`F_MORE`],
+    /// the backend is still reading the buffers and posts a final completion
+    /// with [`F_NOTIF`] and `result == 0` once the buffers may be released or
+    /// reused; without `F_MORE`, no `F_NOTIF` follows and the buffers may be
+    /// released at once.
+    ///
+    /// The send-side slot of contract 3 is free once the operation completion
+    /// is returned, even while [`F_NOTIF`] is pending; the operation still
+    /// counts against [`Limits::max_in_flight`] until its `F_NOTIF` (if any)
+    /// is returned.
+    ///
+    /// When `region != RegionId::UNREGISTERED`, completes with `-EFAULT` if
+    /// `region` is not registered or any slice lies outside it. When
+    /// [`Caps::FIXED_BUFFER_SENDS`] is set and the backend's fixed-buffer
+    /// send probe enabled this send for `region`, it names `region`'s
+    /// registered buffer; otherwise it sends as an unregistered zero-copy
+    /// send (or a plain send on sockets that refuse zero-copy, such as
+    /// `AF_UNIX`, or after `-ENOMEM`).
     #[cfg_attr(
         not(uring_engine_only),
         allow(
@@ -250,26 +273,7 @@ pub(crate) enum Op<F> {
             reason = "constructed and read only under `uring_engine_only`"
         )
     )]
-    SendFixed {
-        fd: F,
-        buf: *const u8,
-        len: u32,
-        region: RegionId,
-    },
-    /// As `SendV`, gathering `iovcnt` slices that all lie inside registered
-    /// region `region`. Only with [`Caps::FIXED_BUFFER_SENDS`]. Completes with
-    /// `-EFAULT` when `region` is not registered or any slice lies outside it.
-    /// When the backend's fixed-buffer send probe enabled multi-guard sends for
-    /// `region`, it names `region`'s registered buffer; otherwise it sends as a
-    /// plain `SendV`.
-    #[cfg_attr(
-        not(uring_engine_only),
-        allow(
-            dead_code,
-            reason = "constructed and read only under `uring_engine_only`"
-        )
-    )]
-    SendVFixed {
+    SendZc {
         fd: F,
         iov: *const libc::iovec,
         iovcnt: u32,
@@ -390,8 +394,7 @@ impl<F: Copy> Op<F> {
             Op::Recv { fd, .. }
             | Op::Send { fd, .. }
             | Op::SendV { fd, .. }
-            | Op::SendFixed { fd, .. }
-            | Op::SendVFixed { fd, .. }
+            | Op::SendZc { fd, .. }
             | Op::Writable { fd }
             | Op::Hangup { fd }
             | Op::ReadClosed { fd }
@@ -417,17 +420,22 @@ pub(crate) struct Completion {
     pub user_data: u64,
     /// Bytes or another non-negative value, or a negated errno.
     pub result: i32,
-    /// Zero or more of [`F_MORE`], [`F_EOF`], [`F_WAITED`], [`F_PROGRESS`].
+    /// Zero or more of [`F_MORE`], [`F_EOF`], [`F_NOTIF`], [`F_WAITED`],
+    /// [`F_PROGRESS`].
     pub flags: u32,
 }
 
-/// Hint after a `Recv`: more bytes are buffered in the kernel.
+/// Hint after a `Recv` (under [`Caps::RECV_HINTS`]): more bytes are buffered
+/// in the kernel. On an [`Op::SendZc`] operation completion (under
+/// [`Caps::ZERO_COPY_SENDS`]): the backend is still reading the send's
+/// buffers and will post a final completion with [`F_NOTIF`].
 pub(crate) const F_MORE: u32 = 1 << 0;
 /// Hint after a `Recv`: the peer's FIN has arrived; `result` may still carry
 /// data. The end of stream is still the `Recv` that returns 0 (contract 7).
 pub(crate) const F_EOF: u32 = 1 << 1;
-/// Reserved: a zero-copy send's second completion, after which the driver
-/// may reuse the buffer. No backend sets it yet.
+/// An [`Op::SendZc`]'s notification completion (under
+/// [`Caps::ZERO_COPY_SENDS`]), after which the driver may release or reuse
+/// the send's buffers and guards.
 pub(crate) const F_NOTIF: u32 = 1 << 2;
 /// After a `Send` or `SendV`. On a final completion, a hint: the socket was
 /// full at some point during the operation, so the send waited for room. On
@@ -497,14 +505,23 @@ impl Caps {
         allow(dead_code, reason = "read only by the portable driver")
     )]
     pub(crate) const READ_CLOSED: Caps = Caps(1 << 5);
-    /// The backend implements [`Op::SendFixed`] and [`Op::SendVFixed`] for
-    /// sends from registered memory regions. Internal; not reported by the
-    /// public capability query.
+    /// The backend supports registered-region fixed-buffer sends on
+    /// [`Op::SendZc`] when `region` names a registered memory region.
+    /// Internal; not reported by the public capability query.
     #[cfg_attr(
         not(uring_engine_only),
         allow(dead_code, reason = "read only under `uring_engine_only`")
     )]
     pub(crate) const FIXED_BUFFER_SENDS: Caps = Caps(1 << 6);
+    /// The backend implements [`Op::SendZc`] and delivers a zero-copy send's
+    /// notification completion with [`F_NOTIF`] whenever its operation
+    /// completion carried [`F_MORE`]. Internal; not reported by the public
+    /// capability query.
+    #[cfg_attr(
+        not(uring_engine_only),
+        allow(dead_code, reason = "read only under `uring_engine_only`")
+    )]
+    pub(crate) const ZERO_COPY_SENDS: Caps = Caps(1 << 7);
 
     #[inline]
     pub(crate) const fn union(self, other: Caps) -> Caps {

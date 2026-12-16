@@ -633,6 +633,13 @@ impl InFlightSendSlab {
         self.entries[idx as usize].iovecs[i]
     }
 
+    /// The entry's iovecs.
+    #[cfg(uring_engine_only)]
+    pub(crate) fn iovecs(&self, idx: u16) -> &[libc::iovec] {
+        let entry = &self.entries[idx as usize];
+        &entry.iovecs[..entry.iov_count as usize]
+    }
+
     /// Set the entry's total send length, once its guards are placed.
     pub fn set_total_len(&mut self, idx: u16, total_len: u32) {
         self.entries[idx as usize].total_len = total_len;
