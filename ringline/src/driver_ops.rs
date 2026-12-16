@@ -583,14 +583,16 @@ pub(crate) trait DriverLaunch {
     /// worker.
     const PER_TABLE_FILES: bool;
 
-    /// Refuse a running kernel the driver cannot run on. Always `Ok` on the
-    /// portable driver.
+    /// Refuse a running kernel the driver cannot run on. Always `Ok` on
+    /// `MioBackend` and `RingkernBackend`; `UringBackend` checks the Linux 6.8
+    /// floor.
     fn check_kernel() -> Result<(), crate::error::Error>;
 
     /// Make sure `RLIMIT_MEMLOCK` covers what `workers` workers will charge
     /// to it, fitting the ring sizes in `config` when the hard limit is too
     /// low. Runs before the descriptor-limit check, since it can lower
-    /// `max_connections`. Always `Ok` on the portable driver.
+    /// `max_connections`. Always `Ok` on `MioBackend` and `RingkernBackend`;
+    /// `UringBackend` checks its rings and configured `registered_regions`.
     fn ensure_memlock_limit(
         config: &mut crate::config::Config,
         workers: usize,
@@ -600,13 +602,13 @@ pub(crate) trait DriverLaunch {
     /// [`fixed_buffer_sends`](crate::ConfigBuilder::fixed_buffer_sends) on:
     /// make room in `RLIMIT_MEMLOCK` for the fixed-buffer send probe, and
     /// with regions configured run the probe and mark which regions lie in
-    /// base pages only. A no-op on the portable driver.
+    /// base pages only. A no-op on `MioBackend` and `RingkernBackend`.
     fn prepare_fixed_buffer_sends(config: &mut crate::config::Config, workers: usize);
 
     /// Build worker `config`'s event loop. `wake` is the worker's
     /// `WakeSource` and the carrier other threads wake it through; each
-    /// driver uses the half it needs. The portable driver drops `region_rx`,
-    /// which it never reads.
+    /// driver uses the half it needs. `MioBackend` drops `region_rx`, which it
+    /// never reads; `UringBackend` and `RingkernBackend` drain it.
     #[allow(clippy::too_many_arguments)]
     fn new_event_loop<A: crate::runtime::handler::AsyncEventHandler>(
         config: &crate::config::Config,
@@ -626,8 +628,8 @@ pub(crate) trait DriverLaunch {
         region_rx: crate::region_registry::RegionControlRx,
     ) -> Result<crate::backend::AsyncEventLoop<A>, crate::error::Error>;
 
-    /// The body of `Runtime::register_region`. The portable driver refuses
-    /// it with [`Unsupported`](io::ErrorKind::Unsupported).
+    /// The body of `Runtime::register_region`. `MioBackend` refuses it with
+    /// [`Unsupported`](io::ErrorKind::Unsupported).
     fn register_region(
         registrar: &crate::region_registry::RegionRegistrar,
         fixed_buffer_sends: bool,
@@ -636,21 +638,20 @@ pub(crate) trait DriverLaunch {
 
     /// The body of `Runtime::fixed_buffer_sends`, with the setting
     /// `enabled`. Always
-    /// [`Unsupported`](crate::FixedBufferSends::Unsupported) on the portable
-    /// driver.
+    /// [`Unsupported`](crate::FixedBufferSends::Unsupported) on `MioBackend`
+    /// and `RingkernBackend`.
     fn fixed_buffer_sends(enabled: bool) -> crate::FixedBufferSends;
 
     /// The body of `Runtime::region_fixed_buffer_sends`, with the setting
-    /// `enabled`. Always `None` on the portable driver, where no region is
-    /// registered.
+    /// `enabled`. Always `None` on `MioBackend` and `RingkernBackend`.
     fn region_fixed_buffer_sends(
         registrar: &crate::region_registry::RegionRegistrar,
         enabled: bool,
         id: crate::buffer::fixed::RegionId,
     ) -> Option<crate::FixedBufferSends>;
 
-    /// The body of `Runtime::unregister_region`. The portable driver refuses
-    /// it with [`Unsupported`](io::ErrorKind::Unsupported).
+    /// The body of `Runtime::unregister_region`. `MioBackend` refuses it with
+    /// [`Unsupported`](io::ErrorKind::Unsupported).
     fn unregister_region(
         registrar: &crate::region_registry::RegionRegistrar,
         id: crate::buffer::fixed::RegionId,

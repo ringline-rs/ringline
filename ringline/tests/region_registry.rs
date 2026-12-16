@@ -1,7 +1,7 @@
 //! Integration tests for dynamic region registration via
 //! `Runtime::register_region` / `unregister_region`.
 
-#![cfg(all(target_os = "linux", has_io_uring))]
+#![cfg(all(target_os = "linux", any(has_io_uring, uring_engine_only)))]
 #![allow(clippy::manual_async_fn)]
 
 use std::future::Future;

@@ -26,6 +26,9 @@ pub(crate) struct DriverCtx<'a> {
     pub(crate) backend_conns: &'a mut Vec<crate::backend::portable::driver::BackendConn>,
     /// The worker's backend (for `start_connect`).
     pub(crate) backend: &'a mut crate::backend::portable::PortableBackend,
+    /// `Config::send_zc_threshold`, for fixed-buffer sends on `UringBackend`.
+    #[cfg(uring_engine_only)]
+    pub(crate) send_zc_threshold: usize,
     pub(crate) pending_closes: &'a mut Vec<u32>,
     /// Per-connection connect timeout deadlines.
     pub(crate) connect_deadlines: &'a mut Vec<Option<std::time::Instant>>,
@@ -326,6 +329,10 @@ impl<'a> DriverCtx<'a> {
         key: crate::runtime::DiskIoKey,
     ) -> io::Result<u64> {
         let fd = self.validate_file(kind, index, generation)?;
+        #[cfg(uring_engine_only)]
+        if region != crate::buffer::fixed::RegionId::UNREGISTERED {
+            self.backend.validate_region(region, buf, len)?;
+        }
         let buf_addr = buf as usize;
         let read = |fd| crate::backend::completion_backend::Op::Read {
             fd,
@@ -378,6 +385,10 @@ impl<'a> DriverCtx<'a> {
         key: crate::runtime::DiskIoKey,
     ) -> io::Result<u64> {
         let fd = self.validate_file(kind, index, generation)?;
+        #[cfg(uring_engine_only)]
+        if region != crate::buffer::fixed::RegionId::UNREGISTERED {
+            self.backend.validate_region(region, buf, len)?;
+        }
         let buf_addr = buf as usize;
         let write = |fd| crate::backend::completion_backend::Op::Write {
             fd,
@@ -420,6 +431,233 @@ impl<'a> DriverCtx<'a> {
         });
         self.submit_disk_io_ordered(kind.pool_subsystem(), work, true, Some(order), key)?;
         Ok(0)
+    }
+
+    /// Classify a batch of `SendPart`s for fixed-buffer sending on
+    /// `UringBackend`. On plaintext connections, every guard naming a
+    /// registered region is validated against the worker's fixed-buffer table
+    /// (returning `InvalidInput` on a bad region or out-of-bounds pointer).
+    /// Returns `Some((region, slices, total))` when the send is eligible to be
+    /// queued as a guard-only fixed-buffer send (plaintext,
+    /// `Caps::FIXED_BUFFER_SENDS`, no non-empty copy parts, all guards in one
+    /// registered region, total at least `send_zc_threshold`, at most
+    /// `MAX_SEND_IOVECS` non-empty slices); otherwise `None`, for the caller
+    /// to gather and copy.
+    #[cfg(uring_engine_only)]
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn classify_fixed_guards_parts(
+        &self,
+        conn: ConnId,
+        parts: &[crate::handler::SendPart<'_>],
+    ) -> io::Result<
+        Option<(
+            crate::buffer::fixed::RegionId,
+            Vec<(*const u8, usize)>,
+            usize,
+        )>,
+    > {
+        let conn_state = self
+            .core
+            .connections
+            .get(conn.index)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "invalid connection"))?;
+        if conn_state.generation != conn.generation {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "stale connection",
+            ));
+        }
+        let tls =
+            !self.core.tls_table.is_null() && unsafe { (*self.core.tls_table).has(conn.index) };
+        if tls {
+            return Ok(None);
+        }
+        self.classify_fixed_guards_parts_plain(parts)
+    }
+
+    /// Plaintext half of
+    /// [`classify_fixed_guards_parts`](Self::classify_fixed_guards_parts),
+    /// called when the caller already checked that the connection is plaintext.
+    #[cfg(uring_engine_only)]
+    #[allow(clippy::type_complexity)]
+    fn classify_fixed_guards_parts_plain(
+        &self,
+        parts: &[crate::handler::SendPart<'_>],
+    ) -> io::Result<
+        Option<(
+            crate::buffer::fixed::RegionId,
+            Vec<(*const u8, usize)>,
+            usize,
+        )>,
+    > {
+        use crate::handler::SendPart;
+        let has_copy = parts
+            .iter()
+            .any(|p| matches!(p, SendPart::Copy(d) if !d.is_empty()));
+        let guards = parts.iter().filter_map(|p| match p {
+            SendPart::Guard(g) => Some(g),
+            SendPart::Copy(_) => None,
+        });
+        self.classify_fixed_guards_iter(guards, has_copy)
+    }
+
+    /// As [`classify_fixed_guards_parts`](Self::classify_fixed_guards_parts),
+    /// for a slice of guards built through `MioSendBuilder`.
+    #[cfg(uring_engine_only)]
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn classify_fixed_guards_vec(
+        &self,
+        conn: ConnId,
+        guards: &[crate::guard::GuardBox],
+        has_copy: bool,
+    ) -> io::Result<
+        Option<(
+            crate::buffer::fixed::RegionId,
+            Vec<(*const u8, usize)>,
+            usize,
+        )>,
+    > {
+        let conn_state = self
+            .core
+            .connections
+            .get(conn.index)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "invalid connection"))?;
+        if conn_state.generation != conn.generation {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "stale connection",
+            ));
+        }
+        let tls =
+            !self.core.tls_table.is_null() && unsafe { (*self.core.tls_table).has(conn.index) };
+        if tls {
+            return Ok(None);
+        }
+        self.classify_fixed_guards_iter(guards.iter(), has_copy)
+    }
+
+    #[cfg(uring_engine_only)]
+    #[allow(clippy::type_complexity)]
+    fn classify_fixed_guards_iter<'g>(
+        &self,
+        guards: impl Iterator<Item = &'g crate::guard::GuardBox>,
+        has_copy: bool,
+    ) -> io::Result<
+        Option<(
+            crate::buffer::fixed::RegionId,
+            Vec<(*const u8, usize)>,
+            usize,
+        )>,
+    > {
+        use crate::backend::completion_backend::{Caps, CompletionBackend as _};
+        use crate::buffer::fixed::RegionId;
+
+        let mut common: Option<Option<RegionId>> = Some(None);
+        let mut slices = Vec::new();
+        let mut total = 0usize;
+
+        for guard in guards {
+            let bytes = guard.as_bytes();
+            let region = guard.region();
+            if region == RegionId::UNREGISTERED {
+                common = None;
+            } else {
+                let len = u32::try_from(bytes.len()).map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "send batch longer than u32::MAX bytes",
+                    )
+                })?;
+                self.backend.validate_region(region, bytes.as_ptr(), len)?;
+                common = match common {
+                    Some(None) => Some(Some(region)),
+                    Some(Some(r)) if r == region => Some(Some(r)),
+                    _ => None,
+                };
+            }
+            if !bytes.is_empty() {
+                slices.push((bytes.as_ptr(), bytes.len()));
+                total = total.checked_add(bytes.len()).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "send batch longer than u32::MAX bytes",
+                    )
+                })?;
+            }
+        }
+
+        if has_copy
+            || !self.backend.caps().contains(Caps::FIXED_BUFFER_SENDS)
+            || total < self.send_zc_threshold
+            || slices.is_empty()
+            || slices.len() > crate::backend::portable::driver::MAX_SEND_IOVECS
+        {
+            return Ok(None);
+        }
+        let Some(region) = common.flatten() else {
+            return Ok(None);
+        };
+        send_len(total)?;
+        Ok(Some((region, slices, total)))
+    }
+
+    /// Queue a validated guard-only send from one registered region.
+    #[cfg(uring_engine_only)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn send_fixed_guards(
+        &mut self,
+        conn: ConnId,
+        guards: Vec<crate::guard::GuardBox>,
+        slices: Vec<(*const u8, usize)>,
+        total: usize,
+        region: crate::buffer::fixed::RegionId,
+        id: crate::runtime::send_completion::SendId,
+        check_ticket_waiting: bool,
+    ) -> io::Result<()> {
+        let len = send_len(total)?;
+        let conn_state = self
+            .core
+            .connections
+            .get(conn.index)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "invalid connection"))?;
+        if conn_state.generation != conn.generation {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "stale connection",
+            ));
+        }
+        if let Some(e) = self.core.send_queues[conn.index as usize].closing_refusal() {
+            return Err(e);
+        }
+        if let Some(e) = self.core.send_queues[conn.index as usize]
+            .write_shutdown_refusal(conn_state.write, conn.generation)
+        {
+            return Err(e);
+        }
+        if self.backend_conns[conn.index as usize].close_notify_queued {
+            return Err(close_notify_sent_error());
+        }
+        if check_ticket_waiting && self.core.ticket_waiting {
+            return Err(ticket_waiting_error());
+        }
+        if check_ticket_waiting
+            && let Some(e) =
+                self.core.send_queues[conn.index as usize].split_refusal(conn.generation)
+        {
+            return Err(e);
+        }
+        let idx = conn.index as usize;
+        let fixed = crate::backend::portable::driver::FixedGuardSend {
+            _guards: guards,
+            slices,
+            total,
+            region,
+        };
+        self.queued_sends[idx].push_back(
+            crate::backend::portable::driver::PendingSend::fixed_guards(fixed, id, len),
+        );
+        self.mark_send_dirty(idx);
+        Ok(())
     }
 
     /// Submit a filesystem read via the disk I/O pool.
@@ -496,34 +734,133 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
         ))
     }
 
-    /// Every batch is gathered into one copy.
+    /// Every batch is gathered into one copy, except on `UringBackend`, where
+    /// plaintext batches validate registered-region guards and send guard-only
+    /// batches from one registered region as fixed-buffer sends when enabled.
     #[inline]
-    fn batch_zero_copy(&self, _conn_index: u32) -> bool {
-        false
+    fn batch_zero_copy(&self, conn_index: u32) -> bool {
+        #[cfg(uring_engine_only)]
+        {
+            let tls =
+                !self.core.tls_table.is_null() && unsafe { (*self.core.tls_table).has(conn_index) };
+            !tls
+        }
+        #[cfg(not(uring_engine_only))]
+        {
+            let _ = conn_index;
+            false
+        }
     }
 
-    /// Zero-copy batches need the io_uring driver: this driver refuses them.
+    /// Send-pool slots for a plaintext batch on `UringBackend`; refused
+    /// elsewhere (never called when `batch_zero_copy` is false).
     fn batch_zero_copy_slots(
         &self,
-        _parts: &[crate::handler::SendPart<'_>],
+        parts: &[crate::handler::SendPart<'_>],
     ) -> io::Result<crate::driver_ops::BatchSlots> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "zero-copy sends are not supported on this backend",
-        ))
+        #[cfg(uring_engine_only)]
+        {
+            use crate::handler::SendPart;
+            // Validate guards and check if the batch is a fixed-buffer send
+            // (needs 0 pool slots). Plaintext connection (`batch_zero_copy` is
+            // only true on plaintext).
+            if self.classify_fixed_guards_parts_plain(parts)?.is_some() {
+                return Ok(crate::driver_ops::BatchSlots {
+                    required: 0,
+                    gathers: false,
+                });
+            }
+            let total: usize = parts
+                .iter()
+                .map(|p| match p {
+                    SendPart::Copy(d) => d.len(),
+                    SendPart::Guard(g) => g.as_bytes().len(),
+                })
+                .sum();
+            bounded_send_slots(self.core.send_copy_pool, std::ptr::null_mut(), 0, total)
+                .map(crate::driver_ops::BatchSlots::required)
+        }
+        #[cfg(not(uring_engine_only))]
+        {
+            let _ = parts;
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "zero-copy sends are not supported on this backend",
+            ))
+        }
     }
 
-    /// Zero-copy batches need the io_uring driver: this driver refuses them.
+    /// Submit an admitted plaintext batch on `UringBackend`; refused elsewhere.
     fn submit_batch_zero_copy(
         &mut self,
-        _conn: ConnId,
-        _parts: &mut Vec<crate::handler::SendPart<'_>>,
-        _id: crate::runtime::send_completion::SendId,
+        conn: ConnId,
+        parts: &mut Vec<crate::handler::SendPart<'_>>,
+        id: crate::runtime::send_completion::SendId,
     ) -> io::Result<usize> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "zero-copy sends are not supported on this backend",
-        ))
+        #[cfg(uring_engine_only)]
+        {
+            use crate::handler::SendPart;
+            if let Some((region, slices, total)) = self.classify_fixed_guards_parts(conn, parts)? {
+                let n = parts.len();
+                // Check connection refusals before draining `parts` so a
+                // refusal returns every part to the caller.
+                let conn_state = self.core.connections.get(conn.index).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::NotConnected, "invalid connection")
+                })?;
+                if conn_state.generation != conn.generation {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotConnected,
+                        "stale connection",
+                    ));
+                }
+                if let Some(e) = self.core.send_queues[conn.index as usize].closing_refusal() {
+                    return Err(e);
+                }
+                if let Some(e) = self.core.send_queues[conn.index as usize]
+                    .write_shutdown_refusal(conn_state.write, conn.generation)
+                {
+                    return Err(e);
+                }
+                if self.backend_conns[conn.index as usize].close_notify_queued {
+                    return Err(close_notify_sent_error());
+                }
+                let guards: Vec<_> = parts
+                    .drain(..)
+                    .filter_map(|p| match p {
+                        SendPart::Guard(g) => Some(g),
+                        SendPart::Copy(_) => None,
+                    })
+                    .collect();
+                self.send_fixed_guards(conn, guards, slices, total, region, id, false)?;
+                return Ok(n);
+            }
+            let total: usize = parts
+                .iter()
+                .map(|p| match p {
+                    SendPart::Copy(d) => d.len(),
+                    SendPart::Guard(g) => g.as_bytes().len(),
+                })
+                .sum();
+            let mut buf = Vec::with_capacity(total);
+            for part in parts.iter() {
+                match part {
+                    SendPart::Copy(data) => buf.extend_from_slice(data),
+                    SendPart::Guard(guard) => buf.extend_from_slice(guard.as_bytes()),
+                }
+            }
+            self.send_bounded(conn, &buf, id)?;
+            let n = parts.len();
+            parts.clear();
+            Ok(n)
+        }
+        #[cfg(not(uring_engine_only))]
+        {
+            let _ = (conn, parts, id);
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "zero-copy sends are not supported on this backend",
+            ))
+        }
     }
 
     fn send_inner(
