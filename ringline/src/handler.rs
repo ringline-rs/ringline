@@ -19,7 +19,7 @@ pub(crate) use crate::backend::DriverCtx;
 /// encrypted. The driver records changes on `Driver::sealed_dirty` and
 /// `Driver::sealed_gone`, and `Driver::sync_sealed` brings the queue up to
 /// date. [`hold_sealed`] bounds how much a connection, and the worker, holds.
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 #[derive(Debug)]
 pub(crate) struct SealedOutput {
     /// The ciphertext.
@@ -38,14 +38,14 @@ pub(crate) struct SealedOutput {
 
 /// The most sealed output one connection holds, unless one send-pool slot is
 /// larger: then one slot's worth.
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 pub(crate) const SEALED_CONN_MAX: usize = 64 * 1024;
 
 /// The most close output ending in the close_notify (`close_notify` set)
 /// that is exempt from [`SEALED_CONN_MAX`] and the worker's bound: room for
 /// the alert and a record rustls had queued ahead of it, such as a
 /// `key_update`.
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 pub(crate) const SEALED_CLOSE_EXEMPT: usize = 512;
 
 /// Append `bytes` to the sealed output in `state`, creating it if there is
@@ -61,7 +61,7 @@ pub(crate) const SEALED_CLOSE_EXEMPT: usize = 512;
 /// Other close output, such as the flight the unbuffered engine encodes for
 /// a server closed before its handshake finished, which has no alert, is
 /// not.
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn hold_sealed(
     state: &mut ConnSendState,
@@ -195,7 +195,7 @@ pub(crate) struct ConnSendState {
     /// TLS output rustls has sealed that the send pool had no slots for
     /// when it was produced ([`SealedOutput`]). `try_finalize_close` places
     /// it once the connection's own sends have drained, or drops it.
-    #[cfg(has_io_uring)]
+    #[cfg(any(has_io_uring, uring_engine_only))]
     pub sealed: Option<SealedOutput>,
     /// `abort` ran for the current occupant (`SendHalf::abort`). Every send
     /// started afterwards is refused with `ConnectionAborted`
@@ -391,7 +391,7 @@ impl ConnSendState {
             resubmitted_on_pollout: false,
             #[cfg(has_io_uring)]
             on_send_backstop: false,
-            #[cfg(has_io_uring)]
+            #[cfg(any(has_io_uring, uring_engine_only))]
             sealed: None,
             aborted: false,
             split_open: None,
