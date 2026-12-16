@@ -429,13 +429,14 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// At exit, write what the sockets take now of the connections' queued
     /// sends, as io_uring's `run_shutdown` submits each connection's queue
     /// ahead of its `Close`: zero-timeout waits while a connection has a
-    /// send to submit, at most `EXIT_SEND_PASSES` of them. A send still
-    /// waiting for room is cancelled when the driver drops, and its peer
-    /// reads a truncated stream.
+    /// send to submit or a mid-pass submitted send to reap (whose completion
+    /// may leave further queued batches dirty), at most `EXIT_SEND_PASSES` of
+    /// them. A send still waiting for room is cancelled when the driver drops,
+    /// and its peer reads a truncated stream.
     fn send_queued_at_exit(&mut self) {
         const EXIT_SEND_PASSES: usize = 64;
         for _ in 0..EXIT_SEND_PASSES {
-            if self.driver.sends_dirty.is_empty() {
+            if self.driver.sends_dirty.is_empty() && self.driver.sends_submitted.is_empty() {
                 break;
             }
             if self.wait_for_io(Some(Duration::ZERO)).is_err() {
@@ -6331,6 +6332,60 @@ mod tests {
         client
             .read_exact(&mut got)
             .expect("the client reads every send");
+        for (i, line) in got.chunks(10).enumerate() {
+            assert_eq!(line, format!("{i:09}\n").as_bytes());
+        }
+        assert!(!el.driver.sends_outstanding(conn_index as usize));
+    }
+
+    /// Worker exit drains remaining send batches when a mid-pass submit
+    /// already took the first batch and cleared `sends_dirty`.
+    #[test]
+    fn worker_exit_drains_multi_batch_sends_after_mid_pass_submit() {
+        const SENDS: usize = 3000;
+        let config = ConfigBuilder::new()
+            .workers(1)
+            .pin_to_core(false)
+            .max_connections(16)
+            .send_pool(8, 16448)
+            .no_fs()
+            .build()
+            .expect("valid test config");
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, mut client) = attach_conn(&mut el.driver);
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("read timeout");
+        let ctx = ConnCtx::new(conn_index, el.driver.connections.generation(conn_index));
+        for task in [
+            Box::pin(async move {
+                for _ in 0..4 {
+                    seal_record(16384);
+                }
+                for i in 0..SENDS {
+                    let msg = format!("{i:09}\n");
+                    ctx.send(msg.as_bytes()).expect("queued");
+                }
+            }) as crate::runtime::task::BoxFuture,
+            Box::pin(async move {}),
+        ] {
+            let idx = el.executor.standalone_slab.spawn(task).expect("free slot");
+            el.executor.ready_queue.push_back(idx | STANDALONE_BIT);
+        }
+        el.poll_ready_tasks();
+        assert!(
+            el.driver.sends_dirty.is_empty(),
+            "mid-pass submit drained sends_dirty"
+        );
+        assert!(
+            !el.driver.sends_submitted.is_empty(),
+            "mid-pass submit recorded the in-flight batch"
+        );
+        el.send_queued_at_exit();
+        let mut got = vec![0u8; SENDS * 10];
+        client
+            .read_exact(&mut got)
+            .expect("the client reads every send after mid-pass submit");
         for (i, line) in got.chunks(10).enumerate() {
             assert_eq!(line, format!("{i:09}\n").as_bytes());
         }
