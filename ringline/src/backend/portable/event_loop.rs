@@ -1721,6 +1721,17 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         self.driver.clear_pending_sends(conn_index as usize, || {
             crate::backend::portable::driver::clone_io_error(&e)
         });
+        #[cfg(uring_engine_only)]
+        {
+            if self
+                .driver
+                .take_sealed(conn_index)
+                .is_some_and(|s| s.close_notify)
+            {
+                self.driver.drop_retained_close_notify_flag(conn_index);
+            }
+            self.driver.sync_sealed(&mut self.executor);
+        }
         // The reader learns of the write error too: the connection is going
         // away because of it, not because the peer closed.
         self.abort_connection(conn_index, e);
@@ -1920,9 +1931,19 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             }
             #[cfg(uring_engine_only)]
             {
+                let send_failed = self.driver.backend_conns[idx].send_failed;
+                let write_shut = self
+                    .driver
+                    .connections
+                    .get(conn_index)
+                    .is_some_and(|c| matches!(c.write, crate::connection::WriteHalf::Shutdown));
+                let has_stream = self.driver.has_stream(idx);
                 if !outstanding
                     && !aborted
                     && !deadline_passed
+                    && !send_failed
+                    && !write_shut
+                    && has_stream
                     && self.driver.place_sealed_at_close(conn_index)
                 {
                     self.driver.sync_sealed(&mut self.executor);
@@ -1936,7 +1957,15 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                     i += 1;
                     continue;
                 }
-                if aborted || deadline_passed {
+                if aborted || send_failed || !has_stream {
+                    if self
+                        .driver
+                        .take_sealed(conn_index)
+                        .is_some_and(|s| s.close_notify)
+                    {
+                        self.driver.drop_retained_close_notify_flag(conn_index);
+                    }
+                } else if deadline_passed || write_shut {
                     self.driver.drop_sealed(conn_index);
                 }
                 self.driver.sync_sealed(&mut self.executor);
@@ -6770,5 +6799,49 @@ mod tests {
         );
         assert!(!el.executor.send_waiting_on(conn_index));
         el.driver.send_copy_pool.release_reservation(held);
+    }
+
+    /// A send error with waiting `SealedOutput` and no unread plaintext drops
+    /// the sealed output immediately without re-queueing it onto the failed
+    /// socket during `drain_pending_closes` or counting `bare_fin_closes`.
+    #[cfg(uring_engine_only)]
+    #[test]
+    fn fail_connection_on_send_error_drops_held_sealed_output_without_bare_fin() {
+        use metriken::CounterGroupMetric;
+        let (mut el, ctx, _peer, held) = tls_conn_with_a_full_pool();
+        let conn_index = ctx.conn_index;
+        el.driver.backend_conns[conn_index as usize].send_failed = true;
+        assert!(el.driver.hold_sealed(conn_index, b"alert", true, false));
+        el.driver.sync_sealed(&mut el.executor);
+        assert!(el.executor.send_waiting_on(conn_index));
+
+        let dropped_before = crate::metrics::POOL
+            .counter_value(crate::metrics::pool::CLOSE_NOTIFY_DROPPED)
+            .unwrap_or(0);
+        el.fail_connection_on_send_error(conn_index, io::Error::from_raw_os_error(libc::EPIPE));
+
+        assert!(!el.driver.sealed_waiting(conn_index));
+        assert!(!el.executor.send_waiting_on(conn_index));
+        assert_eq!(el.driver.bare_fin_closes, 0);
+        assert!(!el.driver.backend_conns[conn_index as usize].close_notify_queued);
+        assert!(
+            crate::metrics::POOL
+                .counter_value(crate::metrics::pool::CLOSE_NOTIFY_DROPPED)
+                .unwrap_or(0)
+                > dropped_before
+        );
+
+        // Even if a late receive places sealed output on a send_failed closing
+        // connection once slots free up, drain_pending_closes drops it without
+        // re-queueing or incrementing bare_fin_closes.
+        el.driver.send_copy_pool.release_reservation(held);
+        assert!(el.driver.hold_sealed(conn_index, b"late", false, false));
+        el.driver.sync_sealed(&mut el.executor);
+        el.drain_pending_closes();
+
+        assert!(el.driver.pending_closes.is_empty());
+        assert!(!el.driver.sealed_waiting(conn_index));
+        assert!(!el.executor.send_waiting_on(conn_index));
+        assert_eq!(el.driver.bare_fin_closes, 0);
     }
 }

@@ -2908,8 +2908,10 @@ mod tests {
         let mut out = Vec::new();
         let op = wait_final(&mut b, 1, &mut out);
         assert_eq!(op.result, payload.len() as i32);
-        let fell_back =
-            matches!(b.last_pushed_op, Some(sqe::Op::Send { .. })) && (op.flags & F_MORE == 0);
+        let fell_back = matches!(
+            b.last_pushed_op,
+            Some(sqe::Op::Send { .. } | sqe::Op::SendMsg { .. })
+        ) && (op.flags & F_MORE == 0);
         if !fell_back {
             assert_ne!(
                 op.flags & F_MORE,

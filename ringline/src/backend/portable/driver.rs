@@ -2911,7 +2911,8 @@ impl Driver {
     /// already in the accumulator and are the front of the forward. And every
     /// later byte reaches the accumulator first: a plaintext source's `Recv`
     /// writes there, and a TLS source's plaintext goes there through
-    /// `feed_tls_received_mio`.
+    /// `feed_tls_received_mio` (or `backend_portable_uring::feed_tls_received`
+    /// under `uring_engine_only`).
     ///
     /// Returns the settled result if the forward ended here, so the caller can
     /// wake the waiting task.
@@ -6548,7 +6549,7 @@ pub(crate) mod tests {
             let (mut driver, _wake) = tls_zc_driver(1);
             let (conn_index, conn, mut client, _peer) = attach_tls_conn_with_peer(&mut driver);
             driver.connections.get_mut(conn_index).unwrap().peer_addr =
-                Some(crate::connection::PeerAddr::Unix("/tmp/rl99".into()));
+                Some(crate::connection::PeerAddr::Unix("/tmp/tls-zc-unix".into()));
             driver.make_ctx().send(conn, &payload).expect("send");
             driver.backend.clear_last_pushed_op();
             driver.submit_dirty_sends();
@@ -6931,9 +6932,6 @@ pub(crate) mod tests {
         let tls_fixed_before = crate::metrics::RING
             .value(crate::metrics::ring::TLS_SEND_ZC_FIXED)
             .unwrap_or(0);
-        let user_fixed_before = crate::metrics::RING
-            .value(crate::metrics::ring::SEND_FIXED_BUFFER)
-            .unwrap_or(0);
 
         let ids = bounded_ids(2);
         let p1 = vec![b'm'; TLS_ZC_PLAINTEXT];
@@ -6948,6 +6946,9 @@ pub(crate) mod tests {
             .expect("send 2");
 
         driver.backend.clear_last_pushed_op();
+        let user_fixed_before = crate::metrics::RING
+            .value(crate::metrics::ring::SEND_FIXED_BUFFER)
+            .unwrap_or(0);
         driver.submit_dirty_sends();
         assert!(
             matches!(

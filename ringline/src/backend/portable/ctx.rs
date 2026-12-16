@@ -963,13 +963,17 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
     /// Queue a bounded (`send_backpressured`) send, admitting it against the
     /// copy pool first.
     ///
-    /// mio never copies into pool memory — the bytes go through a `Vec` like
-    /// every other mio send — so here the pool is purely the *admission
-    /// budget*: the call reserves `ceil(len / slot_size)` slots and holds
-    /// that reservation unfilled as the entry's permit, so the same
-    /// `Config::send_pool` knob throttles bounded sends identically on both
-    /// backends (`docs/mio-bounded-send-design.md`, "What a bounded send is
-    /// on mio", records the decision and the alternatives).
+    /// Outside `uring_engine_only`, mio never copies into pool memory — the
+    /// bytes go through a `Vec` like every other mio send — so here the pool
+    /// is purely the *admission budget*: the call reserves
+    /// `ceil(len / slot_size)` slots and holds that reservation unfilled as
+    /// the entry's permit, so the same `Config::send_pool` knob throttles
+    /// bounded sends identically on both backends
+    /// (`docs/mio-bounded-send-design.md`, "What a bounded send is on mio",
+    /// records the decision and the alternatives). In a
+    /// `ringline_uring_backend` build (`uring_engine_only`), TLS sends seal
+    /// directly into `SendCopyPool` slots through `send_inner`, while
+    /// plaintext bounded sends still hold an unfilled permit over a `Vec`.
     ///
     /// Nothing is written synchronously: admission *is* the reservation.
     /// On `Ok` the operation is queued and exactly one completion for `id`
