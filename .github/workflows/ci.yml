@@ -423,6 +423,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       RUSTFLAGS: --cfg ringline_uring_backend
+      RINGLINE_EXPECT_FIXED_SEND: decided
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable

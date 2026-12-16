@@ -144,11 +144,19 @@
 //! Linux 6.8+ host, `RUSTFLAGS="--cfg ringline_uring_backend"` builds the
 //! portable driver on io_uring in place of mio, and does not compile the
 //! io_uring driver. [`backend`] then returns
-//! `Backend::PortableIoUring`. As on mio, NVMe passthrough and zero-copy
-//! sends are not available. File reads and writes of up to 0x7fff_f000 bytes
-//! run on the ring, and the other filesystem and direct I/O operations on
-//! the thread pool. Launch checks the kernel version and `RLIMIT_MEMLOCK` as
-//! the io_uring driver does.
+//! `Backend::PortableIoUring`. Registered memory regions
+//! ([`ConfigBuilder::registered_regions`], [`Runtime::register_region`],
+//! [`Runtime::unregister_region`]) and fixed-buffer sends from one registered
+//! region ([`ConfigBuilder::fixed_buffer_sends`],
+//! [`Runtime::fixed_buffer_sends`], [`Runtime::region_fixed_buffer_sends`])
+//! work as on the io_uring driver; other guarded sends still copy and NVMe
+//! passthrough is not available. File reads and writes of up to 0x7fff_f000
+//! bytes run on the ring, using `READ_FIXED` and `WRITE_FIXED` when their
+//! buffer names a registered region, and the other filesystem and direct I/O
+//! operations run on the thread pool. Launch checks the kernel version and
+//! `RLIMIT_MEMLOCK` (for each worker's ring and configured regions, not UDP
+//! provided buffer rings or a registered TLS send pool) and runs the
+//! fixed-buffer send probe as the io_uring driver does.
 //!
 //! The portable driver on Ringkern: an experimental build for Hermit
 //! unikernels on Ringkern, a Hermit fork. The `ringkern-backend` feature runs

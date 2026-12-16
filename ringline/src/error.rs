@@ -629,7 +629,7 @@ fn describe_memlock_already_charged(bytes: u64, limit: &MemlockLimit, pinned: Pi
 /// once for each of the `rings`, and the total the rings need with this one.
 /// `held` and `adding` are page-rounded lengths. `None` when the soft limit is
 /// unlimited, so it is not the cause.
-#[cfg(any(has_io_uring, test))]
+#[cfg(any(has_io_uring, uring_engine_only, test))]
 pub(crate) fn describe_region_charge(
     held: u64,
     regions: usize,

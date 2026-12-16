@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- In the opt-in portable-driver build on io_uring
+  (`RUSTFLAGS="--cfg ringline_uring_backend"` on Linux 6.8+), registered memory
+  regions (`ConfigBuilder::registered_regions`, `Runtime::register_region`,
+  `Runtime::unregister_region`), fixed-buffer sends from one registered region
+  (`IORING_RECVSEND_FIXED_BUF`, `ConfigBuilder::fixed_buffer_sends`,
+  `Runtime::fixed_buffer_sends`, `Runtime::region_fixed_buffer_sends`), and
+  fixed-buffer file reads and writes (`READ_FIXED` / `WRITE_FIXED` for
+  transfers up to `0x7fff_f000` bytes) are supported as on the io_uring driver.
+  Other guarded sends still copy into the connection's send queue.
+
 - `SendHalf::set_max_pacing_rate(bytes_per_sec)` and
   `Connection::set_max_pacing_rate` cap the rate at which the kernel sends
   a TCP connection's data (`SO_MAX_PACING_RATE`, a 64-bit value in bytes

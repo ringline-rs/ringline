@@ -178,8 +178,8 @@ impl CloseDrains {
     }
 }
 
-/// The most queued entries one `SendV` carries.
-const MAX_SEND_IOVECS: usize = 1024;
+/// The most queued entries one `SendV` or `SendVFixed` carries.
+pub(crate) const MAX_SEND_IOVECS: usize = 1024;
 
 /// The most bytes one `Send` or `SendV` carries: a completion reports the
 /// length as an `i32`. An entry longer than this goes out in several
@@ -364,6 +364,21 @@ impl RecvBuf {
     }
 }
 
+/// A guard-only send whose slices all lie inside one registered memory region
+/// (`Op::SendFixed` / `Op::SendVFixed`), held alive until the send's final
+/// completion arrives.
+#[cfg(uring_engine_only)]
+pub(crate) struct FixedGuardSend {
+    /// Guards keeping the underlying memory alive until the send completes.
+    pub(crate) _guards: Vec<crate::guard::GuardBox>,
+    /// Non-empty `(ptr, len)` slices read once when validated.
+    pub(crate) slices: Vec<(*const u8, usize)>,
+    /// Total length across `slices`.
+    pub(crate) total: usize,
+    /// Registered region containing every slice.
+    pub(crate) region: crate::buffer::fixed::RegionId,
+}
+
 /// One queued send: the bytes, and how far into them earlier operations
 /// have written, for an entry longer than [`MAX_SEND_BYTES`].
 ///
@@ -380,6 +395,8 @@ impl RecvBuf {
 /// debug-asserts that).
 pub(crate) struct PendingSend {
     pub(crate) data: Vec<u8>,
+    #[cfg(uring_engine_only)]
+    pub(crate) fixed: Option<FixedGuardSend>,
     pub(crate) offset: usize,
     pub(crate) send_id: Option<(SendId, u32)>,
     pub(crate) permit: Option<SlotReservation>,
@@ -390,10 +407,21 @@ pub(crate) struct PendingSend {
 }
 
 impl PendingSend {
+    /// Byte length of this entry's payload.
+    pub(crate) fn byte_len(&self) -> usize {
+        #[cfg(uring_engine_only)]
+        if let Some(ref fixed) = self.fixed {
+            return fixed.total;
+        }
+        self.data.len()
+    }
+
     /// A fire-and-forget send: it settles nothing.
     pub(crate) fn plain(data: Vec<u8>) -> Self {
         Self {
             data,
+            #[cfg(uring_engine_only)]
+            fixed: None,
             offset: 0,
             send_id: None,
             permit: None,
@@ -406,6 +434,8 @@ impl PendingSend {
     pub(crate) fn awaited(data: Vec<u8>, id: SendId, len: u32) -> Self {
         Self {
             data,
+            #[cfg(uring_engine_only)]
+            fixed: None,
             offset: 0,
             send_id: Some((id, len)),
             permit: None,
@@ -422,9 +452,24 @@ impl PendingSend {
     pub(crate) fn bounded(data: Vec<u8>, id: SendId, len: u32, permit: SlotReservation) -> Self {
         Self {
             data,
+            #[cfg(uring_engine_only)]
+            fixed: None,
             offset: 0,
             send_id: Some((id, len)),
             permit: Some(permit),
+            waited_for_room: false,
+        }
+    }
+
+    /// An awaited guard-only send from one registered region.
+    #[cfg(uring_engine_only)]
+    pub(crate) fn fixed_guards(fixed: FixedGuardSend, id: SendId, len: u32) -> Self {
+        Self {
+            data: Vec::new(),
+            fixed: Some(fixed),
+            offset: 0,
+            send_id: Some((id, len)),
+            permit: None,
             waited_for_room: false,
         }
     }
@@ -653,9 +698,15 @@ pub(crate) struct Driver {
     /// Resolver response channels.
     pub(crate) resolve_rx: Option<crossbeam_channel::Receiver<crate::resolver::ResolveResponse>>,
     /// This worker's region control messages (`Runtime::register_region`),
-    /// on the Ringkern backend.
-    #[cfg(all(target_os = "hermit", feature = "ringkern-backend"))]
+    /// on `UringBackend` and the Ringkern backend.
+    #[cfg(any(
+        uring_engine_only,
+        all(target_os = "hermit", feature = "ringkern-backend")
+    ))]
     pub(crate) region_rx: Option<crate::region_registry::RegionControlRx>,
+    /// `Config::send_zc_threshold`, for fixed-buffer sends on `UringBackend`.
+    #[cfg(uring_engine_only)]
+    pub(crate) send_zc_threshold: usize,
     pub(crate) resolve_tx: Option<crossbeam_channel::Sender<crate::resolver::ResolveResponse>>,
     pub(crate) resolver: Option<Arc<crate::resolver::ResolverPool>>,
     /// Spawner response channels.
@@ -999,7 +1050,10 @@ impl Driver {
     /// Register and unregister the regions other threads asked for
     /// (`Runtime::register_region`) with the backend's ring, and acknowledge
     /// each.
-    #[cfg(all(target_os = "hermit", feature = "ringkern-backend"))]
+    #[cfg(any(
+        uring_engine_only,
+        all(target_os = "hermit", feature = "ringkern-backend")
+    ))]
     pub(crate) fn drain_region_control(&mut self) {
         use crate::region_registry::RegionControlMsg;
         let Some(rx) = self.region_rx.take() else {
@@ -1010,6 +1064,15 @@ impl Driver {
                 RegionControlMsg::Register { slot, region, ack } => {
                     let _ = ack.send(self.backend.register_region(slot, &region));
                 }
+                #[cfg(uring_engine_only)]
+                RegionControlMsg::Unregister { slot, ack } => {
+                    let _ = ack.send(self.backend.unregister_region(slot));
+                }
+                #[cfg(uring_engine_only)]
+                RegionControlMsg::Release { slot, ack } => {
+                    let _ = ack.send(self.backend.release_region(slot));
+                }
+                #[cfg(all(target_os = "hermit", feature = "ringkern-backend"))]
                 RegionControlMsg::Unregister { slot, ack }
                 | RegionControlMsg::Release { slot, ack } => {
                     self.backend.unregister_region(slot);
@@ -1402,8 +1465,13 @@ impl Driver {
             recv_idle: Vec::new(),
             recv_direct_region: config.recv_direct_region,
             resolve_rx,
-            #[cfg(all(target_os = "hermit", feature = "ringkern-backend"))]
+            #[cfg(any(
+                uring_engine_only,
+                all(target_os = "hermit", feature = "ringkern-backend")
+            ))]
             region_rx: None,
+            #[cfg(uring_engine_only)]
+            send_zc_threshold: config.send_zc_threshold as usize,
             resolve_tx,
             resolver,
             spawn_rx,
@@ -1525,6 +1593,8 @@ impl Driver {
             pending_closes: &mut self.pending_closes,
             backend_conns: &mut self.backend_conns,
             backend: &mut self.backend,
+            #[cfg(uring_engine_only)]
+            send_zc_threshold: self.send_zc_threshold,
             connect_deadlines: &mut self.connect_deadlines,
             connect_deadline_min: &mut self.connect_deadline_min,
             disk_io_pool: &self.disk_io_pool,
@@ -2589,32 +2659,76 @@ impl Driver {
         let mut iov = Vec::with_capacity(queue.len().min(MAX_SEND_IOVECS));
         let mut total = 0usize;
         let mut partial = false;
-        while let Some(front) = queue.front() {
-            if iov.len() == MAX_SEND_IOVECS {
-                break;
+        #[cfg(uring_engine_only)]
+        let mut fixed_region: Option<crate::buffer::fixed::RegionId> = None;
+
+        #[cfg(uring_engine_only)]
+        if queue.front().is_some_and(|e| e.fixed.is_some()) {
+            let entry = queue.pop_front().expect("front exists");
+            let fixed = entry.fixed.as_ref().expect("fixed entry");
+            let mut skip = entry.offset;
+            for &(ptr, len) in &fixed.slices {
+                if skip >= len {
+                    skip -= len;
+                    continue;
+                }
+                let avail = len - skip;
+                let room = max_send_bytes - total;
+                if room == 0 {
+                    partial = true;
+                    break;
+                }
+                let take = avail.min(room);
+                if take > 0 {
+                    iov.push(libc::iovec {
+                        // SAFETY: `skip < len` inside a validated region slice.
+                        iov_base: unsafe { ptr.add(skip) } as *mut libc::c_void,
+                        iov_len: take,
+                    });
+                    total += take;
+                }
+                skip = 0;
+                if take < avail {
+                    partial = true;
+                    break;
+                }
             }
-            let rest = &front.data[front.offset..];
-            let room = max_send_bytes - total;
-            let take = if rest.len() <= room {
-                rest.len()
-            } else if entries.is_empty() {
-                // Longer than one operation carries: send the first part,
-                // and put the entry back at the front when it completes.
-                partial = true;
-                room
-            } else {
-                break;
-            };
-            if take > 0 {
-                iov.push(libc::iovec {
-                    iov_base: rest.as_ptr() as *mut libc::c_void,
-                    iov_len: take,
-                });
-            }
-            total += take;
-            entries.push(queue.pop_front().expect("front exists"));
-            if partial {
-                break;
+            fixed_region = Some(fixed.region);
+            entries.push(entry);
+        }
+
+        if entries.is_empty() {
+            while let Some(front) = queue.front() {
+                #[cfg(uring_engine_only)]
+                if front.fixed.is_some() {
+                    break;
+                }
+                if iov.len() == MAX_SEND_IOVECS {
+                    break;
+                }
+                let rest = &front.data[front.offset..];
+                let room = max_send_bytes - total;
+                let take = if rest.len() <= room {
+                    rest.len()
+                } else if entries.is_empty() {
+                    // Longer than one operation carries: send the first part,
+                    // and put the entry back at the front when it completes.
+                    partial = true;
+                    room
+                } else {
+                    break;
+                };
+                if take > 0 {
+                    iov.push(libc::iovec {
+                        iov_base: rest.as_ptr() as *mut libc::c_void,
+                        iov_len: take,
+                    });
+                }
+                total += take;
+                entries.push(queue.pop_front().expect("front exists"));
+                if partial {
+                    break;
+                }
             }
         }
         let slot = match self.send_slots_free.pop() {
@@ -2645,6 +2759,37 @@ impl Driver {
             self.submit_sends(conn_index);
             return;
         }
+        #[cfg(uring_engine_only)]
+        let op = if let Some(region) = fixed_region {
+            if in_flight.iov.len() == 1 {
+                Op::SendFixed {
+                    fd,
+                    buf: in_flight.iov[0].iov_base as *const u8,
+                    len: total as u32,
+                    region,
+                }
+            } else {
+                Op::SendVFixed {
+                    fd,
+                    iov: in_flight.iov.as_ptr(),
+                    iovcnt: in_flight.iov.len() as u32,
+                    region,
+                }
+            }
+        } else if in_flight.iov.len() == 1 {
+            Op::Send {
+                fd,
+                buf: in_flight.iov[0].iov_base as *const u8,
+                len: total as u32,
+            }
+        } else {
+            Op::SendV {
+                fd,
+                iov: in_flight.iov.as_ptr(),
+                iovcnt: in_flight.iov.len() as u32,
+            }
+        };
+        #[cfg(not(uring_engine_only))]
         let op = if in_flight.iov.len() == 1 {
             Op::Send {
                 fd,
@@ -2792,7 +2937,7 @@ impl Driver {
             }
             while !in_flight.partial && in_flight.settled < in_flight.entries.len() {
                 let entry = &mut in_flight.entries[in_flight.settled];
-                let end = in_flight.settled_bytes + (entry.data.len() - entry.offset);
+                let end = in_flight.settled_bytes + (entry.byte_len() - entry.offset);
                 if end > in_flight.written {
                     break;
                 }
@@ -2991,9 +3136,11 @@ impl Drop for Driver {
         // the `Recv` buffers in `recv_slots` drop after this body. The
         // backend closes its descriptors when it drops.
         let mut cancelled = Vec::new();
-        let outstanding = self
-            .backend
-            .drain(&mut cancelled, std::time::Instant::now());
+        #[cfg(uring_engine_only)]
+        let drain_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        #[cfg(not(uring_engine_only))]
+        let drain_deadline = std::time::Instant::now();
+        let outstanding = self.backend.drain(&mut cancelled, drain_deadline);
         // A `CloseDrain` receive the backend could not end may still be
         // written by the kernel.
         if !matches!(outstanding, Ok(0)) {
@@ -3045,6 +3192,13 @@ impl Drop for Driver {
             if let Some(permit) = entry.permit.take() {
                 pool.release_reservation(permit);
             }
+        }
+        // Any in-flight send left outstanding after `drain` may still be read
+        // by the kernel (for example, a fixed-buffer zero-copy send whose
+        // notification did not arrive before the deadline); leak its buffers
+        // and guards rather than dropping them (contract 8).
+        if !matches!(outstanding, Ok(0)) {
+            std::mem::forget(std::mem::take(&mut self.send_slots));
         }
     }
 }

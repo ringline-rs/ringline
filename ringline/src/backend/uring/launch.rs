@@ -3,8 +3,9 @@
 //! registered regions, the fixed-buffer send probe, and building a worker's
 //! event loop.
 //!
-//! With `uring_engine_only` only the kernel floor and the `RLIMIT_MEMLOCK`
-//! check are compiled, for the portable driver's launch on `UringBackend`.
+//! With `uring_engine_only` only the kernel floor, the `RLIMIT_MEMLOCK`
+//! check, and the fixed-buffer send probe's memlock reservation are compiled,
+//! for the portable driver's launch on `UringBackend`.
 
 use std::io;
 
@@ -421,8 +422,7 @@ fn decide_with(
 /// raising the soft limit when the hard limit allows. When it does not, the
 /// probe is told not to run, so its charge cannot take memory the workers or
 /// the regions were given; launch does not fail for it.
-#[cfg(has_io_uring)]
-fn reserve_probe_memlock(config: &Config, workers: usize) -> bool {
+pub(crate) fn reserve_probe_memlock(config: &Config, workers: usize) -> bool {
     use crate::backend::uring::fixed_send;
     use crate::error::MemlockLimit;
     use crate::memlock::{

@@ -1,10 +1,14 @@
 //! The portable driver's launch steps and region operations
-//! ([`DriverLaunch`]). It has no fixed-buffer sends, and has registered
-//! regions only on the Ringkern backend, for NVMe transfers. On
-//! `MioBackend` it has no kernel floor and nothing charged to
-//! `RLIMIT_MEMLOCK`; on `UringBackend` (`uring_engine_only`) it has the
-//! io_uring driver's floor and memlock check, since each worker's ring is
-//! charged the same way.
+//! ([`DriverLaunch`]).
+//!
+//! - On `MioBackend`: no kernel floor, no `RLIMIT_MEMLOCK` charge, no
+//!   registered regions and no fixed-buffer sends.
+//! - On `RingkernBackend` (Hermit with `ringkern-backend`): registered regions
+//!   for NVMe transfers, no fixed-buffer sends.
+//! - On `UringBackend` (`uring_engine_only`): the io_uring driver's kernel
+//!   floor, `RLIMIT_MEMLOCK` check (for each worker's ring and configured
+//!   regions, leaving out UDP provided buffer rings), fixed-buffer send probe,
+//!   and region registration.
 
 use std::io;
 
@@ -36,23 +40,48 @@ impl DriverLaunch for Driver {
         Ok(())
     }
 
-    /// As on the io_uring driver, for the ring alone: this driver registers
-    /// neither `registered_regions` nor a provided buffer ring per UDP
-    /// socket, so the count leaves both out.
+    /// As on the io_uring driver, for each worker's ring and configured
+    /// regions: this driver does not register a provided buffer ring per UDP
+    /// socket, so `udp_bind` is left out of the count.
     #[cfg(uring_engine_only)]
     fn ensure_memlock_limit(
         config: &mut Config,
         workers: usize,
     ) -> Result<(), crate::error::Error> {
-        let regions = std::mem::take(&mut config.registered_regions);
         let udp = std::mem::take(&mut config.udp_bind);
         let result = crate::backend::uring::launch::ensure_memlock_limit(config, workers);
-        config.registered_regions = regions;
         config.udp_bind = udp;
         result
     }
 
+    #[cfg(not(uring_engine_only))]
     fn prepare_fixed_buffer_sends(_config: &mut Config, _workers: usize) {}
+
+    #[cfg(uring_engine_only)]
+    fn prepare_fixed_buffer_sends(config: &mut Config, workers: usize) {
+        if !config.fixed_buffer_sends {
+            return;
+        }
+        let udp = std::mem::take(&mut config.udp_bind);
+        let _ = crate::backend::uring::launch::reserve_probe_memlock(config, workers);
+        config.udp_bind = udp;
+        // Before the workers start, so they read the probe result and each
+        // initial region's `base_pages` flag.
+        if !config.registered_regions.is_empty() {
+            let results = crate::backend::uring::fixed_send::probe_once();
+            let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap_or_default();
+            for (slot, region) in config.registered_regions.iter_mut().enumerate() {
+                region.base_pages =
+                    crate::backend::uring::fixed_send::in_base_pages_by(&smaps, region);
+                crate::backend::uring::fixed_send::log_region(
+                    crate::buffer::fixed::RegionId(slot as u16),
+                    region.len(),
+                    region.base_pages,
+                    &results.for_region(region.base_pages),
+                );
+            }
+        }
+    }
 
     fn new_event_loop<A: crate::runtime::handler::AsyncEventHandler>(
         config: &Config,
@@ -71,7 +100,10 @@ impl DriverLaunch for Driver {
         blocking_pool: Option<std::sync::Arc<crate::blocking::BlockingPool>>,
         region_rx: crate::region_registry::RegionControlRx,
     ) -> Result<AsyncEventLoop<A>, crate::error::Error> {
-        #[cfg(not(all(target_os = "hermit", feature = "ringkern-backend")))]
+        #[cfg(not(any(
+            uring_engine_only,
+            all(target_os = "hermit", feature = "ringkern-backend")
+        )))]
         drop(region_rx);
         let event_loop = AsyncEventLoop::new(
             config,
@@ -90,12 +122,40 @@ impl DriverLaunch for Driver {
             blocking_pool,
         )
         .map_err(crate::error::Error::Io);
-        #[cfg(all(target_os = "hermit", feature = "ringkern-backend"))]
+        #[cfg(any(
+            uring_engine_only,
+            all(target_os = "hermit", feature = "ringkern-backend")
+        ))]
         let event_loop = event_loop.map(|mut event_loop| {
             event_loop.set_region_rx(region_rx);
             event_loop
         });
         event_loop
+    }
+
+    /// On `UringBackend`, run the fixed-buffer send probe (when enabled),
+    /// check `/proc/self/smaps` for base pages, and register the region with
+    /// every worker's ring, as on the io_uring driver.
+    #[cfg(uring_engine_only)]
+    fn register_region(
+        registrar: &crate::region_registry::RegionRegistrar,
+        fixed_buffer_sends: bool,
+        mut region: crate::buffer::fixed::MemoryRegion,
+    ) -> io::Result<crate::buffer::fixed::RegionId> {
+        if !fixed_buffer_sends {
+            return registrar.register(region);
+        }
+        let results = crate::backend::uring::fixed_send::probe_once();
+        region.base_pages = crate::backend::uring::fixed_send::in_base_pages(&region);
+        let (len, base_pages) = (region.len(), region.base_pages);
+        let id = registrar.register(region)?;
+        crate::backend::uring::fixed_send::log_region(
+            id,
+            len,
+            base_pages,
+            &results.for_region(base_pages),
+        );
+        Ok(id)
     }
 
     /// On the Ringkern backend each worker registers the region with its
@@ -109,7 +169,10 @@ impl DriverLaunch for Driver {
         registrar.register(region)
     }
 
-    #[cfg(not(all(target_os = "hermit", feature = "ringkern-backend")))]
+    #[cfg(not(any(
+        uring_engine_only,
+        all(target_os = "hermit", feature = "ringkern-backend")
+    )))]
     fn register_region(
         _registrar: &crate::region_registry::RegionRegistrar,
         _fixed_buffer_sends: bool,
@@ -121,10 +184,35 @@ impl DriverLaunch for Driver {
         ))
     }
 
+    #[cfg(uring_engine_only)]
+    fn fixed_buffer_sends(enabled: bool) -> crate::FixedBufferSends {
+        if enabled {
+            crate::backend::uring::fixed_send::probe_once().huge
+        } else {
+            crate::FixedBufferSends::Disabled
+        }
+    }
+
+    #[cfg(not(uring_engine_only))]
     fn fixed_buffer_sends(_enabled: bool) -> crate::FixedBufferSends {
         crate::FixedBufferSends::Unsupported
     }
 
+    #[cfg(uring_engine_only)]
+    fn region_fixed_buffer_sends(
+        registrar: &crate::region_registry::RegionRegistrar,
+        enabled: bool,
+        id: crate::buffer::fixed::RegionId,
+    ) -> Option<crate::FixedBufferSends> {
+        let base_pages = registrar.base_pages(id)?;
+        Some(if enabled {
+            crate::backend::uring::fixed_send::probe_once().for_region(base_pages)
+        } else {
+            crate::FixedBufferSends::Disabled
+        })
+    }
+
+    #[cfg(not(uring_engine_only))]
     fn region_fixed_buffer_sends(
         _registrar: &crate::region_registry::RegionRegistrar,
         _enabled: bool,
@@ -133,7 +221,10 @@ impl DriverLaunch for Driver {
         None
     }
 
-    #[cfg(all(target_os = "hermit", feature = "ringkern-backend"))]
+    #[cfg(any(
+        uring_engine_only,
+        all(target_os = "hermit", feature = "ringkern-backend")
+    ))]
     fn unregister_region(
         registrar: &crate::region_registry::RegionRegistrar,
         id: crate::buffer::fixed::RegionId,
@@ -141,7 +232,10 @@ impl DriverLaunch for Driver {
         registrar.unregister(id)
     }
 
-    #[cfg(not(all(target_os = "hermit", feature = "ringkern-backend")))]
+    #[cfg(not(any(
+        uring_engine_only,
+        all(target_os = "hermit", feature = "ringkern-backend")
+    )))]
     fn unregister_region(
         _registrar: &crate::region_registry::RegionRegistrar,
         _id: crate::buffer::fixed::RegionId,
