@@ -212,9 +212,10 @@ struct SendState {
     waiting: bool,
     /// Listed in `UringBackend::backstop`.
     in_backstop: bool,
-    /// `Op::SendZc`: uses `SendMsgZc` (or `SendZcFixed`/`SendMsgZcFixed` on
-    /// the first attempt), falls back to plain `Send` on `-ENOMEM`, and
-    /// delivers `F_MORE` + `F_NOTIF` when kernel notifications are pending.
+    /// `Op::SendZc`: uses `SendMsgZc` (or `SendZcFixed`/`SendMsgZcFixed` when
+    /// `fixed_buf` is set), falls back to copying `SendMsg` (or plain `Send`
+    /// for one slice, or if `SendMsg` also returns `-ENOMEM`) on `-ENOMEM`,
+    /// and delivers `F_MORE` + `F_NOTIF` when kernel notifications are pending.
     zero_copy: bool,
     /// Registered buffer index for a fixed-buffer send (`SendZcFixed` /
     /// `SendMsgZcFixed`). For a user-registered region this is cleared once

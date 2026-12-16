@@ -15,7 +15,10 @@ use std::net::TcpStream;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ringline::{AsyncEventHandler, ConfigBuilder, Connection, ParseResult, RinglineBuilder};
+use ringline::{
+    AsyncEventHandler, ConfigBuilder, Connection, FixedBufferSends, MemoryRegion, ParseResult,
+    RinglineBuilder,
+};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 
 const REPLY_LEN: usize = 64 * 1024;
@@ -193,6 +196,7 @@ fn tls_send_zc_registered_on_bind_tls_listener_delivers_in_order() {
         .sq_entries(256)
         .max_connections(16)
         .send_pool(64, 16448)
+        .max_registered_regions(4)
         .tls_send_zc_threshold(16384)
         .tls_send_zc_registered(true)
         .build()
@@ -201,6 +205,9 @@ fn tls_send_zc_registered_on_bind_tls_listener_delivers_in_order() {
     let zc_before = ringline::metrics::RING
         .value(ringline::metrics::ring::TLS_SEND_ZC)
         .unwrap_or(0);
+    let fixed_before = ringline::metrics::RING
+        .value(ringline::metrics::ring::TLS_SEND_ZC_FIXED)
+        .unwrap_or(0);
 
     let (runtime, handles) = RinglineBuilder::new(config)
         .bind_tls("127.0.0.1:0".parse().unwrap(), server_tls)
@@ -208,10 +215,53 @@ fn tls_send_zc_registered_on_bind_tls_listener_delivers_in_order() {
         .expect("launch");
     let addr = runtime.bound_addr().expect("bound_addr");
 
+    // Register a small base-page mapping so the test can query the kernel's
+    // fixed-buffer probe verdict for base pages (the send pool's page kind).
+    const PROBE_LEN: usize = 64 << 10;
+    // SAFETY: anonymous private mapping advised MADV_NOHUGEPAGE before touch,
+    // kept alive until after all workers have exited and unregistered below.
+    let probe_ptr = unsafe {
+        let ptr = libc::mmap(
+            std::ptr::null_mut(),
+            PROBE_LEN,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        );
+        assert_ne!(ptr, libc::MAP_FAILED, "mmap");
+        libc::madvise(ptr, PROBE_LEN, libc::MADV_NOHUGEPAGE);
+        std::ptr::write_bytes(ptr.cast::<u8>(), 0, PROBE_LEN);
+        ptr
+    };
+    // SAFETY: valid mapping owned by this test until after `join_workers`.
+    let region = unsafe { MemoryRegion::new(probe_ptr.cast(), PROBE_LEN) };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let base_id = loop {
+        match runtime.register_region(region.clone()) {
+            Ok(id) => break id,
+            Err(e) => {
+                let msg = e.to_string();
+                let transient = msg.contains("(ENOMEM)") || msg.contains("(EFAULT)");
+                assert!(
+                    transient && Instant::now() < deadline,
+                    "register_region: {e}"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    };
+    let base_status = runtime.region_fixed_buffer_sends(base_id);
+
     run_tls_zc_exchange(addr, &certs);
 
+    let _ = runtime.unregister_region(base_id);
     runtime.shutdown();
     common::join_workers(&runtime, handles);
+    // SAFETY: every worker has exited and unregistered the region.
+    unsafe {
+        libc::munmap(probe_ptr, PROBE_LEN);
+    }
 
     assert!(
         ringline::metrics::RING
@@ -220,4 +270,16 @@ fn tls_send_zc_registered_on_bind_tls_listener_delivers_in_order() {
             > zc_before,
         "expected TLS_SEND_ZC to increment"
     );
+    if matches!(
+        base_status,
+        Some(FixedBufferSends::Enabled { multi_guard: true })
+    ) {
+        assert!(
+            ringline::metrics::RING
+                .value(ringline::metrics::ring::TLS_SEND_ZC_FIXED)
+                .unwrap_or(0)
+                > fixed_before,
+            "expected TLS_SEND_ZC_FIXED to increment on bind_tls listener when base-page multi_guard is enabled"
+        );
+    }
 }

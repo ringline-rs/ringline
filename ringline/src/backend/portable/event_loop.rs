@@ -897,6 +897,17 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         // dropped with the queue.
         if cs.established && matches!(cs.read, ReadHalf::Error) {
             cs.write = crate::connection::WriteHalf::Shutdown;
+            #[cfg(uring_engine_only)]
+            {
+                if self
+                    .driver
+                    .take_sealed(conn_index)
+                    .is_some_and(|s| s.close_notify)
+                {
+                    self.driver.drop_retained_close_notify_flag(conn_index);
+                }
+                self.driver.sync_sealed(&mut self.executor);
+            }
             self.wake_writable(conn_index);
             return;
         }
@@ -919,6 +930,17 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             if let Some(cs) = self.driver.connections.get_mut(conn_index) {
                 cs.write = crate::connection::WriteHalf::Shutdown;
                 cs.failed_after_eof = true;
+            }
+            #[cfg(uring_engine_only)]
+            {
+                if self
+                    .driver
+                    .take_sealed(conn_index)
+                    .is_some_and(|s| s.close_notify)
+                {
+                    self.driver.drop_retained_close_notify_flag(conn_index);
+                }
+                self.driver.sync_sealed(&mut self.executor);
             }
             self.wake_writable(conn_index);
             return;
@@ -1885,8 +1907,16 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                     io::ErrorKind::NotConnected,
                     "connection is closing",
                 );
-                i += 1;
-                continue;
+                #[cfg(not(uring_engine_only))]
+                {
+                    i += 1;
+                    continue;
+                }
+                #[cfg(uring_engine_only)]
+                if self.driver.close_waits_for_sends(idx) {
+                    i += 1;
+                    continue;
+                }
             }
             #[cfg(uring_engine_only)]
             {
@@ -6379,14 +6409,34 @@ mod tests {
     /// until teardown.
     #[test]
     fn a_bounded_tls_send_waiting_when_the_close_notify_is_queued_fails() {
-        let (mut el, ctx, _peer, held) = tls_conn_with_a_full_pool();
-        let conn_index = ctx.conn_index;
+        let config = ConfigBuilder::new()
+            .workers(1)
+            .pin_to_core(false)
+            .max_connections(16)
+            .send_pool(4, 16448)
+            .no_fs()
+            .build()
+            .expect("valid test config");
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, _client) = attach_conn(&mut el.driver);
+        let _peer = install_handshaked_tls(&mut el, conn_index);
+        let ctx = ConnCtx::new(conn_index, el.driver.connections.generation(conn_index));
+        // Leave one slot free so `queue_close_notify` places the alert into
+        // the send pool on `uring_engine_only`, while a two-slot bounded send
+        // still waits for capacity.
+        let free = el.driver.send_copy_pool.free_count();
+        let held = el
+            .driver
+            .send_copy_pool
+            .reserve_slots(crate::buffer::send_copy::SlotOwner::NONE, free - 1)
+            .expect("all but one free slot");
         el.driver.close_connection(conn_index);
-        let mut send = Box::pin(ctx.send_backpressured(b"after the close"));
+        let payload = [b'a'; 20_000];
+        let mut send = Box::pin(ctx.send_backpressured(&payload));
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
         assert!(
             in_poll(&mut el, || send.as_mut().poll(&mut cx)).is_pending(),
-            "the pool is full"
+            "only one slot is free"
         );
         el.drain_pending_closes();
         assert!(
@@ -6601,5 +6651,126 @@ mod tests {
         config.tick_timeout_us = 250_000;
         let (mut el, _wake) = test_loop(&config);
         assert_eq!(el.compute_poll_timeout(), Some(Duration::from_millis(250)));
+    }
+
+    /// `shutdown_write` defers behind waiting `SealedOutput`, submitting
+    /// `ShutdownWrite` only after the sealed records are placed and drained.
+    #[cfg(uring_engine_only)]
+    #[test]
+    fn shutdown_write_waits_for_held_sealed_output() {
+        use crate::connection::WriteHalf;
+        use crate::driver_ops::DriverCtx;
+        let (mut el, ctx, _peer, held) = tls_conn_with_a_full_pool();
+        let conn_index = ctx.conn_index;
+        let conn = ConnId {
+            index: conn_index,
+            generation: el.driver.connections.generation(conn_index),
+        };
+        assert!(
+            el.driver
+                .hold_sealed(conn_index, b"sealed-record", false, true)
+        );
+        el.driver.sync_sealed(&mut el.executor);
+
+        el.driver.make_ctx().shutdown_write(conn);
+        assert_eq!(
+            el.driver.connections.get(conn_index).unwrap().write,
+            WriteHalf::ShutdownPending,
+            "must defer FIN while sealed output waits"
+        );
+        assert!(!el.driver.backend_conns[conn_index as usize].shutdown_due);
+
+        el.driver.submit_dirty_sends();
+        assert_eq!(
+            el.driver.connections.get(conn_index).unwrap().write,
+            WriteHalf::ShutdownPending,
+            "must not submit ShutdownWrite while sealed output still waits"
+        );
+
+        el.driver.send_copy_pool.release_reservation(held);
+        assert!(el.driver.serve_sealed(conn_index));
+        el.driver.sync_sealed(&mut el.executor);
+        el.driver.submit_dirty_sends();
+        pump_until(&mut el, |el| {
+            el.driver
+                .connections
+                .get(conn_index)
+                .is_some_and(|c| matches!(c.write, WriteHalf::Shutdown))
+        });
+    }
+
+    /// Keeping an established TLS connection open for unread plaintext in
+    /// `abort_connection` drops any waiting `SealedOutput` and removes its
+    /// ticket, so returning pool slots do not queue onto the dead socket.
+    #[cfg(uring_engine_only)]
+    #[test]
+    fn abort_connection_with_unread_plaintext_drops_held_sealed_output() {
+        use metriken::CounterGroupMetric;
+        let (mut el, ctx, _peer, held) = tls_conn_with_a_full_pool();
+        let conn_index = ctx.conn_index;
+        {
+            let cs = el.driver.connections.get_mut(conn_index).unwrap();
+            cs.read = ReadHalf::Eof { truncated: false };
+        }
+        assert!(el.driver.accumulators.append(conn_index, b"unread"));
+        assert!(el.driver.hold_sealed(conn_index, b"alert", true, false));
+        el.driver.sync_sealed(&mut el.executor);
+        assert!(el.executor.send_waiting_on(conn_index));
+
+        let dropped_before = crate::metrics::POOL
+            .counter_value(crate::metrics::pool::CLOSE_NOTIFY_DROPPED)
+            .unwrap_or(0);
+        el.abort_connection(conn_index, io::Error::from_raw_os_error(libc::EPIPE));
+
+        assert!(el.driver.connections.get(conn_index).is_some());
+        assert!(
+            el.driver
+                .connections
+                .get(conn_index)
+                .unwrap()
+                .failed_after_eof
+        );
+        assert!(!el.driver.sealed_waiting(conn_index));
+        assert!(!el.executor.send_waiting_on(conn_index));
+        assert!(
+            crate::metrics::POOL
+                .counter_value(crate::metrics::pool::CLOSE_NOTIFY_DROPPED)
+                .unwrap_or(0)
+                > dropped_before
+        );
+        el.driver.send_copy_pool.release_reservation(held);
+    }
+
+    /// When a closing TLS connection has no free send-pool slot at the close
+    /// drain, a single `drain_pending_closes` drops the held output behind a
+    /// bare FIN, counts `bare_fin_closes` and `CLOSE_NOTIFY_DROPPED`, clears
+    /// `close_notify_queued`, and removes the ticket.
+    #[cfg(uring_engine_only)]
+    #[test]
+    fn held_tls_output_without_a_slot_at_the_close_drain_ends_with_a_bare_fin() {
+        use metriken::CounterGroupMetric;
+        let (mut el, ctx, _peer, held) = tls_conn_with_a_full_pool();
+        let conn_index = ctx.conn_index;
+        assert!(el.driver.hold_sealed(conn_index, b"sealed", false, true));
+        el.driver.sync_sealed(&mut el.executor);
+        el.driver.close_connection(conn_index);
+
+        let dropped_before = crate::metrics::POOL
+            .counter_value(crate::metrics::pool::CLOSE_NOTIFY_DROPPED)
+            .unwrap_or(0);
+        el.drain_pending_closes();
+
+        assert!(el.driver.pending_closes.is_empty());
+        assert!(!el.driver.sealed_waiting(conn_index));
+        assert_eq!(el.driver.bare_fin_closes, 1);
+        assert!(!el.driver.backend_conns[conn_index as usize].close_notify_queued);
+        assert!(
+            crate::metrics::POOL
+                .counter_value(crate::metrics::pool::CLOSE_NOTIFY_DROPPED)
+                .unwrap_or(0)
+                > dropped_before
+        );
+        assert!(!el.executor.send_waiting_on(conn_index));
+        el.driver.send_copy_pool.release_reservation(held);
     }
 }

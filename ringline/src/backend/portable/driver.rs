@@ -2293,10 +2293,8 @@ impl Driver {
         }
         self.send_queues[idx].aborted = true;
         #[cfg(uring_engine_only)]
-        if self.take_sealed(conn_index).is_some_and(|s| s.close_notify)
-            && let Some(tls) = self.tls_table.as_mut()
-        {
-            tls.close_notify_dropped(conn_index);
+        if self.take_sealed(conn_index).is_some_and(|s| s.close_notify) {
+            self.drop_retained_close_notify_flag(conn_index);
         }
         self.fail_in_flight_sends(idx, crate::handler::aborted_error);
         self.clear_pending_sends(idx, crate::handler::aborted_error);
@@ -2617,7 +2615,6 @@ impl Driver {
             let mut held = Vec::new();
             match self.tls_table.as_mut() {
                 Some(tls) if tls.has(conn_index) => {
-                    self.backend_conns[idx].close_notify_queued = true;
                     tls.send_close_notify_queued(
                         conn_index,
                         generation,
@@ -2657,6 +2654,7 @@ impl Driver {
             if !queued_any && !held_any {
                 return false;
             }
+            self.backend_conns[idx].close_notify_queued = true;
         }
         let deadline = &mut self.send_queues[idx].close_notify_deadline;
         if deadline.is_none() {
@@ -2807,8 +2805,9 @@ impl Driver {
     }
 
     #[cfg(uring_engine_only)]
-    fn drop_retained_close_notify_flag(&mut self, conn_index: u32) {
+    pub(crate) fn drop_retained_close_notify_flag(&mut self, conn_index: u32) {
         crate::metrics::POOL.increment(crate::metrics::pool::CLOSE_NOTIFY_DROPPED);
+        self.backend_conns[conn_index as usize].close_notify_queued = false;
         if let Some(tls) = self.tls_table.as_mut() {
             tls.close_notify_dropped(conn_index);
         }
@@ -3092,9 +3091,13 @@ impl Driver {
             self.submit_shutdown(conn_index, fd, generation);
             return;
         }
+        #[cfg(uring_engine_only)]
+        let sealed_waiting = self.send_queues[idx].sealed.is_some();
+        #[cfg(not(uring_engine_only))]
+        let sealed_waiting = false;
         if self.queued_sends[idx].is_empty() {
             // A deferred half-close goes out only now, after the final byte.
-            if matches!(cs.write, WriteHalf::ShutdownPending) {
+            if !sealed_waiting && matches!(cs.write, WriteHalf::ShutdownPending) {
                 cs.write = WriteHalf::Shutdown;
                 self.submit_shutdown(conn_index, fd, generation);
             }

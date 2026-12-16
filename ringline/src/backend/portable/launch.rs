@@ -6,9 +6,9 @@
 //! - On `RingkernBackend` (Hermit with `ringkern-backend`): registered regions
 //!   for NVMe transfers, no fixed-buffer sends.
 //! - On `UringBackend` (`uring_engine_only`): the io_uring driver's kernel
-//!   floor, `RLIMIT_MEMLOCK` check (for each worker's ring and configured
-//!   regions, leaving out UDP provided buffer rings), fixed-buffer send probe,
-//!   and region registration.
+//!   floor, `RLIMIT_MEMLOCK` check (for each worker's ring, configured
+//!   regions, and registered TLS send pool, leaving out UDP provided buffer
+//!   rings), fixed-buffer send probe, and region registration.
 
 use std::io;
 

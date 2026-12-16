@@ -1200,10 +1200,16 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
         if !matches!(cs.write, crate::connection::WriteHalf::Open) || cs.close_requested() {
             return;
         }
-        if !crate::backend::portable::driver::sends_outstanding(
-            &self.queued_sends[idx],
-            &self.backend_conns[idx],
-        ) {
+        #[cfg(uring_engine_only)]
+        let sealed_waiting = self.core.send_queues[idx].sealed.is_some();
+        #[cfg(not(uring_engine_only))]
+        let sealed_waiting = false;
+        if !sealed_waiting
+            && !crate::backend::portable::driver::sends_outstanding(
+                &self.queued_sends[idx],
+                &self.backend_conns[idx],
+            )
+        {
             cs.write = crate::connection::WriteHalf::Shutdown;
             // On a connection still connecting, the `ShutdownWrite` waits
             // for the `Connect`, the send-side operation in flight.
