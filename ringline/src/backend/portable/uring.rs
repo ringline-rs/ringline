@@ -121,6 +121,24 @@ const TAG_IGNORE: u64 = 4;
 
 const GEN_MASK: u32 = (1 << 24) - 1;
 
+/// Sentinel `OpEntry::slot` for an already-completed `Op::SendZc` detached from
+/// its descriptor slot by `Op::Close` while waiting for `F_NOTIF`.
+const DETACHED_SLOT: u32 = u32::MAX;
+
+/// Whether `e` is an already-completed zero-copy send whose only remaining
+/// kernel work is pending `F_NOTIF` completions.
+fn is_detachable_zc_send(e: &OpEntry) -> bool {
+    matches!(
+        &e.kind,
+        Kind::Send(st)
+            if st.op_done
+                && !st.sending
+                && st.notif_pending > 0
+                && e.room == Room::None
+                && e.sqes == st.notif_pending
+    )
+}
+
 fn encode(tag: u64, index: u32, generation: u32) -> u64 {
     (tag << 56) | (u64::from(generation & GEN_MASK) << 32) | u64::from(index)
 }
@@ -660,7 +678,7 @@ impl UringBackend {
         let e = &mut self.ops[index as usize];
         debug_assert!(!e.finished);
         e.finished = true;
-        let (ud, slot) = (e.user_data, e.slot as usize);
+        let (ud, slot) = (e.user_data, e.slot);
         if e.room != Room::None {
             // A room poll still armed (a multishot one stays armed until
             // cancelled) would hold the descriptor's close.
@@ -672,12 +690,17 @@ impl UringBackend {
             result,
             flags,
         });
-        let ops = &mut self.slots[slot].ops;
-        if let Some(pos) = ops.iter().position(|&i| i == index) {
-            ops.swap_remove(pos);
+        if slot != DETACHED_SLOT {
+            let slot = slot as usize;
+            let ops = &mut self.slots[slot].ops;
+            if let Some(pos) = ops.iter().position(|&i| i == index) {
+                ops.swap_remove(pos);
+            }
+            self.maybe_free(index);
+            self.try_close(slot);
+        } else {
+            self.maybe_free(index);
         }
-        self.maybe_free(index);
-        self.try_close(slot);
     }
 
     fn maybe_free(&mut self, index: u32) {
@@ -737,10 +760,8 @@ impl UringBackend {
     /// Whether operation `index`'s descriptor is closing or the backend is
     /// draining, so that it ends with `-ECANCELED` instead of continuing.
     fn ending(&self, index: u32) -> bool {
-        self.drained
-            || self.slots[self.ops[index as usize].slot as usize]
-                .close
-                .is_some()
+        let slot = self.ops[index as usize].slot;
+        self.drained || slot == DETACHED_SLOT || self.slots[slot as usize].close.is_some()
     }
 
     /// Send the remainder of `Send`/`SendV`/`SendZc` `index`.
@@ -964,19 +985,22 @@ impl UringBackend {
             return;
         }
         let more = (tag == TAG_ROOM || tag == TAG_MAIN) && cqueue::more(flags);
+        let slot = e.slot;
         if !more {
             e.sqes -= 1;
             self.kernel_sqes -= 1;
-            let slot = e.slot as usize;
-            self.slots[slot].sqes -= 1;
+            if slot != DETACHED_SLOT {
+                self.slots[slot as usize].sqes -= 1;
+            }
             if tag == TAG_ROOM {
                 e.room = Room::None;
             }
         }
-        let slot = e.slot as usize;
         if e.finished {
             self.maybe_free(index);
-            self.try_close(slot);
+            if slot != DETACHED_SLOT {
+                self.try_close(slot as usize);
+            }
             return;
         }
         if tag == TAG_ROOM {
@@ -986,7 +1010,9 @@ impl UringBackend {
         }
         // An SQE that ended without finishing its operation can be the last
         // one a closing descriptor waited for.
-        self.try_close(slot);
+        if slot != DETACHED_SLOT {
+            self.try_close(slot as usize);
+        }
     }
 
     fn on_main(&mut self, index: u32, res: i32, flags: u32) {
@@ -1219,12 +1245,42 @@ impl UringBackend {
         };
     }
 
+    /// Total SQEs on `slot` belonging to already-completed zero-copy sends
+    /// waiting only for their `F_NOTIF` completions.
+    fn detachable_zc_sqes(&self, slot: usize) -> u32 {
+        self.slots[slot]
+            .ops
+            .iter()
+            .filter_map(|&i| {
+                let e = &self.ops[i as usize];
+                is_detachable_zc_send(e).then_some(e.sqes)
+            })
+            .sum()
+    }
+
     /// Close `slot` once its `Close` has been submitted and nothing on it is
-    /// left (contract 2).
+    /// left (contract 2), detaching already-completed zero-copy sends that are
+    /// waiting only for `F_NOTIF` so closing a socket does not hold its slot
+    /// or `OwnedFd` until peer acknowledgement.
     fn try_close(&mut self, slot: usize) {
         let s = &self.slots[slot];
-        if s.close.is_none() || !s.ops.is_empty() || s.sqes != 0 || self.drained {
+        if s.close.is_none() || self.drained {
             return;
+        }
+        if !s.ops.is_empty() || s.sqes != 0 {
+            let detachable_sqes = self.detachable_zc_sqes(slot);
+            let all_detachable = self.slots[slot]
+                .ops
+                .iter()
+                .all(|&i| is_detachable_zc_send(&self.ops[i as usize]));
+            if !all_detachable || self.slots[slot].sqes != detachable_sqes {
+                return;
+            }
+            let detached = std::mem::take(&mut self.slots[slot].ops);
+            for i in detached {
+                self.ops[i as usize].slot = DETACHED_SLOT;
+            }
+            self.slots[slot].sqes = 0;
         }
         let (user_data, reset) = self.slots[slot].close.take().unwrap();
         let s = &mut self.slots[slot];
@@ -1474,7 +1530,8 @@ impl CompletionBackend for UringBackend {
                         self.finish(i, -libc::ECANCELED, 0);
                     }
                 }
-                if self.slots[slot].sqes > 0 {
+                let live_sqes = self.slots[slot].sqes - self.detachable_zc_sqes(slot);
+                if live_sqes > 0 {
                     // If a zero-copy send is awaiting its notification on a
                     // reset close, discard the socket's queued bytes now so the
                     // kernel posts `F_NOTIF` instead of waiting for a peer ACK.
@@ -2758,6 +2815,9 @@ mod tests {
         assert!(b.caps().contains(Caps::ZERO_COPY_SENDS));
         let (fd, mut peer) = h.stream(&mut b);
 
+        let enomem_before = crate::metrics::POOL
+            .value(crate::metrics::pool::SEND_ZC_ENOMEM)
+            .unwrap_or(0);
         // 16 KiB fits in the harness's socket buffer so SendMsgZc completes its
         // operation immediately while the peer has not read yet, holding the
         // skb until the peer reads and frees it.
@@ -2785,24 +2845,32 @@ mod tests {
         let mut out = Vec::new();
         let op = wait_final(&mut b, 1, &mut out);
         assert_eq!(op.result, payload.len() as i32);
-        assert_ne!(
-            op.flags & F_MORE,
-            0,
-            "zero-copy send operation completion must carry F_MORE: {op:?}"
-        );
-        assert_eq!(
-            b.in_flight, 1,
-            "op stays counted in flight until F_NOTIF lands"
-        );
+        let enomem_after = crate::metrics::POOL
+            .value(crate::metrics::pool::SEND_ZC_ENOMEM)
+            .unwrap_or(0);
+        let fell_back = enomem_after > enomem_before;
+        if !fell_back {
+            assert_ne!(
+                op.flags & F_MORE,
+                0,
+                "zero-copy send operation completion must carry F_MORE: {op:?}"
+            );
+            assert_eq!(
+                b.in_flight, 1,
+                "op stays counted in flight until F_NOTIF lands"
+            );
 
-        // Before the peer reads, F_NOTIF must not have landed yet.
-        b.wait(&mut out, Some(Duration::from_millis(20)))
-            .expect("wait");
-        assert!(
-            !out.iter()
-                .any(|c| c.user_data == 1 && c.flags & F_NOTIF != 0),
-            "F_NOTIF arrived before peer read the zero-copy payload: {out:?}"
-        );
+            // Before the peer reads, F_NOTIF must not have landed yet.
+            b.wait(&mut out, Some(Duration::from_millis(20)))
+                .expect("wait");
+            assert!(
+                !out.iter()
+                    .any(|c| c.user_data == 1 && c.flags & F_NOTIF != 0),
+                "F_NOTIF arrived before peer read the zero-copy payload: {out:?}"
+            );
+        } else {
+            assert_eq!(b.in_flight, 0);
+        }
 
         // Peer drains all bytes; F_NOTIF then lands and clears in_flight.
         let mut got = Vec::new();
@@ -2813,10 +2881,91 @@ mod tests {
             b.poll(&mut out).expect("poll");
         }
         assert_eq!(got, payload);
-        let notif = wait_notif(&mut b, 1, &mut out);
-        assert_eq!(notif.result, 0);
+        if !fell_back {
+            let notif = wait_notif(&mut b, 1, &mut out);
+            assert_eq!(notif.result, 0);
+        }
         assert_eq!(b.in_flight, 0);
 
+        assert_eq!(
+            b.drain(&mut out, Instant::now() + Duration::from_secs(5))
+                .expect("drain"),
+            0
+        );
+    }
+
+    #[test]
+    fn graceful_close_while_f_notif_pending_frees_slot_and_delivers_f_notif() {
+        use crate::backend::completion_backend::contract::Harness;
+        let mut h = LoopbackHarness::with_setup(|_| {
+            UringBackend::setup(&Limits {
+                max_fds: 2,
+                max_in_flight: 16,
+                max_file_ops: 0,
+            })
+        });
+        let mut b = h.setup();
+        let payload: Vec<u8> = (0..16384usize).map(|i| (i % 251) as u8).collect();
+        let iov = [iov_of(&payload[..4096]), iov_of(&payload[4096..])];
+        let mut out = Vec::new();
+        let mut peers = Vec::new();
+        let mut awaited_notifs = Vec::new();
+
+        // Open, zero-copy send, and gracefully close 4 connections sequentially
+        // with `max_fds = 2` before any peer reads. Each close must release its
+        // slot and fd immediately rather than holding them until F_NOTIF lands.
+        for i in 0..4u64 {
+            let send_ud = 10 + i;
+            let close_ud = 100 + i;
+            let (fd, peer) = h.stream(&mut b);
+            // SAFETY: `payload` outlives every send and its F_NOTIF below.
+            unsafe {
+                b.submit(
+                    Op::SendZc {
+                        fd,
+                        iov: iov.as_ptr(),
+                        iovcnt: 2,
+                        region: RegionId::UNREGISTERED,
+                    },
+                    send_ud,
+                )
+                .expect("submit SendZc");
+            }
+            let op = wait_final(&mut b, send_ud, &mut out);
+            assert_eq!(op.result, payload.len() as i32);
+            if op.flags & F_MORE != 0 {
+                awaited_notifs.push(send_ud);
+            }
+            // SAFETY: Op::Close names no memory.
+            unsafe {
+                b.submit(Op::Close { fd, reset: false }, close_ud)
+                    .expect("submit Close");
+            }
+            let closed = wait_final(&mut b, close_ud, &mut out);
+            assert_eq!(closed.result, 0);
+            assert_eq!(
+                b.open, 0,
+                "graceful close must release descriptor slot immediately"
+            );
+            peers.push(peer);
+        }
+
+        // Now every peer drains its payload; every detached F_NOTIF lands cleanly.
+        for mut peer in peers {
+            let mut got = Vec::new();
+            let end = Instant::now() + Duration::from_secs(10);
+            while got.len() < payload.len() {
+                assert!(Instant::now() < end, "peer read timed out");
+                h.peer_read(&mut b, &mut peer, &mut got);
+                b.poll(&mut out).expect("poll");
+            }
+            assert_eq!(got, payload);
+        }
+        for send_ud in awaited_notifs {
+            let notif = wait_notif(&mut b, send_ud, &mut out);
+            assert_eq!(notif.result, 0);
+        }
+        assert_eq!(b.in_flight, 0);
         assert_eq!(
             b.drain(&mut out, Instant::now() + Duration::from_secs(5))
                 .expect("drain"),

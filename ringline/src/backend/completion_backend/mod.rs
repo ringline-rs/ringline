@@ -218,8 +218,8 @@ pub(crate) mod test_backend;
 /// operation's final completion has been returned by
 /// [`CompletionBackend::wait`], [`CompletionBackend::poll`] or
 /// [`CompletionBackend::drain`]. Every operation has exactly one final
-/// completion; a `Send` or `SendV` may have progress completions before it
-/// (contract 4, and "Reserved for later extensions" in the module
+/// completion; a `Send`, `SendV` or `SendZc` may have progress completions
+/// before it (contract 4, and "Reserved for later extensions" in the module
 /// documentation).
 ///
 /// A result is a byte count or other non-negative value, or a negated errno.
@@ -255,9 +255,10 @@ pub(crate) enum Op<F> {
     /// released at once.
     ///
     /// The send-side slot of contract 3 is free once the operation completion
-    /// is returned, even while [`F_NOTIF`] is pending; the operation still
-    /// counts against [`Limits::max_in_flight`] until its `F_NOTIF` (if any)
-    /// is returned.
+    /// is returned, even while [`F_NOTIF`] is pending; [`Op::Close`] also
+    /// completes and frees its descriptor slot without waiting for pending
+    /// `F_NOTIF` completions. The operation still counts against
+    /// [`Limits::max_in_flight`] until its `F_NOTIF` (if any) is returned.
     ///
     /// When `region != RegionId::UNREGISTERED`, completes with `-EFAULT` if
     /// `region` is not registered or any slice lies outside it. When
@@ -437,7 +438,7 @@ pub(crate) const F_EOF: u32 = 1 << 1;
 /// [`Caps::ZERO_COPY_SENDS`]), after which the driver may release or reuse
 /// the send's buffers and guards.
 pub(crate) const F_NOTIF: u32 = 1 << 2;
-/// After a `Send` or `SendV`. On a final completion, a hint: the socket was
+/// After a `Send`, `SendV` or `SendZc`. On a final completion, a hint: the socket was
 /// full at some point during the operation, so the send waited for room. On
 /// a progress completion: the operation stopped for room after the bytes in
 /// its result; every stop for room posts one, except as contract 4's bound
@@ -446,7 +447,7 @@ pub(crate) const F_NOTIF: u32 = 1 << 2;
 /// For such a backend the portable driver also infers the wait from an operation
 /// still in flight after a wait (contract 7).
 pub(crate) const F_WAITED: u32 = 1 << 3;
-/// A progress completion of a `Send` or `SendV` that is still in flight:
+/// A progress completion of a `Send`, `SendV` or `SendZc` that is still in flight:
 /// `result` is the bytes written so far, counted from the start of the
 /// operation, no fewer than any earlier progress result and less than the
 /// length. The final completion follows (contract 4).

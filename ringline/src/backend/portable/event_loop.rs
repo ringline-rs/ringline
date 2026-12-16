@@ -3395,6 +3395,8 @@ mod tests {
         let stale = ConnCtx::new(conn_index, generation.wrapping_add(1));
         let conn = ConnCtx::new(conn_index, generation);
         el.driver.send_queues[conn_index as usize].aborted = true;
+        let (live_index, _live_client) = attach_conn(&mut el.driver);
+        let live = ConnCtx::new(live_index, el.driver.connections.generation(live_index));
         let kind = |r: io::Result<crate::SendCompletion>| r.err().map(|e| e.kind());
         let batch_kind = |r: io::Result<(usize, crate::SendCompletion)>| r.err().map(|e| e.kind());
         crate::runtime::io::with_driver_state(&mut el.driver, &mut el.executor, |_, _| {
@@ -3413,9 +3415,18 @@ mod tests {
                     aborted
                 );
 
-                // Refused before an id is registered.
+                // Empty batch and unsubmitted closure: on `uring_engine_only`
+                // `SendBuilder::submit` checks connection state before parts
+                // (so an aborted connection reports `ConnectionAborted`),
+                // while a live connection reports `InvalidInput` on all builds.
                 let invalid = Some(io::ErrorKind::InvalidInput);
-                assert_eq!(kind(conn.send_parts().build(|b| b.submit())), invalid);
+                let empty_aborted = if cfg!(uring_engine_only) {
+                    aborted
+                } else {
+                    invalid
+                };
+                assert_eq!(kind(conn.send_parts().build(|b| b.submit())), empty_aborted);
+                assert_eq!(kind(live.send_parts().build(|b| b.submit())), invalid);
                 let unsubmitted = conn.send_parts().build(|b| {
                     let _unsubmitted = b.copy(b"x");
                     Ok(())
