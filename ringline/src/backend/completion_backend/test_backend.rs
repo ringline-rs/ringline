@@ -53,8 +53,7 @@ impl<F> Op<F> {
             Op::Recv { .. } | Op::Hangup { .. } => OpSide::Receive,
             Op::Send { .. }
             | Op::SendV { .. }
-            | Op::SendFixed { .. }
-            | Op::SendVFixed { .. }
+            | Op::SendZc { .. }
             | Op::Writable { .. }
             | Op::ShutdownWrite { .. }
             | Op::Connect { .. } => OpSide::Send,
@@ -446,11 +445,9 @@ impl TestBackend {
                 Some((len as i32, 0))
             }
             Op::Fsync { .. } => Some((0, 0)),
-            // Without `Caps::CANCEL` or `Caps::FIXED_BUFFER_SENDS` the driver
+            // Without `Caps::CANCEL` or `Caps::ZERO_COPY_SENDS` the driver
             // submits none of these.
-            Op::Cancel { .. } | Op::SendFixed { .. } | Op::SendVFixed { .. } => {
-                Some((-libc::EINVAL, 0))
-            }
+            Op::Cancel { .. } | Op::SendZc { .. } => Some((-libc::EINVAL, 0)),
             // `SO_SNDBUF` reads as the scripted send buffer; the driver
             // reads no other option.
             Op::SockOpt { level, name, .. } => {

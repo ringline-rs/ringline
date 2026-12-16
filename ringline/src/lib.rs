@@ -144,19 +144,27 @@
 //! Linux 6.8+ host, `RUSTFLAGS="--cfg ringline_uring_backend"` builds the
 //! portable driver on io_uring in place of mio, and does not compile the
 //! io_uring driver. [`backend`] then returns
-//! `Backend::PortableIoUring`. Registered memory regions
-//! ([`ConfigBuilder::registered_regions`], [`Runtime::register_region`],
-//! [`Runtime::unregister_region`]) and fixed-buffer sends from one registered
-//! region ([`ConfigBuilder::fixed_buffer_sends`],
-//! [`Runtime::fixed_buffer_sends`], [`Runtime::region_fixed_buffer_sends`])
-//! work as on the io_uring driver; other guarded sends still copy and NVMe
-//! passthrough is not available. File reads and writes of up to 0x7fff_f000
-//! bytes run on the ring, using `READ_FIXED` and `WRITE_FIXED` when their
-//! buffer names a registered region, and the other filesystem and direct I/O
-//! operations run on the thread pool. Launch checks the kernel version and
-//! `RLIMIT_MEMLOCK` (for each worker's ring and configured regions, not UDP
-//! provided buffer rings or a registered TLS send pool) and runs the
-//! fixed-buffer send probe as the io_uring driver does.
+//! `Backend::PortableIoUring`. Plaintext zero-copy sends
+//! ([`SendHalf::send_parts`], [`AsyncSendBuilder::build`],
+//! [`AsyncSendBuilder::submit_batch`],
+//! [`AsyncSendBuilder::submit_batch_admitted`],
+//! [`SendHalf::zero_copy_capped`], [`ConfigBuilder::send_zc_threshold`],
+//! [`ConfigBuilder::send_slab_slots`], [`ConfigBuilder::zero_copy_hold_cap`]),
+//! registered memory regions ([`ConfigBuilder::registered_regions`],
+//! [`Runtime::register_region`], [`Runtime::unregister_region`]), and
+//! fixed-buffer sends from one registered region
+//! ([`ConfigBuilder::fixed_buffer_sends`], [`Runtime::fixed_buffer_sends`],
+//! [`Runtime::region_fixed_buffer_sends`]) work as on the io_uring driver:
+//! guarded sends use `SEND_ZC`/`SENDMSG_ZC` (with plain-`send` fallback on
+//! `-ENOMEM` and plain `sendmsg` on Unix-domain sockets) and hold each guard
+//! until its kernel notification lands; NVMe passthrough is not available.
+//! File reads and writes of up to 0x7fff_f000 bytes run on the ring, using
+//! `READ_FIXED` and `WRITE_FIXED` when their buffer names a registered
+//! region, and the other filesystem and direct I/O operations run on the
+//! thread pool. Launch checks the kernel version and `RLIMIT_MEMLOCK` (for
+//! each worker's ring and configured regions, not UDP provided buffer rings
+//! or a registered TLS send pool) and runs the fixed-buffer send probe as
+//! the io_uring driver does.
 //!
 //! The portable driver on Ringkern: an experimental build for Hermit
 //! unikernels on Ringkern, a Hermit fork. The `ringkern-backend` feature runs
