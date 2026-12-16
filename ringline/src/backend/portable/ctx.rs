@@ -1928,6 +1928,13 @@ impl<'b, 'a> SendBuilder<'b, 'a> {
             }
         }
         let gathered: usize = slices[..n].iter().map(|&(_, len)| len).sum();
+        if gathered == 0 {
+            if let Some(id) = self.send_id {
+                self.ctx.core.settled_sends.push_back((id, Ok(0)));
+                self.ctx.parts_id_carried = true;
+            }
+            return Ok(true);
+        }
         // SAFETY: copy slices outlive `self` and guard slices borrow `self.guards`.
         let Some((slot, ptr, len)) = (unsafe {
             self.ctx.core.send_copy_pool.copy_in_gather(
