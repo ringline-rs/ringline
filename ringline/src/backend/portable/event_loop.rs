@@ -429,13 +429,14 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// At exit, write what the sockets take now of the connections' queued
     /// sends, as io_uring's `run_shutdown` submits each connection's queue
     /// ahead of its `Close`: zero-timeout waits while a connection has a
-    /// send to submit, at most `EXIT_SEND_PASSES` of them. A send still
-    /// waiting for room is cancelled when the driver drops, and its peer
-    /// reads a truncated stream.
+    /// send to submit or a mid-pass submitted send to reap (whose completion
+    /// may leave further queued batches dirty), at most `EXIT_SEND_PASSES` of
+    /// them. A send still waiting for room is cancelled when the driver drops,
+    /// and its peer reads a truncated stream.
     fn send_queued_at_exit(&mut self) {
         const EXIT_SEND_PASSES: usize = 64;
         for _ in 0..EXIT_SEND_PASSES {
-            if self.driver.sends_dirty.is_empty() {
+            if self.driver.sends_dirty.is_empty() && self.driver.sends_submitted.is_empty() {
                 break;
             }
             if self.wait_for_io(Some(Duration::ZERO)).is_err() {
@@ -2263,8 +2264,30 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
 
         let initial_len = executor.ready_queue.len();
 
+        // Bytes sealed before this pass (by the previous pass's last tasks,
+        // or while completions were drained) do not count towards a flush
+        // inside it.
+        driver.send_copy_pool.take_sealed_bytes();
+
         let mut i = 0;
         while i < executor.ready_queue.len() {
+            // Once the tasks polled so far have sealed `SUBMIT_AFTER_SEALED`
+            // bytes of TLS records, submit queued sends and flush the backend
+            // before polling the next task. On `UringBackend` the SQEs pushed
+            // so far enter the kernel now, before the next task seals its
+            // records, instead of waiting for every ready task to run
+            // (docs/journal/2026-12-tls-large-reply-copy-cost.md). On
+            // `MioBackend` and `RingkernBackend` TLS does not seal into
+            // `SendCopyPool` slots and `CompletionBackend::flush` is a no-op.
+            if driver.send_copy_pool.sealed_bytes() >= SUBMIT_AFTER_SEALED {
+                driver.send_copy_pool.take_sealed_bytes();
+                driver.submit_dirty_sends();
+                #[cfg(uring_engine_only)]
+                metrics::RING.increment(metrics::ring::SUBMIT_MID_PASS);
+                // A refused submit leaves the SQEs queued for the next flush
+                // or `wait_for_io`.
+                let _ = driver.backend.flush();
+            }
             let raw_id = executor.ready_queue[i];
             let in_initial_batch = i < initial_len;
             i += 1;
@@ -2397,6 +2420,12 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         executor.collect_wakeups();
     }
 }
+
+/// TLS record bytes sealed since the task pass began or since its last
+/// mid-pass flush, after which the pass submits dirty sends and flushes the
+/// backend before polling its next task
+/// (docs/journal/2026-12-tls-large-reply-copy-cost.md).
+const SUBMIT_AFTER_SEALED: usize = 64 * 1024;
 
 /// Logs the error that delayed a UDP socket's next receive.
 fn log_udp_drain_error(udp_index: u32, e: &io::Error) {
@@ -6309,6 +6338,60 @@ mod tests {
         assert!(!el.driver.sends_outstanding(conn_index as usize));
     }
 
+    /// Worker exit drains remaining send batches when a mid-pass submit
+    /// already took the first batch and cleared `sends_dirty`.
+    #[test]
+    fn worker_exit_drains_multi_batch_sends_after_mid_pass_submit() {
+        const SENDS: usize = 3000;
+        let config = ConfigBuilder::new()
+            .workers(1)
+            .pin_to_core(false)
+            .max_connections(16)
+            .send_pool(8, 16448)
+            .no_fs()
+            .build()
+            .expect("valid test config");
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, mut client) = attach_conn(&mut el.driver);
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("read timeout");
+        let ctx = ConnCtx::new(conn_index, el.driver.connections.generation(conn_index));
+        for task in [
+            Box::pin(async move {
+                for _ in 0..4 {
+                    seal_record(16384);
+                }
+                for i in 0..SENDS {
+                    let msg = format!("{i:09}\n");
+                    ctx.send(msg.as_bytes()).expect("queued");
+                }
+            }) as crate::runtime::task::BoxFuture,
+            Box::pin(async move {}),
+        ] {
+            let idx = el.executor.standalone_slab.spawn(task).expect("free slot");
+            el.executor.ready_queue.push_back(idx | STANDALONE_BIT);
+        }
+        el.poll_ready_tasks();
+        assert!(
+            el.driver.sends_dirty.is_empty(),
+            "mid-pass submit drained sends_dirty"
+        );
+        assert!(
+            !el.driver.sends_submitted.is_empty(),
+            "mid-pass submit recorded the in-flight batch"
+        );
+        el.send_queued_at_exit();
+        let mut got = vec![0u8; SENDS * 10];
+        client
+            .read_exact(&mut got)
+            .expect("the client reads every send after mid-pass submit");
+        for (i, line) in got.chunks(10).enumerate() {
+            assert_eq!(line, format!("{i:09}\n").as_bytes());
+        }
+        assert!(!el.driver.sends_outstanding(conn_index as usize));
+    }
+
     /// The event loop passes a `Send` completion's `F_WAITED` to the driver:
     /// a send that found the socket full and completed within one backend
     /// wait reports `waited_for_room`. The 1-byte send here completes
@@ -6843,5 +6926,142 @@ mod tests {
         assert!(!el.driver.sealed_waiting(conn_index));
         assert!(!el.executor.send_waiting_on(conn_index));
         assert_eq!(el.driver.bare_fin_closes, 0);
+    }
+
+    /// Seals `len` bytes into one send-pool slot through `set_filled`, as
+    /// TLS sealing does for a record, then frees the slot.
+    fn seal_record(len: u32) {
+        crate::runtime::io::with_state(|d, _| seal_into(&mut d.send_copy_pool, len));
+    }
+
+    fn seal_into(pool: &mut crate::buffer::send_copy::SendCopyPool, len: u32) {
+        let mut r = pool
+            .reserve_slots(crate::buffer::send_copy::SlotOwner::NONE, 1)
+            .expect("a free slot");
+        let (slot, _, _) = pool.alloc_raw_reserved(&mut r).expect("reserved slot");
+        pool.set_filled(slot, len);
+        pool.release_reservation(r);
+        pool.release(slot);
+    }
+
+    /// What one task pass did, from `pass_sealing`.
+    struct SealingPass {
+        /// The sealed count left after the pass.
+        left: usize,
+        /// Whether the send queued by the first task was submitted to the
+        /// backend before the second task ran.
+        send_submitted: bool,
+        /// How far `ring::SUBMIT_MID_PASS` rose.
+        #[cfg(uring_engine_only)]
+        counted: u64,
+        /// Whether an enter was made during the pass: the first task's send
+        /// queues an SQE once `submit_dirty_sends` runs, and the next enter
+        /// that submits is forced to fail with `EAGAIN`, which
+        /// `submit_refused` records.
+        #[cfg(uring_engine_only)]
+        entered: bool,
+    }
+
+    /// Seals `before` outside any task, then polls two standalone tasks in
+    /// one pass: the first seals `first` (one record per entry) and queues a
+    /// send on an open stream; the second observes whether that send is
+    /// already in flight and seals `second`.
+    fn pass_sealing(before: u32, first: &'static [u32], second: u32) -> SealingPass {
+        let config = ConfigBuilder::new()
+            .workers(1)
+            .pin_to_core(false)
+            .max_connections(16)
+            .send_pool(8, 16448)
+            .no_fs()
+            .build()
+            .expect("valid test config");
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, _peer) = attach_backend_conn(&mut el.driver);
+        el.driver.backend.flush().expect("flush initial SQEs");
+        #[cfg(uring_engine_only)]
+        el.driver.backend.force_enter_eagain(1);
+        if before > 0 {
+            seal_into(&mut el.driver.send_copy_pool, before);
+        }
+        #[cfg(uring_engine_only)]
+        let counted_before = metrics::RING
+            .value(metrics::ring::SUBMIT_MID_PASS)
+            .unwrap_or(0);
+        let observed_submitted = Arc::new(AtomicBool::new(false));
+        let observed_clone = observed_submitted.clone();
+        for task in [
+            Box::pin(async move {
+                first.iter().for_each(|&len| seal_record(len));
+                crate::runtime::io::with_state(|d, _| {
+                    d.queue_send(conn_index as usize, PendingSend::plain(b"x".to_vec()));
+                });
+            }) as crate::runtime::task::BoxFuture,
+            Box::pin(async move {
+                let submitted = crate::runtime::io::with_state(|d, _| {
+                    d.backend_conns[conn_index as usize].send != SendSide::Idle
+                        && d.sends_dirty.is_empty()
+                });
+                observed_clone.store(submitted, Ordering::Relaxed);
+                seal_record(second);
+            }),
+        ] {
+            let idx = el.executor.standalone_slab.spawn(task).expect("free slot");
+            el.executor.ready_queue.push_back(idx | STANDALONE_BIT);
+        }
+        el.poll_ready_tasks();
+        let pass = SealingPass {
+            left: el.driver.send_copy_pool.sealed_bytes(),
+            send_submitted: observed_submitted.load(Ordering::Relaxed),
+            #[cfg(uring_engine_only)]
+            counted: metrics::RING
+                .value(metrics::ring::SUBMIT_MID_PASS)
+                .unwrap_or(0)
+                - counted_before,
+            #[cfg(uring_engine_only)]
+            entered: el.driver.backend.submit_refused(),
+        };
+        #[cfg(uring_engine_only)]
+        el.driver.backend.force_enter_eagain(0);
+        pass
+    }
+
+    /// Once the tasks polled so far have sealed `SUBMIT_AFTER_SEALED` bytes,
+    /// the pass submits dirty sends, flushes the backend, and counts it
+    /// before polling the next task, so only the next task's bytes are left
+    /// in the sealed count.
+    #[test]
+    fn a_pass_submits_mid_pass_after_64_kib_of_sealed_records() {
+        const RECORDS: &[u32] = &[16384; 4];
+        assert_eq!(RECORDS.iter().sum::<u32>() as usize, SUBMIT_AFTER_SEALED);
+        let pass = pass_sealing(0, RECORDS, 100);
+        assert_eq!(pass.left, 100, "the count was reset before the second task");
+        assert!(
+            pass.send_submitted,
+            "the pass did not submit dirty sends before the second task"
+        );
+        #[cfg(uring_engine_only)]
+        {
+            // The counter is process-global: under `cargo test` this check can
+            // pass on another test's increment; it is reliable only under
+            // nextest (one process per test), as CI runs it.
+            assert!(pass.counted >= 1, "the mid-pass submit was not counted");
+            assert!(pass.entered, "the pass did not submit the ring");
+        }
+    }
+
+    /// One byte short of `SUBMIT_AFTER_SEALED`, the pass does not submit
+    /// before the second task, and the count holds both tasks' bytes. Bytes
+    /// sealed before the pass do not count towards it.
+    #[test]
+    fn a_pass_below_64_kib_of_sealed_records_does_not_submit_mid_pass() {
+        const RECORDS: &[u32] = &[16384, 16384, 16384, 16383];
+        let pass = pass_sealing(16384, RECORDS, 100);
+        assert_eq!(pass.left, SUBMIT_AFTER_SEALED - 1 + 100);
+        assert!(
+            !pass.send_submitted,
+            "the pass submitted dirty sends below the threshold"
+        );
+        #[cfg(uring_engine_only)]
+        assert!(!pass.entered, "the pass entered the kernel");
     }
 }

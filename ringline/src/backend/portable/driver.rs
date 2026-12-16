@@ -3054,7 +3054,8 @@ impl Driver {
     }
 
     /// Submit the send-side operation each connection on `sends_dirty` is
-    /// ready for. Called before each backend wait.
+    /// ready for. Called before each backend wait and mid task pass once
+    /// `SUBMIT_AFTER_SEALED` bytes of TLS records have been sealed.
     pub(crate) fn submit_dirty_sends(&mut self) {
         let mut dirty = std::mem::take(&mut self.sends_dirty);
         for &conn_index in &dirty {

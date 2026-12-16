@@ -153,7 +153,8 @@
 //! TLS zero-copy sends ([`ConfigBuilder::tls_send_zc_threshold`],
 //! [`ConfigBuilder::tls_send_zc_registered`],
 //! [`ConfigBuilder::tls_send_zc_pool_huge_pages`], sealing TLS records into
-//! send-pool slots), registered memory regions
+//! send-pool slots with mid-pass ring submits after 64 KiB of sealed records,
+//! counted in `ringline/ring` `op=submit_mid_pass`), registered memory regions
 //! ([`ConfigBuilder::registered_regions`], [`Runtime::register_region`],
 //! [`Runtime::unregister_region`]), and fixed-buffer sends from one registered
 //! region ([`ConfigBuilder::fixed_buffer_sends`],

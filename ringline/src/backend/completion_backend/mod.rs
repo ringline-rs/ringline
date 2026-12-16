@@ -648,6 +648,19 @@ pub(crate) trait CompletionBackend: Sized {
     /// As `wait`, without blocking.
     fn poll(&mut self, out: &mut Vec<Completion>) -> io::Result<()>;
 
+    /// Submit queued operations to the kernel without blocking or collecting
+    /// completions. Backends that start operations only in `wait` or `poll`
+    /// (`MioBackend`, `RingkernBackend`) inherit the default no-op;
+    /// `UringBackend` drains its overflow queue and flushes its ring so
+    /// operations submitted so far start before more tasks are polled.
+    #[cfg_attr(
+        has_io_uring,
+        allow(dead_code, reason = "called only by the portable driver")
+    )]
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+
     /// A handle that ends this worker's current or next `wait`.
     fn waker(&self) -> Self::Waker;
 
