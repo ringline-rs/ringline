@@ -456,11 +456,6 @@ impl UringBackend {
         self.last_pushed_op = None;
     }
 
-    #[cfg(test)]
-    pub(crate) fn set_probe_override(&mut self, allowed: Option<fixed_send::Allowed>) {
-        self.probe_override = allowed;
-    }
-
     /// The raw descriptor of `fd`, if it is registered.
     #[cfg(test)]
     pub(crate) fn raw_fd(&self, fd: UringFd) -> Option<RawFd> {

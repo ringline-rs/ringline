@@ -3208,7 +3208,7 @@ impl Driver {
                 )
             {
                 let mut pool_slots = [u16::MAX; MAX_IOVECS];
-                for i in 0..run_len {
+                for pool_slot in pool_slots.iter_mut().take(run_len) {
                     let mut entry = queue.pop_front().expect("counted above");
                     let Some(SendExtra::PoolSlot { slot, ptr, len }) = entry.extra.take() else {
                         unreachable!()
@@ -3216,7 +3216,7 @@ impl Driver {
                     let rem = len - entry.offset;
                     // SAFETY: `entry.offset <= len` inside the pool slot.
                     let base = unsafe { ptr.add(entry.offset) };
-                    pool_slots[i] = slot;
+                    *pool_slot = slot;
                     iov.push(libc::iovec {
                         iov_base: base as *mut libc::c_void,
                         iov_len: rem,
