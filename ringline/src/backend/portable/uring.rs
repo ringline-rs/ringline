@@ -544,6 +544,16 @@ impl UringBackend {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn force_enter_eagain(&mut self, count: usize) {
+        self.ring.force_enter_eagain(count);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn submit_refused(&self) -> bool {
+        self.ring.submit_refused()
+    }
+
     fn fixed_send_allowed(&self) -> fixed_send::Allowed {
         #[cfg(test)]
         if let Some(allowed) = self.probe_override {
@@ -1880,6 +1890,12 @@ impl CompletionBackend for UringBackend {
         r
     }
 
+    fn flush(&mut self) -> io::Result<()> {
+        debug_assert!(!self.drained, "flush after drain (contract 8)");
+        self.flush_overflow();
+        self.ring.flush()
+    }
+
     fn waker(&self) -> UringWaker {
         UringWaker {
             efd: self.efd.clone(),
@@ -3029,6 +3045,52 @@ mod tests {
             assert_eq!(notif.result, 0);
         }
         assert_eq!(b.in_flight, 0);
+        assert_eq!(
+            b.drain(&mut out, Instant::now() + Duration::from_secs(5))
+                .expect("drain"),
+            0
+        );
+    }
+
+    /// `flush` submits queued SQEs to the kernel without blocking or
+    /// collecting completions, so a peer receives a queued `Op::Send` before
+    /// `wait` or `poll` runs.
+    #[test]
+    fn flush_submits_queued_send_before_wait() {
+        use crate::backend::completion_backend::contract::Harness;
+        let mut h = LoopbackHarness::with_setup(UringBackend::setup);
+        let mut b = h.setup();
+        let (fd, mut peer) = h.stream(&mut b);
+        let payload = b"flushed mid-pass";
+        // SAFETY: `payload` is `'static` and outlives the send below.
+        unsafe {
+            b.submit(
+                Op::Send {
+                    fd,
+                    buf: payload.as_ptr(),
+                    len: payload.len() as u32,
+                },
+                42,
+            )
+            .expect("submit Send");
+        }
+        b.flush().expect("flush");
+        let mut got = Vec::new();
+        let end = Instant::now() + Duration::from_secs(5);
+        while got.len() < payload.len() {
+            assert!(
+                Instant::now() < end,
+                "peer did not receive bytes after flush: got {got:?}"
+            );
+            h.peer_read(&mut b, &mut peer, &mut got);
+            if got.len() < payload.len() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        assert_eq!(got, payload);
+        let mut out = Vec::new();
+        let c = wait_final(&mut b, 42, &mut out);
+        assert_eq!(c.result, payload.len() as i32);
         assert_eq!(
             b.drain(&mut out, Instant::now() + Duration::from_secs(5))
                 .expect("drain"),

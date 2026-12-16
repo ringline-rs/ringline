@@ -115,7 +115,10 @@ epoll-shaped design the primer models, with the mitigations a careful epoll
 loop can apply. The counts below are for the loop on `MioBackend`. A
 `ringline_uring_backend` build runs the same loop on `UringBackend`
 (`backend/portable/uring.rs`), which submits its stream receives, sends and
-connects to io_uring; that build is not counted here.
+connects to io_uring, and submits dirty sends and flushes the ring mid task
+pass once 64 KiB of TLS records have been sealed since the pass began or
+since the last such flush (`ringline/ring` `op=submit_mid_pass`); that build
+is not counted here.
 
 | Step | Syscalls | Mechanism |
 |---|---:|---|

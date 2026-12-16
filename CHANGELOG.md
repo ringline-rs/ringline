@@ -754,6 +754,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Performance
 
+- In the opt-in portable-driver build on io_uring
+  (`RUSTFLAGS="--cfg ringline_uring_backend"` on Linux 6.8+), a worker submits
+  queued sends and flushes the ring partway through a pass over its ready
+  tasks: before polling the next task, each time the tasks polled since the
+  pass began or since the last such submit have sealed 64 KiB of TLS records
+  into send-pool slots, instead of waiting for the next `wait` after the pass.
+  `ringline/ring` `op=submit_mid_pass` counts these submits, matching the
+  io_uring driver.
+
 - io_uring: a worker submits the ring partway through a pass over its ready
   tasks: before polling the next task, each time the tasks polled since the
   pass began or since the last such submit have sealed 64 KiB of TLS
