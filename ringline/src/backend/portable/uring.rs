@@ -2758,11 +2758,11 @@ mod tests {
         assert!(b.caps().contains(Caps::ZERO_COPY_SENDS));
         let (fd, mut peer) = h.stream(&mut b);
 
-        // 64 KiB fits in the loopback socket buffer so SendMsgZc completes its
+        // 16 KiB fits in the harness's socket buffer so SendMsgZc completes its
         // operation immediately while the peer has not read yet, holding the
         // skb until the peer reads and frees it.
-        let payload: Vec<u8> = (0..65536usize).map(|i| (i % 251) as u8).collect();
-        let iov = [iov_of(&payload[..16384]), iov_of(&payload[16384..])];
+        let payload: Vec<u8> = (0..16384usize).map(|i| (i % 251) as u8).collect();
+        let iov = [iov_of(&payload[..4096]), iov_of(&payload[4096..])];
         // SAFETY: `payload` outlives the send and its F_NOTIF completion below.
         unsafe {
             b.submit(
