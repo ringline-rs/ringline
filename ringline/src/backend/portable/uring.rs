@@ -216,17 +216,20 @@ struct SendState {
     /// the first attempt), falls back to plain `Send` on `-ENOMEM`, and
     /// delivers `F_MORE` + `F_NOTIF` when kernel notifications are pending.
     zero_copy: bool,
-    /// Registered buffer index for the first attempt of a fixed-buffer send
-    /// (`SendZcFixed` / `SendMsgZcFixed`); cleared once pushed, so a short
-    /// send's remainder or an `-EAGAIN` retry goes out unregistered (surviving
-    /// an unregister-while-in-flight).
+    /// Registered buffer index for a fixed-buffer send (`SendZcFixed` /
+    /// `SendMsgZcFixed`). For a user-registered region this is cleared once
+    /// pushed so a short send's remainder or an `-EAGAIN` retry goes out
+    /// unregistered (surviving an unregister-while-in-flight). For the
+    /// worker's own registered send pool (`UringBackend::send_pool_slot`),
+    /// which is never unregistered while the worker runs, it is kept across
+    /// short sends and cleared only on `-ENOMEM`.
     fixed_buf: Option<u16>,
-    /// A `SendMsgZc` (or fixed-buffer ZC send) returned `-ENOMEM`: the rest of
-    /// this operation goes out as plain `Send`s (one slice at a time), which
-    /// pin no pages.
+    /// A copying `SendMsg` returned `-ENOMEM`: the rest of this operation goes
+    /// out as plain `Send`s (one slice at a time), which pin no pages.
     plain_send: bool,
-    /// The socket refuses zero-copy sends (`AF_UNIX`): use plain `Send` or
-    /// `SendMsg` throughout.
+    /// The socket refuses zero-copy sends (`AF_UNIX`), or a zero-copy send
+    /// returned `-ENOMEM`: send the rest with copying `SendMsg` (or `Send` for
+    /// one slice).
     plain_msg: bool,
     /// Byte length passed to the currently in-flight SQE, so a `plain_send`
     /// that completes a whole slice advances to the next slice without marking
@@ -307,6 +310,9 @@ pub(crate) struct UringBackend {
     table: u32,
     /// Sparse fixed-buffer table registered on `ring`.
     fixed_buffers: FixedBufferRegistry,
+    /// Fixed-buffer slot reserved for this worker's send pool when
+    /// `Config::registers_send_pool()` passed the probe and smaps check.
+    send_pool_slot: Option<u16>,
     /// `Config::fixed_buffer_sends`.
     fixed_buffer_sends: bool,
     #[cfg(test)]
@@ -341,6 +347,17 @@ impl UringBackend {
     /// Create the backend for one worker, with the ring sized and flagged
     /// from `config`.
     pub(crate) fn for_worker(config: &Config, limits: &Limits) -> io::Result<Self> {
+        Self::for_worker_with_send_pool(config, limits, None)
+    }
+
+    /// Create the backend for one worker, with the ring sized and flagged
+    /// from `config`, optionally appending `send_pool_region` to the
+    /// fixed-buffer table past `max_registered_regions` before registering it.
+    pub(crate) fn for_worker_with_send_pool(
+        config: &Config,
+        limits: &Limits,
+        send_pool_region: Option<&MemoryRegion>,
+    ) -> io::Result<Self> {
         crate::backend::uring::launch::check_kernel_floor(crate::memlock::KernelVersion::current())
             .map_err(to_io)?;
         let ring = Ring::setup(config).map_err(to_io)?;
@@ -356,8 +373,9 @@ impl UringBackend {
         if table > 0 {
             ring.register_files_sparse(table).map_err(to_io)?;
         }
-        let fixed_buffers =
+        let mut fixed_buffers =
             FixedBufferRegistry::new(&config.registered_regions, config.max_registered_regions);
+        let send_pool_slot = send_pool_region.map(|r| fixed_buffers.push_send_pool(r));
         ring.register_buffers(&fixed_buffers).map_err(to_io)?;
         // SAFETY: a new eventfd, owned by the `OwnedFd` below.
         let efd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
@@ -385,6 +403,7 @@ impl UringBackend {
             limits: *limits,
             table,
             fixed_buffers,
+            send_pool_slot,
             fixed_buffer_sends: config.fixed_buffer_sends,
             #[cfg(test)]
             probe_override: None,
@@ -409,6 +428,36 @@ impl UringBackend {
         };
         b.arm_wake();
         Ok(b)
+    }
+
+    /// Fixed-buffer slot reserved for this worker's send pool, if registered.
+    pub(crate) fn send_pool_slot(&self) -> Option<u16> {
+        self.send_pool_slot
+    }
+
+    /// Whether registered stream descriptor `fd` is an `AF_UNIX` socket.
+    pub(crate) fn is_unix(&self, fd: UringFd) -> bool {
+        self.live_slot(fd).is_some_and(|s| self.slots[s].unix)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixed_buffers(&self) -> &FixedBufferRegistry {
+        &self.fixed_buffers
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_pushed_op(&self) -> Option<sqe::Op> {
+        self.last_pushed_op
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_last_pushed_op(&mut self) {
+        self.last_pushed_op = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_probe_override(&mut self, allowed: Option<fixed_send::Allowed>) {
+        self.probe_override = allowed;
     }
 
     /// The raw descriptor of `fd`, if it is registered.
@@ -774,12 +823,20 @@ impl UringBackend {
         };
         st.sending = true;
         st.waiting = false;
-        let op = if let Some(buf_index) = st.fixed_buf.take() {
-            crate::metrics::RING.increment(crate::metrics::ring::SEND_FIXED_BUFFER);
+        let is_send_pool = st.fixed_buf.is_some() && st.fixed_buf == self.send_pool_slot;
+        let fixed_buf = if is_send_pool {
+            st.fixed_buf
+        } else {
+            st.fixed_buf.take()
+        };
+        let op = if let Some(buf_index) = fixed_buf {
+            if !is_send_pool {
+                crate::metrics::RING.increment(crate::metrics::ring::SEND_FIXED_BUFFER);
+            }
             st.zc_in_flight = true;
-            st.last_send_len = st.total;
-            if st.iov.len() == 1 {
+            if st.iov.len() == 1 && st.progress == 0 {
                 let v = st.iov[0];
+                st.last_send_len = st.total;
                 sqe::Op::SendZcFixed {
                     fd,
                     // SAFETY: `progress == 0` on the first attempt.
@@ -789,10 +846,10 @@ impl UringBackend {
                     buf_index,
                 }
             } else {
-                st.cur.clear();
-                st.cur.extend_from_slice(&st.iov);
+                fill_remaining_iov(&st.iov, st.progress, &mut st.cur);
                 st.msg.msg_iov = st.cur.as_mut_ptr();
                 st.msg.msg_iovlen = st.cur.len() as _;
+                st.last_send_len = st.total - st.progress;
                 sqe::Op::SendMsgZcFixed {
                     fd,
                     msg: &raw const st.msg,
@@ -1065,12 +1122,24 @@ impl UringBackend {
                 }
                 // `-ENOMEM` from a zero-copy send (`SendMsgZc` / `SendZcFixed` /
                 // `SendMsgZcFixed`): pages do not fit under `RLIMIT_MEMLOCK`.
-                // Count it once and drain the rest with plain `Send`s.
-                if res == -libc::ENOMEM && was_zc && !st.plain_send && !ending {
-                    crate::metrics::POOL.increment(crate::metrics::pool::SEND_ZC_ENOMEM);
-                    st.plain_send = true;
-                    self.start_send(index);
-                    return;
+                // Count it once, clear `fixed_buf`, and resend the rest with
+                // copying `SendMsg` (or `Send` for a single slice), which pins
+                // no pages. If a copying `SendMsg` also fails with `-ENOMEM`,
+                // fall back to per-slice plain `Send`s without counting it as a
+                // zero-copy memlock refusal.
+                if res == -libc::ENOMEM && !ending {
+                    if was_zc && !st.plain_msg && !st.plain_send {
+                        crate::metrics::POOL.increment(crate::metrics::pool::SEND_ZC_ENOMEM);
+                        st.fixed_buf = None;
+                        st.plain_msg = true;
+                        self.start_send(index);
+                        return;
+                    }
+                    if !was_zc && st.plain_msg && !st.plain_send {
+                        st.plain_send = true;
+                        self.start_send(index);
+                        return;
+                    }
                 }
                 if res > 0 {
                     st.progress += res as usize;
@@ -1982,7 +2051,8 @@ impl UringBackend {
         }
         let plain_msg = zero_copy && self.slots[slot].unix;
         let fixed_buf = region.filter(|&r| {
-            if self.slots[slot].unix || !self.fixed_buffer_sends {
+            let is_send_pool = Some(r) == self.send_pool_slot;
+            if self.slots[slot].unix || (!is_send_pool && !self.fixed_buffer_sends) {
                 return false;
             }
             let modes = self

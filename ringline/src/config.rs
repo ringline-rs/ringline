@@ -654,8 +654,9 @@ impl Config {
         self.tls_send_zc_registered
     }
 
-    /// Whether each worker registers its send pool as a fixed buffer: the
-    /// io_uring driver, with [`tls_send_zc_registered`](Self::tls_send_zc_registered),
+    /// Whether each worker registers its send pool as a fixed buffer: on the
+    /// io_uring driver or in a `--cfg ringline_uring_backend` build, with
+    /// [`tls_send_zc_registered`](Self::tls_send_zc_registered),
     /// a non-zero `tls_send_zc_threshold`, `fixed_buffer_sends` on, and TLS
     /// configured (`tls`, `tls_client`, or a listener bound with
     /// `RinglineBuilder::bind_tls`, which launch copies into `listener_tls`
@@ -665,9 +666,9 @@ impl Config {
     /// Launch clears `tls_send_zc_registered` when the probe did not pass a
     /// fixed `SENDMSG_ZC` for the pool's kind of memory, so this is then
     /// false too.
-    #[cfg_attr(not(any(has_io_uring, test)), allow(dead_code))]
+    #[cfg_attr(not(any(has_io_uring, uring_engine_only, test)), allow(dead_code))]
     pub(crate) fn registers_send_pool(&self) -> bool {
-        cfg!(has_io_uring)
+        cfg!(any(has_io_uring, uring_engine_only))
             && self.tls_send_zc_registered
             && self.tls_send_zc_threshold != 0
             && self.fixed_buffer_sends
@@ -686,7 +687,7 @@ impl Config {
     /// The bytes the registered send pool's mapping covers, which is what
     /// the registration pins: `count * slot_size` rounded up to the base
     /// page, or to 2 MiB on huge pages.
-    #[cfg_attr(not(any(has_io_uring, test)), allow(dead_code))]
+    #[cfg_attr(not(any(has_io_uring, uring_engine_only, test)), allow(dead_code))]
     pub(crate) fn send_pool_mapping_bytes(&self, page: u64) -> u64 {
         let bytes = self.send_copy_count as u64 * self.send_copy_slot_size as u64;
         let unit = if self.tls_send_zc_pool_huge_pages {
@@ -1504,16 +1505,17 @@ impl ConfigBuilder {
     /// `submit_batch_admitted` sends, which reserve `ceil(len / slot_size)`
     /// slots (on a TLS connection, enough for the ciphertext bound); in a
     /// `--cfg ringline_uring_backend` build, plaintext `send_parts` copy parts
-    /// also take a pool slot. On both backends the slot size also caps one
-    /// `ConnStream` `poll_write`.
+    /// and TLS records also take pool slots. On both backends the slot size
+    /// also caps one `ConnStream` `poll_write`.
     ///
     /// Default: 1024 slots of 16448 bytes. On io_uring, one slot is consumed
     /// per chunk of a copy send regardless of how few bytes that chunk holds,
     /// so `count` bounds how many sends can be in flight per worker, and `slot_size`
     /// decides how many slots (and therefore SQEs) a large send costs.
     ///
-    /// On io_uring, `slot_size` also sizes TLS records: ciphertext is
-    /// encrypted into these same slots. On mio records are not written into
+    /// On io_uring and in a `--cfg ringline_uring_backend` build, `slot_size`
+    /// also sizes TLS records: ciphertext is encrypted into these same slots.
+    /// On mio outside `ringline_uring_backend`, records are not written into
     /// slots, but the slot-size check below still applies. One whole
     /// worst-case record is `F + 29` bytes, where `F` is rustls'
     /// `max_fragment_size` minus its 5-byte header (16384 by default) and 29
@@ -1598,8 +1600,9 @@ impl ConfigBuilder {
     /// than twice the peak holdings refuses some runs, so twice the mean is a
     /// lower bound for sizing. The rule allocates nothing.
     ///
-    /// Applies only to the io_uring driver (the default Linux build); on
-    /// mio, and in a `--cfg ringline_uring_backend` build, it has no effect.
+    /// Applies on the io_uring driver (the default Linux build) and in a
+    /// `--cfg ringline_uring_backend` build; on mio outside
+    /// `ringline_uring_backend`, it has no effect.
     pub fn tls_send_zc_threshold(mut self, bytes: u32) -> Self {
         self.config.tls_send_zc_threshold = bytes;
         self
@@ -1640,10 +1643,11 @@ impl ConfigBuilder {
     /// Launch counts it in the limit it raises or reports, as it does for
     /// `registered_regions`.
     ///
-    /// Applies only to the io_uring driver (the default Linux build), and
-    /// only when `tls` or `tls_client` is configured or a listener is bound
-    /// with `RinglineBuilder::bind_tls`; on mio, in a
-    /// `--cfg ringline_uring_backend` build, and without TLS it has no effect.
+    /// Applies on the io_uring driver (the default Linux build) and in a
+    /// `--cfg ringline_uring_backend` build, and only when `tls` or
+    /// `tls_client` is configured or a listener is bound with
+    /// `RinglineBuilder::bind_tls`; on mio outside `ringline_uring_backend`,
+    /// and without TLS, it has no effect.
     pub fn tls_send_zc_registered(mut self, on: bool) -> Self {
         self.config.tls_send_zc_registered = on;
         self
@@ -2349,14 +2353,23 @@ mod tests {
             .tls_client(TlsClientConfig::builder().build().unwrap())
             .build()
             .unwrap();
-        assert_eq!(client.registers_send_pool(), cfg!(has_io_uring));
+        assert_eq!(
+            client.registers_send_pool(),
+            cfg!(any(has_io_uring, uring_engine_only))
+        );
         let server = base().tls(tls_server_config(None)).build().unwrap();
-        assert_eq!(server.registers_send_pool(), cfg!(has_io_uring));
+        assert_eq!(
+            server.registers_send_pool(),
+            cfg!(any(has_io_uring, uring_engine_only))
+        );
         // TLS only on a listener bound with `bind_tls` (RINGLINE-65: before
         // this, such a server never registered the pool).
         let mut listener = base().build().unwrap();
         listener.listener_tls = vec![None, Some(tls_server_config(None))];
-        assert_eq!(listener.registers_send_pool(), cfg!(has_io_uring));
+        assert_eq!(
+            listener.registers_send_pool(),
+            cfg!(any(has_io_uring, uring_engine_only))
+        );
         listener.listener_tls = vec![None];
         assert!(!listener.registers_send_pool());
     }
@@ -2387,7 +2400,10 @@ mod tests {
                 .unwrap()
         };
         assert!(!tls(16384).registers_send_pool());
-        assert_eq!(tls(16383).registers_send_pool(), cfg!(has_io_uring));
+        assert_eq!(
+            tls(16383).registers_send_pool(),
+            cfg!(any(has_io_uring, uring_engine_only))
+        );
     }
 
     /// A TLS server config with `max_fragment_size` pinned, for the slot-size

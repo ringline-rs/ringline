@@ -594,6 +594,86 @@ impl<'a> DriverCtx<'a> {
         Ok(())
     }
 
+    /// Encrypt `data` on TLS connection `conn` into `SendCopyPool` slots,
+    /// reserving the pre-mutation ciphertext bound first and releasing unused
+    /// slots afterwards. On failure after encryption starts, closes `conn`
+    /// because sealed records have spent TLS sequence numbers.
+    #[cfg(uring_engine_only)]
+    fn encrypt_tls_send(
+        &mut self,
+        conn: ConnId,
+        data: &[u8],
+        bounded: bool,
+    ) -> io::Result<Vec<crate::tls::backend_portable_uring::PoolChunk>> {
+        // SAFETY: read-only probe; see `DriverCore::tls_table`.
+        if unsafe { (*self.core.tls_table).close_notify_sent(conn.index) } {
+            return Err(close_notify_sent_error());
+        }
+        if bounded {
+            bounded_send_slots(
+                self.core.send_copy_pool,
+                self.core.tls_table,
+                conn.index,
+                data.len(),
+            )?;
+        }
+        let slot_size = self.core.send_copy_pool.slot_size() as usize;
+        // SAFETY: single-threaded borrow-splitting contract; no other
+        // reference to `tls_table` is live across this call.
+        let tls_table = unsafe { &mut *self.core.tls_table };
+        let bound = tls_table
+            .ciphertext_capacity(conn.index, data.len())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "no TLS state"))?;
+        let Some(needed) = bound.slots(slot_size) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "a TLS send needs a send-pool slot of at least {} bytes to hold one whole \
+                     record, but Config::send_copy_slot_size is {slot_size}",
+                    bound.min_slot_size()
+                ),
+            ));
+        };
+        let owner = crate::buffer::send_copy::SlotOwner::conn(conn.index, conn.generation);
+        let mut permit = match self.core.send_copy_pool.reserve_slots(owner, needed) {
+            Ok(r) => r,
+            Err(crate::buffer::send_copy::ReserveError::Exhausted) => {
+                return Err(io::Error::other("send copy pool exhausted"));
+            }
+            Err(crate::buffer::send_copy::ReserveError::TooLarge { needed, capacity }) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "a TLS send of {} bytes needs up to {needed} send-pool slots of \
+                         ciphertext but the pool has {capacity} (raise Config::send_pool)",
+                        data.len()
+                    ),
+                ));
+            }
+        };
+        let result = crate::tls::backend_portable_uring::encrypt_to_chunks(
+            tls_table,
+            self.core.send_copy_pool,
+            conn.index,
+            data,
+            &mut permit,
+        );
+        let surplus = permit.remaining() > 0;
+        self.core.send_copy_pool.release_reservation(permit);
+        if surplus {
+            *self.core.capacity_released = true;
+        }
+        match result {
+            Ok(chunks) => Ok(chunks),
+            Err(e) => {
+                let marking = self.core.send_copy_pool.pause_passing();
+                self.close(conn);
+                self.core.send_copy_pool.resume_passing(marking);
+                Err(e)
+            }
+        }
+    }
+
     /// Submit a filesystem read via the disk I/O pool.
     #[cfg(all(test, not(uring_engine_only)))]
     pub(crate) unsafe fn fs_read(
@@ -760,7 +840,7 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
         conn: ConnId,
         data: &[u8],
         id: Option<crate::runtime::send_completion::SendId>,
-        _bounded: bool,
+        bounded: bool,
     ) -> io::Result<()> {
         // A completion reports the length as `u32`.
         let len = send_len(data.len())?;
@@ -797,20 +877,55 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
         // `ticket_waiting`: a chunk can go out ahead of a waiting send, which
         // has queued nothing. It does check `split_refusal`, since a chunk
         // queued between two pieces would land inside the message.
-        if self.core.ticket_waiting {
+        if !bounded && self.core.ticket_waiting {
             return Err(ticket_waiting_error());
         }
         // A split bounded send between pieces: see `ConnSendState::split_open`.
         // Defensive: between pieces the next piece waits in the FIFO, so
         // `ticket_waiting` has refused the send already. This keeps the
         // refusal if a piece is ever between pieces without a waiting ticket.
-        if let Some(e) = self.core.send_queues[conn.index as usize].split_refusal(conn.generation) {
+        if !bounded
+            && let Some(e) =
+                self.core.send_queues[conn.index as usize].split_refusal(conn.generation)
+        {
             return Err(e);
         }
 
-        // TLS path: encrypt and push ciphertext into the pending send queue.
+        // TLS path: on `uring_engine_only`, seal records directly into
+        // `SendCopyPool` slots; elsewhere encrypt into an owned `Vec<u8>`.
         let tls =
             !self.core.tls_table.is_null() && unsafe { (*self.core.tls_table).has(conn.index) };
+        let idx = conn.index as usize;
+        #[cfg(uring_engine_only)]
+        if tls {
+            let chunks = self.encrypt_tls_send(conn, data, bounded)?;
+            if chunks.is_empty() {
+                if let Some(id) = id {
+                    self.core.settled_sends.push_back((id, Ok(len)));
+                    *self.core.capacity_released = true;
+                }
+                return Ok(());
+            }
+            let count = chunks.len();
+            for (i, chunk) in chunks.into_iter().enumerate() {
+                let send_id = if i + 1 == count {
+                    id.map(|id| (id, len))
+                } else {
+                    None
+                };
+                self.queued_sends[idx].push_back(
+                    crate::backend::portable::driver::PendingSend::pool_slot(
+                        chunk.slot,
+                        chunk.ptr,
+                        chunk.len as usize,
+                        send_id,
+                    ),
+                );
+            }
+            self.mark_send_dirty(idx);
+            return Ok(());
+        }
+        #[cfg(not(uring_engine_only))]
         let bytes = if tls {
             let tls_table = unsafe { &mut *self.core.tls_table };
             match crate::tls::backend_mio::encrypt_for_send_mio(tls_table, conn.index, data) {
@@ -828,7 +943,8 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
         } else {
             data.to_vec()
         };
-        let idx = conn.index as usize;
+        #[cfg(uring_engine_only)]
+        let bytes = data.to_vec();
         let entry = match id {
             // Nothing to write, so nothing will complete it: settle now.
             Some(id) if bytes.is_empty() => {
@@ -873,6 +989,10 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
         data: &[u8],
         id: crate::runtime::send_completion::SendId,
     ) -> io::Result<()> {
+        #[cfg(uring_engine_only)]
+        if !self.core.tls_table.is_null() && unsafe { (*self.core.tls_table).has(conn.index) } {
+            return self.send_inner(conn, data, Some(id), true);
+        }
         // A completion reports the length as `u32`.
         let len = send_len(data.len())?;
         let conn_state = self
@@ -904,12 +1024,14 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
         }
 
         let idx = conn.index as usize;
+        #[cfg(not(uring_engine_only))]
         let slot_size = self.core.send_copy_pool.slot_size() as usize;
 
         // A TLS connection is admitted against the *ciphertext* bound, sized
         // before rustls mutates: past the first record a shortfall would
         // close the connection instead of applying backpressure. Plain sends
         // keep the plaintext sizing they have always had.
+        #[cfg(not(uring_engine_only))]
         let tls_bound = if self.core.tls_table.is_null() {
             None
         } else {
@@ -925,7 +1047,7 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
             data.len(),
         )?;
         let owner = crate::buffer::send_copy::SlotOwner::conn(conn.index, conn.generation);
-        let mut permit = match self.core.send_copy_pool.reserve_slots(owner, needed) {
+        let permit = match self.core.send_copy_pool.reserve_slots(owner, needed) {
             Ok(r) => r,
             Err(crate::buffer::send_copy::ReserveError::Exhausted) => {
                 return Err(io::Error::other("send copy pool exhausted"));
@@ -946,7 +1068,9 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
         // entry. The permit was sized by the conservative bound above; once
         // the records exist the true cost is known, so the surplus goes back
         // to the pool rather than sitting on a queued entry until it is sent.
+        #[cfg(not(uring_engine_only))]
         if let Some(bound) = tls_bound {
+            let mut permit = permit;
             let tls_table = unsafe { &mut *self.core.tls_table };
             let ciphertext =
                 match crate::tls::backend_mio::encrypt_for_send_mio(tls_table, conn.index, data) {

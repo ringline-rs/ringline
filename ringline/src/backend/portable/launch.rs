@@ -40,15 +40,18 @@ impl DriverLaunch for Driver {
         Ok(())
     }
 
-    /// As on the io_uring driver, for each worker's ring and configured
-    /// regions: this driver does not register a provided buffer ring per UDP
-    /// socket, so `udp_bind` is left out of the count.
+    /// As on the io_uring driver, for each worker's ring, configured regions,
+    /// and registered TLS send pool: this driver does not register a provided
+    /// buffer ring per UDP socket, so `udp_bind` is left out of the count.
     #[cfg(uring_engine_only)]
     fn ensure_memlock_limit(
         config: &mut Config,
         workers: usize,
     ) -> Result<(), crate::error::Error> {
         let udp = std::mem::take(&mut config.udp_bind);
+        // Before the limit is counted, so a pool no send would name is
+        // neither counted nor registered.
+        decide_send_pool_registration(config, workers);
         let result = crate::backend::uring::launch::ensure_memlock_limit(config, workers);
         config.udp_bind = udp;
         result
@@ -244,5 +247,122 @@ impl DriverLaunch for Driver {
             io::ErrorKind::Unsupported,
             "unregister_region requires the io_uring backend",
         ))
+    }
+}
+
+/// With `tls_send_zc_registered` in effect (`Config::registers_send_pool`),
+/// run the fixed-buffer send probe before `RLIMIT_MEMLOCK` is counted, and
+/// turn the setting off unless the probe passed a fixed `SENDMSG_ZC` for the
+/// pool's kind of memory (base pages, or huge pages with
+/// `tls_send_zc_pool_huge_pages`). Mirrors `backend/uring/launch.rs`.
+#[cfg(uring_engine_only)]
+fn decide_send_pool_registration(config: &mut Config, workers: usize) {
+    use crate::backend::uring::{fixed_send, launch::reserve_probe_memlock};
+    let with = config.clone();
+    let mut without = config.clone();
+    without.tls_send_zc_registered = false;
+    decide_with(
+        config,
+        || reserve_probe_memlock(&with, workers) || reserve_probe_memlock(&without, workers),
+        |base_pages| fixed_send::probe_once().for_region(base_pages),
+    );
+}
+
+/// `decide_send_pool_registration` with the reservation and the probe passed
+/// in. `probe` is not called when `reserve` returns false.
+#[cfg(uring_engine_only)]
+fn decide_with(
+    config: &mut Config,
+    reserve: impl FnOnce() -> bool,
+    probe: impl FnOnce(bool) -> crate::FixedBufferSends,
+) {
+    use crate::FixedBufferSends;
+    use crate::backend::uring::fixed_send;
+    if !config.registers_send_pool() {
+        return;
+    }
+    if !reserve() {
+        log::warn!(
+            "tls_send_zc_registered turned off: RLIMIT_MEMLOCK has no room for the \
+             fixed-buffer send probe; TLS zero-copy runs are sent from plain iovecs and the \
+             send pool is not registered"
+        );
+        config.tls_send_zc_registered = false;
+        return;
+    }
+    let base_pages = !config.tls_send_zc_pool_huge_pages;
+    let result = probe(base_pages);
+    let kind = if base_pages {
+        "base pages"
+    } else {
+        "huge pages"
+    };
+    if matches!(result, FixedBufferSends::Enabled { multi_guard: true }) {
+        log::info!(
+            "tls_send_zc_registered: the probe passed a fixed SENDMSG_ZC from {kind}; \
+             each worker registers its send pool"
+        );
+        return;
+    }
+    log::warn!(
+        "tls_send_zc_registered turned off: the probe did not pass a fixed SENDMSG_ZC from \
+         {kind} ({}); TLS zero-copy runs are sent from plain iovecs and the send pool is not \
+         registered",
+        fixed_send::describe(&result)
+    );
+    config.tls_send_zc_registered = false;
+}
+
+#[cfg(all(test, uring_engine_only))]
+mod tests {
+    use super::*;
+    use crate::FixedBufferSends;
+
+    #[test]
+    fn decide_send_pool_registration_turns_off_unless_probe_passes_multi_guard() {
+        let base_config = || {
+            crate::ConfigBuilder::new()
+                .tls_send_zc_threshold(65536)
+                .tls_send_zc_registered(true)
+                .tls_client(
+                    ringline_tls_config::TlsClientConfig::builder()
+                        .build()
+                        .unwrap(),
+                )
+        };
+        // No room for the probe: turned off without calling the probe.
+        let mut config = base_config().build().unwrap();
+        assert!(config.registers_send_pool());
+        decide_with(&mut config, || false, |_| panic!("probe must not run"));
+        assert!(!config.tls_send_zc_registered());
+
+        for (huge, result, passes) in [
+            (false, FixedBufferSends::Enabled { multi_guard: true }, true),
+            (
+                false,
+                FixedBufferSends::Enabled { multi_guard: false },
+                false,
+            ),
+            (false, FixedBufferSends::Unsupported, false),
+            (true, FixedBufferSends::Enabled { multi_guard: true }, true),
+            (true, FixedBufferSends::Overcharged, false),
+        ] {
+            let mut config = base_config()
+                .tls_send_zc_pool_huge_pages(huge)
+                .build()
+                .unwrap();
+            let mut saw_base_pages = None;
+            decide_with(
+                &mut config,
+                || true,
+                |bp| {
+                    saw_base_pages = Some(bp);
+                    result.clone()
+                },
+            );
+            assert_eq!(saw_base_pages, Some(!huge));
+            assert_eq!(config.tls_send_zc_registered(), passes, "huge={huge}");
+            assert_eq!(config.registers_send_pool(), passes);
+        }
     }
 }

@@ -322,6 +322,10 @@ pub(crate) struct InFlightSend {
     /// while awaiting `F_NOTIF` after the operation completion).
     #[cfg(uring_engine_only)]
     pub(crate) zc_slab: Option<u16>,
+    /// Pool slots held by a copying `SendV` run of two or more slots while in
+    /// flight, for `TLS_ZC_POOL::COPY_RUN_AT_CHECK` / `COPY_RUN_AT_REFUSAL`.
+    #[cfg(uring_engine_only)]
+    pub(crate) copy_run_slots: u8,
 }
 
 /// A `Recv` in flight and the buffer it writes into. Kept apart from the
@@ -389,6 +393,12 @@ pub(crate) enum SendExtra {
         region: crate::buffer::fixed::RegionId,
         total: usize,
     },
+    /// A `SendCopyPool` slot whose ownership moved into `Driver::send_slab` as
+    /// part of a coalesced TLS zero-copy run (`allocate_coalesced`). Only
+    /// lives inside `InFlightSend::entries` so `byte_len` stays accurate for
+    /// `progress_send` while `release_pool_slot_entries` leaves slot release
+    /// to `F_NOTIF` (`send_slab.release`).
+    SlabOwned { len: usize },
 }
 
 /// One queued send: the bytes, and how far into them earlier operations
@@ -425,6 +435,7 @@ impl PendingSend {
         match self.extra {
             Some(SendExtra::PoolSlot { len, .. }) => return len,
             Some(SendExtra::ZeroCopy { total, .. }) => return total,
+            Some(SendExtra::SlabOwned { len }) => return len,
             None => {}
         }
         self.data.len()
@@ -591,7 +602,7 @@ pub(crate) fn clear_pending_sends_into(
                     }
                 }
             }
-            None => {}
+            Some(SendExtra::SlabOwned { .. }) | None => {}
         }
         if let Some((id, _len)) = entry.send_id {
             completions.push_back((id, Err(err())));
@@ -717,7 +728,16 @@ pub(crate) struct SockOptState {
 const DISK_IO_EXIT_BOUND: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Per-worker portable driver state.
+///
+/// `backend` is declared first so it drops before `send_copy_pool`,
+/// `send_slab`, `send_slots`, `recv_slots`, and `close_drain_buf`: on
+/// `UringBackend` the ring unregisters the send pool and closes before any
+/// backing memory is unmapped.
 pub(crate) struct Driver {
+    /// The worker's backend: every connection's stream, every UDP socket
+    /// and, where it runs their operations (`Caps::FILE_OPS`), a duplicate
+    /// of each opened file's descriptor.
+    pub(crate) backend: PortableBackend,
     pub(crate) connections: ConnectionTable,
     pub(crate) accumulators: AccumulatorTable,
     /// Per-connection receive arrival log (`recv::arrival`).
@@ -748,10 +768,6 @@ pub(crate) struct Driver {
     /// `user_data` carries; `connect_slots_free` lists the empty slots.
     pub(crate) connect_slots: Vec<Option<InFlightConnect>>,
     pub(crate) connect_slots_free: Vec<u32>,
-    /// The worker's backend: every connection's stream, every UDP socket
-    /// and, where it runs their operations (`Caps::FILE_OPS`), a duplicate
-    /// of each opened file's descriptor.
-    pub(crate) backend: PortableBackend,
     /// Per connection: its `SockOptFuture` operation.
     pub(crate) sock_opts: Vec<SockOptState>,
     /// Per connection: its stream's state on the backend.
@@ -787,6 +803,39 @@ pub(crate) struct Driver {
     /// `Config::zero_copy_hold_cap`, for zero-copy sends on `UringBackend`.
     #[cfg(uring_engine_only)]
     pub(crate) zero_copy_hold_cap: usize,
+    /// `Config::tls_send_zc_threshold`, for coalesced TLS zero-copy runs on
+    /// `UringBackend`; 0 when off.
+    #[cfg(uring_engine_only)]
+    pub(crate) tls_send_zc_threshold: u32,
+    /// Fixed-buffer index of this worker's registered send pool when
+    /// `tls_send_zc_registered` passed the probe and smaps check.
+    #[cfg(uring_engine_only)]
+    pub(crate) tls_zc_fixed_buf: Option<u16>,
+    /// Pool slots currently in flight in copying `SendV` runs of two or more
+    /// slots, for `TLS_ZC_POOL` accounting.
+    #[cfg(uring_engine_only)]
+    pub(crate) copy_run_slots: usize,
+    /// Scratch chunks for receive-path TLS output and `serve_sealed`.
+    #[cfg(uring_engine_only)]
+    pub(crate) tls_out_scratch: Vec<crate::tls::backend_portable_uring::PoolChunk>,
+    /// Scratch bytes for receive-path TLS output held when the pool is full.
+    #[cfg(uring_engine_only)]
+    pub(crate) tls_held_scratch: Vec<u8>,
+    /// Connections whose `ConnSendState::sealed` was created or grew since the
+    /// last [`sync_sealed`](Self::sync_sealed).
+    #[cfg(uring_engine_only)]
+    pub(crate) sealed_dirty: Vec<u32>,
+    /// Total bytes held in `ConnSendState::sealed` across this worker.
+    #[cfg(uring_engine_only)]
+    pub(crate) sealed_bytes: usize,
+    /// Sealed tickets taken outside `wake_capacity_if_released`, for
+    /// [`sync_sealed`](Self::sync_sealed) to remove.
+    #[cfg(uring_engine_only)]
+    pub(crate) sealed_gone: Vec<SendId>,
+    /// Closes that proceeded with a bare FIN while sealed TLS output waited
+    /// (`SendAdmissionCounters::bare_fin_closes`).
+    #[cfg(uring_engine_only)]
+    pub(crate) bare_fin_closes: u64,
     pub(crate) resolve_tx: Option<crossbeam_channel::Sender<crate::resolver::ResolveResponse>>,
     pub(crate) resolver: Option<Arc<crate::resolver::ResolverPool>>,
     /// Spawner response channels.
@@ -831,6 +880,7 @@ pub(crate) struct Driver {
     pub(crate) sends_dirty_flag: Vec<bool>,
     /// TLS output the receive path produced, for `queue_send`. Kept for its
     /// capacity.
+    #[cfg(not(uring_engine_only))]
     pub(crate) tls_out: Vec<Vec<u8>>,
     /// Number of connections with an armed connect deadline — lets the
     /// per-loop timeout sweep skip the scan entirely in the common case.
@@ -1414,6 +1464,81 @@ impl Driver {
         disk_io_pool: Option<Arc<DiskIoPool>>,
     ) -> io::Result<Self> {
         let max_conn = config.max_connections as usize;
+        #[cfg(uring_engine_only)]
+        let (send_copy_pool, mut backend, tls_zc_fixed_buf) = {
+            let mut pool;
+            let mut send_pool_region = None;
+            let mut pool_log_info: Option<(usize, bool, bool, u64)> = None;
+            if config.registers_send_pool() {
+                let huge = config.tls_send_zc_pool_huge_pages;
+                pool = if huge {
+                    SendCopyPool::new_huge(config.send_copy_count, config.send_copy_slot_size)
+                } else {
+                    SendCopyPool::new(config.send_copy_count, config.send_copy_slot_size)
+                };
+                let mut region = pool.registration_region(huge);
+                if huge || config.prefault_buffers {
+                    pool.prefault();
+                }
+                let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap_or_default();
+                region.base_pages =
+                    crate::backend::uring::fixed_send::in_base_pages_by(&smaps, &region);
+                let anon_huge_kib =
+                    crate::smaps::anon_huge_kib_in(&smaps, region.ptr() as usize, region.len());
+                let modes =
+                    crate::backend::uring::fixed_send::allowed().for_region(region.base_pages);
+                pool_log_info = Some((region.len(), huge, region.base_pages, anon_huge_kib));
+                if modes.multi {
+                    send_pool_region = Some(region);
+                }
+            } else {
+                pool = SendCopyPool::new(config.send_copy_count, config.send_copy_slot_size);
+                if config.prefault_buffers {
+                    pool.prefault();
+                } else {
+                    pool.no_huge_pages();
+                }
+            }
+            if config.send_admission_order.lets_pass() {
+                pool.track_passing();
+            }
+            let backend = crate::backend::portable::new_backend_with_send_pool(
+                config,
+                &backend_limits(config),
+                send_pool_region.as_ref(),
+            )?;
+            let tls_zc_fixed_buf = backend.send_pool_slot();
+            if let Some((len, huge, base_pages, anon_huge_kib)) = pool_log_info {
+                let names = match tls_zc_fixed_buf {
+                    Some(slot) => format!("yes, registered buffer {slot}"),
+                    None => format!(
+                        "no: the probe did not pass a fixed SENDMSG_ZC for {} ({}); the pool is \
+                         not registered and runs are sent from plain iovecs",
+                        if base_pages {
+                            "base pages"
+                        } else {
+                            "memory not in base pages"
+                        },
+                        crate::backend::uring::fixed_send::describe(
+                            &crate::backend::uring::fixed_send::probe_once().for_region(base_pages)
+                        )
+                    ),
+                };
+                let line = format!(
+                    "send pool for TLS zero-copy runs: {len} bytes, {} requested, \
+                     base_pages={base_pages}, AnonHugePages={anon_huge_kib} kB; runs name the \
+                     pool: {names}",
+                    if huge { "huge pages" } else { "base pages" },
+                );
+                if tls_zc_fixed_buf.is_some() {
+                    log::info!("{line}");
+                } else {
+                    log::warn!("{line}");
+                }
+            }
+            (pool, backend, tls_zc_fixed_buf)
+        };
+        #[cfg(not(uring_engine_only))]
         let mut backend = crate::backend::portable::new_backend(config, &backend_limits(config))?;
         // Wakes from other threads end this worker's `wait` from here on,
         // and one made before now is delivered.
@@ -1494,29 +1619,32 @@ impl Driver {
         );
         accumulators.set_direct_pool_max(config.recv_direct_pool_max);
 
+        #[cfg(not(uring_engine_only))]
+        let send_copy_pool = {
+            let mut pool = SendCopyPool::new(config.send_copy_count, config.send_copy_slot_size);
+            // Built on the pinned worker thread, so the pages stay local to
+            // it. mio has no provided recv ring; the send pool is the only
+            // pre-allocated buffer memory here.
+            if config.prefault_buffers {
+                pool.prefault();
+            } else {
+                pool.no_huge_pages();
+            }
+            if config.send_admission_order.lets_pass() {
+                pool.track_passing();
+            }
+            pool
+        };
+
         Ok(Driver {
+            backend,
             connections: ConnectionTable::new(config.max_connections),
             accumulators,
             arrival: (0..config.max_connections)
                 .map(|_| crate::recv::arrival::ArrivalLog::default())
                 .collect(),
             recv_batch: crate::recv::arrival::BatchClock::new(),
-            send_copy_pool: {
-                let mut pool =
-                    SendCopyPool::new(config.send_copy_count, config.send_copy_slot_size);
-                // Built on the pinned worker thread, so the pages stay local to
-                // it. mio has no provided recv ring; the send pool is the only
-                // pre-allocated buffer memory here.
-                if config.prefault_buffers {
-                    pool.prefault();
-                } else {
-                    pool.no_huge_pages();
-                }
-                if config.send_admission_order.lets_pass() {
-                    pool.track_passing();
-                }
-                pool
-            },
+            send_copy_pool,
             send_queues: (0..max_conn).map(|_| ConnSendState::new()).collect(),
             accept_rx,
             accept_state: config.accept_state.clone(),
@@ -1537,7 +1665,6 @@ impl Driver {
             tls_table,
             connect_slots: Vec::new(),
             connect_slots_free: Vec::new(),
-            backend,
             backend_conns: (0..max_conn).map(|_| BackendConn::default()).collect(),
             sock_opts: vec![SockOptState::default(); max_conn],
             recv_slots: Vec::new(),
@@ -1556,6 +1683,24 @@ impl Driver {
             send_zc_threshold: config.send_zc_threshold,
             #[cfg(uring_engine_only)]
             zero_copy_hold_cap: config.zero_copy_hold_cap,
+            #[cfg(uring_engine_only)]
+            tls_send_zc_threshold: config.tls_send_zc_threshold,
+            #[cfg(uring_engine_only)]
+            tls_zc_fixed_buf,
+            #[cfg(uring_engine_only)]
+            copy_run_slots: 0,
+            #[cfg(uring_engine_only)]
+            tls_out_scratch: Vec::new(),
+            #[cfg(uring_engine_only)]
+            tls_held_scratch: Vec::new(),
+            #[cfg(uring_engine_only)]
+            sealed_dirty: Vec::new(),
+            #[cfg(uring_engine_only)]
+            sealed_bytes: 0,
+            #[cfg(uring_engine_only)]
+            sealed_gone: Vec::new(),
+            #[cfg(uring_engine_only)]
+            bare_fin_closes: 0,
             resolve_tx,
             resolver,
             spawn_rx,
@@ -1576,6 +1721,7 @@ impl Driver {
             max_send_bytes: MAX_SEND_BYTES,
             sends_dirty: Vec::new(),
             sends_dirty_flag: vec![false; max_conn],
+            #[cfg(not(uring_engine_only))]
             tls_out: Vec::new(),
             connect_pending: 0,
             connect_deadlines: vec![None; max_conn],
@@ -2146,6 +2292,12 @@ impl Driver {
             return false;
         }
         self.send_queues[idx].aborted = true;
+        #[cfg(uring_engine_only)]
+        if self.take_sealed(conn_index).is_some_and(|s| s.close_notify)
+            && let Some(tls) = self.tls_table.as_mut()
+        {
+            tls.close_notify_dropped(conn_index);
+        }
         self.fail_in_flight_sends(idx, crate::handler::aborted_error);
         self.clear_pending_sends(idx, crate::handler::aborted_error);
         // Does nothing for a connection already closing, which is on
@@ -2342,6 +2494,8 @@ impl Driver {
         };
         self.fail_in_flight_sends(idx, closed_err);
         self.clear_pending_sends(idx, closed_err);
+        #[cfg(uring_engine_only)]
+        let _ = self.take_sealed(conn_index);
 
         // Before `backend_conns` is reset below: a `Recv` in flight keeps
         // its buffer.
@@ -2443,19 +2597,221 @@ impl Driver {
         {
             return false;
         }
-        let Some(tls_table) = self.tls_table.as_mut().filter(|t| t.has(conn_index)) else {
-            return false;
-        };
-        self.backend_conns[idx].close_notify_queued = true;
-        let Some(alert) = crate::tls::backend_mio::close_notify_mio(tls_table, conn_index) else {
-            return false;
-        };
-        self.queue_send(idx, PendingSend::plain(alert));
+        #[cfg(not(uring_engine_only))]
+        {
+            let Some(tls_table) = self.tls_table.as_mut().filter(|t| t.has(conn_index)) else {
+                return false;
+            };
+            self.backend_conns[idx].close_notify_queued = true;
+            let Some(alert) = crate::tls::backend_mio::close_notify_mio(tls_table, conn_index)
+            else {
+                return false;
+            };
+            self.queue_send(idx, PendingSend::plain(alert));
+        }
+        #[cfg(uring_engine_only)]
+        {
+            let generation = self.connections.generation(conn_index);
+            let hold = self.sealed_waiting(conn_index);
+            let mut chunks = Vec::new();
+            let mut held = Vec::new();
+            match self.tls_table.as_mut() {
+                Some(tls) if tls.has(conn_index) => {
+                    self.backend_conns[idx].close_notify_queued = true;
+                    tls.send_close_notify_queued(
+                        conn_index,
+                        generation,
+                        &mut self.send_copy_pool,
+                        &mut crate::tls::backend_portable_uring::TlsOutput {
+                            chunks: &mut chunks,
+                            held: &mut held,
+                            hold,
+                        },
+                    );
+                }
+                _ => return false,
+            }
+            let queued_any = !chunks.is_empty();
+            for chunk in chunks {
+                self.queue_send(
+                    idx,
+                    PendingSend::pool_slot(chunk.slot, chunk.ptr, chunk.len as usize, None),
+                );
+            }
+            let alert = self
+                .tls_table
+                .as_ref()
+                .is_some_and(|t| t.close_notify_sent(conn_index));
+            let held_any = if !held.is_empty() {
+                if self.hold_sealed(conn_index, &held, alert, false) {
+                    true
+                } else {
+                    if alert {
+                        self.drop_retained_close_notify_flag(conn_index);
+                    }
+                    false
+                }
+            } else {
+                false
+            };
+            if !queued_any && !held_any {
+                return false;
+            }
+        }
         let deadline = &mut self.send_queues[idx].close_notify_deadline;
         if deadline.is_none() {
             *deadline = Some(std::time::Instant::now() + crate::handler::CLOSE_NOTIFY_TIMEOUT);
         }
         true
+    }
+
+    /// Whether `conn_index` has sealed TLS output waiting for pool slots.
+    #[cfg(uring_engine_only)]
+    pub(crate) fn sealed_waiting(&self, conn_index: u32) -> bool {
+        self.send_queues
+            .get(conn_index as usize)
+            .is_some_and(|s| s.sealed.is_some())
+    }
+
+    /// Append `bytes` to `conn_index`'s sealed output, creating it if absent,
+    /// and record the change for [`sync_sealed`](Self::sync_sealed).
+    #[cfg(uring_engine_only)]
+    pub(crate) fn hold_sealed(
+        &mut self,
+        conn_index: u32,
+        bytes: &[u8],
+        close_notify: bool,
+        receive: bool,
+    ) -> bool {
+        crate::handler::hold_sealed(
+            &mut self.send_queues[conn_index as usize],
+            &self.send_copy_pool,
+            &mut self.sealed_dirty,
+            &mut self.sealed_bytes,
+            conn_index,
+            bytes,
+            close_notify,
+            receive,
+        )
+    }
+
+    /// Take `conn_index`'s sealed output, recording its ticket for
+    /// [`sync_sealed`](Self::sync_sealed) to remove.
+    #[cfg(uring_engine_only)]
+    pub(crate) fn take_sealed(&mut self, conn_index: u32) -> Option<crate::handler::SealedOutput> {
+        let sealed = self.send_queues[conn_index as usize].sealed.take()?;
+        self.sealed_bytes -= sealed.bytes.len();
+        if let Some(ticket) = sealed.ticket {
+            self.sealed_gone.push(ticket);
+        }
+        Some(sealed)
+    }
+
+    /// Drop `conn_index`'s sealed output at a close that goes ahead with a
+    /// bare FIN.
+    #[cfg(uring_engine_only)]
+    pub(crate) fn drop_sealed(&mut self, conn_index: u32) {
+        let Some(sealed) = self.take_sealed(conn_index) else {
+            return;
+        };
+        self.bare_fin_closes += 1;
+        if sealed.close_notify {
+            self.drop_retained_close_notify_flag(conn_index);
+        }
+    }
+
+    /// Queue `conn_index`'s sealed output as pool-backed sends, all or none.
+    /// Returns `true` when queued; the caller removes its ticket.
+    #[cfg(uring_engine_only)]
+    pub(crate) fn serve_sealed(&mut self, conn_index: u32) -> bool {
+        let Some(sealed) = self.send_queues[conn_index as usize].sealed.as_ref() else {
+            return false;
+        };
+        let generation = self.connections.generation(conn_index);
+        let mut chunks = std::mem::take(&mut self.tls_out_scratch);
+        let placed = match self.tls_table.as_mut() {
+            Some(tls) => tls.place_sealed(
+                conn_index,
+                generation,
+                &mut self.send_copy_pool,
+                &sealed.bytes,
+                &mut chunks,
+            ),
+            None => false,
+        };
+        if placed {
+            self.sealed_bytes -= sealed.bytes.len();
+            self.send_queues[conn_index as usize].sealed = None;
+            let idx = conn_index as usize;
+            for chunk in chunks.drain(..) {
+                self.queue_send(
+                    idx,
+                    PendingSend::pool_slot(chunk.slot, chunk.ptr, chunk.len as usize, None),
+                );
+            }
+        }
+        self.tls_out_scratch = chunks;
+        placed
+    }
+
+    /// Bring the executor's sealed tickets up to date with `sealed_dirty` and
+    /// `sealed_gone`.
+    #[cfg(uring_engine_only)]
+    pub(crate) fn sync_sealed(&mut self, executor: &mut crate::runtime::Executor) {
+        for ticket in self.sealed_gone.drain(..) {
+            executor.remove_sealed_ticket(ticket);
+        }
+        if self.sealed_dirty.is_empty() {
+            return;
+        }
+        let slot_size = self.send_copy_pool.slot_size() as usize;
+        let mut dirty = std::mem::take(&mut self.sealed_dirty);
+        for conn_index in dirty.drain(..) {
+            let generation = self.connections.generation(conn_index);
+            let Some(sealed) = self.send_queues[conn_index as usize].sealed.as_mut() else {
+                continue;
+            };
+            sealed.dirty = false;
+            let need = sealed.bytes.len().div_ceil(slot_size);
+            match sealed.ticket {
+                Some(ticket) => executor.set_sealed_need(ticket, need),
+                None => {
+                    sealed.ticket = Some(executor.push_sealed_ticket(
+                        conn_index,
+                        generation,
+                        need,
+                        sealed.receive,
+                    ));
+                }
+            }
+        }
+        self.sealed_dirty = dirty;
+    }
+
+    /// Place `conn_index`'s sealed output when closing after its sends have
+    /// drained, or drop it behind a bare FIN if the pool cannot cover it.
+    #[cfg(uring_engine_only)]
+    pub(crate) fn place_sealed_at_close(&mut self, conn_index: u32) -> bool {
+        let Some(sealed) = self.send_queues[conn_index as usize].sealed.as_ref() else {
+            return false;
+        };
+        let ticket = sealed.ticket;
+        if self.serve_sealed(conn_index) {
+            if let Some(ticket) = ticket {
+                self.sealed_gone.push(ticket);
+            }
+            return true;
+        }
+        self.drop_sealed(conn_index);
+        false
+    }
+
+    #[cfg(uring_engine_only)]
+    fn drop_retained_close_notify_flag(&mut self, conn_index: u32) {
+        crate::metrics::POOL.increment(crate::metrics::pool::CLOSE_NOTIFY_DROPPED);
+        if let Some(tls) = self.tls_table.as_mut() {
+            tls.close_notify_dropped(conn_index);
+        }
     }
 
     /// Drop every queued send for `idx`, failing each awaited send with
@@ -2746,6 +3102,15 @@ impl Driver {
         }
 
         let max_send_bytes = self.max_send_bytes;
+        #[cfg(uring_engine_only)]
+        let is_tls = self.backend_conns[idx].tls
+            || self.tls_table.as_ref().is_some_and(|t| t.has(conn_index));
+        #[cfg(uring_engine_only)]
+        let is_unix = self
+            .connections
+            .get(conn_index)
+            .is_some_and(|c| matches!(c.peer_addr, Some(crate::connection::PeerAddr::Unix(_))))
+            || self.backend.is_unix(fd);
         let queue = &mut self.queued_sends[idx];
         let mut entries = Vec::with_capacity(queue.len().min(MAX_SEND_IOVECS));
         let mut iov = Vec::with_capacity(queue.len().min(MAX_SEND_IOVECS));
@@ -2753,6 +3118,8 @@ impl Driver {
         let mut partial = false;
         #[cfg(uring_engine_only)]
         let mut zc_send: Option<(u16, crate::buffer::fixed::RegionId)> = None;
+        #[cfg(uring_engine_only)]
+        let mut is_tls_zc_run = false;
 
         #[cfg(uring_engine_only)]
         if matches!(
@@ -2799,6 +3166,82 @@ impl Driver {
             entries.push(entry);
         }
 
+        // Coalesced TLS ciphertext run: two or more consecutive `PoolSlot`
+        // entries totalling at least `tls_send_zc_threshold` bytes go out as
+        // one `Op::SendZc` (naming the registered send pool when enabled) if
+        // not Unix-domain, not at `zero_copy_hold_cap`, the slab has a free
+        // entry, and zero-copy runs stay within half the pool.
+        #[cfg(uring_engine_only)]
+        if entries.is_empty() && is_tls {
+            use crate::buffer::send_slab::MAX_IOVECS;
+            let mut run_len = 0usize;
+            let mut run_total = 0usize;
+            for entry in queue.iter().take(MAX_IOVECS) {
+                let Some(SendExtra::PoolSlot { len, .. }) = entry.extra else {
+                    break;
+                };
+                let rem = len - entry.offset;
+                if run_total.saturating_add(rem) > max_send_bytes
+                    || run_total.saturating_add(rem) > u32::MAX as usize
+                {
+                    break;
+                }
+                run_total += rem;
+                run_len += 1;
+            }
+            let zc_min = tls_zc_min(self.tls_send_zc_threshold, is_tls, is_unix, || {
+                self.send_slab
+                    .zero_copy_over_cap(conn_index, generation, self.zero_copy_hold_cap)
+            });
+            if run_len >= 2
+                && zc_min != 0
+                && run_total >= zc_min as usize
+                && self.send_slab.has_free()
+                && zc_pool_allows(
+                    &self.send_copy_pool,
+                    &self.send_slab,
+                    self.copy_run_slots,
+                    run_len,
+                )
+            {
+                let mut pool_slots = [u16::MAX; MAX_IOVECS];
+                for i in 0..run_len {
+                    let mut entry = queue.pop_front().expect("counted above");
+                    let Some(SendExtra::PoolSlot { slot, ptr, len }) = entry.extra.take() else {
+                        unreachable!()
+                    };
+                    let rem = len - entry.offset;
+                    // SAFETY: `entry.offset <= len` inside the pool slot.
+                    let base = unsafe { ptr.add(entry.offset) };
+                    pool_slots[i] = slot;
+                    iov.push(libc::iovec {
+                        iov_base: base as *mut libc::c_void,
+                        iov_len: rem,
+                    });
+                    entry.extra = Some(SendExtra::SlabOwned { len });
+                    entries.push(entry);
+                }
+                let (slab_idx, _) = self
+                    .send_slab
+                    .allocate_coalesced(
+                        conn_index,
+                        generation,
+                        &iov,
+                        &pool_slots[..run_len],
+                        run_total as u32,
+                        [],
+                    )
+                    .expect("has_free checked above");
+                let region = match self.tls_zc_fixed_buf {
+                    Some(buf) => crate::buffer::fixed::RegionId(buf),
+                    None => crate::buffer::fixed::RegionId::UNREGISTERED,
+                };
+                total = run_total;
+                zc_send = Some((slab_idx, region));
+                is_tls_zc_run = true;
+            }
+        }
+
         if entries.is_empty() {
             while let Some(front) = queue.front() {
                 #[cfg(uring_engine_only)]
@@ -2815,7 +3258,9 @@ impl Driver {
                         unsafe { ptr.add(front.offset) },
                         len - front.offset,
                     ),
-                    Some(SendExtra::ZeroCopy { .. }) => unreachable!(),
+                    Some(SendExtra::ZeroCopy { .. } | SendExtra::SlabOwned { .. }) => {
+                        unreachable!()
+                    }
                     None => {
                         let rest = &front.data[front.offset..];
                         (rest.as_ptr(), rest.len())
@@ -2850,6 +3295,20 @@ impl Driver {
                 }
             }
         }
+        #[cfg(uring_engine_only)]
+        let copy_run_slots = if zc_send.is_none() {
+            let count = entries
+                .iter()
+                .filter(|e| matches!(e.extra, Some(SendExtra::PoolSlot { .. })))
+                .count();
+            if count >= 2 {
+                count.min(u8::MAX as usize) as u8
+            } else {
+                0
+            }
+        } else {
+            0
+        };
         let slot = match self.send_slots_free.pop() {
             Some(slot) => slot,
             None => {
@@ -2870,6 +3329,8 @@ impl Driver {
             written: 0,
             #[cfg(uring_engine_only)]
             zc_slab: zc_send.map(|(slab_idx, _)| slab_idx),
+            #[cfg(uring_engine_only)]
+            copy_run_slots,
         };
         if total == 0 {
             // Only zero-length entries, which nothing writes: settle them
@@ -2933,6 +3394,17 @@ impl Driver {
         // drains the backend before the driver drops.
         match unsafe { self.backend.submit(op, user_data) } {
             Ok(()) => {
+                #[cfg(uring_engine_only)]
+                {
+                    self.copy_run_slots += in_flight.copy_run_slots as usize;
+                    if is_tls_zc_run && let Some((slab_idx, region)) = zc_send {
+                        self.send_slab.note_run_pushed(slab_idx, true);
+                        crate::metrics::RING.increment(crate::metrics::ring::TLS_SEND_ZC);
+                        if region != crate::buffer::fixed::RegionId::UNREGISTERED {
+                            crate::metrics::RING.increment(crate::metrics::ring::TLS_SEND_ZC_FIXED);
+                        }
+                    }
+                }
                 self.send_slots[slot as usize] = Some(in_flight);
                 self.sends_submitted.push(slot);
                 self.backend_conns[idx].send = SendSide::Send { slot };
@@ -2944,6 +3416,13 @@ impl Driver {
                 debug_assert!(false, "Send refused: {e}");
                 log::warn!("connection {conn_index}: Send refused: {e}");
                 self.send_slots_free.push(slot);
+                #[cfg(uring_engine_only)]
+                if is_tls_zc_run && let Some((slab_idx, _)) = zc_send {
+                    for ps in self.send_slab.release(slab_idx) {
+                        self.send_copy_pool.release(ps);
+                        self.capacity_released = true;
+                    }
+                }
                 for entry in in_flight.entries.into_iter().rev() {
                     self.queued_sends[idx].push_front(entry);
                 }
@@ -3038,6 +3517,7 @@ impl Driver {
                 partial: false,
                 waited: false,
                 zc_slab: Some(slab_idx),
+                copy_run_slots: 0,
             });
         } else {
             self.send_slots_free.push(slot);
@@ -3189,6 +3669,10 @@ impl Driver {
             debug_assert!(false, "a Send completion for an empty slot {slot}");
             return None;
         };
+        #[cfg(uring_engine_only)]
+        {
+            self.copy_run_slots -= in_flight.copy_run_slots as usize;
+        }
         #[cfg(uring_engine_only)]
         let (has_more, zc_slab) = (flags & F_MORE != 0, in_flight.zc_slab);
         #[cfg(uring_engine_only)]
@@ -3442,6 +3926,56 @@ impl Drop for Driver {
             }
         }
     }
+}
+
+/// Effective TLS zero-copy run threshold for a connection: `0` when the
+/// setting is off, the connection is plaintext or Unix-domain, or the
+/// connection is over `zero_copy_hold_cap`. Mirrors `backend/uring/driver.rs`.
+#[cfg(uring_engine_only)]
+pub(crate) fn tls_zc_min(
+    threshold: u32,
+    is_tls: bool,
+    is_unix: bool,
+    over_cap: impl FnOnce() -> bool,
+) -> u32 {
+    if threshold == 0 || !is_tls || is_unix || over_cap() {
+        0
+    } else {
+        threshold
+    }
+}
+
+/// Whether a TLS ciphertext run of `run_slots` pool slots may go out as
+/// `Op::SendZc`: zero-copy runs (with this run's slots added) must not exceed
+/// half the send pool. Counts the check and any refusal in
+/// `ringline/tls_zc_pool`, matching `backend/uring/driver.rs`.
+#[cfg(uring_engine_only)]
+pub(crate) fn zc_pool_allows(
+    pool: &SendCopyPool,
+    slab: &crate::buffer::send_slab::InFlightSendSlab,
+    copy_run_slots: usize,
+    run_slots: usize,
+) -> bool {
+    use crate::metrics::{TLS_ZC_POOL, tls_zc_pool as m};
+    let allowed = (slab.zc_slots() + run_slots) * 2 <= pool.slot_count();
+    let used = (pool.slot_count() - pool.free_count()) as u64;
+    let zc = slab.zc_slots() as u64;
+    let notif = slab.zc_notif_slots() as u64;
+    let copy = (slab.copy_slots() + copy_run_slots) as u64;
+    TLS_ZC_POOL.increment(m::CHECKED);
+    TLS_ZC_POOL.add(m::USED_AT_CHECK, used);
+    TLS_ZC_POOL.add(m::ZC_AT_CHECK, zc);
+    TLS_ZC_POOL.add(m::ZC_NOTIF_AT_CHECK, notif);
+    TLS_ZC_POOL.add(m::COPY_RUN_AT_CHECK, copy);
+    if !allowed {
+        TLS_ZC_POOL.increment(m::REFUSED);
+        TLS_ZC_POOL.add(m::USED_AT_REFUSAL, used);
+        TLS_ZC_POOL.add(m::ZC_AT_REFUSAL, zc);
+        TLS_ZC_POOL.add(m::ZC_NOTIF_AT_REFUSAL, notif);
+        TLS_ZC_POOL.add(m::COPY_RUN_AT_REFUSAL, copy);
+        TLS_ZC_POOL.add(m::RESERVED_AT_REFUSAL, pool.reserved() as u64);
+    }
+    allowed
 }
 
 /// A new TCP socket for an outbound connection to `addr`, neither bound nor
@@ -4017,21 +4551,51 @@ pub(crate) mod tests {
              the two the records actually cost"
         );
 
-        let entry = &driver.queued_sends[idx][0];
-        assert!(
-            entry.data.len() > PLAINTEXT,
-            "the queued bytes are ciphertext, not the plaintext"
-        );
-        assert!(
-            entry.data.len() <= bound.bytes(),
-            "the bound must cover what rustls produced"
-        );
-        assert_eq!(entry.send_id.map(|(qid, _)| qid), Some(id));
-        assert_eq!(
-            entry.permit.as_ref().map(|p| p.remaining()),
-            Some(2),
-            "the permit left on the entry is the shrunk one"
-        );
+        #[cfg(not(uring_engine_only))]
+        {
+            let entry = &driver.queued_sends[idx][0];
+            assert!(
+                entry.data.len() > PLAINTEXT,
+                "the queued bytes are ciphertext, not the plaintext"
+            );
+            assert!(
+                entry.data.len() <= bound.bytes(),
+                "the bound must cover what rustls produced"
+            );
+            assert_eq!(entry.send_id.map(|(qid, _)| qid), Some(id));
+            assert_eq!(
+                entry.permit.as_ref().map(|p| p.remaining()),
+                Some(2),
+                "the permit left on the entry is the shrunk one"
+            );
+        }
+        #[cfg(uring_engine_only)]
+        {
+            assert_eq!(driver.queued_sends[idx].len(), 2, "two pool slots queued");
+            let total_ct: usize = driver.queued_sends[idx].iter().map(|e| e.byte_len()).sum();
+            assert!(
+                total_ct > PLAINTEXT,
+                "the queued bytes are ciphertext, not the plaintext"
+            );
+            assert!(
+                total_ct <= bound.bytes(),
+                "the bound must cover what rustls produced"
+            );
+            assert!(
+                driver.queued_sends[idx][0].send_id.is_none(),
+                "intermediate slot carries no send id"
+            );
+            assert_eq!(
+                driver.queued_sends[idx][1].send_id.map(|(qid, _)| qid),
+                Some(id),
+                "final slot carries the send id"
+            );
+            assert_eq!(
+                driver.send_copy_pool.held_by(conn_index, conn.generation),
+                2,
+                "the connection holds the two filled slots"
+            );
+        }
     }
 
     /// The contract series PR 9's FIFO depends on: if `bounded_send_slots`
@@ -5548,7 +6112,14 @@ pub(crate) mod tests {
             assert_eq!(err.kind(), io::ErrorKind::NotConnected, "{err}");
         }
         assert_eq!(driver.queued_sends[idx].len(), 1, "only the alert");
+        #[cfg(not(uring_engine_only))]
         assert_eq!(driver.send_copy_pool.free_count(), 4, "no permit taken");
+        #[cfg(uring_engine_only)]
+        assert_eq!(
+            driver.send_copy_pool.free_count(),
+            3,
+            "one slot for the alert, none taken by the refused sends"
+        );
     }
 
     /// The connect-time slot-reuse clear (`start_connect`) disposes of
@@ -5745,5 +6316,695 @@ pub(crate) mod tests {
             assert_eq!(rc, 0, "getsockopt: {}", io::Error::last_os_error());
             assert_eq!(value != 0, nodelay, "tcp_nodelay = {nodelay}");
         }
+    }
+
+    // ---- Zero-copy TLS ciphertext runs on UringBackend ----
+
+    #[cfg(uring_engine_only)]
+    struct TlsTestPeer {
+        #[cfg(not(feature = "tls-buffered"))]
+        inner: crate::tls::TlsConn,
+        #[cfg(feature = "tls-buffered")]
+        inner: crate::tls::buffered::BufferedKind,
+    }
+
+    #[cfg(uring_engine_only)]
+    impl TlsTestPeer {
+        fn decrypt(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>, String> {
+            #[cfg(not(feature = "tls-buffered"))]
+            {
+                crate::tls::unbuffered::tests::decrypt_at(&mut self.inner, ciphertext)
+            }
+            #[cfg(feature = "tls-buffered")]
+            {
+                crate::tls::buffered::test_support::decrypt_at(&mut self.inner, ciphertext)
+            }
+        }
+    }
+
+    #[cfg(uring_engine_only)]
+    fn handshaked_tls_pair() -> (crate::tls::TlsConn, TlsTestPeer) {
+        #[cfg(not(feature = "tls-buffered"))]
+        {
+            let (server, peer) = crate::tls::unbuffered::tests::handshaked_pair();
+            (server, TlsTestPeer { inner: peer })
+        }
+        #[cfg(feature = "tls-buffered")]
+        {
+            let (server, peer) = crate::tls::buffered::test_support::handshaked();
+            (
+                crate::tls::buffered::test_support::wrap_server(server),
+                TlsTestPeer { inner: peer },
+            )
+        }
+    }
+
+    #[cfg(uring_engine_only)]
+    const TLS_ZC_PLAINTEXT: usize = 40_000;
+
+    #[cfg(uring_engine_only)]
+    fn tls_zc_driver(threshold: u32) -> (Driver, crate::wakeup::WakeHandle) {
+        let config = ConfigBuilder::new()
+            .workers(1)
+            .pin_to_core(false)
+            .max_connections(16)
+            .send_pool(32, 16448)
+            .tls_send_zc_threshold(threshold)
+            .build()
+            .expect("valid test config");
+        test_driver(&config)
+    }
+
+    #[cfg(uring_engine_only)]
+    fn attach_tls_conn_with_peer(
+        driver: &mut Driver,
+    ) -> (u32, ConnId, std::net::TcpStream, TlsTestPeer) {
+        let (conn_index, client) = attach_backend_conn_with(driver, true);
+        let conn = token(driver, conn_index);
+        let (server, peer) = handshaked_tls_pair();
+        if driver.tls_table.is_none() {
+            driver.tls_table = Some(crate::tls::TlsTable::with_listener_configs(
+                driver.connections.capacity(),
+                None,
+                None,
+                Vec::new(),
+            ));
+        }
+        driver
+            .tls_table
+            .as_mut()
+            .unwrap()
+            .insert_for_test(conn_index, server);
+        (conn_index, conn, client, peer)
+    }
+
+    #[cfg(uring_engine_only)]
+    fn try_read_nonblocking(stream: &mut std::net::TcpStream, out: &mut Vec<u8>) {
+        let mut buf = [0u8; 1 << 16];
+        loop {
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => out.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("client read failed: {e}"),
+            }
+        }
+    }
+
+    #[cfg(uring_engine_only)]
+    fn pump_tls_zc_and_read(
+        driver: &mut Driver,
+        conn_index: u32,
+        client: &mut std::net::TcpStream,
+    ) -> Vec<u8> {
+        client
+            .set_nonblocking(true)
+            .expect("set client nonblocking");
+        let mut wire = Vec::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while driver.sends_outstanding(conn_index as usize) || driver.send_slab.zc_slots() > 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "TLS zero-copy send or notification never completed (outstanding={}, zc_slots={})",
+                driver.sends_outstanding(conn_index as usize),
+                driver.send_slab.zc_slots()
+            );
+            try_read_nonblocking(client, &mut wire);
+            let failed = pump_sends(driver, Duration::from_millis(10));
+            assert!(failed.is_empty(), "send failed: {failed:?}");
+        }
+        try_read_nonblocking(client, &mut wire);
+        wire
+    }
+
+    /// A TLS send whose coalesced run reaches `tls_send_zc_threshold` goes out
+    /// as `SendMsgZc`, holds its send-pool slots until `F_NOTIF` arrives,
+    /// increments `RING::TLS_SEND_ZC` and `TLS_ZC_POOL` counters, decrypts in
+    /// order at the peer, and returns every slot.
+    #[cfg(uring_engine_only)]
+    #[test]
+    fn a_tls_run_at_threshold_uses_send_zc_and_returns_slots_after_notif() {
+        use crate::backend::uring::sqe::Op;
+        let (mut driver, _wake) = tls_zc_driver(1);
+        let (conn_index, conn, mut client, mut peer) = attach_tls_conn_with_peer(&mut driver);
+        let free_before = driver.send_copy_pool.free_count();
+        let zc_before = crate::metrics::RING
+            .value(crate::metrics::ring::TLS_SEND_ZC)
+            .unwrap_or(0);
+        let checked_before = crate::metrics::TLS_ZC_POOL
+            .value(crate::metrics::tls_zc_pool::CHECKED)
+            .unwrap_or(0);
+        let released_before = crate::metrics::TLS_ZC_POOL
+            .value(crate::metrics::tls_zc_pool::ZC_RELEASED)
+            .unwrap_or(0);
+
+        let id = bounded_ids(1)[0];
+        let payload = vec![b'q'; TLS_ZC_PLAINTEXT];
+        driver
+            .make_ctx()
+            .send_bounded(conn, &payload, id)
+            .expect("admitted");
+        let slots_used = free_before - driver.send_copy_pool.free_count();
+        assert!(slots_used >= 2, "multi-record run spans at least 2 slots");
+
+        driver.backend.clear_last_pushed_op();
+        driver.submit_dirty_sends();
+        assert!(
+            matches!(driver.backend.last_pushed_op(), Some(Op::SendMsgZc { .. })),
+            "expected SendMsgZc, got {:?}",
+            driver.backend.last_pushed_op()
+        );
+        assert!(
+            crate::metrics::RING
+                .value(crate::metrics::ring::TLS_SEND_ZC)
+                .unwrap_or(0)
+                > zc_before
+        );
+        assert!(
+            crate::metrics::TLS_ZC_POOL
+                .value(crate::metrics::tls_zc_pool::CHECKED)
+                .unwrap_or(0)
+                > checked_before
+        );
+        assert_eq!(driver.send_slab.zc_slots(), slots_used);
+
+        let wire = pump_tls_zc_and_read(&mut driver, conn_index, &mut client);
+        assert_eq!(
+            driver.send_copy_pool.free_count(),
+            free_before,
+            "every slot returned after F_NOTIF"
+        );
+        assert_eq!(driver.send_slab.zc_slots(), 0);
+        assert!(
+            crate::metrics::TLS_ZC_POOL
+                .value(crate::metrics::tls_zc_pool::ZC_RELEASED)
+                .unwrap_or(0)
+                > released_before
+        );
+        let completions = take_completions(&mut driver);
+        assert_eq!(completions.len(), 1);
+        assert_eq!(completions[0].0, id);
+        assert_eq!(
+            *completions[0].1.as_ref().expect("settled"),
+            TLS_ZC_PLAINTEXT as u32
+        );
+        assert_eq!(
+            peer.decrypt(&wire).as_deref(),
+            Ok(payload.as_slice()),
+            "all records decrypted in order"
+        );
+    }
+
+    /// A TLS run below `tls_send_zc_threshold`, with the threshold off, on a
+    /// Unix-domain connection, or on a connection over `zero_copy_hold_cap`
+    /// goes out with a copying `SendMsg`, and so does a plaintext run.
+    #[cfg(uring_engine_only)]
+    #[test]
+    fn tls_runs_below_threshold_on_unix_or_over_cap_are_copied() {
+        use crate::backend::uring::sqe::Op;
+        let payload = vec![b'f'; TLS_ZC_PLAINTEXT];
+
+        // Below threshold, and off (0).
+        for threshold in [TLS_ZC_PLAINTEXT as u32 * 2, 0] {
+            let (mut driver, _wake) = tls_zc_driver(threshold);
+            let (conn_index, conn, mut client, _peer) = attach_tls_conn_with_peer(&mut driver);
+            driver.make_ctx().send(conn, &payload).expect("send");
+            driver.backend.clear_last_pushed_op();
+            driver.submit_dirty_sends();
+            assert!(
+                matches!(driver.backend.last_pushed_op(), Some(Op::SendMsg { .. })),
+                "threshold {threshold}: expected SendMsg, got {:?}",
+                driver.backend.last_pushed_op()
+            );
+            assert_eq!(driver.send_slab.zc_slots(), 0);
+            let _ = pump_tls_zc_and_read(&mut driver, conn_index, &mut client);
+        }
+
+        // Unix-domain connection.
+        {
+            let (mut driver, _wake) = tls_zc_driver(1);
+            let (conn_index, conn, mut client, _peer) = attach_tls_conn_with_peer(&mut driver);
+            driver.connections.get_mut(conn_index).unwrap().peer_addr =
+                Some(crate::connection::PeerAddr::Unix("/tmp/rl99".into()));
+            driver.make_ctx().send(conn, &payload).expect("send");
+            driver.backend.clear_last_pushed_op();
+            driver.submit_dirty_sends();
+            assert!(
+                matches!(driver.backend.last_pushed_op(), Some(Op::SendMsg { .. })),
+                "unix: expected SendMsg, got {:?}",
+                driver.backend.last_pushed_op()
+            );
+            assert_eq!(driver.send_slab.zc_slots(), 0);
+            let _ = pump_tls_zc_and_read(&mut driver, conn_index, &mut client);
+        }
+
+        // Over `zero_copy_hold_cap`: slab (8 entries) over half used by this
+        // connection.
+        {
+            let config = ConfigBuilder::new()
+                .workers(1)
+                .pin_to_core(false)
+                .max_connections(16)
+                .send_pool(32, 16448)
+                .tls_send_zc_threshold(1)
+                .zero_copy_hold_cap(1)
+                .build()
+                .expect("valid config");
+            let (mut driver, _wake) = test_driver(&config);
+            let (conn_index, conn, mut client, _peer) = attach_tls_conn_with_peer(&mut driver);
+            let iov = [libc::iovec {
+                iov_base: std::ptr::null_mut(),
+                iov_len: 1,
+            }];
+            let mut held = Vec::new();
+            for _ in 0..5 {
+                let (slab_idx, _) = driver
+                    .send_slab
+                    .allocate(
+                        conn_index,
+                        conn.generation,
+                        &iov,
+                        u16::MAX,
+                        [const { None }; crate::buffer::send_slab::MAX_GUARDS],
+                        0,
+                        1,
+                    )
+                    .expect("free slab entry");
+                held.push(slab_idx);
+            }
+            driver.make_ctx().send(conn, &payload).expect("send");
+            driver.backend.clear_last_pushed_op();
+            driver.submit_dirty_sends();
+            assert!(
+                matches!(driver.backend.last_pushed_op(), Some(Op::SendMsg { .. })),
+                "over cap: expected SendMsg, got {:?}",
+                driver.backend.last_pushed_op()
+            );
+            assert_eq!(driver.send_slab.zc_slots(), 0);
+            let _ = pump_tls_zc_and_read(&mut driver, conn_index, &mut client);
+            for slab_idx in held {
+                let _ = driver.send_slab.release(slab_idx);
+            }
+        }
+
+        // Plaintext connection at the threshold: sends are copied, never TLS ZC.
+        {
+            let (mut driver, _wake) = tls_zc_driver(1);
+            let (conn_index, mut client) = attach_conn(&mut driver);
+            let conn = token(&driver, conn_index);
+            driver.make_ctx().send(conn, &payload).expect("send");
+            driver.backend.clear_last_pushed_op();
+            driver.submit_dirty_sends();
+            assert!(
+                !matches!(
+                    driver.backend.last_pushed_op(),
+                    Some(Op::SendMsgZc { .. } | Op::SendMsgZcFixed { .. } | Op::SendZcFixed { .. })
+                ),
+                "plaintext: unexpected zero-copy op {:?}",
+                driver.backend.last_pushed_op()
+            );
+            let _ = pump_tls_zc_and_read(&mut driver, conn_index, &mut client);
+        }
+    }
+
+    /// Zero-copy TLS runs stay within half the send pool regardless of other
+    /// pool usage: non-ZC slots do not turn ZC off, and once ZC runs would
+    /// exceed half the pool `TLS_ZC_POOL::REFUSED` increments and the run
+    /// falls back to a copying `SendMsg`.
+    #[cfg(uring_engine_only)]
+    #[test]
+    fn tls_zc_half_pool_limit_falls_back_to_copying_sendmsg() {
+        use crate::backend::uring::sqe::Op;
+        let config = ConfigBuilder::new()
+            .workers(1)
+            .pin_to_core(false)
+            .max_connections(16)
+            .send_pool(16, 16448)
+            .tls_send_zc_threshold(1)
+            .build()
+            .expect("valid config");
+        let (mut driver, _wake) = test_driver(&config);
+        let (conn_index, conn, mut client, mut peer) = attach_tls_conn_with_peer(&mut driver);
+        let owner = crate::buffer::send_copy::SlotOwner::NONE;
+
+        // Hold 6 non-ZC slots in the pool (10 of 16 free): ZC count is 0, so a
+        // 3-slot TLS run still goes zero-copy.
+        let non_zc: Vec<u16> = (0..6)
+            .map(|_| {
+                driver
+                    .send_copy_pool
+                    .copy_in(owner, &[0u8; 8])
+                    .expect("free slot")
+                    .0
+            })
+            .collect();
+        let payload1 = vec![b'a'; TLS_ZC_PLAINTEXT];
+        driver.make_ctx().send(conn, &payload1).expect("send 1");
+        driver.backend.clear_last_pushed_op();
+        driver.submit_dirty_sends();
+        assert!(
+            matches!(driver.backend.last_pushed_op(), Some(Op::SendMsgZc { .. })),
+            "non-ZC slots must not disable ZC, got {:?}",
+            driver.backend.last_pushed_op()
+        );
+        let wire1 = pump_tls_zc_and_read(&mut driver, conn_index, &mut client);
+        assert_eq!(peer.decrypt(&wire1).as_deref(), Ok(payload1.as_slice()));
+        for ps in non_zc {
+            driver.send_copy_pool.release(ps);
+        }
+
+        // Now pin 6 slots in `send_slab` as in-flight zero-copy TLS runs. Half
+        // of 16 is 8, so a 3-slot run (6 + 3 = 9 > 8) must be refused and sent
+        // copying via `SendMsg`.
+        let mut zc_pool_slots = [u16::MAX; 6];
+        let mut iovs = [libc::iovec {
+            iov_base: std::ptr::null_mut(),
+            iov_len: 1,
+        }; 6];
+        for i in 0..6 {
+            let (slot, ptr, len) = driver
+                .send_copy_pool
+                .copy_in(owner, &[1u8; 16])
+                .expect("free slot");
+            zc_pool_slots[i] = slot;
+            iovs[i] = libc::iovec {
+                iov_base: ptr as *mut libc::c_void,
+                iov_len: len as usize,
+            };
+        }
+        let (pinned_slab, _) = driver
+            .send_slab
+            .allocate_coalesced(conn_index, conn.generation, &iovs, &zc_pool_slots, 96, [])
+            .expect("free slab entry");
+        driver.send_slab.note_run_pushed(pinned_slab, true);
+        driver.send_slab.inc_pending_notifs(pinned_slab);
+        driver.send_slab.mark_awaiting_notifications(pinned_slab);
+        assert_eq!(driver.send_slab.zc_slots(), 6);
+
+        let refused_before = crate::metrics::TLS_ZC_POOL
+            .value(crate::metrics::tls_zc_pool::REFUSED)
+            .unwrap_or(0);
+        let payload2 = vec![b'b'; TLS_ZC_PLAINTEXT];
+        driver.make_ctx().send(conn, &payload2).expect("send 2");
+        driver.backend.clear_last_pushed_op();
+        driver.submit_dirty_sends();
+        assert!(
+            matches!(driver.backend.last_pushed_op(), Some(Op::SendMsg { .. })),
+            "over half-pool limit must fall back to copying SendMsg, got {:?}",
+            driver.backend.last_pushed_op()
+        );
+        assert!(
+            crate::metrics::TLS_ZC_POOL
+                .value(crate::metrics::tls_zc_pool::REFUSED)
+                .unwrap_or(0)
+                > refused_before
+        );
+        assert_eq!(driver.send_slab.zc_slots(), 6);
+
+        // Drain the copying send (only `sends_outstanding`, since `pinned_slab`
+        // keeps `zc_slots() == 6`).
+        client.set_nonblocking(true).expect("nonblocking");
+        let mut wire2 = Vec::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while driver.sends_outstanding(conn_index as usize) {
+            assert!(std::time::Instant::now() < deadline, "copying send stalled");
+            try_read_nonblocking(&mut client, &mut wire2);
+            assert!(pump_sends(&mut driver, Duration::from_millis(10)).is_empty());
+        }
+        try_read_nonblocking(&mut client, &mut wire2);
+        assert_eq!(peer.decrypt(&wire2).as_deref(), Ok(payload2.as_slice()));
+
+        // Clean up the simulated slab entry and its 6 pool slots.
+        driver.send_slab.dec_pending_notifs(pinned_slab);
+        for ps in driver.send_slab.release(pinned_slab) {
+            driver.send_copy_pool.release(ps);
+        }
+        assert_eq!(driver.send_slab.zc_slots(), 0);
+        assert_eq!(driver.send_copy_pool.free_count(), 16);
+    }
+
+    /// With `tls_send_zc_registered`, a worker registers its send pool in the
+    /// slot past `max_registered_regions` when the probe passed a fixed
+    /// `SENDMSG_ZC` for the pool's page kind (base pages by default, 2 MiB
+    /// huge pages with `tls_send_zc_pool_huge_pages`).
+    #[cfg(uring_engine_only)]
+    #[test]
+    fn tls_zc_registered_registers_send_pool_in_base_and_huge_pages() {
+        let _ = crate::backend::uring::fixed_send::probe_once();
+
+        // Base pages.
+        let base_config = ConfigBuilder::new()
+            .workers(1)
+            .pin_to_core(false)
+            .max_connections(16)
+            .send_pool(32, 16448)
+            .tls_send_zc_threshold(1)
+            .tls_send_zc_registered(true)
+            .tls_client(
+                ringline_tls_config::TlsClientConfig::builder()
+                    .build()
+                    .unwrap(),
+            )
+            .max_registered_regions(4)
+            .build()
+            .expect("valid base config");
+        let (base_driver, _wake1) = test_driver(&base_config);
+        let (start, len) = base_driver.send_copy_pool.backing_range();
+        assert_eq!(len, 32 * 16448);
+        if !crate::smaps::small_folios_always() {
+            let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+            assert!(
+                crate::smaps::base_pages_in(&smaps, start, len, crate::smaps::thp_configured()),
+                "the pool was advised MADV_NOHUGEPAGE before it was touched"
+            );
+        }
+        let base_multi = crate::backend::uring::fixed_send::allowed().base.multi;
+        let iovecs = base_driver.backend.fixed_buffers().iovecs();
+        if base_multi {
+            assert_eq!(iovecs.len(), 5, "four region slots and the pool's");
+            assert_eq!(iovecs[4].iov_base as usize, start);
+            assert_eq!(iovecs[4].iov_len, len);
+            assert!(base_driver.backend.fixed_buffers().base_pages(4));
+            assert_eq!(base_driver.tls_zc_fixed_buf, Some(4));
+        } else {
+            assert_eq!(iovecs.len(), 4);
+            assert_eq!(base_driver.tls_zc_fixed_buf, None);
+        }
+
+        // Huge pages.
+        let huge_config = ConfigBuilder::new()
+            .workers(1)
+            .pin_to_core(false)
+            .max_connections(16)
+            .send_pool(256, 16448)
+            .tls_send_zc_threshold(1)
+            .tls_send_zc_registered(true)
+            .tls_send_zc_pool_huge_pages(true)
+            .tls_client(
+                ringline_tls_config::TlsClientConfig::builder()
+                    .build()
+                    .unwrap(),
+            )
+            .max_registered_regions(4)
+            .build()
+            .expect("valid huge config");
+        let (huge_driver, _wake2) = test_driver(&huge_config);
+        let (h_start, h_len) = huge_driver.send_copy_pool.backing_range();
+        assert_eq!(h_start % (2 << 20), 0, "2 MiB-aligned");
+        assert_eq!(h_len, (256usize * 16448).next_multiple_of(2 << 20));
+        let enabled = std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/enabled")
+            .unwrap_or_default();
+        let thp = enabled.contains("[always]") || enabled.contains("[madvise]");
+        let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+        let kib = crate::smaps::anon_huge_kib_in(&smaps, h_start, h_len);
+        if thp {
+            assert!(kib > 0, "THP {enabled} backs the pool with huge pages");
+        }
+        let huge_multi = crate::backend::uring::fixed_send::allowed().huge.multi;
+        assert_eq!(huge_driver.tls_zc_fixed_buf, huge_multi.then_some(4));
+        assert_eq!(
+            huge_driver.backend.fixed_buffers().iovecs().len(),
+            if huge_multi { 5 } else { 4 }
+        );
+    }
+
+    /// With `tls_send_zc_registered`, a coalesced TLS run names the send
+    /// pool's fixed buffer (`SendMsgZcFixed`), increments `TLS_SEND_ZC_FIXED`
+    /// without incrementing `SEND_FIXED_BUFFER`, resends a short send over
+    /// small socket buffers still naming the pool, decrypts in order, and
+    /// returns every slot after `F_NOTIF`.
+    #[cfg(uring_engine_only)]
+    #[test]
+    fn tls_zc_registered_run_names_send_pool_and_resends_short_fixed() {
+        use crate::backend::uring::sqe::Op;
+        use std::os::fd::FromRawFd;
+
+        let _ = crate::backend::uring::fixed_send::probe_once();
+        let config = ConfigBuilder::new()
+            .workers(1)
+            .pin_to_core(false)
+            .max_connections(16)
+            .send_pool(32, 16448)
+            .tls_send_zc_threshold(1)
+            .tls_send_zc_registered(true)
+            .tls_client(
+                ringline_tls_config::TlsClientConfig::builder()
+                    .build()
+                    .unwrap(),
+            )
+            .max_registered_regions(4)
+            .build()
+            .expect("valid config");
+        let (mut driver, _wake) = test_driver(&config);
+        let Some(buf) = driver.tls_zc_fixed_buf else {
+            eprintln!("skipped: probe did not pass a fixed SENDMSG_ZC from base pages");
+            return;
+        };
+
+        // Build a loopback pair with small socket buffers so the send goes
+        // short while the peer does not read.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let small: libc::c_int = 4096;
+        // SAFETY: plain socket calls on descriptors this test owns.
+        let mut client = unsafe {
+            let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+            assert!(fd >= 0, "socket");
+            let len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                (&small as *const libc::c_int).cast(),
+                len,
+            );
+            let mut sa: libc::sockaddr_in = std::mem::zeroed();
+            sa.sin_family = libc::AF_INET as libc::sa_family_t;
+            sa.sin_port = port.to_be();
+            sa.sin_addr.s_addr = u32::from_ne_bytes([127, 0, 0, 1]);
+            let rc = libc::connect(
+                fd,
+                (&sa as *const libc::sockaddr_in).cast(),
+                std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+            );
+            assert_eq!(rc, 0, "connect: {}", io::Error::last_os_error());
+            std::net::TcpStream::from_raw_fd(fd)
+        };
+        let (server, _) = listener.accept().expect("accept");
+        // SAFETY: setting SO_SNDBUF on the accepted socket we own.
+        unsafe {
+            let len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            libc::setsockopt(
+                server.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUF,
+                (&small as *const libc::c_int).cast(),
+                len,
+            );
+        }
+
+        let conn_index = driver.connections.allocate().expect("free conn slot");
+        driver
+            .attach_recv_stream(conn_index, server.into(), true)
+            .expect("attach");
+        driver.accumulators.reset(conn_index);
+        if let Some(cs) = driver.connections.get_mut(conn_index) {
+            cs.lifecycle = Lifecycle::Open;
+            cs.established = true;
+        }
+        let conn = token(&driver, conn_index);
+        let (tls_server, mut peer) = handshaked_tls_pair();
+        let mut table = crate::tls::TlsTable::with_listener_configs(
+            config.max_connections,
+            None,
+            None,
+            Vec::new(),
+        );
+        table.insert_for_test(conn_index, tls_server);
+        driver.tls_table = Some(table);
+
+        let free_before = driver.send_copy_pool.free_count();
+        let tls_fixed_before = crate::metrics::RING
+            .value(crate::metrics::ring::TLS_SEND_ZC_FIXED)
+            .unwrap_or(0);
+        let user_fixed_before = crate::metrics::RING
+            .value(crate::metrics::ring::SEND_FIXED_BUFFER)
+            .unwrap_or(0);
+
+        let ids = bounded_ids(2);
+        let p1 = vec![b'm'; TLS_ZC_PLAINTEXT];
+        let p2 = vec![b'n'; TLS_ZC_PLAINTEXT];
+        driver
+            .make_ctx()
+            .send_bounded(conn, &p1, ids[0])
+            .expect("send 1");
+        driver
+            .make_ctx()
+            .send_bounded(conn, &p2, ids[1])
+            .expect("send 2");
+
+        driver.backend.clear_last_pushed_op();
+        driver.submit_dirty_sends();
+        assert!(
+            matches!(
+                driver.backend.last_pushed_op(),
+                Some(Op::SendMsgZcFixed { buf_index, .. }) if buf_index == buf
+            ),
+            "expected SendMsgZcFixed({buf}), got {:?}",
+            driver.backend.last_pushed_op()
+        );
+        assert!(
+            crate::metrics::RING
+                .value(crate::metrics::ring::TLS_SEND_ZC_FIXED)
+                .unwrap_or(0)
+                > tls_fixed_before
+        );
+        assert_eq!(
+            crate::metrics::RING
+                .value(crate::metrics::ring::SEND_FIXED_BUFFER)
+                .unwrap_or(0),
+            user_fixed_before,
+            "send-pool fixed runs must not count as SEND_FIXED_BUFFER"
+        );
+
+        // Pump briefly while the peer is not reading so the run stalls short.
+        let _ = pump_sends(&mut driver, Duration::from_millis(20));
+        // Now drain the peer while pumping; every retry must keep using
+        // `SendMsgZcFixed { buf_index: buf }`.
+        client.set_nonblocking(true).expect("nonblocking");
+        let mut wire = Vec::new();
+        let mut saw_retry_fixed = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while driver.sends_outstanding(conn_index as usize) || driver.send_slab.zc_slots() > 0 {
+            assert!(std::time::Instant::now() < deadline, "fixed send stalled");
+            try_read_nonblocking(&mut client, &mut wire);
+            driver.backend.clear_last_pushed_op();
+            let failed = pump_sends(&mut driver, Duration::from_millis(10));
+            assert!(failed.is_empty(), "send failed: {failed:?}");
+            if let Some(op) = driver.backend.last_pushed_op() {
+                assert!(
+                    matches!(op, Op::SendMsgZcFixed { buf_index, .. } if buf_index == buf),
+                    "retry must keep naming send pool {buf}, got {op:?}"
+                );
+                saw_retry_fixed = true;
+            }
+        }
+        try_read_nonblocking(&mut client, &mut wire);
+        assert!(
+            saw_retry_fixed,
+            "small buffers must force at least one retry"
+        );
+
+        let mut expected = p1;
+        expected.extend_from_slice(&p2);
+        assert_eq!(peer.decrypt(&wire).as_deref(), Ok(expected.as_slice()));
+        assert_eq!(driver.send_copy_pool.free_count(), free_before);
+        assert_eq!(driver.send_slab.zc_slots(), 0);
+        let completions = take_completions(&mut driver);
+        assert_eq!(completions.len(), 2);
+        assert_eq!(completions[0].0, ids[0]);
+        assert_eq!(*completions[0].1.as_ref().unwrap(), TLS_ZC_PLAINTEXT as u32);
+        assert_eq!(completions[1].0, ids[1]);
+        assert_eq!(*completions[1].1.as_ref().unwrap(), TLS_ZC_PLAINTEXT as u32);
     }
 }

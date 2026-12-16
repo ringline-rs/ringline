@@ -1050,30 +1050,69 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         // The feed's plaintext is recorded as the growth of `recv_buffered`,
         // before `apply_tls_recv_result` moves any of it to a forward.
         let buffered_before_feed = self.driver.arrival_feed_start(conn_index);
-        let Some(tls_table) = self.driver.tls_table.as_mut() else {
-            return;
+        #[cfg(not(uring_engine_only))]
+        let tls_result = {
+            let Some(tls_table) = self.driver.tls_table.as_mut() else {
+                return;
+            };
+            // SAFETY: the receive came from `tls_recv_arm` for this connection,
+            // and the backend wrote `received` bytes at its target, within the
+            // length it was armed with.
+            let mut out = std::mem::take(&mut self.driver.tls_out);
+            let tls_result = unsafe {
+                crate::tls::backend_mio::feed_tls_received_mio(
+                    tls_table,
+                    &mut self.driver.accumulators,
+                    &mut out,
+                    conn_index,
+                    buf,
+                    received,
+                )
+            };
+            self.driver
+                .arrival_feed_end(conn_index, buffered_before_feed);
+            // Handshake output and alerts go out behind what is queued.
+            for bytes in out.drain(..) {
+                self.driver.queue_send(idx, PendingSend::plain(bytes));
+            }
+            self.driver.tls_out = out;
+            tls_result
         };
-        // SAFETY: the receive came from `tls_recv_arm` for this connection,
-        // and the backend wrote `received` bytes at its target, within the
-        // length it was armed with.
-        let mut out = std::mem::take(&mut self.driver.tls_out);
-        let tls_result = unsafe {
-            crate::tls::backend_mio::feed_tls_received_mio(
-                tls_table,
-                &mut self.driver.accumulators,
-                &mut out,
-                conn_index,
-                buf,
-                received,
-            )
+        #[cfg(uring_engine_only)]
+        let tls_result = {
+            let hold = self.driver.sealed_waiting(conn_index);
+            let Some(tls_table) = self.driver.tls_table.as_mut() else {
+                return;
+            };
+            let mut out = crate::tls::backend_portable_uring::TlsOutput {
+                chunks: &mut self.driver.tls_out_scratch,
+                held: &mut self.driver.tls_held_scratch,
+                hold,
+            };
+            // SAFETY: the receive came from `tls_recv_arm` for this connection,
+            // and the backend wrote `received` bytes at its target, within the
+            // length it was armed with.
+            let mut tls_result = unsafe {
+                crate::tls::backend_portable_uring::feed_tls_received(
+                    tls_table,
+                    &mut self.driver.accumulators,
+                    &mut self.driver.send_copy_pool,
+                    conn_index,
+                    generation,
+                    buf,
+                    received,
+                    &mut out,
+                )
+            };
+            self.driver
+                .arrival_feed_end(conn_index, buffered_before_feed);
+            if !self.place_tls_output(conn_index) {
+                tls_result = crate::tls::TlsRecvResult::Error(io::Error::other(
+                    "TLS output waiting for send-pool slots is over its limit",
+                ));
+            }
+            tls_result
         };
-        self.driver
-            .arrival_feed_end(conn_index, buffered_before_feed);
-        // Handshake output and alerts go out behind what is queued.
-        for bytes in out.drain(..) {
-            self.driver.queue_send(idx, PendingSend::plain(bytes));
-        }
-        self.driver.tls_out = out;
         self.apply_tls_recv_result(conn_index, tls_result);
         if !self.is_live(conn_index, generation) {
             return;
@@ -1087,6 +1126,34 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         } else {
             self.driver.queue_recv_idle(conn_index);
         }
+    }
+
+    /// Queue TLS output placed in `tls_out_scratch` as pool-backed sends, and
+    /// hold any `tls_held_scratch` bytes behind a sealed ticket in the
+    /// admission queue immediately (`sync_sealed`). Returns `false` if
+    /// `hold_sealed` refuses the held bytes.
+    #[cfg(uring_engine_only)]
+    fn place_tls_output(&mut self, conn_index: u32) -> bool {
+        let idx = conn_index as usize;
+        if !self.driver.tls_out_scratch.is_empty() {
+            let mut chunks = std::mem::take(&mut self.driver.tls_out_scratch);
+            for chunk in chunks.drain(..) {
+                self.driver.queue_send(
+                    idx,
+                    PendingSend::pool_slot(chunk.slot, chunk.ptr, chunk.len as usize, None),
+                );
+            }
+            self.driver.tls_out_scratch = chunks;
+        }
+        if self.driver.tls_held_scratch.is_empty() {
+            return true;
+        }
+        let held = std::mem::take(&mut self.driver.tls_held_scratch);
+        let ok = self.driver.hold_sealed(conn_index, &held, false, true);
+        self.driver.tls_held_scratch = held;
+        self.driver.tls_held_scratch.clear();
+        self.driver.sync_sealed(&mut self.executor);
+        ok
     }
 
     /// A TLS connection's `Recv` returned 0: the peer's FIN. A FIN without
@@ -1270,14 +1337,50 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         // TLS client path: queue the ClientHello and arm the receive for
         // the server's flight; the connect waiter is woken when the
         // handshake completes (`apply_tls_recv_result`).
-        if tls && let Some(ref mut tls_table) = self.driver.tls_table {
-            let mut out = std::mem::take(&mut self.driver.tls_out);
-            crate::tls::backend_mio::flush_tls_output_mio_queued(tls_table, &mut out, conn_index);
-            for bytes in out.drain(..) {
-                self.driver.queue_send(idx, PendingSend::plain(bytes));
-            }
-            self.driver.tls_out = out;
+        if tls && self.driver.tls_table.is_some() {
             let generation = self.driver.connections.generation(conn_index);
+            #[cfg(not(uring_engine_only))]
+            if let Some(ref mut tls_table) = self.driver.tls_table {
+                let mut out = std::mem::take(&mut self.driver.tls_out);
+                crate::tls::backend_mio::flush_tls_output_mio_queued(
+                    tls_table, &mut out, conn_index,
+                );
+                for bytes in out.drain(..) {
+                    self.driver.queue_send(idx, PendingSend::plain(bytes));
+                }
+                self.driver.tls_out = out;
+            }
+            #[cfg(uring_engine_only)]
+            {
+                let hold = self.driver.sealed_waiting(conn_index);
+                let flushed = if let Some(ref mut tls_table) = self.driver.tls_table {
+                    let mut out = crate::tls::backend_portable_uring::TlsOutput {
+                        chunks: &mut self.driver.tls_out_scratch,
+                        held: &mut self.driver.tls_held_scratch,
+                        hold,
+                    };
+                    crate::tls::backend_portable_uring::flush_tls_output(
+                        tls_table,
+                        &mut self.driver.send_copy_pool,
+                        conn_index,
+                        generation,
+                        &mut out,
+                    )
+                } else {
+                    true
+                };
+                let placed = self.place_tls_output(conn_index);
+                if !flushed || !placed {
+                    let err = if !placed {
+                        io::Error::other("TLS output waiting for send-pool slots is over its limit")
+                    } else {
+                        io::Error::other("TLS handshake output failed")
+                    };
+                    self.executor.wake_connect(conn_index, Err(err));
+                    self.driver.close_connection(conn_index);
+                    return;
+                }
+            }
             let driver = &mut self.driver;
             driver
                 .handshake_deadlines
@@ -1769,6 +1872,8 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 && !deadline_passed
                 && self.driver.queue_close_notify(conn_index)
             {
+                #[cfg(uring_engine_only)]
+                self.driver.sync_sealed(&mut self.executor);
                 // A bounded send that began waiting for send-pool capacity
                 // after `close()` would be refused behind the alert: fail
                 // it now, so it does not hold the head of the worker's
@@ -1782,6 +1887,29 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 );
                 i += 1;
                 continue;
+            }
+            #[cfg(uring_engine_only)]
+            {
+                if !outstanding
+                    && !aborted
+                    && !deadline_passed
+                    && self.driver.place_sealed_at_close(conn_index)
+                {
+                    self.driver.sync_sealed(&mut self.executor);
+                    let generation = self.driver.connections.generation(conn_index);
+                    self.executor.fail_waiting_bounded_sends(
+                        conn_index,
+                        generation,
+                        io::ErrorKind::NotConnected,
+                        "connection is closing",
+                    );
+                    i += 1;
+                    continue;
+                }
+                if aborted || deadline_passed {
+                    self.driver.drop_sealed(conn_index);
+                }
+                self.driver.sync_sealed(&mut self.executor);
             }
             self.driver.pending_closes.swap_remove(i);
 
@@ -1837,11 +1965,60 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// queue asks for a scan (`Executor::send_scan_due`): a waiter can become
     /// able to pass the head without any permit coming back.
     fn wake_capacity_if_released(&mut self) {
-        if self.driver.capacity_released || self.executor.send_scan_due() {
-            self.driver.capacity_released = false;
+        #[cfg(uring_engine_only)]
+        self.driver.sync_sealed(&mut self.executor);
+        if !(self.driver.capacity_released || self.executor.send_scan_due()) {
+            return;
+        }
+        self.driver.capacity_released = false;
+        #[cfg(not(uring_engine_only))]
+        {
             let driver = &self.driver;
             self.executor
                 .wake_send_capacity_in(&driver.send_copy_pool, |conn| driver.send_idle(conn));
+        }
+        #[cfg(uring_engine_only)]
+        {
+            let mut serve = Vec::new();
+            loop {
+                let driver = &self.driver;
+                self.executor
+                    .wake_send_capacity_in(&driver.send_copy_pool, |conn| driver.send_idle(conn));
+                self.executor.take_sealed_serve(&mut serve);
+                if serve.is_empty() {
+                    return;
+                }
+                let mut head_served = false;
+                for ticket in serve.drain(..) {
+                    let Some(conn_index) = self.executor.sealed_ticket_conn(ticket) else {
+                        continue;
+                    };
+                    let was_head = self.executor.is_send_head(ticket);
+                    let passing = !was_head
+                        && matches!(
+                            self.executor.send_admission_order(),
+                            crate::SendAdmissionOrder::Budget { .. }
+                        );
+                    if passing {
+                        self.driver.send_copy_pool.begin_passing();
+                    }
+                    let served = self.driver.serve_sealed(conn_index);
+                    if passing {
+                        self.driver.send_copy_pool.end_passing();
+                    }
+                    if served {
+                        if passing {
+                            self.executor.mark_sealed_ticket_passed(ticket);
+                        } else {
+                            self.executor.remove_sealed_ticket(ticket);
+                        }
+                        head_served |= was_head;
+                    }
+                }
+                if !head_served {
+                    return;
+                }
+            }
         }
     }
 

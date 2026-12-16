@@ -45,8 +45,10 @@ use crate::accumulator::AccumulatorTable;
 // Each driver's TLS entry points, called only by that driver
 // (`backend/portable`, `backend/uring`), each with its half of the buffered
 // engine as a child module. Shared code calls neither.
-#[cfg(not(has_io_uring))]
+#[cfg(all(not(has_io_uring), not(uring_engine_only)))]
 pub(crate) mod backend_mio;
+#[cfg(uring_engine_only)]
+pub(crate) mod backend_portable_uring;
 #[cfg(has_io_uring)]
 pub(crate) mod backend_uring;
 pub(crate) mod buffered;
@@ -479,11 +481,11 @@ pub struct TlsTable {
     client_config: Option<Arc<ringline_tls::ClientConfig>>,
     /// Single shared ciphertext scratch buffer (one per worker thread).
     /// Only used synchronously — we process one connection at a time.
-    /// Only the portable driver uses it (`backend_mio::borrow_conn_and_buf`);
-    /// the io_uring driver writes ciphertext directly into pool slots
-    /// (`backend_uring::encrypt_to_sends`), and its table's buffer is never
-    /// allocated.
-    #[cfg_attr(has_io_uring, allow(dead_code))]
+    /// Only the portable driver outside `uring_engine_only` uses it
+    /// (`backend_mio::borrow_conn_and_buf`); the io_uring driver and
+    /// `uring_engine_only` write ciphertext directly into pool slots, and
+    /// their table's buffer is never allocated.
+    #[cfg_attr(any(has_io_uring, uring_engine_only), allow(dead_code))]
     write_buf: Vec<u8>,
     /// Free buffers for direct receives on the buffered engine, which reads
     /// ciphertext from a slice rather than receiving into its own buffer.

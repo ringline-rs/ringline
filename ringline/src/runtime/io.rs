@@ -3102,8 +3102,11 @@ impl SendHalf {
 
     /// The send-pool slots this connection holds now: slots holding its
     /// data or TLS records that are not yet released, and slots reserved for
-    /// its sends and not yet filled. On mio the pool holds no data: a bounded
-    /// send's reserved slots count, and plain sends take no slot. After the
+    /// its sends and not yet filled. On mio outside a
+    /// `--cfg ringline_uring_backend` build, the pool holds no data: a bounded
+    /// send's reserved slots count, and plain sends take no slot. In a
+    /// `--cfg ringline_uring_backend` build, TLS records and plaintext
+    /// `send_parts` copy parts also hold slots. After the
     /// connection closes, the count covers its sends still in flight until
     /// the next connection on its index takes a slot, and is zero from then
     /// on. A diagnostic for measuring the pool, not a stable interface.

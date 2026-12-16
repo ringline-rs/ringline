@@ -63,13 +63,15 @@ pub(crate) fn new_backend(
 }
 
 /// Create one worker's backend, with the ring sized and flagged from
-/// `config`.
+/// `config`, optionally registering the worker's send pool in the slot past
+/// `max_registered_regions`.
 #[cfg(uring_engine_only)]
-pub(crate) fn new_backend(
+pub(crate) fn new_backend_with_send_pool(
     config: &crate::config::Config,
     limits: &crate::backend::completion_backend::Limits,
+    send_pool_region: Option<&crate::buffer::fixed::MemoryRegion>,
 ) -> std::io::Result<PortableBackend> {
-    PortableBackend::for_worker(config, limits)
+    PortableBackend::for_worker_with_send_pool(config, limits, send_pool_region)
 }
 
 /// Create one worker's backend, with `Config::registered_regions`
