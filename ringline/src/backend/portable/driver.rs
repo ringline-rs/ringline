@@ -6566,6 +6566,7 @@ pub(crate) mod tests {
                 .pin_to_core(false)
                 .max_connections(16)
                 .send_pool(32, 16448)
+                .send_slab_slots(8)
                 .tls_send_zc_threshold(1)
                 .zero_copy_hold_cap(1)
                 .build()
