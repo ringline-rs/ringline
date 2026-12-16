@@ -6384,7 +6384,7 @@ pub(crate) mod tests {
         let (server, peer) = handshaked_tls_pair();
         if driver.tls_table.is_none() {
             driver.tls_table = Some(crate::tls::TlsTable::with_listener_configs(
-                driver.connections.capacity(),
+                driver.send_queues.len(),
                 None,
                 None,
                 Vec::new(),
