@@ -1484,8 +1484,9 @@ impl ConfigBuilder {
     /// fill it (17 with the defaults). After that, a guarded send on any
     /// connection is refused because the slab is full. `usize::MAX` turns the
     /// cap off. A TLS run at the cap is sent with a copying `sendmsg`
-    /// ([`tls_send_zc_threshold`](Self::tls_send_zc_threshold)). On mio,
-    /// which has no send slab, the cap has no effect.
+    /// ([`tls_send_zc_threshold`](Self::tls_send_zc_threshold)). On mio outside a
+    /// `--cfg ringline_uring_backend` build, which has no send slab, the cap
+    /// has no effect.
     ///
     /// Default: 16.
     pub fn zero_copy_hold_cap(mut self, cap: usize) -> Self {
@@ -1495,14 +1496,16 @@ impl ConfigBuilder {
 
     /// Set the number and size of copy-send pool slots.
     ///
-    /// On io_uring, every copy send takes slots from the pool. On mio, a send
-    /// takes no slot: `send` and `send_parts` queue a `Vec`, and the pool
-    /// bounds only the admission of
+    /// On io_uring, every copy send takes slots from the pool. On mio outside a
+    /// `--cfg ringline_uring_backend` build, a send takes no slot: `send` and
+    /// `send_parts` queue a `Vec`, and the pool bounds only the admission of
     /// [`send_admitted`](crate::SendHalf::send_admitted),
     /// [`send_backpressured`](crate::SendHalf::send_backpressured) and
     /// `submit_batch_admitted` sends, which reserve `ceil(len / slot_size)`
-    /// slots (on a TLS connection, enough for the ciphertext bound). On both
-    /// backends the slot size also caps one `ConnStream` `poll_write`.
+    /// slots (on a TLS connection, enough for the ciphertext bound); in a
+    /// `--cfg ringline_uring_backend` build, plaintext `send_parts` copy parts
+    /// also take a pool slot. On both backends the slot size also caps one
+    /// `ConnStream` `poll_write`.
     ///
     /// Default: 1024 slots of 16448 bytes. On io_uring, one slot is consumed
     /// per chunk of a copy send regardless of how few bytes that chunk holds,
@@ -1540,8 +1543,8 @@ impl ConfigBuilder {
 
     /// Set the zero-copy guard send threshold in bytes (0 = always zero-copy).
     ///
-    /// Applies only to the io_uring driver (the default Linux build). On mio,
-    /// and in a `--cfg ringline_uring_backend` build, every guard is copied,
+    /// Applies on the io_uring driver and in a `--cfg ringline_uring_backend`
+    /// build. On mio outside `ringline_uring_backend`, every guard is copied,
     /// so this has no effect.
     pub fn send_zc_threshold(mut self, bytes: u32) -> Self {
         self.config.send_zc_threshold = bytes;
@@ -1721,9 +1724,9 @@ impl ConfigBuilder {
 
     /// Set the number of scatter-gather send slab slots.
     ///
-    /// Applies only to the io_uring driver (the default Linux build). mio, and
-    /// the portable driver in a `--cfg ringline_uring_backend` build, have no
-    /// send slab: the value is validated and otherwise unused there.
+    /// Applies on the io_uring driver and in a `--cfg ringline_uring_backend`
+    /// build. On mio outside `ringline_uring_backend`, there is no send slab:
+    /// the value is validated and otherwise unused there.
     pub fn send_slab_slots(mut self, n: u16) -> Self {
         self.config.send_slab_slots = n;
         self

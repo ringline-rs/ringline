@@ -3049,15 +3049,17 @@ impl SendHalf {
     /// `.copy(data)` and `.guard(guard)` and ends with `.submit()`.
     /// [`submit_batch`](AsyncSendBuilder::submit_batch) takes pre-classified
     /// `SendPart`s. Both return a [`SendCompletion`]; dropping it does not
-    /// cancel the send. On the mio backend every part is copied: the parts are
+    /// cancel the send. On the mio backend outside a
+    /// `--cfg ringline_uring_backend` build every part is copied: the parts are
     /// gathered into one buffer, which is copied again into the connection's
-    /// queue (two copies). On mio the number of parts and guards has no
-    /// limit. A batch whose parts carry no bytes is rejected with
-    /// `InvalidInput`.
-    /// On an io_uring plaintext connection the copy parts of one batch are
+    /// queue (two copies), and the number of parts and guards has no limit. A
+    /// batch whose parts carry no bytes is rejected with `InvalidInput`.
+    /// On an io_uring plaintext connection (including
+    /// `--cfg ringline_uring_backend`) the copy parts of one batch are
     /// gathered into one send-pool slot, so together they must fit the
     /// `slot_size` given to [`ConfigBuilder::send_pool`](crate::ConfigBuilder::send_pool);
-    /// a wider batch is rejected with `InvalidInput`. On io_uring, `build`,
+    /// a wider batch is rejected with `InvalidInput`. On io_uring (including
+    /// `--cfg ringline_uring_backend`), `build`,
     /// `submit_batch` and a plaintext `submit_batch_admitted` take up to 32
     /// parts and 8 guards; more is `InvalidInput`. A TLS
     /// `submit_batch_admitted` batch is gathered into one buffer and has no
@@ -3089,7 +3091,8 @@ impl SendHalf {
     /// (`submit_batch`, `build`) checks this first and sends the
     /// bytes as a copy instead. False on a TLS connection, whose guarded sends
     /// are copied and are not refused at the cap, on a closed connection, and
-    /// on mio, which has no send slab.
+    /// on mio outside a `--cfg ringline_uring_backend` build, which has no
+    /// send slab.
     ///
     /// With no worker running on the calling thread (a `Drop` that runs when a
     /// worker drops its tasks at exit), it returns `false`.

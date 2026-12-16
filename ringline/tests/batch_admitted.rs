@@ -66,9 +66,9 @@ static FILLED: AtomicUsize = AtomicUsize::new(0);
 /// Set by the waiting scenario once its batch is pending.
 static WAITING: AtomicBool = AtomicBool::new(false);
 /// The registered region (base address, id) for the region scenario.
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 static REGION: OnceLock<(usize, RegionId)> = OnceLock::new();
-#[cfg(not(has_io_uring))]
+#[cfg(not(any(has_io_uring, uring_engine_only)))]
 #[allow(dead_code)]
 static REGION: OnceLock<(usize, RegionId)> = OnceLock::new();
 
@@ -82,21 +82,21 @@ const EMPTY: u8 = b'e';
 const ABORTED: u8 = b'a';
 const SHUT: u8 = b's';
 const TOO_LARGE: u8 = b'l';
-#[cfg_attr(not(has_io_uring), allow(dead_code))]
+#[cfg_attr(not(any(has_io_uring, uring_engine_only)), allow(dead_code))]
 const COPY_OVER_SLOT: u8 = b'c';
-#[cfg_attr(not(has_io_uring), allow(dead_code))]
+#[cfg_attr(not(any(has_io_uring, uring_engine_only)), allow(dead_code))]
 const TOO_MANY_PARTS: u8 = b'p';
-#[cfg_attr(not(has_io_uring), allow(dead_code))]
+#[cfg_attr(not(any(has_io_uring, uring_engine_only)), allow(dead_code))]
 const TOO_MANY_GUARDS: u8 = b'g';
-#[cfg_attr(not(has_io_uring), allow(dead_code))]
+#[cfg_attr(not(any(has_io_uring, uring_engine_only)), allow(dead_code))]
 const OUT_OF_REGION: u8 = b'r';
-#[cfg_attr(not(has_io_uring), allow(dead_code))]
+#[cfg_attr(not(any(has_io_uring, uring_engine_only)), allow(dead_code))]
 const SLAB_FULL: u8 = b'f';
-#[cfg_attr(not(has_io_uring), allow(dead_code))]
+#[cfg_attr(not(any(has_io_uring, uring_engine_only)), allow(dead_code))]
 const OVER_CAP: u8 = b'h';
-#[cfg_attr(not(has_io_uring), allow(dead_code))]
+#[cfg_attr(not(any(has_io_uring, uring_engine_only)), allow(dead_code))]
 const OVER_CAP_PLAIN: u8 = b'H';
-#[cfg_attr(not(has_io_uring), allow(dead_code))]
+#[cfg_attr(not(any(has_io_uring, uring_engine_only)), allow(dead_code))]
 const OVER_CAP_SMALL: u8 = b'm';
 const WAITS: u8 = b'w';
 const TIMED_OUT: u8 = b't';
@@ -147,13 +147,13 @@ async fn poll_once<F: Future + Unpin>(f: &mut F) -> Poll<F::Output> {
 /// More than the socket buffers take, on a connection whose peer does not
 /// read: a zero-copy guard on io_uring, 16 MiB of plain sends (which take no
 /// pool slot) on mio.
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 fn fill_socket(conn: &mut Connection) {
     let big = vec![SendPart::Guard(guard(8 << 20))];
     conn.send_parts().submit_batch(big).expect("fill accepted");
 }
 
-#[cfg(not(has_io_uring))]
+#[cfg(not(any(has_io_uring, uring_engine_only)))]
 fn fill_socket(conn: &mut Connection) {
     for _ in 0..256 {
         conn.send(&[1; 1 << 16]).expect("queued");
@@ -204,12 +204,12 @@ type SendError = Option<(io::ErrorKind, String)>;
 
 /// `zero_copy_capped` on the over-cap scenario's connection once it holds its
 /// three entries.
-#[cfg_attr(not(has_io_uring), allow(dead_code))]
+#[cfg_attr(not(any(has_io_uring, uring_engine_only)), allow(dead_code))]
 static OVER_CAP_CAPPED: Mutex<Option<bool>> = Mutex::new(None);
 
 /// The outcomes of the over-cap scenario's sends that are not a
 /// `submit_batch_admitted`.
-#[cfg_attr(not(has_io_uring), allow(dead_code))]
+#[cfg_attr(not(any(has_io_uring, uring_engine_only)), allow(dead_code))]
 static OVER_CAP_ERRORS: Mutex<Vec<(u8, SendError)>> = Mutex::new(Vec::new());
 
 /// Three zero-copy batches larger than the socket takes, to a client that
@@ -218,7 +218,7 @@ static OVER_CAP_ERRORS: Mutex<Vec<(u8, SendError)>> = Mutex::new(Vec::new());
 /// (recorded as `OVER_CAP`) and `submit_batch` (`OVER_CAP_PLAIN`). Last, a
 /// `submit_batch` below `send_zc_threshold`, which is gathered into one pool
 /// slot (`OVER_CAP_SMALL`).
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 async fn over_cap(conn: &mut Connection) {
     let mut held = Vec::new();
     for _ in 0..3 {
@@ -259,7 +259,7 @@ async fn over_cap(conn: &mut Connection) {
     conn.abort();
 }
 
-#[cfg(not(has_io_uring))]
+#[cfg(not(any(has_io_uring, uring_engine_only)))]
 async fn over_cap(_conn: &mut Connection) {}
 
 /// The batch the waiting scenario sends once admitted.
@@ -629,7 +629,7 @@ fn a_batch_after_shutdown_write_is_refused_with_its_parts() {
 /// On mio the whole batch is copied, so a batch longer than the pool can
 /// never be admitted. On io_uring a plaintext batch's guards take no pool
 /// slot, so the same batch is sent.
-#[cfg(not(has_io_uring))]
+#[cfg(not(any(has_io_uring, uring_engine_only)))]
 #[test]
 fn a_batch_longer_than_the_pool_is_refused_with_its_parts() {
     let _serial = serial();
@@ -642,7 +642,7 @@ fn a_batch_longer_than_the_pool_is_refused_with_its_parts() {
     );
 }
 
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 #[test]
 fn copy_parts_over_one_slot_are_refused_with_their_parts() {
     let _serial = serial();
@@ -655,7 +655,7 @@ fn copy_parts_over_one_slot_are_refused_with_their_parts() {
     );
 }
 
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 #[test]
 fn more_than_32_parts_are_refused_with_their_parts() {
     let _serial = serial();
@@ -668,7 +668,7 @@ fn more_than_32_parts_are_refused_with_their_parts() {
     );
 }
 
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 #[test]
 fn more_than_8_guards_are_refused_with_their_parts() {
     let _serial = serial();
@@ -681,7 +681,7 @@ fn more_than_8_guards_are_refused_with_their_parts() {
     );
 }
 
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 #[test]
 fn a_guard_outside_its_region_is_refused_with_its_parts() {
     use ringline::MemoryRegion;
@@ -727,7 +727,7 @@ fn a_guard_outside_its_region_is_refused_with_its_parts() {
 /// With one slab entry, held by a zero-copy send the client does not read, a
 /// waiting batch with a guard is admitted for its slot and refused for the
 /// slab.
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 #[test]
 fn a_full_slab_refuses_a_batch_with_its_parts() {
     let _serial = serial();
@@ -738,7 +738,7 @@ fn a_full_slab_refuses_a_batch_with_its_parts() {
 /// Runs the over-cap scenario with a four-entry slab and `cap`, and returns
 /// the admitted batch's outcome and the plain batch's and the gathered
 /// batch's errors.
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 fn run_over_cap(cap: usize) -> (Outcome, SendError, SendError) {
     OVER_CAP_ERRORS.lock().unwrap().clear();
     *OVER_CAP_CAPPED.lock().unwrap() = None;
@@ -764,7 +764,7 @@ fn run_over_cap(cap: usize) -> (Outcome, SendError, SendError) {
 /// although an entry is free: `submit_batch_admitted` returns its parts with
 /// `WouldBlock`, and `submit_batch` fails with `Other`. A batch
 /// small enough to be gathered into one pool slot takes no entry and is sent.
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 #[test]
 fn a_connection_at_the_zero_copy_cap_is_refused_with_a_free_entry() {
     let _serial = serial();
@@ -783,7 +783,7 @@ fn a_connection_at_the_zero_copy_cap_is_refused_with_a_free_entry() {
 /// The same connection with `zero_copy_hold_cap` 4: the batch takes the free
 /// entry. The connection then holds four, so the plain batch after it is
 /// refused at the cap.
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 #[test]
 fn a_connection_below_the_zero_copy_cap_takes_the_free_entry() {
     let _serial = serial();

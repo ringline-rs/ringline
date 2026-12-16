@@ -3,7 +3,7 @@
 //! connection with an RST after about 1 s. A peer that reads in
 //! that time gets what the kernel had queued, and a FIN.
 
-#![cfg(all(target_os = "linux", has_io_uring))]
+#![cfg(all(target_os = "linux", any(has_io_uring, uring_engine_only)))]
 #![allow(clippy::manual_async_fn)]
 
 use std::future::Future;

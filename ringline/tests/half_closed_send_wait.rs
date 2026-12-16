@@ -405,7 +405,7 @@ fn tls_sends_to_half_closed_peers_hold_no_thread() {
 /// least 64 MiB, which CI's unlimited limit meets, it also checks that the send
 /// stayed zero-copy.
 #[test]
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 fn a_zero_copy_send_to_a_half_closed_peer_holds_no_thread() {
     use ringline::metrics::{POOL, pool};
     let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());

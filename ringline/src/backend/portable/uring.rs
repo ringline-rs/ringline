@@ -6,9 +6,10 @@
 //! is set up the same way: `SINGLE_ISSUER`, `DEFER_TASKRUN` and
 //! `COOP_TASKRUN` (or `SQPOLL`), and `TASKRUN_FLAG` under `defer_recv_arm`
 //! without SQPOLL (`engine/uring.rs`). Its core opcodes are in Linux 6.0 or
-//! earlier, below the 6.8 floor that launch checks; `SendFixed` and
-//! `SendVFixed` use `IORING_OP_SEND_ZC` (6.0) and `IORING_OP_SENDMSG_ZC` (6.1;
-//! `IORING_RECVSEND_FIXED_BUF` from 6.15), gated by the fixed-buffer send
+//! earlier, below the 6.8 floor that launch checks; `SendZc` uses
+//! `IORING_OP_SENDMSG_ZC` (6.1), and for a registered memory region
+//! `IORING_OP_SEND_ZC` (6.0) or `IORING_OP_SENDMSG_ZC` with
+//! `IORING_RECVSEND_FIXED_BUF` (6.15), gated by the fixed-buffer send
 //! probe (`backend/uring/fixed_send.rs`).
 //!
 //! Each registered descriptor gets a slot in the ring's fixed file table
@@ -21,17 +22,20 @@
 //!
 //! - `Recv`: `IORING_OP_RECV`, with `IORING_RECVSEND_POLL_FIRST` after a
 //!   receive that left a TCP socket empty (as the io_uring driver does).
-//! - `Send`, `SendV`, `SendFixed`, `SendVFixed`: `IORING_OP_SEND` or
-//!   `IORING_OP_SENDMSG` with `MSG_DONTWAIT`. On `SendFixed` and `SendVFixed`,
-//!   when `fixed_buffer_sends` is enabled, the socket is not `AF_UNIX`, and the
-//!   fixed-buffer send probe passed that send kind for the region's page type,
-//!   the first attempt submits `IORING_OP_SEND_ZC` (one slice) or
-//!   `IORING_OP_SENDMSG_ZC` (several slices) with `IORING_RECVSEND_FIXED_BUF`
-//!   naming the region's buffer slot; the backend holds the operation's final
-//!   completion until the kernel's `IORING_CQE_F_NOTIF` arrives so the driver
-//!   keeps the buffer alive meanwhile. Any short send or `-EAGAIN` posts a
-//!   progress completion, arms a `POLLOUT` poll and sends the remainder as a
-//!   plain `Send` or `SendMsg` when it fires, so the driver sees no short send
+//! - `Send`, `SendV`, `SendZc`: `IORING_OP_SEND` or `IORING_OP_SENDMSG` with
+//!   `MSG_DONTWAIT` for `Send`/`SendV`. `SendZc` on a non-`AF_UNIX` stream
+//!   submits `IORING_OP_SEND_ZC` (one slice) or `IORING_OP_SENDMSG_ZC`
+//!   (several slices) with `IORING_RECVSEND_FIXED_BUF` when `region` names a
+//!   registered buffer and the fixed-buffer send probe enabled that mode for
+//!   the region's page type, and unregistered `IORING_OP_SENDMSG_ZC`
+//!   otherwise; on `AF_UNIX` it uses plain `Send`/`SendMsg`, and on `-ENOMEM`
+//!   from a zero-copy send it counts `SEND_ZC_ENOMEM` and drains the rest
+//!   with plain `Send`s. When a `SendZc` finishes with kernel notifications
+//!   still pending, its operation completion carries `F_MORE` (freeing the
+//!   send side for the next send) and the backend posts a final `F_NOTIF`
+//!   completion once every kernel notification has landed. Any short send or
+//!   `-EAGAIN` posts a progress completion, arms a `POLLOUT` poll and sends
+//!   the remainder when it fires, so the driver sees no short send
 //!   (contract 4). After the peer's FIN a one-shot poll completes at once with
 //!   only `POLLRDHUP`; the wait then moves to a multishot poll, which reports
 //!   later edges. A send can have room while the socket does not poll writable,
@@ -79,7 +83,8 @@ use super::mio::{
     would_block,
 };
 use crate::backend::completion_backend::{
-    Caps, Completion, CompletionBackend, F_PROGRESS, F_WAITED, FdKind, Limits, Op, Wake,
+    Caps, Completion, CompletionBackend, F_MORE, F_NOTIF, F_PROGRESS, F_WAITED, FdKind, Limits, Op,
+    Wake,
 };
 use crate::backend::uring::abi::cqueue;
 use crate::backend::uring::engine::Engine;
@@ -97,12 +102,17 @@ const SEND_BACKSTOP_INTERVAL: Duration = Duration::from_secs(1);
 /// submission queue had no room for.
 const OVERFLOW_RETRY: Duration = Duration::from_millis(1);
 
+/// How long `drain` waits for a peer to acknowledge in-flight zero-copy sends
+/// cleanly before resetting the socket (`SO_LINGER { on, 0 }` + disconnect) so
+/// its kernel notifications land. Matches the io_uring driver's `ABORT_AFTER`.
+const ZC_ABORT_AFTER: Duration = Duration::from_secs(1);
+
 // The tag in bits 56..64 of an SQE's user_data. Bits 0..32 are the index in
 // `UringBackend::ops`, and bits 32..56 that entry's generation.
 /// The operation's own SQE (the receive, the send, the connect, the poll of a
 /// `Hangup` or `RecvFrom`, the file operation).
 const TAG_MAIN: u64 = 1;
-/// The `POLLOUT` poll of a `Send`, `SendV` or `Writable` waiting for room.
+/// The `POLLOUT` poll of a `Send`, `SendV`, `SendZc`, or `Writable` waiting for room.
 const TAG_ROOM: u64 = 2;
 /// The read of the wake eventfd.
 const TAG_WAKE: u64 = 3;
@@ -110,6 +120,24 @@ const TAG_WAKE: u64 = 3;
 const TAG_IGNORE: u64 = 4;
 
 const GEN_MASK: u32 = (1 << 24) - 1;
+
+/// Sentinel `OpEntry::slot` for an already-completed `Op::SendZc` detached from
+/// its descriptor slot by `Op::Close` while waiting for `F_NOTIF`.
+const DETACHED_SLOT: u32 = u32::MAX;
+
+/// Whether `e` is an already-completed zero-copy send whose only remaining
+/// kernel work is pending `F_NOTIF` completions.
+fn is_detachable_zc_send(e: &OpEntry) -> bool {
+    matches!(
+        &e.kind,
+        Kind::Send(st)
+            if st.op_done
+                && !st.sending
+                && st.notif_pending > 0
+                && e.room == Room::None
+                && e.sqes == st.notif_pending
+    )
+}
 
 fn encode(tag: u64, index: u32, generation: u32) -> u64 {
     (tag << 56) | (u64::from(generation & GEN_MASK) << 32) | u64::from(index)
@@ -159,11 +187,11 @@ enum Room {
     Multi,
 }
 
-/// A `Send` or `SendV` in progress. Boxed, so `msg` and `cur` stay put while
-/// a `SENDMSG` names them.
+/// A `Send`, `SendV`, or `SendZc` in progress. Boxed, so `msg` and `cur` stay
+/// put while a `SENDMSG` / `SENDMSG_ZC` names them.
 struct SendState {
     /// The operation's slices: one for a `Send`, a copy of the driver's
-    /// array for a `SendV`.
+    /// array for a `SendV` or `SendZc`.
     iov: Vec<libc::iovec>,
     /// Whether to send with `SENDMSG` (a `SendV`).
     vectored: bool,
@@ -184,18 +212,35 @@ struct SendState {
     waiting: bool,
     /// Listed in `UringBackend::backstop`.
     in_backstop: bool,
+    /// `Op::SendZc`: uses `SendMsgZc` (or `SendZcFixed`/`SendMsgZcFixed` on
+    /// the first attempt), falls back to plain `Send` on `-ENOMEM`, and
+    /// delivers `F_MORE` + `F_NOTIF` when kernel notifications are pending.
+    zero_copy: bool,
     /// Registered buffer index for the first attempt of a fixed-buffer send
     /// (`SendZcFixed` / `SendMsgZcFixed`); cleared once pushed, so a short
-    /// send's remainder or an `-EAGAIN` retry goes out as plain `Send`/`SendMsg`.
+    /// send's remainder or an `-EAGAIN` retry goes out unregistered (surviving
+    /// an unregister-while-in-flight).
     fixed_buf: Option<u16>,
-    /// A `SendZcFixed` or `SendMsgZcFixed` SQE is in flight and its first
-    /// completion has not arrived yet.
+    /// A `SendMsgZc` (or fixed-buffer ZC send) returned `-ENOMEM`: the rest of
+    /// this operation goes out as plain `Send`s (one slice at a time), which
+    /// pin no pages.
+    plain_send: bool,
+    /// The socket refuses zero-copy sends (`AF_UNIX`): use plain `Send` or
+    /// `SendMsg` throughout.
+    plain_msg: bool,
+    /// Byte length passed to the currently in-flight SQE, so a `plain_send`
+    /// that completes a whole slice advances to the next slice without marking
+    /// the socket full.
+    last_send_len: usize,
+    /// A `SendMsgZc`, `SendZcFixed` or `SendMsgZcFixed` SQE is in flight and
+    /// its main CQE has not arrived yet.
     zc_in_flight: bool,
     /// `IORING_CQE_F_NOTIF` completions awaited from zero-copy send SQEs of
-    /// this operation. The final completion waits until this reaches 0.
+    /// this operation.
     notif_pending: u32,
-    /// Terminal result held while `notif_pending > 0`.
-    done_result: Option<i32>,
+    /// The operation completion (with `F_MORE`) has been posted, and this
+    /// entry now waits only for `notif_pending` to reach 0 to post `F_NOTIF`.
+    op_done: bool,
 }
 
 enum Kind {
@@ -324,7 +369,8 @@ impl UringBackend {
         let mut caps = Caps::SEND_WAITED
             .union(Caps::FILE_OPS)
             .union(Caps::CANCEL)
-            .union(Caps::READ_CLOSED);
+            .union(Caps::READ_CLOSED)
+            .union(Caps::ZERO_COPY_SENDS);
         if config.defer_recv_arm {
             caps = caps.union(Caps::DEFER_RECV_ARM);
         }
@@ -602,13 +648,18 @@ impl UringBackend {
     }
 
     /// Move the ready completions to `out`. An operation stays counted in
-    /// flight until its final completion is collected, as on `MioBackend`; a
-    /// progress completion leaves it in flight (contract 4).
+    /// flight until its final completion is collected (for `SendZc` with
+    /// `F_MORE`, its `F_NOTIF` completion), as on `MioBackend`; progress
+    /// completions and `SendZc` operation completions carrying `F_MORE` leave
+    /// it in flight.
     fn collect(&mut self, out: &mut Vec<Completion>) {
+        // `UringBackend` never sets `F_MORE` on `Recv` (no `Caps::RECV_HINTS`),
+        // so `F_MORE` here appears only on a `SendZc` operation completion
+        // whose `F_NOTIF` completion is still owed.
         let ended = self
             .ready
             .iter()
-            .filter(|c| c.flags & F_PROGRESS == 0)
+            .filter(|c| c.flags & (F_PROGRESS | F_MORE) == 0)
             .count();
         self.in_flight -= ended;
         out.append(&mut self.ready);
@@ -627,7 +678,7 @@ impl UringBackend {
         let e = &mut self.ops[index as usize];
         debug_assert!(!e.finished);
         e.finished = true;
-        let (ud, slot) = (e.user_data, e.slot as usize);
+        let (ud, slot) = (e.user_data, e.slot);
         if e.room != Room::None {
             // A room poll still armed (a multishot one stays armed until
             // cancelled) would hold the descriptor's close.
@@ -639,12 +690,17 @@ impl UringBackend {
             result,
             flags,
         });
-        let ops = &mut self.slots[slot].ops;
-        if let Some(pos) = ops.iter().position(|&i| i == index) {
-            ops.swap_remove(pos);
+        if slot != DETACHED_SLOT {
+            let slot = slot as usize;
+            let ops = &mut self.slots[slot].ops;
+            if let Some(pos) = ops.iter().position(|&i| i == index) {
+                ops.swap_remove(pos);
+            }
+            self.maybe_free(index);
+            self.try_close(slot);
+        } else {
+            self.maybe_free(index);
         }
-        self.maybe_free(index);
-        self.try_close(slot);
     }
 
     fn maybe_free(&mut self, index: u32) {
@@ -655,20 +711,39 @@ impl UringBackend {
         }
     }
 
-    /// Complete a `Send`, `SendV`, `SendFixed` or `SendVFixed` once every
-    /// pending zero-copy notification has arrived, or store the terminal result
-    /// until the last notification lands.
-    fn finish_send(&mut self, index: u32, result: i32) {
+    /// Complete the send operation of `Send`, `SendV` or `SendZc`.
+    ///
+    /// When kernel zero-copy notifications are still pending
+    /// (`notif_pending > 0`), posts the operation completion with `F_MORE` now
+    /// so the driver can settle the send and submit the next one on the
+    /// socket, and holds the entry until `notif_pending` reaches 0 to post the
+    /// final `F_NOTIF` completion.
+    fn finish_send_op(&mut self, index: u32, result: i32) {
         let e = &mut self.ops[index as usize];
+        let (ud, room, generation) = (e.user_data, e.room, e.generation);
         let Kind::Send(st) = &mut e.kind else {
-            unreachable!("finish_send on a send")
+            unreachable!("finish_send_op on a send")
         };
-        let flags = if st.waited { F_WAITED } else { 0 };
+        if st.op_done {
+            return;
+        }
+        let waited = st.waited;
         if st.notif_pending == 0 {
+            let flags = if waited { F_WAITED } else { 0 };
             self.finish(index, result, flags);
-        } else if st.done_result.is_none() {
-            st.done_result = Some(result);
+        } else {
+            st.op_done = true;
             st.waiting = false;
+            if room != Room::None {
+                let target = encode(TAG_ROOM, index, generation);
+                self.push_cancel(target);
+            }
+            let flags = (if waited { F_WAITED } else { 0 }) | F_MORE;
+            self.ready.push(Completion {
+                user_data: ud,
+                result,
+                flags,
+            });
         }
     }
 
@@ -685,13 +760,11 @@ impl UringBackend {
     /// Whether operation `index`'s descriptor is closing or the backend is
     /// draining, so that it ends with `-ECANCELED` instead of continuing.
     fn ending(&self, index: u32) -> bool {
-        self.drained
-            || self.slots[self.ops[index as usize].slot as usize]
-                .close
-                .is_some()
+        let slot = self.ops[index as usize].slot;
+        self.drained || slot == DETACHED_SLOT || self.slots[slot as usize].close.is_some()
     }
 
-    /// Send the remainder of `Send`/`SendV`/`SendFixed`/`SendVFixed` `index`.
+    /// Send the remainder of `Send`/`SendV`/`SendZc` `index`.
     fn start_send(&mut self, index: u32) {
         let slot = self.ops[index as usize].slot as usize;
         let fd = self.sqe_fd(slot);
@@ -704,7 +777,8 @@ impl UringBackend {
         let op = if let Some(buf_index) = st.fixed_buf.take() {
             crate::metrics::RING.increment(crate::metrics::ring::SEND_FIXED_BUFFER);
             st.zc_in_flight = true;
-            if !st.vectored {
+            st.last_send_len = st.total;
+            if st.iov.len() == 1 {
                 let v = st.iov[0];
                 sqe::Op::SendZcFixed {
                     fd,
@@ -726,40 +800,56 @@ impl UringBackend {
                     buf_index,
                 }
             }
+        } else if st.plain_send {
+            let Some((ptr, len)) = first_unsent_slice(&st.iov, st.progress) else {
+                st.sending = false;
+                let total = st.total as i32;
+                self.finish_send_op(index, total);
+                return;
+            };
+            st.last_send_len = len as usize;
+            sqe::Op::Send {
+                fd,
+                buf: ptr,
+                len,
+                flags: crate::completion::STREAM_SEND_FLAGS,
+            }
+        } else if st.zero_copy && !st.plain_msg {
+            fill_remaining_iov(&st.iov, st.progress, &mut st.cur);
+            st.msg.msg_iov = st.cur.as_mut_ptr();
+            st.msg.msg_iovlen = st.cur.len() as _;
+            st.zc_in_flight = true;
+            st.last_send_len = st.total - st.progress;
+            sqe::Op::SendMsgZc {
+                fd,
+                msg: &raw const st.msg,
+                flags: crate::completion::STREAM_SEND_FLAGS as u32,
+            }
         } else if !st.vectored {
             let v = st.iov[0];
+            let rem = v.iov_len - st.progress;
+            st.last_send_len = rem;
             sqe::Op::Send {
                 fd,
                 // SAFETY: `progress < iov_len`.
                 buf: unsafe { (v.iov_base as *const u8).add(st.progress) },
-                len: (v.iov_len - st.progress) as u32,
+                len: rem as u32,
                 flags: crate::completion::STREAM_SEND_FLAGS,
             }
         } else {
-            st.cur.clear();
-            let mut skip = st.progress;
-            for v in &st.iov {
-                if skip >= v.iov_len {
-                    skip -= v.iov_len;
-                    continue;
-                }
-                st.cur.push(libc::iovec {
-                    // SAFETY: `skip < iov_len`.
-                    iov_base: unsafe { (v.iov_base as *mut u8).add(skip) }.cast(),
-                    iov_len: v.iov_len - skip,
-                });
-                skip = 0;
-            }
+            fill_remaining_iov(&st.iov, st.progress, &mut st.cur);
             st.msg.msg_iov = st.cur.as_mut_ptr();
             st.msg.msg_iovlen = st.cur.len() as _;
+            st.last_send_len = st.total - st.progress;
             sqe::Op::SendMsg {
                 fd,
                 msg: &raw const st.msg,
                 flags: crate::completion::STREAM_SEND_FLAGS as u32,
             }
         };
-        // SAFETY: the buffers are the driver's until the final completion,
-        // and `msg` and `cur` are in the boxed state, which outlives the SQE.
+        // SAFETY: the buffers are the driver's until the final completion (or
+        // `F_NOTIF` for `SendZc`), and `msg` and `cur` are in the boxed state,
+        // which outlives the SQE.
         unsafe { self.push_op(index, TAG_MAIN, op) };
     }
 
@@ -835,7 +925,7 @@ impl UringBackend {
                 continue;
             };
             st.in_backstop = false;
-            if e.finished || !st.waiting {
+            if e.finished || st.op_done || !st.waiting {
                 continue;
             }
             // A retry that takes no byte stops again, which lists it again
@@ -895,19 +985,22 @@ impl UringBackend {
             return;
         }
         let more = (tag == TAG_ROOM || tag == TAG_MAIN) && cqueue::more(flags);
+        let slot = e.slot;
         if !more {
             e.sqes -= 1;
             self.kernel_sqes -= 1;
-            let slot = e.slot as usize;
-            self.slots[slot].sqes -= 1;
+            if slot != DETACHED_SLOT {
+                self.slots[slot as usize].sqes -= 1;
+            }
             if tag == TAG_ROOM {
                 e.room = Room::None;
             }
         }
-        let slot = e.slot as usize;
         if e.finished {
             self.maybe_free(index);
-            self.try_close(slot);
+            if slot != DETACHED_SLOT {
+                self.try_close(slot as usize);
+            }
             return;
         }
         if tag == TAG_ROOM {
@@ -917,7 +1010,9 @@ impl UringBackend {
         }
         // An SQE that ended without finishing its operation can be the last
         // one a closing descriptor waited for.
-        self.try_close(slot);
+        if slot != DETACHED_SLOT {
+            self.try_close(slot as usize);
+        }
     }
 
     fn on_main(&mut self, index: u32, res: i32, flags: u32) {
@@ -957,35 +1052,53 @@ impl UringBackend {
             Kind::Send(st) => {
                 if cqueue::notif(flags) {
                     st.notif_pending -= 1;
-                    if st.notif_pending == 0
-                        && let Some(done) = st.done_result.take()
-                    {
-                        let flags = if st.waited { F_WAITED } else { 0 };
-                        self.finish(index, done, flags);
+                    if st.notif_pending == 0 && st.op_done {
+                        self.finish(index, 0, F_NOTIF);
                     }
                     return;
                 }
+                let was_zc = st.zc_in_flight;
                 st.sending = false;
                 st.zc_in_flight = false;
                 if cqueue::more(flags) {
                     st.notif_pending += 1;
                 }
-                if res >= 0 {
+                // `-ENOMEM` from a zero-copy send (`SendMsgZc` / `SendZcFixed` /
+                // `SendMsgZcFixed`): pages do not fit under `RLIMIT_MEMLOCK`.
+                // Count it once and drain the rest with plain `Send`s.
+                if res == -libc::ENOMEM && was_zc && !st.plain_send && !ending {
+                    crate::metrics::POOL.increment(crate::metrics::pool::SEND_ZC_ENOMEM);
+                    st.plain_send = true;
+                    self.start_send(index);
+                    return;
+                }
+                if res > 0 {
                     st.progress += res as usize;
                 }
-                let (progress, total) = (st.progress, st.total);
-                if res >= 0 && progress == total {
-                    self.finish_send(index, total as i32);
-                } else if res >= 0 || res == -libc::EAGAIN || res == -libc::EINTR {
+                let (progress, total, last_send_len, plain_send) =
+                    (st.progress, st.total, st.last_send_len, st.plain_send);
+                if res > 0 && progress == total {
+                    self.finish_send_op(index, total as i32);
+                } else if res > 0 && plain_send && res as usize == last_send_len {
+                    // The plain-send drain sent this iovec in full; move on to
+                    // the next slice without marking the socket full.
                     if ending {
-                        self.finish_send(index, -libc::ECANCELED);
+                        self.finish_send_op(index, -libc::ECANCELED);
+                    } else {
+                        self.start_send(index);
+                    }
+                } else if res > 0 || res == -libc::EAGAIN || res == -libc::EINTR {
+                    if ending {
+                        self.finish_send_op(index, -libc::ECANCELED);
                     } else if res == -libc::EINTR {
                         self.start_send(index);
                     } else {
                         self.stop_for_room(index);
                     }
+                } else if res == 0 {
+                    self.finish_send_op(index, -libc::EPIPE);
                 } else {
-                    self.finish_send(index, res);
+                    self.finish_send_op(index, res);
                 }
             }
             Kind::Connect | Kind::File => self.finish(index, res, 0),
@@ -1037,13 +1150,13 @@ impl UringBackend {
             || res as i16 & (libc::POLLOUT | libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0;
         match &mut self.ops[index as usize].kind {
             Kind::Send(st) => {
-                if ending {
-                    if !st.sending {
-                        self.finish_send(index, -libc::ECANCELED);
-                    }
+                if st.op_done {
                     return;
                 }
-                if st.done_result.is_some() {
+                if ending {
+                    if !st.sending {
+                        self.finish_send_op(index, -libc::ECANCELED);
+                    }
                     return;
                 }
                 if ready {
@@ -1132,12 +1245,42 @@ impl UringBackend {
         };
     }
 
+    /// Total SQEs on `slot` belonging to already-completed zero-copy sends
+    /// waiting only for their `F_NOTIF` completions.
+    fn detachable_zc_sqes(&self, slot: usize) -> u32 {
+        self.slots[slot]
+            .ops
+            .iter()
+            .filter_map(|&i| {
+                let e = &self.ops[i as usize];
+                is_detachable_zc_send(e).then_some(e.sqes)
+            })
+            .sum()
+    }
+
     /// Close `slot` once its `Close` has been submitted and nothing on it is
-    /// left (contract 2).
+    /// left (contract 2), detaching already-completed zero-copy sends that are
+    /// waiting only for `F_NOTIF` so closing a socket does not hold its slot
+    /// or `OwnedFd` until peer acknowledgement.
     fn try_close(&mut self, slot: usize) {
         let s = &self.slots[slot];
-        if s.close.is_none() || !s.ops.is_empty() || s.sqes != 0 || self.drained {
+        if s.close.is_none() || self.drained {
             return;
+        }
+        if !s.ops.is_empty() || s.sqes != 0 {
+            let detachable_sqes = self.detachable_zc_sqes(slot);
+            let all_detachable = self.slots[slot]
+                .ops
+                .iter()
+                .all(|&i| is_detachable_zc_send(&self.ops[i as usize]));
+            if !all_detachable || self.slots[slot].sqes != detachable_sqes {
+                return;
+            }
+            let detached = std::mem::take(&mut self.slots[slot].ops);
+            for i in detached {
+                self.ops[i as usize].slot = DETACHED_SLOT;
+            }
+            self.slots[slot].sqes = 0;
         }
         let (user_data, reset) = self.slots[slot].close.take().unwrap();
         let s = &mut self.slots[slot];
@@ -1167,6 +1310,44 @@ impl UringBackend {
         self.open -= 1;
         self.complete_now(user_data, 0);
     }
+}
+
+/// Fill `cur` with the slices of `iov` remaining after `progress` bytes.
+fn fill_remaining_iov(iov: &[libc::iovec], progress: usize, cur: &mut Vec<libc::iovec>) {
+    cur.clear();
+    let mut skip = progress;
+    for v in iov {
+        if skip >= v.iov_len {
+            skip -= v.iov_len;
+            continue;
+        }
+        cur.push(libc::iovec {
+            // SAFETY: `skip < v.iov_len`.
+            iov_base: unsafe { (v.iov_base as *mut u8).add(skip) }.cast(),
+            iov_len: v.iov_len - skip,
+        });
+        skip = 0;
+    }
+}
+
+/// The first non-empty unsent slice in `iov` after `progress` bytes, capped at
+/// `u32::MAX`, for plain-`Send` draining after `-ENOMEM`.
+fn first_unsent_slice(iov: &[libc::iovec], progress: usize) -> Option<(*const u8, u32)> {
+    let mut skip = progress;
+    for v in iov {
+        if skip >= v.iov_len {
+            skip -= v.iov_len;
+            continue;
+        }
+        let rem = v.iov_len - skip;
+        if rem > 0 {
+            // SAFETY: `skip < v.iov_len`.
+            let ptr = unsafe { (v.iov_base as *const u8).add(skip) };
+            return Some((ptr, rem.min(u32::MAX as usize) as u32));
+        }
+        skip = 0;
+    }
+    None
 }
 
 /// Bytes waiting in the socket's receive queue (`FIONREAD`), or 0 on error.
@@ -1287,10 +1468,10 @@ impl CompletionBackend for UringBackend {
             .is_some_and(|slot| self.slots[slot].kind == FdKind::File)
     }
 
-    /// [`Caps::SEND_WAITED`], [`Caps::FILE_OPS`], [`Caps::CANCEL`] and
-    /// [`Caps::READ_CLOSED`]; with `defer_recv_arm` configured, also
-    /// [`Caps::DEFER_RECV_ARM`]; with `fixed_buffer_sends` configured, also
-    /// [`Caps::FIXED_BUFFER_SENDS`].
+    /// [`Caps::SEND_WAITED`], [`Caps::FILE_OPS`], [`Caps::CANCEL`],
+    /// [`Caps::READ_CLOSED`] and [`Caps::ZERO_COPY_SENDS`]; with
+    /// `defer_recv_arm` configured, also [`Caps::DEFER_RECV_ARM`]; with
+    /// `fixed_buffer_sends` configured, also [`Caps::FIXED_BUFFER_SENDS`].
     fn caps(&self) -> Caps {
         self.caps
     }
@@ -1343,13 +1524,17 @@ impl CompletionBackend for UringBackend {
                     .filter(|&i| self.ops[i as usize].sqes == 0)
                     .collect();
                 for i in waiting {
-                    self.finish(i, -libc::ECANCELED, 0);
+                    if matches!(self.ops[i as usize].kind, Kind::Send(_)) {
+                        self.finish_send_op(i, -libc::ECANCELED);
+                    } else {
+                        self.finish(i, -libc::ECANCELED, 0);
+                    }
                 }
-                if self.slots[slot].sqes > 0 {
-                    // If a fixed-buffer zero-copy send is awaiting its
-                    // notification on a reset close, discard the socket's
-                    // queued bytes now so the kernel posts `F_NOTIF` instead
-                    // of waiting for a peer ACK.
+                let live_sqes = self.slots[slot].sqes - self.detachable_zc_sqes(slot);
+                if live_sqes > 0 {
+                    // If a zero-copy send is awaiting its notification on a
+                    // reset close, discard the socket's queued bytes now so the
+                    // kernel posts `F_NOTIF` instead of waiting for a peer ACK.
                     if stream && reset && self.has_zc_send(slot) {
                         set_linger_zero(raw);
                         disconnect(raw);
@@ -1394,55 +1579,45 @@ impl CompletionBackend for UringBackend {
                     iov_base: buf as *mut libc::c_void,
                     iov_len: len as usize,
                 }];
-                self.submit_send(user_data, slot, iov, false, None);
+                self.submit_send(user_data, slot, iov, false, false, None);
             }
             Op::SendV { iov, iovcnt, .. } if stream => {
                 // SAFETY: the iovec array is valid from `submit` on.
                 let iov = unsafe { std::slice::from_raw_parts(iov, iovcnt as usize) }.to_vec();
-                self.submit_send(user_data, slot, iov, true, None);
+                self.submit_send(user_data, slot, iov, true, false, None);
             }
-            Op::SendFixed {
-                buf, len, region, ..
-            } if stream && self.fixed_buffer_sends => {
-                if self
-                    .fixed_buffers
-                    .validate_region_ptr(region, buf, len)
-                    .is_err()
-                {
-                    self.complete_now(user_data, -libc::EFAULT);
-                    return Ok(());
-                }
-                let iov = vec![libc::iovec {
-                    iov_base: buf as *mut libc::c_void,
-                    iov_len: len as usize,
-                }];
-                self.submit_send(user_data, slot, iov, false, Some(region.0));
-            }
-            Op::SendVFixed {
+            Op::SendZc {
                 iov,
                 iovcnt,
                 region,
                 ..
-            } if stream && self.fixed_buffer_sends => {
+            } if stream => {
                 // SAFETY: the iovec array is valid from `submit` on.
-                let iov = unsafe { std::slice::from_raw_parts(iov, iovcnt as usize) }.to_vec();
-                let valid = if iov.is_empty() {
-                    self.fixed_buffers.is_occupied(region.0)
-                } else {
-                    iov.iter().all(|v| {
-                        u32::try_from(v.iov_len).is_ok_and(|len| {
-                            self.fixed_buffers
-                                .validate_region_ptr(region, v.iov_base as *const u8, len)
-                                .is_ok()
+                let raw_iov = unsafe { std::slice::from_raw_parts(iov, iovcnt as usize) };
+                let reg_slot = if region != RegionId::UNREGISTERED {
+                    let valid = if raw_iov.is_empty() {
+                        self.fixed_buffers.is_occupied(region.0)
+                    } else {
+                        raw_iov.iter().all(|v| {
+                            u32::try_from(v.iov_len).is_ok_and(|len| {
+                                self.fixed_buffers
+                                    .validate_region_ptr(region, v.iov_base as *const u8, len)
+                                    .is_ok()
+                            })
                         })
-                    })
+                    };
+                    if !valid {
+                        self.complete_now(user_data, -libc::EFAULT);
+                        return Ok(());
+                    }
+                    Some(region.0)
+                } else {
+                    None
                 };
-                if !valid {
-                    self.complete_now(user_data, -libc::EFAULT);
-                    return Ok(());
-                }
+                let iov: Vec<libc::iovec> =
+                    raw_iov.iter().copied().filter(|v| v.iov_len > 0).collect();
                 let vectored = iov.len() > 1;
-                self.submit_send(user_data, slot, iov, vectored, Some(region.0));
+                self.submit_send(user_data, slot, iov, vectored, true, reg_slot);
             }
             Op::Writable { .. } if stream => {
                 let index = self.new_op(user_data, slot, Kind::Writable);
@@ -1661,12 +1836,15 @@ impl CompletionBackend for UringBackend {
                 .filter(|&i| self.ops[i as usize].sqes == 0)
                 .collect();
             for i in waiting {
-                self.finish(i, -libc::ECANCELED, 0);
+                if matches!(self.ops[i as usize].kind, Kind::Send(_)) {
+                    self.finish_send_op(i, -libc::ECANCELED);
+                } else {
+                    self.finish(i, -libc::ECANCELED, 0);
+                }
             }
             if self.slots[slot].sqes > 0 && self.slots[slot].fd.is_some() {
                 if self.slots[slot].kind == FdKind::Stream && self.has_zc_send(slot) {
                     zc_deferred.push(slot);
-                    continue;
                 }
                 let fd = self.sqe_fd(slot);
                 // SAFETY: names no memory.
@@ -1681,15 +1859,15 @@ impl CompletionBackend for UringBackend {
         if self.wake_armed {
             self.push_cancel(encode(TAG_WAKE, 0, 0));
         }
-        // Give live peers up to half the drain window to acknowledge any
-        // in-flight zero-copy send cleanly before forcing SO_LINGER=0 and
-        // disconnect, so replies flushed at graceful shutdown are not
-        // truncated with TCP RST.
+        // Give live peers up to `ZC_ABORT_AFTER` (capped at half the drain
+        // window) to acknowledge any in-flight zero-copy send cleanly before
+        // forcing SO_LINGER=0 and disconnect, so replies flushed at graceful
+        // shutdown are not truncated with TCP RST.
         let started = Instant::now();
         let abort_at = if deadline <= started {
             started
         } else {
-            started + (deadline - started) / 2
+            (started + ZC_ABORT_AFTER).min(started + (deadline - started) / 2)
         };
         loop {
             self.flush_overflow();
@@ -1794,6 +1972,7 @@ impl UringBackend {
         slot: usize,
         iov: Vec<libc::iovec>,
         vectored: bool,
+        zero_copy: bool,
         region: Option<u16>,
     ) {
         let total: usize = iov.iter().map(|v| v.iov_len).sum();
@@ -1801,6 +1980,7 @@ impl UringBackend {
             self.complete_now(user_data, 0);
             return;
         }
+        let plain_msg = zero_copy && self.slots[slot].unix;
         let fixed_buf = region.filter(|&r| {
             if self.slots[slot].unix || !self.fixed_buffer_sends {
                 return false;
@@ -1808,7 +1988,11 @@ impl UringBackend {
             let modes = self
                 .fixed_send_allowed()
                 .for_region(self.fixed_buffers.base_pages(r));
-            if vectored { modes.multi } else { modes.single }
+            if iov.len() > 1 {
+                modes.multi
+            } else {
+                modes.single
+            }
         });
         let st = Box::new(SendState {
             iov,
@@ -1824,10 +2008,14 @@ impl UringBackend {
             sending: false,
             waiting: false,
             in_backstop: false,
+            zero_copy,
             fixed_buf,
+            plain_send: false,
+            plain_msg,
+            last_send_len: 0,
             zc_in_flight: false,
             notif_pending: 0,
-            done_result: None,
+            op_done: false,
         });
         let index = self.new_op(user_data, slot, Kind::Send(st));
         self.start_send(index);
@@ -1949,7 +2137,7 @@ mod tests {
             if let Some(c) = out
                 .iter()
                 .copied()
-                .find(|c| c.user_data == ud && c.flags & F_PROGRESS == 0)
+                .find(|c| c.user_data == ud && c.flags & (F_PROGRESS | F_NOTIF) == 0)
             {
                 return c;
             }
@@ -1958,6 +2146,31 @@ mod tests {
                 "timed out waiting for op {ud}: {out:?}"
             );
             b.wait(out, Some(Duration::from_millis(50))).expect("wait");
+        }
+    }
+
+    fn wait_notif(b: &mut UringBackend, ud: u64, out: &mut Vec<Completion>) -> Completion {
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(c) = out
+                .iter()
+                .copied()
+                .find(|c| c.user_data == ud && c.flags & F_NOTIF != 0)
+            {
+                return c;
+            }
+            assert!(
+                Instant::now() < end,
+                "timed out waiting for F_NOTIF of op {ud}: {out:?}"
+            );
+            b.wait(out, Some(Duration::from_millis(50))).expect("wait");
+        }
+    }
+
+    fn iov_of(slice: &[u8]) -> libc::iovec {
+        libc::iovec {
+            iov_base: slice.as_ptr() as *mut libc::c_void,
+            iov_len: slice.len(),
         }
     }
 
@@ -1975,6 +2188,7 @@ mod tests {
         let mut h = LoopbackHarness::with_setup(UringBackend::setup);
         let mut b = h.setup();
         assert!(b.caps().contains(Caps::FIXED_BUFFER_SENDS));
+        assert!(b.caps().contains(Caps::ZERO_COPY_SENDS));
         let single = fixed_send::Modes {
             single: true,
             multi: false,
@@ -1994,18 +2208,19 @@ mod tests {
         let before = crate::metrics::RING
             .value(crate::metrics::ring::SEND_FIXED_BUFFER)
             .unwrap_or(0);
+        let iov = [iov_of(buf)];
         // SAFETY: `buf` is leaked and outlives the send.
         unsafe {
             b.submit(
-                Op::SendFixed {
+                Op::SendZc {
                     fd,
-                    buf: buf.as_ptr(),
-                    len: buf.len() as u32,
+                    iov: iov.as_ptr(),
+                    iovcnt: 1,
                     region: RegionId(0),
                 },
                 1,
             )
-            .expect("submit SendFixed");
+            .expect("submit SendZc");
         }
         assert!(
             matches!(
@@ -2030,6 +2245,10 @@ mod tests {
         }
         let c = wait_final(&mut b, 1, &mut out);
         assert_eq!(c.result, buf.len() as i32);
+        if c.flags & F_MORE != 0 {
+            let n = wait_notif(&mut b, 1, &mut out);
+            assert_eq!(n.result, 0);
+        }
         assert_eq!(got.as_slice(), buf);
 
         b.unregister_region(0).expect("unregister slot 0");
@@ -2051,37 +2270,35 @@ mod tests {
         let (buf, region) = leaked_region(4096, 0xaa, false);
         let outside = vec![0xbbu8; 4096];
 
-        // Empty slot 0, out-of-range slot, and SendVFixed on empty slot.
-        let iov = [libc::iovec {
-            iov_base: buf.as_ptr() as *mut libc::c_void,
-            iov_len: 1024,
-        }];
+        // Empty slot 0, out-of-range slot, and multi-slice on empty slot.
+        let iov = [iov_of(&buf[..1024])];
+        let two_iov = [iov_of(&buf[..512]), iov_of(&buf[512..1024])];
         unsafe {
             b.submit(
-                Op::SendFixed {
+                Op::SendZc {
                     fd,
-                    buf: buf.as_ptr(),
-                    len: 1024,
+                    iov: iov.as_ptr(),
+                    iovcnt: 1,
                     region: RegionId(0),
                 },
                 1,
             )
             .unwrap();
             b.submit(
-                Op::SendFixed {
+                Op::SendZc {
                     fd,
-                    buf: buf.as_ptr(),
-                    len: 1024,
+                    iov: iov.as_ptr(),
+                    iovcnt: 1,
                     region: RegionId(999),
                 },
                 2,
             )
             .unwrap();
             b.submit(
-                Op::SendVFixed {
+                Op::SendZc {
                     fd,
-                    iov: iov.as_ptr(),
-                    iovcnt: 1,
+                    iov: two_iov.as_ptr(),
+                    iovcnt: 2,
                     region: RegionId(0),
                 },
                 3,
@@ -2090,39 +2307,35 @@ mod tests {
         }
         // Register slot 0, then send from outside it and past its end.
         b.register_region(0, &region).expect("register");
-        let oob_iov = [
-            libc::iovec {
-                iov_base: buf.as_ptr() as *mut libc::c_void,
-                iov_len: 1024,
-            },
-            libc::iovec {
-                iov_base: outside.as_ptr() as *mut libc::c_void,
-                iov_len: 1024,
-            },
-        ];
+        let outside_iov = [iov_of(&outside[..1024])];
+        let past_end_iov = [libc::iovec {
+            iov_base: unsafe { buf.as_ptr().add(3072) } as *mut libc::c_void,
+            iov_len: 2048,
+        }];
+        let oob_iov = [iov_of(&buf[..1024]), iov_of(&outside[..1024])];
         unsafe {
             b.submit(
-                Op::SendFixed {
+                Op::SendZc {
                     fd,
-                    buf: outside.as_ptr(),
-                    len: 1024,
+                    iov: outside_iov.as_ptr(),
+                    iovcnt: 1,
                     region: RegionId(0),
                 },
                 4,
             )
             .unwrap();
             b.submit(
-                Op::SendFixed {
+                Op::SendZc {
                     fd,
-                    buf: buf.as_ptr().add(3072),
-                    len: 2048,
+                    iov: past_end_iov.as_ptr(),
+                    iovcnt: 1,
                     region: RegionId(0),
                 },
                 5,
             )
             .unwrap();
             b.submit(
-                Op::SendVFixed {
+                Op::SendZc {
                     fd,
                     iov: oob_iov.as_ptr(),
                     iovcnt: 2,
@@ -2163,25 +2376,26 @@ mod tests {
         let (fd, mut peer) = h.stream(&mut b);
         let filled = fill_send_buffer(b.raw_fd(fd).expect("raw fd"));
 
+        let iov = [iov_of(buf)];
         // SAFETY: `buf` is leaked and outlives the send.
         unsafe {
             b.submit(
-                Op::SendFixed {
+                Op::SendZc {
                     fd,
-                    buf: buf.as_ptr(),
-                    len: buf.len() as u32,
+                    iov: iov.as_ptr(),
+                    iovcnt: 1,
                     region: RegionId(0),
                 },
                 1,
             )
-            .expect("submit SendFixed");
+            .expect("submit SendZc");
         }
         let mut out = Vec::new();
         b.wait(&mut out, Some(Duration::from_millis(50)))
             .expect("wait");
         assert!(
             !out.iter()
-                .any(|c| c.user_data == 1 && c.flags & F_PROGRESS == 0),
+                .any(|c| c.user_data == 1 && c.flags & (F_PROGRESS | F_NOTIF) == 0),
             "send finished before peer drained: {out:?}"
         );
 
@@ -2190,12 +2404,13 @@ mod tests {
         // already-submitted SQE, while a later send naming the slot is refused.
         b.unregister_region(0)
             .expect("unregister clears slot while send is in flight");
+        let short_iov = [iov_of(&buf[..64])];
         unsafe {
             b.submit(
-                Op::SendFixed {
+                Op::SendZc {
                     fd,
-                    buf: buf.as_ptr(),
-                    len: 64,
+                    iov: short_iov.as_ptr(),
+                    iovcnt: 1,
                     region: RegionId(0),
                 },
                 2,
@@ -2217,6 +2432,10 @@ mod tests {
         }
         let c = wait_final(&mut b, 1, &mut out);
         assert_eq!(c.result, buf.len() as i32);
+        if c.flags & F_MORE != 0 {
+            let n = wait_notif(&mut b, 1, &mut out);
+            assert_eq!(n.result, 0);
+        }
         assert_eq!(&got[filled..], buf);
 
         // The cleared slot can be registered again.
@@ -2252,12 +2471,13 @@ mod tests {
         let mut got = Vec::new();
 
         // 1. Single-guard on base-page region -> SendZcFixed.
+        let single_base = [iov_of(&base_buf[..1024])];
         unsafe {
             b.submit(
-                Op::SendFixed {
+                Op::SendZc {
                     fd,
-                    buf: base_buf.as_ptr(),
-                    len: 1024,
+                    iov: single_base.as_ptr(),
+                    iovcnt: 1,
                     region: RegionId(0),
                 },
                 1,
@@ -2270,26 +2490,27 @@ mod tests {
         ));
         while !out
             .iter()
-            .any(|c| c.user_data == 1 && c.flags & F_PROGRESS == 0)
+            .any(|c| c.user_data == 1 && c.flags & (F_PROGRESS | F_NOTIF) == 0)
         {
             h.peer_read(&mut b, &mut peer, &mut got);
             b.poll(&mut out).unwrap();
         }
+        let c1 = wait_final(&mut b, 1, &mut out);
+        if c1.flags & F_MORE != 0 {
+            while !out
+                .iter()
+                .any(|c| c.user_data == 1 && c.flags & F_NOTIF != 0)
+            {
+                h.peer_read(&mut b, &mut peer, &mut got);
+                b.poll(&mut out).unwrap();
+            }
+        }
 
-        // 2. Multi-guard on base-page region with multi=false -> plain SendMsg.
-        let iov = [
-            libc::iovec {
-                iov_base: base_buf.as_ptr() as *mut libc::c_void,
-                iov_len: 512,
-            },
-            libc::iovec {
-                iov_base: unsafe { base_buf.as_ptr().add(512) } as *mut libc::c_void,
-                iov_len: 512,
-            },
-        ];
+        // 2. Multi-guard on base-page region with multi=false -> unregistered SendMsgZc.
+        let iov = [iov_of(&base_buf[..512]), iov_of(&base_buf[512..1024])];
         unsafe {
             b.submit(
-                Op::SendVFixed {
+                Op::SendZc {
                     fd,
                     iov: iov.as_ptr(),
                     iovcnt: 2,
@@ -2300,25 +2521,36 @@ mod tests {
             .unwrap();
         }
         assert!(
-            matches!(b.last_pushed_op, Some(sqe::Op::SendMsg { .. })),
-            "expected plain SendMsg, got {:?}",
+            matches!(b.last_pushed_op, Some(sqe::Op::SendMsgZc { .. })),
+            "expected unregistered SendMsgZc, got {:?}",
             b.last_pushed_op
         );
         while !out
             .iter()
-            .any(|c| c.user_data == 2 && c.flags & F_PROGRESS == 0)
+            .any(|c| c.user_data == 2 && c.flags & (F_PROGRESS | F_NOTIF) == 0)
         {
             h.peer_read(&mut b, &mut peer, &mut got);
             b.poll(&mut out).unwrap();
         }
+        let c2 = wait_final(&mut b, 2, &mut out);
+        if c2.flags & F_MORE != 0 {
+            while !out
+                .iter()
+                .any(|c| c.user_data == 2 && c.flags & F_NOTIF != 0)
+            {
+                h.peer_read(&mut b, &mut peer, &mut got);
+                b.poll(&mut out).unwrap();
+            }
+        }
 
-        // 3. Single-guard on non-base-page region with huge=off -> plain Send.
+        // 3. Single-guard on non-base-page region with huge=off -> unregistered SendMsgZc.
+        let single_huge = [iov_of(&huge_buf[..1024])];
         unsafe {
             b.submit(
-                Op::SendFixed {
+                Op::SendZc {
                     fd,
-                    buf: huge_buf.as_ptr(),
-                    len: 1024,
+                    iov: single_huge.as_ptr(),
+                    iovcnt: 1,
                     region: RegionId(1),
                 },
                 3,
@@ -2326,16 +2558,26 @@ mod tests {
             .unwrap();
         }
         assert!(
-            matches!(b.last_pushed_op, Some(sqe::Op::Send { .. })),
-            "expected plain Send, got {:?}",
+            matches!(b.last_pushed_op, Some(sqe::Op::SendMsgZc { .. })),
+            "expected unregistered SendMsgZc, got {:?}",
             b.last_pushed_op
         );
         while !out
             .iter()
-            .any(|c| c.user_data == 3 && c.flags & F_PROGRESS == 0)
+            .any(|c| c.user_data == 3 && c.flags & (F_PROGRESS | F_NOTIF) == 0)
         {
             h.peer_read(&mut b, &mut peer, &mut got);
             b.poll(&mut out).unwrap();
+        }
+        let c3 = wait_final(&mut b, 3, &mut out);
+        if c3.flags & F_MORE != 0 {
+            while !out
+                .iter()
+                .any(|c| c.user_data == 3 && c.flags & F_NOTIF != 0)
+            {
+                h.peer_read(&mut b, &mut peer, &mut got);
+                b.poll(&mut out).unwrap();
+            }
         }
 
         // 4. Multi-guard on base-page region with multi=true -> SendMsgZcFixed.
@@ -2351,7 +2593,7 @@ mod tests {
         let mut got_multi = Vec::new();
         unsafe {
             b.submit(
-                Op::SendVFixed {
+                Op::SendZc {
                     fd: fd_multi,
                     iov: iov.as_ptr(),
                     iovcnt: 2,
@@ -2372,7 +2614,7 @@ mod tests {
         let c_multi = loop {
             if let Some(pos) = out
                 .iter()
-                .position(|c| c.user_data == 4 && c.flags & F_PROGRESS == 0)
+                .position(|c| c.user_data == 4 && c.flags & (F_PROGRESS | F_NOTIF) == 0)
             {
                 break out.remove(pos);
             }
@@ -2382,6 +2624,11 @@ mod tests {
         if c_multi.result == 1024 {
             while got_multi.len() < 1024 {
                 h.peer_read(&mut b, &mut peer_multi, &mut got_multi);
+                b.poll(&mut out).unwrap();
+            }
+            if c_multi.flags & F_MORE != 0 {
+                let n = wait_notif(&mut b, 4, &mut out);
+                assert_eq!(n.result, 0);
             }
             assert_eq!(&got_multi[..], &base_buf[..1024]);
         } else {
@@ -2412,12 +2659,13 @@ mod tests {
         let u0 = unsafe { OwnedFd::from_raw_fd(pair[0]) };
         let _u1 = unsafe { OwnedFd::from_raw_fd(pair[1]) };
         let ufd = b.register(u0, FdKind::Stream).expect("register unix");
+        let unix_iov = [iov_of(&base_buf[..256])];
         unsafe {
             b.submit(
-                Op::SendFixed {
+                Op::SendZc {
                     fd: ufd,
-                    buf: base_buf.as_ptr(),
-                    len: 256,
+                    iov: unix_iov.as_ptr(),
+                    iovcnt: 1,
                     region: RegionId(0),
                 },
                 5,
@@ -2431,6 +2679,7 @@ mod tests {
         );
         let c5 = wait_final(&mut b, 5, &mut out);
         assert_eq!(c5.result, 256);
+        assert_eq!(c5.flags & F_MORE, 0, "unix plain Send owes no F_NOTIF");
 
         assert_eq!(
             b.drain(&mut out, Instant::now() + Duration::from_secs(5))
@@ -2555,6 +2804,167 @@ mod tests {
         assert!(
             !b.fixed_buffers.is_occupied(0),
             "drain must synchronously unregister occupied regions on worker exit"
+        );
+    }
+
+    #[test]
+    fn zero_copy_send_delivers_f_more_before_peer_reads_and_f_notif_after() {
+        use crate::backend::completion_backend::contract::Harness;
+        let mut h = LoopbackHarness::with_setup(UringBackend::setup);
+        let mut b = h.setup();
+        assert!(b.caps().contains(Caps::ZERO_COPY_SENDS));
+        let (fd, mut peer) = h.stream(&mut b);
+
+        // 16 KiB fits in the harness's socket buffer so SendMsgZc completes its
+        // operation immediately while the peer has not read yet, holding the
+        // skb until the peer reads and frees it.
+        let payload: Vec<u8> = (0..16384usize).map(|i| (i % 251) as u8).collect();
+        let iov = [iov_of(&payload[..4096]), iov_of(&payload[4096..])];
+        // SAFETY: `payload` outlives the send and its F_NOTIF completion below.
+        unsafe {
+            b.submit(
+                Op::SendZc {
+                    fd,
+                    iov: iov.as_ptr(),
+                    iovcnt: 2,
+                    region: RegionId::UNREGISTERED,
+                },
+                1,
+            )
+            .expect("submit SendZc");
+        }
+        assert!(
+            matches!(b.last_pushed_op, Some(sqe::Op::SendMsgZc { .. })),
+            "expected SendMsgZc, got {:?}",
+            b.last_pushed_op
+        );
+
+        let mut out = Vec::new();
+        let op = wait_final(&mut b, 1, &mut out);
+        assert_eq!(op.result, payload.len() as i32);
+        let fell_back =
+            matches!(b.last_pushed_op, Some(sqe::Op::Send { .. })) && (op.flags & F_MORE == 0);
+        if !fell_back {
+            assert_ne!(
+                op.flags & F_MORE,
+                0,
+                "zero-copy send operation completion must carry F_MORE: {op:?}"
+            );
+            assert_eq!(
+                b.in_flight, 1,
+                "op stays counted in flight until F_NOTIF lands"
+            );
+
+            // Before the peer reads, F_NOTIF must not have landed yet.
+            b.wait(&mut out, Some(Duration::from_millis(20)))
+                .expect("wait");
+            assert!(
+                !out.iter()
+                    .any(|c| c.user_data == 1 && c.flags & F_NOTIF != 0),
+                "F_NOTIF arrived before peer read the zero-copy payload: {out:?}"
+            );
+        } else {
+            assert_eq!(b.in_flight, 0);
+        }
+
+        // Peer drains all bytes; F_NOTIF then lands and clears in_flight.
+        let mut got = Vec::new();
+        let end = Instant::now() + Duration::from_secs(10);
+        while got.len() < payload.len() {
+            assert!(Instant::now() < end, "peer read timed out");
+            h.peer_read(&mut b, &mut peer, &mut got);
+            b.poll(&mut out).expect("poll");
+        }
+        assert_eq!(got, payload);
+        if !fell_back {
+            let notif = wait_notif(&mut b, 1, &mut out);
+            assert_eq!(notif.result, 0);
+        }
+        assert_eq!(b.in_flight, 0);
+
+        assert_eq!(
+            b.drain(&mut out, Instant::now() + Duration::from_secs(5))
+                .expect("drain"),
+            0
+        );
+    }
+
+    #[test]
+    fn graceful_close_while_f_notif_pending_frees_slot_and_delivers_f_notif() {
+        use crate::backend::completion_backend::contract::Harness;
+        let mut h = LoopbackHarness::with_setup(|_| {
+            UringBackend::setup(&Limits {
+                max_fds: 2,
+                max_in_flight: 16,
+                max_file_ops: 0,
+            })
+        });
+        let mut b = h.setup();
+        let payload: Vec<u8> = (0..16384usize).map(|i| (i % 251) as u8).collect();
+        let iov = [iov_of(&payload[..4096]), iov_of(&payload[4096..])];
+        let mut out = Vec::new();
+        let mut peers = Vec::new();
+        let mut awaited_notifs = Vec::new();
+
+        // Open, zero-copy send, and gracefully close 4 connections sequentially
+        // with `max_fds = 2` before any peer reads. Each close must release its
+        // slot and fd immediately rather than holding them until F_NOTIF lands.
+        for i in 0..4u64 {
+            let send_ud = 10 + i;
+            let close_ud = 100 + i;
+            let (fd, peer) = h.stream(&mut b);
+            // SAFETY: `payload` outlives every send and its F_NOTIF below.
+            unsafe {
+                b.submit(
+                    Op::SendZc {
+                        fd,
+                        iov: iov.as_ptr(),
+                        iovcnt: 2,
+                        region: RegionId::UNREGISTERED,
+                    },
+                    send_ud,
+                )
+                .expect("submit SendZc");
+            }
+            let op = wait_final(&mut b, send_ud, &mut out);
+            assert_eq!(op.result, payload.len() as i32);
+            if op.flags & F_MORE != 0 {
+                awaited_notifs.push(send_ud);
+            }
+            // SAFETY: Op::Close names no memory.
+            unsafe {
+                b.submit(Op::Close { fd, reset: false }, close_ud)
+                    .expect("submit Close");
+            }
+            let closed = wait_final(&mut b, close_ud, &mut out);
+            assert_eq!(closed.result, 0);
+            assert_eq!(
+                b.open, 0,
+                "graceful close must release descriptor slot immediately"
+            );
+            peers.push(peer);
+        }
+
+        // Now every peer drains its payload; every detached F_NOTIF lands cleanly.
+        for mut peer in peers {
+            let mut got = Vec::new();
+            let end = Instant::now() + Duration::from_secs(10);
+            while got.len() < payload.len() {
+                assert!(Instant::now() < end, "peer read timed out");
+                h.peer_read(&mut b, &mut peer, &mut got);
+                b.poll(&mut out).expect("poll");
+            }
+            assert_eq!(got, payload);
+        }
+        for send_ud in awaited_notifs {
+            let notif = wait_notif(&mut b, send_ud, &mut out);
+            assert_eq!(notif.result, 0);
+        }
+        assert_eq!(b.in_flight, 0);
+        assert_eq!(
+            b.drain(&mut out, Instant::now() + Duration::from_secs(5))
+                .expect("drain"),
+            0
         );
     }
 }

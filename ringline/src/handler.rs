@@ -591,7 +591,7 @@ pub(crate) fn ticket_waiting_error() -> io::Error {
 
 /// The message of a guarded send refused because its connection holds
 /// `zero_copy_hold_cap` send slab entries while the slab is over half used.
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 pub(crate) const ZERO_COPY_CAP_REFUSAL: &str =
     "send slab entries held by the connection at zero_copy_hold_cap";
 
@@ -822,6 +822,9 @@ pub enum SendPart<'a> {
     /// Zero-copy guard — ownership is transferred to the kernel on submit.
     Guard(GuardBox),
 }
+
+#[cfg(uring_engine_only)]
+pub use crate::backend::portable::ctx::SendBuilder;
 
 #[cfg(has_io_uring)]
 /// Part type in a scatter-gather send.

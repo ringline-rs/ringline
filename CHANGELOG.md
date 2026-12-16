@@ -10,6 +10,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ### Added
 
 - In the opt-in portable-driver build on io_uring
+  (`RUSTFLAGS="--cfg ringline_uring_backend"` on Linux 6.8+), plaintext
+  zero-copy sends (`SendHalf::send_parts`, `AsyncSendBuilder::build`,
+  `AsyncSendBuilder::submit_batch`, `AsyncSendBuilder::submit_batch_admitted`,
+  and `SendHalf::zero_copy_capped`) run on `UringBackend` using `SEND_ZC` /
+  `SENDMSG_ZC` with `F_NOTIF` notification completions, holding each guard and
+  copy-pool slot in `InFlightSendSlab` until its kernel notification lands
+  while freeing the connection's send side on the operation completion.
+  `ConfigBuilder::send_zc_threshold`, `send_slab_slots`, and
+  `zero_copy_hold_cap`, `-ENOMEM` fallback to plain `send`s, Unix-domain plain
+  `sendmsg` fallback, and the 1 s shutdown grace window before resetting peers
+  that do not read match the io_uring driver.
+
+- In the opt-in portable-driver build on io_uring
   (`RUSTFLAGS="--cfg ringline_uring_backend"` on Linux 6.8+), registered memory
   regions (`ConfigBuilder::registered_regions`, `Runtime::register_region`,
   `Runtime::unregister_region`), fixed-buffer sends from one registered region
@@ -17,7 +30,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `Runtime::fixed_buffer_sends`, `Runtime::region_fixed_buffer_sends`), and
   fixed-buffer file reads and writes (`READ_FIXED` / `WRITE_FIXED` for
   transfers up to `0x7fff_f000` bytes) are supported as on the io_uring driver.
-  Other guarded sends still copy into the connection's send queue.
 
 - `SendHalf::set_max_pacing_rate(bytes_per_sec)` and
   `Connection::set_max_pacing_rate` cap the rate at which the kernel sends

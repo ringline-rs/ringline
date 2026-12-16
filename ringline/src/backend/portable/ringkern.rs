@@ -965,7 +965,7 @@ impl<S: Ring2Sys> CompletionBackend for RingkernBackend<S> {
                     Some(index) => self.cancel_op(index, user_data, slot, Kind::Cancel),
                 }
             }
-            Op::SendFixed { .. } | Op::SendVFixed { .. } => {
+            Op::SendZc { .. } => {
                 not_here(self, -libc::EINVAL);
             }
         }
