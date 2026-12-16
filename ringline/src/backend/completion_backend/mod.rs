@@ -22,8 +22,11 @@
 //!    `EBUSY` or `EAGAIN` backpressure on submission while the driver stays
 //!    within the [`Limits`] it passed to [`CompletionBackend::setup`].
 //! 2. [`Op::Close`] completes after every other operation on its descriptor
-//!    has completed, those still pending with `-ECANCELED`. The driver needs
-//!    no link chain to order them. On a file the `Close` cancels nothing:
+//!    has completed, those still pending with `-ECANCELED`, except that an
+//!    [`Op::SendZc`] whose operation completion has already been returned may
+//!    remain pending for its [`F_NOTIF`] completion after `Close` completes.
+//!    The driver needs no link chain to order them. On a file the `Close`
+//!    cancels nothing:
 //!    its `Read`, `Write` and `Fsync` complete with their own results first,
 //!    since one that reached the device has already moved its data. A
 //!    driver submits a graceful (non-reset) `Close` only after the
@@ -106,18 +109,20 @@
 //!    disk-I/O pool's operations run on the kept one, which is never
 //!    registered. Another thread wakes the worker
 //!    only through the backend's [`CompletionBackend::waker`].
-//! 7. [`F_MORE`] and [`F_EOF`] are hints a backend is free never to set: a
-//!    `Recv` that returns 0 is the authoritative end of stream, and the
-//!    driver is correct without them. A backend without
+//! 7. On a `Recv`, [`F_MORE`] and [`F_EOF`] are hints a backend is free never
+//!    to set: a `Recv` that returns 0 is the authoritative end of stream, and
+//!    the driver is correct without them. On an [`Op::SendZc`] under
+//!    [`Caps::ZERO_COPY_SENDS`], [`F_MORE`] is required whenever an
+//!    [`F_NOTIF`] completion will follow. A backend without
 //!    [`Caps::SEND_WAITED`] is free never to set [`F_WAITED`] on a final
 //!    completion. Without it, `SendCompletion::waited_for_room` misses a
 //!    send whose write was short and whose next write took the rest without
 //!    a stop. A backend that sets `F_WAITED` on the final completion of every
-//!    `Send` and `SendV` that waited for room may report
+//!    `Send`, `SendV` and `SendZc` that waited for room may report
 //!    `Caps::SEND_WAITED`, and the driver then marks a send as
 //!    waited only from the flag. Without the capability the driver also
-//!    marks every `Send` and `SendV` still in flight after the wait that
-//!    followed its submission. That inference holds only for a backend that
+//!    marks every `Send`, `SendV` and `SendZc` still in flight after the wait
+//!    that followed its submission. That inference holds only for a backend that
 //!    attempts each send within that wait: for such a backend, a send still
 //!    in flight after the wait found the socket full. A backend that can
 //!    keep a send in flight while the socket has room must report
@@ -382,7 +387,7 @@ pub(crate) enum Op<F> {
         allow(dead_code, reason = "`target` is read only by `UringBackend`")
     )]
     Cancel { fd: F, target: u64 },
-    // Later extensions add operations here (zero-copy sends, multishot and
+    // Later extensions add operations here (multishot and
     // segmented datagrams, file-system metadata, NVMe passthrough, process
     // exit). A backend reports the ones it
     // implements through `caps()`, and the driver submits no other.
@@ -468,13 +473,13 @@ pub(crate) struct Caps(u32);
 impl Caps {
     /// No optional operation or hint.
     pub(crate) const NONE: Caps = Caps(0);
-    /// The backend may set [`F_MORE`] and [`F_EOF`]. Without it, it sets
-    /// neither.
+    /// The backend may set [`F_MORE`] and [`F_EOF`] on [`Op::Recv`]. Without
+    /// it, it sets neither on `Recv`.
     pub(crate) const RECV_HINTS: Caps = Caps(1 << 0);
-    /// The backend sets [`F_WAITED`] on the final completion of every `Send`
-    /// and `SendV` that waited for room. It may keep a send in flight across
-    /// a wait while the socket has room. The driver infers no wait from a
-    /// send in flight (contract 7).
+    /// The backend sets [`F_WAITED`] on the final completion of every `Send`,
+    /// `SendV` and `SendZc` that waited for room. It may keep a send in flight
+    /// across a wait while the socket has room. The driver infers no wait from
+    /// a send in flight (contract 7).
     pub(crate) const SEND_WAITED: Caps = Caps(1 << 1);
     /// [`CompletionBackend::file_ops`] can be true. Without it the driver
     /// registers no file and sends every file operation to the disk-I/O

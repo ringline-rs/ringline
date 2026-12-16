@@ -38,7 +38,7 @@ pub(crate) const UD_HANGUP: u8 = 2;
 pub(crate) const UD_WRITABLE: u8 = 3;
 /// See [`UD_RECV`]. The payload is unused.
 pub(crate) const UD_CLOSE: u8 = 4;
-/// See [`UD_RECV`]: a `Send` or `SendV`.
+/// See [`UD_RECV`]: a `Send`, `SendV`, or `SendZc`.
 pub(crate) const UD_SEND: u8 = 5;
 /// See [`UD_RECV`]: a `ShutdownWrite`.
 pub(crate) const UD_SHUTDOWN: u8 = 6;
@@ -222,8 +222,8 @@ pub(crate) enum RecvArm {
 pub(crate) enum SendSide {
     #[default]
     Idle,
-    /// A `Send` or `SendV` of the entries `Driver::send_slots` holds at
-    /// `slot` until the completion.
+    /// A `Send`, `SendV`, or `SendZc` of the entries `Driver::send_slots` holds
+    /// at `slot` until the completion.
     Send { slot: u32 },
     /// A `Writable`, for a `writable` future.
     Writable,
@@ -649,11 +649,12 @@ fn backend_limits(config: &Config) -> Limits {
     // receive side (the connection's last one, then the drain's), a send
     // still writing the close_notify, a `SockOpt`, a `ReadClosed`, and the
     // `Close`.
-    // On `UringBackend`, up to `send_slab_slots` zero-copy sends can await
-    // `F_NOTIF` after their operation completion freed the connection's
-    // send-side slot.
+    // On `UringBackend`, each `send_slab_slots` entry (up to `u32::MAX` bytes)
+    // splits into at most `ceil(u32::MAX / MAX_SEND_BYTES)` sequential
+    // `Op::SendZc` operations, each of which can await `F_NOTIF` after its
+    // operation completion freed the connection's send-side slot.
     #[cfg(uring_engine_only)]
-    let zc_notifs = config.send_slab_slots as usize;
+    let zc_notifs = (u32::MAX as usize).div_ceil(MAX_SEND_BYTES) * config.send_slab_slots as usize;
     #[cfg(not(uring_engine_only))]
     let zc_notifs = 0;
     Limits {
@@ -2484,8 +2485,8 @@ impl Driver {
         );
     }
 
-    /// Fail the awaited sends of the `Send` or `SendV` in flight on `idx`, if
-    /// any, with `err()`, and return their copy-pool permits. Entries that a
+    /// Fail the awaited sends of the `Send`, `SendV`, or `SendZc` in flight on
+    /// `idx`, if any, with `err()`, and return their copy-pool permits. Entries that a
     /// progress completion already settled keep their `Ok` and are skipped.
     /// The entries' bytes stay in `send_slots` until the operation's final
     /// completion, since the backend may still write them; that completion
@@ -3081,8 +3082,8 @@ impl Driver {
         }
     }
 
-    /// A progress completion of the `Send` or `SendV` in `slot`: the backend
-    /// has written its first `written` bytes and the operation is still in
+    /// A progress completion of the `Send`, `SendV`, or `SendZc` in `slot`: the
+    /// backend has written its first `written` bytes and the operation is still in
     /// flight (contract 4 in `completion_backend`). Every entry whose bytes
     /// lie within them settles (`settle_entry`), in order. With `waited`
     /// (the completion's `F_WAITED`) the operation stopped for room after
@@ -3137,7 +3138,8 @@ impl Driver {
         self.send_slots[slot as usize] = Some(in_flight);
     }
 
-    /// A `Send` or `SendV` completed with `result`. On success its entries
+    /// A `Send`, `SendV`, or `SendZc` completed with `result` (or delivered an
+    /// `F_NOTIF` completion for a zero-copy send). On success its entries
     /// settle (`settle_entries`) and the connection is marked for its next
     /// send-side operation. Returns the connection and the error when the
     /// send failed on a live connection: its own awaited sends have failed

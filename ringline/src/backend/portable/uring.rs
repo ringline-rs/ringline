@@ -112,7 +112,7 @@ const ZC_ABORT_AFTER: Duration = Duration::from_secs(1);
 /// The operation's own SQE (the receive, the send, the connect, the poll of a
 /// `Hangup` or `RecvFrom`, the file operation).
 const TAG_MAIN: u64 = 1;
-/// The `POLLOUT` poll of a `Send`, `SendV` or `Writable` waiting for room.
+/// The `POLLOUT` poll of a `Send`, `SendV`, `SendZc`, or `Writable` waiting for room.
 const TAG_ROOM: u64 = 2;
 /// The read of the wake eventfd.
 const TAG_WAKE: u64 = 3;
@@ -187,11 +187,11 @@ enum Room {
     Multi,
 }
 
-/// A `Send` or `SendV` in progress. Boxed, so `msg` and `cur` stay put while
-/// a `SENDMSG` names them.
+/// A `Send`, `SendV`, or `SendZc` in progress. Boxed, so `msg` and `cur` stay
+/// put while a `SENDMSG` / `SENDMSG_ZC` names them.
 struct SendState {
     /// The operation's slices: one for a `Send`, a copy of the driver's
-    /// array for a `SendV`.
+    /// array for a `SendV` or `SendZc`.
     iov: Vec<libc::iovec>,
     /// Whether to send with `SENDMSG` (a `SendV`).
     vectored: bool,
@@ -2815,9 +2815,6 @@ mod tests {
         assert!(b.caps().contains(Caps::ZERO_COPY_SENDS));
         let (fd, mut peer) = h.stream(&mut b);
 
-        let enomem_before = crate::metrics::POOL
-            .value(crate::metrics::pool::SEND_ZC_ENOMEM)
-            .unwrap_or(0);
         // 16 KiB fits in the harness's socket buffer so SendMsgZc completes its
         // operation immediately while the peer has not read yet, holding the
         // skb until the peer reads and frees it.
@@ -2845,10 +2842,8 @@ mod tests {
         let mut out = Vec::new();
         let op = wait_final(&mut b, 1, &mut out);
         assert_eq!(op.result, payload.len() as i32);
-        let enomem_after = crate::metrics::POOL
-            .value(crate::metrics::pool::SEND_ZC_ENOMEM)
-            .unwrap_or(0);
-        let fell_back = enomem_after > enomem_before;
+        let fell_back =
+            matches!(b.last_pushed_op, Some(sqe::Op::Send { .. })) && (op.flags & F_MORE == 0);
         if !fell_back {
             assert_ne!(
                 op.flags & F_MORE,

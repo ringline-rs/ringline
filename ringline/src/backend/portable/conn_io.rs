@@ -1,6 +1,7 @@
 //! The portable driver's side of `runtime/io.rs`: its `DriverIo` impl, and
 //! the connection operations whose form differs on this driver (a forward
-//! the event loop relays, a scatter-gather send builder that copies).
+//! the event loop relays, and the scatter-gather send builder: zero-copy on
+//! `UringBackend`, copying on `MioBackend` and `RingkernBackend`).
 
 use std::future::Future;
 use std::io;
