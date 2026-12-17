@@ -94,9 +94,17 @@ impl ConnCtx {
             // or the accumulator already covered it), which must not park for a
             // read that is never coming.
             driver.forward_take_accumulated(source);
-            // The forward wants the source's bytes: the source's `Recv` is
-            // armed now, or held while the sink is at `forward_hold_cap`.
+            // If the source's read half has already finished (peer FIN or a
+            // receive error behind buffered bytes), settle the forward now
+            // instead of parking with no receive armed.
             if driver.forward_conn[src].is_some()
+                && driver
+                    .connections
+                    .get(source)
+                    .is_none_or(|c| c.recv_finished())
+            {
+                driver.finish_forward_at_close(source);
+            } else if driver.forward_conn[src].is_some()
                 && let Some(err) = driver.arm_recv(source, None)
             {
                 executor.fail_recv(source, generation, err);
@@ -625,9 +633,16 @@ impl DriverIo for Driver {
         }
     }
 
-    /// This driver records connection errors only in the executor.
-    #[inline]
-    fn recorded_conn_error(&self, _conn_index: u32, _generation: u32) -> Option<io::Error> {
+    fn recorded_conn_error(&self, conn_index: u32, generation: u32) -> Option<io::Error> {
+        let conn = self.connections.get(conn_index)?;
+        if conn.generation != generation {
+            return None;
+        }
+        if conn.abort_draining
+            && let Some(Some(drain)) = self.abort_drains.get(conn_index as usize)
+        {
+            return Some(crate::backend::portable::driver::clone_io_error(&drain.err));
+        }
         None
     }
 

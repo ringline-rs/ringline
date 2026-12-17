@@ -50,7 +50,7 @@ enum OpSide {
 impl<F> Op<F> {
     fn side(&self) -> OpSide {
         match self {
-            Op::Recv { .. } | Op::Hangup { .. } => OpSide::Receive,
+            Op::Recv { .. } | Op::RecvDontWait { .. } | Op::Hangup { .. } => OpSide::Receive,
             Op::Send { .. }
             | Op::SendV { .. }
             | Op::SendZc { .. }
@@ -459,10 +459,12 @@ impl TestBackend {
                 Some((len as i32, 0))
             }
             Op::Fsync { .. } => Some((0, 0)),
-            // Without `Caps::CANCEL`, `Caps::ZERO_COPY_SENDS`, `Caps::FS_META`,
-            // `Caps::PIDFD_POLL`, `Caps::UDP_OPS`, or `Caps::NVME` the driver
-            // submits none of these.
-            Op::Cancel { .. }
+            // Without `Caps::RECV_DONTWAIT`, `Caps::CANCEL`,
+            // `Caps::ZERO_COPY_SENDS`, `Caps::FS_META`, `Caps::PIDFD_POLL`,
+            // `Caps::UDP_OPS`, or `Caps::NVME` the driver submits none of
+            // these.
+            Op::RecvDontWait { .. }
+            | Op::Cancel { .. }
             | Op::SendZc { .. }
             | Op::OpenAt { .. }
             | Op::Statx { .. }
