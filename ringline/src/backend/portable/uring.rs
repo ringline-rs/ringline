@@ -275,6 +275,7 @@ enum Kind {
     Recv {
         buf: *mut u8,
         len: u32,
+        dontwait: bool,
     },
     Hangup,
     ReadClosed,
@@ -307,6 +308,8 @@ struct OpEntry {
     room: Room,
     /// SQEs of this operation whose final completion has not arrived.
     sqes: u32,
+    /// `Op::Cancel` was submitted for this operation.
+    cancelled: bool,
     /// The final completion has been posted.
     finished: bool,
 }
@@ -434,7 +437,8 @@ impl UringBackend {
             .union(Caps::FS_META)
             .union(Caps::PIDFD_POLL)
             .union(Caps::UDP_OPS)
-            .union(Caps::NVME);
+            .union(Caps::NVME)
+            .union(Caps::RECV_DONTWAIT);
         if config.defer_recv_arm {
             caps = caps.union(Caps::DEFER_RECV_ARM);
         }
@@ -781,6 +785,7 @@ impl UringBackend {
                     kind: Kind::File,
                     room: Room::None,
                     sqes: 0,
+                    cancelled: false,
                     finished: true,
                 });
                 (self.ops.len() - 1) as u32
@@ -793,6 +798,7 @@ impl UringBackend {
         e.kind = kind;
         e.room = Room::None;
         e.sqes = 0;
+        e.cancelled = false;
         e.finished = false;
         index
     }
@@ -826,6 +832,7 @@ impl UringBackend {
                     kind: Kind::File,
                     room: Room::None,
                     sqes: 0,
+                    cancelled: false,
                     finished: true,
                 });
                 (self.ops.len() - 1) as u32
@@ -838,6 +845,7 @@ impl UringBackend {
         e.kind = kind;
         e.room = Room::None;
         e.sqes = 0;
+        e.cancelled = false;
         e.finished = false;
         self.slots[slot].ops.push(index);
         index
@@ -973,11 +981,15 @@ impl UringBackend {
         };
     }
 
-    /// Whether operation `index`'s descriptor is closing or the backend is
-    /// draining, so that it ends with `-ECANCELED` instead of continuing.
+    /// Whether operation `index` was cancelled, its descriptor is closing, or
+    /// the backend is draining, so that it ends instead of continuing.
     fn ending(&self, index: u32) -> bool {
-        let slot = self.ops[index as usize].slot;
-        self.drained || slot == DETACHED_SLOT || self.slots[slot as usize].close.is_some()
+        let e = &self.ops[index as usize];
+        let slot = e.slot;
+        self.drained
+            || e.cancelled
+            || slot == DETACHED_SLOT
+            || self.slots[slot as usize].close.is_some()
     }
 
     /// Send the remainder of `Send`/`SendV`/`SendZc` `index`.
@@ -1257,9 +1269,14 @@ impl UringBackend {
         let ending = self.ending(index);
         let slot = self.ops[index as usize].slot as usize;
         match &mut self.ops[index as usize].kind {
-            Kind::Recv { .. } => {
-                if (res == -libc::EAGAIN || res == -libc::EINTR) && !ending {
-                    self.start_recv(index);
+            Kind::Recv { dontwait, .. } => {
+                let dontwait = *dontwait;
+                if res == -libc::EINTR || (!dontwait && res == -libc::EAGAIN) {
+                    if ending {
+                        self.finish(index, -libc::ECANCELED, 0);
+                    } else {
+                        self.start_recv(index);
+                    }
                     return;
                 }
                 let s = &mut self.slots[slot];
@@ -1272,7 +1289,9 @@ impl UringBackend {
                         None => 0,
                     }
                 } else {
-                    s.pending_error = None;
+                    if !(dontwait && res == -libc::EAGAIN) {
+                        s.pending_error = None;
+                    }
                     res
                 };
                 self.finish(index, result, 0);
@@ -1522,10 +1541,11 @@ impl UringBackend {
         let slot = self.ops[index as usize].slot as usize;
         let fd = self.sqe_fd(slot);
         let s = &self.slots[slot];
-        let poll_first = s.recv_drained && !s.unix;
-        let Kind::Recv { buf, len } = self.ops[index as usize].kind else {
+        let Kind::Recv { buf, len, dontwait } = self.ops[index as usize].kind else {
             unreachable!()
         };
+        let poll_first = !dontwait && s.recv_drained && !s.unix;
+        let flags = if dontwait { libc::MSG_DONTWAIT } else { 0 };
         // SAFETY: the driver keeps `buf` valid until the final completion.
         unsafe {
             self.push_op(
@@ -1535,7 +1555,7 @@ impl UringBackend {
                     fd,
                     buf,
                     len,
-                    flags: 0,
+                    flags,
                     poll_first,
                 },
             )
@@ -1788,7 +1808,8 @@ impl CompletionBackend for UringBackend {
 
     /// [`Caps::SEND_WAITED`], [`Caps::FILE_OPS`], [`Caps::CANCEL`],
     /// [`Caps::READ_CLOSED`], [`Caps::ZERO_COPY_SENDS`], [`Caps::FS_META`],
-    /// [`Caps::PIDFD_POLL`], [`Caps::UDP_OPS`], and [`Caps::NVME`]; with
+    /// [`Caps::PIDFD_POLL`], [`Caps::UDP_OPS`], [`Caps::NVME`], and
+    /// [`Caps::RECV_DONTWAIT`]; with
     /// `defer_recv_arm` configured, also [`Caps::DEFER_RECV_ARM`]; with
     /// `fixed_buffer_sends` configured, also [`Caps::FIXED_BUFFER_SENDS`].
     fn caps(&self) -> Caps {
@@ -1911,7 +1932,7 @@ impl CompletionBackend for UringBackend {
             }
             _ => {}
         }
-        if matches!(op, Op::Recv { .. }) {
+        if matches!(op, Op::Recv { .. } | Op::RecvDontWait { .. }) {
             self.last_recv_poll_first = false;
         }
         let Some(slot) = op.fd().and_then(|fd| self.live_slot(fd)) else {
@@ -1983,7 +2004,34 @@ impl CompletionBackend for UringBackend {
                     self.complete_now(user_data, -e);
                     return Ok(());
                 }
-                let index = self.new_op(user_data, slot, Kind::Recv { buf, len });
+                let index = self.new_op(
+                    user_data,
+                    slot,
+                    Kind::Recv {
+                        buf,
+                        len,
+                        dontwait: false,
+                    },
+                );
+                self.last_recv_poll_first = self.start_recv(index);
+            }
+            Op::RecvDontWait { buf, len, .. } if stream => {
+                if let Some(e) = self.slots[slot].pending_error
+                    && fionread(raw) == 0
+                {
+                    self.slots[slot].pending_error = None;
+                    self.complete_now(user_data, -e);
+                    return Ok(());
+                }
+                let index = self.new_op(
+                    user_data,
+                    slot,
+                    Kind::Recv {
+                        buf,
+                        len,
+                        dontwait: true,
+                    },
+                );
                 self.last_recv_poll_first = self.start_recv(index);
             }
             Op::Hangup { .. } if stream => {
@@ -2268,13 +2316,20 @@ impl CompletionBackend for UringBackend {
                     )
                 };
             }
-            Op::Cancel { target, .. } if file => {
+            Op::Cancel { target, .. } if file || stream => {
                 let found = self.slots[slot].ops.iter().copied().find(|&i| {
                     let e = &self.ops[i as usize];
-                    e.user_data == target && !e.finished && matches!(e.kind, Kind::File)
+                    e.user_data == target
+                        && !e.finished
+                        && if file {
+                            matches!(e.kind, Kind::File)
+                        } else {
+                            matches!(e.kind, Kind::Recv { .. } | Kind::Hangup)
+                        }
                 });
                 match found {
                     Some(i) => {
+                        self.ops[i as usize].cancelled = true;
                         let target = encode(TAG_MAIN, i, self.ops[i as usize].generation);
                         self.push_cancel(target);
                         self.complete_now(user_data, 0);

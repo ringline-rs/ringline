@@ -1,15 +1,10 @@
 //! A failed send closes the connection, but bytes the peer sent before it
 //! reset reach the reader before the send's error.
 //!
-//! On io_uring a receive is armed only when a read parks, so the peer's last
-//! bytes can still be queued in the socket when a send fails. The send
-//! failure reads the socket before it ends the read half.
-//!
-//! io_uring only: on mio a failed send ends the read half at once
-//! (`fail_connection_on_send_error`), without reading the bytes still in the
-//! socket.
+//! A receive is armed only when a read parks, so the peer's last bytes can
+//! still be queued in the socket when a send fails. The send failure reads
+//! the socket without waiting before it ends the read half.
 
-#![cfg(all(target_os = "linux", has_io_uring))]
 #![allow(clippy::manual_async_fn)]
 
 mod common;

@@ -3762,11 +3762,11 @@ fn writable_refusal(
 }
 
 /// The error the connection recorded for its reader, copied and left in
-/// place: on io_uring the error a hangup peek took from the socket, or the
-/// failed send's error while the connection reads its socket before closing
-/// (`Driver::abort_drains`), and on both backends the receive error
-/// `fail_recv` stored for this generation, which outlives the slot's release
-/// (`Executor::recv_errors`).
+/// place: on io_uring the error a hangup peek took from the socket, on both
+/// backends the failed send's error while the connection reads its socket
+/// before closing (`Driver::abort_drains`), and on both backends the receive
+/// error `fail_recv` stored for this generation, which outlives the slot's
+/// release (`Executor::recv_errors`).
 fn recorded_error(
     driver: &ActiveDriver,
     executor: &Executor,

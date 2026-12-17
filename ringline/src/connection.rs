@@ -158,7 +158,6 @@ pub struct ConnectionState {
     /// The connection is closing after a failed send and reads its socket
     /// first (`Driver::abort_drains`): its read half has not finished, so a
     /// reader parks until that reading ends instead of resolving.
-    #[cfg(has_io_uring)]
     pub abort_draining: bool,
     /// A `forward_to_conn` from this connection is running; another gets
     /// `EBUSY`.
@@ -242,7 +241,6 @@ impl ConnectionState {
             recv_direct_slot: 0,
             #[cfg(has_io_uring)]
             recv_direct_drained: false,
-            #[cfg(has_io_uring)]
             abort_draining: false,
             #[cfg(has_io_uring)]
             direct_forwarding: false,
@@ -291,14 +289,11 @@ impl ConnectionState {
     }
 
     /// A recv future must resolve to EOF instead of parking: the peer
-    /// closed, the read failed, or a close was requested. On io_uring a
-    /// connection closing after a failed send has not finished while it
-    /// reads its socket (`abort_draining`).
+    /// closed, the read failed, or a close was requested. A connection
+    /// closing after a failed send has not finished while it reads its
+    /// socket (`abort_draining`).
     pub fn recv_finished(&self) -> bool {
-        #[cfg(has_io_uring)]
         let draining = self.abort_draining;
-        #[cfg(not(has_io_uring))]
-        let draining = false;
         !matches!(self.read, ReadHalf::Open)
             || (matches!(self.lifecycle, Lifecycle::Closing) && !draining)
     }
@@ -348,6 +343,10 @@ impl ConnectionState {
             self.hangup_seen = false;
             self.hangup_error = 0;
             self.hangup_peek_eagain = false;
+        }
+        #[cfg(not(has_io_uring))]
+        {
+            self.abort_draining = false;
         }
         self.generation = self.generation.wrapping_add(1);
     }

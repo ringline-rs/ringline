@@ -2204,6 +2204,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- On the portable driver (mio, and the opt-in `ringline_uring_backend` build on
+  io_uring), a send error on an established plaintext connection whose read
+  half is open now drains bytes already queued in the socket (cancelling any
+  in-flight receive or hangup poll first and reading without waiting up to the
+  1 MiB abort-drain budget) before ending the read half with the send error,
+  matching the io_uring driver. On a plaintext receive or hangup error while
+  unread bytes remain in the connection's accumulator, the portable driver now
+  records the error on the read half and leaves the connection open until the
+  reader consumes the buffered bytes and closes it (matching the TLS receive
+  error path).
+
 - In the opt-in portable-driver build on io_uring
   (`RUSTFLAGS="--cfg ringline_uring_backend"` on Linux 6.8+), worker setup now
   returns `Error::RingSetup` and `Error::BufferRegistration` directly instead
