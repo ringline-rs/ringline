@@ -2486,7 +2486,9 @@ pub struct SendBuilder<'b, 'a> {
     error: Option<io::Error>,
     /// Settled by the send's completion; see `submit_awaited`.
     send_id: Option<crate::runtime::send_completion::SendId>,
-    /// Whether `zero_copy_hold_cap` refuses the send.
+    /// Whether `zero_copy_hold_cap` refuses the send. Cleared by
+    /// `forward_recv_buf` (`without_zero_copy_cap`), which `forward_hold_cap`
+    /// bounds instead.
     zero_copy_capped: bool,
 }
 
@@ -2516,6 +2518,14 @@ impl<'b, 'a> SendBuilder<'b, 'a> {
     /// the send.
     pub(crate) fn with_send_id(mut self, id: crate::runtime::send_completion::SendId) -> Self {
         self.send_id = Some(id);
+        self
+    }
+
+    /// Exempt the send from `zero_copy_hold_cap`. A connection that forwards
+    /// its receive buffers stops receiving at `forward_hold_cap` entries; a
+    /// refusal below that would leave it receiving into its accumulator.
+    pub(crate) fn without_zero_copy_cap(mut self) -> Self {
+        self.zero_copy_capped = false;
         self
     }
 

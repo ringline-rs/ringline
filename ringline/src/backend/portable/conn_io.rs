@@ -530,7 +530,7 @@ impl Drop for ForwardFuture<'_> {
 }
 
 impl DriverIo for Driver {
-    const ZERO_COPY_FORWARD: bool = false;
+    const ZERO_COPY_FORWARD: bool = cfg!(uring_engine_only);
 
     #[inline]
     fn is_recv_direct(&self, conn_index: u32) -> bool {
@@ -568,21 +568,51 @@ impl DriverIo for Driver {
         }
     }
 
-    /// This driver forwards by copying.
+    /// On `UringBackend`, read it unconditionally after every closure call,
+    /// including the ones that report consuming nothing, or a stale count
+    /// would shorten a later consume: the forward already removed the bytes,
+    /// so the delivery path advances by what the closure reported consuming
+    /// minus this. Always 0 elsewhere, where this driver forwards by copying.
     #[inline]
-    fn take_forward_zc_consumed(&mut self, _conn_index: u32) -> usize {
-        0
+    fn take_forward_zc_consumed(&mut self, conn_index: u32) -> usize {
+        #[cfg(uring_engine_only)]
+        {
+            let i = conn_index as usize;
+            let forwarded = std::mem::replace(&mut self.forward_zc_consumed[i], 0);
+            if forwarded != 0 {
+                // The closure has returned, so nothing borrows the forwarded
+                // bytes.
+                self.forward_zc_held[i] = None;
+            }
+            forwarded as usize
+        }
+        #[cfg(not(uring_engine_only))]
+        {
+            let _ = conn_index;
+            0
+        }
     }
 
-    /// This driver forwards by copying.
+    /// On `UringBackend`, the io_uring driver's zero-copy forward: when
+    /// `data` is the whole accumulator inside the connection's reader
+    /// callback, detach the accumulator and send it under a guard. `None`
+    /// elsewhere, where this driver forwards by copying.
     #[inline]
     fn forward_recv_buf_zero_copy(
         &mut self,
-        _executor: &mut Executor,
-        _conn: ConnId,
-        _data: &[u8],
+        executor: &mut Executor,
+        conn: ConnId,
+        data: &[u8],
     ) -> Option<io::Result<SendCompletion>> {
-        None
+        #[cfg(uring_engine_only)]
+        {
+            forward_recv_buf_zero_copy(self, executor, conn, data)
+        }
+        #[cfg(not(uring_engine_only))]
+        {
+            let _ = (executor, conn, data);
+            None
+        }
     }
 
     /// Queue a TLS connection's close_notify behind any queued sends and
@@ -973,4 +1003,102 @@ fn sock_opt_op(
             "SO_MAX_PACING_RATE is Linux-only",
         )),
     }
+}
+
+/// Zero-copy send guard over a detached slice of a connection's receive
+/// accumulator, as on the io_uring driver.
+///
+/// `forward_recv_buf` uses this on `UringBackend` when the bytes it was
+/// handed are the whole accumulator. Holding the `Bytes` keeps the
+/// allocation alive until `UringBackend` reports the zero-copy notification
+/// (on a Unix-domain connection, which it sends with a plain `sendmsg`,
+/// until that send completes), so the message reaches the wire without being
+/// copied into a send-pool slot. The memory is a plain heap allocation, not
+/// a registered region.
+#[cfg(uring_engine_only)]
+struct AccumulatorGuard(bytes::Bytes);
+
+#[cfg(uring_engine_only)]
+impl crate::guard::SendGuard for AccumulatorGuard {
+    fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+    fn region(&self) -> crate::buffer::fixed::RegionId {
+        crate::buffer::fixed::RegionId::UNREGISTERED
+    }
+}
+
+/// `DriverIo::forward_recv_buf_zero_copy` on `UringBackend`.
+#[cfg(uring_engine_only)]
+fn forward_recv_buf_zero_copy(
+    driver: &mut Driver,
+    executor: &mut Executor,
+    conn: ConnId,
+    data: &[u8],
+) -> Option<io::Result<SendCompletion>> {
+    let conn_index = conn.index;
+    let i = conn_index as usize;
+    // After `abort` the copy path's `send` refuses without committing
+    // anything; let it, rather than detach the accumulator only to put it
+    // back.
+    if driver.send_queues[i].closing_refusal().is_some() {
+        return None;
+    }
+    // Copying the whole message into a send-pool slot is what made the
+    // io_uring driver lose to the copying driver at 16 KiB (#397). Detach
+    // the accumulator instead (O(1) freeze) and send it under a guard.
+    //
+    // Only when the forward covers the whole accumulator: then the detach is
+    // a single `take_frozen` with no remainder to put back, and "forwarded"
+    // and "consumed" cannot disagree about which bytes went out. Anything
+    // else keeps the copy path.
+    //
+    // And only inside this connection's reader closure, whose delivery path
+    // reads `forward_zc_consumed` when it returns. A slice kept from a
+    // `with_bytes` callback can have the range `put_back` gave the
+    // accumulator, so it matches the check below after the callback has
+    // returned; detaching then would leave a count that makes the next read
+    // consume less than its closure reports, so the read after it delivers
+    // those bytes again.
+    if !crate::runtime::io::in_reader_callback(conn_index) {
+        return None;
+    }
+    let whole = {
+        let acc = driver.accumulators.data(conn_index);
+        !acc.is_empty() && acc.len() == data.len() && std::ptr::eq(acc.as_ptr(), data.as_ptr())
+    };
+    if !whole {
+        return None;
+    }
+    let frozen = driver.accumulators.take_frozen(conn_index);
+    debug_assert_eq!(frozen.len(), data.len());
+    // The delivery future must not also advance past these bytes: they are
+    // no longer in the accumulator.
+    driver.forward_zc_consumed[i] = frozen.len() as u32;
+    // A refused send drops the guard; this handle puts the bytes back, so
+    // nothing is committed on `Err`. After a send that copied and dropped
+    // the guard, it is what keeps `data` allocated while the caller's
+    // closure runs.
+    let keep = frozen.clone();
+    // `guard()` honours `send_zc_threshold`, so a forward below it folds
+    // into a copy. The id settles when the guarded (or folded) send
+    // completes.
+    let id = executor.register_send(conn_index);
+    let result = send_ctx(driver, executor, conn_index)
+        .send_parts(conn)
+        .and_then(|builder| {
+            builder
+                .without_zero_copy_cap()
+                .guard(crate::guard::GuardBox::new(AccumulatorGuard(frozen)))
+                .submit_awaited(id)
+        });
+    if let Err(e) = result {
+        executor.withdraw_send(id);
+        driver.accumulators.put_back(conn_index, keep);
+        driver.forward_zc_consumed[i] = 0;
+        return Some(Err(e));
+    }
+    driver.forward_zc_held[i] = Some(keep);
+    driver.forwards_recv_buf[i] = true;
+    Some(Ok(SendCompletion::pending(conn_index, conn.generation, id)))
 }

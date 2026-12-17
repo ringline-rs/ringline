@@ -357,6 +357,11 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             // resumed source queues on its sink is submitted before the next
             // wait.
             self.drain_forward_resumes();
+            // On `UringBackend`, a connection whose `forward_recv_buf` sends
+            // held its receive at `forward_hold_cap` is resumed the same way
+            // once their zero-copy notifications released the slab entries.
+            #[cfg(uring_engine_only)]
+            self.resume_forward_recvs();
 
             // 6b. Finish teardown of connections closed during this
             // iteration: executor cleanup (parked futures, waiter flags)
@@ -1101,7 +1106,42 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             return;
         };
         let (generation, err) = (drain.generation, drain.err);
+        // A forward from this connection owns the bytes the drain read: they
+        // go to the sink first, and then the forward settles as at a close,
+        // taking the error recorded below when its future is polled.
+        if self.driver.forward_conn[conn_index as usize].is_some() {
+            if self.driver.forward_take_accumulated(conn_index).is_none() {
+                self.driver.finish_forward_at_close(conn_index);
+            }
+            self.executor.wake_recv(conn_index);
+        }
         self.executor.fail_recv(conn_index, generation, err);
+    }
+
+    /// Arm the receives that `forward_recv_over_cap` held back, for reads
+    /// still parked on connections it no longer applies to.
+    #[cfg(uring_engine_only)]
+    fn resume_forward_recvs(&mut self) {
+        if self.driver.forward_recv_held_conns.is_empty() {
+            return;
+        }
+        for conn_index in std::mem::take(&mut self.driver.forward_recv_held_conns) {
+            let ci = conn_index as usize;
+            // Its slot was released.
+            if !self.driver.forward_recv_held[ci] {
+                continue;
+            }
+            if self.driver.forward_recv_over_cap(conn_index) {
+                self.driver.forward_recv_held_conns.push(conn_index);
+                continue;
+            }
+            self.driver.forward_recv_held[ci] = false;
+            if self.executor.recv_waiters[ci]
+                && let Some(err) = self.driver.arm_recv(conn_index, None)
+            {
+                self.fail_reader(conn_index, err);
+            }
+        }
     }
 
     /// Resume sources whose sink queue has drained below the cap: arm the
@@ -8663,6 +8703,64 @@ mod tests {
         );
     }
 
+    /// The same for a connection a `forward_to_conn` reads: the bytes the
+    /// abort drain read go to the sink before the forward settles, and the
+    /// forward counts them.
+    #[test]
+    fn a_send_error_forwards_the_bytes_queued_in_the_socket_first() {
+        use std::io::{Read, Write};
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (source, mut client) = attach_backend_conn(&mut el.driver);
+        let (sink, mut sink_client) = attach_backend_conn(&mut el.driver);
+        let generation = el.driver.connections.generation(source);
+        el.driver.forward_conn[source as usize] =
+            Some(crate::backend::portable::driver::MioForwardState {
+                sink_index: sink,
+                sink_generation: el.driver.connections.generation(sink),
+                len: 1 << 20,
+                forwarded: 0,
+            });
+        el.driver.forward_feeder[sink as usize] = Some(source);
+        client.write_all(b"ping").expect("client write");
+        wait_for_bytes(&el, source, 4);
+
+        el.fail_connection_on_send_error(source, io::Error::from_raw_os_error(libc::ECONNRESET));
+        assert_abort_draining(&mut el, source);
+        pump_until(&mut el, |el| !el.driver.abort_drain_pending(source));
+
+        assert!(
+            el.driver.accumulators.data(source).is_empty(),
+            "the drained bytes went to the sink"
+        );
+        assert!(el.driver.forward_conn[source as usize].is_none());
+        assert!(
+            matches!(
+                el.driver.forward_done[source as usize],
+                Some((g, crate::backend::portable::driver::ForwardDone::SourceClosed(4)))
+                    if g == generation
+            ),
+            "the forward settles with the drained bytes counted"
+        );
+        assert!(el.executor.take_recv_error(source, generation).is_some());
+
+        sink_client
+            .set_read_timeout(Some(Duration::from_millis(10)))
+            .unwrap();
+        let mut got = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while got.len() < 4 {
+            assert!(Instant::now() < deadline, "the sink's peer got {got:?}");
+            el.wait_for_io(Some(Duration::from_millis(10)))
+                .expect("wait_for_io");
+            let mut buf = [0u8; 16];
+            if let Ok(n) = sink_client.read(&mut buf) {
+                got.extend_from_slice(&buf[..n]);
+            }
+        }
+        assert_eq!(got, b"ping");
+    }
+
     /// Bytes the peer sent before it reset, still queued in the socket when
     /// a send fails, reach the reader before the send's error.
     #[test]
@@ -9775,5 +9873,427 @@ mod tests {
                 other => panic!("expected Ready(Err(NotConnected)), got {other:?}"),
             }
         });
+    }
+
+    // ── Zero-copy forward_recv_buf (UringBackend) ───────────────────
+
+    /// The io_uring driver's `forward_recv_buf` and reader-callback tests,
+    /// for the same code on `UringBackend`.
+    #[cfg(uring_engine_only)]
+    mod forward_recv_buf_zero_copy {
+        use super::*;
+        use crate::runtime::io::{ParseResult, as_reader_callback, in_reader_callback};
+        use std::sync::atomic::Ordering;
+
+        /// Send-pool slots that hold a whole TLS record and a 99-byte copied
+        /// forward, and a small send slab.
+        fn zc_config() -> Config {
+            ConfigBuilder::new()
+                .workers(1)
+                .pin_to_core(false)
+                .max_connections(16)
+                .send_pool(8, 16448)
+                .send_slab_slots(8)
+                .forward_hold_cap(2)
+                .no_fs()
+                .build()
+                .expect("valid test config")
+        }
+
+        fn zc_loop() -> AsyncEventLoop<NoopHandler> {
+            let (el, wake) = test_loop(&zc_config());
+            // The loop's wake handle must stay bound for its lifetime.
+            std::mem::forget(wake);
+            el
+        }
+
+        /// A view of the accumulator's bytes that does not borrow the loop.
+        fn view(el: &AsyncEventLoop<NoopHandler>, conn_index: u32) -> &'static [u8] {
+            let data = el.driver.accumulators.data(conn_index);
+            // SAFETY: each caller leaves the accumulator alone until the call
+            // that takes the view returns, except for the forward under test,
+            // which detaches it or puts it back.
+            unsafe { std::slice::from_raw_parts(data.as_ptr(), data.len()) }
+        }
+
+        /// A reader callback on another connection, run from inside A's
+        /// callback, restores A as the running callback when it returns, so a
+        /// `forward_recv_buf` that A makes after B's callback can still
+        /// detach A's accumulator (`in_reader_callback`).
+        #[test]
+        fn a_nested_reader_callback_restores_the_outer_connection() {
+            let mut el = zc_loop();
+            let (conn_a, _ca) = attach_conn(&mut el.driver);
+            let (conn_b, _cb) = attach_conn(&mut el.driver);
+            el.driver.accumulators.append(conn_a, b"GET a");
+            el.driver.accumulators.append(conn_b, b"GET b");
+            let ctx_a = ConnCtx::new(conn_a, el.driver.connections.generation(conn_a));
+            let ctx_b = ConnCtx::new(conn_b, el.driver.connections.generation(conn_b));
+            let mut fut = std::pin::pin!(ctx_a.with_bytes(|b| {
+                assert!(in_reader_callback(conn_a), "A's callback is recorded");
+                let inner = ctx_b.try_with_data(|d| {
+                    assert!(in_reader_callback(conn_b) && !in_reader_callback(conn_a));
+                    ParseResult::Consumed(d.len())
+                });
+                assert!(inner.is_some(), "B's callback ran");
+                assert!(
+                    in_reader_callback(conn_a),
+                    "A's callback is the running one again once B's returns"
+                );
+                ParseResult::Consumed(b.len())
+            }));
+            let consumed = in_poll(&mut el, || {
+                let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                fut.as_mut().poll(&mut cx)
+            });
+            assert!(matches!(consumed, std::task::Poll::Ready(5)));
+            assert!(!in_reader_callback(conn_a), "and none once A's returns");
+        }
+
+        /// A stale handle's `forward_recv_buf` must not detach the slot's new
+        /// occupant's accumulator, which would drop its buffered bytes
+        /// (#544). The current handle still forwards it.
+        #[test]
+        fn forward_recv_buf_refuses_a_stale_handle_on_the_accumulator() {
+            let mut el = zc_loop();
+            let (conn_index, _client) = attach_conn(&mut el.driver);
+            let generation = el.driver.connections.generation(conn_index);
+            let stale = ConnCtx::new(conn_index, generation.wrapping_add(1));
+            assert!(el.driver.accumulators.append(conn_index, b"buffered bytes"));
+            let view = view(&el, conn_index);
+            let len = view.len();
+
+            let err = in_poll(&mut el, || {
+                as_reader_callback(conn_index, || stale.forward_recv_buf(view))
+            })
+            .expect_err("a stale handle must be refused");
+            assert_eq!(err.kind(), io::ErrorKind::NotConnected);
+            assert_eq!(
+                el.driver.accumulators.data(conn_index),
+                b"buffered bytes",
+                "a stale handle detached the new occupant's accumulator"
+            );
+            assert_eq!(el.driver.forward_zc_consumed[conn_index as usize], 0);
+
+            let current = ConnCtx::new(conn_index, generation);
+            in_poll(&mut el, || {
+                as_reader_callback(conn_index, || current.forward_recv_buf(view).map(drop))
+            })
+            .expect("the current handle forwards its accumulator");
+            assert!(el.driver.accumulators.data(conn_index).is_empty());
+            assert_eq!(
+                el.driver.forward_zc_consumed[conn_index as usize],
+                len as u32
+            );
+        }
+
+        /// After `abort`, `forward_recv_buf` on the current handle is refused
+        /// without committing anything: the accumulator keeps its bytes. (The
+        /// io_uring test sets `close_submitted`, which this driver never
+        /// sets; `abort` is the refusal it has.)
+        #[test]
+        fn forward_recv_buf_on_an_aborted_connection_commits_nothing() {
+            let mut el = zc_loop();
+            let (conn_index, _client) = attach_conn(&mut el.driver);
+            let current = ConnCtx::new(conn_index, el.driver.connections.generation(conn_index));
+            el.driver.send_queues[conn_index as usize].aborted = true;
+
+            assert!(el.driver.accumulators.append(conn_index, b"buffered bytes"));
+            let view = view(&el, conn_index);
+            let err = in_poll(&mut el, || {
+                as_reader_callback(conn_index, || current.forward_recv_buf(view).map(drop))
+            })
+            .expect_err("an aborted connection refuses the forward");
+            assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
+            assert_eq!(
+                el.driver.accumulators.data(conn_index),
+                b"buffered bytes",
+                "a refused forward dropped the accumulator's bytes"
+            );
+            assert_eq!(el.driver.forward_zc_consumed[conn_index as usize], 0);
+            el.driver.send_queues[conn_index as usize].aborted = false;
+        }
+
+        /// When the zero-copy send slab is full, a whole-accumulator forward
+        /// on the current handle fails, and the accumulator keeps its bytes.
+        #[test]
+        fn forward_recv_buf_with_a_full_send_slab_keeps_the_accumulator() {
+            let mut el = zc_loop();
+            let (conn_index, _client) = attach_conn(&mut el.driver);
+            let current = ConnCtx::new(conn_index, el.driver.connections.generation(conn_index));
+            // Above `send_zc_threshold`, so each forward takes a slab entry.
+            let message = vec![9u8; 5000];
+            let mut refused = None;
+            for attempt in 0..64 {
+                assert!(el.driver.accumulators.append(conn_index, &message));
+                let view = view(&el, conn_index);
+                if let Err(e) = in_poll(&mut el, || {
+                    as_reader_callback(conn_index, || current.forward_recv_buf(view).map(drop))
+                }) {
+                    refused = Some((attempt, e));
+                    break;
+                }
+            }
+            let (attempt, err) = refused.expect("the send slab never filled");
+            assert!(attempt > 0, "the first forward was refused: {err}");
+            assert_eq!(
+                el.driver.accumulators.data(conn_index),
+                &message[..],
+                "the refused forward dropped the accumulator's bytes ({err})"
+            );
+            assert_eq!(el.driver.forward_zc_consumed[conn_index as usize], 0);
+        }
+
+        /// `len` bytes of `9` whose allocation sets the returned flag when it
+        /// is freed.
+        fn drop_flagged_bytes(
+            len: usize,
+        ) -> (bytes::Bytes, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+            use std::sync::atomic::AtomicBool;
+            struct Owner(Vec<u8>, Arc<AtomicBool>);
+            impl AsRef<[u8]> for Owner {
+                fn as_ref(&self) -> &[u8] {
+                    &self.0
+                }
+            }
+            impl Drop for Owner {
+                fn drop(&mut self) {
+                    self.1.store(true, Ordering::SeqCst);
+                }
+            }
+            let freed = Arc::new(AtomicBool::new(false));
+            let bytes = bytes::Bytes::from_owner(Owner(vec![9u8; len], Arc::clone(&freed)));
+            (bytes, freed)
+        }
+
+        /// `try_with_data` on a connection whose accumulator is a `len`-byte
+        /// remainder put back by `with_bytes`, with a closure that forwards
+        /// the slice it is given. Returns whether the remainder's allocation
+        /// had been freed when `forward_recv_buf` returned, while the closure
+        /// still held the slice, and whether it had been freed when
+        /// `try_with_data` returned.
+        fn forward_a_put_back_remainder(len: usize, tls: bool) -> (bool, bool) {
+            let mut el = zc_loop();
+            let (conn_index, _client) = attach_backend_conn_with(&mut el.driver, tls);
+            let _peer = tls.then(|| install_handshaked_tls(&mut el, conn_index));
+            let current = ConnCtx::new(conn_index, el.driver.connections.generation(conn_index));
+            let (remainder, freed) = drop_flagged_bytes(len);
+            el.driver.accumulators.put_back(conn_index, remainder);
+            let mut freed_in_closure = None;
+            let result = in_poll(&mut el, || {
+                current.try_with_data(|data| {
+                    assert_eq!(data.len(), len);
+                    current.forward_recv_buf(data).expect("forward");
+                    freed_in_closure = Some(freed.load(Ordering::SeqCst));
+                    ParseResult::Consumed(data.len())
+                })
+            });
+            assert_eq!(result, Some(ParseResult::Consumed(len)));
+            assert!(el.driver.accumulators.data(conn_index).is_empty());
+            (
+                freed_in_closure.expect("the closure ran"),
+                freed.load(Ordering::SeqCst),
+            )
+        }
+
+        /// A forward below `send_zc_threshold` copies the bytes and drops its
+        /// guard inside `forward_recv_buf`. The bytes stay allocated until
+        /// the reader closure that holds a slice of them returns, and are
+        /// freed then.
+        #[test]
+        fn a_copied_forward_keeps_the_readers_slice_allocated_until_the_closure_returns() {
+            assert_eq!(forward_a_put_back_remainder(99, false), (false, true));
+        }
+
+        /// A TLS forward encrypts the bytes and drops its guard inside
+        /// `forward_recv_buf`, at any size.
+        #[test]
+        fn a_tls_forward_keeps_the_readers_slice_allocated_until_the_closure_returns() {
+            assert_eq!(forward_a_put_back_remainder(5000, true), (false, true));
+        }
+
+        /// Control: at `send_zc_threshold` and above the send slab holds the
+        /// guard until the zero-copy notification, so the bytes outlive the
+        /// closure.
+        #[test]
+        fn a_zero_copy_forward_holds_the_bytes_past_the_closure() {
+            assert_eq!(forward_a_put_back_remainder(5000, false), (false, false));
+        }
+
+        /// A closure that forwards the whole accumulator, then closes or
+        /// aborts the connection, then reports consuming what it forwarded.
+        /// The forwarded count survives the close, so the delivery path
+        /// consumes nothing more from the empty accumulator. The bytes stay
+        /// allocated while the closure holds the slice and are freed when it
+        /// returns (the forward is below `send_zc_threshold`, so it copied
+        /// them).
+        fn forward_then_end_in_the_closure(abort: bool) {
+            let mut el = zc_loop();
+            let (conn_index, _client) = attach_conn(&mut el.driver);
+            let current = ConnCtx::new(conn_index, el.driver.connections.generation(conn_index));
+            let (remainder, freed) = drop_flagged_bytes(99);
+            el.driver.accumulators.put_back(conn_index, remainder);
+            let mut freed_in_closure = None;
+            let result = in_poll(&mut el, || {
+                current.try_with_data(|data| {
+                    current.forward_recv_buf(data).expect("forward");
+                    if abort {
+                        current.abort();
+                    } else {
+                        current.close();
+                    }
+                    freed_in_closure = Some(freed.load(Ordering::SeqCst));
+                    ParseResult::Consumed(data.len())
+                })
+            });
+            assert_eq!(result, Some(ParseResult::Consumed(99)));
+            assert!(el.driver.accumulators.data(conn_index).is_empty());
+            assert_eq!(el.driver.forward_zc_consumed[conn_index as usize], 0);
+            assert_eq!(freed_in_closure, Some(false));
+            assert!(freed.load(Ordering::SeqCst));
+        }
+
+        #[test]
+        fn a_forward_then_close_in_the_closure_consumes_only_what_it_forwarded() {
+            forward_then_end_in_the_closure(false);
+        }
+
+        #[test]
+        fn a_forward_then_abort_in_the_closure_consumes_only_what_it_forwarded() {
+            forward_then_end_in_the_closure(true);
+        }
+
+        /// A slice kept from a `with_bytes` callback has the range `put_back`
+        /// gave the accumulator. Forwarding it after the callback returned
+        /// copies it and leaves the accumulator and the forwarded count
+        /// alone, so the next read consumes what it reports and delivers no
+        /// byte twice.
+        #[test]
+        fn a_forward_outside_a_reader_closure_copies_and_leaves_no_count() {
+            let mut el = zc_loop();
+            let (conn_index, _client) = attach_conn(&mut el.driver);
+            let current = ConnCtx::new(conn_index, el.driver.connections.generation(conn_index));
+            let message: Vec<u8> = (0..100u8).collect();
+            let frozen = bytes::Bytes::from(message.clone());
+            let rest = frozen.slice(1..);
+            el.driver
+                .accumulators
+                .put_back(conn_index, frozen.slice(1..));
+            assert_eq!(
+                el.driver.accumulators.data(conn_index).as_ptr(),
+                rest.as_ptr(),
+                "the test needs the kept slice to match the accumulator"
+            );
+
+            in_poll(&mut el, || current.forward_recv_buf(&rest).map(drop)).expect("forward");
+            assert_eq!(el.driver.forward_zc_consumed[conn_index as usize], 0);
+            assert_eq!(el.driver.accumulators.data(conn_index), &message[1..]);
+
+            let result = in_poll(&mut el, || {
+                current.try_with_data(|_| ParseResult::Consumed(6))
+            });
+            assert_eq!(result, Some(ParseResult::Consumed(6)));
+            assert_eq!(el.driver.accumulators.data(conn_index), &message[7..]);
+        }
+
+        /// A handle made stale by real teardown and the slot's reuse must not
+        /// detach the new occupant's accumulator (#544).
+        #[test]
+        fn forward_recv_buf_refuses_a_handle_made_stale_by_teardown() {
+            let mut el = zc_loop();
+            let (conn_index, _client) = attach_conn(&mut el.driver);
+            let old = ConnCtx::new(conn_index, el.driver.connections.generation(conn_index));
+
+            el.driver.close_connection(conn_index);
+            el.drain_pending_closes();
+            assert!(el.driver.connections.get(conn_index).is_none(), "released");
+            let (new_index, _new_client) = attach_conn(&mut el.driver);
+            assert_eq!(new_index, conn_index, "the test needs the slot reused");
+
+            assert!(el.driver.accumulators.append(conn_index, b"new occupant"));
+            let view = view(&el, conn_index);
+            let err = in_poll(&mut el, || {
+                as_reader_callback(conn_index, || old.forward_recv_buf(view))
+            })
+            .expect_err("a stale handle must be refused");
+            assert_eq!(err.kind(), io::ErrorKind::NotConnected);
+            assert_eq!(
+                el.driver.accumulators.data(conn_index),
+                b"new occupant",
+                "the stale handle dropped the new occupant's buffered bytes"
+            );
+        }
+
+        /// `forward_recv_buf` of the whole accumulator behind a waiting
+        /// bounded send is refused, and the accumulator keeps its bytes.
+        #[test]
+        fn forward_recv_buf_behind_a_ticket_is_refused_with_the_bytes_kept() {
+            let mut el = zc_loop();
+            let (conn_index, _client) = attach_conn(&mut el.driver);
+            let conn = ConnCtx::new(conn_index, el.driver.connections.generation(conn_index));
+            let task_id = parked_standalone(&mut el.executor);
+            el.executor
+                .enqueue_send_capacity(conn_index, conn.generation, 1, task_id);
+            assert!(el.driver.accumulators.append(conn_index, b"message"));
+            let view = view(&el, conn_index);
+            let refused = in_poll(&mut el, || {
+                as_reader_callback(conn_index, || conn.forward_recv_buf(view).map(drop))
+            });
+            assert!(
+                matches!(&refused, Err(e) if e.kind() == io::ErrorKind::Other
+                    && e.to_string() == crate::handler::TICKET_WAITING_REFUSAL),
+                "{refused:?}"
+            );
+            assert_eq!(el.driver.accumulators.data(conn_index), b"message");
+            assert_eq!(el.driver.forward_zc_consumed[conn_index as usize], 0);
+        }
+
+        /// A connection whose `forward_recv_buf` sends hold `forward_hold_cap`
+        /// slab entries, with the slab over half used, arms no `Recv`; once
+        /// the entries are released, `resume_forward_recvs` arms it for the
+        /// parked reader.
+        #[test]
+        fn a_forward_recv_buf_at_the_hold_cap_holds_its_recv() {
+            let mut el = zc_loop();
+            let (conn_index, _client) = attach_conn(&mut el.driver);
+            let ci = conn_index as usize;
+            let current = ConnCtx::new(conn_index, el.driver.connections.generation(conn_index));
+            let message = vec![9u8; 5000];
+            // Five of eight entries: over half used, and over the cap of 2.
+            for _ in 0..5 {
+                assert!(el.driver.accumulators.append(conn_index, &message));
+                let view = view(&el, conn_index);
+                in_poll(&mut el, || {
+                    current.try_with_data(|d| {
+                        assert_eq!(d.len(), view.len());
+                        current.forward_recv_buf(d).expect("forward");
+                        ParseResult::Consumed(d.len())
+                    })
+                });
+            }
+            assert!(el.driver.forwards_recv_buf[ci]);
+            assert!(el.driver.forward_recv_over_cap(conn_index));
+            el.executor.recv_waiters[ci] = true;
+            assert!(el.driver.arm_recv(conn_index, None).is_none());
+            assert_eq!(
+                el.driver.backend_conns[ci].arm,
+                RecvArm::Idle,
+                "a held connection arms no Recv"
+            );
+            assert!(el.driver.forward_recv_held[ci]);
+            el.resume_forward_recvs();
+            assert_eq!(el.driver.backend_conns[ci].arm, RecvArm::Idle, "still held");
+
+            el.driver.clear_pending_sends(ci, || {
+                io::Error::new(io::ErrorKind::ConnectionAborted, "test")
+            });
+            assert!(!el.driver.forward_recv_over_cap(conn_index));
+            el.resume_forward_recvs();
+            assert!(!el.driver.forward_recv_held[ci]);
+            assert!(matches!(
+                el.driver.backend_conns[ci].arm,
+                RecvArm::Recv { .. }
+            ));
+        }
     }
 }

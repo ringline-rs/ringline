@@ -428,7 +428,8 @@ pub(crate) trait DriverIo {
     /// callback, so the callback must be recorded
     /// (`runtime::io::in_reader_callback`) and the bytes it forwarded read
     /// back afterwards ([`take_forward_zc_consumed`](Self::take_forward_zc_consumed)).
-    /// False on the portable driver, which forwards by copying.
+    /// False on the portable driver, which forwards by copying, except in a
+    /// `ringline_uring_backend` build.
     const ZERO_COPY_FORWARD: bool;
 
     // ── receive ─────────────────────────────────────────────────────────
@@ -448,14 +449,15 @@ pub(crate) trait DriverIo {
 
     /// Bytes a zero-copy `forward_recv_buf` detached from the accumulator
     /// during the closure that just ran, cleared as it is read. Always 0 on
-    /// the portable driver.
+    /// the portable driver outside a `ringline_uring_backend` build.
     fn take_forward_zc_consumed(&mut self, conn_index: u32) -> usize;
 
     /// `forward_recv_buf` of `data` on `conn`, whose generation the caller
     /// checked, sent from the detached accumulator under a guard when `data`
     /// is the whole accumulator inside the connection's reader callback.
     /// `None` when that path does not apply and the caller copies; always
-    /// `None` on the portable driver.
+    /// `None` on the portable driver outside a `ringline_uring_backend`
+    /// build.
     fn forward_recv_buf_zero_copy(
         &mut self,
         executor: &mut Executor,

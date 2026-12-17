@@ -156,8 +156,9 @@ impl Drop for ReaderCallback {
 }
 
 /// Whether the innermost reader callback running on this thread is
-/// `conn_index`'s. Only the io_uring driver asks.
-#[cfg_attr(not(has_io_uring), allow(dead_code))]
+/// `conn_index`'s. Only the io_uring driver, and the portable driver on
+/// `UringBackend`, ask.
+#[cfg_attr(not(any(has_io_uring, uring_engine_only)), allow(dead_code))]
 pub(crate) fn in_reader_callback(conn_index: u32) -> bool {
     READER_CALLBACK_CONN.with(|c| c.get() == Some(conn_index))
 }
@@ -165,7 +166,7 @@ pub(crate) fn in_reader_callback(conn_index: u32) -> bool {
 /// Runs `f` as if inside `conn_index`'s reader callback, for unit tests that
 /// call `forward_recv_buf` directly.
 #[cfg(test)]
-#[cfg_attr(not(has_io_uring), allow(dead_code))]
+#[cfg_attr(not(any(has_io_uring, uring_engine_only)), allow(dead_code))]
 pub(crate) fn as_reader_callback<R>(conn_index: u32, f: impl FnOnce() -> R) -> R {
     let _cb = ReaderCallback::enter(conn_index);
     f()
