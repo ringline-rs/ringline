@@ -120,7 +120,7 @@ fn thread_alive(prefix: &str) -> bool {
 /// Returns the matching thread's `/proc/self/task/<tid>` directory. On
 /// timeout, returns each matching thread's `tid comm` with what the last poll
 /// read from its `/proc/self/task/<tid>/syscall`.
-#[cfg(not(has_io_uring))]
+#[cfg(all(not(has_io_uring), not(uring_engine_only)))]
 fn wait_in_open(prefix: &str, limit: Duration) -> Result<std::path::PathBuf, String> {
     // musl's open() makes the open syscall on archs that have it, of which
     // only x86_64 is built here; glibc's makes openat.
@@ -175,7 +175,7 @@ fn wait_in_open(prefix: &str, limit: Duration) -> Result<std::path::PathBuf, Str
 /// [wchan]`, for a failure message. `wchan` names the kernel function a
 /// blocked thread waits in; a FIFO open waiting for a writer waits in
 /// fs/pipe.c.
-#[cfg(not(has_io_uring))]
+#[cfg(all(not(has_io_uring), not(uring_engine_only)))]
 fn thread_state(dir: &std::path::Path) -> String {
     let read = |f: &str| {
         std::fs::read_to_string(dir.join(f))
@@ -193,7 +193,7 @@ fn thread_state(dir: &std::path::Path) -> String {
 
 /// Every thread of this process as [`thread_state`] gives it, for a failure
 /// message.
-#[cfg(not(has_io_uring))]
+#[cfg(all(not(has_io_uring), not(uring_engine_only)))]
 fn all_threads() -> String {
     let mut out: Vec<String> = std::fs::read_dir("/proc/self/task")
         .expect("read /proc/self/task")
@@ -412,23 +412,23 @@ fn a_running_worker_keeps_its_wake_fd_open() {
     );
 }
 
-#[cfg(not(has_io_uring))]
+#[cfg(all(not(has_io_uring), not(uring_engine_only)))]
 static DISK_OPEN_ISSUED: AtomicBool = AtomicBool::new(false);
 /// What the FIFO open's future resolved with, if the task was polled with its
 /// result before the worker exited. Stays `None` if the open returned after
 /// the worker's last poll of ready tasks (the response then reaches no task)
 /// or never returned (#893).
-#[cfg(not(has_io_uring))]
+#[cfg(all(not(has_io_uring), not(uring_engine_only)))]
 static DISK_OPEN_RESULT: Mutex<Option<String>> = Mutex::new(None);
-#[cfg(not(has_io_uring))]
+#[cfg(all(not(has_io_uring), not(uring_engine_only)))]
 static FIFO_PATH: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
 /// Opens a FIFO for reading on the disk-I/O pool. The open blocks until a
 /// writer appears, so the pool thread outlives the worker.
-#[cfg(not(has_io_uring))]
+#[cfg(all(not(has_io_uring), not(uring_engine_only)))]
 struct FifoOpen;
 
-#[cfg(not(has_io_uring))]
+#[cfg(all(not(has_io_uring), not(uring_engine_only)))]
 impl AsyncEventHandler for FifoOpen {
     fn on_accept(&self, _conn: Connection) -> impl Future<Output = ()> + 'static {
         async {}
@@ -452,9 +452,9 @@ impl AsyncEventHandler for FifoOpen {
 }
 
 /// The mio disk-I/O pool's hold: an fs operation that completes after the
-/// worker has exited must not wake into a reused fd. The disk-I/O pool runs
-/// on mio only.
-#[cfg(not(has_io_uring))]
+/// worker has exited must not wake into a reused fd. `fs::open` runs on the
+/// disk-I/O pool only without io_uring (`MioBackend`).
+#[cfg(all(not(has_io_uring), not(uring_engine_only)))]
 #[test]
 fn a_late_disk_io_wake_does_not_write_into_a_reused_fd() {
     let _lock = FD_LOCK.lock().unwrap_or_else(|e| e.into_inner());

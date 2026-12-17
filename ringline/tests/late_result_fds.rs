@@ -14,14 +14,14 @@
 #![cfg(target_os = "linux")]
 #![allow(clippy::manual_async_fn)]
 
-#[cfg(not(has_io_uring))]
+#[cfg(all(not(has_io_uring), not(uring_engine_only)))]
 use std::collections::HashSet;
 use std::future::Future;
-#[cfg(not(has_io_uring))]
+#[cfg(all(not(has_io_uring), not(uring_engine_only)))]
 use std::os::fd::RawFd;
 use std::pin::Pin;
 use std::sync::Mutex;
-#[cfg(not(has_io_uring))]
+#[cfg(all(not(has_io_uring), not(uring_engine_only)))]
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -31,16 +31,16 @@ use ringline::{AsyncEventHandler, ConfigBuilder, Connection, RinglineBuilder};
 /// Serialises the tests, which count process-wide fds.
 static FD_LOCK: Mutex<()> = Mutex::new(());
 
-#[cfg(not(has_io_uring))]
+#[cfg(all(not(has_io_uring), not(uring_engine_only)))]
 static OPEN_ISSUED: AtomicBool = AtomicBool::new(false);
-#[cfg(not(has_io_uring))]
+#[cfg(all(not(has_io_uring), not(uring_engine_only)))]
 static FIFO_PATH: OnceLock<std::path::PathBuf> = OnceLock::new();
 
 /// Opens a FIFO for reading on the disk-I/O pool from `on_start`.
-#[cfg(not(has_io_uring))]
+#[cfg(all(not(has_io_uring), not(uring_engine_only)))]
 struct FifoOpen;
 
-#[cfg(not(has_io_uring))]
+#[cfg(all(not(has_io_uring), not(uring_engine_only)))]
 impl AsyncEventHandler for FifoOpen {
     fn on_accept(&self, _conn: Connection) -> impl Future<Output = ()> + 'static {
         async {}
@@ -62,7 +62,7 @@ impl AsyncEventHandler for FifoOpen {
 }
 
 /// The process's open fds, excluding the directory handle used to list them.
-#[cfg(not(has_io_uring))]
+#[cfg(all(not(has_io_uring), not(uring_engine_only)))]
 fn open_fds() -> HashSet<RawFd> {
     std::fs::read_dir("/proc/self/fd")
         .expect("read /proc/self/fd")
@@ -89,7 +89,7 @@ fn thread_alive(prefix: &str) -> bool {
 /// thread is inside the call it stays there until the test opens the writer.
 /// On timeout, returns what the last poll read from each matching thread's
 /// `/proc/self/task/<tid>/syscall`.
-#[cfg(not(has_io_uring))]
+#[cfg(all(not(has_io_uring), not(uring_engine_only)))]
 fn wait_in_open(prefix: &str, limit: Duration) -> Result<(), String> {
     // musl's open() makes the open syscall on archs that have it, of which
     // only x86_64 is built here; glibc's makes openat.
@@ -129,8 +129,8 @@ fn wait_in_open(prefix: &str, limit: Duration) -> Result<(), String> {
     }
 }
 
-/// The disk-I/O pool runs on mio only.
-#[cfg(not(has_io_uring))]
+/// `fs::open` runs on the disk-I/O pool only without io_uring (`MioBackend`).
+#[cfg(all(not(has_io_uring), not(uring_engine_only)))]
 #[test]
 fn a_late_disk_io_open_does_not_leak_its_fd() {
     let _lock = FD_LOCK.lock().unwrap_or_else(|e| e.into_inner());

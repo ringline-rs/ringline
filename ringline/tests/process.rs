@@ -1,5 +1,5 @@
 #![allow(clippy::manual_async_fn)]
-#![cfg(has_io_uring)]
+#![cfg(any(has_io_uring, uring_engine_only))]
 //! Integration tests for async process spawning.
 
 mod common;

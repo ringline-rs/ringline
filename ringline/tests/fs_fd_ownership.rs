@@ -170,8 +170,9 @@ fn abandoned_opens_free_their_slot_and_fd() {
 
 // ── io_uring: an abandoned open's file leaves the fixed-file table ──
 
-/// Tests of io_uring's fixed-file table, which `/proc/self/fd` cannot see.
-#[cfg(has_io_uring)]
+/// Tests of io_uring's open path (both the io_uring driver and
+/// `ringline_uring_backend`).
+#[cfg(any(has_io_uring, uring_engine_only))]
 mod uring {
     use super::*;
 
@@ -253,6 +254,56 @@ mod uring {
         let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         run::<AbandonedFifoOpen>(config(1, 2)).unwrap();
     }
+
+    // ── Worker exit with in-flight fs::open leaks no fd ─────────────────
+
+    static INFLIGHT_OPEN_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+    struct ExitsWithInFlightOpens;
+
+    impl AsyncEventHandler for ExitsWithInFlightOpens {
+        fn on_start(&self) -> Option<Pin<Box<dyn Future<Output = ()> + 'static>>> {
+            Some(Box::pin(async {
+                let path = INFLIGHT_OPEN_PATH.lock().unwrap().clone().unwrap();
+                let mut opens = Vec::new();
+                for _ in 0..8 {
+                    if let Ok(fut) = ringline::fs::open(&path, OpenFlags::READ, 0) {
+                        opens.push(fut);
+                    }
+                }
+                // Request shutdown while the opens are still live on the ring,
+                // and keep the futures parked until worker exit drops tasks so
+                // none are abandoned before shutdown begins.
+                finish(Ok(()));
+                std::future::pending::<()>().await;
+                drop(opens);
+            }))
+        }
+        fn on_accept(&self, _conn: Connection) -> impl Future<Output = ()> + 'static {
+            async {}
+        }
+        fn create_for_worker(_id: usize) -> Self {
+            ExitsWithInFlightOpens
+        }
+    }
+
+    #[test]
+    fn a_worker_exiting_with_in_flight_opens_leaks_no_fd() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp_dir("exit-inflight-open");
+        let path = dir.join("file");
+        std::fs::write(&path, b"in-flight open").unwrap();
+        *INFLIGHT_OPEN_PATH.lock().unwrap() = Some(path.clone());
+        for _ in 0..5 {
+            run::<ExitsWithInFlightOpens>(config(16, 2)).unwrap();
+            assert_eq!(
+                fds_on(&path),
+                0,
+                "worker exit with in-flight fs::open leaked an fd"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// Tests of the mio backend's fd tables. On io_uring files live in the ring's
@@ -264,6 +315,7 @@ mod mio {
 
     /// Open the FIFO's write end on another thread, which completes every
     /// open of its read end that is waiting, and hold it briefly.
+    #[cfg(not(uring_engine_only))]
     fn release_fifo_readers(path: PathBuf) {
         std::thread::spawn(move || {
             let writer = std::fs::OpenOptions::new().write(true).open(&path);
@@ -313,174 +365,184 @@ mod mio {
 
     // ── A close while a write is queued: the write lands in its file (mio) ──
 
-    static RACE_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+    #[cfg(not(uring_engine_only))]
+    mod pool_fifo {
+        use super::*;
 
-    struct CloseWithQueuedWrite;
+        static RACE_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 
-    impl AsyncEventHandler for CloseWithQueuedWrite {
-        fn on_start(&self) -> Option<Pin<Box<dyn Future<Output = ()> + 'static>>> {
-            Some(Box::pin(async {
-                finish(close_with_queued_write().await);
-            }))
-        }
-        fn on_accept(&self, _conn: Connection) -> impl Future<Output = ()> + 'static {
-            async {}
-        }
-        fn create_for_worker(_id: usize) -> Self {
-            CloseWithQueuedWrite
-        }
-    }
+        struct CloseWithQueuedWrite;
 
-    static DATA: &[u8] = b"belongs to a";
-
-    async fn close_with_queued_write() -> Result<(), String> {
-        let dir = temp_dir("queued-write");
-        *RACE_DIR.lock().unwrap() = Some(dir.clone());
-        let fifo = dir.join("fifo");
-        mkfifo(&fifo);
-
-        let a = ringline::fs::create(dir.join("a"))
-            .map_err(|e| e.to_string())?
-            .await
-            .map_err(|e| e.to_string())?;
-
-        // Park the pool's only thread in an open that waits for a writer, so the
-        // write below queues behind it.
-        let blocker = ringline::fs::open(&fifo, OpenFlags::READ, 0).map_err(|e| e.to_string())?;
-        let write = ringline::fs::write_from(a, 0, bytes::Bytes::from_static(DATA));
-        ringline::fs::close(a).map_err(|e| e.to_string())?;
-
-        // A new file takes the lowest free fd number, which is `a`'s if the close
-        // released it.
-        let c = std::fs::File::create(dir.join("c")).map_err(|e| e.to_string())?;
-
-        release_fifo_readers(fifo.clone());
-        let fifo_file = blocker.await.map_err(|e| e.to_string())?;
-        ringline::fs::close(fifo_file).map_err(|e| e.to_string())?;
-        write.await.0.map_err(|e| e.to_string())?;
-        drop(c);
-        Ok(())
-    }
-
-    #[test]
-    fn a_queued_write_lands_in_its_file_after_close() {
-        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        run::<CloseWithQueuedWrite>(config(4, 1)).unwrap();
-        let dir = RACE_DIR.lock().unwrap().take().expect("dir");
-        let a = std::fs::read(dir.join("a")).expect("read a");
-        let c = std::fs::read(dir.join("c")).expect("read c");
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(
-            c, b"",
-            "the write landed in the file that reused a's fd number"
-        );
-        assert_eq!(a, DATA, "the write did not reach a");
-    }
-
-    // ── A connection task dropped while its open waits ──────────────────
-
-    static TEARDOWN_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
-    static OPEN_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    static OPEN_RESOLVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    static PROBE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-    struct OpenInConnection;
-
-    impl AsyncEventHandler for OpenInConnection {
-        fn on_start(&self) -> Option<Pin<Box<dyn Future<Output = ()> + 'static>>> {
-            Some(Box::pin(async {
-                use std::sync::atomic::Ordering;
-                while !PROBE.load(Ordering::SeqCst) {
-                    ringline::sleep(Duration::from_millis(10)).await;
-                }
-                let dir = TEARDOWN_DIR.lock().unwrap().clone().unwrap();
-                let regular = dir.join("regular");
-                // The table's only slot comes back once the abandoned open's
-                // completion has been handled.
-                let deadline = std::time::Instant::now() + Duration::from_secs(5);
-                let outcome = loop {
-                    match ringline::fs::open(&regular, OpenFlags::READ, 0) {
-                        Ok(open) => match open.await {
-                            Ok(file) => break ringline::fs::close(file).map_err(|e| e.to_string()),
-                            Err(e) => break Err(e.to_string()),
-                        },
-                        Err(e) if std::time::Instant::now() >= deadline => {
-                            break Err(format!("the abandoned open's slot was not freed: {e}"));
-                        }
-                        Err(_) => ringline::sleep(Duration::from_millis(10)).await,
-                    }
-                };
-                finish(outcome);
-            }))
-        }
-
-        fn on_accept(&self, conn: Connection) -> impl Future<Output = ()> + 'static {
-            use std::sync::atomic::Ordering;
-            let (mut tx, _rx) = conn.split();
-            async move {
-                // Close this connection while the open below is waiting, which
-                // drops this task, and the open's future with it, outside any
-                // task poll.
-                ringline::spawn(async move {
-                    ringline::sleep(Duration::from_millis(100)).await;
-                    tx.close();
-                })
-                .unwrap();
-                let fifo = TEARDOWN_DIR.lock().unwrap().clone().unwrap().join("fifo");
-                OPEN_STARTED.store(true, Ordering::SeqCst);
-                let _ = ringline::fs::open(&fifo, OpenFlags::READ, 0).unwrap().await;
-                OPEN_RESOLVED.store(true, Ordering::SeqCst);
+        impl AsyncEventHandler for CloseWithQueuedWrite {
+            fn on_start(&self) -> Option<Pin<Box<dyn Future<Output = ()> + 'static>>> {
+                Some(Box::pin(async {
+                    finish(close_with_queued_write().await);
+                }))
+            }
+            fn on_accept(&self, _conn: Connection) -> impl Future<Output = ()> + 'static {
+                async {}
+            }
+            fn create_for_worker(_id: usize) -> Self {
+                CloseWithQueuedWrite
             }
         }
 
-        fn create_for_worker(_id: usize) -> Self {
-            OpenInConnection
+        static DATA: &[u8] = b"belongs to a";
+
+        async fn close_with_queued_write() -> Result<(), String> {
+            let dir = temp_dir("queued-write");
+            *RACE_DIR.lock().unwrap() = Some(dir.clone());
+            let fifo = dir.join("fifo");
+            mkfifo(&fifo);
+
+            let a = ringline::fs::create(dir.join("a"))
+                .map_err(|e| e.to_string())?
+                .await
+                .map_err(|e| e.to_string())?;
+
+            // Park the pool's only thread in an open that waits for a writer, so the
+            // write below queues behind it.
+            let blocker =
+                ringline::fs::open(&fifo, OpenFlags::READ, 0).map_err(|e| e.to_string())?;
+            let write = ringline::fs::write_from(a, 0, bytes::Bytes::from_static(DATA));
+            ringline::fs::close(a).map_err(|e| e.to_string())?;
+
+            // A new file takes the lowest free fd number, which is `a`'s if the close
+            // released it.
+            let c = std::fs::File::create(dir.join("c")).map_err(|e| e.to_string())?;
+
+            release_fifo_readers(fifo.clone());
+            let fifo_file = blocker.await.map_err(|e| e.to_string())?;
+            ringline::fs::close(fifo_file).map_err(|e| e.to_string())?;
+            write.await.0.map_err(|e| e.to_string())?;
+            drop(c);
+            Ok(())
         }
-    }
 
-    #[test]
-    fn an_open_dropped_with_its_connection_closes() {
-        use std::sync::atomic::Ordering;
-        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        *OUTCOME.lock().unwrap() = None;
-        let dir = temp_dir("teardown");
-        std::fs::write(dir.join("regular"), b"x").unwrap();
-        let fifo = dir.join("fifo");
-        mkfifo(&fifo);
-        *TEARDOWN_DIR.lock().unwrap() = Some(dir.clone());
-
-        let (runtime, handles) = RinglineBuilder::new(config(1, 2))
-            .bind("127.0.0.1:0".parse().unwrap())
-            .launch::<OpenInConnection>()
-            .expect("launch");
-        let _client = std::net::TcpStream::connect(runtime.bound_addr().unwrap()).unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while !OPEN_STARTED.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
+        #[test]
+        fn a_queued_write_lands_in_its_file_after_close() {
+            let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+            run::<CloseWithQueuedWrite>(config(4, 1)).unwrap();
+            let dir = RACE_DIR.lock().unwrap().take().expect("dir");
+            let a = std::fs::read(dir.join("a")).expect("read a");
+            let c = std::fs::read(dir.join("c")).expect("read c");
+            let _ = std::fs::remove_dir_all(&dir);
+            assert_eq!(
+                c, b"",
+                "the write landed in the file that reused a's fd number"
+            );
+            assert_eq!(a, DATA, "the write did not reach a");
         }
-        // Let the connection close and its task go.
-        std::thread::sleep(Duration::from_millis(400));
 
-        // Complete the open, which no future is waiting for any more.
-        let writer = std::fs::OpenOptions::new().write(true).open(&fifo).unwrap();
-        std::thread::sleep(Duration::from_millis(300));
-        drop(writer);
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while fds_on(&fifo) != 0 && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
+        // ── A connection task dropped while its open waits ──────────────────
+
+        static TEARDOWN_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+        static OPEN_STARTED: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        static OPEN_RESOLVED: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        static PROBE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+        struct OpenInConnection;
+
+        impl AsyncEventHandler for OpenInConnection {
+            fn on_start(&self) -> Option<Pin<Box<dyn Future<Output = ()> + 'static>>> {
+                Some(Box::pin(async {
+                    use std::sync::atomic::Ordering;
+                    while !PROBE.load(Ordering::SeqCst) {
+                        ringline::sleep(Duration::from_millis(10)).await;
+                    }
+                    let dir = TEARDOWN_DIR.lock().unwrap().clone().unwrap();
+                    let regular = dir.join("regular");
+                    // The table's only slot comes back once the abandoned open's
+                    // completion has been handled.
+                    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                    let outcome = loop {
+                        match ringline::fs::open(&regular, OpenFlags::READ, 0) {
+                            Ok(open) => match open.await {
+                                Ok(file) => {
+                                    break ringline::fs::close(file).map_err(|e| e.to_string());
+                                }
+                                Err(e) => break Err(e.to_string()),
+                            },
+                            Err(e) if std::time::Instant::now() >= deadline => {
+                                break Err(format!("the abandoned open's slot was not freed: {e}"));
+                            }
+                            Err(_) => ringline::sleep(Duration::from_millis(10)).await,
+                        }
+                    };
+                    finish(outcome);
+                }))
+            }
+
+            fn on_accept(&self, conn: Connection) -> impl Future<Output = ()> + 'static {
+                use std::sync::atomic::Ordering;
+                let (mut tx, _rx) = conn.split();
+                async move {
+                    // Close this connection while the open below is waiting, which
+                    // drops this task, and the open's future with it, outside any
+                    // task poll.
+                    ringline::spawn(async move {
+                        ringline::sleep(Duration::from_millis(100)).await;
+                        tx.close();
+                    })
+                    .unwrap();
+                    let fifo = TEARDOWN_DIR.lock().unwrap().clone().unwrap().join("fifo");
+                    OPEN_STARTED.store(true, Ordering::SeqCst);
+                    let _ = ringline::fs::open(&fifo, OpenFlags::READ, 0).unwrap().await;
+                    OPEN_RESOLVED.store(true, Ordering::SeqCst);
+                }
+            }
+
+            fn create_for_worker(_id: usize) -> Self {
+                OpenInConnection
+            }
         }
-        let fifo_fds = fds_on(&fifo);
 
-        PROBE.store(true, Ordering::SeqCst);
-        common::join_workers(&runtime, handles);
-        drop(runtime);
-        let outcome = OUTCOME.lock().unwrap().take();
-        let _ = std::fs::remove_dir_all(&dir);
-        assert!(
-            !OPEN_RESOLVED.load(Ordering::SeqCst),
-            "the connection's task was not dropped before its open completed"
-        );
-        assert_eq!(fifo_fds, 0, "the abandoned open left the FIFO open");
-        assert_eq!(outcome, Some(Ok(())));
+        #[test]
+        fn an_open_dropped_with_its_connection_closes() {
+            use std::sync::atomic::Ordering;
+            let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+            *OUTCOME.lock().unwrap() = None;
+            let dir = temp_dir("teardown");
+            std::fs::write(dir.join("regular"), b"x").unwrap();
+            let fifo = dir.join("fifo");
+            mkfifo(&fifo);
+            *TEARDOWN_DIR.lock().unwrap() = Some(dir.clone());
+
+            let (runtime, handles) = RinglineBuilder::new(config(1, 2))
+                .bind("127.0.0.1:0".parse().unwrap())
+                .launch::<OpenInConnection>()
+                .expect("launch");
+            let _client = std::net::TcpStream::connect(runtime.bound_addr().unwrap()).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !OPEN_STARTED.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            // Let the connection close and its task go.
+            std::thread::sleep(Duration::from_millis(400));
+
+            // Complete the open, which no future is waiting for any more.
+            let writer = std::fs::OpenOptions::new().write(true).open(&fifo).unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+            drop(writer);
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while fds_on(&fifo) != 0 && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let fifo_fds = fds_on(&fifo);
+
+            PROBE.store(true, Ordering::SeqCst);
+            common::join_workers(&runtime, handles);
+            drop(runtime);
+            let outcome = OUTCOME.lock().unwrap().take();
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(
+                !OPEN_RESOLVED.load(Ordering::SeqCst),
+                "the connection's task was not dropped before its open completed"
+            );
+            assert_eq!(fifo_fds, 0, "the abandoned open left the FIFO open");
+            assert_eq!(outcome, Some(Ok(())));
+        }
     }
 }

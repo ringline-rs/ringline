@@ -16,9 +16,11 @@
 //! `IORING_OP_WRITE` and `IORING_OP_FSYNC` on that fixed file, and a close is
 //! an `IORING_OP_CLOSE`. On mio they are `open`, `pread`, `pwrite` and
 //! `fsync` on the disk-I/O pool, with `F_NOCACHE` set after the open in place
-//! of `O_DIRECT` on macOS. In a `ringline_uring_backend` build a read or
-//! write of at most 0x7fff_f000 bytes is an `IORING_OP_READ` or
-//! `IORING_OP_WRITE` on the worker's ring instead of a `pread` or `pwrite`.
+//! of `O_DIRECT` on macOS. In a `ringline_uring_backend` build `open`,
+//! `fsync`, and reads or writes of at most 0x7fff_f000 bytes run on the
+//! worker's ring (`IORING_OP_OPENAT`, `IORING_OP_FSYNC`, `IORING_OP_READ` /
+//! `IORING_OP_READ_FIXED`, `IORING_OP_WRITE` / `IORING_OP_WRITE_FIXED`), while
+//! longer reads and writes fall back to `pread` or `pwrite` on the pool.
 //! Nothing blocks the worker thread. The operations behave as the [`fs`](crate::fs) functions of the same names do: a dropped
 //! future keeps its buffer until the kernel is done with it, reads and writes
 //! are independent of each other, and [`fsync`] waits for the writes

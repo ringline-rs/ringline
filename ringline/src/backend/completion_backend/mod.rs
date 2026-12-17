@@ -199,13 +199,15 @@
 //! suite's functions on `contract_harness::Ring2Harness`, for a guest
 //! application to run, except the datagram test.
 
-// The portable driver uses the trait except `Fsync`, which it sends to the
-// disk-I/O pool; the io_uring build uses none of it. Tests use the rest.
+// The portable driver uses the trait (on `MioBackend` and `RingkernBackend`
+// `Fsync` still goes to the disk-I/O pool; on `UringBackend` `Fsync`, fs
+// metadata, and pidfd polls run on the backend too); the io_uring build uses
+// none of it. Tests use the rest.
 #![cfg_attr(not(test), allow(dead_code))]
 
 use std::io;
 use std::net::SocketAddr;
-use std::os::fd::OwnedFd;
+use std::os::fd::{OwnedFd, RawFd};
 use std::time::{Duration, Instant};
 
 use crate::RegionId;
@@ -387,15 +389,112 @@ pub(crate) enum Op<F> {
         allow(dead_code, reason = "`target` is read only by `UringBackend`")
     )]
     Cancel { fd: F, target: u64 },
+    /// Open `path` relative to `AT_FDCWD` with `flags` and `mode`. Only with
+    /// [`Caps::FS_META`].
+    ///
+    /// Result: a fresh process file descriptor (`>= 0`, `FD_CLOEXEC` set)
+    /// owned by the caller on receipt of the completion, or a negated errno.
+    /// During [`CompletionBackend::drain`] or drop, the backend reaps and
+    /// closes any fd-bearing completion not handed to the caller.
+    #[cfg_attr(
+        not(uring_engine_only),
+        allow(
+            dead_code,
+            reason = "constructed and read only under `uring_engine_only`"
+        )
+    )]
+    OpenAt {
+        path: *const libc::c_char,
+        flags: i32,
+        mode: u32,
+    },
+    /// `statx(AT_FDCWD, path, AT_STATX_SYNC_AS_STAT | ..., STATX_BASIC_STATS, buf)`.
+    /// With `nofollow`, a final symbolic link is not followed
+    /// (`AT_SYMLINK_NOFOLLOW`). `buf` points to a `libc::statx` that stays
+    /// valid until the final completion. Result: 0 or a negated errno. Only
+    /// with [`Caps::FS_META`].
+    #[cfg_attr(
+        not(uring_engine_only),
+        allow(
+            dead_code,
+            reason = "constructed and read only under `uring_engine_only`"
+        )
+    )]
+    Statx {
+        path: *const libc::c_char,
+        buf: *mut libc::c_void,
+        nofollow: bool,
+    },
+    /// `renameat(AT_FDCWD, old, AT_FDCWD, new)`. Result: 0 or a negated errno.
+    /// Only with [`Caps::FS_META`].
+    #[cfg_attr(
+        not(uring_engine_only),
+        allow(
+            dead_code,
+            reason = "constructed and read only under `uring_engine_only`"
+        )
+    )]
+    RenameAt {
+        old: *const libc::c_char,
+        new: *const libc::c_char,
+    },
+    /// `unlinkat(AT_FDCWD, path, flags)`. Result: 0 or a negated errno. Only
+    /// with [`Caps::FS_META`].
+    #[cfg_attr(
+        not(uring_engine_only),
+        allow(
+            dead_code,
+            reason = "constructed and read only under `uring_engine_only`"
+        )
+    )]
+    UnlinkAt {
+        path: *const libc::c_char,
+        flags: i32,
+    },
+    /// `mkdirat(AT_FDCWD, path, mode)`. Result: 0 or a negated errno. Only
+    /// with [`Caps::FS_META`].
+    #[cfg_attr(
+        not(uring_engine_only),
+        allow(
+            dead_code,
+            reason = "constructed and read only under `uring_engine_only`"
+        )
+    )]
+    MkDirAt {
+        path: *const libc::c_char,
+        mode: u32,
+    },
+    /// One-shot `POLLIN` poll on a Linux pidfd (`pidfd` is an un-registered
+    /// raw file descriptor owned by `Child`). Result: poll mask (`>= 0`) or a
+    /// negated errno. Only with [`Caps::PIDFD_POLL`].
+    #[cfg_attr(
+        not(uring_engine_only),
+        allow(
+            dead_code,
+            reason = "constructed and read only under `uring_engine_only`"
+        )
+    )]
+    PidfdPoll { pidfd: RawFd },
+    /// Ask the backend to cancel an in-flight [`Op::PidfdPoll`] submitted with
+    /// `user_data` `target`. Completes with 0 when found and `-ENOENT` when
+    /// not. Only with [`Caps::PIDFD_POLL`].
+    #[cfg_attr(
+        not(uring_engine_only),
+        allow(
+            dead_code,
+            reason = "constructed and read only under `uring_engine_only`"
+        )
+    )]
+    CancelPidfd { target: u64 },
     // Later extensions add operations here (multishot and
-    // segmented datagrams, file-system metadata, NVMe passthrough, process
-    // exit). A backend reports the ones it
+    // segmented datagrams, NVMe passthrough). A backend reports the ones it
     // implements through `caps()`, and the driver submits no other.
 }
 
 impl<F: Copy> Op<F> {
-    /// The descriptor the operation names.
-    pub(crate) fn fd(&self) -> F {
+    /// The registered descriptor the operation names, or `None` for
+    /// descriptorless path and pidfd operations.
+    pub(crate) fn fd(&self) -> Option<F> {
         match *self {
             Op::Recv { fd, .. }
             | Op::Send { fd, .. }
@@ -413,7 +512,14 @@ impl<F: Copy> Op<F> {
             | Op::Read { fd, .. }
             | Op::Write { fd, .. }
             | Op::Fsync { fd }
-            | Op::Cancel { fd, .. } => fd,
+            | Op::Cancel { fd, .. } => Some(fd),
+            Op::OpenAt { .. }
+            | Op::Statx { .. }
+            | Op::RenameAt { .. }
+            | Op::UnlinkAt { .. }
+            | Op::MkDirAt { .. }
+            | Op::PidfdPoll { .. }
+            | Op::CancelPidfd { .. } => None,
         }
     }
 }
@@ -528,6 +634,22 @@ impl Caps {
         allow(dead_code, reason = "read only under `uring_engine_only`")
     )]
     pub(crate) const ZERO_COPY_SENDS: Caps = Caps(1 << 7);
+    /// The backend implements [`Op::OpenAt`], [`Op::Statx`], [`Op::RenameAt`],
+    /// [`Op::UnlinkAt`], [`Op::MkDirAt`], and [`Op::Fsync`] on registered
+    /// files. Internal; not reported by the public capability query.
+    #[cfg_attr(
+        not(uring_engine_only),
+        allow(dead_code, reason = "read only under `uring_engine_only`")
+    )]
+    pub(crate) const FS_META: Caps = Caps(1 << 8);
+    /// The backend implements [`Op::PidfdPoll`] and [`Op::CancelPidfd`] for
+    /// async process exit waits. Internal; not reported by the public
+    /// capability query.
+    #[cfg_attr(
+        not(uring_engine_only),
+        allow(dead_code, reason = "read only under `uring_engine_only`")
+    )]
+    pub(crate) const PIDFD_POLL: Caps = Caps(1 << 9);
 
     #[inline]
     pub(crate) const fn union(self, other: Caps) -> Caps {
@@ -586,12 +708,12 @@ pub(crate) trait CompletionBackend: Sized {
     /// on and closes it on [`Op::Close`] or when dropped.
     fn register(&mut self, fd: OwnedFd, kind: FdKind) -> io::Result<Self::Fd>;
 
-    /// Whether `Read` and `Write` on the registered file `fd` run in the
-    /// backend. A backend may also run `Fsync` on it, or complete `Fsync`
-    /// with `-EOPNOTSUPP`; the portable driver sends `Fsync` to the disk-I/O
-    /// pool. When false the driver submits `fd`'s `Close` and
-    /// sends the file's operations elsewhere (the disk-I/O pool). Always
-    /// false without [`Caps::FILE_OPS`].
+    /// Whether `Read`, `Write`, and (with [`Caps::FS_META`]) `Fsync` on the
+    /// registered file `fd` run in the backend. Backends without
+    /// `Caps::FS_META` may complete `Fsync` with `-EOPNOTSUPP`, and the
+    /// portable driver sends `Fsync` to the disk-I/O pool on them. When false
+    /// the driver submits `fd`'s `Close` and sends the file's operations
+    /// elsewhere (the disk-I/O pool). Always false without [`Caps::FILE_OPS`].
     fn file_ops(&mut self, fd: Self::Fd) -> bool;
 
     /// Which optional operations and hints this backend implements.

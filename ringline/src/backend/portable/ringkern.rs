@@ -786,7 +786,14 @@ impl<S: Ring2Sys> CompletionBackend for RingkernBackend<S> {
     }
 
     unsafe fn submit(&mut self, op: Op<RingkernFd>, user_data: u64) -> io::Result<()> {
-        let fd = op.fd();
+        let Some(fd) = op.fd() else {
+            self.ready.push(Completion {
+                user_data,
+                result: -libc::EINVAL,
+                flags: 0,
+            });
+            return Ok(());
+        };
         let (raw, ring_file) = match self.live_fd(fd) {
             Some(FdEntry {
                 fd: Some(owned),
@@ -965,7 +972,14 @@ impl<S: Ring2Sys> CompletionBackend for RingkernBackend<S> {
                     Some(index) => self.cancel_op(index, user_data, slot, Kind::Cancel),
                 }
             }
-            Op::SendZc { .. } => {
+            Op::SendZc { .. }
+            | Op::OpenAt { .. }
+            | Op::Statx { .. }
+            | Op::RenameAt { .. }
+            | Op::UnlinkAt { .. }
+            | Op::MkDirAt { .. }
+            | Op::PidfdPoll { .. }
+            | Op::CancelPidfd { .. } => {
                 not_here(self, -libc::EINVAL);
             }
         }

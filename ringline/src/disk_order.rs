@@ -109,6 +109,14 @@ impl<S> WriteOrders<S> {
         released
     }
 
+    /// Whether `file` currently has any held fsyncs waiting for earlier writes.
+    #[cfg(uring_engine_only)]
+    pub(crate) fn has_held(&self, file: OrderKey) -> bool {
+        self.files
+            .get(&file)
+            .is_some_and(|order| !order.held.is_empty())
+    }
+
     /// Take every held fsync, at worker exit (io_uring; on mio the held
     /// requests are dropped with the driver, unsent).
     #[cfg_attr(not(has_io_uring), allow(dead_code))]

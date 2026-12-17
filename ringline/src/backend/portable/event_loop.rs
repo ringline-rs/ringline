@@ -24,10 +24,12 @@ use crate::runtime::{CURRENT_TASK_ID, Executor};
 use crate::backend::completion_backend::{Completion, CompletionBackend, Op};
 
 use super::driver::{
-    InFlightRecv, PendingSend, RecvArm, RecvBuf, SendSide, UD_CANCEL, UD_CLOSE, UD_CLOSE_DRAIN,
-    UD_CONNECT, UD_DISK, UD_FILE_CLOSE, UD_HANGUP, UD_READ_CLOSED, UD_RECV, UD_SEND, UD_SHUTDOWN,
-    UD_SOCKOPT, UD_UDP_RECV, UD_WRITABLE, decode_user_data, encode_user_data,
+    HeldFsync, InFlightRecv, PendingSend, RecvArm, RecvBuf, SendSide, UD_CANCEL, UD_CLOSE,
+    UD_CLOSE_DRAIN, UD_CONNECT, UD_DISK, UD_FILE_CLOSE, UD_HANGUP, UD_READ_CLOSED, UD_RECV,
+    UD_SEND, UD_SHUTDOWN, UD_SOCKOPT, UD_UDP_RECV, UD_WRITABLE, decode_user_data, encode_user_data,
 };
+#[cfg(uring_engine_only)]
+use super::driver::{UD_FS_META, UD_PIDFD};
 use crate::backend::udp_drain::{DrainAction, UDP_RECV_RETRY, udp_drain_action};
 
 /// Mio-based event loop (one per worker thread).
@@ -129,6 +131,8 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         self.driver.close_udp_sockets();
         let mut done = Vec::new();
         let _ = self.driver.backend.poll(&mut done);
+        #[cfg(uring_engine_only)]
+        self.driver.discard_fs_meta_completions(&done);
         self.executor.wakes.deregister();
         // A pool's threads exit when the last reference to it goes; the
         // blocking, resolver and spawner pools are shared by the workers. A
@@ -528,13 +532,23 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         let mut completions = std::mem::take(&mut self.completions);
         completions.clear();
         if let Err(e) = self.driver.backend.wait(&mut completions, timeout) {
+            #[cfg(uring_engine_only)]
+            self.driver.discard_fs_meta_completions(&completions);
+            completions.clear();
             self.completions = completions;
             self.driver.sends_submitted = submitted;
             return Err(crate::error::Error::Io(e));
         }
         #[cfg(test)]
-        if let Some(fault) = &self.driver.test_fault {
-            fault.check()?;
+        if let Some(fault) = &self.driver.test_fault
+            && let Err(e) = fault.check()
+        {
+            #[cfg(uring_engine_only)]
+            self.driver.discard_fs_meta_completions(&completions);
+            completions.clear();
+            self.completions = completions;
+            self.driver.sends_submitted = submitted;
+            return Err(e);
         }
 
         // The receives completed below are one batch: they share one
@@ -553,13 +567,71 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         Ok(())
     }
 
+    /// Send every fsync released by completed writes (#905). Under
+    /// `uring_engine_only`, any deferred `Op::Close` is submitted only after
+    /// the whole batch so multiple fsyncs released together for the same file
+    /// are all submitted before the slot enters closing state.
+    fn send_released_fsyncs(&mut self, released: Vec<HeldFsync>) {
+        #[cfg(uring_engine_only)]
+        let mut orders = Vec::new();
+        for held in released {
+            #[cfg(uring_engine_only)]
+            if let HeldFsync::Backend { order, .. } = &held {
+                orders.push(*order);
+            }
+            self.send_released_fsync(held);
+        }
+        #[cfg(uring_engine_only)]
+        for order in orders {
+            if !self.driver.write_orders.has_held(order)
+                && let Some(close_fd) = self.driver.deferred_file_closes.remove(&order)
+            {
+                // SAFETY: `Op::Close` names no memory and runs after every
+                // earlier operation on `close_fd` (contract 2).
+                let _ = unsafe {
+                    self.driver.backend.submit(
+                        Op::Close {
+                            fd: close_fd,
+                            reset: false,
+                        },
+                        encode_user_data(UD_FILE_CLOSE, 0, 0),
+                    )
+                };
+            }
+        }
+    }
+
     /// Send an fsync the completed writes before it released (#905). If the
-    /// pool has shut down, complete it with `EIO`, so its future resolves.
-    fn send_released_fsync(
-        &mut self,
-        key: crate::runtime::DiskIoKey,
-        work: Box<dyn FnOnce() -> crate::disk_io_pool::DiskIoResult + Send>,
-    ) {
+    /// pool or backend refuses it, complete it with `EIO`, so its future
+    /// resolves.
+    fn send_released_fsync(&mut self, held: HeldFsync) {
+        #[cfg(not(uring_engine_only))]
+        let (key, work) = held;
+        #[cfg(uring_engine_only)]
+        let (key, work) = match held {
+            HeldFsync::Pool((key, work)) => (key, work),
+            HeldFsync::Backend { key, fd, order: _ } => {
+                let slot = match self.driver.disk_slots_free.pop() {
+                    Some(slot) => slot,
+                    None => {
+                        self.driver.disk_slots.push(None);
+                        (self.driver.disk_slots.len() - 1) as u32
+                    }
+                };
+                self.driver.disk_slots[slot as usize] = Some((key, fd));
+                let ud = encode_user_data(UD_DISK, 0, slot);
+                // SAFETY: `Op::Fsync` names no memory.
+                if unsafe { self.driver.backend.submit(Op::Fsync { fd }, ud) }.is_err() {
+                    self.driver.disk_slots[slot as usize] = None;
+                    self.driver.disk_slots_free.push(slot);
+                    if let Some(subsystem) = self.driver.disk_io_in_flight.remove(&key) {
+                        self.driver.disk_io_counts[subsystem as usize] -= 1;
+                    }
+                    self.executor.wake_disk_io(key, -libc::EIO);
+                }
+                return;
+            }
+        };
         let sent = match (
             self.driver.disk_io_pool.as_ref(),
             self.driver.disk_io_tx.as_ref(),
@@ -824,9 +896,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         for (kind, file_index, fd) in opened_files {
             self.driver.offer_file_to_backend(kind, file_index, &fd);
         }
-        for (key, work) in released {
-            self.send_released_fsync(key, work);
-        }
+        self.send_released_fsyncs(released);
 
         // on_notify (synchronous). Set the executor's driver_state
         // thread-local so user code that calls `ringline::spawn()` /
@@ -1451,6 +1521,10 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             UD_UDP_RECV => self.complete_udp_recv(payload as usize, completion.result),
             UD_SOCKOPT => self.complete_sock_opt(conn_index, payload, completion.result),
             UD_DISK => self.complete_disk(payload, completion.result),
+            #[cfg(uring_engine_only)]
+            UD_FS_META => self.complete_fs_meta(payload, completion.result),
+            #[cfg(uring_engine_only)]
+            UD_PIDFD => self.executor.wake_pidfd(payload, completion.result),
             // Nothing waits on a `Close`: `finish_close` has released the
             // slot, and a file's or UDP socket's handle is gone.
             UD_CLOSE_DRAIN => self.driver.close_drain_completed(
@@ -1812,8 +1886,8 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         }
     }
 
-    /// A `Read` or `Write` the backend ran completed: account for it as a
-    /// pool response is, release the fsyncs held behind a write, and wake
+    /// A `Read`, `Write`, or `Fsync` the backend ran completed: account for it
+    /// as a pool response is, release the fsyncs held behind a write, and wake
     /// its waiter.
     fn complete_disk(&mut self, slot: u32, result: i32) {
         let Some(key) = self.driver.take_disk_slot(slot) else {
@@ -1825,8 +1899,79 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         self.driver.disk_io_borrowing.remove(&key);
         let released = self.driver.write_orders.end_write(key);
         self.executor.wake_disk_io_with(key, result, None);
-        for (key, work) in released {
-            self.send_released_fsync(key, work);
+        self.send_released_fsyncs(released);
+    }
+
+    /// An fs metadata operation (`OpenAt`, `Statx`, `RenameAt`, `UnlinkAt`,
+    /// `MkDirAt`) that `UringBackend` ran completed.
+    #[cfg(uring_engine_only)]
+    fn complete_fs_meta(&mut self, slot: u32, result: i32) {
+        let Some(meta) = self
+            .driver
+            .fs_meta_slots
+            .get_mut(slot as usize)
+            .and_then(Option::take)
+        else {
+            return;
+        };
+        self.driver.fs_meta_slots_free.push(slot);
+        if let Some(subsystem) = self.driver.disk_io_in_flight.remove(&meta.key) {
+            self.driver.disk_io_counts[subsystem as usize] -= 1;
+        }
+        match meta.op {
+            super::driver::FsMetaOp::Open { kind, file_index } => {
+                let opened = (result >= 0).then(|| {
+                    // SAFETY: `Op::OpenAt` installed a fresh process fd;
+                    // nothing else owns it.
+                    unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(result) }
+                });
+                let key = meta.key;
+                meta.reclaim();
+                let (files, fds) = match kind {
+                    crate::fs::FileKind::Fs => (&mut self.driver.fs_files, &mut self.driver.fs_fds),
+                    crate::fs::FileKind::DirectIo => (
+                        &mut self.driver.direct_io_files,
+                        &mut self.driver.direct_io_fds,
+                    ),
+                };
+                if self.executor.take_abandoned_open(key) {
+                    drop(opened);
+                    if let Some(files) = files {
+                        files.release(file_index);
+                    }
+                    return;
+                }
+                if let Some(opened) = opened {
+                    let fd = std::sync::Arc::new(opened);
+                    fds[file_index as usize] = Some(std::sync::Arc::clone(&fd));
+                    if self.driver.backend_files {
+                        self.driver.offer_file_to_backend(kind, file_index, &fd);
+                    }
+                    self.executor.wake_disk_io(key, 0);
+                } else {
+                    if let Some(files) = files {
+                        files.release(file_index);
+                    }
+                    self.executor.wake_disk_io(key, result);
+                }
+            }
+            super::driver::FsMetaOp::Statx { buf } => {
+                let metadata = if result >= 0 {
+                    // SAFETY: the kernel wrote `buf` before posting the CQE
+                    // and `buf` stays owned by `meta` until `reclaim`.
+                    Some(crate::fs::Metadata::from_statx(unsafe { &*buf }))
+                } else {
+                    None
+                };
+                let key = meta.key;
+                meta.reclaim();
+                self.executor.wake_disk_io_with(key, result, metadata);
+            }
+            super::driver::FsMetaOp::PathOnly => {
+                let key = meta.key;
+                meta.reclaim();
+                self.executor.wake_disk_io_with(key, result, None);
+            }
         }
     }
 
@@ -2725,6 +2870,10 @@ mod tests {
     /// the disk-I/O pool, and the next key may take the same table slot; the
     /// late response carries the old generation and is not delivered to the
     /// operation that now holds the slot (#574).
+    ///
+    /// Pool build only: under `uring_engine_only`, `fs_open` and `fs_stat` run
+    /// on `UringBackend` rather than the disk-I/O pool.
+    #[cfg(not(uring_engine_only))]
     #[test]
     fn a_late_pool_response_does_not_reach_the_slot_s_next_operation() {
         let config = ConfigBuilder::new()
@@ -2789,14 +2938,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Drain the disk-I/O channel until `key`'s result arrives, for at most
-    /// 5 s.
+    /// Drain disk-I/O completions (pool and backend) until `key`'s result
+    /// arrives, for at most 5 s.
     fn drain_until_result(
         el: &mut AsyncEventLoop<NoopHandler>,
         key: crate::runtime::DiskIoKey,
     ) -> i32 {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
+            #[cfg(uring_engine_only)]
+            let _ = el.wait_for_io(Some(Duration::ZERO));
             el.drain_channels();
             if let Some(result) = el.executor.take_disk_io_result(key) {
                 return result;
@@ -2998,9 +3149,8 @@ mod tests {
             1,
             "a later write or read does not release it"
         );
-        for (seq, work) in el.driver.write_orders.end_write(EARLIER) {
-            el.send_released_fsync(seq, work);
-        }
+        let released = el.driver.write_orders.end_write(EARLIER);
+        el.send_released_fsyncs(released);
         assert_eq!(drain_until_result(&mut el, sync_seq), 0, "fsync");
         drop(el);
         let _ = std::fs::remove_file(&path);
@@ -7063,5 +7213,271 @@ mod tests {
         );
         #[cfg(uring_engine_only)]
         assert!(!pass.entered, "the pass entered the kernel");
+    }
+
+    /// A `WaitFuture` dropped before the child exits cancels its pidfd poll
+    /// on `UringBackend`; a subsequent `WaitFuture` resolves when the child
+    /// exits and leaves no waiter or result behind.
+    #[cfg(uring_engine_only)]
+    #[test]
+    fn child_wait_cancels_poll_on_drop_and_resolves_on_exit() {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        use std::task::{Context, Poll};
+
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        #[allow(clippy::zombie_processes)]
+        let mut sleeper = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn sleep");
+        let pid = sleeper.id();
+        let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
+        assert!(raw >= 0, "pidfd_open: {}", io::Error::last_os_error());
+        let child =
+            crate::process::Child::from_parts(pid, unsafe { OwnedFd::from_raw_fd(raw as i32) });
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        let with_state_in = |el: &mut AsyncEventLoop<NoopHandler>, f: &mut dyn FnMut()| {
+            let mut ds = DriverState {
+                driver: NonNull::from(&mut el.driver),
+                executor: NonNull::from(&mut el.executor),
+            };
+            let _guard = unsafe { set_driver_state_guarded(&mut ds) };
+            f();
+        };
+
+        // Create and drop a WaitFuture while the child is still running.
+        with_state_in(&mut el, &mut || {
+            let mut fut = Box::pin(child.wait().expect("wait"));
+            assert!(fut.as_mut().poll(&mut cx).is_pending());
+            drop(fut);
+        });
+        assert!(el.executor.pidfd_waiters.is_empty());
+        assert!(el.executor.pidfd_results.is_empty());
+        // Flush and drain the cancelled poll completion.
+        let _ = el.wait_for_io(Some(Duration::from_millis(20)));
+        assert!(el.executor.pidfd_results.is_empty());
+
+        // Now kill the child and wait on it to completion.
+        sleeper.kill().expect("kill");
+        let mut fut = None;
+        with_state_in(&mut el, &mut || {
+            fut = Some(Box::pin(child.wait().expect("wait")));
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let _ = el.wait_for_io(Some(Duration::from_millis(10)));
+            let mut done = None;
+            with_state_in(&mut el, &mut || {
+                if let Poll::Ready(status) = fut.as_mut().unwrap().as_mut().poll(&mut cx) {
+                    done = Some(status);
+                }
+            });
+            if let Some(status) = done {
+                assert!(!status.expect("exit status").success(), "killed");
+                break;
+            }
+            assert!(Instant::now() < deadline, "WaitFuture never resolved");
+        }
+        with_state_in(&mut el, &mut || {
+            drop(fut.take());
+        });
+        assert!(el.executor.pidfd_waiters.is_empty());
+        assert!(el.executor.pidfd_results.is_empty());
+    }
+
+    /// `fs_mkdir`, `fs_open`, `fs_write`, held `fs_fsync` followed by
+    /// `file_close`, `fs_stat`, `fs_rename`, and `fs_unlink` all execute on
+    /// `UringBackend` (checked via `last_pushed_op`).
+    #[cfg(uring_engine_only)]
+    #[test]
+    fn fs_metadata_and_held_fsync_close_run_on_uring_backend() {
+        use crate::backend::uring::sqe;
+
+        let config = ConfigBuilder::new()
+            .workers(1)
+            .pin_to_core(false)
+            .max_connections(16)
+            .send_pool(4, 64)
+            .disk_io_threads(1)
+            .build()
+            .expect("valid test config");
+        let (mut el, _wake) = test_loop(&config);
+        let dir =
+            std::env::temp_dir().join(format!("ringline-uring-meta-el-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // mkdir on ring
+        let k = el.executor.begin_disk_io(0);
+        el.driver.backend.clear_last_pushed_op();
+        el.driver
+            .make_ctx()
+            .fs_mkdir(&dir, 0o755, k)
+            .expect("mkdir");
+        assert!(matches!(
+            el.driver.backend.last_pushed_op(),
+            Some(sqe::Op::MkDirAt { .. })
+        ));
+        assert_eq!(drain_until_result(&mut el, k), 0);
+
+        // open on ring
+        let path_a = dir.join("a.txt");
+        let k = el.executor.begin_disk_io(0);
+        el.driver.backend.clear_last_pushed_op();
+        let (idx, generation) = el
+            .driver
+            .make_ctx()
+            .fs_open(
+                &path_a,
+                crate::fs::OpenFlags::READ_WRITE
+                    | crate::fs::OpenFlags::CREATE
+                    | crate::fs::OpenFlags::TRUNCATE,
+                0o600,
+                k,
+            )
+            .expect("open");
+        assert!(matches!(
+            el.driver.backend.last_pushed_op(),
+            Some(sqe::Op::OpenAt { .. })
+        ));
+        assert_eq!(drain_until_result(&mut el, k), 0);
+        let file = crate::fs::File::new(idx, generation);
+
+        // write + two held fsyncs + close in the same poll: close defers until
+        // every held fsync in the released batch is submitted onto the ring, so
+        // the write and both fsyncs all succeed.
+        static DATA: &[u8] = b"ring-fsync-close";
+        let w_key = el.executor.begin_disk_io(0);
+        let s1_key = el.executor.begin_disk_io(0);
+        let s2_key = el.executor.begin_disk_io(0);
+        {
+            let mut ctx = el.driver.make_ctx();
+            unsafe {
+                ctx.file_write(
+                    crate::fs::FileKind::Fs,
+                    file.index,
+                    file.generation,
+                    0,
+                    DATA.as_ptr(),
+                    DATA.len() as u32,
+                    crate::buffer::fixed::RegionId::UNREGISTERED,
+                    w_key,
+                )
+            }
+            .expect("write");
+            ctx.file_fsync(crate::fs::FileKind::Fs, file.index, file.generation, s1_key)
+                .expect("fsync 1");
+            ctx.file_fsync(crate::fs::FileKind::Fs, file.index, file.generation, s2_key)
+                .expect("fsync 2");
+            assert_eq!(ctx.write_orders.held(), 2, "both fsyncs held behind write");
+            ctx.file_close(crate::fs::FileKind::Fs, file.index, file.generation)
+                .expect("close");
+        }
+        assert_eq!(
+            el.driver.deferred_file_closes.len(),
+            1,
+            "close deferred while fsyncs are held"
+        );
+        assert_eq!(drain_until_result(&mut el, w_key), DATA.len() as i32);
+        assert_eq!(drain_until_result(&mut el, s1_key), 0);
+        assert_eq!(drain_until_result(&mut el, s2_key), 0);
+        assert!(
+            el.driver.deferred_file_closes.is_empty(),
+            "deferred close submitted once all held fsyncs released"
+        );
+        assert_eq!(std::fs::read(&path_a).unwrap(), DATA);
+
+        // stat on ring
+        let k = el.executor.begin_disk_io(0);
+        el.driver.backend.clear_last_pushed_op();
+        el.driver
+            .make_ctx()
+            .fs_stat(&path_a, false, k)
+            .expect("stat");
+        assert!(matches!(
+            el.driver.backend.last_pushed_op(),
+            Some(sqe::Op::Statx { .. })
+        ));
+        assert_eq!(drain_until_result(&mut el, k), 0);
+
+        // rename on ring
+        let path_b = dir.join("b.txt");
+        let k = el.executor.begin_disk_io(0);
+        el.driver.backend.clear_last_pushed_op();
+        el.driver
+            .make_ctx()
+            .fs_rename(&path_a, &path_b, k)
+            .expect("rename");
+        assert!(matches!(
+            el.driver.backend.last_pushed_op(),
+            Some(sqe::Op::RenameAt { .. })
+        ));
+        assert_eq!(drain_until_result(&mut el, k), 0);
+        assert!(!path_a.exists() && path_b.exists());
+
+        // unlink on ring
+        let k = el.executor.begin_disk_io(0);
+        el.driver.backend.clear_last_pushed_op();
+        el.driver.make_ctx().fs_unlink(&path_b, k).expect("unlink");
+        assert!(matches!(
+            el.driver.backend.last_pushed_op(),
+            Some(sqe::Op::UnlinkAt { .. })
+        ));
+        assert_eq!(drain_until_result(&mut el, k), 0);
+        assert!(!path_b.exists());
+
+        drop(el);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An abandoned `fs_stat` on `UringBackend` does not deliver its late
+    /// completion to the next operation reusing the same `DiskIoTable` slot.
+    #[cfg(uring_engine_only)]
+    #[test]
+    fn a_late_uring_statx_does_not_reach_the_slot_s_next_operation() {
+        let config = ConfigBuilder::new()
+            .workers(1)
+            .pin_to_core(false)
+            .max_connections(16)
+            .send_pool(4, 64)
+            .disk_io_threads(1)
+            .build()
+            .expect("valid test config");
+        let (mut el, _wake) = test_loop(&config);
+        let dir =
+            std::env::temp_dir().join(format!("ringline-uring-late-statx-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let old = el.executor.begin_disk_io(0);
+        el.driver
+            .make_ctx()
+            .fs_stat(&dir.join("missing"), false, old)
+            .expect("submit stat");
+        el.executor.abandon_disk_io(old);
+        let new = el.executor.begin_disk_io(0);
+        assert_eq!(old as u32, new as u32, "the free slot is reused");
+        assert_ne!(old, new);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while el.driver.disk_io_in_flight.contains_key(&old) {
+            assert!(Instant::now() < deadline, "abandoned stat never completed");
+            let _ = el.wait_for_io(Some(Duration::from_millis(10)));
+        }
+        assert_eq!(
+            el.executor.take_disk_io_result(new),
+            None,
+            "the abandoned statx reached the slot's next operation"
+        );
+        el.driver
+            .make_ctx()
+            .fs_stat(&dir, false, new)
+            .expect("submit new stat");
+        assert_eq!(drain_until_result(&mut el, new), 0);
+
+        drop(el);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
