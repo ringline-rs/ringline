@@ -62,7 +62,14 @@ impl<F> Op<F> {
             Op::SockOpt { .. }
             | Op::SetSockOpt { .. }
             | Op::Cancel { .. }
-            | Op::ReadClosed { .. } => OpSide::Option,
+            | Op::ReadClosed { .. }
+            | Op::OpenAt { .. }
+            | Op::Statx { .. }
+            | Op::RenameAt { .. }
+            | Op::UnlinkAt { .. }
+            | Op::MkDirAt { .. }
+            | Op::PidfdPoll { .. }
+            | Op::CancelPidfd { .. } => OpSide::Option,
             Op::Read { .. } | Op::Write { .. } | Op::Fsync { .. } => OpSide::File,
         }
     }
@@ -277,7 +284,9 @@ impl TestBackend {
         let hints = self.opts.hints;
         let chunk = self.opts.send_chunk.unwrap_or(usize::MAX);
         let send_buffer = self.opts.send_buffer;
-        let fd = p.op.fd();
+        let Some(fd) = p.op.fd() else {
+            return Some((-libc::EINVAL, 0));
+        };
         let Some(s) = self.fds[fd.0].as_mut() else {
             return Some((-libc::EBADF, 0));
         };
@@ -445,9 +454,17 @@ impl TestBackend {
                 Some((len as i32, 0))
             }
             Op::Fsync { .. } => Some((0, 0)),
-            // Without `Caps::CANCEL` or `Caps::ZERO_COPY_SENDS` the driver
-            // submits none of these.
-            Op::Cancel { .. } | Op::SendZc { .. } => Some((-libc::EINVAL, 0)),
+            // Without `Caps::CANCEL`, `Caps::ZERO_COPY_SENDS`, `Caps::FS_META`,
+            // or `Caps::PIDFD_POLL` the driver submits none of these.
+            Op::Cancel { .. }
+            | Op::SendZc { .. }
+            | Op::OpenAt { .. }
+            | Op::Statx { .. }
+            | Op::RenameAt { .. }
+            | Op::UnlinkAt { .. }
+            | Op::MkDirAt { .. }
+            | Op::PidfdPoll { .. }
+            | Op::CancelPidfd { .. } => Some((-libc::EINVAL, 0)),
             // `SO_SNDBUF` reads as the scripted send buffer; the driver
             // reads no other option.
             Op::SockOpt { level, name, .. } => {
@@ -478,7 +495,7 @@ impl TestBackend {
                     // Cancel the descriptor's other operations first.
                     let mut j = 0;
                     while j < pending.len() {
-                        if j != i && pending[j].op.fd() == fd {
+                        if j != i && pending[j].op.fd() == Some(fd) {
                             let p = pending.remove(j);
                             batch.push(Completion {
                                 user_data: p.user_data,
@@ -620,7 +637,9 @@ impl CompletionBackend for TestBackend {
         if self.pending.len() >= self.limits.max_in_flight {
             return Err(io::Error::other("in-flight operation limit exceeded"));
         }
-        let kind = self.fds[op.fd().0].as_ref().map(|s| s.kind);
+        let kind = op
+            .fd()
+            .and_then(|fd| self.fds[fd.0].as_ref().map(|s| s.kind));
         let fits = match (op.side(), kind) {
             (_, None) | (OpSide::Close, _) => true,
             (OpSide::Receive | OpSide::Send, Some(k)) => k == FdKind::Stream,

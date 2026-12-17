@@ -820,7 +820,7 @@ fn a_sleep_on_another_worker_leaves_a_fired_timer_alone() {
 
 /// A child wait polled on another worker must not take over the waiter with the
 /// same sequence number on that worker. Sequence numbers start at 0 per worker.
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 #[test]
 fn a_wait_on_another_worker_leaves_its_owner_alone() {
     static FOREIGN: Mutex<Option<ringline::process::WaitFuture>> = Mutex::new(None);
@@ -873,7 +873,7 @@ fn a_wait_on_another_worker_leaves_its_owner_alone() {
 
 /// A child wait polled on another worker must leave alone a delivered result
 /// with the same sequence number.
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 #[test]
 fn a_wait_on_another_worker_leaves_a_delivered_result_alone() {
     static FOREIGN: Mutex<Option<ringline::process::WaitFuture>> = Mutex::new(None);
@@ -1495,8 +1495,8 @@ fn udp_recv_batch_timed_completes_in_futures_unordered() {
     udp_in_unordered::<UDP_RECV_BATCH_TIMED>();
 }
 
-// `Child::wait` is io_uring only.
-#[cfg(has_io_uring)]
+// `Child::wait` runs on io_uring (default driver and `ringline_uring_backend`).
+#[cfg(any(has_io_uring, uring_engine_only))]
 #[test]
 fn process_spawn_and_wait_complete_in_futures_unordered() {
     run_on_start(|| {

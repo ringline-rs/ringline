@@ -65,6 +65,85 @@ pub(crate) const UD_CLOSE_DRAIN: u8 = 13;
 /// See [`UD_RECV`]: an established TLS connection's `ReadClosed`
 /// (`Driver::submit_read_closed`). Payload = connection generation.
 pub(crate) const UD_READ_CLOSED: u8 = 14;
+/// See [`UD_RECV`]: an fs metadata operation (`OpenAt`, `Statx`, `RenameAt`,
+/// `UnlinkAt`, `MkDirAt`) in flight on `UringBackend`. Payload =
+/// `Driver::fs_meta_slots` index.
+#[cfg(uring_engine_only)]
+pub(crate) const UD_FS_META: u8 = 15;
+/// See [`UD_RECV`]: a `PidfdPoll` in flight on `UringBackend`. Payload =
+/// `WaitFuture` sequence number (`Executor::next_pidfd_seq`).
+#[cfg(uring_engine_only)]
+pub(crate) const UD_PIDFD: u8 = 16;
+
+/// An fsync held in `Driver::write_orders` until earlier writes on the same
+/// file complete (#905).
+#[cfg(not(uring_engine_only))]
+pub(crate) type HeldFsync = crate::disk_io_pool::HeldRequest;
+
+/// An fsync held in `Driver::write_orders` until earlier writes on the same
+/// file complete (#905): either a disk-I/O pool closure or an `Op::Fsync` for
+/// `UringBackend`.
+#[cfg(uring_engine_only)]
+pub(crate) enum HeldFsync {
+    Pool(crate::disk_io_pool::HeldRequest),
+    Backend {
+        key: crate::runtime::DiskIoKey,
+        fd: BackendFd,
+        order: crate::disk_order::OrderKey,
+    },
+}
+
+/// Kind of an in-flight fs metadata operation on `UringBackend`.
+#[cfg(uring_engine_only)]
+pub(crate) enum FsMetaOp {
+    Open {
+        kind: crate::fs::FileKind,
+        file_index: u16,
+    },
+    Statx {
+        /// Heap-allocated via `Box::into_raw`; reclaimed only after the
+        /// completion arrives (or after `backend.drain` returns `Ok(0)`).
+        buf: *mut libc::statx,
+    },
+    PathOnly,
+}
+
+/// Memory and accounting for one in-flight fs metadata operation on
+/// `UringBackend` (`UD_FS_META`). Raw pointers are allocated via
+/// `CString::into_raw` / `Box::into_raw` so moving the slot vector never
+/// invalidates pointers held by the kernel, and reclaimed only after
+/// completion (or after `backend.drain` returns `Ok(0)`).
+#[cfg(uring_engine_only)]
+pub(crate) struct InFlightFsMeta {
+    pub(crate) key: crate::runtime::DiskIoKey,
+    pub(crate) op: FsMetaOp,
+    pub(crate) path: *mut libc::c_char,
+    pub(crate) path2: *mut libc::c_char,
+}
+
+#[cfg(uring_engine_only)]
+impl InFlightFsMeta {
+    /// Reclaim the heap allocations owned by this entry after the kernel has
+    /// finished with them.
+    pub(crate) fn reclaim(self) {
+        if !self.path.is_null() {
+            // SAFETY: allocated with `CString::into_raw` and the operation has
+            // completed (or `backend.drain` returned 0 outstanding).
+            drop(unsafe { std::ffi::CString::from_raw(self.path) });
+        }
+        if !self.path2.is_null() {
+            // SAFETY: as above.
+            drop(unsafe { std::ffi::CString::from_raw(self.path2) });
+        }
+        if let FsMetaOp::Statx { buf } = self.op
+            && !buf.is_null()
+        {
+            // SAFETY: allocated with `Box::into_raw` and the operation has
+            // completed (or `backend.drain` returned 0 outstanding).
+            drop(unsafe { Box::from_raw(buf) });
+        }
+    }
+}
 
 pub(crate) use crate::backend::CLOSE_DRAIN_BYTES;
 
@@ -668,6 +747,12 @@ fn backend_limits(config: &Config) -> Limits {
     let zc_notifs = (u32::MAX as usize).div_ceil(MAX_SEND_BYTES) * config.send_slab_slots as usize;
     #[cfg(not(uring_engine_only))]
     let zc_notifs = 0;
+    // Headroom on `UringBackend` for concurrent `PidfdPoll` and `CancelPidfd`
+    // operations (not bounded by `max_connections`).
+    #[cfg(uring_engine_only)]
+    let pidfd_ops = 128;
+    #[cfg(not(uring_engine_only))]
+    let pidfd_ops = 0;
     Limits {
         max_fds: 2 * max_connections + drain_cap + udp + 2 * max_files,
         max_in_flight: 9 * max_connections
@@ -675,7 +760,8 @@ fn backend_limits(config: &Config) -> Limits {
             + 2 * udp
             + max_file_ops
             + 2 * max_files
-            + zc_notifs,
+            + zc_notifs
+            + pidfd_ops,
         max_file_ops,
     }
 }
@@ -999,21 +1085,31 @@ pub(crate) struct Driver {
     /// a buffer address: `fs::read_into` and `fs::write_from`. Worker exit
     /// waits for these.
     pub(crate) disk_io_borrowing: std::collections::HashSet<crate::runtime::DiskIoKey>,
-    /// The fs writes in the pool per file, and the fsyncs
-    /// held, with their keys and work, until the writes submitted before
-    /// them complete (#905). A held fsync is in `disk_io_in_flight`; at
+    /// The fs writes per file, and the fsyncs held until the writes submitted
+    /// before them complete (#905). A held fsync is in `disk_io_in_flight`; at
     /// worker exit it is dropped with the driver, unsent.
-    pub(crate) write_orders: crate::disk_order::WriteOrders<crate::disk_io_pool::HeldRequest>,
+    pub(crate) write_orders: crate::disk_order::WriteOrders<HeldFsync>,
     /// Set by [`drain_disk_io_at_exit`](Self::drain_disk_io_at_exit) when an
     /// operation was still running at its bound. A pool thread can still use
     /// the operation's buffer, so the worker leaks its event loop (#856).
     pub(crate) disk_io_outstanding: bool,
-    /// The disk-I/O key of each `Read` or `Write` in flight on the backend
-    /// ([`UD_DISK`]), and the file it runs on, indexed by the slot its
+    /// The disk-I/O key of each `Read`, `Write`, or `Fsync` in flight on the
+    /// backend ([`UD_DISK`]), and the file it runs on, indexed by the slot its
     /// `user_data` carries: a key is a full `u64` and does not fit beside
     /// the tag. `disk_slots_free` lists the empty slots.
     pub(crate) disk_slots: Vec<Option<(crate::runtime::DiskIoKey, BackendFd)>>,
     pub(crate) disk_slots_free: Vec<u32>,
+    /// In-flight fs metadata operations (`UD_FS_META`) on `UringBackend`,
+    /// indexed by the slot carried in `user_data`.
+    #[cfg(uring_engine_only)]
+    pub(crate) fs_meta_slots: Vec<Option<InFlightFsMeta>>,
+    #[cfg(uring_engine_only)]
+    pub(crate) fs_meta_slots_free: Vec<u32>,
+    /// Backend file descriptors whose `Op::Close` is deferred until held
+    /// `Op::Fsync`s in `write_orders` for that file have been submitted.
+    #[cfg(uring_engine_only)]
+    pub(crate) deferred_file_closes:
+        std::collections::HashMap<crate::disk_order::OrderKey, BackendFd>,
     /// Whether the backend can run file operations (`Caps::FILE_OPS`); when
     /// set, each opened file is offered to it.
     pub(crate) backend_files: bool,
@@ -1125,9 +1221,7 @@ impl Driver {
                 break;
             }
             done.clear();
-            if self.backend.wait(&mut done, Some(left)).is_err() {
-                break;
-            }
+            let wait_res = self.backend.wait(&mut done, Some(left));
             for c in &done {
                 let (tag, _, slot) = decode_user_data(c.user_data);
                 if tag == UD_DISK
@@ -1136,9 +1230,82 @@ impl Driver {
                     self.disk_io_borrowing.remove(&key);
                     self.disk_io_in_flight.remove(&key);
                 }
+                #[cfg(uring_engine_only)]
+                if tag == UD_FS_META {
+                    self.discard_fs_meta_at_exit(slot, c.result);
+                }
+            }
+            if wait_res.is_err() {
+                break;
             }
         }
         self.disk_io_outstanding |= self.disk_slots_free.len() < self.disk_slots.len();
+    }
+
+    /// Reclaim any `UD_FS_META` completions in `done`, closing fds installed by
+    /// `Op::OpenAt` so exit and error paths that drop a completion batch never
+    /// leak them.
+    #[cfg(uring_engine_only)]
+    pub(crate) fn discard_fs_meta_completions(
+        &mut self,
+        done: &[crate::backend::completion_backend::Completion],
+    ) {
+        for c in done {
+            let (tag, _, slot) = decode_user_data(c.user_data);
+            if tag == UD_FS_META {
+                self.discard_fs_meta_at_exit(slot, c.result);
+            }
+        }
+    }
+
+    /// Reclaim a completed `UD_FS_META` slot at worker exit, closing any fd
+    /// installed by an `Op::OpenAt` so nothing leaks.
+    #[cfg(uring_engine_only)]
+    pub(crate) fn discard_fs_meta_at_exit(&mut self, slot: u32, result: i32) {
+        let Some(meta) = self
+            .fs_meta_slots
+            .get_mut(slot as usize)
+            .and_then(Option::take)
+        else {
+            return;
+        };
+        self.fs_meta_slots_free.push(slot);
+        if matches!(meta.op, FsMetaOp::Open { .. }) && result >= 0 {
+            // SAFETY: `Op::OpenAt` installed this fresh process fd and the
+            // worker is exiting so no task will take ownership.
+            unsafe {
+                libc::close(result);
+            }
+        }
+        if let Some(subsystem) = self.disk_io_in_flight.remove(&meta.key) {
+            self.disk_io_counts[subsystem as usize] -= 1;
+        }
+        meta.reclaim();
+    }
+
+    /// Submit a one-shot `POLLIN` poll on a child's `pidfd` via `UringBackend`.
+    #[cfg(uring_engine_only)]
+    pub(crate) fn submit_pidfd_poll(
+        &mut self,
+        pidfd: std::os::fd::RawFd,
+        seq: u32,
+    ) -> io::Result<()> {
+        let ud = encode_user_data(UD_PIDFD, 0, seq);
+        // SAFETY: names no memory; `Child` keeps `pidfd` open.
+        unsafe { self.backend.submit(Op::PidfdPoll { pidfd }, ud) }
+    }
+
+    /// Best-effort cancel of an in-flight `PidfdPoll` for `seq`.
+    #[cfg(uring_engine_only)]
+    pub(crate) fn cancel_pidfd_poll(&mut self, seq: u32) {
+        let target = encode_user_data(UD_PIDFD, 0, seq);
+        // SAFETY: names no memory.
+        let _ = unsafe {
+            self.backend.submit(
+                Op::CancelPidfd { target },
+                encode_user_data(UD_CANCEL, 0, 0),
+            )
+        };
     }
 
     /// Free `disk_slots[slot]` and return the key it held.
@@ -1759,6 +1926,12 @@ impl Driver {
             disk_io_outstanding: false,
             disk_slots: Vec::new(),
             disk_slots_free: Vec::new(),
+            #[cfg(uring_engine_only)]
+            fs_meta_slots: Vec::new(),
+            #[cfg(uring_engine_only)]
+            fs_meta_slots_free: Vec::new(),
+            #[cfg(uring_engine_only)]
+            deferred_file_closes: std::collections::HashMap::new(),
             backend_files,
             defer_recv_arm,
             deferred_recv_arms: Vec::new(),
@@ -1847,6 +2020,12 @@ impl Driver {
             direct_io_fds: &mut self.direct_io_fds,
             disk_slots: &mut self.disk_slots,
             disk_slots_free: &mut self.disk_slots_free,
+            #[cfg(uring_engine_only)]
+            fs_meta_slots: &mut self.fs_meta_slots,
+            #[cfg(uring_engine_only)]
+            fs_meta_slots_free: &mut self.fs_meta_slots_free,
+            #[cfg(uring_engine_only)]
+            deferred_file_closes: &mut self.deferred_file_closes,
             fs_backend_fds: &mut self.fs_backend_fds,
             direct_io_backend_fds: &mut self.direct_io_backend_fds,
         }
@@ -3866,6 +4045,22 @@ impl Drop for Driver {
         #[cfg(not(uring_engine_only))]
         let drain_deadline = std::time::Instant::now();
         let outstanding = self.backend.drain(&mut cancelled, drain_deadline);
+        #[cfg(uring_engine_only)]
+        {
+            for c in &cancelled {
+                let (tag, _, slot) = decode_user_data(c.user_data);
+                if tag == UD_FS_META {
+                    self.discard_fs_meta_at_exit(slot, c.result);
+                }
+            }
+            // Only reclaim remaining fs metadata heap pointers once the
+            // backend confirmed zero operations remain in flight.
+            if matches!(outstanding, Ok(0)) {
+                for meta in self.fs_meta_slots.drain(..).flatten() {
+                    meta.reclaim();
+                }
+            }
+        }
         // A `CloseDrain` receive the backend could not end may still be
         // written by the kernel.
         if !matches!(outstanding, Ok(0)) {

@@ -10,6 +10,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ### Added
 
 - In the opt-in portable-driver build on io_uring
+  (`RUSTFLAGS="--cfg ringline_uring_backend"` on Linux 6.8+),
+  `process::Child::wait` waits on the child's pidfd via io_uring `PollAdd`
+  (with best-effort cancel when `WaitFuture` is dropped), and filesystem
+  metadata operations (`fs::open` / `fs::create`, `direct_io::open`,
+  `fs::stat`, `fs::symlink_metadata`, `fs::rename`, `fs::remove`, `fs::mkdir`)
+  plus `fs::fsync` / `direct_io::fsync` execute on `UringBackend` instead of
+  the blocking disk-I/O thread pool, with in-flight fd-bearing completions
+  reaped and closed before the ring drops on worker exit.
+
+- In the opt-in portable-driver build on io_uring
   (`RUSTFLAGS="--cfg ringline_uring_backend"` on Linux 6.8+), TLS records are
   sealed into send-pool slots (with receive-path sealed output waiting for
   slots when the pool is full and `SendHalf::send_pool_held` counting held
