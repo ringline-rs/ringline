@@ -249,8 +249,9 @@ for the logical send's completion; dropping it does not cancel the send.
 Backend completion handling runs either way: the completion is required to
 release pool or slab resources and advance the queue. The `build` and
 `submit_batch` of `send_parts`, and `forward_recv_buf`, return a
-`SendCompletion` the same way. On io_uring, `send_parts` can retain guarded
-user memory for zero-copy sends; on Mio guards are consumed by copying.
+`SendCompletion` the same way. On io_uring, and on mio in a
+`ringline_uring_backend` build, `send_parts` can retain guarded user memory for
+zero-copy sends; on mio otherwise guards are consumed by copying.
 
 `send_backpressured` differs from all of these in *when* it is admitted. The
 others decide at call time and fail if the send-copy pool is exhausted; this

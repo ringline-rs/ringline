@@ -2237,9 +2237,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   in-flight receive or hangup poll first and reading without waiting up to the
   1 MiB abort-drain budget) before ending the read half with the send error,
   matching the io_uring driver. A `forward_to_conn` from that connection sends
-  the drained bytes to its sink, and counts them, before it resolves. On a
-  plaintext receive or hangup error while
-  unread bytes remain in the connection's accumulator, the portable driver now
+  the drained bytes to its sink, and counts them, before it resolves, unless
+  the sink refuses them. On a plaintext receive or hangup error while unread
+  bytes remain in the connection's accumulator, the portable driver now
   records the error on the read half and leaves the connection open until the
   reader consumes the buffered bytes and closes it (matching the TLS receive
   error path).

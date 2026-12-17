@@ -1,6 +1,6 @@
 # The zero-copy `forward_recv_buf` and its `forward_hold_cap` on the portable
 # driver in a `--cfg ringline_uring_backend` build: lint, docs, doctests and
-# the Hermit checks of `ci.yml`, then the two mutations.
+# the Hermit checks of `ci.yml`, then the three mutations.
 #
 # On one VM, applies `change.patch` (an artifact: `git diff <ref>..HEAD`) to
 # `ref` and commits it, so restoring a mutated file restores the change. Then:
@@ -17,7 +17,9 @@
 #   `segment_backpressure` and the `after_forward` tests of `reader_bounds`,
 #   first as committed (they pass), then with `ZERO_COPY_FORWARD` set to
 #   `false` (the forward copies), then with the `forward_recv_over_cap` hold in
-#   `Driver::arm_recv` disabled. Each mutated run should fail.
+#   `Driver::arm_recv` disabled. Then the `forward_recv_buf_zero_copy` unit
+#   tests, as committed and with `resume_forward_recvs` arming only for a
+#   parked read. Each mutated run should fail.
 #
 # Read the `CHECK name rc=` lines in run.log: every one is 0, except the
 # `MUTANT` lines, which are non-zero when the tests catch the mutation.
@@ -150,6 +152,17 @@ echo 1 > /home/anvil/status
     sed -i 's/if self.forwards_recv_buf\[idx\] && self.forward_recv_over_cap(conn_index) {/if false \&\& self.forwards_recv_buf[idx] \&\& self.forward_recv_over_cap(conn_index) {/' $f
     git diff --stat
     run_sel; echo "MUTANT no-hold-cap rc=$?"
+    git checkout -q -- $f
+    run_unit() {
+      cargo nextest run --locked --no-fail-fast -p ringline --lib -E 'test(/forward_recv_buf_zero_copy/)'
+    }
+    check unit run_unit
+    f=ringline/src/backend/portable/event_loop.rs
+    sed -i -e 's/|| self.driver.forward_conn\[ci\].is_some()$/|| false/' \
+           -e '/fn resume_forward_recvs/,/^    }$/ s/|| self.driver.tls_rearms(conn_index)$/|| false/' \
+           -e '/fn resume_forward_recvs/,/^    }$/ s/self.driver.queue_recv_idle(conn_index);/();/' $f
+    git diff
+    run_unit; echo "MUTANT resume-reader-only rc=$?"
     git checkout -q -- $f
     git status --short
     check restored run_sel

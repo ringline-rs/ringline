@@ -3441,8 +3441,10 @@ impl SendHalf {
     /// that changes. A peer that writes more before reading than half the slab
     /// can queue, or more than the cap while other connections keep the slab
     /// over half used, stalls until it reads or that changes. A TLS connection
-    /// is not held: it uses send pool slots, and a forward fails once the pool
-    /// is exhausted.
+    /// is not held unless
+    /// [`tls_send_zc_threshold`](crate::ConfigBuilder::tls_send_zc_threshold)
+    /// is set: it uses send pool slots, and a forward fails once the pool is
+    /// exhausted.
     ///
     /// # Errors
     ///

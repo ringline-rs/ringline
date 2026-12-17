@@ -1044,9 +1044,8 @@ fn forward_recv_buf_zero_copy(
     if driver.send_queues[i].closing_refusal().is_some() {
         return None;
     }
-    // Copying the whole message into a send-pool slot is what made the
-    // io_uring driver lose to the copying driver at 16 KiB (#397). Detach
-    // the accumulator instead (O(1) freeze) and send it under a guard.
+    // Detach the accumulator (O(1) freeze) and send it under a guard, so the
+    // message is not copied.
     //
     // Only when the forward covers the whole accumulator: then the detach is
     // a single `take_frozen` with no remainder to put back, and "forwarded"

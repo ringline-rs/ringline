@@ -56,7 +56,7 @@ pub(crate) const UD_DISK: u8 = 10;
 /// See [`UD_RECV`]: the `Close` of a file registered with the backend, or
 /// of a UDP socket at exit. Nothing waits on it.
 pub(crate) const UD_FILE_CLOSE: u8 = 11;
-/// See [`UD_RECV`]: a `Cancel` of a [`UD_DISK`] operation
+/// See [`UD_RECV`]: a `Cancel` of a [`UD_DISK`] or `UD_NVME` operation
 /// (`Driver::cancel_backend_disk`, and at exit
 /// `Driver::drain_backend_disk_at_exit`), of a process exit wait's poll
 /// (`Driver::cancel_pidfd_poll`), or of the `Recv` or `Hangup` a failed
@@ -1250,8 +1250,10 @@ pub(crate) struct Driver {
     /// Per connection index: is a [`SendHalf`](crate::SendHalf) currently out?
     /// The write-side twin of `recv_half_taken`; see the io_uring driver.
     pub(crate) send_half_taken: Vec<bool>,
-    /// Queued sends allowed on a sink before its source stops reading
-    /// (`Config::forward_hold_cap`).
+    /// Queued sends allowed on a sink before its source stops reading, and,
+    /// on `UringBackend`, the send slab entries at which a connection that
+    /// used `forward_recv_buf` stops receiving while the slab is over half
+    /// used (`Config::forward_hold_cap`).
     pub(crate) forward_hold_cap: usize,
     /// Results of bounded (`send_backpressured`) sends, in completion order
     /// and keyed by the id the submitting future holds. Not per-connection:

@@ -359,7 +359,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             self.drain_forward_resumes();
             // On `UringBackend`, a connection whose `forward_recv_buf` sends
             // held its receive at `forward_hold_cap` is resumed the same way
-            // once their zero-copy notifications released the slab entries.
+            // once enough slab entries have been released.
             #[cfg(uring_engine_only)]
             self.resume_forward_recvs();
 
@@ -1107,8 +1107,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         };
         let (generation, err) = (drain.generation, drain.err);
         // A forward from this connection owns the bytes the drain read: they
-        // go to the sink first, and then the forward settles as at a close,
-        // taking the error recorded below when its future is polled.
+        // go to the sink first, and the forward then settles with the error
+        // recorded below. If the sink refuses them, the forward settles with
+        // that refusal and the bytes stay in the accumulator.
         if self.driver.forward_conn[conn_index as usize].is_some() {
             if self.driver.forward_take_accumulated(conn_index).is_none() {
                 self.driver.finish_forward_at_close(conn_index);
@@ -1118,8 +1119,12 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         self.executor.fail_recv(conn_index, generation, err);
     }
 
-    /// Arm the receives that `forward_recv_over_cap` held back, for reads
-    /// still parked on connections it no longer applies to.
+    /// Release the connections that `forward_recv_over_cap` no longer holds.
+    /// The receive is armed for a parked read, a running `forward_to_conn`
+    /// or a TLS connection reading to the peer's end (`Driver::tls_rearms`).
+    /// Any other connection is queued for a `Hangup`: the one that reported
+    /// the peer's FIN or reset may have completed while the receive it asks
+    /// for was held.
     #[cfg(uring_engine_only)]
     fn resume_forward_recvs(&mut self) {
         if self.driver.forward_recv_held_conns.is_empty() {
@@ -1137,9 +1142,14 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             }
             self.driver.forward_recv_held[ci] = false;
             if self.executor.recv_waiters[ci]
-                && let Some(err) = self.driver.arm_recv(conn_index, None)
+                || self.driver.forward_conn[ci].is_some()
+                || self.driver.tls_rearms(conn_index)
             {
-                self.fail_reader(conn_index, err);
+                if let Some(err) = self.driver.arm_recv(conn_index, None) {
+                    self.fail_reader(conn_index, err);
+                }
+            } else {
+                self.driver.queue_recv_idle(conn_index);
             }
         }
     }
@@ -10290,6 +10300,153 @@ mod tests {
             assert!(!el.driver.forward_recv_over_cap(conn_index));
             el.resume_forward_recvs();
             assert!(!el.driver.forward_recv_held[ci]);
+            assert!(matches!(
+                el.driver.backend_conns[ci].arm,
+                RecvArm::Recv { .. }
+            ));
+        }
+
+        /// Put `conn_index` over the hold cap, as `forward_recv_buf` sends
+        /// its peer has not read do, without queueing a send. Returns the
+        /// slab entries for [`release_hold`].
+        fn hold(el: &mut AsyncEventLoop<NoopHandler>, conn_index: u32) -> Vec<u16> {
+            let generation = el.driver.connections.generation(conn_index);
+            let iov = [libc::iovec {
+                iov_base: std::ptr::null_mut(),
+                iov_len: 0,
+            }];
+            let entries = (0..5)
+                .map(|_| {
+                    el.driver
+                        .send_slab
+                        .allocate(
+                            conn_index,
+                            generation,
+                            &iov,
+                            u16::MAX,
+                            [const { None }; crate::buffer::send_slab::MAX_GUARDS],
+                            0,
+                            4,
+                        )
+                        .expect("a free entry")
+                        .0
+                })
+                .collect();
+            el.driver.forwards_recv_buf[conn_index as usize] = true;
+            assert!(el.driver.forward_recv_over_cap(conn_index));
+            entries
+        }
+
+        /// Release [`hold`]'s entries and run the resume step.
+        fn release_hold(el: &mut AsyncEventLoop<NoopHandler>, conn_index: u32, entries: Vec<u16>) {
+            for idx in entries {
+                let _ = el.driver.send_slab.release(idx);
+            }
+            assert!(!el.driver.forward_recv_over_cap(conn_index));
+            el.resume_forward_recvs();
+            assert!(!el.driver.forward_recv_held[conn_index as usize]);
+        }
+
+        /// A connection held with a `Hangup` in flight and no reader, whose
+        /// peer then leaves as `leave` does: run the loop until the `Hangup`
+        /// has completed.
+        fn hold_while_the_peer_leaves(
+            el: &mut AsyncEventLoop<NoopHandler>,
+            conn_index: u32,
+            leave: impl FnOnce(),
+        ) -> Vec<u16> {
+            let ci = conn_index as usize;
+            let entries = hold(el, conn_index);
+            el.driver.queue_recv_idle(conn_index);
+            el.wait_for_io(Some(Duration::ZERO)).expect("wait_for_io");
+            assert_eq!(el.driver.backend_conns[ci].arm, RecvArm::Hangup);
+            leave();
+            pump_until(el, |el| el.driver.backend_conns[ci].arm == RecvArm::Idle);
+            entries
+        }
+
+        /// The peer's FIN arrives while the connection is held and no read is
+        /// parked: the end is seen once the hold is released.
+        #[test]
+        fn a_fin_during_a_hold_with_no_reader_is_seen_at_the_release() {
+            let mut el = zc_loop();
+            let (conn_index, client) = attach_conn(&mut el.driver);
+            let entries = hold_while_the_peer_leaves(&mut el, conn_index, || {
+                client
+                    .shutdown(std::net::Shutdown::Write)
+                    .expect("client FIN");
+            });
+            assert!(el.driver.forward_recv_held[conn_index as usize]);
+            release_hold(&mut el, conn_index, entries);
+            pump_until(&mut el, |el| {
+                el.driver
+                    .connections
+                    .get(conn_index)
+                    .is_some_and(|c| c.recv_finished())
+            });
+        }
+
+        /// The same for a reset, which closes the connection.
+        #[test]
+        fn a_reset_during_a_hold_with_no_reader_closes_by_the_release() {
+            let mut el = zc_loop();
+            let (conn_index, client) = attach_conn(&mut el.driver);
+            let entries = hold_while_the_peer_leaves(&mut el, conn_index, || reset_stream(client));
+            release_hold(&mut el, conn_index, entries);
+            pump_until(&mut el, |el| {
+                el.driver
+                    .connections
+                    .get(conn_index)
+                    .is_none_or(|c| c.close_requested())
+            });
+        }
+
+        /// A `forward_to_conn` made while its source is held, whose future
+        /// has not been polled, so no waiter is registered: the release arms
+        /// the source's receive.
+        #[test]
+        fn a_forward_made_during_a_hold_receives_after_the_release() {
+            use std::io::{Read, Write};
+            let mut el = zc_loop();
+            let (source, mut client) = attach_conn(&mut el.driver);
+            let (sink, mut sink_client) = attach_conn(&mut el.driver);
+            let entries = hold(&mut el, source);
+            el.driver.forward_conn[source as usize] =
+                Some(crate::backend::portable::driver::MioForwardState {
+                    sink_index: sink,
+                    sink_generation: el.driver.connections.generation(sink),
+                    len: 4,
+                    forwarded: 0,
+                });
+            el.driver.forward_feeder[sink as usize] = Some(source);
+            assert!(el.driver.arm_recv(source, None).is_none());
+            assert_eq!(el.driver.backend_conns[source as usize].arm, RecvArm::Idle);
+            assert!(!el.executor.recv_waiters[source as usize]);
+            client.write_all(b"ping").expect("client write");
+            release_hold(&mut el, source, entries);
+            pump_until(&mut el, |el| {
+                el.driver.forward_conn[source as usize].is_none()
+                    && !el.driver.sends_outstanding(sink as usize)
+            });
+            let mut got = [0u8; 4];
+            sink_client.read_exact(&mut got).expect("the sink's peer");
+            assert_eq!(&got, b"ping");
+        }
+
+        /// A TLS connection that reads to the peer's end with no reader
+        /// (`Driver::tls_rearms`) and was held: the release arms its receive.
+        #[test]
+        fn a_held_tls_connection_past_the_peers_end_receives_after_the_release() {
+            let mut el = zc_loop();
+            let (conn_index, _client) = attach_backend_conn_with(&mut el.driver, true);
+            let ci = conn_index as usize;
+            let _peer = install_handshaked_tls(&mut el, conn_index);
+            let entries = hold(&mut el, conn_index);
+            el.driver.backend_conns[ci].peer_end = true;
+            assert!(el.driver.tls_rearms(conn_index));
+            assert!(el.driver.arm_recv(conn_index, None).is_none());
+            assert_eq!(el.driver.backend_conns[ci].arm, RecvArm::Idle);
+            release_hold(&mut el, conn_index, entries);
             assert!(matches!(
                 el.driver.backend_conns[ci].arm,
                 RecvArm::Recv { .. }
