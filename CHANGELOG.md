@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- On the portable driver (mio on macOS and Linux, and the opt-in
+  `ringline_uring_backend` build on io_uring), `connect_unix` and (on Linux)
+  `connect_unix_abstract` are now implemented over `Op::Connect`, reporting
+  `PeerAddr::Unix(path)` for filesystem paths and `PeerAddr::Unix("")` for
+  abstract names (and returning `Unsupported` on Hermit, which has no
+  Unix-domain sockets). On Linux, a full Unix listener backlog (`-EAGAIN`) is
+  retried with exponential backoff from 50 µs to 10 ms until the connect
+  timeout expires, and resolves `WouldBlock` immediately when no timeout is
+  set, matching the io_uring driver.
+
 - In the opt-in portable-driver build on io_uring
   (`RUSTFLAGS="--cfg ringline_uring_backend"` on Linux 6.8+), NVMe passthrough
   (`open_nvme_device`, `close_nvme_device`, `nvme_lba_size`, `nvme_read`,
@@ -156,7 +166,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   An abstract listener has no file, so nothing is probed or removed;
   `Runtime::bound_addrs` reports `None` for it, as for a path listener. A
   connection from `connect_unix_abstract` reports `PeerAddr::Unix` with an
-  empty path. `connect_unix_abstract` is not implemented on mio.
+  empty path.
 
 - `ringline::supports(Capability) -> bool` reports whether this build's
   backend has a feature, so a caller can choose a code path, or skip a
@@ -241,8 +251,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   now 0.2.190, the first release with public `iovec` fields on Hermit. TCP
   and UDP listeners and connections work; on Hermit:
   - Hermit has no Unix-domain sockets: binding a Unix listener fails at
-    `socket(2)`, and `connect_unix` returns an error of kind `Other`, as on
-    every mio target. Process spawn, kill and wait return `Unsupported`.
+    `socket(2)`, and `connect_unix` returns `Unsupported`. Process spawn, kill
+    and wait return `Unsupported`.
   - File and direct I/O work on files in Hermit's file systems. Hermit has no
     `pread` or `pwrite`, so each positional read or write seeks and then reads
     or writes under one process-wide lock. Positional reads and writes do

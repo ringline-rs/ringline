@@ -1,10 +1,11 @@
-//! `connect_unix` to a listener whose backlog is full, on io_uring (L17.1 in
+//! `connect_unix` to a listener whose backlog is full, on Linux (L17.1 in
 //! `docs/journal/2026-11-send-recv-paradigms-audit.md`).
 //!
-//! `IORING_OP_CONNECT` to a full `AF_UNIX` backlog posts `-EAGAIN` at once,
-//! and a freed backlog slot completes nothing (measured on 6.8, 6.12 and
-//! 7.3, RINGLINE-35). With a connect timeout ringline retries until it runs
-//! out; without one the connect resolves `WouldBlock` at once.
+//! A nonblocking `connect(2)` or `IORING_OP_CONNECT` to a full `AF_UNIX`
+//! backlog fails with `EAGAIN` at once, and a freed backlog slot completes
+//! nothing (measured on 6.8, 6.12 and 7.3, RINGLINE-35). With a connect
+//! timeout ringline retries until it runs out; without one the connect
+//! resolves `WouldBlock` at once.
 //!
 //! Each test binds a listener, sets its backlog to 1 with a second
 //! `listen(2)`, and fills it with two blocking std connects: Linux admits a
@@ -14,7 +15,7 @@
 //!
 //! `experiments/unix-connect-backlog.toml` runs these on Linux.
 
-#![cfg(has_io_uring)]
+#![cfg(target_os = "linux")]
 #![allow(clippy::manual_async_fn)]
 
 mod common;

@@ -3303,6 +3303,30 @@ mod tests {
         );
     }
 
+    /// An unconnected `AF_UNIX` stream socket (as `connect_unix` registers
+    /// before submitting `Op::Connect`) is detected as Unix at registration so
+    /// zero-copy sends and `POLL_FIRST` receives stay off on it.
+    #[test]
+    fn unconnected_unix_stream_is_detected_as_unix() {
+        let mut b = UringBackend::setup(&Limits::default()).expect("setup");
+        // SAFETY: creating a new AF_UNIX stream socket we immediately own.
+        let raw = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+        assert!(raw >= 0, "socket: {}", io::Error::last_os_error());
+        // SAFETY: `raw` is fresh and uniquely owned here.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        let ufd = b.register(fd, FdKind::Stream).expect("register unix");
+        assert!(
+            b.is_unix(ufd),
+            "unconnected AF_UNIX socket must set unix=true"
+        );
+        let mut out = Vec::new();
+        assert_eq!(
+            b.drain(&mut out, Instant::now() + Duration::from_secs(5))
+                .expect("drain"),
+            0
+        );
+    }
+
     #[test]
     fn fixed_buffer_read_and_write_use_fixed_opcodes_and_refuse_out_of_region() {
         use crate::backend::completion_backend::contract::Harness;

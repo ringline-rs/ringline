@@ -705,16 +705,12 @@ fn conn_stream_reads_a_direct_connection() {
     );
 }
 
-#[cfg(has_io_uring)]
 static UNIX_PATH: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
-#[cfg(has_io_uring)]
 static UNIX: Mutex<Option<Result<(), String>>> = Mutex::new(None);
 
 /// A connection from `connect_unix` is direct and reads what the peer sent.
-#[cfg(has_io_uring)]
 struct UnixRead;
 
-#[cfg(has_io_uring)]
 impl AsyncEventHandler for UnixRead {
     fn on_start(&self) -> Option<Pin<Box<dyn Future<Output = ()> + 'static>>> {
         Some(Box::pin(async {
@@ -759,7 +755,6 @@ impl AsyncEventHandler for UnixRead {
     }
 }
 
-#[cfg(has_io_uring)]
 #[test]
 fn a_unix_connection_receives_directly() {
     let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());

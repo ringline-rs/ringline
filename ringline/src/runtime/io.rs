@@ -803,23 +803,22 @@ pub fn connect(addr: SocketAddr) -> TcpConnect {
 /// `SocketAddr` connections only, so TLS over a Unix socket cannot be
 /// expressed.
 ///
-/// The mio backend does not implement Unix-domain connects: awaiting the
-/// builder resolves to an error there, in every build that uses it (macOS,
-/// `force-mio`, and the `ringline_uring_backend` build). On both backends, a
-/// path longer than `sun_path` allows (103 bytes on macOS, 107 on Linux)
-/// resolves to an error of kind `InvalidInput`.
+/// On both backends, a path longer than `sun_path` allows (103 bytes on
+/// macOS, 107 on Linux) resolves to an error of kind `InvalidInput`. On
+/// Hermit, which has no Unix-domain sockets, awaiting the builder resolves to
+/// [`Unsupported`](io::ErrorKind::Unsupported).
 ///
-/// A listener whose backlog is full refuses the connect with `EAGAIN`, and on
-/// io_uring nothing reports when a backlog slot frees. With a
+/// On Linux, a listener whose backlog is full refuses the connect with
+/// `EAGAIN`, and nothing reports when a backlog slot frees. With a
 /// [`timeout`](UnixConnect::timeout), the connect is retried until the
 /// timeout runs out, with waits from 50 µs doubling to 10 ms, and then
 /// resolves [`TimedOut`](io::ErrorKind::TimedOut). It can succeed once the
 /// listener accepts: retries run at most 10 ms apart, and a slot another
 /// client takes first is not reserved for this connect. Without a timeout it
 /// resolves [`WouldBlock`](io::ErrorKind::WouldBlock) (`raw_os_error()` is
-/// `EAGAIN`) at once. A connect the submission queue refuses is handled the
-/// same way (see [`connect`]'s "Ring backpressure"), except that its
-/// `WouldBlock` has no `raw_os_error()`.
+/// `EAGAIN`) at once. On io_uring, a connect the submission queue refuses is
+/// handled the same way (see [`connect`]'s "Ring backpressure"), except that
+/// its `WouldBlock` has no `raw_os_error()`.
 ///
 /// A path containing a NUL byte, at any position, resolves to an error of
 /// kind `InvalidInput` on both backends, as
@@ -854,9 +853,8 @@ pub fn connect_unix(path: impl AsRef<std::path::Path>) -> UnixConnect {
 /// of kind `InvalidInput`.
 ///
 /// Everything else is as for [`connect_unix`]: the same
-/// [`timeout`](UnixConnect::timeout) and full-backlog handling, and the mio
-/// backend does not implement it. The connection's
-/// [`peer_addr`](crate::Connection::peer_addr) is
+/// [`timeout`](UnixConnect::timeout) and full-backlog handling, on both
+/// backends. The connection's [`peer_addr`](crate::Connection::peer_addr) is
 /// [`PeerAddr::Unix`](crate::PeerAddr::Unix) with an empty path.
 ///
 /// ```ignore
@@ -938,10 +936,10 @@ pub struct UnixConnect {
 impl UnixConnect {
     /// Fail the connect if it has not completed within `timeout`.
     ///
-    /// See [`TcpConnect::timeout`] for how the duration is treated. On
-    /// io_uring a full listener backlog, and a connect the submission queue
-    /// refuses, are retried until the timeout runs out (see [`connect_unix`]
-    /// and [`connect`]).
+    /// See [`TcpConnect::timeout`] for how the duration is treated. A full
+    /// listener backlog (on Linux), and on io_uring a connect the submission
+    /// queue refuses, are retried until the timeout runs out (see
+    /// [`connect_unix`] and [`connect`]).
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = Some(timeout);
         self
