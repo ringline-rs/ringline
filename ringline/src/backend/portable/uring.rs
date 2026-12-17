@@ -376,13 +376,20 @@ pub(crate) struct UringBackend {
     /// index in `ops` and its generation.
     backstop: Vec<(u32, u32)>,
     backstop_at: Option<Instant>,
+    /// Whether the most recently submitted `Op::Recv` pushed an SQE with
+    /// `IORING_RECVSEND_POLL_FIRST`. Read by `Driver::arm_recv` for
+    /// `metrics::recv_direct::POLL_FIRST`.
+    last_recv_poll_first: bool,
     drained: bool,
 }
 
 impl UringBackend {
     /// Create the backend for one worker, with the ring sized and flagged
     /// from `config`.
-    pub(crate) fn for_worker(config: &Config, limits: &Limits) -> io::Result<Self> {
+    pub(crate) fn for_worker(
+        config: &Config,
+        limits: &Limits,
+    ) -> Result<Self, crate::error::Error> {
         Self::for_worker_with_send_pool(config, limits, None)
     }
 
@@ -393,10 +400,9 @@ impl UringBackend {
         config: &Config,
         limits: &Limits,
         send_pool_region: Option<&MemoryRegion>,
-    ) -> io::Result<Self> {
-        crate::backend::uring::launch::check_kernel_floor(crate::memlock::KernelVersion::current())
-            .map_err(to_io)?;
-        let ring = Ring::setup(config).map_err(to_io)?;
+    ) -> Result<Self, crate::error::Error> {
+        crate::backend::uring::launch::check_kernel_floor(crate::memlock::KernelVersion::current())?;
+        let ring = Ring::setup(config)?;
         // The kernel refuses a table larger than RLIMIT_NOFILE.
         let mut rl: libc::rlimit = unsafe { std::mem::zeroed() };
         // SAFETY: `rl` outlives the call.
@@ -407,16 +413,16 @@ impl UringBackend {
         };
         let table = (limits.max_fds as u64).min(nofile).min(u64::from(u32::MAX)) as u32;
         if table > 0 {
-            ring.register_files_sparse(table).map_err(to_io)?;
+            ring.register_files_sparse(table)?;
         }
         let mut fixed_buffers =
             FixedBufferRegistry::new(&config.registered_regions, config.max_registered_regions);
         let send_pool_slot = send_pool_region.map(|r| fixed_buffers.push_send_pool(r));
-        ring.register_buffers(&fixed_buffers).map_err(to_io)?;
+        ring.register_buffers(&fixed_buffers)?;
         // SAFETY: a new eventfd, owned by the `OwnedFd` below.
         let efd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
         if efd < 0 {
-            return Err(io::Error::last_os_error());
+            return Err(io::Error::last_os_error().into());
         }
         // SAFETY: `efd` is the new descriptor and nothing else owns it.
         let efd = Arc::new(unsafe { OwnedFd::from_raw_fd(efd) });
@@ -465,6 +471,7 @@ impl UringBackend {
             wake_armed: false,
             backstop: Vec::new(),
             backstop_at: None,
+            last_recv_poll_first: false,
             drained: false,
         };
         b.arm_wake();
@@ -474,6 +481,12 @@ impl UringBackend {
     /// Fixed-buffer slot reserved for this worker's send pool, if registered.
     pub(crate) fn send_pool_slot(&self) -> Option<u16> {
         self.send_pool_slot
+    }
+
+    /// Whether the most recently submitted `Op::Recv` armed its SQE with
+    /// `IORING_RECVSEND_POLL_FIRST`.
+    pub(crate) fn last_recv_poll_first(&self) -> bool {
+        self.last_recv_poll_first
     }
 
     /// Whether registered stream descriptor `fd` is an `AF_UNIX` socket.
@@ -575,8 +588,8 @@ impl UringBackend {
     pub(crate) unsafe fn register_buf_ring(
         &mut self,
         provided: &crate::backend::ProvidedBufRing,
-    ) -> io::Result<()> {
-        self.ring.register_buf_ring(provided).map_err(to_io)?;
+    ) -> Result<(), crate::error::Error> {
+        self.ring.register_buf_ring(provided)?;
         self.pbuf_bgids.push(provided.bgid());
         Ok(())
     }
@@ -1505,7 +1518,7 @@ impl UringBackend {
         }
     }
 
-    fn start_recv(&mut self, index: u32) {
+    fn start_recv(&mut self, index: u32) -> bool {
         let slot = self.ops[index as usize].slot as usize;
         let fd = self.sqe_fd(slot);
         let s = &self.slots[slot];
@@ -1527,6 +1540,7 @@ impl UringBackend {
                 },
             )
         };
+        poll_first
     }
 
     fn arm_poll_in(&mut self, index: u32, mask: u32) {
@@ -1718,7 +1732,7 @@ impl CompletionBackend for UringBackend {
             cq_entries: 2 * sq,
             ..Config::default()
         };
-        UringBackend::for_worker(&config, limits)
+        UringBackend::for_worker(&config, limits).map_err(to_io)
     }
 
     fn register(&mut self, fd: OwnedFd, kind: FdKind) -> io::Result<UringFd> {
@@ -1897,6 +1911,9 @@ impl CompletionBackend for UringBackend {
             }
             _ => {}
         }
+        if matches!(op, Op::Recv { .. }) {
+            self.last_recv_poll_first = false;
+        }
         let Some(slot) = op.fd().and_then(|fd| self.live_slot(fd)) else {
             self.complete_now(user_data, -libc::EBADF);
             return Ok(());
@@ -1967,7 +1984,7 @@ impl CompletionBackend for UringBackend {
                     return Ok(());
                 }
                 let index = self.new_op(user_data, slot, Kind::Recv { buf, len });
-                self.start_recv(index);
+                self.last_recv_poll_first = self.start_recv(index);
             }
             Op::Hangup { .. } if stream => {
                 if self.slots[slot].pending_error.is_some() {
@@ -2581,7 +2598,7 @@ mod tests {
             cq_entries: 16,
             ..Config::default()
         };
-        UringBackend::for_worker(&config, limits)
+        UringBackend::for_worker(&config, limits).map_err(to_io)
     }
 
     contract_tests!(small_sq, LoopbackHarness::with_setup(small_sq));

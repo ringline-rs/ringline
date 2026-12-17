@@ -169,10 +169,9 @@
 //! the io_uring driver. `process::Child::wait`,
 //! filesystem opens and metadata operations (`open`/`create`, `direct_io::open`,
 //! `stat`/`symlink_metadata`, `rename`, `remove`, `mkdir`), `fsync`, and file
-//! reads and writes of up to 0x7fff_f000 bytes run on the ring, using
-//! `READ_FIXED` and `WRITE_FIXED` when their buffer names a registered region;
-//! file reads and writes longer than 0x7fff_f000 bytes fall back to the
-//! disk-I/O thread pool. UDP sockets use multishot `RECVMSG` with per-socket
+//! reads and writes run on the ring, using `READ_FIXED` and `WRITE_FIXED` when
+//! their buffer names a registered region (capping single-call transfer lengths
+//! at 0x7fff_f000 bytes as Linux does); no disk-I/O thread pool is started. UDP sockets use multishot `RECVMSG` with per-socket
 //! provided buffer rings (preserving `UDP_GRO` segment boundaries and
 //! `MSG_TRUNC` dropping on both connected and unconnected sockets) and
 //! asynchronous datagram sends with up to [`ConfigBuilder::udp_send_slots`]

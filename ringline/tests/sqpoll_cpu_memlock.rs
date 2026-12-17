@@ -7,7 +7,7 @@
 //! lowers this process's hard limit, which cannot be raised again. Other
 //! kernels do not charge rings, and with `CAP_IPC_LOCK` nothing is, so there
 //! the test passes without reaching the smaller retry.
-#![cfg(has_io_uring)]
+#![cfg(any(has_io_uring, uring_engine_only))]
 
 use std::future::Future;
 use std::time::Duration;

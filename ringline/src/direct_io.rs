@@ -16,11 +16,11 @@
 //! `IORING_OP_WRITE` and `IORING_OP_FSYNC` on that fixed file, and a close is
 //! an `IORING_OP_CLOSE`. On mio they are `open`, `pread`, `pwrite` and
 //! `fsync` on the disk-I/O pool, with `F_NOCACHE` set after the open in place
-//! of `O_DIRECT` on macOS. In a `ringline_uring_backend` build `open`,
-//! `fsync`, and reads or writes of at most 0x7fff_f000 bytes run on the
-//! worker's ring (`IORING_OP_OPENAT`, `IORING_OP_FSYNC`, `IORING_OP_READ` /
-//! `IORING_OP_READ_FIXED`, `IORING_OP_WRITE` / `IORING_OP_WRITE_FIXED`), while
-//! longer reads and writes fall back to `pread` or `pwrite` on the pool.
+//! of `O_DIRECT` on macOS. In a `ringline_uring_backend` build all direct I/O
+//! operations run on the worker's ring (`IORING_OP_OPENAT`, `IORING_OP_FSYNC`,
+//! `IORING_OP_READ` / `IORING_OP_READ_FIXED`, `IORING_OP_WRITE` /
+//! `IORING_OP_WRITE_FIXED`, capping single-call transfer lengths at
+//! 0x7fff_f000 bytes as Linux does), and no disk-I/O thread pool is started.
 //! Nothing blocks the worker thread. The operations behave as the [`fs`](crate::fs) functions of the same names do: a dropped
 //! future keeps its buffer until the kernel is done with it, reads and writes
 //! are independent of each other, and [`fsync`] waits for the writes
@@ -115,10 +115,9 @@ impl DirectIoOpenOptions {
     /// Linux 7.3 the kernel sends that write with the FUA bit set and also
     /// flushes the device's cache after it. From 7.4 it sets the FUA bit when
     /// the device supports FUA, and otherwise flushes the cache after the write
-    /// (Linux commit 0d492f40c4ad). In a `ringline_uring_backend` build, a
-    /// write of at most 0x7fff_f000 bytes to a file the backend accepted at
-    /// open is an `IORING_OP_WRITE`, as on io_uring; any other write is a
-    /// `pwrite(2)` on the disk-I/O pool.
+    /// (Linux commit 0d492f40c4ad). In a `ringline_uring_backend` build,
+    /// writes go out as `IORING_OP_WRITE` / `IORING_OP_WRITE_FIXED`, as on
+    /// io_uring.
     /// The kernel sends no FUA and no flush when the device reports a
     /// write-through cache (`/sys/block/<dev>/queue/write_cache`). On a file in
     /// a filesystem, each write also commits the metadata needed to read it

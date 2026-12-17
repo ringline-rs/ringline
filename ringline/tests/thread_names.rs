@@ -64,8 +64,9 @@ fn every_thread_has_its_documented_name() {
         .launch::<Idle>()
         .expect("launch");
 
-    // Only the mio backend runs fs on a disk-I/O pool, one per worker.
-    let disk: &[&str] = if cfg!(has_io_uring) {
+    // Without io_uring, the portable driver runs fs on a disk-I/O pool, one
+    // per worker.
+    let disk: &[&str] = if cfg!(any(has_io_uring, uring_engine_only)) {
         &[]
     } else {
         &["rl-disk-0-0", "rl-disk-0-1", "rl-disk-1-0", "rl-disk-1-1"]

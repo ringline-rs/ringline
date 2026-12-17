@@ -7,7 +7,7 @@
 //! process. The kernel compares the limit with what every process of this
 //! user has charged, so `.config/nextest.toml` runs this binary alone.
 
-#![cfg(all(target_os = "linux", has_io_uring))]
+#![cfg(all(target_os = "linux", any(has_io_uring, uring_engine_only)))]
 #![allow(clippy::manual_async_fn)]
 
 use std::future::Future;

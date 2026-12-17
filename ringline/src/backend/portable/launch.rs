@@ -117,8 +117,7 @@ impl DriverLaunch for Driver {
             blocking_rx,
             blocking_tx,
             blocking_pool,
-        )
-        .map_err(crate::error::Error::Io);
+        );
         #[cfg(any(
             uring_engine_only,
             all(target_os = "hermit", feature = "ringkern-backend")
