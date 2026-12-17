@@ -517,12 +517,14 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         }
     }
 
-    /// Step 1 of [`run`](Self::run): fire expired timers, close TLS
-    /// connections whose handshake deadline has passed, arm the UDP
-    /// receives whose retry time has come, and close the descriptors whose
-    /// `CloseDrain` deadline has passed.
+    /// Step 1 of [`run`](Self::run): fire expired timers, retry due `AF_UNIX`
+    /// connects after a full-backlog `EAGAIN`, close TLS connections whose
+    /// handshake deadline has passed, arm the UDP receives whose retry time
+    /// has come, and close the descriptors whose `CloseDrain` deadline has
+    /// passed.
     fn fire_deadlines(&mut self) {
         self.fire_expired_timers();
+        self.retry_connects(Instant::now());
         self.check_handshake_deadlines();
         self.driver.arm_due_udp_recvs(Instant::now());
         self.driver.expire_close_drains(Instant::now());
@@ -1433,9 +1435,11 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// that succeeded starts receiving on the stream (a server-speaks-first
     /// greeting, or a TLS connection's handshake) and submits what was
     /// queued; one that failed wakes its waiter with the error and closes
-    /// the connection. A `Connect` whose connection is gone was cancelled by
-    /// its `Close` (or completed just before it), and only gives back its
-    /// slot.
+    /// the connection — except an `AF_UNIX` connect with a timeout refused
+    /// with `-EAGAIN` by a full listener backlog, which is scheduled for
+    /// retry until its deadline (`retry_connects`). A `Connect` whose
+    /// connection is gone was cancelled by its `Close` (or completed just
+    /// before it), and only gives back its slot.
     fn complete_connect(&mut self, conn_index: u32, slot: u32, result: i32) {
         let Some(entry) = self
             .driver
@@ -1448,8 +1452,6 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         };
         self.driver.connect_slots_free.push(slot);
         debug_assert_eq!(entry.conn_index, conn_index);
-        // The backend is done with the address.
-        drop(entry.addr);
         if !self.is_live(conn_index, entry.generation) {
             return;
         }
@@ -1458,7 +1460,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             self.driver.backend_conns[idx].send = SendSide::Idle;
         }
         // Sends queued while the connect ran (a TLS client's flight, a
-        // `shutdown_write`) go out in the pass before the next wait.
+        // `shutdown_write`) go out in the pass before the next wait. A close
+        // requested meanwhile waits for them too, so this comes before the
+        // lifecycle check.
         self.driver.mark_send_dirty(idx);
         let Some(cs) = self.driver.connections.get_mut(conn_index) else {
             return;
@@ -1468,6 +1472,30 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         if !matches!(cs.lifecycle, Lifecycle::Connecting) {
             return;
         }
+        // A Unix listener whose backlog is full refuses with EAGAIN at once,
+        // and a freed slot completes nothing. With a connect timeout, try
+        // again until it passes; without one, resolve WouldBlock below.
+        if result == -libc::EAGAIN
+            && self.driver.connect_deadlines[idx].is_some()
+            && matches!(cs.peer_addr, Some(crate::connection::PeerAddr::Unix(_)))
+        {
+            self.driver.schedule_connect_retry(
+                conn_index,
+                entry.generation,
+                entry.addr,
+                entry.addr_len,
+                Instant::now(),
+            );
+            return;
+        }
+        // The backend is done with the address.
+        drop(entry.addr);
+        self.driver
+            .connect_retries
+            .retain(|r| !(r.conn_index == conn_index && r.generation == entry.generation));
+        let Some(cs) = self.driver.connections.get_mut(conn_index) else {
+            return;
+        };
         if self.driver.connect_deadlines[idx].take().is_some() {
             self.driver.connect_pending -= 1;
         }
@@ -2418,7 +2446,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     }
 
     /// Whether `pending_closes` holds a connection that `drain_pending_closes`
-    /// can advance now (finalize or queue a close_notify) without waiting for
+    /// can advance now (finalize, or place sealed output) without waiting for
     /// sends.
     ///
     /// `fire_deadlines` (handshake timeouts) and `release_orphans` at the top
@@ -2448,21 +2476,22 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     ///
     /// An entry with sends queued or a `Send` in flight
     /// (`Driver::close_waits_for_sends`) is retained for a later pass: the
-    /// task stays alive so its awaited
-    /// sends can complete, and each send's completion marks the connection
-    /// for its next one. A send that fails clears the queue
-    /// (`fail_connection_on_send_error`), which ends the wait. When the sends
-    /// have completed, a TLS connection queues its close_notify
-    /// (`Driver::queue_close_notify`) and waits for it the same way.
+    /// task stays alive so its awaited sends can complete, and each send's
+    /// completion marks the connection for its next one. A send that fails
+    /// clears the queue (`fail_connection_on_send_error`), which ends the
+    /// wait. A graceful TLS close (`Driver::close_connection_graceful`) or
+    /// fatal encrypt close (`DriverCtx::close`) has already queued its
+    /// close_notify (or, on `uring_engine_only`, held it in `sealed`, which
+    /// `place_sealed_at_close` places or drops here); an abrupt close
+    /// (`Driver::close_connection`) sends no alert.
     ///
     /// The wait for the sends is unbounded for an established connection's
     /// close, as on io_uring. A connection closed before its handshake or
-    /// connect completed, a close after a TLS encrypt error
-    /// (`DriverCtx::close`), and a close that queued a close_notify have a
-    /// `close_notify_deadline`. Once it passes, `finish_close` fails the
-    /// sends that did not go and closes the connection: with a FIN when a
-    /// close_notify was queued, since every earlier send was written before
-    /// it, and otherwise with a reset.
+    /// connect completed, or closed after a TLS encrypt error
+    /// (`DriverCtx::close`), has a `close_notify_deadline`. Once it passes,
+    /// `finish_close` fails the sends that did not go and closes the
+    /// connection: with a FIN when a close_notify was queued, and otherwise
+    /// with a reset.
     ///
     /// Executor cleanup runs first — the slot must not be released (and
     /// reusable) while a stale parked future, waiter flags, or a recv-sink
@@ -2494,35 +2523,6 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             if !done {
                 i += 1;
                 continue;
-            }
-            if !outstanding
-                && !aborted
-                && !deadline_passed
-                && self.driver.queue_close_notify(conn_index)
-            {
-                #[cfg(uring_engine_only)]
-                self.driver.sync_sealed(&mut self.executor);
-                // A bounded send that began waiting for send-pool capacity
-                // after `close()` would be refused behind the alert: fail
-                // it now, so it does not hold the head of the worker's
-                // capacity queue until teardown.
-                let generation = self.driver.connections.generation(conn_index);
-                self.executor.fail_waiting_bounded_sends(
-                    conn_index,
-                    generation,
-                    io::ErrorKind::NotConnected,
-                    "connection is closing",
-                );
-                #[cfg(not(uring_engine_only))]
-                {
-                    i += 1;
-                    continue;
-                }
-                #[cfg(uring_engine_only)]
-                if self.driver.close_waits_for_sends(idx) {
-                    i += 1;
-                    continue;
-                }
             }
             #[cfg(uring_engine_only)]
             {
@@ -2744,6 +2744,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             for conn_index in timed_out {
                 self.driver.connect_deadlines[conn_index as usize] = None;
                 self.driver.connect_pending -= 1;
+                self.driver
+                    .connect_retries
+                    .retain(|r| r.conn_index != conn_index);
                 let err = io::Error::new(io::ErrorKind::TimedOut, "connect timed out");
                 self.executor.wake_connect(conn_index, Err(err));
                 self.driver.close_connection(conn_index);
@@ -2751,16 +2754,107 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         }
     }
 
+    /// Resubmit `AF_UNIX` connects whose full-backlog `EAGAIN` retry is due
+    /// (`Driver::connect_retries`).
+    ///
+    /// An entry is dropped when its slot no longer holds the connect (a later
+    /// generation, a completed or closed connect). One whose deadline has
+    /// passed is not resubmitted: `fire_expired_timers` removes it and
+    /// resolves the connect `TimedOut`. An entry whose `ConnectFuture` was
+    /// dropped closes its connection, since no completion is coming.
+    pub(crate) fn retry_connects(&mut self, now: Instant) {
+        let mut i = 0;
+        while i < self.driver.connect_retries.len() {
+            let (ci, generation, next_at) = {
+                let entry = &self.driver.connect_retries[i];
+                (entry.conn_index, entry.generation, entry.next_at)
+            };
+            let idx = ci as usize;
+            let live = self.driver.connections.get(ci).is_some_and(|c| {
+                c.generation == generation && matches!(c.lifecycle, Lifecycle::Connecting)
+            });
+            if !live {
+                self.driver.connect_retries.swap_remove(i);
+                continue;
+            }
+            if !self.executor.connect_waiters[idx] {
+                self.driver.connect_retries.swap_remove(i);
+                self.driver.close_connection(ci);
+                continue;
+            }
+            let expired = self.driver.connect_deadlines[idx].is_some_and(|d| d <= now);
+            if expired {
+                // Left for `fire_expired_timers`, which removes it and
+                // resolves `TimedOut`.
+                i += 1;
+                continue;
+            }
+            match next_at {
+                Some(at) if at <= now => {}
+                _ => {
+                    i += 1;
+                    continue;
+                }
+            }
+            let Some(fd) = self.driver.backend_conns[idx].fd else {
+                self.driver.connect_retries.swap_remove(i);
+                continue;
+            };
+            let Some((storage, addr_len)) = self.driver.connect_retries[i].addr.take() else {
+                debug_assert!(false, "ConnectRetry due with no stored address");
+                self.driver.connect_retries.swap_remove(i);
+                continue;
+            };
+            let slot = match self.driver.connect_slots_free.pop() {
+                Some(slot) => slot,
+                None => {
+                    self.driver.connect_slots.push(None);
+                    (self.driver.connect_slots.len() - 1) as u32
+                }
+            };
+            let addr_ptr: *const libc::sockaddr_storage = &*storage;
+            let op = Op::Connect {
+                fd,
+                addr: addr_ptr,
+                addr_len,
+            };
+            // SAFETY: `storage` stays owned by `connect_slots[slot]` until
+            // the completion arrives, and nothing writes it.
+            let submitted = unsafe {
+                self.driver
+                    .backend
+                    .submit(op, encode_user_data(UD_CONNECT, ci, slot))
+            };
+            if submitted.is_ok() {
+                self.driver.connect_slots[slot as usize] = Some(super::driver::InFlightConnect {
+                    conn_index: ci,
+                    generation,
+                    addr: storage,
+                    addr_len,
+                });
+                self.driver.backend_conns[idx].send = SendSide::Connect { slot };
+                self.driver.connect_retries[i].next_at = None;
+            } else {
+                self.driver.connect_slots_free.push(slot);
+                self.driver
+                    .schedule_connect_retry(ci, generation, storage, addr_len, now);
+            }
+            i += 1;
+        }
+    }
+
     /// The bound on the backend's wait: the earliest of the next tick
     /// (`ConfigBuilder::tick_timeout_us`), the earliest timer (a heap peek),
-    /// TLS handshake deadline, connect deadline and close deadline. `None`,
-    /// a wait with no bound, when there is no tick and no deadline. The
-    /// io_uring driver bounds its wait the same way (`wait_bound`).
+    /// TLS handshake deadline, connect deadline, connect retry and close
+    /// deadline. `None`, a wait with no bound, when there is no tick and no
+    /// deadline. The io_uring driver bounds its wait the same way
+    /// (`wait_bound`).
     fn compute_poll_timeout(&mut self) -> Option<Duration> {
         let deadline = [
             self.executor.timer_pool.next_deadline(),
             self.driver.handshake_deadlines.next_deadline(),
             self.driver.next_connect_deadline(),
+            self.driver.next_connect_retry(),
             self.driver.next_close_deadline(),
             self.driver.next_close_drain_deadline(),
             self.driver.next_udp_retry(),
@@ -2962,7 +3056,21 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                     match result {
                         Ok(std::task::Poll::Ready(())) => {
                             // Task completed — connection handler is done.
-                            driver.close_connection(conn_index);
+                            driver.close_connection_graceful(conn_index);
+                            #[cfg(uring_engine_only)]
+                            driver.sync_sealed(executor);
+                            // A spawned task's bounded send waiting for
+                            // send-pool capacity would be refused behind the
+                            // alert: fail it now, as `ConnCtx::close` does.
+                            if driver.backend_conns[conn_index as usize].close_notify_queued {
+                                let generation = driver.connections.generation(conn_index);
+                                executor.fail_waiting_bounded_sends(
+                                    conn_index,
+                                    generation,
+                                    io::ErrorKind::NotConnected,
+                                    "connection is closing",
+                                );
+                            }
                             executor.remove_connection_task(conn_index);
                             if let Some(payload) = crate::task_panic::drop_caught(fut) {
                                 driver.panic_reporter.report(
@@ -2978,8 +3086,11 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                             }
                         }
                         Err(payload) => {
-                            let dropped = crate::task_panic::drop_caught(fut);
+                            // Close first: a half owned by a top-level future
+                            // drops below, after `catch_unwind` returned, and
+                            // would otherwise send close_notify.
                             driver.close_connection(conn_index);
+                            let dropped = crate::task_panic::drop_caught(fut);
                             executor.remove_connection_task(conn_index);
                             let site = format!("connection task (connection {conn_index} closed)");
                             driver.panic_reporter.report(&site, &*payload);
@@ -5521,8 +5632,8 @@ mod tests {
     /// Close a TLS connection with what its peer sent left unread, and run
     /// the close until its `finish_close`.
     fn close_tls_until_finished(el: &mut AsyncEventLoop<NoopHandler>, conn_index: u32) {
-        el.driver.close_connection(conn_index);
-        // The close queues the close_notify and finishes once it is sent.
+        el.driver.close_connection_graceful(conn_index);
+        // The close queued the close_notify; finish once it is sent.
         el.drain_pending_closes();
         pump_until(el, |el| !el.driver.sends_outstanding(conn_index as usize));
         el.drain_pending_closes();
@@ -5696,8 +5807,8 @@ mod tests {
         let RecvArm::Recv { slot } = el.driver.backend_conns[conn_index as usize].arm else {
             panic!("no Recv armed");
         };
-        el.driver.close_connection(conn_index);
-        // The close queues the close_notify and finishes once it is sent.
+        el.driver.close_connection_graceful(conn_index);
+        // The close queued the close_notify; finish once it is sent.
         el.drain_pending_closes();
         assert!(el.driver.pending_closes.contains(&conn_index));
         pump_until(&mut el, |el| {
@@ -7087,8 +7198,8 @@ mod tests {
     #[test]
     fn a_bounded_tls_send_after_the_close_notify_is_refused_before_it_waits() {
         let (mut el, ctx, _peer, held) = tls_conn_with_a_full_pool();
-        el.driver.close_connection(ctx.conn_index);
-        assert!(el.driver.queue_close_notify(ctx.conn_index));
+        el.driver.close_connection_graceful(ctx.conn_index);
+        assert!(el.driver.backend_conns[ctx.conn_index as usize].close_notify_queued);
         let polled = in_poll(&mut el, || {
             let mut send = std::pin::pin!(ctx.send_backpressured(b"after the alert"));
             let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
@@ -7109,8 +7220,8 @@ mod tests {
     #[test]
     fn a_tls_batch_after_the_close_notify_is_refused_before_it_waits() {
         let (mut el, ctx, _peer, held) = tls_conn_with_a_full_pool();
-        el.driver.close_connection(ctx.conn_index);
-        assert!(el.driver.queue_close_notify(ctx.conn_index));
+        el.driver.close_connection_graceful(ctx.conn_index);
+        assert!(el.driver.backend_conns[ctx.conn_index as usize].close_notify_queued);
         let polled = in_poll(&mut el, || {
             let parts = vec![crate::handler::SendPart::Copy(b"after the alert")];
             let mut send = std::pin::pin!(ctx.send_parts().submit_batch_admitted(parts));
@@ -7128,10 +7239,10 @@ mod tests {
         el.driver.send_copy_pool.release_reservation(held);
     }
 
-    /// A bounded TLS send that began waiting for capacity after `close()`,
-    /// before the close_notify was queued, fails when `drain_pending_closes`
-    /// queues the alert, instead of holding the head of the capacity queue
-    /// until teardown.
+    /// A bounded TLS send waiting for capacity fails with `NotConnected` when
+    /// `close()` runs, and a new bounded TLS send started after `close()` is
+    /// refused immediately on its first poll without entering the capacity
+    /// queue.
     #[test]
     fn a_bounded_tls_send_waiting_when_the_close_notify_is_queued_fails() {
         let config = ConfigBuilder::new()
@@ -7146,16 +7257,15 @@ mod tests {
         let (conn_index, _client) = attach_conn(&mut el.driver);
         let _peer = install_handshaked_tls(&mut el, conn_index);
         let ctx = ConnCtx::new(conn_index, el.driver.connections.generation(conn_index));
-        // Leave one slot free so `queue_close_notify` places the alert into
-        // the send pool on `uring_engine_only`, while a two-slot bounded send
-        // still waits for capacity.
+        // Leave one slot free so `close()` places the alert into the send pool
+        // on `uring_engine_only`, while a two-slot bounded send waits for
+        // capacity.
         let free = el.driver.send_copy_pool.free_count();
         let held = el
             .driver
             .send_copy_pool
             .reserve_slots(crate::buffer::send_copy::SlotOwner::NONE, free - 1)
             .expect("all but one free slot");
-        el.driver.close_connection(conn_index);
         let payload = [b'a'; 20_000];
         let mut send = Box::pin(ctx.send_backpressured(&payload));
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
@@ -7163,10 +7273,62 @@ mod tests {
             in_poll(&mut el, || send.as_mut().poll(&mut cx)).is_pending(),
             "only one slot is free"
         );
-        el.drain_pending_closes();
+        in_poll(&mut el, || ctx.close());
         assert!(
             el.driver.backend_conns[conn_index as usize].close_notify_queued,
-            "the alert is queued"
+            "the alert is queued immediately by close()"
+        );
+        match in_poll(&mut el, || send.as_mut().poll(&mut cx)) {
+            std::task::Poll::Ready(Err(e)) => {
+                assert_eq!(e.kind(), io::ErrorKind::NotConnected, "{e}");
+            }
+            std::task::Poll::Ready(Ok(_)) => panic!("accepted behind the alert"),
+            std::task::Poll::Pending => panic!("still waiting for capacity"),
+        }
+        // A fresh bounded send started after `close()` is refused on first
+        // poll, without waiting for capacity.
+        let mut after = Box::pin(ctx.send_backpressured(&payload));
+        match in_poll(&mut el, || after.as_mut().poll(&mut cx)) {
+            std::task::Poll::Ready(Err(e)) => {
+                assert_eq!(e.kind(), io::ErrorKind::NotConnected, "{e}");
+            }
+            std::task::Poll::Ready(Ok(_)) => panic!("accepted after close()"),
+            std::task::Poll::Pending => panic!("waited for capacity after close()"),
+        }
+        drop(after);
+        drop(send);
+        el.driver.send_copy_pool.release_reservation(held);
+    }
+
+    /// The same when the connection's task returns instead of calling
+    /// `close()`: a spawned writer's bounded send, waiting for capacity, fails
+    /// with `NotConnected` in the pass that polled the task.
+    #[test]
+    fn a_bounded_tls_send_waiting_when_the_connection_task_returns_fails() {
+        let (mut el, ctx, _peer, held) = tls_conn_with_a_full_pool();
+        let idx = ctx.conn_index as usize;
+        let mut send = Box::pin(ctx.send_backpressured(b"waiting"));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(
+            in_poll(&mut el, || send.as_mut().poll(&mut cx)).is_pending(),
+            "the pool is full"
+        );
+        el.executor
+            .task_slab
+            .spawn(ctx.conn_index, Box::pin(std::future::ready(())));
+        el.executor.ready_queue.push_back(ctx.conn_index);
+        el.poll_ready_tasks();
+        assert!(
+            el.driver
+                .connections
+                .get(ctx.conn_index)
+                .unwrap()
+                .close_requested(),
+            "the task's return closes the connection"
+        );
+        assert!(
+            el.driver.backend_conns[idx].close_notify_queued,
+            "with a close_notify"
         );
         match in_poll(&mut el, || send.as_mut().poll(&mut cx)) {
             std::task::Poll::Ready(Err(e)) => {
@@ -7176,6 +7338,46 @@ mod tests {
             std::task::Poll::Pending => panic!("still waiting for capacity"),
         }
         drop(send);
+        el.driver.send_copy_pool.release_reservation(held);
+    }
+
+    /// On a plaintext connection the task's return leaves such a send
+    /// waiting: no alert is queued ahead of it.
+    #[test]
+    fn a_bounded_plaintext_send_still_waits_when_the_connection_task_returns() {
+        let (mut el, _wake) = test_loop(&test_config());
+        let (conn_index, _client) = attach_conn(&mut el.driver);
+        let ctx = ConnCtx::new(conn_index, el.driver.connections.generation(conn_index));
+        let free = el.driver.send_copy_pool.free_count();
+        let held = el
+            .driver
+            .send_copy_pool
+            .reserve_slots(crate::buffer::send_copy::SlotOwner::NONE, free)
+            .expect("the free slots");
+        let mut send = Box::pin(ctx.send_backpressured(b"waiting"));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(
+            in_poll(&mut el, || send.as_mut().poll(&mut cx)).is_pending(),
+            "the pool is full"
+        );
+        el.executor
+            .task_slab
+            .spawn(conn_index, Box::pin(std::future::ready(())));
+        el.executor.ready_queue.push_back(conn_index);
+        el.poll_ready_tasks();
+        assert!(
+            el.driver
+                .connections
+                .get(conn_index)
+                .unwrap()
+                .close_requested(),
+            "the task's return closes the connection"
+        );
+        assert!(
+            in_poll(&mut el, || send.as_mut().poll(&mut cx)).is_pending(),
+            "the return failed a plaintext send"
+        );
+        in_poll(&mut el, || drop(send));
         el.driver.send_copy_pool.release_reservation(held);
     }
 
@@ -7301,6 +7503,52 @@ mod tests {
         assert!(el.driver.connect_slots[slot as usize].is_none());
         assert_eq!(el.driver.connect_slots_free, vec![slot]);
         assert!(el.executor.io_results[conn.index as usize].is_none());
+    }
+
+    /// A TLS connect closed while its `Connect` is in flight is released soon
+    /// after the `Connect` completes, whether the peer accepts or refuses. Its
+    /// queued bytes are submitted (and fail, if the connect did) rather than
+    /// holding the close until `CLOSE_NOTIFY_TIMEOUT`.
+    #[test]
+    fn a_tls_connect_closed_in_flight_is_released_when_the_connect_completes() {
+        for refuse in [false, true] {
+            let mut config = test_config();
+            // Room for the ClientHello, which `UringBackend` seals into pool
+            // slots.
+            config.send_copy_count = 4;
+            config.send_copy_slot_size = 16448;
+            let (mut el, _wake) = test_loop(&config);
+            let client = ringline_tls::ClientConfig::builder()
+                .with_root_certificates(ringline_tls::RootCertStore::empty())
+                .with_no_client_auth();
+            let max = el.driver.connections.max_slots();
+            el.driver.tls_table = Some(crate::tls::TlsTable::with_listener_configs(
+                max,
+                None,
+                Some(Arc::new(client)),
+                Vec::new(),
+            ));
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            let addr = listener.local_addr().expect("address");
+            let _listener = (!refuse).then_some(listener);
+            let conn = el
+                .driver
+                .make_ctx()
+                .start_connect_tls(addr, "localhost", None)
+                .expect("connect");
+            el.driver.close_connection(conn.index);
+            let start = Instant::now();
+            while el.driver.connections.get(conn.index).is_some() {
+                el.drain_pending_closes();
+                el.driver.submit_dirty_sends();
+                el.wait_for_io(Some(Duration::from_millis(5)))
+                    .expect("wait_for_io");
+                assert!(
+                    start.elapsed() < crate::handler::CLOSE_NOTIFY_TIMEOUT / 2,
+                    "refuse={refuse}: the close still holds its slot"
+                );
+            }
+        }
     }
 
     /// The wait's bound with no tick: none with nothing due, then a connect
@@ -7545,7 +7793,7 @@ mod tests {
         let conn_index = ctx.conn_index;
         assert!(el.driver.hold_sealed(conn_index, b"sealed", false, true));
         el.driver.sync_sealed(&mut el.executor);
-        el.driver.close_connection(conn_index);
+        el.driver.close_connection_graceful(conn_index);
 
         let dropped_before = crate::metrics::POOL
             .counter_value(crate::metrics::pool::CLOSE_NOTIFY_DROPPED)
@@ -8918,5 +9166,614 @@ mod tests {
             }
             other => panic!("expected Ready(Err(ECONNRESET)) after 5 bytes, got {other:?}"),
         }
+    }
+
+    /// Place a connecting outbound socket in `el` with an in-flight
+    /// `InFlightConnect` (not yet submitted to the backend), returning
+    /// `(conn_index, generation, connect_slot)`.
+    fn setup_connecting_slot(
+        el: &mut AsyncEventLoop<NoopHandler>,
+        fd: std::os::fd::OwnedFd,
+        storage: Box<libc::sockaddr_storage>,
+        addr_len: u32,
+        peer_addr: crate::connection::PeerAddr,
+        timeout: Option<Duration>,
+    ) -> (u32, u32, u32) {
+        let conn_index = el
+            .driver
+            .connections
+            .allocate_outbound()
+            .expect("allocate outbound");
+        let generation = el.driver.connections.generation(conn_index);
+        let registered = el
+            .driver
+            .backend
+            .register(fd, crate::backend::completion_backend::FdKind::Stream)
+            .expect("register stream");
+        let slot = match el.driver.connect_slots_free.pop() {
+            Some(slot) => slot,
+            None => {
+                el.driver.connect_slots.push(None);
+                (el.driver.connect_slots.len() - 1) as u32
+            }
+        };
+        el.driver.connect_slots[slot as usize] =
+            Some(crate::backend::portable::driver::InFlightConnect {
+                conn_index,
+                generation,
+                addr: storage,
+                addr_len,
+            });
+        let idx = conn_index as usize;
+        el.driver.backend_conns[idx] = crate::backend::portable::driver::BackendConn {
+            fd: Some(registered),
+            send: SendSide::Connect { slot },
+            ..crate::backend::portable::driver::BackendConn::default()
+        };
+        if let Some(cs) = el.driver.connections.get_mut(conn_index) {
+            cs.peer_addr = Some(peer_addr);
+        }
+        el.executor.connect_waiters[idx] = true;
+        if let Some(timeout) = timeout {
+            let ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+            el.driver.make_ctx().arm_connect_timeout(conn_index, ms);
+        }
+        (conn_index, generation, slot)
+    }
+
+    fn setup_unix_connecting_slot(
+        el: &mut AsyncEventLoop<NoopHandler>,
+        addr: &crate::backend::UnixAddr,
+        timeout: Option<Duration>,
+    ) -> (u32, u32, u32, u32) {
+        // SAFETY: plain data.
+        let mut storage: Box<libc::sockaddr_storage> = Box::new(unsafe { std::mem::zeroed() });
+        let addr_len = addr.to_sockaddr(&mut storage).expect("valid unix addr");
+        let fd = crate::backend::portable::driver::connect_unix_socket().expect("unix socket");
+        let (ci, generation, slot) =
+            setup_connecting_slot(el, fd, storage, addr_len, addr.peer_addr(), timeout);
+        (ci, generation, slot, addr_len)
+    }
+
+    fn connect_error_kind(
+        el: &AsyncEventLoop<NoopHandler>,
+        conn_index: u32,
+    ) -> Option<io::ErrorKind> {
+        match &el.executor.io_results[conn_index as usize] {
+            Some(crate::runtime::IoResult::Connect(Err(e))) => Some(e.kind()),
+            _ => None,
+        }
+    }
+
+    /// Reap the backend completion for a Connect submitted on `(conn_index, slot)`
+    /// so `connect_slots[slot]`'s boxed address stays alive until the backend is
+    /// done with it.
+    fn reap_connect_completion(el: &mut AsyncEventLoop<NoopHandler>, conn_index: u32, slot: u32) {
+        let want = encode_user_data(UD_CONNECT, conn_index, slot);
+        let mut completions = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            completions.clear();
+            el.driver
+                .backend
+                .wait(&mut completions, Some(Duration::from_millis(50)))
+                .expect("wait");
+            if completions.iter().any(|c| c.user_data == want) {
+                return;
+            }
+        }
+        panic!("backend did not complete Connect for conn {conn_index} slot {slot}");
+    }
+
+    /// A Unix connect with a timeout that a full backlog refuses with EAGAIN
+    /// is not resolved: it is scheduled for a resubmit that bounds the
+    /// worker's wait, and once due `retry_connects` submits a Connect for the
+    /// same slot and generation, with the address's length, for a path and
+    /// (on Linux) for an abstract name. A second EAGAIN doubles the wait.
+    #[test]
+    fn a_unix_connect_with_a_timeout_retries_eagain() {
+        use crate::backend::UnixAddr;
+        let pid = std::process::id();
+        let addrs: Vec<UnixAddr> = vec![
+            UnixAddr::Path(std::path::PathBuf::from(format!(
+                "/tmp/ringline-retry-unit-{pid}.sock"
+            ))),
+            #[cfg(target_os = "linux")]
+            UnixAddr::Abstract(format!("ringline-retry-unit-{pid}\0abstract").into_bytes()),
+        ];
+        for addr in &addrs {
+            unix_connect_with_a_timeout_retries_eagain(addr);
+        }
+    }
+
+    fn unix_connect_with_a_timeout_retries_eagain(addr: &crate::backend::UnixAddr) {
+        use crate::backend::portable::driver::CONNECT_RETRY_BACKOFF_MIN;
+        let mut config = test_config();
+        config.tick_timeout_us = 0;
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, generation, slot, expected_len) =
+            setup_unix_connecting_slot(&mut el, addr, Some(Duration::from_secs(60)));
+        let idx = conn_index as usize;
+
+        let before = Instant::now();
+        el.complete_connect(conn_index, slot, -libc::EAGAIN);
+        assert!(el.executor.connect_waiters[idx]);
+        assert!(el.executor.io_results[idx].is_none());
+        let conn = el.driver.connections.get(conn_index).unwrap();
+        assert!(matches!(conn.lifecycle, Lifecycle::Connecting));
+        assert_eq!(el.driver.connect_retries.len(), 1);
+        let due = el.driver.connect_retries[0].next_at.expect("scheduled");
+        assert!(due >= before + CONNECT_RETRY_BACKOFF_MIN);
+        assert!(
+            el.driver.next_connect_retry().is_some_and(|d| d <= due),
+            "the retry bounds the wait"
+        );
+        let poll_timeout = el.compute_poll_timeout().expect("retry wait bound");
+        assert!(
+            poll_timeout <= Duration::from_secs(1),
+            "poll timeout must be bounded by the retry, not the 60s connect timeout: {poll_timeout:?}"
+        );
+
+        // Not yet due: nothing is resubmitted.
+        el.retry_connects(before);
+        assert_eq!(el.driver.backend_conns[idx].send, SendSide::Idle);
+        assert_eq!(el.driver.connect_retries[0].next_at, Some(due));
+
+        // Due: a Connect is resubmitted with the same conn_index, generation,
+        // and address length.
+        el.retry_connects(due);
+        let retry_slot = match el.driver.backend_conns[idx].send {
+            SendSide::Connect { slot } => slot,
+            other => panic!("expected Connect in flight, got {other:?}"),
+        };
+        let in_flight = el.driver.connect_slots[retry_slot as usize]
+            .as_ref()
+            .expect("connect slot occupied");
+        assert_eq!(in_flight.conn_index, conn_index);
+        assert_eq!(in_flight.generation, generation);
+        assert_eq!(
+            in_flight.addr_len, expected_len,
+            "{addr:?}: expected addr_len {expected_len}, got {}",
+            in_flight.addr_len
+        );
+        assert!(el.driver.connect_retries[0].next_at.is_none());
+        reap_connect_completion(&mut el, conn_index, retry_slot);
+
+        // A second EAGAIN waits twice as long.
+        let again = Instant::now();
+        el.complete_connect(conn_index, retry_slot, -libc::EAGAIN);
+        let due2 = el.driver.connect_retries[0].next_at.expect("scheduled");
+        assert!(due2 >= again + 2 * CONNECT_RETRY_BACKOFF_MIN);
+
+        // Resubmit once more, then succeed: resolves the connect and drops the
+        // retry entry.
+        el.retry_connects(due2);
+        let final_slot = match el.driver.backend_conns[idx].send {
+            SendSide::Connect { slot } => slot,
+            other => panic!("expected Connect in flight, got {other:?}"),
+        };
+        reap_connect_completion(&mut el, conn_index, final_slot);
+        el.complete_connect(conn_index, final_slot, 0);
+        assert!(!el.executor.connect_waiters[idx]);
+        assert!(matches!(
+            el.executor.io_results[idx],
+            Some(crate::runtime::IoResult::Connect(Ok(())))
+        ));
+        el.retry_connects(Instant::now());
+        assert!(el.driver.connect_retries.is_empty());
+    }
+
+    /// The wait between retries doubles up to `CONNECT_RETRY_BACKOFF_MAX` and
+    /// stays there.
+    #[test]
+    fn the_connect_retry_backoff_is_capped() {
+        use crate::backend::portable::driver::CONNECT_RETRY_BACKOFF_MAX;
+        let (mut el, _wake) = test_loop(&test_config());
+        let now = Instant::now();
+        let mut wait = Duration::ZERO;
+        for _ in 0..12 {
+            // SAFETY: plain data.
+            let addr = Box::new(unsafe { std::mem::zeroed() });
+            el.driver.schedule_connect_retry(0, 0, addr, 0, now);
+            wait = el.driver.connect_retries[0].next_at.expect("scheduled") - now;
+            assert!(wait <= CONNECT_RETRY_BACKOFF_MAX, "{wait:?}");
+        }
+        assert_eq!(wait, CONNECT_RETRY_BACKOFF_MAX);
+    }
+
+    /// Without a timeout, or on a TCP connect, EAGAIN resolves the connect
+    /// with `WouldBlock` at once and schedules nothing.
+    #[test]
+    fn a_connect_eagain_resolves_would_block_without_a_timeout_or_on_tcp() {
+        use crate::backend::UnixAddr;
+        for (unix, timeout) in [(true, false), (false, true)] {
+            let config = test_config();
+            let (mut el, _wake) = test_loop(&config);
+            let deadline = timeout.then_some(Duration::from_secs(60));
+            let (conn_index, slot) = if unix {
+                let addr = UnixAddr::Path(std::path::PathBuf::from("/tmp/ringline-eagain.sock"));
+                let (ci, _gen, slot, _len) = setup_unix_connecting_slot(&mut el, &addr, deadline);
+                (ci, slot)
+            } else {
+                let tcp_addr: std::net::SocketAddr = "127.0.0.1:9".parse().unwrap();
+                // SAFETY: plain data.
+                let mut storage: Box<libc::sockaddr_storage> =
+                    Box::new(unsafe { std::mem::zeroed() });
+                let addr_len = crate::backend::socket_addr_to_sockaddr(tcp_addr, &mut storage);
+                let fd = crate::backend::portable::driver::connect_socket(&tcp_addr, false)
+                    .expect("tcp socket");
+                let (ci, _gen, slot) = setup_connecting_slot(
+                    &mut el,
+                    fd,
+                    storage,
+                    addr_len,
+                    crate::connection::PeerAddr::Tcp(tcp_addr),
+                    deadline,
+                );
+                (ci, slot)
+            };
+            el.complete_connect(conn_index, slot, -libc::EAGAIN);
+            assert_eq!(
+                connect_error_kind(&el, conn_index),
+                Some(io::ErrorKind::WouldBlock),
+                "unix={unix} timeout={timeout}"
+            );
+            assert!(el.driver.connect_retries.is_empty());
+        }
+    }
+
+    /// A retrying Unix connect whose deadline passes is not resubmitted;
+    /// `fire_expired_timers` drops it from the retry list and resolves it
+    /// `TimedOut`. One whose `ConnectFuture` was dropped closes its
+    /// connection.
+    #[test]
+    fn a_retrying_unix_connect_stops_at_its_deadline_or_when_abandoned() {
+        use crate::backend::UnixAddr;
+        let addr = UnixAddr::Path(std::path::PathBuf::from("/tmp/ringline-retry-stop.sock"));
+
+        // Past deadline: not resubmitted, then timed out cleanly.
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, _gen, slot, _len) =
+            setup_unix_connecting_slot(&mut el, &addr, Some(Duration::ZERO));
+        el.complete_connect(conn_index, slot, -libc::EAGAIN);
+        assert_eq!(el.driver.connect_retries.len(), 1);
+        el.retry_connects(Instant::now() + Duration::from_secs(1));
+        assert_eq!(
+            el.driver.backend_conns[conn_index as usize].send,
+            SendSide::Idle,
+            "resubmitted past the deadline"
+        );
+        el.fire_expired_timers();
+        assert!(el.driver.connect_retries.is_empty());
+        assert_eq!(
+            connect_error_kind(&el, conn_index),
+            Some(io::ErrorKind::TimedOut)
+        );
+
+        // Abandoned (`ConnectFuture` dropped): closed and removed from retry list.
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, _gen, slot, _len) =
+            setup_unix_connecting_slot(&mut el, &addr, Some(Duration::from_secs(60)));
+        el.complete_connect(conn_index, slot, -libc::EAGAIN);
+        assert_eq!(el.driver.connect_retries.len(), 1);
+        el.executor.connect_waiters[conn_index as usize] = false;
+        el.retry_connects(Instant::now());
+        assert!(el.driver.connect_retries.is_empty());
+        let conn = el.driver.connections.get(conn_index);
+        assert!(
+            conn.is_none_or(|c| c.close_requested()),
+            "an abandoned retrying connect is closed"
+        );
+    }
+
+    /// Dropping the last half closes gracefully, with a close_notify on TLS. An
+    /// unwinding handler passes `abrupt`, so the peer sees a truncated stream.
+    #[test]
+    fn the_last_half_sends_close_notify_unless_unwinding() {
+        use crate::runtime::io::{Half, release_half};
+        for abrupt in [false, true] {
+            let config = test_config();
+            let (mut el, _wake) = test_loop(&config);
+            let (conn_index, _client) = attach_backend_conn_with(&mut el.driver, true);
+            let generation = el.driver.connections.generation(conn_index);
+            let _peer = install_handshaked_tls(&mut el, conn_index);
+            el.driver.send_half_taken[conn_index as usize] = true;
+            el.driver.recv_half_taken[conn_index as usize] = true;
+
+            release_half(&mut el.driver, conn_index, generation, Half::Send, abrupt);
+            assert!(
+                !el.driver
+                    .connections
+                    .get(conn_index)
+                    .unwrap()
+                    .close_requested(),
+                "a half is still alive"
+            );
+            release_half(&mut el.driver, conn_index, generation, Half::Recv, abrupt);
+
+            assert!(
+                el.driver
+                    .connections
+                    .get(conn_index)
+                    .unwrap()
+                    .close_requested(),
+                "the last half closes"
+            );
+            assert_eq!(
+                el.driver.sends_outstanding(conn_index as usize),
+                !abrupt,
+                "close_notify went out unless unwinding"
+            );
+            assert_eq!(
+                el.driver.backend_conns[conn_index as usize].close_notify_queued, !abrupt,
+                "close_notify_queued matches abruptness"
+            );
+        }
+    }
+
+    /// `DriverCtx::close`, the fatal-encrypt close, bounds a TLS drain and
+    /// queues the close_notify immediately.
+    #[test]
+    fn ctx_close_arms_a_close_notify_deadline_on_tls() {
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, _client) = attach_backend_conn_with(&mut el.driver, true);
+        let generation = el.driver.connections.generation(conn_index);
+        let _peer = install_handshaked_tls(&mut el, conn_index);
+
+        el.driver
+            .make_ctx()
+            .close(crate::handler::ConnId::new(conn_index, generation));
+
+        assert!(
+            el.driver.send_queues[conn_index as usize]
+                .close_notify_deadline
+                .is_some()
+        );
+        assert!(
+            el.driver.sends_outstanding(conn_index as usize),
+            "the close_notify went out"
+        );
+        assert!(
+            el.driver.backend_conns[conn_index as usize].close_notify_queued,
+            "the alert is marked queued"
+        );
+    }
+
+    /// `DriverCtx::close` after a write shutdown queues no close_notify: the
+    /// FIN has been issued, and `queue_close_notify` applies the same rule to
+    /// the application's close. The deadline is still armed.
+    #[test]
+    fn ctx_close_after_a_write_shutdown_queues_no_close_notify() {
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, _client) = attach_backend_conn_with(&mut el.driver, true);
+        let generation = el.driver.connections.generation(conn_index);
+        let _peer = install_handshaked_tls(&mut el, conn_index);
+        el.driver.connections.get_mut(conn_index).unwrap().write =
+            crate::connection::WriteHalf::Shutdown;
+
+        el.driver
+            .make_ctx()
+            .close(crate::handler::ConnId::new(conn_index, generation));
+
+        let idx = conn_index as usize;
+        let state = &el.driver.send_queues[idx];
+        assert!(state.close_pending, "the close was requested");
+        assert!(
+            !el.driver.sends_outstanding(idx),
+            "no alert was queued behind the FIN"
+        );
+        #[cfg(uring_engine_only)]
+        assert!(state.sealed.is_none());
+        assert!(
+            state.close_notify_deadline.is_some(),
+            "the drain is still bounded"
+        );
+        assert!(
+            !el.driver.backend_conns[idx].close_notify_queued,
+            "no alert is marked queued"
+        );
+        assert!(
+            !el.driver
+                .tls_table
+                .as_ref()
+                .unwrap()
+                .close_notify_sent(conn_index),
+            "no alert is recorded as sent"
+        );
+    }
+
+    /// The application's close arms no deadline: a TLS drain takes as long as
+    /// the peer takes, as a plaintext one does.
+    #[test]
+    fn graceful_close_arms_no_close_notify_deadline() {
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, _client) = attach_backend_conn_with(&mut el.driver, true);
+        let _peer = install_handshaked_tls(&mut el, conn_index);
+
+        el.driver.close_connection_graceful(conn_index);
+
+        assert!(
+            el.driver
+                .connections
+                .get(conn_index)
+                .unwrap()
+                .close_requested(),
+            "the close was requested"
+        );
+        assert!(
+            el.driver.send_queues[conn_index as usize]
+                .close_notify_deadline
+                .is_none()
+        );
+        assert!(
+            el.driver.sends_outstanding(conn_index as usize),
+            "the close_notify went out"
+        );
+    }
+
+    /// Take every free slot of the send pool and return them, so a test can
+    /// make a close find the pool exhausted and then hand slots back.
+    #[cfg(uring_engine_only)]
+    fn exhaust_send_pool(el: &mut AsyncEventLoop<NoopHandler>) -> Vec<u16> {
+        let mut held = Vec::new();
+        while let Some((slot, _, _)) = el
+            .driver
+            .send_copy_pool
+            .copy_in(crate::buffer::send_copy::SlotOwner::NONE, b"x")
+        {
+            held.push(slot);
+        }
+        assert_eq!(el.driver.send_copy_pool.free_count(), 0);
+        held
+    }
+
+    /// A TLS close that finds the send pool exhausted keeps the close_notify
+    /// and queues it once a slot is free, when the close drain next runs,
+    /// instead of dropping it and committing the Close behind a bare FIN.
+    #[cfg(uring_engine_only)]
+    #[test]
+    fn close_notify_waits_for_a_pool_slot_when_the_pool_is_exhausted_at_close() {
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, _client) = attach_backend_conn_with(&mut el.driver, true);
+        let idx = conn_index as usize;
+        let _peer = install_handshaked_tls(&mut el, conn_index);
+        let mut held = exhaust_send_pool(&mut el);
+
+        el.driver.close_connection_graceful(conn_index);
+        assert!(
+            !el.driver.sends_outstanding(idx),
+            "test premise: nothing could be queued with the pool exhausted"
+        );
+        assert!(el.driver.send_queues[idx].close_pending);
+        assert!(el.driver.sealed_waiting(conn_index));
+
+        // A slot comes back (another connection's send completed), and the
+        // end-of-iteration drain runs.
+        el.driver.send_copy_pool.release(held.pop().unwrap());
+        el.drain_pending_closes();
+        assert!(
+            el.driver.sends_outstanding(idx),
+            "the close_notify went out once a slot was free"
+        );
+        assert!(
+            el.driver.send_queues[idx].close_pending
+                && el.driver.pending_closes.contains(&conn_index),
+            "the Close waits behind the alert"
+        );
+        assert!(
+            el.driver
+                .tls_table
+                .as_ref()
+                .unwrap()
+                .close_notify_sent(conn_index),
+            "the alert is recorded as sent"
+        );
+        for slot in held {
+            el.driver.send_copy_pool.release(slot);
+        }
+    }
+
+    /// A close_notify that still finds no slot when the close drain runs is
+    /// dropped, and the connection does not record it as sent: the peer gets
+    /// a bare FIN and reads the stream as truncated, and the flag must say so.
+    #[cfg(uring_engine_only)]
+    #[test]
+    fn close_notify_dropped_for_lack_of_a_slot_is_not_recorded_as_sent() {
+        use metriken::CounterGroupMetric;
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, _client) = attach_backend_conn_with(&mut el.driver, true);
+        let idx = conn_index as usize;
+        let _peer = install_handshaked_tls(&mut el, conn_index);
+        let held = exhaust_send_pool(&mut el);
+
+        el.driver.close_connection_graceful(conn_index);
+        let dropped_before = crate::metrics::POOL
+            .counter_value(crate::metrics::pool::CLOSE_NOTIFY_DROPPED)
+            .unwrap_or(0);
+        el.drain_pending_closes();
+        assert!(
+            !el.driver.pending_closes.contains(&conn_index),
+            "the Close is committed without the alert"
+        );
+        assert!(!el.driver.sends_outstanding(idx));
+        assert_eq!(el.driver.bare_fin_closes, 1);
+        assert!(
+            !el.driver.backend_conns[idx].close_notify_queued,
+            "no alert is marked queued"
+        );
+        assert!(
+            !el.driver
+                .tls_table
+                .as_ref()
+                .unwrap()
+                .close_notify_sent(conn_index),
+            "a dropped close_notify must not remain recorded as sent"
+        );
+        assert!(
+            crate::metrics::POOL
+                .counter_value(crate::metrics::pool::CLOSE_NOTIFY_DROPPED)
+                .unwrap_or(0)
+                > dropped_before
+        );
+        for slot in held {
+            el.driver.send_copy_pool.release(slot);
+        }
+    }
+
+    /// TLS `send_parts` (`build`, `submit_batch`, `submit_batch_admitted`) are
+    /// refused with `NotConnected` immediately after `close()`, before
+    /// `drain_pending_closes` runs.
+    #[test]
+    fn a_tls_send_parts_after_close_is_refused() {
+        let config = ConfigBuilder::new()
+            .workers(1)
+            .pin_to_core(false)
+            .max_connections(16)
+            .send_pool(4, 16448)
+            .no_fs()
+            .build()
+            .expect("valid test config");
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, _client) = attach_backend_conn_with(&mut el.driver, true);
+        let _peer = install_handshaked_tls(&mut el, conn_index);
+        let ctx = ConnCtx::new(conn_index, el.driver.connections.generation(conn_index));
+
+        in_poll(&mut el, || {
+            ctx.send(b"before").expect("send before close");
+            ctx.close();
+
+            let built = ctx.send_parts().build(|b| b.copy(b"late").submit());
+            assert_eq!(
+                built.expect_err("build after close").kind(),
+                io::ErrorKind::NotConnected
+            );
+
+            let batch = ctx
+                .send_parts()
+                .submit_batch(vec![crate::handler::SendPart::Copy(b"late")]);
+            assert_eq!(
+                batch.expect_err("submit_batch after close").kind(),
+                io::ErrorKind::NotConnected
+            );
+
+            let mut admitted = std::pin::pin!(
+                ctx.send_parts()
+                    .submit_batch_admitted(vec![crate::handler::SendPart::Copy(b"late")])
+            );
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            match admitted.as_mut().poll(&mut cx) {
+                std::task::Poll::Ready(Err(refused)) => {
+                    assert_eq!(refused.error.kind(), io::ErrorKind::NotConnected);
+                    assert_eq!(refused.parts.len(), 1);
+                }
+                other => panic!("expected Ready(Err(NotConnected)), got {other:?}"),
+            }
+        });
     }
 }

@@ -158,6 +158,7 @@ pub(super) fn close_notify_mio_buffered(
     if drain_tls_output(tls_conn, write_buf).is_err() || write_buf.is_empty() {
         return None;
     }
+    tls_conn.close_notify_sent = true;
     Some(std::mem::take(write_buf))
 }
 

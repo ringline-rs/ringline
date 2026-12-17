@@ -803,23 +803,27 @@ pub fn connect(addr: SocketAddr) -> TcpConnect {
 /// `SocketAddr` connections only, so TLS over a Unix socket cannot be
 /// expressed.
 ///
-/// The mio backend does not implement Unix-domain connects: awaiting the
-/// builder resolves to an error there, in every build that uses it (macOS,
-/// `force-mio`, and the `ringline_uring_backend` build). On both backends, a
-/// path longer than `sun_path` allows (103 bytes on macOS, 107 on Linux)
-/// resolves to an error of kind `InvalidInput`.
+/// On both backends, a path longer than `sun_path` allows (103 bytes on
+/// macOS, 107 on Linux) resolves to an error of kind `InvalidInput`. On
+/// Hermit, which has no Unix-domain sockets, awaiting the builder resolves to
+/// [`Unsupported`](io::ErrorKind::Unsupported).
 ///
-/// A listener whose backlog is full refuses the connect with `EAGAIN`, and on
-/// io_uring nothing reports when a backlog slot frees. With a
+/// On Linux, a listener whose backlog is full refuses the connect with
+/// `EAGAIN`, and nothing reports when a backlog slot frees. With a
 /// [`timeout`](UnixConnect::timeout), the connect is retried until the
 /// timeout runs out, with waits from 50 µs doubling to 10 ms, and then
 /// resolves [`TimedOut`](io::ErrorKind::TimedOut). It can succeed once the
 /// listener accepts: retries run at most 10 ms apart, and a slot another
 /// client takes first is not reserved for this connect. Without a timeout it
 /// resolves [`WouldBlock`](io::ErrorKind::WouldBlock) (`raw_os_error()` is
-/// `EAGAIN`) at once. A connect the submission queue refuses is handled the
-/// same way (see [`connect`]'s "Ring backpressure"), except that its
-/// `WouldBlock` has no `raw_os_error()`.
+/// `EAGAIN`) at once. On io_uring, a connect the submission queue refuses is
+/// handled the same way (see [`connect`]'s "Ring backpressure"), except that
+/// its `WouldBlock` has no `raw_os_error()`.
+///
+/// On macOS, a full backlog refuses the connect with `ECONNREFUSED`, as a
+/// socket file with no listener does, so it resolves
+/// [`ConnectionRefused`](io::ErrorKind::ConnectionRefused) at once, with or
+/// without a timeout.
 ///
 /// A path containing a NUL byte, at any position, resolves to an error of
 /// kind `InvalidInput` on both backends, as
@@ -854,9 +858,8 @@ pub fn connect_unix(path: impl AsRef<std::path::Path>) -> UnixConnect {
 /// of kind `InvalidInput`.
 ///
 /// Everything else is as for [`connect_unix`]: the same
-/// [`timeout`](UnixConnect::timeout) and full-backlog handling, and the mio
-/// backend does not implement it. The connection's
-/// [`peer_addr`](crate::Connection::peer_addr) is
+/// [`timeout`](UnixConnect::timeout) and full-backlog handling, on both
+/// backends. The connection's [`peer_addr`](crate::Connection::peer_addr) is
 /// [`PeerAddr::Unix`](crate::PeerAddr::Unix) with an empty path.
 ///
 /// ```ignore
@@ -938,10 +941,10 @@ pub struct UnixConnect {
 impl UnixConnect {
     /// Fail the connect if it has not completed within `timeout`.
     ///
-    /// See [`TcpConnect::timeout`] for how the duration is treated. On
-    /// io_uring a full listener backlog, and a connect the submission queue
-    /// refuses, are retried until the timeout runs out (see [`connect_unix`]
-    /// and [`connect`]).
+    /// See [`TcpConnect::timeout`] for how the duration is treated. A full
+    /// listener backlog (on Linux), and on io_uring a connect the submission
+    /// queue refuses, are retried until the timeout runs out (see
+    /// [`connect_unix`] and [`connect`]).
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = Some(timeout);
         self
@@ -2345,7 +2348,7 @@ impl RecvHalf {
 /// Dropping the last half closes the connection, with the same graceful close as
 /// [`SendHalf::close`]. On a TLS connection the peer receives close_notify, unless
 /// the drop happens during unwinding, or the half is held by the top-level future
-/// of a panicked `on_accept` task. Mio attempts the alert in those cases too.
+/// of a panicked `on_accept` task.
 ///
 /// Fan-in from several tasks to one connection is an explicit queue
 /// (`runtime::channel`) drained by the owning task, not a shared handle. See
@@ -3001,9 +3004,8 @@ impl SendHalf {
     /// `NotConnected` if this handle is stale (its connection closed and
     /// the slot may hold another). `ConnectionAborted` after
     /// [`abort`](Self::abort). `NotConnected` on a TLS connection once its
-    /// close_notify has been queued: on io_uring `close` queues it, and on
-    /// mio it is queued once the sends queued before `close` are written,
-    /// so a send made between the two is queued ahead of it. On io_uring
+    /// close_notify has been queued (by `close()`, a handler return, or a
+    /// fatal encrypt error). On io_uring
     /// also `NotConnected` once the connection's Close has been submitted.
     /// On io_uring,
     /// `Other` if the send copy
@@ -3384,25 +3386,17 @@ impl SendHalf {
     /// alert, then the FIN. A bounded send still waiting for send-pool slots
     /// fails with `NotConnected` ("connection is closing"). The drain has no
     /// time bound: a peer that stops reading holds the connection until it reads, resets, or the worker
-    /// exits. On io_uring, if a close is already pending, for example after
-    /// a read error, this sends no alert; mio queues the alert in that case
-    /// too, unless the connection was aborted or a send failed. No alert
-    /// follows a write shutdown (`shutdown_write`). On mio the close waits
-    /// up to 5 s for the alert to be written; it then drops the alert and
-    /// closes the connection with a FIN.
+    /// exits. If a close is already pending, for example after a read error,
+    /// this sends no alert. No alert follows a write shutdown
+    /// (`shutdown_write`).
     ///
     /// A TLS send made after the alert is queued returns `NotConnected`,
-    /// because it would follow the alert. On io_uring `close()` queues the
-    /// alert, so every TLS send after `close()` is refused. On mio the alert
-    /// is queued once the sends queued before it are written: a TLS send
-    /// made before then is queued ahead of the alert, and a bounded send
-    /// still waiting for send-pool slots when the alert is queued fails
-    /// with `NotConnected`.
+    /// because it would follow the alert. `close()` queues the alert, so every
+    /// TLS send after `close()` is refused.
     ///
     /// The connection's task is dropped when the close completes, once the
-    /// queued sends have drained (and, on mio, a queued close_notify has
-    /// been written or its 5 s bound has passed): on mio in that event-loop
-    /// iteration, on
+    /// queued sends (and, on TLS, the close_notify) have drained: on mio in
+    /// that event-loop iteration, on
     /// io_uring when the Close CQE lands, usually the next. Code after
     /// `close()` is guaranteed to run only until
     /// its next `.await`; the task may be dropped there without another poll.
@@ -3553,14 +3547,13 @@ pub(crate) enum Half {
 /// the other half is gone too. Does nothing if the slot holds a later connection.
 ///
 /// With `abrupt` set the close sends no TLS close_notify. An unwinding handler
-/// passes it, so the peer sees a truncated stream, not a clean end. Mio has one
-/// close path, which attempts the alert either way.
+/// passes it, so the peer sees a truncated stream, not a clean end.
 pub(crate) fn release_half(
     driver: &mut ActiveDriver,
     conn_index: u32,
     generation: u32,
     half: Half,
-    #[allow(unused_variables)] abrupt: bool,
+    abrupt: bool,
 ) {
     if driver.connections.generation(conn_index) != generation {
         return;
@@ -4958,9 +4951,8 @@ enum BackpressuredState<'a> {
 ///   was aborted ([`SendHalf::abort`]), or released while waiting or in flight.
 /// - [`NotConnected`](io::ErrorKind::NotConnected) — `close()` was called
 ///   while this send waited for capacity; or the connection is TLS and its
-///   close_notify is already queued (on io_uring by `close()`, a handler
-///   return or a fatal encrypt error; on mio once the sends queued before
-///   the close are written). On io_uring also: the connection's close was
+///   close_notify is already queued (by `close()`, a handler return, or a
+///   fatal encrypt error). On io_uring also: the connection's close was
 ///   committed before or while this send waited for capacity. A waiter in the
 ///   admission FIFO is neither in flight nor in the per-connection send queue,
 ///   so it does not hold off `try_finalize_close`; if the close is finalized

@@ -585,11 +585,11 @@ impl DriverIo for Driver {
         None
     }
 
-    /// The event loop's `drain_pending_closes` queues a TLS connection's
-    /// close_notify once its sends have drained.
+    /// Queue a TLS connection's close_notify behind any queued sends and
+    /// request teardown (`Driver::close_connection_graceful`).
     #[inline]
     fn close_graceful(&mut self, conn_index: u32) {
-        Driver::close_connection(self, conn_index);
+        Driver::close_connection_graceful(self, conn_index);
     }
 
     /// Bring the executor's sealed-output tickets up to date on `UringBackend`;
@@ -619,18 +619,11 @@ impl DriverIo for Driver {
 
     #[inline]
     fn close_notify_queued(&self, conn_index: u32) -> bool {
-        #[cfg(uring_engine_only)]
-        {
-            self.backend_conns[conn_index as usize].close_notify_queued
-                || self
-                    .tls_table
-                    .as_ref()
-                    .is_some_and(|t| t.close_notify_sent(conn_index))
-        }
-        #[cfg(not(uring_engine_only))]
-        {
-            self.backend_conns[conn_index as usize].close_notify_queued
-        }
+        self.backend_conns[conn_index as usize].close_notify_queued
+            || self
+                .tls_table
+                .as_ref()
+                .is_some_and(|t| t.close_notify_sent(conn_index))
     }
 
     fn recorded_conn_error(&self, conn_index: u32, generation: u32) -> Option<io::Error> {

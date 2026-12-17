@@ -314,24 +314,20 @@ ciphertext chunks are serialized through the same connection queue: independent
 io_uring SQEs are not wire-ordered, so parallel TLS record submissions can
 interleave records.
 
-On a close the application requests (`Connection::close()` or a handler return),
-the runtime queues `close_notify` behind the connection's queued sends and
-closes the socket once they drain. On both backends a TLS send made after the
-alert is queued is refused.
+On a close the application requests (`Connection::close()`, a normal last-half
+drop, or a handler return), the runtime queues `close_notify` behind the
+connection's queued sends and closes the socket once they drain, with no
+deadline. On both backends a TLS send made after the alert is queued is
+refused with `NotConnected`, and no alert follows a write shutdown.
 
-On io_uring, a close the runtime makes after a receive error, a reset, or a send
-that could not be pushed sends no alert. Nor does a close the runtime makes
-after the peer closed. A fixed 5 s bound applies to the drain only after a fatal
-encrypt error or before the handshake completes.
-
-On mio, a TLS close queues the alert as a send once the queued sends are
-written. It queues none after a write shutdown, an abort or a failed send. The
-close waits up to 5 s for the alert to be written. Past that bound the alert is
-dropped and the socket is closed with a FIN. After an abort, the socket is
-closed with a reset and the sends left fail. A close before the handshake
-completed, or after an encrypt error, has a 5 s bound on its queued sends. When
-that bound passes with sends left, the socket is closed with a reset and those
-sends fail.
+A close the runtime makes after a receive error, a reset, a failed send, an
+abort, or a panicking handler sends no alert, and neither does the close of an
+outbound connection whose `ConnectFuture` was dropped. A fixed 5 s bound
+applies to the drain only after a fatal encrypt error (which queues
+`close_notify` while the write half is open) or before the handshake completes.
+When it passes, the remaining sends fail; mio closes with a FIN if a
+`close_notify` was queued and with a reset otherwise. After an abort, the
+socket is closed with a reset and any remaining sends fail.
 `Connection::eof_truncated` distinguishes a TCP FIN without peer `close_notify`
 from a clean TLS EOF.
 

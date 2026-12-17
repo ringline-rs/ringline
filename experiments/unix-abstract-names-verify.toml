@@ -5,9 +5,8 @@
 #   - ringline/tests/echo.rs `bind_unix*` (bind_unix_rejects_a_nul,
 #     bind_unix_abstract_echoes_to_a_std_client,
 #     bind_unix_abstract_name_in_use_fails, and the existing bind_unix tests),
-#   - ringline/tests/unix_names.rs (connect_unix_rejects_a_nul on both;
-#     connect_unix_abstract_reaches_a_std_listener on io_uring only, since
-#     mio has no Unix connect),
+#   - ringline/tests/unix_names.rs (connect_unix_rejects_a_nul and
+#     connect_unix_abstract_reaches_a_std_listener on both),
 #   - the lib unit tests matching `unix` and `connect` (the uring connect
 #     retry now pushes the stored address length, `connect_addr_lens`),
 #   - clippy -D warnings and rustdoc -D warnings on both backends.

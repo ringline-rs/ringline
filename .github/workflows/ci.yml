@@ -547,12 +547,16 @@ jobs:
       - if: failure()
         run: docker logs ringline-nginx
 
+  # Images come from ECR Public's copies of the Docker official images, here and
+  # in .github/nginx/run.sh. Docker Hub's token endpoint can refuse pulls from
+  # GitHub-hosted runners with 429 or an authentication error. ECR Public also
+  # limits unauthenticated pulls.
   integration-services:
     name: Integration (Redis + Memcache)
     runs-on: ubuntu-latest
     services:
       redis:
-        image: redis:7
+        image: public.ecr.aws/docker/library/redis:7
         ports:
           - 6379:6379
         options: >-
@@ -561,7 +565,7 @@ jobs:
           --health-timeout 5s
           --health-retries 5
       memcached:
-        image: memcached:1.6
+        image: public.ecr.aws/docker/library/memcached:1.6
         ports:
           - 11211:11211
     steps:
@@ -576,7 +580,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       redis:
-        image: redis:7
+        image: public.ecr.aws/docker/library/redis:7
         ports:
           - 6379:6379
         options: >-
@@ -585,7 +589,7 @@ jobs:
           --health-timeout 5s
           --health-retries 5
       memcached:
-        image: memcached:1.6
+        image: public.ecr.aws/docker/library/memcached:1.6
         ports:
           - 11211:11211
     steps:

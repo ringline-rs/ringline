@@ -1190,14 +1190,11 @@ fn no_close_notify_after_a_pending_write_shutdown() {
 }
 
 /// The result of the send a handler makes after `close()`.
-#[cfg(has_io_uring)]
 static TLS_SEND_AFTER_CLOSE: Mutex<Option<std::io::Result<()>>> = Mutex::new(None);
 
 /// Read one byte, send "early", close, then try to send "late".
-#[cfg(has_io_uring)]
 struct TlsSendAfterClose;
 
-#[cfg(has_io_uring)]
 impl AsyncEventHandler for TlsSendAfterClose {
     #[allow(clippy::manual_async_fn)]
     fn on_accept(&self, mut conn: Connection) -> impl Future<Output = ()> + 'static {
@@ -1226,10 +1223,8 @@ impl AsyncEventHandler for TlsSendAfterClose {
 }
 
 /// Read one byte, send "early", close, then try `send_backpressured("late")`.
-#[cfg(has_io_uring)]
 struct TlsBackpressuredSendAfterClose;
 
-#[cfg(has_io_uring)]
 impl AsyncEventHandler for TlsBackpressuredSendAfterClose {
     #[allow(clippy::manual_async_fn)]
     fn on_accept(&self, mut conn: Connection) -> impl Future<Output = ()> + 'static {
@@ -1258,17 +1253,14 @@ impl AsyncEventHandler for TlsBackpressuredSendAfterClose {
     }
 }
 
-/// On io_uring a TLS `send` after `close()` is refused: its record
-/// would follow the close_notify, and the peer discards records after the
-/// alert.
-#[cfg(has_io_uring)]
+/// A TLS `send` after `close()` is refused: its record would follow the
+/// close_notify, and the peer discards records after the alert.
 #[test]
 fn a_tls_send_after_close_is_refused() {
     send_after_close_is_refused::<TlsSendAfterClose>();
 }
 
 /// The same for `send_backpressured`.
-#[cfg(has_io_uring)]
 #[test]
 fn a_tls_backpressured_send_after_close_is_refused() {
     send_after_close_is_refused::<TlsBackpressuredSendAfterClose>();
@@ -1277,7 +1269,6 @@ fn a_tls_backpressured_send_after_close_is_refused() {
 /// Run `H`, which sends "early", closes, and records the result of a later
 /// send in `TLS_SEND_AFTER_CLOSE`; check the client got "early" and the
 /// alert, and the later send was refused.
-#[cfg(has_io_uring)]
 fn send_after_close_is_refused<H: AsyncEventHandler>() {
     let _guard = TEST_SERIALIZE.lock().unwrap_or_else(|e| e.into_inner());
     *TLS_SEND_AFTER_CLOSE.lock().unwrap() = None;
@@ -1317,10 +1308,8 @@ fn send_after_close_is_refused<H: AsyncEventHandler>() {
 
 /// A top-level future that holds the connection in a field. A panic in `poll`
 /// leaves the field in place, so the half drops after `catch_unwind` returns.
-#[cfg(has_io_uring)]
 struct PanicsHoldingConn(#[allow(dead_code)] Connection);
 
-#[cfg(has_io_uring)]
 impl Future for PanicsHoldingConn {
     type Output = ();
 
@@ -1332,10 +1321,8 @@ impl Future for PanicsHoldingConn {
     }
 }
 
-#[cfg(has_io_uring)]
 struct TlsPanicHandler;
 
-#[cfg(has_io_uring)]
 impl AsyncEventHandler for TlsPanicHandler {
     fn on_accept(&self, conn: Connection) -> impl Future<Output = ()> + 'static {
         PanicsHoldingConn(conn)
@@ -1349,7 +1336,6 @@ impl AsyncEventHandler for TlsPanicHandler {
 /// A panicked handler sends no close_notify, so a length-delimited client reads
 /// a truncated stream, not a clean end, even when the last half drops after the
 /// panic was caught.
-#[cfg(has_io_uring)]
 #[test]
 fn a_panicked_handler_sends_no_close_notify() {
     let _guard = TEST_SERIALIZE.lock().unwrap_or_else(|e| e.into_inner());

@@ -39,6 +39,12 @@ pub(crate) struct DriverCtx<'a> {
     /// `AsyncSendBuilder::build` reads it after its closure returns.
     #[cfg(uring_engine_only)]
     pub(crate) parts_id_carried: bool,
+    /// See `Driver::sealed_dirty`.
+    #[cfg(uring_engine_only)]
+    pub(crate) sealed_dirty: &'a mut Vec<u32>,
+    /// See `Driver::sealed_bytes`.
+    #[cfg(uring_engine_only)]
+    pub(crate) sealed_bytes: &'a mut usize,
     pub(crate) pending_closes: &'a mut Vec<u32>,
     /// Per-connection connect timeout deadlines.
     pub(crate) connect_deadlines: &'a mut Vec<Option<std::time::Instant>>,
@@ -115,6 +121,82 @@ pub(crate) struct DriverCtx<'a> {
 }
 
 impl<'a> DriverCtx<'a> {
+    /// Queue a TLS connection's close_notify alert through its send queue
+    /// from `DriverCtx::close`.
+    fn queue_tls_close_notify(&mut self, conn: ConnId) {
+        let idx = conn.index as usize;
+        #[cfg(not(uring_engine_only))]
+        {
+            let tls_table = unsafe { &mut *self.core.tls_table };
+            let Some(alert) = crate::tls::backend_mio::close_notify_mio(tls_table, conn.index)
+            else {
+                return;
+            };
+            self.backend_conns[idx].close_notify_queued = true;
+            self.queued_sends[idx]
+                .push_back(crate::backend::portable::driver::PendingSend::plain(alert));
+            self.mark_send_dirty(idx);
+        }
+        #[cfg(uring_engine_only)]
+        {
+            let tls_table = unsafe { &mut *self.core.tls_table };
+            let hold = self.core.send_queues[idx].sealed.is_some();
+            let mut chunks = Vec::new();
+            let mut held = Vec::new();
+            tls_table.send_close_notify_queued(
+                conn.index,
+                conn.generation,
+                self.core.send_copy_pool,
+                &mut crate::tls::backend_portable_uring::TlsOutput {
+                    chunks: &mut chunks,
+                    held: &mut held,
+                    hold,
+                },
+            );
+            let queued_any = !chunks.is_empty();
+            for chunk in chunks {
+                self.queued_sends[idx].push_back(
+                    crate::backend::portable::driver::PendingSend::pool_slot(
+                        chunk.slot,
+                        chunk.ptr,
+                        chunk.len as usize,
+                        None,
+                    ),
+                );
+            }
+            if queued_any {
+                self.mark_send_dirty(idx);
+            }
+            let alert = tls_table.close_notify_sent(conn.index);
+            let held_any = if !held.is_empty() {
+                if hold_sealed(
+                    &mut self.core.send_queues[idx],
+                    self.core.send_copy_pool,
+                    self.sealed_dirty,
+                    self.sealed_bytes,
+                    conn.index,
+                    &held,
+                    alert,
+                    false,
+                ) {
+                    true
+                } else {
+                    if alert {
+                        crate::metrics::POOL.increment(crate::metrics::pool::CLOSE_NOTIFY_DROPPED);
+                        self.backend_conns[idx].close_notify_queued = false;
+                        tls_table.close_notify_dropped(conn.index);
+                    }
+                    false
+                }
+            } else {
+                false
+            };
+            if queued_any || held_any {
+                self.backend_conns[idx].close_notify_queued = true;
+            }
+        }
+    }
+
     /// Return an unfilled admission permit to the copy pool and record that
     /// capacity came back, so the event loop wakes the send-capacity head.
     fn release_permit(&mut self, permit: crate::buffer::send_copy::SlotReservation) {
@@ -998,6 +1080,101 @@ impl<'a> DriverCtx<'a> {
             )
         }
     }
+
+    /// Common outbound stream connect path for TCP and Unix-domain sockets.
+    fn start_connect_with(
+        &mut self,
+        make_socket: impl FnOnce() -> io::Result<std::os::fd::OwnedFd>,
+        storage: Box<libc::sockaddr_storage>,
+        addr_len: u32,
+        peer_addr: crate::connection::PeerAddr,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<ConnId, crate::error::Error> {
+        use crate::backend::completion_backend::{CompletionBackend, FdKind, Op};
+        use crate::backend::portable::driver::{
+            BackendConn, InFlightConnect, SendSide, UD_CLOSE, UD_CONNECT, encode_user_data,
+        };
+
+        let conn_index =
+            self.core.connections.allocate_outbound().ok_or_else(|| {
+                crate::error::Error::Io(io::Error::other("connection table full"))
+            })?;
+
+        let registered = make_socket().and_then(|fd| self.backend.register(fd, FdKind::Stream));
+        let fd = match registered {
+            Ok(r) => r,
+            Err(e) => {
+                self.core.connections.release(conn_index);
+                return Err(crate::error::Error::Io(e));
+            }
+        };
+
+        let generation = self.core.connections.generation(conn_index);
+        let addr_ptr: *const libc::sockaddr_storage = &*storage;
+        let slot = match self.connect_slots_free.pop() {
+            Some(slot) => slot,
+            None => {
+                self.connect_slots.push(None);
+                (self.connect_slots.len() - 1) as u32
+            }
+        };
+        let op = Op::Connect {
+            fd,
+            addr: addr_ptr,
+            addr_len,
+        };
+        // SAFETY: the address is in a box `connect_slots[slot]` owns until
+        // the completion, and nothing writes it.
+        if let Err(e) = unsafe {
+            self.backend
+                .submit(op, encode_user_data(UD_CONNECT, conn_index, slot))
+        } {
+            // Over the limits the backend was set up with, which
+            // `backend_limits` sizes for every connection.
+            debug_assert!(false, "Connect refused: {e}");
+            self.connect_slots_free.push(slot);
+            // SAFETY: the operation names no memory.
+            let _ = unsafe {
+                self.backend.submit(
+                    Op::Close { fd, reset: false },
+                    encode_user_data(UD_CLOSE, conn_index, 0),
+                )
+            };
+            self.core.connections.release(conn_index);
+            return Err(crate::error::Error::Io(e));
+        }
+        self.connect_slots[slot as usize] = Some(InFlightConnect {
+            conn_index,
+            generation,
+            addr: storage,
+            addr_len,
+        });
+
+        let idx = conn_index as usize;
+        self.backend_conns[idx] = BackendConn {
+            fd: Some(fd),
+            send: SendSide::Connect { slot },
+            ..BackendConn::default()
+        };
+        // Defensive, as at accept: a freshly allocated slot should have an
+        // empty send queue, but anything left must go through the
+        // permit-aware clear rather than being dropped.
+        self.clear_pending_sends(idx, || {
+            io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "connection slot reused by a new connect",
+            )
+        });
+        if let Some(cs) = self.core.connections.get_mut(conn_index) {
+            cs.peer_addr = Some(peer_addr);
+        }
+        if let Some(timeout) = timeout {
+            let ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+            self.arm_connect_timeout(conn_index, ms);
+        }
+
+        Ok(ConnId::new(conn_index, generation))
+    }
 }
 
 impl<'a> DriverOps<'a> for DriverCtx<'a> {
@@ -1426,10 +1603,10 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
     /// drain_pending_closes — releasing the slot here left the executor's
     /// parked future and waiter flags alive into the slot's next occupant.
     ///
-    /// On a TLS connection the close waits for the queued sends and the
-    /// close_notify behind them until `CLOSE_NOTIFY_TIMEOUT` from now, as on
-    /// io_uring; a plaintext connection's waits for its queued sends with no
-    /// deadline.
+    /// On a TLS connection this queues the close_notify immediately while the
+    /// write half is open and arms `CLOSE_NOTIFY_TIMEOUT`, matching
+    /// `backend/uring`'s `DriverCtx::close`; a plaintext connection waits for
+    /// its queued sends with no deadline.
     fn close(&mut self, conn: ConnId) {
         if let Some(cs) = self.core.connections.get_mut(conn.index) {
             if cs.generation != conn.generation {
@@ -1447,16 +1624,30 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
         if self.core.send_queues[conn.index as usize].truncate_split_open(conn.generation) {
             self.shutdown_write(conn);
         }
-        if let Some(cs) = self.core.connections.get_mut(conn.index) {
-            cs.lifecycle = crate::connection::Lifecycle::Closing;
-        }
+        let Some(cs) = self.core.connections.get_mut(conn.index) else {
+            return;
+        };
+        cs.lifecycle = crate::connection::Lifecycle::Closing;
+        let alert_allowed = matches!(cs.write, crate::connection::WriteHalf::Open);
+        let idx = conn.index as usize;
         let tls =
             !self.core.tls_table.is_null() && unsafe { (*self.core.tls_table).has(conn.index) };
-        let state = &mut self.core.send_queues[conn.index as usize];
-        state.close_pending = true;
-        if tls && state.close_notify_deadline.is_none() {
-            state.close_notify_deadline = Some(std::time::Instant::now() + CLOSE_NOTIFY_TIMEOUT);
+        if tls {
+            if alert_allowed
+                && self.backend_conns[idx].fd.is_some()
+                && !self.backend_conns[idx].close_notify_queued
+                && !self.backend_conns[idx].send_failed
+                && !self.core.send_queues[idx].aborted
+            {
+                self.queue_tls_close_notify(conn);
+            }
+            let state = &mut self.core.send_queues[idx];
+            if state.close_notify_deadline.is_none() {
+                state.close_notify_deadline =
+                    Some(std::time::Instant::now() + CLOSE_NOTIFY_TIMEOUT);
+            }
         }
+        self.core.send_queues[idx].close_pending = true;
         self.pending_closes.push(conn.index);
     }
 
@@ -1516,115 +1707,46 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
         addr: SocketAddr,
         timeout: Option<std::time::Duration>,
     ) -> Result<ConnId, crate::error::Error> {
-        use crate::backend::completion_backend::{CompletionBackend, FdKind, Op};
-        use crate::backend::portable::driver::{
-            BackendConn, InFlightConnect, SendSide, UD_CLOSE, UD_CONNECT, encode_user_data,
-        };
-
-        let conn_index =
-            self.core.connections.allocate_outbound().ok_or_else(|| {
-                crate::error::Error::Io(io::Error::other("connection table full"))
-            })?;
-
-        let registered =
-            crate::backend::portable::driver::connect_socket(&addr, self.core.tcp_nodelay)
-                .and_then(|fd| self.backend.register(fd, FdKind::Stream));
-        let fd = match registered {
-            Ok(r) => r,
-            Err(e) => {
-                self.core.connections.release(conn_index);
-                return Err(crate::error::Error::Io(e));
-            }
-        };
-
-        let generation = self.core.connections.generation(conn_index);
         // SAFETY: plain data.
         let mut storage: Box<libc::sockaddr_storage> = Box::new(unsafe { std::mem::zeroed() });
         let addr_len = crate::backend::socket_addr_to_sockaddr(addr, &mut storage);
-        let addr_ptr: *const libc::sockaddr_storage = &*storage;
-        let slot = match self.connect_slots_free.pop() {
-            Some(slot) => slot,
-            None => {
-                self.connect_slots.push(None);
-                (self.connect_slots.len() - 1) as u32
-            }
-        };
-        let op = Op::Connect {
-            fd,
-            addr: addr_ptr,
+        let tcp_nodelay = self.core.tcp_nodelay;
+        self.start_connect_with(
+            || crate::backend::portable::driver::connect_socket(&addr, tcp_nodelay),
+            storage,
             addr_len,
-        };
-        // SAFETY: the address is in a box `connect_slots[slot]` owns until
-        // the completion, and nothing writes it.
-        if let Err(e) = unsafe {
-            self.backend
-                .submit(op, encode_user_data(UD_CONNECT, conn_index, slot))
-        } {
-            // Over the limits the backend was set up with, which
-            // `backend_limits` sizes for every connection.
-            debug_assert!(false, "Connect refused: {e}");
-            self.connect_slots_free.push(slot);
-            // SAFETY: the operation names no memory.
-            let _ = unsafe {
-                self.backend.submit(
-                    Op::Close { fd, reset: false },
-                    encode_user_data(UD_CLOSE, conn_index, 0),
-                )
-            };
-            self.core.connections.release(conn_index);
-            return Err(crate::error::Error::Io(e));
-        }
-        self.connect_slots[slot as usize] = Some(InFlightConnect {
-            conn_index,
-            generation,
-            addr: storage,
-        });
-
-        let idx = conn_index as usize;
-        self.backend_conns[idx] = BackendConn {
-            fd: Some(fd),
-            send: SendSide::Connect { slot },
-            ..BackendConn::default()
-        };
-        // Defensive, as at accept: a freshly allocated slot should have an
-        // empty send queue, but anything left must go through the
-        // permit-aware clear rather than being dropped.
-        self.clear_pending_sends(idx, || {
-            io::Error::new(
-                io::ErrorKind::ConnectionAborted,
-                "connection slot reused by a new connect",
-            )
-        });
-        if let Some(cs) = self.core.connections.get_mut(conn_index) {
-            cs.peer_addr = Some(crate::connection::PeerAddr::Tcp(addr));
-        }
-        if let Some(timeout) = timeout {
-            let ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
-            self.arm_connect_timeout(conn_index, ms);
-        }
-
-        Ok(ConnId::new(conn_index, generation))
+            crate::connection::PeerAddr::Tcp(addr),
+            timeout,
+        )
     }
 
-    /// Unix domain socket connects are not implemented on mio. An address
-    /// that io_uring would refuse (an empty path, a path with a NUL, or one
-    /// too long) is refused with the same `InvalidInput` first.
+    /// Start an outbound Unix-domain socket connection (filesystem path, or
+    /// Linux abstract name). Rejects an invalid address with `InvalidInput`
+    /// before taking a connection slot; on Hermit returns `Unsupported`.
     fn start_connect_unix(
         &mut self,
         addr: &crate::backend::UnixAddr,
-        _timeout: Option<std::time::Duration>,
+        timeout: Option<std::time::Duration>,
     ) -> Result<ConnId, crate::error::Error> {
-        let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
-        addr.to_sockaddr(&mut storage)
+        // Reject an address that does not fit before taking a slot.
+        // SAFETY: plain data.
+        let mut storage: Box<libc::sockaddr_storage> = Box::new(unsafe { std::mem::zeroed() });
+        let addr_len = addr
+            .to_sockaddr(&mut storage)
             .map_err(crate::error::Error::Io)?;
-        Err(crate::error::Error::Io(io::Error::other(
-            "mio connect_unix not yet implemented",
-        )))
+        let peer_addr = addr.peer_addr();
+        self.start_connect_with(
+            crate::backend::portable::driver::connect_unix_socket,
+            storage,
+            addr_len,
+            peer_addr,
+            timeout,
+        )
     }
 
     /// Arm a connect timeout on a connect that has already been submitted. Does
     /// not depend on the transport. Mirrors the io_uring method of the same
-    /// name (#528). `start_connect` calls it.
+    /// name (#528). `start_connect_with` calls it.
     fn arm_connect_timeout(&mut self, conn_index: u32, timeout_ms: u64) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
         // With no deadline armed, the cached minimum may be a deadline of a

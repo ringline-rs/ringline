@@ -431,6 +431,16 @@ pub(crate) struct InFlightRecv {
     pub(crate) buf: RecvBuf,
 }
 
+/// Initial wait before retrying an `AF_UNIX` `Connect` refused with `EAGAIN`
+/// by a full listener backlog. Matches `backend::uring::driver::PUSH_RETRY_BACKOFF_MIN`.
+pub(crate) const CONNECT_RETRY_BACKOFF_MIN: std::time::Duration =
+    std::time::Duration::from_micros(50);
+
+/// Maximum wait between `AF_UNIX` full-backlog `Connect` retries. Matches
+/// `backend::uring::driver::PUSH_RETRY_BACKOFF_MAX`.
+pub(crate) const CONNECT_RETRY_BACKOFF_MAX: std::time::Duration =
+    std::time::Duration::from_millis(10);
+
 /// A `Connect` in flight. Kept apart from the connection, as a `Recv`'s
 /// buffer is, so that the address it names stays put until the completion
 /// even when the connection's slot is reused first.
@@ -440,6 +450,27 @@ pub(crate) struct InFlightConnect {
     /// The address the operation names. Boxed: `Driver::connect_slots` can
     /// grow while the operation is in flight.
     pub(crate) addr: Box<libc::sockaddr_storage>,
+    /// The address length passed to `Op::Connect`. Kept alongside `addr` so
+    /// an `AF_UNIX` full-backlog retry resubmits the exact address and length
+    /// (an abstract name cannot be rebuilt from `PeerAddr`).
+    pub(crate) addr_len: u32,
+}
+
+/// An outbound `AF_UNIX` connect with a timeout that a full listener backlog
+/// refused with `EAGAIN`, waiting to resubmit `Op::Connect` until its connect
+/// deadline (`AsyncEventLoop::retry_connects`).
+pub(crate) struct ConnectRetry {
+    pub(crate) conn_index: u32,
+    pub(crate) generation: u32,
+    /// When to submit `Op::Connect` again; bounds the worker's wait
+    /// (`Driver::next_connect_retry`). `None` while the retried `Op::Connect`
+    /// is in flight on the backend.
+    pub(crate) next_at: Option<std::time::Instant>,
+    /// The wait after the next `EAGAIN`.
+    pub(crate) delay: std::time::Duration,
+    /// The address and length held while waiting (`next_at` is `Some`); moved
+    /// back into `InFlightConnect` when `Op::Connect` is resubmitted.
+    pub(crate) addr: Option<(Box<libc::sockaddr_storage>, u32)>,
 }
 
 /// The buffer an in-flight `Recv` writes into.
@@ -1126,6 +1157,10 @@ pub(crate) struct Driver {
     /// deadline; the wait it bounds then ends early, and that pass's scan
     /// corrects it.
     pub(crate) connect_deadline_min: Option<std::time::Instant>,
+    /// Unix connects with a timeout that a full listener backlog refused with
+    /// `EAGAIN`, retried until their connect deadline
+    /// (`AsyncEventLoop::retry_connects`).
+    pub(crate) connect_retries: Vec<ConnectRetry>,
     /// TLS handshakes in progress and their deadlines.
     pub(crate) handshake_deadlines: crate::tls::handshake_deadline::HandshakeDeadlines,
     /// Whether to set TCP_NODELAY on accepted and outbound connections.
@@ -2478,6 +2513,7 @@ impl Driver {
             connect_pending: 0,
             connect_deadlines: vec![None; max_conn],
             connect_deadline_min: None,
+            connect_retries: Vec::new(),
             handshake_deadlines: crate::tls::handshake_deadline::HandshakeDeadlines::new(
                 config.tls_handshake_timeout,
                 config.max_connections,
@@ -2614,6 +2650,10 @@ impl Driver {
             zero_copy_hold_cap: self.zero_copy_hold_cap,
             #[cfg(uring_engine_only)]
             parts_id_carried: false,
+            #[cfg(uring_engine_only)]
+            sealed_dirty: &mut self.sealed_dirty,
+            #[cfg(uring_engine_only)]
+            sealed_bytes: &mut self.sealed_bytes,
             connect_deadlines: &mut self.connect_deadlines,
             connect_deadline_min: &mut self.connect_deadline_min,
             disk_io_pool: &self.disk_io_pool,
@@ -3122,9 +3162,38 @@ impl Driver {
         }
     }
 
-    /// Request teardown of a connection. The only place (with the
-    /// `DriverCtx` close) that sets `Lifecycle::Closing` on this backend —
-    /// see the invariant on `Lifecycle::Closing`.
+    /// Close a connection the application asked to close (`ConnCtx::close`, a
+    /// normal last-half drop, or its task finishing). A TLS connection first
+    /// queues its close_notify behind any queued sends, so the peer can tell
+    /// the close from a truncation. A close the backend makes after a receive
+    /// error, a reset, a failed send, or a panicking handler goes through
+    /// [`close_connection`](Self::close_connection) and sends no alert; an
+    /// encryption failure closes through `DriverCtx::close`, which queues one
+    /// while the write half is open and bounds the drain.
+    pub(crate) fn close_connection_graceful(&mut self, conn_index: u32) {
+        // A split bounded send between pieces: shut the write half first, so
+        // no close_notify follows the queued prefix of its message
+        // (`ConnSendState::truncate_split_open`).
+        let generation = self.connections.generation(conn_index);
+        if self.send_queues[conn_index as usize].truncate_split_open(generation) {
+            crate::driver_ops::DriverOps::shutdown_write(
+                &mut self.make_ctx(),
+                crate::handler::ConnId::new(conn_index, generation),
+            );
+        }
+        if self
+            .connections
+            .get(conn_index)
+            .is_some_and(|c| !c.close_requested())
+        {
+            self.queue_close_notify(conn_index);
+        }
+        self.close_connection(conn_index);
+    }
+
+    /// Request teardown of a connection without queueing a TLS close_notify.
+    /// The only place (with `DriverCtx::close`) that sets `Lifecycle::Closing`
+    /// on this backend — see the invariant on `Lifecycle::Closing`.
     ///
     /// Teardown itself (socket, buffers, executor state, slot release)
     /// happens in the event loop's `drain_pending_closes`, which has
@@ -3173,6 +3242,43 @@ impl Driver {
             return None;
         }
         self.connect_deadline_min
+    }
+
+    /// Earliest scheduled resubmit of an `AF_UNIX` connect that a full
+    /// listener backlog refused with `EAGAIN` (`connect_retries`).
+    pub(crate) fn next_connect_retry(&self) -> Option<std::time::Instant> {
+        self.connect_retries.iter().filter_map(|r| r.next_at).min()
+    }
+
+    /// Schedule the next `Op::Connect` submission for `conn_index` after
+    /// `EAGAIN` at `now`: after `CONNECT_RETRY_BACKOFF_MIN` the first time,
+    /// doubling up to `CONNECT_RETRY_BACKOFF_MAX` each time after.
+    pub(crate) fn schedule_connect_retry(
+        &mut self,
+        conn_index: u32,
+        generation: u32,
+        addr: Box<libc::sockaddr_storage>,
+        addr_len: u32,
+        now: std::time::Instant,
+    ) {
+        let pos = self
+            .connect_retries
+            .iter()
+            .position(|r| r.conn_index == conn_index && r.generation == generation)
+            .unwrap_or_else(|| {
+                self.connect_retries.push(ConnectRetry {
+                    conn_index,
+                    generation,
+                    next_at: None,
+                    delay: CONNECT_RETRY_BACKOFF_MIN,
+                    addr: None,
+                });
+                self.connect_retries.len() - 1
+            });
+        let entry = &mut self.connect_retries[pos];
+        entry.next_at = Some(now + entry.delay);
+        entry.delay = (entry.delay * 2).min(CONNECT_RETRY_BACKOFF_MAX);
+        entry.addr = Some((addr, addr_len));
     }
 
     /// The earliest close deadline (`close_notify_deadline`) among the
@@ -3389,11 +3495,12 @@ impl Driver {
 
         let aborted = std::mem::take(&mut self.send_queues[idx].aborted);
         self.abort_drains[idx] = None;
-        // A close_notify is queued only once every earlier send is written,
-        // so with one queued what is left is the alert or output queued
-        // after it. Dropping that and closing with a FIN loses nothing the
-        // peer would accept, where a reset would discard bytes already in
-        // the socket's send buffer.
+        // When a close_notify was queued (graceful close or fatal encrypt
+        // close), dropping unwritten bytes at the deadline closes with a FIN
+        // rather than a reset so bytes already in the socket's send buffer
+        // still reach the peer (matching `backend/uring`'s
+        // `force_finalize_close`). Before handshake completion, no alert is
+        // queued, so a deadline pass with unwritten bytes closes with a reset.
         let abandoned =
             self.close_waits_for_sends(idx) && !self.backend_conns[idx].close_notify_queued;
         // Sends that did not go: the close deadline passed first, or the
@@ -3453,6 +3560,7 @@ impl Driver {
         if self.connect_deadlines[idx].take().is_some() {
             self.connect_pending -= 1;
         }
+        self.connect_retries.retain(|r| r.conn_index != conn_index);
         self.accumulators.release(conn_index);
         self.arrival[idx].release();
 
@@ -3486,13 +3594,15 @@ impl Driver {
         }
     }
 
-    /// Queue `conn_index`'s TLS close_notify behind its sends, when its
-    /// close is about to be finished: a TLS connection whose write half is
-    /// open, that was not aborted, whose sends have not failed, and whose
-    /// alert is not queued already. Returns whether it queued one; the
-    /// close then waits for it as for any send, until the close deadline,
-    /// which is set here to `CLOSE_NOTIFY_TIMEOUT` from now unless one is
-    /// set already.
+    /// Queue `conn_index`'s TLS close_notify behind its sends: a TLS
+    /// connection whose write half is open, that was not aborted, whose sends
+    /// have not failed, and whose alert is not queued already. Returns
+    /// whether an alert was queued (or held in `sealed` on `uring_engine_only`).
+    ///
+    /// No deadline is armed here: an application close drains without a
+    /// deadline, as for a plaintext connection. `DriverCtx::close` (a fatal
+    /// encrypt error) and a close before handshake completion arm
+    /// `close_notify_deadline` themselves.
     ///
     /// No alert once a write shutdown has been requested: the FIN went out
     /// behind the last send, and a write after it fails with `EPIPE`.
@@ -3515,11 +3625,11 @@ impl Driver {
             let Some(tls_table) = self.tls_table.as_mut().filter(|t| t.has(conn_index)) else {
                 return false;
             };
-            self.backend_conns[idx].close_notify_queued = true;
             let Some(alert) = crate::tls::backend_mio::close_notify_mio(tls_table, conn_index)
             else {
                 return false;
             };
+            self.backend_conns[idx].close_notify_queued = true;
             self.queue_send(idx, PendingSend::plain(alert));
         }
         #[cfg(uring_engine_only)]
@@ -3570,10 +3680,6 @@ impl Driver {
                 return false;
             }
             self.backend_conns[idx].close_notify_queued = true;
-        }
-        let deadline = &mut self.send_queues[idx].close_notify_deadline;
-        if deadline.is_none() {
-            *deadline = Some(std::time::Instant::now() + crate::handler::CLOSE_NOTIFY_TIMEOUT);
         }
         true
     }
@@ -4965,6 +5071,56 @@ pub(crate) fn connect_socket(addr: &SocketAddr, nodelay: bool) -> io::Result<Own
         }
     }
     Ok(fd)
+}
+
+/// A new `AF_UNIX` stream socket for an outbound Unix-domain connection,
+/// neither bound nor connected. Unlike [`connect_socket`], `TCP_NODELAY` is
+/// never set. On Linux, `SOCK_NONBLOCK | SOCK_CLOEXEC` are set at creation, as
+/// the io_uring driver does: with a full listen backlog, `IORING_OP_CONNECT`
+/// fails with `EAGAIN` at once on a nonblocking socket, and on a blocking one
+/// was still pending after 1 s (measured on Linux 6.12, RINGLINE-104).
+/// Elsewhere `FD_CLOEXEC` is set with `fcntl` and `MioBackend::register` makes
+/// the socket nonblocking.
+///
+/// On Hermit, which has no Unix-domain sockets, returns `Unsupported` without
+/// calling `socket(2)`.
+pub(crate) fn connect_unix_socket() -> io::Result<OwnedFd> {
+    #[cfg(target_os = "hermit")]
+    {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Unix-domain sockets are not supported on Hermit",
+        ))
+    }
+    #[cfg(not(target_os = "hermit"))]
+    {
+        use std::os::fd::FromRawFd;
+
+        // `SOCK_NONBLOCK` and `SOCK_CLOEXEC` are Linux-only; elsewhere
+        // `FD_CLOEXEC` is set with `fcntl` below and `MioBackend::register`
+        // sets nonblocking.
+        #[cfg(target_os = "linux")]
+        let sock_type = libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC;
+        #[cfg(not(target_os = "linux"))]
+        let sock_type = libc::SOCK_STREAM;
+        // SAFETY: no pointers.
+        let raw = unsafe { libc::socket(crate::sys::AF_UNIX, sock_type, 0) };
+        if raw < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `raw` is the socket just created, and nothing else owns it.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        #[cfg(not(target_os = "linux"))]
+        {
+            // SAFETY: `fd` is open; no pointers.
+            let flags = unsafe { libc::fcntl(raw, libc::F_GETFD, 0) };
+            if flags < 0 || unsafe { libc::fcntl(raw, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(fd)
+    }
 }
 
 /// Create and bind a UDP socket with `SO_REUSEPORT` enabled, returning a
@@ -6904,8 +7060,8 @@ pub(crate) mod tests {
         assert_eq!(n, 0, "the peer read {n} bytes after the write shutdown");
     }
 
-    /// A TLS connection's close queues its close_notify as a send behind the
-    /// queued ones, sets the close deadline, and queues it once.
+    /// A graceful TLS close queues its close_notify behind the queued sends
+    /// without arming a close deadline, and queues it once.
     #[test]
     fn a_tls_close_queues_its_close_notify_behind_the_sends() {
         use std::io::Read;
@@ -6923,11 +7079,10 @@ pub(crate) mod tests {
         driver.tls_table = Some(table);
         driver.queue_send(idx, PendingSend::plain(b"before".to_vec()));
 
-        driver.close_connection(conn_index);
-        assert!(driver.queue_close_notify(conn_index));
+        driver.close_connection_graceful(conn_index);
         assert!(!driver.queue_close_notify(conn_index), "queued once");
         assert_eq!(driver.queued_sends[idx].len(), 2, "behind the queued send");
-        assert!(driver.send_queues[idx].close_notify_deadline.is_some());
+        assert!(driver.send_queues[idx].close_notify_deadline.is_none());
         assert!(pump_until_sent(&mut driver, conn_index).is_empty());
 
         let mut buf = vec![0u8; 6];
@@ -6961,6 +7116,7 @@ pub(crate) mod tests {
         table.insert_for_test(conn_index, handshaked_tls_conn());
         driver.tls_table = Some(table);
 
+        let token_conn = token(&driver, conn_index);
         // Bytes of sends that completed: in the socket, which they fill.
         let fd = driver.stream_fd(idx).expect("attached stream");
         let chunk = [7u8; 4096];
@@ -6993,8 +7149,11 @@ pub(crate) mod tests {
             }
         }
 
-        driver.close_connection(conn_index);
-        assert!(driver.queue_close_notify(conn_index));
+        // The close that sets a deadline on an established connection
+        // (`DriverCtx::close`).
+        crate::driver_ops::DriverOps::close(&mut driver.make_ctx(), token_conn);
+        assert!(driver.backend_conns[idx].close_notify_queued);
+        assert!(driver.send_queues[idx].close_notify_deadline.is_some());
         assert!(pump_sends(&mut driver, Duration::from_millis(10)).is_empty());
         assert!(
             driver.close_waits_for_sends(idx),
@@ -7035,8 +7194,8 @@ pub(crate) mod tests {
         table.insert_for_test(conn_index, handshaked_tls_conn());
         driver.tls_table = Some(table);
 
-        driver.close_connection(conn_index);
-        assert!(driver.queue_close_notify(conn_index));
+        driver.close_connection_graceful(conn_index);
+        assert!(driver.backend_conns[idx].close_notify_queued);
         let ids = bounded_ids(2);
         let plain = driver.make_ctx().send(conn, b"after the alert");
         let awaited = driver
