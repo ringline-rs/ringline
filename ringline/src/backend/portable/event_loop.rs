@@ -1107,9 +1107,10 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         };
         let (generation, err) = (drain.generation, drain.err);
         // A forward from this connection owns the bytes the drain read: they
-        // go to the sink first, and the forward then settles with the error
-        // recorded below. If the sink refuses them, the forward settles with
-        // that refusal and the bytes stay in the accumulator.
+        // go to the sink first. If they complete its length it settles with
+        // the count; otherwise it settles with the error recorded below. If
+        // the sink refuses them, it settles with that refusal and the bytes
+        // stay in the accumulator.
         if self.driver.forward_conn[conn_index as usize].is_some() {
             if self.driver.forward_take_accumulated(conn_index).is_none() {
                 self.driver.finish_forward_at_close(conn_index);
