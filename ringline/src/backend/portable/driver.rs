@@ -5043,7 +5043,11 @@ pub(crate) fn connect_socket(addr: &SocketAddr, nodelay: bool) -> io::Result<Own
 
 /// A new `AF_UNIX` stream socket for an outbound Unix-domain connection,
 /// neither bound nor connected. Unlike [`connect_socket`], `TCP_NODELAY` is
-/// never set. The backend makes the socket nonblocking when it registers it.
+/// never set. On Linux, `SOCK_NONBLOCK | SOCK_CLOEXEC` are set at creation so
+/// `IORING_OP_CONNECT` on `UringBackend` posts `-EAGAIN` immediately on a full
+/// listen backlog instead of blocking in `io-wq` (matching `backend/uring`).
+/// Elsewhere `FD_CLOEXEC` is set with `fcntl` and `MioBackend::register` makes
+/// the socket nonblocking.
 ///
 /// On Hermit, which has no Unix-domain sockets, returns `Unsupported` without
 /// calling `socket(2)`.
@@ -5059,10 +5063,11 @@ pub(crate) fn connect_unix_socket() -> io::Result<OwnedFd> {
     {
         use std::os::fd::FromRawFd;
 
-        // `SOCK_CLOEXEC` is Linux-only; elsewhere `FD_CLOEXEC` is set with
-        // `fcntl`, as in `connect_socket`.
+        // `SOCK_NONBLOCK` and `SOCK_CLOEXEC` are Linux-only; elsewhere
+        // `FD_CLOEXEC` is set with `fcntl` below and `MioBackend::register`
+        // sets nonblocking.
         #[cfg(target_os = "linux")]
-        let sock_type = libc::SOCK_STREAM | libc::SOCK_CLOEXEC;
+        let sock_type = libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC;
         #[cfg(not(target_os = "linux"))]
         let sock_type = libc::SOCK_STREAM;
         // SAFETY: no pointers.
