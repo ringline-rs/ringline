@@ -6,7 +6,7 @@
 //! one distinctive allocation size. The read is from a FIFO opened read-write,
 //! so it waits in the kernel until the runtime cancels it. Linux only.
 
-#![cfg(all(target_os = "linux", has_io_uring))]
+#![cfg(all(target_os = "linux", any(has_io_uring, uring_engine_only)))]
 #![allow(clippy::manual_async_fn)]
 
 use std::alloc::{GlobalAlloc, Layout, System};

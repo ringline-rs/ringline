@@ -9,7 +9,7 @@
 #![cfg_attr(uring_engine_only, allow(dead_code))]
 
 pub(crate) mod abi;
-#[cfg(all(test, has_io_uring))]
+#[cfg(all(test, any(has_io_uring, uring_engine_only)))]
 mod close_tests;
 #[cfg(has_io_uring)]
 pub(crate) mod conn_io;
@@ -29,7 +29,7 @@ pub(crate) mod launch;
 pub mod provided;
 pub(crate) mod ring;
 pub(crate) mod ring_memory;
-#[cfg(all(test, has_io_uring))]
+#[cfg(all(test, any(has_io_uring, uring_engine_only)))]
 mod sockopt_tests;
 pub(crate) mod sqe;
 #[cfg(has_io_uring)]

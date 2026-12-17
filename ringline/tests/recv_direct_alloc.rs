@@ -1,7 +1,7 @@
 //! Allocations made by direct receives (plaintext connections from `connect`)
 //! when every receive ends at a message boundary and `with_bytes` consumes all
 //! of it. In its own test binary, for the counting global allocator.
-#![cfg(has_io_uring)]
+#![cfg(any(has_io_uring, uring_engine_only))]
 #![allow(clippy::manual_async_fn)]
 
 mod common;

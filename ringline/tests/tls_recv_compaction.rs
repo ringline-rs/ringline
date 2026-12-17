@@ -3,10 +3,11 @@
 //! process-wide `ringline/recv_ring` counter. In its own test binary, with one
 //! test, so no other runtime in the process adds to it.
 //!
-//! io_uring only: on mio some runs with `compact_at_message_start` move as
-//! much as runs without it, so no bound separates the two. On both backends,
+//! Runs on io_uring (`has_io_uring` and `ringline_uring_backend`): on
+//! `MioBackend`, some runs with `compact_at_message_start` move as much as
+//! runs without it, so no bound separates the two. On every backend,
 //! `tls_recv_compaction_rr` covers messages answered one at a time.
-#![cfg(has_io_uring)]
+#![cfg(any(has_io_uring, uring_engine_only))]
 #![allow(clippy::manual_async_fn)]
 
 mod common;

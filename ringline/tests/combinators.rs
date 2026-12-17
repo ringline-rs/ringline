@@ -1714,9 +1714,9 @@ fn a_submitted_backpressured_send_survives_a_sibling_wake() {
     assert_eq!(DONE.load(Ordering::SeqCst), 2);
 }
 
-/// `send_ready` after the send pool runs out. On mio a UDP send does not take
-/// the pool.
-#[cfg(has_io_uring)]
+/// `send_ready` after the send pool runs out. On `MioBackend` a UDP send does
+/// not take the pool.
+#[cfg(any(has_io_uring, uring_engine_only))]
 #[test]
 fn udp_send_ready_completes_in_futures_unordered() {
     static DONE: AtomicU32 = AtomicU32::new(0);

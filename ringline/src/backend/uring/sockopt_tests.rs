@@ -1,6 +1,7 @@
-//! `set_max_pacing_rate` end to end on io_uring: the option reaches the
-//! accepted connection's socket through `IORING_OP_FIXED_FD_INSTALL` on
-//! whatever kernel runs the tests.
+//! `set_max_pacing_rate` end to end on io_uring (through
+//! `IORING_OP_FIXED_FD_INSTALL` on the io_uring driver, and through the
+//! socket's raw descriptor on the `ringline_uring_backend` build) on whatever
+//! kernel runs the tests.
 
 #![allow(clippy::manual_async_fn)]
 
@@ -15,10 +16,40 @@ use crate::{AsyncEventHandler, ConfigBuilder, Connection, ParseResult, RinglineB
 /// `u64::MAX`, which removes the cap.
 const RATES: [u64; 4] = [1_000_000, 5_000_000_000, 125_000_000, u64::MAX];
 
+#[cfg(has_io_uring)]
+async fn read_max_pacing_rate(ctx: &crate::runtime::io::ConnCtx) -> std::io::Result<u64> {
+    ctx.max_pacing_rate().await
+}
+
+#[cfg(uring_engine_only)]
+async fn read_max_pacing_rate(ctx: &crate::runtime::io::ConnCtx) -> std::io::Result<u64> {
+    let fd = crate::runtime::io::with_state(|driver, _| driver.stream_fd(ctx.conn_index as usize))
+        .ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::NotConnected, "missing stream fd")
+        })?;
+    let mut value: u64 = 0;
+    let mut len = std::mem::size_of::<u64>() as libc::socklen_t;
+    // SAFETY: `fd` is the live socket owned by the worker, and `value` and
+    // `len` outlive the call.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_MAX_PACING_RATE,
+            (&raw mut value).cast(),
+            &mut len,
+        )
+    };
+    if rc == 0 {
+        Ok(value)
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
 /// Waits for one byte, then for each of `RATES` sets it, reads
-/// `SO_MAX_PACING_RATE` back through the connection's socket-option route
-/// and replies with a line: the value read, or `err <kind>`. The first line
-/// is the value before any rate is set.
+/// `SO_MAX_PACING_RATE` back and replies with a line: the value read, or
+/// `err <kind>`. The first line is the value before any rate is set.
 struct SetsPacing;
 
 impl AsyncEventHandler for SetsPacing {
@@ -34,10 +65,10 @@ impl AsyncEventHandler for SetsPacing {
                 Ok(v) => format!("{v}\n"),
                 Err(e) => format!("err {:?}\n", e.kind()),
             };
-            out.push_str(&line(ctx.max_pacing_rate().await));
+            out.push_str(&line(read_max_pacing_rate(&ctx).await));
             for rate in RATES {
                 match conn.set_max_pacing_rate(rate).await {
-                    Ok(()) => out.push_str(&line(ctx.max_pacing_rate().await)),
+                    Ok(()) => out.push_str(&line(read_max_pacing_rate(&ctx).await)),
                     Err(e) => out.push_str(&format!("err {:?}\n", e.kind())),
                 }
             }
