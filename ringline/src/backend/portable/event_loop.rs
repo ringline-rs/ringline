@@ -7793,7 +7793,8 @@ mod tests {
         let pool_slot = (0..4u16)
             .find(|&s| el.driver.send_copy_pool.in_use(s))
             .expect("allocated pool slot");
-        let payload = super::driver::encode_udp_send_payload(slot_idx, pool_slot);
+        let payload =
+            crate::backend::portable::driver::encode_udp_send_payload(slot_idx, pool_slot);
 
         // First `-ECONNREFUSED`: retried once, slots stay held, no error stored.
         el.complete_udp_send(0, payload, -libc::ECONNREFUSED);

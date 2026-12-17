@@ -1779,6 +1779,7 @@ impl Driver {
     }
 
     /// Arm UDP socket `idx`'s next `RecvFrom` at `at` instead of now.
+    #[cfg(not(uring_engine_only))]
     pub(crate) fn retry_udp_recv_at(&mut self, idx: usize, at: std::time::Instant) {
         self.udp_sockets[idx].retry_at = Some(at);
     }

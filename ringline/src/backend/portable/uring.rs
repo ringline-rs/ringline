@@ -636,19 +636,6 @@ impl UringBackend {
         })
     }
 
-    /// Read and clear the pending error (`SO_ERROR`) of the socket `fd`.
-    pub(crate) fn take_socket_error(&self, fd: UringFd) -> io::Result<Option<io::Error>> {
-        let slot = self
-            .live_slot(fd)
-            .ok_or_else(|| io::Error::from_raw_os_error(libc::EBADF))?;
-        let raw = self.raw(slot);
-        let e = socket_error(raw);
-        if e < 0 {
-            return Err(io::Error::from_raw_os_error(-e));
-        }
-        Ok((e != 0).then(|| io::Error::from_raw_os_error(e)))
-    }
-
     fn live_slot(&self, fd: UringFd) -> Option<usize> {
         let s = self.slots.get(fd.slot as usize)?;
         (s.fd.is_some() && s.generation == fd.generation).then_some(fd.slot as usize)
