@@ -2448,21 +2448,22 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     ///
     /// An entry with sends queued or a `Send` in flight
     /// (`Driver::close_waits_for_sends`) is retained for a later pass: the
-    /// task stays alive so its awaited
-    /// sends can complete, and each send's completion marks the connection
-    /// for its next one. A send that fails clears the queue
-    /// (`fail_connection_on_send_error`), which ends the wait. When the sends
-    /// have completed, a TLS connection queues its close_notify
-    /// (`Driver::queue_close_notify`) and waits for it the same way.
+    /// task stays alive so its awaited sends can complete, and each send's
+    /// completion marks the connection for its next one. A send that fails
+    /// clears the queue (`fail_connection_on_send_error`), which ends the
+    /// wait. A graceful TLS close (`Driver::close_connection_graceful`) or
+    /// fatal encrypt close (`DriverCtx::close`) has already queued its
+    /// close_notify (or, on `uring_engine_only`, held it in `sealed`, which
+    /// `place_sealed_at_close` places or drops here); an abrupt close
+    /// (`Driver::close_connection`) sends no alert.
     ///
     /// The wait for the sends is unbounded for an established connection's
     /// close, as on io_uring. A connection closed before its handshake or
-    /// connect completed, a close after a TLS encrypt error
-    /// (`DriverCtx::close`), and a close that queued a close_notify have a
-    /// `close_notify_deadline`. Once it passes, `finish_close` fails the
-    /// sends that did not go and closes the connection: with a FIN when a
-    /// close_notify was queued, since every earlier send was written before
-    /// it, and otherwise with a reset.
+    /// connect completed, or closed after a TLS encrypt error
+    /// (`DriverCtx::close`), has a `close_notify_deadline`. Once it passes,
+    /// `finish_close` fails the sends that did not go and closes the
+    /// connection: with a FIN when a close_notify was queued, and otherwise
+    /// with a reset.
     ///
     /// Executor cleanup runs first — the slot must not be released (and
     /// reusable) while a stale parked future, waiter flags, or a recv-sink
@@ -2494,35 +2495,6 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             if !done {
                 i += 1;
                 continue;
-            }
-            if !outstanding
-                && !aborted
-                && !deadline_passed
-                && self.driver.queue_close_notify(conn_index)
-            {
-                #[cfg(uring_engine_only)]
-                self.driver.sync_sealed(&mut self.executor);
-                // A bounded send that began waiting for send-pool capacity
-                // after `close()` would be refused behind the alert: fail
-                // it now, so it does not hold the head of the worker's
-                // capacity queue until teardown.
-                let generation = self.driver.connections.generation(conn_index);
-                self.executor.fail_waiting_bounded_sends(
-                    conn_index,
-                    generation,
-                    io::ErrorKind::NotConnected,
-                    "connection is closing",
-                );
-                #[cfg(not(uring_engine_only))]
-                {
-                    i += 1;
-                    continue;
-                }
-                #[cfg(uring_engine_only)]
-                if self.driver.close_waits_for_sends(idx) {
-                    i += 1;
-                    continue;
-                }
             }
             #[cfg(uring_engine_only)]
             {
@@ -2962,7 +2934,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                     match result {
                         Ok(std::task::Poll::Ready(())) => {
                             // Task completed — connection handler is done.
-                            driver.close_connection(conn_index);
+                            driver.close_connection_graceful(conn_index);
+                            #[cfg(uring_engine_only)]
+                            driver.sync_sealed(executor);
                             executor.remove_connection_task(conn_index);
                             if let Some(payload) = crate::task_panic::drop_caught(fut) {
                                 driver.panic_reporter.report(
@@ -2978,8 +2952,11 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                             }
                         }
                         Err(payload) => {
-                            let dropped = crate::task_panic::drop_caught(fut);
+                            // Close first: a half owned by a top-level future
+                            // drops below, after `catch_unwind` returned, and
+                            // would otherwise send close_notify.
                             driver.close_connection(conn_index);
+                            let dropped = crate::task_panic::drop_caught(fut);
                             executor.remove_connection_task(conn_index);
                             let site = format!("connection task (connection {conn_index} closed)");
                             driver.panic_reporter.report(&site, &*payload);
@@ -5521,8 +5498,8 @@ mod tests {
     /// Close a TLS connection with what its peer sent left unread, and run
     /// the close until its `finish_close`.
     fn close_tls_until_finished(el: &mut AsyncEventLoop<NoopHandler>, conn_index: u32) {
-        el.driver.close_connection(conn_index);
-        // The close queues the close_notify and finishes once it is sent.
+        el.driver.close_connection_graceful(conn_index);
+        // The close queued the close_notify; finish once it is sent.
         el.drain_pending_closes();
         pump_until(el, |el| !el.driver.sends_outstanding(conn_index as usize));
         el.drain_pending_closes();
@@ -5696,8 +5673,8 @@ mod tests {
         let RecvArm::Recv { slot } = el.driver.backend_conns[conn_index as usize].arm else {
             panic!("no Recv armed");
         };
-        el.driver.close_connection(conn_index);
-        // The close queues the close_notify and finishes once it is sent.
+        el.driver.close_connection_graceful(conn_index);
+        // The close queued the close_notify; finish once it is sent.
         el.drain_pending_closes();
         assert!(el.driver.pending_closes.contains(&conn_index));
         pump_until(&mut el, |el| {
@@ -7128,10 +7105,10 @@ mod tests {
         el.driver.send_copy_pool.release_reservation(held);
     }
 
-    /// A bounded TLS send that began waiting for capacity after `close()`,
-    /// before the close_notify was queued, fails when `drain_pending_closes`
-    /// queues the alert, instead of holding the head of the capacity queue
-    /// until teardown.
+    /// A bounded TLS send waiting for capacity fails with `NotConnected` when
+    /// `close()` runs, and a new bounded TLS send started after `close()` is
+    /// refused immediately on its first poll without entering the capacity
+    /// queue.
     #[test]
     fn a_bounded_tls_send_waiting_when_the_close_notify_is_queued_fails() {
         let config = ConfigBuilder::new()
@@ -7146,16 +7123,15 @@ mod tests {
         let (conn_index, _client) = attach_conn(&mut el.driver);
         let _peer = install_handshaked_tls(&mut el, conn_index);
         let ctx = ConnCtx::new(conn_index, el.driver.connections.generation(conn_index));
-        // Leave one slot free so `queue_close_notify` places the alert into
-        // the send pool on `uring_engine_only`, while a two-slot bounded send
-        // still waits for capacity.
+        // Leave one slot free so `close()` places the alert into the send pool
+        // on `uring_engine_only`, while a two-slot bounded send waits for
+        // capacity.
         let free = el.driver.send_copy_pool.free_count();
         let held = el
             .driver
             .send_copy_pool
             .reserve_slots(crate::buffer::send_copy::SlotOwner::NONE, free - 1)
             .expect("all but one free slot");
-        el.driver.close_connection(conn_index);
         let payload = [b'a'; 20_000];
         let mut send = Box::pin(ctx.send_backpressured(&payload));
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
@@ -7163,10 +7139,10 @@ mod tests {
             in_poll(&mut el, || send.as_mut().poll(&mut cx)).is_pending(),
             "only one slot is free"
         );
-        el.drain_pending_closes();
+        in_poll(&mut el, || ctx.close());
         assert!(
             el.driver.backend_conns[conn_index as usize].close_notify_queued,
-            "the alert is queued"
+            "the alert is queued immediately by close()"
         );
         match in_poll(&mut el, || send.as_mut().poll(&mut cx)) {
             std::task::Poll::Ready(Err(e)) => {
@@ -7175,6 +7151,17 @@ mod tests {
             std::task::Poll::Ready(Ok(_)) => panic!("accepted behind the alert"),
             std::task::Poll::Pending => panic!("still waiting for capacity"),
         }
+        // A fresh bounded send started after `close()` is refused on first
+        // poll, without waiting for capacity.
+        let mut after = Box::pin(ctx.send_backpressured(&payload));
+        match in_poll(&mut el, || after.as_mut().poll(&mut cx)) {
+            std::task::Poll::Ready(Err(e)) => {
+                assert_eq!(e.kind(), io::ErrorKind::NotConnected, "{e}");
+            }
+            std::task::Poll::Ready(Ok(_)) => panic!("accepted after close()"),
+            std::task::Poll::Pending => panic!("waited for capacity after close()"),
+        }
+        drop(after);
         drop(send);
         el.driver.send_copy_pool.release_reservation(held);
     }
@@ -7545,7 +7532,7 @@ mod tests {
         let conn_index = ctx.conn_index;
         assert!(el.driver.hold_sealed(conn_index, b"sealed", false, true));
         el.driver.sync_sealed(&mut el.executor);
-        el.driver.close_connection(conn_index);
+        el.driver.close_connection_graceful(conn_index);
 
         let dropped_before = crate::metrics::POOL
             .counter_value(crate::metrics::pool::CLOSE_NOTIFY_DROPPED)
@@ -8918,5 +8905,315 @@ mod tests {
             }
             other => panic!("expected Ready(Err(ECONNRESET)) after 5 bytes, got {other:?}"),
         }
+    }
+
+    /// Dropping the last half closes gracefully, with a close_notify on TLS. An
+    /// unwinding handler passes `abrupt`, so the peer sees a truncated stream.
+    #[test]
+    fn the_last_half_sends_close_notify_unless_unwinding() {
+        use crate::runtime::io::{Half, release_half};
+        for abrupt in [false, true] {
+            let config = test_config();
+            let (mut el, _wake) = test_loop(&config);
+            let (conn_index, _client) = attach_backend_conn_with(&mut el.driver, true);
+            let generation = el.driver.connections.generation(conn_index);
+            let _peer = install_handshaked_tls(&mut el, conn_index);
+            el.driver.send_half_taken[conn_index as usize] = true;
+            el.driver.recv_half_taken[conn_index as usize] = true;
+
+            release_half(&mut el.driver, conn_index, generation, Half::Send, abrupt);
+            assert!(
+                !el.driver
+                    .connections
+                    .get(conn_index)
+                    .unwrap()
+                    .close_requested(),
+                "a half is still alive"
+            );
+            release_half(&mut el.driver, conn_index, generation, Half::Recv, abrupt);
+
+            assert!(
+                el.driver
+                    .connections
+                    .get(conn_index)
+                    .unwrap()
+                    .close_requested(),
+                "the last half closes"
+            );
+            assert_eq!(
+                el.driver.sends_outstanding(conn_index as usize),
+                !abrupt,
+                "close_notify went out unless unwinding"
+            );
+            assert_eq!(
+                el.driver.backend_conns[conn_index as usize].close_notify_queued, !abrupt,
+                "close_notify_queued matches abruptness"
+            );
+        }
+    }
+
+    /// `DriverCtx::close`, the fatal-encrypt close, bounds a TLS drain and
+    /// queues the close_notify immediately.
+    #[test]
+    fn ctx_close_arms_a_close_notify_deadline_on_tls() {
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, _client) = attach_backend_conn_with(&mut el.driver, true);
+        let generation = el.driver.connections.generation(conn_index);
+        let _peer = install_handshaked_tls(&mut el, conn_index);
+
+        el.driver
+            .make_ctx()
+            .close(crate::handler::ConnId::new(conn_index, generation));
+
+        assert!(
+            el.driver.send_queues[conn_index as usize]
+                .close_notify_deadline
+                .is_some()
+        );
+        assert!(
+            el.driver.sends_outstanding(conn_index as usize),
+            "the close_notify went out"
+        );
+        assert!(
+            el.driver.backend_conns[conn_index as usize].close_notify_queued,
+            "the alert is marked queued"
+        );
+    }
+
+    /// `DriverCtx::close` after a write shutdown queues no close_notify: the
+    /// FIN has been issued, and `queue_close_notify` applies the same rule to
+    /// the application's close. The deadline is still armed.
+    #[test]
+    fn ctx_close_after_a_write_shutdown_queues_no_close_notify() {
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, _client) = attach_backend_conn_with(&mut el.driver, true);
+        let generation = el.driver.connections.generation(conn_index);
+        let _peer = install_handshaked_tls(&mut el, conn_index);
+        el.driver.connections.get_mut(conn_index).unwrap().write =
+            crate::connection::WriteHalf::Shutdown;
+
+        el.driver
+            .make_ctx()
+            .close(crate::handler::ConnId::new(conn_index, generation));
+
+        let idx = conn_index as usize;
+        let state = &el.driver.send_queues[idx];
+        assert!(state.close_pending, "the close was requested");
+        assert!(
+            !el.driver.sends_outstanding(idx),
+            "no alert was queued behind the FIN"
+        );
+        #[cfg(uring_engine_only)]
+        assert!(state.sealed.is_none());
+        assert!(
+            state.close_notify_deadline.is_some(),
+            "the drain is still bounded"
+        );
+        assert!(
+            !el.driver.backend_conns[idx].close_notify_queued,
+            "no alert is marked queued"
+        );
+        assert!(
+            !el.driver
+                .tls_table
+                .as_ref()
+                .unwrap()
+                .close_notify_sent(conn_index),
+            "no alert is recorded as sent"
+        );
+    }
+
+    /// The application's close arms no deadline: a TLS drain takes as long as
+    /// the peer takes, as a plaintext one does.
+    #[test]
+    fn graceful_close_arms_no_close_notify_deadline() {
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, _client) = attach_backend_conn_with(&mut el.driver, true);
+        let _peer = install_handshaked_tls(&mut el, conn_index);
+
+        el.driver.close_connection_graceful(conn_index);
+
+        assert!(
+            el.driver
+                .connections
+                .get(conn_index)
+                .unwrap()
+                .close_requested(),
+            "the close was requested"
+        );
+        assert!(
+            el.driver.send_queues[conn_index as usize]
+                .close_notify_deadline
+                .is_none()
+        );
+        assert!(
+            el.driver.sends_outstanding(conn_index as usize),
+            "the close_notify went out"
+        );
+    }
+
+    /// Take every free slot of the send pool and return them, so a test can
+    /// make a close find the pool exhausted and then hand slots back.
+    #[cfg(uring_engine_only)]
+    fn exhaust_send_pool(el: &mut AsyncEventLoop<NoopHandler>) -> Vec<u16> {
+        let mut held = Vec::new();
+        while let Some((slot, _, _)) = el
+            .driver
+            .send_copy_pool
+            .copy_in(crate::buffer::send_copy::SlotOwner::NONE, b"x")
+        {
+            held.push(slot);
+        }
+        assert_eq!(el.driver.send_copy_pool.free_count(), 0);
+        held
+    }
+
+    /// A TLS close that finds the send pool exhausted keeps the close_notify
+    /// and queues it once a slot is free, when the close drain next runs,
+    /// instead of dropping it and committing the Close behind a bare FIN.
+    #[cfg(uring_engine_only)]
+    #[test]
+    fn close_notify_waits_for_a_pool_slot_when_the_pool_is_exhausted_at_close() {
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, _client) = attach_backend_conn_with(&mut el.driver, true);
+        let idx = conn_index as usize;
+        let _peer = install_handshaked_tls(&mut el, conn_index);
+        let mut held = exhaust_send_pool(&mut el);
+
+        el.driver.close_connection_graceful(conn_index);
+        assert!(
+            !el.driver.sends_outstanding(idx),
+            "test premise: nothing could be queued with the pool exhausted"
+        );
+        assert!(el.driver.send_queues[idx].close_pending);
+        assert!(el.driver.sealed_waiting(conn_index));
+
+        // A slot comes back (another connection's send completed), and the
+        // end-of-iteration drain runs.
+        el.driver.send_copy_pool.release(held.pop().unwrap());
+        el.drain_pending_closes();
+        assert!(
+            el.driver.sends_outstanding(idx),
+            "the close_notify went out once a slot was free"
+        );
+        assert!(
+            el.driver.send_queues[idx].close_pending
+                && el.driver.pending_closes.contains(&conn_index),
+            "the Close waits behind the alert"
+        );
+        assert!(
+            el.driver
+                .tls_table
+                .as_ref()
+                .unwrap()
+                .close_notify_sent(conn_index),
+            "the alert is recorded as sent"
+        );
+        for slot in held {
+            el.driver.send_copy_pool.release(slot);
+        }
+    }
+
+    /// A close_notify that still finds no slot when the close drain runs is
+    /// dropped, and the connection does not record it as sent: the peer gets
+    /// a bare FIN and reads the stream as truncated, and the flag must say so.
+    #[cfg(uring_engine_only)]
+    #[test]
+    fn close_notify_dropped_for_lack_of_a_slot_is_not_recorded_as_sent() {
+        use metriken::CounterGroupMetric;
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, _client) = attach_backend_conn_with(&mut el.driver, true);
+        let idx = conn_index as usize;
+        let _peer = install_handshaked_tls(&mut el, conn_index);
+        let held = exhaust_send_pool(&mut el);
+
+        el.driver.close_connection_graceful(conn_index);
+        let dropped_before = crate::metrics::POOL
+            .counter_value(crate::metrics::pool::CLOSE_NOTIFY_DROPPED)
+            .unwrap_or(0);
+        el.drain_pending_closes();
+        assert!(
+            !el.driver.pending_closes.contains(&conn_index),
+            "the Close is committed without the alert"
+        );
+        assert!(!el.driver.sends_outstanding(idx));
+        assert_eq!(el.driver.bare_fin_closes, 1);
+        assert!(
+            !el.driver.backend_conns[idx].close_notify_queued,
+            "no alert is marked queued"
+        );
+        assert!(
+            !el.driver
+                .tls_table
+                .as_ref()
+                .unwrap()
+                .close_notify_sent(conn_index),
+            "a dropped close_notify must not remain recorded as sent"
+        );
+        assert!(
+            crate::metrics::POOL
+                .counter_value(crate::metrics::pool::CLOSE_NOTIFY_DROPPED)
+                .unwrap_or(0)
+                > dropped_before
+        );
+        for slot in held {
+            el.driver.send_copy_pool.release(slot);
+        }
+    }
+
+    /// TLS `send_parts` (`build`, `submit_batch`, `submit_batch_admitted`) are
+    /// refused with `NotConnected` immediately after `close()`, before
+    /// `drain_pending_closes` runs.
+    #[test]
+    fn a_tls_send_parts_after_close_is_refused() {
+        let config = ConfigBuilder::new()
+            .workers(1)
+            .pin_to_core(false)
+            .max_connections(16)
+            .send_pool(4, 16448)
+            .no_fs()
+            .build()
+            .expect("valid test config");
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, _client) = attach_backend_conn_with(&mut el.driver, true);
+        let _peer = install_handshaked_tls(&mut el, conn_index);
+        let ctx = ConnCtx::new(conn_index, el.driver.connections.generation(conn_index));
+
+        in_poll(&mut el, || {
+            ctx.send(b"before").expect("send before close");
+            ctx.close();
+
+            let built = ctx.send_parts().build(|b| b.copy(b"late").submit());
+            assert_eq!(
+                built.expect_err("build after close").kind(),
+                io::ErrorKind::NotConnected
+            );
+
+            let batch = ctx
+                .send_parts()
+                .submit_batch(vec![crate::handler::SendPart::Copy(b"late")]);
+            assert_eq!(
+                batch.expect_err("submit_batch after close").kind(),
+                io::ErrorKind::NotConnected
+            );
+
+            let mut admitted = std::pin::pin!(
+                ctx.send_parts()
+                    .submit_batch_admitted(vec![crate::handler::SendPart::Copy(b"late")])
+            );
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            match admitted.as_mut().poll(&mut cx) {
+                std::task::Poll::Ready(Err(refused)) => {
+                    assert_eq!(refused.error.kind(), io::ErrorKind::NotConnected);
+                    assert_eq!(refused.parts.len(), 1);
+                }
+                other => panic!("expected Ready(Err(NotConnected)), got {other:?}"),
+            }
+        });
     }
 }

@@ -2614,6 +2614,10 @@ impl Driver {
             zero_copy_hold_cap: self.zero_copy_hold_cap,
             #[cfg(uring_engine_only)]
             parts_id_carried: false,
+            #[cfg(uring_engine_only)]
+            sealed_dirty: &mut self.sealed_dirty,
+            #[cfg(uring_engine_only)]
+            sealed_bytes: &mut self.sealed_bytes,
             connect_deadlines: &mut self.connect_deadlines,
             connect_deadline_min: &mut self.connect_deadline_min,
             disk_io_pool: &self.disk_io_pool,
@@ -3122,9 +3126,38 @@ impl Driver {
         }
     }
 
-    /// Request teardown of a connection. The only place (with the
-    /// `DriverCtx` close) that sets `Lifecycle::Closing` on this backend —
-    /// see the invariant on `Lifecycle::Closing`.
+    /// Close a connection the application asked to close (`ConnCtx::close`, a
+    /// normal last-half drop, or its task finishing). A TLS connection first
+    /// queues its close_notify behind any queued sends, so the peer can tell
+    /// the close from a truncation. A close the backend makes after a receive
+    /// error, a reset, a failed send, or a panicking handler goes through
+    /// [`close_connection`](Self::close_connection) and sends no alert; an
+    /// encryption failure closes through `DriverCtx::close`, which queues one
+    /// while the write half is open and bounds the drain.
+    pub(crate) fn close_connection_graceful(&mut self, conn_index: u32) {
+        // A split bounded send between pieces: shut the write half first, so
+        // no close_notify follows the queued prefix of its message
+        // (`ConnSendState::truncate_split_open`).
+        let generation = self.connections.generation(conn_index);
+        if self.send_queues[conn_index as usize].truncate_split_open(generation) {
+            crate::driver_ops::DriverOps::shutdown_write(
+                &mut self.make_ctx(),
+                crate::handler::ConnId::new(conn_index, generation),
+            );
+        }
+        if self
+            .connections
+            .get(conn_index)
+            .is_some_and(|c| !c.close_requested())
+        {
+            self.queue_close_notify(conn_index);
+        }
+        self.close_connection(conn_index);
+    }
+
+    /// Request teardown of a connection without queueing a TLS close_notify.
+    /// The only place (with `DriverCtx::close`) that sets `Lifecycle::Closing`
+    /// on this backend — see the invariant on `Lifecycle::Closing`.
     ///
     /// Teardown itself (socket, buffers, executor state, slot release)
     /// happens in the event loop's `drain_pending_closes`, which has
@@ -3389,11 +3422,12 @@ impl Driver {
 
         let aborted = std::mem::take(&mut self.send_queues[idx].aborted);
         self.abort_drains[idx] = None;
-        // A close_notify is queued only once every earlier send is written,
-        // so with one queued what is left is the alert or output queued
-        // after it. Dropping that and closing with a FIN loses nothing the
-        // peer would accept, where a reset would discard bytes already in
-        // the socket's send buffer.
+        // When a close_notify was queued (graceful close or fatal encrypt
+        // close), dropping unwritten bytes at the deadline closes with a FIN
+        // rather than a reset so bytes already in the socket's send buffer
+        // still reach the peer (matching `backend/uring`'s
+        // `force_finalize_close`). Before handshake completion, no alert is
+        // queued, so a deadline pass with unwritten bytes closes with a reset.
         let abandoned =
             self.close_waits_for_sends(idx) && !self.backend_conns[idx].close_notify_queued;
         // Sends that did not go: the close deadline passed first, or the
@@ -3486,13 +3520,15 @@ impl Driver {
         }
     }
 
-    /// Queue `conn_index`'s TLS close_notify behind its sends, when its
-    /// close is about to be finished: a TLS connection whose write half is
-    /// open, that was not aborted, whose sends have not failed, and whose
-    /// alert is not queued already. Returns whether it queued one; the
-    /// close then waits for it as for any send, until the close deadline,
-    /// which is set here to `CLOSE_NOTIFY_TIMEOUT` from now unless one is
-    /// set already.
+    /// Queue `conn_index`'s TLS close_notify behind its sends: a TLS
+    /// connection whose write half is open, that was not aborted, whose sends
+    /// have not failed, and whose alert is not queued already. Returns
+    /// whether an alert was queued (or held in `sealed` on `uring_engine_only`).
+    ///
+    /// No deadline is armed here: an application close drains without a
+    /// deadline, as for a plaintext connection. `DriverCtx::close` (a fatal
+    /// encrypt error) and a close before handshake completion arm
+    /// `close_notify_deadline` themselves.
     ///
     /// No alert once a write shutdown has been requested: the FIN went out
     /// behind the last send, and a write after it fails with `EPIPE`.
@@ -3515,11 +3551,11 @@ impl Driver {
             let Some(tls_table) = self.tls_table.as_mut().filter(|t| t.has(conn_index)) else {
                 return false;
             };
-            self.backend_conns[idx].close_notify_queued = true;
             let Some(alert) = crate::tls::backend_mio::close_notify_mio(tls_table, conn_index)
             else {
                 return false;
             };
+            self.backend_conns[idx].close_notify_queued = true;
             self.queue_send(idx, PendingSend::plain(alert));
         }
         #[cfg(uring_engine_only)]
@@ -3570,10 +3606,6 @@ impl Driver {
                 return false;
             }
             self.backend_conns[idx].close_notify_queued = true;
-        }
-        let deadline = &mut self.send_queues[idx].close_notify_deadline;
-        if deadline.is_none() {
-            *deadline = Some(std::time::Instant::now() + crate::handler::CLOSE_NOTIFY_TIMEOUT);
         }
         true
     }
@@ -6904,8 +6936,8 @@ pub(crate) mod tests {
         assert_eq!(n, 0, "the peer read {n} bytes after the write shutdown");
     }
 
-    /// A TLS connection's close queues its close_notify as a send behind the
-    /// queued ones, sets the close deadline, and queues it once.
+    /// A graceful TLS close queues its close_notify behind the queued sends
+    /// without arming a close deadline, and queues it once.
     #[test]
     fn a_tls_close_queues_its_close_notify_behind_the_sends() {
         use std::io::Read;
@@ -6923,11 +6955,10 @@ pub(crate) mod tests {
         driver.tls_table = Some(table);
         driver.queue_send(idx, PendingSend::plain(b"before".to_vec()));
 
-        driver.close_connection(conn_index);
-        assert!(driver.queue_close_notify(conn_index));
+        driver.close_connection_graceful(conn_index);
         assert!(!driver.queue_close_notify(conn_index), "queued once");
         assert_eq!(driver.queued_sends[idx].len(), 2, "behind the queued send");
-        assert!(driver.send_queues[idx].close_notify_deadline.is_some());
+        assert!(driver.send_queues[idx].close_notify_deadline.is_none());
         assert!(pump_until_sent(&mut driver, conn_index).is_empty());
 
         let mut buf = vec![0u8; 6];
