@@ -243,6 +243,10 @@ pub(crate) enum Op<F> {
     /// than 0. Completes at once with bytes received, 0 at the end of the
     /// stream, `-EAGAIN` when no byte is queued, or another negated errno.
     /// Only with [`Caps::RECV_DONTWAIT`].
+    #[cfg_attr(
+        has_io_uring,
+        allow(dead_code, reason = "constructed only by the portable driver")
+    )]
     RecvDontWait { fd: F, buf: *mut u8, len: u32 },
     /// Send all `len` bytes of `buf`; `len` is at most `i32::MAX`, since the
     /// result is an `i32`. Completes when every byte has been accepted by the
@@ -394,6 +398,10 @@ pub(crate) enum Op<F> {
     /// could not be stopped. The `Cancel` completes with 0 when the target
     /// was in flight and `-ENOENT` when it was not, possibly before the
     /// target does. On neither side of contract 3.
+    #[cfg_attr(
+        has_io_uring,
+        allow(dead_code, reason = "constructed only by the portable driver")
+    )]
     Cancel { fd: F, target: u64 },
     /// Open `path` relative to `AT_FDCWD` with `flags` and `mode`. Only with
     /// [`Caps::FS_META`].

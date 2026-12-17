@@ -2691,6 +2691,7 @@ impl Driver {
         self.backend_conns
             .get(conn_index as usize)
             .is_some_and(|c| c.fd.is_some() && !c.tls)
+            && !self.tls_table.as_ref().is_some_and(|t| t.has(conn_index))
     }
 
     /// Whether a TLS connection's `Recv` is armed again after each
