@@ -7998,7 +7998,8 @@ mod tests {
             let deadline = Instant::now() + Duration::from_secs(5);
             while el.executor.poll_disk_io(key, 0).is_none() {
                 assert!(Instant::now() < deadline, "timed out waiting for NVMe CQE");
-                el.step_once(Some(Duration::from_millis(50))).expect("step");
+                el.wait_for_io(Some(Duration::from_millis(50)))
+                    .expect("wait_for_io");
             }
         }
 
@@ -8043,7 +8044,8 @@ mod tests {
             .is_some()
         {
             assert!(Instant::now() < deadline, "timed out waiting for close");
-            el.step_once(Some(Duration::from_millis(50))).expect("step");
+            el.wait_for_io(Some(Duration::from_millis(50)))
+                .expect("wait_for_io");
         }
     }
 
