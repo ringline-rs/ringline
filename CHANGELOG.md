@@ -862,6 +862,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- In the opt-in portable-driver build on io_uring
+  (`RUSTFLAGS="--cfg ringline_uring_backend"` on Linux 6.8+), a plaintext
+  `SendHalf::send` (and `Connection::send`, `ConnStream`'s `poll_write`, and
+  the copy path of `forward_recv_buf`) copies into send-pool slots instead of
+  a heap buffer allocated per send, as on the io_uring driver. It can now be
+  refused: `Other` ("send copy pool exhausted") when the pool cannot admit
+  the whole buffer now, and `InvalidInput` when the buffer needs more slots
+  than `ConfigBuilder::send_pool` provides. A refused send has queued
+  nothing, so the same buffer can be sent again once earlier sends complete.
+  `MioBackend` builds are unchanged.
 - The crypto provider of `TlsConfig::builder()` and
   `TlsClientConfig::builder()` (ringline-tls-config, re-exported as
   `ringline::tls_config`) is aws-lc-rs instead of *ring*, on every target

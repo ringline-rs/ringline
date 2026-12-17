@@ -4600,14 +4600,16 @@ fn async_peer_close_delivers_eof() {
 
 // ── Send pool exhaustion ────────────────────────────────────────────
 
-#[cfg(has_io_uring)]
-/// Handler that fires many `send` calls to exhaust the send pool.
+/// Handler that fires many `send` calls to exhaust the send pool. On io_uring
+/// and in a `ringline_uring_backend` build a plaintext `send` copies into the
+/// pool; on `MioBackend` it queues a `Vec`, which the pool does not bound.
+#[cfg(any(has_io_uring, uring_engine_only))]
 struct PoolExhaustionHandler;
 
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 static POOL_EXHAUSTION_RESULT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 impl AsyncEventHandler for PoolExhaustionHandler {
     fn on_accept(&self, mut conn: Connection) -> impl Future<Output = ()> + 'static {
         async move {
@@ -4645,7 +4647,7 @@ impl AsyncEventHandler for PoolExhaustionHandler {
     }
 }
 
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 #[test]
 fn async_send_pool_exhaustion() {
     let config = test_config_builder()
@@ -4698,10 +4700,11 @@ static MULTI_SLOT_RETRY_RESULT: std::sync::OnceLock<Result<(), String>> =
 
 /// With `send_pool(4, 1024)`: on the client's first byte, take three of the
 /// four slots with 1024-byte fillers, then send a 3000-byte response that
-/// needs three slots while only one is free. On io_uring the first attempt
-/// is refused; the handler sleeps a tick (the fillers' CQEs release their
-/// slots) and resends the same buffer. On mio sends are `Vec`-backed and
-/// the first attempt succeeds.
+/// needs three slots while only one is free. On io_uring and in a
+/// `ringline_uring_backend` build the first attempt is refused; the handler
+/// sleeps a tick (the fillers' completions release their slots) and resends
+/// the same buffer. On `MioBackend` sends are `Vec`-backed and the first
+/// attempt succeeds.
 struct RetryAfterPoolPressure;
 
 impl AsyncEventHandler for RetryAfterPoolPressure {
@@ -4767,8 +4770,10 @@ impl AsyncEventHandler for RetryAfterPoolPressure {
 /// returned `Err` on the second chunk. The retry then delivered all 3000, so
 /// the client saw 3072 `0xCD` + 1024 `0xAB` + 3000 `0xAB`: the byte-pattern
 /// checks below would pass, and the exactly-once check (nothing after the
-/// expected total) would fail with 1024 surplus bytes. On mio the first
-/// attempt succeeds and the test pins the contract without exercising it.
+/// expected total) would fail with 1024 surplus bytes. A
+/// `ringline_uring_backend` build reserves every slot before copying too. On
+/// `MioBackend` the first attempt succeeds and the test pins the contract
+/// without exercising it.
 #[test]
 fn multi_slot_send_retry_after_pool_pressure_delivers_exactly_once() {
     let config = test_config_builder()
@@ -4856,10 +4861,11 @@ fn multi_slot_send_retry_after_pool_pressure_delivers_exactly_once() {
         .get()
         .expect("handler did not record attempts");
     assert!(attempts >= 1);
-    // On io_uring the pool really was three slots short at the first
-    // attempt, so the retry path must have been exercised; on mio the
-    // first attempt succeeds (Vec-backed sends, no pool admission).
-    #[cfg(has_io_uring)]
+    // On io_uring and in a `ringline_uring_backend` build the pool really
+    // was three slots short at the first attempt, so the retry path must
+    // have been exercised; on `MioBackend` the first attempt succeeds
+    // (Vec-backed sends, no pool admission).
+    #[cfg(any(has_io_uring, uring_engine_only))]
     assert!(
         attempts > 1,
         "expected the first attempt to be refused for pool pressure, got {attempts} attempt(s)"

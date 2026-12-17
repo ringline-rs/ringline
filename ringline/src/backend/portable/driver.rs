@@ -5970,6 +5970,21 @@ pub(crate) mod tests {
     /// send that carries it waits for room.
     const ROOM_FILL: usize = 16 << 20;
 
+    /// Queue `len` bytes of `b'f'` on connection `idx` as one entry, settling
+    /// `id` when given: the entry `send_awaited` (or, without an id, `send`)
+    /// queues outside a `ringline_uring_backend` build. In that build a
+    /// plaintext send copies into `SendCopyPool` slots, which these tests'
+    /// pools are too small to hold `ROOM_FILL` in; the tests are about one
+    /// entry larger than the socket takes.
+    fn queue_fill(driver: &mut Driver, idx: usize, len: usize, id: Option<SendId>) {
+        let data = vec![b'f'; len];
+        let entry = match id {
+            Some(id) => PendingSend::awaited(data, id, len as u32),
+            None => PendingSend::plain(data),
+        };
+        driver.queue_send(idx, entry);
+    }
+
     /// Have `client` read `len` bytes while the driver sends, until the
     /// connection has nothing queued or in flight.
     fn drain(driver: &mut Driver, conn_index: u32, client: &mut std::net::TcpStream, len: usize) {
@@ -6004,10 +6019,7 @@ pub(crate) mod tests {
         let (mut driver, _wake, conn_index, mut client) = idle_order_driver();
         let conn = token(&driver, conn_index);
         let ids = bounded_ids(3);
-        driver
-            .make_ctx()
-            .send_awaited(conn, &vec![b'f'; ROOM_FILL], ids[0])
-            .expect("queued");
+        queue_fill(&mut driver, conn_index as usize, ROOM_FILL, Some(ids[0]));
         driver
             .make_ctx()
             .send_awaited(conn, b"end", ids[1])
@@ -6133,10 +6145,7 @@ pub(crate) mod tests {
         let (mut driver, _wake, conn_index, mut client) = idle_order_driver();
         let conn = token(&driver, conn_index);
         let ids = bounded_ids(2);
-        driver
-            .make_ctx()
-            .send(conn, &vec![b'f'; ROOM_FILL])
-            .expect("queued");
+        queue_fill(&mut driver, conn_index as usize, ROOM_FILL, None);
         assert!(pump_sends(&mut driver, Duration::from_millis(10)).is_empty());
         assert!(
             driver.sends_outstanding(conn_index as usize),
@@ -6383,10 +6392,17 @@ pub(crate) mod tests {
 
     /// An entry longer than one operation carries (`max_send_bytes`, 64 KiB
     /// here) goes out in several, in order, and its id settles once,
-    /// with the whole length, after the last.
+    /// with the whole length, after the last. In a `ringline_uring_backend`
+    /// build the entry is one 256 KiB pool slot.
     #[test]
     fn an_entry_longer_than_one_operation_settles_once_after_the_last() {
-        let config = test_config();
+        let config = ConfigBuilder::new()
+            .workers(1)
+            .pin_to_core(false)
+            .max_connections(16)
+            .send_pool(4, 256 * 1024)
+            .build()
+            .expect("valid test config");
         let (mut driver, _wake) = test_driver(&config);
         let (conn_index, client) = attach_conn(&mut driver);
         let idx = conn_index as usize;
@@ -6502,10 +6518,17 @@ pub(crate) mod tests {
             .send_bounded(conn, b"second", ids[1])
             .expect("admitted");
         assert_eq!(driver.queued_sends[idx].len(), 3);
+        #[cfg(not(uring_engine_only))]
         assert_eq!(
             driver.send_copy_pool.free_count(),
             2,
             "one slot per bounded entry"
+        );
+        #[cfg(uring_engine_only)]
+        assert_eq!(
+            driver.send_copy_pool.free_count(),
+            1,
+            "one slot per bounded entry, and the plain send's pool slot"
         );
         assert!(!driver.capacity_released);
 
@@ -6517,7 +6540,8 @@ pub(crate) mod tests {
         assert_eq!(
             driver.send_copy_pool.free_count(),
             4,
-            "both permits came back"
+            "both permits, and in a ringline_uring_backend build the plain \
+             send's slot, came back"
         );
         assert!(driver.capacity_released);
 
@@ -6791,10 +6815,7 @@ pub(crate) mod tests {
             .make_ctx()
             .send_awaited(conn, b"head", ids[0])
             .expect("queued");
-        driver
-            .make_ctx()
-            .send_awaited(conn, &vec![b'f'; ROOM_FILL], ids[1])
-            .expect("queued");
+        queue_fill(&mut driver, idx, ROOM_FILL, Some(ids[1]));
         let len = filled + 4 + ROOM_FILL;
         // The first pass meets the full socket and posts progress 0; the
         // reader starts only after it, so the head cannot be written first.
@@ -6845,10 +6866,7 @@ pub(crate) mod tests {
             .make_ctx()
             .send_bounded(conn, b"head", ids[0])
             .expect("admitted");
-        driver
-            .make_ctx()
-            .send_awaited(conn, &vec![b'f'; ROOM_FILL], ids[1])
-            .expect("queued");
+        queue_fill(&mut driver, idx, ROOM_FILL, Some(ids[1]));
         assert_eq!(driver.send_copy_pool.free_count(), 3, "one permit held");
         for _ in 0..20 {
             assert!(pump_sends(&mut driver, Duration::from_millis(5)).is_empty());
@@ -7037,7 +7055,14 @@ pub(crate) mod tests {
     #[test]
     fn twenty_thousand_queued_sends_take_about_twenty_passes() {
         const SENDS: usize = 20_000;
-        let config = test_config();
+        // In a `ringline_uring_backend` build each send takes a pool slot.
+        let config = ConfigBuilder::new()
+            .workers(1)
+            .pin_to_core(false)
+            .max_connections(16)
+            .send_pool(SENDS as u16, 64)
+            .build()
+            .expect("valid test config");
         let (mut driver, _wake) = test_driver(&config);
         let (conn_index, mut client) = attach_conn(&mut driver);
         let conn = token(&driver, conn_index);
@@ -8185,5 +8210,298 @@ pub(crate) mod tests {
         assert_eq!(*completions[0].1.as_ref().unwrap(), TLS_ZC_PLAINTEXT as u32);
         assert_eq!(completions[1].0, ids[1]);
         assert_eq!(*completions[1].1.as_ref().unwrap(), TLS_ZC_PLAINTEXT as u32);
+    }
+
+    /// Plaintext `send` in a `ringline_uring_backend` build: a copy into
+    /// `SendCopyPool` slots, refused whole when the pool cannot admit it, and
+    /// each slot returned once by the path that disposes of its entry.
+    #[cfg(uring_engine_only)]
+    mod plain_pool_send {
+        use super::*;
+
+        /// 129 bytes over `test_config`'s 64-byte slots: three slots.
+        const THREE_SLOTS: usize = 129;
+
+        fn slot_entries(driver: &Driver, idx: usize) -> usize {
+            driver.queued_sends[idx]
+                .iter()
+                .filter(|e| matches!(e.extra, Some(SendExtra::PoolSlot { .. })))
+                .count()
+        }
+
+        /// One `PoolSlot` entry per slot, the id and the whole length on the
+        /// last, and no `Vec`.
+        #[test]
+        fn a_multi_slot_send_queues_one_pool_slot_entry_per_slot() {
+            let config = test_config();
+            let (mut driver, _wake) = test_driver(&config);
+            let (conn_index, _client) = attach_conn(&mut driver);
+            let idx = conn_index as usize;
+            let conn = token(&driver, conn_index);
+            let id = bounded_ids(1)[0];
+            driver
+                .make_ctx()
+                .send_awaited(conn, &[b'a'; THREE_SLOTS], id)
+                .expect("queued");
+            assert_eq!(driver.send_copy_pool.free_count(), 1);
+            assert_eq!(
+                driver.send_copy_pool.held_by(conn_index, conn.generation),
+                3
+            );
+            let queue = &driver.queued_sends[idx];
+            assert_eq!(queue.len(), 3);
+            assert_eq!(slot_entries(&driver, idx), 3);
+            let lens: Vec<usize> = queue.iter().map(|e| e.byte_len()).collect();
+            assert_eq!(lens, [64, 64, 1]);
+            assert!(queue.iter().all(|e| e.data.capacity() == 0), "no Vec");
+            assert!(queue[0].send_id.is_none() && queue[1].send_id.is_none());
+            assert_eq!(queue[2].send_id, Some((id, THREE_SLOTS as u32)));
+        }
+
+        /// A send that needs more slots than are free is refused with the
+        /// io_uring driver's `Other`, and one wider than the pool with its
+        /// `InvalidInput`; neither queues an entry, takes a slot or settles
+        /// anything.
+        #[test]
+        fn a_send_the_pool_cannot_admit_queues_nothing() {
+            let config = test_config();
+            let (mut driver, _wake) = test_driver(&config);
+            let (conn_index, _client) = attach_conn(&mut driver);
+            let idx = conn_index as usize;
+            let conn = token(&driver, conn_index);
+            let ids = bounded_ids(2);
+            driver
+                .make_ctx()
+                .send(conn, &[b'h'; THREE_SLOTS])
+                .expect("queued");
+            assert_eq!(driver.send_copy_pool.free_count(), 1);
+            driver.capacity_released = false;
+
+            let err = driver
+                .make_ctx()
+                .send_awaited(conn, &[b'x'; 65], ids[0])
+                .expect_err("two slots needed, one free");
+            assert_eq!(err.kind(), io::ErrorKind::Other);
+            assert_eq!(err.to_string(), "send copy pool exhausted");
+
+            let err = driver
+                .make_ctx()
+                .send_awaited(conn, &[b'y'; 257], ids[1])
+                .expect_err("five slots needed, four in the pool");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(
+                err.to_string(),
+                "send of 257 bytes needs 5 send-pool slots but the pool has 4 \
+                 (raise Config::send_pool)"
+            );
+
+            assert_eq!(driver.queued_sends[idx].len(), 3, "nothing was queued");
+            assert_eq!(driver.send_copy_pool.free_count(), 1, "no slot taken");
+            assert_eq!(driver.send_copy_pool.reserved(), 0, "none left reserved");
+            assert!(driver.settled_sends.is_empty());
+            assert!(!driver.capacity_released);
+        }
+
+        /// The completion of the operation that carries the slots returns
+        /// them, wakes the bounded senders, and settles the id once.
+        #[test]
+        fn the_completion_returns_the_slots() {
+            let config = test_config();
+            let (mut driver, _wake) = test_driver(&config);
+            let (conn_index, mut client) = attach_conn(&mut driver);
+            let conn = token(&driver, conn_index);
+            let id = bounded_ids(1)[0];
+            let payload: Vec<u8> = (0..THREE_SLOTS as u8).collect();
+            driver
+                .make_ctx()
+                .send_awaited(conn, &payload, id)
+                .expect("queued");
+            driver.capacity_released = false;
+            assert!(pump_until_sent(&mut driver, conn_index).is_empty());
+            assert_eq!(driver.send_copy_pool.free_count(), 4);
+            assert!(driver.capacity_released);
+            let completions = take_completions(&mut driver);
+            assert_eq!(completions.len(), 1);
+            assert_eq!(completions[0].0, id);
+            assert_eq!(
+                *completions[0].1.as_ref().expect("sent"),
+                THREE_SLOTS as u32
+            );
+            let mut got = vec![0u8; THREE_SLOTS];
+            client.read_exact(&mut got).expect("the peer reads it");
+            assert_eq!(got, payload);
+        }
+
+        /// A short send keeps every slot of the message until the operation
+        /// that writes its last byte completes, then returns them.
+        #[test]
+        fn a_short_send_keeps_its_slots_until_the_last_byte() {
+            const PAYLOAD: usize = 1024 * 1024;
+            let config = ConfigBuilder::new()
+                .workers(1)
+                .pin_to_core(false)
+                .max_connections(16)
+                .send_pool(4, 512 * 1024)
+                .build()
+                .expect("valid test config");
+            let (mut driver, _wake) = test_driver(&config);
+            let (conn_index, client) = attach_conn(&mut driver);
+            let idx = conn_index as usize;
+            let conn = token(&driver, conn_index);
+            let id = bounded_ids(1)[0];
+            let fd = driver.stream_fd(idx).expect("attached stream");
+            set_socket_buf(fd, libc::SO_SNDBUF, 4096);
+            set_socket_buf(client.as_raw_fd(), libc::SO_RCVBUF, 64 * 1024);
+            driver
+                .make_ctx()
+                .send_awaited(conn, &vec![b'p'; PAYLOAD], id)
+                .expect("queued");
+            assert_eq!(driver.send_copy_pool.free_count(), 2);
+
+            assert!(pump_sends(&mut driver, Duration::from_millis(10)).is_empty());
+            assert!(driver.sends_outstanding(idx), "the socket is full");
+            assert_eq!(driver.send_copy_pool.free_count(), 2);
+
+            let mut reader = client;
+            let read = std::thread::spawn(move || {
+                let mut sink = vec![0u8; PAYLOAD];
+                reader.read_exact(&mut sink).expect("the peer reads it all");
+                sink
+            });
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            while driver.sends_outstanding(idx) {
+                assert!(pump_sends(&mut driver, Duration::from_millis(10)).is_empty());
+                if driver.sends_outstanding(idx) {
+                    // The slot whose bytes have all gone may be back; the
+                    // one still being written may not.
+                    assert!(driver.send_copy_pool.free_count() < 4);
+                    assert!(driver.settled_sends.is_empty());
+                }
+                assert!(std::time::Instant::now() < deadline, "never drained");
+            }
+            assert!(read.join().expect("reader").iter().all(|&b| b == b'p'));
+            assert_eq!(driver.send_copy_pool.free_count(), 4);
+            let completions = take_completions(&mut driver);
+            assert_eq!(completions.len(), 1);
+            assert_eq!(*completions[0].1.as_ref().expect("sent"), PAYLOAD as u32);
+        }
+
+        /// A discarded queue returns the slots and fails the id.
+        #[test]
+        fn a_discarded_queue_returns_the_slots() {
+            let config = test_config();
+            let (mut driver, _wake) = test_driver(&config);
+            let (conn_index, _client) = attach_conn(&mut driver);
+            let idx = conn_index as usize;
+            let conn = token(&driver, conn_index);
+            let id = bounded_ids(1)[0];
+            driver
+                .make_ctx()
+                .send_awaited(conn, &[b'd'; THREE_SLOTS], id)
+                .expect("queued");
+            driver.capacity_released = false;
+            driver.clear_pending_sends(idx, || {
+                io::Error::new(io::ErrorKind::ConnectionAborted, "connection closed")
+            });
+            assert!(driver.queued_sends[idx].is_empty());
+            assert_eq!(driver.send_copy_pool.free_count(), 4);
+            assert!(driver.capacity_released);
+            let completions = take_completions(&mut driver);
+            assert_eq!(completions.len(), 1);
+            assert_eq!(completions[0].0, id);
+            assert!(completions[0].1.is_err());
+        }
+
+        /// An abort returns the slots of the queued send, and the id fails
+        /// with `ConnectionAborted`.
+        #[test]
+        fn an_abort_returns_the_slots() {
+            let config = test_config();
+            let (mut driver, _wake) = test_driver(&config);
+            let (conn_index, _client) = attach_conn(&mut driver);
+            let conn = token(&driver, conn_index);
+            let id = bounded_ids(1)[0];
+            driver
+                .make_ctx()
+                .send_awaited(conn, &[b'a'; THREE_SLOTS], id)
+                .expect("queued");
+            driver.capacity_released = false;
+            assert!(driver.abort(conn_index));
+            assert_eq!(driver.send_copy_pool.free_count(), 4);
+            assert!(driver.capacity_released);
+            let completions = take_completions(&mut driver);
+            assert_eq!(completions.len(), 1);
+            assert_eq!(
+                completions[0].1.as_ref().expect_err("aborted").kind(),
+                io::ErrorKind::ConnectionAborted
+            );
+        }
+
+        /// A send that fails returns the slots of the operation and reports
+        /// the write error to the id.
+        #[test]
+        fn a_send_error_returns_the_slots() {
+            let config = test_config();
+            let (mut driver, _wake) = test_driver(&config);
+            let (conn_index, _client) = attach_conn(&mut driver);
+            let idx = conn_index as usize;
+            let conn = token(&driver, conn_index);
+            let id = bounded_ids(1)[0];
+            let fd = driver.stream_fd(idx).expect("attached stream");
+            // SAFETY: the connection's open socket.
+            assert_eq!(unsafe { libc::shutdown(fd, libc::SHUT_WR) }, 0);
+            driver
+                .make_ctx()
+                .send_awaited(conn, &[b'e'; THREE_SLOTS], id)
+                .expect("queued");
+            driver.capacity_released = false;
+            let failed = pump_until_sent(&mut driver, conn_index);
+            assert_eq!(failed.len(), 1);
+            assert_eq!(failed[0].1.kind(), io::ErrorKind::BrokenPipe);
+            assert_eq!(driver.send_copy_pool.free_count(), 4);
+            assert!(driver.capacity_released);
+            let completions = take_completions(&mut driver);
+            assert_eq!(completions.len(), 1);
+            assert_eq!(
+                completions[0].1.as_ref().expect_err("failed").kind(),
+                io::ErrorKind::BrokenPipe
+            );
+        }
+
+        /// A close with the send in flight fails its id at once but keeps
+        /// its slot, which the kernel may still read, until the cancelled
+        /// operation completes.
+        #[test]
+        fn a_close_keeps_an_in_flight_slot_until_the_completion() {
+            let config = ConfigBuilder::new()
+                .workers(1)
+                .pin_to_core(false)
+                .max_connections(16)
+                .send_pool(4, 8 << 20)
+                .build()
+                .expect("valid test config");
+            let (mut driver, _wake) = test_driver(&config);
+            let (conn_index, _client) = attach_conn(&mut driver);
+            let idx = conn_index as usize;
+            let conn = token(&driver, conn_index);
+            let id = bounded_ids(1)[0];
+            driver
+                .make_ctx()
+                .send_awaited(conn, &vec![b'f'; ROOM_FILL / 4], id)
+                .expect("queued");
+            assert!(pump_sends(&mut driver, Duration::from_millis(10)).is_empty());
+            let SendSide::Send { slot } = driver.backend_conns[idx].send else {
+                panic!("the send waits for room");
+            };
+            driver.close_connection(conn_index);
+            driver.finish_close(conn_index);
+            let completions = take_completions(&mut driver);
+            assert_eq!(completions.len(), 1);
+            assert!(completions[0].1.is_err());
+            assert_eq!(driver.send_copy_pool.free_count(), 3, "still in flight");
+            assert!(pump_sends(&mut driver, Duration::ZERO).is_empty());
+            assert!(driver.send_slots[slot as usize].is_none(), "cancelled");
+            assert_eq!(driver.send_copy_pool.free_count(), 4);
+        }
     }
 }

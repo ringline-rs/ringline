@@ -1507,11 +1507,13 @@ impl ConfigBuilder {
     /// [`send_backpressured`](crate::SendHalf::send_backpressured) and
     /// `submit_batch_admitted` sends, which reserve `ceil(len / slot_size)`
     /// slots (on a TLS connection, enough for the ciphertext bound); in a
-    /// `--cfg ringline_uring_backend` build, plaintext `send_parts` copy parts
-    /// and TLS records also take pool slots. On both backends the slot size
+    /// `--cfg ringline_uring_backend` build, plaintext `send` data, plaintext
+    /// `send_parts` copy parts and TLS records also take pool slots, and a
+    /// `send` the pool cannot admit is refused as on io_uring. On both backends the slot size
     /// also caps one `ConnStream` `poll_write`.
     ///
-    /// Default: 1024 slots of 16448 bytes. On io_uring, one slot is consumed
+    /// Default: 1024 slots of 16448 bytes. On io_uring and in a
+    /// `--cfg ringline_uring_backend` build, one slot is consumed
     /// per chunk of a copy send regardless of how few bytes that chunk holds,
     /// so `count` bounds how many sends can be in flight per worker, and `slot_size`
     /// decides how many slots (and therefore SQEs) a large send costs.

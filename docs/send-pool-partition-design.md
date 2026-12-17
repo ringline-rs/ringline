@@ -491,7 +491,9 @@ into one breaking release of ringline and its client crates (principle 9).
 
 On mio the pool is an admission budget: `send_bounded` reserves a count of
 slots, and today's plain sends copy into a heap buffer and use no pool slots
-(`handler.rs`, `docs/mio-bounded-send-design.md`). There is no slot memory to
+(`handler.rs`, `docs/mio-bounded-send-design.md`), except in a
+`ringline_uring_backend` build, where a plaintext `send` copies into pool
+slots as on io_uring. There is no slot memory to
 take, so mio keeps count permits; section 4 applies to io_uring only. With
 sends bounded by default, every mio send takes permits. The ticket queue,
 the worker queue and the cap apply on mio as on io_uring. A connection's

@@ -379,7 +379,9 @@ from it.
 ## mio
 
 The mio backend queues a `Vec<u8>` per send (`data.to_vec()` in
-`DriverCtx::send_inner`). On a plaintext connection, a writer on mio writes
+`DriverCtx::send_inner`), except in a `ringline_uring_backend` build, where
+a plaintext send copies into `SendCopyPool` slots (`send_plain_pool`) and
+the writer would follow the io_uring design. On a plaintext connection, a writer on mio writes
 into that `Vec` directly, which removes the `to_vec` copy, and the call
 queues it as `PendingSend::plain` or `PendingSend::awaited`. As with `send`
 on mio, the pool limits only the backpressured form. On mio `reserve` and

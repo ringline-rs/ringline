@@ -28,6 +28,13 @@ until its last byte reaches the socket, then releases it. The data still
 goes through a `Vec` (one copy, like every mio send); no byte is ever
 written into pool memory on this backend.
 
+A `ringline_uring_backend` build, added later, does write into the pool on
+the portable driver: TLS records, a plaintext `send` and plaintext
+`send_parts` copy parts take `SendCopyPool` slots there, and a plaintext
+`send` the pool cannot admit is refused as on io_uring. A plaintext bounded
+send in that build still holds an unfilled permit over a `Vec`, as described
+here.
+
 The permit is the `SlotReservation` itself, kept unfilled. Its `Drop`
 debug-assert guarantees a permit is never silently dropped: every path that
 discards a `PendingSend` must release it explicitly.

@@ -163,7 +163,9 @@
 //! work as on the io_uring driver: guarded sends and coalesced TLS ciphertext
 //! runs use `SEND_ZC`/`SENDMSG_ZC` (with copying fallback on `-ENOMEM` and on
 //! Unix-domain sockets) and hold each guard or send-pool slot until its kernel
-//! notification lands. NVMe passthrough ([`open_nvme_device`],
+//! notification lands. A plaintext [`SendHalf::send`] copies into send-pool
+//! slots and is refused when the pool cannot admit the whole buffer, as on
+//! the io_uring driver. NVMe passthrough ([`open_nvme_device`],
 //! [`close_nvme_device`], [`nvme_lba_size`], [`nvme_read`], [`nvme_write`],
 //! [`nvme_flush`]) runs through `IORING_OP_URING_CMD` (using
 //! `IORING_URING_CMD_FIXED` when a buffer names a registered region), as on

@@ -3008,7 +3008,7 @@ impl SendHalf {
     /// close_notify has been queued (by `close()`, a handler return, or a
     /// fatal encrypt error). On io_uring
     /// also `NotConnected` once the connection's Close has been submitted.
-    /// On io_uring,
+    /// On io_uring and in a `--cfg ringline_uring_backend` build,
     /// `Other` if the send copy
     /// pool cannot admit the whole buffer (retryable once in-flight sends
     /// complete) and `InvalidInput` if the buffer is wider than the entire
@@ -3016,10 +3016,11 @@ impl SendHalf {
     /// bound before anything is encrypted, and that bound includes one
     /// record of headroom for a record rustls may have queued ahead of the
     /// data (a key update or an alert), so a message whose ciphertext alone
-    /// would exactly fill the pool is refused too. On mio a plaintext or TLS
-    /// `send` takes no send-pool slot, so it never fails for pool reasons
-    /// (the bounded sends, `send_admitted`, `send_backpressured` and
-    /// `submit_batch_admitted`, do use pool admission on mio). On both
+    /// would exactly fill the pool is refused too. On mio outside a
+    /// `--cfg ringline_uring_backend` build a plaintext or TLS `send` takes
+    /// no send-pool slot, so it never fails for pool reasons (the bounded
+    /// sends, `send_admitted`, `send_backpressured` and
+    /// `submit_batch_admitted`, do use pool admission there). On both
     /// backends, `Other` while a bounded send
     /// ([`send_admitted`](Self::send_admitted),
     /// [`send_backpressured`](Self::send_backpressured), a waiting batch)
@@ -3108,8 +3109,8 @@ impl SendHalf {
     /// its sends and not yet filled. On mio outside a
     /// `--cfg ringline_uring_backend` build, the pool holds no data: a bounded
     /// send's reserved slots count, and plain sends take no slot. In a
-    /// `--cfg ringline_uring_backend` build, TLS records and plaintext
-    /// `send_parts` copy parts also hold slots. After the
+    /// `--cfg ringline_uring_backend` build, TLS records, plaintext `send`
+    /// data and plaintext `send_parts` copy parts also hold slots. After the
     /// connection closes, the count covers its sends still in flight until
     /// the next connection on its index takes a slot, and is zero from then
     /// on. A diagnostic for measuring the pool, not a stable interface.
