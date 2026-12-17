@@ -7094,7 +7094,15 @@ mod tests {
     #[test]
     fn worker_exit_writes_the_queued_sends_that_fit() {
         const SENDS: usize = 3000;
-        let config = test_config();
+        // In a `ringline_uring_backend` build each send takes a pool slot.
+        let config = ConfigBuilder::new()
+            .workers(1)
+            .pin_to_core(false)
+            .max_connections(16)
+            .send_pool(SENDS as u16, 64)
+            .no_fs()
+            .build()
+            .expect("valid test config");
         let (mut el, _wake) = test_loop(&config);
         let (conn_index, mut client) = attach_conn(&mut el.driver);
         let ctx = ConnCtx::new(conn_index, el.driver.connections.generation(conn_index));
@@ -7118,11 +7126,13 @@ mod tests {
     #[test]
     fn worker_exit_drains_multi_batch_sends_after_mid_pass_submit() {
         const SENDS: usize = 3000;
+        // `seal_record` takes one slot at a time; in a
+        // `ringline_uring_backend` build each send takes one too.
         let config = ConfigBuilder::new()
             .workers(1)
             .pin_to_core(false)
             .max_connections(16)
-            .send_pool(8, 16448)
+            .send_pool(SENDS as u16 + 8, 16448)
             .no_fs()
             .build()
             .expect("valid test config");

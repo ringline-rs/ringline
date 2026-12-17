@@ -379,10 +379,12 @@ from it.
 ## mio
 
 The mio backend queues a `Vec<u8>` per send (`data.to_vec()` in
-`DriverCtx::send_inner`). On a plaintext connection, a writer on mio writes
-into that `Vec` directly, which removes the `to_vec` copy, and the call
-queues it as `PendingSend::plain` or `PendingSend::awaited`. As with `send`
-on mio, the pool limits only the backpressured form. On mio `reserve` and
+`DriverCtx::send_inner`), except in a `ringline_uring_backend` build, where
+a plaintext send copies into `SendCopyPool` slots (`send_plain_pool`). On a
+plaintext connection, a writer on `MioBackend` writes into that `Vec`
+directly, which removes the `to_vec` copy, and the call queues it as
+`PendingSend::plain` or `PendingSend::awaited`. As with `send` on
+`MioBackend`, the pool limits only the backpressured form. On mio `reserve` and
 `reserve_slots` succeed without reserving, as on TLS. The backpressured
 form's admission reservation becomes the permit of a `PendingSend::bounded`
 entry, as in `send_bounded` (`docs/mio-bounded-send-design.md`). When `f`

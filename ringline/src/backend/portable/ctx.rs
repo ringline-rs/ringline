@@ -1031,6 +1031,68 @@ impl<'a> DriverCtx<'a> {
         }
     }
 
+    /// Queue a plaintext send of `data` (not empty) in `SendCopyPool` slots,
+    /// one `PendingSend::pool_slot` per slot, with `id` on the last.
+    ///
+    /// Every slot is reserved before the first byte is copied, so a refusal
+    /// queues nothing and takes no capacity: `Other` ("send copy pool
+    /// exhausted") when the pool cannot admit the whole buffer now,
+    /// `InvalidInput` when it needs more slots than the pool has. The
+    /// messages are the io_uring driver's.
+    #[cfg(uring_engine_only)]
+    fn send_plain_pool(
+        &mut self,
+        conn: ConnId,
+        data: &[u8],
+        id: Option<crate::runtime::send_completion::SendId>,
+        len: u32,
+    ) -> io::Result<()> {
+        let slot_size = self.core.send_copy_pool.slot_size() as usize;
+        let needed = data.len().div_ceil(slot_size);
+        let owner = crate::buffer::send_copy::SlotOwner::conn(conn.index, conn.generation);
+        let mut reservation = match self.core.send_copy_pool.reserve_slots(owner, needed) {
+            Ok(r) => r,
+            Err(crate::buffer::send_copy::ReserveError::Exhausted) => {
+                return Err(io::Error::other("send copy pool exhausted"));
+            }
+            Err(crate::buffer::send_copy::ReserveError::TooLarge { needed, capacity }) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "send of {} bytes needs {needed} send-pool slots but the pool has \
+                         {capacity} (raise Config::send_pool)",
+                        data.len()
+                    ),
+                ));
+            }
+        };
+        let idx = conn.index as usize;
+        let mut chunks = data.chunks(slot_size).peekable();
+        while let Some(chunk) = chunks.next() {
+            let (slot, ptr, chunk_len) = self
+                .core
+                .send_copy_pool
+                .copy_in_reserved(&mut reservation, chunk);
+            let send_id = if chunks.peek().is_none() {
+                id.map(|id| (id, len))
+            } else {
+                None
+            };
+            self.queued_sends[idx].push_back(
+                crate::backend::portable::driver::PendingSend::pool_slot(
+                    slot,
+                    ptr,
+                    chunk_len as usize,
+                    send_id,
+                ),
+            );
+        }
+        // Every promised slot was filled; this returns a zero remainder.
+        self.core.send_copy_pool.release_reservation(reservation);
+        self.mark_send_dirty(idx);
+        Ok(())
+    }
+
     /// Submit a filesystem read via the disk I/O pool.
     #[cfg(all(test, not(uring_engine_only)))]
     pub(crate) unsafe fn fs_read(
@@ -1395,8 +1457,15 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
         } else {
             data.to_vec()
         };
+        // Plaintext on `uring_engine_only`: copy into `SendCopyPool` slots,
+        // as the io_uring driver's `send` does. An empty send keeps the
+        // entry below, which allocates nothing.
         #[cfg(uring_engine_only)]
-        let bytes = data.to_vec();
+        if !data.is_empty() {
+            return self.send_plain_pool(conn, data, id, len);
+        }
+        #[cfg(uring_engine_only)]
+        let bytes = Vec::new();
         let entry = match id {
             // Nothing to write, so nothing will complete it: settle now.
             Some(id) if bytes.is_empty() => {
@@ -1424,8 +1493,10 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
     /// (`docs/mio-bounded-send-design.md`, "What a bounded send is on mio",
     /// records the decision and the alternatives). In a
     /// `ringline_uring_backend` build (`uring_engine_only`), TLS sends seal
-    /// directly into `SendCopyPool` slots through `send_inner`, while
-    /// plaintext bounded sends still hold an unfilled permit over a `Vec`.
+    /// directly into `SendCopyPool` slots through `send_inner`, and a
+    /// plaintext `send` copies into slots there too (`send_plain_pool`),
+    /// while a plaintext bounded send still holds an unfilled permit over a
+    /// `Vec`.
     ///
     /// Nothing is written synchronously: admission *is* the reservation.
     /// On `Ok` the operation is queued and exactly one completion for `id`

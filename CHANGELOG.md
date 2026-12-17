@@ -10,6 +10,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ### Added
 
 - In the opt-in portable-driver build on io_uring
+  (`RUSTFLAGS="--cfg ringline_uring_backend"` on Linux 6.8+), a plaintext
+  `SendHalf::send` (and `Connection::send`, `ConnStream`'s `poll_write`, and
+  the copy path of `forward_recv_buf`) copies into send-pool slots, as on the
+  io_uring driver. It is refused with `Other` ("send copy pool exhausted")
+  when the pool cannot admit the whole buffer, having queued nothing, and
+  with `InvalidInput` when the buffer needs more slots than
+  `ConfigBuilder::send_pool` provides (`poll_write` writes at most one slot,
+  so it gets only `Other`). Use `send_backpressured` or `send_admitted` to
+  wait for capacity, or raise `send_pool`. `MioBackend` builds keep a heap
+  buffer per send.
+
+- In the opt-in portable-driver build on io_uring
   (`RUSTFLAGS="--cfg ringline_uring_backend"` on Linux 6.8+),
   `SendHalf::forward_recv_buf` of a reader's whole accumulator, called inside
   that connection's `with_data`, `with_data_result` or `try_with_data`
