@@ -1576,6 +1576,11 @@ impl CompletionBackend for MioBackend {
                         };
                     }
                 };
+                if s.read_closed
+                    && let Some(ud) = s.read_closed_op.take()
+                {
+                    self.complete(ud, 0);
+                }
                 self.complete(user_data, result);
                 return Ok(());
             }

@@ -33,7 +33,8 @@
 //!    descriptor's sends have completed or its close deadline has passed, so
 //!    a graceful close cancels nothing the driver still wants.
 //! 3. A stream socket has at most one receive-side operation ([`Op::Recv`],
-//!    [`Op::Hangup`]) and one send-side operation ([`Op::Send`],
+//!    [`Op::RecvDontWait`], [`Op::Hangup`]) and one send-side operation
+//!    ([`Op::Send`],
 //!    [`Op::SendV`], [`Op::SendZc`], [`Op::Writable`],
 //!    [`Op::ShutdownWrite`], [`Op::Connect`]) in flight. This is the caller's
 //!    obligation. A backend

@@ -94,9 +94,17 @@ impl ConnCtx {
             // or the accumulator already covered it), which must not park for a
             // read that is never coming.
             driver.forward_take_accumulated(source);
-            // The forward wants the source's bytes: the source's `Recv` is
-            // armed now, or held while the sink is at `forward_hold_cap`.
+            // If the source's read half has already finished (peer FIN or a
+            // receive error behind buffered bytes), settle the forward now
+            // instead of parking with no receive armed.
             if driver.forward_conn[src].is_some()
+                && driver
+                    .connections
+                    .get(source)
+                    .is_none_or(|c| c.recv_finished())
+            {
+                driver.finish_forward_at_close(source);
+            } else if driver.forward_conn[src].is_some()
                 && let Some(err) = driver.arm_recv(source, None)
             {
                 executor.fail_recv(source, generation, err);

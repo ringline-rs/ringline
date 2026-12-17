@@ -964,9 +964,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// handshake read reports it.
     ///
     /// An established connection whose read half already ended with an
-    /// error and that is not closing (a TLS receive error behind unread
-    /// plaintext) stays open: `err` is not reported to the reader and the
-    /// task closes the connection.
+    /// error and that is not closing (a receive error behind unread buffered
+    /// bytes, plaintext or TLS) stays open: `err` is not reported to the
+    /// reader and the task closes the connection.
     fn abort_connection(&mut self, conn_index: u32, err: io::Error) {
         let Some(cs) = self.driver.connections.get_mut(conn_index) else {
             return;
@@ -975,13 +975,13 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             self.wake_writable(conn_index);
             return;
         }
-        // The read half already ended with a receive error behind plaintext
-        // no task has read (`complete_tls_recv`), and the connection stays
-        // open so its task reads that plaintext and then that error. A later
-        // error, such as a send to the reset socket, fails only the sends,
-        // and shuts the write half: later sends fail at once with `EPIPE`
-        // (`write_shutdown_refusal`) instead of each being queued to fail on
-        // the socket. No `ShutdownWrite` is submitted; a pending one is
+        // The read half already ended with a receive error behind unread
+        // buffered bytes (`fail_read` or `complete_tls_recv`), and the
+        // connection stays open so its task reads those bytes and then that
+        // error. A later error, such as a send to the reset socket, fails only
+        // the sends, and shuts the write half: later sends fail at once with
+        // `EPIPE` (`write_shutdown_refusal`) instead of each being queued to
+        // fail on the socket. No `ShutdownWrite` is submitted; a pending one is
         // dropped with the queue.
         if cs.established && matches!(cs.read, ReadHalf::Error) {
             cs.write = crate::connection::WriteHalf::Shutdown;
@@ -1957,9 +1957,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
 
     /// A send failed (`EPIPE`, `ECONNRESET`): fail the sends still queued
     /// behind it, wake the recv side so the owning task observes the close,
-    /// and tear the connection down. On a TLS connection whose read half
-    /// already ended with a receive error behind unread plaintext, the
-    /// connection stays open and only its write half is shut
+    /// and tear the connection down. On an established connection whose read
+    /// half already ended with a receive error behind unread buffered bytes,
+    /// the connection stays open and only its write half is shut
     /// (`abort_connection`). `Driver::complete_send` failed the failed
     /// operation's own sends.
     fn fail_connection_on_send_error(&mut self, conn_index: u32, e: io::Error) {
@@ -8886,5 +8886,37 @@ mod tests {
             .take_recv_error(conn_index, generation)
             .expect("the reader is handed the receive error");
         assert_eq!(err.raw_os_error(), Some(libc::ECONNRESET));
+    }
+
+    /// A forward started on an established plaintext connection after
+    /// `fail_read` ended its read half with unread bytes buffered forwards
+    /// those bytes and settles immediately with the receive error rather than
+    /// parking with no receive armed.
+    #[test]
+    fn a_forward_after_a_plaintext_recv_error_with_buffered_bytes_settles_with_the_error() {
+        use std::task::{Context, Poll, Waker};
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (source, _src_client) = attach_backend_conn(&mut el.driver);
+        let (sink, _sink_client) = attach_backend_conn(&mut el.driver);
+        let src_gen = el.driver.connections.generation(source);
+        let sink_gen = el.driver.connections.generation(sink);
+        assert!(el.driver.accumulators.append(source, b"hello"));
+
+        el.fail_read(source, libc::ECONNRESET);
+
+        let mut fut = in_poll(&mut el, || {
+            ConnCtx::new(source, src_gen).forward_to(sink, sink_gen, 100)
+        });
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let polled = in_poll(&mut el, || std::pin::Pin::new(&mut fut).poll(&mut cx));
+        match polled {
+            Poll::Ready(Err(e)) => {
+                assert_eq!(e.forwarded(), 5);
+                assert_eq!(e.error().raw_os_error(), Some(libc::ECONNRESET));
+            }
+            other => panic!("expected Ready(Err(ECONNRESET)) after 5 bytes, got {other:?}"),
+        }
     }
 }

@@ -751,12 +751,12 @@ fn backend_limits(config: &Config) -> Limits {
     .sum();
     // Per connection slot: the live occupant's five operations (receive
     // side, send side, `SockOpt`, `ReadClosed`, and an in-flight `Cancel` for
-    // an abort drain) and a closed occupant's five (the four plus its `Close`). Besides those, at most `drain_cap`
-    // descriptors a `CloseDrain` holds or held whose `Close` has not
-    // completed (`Driver::drains_outstanding`), five operations each: the
-    // receive side (the connection's last one, then the drain's), a send
-    // still writing the close_notify, a `SockOpt`, a `ReadClosed`, and the
-    // `Close`.
+    // an abort drain) and a closed occupant's five (the four plus its `Close`).
+    // Besides those, at most `drain_cap` descriptors a `CloseDrain` holds or
+    // held whose `Close` has not completed (`Driver::drains_outstanding`), five
+    // operations each: the receive side (the connection's last one, then the
+    // drain's), a send still writing the close_notify, a `SockOpt`, a
+    // `ReadClosed`, and the `Close`.
     // On `UringBackend`, each `send_slab_slots` entry (up to `u32::MAX` bytes)
     // splits into at most `ceil(u32::MAX / MAX_SEND_BYTES)` sequential
     // `Op::SendZc` operations, each of which can await `F_NOTIF` after its

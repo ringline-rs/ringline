@@ -1271,8 +1271,12 @@ impl UringBackend {
         match &mut self.ops[index as usize].kind {
             Kind::Recv { dontwait, .. } => {
                 let dontwait = *dontwait;
-                if (res == -libc::EINTR || (!dontwait && res == -libc::EAGAIN)) && !ending {
-                    self.start_recv(index);
+                if res == -libc::EINTR || (!dontwait && res == -libc::EAGAIN) {
+                    if ending {
+                        self.finish(index, -libc::ECANCELED, 0);
+                    } else {
+                        self.start_recv(index);
+                    }
                     return;
                 }
                 let s = &mut self.slots[slot];
