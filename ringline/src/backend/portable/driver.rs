@@ -1513,7 +1513,7 @@ impl Driver {
             let u = &self.udp_sockets[idx];
             Op::RecvMsgMulti {
                 fd: u.fd,
-                msg: &*u.recv_msghdr as *const libc::msghdr,
+                msg: (&*u.recv_msghdr as *const libc::msghdr).cast::<libc::c_void>(),
                 buf_group: bgid,
             }
         };
@@ -1751,7 +1751,7 @@ impl Driver {
             }
             Op::SendMsgDatagram {
                 fd,
-                msg: &*slot.send_msghdr as *const libc::msghdr,
+                msg: (&*slot.send_msghdr as *const libc::msghdr).cast::<libc::c_void>(),
             }
         };
 

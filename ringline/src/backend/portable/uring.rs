@@ -2074,13 +2074,18 @@ impl CompletionBackend for UringBackend {
             }
             Op::RecvMsgMulti { msg, buf_group, .. } if datagram => {
                 let index = self.new_op(user_data, slot, Kind::RecvMsgMulti);
-                // SAFETY: the driver keeps `msg` valid until the final
-                // completion (without `F_MORE`) arrives.
+                // SAFETY: the driver passes a valid `*const libc::msghdr` and
+                // keeps it alive until the final completion (without `F_MORE`)
+                // arrives.
                 unsafe {
                     self.push_op(
                         index,
                         TAG_MAIN,
-                        sqe::Op::RecvMsgMulti { fd, msg, buf_group },
+                        sqe::Op::RecvMsgMulti {
+                            fd,
+                            msg: msg.cast::<libc::msghdr>(),
+                            buf_group,
+                        },
                     );
                 }
             }
@@ -2103,10 +2108,19 @@ impl CompletionBackend for UringBackend {
             }
             Op::SendMsgDatagram { msg, .. } if datagram => {
                 let index = self.new_op(user_data, slot, Kind::DatagramSend);
-                // SAFETY: the driver keeps `msg` and its pointed-to memory
-                // valid until the completion arrives.
+                // SAFETY: the driver passes a valid `*const libc::msghdr` and
+                // keeps it and its pointed-to memory valid until the
+                // completion arrives.
                 unsafe {
-                    self.push_op(index, TAG_MAIN, sqe::Op::SendMsg { fd, msg, flags: 0 });
+                    self.push_op(
+                        index,
+                        TAG_MAIN,
+                        sqe::Op::SendMsg {
+                            fd,
+                            msg: msg.cast::<libc::msghdr>(),
+                            flags: 0,
+                        },
+                    );
                 }
             }
             Op::SockOpt { level, name, .. } if stream || datagram => {
@@ -3874,7 +3888,7 @@ mod tests {
             b.submit(
                 Op::RecvMsgMulti {
                     fd: rx_fd,
-                    msg: &*recv_msghdr,
+                    msg: (&*recv_msghdr as *const libc::msghdr).cast::<libc::c_void>(),
                     buf_group: 42,
                 },
                 100,
@@ -3918,7 +3932,7 @@ mod tests {
                 b.submit(
                     Op::SendMsgDatagram {
                         fd: tx_fd,
-                        msg: &msg,
+                        msg: (&msg as *const libc::msghdr).cast::<libc::c_void>(),
                     },
                     200 + i as u64,
                 )

@@ -510,7 +510,7 @@ pub(crate) enum Op<F> {
     )]
     RecvMsgMulti {
         fd: F,
-        msg: *const libc::msghdr,
+        msg: *const libc::c_void,
         buf_group: u16,
     },
     /// Single-shot datagram send on a connected datagram socket without GSO.
@@ -535,7 +535,7 @@ pub(crate) enum Op<F> {
             reason = "constructed and read only under `uring_engine_only`"
         )
     )]
-    SendMsgDatagram { fd: F, msg: *const libc::msghdr },
+    SendMsgDatagram { fd: F, msg: *const libc::c_void },
     // Later extensions add operations here (NVMe passthrough). A backend
     // reports the ones it implements through `caps()`, and the driver submits
     // no other.

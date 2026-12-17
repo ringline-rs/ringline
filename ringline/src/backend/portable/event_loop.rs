@@ -2034,7 +2034,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             } else {
                 Op::SendMsgDatagram {
                     fd,
-                    msg: &*slot.send_msghdr as *const libc::msghdr,
+                    msg: (&*slot.send_msghdr as *const libc::msghdr).cast::<libc::c_void>(),
                 }
             };
             let ud = encode_user_data(UD_UDP_SEND, udp_index, payload);
