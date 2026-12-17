@@ -408,9 +408,9 @@ pub(crate) trait DriverOps<'a> {
 /// Both drivers implement it (`backend::uring::conn_io`,
 /// `backend::portable::conn_io`), and shared code reaches the one this build
 /// runs through `backend::ActiveDriver`, so every call resolves statically.
-/// An operation only the io_uring driver has (the zero-copy forward,
-/// sealed TLS output, a provided-ring UDP buffer) is a no-op or
-/// returns its idle value on the portable driver, as listed on each method.
+/// An operation the portable driver has only on `UringBackend` (the
+/// zero-copy forward, sealed TLS output) or not at all is a no-op or returns
+/// its idle value there, as listed on each method.
 ///
 /// Shared code reaches two other parts of the drivers without this trait,
 /// because both drivers have them under the same name and type, and the build

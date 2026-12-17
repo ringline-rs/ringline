@@ -149,8 +149,9 @@
 //! [`AsyncSendBuilder::submit_batch`],
 //! [`AsyncSendBuilder::submit_batch_admitted`],
 //! [`SendHalf::zero_copy_capped`], [`ConfigBuilder::send_zc_threshold`],
-//! [`ConfigBuilder::send_slab_slots`], [`ConfigBuilder::zero_copy_hold_cap`]),
-//! TLS zero-copy sends ([`ConfigBuilder::tls_send_zc_threshold`],
+//! [`ConfigBuilder::send_slab_slots`], [`ConfigBuilder::zero_copy_hold_cap`],
+//! and [`SendHalf::forward_recv_buf`] of a reader's whole accumulator, bounded
+//! by [`ConfigBuilder::forward_hold_cap`]), TLS zero-copy sends ([`ConfigBuilder::tls_send_zc_threshold`],
 //! [`ConfigBuilder::tls_send_zc_registered`],
 //! [`ConfigBuilder::tls_send_zc_pool_huge_pages`], sealing TLS records into
 //! send-pool slots with mid-pass ring submits after 64 KiB of sealed records,

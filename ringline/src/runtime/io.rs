@@ -1309,7 +1309,7 @@ impl ConnCtx {
                 return Err(e);
             }
             // The zero-copy path, which detaches the accumulator: see the
-            // io_uring driver's `forward_recv_buf_zero_copy`.
+            // drivers' `forward_recv_buf_zero_copy`.
             if let Some(result) = driver.forward_recv_buf_zero_copy(executor, self.id(), data) {
                 return result;
             }
@@ -3421,20 +3421,21 @@ impl SendHalf {
     /// resolves with `data.len()` once the send completes. As for
     /// [`send`](Self::send), dropping it does not cancel the send.
     ///
-    /// On io_uring, if `data` is exactly the connection's whole recv
-    /// accumulator and the call is made inside a `with_data`,
-    /// `with_data_result` or `try_with_data` closure on this connection, and
-    /// not inside a reader closure on another connection nested in it, the
-    /// accumulator is detached and sent under a guard (copied into the send
-    /// pool below `send_zc_threshold`). Otherwise `data` is copied as by
-    /// [`send`](Self::send).
+    /// On io_uring, and on mio in a `--cfg ringline_uring_backend` build, if
+    /// `data` is exactly the connection's whole recv accumulator and the call
+    /// is made inside a `with_data`, `with_data_result` or `try_with_data`
+    /// closure on this connection, and not inside a reader closure on another
+    /// connection nested in it, the accumulator is detached and sent under a
+    /// guard (copied into the send pool below `send_zc_threshold`). Otherwise
+    /// `data` is copied as by [`send`](Self::send).
     ///
-    /// On mio, `data` is always copied as by `send`, encrypted first
-    /// on a TLS connection. On io_uring a TLS connection is always encrypted
-    /// into the send pool; a detached accumulator is first gathered into a
-    /// temporary buffer.
+    /// On mio outside that build, `data` is always copied as by `send`,
+    /// encrypted first on a TLS connection. On io_uring and in that build a
+    /// TLS connection is always encrypted into the send pool; a detached
+    /// accumulator is first gathered into a temporary buffer.
     ///
-    /// On io_uring, a connection holding
+    /// On io_uring, and on mio in a `ringline_uring_backend` build, a
+    /// connection holding
     /// [`forward_hold_cap`](crate::ConfigBuilder::forward_hold_cap) send slab
     /// entries while the worker's slab is over half used stops receiving until
     /// that changes. A peer that writes more before reading than half the slab
@@ -3448,7 +3449,8 @@ impl SendHalf {
     /// `NotConnected` if this handle is stale: its connection closed and the
     /// slot now holds another. Otherwise the errors of [`send`](Self::send),
     /// and, when the accumulator is detached, `Other` if the zero-copy send
-    /// slab is full. On a plaintext io_uring connection a forward that
+    /// slab is full. On a plaintext connection on io_uring, or on mio in a
+    /// `ringline_uring_backend` build, a forward that
     /// detaches the accumulator, at or above `send_zc_threshold`, takes no
     /// send-pool slot and is not refused while a bounded send waits, but is
     /// refused with `Other` while a bounded send on this connection is

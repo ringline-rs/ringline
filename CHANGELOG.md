@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- In the opt-in portable-driver build on io_uring
+  (`RUSTFLAGS="--cfg ringline_uring_backend"` on Linux 6.8+),
+  `SendHalf::forward_recv_buf` of a reader's whole accumulator, called inside
+  that connection's `with_data`, `with_data_result` or `try_with_data`
+  closure, detaches the accumulator and sends it under a guard instead of
+  copying it, as on the io_uring driver (copied into the send pool below
+  `send_zc_threshold`, and encrypted on TLS). `ConfigBuilder::forward_hold_cap`
+  now applies to those sends as on the io_uring driver: a connection holding
+  that many send slab entries, while the worker's slab is over half used,
+  stops receiving until they are released, and such a send is not refused at
+  `zero_copy_hold_cap`. mio builds still copy, and the cap still applies there
+  only to `forward_to_conn` sinks.
+
 - On the portable driver (mio on macOS and Linux, and the opt-in
   `ringline_uring_backend` build on io_uring), `connect_unix` and (on Linux)
   `connect_unix_abstract` now work, reporting
@@ -2223,7 +2236,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   half is open now drains bytes already queued in the socket (cancelling any
   in-flight receive or hangup poll first and reading without waiting up to the
   1 MiB abort-drain budget) before ending the read half with the send error,
-  matching the io_uring driver. On a plaintext receive or hangup error while
+  matching the io_uring driver. A `forward_to_conn` from that connection sends
+  the drained bytes to its sink, and counts them, before it resolves. On a
+  plaintext receive or hangup error while
   unread bytes remain in the connection's accumulator, the portable driver now
   records the error on the read half and leaves the connection open until the
   reader consumes the buffered bytes and closes it (matching the TLS receive
