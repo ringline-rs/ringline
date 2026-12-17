@@ -6639,7 +6639,8 @@ impl UdpSendHalf {
     /// a socket's sends leave in call order on io_uring and in a
     /// `--cfg ringline_uring_backend` build: the next send is submitted only
     /// after the previous one completes, so `send_to` returns
-    /// [`PoolExhausted`](crate::error::UdpSendError::PoolExhausted) until then. In a loopback test of one task sending 1,200-byte datagrams
+    /// [`PoolExhausted`](crate::error::UdpSendError::PoolExhausted) until then.
+    /// In a loopback test of one task sending 1,200-byte datagrams
     /// (Linux 6.12 and 7.1, release build), one slot took 14% to 158% longer
     /// than 256 slots to send 200,000 datagrams with no qdisc on the
     /// interface, where the send buffer did not fill, and with a full send

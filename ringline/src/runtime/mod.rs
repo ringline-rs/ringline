@@ -49,8 +49,9 @@ pub(crate) enum IoResult {
 ///
 /// On the io_uring backend and in a `ringline_uring_backend` build the buffer
 /// is borrowed from the kernel-provided buffer ring (`Kernel` variant) and the
-/// consumer must release `bid` via [`DriverIo::release_udp_buf`] after reading
-/// the data so the buffer goes back to the kernel.
+/// consumer must release `bid` via
+/// [`DriverIo::release_udp_buf`](crate::driver_ops::DriverIo::release_udp_buf)
+/// after reading the data so the buffer goes back to the kernel.
 /// On mio outside `ringline_uring_backend` the buffer is owned (`Owned`
 /// variant) and the `Vec<u8>` is dropped normally.
 pub(crate) struct PendingUdpDatagram {
