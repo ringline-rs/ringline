@@ -494,7 +494,8 @@ count of slots, and plain sends copy into a heap buffer and use no pool slots
 (`handler.rs`, `docs/mio-bounded-send-design.md`). In a
 `ringline_uring_backend` build a plaintext `send` copies into pool slots as
 on io_uring, and a plaintext bounded send still holds a count permit. There
-is no slot memory to take for a bounded send, so mio keeps count permits; section 4 applies to io_uring only. With
+is no slot memory to take for a plaintext bounded send, so it keeps count
+permits; section 4 applies to io_uring only. With
 sends bounded by default, every mio send takes permits. The ticket queue,
 the worker queue and the cap apply on mio as on io_uring. A connection's
 held count on mio is its permits plus, in slot-sized units, the bytes of its
