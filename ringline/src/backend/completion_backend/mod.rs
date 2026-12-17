@@ -42,8 +42,11 @@
 //!    returned, the send side is idle even while its [`F_NOTIF`] completion is
 //!    still pending. `ShutdownWrite` is send-side, so the driver submits it
 //!    after the previous send-side operation has completed. A datagram
-//!    socket has at most one [`Op::RecvFrom`] in flight; its sends go
-//!    through [`CompletionBackend::try_send_to`]. [`Op::SockOpt`] (with
+//!    socket has at most one [`Op::RecvFrom`] in flight and sends through
+//!    [`CompletionBackend::try_send_to`], except under [`Caps::UDP_OPS`],
+//!    where it may have one multishot [`Op::RecvMsgMulti`] and multiple
+//!    [`Op::SendDatagram`] / [`Op::SendMsgDatagram`] operations in flight
+//!    concurrently. [`Op::SockOpt`] (with
 //!    [`Op::SetSockOpt`]) and [`Op::ReadClosed`] are on neither side: a
 //!    descriptor has at most one of each in flight, beside its receive-side
 //!    and send-side operations.
@@ -155,16 +158,17 @@
 //! the relaxation is one visible change:
 //!
 //! - Operations with more than one completion, other than the progress
-//!   completions of contract 4 and zero-copy sends under
+//!   completions of contract 4, zero-copy sends under
 //!   [`Caps::ZERO_COPY_SENDS`] (which complete once with their result and,
 //!   when [`F_MORE`] is set, again with [`F_NOTIF`], keeping their buffers
-//!   the backend's until the second): a multishot datagram receive completes
-//!   once per datagram.
-//! - Buffers the backend lends to the driver: a multishot receive with
-//!   provided buffers names a backend-owned buffer in its completion, which
-//!   the driver returns after use.
-//! - More than one datagram operation in flight on one socket. Contract 3
-//!   stays as stated for stream sockets.
+//!   the backend's until the second), and multishot datagram receives under
+//!   [`Caps::UDP_OPS`] (which complete once per datagram with [`F_MORE`] while
+//!   armed, and end on a completion without [`F_MORE`]).
+//! - Buffers the backend lends to the driver, other than provided buffer rings
+//!   under [`Caps::UDP_OPS`], where [`Op::RecvMsgMulti`] names a buffer ID in
+//!   [`F_BUFFER`] that the driver replenishes after use.
+//! - More than one datagram operation in flight on one socket, other than under
+//!   [`Caps::UDP_OPS`]. Contract 3 stays as stated for stream sockets.
 //!
 //! # Tests
 //!
@@ -486,9 +490,55 @@ pub(crate) enum Op<F> {
         )
     )]
     CancelPidfd { target: u64 },
-    // Later extensions add operations here (multishot and
-    // segmented datagrams, NVMe passthrough). A backend reports the ones it
-    // implements through `caps()`, and the driver submits no other.
+    /// Multishot `recvmsg` on a datagram socket backed by a provided buffer
+    /// ring (`buf_group`). Only with [`Caps::UDP_OPS`].
+    ///
+    /// `msg` is a template whose `msg_namelen` and `msg_controllen` tell the
+    /// kernel how to lay out each provided buffer (`io_uring_recvmsg_out` +
+    /// name + control + payload); it stays valid until the final completion
+    /// (one without [`F_MORE`]) is returned. Each completion carrying
+    /// [`F_MORE`] leaves the operation armed; one without [`F_MORE`] ends it
+    /// and frees its [`Limits::max_in_flight`] slot. When the kernel selected
+    /// a provided buffer, `flags` carries [`F_BUFFER`] and the buffer's 16-bit
+    /// ID in bits 16..32 ([`completion_buffer_id`]).
+    #[cfg_attr(
+        not(uring_engine_only),
+        allow(
+            dead_code,
+            reason = "constructed and read only under `uring_engine_only`"
+        )
+    )]
+    RecvMsgMulti {
+        fd: F,
+        msg: *const libc::c_void,
+        buf_group: u16,
+    },
+    /// Single-shot datagram send on a connected datagram socket without GSO.
+    /// Only with [`Caps::UDP_OPS`]. Multiple sends may be in flight at once on
+    /// one socket; each completes once with bytes sent or a negated errno.
+    #[cfg_attr(
+        not(uring_engine_only),
+        allow(
+            dead_code,
+            reason = "constructed and read only under `uring_engine_only`"
+        )
+    )]
+    SendDatagram { fd: F, buf: *const u8, len: u32 },
+    /// Single-shot `sendmsg` on a datagram socket (with destination address
+    /// and optional `UDP_SEGMENT` GSO cmsg in `msg`). Only with
+    /// [`Caps::UDP_OPS`]. Multiple sends may be in flight at once on one
+    /// socket; each completes once with bytes sent or a negated errno.
+    #[cfg_attr(
+        not(uring_engine_only),
+        allow(
+            dead_code,
+            reason = "constructed and read only under `uring_engine_only`"
+        )
+    )]
+    SendMsgDatagram { fd: F, msg: *const libc::c_void },
+    // Later extensions add operations here (NVMe passthrough). A backend
+    // reports the ones it implements through `caps()`, and the driver submits
+    // no other.
 }
 
 impl<F: Copy> Op<F> {
@@ -507,6 +557,9 @@ impl<F: Copy> Op<F> {
             | Op::ShutdownWrite { fd }
             | Op::Close { fd, .. }
             | Op::RecvFrom { fd, .. }
+            | Op::RecvMsgMulti { fd, .. }
+            | Op::SendDatagram { fd, .. }
+            | Op::SendMsgDatagram { fd, .. }
             | Op::SockOpt { fd, .. }
             | Op::SetSockOpt { fd, .. }
             | Op::Read { fd, .. }
@@ -533,14 +586,17 @@ pub(crate) struct Completion {
     /// Bytes or another non-negative value, or a negated errno.
     pub result: i32,
     /// Zero or more of [`F_MORE`], [`F_EOF`], [`F_NOTIF`], [`F_WAITED`],
-    /// [`F_PROGRESS`].
+    /// [`F_PROGRESS`], [`F_BUFFER`] (with the buffer ID in bits 16..32 when
+    /// [`F_BUFFER`] is set).
     pub flags: u32,
 }
 
 /// Hint after a `Recv` (under [`Caps::RECV_HINTS`]): more bytes are buffered
 /// in the kernel. On an [`Op::SendZc`] operation completion (under
 /// [`Caps::ZERO_COPY_SENDS`]): the backend is still reading the send's
-/// buffers and will post a final completion with [`F_NOTIF`].
+/// buffers and will post a final completion with [`F_NOTIF`]. On an
+/// [`Op::RecvMsgMulti`] completion (under [`Caps::UDP_OPS`]): the multishot
+/// receive stays armed and more completions will follow.
 pub(crate) const F_MORE: u32 = 1 << 0;
 /// Hint after a `Recv`: the peer's FIN has arrived; `result` may still carry
 /// data. The end of stream is still the `Recv` that returns 0 (contract 7).
@@ -563,6 +619,37 @@ pub(crate) const F_WAITED: u32 = 1 << 3;
 /// operation, no fewer than any earlier progress result and less than the
 /// length. The final completion follows (contract 4).
 pub(crate) const F_PROGRESS: u32 = 1 << 4;
+/// On an [`Op::RecvMsgMulti`] completion (under [`Caps::UDP_OPS`]): the kernel
+/// selected a buffer from its provided buffer ring, whose 16-bit ID sits in
+/// bits 16..32 ([`completion_buffer_id`]).
+#[cfg_attr(
+    not(uring_engine_only),
+    allow(dead_code, reason = "used only under `uring_engine_only`")
+)]
+pub(crate) const F_BUFFER: u32 = 1 << 5;
+#[cfg_attr(
+    not(uring_engine_only),
+    allow(dead_code, reason = "used only under `uring_engine_only`")
+)]
+const F_BUFFER_SHIFT: u32 = 16;
+
+/// Extract the provided-buffer ID carried in a [`Completion`]'s `flags`, if
+/// [`F_BUFFER`] is set.
+#[cfg_attr(
+    not(uring_engine_only),
+    allow(dead_code, reason = "used only under `uring_engine_only`")
+)]
+#[inline]
+pub(crate) fn completion_buffer_id(flags: u32) -> Option<u16> {
+    (flags & F_BUFFER != 0).then_some((flags >> F_BUFFER_SHIFT) as u16)
+}
+
+/// Encode a provided-buffer ID into [`Completion::flags`].
+#[cfg(uring_engine_only)]
+#[inline]
+pub(crate) fn encode_buffer_flag(bid: u16) -> u32 {
+    F_BUFFER | ((bid as u32) << F_BUFFER_SHIFT)
+}
 
 /// The longest `Read` or `Write`: the most one `read(2)` or `write(2)`
 /// transfers on Linux (0x7ffff000 bytes, as read(2) documents), and the
@@ -650,6 +737,14 @@ impl Caps {
         allow(dead_code, reason = "read only under `uring_engine_only`")
     )]
     pub(crate) const PIDFD_POLL: Caps = Caps(1 << 9);
+    /// The backend implements [`Op::RecvMsgMulti`], [`Op::SendDatagram`], and
+    /// [`Op::SendMsgDatagram`] on datagram sockets, with provided buffer rings.
+    /// Internal; not reported by the public capability query.
+    #[cfg_attr(
+        not(uring_engine_only),
+        allow(dead_code, reason = "read only under `uring_engine_only`")
+    )]
+    pub(crate) const UDP_OPS: Caps = Caps(1 << 10);
 
     #[inline]
     pub(crate) const fn union(self, other: Caps) -> Caps {

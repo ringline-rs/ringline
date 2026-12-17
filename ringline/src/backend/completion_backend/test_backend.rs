@@ -58,7 +58,10 @@ impl<F> Op<F> {
             | Op::ShutdownWrite { .. }
             | Op::Connect { .. } => OpSide::Send,
             Op::Close { .. } => OpSide::Close,
-            Op::RecvFrom { .. } => OpSide::Datagram,
+            Op::RecvFrom { .. }
+            | Op::RecvMsgMulti { .. }
+            | Op::SendDatagram { .. }
+            | Op::SendMsgDatagram { .. } => OpSide::Datagram,
             Op::SockOpt { .. }
             | Op::SetSockOpt { .. }
             | Op::Cancel { .. }
@@ -455,7 +458,8 @@ impl TestBackend {
             }
             Op::Fsync { .. } => Some((0, 0)),
             // Without `Caps::CANCEL`, `Caps::ZERO_COPY_SENDS`, `Caps::FS_META`,
-            // or `Caps::PIDFD_POLL` the driver submits none of these.
+            // `Caps::PIDFD_POLL`, or `Caps::UDP_OPS` the driver submits none of
+            // these.
             Op::Cancel { .. }
             | Op::SendZc { .. }
             | Op::OpenAt { .. }
@@ -464,7 +468,10 @@ impl TestBackend {
             | Op::UnlinkAt { .. }
             | Op::MkDirAt { .. }
             | Op::PidfdPoll { .. }
-            | Op::CancelPidfd { .. } => Some((-libc::EINVAL, 0)),
+            | Op::CancelPidfd { .. }
+            | Op::RecvMsgMulti { .. }
+            | Op::SendDatagram { .. }
+            | Op::SendMsgDatagram { .. } => Some((-libc::EINVAL, 0)),
             // `SO_SNDBUF` reads as the scripted send buffer; the driver
             // reads no other option.
             Op::SockOpt { level, name, .. } => {
