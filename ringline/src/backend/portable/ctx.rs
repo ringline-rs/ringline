@@ -100,6 +100,18 @@ pub(crate) struct DriverCtx<'a> {
     pub(crate) fs_backend_fds: &'a mut Vec<Option<crate::backend::portable::BackendFd>>,
     /// See `Driver::direct_io_backend_fds`.
     pub(crate) direct_io_backend_fds: &'a mut Vec<Option<crate::backend::portable::BackendFd>>,
+    /// See `Driver::nvme_devices`.
+    #[cfg(uring_engine_only)]
+    pub(crate) nvme_devices: &'a mut Option<crate::nvme::NvmeDeviceTable>,
+    /// See `Driver::nvme_backend_fds`.
+    #[cfg(uring_engine_only)]
+    pub(crate) nvme_backend_fds: &'a mut Vec<Option<crate::backend::portable::BackendFd>>,
+    /// See `Driver::nvme_cmd_slab`.
+    #[cfg(uring_engine_only)]
+    pub(crate) nvme_cmd_slab: &'a mut Option<crate::nvme::NvmeCmdSlab>,
+    /// See `Driver::nvme_op_seq`.
+    #[cfg(uring_engine_only)]
+    pub(crate) nvme_op_seq: &'a mut u16,
 }
 
 impl<'a> DriverCtx<'a> {
@@ -135,49 +147,199 @@ impl<'a> DriverCtx<'a> {
         }
     }
 
-    /// NVMe read (not supported on mio backend).
+    /// Validate an NVMe device handle and return `(backend_fd, nsid)`.
+    #[cfg(uring_engine_only)]
+    fn validate_nvme_device(
+        &self,
+        device: crate::nvme::NvmeDevice,
+    ) -> io::Result<(crate::backend::portable::BackendFd, u32)> {
+        let devices = self
+            .nvme_devices
+            .as_ref()
+            .ok_or_else(|| io::Error::other("NVMe not configured"))?;
+        let dev = devices
+            .get(device.index)
+            .ok_or_else(|| io::Error::other("invalid NVMe device handle"))?;
+        if dev.closing || dev.generation != device.generation {
+            return Err(io::Error::other("stale NVMe device handle"));
+        }
+        let backend_fd = self
+            .nvme_backend_fds
+            .get(device.index as usize)
+            .and_then(|f| *f)
+            .ok_or_else(|| io::Error::other("invalid NVMe device handle"))?;
+        Ok((backend_fd, dev.nsid))
+    }
+
+    /// Submit an NVMe passthrough command (`Op::UringCmd80`) to `UringBackend`.
+    #[cfg(uring_engine_only)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn submit_nvme_cmd(
+        &mut self,
+        device: crate::nvme::NvmeDevice,
+        backend_fd: crate::backend::portable::BackendFd,
+        cmd: &crate::nvme::NvmeUringCmd,
+        buf_addr: u64,
+        buf_len: u32,
+        region: crate::buffer::fixed::RegionId,
+        key: crate::runtime::DiskIoKey,
+    ) -> io::Result<u64> {
+        use crate::backend::completion_backend::{CompletionBackend as _, Op};
+        use crate::backend::portable::driver::{UD_NVME, encode_user_data};
+        let slab = self
+            .nvme_cmd_slab
+            .as_mut()
+            .ok_or_else(|| io::Error::other("NVMe not configured"))?;
+        let slab_idx = slab.allocate(device.index, key).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::WouldBlock, "NVMe command slab exhausted")
+        })?;
+        let seq = *self.nvme_op_seq;
+        *self.nvme_op_seq = seq.wrapping_add(1);
+        let payload = (u32::from(seq) << 16) | u32::from(slab_idx);
+        let ud = encode_user_data(UD_NVME, u32::from(device.index), payload);
+        if let Some(slab) = self.nvme_cmd_slab.as_mut() {
+            slab.set_user_data(slab_idx, ud);
+        }
+        let cmd_bytes = cmd.to_bytes();
+        let op = Op::UringCmd80 {
+            fd: backend_fd,
+            cmd_op: crate::nvme::NVME_URING_CMD_IO,
+            cmd: &raw const cmd_bytes,
+            buf_addr,
+            buf_len,
+            region,
+        };
+        // SAFETY: `cmd_bytes` lives for the duration of `submit`, and the
+        // caller keeps any data buffer referenced by `cmd` valid until the
+        // completion arrives.
+        match unsafe { self.backend.submit(op, ud) } {
+            Ok(()) => {
+                if let Some(devices) = self.nvme_devices.as_mut()
+                    && let Some(dev) = devices.get_mut(device.index)
+                {
+                    dev.in_flight += 1;
+                }
+                Ok(ud)
+            }
+            Err(e) => {
+                if let Some(slab) = self.nvme_cmd_slab.as_mut() {
+                    slab.release(slab_idx);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Submit an NVMe read command.
+    ///
+    /// On `UringBackend` (`--cfg ringline_uring_backend`), submits
+    /// `IORING_OP_URING_CMD` (with `IORING_URING_CMD_FIXED` when `region`
+    /// names a registered region); on other portable backends, returns
+    /// `Unsupported`.
     ///
     /// # Safety
     ///
-    /// Mirrors the io_uring backend's contract (caller-supplied DMA address
-    /// must be valid and outlive the operation); this stub always errors.
+    /// `buf_addr` must point to a valid, aligned buffer of at least `buf_len`
+    /// bytes that remains valid and exclusively accessible until the
+    /// corresponding completion arrives.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn nvme_read(
         &mut self,
-        _device: crate::nvme::NvmeDevice,
-        _lba: u64,
-        _num_blocks: u16,
-        _buf_addr: u64,
-        _buf_len: u32,
-        _region: crate::buffer::fixed::RegionId,
-        _key: crate::runtime::DiskIoKey,
+        device: crate::nvme::NvmeDevice,
+        lba: u64,
+        num_blocks: u16,
+        buf_addr: u64,
+        buf_len: u32,
+        region: crate::buffer::fixed::RegionId,
+        key: crate::runtime::DiskIoKey,
     ) -> io::Result<u64> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "NVMe passthrough requires the io_uring backend",
-        ))
+        #[cfg(not(uring_engine_only))]
+        {
+            let _ = (device, lba, num_blocks, buf_addr, buf_len, region, key);
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "NVMe passthrough requires the io_uring backend",
+            ))
+        }
+        #[cfg(uring_engine_only)]
+        {
+            use crate::backend::completion_backend::{Caps, CompletionBackend as _};
+            if !self.backend.caps().contains(Caps::NVME) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "NVMe passthrough requires the io_uring backend",
+                ));
+            }
+            if num_blocks == 0 {
+                return Err(io::Error::other("num_blocks must be >= 1"));
+            }
+            let (backend_fd, nsid) = self.validate_nvme_device(device)?;
+            if region != crate::buffer::fixed::RegionId::UNREGISTERED {
+                self.backend
+                    .validate_region(region, buf_addr as *const u8, buf_len)?;
+            }
+            let cmd = crate::nvme::NvmeUringCmd::read(nsid, lba, num_blocks, buf_addr, buf_len);
+            // SAFETY: caller's contract on `buf_addr..buf_addr + buf_len`.
+            unsafe {
+                self.submit_nvme_cmd(device, backend_fd, &cmd, buf_addr, buf_len, region, key)
+            }
+        }
     }
 
-    /// NVMe write (not supported on mio backend).
+    /// Submit an NVMe write command.
+    ///
+    /// On `UringBackend` (`--cfg ringline_uring_backend`), submits
+    /// `IORING_OP_URING_CMD` (with `IORING_URING_CMD_FIXED` when `region`
+    /// names a registered region); on other portable backends, returns
+    /// `Unsupported`.
     ///
     /// # Safety
     ///
-    /// Mirrors the io_uring backend's contract; this stub always errors.
+    /// `buf_addr` must point to a valid, aligned buffer of at least `buf_len`
+    /// bytes that remains valid and exclusively accessible until the
+    /// corresponding completion arrives.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn nvme_write(
         &mut self,
-        _device: crate::nvme::NvmeDevice,
-        _lba: u64,
-        _num_blocks: u16,
-        _buf_addr: u64,
-        _buf_len: u32,
-        _region: crate::buffer::fixed::RegionId,
-        _key: crate::runtime::DiskIoKey,
+        device: crate::nvme::NvmeDevice,
+        lba: u64,
+        num_blocks: u16,
+        buf_addr: u64,
+        buf_len: u32,
+        region: crate::buffer::fixed::RegionId,
+        key: crate::runtime::DiskIoKey,
     ) -> io::Result<u64> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "NVMe passthrough requires the io_uring backend",
-        ))
+        #[cfg(not(uring_engine_only))]
+        {
+            let _ = (device, lba, num_blocks, buf_addr, buf_len, region, key);
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "NVMe passthrough requires the io_uring backend",
+            ))
+        }
+        #[cfg(uring_engine_only)]
+        {
+            use crate::backend::completion_backend::{Caps, CompletionBackend as _};
+            if !self.backend.caps().contains(Caps::NVME) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "NVMe passthrough requires the io_uring backend",
+                ));
+            }
+            if num_blocks == 0 {
+                return Err(io::Error::other("num_blocks must be >= 1"));
+            }
+            let (backend_fd, nsid) = self.validate_nvme_device(device)?;
+            if region != crate::buffer::fixed::RegionId::UNREGISTERED {
+                self.backend
+                    .validate_region(region, buf_addr as *const u8, buf_len)?;
+            }
+            let cmd = crate::nvme::NvmeUringCmd::write(nsid, lba, num_blocks, buf_addr, buf_len);
+            // SAFETY: caller's contract on `buf_addr..buf_addr + buf_len`.
+            unsafe {
+                self.submit_nvme_cmd(device, backend_fd, &cmd, buf_addr, buf_len, region, key)
+            }
+        }
     }
 
     // ── Disk-I/O pool ─────────────────────────────────────────────────
@@ -1515,40 +1677,187 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
         Ok(token)
     }
 
-    /// Open an NVMe device (not supported on mio backend).
-    fn open_nvme_device(&mut self, _path: &str, _nsid: u32) -> io::Result<crate::nvme::NvmeDevice> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "NVMe passthrough requires the io_uring backend",
-        ))
+    /// Open an NVMe device on `UringBackend`; returns `Unsupported` elsewhere.
+    fn open_nvme_device(&mut self, path: &str, nsid: u32) -> io::Result<crate::nvme::NvmeDevice> {
+        #[cfg(not(uring_engine_only))]
+        {
+            let _ = (path, nsid);
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "NVMe passthrough requires the io_uring backend",
+            ))
+        }
+        #[cfg(uring_engine_only)]
+        {
+            use crate::backend::completion_backend::{Caps, CompletionBackend as _, FdKind};
+            use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+            if !self.backend.caps().contains(Caps::NVME) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "NVMe passthrough requires the io_uring backend",
+                ));
+            }
+            let devices = self
+                .nvme_devices
+                .as_mut()
+                .ok_or_else(|| io::Error::other("NVMe not configured"))?;
+            // Convert the path before allocating, so a bad path holds no slot.
+            let c_path = std::ffi::CString::new(path)
+                .map_err(|_| io::Error::other("invalid device path"))?;
+            let index = devices
+                .allocate()
+                .ok_or_else(|| io::Error::other("NVMe device table full"))?;
+
+            // SAFETY: `c_path` is a valid NUL-terminated path.
+            let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+            if fd < 0 {
+                devices.release(index);
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: `fd` is a fresh open descriptor owned exclusively here.
+            let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+
+            // The logical block size, so a read knows how many bytes a command
+            // transfers. A failure is kept for the reads and writes to return;
+            // the device still opens, for flushes.
+            let lba_size = crate::nvme::identify_lba_size(owned.as_raw_fd(), nsid)
+                .map_err(|e| (e.kind(), e.to_string()));
+
+            let backend_fd = match self.backend.register(owned, FdKind::File) {
+                Ok(fd) => fd,
+                Err(_) => {
+                    devices.release(index);
+                    return Err(io::Error::other("failed to register NVMe fd"));
+                }
+            };
+
+            self.nvme_backend_fds[index as usize] = Some(backend_fd);
+            if let Some(dev) = devices.get_mut(index) {
+                dev.nsid = nsid;
+                dev.lba_size = lba_size;
+            }
+            let generation = devices.get(index).map(|d| d.generation).unwrap_or(0);
+            Ok(crate::nvme::NvmeDevice::new(index, generation))
+        }
     }
 
-    /// Close an NVMe device (not supported on mio backend).
-    fn close_nvme_device(&mut self, _device: crate::nvme::NvmeDevice) -> io::Result<()> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "NVMe passthrough requires the io_uring backend",
-        ))
+    /// Close an NVMe device on `UringBackend`; returns `Unsupported` elsewhere.
+    fn close_nvme_device(&mut self, device: crate::nvme::NvmeDevice) -> io::Result<()> {
+        #[cfg(not(uring_engine_only))]
+        {
+            let _ = device;
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "NVMe passthrough requires the io_uring backend",
+            ))
+        }
+        #[cfg(uring_engine_only)]
+        {
+            use crate::backend::completion_backend::{Caps, CompletionBackend as _, Op};
+            use crate::backend::portable::driver::{UD_NVME_CLOSE, encode_user_data};
+            if !self.backend.caps().contains(Caps::NVME) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "NVMe passthrough requires the io_uring backend",
+                ));
+            }
+            let (backend_fd, _nsid) = self.validate_nvme_device(device)?;
+            let Some(dev) = self
+                .nvme_devices
+                .as_mut()
+                .and_then(|devices| devices.get_mut(device.index))
+            else {
+                return Ok(());
+            };
+            dev.closing = true;
+            // SAFETY: `Op::Close` names no memory and waits on `FdKind::File`
+            // until every in-flight command on `backend_fd` finishes (contract 2).
+            let _ = unsafe {
+                self.backend.submit(
+                    Op::Close {
+                        fd: backend_fd,
+                        reset: false,
+                    },
+                    encode_user_data(UD_NVME_CLOSE, 0, u32::from(device.index)),
+                )
+            };
+            Ok(())
+        }
     }
 
-    /// NVMe logical block size (not supported on mio backend).
-    fn nvme_lba_size(&self, _device: crate::nvme::NvmeDevice) -> io::Result<u32> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "NVMe passthrough requires the io_uring backend",
-        ))
+    /// NVMe logical block size on `UringBackend`; returns `Unsupported` elsewhere.
+    fn nvme_lba_size(&self, device: crate::nvme::NvmeDevice) -> io::Result<u32> {
+        #[cfg(not(uring_engine_only))]
+        {
+            let _ = device;
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "NVMe passthrough requires the io_uring backend",
+            ))
+        }
+        #[cfg(uring_engine_only)]
+        {
+            use crate::backend::completion_backend::{Caps, CompletionBackend as _};
+            if !self.backend.caps().contains(Caps::NVME) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "NVMe passthrough requires the io_uring backend",
+                ));
+            }
+            self.validate_nvme_device(device)?;
+            let dev = self
+                .nvme_devices
+                .as_ref()
+                .and_then(|devices| devices.get(device.index))
+                .ok_or_else(|| io::Error::other("invalid NVMe device handle"))?;
+            dev.lba_size.clone().map_err(|(kind, message)| {
+                io::Error::new(
+                    kind,
+                    format!("NVMe Identify Namespace failed at open: {message}"),
+                )
+            })
+        }
     }
 
-    /// NVMe flush (not supported on mio backend).
+    /// NVMe flush on `UringBackend`; returns `Unsupported` elsewhere.
     fn nvme_flush(
         &mut self,
-        _device: crate::nvme::NvmeDevice,
-        _key: crate::runtime::DiskIoKey,
+        device: crate::nvme::NvmeDevice,
+        key: crate::runtime::DiskIoKey,
     ) -> io::Result<()> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "NVMe passthrough requires the io_uring backend",
-        ))
+        #[cfg(not(uring_engine_only))]
+        {
+            let _ = (device, key);
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "NVMe passthrough requires the io_uring backend",
+            ))
+        }
+        #[cfg(uring_engine_only)]
+        {
+            use crate::backend::completion_backend::{Caps, CompletionBackend as _};
+            if !self.backend.caps().contains(Caps::NVME) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "NVMe passthrough requires the io_uring backend",
+                ));
+            }
+            let (backend_fd, nsid) = self.validate_nvme_device(device)?;
+            let cmd = crate::nvme::NvmeUringCmd::flush(nsid);
+            // SAFETY: flush carries no data buffer (`addr = 0, data_len = 0`).
+            unsafe {
+                self.submit_nvme_cmd(
+                    device,
+                    backend_fd,
+                    &cmd,
+                    0,
+                    0,
+                    crate::buffer::fixed::RegionId::UNREGISTERED,
+                    key,
+                )
+            }
+            .map(|_| ())
+        }
     }
 
     // ── fs and direct I/O files ───────────────────────────────────────

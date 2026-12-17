@@ -1,7 +1,7 @@
 #![allow(clippy::manual_async_fn)]
 //! An open that fails on a path with an interior NUL leaves the file table as
-//! it was, for fs, direct I/O and (io_uring) NVMe: with two slots, three
-//! failed opens are followed by two that succeed.
+//! it was, for fs, direct I/O and (io_uring and `ringline_uring_backend`)
+//! NVMe: with two slots, three failed opens are followed by two that succeed.
 
 mod common;
 
@@ -167,12 +167,12 @@ fn a_nul_path_does_not_leak_an_fs_slot() {
     FS_RESULT.get().expect("the task finished").clone().unwrap();
 }
 
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 static NVME_RESULT: OnceLock<Result<(), String>> = OnceLock::new();
 
 /// A regular file stands in for a device: opening registers the fd and does
 /// not check what it is.
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 async fn nvme_bad_paths(path: &str) -> Result<(), String> {
     for round in 0..3 {
         match ringline::open_nvme_device("a\0b", 1) {
@@ -188,10 +188,10 @@ async fn nvme_bad_paths(path: &str) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 struct NvmeHandler;
 
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 impl AsyncEventHandler for NvmeHandler {
     fn on_accept(&self, _conn: Connection) -> impl Future<Output = ()> + 'static {
         async {}
@@ -211,7 +211,7 @@ impl AsyncEventHandler for NvmeHandler {
     }
 }
 
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 #[test]
 fn a_nul_path_does_not_leak_an_nvme_slot() {
     let path = file_path("bad_path_nvme");

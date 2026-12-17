@@ -982,7 +982,8 @@ impl<S: Ring2Sys> CompletionBackend for RingkernBackend<S> {
             | Op::CancelPidfd { .. }
             | Op::RecvMsgMulti { .. }
             | Op::SendDatagram { .. }
-            | Op::SendMsgDatagram { .. } => {
+            | Op::SendMsgDatagram { .. }
+            | Op::UringCmd80 { .. } => {
                 not_here(self, -libc::EINVAL);
             }
         }

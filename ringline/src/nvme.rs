@@ -11,8 +11,9 @@
 //! - Linux 6.8+, the io_uring backend's floor
 //! - NVMe device accessible via `/dev/ng*` (requires `CAP_SYS_ADMIN` or udev rules)
 //!
-//! io_uring only: on the mio backend every NVMe call fails with `Unsupported`
-//! (`nvme_read` and `nvme_write` resolve to it).
+//! Available on the io_uring backend and on the portable driver running on
+//! io_uring (`--cfg ringline_uring_backend`). On mio and Ringkern every NVMe
+//! call fails with `Unsupported` (`nvme_read` and `nvme_write` resolve to it).
 //! On io_uring a call that finds the ring's submission queue full submits the
 //! queue inline before pushing, and if that submit fails, queues the command
 //! and pushes it again later (see the `fs` module docs).
@@ -284,7 +285,7 @@ struct NvmePassthruCmd {
 /// `NVME_IOCTL_ADMIN_CMD`. Older kernels require `CAP_SYS_ADMIN` for every
 /// NVMe passthrough command, this one included, and newer ones allow it
 /// without; no run has established at which version that changed.
-#[cfg_attr(not(has_io_uring), allow(dead_code))]
+#[cfg_attr(not(any(has_io_uring, uring_engine_only)), allow(dead_code))]
 pub(crate) fn identify_lba_size(fd: libc::c_int, nsid: u32) -> std::io::Result<u32> {
     // NVMe passthrough is a Linux ioctl; the mio backends, Hermit's among
     // them, do not support NVMe.
@@ -362,6 +363,7 @@ pub(crate) fn lba_size_from_identify(data: &[u8]) -> std::io::Result<u32> {
 /// Per-device state tracked by the driver.
 pub(crate) struct NvmeDeviceState {
     /// Index in the io_uring fixed file table.
+    #[cfg_attr(not(has_io_uring), allow(dead_code))]
     pub fd_index: u32,
     /// NVMe namespace ID (usually 1).
     pub nsid: u32,
@@ -375,11 +377,11 @@ pub(crate) struct NvmeDeviceState {
     /// closed with `IORING_OP_CLOSE` once no command is in flight, because a
     /// queued SQE resolves its fixed-file index at submission, and the table
     /// slot is released when that close completes.
-    #[cfg_attr(not(has_io_uring), allow(dead_code))]
+    #[cfg_attr(not(any(has_io_uring, uring_engine_only)), allow(dead_code))]
     pub closing: bool,
     /// The namespace's logical block size in bytes, from Identify Namespace
     /// at open (`identify_lba_size`), or the error that command returned.
-    #[cfg_attr(not(has_io_uring), allow(dead_code))]
+    #[cfg_attr(not(any(has_io_uring, uring_engine_only)), allow(dead_code))]
     pub lba_size: Result<u32, (std::io::ErrorKind, String)>,
 }
 
@@ -499,6 +501,7 @@ impl NvmeCmdSlab {
         self.entries[idx as usize].device_index
     }
 
+    #[cfg_attr(not(has_io_uring), allow(dead_code))]
     pub fn in_use(&self, idx: u16) -> bool {
         self.entries.get(idx as usize).is_some_and(|e| e.in_use)
     }
@@ -514,11 +517,30 @@ impl NvmeCmdSlab {
     }
 
     /// The user_data of every command that holds a slot.
+    #[cfg_attr(not(has_io_uring), allow(dead_code))]
     pub fn in_flight_user_data(&self) -> impl Iterator<Item = u64> + '_ {
         self.entries
             .iter()
             .filter(|e| e.in_use)
             .map(|e| e.user_data)
+    }
+
+    /// The `(device_index, user_data)` of every command that holds a slot.
+    #[cfg(uring_engine_only)]
+    pub fn in_flight_entries(&self) -> impl Iterator<Item = (u16, u64)> + '_ {
+        self.entries
+            .iter()
+            .filter(|e| e.in_use)
+            .map(|e| (e.device_index, e.user_data))
+    }
+
+    /// Find the in-flight command for `key`, returning `(device_index, user_data)`.
+    #[cfg(uring_engine_only)]
+    pub fn find_by_key(&self, key: crate::runtime::DiskIoKey) -> Option<(u16, u64)> {
+        self.entries
+            .iter()
+            .find(|e| e.in_use && e.key == key)
+            .map(|e| (e.device_index, e.user_data))
     }
 
     /// The disk-I/O key of the command in slot `idx`, if the slot holds the

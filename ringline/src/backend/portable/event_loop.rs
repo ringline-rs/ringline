@@ -29,7 +29,7 @@ use super::driver::{
     UD_SEND, UD_SHUTDOWN, UD_SOCKOPT, UD_UDP_RECV, UD_WRITABLE, decode_user_data, encode_user_data,
 };
 #[cfg(uring_engine_only)]
-use super::driver::{UD_FS_META, UD_PIDFD, UD_UDP_SEND};
+use super::driver::{UD_FS_META, UD_NVME, UD_NVME_CLOSE, UD_PIDFD, UD_UDP_SEND};
 #[cfg(all(test, uring_engine_only))]
 use crate::backend::udp_drain::UDP_RECV_RETRY;
 #[cfg(not(uring_engine_only))]
@@ -1546,6 +1546,10 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             #[cfg(uring_engine_only)]
             UD_FS_META => self.complete_fs_meta(payload, completion.result),
             #[cfg(uring_engine_only)]
+            UD_NVME => self.complete_nvme(completion.user_data, payload, completion.result),
+            #[cfg(uring_engine_only)]
+            UD_NVME_CLOSE => self.complete_nvme_close(payload as u16),
+            #[cfg(uring_engine_only)]
             UD_PIDFD => self.executor.wake_pidfd(payload, completion.result),
             // Nothing waits on a `Close`: `finish_close` has released the
             // slot, and a file's or UDP socket's handle is gone.
@@ -2100,6 +2104,42 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         let released = self.driver.write_orders.end_write(key);
         self.executor.wake_disk_io_with(key, result, None);
         self.send_released_fsyncs(released);
+    }
+
+    /// An NVMe passthrough command (`Op::UringCmd80`) that `UringBackend` ran
+    /// completed.
+    #[cfg(uring_engine_only)]
+    fn complete_nvme(&mut self, ud_raw: u64, payload: u32, result: i32) {
+        let slab_idx = (payload & 0xFFFF) as u16;
+        let Some(nvme_cmd_slab) = self.driver.nvme_cmd_slab.as_mut() else {
+            return;
+        };
+        let Some(key) = nvme_cmd_slab.key_for(slab_idx, ud_raw) else {
+            return;
+        };
+        let device_index = nvme_cmd_slab.release(slab_idx);
+        if let Some(devices) = self.driver.nvme_devices.as_mut()
+            && let Some(dev) = devices.get_mut(device_index)
+        {
+            dev.in_flight = dev.in_flight.saturating_sub(1);
+        }
+        // Encode a positive device status word as a negative value at or below
+        // -0x1_0000 so the awaiting future decodes `NvmeStatus`, matching the
+        // io_uring driver.
+        let result = crate::nvme::status_result(result);
+        self.executor.wake_disk_io(key, result);
+    }
+
+    /// An NVMe device's `Op::Close` completed on `UringBackend`: release its
+    /// table slot.
+    #[cfg(uring_engine_only)]
+    fn complete_nvme_close(&mut self, device_index: u16) {
+        if let Some(slot) = self.driver.nvme_backend_fds.get_mut(device_index as usize) {
+            *slot = None;
+        }
+        if let Some(devices) = self.driver.nvme_devices.as_mut() {
+            devices.release(device_index);
+        }
     }
 
     /// An fs metadata operation (`OpenAt`, `Statx`, `RenameAt`, `UnlinkAt`,
@@ -7883,5 +7923,175 @@ mod tests {
         for s in held {
             el.driver.send_copy_pool.release(s);
         }
+    }
+
+    /// On `UringBackend`, `nvme_read` and `nvme_write` push `Op::UringCmd80`
+    /// with `buf_index: Some(id)` when the buffer names a registered region,
+    /// `buf_index: None` when unregistered, and reject a buffer outside the
+    /// named region with `InvalidInput` without taking a command slab slot.
+    #[cfg(uring_engine_only)]
+    #[test]
+    fn nvme_command_from_registered_region_sets_fixed_index() {
+        use crate::backend::uring::sqe;
+        use crate::buffer::fixed::{MemoryRegion, RegionId};
+
+        let backing: &'static mut crate::buf::AlignedBuf =
+            Box::leak(Box::new(crate::buf::AlignedBuf::zeroed(8192, 4096)));
+        let base = backing.as_mut_ptr();
+        // SAFETY: `backing` is leaked and unmoved for the test's life.
+        let region = unsafe { MemoryRegion::new(base, 8192) };
+        let config = ConfigBuilder::new()
+            .workers(1)
+            .pin_to_core(false)
+            .max_connections(8)
+            .send_pool(4, 4096)
+            .no_fs()
+            .nvme(crate::nvme::NvmeConfig::default())
+            .registered_regions(vec![region])
+            .max_registered_regions(4)
+            .tick_timeout_us(0)
+            .build()
+            .expect("valid config");
+        let (mut el, _wake) = test_loop(&config);
+
+        let path = std::env::temp_dir().join(format!(
+            "ringline_portable_nvme_fixed_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::write(&path, [0u8; 4096]).expect("write temp file");
+        let device = el
+            .driver
+            .make_ctx()
+            .open_nvme_device(path.to_str().unwrap(), 1)
+            .expect("open_nvme_device");
+        let _ = std::fs::remove_file(&path);
+
+        let rid = RegionId(0);
+        let cases: [(bool, RegionId, Option<u16>); 4] = [
+            (false, rid, Some(0)),
+            (true, rid, Some(0)),
+            (false, RegionId::UNREGISTERED, None),
+            (true, RegionId::UNREGISTERED, None),
+        ];
+        for (write, region, want) in cases {
+            el.driver.backend.clear_last_pushed_op();
+            let key = el.executor.begin_disk_io(0);
+            let mut ctx = el.driver.make_ctx();
+            // SAFETY: `base..base + 8192` is the leaked region.
+            let submitted = unsafe {
+                if write {
+                    ctx.nvme_write(device, 0, 1, base as u64, 4096, region, key)
+                } else {
+                    ctx.nvme_read(device, 0, 1, base as u64, 4096, region, key)
+                }
+            };
+            submitted.expect("submit NVMe command");
+            match el.driver.backend.last_pushed_op() {
+                Some(sqe::Op::UringCmd80 { buf_index, .. }) => assert_eq!(
+                    buf_index, want,
+                    "write {write}, region {region:?}: buf_index"
+                ),
+                other => panic!("expected sqe::Op::UringCmd80, got {other:?}"),
+            }
+            // Wait for the kernel completion on the regular file.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while el.executor.poll_disk_io(key, 0).is_none() {
+                assert!(Instant::now() < deadline, "timed out waiting for NVMe CQE");
+                el.wait_for_io(Some(Duration::from_millis(50)))
+                    .expect("wait_for_io");
+            }
+        }
+
+        // Buffer outside the named region is refused before taking a slab slot.
+        let outside = crate::buf::AlignedBuf::zeroed(4096, 4096);
+        for write in [false, true] {
+            el.driver.backend.clear_last_pushed_op();
+            let key = el.executor.begin_disk_io(0);
+            let mut ctx = el.driver.make_ctx();
+            // SAFETY: refused before anything is pushed.
+            let refused = unsafe {
+                if write {
+                    ctx.nvme_write(device, 0, 1, outside.as_ptr() as u64, 4096, rid, key)
+                } else {
+                    ctx.nvme_read(device, 0, 1, outside.as_ptr() as u64, 4096, rid, key)
+                }
+            }
+            .expect_err("buffer outside region must fail");
+            assert_eq!(refused.kind(), io::ErrorKind::InvalidInput, "write {write}");
+            assert!(
+                el.driver.backend.last_pushed_op().is_none(),
+                "write {write}: nothing pushed"
+            );
+            assert!(
+                !el.driver.nvme_cmd_slab.as_ref().unwrap().has_in_flight(),
+                "write {write}: no command slot taken"
+            );
+            el.executor.abandon_disk_io(key);
+        }
+
+        el.driver
+            .make_ctx()
+            .close_nvme_device(device)
+            .expect("close_nvme_device");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while el
+            .driver
+            .nvme_devices
+            .as_ref()
+            .unwrap()
+            .get(device.index)
+            .is_some()
+        {
+            assert!(Instant::now() < deadline, "timed out waiting for close");
+            el.wait_for_io(Some(Duration::from_millis(50)))
+                .expect("wait_for_io");
+        }
+    }
+
+    /// A positive NVMe CQE result (device status word) travels through
+    /// `complete_nvme` and decodes to an `io::Error` carrying `NvmeStatus`.
+    #[cfg(uring_engine_only)]
+    #[test]
+    fn nvme_positive_cqe_result_completes_as_nvme_status() {
+        let config = ConfigBuilder::new()
+            .workers(1)
+            .pin_to_core(false)
+            .max_connections(8)
+            .send_pool(4, 4096)
+            .no_fs()
+            .nvme(crate::nvme::NvmeConfig::default())
+            .tick_timeout_us(0)
+            .build()
+            .expect("valid config");
+        let (mut el, _wake) = test_loop(&config);
+
+        let key = el.executor.begin_disk_io(0);
+        let slab = el.driver.nvme_cmd_slab.as_mut().expect("NVMe configured");
+        let slab_idx = slab.allocate(0, key).expect("slab slot");
+        let payload = (1u32 << 16) | u32::from(slab_idx);
+        let ud = encode_user_data(UD_NVME, 0, payload);
+        slab.set_user_data(slab_idx, ud);
+
+        el.complete_nvme(ud, payload, 0x281);
+
+        assert!(
+            !el.driver.nvme_cmd_slab.as_ref().unwrap().has_in_flight(),
+            "slab slot released"
+        );
+        let (encoded, _) = el
+            .executor
+            .poll_disk_io(key, 0)
+            .expect("disk I/O result delivered");
+        let err = crate::runtime::io::disk_io_error(true, encoded);
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+        let status = err
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<crate::NvmeStatus>())
+            .copied()
+            .expect("inner error is NvmeStatus");
+        assert_eq!(status.word(), 0x281);
+        assert_eq!(status.code_type(), 2);
+        assert_eq!(status.code(), 0x81);
     }
 }

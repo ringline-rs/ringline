@@ -80,6 +80,15 @@ pub(crate) const UD_PIDFD: u8 = 16;
 /// `encode_udp_send_payload(slot_idx, pool_slot)`.
 #[cfg(uring_engine_only)]
 pub(crate) const UD_UDP_SEND: u8 = 17;
+/// See [`UD_RECV`]: an NVMe passthrough command (`Op::UringCmd80`) in flight on
+/// `UringBackend`. Connection index = NVMe device slot index; payload =
+/// `(seq << 16) | slab_idx`.
+#[cfg(uring_engine_only)]
+pub(crate) const UD_NVME: u8 = 18;
+/// See [`UD_RECV`]: the `Close` of an NVMe device on `UringBackend`. Payload =
+/// NVMe device slot index, released from `Driver::nvme_devices` on completion.
+#[cfg(uring_engine_only)]
+pub(crate) const UD_NVME_CLOSE: u8 = 19;
 
 /// An fsync held in `Driver::write_orders` until earlier writes on the same
 /// file complete (#905).
@@ -717,7 +726,9 @@ pub(crate) fn sends_outstanding(queue: &VecDeque<PendingSend>, conn: &BackendCon
 /// `UringBackend`, and, at exit, its `Close`. A file registered with the
 /// backend has its `Read`s and `Write`s, bounded by its subsystem's
 /// `max_commands_in_flight`, and its `Close`; a closed file's operations can
-/// still be in flight while its slot holds the next file.
+/// still be in flight while its slot holds the next file. On `UringBackend`,
+/// NVMe passthrough adds `max_devices` descriptors and closes plus
+/// `2 * max_commands_in_flight` slots for in-flight commands and cancels.
 fn backend_limits(config: &Config) -> Limits {
     let max_connections = config.max_connections as usize;
     let drain_cap = crate::backend::close_drain_cap(config.max_connections);
@@ -765,14 +776,30 @@ fn backend_limits(config: &Config) -> Limits {
     let udp_send_ops = udp * config.udp_send_slots as usize;
     #[cfg(not(uring_engine_only))]
     let udp_send_ops = 0;
+    #[cfg(uring_engine_only)]
+    let nvme_devices = config
+        .nvme
+        .as_ref()
+        .map_or(0, |n| usize::from(n.max_devices));
+    #[cfg(not(uring_engine_only))]
+    let nvme_devices = 0;
+    #[cfg(uring_engine_only)]
+    let nvme_ops = config
+        .nvme
+        .as_ref()
+        .map_or(0, |n| usize::from(n.max_commands_in_flight));
+    #[cfg(not(uring_engine_only))]
+    let nvme_ops = 0;
     Limits {
-        max_fds: 2 * max_connections + drain_cap + udp + 2 * max_files,
+        max_fds: 2 * max_connections + drain_cap + udp + 2 * max_files + nvme_devices,
         max_in_flight: 9 * max_connections
             + 5 * drain_cap
             + 2 * udp
             + udp_send_ops
             + max_file_ops
             + 2 * max_files
+            + 2 * nvme_ops
+            + nvme_devices
             + zc_notifs
             + pidfd_ops,
         max_file_ops,
@@ -1263,6 +1290,23 @@ pub(crate) struct Driver {
     pub(crate) direct_io_fds: Vec<Option<Arc<OwnedFd>>>,
     /// As `fs_backend_fds`, for direct I/O files.
     pub(crate) direct_io_backend_fds: Vec<Option<BackendFd>>,
+
+    // ── NVMe passthrough management (`UringBackend`) ────────────────
+    /// NVMe device table (allocates device slots and generations).
+    #[cfg(uring_engine_only)]
+    pub(crate) nvme_devices: Option<crate::nvme::NvmeDeviceTable>,
+    /// Per NVMe device slot: the backend descriptor registered with
+    /// `UringBackend`, kept until `UD_NVME_CLOSE` completes so in-flight
+    /// commands can still be cancelled after `close_nvme_device`.
+    #[cfg(uring_engine_only)]
+    pub(crate) nvme_backend_fds: Vec<Option<BackendFd>>,
+    /// Slab tracking in-flight NVMe commands (`UD_NVME`).
+    #[cfg(uring_engine_only)]
+    pub(crate) nvme_cmd_slab: Option<crate::nvme::NvmeCmdSlab>,
+    /// Wrapping sequence number mixed into `UD_NVME` payloads so a reused
+    /// slab slot's `user_data` never matches a stale completion.
+    #[cfg(uring_engine_only)]
+    pub(crate) nvme_op_seq: u16,
 }
 
 impl Driver {
@@ -1308,9 +1352,24 @@ impl Driver {
         self.disk_io_outstanding |= !wait.is_empty();
     }
 
-    /// At worker exit: cancel the backend's reads and writes in flight
-    /// ([`UD_DISK`]) where it can (`Caps::CANCEL`), then wait for them, since
-    /// they use a caller's buffer, until none is left or
+    /// Whether any NVMe command is still in flight on `UringBackend`.
+    #[inline]
+    fn has_nvme_in_flight(&self) -> bool {
+        #[cfg(uring_engine_only)]
+        {
+            self.nvme_cmd_slab
+                .as_ref()
+                .is_some_and(|s| s.has_in_flight())
+        }
+        #[cfg(not(uring_engine_only))]
+        {
+            false
+        }
+    }
+
+    /// At worker exit: cancel the backend's reads, writes and NVMe commands in
+    /// flight ([`UD_DISK`], `UD_NVME`) where it can (`Caps::CANCEL`), then wait
+    /// for them, since they use a caller's buffer, until none is left or
     /// [`DISK_IO_EXIT_BOUND`] has passed. Every other completion that
     /// arrives meanwhile is dropped: no task is polled again. Sets
     /// `disk_io_outstanding` if one is still running.
@@ -1325,10 +1384,29 @@ impl Driver {
             for (slot, fd) in in_flight {
                 self.cancel_disk_slot(slot, fd);
             }
+            #[cfg(uring_engine_only)]
+            if let Some(slab) = self.nvme_cmd_slab.as_ref() {
+                let nvme_in_flight: Vec<(BackendFd, u64)> = slab
+                    .in_flight_entries()
+                    .filter_map(|(dev_idx, ud)| {
+                        self.nvme_backend_fds
+                            .get(dev_idx as usize)
+                            .and_then(|f| *f)
+                            .map(|fd| (fd, ud))
+                    })
+                    .collect();
+                for (fd, target) in nvme_in_flight {
+                    // SAFETY: the operation names no memory.
+                    let _ = unsafe {
+                        self.backend
+                            .submit(Op::Cancel { fd, target }, encode_user_data(UD_CANCEL, 0, 0))
+                    };
+                }
+            }
         }
         let deadline = std::time::Instant::now() + DISK_IO_EXIT_BOUND;
         let mut done = Vec::new();
-        while self.disk_slots_free.len() < self.disk_slots.len() {
+        while self.disk_slots_free.len() < self.disk_slots.len() || self.has_nvme_in_flight() {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             if left.is_zero() {
                 break;
@@ -1347,12 +1425,37 @@ impl Driver {
                 if tag == UD_FS_META {
                     self.discard_fs_meta_at_exit(slot, c.result);
                 }
+                #[cfg(uring_engine_only)]
+                if tag == UD_NVME {
+                    let slab_idx = (slot & 0xFFFF) as u16;
+                    if let Some(slab) = self.nvme_cmd_slab.as_mut()
+                        && slab.key_for(slab_idx, c.user_data).is_some()
+                    {
+                        let device_index = slab.release(slab_idx);
+                        if let Some(devices) = self.nvme_devices.as_mut()
+                            && let Some(dev) = devices.get_mut(device_index)
+                        {
+                            dev.in_flight = dev.in_flight.saturating_sub(1);
+                        }
+                    }
+                }
+                #[cfg(uring_engine_only)]
+                if tag == UD_NVME_CLOSE {
+                    let idx = slot as u16;
+                    if let Some(s) = self.nvme_backend_fds.get_mut(idx as usize) {
+                        *s = None;
+                    }
+                    if let Some(devices) = self.nvme_devices.as_mut() {
+                        devices.release(idx);
+                    }
+                }
             }
             if wait_res.is_err() {
                 break;
             }
         }
-        self.disk_io_outstanding |= self.disk_slots_free.len() < self.disk_slots.len();
+        self.disk_io_outstanding |=
+            self.disk_slots_free.len() < self.disk_slots.len() || self.has_nvme_in_flight();
     }
 
     /// Reclaim any `UD_FS_META` completions in `done`, closing fds installed by
@@ -1436,15 +1539,31 @@ impl Driver {
         if !self.backend.caps().contains(Caps::CANCEL) {
             return;
         }
-        let Some((slot, fd)) = self
+        if let Some((slot, fd)) = self
             .disk_slots
             .iter()
             .enumerate()
             .find_map(|(slot, d)| d.filter(|(k, _)| *k == key).map(|(_, fd)| (slot, fd)))
-        else {
-            return;
-        };
-        self.cancel_disk_slot(slot as u32, fd);
+        {
+            self.cancel_disk_slot(slot as u32, fd);
+        } else {
+            #[cfg(uring_engine_only)]
+            if let Some((device_index, target)) = self
+                .nvme_cmd_slab
+                .as_ref()
+                .and_then(|slab| slab.find_by_key(key))
+                && let Some(fd) = self
+                    .nvme_backend_fds
+                    .get(device_index as usize)
+                    .and_then(|f| *f)
+            {
+                // SAFETY: the operation names no memory.
+                let _ = unsafe {
+                    self.backend
+                        .submit(Op::Cancel { fd, target }, encode_user_data(UD_CANCEL, 0, 0))
+                };
+            }
+        }
     }
 
     /// Submit a `Cancel` of the file operation in `disk_slots[slot]`, on `fd`.
@@ -2405,6 +2524,23 @@ impl Driver {
                     .as_ref()
                     .map_or(0, |d| d.max_files as usize)
             ],
+            #[cfg(uring_engine_only)]
+            nvme_devices: config
+                .nvme
+                .as_ref()
+                .map(|n| crate::nvme::NvmeDeviceTable::new(n.max_devices)),
+            #[cfg(uring_engine_only)]
+            nvme_backend_fds: vec![
+                None;
+                config.nvme.as_ref().map_or(0, |n| n.max_devices as usize)
+            ],
+            #[cfg(uring_engine_only)]
+            nvme_cmd_slab: config
+                .nvme
+                .as_ref()
+                .map(|n| crate::nvme::NvmeCmdSlab::new(n.max_commands_in_flight)),
+            #[cfg(uring_engine_only)]
+            nvme_op_seq: 0,
         })
     }
 
@@ -2471,6 +2607,14 @@ impl Driver {
             deferred_file_closes: &mut self.deferred_file_closes,
             fs_backend_fds: &mut self.fs_backend_fds,
             direct_io_backend_fds: &mut self.direct_io_backend_fds,
+            #[cfg(uring_engine_only)]
+            nvme_devices: &mut self.nvme_devices,
+            #[cfg(uring_engine_only)]
+            nvme_backend_fds: &mut self.nvme_backend_fds,
+            #[cfg(uring_engine_only)]
+            nvme_cmd_slab: &mut self.nvme_cmd_slab,
+            #[cfg(uring_engine_only)]
+            nvme_op_seq: &mut self.nvme_op_seq,
         }
     }
 

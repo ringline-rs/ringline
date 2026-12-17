@@ -6053,11 +6053,14 @@ impl Drop for DiskIoFuture {
     }
 }
 
-/// Close an NVMe device. Returns `Unsupported` on mio.
+/// Close an NVMe device. Returns `Unsupported` on mio (without
+/// `ringline_uring_backend`) and Ringkern.
 ///
 /// The handle is invalid at once, and a command already submitted finishes on
-/// this device. The device's fixed-file slot is closed with `IORING_OP_CLOSE`
-/// once no command on it is in flight, and its slot in the device table is
+/// this device. The device's descriptor and fixed-file slot are closed once no
+/// command on it is in flight (via `IORING_OP_CLOSE` on the io_uring driver,
+/// or synchronously when the last in-flight command finishes in a
+/// `ringline_uring_backend` build), and its slot in the device table is
 /// free when that close completes, so until then an open can fail because the
 /// device table is full.
 ///
@@ -6074,7 +6077,9 @@ pub fn close_nvme_device(device: crate::nvme::NvmeDevice) -> io::Result<()> {
 /// Open an NVMe generic character device (`/dev/ng<X>n<Y>`) for passthrough
 /// commands on namespace `nsid`.
 ///
-/// io_uring only: on mio this returns `Unsupported`. The open runs on the
+/// Available on io_uring and in a `ringline_uring_backend` build; on mio
+/// (without `ringline_uring_backend`) and Ringkern this returns `Unsupported`.
+/// The open runs on the
 /// worker thread, `open(2)`, an Identify Namespace for the logical block
 /// size ([`nvme_lba_size`]) and a synchronous registration of the fd as a
 /// fixed file, so every connection on the worker waits for it (#845).
@@ -6101,7 +6106,7 @@ pub fn open_nvme_device(path: &str, nsid: u32) -> io::Result<crate::nvme::NvmeDe
 /// [`nvme_read`] and [`nvme_write`]; [`nvme_flush`] does not need it. The
 /// error carries the cause in its message and kind; a device status from
 /// Identify is not available as [`NvmeStatus`](crate::NvmeStatus). Returns
-/// `Unsupported` on the mio backend.
+/// `Unsupported` on mio (without `ringline_uring_backend`) and Ringkern.
 ///
 /// # Panics
 ///
@@ -6151,7 +6156,7 @@ fn nvme_transfer_len(
 /// transfer's range is not inside the region `buf`'s
 /// [`IoBuf::region`](crate::buf::IoBuf::region) names; the Identify
 /// Namespace error if the LBA size is unknown ([`nvme_lba_size`]); and
-/// `Unsupported` on the mio backend.
+/// `Unsupported` on mio (without `ringline_uring_backend`) and Ringkern.
 ///
 /// # Panics
 ///

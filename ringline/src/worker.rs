@@ -4771,15 +4771,16 @@ mod nofile_tests {
         // fs is on by default with 64 files.
         let default_fs = ConfigBuilder::new().build().unwrap();
         assert_eq!(default_fs.extra_fixed_file_slots(), 64);
-        // NVMe is io_uring-only: under force-mio (this build) it counts zero.
+        // NVMe is available on io_uring and `ringline_uring_backend`; under
+        // mio and Ringkern it counts zero.
         let with_nvme = ConfigBuilder::new()
             .no_fs()
             .nvme(crate::nvme::NvmeConfig::default().max_devices(4))
             .build()
             .unwrap();
-        #[cfg(has_io_uring)]
+        #[cfg(any(has_io_uring, uring_engine_only))]
         assert_eq!(with_nvme.extra_fixed_file_slots(), 4);
-        #[cfg(not(has_io_uring))]
+        #[cfg(not(any(has_io_uring, uring_engine_only)))]
         assert_eq!(with_nvme.extra_fixed_file_slots(), 0);
     }
 }
