@@ -54,8 +54,9 @@ entry point; `on_tick` is a synchronous callback inside the worker loop.
    and initialize metrics metadata.
 2. Create one bounded accepted-connection channel and one wake handle per
    worker. The channel carries `(RawFd, SocketAddr)`.
-3. Start configured resolver, process-spawner, and blocking pools. Mio can also
-   create per-worker disk-I/O pools.
+3. Start configured resolver, process-spawner, and blocking pools. Mio
+   (outside `ringline_uring_backend`) can also create per-worker disk-I/O
+   pools.
 4. Spawn `rl-work-{worker_id}` threads. Each optionally pins itself to a
    CPU, creates its handler, `Driver`, and `Executor`, calls `prepare_run`, and
    reports startup success or failure to the launching thread.
@@ -63,8 +64,9 @@ entry point; `on_tick` is a synchronous callback inside the worker loop.
    TCP or Unix listener and spawn its `rl-acpt-{listener_index}` thread.
 
 The auxiliary thread names are `rl-rslv-{i}` (resolver), `rl-spwn-{i}`
-(process spawner), `rl-blok-{i}` (blocking pool), and, on Mio,
-`rl-disk-{worker_index}-{i}`, since each worker has its own disk-I/O pool.
+(process spawner), `rl-blok-{i}` (blocking pool), and, on Mio (outside
+`ringline_uring_backend`), `rl-disk-{worker_index}-{i}`, since each worker has
+its own disk-I/O pool.
 Linux keeps the first 15 bytes of a thread name. A name with one index fits
 up to a 7-digit index; a disk-I/O name fits while its two indexes have 6
 digits between them.
@@ -172,8 +174,9 @@ task-waker scheme are shared. The I/O mechanisms are not:
 The Mio column describes `MioBackend`. In a `ringline_uring_backend` build
 the portable driver runs on `UringBackend` instead: its cross-thread wake is
 an eventfd, sockets and files take slots in the ring's fixed file table when
-it has room, and file reads and writes of at most 0x7fff_f000 bytes run on
-the ring. On Hermit with the `ringkern-backend` feature it runs on
+it has room, and all filesystem, direct I/O, and NVMe operations run on the
+ring (capping single-call file read and write lengths at 0x7fff_f000 bytes as
+Linux does), with no disk-I/O pool. On Hermit with the `ringkern-backend` feature it runs on
 `RingkernBackend`: TCP socket operations and NVMe reads and writes are
 operations on one ring2 ring per worker (fsync runs on the disk-I/O pool),
 the cross-thread wake is `sys_ring2_wake`, regions from

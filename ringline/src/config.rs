@@ -453,12 +453,12 @@ pub struct Config {
     /// Number of disk I/O threads per worker (mio backend only). Each worker's
     /// pool runs the blocking file syscalls (open, pread, pwrite, fsync, stat,
     /// lstat, rename, unlink, mkdir) off the event loop. In a
-    /// `ringline_uring_backend` build opens, metadata operations, fsync, and
-    /// reads or writes of at most 0x7fff_f000 bytes on a file the backend
-    /// accepted at open run on the ring instead.
+    /// `ringline_uring_backend` build all fs and direct I/O operations run on
+    /// the ring instead and no disk-I/O pool is started.
     ///
-    /// 0 = no pool. On the mio backend `validate` refuses 0 while `fs` (on by
-    /// default) or `direct_io` is set. On io_uring the pool is not used.
+    /// 0 = no pool. On the mio backend (outside `ringline_uring_backend`)
+    /// `validate` refuses 0 while `fs` (on by default) or `direct_io` is set.
+    /// On io_uring and `ringline_uring_backend` the pool is not used.
     /// Default: 2.
     pub(crate) disk_io_threads: usize,
 }
@@ -935,11 +935,12 @@ impl Config {
                 ));
             }
         }
-        // On mio fs and direct I/O operations run on the disk-I/O pool, the
-        // opens included; in a `ringline_uring_backend` build reads and writes
-        // longer than 0x7fff_f000 bytes (or on a file the backend refused)
-        // still fall back to that pool, so both require `disk_io_threads > 0`.
-        if !cfg!(has_io_uring) && self.disk_io_threads == 0 {
+        // On mio (outside `ringline_uring_backend`) fs and direct I/O
+        // operations run on the disk-I/O pool, the opens included, so
+        // `disk_io_threads > 0` is required. Under `ringline_uring_backend`
+        // all fs and direct I/O operations run on the ring and no pool is
+        // started.
+        if !cfg!(any(has_io_uring, uring_engine_only)) && self.disk_io_threads == 0 {
             if self.fs.is_some() {
                 return Err(crate::error::Error::RingSetup(
                     "disk_io_threads is 0 with fs enabled; the mio backend runs file \
@@ -1908,9 +1909,9 @@ impl ConfigBuilder {
     /// command slab sized by `config`. On io_uring each worker reserves
     /// `max_files` fixed-file slots for it; on mio its operations run on the
     /// disk-I/O pool (with the `ringkern` feature on Hermit, reads and writes
-    /// on a block device run on Ringkern's completion ring, and in a
-    /// `ringline_uring_backend` build opens, fsync, and reads and writes of at
-    /// most 0x7fff_f000 bytes run on the worker's ring).
+    /// on a block device run on Ringkern's completion ring; in a
+    /// `ringline_uring_backend` build all direct I/O operations run on the
+    /// worker's ring).
     pub fn direct_io(mut self, config: crate::direct_io::DirectIoConfig) -> Self {
         self.config.direct_io = Some(config);
         self
@@ -1921,9 +1922,8 @@ impl ConfigBuilder {
     /// fixed-file slots and allocates its file table and command slab; on
     /// mio the operations run on the disk-I/O pool (with the `ringkern`
     /// feature on Hermit, reads and writes on a block device on Ringkern's
-    /// completion ring, and in a `ringline_uring_backend` build opens,
-    /// metadata operations, fsync, and reads and writes of at most
-    /// 0x7fff_f000 bytes on the worker's ring), at most
+    /// completion ring; in a `ringline_uring_backend` build all filesystem
+    /// operations run on the worker's ring), at most
     /// [`max_commands_in_flight`](crate::fs::FsConfig::max_commands_in_flight)
     /// in flight. [`no_fs`](Self::no_fs) turns it off.
     pub fn fs(mut self, config: crate::fs::FsConfig) -> Self {
@@ -1965,9 +1965,10 @@ impl ConfigBuilder {
     /// worker with fs or direct I/O configured runs its own pool, so a runtime
     /// runs `workers × threads` of them, named `rl-disk-<worker>-<thread>`.
     ///
-    /// 0 means no pool: on the mio backend `build()` then fails while `fs`
-    /// (on by default; see [`no_fs`](Self::no_fs)) or `direct_io` is set. On
-    /// io_uring the value is accepted and unused.
+    /// 0 means no pool: on the mio backend (outside `ringline_uring_backend`)
+    /// `build()` then fails while `fs` (on by default; see
+    /// [`no_fs`](Self::no_fs)) or `direct_io` is set. On io_uring and
+    /// `ringline_uring_backend` the value is accepted and unused.
     pub fn disk_io_threads(mut self, threads: usize) -> Self {
         self.config.disk_io_threads = threads;
         self
@@ -2105,7 +2106,7 @@ mod tests {
     /// On mio, `disk_io_threads(0)` with the file subsystems on is refused at
     /// `build()`, since every file operation would fail; with `no_fs` it
     /// builds.
-    #[cfg(not(has_io_uring))]
+    #[cfg(not(any(has_io_uring, uring_engine_only)))]
     #[test]
     fn disk_io_threads_zero_with_fs_is_rejected_on_mio() {
         let err = ConfigBuilder::new()

@@ -1972,9 +1972,9 @@ impl Driver {
         kind: crate::fs::FileKind,
         index: u16,
         fd: &OwnedFd,
-    ) {
+    ) -> io::Result<()> {
         if !self.backend_files {
-            return;
+            return Ok(());
         }
         // `dup`, not `OwnedFd::try_clone`: Hermit's `fcntl` has no
         // `F_DUPFD_CLOEXEC`. `dup` leaves `FD_CLOEXEC` clear, which matters
@@ -1994,14 +1994,12 @@ impl Driver {
             )
         };
         if raw < 0 {
-            return;
+            return Err(io::Error::last_os_error());
         }
         // SAFETY: `dup` or `fcntl` returned a new descriptor that nothing
         // else owns.
         let dup = unsafe { <OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(raw) };
-        let Ok(mio_fd) = self.backend.register(dup, FdKind::File) else {
-            return;
-        };
+        let mio_fd = self.backend.register(dup, FdKind::File)?;
         if !self.backend.file_ops(mio_fd) {
             // SAFETY: the operation names no memory.
             let _ = unsafe {
@@ -2013,13 +2011,17 @@ impl Driver {
                     encode_user_data(UD_FILE_CLOSE, 0, 0),
                 )
             };
-            return;
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "backend does not support file operations for this descriptor",
+            ));
         }
         let fds = match kind {
             crate::fs::FileKind::Fs => &mut self.fs_backend_fds,
             crate::fs::FileKind::DirectIo => &mut self.direct_io_backend_fds,
         };
         fds[index as usize] = Some(mio_fd);
+        Ok(())
     }
 
     /// Bytes the connection holds that no consumer has taken: the
@@ -2096,7 +2098,7 @@ impl Driver {
         disk_io_rx: Option<crossbeam_channel::Receiver<crate::disk_io_pool::DiskIoResponse>>,
         disk_io_tx: Option<crossbeam_channel::Sender<crate::disk_io_pool::DiskIoResponse>>,
         disk_io_pool: Option<Arc<DiskIoPool>>,
-    ) -> io::Result<Self> {
+    ) -> Result<Self, crate::error::Error> {
         let max_conn = config.max_connections as usize;
         // Allocate UDP provided buffer rings before `backend` so on any early
         // `?` return `backend` drops (closing the `io_uring` fd before any
@@ -2803,7 +2805,7 @@ impl Driver {
             self.mark_forward_resume(conn_index);
             return None;
         }
-        let (buf, ptr, len, held) = if self.backend_conns[idx].tls {
+        let (buf, ptr, len, held, known) = if self.backend_conns[idx].tls {
             // The TLS engine says where ciphertext goes: behind the
             // unprocessed bytes of its own buffer (unbuffered engine), or
             // into a free buffer of the table's (buffered engine).
@@ -2820,9 +2822,9 @@ impl Driver {
                     ),
                 ));
             };
-            (RecvBuf::Tls(target.buf), target.ptr, target.len, 0)
+            (RecvBuf::Tls(target.buf), target.ptr, target.len, 0, false)
         } else {
-            let Some((mut buf, len, _known)) =
+            let Some((mut buf, len, known)) =
                 self.accumulators
                     .detach_for_recv(conn_index, self.recv_direct_region, need)
             else {
@@ -2831,7 +2833,7 @@ impl Driver {
             let held = buf.len();
             // SAFETY: `len` bytes are reserved behind the buffer's length.
             let ptr = unsafe { buf.as_mut_ptr().add(held) };
-            (RecvBuf::Accumulator(buf), ptr, len, held)
+            (RecvBuf::Accumulator(buf), ptr, len, held, known)
         };
         debug_assert!(
             len > 0,
@@ -2866,6 +2868,15 @@ impl Driver {
                 let state = &mut self.backend_conns[idx];
                 state.arm = RecvArm::Recv { slot };
                 state.held = held;
+                crate::metrics::RECV_DIRECT.increment(crate::metrics::recv_direct::ARMED);
+                if known {
+                    crate::metrics::RECV_DIRECT
+                        .increment(crate::metrics::recv_direct::KNOWN_LENGTH);
+                }
+                #[cfg(uring_engine_only)]
+                if self.backend.last_recv_poll_first() {
+                    crate::metrics::RECV_DIRECT.increment(crate::metrics::recv_direct::POLL_FIRST);
+                }
                 None
             }
             Err(e) => {

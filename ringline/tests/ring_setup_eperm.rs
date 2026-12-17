@@ -9,7 +9,7 @@
 //! that thread spawns (the workers), so it cannot leak into other tests in
 //! this binary.
 
-#![cfg(has_io_uring)]
+#![cfg(any(has_io_uring, uring_engine_only))]
 #![allow(clippy::manual_async_fn)]
 
 use std::future::Future;

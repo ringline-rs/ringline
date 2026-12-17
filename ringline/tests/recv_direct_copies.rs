@@ -1,7 +1,7 @@
 //! What direct receives (plaintext connections from `connect`) copy, read from the
 //! process-wide `ringline/recv_direct` and `ringline/recv_ring` counters. In
 //! its own test binary, with one test, so no other launch moves them.
-#![cfg(has_io_uring)]
+#![cfg(any(has_io_uring, uring_engine_only))]
 #![allow(clippy::manual_async_fn)]
 
 mod common;

@@ -5,7 +5,7 @@
 //! setup sets the ring up again without it to name the cause. That ring's SQ
 //! thread is named after this runtime's `rl-work-0`, which `sqpoll_cpu.rs`
 //! would take for its own worker 0 (#941).
-#![cfg(has_io_uring)]
+#![cfg(any(has_io_uring, uring_engine_only))]
 
 use std::future::Future;
 
