@@ -45,7 +45,8 @@ pub(crate) const UD_SHUTDOWN: u8 = 6;
 /// See [`UD_RECV`]: a `Connect`. The payload is the `Driver::connect_slots`
 /// index.
 pub(crate) const UD_CONNECT: u8 = 7;
-/// See [`UD_RECV`]: a UDP socket's `RecvFrom`.
+/// See [`UD_RECV`]: a UDP socket's receive (`RecvMsgMulti` on `UringBackend`,
+/// `RecvFrom` elsewhere).
 pub(crate) const UD_UDP_RECV: u8 = 8;
 /// See [`UD_RECV`]: the `SockOpt` or `SetSockOpt` of a `SockOptFuture`.
 pub(crate) const UD_SOCKOPT: u8 = 9;
@@ -711,8 +712,9 @@ pub(crate) fn sends_outstanding(queue: &VecDeque<PendingSend>, conn: &BackendCon
 /// be held for its `CloseDrain` (`Driver::drains_outstanding`).
 ///
 /// A connection also has at most one `SockOpt` and one `ReadClosed` in
-/// flight. A UDP socket has
-/// one `RecvFrom` and, at exit, its `Close`. A file registered with the
+/// flight. A UDP socket has one receive (`RecvMsgMulti` on `UringBackend`,
+/// `RecvFrom` elsewhere), up to `udp_send_slots` concurrent async sends on
+/// `UringBackend`, and, at exit, its `Close`. A file registered with the
 /// backend has its `Read`s and `Write`s, bounded by its subsystem's
 /// `max_commands_in_flight`, and its `Close`; a closed file's operations can
 /// still be in flight while its slot holds the next file.
@@ -1789,8 +1791,8 @@ impl Driver {
         self.udp_sockets.iter().filter_map(|u| u.retry_at).min()
     }
 
-    /// Arm the `RecvFrom` of each UDP socket whose retry time is at or
-    /// before `now`.
+    /// Arm the receive (`RecvMsgMulti` on `UringBackend`, `RecvFrom`
+    /// elsewhere) of each UDP socket whose retry time is at or before `now`.
     pub(crate) fn arm_due_udp_recvs(&mut self, now: std::time::Instant) {
         for idx in 0..self.udp_sockets.len() {
             if self.udp_sockets[idx].retry_at.is_some_and(|at| at <= now) {
@@ -1978,8 +1980,8 @@ impl Driver {
     ) -> io::Result<Self> {
         let max_conn = config.max_connections as usize;
         // Allocate UDP provided buffer rings before `backend` so on any early
-        // `?` return `backend` drops (closing the io_uring fd and unregistering
-        // registered rings) before these rings are unmapped.
+        // `?` return `backend` drops (closing the `io_uring` fd before any
+        // `RecvMsgMulti` was ever submitted) before these rings are unmapped.
         #[cfg(uring_engine_only)]
         let udp_provided_bufs: Vec<crate::backend::ProvidedBufRing> = (0..config.udp_bind.len())
             .map(|i| {
@@ -2101,8 +2103,9 @@ impl Driver {
         #[cfg(uring_engine_only)]
         for udp_bufs in &udp_provided_bufs {
             // SAFETY: `udp_provided_bufs` outlives `backend` both on early
-            // error (declared before `backend`) and in `Driver` (declared after
-            // `backend`, which drops first).
+            // error (declared before `backend`, with no `RecvMsgMulti` yet
+            // submitted) and in `Driver` (declared after `backend`, which
+            // drains and unregisters on normal drop or leaks on timeout).
             unsafe {
                 backend.register_buf_ring(udp_bufs)?;
             }

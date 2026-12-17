@@ -6462,15 +6462,16 @@ impl UdpRecvHalf {
 
     /// Receive the next datagram and invoke `f(payload, peer)` over it.
     ///
-    /// On io_uring, unlike [`recv_from()`](Self::recv_from), this call does
-    /// not copy the payload into a new `Vec`: the callback runs over the
-    /// kernel-provided buffer directly. The buffer is queued for return to
-    /// the ring when the callback for its last datagram returns, so a
-    /// GRO-coalesced buffer holding several datagrams stays held until then;
-    /// the worker returns queued buffers once per loop pass. On mio the
-    /// backend has already copied the datagram into a `Vec` (`to_vec()`)
-    /// when it received it, and the callback runs over that copy. Either way,
-    /// any data the caller wants to keep must be copied out inside `f`.
+    /// On io_uring and in a `--cfg ringline_uring_backend` build, unlike
+    /// [`recv_from()`](Self::recv_from), this call does not copy the payload
+    /// into a new `Vec`: the callback runs over the kernel-provided buffer
+    /// directly. The buffer is queued for return to the ring when the callback
+    /// for its last datagram returns, so a GRO-coalesced buffer holding several
+    /// datagrams stays held until then; the worker returns queued buffers once
+    /// per loop pass. On mio outside `ringline_uring_backend`, the backend has
+    /// already copied the datagram into a `Vec` (`to_vec()`) when it received
+    /// it, and the callback runs over that copy. Either way, any data the
+    /// caller wants to keep must be copied out inside `f`.
     pub fn with_datagram<F, R>(&mut self, f: F) -> UdpWithDatagramFuture<'_, F, R>
     where
         F: FnMut(&[u8], SocketAddr) -> R + Unpin,
@@ -6486,9 +6487,10 @@ impl UdpRecvHalf {
     /// Timestamped counterpart of
     /// [`recv_batch`](Self::recv_batch) — each invocation of `f`
     /// receives a third argument: the [`Instant`] the driver first
-    /// observed the datagram in user space (in the io_uring CQE
-    /// handler on the io_uring backend, or in the `recv_from` poll
-    /// on the mio backend). Use this to feed protocol drivers that
+    /// observed the datagram in user space (captured once at the start of
+    /// completion handling on the io_uring backend and in a
+    /// `--cfg ringline_uring_backend` build, or in the `recv_from` poll on mio
+    /// outside `ringline_uring_backend`). Use this to feed protocol drivers that
     /// measure RTT (like quinn-proto's `handle_datagram(now, ...)`)
     /// without including executor wake + task poll latency in the
     /// measurement — that latency would otherwise be charged to the
@@ -6543,10 +6545,11 @@ impl UdpRecvHalf {
     /// end of what a single core can process (5K+ pps).
     ///
     /// Each invocation of `f` runs over the same buffer
-    /// [`with_datagram()`](Self::with_datagram) uses: on io_uring the
-    /// kernel-provided buffer, which is queued for return after the callback
-    /// for its last datagram and returned once per loop pass; on mio a `Vec`
-    /// the backend copied the datagram into when it received it.
+    /// [`with_datagram()`](Self::with_datagram) uses: on io_uring and in a
+    /// `--cfg ringline_uring_backend` build, the kernel-provided buffer, which
+    /// is queued for return after the callback for its last datagram and
+    /// returned once per loop pass; on mio outside `ringline_uring_backend`, a
+    /// `Vec` the backend copied the datagram into when it received it.
     pub fn recv_batch<F>(&mut self, max: usize, f: F) -> UdpRecvBatchFuture<'_, F>
     where
         F: FnMut(&[u8], SocketAddr) + Unpin,
@@ -6598,42 +6601,45 @@ impl UdpSendHalf {
     ///
     /// # Errors
     ///
-    /// On the mio backend the call returns the error of its own send, or an
-    /// ICMP error the kernel has queued on a connected socket from an
-    /// earlier datagram (a send to the connected peer is sent again once
-    /// after an `ECONNREFUSED`).
+    /// On mio outside `ringline_uring_backend`, the call returns the error of
+    /// its own send, or an ICMP error the kernel has queued on a connected
+    /// socket from an earlier datagram (a send to the connected peer is sent
+    /// again once after an `ECONNREFUSED`).
     ///
-    /// On the io_uring backend `Ok(())` means the send was submitted. A send
-    /// that then fails in the kernel is reported on a later call, and the
-    /// error is not tied to a datagram: the socket keeps the first such error
-    /// since the last report, and the next `send_to` or `send_to_gso` on the
-    /// socket returns it as [`UdpSendError::Io`](crate::error::UdpSendError::Io)
-    /// without sending its own datagram, as does
-    /// [`take_error`](Self::take_error). Either one clears it. A payload
-    /// longer than a UDP datagram can carry (65,507 bytes to an IPv4 or
-    /// IPv4-mapped IPv6 peer, 65,527 to another IPv6 peer) is refused at
-    /// once with `EMSGSIZE`, on both backends.
+    /// On the io_uring backend and in a `--cfg ringline_uring_backend` build,
+    /// `Ok(())` means the send was submitted. A send that then fails in the
+    /// kernel is reported on a later call, and the error is not tied to a
+    /// datagram: the socket keeps the first such error since the last report,
+    /// and the next `send_to` or `send_to_gso` on the socket returns it as
+    /// [`UdpSendError::Io`](crate::error::UdpSendError::Io) without sending
+    /// its own datagram, as does [`take_error`](Self::take_error). Either one
+    /// clears it. A payload longer than a UDP datagram can carry (65,507 bytes
+    /// to an IPv4 or IPv4-mapped IPv6 peer, 65,527 to another IPv6 peer) is
+    /// refused at once with `EMSGSIZE`, on both backends.
     ///
-    /// The `ringline/udp` `op=datagrams_sent` metric counts a send once it
-    /// has succeeded: at completion on io_uring, at the call on mio.
+    /// The `ringline/udp` `op=datagrams_sent` metric counts a send once it has
+    /// succeeded: at completion on io_uring and in a
+    /// `--cfg ringline_uring_backend` build, at the call on mio outside
+    /// `ringline_uring_backend`.
     ///
     /// # Ordering
     ///
-    /// On the io_uring backend, datagrams sent on one socket can leave, and
-    /// arrive, in a different order from the calls while the socket's send
-    /// buffer is full: sends in flight at once are not ordered with each
-    /// other. On a loopback interface with a rate-limiting qdisc, 2% to 14%
-    /// of datagrams arrived behind a later one (release build, Linux 6.12 and
-    /// 7.1), and 15% to 32% with the sender and receiver on one CPU. A send
-    /// to the connected peer that is sent again after an `ECONNREFUSED` can
-    /// also arrive after later sends. The mio backend sends during the call,
+    /// On the io_uring backend and in a `--cfg ringline_uring_backend` build,
+    /// datagrams sent on one socket can leave, and arrive, in a different
+    /// order from the calls while the socket's send buffer is full: sends in
+    /// flight at once are not ordered with each other. On a loopback interface
+    /// with a rate-limiting qdisc, 2% to 14% of datagrams arrived behind a
+    /// later one (release build, Linux 6.12 and 7.1), and 15% to 32% with the
+    /// sender and receiver on one CPU. A send to the connected peer that is
+    /// sent again after an `ECONNREFUSED` can also arrive after later sends.
+    /// On mio outside `ringline_uring_backend`, sends happen during the call,
     /// in call order.
     ///
-    /// With [`udp_send_slots`](crate::ConfigBuilder::udp_send_slots) set to
-    /// 1, a socket's sends leave in call order on io_uring: the next send is
-    /// submitted only after the previous one completes, so `send_to` returns
-    /// [`PoolExhausted`](crate::error::UdpSendError::PoolExhausted) until
-    /// then. In a loopback test of one task sending 1,200-byte datagrams
+    /// With [`udp_send_slots`](crate::ConfigBuilder::udp_send_slots) set to 1,
+    /// a socket's sends leave in call order on io_uring and in a
+    /// `--cfg ringline_uring_backend` build: the next send is submitted only
+    /// after the previous one completes, so `send_to` returns
+    /// [`PoolExhausted`](crate::error::UdpSendError::PoolExhausted) until then. In a loopback test of one task sending 1,200-byte datagrams
     /// (Linux 6.12 and 7.1, release build), one slot took 14% to 158% longer
     /// than 256 slots to send 200,000 datagrams with no qdisc on the
     /// interface, where the send buffer did not fill, and with a full send
@@ -6672,29 +6678,34 @@ impl UdpSendHalf {
     /// calling `send_to` per datagram. On mio outside `ringline_uring_backend`
     /// (which doesn't have a built-in place to bolt on cmsgs), this falls back
     /// to calling the underlying `send_to` once per `segment_size` chunk,
-    /// without the syscall savings. The two backends differ in these ways. mio has no
-    /// limit on the total length. mio sends chunk by chunk and returns at
-    /// the first failure with the earlier chunks already sent, so a retry
-    /// after `PoolExhausted` sends those chunks again; io_uring refuses a
-    /// send before sending any of it. `DATAGRAMS_SENT` moves once per chunk
-    /// sent on mio, and on io_uring once per GSO send that completes without
-    /// error.
+    /// without the syscall savings. The two paths differ in these ways: mio
+    /// outside `ringline_uring_backend` has no limit on the total length, sends
+    /// chunk by chunk and returns at the first failure with the earlier chunks
+    /// already sent (so a retry after `PoolExhausted` sends those chunks
+    /// again), whereas io_uring and `ringline_uring_backend` refuse a send
+    /// before sending any of it. `DATAGRAMS_SENT` moves once per chunk sent on
+    /// mio outside `ringline_uring_backend`, and once per GSO send that
+    /// completes without error on io_uring and in a
+    /// `--cfg ringline_uring_backend` build.
     ///
     /// Errors:
-    /// - `Io(InvalidInput)` on io_uring if `data` is too large for the send
-    ///   pool slot, and on both backends if `segment_size` is zero or larger
-    ///   than `data`.
-    /// - `PoolExhausted` if no free slot is currently available (on mio, if
-    ///   a chunk's send would block) — wait on
+    /// - `Io(InvalidInput)` on io_uring and in a `--cfg ringline_uring_backend`
+    ///   build if `data` is too large for the send pool slot, and on every
+    ///   backend if `segment_size` is zero or larger than `data`.
+    /// - `PoolExhausted` if no free slot is currently available (on mio outside
+    ///   `ringline_uring_backend`, if a chunk's send would block) — wait on
     ///   [`send_ready`](Self::send_ready) and retry.
-    /// - On io_uring, `SubmissionQueueFull` if the ring refuses the send.
-    /// - On mio, the `Io` error of a chunk's send, as `send_to` describes.
-    /// - On io_uring, `Io(EMSGSIZE)` if `data` is longer than one UDP
-    ///   datagram can carry, and an earlier send's error, as
-    ///   [`send_to`](Self::send_to) describes.
+    /// - On io_uring and in a `--cfg ringline_uring_backend` build,
+    ///   `SubmissionQueueFull` if the ring refuses the send.
+    /// - On mio outside `ringline_uring_backend`, the `Io` error of a chunk's
+    ///   send, as `send_to` describes.
+    /// - On io_uring and in a `--cfg ringline_uring_backend` build,
+    ///   `Io(EMSGSIZE)` if `data` is longer than one UDP datagram can carry,
+    ///   and an earlier send's error, as [`send_to`](Self::send_to) describes.
     ///
-    /// Sends on one socket are not ordered on io_uring while its send buffer
-    /// is full; see the Ordering section of [`send_to`](Self::send_to).
+    /// Sends on one socket are not ordered on io_uring or in a
+    /// `--cfg ringline_uring_backend` build while its send buffer is full; see
+    /// the Ordering section of [`send_to`](Self::send_to).
     pub fn send_to_gso(
         &self,
         peer: SocketAddr,
@@ -6824,7 +6835,8 @@ where
 struct ReleaseUdpBuf<'a> {
     driver: &'a mut ActiveDriver,
     udp_index: u32,
-    /// `None` when the entry goes back on the queue, and on mio.
+    /// `None` when the entry goes back on the queue, and on mio outside
+    /// `ringline_uring_backend`.
     bid: Option<u16>,
 }
 
@@ -6974,7 +6986,8 @@ where
 
 /// Future returned by [`UdpSendHalf::send_ready()`].
 pub struct UdpSendReadyFuture<'a> {
-    /// Mio: whether this future has yielded once (cooperative backoff).
+    /// Mio outside `ringline_uring_backend`: whether this future has yielded
+    /// once (cooperative backoff).
     yielded: bool,
     udp_index: u32,
     /// Holds the half's borrow: the socket has one send waiter slot.

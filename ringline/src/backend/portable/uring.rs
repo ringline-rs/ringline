@@ -563,9 +563,12 @@ impl UringBackend {
     ///
     /// # Safety
     ///
-    /// The caller must keep `provided` alive and unmoved until this backend
-    /// has been drained with 0 outstanding operations (or dropped after such a
-    /// drain), which unregisters the ring before the ring fd closes.
+    /// The caller must keep `provided` alive and unmoved until either this
+    /// backend has been drained with 0 outstanding operations (which
+    /// unregisters the ring synchronously before the ring fd closes) or this
+    /// backend is dropped before any [`Op::RecvMsgMulti`] referencing
+    /// `provided` is submitted (closing the `io_uring` fd before `provided` is
+    /// unmapped).
     pub(crate) unsafe fn register_buf_ring(
         &mut self,
         provided: &crate::backend::ProvidedBufRing,
@@ -1721,7 +1724,10 @@ impl CompletionBackend for UringBackend {
             return Err(io::Error::from_raw_os_error(libc::EMFILE));
         }
         let raw = fd.as_raw_fd();
-        // Datagram receives and sends run on the raw descriptor.
+        // Keep datagram sockets non-blocking for `Op::RecvFrom` and
+        // `try_send_to` (which read/write the raw descriptor); `Caps::UDP_OPS`
+        // submits `RecvMsgMulti`, `SendDatagram`, and `SendMsgDatagram` through
+        // `sqe_fd(slot)` (fixed file when the table has room, raw otherwise).
         if kind == FdKind::Datagram {
             set_nonblocking(raw)?;
         }
@@ -2428,8 +2434,9 @@ impl Drop for UringBackend {
     /// Reaps any fd-bearing completions sitting in the CQ before the ring
     /// closes. What the kernel can still write after the ring closes (the wake
     /// buffer, a send's `msghdr`) is leaked while requests remain. When none
-    /// remains, any still-registered regions are cleared synchronously so
-    /// their `RLIMIT_MEMLOCK` charge is released immediately.
+    /// remains, any still-registered regions and provided buffer rings are
+    /// cleared synchronously so their `RLIMIT_MEMLOCK` charge is released
+    /// immediately.
     fn drop(&mut self) {
         self.drained = true;
         self.reap();

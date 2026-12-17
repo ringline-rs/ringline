@@ -635,7 +635,10 @@ const F_BUFFER_SHIFT: u32 = 16;
 
 /// Extract the provided-buffer ID carried in a [`Completion`]'s `flags`, if
 /// [`F_BUFFER`] is set.
-#[cfg(uring_engine_only)]
+#[cfg_attr(
+    not(uring_engine_only),
+    allow(dead_code, reason = "used only under `uring_engine_only`")
+)]
 #[inline]
 pub(crate) fn completion_buffer_id(flags: u32) -> Option<u16> {
     (flags & F_BUFFER != 0).then_some((flags >> F_BUFFER_SHIFT) as u16)
