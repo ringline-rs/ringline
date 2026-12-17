@@ -239,6 +239,11 @@ pub(crate) enum Op<F> {
     /// Receive up to `len` bytes into `buf`; `len` is greater than 0. Result:
     /// bytes received; 0 is the end of the stream.
     Recv { fd: F, buf: *mut u8, len: u32 },
+    /// Receive up to `len` bytes into `buf` without waiting; `len` is greater
+    /// than 0. Completes at once with bytes received, 0 at the end of the
+    /// stream, `-EAGAIN` when no byte is queued, or another negated errno.
+    /// Only with [`Caps::RECV_DONTWAIT`].
+    RecvDontWait { fd: F, buf: *mut u8, len: u32 },
     /// Send all `len` bytes of `buf`; `len` is at most `i32::MAX`, since the
     /// result is an `i32`. Completes when every byte has been accepted by the
     /// kernel, with `len` as the result, or with an error. Never short; a
@@ -381,17 +386,14 @@ pub(crate) enum Op<F> {
     /// Flush a file's data and metadata. As `Read` for which files; a
     /// backend may instead complete it with `-EOPNOTSUPP`.
     Fsync { fd: F },
-    /// Ask the backend to end the `Read`, `Write` or `Fsync` on `fd` that was
-    /// submitted with `user_data` `target`. Only with [`Caps::CANCEL`]. The
-    /// target still has its one final completion: `-ECANCELED`, or its own
-    /// result if it finished first or could not be stopped. The `Cancel`
-    /// completes with 0 when the target was in flight and `-ENOENT` when it
-    /// was not, possibly before the target does. On neither side of
-    /// contract 3.
-    #[cfg_attr(
-        not(uring_engine_only),
-        allow(dead_code, reason = "`target` is read only by `UringBackend`")
-    )]
+    /// Ask the backend to end the operation on `fd` that was submitted with
+    /// `user_data` `target`: a `Read`, `Write` or `Fsync` under
+    /// [`Caps::CANCEL`], or a stream receive-side `Recv` or `Hangup` under
+    /// [`Caps::RECV_DONTWAIT`]. The target still has its one final
+    /// completion: `-ECANCELED`, or its own result if it finished first or
+    /// could not be stopped. The `Cancel` completes with 0 when the target
+    /// was in flight and `-ENOENT` when it was not, possibly before the
+    /// target does. On neither side of contract 3.
     Cancel { fd: F, target: u64 },
     /// Open `path` relative to `AT_FDCWD` with `flags` and `mode`. Only with
     /// [`Caps::FS_META`].
@@ -571,6 +573,7 @@ impl<F: Copy> Op<F> {
     pub(crate) fn fd(&self) -> Option<F> {
         match *self {
             Op::Recv { fd, .. }
+            | Op::RecvDontWait { fd, .. }
             | Op::Send { fd, .. }
             | Op::SendV { fd, .. }
             | Op::SendZc { fd, .. }
@@ -780,6 +783,14 @@ impl Caps {
         allow(dead_code, reason = "read only under `uring_engine_only`")
     )]
     pub(crate) const NVME: Caps = Caps(1 << 11);
+    /// The backend implements [`Op::RecvDontWait`] and cancelling an in-flight
+    /// stream receive-side operation ([`Op::Recv`] or [`Op::Hangup`]) through
+    /// [`Op::Cancel`].
+    #[cfg_attr(
+        has_io_uring,
+        allow(dead_code, reason = "read only by the portable driver")
+    )]
+    pub(crate) const RECV_DONTWAIT: Caps = Caps(1 << 12);
 
     #[inline]
     pub(crate) const fn union(self, other: Caps) -> Caps {

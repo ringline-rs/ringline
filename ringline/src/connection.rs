@@ -158,7 +158,6 @@ pub struct ConnectionState {
     /// The connection is closing after a failed send and reads its socket
     /// first (`Driver::abort_drains`): its read half has not finished, so a
     /// reader parks until that reading ends instead of resolving.
-    #[cfg(has_io_uring)]
     pub abort_draining: bool,
     /// A `forward_to_conn` from this connection is running; another gets
     /// `EBUSY`.
@@ -242,7 +241,6 @@ impl ConnectionState {
             recv_direct_slot: 0,
             #[cfg(has_io_uring)]
             recv_direct_drained: false,
-            #[cfg(has_io_uring)]
             abort_draining: false,
             #[cfg(has_io_uring)]
             direct_forwarding: false,
@@ -291,16 +289,12 @@ impl ConnectionState {
     }
 
     /// A recv future must resolve to EOF instead of parking: the peer
-    /// closed, the read failed, or a close was requested. On io_uring a
-    /// connection closing after a failed send has not finished while it
-    /// reads its socket (`abort_draining`).
+    /// closed, the read failed, or a close was requested. A connection
+    /// closing after a failed send has not finished while it reads its
+    /// socket (`abort_draining`).
     pub fn recv_finished(&self) -> bool {
-        #[cfg(has_io_uring)]
-        let draining = self.abort_draining;
-        #[cfg(not(has_io_uring))]
-        let draining = false;
         !matches!(self.read, ReadHalf::Open)
-            || (matches!(self.lifecycle, Lifecycle::Closing) && !draining)
+            || (matches!(self.lifecycle, Lifecycle::Closing) && !self.abort_draining)
     }
 
     /// A close has already been requested; a second request is a no-op.
@@ -330,6 +324,7 @@ impl ConnectionState {
         self.listener = None;
         self.connect_deadline = None;
         self.connect_timed_out = false;
+        self.abort_draining = false;
         #[cfg(has_io_uring)]
         {
             self.recv_direct = false;
@@ -337,7 +332,6 @@ impl ConnectionState {
             self.recv_direct_held = 0;
             self.recv_direct_slot = 0;
             self.recv_direct_drained = false;
-            self.abort_draining = false;
             self.direct_forwarding = false;
             self.hangup_poll_armed = false;
             self.hangup_peek_armed = false;

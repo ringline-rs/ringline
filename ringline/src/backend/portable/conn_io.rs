@@ -625,9 +625,16 @@ impl DriverIo for Driver {
         }
     }
 
-    /// This driver records connection errors only in the executor.
-    #[inline]
-    fn recorded_conn_error(&self, _conn_index: u32, _generation: u32) -> Option<io::Error> {
+    fn recorded_conn_error(&self, conn_index: u32, generation: u32) -> Option<io::Error> {
+        let conn = self.connections.get(conn_index)?;
+        if conn.generation != generation {
+            return None;
+        }
+        if conn.abort_draining
+            && let Some(Some(drain)) = self.abort_drains.get(conn_index as usize)
+        {
+            return Some(crate::backend::portable::driver::clone_io_error(&drain.err));
+        }
         None
     }
 

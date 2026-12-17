@@ -88,11 +88,10 @@
 //! close.
 //!
 //! The backend sets [`F_WAITED`] on every `Send` or `SendV` that found the
-//! socket full, on its progress completions and its final one, and reports
-//! [`Caps::NONE`]. It does not report
-//! [`Caps::SEND_WAITED`], so the portable driver infers waits. The backend
-//! attempts every send in the wait that follows its submission, so a send
-//! still in flight after that wait found the socket full. The driver then
+//! socket full, on its progress completions and its final one. It does not
+//! report [`Caps::SEND_WAITED`], so the portable driver infers waits. The
+//! backend attempts every send in the wait that follows its submission, so a
+//! send still in flight after that wait found the socket full. The driver then
 //! marks the send as waited before it completes, so
 //! `SendCompletion::waited_for_room` reads true before the send settles
 //! (contract 7).
@@ -1483,21 +1482,22 @@ impl CompletionBackend for MioBackend {
         })
     }
 
-    /// [`Caps::FILE_OPS`] with Ringkern's completion ring; otherwise none.
+    /// [`Caps::RECV_DONTWAIT`], plus [`Caps::READ_CLOSED`] outside the poll
+    /// selector and [`Caps::FILE_OPS`] with Ringkern's completion ring.
     fn caps(&self) -> Caps {
         // Under the poll selector, interest in reading is armed only while a
         // receive waits, and polling for it with bytes waiting would return
         // at once each time, so nothing would report the end.
-        let read_closed = if MIO_POLL_SELECTOR {
-            Caps::NONE
+        let base = if MIO_POLL_SELECTOR {
+            Caps::RECV_DONTWAIT
         } else {
-            Caps::READ_CLOSED
+            Caps::READ_CLOSED.union(Caps::RECV_DONTWAIT)
         };
         #[cfg(all(target_os = "hermit", feature = "ringkern"))]
         if self.ring.is_some() {
-            return Caps::FILE_OPS.union(read_closed);
+            return Caps::FILE_OPS.union(base);
         }
-        read_closed
+        base
     }
 
     unsafe fn submit(&mut self, op: Op<MioFd>, user_data: u64) -> io::Result<()> {
@@ -1530,6 +1530,69 @@ impl CompletionBackend for MioBackend {
                 return Ok(());
             }
             Op::Recv { .. } | Op::Hangup { .. } if stream => true,
+            Op::RecvDontWait { buf, len, .. } if stream => {
+                let result = if let Some(staged) = s.staged.as_mut() {
+                    let n = (len as usize).min(staged.end - staged.start);
+                    // SAFETY: `submit`'s caller keeps `buf..buf+len` valid
+                    // and unaliased until this completion is returned, and
+                    // `n <= len`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(staged.buf[staged.start..].as_ptr(), buf, n);
+                    }
+                    staged.start += n;
+                    if staged.start == staged.end {
+                        s.staged = None;
+                    }
+                    n as i32
+                } else {
+                    let raw = s.sock.as_ref().map_or(-1, Sock::raw);
+                    loop {
+                        // SAFETY: `submit`'s caller keeps `buf..buf+len` valid
+                        // and unaliased until this completion is returned.
+                        let r = unsafe { libc::recv(raw, buf.cast(), len as usize, 0) };
+                        if r > 0 {
+                            break r as i32;
+                        }
+                        let e = if r == 0 { 0 } else { errno() };
+                        if e == libc::EINTR {
+                            continue;
+                        }
+                        if would_block(e) {
+                            s.readable = false;
+                            break match s.pending_error.take() {
+                                Some(stored) => -stored,
+                                None => -libc::EAGAIN,
+                            };
+                        }
+                        s.read_closed = true;
+                        break if e == 0 {
+                            match s.pending_error.take() {
+                                Some(stored) => -stored,
+                                None => 0,
+                            }
+                        } else {
+                            s.pending_error = None;
+                            -e
+                        };
+                    }
+                };
+                self.complete(user_data, result);
+                return Ok(());
+            }
+            Op::Cancel { target, .. } if stream => {
+                let pos = s.recv.iter().position(|p| {
+                    p.user_data == target && matches!(p.op, Op::Recv { .. } | Op::Hangup { .. })
+                });
+                match pos {
+                    Some(idx) => {
+                        s.recv.remove(idx);
+                        self.complete(target, -libc::ECANCELED);
+                        self.complete(user_data, 0);
+                    }
+                    None => self.complete(user_data, -libc::ENOENT),
+                }
+                return Ok(());
+            }
             Op::RecvFrom { .. } if datagram => true,
             Op::Send { len, .. } if stream => {
                 total = len as usize;

@@ -749,9 +749,9 @@ fn backend_limits(config: &Config) -> Limits {
     .flatten()
     .map(usize::from)
     .sum();
-    // Per connection slot: the live occupant's four operations (receive
-    // side, send side, `SockOpt`, `ReadClosed`) and a closed occupant's five
-    // (those and its `Close`). Besides those, at most `drain_cap`
+    // Per connection slot: the live occupant's five operations (receive
+    // side, send side, `SockOpt`, `ReadClosed`, and an in-flight `Cancel` for
+    // an abort drain) and a closed occupant's five (the four plus its `Close`). Besides those, at most `drain_cap`
     // descriptors a `CloseDrain` holds or held whose `Close` has not
     // completed (`Driver::drains_outstanding`), five operations each: the
     // receive side (the connection's last one, then the drain's), a send
@@ -792,7 +792,7 @@ fn backend_limits(config: &Config) -> Limits {
     let nvme_ops = 0;
     Limits {
         max_fds: 2 * max_connections + drain_cap + udp + 2 * max_files + nvme_devices,
-        max_in_flight: 9 * max_connections
+        max_in_flight: 10 * max_connections
             + 5 * drain_cap
             + 2 * udp
             + udp_send_ops
@@ -805,6 +805,28 @@ fn backend_limits(config: &Config) -> Limits {
         max_file_ops,
     }
 }
+
+/// A failed send's connection reading its socket before it closes
+/// (`Driver::abort_drains`).
+pub(crate) struct AbortDrain {
+    pub(crate) generation: u32,
+    /// The send's error, which the reader gets once the reading ends.
+    pub(crate) err: io::Error,
+    /// An [`Op::RecvDontWait`] has been armed. Until one has, a failure of
+    /// the receive in flight at the abort (after its cancel) or a cancelled
+    /// `Hangup` is followed by one; after, a failed receive ends the reading.
+    pub(crate) dontwait_armed: bool,
+    /// Bytes the reading may still take before it ends
+    /// ([`ABORT_DRAIN_BUDGET`] at the abort).
+    pub(crate) remaining: usize,
+}
+
+/// The most a failed send's reading of the socket takes before the reader
+/// gets the error and the close goes ahead. After a peer reset nothing more
+/// arrives, so the reading ends within what the socket held; a peer that is
+/// still sending would otherwise keep it going up to
+/// `recv_accumulator_max` while the close waits.
+pub(crate) const ABORT_DRAIN_BUDGET: usize = 1 << 20;
 
 /// The receive buffer of a UDP socket's `RecvFrom`: the largest datagram,
 /// and a GRO-coalesced one.
@@ -1119,6 +1141,12 @@ pub(crate) struct Driver {
     /// occupant), and (b) closes the reuse window between a task closing a
     /// connection and its own post-poll cleanup.
     pub(crate) pending_closes: Vec<u32>,
+    /// Per connection index: a failed send whose connection is closing while
+    /// its socket is read (`AsyncEventLoop::abort_connection`). The reader
+    /// gets the error once the receive that reads the socket completes, and
+    /// `drain_pending_closes` waits for it. An entry whose generation is not
+    /// the connection's is stale.
+    pub(crate) abort_drains: Vec<Option<AbortDrain>>,
     /// Closed TLS connections whose `Close` waits for a receive that
     /// discards what the peer left queued (`CloseDrain`).
     pub(crate) close_drains: CloseDrains,
@@ -2433,6 +2461,7 @@ impl Driver {
             blocking_tx,
             blocking_pool,
             pending_closes: Vec::new(),
+            abort_drains: (0..max_conn).map(|_| None).collect(),
             close_drains: CloseDrains::default(),
             drains_outstanding: 0,
             close_drain_buf: Vec::new(),
@@ -2887,6 +2916,106 @@ impl Driver {
         }
     }
 
+    /// Whether `conn_index` is reading its socket before the close a failed
+    /// send requested (`abort_drains`, `ConnectionState::abort_draining`).
+    pub(crate) fn abort_drain_pending(&self, conn_index: u32) -> bool {
+        self.connections
+            .get(conn_index)
+            .is_some_and(|cs| cs.abort_draining)
+    }
+
+    /// Start or continue reading `conn_index`'s socket before the close a
+    /// failed send requested. A receive or hangup in flight, which may be
+    /// waiting for bytes that never come, is cancelled; its completion
+    /// returns whatever it read or triggers a non-blocking receive. With
+    /// nothing in flight, an [`Op::RecvDontWait`] into the accumulator
+    /// returns what the socket has queued, or `-EAGAIN`.
+    ///
+    /// Returns `false`, having changed nothing, when no operation was
+    /// cancelled or armed: the backend lacks [`Caps::RECV_DONTWAIT`], the
+    /// connection is not a direct plaintext stream, the submit failed, or the
+    /// accumulator is at `recv_accumulator_max`. The caller then ends the
+    /// read at once.
+    pub(crate) fn begin_abort_drain(&mut self, conn_index: u32) -> bool {
+        if !self.backend.caps().contains(Caps::RECV_DONTWAIT) {
+            return false;
+        }
+        if !self.recv_direct(conn_index) {
+            return false;
+        }
+        let Some(cs) = self.connections.get(conn_index) else {
+            return false;
+        };
+        let generation = cs.generation;
+        let idx = conn_index as usize;
+        let Some(fd) = self.backend_conns[idx].fd else {
+            return false;
+        };
+        match self.backend_conns[idx].arm {
+            RecvArm::Recv { slot } => {
+                let target = encode_user_data(UD_RECV, conn_index, slot);
+                // SAFETY: names no memory.
+                unsafe {
+                    self.backend
+                        .submit(Op::Cancel { fd, target }, encode_user_data(UD_CANCEL, 0, 0))
+                }
+                .is_ok()
+            }
+            RecvArm::Hangup => {
+                let target = encode_user_data(UD_HANGUP, conn_index, generation);
+                // SAFETY: names no memory.
+                unsafe {
+                    self.backend
+                        .submit(Op::Cancel { fd, target }, encode_user_data(UD_CANCEL, 0, 0))
+                }
+                .is_ok()
+            }
+            RecvArm::Idle => {
+                let Some((mut buf, len, _known)) =
+                    self.accumulators
+                        .detach_for_recv(conn_index, self.recv_direct_region, None)
+                else {
+                    return false;
+                };
+                let held = buf.len();
+                // SAFETY: `len` bytes are reserved behind the buffer's length.
+                let ptr = unsafe { buf.as_mut_ptr().add(held) };
+                let slot = match self.recv_slots_free.pop() {
+                    Some(slot) => slot,
+                    None => {
+                        self.recv_slots.push(None);
+                        (self.recv_slots.len() - 1) as u32
+                    }
+                };
+                let user_data = encode_user_data(UD_RECV, conn_index, slot);
+                let op = Op::RecvDontWait {
+                    fd,
+                    buf: ptr,
+                    len: len as u32,
+                };
+                // SAFETY: `ptr..ptr + len` is the spare capacity of `buf`,
+                // owned by `recv_slots[slot]` until its completion arrives.
+                if unsafe { self.backend.submit(op, user_data) }.is_err() {
+                    // SAFETY: nothing was submitted, so nothing was written.
+                    unsafe { self.accumulators.attach_received(conn_index, buf, 0) };
+                    self.recv_slots_free.push(slot);
+                    return false;
+                }
+                self.recv_slots[slot as usize] = Some(InFlightRecv {
+                    conn_index,
+                    generation,
+                    buf: RecvBuf::Accumulator(buf),
+                });
+                let state = &mut self.backend_conns[idx];
+                state.arm = RecvArm::Recv { slot };
+                state.held = held;
+                state.recv_deferred = false;
+                crate::metrics::RECV_DIRECT.increment(crate::metrics::recv_direct::ARMED);
+                true
+            }
+        }
+    }
+
     /// Give back the buffer of a `Recv` on live connection `conn_index` that
     /// wrote nothing the connection keeps: an accumulator buffer goes back
     /// to the accumulator, and a TLS receive ends in its engine
@@ -3068,6 +3197,13 @@ impl Driver {
         if self.connections.get(conn_index).is_none() || self.send_queues[idx].aborted {
             return false;
         }
+        // An abort ends a failed send's reading of the socket: the close
+        // proceeds with reset and the reader gets the abort's error, not the
+        // send's. A drain receive that completes later is stale.
+        if let Some(conn) = self.connections.get_mut(conn_index) {
+            conn.abort_draining = false;
+        }
+        self.abort_drains[idx] = None;
         self.send_queues[idx].aborted = true;
         #[cfg(uring_engine_only)]
         if self.take_sealed(conn_index).is_some_and(|s| s.close_notify) {
@@ -3251,6 +3387,7 @@ impl Driver {
         let idx = conn_index as usize;
 
         let aborted = std::mem::take(&mut self.send_queues[idx].aborted);
+        self.abort_drains[idx] = None;
         // A close_notify is queued only once every earlier send is written,
         // so with one queued what is left is the alert or output queued
         // after it. Dropping that and closing with a FIN loses nothing the

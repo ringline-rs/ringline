@@ -1033,19 +1033,73 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             self.wake_writable(conn_index);
             return;
         }
-        let Some(cs) = self.driver.connections.get_mut(conn_index) else {
+        let Some(cs) = self.driver.connections.get(conn_index) else {
             return;
         };
         let generation = cs.generation;
         let established = cs.established;
-        cs.read = ReadHalf::Error;
-        if established {
-            self.executor.fail_recv(conn_index, generation, err);
-        } else {
+        let idx = conn_index as usize;
+        if !established {
+            if let Some(cs) = self.driver.connections.get_mut(conn_index) {
+                cs.read = ReadHalf::Error;
+            }
             self.executor.wake_connect(conn_index, Err(err));
+            self.driver.close_connection(conn_index);
+            self.wake_writable(conn_index);
+            return;
         }
+        // For a plaintext connection whose read half is open, read bytes
+        // already queued in the socket before ending the read half. With no
+        // receive-side operation in flight, `begin_abort_drain` arms an
+        // `Op::RecvDontWait`; otherwise it cancels the in-flight receive or
+        // hangup first.
+        let dontwait_armed = self.driver.backend_conns[idx].arm == RecvArm::Idle;
+        if self.driver.recv_direct(conn_index)
+            && !cs.recv_finished()
+            && self.driver.begin_abort_drain(conn_index)
+        {
+            self.driver.abort_drains[idx] = Some(crate::backend::portable::driver::AbortDrain {
+                generation,
+                err,
+                dontwait_armed,
+                remaining: crate::backend::portable::driver::ABORT_DRAIN_BUDGET,
+            });
+            if let Some(cs) = self.driver.connections.get_mut(conn_index) {
+                cs.abort_draining = true;
+            }
+            self.driver.close_connection(conn_index);
+            self.wake_writable(conn_index);
+            return;
+        }
+        if let Some(cs) = self.driver.connections.get_mut(conn_index) {
+            cs.read = ReadHalf::Error;
+        }
+        self.executor.fail_recv(conn_index, generation, err);
         self.driver.close_connection(conn_index);
         self.wake_writable(conn_index);
+    }
+
+    /// End the read half of a connection that read its socket before the
+    /// close a failed send requested: record the send's error for the
+    /// reader, which sees the bytes the receives attached first, and let the
+    /// close go ahead in the next close drain.
+    fn finish_abort_drain(&mut self, conn_index: u32) {
+        let Some(cs) = self.driver.connections.get_mut(conn_index) else {
+            return;
+        };
+        if !std::mem::replace(&mut cs.abort_draining, false) {
+            return;
+        }
+        cs.read = ReadHalf::Error;
+        let Some(drain) = self.driver.abort_drains[conn_index as usize].take() else {
+            debug_assert!(
+                false,
+                "a draining connection without its abort_drains entry"
+            );
+            return;
+        };
+        let (generation, err) = (drain.generation, drain.err);
+        self.executor.fail_recv(conn_index, generation, err);
     }
 
     /// Resume sources whose sink queue has drained below the cap: arm the
@@ -1588,7 +1642,28 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// A read error, or a `Hangup` that failed: close the connection, and
     /// keep the exact error for `with_data_result` (`with_data` still sees
     /// EOF).
+    ///
+    /// On an established connection whose accumulator holds bytes no task has
+    /// read yet (and no active forward), the read half ends with the error
+    /// without closing the connection, so the reader consumes the buffered
+    /// bytes and then sees the error, and the task closes the connection
+    /// (matching `complete_tls_recv`).
     fn fail_read(&mut self, conn_index: u32, errno: i32) {
+        let established = self
+            .driver
+            .connections
+            .get(conn_index)
+            .is_some_and(|c| c.established);
+        if established
+            && self.driver.forward_conn[conn_index as usize].is_none()
+            && self.driver.recv_buffered(conn_index) > 0
+        {
+            if let Some(cs) = self.driver.connections.get_mut(conn_index) {
+                cs.read = ReadHalf::Error;
+            }
+            self.fail_reader(conn_index, io::Error::from_raw_os_error(errno));
+            return;
+        }
         if let Some(cs) = self.driver.connections.get_mut(conn_index) {
             cs.read = ReadHalf::Error;
         }
@@ -1601,8 +1676,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// A `Recv` completed. A plaintext connection's buffer goes back to its
     /// accumulator with the bytes received, and the reader is woken; a
     /// forward from the connection takes the bytes and arms the next `Recv`.
-    /// `0` is the peer's FIN, and an error closes the connection. A TLS
-    /// connection's bytes go to its engine (`complete_tls_recv`).
+    /// `0` is the peer's FIN, and an error ends the read half (closing the
+    /// connection when no unread bytes remain buffered). A TLS connection's
+    /// bytes go to its engine (`complete_tls_recv`).
     fn complete_recv(&mut self, slot: u32, result: i32) {
         let Some(InFlightRecv {
             conn_index,
@@ -1615,19 +1691,35 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         };
         self.driver.recv_slots_free.push(slot);
         let idx = conn_index as usize;
-        if !self.is_live(conn_index, generation)
-            || self.driver.backend_conns[idx].arm != (RecvArm::Recv { slot })
-        {
+        // A connection closing after a failed send still takes the bytes of
+        // the receives that read its socket (`abort_connection`).
+        let draining = self.driver.abort_drain_pending(conn_index);
+        let same_gen = self.is_live(conn_index, generation);
+        let open_or_draining = self.driver.connections.get(conn_index).is_some_and(|c| {
+            c.generation == generation && (matches!(c.lifecycle, Lifecycle::Open) || draining)
+        });
+        if !open_or_draining || self.driver.backend_conns[idx].arm != (RecvArm::Recv { slot }) {
             metrics::RECV_DIRECT.increment(metrics::recv_direct::STALE);
+            if same_gen && self.driver.backend_conns[idx].arm == (RecvArm::Recv { slot }) {
+                self.driver.backend_conns[idx].arm = RecvArm::Idle;
+                self.driver.backend_conns[idx].held = 0;
+            }
             // The connection closed while the receive was in flight; its
             // `Close` cancelled it, or its `CloseDrain` waited for it. A TLS
-            // receive's buffer is its own, or the allocation
-            // `release_tls_state` moved into it, and drops.
-            if let RecvBuf::Accumulator(buf) = buf {
-                self.driver.accumulators.recycle_direct(buf);
+            // receive's buffer is returned to its engine while the slot is
+            // still occupied, or drops if the TLS state is gone.
+            match buf {
+                RecvBuf::Accumulator(buf) => self.driver.accumulators.recycle_direct(buf),
+                RecvBuf::Tls(buf) => {
+                    if same_gen {
+                        self.driver.cancel_recv_buf(conn_index, RecvBuf::Tls(buf));
+                    }
+                }
             }
-            self.driver
-                .close_drain_completed(conn_index, generation, false, false, result);
+            if !same_gen {
+                self.driver
+                    .close_drain_completed(conn_index, generation, false, false, result);
+            }
             return;
         }
         let state = &mut self.driver.backend_conns[idx];
@@ -1662,6 +1754,31 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         let state = &mut self.driver.backend_conns[idx];
         state.held = 0;
         state.data_waiting = false;
+        if draining {
+            // Receive again, without waiting, after a receive that returned
+            // bytes, until one returns `-EAGAIN`, the end or an error, or
+            // `ABORT_DRAIN_BUDGET` bytes have been read. After a failure of
+            // the receive in flight at the abort (its cancel), which read
+            // nothing, receive once more without waiting.
+            let (dontwait_armed, remaining) = match self.driver.abort_drains[idx].as_mut() {
+                Some(d) => {
+                    d.remaining = d.remaining.saturating_sub(received);
+                    (d.dontwait_armed, d.remaining)
+                }
+                None => (true, 0),
+            };
+            let again = !self.driver.send_queues[idx].aborted
+                && remaining > 0
+                && (result > 0 || (result < 0 && !dontwait_armed));
+            if again && self.driver.begin_abort_drain(conn_index) {
+                if let Some(d) = self.driver.abort_drains[idx].as_mut() {
+                    d.dontwait_armed = true;
+                }
+                return;
+            }
+            self.finish_abort_drain(conn_index);
+            return;
+        }
         match result {
             n if n > 0 => {
                 // A forward owns this connection's bytes: they go to the
@@ -1711,6 +1828,24 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             return;
         }
         self.driver.backend_conns[idx].arm = RecvArm::Idle;
+        if self.driver.abort_drain_pending(conn_index) {
+            if !self.driver.send_queues[idx].aborted && self.driver.begin_abort_drain(conn_index) {
+                if let Some(d) = self.driver.abort_drains[idx].as_mut() {
+                    d.dontwait_armed = true;
+                }
+                return;
+            }
+            self.finish_abort_drain(conn_index);
+            return;
+        }
+        if !self
+            .driver
+            .connections
+            .get(conn_index)
+            .is_some_and(|c| matches!(c.lifecycle, Lifecycle::Open))
+        {
+            return;
+        }
         let count_hangup =
             !self.driver.backend_conns[idx].tls && self.driver.recv_buffered(conn_index) == 0;
         let arm = match result {
@@ -2296,6 +2431,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         }
         let now = Instant::now();
         self.driver.pending_closes.iter().any(|&conn_index| {
+            if self.driver.abort_drain_pending(conn_index) {
+                return false;
+            }
             let idx = conn_index as usize;
             let sq = &self.driver.send_queues[idx];
             !self.driver.close_waits_for_sends(idx)
@@ -2338,6 +2476,13 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 self.driver.send_queues[idx].close_pending,
                 "pending_closes entry {conn_index} without close_pending"
             );
+            // A failed send's connection reads its socket before it closes;
+            // `finish_abort_drain` clears `abort_draining` when the reading
+            // ends.
+            if self.driver.abort_drain_pending(conn_index) {
+                i += 1;
+                continue;
+            }
             // An aborted connection writes nothing more (`submit_sends`), so
             // what is queued does not hold its close.
             let aborted = self.driver.send_queues[idx].aborted;
@@ -4667,6 +4812,9 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
         }
         assert!(closed, "writing to an aborted peer must fail");
+        pump_until(&mut event_loop, |el| {
+            !el.driver.abort_drain_pending(conn_index)
+        });
         assert!(
             event_loop.executor.ready_queue.contains(&conn_index),
             "the write error woke the task"
@@ -5796,6 +5944,7 @@ mod tests {
         let (conn_index, _client) = attach_backend_conn(&mut el.driver);
         let generation = el.driver.connections.generation(conn_index);
         el.fail_connection_on_send_error(conn_index, io::Error::from_raw_os_error(libc::EPIPE));
+        pump_until(&mut el, |el| !el.driver.abort_drain_pending(conn_index));
         let first = el
             .executor
             .take_recv_error(conn_index, generation)
@@ -8226,5 +8375,516 @@ mod tests {
         assert_eq!(status.word(), 0x281);
         assert_eq!(status.code_type(), 2);
         assert_eq!(status.code(), 0x81);
+    }
+
+    // ── Send-error recv drain & plaintext recv error preservation ────
+
+    /// A failed send's connection is closing, so later sends fail, but its
+    /// read half stays open, no error is recorded, and `drain_pending_closes`
+    /// waits until the reading ends.
+    fn assert_abort_draining(el: &mut AsyncEventLoop<NoopHandler>, conn_index: u32) {
+        let idx = conn_index as usize;
+        let cs = el.driver.connections.get(conn_index).unwrap();
+        assert!(cs.close_requested(), "later sends fail");
+        assert_eq!(
+            cs.read,
+            ReadHalf::Open,
+            "the read half waits for the receive"
+        );
+        assert!(
+            !cs.recv_finished(),
+            "a reader parks while the abort drain runs"
+        );
+        assert!(matches!(
+            el.driver.backend_conns[idx].arm,
+            RecvArm::Recv { .. } | RecvArm::Hangup
+        ));
+        assert!(el.driver.abort_drain_pending(conn_index));
+        assert!(
+            el.executor.recv_errors[idx].is_none(),
+            "the error waits for the receive"
+        );
+        el.drain_pending_closes();
+        assert!(
+            el.driver.pending_closes.contains(&conn_index),
+            "the close waits for the receive"
+        );
+        assert!(
+            el.driver.connections.get(conn_index).is_some(),
+            "the slot stays occupied while draining"
+        );
+    }
+
+    /// Bytes the peer sent before it reset, still queued in the socket when
+    /// a send fails, reach the reader before the send's error.
+    #[test]
+    fn a_send_error_delivers_the_bytes_queued_in_the_socket_first() {
+        use std::io::Write;
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, mut client) = attach_backend_conn(&mut el.driver);
+        let generation = el.driver.connections.generation(conn_index);
+        client.write_all(b"ping").expect("client write");
+        wait_for_bytes(&el, conn_index, 4);
+
+        el.fail_connection_on_send_error(
+            conn_index,
+            io::Error::from_raw_os_error(libc::ECONNRESET),
+        );
+        assert_abort_draining(&mut el, conn_index);
+
+        pump_until(&mut el, |el| !el.driver.abort_drain_pending(conn_index));
+
+        assert_eq!(el.driver.accumulators.data(conn_index), b"ping");
+        let cs = el.driver.connections.get(conn_index).unwrap();
+        assert_eq!(cs.read, ReadHalf::Error);
+        assert!(!el.driver.abort_drain_pending(conn_index));
+        let err = el
+            .executor
+            .take_recv_error(conn_index, generation)
+            .expect("the reader is handed the send's error");
+        assert_eq!(err.raw_os_error(), Some(libc::ECONNRESET));
+        assert!(
+            el.driver.pending_closes.contains(&conn_index),
+            "the close goes ahead"
+        );
+    }
+
+    /// A receive that returns bytes is followed by another non-blocking
+    /// receive until one finds the socket empty (`-EAGAIN`), delivering every
+    /// queued chunk before the send's error.
+    #[test]
+    fn a_send_error_reads_the_socket_until_a_receive_finds_it_empty() {
+        use std::io::Write;
+        let config = ConfigBuilder::new()
+            .workers(1)
+            .pin_to_core(false)
+            .max_connections(16)
+            .send_pool(4, 64)
+            .recv_direct_region(2)
+            .no_fs()
+            .build()
+            .expect("valid config");
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, mut client) = attach_backend_conn(&mut el.driver);
+        let generation = el.driver.connections.generation(conn_index);
+        client.write_all(b"abcd").expect("client write");
+        wait_for_bytes(&el, conn_index, 4);
+
+        el.fail_connection_on_send_error(
+            conn_index,
+            io::Error::from_raw_os_error(libc::ECONNRESET),
+        );
+        assert_abort_draining(&mut el, conn_index);
+
+        let mut drained_steps = 0usize;
+        let mut done = Vec::new();
+        while el.driver.abort_drain_pending(conn_index) {
+            done.clear();
+            el.driver
+                .backend
+                .wait(&mut done, Some(Duration::from_millis(50)))
+                .expect("wait");
+            for c in done.drain(..) {
+                let (tag, ci, _) = decode_user_data(c.user_data);
+                if tag == UD_RECV && ci == conn_index {
+                    drained_steps += 1;
+                }
+                el.handle_completion(c);
+            }
+            assert!(drained_steps < 32, "the reading did not end");
+        }
+
+        // With a 2-byte direct region and 4 bytes queued, at least three
+        // receives run: 2 bytes, 2 bytes, then `-EAGAIN`.
+        assert!(
+            drained_steps >= 3,
+            "expected multiple non-blocking receives, saw {drained_steps}"
+        );
+        assert_eq!(el.driver.accumulators.data(conn_index), b"abcd");
+        let err = el
+            .executor
+            .take_recv_error(conn_index, generation)
+            .expect("the reader is handed the send's error");
+        assert_eq!(err.raw_os_error(), Some(libc::ECONNRESET));
+    }
+
+    /// A receive in flight when the send fails is cancelled, since it may
+    /// wait for bytes that never come. Bytes queued for or read by it reach
+    /// the reader before the send's error.
+    #[test]
+    fn a_send_error_cancels_the_receive_in_flight_and_keeps_its_bytes() {
+        use std::io::Write;
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, mut client) = attach_backend_conn(&mut el.driver);
+        let generation = el.driver.connections.generation(conn_index);
+        assert!(el.driver.arm_recv(conn_index, None).is_none());
+        assert!(matches!(
+            el.driver.backend_conns[conn_index as usize].arm,
+            RecvArm::Recv { .. }
+        ));
+        // Push the receive into the backend while the socket is still empty.
+        let mut done = Vec::new();
+        el.driver
+            .backend
+            .wait(&mut done, Some(Duration::ZERO))
+            .expect("wait");
+        for c in done.drain(..) {
+            el.handle_completion(c);
+        }
+        client.write_all(b"ping").expect("client write");
+        wait_for_bytes(&el, conn_index, 4);
+
+        el.fail_connection_on_send_error(
+            conn_index,
+            io::Error::from_raw_os_error(libc::ECONNRESET),
+        );
+        assert_abort_draining(&mut el, conn_index);
+        assert!(
+            !el.driver.abort_drains[conn_index as usize]
+                .as_ref()
+                .unwrap()
+                .dontwait_armed,
+            "the in-flight receive was cancelled rather than arming a second receive"
+        );
+
+        pump_until(&mut el, |el| !el.driver.abort_drain_pending(conn_index));
+
+        assert_eq!(el.driver.accumulators.data(conn_index), b"ping");
+        let err = el
+            .executor
+            .take_recv_error(conn_index, generation)
+            .expect("the reader is handed the send's error");
+        assert_eq!(err.raw_os_error(), Some(libc::ECONNRESET));
+    }
+
+    /// A receive the cancel ended before it read is followed by one
+    /// non-blocking receive (`Op::RecvDontWait`), for bytes that arrived with
+    /// the reset. When the socket is empty, that receive completes with
+    /// `-EAGAIN` without waiting and ends the read half.
+    #[test]
+    fn a_cancelled_receive_is_followed_by_one_receive_that_does_not_wait() {
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, _client) = attach_backend_conn(&mut el.driver);
+        let generation = el.driver.connections.generation(conn_index);
+        assert!(el.driver.arm_recv(conn_index, None).is_none());
+        let mut done = Vec::new();
+        el.driver
+            .backend
+            .wait(&mut done, Some(Duration::ZERO))
+            .expect("wait");
+        for c in done.drain(..) {
+            el.handle_completion(c);
+        }
+
+        el.fail_connection_on_send_error(conn_index, io::Error::from_raw_os_error(libc::EPIPE));
+        assert_abort_draining(&mut el, conn_index);
+        assert!(
+            !el.driver.abort_drains[conn_index as usize]
+                .as_ref()
+                .unwrap()
+                .dontwait_armed
+        );
+
+        let mut recv_completions = 0usize;
+        let mut saw_dontwait_armed = false;
+        while el.driver.abort_drain_pending(conn_index) {
+            done.clear();
+            el.driver
+                .backend
+                .wait(&mut done, Some(Duration::from_millis(50)))
+                .expect("wait");
+            for c in done.drain(..) {
+                let (tag, ci, _) = decode_user_data(c.user_data);
+                if tag == UD_RECV && ci == conn_index {
+                    recv_completions += 1;
+                }
+                el.handle_completion(c);
+                if el.driver.abort_drains[conn_index as usize]
+                    .as_ref()
+                    .is_some_and(|d| d.dontwait_armed)
+                {
+                    saw_dontwait_armed = true;
+                }
+            }
+            assert!(recv_completions < 10, "the reading did not end");
+        }
+
+        assert!(
+            saw_dontwait_armed,
+            "the cancelled receive was followed by a non-blocking receive"
+        );
+        assert_eq!(
+            recv_completions, 2,
+            "the cancelled receive plus one non-blocking receive"
+        );
+        assert_eq!(
+            el.driver.backend_conns[conn_index as usize].arm,
+            RecvArm::Idle,
+            "no third receive"
+        );
+        let err = el
+            .executor
+            .take_recv_error(conn_index, generation)
+            .expect("the reader is handed the send's error");
+        assert_eq!(err.raw_os_error(), Some(libc::EPIPE));
+    }
+
+    /// A peer that is still sending fills every receive; the reading ends
+    /// once the budget (`ABORT_DRAIN_BUDGET` at the abort) has been read, and
+    /// the close goes ahead.
+    #[test]
+    fn a_send_error_reads_at_most_the_budget() {
+        use std::io::Write;
+        let region = 4096usize;
+        let config = ConfigBuilder::new()
+            .workers(1)
+            .pin_to_core(false)
+            .max_connections(16)
+            .send_pool(4, 64)
+            .recv_direct_region(region)
+            .recv_accumulator_max(64 << 20)
+            .no_fs()
+            .build()
+            .expect("valid config");
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, mut client) = attach_backend_conn(&mut el.driver);
+        let generation = el.driver.connections.generation(conn_index);
+        let queued = vec![0x5au8; 96 * 1024];
+        client.write_all(&queued).expect("client write");
+        wait_for_bytes(&el, conn_index, queued.len());
+
+        el.fail_connection_on_send_error(conn_index, io::Error::from_raw_os_error(libc::EPIPE));
+        let drain = el.driver.abort_drains[conn_index as usize]
+            .as_mut()
+            .expect("abort drain active");
+        assert_eq!(
+            drain.remaining,
+            crate::backend::portable::driver::ABORT_DRAIN_BUDGET
+        );
+        // Cap the budget below the bytes already queued in the socket so the
+        // drain stops on the budget rather than on `-EAGAIN`.
+        let budget = region * 2;
+        drain.remaining = budget;
+
+        let mut largest = 0usize;
+        let mut receives = 0usize;
+        let mut done = Vec::new();
+        while el.driver.abort_drain_pending(conn_index) {
+            if let RecvArm::Recv { slot } = el.driver.backend_conns[conn_index as usize].arm
+                && let Some(inflight) = el.driver.recv_slots[slot as usize].as_ref()
+            {
+                let acc = inflight.buf.accumulator();
+                largest = largest.max(acc.capacity() - acc.len());
+            }
+            done.clear();
+            el.driver
+                .backend
+                .wait(&mut done, Some(Duration::from_millis(50)))
+                .expect("wait");
+            for c in done.drain(..) {
+                let (tag, ci, _) = decode_user_data(c.user_data);
+                if tag == UD_RECV && ci == conn_index {
+                    receives += 1;
+                }
+                el.handle_completion(c);
+            }
+            assert!(receives < 1_000, "the reading did not end");
+        }
+
+        let read = el.driver.accumulators.data(conn_index).len();
+        assert!(read >= budget, "read {read} of a {budget} budget");
+        assert!(
+            read < budget + largest,
+            "read {read}: the receive that crossed the {budget} budget was not the last (largest {largest})"
+        );
+        assert!(
+            read < queued.len(),
+            "stopped at the budget while bytes remained queued ({read} < {})",
+            queued.len()
+        );
+        assert_eq!(
+            el.driver.backend_conns[conn_index as usize].arm,
+            RecvArm::Idle,
+            "nothing more is armed"
+        );
+        let err = el
+            .executor
+            .take_recv_error(conn_index, generation)
+            .expect("the reader is handed the send's error");
+        assert_eq!(err.raw_os_error(), Some(libc::EPIPE));
+        assert!(el.driver.pending_closes.contains(&conn_index));
+    }
+
+    /// An abort during the reading ends it: the drain receive that completes
+    /// afterwards is stale, arms nothing and records nothing over the abort's
+    /// error.
+    #[test]
+    fn an_abort_during_the_reading_ends_it() {
+        use std::io::Write;
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, mut client) = attach_backend_conn(&mut el.driver);
+        let generation = el.driver.connections.generation(conn_index);
+        client.write_all(b"ping").expect("client write");
+        wait_for_bytes(&el, conn_index, 4);
+
+        el.fail_connection_on_send_error(
+            conn_index,
+            io::Error::from_raw_os_error(libc::ECONNRESET),
+        );
+        assert_abort_draining(&mut el, conn_index);
+
+        el.driver.abort(conn_index);
+        assert!(!el.driver.abort_drain_pending(conn_index));
+        assert!(el.driver.abort_drains[conn_index as usize].is_none());
+
+        let mut done = Vec::new();
+        el.driver
+            .backend
+            .wait(&mut done, Some(Duration::from_millis(50)))
+            .expect("wait");
+        for c in done.drain(..) {
+            el.handle_completion(c);
+        }
+
+        assert_eq!(
+            el.driver.backend_conns[conn_index as usize].arm,
+            RecvArm::Idle,
+            "no receive follows the abort"
+        );
+        assert!(
+            el.executor
+                .take_recv_error(conn_index, generation)
+                .is_none(),
+            "the send's error is not recorded over the abort"
+        );
+    }
+
+    /// A connection whose read half has finished has nothing queued to read:
+    /// the send's error ends it at once.
+    #[test]
+    fn a_send_error_after_the_peer_fin_aborts_at_once() {
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, _client) = attach_backend_conn(&mut el.driver);
+        let generation = el.driver.connections.generation(conn_index);
+        el.driver
+            .connections
+            .get_mut(conn_index)
+            .unwrap()
+            .note_eof(false);
+
+        el.fail_connection_on_send_error(conn_index, io::Error::from_raw_os_error(libc::EPIPE));
+
+        assert_eq!(
+            el.driver.backend_conns[conn_index as usize].arm,
+            RecvArm::Idle,
+            "nothing is armed"
+        );
+        assert!(!el.driver.abort_drain_pending(conn_index));
+        let err = el
+            .executor
+            .take_recv_error(conn_index, generation)
+            .expect("the reader is handed the send's error");
+        assert_eq!(err.raw_os_error(), Some(libc::EPIPE));
+    }
+
+    /// A send error after a requested close is not a failure of the
+    /// connection: the read half stays as the requested close left it, and no
+    /// error is recorded for the reader.
+    #[test]
+    fn a_send_error_after_a_requested_close_does_not_mark_the_read_as_an_error() {
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, _client) = attach_backend_conn(&mut el.driver);
+        let generation = el.driver.connections.generation(conn_index);
+        el.driver.close_connection(conn_index);
+
+        el.fail_connection_on_send_error(conn_index, io::Error::from_raw_os_error(libc::ECANCELED));
+
+        let cs = el
+            .driver
+            .connections
+            .get(conn_index)
+            .expect("the slot stays occupied until the close finalizes");
+        assert_eq!(
+            cs.read,
+            ReadHalf::Open,
+            "a requested close is not a read failure"
+        );
+        assert!(!el.driver.abort_drain_pending(conn_index));
+        assert!(
+            el.executor
+                .take_recv_error(conn_index, generation)
+                .is_none(),
+            "nothing is recorded for the reader"
+        );
+    }
+
+    /// An idle plaintext connection with a `Hangup` in flight cancels it on a
+    /// send error, drains queued bytes without waiting, and delivers the send
+    /// error afterwards.
+    #[test]
+    fn a_send_error_cancels_the_hangup_in_flight_and_drains_bytes() {
+        use std::io::Write;
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, mut client) = attach_backend_conn(&mut el.driver);
+        let generation = el.driver.connections.generation(conn_index);
+        el.driver.queue_recv_idle(conn_index);
+        el.driver.arm_hangups();
+        assert_eq!(
+            el.driver.backend_conns[conn_index as usize].arm,
+            RecvArm::Hangup
+        );
+        client.write_all(b"ping").expect("client write");
+        wait_for_bytes(&el, conn_index, 4);
+
+        el.fail_connection_on_send_error(
+            conn_index,
+            io::Error::from_raw_os_error(libc::ECONNRESET),
+        );
+        assert_abort_draining(&mut el, conn_index);
+
+        pump_until(&mut el, |el| !el.driver.abort_drain_pending(conn_index));
+
+        assert_eq!(el.driver.accumulators.data(conn_index), b"ping");
+        let err = el
+            .executor
+            .take_recv_error(conn_index, generation)
+            .expect("the reader is handed the send's error");
+        assert_eq!(err.raw_os_error(), Some(libc::ECONNRESET));
+    }
+
+    /// A plaintext receive error while unread bytes remain in the accumulator
+    /// ends the read half with the error without closing the connection, so
+    /// the reader sees the buffered bytes first and then the error.
+    #[test]
+    fn a_plaintext_recv_error_preserves_unread_buffered_bytes() {
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, _client) = attach_backend_conn(&mut el.driver);
+        let generation = el.driver.connections.generation(conn_index);
+        assert!(el.driver.accumulators.append(conn_index, b"buffered"));
+
+        el.fail_read(conn_index, libc::ECONNRESET);
+
+        let cs = el
+            .driver
+            .connections
+            .get(conn_index)
+            .expect("connection stays open while bytes remain buffered");
+        assert_eq!(cs.read, ReadHalf::Error);
+        assert!(!cs.close_requested());
+        assert!(!el.driver.pending_closes.contains(&conn_index));
+        assert_eq!(el.driver.accumulators.data(conn_index), b"buffered");
+        let err = el
+            .executor
+            .take_recv_error(conn_index, generation)
+            .expect("the reader is handed the receive error");
+        assert_eq!(err.raw_os_error(), Some(libc::ECONNRESET));
     }
 }

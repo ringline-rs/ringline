@@ -972,7 +972,8 @@ impl<S: Ring2Sys> CompletionBackend for RingkernBackend<S> {
                     Some(index) => self.cancel_op(index, user_data, slot, Kind::Cancel),
                 }
             }
-            Op::SendZc { .. }
+            Op::RecvDontWait { .. }
+            | Op::SendZc { .. }
             | Op::OpenAt { .. }
             | Op::Statx { .. }
             | Op::RenameAt { .. }
