@@ -282,9 +282,10 @@ struct Args {
     /// - `copy`: `with_data` + `send`, which copies the received bytes
     ///   into a send, with the `SendCompletion` dropped.
     /// - `forward`: `with_data` + `forward_recv_buf` — the ordinary
-    ///   parse-then-forward loop a protocol server would write. On io_uring
-    ///   it sends the accumulator under a guard (zero-copy at or above
-    ///   `send_zc_threshold`); on mio it copies.
+    ///   parse-then-forward loop a protocol server would write. On io_uring,
+    ///   and on mio in a `ringline_uring_backend` build, it sends the
+    ///   accumulator under a guard (zero-copy at or above
+    ///   `send_zc_threshold`); on mio otherwise it copies.
     #[arg(long, value_enum)]
     echo_mode: Option<EchoMode>,
 

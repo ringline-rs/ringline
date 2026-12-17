@@ -1435,10 +1435,11 @@ impl ConfigBuilder {
     /// reading.
     ///
     /// On mio it is the sends queued on the sink of a
-    /// [`forward_to_conn`](crate::RecvHalf::forward_to_conn). On io_uring it is
-    /// the send slab entries held by a connection that sends its own receive
-    /// buffers with [`forward_recv_buf`](crate::SendHalf::forward_recv_buf),
-    /// and it applies once the slab is over half used. The source's TCP
+    /// [`forward_to_conn`](crate::RecvHalf::forward_to_conn). On io_uring, and
+    /// on mio in a `--cfg ringline_uring_backend` build, it is the send slab
+    /// entries held by a connection that sends its own receive buffers with
+    /// [`forward_recv_buf`](crate::SendHalf::forward_recv_buf), and that cap
+    /// applies once the slab is over half used. The source's TCP
     /// receive window then closes, and it reads again once that no longer
     /// holds. Must be `>= 1`.
     ///

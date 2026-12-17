@@ -189,9 +189,9 @@ requests and reads slowly can hold all of it, and every other client on that
 worker then waits for that client's reads.
 
 So every resource a worker shares between its connections must keep a count per
-connection and have a limit per connection. On io_uring, `forward_hold_cap` and
-`zero_copy_hold_cap` limit send slab entries per connection once the slab is
-more than half used. A limit that applies only above an occupancy is acceptable
+connection and have a limit per connection. On io_uring, and on mio in a
+`ringline_uring_backend` build, `forward_hold_cap` and `zero_copy_hold_cap`
+limit send slab entries per connection once the slab is more than half used. A limit that applies only above an occupancy is acceptable
 when measurement shows that an unconditional one costs healthy connections too
 much, or can deadlock against a peer that writes a batch before it reads; the
 count is kept either way.

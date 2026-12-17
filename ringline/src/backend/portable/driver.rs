@@ -56,8 +56,12 @@ pub(crate) const UD_DISK: u8 = 10;
 /// See [`UD_RECV`]: the `Close` of a file registered with the backend, or
 /// of a UDP socket at exit. Nothing waits on it.
 pub(crate) const UD_FILE_CLOSE: u8 = 11;
-/// See [`UD_RECV`]: a `Cancel` of a [`UD_DISK`] operation
-/// (`Driver::cancel_backend_disk`). Nothing waits on it.
+/// See [`UD_RECV`]: a `Cancel` of a [`UD_DISK`] or `UD_NVME` operation
+/// (`Driver::cancel_backend_disk`, and at exit
+/// `Driver::drain_backend_disk_at_exit`), of a process exit wait's poll
+/// (`Driver::cancel_pidfd_poll`), or of the `Recv` or `Hangup` a failed
+/// send's connection has in flight (`Driver::begin_abort_drain`). Nothing
+/// waits on it.
 pub(crate) const UD_CANCEL: u8 = 12;
 /// See [`UD_RECV`]: the receive a TLS connection's close discards
 /// (`CloseDrain`). The connection index and payload are the closed
@@ -1065,6 +1069,37 @@ pub(crate) struct Driver {
     /// `Config::zero_copy_hold_cap`, for zero-copy sends on `UringBackend`.
     #[cfg(uring_engine_only)]
     pub(crate) zero_copy_hold_cap: usize,
+    /// Bytes already detached from the accumulator by a zero-copy
+    /// `forward_recv_buf` during the current `with_data`, `with_data_result`
+    /// or `try_with_data` closure. The delivery path subtracts this from what
+    /// the closure reports consuming, because the forward already removed
+    /// those bytes, and clears it (`DriverIo::take_forward_zc_consumed`).
+    /// Only a forward made inside the connection's own reader closure sets
+    /// it, so it is zero outside one, unless that closure unwound.
+    /// `finish_close` clears it with the slot.
+    #[cfg(uring_engine_only)]
+    pub(crate) forward_zc_consumed: Vec<u32>,
+    /// Per-connection: the bytes the last whole-accumulator
+    /// `forward_recv_buf` detached. The slice the reader closure was given
+    /// points into them, and a forward that is copied (below
+    /// `send_zc_threshold`, or encrypted on TLS) drops its guard before the
+    /// closure returns. This handle keeps them allocated until a delivery
+    /// path reads a non-zero `forward_zc_consumed` after the closure returns,
+    /// or until `finish_close` releases the slot.
+    #[cfg(uring_engine_only)]
+    pub(crate) forward_zc_held: Vec<Option<bytes::Bytes>>,
+    /// Per-connection: a `forward_recv_buf` of the whole accumulator has
+    /// queued a send, so `forward_recv_over_cap` can hold its receive.
+    #[cfg(uring_engine_only)]
+    pub(crate) forwards_recv_buf: Vec<bool>,
+    /// Per-connection: `arm_recv` found `forward_recv_over_cap` true and
+    /// armed no `Recv`, so the peer's window closes.
+    #[cfg(uring_engine_only)]
+    pub(crate) forward_recv_held: Vec<bool>,
+    /// The connections with `forward_recv_held` set, rechecked each loop
+    /// iteration (`resume_forward_recvs`).
+    #[cfg(uring_engine_only)]
+    pub(crate) forward_recv_held_conns: Vec<u32>,
     /// `Config::tls_send_zc_threshold`, for coalesced TLS zero-copy runs on
     /// `UringBackend`; 0 when off.
     #[cfg(uring_engine_only)]
@@ -1215,8 +1250,10 @@ pub(crate) struct Driver {
     /// Per connection index: is a [`SendHalf`](crate::SendHalf) currently out?
     /// The write-side twin of `recv_half_taken`; see the io_uring driver.
     pub(crate) send_half_taken: Vec<bool>,
-    /// Queued sends allowed on a sink before its source stops reading
-    /// (`Config::forward_hold_cap`).
+    /// Queued sends allowed on a sink before its source stops reading, and,
+    /// on `UringBackend`, the send slab entries at which a connection that
+    /// used `forward_recv_buf` stops receiving while the slab is over half
+    /// used (`Config::forward_hold_cap`).
     pub(crate) forward_hold_cap: usize,
     /// Results of bounded (`send_backpressured`) sends, in completion order
     /// and keyed by the id the submitting future holds. Not per-connection:
@@ -2470,6 +2507,16 @@ impl Driver {
             #[cfg(uring_engine_only)]
             zero_copy_hold_cap: config.zero_copy_hold_cap,
             #[cfg(uring_engine_only)]
+            forward_zc_consumed: vec![0; config.max_connections as usize],
+            #[cfg(uring_engine_only)]
+            forward_zc_held: vec![None; config.max_connections as usize],
+            #[cfg(uring_engine_only)]
+            forwards_recv_buf: vec![false; config.max_connections as usize],
+            #[cfg(uring_engine_only)]
+            forward_recv_held: vec![false; config.max_connections as usize],
+            #[cfg(uring_engine_only)]
+            forward_recv_held_conns: Vec::new(),
+            #[cfg(uring_engine_only)]
             tls_send_zc_threshold: config.tls_send_zc_threshold,
             #[cfg(uring_engine_only)]
             tls_zc_fixed_buf,
@@ -2844,7 +2891,9 @@ impl Driver {
 
     /// Arm a `Recv` on `conn_index` into its accumulator's buffer, if it is
     /// a backend connection that is open, still receiving and has nothing
-    /// armed, and no forward from it is held at `forward_hold_cap`. `need`
+    /// armed, and no forward from it is held at `forward_hold_cap`
+    /// (`forward_to_conn`'s sink, or on `UringBackend` its own
+    /// `forward_recv_buf` sends: `forward_recv_over_cap`). `need`
     /// is the parser's `NeedAtLeast` value, if it returned one: the buffer
     /// is grown to hold the rest of the message when it is at least
     /// `recv_direct_region` (`AccumulatorTable::detach_for_recv`). With a
@@ -2868,6 +2917,18 @@ impl Driver {
             return None;
         }
         let generation = cs.generation;
+        // A connection whose `forward_recv_buf` sends to a peer that does not
+        // read hold `forward_hold_cap` send slab entries receives no more, so
+        // the peer's window closes. `resume_forward_recvs` arms the receive
+        // when that changes.
+        #[cfg(uring_engine_only)]
+        if self.forwards_recv_buf[idx] && self.forward_recv_over_cap(conn_index) {
+            if !self.forward_recv_held[idx] {
+                self.forward_recv_held[idx] = true;
+                self.forward_recv_held_conns.push(conn_index);
+            }
+            return None;
+        }
         // A sink at `forward_hold_cap` holds its source: the bytes stay in
         // the socket and the peer's window closes. `drain_forward_resumes`
         // arms the receive once the sink drains.
@@ -3562,6 +3623,13 @@ impl Driver {
         }
         self.connect_retries.retain(|r| r.conn_index != conn_index);
         self.accumulators.release(conn_index);
+        #[cfg(uring_engine_only)]
+        {
+            self.forward_zc_consumed[idx] = 0;
+            self.forward_zc_held[idx] = None;
+            self.forwards_recv_buf[idx] = false;
+            self.forward_recv_held[idx] = false;
+        }
         self.arrival[idx].release();
 
         self.send_queues[idx].queue.clear();
@@ -3962,6 +4030,19 @@ impl Driver {
             return Some(Ok(forwarded));
         }
         None
+    }
+
+    /// Whether a connection that forwards its receive buffers should stop
+    /// receiving: it holds `forward_hold_cap` send slab entries, and the slab
+    /// is over half used. A connection alone on the worker can queue as much
+    /// as half the slab, because a peer that writes a large batch before
+    /// reading is not stuck, and holding it would stall both sides for good.
+    /// The same rule as the io_uring driver's.
+    #[cfg(uring_engine_only)]
+    pub(crate) fn forward_recv_over_cap(&self, conn_index: u32) -> bool {
+        let generation = self.connections.generation(conn_index);
+        self.send_slab.over_half_used()
+            && self.send_slab.held_by(conn_index, generation) >= self.forward_hold_cap
     }
 
     /// Whether the entries the sink holds, queued and in flight (settled

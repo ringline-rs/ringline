@@ -1,0 +1,175 @@
+# The zero-copy `forward_recv_buf` and its `forward_hold_cap` on the portable
+# driver in a `--cfg ringline_uring_backend` build: lint, docs, doctests and
+# the Hermit checks of `ci.yml`, then the three mutations.
+#
+# On one VM, applies `change.patch` (an artifact: `git diff <ref>..HEAD`) to
+# `ref` and commits it, so restoring a mutated file restores the change. Then:
+#
+# - `stage=lint`: `cargo fmt --check`; clippy with `-D warnings` on the
+#   io_uring default, `force-mio`, `tls-buffered`, the stub engine and the
+#   portable driver on io_uring (each with and without `ringline-bench`, as CI);
+#   `cargo doc` with `-D warnings` on the default, `--all-features` and the
+#   portable build; doctests on the default and portable builds; and `cargo
+#   check` of the four Hermit configurations in `ci.yml`, on its pinned
+#   nightly.
+# - `stage=hermit`: only those four Hermit checks.
+# - `stage=mutate`: in the portable build, the `forward_recv_buf` tests of
+#   `segment_backpressure` and the `after_forward` tests of `reader_bounds`,
+#   first as committed (they pass), then with `ZERO_COPY_FORWARD` set to
+#   `false` (the forward copies), then with the `forward_recv_over_cap` hold in
+#   `Driver::arm_recv` disabled. Then the `forward_recv_buf_zero_copy` unit
+#   tests, as committed and with `resume_forward_recvs` arming only for a
+#   parked read. Each mutated run should fail.
+#
+# Read the `CHECK name rc=` lines in run.log: every one is 0, except the
+# `MUTANT` lines, which are non-zero when the tests catch the mutation.
+#
+#   systemslab submit experiments/forward-recv-buf-portable-verify.toml \
+#     --context "$CTX" -p stage=lint -p ref=<ref> -p patch_artifact=<id>
+
+name = "forward_recv_buf portable {stage} on {image}"
+
+[params]
+image = "debian-13-6.12"
+stage = "lint"
+ref = "997ce78c"
+repo = "https://github.com/ringline-rs/ringline"
+patch_artifact = "set-me"
+host_tag = "validation"
+shape = "z4.c"
+
+[[jobs]]
+name = "vm"
+tags = ["{host_tag}"]
+
+[[jobs.steps]]
+uses = "anvil-vm"
+
+[jobs.steps.with]
+shape = "{shape}"
+image = "{image}"
+slots = 1
+memory_gib = 16
+ports = 0
+gpu = false
+boot_timeout = 600
+payload_timeout = 7000
+upload = true
+inputs = [
+  { artifact = "{patch_artifact}", name = "change.patch", dest = "/home/anvil" },
+]
+artifacts = ["/home/anvil/run.log"]
+payload = '''
+set -o pipefail
+echo 1 > /home/anvil/status
+(
+  cat /etc/anvil-instance.json 2>/dev/null; echo
+  uname -r; nproc
+  if ! command -v cc >/dev/null || ! command -v git >/dev/null || ! command -v clang >/dev/null; then
+    sudo apt-get update -qq
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential git curl clang >/dev/null
+  fi
+  if ! command -v cargo >/dev/null; then
+    curl -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal
+  fi
+  . "$HOME/.cargo/env"
+  rustup component add clippy rustfmt >/dev/null 2>&1
+  rustc -V
+  mkdir -p "$HOME/.cargo/bin"
+  curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C "$HOME/.cargo/bin" || exit 1
+  sudo prlimit --pid $BASHPID --memlock=unlimited:unlimited --nofile=65536:65536 || exit 1
+  export CARGO_TARGET_DIR="$HOME/target"
+  git clone -q {repo} "$HOME/src" || exit 1
+  cd "$HOME/src" && git checkout -q {ref} || exit 1
+  git log --oneline -1
+  sha256sum /home/anvil/change.patch
+  git apply /home/anvil/change.patch || exit 1
+  git -c user.name=verify -c user.email=verify@localhost commit -qam change || exit 1
+  git log --oneline -1
+  check() { local name=$1; shift; "$@"; echo "CHECK $name rc=$?"; }
+  P="--cfg ringline_uring_backend"
+  hermit_checks() {
+    rustup toolchain install nightly-2026-11-12 --profile minimal || return 1
+    rustup component add rust-src --toolchain nightly-2026-11-12 || return 1
+    n=$(grep -c '^name = "linkme-impl"$' Cargo.lock)
+    v=$(awk '/^name = "linkme-impl"$/ {f=1; next} f && /^version/ {gsub(/"/, "", $3); print $3; exit}' Cargo.lock)
+    sum=$(awk '/^name = "linkme-impl"$/ {f=1; next} f && /^checksum/ {gsub(/"/, "", $3); print $3; exit}' Cargo.lock)
+    echo "linkme-impl count=$n version=$v"
+    crate="$HOME/linkme-impl-$v.crate"
+    curl -sSfL -o "$crate" "https://static.crates.io/crates/linkme-impl/linkme-impl-$v.crate"
+    echo "$sum  $crate" | sha256sum -c - || return 1
+    tar -xzf "$crate" -C "$HOME"
+    f="$HOME/linkme-impl-$v/src/declaration.rs"
+    sed -i -e 's/target_os = "linux",/target_os = "linux", target_os = "hermit",/g' \
+           -e 's/target_os = "linux")/target_os = "linux", target_os = "hermit")/g' "$f"
+    L="$HOME/linkme-impl-$v"
+    export CC_x86_64_unknown_hermit=clang
+    export CFLAGS_x86_64_unknown_hermit="-nostdlibinc -DRING_CORE_NOSTDLIBINC=1 -ffreestanding"
+    for feat in "" ringkern ringkern-backend ringkern-backend,contract-suite; do
+      fl=""; [ -n "$feat" ] && fl="--features $feat"
+      check "hermit[$feat]" cargo +nightly-2026-11-12 check -p ringline --target x86_64-unknown-hermit \
+        -Zbuild-std=std,panic_abort $fl --config "patch.crates-io.linkme-impl.path='$L'"
+    done
+    git checkout -q -- Cargo.lock
+  }
+  case "{stage}" in
+  lint)
+    check fmt cargo fmt --all --check
+    check clippy-uring cargo clippy --locked --all-targets -- -D warnings
+    check clippy-uring-ws cargo clippy --locked --workspace --exclude ringline-bench --all-targets -- -D warnings
+    check clippy-mio cargo clippy --locked --all-targets --features force-mio -- -D warnings
+    check clippy-mio-ws cargo clippy --locked --workspace --exclude ringline-bench --all-targets --features force-mio -- -D warnings
+    check clippy-tls-buffered cargo clippy --locked --all-targets --features tls-buffered -- -D warnings
+    check clippy-stub env RINGLINE_STUB_ENGINE=1 cargo clippy --locked -p ringline --all-targets -- -D warnings
+    check clippy-portable env RUSTFLAGS="$P" cargo clippy --locked --all-targets -- -D warnings
+    check clippy-portable-ws env RUSTFLAGS="$P" cargo clippy --locked --workspace --exclude ringline-bench --all-targets -- -D warnings
+    check doc env RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps
+    check doc-ws env RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --workspace --exclude ringline-bench
+    check doc-all-features env RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --all-features
+    check doc-portable env RUSTFLAGS="$P" RUSTDOCFLAGS="-D warnings $P" cargo doc --locked --no-deps
+    check doctest cargo test --locked --workspace --doc
+    check doctest-portable env RUSTFLAGS="$P" RUSTDOCFLAGS="$P" cargo test --locked --workspace --doc
+    hermit_checks || echo "CHECK hermit-setup rc=1"
+    ;;
+  hermit)
+    hermit_checks || echo "CHECK hermit-setup rc=1"
+    ;;
+  mutate)
+    export RUSTFLAGS="$P"
+    run_sel() {
+      cargo nextest run --locked --no-fail-fast -p ringline --test segment_backpressure \
+        --test reader_bounds -E 'test(/forward_recv_buf/) | test(/after_a_forward/)'
+    }
+    cargo build --locked -q -p ringline-bench --bin bench-server || exit 1
+    echo "backend=$("$CARGO_TARGET_DIR/debug/bench-server" --print-backend)"
+    check baseline run_sel
+    f=ringline/src/backend/portable/conn_io.rs
+    sed -i 's/const ZERO_COPY_FORWARD: bool = cfg!(uring_engine_only);/const ZERO_COPY_FORWARD: bool = false;/' $f
+    git diff --stat
+    run_sel; echo "MUTANT copy-forward rc=$?"
+    git checkout -q -- $f
+    f=ringline/src/backend/portable/driver.rs
+    sed -i 's/if self.forwards_recv_buf\[idx\] && self.forward_recv_over_cap(conn_index) {/if false \&\& self.forwards_recv_buf[idx] \&\& self.forward_recv_over_cap(conn_index) {/' $f
+    git diff --stat
+    run_sel; echo "MUTANT no-hold-cap rc=$?"
+    git checkout -q -- $f
+    run_unit() {
+      cargo nextest run --locked --no-fail-fast -p ringline --lib -E 'test(/forward_recv_buf_zero_copy/)'
+    }
+    check unit run_unit
+    f=ringline/src/backend/portable/event_loop.rs
+    sed -i -e 's/|| self.driver.forward_conn\[ci\].is_some()$/|| false/' \
+           -e '/fn resume_forward_recvs/,/^    }$/ s/|| self.driver.tls_rearms(conn_index)$/|| false/' \
+           -e '/fn resume_forward_recvs/,/^    }$/ s/self.driver.queue_recv_idle(conn_index);/();/' $f
+    git diff
+    run_unit; echo "MUTANT resume-reader-only rc=$?"
+    git checkout -q -- $f
+    git status --short
+    check restored run_sel
+    ;;
+  *) echo "BAD STAGE"; exit 1 ;;
+  esac
+  echo 0 > /home/anvil/status
+) 2>&1 | tee /home/anvil/run.log
+exit "$(cat /home/anvil/status)"
+'''
