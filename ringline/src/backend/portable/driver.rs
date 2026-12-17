@@ -726,7 +726,9 @@ pub(crate) fn sends_outstanding(queue: &VecDeque<PendingSend>, conn: &BackendCon
 /// `UringBackend`, and, at exit, its `Close`. A file registered with the
 /// backend has its `Read`s and `Write`s, bounded by its subsystem's
 /// `max_commands_in_flight`, and its `Close`; a closed file's operations can
-/// still be in flight while its slot holds the next file.
+/// still be in flight while its slot holds the next file. On `UringBackend`,
+/// NVMe passthrough adds `max_devices` descriptors and closes plus
+/// `2 * max_commands_in_flight` slots for in-flight commands and cancels.
 fn backend_limits(config: &Config) -> Limits {
     let max_connections = config.max_connections as usize;
     let drain_cap = crate::backend::close_drain_cap(config.max_connections);

@@ -12,11 +12,12 @@
 //!   check (default `2048`). Original bytes are always written back before any
 //!   assertion fails.
 //! - `RINGLINE_NVME_TEST_BLOCK_DEV`: corresponding block device (defaults to
-//!   `/dev/nvme<suffix>` when `RINGLINE_NVME_TEST_DEV` is `/dev/ng<suffix>`).
-//!   When present and readable with `O_DIRECT`, read/write results are
-//!   cross-checked against `pread(2)` on the block device at the target LBA so
-//!   even a symmetric LBA shift in both `nvme_read` and `nvme_write` fails the
-//!   test.
+//!   `/dev/nvme<suffix>` when `RINGLINE_NVME_TEST_DEV` is `/dev/ng<suffix>`
+//!   and that path can be opened with `O_RDONLY | O_DIRECT`; set to `""` to
+//!   disable the cross-check). When set or auto-detected, read/write results
+//!   are cross-checked against `pread(2)` on the block device at the target
+//!   LBA so even a symmetric LBA shift in both `nvme_read` and `nvme_write`
+//!   fails the test.
 
 mod common;
 
@@ -82,6 +83,25 @@ mod hardware {
         block_dev: Option<String>,
     }
 
+    fn can_open_direct(path: &str) -> bool {
+        let Ok(c_path) = std::ffi::CString::new(path) else {
+            return false;
+        };
+        // SAFETY: valid NUL-terminated path.
+        let fd = unsafe {
+            libc::open(
+                c_path.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECT | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return false;
+        }
+        // SAFETY: `fd` is a fresh open descriptor owned exclusively here.
+        unsafe { libc::close(fd) };
+        true
+    }
+
     fn read_env() -> Option<EnvConfig> {
         let dev = std::env::var("RINGLINE_NVME_TEST_DEV").ok()?;
         if dev.is_empty() {
@@ -95,14 +115,14 @@ mod hardware {
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(2048);
-        let block_dev = std::env::var("RINGLINE_NVME_TEST_BLOCK_DEV")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                dev.strip_prefix("/dev/ng")
-                    .map(|suffix| format!("/dev/nvme{suffix}"))
-            })
-            .filter(|p| std::path::Path::new(p).exists());
+        let block_dev = match std::env::var("RINGLINE_NVME_TEST_BLOCK_DEV") {
+            Ok(s) if s.is_empty() => None,
+            Ok(s) => Some(s),
+            Err(_) => dev
+                .strip_prefix("/dev/ng")
+                .map(|suffix| format!("/dev/nvme{suffix}"))
+                .filter(|p| can_open_direct(p)),
+        };
         Some(EnvConfig {
             dev,
             nsid,

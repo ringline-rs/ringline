@@ -6057,8 +6057,10 @@ impl Drop for DiskIoFuture {
 /// `ringline_uring_backend`) and Ringkern.
 ///
 /// The handle is invalid at once, and a command already submitted finishes on
-/// this device. The device's fixed-file slot is closed with `IORING_OP_CLOSE`
-/// once no command on it is in flight, and its slot in the device table is
+/// this device. The device's descriptor and fixed-file slot are closed once no
+/// command on it is in flight (via `IORING_OP_CLOSE` on the io_uring driver,
+/// or synchronously by `UringBackend` when the last in-flight command finishes
+/// in a `ringline_uring_backend` build), and its slot in the device table is
 /// free when that close completes, so until then an open can fail because the
 /// device table is full.
 ///
