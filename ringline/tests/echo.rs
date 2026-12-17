@@ -463,7 +463,7 @@ fn async_echo_with_deferred_recv_arm() {
 /// COOP_TASKRUN and DEFER_TASKRUN with SQPOLL, so setup sets neither under
 /// SQPOLL (#630).
 #[test]
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 fn async_echo_under_sqpoll() {
     let config = test_config_builder().sqpoll(true).build().expect("config");
     let (shutdown, handles) = RinglineBuilder::new(config)
@@ -490,7 +490,7 @@ fn async_echo_under_sqpoll() {
 /// thread to free entries instead of failing the push and closing the
 /// connection (#630): 128 connections echo through a 4-entry SQ.
 #[test]
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 fn sqpoll_burst_larger_than_the_sq() {
     let config = test_config_builder()
         .sqpoll(true)
@@ -4874,11 +4874,11 @@ fn multi_slot_send_retry_after_pool_pressure_delivers_exactly_once() {
 
 // ── Scatter-gather send_parts test ──────────────────────────────────
 
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 /// Handler that uses send_parts with multiple copy segments.
 struct SendPartsHandler;
 
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 impl AsyncEventHandler for SendPartsHandler {
     fn on_accept(&self, mut conn: Connection) -> impl Future<Output = ()> + 'static {
         async move {
@@ -4910,7 +4910,7 @@ impl AsyncEventHandler for SendPartsHandler {
     }
 }
 
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 #[test]
 fn async_send_parts_scatter_gather() {
     let (shutdown, handles) = RinglineBuilder::new(test_config())

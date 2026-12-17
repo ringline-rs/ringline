@@ -953,12 +953,12 @@ fn server_close_sends_close_notify<H: AsyncEventHandler>() {
 
 /// Read one byte, queue an 8 MiB reply, and return: the runtime closes the
 /// connection gracefully while the reply is still draining.
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 struct TlsBigReplyThenReturn;
 
 const BIG_REPLY: usize = 8 << 20;
 
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 impl AsyncEventHandler for TlsBigReplyThenReturn {
     #[allow(clippy::manual_async_fn)]
     fn on_accept(&self, mut conn: Connection) -> impl Future<Output = ()> + 'static {
@@ -990,7 +990,7 @@ impl AsyncEventHandler for TlsBigReplyThenReturn {
 /// A graceful close of a slow reader delivers the whole reply and then the
 /// close_notify. `graceful_close_arms_no_close_notify_deadline` checks that no
 /// deadline bounds the drain.
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 #[test]
 fn a_slow_reader_gets_the_whole_reply_before_close_notify() {
     use std::os::fd::AsRawFd;
@@ -1731,10 +1731,10 @@ fn a_tls_forward_to_conn_source_with_a_stuck_sink_stops_its_peer() {
 // ── A TLS connection's receive follows its reads ───────────────────────
 
 /// Reads the client's first byte, acks it, then never reads again.
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 struct TlsIdleReader;
 
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 impl AsyncEventHandler for TlsIdleReader {
     #[allow(clippy::manual_async_fn)]
     fn on_accept(&self, mut conn: Connection) -> impl Future<Output = ()> + 'static {
@@ -1765,9 +1765,8 @@ impl AsyncEventHandler for TlsIdleReader {
 
 /// A TLS connection whose task does not read stops receiving, so its peer's
 /// writes stall instead of filling the accumulator up to
-/// `recv_accumulator_max`. io_uring only: mio receives on a TLS connection
-/// whether or not the task reads (`complete_hangup`).
-#[cfg(has_io_uring)]
+/// `recv_accumulator_max`.
+#[cfg(any(has_io_uring, uring_engine_only))]
 #[test]
 fn a_tls_reader_that_does_not_read_stops_its_peer() {
     let _guard = TEST_SERIALIZE.lock().unwrap_or_else(|e| e.into_inner());

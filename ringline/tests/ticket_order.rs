@@ -23,7 +23,7 @@ const SLOTS: u16 = 8;
 
 /// Larger than the loopback socket buffers hold, and small enough to fit
 /// under an 8 MiB `RLIMIT_MEMLOCK`.
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 const GUARD_LEN: usize = 4 << 20;
 
 /// The bytes of the fill, of the bounded sends and of the sends made after.
@@ -33,10 +33,10 @@ const WAITING: u8 = 4;
 const PLAIN: u8 = 9;
 const TAIL: &[u8] = b"tail";
 
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 struct VecGuard(Vec<u8>);
 
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 impl ringline::SendGuard for VecGuard {
     fn as_bytes(&self) -> &[u8] {
         &self.0
@@ -46,8 +46,9 @@ impl ringline::SendGuard for VecGuard {
     }
 }
 
-/// On io_uring: a zero-copy send the peer will not take in full.
-#[cfg(has_io_uring)]
+/// On io_uring (including `ringline_uring_backend`): a zero-copy send the peer
+/// will not take in full.
+#[cfg(any(has_io_uring, uring_engine_only))]
 fn fill(conn: &mut Connection) {
     let guard = ringline::GuardBox::new(VecGuard(vec![FILL; GUARD_LEN]));
     conn.send_parts()
@@ -55,9 +56,9 @@ fn fill(conn: &mut Connection) {
         .expect("guard send accepted");
 }
 
-/// On mio: 16 MiB of plain sends, which take no send-pool slot. macOS grows
-/// loopback socket buffers to 4 MiB a side.
-#[cfg(not(has_io_uring))]
+/// On `MioBackend`: 16 MiB of plain sends, which take no send-pool slot. macOS
+/// grows loopback socket buffers to 4 MiB a side.
+#[cfg(not(any(has_io_uring, uring_engine_only)))]
 fn fill(conn: &mut Connection) {
     for _ in 0..256 {
         conn.send(&[FILL; 1 << 16]).expect("queued");

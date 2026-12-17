@@ -8,7 +8,7 @@
 //! time. When the kernel refuses an SQ CPU, ring setup sets the ring up again
 //! without it to name the cause, and that ring has an SQ thread, so those
 //! tests are in `sqpoll_cpu_refused.rs` (#941).
-#![cfg(has_io_uring)]
+#![cfg(any(has_io_uring, uring_engine_only))]
 
 use std::collections::HashMap;
 use std::future::Future;
