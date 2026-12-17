@@ -9908,7 +9908,7 @@ mod tests {
         }
 
         /// A view of the accumulator's bytes that does not borrow the loop.
-        fn view(el: &AsyncEventLoop<NoopHandler>, conn_index: u32) -> &'static [u8] {
+        fn view(el: &mut AsyncEventLoop<NoopHandler>, conn_index: u32) -> &'static [u8] {
             let data = el.driver.accumulators.data(conn_index);
             // SAFETY: each caller leaves the accumulator alone until the call
             // that takes the view returns, except for the forward under test,
@@ -9960,7 +9960,7 @@ mod tests {
             let generation = el.driver.connections.generation(conn_index);
             let stale = ConnCtx::new(conn_index, generation.wrapping_add(1));
             assert!(el.driver.accumulators.append(conn_index, b"buffered bytes"));
-            let view = view(&el, conn_index);
+            let view = view(&mut el, conn_index);
             let len = view.len();
 
             let err = in_poll(&mut el, || {
@@ -9999,7 +9999,7 @@ mod tests {
             el.driver.send_queues[conn_index as usize].aborted = true;
 
             assert!(el.driver.accumulators.append(conn_index, b"buffered bytes"));
-            let view = view(&el, conn_index);
+            let view = view(&mut el, conn_index);
             let err = in_poll(&mut el, || {
                 as_reader_callback(conn_index, || current.forward_recv_buf(view).map(drop))
             })
@@ -10026,7 +10026,7 @@ mod tests {
             let mut refused = None;
             for attempt in 0..64 {
                 assert!(el.driver.accumulators.append(conn_index, &message));
-                let view = view(&el, conn_index);
+                let view = view(&mut el, conn_index);
                 if let Err(e) = in_poll(&mut el, || {
                     as_reader_callback(conn_index, || current.forward_recv_buf(view).map(drop))
                 }) {
@@ -10211,7 +10211,7 @@ mod tests {
             assert_eq!(new_index, conn_index, "the test needs the slot reused");
 
             assert!(el.driver.accumulators.append(conn_index, b"new occupant"));
-            let view = view(&el, conn_index);
+            let view = view(&mut el, conn_index);
             let err = in_poll(&mut el, || {
                 as_reader_callback(conn_index, || old.forward_recv_buf(view))
             })
@@ -10235,7 +10235,7 @@ mod tests {
             el.executor
                 .enqueue_send_capacity(conn_index, conn.generation, 1, task_id);
             assert!(el.driver.accumulators.append(conn_index, b"message"));
-            let view = view(&el, conn_index);
+            let view = view(&mut el, conn_index);
             let refused = in_poll(&mut el, || {
                 as_reader_callback(conn_index, || conn.forward_recv_buf(view).map(drop))
             });
@@ -10262,7 +10262,7 @@ mod tests {
             // Five of eight entries: over half used, and over the cap of 2.
             for _ in 0..5 {
                 assert!(el.driver.accumulators.append(conn_index, &message));
-                let view = view(&el, conn_index);
+                let view = view(&mut el, conn_index);
                 in_poll(&mut el, || {
                     current.try_with_data(|d| {
                         assert_eq!(d.len(), view.len());
