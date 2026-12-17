@@ -8,7 +8,7 @@
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
-image=${NGINX_IMAGE:-nginx:1.28.0}
+image=${NGINX_IMAGE:-public.ecr.aws/docker/library/nginx:1.28.0}
 dir=$(mktemp -d)
 name=${NGINX_CONTAINER:-ringline-nginx}
 
@@ -21,6 +21,13 @@ head -c $((1 << 20)) /dev/zero | tr '\0' 'x' > "$dir/large"
 chmod 644 "$dir/key.pem" "$dir/cert.pem" "$dir/large"
 
 docker rm -f "$name" >/dev/null 2>&1 || true
+# `docker run` pulls once. Retry here, as Actions does for service containers.
+if ! docker image inspect "$image" >/dev/null 2>&1; then
+    for delay in 5 15 0; do
+        docker pull "$image" >&2 && break
+        sleep "$delay"
+    done
+fi
 docker run -d --name "$name" \
     -p 8443:8443/tcp -p 8443:8443/udp \
     -v "$here/nginx.conf:/etc/nginx/nginx.conf:ro" \
