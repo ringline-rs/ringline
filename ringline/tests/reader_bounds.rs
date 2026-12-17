@@ -331,12 +331,13 @@ fn a_panicking_with_bytes_callback_leaves_the_bytes_buffered() {
     assert_eq!(run(MODE_BYTES_PANIC), expected(5));
 }
 
-/// On io_uring a `with_data` callback that forwards the whole accumulator
-/// zero-copy and then panics must not leave the forwarded count for the next
-/// read, which would then consume nothing and deliver its bytes twice. The
-/// forward took `hello` out of the accumulator, so only `world` follows. On
-/// mio the forward copies, the panic consumed nothing, and `hello` is read
-/// again; there the test is a control.
+/// On io_uring, and in the `ringline_uring_backend` build, a `with_data`
+/// callback that forwards the whole accumulator zero-copy and then panics
+/// must not leave the forwarded count for the next read, which would then
+/// consume nothing and deliver its bytes twice. The forward took `hello` out
+/// of the accumulator, so only `world` follows. On mio otherwise the forward
+/// copies, the panic consumed nothing, and `hello` is read again; there the
+/// test is a control.
 #[test]
 fn a_panicking_with_data_callback_after_a_forward_leaves_no_stale_count() {
     assert_eq!(run(MODE_DATA_FORWARD_PANIC), after_forward());
@@ -350,7 +351,7 @@ fn a_panicking_try_with_data_callback_after_a_forward_leaves_no_stale_count() {
 
 /// What the forward tests read after the panic.
 fn after_forward() -> Outcome {
-    let second = if cfg!(has_io_uring) {
+    let second = if cfg!(any(has_io_uring, uring_engine_only)) {
         b"world".to_vec()
     } else {
         b"helloworld".to_vec()

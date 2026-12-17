@@ -408,9 +408,9 @@ pub(crate) trait DriverOps<'a> {
 /// Both drivers implement it (`backend::uring::conn_io`,
 /// `backend::portable::conn_io`), and shared code reaches the one this build
 /// runs through `backend::ActiveDriver`, so every call resolves statically.
-/// An operation only the io_uring driver has (the zero-copy forward,
-/// sealed TLS output, a provided-ring UDP buffer) is a no-op or
-/// returns its idle value on the portable driver, as listed on each method.
+/// An operation the portable driver has only on `UringBackend` (the
+/// zero-copy forward, sealed TLS output) or not at all is a no-op or returns
+/// its idle value there, as listed on each method.
 ///
 /// Shared code reaches two other parts of the drivers without this trait,
 /// because both drivers have them under the same name and type, and the build
@@ -428,7 +428,8 @@ pub(crate) trait DriverIo {
     /// callback, so the callback must be recorded
     /// (`runtime::io::in_reader_callback`) and the bytes it forwarded read
     /// back afterwards ([`take_forward_zc_consumed`](Self::take_forward_zc_consumed)).
-    /// False on the portable driver, which forwards by copying.
+    /// False on the portable driver, which forwards by copying, except in a
+    /// `ringline_uring_backend` build.
     const ZERO_COPY_FORWARD: bool;
 
     // ── receive ─────────────────────────────────────────────────────────
@@ -448,14 +449,15 @@ pub(crate) trait DriverIo {
 
     /// Bytes a zero-copy `forward_recv_buf` detached from the accumulator
     /// during the closure that just ran, cleared as it is read. Always 0 on
-    /// the portable driver.
+    /// the portable driver outside a `ringline_uring_backend` build.
     fn take_forward_zc_consumed(&mut self, conn_index: u32) -> usize;
 
     /// `forward_recv_buf` of `data` on `conn`, whose generation the caller
     /// checked, sent from the detached accumulator under a guard when `data`
     /// is the whole accumulator inside the connection's reader callback.
     /// `None` when that path does not apply and the caller copies; always
-    /// `None` on the portable driver.
+    /// `None` on the portable driver outside a `ringline_uring_backend`
+    /// build.
     fn forward_recv_buf_zero_copy(
         &mut self,
         executor: &mut Executor,
