@@ -1,0 +1,133 @@
+# Plaintext `send` copying into send-pool slots on the portable driver in a
+# `--cfg ringline_uring_backend` build: the tests for it, as committed and
+# under mutations that each break one part of it.
+#
+# On one VM, applies `change.patch` (an artifact: `git diff <ref>..HEAD`) to
+# `ref` and commits it, so restoring a mutated file restores the change. In
+# the portable build it runs two selections: `unit`, the `plain_pool_send`
+# unit tests in `backend/portable/driver.rs`, and `echo`, the two pool tests
+# of `tests/echo.rs` (`async_send_pool_exhaustion` and
+# `multi_slot_send_retry_after_pool_pressure_delivers_exactly_once`). Each runs
+# as committed, then under each mutation:
+#
+# - `vec`: the plaintext branch of `send_inner` is skipped and the send
+#   queues `data.to_vec()`, as before the change.
+# - `kind`: a buffer wider than the pool is refused with `Other`, not
+#   `InvalidInput`.
+# - `no-release-completion`: `release_pool_slot_entries` releases nothing.
+# - `no-release-clear`: `clear_pending_sends_into` does not release a
+#   `PoolSlot` entry's slot.
+# - `no-release-error`: a failed `Send` does not release its entries' slots.
+# - `no-release-stale`: the completion of a send whose connection was torn
+#   down does not release its entries' slots.
+#
+# Read `CHECK` lines (0 = passed) and `MUTANT` lines (non-zero = caught) in
+# run.log, and the per-test `PASS`/`FAIL` lines under each.
+#
+#   systemslab submit experiments/plain-send-pool-portable-mutate.toml \
+#     --context "$CTX" -p ref=<ref> -p patch_artifact=<id>
+
+name = "plain send pool portable mutate on {image}"
+
+[params]
+image = "debian-13-6.12"
+ref = "4986e6af"
+repo = "https://github.com/ringline-rs/ringline"
+patch_artifact = "set-me"
+host_tag = "validation"
+shape = "z4.c"
+
+[[jobs]]
+name = "vm"
+tags = ["{host_tag}"]
+
+[[jobs.steps]]
+uses = "anvil-vm"
+
+[jobs.steps.with]
+shape = "{shape}"
+image = "{image}"
+slots = 1
+memory_gib = 16
+ports = 0
+gpu = false
+boot_timeout = 600
+payload_timeout = 7000
+upload = true
+inputs = [
+  { artifact = "{patch_artifact}", name = "change.patch", dest = "/home/anvil" },
+]
+artifacts = ["/home/anvil/run.log"]
+payload = '''
+set -o pipefail
+echo 1 > /home/anvil/status
+(
+  cat /etc/anvil-instance.json 2>/dev/null; echo
+  uname -r; nproc
+  if ! command -v cc >/dev/null || ! command -v git >/dev/null; then
+    sudo apt-get update -qq
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential git curl >/dev/null
+  fi
+  if ! command -v cargo >/dev/null; then
+    curl -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal
+  fi
+  . "$HOME/.cargo/env"
+  rustc -V
+  mkdir -p "$HOME/.cargo/bin"
+  curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C "$HOME/.cargo/bin" || exit 1
+  sudo prlimit --pid $BASHPID --memlock=unlimited:unlimited --nofile=65536:65536 || exit 1
+  export CARGO_TARGET_DIR="$HOME/target"
+  export RUSTFLAGS="--cfg ringline_uring_backend"
+  git clone -q {repo} "$HOME/src" || exit 1
+  cd "$HOME/src" && git checkout -q {ref} || exit 1
+  git log --oneline -1
+  sha256sum /home/anvil/change.patch
+  git apply /home/anvil/change.patch || exit 1
+  git -c user.name=verify -c user.email=verify@localhost commit -qam change || exit 1
+  git log --oneline -1
+  cargo build --locked -q -p ringline-bench --bin bench-server || exit 1
+  echo "backend=$("$CARGO_TARGET_DIR/debug/bench-server" --print-backend)"
+  sel() {
+    local out=/tmp/sel.out
+    case $1 in
+      unit) cargo nextest run --locked --no-fail-fast -p ringline --lib \
+              -E 'test(/plain_pool_send/)' > $out 2>&1 ;;
+      echo) cargo nextest run --locked --no-fail-fast -p ringline --test echo \
+              -E 'test(=async_send_pool_exhaustion) | test(=multi_slot_send_retry_after_pool_pressure_delivers_exactly_once)' > $out 2>&1 ;;
+    esac
+    local rc=$?
+    grep -E '^ +(PASS|FAIL|SIGABRT|SIGSEGV|TIMEOUT) |Summary|panicked at|^  (left|right):' $out | head -60
+    return $rc
+  }
+  both() { local m=$1; for s in unit echo; do sel $s; echo "MUTANT $m $s rc=$?"; done; }
+  for s in unit echo; do sel $s; echo "CHECK baseline $s rc=$?"; done
+
+  C=ringline/src/backend/portable/ctx.rs
+  D=ringline/src/backend/portable/driver.rs
+
+  sed -i '/Plaintext on .uring_engine_only.: copy into/,/let bytes = Vec::new();/ { s/if !data.is_empty() {/if false \&\& !data.is_empty() {/; s/let bytes = Vec::new();/let bytes = data.to_vec();/ }' $C
+  git diff --stat; both vec; git checkout -q -- $C
+
+  sed -i '/fn send_plain_pool/,/^    }$/ s/io::ErrorKind::InvalidInput,/io::ErrorKind::Other,/' $C
+  git diff --stat; both kind; git checkout -q -- $C
+
+  sed -i '/fn release_pool_slot_entries/,/^    }$/ s/self.send_copy_pool.release(slot);/let _ = slot;/' $D
+  git diff --stat; both no-release-completion; git checkout -q -- $D
+
+  sed -i '/pub(crate) fn clear_pending_sends_into/,/^}$/ s/pool.release(slot);/let _ = slot;/' $D
+  git diff --stat; both no-release-clear; git checkout -q -- $D
+
+  # `complete_send` calls `release_pool_slot_entries(&mut in_flight.entries)`
+  # twice: first for a stale completion, then for a failed send.
+  perl -0pi -e '$n = 0; s/(self\.release_pool_slot_entries\(&mut in_flight\.entries\);)/++$n == 2 ? "();" : $1/ge' $D
+  git diff; both no-release-error; git checkout -q -- $D
+
+  perl -0pi -e '$n = 0; s/(self\.release_pool_slot_entries\(&mut in_flight\.entries\);)/++$n == 1 ? "();" : $1/ge' $D
+  git diff; both no-release-stale; git checkout -q -- $D
+
+  git status --short
+  for s in unit echo; do sel $s; echo "CHECK restored $s rc=$?"; done
+  echo 0 > /home/anvil/status
+) 2>&1 | tee /home/anvil/run.log
+exit "$(cat /home/anvil/status)"
+'''
