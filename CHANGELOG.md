@@ -2204,6 +2204,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- In the opt-in portable-driver build on io_uring
+  (`RUSTFLAGS="--cfg ringline_uring_backend"` on Linux 6.8+), worker setup now
+  returns `Error::RingSetup` and `Error::BufferRegistration` directly instead
+  of flattening them into `Error::Io`, workers no longer spawn idle `rl-disk-*`
+  threads (all filesystem and direct I/O operations run on the ring, capping
+  single-call read/write lengths at `0x7fff_f000` bytes as Linux does, and
+  `ConfigBuilder::disk_io_threads(0)` is accepted with `fs` or `direct_io`
+  enabled). On the portable driver generally, `ringline/recv_direct` counters
+  (`armed`, `known_length`, `bytes`, `hangup`, `stale`, plus `poll_first` on
+  `ringline_uring_backend`) are now incremented, and a connection closed by the
+  orphan drain with `tick_timeout_us(0)` no longer blocks in `wait_for_io`
+  before its close is finalized.
+
 - A `max_registered_regions` above 16384, the most slots io_uring's
   registered-buffer table has, is refused by `build()` on every backend,
   instead of failing every worker's ring setup on io_uring with `EINVAL`.

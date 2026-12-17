@@ -374,10 +374,8 @@ fn cancelling_the_task_that_holds_a_connection_closes_it() {
 
 // ── A close from the orphan drain, with no tick to wake the worker ──
 
-#[cfg(has_io_uring)]
 struct StuckCloseHoldsBackend;
 
-#[cfg(has_io_uring)]
 impl AsyncEventHandler for StuckCloseHoldsBackend {
     /// `pending()` arms no timer, so this task's teardown leaves no completion
     /// behind that would wake the worker.
@@ -385,7 +383,11 @@ impl AsyncEventHandler for StuckCloseHoldsBackend {
         async move {
             let _backend = ringline::connect(peer_addr()).await.expect("connect");
             let block = [0u8; 16384];
-            while conn.send(&block).is_ok() {}
+            for _ in 0..1024 {
+                if conn.send(&block).is_err() {
+                    break;
+                }
+            }
             conn.close();
             std::future::pending::<()>().await;
         }
@@ -398,7 +400,6 @@ impl AsyncEventHandler for StuckCloseHoldsBackend {
 /// A half queued at teardown closes its connection from the orphan drain. The
 /// worker must not block before the end-of-iteration drain submits that Close:
 /// with no tick timeout, nothing else would wake it.
-#[cfg(has_io_uring)]
 #[test]
 fn a_close_from_the_orphan_drain_is_submitted_without_a_tick() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());

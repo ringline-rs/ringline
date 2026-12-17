@@ -15,7 +15,7 @@
 //! charged, so this test must not share the machine with other io_uring
 //! tests; `.config/nextest.toml` runs it alone.
 
-#![cfg(all(target_os = "linux", has_io_uring))]
+#![cfg(all(target_os = "linux", any(has_io_uring, uring_engine_only)))]
 #![allow(clippy::manual_async_fn)]
 
 use std::future::Future;

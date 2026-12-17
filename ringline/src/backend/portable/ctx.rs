@@ -607,16 +607,23 @@ impl<'a> DriverCtx<'a> {
             self.backend.validate_region(region, buf, len)?;
         }
         let buf_addr = buf as usize;
+        // On `UringBackend` no disk-I/O pool is started; Linux transfers at
+        // most `FILE_OP_MAX_LEN` (0x7fff_f000) bytes per read anyway, so cap
+        // the length here to stay on the ring, matching `backend/uring`.
+        #[cfg(uring_engine_only)]
+        let op_len = len.min(crate::backend::completion_backend::FILE_OP_MAX_LEN);
+        #[cfg(not(uring_engine_only))]
+        let op_len = len;
         let read = |fd| crate::backend::completion_backend::Op::Read {
             fd,
             offset,
             buf,
-            len,
+            len: op_len,
             region,
         };
         // SAFETY: the caller keeps `buf` valid until the completion.
         if let Some(submitted) =
-            unsafe { self.submit_backend_file(kind, index, read, len, None, key) }
+            unsafe { self.submit_backend_file(kind, index, read, op_len, None, key) }
         {
             return submitted.map(|()| 0);
         }
@@ -663,11 +670,18 @@ impl<'a> DriverCtx<'a> {
             self.backend.validate_region(region, buf, len)?;
         }
         let buf_addr = buf as usize;
+        // On `UringBackend` no disk-I/O pool is started; Linux transfers at
+        // most `FILE_OP_MAX_LEN` (0x7fff_f000) bytes per write anyway, so cap
+        // the length here to stay on the ring, matching `backend/uring`.
+        #[cfg(uring_engine_only)]
+        let op_len = len.min(crate::backend::completion_backend::FILE_OP_MAX_LEN);
+        #[cfg(not(uring_engine_only))]
+        let op_len = len;
         let write = |fd| crate::backend::completion_backend::Op::Write {
             fd,
             offset,
             buf,
-            len,
+            len: op_len,
             region,
         };
         let order = Some(DiskOrder::Write(crate::disk_order::OrderKey {
@@ -677,7 +691,7 @@ impl<'a> DriverCtx<'a> {
         }));
         // SAFETY: the caller keeps `buf` valid until the completion.
         if let Some(submitted) =
-            unsafe { self.submit_backend_file(kind, index, write, len, order, key) }
+            unsafe { self.submit_backend_file(kind, index, write, op_len, order, key) }
         {
             return submitted.map(|()| 0);
         }

@@ -29,8 +29,8 @@ pub static POOL: ShardedCounterGroup = ShardedCounterGroup::new(7);
 )]
 pub static RECV_RING: ShardedCounterGroup = ShardedCounterGroup::new(recv_ring::COUNT);
 
-/// Direct receives on io_uring: into a plaintext connection's accumulator,
-/// or into a TLS connection's ciphertext buffer.
+/// Direct receives into a plaintext connection's accumulator, or into a TLS
+/// connection's ciphertext buffer.
 #[metric(
     name = "ringline/recv_direct",
     description = "Direct receives into connection accumulators and TLS ciphertext buffers: armed, sized for a known length, bytes, stale, pooled buffers reused and allocated"

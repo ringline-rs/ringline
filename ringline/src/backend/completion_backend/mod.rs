@@ -678,8 +678,10 @@ pub(crate) fn encode_buffer_flag(bid: u16) -> u32 {
 
 /// The longest `Read` or `Write`: the most one `read(2)` or `write(2)`
 /// transfers on Linux (0x7ffff000 bytes, as read(2) documents), and the
-/// longest Ringkern's ring accepts. The driver sends a longer transfer to the
-/// disk-I/O pool.
+/// longest Ringkern's ring accepts. Outside `ringline_uring_backend`, the
+/// driver sends a longer transfer to the disk-I/O pool; in a
+/// `ringline_uring_backend` build it caps the single-call length at
+/// `FILE_OP_MAX_LEN`.
 #[cfg_attr(has_io_uring, allow(dead_code, reason = "read only by the mio driver"))]
 pub(crate) const FILE_OP_MAX_LEN: u32 = 0x7fff_f000;
 
