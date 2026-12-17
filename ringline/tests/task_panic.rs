@@ -1061,7 +1061,7 @@ fn a_panic_in_drop_after_a_poll_panic_costs_no_worker() {
 
 /// A guard's `Drop` runs in a completion handler when the kernel finishes with
 /// it, outside any task.
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 #[test]
 fn a_panic_in_a_guards_drop_costs_no_worker() {
     use std::io::{Read, Write};

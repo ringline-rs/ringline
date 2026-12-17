@@ -221,20 +221,20 @@ fn queued_connections_are_closed_at_shutdown() {
     assert_no_fds_left(&baseline);
 }
 
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 static NOTIFY_ARMED: AtomicBool = AtomicBool::new(false);
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 static NOTIFY_BLOCKED: AtomicBool = AtomicBool::new(false);
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 static NOTIFY_RELEASED: AtomicBool = AtomicBool::new(false);
 
-/// Blocks the worker in `on_notify` once armed, until `NOTIFY_RELEASED`. On
-/// io_uring `on_notify` runs after the accept drain and before the eventfd
-/// read is re-armed, so connections queued meanwhile are never drained.
-#[cfg(has_io_uring)]
+/// Blocks the worker in `on_notify` once armed, until `NOTIFY_RELEASED`.
+/// `on_notify` runs after the accept drain, so connections queued meanwhile
+/// are never drained before shutdown.
+#[cfg(any(has_io_uring, uring_engine_only))]
 struct NotifyBlocker;
 
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 impl AsyncEventHandler for NotifyBlocker {
     fn on_accept(&self, _conn: Connection) -> impl Future<Output = ()> + 'static {
         async {}
@@ -252,10 +252,9 @@ impl AsyncEventHandler for NotifyBlocker {
     }
 }
 
-/// io_uring drains the accept channel before checking for shutdown, so the
-/// first test cannot reach its race there. Connections queued while the
-/// worker is held in `on_notify` are queued after its last drain.
-#[cfg(has_io_uring)]
+/// Connections queued while the worker is held in `on_notify` are queued after
+/// its last accept drain before shutdown.
+#[cfg(any(has_io_uring, uring_engine_only))]
 #[test]
 fn connections_queued_after_the_last_drain_are_closed() {
     let _lock = FD_LOCK.lock().unwrap_or_else(|e| e.into_inner());

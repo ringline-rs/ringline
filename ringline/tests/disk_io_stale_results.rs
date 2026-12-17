@@ -12,10 +12,11 @@
 //! reaches the later one.
 //!
 //! Its own test binary: it installs a global allocator that counts frees of
-//! one distinctive allocation size. io_uring only: the mio pool's requests
-//! have no slab slot or user_data.
+//! one distinctive allocation size. Runs on io_uring (`has_io_uring` and
+//! `ringline_uring_backend`): the mio disk-I/O pool's requests have no slab
+//! slot or user_data.
 
-#![cfg(all(target_os = "linux", has_io_uring))]
+#![cfg(all(target_os = "linux", any(has_io_uring, uring_engine_only)))]
 #![allow(clippy::manual_async_fn)]
 
 mod common;

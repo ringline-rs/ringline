@@ -58,7 +58,7 @@ struct Seen {
 static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
 
 /// When the zero-copy send's guard was dropped: its slab entry was released.
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 static GUARD_DROPPED_AT: Mutex<Option<Instant>> = Mutex::new(None);
 
 const SLOT: usize = 32768;
@@ -66,13 +66,13 @@ const SLOTS: u16 = 8;
 
 /// Larger than the loopback socket buffers hold, and small enough to fit
 /// under an 8 MiB `RLIMIT_MEMLOCK`.
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 const GUARD_LEN: usize = 4 << 20;
 
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 struct VecGuard(Vec<u8>);
 
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 impl ringline::SendGuard for VecGuard {
     fn as_bytes(&self) -> &[u8] {
         &self.0
@@ -82,7 +82,7 @@ impl ringline::SendGuard for VecGuard {
     }
 }
 
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 impl Drop for VecGuard {
     fn drop(&mut self) {
         *GUARD_DROPPED_AT.lock().unwrap() = Some(Instant::now());
@@ -164,8 +164,9 @@ async fn fill_and_abort(conn: &mut Connection, seen: &mut Seen) {
     seen.late_admitted = Some(kind(conn.send_admitted(b"late").await));
 }
 
-/// On io_uring: a zero-copy send the peer will not take in full.
-#[cfg(has_io_uring)]
+/// On io_uring (including `ringline_uring_backend`): a zero-copy send the peer
+/// will not take in full.
+#[cfg(any(has_io_uring, uring_engine_only))]
 fn fill(conn: &mut Connection) {
     let guard = ringline::GuardBox::new(VecGuard(vec![7; GUARD_LEN]));
     conn.send_parts()
@@ -177,7 +178,7 @@ fn fill(conn: &mut Connection) {
 /// await the send that met the full socket: on io_uring only a send whose
 /// own submission came back short or with `EAGAIN` counts as having waited
 /// (`SendAdmissionOrder::Budget`).
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 fn fill_awaited(conn: &mut Connection) -> ringline::SendCompletion {
     let guard = ringline::GuardBox::new(VecGuard(vec![7; GUARD_LEN]));
     conn.send_parts()
@@ -186,7 +187,7 @@ fn fill_awaited(conn: &mut Connection) -> ringline::SendCompletion {
 }
 
 /// [`fill`], returning the completion of its last send.
-#[cfg(not(has_io_uring))]
+#[cfg(not(any(has_io_uring, uring_engine_only)))]
 fn fill_awaited(conn: &mut Connection) -> ringline::SendCompletion {
     for _ in 0..255 {
         conn.send(&[1; 1 << 16]).expect("queued");
@@ -194,10 +195,10 @@ fn fill_awaited(conn: &mut Connection) -> ringline::SendCompletion {
     conn.send(&[1; 1 << 16]).expect("queued")
 }
 
-/// On mio: 16 MiB of plain sends, which take no send-pool slot. macOS grows
-/// loopback socket buffers to 4 MiB a side, and a smaller fill let the bounded
-/// sends behind it complete before the abort.
-#[cfg(not(has_io_uring))]
+/// On `MioBackend`: 16 MiB of plain sends, which take no send-pool slot. macOS
+/// grows loopback socket buffers to 4 MiB a side, and a smaller fill let the
+/// bounded sends behind it complete before the abort.
+#[cfg(not(any(has_io_uring, uring_engine_only)))]
 fn fill(conn: &mut Connection) {
     for _ in 0..256 {
         conn.send(&[1; 1 << 16]).expect("queued");
@@ -241,14 +242,14 @@ fn wait_for_seen() -> Seen {
 }
 
 /// The aborted connection's peer reads a reset, its sends fail with
-/// `ConnectionAborted`, and on io_uring its zero-copy send's buffer is
-/// released within 100 ms of the abort although the older idle connection's
-/// hangup poll is still pending.
+/// `ConnectionAborted`, and on io_uring (including `ringline_uring_backend`)
+/// its zero-copy send's buffer is released within 100 ms of the abort although
+/// the older idle connection's hangup poll is still pending.
 #[test]
 fn abort_releases_a_stalled_connection_at_once() {
     let _serial = serial();
     *SEEN.lock().unwrap() = None;
-    #[cfg(has_io_uring)]
+    #[cfg(any(has_io_uring, uring_engine_only))]
     {
         *GUARD_DROPPED_AT.lock().unwrap() = None;
     }
@@ -269,7 +270,7 @@ fn abort_releases_a_stalled_connection_at_once() {
     assert_eq!(seen.waiting, aborted);
     assert_eq!(seen.late, aborted);
     assert_eq!(seen.late_admitted, aborted);
-    #[cfg(has_io_uring)]
+    #[cfg(any(has_io_uring, uring_engine_only))]
     {
         let aborted_at = seen.aborted_at.unwrap();
         // Over `RLIMIT_MEMLOCK` the guard send falls back to a plain send,
@@ -434,9 +435,9 @@ fn abort_after_shutdown_write_refuses_sends_as_aborted() {
     common::join_workers(&runtime, handles);
 }
 
-/// On io_uring a Unix-domain connection closes without a disconnect, and its
-/// queued sends fail with `ConnectionAborted`.
-#[cfg(has_io_uring)]
+/// A Unix-domain connection closes on abort, and its queued sends fail with
+/// `ConnectionAborted`.
+#[cfg(any(has_io_uring, uring_engine_only))]
 #[test]
 fn abort_closes_a_unix_connection() {
     use std::os::unix::net::UnixStream;
