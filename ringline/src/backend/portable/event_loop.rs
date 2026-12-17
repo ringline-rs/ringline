@@ -10347,20 +10347,20 @@ mod tests {
             assert!(!el.driver.forward_recv_held[conn_index as usize]);
         }
 
-        /// A connection held with a `Hangup` in flight and no reader, whose
-        /// peer then leaves as `leave` does: run the loop until the `Hangup`
-        /// has completed.
-        fn hold_while_the_peer_leaves(
+        /// Hold a connection with a `Hangup` in flight and no reader, have
+        /// its peer do `act`, and run the loop until the `Hangup` has
+        /// completed.
+        fn hold_while_the_peer_acts(
             el: &mut AsyncEventLoop<NoopHandler>,
             conn_index: u32,
-            leave: impl FnOnce(),
+            act: impl FnOnce(),
         ) -> Vec<u16> {
             let ci = conn_index as usize;
             let entries = hold(el, conn_index);
             el.driver.queue_recv_idle(conn_index);
             el.wait_for_io(Some(Duration::ZERO)).expect("wait_for_io");
             assert_eq!(el.driver.backend_conns[ci].arm, RecvArm::Hangup);
-            leave();
+            act();
             pump_until(el, |el| el.driver.backend_conns[ci].arm == RecvArm::Idle);
             entries
         }
@@ -10371,7 +10371,7 @@ mod tests {
         fn a_fin_during_a_hold_with_no_reader_is_seen_at_the_release() {
             let mut el = zc_loop();
             let (conn_index, client) = attach_conn(&mut el.driver);
-            let entries = hold_while_the_peer_leaves(&mut el, conn_index, || {
+            let entries = hold_while_the_peer_acts(&mut el, conn_index, || {
                 client
                     .shutdown(std::net::Shutdown::Write)
                     .expect("client FIN");
@@ -10391,7 +10391,7 @@ mod tests {
         fn a_reset_during_a_hold_with_no_reader_closes_by_the_release() {
             let mut el = zc_loop();
             let (conn_index, client) = attach_conn(&mut el.driver);
-            let entries = hold_while_the_peer_leaves(&mut el, conn_index, || reset_stream(client));
+            let entries = hold_while_the_peer_acts(&mut el, conn_index, || reset_stream(client));
             release_hold(&mut el, conn_index, entries);
             pump_until(&mut el, |el| {
                 el.driver
@@ -10401,16 +10401,19 @@ mod tests {
             });
         }
 
-        /// A `forward_to_conn` made while its source is held, whose future
-        /// has not been polled, so no waiter is registered: the release arms
-        /// the source's receive.
+        /// A `forward_to_conn` made while its source is held, after the
+        /// source's `Hangup` reported waiting bytes, and whose future has not
+        /// been polled, so no waiter is registered: the release arms the
+        /// source's receive.
         #[test]
         fn a_forward_made_during_a_hold_receives_after_the_release() {
             use std::io::{Read, Write};
             let mut el = zc_loop();
             let (source, mut client) = attach_conn(&mut el.driver);
             let (sink, mut sink_client) = attach_conn(&mut el.driver);
-            let entries = hold(&mut el, source);
+            let entries = hold_while_the_peer_acts(&mut el, source, || {
+                client.write_all(b"ping").expect("client write");
+            });
             el.driver.forward_conn[source as usize] =
                 Some(crate::backend::portable::driver::MioForwardState {
                     sink_index: sink,
@@ -10422,8 +10425,14 @@ mod tests {
             assert!(el.driver.arm_recv(source, None).is_none());
             assert_eq!(el.driver.backend_conns[source as usize].arm, RecvArm::Idle);
             assert!(!el.executor.recv_waiters[source as usize]);
-            client.write_all(b"ping").expect("client write");
             release_hold(&mut el, source, entries);
+            assert!(
+                matches!(
+                    el.driver.backend_conns[source as usize].arm,
+                    RecvArm::Recv { .. }
+                ),
+                "the release arms the forward's receive"
+            );
             pump_until(&mut el, |el| {
                 el.driver.forward_conn[source as usize].is_none()
                     && !el.driver.sends_outstanding(sink as usize)
