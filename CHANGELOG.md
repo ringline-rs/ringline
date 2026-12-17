@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- On the portable driver (mio on macOS and Linux, and the opt-in
+  `ringline_uring_backend` build on io_uring), `connect_unix` and (on Linux)
+  `connect_unix_abstract` now work, reporting
+  `PeerAddr::Unix(path)` for filesystem paths and `PeerAddr::Unix("")` for
+  abstract names (and returning `Unsupported` on Hermit, which has no
+  Unix-domain sockets). On Linux, a full Unix listener backlog (`-EAGAIN`) is
+  retried with exponential backoff from 50 µs to 10 ms until the connect
+  timeout expires, and resolves `WouldBlock` immediately when no timeout is
+  set, matching the io_uring driver.
+
 - In the opt-in portable-driver build on io_uring
   (`RUSTFLAGS="--cfg ringline_uring_backend"` on Linux 6.8+), NVMe passthrough
   (`open_nvme_device`, `close_nvme_device`, `nvme_lba_size`, `nvme_read`,
@@ -156,7 +166,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   An abstract listener has no file, so nothing is probed or removed;
   `Runtime::bound_addrs` reports `None` for it, as for a path listener. A
   connection from `connect_unix_abstract` reports `PeerAddr::Unix` with an
-  empty path. `connect_unix_abstract` is not implemented on mio.
+  empty path.
 
 - `ringline::supports(Capability) -> bool` reports whether this build's
   backend has a feature, so a caller can choose a code path, or skip a
@@ -241,8 +251,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   now 0.2.190, the first release with public `iovec` fields on Hermit. TCP
   and UDP listeners and connections work; on Hermit:
   - Hermit has no Unix-domain sockets: binding a Unix listener fails at
-    `socket(2)`, and `connect_unix` returns an error of kind `Other`, as on
-    every mio target. Process spawn, kill and wait return `Unsupported`.
+    `socket(2)`, and `connect_unix` returns `Unsupported`. Process spawn, kill
+    and wait return `Unsupported`.
   - File and direct I/O work on files in Hermit's file systems. Hermit has no
     `pread` or `pwrite`, so each positional read or write seeks and then reads
     or writes under one process-wide lock. Positional reads and writes do
@@ -886,9 +896,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `bind_unix_abstract` and `connect_unix_abstract` (see Added) for
   abstract names. Both also refuse an empty path with `InvalidInput`;
   before, on Linux, it bound or connected to the abstract name of zero
-  bytes. `connect_unix` on mio, which does not implement Unix connects,
-  now resolves `InvalidInput` for such a path, and for one too long,
-  before its "not implemented" error. To keep reaching a peer that runs an
+  bytes. `connect_unix` on mio resolves `InvalidInput` for such a path, and
+  for one too long. To keep reaching a peer that runs an
   earlier ringline and names an abstract socket with a leading NUL, pass
   the name with a trailing NUL, e.g. `bind_unix_abstract(b"foo\0")` for
   the earlier `bind_unix("\0foo")`.
@@ -2094,7 +2103,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   opened this way, so the runtime closed it once it was established. On the
   mio backend in 0.6.x `connect`, `connect_tls` and their timeout forms left
   the connection open, so code that relied on that must change; `connect_unix`
-  returned an error on mio, and `ringline::connect_unix` still does. Call
+  returned an error on mio. Call
   `ringline::connect` (or `connect_unix`) from a task instead; `ringline::spawn`
   starts one from `on_tick` or `on_notify` (#579).
 - **Breaking:** on io_uring, the TCP provided-buffer ring: TCP and Unix

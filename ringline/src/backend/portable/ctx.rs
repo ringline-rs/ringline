@@ -998,6 +998,101 @@ impl<'a> DriverCtx<'a> {
             )
         }
     }
+
+    /// Common outbound stream connect path for TCP and Unix-domain sockets.
+    fn start_connect_with(
+        &mut self,
+        make_socket: impl FnOnce() -> io::Result<std::os::fd::OwnedFd>,
+        storage: Box<libc::sockaddr_storage>,
+        addr_len: u32,
+        peer_addr: crate::connection::PeerAddr,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<ConnId, crate::error::Error> {
+        use crate::backend::completion_backend::{CompletionBackend, FdKind, Op};
+        use crate::backend::portable::driver::{
+            BackendConn, InFlightConnect, SendSide, UD_CLOSE, UD_CONNECT, encode_user_data,
+        };
+
+        let conn_index =
+            self.core.connections.allocate_outbound().ok_or_else(|| {
+                crate::error::Error::Io(io::Error::other("connection table full"))
+            })?;
+
+        let registered = make_socket().and_then(|fd| self.backend.register(fd, FdKind::Stream));
+        let fd = match registered {
+            Ok(r) => r,
+            Err(e) => {
+                self.core.connections.release(conn_index);
+                return Err(crate::error::Error::Io(e));
+            }
+        };
+
+        let generation = self.core.connections.generation(conn_index);
+        let addr_ptr: *const libc::sockaddr_storage = &*storage;
+        let slot = match self.connect_slots_free.pop() {
+            Some(slot) => slot,
+            None => {
+                self.connect_slots.push(None);
+                (self.connect_slots.len() - 1) as u32
+            }
+        };
+        let op = Op::Connect {
+            fd,
+            addr: addr_ptr,
+            addr_len,
+        };
+        // SAFETY: the address is in a box `connect_slots[slot]` owns until
+        // the completion, and nothing writes it.
+        if let Err(e) = unsafe {
+            self.backend
+                .submit(op, encode_user_data(UD_CONNECT, conn_index, slot))
+        } {
+            // Over the limits the backend was set up with, which
+            // `backend_limits` sizes for every connection.
+            debug_assert!(false, "Connect refused: {e}");
+            self.connect_slots_free.push(slot);
+            // SAFETY: the operation names no memory.
+            let _ = unsafe {
+                self.backend.submit(
+                    Op::Close { fd, reset: false },
+                    encode_user_data(UD_CLOSE, conn_index, 0),
+                )
+            };
+            self.core.connections.release(conn_index);
+            return Err(crate::error::Error::Io(e));
+        }
+        self.connect_slots[slot as usize] = Some(InFlightConnect {
+            conn_index,
+            generation,
+            addr: storage,
+            addr_len,
+        });
+
+        let idx = conn_index as usize;
+        self.backend_conns[idx] = BackendConn {
+            fd: Some(fd),
+            send: SendSide::Connect { slot },
+            ..BackendConn::default()
+        };
+        // Defensive, as at accept: a freshly allocated slot should have an
+        // empty send queue, but anything left must go through the
+        // permit-aware clear rather than being dropped.
+        self.clear_pending_sends(idx, || {
+            io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "connection slot reused by a new connect",
+            )
+        });
+        if let Some(cs) = self.core.connections.get_mut(conn_index) {
+            cs.peer_addr = Some(peer_addr);
+        }
+        if let Some(timeout) = timeout {
+            let ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+            self.arm_connect_timeout(conn_index, ms);
+        }
+
+        Ok(ConnId::new(conn_index, generation))
+    }
 }
 
 impl<'a> DriverOps<'a> for DriverCtx<'a> {
@@ -1516,115 +1611,46 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
         addr: SocketAddr,
         timeout: Option<std::time::Duration>,
     ) -> Result<ConnId, crate::error::Error> {
-        use crate::backend::completion_backend::{CompletionBackend, FdKind, Op};
-        use crate::backend::portable::driver::{
-            BackendConn, InFlightConnect, SendSide, UD_CLOSE, UD_CONNECT, encode_user_data,
-        };
-
-        let conn_index =
-            self.core.connections.allocate_outbound().ok_or_else(|| {
-                crate::error::Error::Io(io::Error::other("connection table full"))
-            })?;
-
-        let registered =
-            crate::backend::portable::driver::connect_socket(&addr, self.core.tcp_nodelay)
-                .and_then(|fd| self.backend.register(fd, FdKind::Stream));
-        let fd = match registered {
-            Ok(r) => r,
-            Err(e) => {
-                self.core.connections.release(conn_index);
-                return Err(crate::error::Error::Io(e));
-            }
-        };
-
-        let generation = self.core.connections.generation(conn_index);
         // SAFETY: plain data.
         let mut storage: Box<libc::sockaddr_storage> = Box::new(unsafe { std::mem::zeroed() });
         let addr_len = crate::backend::socket_addr_to_sockaddr(addr, &mut storage);
-        let addr_ptr: *const libc::sockaddr_storage = &*storage;
-        let slot = match self.connect_slots_free.pop() {
-            Some(slot) => slot,
-            None => {
-                self.connect_slots.push(None);
-                (self.connect_slots.len() - 1) as u32
-            }
-        };
-        let op = Op::Connect {
-            fd,
-            addr: addr_ptr,
+        let tcp_nodelay = self.core.tcp_nodelay;
+        self.start_connect_with(
+            || crate::backend::portable::driver::connect_socket(&addr, tcp_nodelay),
+            storage,
             addr_len,
-        };
-        // SAFETY: the address is in a box `connect_slots[slot]` owns until
-        // the completion, and nothing writes it.
-        if let Err(e) = unsafe {
-            self.backend
-                .submit(op, encode_user_data(UD_CONNECT, conn_index, slot))
-        } {
-            // Over the limits the backend was set up with, which
-            // `backend_limits` sizes for every connection.
-            debug_assert!(false, "Connect refused: {e}");
-            self.connect_slots_free.push(slot);
-            // SAFETY: the operation names no memory.
-            let _ = unsafe {
-                self.backend.submit(
-                    Op::Close { fd, reset: false },
-                    encode_user_data(UD_CLOSE, conn_index, 0),
-                )
-            };
-            self.core.connections.release(conn_index);
-            return Err(crate::error::Error::Io(e));
-        }
-        self.connect_slots[slot as usize] = Some(InFlightConnect {
-            conn_index,
-            generation,
-            addr: storage,
-        });
-
-        let idx = conn_index as usize;
-        self.backend_conns[idx] = BackendConn {
-            fd: Some(fd),
-            send: SendSide::Connect { slot },
-            ..BackendConn::default()
-        };
-        // Defensive, as at accept: a freshly allocated slot should have an
-        // empty send queue, but anything left must go through the
-        // permit-aware clear rather than being dropped.
-        self.clear_pending_sends(idx, || {
-            io::Error::new(
-                io::ErrorKind::ConnectionAborted,
-                "connection slot reused by a new connect",
-            )
-        });
-        if let Some(cs) = self.core.connections.get_mut(conn_index) {
-            cs.peer_addr = Some(crate::connection::PeerAddr::Tcp(addr));
-        }
-        if let Some(timeout) = timeout {
-            let ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
-            self.arm_connect_timeout(conn_index, ms);
-        }
-
-        Ok(ConnId::new(conn_index, generation))
+            crate::connection::PeerAddr::Tcp(addr),
+            timeout,
+        )
     }
 
-    /// Unix domain socket connects are not implemented on mio. An address
-    /// that io_uring would refuse (an empty path, a path with a NUL, or one
-    /// too long) is refused with the same `InvalidInput` first.
+    /// Start an outbound Unix-domain socket connection (filesystem path, or
+    /// Linux abstract name). Rejects an invalid address with `InvalidInput`
+    /// before taking a connection slot; on Hermit returns `Unsupported`.
     fn start_connect_unix(
         &mut self,
         addr: &crate::backend::UnixAddr,
-        _timeout: Option<std::time::Duration>,
+        timeout: Option<std::time::Duration>,
     ) -> Result<ConnId, crate::error::Error> {
-        let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
-        addr.to_sockaddr(&mut storage)
+        // Reject an address that does not fit before taking a slot.
+        // SAFETY: plain data.
+        let mut storage: Box<libc::sockaddr_storage> = Box::new(unsafe { std::mem::zeroed() });
+        let addr_len = addr
+            .to_sockaddr(&mut storage)
             .map_err(crate::error::Error::Io)?;
-        Err(crate::error::Error::Io(io::Error::other(
-            "mio connect_unix not yet implemented",
-        )))
+        let peer_addr = addr.peer_addr();
+        self.start_connect_with(
+            crate::backend::portable::driver::connect_unix_socket,
+            storage,
+            addr_len,
+            peer_addr,
+            timeout,
+        )
     }
 
     /// Arm a connect timeout on a connect that has already been submitted. Does
     /// not depend on the transport. Mirrors the io_uring method of the same
-    /// name (#528). `start_connect` calls it.
+    /// name (#528). `start_connect_with` calls it.
     fn arm_connect_timeout(&mut self, conn_index: u32, timeout_ms: u64) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
         // With no deadline armed, the cached minimum may be a deadline of a

@@ -74,8 +74,7 @@ echo 1 > /home/anvil/status
     git apply /home/anvil/change.patch || { echo "PATCH FAILED"; exit 1; }
   fi
   git status --short
-  # A mio build would not run the code under test: connect_unix is
-  # unimplemented there.
+  # A mio build would not run the code under test, the io_uring driver's.
   cargo build --locked -q -p ringline-bench --bin bench-server || { echo "BUILD FAILED"; exit 1; }
   backend=$(./target/debug/bench-server --print-backend)
   echo "backend=$backend"

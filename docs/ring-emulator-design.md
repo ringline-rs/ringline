@@ -51,7 +51,7 @@ What this gives:
 - The io_uring-only API (`send_chain`, segmented recv, `forward_to`)
   becomes available everywhere.
 - The gaps the mio backend has today close: `ConnCtx::cancel`,
-  `connect_unix`, `ChildProcess::wait`, NVMe and merged accept are
+  `ChildProcess::wait`, NVMe and merged accept are
   unsupported or ignored on mio, and all exist in the io_uring driver.
 - A test engine: the emulator can inject short sends, `ENOBUFS`,
   `EAGAIN`, reordered completions and late notifications on demand.
