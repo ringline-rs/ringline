@@ -12,6 +12,7 @@
 #   portable build; doctests on the default and portable builds; and `cargo
 #   check` of the four Hermit configurations in `ci.yml`, on its pinned
 #   nightly.
+# - `stage=hermit`: only those four Hermit checks.
 # - `stage=mutate`: in the portable build, the `forward_recv_buf` tests of
 #   `segment_backpressure` and the `after_forward` tests of `reader_bounds`,
 #   first as committed (they pass), then with `ZERO_COPY_FORWARD` set to
@@ -85,6 +86,30 @@ echo 1 > /home/anvil/status
   git log --oneline -1
   check() { local name=$1; shift; "$@"; echo "CHECK $name rc=$?"; }
   P="--cfg ringline_uring_backend"
+  hermit_checks() {
+    rustup toolchain install nightly-2026-11-12 --profile minimal || return 1
+    rustup component add rust-src --toolchain nightly-2026-11-12 || return 1
+    n=$(grep -c '^name = "linkme-impl"$' Cargo.lock)
+    v=$(awk '/^name = "linkme-impl"$/ {f=1; next} f && /^version/ {gsub(/"/, "", $3); print $3; exit}' Cargo.lock)
+    sum=$(awk '/^name = "linkme-impl"$/ {f=1; next} f && /^checksum/ {gsub(/"/, "", $3); print $3; exit}' Cargo.lock)
+    echo "linkme-impl count=$n version=$v"
+    crate="$HOME/linkme-impl-$v.crate"
+    curl -sSfL -o "$crate" "https://static.crates.io/crates/linkme-impl/linkme-impl-$v.crate"
+    echo "$sum  $crate" | sha256sum -c - || return 1
+    tar -xzf "$crate" -C "$HOME"
+    f="$HOME/linkme-impl-$v/src/declaration.rs"
+    sed -i -e 's/target_os = "linux",/target_os = "linux", target_os = "hermit",/g' \
+           -e 's/target_os = "linux")/target_os = "linux", target_os = "hermit")/g' "$f"
+    L="$HOME/linkme-impl-$v"
+    export CC_x86_64_unknown_hermit=clang
+    export CFLAGS_x86_64_unknown_hermit="-nostdlibinc -DRING_CORE_NOSTDLIBINC=1 -ffreestanding"
+    for feat in "" ringkern ringkern-backend ringkern-backend,contract-suite; do
+      fl=""; [ -n "$feat" ] && fl="--features $feat"
+      check "hermit[$feat]" cargo +nightly-2026-11-12 check -p ringline --target x86_64-unknown-hermit \
+        -Zbuild-std=std,panic_abort $fl --config "patch.crates-io.linkme-impl.path='$L'"
+    done
+    git checkout -q -- Cargo.lock
+  }
   case "{stage}" in
   lint)
     check fmt cargo fmt --all --check
@@ -102,27 +127,10 @@ echo 1 > /home/anvil/status
     check doc-portable env RUSTFLAGS="$P" RUSTDOCFLAGS="-D warnings $P" cargo doc --locked --no-deps
     check doctest cargo test --locked --workspace --doc
     check doctest-portable env RUSTFLAGS="$P" RUSTDOCFLAGS="$P" cargo test --locked --workspace --doc
-    rustup toolchain install -q nightly-2026-11-12 --profile minimal -c rust-src >/dev/null 2>&1
-    n=$(grep -c '^name = "linkme-impl"$' Cargo.lock)
-    v=$(awk '/^name = "linkme-impl"$/ {f=1; next} f && /^version/ {gsub(/"/, "", $3); print $3; exit}' Cargo.lock)
-    sum=$(awk '/^name = "linkme-impl"$/ {f=1; next} f && /^checksum/ {gsub(/"/, "", $3); print $3; exit}' Cargo.lock)
-    echo "linkme-impl count=$n version=$v"
-    crate="$HOME/linkme-impl-$v.crate"
-    curl -sSfL -o "$crate" "https://static.crates.io/crates/linkme-impl/linkme-impl-$v.crate"
-    echo "$sum  $crate" | sha256sum -c - || exit 1
-    tar -xzf "$crate" -C "$HOME"
-    f="$HOME/linkme-impl-$v/src/declaration.rs"
-    sed -i -e 's/target_os = "linux",/target_os = "linux", target_os = "hermit",/g' \
-           -e 's/target_os = "linux")/target_os = "linux", target_os = "hermit")/g' "$f"
-    L="$HOME/linkme-impl-$v"
-    export CC_x86_64_unknown_hermit=clang
-    export CFLAGS_x86_64_unknown_hermit="-nostdlibinc -DRING_CORE_NOSTDLIBINC=1 -ffreestanding"
-    for feat in "" ringkern ringkern-backend ringkern-backend,contract-suite; do
-      fl=""; [ -n "$feat" ] && fl="--features $feat"
-      check "hermit[$feat]" cargo +nightly-2026-11-12 check -p ringline --target x86_64-unknown-hermit \
-        -Zbuild-std=std,panic_abort $fl --config "patch.crates-io.linkme-impl.path='$L'"
-    done
-    git checkout -q -- Cargo.lock
+    hermit_checks || echo "CHECK hermit-setup rc=1"
+    ;;
+  hermit)
+    hermit_checks || echo "CHECK hermit-setup rc=1"
     ;;
   mutate)
     export RUSTFLAGS="$P"
