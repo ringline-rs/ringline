@@ -2520,6 +2520,9 @@ fn udp_recv_batch_timed_captures_arrival_before_callback() {
     // that path too.) This checks one driver's event loop rather than a
     // capability, so it compares `backend()`.
     let nonzero = deltas.iter().filter(|d| !d.is_zero()).count();
+    #[cfg(uring_engine_only)]
+    let strict = ringline::backend() == ringline::Backend::PortableIoUring;
+    #[cfg(not(uring_engine_only))]
     let strict = ringline::backend() == ringline::Backend::IoUring;
     eprintln!("strict recv_at check: {strict}");
     if strict {
@@ -3227,19 +3230,19 @@ fn a_panicking_udp_callback_returns_its_buffer() {
 }
 
 /// Handler that reads nothing until `LAG_RELEASE` is set, then records payloads.
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 struct LaggingReader {
     started: Arc<AtomicUsize>,
 }
 
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 static LAG_STARTED: OnceLock<Arc<AtomicUsize>> = OnceLock::new();
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 static LAG_RELEASE: AtomicBool = AtomicBool::new(false);
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 static LAG_RECEIVED: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 impl AsyncEventHandler for LaggingReader {
     fn on_accept(&self, _conn: Connection) -> impl Future<Output = ()> + 'static {
         async move {}
@@ -3271,7 +3274,7 @@ impl AsyncEventHandler for LaggingReader {
 /// ring wait in the kernel receive buffer, and a late reader gets all of them.
 /// The socket is not the first, so that a buffer drawn from another socket's
 /// ring shows up as a wrong payload.
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 #[test]
 fn a_socket_out_of_buffers_waits_for_its_reader() {
     const BURST: usize = 200;

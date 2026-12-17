@@ -52,6 +52,9 @@
 //!   and `setsockopt(2)` at once.
 //! - `RecvFrom`: a `POLLIN` poll, then `recvfrom` or `recvmsg` (for the
 //!   `UDP_GRO` segment size) on the raw descriptor.
+//! - `RecvMsgMulti`, `SendDatagram`, `SendMsgDatagram`: `IORING_OP_RECVMSG`
+//!   (multishot, selecting from a registered provided buffer ring),
+//!   `IORING_OP_SEND`, and `IORING_OP_SENDMSG` on datagram sockets.
 //! - `Read`, `Write`, `Fsync`: `IORING_OP_READ`, `IORING_OP_WRITE` (or
 //!   `IORING_OP_READ_FIXED`, `IORING_OP_WRITE_FIXED` when `region` names a
 //!   registered memory region), `IORING_OP_FSYNC`; `Cancel` is
@@ -92,7 +95,7 @@ use super::mio::{
 };
 use crate::backend::completion_backend::{
     Caps, Completion, CompletionBackend, F_MORE, F_NOTIF, F_PROGRESS, F_WAITED, FdKind, Limits, Op,
-    Wake,
+    Wake, encode_buffer_flag,
 };
 use crate::backend::uring::abi::cqueue;
 use crate::backend::uring::engine::Engine;
@@ -282,6 +285,8 @@ enum Kind {
         addr: *mut libc::sockaddr_storage,
         segment: *mut u16,
     },
+    RecvMsgMulti,
+    DatagramSend,
     File,
     OpenAt {
         fixed_slot: u32,
@@ -339,6 +344,9 @@ pub(crate) struct UringBackend {
     /// Fixed-buffer slot reserved for this worker's send pool when
     /// `Config::registers_send_pool()` passed the probe and smaps check.
     send_pool_slot: Option<u16>,
+    /// Buffer group IDs of provided buffer rings registered on `ring`
+    /// (`register_buf_ring`), unregistered on `drain`/`drop` when `kernel_sqes == 0`.
+    pbuf_bgids: Vec<u16>,
     /// `Config::fixed_buffer_sends`.
     fixed_buffer_sends: bool,
     #[cfg(test)]
@@ -416,7 +424,8 @@ impl UringBackend {
             .union(Caps::READ_CLOSED)
             .union(Caps::ZERO_COPY_SENDS)
             .union(Caps::FS_META)
-            .union(Caps::PIDFD_POLL);
+            .union(Caps::PIDFD_POLL)
+            .union(Caps::UDP_OPS);
         if config.defer_recv_arm {
             caps = caps.union(Caps::DEFER_RECV_ARM);
         }
@@ -432,6 +441,7 @@ impl UringBackend {
             table,
             fixed_buffers,
             send_pool_slot,
+            pbuf_bgids: Vec::new(),
             fixed_buffer_sends: config.fixed_buffer_sends,
             #[cfg(test)]
             probe_override: None,
@@ -549,6 +559,37 @@ impl UringBackend {
         }
     }
 
+    /// Register a provided buffer ring for multishot UDP receives on `ring`.
+    ///
+    /// # Safety
+    ///
+    /// The caller must keep `provided` alive and unmoved until either this
+    /// backend has been drained with 0 outstanding operations (which
+    /// unregisters the ring synchronously before the ring fd closes) or this
+    /// backend is dropped before any [`Op::RecvMsgMulti`] referencing
+    /// `provided` is submitted (closing the `io_uring` fd before `provided` is
+    /// unmapped).
+    pub(crate) unsafe fn register_buf_ring(
+        &mut self,
+        provided: &crate::backend::ProvidedBufRing,
+    ) -> io::Result<()> {
+        self.ring.register_buf_ring(provided).map_err(to_io)?;
+        self.pbuf_bgids.push(provided.bgid());
+        Ok(())
+    }
+
+    /// Synchronously unregister every provided buffer ring registered on
+    /// `ring`, releasing the kernel's pin on the ring pages. Only called when
+    /// `kernel_sqes == 0`.
+    fn unregister_all_buf_rings(&mut self) {
+        debug_assert_eq!(self.kernel_sqes, 0);
+        for bgid in self.pbuf_bgids.drain(..) {
+            if self.ring.unregister_buf_ring(bgid).is_err() {
+                crate::metrics::RING.increment(crate::metrics::ring::SQE_SUBMIT_FAILURES);
+            }
+        }
+    }
+
     /// Synchronously clear every occupied registered-buffer slot so its
     /// `RLIMIT_MEMLOCK` charge is released immediately instead of waiting for
     /// asynchronous ring teardown. Only called when `kernel_sqes == 0`.
@@ -596,19 +637,6 @@ impl UringBackend {
                 Kind::Send(st) if st.notif_pending > 0 || st.zc_in_flight
             )
         })
-    }
-
-    /// Read and clear the pending error (`SO_ERROR`) of the socket `fd`.
-    pub(crate) fn take_socket_error(&self, fd: UringFd) -> io::Result<Option<io::Error>> {
-        let slot = self
-            .live_slot(fd)
-            .ok_or_else(|| io::Error::from_raw_os_error(libc::EBADF))?;
-        let raw = self.raw(slot);
-        let e = socket_error(raw);
-        if e < 0 {
-            return Err(io::Error::from_raw_os_error(-e));
-        }
-        Ok((e != 0).then(|| io::Error::from_raw_os_error(e)))
     }
 
     fn live_slot(&self, fd: UringFd) -> Option<usize> {
@@ -826,7 +854,8 @@ impl UringBackend {
     fn collect(&mut self, out: &mut Vec<Completion>) {
         // `UringBackend` never sets `F_MORE` on `Recv` (no `Caps::RECV_HINTS`),
         // so `F_MORE` here appears only on a `SendZc` operation completion
-        // whose `F_NOTIF` completion is still owed.
+        // whose `F_NOTIF` completion is still owed or on a `RecvMsgMulti`
+        // completion while the multishot stays armed.
         let ended = self
             .ready
             .iter()
@@ -1306,8 +1335,25 @@ impl UringBackend {
                     self.finish_send_op(index, res);
                 }
             }
-            Kind::Connect | Kind::File | Kind::FsMeta | Kind::PidfdPoll => {
+            Kind::Connect | Kind::DatagramSend | Kind::File | Kind::FsMeta | Kind::PidfdPoll => {
                 self.finish(index, res, 0)
+            }
+            Kind::RecvMsgMulti => {
+                let mut out_flags = 0u32;
+                if let Some(bid) = cqueue::buffer_select(flags) {
+                    out_flags |= encode_buffer_flag(bid);
+                }
+                if cqueue::more(flags) {
+                    out_flags |= F_MORE;
+                    let ud = self.ops[index as usize].user_data;
+                    self.ready.push(Completion {
+                        user_data: ud,
+                        result: res,
+                        flags: out_flags,
+                    });
+                } else {
+                    self.finish(index, res, out_flags);
+                }
             }
             Kind::OpenAt { fixed_slot, phase } => {
                 let fixed_slot = *fixed_slot;
@@ -1678,7 +1724,10 @@ impl CompletionBackend for UringBackend {
             return Err(io::Error::from_raw_os_error(libc::EMFILE));
         }
         let raw = fd.as_raw_fd();
-        // Datagram receives and sends run on the raw descriptor.
+        // Keep datagram sockets non-blocking for `Op::RecvFrom` and
+        // `try_send_to` (which read/write the raw descriptor); `Caps::UDP_OPS`
+        // submits `RecvMsgMulti`, `SendDatagram`, and `SendMsgDatagram` through
+        // `sqe_fd(slot)` (fixed file when the table has room, raw otherwise).
         if kind == FdKind::Datagram {
             set_nonblocking(raw)?;
         }
@@ -1722,9 +1771,9 @@ impl CompletionBackend for UringBackend {
 
     /// [`Caps::SEND_WAITED`], [`Caps::FILE_OPS`], [`Caps::CANCEL`],
     /// [`Caps::READ_CLOSED`], [`Caps::ZERO_COPY_SENDS`], [`Caps::FS_META`],
-    /// and [`Caps::PIDFD_POLL`]; with `defer_recv_arm` configured, also
-    /// [`Caps::DEFER_RECV_ARM`]; with `fixed_buffer_sends` configured, also
-    /// [`Caps::FIXED_BUFFER_SENDS`].
+    /// [`Caps::PIDFD_POLL`], and [`Caps::UDP_OPS`]; with `defer_recv_arm`
+    /// configured, also [`Caps::DEFER_RECV_ARM`]; with `fixed_buffer_sends`
+    /// configured, also [`Caps::FIXED_BUFFER_SENDS`].
     fn caps(&self) -> Caps {
         self.caps
     }
@@ -2022,6 +2071,57 @@ impl CompletionBackend for UringBackend {
                     },
                 );
                 self.arm_poll_in(index, libc::POLLIN as u32);
+            }
+            Op::RecvMsgMulti { msg, buf_group, .. } if datagram => {
+                let index = self.new_op(user_data, slot, Kind::RecvMsgMulti);
+                // SAFETY: the driver passes a valid `*const libc::msghdr` and
+                // keeps it alive until the final completion (without `F_MORE`)
+                // arrives.
+                unsafe {
+                    self.push_op(
+                        index,
+                        TAG_MAIN,
+                        sqe::Op::RecvMsgMulti {
+                            fd,
+                            msg: msg.cast::<libc::msghdr>(),
+                            buf_group,
+                        },
+                    );
+                }
+            }
+            Op::SendDatagram { buf, len, .. } if datagram => {
+                let index = self.new_op(user_data, slot, Kind::DatagramSend);
+                // SAFETY: the driver keeps `buf..buf + len` valid until the
+                // completion arrives.
+                unsafe {
+                    self.push_op(
+                        index,
+                        TAG_MAIN,
+                        sqe::Op::Send {
+                            fd,
+                            buf,
+                            len,
+                            flags: 0,
+                        },
+                    );
+                }
+            }
+            Op::SendMsgDatagram { msg, .. } if datagram => {
+                let index = self.new_op(user_data, slot, Kind::DatagramSend);
+                // SAFETY: the driver passes a valid `*const libc::msghdr` and
+                // keeps it and its pointed-to memory valid until the
+                // completion arrives.
+                unsafe {
+                    self.push_op(
+                        index,
+                        TAG_MAIN,
+                        sqe::Op::SendMsg {
+                            fd,
+                            msg: msg.cast::<libc::msghdr>(),
+                            flags: 0,
+                        },
+                    );
+                }
             }
             Op::SockOpt { level, name, .. } if stream || datagram => {
                 let r = get_int_opt(raw, level, name);
@@ -2334,6 +2434,7 @@ impl CompletionBackend for UringBackend {
         }
         if self.kernel_sqes == 0 {
             self.unregister_all_regions();
+            self.unregister_all_buf_rings();
         }
         self.collect(out);
         match ring_err {
@@ -2347,8 +2448,9 @@ impl Drop for UringBackend {
     /// Reaps any fd-bearing completions sitting in the CQ before the ring
     /// closes. What the kernel can still write after the ring closes (the wake
     /// buffer, a send's `msghdr`) is leaked while requests remain. When none
-    /// remains, any still-registered regions are cleared synchronously so
-    /// their `RLIMIT_MEMLOCK` charge is released immediately.
+    /// remains, any still-registered regions and provided buffer rings are
+    /// cleared synchronously so their `RLIMIT_MEMLOCK` charge is released
+    /// immediately.
     fn drop(&mut self) {
         self.drained = true;
         self.reap();
@@ -2357,6 +2459,7 @@ impl Drop for UringBackend {
             std::mem::forget(std::mem::take(&mut self.ops));
         } else {
             self.unregister_all_regions();
+            self.unregister_all_buf_rings();
         }
     }
 }
@@ -3743,5 +3846,160 @@ mod tests {
         let leaked = fds_on(&path);
         let _ = std::fs::remove_file(&path);
         assert_eq!(leaked, 0, "drop leaked an open fd from FixedFdInstall");
+    }
+
+    /// `Op::RecvMsgMulti` with a provided buffer ring and `Op::SendMsgDatagram`
+    /// / `Op::SendDatagram` round-trip datagrams, report `F_MORE` and
+    /// `F_BUFFER` (`completion_buffer_id`), and terminate with `-ENOBUFS`
+    /// (without `F_MORE`) when the provided ring empties.
+    #[test]
+    fn udp_multishot_recvmsg_and_datagram_send_roundtrip_and_enobufs() {
+        use crate::backend::ProvidedBufRing;
+        use crate::backend::completion_backend::{completion_buffer_id, contract::Harness};
+        use crate::backend::uring::abi::RecvMsgOut;
+
+        let mut pbuf = ProvidedBufRing::new(42, 4, 2048).expect("provided buf ring");
+        let h = LoopbackHarness::with_setup(UringBackend::setup);
+        let mut b = UringBackend::setup(&h.limits()).expect("setup");
+        assert!(b.caps().contains(Caps::UDP_OPS));
+        // SAFETY: `pbuf` outlives `b`, which is drained and dropped first.
+        unsafe {
+            b.register_buf_ring(&pbuf).expect("register_buf_ring");
+        }
+
+        let rx_std = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind rx");
+        let rx_addr = rx_std.local_addr().expect("rx addr");
+        let tx_std = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind tx");
+        tx_std.connect(rx_addr).expect("connect tx");
+        let tx_addr = tx_std.local_addr().expect("tx addr");
+
+        let rx_fd = b
+            .register(rx_std.into(), FdKind::Datagram)
+            .expect("register rx");
+        let tx_fd = b
+            .register(tx_std.into(), FdKind::Datagram)
+            .expect("register tx");
+
+        let mut recv_msghdr: Box<libc::msghdr> = Box::new(unsafe { std::mem::zeroed() });
+        recv_msghdr.msg_namelen = std::mem::size_of::<libc::sockaddr_storage>() as u32;
+        recv_msghdr.msg_controllen = 0;
+
+        unsafe {
+            b.submit(
+                Op::RecvMsgMulti {
+                    fd: rx_fd,
+                    msg: (&*recv_msghdr as *const libc::msghdr).cast::<libc::c_void>(),
+                    buf_group: 42,
+                },
+                100,
+            )
+            .expect("submit RecvMsgMulti");
+        }
+
+        // Send 2 datagrams via connected `SendDatagram` and 3 via `SendMsgDatagram`
+        // to exhaust the 4-entry provided ring and trigger `-ENOBUFS` on the 5th.
+        let mut out = Vec::new();
+        let payloads = [b"one!", b"two!", b"thr!", b"fou!", b"fiv!"];
+        for (i, payload) in payloads.iter().enumerate().take(2) {
+            unsafe {
+                b.submit(
+                    Op::SendDatagram {
+                        fd: tx_fd,
+                        buf: payload.as_ptr(),
+                        len: payload.len() as u32,
+                    },
+                    200 + i as u64,
+                )
+                .expect("submit SendDatagram");
+            }
+            let c = wait_final(&mut b, 200 + i as u64, &mut out);
+            assert_eq!(c.result, payload.len() as i32);
+        }
+
+        let mut addr_storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        let addr_len = crate::backend::socket_addr_to_sockaddr(rx_addr, &mut addr_storage);
+        for (i, payload) in payloads.iter().enumerate().skip(2) {
+            let mut iov = libc::iovec {
+                iov_base: payload.as_ptr() as *mut libc::c_void,
+                iov_len: payload.len(),
+            };
+            let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+            msg.msg_name = &mut addr_storage as *mut _ as *mut libc::c_void;
+            msg.msg_namelen = addr_len;
+            msg.msg_iov = &mut iov;
+            msg.msg_iovlen = 1;
+            unsafe {
+                b.submit(
+                    Op::SendMsgDatagram {
+                        fd: tx_fd,
+                        msg: (&msg as *const libc::msghdr).cast::<libc::c_void>(),
+                    },
+                    200 + i as u64,
+                )
+                .expect("submit SendMsgDatagram");
+            }
+            let c = wait_final(&mut b, 200 + i as u64, &mut out);
+            assert_eq!(c.result, payload.len() as i32);
+        }
+
+        // Wait until we see 4 datagrams and the `-ENOBUFS` termination (no `F_MORE`).
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut received = Vec::new();
+        let mut saw_enobufs = false;
+        while !saw_enobufs {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for ENOBUFS; got {received:?}"
+            );
+            for c in out.drain(..) {
+                if c.user_data != 100 {
+                    continue;
+                }
+                if c.result == -libc::ENOBUFS {
+                    assert_eq!(c.flags & F_MORE, 0, "ENOBUFS must end the multishot");
+                    saw_enobufs = true;
+                } else {
+                    assert!(c.result > 0, "unexpected recvmsg result: {c:?}");
+                    assert_ne!(c.flags & F_MORE, 0, "expected F_MORE on datagram: {c:?}");
+                    let bid = completion_buffer_id(c.flags).expect("expected F_BUFFER");
+                    pbuf.on_handout();
+                    let (ptr, _) = pbuf.get_buffer(bid);
+                    let raw = unsafe { std::slice::from_raw_parts(ptr, c.result as usize) };
+                    let parsed = RecvMsgOut::parse(raw, &recv_msghdr).expect("parse RecvMsgOut");
+                    assert!(!parsed.is_payload_truncated());
+                    let mut src: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+                    let name = parsed.name_data();
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            name.as_ptr(),
+                            &mut src as *mut _ as *mut u8,
+                            name.len(),
+                        );
+                    }
+                    let peer =
+                        crate::backend::sockaddr_to_socket_addr(&src, name.len() as u32).unwrap();
+                    assert_eq!(peer, tx_addr);
+                    received.push((bid, parsed.payload_data().to_vec()));
+                }
+            }
+            if !saw_enobufs {
+                b.wait(&mut out, Some(Duration::from_millis(50)))
+                    .expect("wait");
+            }
+        }
+
+        assert_eq!(received.len(), 4);
+        assert_eq!(pbuf.free(), 0);
+        let bids: Vec<u16> = received.iter().map(|(bid, _)| *bid).collect();
+        pbuf.replenish_batch(&bids);
+        assert_eq!(pbuf.free(), 4);
+
+        assert_eq!(
+            b.drain(&mut out, Instant::now() + Duration::from_secs(5))
+                .expect("drain"),
+            0
+        );
+        drop(b);
+        drop(pbuf);
     }
 }

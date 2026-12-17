@@ -979,7 +979,10 @@ impl<S: Ring2Sys> CompletionBackend for RingkernBackend<S> {
             | Op::UnlinkAt { .. }
             | Op::MkDirAt { .. }
             | Op::PidfdPoll { .. }
-            | Op::CancelPidfd { .. } => {
+            | Op::CancelPidfd { .. }
+            | Op::RecvMsgMulti { .. }
+            | Op::SendDatagram { .. }
+            | Op::SendMsgDatagram { .. } => {
                 not_here(self, -libc::EINVAL);
             }
         }

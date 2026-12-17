@@ -45,7 +45,8 @@ pub(crate) const UD_SHUTDOWN: u8 = 6;
 /// See [`UD_RECV`]: a `Connect`. The payload is the `Driver::connect_slots`
 /// index.
 pub(crate) const UD_CONNECT: u8 = 7;
-/// See [`UD_RECV`]: a UDP socket's `RecvFrom`.
+/// See [`UD_RECV`]: a UDP socket's receive (`RecvMsgMulti` on `UringBackend`,
+/// `RecvFrom` elsewhere).
 pub(crate) const UD_UDP_RECV: u8 = 8;
 /// See [`UD_RECV`]: the `SockOpt` or `SetSockOpt` of a `SockOptFuture`.
 pub(crate) const UD_SOCKOPT: u8 = 9;
@@ -74,6 +75,11 @@ pub(crate) const UD_FS_META: u8 = 15;
 /// `WaitFuture` sequence number (`Executor::next_pidfd_seq`).
 #[cfg(uring_engine_only)]
 pub(crate) const UD_PIDFD: u8 = 16;
+/// See [`UD_RECV`]: a UDP `SendDatagram` or `SendMsgDatagram` in flight on
+/// `UringBackend`. Connection index = UDP socket index; payload =
+/// `encode_udp_send_payload(slot_idx, pool_slot)`.
+#[cfg(uring_engine_only)]
+pub(crate) const UD_UDP_SEND: u8 = 17;
 
 /// An fsync held in `Driver::write_orders` until earlier writes on the same
 /// file complete (#905).
@@ -706,8 +712,9 @@ pub(crate) fn sends_outstanding(queue: &VecDeque<PendingSend>, conn: &BackendCon
 /// be held for its `CloseDrain` (`Driver::drains_outstanding`).
 ///
 /// A connection also has at most one `SockOpt` and one `ReadClosed` in
-/// flight. A UDP socket has
-/// one `RecvFrom` and, at exit, its `Close`. A file registered with the
+/// flight. A UDP socket has one receive (`RecvMsgMulti` on `UringBackend`,
+/// `RecvFrom` elsewhere), up to `udp_send_slots` concurrent async sends on
+/// `UringBackend`, and, at exit, its `Close`. A file registered with the
 /// backend has its `Read`s and `Write`s, bounded by its subsystem's
 /// `max_commands_in_flight`, and its `Close`; a closed file's operations can
 /// still be in flight while its slot holds the next file.
@@ -748,16 +755,22 @@ fn backend_limits(config: &Config) -> Limits {
     #[cfg(not(uring_engine_only))]
     let zc_notifs = 0;
     // Headroom on `UringBackend` for concurrent `PidfdPoll` and `CancelPidfd`
-    // operations (not bounded by `max_connections`).
+    // operations (not bounded by `max_connections`), plus per-socket concurrent
+    // async UDP sends (`udp_send_slots`).
     #[cfg(uring_engine_only)]
     let pidfd_ops = 128;
     #[cfg(not(uring_engine_only))]
     let pidfd_ops = 0;
+    #[cfg(uring_engine_only)]
+    let udp_send_ops = udp * config.udp_send_slots as usize;
+    #[cfg(not(uring_engine_only))]
+    let udp_send_ops = 0;
     Limits {
         max_fds: 2 * max_connections + drain_cap + udp + 2 * max_files,
         max_in_flight: 9 * max_connections
             + 5 * drain_cap
             + 2 * udp
+            + udp_send_ops
             + max_file_ops
             + 2 * max_files
             + zc_notifs
@@ -768,31 +781,113 @@ fn backend_limits(config: &Config) -> Limits {
 
 /// The receive buffer of a UDP socket's `RecvFrom`: the largest datagram,
 /// and a GRO-coalesced one.
+#[cfg(not(uring_engine_only))]
 const UDP_RECV_LEN: usize = 1 << 16;
+
+/// Size of the per-slot control-message buffer used for `UDP_SEGMENT` cmsgs.
+/// `CMSG_SPACE(sizeof(u16))` on x86-64 is 24; 32 covers any cmsg alignment.
+#[cfg(uring_engine_only)]
+pub(crate) const UDP_GSO_CMSG_LEN: usize = 32;
+
+/// Pack a UDP send slot index and copy-pool slot into a 32-bit completion payload.
+#[cfg(uring_engine_only)]
+#[inline]
+pub(crate) fn encode_udp_send_payload(slot_idx: u16, pool_slot: u16) -> u32 {
+    ((slot_idx as u32) << 16) | (pool_slot as u32)
+}
+
+/// Inverse of [`encode_udp_send_payload`]: returns `(slot_idx, pool_slot)`.
+#[cfg(uring_engine_only)]
+#[inline]
+pub(crate) fn decode_udp_send_payload(payload: u32) -> (u16, u16) {
+    ((payload >> 16) as u16, (payload & 0xFFFF) as u16)
+}
+
+/// The largest UDP payload a single datagram, or the whole of a GSO send, can
+/// carry: the 16-bit length of an IPv4 packet less its 20-byte header and the
+/// 8-byte UDP header, or of an IPv6 payload less the UDP header.
+#[cfg(uring_engine_only)]
+pub(crate) fn udp_max_payload(peer: &SocketAddr) -> usize {
+    match peer {
+        SocketAddr::V4(_) => 65_535 - 20 - 8,
+        // A dual-stack socket sends to an IPv4-mapped peer over IPv4.
+        SocketAddr::V6(a) if a.ip().to_ipv4_mapped().is_some() => 65_535 - 20 - 8,
+        SocketAddr::V6(_) => 65_535 - 8,
+    }
+}
+
+/// One in-flight UDP send slot on `UringBackend`. Owns the pinned
+/// `sockaddr` + `iovec` + `msghdr` + `UDP_SEGMENT` cmsg buffer referenced by
+/// a single datagram send operation; returned to the freelist once the
+/// completion arrives.
+#[cfg(uring_engine_only)]
+pub(crate) struct UdpSendSlot {
+    pub(crate) send_addr: Box<libc::sockaddr_storage>,
+    #[allow(dead_code)] // referenced via raw pointer in send_msghdr
+    pub(crate) send_iov: Box<libc::iovec>,
+    pub(crate) send_msghdr: Box<libc::msghdr>,
+    pub(crate) send_cmsg_buf: Box<[u8; UDP_GSO_CMSG_LEN]>,
+    /// Whether this slot's datagram has already been resent once after an
+    /// earlier datagram's `ECONNREFUSED` on a connected socket.
+    pub(crate) resent: bool,
+    /// Whether the datagram goes to the peer the socket is connected to.
+    pub(crate) to_connected_peer: bool,
+    /// Whether this send used `Op::SendDatagram` (connected fast path, no GSO)
+    /// rather than `Op::SendMsgDatagram`.
+    pub(crate) fast_path: bool,
+    /// Buffer address and length for `Op::SendDatagram`, kept for a single
+    /// `ECONNREFUSED` retry.
+    pub(crate) fast_buf: (usize, u32),
+}
 
 pub(crate) use crate::backend::udp_drain::{UDP_LOG_INTERVAL, UDP_RECV_RETRY};
 
 /// A bound UDP socket registered with the worker's backend, and the memory
-/// its `RecvFrom` names. Boxed, so the addresses stay put while the
-/// operation is in flight.
+/// its receive and send operations name. Boxed, so the addresses stay put while
+/// operations are in flight.
 pub(crate) struct UdpSocketState {
     pub(crate) fd: BackendFd,
     /// The address the socket was connected to (`udp_bind_connected`).
     pub(crate) peer: Option<SocketAddr>,
+    #[cfg(not(uring_engine_only))]
     buf: Box<[u8]>,
+    #[cfg(not(uring_engine_only))]
     addr: Box<libc::sockaddr_storage>,
+    #[cfg(not(uring_engine_only))]
     segment: Box<u16>,
-    /// A `RecvFrom` is in flight.
-    armed: bool,
+    /// `msghdr` template for `Op::RecvMsgMulti`. Must stay heap-stable for the
+    /// lifetime of the multishot receive.
+    #[cfg(uring_engine_only)]
+    pub(crate) recv_msghdr: Box<libc::msghdr>,
+    /// First send completion errno recorded since the last report (`send_to`
+    /// or `take_error`); cleared when reported.
+    #[cfg(uring_engine_only)]
+    pub(crate) send_error: Option<i32>,
+    /// Pre-allocated per-SQE send slots and stack freelist.
+    #[cfg(uring_engine_only)]
+    pub(crate) send_slots: Box<[UdpSendSlot]>,
+    #[cfg(uring_engine_only)]
+    pub(crate) send_freelist: Vec<u16>,
+    /// A `RecvFrom` (mio/Ringkern) or `RecvMsgMulti` (`UringBackend`) is in
+    /// flight.
+    pub(crate) armed: bool,
     /// Receive errors since the last datagram or the last delay after a
     /// `Stop` error (`udp_drain_action` in the event loop).
     pub(crate) errors: u32,
-    /// When to arm the next `RecvFrom`, after an error for which
+    /// When to arm the next receive, after an error for which
     /// `udp_drain_action` returns `Stop` or a refused submit; `None` when it
     /// is armed or due at once.
     retry_at: Option<std::time::Instant>,
     /// When a receive failure was last logged (`udp_log_due`).
     logged_at: Option<std::time::Instant>,
+}
+
+#[cfg(uring_engine_only)]
+impl UdpSocketState {
+    /// Sends currently in flight on this socket.
+    pub(crate) fn sends_in_flight(&self) -> usize {
+        self.send_slots.len() - self.send_freelist.len()
+    }
 }
 
 /// The state of a connection's `SockOptFuture` (`send_buffer_size`,
@@ -816,9 +911,10 @@ const DISK_IO_EXIT_BOUND: std::time::Duration = std::time::Duration::from_secs(1
 /// Per-worker portable driver state.
 ///
 /// `backend` is declared first so it drops before `send_copy_pool`,
-/// `send_slab`, `send_slots`, `recv_slots`, and `close_drain_buf`: on
-/// `UringBackend` the ring unregisters the send pool and closes before any
-/// backing memory is unmapped.
+/// `send_slab`, `send_slots`, `recv_slots`, `close_drain_buf`, `udp_sockets`,
+/// and `udp_provided_bufs`: on `UringBackend` the ring unregisters the send
+/// pool and provided buffer rings and closes before any backing memory is
+/// unmapped.
 pub(crate) struct Driver {
     /// The worker's backend: every connection's stream, every UDP socket
     /// and, where it runs their operations (`Caps::FILE_OPS`), a duplicate
@@ -1060,9 +1156,26 @@ pub(crate) struct Driver {
     pub(crate) track_room_waits: bool,
     /// Bound UDP sockets (one per `config.udp_bind` address).
     pub(crate) udp_sockets: Vec<UdpSocketState>,
-    /// Whether UDP GRO was requested; when set, each `RecvFrom` asks for the
-    /// `UDP_GRO` segment size, which only Linux reports.
+    /// Whether UDP GRO was requested; when set, each receive asks for the
+    /// `UDP_GRO` segment size (Linux only).
     pub(crate) udp_gro: bool,
+    /// Per-socket provided buffer rings for multishot UDP `recvmsg` on
+    /// `UringBackend`. Declared after `backend` so `backend` drops and closes
+    /// the io_uring fd before these rings are unmapped.
+    #[cfg(uring_engine_only)]
+    pub(crate) udp_provided_bufs: Vec<crate::backend::ProvidedBufRing>,
+    /// `(udp_index, bid)` pairs queued for return to their provided buffer
+    /// rings before the next backend wait.
+    #[cfg(uring_engine_only)]
+    pub(crate) udp_pending_replenish: Vec<(u32, u16)>,
+    /// UDP socket indices whose multishot receive ended with `ENOBUFS` and
+    /// wait for a buffer to return before re-arming.
+    #[cfg(uring_engine_only)]
+    pub(crate) udp_awaiting_buffers: Vec<u32>,
+    /// Timestamp captured once at the start of each completion batch for
+    /// `UdpRecvHalf::recv_batch_timed`.
+    #[cfg(uring_engine_only)]
+    pub(crate) udp_batch_recv_at: std::time::Instant,
 
     // ── Disk I/O pool state ─────────���───────────────────────────────
     /// Disk I/O response channel (worker-local receive end).
@@ -1385,38 +1498,271 @@ impl Driver {
         self.backend_conns[idx].fd.is_some()
     }
 
-    /// Arm UDP socket `idx`'s `RecvFrom`, unless one is in flight.
+    /// Arm UDP socket `idx`'s receive (`RecvMsgMulti` on `UringBackend`,
+    /// `RecvFrom` elsewhere), unless one is already in flight.
     pub(crate) fn arm_udp_recv(&mut self, idx: usize) {
-        let gro = self.udp_gro;
-        let u = &mut self.udp_sockets[idx];
-        if u.armed {
+        if idx >= self.udp_sockets.len() || self.udp_sockets[idx].armed {
             return;
         }
-        let op = Op::RecvFrom {
-            fd: u.fd,
-            buf: u.buf.as_mut_ptr(),
-            len: u.buf.len() as u32,
-            addr: &mut *u.addr,
-            segment: if gro {
-                &mut *u.segment
-            } else {
-                std::ptr::null_mut()
-            },
+        #[cfg(uring_engine_only)]
+        let op = {
+            let bgid = self.udp_provided_bufs[idx].bgid();
+            // Reset msg_namelen in case the kernel cleared it during teardown.
+            self.udp_sockets[idx].recv_msghdr.msg_namelen =
+                std::mem::size_of::<libc::sockaddr_storage>() as u32;
+            let u = &self.udp_sockets[idx];
+            Op::RecvMsgMulti {
+                fd: u.fd,
+                msg: (&*u.recv_msghdr as *const libc::msghdr).cast::<libc::c_void>(),
+                buf_group: bgid,
+            }
         };
-        // SAFETY: the buffers are boxed in `udp_sockets`, which keeps them
-        // until the worker exits, and nothing else touches them while the
-        // operation is in flight (`armed`). `Driver::drop` drains the
-        // backend before they go.
+        #[cfg(not(uring_engine_only))]
+        let op = {
+            let gro = self.udp_gro;
+            let u = &mut self.udp_sockets[idx];
+            Op::RecvFrom {
+                fd: u.fd,
+                buf: u.buf.as_mut_ptr(),
+                len: u.buf.len() as u32,
+                addr: &mut *u.addr,
+                segment: if gro {
+                    &mut *u.segment
+                } else {
+                    std::ptr::null_mut()
+                },
+            }
+        };
+        // SAFETY: the buffers / `recv_msghdr` are boxed in `udp_sockets`,
+        // which keeps them until the worker exits, and `Driver::drop` drains
+        // the backend before they drop (or leaks them if drain timed out).
         match unsafe {
             self.backend
                 .submit(op, encode_user_data(UD_UDP_RECV, 0, idx as u32))
         } {
-            Ok(()) => u.armed = true,
+            Ok(()) => self.udp_sockets[idx].armed = true,
             Err(e) => {
-                u.retry_at = Some(std::time::Instant::now() + UDP_RECV_RETRY);
+                self.udp_sockets[idx].retry_at = Some(std::time::Instant::now() + UDP_RECV_RETRY);
                 if self.udp_log_due(idx) {
                     log::warn!("UDP socket {idx}: receive not armed: {e}");
                 }
+            }
+        }
+    }
+
+    /// Handle the end of UDP socket `idx`'s multishot receive on `UringBackend`.
+    #[cfg(uring_engine_only)]
+    pub(crate) fn on_udp_recv_ended(&mut self, idx: usize, errno: i32) {
+        use crate::backend::udp_drain::{DrainAction, udp_drain_action};
+        match errno {
+            libc::ECANCELED | libc::EBADF => {}
+            0 => {
+                if let Some(sock) = self.udp_sockets.get_mut(idx) {
+                    sock.errors = 0;
+                }
+                self.arm_udp_recv(idx);
+            }
+            libc::ENOBUFS => {
+                crate::metrics::POOL.increment(crate::metrics::pool::BUFFER_RING_EMPTY);
+                self.udp_awaiting_buffers.push(idx as u32);
+            }
+            _ => {
+                if idx >= self.udp_sockets.len() {
+                    return;
+                }
+                let e = io::Error::from_raw_os_error(errno);
+                let errors = self.udp_sockets[idx].errors;
+                match udp_drain_action(&e, errors) {
+                    DrainAction::Retry | DrainAction::Skip => {
+                        self.udp_sockets[idx].errors = errors + 1;
+                        self.arm_udp_recv(idx);
+                    }
+                    DrainAction::Stop => {
+                        self.udp_sockets[idx].errors = 0;
+                        self.udp_sockets[idx].retry_at =
+                            Some(std::time::Instant::now() + UDP_RECV_RETRY);
+                        if self.udp_log_due(idx) {
+                            log::warn!(
+                                "udp socket {idx}: receive ended, next receive in {} ms: {e}",
+                                UDP_RECV_RETRY.as_millis()
+                            );
+                        }
+                        crate::metrics::UDP.increment(crate::metrics::udp::RECV_DELAYED);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Return consumed UDP buffers to their provided buffer rings, and re-arm
+    /// any socket waiting for a buffer once its ring has one free.
+    #[cfg(uring_engine_only)]
+    pub(crate) fn return_udp_buffers(&mut self) {
+        for (udp_index, bid) in self.udp_pending_replenish.drain(..) {
+            self.udp_provided_bufs[udp_index as usize].replenish_batch(&[bid]);
+        }
+        let mut awaiting = std::mem::take(&mut self.udp_awaiting_buffers);
+        awaiting.retain(|&udp_index| {
+            let free = self.udp_provided_bufs[udp_index as usize].free() > 0;
+            if free {
+                self.arm_udp_recv(udp_index as usize);
+            }
+            !free
+        });
+        awaiting.append(&mut self.udp_awaiting_buffers);
+        self.udp_awaiting_buffers = awaiting;
+    }
+
+    /// Record the errno of a UDP send that failed in its completion, unless
+    /// an earlier failure on the socket has not been reported yet.
+    #[cfg(uring_engine_only)]
+    pub(crate) fn store_udp_send_error(&mut self, udp_index: u32, errno: i32) {
+        if let Some(sock) = self.udp_sockets.get_mut(udp_index as usize)
+            && sock.send_error.is_none()
+        {
+            sock.send_error = Some(errno);
+        }
+    }
+
+    /// Take the error [`store_udp_send_error`](Self::store_udp_send_error)
+    /// recorded on socket `udp_index`.
+    #[cfg(uring_engine_only)]
+    pub(crate) fn take_udp_send_error(&mut self, udp_index: u32) -> Option<io::Error> {
+        self.udp_sockets
+            .get_mut(udp_index as usize)?
+            .send_error
+            .take()
+            .map(io::Error::from_raw_os_error)
+    }
+
+    /// Whether any UDP socket has an async send currently in flight.
+    #[cfg(uring_engine_only)]
+    pub(crate) fn udp_sends_in_flight(&self) -> bool {
+        self.udp_sockets.iter().any(|s| s.sends_in_flight() > 0)
+    }
+
+    /// Send a UDP datagram asynchronously through the send copy pool and
+    /// `UringBackend`, with optional `UDP_SEGMENT` GSO segmentation.
+    #[cfg(uring_engine_only)]
+    pub(crate) fn udp_send_to(
+        &mut self,
+        udp_index: u32,
+        peer: SocketAddr,
+        data: &[u8],
+        gso_segment_size: Option<u16>,
+    ) -> Result<(), crate::error::UdpSendError> {
+        let idx = udp_index as usize;
+        if idx >= self.udp_sockets.len() {
+            return Err(crate::error::UdpSendError::Io(io::Error::other(
+                "invalid UDP socket index",
+            )));
+        }
+
+        if let Some(err) = self.take_udp_send_error(udp_index) {
+            return Err(crate::error::UdpSendError::Io(err));
+        }
+
+        if data.len() > udp_max_payload(&peer) {
+            return Err(crate::error::UdpSendError::Io(
+                io::Error::from_raw_os_error(libc::EMSGSIZE),
+            ));
+        }
+
+        let slot_size = self.send_copy_pool.slot_size() as usize;
+        if data.len() > slot_size {
+            return Err(crate::error::UdpSendError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "datagram size {} exceeds send_copy_slot_size {}",
+                    data.len(),
+                    slot_size
+                ),
+            )));
+        }
+        if let Some(seg) = gso_segment_size
+            && (seg == 0 || (seg as usize) > data.len())
+        {
+            return Err(crate::error::UdpSendError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "GSO segment size {} invalid for {}-byte buffer",
+                    seg,
+                    data.len()
+                ),
+            )));
+        }
+
+        let slot_idx = self.udp_sockets[idx]
+            .send_freelist
+            .pop()
+            .ok_or(crate::error::UdpSendError::PoolExhausted)?;
+
+        let owner = crate::buffer::send_copy::SlotOwner::NONE;
+        let (pool_slot, ptr, len) = match self.send_copy_pool.copy_in(owner, data) {
+            Some(v) => v,
+            None => {
+                self.udp_sockets[idx].send_freelist.push(slot_idx);
+                return Err(crate::error::UdpSendError::PoolExhausted);
+            }
+        };
+
+        let fd = self.udp_sockets[idx].fd;
+        let to_connected_peer = self.udp_sockets[idx].peer.is_some_and(|p| p == peer);
+        let use_send_fast_path = gso_segment_size.is_none() && to_connected_peer;
+
+        let slot = &mut self.udp_sockets[idx].send_slots[slot_idx as usize];
+        slot.resent = false;
+        slot.to_connected_peer = to_connected_peer;
+        slot.fast_path = use_send_fast_path;
+
+        let payload = encode_udp_send_payload(slot_idx, pool_slot);
+        let ud = encode_user_data(UD_UDP_SEND, udp_index, payload);
+
+        let op = if use_send_fast_path {
+            slot.fast_buf = (ptr as usize, len);
+            Op::SendDatagram { fd, buf: ptr, len }
+        } else {
+            let addr_len = crate::backend::socket_addr_to_sockaddr(peer, &mut slot.send_addr);
+            slot.send_iov.iov_base = ptr as *mut libc::c_void;
+            slot.send_iov.iov_len = len as usize;
+            slot.send_msghdr.msg_namelen = addr_len;
+            if let Some(seg_size) = gso_segment_size {
+                let cmsg_total = unsafe { libc::CMSG_SPACE(std::mem::size_of::<u16>() as u32) };
+                debug_assert!(
+                    (cmsg_total as usize) <= UDP_GSO_CMSG_LEN,
+                    "UDP_GSO_CMSG_LEN too small for cmsg_space"
+                );
+                let buf = slot.send_cmsg_buf.as_mut_ptr();
+                // SAFETY: `slot.send_cmsg_buf` is boxed in `UdpSendSlot` and
+                // stays valid until the send completion arrives.
+                unsafe {
+                    std::ptr::write_bytes(buf, 0, UDP_GSO_CMSG_LEN);
+                    slot.send_msghdr.msg_control = buf as *mut libc::c_void;
+                    slot.send_msghdr.msg_controllen = cmsg_total as _;
+                    let cmsg = libc::CMSG_FIRSTHDR(&*slot.send_msghdr);
+                    (*cmsg).cmsg_level = libc::IPPROTO_UDP;
+                    (*cmsg).cmsg_type = libc::UDP_SEGMENT;
+                    (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<u16>() as u32) as _;
+                    let data_ptr = libc::CMSG_DATA(cmsg) as *mut u16;
+                    std::ptr::write_unaligned(data_ptr, seg_size);
+                }
+            } else {
+                slot.send_msghdr.msg_controllen = 0;
+            }
+            Op::SendMsgDatagram {
+                fd,
+                msg: (&*slot.send_msghdr as *const libc::msghdr).cast::<libc::c_void>(),
+            }
+        };
+
+        // SAFETY: `pool_slot` and `slot` remain pinned and untouched until the
+        // `UD_UDP_SEND` completion arrives (or `Driver::drop` drains/leaks).
+        match unsafe { self.backend.submit(op, ud) } {
+            Ok(()) => Ok(()),
+            Err(_) => {
+                self.send_copy_pool.release(pool_slot);
+                self.udp_sockets[idx].send_freelist.push(slot_idx);
+                Err(crate::error::UdpSendError::SubmissionQueueFull)
             }
         }
     }
@@ -1435,6 +1781,7 @@ impl Driver {
     }
 
     /// Arm UDP socket `idx`'s next `RecvFrom` at `at` instead of now.
+    #[cfg(not(uring_engine_only))]
     pub(crate) fn retry_udp_recv_at(&mut self, idx: usize, at: std::time::Instant) {
         self.udp_sockets[idx].retry_at = Some(at);
     }
@@ -1444,8 +1791,8 @@ impl Driver {
         self.udp_sockets.iter().filter_map(|u| u.retry_at).min()
     }
 
-    /// Arm the `RecvFrom` of each UDP socket whose retry time is at or
-    /// before `now`.
+    /// Arm the receive (`RecvMsgMulti` on `UringBackend`, `RecvFrom`
+    /// elsewhere) of each UDP socket whose retry time is at or before `now`.
     pub(crate) fn arm_due_udp_recvs(&mut self, now: std::time::Instant) {
         for idx in 0..self.udp_sockets.len() {
             if self.udp_sockets[idx].retry_at.is_some_and(|at| at <= now) {
@@ -1459,6 +1806,7 @@ impl Driver {
     /// its source and its GRO segment size, or `None` after an error or
     /// for a source address of an unknown family. Leaves the socket
     /// unarmed.
+    #[cfg(not(uring_engine_only))]
     pub(crate) fn take_udp_datagram(
         &mut self,
         idx: usize,
@@ -1631,6 +1979,19 @@ impl Driver {
         disk_io_pool: Option<Arc<DiskIoPool>>,
     ) -> io::Result<Self> {
         let max_conn = config.max_connections as usize;
+        // Allocate UDP provided buffer rings before `backend` so on any early
+        // `?` return `backend` drops (closing the `io_uring` fd before any
+        // `RecvMsgMulti` was ever submitted) before these rings are unmapped.
+        #[cfg(uring_engine_only)]
+        let udp_provided_bufs: Vec<crate::backend::ProvidedBufRing> = (0..config.udp_bind.len())
+            .map(|i| {
+                crate::backend::ProvidedBufRing::new(
+                    config.udp_recv_buffer.bgid + i as u16,
+                    config.udp_recv_buffer.ring_size,
+                    config.udp_recv_buffer.buffer_size,
+                )
+            })
+            .collect::<io::Result<Vec<_>>>()?;
         #[cfg(uring_engine_only)]
         let (send_copy_pool, mut backend, tls_zc_fixed_buf) = {
             let mut pool;
@@ -1739,6 +2100,17 @@ impl Driver {
             }
         };
 
+        #[cfg(uring_engine_only)]
+        for udp_bufs in &udp_provided_bufs {
+            // SAFETY: `udp_provided_bufs` outlives `backend` both on early
+            // error (declared before `backend`, with no `RecvMsgMulti` yet
+            // submitted) and in `Driver` (declared after `backend`, which
+            // drains and unregisters on normal drop or leaks on timeout).
+            unsafe {
+                backend.register_buf_ring(udp_bufs)?;
+            }
+        }
+
         // Bind UDP sockets and register them with the backend.
         //
         // We can't use `std::net::UdpSocket::bind` here because it binds
@@ -1752,7 +2124,10 @@ impl Driver {
                 bind_udp_with_reuseport(*addr, config.udp_gro, config.take_udp_reserved(i))
                     .map_err(|e| io::Error::new(e.kind(), format!("UDP bind {addr}: {e}")))?;
             // A connected bind: the kernel then delivers only datagrams from
-            // `peer`, as on io_uring. A send to `peer` tells the backend so
+            // `peer`, as on io_uring. On `UringBackend`, non-GSO sends to
+            // `peer` use `Op::SendDatagram` while receives still use
+            // `Op::RecvMsgMulti` (keeping `UDP_GRO` segment sizes and
+            // `MSG_TRUNC`). Elsewhere a send to `peer` tells the backend so
             // (`try_send_to`'s `connected`), and the backend sends without an
             // address.
             let peer = config.udp_connect_peers.get(i).copied().flatten();
@@ -1762,19 +2137,79 @@ impl Driver {
                 })?;
             }
             let fd = backend.register(std_socket.into(), FdKind::Datagram)?;
-            // SAFETY: plain data, written by each `RecvFrom`.
-            let addr: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
-            udp_sockets.push(UdpSocketState {
-                fd,
-                peer,
-                buf: vec![0u8; UDP_RECV_LEN].into_boxed_slice(),
-                addr: Box::new(addr),
-                segment: Box::new(0),
-                armed: false,
-                errors: 0,
-                retry_at: None,
-                logged_at: None,
-            });
+            #[cfg(not(uring_engine_only))]
+            {
+                // SAFETY: plain data, written by each `RecvFrom`.
+                let addr: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+                udp_sockets.push(UdpSocketState {
+                    fd,
+                    peer,
+                    buf: vec![0u8; UDP_RECV_LEN].into_boxed_slice(),
+                    addr: Box::new(addr),
+                    segment: Box::new(0),
+                    armed: false,
+                    errors: 0,
+                    retry_at: None,
+                    logged_at: None,
+                });
+            }
+            #[cfg(uring_engine_only)]
+            {
+                let mut recv_msghdr: Box<libc::msghdr> = Box::new(unsafe { std::mem::zeroed() });
+                recv_msghdr.msg_namelen = std::mem::size_of::<libc::sockaddr_storage>() as u32;
+                recv_msghdr.msg_controllen = if config.udp_gro {
+                    crate::backend::udp_gro::UDP_GRO_CMSG_LEN
+                } else {
+                    0
+                };
+                recv_msghdr.msg_iov = std::ptr::null_mut();
+                recv_msghdr.msg_iovlen = 0;
+
+                let send_slots_count = config.udp_send_slots;
+                let mut slots: Vec<UdpSendSlot> = Vec::with_capacity(send_slots_count as usize);
+                for _ in 0..send_slots_count {
+                    let mut send_addr: Box<libc::sockaddr_storage> =
+                        Box::new(unsafe { std::mem::zeroed() });
+                    let mut send_iov = Box::new(libc::iovec {
+                        iov_base: std::ptr::null_mut(),
+                        iov_len: 0,
+                    });
+                    let mut send_msghdr: Box<libc::msghdr> =
+                        Box::new(unsafe { std::mem::zeroed() });
+                    let mut send_cmsg_buf: Box<[u8; UDP_GSO_CMSG_LEN]> =
+                        Box::new([0u8; UDP_GSO_CMSG_LEN]);
+
+                    send_msghdr.msg_name = &mut *send_addr as *mut _ as *mut libc::c_void;
+                    send_msghdr.msg_iov = &mut *send_iov as *mut libc::iovec;
+                    send_msghdr.msg_iovlen = 1;
+                    send_msghdr.msg_control = send_cmsg_buf.as_mut_ptr() as *mut libc::c_void;
+                    send_msghdr.msg_controllen = 0;
+
+                    slots.push(UdpSendSlot {
+                        send_addr,
+                        send_iov,
+                        send_msghdr,
+                        send_cmsg_buf,
+                        resent: false,
+                        to_connected_peer: false,
+                        fast_path: false,
+                        fast_buf: (0, 0),
+                    });
+                }
+                let send_freelist: Vec<u16> = (0..send_slots_count).rev().collect();
+                udp_sockets.push(UdpSocketState {
+                    fd,
+                    peer,
+                    recv_msghdr,
+                    send_error: None,
+                    send_slots: slots.into_boxed_slice(),
+                    send_freelist,
+                    armed: false,
+                    errors: 0,
+                    retry_at: None,
+                    logged_at: None,
+                });
+            }
         }
         let backend_files = backend.caps().contains(Caps::FILE_OPS);
         let defer_recv_arm = config.defer_recv_arm && backend.caps().contains(Caps::DEFER_RECV_ARM);
@@ -1912,6 +2347,14 @@ impl Driver {
             track_room_waits: config.send_admission_order.lets_pass(),
             udp_sockets,
             udp_gro: config.udp_gro,
+            #[cfg(uring_engine_only)]
+            udp_provided_bufs,
+            #[cfg(uring_engine_only)]
+            udp_pending_replenish: Vec::new(),
+            #[cfg(uring_engine_only)]
+            udp_awaiting_buffers: Vec::new(),
+            #[cfg(uring_engine_only)]
+            udp_batch_recv_at: std::time::Instant::now(),
             disk_io_rx,
             disk_io_tx,
             disk_io_pool,
@@ -4123,6 +4566,8 @@ impl Drop for Driver {
             {
                 self.send_slab.leak_in_flight();
                 self.send_copy_pool.leak_backing();
+                std::mem::forget(std::mem::take(&mut self.udp_provided_bufs));
+                std::mem::forget(std::mem::take(&mut self.udp_sockets));
             }
         }
     }

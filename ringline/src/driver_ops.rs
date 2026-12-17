@@ -544,16 +544,18 @@ pub(crate) trait DriverIo {
     ) -> Result<(), crate::error::UdpSendError>;
 
     /// Take socket `udp_index`'s pending send error: on the io_uring driver
-    /// the first send completion error since the last report, on the
-    /// portable driver the socket's `SO_ERROR`.
+    /// and in a `ringline_uring_backend` build, the first send completion error
+    /// since the last report; elsewhere on the portable driver, the socket's
+    /// `SO_ERROR`.
     fn udp_take_error(&mut self, udp_index: u32) -> io::Result<Option<io::Error>>;
 
     /// Return a received datagram's provided buffer `bid` to socket
-    /// `udp_index`'s ring. The portable driver hands out no such buffer.
+    /// `udp_index`'s ring. A no-op on `MioBackend` and `RingkernBackend`,
+    /// which hand out no provided buffers.
     fn release_udp_buf(&mut self, udp_index: u32, bid: u16);
 
     /// The body of `UdpSendReadyFuture::poll`. `yielded` is the future's own
-    /// state, which only the portable driver uses.
+    /// state, used only on `MioBackend` and `RingkernBackend`.
     fn poll_udp_send_ready(
         &mut self,
         executor: &mut Executor,
@@ -597,7 +599,8 @@ pub(crate) trait DriverLaunch {
     /// to it, fitting the ring sizes in `config` when the hard limit is too
     /// low. Runs before the descriptor-limit check, since it can lower
     /// `max_connections`. Always `Ok` on `MioBackend` and `RingkernBackend`;
-    /// `UringBackend` checks its rings and configured `registered_regions`.
+    /// `UringBackend` checks its rings, configured `registered_regions`,
+    /// registered TLS send pool, and UDP provided buffer rings.
     fn ensure_memlock_limit(
         config: &mut crate::config::Config,
         workers: usize,

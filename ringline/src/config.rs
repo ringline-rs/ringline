@@ -1846,12 +1846,12 @@ impl ConfigBuilder {
     /// The `bgid` is left at its default; override it with
     /// [`udp_recv_buffer_bgid`](Self::udp_recv_buffer_bgid).
     ///
-    /// On io_uring every bound UDP socket has a ring of its own on each worker,
-    /// so memory use is `ring_size * buffer_size` per socket and worker. A
-    /// process binding many sockets should choose a small ring. On a kernel
-    /// that charges rings (Linux 6.14 to 7.2, except 7.2.y from 7.2.11 and
-    /// 6.18.y from 6.18.58) each ring also charges at least one page to
-    /// `RLIMIT_MEMLOCK`.
+    /// On io_uring and in a `--cfg ringline_uring_backend` build, every bound
+    /// UDP socket has a ring of its own on each worker, so memory use is
+    /// `ring_size * buffer_size` per socket and worker. A process binding many
+    /// sockets should choose a small ring. On a kernel that charges rings
+    /// (Linux 6.14 to 7.2, except 7.2.y from 7.2.11 and 6.18.y from 6.18.58)
+    /// each ring also charges at least one page to `RLIMIT_MEMLOCK`.
     pub fn udp_recv_buffer(mut self, ring_size: u16, buffer_size: u32) -> Self {
         self.config.udp_recv_buffer.ring_size = ring_size;
         self.config.udp_recv_buffer.buffer_size = buffer_size;
@@ -1870,13 +1870,14 @@ impl ConfigBuilder {
     /// Datagrams that arrive while the queue is full are dropped and
     /// counted in `udp::DATAGRAMS_DROPPED`. Default: 1024.
     ///
-    /// On the io_uring backend each queued datagram pins one provided
-    /// ring buffer until it is consumed, so the effective capacity is
-    /// clamped to `udp_recv_buffer` ring_size. At that depth the socket
-    /// stops reading: later datagrams wait in its kernel receive buffer
-    /// and the kernel drops what does not fit, which this counter does not
-    /// see. The mio backend copies datagrams into owned buffers and
-    /// honors the full configured depth.
+    /// On the io_uring backend and in a `--cfg ringline_uring_backend` build,
+    /// each queued datagram pins one provided ring buffer until it is
+    /// consumed, so the effective capacity is clamped to `udp_recv_buffer`
+    /// ring_size. At that depth the socket stops reading: later datagrams wait
+    /// in its kernel receive buffer and the kernel drops what does not fit,
+    /// which this counter does not see. On mio outside `ringline_uring_backend`,
+    /// datagrams are copied into owned buffers and the full configured depth
+    /// is honored.
     pub fn udp_recv_queue_capacity(mut self, capacity: usize) -> Self {
         self.config.udp_recv_queue_capacity = capacity;
         self

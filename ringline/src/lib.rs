@@ -168,10 +168,17 @@
 //! reads and writes of up to 0x7fff_f000 bytes run on the ring, using
 //! `READ_FIXED` and `WRITE_FIXED` when their buffer names a registered region;
 //! file reads and writes longer than 0x7fff_f000 bytes fall back to the
-//! disk-I/O thread pool. Launch checks
-//! the kernel version and `RLIMIT_MEMLOCK` (for each worker's ring, configured
-//! regions, and registered TLS send pool when enabled, not UDP provided buffer
-//! rings) and runs the fixed-buffer send probe as the io_uring driver does.
+//! disk-I/O thread pool. UDP sockets use multishot `RECVMSG` with per-socket
+//! provided buffer rings (preserving `UDP_GRO` segment boundaries and
+//! `MSG_TRUNC` dropping on both connected and unconnected sockets) and
+//! asynchronous datagram sends with up to [`ConfigBuilder::udp_send_slots`]
+//! operations in flight per socket and `UDP_SEGMENT` GSO, so
+//! [`supports`]`(`[`Capability::UdpSendSlots`]`)` and
+//! [`supports`]`(`[`Capability::UdpRecvBufferRing`]`)` return `true`. Launch
+//! checks the kernel version and `RLIMIT_MEMLOCK` (for each worker's ring,
+//! configured regions, registered TLS send pool when enabled, and UDP provided
+//! buffer rings) and runs the fixed-buffer send probe as the io_uring driver
+//! does.
 //!
 //! The portable driver on Ringkern: an experimental build for Hermit
 //! unikernels on Ringkern, a Hermit fork. The `ringkern-backend` feature runs
@@ -411,13 +418,14 @@ pub enum Capability {
 /// [`Backend`].
 pub fn supports(cap: Capability) -> bool {
     match cap {
-        // Properties of the io_uring driver's UDP path. The portable driver
-        // sends with a synchronous `send_to` and receives into its own
-        // buffer on every backend, io_uring included, so its build never
-        // reports them, even if `has_io_uring` were set beside it. On the
-        // Ringkern backend there is no UDP at all.
+        // Supported on the io_uring driver and on the portable driver running
+        // on `UringBackend` (`--cfg ringline_uring_backend`), both of which
+        // use per-socket provided buffer rings with multishot `RECVMSG` and
+        // copy-pool-backed asynchronous UDP send slots. On `MioBackend`, UDP
+        // sends are synchronous and receives read into an owned 64 KiB buffer;
+        // on the Ringkern backend there is no UDP at all.
         Capability::UdpSendSlots | Capability::UdpRecvBufferRing => {
-            cfg!(all(has_io_uring, not(uring_engine_only)))
+            cfg!(any(has_io_uring, uring_engine_only))
         }
     }
 }
