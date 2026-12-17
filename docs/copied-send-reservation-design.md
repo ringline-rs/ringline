@@ -349,8 +349,8 @@ that sends a response wider than the free pool, gets `Err`, waits one tick,
 retries, and the client receives exactly one copy of the response. On mio
 this passes today (Vec-backed) and pins the contract; on io_uring it fails
 before this PR (duplicate prefix) — verified red-then-green on the VM. In a
-`ringline_uring_backend` build, where a plaintext `send` later came to copy
-into pool slots, the first attempt is refused as on io_uring.
+`ringline_uring_backend` build a plaintext `send` copies into pool slots,
+so the first attempt is refused as on io_uring.
 
 ## Verification
 

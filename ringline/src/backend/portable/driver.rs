@@ -5971,18 +5971,31 @@ pub(crate) mod tests {
     const ROOM_FILL: usize = 16 << 20;
 
     /// Queue `len` bytes of `b'f'` on connection `idx` as one entry, settling
-    /// `id` when given: the entry `send_awaited` (or, without an id, `send`)
-    /// queues outside a `ringline_uring_backend` build. In that build a
-    /// plaintext send copies into `SendCopyPool` slots, which these tests'
-    /// pools are too small to hold `ROOM_FILL` in; the tests are about one
-    /// entry larger than the socket takes.
+    /// `id` when given, through `send_awaited` (or, without an id, `send`).
+    /// In a `ringline_uring_backend` build a plaintext send copies into
+    /// `SendCopyPool` slots, which these tests' pools are too small to hold
+    /// `ROOM_FILL` in, so there the entry `send_awaited` queues elsewhere is
+    /// pushed directly: the tests are about one entry larger than the socket
+    /// takes.
     fn queue_fill(driver: &mut Driver, idx: usize, len: usize, id: Option<SendId>) {
         let data = vec![b'f'; len];
-        let entry = match id {
-            Some(id) => PendingSend::awaited(data, id, len as u32),
-            None => PendingSend::plain(data),
-        };
-        driver.queue_send(idx, entry);
+        #[cfg(not(uring_engine_only))]
+        {
+            let conn = token(driver, idx as u32);
+            match id {
+                Some(id) => driver.make_ctx().send_awaited(conn, &data, id),
+                None => driver.make_ctx().send(conn, &data),
+            }
+            .expect("queued");
+        }
+        #[cfg(uring_engine_only)]
+        {
+            let entry = match id {
+                Some(id) => PendingSend::awaited(data, id, len as u32),
+                None => PendingSend::plain(data),
+            };
+            driver.queue_send(idx, entry);
+        }
     }
 
     /// Have `client` read `len` bytes while the driver sends, until the
@@ -8332,8 +8345,9 @@ pub(crate) mod tests {
             assert_eq!(got, payload);
         }
 
-        /// A short send keeps every slot of the message until the operation
-        /// that writes its last byte completes, then returns them.
+        /// A short send keeps the slot still being written, and the message's
+        /// id unsettled, until the operation that writes its last byte
+        /// completes; every slot is free once it has.
         #[test]
         fn a_short_send_keeps_its_slots_until_the_last_byte() {
             const PAYLOAD: usize = 1024 * 1024;

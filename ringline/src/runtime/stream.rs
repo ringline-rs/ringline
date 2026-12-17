@@ -34,8 +34,8 @@
 //! Writes: `poll_write` never returns `Pending`. It copies at most one send
 //! pool slot (`send_copy_slot_size`) per call and returns the length copied.
 //! When the pool is exhausted on io_uring, and in a
-//! `--cfg ringline_uring_backend` build, it returns an `Err`; on mio outside
-//! that build a plaintext connection's send queue is unbounded. A write after `poll_close` on an open connection fails
+//! `--cfg ringline_uring_backend` build, it returns an `Err`; on
+//! `MioBackend` the send queue is unbounded. A write after `poll_close` on an open connection fails
 //! with `BrokenPipe` (`EPIPE`), on both backends, because `poll_close` calls
 //! `shutdown_write`; writes made before it still go out ahead of the FIN.
 //! `poll_flush` resolves when every send this stream has queued has

@@ -145,8 +145,8 @@ async fn poll_once<F: Future + Unpin>(f: &mut F) -> Poll<F::Output> {
 }
 
 /// More than the socket buffers take, on a connection whose peer does not
-/// read: a zero-copy guard on io_uring, 16 MiB of plain sends (which take no
-/// pool slot) on mio.
+/// read: a zero-copy guard on io_uring and in a `ringline_uring_backend`
+/// build, 16 MiB of plain sends (which take no pool slot) on `MioBackend`.
 #[cfg(any(has_io_uring, uring_engine_only))]
 fn fill_socket(conn: &mut Connection) {
     let big = vec![SendPart::Guard(guard(8 << 20))];

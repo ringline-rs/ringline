@@ -28,7 +28,7 @@ until its last byte reaches the socket, then releases it. The data still
 goes through a `Vec` (one copy, like every mio send); no byte is ever
 written into pool memory on this backend.
 
-A `ringline_uring_backend` build, added later, does write into the pool on
+A `ringline_uring_backend` build does write into the pool on
 the portable driver: TLS records, a plaintext `send` and plaintext
 `send_parts` copy parts take `SendCopyPool` slots there, and a plaintext
 `send` the pool cannot admit is refused as on io_uring. A plaintext bounded

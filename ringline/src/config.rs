@@ -1515,8 +1515,10 @@ impl ConfigBuilder {
     /// Default: 1024 slots of 16448 bytes. On io_uring and in a
     /// `--cfg ringline_uring_backend` build, one slot is consumed
     /// per chunk of a copy send regardless of how few bytes that chunk holds,
-    /// so `count` bounds how many sends can be in flight per worker, and `slot_size`
-    /// decides how many slots (and therefore SQEs) a large send costs.
+    /// so `count` bounds how many sends can be in flight per worker (in a
+    /// `ringline_uring_backend` build, `forward_to_conn` chunks are not
+    /// counted), and `slot_size` decides how many slots (and therefore SQEs)
+    /// a large send costs.
     ///
     /// On io_uring and in a `--cfg ringline_uring_backend` build, `slot_size`
     /// also sizes TLS records: ciphertext is encrypted into these same slots.
