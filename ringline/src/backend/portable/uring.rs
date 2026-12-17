@@ -55,10 +55,12 @@
 //! - `RecvMsgMulti`, `SendDatagram`, `SendMsgDatagram`: `IORING_OP_RECVMSG`
 //!   (multishot, selecting from a registered provided buffer ring),
 //!   `IORING_OP_SEND`, and `IORING_OP_SENDMSG` on datagram sockets.
-//! - `Read`, `Write`, `Fsync`: `IORING_OP_READ`, `IORING_OP_WRITE` (or
-//!   `IORING_OP_READ_FIXED`, `IORING_OP_WRITE_FIXED` when `region` names a
-//!   registered memory region), `IORING_OP_FSYNC`; `Cancel` is
-//!   `IORING_OP_ASYNC_CANCEL` of one of them.
+//! - `Read`, `Write`, `Fsync`, `UringCmd80`: `IORING_OP_READ`,
+//!   `IORING_OP_WRITE` (or `IORING_OP_READ_FIXED`, `IORING_OP_WRITE_FIXED`
+//!   when `region` names a registered memory region), `IORING_OP_FSYNC`, and
+//!   `IORING_OP_URING_CMD` (with `IORING_URING_CMD_FIXED` when `region` names
+//!   a registered memory region); `Cancel` is `IORING_OP_ASYNC_CANCEL` of one
+//!   of them.
 //! - `OpenAt`, `Statx`, `RenameAt`, `UnlinkAt`, `MkDirAt`: submitted on the
 //!   ring (`IORING_OP_OPENAT` into a temporary fixed-file slot followed by
 //!   `IORING_OP_FIXED_FD_INSTALL` to yield an `FD_CLOEXEC` process fd,
@@ -425,7 +427,8 @@ impl UringBackend {
             .union(Caps::ZERO_COPY_SENDS)
             .union(Caps::FS_META)
             .union(Caps::PIDFD_POLL)
-            .union(Caps::UDP_OPS);
+            .union(Caps::UDP_OPS)
+            .union(Caps::NVME);
         if config.defer_recv_arm {
             caps = caps.union(Caps::DEFER_RECV_ARM);
         }
@@ -1771,9 +1774,9 @@ impl CompletionBackend for UringBackend {
 
     /// [`Caps::SEND_WAITED`], [`Caps::FILE_OPS`], [`Caps::CANCEL`],
     /// [`Caps::READ_CLOSED`], [`Caps::ZERO_COPY_SENDS`], [`Caps::FS_META`],
-    /// [`Caps::PIDFD_POLL`], and [`Caps::UDP_OPS`]; with `defer_recv_arm`
-    /// configured, also [`Caps::DEFER_RECV_ARM`]; with `fixed_buffer_sends`
-    /// configured, also [`Caps::FIXED_BUFFER_SENDS`].
+    /// [`Caps::PIDFD_POLL`], [`Caps::UDP_OPS`], and [`Caps::NVME`]; with
+    /// `defer_recv_arm` configured, also [`Caps::DEFER_RECV_ARM`]; with
+    /// `fixed_buffer_sends` configured, also [`Caps::FIXED_BUFFER_SENDS`].
     fn caps(&self) -> Caps {
         self.caps
     }
@@ -2207,6 +2210,46 @@ impl CompletionBackend for UringBackend {
                 let index = self.new_op(user_data, slot, Kind::File);
                 // SAFETY: names no memory.
                 unsafe { self.push_op(index, TAG_MAIN, sqe::Op::Fsync { fd }) };
+            }
+            Op::UringCmd80 {
+                cmd_op,
+                cmd,
+                buf_addr,
+                buf_len,
+                region,
+                ..
+            } if file => {
+                let buf_index = if region != RegionId::UNREGISTERED {
+                    if self
+                        .fixed_buffers
+                        .validate_region_ptr(region, buf_addr as *const u8, buf_len)
+                        .is_err()
+                    {
+                        self.complete_now(user_data, -libc::EINVAL);
+                        return Ok(());
+                    }
+                    Some(region.0)
+                } else {
+                    None
+                };
+                // SAFETY: `cmd` points to 80 valid bytes for the duration of
+                // `submit`.
+                let cmd = unsafe { *cmd };
+                let index = self.new_op(user_data, slot, Kind::File);
+                // SAFETY: the driver keeps any data buffer referenced by `cmd`
+                // valid until the completion arrives.
+                unsafe {
+                    self.push_op(
+                        index,
+                        TAG_MAIN,
+                        sqe::Op::UringCmd80 {
+                            fd,
+                            cmd_op,
+                            cmd,
+                            buf_index,
+                        },
+                    )
+                };
             }
             Op::Cancel { target, .. } if file => {
                 let found = self.slots[slot].ops.iter().copied().find(|&i| {
@@ -4001,5 +4044,139 @@ mod tests {
         );
         drop(b);
         drop(pbuf);
+    }
+
+    /// `Op::UringCmd80` pushes `sqe::Op::UringCmd80` with `buf_index: Some(id)`
+    /// for a buffer inside a registered region, `buf_index: None` for
+    /// `RegionId::UNREGISTERED`, and completes immediately with `-EINVAL`
+    /// without pushing when a buffer lies outside the named region.
+    #[test]
+    fn uring_cmd80_sets_fixed_buf_index_and_rejects_out_of_region() {
+        let backing: &'static mut crate::buf::AlignedBuf =
+            Box::leak(Box::new(crate::buf::AlignedBuf::zeroed(8192, 4096)));
+        let base = backing.as_mut_ptr();
+        // SAFETY: `backing` is leaked and unmoved for the test's life.
+        let region = unsafe { MemoryRegion::new(base, 8192) };
+        let config = Config {
+            sq_entries: 64,
+            cq_entries: 128,
+            registered_regions: vec![region],
+            max_registered_regions: 4,
+            ..Config::default()
+        };
+        let limits = Limits {
+            max_fds: 8,
+            max_in_flight: 16,
+            max_file_ops: 8,
+        };
+        let mut b = UringBackend::for_worker(&config, &limits).expect("for_worker");
+        assert!(b.caps().contains(Caps::NVME));
+
+        let path = std::env::temp_dir().join(format!(
+            "ringline_uring_cmd80_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(true)
+            .open(&path)
+            .expect("temp file");
+        let _ = std::fs::remove_file(&path);
+        let fd = b.register(file.into(), FdKind::File).expect("register");
+
+        let mut out = Vec::new();
+        let cmd = crate::nvme::NvmeUringCmd::read(1, 0, 1, base as u64, 4096).to_bytes();
+
+        // Registered region: `buf_index = Some(0)`.
+        b.clear_last_pushed_op();
+        unsafe {
+            b.submit(
+                Op::UringCmd80 {
+                    fd,
+                    cmd_op: crate::nvme::NVME_URING_CMD_IO,
+                    cmd: &raw const cmd,
+                    buf_addr: base as u64,
+                    buf_len: 4096,
+                    region: RegionId(0),
+                },
+                1,
+            )
+            .expect("submit registered");
+        }
+        assert!(matches!(
+            b.last_pushed_op(),
+            Some(sqe::Op::UringCmd80 {
+                cmd_op: crate::nvme::NVME_URING_CMD_IO,
+                buf_index: Some(0),
+                ..
+            })
+        ));
+        let c = wait_final(&mut b, 1, &mut out);
+        assert!(c.result < 0, "regular file refuses URING_CMD: {c:?}");
+
+        // Unregistered: `buf_index = None`.
+        b.clear_last_pushed_op();
+        unsafe {
+            b.submit(
+                Op::UringCmd80 {
+                    fd,
+                    cmd_op: crate::nvme::NVME_URING_CMD_IO,
+                    cmd: &raw const cmd,
+                    buf_addr: base as u64,
+                    buf_len: 4096,
+                    region: RegionId::UNREGISTERED,
+                },
+                2,
+            )
+            .expect("submit unregistered");
+        }
+        assert!(matches!(
+            b.last_pushed_op(),
+            Some(sqe::Op::UringCmd80 {
+                cmd_op: crate::nvme::NVME_URING_CMD_IO,
+                buf_index: None,
+                ..
+            })
+        ));
+        let c = wait_final(&mut b, 2, &mut out);
+        assert!(c.result < 0, "regular file refuses URING_CMD: {c:?}");
+
+        // Out-of-region buffer: immediate `-EINVAL`, nothing pushed.
+        let outside = crate::buf::AlignedBuf::zeroed(4096, 4096);
+        let bad_cmd =
+            crate::nvme::NvmeUringCmd::read(1, 0, 1, outside.as_ptr() as u64, 4096).to_bytes();
+        b.clear_last_pushed_op();
+        unsafe {
+            b.submit(
+                Op::UringCmd80 {
+                    fd,
+                    cmd_op: crate::nvme::NVME_URING_CMD_IO,
+                    cmd: &raw const bad_cmd,
+                    buf_addr: outside.as_ptr() as u64,
+                    buf_len: 4096,
+                    region: RegionId(0),
+                },
+                3,
+            )
+            .expect("submit out-of-region");
+        }
+        assert!(b.last_pushed_op().is_none(), "nothing pushed on bad region");
+        let c = wait_final(&mut b, 3, &mut out);
+        assert_eq!(c.result, -libc::EINVAL);
+
+        unsafe {
+            b.submit(Op::Close { fd, reset: false }, 4)
+                .expect("submit close");
+        }
+        let c = wait_final(&mut b, 4, &mut out);
+        assert_eq!(c.result, 0);
+        assert_eq!(
+            b.drain(&mut out, Instant::now() + Duration::from_secs(5))
+                .expect("drain"),
+            0
+        );
     }
 }

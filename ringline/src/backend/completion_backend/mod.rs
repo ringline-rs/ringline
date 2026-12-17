@@ -536,9 +536,33 @@ pub(crate) enum Op<F> {
         )
     )]
     SendMsgDatagram { fd: F, msg: *const libc::c_void },
-    // Later extensions add operations here (NVMe passthrough). A backend
-    // reports the ones it implements through `caps()`, and the driver submits
-    // no other.
+    /// 80-byte passthrough command (`IORING_OP_URING_CMD`) on a registered
+    /// device descriptor (NVMe-generic `/dev/ng*`). Only with [`Caps::NVME`].
+    ///
+    /// `cmd` points to the 80-byte command payload, copied by the backend
+    /// during [`CompletionBackend::submit`]; any data buffer address embedded
+    /// in the command stays valid until the final completion. When `region` is
+    /// not [`RegionId::UNREGISTERED`], the command uses `IORING_URING_CMD_FIXED`
+    /// with `region`'s registered buffer after checking that
+    /// `buf_addr..buf_addr + buf_len` lies inside `region`.
+    ///
+    /// Result: 0 on success, a negative errno on transport failure, or a
+    /// positive device status word when the device failed the command.
+    #[cfg_attr(
+        not(uring_engine_only),
+        allow(
+            dead_code,
+            reason = "constructed and read only under `uring_engine_only`"
+        )
+    )]
+    UringCmd80 {
+        fd: F,
+        cmd_op: u32,
+        cmd: *const [u8; 80],
+        buf_addr: u64,
+        buf_len: u32,
+        region: RegionId,
+    },
 }
 
 impl<F: Copy> Op<F> {
@@ -565,7 +589,8 @@ impl<F: Copy> Op<F> {
             | Op::Read { fd, .. }
             | Op::Write { fd, .. }
             | Op::Fsync { fd }
-            | Op::Cancel { fd, .. } => Some(fd),
+            | Op::Cancel { fd, .. }
+            | Op::UringCmd80 { fd, .. } => Some(fd),
             Op::OpenAt { .. }
             | Op::Statx { .. }
             | Op::RenameAt { .. }
@@ -745,6 +770,14 @@ impl Caps {
         allow(dead_code, reason = "read only under `uring_engine_only`")
     )]
     pub(crate) const UDP_OPS: Caps = Caps(1 << 10);
+    /// The backend implements [`Op::UringCmd80`] for NVMe passthrough on
+    /// registered NVMe-generic character devices. Internal; not reported by
+    /// the public capability query.
+    #[cfg_attr(
+        not(uring_engine_only),
+        allow(dead_code, reason = "read only under `uring_engine_only`")
+    )]
+    pub(crate) const NVME: Caps = Caps(1 << 11);
 
     #[inline]
     pub(crate) const fn union(self, other: Caps) -> Caps {

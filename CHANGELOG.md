@@ -10,6 +10,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ### Added
 
 - In the opt-in portable-driver build on io_uring
+  (`RUSTFLAGS="--cfg ringline_uring_backend"` on Linux 6.8+), NVMe passthrough
+  (`open_nvme_device`, `close_nvme_device`, `nvme_lba_size`, `nvme_read`,
+  `nvme_write`, and `nvme_flush`) executes on `UringBackend` through
+  `IORING_OP_URING_CMD` (with `IORING_URING_CMD_FIXED` for buffers in
+  registered memory regions, `NvmeStatus` decoding, cancel-on-drop, and
+  exit-time draining), matching the io_uring driver. Added an NVMe integration
+  test suite (`ringline/tests/nvme.rs`) that exercises `nvme_read`,
+  `nvme_write`, `nvme_flush`, registered-region commands, and device close
+  when pointed at an NVMe-generic character device via
+  `RINGLINE_NVME_TEST_DEV` and skips cleanly otherwise.
+
+- In the opt-in portable-driver build on io_uring
   (`RUSTFLAGS="--cfg ringline_uring_backend"` on Linux 6.8+), UDP sockets use
   multishot `RECVMSG` with per-socket provided buffer rings (preserving
   `UDP_GRO` segment boundaries and `MSG_TRUNC` dropping on both connected and
