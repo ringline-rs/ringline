@@ -188,3 +188,12 @@ fn borrow_conn_and_buf(
 ) -> (&mut Option<TlsConn>, &mut Vec<u8>) {
     (&mut table.conns[conn_index as usize], &mut table.write_buf)
 }
+
+impl TlsTable {
+    /// Whether this side's close_notify has been generated on a connection.
+    pub(crate) fn close_notify_sent(&self, conn_index: u32) -> bool {
+        self.conns[conn_index as usize]
+            .as_ref()
+            .is_some_and(|c| c.close_notify_sent)
+    }
+}

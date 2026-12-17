@@ -1075,22 +1075,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   host. Threads and processes started from a closure inherit `SCHED_BATCH`
   where they inherited `SCHED_IDLE`.
 
-- **Breaking:** mio: a TLS send made after the connection's close_notify
-  alert is queued returns `NotConnected`, as on io_uring. Before, it went out
-  ahead of the alert. The alert is queued once the sends made before the
-  close are written, so a send made after `close()` and before then is still
-  accepted and goes out ahead of the alert. A bounded send (`send_admitted`,
+- **Breaking:** mio: a TLS send made after `close()`, or after the handler
+  returned, fails with `NotConnected`, as on io_uring. Before, it was
+  accepted and went out ahead of the close_notify alert. The close queues the
+  alert behind the sends made before it. A bounded send (`send_admitted`,
   `send_backpressured`, `submit_batch_admitted`) still waiting for send-pool
-  capacity when the alert is queued also fails with `NotConnected`.
+  capacity at the close also fails with `NotConnected`.
 - **Breaking:** mio: a TLS connection closed before its handshake completed,
   or after a TLS encrypt error, whose sends are not all written within 5 s
-  is reset, and the sends left fail with `ConnectionAborted`. Before, the
-  worker made one more non-blocking write of them and closed with a FIN.
-- mio: a TLS connection's close waits up to 5 s for its close_notify alert
-  to be written. An alert not written by then is dropped and the connection
-  closes with a FIN. Before, the worker wrote the alert once without
-  waiting, and a socket without room dropped it. No alert is sent after
-  `shutdown_write`, after `abort`, or after a send failed.
+  is closed without them, and they fail with `ConnectionAborted`. The peer
+  reads a reset, or a FIN if a close_notify was queued. Before, the worker
+  made one more non-blocking write of them and closed with a FIN.
+- mio: a TLS connection's close waits for its close_notify alert to be
+  written, with no time limit, as it does for queued sends. A peer that stops
+  reading holds the connection until it reads or resets; `abort` closes
+  without waiting. Before, the worker wrote the alert once without waiting,
+  and a socket without room dropped it.
+- mio: a TLS connection sends no close_notify when its `on_accept` task
+  panics, when the runtime closes it after a receive error, or after
+  `shutdown_write`, `abort` or a failed send. After a panic or a receive
+  error the peer reads the stream as truncated. Before, every close attempted
+  the alert.
 - mio: at worker exit, the queued sends the sockets have room for are
   written before the connections close.
 - **Breaking:** mio: `ConfigBuilder::tick_timeout_us` takes effect. A
