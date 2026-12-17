@@ -1506,7 +1506,11 @@ impl CompletionBackend for MioBackend {
             return Err(io::Error::other("in-flight operation limit exceeded"));
         }
         self.in_flight += 1;
-        let Some(slot) = self.live_slot(op.fd()) else {
+        let Some(fd) = op.fd() else {
+            self.complete(user_data, -libc::EINVAL);
+            return Ok(());
+        };
+        let Some(slot) = self.live_slot(fd) else {
             self.complete(user_data, -libc::EBADF);
             return Ok(());
         };

@@ -162,10 +162,13 @@
 //! work as on the io_uring driver: guarded sends and coalesced TLS ciphertext
 //! runs use `SEND_ZC`/`SENDMSG_ZC` (with copying fallback on `-ENOMEM` and on
 //! Unix-domain sockets) and hold each guard or send-pool slot until its kernel
-//! notification lands; NVMe passthrough is not available. File reads and writes
-//! of up to 0x7fff_f000 bytes run on the ring, using `READ_FIXED` and
-//! `WRITE_FIXED` when their buffer names a registered region, and the other
-//! filesystem and direct I/O operations run on the thread pool. Launch checks
+//! notification lands; NVMe passthrough is not available. `process::Child::wait`,
+//! filesystem opens and metadata operations (`open`/`create`, `direct_io::open`,
+//! `stat`/`symlink_metadata`, `rename`, `remove`, `mkdir`), `fsync`, and file
+//! reads and writes of up to 0x7fff_f000 bytes run on the ring, using
+//! `READ_FIXED` and `WRITE_FIXED` when their buffer names a registered region;
+//! file reads and writes longer than 0x7fff_f000 bytes fall back to the
+//! disk-I/O thread pool. Launch checks
 //! the kernel version and `RLIMIT_MEMLOCK` (for each worker's ring, configured
 //! regions, and registered TLS send pool when enabled, not UDP provided buffer
 //! rings) and runs the fixed-buffer send probe as the io_uring driver does.

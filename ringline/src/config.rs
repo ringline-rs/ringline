@@ -453,9 +453,9 @@ pub struct Config {
     /// Number of disk I/O threads per worker (mio backend only). Each worker's
     /// pool runs the blocking file syscalls (open, pread, pwrite, fsync, stat,
     /// lstat, rename, unlink, mkdir) off the event loop. In a
-    /// `ringline_uring_backend` build a read or write of at most
-    /// 0x7fff_f000 bytes on a file the backend accepted at open runs on the
-    /// ring instead.
+    /// `ringline_uring_backend` build opens, metadata operations, fsync, and
+    /// reads or writes of at most 0x7fff_f000 bytes on a file the backend
+    /// accepted at open run on the ring instead.
     ///
     /// 0 = no pool. On the mio backend `validate` refuses 0 while `fs` (on by
     /// default) or `direct_io` is set. On io_uring the pool is not used.
@@ -935,9 +935,9 @@ impl Config {
             }
         }
         // On mio fs and direct I/O operations run on the disk-I/O pool, the
-        // opens included (in a `ringline_uring_backend` build reads and writes
-        // can run on the ring), so either with no pool would fail at the
-        // first open.
+        // opens included; in a `ringline_uring_backend` build reads and writes
+        // longer than 0x7fff_f000 bytes (or on a file the backend refused)
+        // still fall back to that pool, so both require `disk_io_threads > 0`.
         if !cfg!(has_io_uring) && self.disk_io_threads == 0 {
             if self.fs.is_some() {
                 return Err(crate::error::Error::RingSetup(
@@ -1905,8 +1905,8 @@ impl ConfigBuilder {
     /// `max_files` fixed-file slots for it; on mio its operations run on the
     /// disk-I/O pool (with the `ringkern` feature on Hermit, reads and writes
     /// on a block device run on Ringkern's completion ring, and in a
-    /// `ringline_uring_backend` build reads and writes of at most
-    /// 0x7fff_f000 bytes run on the worker's ring).
+    /// `ringline_uring_backend` build opens, fsync, and reads and writes of at
+    /// most 0x7fff_f000 bytes run on the worker's ring).
     pub fn direct_io(mut self, config: crate::direct_io::DirectIoConfig) -> Self {
         self.config.direct_io = Some(config);
         self
@@ -1917,8 +1917,9 @@ impl ConfigBuilder {
     /// fixed-file slots and allocates its file table and command slab; on
     /// mio the operations run on the disk-I/O pool (with the `ringkern`
     /// feature on Hermit, reads and writes on a block device on Ringkern's
-    /// completion ring, and in a `ringline_uring_backend` build reads and
-    /// writes of at most 0x7fff_f000 bytes on the worker's ring), at most
+    /// completion ring, and in a `ringline_uring_backend` build opens,
+    /// metadata operations, fsync, and reads and writes of at most
+    /// 0x7fff_f000 bytes on the worker's ring), at most
     /// [`max_commands_in_flight`](crate::fs::FsConfig::max_commands_in_flight)
     /// in flight. [`no_fs`](Self::no_fs) turns it off.
     pub fn fs(mut self, config: crate::fs::FsConfig) -> Self {

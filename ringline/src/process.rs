@@ -24,7 +24,7 @@
 use std::ffi::CString;
 use std::future::Future;
 use std::io;
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 use std::os::fd::AsRawFd;
 use std::os::fd::OwnedFd;
 use std::pin::Pin;
@@ -43,14 +43,15 @@ use crate::runtime::waker::pending;
 pub struct Child {
     pid: u32,
     /// `None` on targets without `pidfd_open` (non-Linux). Held to keep the
-    /// pidfd open until the `Child` drops; only `wait` reads it, on io_uring.
-    #[cfg_attr(not(has_io_uring), allow(dead_code))]
+    /// pidfd open until the `Child` drops; only `wait` reads it, on io_uring
+    /// and in `ringline_uring_backend` builds.
+    #[cfg_attr(not(any(has_io_uring, uring_engine_only)), allow(dead_code))]
     pidfd: Option<OwnedFd>,
 }
 
 impl Child {
     /// A `Child` for a process the test started, with its pidfd.
-    #[cfg(all(test, has_io_uring))]
+    #[cfg(all(test, any(has_io_uring, uring_engine_only)))]
     pub(crate) fn from_parts(pid: u32, pidfd: OwnedFd) -> Self {
         Child {
             pid,
@@ -97,8 +98,40 @@ impl Child {
         })
     }
 
-    /// Wait for the child to exit (not yet implemented on mio backend).
-    #[cfg(not(has_io_uring))]
+    /// Wait for the child to exit.
+    ///
+    /// Submits an io_uring `PollAdd` on the child's pidfd through
+    /// `UringBackend` and returns a future that resolves when the child exits.
+    /// Dropping the future on the worker that created it, before it resolves,
+    /// cancels the poll. The cancel is best effort: if it cannot be pushed,
+    /// the poll completes when the child exits.
+    #[cfg(uring_engine_only)]
+    pub fn wait(&self) -> io::Result<WaitFuture> {
+        with_state(|driver, executor| {
+            let pidfd = self
+                .pidfd
+                .as_ref()
+                .map(AsRawFd::as_raw_fd)
+                .ok_or_else(|| io::Error::other("child has no pidfd"))?;
+            let seq = executor.next_pidfd_seq;
+            executor.next_pidfd_seq += 1;
+            driver.submit_pidfd_poll(pidfd, seq)?;
+            // The waiter marks the poll as in flight until its completion
+            // arrives or the future is released.
+            let task_id = CURRENT_TASK_ID.with(|c| c.get());
+            executor.pidfd_waiters.insert(seq, task_id);
+            Ok(WaitFuture {
+                seq,
+                pid: self.pid,
+                owner: crate::runtime::waker::current_worker(),
+            })
+        })
+    }
+
+    /// Wait for the child to exit (not supported on `MioBackend` or
+    /// `RingkernBackend`; supported on io_uring and in
+    /// `ringline_uring_backend` builds).
+    #[cfg(not(any(has_io_uring, uring_engine_only)))]
     pub fn wait(&self) -> io::Result<WaitFuture> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -206,11 +239,11 @@ impl Future for WaitFuture {
 }
 
 /// Release a wait's entries. A waiter still registered means its poll has not
-/// completed, so on io_uring the poll is cancelled: it would otherwise stay
-/// armed, holding the pidfd's file, until the child exits. The cancel is best
-/// effort; if it cannot be pushed, the poll completes when the child exits and
-/// its completion finds no waiter.
-#[cfg_attr(not(has_io_uring), allow(unused_variables))]
+/// completed, so on io_uring (and in `ringline_uring_backend` builds) the poll
+/// is cancelled: it would otherwise stay armed, holding the pidfd's file,
+/// until the child exits. The cancel is best effort; if it cannot be pushed,
+/// the poll completes when the child exits and its completion finds no waiter.
+#[cfg_attr(not(any(has_io_uring, uring_engine_only)), allow(unused_variables))]
 pub(crate) fn release_wait(
     driver: &mut crate::backend::ActiveDriver,
     executor: &mut crate::runtime::Executor,
@@ -222,6 +255,10 @@ pub(crate) fn release_wait(
     if in_flight {
         let target = UserData::encode(OpTag::PidfdPoll, 0, seq);
         let _ = driver.ring.submit_async_cancel(target.raw(), 0);
+    }
+    #[cfg(uring_engine_only)]
+    if in_flight {
+        driver.cancel_pidfd_poll(seq);
     }
 }
 

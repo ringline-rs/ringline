@@ -69,7 +69,7 @@ pub(crate) struct DriverCtx<'a> {
     pub(crate) disk_io_borrowing: &'a mut std::collections::HashSet<crate::runtime::DiskIoKey>,
     /// See `Driver::write_orders`.
     pub(crate) write_orders:
-        &'a mut crate::disk_order::WriteOrders<crate::disk_io_pool::HeldRequest>,
+        &'a mut crate::disk_order::WriteOrders<crate::backend::portable::driver::HeldFsync>,
     /// Filesystem fds, indexed by file slot.
     pub(crate) fs_fds: &'a mut Vec<Option<std::sync::Arc<std::os::fd::OwnedFd>>>,
     /// Pending fs_open requests: maps disk-I/O key → file_index.
@@ -85,6 +85,17 @@ pub(crate) struct DriverCtx<'a> {
         )>,
     >,
     pub(crate) disk_slots_free: &'a mut Vec<u32>,
+    /// See `Driver::fs_meta_slots`.
+    #[cfg(uring_engine_only)]
+    pub(crate) fs_meta_slots: &'a mut Vec<Option<crate::backend::portable::driver::InFlightFsMeta>>,
+    #[cfg(uring_engine_only)]
+    pub(crate) fs_meta_slots_free: &'a mut Vec<u32>,
+    /// See `Driver::deferred_file_closes`.
+    #[cfg(uring_engine_only)]
+    pub(crate) deferred_file_closes: &'a mut std::collections::HashMap<
+        crate::disk_order::OrderKey,
+        crate::backend::portable::BackendFd,
+    >,
     /// See `Driver::fs_backend_fds`.
     pub(crate) fs_backend_fds: &'a mut Vec<Option<crate::backend::portable::BackendFd>>,
     /// See `Driver::direct_io_backend_fds`.
@@ -214,8 +225,25 @@ impl<'a> DriverCtx<'a> {
             return Err(subsystem.exhausted());
         }
 
+        #[cfg(not(uring_engine_only))]
         let to_send = match order {
             Some(DiskOrder::Sync(file)) => self.write_orders.sync(file, (key, work)),
+            _ => Some((key, work)),
+        };
+        #[cfg(uring_engine_only)]
+        let to_send = match order {
+            Some(DiskOrder::Sync(file)) => self
+                .write_orders
+                .sync(
+                    file,
+                    crate::backend::portable::driver::HeldFsync::Pool((key, work)),
+                )
+                .map(|h| match h {
+                    crate::backend::portable::driver::HeldFsync::Pool(req) => req,
+                    crate::backend::portable::driver::HeldFsync::Backend { .. } => {
+                        unreachable!("sync just passed HeldFsync::Pool")
+                    }
+                }),
             _ => Some((key, work)),
         };
         if let Some((key, work)) = to_send {
@@ -305,6 +333,77 @@ impl<'a> DriverCtx<'a> {
             self.write_orders.begin_write(file, key);
         }
         Some(Ok(()))
+    }
+
+    /// Submit an fs metadata operation (`OpenAt`, `Statx`, `RenameAt`,
+    /// `UnlinkAt`, `MkDirAt`) to `UringBackend`, enforcing `subsystem`'s
+    /// `max_commands_in_flight` bound and keeping heap pointers alive in
+    /// `fs_meta_slots` until completion.
+    #[cfg(uring_engine_only)]
+    fn submit_backend_fs_meta(
+        &mut self,
+        subsystem: crate::disk_io_pool::PoolSubsystem,
+        key: crate::runtime::DiskIoKey,
+        meta_op: crate::backend::portable::driver::FsMetaOp,
+        path: std::ffi::CString,
+        path2: Option<std::ffi::CString>,
+        make_op: impl FnOnce(
+            *const libc::c_char,
+            *const libc::c_char,
+        ) -> crate::backend::completion_backend::Op<
+            crate::backend::portable::BackendFd,
+        >,
+    ) -> io::Result<()> {
+        use crate::backend::completion_backend::CompletionBackend as _;
+        use crate::backend::portable::driver::{InFlightFsMeta, UD_FS_META, encode_user_data};
+        let reclaim_op = |op| {
+            InFlightFsMeta {
+                key,
+                op,
+                path: std::ptr::null_mut(),
+                path2: std::ptr::null_mut(),
+            }
+            .reclaim();
+        };
+        let Some(limit) = self.disk_io_limits[subsystem as usize] else {
+            reclaim_op(meta_op);
+            return Err(subsystem.not_configured());
+        };
+        if self.disk_io_counts[subsystem as usize] >= limit {
+            reclaim_op(meta_op);
+            return Err(subsystem.exhausted());
+        }
+        let path_raw = path.into_raw();
+        let path2_raw = path2.map_or(std::ptr::null_mut(), std::ffi::CString::into_raw);
+        let entry = InFlightFsMeta {
+            key,
+            op: meta_op,
+            path: path_raw,
+            path2: path2_raw,
+        };
+        let slot = match self.fs_meta_slots_free.pop() {
+            Some(slot) => slot,
+            None => {
+                self.fs_meta_slots.push(None);
+                (self.fs_meta_slots.len() - 1) as u32
+            }
+        };
+        let op = make_op(path_raw.cast_const(), path2_raw.cast_const());
+        let user_data = encode_user_data(UD_FS_META, 0, slot);
+        self.fs_meta_slots[slot as usize] = Some(entry);
+        // SAFETY: `path_raw`, `path2_raw`, and any `Statx::buf` are owned by
+        // `fs_meta_slots[slot]` via `into_raw` and reclaimed only after
+        // completion (or after `backend.drain` returns `Ok(0)`).
+        if let Err(e) = unsafe { self.backend.submit(op, user_data) } {
+            if let Some(entry) = self.fs_meta_slots[slot as usize].take() {
+                entry.reclaim();
+            }
+            self.fs_meta_slots_free.push(slot);
+            return Err(e);
+        }
+        self.disk_io_in_flight.insert(key, subsystem);
+        self.disk_io_counts[subsystem as usize] += 1;
+        Ok(())
     }
 
     fn file_fds(&self, kind: FileKind) -> &[Option<std::sync::Arc<std::os::fd::OwnedFd>>] {
@@ -1457,12 +1556,10 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
     // fs files and direct I/O files run the same code, each kind with its own
     // file table, fd vector and pool bound (`FileKind`).
 
-    /// Open `path` into a slot of `kind`'s table on the disk I/O pool. With
-    /// `nocache` on macOS the pool also sets `F_NOCACHE` on the new fd.
-    ///
-    /// On completion the pool sends back the opened fd in
-    /// `DiskIoResult::opened`; the event loop moves it into the kind's fd
-    /// vector when it drains the response.
+    /// Open `path` into a slot of `kind`'s table. In a `ringline_uring_backend`
+    /// build this submits `Op::OpenAt` on the worker's ring; otherwise it runs
+    /// on the disk I/O pool (setting `F_NOCACHE` with `nocache` on macOS and
+    /// returning the opened fd in `DiskIoResult::opened`).
     ///
     /// Returns `(file_index, generation)`.
     fn file_open(
@@ -1481,6 +1578,30 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
         let c_path = crate::fs::path_to_cstring(path)?;
         let file_index = files.allocate().ok_or_else(|| kind.table_full())?;
         let generation = files.get(file_index).map(|f| f.generation).unwrap_or(0);
+
+        #[cfg(uring_engine_only)]
+        {
+            use crate::backend::completion_backend::{Caps, CompletionBackend as _, Op};
+            use crate::backend::portable::driver::FsMetaOp;
+            if self.backend.caps().contains(Caps::FS_META) {
+                return match self.submit_backend_fs_meta(
+                    kind.pool_subsystem(),
+                    key,
+                    FsMetaOp::Open { kind, file_index },
+                    c_path,
+                    None,
+                    |path, _| Op::OpenAt { path, flags, mode },
+                ) {
+                    Ok(()) => Ok((file_index, generation)),
+                    Err(e) => {
+                        if let Some(files) = self.file_table_mut(kind) {
+                            files.release(file_index);
+                        }
+                        Err(e)
+                    }
+                };
+            }
+        }
 
         #[cfg(not(target_os = "macos"))]
         let _ = nocache;
@@ -1526,8 +1647,9 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
         }
     }
 
-    /// Submit an `fsync` on the pool, held until the writes submitted before
-    /// it on the file complete (#905).
+    /// Submit an `fsync`, held until the writes submitted before it on the
+    /// file complete (#905). Runs on `UringBackend` when the file is
+    /// registered there and `Caps::FS_META` is set, otherwise on the pool.
     fn file_fsync(
         &mut self,
         kind: FileKind,
@@ -1536,6 +1658,67 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
         key: crate::runtime::DiskIoKey,
     ) -> io::Result<()> {
         let fd = self.validate_file(kind, index, generation)?;
+        #[cfg(uring_engine_only)]
+        {
+            use crate::backend::completion_backend::{Caps, CompletionBackend as _, Op};
+            use crate::backend::portable::driver::{HeldFsync, UD_DISK, encode_user_data};
+            let backend_fd = match kind {
+                FileKind::Fs => self.fs_backend_fds.get(index as usize).copied().flatten(),
+                FileKind::DirectIo => self
+                    .direct_io_backend_fds
+                    .get(index as usize)
+                    .copied()
+                    .flatten(),
+            };
+            if let Some(backend_fd) = backend_fd
+                && self.backend.caps().contains(Caps::FS_META)
+            {
+                let subsystem = kind.pool_subsystem();
+                let limit = self.disk_io_limits[subsystem as usize]
+                    .ok_or_else(|| subsystem.not_configured())?;
+                if self.disk_io_counts[subsystem as usize] >= limit {
+                    return Err(subsystem.exhausted());
+                }
+                let order_key = crate::disk_order::OrderKey {
+                    kind,
+                    index,
+                    generation,
+                };
+                if self
+                    .write_orders
+                    .sync(
+                        order_key,
+                        HeldFsync::Backend {
+                            key,
+                            fd: backend_fd,
+                            order: order_key,
+                        },
+                    )
+                    .is_some()
+                {
+                    let slot = match self.disk_slots_free.pop() {
+                        Some(slot) => slot,
+                        None => {
+                            self.disk_slots.push(None);
+                            (self.disk_slots.len() - 1) as u32
+                        }
+                    };
+                    self.disk_slots[slot as usize] = Some((key, backend_fd));
+                    let user_data = encode_user_data(UD_DISK, 0, slot);
+                    // SAFETY: `Op::Fsync` names no memory.
+                    if let Err(e) =
+                        unsafe { self.backend.submit(Op::Fsync { fd: backend_fd }, user_data) }
+                    {
+                        self.disk_slots[slot as usize] = None;
+                        self.disk_slots_free.push(slot);
+                        return Err(e);
+                    }
+                }
+                self.disk_io_in_flight.insert(key, subsystem);
+                self.disk_io_counts[subsystem as usize] += 1;
+                return Ok(());
+            }
+        }
         let work = Box::new(move || {
             let r = match crate::sys::fsync(std::os::fd::AsRawFd::as_raw_fd(&*fd)) {
                 Ok(()) => 0,
@@ -1568,19 +1751,37 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
             FileKind::DirectIo => &mut *self.direct_io_backend_fds,
         };
         if let Some(fd) = backend_fds.get_mut(index as usize).and_then(Option::take) {
-            let user_data = crate::backend::portable::driver::encode_user_data(
-                crate::backend::portable::driver::UD_FILE_CLOSE,
-                0,
-                0,
-            );
-            use crate::backend::completion_backend::CompletionBackend as _;
-            // SAFETY: the operation names no memory.
-            let _ = unsafe {
-                self.backend.submit(
-                    crate::backend::completion_backend::Op::Close { fd, reset: false },
-                    user_data,
-                )
+            #[cfg(uring_engine_only)]
+            let defer_close = {
+                let order_key = crate::disk_order::OrderKey {
+                    kind,
+                    index,
+                    generation,
+                };
+                if self.write_orders.has_held(order_key) {
+                    self.deferred_file_closes.insert(order_key, fd);
+                    true
+                } else {
+                    false
+                }
             };
+            #[cfg(not(uring_engine_only))]
+            let defer_close = false;
+            if !defer_close {
+                let user_data = crate::backend::portable::driver::encode_user_data(
+                    crate::backend::portable::driver::UD_FILE_CLOSE,
+                    0,
+                    0,
+                );
+                use crate::backend::completion_backend::CompletionBackend as _;
+                // SAFETY: the operation names no memory.
+                let _ = unsafe {
+                    self.backend.submit(
+                        crate::backend::completion_backend::Op::Close { fd, reset: false },
+                        user_data,
+                    )
+                };
+            }
         }
         self.file_fds_mut(kind)[index as usize] = None;
         if let Some(files) = self.file_table_mut(kind) {
@@ -1606,8 +1807,10 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
             .ok_or_else(|| kind.fd_not_found())
     }
 
-    /// Open `path` for direct I/O on the disk I/O pool: `O_RDWR` and the
-    /// flags of `options`, with `O_DIRECT` on Linux and `F_NOCACHE` on macOS.
+    /// Open `path` for direct I/O (on the worker's ring in a
+    /// `ringline_uring_backend` build, otherwise on the disk I/O pool):
+    /// `O_RDWR` and the flags of `options`, with `O_DIRECT` on Linux and
+    /// `F_NOCACHE` on macOS.
     ///
     /// Returns `(file_index, generation)`.
     fn direct_io_open(
@@ -1630,11 +1833,9 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
         )
     }
 
-    /// Submit a stat via the disk I/O pool; with `nofollow`, an lstat.
-    ///
-    /// Uses `libc::stat` (portable) instead of `statx` (Linux-only). The
-    /// result is converted to `crate::fs::Metadata` inside the pool closure
-    /// and delivered via `DiskIoResponse::metadata`.
+    /// Submit a stat (with `nofollow`, an lstat): `Op::Statx` on the worker's
+    /// ring in a `ringline_uring_backend` build, otherwise `libc::stat` /
+    /// `libc::lstat` on the disk I/O pool.
     fn fs_stat(
         &mut self,
         path: &std::path::Path,
@@ -1642,6 +1843,27 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
         key: crate::runtime::DiskIoKey,
     ) -> io::Result<()> {
         let c_path = crate::fs::path_to_cstring(path)?;
+        #[cfg(uring_engine_only)]
+        {
+            use crate::backend::completion_backend::{Caps, CompletionBackend as _, Op};
+            use crate::backend::portable::driver::FsMetaOp;
+            if self.backend.caps().contains(Caps::FS_META) {
+                // SAFETY: `libc::statx` is plain data.
+                let buf = Box::into_raw(Box::new(unsafe { std::mem::zeroed::<libc::statx>() }));
+                return self.submit_backend_fs_meta(
+                    crate::disk_io_pool::PoolSubsystem::Fs,
+                    key,
+                    FsMetaOp::Statx { buf },
+                    c_path,
+                    None,
+                    |path, _| Op::Statx {
+                        path,
+                        buf: buf.cast(),
+                        nofollow,
+                    },
+                );
+            }
+        }
         let work = Box::new(move || {
             let mut stat_buf: libc::stat = unsafe { std::mem::zeroed() };
             let result = if nofollow {
@@ -1670,7 +1892,8 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
         self.submit_disk_io(crate::disk_io_pool::PoolSubsystem::Fs, work, false, key)
     }
 
-    /// Submit a rename via the disk I/O pool.
+    /// Submit a rename via `UringBackend` (when `Caps::FS_META` is set) or
+    /// the disk I/O pool.
     fn fs_rename(
         &mut self,
         from: &std::path::Path,
@@ -1679,6 +1902,21 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
     ) -> io::Result<()> {
         let c_from = crate::fs::path_to_cstring(from)?;
         let c_to = crate::fs::path_to_cstring(to)?;
+        #[cfg(uring_engine_only)]
+        {
+            use crate::backend::completion_backend::{Caps, CompletionBackend as _, Op};
+            use crate::backend::portable::driver::FsMetaOp;
+            if self.backend.caps().contains(Caps::FS_META) {
+                return self.submit_backend_fs_meta(
+                    crate::disk_io_pool::PoolSubsystem::Fs,
+                    key,
+                    FsMetaOp::PathOnly,
+                    c_from,
+                    Some(c_to),
+                    |old, new| Op::RenameAt { old, new },
+                );
+            }
+        }
         let work = Box::new(move || {
             let r = match crate::sys::rename(&c_from, &c_to) {
                 Ok(()) => 0,
@@ -1693,13 +1931,29 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
         self.submit_disk_io(crate::disk_io_pool::PoolSubsystem::Fs, work, false, key)
     }
 
-    /// Submit an unlink via the disk I/O pool.
+    /// Submit an unlink via `UringBackend` (when `Caps::FS_META` is set) or
+    /// the disk I/O pool.
     fn fs_unlink(
         &mut self,
         path: &std::path::Path,
         key: crate::runtime::DiskIoKey,
     ) -> io::Result<()> {
         let c_path = crate::fs::path_to_cstring(path)?;
+        #[cfg(uring_engine_only)]
+        {
+            use crate::backend::completion_backend::{Caps, CompletionBackend as _, Op};
+            use crate::backend::portable::driver::FsMetaOp;
+            if self.backend.caps().contains(Caps::FS_META) {
+                return self.submit_backend_fs_meta(
+                    crate::disk_io_pool::PoolSubsystem::Fs,
+                    key,
+                    FsMetaOp::PathOnly,
+                    c_path,
+                    None,
+                    |path, _| Op::UnlinkAt { path, flags: 0 },
+                );
+            }
+        }
         let work = Box::new(move || {
             let result = unsafe { libc::unlink(c_path.as_ptr()) };
             let r = if result < 0 {
@@ -1718,7 +1972,8 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
         self.submit_disk_io(crate::disk_io_pool::PoolSubsystem::Fs, work, false, key)
     }
 
-    /// Submit a mkdir via the disk I/O pool.
+    /// Submit a mkdir via `UringBackend` (when `Caps::FS_META` is set) or
+    /// the disk I/O pool.
     fn fs_mkdir(
         &mut self,
         path: &std::path::Path,
@@ -1726,6 +1981,21 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
         key: crate::runtime::DiskIoKey,
     ) -> io::Result<()> {
         let c_path = crate::fs::path_to_cstring(path)?;
+        #[cfg(uring_engine_only)]
+        {
+            use crate::backend::completion_backend::{Caps, CompletionBackend as _, Op};
+            use crate::backend::portable::driver::FsMetaOp;
+            if self.backend.caps().contains(Caps::FS_META) {
+                return self.submit_backend_fs_meta(
+                    crate::disk_io_pool::PoolSubsystem::Fs,
+                    key,
+                    FsMetaOp::PathOnly,
+                    c_path,
+                    None,
+                    |path, _| Op::MkDirAt { path, mode },
+                );
+            }
+        }
         let work = Box::new(move || {
             let result = unsafe { libc::mkdir(c_path.as_ptr(), mode as libc::mode_t) };
             let r = if result < 0 {

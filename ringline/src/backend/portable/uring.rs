@@ -56,6 +56,14 @@
 //!   `IORING_OP_READ_FIXED`, `IORING_OP_WRITE_FIXED` when `region` names a
 //!   registered memory region), `IORING_OP_FSYNC`; `Cancel` is
 //!   `IORING_OP_ASYNC_CANCEL` of one of them.
+//! - `OpenAt`, `Statx`, `RenameAt`, `UnlinkAt`, `MkDirAt`: submitted on the
+//!   ring (`IORING_OP_OPENAT` into a temporary fixed-file slot followed by
+//!   `IORING_OP_FIXED_FD_INSTALL` to yield an `FD_CLOEXEC` process fd,
+//!   `IORING_OP_STATX`, `IORING_OP_RENAMEAT`, `IORING_OP_UNLINKAT`,
+//!   `IORING_OP_MKDIRAT`). On `drain` or `drop`, any un-reaped fd-bearing
+//!   completion (`FixedFdInstall`) is reaped and closed before the ring drops.
+//! - `PidfdPoll`, `CancelPidfd`: one-shot `IORING_OP_POLL_ADD(POLLIN)` on a
+//!   raw Linux pidfd, and `IORING_OP_ASYNC_CANCEL` of it.
 //! - `Close`: completes the descriptor's operations that wait inside the
 //!   backend with `-ECANCELED`, cancels its operations in the ring
 //!   (`ASYNC_CANCEL` with `FD | ALL`), and once their completions have
@@ -247,6 +255,15 @@ struct SendState {
     op_done: bool,
 }
 
+/// Lifecycle phase of an in-flight [`Op::OpenAt`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpenPhase {
+    /// `IORING_OP_OPENAT` installing into `fixed_slot`.
+    Opening,
+    /// `IORING_OP_FIXED_FD_INSTALL` installing a process fd from `fixed_slot`.
+    Installing,
+}
+
 enum Kind {
     Recv {
         buf: *mut u8,
@@ -264,6 +281,12 @@ enum Kind {
         segment: *mut u16,
     },
     File,
+    OpenAt {
+        fixed_slot: u32,
+        phase: OpenPhase,
+    },
+    FsMeta,
+    PidfdPoll,
 }
 
 struct OpEntry {
@@ -389,7 +412,9 @@ impl UringBackend {
             .union(Caps::FILE_OPS)
             .union(Caps::CANCEL)
             .union(Caps::READ_CLOSED)
-            .union(Caps::ZERO_COPY_SENDS);
+            .union(Caps::ZERO_COPY_SENDS)
+            .union(Caps::FS_META)
+            .union(Caps::PIDFD_POLL);
         if config.defer_recv_arm {
             caps = caps.union(Caps::DEFER_RECV_ARM);
         }
@@ -653,6 +678,95 @@ impl UringBackend {
         // SAFETY: `wake_buf` is boxed and outlives the read (or is leaked
         // with it, see `Drop`).
         unsafe { self.push(sqe) };
+    }
+
+    /// Reserve a free slot below `self.table` for a direct `IORING_OP_OPENAT`,
+    /// without installing an `OwnedFd` in `Slot::fd` (so `live_slot` ignores
+    /// it until released).
+    fn alloc_fixed_slot(&mut self) -> Option<u32> {
+        if self.open >= self.limits.max_fds || self.table == 0 {
+            return None;
+        }
+        let limit = self.table.min(sqe::MAX_FILE_INDEX + 1);
+        if let Some(pos) = self.free_slots.iter().rposition(|&s| s < limit) {
+            let slot = self.free_slots.swap_remove(pos);
+            self.open += 1;
+            return Some(slot);
+        }
+        if (self.slots.len() as u32) < limit {
+            let slot = self.slots.len() as u32;
+            self.slots.push(Slot {
+                fd: None,
+                kind: FdKind::File,
+                generation: 0,
+                fixed: false,
+                unix: false,
+                recv_drained: false,
+                pending_error: None,
+                ops: Vec::new(),
+                sqes: 0,
+                close: None,
+            });
+            self.open += 1;
+            return Some(slot);
+        }
+        None
+    }
+
+    /// Release a temporary fixed-file slot reserved by [`alloc_fixed_slot`].
+    fn release_fixed_slot(&mut self, slot: u32) {
+        let s = &mut self.slots[slot as usize];
+        s.generation = s.generation.wrapping_add(1);
+        s.fixed = false;
+        s.pending_error = None;
+        s.recv_drained = false;
+        self.free_slots.push(slot);
+        self.open -= 1;
+    }
+
+    fn new_detached_op(&mut self, user_data: u64, kind: Kind) -> u32 {
+        let index = match self.free_ops.pop() {
+            Some(i) => i,
+            None => {
+                self.ops.push(OpEntry {
+                    generation: 0,
+                    user_data: 0,
+                    slot: DETACHED_SLOT,
+                    kind: Kind::File,
+                    room: Room::None,
+                    sqes: 0,
+                    finished: true,
+                });
+                (self.ops.len() - 1) as u32
+            }
+        };
+        let e = &mut self.ops[index as usize];
+        e.generation = e.generation.wrapping_add(1) & GEN_MASK;
+        e.user_data = user_data;
+        e.slot = DETACHED_SLOT;
+        e.kind = kind;
+        e.room = Room::None;
+        e.sqes = 0;
+        e.finished = false;
+        index
+    }
+
+    /// Push an SQE of detached operation `index` (not attached to a registered
+    /// descriptor `Slot`).
+    ///
+    /// # Safety
+    ///
+    /// As [`push`](Self::push).
+    unsafe fn push_detached_op(&mut self, index: u32, tag: u64, op: sqe::Op) {
+        #[cfg(test)]
+        if tag == TAG_MAIN {
+            self.last_pushed_op = Some(op);
+        }
+        let e = &mut self.ops[index as usize];
+        e.sqes += 1;
+        let ud = encode(tag, index, e.generation);
+        // SAFETY: the caller's promise.
+        unsafe { self.push(Sqe::new(op, ud)) };
     }
 
     fn new_op(&mut self, user_data: u64, slot: usize, kind: Kind) -> u32 {
@@ -1060,6 +1174,20 @@ impl UringBackend {
             }
         }
         if e.finished {
+            if matches!(
+                e.kind,
+                Kind::OpenAt {
+                    phase: OpenPhase::Installing,
+                    ..
+                }
+            ) && res >= 0
+            {
+                // SAFETY: `FixedFdInstall` installed this fresh fd and the
+                // operation is already finished, so no caller takes ownership.
+                unsafe {
+                    libc::close(res);
+                }
+            }
             self.maybe_free(index);
             if slot != DETACHED_SLOT {
                 self.try_close(slot as usize);
@@ -1176,7 +1304,54 @@ impl UringBackend {
                     self.finish_send_op(index, res);
                 }
             }
-            Kind::Connect | Kind::File => self.finish(index, res, 0),
+            Kind::Connect | Kind::File | Kind::FsMeta | Kind::PidfdPoll => {
+                self.finish(index, res, 0)
+            }
+            Kind::OpenAt { fixed_slot, phase } => {
+                let fixed_slot = *fixed_slot;
+                let phase = *phase;
+                match phase {
+                    OpenPhase::Opening => {
+                        if res < 0 {
+                            self.release_fixed_slot(fixed_slot);
+                            self.finish(index, res, 0);
+                        } else if self.drained {
+                            let _ = self.ring.register_files_update(fixed_slot, &[-1]);
+                            self.release_fixed_slot(fixed_slot);
+                            self.finish(index, -libc::ECANCELED, 0);
+                        } else {
+                            if let Kind::OpenAt { phase, .. } = &mut self.ops[index as usize].kind {
+                                *phase = OpenPhase::Installing;
+                            }
+                            // SAFETY: names no memory.
+                            unsafe {
+                                self.push_detached_op(
+                                    index,
+                                    TAG_MAIN,
+                                    sqe::Op::FixedFdInstall { index: fixed_slot },
+                                )
+                            };
+                        }
+                    }
+                    OpenPhase::Installing => {
+                        let _ = self.ring.register_files_update(fixed_slot, &[-1]);
+                        self.release_fixed_slot(fixed_slot);
+                        if self.drained {
+                            if res >= 0 {
+                                // SAFETY: `FixedFdInstall` installed this fresh
+                                // fd in this process; during drain no caller
+                                // takes ownership.
+                                unsafe {
+                                    libc::close(res);
+                                }
+                            }
+                            self.finish(index, -libc::ECANCELED, 0);
+                        } else {
+                            self.finish(index, res, 0);
+                        }
+                    }
+                }
+            }
             Kind::RecvFrom {
                 buf,
                 len,
@@ -1544,9 +1719,10 @@ impl CompletionBackend for UringBackend {
     }
 
     /// [`Caps::SEND_WAITED`], [`Caps::FILE_OPS`], [`Caps::CANCEL`],
-    /// [`Caps::READ_CLOSED`] and [`Caps::ZERO_COPY_SENDS`]; with
-    /// `defer_recv_arm` configured, also [`Caps::DEFER_RECV_ARM`]; with
-    /// `fixed_buffer_sends` configured, also [`Caps::FIXED_BUFFER_SENDS`].
+    /// [`Caps::READ_CLOSED`], [`Caps::ZERO_COPY_SENDS`], [`Caps::FS_META`],
+    /// and [`Caps::PIDFD_POLL`]; with `defer_recv_arm` configured, also
+    /// [`Caps::DEFER_RECV_ARM`]; with `fixed_buffer_sends` configured, also
+    /// [`Caps::FIXED_BUFFER_SENDS`].
     fn caps(&self) -> Caps {
         self.caps
     }
@@ -1563,7 +1739,111 @@ impl CompletionBackend for UringBackend {
             return Err(io::Error::other("in-flight operation limit exceeded"));
         }
         self.in_flight += 1;
-        let Some(slot) = self.live_slot(op.fd()) else {
+        match op {
+            Op::OpenAt { path, flags, mode } => {
+                let Some(fixed_slot) = self.alloc_fixed_slot() else {
+                    self.complete_now(user_data, -libc::EMFILE);
+                    return Ok(());
+                };
+                let index = self.new_detached_op(
+                    user_data,
+                    Kind::OpenAt {
+                        fixed_slot,
+                        phase: OpenPhase::Opening,
+                    },
+                );
+                // SAFETY: the driver keeps `path` valid until completion.
+                unsafe {
+                    self.push_detached_op(
+                        index,
+                        TAG_MAIN,
+                        sqe::Op::OpenAt {
+                            path,
+                            flags,
+                            mode,
+                            file_index: fixed_slot,
+                        },
+                    )
+                };
+                return Ok(());
+            }
+            Op::Statx {
+                path,
+                buf,
+                nofollow,
+            } => {
+                let index = self.new_detached_op(user_data, Kind::FsMeta);
+                // SAFETY: the driver keeps `path` and `buf` valid until completion.
+                unsafe {
+                    self.push_detached_op(
+                        index,
+                        TAG_MAIN,
+                        sqe::Op::Statx {
+                            path,
+                            buf: buf.cast::<libc::statx>(),
+                            nofollow,
+                        },
+                    )
+                };
+                return Ok(());
+            }
+            Op::RenameAt { old, new } => {
+                let index = self.new_detached_op(user_data, Kind::FsMeta);
+                // SAFETY: the driver keeps `old` and `new` valid until completion.
+                unsafe {
+                    self.push_detached_op(index, TAG_MAIN, sqe::Op::RenameAt { old, new });
+                }
+                return Ok(());
+            }
+            Op::UnlinkAt { path, flags } => {
+                let index = self.new_detached_op(user_data, Kind::FsMeta);
+                // SAFETY: the driver keeps `path` valid until completion.
+                unsafe {
+                    self.push_detached_op(index, TAG_MAIN, sqe::Op::UnlinkAt { path, flags });
+                }
+                return Ok(());
+            }
+            Op::MkDirAt { path, mode } => {
+                let index = self.new_detached_op(user_data, Kind::FsMeta);
+                // SAFETY: the driver keeps `path` valid until completion.
+                unsafe {
+                    self.push_detached_op(index, TAG_MAIN, sqe::Op::MkDirAt { path, mode });
+                }
+                return Ok(());
+            }
+            Op::PidfdPoll { pidfd } => {
+                let index = self.new_detached_op(user_data, Kind::PidfdPoll);
+                // SAFETY: names no memory; `Child` keeps `pidfd` open.
+                unsafe {
+                    self.push_detached_op(
+                        index,
+                        TAG_MAIN,
+                        sqe::Op::PollAdd {
+                            fd: sqe::Fd::Raw(pidfd),
+                            mask: libc::POLLIN as u32,
+                            multi: false,
+                        },
+                    )
+                };
+                return Ok(());
+            }
+            Op::CancelPidfd { target } => {
+                let found = self.ops.iter().enumerate().find_map(|(i, e)| {
+                    (e.user_data == target && !e.finished && matches!(e.kind, Kind::PidfdPoll))
+                        .then_some((i as u32, e.generation))
+                });
+                match found {
+                    Some((i, generation)) => {
+                        self.push_cancel(encode(TAG_MAIN, i, generation));
+                        self.complete_now(user_data, 0);
+                    }
+                    None => self.complete_now(user_data, -libc::ENOENT),
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
+        let Some(slot) = op.fd().and_then(|fd| self.live_slot(fd)) else {
             self.complete_now(user_data, -libc::EBADF);
             return Ok(());
         };
@@ -1937,6 +2217,21 @@ impl CompletionBackend for UringBackend {
                 };
             }
         }
+        let detached: Vec<(u32, u32)> = self
+            .ops
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| {
+                (!e.finished
+                    && e.slot == DETACHED_SLOT
+                    && e.sqes > 0
+                    && !matches!(e.kind, Kind::Send(_)))
+                .then_some((i as u32, e.generation))
+            })
+            .collect();
+        for (i, generation) in detached {
+            self.push_cancel(encode(TAG_MAIN, i, generation));
+        }
         if self.wake_armed {
             self.push_cancel(encode(TAG_WAKE, 0, 0));
         }
@@ -1950,6 +2245,7 @@ impl CompletionBackend for UringBackend {
         } else {
             (started + ZC_ABORT_AFTER).min(started + (deadline - started) / 2)
         };
+        let mut ring_err: Option<io::Error> = None;
         loop {
             self.flush_overflow();
             if self.kernel_sqes == 0 {
@@ -1958,7 +2254,10 @@ impl CompletionBackend for UringBackend {
             // Submit the cancels and reap what has already completed even
             // when the deadline has passed: a caller that drains with an
             // expired deadline still gets every completion the kernel holds.
-            self.ring.submit_and_get_events()?;
+            if let Err(e) = self.ring.submit_and_get_events() {
+                ring_err = Some(e);
+                break;
+            }
             let before = self.kernel_sqes;
             self.reap();
             let mut pushed_cancel = false;
@@ -2012,9 +2311,17 @@ impl CompletionBackend for UringBackend {
                 } else {
                     OVERFLOW_RETRY
                 });
-            self.ring.submit_and_wait_timeout(1, left)?;
+            if let Err(e) = self.ring.submit_and_wait_timeout(1, left) {
+                ring_err = Some(e);
+                break;
+            }
             self.reap();
         }
+        // Final reap without entering the kernel: the loop above can exit at
+        // `deadline`, on a ring error, or when `kernel_sqes == 0` with an
+        // fd-bearing completion (`FixedFdInstall` for `OpenAt`) still in the
+        // CQ. Reaping here closes any installed fd before the ring drops.
+        self.reap();
         let closes: Vec<u64> = self
             .slots
             .iter_mut()
@@ -2027,16 +2334,22 @@ impl CompletionBackend for UringBackend {
             self.unregister_all_regions();
         }
         self.collect(out);
-        Ok(self.in_flight)
+        match ring_err {
+            Some(e) => Err(e),
+            None => Ok(self.in_flight),
+        }
     }
 }
 
 impl Drop for UringBackend {
-    /// What the kernel can still write after the ring closes (the wake
+    /// Reaps any fd-bearing completions sitting in the CQ before the ring
+    /// closes. What the kernel can still write after the ring closes (the wake
     /// buffer, a send's `msghdr`) is leaked while requests remain. When none
     /// remains, any still-registered regions are cleared synchronously so
     /// their `RLIMIT_MEMLOCK` charge is released immediately.
     fn drop(&mut self) {
+        self.drained = true;
+        self.reap();
         if self.kernel_sqes > 0 {
             std::mem::forget(std::mem::replace(&mut self.wake_buf, Box::new(0)));
             std::mem::forget(std::mem::take(&mut self.ops));
@@ -3096,5 +3409,337 @@ mod tests {
                 .expect("drain"),
             0
         );
+    }
+
+    fn fds_on(path: &std::path::Path) -> usize {
+        std::fs::read_dir("/proc/self/fd")
+            .expect("read /proc/self/fd")
+            .filter_map(|e| std::fs::read_link(e.ok()?.path()).ok())
+            .filter(|target| target == path)
+            .count()
+    }
+
+    #[test]
+    fn fs_metadata_ops_run_on_the_ring_with_cloexec_open() {
+        use crate::backend::completion_backend::contract::Harness;
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let h = LoopbackHarness::with_setup(UringBackend::setup);
+        let mut b = UringBackend::setup(&h.limits()).expect("setup");
+        assert!(b.caps().contains(Caps::FS_META));
+
+        let dir =
+            std::env::temp_dir().join(format!("ringline-uring-fs-meta-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let c_dir = CString::new(dir.as_os_str().as_bytes()).unwrap();
+        let mut out = Vec::new();
+
+        // MkDirAt
+        unsafe {
+            b.submit(
+                Op::MkDirAt {
+                    path: c_dir.as_ptr(),
+                    mode: 0o755,
+                },
+                1,
+            )
+            .expect("submit MkDirAt");
+        }
+        assert!(matches!(b.last_pushed_op, Some(sqe::Op::MkDirAt { .. })));
+        assert_eq!(wait_final(&mut b, 1, &mut out).result, 0);
+        assert!(dir.is_dir());
+
+        // OpenAt (create) -> FixedFdInstall with FD_CLOEXEC
+        let file_a = dir.join("a.txt");
+        let c_a = CString::new(file_a.as_os_str().as_bytes()).unwrap();
+        unsafe {
+            b.submit(
+                Op::OpenAt {
+                    path: c_a.as_ptr(),
+                    flags: libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC,
+                    mode: 0o600,
+                },
+                2,
+            )
+            .expect("submit OpenAt");
+        }
+        assert!(matches!(b.last_pushed_op, Some(sqe::Op::OpenAt { .. })));
+        let c2 = wait_final(&mut b, 2, &mut out);
+        assert!(c2.result >= 0, "OpenAt failed: {c2:?}");
+        let opened = unsafe { OwnedFd::from_raw_fd(c2.result) };
+        let fd_flags = unsafe { libc::fcntl(opened.as_raw_fd(), libc::F_GETFD) };
+        assert_ne!(
+            fd_flags & libc::FD_CLOEXEC,
+            0,
+            "FixedFdInstall must set FD_CLOEXEC"
+        );
+        drop(opened);
+        assert_eq!(fds_on(&file_a), 0, "no extra fd left open");
+
+        // OpenAt missing path -> -ENOENT
+        let missing = dir.join("missing");
+        let c_missing = CString::new(missing.as_os_str().as_bytes()).unwrap();
+        unsafe {
+            b.submit(
+                Op::OpenAt {
+                    path: c_missing.as_ptr(),
+                    flags: libc::O_RDONLY,
+                    mode: 0,
+                },
+                3,
+            )
+            .expect("submit OpenAt missing");
+        }
+        assert_eq!(wait_final(&mut b, 3, &mut out).result, -libc::ENOENT);
+
+        // Statx (follow + nofollow on a symlink)
+        std::fs::write(&file_a, b"metadata").unwrap();
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&file_a, &link).unwrap();
+        let c_link = CString::new(link.as_os_str().as_bytes()).unwrap();
+        let mut stx_follow: libc::statx = unsafe { std::mem::zeroed() };
+        let mut stx_nofollow: libc::statx = unsafe { std::mem::zeroed() };
+        unsafe {
+            b.submit(
+                Op::Statx {
+                    path: c_link.as_ptr(),
+                    buf: (&raw mut stx_follow).cast(),
+                    nofollow: false,
+                },
+                4,
+            )
+            .expect("submit Statx follow");
+            b.submit(
+                Op::Statx {
+                    path: c_link.as_ptr(),
+                    buf: (&raw mut stx_nofollow).cast(),
+                    nofollow: true,
+                },
+                5,
+            )
+            .expect("submit Statx nofollow");
+        }
+        assert!(matches!(b.last_pushed_op, Some(sqe::Op::Statx { .. })));
+        assert_eq!(wait_final(&mut b, 4, &mut out).result, 0);
+        assert_eq!(wait_final(&mut b, 5, &mut out).result, 0);
+        assert_eq!(stx_follow.stx_size, 8);
+        assert_eq!(
+            stx_follow.stx_mode & libc::S_IFMT as u16,
+            libc::S_IFREG as u16
+        );
+        assert_eq!(
+            stx_nofollow.stx_mode & libc::S_IFMT as u16,
+            libc::S_IFLNK as u16
+        );
+
+        // RenameAt
+        let file_b = dir.join("b.txt");
+        let c_b = CString::new(file_b.as_os_str().as_bytes()).unwrap();
+        unsafe {
+            b.submit(
+                Op::RenameAt {
+                    old: c_a.as_ptr(),
+                    new: c_b.as_ptr(),
+                },
+                6,
+            )
+            .expect("submit RenameAt");
+        }
+        assert!(matches!(b.last_pushed_op, Some(sqe::Op::RenameAt { .. })));
+        assert_eq!(wait_final(&mut b, 6, &mut out).result, 0);
+        assert!(!file_a.exists() && file_b.exists());
+
+        // UnlinkAt (link + file + dir)
+        unsafe {
+            b.submit(
+                Op::UnlinkAt {
+                    path: c_link.as_ptr(),
+                    flags: 0,
+                },
+                7,
+            )
+            .expect("submit UnlinkAt link");
+            b.submit(
+                Op::UnlinkAt {
+                    path: c_b.as_ptr(),
+                    flags: 0,
+                },
+                8,
+            )
+            .expect("submit UnlinkAt file");
+        }
+        assert!(matches!(b.last_pushed_op, Some(sqe::Op::UnlinkAt { .. })));
+        assert_eq!(wait_final(&mut b, 7, &mut out).result, 0);
+        assert_eq!(wait_final(&mut b, 8, &mut out).result, 0);
+        assert!(!file_b.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(b.open, 0, "temporary fixed-file slots released");
+        assert_eq!(
+            b.drain(&mut out, Instant::now() + Duration::from_secs(5))
+                .expect("drain"),
+            0
+        );
+    }
+
+    #[test]
+    fn pidfd_poll_completes_on_exit_and_cancel_ends_it_early() {
+        use crate::backend::completion_backend::contract::Harness;
+        let h = LoopbackHarness::with_setup(UringBackend::setup);
+        let mut b = UringBackend::setup(&h.limits()).expect("setup");
+        assert!(b.caps().contains(Caps::PIDFD_POLL));
+
+        let mut sleeper = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn sleep");
+        let pid = sleeper.id();
+        let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
+        assert!(raw >= 0, "pidfd_open: {}", io::Error::last_os_error());
+        let pidfd = unsafe { OwnedFd::from_raw_fd(raw as i32) };
+
+        let mut out = Vec::new();
+        // Submit poll, cancel it early, and confirm cancellation.
+        unsafe {
+            b.submit(
+                Op::PidfdPoll {
+                    pidfd: pidfd.as_raw_fd(),
+                },
+                1,
+            )
+            .expect("submit PidfdPoll");
+        }
+        assert!(matches!(b.last_pushed_op, Some(sqe::Op::PollAdd { .. })));
+        b.wait(&mut out, Some(Duration::from_millis(20)))
+            .expect("wait");
+        assert!(out.is_empty(), "sleep 30 should still be running: {out:?}");
+        unsafe {
+            b.submit(Op::CancelPidfd { target: 1 }, 2)
+                .expect("submit CancelPidfd");
+        }
+        assert_eq!(wait_final(&mut b, 2, &mut out).result, 0);
+        assert_eq!(wait_final(&mut b, 1, &mut out).result, -libc::ECANCELED);
+
+        // Submit a second poll, kill the child, and observe readiness.
+        unsafe {
+            b.submit(
+                Op::PidfdPoll {
+                    pidfd: pidfd.as_raw_fd(),
+                },
+                3,
+            )
+            .expect("submit second PidfdPoll");
+        }
+        sleeper.kill().expect("kill");
+        let c3 = wait_final(&mut b, 3, &mut out);
+        assert!(c3.result >= 0, "pidfd poll failed: {c3:?}");
+        let _ = sleeper.wait();
+        drop(pidfd);
+
+        assert_eq!(
+            b.drain(&mut out, Instant::now() + Duration::from_secs(5))
+                .expect("drain"),
+            0
+        );
+    }
+
+    /// Drive an `Op::OpenAt` until its `FixedFdInstall` CQE has landed in the
+    /// ring's CQ — with the fresh fd already installed in `/proc/self/fd` —
+    /// without letting `UringBackend` reap it yet.
+    fn stage_unreaped_openat_install(
+        b: &mut UringBackend,
+        path: &std::path::Path,
+    ) -> std::ffi::CString {
+        use std::os::unix::ffi::OsStrExt;
+        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: caller keeps `c_path` alive until after `b` drops.
+        unsafe {
+            b.submit(
+                Op::OpenAt {
+                    path: c_path.as_ptr(),
+                    flags: libc::O_RDONLY,
+                    mode: 0,
+                },
+                1,
+            )
+            .expect("submit OpenAt");
+        }
+        // Step 1: submit and reap `OpenAt`, which pushes `FixedFdInstall`.
+        b.flush_overflow();
+        b.ring.submit_and_wait(1).expect("submit OpenAt");
+        b.reap();
+        assert!(
+            matches!(b.last_pushed_op, Some(sqe::Op::FixedFdInstall { .. })),
+            "expected FixedFdInstall pushed after OpenAt, got {:?}",
+            b.last_pushed_op
+        );
+        // Step 2: submit `FixedFdInstall` and wait for its CQE in the kernel
+        // without calling `b.reap()`, so the fd is installed in `/proc/self/fd`
+        // and its CQE is sitting un-reaped in the CQ.
+        b.flush_overflow();
+        b.ring.submit_and_wait(1).expect("submit FixedFdInstall");
+        assert_eq!(
+            fds_on(path),
+            1,
+            "FixedFdInstall must have installed an open fd in /proc/self/fd"
+        );
+        c_path
+    }
+
+    /// Worker exit (`drain`) with a completed fd-bearing `FixedFdInstall` CQE
+    /// in the CQ reaps and closes the installed fd instead of returning or
+    /// leaking it.
+    #[test]
+    fn drain_reaps_and_closes_fd_bearing_openat_completion() {
+        use crate::backend::completion_backend::contract::Harness;
+        let path = std::env::temp_dir().join(format!(
+            "ringline-uring-drain-fd-reap-{}",
+            std::process::id()
+        ));
+        std::fs::write(&path, b"reap me").unwrap();
+
+        let h = LoopbackHarness::with_setup(UringBackend::setup);
+        let mut b = UringBackend::setup(&h.limits()).expect("setup");
+        let _c_path = stage_unreaped_openat_install(&mut b, &path);
+
+        let mut out = Vec::new();
+        assert_eq!(b.drain(&mut out, Instant::now()).expect("drain"), 0);
+        drop(b);
+
+        let c = out
+            .iter()
+            .find(|c| c.user_data == 1)
+            .expect("drained completion");
+        assert_eq!(
+            c.result,
+            -libc::ECANCELED,
+            "drain must close the fd and report -ECANCELED, not return a raw fd: {c:?}"
+        );
+        let leaked = fds_on(&path);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(leaked, 0, "drain leaked an open fd from FixedFdInstall");
+    }
+
+    /// Dropping `UringBackend` with an un-reaped fd-bearing `FixedFdInstall`
+    /// completion sitting in the CQ reaps and closes the fd before the ring
+    /// drops.
+    #[test]
+    fn drop_reaps_and_closes_unreaped_fd_bearing_completion_without_drain() {
+        use crate::backend::completion_backend::contract::Harness;
+        let path = std::env::temp_dir().join(format!(
+            "ringline-uring-drop-fd-reap-{}",
+            std::process::id()
+        ));
+        std::fs::write(&path, b"reap on drop").unwrap();
+
+        let h = LoopbackHarness::with_setup(UringBackend::setup);
+        let mut b = UringBackend::setup(&h.limits()).expect("setup");
+        let _c_path = stage_unreaped_openat_install(&mut b, &path);
+        drop(b);
+
+        let leaked = fds_on(&path);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(leaked, 0, "drop leaked an open fd from FixedFdInstall");
     }
 }
