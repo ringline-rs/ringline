@@ -293,8 +293,9 @@ impl ConnectionState {
     /// closing after a failed send has not finished while it reads its
     /// socket (`abort_draining`).
     pub fn recv_finished(&self) -> bool {
+        let draining = self.abort_draining;
         !matches!(self.read, ReadHalf::Open)
-            || (matches!(self.lifecycle, Lifecycle::Closing) && !self.abort_draining)
+            || (matches!(self.lifecycle, Lifecycle::Closing) && !draining)
     }
 
     /// A close has already been requested; a second request is a no-op.
@@ -324,7 +325,6 @@ impl ConnectionState {
         self.listener = None;
         self.connect_deadline = None;
         self.connect_timed_out = false;
-        self.abort_draining = false;
         #[cfg(has_io_uring)]
         {
             self.recv_direct = false;
@@ -332,6 +332,7 @@ impl ConnectionState {
             self.recv_direct_held = 0;
             self.recv_direct_slot = 0;
             self.recv_direct_drained = false;
+            self.abort_draining = false;
             self.direct_forwarding = false;
             self.hangup_poll_armed = false;
             self.hangup_peek_armed = false;
@@ -342,6 +343,10 @@ impl ConnectionState {
             self.hangup_seen = false;
             self.hangup_error = 0;
             self.hangup_peek_eagain = false;
+        }
+        #[cfg(not(has_io_uring))]
+        {
+            self.abort_draining = false;
         }
         self.generation = self.generation.wrapping_add(1);
     }
