@@ -73,7 +73,9 @@ impl<F> Op<F> {
             | Op::MkDirAt { .. }
             | Op::PidfdPoll { .. }
             | Op::CancelPidfd { .. } => OpSide::Option,
-            Op::Read { .. } | Op::Write { .. } | Op::Fsync { .. } => OpSide::File,
+            Op::Read { .. } | Op::Write { .. } | Op::Fsync { .. } | Op::UringCmd80 { .. } => {
+                OpSide::File
+            }
         }
     }
 }
@@ -458,8 +460,8 @@ impl TestBackend {
             }
             Op::Fsync { .. } => Some((0, 0)),
             // Without `Caps::CANCEL`, `Caps::ZERO_COPY_SENDS`, `Caps::FS_META`,
-            // `Caps::PIDFD_POLL`, or `Caps::UDP_OPS` the driver submits none of
-            // these.
+            // `Caps::PIDFD_POLL`, `Caps::UDP_OPS`, or `Caps::NVME` the driver
+            // submits none of these.
             Op::Cancel { .. }
             | Op::SendZc { .. }
             | Op::OpenAt { .. }
@@ -471,7 +473,8 @@ impl TestBackend {
             | Op::CancelPidfd { .. }
             | Op::RecvMsgMulti { .. }
             | Op::SendDatagram { .. }
-            | Op::SendMsgDatagram { .. } => Some((-libc::EINVAL, 0)),
+            | Op::SendMsgDatagram { .. }
+            | Op::UringCmd80 { .. } => Some((-libc::EINVAL, 0)),
             // `SO_SNDBUF` reads as the scripted send buffer; the driver
             // reads no other option.
             Op::SockOpt { level, name, .. } => {

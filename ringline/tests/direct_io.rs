@@ -538,10 +538,10 @@ fn fs_and_direct_io_files_take_slots_from_separate_tables() {
 
 // ── Closing an NVMe handle ──────────────────────────────────────────
 
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 static NVME_CLOSE_RESULT: OnceLock<Result<(), String>> = OnceLock::new();
 
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 fn nvme_close_path() -> PathBuf {
     temp_file_path(&format!(".krio_nvme_close_{}", std::process::id()))
 }
@@ -550,7 +550,7 @@ fn nvme_close_path() -> PathBuf {
 /// releases the slot: with `max_devices(2)`, the third open fails otherwise. A
 /// regular file stands in for a device: opening registers the fd, and the flush
 /// completes with an error, which is all this needs.
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 async fn nvme_closes_release_their_slots(path: &str) -> Result<(), String> {
     for round in 0..12 {
         let device =
@@ -567,10 +567,10 @@ async fn nvme_closes_release_their_slots(path: &str) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 struct NvmeCloseHandler;
 
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 impl AsyncEventHandler for NvmeCloseHandler {
     fn on_accept(&self, _conn: Connection) -> impl Future<Output = ()> + 'static {
         async {}
@@ -590,7 +590,7 @@ impl AsyncEventHandler for NvmeCloseHandler {
     }
 }
 
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 #[test]
 fn closing_an_nvme_handle_with_a_command_in_flight_releases_it() {
     let path = nvme_close_path();

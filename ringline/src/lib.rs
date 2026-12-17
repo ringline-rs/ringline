@@ -162,7 +162,11 @@
 //! work as on the io_uring driver: guarded sends and coalesced TLS ciphertext
 //! runs use `SEND_ZC`/`SENDMSG_ZC` (with copying fallback on `-ENOMEM` and on
 //! Unix-domain sockets) and hold each guard or send-pool slot until its kernel
-//! notification lands; NVMe passthrough is not available. `process::Child::wait`,
+//! notification lands. NVMe passthrough ([`open_nvme_device`],
+//! [`close_nvme_device`], [`nvme_lba_size`], [`nvme_read`], [`nvme_write`],
+//! [`nvme_flush`]) runs through `IORING_OP_URING_CMD` (using
+//! `IORING_URING_CMD_FIXED` when a buffer names a registered region), as on
+//! the io_uring driver. `process::Child::wait`,
 //! filesystem opens and metadata operations (`open`/`create`, `direct_io::open`,
 //! `stat`/`symlink_metadata`, `rename`, `remove`, `mkdir`), `fsync`, and file
 //! reads and writes of up to 0x7fff_f000 bytes run on the ring, using
@@ -276,7 +280,7 @@ pub(crate) mod listener_sockets;
 #[cfg(any(has_io_uring, uring_engine_only, test))]
 pub(crate) mod memlock;
 pub mod metrics;
-#[cfg_attr(not(has_io_uring), allow(dead_code))]
+#[cfg_attr(not(any(has_io_uring, uring_engine_only)), allow(dead_code))]
 pub mod nvme;
 pub mod process;
 pub(crate) mod recv;

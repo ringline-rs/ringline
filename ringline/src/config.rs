@@ -598,14 +598,15 @@ impl Default for Config {
 
 impl Config {
     /// The fixed-file-table slots the backend needs beyond the connection
-    /// slots: one per `udp_bind` socket, per NVMe device (io_uring only),
-    /// per fs file and per direct I/O file. Zero for a wholly absent
-    /// subsystem. Both the io_uring driver (which registers one fixed file
-    /// table per worker sized `max_connections + extra`) and the RLIMIT_NOFILE
-    /// check use this, so the two cannot drift.
+    /// slots: one per `udp_bind` socket, per NVMe device (on io_uring and
+    /// `ringline_uring_backend`), per fs file and per direct I/O file. Zero
+    /// for a wholly absent subsystem. Both the io_uring driver (which
+    /// registers one fixed file table per worker sized `max_connections +
+    /// extra`) and the RLIMIT_NOFILE check use this, so the two cannot drift.
     ///
-    /// NVMe is io_uring-only: under mio the config is accepted but every NVMe
-    /// call fails with `Unsupported`, so no slots are reserved or held.
+    /// On mio (without `ringline_uring_backend`) and Ringkern the NVMe config
+    /// is accepted but every NVMe call fails with `Unsupported`, so no slots
+    /// are reserved or held.
     #[cfg_attr(target_os = "hermit", allow(dead_code))]
     pub(crate) fn extra_fixed_file_slots(&self) -> u32 {
         let udp = self.udp_bind.len() as u32;
@@ -615,13 +616,13 @@ impl Config {
             .as_ref()
             .map(|d| d.max_files as u32)
             .unwrap_or(0);
-        #[cfg(has_io_uring)]
+        #[cfg(any(has_io_uring, uring_engine_only))]
         let nvme = self
             .nvme
             .as_ref()
             .map(|n| n.max_devices as u32)
             .unwrap_or(0);
-        #[cfg(not(has_io_uring))]
+        #[cfg(not(any(has_io_uring, uring_engine_only)))]
         let nvme = 0u32;
         udp + nvme + fs + direct_io
     }
@@ -1892,10 +1893,12 @@ impl ConfigBuilder {
 
     // ── Optional subsystems ──────────────────────────────────────────
 
-    /// Enable NVMe passthrough (io_uring only). On io_uring each worker
-    /// reserves `max_devices` fixed-file slots and allocates its device table
-    /// and command slab; on mio the config is accepted and every NVMe call
-    /// fails with `Unsupported` (`nvme_read` and `nvme_write` resolve to it).
+    /// Enable NVMe passthrough (on io_uring, and on the portable driver in a
+    /// `ringline_uring_backend` build). On those builds each worker reserves
+    /// `max_devices` fixed-file slots and allocates its device table and
+    /// command slab; on mio (without `ringline_uring_backend`) and Ringkern
+    /// the config is accepted and every NVMe call fails with `Unsupported`
+    /// (`nvme_read` and `nvme_write` resolve to it).
     pub fn nvme(mut self, config: crate::nvme::NvmeConfig) -> Self {
         self.config.nvme = Some(config);
         self
