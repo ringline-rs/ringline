@@ -100,11 +100,11 @@ impl Child {
 
     /// Wait for the child to exit.
     ///
-    /// Submits an io_uring `PollAdd` on the child's pidfd through
-    /// `UringBackend` and returns a future that resolves when the child exits.
-    /// Dropping the future on the worker that created it, before it resolves,
-    /// cancels the poll. The cancel is best effort: if it cannot be pushed,
-    /// the poll completes when the child exits.
+    /// Submits an io_uring `PollAdd` on the child's pidfd and returns a future
+    /// that resolves when the child exits. Dropping the future on the worker
+    /// that created it, before it resolves, cancels the poll. The cancel is
+    /// best effort: if it cannot be pushed, the poll completes when the child
+    /// exits.
     #[cfg(uring_engine_only)]
     pub fn wait(&self) -> io::Result<WaitFuture> {
         with_state(|driver, executor| {
@@ -128,9 +128,9 @@ impl Child {
         })
     }
 
-    /// Wait for the child to exit (not supported on `MioBackend` or
-    /// `RingkernBackend`; supported on io_uring and in
-    /// `ringline_uring_backend` builds).
+    /// Wait for the child to exit (supported on io_uring and in
+    /// `ringline_uring_backend` builds; returns `Unsupported` on mio outside
+    /// `ringline_uring_backend` and on Ringkern).
     #[cfg(not(any(has_io_uring, uring_engine_only)))]
     pub fn wait(&self) -> io::Result<WaitFuture> {
         Err(io::Error::new(

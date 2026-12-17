@@ -129,8 +129,10 @@ const TAG_IGNORE: u64 = 4;
 
 const GEN_MASK: u32 = (1 << 24) - 1;
 
-/// Sentinel `OpEntry::slot` for an already-completed `Op::SendZc` detached from
-/// its descriptor slot by `Op::Close` while waiting for `F_NOTIF`.
+/// Sentinel `OpEntry::slot` for operations not attached to a registered
+/// descriptor slot: descriptorless fs metadata and pidfd operations
+/// (`new_detached_op`), and already-completed `Op::SendZc` operations
+/// detached from their descriptor slot by `Op::Close` while awaiting `F_NOTIF`.
 const DETACHED_SLOT: u32 = u32::MAX;
 
 /// Whether `e` is an already-completed zero-copy send whose only remaining
@@ -2317,10 +2319,10 @@ impl CompletionBackend for UringBackend {
             }
             self.reap();
         }
-        // Final reap without entering the kernel: the loop above can exit at
-        // `deadline`, on a ring error, or when `kernel_sqes == 0` with an
-        // fd-bearing completion (`FixedFdInstall` for `OpenAt`) still in the
-        // CQ. Reaping here closes any installed fd before the ring drops.
+        // Final reap without entering the kernel: if the loop above exited at
+        // `deadline` or on a ring error while an fd-bearing completion
+        // (`FixedFdInstall` for `OpenAt`) was already in the CQ, reaping here
+        // closes the installed fd before the ring drops.
         self.reap();
         let closes: Vec<u64> = self
             .slots
