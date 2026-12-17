@@ -67,7 +67,7 @@ mod hardware {
         fn stable_mut_ptr(&mut self) -> *mut u8 {
             self.ptr
         }
-        fn bytes_total(&mut self) -> usize {
+        fn bytes_total(&self) -> usize {
             self.cap
         }
         unsafe fn set_init(&mut self, pos: usize) {
