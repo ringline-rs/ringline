@@ -1650,7 +1650,7 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
 
     /// Arm a connect timeout on a connect that has already been submitted. Does
     /// not depend on the transport. Mirrors the io_uring method of the same
-    /// name (#528). `start_connect` calls it.
+    /// name (#528). `start_connect_with` calls it.
     fn arm_connect_timeout(&mut self, conn_index: u32, timeout_ms: u64) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
         // With no deadline armed, the cached minimum may be a deadline of a

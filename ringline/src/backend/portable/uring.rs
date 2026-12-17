@@ -3311,11 +3311,7 @@ mod tests {
         use crate::backend::completion_backend::contract::Harness;
         let h = LoopbackHarness::with_setup(UringBackend::setup);
         let mut b = UringBackend::setup(&h.limits()).expect("setup");
-        // SAFETY: creating a new AF_UNIX stream socket we immediately own.
-        let raw = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
-        assert!(raw >= 0, "socket: {}", io::Error::last_os_error());
-        // SAFETY: `raw` is fresh and uniquely owned here.
-        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        let fd = crate::backend::portable::driver::connect_unix_socket().expect("unix socket");
         let ufd = b.register(fd, FdKind::Stream).expect("register unix");
         assert!(
             b.is_unix(ufd),

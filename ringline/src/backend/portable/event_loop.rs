@@ -1459,6 +1459,11 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         if self.driver.backend_conns[idx].send == (SendSide::Connect { slot }) {
             self.driver.backend_conns[idx].send = SendSide::Idle;
         }
+        // Sends queued while the connect ran (a TLS client's flight, a
+        // `shutdown_write`) go out in the pass before the next wait. A close
+        // requested meanwhile waits for them too, so this comes before the
+        // lifecycle check.
+        self.driver.mark_send_dirty(idx);
         let Some(cs) = self.driver.connections.get_mut(conn_index) else {
             return;
         };
@@ -1488,9 +1493,6 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         self.driver
             .connect_retries
             .retain(|r| !(r.conn_index == conn_index && r.generation == entry.generation));
-        // Sends queued while the connect ran (a TLS client's flight, a
-        // `shutdown_write`) go out in the pass before the next wait.
-        self.driver.mark_send_dirty(idx);
         let Some(cs) = self.driver.connections.get_mut(conn_index) else {
             return;
         };
@@ -7423,6 +7425,52 @@ mod tests {
         assert!(el.executor.io_results[conn.index as usize].is_none());
     }
 
+    /// A TLS connect closed while its `Connect` is in flight is released soon
+    /// after the `Connect` completes, whether the peer accepts or refuses. Its
+    /// queued bytes are submitted (and fail, if the connect did) rather than
+    /// holding the close until `CLOSE_NOTIFY_TIMEOUT`.
+    #[test]
+    fn a_tls_connect_closed_in_flight_is_released_when_the_connect_completes() {
+        for refuse in [false, true] {
+            let mut config = test_config();
+            // Room for the ClientHello, which `UringBackend` seals into pool
+            // slots.
+            config.send_copy_count = 4;
+            config.send_copy_slot_size = 16448;
+            let (mut el, _wake) = test_loop(&config);
+            let client = ringline_tls::ClientConfig::builder()
+                .with_root_certificates(ringline_tls::RootCertStore::empty())
+                .with_no_client_auth();
+            let max = el.driver.connections.max_slots();
+            el.driver.tls_table = Some(crate::tls::TlsTable::with_listener_configs(
+                max,
+                None,
+                Some(Arc::new(client)),
+                Vec::new(),
+            ));
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            let addr = listener.local_addr().expect("address");
+            let _listener = (!refuse).then_some(listener);
+            let conn = el
+                .driver
+                .make_ctx()
+                .start_connect_tls(addr, "localhost", None)
+                .expect("connect");
+            el.driver.close_connection(conn.index);
+            let start = Instant::now();
+            while el.driver.connections.get(conn.index).is_some() {
+                el.drain_pending_closes();
+                el.driver.submit_dirty_sends();
+                el.wait_for_io(Some(Duration::from_millis(5)))
+                    .expect("wait_for_io");
+                assert!(
+                    start.elapsed() < crate::handler::CLOSE_NOTIFY_TIMEOUT / 2,
+                    "refuse={refuse}: the close still holds its slot"
+                );
+            }
+        }
+    }
+
     /// The wait's bound with no tick: none with nothing due, then a connect
     /// deadline, then a close deadline.
     #[test]
@@ -9233,6 +9281,24 @@ mod tests {
         ));
         el.retry_connects(Instant::now());
         assert!(el.driver.connect_retries.is_empty());
+    }
+
+    /// The wait between retries doubles up to `CONNECT_RETRY_BACKOFF_MAX` and
+    /// stays there.
+    #[test]
+    fn the_connect_retry_backoff_is_capped() {
+        use crate::backend::portable::driver::CONNECT_RETRY_BACKOFF_MAX;
+        let (mut el, _wake) = test_loop(&test_config());
+        let now = Instant::now();
+        let mut wait = Duration::ZERO;
+        for _ in 0..12 {
+            // SAFETY: plain data.
+            let addr = Box::new(unsafe { std::mem::zeroed() });
+            el.driver.schedule_connect_retry(0, 0, addr, 0, now);
+            wait = el.driver.connect_retries[0].next_at.expect("scheduled") - now;
+            assert!(wait <= CONNECT_RETRY_BACKOFF_MAX, "{wait:?}");
+        }
+        assert_eq!(wait, CONNECT_RETRY_BACKOFF_MAX);
     }
 
     /// Without a timeout, or on a TCP connect, EAGAIN resolves the connect

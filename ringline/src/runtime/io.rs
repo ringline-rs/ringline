@@ -820,6 +820,11 @@ pub fn connect(addr: SocketAddr) -> TcpConnect {
 /// handled the same way (see [`connect`]'s "Ring backpressure"), except that
 /// its `WouldBlock` has no `raw_os_error()`.
 ///
+/// On macOS, a full backlog refuses the connect with `ECONNREFUSED`, as a
+/// socket file with no listener does, so it resolves
+/// [`ConnectionRefused`](io::ErrorKind::ConnectionRefused) at once, with or
+/// without a timeout.
+///
 /// A path containing a NUL byte, at any position, resolves to an error of
 /// kind `InvalidInput` on both backends, as
 /// `std::os::unix::net::UnixStream::connect` does. A

@@ -5043,9 +5043,10 @@ pub(crate) fn connect_socket(addr: &SocketAddr, nodelay: bool) -> io::Result<Own
 
 /// A new `AF_UNIX` stream socket for an outbound Unix-domain connection,
 /// neither bound nor connected. Unlike [`connect_socket`], `TCP_NODELAY` is
-/// never set. On Linux, `SOCK_NONBLOCK | SOCK_CLOEXEC` are set at creation so
-/// `IORING_OP_CONNECT` on `UringBackend` posts `-EAGAIN` immediately on a full
-/// listen backlog instead of blocking in `io-wq` (matching `backend/uring`).
+/// never set. On Linux, `SOCK_NONBLOCK | SOCK_CLOEXEC` are set at creation, as
+/// the io_uring driver does: with a full listen backlog, `IORING_OP_CONNECT`
+/// fails with `EAGAIN` at once on a nonblocking socket, and on a blocking one
+/// was still pending after 1 s (measured on Linux 6.12, RINGLINE-104).
 /// Elsewhere `FD_CLOEXEC` is set with `fcntl` and `MioBackend::register` makes
 /// the socket nonblocking.
 ///

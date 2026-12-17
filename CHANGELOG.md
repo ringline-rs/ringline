@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - On the portable driver (mio on macOS and Linux, and the opt-in
   `ringline_uring_backend` build on io_uring), `connect_unix` and (on Linux)
-  `connect_unix_abstract` are now implemented over `Op::Connect`, reporting
+  `connect_unix_abstract` now work, reporting
   `PeerAddr::Unix(path)` for filesystem paths and `PeerAddr::Unix("")` for
   abstract names (and returning `Unsupported` on Hermit, which has no
   Unix-domain sockets). On Linux, a full Unix listener backlog (`-EAGAIN`) is
@@ -896,9 +896,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `bind_unix_abstract` and `connect_unix_abstract` (see Added) for
   abstract names. Both also refuse an empty path with `InvalidInput`;
   before, on Linux, it bound or connected to the abstract name of zero
-  bytes. `connect_unix` on mio, which does not implement Unix connects,
-  now resolves `InvalidInput` for such a path, and for one too long,
-  before its "not implemented" error. To keep reaching a peer that runs an
+  bytes. `connect_unix` on mio resolves `InvalidInput` for such a path, and
+  for one too long. To keep reaching a peer that runs an
   earlier ringline and names an abstract socket with a leading NUL, pass
   the name with a trailing NUL, e.g. `bind_unix_abstract(b"foo\0")` for
   the earlier `bind_unix("\0foo")`.
@@ -2104,7 +2103,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   opened this way, so the runtime closed it once it was established. On the
   mio backend in 0.6.x `connect`, `connect_tls` and their timeout forms left
   the connection open, so code that relied on that must change; `connect_unix`
-  returned an error on mio, and `ringline::connect_unix` still does. Call
+  returned an error on mio. Call
   `ringline::connect` (or `connect_unix`) from a task instead; `ringline::spawn`
   starts one from `on_tick` or `on_notify` (#579).
 - **Breaking:** on io_uring, the TCP provided-buffer ring: TCP and Unix
