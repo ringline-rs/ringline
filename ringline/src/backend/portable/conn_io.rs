@@ -792,10 +792,11 @@ impl DriverIo for Driver {
         }
     }
 
-    /// A synchronous non-blocking send; `WouldBlock` is surfaced as
-    /// `PoolExhausted`. With `segment_size`, one send per segment: the same
-    /// datagrams as the io_uring driver's GSO send, without its syscall
-    /// savings.
+    /// On `UringBackend`, copies `data` into the send pool and submits an
+    /// asynchronous datagram send (`SendDatagram` or `SendMsgDatagram`, with
+    /// `UDP_SEGMENT` when `segment_size` is set). Elsewhere, a synchronous
+    /// non-blocking send; `WouldBlock` is surfaced as `PoolExhausted`, and
+    /// `segment_size` sends one datagram per segment.
     fn udp_send(
         &mut self,
         udp_index: u32,
@@ -803,61 +804,109 @@ impl DriverIo for Driver {
         data: &[u8],
         segment_size: Option<u16>,
     ) -> Result<(), crate::error::UdpSendError> {
-        let Some(segment_size) = segment_size else {
-            return udp_send_one(self, udp_index, peer, data);
-        };
-        if segment_size == 0 || (segment_size as usize) > data.len() {
-            return Err(crate::error::UdpSendError::Io(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "GSO segment_size invalid for data length",
-            )));
+        #[cfg(uring_engine_only)]
+        {
+            self.udp_send_to(udp_index, peer, data, segment_size)
         }
-        let mut offset = 0;
-        while offset < data.len() {
-            let end = (offset + segment_size as usize).min(data.len());
-            udp_send_one(self, udp_index, peer, &data[offset..end])?;
-            offset = end;
+        #[cfg(not(uring_engine_only))]
+        {
+            let Some(segment_size) = segment_size else {
+                return udp_send_one(self, udp_index, peer, data);
+            };
+            if segment_size == 0 || (segment_size as usize) > data.len() {
+                return Err(crate::error::UdpSendError::Io(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "GSO segment_size invalid for data length",
+                )));
+            }
+            let mut offset = 0;
+            while offset < data.len() {
+                let end = (offset + segment_size as usize).min(data.len());
+                udp_send_one(self, udp_index, peer, &data[offset..end])?;
+                offset = end;
+            }
+            Ok(())
         }
-        Ok(())
     }
 
-    /// The socket's `SO_ERROR`, which reading clears. Sends here are
-    /// synchronous and return their own errors, so this holds only what the
-    /// kernel has queued since, such as an ICMP error on a connected socket.
+    /// On `UringBackend`, returns and clears the first send completion error
+    /// recorded on this socket since the last report. Elsewhere, reads and
+    /// clears the socket's `SO_ERROR`.
     fn udp_take_error(&mut self, udp_index: u32) -> io::Result<Option<io::Error>> {
-        let Some(sock) = self.udp_sockets.get(udp_index as usize) else {
-            return Err(io::Error::other("invalid UDP socket index"));
-        };
-        self.backend.take_socket_error(sock.fd)
+        #[cfg(uring_engine_only)]
+        {
+            if udp_index as usize >= self.udp_sockets.len() {
+                return Err(io::Error::other("invalid UDP socket index"));
+            }
+            Ok(self.take_udp_send_error(udp_index))
+        }
+        #[cfg(not(uring_engine_only))]
+        {
+            let Some(sock) = self.udp_sockets.get(udp_index as usize) else {
+                return Err(io::Error::other("invalid UDP socket index"));
+            };
+            self.backend.take_socket_error(sock.fd)
+        }
     }
 
-    /// This driver hands out no provided buffers.
+    /// On `UringBackend`, queue `bid` for return to socket `udp_index`'s
+    /// provided buffer ring. Elsewhere, no provided buffers are handed out.
     #[inline]
-    fn release_udp_buf(&mut self, _udp_index: u32, _bid: u16) {}
+    fn release_udp_buf(&mut self, udp_index: u32, bid: u16) {
+        #[cfg(uring_engine_only)]
+        {
+            self.udp_pending_replenish.push((udp_index, bid));
+        }
+        #[cfg(not(uring_engine_only))]
+        {
+            let _ = (udp_index, bid);
+        }
+    }
 
-    /// Sends are synchronous `send_to` calls that never queue. Yield once
-    /// before resolving: the documented retry pattern
-    /// (`PoolExhausted`/`WouldBlock` → `send_ready().await` → retry) would
-    /// otherwise be a hard busy-loop inside a single task poll, monopolizing
-    /// the worker until the kernel drains the socket buffer.
+    /// On `UringBackend`, resolves once socket `udp_index` has a free send
+    /// slot and the worker's send copy pool has a free slot, suspending on
+    /// `executor.udp_send_ready_waiters` otherwise. Elsewhere, sends are
+    /// synchronous `send_to` calls that never queue, so yield once before
+    /// resolving to avoid busy-looping inside a single task poll.
     #[inline]
     fn poll_udp_send_ready(
         &mut self,
-        _executor: &mut Executor,
-        _udp_index: u32,
+        executor: &mut Executor,
+        udp_index: u32,
         yielded: &mut bool,
         cx: &Context<'_>,
     ) -> Poll<()> {
-        if !*yielded {
-            *yielded = true;
-            cx.waker().wake_by_ref();
-            return Poll::Pending;
+        #[cfg(uring_engine_only)]
+        {
+            let _ = yielded;
+            let idx = udp_index as usize;
+            if idx < self.udp_sockets.len()
+                && !self.udp_sockets[idx].send_freelist.is_empty()
+                && self.send_copy_pool.free_count() > 0
+            {
+                return Poll::Ready(());
+            }
+            let task_id = CURRENT_TASK_ID.with(|c| c.get());
+            if idx < executor.udp_send_ready_waiters.len() {
+                executor.udp_send_ready_waiters[idx] = Some(task_id);
+            }
+            pending(cx)
         }
-        Poll::Ready(())
+        #[cfg(not(uring_engine_only))]
+        {
+            let _ = (executor, udp_index);
+            if !*yielded {
+                *yielded = true;
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            Poll::Ready(())
+        }
     }
 }
 
 /// One datagram of [`DriverIo::udp_send`].
+#[cfg(not(uring_engine_only))]
 fn udp_send_one(
     driver: &mut Driver,
     udp_index: u32,

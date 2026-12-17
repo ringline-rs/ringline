@@ -10,6 +10,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ### Added
 
 - In the opt-in portable-driver build on io_uring
+  (`RUSTFLAGS="--cfg ringline_uring_backend"` on Linux 6.8+), UDP sockets use
+  multishot `RECVMSG` with per-socket provided buffer rings (preserving
+  `UDP_GRO` segment boundaries and `MSG_TRUNC` dropping on both connected and
+  unconnected sockets, zero-copy `with_datagram`, and `ENOBUFS` re-arm on
+  replenish) and asynchronous datagram sends backed by the send copy pool (up
+  to `ConfigBuilder::udp_send_slots` in flight per socket, `UDP_SEGMENT` GSO,
+  connected-peer `ECONNREFUSED` single retry, `UdpSendHalf::send_ready`, and
+  `UdpSendHalf::take_error`). `ringline::supports(Capability::UdpSendSlots)`
+  and `ringline::supports(Capability::UdpRecvBufferRing)` now return `true` on
+  this build, and launch includes per-socket UDP provided buffer rings in its
+  `RLIMIT_MEMLOCK` calculation.
+
+- In the opt-in portable-driver build on io_uring
   (`RUSTFLAGS="--cfg ringline_uring_backend"` on Linux 6.8+),
   `process::Child::wait` waits on the child's pidfd via io_uring `PollAdd`
   (with best-effort cancel when `WaitFuture` is dropped), and filesystem

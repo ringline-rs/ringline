@@ -47,12 +47,12 @@ pub(crate) enum IoResult {
 
 /// A queued UDP datagram waiting for an async consumer.
 ///
-/// On the io_uring backend the buffer is borrowed from the kernel-provided buffer
-/// ring (`Kernel` variant) and the consumer must push the `bid` to the driver's
-/// `udp_pending_replenish` after reading the data so the buffer goes back to the
-/// kernel.
-/// On the mio backend the buffer is owned (`Owned` variant) and the `Vec<u8>` is
-/// dropped normally.
+/// On the io_uring backend and in a `ringline_uring_backend` build the buffer
+/// is borrowed from the kernel-provided buffer ring (`Kernel` variant) and the
+/// consumer must release `bid` via [`DriverIo::release_udp_buf`] after reading
+/// the data so the buffer goes back to the kernel.
+/// On mio outside `ringline_uring_backend` the buffer is owned (`Owned`
+/// variant) and the `Vec<u8>` is dropped normally.
 pub(crate) struct PendingUdpDatagram {
     pub(crate) peer: std::net::SocketAddr,
     pub(crate) buf: PendingUdpBuf,
@@ -75,16 +75,17 @@ pub(crate) struct PendingUdpDatagram {
 }
 
 pub(crate) enum PendingUdpBuf {
-    /// Owned buffer. The mio backend uses it for every datagram; on io_uring
-    /// only unit tests build it.
-    #[cfg_attr(has_io_uring, allow(dead_code))]
+    /// Owned buffer. Used on mio outside `ringline_uring_backend`; on io_uring
+    /// and in `ringline_uring_backend` builds only unit tests build it.
+    #[cfg_attr(any(has_io_uring, uring_engine_only), allow(dead_code))]
     Owned(Vec<u8>),
-    /// Reference into a kernel-provided buffer (io_uring backend, zero-copy).
+    /// Reference into a kernel-provided buffer (io_uring driver and
+    /// `ringline_uring_backend` builds, zero-copy).
     ///
     /// The pointer is into `ProvidedBufRing::mem` (a `RingMemory`), which is
     /// allocated once and not resized, so it remains valid until `bid` is replenished.
     /// `payload_len` is the datagram payload length (excludes recvmsg header).
-    #[cfg(has_io_uring)]
+    #[cfg(any(has_io_uring, uring_engine_only))]
     Kernel {
         bid: u16,
         ptr: *const u8,
@@ -97,11 +98,14 @@ impl PendingUdpDatagram {
     // On mio-only builds the enum has a single variant, so these matches are
     // infallible. clippy complains; cfg-gating the lint avoids contorting
     // the code with `if let` chains that only exist to please mio builds.
-    #[cfg_attr(not(has_io_uring), allow(clippy::infallible_destructuring_match))]
+    #[cfg_attr(
+        not(any(has_io_uring, uring_engine_only)),
+        allow(clippy::infallible_destructuring_match)
+    )]
     pub(crate) fn data(&self) -> &[u8] {
         match &self.buf {
             PendingUdpBuf::Owned(v) => v.as_slice(),
-            #[cfg(has_io_uring)]
+            #[cfg(any(has_io_uring, uring_engine_only))]
             PendingUdpBuf::Kernel {
                 ptr, payload_len, ..
             } => unsafe { std::slice::from_raw_parts(*ptr, *payload_len as usize) },
@@ -150,11 +154,14 @@ impl PendingUdpDatagram {
     /// If this entry holds a kernel-provided buffer, return the bid so the
     /// caller can push it to `udp_pending_replenish`. Returns `None` for
     /// `Owned` entries.
-    #[cfg_attr(not(has_io_uring), allow(clippy::match_single_binding))]
+    #[cfg_attr(
+        not(any(has_io_uring, uring_engine_only)),
+        allow(clippy::match_single_binding)
+    )]
     pub(crate) fn bid_to_release(&self) -> Option<u16> {
         match &self.buf {
             PendingUdpBuf::Owned(_) => None,
-            #[cfg(has_io_uring)]
+            #[cfg(any(has_io_uring, uring_engine_only))]
             PendingUdpBuf::Kernel { bid, .. } => Some(*bid),
         }
     }
@@ -163,12 +170,15 @@ impl PendingUdpDatagram {
     /// fresh `Vec` for the kernel-buffer variant; the caller must still push
     /// `bid_to_release()` to `udp_pending_replenish` to free the kernel
     /// buffer.
-    #[cfg_attr(not(has_io_uring), allow(clippy::infallible_destructuring_match))]
+    #[cfg_attr(
+        not(any(has_io_uring, uring_engine_only)),
+        allow(clippy::infallible_destructuring_match)
+    )]
     pub(crate) fn into_owned(self) -> (Vec<u8>, std::net::SocketAddr) {
         let peer = self.peer;
         let v = match self.buf {
             PendingUdpBuf::Owned(v) => v,
-            #[cfg(has_io_uring)]
+            #[cfg(any(has_io_uring, uring_engine_only))]
             PendingUdpBuf::Kernel {
                 ptr, payload_len, ..
             } => unsafe { std::slice::from_raw_parts(ptr, payload_len as usize).to_vec() },
@@ -682,9 +692,10 @@ pub(crate) struct Executor {
     /// Per-UDP-socket: task ID waiting for recv_from (None = no waiter).
     pub(crate) udp_recv_waiters: Vec<Option<u32>>,
     /// Per-UDP-socket: task ID waiting for a free send slot (None = no waiter).
-    /// Driven by the io_uring backend's slot ring; the mio backend leaves this
-    /// empty because sends are synchronous and never suspend.
-    #[cfg_attr(not(has_io_uring), allow(dead_code))]
+    /// Driven by the io_uring backend and `ringline_uring_backend` builds' slot
+    /// ring; mio outside `ringline_uring_backend` leaves this empty because
+    /// sends are synchronous and never suspend.
+    #[cfg_attr(not(any(has_io_uring, uring_engine_only)), allow(dead_code))]
     pub(crate) udp_send_ready_waiters: Vec<Option<u32>>,
     /// Disk I/O: what the executor holds per key ([`DiskIoEntry`]).
     pub(crate) disk_io: DiskIoTable,
@@ -1004,7 +1015,7 @@ impl Executor {
     }
 
     /// Wake a task that was waiting for a free UDP send slot.
-    #[cfg_attr(not(has_io_uring), allow(dead_code))]
+    #[cfg_attr(not(any(has_io_uring, uring_engine_only)), allow(dead_code))]
     pub(crate) fn wake_udp_send_ready(&mut self, udp_index: u32) {
         let idx = udp_index as usize;
         if idx < self.udp_send_ready_waiters.len()

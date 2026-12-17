@@ -6572,11 +6572,12 @@ impl UdpSendHalf {
     ///
     /// Use this to back off when [`UdpSendHalf::send_to`] returns
     /// [`crate::error::UdpSendError::PoolExhausted`], rather than busy-looping.
-    /// On the io_uring backend the future suspends until a send completion on
-    /// this socket frees a socket slot, or any send on the worker, TCP and TLS
-    /// included, returns a pool slot. On the mio backend sends are
-    /// synchronous; this future yields to the executor once and then
-    /// resolves, so callers can still use it to stay backend-agnostic.
+    /// On the io_uring backend and in a `--cfg ringline_uring_backend` build,
+    /// the future suspends until a send completion on this socket frees a
+    /// socket slot, or any send on the worker, TCP and TLS included, returns a
+    /// pool slot. On mio outside `ringline_uring_backend`, sends are
+    /// synchronous; this future yields to the executor once and then resolves,
+    /// so callers can still use it to stay backend-agnostic.
     pub fn send_ready(&mut self) -> UdpSendReadyFuture<'_> {
         UdpSendReadyFuture {
             udp_index: self.udp_index,
@@ -6587,11 +6588,11 @@ impl UdpSendHalf {
 
     /// Send a datagram to the given peer (fire-and-forget, copying).
     ///
-    /// On the io_uring backend this copies `data` into the send pool and
-    /// submits a send SQE; up to
+    /// On the io_uring backend and in a `--cfg ringline_uring_backend` build,
+    /// this copies `data` into the send pool and submits a send SQE; up to
     /// [`udp_send_slots`](crate::ConfigBuilder::udp_send_slots) sends can be in
-    /// flight per socket. On the mio backend it is a synchronous non-blocking
-    /// send, and `WouldBlock` is surfaced as
+    /// flight per socket. On mio outside `ringline_uring_backend`, it is a
+    /// synchronous non-blocking send, and `WouldBlock` is surfaced as
     /// [`crate::error::UdpSendError::PoolExhausted`] so callers have a single
     /// "try again later" branch on both backends.
     ///
@@ -6644,13 +6645,14 @@ impl UdpSendHalf {
 
     /// Take the socket's pending send error, clearing it.
     ///
-    /// On the io_uring backend this is the first error a send on this socket
-    /// completed with since the last report, which the next
-    /// [`send_to`](Self::send_to) would otherwise return. On the mio backend,
-    /// where sends return their own errors, it reads and clears the socket's
-    /// `SO_ERROR`, such as an ICMP error queued on a connected socket; the
-    /// worker's receive on the socket usually takes such an error first, so
-    /// there this usually returns `Ok(None)`. `Ok(None)` when there is none.
+    /// On the io_uring backend and in a `--cfg ringline_uring_backend` build,
+    /// this is the first error a send on this socket completed with since the
+    /// last report, which the next [`send_to`](Self::send_to) would otherwise
+    /// return. On mio outside `ringline_uring_backend`, where sends return
+    /// their own errors, it reads and clears the socket's `SO_ERROR`, such as
+    /// an ICMP error queued on a connected socket; the worker's receive on the
+    /// socket usually takes such an error first, so there this usually returns
+    /// `Ok(None)`. `Ok(None)` when there is none.
     pub fn take_error(&self) -> io::Result<Option<io::Error>> {
         with_state(|driver, _executor| driver.udp_take_error(self.udp_index))
     }
@@ -6664,13 +6666,13 @@ impl UdpSendHalf {
     /// at every `segment_size` boundary and sends a smaller trailing
     /// packet for any remainder.
     ///
-    /// On the io_uring backend this attaches the cmsg to the existing
-    /// per-slot `msghdr` and submits one SQE — at high packet rates
-    /// this is several times faster than calling `send_to` per
-    /// datagram. On the mio backend (which doesn't have a built-in
-    /// place to bolt on cmsgs), this falls back to calling the
-    /// underlying `send_to` once per `segment_size` chunk, without the
-    /// syscall savings. The two backends differ in these ways. mio has no
+    /// On the io_uring backend and in a `--cfg ringline_uring_backend` build,
+    /// this attaches the cmsg to the existing per-slot `msghdr` and submits
+    /// one SQE — at high packet rates this is several times faster than
+    /// calling `send_to` per datagram. On mio outside `ringline_uring_backend`
+    /// (which doesn't have a built-in place to bolt on cmsgs), this falls back
+    /// to calling the underlying `send_to` once per `segment_size` chunk,
+    /// without the syscall savings. The two backends differ in these ways. mio has no
     /// limit on the total length. mio sends chunk by chunk and returns at
     /// the first failure with the earlier chunks already sent, so a retry
     /// after `PoolExhausted` sends those chunks again; io_uring refuses a
@@ -6760,10 +6762,12 @@ impl Future for UdpRecvFuture<'_> {
 /// Future returned by [`UdpRecvHalf::with_datagram()`].
 ///
 /// The callback is invoked over a borrowed slice into the kernel-provided
-/// buffer (io_uring), which makes it a zero-copy alternative to
-/// [`UdpRecvHalf::recv_from()`], or, on mio, the `Vec` the backend copied the
-/// datagram into when it received it. On io_uring the buffer is queued for
-/// return to the ring when the callback for its last datagram returns.
+/// buffer (io_uring and `--cfg ringline_uring_backend`), which makes it a
+/// zero-copy alternative to [`UdpRecvHalf::recv_from()`], or, on mio outside
+/// `ringline_uring_backend`, the `Vec` the backend copied the datagram into
+/// when it received it. When backed by a provided buffer ring, the buffer is
+/// queued for return to the ring when the callback for its last datagram
+/// returns.
 pub struct UdpWithDatagramFuture<'a, F, R>
 where
     F: FnMut(&[u8], SocketAddr) -> R + Unpin,

@@ -2520,6 +2520,9 @@ fn udp_recv_batch_timed_captures_arrival_before_callback() {
     // that path too.) This checks one driver's event loop rather than a
     // capability, so it compares `backend()`.
     let nonzero = deltas.iter().filter(|d| !d.is_zero()).count();
+    #[cfg(uring_engine_only)]
+    let strict = ringline::backend() == ringline::Backend::PortableIoUring;
+    #[cfg(not(uring_engine_only))]
     let strict = ringline::backend() == ringline::Backend::IoUring;
     eprintln!("strict recv_at check: {strict}");
     if strict {
@@ -3227,19 +3230,19 @@ fn a_panicking_udp_callback_returns_its_buffer() {
 }
 
 /// Handler that reads nothing until `LAG_RELEASE` is set, then records payloads.
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 struct LaggingReader {
     started: Arc<AtomicUsize>,
 }
 
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 static LAG_STARTED: OnceLock<Arc<AtomicUsize>> = OnceLock::new();
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 static LAG_RELEASE: AtomicBool = AtomicBool::new(false);
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 static LAG_RECEIVED: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 impl AsyncEventHandler for LaggingReader {
     fn on_accept(&self, _conn: Connection) -> impl Future<Output = ()> + 'static {
         async move {}
@@ -3271,7 +3274,7 @@ impl AsyncEventHandler for LaggingReader {
 /// ring wait in the kernel receive buffer, and a late reader gets all of them.
 /// The socket is not the first, so that a buffer drawn from another socket's
 /// ring shows up as a wrong payload.
-#[cfg(has_io_uring)]
+#[cfg(any(has_io_uring, uring_engine_only))]
 #[test]
 fn a_socket_out_of_buffers_waits_for_its_reader() {
     const BURST: usize = 200;
@@ -3666,4 +3669,109 @@ fn udp_send_to_inside_with_datagram_echoes_intact() {
     for h in handles {
         h.join().unwrap().unwrap();
     }
+}
+
+#[cfg(target_os = "linux")]
+static CONNECTED_GRO_PEER: Mutex<Option<SocketAddr>> = Mutex::new(None);
+#[cfg(target_os = "linux")]
+static CONNECTED_GRO_RECEIVED: Mutex<Vec<(Vec<u8>, SocketAddr)>> = Mutex::new(Vec::new());
+
+#[cfg(target_os = "linux")]
+struct ConnectedGroWithDatagramRecorder;
+
+#[cfg(target_os = "linux")]
+impl AsyncEventHandler for ConnectedGroWithDatagramRecorder {
+    fn on_accept(&self, _conn: Connection) -> impl Future<Output = ()> + 'static {
+        async move {}
+    }
+    fn create_for_worker(_id: usize) -> Self {
+        ConnectedGroWithDatagramRecorder
+    }
+    fn on_udp_bind(
+        &self,
+        mut udp: ringline::UdpSocket,
+    ) -> Option<Pin<Box<dyn Future<Output = ()> + 'static>>> {
+        Some(Box::pin(async move {
+            let peer = CONNECTED_GRO_PEER
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .expect("peer address");
+            let _ = udp.send_to(peer, b"ready");
+            loop {
+                udp.with_datagram(|data, from| {
+                    CONNECTED_GRO_RECEIVED
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push((data.to_vec(), from));
+                })
+                .await;
+            }
+        }))
+    }
+}
+
+/// On a connected UDP socket with `udp_gro(true)`, a GSO send of three full
+/// segments plus a shorter trailing segment arrives through `with_datagram` as
+/// four distinct datagrams carrying the peer's address, preserving segment
+/// boundaries instead of delivering one coalesced blob.
+#[cfg(target_os = "linux")]
+#[test]
+fn udp_connected_gro_delivers_each_gso_segment_with_with_datagram() {
+    let _guard = UDP_SLOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    CONNECTED_GRO_RECEIVED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let peer_addr = peer.local_addr().unwrap();
+    *CONNECTED_GRO_PEER.lock().unwrap_or_else(|e| e.into_inner()) = Some(peer_addr);
+
+    let config = base_config_builder()
+        .udp_gro(true)
+        .udp_recv_buffer(8, 66_048)
+        .build()
+        .expect("valid config");
+    let (runtime, handles) = RinglineBuilder::new(config)
+        .bind_udp_connected("127.0.0.1:0".parse().unwrap(), peer_addr)
+        .launch::<ConnectedGroWithDatagramRecorder>()
+        .expect("launch");
+
+    let mut buf = [0u8; 64];
+    let (_, server) = peer.recv_from(&mut buf).expect("ready greeting");
+
+    // 3 full 100-byte segments + 1 trailing 50-byte segment = 350 bytes.
+    let mut data = Vec::with_capacity(350);
+    data.extend_from_slice(&[b'a'; 100]);
+    data.extend_from_slice(&[b'b'; 100]);
+    data.extend_from_slice(&[b'c'; 100]);
+    data.extend_from_slice(&[b'd'; 50]);
+    send_gso(&peer, server, &data, 100);
+
+    let mut received = Vec::new();
+    for _ in 0..500 {
+        received = CONNECTED_GRO_RECEIVED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if received.len() >= 4 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    runtime.shutdown();
+    for h in handles {
+        h.join().unwrap().unwrap();
+    }
+
+    assert_eq!(
+        received,
+        vec![
+            (vec![b'a'; 100], peer_addr),
+            (vec![b'b'; 100], peer_addr),
+            (vec![b'c'; 100], peer_addr),
+            (vec![b'd'; 50], peer_addr),
+        ],
+        "the GSO send did not arrive as four distinct datagrams on the connected GRO socket"
+    );
 }

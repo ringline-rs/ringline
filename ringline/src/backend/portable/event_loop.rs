@@ -29,7 +29,10 @@ use super::driver::{
     UD_SEND, UD_SHUTDOWN, UD_SOCKOPT, UD_UDP_RECV, UD_WRITABLE, decode_user_data, encode_user_data,
 };
 #[cfg(uring_engine_only)]
-use super::driver::{UD_FS_META, UD_PIDFD};
+use super::driver::{UD_FS_META, UD_PIDFD, UD_UDP_SEND};
+#[cfg(all(test, uring_engine_only))]
+use crate::backend::udp_drain::UDP_RECV_RETRY;
+#[cfg(not(uring_engine_only))]
 use crate::backend::udp_drain::{DrainAction, UDP_RECV_RETRY, udp_drain_action};
 
 /// Mio-based event loop (one per worker thread).
@@ -440,7 +443,14 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     fn send_queued_at_exit(&mut self) {
         const EXIT_SEND_PASSES: usize = 64;
         for _ in 0..EXIT_SEND_PASSES {
-            if self.driver.sends_dirty.is_empty() && self.driver.sends_submitted.is_empty() {
+            #[cfg(uring_engine_only)]
+            let udp_sends = self.driver.udp_sends_in_flight();
+            #[cfg(not(uring_engine_only))]
+            let udp_sends = false;
+            if self.driver.sends_dirty.is_empty()
+                && self.driver.sends_submitted.is_empty()
+                && !udp_sends
+            {
                 break;
             }
             if self.wait_for_io(Some(Duration::ZERO)).is_err() {
@@ -526,6 +536,10 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// events of the driver's own sources, then handle the events and the
     /// completions, and mark the sends that waited for room.
     fn wait_for_io(&mut self, timeout: Option<Duration>) -> Result<(), crate::error::Error> {
+        // Return consumed UDP provided buffers and re-arm any socket that was
+        // waiting for one, so the wait below submits the re-arm.
+        #[cfg(uring_engine_only)]
+        self.driver.return_udp_buffers();
         self.driver.submit_dirty_sends();
         self.driver.arm_hangups();
         let mut submitted = std::mem::take(&mut self.driver.sends_submitted);
@@ -554,6 +568,10 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         // The receives completed below are one batch: they share one
         // arrival time, read by the first.
         self.driver.recv_batch.begin();
+        #[cfg(uring_engine_only)]
+        if !self.driver.udp_sockets.is_empty() {
+            self.driver.udp_batch_recv_at = Instant::now();
+        }
 
         for completion in completions.drain(..) {
             self.handle_completion(completion);
@@ -1518,7 +1536,11 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 .driver
                 .complete_shutdown(conn_index, payload, completion.result),
             UD_CONNECT => self.complete_connect(conn_index, payload, completion.result),
-            UD_UDP_RECV => self.complete_udp_recv(payload as usize, completion.result),
+            UD_UDP_RECV => {
+                self.complete_udp_recv(payload as usize, completion.result, completion.flags)
+            }
+            #[cfg(uring_engine_only)]
+            UD_UDP_SEND => self.complete_udp_send(conn_index, payload, completion.result),
             UD_SOCKOPT => self.complete_sock_opt(conn_index, payload, completion.result),
             UD_DISK => self.complete_disk(payload, completion.result),
             #[cfg(uring_engine_only)]
@@ -1812,61 +1834,239 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         self.abort_connection(conn_index, e);
     }
 
-    /// UDP socket `idx`'s `RecvFrom` completed: queue the datagram for its
-    /// receiver, or drop it when the queue is full, and arm the next
-    /// receive. An error goes through [`udp_drain_action`]: a one-shot ICMP
-    /// error or `EINTR` arms the next receive at once, since datagrams may
-    /// be queued behind it; any other error, or a run of
-    /// [`MAX_DRAIN_ERRORS`], is logged and arms it after
-    /// [`UDP_RECV_RETRY`], so an error the socket returns on every call
-    /// does not spin the worker. A `-ECANCELED` or `-EBADF` is the
-    /// socket's `Close` at exit, and arms nothing.
-    fn complete_udp_recv(&mut self, idx: usize, result: i32) {
-        if idx >= self.driver.udp_sockets.len() {
-            return;
-        }
-        if result == -libc::ECANCELED || result == -libc::EBADF {
-            self.driver.take_udp_datagram(idx, result);
-            return;
-        }
-        if result < 0 {
-            self.driver.take_udp_datagram(idx, result);
-            let e = io::Error::from_raw_os_error(-result);
-            let errors = self.driver.udp_sockets[idx].errors;
-            match udp_drain_action(&e, errors) {
-                DrainAction::Retry | DrainAction::Skip => {
-                    self.driver.udp_sockets[idx].errors = errors + 1;
+    /// UDP socket `idx`'s receive completed.
+    ///
+    /// On `UringBackend`, this handles a multishot `RecvMsgMulti` completion
+    /// backed by a per-socket provided buffer ring, preserving `UDP_GRO`
+    /// segment boundaries and `MSG_TRUNC` dropping on both connected and
+    /// unconnected sockets. Elsewhere, it handles a one-shot `RecvFrom`
+    /// completion and arms the next receive.
+    fn complete_udp_recv(&mut self, idx: usize, result: i32, flags: u32) {
+        #[cfg(uring_engine_only)]
+        {
+            fn parse_recvmsg_name(name: &[u8]) -> Option<std::net::SocketAddr> {
+                if name.len() < std::mem::size_of::<libc::sa_family_t>() {
+                    return None;
+                }
+                let max = std::mem::size_of::<libc::sockaddr_storage>();
+                let copy_len = name.len().min(max);
+                let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        name.as_ptr(),
+                        &mut storage as *mut _ as *mut u8,
+                        copy_len,
+                    );
+                }
+                crate::backend::sockaddr_to_socket_addr(&storage, copy_len as u32)
+            }
+
+            if idx >= self.driver.udp_sockets.len() {
+                return;
+            }
+            let has_more = flags & crate::backend::completion_backend::F_MORE != 0;
+            if !has_more {
+                self.driver.udp_sockets[idx].armed = false;
+            }
+            let bid_opt = crate::backend::completion_backend::completion_buffer_id(flags);
+
+            if result <= 0 {
+                if let Some(bid) = bid_opt {
+                    self.driver.udp_provided_bufs[idx].on_handout();
+                    self.driver.udp_pending_replenish.push((idx as u32, bid));
+                }
+                if !has_more {
+                    self.driver.on_udp_recv_ended(idx, -result);
+                }
+                return;
+            }
+
+            self.driver.udp_sockets[idx].errors = 0;
+            let Some(bid) = bid_opt else {
+                if !has_more {
                     self.driver.arm_udp_recv(idx);
                 }
-                DrainAction::Stop => {
-                    if self.driver.udp_log_due(idx) {
-                        log_udp_drain_error(idx as u32, &e);
+                return;
+            };
+            self.driver.udp_provided_bufs[idx].on_handout();
+
+            let buf_len = result as usize;
+            let buf = {
+                let udp_bufs = &self.driver.udp_provided_bufs[idx];
+                let (buf_ptr, _) = udp_bufs.get_buffer(bid);
+                // SAFETY: `buf_ptr` belongs to the socket's provided buffer
+                // ring and stays valid until `bid` is replenished.
+                unsafe { std::slice::from_raw_parts(buf_ptr, buf_len) }
+            };
+
+            let parse_result = crate::backend::uring::abi::RecvMsgOut::parse(
+                buf,
+                &self.driver.udp_sockets[idx].recv_msghdr,
+            );
+            let mut handed_to_queue = false;
+            if let Ok(msg_out) = parse_result
+                && !msg_out.is_name_data_truncated()
+                && !msg_out.is_payload_truncated()
+                && let Some(peer) = parse_recvmsg_name(msg_out.name_data())
+            {
+                metrics::UDP.increment(metrics::udp::DATAGRAMS_RECEIVED);
+                if idx < self.executor.udp_recv_queues.len() {
+                    if self.executor.udp_recv_queues[idx].len()
+                        >= self.executor.udp_recv_queue_capacity
+                    {
+                        metrics::UDP.increment(metrics::udp::DATAGRAMS_DROPPED);
+                    } else {
+                        let payload = msg_out.payload_data();
+                        let segment_size =
+                            if self.driver.udp_gro && !msg_out.is_control_data_truncated() {
+                                crate::backend::udp_gro::parse_segment_size(msg_out.control_data())
+                                    .unwrap_or(0)
+                            } else {
+                                0
+                            };
+                        let payload_ptr = payload.as_ptr();
+                        let payload_len = payload.len() as u32;
+                        self.executor.udp_recv_queues[idx].push_back(
+                            crate::runtime::PendingUdpDatagram {
+                                peer,
+                                buf: crate::runtime::PendingUdpBuf::Kernel {
+                                    bid,
+                                    ptr: payload_ptr,
+                                    payload_len,
+                                },
+                                recv_at: self.driver.udp_batch_recv_at,
+                                segment_size,
+                                consumed: 0,
+                            },
+                        );
+                        handed_to_queue = true;
+                        self.executor.wake_udp_recv(idx as u32);
                     }
-                    self.driver.udp_sockets[idx].errors = 0;
-                    self.driver
-                        .retry_udp_recv_at(idx, Instant::now() + UDP_RECV_RETRY);
                 }
             }
-            return;
-        }
-        self.driver.udp_sockets[idx].errors = 0;
-        if let Some((data, peer, segment_size)) = self.driver.take_udp_datagram(idx, result) {
-            metrics::UDP.increment(metrics::udp::DATAGRAMS_RECEIVED);
-            if self.executor.udp_recv_queues[idx].len() >= self.executor.udp_recv_queue_capacity {
-                // Drop on the floor, as the io_uring backend does.
-                metrics::UDP.increment(metrics::udp::DATAGRAMS_DROPPED);
-            } else {
-                self.executor.udp_recv_queues[idx].push_back(crate::runtime::PendingUdpDatagram {
-                    peer,
-                    buf: crate::runtime::PendingUdpBuf::Owned(data),
-                    recv_at: std::time::Instant::now(),
-                    segment_size: segment_size.into(),
-                    consumed: 0,
-                });
-                self.executor.wake_udp_recv(idx as u32);
+
+            if !handed_to_queue {
+                self.driver.udp_pending_replenish.push((idx as u32, bid));
+            }
+            if !has_more {
+                self.driver.arm_udp_recv(idx);
             }
         }
-        self.driver.arm_udp_recv(idx);
+        #[cfg(not(uring_engine_only))]
+        {
+            let _ = flags;
+            if idx >= self.driver.udp_sockets.len() {
+                return;
+            }
+            if result == -libc::ECANCELED || result == -libc::EBADF {
+                self.driver.take_udp_datagram(idx, result);
+                return;
+            }
+            if result < 0 {
+                self.driver.take_udp_datagram(idx, result);
+                let e = io::Error::from_raw_os_error(-result);
+                let errors = self.driver.udp_sockets[idx].errors;
+                match udp_drain_action(&e, errors) {
+                    DrainAction::Retry | DrainAction::Skip => {
+                        self.driver.udp_sockets[idx].errors = errors + 1;
+                        self.driver.arm_udp_recv(idx);
+                    }
+                    DrainAction::Stop => {
+                        if self.driver.udp_log_due(idx) {
+                            log_udp_drain_error(idx as u32, &e);
+                        }
+                        self.driver.udp_sockets[idx].errors = 0;
+                        self.driver
+                            .retry_udp_recv_at(idx, Instant::now() + UDP_RECV_RETRY);
+                    }
+                }
+                return;
+            }
+            self.driver.udp_sockets[idx].errors = 0;
+            if let Some((data, peer, segment_size)) = self.driver.take_udp_datagram(idx, result) {
+                metrics::UDP.increment(metrics::udp::DATAGRAMS_RECEIVED);
+                if self.executor.udp_recv_queues[idx].len() >= self.executor.udp_recv_queue_capacity
+                {
+                    // Drop on the floor, as the io_uring backend does.
+                    metrics::UDP.increment(metrics::udp::DATAGRAMS_DROPPED);
+                } else {
+                    self.executor.udp_recv_queues[idx].push_back(
+                        crate::runtime::PendingUdpDatagram {
+                            peer,
+                            buf: crate::runtime::PendingUdpBuf::Owned(data),
+                            recv_at: std::time::Instant::now(),
+                            segment_size: segment_size.into(),
+                            consumed: 0,
+                        },
+                    );
+                    self.executor.wake_udp_recv(idx as u32);
+                }
+            }
+            self.driver.arm_udp_recv(idx);
+        }
+    }
+
+    /// Completion of an asynchronous UDP send (`UD_UDP_SEND`) on `UringBackend`.
+    ///
+    /// A connected-peer send that failed with `-ECONNREFUSED` from an earlier
+    /// datagram's ICMP error is resent once from its slot before releasing the
+    /// slot and copy-pool buffer.
+    #[cfg(uring_engine_only)]
+    fn complete_udp_send(&mut self, udp_index: u32, payload: u32, result: i32) {
+        let (slot_idx, pool_slot) = super::driver::decode_udp_send_payload(payload);
+        let idx = udp_index as usize;
+
+        if result == -libc::ECONNREFUSED
+            && let Some(sock) = self.driver.udp_sockets.get_mut(idx)
+            && let Some(slot) = sock.send_slots.get_mut(slot_idx as usize)
+            && slot.to_connected_peer
+            && !slot.resent
+        {
+            slot.resent = true;
+            let fd = sock.fd;
+            let op = if slot.fast_path {
+                let (ptr, len) = slot.fast_buf;
+                Op::SendDatagram {
+                    fd,
+                    buf: ptr as *const u8,
+                    len,
+                }
+            } else {
+                Op::SendMsgDatagram {
+                    fd,
+                    msg: &*slot.send_msghdr as *const libc::msghdr,
+                }
+            };
+            let ud = encode_user_data(UD_UDP_SEND, udp_index, payload);
+            // SAFETY: `slot` and `pool_slot` remain held until the retry
+            // completes.
+            if unsafe { self.driver.backend.submit(op, ud) }.is_ok() {
+                return;
+            }
+        }
+
+        self.driver.send_copy_pool.release(pool_slot);
+        self.driver.capacity_released = true;
+
+        let mut slot_returned = false;
+        if idx < self.driver.udp_sockets.len() {
+            let sock = &mut self.driver.udp_sockets[idx];
+            if (slot_idx as usize) < sock.send_slots.len() {
+                sock.send_freelist.push(slot_idx);
+                slot_returned = true;
+            }
+        }
+
+        if slot_returned {
+            self.executor.wake_udp_send_ready(udp_index);
+        }
+
+        if result < 0 {
+            metrics::UDP.increment(metrics::udp::SEND_ERRORS);
+            self.driver.store_udp_send_error(udp_index, -result);
+        } else {
+            metrics::UDP.increment(metrics::udp::DATAGRAMS_SENT);
+        }
     }
 
     /// The `SockOpt` or `SetSockOpt` of `conn_index`'s `SockOptFuture`
@@ -2184,6 +2384,10 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         }
         #[cfg(uring_engine_only)]
         {
+            // A pool slot may have come back for a task parked in `send_ready`.
+            for udp_index in 0..self.executor.udp_send_ready_waiters.len() {
+                self.executor.wake_udp_send_ready(udp_index as u32);
+            }
             let mut serve = Vec::new();
             loop {
                 let driver = &self.driver;
@@ -2573,6 +2777,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
 const SUBMIT_AFTER_SEALED: usize = 64 * 1024;
 
 /// Logs the error that delayed a UDP socket's next receive.
+#[cfg(not(uring_engine_only))]
 fn log_udp_drain_error(udp_index: u32, e: &io::Error) {
     if e.kind() != io::ErrorKind::WouldBlock {
         log::warn!(
@@ -6115,10 +6320,10 @@ mod tests {
             idle.is_none_or(|t| t > UDP_RECV_RETRY),
             "the idle wait is already bounded: {idle:?}"
         );
-        el.complete_udp_recv(0, -libc::ECONNREFUSED);
+        el.complete_udp_recv(0, -libc::ECONNREFUSED, 0);
         assert_eq!(el.driver.next_udp_retry(), None, "a one-shot error waited");
         let before = Instant::now();
-        el.complete_udp_recv(0, -libc::ENOMEM);
+        el.complete_udp_recv(0, -libc::ENOMEM, 0);
         let at = el.driver.next_udp_retry().expect("ENOMEM re-armed at once");
         assert!(at >= before + UDP_RECV_RETRY, "waited less than the retry");
         let wait = el.compute_poll_timeout();
@@ -6134,14 +6339,14 @@ mod tests {
         el.fire_deadlines();
         assert_eq!(el.driver.next_udp_retry(), None, "not armed when due");
         for _ in 0..MAX_DRAIN_ERRORS {
-            el.complete_udp_recv(0, -libc::ECONNREFUSED);
+            el.complete_udp_recv(0, -libc::ECONNREFUSED, 0);
         }
         assert_eq!(
             el.driver.next_udp_retry(),
             None,
             "fewer than the cap waited"
         );
-        el.complete_udp_recv(0, -libc::ECONNREFUSED);
+        el.complete_udp_recv(0, -libc::ECONNREFUSED, 0);
         assert!(
             el.driver.next_udp_retry().is_some(),
             "a run past the cap re-armed at once"
@@ -6176,25 +6381,30 @@ mod tests {
         assert_ne!(addr.port(), 0);
         let sender = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind sender");
 
-        // A receive is armed and its event fires, which on the poll selector
-        // clears the socket's interest. Its completion is replaced by a
-        // `Stop` error.
-        el.driver.arm_udp_recv(0);
-        sender.send_to(b"before", addr).expect("send_to");
-        let ud = encode_user_data(UD_UDP_RECV, 0, 0);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut out = Vec::new();
-        while !out.iter().any(|c: &Completion| c.user_data == ud) {
-            assert!(
-                Instant::now() < deadline,
-                "the first receive never completed"
-            );
-            el.driver
-                .backend
-                .wait(&mut out, Some(Duration::from_millis(10)))
-                .expect("wait");
+        // On `MioBackend` (including its poll selector, which clears interest
+        // when an event fires), first receive one datagram before replacing
+        // its completion with a `Stop` error. On `UringBackend`, multishot
+        // receives stay armed across datagrams, so inject the `Stop` error
+        // directly to test the delayed re-arm without arming a second multishot.
+        #[cfg(not(uring_engine_only))]
+        {
+            el.driver.arm_udp_recv(0);
+            sender.send_to(b"before", addr).expect("send_to");
+            let ud = encode_user_data(UD_UDP_RECV, 0, 0);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut out = Vec::new();
+            while !out.iter().any(|c: &Completion| c.user_data == ud) {
+                assert!(
+                    Instant::now() < deadline,
+                    "the first receive never completed"
+                );
+                el.driver
+                    .backend
+                    .wait(&mut out, Some(Duration::from_millis(10)))
+                    .expect("wait");
+            }
         }
-        el.complete_udp_recv(0, -libc::ENOMEM);
+        el.complete_udp_recv(0, -libc::ENOMEM, 0);
 
         let at = el
             .driver
@@ -7479,5 +7689,198 @@ mod tests {
 
         drop(el);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// On `UringBackend`, an error completion on `UD_UDP_RECV` that carries a
+    /// provided buffer returns that buffer on `return_udp_buffers()`, and
+    /// `ENOBUFS` holds the socket in `udp_awaiting_buffers` until a buffer
+    /// returns.
+    #[cfg(uring_engine_only)]
+    #[test]
+    fn udp_uring_error_returns_buffer_and_enobufs_waits_for_replenish() {
+        use crate::backend::completion_backend::encode_buffer_flag;
+
+        let config = ConfigBuilder::new()
+            .workers(1)
+            .pin_to_core(false)
+            .max_connections(16)
+            .send_pool(4, 64)
+            .no_fs()
+            .udp_bind("127.0.0.1:0".parse().unwrap())
+            .udp_recv_buffer(4, 256)
+            .tick_timeout_us(0)
+            .build()
+            .expect("valid test config");
+        let (mut el, _wake) = test_loop(&config);
+        let free = el.driver.udp_provided_bufs[0].free();
+        assert_eq!(free, 4);
+
+        // An error carrying a selected buffer accounts the handout and returns
+        // it when `return_udp_buffers()` runs.
+        el.complete_udp_recv(0, -libc::ECANCELED, encode_buffer_flag(2));
+        assert_eq!(el.driver.udp_pending_replenish, vec![(0, 2)]);
+        assert_eq!(el.driver.udp_provided_bufs[0].free(), free - 1);
+        el.driver.return_udp_buffers();
+        assert_eq!(el.driver.udp_provided_bufs[0].free(), free);
+
+        // Exhaust all 4 buffers, then simulate `ENOBUFS`: socket waits without
+        // re-arming until a buffer is replenished.
+        for _ in 0..4 {
+            el.driver.udp_provided_bufs[0].on_handout();
+        }
+        assert_eq!(el.driver.udp_provided_bufs[0].free(), 0);
+        el.driver.udp_sockets[0].armed = true;
+        el.complete_udp_recv(0, -libc::ENOBUFS, 0);
+        assert!(!el.driver.udp_sockets[0].armed);
+        assert_eq!(el.driver.udp_awaiting_buffers, vec![0]);
+
+        el.driver.return_udp_buffers();
+        assert!(
+            !el.driver.udp_sockets[0].armed,
+            "must not re-arm with 0 free buffers"
+        );
+        assert_eq!(el.driver.udp_awaiting_buffers, vec![0]);
+
+        // Returning one buffer replenishes the ring and re-arms the socket.
+        el.driver.udp_pending_replenish.push((0, 0));
+        el.driver.return_udp_buffers();
+        assert!(
+            el.driver.udp_sockets[0].armed,
+            "should re-arm once free > 0"
+        );
+        assert!(el.driver.udp_awaiting_buffers.is_empty());
+        // Clean up the 3 synthetic handouts before drop.
+        el.driver.udp_provided_bufs[0].replenish_batch(&[1, 2, 3]);
+    }
+
+    /// On `UringBackend`, a connected UDP send that fails with `-ECONNREFUSED`
+    /// is retried once without storing an error; a second failure releases the
+    /// slots and records the error for the next `send_to` or `take_error`.
+    /// Oversized payloads are refused with `EMSGSIZE`.
+    #[cfg(uring_engine_only)]
+    #[test]
+    fn udp_uring_send_retry_error_reporting_and_emsgsize() {
+        let peer: std::net::SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let config = ConfigBuilder::new()
+            .workers(1)
+            .pin_to_core(false)
+            .max_connections(16)
+            .send_pool(4, 65_536)
+            .no_fs()
+            .udp_bind_connected("127.0.0.1:0".parse().unwrap(), peer)
+            .udp_send_slots(2)
+            .tick_timeout_us(0)
+            .build()
+            .expect("valid test config");
+        let (mut el, _wake) = test_loop(&config);
+
+        // Oversized IPv4 payload is refused immediately with EMSGSIZE.
+        match el.driver.udp_send_to(0, peer, &vec![0u8; 65_508], None) {
+            Err(crate::error::UdpSendError::Io(e)) => {
+                assert_eq!(e.raw_os_error(), Some(libc::EMSGSIZE));
+            }
+            other => panic!("expected EMSGSIZE, got {other:?}"),
+        }
+
+        // Submit one fast-path connected send, then simulate `-ECONNREFUSED`.
+        let free_slots_before = el.driver.send_copy_pool.free_count();
+        el.driver.udp_send_to(0, peer, b"hello", None).unwrap();
+        assert_eq!(el.driver.udp_sockets[0].sends_in_flight(), 1);
+        assert_eq!(el.driver.send_copy_pool.free_count(), free_slots_before - 1);
+
+        // Slot 0 and the allocated pool slot: find the in-flight slot (index 0).
+        let slot_idx = 0u16;
+        let pool_slot = (0..4u16)
+            .find(|&s| el.driver.send_copy_pool.in_use(s))
+            .expect("allocated pool slot");
+        let payload = super::driver::encode_udp_send_payload(slot_idx, pool_slot);
+
+        // First `-ECONNREFUSED`: retried once, slots stay held, no error stored.
+        el.complete_udp_send(0, payload, -libc::ECONNREFUSED);
+        assert!(el.driver.udp_sockets[0].send_slots[0].resent);
+        assert_eq!(el.driver.udp_sockets[0].sends_in_flight(), 1);
+        assert!(el.driver.take_udp_send_error(0).is_none());
+
+        // Second `-ECONNREFUSED`: slots released, error stored for next call.
+        el.complete_udp_send(0, payload, -libc::ECONNREFUSED);
+        assert_eq!(el.driver.udp_sockets[0].sends_in_flight(), 0);
+        assert_eq!(el.driver.send_copy_pool.free_count(), free_slots_before);
+        match el.driver.udp_send_to(0, peer, b"next", None) {
+            Err(crate::error::UdpSendError::Io(e)) => {
+                assert_eq!(e.raw_os_error(), Some(libc::ECONNREFUSED));
+            }
+            other => panic!("expected stored ECONNREFUSED, got {other:?}"),
+        }
+        assert!(el.driver.take_udp_send_error(0).is_none(), "error cleared");
+    }
+
+    /// On `UringBackend`, `UdpSendHalf::send_ready` wakes when a copy-pool slot
+    /// is released through `wake_capacity_if_released`.
+    #[cfg(uring_engine_only)]
+    #[test]
+    fn udp_uring_send_ready_waits_for_copy_pool_slot() {
+        use std::future::Future;
+        use std::task::Context;
+
+        let config = ConfigBuilder::new()
+            .workers(1)
+            .pin_to_core(false)
+            .max_connections(16)
+            .send_pool(2, 64)
+            .no_fs()
+            .udp_bind("127.0.0.1:0".parse().unwrap())
+            .udp_send_slots(4)
+            .tick_timeout_us(0)
+            .build()
+            .expect("valid test config");
+        let (mut el, _wake) = test_loop(&config);
+
+        // Exhaust the send copy pool while socket send slots remain free.
+        let mut held = Vec::new();
+        while let Some((slot, _, _)) = el
+            .driver
+            .send_copy_pool
+            .copy_in(crate::buffer::send_copy::SlotOwner::NONE, b"x")
+        {
+            held.push(slot);
+        }
+        assert_eq!(el.driver.send_copy_pool.free_count(), 0);
+
+        let mut sock = UdpSocket::new(0);
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let mut fut = std::pin::pin!(sock.send_ready());
+        let polled = {
+            let mut ds = DriverState {
+                driver: NonNull::from(&mut el.driver),
+                executor: NonNull::from(&mut el.executor),
+            };
+            let _guard = unsafe { set_driver_state_guarded(&mut ds) };
+            fut.as_mut().poll(&mut cx)
+        };
+        assert!(polled.is_pending(), "no copy-pool slot is free");
+        assert!(el.executor.udp_send_ready_waiters[0].is_some());
+
+        el.driver.send_copy_pool.release(held.pop().unwrap());
+        el.driver.capacity_released = true;
+        el.wake_capacity_if_released();
+        assert!(
+            el.executor.udp_send_ready_waiters[0].is_none(),
+            "a pool release wakes the send_ready waiter"
+        );
+
+        let polled = {
+            let mut ds = DriverState {
+                driver: NonNull::from(&mut el.driver),
+                executor: NonNull::from(&mut el.executor),
+            };
+            let _guard = unsafe { set_driver_state_guarded(&mut ds) };
+            fut.as_mut().poll(&mut cx)
+        };
+        assert!(polled.is_ready(), "a pool slot is now free");
+
+        for s in held {
+            el.driver.send_copy_pool.release(s);
+        }
     }
 }

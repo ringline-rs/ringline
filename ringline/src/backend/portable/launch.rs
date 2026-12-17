@@ -7,8 +7,8 @@
 //!   for NVMe transfers, no fixed-buffer sends.
 //! - On `UringBackend` (`uring_engine_only`): the io_uring driver's kernel
 //!   floor, `RLIMIT_MEMLOCK` check (for each worker's ring, configured
-//!   regions, and registered TLS send pool, leaving out UDP provided buffer
-//!   rings), fixed-buffer send probe, and region registration.
+//!   regions, registered TLS send pool, and UDP provided buffer rings),
+//!   fixed-buffer send probe, and region registration.
 
 use std::io;
 
@@ -41,20 +41,16 @@ impl DriverLaunch for Driver {
     }
 
     /// As on the io_uring driver, for each worker's ring, configured regions,
-    /// and registered TLS send pool: this driver does not register a provided
-    /// buffer ring per UDP socket, so `udp_bind` is left out of the count.
+    /// registered TLS send pool, and UDP provided buffer rings.
     #[cfg(uring_engine_only)]
     fn ensure_memlock_limit(
         config: &mut Config,
         workers: usize,
     ) -> Result<(), crate::error::Error> {
-        let udp = std::mem::take(&mut config.udp_bind);
         // Before the limit is counted, so a pool no send would name is
         // neither counted nor registered.
         decide_send_pool_registration(config, workers);
-        let result = crate::backend::uring::launch::ensure_memlock_limit(config, workers);
-        config.udp_bind = udp;
-        result
+        crate::backend::uring::launch::ensure_memlock_limit(config, workers)
     }
 
     #[cfg(not(uring_engine_only))]
@@ -65,9 +61,7 @@ impl DriverLaunch for Driver {
         if !config.fixed_buffer_sends {
             return;
         }
-        let udp = std::mem::take(&mut config.udp_bind);
         let _ = crate::backend::uring::launch::reserve_probe_memlock(config, workers);
-        config.udp_bind = udp;
         // Before the workers start, so they read the probe result and each
         // initial region's `base_pages` flag.
         if !config.registered_regions.is_empty() {
