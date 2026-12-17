@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- On the portable driver (mio on macOS and Linux, and the opt-in
+  `ringline_uring_backend` build on io_uring), `connect_unix` and (on Linux)
+  `connect_unix_abstract` now work, reporting
+  `PeerAddr::Unix(path)` for filesystem paths and `PeerAddr::Unix("")` for
+  abstract names (and returning `Unsupported` on Hermit, which has no
+  Unix-domain sockets). On Linux, a full Unix listener backlog (`-EAGAIN`) is
+  retried with exponential backoff from 50 µs to 10 ms until the connect
+  timeout expires, and resolves `WouldBlock` immediately when no timeout is
+  set, matching the io_uring driver.
+
 - In the opt-in portable-driver build on io_uring
   (`RUSTFLAGS="--cfg ringline_uring_backend"` on Linux 6.8+), NVMe passthrough
   (`open_nvme_device`, `close_nvme_device`, `nvme_lba_size`, `nvme_read`,
@@ -156,7 +166,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   An abstract listener has no file, so nothing is probed or removed;
   `Runtime::bound_addrs` reports `None` for it, as for a path listener. A
   connection from `connect_unix_abstract` reports `PeerAddr::Unix` with an
-  empty path. `connect_unix_abstract` is not implemented on mio.
+  empty path.
 
 - `ringline::supports(Capability) -> bool` reports whether this build's
   backend has a feature, so a caller can choose a code path, or skip a
@@ -241,8 +251,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   now 0.2.190, the first release with public `iovec` fields on Hermit. TCP
   and UDP listeners and connections work; on Hermit:
   - Hermit has no Unix-domain sockets: binding a Unix listener fails at
-    `socket(2)`, and `connect_unix` returns an error of kind `Other`, as on
-    every mio target. Process spawn, kill and wait return `Unsupported`.
+    `socket(2)`, and `connect_unix` returns `Unsupported`. Process spawn, kill
+    and wait return `Unsupported`.
   - File and direct I/O work on files in Hermit's file systems. Hermit has no
     `pread` or `pwrite`, so each positional read or write seeks and then reads
     or writes under one process-wide lock. Positional reads and writes do
@@ -886,9 +896,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `bind_unix_abstract` and `connect_unix_abstract` (see Added) for
   abstract names. Both also refuse an empty path with `InvalidInput`;
   before, on Linux, it bound or connected to the abstract name of zero
-  bytes. `connect_unix` on mio, which does not implement Unix connects,
-  now resolves `InvalidInput` for such a path, and for one too long,
-  before its "not implemented" error. To keep reaching a peer that runs an
+  bytes. `connect_unix` on mio resolves `InvalidInput` for such a path, and
+  for one too long. To keep reaching a peer that runs an
   earlier ringline and names an abstract socket with a leading NUL, pass
   the name with a trailing NUL, e.g. `bind_unix_abstract(b"foo\0")` for
   the earlier `bind_unix("\0foo")`.
@@ -1066,22 +1075,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   host. Threads and processes started from a closure inherit `SCHED_BATCH`
   where they inherited `SCHED_IDLE`.
 
-- **Breaking:** mio: a TLS send made after the connection's close_notify
-  alert is queued returns `NotConnected`, as on io_uring. Before, it went out
-  ahead of the alert. The alert is queued once the sends made before the
-  close are written, so a send made after `close()` and before then is still
-  accepted and goes out ahead of the alert. A bounded send (`send_admitted`,
+- **Breaking:** mio: a TLS send made after `close()`, or after the handler
+  returned, fails with `NotConnected`, as on io_uring. Before, it was
+  accepted and went out ahead of the close_notify alert. The close queues the
+  alert behind the sends made before it. A bounded send (`send_admitted`,
   `send_backpressured`, `submit_batch_admitted`) still waiting for send-pool
-  capacity when the alert is queued also fails with `NotConnected`.
+  capacity at the close also fails with `NotConnected`.
 - **Breaking:** mio: a TLS connection closed before its handshake completed,
   or after a TLS encrypt error, whose sends are not all written within 5 s
-  is reset, and the sends left fail with `ConnectionAborted`. Before, the
-  worker made one more non-blocking write of them and closed with a FIN.
-- mio: a TLS connection's close waits up to 5 s for its close_notify alert
-  to be written. An alert not written by then is dropped and the connection
-  closes with a FIN. Before, the worker wrote the alert once without
-  waiting, and a socket without room dropped it. No alert is sent after
-  `shutdown_write`, after `abort`, or after a send failed.
+  is closed without them, and they fail with `ConnectionAborted`. The peer
+  reads a reset, or a FIN if a close_notify was queued. Before, the worker
+  made one more non-blocking write of them and closed with a FIN.
+- mio: a TLS connection's close waits for its close_notify alert to be
+  written, with no time limit, as it does for queued sends. A peer that stops
+  reading holds the connection until it reads or resets; `abort` closes
+  without waiting. Before, the worker wrote the alert once without waiting,
+  and a socket without room dropped it.
+- mio: a TLS connection sends no close_notify when its `on_accept` task
+  panics, when the runtime closes it after a receive error, or after
+  `shutdown_write`, `abort` or a failed send. After a panic or a receive
+  error the peer reads the stream as truncated. Before, every close attempted
+  the alert.
 - mio: at worker exit, the queued sends the sockets have room for are
   written before the connections close.
 - **Breaking:** mio: `ConfigBuilder::tick_timeout_us` takes effect. A
@@ -2094,7 +2108,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   opened this way, so the runtime closed it once it was established. On the
   mio backend in 0.6.x `connect`, `connect_tls` and their timeout forms left
   the connection open, so code that relied on that must change; `connect_unix`
-  returned an error on mio, and `ringline::connect_unix` still does. Call
+  returned an error on mio. Call
   `ringline::connect` (or `connect_unix`) from a task instead; `ringline::spawn`
   starts one from `on_tick` or `on_notify` (#579).
 - **Breaking:** on io_uring, the TCP provided-buffer ring: TCP and Unix

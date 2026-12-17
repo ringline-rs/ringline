@@ -321,9 +321,12 @@ deadline. On both backends a TLS send made after the alert is queued is
 refused with `NotConnected`, and no alert follows a write shutdown.
 
 A close the runtime makes after a receive error, a reset, a failed send, an
-abort, or a panicking handler sends no alert. A fixed 5 s bound applies to the
-drain only after a fatal encrypt error (which queues `close_notify` while the
-write half is open) or before the handshake completes. After an abort, the
+abort, or a panicking handler sends no alert, and neither does the close of an
+outbound connection whose `ConnectFuture` was dropped. A fixed 5 s bound
+applies to the drain only after a fatal encrypt error (which queues
+`close_notify` while the write half is open) or before the handshake completes.
+When it passes, the remaining sends fail; mio closes with a FIN if a
+`close_notify` was queued and with a reset otherwise. After an abort, the
 socket is closed with a reset and any remaining sends fail.
 `Connection::eof_truncated` distinguishes a TCP FIN without peer `close_notify`
 from a clean TLS EOF.

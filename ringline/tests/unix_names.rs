@@ -80,7 +80,103 @@ fn connect_unix_rejects_a_nul() {
     );
 }
 
-#[cfg(has_io_uring)]
+#[cfg(unix)]
+mod path_connect {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixListener;
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    use ringline::{ParseResult, PeerAddr};
+
+    static PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
+    static RESULT: Mutex<Option<Result<(), String>>> = Mutex::new(None);
+
+    struct PathConnector;
+
+    impl AsyncEventHandler for PathConnector {
+        fn on_start(&self) -> Option<Pin<Box<dyn Future<Output = ()> + 'static>>> {
+            Some(Box::pin(async {
+                let path = PATH.lock().unwrap().clone().unwrap();
+                let r = async {
+                    let mut conn = ringline::connect_unix(&path)
+                        .timeout(Duration::from_secs(2))
+                        .await
+                        .map_err(|e| format!("connect_unix: {e}"))?;
+                    match conn.peer_addr() {
+                        Some(PeerAddr::Unix(p)) if p == path => {}
+                        other => return Err(format!("peer_addr: {other:?}")),
+                    }
+                    conn.send(b"ping")
+                        .map_err(|e| format!("send: {e}"))?
+                        .await
+                        .map_err(|e| format!("send await: {e}"))?;
+                    let mut got = Vec::new();
+                    while got.len() < 4 {
+                        let n = ringline::timeout(
+                            Duration::from_secs(2),
+                            conn.with_data(|b| {
+                                got.extend_from_slice(b);
+                                ParseResult::Consumed(b.len())
+                            }),
+                        )
+                        .await
+                        .map_err(|_| "with_data did not resolve".to_string())?;
+                        if n == 0 {
+                            break;
+                        }
+                    }
+                    if got != b"pong" {
+                        return Err(format!("read {got:?}"));
+                    }
+                    Ok(())
+                }
+                .await;
+                *RESULT.lock().unwrap() = Some(r);
+                let _ = ringline::request_shutdown();
+            }))
+        }
+
+        fn on_accept(&self, _conn: Connection) -> impl Future<Output = ()> + 'static {
+            async {}
+        }
+
+        fn create_for_worker(_id: usize) -> Self {
+            PathConnector
+        }
+    }
+
+    /// `connect_unix` reaches a std Unix listener at a filesystem path,
+    /// reports `PeerAddr::Unix(path)`, and exchanges bytes in both directions
+    /// on both backends.
+    #[test]
+    fn connect_unix_reaches_a_std_listener() {
+        let dir =
+            std::env::temp_dir().join(format!("ringline-unix-connect-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        *PATH.lock().unwrap() = Some(path);
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4];
+            s.read_exact(&mut buf).unwrap();
+            assert_eq!(&buf, b"ping");
+            s.write_all(b"pong").unwrap();
+            let mut sink = [0u8; 1];
+            let _ = s.read(&mut sink);
+        });
+        launch::<PathConnector>();
+        let r = RESULT.lock().unwrap().take().expect("on_start did not run");
+        assert_eq!(r, Ok(()));
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(target_os = "linux")]
 mod abstract_name {
     use super::*;
     use std::io::Write;

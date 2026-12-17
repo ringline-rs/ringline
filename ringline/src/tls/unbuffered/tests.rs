@@ -365,9 +365,9 @@ fn plaintext_over_the_sink_bound_fails_the_connection() {
 
 // An overflow is the engine's error, not rustls': rustls consumed the record
 // and has nothing queued, so the connection is not marked failed and the
-// close that follows sends a close_notify (mio queues it from
-// `finish_close`). One record, so nothing unread stands between the close
-// path and `WriteTraffic`.
+// engine can still produce a close_notify. The portable driver's close after
+// an overflow (`close_connection`) does not ask for one. One record, so
+// nothing unread stands between the close path and `WriteTraffic`.
 #[test]
 fn an_accumulator_overflow_leaves_the_close_notify_to_send() {
     let (mut server, mut client) = conn_pair();
@@ -1100,10 +1100,9 @@ fn encrypt_reports_a_dropped_queued_record() {
 /// machine once more after a receive error. The record that failed is still
 /// in the buffer; a call into rustls would deframe it again and queue a
 /// second fatal alert, which rustls debug-asserts against, so the engine
-/// answers without entering the machine. mio takes this path when a
-/// connection whose receive failed is closed with its write half open and
-/// no failed send (`drain_pending_closes` → `Driver::queue_close_notify` →
-/// `close_notify_mio`).
+/// answers without entering the machine. The portable driver closes such a
+/// connection with `close_connection`, which queues no alert, so the guard
+/// covers a close path that calls the engine anyway.
 #[test]
 fn a_close_after_a_receive_error_does_not_re_enter_the_deframer() {
     let (mut server, mut client) = handshaked_pair();

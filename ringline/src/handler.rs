@@ -152,11 +152,10 @@ pub(crate) struct ConnSendState {
     /// Set to `CLOSE_NOTIFY_TIMEOUT` from now by `DriverCtx::close` on a TLS
     /// connection, whether or not it queued an alert, and by
     /// `close_connection` on a connection whose handshake or connect has not
-    /// completed (both backends); on mio also when the close queues a TLS
-    /// close_notify and none is set (`Driver::queue_close_notify`). When the
-    /// deadline passes with `close_pending` still true, the runtime closes
-    /// the connection without its queued sends (on mio with a reset, or
-    /// with a FIN when only a queued close_notify is left).
+    /// completed (both backends). When the deadline passes with
+    /// `close_pending` still true, the runtime closes the connection without
+    /// its queued sends (on mio with a FIN if a close_notify was queued,
+    /// otherwise with a reset).
     pub close_notify_deadline: Option<std::time::Instant>,
     /// Whether a `Shutdown` for the current occupant has been requested and
     /// its CQE has not arrived: the SQE is in the kernel, or parked on
@@ -598,9 +597,7 @@ pub(crate) const ZERO_COPY_CAP_REFUSAL: &str =
 /// How long a close waits for its queued sends to drain before the
 /// connection is closed without them: a close after a fatal encrypt error,
 /// with its close_notify, and a close before the handshake completes, with
-/// the rest of the handshake flight and any alert (both backends). On mio
-/// also how long a TLS close waits for its close_notify to be written
-/// (`Driver::queue_close_notify`), when no deadline is set already.
+/// the rest of the handshake flight and any alert (both backends).
 pub(crate) const CLOSE_NOTIFY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Identifies which listener a connection arrived on.

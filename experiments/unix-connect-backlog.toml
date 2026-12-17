@@ -1,14 +1,15 @@
 # `connect_unix` to a listener whose backlog is full, on io_uring (L17.1 in
 # docs/journal/2026-11-send-recv-paradigms-audit.md).
 #
-# Runs ringline/tests/unix_connect_backlog.rs (three cases: a 200 ms timeout
-# with nobody accepting resolves TimedOut after >= 200 ms; a 2 s timeout with
-# an accept 100 ms in connects; no timeout resolves WouldBlock at once), the
+# Runs ringline/tests/unix_connect_backlog.rs (four cases: a 200 ms timeout
+# with nobody accepting resolves TimedOut after >= 200 ms, to a path and to an
+# abstract name; a 2 s timeout with an accept 100 ms in connects; no timeout
+# resolves WouldBlock at once), the
 # handle_connect unit tests in backend/uring/event_loop.rs, and clippy on the
 # io_uring build. Then two mutations of handle_connect's retry condition,
 # `c.connect_deadline.is_some()`:
 #
-#   - `false` removes the retry. The two timeout cases must fail and the
+#   - `false` removes the retry. The three timeout cases must fail and the
 #     no-timeout case pass.
 #   - `true` retries without a timeout. The no-timeout case must fail (the
 #     connect never resolves; the test's 1 s outer bound reports it).
@@ -85,8 +86,7 @@ echo 1 > /home/anvil/status
     git apply /home/anvil/change.patch || { echo "PATCH FAILED"; exit 1; }
   fi
   git status --short
-  # A mio build would not run the code under test: connect_unix is
-  # unimplemented there.
+  # A mio build would not run the code under test, the io_uring driver's.
   cargo build --locked -q -p ringline-bench --bin bench-server || { echo "BUILD FAILED"; exit 1; }
   backend=$(./target/debug/bench-server --print-backend)
   echo "backend=$backend"

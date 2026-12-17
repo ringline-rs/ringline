@@ -90,8 +90,7 @@ impl UnixAddr {
 
     /// The peer address a connect to this address reports: the path, or an
     /// empty path for an abstract name, as for an accepted connection whose
-    /// peer has no path. Only the io_uring driver connects Unix sockets.
-    #[cfg_attr(not(has_io_uring), allow(dead_code))]
+    /// peer has no path.
     pub(crate) fn peer_addr(&self) -> crate::connection::PeerAddr {
         match self {
             UnixAddr::Path(path) => crate::connection::PeerAddr::Unix(path.clone()),

@@ -291,18 +291,17 @@ task ending closes the connection even if a half has moved to a spawned task.
   an unset drop would leave a stale flag, and the slot would leak or close while
   the other half was in use. The generation check makes a queued entry for a
   recycled slot do nothing.
-- During unwinding (`std::thread::panicking()`) the io_uring drop uses
+- During unwinding (`std::thread::panicking()`) the drop uses
   `close_connection`, so a panicked handler sends no close_notify, as it does
   today. Step 6 reverses the order in the connection panic arm of
-  `poll_ready_tasks` on io_uring, which today calls `drop(fut)` and then
+  `poll_ready_tasks`, which today calls `drop(fut)` and then
   `close_connection`. It calls `close_connection` first, because a half owned by
   a top-level `Select` is dropped after `catch_unwind` returns, when `panicking()`
   is false. Spawned tasks and outbound connections do not get this: the standalone
   arm has no connection index, `spawn_with_handle` catches the panic inside the
   task, and the connection arm closes only the task's own index. A last half of
   either kind owned by a top-level `Select` therefore closes gracefully, and the
-  peer receives close_notify. Mio has one close path, and `finish_close`
-  attempts the alert there, as it does today.
+  peer receives close_notify.
 - Park sets `socket_handed_off`, closes, and only then drops the task, so the drop
   finds the connection closing, or the generation changed, and does nothing. Mio
   has no park.

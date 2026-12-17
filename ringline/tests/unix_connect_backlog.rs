@@ -1,20 +1,23 @@
-//! `connect_unix` to a listener whose backlog is full, on io_uring (L17.1 in
+//! `connect_unix` to a listener whose backlog is full, on Linux (L17.1 in
 //! `docs/journal/2026-11-send-recv-paradigms-audit.md`).
 //!
-//! `IORING_OP_CONNECT` to a full `AF_UNIX` backlog posts `-EAGAIN` at once,
-//! and a freed backlog slot completes nothing (measured on 6.8, 6.12 and
-//! 7.3, RINGLINE-35). With a connect timeout ringline retries until it runs
-//! out; without one the connect resolves `WouldBlock` at once.
+//! A nonblocking `connect(2)` or `IORING_OP_CONNECT` to a full `AF_UNIX`
+//! backlog fails with `EAGAIN` at once, and a freed backlog slot completes
+//! nothing (measured on 6.8, 6.12 and 7.3, RINGLINE-35). With a connect
+//! timeout ringline retries until it runs out; without one the connect
+//! resolves `WouldBlock` at once.
 //!
 //! Each test binds a listener, sets its backlog to 1 with a second
 //! `listen(2)`, and fills it with two blocking std connects: Linux admits a
 //! Unix connection while the queue length is at most the backlog, so a
 //! backlog of 1 admits two. A nonblocking `connect(2)` must
 //! then fail with `EAGAIN`, which the test asserts before it starts ringline.
+//! The abstract-name test skips that check: a backlog with room would let its
+//! connect succeed, which fails the test.
 //!
 //! `experiments/unix-connect-backlog.toml` runs these on Linux.
 
-#![cfg(has_io_uring)]
+#![cfg(target_os = "linux")]
 #![allow(clippy::manual_async_fn)]
 
 mod common;
@@ -22,7 +25,9 @@ mod common;
 use std::future::{Future, IntoFuture};
 use std::io;
 use std::os::fd::AsRawFd;
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::linux::net::SocketAddrExt;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Mutex, OnceLock};
@@ -40,7 +45,7 @@ struct Case {
     outer: Duration,
 }
 
-const CASES: [Case; 3] = [
+const CASES: [Case; 4] = [
     // 0: timeout 200 ms, nobody accepts.
     Case {
         timeout: Some(Duration::from_millis(200)),
@@ -56,21 +61,29 @@ const CASES: [Case; 3] = [
         timeout: None,
         outer: Duration::from_secs(1),
     },
+    // 3: as 0, to an abstract name.
+    Case {
+        timeout: Some(Duration::from_millis(200)),
+        outer: Duration::from_secs(5),
+    },
 ];
 
-/// One case's socket path (in) and outcome (out), indexed by case, so the
-/// tests can run in parallel in one process.
-static PATHS: [Mutex<Option<PathBuf>>; 3] = [const { Mutex::new(None) }; 3];
+/// The case that connects to an abstract name.
+const ABSTRACT_CASE: usize = 3;
+
+/// One case's socket path (for case 3, its abstract name) in, and its outcome
+/// out, indexed by case, so the tests can run in parallel in one process.
+static PATHS: [Mutex<Option<PathBuf>>; 4] = [const { Mutex::new(None) }; 4];
 
 /// A case's outcome: `Ok(true)` connected, `Err(kind, raw errno)` failed,
 /// `Ok(false)` still pending at the outer bound; and the time it took.
 type Outcome = (Result<bool, (io::ErrorKind, Option<i32>)>, Duration);
 
-static OUTCOMES: [Mutex<Option<Outcome>>; 3] = [const { Mutex::new(None) }; 3];
+static OUTCOMES: [Mutex<Option<Outcome>>; 4] = [const { Mutex::new(None) }; 4];
 
 /// When each case's connect started, so case 1's acceptor frees the slot a
 /// known time after the connect began rather than after the launch.
-static STARTED: [OnceLock<Instant>; 3] = [const { OnceLock::new() }; 3];
+static STARTED: [OnceLock<Instant>; 4] = [const { OnceLock::new() }; 4];
 
 struct Connector<const N: usize>;
 
@@ -81,16 +94,15 @@ impl<const N: usize> AsyncEventHandler for Connector<N> {
             let path = PATHS[N].lock().unwrap().clone().unwrap();
             let t0 = Instant::now();
             let _ = STARTED[N].set(t0);
-            let result = match case.timeout {
-                Some(d) => {
-                    let connect = ringline::connect_unix(&path).timeout(d).into_future();
-                    ringline::timeout(case.outer, connect).await
-                }
-                None => {
-                    let connect = ringline::connect_unix(&path).into_future();
-                    ringline::timeout(case.outer, connect).await
-                }
+            let mut connect = if N == ABSTRACT_CASE {
+                ringline::connect_unix_abstract(path.as_os_str().as_bytes())
+            } else {
+                ringline::connect_unix(&path)
             };
+            if let Some(d) = case.timeout {
+                connect = connect.timeout(d);
+            }
+            let result = ringline::timeout(case.outer, connect.into_future()).await;
             let elapsed = t0.elapsed();
             let (outcome, conn) = match result {
                 Ok(Ok(conn)) => (Ok(true), Some(conn)),
@@ -115,7 +127,6 @@ impl<const N: usize> AsyncEventHandler for Connector<N> {
 /// A plain nonblocking `connect(2)` to `path`: `Ok` if it connected (the
 /// socket is closed again), otherwise the error.
 fn raw_nonblocking_connect(path: &Path) -> io::Result<()> {
-    use std::os::unix::ffi::OsStrExt;
     // SAFETY: a new socket this function owns and closes.
     let fd = unsafe {
         libc::socket(
@@ -281,5 +292,32 @@ fn full_backlog_without_timeout_would_block() {
     assert!(
         elapsed < Duration::from_millis(100),
         "resolved after {elapsed:?}, not at once"
+    );
+}
+
+/// A connect to an abstract name is retried like one to a path: each retry
+/// passes the name's own length. With a wrong length the retry would fail
+/// with another error than the timeout's.
+#[test]
+fn full_backlog_on_an_abstract_name_with_timeout_times_out() {
+    let name = format!("ringline-unix-backlog-{}", std::process::id());
+    let addr = SocketAddr::from_abstract_name(&name).expect("abstract name");
+    let listener = UnixListener::bind_addr(&addr).expect("bind");
+    // SAFETY: the listener's own descriptor.
+    let rc = unsafe { libc::listen(listener.as_raw_fd(), 1) };
+    assert_eq!(rc, 0, "listen: {}", io::Error::last_os_error());
+    let _queued = [
+        UnixStream::connect_addr(&addr).expect("connect"),
+        UnixStream::connect_addr(&addr).expect("connect"),
+    ];
+    let (outcome, elapsed) = run::<ABSTRACT_CASE>(Path::new(&name));
+    assert_eq!(
+        outcome.map_err(|(kind, _)| kind),
+        Err(io::ErrorKind::TimedOut),
+        "after {elapsed:?}"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(200),
+        "resolved after {elapsed:?}, before the 200 ms timeout"
     );
 }

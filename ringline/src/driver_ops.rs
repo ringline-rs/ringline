@@ -466,9 +466,8 @@ pub(crate) trait DriverIo {
     // ── connection lifecycle ────────────────────────────────────────────
 
     /// Close `conn_index` once its queued sends drain, sending a TLS
-    /// connection's close_notify first. On the portable driver this is
-    /// `close_connection`; the event loop's `drain_pending_closes` queues a
-    /// TLS connection's close_notify once its sends have drained.
+    /// connection's close_notify behind them. Both drivers call
+    /// `close_connection_graceful`.
     fn close_graceful(&mut self, conn_index: u32);
 
     // ── sends ───────────────────────────────────────────────────────────
