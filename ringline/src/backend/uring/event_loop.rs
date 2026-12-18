@@ -953,7 +953,23 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                     match result {
                         Ok(std::task::Poll::Ready(())) => {
                             // Task completed — connection handler is done.
+                            // A split bounded send between pieces: the close shuts
+                            // the write half (`ConnSendState::truncate_split_open`),
+                            // and its waiting piece would be refused once admitted.
+                            let generation = driver.connections.generation(conn_index);
+                            let split_open = driver.send_queues[conn_index as usize]
+                                .split_open
+                                .filter(|s| s.generation == generation);
                             driver.close_connection_graceful(conn_index);
+                            if let Some(s) = split_open {
+                                // Fail it now, as `end_split_truncated` does.
+                                executor.fail_waiting_bounded_sends(
+                                    conn_index,
+                                    generation,
+                                    io::ErrorKind::BrokenPipe,
+                                    &crate::handler::split_truncated_error(s).to_string(),
+                                );
+                            }
                             // A bounded send waiting for capacity on a TLS
                             // connection would be refused once admitted (its
                             // record would follow the close_notify): fail it
@@ -963,7 +979,6 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                                 .as_ref()
                                 .is_some_and(|t| t.close_notify_sent(conn_index))
                             {
-                                let generation = driver.connections.generation(conn_index);
                                 executor.fail_waiting_bounded_sends(
                                     conn_index,
                                     generation,
