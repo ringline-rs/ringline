@@ -1,0 +1,114 @@
+# On the io_uring driver, a bounded TLS send waiting for send-pool capacity
+# fails with `NotConnected` when the connection's task returns. The tests for
+# it, as committed and with the fix removed, and the ringline suite and
+# clippy on both backends.
+#
+# On one VM, applies `change.patch` (an artifact: `git diff <ref>..HEAD`) to
+# `ref` and commits it. Then, in order:
+#
+# - `CHECK fixed`: the two tests
+#   `a_bounded_tls_send_waiting_when_the_connection_task_returns_fails` and
+#   `a_bounded_plaintext_send_still_waits_when_the_connection_task_returns`
+#   (io_uring build). Expect 0.
+# - `MUTANT no-fail`: the same two tests with the condition guarding the
+#   `fail_waiting_bounded_sends` call in `poll_ready_tasks` made false. Expect
+#   non-zero, with the TLS test failing and the plaintext test passing.
+# - `CHECK clippy-uring`, `CHECK clippy-mio`: clippy `--all-targets -D
+#   warnings`, default and `--features force-mio`.
+# - `CHECK suite-uring`, `CHECK suite-mio`: `cargo nextest run -p ringline`,
+#   default and `--features force-mio`.
+#
+# Read `CHECK` and `MUTANT` lines in run.log, and the per-test lines under each.
+#
+#   systemslab submit experiments/task-return-bounded-tls-uring.toml \
+#     --context "$CTX" -p ref=<ref> -p patch_artifact=<id>
+
+name = "task-return bounded TLS send on {image}"
+
+[params]
+image = "debian-13-6.12"
+ref = "b1f77aa1"
+repo = "https://github.com/ringline-rs/ringline"
+patch_artifact = "set-me"
+host_tag = "validation"
+shape = "z4.c"
+
+[[jobs]]
+name = "vm"
+tags = ["{host_tag}"]
+
+[[jobs.steps]]
+uses = "anvil-vm"
+
+[jobs.steps.with]
+shape = "{shape}"
+image = "{image}"
+slots = 1
+memory_gib = 16
+ports = 0
+gpu = false
+boot_timeout = 600
+payload_timeout = 7000
+upload = true
+inputs = [
+  { artifact = "{patch_artifact}", name = "change.patch", dest = "/home/anvil" },
+]
+artifacts = ["/home/anvil/run.log"]
+payload = '''
+set -o pipefail
+echo 1 > /home/anvil/status
+(
+  cat /etc/anvil-instance.json 2>/dev/null; echo
+  uname -r; nproc
+  if ! command -v cc >/dev/null || ! command -v git >/dev/null; then
+    sudo apt-get update -qq
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential git curl >/dev/null
+  fi
+  if ! command -v cargo >/dev/null; then
+    curl -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal
+  fi
+  . "$HOME/.cargo/env"
+  rustup component add clippy >/dev/null 2>&1
+  rustc -V
+  mkdir -p "$HOME/.cargo/bin"
+  curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C "$HOME/.cargo/bin" || exit 1
+  sudo prlimit --pid $BASHPID --memlock=unlimited:unlimited --nofile=65536:65536 || exit 1
+  ulimit -l; ulimit -n
+  export CARGO_TARGET_DIR="$HOME/target"
+  git clone -q {repo} "$HOME/src" || exit 1
+  cd "$HOME/src" && git checkout -q {ref} || exit 1
+  git log --oneline -1
+  sha256sum /home/anvil/change.patch
+  git apply /home/anvil/change.patch || exit 1
+  git -c user.name=verify -c user.email=verify@localhost commit -qam change || exit 1
+  git log --oneline -1
+  E=ringline/src/backend/uring/event_loop.rs
+  two() {
+    local out=/tmp/two.out
+    cargo nextest run --locked --no-fail-fast -p ringline --lib \
+      -E 'test(/a_bounded_.*_when_the_connection_task_returns/)' > $out 2>&1
+    local rc=$?
+    grep -E '^ +(PASS|FAIL|SIGABRT|SIGSEGV|TIMEOUT) |Summary|panicked at|^  (left|right):|^error' $out | head -60
+    return $rc
+  }
+  two; echo "CHECK fixed rc=$?"
+
+  sed -i 's/is_some_and(|t| t.close_notify_sent(conn_index))/is_some_and(|_t| false)/' $E
+  git diff --stat
+  two; echo "MUTANT no-fail rc=$?"
+  git checkout -q -- $E
+  git status --short
+
+  cargo clippy --locked --all-targets -- -D warnings > /tmp/c1.out 2>&1
+  rc=$?; tail -20 /tmp/c1.out; echo "CHECK clippy-uring rc=$rc"
+  cargo clippy --locked --all-targets --features force-mio -- -D warnings > /tmp/c2.out 2>&1
+  rc=$?; tail -20 /tmp/c2.out; echo "CHECK clippy-mio rc=$rc"
+
+  cargo nextest run --locked --no-fail-fast -p ringline > /tmp/s1.out 2>&1
+  rc=$?; grep -E '^ +(FAIL|SIGABRT|SIGSEGV|TIMEOUT) |Summary' /tmp/s1.out | head -60; echo "CHECK suite-uring rc=$rc"
+  cargo nextest run --locked --no-fail-fast -p ringline --features force-mio > /tmp/s2.out 2>&1
+  rc=$?; grep -E '^ +(FAIL|SIGABRT|SIGSEGV|TIMEOUT) |Summary' /tmp/s2.out | head -60; echo "CHECK suite-mio rc=$rc"
+  echo 0 > /home/anvil/status
+) 2>&1 | tee /home/anvil/run.log
+exit "$(cat /home/anvil/status)"
+'''
