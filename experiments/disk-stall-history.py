@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Tabulate the duration of the four disk tests that stalled, across earlier
-full-suite runs.
+test-suite runs.
 
 Usage: disk-stall-history.py <meta file> <suite dir>
 
 <meta file> has one line per experiment, whitespace-separated:
     <experiment id> <driver> <state> <host id> <shape> <image>
 (`systemslab experiment show` gives the host id; fields may be missing).
+disk-stall-history-runs.txt is the file used for the journal entry.
 <suite dir> holds `<experiment id>.suite`, each a run's `suite.out` artifact
 (cargo-nextest output).
 
