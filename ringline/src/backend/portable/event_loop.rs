@@ -4343,9 +4343,11 @@ mod tests {
             4,
             "a failed connection still returns its permits"
         );
+        pump_until(&mut event_loop, |el| {
+            !el.driver.abort_drain_pending(conn_index)
+        });
         assert!(
-            event_loop.driver.send_queues[idx].close_pending
-                || event_loop.driver.abort_drain_pending(conn_index),
+            event_loop.driver.send_queues[idx].close_pending,
             "a hard write error closes the connection once the socket is read"
         );
 
@@ -5154,6 +5156,10 @@ mod tests {
         pump_until(&mut event_loop, |el| {
             !el.driver.abort_drain_pending(conn_index)
         });
+        assert!(
+            event_loop.driver.send_queues[idx].close_pending,
+            "with nothing unread, the close goes ahead once the socket is read"
+        );
         assert!(
             event_loop.executor.ready_queue.contains(&conn_index),
             "the write error woke the task"
@@ -8968,6 +8974,78 @@ mod tests {
             }
         }
         assert_eq!(got, b"ping");
+    }
+
+    /// A close the task requests while the socket is read after a failed
+    /// send, with bytes unread, is not lost: the connection closes when the
+    /// reading ends, though it holds bytes no task has read.
+    #[test]
+    fn a_close_during_the_abort_drain_goes_ahead_after_it() {
+        use std::io::Write;
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, mut client) = attach_backend_conn(&mut el.driver);
+        let generation = el.driver.connections.generation(conn_index);
+        client.write_all(b"ping").expect("client write");
+        wait_for_bytes(&el, conn_index, 4);
+        el.fail_connection_on_send_error(
+            conn_index,
+            io::Error::from_raw_os_error(libc::ECONNRESET),
+        );
+        assert_abort_draining(&mut el, conn_index);
+
+        in_poll(&mut el, || ConnCtx::new(conn_index, generation).close());
+        assert!(
+            el.driver.abort_drain_pending(conn_index),
+            "the close waits for the reading"
+        );
+        pump_until(&mut el, |el| !el.driver.abort_drain_pending(conn_index));
+
+        assert_eq!(el.driver.accumulators.data(conn_index), b"ping");
+        assert!(cs_closing(&el, conn_index), "the task's close goes ahead");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while el.driver.connections.generation(conn_index) == generation
+            && el.driver.connections.get(conn_index).is_some()
+        {
+            assert!(Instant::now() < deadline, "the close never finished");
+            el.wait_for_io(Some(Duration::from_millis(10)))
+                .expect("wait_for_io");
+            el.drain_pending_closes();
+        }
+    }
+
+    /// A `shutdown_write` while the socket is read after a failed send, with
+    /// bytes unread, changes nothing: the write half is already shut, and
+    /// the connection stays open for its task when the reading ends.
+    #[test]
+    fn a_shutdown_write_during_the_abort_drain_keeps_the_connection_open() {
+        use std::io::Write;
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, mut client) = attach_backend_conn(&mut el.driver);
+        let generation = el.driver.connections.generation(conn_index);
+        client.write_all(b"ping").expect("client write");
+        wait_for_bytes(&el, conn_index, 4);
+        el.fail_connection_on_send_error(
+            conn_index,
+            io::Error::from_raw_os_error(libc::ECONNRESET),
+        );
+        assert_abort_draining(&mut el, conn_index);
+
+        in_poll(&mut el, || {
+            ConnCtx::new(conn_index, generation).shutdown_write()
+        });
+        pump_until(&mut el, |el| !el.driver.abort_drain_pending(conn_index));
+
+        assert_eq!(el.driver.accumulators.data(conn_index), b"ping");
+        let cs = el.driver.connections.get(conn_index).unwrap();
+        assert_eq!(cs.write, crate::connection::WriteHalf::Shutdown);
+        assert!(!cs_closing(&el, conn_index), "the bytes are unread");
+        let err = el
+            .executor
+            .take_recv_error(conn_index, generation)
+            .expect("the reader is handed the send's error");
+        assert_eq!(err.raw_os_error(), Some(libc::ECONNRESET));
     }
 
     /// Bytes the peer sent before it reset, still queued in the socket when

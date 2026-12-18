@@ -191,6 +191,61 @@ fn a_reset_behind_unread_bytes_loses_none() {
     let _ = alive;
 }
 
+// --- A receive a timed-out read left armed sees the reset ---------------
+
+static ARMED_READ: AtomicBool = AtomicBool::new(false);
+static ARMED_GO: AtomicBool = AtomicBool::new(false);
+static ARMED_SEEN: Mutex<Option<Seen>> = Mutex::new(None);
+
+struct PartlyReadThenTimeOut;
+
+impl AsyncEventHandler for PartlyReadThenTimeOut {
+    #[allow(clippy::manual_async_fn)]
+    fn on_accept(&self, mut conn: Connection) -> impl Future<Output = ()> + 'static {
+        async move {
+            read_partly(&mut conn).await;
+            // A read that wants more than `pong` parks and arms a receive;
+            // the timeout drops it, and the receive may stay armed.
+            let waited = ringline::timeout(
+                Duration::from_millis(20),
+                conn.with_data(|_| ParseResult::NeedMore),
+            )
+            .await;
+            assert!(waited.is_err(), "the read resolved: {waited:?}");
+            ARMED_READ.store(true, Ordering::Release);
+            wait_for(&ARMED_GO).await;
+            let seen = read_to_end(&mut conn).await;
+            *ARMED_SEEN.lock().unwrap() = Some(seen);
+        }
+    }
+
+    fn create_for_worker(_id: usize) -> Self {
+        PartlyReadThenTimeOut
+    }
+}
+
+/// A read stops waiting under a `timeout` with `pong` unread, and the task
+/// parks on a timer. The peer resets; a receive the read left armed fails
+/// with no reader. The connection stays open, so the task reads `pong`,
+/// then the reset, then the end.
+#[test]
+fn a_reset_found_by_a_receive_a_timed_out_read_left_loses_none() {
+    let (runtime, handles, addr) = launch::<PartlyReadThenTimeOut>();
+    let tcp = connect_and_send(addr);
+    wait_set(&ARMED_READ);
+    std::thread::sleep(Duration::from_millis(50));
+    reset(tcp);
+    std::thread::sleep(Duration::from_millis(200));
+    ARMED_GO.store(true, Ordering::Release);
+    let seen = wait_recorded(&ARMED_SEEN);
+    runtime.shutdown();
+    common::join_workers(&runtime, handles);
+    let (data, end, after) = seen.expect("the task was dropped with bytes unread");
+    assert_eq!(data, b"pong", "the unread bytes were lost");
+    assert_eq!(end, Err(ErrorKind::ConnectionReset));
+    assert_eq!(after, Ok(0), "the error is reported once");
+}
+
 // --- A send sees the reset ----------------------------------------------
 
 static SEND_READ: AtomicBool = AtomicBool::new(false);
