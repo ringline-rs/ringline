@@ -9101,6 +9101,137 @@ mod tests {
         assert_eq!(got, b"ping");
     }
 
+    /// A failed send on a connection whose accumulator is full of bytes no
+    /// task has read cannot read the socket (`begin_abort_drain` finds no
+    /// room). The read half ends with the send's error at once, the write
+    /// half shuts, and the connection stays open for its task.
+    #[test]
+    fn a_send_error_with_no_room_to_read_keeps_the_unread_bytes() {
+        let config = ConfigBuilder::new()
+            .workers(1)
+            .pin_to_core(false)
+            .max_connections(16)
+            .send_pool(4, 64)
+            .recv_accumulator_max(6)
+            .no_fs()
+            .build()
+            .expect("valid test config");
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, _client) = attach_backend_conn(&mut el.driver);
+        let generation = el.driver.connections.generation(conn_index);
+        assert!(el.driver.accumulators.append(conn_index, b"unread"));
+
+        el.fail_connection_on_send_error(
+            conn_index,
+            io::Error::from_raw_os_error(libc::ECONNRESET),
+        );
+
+        assert!(
+            !el.driver.abort_drain_pending(conn_index),
+            "precondition: no reading starts"
+        );
+        let cs = el.driver.connections.get(conn_index).unwrap();
+        assert!(!cs.close_requested(), "the bytes are unread");
+        assert_eq!(cs.read, ReadHalf::Error);
+        assert_eq!(cs.write, crate::connection::WriteHalf::Shutdown);
+        assert_eq!(el.driver.accumulators.data(conn_index), b"unread");
+        let err = el
+            .executor
+            .take_recv_error(conn_index, generation)
+            .expect("the reader is handed the send's error");
+        assert_eq!(err.raw_os_error(), Some(libc::ECONNRESET));
+    }
+
+    /// A connection with a forward running from it closes when a send on it
+    /// fails, though it holds bytes no task has read: the forward takes them
+    /// and settles. Whether the read half was still open (and the socket
+    /// could not be read: the accumulator is full) or ended with the peer's
+    /// FIN.
+    #[test]
+    fn a_send_error_closes_a_connection_a_forward_reads() {
+        for read in [ReadHalf::Open, ReadHalf::Eof { truncated: false }] {
+            let config = ConfigBuilder::new()
+                .workers(1)
+                .pin_to_core(false)
+                .max_connections(16)
+                .send_pool(4, 64)
+                .recv_accumulator_max(6)
+                .no_fs()
+                .build()
+                .expect("valid test config");
+            let (mut el, _wake) = test_loop(&config);
+            let (source, _client) = attach_backend_conn(&mut el.driver);
+            let (sink, _sink_client) = attach_backend_conn(&mut el.driver);
+            assert!(el.driver.accumulators.append(source, b"unread"));
+            el.driver.connections.get_mut(source).unwrap().read = read;
+            el.driver.forward_conn[source as usize] =
+                Some(crate::backend::portable::driver::MioForwardState {
+                    sink_index: sink,
+                    sink_generation: el.driver.connections.generation(sink),
+                    len: 1 << 20,
+                    forwarded: 0,
+                });
+            el.driver.forward_feeder[sink as usize] = Some(source);
+
+            el.fail_connection_on_send_error(
+                source,
+                io::Error::from_raw_os_error(libc::ECONNRESET),
+            );
+
+            assert!(
+                !el.driver.abort_drain_pending(source),
+                "{read:?}: precondition: no reading starts"
+            );
+            let cs = el.driver.connections.get(source).unwrap();
+            assert!(cs.close_requested(), "{read:?}: the connection closes");
+            assert!(!cs.failed_after_eof, "{read:?}");
+        }
+    }
+
+    /// While the socket is read after a failed send, a second send error
+    /// changes nothing: the reader gets the first one. The connection
+    /// reports itself dead (`is_alive`), and a `writable` gate fails with
+    /// the first error, not the shut write half's `EPIPE`.
+    #[test]
+    fn during_the_abort_drain_the_first_send_error_is_the_connections() {
+        use std::io::Write;
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, mut client) = attach_backend_conn(&mut el.driver);
+        let generation = el.driver.connections.generation(conn_index);
+        client.write_all(b"ping").expect("client write");
+        wait_for_bytes(&el, conn_index, 4);
+        el.fail_connection_on_send_error(
+            conn_index,
+            io::Error::from_raw_os_error(libc::ECONNRESET),
+        );
+        assert_abort_draining(&mut el, conn_index);
+
+        let ctx = ConnCtx::new(conn_index, generation);
+        assert!(
+            !in_poll(&mut el, || ctx.is_alive()),
+            "dead from the failed send on"
+        );
+        let mut gate = Box::pin(in_poll(&mut el, || ctx.writable()));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        match in_poll(&mut el, || gate.as_mut().poll(&mut cx)) {
+            std::task::Poll::Ready(Err(e)) => {
+                assert_eq!(e.raw_os_error(), Some(libc::ECONNRESET), "{e}")
+            }
+            other => panic!("the gate did not fail with the send's error: {other:?}"),
+        }
+        in_poll(&mut el, || drop(gate));
+
+        el.fail_connection_on_send_error(conn_index, io::Error::from_raw_os_error(libc::EPIPE));
+        pump_until(&mut el, |el| !el.driver.abort_drain_pending(conn_index));
+
+        let err = el
+            .executor
+            .take_recv_error(conn_index, generation)
+            .expect("the reader is handed an error");
+        assert_eq!(err.raw_os_error(), Some(libc::ECONNRESET), "the first one");
+    }
+
     /// A close the task requests while the socket is read after a failed
     /// send, with bytes unread, is not lost: the connection closes when the
     /// reading ends, though it holds bytes no task has read.
