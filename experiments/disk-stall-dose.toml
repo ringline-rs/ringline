@@ -1,0 +1,69 @@
+# Disk-test stalls in rack guests: dose-response on dirty page-cache data.
+#
+# The disk tests (direct_io, disk_io_in_flight_bound, and the io_uring
+# driver's an_fsync_on_an_o_direct_file_waits_for_an_earlier_write) take
+# 10-42 s in most full-suite runs on the validation host and under 2.5 s on
+# every other host. They run right after `cargo nextest` has built the
+# workspace, when the guest holds gigabytes of dirty page cache.
+#
+# This writes 0, 1 or 4 GiB of incompressible data through the guest's page
+# cache (no sync) and at once runs those tests on both io_uring drivers, with
+# two controls that contain no ringline code (dd O_DIRECT+O_DSYNC, fio
+# io_uring direct+fsync), sampling /proc/meminfo, /sys/block/vda/{inflight,stat}
+# and /proc/pressure/io each second and the kernel stacks of anything still
+# running at 10 s. A fourth dose, d4, writes 4 GiB, syncs it and deletes it
+# unsynced just before the tests, because the guest root is mounted with ext4's
+# `discard` and the next journal commit carries the frees.
+# The script is experiments/disk-stall-dose.sh, staged as an
+# input artifact so the interpolator never sees its braces.
+#
+# Submit once per host: host_tag=validation (shape z4.c) and a hypervisor guest host
+# (shape auto.c), same image and memory.
+name = "disk-stall-dose {host_tag}"
+
+[params]
+repo = "https://github.com/ringline-rs/ringline"
+ref = "e6312955"
+rounds = "5"
+doses = "0,1,4,d4"
+host_tag = "validation"
+shape = "z4.c"
+image = "debian-13-6.12"
+script_artifact = ""
+
+[[jobs]]
+name = "vm"
+tags = ["{host_tag}"]
+
+[[jobs.steps]]
+type = "anvil-vm"
+shape = "{shape}"
+image = "{image}"
+memory_gib = 16
+gpu = false
+ports = 0
+slots = 1
+boot_timeout = 600
+payload_timeout = 10800
+inputs = [{ artifact = "{script_artifact}", name = "disk-stall-dose.sh", dest = "/home/anvil" }]
+artifacts = ["/home/anvil/run.log"]
+upload = true
+payload = '''
+set -o pipefail
+bash /home/anvil/disk-stall-dose.sh {repo} {ref} {rounds} {doses} 2>&1 | tee /home/anvil/run.log
+rc=$?
+echo "payload_status=$rc" | tee -a /home/anvil/run.log
+exit 0
+'''
+
+[[jobs.steps]]
+type = "anvil-vm"
+mode = "stop"
+upload = true
+
+[[jobs.steps]]
+type = "shell"
+command = '''
+grep -q "^DONE" run.log || { echo "script did not finish"; tail -40 run.log; exit 1; }
+grep -cE "^CELL " run.log
+'''
