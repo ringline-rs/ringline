@@ -939,7 +939,8 @@ pub(crate) trait CompletionBackend: Sized {
     /// Worker exit: cancel everything in flight and append completions to
     /// `out` until none is outstanding or `deadline` passes. Returns the
     /// number still outstanding, whose memory the driver must leak
-    /// (contract 8).
+    /// (contract 8). A pending `Close` with `reset` still resets its stream
+    /// on `MioBackend` and `UringBackend`.
     fn drain(&mut self, out: &mut Vec<Completion>, deadline: Instant) -> io::Result<usize>;
 }
 

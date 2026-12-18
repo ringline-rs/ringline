@@ -1,0 +1,133 @@
+# A bounded send admitted in pieces in another task, its next piece waiting
+# for send-pool capacity, fails with the truncation's `BrokenPipe` when the
+# connection's task returns. The two tests for it, as committed and with the
+# fix removed, on the io_uring driver and the portable driver on io_uring;
+# then clippy and the ringline suite on io_uring, force-mio, and the
+# portable driver on io_uring.
+#
+# On one VM, applies `change.patch` (an artifact: `git diff <ref>..HEAD`) to
+# `ref` and commits it. Then, in order:
+#
+# - `CHECK fixed-uring`, `CHECK fixed-portable`, `CHECK fixed-mio`: the
+#   tests `a_split_send_waiting_when_the_connection_task_returns_fails`
+#   (split_send) and
+#   `a_split_tls_send_waiting_when_the_connection_task_returns_fails`
+#   (tls_split_send). Expect 0.
+# - `MUTANT no-fail-uring`, `MUTANT no-fail-portable`: the same tests with
+#   the `if let Some(s) = split_open` branch in that driver's
+#   `poll_ready_tasks` made dead. Expect non-zero, both tests failing.
+# - `CHECK clippy-uring`, `CHECK clippy-mio`, `CHECK clippy-portable`:
+#   clippy `--all-targets -D warnings`.
+# - `CHECK suite-uring`, `CHECK suite-mio`, `CHECK suite-portable`:
+#   `cargo nextest run -p ringline`.
+#
+# Read `CHECK` and `MUTANT` lines in run.log, and the per-test lines under each.
+#
+#   systemslab submit experiments/task-return-split-send-verify.toml \
+#     --context "$CTX" -p ref=<ref> -p patch_artifact=<id>
+
+name = "task-return split send on {image}"
+
+[params]
+image = "debian-13-6.12"
+ref = "8c5e9673"
+repo = "https://github.com/ringline-rs/ringline"
+patch_artifact = "set-me"
+host_tag = "validation"
+shape = "z4.c"
+
+[[jobs]]
+name = "vm"
+tags = ["{host_tag}"]
+
+[[jobs.steps]]
+uses = "anvil-vm"
+
+[jobs.steps.with]
+shape = "{shape}"
+image = "{image}"
+slots = 1
+memory_gib = 16
+ports = 0
+gpu = false
+boot_timeout = 600
+payload_timeout = 7000
+upload = true
+inputs = [
+  { artifact = "{patch_artifact}", name = "change.patch", dest = "/home/anvil" },
+]
+artifacts = ["/home/anvil/run.log"]
+payload = '''
+set -o pipefail
+echo 1 > /home/anvil/status
+(
+  cat /etc/anvil-instance.json 2>/dev/null; echo
+  uname -r; nproc
+  if ! command -v cc >/dev/null || ! command -v git >/dev/null; then
+    sudo apt-get update -qq
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential git curl >/dev/null
+  fi
+  if ! command -v cargo >/dev/null; then
+    curl -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal
+  fi
+  . "$HOME/.cargo/env"
+  rustup component add clippy >/dev/null 2>&1
+  rustc -V
+  mkdir -p "$HOME/.cargo/bin"
+  curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C "$HOME/.cargo/bin" || exit 1
+  sudo prlimit --pid $BASHPID --memlock=unlimited:unlimited --nofile=65536:65536 || exit 1
+  ulimit -l; ulimit -n
+  export CARGO_TARGET_DIR="$HOME/target"
+  git clone -q {repo} "$HOME/src" || exit 1
+  cd "$HOME/src" && git checkout -q {ref} || exit 1
+  git log --oneline -1
+  sha256sum /home/anvil/change.patch
+  git apply /home/anvil/change.patch || exit 1
+  git -c user.name=verify -c user.email=verify@localhost commit -qam change || exit 1
+  git log --oneline -1
+  two() {
+    local out=/tmp/two.out
+    cargo nextest run --locked --no-fail-fast -p ringline "$@" \
+      --test split_send --test tls_split_send \
+      -E 'test(/_waiting_when_the_connection_task_returns_fails/)' > $out 2>&1
+    local rc=$?
+    grep -E '^ +(PASS|FAIL|SIGABRT|SIGSEGV|TIMEOUT) |Summary|panicked at|^  (left|right):|^error' $out | head -60
+    return $rc
+  }
+  mutate() {
+    sed -i 's/if let Some(s) = split_open {/if let Some(s) = split_open.filter(|_| false) {/' "$1"
+    git diff --stat
+  }
+  U=ringline/src/backend/uring/event_loop.rs
+  P=ringline/src/backend/portable/event_loop.rs
+  PF="--cfg ringline_uring_backend"
+
+  two; echo "CHECK fixed-uring rc=$?"
+  RUSTFLAGS="$PF" two; echo "CHECK fixed-portable rc=$?"
+  two --features force-mio; echo "CHECK fixed-mio rc=$?"
+
+  mutate $U
+  two; echo "MUTANT no-fail-uring rc=$?"
+  git checkout -q -- $U
+  mutate $P
+  RUSTFLAGS="$PF" two; echo "MUTANT no-fail-portable rc=$?"
+  git checkout -q -- $P
+  git status --short
+
+  cargo clippy --locked --all-targets -- -D warnings > /tmp/c1.out 2>&1
+  rc=$?; tail -20 /tmp/c1.out; echo "CHECK clippy-uring rc=$rc"
+  cargo clippy --locked --all-targets --features force-mio -- -D warnings > /tmp/c2.out 2>&1
+  rc=$?; tail -20 /tmp/c2.out; echo "CHECK clippy-mio rc=$rc"
+  RUSTFLAGS="$PF" cargo clippy --locked --all-targets -- -D warnings > /tmp/c3.out 2>&1
+  rc=$?; tail -20 /tmp/c3.out; echo "CHECK clippy-portable rc=$rc"
+
+  cargo nextest run --locked --no-fail-fast -p ringline > /tmp/s1.out 2>&1
+  rc=$?; grep -E '^ +(FAIL|SIGABRT|SIGSEGV|TIMEOUT) |Summary' /tmp/s1.out | head -60; echo "CHECK suite-uring rc=$rc"
+  cargo nextest run --locked --no-fail-fast -p ringline --features force-mio > /tmp/s2.out 2>&1
+  rc=$?; grep -E '^ +(FAIL|SIGABRT|SIGSEGV|TIMEOUT) |Summary' /tmp/s2.out | head -60; echo "CHECK suite-mio rc=$rc"
+  RUSTFLAGS="$PF" cargo nextest run --locked --no-fail-fast -p ringline > /tmp/s3.out 2>&1
+  rc=$?; grep -E '^ +(FAIL|SIGABRT|SIGSEGV|TIMEOUT) |Summary' /tmp/s3.out | head -60; echo "CHECK suite-portable rc=$rc"
+  echo 0 > /home/anvil/status
+) 2>&1 | tee /home/anvil/run.log
+exit "$(cat /home/anvil/status)"
+'''

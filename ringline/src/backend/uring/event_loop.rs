@@ -953,7 +953,23 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                     match result {
                         Ok(std::task::Poll::Ready(())) => {
                             // Task completed — connection handler is done.
+                            // A split bounded send between pieces: the close shuts
+                            // the write half (`ConnSendState::truncate_split_open`),
+                            // and its waiting piece would be refused once admitted.
+                            let generation = driver.connections.generation(conn_index);
+                            let split_open = driver.send_queues[conn_index as usize]
+                                .split_open
+                                .filter(|s| s.generation == generation);
                             driver.close_connection_graceful(conn_index);
+                            if let Some(s) = split_open {
+                                // Fail it now, as `end_split_truncated` does.
+                                executor.fail_waiting_bounded_sends(
+                                    conn_index,
+                                    generation,
+                                    io::ErrorKind::BrokenPipe,
+                                    &crate::handler::split_truncated_error(s).to_string(),
+                                );
+                            }
                             // A bounded send waiting for capacity on a TLS
                             // connection would be refused once admitted (its
                             // record would follow the close_notify): fail it
@@ -963,7 +979,6 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                                 .as_ref()
                                 .is_some_and(|t| t.close_notify_sent(conn_index))
                             {
-                                let generation = driver.connections.generation(conn_index);
                                 executor.fail_waiting_bounded_sends(
                                     conn_index,
                                     generation,
@@ -19596,6 +19611,53 @@ mod tests {
         el.drain_disconnect_retries();
         assert!(el.driver.pending_disconnect_retries.is_empty());
         assert_eq!(el.driver.ring.pushed_lone_disconnects, vec![conn_index]);
+    }
+
+    /// The ring refuses a connection's abort chain once. Worker exit then
+    /// closes the connection behind the disconnect.
+    #[test]
+    fn worker_exit_resets_a_connection_whose_abort_chain_was_refused() {
+        exit_after_refused_abort_chains(1);
+    }
+
+    /// As above when the ring refuses the chain `run_shutdown` pushes too:
+    /// its retry keeps the disconnect.
+    #[test]
+    fn worker_exit_resets_a_connection_whose_abort_chain_was_refused_at_exit() {
+        exit_after_refused_abort_chains(2);
+    }
+
+    fn exit_after_refused_abort_chains(refusals: usize) {
+        let mut el = make_test_loop();
+        let conn_index = accept_connection(&mut el);
+        el.driver.ring.force_chain_push_failures(refusals);
+        abort(&mut el, conn_index);
+        assert_eq!(el.driver.pending_close_retries, vec![(conn_index, 0)]);
+        assert!(el.driver.ring.pushed_closes.is_empty());
+
+        el.driver.run_shutdown();
+
+        assert_eq!(el.driver.ring.pushed_closes, vec![(conn_index, true)]);
+        assert_eq!(
+            el.driver.send_queues[conn_index as usize].disconnect,
+            Disconnect::None
+        );
+    }
+
+    /// The ring refuses a connection's lone disconnect. Worker exit then
+    /// closes the connection behind a disconnect too.
+    #[test]
+    fn worker_exit_resets_a_connection_whose_lone_disconnect_was_refused() {
+        let mut el = make_test_loop();
+        let conn_index = accept_connection(&mut el);
+        el.driver.send_queues[conn_index as usize].shutdown_inflight = true;
+        el.driver.ring.force_push_failures(1);
+        abort(&mut el, conn_index);
+        assert!(el.driver.ring.pushed_lone_disconnects.is_empty());
+
+        el.driver.run_shutdown();
+
+        assert_eq!(el.driver.ring.pushed_closes, vec![(conn_index, true)]);
     }
 
     /// Once the `Close` is committed, `abort` does nothing.

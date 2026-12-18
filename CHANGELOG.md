@@ -505,7 +505,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   disconnected (`IORING_OP_CONNECT` to `AF_UNSPEC`) ahead of its `Close`, so
   before Linux 6.13 the zero-copy buffers come back even while other
   connections' requests hold the fixed file. On mio the socket is closed with
-  `SO_LINGER {1, 0}`. The disconnect's completions count under the
+  `SO_LINGER {1, 0}`. The connection is also reset when the worker exits
+  before the `Close` has run, except on the Ringkern backend. The
+  disconnect's completions count under the
   `disconnect` value of the `op` label on `ringline/cqe_by_tag`.
 - io_uring: `ConfigBuilder::sqpoll_cpus(&[u32])` pins worker `i`'s SQPOLL
   thread to logical CPU `cpus[i]` (#834). Entries may repeat, so several SQ
@@ -2278,7 +2280,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   Before, it waited in the worker's capacity queue, delaying bounded sends
   on other connections, until the pool freed room (and the send was then
   refused) or the connection was torn down. A plaintext send in that state
-  still waits; `close()` fails both.
+  still waits; `close()` fails both. The next entry covers a connection with
+  a send between two of its pieces.
+
+- On both backends, when the connection's own task returns while a bounded
+  send in another task is between two of its pieces, that send and every
+  other bounded send waiting on the connection now fail with `BrokenPipe`
+  and the message `write half shut: a split send stopped after N of M
+  bytes`, on plaintext and TLS connections. Before, they waited in the
+  worker's capacity queue until the peer read enough to free room (and were
+  then refused) or the connection was torn down.
 
 - On the portable driver (mio, and the opt-in `ringline_uring_backend` build on
   io_uring), a send error on an established plaintext connection whose read

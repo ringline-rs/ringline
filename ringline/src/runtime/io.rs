@@ -3384,9 +3384,12 @@ impl SendHalf {
     /// `AF_UNSPEC`, which resets it and discards its queued data) ahead of the
     /// `Close`, so the kernel returns the zero-copy buffers of its sends even
     /// while other connections' requests keep the socket from being released.
-    /// On mio the socket is closed with `SO_LINGER {1, 0}`. On io_uring a
-    /// Unix-domain connection is closed with its queued sends dropped; the peer
-    /// reads end of file, or `ECONNRESET` if this end had unread data.
+    /// On mio the socket is closed with `SO_LINGER {1, 0}`. The connection is
+    /// also reset when the worker exits before the `Close` has run, except on
+    /// the Ringkern backend, where worker exit can drop a `Close` not yet
+    /// submitted to the kernel. On io_uring a Unix-domain connection is closed
+    /// with its queued sends dropped; the peer reads end of file, or
+    /// `ECONNRESET` if this end had unread data.
     ///
     /// It also applies to a connection that is already closing, for example
     /// one whose [`close`](Self::close) waits for a peer that stopped
@@ -4944,9 +4947,10 @@ enum BackpressuredState<'a> {
 /// follows the queued pieces, and a bounded send waiting on the connection
 /// and every later send fail with [`BrokenPipe`](io::ErrorKind::BrokenPipe).
 /// A piece that is refused or fails ends the message the same way, and so
-/// does a close made between pieces, by [`SendHalf::close`] or by dropping
-/// the connection's last half: the queued pieces go out, and on TLS no
-/// close_notify follows them, so the peer sees the message truncated.
+/// does a close made between pieces, by [`SendHalf::close`], by dropping the
+/// connection's last half, or by the connection's task returning: the queued
+/// pieces go out, and on TLS no close_notify follows them, so the peer sees
+/// the message truncated.
 ///
 /// The FIN is requested at the drop: at once when every queued piece has
 /// been written to the socket, otherwise behind the last one. A

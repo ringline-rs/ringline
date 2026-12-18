@@ -6704,6 +6704,67 @@ pub(crate) mod tests {
         );
     }
 
+    /// A driver dropped after `abort`'s `Close` was submitted, before the
+    /// backend ran it, still resets the peer: the backend's `drain` honours
+    /// the reset.
+    #[test]
+    fn abort_then_driver_drop_resets_the_peer() {
+        abort_then_drop(false);
+    }
+
+    /// As above with a hangup poll in flight. On `UringBackend` the `Close`
+    /// then waits for the poll's cancellation, so the reset is left to
+    /// `drain`; with nothing in flight `submit` closes at once.
+    #[test]
+    fn abort_with_a_poll_in_flight_then_driver_drop_resets_the_peer() {
+        abort_then_drop(true);
+    }
+
+    fn abort_then_drop(hangup: bool) {
+        use std::io::Read;
+        let config = test_config();
+        let (mut driver, _wake) = test_driver(&config);
+        let (conn_index, mut client) = attach_conn(&mut driver);
+        // Set while the socket is connected: macOS refuses `SO_RCVTIMEO`
+        // with `EINVAL` once the connection is reset.
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("read timeout");
+        if hangup {
+            driver.arm_hangup(conn_index);
+            assert!(driver.backend_conns[conn_index as usize].arm == RecvArm::Hangup);
+            let mut out = Vec::new();
+            driver
+                .backend
+                .wait(&mut out, Some(Duration::ZERO))
+                .expect("submit the poll");
+            assert!(out.is_empty(), "the poll is still armed: {out:?}");
+        }
+        let conn = token(&driver, conn_index);
+        let id = bounded_ids(1)[0];
+        driver
+            .make_ctx()
+            .send_bounded(conn, b"never sent", id)
+            .expect("admitted");
+        assert!(driver.abort(conn_index));
+        driver.finish_close(conn_index);
+        let _ = take_completions(&mut driver);
+        drop(driver);
+
+        let mut buf = [0u8; 64];
+        // A read with `SO_RCVTIMEO` set can return `EINTR`.
+        let read = loop {
+            match client.read(&mut buf) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                r => break r,
+            }
+        };
+        assert!(
+            matches!(&read, Err(e) if e.kind() == io::ErrorKind::ConnectionReset),
+            "expected a reset and no bytes: {read:?}"
+        );
+    }
+
     /// `finish_close` disposes of whatever is still queued, as at a close
     /// deadline that passed: the send fails with `ConnectionAborted`, its
     /// permit comes back, and the peer reads a reset rather than a FIN behind
