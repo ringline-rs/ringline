@@ -4919,9 +4919,10 @@ enum BackpressuredState<'a> {
 /// follows the queued pieces, and a bounded send waiting on the connection
 /// and every later send fail with [`BrokenPipe`](io::ErrorKind::BrokenPipe).
 /// A piece that is refused or fails ends the message the same way, and so
-/// does a close made between pieces, by [`SendHalf::close`] or by dropping
-/// the connection's last half: the queued pieces go out, and on TLS no
-/// close_notify follows them, so the peer sees the message truncated.
+/// does a close made between pieces, by [`SendHalf::close`], by dropping the
+/// connection's last half, or by the connection's task returning: the queued
+/// pieces go out, and on TLS no close_notify follows them, so the peer sees
+/// the message truncated.
 ///
 /// The FIN is requested at the drop: at once when every queued piece has
 /// been written to the socket, otherwise behind the last one. A

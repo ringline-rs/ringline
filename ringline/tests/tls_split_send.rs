@@ -254,11 +254,12 @@ impl AsyncEventHandler for ReturnBetween {
             while !WRITER_WAITING.load(Ordering::SeqCst) {
                 ringline::sleep(Duration::from_millis(1)).await;
             }
-            // Let the pieces fill the socket, so the close cannot finish
-            // and no send completes until the peer reads. After a 300 ms
-            // wait, the portable driver on io_uring was seen to complete
-            // sends about 1 s later. Then return with the writer's next
-            // piece waiting for the pool.
+            // Let the pieces fill the socket, for longer than the send
+            // backstop's 1 s interval (`SEND_BACKSTOP_INTERVAL`). A backstop
+            // resend can take bytes while the peer is not reading, which
+            // frees pool slots and resolves the waiting piece without the
+            // close. Then return with the writer's next piece waiting for
+            // the pool.
             ringline::sleep(Duration::from_millis(1500)).await;
             PENDING_AT_RETURN.store(TASK_RETURNED.lock().unwrap().is_none(), Ordering::SeqCst);
         }
