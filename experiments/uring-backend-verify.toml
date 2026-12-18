@@ -8,7 +8,10 @@
 # `-p ringline --lib -E test(/uring/)`. Each build first prints the backend
 # `bench-server --print-backend` reports.
 #
-# Read `RESULT mode=... rc=...` and the nextest `Summary` line in run.log.
+# The build runs first (`cargo nextest run --no-run`; a failure ends the step),
+# then `sync`, then the tests. Read `SYNC ... seconds=`, `RESULT mode=... rc=...`,
+# the `DISKTEST` lines (the slowest disk tests) and the nextest `Summary` line
+# in run.log.
 #
 #   CTX=$(systemslab context new --name "ringline uring backend" \
 #     --description-file desc.md --output-format short)
@@ -51,7 +54,7 @@ upload = true
 inputs = [
   { artifact = "{patch_artifact}", name = "change.patch", dest = "/home/anvil" },
 ]
-artifacts = ["/home/anvil/run.log", "/home/anvil/suite.out"]
+artifacts = ["/home/anvil/run.log", "/home/anvil/suite.out", "/home/anvil/build.out"]
 payload = '''
 set -o pipefail
 echo 1 > /home/anvil/status
@@ -89,9 +92,26 @@ echo 1 > /home/anvil/status
   git status --short | head -50
   cargo build --locked -q -p ringline-bench --bin bench-server $FEAT || exit 1
   echo "backend=$("$CARGO_TARGET_DIR/debug/bench-server" --print-backend)"
+  # Build everything first, then flush the build's writes, so the tests do not
+  # wait on them (a guest disk flush takes 23-32 s with ~4 GiB unsynced on the
+  # validation host).
+  cargo nextest run --locked --no-run $FEAT {args} > /home/anvil/build.out 2>&1
+  brc=$?
+  if [ $brc -ne 0 ]; then
+    tail -n 60 /home/anvil/build.out
+    echo "RESULT mode={mode} rc=$brc BUILD FAILED"
+    exit 1
+  fi
+  tail -n 3 /home/anvil/build.out
+  t0=$(date +%s.%N)
+  sync
+  t1=$(date +%s.%N)
+  echo "SYNC mode={mode} seconds=$(echo "$t1 - $t0" | bc -l 2>/dev/null || awk "BEGIN{print $t1 - $t0}")"
   cargo nextest run --locked --no-fail-fast $FEAT {args} > /home/anvil/suite.out 2>&1
   rc=$?
   echo "RESULT mode={mode} rc=$rc"
+  # Slowest of the four disk tests named in docs/journal/2026-12-disk-test-stalls.md.
+  grep -E "^ +(PASS|FAIL|SIGABRT|SIGKILL|TIMEOUT|LEAK|FLAKY)[^[]*\\[ *[0-9.]+s\\].*(a_direct_dsync_file_round_trips_and_its_fsync_future_resolves|a_close_with_an_operation_queued_finishes_it_on_the_closed_file|operations_past_max_commands_in_flight_are_refused|an_fsync_on_an_o_direct_file_waits_for_an_earlier_write)" /home/anvil/suite.out | sed -E 's/^ +//' | sort -t[ -k2 -n -r | head -8 | sed 's/^/DISKTEST /'
   grep -E "^ +(FAIL|SIGSEGV|SIGABRT|SIGKILL|TIMEOUT|FLAKY|LEAK)|Summary| tests run:|^ +Starting" /home/anvil/suite.out | head -80
   [ $rc -eq 0 ] && echo 0 > /home/anvil/status
 ) 2>&1 | tee /home/anvil/run.log

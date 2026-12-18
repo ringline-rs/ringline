@@ -5,7 +5,8 @@
   10 cells that left 4 GiB of written data unsynced. In 9 of the 10, a single
   guest device flush took 23-32 s. That the earlier full-suite failures had
   the same cause is inferred: they recorded no stacks or flush counters. No
-  ringline change.
+  ringline change. The validation spec runs `sync` between the build and the
+  tests; in 6 full-suite runs on that host no disk test took more than 1.2 s.
 - **Span:** Dec 2026 · ringline e6312955 · `experiments/disk-stall-dose.{toml,sh}`,
   `experiments/disk-stall-cells.py`, `experiments/disk-stall-history.py`,
   `experiments/disk-stall-history-runs.txt` ·
@@ -160,6 +161,29 @@ on the pool are not ruled out.
 - `d4` took 1.02-4.08 s on host A, slower than dose 0 but far below dose 4,
   so online discard does not explain the 30 s stalls.
 
+### `sync` between the build and the tests
+
+`experiments/uring-backend-verify.toml` builds the tests, runs `sync` and
+prints its duration, then starts the suite. The prediction, written before the
+runs, was that `sync` takes the wait and that none of the four tests exceeds
+10 s; in the earlier runs on host A with debian-13-6.12, the slowest of the
+four exceeded 10 s in 24 of 37. Six full-suite runs (`--workspace`) on host A
+with debian-13-6.12, in context `01a289ca-6a5b-70ec-0db4-7aa8f3832bff`, all
+passed:
+
+| Experiment | Driver | `sync` | Slowest of the four tests |
+|---|---|---|---|
+| `01a289ca-78d2-715c-a356-0a0599b513d4` | portable | 7.8 s | 1.13 s |
+| `01a289ca-798a-71a1-b19f-61c1aabded69` | portable | 13.7 s | 0.07 s |
+| `01a289ca-7a4a-71be-adec-7c9bb82a7291` | portable | 34.5 s | 1.20 s |
+| `01a289ca-792e-7118-f87d-04ed0d319fed` | io_uring | 18.6 s | 0.09 s |
+| `01a289ca-79eb-7113-968c-1604822e8ef8` | io_uring | 18.3 s | 0.42 s |
+| `01a289ca-7ab0-71e4-a139-d0d9ec4728e0` | io_uring | 10.2 s | 0.19 s |
+
+The prediction held in all six. No run without `sync` was made alongside
+them, so the comparison is with the earlier runs, under whatever load host A
+had then.
+
 ## Outcome
 
 The reproduced stalls are guest device flushes on host A that take about
@@ -186,9 +210,9 @@ it was 0 of 49. The two drivers' counts on host A are not resolved from each
 other at these run counts.
 
 The fix belongs in host A's guest storage, which is outside this repository.
-Until then, running `sync` between the build and the tests in validation
-specs should move the wait out of the tests. That is inferred and not
-measured. Raising the tests' 30 s limits might let them pass (the slowest
+Until then, `experiments/uring-backend-verify.toml` runs `sync` between the
+build and the tests, which moved the wait out of the tests in 6 of 6 runs.
+Raising the tests' 30 s limits might let them pass (the slowest
 control was 51 s), but the limits also catch real hangs. This entry does not
 recommend raising them.
 
