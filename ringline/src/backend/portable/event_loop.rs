@@ -999,8 +999,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         // error. A later error, such as that of a send already queued, fails
         // only the sends; the receive error already shut the write half, so
         // later sends fail at once with `EPIPE` (`write_shutdown_refusal`)
-        // instead of each being queued to fail on the socket. No `ShutdownWrite` is submitted; a pending one is
-        // dropped with the queue.
+        // instead of each being queued to fail on the socket. No
+        // `ShutdownWrite` is submitted; a pending one is dropped with the
+        // queue.
         if cs.established && matches!(cs.read, ReadHalf::Error) {
             self.shut_write_after_read_error(conn_index);
             return;
@@ -5135,6 +5136,9 @@ mod tests {
             // On `MioBackend` a TLS send seals into the connection's queue,
             // not the send pool, and waits for nothing.
             let waits = !tls || cfg!(uring_engine_only);
+            // `in_poll` leaves `CURRENT_TASK_ID` at the gate's task, and the
+            // bounded send's failure would wake the gate.
+            CURRENT_TASK_ID.with(|c| c.set(conn_index));
             let mut send = Box::pin(ctx.send_backpressured(b"waiting"));
             let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
             if waits {
