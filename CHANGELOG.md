@@ -973,8 +973,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - An established TLS connection now receives only while a read is parked or
   a forward from it runs, as a plaintext connection does, until the peer's
-  FIN or a reset arrives; from then on it reads to the end with no reader.
-  This holds on both backends; before, mio decrypted whatever arrived. A
+  FIN or a reset arrives; from then on it reads to the end with no reader
+  (a connection held at `forward_hold_cap` does so once the hold is
+  released). This holds on both backends; before, mio decrypted whatever arrived. A
   task parked away from a TLS connection no longer lets its peer fill the
   accumulator to `recv_accumulator_max` and close it with `QuotaExceeded`,
   until the peer's FIN.
@@ -2242,14 +2243,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   and on TLS or mio it sent nothing.
 
 ### Fixed
-
-- On io_uring, a TLS connection held by `forward_hold_cap` (its
-  `forward_recv_buf` sends hold that many send slab entries, which needs
-  `tls_send_zc_threshold`) whose hangup poll fired while no read was parked
-  now receives once the hold is released, so the peer's close_notify and FIN
-  are read and `peer_closed()` turns true. Before, nothing armed that
-  receive at the release, and the end was seen only at the next read or
-  send.
 
 - On io_uring, a bounded TLS send (`send_admitted`, `send_backpressured`,
   `submit_batch_admitted`) waiting for send-pool capacity in another task
