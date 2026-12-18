@@ -58,12 +58,15 @@
 //! - `ReadClosed`: a `POLLRDHUP` poll, which also fires for `POLLERR` and
 //!   `POLLHUP`; it completes with 0.
 //! - `Connect`: `IORING_OP_CONNECT`.
-//! - `ShutdownWrite`: `IORING_OP_SHUTDOWN` with `SHUT_WR`.
-//! - `SockOpt`, `SetSockOpt`: on a stream, `IORING_OP_FIXED_FD_INSTALL`
-//!   makes a process descriptor for the socket, and the backend calls
-//!   `getsockopt(2)` or `setsockopt(2)` on it and closes it when the install
-//!   completes. On a datagram socket, the call on its descriptor at once.
-//!   A `Writable` whose poll reports an error reads `SO_ERROR` the same way.
+//! - `ShutdownWrite`, `SockOpt`, `SetSockOpt`: on a stream,
+//!   `IORING_OP_FIXED_FD_INSTALL` makes a process descriptor for the
+//!   socket, and when the install completes the backend calls `shutdown(2)`
+//!   with `SHUT_WR`, `getsockopt(2)` or `setsockopt(2)` on it and closes it.
+//!   The install completes when it is submitted; `IORING_OP_SHUTDOWN` would
+//!   run on io-wq. If the install fails, `ShutdownWrite` falls back to
+//!   `IORING_OP_SHUTDOWN`. On a datagram socket, `SockOpt` and `SetSockOpt`
+//!   make the call on its descriptor at once. A `Writable` whose poll
+//!   reports an error reads `SO_ERROR` through an install too.
 //! - `RecvFrom`: a `POLLIN` poll, then `recvfrom` or `recvmsg` (for the
 //!   `UDP_GRO` segment size) on the raw descriptor.
 //! - `RecvMsgMulti`, `SendDatagram`, `SendMsgDatagram`: `IORING_OP_RECVMSG`
@@ -88,14 +91,16 @@
 //!   (`ASYNC_CANCEL` with `FD | ALL`), and once their completions have
 //!   arrived removes the descriptor from the file table (and closes the
 //!   process descriptor of one that keeps it). On a stream, a reset first
-//!   disconnects the socket (`IORING_OP_CONNECT` to `AF_UNSPEC`), which
-//!   sends the reset at once. Before Linux 6.13 a removed fixed file is
-//!   released only after every earlier request on any fixed file, so there
-//!   a graceful close first submits `IORING_OP_SHUTDOWN` with `SHUT_RDWR` to
-//!   send the FIN. The removal and the `Close`'s completion follow the
-//!   disconnect's or the shutdown's completion. A reset `Close` while a
-//!   zero-copy send waits for its notification disconnects first, and
-//!   cancels the socket's operations once the disconnect has completed.
+//!   disconnects the socket (`connect` to `AF_UNSPEC`), which sends the
+//!   reset at once. Before Linux 6.13 a removed fixed file is released only
+//!   after every earlier request on any fixed file, so there a graceful
+//!   close first calls `shutdown(SHUT_RDWR)` to send the FIN. Each call
+//!   runs on a descriptor `IORING_OP_FIXED_FD_INSTALL` makes, or, if the
+//!   install fails, as `IORING_OP_CONNECT` or `IORING_OP_SHUTDOWN`; `wait`
+//!   and `poll` submit it before they return. The removal and the `Close`'s
+//!   completion follow the call. A reset `Close` while a zero-copy send
+//!   waits for its notification disconnects first, and cancels the socket's
+//!   operations once the disconnect has completed.
 //!   A file's `Close` cancels nothing: its reads, writes and fsyncs complete
 //!   on the open file first, as on `MioBackend`.
 //!
@@ -327,7 +332,9 @@ enum Kind {
         probing: bool,
     },
     Connect,
-    /// `IORING_OP_SHUTDOWN(SHUT_WR)` of a stream.
+    /// `shutdown(SHUT_WR)` of a stream, on a process descriptor
+    /// `FIXED_FD_INSTALL` makes for the call, or `IORING_OP_SHUTDOWN` when
+    /// the install fails.
     Shutdown,
     /// `getsockopt` (`value` is `None`) or `setsockopt` of a stream, on a
     /// process descriptor `FIXED_FD_INSTALL` makes for the call.
@@ -368,12 +375,15 @@ struct OpEntry {
     finished: bool,
 }
 
-/// A ring operation on a slot's own descriptor, outside any driver
-/// operation, whose completion moves the slot's close on.
+/// A system call on a slot's socket outside any driver operation, whose
+/// completion moves the slot's close on. It runs on a process descriptor
+/// `FIXED_FD_INSTALL` makes for it, which the backend closes at once; when
+/// the install fails, the same call goes on the ring
+/// (`IORING_OP_CONNECT` or `IORING_OP_SHUTDOWN`, `Slot::lead_ring`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Lead {
     None,
-    /// A disconnect for a reset `Close` (or at `drain`), pushed before the
+    /// A disconnect for a reset `Close` (or at `drain`), made before the
     /// slot's operations are cancelled; its completion pushes the cancel.
     Disconnect,
     /// The disconnect of a reset `Close`, or the `shutdown(SHUT_RDWR)` of a
@@ -400,6 +410,8 @@ struct Slot {
     fixed: bool,
     /// A [`Lead`] in flight, counted in `sqes`.
     lead: Lead,
+    /// The lead in flight is its ring operation, not its install.
+    lead_ring: bool,
     /// A disconnect has completed on the socket.
     disconnected: bool,
     /// An `AF_UNIX` stream: receives never poll first (see `start_recv`).
@@ -471,6 +483,10 @@ pub(crate) struct UringBackend {
     /// `IORING_RECVSEND_POLL_FIRST`. Read by `Driver::arm_recv` for
     /// `metrics::recv_direct::POLL_FIRST`.
     last_recv_poll_first: bool,
+    /// A [`Lead`] was pushed while completions were handled; `wait` and
+    /// `poll` submit it before they return, so a close's FIN or reset does
+    /// not wait for the next enter.
+    lead_pushed: bool,
     /// The byte a `Hangup`'s `MSG_PEEK` receive writes. Nothing reads it, so
     /// every peek shares it.
     peek_buf: Box<u8>,
@@ -569,6 +585,7 @@ impl UringBackend {
             backstop: Vec::new(),
             backstop_at: None,
             last_recv_poll_first: false,
+            lead_pushed: false,
             peek_buf: Box::new(0),
             drained: false,
         };
@@ -857,6 +874,7 @@ impl UringBackend {
                 generation: 0,
                 fixed: false,
                 lead: Lead::None,
+                lead_ring: false,
                 disconnected: false,
                 unix: false,
                 recv_drained: false,
@@ -1317,7 +1335,7 @@ impl UringBackend {
             }
             TAG_SLOT => {
                 self.kernel_sqes -= 1;
-                self.on_lead(index as usize, generation);
+                self.on_lead(index as usize, generation, res);
                 return;
             }
             TAG_MAIN | TAG_ROOM | TAG_INSTALL => {}
@@ -1658,6 +1676,31 @@ impl UringBackend {
                 };
                 self.finish(index, r, 0);
             }
+            Kind::Shutdown => match &installed {
+                Some(fd) => {
+                    // SAFETY: `fd` is open.
+                    let r = if unsafe { libc::shutdown(fd.as_raw_fd(), libc::SHUT_WR) } < 0 {
+                        -errno()
+                    } else {
+                        0
+                    };
+                    self.finish(index, r, 0);
+                }
+                // No descriptor (`EMFILE`, say): shut down on the ring.
+                None => {
+                    // SAFETY: names no memory.
+                    unsafe {
+                        self.push_op(
+                            index,
+                            TAG_MAIN,
+                            sqe::Op::Shutdown {
+                                fd: sqe::Fd::Fixed(slot as u32),
+                                how: libc::SHUT_WR,
+                            },
+                        )
+                    };
+                }
+            },
             Kind::Writable { .. } => {
                 let e = match &installed {
                     Some(fd) => socket_error(fd.as_raw_fd()),
@@ -1872,47 +1915,91 @@ impl UringBackend {
         let s = &self.slots[slot];
         if s.kind == FdKind::Stream && s.fd.is_none() {
             let reset = matches!(s.close, Some((_, true)));
-            let op = if reset && !s.disconnected {
-                Some(disconnect_op(slot))
-            } else if !reset && self.close_lead == CloseLead::Shutdown {
-                Some(sqe::Op::Shutdown {
-                    fd: sqe::Fd::Fixed(slot as u32),
-                    how: libc::SHUT_RDWR,
-                })
-            } else {
-                None
-            };
-            if let Some(op) = op {
-                self.push_lead(slot, Lead::Close, op);
+            if (reset && !s.disconnected) || (!reset && self.close_lead == CloseLead::Shutdown) {
+                self.push_lead(slot, Lead::Close, false);
                 return;
             }
         }
         self.finish_close(slot);
     }
 
-    /// Push `op`, `lead` of `slot`, on the slot's fixed file.
-    fn push_lead(&mut self, slot: usize, lead: Lead, op: sqe::Op) {
+    /// What `slot`'s `lead` does: a disconnect, or a `shutdown(SHUT_RDWR)`.
+    fn lead_disconnects(&self, slot: usize, lead: Lead) -> bool {
+        let s = &self.slots[slot];
+        lead == Lead::Disconnect || (matches!(s.close, Some((_, true))) && !s.disconnected)
+    }
+
+    /// Submit the [`Lead`]s pushed while completions were handled, and
+    /// handle what they complete, so a close's FIN or reset goes out in this
+    /// `wait` or `poll`. An install completes when it is submitted; a lead
+    /// that falls back to the ring pushes one more, so this ends.
+    fn submit_leads(&mut self) {
+        while std::mem::take(&mut self.lead_pushed) {
+            self.flush_overflow();
+            if self.ring.submit_and_get_events().is_err() {
+                return;
+            }
+            self.reap();
+        }
+    }
+
+    /// Push `lead` of `slot`: the install of a descriptor for its system
+    /// call, or with `ring` the call itself on the slot's fixed file.
+    fn push_lead(&mut self, slot: usize, lead: Lead, ring: bool) {
+        let op = if !ring {
+            sqe::Op::FixedFdInstall { index: slot as u32 }
+        } else if self.lead_disconnects(slot, lead) {
+            disconnect_op(slot)
+        } else {
+            sqe::Op::Shutdown {
+                fd: sqe::Fd::Fixed(slot as u32),
+                how: libc::SHUT_RDWR,
+            }
+        };
         let s = &mut self.slots[slot];
         debug_assert_eq!(s.lead, Lead::None);
         s.lead = lead;
+        s.lead_ring = ring;
         s.sqes += 1;
         let ud = encode(TAG_SLOT, slot as u32, s.generation);
-        // SAFETY: a disconnect names `DISCONNECT_ADDR`, a static; a shutdown
-        // names no memory.
+        self.lead_pushed = true;
+        // SAFETY: a disconnect names `DISCONNECT_ADDR`, a static; an install
+        // and a shutdown name no memory.
         unsafe { self.push(Sqe::new(op, ud)) };
     }
 
-    /// The completion of `slot`'s [`Lead`].
-    fn on_lead(&mut self, slot: usize, generation: u32) {
+    /// The completion of `slot`'s [`Lead`], with result `res`.
+    fn on_lead(&mut self, slot: usize, generation: u32, res: i32) {
         let Some(s) = self.slots.get_mut(slot) else {
+            debug_assert!(false, "a lead completion for no slot");
             return;
         };
+        // An install's descriptor, closed when this drops.
+        let installed = (!s.lead_ring && res >= 0).then(|| {
+            // SAFETY: `FIXED_FD_INSTALL` returned a new descriptor that
+            // nothing else owns.
+            unsafe { OwnedFd::from_raw_fd(res) }
+        });
         if s.generation & GEN_MASK != generation {
             debug_assert!(false, "a lead completion outlived its slot");
             return;
         }
         let lead = std::mem::replace(&mut s.lead, Lead::None);
+        let was_ring = std::mem::replace(&mut s.lead_ring, false);
         s.sqes -= 1;
+        if !was_ring {
+            let Some(fd) = installed else {
+                // No descriptor (`EMFILE`, say): make the call on the ring.
+                self.push_lead(slot, lead, true);
+                return;
+            };
+            if self.lead_disconnects(slot, lead) {
+                disconnect(fd.as_raw_fd());
+            } else {
+                // SAFETY: `fd` is open.
+                unsafe { libc::shutdown(fd.as_raw_fd(), libc::SHUT_RDWR) };
+            }
+        }
         match lead {
             Lead::Disconnect => {
                 s.disconnected = true;
@@ -1953,6 +2040,7 @@ impl UringBackend {
         s.generation = s.generation.wrapping_add(1);
         s.fixed = false;
         s.lead = Lead::None;
+        s.lead_ring = false;
         s.disconnected = false;
         s.pending_error = None;
         s.recv_drained = false;
@@ -2011,6 +2099,20 @@ fn first_unsent_slice(iov: &[libc::iovec], progress: usize) -> Option<(*const u8
         skip = 0;
     }
     None
+}
+
+/// Reset a TCP connection now: `connect` to `AF_UNSPEC` disconnects it and
+/// sends a reset. A failure (on a Unix-domain socket) is ignored; the close
+/// that follows ends the connection.
+fn disconnect(fd: RawFd) {
+    // SAFETY: `DISCONNECT_ADDR` outlives the call.
+    unsafe {
+        libc::connect(
+            fd,
+            &raw const DISCONNECT_ADDR,
+            std::mem::size_of::<libc::sockaddr>() as libc::socklen_t,
+        );
+    }
 }
 
 /// Whether `fd` is an `AF_UNIX` socket.
@@ -2094,6 +2196,7 @@ impl CompletionBackend for UringBackend {
                         generation: 0,
                         fixed: false,
                         lead: Lead::None,
+                        lead_ring: false,
                         disconnected: false,
                         unix: false,
                         recv_drained: false,
@@ -2137,6 +2240,7 @@ impl CompletionBackend for UringBackend {
         s.kind = kind;
         s.fixed = fixed;
         s.lead = Lead::None;
+        s.lead_ring = false;
         s.disconnected = false;
         s.unix = unix;
         s.recv_drained = false;
@@ -2332,7 +2436,7 @@ impl CompletionBackend for UringBackend {
                     // The cancel follows the disconnect's completion
                     // (`on_lead`), so it cannot end the disconnect.
                     if stream && reset && self.has_zc_send(slot) {
-                        self.push_lead(slot, Lead::Disconnect, disconnect_op(slot));
+                        self.push_lead(slot, Lead::Disconnect, false);
                         return Ok(());
                     }
                     // SAFETY: names no memory.
@@ -2425,18 +2529,10 @@ impl CompletionBackend for UringBackend {
                 self.arm_room(index, false);
             }
             Op::ShutdownWrite { .. } if stream => {
+                // `shutdown(2)` on a descriptor installed for the call
+                // (`on_install`): `IORING_OP_SHUTDOWN` runs on io-wq.
                 let index = self.new_op(user_data, slot, Kind::Shutdown);
-                // SAFETY: names no memory.
-                unsafe {
-                    self.push_op(
-                        index,
-                        TAG_MAIN,
-                        sqe::Op::Shutdown {
-                            fd,
-                            how: libc::SHUT_WR,
-                        },
-                    )
-                };
+                self.push_install(index);
             }
             Op::Connect { addr, addr_len, .. } if stream => {
                 let index = self.new_op(user_data, slot, Kind::Connect);
@@ -2716,6 +2812,8 @@ impl CompletionBackend for UringBackend {
         debug_assert!(!self.drained, "wait after drain (contract 8)");
         self.flush_overflow();
         self.run_backstop();
+        // This enter submits every lead pushed so far.
+        self.lead_pushed = false;
         let r = if !self.ready.is_empty() {
             self.ring.submit_and_get_events()
         } else {
@@ -2727,6 +2825,7 @@ impl CompletionBackend for UringBackend {
         };
         self.reap();
         self.run_backstop();
+        self.submit_leads();
         self.collect(out);
         r
     }
@@ -2734,9 +2833,11 @@ impl CompletionBackend for UringBackend {
     fn poll(&mut self, out: &mut Vec<Completion>) -> io::Result<()> {
         debug_assert!(!self.drained, "poll after drain (contract 8)");
         self.flush_overflow();
+        self.lead_pushed = false;
         let r = self.ring.submit_and_get_events();
         self.reap();
         self.run_backstop();
+        self.submit_leads();
         self.collect(out);
         r
     }
@@ -2786,7 +2887,7 @@ impl CompletionBackend for UringBackend {
             // here, as `try_close` would; the cancel follows the disconnect's
             // completion (`on_lead`).
             if s.kind == FdKind::Stream && !s.disconnected && matches!(s.close, Some((_, true))) {
-                self.push_lead(slot, Lead::Disconnect, disconnect_op(slot));
+                self.push_lead(slot, Lead::Disconnect, false);
                 continue;
             }
             if self.slots[slot].sqes > 0 {
@@ -2863,7 +2964,7 @@ impl CompletionBackend for UringBackend {
                         if !self.slots[slot].disconnected {
                             // Discard the queued bytes so the notifications
                             // land; the cancel follows (`on_lead`).
-                            self.push_lead(slot, Lead::Disconnect, disconnect_op(slot));
+                            self.push_lead(slot, Lead::Disconnect, false);
                             pushed_cancel = true;
                             continue;
                         }
