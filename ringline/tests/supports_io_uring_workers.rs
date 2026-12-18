@@ -1,8 +1,8 @@
 //! `ringline::supports(Capability::IoUringWorkers)` must describe the build it runs
 //! in: true on the io_uring driver and on the portable driver on io_uring
 //! (`--cfg ringline_uring_backend`), false on mio (including `force-mio` on
-//! Linux). When it is true, a launch that succeeded means the process may set
-//! up an io_uring ring of its own, which this test does.
+//! Linux). When it is true, a process can set up an io_uring ring of its own
+//! after a launch, which this test does.
 
 use ringline::{Backend, Capability};
 

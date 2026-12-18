@@ -431,21 +431,21 @@ pub enum Capability {
     /// (`--cfg ringline_uring_backend`). Launch refuses a running kernel older
     /// than Linux 6.8, and a kernel setting or seccomp profile that refuses
     /// `io_uring_setup(2)`, with [`Error::RingSetup`], and returns `Ok` only
-    /// after every worker has set up its ring. So once a launch has returned
-    /// `Ok`, the process may set up io_uring rings of its own alongside the
-    /// workers' rings, for example a thread that submits its own file writes.
+    /// after every worker has set up its ring. After a launch has returned
+    /// `Ok`, a thread with the privileges and seccomp filters the workers had
+    /// at launch can set up io_uring rings of its own, for example to submit
+    /// its own file writes. The kernel checks each setup, so one made after
+    /// the process drops privileges or installs a filter can be refused.
     ///
-    /// On a kernel that charges rings to `RLIMIT_MEMLOCK`, such a ring is
-    /// charged as well, unless the process holds `CAP_IPC_LOCK`, and the
-    /// kernel compares the limit with everything the user has charged in any
-    /// process. When launch checks or raises the limit it counts only what
-    /// ringline itself charges ([`ConfigBuilder::cq_entries`] says how), not a
-    /// ring of the caller's, so that ring's setup fails with `ENOMEM` when the
-    /// limit has no room left for it.
+    /// On a kernel that charges rings to `RLIMIT_MEMLOCK`
+    /// ([`ConfigBuilder::cq_entries`] lists the versions), such a ring is
+    /// charged too, unless the process holds `CAP_IPC_LOCK` in the initial
+    /// user namespace. Launch does not count it when it checks or raises the
+    /// limit, so its setup fails with `ENOMEM` when the limit has no room left
+    /// for it.
     ///
-    /// The value is fixed when the crate is built and computing it sets up no
-    /// ring: before a launch, true does not say that the running kernel
-    /// permits io_uring.
+    /// Before a launch, true does not say that the running kernel permits
+    /// io_uring.
     ///
     /// When false, the workers use no io_uring ring: the portable driver on
     /// `MioBackend` (including `force-mio` builds on Linux) and on the
