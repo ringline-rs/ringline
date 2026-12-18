@@ -356,7 +356,7 @@ pub struct Config {
     /// Log per-worker event-loop diagnostics at shutdown, at `info`: the
     /// iteration mix (`[ringline diag]`) and wait/work stall buckets
     /// (`[ringline stall]`). The stall buckets cost ~4 clock reads per
-    /// iteration while enabled. io_uring backend only. Default: false.
+    /// iteration while enabled. Both backends. Default: false.
     pub(crate) loop_diag: bool,
     /// Maximum number of standalone async tasks (not bound to connections)
     /// per worker. Used with [`spawn()`](crate::spawn).

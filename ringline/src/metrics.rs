@@ -489,7 +489,8 @@ pub mod udp {
     /// the receive buffer, which this counter does not see.
     pub const DATAGRAMS_DROPPED: usize = 3;
     /// Receive errors that delayed the socket's next receive by
-    /// `UDP_RECV_RETRY` (io_uring only): an errno that is not a one-shot
+    /// `UDP_RECV_RETRY` (io_uring, and the portable driver on io_uring in a
+    /// `ringline_uring_backend` build): an errno that is not a one-shot
     /// ICMP error, or an end that follows `MAX_DRAIN_ERRORS` ends in a row.
     pub const RECV_DELAYED: usize = 4;
 }
