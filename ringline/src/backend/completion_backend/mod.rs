@@ -943,6 +943,10 @@ pub(crate) trait CompletionBackend: Sized {
     /// `wait` instead. A backend that cannot tell a wake from any other
     /// return of `wait` (`RingkernBackend`) keeps the default, `true`, so
     /// `on_notify` runs on every loop iteration there.
+    #[cfg_attr(
+        has_io_uring,
+        allow(dead_code, reason = "called only by the portable driver")
+    )]
     fn take_woken(&mut self) -> bool {
         true
     }
