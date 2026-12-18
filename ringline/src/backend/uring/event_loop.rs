@@ -1230,7 +1230,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         };
         self.driver.direct_recv_free.push(slot as u32);
         let conn_index = entry.conn_index;
-        // A connection closing after a failed send still takes the bytes of
+        // A connection reading its socket after a failed send takes the bytes of
         // the receives that read its socket (`abort_connection`).
         let draining = self.driver.abort_drain_pending(conn_index);
         let live = self.driver.connections.get(conn_index).is_some_and(|c| {
@@ -1637,7 +1637,13 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             return;
         }
         cs.hangup_poll_armed = false;
-        if result < 0 || !matches!(cs.lifecycle, Lifecycle::Open) || cs.recv_finished() {
+        // A connection reading its socket after a failed send
+        // (`abort_draining`) learns the end from those receives.
+        if result < 0
+            || !matches!(cs.lifecycle, Lifecycle::Open)
+            || cs.recv_finished()
+            || cs.abort_draining
+        {
             return;
         }
         if !cs.recv_direct {
@@ -1707,6 +1713,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         cs.hangup_peek_armed = false;
         if !matches!(cs.lifecycle, Lifecycle::Open)
             || cs.recv_finished()
+            || cs.abort_draining
             || result == -libc::ECANCELED
         {
             return;
@@ -1818,6 +1825,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             if cs.generation != generation
                 || !matches!(cs.lifecycle, Lifecycle::Open)
                 || cs.recv_finished()
+                || cs.abort_draining
                 || cs.hangup_poll_armed
                 || cs.hangup_peek_armed
             {
@@ -1842,7 +1850,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             if cs.generation != generation || !cs.hangup_poll_retry {
                 return false;
             }
-            if !matches!(cs.lifecycle, Lifecycle::Open) || cs.recv_finished() {
+            if !matches!(cs.lifecycle, Lifecycle::Open) || cs.recv_finished() || cs.abort_draining {
                 if let Some(cs) = self.driver.connections.get_mut(conn_index) {
                     cs.hangup_poll_retry = false;
                 }
@@ -3160,14 +3168,18 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     ///
     /// For a plaintext connection whose read half is open, the socket is
     /// read first: a receive arms only when a read parks, so bytes the peer
-    /// sent before it reset may still be queued there. The connection moves
-    /// to `Closing` now, so later sends fail, and `begin_abort_drain`
+    /// sent before it reset may still be queued there. The write half shuts
+    /// now, so later sends fail with `EPIPE`, and `begin_abort_drain`
     /// cancels the receive in flight or arms a `MSG_DONTWAIT` one; more
     /// `MSG_DONTWAIT` receives follow while they return bytes, up to
     /// `ABORT_DRAIN_BUDGET` bytes in all. The read half
-    /// ends with `err` when the reading ends (`finish_abort_drain`), and the
+    /// ends with `err` when the reading ends (`finish_abort_drain`), and a
     /// Close waits for that. The read half ends at once if no receive can be
-    /// cancelled or armed.
+    /// cancelled or armed. The connection then closes unless it holds bytes
+    /// no task has read (`keeps_unread_bytes`): it stays open for its task
+    /// to read them and then `err`, and closes when the task drops it. The
+    /// same holds for a connection whose read half ended with the peer's FIN,
+    /// whose reader gets the bytes and then `0`.
     ///
     /// An established connection whose read half already ended with an
     /// error and that is not closing (a TLS receive error behind unread
@@ -3177,7 +3189,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         let Some(cs) = self.driver.connections.get(conn_index) else {
             return;
         };
-        if cs.close_requested() {
+        // A connection already reading its socket after a failed send keeps
+        // that send's error: the first one is the reader's.
+        if cs.close_requested() || cs.abort_draining {
             return;
         }
         // The read half already ended with a receive error behind plaintext
@@ -3211,12 +3225,8 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         // not this error.
         if cs.established
             && matches!(cs.read, ReadHalf::Eof { .. })
-            && self
-                .driver
-                .tls_table
-                .as_ref()
-                .is_some_and(|t| t.has(conn_index))
             && self.driver.recv_buffered(conn_index) > 0
+            && !cs.direct_forwarding
         {
             if let Some(cs) = self.driver.connections.get_mut(conn_index) {
                 cs.write = crate::connection::WriteHalf::Shutdown;
@@ -3242,6 +3252,14 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             return;
         }
         let generation = cs.generation;
+        // A hangup peek that took the socket's error behind bytes no task
+        // had read kept it in `hangup_error`; it came first, so the reader
+        // gets it rather than the send's error.
+        let err = if cs.hangup_error != 0 {
+            io::Error::from_raw_os_error(cs.hangup_error)
+        } else {
+            err
+        };
         // With no receive in flight, `begin_abort_drain` arms a
         // `MSG_DONTWAIT` one.
         let dontwait_armed = !cs.recv_direct_armed;
@@ -3253,23 +3271,64 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                     dontwait_armed,
                     remaining: crate::backend::uring::driver::ABORT_DRAIN_BUDGET,
                 });
+            // The write half shuts now, so later sends fail at once with
+            // `EPIPE`; whether the connection closes is decided when the
+            // reading ends (`finish_abort_drain`).
             if let Some(cs) = self.driver.connections.get_mut(conn_index) {
                 cs.abort_draining = true;
+                cs.write = crate::connection::WriteHalf::Shutdown;
             }
-            self.driver.close_connection(conn_index);
+            self.wake_writable_on_write_shutdown(conn_index);
             return;
         }
+        let keep_open = self.keeps_unread_bytes(conn_index);
         if let Some(cs) = self.driver.connections.get_mut(conn_index) {
             cs.read = ReadHalf::Error;
+            if keep_open {
+                cs.write = crate::connection::WriteHalf::Shutdown;
+            }
         }
         self.executor.fail_recv(conn_index, generation, err);
-        self.driver.close_connection(conn_index);
+        if keep_open {
+            self.wake_writable_on_write_shutdown(conn_index);
+        } else {
+            self.driver.close_connection(conn_index);
+        }
     }
 
-    /// End the read half of a connection that read its socket before the
-    /// close a failed send requested: record the send's error for the
-    /// reader, which sees the bytes the receives attached first, and let the
-    /// Close go ahead.
+    /// Whether an established plaintext connection whose read half is
+    /// ending with a send's error holds received bytes no task has read, and
+    /// no forward takes them. Such a connection stays open with its write
+    /// half shut, so its task reads the bytes and then the error, and it
+    /// closes when the task drops it.
+    fn keeps_unread_bytes(&self, conn_index: u32) -> bool {
+        self.driver
+            .connections
+            .get(conn_index)
+            .is_some_and(|c| c.established && !c.direct_forwarding)
+            && !self
+                .driver
+                .tls_table
+                .as_ref()
+                .is_some_and(|t| t.has(conn_index))
+            && self.driver.recv_buffered(conn_index) > 0
+    }
+
+    /// Wake a `writable` future on `conn_index` whose write half a failed
+    /// send shut without closing the connection, so it resolves with `EPIPE`
+    /// as the close path wakes it (`wake_writable_on_close`).
+    fn wake_writable_on_write_shutdown(&mut self, conn_index: u32) {
+        let state = &mut self.driver.send_queues[conn_index as usize];
+        if let Some(task) = state.writable_task.take() {
+            state.writable_blocked = false;
+            self.executor.wake_task(task);
+        }
+    }
+
+    /// End the read half of a connection that read its socket after a send
+    /// failed: record the send's error for the reader, which sees the bytes
+    /// the receives attached first, and close the connection unless it holds
+    /// bytes no task has read (`keeps_unread_bytes`).
     fn finish_abort_drain(&mut self, conn_index: u32) {
         let Some(cs) = self.driver.connections.get_mut(conn_index) else {
             return;
@@ -3283,11 +3342,17 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 false,
                 "a draining connection without its abort_drains entry"
             );
+            self.driver.close_connection(conn_index);
             self.driver.defer_finalize_close(conn_index);
             return;
         };
         let (generation, err) = (drain.generation, drain.err);
+        let keep_open = self.keeps_unread_bytes(conn_index);
         self.executor.fail_recv(conn_index, generation, err);
+        if !keep_open {
+            self.driver.close_connection(conn_index);
+        }
+        // A close the task requested during the reading waited for it.
         self.driver.defer_finalize_close(conn_index);
     }
 
@@ -5655,9 +5720,8 @@ mod tests {
     }
 
     /// The same for a connection that is closing. `recv_finished` is true
-    /// for a closing connection, so `abort_draining` (a close after a failed
-    /// send, which still reads) leaves the lifecycle check as the only one
-    /// that skips it.
+    /// for a closing connection, but not for one that still reads its socket
+    /// after a failed send (`abort_draining`), with or without a close.
     #[test]
     fn a_deferred_hangup_rearm_skips_a_closing_connection() {
         let mut el = make_test_loop();
@@ -5666,7 +5730,7 @@ mod tests {
         let cs = el.driver.connections.get_mut(conn_index).unwrap();
         cs.lifecycle = Lifecycle::Closing;
         cs.abort_draining = true;
-        assert!(!cs.recv_finished(), "only the lifecycle check applies");
+        assert!(!cs.recv_finished(), "the draining connection reads on");
 
         el.rearm_deferred_hangups_if_due();
         assert!(el.driver.hangup_rearm_at.is_none(), "the re-arm ran");
@@ -5677,6 +5741,31 @@ mod tests {
                 .unwrap()
                 .hangup_poll_armed,
             "a poll was armed on a closing connection"
+        );
+    }
+
+    /// A deferred hangup re-arm skips an open connection reading its socket
+    /// after a failed send: the drain's receives see the end.
+    #[test]
+    fn a_deferred_hangup_rearm_skips_an_abort_draining_connection() {
+        let mut el = make_test_loop();
+        let conn_index = accept_connection(&mut el);
+        defer_hangup_rearm(&mut el, conn_index);
+        el.driver
+            .connections
+            .get_mut(conn_index)
+            .unwrap()
+            .abort_draining = true;
+
+        el.rearm_deferred_hangups_if_due();
+        assert!(el.driver.hangup_rearm_at.is_none(), "the re-arm ran");
+        assert!(
+            !el.driver
+                .connections
+                .get(conn_index)
+                .unwrap()
+                .hangup_poll_armed,
+            "a poll was armed during the drain"
         );
     }
 
@@ -11999,7 +12088,8 @@ mod tests {
             !el.driver.send_copy_pool.in_use(slot),
             "pool slot not released after TLS send error"
         );
-        // Connection should be closing.
+        // Connection should be closing once the socket is read.
+        finish_abort_drain_empty(&mut el, conn_index);
         let conn = el.driver.connections.get(conn_index);
         assert!(
             conn.is_none() || conn.unwrap().close_requested(),
@@ -12066,6 +12156,7 @@ mod tests {
             !el.driver.send_copy_pool.in_use(slot),
             "the slot is released"
         );
+        finish_abort_drain_empty(&mut el, conn_index);
         let conn = el.driver.connections.get(conn_index);
         assert!(
             conn.is_none() || conn.unwrap().close_requested(),
@@ -12096,6 +12187,16 @@ mod tests {
             after - before,
             data.len()
         );
+    }
+
+    /// End the reading a failed send started on `conn_index`, if one runs,
+    /// with an empty socket (`-EAGAIN`): with nothing read, the connection
+    /// closes.
+    fn finish_abort_drain_empty(el: &mut AsyncEventLoop<NoopHandler>, conn_index: u32) {
+        if el.driver.abort_drain_pending(conn_index) {
+            let (ud, _buf) = abort_drain_receive(el, conn_index);
+            el.test_dispatch_cqe(ud.raw(), -libc::EAGAIN, 0);
+        }
     }
 
     /// The `MSG_DONTWAIT` receive a failed send armed to read the socket
@@ -12284,12 +12385,17 @@ mod tests {
         assert_send_error_aborted(&mut el, conn_index, generation, libc::ECONNRESET);
     }
 
-    /// A failed send's connection is closing, so later sends fail, but its
-    /// read half stays open, no error is recorded and the Close waits until
-    /// the receive that reads the socket completes.
+    /// A failed send's connection has its write half shut, so later sends
+    /// fail, but its read half stays open, no error is recorded and no close
+    /// is requested until the receive that reads the socket completes.
     fn assert_abort_draining(el: &mut AsyncEventLoop<NoopHandler>, conn_index: u32) {
         let cs = el.driver.connections.get(conn_index).unwrap();
-        assert!(cs.close_requested(), "later sends fail");
+        assert_eq!(
+            cs.write,
+            crate::connection::WriteHalf::Shutdown,
+            "later sends fail"
+        );
+        assert!(!cs.close_requested(), "the close waits for the reading");
         assert_eq!(
             cs.read,
             ReadHalf::Open,
@@ -12355,10 +12461,12 @@ mod tests {
             .take_recv_error(conn_index, generation)
             .expect("the reader is handed the send's error");
         assert_eq!(err.raw_os_error(), Some(libc::ECONNRESET));
+        let cs = el.driver.connections.get(conn_index).unwrap();
         assert!(
-            el.driver.pending_finalize_closes.contains(&conn_index),
-            "the Close goes ahead"
+            !cs.close_requested(),
+            "the connection stays open while the bytes are unread"
         );
+        assert_eq!(cs.write, crate::connection::WriteHalf::Shutdown);
     }
 
     /// A receive that returns bytes is followed by another, with or without
@@ -12459,6 +12567,14 @@ mod tests {
             .take_recv_error(conn_index, generation)
             .expect("the reader is handed the send's error");
         assert_eq!(err.raw_os_error(), Some(libc::EPIPE));
+        assert!(
+            el.driver
+                .connections
+                .get(conn_index)
+                .unwrap()
+                .close_requested(),
+            "with nothing read, the connection closes"
+        );
     }
 
     /// A peer that is still sending fills every receive; the reading ends
@@ -12511,7 +12627,14 @@ mod tests {
             .take_recv_error(conn_index, generation)
             .expect("the reader is handed the send's error");
         assert_eq!(err.raw_os_error(), Some(libc::EPIPE));
-        assert!(el.driver.pending_finalize_closes.contains(&conn_index));
+        assert!(
+            !el.driver
+                .connections
+                .get(conn_index)
+                .unwrap()
+                .close_requested(),
+            "the connection stays open while the bytes are unread"
+        );
     }
 
     /// An abort during the reading ends it: the Close is committed, so a
@@ -13948,6 +14071,7 @@ mod tests {
                 .kind(),
             io::ErrorKind::WriteZero
         );
+        finish_abort_drain_empty(&mut el, conn_index);
         let conn = el.driver.connections.get(conn_index);
         assert!(
             conn.is_none_or(|c| c.close_requested()),
@@ -14309,6 +14433,7 @@ mod tests {
         el.inject_and_dispatch(ud.raw(), -104);
 
         assert!(!el.driver.send_copy_pool.in_use(slot));
+        finish_abort_drain_empty(&mut el, conn_index);
         let conn = el.driver.connections.get(conn_index);
         assert!(conn.is_none() || conn.unwrap().close_requested());
     }
@@ -18754,6 +18879,7 @@ mod tests {
             "TLS chunks coalesced"
         );
         el.test_dispatch_cqe(ud.raw(), -104, 0);
+        finish_abort_drain_empty(&mut el, conn_index);
         let conn = el.driver.connections.get(conn_index);
         assert!(
             conn.is_none() || conn.unwrap().close_requested(),

@@ -3018,16 +3018,14 @@ impl Driver {
         }
     }
 
-    /// Whether `conn_index` is reading its socket before the close a failed
-    /// send requested (`abort_drains`, `ConnectionState::abort_draining`).
+    /// Whether `conn_index` is reading its socket after a send failed (`abort_drains`, `ConnectionState::abort_draining`).
     pub(crate) fn abort_drain_pending(&self, conn_index: u32) -> bool {
         self.connections
             .get(conn_index)
             .is_some_and(|cs| cs.abort_draining)
     }
 
-    /// Start or continue reading `conn_index`'s socket before the close a
-    /// failed send requested. A receive or hangup in flight, which may be
+    /// Start or continue reading `conn_index`'s socket after a send failed. A receive or hangup in flight, which may be
     /// waiting for bytes that never come, is cancelled; its completion
     /// returns whatever it read or triggers a non-blocking receive. With
     /// nothing in flight, an [`Op::RecvDontWait`] into the accumulator

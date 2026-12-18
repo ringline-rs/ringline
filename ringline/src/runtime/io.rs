@@ -1641,6 +1641,7 @@ impl ConnCtx {
                         && !cs.close_requested()
                         && cs.read != crate::connection::ReadHalf::Error
                         && !cs.failed_after_eof
+                        && !cs.abort_draining
                 })
                 .unwrap_or(false)
         })
@@ -2777,15 +2778,23 @@ impl Connection {
     /// [`peer_closed`](Self::peer_closed) reports the end. A reset or a
     /// socket error seen while the read half is open makes this return
     /// `false` once the runtime has seen it, whether or not a read is parked.
-    /// On a plaintext connection the runtime closes the connection then. On a
-    /// TLS connection whose plaintext no task has read, it ends the read half
-    /// with the error and leaves the connection open, so the task reads that
-    /// plaintext and then the error; a send that fails on that connection
-    /// shuts the write half, and later sends fail at once with `EPIPE`
-    /// (`BrokenPipe`). The connection closes when the task drops it. So
-    /// `false` does not mean nothing is left to read: a task that wants that
-    /// plaintext reads until the read resolves `0` (`with_data`,
-    /// `with_bytes`) or the error (`with_data_result`).
+    /// On a connection holding received bytes no task has read, the runtime
+    /// ends the read half with the error and leaves the connection open, so
+    /// the task reads those bytes and then the error; a send that fails on
+    /// that connection shuts the write half, and later sends fail at once
+    /// with `EPIPE` (`BrokenPipe`). The connection closes when the task drops
+    /// it. A connection with nothing left unread closes then. So `false` does
+    /// not mean nothing is left to read: a task that wants those bytes reads
+    /// until the read resolves `0` (`with_data`, `with_bytes`) or the error
+    /// (`with_data_result`).
+    ///
+    /// A send that fails on a plaintext connection whose read half is open
+    /// first reads what the peer left in the socket, without waiting. This
+    /// returns `false` from the failure on, the write half is shut, and the
+    /// bytes read join the unread ones above. On io_uring a reset that a
+    /// plaintext connection's hangup poll finds behind bytes no task has read
+    /// is recorded when a read or a send reaches it, so until then this
+    /// returns `true`.
     ///
     /// The runtime sees a reset on io_uring through the `POLLRDHUP` poll
     /// every plaintext or TLS connection arms. On mio it sees it through the
@@ -2800,12 +2809,11 @@ impl Connection {
     /// and the TLS records still in the socket are never decrypted.
     /// After the runtime has read the peer's end (its FIN, or a
     /// close_notify), it arms no receive for the socket; a reset that arrives
-    /// then is reported by the next send. On a plaintext connection, or a TLS
-    /// connection with no plaintext left unread, that send closes the
-    /// connection. On a TLS connection with plaintext no task has read, it
-    /// shuts the write half as above and this returns `false`; the
-    /// connection stays open, and the task reads the plaintext and then `0`,
-    /// the end it had before the reset.
+    /// then is reported by the next send. On a connection with nothing left
+    /// unread, that send closes the connection. On one with received bytes
+    /// no task has read, it shuts the write half as above and this returns
+    /// `false`; the connection stays open, and the task reads the bytes and
+    /// then `0`, the end it had before the reset.
     ///
     /// A client deciding whether to reuse a connection checks both:
     /// `is_alive() && !peer_closed()`.
@@ -3747,7 +3755,12 @@ fn writable_refusal(
     if state.aborted {
         return Some(crate::handler::aborted_error());
     }
-    if state.close_submitted || !matches!(conn.lifecycle, crate::connection::Lifecycle::Open) {
+    // A connection reading its socket after a failed send (`abort_draining`)
+    // fails a gate with that send's error, as a closing one does.
+    if state.close_submitted
+        || !matches!(conn.lifecycle, crate::connection::Lifecycle::Open)
+        || conn.abort_draining
+    {
         return Some(
             recorded_error(driver, executor, conn_index, generation).unwrap_or_else(|| {
                 io::Error::new(io::ErrorKind::NotConnected, "connection closing")
@@ -3763,7 +3776,7 @@ fn writable_refusal(
 /// The error the connection recorded for its reader, copied and left in
 /// place: on io_uring the error a hangup peek took from the socket, on both
 /// backends the failed send's error while the connection reads its socket
-/// before closing (`Driver::abort_drains`), and on both backends the receive
+/// after the send failed (`Driver::abort_drains`), and on both backends the receive
 /// error `fail_recv` stored for this generation, which outlives the slot's
 /// release (`Executor::recv_errors`).
 fn recorded_error(

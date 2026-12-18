@@ -974,11 +974,22 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// error and that is not closing (a receive error behind unread buffered
     /// bytes, plaintext or TLS) stays open: `err` is not reported to the
     /// reader and the task closes the connection.
+    ///
+    /// A plaintext connection whose read half is open is read first
+    /// (`begin_abort_drain`), with its write half shut so later sends fail
+    /// with `EPIPE`. When the reading ends (`finish_abort_drain`), or at once
+    /// if it cannot start, the read half ends with `err`, and the connection
+    /// closes unless it holds bytes no task has read
+    /// (`keeps_unread_bytes`): then it stays open for its task to read them
+    /// and then `err`. The same holds for a connection whose read half ended
+    /// with the peer's FIN, whose reader gets the bytes and then `0`.
     fn abort_connection(&mut self, conn_index: u32, err: io::Error) {
         let Some(cs) = self.driver.connections.get_mut(conn_index) else {
             return;
         };
-        if cs.close_requested() {
+        // A connection already reading its socket after a failed send keeps
+        // that send's error: the first one is the reader's.
+        if cs.close_requested() || cs.abort_draining {
             self.wake_writable(conn_index);
             return;
         }
@@ -1015,12 +1026,13 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         // plaintext and then the end it already had (`0`), not this error.
         if cs.established
             && matches!(cs.read, ReadHalf::Eof { .. })
-            && self
-                .driver
-                .tls_table
-                .as_ref()
-                .is_some_and(|t| t.has(conn_index))
             && self.driver.recv_buffered(conn_index) > 0
+            && (self.driver.forward_conn[conn_index as usize].is_none()
+                || self
+                    .driver
+                    .tls_table
+                    .as_ref()
+                    .is_some_and(|t| t.has(conn_index)))
         {
             if let Some(cs) = self.driver.connections.get_mut(conn_index) {
                 cs.write = crate::connection::WriteHalf::Shutdown;
@@ -1071,25 +1083,53 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 dontwait_armed,
                 remaining: crate::backend::portable::driver::ABORT_DRAIN_BUDGET,
             });
+            // The write half shuts now, so later sends fail at once with
+            // `EPIPE`; whether the connection closes is decided when the
+            // reading ends (`finish_abort_drain`).
             if let Some(cs) = self.driver.connections.get_mut(conn_index) {
                 cs.abort_draining = true;
+                cs.write = crate::connection::WriteHalf::Shutdown;
             }
-            self.driver.close_connection(conn_index);
             self.wake_writable(conn_index);
             return;
         }
+        let keep_open = self.keeps_unread_bytes(conn_index);
         if let Some(cs) = self.driver.connections.get_mut(conn_index) {
             cs.read = ReadHalf::Error;
+            if keep_open {
+                cs.write = crate::connection::WriteHalf::Shutdown;
+            }
         }
         self.executor.fail_recv(conn_index, generation, err);
-        self.driver.close_connection(conn_index);
+        if !keep_open {
+            self.driver.close_connection(conn_index);
+        }
         self.wake_writable(conn_index);
     }
 
-    /// End the read half of a connection that read its socket before the
-    /// close a failed send requested: record the send's error for the
-    /// reader, which sees the bytes the receives attached first, and let the
-    /// close go ahead in the next close drain.
+    /// Whether an established plaintext connection whose read half is
+    /// ending with a send's error holds received bytes no task has read, and
+    /// no forward takes them. Such a connection stays open with its write
+    /// half shut, so its task reads the bytes and then the error, and it
+    /// closes when the task drops it.
+    fn keeps_unread_bytes(&self, conn_index: u32) -> bool {
+        self.driver
+            .connections
+            .get(conn_index)
+            .is_some_and(|c| c.established)
+            && !self
+                .driver
+                .tls_table
+                .as_ref()
+                .is_some_and(|t| t.has(conn_index))
+            && self.driver.forward_conn[conn_index as usize].is_none()
+            && self.driver.recv_buffered(conn_index) > 0
+    }
+
+    /// End the read half of a connection that read its socket after a send
+    /// failed: record the send's error for the reader, which sees the bytes
+    /// the receives attached first, and close the connection unless it holds
+    /// bytes no task has read (`keeps_unread_bytes`).
     fn finish_abort_drain(&mut self, conn_index: u32) {
         let Some(cs) = self.driver.connections.get_mut(conn_index) else {
             return;
@@ -1103,9 +1143,11 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 false,
                 "a draining connection without its abort_drains entry"
             );
+            self.driver.close_connection(conn_index);
             return;
         };
         let (generation, err) = (drain.generation, drain.err);
+        let keep_open = self.keeps_unread_bytes(conn_index);
         // A forward from this connection owns the bytes the drain read: they
         // go to the sink first. If they complete its length it settles with
         // the count; otherwise it settles with the error recorded below. If
@@ -1118,6 +1160,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             self.executor.wake_recv(conn_index);
         }
         self.executor.fail_recv(conn_index, generation, err);
+        if !keep_open {
+            self.driver.close_connection(conn_index);
+        }
     }
 
     /// Release the connections that `forward_recv_over_cap` no longer holds.
@@ -1770,7 +1815,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         };
         self.driver.recv_slots_free.push(slot);
         let idx = conn_index as usize;
-        // A connection closing after a failed send still takes the bytes of
+        // A connection reading its socket after a failed send takes the bytes of
         // the receives that read its socket (`abort_connection`).
         let draining = self.driver.abort_drain_pending(conn_index);
         let same_gen = self.is_live(conn_index, generation);
@@ -4272,8 +4317,9 @@ mod tests {
             "a failed connection still returns its permits"
         );
         assert!(
-            event_loop.driver.send_queues[idx].close_pending,
-            "a hard write error closes the connection"
+            event_loop.driver.send_queues[idx].close_pending
+                || event_loop.driver.abort_drain_pending(conn_index),
+            "a hard write error closes the connection once the socket is read"
         );
 
         event_loop.drain_send_completions();
@@ -4843,8 +4889,11 @@ mod tests {
             "precondition: a failed write does not abort the sink"
         );
         assert!(
-            el.driver.pending_closes.contains(&sink),
-            "precondition: the sink's close is still pending"
+            matches!(
+                el.driver.connections.get(sink).unwrap().write,
+                crate::connection::WriteHalf::Shutdown
+            ),
+            "precondition: the failed write shut the sink's write half"
         );
         assert!(
             el.driver.forward_push(source, &chunk).is_err(),
@@ -4966,9 +5015,13 @@ mod tests {
                 .send(conn, b"x")
                 .expect("queued");
             pump_until(&mut event_loop, |el| {
-                !el.driver.sends_outstanding(idx) || el.driver.send_queues[idx].close_pending
+                !el.driver.sends_outstanding(idx)
+                    || el.driver.send_queues[idx].close_pending
+                    || el.driver.abort_drain_pending(conn_index)
             });
-            if event_loop.driver.send_queues[idx].close_pending {
+            if event_loop.driver.send_queues[idx].close_pending
+                || event_loop.driver.abort_drain_pending(conn_index)
+            {
                 closed = true;
                 break;
             }
@@ -8689,13 +8742,28 @@ mod tests {
 
     // ── Send-error recv drain & plaintext recv error preservation ────
 
-    /// A failed send's connection is closing, so later sends fail, but its
-    /// read half stays open, no error is recorded, and `drain_pending_closes`
-    /// waits until the reading ends.
+    /// Whether `conn_index`'s close has been requested.
+    fn cs_closing(el: &AsyncEventLoop<NoopHandler>, conn_index: u32) -> bool {
+        el.driver.pending_closes.contains(&conn_index)
+            || el
+                .driver
+                .connections
+                .get(conn_index)
+                .is_some_and(|c| c.close_requested())
+    }
+
+    /// A failed send's connection has its write half shut, so later sends
+    /// fail, but its read half stays open, no error is recorded, and no close
+    /// is requested until the reading ends.
     fn assert_abort_draining(el: &mut AsyncEventLoop<NoopHandler>, conn_index: u32) {
         let idx = conn_index as usize;
         let cs = el.driver.connections.get(conn_index).unwrap();
-        assert!(cs.close_requested(), "later sends fail");
+        assert_eq!(
+            cs.write,
+            crate::connection::WriteHalf::Shutdown,
+            "later sends fail"
+        );
+        assert!(!cs.close_requested(), "the close waits for the reading");
         assert_eq!(
             cs.read,
             ReadHalf::Open,
@@ -8715,10 +8783,6 @@ mod tests {
             "the error waits for the receive"
         );
         el.drain_pending_closes();
-        assert!(
-            el.driver.pending_closes.contains(&conn_index),
-            "the close waits for the receive"
-        );
         assert!(
             el.driver.connections.get(conn_index).is_some(),
             "the slot stays occupied while draining"
@@ -8813,8 +8877,12 @@ mod tests {
             .expect("the reader is handed the send's error");
         assert_eq!(err.raw_os_error(), Some(libc::ECONNRESET));
         assert!(
-            el.driver.pending_closes.contains(&conn_index),
-            "the close goes ahead"
+            !cs_closing(&el, conn_index),
+            "the connection stays open while the bytes are unread"
+        );
+        assert_eq!(
+            el.driver.connections.get(conn_index).unwrap().write,
+            crate::connection::WriteHalf::Shutdown
         );
     }
 
@@ -8988,6 +9056,10 @@ mod tests {
             recv_completions, 2,
             "the cancelled receive plus one non-blocking receive"
         );
+        assert!(
+            el.driver.pending_closes.contains(&conn_index),
+            "with nothing read, the close goes ahead"
+        );
         assert_eq!(
             el.driver.backend_conns[conn_index as usize].arm,
             RecvArm::Idle,
@@ -9083,7 +9155,10 @@ mod tests {
             .take_recv_error(conn_index, generation)
             .expect("the reader is handed the send's error");
         assert_eq!(err.raw_os_error(), Some(libc::EPIPE));
-        assert!(el.driver.pending_closes.contains(&conn_index));
+        assert!(
+            !cs_closing(&el, conn_index),
+            "the connection stays open while the bytes are unread"
+        );
     }
 
     /// An abort during the reading ends it: the drain receive that completes

@@ -2243,6 +2243,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- A plaintext connection holding received bytes its task had not read was
+  closed, and the task dropped with those bytes unread, when a send failed on
+  a socket the peer had reset (for example while the task was parked on a
+  timer). On both drivers the connection now stays open: the failed send
+  shuts the write half, so later sends fail with `BrokenPipe`, `is_alive()`
+  returns `false`, the task reads the bytes and then the error (or `0` when
+  the peer's FIN came before the reset), and the connection closes when the
+  task drops it. A connection with nothing left unread still closes, and the
+  first error the runtime saw is the one the reader gets.
+
 - On io_uring, a bounded TLS send (`send_admitted`, `send_backpressured`,
   `submit_batch_admitted`) waiting for send-pool capacity in another task
   now fails with `NotConnected` when the connection's own task returns.
