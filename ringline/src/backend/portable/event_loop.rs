@@ -1470,6 +1470,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// slot replaced before their futures polled (`Driver::settle_forward`),
     /// so their entries leave the executor's send table.
     fn cancel_orphaned_forward_sends(&mut self) {
+        if self.driver.forward_sends_orphaned.is_empty() {
+            return;
+        }
         for sends in std::mem::take(&mut self.driver.forward_sends_orphaned) {
             sends.cancel(&mut self.executor);
         }
