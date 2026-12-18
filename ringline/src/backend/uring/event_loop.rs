@@ -19267,6 +19267,49 @@ mod tests {
         assert_eq!(el.driver.ring.pushed_lone_disconnects, vec![conn_index]);
     }
 
+    /// Worker exit closes a connection whose abort chain the ring refused
+    /// with the disconnect, so the peer gets a reset and not the FIN of the
+    /// plain `Close` the other connections get.
+    #[test]
+    fn worker_exit_resets_a_connection_whose_abort_chain_was_refused() {
+        let mut el = make_test_loop();
+        let conn_index = accept_connection(&mut el);
+        el.driver.ring.force_chain_push_failures(1);
+        abort(&mut el, conn_index);
+        assert_eq!(el.driver.pending_close_retries, vec![(conn_index, 0)]);
+        assert!(el.driver.ring.pushed_closes.is_empty());
+
+        el.driver.run_shutdown();
+
+        assert_eq!(
+            el.driver.ring.pushed_closes.first(),
+            Some(&(conn_index, true))
+        );
+        assert_eq!(
+            el.driver.send_queues[conn_index as usize].disconnect,
+            Disconnect::None
+        );
+    }
+
+    /// Worker exit closes a connection whose lone disconnect the ring
+    /// refused with the disconnect too.
+    #[test]
+    fn worker_exit_resets_a_connection_whose_lone_disconnect_was_refused() {
+        let mut el = make_test_loop();
+        let conn_index = accept_connection(&mut el);
+        el.driver.send_queues[conn_index as usize].shutdown_inflight = true;
+        el.driver.ring.force_push_failures(1);
+        abort(&mut el, conn_index);
+        assert!(el.driver.ring.pushed_lone_disconnects.is_empty());
+
+        el.driver.run_shutdown();
+
+        assert_eq!(
+            el.driver.ring.pushed_closes.first(),
+            Some(&(conn_index, true))
+        );
+    }
+
     /// Once the `Close` is committed, `abort` does nothing.
     #[test]
     fn abort_after_a_committed_close_does_nothing() {

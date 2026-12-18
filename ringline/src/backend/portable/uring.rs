@@ -2402,11 +2402,22 @@ impl CompletionBackend for UringBackend {
     /// Ends every operation waiting inside the backend with `-ECANCELED`,
     /// cancels those in the ring and reaps their completions until none is
     /// left or `deadline` passes. A pending `Close` completes with
-    /// `-ECANCELED`; the descriptors close when the backend drops.
+    /// `-ECANCELED`, after resetting its stream if `reset` is set; the
+    /// descriptors close when the backend drops.
     fn drain(&mut self, out: &mut Vec<Completion>, deadline: Instant) -> io::Result<usize> {
         self.drained = true;
         let mut zc_deferred = Vec::new();
         for slot in 0..self.slots.len() {
+            // A reset `Close` still waiting for its ring operations is
+            // cancelled below and its descriptor closes when the backend
+            // drops; reset the connection now, as `try_close` would have, so
+            // the peer does not see the FIN of an ordinary close.
+            let s = &self.slots[slot];
+            if s.kind == FdKind::Stream && s.fd.is_some() && matches!(s.close, Some((_, true))) {
+                let raw = self.raw(slot);
+                set_linger_zero(raw);
+                disconnect(raw);
+            }
             let waiting: Vec<u32> = self.slots[slot]
                 .ops
                 .iter()

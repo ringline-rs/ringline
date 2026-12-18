@@ -2243,6 +2243,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- A connection reset with `abort` (`SendHalf::abort`, `Connection::abort`)
+  now reaches the peer as a reset when the worker exits before the `Close`
+  has run. Before, the peer could read end of file instead: on mio when the
+  worker stopped before its next poll (the close was cancelled and the
+  descriptor closed without `SO_LINGER {1, 0}`), in the
+  `ringline_uring_backend` build when the `Close` waited for operations in
+  the ring, and on io_uring when the submission queue was full at the abort
+  and the `Close` waited on its retry list (worker exit closed it without
+  the disconnect). A cache server's shutdown test that asserted a reset
+  failed 18 times in 140 runs on macOS.
+
 - On io_uring, a bounded TLS send (`send_admitted`, `send_backpressured`,
   `submit_batch_admitted`) waiting for send-pool capacity in another task
   now fails with `NotConnected` when the connection's own task returns.
