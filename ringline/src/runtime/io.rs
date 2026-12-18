@@ -2780,25 +2780,27 @@ impl Connection {
     /// [`peer_closed`](Self::peer_closed) reports the end. A reset or a
     /// socket error seen while the read half is open makes this return
     /// `false` once the runtime has seen it, whether or not a read is parked.
-    /// On a plaintext connection holding received bytes no task has read,
-    /// the runtime ends the read half with the error and leaves the
-    /// connection open, so the task reads those bytes and then the error,
-    /// and the connection closes when the task drops it. A send that fails
-    /// on such a connection shuts the write half: later sends fail at once
-    /// with `EPIPE` (`BrokenPipe`), a bounded send waiting for send-pool
-    /// capacity ([`SendHalf::send_admitted`],
-    /// [`SendHalf::send_backpressured`]) fails with `BrokenPipe`, and a
-    /// [`RecvHalf::forward_to_conn`] into the connection fails with `EPIPE`.
-    /// A connection with nothing left unread, or with a `forward_to_conn`
-    /// running from it, closes when the runtime sees the error. So `false`
-    /// does not mean nothing is left to read: a task that wants those bytes
-    /// reads until the read resolves `0` (`with_data`, `with_bytes`) or the
-    /// error (`with_data_result`).
+    /// On a connection holding received bytes no task has read (plaintext,
+    /// or a TLS connection's decrypted plaintext), the runtime ends the read
+    /// half with the error and leaves the connection open, so the task reads
+    /// those bytes and then the error, and the connection closes when the
+    /// task drops it. Its write half is shut: later sends fail at once with
+    /// `EPIPE` (`BrokenPipe`), a bounded send waiting for send-pool capacity
+    /// ([`SendHalf::send_admitted`], [`SendHalf::send_backpressured`])
+    /// fails with `BrokenPipe`, and a [`RecvHalf::forward_to_conn`] into the
+    /// connection fails with `EPIPE`. A connection with nothing left unread,
+    /// or a plaintext one with a `forward_to_conn` running from it, closes
+    /// when the runtime sees the error. So `false` does not mean nothing is
+    /// left to read: a task that wants those bytes reads until the read
+    /// resolves `0` (`with_data`, `with_bytes`) or the error
+    /// (`with_data_result`).
     ///
     /// A send that fails on a plaintext connection whose read half is open
     /// first reads what the peer left in the socket, without waiting. This
     /// returns `false` from the failure on, the write half is shut, and the
-    /// bytes read join the unread ones above. On io_uring a reset that a
+    /// bytes read join the unread ones above. A send that fails on a TLS
+    /// connection whose read half is open closes it, with any decrypted
+    /// plaintext no task has read. On io_uring a reset that a
     /// plaintext connection's hangup poll finds behind bytes no task has read
     /// is recorded when a read or a send reaches it, so until then this
     /// returns `true`.

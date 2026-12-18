@@ -1002,19 +1002,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         // fail on the socket. No `ShutdownWrite` is submitted; a pending one is
         // dropped with the queue.
         if cs.established && matches!(cs.read, ReadHalf::Error) {
-            self.shut_write_after_failure(conn_index);
-            #[cfg(uring_engine_only)]
-            {
-                if self
-                    .driver
-                    .take_sealed(conn_index)
-                    .is_some_and(|s| s.close_notify)
-                {
-                    self.driver.drop_retained_close_notify_flag(conn_index);
-                }
-                self.driver.sync_sealed(&mut self.executor);
-            }
-            self.wake_writable(conn_index);
+            self.shut_write_after_read_error(conn_index);
             return;
         }
         // The read half already ended with the peer's FIN or close_notify, so
@@ -1107,7 +1095,29 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         self.wake_writable(conn_index);
     }
 
-    /// Shut `conn_index`'s write half after the runtime saw a send fail,
+    /// Shut the write half of a connection whose read half ended with an
+    /// error and that stays open for its unread bytes
+    /// (`shut_write_after_failure`), drop the TLS output sealed for it and
+    /// still waiting for send-pool slots, and wake a `writable` future to
+    /// resolve with `EPIPE`.
+    fn shut_write_after_read_error(&mut self, conn_index: u32) {
+        self.shut_write_after_failure(conn_index);
+        #[cfg(uring_engine_only)]
+        {
+            if self
+                .driver
+                .take_sealed(conn_index)
+                .is_some_and(|s| s.close_notify)
+            {
+                self.driver.drop_retained_close_notify_flag(conn_index);
+            }
+            self.driver.sync_sealed(&mut self.executor);
+        }
+        self.wake_writable(conn_index);
+    }
+
+    /// Shut `conn_index`'s write half after a send failed, or after a
+    /// receive failed on a connection kept open for its unread bytes,
     /// without a `shutdown(2)`: later sends fail at once with `EPIPE`
     /// (`write_shutdown_refusal`). As `SendHalf::shutdown_write` does, a
     /// bounded send waiting for send-pool capacity fails with `BrokenPipe`.
@@ -1125,7 +1135,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             conn_index,
             generation,
             io::ErrorKind::BrokenPipe,
-            "write half shut: a send on this connection failed",
+            "write half shut: a send or receive on this connection failed",
         );
         if let Some(source) = self.driver.forward_feeder[conn_index as usize].take() {
             self.driver
@@ -1318,14 +1328,16 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                     // Plaintext no task has read yet stays readable: the
                     // read half ends with the error, which a reader gets
                     // after the plaintext, and the connection stays open
-                    // until its task closes it. A receive armed with no
+                    // until its task closes it, with its write half shut
+                    // as after a failed send. A receive armed with no
                     // reader after the peer's end can decrypt records ahead
-                    // of a reset (RINGLINE-57).
+                    // of a reset.
                     if established && self.driver.recv_buffered(conn_index) > 0 {
                         if let Some(cs) = self.driver.connections.get_mut(conn_index) {
                             cs.read = ReadHalf::Error;
                         }
                         self.fail_reader(conn_index, io::Error::from_raw_os_error(-e));
+                        self.shut_write_after_read_error(conn_index);
                         return;
                     }
                     self.fail_read(conn_index, -e);
@@ -1798,7 +1810,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// read yet (and no active forward), the read half ends with the error
     /// without closing the connection, so the reader consumes the buffered
     /// bytes and then sees the error, and the task closes the connection
-    /// (matching `complete_tls_recv`).
+    /// (matching `complete_tls_recv`). Its write half shuts, so later sends
+    /// fail at once with `EPIPE` and a bounded send waiting for send-pool
+    /// capacity fails with `BrokenPipe`.
     fn fail_read(&mut self, conn_index: u32, errno: i32) {
         let established = self
             .driver
@@ -1813,6 +1827,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 cs.read = ReadHalf::Error;
             }
             self.fail_reader(conn_index, io::Error::from_raw_os_error(errno));
+            self.shut_write_after_read_error(conn_index);
             return;
         }
         if let Some(cs) = self.driver.connections.get_mut(conn_index) {
@@ -5030,6 +5045,81 @@ mod tests {
             }
             in_poll(&mut el, || drop(send));
             el.driver.send_copy_pool.release_reservation(held);
+        }
+    }
+
+    /// A receive that fails on a connection kept open for its unread bytes
+    /// (plaintext, through `fail_read`, or a TLS connection's decrypted
+    /// plaintext, through `complete_tls_recv`) shuts the write half: a
+    /// bounded send waiting for send-pool capacity fails with `BrokenPipe`,
+    /// and a later send fails at once with `EPIPE`. Left waiting, the
+    /// bounded send would wait until slots came back.
+    #[test]
+    fn a_bounded_send_waiting_when_a_receive_fails_behind_unread_bytes_fails() {
+        for tls in [false, true] {
+            let (mut el, _wake) = test_loop(&test_config());
+            let (conn_index, _client) = attach_conn(&mut el.driver);
+            let generation = el.driver.connections.generation(conn_index);
+            let _peer = tls.then(|| install_handshaked_tls(&mut el, conn_index));
+            assert!(el.driver.accumulators.append(conn_index, b"unread"));
+            let ctx = ConnCtx::new(conn_index, generation);
+            let free = el.driver.send_copy_pool.free_count();
+            let held = el
+                .driver
+                .send_copy_pool
+                .reserve_slots(crate::buffer::send_copy::SlotOwner::NONE, free)
+                .expect("the free slots");
+            // On `MioBackend` a TLS send seals into the connection's queue,
+            // not the send pool, and waits for nothing.
+            let waits = !tls || cfg!(uring_engine_only);
+            let mut send = Box::pin(ctx.send_backpressured(b"waiting"));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            if waits {
+                assert!(
+                    in_poll(&mut el, || send.as_mut().poll(&mut cx)).is_pending(),
+                    "tls {tls}: the pool is full"
+                );
+            }
+
+            if tls {
+                let target = crate::tls::tls_recv_arm(
+                    el.driver.tls_table.as_mut().unwrap(),
+                    conn_index,
+                    4096,
+                )
+                .expect("a TLS receive target");
+                el.complete_tls_recv(conn_index, generation, target.buf, -libc::ECONNRESET);
+            } else {
+                el.fail_read(conn_index, libc::ECONNRESET);
+            }
+
+            let cs = el.driver.connections.get(conn_index).unwrap();
+            assert!(
+                !cs.close_requested(),
+                "tls {tls}: precondition: the connection stays open"
+            );
+            assert_eq!(cs.read, ReadHalf::Error, "tls {tls}");
+            assert_eq!(
+                cs.write,
+                crate::connection::WriteHalf::Shutdown,
+                "tls {tls}"
+            );
+            if waits {
+                match in_poll(&mut el, || send.as_mut().poll(&mut cx)) {
+                    std::task::Poll::Ready(Err(e)) => {
+                        assert_eq!(e.kind(), io::ErrorKind::BrokenPipe, "tls {tls}: {e}")
+                    }
+                    other => panic!("tls {tls}: the waiting send was not failed: {other:?}"),
+                }
+            }
+            in_poll(&mut el, || drop(send));
+            el.driver.send_copy_pool.release_reservation(held);
+            let later = in_poll(&mut el, || ctx.send(b"later"));
+            assert_eq!(
+                later.err().and_then(|e| e.raw_os_error()),
+                Some(libc::EPIPE),
+                "tls {tls}: a later send fails at once"
+            );
         }
     }
 

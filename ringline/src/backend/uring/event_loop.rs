@@ -1358,9 +1358,11 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         // A connection holding bytes no task has read stays open, as behind
         // a hangup peek's error (`handle_hangup_peek`) and mio's `fail_read`:
         // the reader gets the bytes, then this error, and the task closes the
-        // connection. A receive left armed by a read that stopped waiting
-        // (a `timeout` around `with_data`) can fail this way while the task
-        // is parked on something else.
+        // connection. Its write half shuts (`shut_write_after_failure`), so
+        // later sends fail at once with `EPIPE` and a bounded send waiting
+        // for send-pool capacity fails. A receive left armed by a read that
+        // stopped waiting (a `timeout` around `with_data`) can fail this way
+        // while the task is parked on something else.
         let keep_open = self.keeps_unread_bytes(conn_index);
         if let Some(cs) = self.driver.connections.get_mut(conn_index) {
             cs.read = ReadHalf::Error;
@@ -1370,7 +1372,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             entry.generation,
             io::Error::from_raw_os_error(-result),
         );
-        if !keep_open {
+        if keep_open {
+            self.shut_write_after_failure(conn_index);
+        } else {
             self.driver.close_connection(conn_index);
         }
     }
@@ -1534,10 +1538,12 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             );
             // Plaintext no task has read yet stays readable: the read half
             // ends with the error, which a reader gets after the plaintext,
-            // and the connection stays open until its task closes it. A
-            // receive armed with no reader after the hangup can decrypt
-            // records ahead of a reset (RINGLINE-57).
+            // and the connection stays open until its task closes it, with
+            // its write half shut as after a failed send. A receive armed
+            // with no reader after the hangup can decrypt records ahead of a
+            // reset.
             if established && self.driver.recv_buffered(conn_index) > 0 {
+                self.shut_write_after_failure(conn_index);
                 return;
             }
             self.driver.close_connection(conn_index);
@@ -3316,7 +3322,8 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             && self.driver.recv_buffered(conn_index) > 0
     }
 
-    /// Shut `conn_index`'s write half after the runtime saw a send fail,
+    /// Shut `conn_index`'s write half after a send failed, or after a
+    /// receive failed on a connection kept open for its unread bytes,
     /// without a Shutdown SQE: later sends fail at once with `EPIPE`
     /// (`write_shutdown_refusal`). A `writable` future is woken to resolve
     /// with that `EPIPE`, as the close path wakes it
@@ -3339,7 +3346,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             conn_index,
             generation,
             io::ErrorKind::BrokenPipe,
-            "write half shut: a send on this connection failed",
+            "write half shut: a send or receive on this connection failed",
         );
         if let Some((source, source_generation)) =
             self.driver.forward_feeder[conn_index as usize].take()
@@ -21384,6 +21391,78 @@ mod tests {
             if unread {
                 assert_eq!(el.driver.accumulators.data(conn_index), b"pong", "{case}");
             }
+        }
+    }
+
+    /// A receive that fails on a connection kept open for its unread bytes
+    /// (plaintext, or a TLS connection's decrypted plaintext) shuts the
+    /// write half: a bounded send waiting for send-pool capacity fails with
+    /// `BrokenPipe`, and a later send fails at once with `EPIPE`. Left
+    /// waiting, the bounded send would wait until slots came back.
+    #[test]
+    fn a_bounded_send_waiting_when_a_receive_fails_behind_unread_bytes_fails() {
+        for tls in [false, true] {
+            let mut el = bounded_test_loop();
+            let ctx = bounded_conn(&mut el);
+            let conn_index = ctx.conn_index;
+            let _socket = tls.then(|| {
+                let pair = attach_socketpair(&mut el, conn_index);
+                install_handshaked_tls(&mut el, conn_index);
+                pair
+            });
+            assert!(el.driver.accumulators.append(conn_index, b"unread"));
+            let free = el.driver.send_copy_pool.free_count();
+            let held = el
+                .driver
+                .send_copy_pool
+                .reserve_slots(crate::buffer::send_copy::SlotOwner::NONE, free)
+                .expect("the free slots");
+            let seen = bounded_send_task(&mut el, ctx, b"waiting");
+            assert_eq!(seen.get(), None, "tls {tls}: the pool is full");
+            assert!(!el.driver.arm_direct_recv_or_close(conn_index, None));
+            let slot = el
+                .driver
+                .connections
+                .get(conn_index)
+                .unwrap()
+                .recv_direct_slot;
+
+            el.test_dispatch_cqe(
+                UserData::encode(OpTag::RecvDirect, conn_index, slot).raw(),
+                -libc::ECONNRESET,
+                0,
+            );
+            el.poll_ready_tasks();
+
+            let cs = el.driver.connections.get(conn_index).unwrap();
+            assert!(
+                !cs.close_requested(),
+                "tls {tls}: precondition: the connection stays open"
+            );
+            assert_eq!(cs.read, ReadHalf::Error, "tls {tls}");
+            assert_eq!(
+                cs.write,
+                crate::connection::WriteHalf::Shutdown,
+                "tls {tls}"
+            );
+            assert_eq!(
+                seen.get(),
+                Some(Err(io::ErrorKind::BrokenPipe)),
+                "tls {tls}: the waiting send fails"
+            );
+            el.driver.send_copy_pool.release_reservation(held);
+            let later: std::rc::Rc<std::cell::Cell<Option<Option<i32>>>> = Default::default();
+            let record = later.clone();
+            run_task(&mut el, async move {
+                record.set(Some(
+                    ctx.send(b"later").err().and_then(|e| e.raw_os_error()),
+                ));
+            });
+            assert_eq!(
+                later.get(),
+                Some(Some(libc::EPIPE)),
+                "tls {tls}: a later send fails at once"
+            );
         }
     }
 
