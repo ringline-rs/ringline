@@ -1335,7 +1335,6 @@ pub(crate) struct Driver {
     pub(crate) forward_conn: Vec<Option<MioForwardState>>,
     /// Terminal result of a forward, set once by the event loop and consumed
     /// by the future. Paired with the source's generation when it was
-    /// recorded.
     /// recorded, and with the forward's sends, which settlement moves here
     /// from `forward_sends`, so a result left for a future that has not
     /// polled keeps its sends when a later connection on the slot starts a
@@ -1344,6 +1343,10 @@ pub(crate) struct Driver {
     /// The sends of the running forward from each source (see
     /// [`ForwardSends`]).
     pub(crate) forward_sends: Vec<Option<ForwardSends>>,
+    /// Sends of settled forwards whose records `settle_forward` replaced
+    /// before their futures polled; the event loop cancels them
+    /// (`AsyncEventLoop::cancel_orphaned_forward_sends`).
+    pub(crate) forward_sends_orphaned: Vec<ForwardSends>,
     /// Reverse index, sink → source, so a sink's teardown can fail the forward
     /// that feeds it instead of leaving its future parked forever.
     pub(crate) forward_feeder: Vec<Option<u32>>,
@@ -2678,6 +2681,7 @@ impl Driver {
             forward_conn: (0..max_conn).map(|_| None).collect(),
             forward_done: (0..max_conn).map(|_| None).collect(),
             forward_sends: (0..max_conn).map(|_| None).collect(),
+            forward_sends_orphaned: Vec::new(),
             forward_feeder: vec![None; max_conn],
             forward_resume: Vec::new(),
             forward_resume_flag: vec![false; max_conn],
@@ -4121,7 +4125,8 @@ impl Driver {
     /// On `UringBackend` a chunk of at least `send_zc_threshold` bytes goes
     /// out zero-copy, under a guard that holds `chunk` until the kernel
     /// releases it, unless the sink holds `zero_copy_hold_cap` send slab
-    /// entries with the slab over half used, or the slab has no free entry.
+    /// entries with the slab over half used, or the send cannot be submitted
+    /// (the slab has no free entry).
     /// Every other chunk is copied into the queued send.
     fn forward_queue(
         &mut self,
@@ -4171,8 +4176,8 @@ impl Driver {
         id: SendId,
     ) -> bool {
         // Below the threshold `SendBuilder` would gather the chunk into a
-        // pool slot, which a waiting bounded send refuses; the queued copy
-        // below is not refused.
+        // pool slot ahead of bounded sends waiting for one; the queued copy
+        // takes no slot.
         let threshold = self.send_zc_threshold;
         if threshold > 0 && (chunk.len() as u64) < u64::from(threshold) {
             return false;
@@ -4182,8 +4187,8 @@ impl Driver {
         if ctx.zero_copy_over_cap(token) {
             return false;
         }
-        // `forward_refusal` has passed, so the refusals left are the send
-        // slab's and the pool's: the chunk is copied then.
+        // Any refusal left (the send slab full, or a guard it cannot place)
+        // copies the chunk.
         ctx.send_parts_awaited(token, id)
             .guard(crate::guard::GuardBox::new(
                 super::conn_io::AccumulatorGuard(chunk.clone()),
@@ -4320,14 +4325,18 @@ impl Driver {
     /// End `source`'s forward and record `done` with its sends. A record
     /// this replaces belongs to an earlier connection on the slot whose
     /// future has not polled since; that future resolves with 0, and its
-    /// sends' results are left in the executor's table.
+    /// sends go on `forward_sends_orphaned` for the event loop to cancel.
     fn settle_forward(&mut self, source: u32, done: ForwardDone) {
         self.end_forward(source);
         let generation = self.connections.generation(source);
         let sends = self.forward_sends[source as usize]
             .take()
             .filter(|s| s.generation == generation);
-        self.forward_done[source as usize] = Some((generation, done, sends));
+        if let Some((_, _, Some(old))) =
+            self.forward_done[source as usize].replace((generation, done, sends))
+        {
+            self.forward_sends_orphaned.push(old);
+        }
     }
 
     /// Clear `source`'s forward state, so it takes no more bytes. Its

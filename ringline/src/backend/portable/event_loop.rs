@@ -463,6 +463,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             // resumed source queues on its sink is submitted before the next
             // wait.
             self.drain_forward_resumes();
+            self.cancel_orphaned_forward_sends();
             // On `UringBackend`, a connection whose `forward_recv_buf` sends
             // held its receive at `forward_hold_cap` is resumed the same way
             // once enough slab entries have been released.
@@ -1463,6 +1464,15 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             }
         }
         progressed
+    }
+
+    /// Cancel the sends of forward results that a later forward on the same
+    /// slot replaced before their futures polled (`Driver::settle_forward`),
+    /// so their entries leave the executor's send table.
+    fn cancel_orphaned_forward_sends(&mut self) {
+        for sends in std::mem::take(&mut self.driver.forward_sends_orphaned) {
+            sends.cancel(&mut self.executor);
+        }
     }
 
     /// Settle a running forward short at EOF: the requested length is not
