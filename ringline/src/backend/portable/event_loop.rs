@@ -5091,7 +5091,16 @@ mod tests {
     #[test]
     fn a_bounded_send_waiting_when_a_receive_fails_behind_unread_bytes_fails() {
         for tls in [false, true] {
-            let (mut el, _wake) = test_loop(&test_config());
+            // A TLS send's admission needs slots that hold a whole record.
+            let config = ConfigBuilder::new()
+                .workers(1)
+                .pin_to_core(false)
+                .max_connections(16)
+                .send_pool(4, if tls { 16448 } else { 64 })
+                .no_fs()
+                .build()
+                .expect("valid test config");
+            let (mut el, _wake) = test_loop(&config);
             let (conn_index, _client) = attach_conn(&mut el.driver);
             let generation = el.driver.connections.generation(conn_index);
             let _peer = tls.then(|| install_handshaked_tls(&mut el, conn_index));
