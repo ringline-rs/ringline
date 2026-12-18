@@ -505,7 +505,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   disconnected (`IORING_OP_CONNECT` to `AF_UNSPEC`) ahead of its `Close`, so
   before Linux 6.13 the zero-copy buffers come back even while other
   connections' requests hold the fixed file. On mio the socket is closed with
-  `SO_LINGER {1, 0}`. The disconnect's completions count under the
+  `SO_LINGER {1, 0}`. The connection is also reset when the worker exits
+  before the `Close` has run, except on the Ringkern backend. The
+  disconnect's completions count under the
   `disconnect` value of the `op` label on `ringline/cqe_by_tag`.
 - io_uring: `ConfigBuilder::sqpoll_cpus(&[u32])` pins worker `i`'s SQPOLL
   thread to logical CPU `cpus[i]` (#834). Entries may repeat, so several SQ

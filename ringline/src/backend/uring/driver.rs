@@ -3789,6 +3789,16 @@ impl Driver {
                 .is_some_and(|s| s.has_in_flight())
     }
 
+    /// `run_shutdown`'s `Close` of a connection `abort` asked to reset: the
+    /// disconnect, a cancel of its requests and the `Close`.
+    fn submit_shutdown_abort_close(&mut self, conn_index: u32) -> io::Result<()> {
+        let generation = self.connections.generation(conn_index);
+        self.ring
+            .submit_abort_close(conn_index, generation, super::ring::CloseLead::CancelAll)?;
+        self.send_queues[conn_index as usize].disconnect = Disconnect::None;
+        Ok(())
+    }
+
     /// Shutdown: close all connections and drain remaining CQEs. The eventfd
     /// is closed by `WakeHandle`, not here.
     pub(crate) fn run_shutdown(&mut self) {
@@ -3869,6 +3879,17 @@ impl Driver {
                         cancels_to_retry.push(i);
                     }
                     holding_sends.push(i);
+                } else if self.send_queues[i as usize].disconnect != Disconnect::None {
+                    // `abort`'s disconnect is still owed: its chain is on
+                    // `pending_close_retries`, or a lone disconnect is in
+                    // the kernel or on `pending_disconnect_retries`. Close
+                    // behind a disconnect, so the peer is reset. A connection
+                    // holding slab entries is closed in the loop below: behind
+                    // the disconnect once they are released, or with the
+                    // `Abort` lead after `ABORT_AFTER`.
+                    if self.submit_shutdown_abort_close(i).is_err() {
+                        holding_sends.push(i);
+                    }
                 } else if self
                     .ring
                     .submit_close(i, generation, super::ring::CloseLead::CancelAll)
@@ -4001,6 +4022,12 @@ impl Driver {
             }
             for i in std::mem::take(&mut holding_sends) {
                 let held = self.send_slab.held_by(i, self.connections.generation(i)) > 0;
+                if !held && self.send_queues[i as usize].disconnect != Disconnect::None {
+                    if self.submit_shutdown_abort_close(i).is_err() {
+                        holding_sends.push(i);
+                    }
+                    continue;
+                }
                 let lead = match (held, started.elapsed() >= ABORT_AFTER) {
                     (false, _) => super::ring::CloseLead::CancelAll,
                     (true, true) => super::ring::CloseLead::Abort,

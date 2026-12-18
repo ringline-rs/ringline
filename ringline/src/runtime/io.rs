@@ -3364,9 +3364,12 @@ impl SendHalf {
     /// `AF_UNSPEC`, which resets it and discards its queued data) ahead of the
     /// `Close`, so the kernel returns the zero-copy buffers of its sends even
     /// while other connections' requests keep the socket from being released.
-    /// On mio the socket is closed with `SO_LINGER {1, 0}`. On io_uring a
-    /// Unix-domain connection is closed with its queued sends dropped; the peer
-    /// reads end of file, or `ECONNRESET` if this end had unread data.
+    /// On mio the socket is closed with `SO_LINGER {1, 0}`. The connection is
+    /// also reset when the worker exits before the `Close` has run, except on
+    /// the Ringkern backend, where worker exit can drop a `Close` not yet
+    /// submitted to the kernel. On io_uring a Unix-domain connection is closed
+    /// with its queued sends dropped; the peer reads end of file, or
+    /// `ECONNRESET` if this end had unread data.
     ///
     /// It also applies to a connection that is already closing, for example
     /// one whose [`close`](Self::close) waits for a peer that stopped
