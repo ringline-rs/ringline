@@ -104,10 +104,20 @@ pub trait AsyncEventHandler: 'static {
         None
     }
 
-    /// Called after the worker's wake fd fires on io_uring (a
-    /// [`WakeHandle::wake`](crate::WakeHandle::wake), a service-pool response,
-    /// or a runtime `Waker` woken on another thread); on mio, every loop
-    /// iteration. Synchronous, and has the same rules as [`Self::on_tick`].
+    /// Called in the loop iteration after the worker is woken from another
+    /// thread. The sources include a
+    /// [`WakeHandle::wake`](crate::WakeHandle::wake), the acceptor handing
+    /// over a connection, a response from the resolver, spawner or
+    /// `spawn_blocking` pool, a runtime `Waker` woken on another thread,
+    /// `Runtime::shutdown`, a region registration, and on mio outside the
+    /// `ringline_uring_backend` build a disk-I/O pool completion (on io_uring
+    /// file operations complete on the ring and wake nothing). A call does
+    /// not say which source woke the worker. Several wakes before the
+    /// iteration run it once, and an iteration without a wake does not run
+    /// it. On the Ringkern build
+    /// (Hermit with `ringkern-backend`), whose wait does not report a wake,
+    /// it runs on every loop iteration.
+    /// Synchronous, and has the same rules as [`Self::on_tick`].
     fn on_notify(&mut self) {}
 
     /// Async entry point called once during worker startup.

@@ -599,8 +599,7 @@ pub(crate) const PUSH_RETRY_BACKOFF_MIN: std::time::Duration = std::time::Durati
 /// doubles the wait up to this.
 pub(crate) const PUSH_RETRY_BACKOFF_MAX: std::time::Duration = std::time::Duration::from_millis(10);
 
-/// How long pushes stay refused before the worker logs one line at `warn`.
-pub(crate) const PUSH_RETRY_REPORT_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
+pub(crate) use crate::backend::uring::ring::PUSH_RETRY_REPORT_AFTER;
 
 /// The backoff between retries of the pushes the ring refused
 /// (`Driver::after_push_retries`).

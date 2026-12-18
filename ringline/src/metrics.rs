@@ -56,12 +56,12 @@ pub static RECV_ARRIVAL: ShardedCounterGroup = ShardedCounterGroup::new(recv_arr
 pub static TLS_ZC_POOL: ShardedCounterGroup = ShardedCounterGroup::new(tls_zc_pool::COUNT);
 
 /// Bounded sends (`send_admitted`, `send_backpressured`) in the worker's
-/// send-pool admission FIFO: how many waited and for how long, and, on
-/// io_uring, samples of the pool and the FIFO taken once a millisecond. See
+/// send-pool admission FIFO: how many waited and for how long, and samples
+/// of the pool and the FIFO taken once a millisecond. See
 /// [`send_admission`].
 #[metric(
     name = "ringline/send_admission",
-    description = "Bounded sends admitted and waited, nanoseconds waited, and (io_uring) per-millisecond samples of send-pool slots in use and of connections waiting for admission"
+    description = "Bounded sends admitted and waited, nanoseconds waited, and per-millisecond samples of send-pool slots in use and of connections waiting for admission"
 )]
 pub static SEND_ADMISSION: ShardedCounterGroup = ShardedCounterGroup::new(send_admission::COUNT);
 
@@ -90,6 +90,10 @@ pub static CONNECTIONS_ACTIVE: Gauge = Gauge::new();
 /// fs, direct I/O and NVMe commands queued for a push,
 /// and one per worker whose last submit left SQEs queued (refused, or only
 /// some submitted). Nonzero while the kernel refuses submissions; each worker withdraws its share when it exits.
+/// The portable driver on io_uring (`ringline_uring_backend`) counts every
+/// operation waiting in its backend's overflow queue for room in the
+/// submission queue, and one while a submit left SQEs queued (refused, or
+/// only some submitted); it is published after each wait, poll and flush of the backend.
 #[metric(
     name = "ringline/ring/push_retries_pending",
     description = "Submissions the ring refused, waiting to be retried"
@@ -169,7 +173,10 @@ pub mod conn {
     pub const TLS_HANDSHAKE_TIMEOUT: usize = 8;
 }
 
-/// Completions processed, split by `OpTag`.
+/// io_uring driver only: completions processed, split by `OpTag`. The
+/// portable driver on io_uring (`ringline_uring_backend`) has no `OpTag`:
+/// its operations are the backend's, and it counts its completions only in
+/// `ring/cqe_processed`.
 ///
 /// `ring/cqe_processed` is a single total, and every mechanism question about
 /// per-operation cost reduces to *which* completions. A 64-byte echo costs
@@ -196,6 +203,10 @@ pub mod bytes {
 
 /// Counter slot indices for ring utilization metrics.
 pub mod ring {
+    /// io_uring: completions processed. The portable driver on io_uring
+    /// (`ringline_uring_backend`) counts every completion it reaps from the
+    /// ring, its wake read and the polls, cancels, peeks, descriptor installs and
+    /// disconnects it submits for itself included.
     pub const CQE_PROCESSED: usize = 0;
     /// An SQE push the ring refused: the submit that frees room returned an
     /// error (`EAGAIN` when the kernel could not allocate a request), or the
@@ -204,17 +215,31 @@ pub mod ring {
     /// more. Also counts a provided-buffer-ring
     /// unregistration that failed at worker exit.
     pub const SQE_SUBMIT_FAILURES: usize = 1;
+    /// io_uring driver only: a `Close` push the ring refused. The portable
+    /// driver on io_uring (`ringline_uring_backend`) closes a connection by
+    /// removing its socket from the ring's fixed file table and submits no
+    /// `Close`, so it never counts this.
     pub const CLOSE_SUBMIT_FAILURES: usize = 2;
+    /// io_uring driver only: a receive arm, hangup poll or hangup peek the
+    /// ring refused. The backend of the portable driver on io_uring
+    /// (`ringline_uring_backend`) queues a refused push and pushes it again
+    /// before the next enter (`ringline/ring/push_retries_pending`), so it
+    /// never counts this.
     pub const RECV_ARM_FAILURES: usize = 3;
     /// A CQE arrived with an `OpTag` that `OpTag::from_u8` doesn't
     /// recognise. Indicates either a corrupted user_data or a future
-    /// reorder of the `OpTag` enum that left a stale value in flight.
+    /// reorder of the `OpTag` enum that left a stale value in flight. The
+    /// portable driver on io_uring (`ringline_uring_backend`) counts a
+    /// completion whose tag its backend did not set.
     pub const CQE_UNKNOWN_TAG: usize = 4;
-    /// A `Shutdown` CQE arrived for a connection slot whose generation had
+    /// io_uring driver only: a `Shutdown` CQE arrived for a connection slot
+    /// whose generation had
     /// already moved on — the FIN was executed against the slot's *next*
     /// occupant. `try_finalize_close` now holds the `Close` that frees the slot
     /// until the `Shutdown` CQE lands, so this should stay at zero; a nonzero
-    /// value means that gate leaked (#518).
+    /// value means that gate leaked (#518). The portable driver on io_uring
+    /// (`ringline_uring_backend`) checks the slot's generation before it acts
+    /// on such a completion and never counts this.
     pub const SHUTDOWN_STALE: usize = 5;
     /// io_uring: reaps that found completions waiting in the kernel's
     /// overflow list because the CQ was full. They are delivered on the next
@@ -232,7 +257,11 @@ pub mod ring {
     /// iteration, or a hangup poll owed from the last one, counts once even
     /// when its next push succeeds. The worker
     /// blocks until a completion or the retry is due; the wait starts at
-    /// 50 µs and doubles up to 10 ms.
+    /// 50 µs and doubles up to 10 ms. The portable driver on io_uring
+    /// (`ringline_uring_backend`) counts each blocking wait that starts while
+    /// operations wait in its backend's overflow queue for room in the
+    /// submission queue, or while SQEs a submit left queued are owed; such a
+    /// wait lasts at most 1 ms.
     pub const PUSH_RETRY_WAITS: usize = 9;
     /// io_uring: sends built as `SEND_ZC` or `SENDMSG_ZC` from a registered
     /// buffer (`ConfigBuilder::fixed_buffer_sends`), counted when built. A send that
@@ -366,8 +395,8 @@ pub mod tls_zc_pool {
 
 /// Slot indices for `SEND_ADMISSION`. The first four count bounded sends
 /// (`send_admitted`, `send_backpressured`; not `submit_batch_admitted`) on
-/// both backends. The `SAMPLE*` and `*_SUM` slots are taken by the io_uring
-/// driver once a millisecond of event-loop time per worker, checked once per
+/// both backends. The `SAMPLE*` and `*_SUM` slots are taken on both backends
+/// once a millisecond of event-loop time per worker, checked once per
 /// loop iteration, so a worker blocked in its wait takes no sample until it
 /// wakes. Divided by `SAMPLES` they give the mean slots in use and the mean
 /// connections waiting.
@@ -417,7 +446,8 @@ pub mod pool {
     /// ordinary backpressure, and a resubmit can count again. High counts
     /// mean the peer is consuming bytes more slowly than the producer
     /// generates them; tune `tcp_*_buffer_size` or apply application-level
-    /// backpressure.
+    /// backpressure. Counted on io_uring, the portable driver on io_uring
+    /// (`ringline_uring_backend`) included; not on `MioBackend`.
     pub const SEND_EAGAIN: usize = 3;
     /// A zero-copy send (`SendMsgZc`) returned `-ENOMEM`, and the rest of that
     /// send went out as plain `send`s. On Linux the usual cause is that the
@@ -463,7 +493,8 @@ pub mod udp {
     /// the receive buffer, which this counter does not see.
     pub const DATAGRAMS_DROPPED: usize = 3;
     /// Receive errors that delayed the socket's next receive by
-    /// `UDP_RECV_RETRY` (io_uring only): an errno that is not a one-shot
+    /// `UDP_RECV_RETRY` (io_uring, and the portable driver on io_uring in a
+    /// `ringline_uring_backend` build): an errno that is not a one-shot
     /// ICMP error, or an end that follows `MAX_DRAIN_ERRORS` ends in a row.
     pub const RECV_DELAYED: usize = 4;
 }
