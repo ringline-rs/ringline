@@ -1105,12 +1105,19 @@ pub(crate) struct Driver {
     /// caller into `Executor::fail_recv` before the woken reader is polled;
     /// the driver never touches the `Executor` itself.
     pub(crate) recv_aborts: VecDeque<(u32, u32, io::Error)>,
-    /// Per connection index: a failed send whose connection is closing while
-    /// its socket is read (`AsyncEventLoop::abort_connection`). The reader
-    /// gets the error once the receive that reads the socket completes, and
-    /// the Close waits for it (`try_finalize_close`). An entry whose
-    /// generation is not the connection's is stale.
+    /// Per connection index: a failed send whose connection's socket is
+    /// read before its read half ends (`AsyncEventLoop::abort_connection`).
+    /// The reader gets the error once the receive that reads the socket
+    /// completes, and a Close the task requested meanwhile waits for it
+    /// (`try_finalize_close`). An entry whose generation is not the
+    /// connection's is stale.
     pub(crate) abort_drains: Vec<Option<AbortDrain>>,
+    /// Per sink connection index: the source connection index and
+    /// generation of a `forward_to_conn` sending into it. A failed send that
+    /// shuts the sink's write half wakes the forward, which may be parked on
+    /// its source (`AsyncEventLoop::shut_write_after_failure`). An entry
+    /// whose source generation is not the source's is stale.
+    pub(crate) forward_feeder: Vec<Option<(u32, u32)>>,
     /// Set whenever a copy-pool slot goes back to the pool, so the event
     /// loop can call `Executor::wake_send_capacity` once per iteration
     /// instead of once per released slot. The event loop clears it.
@@ -1478,6 +1485,7 @@ impl Driver {
             settled_sends: VecDeque::new(),
             recv_aborts: VecDeque::new(),
             abort_drains: (0..config.max_connections).map(|_| None).collect(),
+            forward_feeder: vec![None; config.max_connections as usize],
             capacity_released: false,
             track_room_waits: config.send_admission_order.lets_pass(),
             pending_finalize_closes: Vec::new(),

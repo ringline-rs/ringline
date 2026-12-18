@@ -1355,6 +1355,13 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             self.executor.wake_recv(conn_index);
             return;
         }
+        // A connection holding bytes no task has read stays open, as behind
+        // a hangup peek's error (`handle_hangup_peek`) and mio's `fail_read`:
+        // the reader gets the bytes, then this error, and the task closes the
+        // connection. A receive left armed by a read that stopped waiting
+        // (a `timeout` around `with_data`) can fail this way while the task
+        // is parked on something else.
+        let keep_open = self.keeps_unread_bytes(conn_index);
         if let Some(cs) = self.driver.connections.get_mut(conn_index) {
             cs.read = ReadHalf::Error;
         }
@@ -1363,7 +1370,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             entry.generation,
             io::Error::from_raw_os_error(-result),
         );
-        self.driver.close_connection(conn_index);
+        if !keep_open {
+            self.driver.close_connection(conn_index);
+        }
     }
 
     /// Act on what feeding received ciphertext to a TLS connection
@@ -3205,14 +3214,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         // with that `EPIPE`, as the close path wakes it
         // (`wake_writable_on_close`).
         if cs.established && matches!(cs.read, ReadHalf::Error) {
-            if let Some(cs) = self.driver.connections.get_mut(conn_index) {
-                cs.write = crate::connection::WriteHalf::Shutdown;
-            }
-            let state = &mut self.driver.send_queues[conn_index as usize];
-            if let Some(task) = state.writable_task.take() {
-                state.writable_blocked = false;
-                self.executor.wake_task(task);
-            }
+            self.shut_write_after_failure(conn_index);
             return;
         }
         // The read half already ended with the peer's FIN or close_notify, so
@@ -3223,20 +3225,23 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         // write half shuts as above, `failed_after_eof` turns `is_alive` false, and
         // the reader gets the plaintext and then the end it already had (`0`),
         // not this error.
+        // A plaintext connection with a forward running from it closes
+        // instead, as it does after a receive error; a TLS connection's
+        // forward delivers the rest.
         if cs.established
             && matches!(cs.read, ReadHalf::Eof { .. })
             && self.driver.recv_buffered(conn_index) > 0
-            && !cs.direct_forwarding
+            && (!cs.direct_forwarding
+                || self
+                    .driver
+                    .tls_table
+                    .as_ref()
+                    .is_some_and(|t| t.has(conn_index)))
         {
             if let Some(cs) = self.driver.connections.get_mut(conn_index) {
-                cs.write = crate::connection::WriteHalf::Shutdown;
                 cs.failed_after_eof = true;
             }
-            let state = &mut self.driver.send_queues[conn_index as usize];
-            if let Some(task) = state.writable_task.take() {
-                state.writable_blocked = false;
-                self.executor.wake_task(task);
-            }
+            self.shut_write_after_failure(conn_index);
             return;
         }
         if !cs.established {
@@ -3276,31 +3281,28 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             // reading ends (`finish_abort_drain`).
             if let Some(cs) = self.driver.connections.get_mut(conn_index) {
                 cs.abort_draining = true;
-                cs.write = crate::connection::WriteHalf::Shutdown;
             }
-            self.wake_writable_on_write_shutdown(conn_index);
+            self.shut_write_after_failure(conn_index);
             return;
         }
         let keep_open = self.keeps_unread_bytes(conn_index);
         if let Some(cs) = self.driver.connections.get_mut(conn_index) {
             cs.read = ReadHalf::Error;
-            if keep_open {
-                cs.write = crate::connection::WriteHalf::Shutdown;
-            }
         }
         self.executor.fail_recv(conn_index, generation, err);
         if keep_open {
-            self.wake_writable_on_write_shutdown(conn_index);
+            self.shut_write_after_failure(conn_index);
         } else {
             self.driver.close_connection(conn_index);
         }
     }
 
     /// Whether an established plaintext connection whose read half is
-    /// ending with a send's error holds received bytes no task has read, and
-    /// no forward takes them. Such a connection stays open with its write
-    /// half shut, so its task reads the bytes and then the error, and it
-    /// closes when the task drops it.
+    /// ending with an error (a send's, or a failed receive's) holds received
+    /// bytes no task has read, and no forward takes them. Such a connection
+    /// stays open, so its task reads the bytes and then the error, and it
+    /// closes when the task drops it. After a send's error its write half is
+    /// shut.
     fn keeps_unread_bytes(&self, conn_index: u32) -> bool {
         self.driver
             .connections
@@ -3314,14 +3316,36 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             && self.driver.recv_buffered(conn_index) > 0
     }
 
-    /// Wake a `writable` future on `conn_index` whose write half a failed
-    /// send shut without closing the connection, so it resolves with `EPIPE`
-    /// as the close path wakes it (`wake_writable_on_close`).
-    fn wake_writable_on_write_shutdown(&mut self, conn_index: u32) {
+    /// Shut `conn_index`'s write half after the runtime saw a send fail,
+    /// without a Shutdown SQE: later sends fail at once with `EPIPE`
+    /// (`write_shutdown_refusal`). A `writable` future is woken to resolve
+    /// with that `EPIPE`, as the close path wakes it
+    /// (`wake_writable_on_close`). As `SendHalf::shutdown_write` does, a
+    /// bounded send waiting for send-pool capacity fails with `BrokenPipe`.
+    /// A `forward_to_conn` into this connection is woken, since it may be
+    /// parked on its source, and fails with `EPIPE` when polled.
+    fn shut_write_after_failure(&mut self, conn_index: u32) {
+        let Some(cs) = self.driver.connections.get_mut(conn_index) else {
+            return;
+        };
+        cs.write = crate::connection::WriteHalf::Shutdown;
+        let generation = cs.generation;
         let state = &mut self.driver.send_queues[conn_index as usize];
         if let Some(task) = state.writable_task.take() {
             state.writable_blocked = false;
             self.executor.wake_task(task);
+        }
+        self.executor.fail_waiting_bounded_sends(
+            conn_index,
+            generation,
+            io::ErrorKind::BrokenPipe,
+            "write half shut: a send on this connection failed",
+        );
+        if let Some((source, source_generation)) =
+            self.driver.forward_feeder[conn_index as usize].take()
+            && self.driver.connections.generation(source) == source_generation
+        {
+            self.executor.wake_recv(source);
         }
     }
 

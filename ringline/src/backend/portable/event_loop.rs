@@ -1002,7 +1002,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         // fail on the socket. No `ShutdownWrite` is submitted; a pending one is
         // dropped with the queue.
         if cs.established && matches!(cs.read, ReadHalf::Error) {
-            cs.write = crate::connection::WriteHalf::Shutdown;
+            self.shut_write_after_failure(conn_index);
             #[cfg(uring_engine_only)]
             {
                 if self
@@ -1035,9 +1035,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                     .is_some_and(|t| t.has(conn_index)))
         {
             if let Some(cs) = self.driver.connections.get_mut(conn_index) {
-                cs.write = crate::connection::WriteHalf::Shutdown;
                 cs.failed_after_eof = true;
             }
+            self.shut_write_after_failure(conn_index);
             #[cfg(uring_engine_only)]
             {
                 if self
@@ -1088,23 +1088,50 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             // reading ends (`finish_abort_drain`).
             if let Some(cs) = self.driver.connections.get_mut(conn_index) {
                 cs.abort_draining = true;
-                cs.write = crate::connection::WriteHalf::Shutdown;
             }
+            self.shut_write_after_failure(conn_index);
             self.wake_writable(conn_index);
             return;
         }
         let keep_open = self.keeps_unread_bytes(conn_index);
         if let Some(cs) = self.driver.connections.get_mut(conn_index) {
             cs.read = ReadHalf::Error;
-            if keep_open {
-                cs.write = crate::connection::WriteHalf::Shutdown;
-            }
+        }
+        if keep_open {
+            self.shut_write_after_failure(conn_index);
         }
         self.executor.fail_recv(conn_index, generation, err);
         if !keep_open {
             self.driver.close_connection(conn_index);
         }
         self.wake_writable(conn_index);
+    }
+
+    /// Shut `conn_index`'s write half after the runtime saw a send fail,
+    /// without a `shutdown(2)`: later sends fail at once with `EPIPE`
+    /// (`write_shutdown_refusal`). As `SendHalf::shutdown_write` does, a
+    /// bounded send waiting for send-pool capacity fails with `BrokenPipe`.
+    /// A `forward_to_conn` into this connection settles with `EPIPE`: the
+    /// connection may stay open for its task to read unread bytes, so the
+    /// settle in `drain_pending_closes` may be far off, and the forward's
+    /// source may get no further event.
+    fn shut_write_after_failure(&mut self, conn_index: u32) {
+        let Some(cs) = self.driver.connections.get_mut(conn_index) else {
+            return;
+        };
+        cs.write = crate::connection::WriteHalf::Shutdown;
+        let generation = cs.generation;
+        self.executor.fail_waiting_bounded_sends(
+            conn_index,
+            generation,
+            io::ErrorKind::BrokenPipe,
+            "write half shut: a send on this connection failed",
+        );
+        if let Some(source) = self.driver.forward_feeder[conn_index as usize].take() {
+            self.driver
+                .finish_forward(source, Some(io::Error::from_raw_os_error(libc::EPIPE)));
+            self.executor.wake_recv(source);
+        }
     }
 
     /// Whether an established plaintext connection whose read half is
@@ -4899,13 +4926,109 @@ mod tests {
             el.driver.forward_push(source, &chunk).is_err(),
             "a forward into a sink whose write failed is refused"
         );
-        assert_eq!(
-            el.driver.forward_conn[source as usize]
-                .as_ref()
-                .map(|st| st.forwarded),
-            Some(chunk.len() as u64),
-            "the refused push counts nothing"
+        assert!(
+            matches!(
+                &el.driver.forward_done[source as usize],
+                Some((_, crate::backend::portable::driver::ForwardDone::Settled(Err(e))))
+                    if e.error().raw_os_error() == Some(libc::EPIPE)
+                        && e.forwarded() == chunk.len()
+            ),
+            "the forward settles with EPIPE and the count it pushed"
         );
+    }
+
+    /// A failed send shuts the sink's write half without closing it while
+    /// the sink holds bytes its task has not read, so the settle in
+    /// `drain_pending_closes` may never come. A forward into the sink, which
+    /// may be parked on a quiet source, settles with `EPIPE` when the write
+    /// half shuts, whatever state the sink's read half is in: open (the
+    /// socket is read first), ended by a receive error behind unread bytes,
+    /// or ended by the peer's FIN with bytes unread.
+    #[test]
+    fn a_forward_into_a_sink_kept_open_after_a_failed_send_settles() {
+        for sink_read in [
+            ReadHalf::Open,
+            ReadHalf::Error,
+            ReadHalf::Eof { truncated: false },
+        ] {
+            let config = test_config();
+            let (mut el, _wake) = test_loop(&config);
+            let (source, _client) = attach_conn(&mut el.driver);
+            let (sink, _sink_client) = attach_conn(&mut el.driver);
+            assert!(el.driver.accumulators.append(sink, b"unread"));
+            el.driver.connections.get_mut(sink).unwrap().read = sink_read;
+            el.driver.forward_conn[source as usize] =
+                Some(crate::backend::portable::driver::MioForwardState {
+                    sink_index: sink,
+                    sink_generation: el.driver.connections.generation(sink),
+                    len: 1 << 30,
+                    forwarded: 0,
+                });
+            el.driver.forward_feeder[sink as usize] = Some(source);
+
+            el.fail_connection_on_send_error(sink, io::Error::from_raw_os_error(libc::ECONNRESET));
+
+            assert!(
+                !cs_closing(&el, sink),
+                "{sink_read:?}: precondition: the sink stays open"
+            );
+            assert!(
+                matches!(
+                    &el.driver.forward_done[source as usize],
+                    Some((_, crate::backend::portable::driver::ForwardDone::Settled(Err(e))))
+                        if e.error().raw_os_error() == Some(libc::EPIPE)
+                ),
+                "{sink_read:?}: the forward settles with EPIPE"
+            );
+            assert!(el.driver.forward_conn[source as usize].is_none());
+            assert_eq!(el.driver.forward_feeder[sink as usize], None);
+        }
+    }
+
+    /// A failed send that shuts the write half fails a bounded send waiting
+    /// for send-pool capacity on the connection with `BrokenPipe`, as
+    /// `SendHalf::shutdown_write` does, whatever state the read half is in.
+    /// Left waiting, it would wait until slots came back, and then be
+    /// refused.
+    #[test]
+    fn a_bounded_send_waiting_when_a_send_fails_fails() {
+        for read in [
+            ReadHalf::Open,
+            ReadHalf::Error,
+            ReadHalf::Eof { truncated: false },
+        ] {
+            let (mut el, _wake) = test_loop(&test_config());
+            let (conn_index, _client) = attach_conn(&mut el.driver);
+            assert!(el.driver.accumulators.append(conn_index, b"unread"));
+            el.driver.connections.get_mut(conn_index).unwrap().read = read;
+            let ctx = ConnCtx::new(conn_index, el.driver.connections.generation(conn_index));
+            let free = el.driver.send_copy_pool.free_count();
+            let held = el
+                .driver
+                .send_copy_pool
+                .reserve_slots(crate::buffer::send_copy::SlotOwner::NONE, free)
+                .expect("the free slots");
+            let mut send = Box::pin(ctx.send_backpressured(b"waiting"));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(
+                in_poll(&mut el, || send.as_mut().poll(&mut cx)).is_pending(),
+                "the pool is full"
+            );
+
+            el.fail_connection_on_send_error(
+                conn_index,
+                io::Error::from_raw_os_error(libc::ECONNRESET),
+            );
+
+            match in_poll(&mut el, || send.as_mut().poll(&mut cx)) {
+                std::task::Poll::Ready(Err(e)) => {
+                    assert_eq!(e.kind(), io::ErrorKind::BrokenPipe, "{read:?}: {e}")
+                }
+                other => panic!("{read:?}: the waiting send was not failed: {other:?}"),
+            }
+            in_poll(&mut el, || drop(send));
+            el.driver.send_copy_pool.release_reservation(held);
+        }
     }
 
     /// A forward source resumed by `drain_forward_resumes` arms its `Recv`,
