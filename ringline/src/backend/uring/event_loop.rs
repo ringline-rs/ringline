@@ -954,6 +954,22 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                         Ok(std::task::Poll::Ready(())) => {
                             // Task completed — connection handler is done.
                             driver.close_connection_graceful(conn_index);
+                            // A spawned task's bounded send waiting for
+                            // send-pool capacity would be refused behind the
+                            // alert: fail it now, as `ConnCtx::close` does.
+                            if driver
+                                .tls_table
+                                .as_ref()
+                                .is_some_and(|t| t.close_notify_sent(conn_index))
+                            {
+                                let generation = driver.connections.generation(conn_index);
+                                executor.fail_waiting_bounded_sends(
+                                    conn_index,
+                                    generation,
+                                    io::ErrorKind::NotConnected,
+                                    "connection is closing",
+                                );
+                            }
                             executor.remove_connection_task(conn_index);
                             if let Some(payload) = crate::task_panic::drop_caught(fut) {
                                 driver.panic_reporter.report(
@@ -20862,6 +20878,95 @@ mod tests {
             el.driver.send_queues[conn_index as usize].send_poll,
             SendPoll::None
         );
+    }
+
+    /// What a bounded send resolved with, its error as a kind.
+    type BoundedSeen = std::rc::Rc<std::cell::Cell<Option<Result<u32, io::ErrorKind>>>>;
+
+    /// Run `ctx.send_backpressured(data)` in a standalone task, as a writer
+    /// spawned with the connection's `SendHalf` would, until it parks or
+    /// resolves.
+    fn bounded_send_task(
+        el: &mut AsyncEventLoop<NoopHandler>,
+        ctx: ConnCtx,
+        data: &'static [u8],
+    ) -> BoundedSeen {
+        let seen: BoundedSeen = std::rc::Rc::new(std::cell::Cell::new(None));
+        let record = seen.clone();
+        run_task(el, async move {
+            let result = ctx.send_backpressured(data).await;
+            record.set(Some(result.map_err(|e| e.kind())));
+        });
+        seen
+    }
+
+    /// Run a connection task for `conn_index` that returns at once, then
+    /// poll the tasks its return woke.
+    fn return_connection_task(el: &mut AsyncEventLoop<NoopHandler>, conn_index: u32) {
+        el.executor
+            .task_slab
+            .spawn(conn_index, Box::pin(std::future::ready(())));
+        el.executor.ready_queue.push_back(conn_index);
+        el.poll_ready_tasks();
+        el.poll_ready_tasks();
+        assert!(
+            el.driver
+                .connections
+                .get(conn_index)
+                .is_some_and(|c| c.close_requested()),
+            "the task's return closes the connection"
+        );
+    }
+
+    /// When the connection's task returns while a spawned writer's bounded
+    /// TLS send waits for send-pool capacity, the send fails with
+    /// `NotConnected`: it would be refused behind the queued close_notify.
+    #[test]
+    fn a_bounded_tls_send_waiting_when_the_connection_task_returns_fails() {
+        let mut el = tls_bounded_test_loop();
+        let ctx = bounded_conn(&mut el);
+        let _peer = install_handshaked_tls_with_peer(&mut el, ctx.conn_index);
+        let free = el.driver.send_copy_pool.free_count();
+        let held = el
+            .driver
+            .send_copy_pool
+            .reserve_slots(crate::buffer::send_copy::SlotOwner::NONE, free)
+            .expect("the free slots");
+        let seen = bounded_send_task(&mut el, ctx, b"waiting");
+        assert_eq!(seen.get(), None, "the pool is full");
+
+        return_connection_task(&mut el, ctx.conn_index);
+
+        assert!(
+            el.driver
+                .tls_table
+                .as_ref()
+                .is_some_and(|t| t.close_notify_sent(ctx.conn_index)),
+            "the return queued a close_notify"
+        );
+        assert_eq!(seen.get(), Some(Err(io::ErrorKind::NotConnected)));
+        el.driver.send_copy_pool.release_reservation(held);
+    }
+
+    /// On a plaintext connection the task's return leaves such a send
+    /// waiting: no alert is queued ahead of it.
+    #[test]
+    fn a_bounded_plaintext_send_still_waits_when_the_connection_task_returns() {
+        let mut el = bounded_test_loop();
+        let ctx = bounded_conn(&mut el);
+        let free = el.driver.send_copy_pool.free_count();
+        let held = el
+            .driver
+            .send_copy_pool
+            .reserve_slots(crate::buffer::send_copy::SlotOwner::NONE, free)
+            .expect("the free slots");
+        let seen = bounded_send_task(&mut el, ctx, b"waiting");
+        assert_eq!(seen.get(), None, "the pool is full");
+
+        return_connection_task(&mut el, ctx.conn_index);
+
+        assert_eq!(seen.get(), None, "the return failed a plaintext send");
+        el.driver.send_copy_pool.release_reservation(held);
     }
 
     /// The SendCompletion a task sends `data` with, kept for later reads.
