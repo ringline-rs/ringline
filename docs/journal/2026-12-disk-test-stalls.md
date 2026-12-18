@@ -6,11 +6,13 @@
   guest device flush took 23-32 s. That the earlier full-suite failures had
   the same cause is inferred: they recorded no stacks or flush counters. No
   ringline change. The validation spec runs `sync` between the build and the
-  tests; in 6 full-suite runs on that host no disk test took more than 1.2 s.
+  tests; in 6 full-suite runs on that host none of the four tests below took
+  more than 1.2 s.
 - **Span:** Dec 2026 · ringline e6312955 · `experiments/disk-stall-dose.{toml,sh}`,
   `experiments/disk-stall-cells.py`, `experiments/disk-stall-history.py`,
   `experiments/disk-stall-history-runs.txt` ·
-  SystemsLab context `01a289a9-a94c-709f-f6ac-84eddbce0895`
+  SystemsLab contexts `01a289a9-a94c-709f-f6ac-84eddbce0895`,
+  `01a289ca-6a5b-70ec-0db4-7aa8f3832bff`
 
 ## Goal
 
@@ -166,8 +168,8 @@ on the pool are not ruled out.
 `experiments/uring-backend-verify.toml` builds the tests, runs `sync` and
 prints its duration, then starts the suite. The prediction, written before the
 runs, was that `sync` takes the wait and that none of the four tests exceeds
-10 s; in the earlier runs on host A with debian-13-6.12, the slowest of the
-four exceeded 10 s in 24 of 37. Six full-suite runs (`--workspace`) on host A
+10 s; in the earlier runs on host A with debian-13-6.12 (the first two rows of the
+table under "Rate, from earlier runs"), the slowest of the four exceeded 10 s in 24 of 37. Six full-suite runs (`--workspace`) on host A
 with debian-13-6.12, in context `01a289ca-6a5b-70ec-0db4-7aa8f3832bff`, all
 passed:
 
@@ -211,7 +213,9 @@ other at these run counts.
 
 The fix belongs in host A's guest storage, which is outside this repository.
 Until then, `experiments/uring-backend-verify.toml` runs `sync` between the
-build and the tests, which moved the wait out of the tests in 6 of 6 runs.
+build and the tests. In 6 of 6 runs `sync` took 7.8-34.5 s and none of the
+four tests took more than 1.2 s. That `sync` took a wait the tests would
+otherwise have had is inferred, because no run without it was made alongside.
 Raising the tests' 30 s limits might let them pass (the slowest
 control was 51 s), but the limits also catch real hangs. This entry does not
 recommend raising them.
