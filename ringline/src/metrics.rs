@@ -92,8 +92,8 @@ pub static CONNECTIONS_ACTIVE: Gauge = Gauge::new();
 /// some submitted). Nonzero while the kernel refuses submissions; each worker withdraws its share when it exits.
 /// The portable driver on io_uring (`ringline_uring_backend`) counts every
 /// operation waiting in its backend's overflow queue for room in the
-/// submission queue, and one for a submit the kernel refused; it is
-/// published after each wait, poll and flush of the backend.
+/// submission queue, and one while a submit left SQEs queued (refused, or
+/// only some submitted); it is published after each wait, poll and flush of the backend.
 #[metric(
     name = "ringline/ring/push_retries_pending",
     description = "Submissions the ring refused, waiting to be retried"
@@ -258,7 +258,7 @@ pub mod ring {
     /// 50 µs and doubles up to 10 ms. The portable driver on io_uring
     /// (`ringline_uring_backend`) counts each blocking wait that starts while
     /// operations wait in its backend's overflow queue for room in the
-    /// submission queue, or while a submit the kernel refused is owed; such a
+    /// submission queue, or while SQEs a submit left queued are owed; such a
     /// wait lasts at most 1 ms.
     pub const PUSH_RETRY_WAITS: usize = 9;
     /// io_uring: sends built as `SEND_ZC` or `SENDMSG_ZC` from a registered

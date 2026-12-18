@@ -21,10 +21,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   (`RUSTFLAGS="--cfg ringline_uring_backend"` on Linux 6.8+), the worker
   counts `ringline/ring` `op=cqe_processed` (every completion reaped from
   the ring), `op=cqe_unknown_tag`, `op=push_retry_waits` (waits that start
-  while the ring owes a refused push or submit, each at most 1 ms),
-  `ringline/pool` `op=send_eagain`, and publishes the operations waiting for
-  room in `ringline/ring/push_retries_pending`; once operations have waited
-  for 1 s, the worker logs one line at `warn`, as on io_uring. Some stay at
+  while a push or submit the ring refused is still owed, each at most 1 ms),
+  `ringline/pool` `op=send_eagain`, and publishes what is owed in
+  `ringline/ring/push_retries_pending`; once something has been owed for
+  1 s, the worker logs one line at `warn`, as on io_uring. Some stay at
   zero there:
   `op=close_submit_failures`, since that build closes descriptors with
   `close(2)` and submits no `Close`; `op=recv_arm_failures`, since its

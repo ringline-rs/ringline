@@ -112,7 +112,8 @@ use crate::config::Config;
 const SEND_BACKSTOP_INTERVAL: Duration = Duration::from_secs(1);
 
 /// The longest a `wait` blocks while the overflow queue holds operations the
-/// submission queue had no room for.
+/// submission queue had no room for, or while a submit the kernel refused is
+/// owed.
 const OVERFLOW_RETRY: Duration = Duration::from_millis(1);
 
 /// How long `drain` waits for a peer to acknowledge in-flight zero-copy sends
@@ -2637,13 +2638,13 @@ impl CompletionBackend for UringBackend {
             } else {
                 abort_at.min(deadline)
             };
-            let left = wait_until
-                .saturating_duration_since(now)
-                .min(if self.overflow.is_empty() {
+            let left = wait_until.saturating_duration_since(now).min(
+                if self.push_retries_pending() == 0 {
                     Duration::MAX
                 } else {
                     OVERFLOW_RETRY
-                });
+                },
+            );
             if let Err(e) = self.ring.submit_and_wait_timeout(1, left) {
                 ring_err = Some(e);
                 break;
@@ -3090,6 +3091,42 @@ mod tests {
         let c = wait_final(&mut b, 1, &mut out);
         assert_eq!(c.result, 1);
         assert!(!b.submit_refused());
+    }
+
+    /// A `drain` whose submits the kernel refuses tries them again after at
+    /// most `OVERFLOW_RETRY`, so the cancels go out once it accepts them
+    /// and the drain ends before its deadline.
+    #[test]
+    fn drain_retries_a_refused_submit() {
+        use crate::backend::completion_backend::contract::Harness;
+        let mut h = LoopbackHarness::with_setup(UringBackend::setup);
+        let mut b = h.setup();
+        let (fd, _peer) = h.stream(&mut b);
+        let mut buf = [0u8; 8];
+        let op = Op::Recv {
+            fd,
+            buf: buf.as_mut_ptr(),
+            len: 8,
+        };
+        // SAFETY: `buf` outlives the receive, which `drain` ends below.
+        unsafe { b.submit(op, 1) }.expect("submit");
+        b.flush().expect("flush");
+        b.force_enter_eagain(32);
+        let mut out = Vec::new();
+        let start = Instant::now();
+        let left = b
+            .drain(&mut out, start + Duration::from_secs(20))
+            .expect("drain");
+        assert_eq!(left, 0);
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "the drain waited out its deadline with a submit owed"
+        );
+        assert!(
+            out.iter()
+                .any(|c| c.user_data == 1 && c.result == -libc::ECANCELED),
+            "{out:?}"
+        );
     }
 
     fn wait_final(b: &mut UringBackend, ud: u64, out: &mut Vec<Completion>) -> Completion {
