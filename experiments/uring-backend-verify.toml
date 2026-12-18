@@ -111,7 +111,7 @@ echo 1 > /home/anvil/status
   cargo nextest run --locked --no-fail-fast $FEAT {args} > /home/anvil/suite.out 2>&1
   rc=$?
   echo "RESULT mode={mode} rc=$rc"
-  # Slowest of the four disk tests named in docs/journal/2026-12-disk-test-stalls.md.
+  # The four disk tests named in docs/journal/2026-12-disk-test-stalls.md, slowest first.
   grep -E "^ +(PASS|FAIL|SIGSEGV|SIGABRT|SIGKILL|TIMEOUT|LEAK|FLAKY)[^[]*\\[ *[0-9.]+s\\].*(a_direct_dsync_file_round_trips_and_its_fsync_future_resolves|a_close_with_an_operation_queued_finishes_it_on_the_closed_file|operations_past_max_commands_in_flight_are_refused|an_fsync_on_an_o_direct_file_waits_for_an_earlier_write)" /home/anvil/suite.out | sed -E 's/^ +//' | sort -t[ -k2 -n -r | head -8 | sed 's/^/DISKTEST /'
   grep -E "^ +(FAIL|SIGSEGV|SIGABRT|SIGKILL|TIMEOUT|FLAKY|LEAK)|Summary| tests run:|^ +Starting" /home/anvil/suite.out | head -80
   [ $rc -eq 0 ] && echo 0 > /home/anvil/status

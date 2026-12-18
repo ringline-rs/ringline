@@ -168,10 +168,10 @@ on the pool are not ruled out.
 `experiments/uring-backend-verify.toml` builds the tests, runs `sync` and
 prints its duration, then starts the suite. The prediction, written before the
 runs, was that `sync` takes the wait and that none of the four tests exceeds
-10 s; in the earlier runs on host A with debian-13-6.12 (the first two rows of the
-table under "Rate, from earlier runs"), the slowest of the four exceeded 10 s in 24 of 37. Six full-suite runs (`--workspace`) on host A
-with debian-13-6.12, in context `01a289ca-6a5b-70ec-0db4-7aa8f3832bff`, all
-passed:
+10 s; in the earlier runs on host A with debian-13-6.12 (the first two rows of
+the table under "Rate, from earlier runs"), the slowest of the four exceeded
+10 s in 24 of 37. Six full-suite runs (`--workspace`) on host A with
+debian-13-6.12, in context `01a289ca-6a5b-70ec-0db4-7aa8f3832bff`, all passed:
 
 | Experiment | Driver | `sync` | Slowest of the four tests |
 |---|---|---|---|
