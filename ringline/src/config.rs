@@ -1830,7 +1830,7 @@ impl ConfigBuilder {
     /// (`ringline_uring_backend`) also submits the connections' queued sends
     /// first. Ignored under [`sqpoll`](Self::sqpoll), where the kernel's
     /// thread submits, and on `MioBackend` and the Ringkern build, which
-    /// have no submission queue.
+    /// start operations only in their wait or poll.
     pub fn flush_interval_us(mut self, us: u64) -> Self {
         self.config.flush_interval_us = us;
         self

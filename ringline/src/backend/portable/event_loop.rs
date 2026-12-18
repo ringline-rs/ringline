@@ -52,8 +52,8 @@ pub(crate) struct AsyncEventLoop<A: AsyncEventHandler> {
     /// is 0 or the ring uses SQPOLL: while completions are dispatched, the
     /// loop submits queued sends and flushes the backend once this long has
     /// passed since the wait returned (`dispatch_completions`). `None` on
-    /// `MioBackend` and `RingkernBackend`, which have no submission queue to
-    /// flush.
+    /// `MioBackend` and `RingkernBackend`, which start operations only in
+    /// their wait or poll.
     flush_interval: Option<Duration>,
     /// Completions the last `wait_for_io` handled, for `LoopDiag`.
     wait_completions: usize,
@@ -719,7 +719,8 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         self.dispatch_completions(&mut completions, batch_start);
         self.completions = completions;
         self.driver.note_sends_waited(&mut submitted);
-        // Keep the allocation; nothing submitted a send since the take.
+        // Keep the allocation, unless a mid-batch flush submitted sends, which
+        // the next wait takes.
         if self.driver.sends_submitted.is_empty() {
             self.driver.sends_submitted = submitted;
         }

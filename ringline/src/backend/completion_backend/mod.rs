@@ -924,7 +924,8 @@ pub(crate) trait CompletionBackend: Sized {
     /// completions. Backends that start operations only in `wait` or `poll`
     /// (`MioBackend`, `RingkernBackend`) inherit the default no-op;
     /// `UringBackend` drains its overflow queue and flushes its ring so
-    /// operations submitted so far start before more tasks are polled.
+    /// operations submitted so far start before more tasks are polled or more
+    /// completions are handled.
     #[cfg_attr(
         has_io_uring,
         allow(dead_code, reason = "called only by the portable driver")

@@ -257,10 +257,9 @@ pub mod ring {
     /// blocks until a completion or the retry is due; the wait starts at
     /// 50 µs and doubles up to 10 ms. The portable driver on io_uring
     /// (`ringline_uring_backend`) counts each blocking wait that starts while
-    /// operations are still waiting in its backend's overflow queue for room
-    /// in the submission queue; such a wait lasts at most 1 ms. A submit the
-    /// kernel refused, with the overflow queue empty, counts in
-    /// `ringline/ring/push_retries_pending` but not here.
+    /// operations wait in its backend's overflow queue for room in the
+    /// submission queue, or while a submit the kernel refused is owed; such a
+    /// wait lasts at most 1 ms.
     pub const PUSH_RETRY_WAITS: usize = 9;
     /// io_uring: sends built as `SEND_ZC` or `SENDMSG_ZC` from a registered
     /// buffer (`ConfigBuilder::fixed_buffer_sends`), counted when built. A send that

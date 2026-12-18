@@ -1188,15 +1188,15 @@ impl UringBackend {
         }
     }
 
-    /// The `timeout` of a `wait`, bounded by the send backstop and by a
-    /// non-empty overflow queue.
+    /// The `timeout` of a `wait`, bounded by the send backstop and, while the
+    /// ring has refused a push or a submit, by the retry (`OVERFLOW_RETRY`).
     fn bound(&self, timeout: Option<Duration>) -> Option<Duration> {
         let mut t = timeout;
         if let Some(at) = self.backstop_at {
             let left = at.saturating_duration_since(Instant::now());
             t = Some(t.map_or(left, |t| t.min(left)));
         }
-        if !self.overflow.is_empty() {
+        if self.push_retries_pending() > 0 {
             t = Some(t.map_or(OVERFLOW_RETRY, |t| t.min(OVERFLOW_RETRY)));
         }
         t
@@ -1226,30 +1226,32 @@ impl UringBackend {
     /// Once pushes have been owed for `PUSH_RETRY_REPORT_AFTER`, log one
     /// line at `warn` per run of refusals, as the io_uring driver does. A
     /// run ends when nothing is owed. `now` is read only while something is
-    /// owed.
-    fn note_push_retries(&mut self, pending: usize, now: impl FnOnce() -> Instant) {
+    /// owed. Returns whether it logged.
+    fn note_push_retries(&mut self, pending: usize, now: impl FnOnce() -> Instant) -> bool {
         if pending == 0 {
             self.push_retries_since = None;
             self.push_retries_reported = false;
-            return;
+            return false;
         }
         let now = now();
         let since = *self.push_retries_since.get_or_insert(now);
         let owed_for = now.duration_since(since);
-        if !self.push_retries_reported
-            && owed_for >= crate::backend::uring::ring::PUSH_RETRY_REPORT_AFTER
+        if self.push_retries_reported
+            || owed_for < crate::backend::uring::ring::PUSH_RETRY_REPORT_AFTER
         {
-            self.push_retries_reported = true;
-            log::warn!(
-                "worker {}: the ring has refused submissions for {:.1} s, \
-                 {pending} still owed; retrying with waits of up to {} ms \
-                 (ringline/ring/push_retries_pending, ringline/ring \
-                 op=push_retry_waits)",
-                self.worker_index,
-                owed_for.as_secs_f64(),
-                OVERFLOW_RETRY.as_millis(),
-            );
+            return false;
         }
+        self.push_retries_reported = true;
+        log::warn!(
+            "worker {}: the ring has refused submissions for {:.1} s, \
+             {pending} still owed; retrying with waits of up to {} ms \
+             (ringline/ring/push_retries_pending, ringline/ring \
+             op=push_retry_waits)",
+            self.worker_index,
+            owed_for.as_secs_f64(),
+            OVERFLOW_RETRY.as_millis(),
+        );
+        true
     }
 
     /// Withdraw this backend's share of `metrics::RING_PUSH_RETRIES_PENDING`
@@ -2452,9 +2454,9 @@ impl CompletionBackend for UringBackend {
             self.ring.submit_and_get_events()
         } else {
             let bound = self.bound(timeout);
-            if !self.overflow.is_empty() && bound.is_some_and(|t| !t.is_zero()) {
-                // A blocking wait that starts while operations wait in the
-                // overflow queue: bounded by its retry (`OVERFLOW_RETRY`), or
+            if self.push_retries_pending() > 0 && bound.is_some_and(|t| !t.is_zero()) {
+                // A blocking wait that starts while a refused push or submit
+                // is owed: bounded by its retry (`OVERFLOW_RETRY`), or
                 // by the caller's timeout when that is shorter. Counted as
                 // the io_uring driver counts a wait set by its push-retry
                 // backoff.
@@ -3025,20 +3027,69 @@ mod tests {
         let mut h = LoopbackHarness::with_setup(UringBackend::setup);
         let mut b = h.setup();
         let t0 = Instant::now();
-        b.note_push_retries(1, || t0);
-        assert!(!b.push_retries_reported, "not yet");
-        b.note_push_retries(1, || t0 + PUSH_RETRY_REPORT_AFTER / 2);
-        assert!(!b.push_retries_reported, "not yet");
-        b.note_push_retries(2, || t0 + PUSH_RETRY_REPORT_AFTER);
-        assert!(b.push_retries_reported);
-        b.note_push_retries(0, || unreachable!("nothing owed reads no clock"));
-        assert!(!b.push_retries_reported, "the run ended");
+        let after = PUSH_RETRY_REPORT_AFTER;
+        assert!(!b.note_push_retries(1, || t0), "not yet");
+        assert!(!b.note_push_retries(1, || t0 + after / 2), "not yet");
+        assert!(b.note_push_retries(2, || t0 + after));
+        assert!(!b.note_push_retries(2, || t0 + 3 * after), "once per run");
+        assert!(!b.note_push_retries(0, || unreachable!("nothing owed reads no clock")));
         assert_eq!(b.push_retries_since, None);
-        let t1 = t0 + 2 * PUSH_RETRY_REPORT_AFTER;
-        b.note_push_retries(1, || t1);
-        assert!(!b.push_retries_reported, "a new run starts its own second");
-        b.note_push_retries(1, || t1 + PUSH_RETRY_REPORT_AFTER);
-        assert!(b.push_retries_reported, "a new run reports again");
+        let t1 = t0 + 4 * after;
+        assert!(
+            !b.note_push_retries(1, || t1),
+            "a new run starts its own second"
+        );
+        assert!(
+            b.note_push_retries(1, || t1 + after),
+            "a new run reports again"
+        );
+    }
+
+    /// While a submit the kernel refused is owed, with the overflow queue
+    /// empty, a wait lasts at most `OVERFLOW_RETRY` before the submit is
+    /// tried again, whatever its timeout, and is counted.
+    #[test]
+    fn a_refused_submit_bounds_the_next_wait() {
+        use crate::backend::completion_backend::contract::Harness;
+        use crate::metrics::{RING, ring};
+        let mut h = LoopbackHarness::with_setup(UringBackend::setup);
+        let mut b = h.setup();
+        let (fd, mut peer) = h.stream(&mut b);
+        b.flush().expect("submit the wake read");
+        let mut buf = [0u8; 8];
+        b.force_enter_eagain(1 << 20);
+        let op = Op::Recv {
+            fd,
+            buf: buf.as_mut_ptr(),
+            len: 8,
+        };
+        // SAFETY: `buf` outlives the receive, which completes below.
+        unsafe { b.submit(op, 1) }.expect("submit");
+        assert!(b.overflow.is_empty());
+        let mut out = Vec::new();
+        b.wait(&mut out, None).expect("wait");
+        assert!(b.submit_refused());
+
+        let waits = RING.value(ring::PUSH_RETRY_WAITS).unwrap_or(0);
+        b.wait(&mut out, None).expect("wait");
+        assert!(
+            RING.value(ring::PUSH_RETRY_WAITS).unwrap_or(0) > waits,
+            "a wait with no timeout did not use the retry's bound"
+        );
+        let start = Instant::now();
+        b.wait(&mut out, Some(Duration::from_secs(20)))
+            .expect("wait");
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "the wait lasted its whole timeout with a submit owed"
+        );
+        assert!(out.is_empty(), "{out:?}");
+
+        b.force_enter_eagain(0);
+        h.peer_write(&mut b, &mut peer, b"x");
+        let c = wait_final(&mut b, 1, &mut out);
+        assert_eq!(c.result, 1);
+        assert!(!b.submit_refused());
     }
 
     fn wait_final(b: &mut UringBackend, ud: u64, out: &mut Vec<Completion>) -> Completion {
