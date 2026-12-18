@@ -12,11 +12,17 @@
 //! `IORING_RECVSEND_FIXED_BUF` (6.15), gated by the fixed-buffer send
 //! probe (`backend/uring/fixed_send.rs`).
 //!
-//! Each registered descriptor gets a slot in the ring's fixed file table
-//! when the table has room, and is used through its raw descriptor
-//! otherwise. The backend also keeps the raw descriptor, for the calls it
-//! makes itself: `getsockopt`, `shutdown`, `ioctl(FIONREAD)`, datagram
-//! receives and sends, and the close.
+//! A stream socket is held only in the ring's fixed file table: `register`
+//! puts it in the table and closes its process descriptor, so a connection
+//! does not count against `RLIMIT_NOFILE` in each worker, and refuses it
+//! (`EMFILE`) when the table has no room. Every operation on a stream runs
+//! on the ring, through its fixed file. A file goes in the table the same
+//! way, and keeps its process descriptor only when the table has no room. A
+//! datagram socket keeps its process descriptor, for the `recvfrom` and
+//! `sendto` the backend makes itself, and is also put in the table when it
+//! has room. The table is sized `Limits::max_fds`, or the soft
+//! `RLIMIT_NOFILE` when that is lower, since the kernel refuses a larger
+//! one.
 //!
 //! How each operation runs:
 //!
@@ -42,14 +48,22 @@
 //!   so a send backstop sends again, once a second, for every send still
 //!   waiting.
 //! - `Writable`: the same `POLLOUT` poll.
-//! - `Hangup`: a `POLLIN | POLLRDHUP` poll; when it fires the backend reads
-//!   `FIONREAD`, which leaves the socket's pending error in place, and
-//!   completes with 1 when bytes are waiting.
+//! - `Hangup`: a `POLLIN | POLLRDHUP` poll; when it fires, a 1-byte
+//!   `IORING_OP_RECV` with `MSG_PEEK | MSG_DONTWAIT`, which completes the
+//!   `Hangup` with 1 when bytes are waiting and 0 at the end, and arms the
+//!   poll again when it finds neither. An error the peek returns is taken
+//!   from the socket, so the backend keeps it and the next `Recv` reports
+//!   it once no byte is waiting ahead of it (a `Recv` submitted with a kept
+//!   error runs with `MSG_DONTWAIT`).
 //! - `ReadClosed`: a `POLLRDHUP` poll, which also fires for `POLLERR` and
 //!   `POLLHUP`; it completes with 0.
 //! - `Connect`: `IORING_OP_CONNECT`.
-//! - `ShutdownWrite`, `SockOpt`, `SetSockOpt`: `shutdown(2)`, `getsockopt(2)`
-//!   and `setsockopt(2)` at once.
+//! - `ShutdownWrite`: `IORING_OP_SHUTDOWN` with `SHUT_WR`.
+//! - `SockOpt`, `SetSockOpt`: on a stream, `IORING_OP_FIXED_FD_INSTALL`
+//!   makes a process descriptor for the socket, and the backend calls
+//!   `getsockopt(2)` or `setsockopt(2)` on it and closes it when the install
+//!   completes. On a datagram socket, the call on its descriptor at once.
+//!   A `Writable` whose poll reports an error reads `SO_ERROR` the same way.
 //! - `RecvFrom`: a `POLLIN` poll, then `recvfrom` or `recvmsg` (for the
 //!   `UDP_GRO` segment size) on the raw descriptor.
 //! - `RecvMsgMulti`, `SendDatagram`, `SendMsgDatagram`: `IORING_OP_RECVMSG`
@@ -72,11 +86,16 @@
 //! - `Close`: completes the descriptor's operations that wait inside the
 //!   backend with `-ECANCELED`, cancels its operations in the ring
 //!   (`ASYNC_CANCEL` with `FD | ALL`), and once their completions have
-//!   arrived removes the descriptor from the file table and closes it.
-//!   A reset first disconnects the socket (`connect` to `AF_UNSPEC`), which
+//!   arrived removes the descriptor from the file table (and closes the
+//!   process descriptor of one that keeps it). On a stream, a reset first
+//!   disconnects the socket (`IORING_OP_CONNECT` to `AF_UNSPEC`), which
 //!   sends the reset at once. Before Linux 6.13 a removed fixed file is
 //!   released only after every earlier request on any fixed file, so there
-//!   a graceful close first calls `shutdown(SHUT_RDWR)` to send the FIN.
+//!   a graceful close first submits `IORING_OP_SHUTDOWN` with `SHUT_RDWR` to
+//!   send the FIN. The removal and the `Close`'s completion follow the
+//!   disconnect's or the shutdown's completion. A reset `Close` while a
+//!   zero-copy send waits for its notification disconnects first, and
+//!   cancels the socket's operations once the disconnect has completed.
 //!   A file's `Close` cancels nothing: its reads, writes and fsyncs complete
 //!   on the open file first, as on `MioBackend`.
 //!
@@ -92,8 +111,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::mio::{
-    errno, get_int_opt, recv_datagram, send_datagram, set_linger_zero, set_u64_opt, socket_error,
-    would_block,
+    errno, get_int_opt, recv_datagram, send_datagram, set_u64_opt, socket_error, would_block,
 };
 use crate::backend::completion_backend::{
     Caps, Completion, CompletionBackend, F_MORE, F_NOTIF, F_PROGRESS, F_WAITED, FdKind, Limits, Op,
@@ -131,6 +149,21 @@ const TAG_ROOM: u64 = 2;
 const TAG_WAKE: u64 = 3;
 /// A cancel the backend submitted; its completion is ignored.
 const TAG_IGNORE: u64 = 4;
+/// A `FIXED_FD_INSTALL` of an operation's socket (`SockOpt`, `SetSockOpt`,
+/// or a `Writable` reading `SO_ERROR`); its result is a temporary process
+/// descriptor, which the backend closes.
+const TAG_INSTALL: u64 = 5;
+/// A slot's [`Lead`]: the index is the slot, the generation the slot's.
+const TAG_SLOT: u64 = 6;
+
+/// The address of a disconnect: `IORING_OP_CONNECT` to `AF_UNSPEC`, which on
+/// TCP resets the connection and purges its write queue, as the io_uring
+/// driver's abort does (`Ring::submit_abort_close`). A static, so it
+/// outlives the operation.
+static DISCONNECT_ADDR: libc::sockaddr = libc::sockaddr {
+    sa_family: libc::AF_UNSPEC as libc::sa_family_t,
+    sa_data: [0; 14],
+};
 
 const GEN_MASK: u32 = (1 << 24) - 1;
 
@@ -276,12 +309,33 @@ enum Kind {
         buf: *mut u8,
         len: u32,
         dontwait: bool,
+        /// Submitted with an error kept in `Slot::pending_error`: the
+        /// receive runs with `MSG_DONTWAIT`, and one that takes no byte
+        /// completes with that error.
+        probe: bool,
     },
-    Hangup,
+    /// `peeking`: the poll fired and the 1-byte `MSG_PEEK` receive that
+    /// tells bytes from the end is in flight.
+    Hangup {
+        peeking: bool,
+    },
     ReadClosed,
     Send(Box<SendState>),
-    Writable,
+    /// `probing`: the poll reported an error and the `FIXED_FD_INSTALL` that
+    /// reads `SO_ERROR` is in flight.
+    Writable {
+        probing: bool,
+    },
     Connect,
+    /// `IORING_OP_SHUTDOWN(SHUT_WR)` of a stream.
+    Shutdown,
+    /// `getsockopt` (`value` is `None`) or `setsockopt` of a stream, on a
+    /// process descriptor `FIXED_FD_INSTALL` makes for the call.
+    SockOpt {
+        level: i32,
+        name: i32,
+        value: Option<u64>,
+    },
     RecvFrom {
         buf: *mut u8,
         len: u32,
@@ -314,12 +368,40 @@ struct OpEntry {
     finished: bool,
 }
 
+/// A ring operation on a slot's own descriptor, outside any driver
+/// operation, whose completion moves the slot's close on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lead {
+    None,
+    /// A disconnect for a reset `Close` (or at `drain`), pushed before the
+    /// slot's operations are cancelled; its completion pushes the cancel.
+    Disconnect,
+    /// The disconnect of a reset `Close`, or the `shutdown(SHUT_RDWR)` of a
+    /// graceful one before Linux 6.13, after the slot's operations have
+    /// ended; its completion removes the file from the table.
+    Close,
+}
+
 struct Slot {
+    /// The process descriptor, kept only for a datagram socket, and for a
+    /// file the fixed file table had no room for. A stream socket and a
+    /// file in the table have none.
     fd: Option<OwnedFd>,
+    /// A descriptor is registered in the slot.
+    live: bool,
+    /// Test builds only, while `UringBackend::keep_test_fds` is set: a
+    /// duplicate of a stream's descriptor, which `raw_fd` returns so a test
+    /// can act on the socket beside the backend. Closed with the slot.
+    #[cfg(test)]
+    test_fd: Option<OwnedFd>,
     kind: FdKind,
     generation: u32,
     /// Whether it has an entry in the fixed file table, at its slot index.
     fixed: bool,
+    /// A [`Lead`] in flight, counted in `sqes`.
+    lead: Lead,
+    /// A disconnect has completed on the socket.
+    disconnected: bool,
     /// An `AF_UNIX` stream: receives never poll first (see `start_recv`).
     unix: bool,
     /// The last receive left the socket empty.
@@ -358,6 +440,12 @@ pub(crate) struct UringBackend {
     probe_override: Option<fixed_send::Allowed>,
     #[cfg(test)]
     last_pushed_op: Option<sqe::Op>,
+    /// Test builds only: keep a duplicate of each registered stream's
+    /// descriptor (`Slot::test_fd`). On by default, for tests that act on a
+    /// connection's socket directly; a test of the descriptor count turns it
+    /// off.
+    #[cfg(test)]
+    keep_test_fds: bool,
     slots: Vec<Slot>,
     free_slots: Vec<u32>,
     open: usize,
@@ -383,6 +471,9 @@ pub(crate) struct UringBackend {
     /// `IORING_RECVSEND_POLL_FIRST`. Read by `Driver::arm_recv` for
     /// `metrics::recv_direct::POLL_FIRST`.
     last_recv_poll_first: bool,
+    /// The byte a `Hangup`'s `MSG_PEEK` receive writes. Nothing reads it, so
+    /// every peek shares it.
+    peek_buf: Box<u8>,
     drained: bool,
 }
 
@@ -460,6 +551,8 @@ impl UringBackend {
             probe_override: None,
             #[cfg(test)]
             last_pushed_op: None,
+            #[cfg(test)]
+            keep_test_fds: true,
             slots: Vec::new(),
             free_slots: Vec::new(),
             open: 0,
@@ -476,6 +569,7 @@ impl UringBackend {
             backstop: Vec::new(),
             backstop_at: None,
             last_recv_poll_first: false,
+            peek_buf: Box::new(0),
             drained: false,
         };
         b.arm_wake();
@@ -513,11 +607,20 @@ impl UringBackend {
         self.last_pushed_op = None;
     }
 
-    /// The raw descriptor of `fd`, if it is registered.
+    /// The process descriptor of `fd`, if it is registered and keeps one
+    /// (see `Slot::fd`), or the duplicate a test build keeps of a stream's.
     #[cfg(test)]
     pub(crate) fn raw_fd(&self, fd: UringFd) -> Option<RawFd> {
         let slot = self.live_slot(fd)?;
-        self.slots[slot].fd.as_ref().map(AsRawFd::as_raw_fd)
+        let s = &self.slots[slot];
+        s.fd.as_ref().or(s.test_fd.as_ref()).map(AsRawFd::as_raw_fd)
+    }
+
+    /// Whether streams registered from here on keep a duplicate descriptor
+    /// for the test (`Slot::test_fd`).
+    #[cfg(test)]
+    pub(crate) fn set_keep_test_fds(&mut self, keep: bool) {
+        self.keep_test_fds = keep;
     }
 
     /// Validate that `ptr..ptr + len` lies inside registered region `region`.
@@ -661,7 +764,7 @@ impl UringBackend {
 
     fn live_slot(&self, fd: UringFd) -> Option<usize> {
         let s = self.slots.get(fd.slot as usize)?;
-        (s.fd.is_some() && s.generation == fd.generation).then_some(fd.slot as usize)
+        (s.live && s.generation == fd.generation).then_some(fd.slot as usize)
     }
 
     fn raw(&self, slot: usize) -> RawFd {
@@ -747,9 +850,14 @@ impl UringBackend {
             let slot = self.slots.len() as u32;
             self.slots.push(Slot {
                 fd: None,
+                live: false,
+                #[cfg(test)]
+                test_fd: None,
                 kind: FdKind::File,
                 generation: 0,
                 fixed: false,
+                lead: Lead::None,
+                disconnected: false,
                 unix: false,
                 recv_drained: false,
                 pending_error: None,
@@ -1207,12 +1315,24 @@ impl UringBackend {
                 self.kernel_sqes -= 1;
                 return;
             }
-            TAG_MAIN | TAG_ROOM => {}
+            TAG_SLOT => {
+                self.kernel_sqes -= 1;
+                self.on_lead(index as usize, generation);
+                return;
+            }
+            TAG_MAIN | TAG_ROOM | TAG_INSTALL => {}
             _ => {
                 debug_assert!(false, "unknown completion tag {tag}");
                 return;
             }
         }
+        // The temporary descriptor a `FIXED_FD_INSTALL` made is closed when
+        // this drops, whatever happens to the operation.
+        let installed = (tag == TAG_INSTALL && res >= 0).then(|| {
+            // SAFETY: `FIXED_FD_INSTALL` returned a new descriptor that
+            // nothing else owns.
+            unsafe { OwnedFd::from_raw_fd(res) }
+        });
         let Some(e) = self.ops.get_mut(index as usize) else {
             return;
         };
@@ -1255,6 +1375,8 @@ impl UringBackend {
         }
         if tag == TAG_ROOM {
             self.on_room(index, res, more);
+        } else if tag == TAG_INSTALL {
+            self.on_install(index, res, installed);
         } else {
             self.on_main(index, res, flags);
         }
@@ -1269,8 +1391,18 @@ impl UringBackend {
         let ending = self.ending(index);
         let slot = self.ops[index as usize].slot as usize;
         match &mut self.ops[index as usize].kind {
-            Kind::Recv { dontwait, .. } => {
+            Kind::Recv {
+                dontwait, probe, ..
+            } => {
                 let dontwait = *dontwait;
+                if std::mem::take(probe) && res <= 0 {
+                    // No byte ahead of the kept error: report it, whatever
+                    // the socket said after it.
+                    if let Some(e) = self.slots[slot].pending_error.take() {
+                        self.finish(index, -e, 0);
+                        return;
+                    }
+                }
                 if res == -libc::EINTR || (!dontwait && res == -libc::EAGAIN) {
                     if ending {
                         self.finish(index, -libc::ECANCELED, 0);
@@ -1296,13 +1428,44 @@ impl UringBackend {
                 };
                 self.finish(index, result, 0);
             }
-            Kind::Hangup => {
-                if res < 0 {
-                    self.finish(index, res, 0);
+            Kind::Hangup { peeking } => {
+                if !*peeking {
+                    // The poll fired (or was cancelled).
+                    if res < 0 || ending {
+                        self.finish(index, if ending { -libc::ECANCELED } else { res }, 0);
+                    } else {
+                        self.start_peek(index);
+                    }
                     return;
                 }
-                let r = if fionread(self.raw(slot)) > 0 { 1 } else { 0 };
-                self.finish(index, r, 0);
+                *peeking = false;
+                match res {
+                    1.. => self.finish(index, 1, 0),
+                    0 => self.finish(index, 0, 0),
+                    _ if res == -libc::EAGAIN || res == -libc::EINTR => {
+                        // Nothing waiting and no end yet: wait again.
+                        if ending {
+                            self.finish(index, -libc::ECANCELED, 0);
+                        } else if res == -libc::EINTR {
+                            self.start_peek(index);
+                        } else {
+                            self.arm_poll_in(index, (libc::POLLIN | libc::POLLRDHUP) as u32);
+                        }
+                    }
+                    _ if res == -libc::ECANCELED => self.finish(index, res, 0),
+                    _ => {
+                        // The socket's error, which the peek took from the
+                        // socket: keep it for the next `Recv` (contract:
+                        // `Hangup` consumes no pending error). The peer has
+                        // reset or the connection failed, with nothing
+                        // waiting.
+                        let s = &mut self.slots[slot];
+                        if s.pending_error.is_none() {
+                            s.pending_error = Some(-res);
+                        }
+                        self.finish(index, 0, 0);
+                    }
+                }
             }
             // The poll fired: the peer's end or an error.
             Kind::ReadClosed => self.finish(index, res.min(0), 0),
@@ -1370,9 +1533,12 @@ impl UringBackend {
                     self.finish_send_op(index, res);
                 }
             }
-            Kind::Connect | Kind::DatagramSend | Kind::File | Kind::FsMeta | Kind::PidfdPoll => {
-                self.finish(index, res, 0)
-            }
+            Kind::Connect
+            | Kind::Shutdown
+            | Kind::DatagramSend
+            | Kind::File
+            | Kind::FsMeta
+            | Kind::PidfdPoll => self.finish(index, res, 0),
             Kind::RecvMsgMulti => {
                 let mut out_flags = 0u32;
                 if let Some(bid) = cqueue::buffer_select(flags) {
@@ -1471,8 +1637,76 @@ impl UringBackend {
                     return;
                 }
             }
-            Kind::Writable => unreachable!("a Writable has only room polls"),
+            Kind::Writable { .. } | Kind::SockOpt { .. } => {
+                unreachable!("a Writable has room polls and an install, a SockOpt an install")
+            }
         }
+    }
+
+    /// The `FIXED_FD_INSTALL` of operation `index` completed with `res`:
+    /// `installed` is the temporary descriptor, closed when it drops.
+    fn on_install(&mut self, index: u32, res: i32, installed: Option<OwnedFd>) {
+        let slot = self.ops[index as usize].slot as usize;
+        match self.ops[index as usize].kind {
+            Kind::SockOpt { level, name, value } => {
+                let r = match &installed {
+                    None => res,
+                    Some(fd) => match value {
+                        None => get_int_opt(fd.as_raw_fd(), level, name),
+                        Some(v) => set_u64_opt(fd.as_raw_fd(), level, name, v),
+                    },
+                };
+                self.finish(index, r, 0);
+            }
+            Kind::Writable { .. } => {
+                let e = match &installed {
+                    Some(fd) => socket_error(fd.as_raw_fd()),
+                    None => 0,
+                };
+                let s = &mut self.slots[slot];
+                if e > 0 && s.pending_error.is_none() {
+                    s.pending_error = Some(e);
+                }
+                let e = s.pending_error.unwrap_or(e);
+                self.finish(index, if e > 0 { -e } else { -libc::EPIPE }, 0);
+            }
+            _ => debug_assert!(false, "an install for an operation without one"),
+        }
+    }
+
+    /// Push a `FIXED_FD_INSTALL` of `index`'s socket, for a system call on a
+    /// temporary process descriptor (see [`on_install`](Self::on_install)).
+    fn push_install(&mut self, index: u32) {
+        let slot = self.ops[index as usize].slot;
+        // SAFETY: names no memory.
+        unsafe { self.push_op(index, TAG_INSTALL, sqe::Op::FixedFdInstall { index: slot }) };
+    }
+
+    /// Push `Hangup` `index`'s 1-byte `MSG_PEEK | MSG_DONTWAIT` receive,
+    /// which completes with the bytes waiting, 0 at the end, `-EAGAIN` with
+    /// neither, or the socket's error. It reads no byte from the socket.
+    fn start_peek(&mut self, index: u32) {
+        let slot = self.ops[index as usize].slot as usize;
+        let fd = self.sqe_fd(slot);
+        if let Kind::Hangup { peeking } = &mut self.ops[index as usize].kind {
+            *peeking = true;
+        }
+        let buf: *mut u8 = &mut *self.peek_buf;
+        // SAFETY: `peek_buf` is boxed and outlives the receive (or is leaked
+        // with it, see `Drop`).
+        unsafe {
+            self.push_op(
+                index,
+                TAG_MAIN,
+                sqe::Op::Recv {
+                    fd,
+                    buf,
+                    len: 1,
+                    flags: libc::MSG_PEEK | libc::MSG_DONTWAIT,
+                    poll_first: false,
+                },
+            )
+        };
     }
 
     fn on_room(&mut self, index: u32, res: i32, more: bool) {
@@ -1503,7 +1737,12 @@ impl UringBackend {
                     self.arm_room(index, true);
                 }
             }
-            Kind::Writable => {
+            Kind::Writable { probing } => {
+                if *probing {
+                    // The install that reads the error is in flight; a
+                    // multishot poll's later edge changes nothing.
+                    return;
+                }
                 if ending {
                     self.finish(index, -libc::ECANCELED, 0);
                     return;
@@ -1514,19 +1753,14 @@ impl UringBackend {
                 }
                 let revents = res as i16;
                 if revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
-                    let s = &mut self.slots[slot];
-                    let e = match s.pending_error {
-                        Some(e) => e,
-                        None => {
-                            let raw = s.fd.as_ref().map_or(-1, AsRawFd::as_raw_fd);
-                            let e = socket_error(raw);
-                            if e > 0 {
-                                s.pending_error = Some(e);
-                            }
-                            e
-                        }
-                    };
-                    self.finish(index, if e != 0 { -e } else { -libc::EPIPE }, 0);
+                    if let Some(e) = self.slots[slot].pending_error {
+                        self.finish(index, -e, 0);
+                    } else {
+                        // `SO_ERROR`, on a descriptor installed for the call
+                        // (`on_install`).
+                        *probing = true;
+                        self.push_install(index);
+                    }
                 } else if revents & libc::POLLOUT != 0 {
                     self.finish(index, 0, 0);
                 } else if room == Room::None && !more {
@@ -1541,11 +1775,21 @@ impl UringBackend {
         let slot = self.ops[index as usize].slot as usize;
         let fd = self.sqe_fd(slot);
         let s = &self.slots[slot];
-        let Kind::Recv { buf, len, dontwait } = self.ops[index as usize].kind else {
+        let Kind::Recv {
+            buf,
+            len,
+            dontwait,
+            probe,
+        } = self.ops[index as usize].kind
+        else {
             unreachable!()
         };
-        let poll_first = !dontwait && s.recv_drained && !s.unix;
-        let flags = if dontwait { libc::MSG_DONTWAIT } else { 0 };
+        let poll_first = !dontwait && !probe && s.recv_drained && !s.unix;
+        let flags = if dontwait || probe {
+            libc::MSG_DONTWAIT
+        } else {
+            0
+        };
         // SAFETY: the driver keeps `buf` valid until the final completion.
         unsafe {
             self.push_op(
@@ -1596,10 +1840,18 @@ impl UringBackend {
     /// Close `slot` once its `Close` has been submitted and nothing on it is
     /// left (contract 2), detaching already-completed zero-copy sends that are
     /// waiting only for `F_NOTIF` so closing a socket does not hold its slot
-    /// or `OwnedFd` until peer acknowledgement.
+    /// until peer acknowledgement.
+    ///
+    /// A stream socket has no process descriptor, so the system calls a close
+    /// needs go on the ring first, as a [`Lead::Close`]: a reset's disconnect
+    /// (unless one has already run), and before Linux 6.13 a graceful close's
+    /// `shutdown(SHUT_RDWR)`. Before 6.13 a file removed from the table is
+    /// released only after every earlier request on any fixed file, so the
+    /// FIN and the reset do not wait for the removal. The removal follows the
+    /// lead's completion ([`finish_close`](Self::finish_close)).
     fn try_close(&mut self, slot: usize) {
         let s = &self.slots[slot];
-        if s.close.is_none() || self.drained {
+        if s.close.is_none() || self.drained || s.lead != Lead::None {
             return;
         }
         if !s.ops.is_empty() || s.sqes != 0 {
@@ -1617,33 +1869,109 @@ impl UringBackend {
             }
             self.slots[slot].sqes = 0;
         }
-        let (user_data, reset) = self.slots[slot].close.take().unwrap();
+        let s = &self.slots[slot];
+        if s.kind == FdKind::Stream && s.fd.is_none() {
+            let reset = matches!(s.close, Some((_, true)));
+            let op = if reset && !s.disconnected {
+                Some(disconnect_op(slot))
+            } else if !reset && self.close_lead == CloseLead::Shutdown {
+                Some(sqe::Op::Shutdown {
+                    fd: sqe::Fd::Fixed(slot as u32),
+                    how: libc::SHUT_RDWR,
+                })
+            } else {
+                None
+            };
+            if let Some(op) = op {
+                self.push_lead(slot, Lead::Close, op);
+                return;
+            }
+        }
+        self.finish_close(slot);
+    }
+
+    /// Push `op`, `lead` of `slot`, on the slot's fixed file.
+    fn push_lead(&mut self, slot: usize, lead: Lead, op: sqe::Op) {
+        let s = &mut self.slots[slot];
+        debug_assert_eq!(s.lead, Lead::None);
+        s.lead = lead;
+        s.sqes += 1;
+        let ud = encode(TAG_SLOT, slot as u32, s.generation);
+        // SAFETY: a disconnect names `DISCONNECT_ADDR`, a static; a shutdown
+        // names no memory.
+        unsafe { self.push(Sqe::new(op, ud)) };
+    }
+
+    /// The completion of `slot`'s [`Lead`].
+    fn on_lead(&mut self, slot: usize, generation: u32) {
+        let Some(s) = self.slots.get_mut(slot) else {
+            return;
+        };
+        if s.generation & GEN_MASK != generation {
+            debug_assert!(false, "a lead completion outlived its slot");
+            return;
+        }
+        let lead = std::mem::replace(&mut s.lead, Lead::None);
+        s.sqes -= 1;
+        match lead {
+            Lead::Disconnect => {
+                s.disconnected = true;
+                // The cancel waited for the disconnect, so it cannot end it.
+                if self.slots[slot].sqes > self.detachable_zc_sqes(slot) {
+                    let fd = self.sqe_fd(slot);
+                    // SAFETY: names no memory.
+                    unsafe {
+                        self.push(Sqe::new(
+                            sqe::Op::CancelFdAll { fd },
+                            encode(TAG_IGNORE, 0, 0),
+                        ))
+                    };
+                }
+                self.try_close(slot);
+            }
+            Lead::Close => self.finish_close(slot),
+            Lead::None => debug_assert!(false, "a lead completion with no lead"),
+        }
+    }
+
+    /// Remove `slot`'s file from the table, close its process descriptor if
+    /// it keeps one, free the slot and complete its `Close`.
+    fn finish_close(&mut self, slot: usize) {
+        let Some((user_data, _)) = self.slots[slot].close.take() else {
+            return;
+        };
         let s = &mut self.slots[slot];
         let fd = s.fd.take();
-        if let Some(fd) = &fd {
-            let raw = fd.as_raw_fd();
-            if s.kind == FdKind::Stream {
-                if reset {
-                    set_linger_zero(raw);
-                    disconnect(raw);
-                } else if self.close_lead == CloseLead::Shutdown {
-                    // SAFETY: `raw` is open.
-                    unsafe { libc::shutdown(raw, libc::SHUT_RDWR) };
-                }
-            }
-            if s.fixed {
-                let _ = self.ring.register_files_update(slot as u32, &[-1]);
-            }
+        #[cfg(test)]
+        drop(s.test_fd.take());
+        if s.fixed {
+            let _ = self.ring.register_files_update(slot as u32, &[-1]);
         }
         drop(fd);
         let s = &mut self.slots[slot];
+        s.live = false;
         s.generation = s.generation.wrapping_add(1);
         s.fixed = false;
+        s.lead = Lead::None;
+        s.disconnected = false;
         s.pending_error = None;
         s.recv_drained = false;
         self.free_slots.push(slot as u32);
         self.open -= 1;
         self.complete_now(user_data, 0);
+    }
+}
+
+/// The disconnect of `slot`'s fixed file: `IORING_OP_CONNECT` to
+/// `AF_UNSPEC`. On TCP it sends a reset and purges the write queue, so the
+/// notifications of zero-copy sends land without the peer's acknowledgement.
+/// On a Unix-domain socket it fails, and the close that follows ends the
+/// connection.
+fn disconnect_op(slot: usize) -> sqe::Op {
+    sqe::Op::Connect {
+        fd: sqe::Fd::Fixed(slot as u32),
+        addr: &raw const DISCONNECT_ADDR,
+        addrlen: std::mem::size_of::<libc::sockaddr>() as libc::socklen_t,
     }
 }
 
@@ -1683,35 +2011,6 @@ fn first_unsent_slice(iov: &[libc::iovec], progress: usize) -> Option<(*const u8
         skip = 0;
     }
     None
-}
-
-/// Bytes waiting in the socket's receive queue (`FIONREAD`), or 0 on error.
-/// Unlike a peek it leaves the socket's pending error in place.
-fn fionread(fd: RawFd) -> i32 {
-    let mut n: libc::c_int = 0;
-    // SAFETY: `n` outlives the call.
-    if unsafe { libc::ioctl(fd, libc::FIONREAD, &mut n) } < 0 {
-        0
-    } else {
-        n
-    }
-}
-
-/// Reset a TCP connection now: `connect` to `AF_UNSPEC` disconnects it and
-/// sends a reset. A failure (on a Unix-domain socket) is ignored; the close
-/// that follows ends the connection.
-fn disconnect(fd: RawFd) {
-    // SAFETY: plain data.
-    let mut addr: libc::sockaddr = unsafe { std::mem::zeroed() };
-    addr.sa_family = libc::AF_UNSPEC as libc::sa_family_t;
-    // SAFETY: `addr` outlives the call.
-    unsafe {
-        libc::connect(
-            fd,
-            &raw const addr,
-            std::mem::size_of::<libc::sockaddr>() as libc::socklen_t,
-        );
-    }
 }
 
 /// Whether `fd` is an `AF_UNIX` socket.
@@ -1755,6 +2054,14 @@ impl CompletionBackend for UringBackend {
         UringBackend::for_worker(&config, limits).map_err(to_io)
     }
 
+    /// A stream socket or a file goes into the ring's fixed file table, and
+    /// its process descriptor is closed: the ring's reference keeps the
+    /// socket or file open, so a connection counts once against
+    /// `RLIMIT_NOFILE`, not per worker. A stream socket the table cannot take
+    /// is refused (`EMFILE`, or the table update's error). A file it cannot
+    /// take keeps its process descriptor and is used through it. A datagram
+    /// socket keeps its process descriptor, for `RecvFrom` and `try_send_to`,
+    /// and is also put in the table when it has room.
     fn register(&mut self, fd: OwnedFd, kind: FdKind) -> io::Result<UringFd> {
         debug_assert!(!self.drained, "register after drain (contract 8)");
         if self.open >= self.limits.max_fds {
@@ -1768,30 +2075,70 @@ impl CompletionBackend for UringBackend {
         if kind == FdKind::Datagram {
             set_nonblocking(raw)?;
         }
-        let slot = match self.free_slots.pop() {
-            Some(slot) => slot,
-            None => {
-                self.slots.push(Slot {
-                    fd: None,
-                    kind,
-                    generation: 0,
-                    fixed: false,
-                    unix: false,
-                    recv_drained: false,
-                    pending_error: None,
-                    ops: Vec::new(),
-                    sqes: 0,
-                    close: None,
-                });
-                (self.slots.len() - 1) as u32
+        let unix = kind == FdKind::Stream && is_unix(raw);
+        let limit = self.table.min(sqe::MAX_FILE_INDEX + 1);
+        // A free slot inside the table, else a new one while the table has
+        // room; past the table only a datagram socket or a file.
+        let slot = if let Some(pos) = self.free_slots.iter().rposition(|&s| s < limit) {
+            self.free_slots.swap_remove(pos)
+        } else if (self.slots.len() as u32) < limit || kind != FdKind::Stream {
+            match self.free_slots.pop() {
+                Some(slot) => slot,
+                None => {
+                    self.slots.push(Slot {
+                        fd: None,
+                        live: false,
+                        #[cfg(test)]
+                        test_fd: None,
+                        kind,
+                        generation: 0,
+                        fixed: false,
+                        lead: Lead::None,
+                        disconnected: false,
+                        unix: false,
+                        recv_drained: false,
+                        pending_error: None,
+                        ops: Vec::new(),
+                        sqes: 0,
+                        close: None,
+                    });
+                    (self.slots.len() - 1) as u32
+                }
             }
+        } else {
+            return Err(io::Error::from_raw_os_error(libc::EMFILE));
         };
-        let fixed = slot < self.table && self.ring.register_files_update(slot, &[raw]).is_ok();
+        let fixed = if slot < limit {
+            self.ring.register_files_update(slot, &[raw])
+        } else {
+            Err(io::Error::from_raw_os_error(libc::EMFILE))
+        };
+        let fixed = match fixed {
+            Ok(()) => true,
+            Err(e) if kind == FdKind::Stream => {
+                self.free_slots.push(slot);
+                return Err(e);
+            }
+            Err(_) => false,
+        };
+        #[cfg(test)]
+        let test_fd = (self.keep_test_fds && kind == FdKind::Stream)
+            .then(|| fd.try_clone().ok())
+            .flatten();
         let s = &mut self.slots[slot as usize];
-        s.fd = Some(fd);
+        #[cfg(test)]
+        {
+            s.test_fd = test_fd;
+        }
+        // The table holds its own reference: closing the process descriptor
+        // leaves the socket or file open.
+        s.fd = (!fixed || kind == FdKind::Datagram).then_some(fd);
+        s.live = true;
         s.kind = kind;
         s.fixed = fixed;
-        s.unix = kind == FdKind::Stream && is_unix(raw);
+        s.lead = Lead::None;
+        s.disconnected = false;
+        s.unix = unix;
         s.recv_drained = false;
         s.pending_error = None;
         self.open += 1;
@@ -1982,9 +2329,11 @@ impl CompletionBackend for UringBackend {
                     // If a zero-copy send is awaiting its notification on a
                     // reset close, discard the socket's queued bytes now so the
                     // kernel posts `F_NOTIF` instead of waiting for a peer ACK.
+                    // The cancel follows the disconnect's completion
+                    // (`on_lead`), so it cannot end the disconnect.
                     if stream && reset && self.has_zc_send(slot) {
-                        set_linger_zero(raw);
-                        disconnect(raw);
+                        self.push_lead(slot, Lead::Disconnect, disconnect_op(slot));
+                        return Ok(());
                     }
                     // SAFETY: names no memory.
                     unsafe {
@@ -1996,52 +2345,30 @@ impl CompletionBackend for UringBackend {
                 }
                 self.try_close(slot);
             }
-            Op::Recv { buf, len, .. } if stream => {
-                if let Some(e) = self.slots[slot].pending_error
-                    && fionread(raw) == 0
-                {
-                    self.slots[slot].pending_error = None;
-                    self.complete_now(user_data, -e);
-                    return Ok(());
-                }
+            Op::Recv { buf, len, .. } | Op::RecvDontWait { buf, len, .. } if stream => {
+                // With a kept error the receive does not wait: the error is
+                // reported once no byte is waiting ahead of it.
+                let probe = self.slots[slot].pending_error.is_some();
                 let index = self.new_op(
                     user_data,
                     slot,
                     Kind::Recv {
                         buf,
                         len,
-                        dontwait: false,
-                    },
-                );
-                self.last_recv_poll_first = self.start_recv(index);
-            }
-            Op::RecvDontWait { buf, len, .. } if stream => {
-                if let Some(e) = self.slots[slot].pending_error
-                    && fionread(raw) == 0
-                {
-                    self.slots[slot].pending_error = None;
-                    self.complete_now(user_data, -e);
-                    return Ok(());
-                }
-                let index = self.new_op(
-                    user_data,
-                    slot,
-                    Kind::Recv {
-                        buf,
-                        len,
-                        dontwait: true,
+                        dontwait: matches!(op, Op::RecvDontWait { .. }),
+                        probe,
                     },
                 );
                 self.last_recv_poll_first = self.start_recv(index);
             }
             Op::Hangup { .. } if stream => {
+                let index = self.new_op(user_data, slot, Kind::Hangup { peeking: false });
                 if self.slots[slot].pending_error.is_some() {
-                    let r = if fionread(raw) > 0 { 1 } else { 0 };
-                    self.complete_now(user_data, r);
-                    return Ok(());
+                    // The socket has already failed: no need to wait.
+                    self.start_peek(index);
+                } else {
+                    self.arm_poll_in(index, (libc::POLLIN | libc::POLLRDHUP) as u32);
                 }
-                let index = self.new_op(user_data, slot, Kind::Hangup);
-                self.arm_poll_in(index, (libc::POLLIN | libc::POLLRDHUP) as u32);
             }
             Op::ReadClosed { .. } if stream => {
                 // `POLLERR` and `POLLHUP` are reported whatever the mask.
@@ -2094,17 +2421,22 @@ impl CompletionBackend for UringBackend {
                 self.submit_send(user_data, slot, iov, vectored, true, reg_slot);
             }
             Op::Writable { .. } if stream => {
-                let index = self.new_op(user_data, slot, Kind::Writable);
+                let index = self.new_op(user_data, slot, Kind::Writable { probing: false });
                 self.arm_room(index, false);
             }
             Op::ShutdownWrite { .. } if stream => {
-                // SAFETY: `raw` is the slot's open socket.
-                let r = if unsafe { libc::shutdown(raw, libc::SHUT_WR) } < 0 {
-                    -errno()
-                } else {
-                    0
+                let index = self.new_op(user_data, slot, Kind::Shutdown);
+                // SAFETY: names no memory.
+                unsafe {
+                    self.push_op(
+                        index,
+                        TAG_MAIN,
+                        sqe::Op::Shutdown {
+                            fd,
+                            how: libc::SHUT_WR,
+                        },
+                    )
                 };
-                self.complete_now(user_data, r);
             }
             Op::Connect { addr, addr_len, .. } if stream => {
                 let index = self.new_op(user_data, slot, Kind::Connect);
@@ -2191,15 +2523,37 @@ impl CompletionBackend for UringBackend {
                     );
                 }
             }
-            Op::SockOpt { level, name, .. } if stream || datagram => {
+            // A datagram socket keeps its process descriptor; a stream's
+            // option is read or set on one installed for the call.
+            Op::SockOpt { level, name, .. } if datagram => {
                 let r = get_int_opt(raw, level, name);
                 self.complete_now(user_data, r);
             }
             Op::SetSockOpt {
                 level, name, value, ..
-            } if stream || datagram => {
+            } if datagram => {
                 let r = set_u64_opt(raw, level, name, value);
                 self.complete_now(user_data, r);
+            }
+            Op::SockOpt { level, name, .. } if stream => {
+                let kind = Kind::SockOpt {
+                    level,
+                    name,
+                    value: None,
+                };
+                let index = self.new_op(user_data, slot, kind);
+                self.push_install(index);
+            }
+            Op::SetSockOpt {
+                level, name, value, ..
+            } if stream => {
+                let kind = Kind::SockOpt {
+                    level,
+                    name,
+                    value: Some(value),
+                };
+                let index = self.new_op(user_data, slot, kind);
+                self.push_install(index);
             }
             Op::Read {
                 offset,
@@ -2324,7 +2678,7 @@ impl CompletionBackend for UringBackend {
                         && if file {
                             matches!(e.kind, Kind::File)
                         } else {
-                            matches!(e.kind, Kind::Recv { .. } | Kind::Hangup)
+                            matches!(e.kind, Kind::Recv { .. } | Kind::Hangup { .. })
                         }
                 });
                 match found {
@@ -2402,21 +2756,14 @@ impl CompletionBackend for UringBackend {
     /// Ends every operation waiting inside the backend with `-ECANCELED`,
     /// cancels those in the ring and reaps their completions until none is
     /// left or `deadline` passes. A pending `Close` completes with
-    /// `-ECANCELED`, after resetting its stream if `reset` is set; the
-    /// descriptors close when the backend drops.
+    /// `-ECANCELED`, after disconnecting its stream if `reset` is set (the
+    /// cancel follows the disconnect's completion); the sockets and files
+    /// close when the backend drops, which closes the ring and its file
+    /// table.
     fn drain(&mut self, out: &mut Vec<Completion>, deadline: Instant) -> io::Result<usize> {
         self.drained = true;
         let mut zc_deferred = Vec::new();
         for slot in 0..self.slots.len() {
-            // A reset `Close` still waiting for its ring operations is
-            // cancelled below, so reset the connection here, as `try_close`
-            // does.
-            let s = &self.slots[slot];
-            if s.kind == FdKind::Stream && s.fd.is_some() && matches!(s.close, Some((_, true))) {
-                let raw = self.raw(slot);
-                set_linger_zero(raw);
-                disconnect(raw);
-            }
             let waiting: Vec<u32> = self.slots[slot]
                 .ops
                 .iter()
@@ -2430,7 +2777,19 @@ impl CompletionBackend for UringBackend {
                     self.finish(i, -libc::ECANCELED, 0);
                 }
             }
-            if self.slots[slot].sqes > 0 && self.slots[slot].fd.is_some() {
+            let s = &self.slots[slot];
+            if !s.live || s.lead != Lead::None {
+                // A lead in flight pushes the cancel or ends the close.
+                continue;
+            }
+            // A reset `Close` still waiting for its ring operations is reset
+            // here, as `try_close` would; the cancel follows the disconnect's
+            // completion (`on_lead`).
+            if s.kind == FdKind::Stream && !s.disconnected && matches!(s.close, Some((_, true))) {
+                self.push_lead(slot, Lead::Disconnect, disconnect_op(slot));
+                continue;
+            }
+            if self.slots[slot].sqes > 0 {
                 if self.slots[slot].kind == FdKind::Stream && self.has_zc_send(slot) {
                     zc_deferred.push(slot);
                 }
@@ -2492,7 +2851,8 @@ impl CompletionBackend for UringBackend {
                 let now = Instant::now();
                 let mut still_deferred = Vec::new();
                 for slot in zc_deferred.drain(..) {
-                    if self.slots[slot].sqes == 0 || self.slots[slot].fd.is_none() {
+                    let s = &self.slots[slot];
+                    if s.sqes == 0 || !s.live || s.lead != Lead::None {
                         continue;
                     }
                     if self.has_zc_send(slot) {
@@ -2500,9 +2860,13 @@ impl CompletionBackend for UringBackend {
                             still_deferred.push(slot);
                             continue;
                         }
-                        let raw = self.raw(slot);
-                        set_linger_zero(raw);
-                        disconnect(raw);
+                        if !self.slots[slot].disconnected {
+                            // Discard the queued bytes so the notifications
+                            // land; the cancel follows (`on_lead`).
+                            self.push_lead(slot, Lead::Disconnect, disconnect_op(slot));
+                            pushed_cancel = true;
+                            continue;
+                        }
                     }
                     let fd = self.sqe_fd(slot);
                     // SAFETY: names no memory.
@@ -2581,6 +2945,7 @@ impl Drop for UringBackend {
         self.reap();
         if self.kernel_sqes > 0 {
             std::mem::forget(std::mem::replace(&mut self.wake_buf, Box::new(0)));
+            std::mem::forget(std::mem::replace(&mut self.peek_buf, Box::new(0)));
             std::mem::forget(std::mem::take(&mut self.ops));
         } else {
             self.unregister_all_regions();
@@ -2652,7 +3017,252 @@ mod tests {
     use super::*;
     use crate::backend::portable::mio::tests::LoopbackHarness;
 
-    contract_tests!(loopback, LoopbackHarness::with_setup(UringBackend::setup));
+    /// The backend as production runs it: no test duplicate of a stream's
+    /// descriptor, so the contract runs on sockets with no process
+    /// descriptor.
+    fn setup_without_fds(limits: &Limits) -> io::Result<UringBackend> {
+        let mut b = UringBackend::setup(limits)?;
+        b.set_keep_test_fds(false);
+        Ok(b)
+    }
+
+    contract_tests!(loopback, LoopbackHarness::with_setup(setup_without_fds));
+
+    /// The inode of socket `fd`.
+    fn socket_inode(fd: RawFd) -> u64 {
+        // SAFETY: plain data.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `st` outlives the call.
+        assert_eq!(unsafe { libc::fstat(fd, &mut st) }, 0);
+        st.st_ino
+    }
+
+    /// Whether any descriptor of this process refers to the socket with
+    /// inode `ino`. Reading links rather than counting entries keeps it
+    /// right while other tests open descriptors.
+    fn process_holds_socket(ino: u64) -> bool {
+        let want = format!("socket:[{ino}]");
+        std::fs::read_dir("/proc/self/fd")
+            .expect("read /proc/self/fd")
+            .filter_map(Result::ok)
+            .any(|e| std::fs::read_link(e.path()).is_ok_and(|l| l.as_os_str() == want.as_str()))
+    }
+
+    fn submit_now(b: &mut UringBackend, op: Op<UringFd>, ud: u64) {
+        // SAFETY: the operations these tests submit name no memory, or
+        // memory that outlives their completion.
+        unsafe { b.submit(op, ud) }.expect("submit");
+    }
+
+    /// A stream socket keeps no process descriptor once registered, and
+    /// socket options, `ShutdownWrite`, `Hangup` and `Close` work on it
+    /// through the ring, on TCP and on a Unix-domain socket.
+    #[test]
+    fn stream_sockets_keep_no_process_descriptor() {
+        use crate::backend::completion_backend::contract::Harness;
+        use std::os::unix::net::UnixStream;
+        let h = LoopbackHarness::with_setup(setup_without_fds);
+        let mut b = setup_without_fds(&h.limits()).expect("setup");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let tcp_peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (tcp_ours, _) = listener.accept().expect("accept");
+        let (unix_ours, unix_peer) = UnixStream::pair().expect("pair");
+        let timeout = Some(Duration::from_secs(5));
+        tcp_peer.set_read_timeout(timeout).expect("timeout");
+        unix_peer.set_read_timeout(timeout).expect("timeout");
+        let pairs: Vec<(OwnedFd, Box<dyn std::io::Read>, &str)> = vec![
+            (tcp_ours.into(), Box::new(tcp_peer), "tcp"),
+            (unix_ours.into(), Box::new(unix_peer), "unix"),
+        ];
+        let mut out = Vec::new();
+        let mut ud = 100;
+        for (ours, mut peer, what) in pairs {
+            let ino = socket_inode(ours.as_raw_fd());
+            let fd = b.register(ours, FdKind::Stream).expect("register");
+            assert!(!process_holds_socket(ino), "{what}: a process descriptor");
+            assert_eq!(b.raw_fd(fd), None, "{what}");
+
+            ud += 1;
+            let get = ud;
+            let op = Op::SockOpt {
+                fd,
+                level: libc::SOL_SOCKET,
+                name: libc::SO_SNDBUF,
+            };
+            submit_now(&mut b, op, get);
+            let c = wait_final(&mut b, get, &mut out);
+            assert!(c.result > 0, "{what}: SO_SNDBUF {c:?}");
+
+            ud += 1;
+            let set = ud;
+            let op = Op::SetSockOpt {
+                fd,
+                level: libc::SOL_SOCKET,
+                name: libc::SO_MAX_PACING_RATE,
+                value: 1 << 30,
+            };
+            submit_now(&mut b, op, set);
+            assert_eq!(wait_final(&mut b, set, &mut out).result, 0, "{what}");
+            // The descriptors installed for the calls are closed.
+            assert!(
+                !process_holds_socket(ino),
+                "{what}: an installed descriptor"
+            );
+
+            // No bytes and no end: the `Hangup` waits.
+            ud += 1;
+            let hangup = ud;
+            submit_now(&mut b, Op::Hangup { fd }, hangup);
+            b.wait(&mut out, Some(Duration::from_millis(50)))
+                .expect("wait");
+            assert!(
+                !out.iter().any(|c| c.user_data == hangup),
+                "{what}: a Hangup completed with nothing to report: {out:?}"
+            );
+
+            ud += 1;
+            let shut = ud;
+            // A `Hangup` is receive-side and `ShutdownWrite` send-side.
+            submit_now(&mut b, Op::ShutdownWrite { fd }, shut);
+            assert_eq!(wait_final(&mut b, shut, &mut out).result, 0, "{what}");
+            let mut buf = [0u8; 8];
+            assert_eq!(peer.read(&mut buf).expect("peer read"), 0, "{what}: no FIN");
+
+            // The peer's close ends the `Hangup` with 0.
+            drop(peer);
+            assert_eq!(wait_final(&mut b, hangup, &mut out).result, 0, "{what}");
+
+            ud += 1;
+            let close = ud;
+            submit_now(&mut b, Op::Close { fd, reset: false }, close);
+            assert_eq!(wait_final(&mut b, close, &mut out).result, 0, "{what}");
+        }
+        assert_eq!(
+            b.drain(&mut out, Instant::now() + Duration::from_secs(5))
+                .expect("drain"),
+            0
+        );
+    }
+
+    /// On a socket with no process descriptor: a `Hangup` reports bytes
+    /// with 1; after a peer reset a `Writable` reads the error through an
+    /// installed descriptor and the next `Recv` reports it; a reset `Close`
+    /// resets the peer.
+    #[test]
+    fn hangup_writable_and_reset_close_without_a_process_descriptor() {
+        use crate::backend::completion_backend::contract::{Harness, PeerState};
+        let mut h = LoopbackHarness::with_setup(setup_without_fds);
+        let mut b = h.setup();
+        let mut out = Vec::new();
+
+        // Bytes waiting: 1, and the bytes stay for the `Recv`.
+        let (fd, mut peer) = h.stream(&mut b);
+        h.peer_write(&mut b, &mut peer, b"abc");
+        submit_now(&mut b, Op::Hangup { fd }, 1);
+        assert_eq!(wait_final(&mut b, 1, &mut out).result, 1);
+        let mut buf = [0u8; 8];
+        let op = Op::Recv {
+            fd,
+            buf: buf.as_mut_ptr(),
+            len: buf.len() as u32,
+        };
+        submit_now(&mut b, op, 2);
+        assert_eq!(wait_final(&mut b, 2, &mut out).result, 3);
+        assert_eq!(&buf[..3], b"abc");
+        // A reset `Close` resets the peer.
+        submit_now(&mut b, Op::Close { fd, reset: true }, 3);
+        assert_eq!(wait_final(&mut b, 3, &mut out).result, 0);
+        let mut got = Vec::new();
+        let end = Instant::now() + Duration::from_secs(5);
+        loop {
+            match h.peer_read(&mut b, &mut peer, &mut got) {
+                PeerState::Reset => break,
+                state => {
+                    assert!(Instant::now() < end, "the peer saw {state:?}, not a reset");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+
+        // A peer reset: `Writable` reports it, read through an installed
+        // descriptor, and the following `Recv` reports it too.
+        let (fd, mut peer) = h.stream(&mut b);
+        h.peer_reset(&mut b, &mut peer);
+        // Let the reset arrive before the poll, which otherwise reports room.
+        std::thread::sleep(Duration::from_millis(50));
+        submit_now(&mut b, Op::Writable { fd }, 4);
+        assert_eq!(wait_final(&mut b, 4, &mut out).result, -libc::ECONNRESET);
+        let op = Op::Recv {
+            fd,
+            buf: buf.as_mut_ptr(),
+            len: buf.len() as u32,
+        };
+        submit_now(&mut b, op, 5);
+        assert_eq!(wait_final(&mut b, 5, &mut out).result, -libc::ECONNRESET);
+        submit_now(&mut b, Op::Close { fd, reset: false }, 6);
+        assert_eq!(wait_final(&mut b, 6, &mut out).result, 0);
+
+        assert_eq!(
+            b.drain(&mut out, Instant::now() + Duration::from_secs(5))
+                .expect("drain"),
+            0
+        );
+    }
+
+    /// A stream socket the fixed file table has no room for is refused; a
+    /// datagram socket is kept through its process descriptor; a slot a
+    /// `Close` frees takes the next stream.
+    #[test]
+    fn a_stream_the_table_cannot_take_is_refused() {
+        let limits = Limits {
+            max_fds: 8,
+            max_in_flight: 16,
+            max_file_ops: 0,
+        };
+        let mut b = setup_without_fds(&limits).expect("setup");
+        // A table of two slots, as a soft `RLIMIT_NOFILE` of 2 would size it.
+        b.table = 2;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().unwrap();
+        let mut peers = Vec::new();
+        let accept = |peers: &mut Vec<std::net::TcpStream>| {
+            peers.push(std::net::TcpStream::connect(addr).unwrap());
+            OwnedFd::from(listener.accept().unwrap().0)
+        };
+        let first = b
+            .register(accept(&mut peers), FdKind::Stream)
+            .expect("register");
+        let _second = b
+            .register(accept(&mut peers), FdKind::Stream)
+            .expect("register");
+        let err = b
+            .register(accept(&mut peers), FdKind::Stream)
+            .expect_err("no table slot");
+        assert_eq!(err.raw_os_error(), Some(libc::EMFILE));
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("udp");
+        let dgram = b
+            .register(udp.into(), FdKind::Datagram)
+            .expect("a datagram socket past the table");
+        assert!(b.raw_fd(dgram).is_some(), "keeps its descriptor");
+
+        let mut out = Vec::new();
+        let close = Op::Close {
+            fd: first,
+            reset: false,
+        };
+        submit_now(&mut b, close, 1);
+        assert_eq!(wait_final(&mut b, 1, &mut out).result, 0);
+        let fd = b
+            .register(accept(&mut peers), FdKind::Stream)
+            .expect("the freed slot");
+        assert_eq!(fd.slot, first.slot);
+        assert_ne!(fd, first, "a new generation");
+        assert_eq!(
+            b.drain(&mut out, Instant::now() + Duration::from_secs(5))
+                .expect("drain"),
+            0
+        );
+    }
 
     /// A backend whose submission queue holds 8 entries, fewer than the
     /// harness's 64 operations in flight, so pushes find the queue full and

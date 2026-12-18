@@ -23,6 +23,7 @@ use super::event_loop::AsyncEventLoop;
 impl DriverLaunch for Driver {
     const MERGED_ACCEPT: bool = true;
     const PER_TABLE_FILES: bool = true;
+    const PER_TABLE_CONNECTIONS: bool = true;
 
     fn check_kernel() -> Result<(), crate::error::Error> {
         check_kernel_floor(crate::memlock::KernelVersion::current())

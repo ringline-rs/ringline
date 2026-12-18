@@ -2580,8 +2580,9 @@ impl RinglineBuilder {
 /// slots and the kernel checks that count against RLIMIT_NOFILE per ring, so
 /// the requirement does not scale with the worker count. On mio each of these
 /// holds a real fd in every worker, so the requirement scales with the worker
-/// count. Both add headroom for ring fds, eventfds, the listen socket and
-/// stdio.
+/// count. The `ringline_uring_backend` build counts connections as io_uring
+/// does and the extra slots as mio does (`nofile_requirement`). All add
+/// headroom for ring fds, eventfds, the listen socket and stdio.
 fn ensure_nofile_limit(
     config: &crate::config::Config,
     num_workers: usize,
@@ -2633,28 +2634,42 @@ fn ensure_nofile_limit(
 }
 
 /// The RLIMIT_NOFILE this build's backend needs for `config` with
-/// `num_workers` workers. On io_uring, connections and the extra slots live
-/// in each worker's fixed file table, and the kernel checks the limit per
-/// table, so neither scales with the worker count. On mio they are real
-/// descriptors held in each worker, and with TLS configured each worker can
-/// also hold the descriptors of closed TLS connections whose close drain
-/// runs (`backend::close_drain_cap`).
+/// `num_workers` workers.
+///
+/// - io_uring: connections and the extra slots live in each worker's fixed
+///   file table, and the kernel checks the limit per table, so neither
+///   scales with the worker count.
+/// - mio and Ringkern: they are process descriptors held in each worker, and
+///   with TLS configured each worker can also hold the descriptors of closed
+///   TLS connections whose close drain runs (`backend::close_drain_cap`).
+/// - The portable driver in the `ringline_uring_backend` build: connections,
+///   and the closed TLS connections a close drain holds, are only in each
+///   worker's fixed file table, so they count once; each worker keeps a
+///   process descriptor for each UDP socket and each open file, so the extra
+///   slots count per worker.
 #[cfg_attr(target_os = "hermit", allow(dead_code))]
 fn nofile_requirement(config: &crate::config::Config, num_workers: usize) -> u64 {
-    let conn_fds = config.max_connections as u64;
-    let extra_slots = config.extra_fixed_file_slots() as u64;
-    let (conn_fds, extra_slots) = if ActiveDriver::PER_TABLE_FILES {
-        (conn_fds, extra_slots)
+    let workers = num_workers as u64;
+    // The io_uring driver's close drain is a request in the close chain and
+    // holds no descriptor.
+    let drain_fds = if !ActiveDriver::PER_TABLE_FILES
+        && (config.tls.is_some() || config.tls_client.is_some())
+    {
+        crate::backend::close_drain_cap(config.max_connections) as u64
     } else {
-        let drain_fds = if config.tls.is_some() || config.tls_client.is_some() {
-            crate::backend::close_drain_cap(config.max_connections) as u64
-        } else {
-            0
-        };
-        (
-            (conn_fds + drain_fds) * num_workers as u64,
-            extra_slots * num_workers as u64,
-        )
+        0
+    };
+    let conns = config.max_connections as u64 + drain_fds;
+    let conn_fds = if ActiveDriver::PER_TABLE_CONNECTIONS {
+        conns
+    } else {
+        conns * workers
+    };
+    let extra_slots = config.extra_fixed_file_slots() as u64;
+    let extra_slots = if ActiveDriver::PER_TABLE_FILES {
+        extra_slots
+    } else {
+        extra_slots * workers
     };
     required_nofile(conn_fds, extra_slots, num_workers)
 }
@@ -4713,13 +4728,21 @@ mod nofile_tests {
         let required = nofile_requirement(&config, 4);
         #[cfg(has_io_uring)]
         assert_eq!(required, 100 + 5 + 4 * 8 + 64, "per-ring table slots");
-        #[cfg(not(has_io_uring))]
+        #[cfg(uring_engine_only)]
+        assert_eq!(
+            required,
+            100 + 4 * 5 + 4 * 8 + 64,
+            "connections in each table, UDP sockets and files per worker"
+        );
+        #[cfg(not(any(has_io_uring, uring_engine_only)))]
         assert_eq!(required, 4 * (100 + 5) + 4 * 8 + 64, "real fds per worker");
     }
 
-    /// On mio a closed TLS connection's descriptor can be held for its
-    /// close drain after its slot is released, so with TLS configured each
-    /// worker needs room for `close_drain_cap` more descriptors.
+    /// On the portable driver a closed TLS connection's descriptor can be
+    /// held for its close drain after its slot is released, so with TLS
+    /// configured each worker needs room for `close_drain_cap` more: process
+    /// descriptors on mio, counted per worker, and fixed-file slots in the
+    /// `ringline_uring_backend` build, counted once.
     #[test]
     fn nofile_requirement_counts_tls_close_drains() {
         let tls = |max_connections| {
@@ -4740,7 +4763,16 @@ mod nofile_tests {
             assert_eq!(small, 100 + 3 + 2 * 8 + 64, "no descriptor held");
             assert_eq!(large, 1000 + 3 + 2 * 8 + 64, "no descriptor held");
         }
-        #[cfg(not(has_io_uring))]
+        #[cfg(uring_engine_only)]
+        {
+            assert_eq!(
+                small,
+                100 + 100 + 2 * 3 + 2 * 8 + 64,
+                "cap = max_connections"
+            );
+            assert_eq!(large, 1000 + 256 + 2 * 3 + 2 * 8 + 64, "cap = 256");
+        }
+        #[cfg(not(any(has_io_uring, uring_engine_only)))]
         {
             assert_eq!(
                 small,
@@ -4760,7 +4792,9 @@ mod nofile_tests {
         let required = nofile_requirement(&config, 2);
         #[cfg(has_io_uring)]
         assert_eq!(required, 100 + 3 + 5 + 2 * 8 + 64);
-        #[cfg(not(has_io_uring))]
+        #[cfg(uring_engine_only)]
+        assert_eq!(required, 100 + 2 * (3 + 5) + 2 * 8 + 64);
+        #[cfg(not(any(has_io_uring, uring_engine_only)))]
         assert_eq!(required, 2 * (100 + 3 + 5) + 2 * 8 + 64);
     }
 
