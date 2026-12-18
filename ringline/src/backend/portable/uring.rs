@@ -386,6 +386,14 @@ pub(crate) struct UringBackend {
     /// What this backend has added to `metrics::RING_PUSH_RETRIES_PENDING`
     /// (`publish_push_retries`).
     published_push_retries: i64,
+    /// When the current run of refused pushes began: set when
+    /// `push_retries_pending` turns nonzero, cleared when it returns to 0.
+    push_retries_since: Option<Instant>,
+    /// Whether the current run of refused pushes has been logged
+    /// (`note_push_retries`).
+    push_retries_reported: bool,
+    /// `Config::worker_index`, for the log line.
+    worker_index: usize,
     /// Set when the wake read completes, cleared by `take_woken`.
     woken: bool,
     drained: bool,
@@ -482,6 +490,9 @@ impl UringBackend {
             backstop_at: None,
             last_recv_poll_first: false,
             published_push_retries: 0,
+            push_retries_since: None,
+            push_retries_reported: false,
+            worker_index: config.worker_index,
             woken: false,
             drained: false,
         };
@@ -1201,13 +1212,43 @@ impl UringBackend {
 
     /// Publish `push_retries_pending` to
     /// `metrics::RING_PUSH_RETRIES_PENDING` as a change to this backend's
-    /// share.
+    /// share, and report a long run of refusals (`note_push_retries`).
     fn publish_push_retries(&mut self) {
-        let pending = self.push_retries_pending() as i64;
-        let delta = pending - self.published_push_retries;
+        let pending = self.push_retries_pending();
+        let delta = pending as i64 - self.published_push_retries;
         if delta != 0 {
             crate::metrics::RING_PUSH_RETRIES_PENDING.add(delta);
-            self.published_push_retries = pending;
+            self.published_push_retries = pending as i64;
+        }
+        self.note_push_retries(pending, Instant::now);
+    }
+
+    /// Once pushes have been owed for `PUSH_RETRY_REPORT_AFTER`, log one
+    /// line at `warn` per run of refusals, as the io_uring driver does. A
+    /// run ends when nothing is owed. `now` is read only while something is
+    /// owed.
+    fn note_push_retries(&mut self, pending: usize, now: impl FnOnce() -> Instant) {
+        if pending == 0 {
+            self.push_retries_since = None;
+            self.push_retries_reported = false;
+            return;
+        }
+        let now = now();
+        let since = *self.push_retries_since.get_or_insert(now);
+        let owed_for = now.duration_since(since);
+        if !self.push_retries_reported
+            && owed_for >= crate::backend::uring::ring::PUSH_RETRY_REPORT_AFTER
+        {
+            self.push_retries_reported = true;
+            log::warn!(
+                "worker {}: the ring has refused submissions for {:.1} s, \
+                 {pending} still owed; retrying with waits of up to {} ms \
+                 (ringline/ring/push_retries_pending, ringline/ring \
+                 op=push_retry_waits)",
+                self.worker_index,
+                owed_for.as_secs_f64(),
+                OVERFLOW_RETRY.as_millis(),
+            );
         }
     }
 
@@ -2973,6 +3014,31 @@ mod tests {
         }
         assert_eq!(out.len(), N, "{out:?}");
         assert_eq!(b.published_push_retries, 0);
+    }
+
+    /// Pushes owed for `PUSH_RETRY_REPORT_AFTER` are reported once per run
+    /// of refusals, as on the io_uring driver.
+    #[test]
+    fn refusals_lasting_a_second_are_reported_once() {
+        use crate::backend::completion_backend::contract::Harness;
+        use crate::backend::uring::ring::PUSH_RETRY_REPORT_AFTER;
+        let mut h = LoopbackHarness::with_setup(UringBackend::setup);
+        let mut b = h.setup();
+        let t0 = Instant::now();
+        b.note_push_retries(1, || t0);
+        assert!(!b.push_retries_reported, "not yet");
+        b.note_push_retries(1, || t0 + PUSH_RETRY_REPORT_AFTER / 2);
+        assert!(!b.push_retries_reported, "not yet");
+        b.note_push_retries(2, || t0 + PUSH_RETRY_REPORT_AFTER);
+        assert!(b.push_retries_reported);
+        b.note_push_retries(0, || unreachable!("nothing owed reads no clock"));
+        assert!(!b.push_retries_reported, "the run ended");
+        assert_eq!(b.push_retries_since, None);
+        let t1 = t0 + 2 * PUSH_RETRY_REPORT_AFTER;
+        b.note_push_retries(1, || t1);
+        assert!(!b.push_retries_reported, "a new run starts its own second");
+        b.note_push_retries(1, || t1 + PUSH_RETRY_REPORT_AFTER);
+        assert!(b.push_retries_reported, "a new run reports again");
     }
 
     fn wait_final(b: &mut UringBackend, ud: u64, out: &mut Vec<Completion>) -> Completion {

@@ -24,7 +24,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   while operations wait for room in the submission queue, each at most
   1 ms),
   `ringline/pool` `op=send_eagain`, and publishes the operations waiting for
-  room in `ringline/ring/push_retries_pending`. Some stay at zero there:
+  room in `ringline/ring/push_retries_pending`; once operations have waited
+  for 1 s, the worker logs one line at `warn`, as on io_uring. Some stay at
+  zero there:
   `op=close_submit_failures`, since that build closes descriptors with
   `close(2)` and submits no `Close`; `op=recv_arm_failures`, since its
   backend queues a refused receive arm, hangup poll or hangup peek and
