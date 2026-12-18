@@ -4999,6 +4999,9 @@ mod tests {
         }
     }
 
+    /// What a forward resolved with: the count, or the error's errno.
+    type ForwardSeen = std::rc::Rc<std::cell::Cell<Option<Result<usize, Option<i32>>>>>;
+
     /// A `forward_to_conn` task parked on its quiet source is woken when a
     /// failed send shuts its sink's write half without closing the sink
     /// (the sink holds bytes its task has not read), and resolves with
@@ -5012,8 +5015,7 @@ mod tests {
         let (sink, _sink_client) = attach_conn(&mut el.driver);
         let sink_generation = el.driver.connections.generation(sink);
         let source_ctx = ConnCtx::new(source, el.driver.connections.generation(source));
-        let seen: std::rc::Rc<std::cell::Cell<Option<Result<usize, Option<i32>>>>> =
-            Default::default();
+        let seen: ForwardSeen = Default::default();
         let record = seen.clone();
         let task: crate::runtime::task::BoxFuture = Box::pin(async move {
             let result = source_ctx.forward_to(sink, sink_generation, 1 << 20).await;
