@@ -2243,6 +2243,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- On io_uring, a TLS connection held by `forward_hold_cap` (its
+  `forward_recv_buf` sends hold that many send slab entries, which needs
+  `tls_send_zc_threshold`) whose hangup poll fired while no read was parked
+  now receives once the hold is released, so the peer's close_notify and FIN
+  are read and `peer_closed()` turns true. Before, nothing armed that
+  receive at the release, and the end was seen only at the next read or
+  send.
+
 - On io_uring, a bounded TLS send (`send_admitted`, `send_backpressured`,
   `submit_batch_admitted`) waiting for send-pool capacity in another task
   now fails with `NotConnected` when the connection's own task returns.
