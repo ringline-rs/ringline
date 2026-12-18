@@ -945,12 +945,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   slot has been released, as on io_uring; before, it resolved `EPIPE`. That
   holds for the forward's own sends: a sink that fails or closes while none
   of the forward's sends is pending still resolves the forward with `EPIPE`,
-  at once, and a sink whose write half the application shut down resolves
-  it, when the forward next takes bytes, with the error a send on that sink
-  gets (`EPIPE`). A task that awaits a forward from A to B and then
-  one from B to A now waits for the first forward's sends to complete, so it
-  can deadlock with a peer that writes its reply before it reads what it was
-  sent, as on io_uring; running both directions at once avoids it.
+  at once. A split bounded send on the sink that is dropped between pieces
+  shuts the sink's write half, and the forward then resolves, when it next
+  takes bytes, with the `BrokenPipe` error later sends on that sink get. A
+  task that awaits a forward from A to B and then one from B to A now waits
+  for the first forward's sends to complete, so it can deadlock with a peer
+  that writes its reply before it reads what it was sent, as on io_uring;
+  running both directions at once avoids it.
 
 - In the opt-in portable-driver build on io_uring
   (`RUSTFLAGS="--cfg ringline_uring_backend"`), a TCP or Unix-domain

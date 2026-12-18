@@ -776,9 +776,9 @@ impl ForwardSends {
     /// Make `task_id` the owner of every send not yet collected, and of the
     /// sends `forward_queue` queues until the next call. The future calls
     /// this on every poll, as `SendCompletion` sets its owner on every poll:
-    /// when the task that last polled exits, `remove_task` takes its sends'
-    /// owner away, and a later task can have the same id, so comparing ids
-    /// cannot tell whether the owner is still set.
+    /// when a connection task that last polled exits, `remove_task` takes its
+    /// sends' owner away, and a later task can have the same id, so comparing
+    /// ids cannot tell whether the owner is still set.
     pub(crate) fn claim(&mut self, executor: &mut crate::runtime::Executor, task_id: u32) {
         self.task_id = task_id;
         for &(id, _) in &self.pending {
@@ -4156,11 +4156,12 @@ impl Driver {
             let task = crate::runtime::CURRENT_TASK_ID.with(|c| c.get());
             ForwardSends::new(generation, task, sink, sink_gen)
         });
-        // The task that last polled the future. If it has exited since, the
-        // chunk is owned by its id until the future's next poll claims it
-        // (`ForwardSends::claim`); until then its completion wakes whatever
-        // task has that id, if any. A future not yet polled since it changed
-        // tasks waits for nothing, and its first poll collects the result.
+        // The task that created or last polled the future. If it has exited
+        // since, the chunk is owned by its id until the future's next poll
+        // claims it (`ForwardSends::claim`) or a later connection task with
+        // that id exits; until then its completion wakes whatever task has
+        // that id, if any. A future not yet polled since it changed tasks
+        // waits for nothing, and its first poll collects the result.
         let task_id = sends.task_id;
         // Take the results of the sends that settled, so a future that is
         // not polled while its forward runs holds a `pending` element and a
