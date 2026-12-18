@@ -2251,6 +2251,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   refused) or the connection was torn down. A plaintext send in that state
   still waits; `close()` fails both.
 
+- On both backends, a bounded send admitted in pieces in another task, its
+  next piece waiting for send-pool capacity, now fails with `BrokenPipe`
+  and the message `write half shut: a split send stopped after N of M
+  bytes` when the connection's own task returns, on plaintext and TLS
+  connections. Before, the piece waited in the worker's capacity queue
+  until the peer read enough to free room (and was then refused) or the
+  connection was torn down.
+
 - On the portable driver (mio, and the opt-in `ringline_uring_backend` build on
   io_uring), a send error on an established plaintext connection whose read
   half is open now drains bytes already queued in the socket (cancelling any

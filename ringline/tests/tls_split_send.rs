@@ -14,9 +14,10 @@ use std::future::Future;
 use std::io::{ErrorKind, Read, Write};
 use std::net::TcpStream;
 use std::pin::pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ringline::{AsyncEventHandler, ConfigBuilder, Connection, ParseResult, RinglineBuilder};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
@@ -88,6 +89,14 @@ fn generate_self_signed() -> (Vec<CertificateDer<'static>>, PrivateKeyDer<'stati
 /// Launch `H` with TLS, send the go byte, and read until the stream ends.
 /// Returns the plaintext read and the result of the read that ended it.
 fn run<H: AsyncEventHandler>() -> (Vec<u8>, std::io::Result<usize>) {
+    run_after::<H>(|| ())
+}
+
+/// As [`run`], calling `before_read` after the go byte is sent and before
+/// the first read.
+fn run_after<H: AsyncEventHandler>(
+    before_read: impl FnOnce(),
+) -> (Vec<u8>, std::io::Result<usize>) {
     let (certs, key) = generate_self_signed();
     let server_tls = ringline::TlsConfig::builder()
         .cert(certs.clone(), key)
@@ -121,6 +130,7 @@ fn run<H: AsyncEventHandler>() -> (Vec<u8>, std::io::Result<usize>) {
     let mut stream = rustls::Stream::new(&mut tls, &mut tcp);
     stream.write_all(b"g").unwrap();
     stream.flush().unwrap();
+    before_read();
     let mut got = Vec::new();
     let mut buf = vec![0u8; 64 * 1024];
     let end = loop {
@@ -197,6 +207,102 @@ fn dropping_the_connection_between_pieces_sends_no_close_notify() {
     let (got, end) = run::<DropConnBetween>();
     assert_eq!(DROPPED_CONN.lock().unwrap().take(), Some(true));
     assert!(got.len() < LEN, "a prefix: {}", got.len());
+    assert_eq!(
+        end.expect_err("no close_notify after the prefix").kind(),
+        ErrorKind::UnexpectedEof
+    );
+}
+
+/// More than a peer that does not read lets the kernel buffer on loopback, so
+/// the send is still between pieces when the connection's task returns.
+const UNREAD_LEN: usize = 32 * 1024 * 1024;
+
+/// Set by the writer once its split send is pending, a piece waiting.
+static WRITER_WAITING: AtomicBool = AtomicBool::new(false);
+
+/// Whether the writer's send was still pending when the connection's task
+/// returned.
+static PENDING_AT_RETURN: AtomicBool = AtomicBool::new(false);
+
+/// The writer's result, as a kind and a message.
+static TASK_RETURNED: Mutex<Option<Result<u32, (ErrorKind, String)>>> = Mutex::new(None);
+
+struct ReturnBetween;
+
+impl AsyncEventHandler for ReturnBetween {
+    fn on_accept(&self, mut conn: Connection) -> impl Future<Output = ()> + 'static {
+        async move {
+            if !go(&mut conn).await {
+                return;
+            }
+            let (mut tx, _rx) = conn.split();
+            ringline::spawn(async move {
+                let data = pattern(UNREAD_LEN);
+                let mut split = pin!(tx.send_backpressured(&data));
+                let pending =
+                    std::future::poll_fn(|cx| Poll::Ready(split.as_mut().poll(cx).is_pending()))
+                        .await;
+                WRITER_WAITING.store(pending, Ordering::SeqCst);
+                let r = if pending {
+                    split.await
+                } else {
+                    Err(std::io::Error::other("not split"))
+                };
+                *TASK_RETURNED.lock().unwrap() = Some(r.map_err(|e| (e.kind(), e.to_string())));
+            })
+            .expect("spawn");
+            while !WRITER_WAITING.load(Ordering::SeqCst) {
+                ringline::sleep(Duration::from_millis(1)).await;
+            }
+            // Let the pieces fill the socket, so the close cannot finish
+            // until the peer reads; then return with the writer's next piece
+            // waiting for the pool.
+            ringline::sleep(Duration::from_millis(300)).await;
+            PENDING_AT_RETURN.store(TASK_RETURNED.lock().unwrap().is_none(), Ordering::SeqCst);
+        }
+    }
+    fn create_for_worker(_id: usize) -> Self {
+        ReturnBetween
+    }
+}
+
+/// A split TLS send in a spawned task, its next piece waiting for the send
+/// pool, fails with the truncation's `BrokenPipe` when the connection's task
+/// returns, without waiting for the peer to read; the peer reads a prefix and
+/// no close_notify.
+#[test]
+fn a_split_tls_send_waiting_when_the_connection_task_returns_fails() {
+    let mut result = None;
+    let (got, end) = run_after::<ReturnBetween>(|| {
+        // Do not read until the send has resolved, or 5 s have passed.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while result.is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+            result = TASK_RETURNED.lock().unwrap().clone();
+        }
+    });
+    assert!(
+        WRITER_WAITING.load(Ordering::SeqCst),
+        "the split send was between pieces"
+    );
+    assert!(
+        PENDING_AT_RETURN.load(Ordering::SeqCst),
+        "the send was pending when the task returned"
+    );
+    let (kind, msg) = result
+        .expect("the send resolved before the peer read")
+        .expect_err("the send fails");
+    assert_eq!(kind, ErrorKind::BrokenPipe, "{msg}");
+    assert!(
+        msg.starts_with("write half shut: a split send stopped after ")
+            && msg.ends_with(&format!(" of {UNREAD_LEN} bytes")),
+        "{msg}"
+    );
+    assert!(
+        got.len() < UNREAD_LEN && got == pattern(UNREAD_LEN)[..got.len()],
+        "a prefix of the message: {} bytes",
+        got.len()
+    );
     assert_eq!(
         end.expect_err("no close_notify after the prefix").kind(),
         ErrorKind::UnexpectedEof

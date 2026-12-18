@@ -1187,3 +1187,110 @@ fn a_peer_reset_between_pieces_ends_the_task_and_returns_the_slots() {
         "the second split send arrived whole"
     );
 }
+
+// ── The connection's task returns between pieces ─────────────────────────
+
+/// More than a peer that does not read lets the kernel buffer on loopback, so
+/// the send is still between pieces when the connection's task returns.
+const UNREAD_LEN: usize = 32 * 1024 * 1024;
+
+/// Set by the writer once its split send is pending, a piece waiting.
+static WRITER_WAITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the writer's send was still pending when the connection's task
+/// returned.
+static PENDING_AT_RETURN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The writer's result, as a kind and a message.
+static TASK_RETURNED: Mutex<Option<Result<u32, (ErrorKind, String)>>> = Mutex::new(None);
+
+struct ReturnBetween;
+
+impl AsyncEventHandler for ReturnBetween {
+    fn on_accept(&self, mut conn: Connection) -> impl Future<Output = ()> + 'static {
+        async move {
+            if !go(&mut conn).await {
+                return;
+            }
+            let (mut tx, _rx) = conn.split();
+            ringline::spawn(async move {
+                let data = pattern(UNREAD_LEN);
+                let mut split = pin!(tx.send_backpressured(&data));
+                let pending = poll_once(&mut split).await;
+                WRITER_WAITING.store(pending, std::sync::atomic::Ordering::SeqCst);
+                let r = if pending {
+                    split.await
+                } else {
+                    Err(std::io::Error::other("not split"))
+                };
+                *TASK_RETURNED.lock().unwrap() = Some(r.map_err(|e| (e.kind(), e.to_string())));
+            })
+            .expect("spawn");
+            while !WRITER_WAITING.load(std::sync::atomic::Ordering::SeqCst) {
+                ringline::sleep(Duration::from_millis(1)).await;
+            }
+            // Let the pieces fill the socket, so the close cannot finish
+            // until the peer reads; then return with the writer's next piece
+            // waiting for the pool.
+            ringline::sleep(Duration::from_millis(300)).await;
+            PENDING_AT_RETURN.store(
+                TASK_RETURNED.lock().unwrap().is_none(),
+                std::sync::atomic::Ordering::SeqCst,
+            );
+        }
+    }
+    fn create_for_worker(_id: usize) -> Self {
+        ReturnBetween
+    }
+}
+
+/// A split send in a spawned task, its next piece waiting for the send pool,
+/// fails with the truncation's `BrokenPipe` when the connection's task
+/// returns, without waiting for the peer to read.
+#[test]
+fn a_split_send_waiting_when_the_connection_task_returns_fails() {
+    let (shutdown, handles) = RinglineBuilder::new(config())
+        .bind("127.0.0.1:0".parse().unwrap())
+        .launch::<ReturnBetween>()
+        .expect("launch failed");
+    let addr = shutdown.bound_addr().expect("bound_addr").to_string();
+    wait_for_server(&addr);
+    let mut stream = TcpStream::connect(&addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    stream.write_all(b"g").unwrap();
+    // Do not read until the send has resolved, or 5 s have passed.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut result = None;
+    while result.is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+        result = TASK_RETURNED.lock().unwrap().clone();
+    }
+    let mut got = Vec::new();
+    let _ = stream.read_to_end(&mut got);
+    shutdown.shutdown();
+    common::join_workers(&shutdown, handles);
+    assert!(
+        WRITER_WAITING.load(std::sync::atomic::Ordering::SeqCst),
+        "the split send was between pieces"
+    );
+    assert!(
+        PENDING_AT_RETURN.load(std::sync::atomic::Ordering::SeqCst),
+        "the send was pending when the task returned"
+    );
+    let (kind, msg) = result
+        .expect("the send resolved before the peer read")
+        .expect_err("the send fails");
+    assert_eq!(kind, ErrorKind::BrokenPipe, "{msg}");
+    assert!(
+        msg.starts_with("write half shut: a split send stopped after ")
+            && msg.ends_with(&format!(" of {UNREAD_LEN} bytes")),
+        "{msg}"
+    );
+    assert!(
+        got.len() < UNREAD_LEN && got == pattern(UNREAD_LEN)[..got.len()],
+        "a prefix of the message: {} bytes",
+        got.len()
+    );
+}
