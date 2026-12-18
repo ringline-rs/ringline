@@ -32,6 +32,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `shutdown(2)` directly; and `ringline/cqe_by_tag`, since it has no
   operation tags.
 
+- `ConfigBuilder::flush_interval_us` takes effect in the opt-in
+  portable-driver build on io_uring: while the worker handles a batch of
+  completions, it submits the queued sends and SQEs once the interval
+  (default 100 µs) has passed, checked every 16 completions, as the
+  io_uring driver does. Off at 0 and under `sqpoll`.
+
 - `Capability::IoUringWorkers`: `ringline::supports(Capability::IoUringWorkers)`
   is true when the workers' I/O goes through io_uring on Linux, that is on
   the io_uring backend and in the opt-in portable-driver build on io_uring

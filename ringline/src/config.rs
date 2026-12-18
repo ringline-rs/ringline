@@ -1818,6 +1818,17 @@ impl ConfigBuilder {
     }
 
     /// Set the deadline-based flush interval in microseconds. 0 = disabled.
+    /// Default 100.
+    ///
+    /// While a worker handles the completions one wait returned, it reads
+    /// the clock every 16 completions and, once this interval has passed
+    /// since the wait returned or since its last such flush, submits the
+    /// SQEs queued so far without waiting, so they reach the kernel before
+    /// the batch ends. The portable driver on io_uring
+    /// (`ringline_uring_backend`) also submits the connections' queued sends
+    /// first. Ignored under [`sqpoll`](Self::sqpoll), where the kernel's
+    /// thread submits, and on `MioBackend` and the Ringkern build, which
+    /// have no submission queue.
     pub fn flush_interval_us(mut self, us: u64) -> Self {
         self.config.flush_interval_us = us;
         self

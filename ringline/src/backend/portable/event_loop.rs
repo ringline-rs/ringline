@@ -48,6 +48,13 @@ pub(crate) struct AsyncEventLoop<A: AsyncEventHandler> {
     tick: Option<Duration>,
     /// `ConfigBuilder::loop_diag`.
     loop_diag: bool,
+    /// `ConfigBuilder::flush_interval_us` on `UringBackend`, `None` when it
+    /// is 0 or the ring uses SQPOLL: while completions are dispatched, the
+    /// loop submits queued sends and flushes the backend once this long has
+    /// passed since the wait returned (`dispatch_completions`). `None` on
+    /// `MioBackend` and `RingkernBackend`, which have no submission queue to
+    /// flush.
+    flush_interval: Option<Duration>,
     /// Completions the last `wait_for_io` handled, for `LoopDiag`.
     wait_completions: usize,
     /// Nanoseconds the last `wait_for_io` spent in the backend's `wait`,
@@ -329,6 +336,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             tick: (config.tick_timeout_us > 0)
                 .then(|| Duration::from_micros(config.tick_timeout_us)),
             loop_diag: config.loop_diag,
+            flush_interval: flush_interval(config),
             wait_completions: 0,
             wait_ns: 0,
         })
@@ -707,9 +715,8 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             self.driver.udp_batch_recv_at = Instant::now();
         }
 
-        for completion in completions.drain(..) {
-            self.handle_completion(completion);
-        }
+        let batch_start = self.flush_interval.map(|_| Instant::now());
+        self.dispatch_completions(&mut completions, batch_start);
         self.completions = completions;
         self.driver.note_sends_waited(&mut submitted);
         // Keep the allocation; nothing submitted a send since the take.
@@ -717,6 +724,40 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             self.driver.sends_submitted = submitted;
         }
         Ok(())
+    }
+
+    /// Handle `completions` in order. With `flush_interval` set, every 16
+    /// completions the loop reads the clock and, once the interval has
+    /// passed since `batch_start` (when the wait returned) or since the
+    /// last such flush, submits the connections' queued sends and flushes the
+    /// backend, so the SQEs pushed while handling a long batch enter the
+    /// kernel before the batch ends, as the io_uring driver's
+    /// `drain_completions` does.
+    fn dispatch_completions(
+        &mut self,
+        completions: &mut Vec<Completion>,
+        batch_start: Option<Instant>,
+    ) {
+        let (Some(interval), Some(mut last_flush)) = (self.flush_interval, batch_start) else {
+            for completion in completions.drain(..) {
+                self.handle_completion(completion);
+            }
+            return;
+        };
+        for (i, completion) in completions.drain(..).enumerate() {
+            self.handle_completion(completion);
+            // Check the clock every 16 completions to amortise its cost.
+            if i & 0xF == 0xF {
+                let now = Instant::now();
+                if now.duration_since(last_flush) >= interval {
+                    self.driver.submit_dirty_sends();
+                    // A refused submit leaves the SQEs queued for the next
+                    // flush or wait.
+                    let _ = self.driver.backend.flush();
+                    last_flush = now;
+                }
+            }
+        }
     }
 
     /// Send every fsync released by completed writes (#905). Under
@@ -3419,6 +3460,14 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
 /// backend before polling its next task
 /// (docs/journal/2026-12-tls-large-reply-copy-cost.md).
 const SUBMIT_AFTER_SEALED: usize = 64 * 1024;
+
+/// `AsyncEventLoop::flush_interval` for `config`: `flush_interval_us` on
+/// `UringBackend`, unless it is 0 or the ring uses SQPOLL, where the
+/// kernel's thread submits.
+fn flush_interval(config: &Config) -> Option<Duration> {
+    (cfg!(uring_engine_only) && !config.sqpoll && config.flush_interval_us > 0)
+        .then(|| Duration::from_micros(config.flush_interval_us))
+}
 
 /// Logs the error that delayed a UDP socket's next receive.
 #[cfg(not(uring_engine_only))]
@@ -8531,6 +8580,60 @@ mod tests {
         );
         #[cfg(uring_engine_only)]
         assert!(!pass.entered, "the pass entered the kernel");
+    }
+
+    /// With `flush_interval_us` set, a batch of 16 completions dispatched
+    /// once the interval has passed submits the queued sends and enters the
+    /// ring before the batch ends. With the interval 0, or 15 completions,
+    /// nothing is submitted until the next wait.
+    #[cfg(uring_engine_only)]
+    #[test]
+    fn a_long_completion_batch_flushes_after_flush_interval() {
+        fn run(interval_us: u64, n: usize) -> (bool, bool) {
+            let config = ConfigBuilder::new()
+                .workers(1)
+                .pin_to_core(false)
+                .max_connections(16)
+                .send_pool(8, 16448)
+                .no_fs()
+                .flush_interval_us(interval_us)
+                .build()
+                .expect("valid test config");
+            let (mut el, _wake) = test_loop(&config);
+            let (conn_index, _peer) = attach_backend_conn(&mut el.driver);
+            el.driver.backend.flush().expect("flush initial SQEs");
+            // The next enter that submits fails with `EAGAIN`, which
+            // `submit_refused` records.
+            el.driver.backend.force_enter_eagain(1);
+            el.driver
+                .queue_send(conn_index as usize, PendingSend::plain(b"x".to_vec()));
+            assert!(!el.driver.sends_dirty.is_empty());
+            let mut batch: Vec<Completion> = (0..n)
+                .map(|_| Completion {
+                    user_data: super::super::driver::encode_user_data(UD_CANCEL, 0, 0),
+                    result: 0,
+                    flags: 0,
+                })
+                .collect();
+            el.dispatch_completions(&mut batch, Some(Instant::now() - Duration::from_secs(1)));
+            let submitted = el.driver.sends_dirty.is_empty();
+            let entered = el.driver.backend.submit_refused();
+            el.driver.backend.force_enter_eagain(0);
+            (submitted, entered)
+        }
+        assert_eq!(run(100, 16), (true, true), "16 completions, 100 us");
+        assert_eq!(run(0, 16), (false, false), "flush_interval_us(0)");
+        assert_eq!(run(100, 15), (false, false), "15 completions");
+    }
+
+    /// `flush_interval_us` is off under SQPOLL and at 0, and on `MioBackend`.
+    #[test]
+    fn flush_interval_follows_the_config() {
+        let at = |b: ConfigBuilder| flush_interval(&b.build().expect("valid config"));
+        let on = cfg!(uring_engine_only).then(|| Duration::from_micros(100));
+        assert_eq!(at(ConfigBuilder::new()), on);
+        assert_eq!(at(ConfigBuilder::new().flush_interval_us(0)), None);
+        assert_eq!(at(ConfigBuilder::new().sqpoll(true)), None);
     }
 
     /// A `WaitFuture` dropped before the child exits cancels its pidfd poll
