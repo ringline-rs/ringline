@@ -2409,9 +2409,8 @@ impl CompletionBackend for UringBackend {
         let mut zc_deferred = Vec::new();
         for slot in 0..self.slots.len() {
             // A reset `Close` still waiting for its ring operations is
-            // cancelled below and its descriptor closes when the backend
-            // drops; reset the connection now, as `try_close` would have, so
-            // the peer does not see the FIN of an ordinary close.
+            // cancelled below, so reset the connection here, as `try_close`
+            // does.
             let s = &self.slots[slot];
             if s.kind == FdKind::Stream && s.fd.is_some() && matches!(s.close, Some((_, true))) {
                 let raw = self.raw(slot);

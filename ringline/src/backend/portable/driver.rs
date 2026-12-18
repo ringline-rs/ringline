@@ -6706,8 +6706,7 @@ pub(crate) mod tests {
 
     /// A driver dropped after `abort`'s `Close` was submitted, before the
     /// backend ran it, still resets the peer: the backend's `drain` honours
-    /// the reset instead of leaving the descriptor to an ordinary close,
-    /// which sent a FIN.
+    /// the reset.
     #[test]
     fn abort_then_driver_drop_resets_the_peer() {
         abort_then_drop(false);
@@ -6753,7 +6752,13 @@ pub(crate) mod tests {
         drop(driver);
 
         let mut buf = [0u8; 64];
-        let read = client.read(&mut buf);
+        // A read with `SO_RCVTIMEO` set can return `EINTR`.
+        let read = loop {
+            match client.read(&mut buf) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                r => break r,
+            }
+        };
         assert!(
             matches!(&read, Err(e) if e.kind() == io::ErrorKind::ConnectionReset),
             "expected a reset and no bytes: {read:?}"

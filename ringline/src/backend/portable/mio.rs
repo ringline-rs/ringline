@@ -1735,9 +1735,9 @@ impl CompletionBackend for MioBackend {
 
     /// Cancels every pending operation, `Close` included, with
     /// `-ECANCELED`. A pending `Close` with `reset` sets `SO_LINGER {1, 0}`
-    /// on its stream first, so the close at drop resets the peer. Socket operations make their system calls only inside
-    /// `wait` and `poll`, so after `drain` they read and write no driver
-    /// memory. File operations in Ringkern's completion ring cannot be
+    /// on its stream first, so the close at drop resets the peer. Socket
+    /// operations make their system calls only inside `wait` and `poll`, so
+    /// after `drain` they read and write no driver memory. File operations in Ringkern's completion ring cannot be
     /// cancelled: `drain` reaps them until `deadline` and returns how many
     /// are left, whose buffers the kernel can still use. The descriptors
     /// are closed when the backend is dropped.
@@ -1754,9 +1754,8 @@ impl CompletionBackend for MioBackend {
                     .chain(s.read_closed_op.take()),
             );
             if let Some((ud, reset)) = s.close.take() {
-                // The descriptor closes when the backend drops, after this
-                // `Close` is cancelled; a requested reset must still reach
-                // the peer, not the FIN of an ordinary close.
+                // The descriptor closes when the backend drops; with the
+                // linger set, that close resets the peer.
                 if reset && let Some(Sock::Stream(st)) = &s.sock {
                     set_linger_zero(st.as_raw_fd());
                 }

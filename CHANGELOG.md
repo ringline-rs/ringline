@@ -490,7 +490,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   disconnected (`IORING_OP_CONNECT` to `AF_UNSPEC`) ahead of its `Close`, so
   before Linux 6.13 the zero-copy buffers come back even while other
   connections' requests hold the fixed file. On mio the socket is closed with
-  `SO_LINGER {1, 0}`. The disconnect's completions count under the
+  `SO_LINGER {1, 0}`. The peer also reads the reset when the worker exits
+  before the `Close` has run. The disconnect's completions count under the
   `disconnect` value of the `op` label on `ringline/cqe_by_tag`.
 - io_uring: `ConfigBuilder::sqpoll_cpus(&[u32])` pins worker `i`'s SQPOLL
   thread to logical CPU `cpus[i]` (#834). Entries may repeat, so several SQ
@@ -2242,17 +2243,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   and on TLS or mio it sent nothing.
 
 ### Fixed
-
-- A connection reset with `abort` (`SendHalf::abort`, `Connection::abort`)
-  now reaches the peer as a reset when the worker exits before the `Close`
-  has run. Before, the peer could read end of file instead: on mio when the
-  worker stopped before its next poll (the close was cancelled and the
-  descriptor closed without `SO_LINGER {1, 0}`), in the
-  `ringline_uring_backend` build when the `Close` waited for operations in
-  the ring, and on io_uring when the submission queue was full at the abort
-  and the `Close` waited on its retry list (worker exit closed it without
-  the disconnect). A cache server's shutdown test that asserted a reset
-  failed 18 times in 140 runs on macOS.
 
 - On io_uring, a bounded TLS send (`send_admitted`, `send_backpressured`,
   `submit_batch_admitted`) waiting for send-pool capacity in another task

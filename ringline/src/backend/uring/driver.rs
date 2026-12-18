@@ -3882,9 +3882,10 @@ impl Driver {
                     // `abort`'s disconnect is still owed: its chain is on
                     // `pending_close_retries`, or a lone disconnect is in
                     // the kernel or on `pending_disconnect_retries`. Close
-                    // behind a disconnect, so the peer gets the reset it
-                    // asked for rather than a FIN. (A connection holding
-                    // slab entries is reset by the `Abort` lead below.)
+                    // behind a disconnect, so the peer is reset. A connection
+                    // holding slab entries is closed in the loop below: behind
+                    // the disconnect once they are released, or with the
+                    // `Abort` lead after `ABORT_AFTER`.
                     if self.submit_shutdown_abort_close(i).is_err() {
                         holding_sends.push(i);
                     }
