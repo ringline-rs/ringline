@@ -942,7 +942,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   as soon as its last chunk was queued on the sink, and `forwarded` counted
   queued bytes. A send on the sink that fails now resolves the forward with
   that send's error (`ECONNRESET`, for example), or `EPIPE` when the sink's
-  slot has been released, as on io_uring; before, it resolved `EPIPE`.
+  slot has been released, as on io_uring; before, it resolved `EPIPE`. That
+  holds for the forward's own sends: a sink that fails while none of the
+  forward's sends is pending still resolves the forward with `EPIPE` (or the
+  refusal a send gets on a sink whose write half is shut down) when the
+  forward next takes bytes. A task that awaits a forward from A to B and then
+  one from B to A now waits for the first forward's sends to complete, so it
+  can deadlock with a peer that writes its reply before it reads what it was
+  sent, as on io_uring; running both directions at once avoids it.
 
 - In the opt-in portable-driver build on io_uring
   (`RUSTFLAGS="--cfg ringline_uring_backend"`), a TCP or Unix-domain

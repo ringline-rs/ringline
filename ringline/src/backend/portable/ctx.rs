@@ -1387,10 +1387,13 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
         // Every non-waiting mio send comes through here and is queued in
         // order on the connection, so each is refused behind a waiting one,
         // guards included. `forward_to_conn` queues its chunks from the event
-        // loop (`Driver::forward_push`), which does not check
+        // loop (`Driver::forward_take_accumulated`, which calls
+        // `forward_queue`), and nothing on that path checks
         // `ticket_waiting`: a chunk can go out ahead of a waiting send, which
-        // has queued nothing. It does check `split_refusal`, since a chunk
-        // queued between two pieces would land inside the message.
+        // has queued nothing. `forward_take_accumulated` checks
+        // `split_refusal` (through `forward_refusal`) before it takes a
+        // chunk, since a chunk queued between two pieces would land inside
+        // the message.
         if !bounded && self.core.ticket_waiting {
             return Err(ticket_waiting_error());
         }
