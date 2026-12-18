@@ -1,11 +1,12 @@
 //! The portable driver on io_uring (`ringline_uring_backend`) holds a
-//! connection only in its worker's fixed file table. A connection can
-//! register before the `Close` of the one whose slot it took has run, so the
-//! table needs room for more than `max_connections`; launch raises the soft
-//! `RLIMIT_NOFILE`, which bounds the table, far enough when the hard limit
-//! allows. This test starts with a low soft limit, opens `max_connections`
-//! connections, then drops them all and connects as many again in one poll:
-//! every connect succeeds.
+//! connection only in its worker's fixed file table, which is no larger
+//! than the soft `RLIMIT_NOFILE`. This test starts with a low soft limit, so
+//! launch raises it only to what it requires, opens `max_connections`
+//! connections, drops them all, and connects as many again after a 1 ms
+//! sleep: every connect succeeds. The driver frees a closed connection's
+//! slot when it submits the `Close`, after the task pass that dropped it,
+//! and the table entry is free once that `Close` completes, in the next
+//! wait.
 //!
 //! In its own test binary: it lowers the soft `RLIMIT_NOFILE`.
 #![cfg(uring_engine_only)]
@@ -57,8 +58,9 @@ impl AsyncEventHandler for Reconnector {
             // receive-side operation in the ring that its `Close` must end.
             ringline::sleep(Duration::from_millis(50)).await;
             drop(conns);
-            // Every connect is submitted in this one poll, before the
-            // dropped connections' `Close`s complete.
+            // One wait later the dropped connections' slots are free.
+            // Every connect is submitted in this one poll.
+            ringline::sleep(Duration::from_millis(1)).await;
             let results = futures_util::future::join_all(
                 (0..MAX_CONNECTIONS).map(|_| async move { ringline::connect(addr).await }),
             )

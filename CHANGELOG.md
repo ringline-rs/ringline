@@ -904,12 +904,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   (16,000 connections, 64 fs files) four workers need 16,384 rather than
   64,352; the 16,384 includes 8 descriptors per worker that the worker opens
   for a moment to read or set a socket option or shut a connection down.
-  When the hard limit allows, launch raises the soft limit further, to the
-  size of a worker's fixed file table (twice `max_connections` plus room for
-  close drains, UDP sockets and files), because the kernel refuses a table
-  larger than the soft limit. A connection the table has no free entry for
-  is refused: `connect` resolves with `EMFILE`, and an accepted connection
-  is closed and counted in the `accept_register_failed` metric. Socket
+  Each worker's fixed file table is no larger than the soft limit, which the
+  kernel requires. A connection the table has no free entry for is refused:
+  `connect` resolves with `EMFILE`, and an accepted connection is closed and
+  counted in the `accept_register_failed` metric. Socket
   options, `shutdown(SHUT_WR)`, the reset of an abort and the hangup check
   go through the ring on these connections.
 

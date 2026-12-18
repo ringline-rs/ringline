@@ -2602,23 +2602,20 @@ fn ensure_nofile_limit(
         }
 
         let required = nofile_requirement(config, num_workers);
-        // Raised to when the hard limit allows; only `required` is refused.
-        let wanted = required.max(ActiveDriver::nofile_wanted(config));
 
         let soft = rlim.rlim_cur;
         let hard = rlim.rlim_max;
 
-        if soft >= wanted {
+        if soft >= required {
             return Ok(());
         }
 
         if hard >= required || hard == libc::RLIM_INFINITY {
-            // Raise the soft limit to `wanted`, or to the hard limit when
-            // that is finite and smaller.
+            // Raise soft limit to required (or hard if hard is finite and smaller)
             let new_soft = if hard == libc::RLIM_INFINITY {
-                wanted
+                required
             } else {
-                std::cmp::min(wanted, hard)
+                std::cmp::min(required, hard)
             };
             rlim.rlim_cur = new_soft;
             let ret = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &rlim) };

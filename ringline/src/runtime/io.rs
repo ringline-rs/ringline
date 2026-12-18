@@ -793,10 +793,12 @@ impl<T: 'static> Future for BlockingJoinHandle<T> {
 /// connect resolves with `EMFILE` as its `raw_os_error()`, for TLS and for
 /// [`connect_unix`] too. The table holds the smaller of the soft
 /// `RLIMIT_NOFILE` and twice `max_connections` plus room for the close
-/// drains, UDP sockets, files and NVMe devices the worker can hold, since a
-/// connection can take an entry before the `Close` of a connection that was
-/// dropped has run; launch raises the soft limit to that size when the hard
-/// limit allows.
+/// drains, UDP sockets, files and NVMe devices the worker can hold. Launch
+/// raises the soft limit to at least `max_connections` plus those and some
+/// overhead, so the table runs out only when the `Close`s of dropped
+/// connections have not completed: the connection's slot is free once its
+/// `Close` is submitted, and the table entry once the `Close` completes,
+/// usually in the next wait.
 ///
 /// # Panics
 ///
