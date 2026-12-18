@@ -584,12 +584,20 @@ pub(crate) trait DriverLaunch {
     /// accepts as in pool mode.
     const MERGED_ACCEPT: bool;
 
-    /// Whether connections and the extra file slots live in each worker's
-    /// fixed file table, which the kernel checks against `RLIMIT_NOFILE` per
-    /// table, so that the limit does not scale with the worker count. False
-    /// on the portable driver, whose connections are descriptors held in each
-    /// worker.
+    /// Whether the extra file slots (UDP sockets, files, NVMe devices) live
+    /// in each worker's fixed file table, which the kernel checks against
+    /// `RLIMIT_NOFILE` per table, so that the limit does not scale with the
+    /// worker count. False on the portable driver, which keeps a process
+    /// descriptor for each UDP socket and each open file in every worker.
     const PER_TABLE_FILES: bool;
+
+    /// Whether connections live only in each worker's fixed file table, with
+    /// no process descriptor, so that the limit counts them once rather than
+    /// per worker. True on the io_uring driver, and on the portable driver in
+    /// the `ringline_uring_backend` build (`UringBackend::register`); false
+    /// on `MioBackend` and `RingkernBackend`, whose connections are process
+    /// descriptors held in each worker.
+    const PER_TABLE_CONNECTIONS: bool;
 
     /// Refuse a running kernel the driver cannot run on. Always `Ok` on
     /// `MioBackend` and `RingkernBackend`; `UringBackend` checks the Linux 6.8

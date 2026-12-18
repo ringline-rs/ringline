@@ -7388,13 +7388,10 @@ mod tests {
         let mut out = Vec::new();
         el.driver.backend.poll(&mut out).expect("poll");
 
-        // A socket option completes at submit, so its completion is pending.
+        // A cancel of nothing completes at submit, so its completion is
+        // pending.
         let fd = el.driver.backend_conns[idx].fd.expect("attached");
-        let op = Op::SockOpt {
-            fd,
-            level: libc::SOL_SOCKET,
-            name: libc::SO_SNDBUF,
-        };
+        let op = Op::Cancel { fd, target: 0 };
         // SAFETY: the operation names no memory.
         unsafe {
             el.driver

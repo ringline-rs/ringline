@@ -26,11 +26,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `ringline/ring/push_retries_pending`; once something has been owed for
   1 s, the worker logs one line at `warn`, as on io_uring. Some stay at
   zero there:
-  `op=close_submit_failures`, since that build closes descriptors with
-  `close(2)` and submits no `Close`; `op=recv_arm_failures`, since its
+  `op=close_submit_failures`, since that build closes a connection by
+  removing its socket from the ring's fixed file table and submits no
+  `Close`; `op=recv_arm_failures`, since its
   backend queues a refused receive arm, hangup poll or hangup peek and
-  pushes it again before the next enter; `op=shutdown_stale`, since it calls
-  `shutdown(2)` directly; and `ringline/cqe_by_tag`, since it has no
+  pushes it again before the next enter; `op=shutdown_stale`, since it
+  frees a connection's slot only after every shutdown on it has completed;
+  and `ringline/cqe_by_tag`, since it has no
   operation tags.
 
 - `ConfigBuilder::flush_interval_us` takes effect in the opt-in
@@ -923,6 +925,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   atomic refcount operations per GET reply. No mio run has measured it.
 
 ### Changed
+
+- In the opt-in portable-driver build on io_uring
+  (`RUSTFLAGS="--cfg ringline_uring_backend"`), a TCP or Unix-domain
+  connection no longer holds a process file descriptor: the worker keeps the
+  socket only in its ring's fixed file table, as the io_uring backend does.
+  Launch now requires an `RLIMIT_NOFILE` of `max_connections` once, plus
+  `close_drain_cap` once when TLS is configured, instead of each per worker;
+  UDP sockets and open files still count per worker. With the defaults
+  (16,000 connections, 64 fs files) four workers need 16,384 rather than
+  64,352; the 16,384 includes 8 descriptors per worker that the worker opens
+  for a moment to read or set a socket option or shut a connection down.
+  Each worker's fixed file table is no larger than the soft limit, which the
+  kernel requires. A connection the table has no free entry for is refused:
+  `connect` resolves with `EMFILE`, and an accepted connection is closed and
+  counted in the `accept_register_failed` metric. Socket
+  options, `shutdown(SHUT_WR)`, the reset of an abort and the hangup check
+  go through the ring on these connections.
 
 - **Breaking:** mio: `AsyncEventHandler::on_notify` runs in the loop
   iteration after the worker is woken from another thread, as on io_uring,

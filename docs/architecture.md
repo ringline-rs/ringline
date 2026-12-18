@@ -173,8 +173,10 @@ task-waker scheme are shared. The I/O mechanisms are not:
 
 The Mio column describes `MioBackend`. In a `ringline_uring_backend` build
 the portable driver runs on `UringBackend` instead: its cross-thread wake is
-an eventfd, sockets and files take slots in the ring's fixed file table when
-it has room, and all filesystem, direct I/O, and NVMe operations run on the
+an eventfd, a TCP or Unix-domain socket is held only in the ring's fixed
+file table (with no process descriptor, and refused when the table has no
+free entry), UDP sockets and files take slots in the table when it has room,
+and all filesystem, direct I/O, and NVMe operations run on the
 ring (capping single-call file read and write lengths at 0x7fff_f000 bytes as
 Linux does), with no disk-I/O pool. On Hermit with the `ringkern-backend` feature it runs on
 `RingkernBackend`: TCP socket operations and NVMe reads and writes are

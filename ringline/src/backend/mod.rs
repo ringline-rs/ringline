@@ -49,8 +49,10 @@ pub(crate) const CLOSE_DRAIN_BYTES: usize = 16 * 1024;
 /// released, so 256 covers about 25,600 TLS closes per second per worker; a
 /// close beyond the cap closes at once without draining. When `tls` or
 /// `tls_client` is configured, launch adds the cap to the RLIMIT_NOFILE it
-/// requires on mio (`nofile_requirement`); `backend_limits` sizes the backend
-/// for it in every configuration. The io_uring driver holds no
+/// requires (`nofile_requirement`): per worker on mio, and once in a
+/// `ringline_uring_backend` build, where a drain holds a fixed-file slot and
+/// no process descriptor. `backend_limits` sizes the backend for it in every
+/// configuration. The io_uring driver holds no
 /// descriptor: its drain is a request in the close chain.
 pub(crate) fn close_drain_cap(max_connections: u32) -> usize {
     (max_connections as usize).min(256)

@@ -21,6 +21,7 @@ use super::event_loop::AsyncEventLoop;
 impl DriverLaunch for Driver {
     const MERGED_ACCEPT: bool = false;
     const PER_TABLE_FILES: bool = false;
+    const PER_TABLE_CONNECTIONS: bool = cfg!(uring_engine_only);
 
     #[cfg(not(uring_engine_only))]
     fn check_kernel() -> Result<(), crate::error::Error> {

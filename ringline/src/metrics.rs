@@ -138,7 +138,8 @@ pub mod conn {
     pub const ACCEPT_TABLE_FULL: usize = 2;
     /// Accepted connections closed before reaching a handler because the
     /// worker could not register the socket (the io_uring fixed-file table,
-    /// or the mio poll).
+    /// or the mio poll). In a `ringline_uring_backend` build, this includes
+    /// a socket the worker's fixed file table had no free entry for.
     pub const ACCEPT_REGISTER_FAILED: usize = 3;
     /// The acceptor thread found every live worker's accept queue full
     /// (`ConfigBuilder::accept_queue_capacity`) and held a connection until
@@ -204,8 +205,8 @@ pub mod bytes {
 pub mod ring {
     /// io_uring: completions processed. The portable driver on io_uring
     /// (`ringline_uring_backend`) counts every completion it reaps from the
-    /// ring, its wake read and the polls and cancels it submits for itself
-    /// included.
+    /// ring, its wake read and the polls, cancels, peeks, descriptor installs and
+    /// disconnects it submits for itself included.
     pub const CQE_PROCESSED: usize = 0;
     /// An SQE push the ring refused: the submit that frees room returned an
     /// error (`EAGAIN` when the kernel could not allocate a request), or the
@@ -215,8 +216,9 @@ pub mod ring {
     /// unregistration that failed at worker exit.
     pub const SQE_SUBMIT_FAILURES: usize = 1;
     /// io_uring driver only: a `Close` push the ring refused. The portable
-    /// driver on io_uring (`ringline_uring_backend`) closes descriptors with
-    /// `close(2)` and submits no `Close`, so it never counts this.
+    /// driver on io_uring (`ringline_uring_backend`) closes a connection by
+    /// removing its socket from the ring's fixed file table and submits no
+    /// `Close`, so it never counts this.
     pub const CLOSE_SUBMIT_FAILURES: usize = 2;
     /// io_uring driver only: a receive arm, hangup poll or hangup peek the
     /// ring refused. The backend of the portable driver on io_uring
@@ -236,8 +238,8 @@ pub mod ring {
     /// occupant. `try_finalize_close` now holds the `Close` that frees the slot
     /// until the `Shutdown` CQE lands, so this should stay at zero; a nonzero
     /// value means that gate leaked (#518). The portable driver on io_uring
-    /// (`ringline_uring_backend`) calls `shutdown(2)` directly and submits no
-    /// `Shutdown`, so it never counts this.
+    /// (`ringline_uring_backend`) frees a connection's slot only after every
+    /// shutdown on it has completed, and never counts this.
     pub const SHUTDOWN_STALE: usize = 5;
     /// io_uring: reaps that found completions waiting in the kernel's
     /// overflow list because the CQ was full. They are delivered on the next
