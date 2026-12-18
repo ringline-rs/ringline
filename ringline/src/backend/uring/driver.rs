@@ -1115,10 +1115,12 @@ pub(crate) struct Driver {
     /// connection's is stale.
     pub(crate) abort_drains: Vec<Option<AbortDrain>>,
     /// Per sink connection index: the source connection index and
-    /// generation of a `forward_to_conn` sending into it. A failed send that
-    /// shuts the sink's write half wakes the forward, which may be parked on
-    /// its source (`AsyncEventLoop::shut_write_after_failure`). An entry
-    /// whose source generation is not the source's is stale.
+    /// generation of a `forward_to_conn` sending into it. The forward may be
+    /// parked on its source, so it is woken when a failed send or receive
+    /// shuts the sink's write half
+    /// (`AsyncEventLoop::shut_write_after_failure`) and when the sink closes
+    /// (`handle_close`). An entry whose source generation is not the
+    /// source's is stale.
     pub(crate) forward_feeder: Vec<Option<(u32, u32)>>,
     /// Set whenever a copy-pool slot goes back to the pool, so the event
     /// loop can call `Executor::wake_send_capacity` once per iteration

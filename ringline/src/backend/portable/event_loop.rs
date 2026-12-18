@@ -996,10 +996,10 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         // The read half already ended with a receive error behind unread
         // buffered bytes (`fail_read` or `complete_tls_recv`), and the
         // connection stays open so its task reads those bytes and then that
-        // error. A later error, such as a send to the reset socket, fails only
-        // the sends, and shuts the write half: later sends fail at once with
-        // `EPIPE` (`write_shutdown_refusal`) instead of each being queued to
-        // fail on the socket. No `ShutdownWrite` is submitted; a pending one is
+        // error. A later error, such as that of a send already queued, fails
+        // only the sends; the receive error already shut the write half, so
+        // later sends fail at once with `EPIPE` (`write_shutdown_refusal`)
+        // instead of each being queued to fail on the socket. No `ShutdownWrite` is submitted; a pending one is
         // dropped with the queue.
         if cs.established && matches!(cs.read, ReadHalf::Error) {
             self.shut_write_after_read_error(conn_index);
@@ -1124,7 +1124,8 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// A `forward_to_conn` into this connection settles with `EPIPE`: the
     /// connection may stay open for its task to read unread bytes, so the
     /// settle in `drain_pending_closes` may be far off, and the forward's
-    /// source may get no further event.
+    /// source may get no further event. A FIN pending behind queued sends is
+    /// not sent.
     fn shut_write_after_failure(&mut self, conn_index: u32) {
         let Some(cs) = self.driver.connections.get_mut(conn_index) else {
             return;
@@ -5101,8 +5102,9 @@ mod tests {
     /// (plaintext, through `fail_read`, or a TLS connection's decrypted
     /// plaintext, through `complete_tls_recv`) shuts the write half: a
     /// bounded send waiting for send-pool capacity fails with `BrokenPipe`,
-    /// and a later send fails at once with `EPIPE`. Left waiting, the
-    /// bounded send would wait until slots came back.
+    /// a parked `writable` is woken and refused, and a later send fails at
+    /// once with `EPIPE`. Left waiting, the bounded send would wait until
+    /// slots came back.
     #[test]
     fn a_bounded_send_waiting_when_a_receive_fails_behind_unread_bytes_fails() {
         for tls in [false, true] {
@@ -5121,6 +5123,9 @@ mod tests {
             let _peer = tls.then(|| install_handshaked_tls(&mut el, conn_index));
             assert!(el.driver.accumulators.append(conn_index, b"unread"));
             let ctx = ConnCtx::new(conn_index, generation);
+            fill_socket(&mut el, conn_index);
+            let (gate, _) = gate_task(&mut el, ctx);
+            assert_eq!(gate.get(), None, "tls {tls}: `writable` is parked");
             let free = el.driver.send_copy_pool.free_count();
             let held = el
                 .driver
@@ -5170,6 +5175,12 @@ mod tests {
                     other => panic!("tls {tls}: the waiting send was not failed: {other:?}"),
                 }
             }
+            el.poll_ready_tasks();
+            assert_eq!(
+                gate.get(),
+                Some(Err(io::ErrorKind::BrokenPipe)),
+                "tls {tls}: the parked `writable` is woken and refused"
+            );
             in_poll(&mut el, || drop(send));
             el.driver.send_copy_pool.release_reservation(held);
             let later = in_poll(&mut el, || ctx.send(b"later"));

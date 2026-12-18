@@ -51,9 +51,10 @@ a plaintext connection whose read half is still open shuts the write half
 and first reads what the socket holds without waiting
 (`begin_abort_drain`); when that reading ends, the read half ends with the
 send's error, and the connection is kept open on the same terms. A send
-that fails on a TLS connection whose read half is still open closes it. A reset that arrives after the
-receive has read the peer's end (its FIN, or a close_notify) is not a read
-error, since no receive is armed to see it: the next send reports it. On an
+that fails on a TLS connection whose read half is still open closes it. A
+reset that arrives after the receive has read the peer's end (its FIN, or a
+close_notify) is not a read error, since no receive is armed to see it: the
+next send reports it. On an
 established connection whose accumulator holds bytes no task has read
 (on plaintext, with no `forward_to_conn` running from it), that send shuts
 the write half in the same way, sets
@@ -123,8 +124,8 @@ a handler that wants the old behaviour returns when a read resolves `0`.
   connection. On a connection with bytes no task has read (on plaintext,
   with no `forward_to_conn` running from it), whether the read half ended
   with an error or with the peer's end, the connection stays open with its
-  write half shut instead (above). `eof_truncated()` keeps its meaning (a FIN with no
-  close_notify on TLS).
+  write half shut instead (above). `eof_truncated()` keeps its meaning (a
+  FIN with no close_notify on TLS).
 - `recv_ready` resolves at the FIN, as before.
 - Sends after the FIN go to the wire. A peer that fully closed answers with
   a reset, which the next send reports. With nothing left unread the

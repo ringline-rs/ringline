@@ -66,7 +66,9 @@ pub enum WriteHalf {
     /// `shutdown_write` was requested while sends were queued or in flight;
     /// the FIN goes out once they drain.
     ShutdownPending,
-    /// Our FIN has been requested (io_uring: Shutdown SQE submitted, or
+    /// The runtime shut the write half after a failed send or receive, with
+    /// no FIN requested (`shut_write_after_failure`), or our FIN has been
+    /// requested (io_uring: Shutdown SQE submitted, or
     /// parked on `pending_shutdown_retries` when the submission queue refused
     /// it; mio: `shutdown(Write)` called). A request the socket refuses,
     /// `ENOTCONN` on a socket already closed, is counted in

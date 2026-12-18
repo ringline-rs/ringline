@@ -418,9 +418,11 @@ impl DirectForward {
                 if driver.connections.generation(self.sink_index) != self.sink_generation {
                     return DirectStep::Fail(io::Error::from_raw_os_error(libc::EPIPE));
                 }
-                // A sink whose write half shut (a failed send, or its task's
-                // `shutdown_write`) takes nothing more; a forward parked on
-                // its source is woken for this (`shut_write_after_failure`).
+                // A sink whose write half shut (a failed send or receive, or
+                // its task's `shutdown_write`) takes nothing more. After a
+                // failure, and when the sink closes, a forward parked on its
+                // source is woken (`shut_write_after_failure`,
+                // `handle_close`).
                 if let Some(e) = driver.connections.get(self.sink_index).and_then(|c| {
                     driver.send_queues[self.sink_index as usize]
                         .write_shutdown_refusal(c.write, self.sink_generation)
