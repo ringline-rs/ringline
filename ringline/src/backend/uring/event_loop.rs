@@ -21549,7 +21549,12 @@ mod tests {
     #[test]
     fn a_bounded_send_waiting_when_a_receive_fails_behind_unread_bytes_fails() {
         for tls in [false, true] {
-            let mut el = bounded_test_loop();
+            // A TLS send's admission needs slots that hold a whole record.
+            let mut el = if tls {
+                tls_bounded_test_loop()
+            } else {
+                bounded_test_loop()
+            };
             let ctx = bounded_conn(&mut el);
             let conn_index = ctx.conn_index;
             let _socket = tls.then(|| {
