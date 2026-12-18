@@ -2245,11 +2245,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - On io_uring, a bounded TLS send (`send_admitted`, `send_backpressured`,
   `submit_batch_admitted`) waiting for send-pool capacity in another task
-  now fails with `NotConnected` when the connection's own task returns, as
-  it does when `close()` is called. Before, it kept waiting, and kept its
-  place in the worker's capacity queue, until the connection was torn down,
-  which a peer that does not read could delay for as long as the pool stayed
-  full. A plaintext send in that state still waits.
+  now fails with `NotConnected` when the connection's own task returns.
+  Before, it waited in the worker's capacity queue, delaying bounded sends
+  on other connections, until the pool freed room (and the send was then
+  refused) or the connection was torn down. A plaintext send in that state
+  still waits; `close()` fails both.
 
 - On the portable driver (mio, and the opt-in `ringline_uring_backend` build on
   io_uring), a send error on an established plaintext connection whose read

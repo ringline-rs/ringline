@@ -3110,9 +3110,10 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                             driver.close_connection_graceful(conn_index);
                             #[cfg(uring_engine_only)]
                             driver.sync_sealed(executor);
-                            // A spawned task's bounded send waiting for
-                            // send-pool capacity would be refused behind the
-                            // alert: fail it now, as `ConnCtx::close` does.
+                            // A bounded send waiting for capacity on a TLS
+                            // connection would be refused once admitted (its
+                            // record would follow the close_notify): fail it
+                            // now.
                             if driver.backend_conns[conn_index as usize].close_notify_queued {
                                 let generation = driver.connections.generation(conn_index);
                                 executor.fail_waiting_bounded_sends(

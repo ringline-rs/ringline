@@ -954,9 +954,10 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                         Ok(std::task::Poll::Ready(())) => {
                             // Task completed — connection handler is done.
                             driver.close_connection_graceful(conn_index);
-                            // A spawned task's bounded send waiting for
-                            // send-pool capacity would be refused behind the
-                            // alert: fail it now, as `ConnCtx::close` does.
+                            // A bounded send waiting for capacity on a TLS
+                            // connection would be refused once admitted (its
+                            // record would follow the close_notify): fail it
+                            // now.
                             if driver
                                 .tls_table
                                 .as_ref()
@@ -20920,7 +20921,8 @@ mod tests {
 
     /// When the connection's task returns while a spawned writer's bounded
     /// TLS send waits for send-pool capacity, the send fails with
-    /// `NotConnected`: it would be refused behind the queued close_notify.
+    /// `NotConnected`: once admitted it would be refused, its record
+    /// following the queued close_notify.
     #[test]
     fn a_bounded_tls_send_waiting_when_the_connection_task_returns_fails() {
         let mut el = tls_bounded_test_loop();
