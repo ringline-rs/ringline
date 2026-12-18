@@ -173,7 +173,7 @@ pub(crate) enum DirectRecvBuf {
     Tls(Option<Vec<u8>>),
 }
 
-/// A failed send's connection reading its socket before it closes
+/// A failed send's connection reading its socket before its read half ends
 /// (`Driver::abort_drains`).
 pub(crate) struct AbortDrain {
     pub(crate) generation: u32,
@@ -189,11 +189,10 @@ pub(crate) struct AbortDrain {
     pub(crate) remaining: usize,
 }
 
-/// The most a failed send's reading of the socket takes before the reader
-/// gets the error and the Close goes ahead. After a peer reset nothing more
-/// arrives, so the reading ends within what the socket held; a peer that is
-/// still sending would otherwise keep it going up to
-/// `recv_accumulator_max` while the Close waits.
+/// The most a failed send's reading of the socket takes before the read
+/// half ends with the send's error. After a peer reset nothing more arrives,
+/// so the reading ends within what the socket held; a peer that is still
+/// sending would otherwise keep it going up to `recv_accumulator_max`.
 pub(crate) const ABORT_DRAIN_BUDGET: usize = 1 << 20;
 
 /// How long worker exit gives a peer to take the data of a zero-copy send
@@ -479,8 +478,9 @@ impl Driver {
 
     /// Start or continue reading `conn_index`'s socket after a send failed.
     /// A receive in flight, which may be waiting for bytes that never come,
-    /// is cancelled; its completion returns whatever it read. With none in flight, a `MSG_DONTWAIT` receive into the
-    /// accumulator returns what the socket has queued, or `-EAGAIN`.
+    /// is cancelled; its completion returns whatever it read. With none in
+    /// flight, a `MSG_DONTWAIT` receive into the accumulator returns what the
+    /// socket has queued, or `-EAGAIN`.
     ///
     /// Returns `false`, having changed nothing, when no receive was
     /// cancelled or armed: the cancel or the receive could not be pushed, or

@@ -2253,7 +2253,10 @@ impl RecvHalf {
     /// write's own error goes to the sink's reader. A released slot may be
     /// reused, and writing to a recycled index would deliver this stream to a
     /// different peer, so the sink's generation is checked before every
-    /// write.
+    /// write. On both backends a forward waiting on its source resolves
+    /// `EPIPE` when the sink closes, or when the runtime shuts the sink's
+    /// write half after a send or receive on it failed (a sink kept open for
+    /// bytes its task has not read; see [`Connection::is_alive`]).
     ///
     /// # The source on io_uring
     ///

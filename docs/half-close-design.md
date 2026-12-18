@@ -41,20 +41,22 @@ established connection whose accumulator holds bytes no task has read
 (plaintext, or a TLS connection's decrypted plaintext), with no
 `forward_to_conn` running from it if it is plaintext: the error ends the
 read half and the connection stays open, so the task reads the bytes and
-then the error. A send that fails on that connection fails the sends and
-shuts the write half (`WriteHalf::Shutdown`, with no `shutdown(2)` issued),
-so later sends fail at once with `EPIPE`, and `is_alive()` is false. A
-bounded send waiting for send-pool capacity on it fails with `BrokenPipe`,
-and a `forward_to_conn` into it fails with `EPIPE`
-(`shut_write_after_failure`). The connection closes when the task drops it.
-A send that fails on a plaintext connection whose read half is still open
-first reads what the socket holds without waiting (`begin_abort_drain`);
-when that reading ends, the read half ends with the send's error, and the
-connection is kept open on the same terms. A reset that arrives after the
+then the error. The error also shuts the write half (`WriteHalf::Shutdown`,
+with no `shutdown(2)` issued), so later sends fail at once with `EPIPE`, and
+`is_alive()` is false. A bounded send waiting for send-pool capacity on it
+fails with `BrokenPipe`, and a `forward_to_conn` into it fails with `EPIPE`
+(`shut_write_after_failure`). A send that fails after that fails only the
+sends. The connection closes when the task drops it. A send that fails on
+a plaintext connection whose read half is still open shuts the write half
+and first reads what the socket holds without waiting
+(`begin_abort_drain`); when that reading ends, the read half ends with the
+send's error, and the connection is kept open on the same terms. A send
+that fails on a TLS connection whose read half is still open closes it. A reset that arrives after the
 receive has read the peer's end (its FIN, or a close_notify) is not a read
 error, since no receive is armed to see it: the next send reports it. On an
-established connection whose accumulator holds bytes no task has read, that
-send shuts the write half in the same way, sets
+established connection whose accumulator holds bytes no task has read
+(on plaintext, with no `forward_to_conn` running from it), that send shuts
+the write half in the same way, sets
 `ConnectionState::failed_after_eof` so that `is_alive()` is false, and
 leaves the connection open; otherwise it closes the connection
 (`abort_connection`, RINGLINE-60). The reader gets the bytes and then `0`,
@@ -118,14 +120,17 @@ a handler that wants the old behaviour returns when a read resolves `0`.
   and while the slot is held by this connection; false before that and outside
   the executor. After the end the runtime arms no receive for the socket, so a
   reset that arrives then is seen by the next send, which closes the
-  connection. On a connection with bytes no task has read, whether the read
-  half ended with an error or with the peer's end, that send shuts the write
-  half instead (above). `eof_truncated()` keeps its meaning (a FIN with no
+  connection. On a connection with bytes no task has read (on plaintext,
+  with no `forward_to_conn` running from it), whether the read half ended
+  with an error or with the peer's end, the connection stays open with its
+  write half shut instead (above). `eof_truncated()` keeps its meaning (a FIN with no
   close_notify on TLS).
 - `recv_ready` resolves at the FIN, as before.
 - Sends after the FIN go to the wire. A peer that fully closed answers with
-  a reset, which the next send reports; the connection then aborts with
-  that error, and a reader on `with_data_result` sees it. A peer that only
+  a reset, which the next send reports. With nothing left unread the
+  connection then aborts with that error, and a reader on
+  `with_data_result` sees it; with bytes unread it stays open, and the
+  reader gets the bytes and then `0`. A peer that only
   shut its write side reads the reply.
 - A task that ignores `0` from `with_data` and loops now spins until it
   closes, where before teardown dropped it within the iteration. The reader

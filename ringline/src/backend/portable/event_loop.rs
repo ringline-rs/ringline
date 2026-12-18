@@ -2122,12 +2122,10 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     }
 
     /// A send failed (`EPIPE`, `ECONNRESET`): fail the sends still queued
-    /// behind it, wake the recv side so the owning task observes the close,
-    /// and tear the connection down. On an established connection whose read
-    /// half already ended with a receive error behind unread buffered bytes,
-    /// the connection stays open and only its write half is shut
-    /// (`abort_connection`). `Driver::complete_send` failed the failed
-    /// operation's own sends.
+    /// behind it, and end the connection through `abort_connection`, which
+    /// closes it, or keeps it open with its write half shut while it holds
+    /// bytes no task has read, and tells the reader why.
+    /// `Driver::complete_send` failed the failed operation's own sends.
     fn fail_connection_on_send_error(&mut self, conn_index: u32, e: io::Error) {
         // Every queued awaited send fails with the same error the write
         // produced (cloned per id — `io::Error` is not `Clone`), and every
@@ -2146,8 +2144,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             }
             self.driver.sync_sealed(&mut self.executor);
         }
-        // The reader learns of the write error too: the connection is going
-        // away because of it, not because the peer closed.
+        // The reader learns of the write error too, not a clean end.
         self.abort_connection(conn_index, e);
     }
 

@@ -2695,11 +2695,10 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         let settles = self.driver.send_copy_pool.take_send_id(pool_slot);
         self.release_pool_slot(pool_slot);
         self.driver.drain_conn_send_queue(conn_index);
-        // A failed send ends the connection: the queue behind it is gone, so
-        // a later send would reach the peer after a gap, and the reader is
-        // told why. On a TLS connection whose read half already ended with a
-        // receive error behind unread plaintext, it ends only the write half
-        // (`abort_connection`).
+        // A failed send ends the write half: the queue behind it is gone, so
+        // a later send would reach the peer after a gap. `abort_connection`
+        // closes the connection, or keeps it open with its write half shut
+        // while it holds bytes no task has read, and tells the reader why.
         self.abort_connection(conn_index, Self::send_error(result));
         self.driver.defer_finalize_close(conn_index);
 
@@ -2922,11 +2921,10 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
 
     /// Fail the send `ud` names, through the completion path it would have
     /// taken, and so with what that path does: on a connection whose close is
-    /// not yet requested, the connection closes and the reader is handed the
-    /// error (`abort_connection`), except an established TLS connection whose
-    /// read half already ended with a receive error behind unread plaintext,
-    /// which stays open with its write half shut; on one already closing,
-    /// nothing is recorded; a zero-copy entry stays for its notifications.
+    /// not yet requested, `abort_connection` closes it, or keeps it open with
+    /// its write half shut while it holds bytes no task has read, and hands
+    /// the reader the error; on one already closing, nothing is recorded; a
+    /// zero-copy entry stays for its notifications.
     fn fail_waiting_send(&mut self, ud: UserData, result: i32) {
         match ud.tag() {
             Some(OpTag::Send) => self.handle_send(ud, result),
@@ -21473,8 +21471,8 @@ mod tests {
 
     /// A send error after the peer's end, on a connection holding bytes no
     /// task has read and with a forward running from it: a TLS connection
-    /// stays open, its write half shut, and the forward delivers the rest
-    /// (RINGLINE-60); a plaintext one closes.
+    /// stays open, its write half shut, and the forward delivers the rest;
+    /// a plaintext one closes.
     #[test]
     fn a_send_error_after_the_peer_fin_keeps_a_forwarding_tls_connection_open() {
         for tls in [true, false] {
