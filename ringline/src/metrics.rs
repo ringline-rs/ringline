@@ -238,8 +238,8 @@ pub mod ring {
     /// occupant. `try_finalize_close` now holds the `Close` that frees the slot
     /// until the `Shutdown` CQE lands, so this should stay at zero; a nonzero
     /// value means that gate leaked (#518). The portable driver on io_uring
-    /// (`ringline_uring_backend`) checks the slot's generation before it acts
-    /// on such a completion and never counts this.
+    /// (`ringline_uring_backend`) frees a connection's slot only after every
+    /// shutdown on it has completed, and never counts this.
     pub const SHUTDOWN_STALE: usize = 5;
     /// io_uring: reaps that found completions waiting in the kernel's
     /// overflow list because the CQ was full. They are delivered on the next

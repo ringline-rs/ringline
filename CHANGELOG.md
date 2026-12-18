@@ -31,7 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `Close`; `op=recv_arm_failures`, since its
   backend queues a refused receive arm, hangup poll or hangup peek and
   pushes it again before the next enter; `op=shutdown_stale`, since it
-  checks the slot's generation before it acts on a shutdown's completion;
+  frees a connection's slot only after every shutdown on it has completed;
   and `ringline/cqe_by_tag`, since it has no
   operation tags.
 
