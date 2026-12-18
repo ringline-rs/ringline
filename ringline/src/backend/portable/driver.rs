@@ -1333,8 +1333,9 @@ pub(crate) struct Driver {
     pub(crate) close_drain_buf: Vec<u8>,
     /// Per-connection `forward_to_conn` state, indexed by the **source**.
     pub(crate) forward_conn: Vec<Option<MioForwardState>>,
-    /// Terminal result of a forward, set once by the event loop and consumed
-    /// by the future. Paired with the source's generation when it was
+    /// Terminal result of a forward, set by the event loop and consumed by
+    /// the future; a later connection's settled forward on the slot
+    /// replaces it. Paired with the source's generation when it was
     /// recorded, and with the forward's sends, which settlement moves here
     /// from `forward_sends`, so a result left for a future that has not
     /// polled keeps its sends when a later connection on the slot starts a

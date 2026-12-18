@@ -5091,6 +5091,47 @@ mod tests {
         assert!(matches!(r, std::task::Poll::Ready(Ok(5))), "{r:?}");
     }
 
+    /// A settled forward's sends whose record a later connection's forward
+    /// on the slot replaced before the first future polled are cancelled:
+    /// their results are discarded and their entries leave the send table.
+    #[test]
+    fn a_replaced_forward_results_sends_are_cancelled() {
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (source, _client) = attach_conn(&mut el.driver);
+        let (sink, _sink_client) = attach_conn(&mut el.driver);
+        let sink_gen = el.driver.connections.generation(sink);
+        let ctx1 = ConnCtx::new(source, el.driver.connections.generation(source));
+        let f1 = in_poll(&mut el, || ctx1.forward_to(sink, sink_gen, 1 << 30));
+        assert!(el.driver.accumulators.append(source, b"chunk"));
+        assert!(
+            el.driver
+                .forward_take_accumulated(&mut el.executor, source)
+                .is_none()
+        );
+        let (id, _) = *el.driver.forward_sends[source as usize]
+            .as_ref()
+            .and_then(|s| s.pending.front())
+            .expect("a pending send");
+        assert!(el.driver.abort(source));
+        el.drain_pending_closes();
+
+        let (source2, _client2) = attach_conn(&mut el.driver);
+        assert_eq!(source2, source, "precondition: the slot is reused");
+        let ctx2 = ConnCtx::new(source2, el.driver.connections.generation(source2));
+        // `len == 0` settles on the spot and replaces the first record.
+        let f2 = in_poll(&mut el, || ctx2.forward_to(sink, sink_gen, 0));
+        assert_eq!(el.driver.forward_sends_orphaned.len(), 1);
+        el.cancel_orphaned_forward_sends();
+        assert!(el.driver.forward_sends_orphaned.is_empty());
+        el.executor.complete_send(id, Ok(5));
+        assert!(
+            el.executor.take_send_result(id).is_none(),
+            "the replaced forward's send was not cancelled"
+        );
+        drop((f1, f2));
+    }
+
     /// A result left by a forward whose future was leaked unpolled is not
     /// taken by the next forward on the same connection.
     #[test]
