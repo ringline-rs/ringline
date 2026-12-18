@@ -770,8 +770,9 @@ pub(crate) struct Driver {
     /// Per-connection: a `forward_recv_buf` of the whole accumulator has
     /// queued a send.
     pub(crate) forwards_recv_buf: Vec<bool>,
-    /// Per-connection: a parked read found `forward_recv_over_cap` true and
-    /// armed no receive, so the peer's window closes.
+    /// Per-connection: `arm_direct_recv_or_close` found
+    /// `forward_recv_over_cap` true and armed no receive, so the peer's window
+    /// closes. `resume_forward_recvs` clears it.
     pub(crate) forward_recv_held: Vec<bool>,
     /// The connections with `forward_recv_held` set, rechecked each loop
     /// iteration.
