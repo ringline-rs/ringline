@@ -8,8 +8,9 @@
 #
 # Per cell (round x dose x driver): sync, write <dose> GiB of incompressible
 # data through the page cache without syncing, then at once start the disk
-# tests of that driver and two controls (dd O_DIRECT+O_DSYNC, fio io_uring
-# direct+fsync) together, and sample guest state every second until all exit.
+# tests of that driver and three controls (dd O_DIRECT+O_DSYNC, a Python
+# O_DIRECT pwrite+fsync loop, fio io_uring direct+fsync) together, and sample
+# guest state every second until all exit.
 # Any process still running at 10 s gets its kernel stacks and wchan recorded.
 #
 # Output lines a reader greps:
@@ -97,7 +98,7 @@ run_cell() { # round dose driver
   case $dose in
     d*) # write, sync, then delete without syncing: the next commit carries the frees (and discards)
       for i in $(seq 1 ${dose#d}); do cp /dev/shm/rand.bin $WORK/dirty-$i.bin; done
-      sync; t0=$(date +%s.%N)
+      sync; t0=$(date +%s.%N) # for d doses copy_s times only the rm
       rm -f $WORK/dirty-*.bin ;;
     *) for i in $(seq 1 $dose); do cp /dev/shm/rand.bin $WORK/dirty-$i.bin; done ;;
   esac
@@ -139,7 +140,6 @@ run_cell() { # round dose driver
             echo "STACK   task=$(basename $tsk) comm=$(cat $tsk/comm 2>/dev/null) wchan=$(cat $tsk/wchan 2>/dev/null) state=$(awk '/^State/{print $2}' $tsk/status 2>/dev/null)"
             sudo cat $tsk/stack 2>/dev/null | sed 's/^/STACK     /'
           done
-          sudo cat /sys/kernel/debug/block/vda/hctx*/busy 2>/dev/null | sed 's/^/STACK   blk-busy /'
           for k in /proc/[0-9]*; do
             st=$(awk '/^State/{print $2}' $k/status 2>/dev/null)
             [ "$st" = D ] && echo "STACK   D-state pid=$(basename $k) comm=$(cat $k/comm 2>/dev/null) wchan=$(cat $k/wchan 2>/dev/null)"
@@ -163,7 +163,7 @@ run_cell() { # round dose driver
 }
 
 for r in $(seq 1 $ROUNDS); do
-  # Rotate the order each round so no dose or driver always runs first.
+  # Reverse the dose and driver order on even rounds so neither always runs first.
   set -- $DOSES; ds="$*"
   [ $((r % 2)) = 0 ] && ds=$(echo $ds | tr ' ' '\n' | tac | tr '\n' ' ')
   for dose in $ds; do

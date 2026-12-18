@@ -1,21 +1,26 @@
-# Disk-test stalls in rack guests: dose-response on dirty page-cache data.
+# Disk-test stalls in rack guests: dirty page-cache data in the guest.
 #
 # The disk tests (direct_io, disk_io_in_flight_bound, and the io_uring
-# driver's an_fsync_on_an_o_direct_file_waits_for_an_earlier_write) take
+# driver's an_fsync_on_an_o_direct_file_waits_for_an_earlier_write) took
 # 10-42 s in most full-suite runs on the validation host and under 2.5 s on
-# every other host. They run right after `cargo nextest` has built the
-# workspace, when the guest holds gigabytes of dirty page cache.
+# every other host. They run soon after `cargo nextest` has built the
+# workspace. The hypothesis tested here is that the build's writes, still
+# being written back, delay the tests' flushes; this spec was written before
+# that was measured.
 #
 # This writes 0, 1 or 4 GiB of incompressible data through the guest's page
 # cache (no sync) and at once runs those tests on both io_uring drivers, with
-# two controls that contain no ringline code (dd O_DIRECT+O_DSYNC, fio
-# io_uring direct+fsync), sampling /proc/meminfo, /sys/block/vda/{inflight,stat}
-# and /proc/pressure/io each second and the kernel stacks of anything still
-# running at 10 s. A fourth dose, d4, writes 4 GiB, syncs it and deletes it
-# unsynced just before the tests, because the guest root is mounted with ext4's
-# `discard` and the next journal commit carries the frees.
+# three controls that contain no ringline code (dd O_DIRECT+O_DSYNC, a Python
+# O_DIRECT pwrite+fsync loop, fio io_uring direct+fsync), sampling
+# /proc/meminfo, /sys/block/vda/{inflight,stat} and /proc/pressure/io each
+# second and the kernel stacks of anything still running at 10 s. A fourth
+# dose, d4, writes 4 GiB, syncs it and deletes it unsynced just before the
+# tests, because the guest root is mounted with ext4's `discard` and the next
+# journal commit carries the frees.
 # The script is experiments/disk-stall-dose.sh, staged as an
-# input artifact so the interpolator never sees its braces.
+# input artifact so the interpolator never sees its braces. Results:
+# docs/journal/2026-12-disk-test-stalls.md; experiments/disk-stall-cells.py
+# summarises the run.log per cell.
 #
 # Submit once per host: host_tag=validation (shape z4.c) and a hypervisor guest host
 # (shape auto.c), same image and memory.
