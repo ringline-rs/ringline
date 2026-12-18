@@ -1231,10 +1231,11 @@ impl AsyncEventHandler for ReturnBetween {
             }
             // Let the pieces fill the socket, for longer than the send
             // backstop's 1 s interval (`SEND_BACKSTOP_INTERVAL`). A backstop
-            // resend can take bytes while the peer is not reading, which
-            // frees pool slots and resolves the waiting piece without the
-            // close. Then return with the writer's next piece waiting for
-            // the pool.
+            // resend can take bytes while the peer is not reading. One made
+            // after the close frees pool slots, and the waiting piece is then
+            // admitted and refused with the same error, so the test would pass
+            // without the task-return arm failing it. Then return with the
+            // writer's next piece waiting for the pool.
             ringline::sleep(Duration::from_millis(1500)).await;
             PENDING_AT_RETURN.store(
                 TASK_RETURNED.lock().unwrap().is_none(),
