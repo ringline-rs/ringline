@@ -1304,8 +1304,10 @@ impl ConfigBuilder {
     /// [`fs` module docs](crate::fs#blocking-file-io-and-connection-closes-io_uring).
     /// Applies to the io_uring driver, and to the portable driver in a
     /// `--cfg ringline_uring_backend` build, whose ring is set up the same
-    /// way. A build in which the portable driver runs on mio itself ignores
-    /// it.
+    /// way. That build shuts connections down and closes them with
+    /// `shutdown(2)` and `close(2)` on the worker thread, so there the cap
+    /// bounds only the file and path operations. A build in which the
+    /// portable driver runs on mio itself ignores it.
     pub fn iowq_max_workers(mut self, n: u32) -> Self {
         self.config.iowq_max_workers = n;
         self
