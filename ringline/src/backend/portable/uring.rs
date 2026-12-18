@@ -483,10 +483,11 @@ pub(crate) struct UringBackend {
     /// `IORING_RECVSEND_POLL_FIRST`. Read by `Driver::arm_recv` for
     /// `metrics::recv_direct::POLL_FIRST`.
     last_recv_poll_first: bool,
-    /// A [`Lead`] was pushed while completions were handled; `wait` and
-    /// `poll` submit it before they return, so a close's FIN or reset does
-    /// not wait for the next enter.
-    lead_pushed: bool,
+    /// A [`Lead`] or a `Hangup`'s peek was pushed while completions were
+    /// handled; `wait` and `poll` submit it before they return, so a close's
+    /// FIN or reset, or a `Hangup`'s result, does not wait for the next
+    /// enter.
+    urgent_pushed: bool,
     /// The byte a `Hangup`'s `MSG_PEEK` receive writes. Nothing reads it, so
     /// every peek shares it.
     peek_buf: Box<u8>,
@@ -585,7 +586,7 @@ impl UringBackend {
             backstop: Vec::new(),
             backstop_at: None,
             last_recv_poll_first: false,
-            lead_pushed: false,
+            urgent_pushed: false,
             peek_buf: Box::new(0),
             drained: false,
         };
@@ -1735,6 +1736,7 @@ impl UringBackend {
             *peeking = true;
         }
         let buf: *mut u8 = &mut *self.peek_buf;
+        self.urgent_pushed = true;
         // SAFETY: `peek_buf` is boxed and outlives the receive (or is leaked
         // with it, see `Drop`).
         unsafe {
@@ -1929,12 +1931,14 @@ impl UringBackend {
         lead == Lead::Disconnect || (matches!(s.close, Some((_, true))) && !s.disconnected)
     }
 
-    /// Submit the [`Lead`]s pushed while completions were handled, and
-    /// handle what they complete, so a close's FIN or reset goes out in this
-    /// `wait` or `poll`. An install completes when it is submitted; a lead
-    /// that falls back to the ring pushes one more, so this ends.
-    fn submit_leads(&mut self) {
-        while std::mem::take(&mut self.lead_pushed) {
+    /// Submit the [`Lead`]s and `Hangup` peeks pushed while completions were
+    /// handled, and handle what they complete, so a close's FIN or reset
+    /// goes out, and a `Hangup` completes, in this `wait` or `poll`. An
+    /// install and a peek complete when they are submitted. A lead that
+    /// falls back to the ring pushes one more, and a peek that finds nothing
+    /// arms a poll, so this ends.
+    fn submit_urgent(&mut self) {
+        while std::mem::take(&mut self.urgent_pushed) {
             self.flush_overflow();
             if self.ring.submit_and_get_events().is_err() {
                 return;
@@ -1962,7 +1966,7 @@ impl UringBackend {
         s.lead_ring = ring;
         s.sqes += 1;
         let ud = encode(TAG_SLOT, slot as u32, s.generation);
-        self.lead_pushed = true;
+        self.urgent_pushed = true;
         // SAFETY: a disconnect names `DISCONNECT_ADDR`, a static; an install
         // and a shutdown name no memory.
         unsafe { self.push(Sqe::new(op, ud)) };
@@ -2813,7 +2817,7 @@ impl CompletionBackend for UringBackend {
         self.flush_overflow();
         self.run_backstop();
         // This enter submits every lead pushed so far.
-        self.lead_pushed = false;
+        self.urgent_pushed = false;
         let r = if !self.ready.is_empty() {
             self.ring.submit_and_get_events()
         } else {
@@ -2825,7 +2829,7 @@ impl CompletionBackend for UringBackend {
         };
         self.reap();
         self.run_backstop();
-        self.submit_leads();
+        self.submit_urgent();
         self.collect(out);
         r
     }
@@ -2833,11 +2837,11 @@ impl CompletionBackend for UringBackend {
     fn poll(&mut self, out: &mut Vec<Completion>) -> io::Result<()> {
         debug_assert!(!self.drained, "poll after drain (contract 8)");
         self.flush_overflow();
-        self.lead_pushed = false;
+        self.urgent_pushed = false;
         let r = self.ring.submit_and_get_events();
         self.reap();
         self.run_backstop();
-        self.submit_leads();
+        self.submit_urgent();
         self.collect(out);
         r
     }
