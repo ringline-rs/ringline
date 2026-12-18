@@ -657,14 +657,14 @@ impl PendingSend {
     }
 }
 
-/// How a forward ended, as the event loop records it for the future. The
-/// count is the forward's completed sends (`ForwardSends::completed`), which
-/// the future reads once every send it queued has settled.
 /// A settled forward's record: the source's generation when it settled,
 /// how it ended, and the sends it queued, which settlement moves here from
 /// `Driver::forward_sends` for the future to collect.
 pub(crate) type ForwardRecord = (u32, ForwardDone, Option<ForwardSends>);
 
+/// How a forward ended, as the event loop records it for the future. The
+/// count is the forward's completed sends (`ForwardSends::completed`), which
+/// the future reads once every send it queued has settled.
 pub(crate) enum ForwardDone {
     /// The forward takes no more bytes: `Ok` when it took `len` or the
     /// source's read half ended cleanly, or the error that ended it.
@@ -743,15 +743,13 @@ impl ForwardSends {
         }
     }
 
-    /// Take the results of the sends at the front that have settled, and
-    /// make `task_id` the owner of the rest. `sink_generation_now` is the
-    /// sink slot's current generation: a send failed by the slot's release
-    /// reports `EPIPE`, as on io_uring.
+    /// Take the results of the sends at the front that have settled.
+    /// `sink_generation_now` is the sink slot's current generation: a send
+    /// failed by the slot's release reports `EPIPE`, as on io_uring.
     pub(crate) fn collect(
         &mut self,
         executor: &mut crate::runtime::Executor,
         sink_generation_now: u32,
-        task_id: u32,
     ) {
         while let Some(&(id, len)) = self.pending.front() {
             match executor.take_send_result(id) {
@@ -773,11 +771,18 @@ impl ForwardSends {
             }
             self.pending.pop_front();
         }
-        if self.task_id != task_id {
-            self.task_id = task_id;
-            for &(id, _) in &self.pending {
-                executor.set_send_owner(id, task_id);
-            }
+    }
+
+    /// Make `task_id` the owner of every send not yet collected, and of the
+    /// sends `forward_queue` queues until the next call. The future calls
+    /// this on every poll, as `SendCompletion` sets its owner on every poll:
+    /// when the task that last polled exits, `remove_task` takes its sends'
+    /// owner away, and a later task can have the same id, so comparing ids
+    /// cannot tell whether the owner is still set.
+    pub(crate) fn claim(&mut self, executor: &mut crate::runtime::Executor, task_id: u32) {
+        self.task_id = task_id;
+        for &(id, _) in &self.pending {
+            executor.set_send_owner(id, task_id);
         }
     }
 
@@ -4151,12 +4156,17 @@ impl Driver {
             let task = crate::runtime::CURRENT_TASK_ID.with(|c| c.get());
             ForwardSends::new(generation, task, sink, sink_gen)
         });
+        // The task that last polled the future. If it has exited since, the
+        // chunk is owned by its id until the future's next poll claims it
+        // (`ForwardSends::claim`); until then its completion wakes whatever
+        // task has that id, if any. A future not yet polled since it changed
+        // tasks waits for nothing, and its first poll collects the result.
         let task_id = sends.task_id;
         // Take the results of the sends that settled, so a future that is
         // not polled while its forward runs holds a `pending` element and a
         // send-table entry only for the sends still queued or in flight,
         // which `forward_sink_full` bounds, rather than one per chunk.
-        sends.collect(executor, sink_generation_now, task_id);
+        sends.collect(executor, sink_generation_now);
         // At most `len` (a `usize`) per forward, and each chunk at most one
         // accumulator's worth, which `recv_accumulator_max` bounds below
         // `u32::MAX`.

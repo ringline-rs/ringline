@@ -5180,6 +5180,110 @@ mod tests {
         }
     }
 
+    /// Two forwards parked on their sends under successive connections on
+    /// one source slot are both displaced by a third forward's record: each
+    /// finds its own record by generation and resolves with its own count.
+    #[test]
+    fn two_displaced_forwards_on_one_slot_keep_their_own_counts() {
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (source, _client) = attach_backend_conn(&mut el.driver);
+        let (sink, _sink_client) = attach_backend_conn(&mut el.driver);
+        let sink_gen = el.driver.connections.generation(sink);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let mut parked = Vec::new();
+        for payload in [&b"chunk"[..], &b"abc"[..]] {
+            let (conn, client) = if parked.is_empty() {
+                (source, None)
+            } else {
+                let (c, cl) = attach_backend_conn(&mut el.driver);
+                (c, Some(cl))
+            };
+            assert_eq!(conn, source, "precondition: the slot is reused");
+            assert!(el.driver.accumulators.append(source, payload));
+            let ctx = ConnCtx::new(source, el.driver.connections.generation(source));
+            let len = payload.len();
+            // The accumulator covers `len`: the forward settles on the spot,
+            // with its send queued on the sink.
+            let mut f = Box::pin(in_poll(&mut el, || ctx.forward_to(sink, sink_gen, len)));
+            let r = in_poll(&mut el, || f.as_mut().poll(&mut cx));
+            assert!(r.is_pending(), "{r:?}");
+            let (id, _) = *el
+                .driver
+                .forward_record_mut(source, ctx.generation)
+                .and_then(|(_, _, s)| s.as_ref())
+                .and_then(|s| s.pending.front())
+                .expect("a pending send");
+            assert!(el.driver.abort(source));
+            el.drain_pending_closes();
+            parked.push((f, id, len, client));
+        }
+        let (third, _client3) = attach_backend_conn(&mut el.driver);
+        assert_eq!(third, source, "precondition: the slot is reused");
+        let ctx3 = ConnCtx::new(source, el.driver.connections.generation(source));
+        let mut f3 = Box::pin(in_poll(&mut el, || ctx3.forward_to(sink, sink_gen, 0)));
+        let r = in_poll(&mut el, || f3.as_mut().poll(&mut cx));
+        assert!(matches!(r, std::task::Poll::Ready(Ok(0))), "{r:?}");
+        assert_eq!(
+            el.driver.forward_done_displaced.len(),
+            2,
+            "precondition: both parked records are displaced"
+        );
+        for (_, id, len, _) in &parked {
+            el.executor.complete_send(*id, Ok(*len as u32));
+        }
+        // The later forward polls first, so a lookup that ignored the
+        // generation would hand it the first forward's record.
+        for (f, _, len, _) in parked.iter_mut().rev() {
+            let r = in_poll(&mut el, || f.as_mut().poll(&mut cx));
+            assert!(
+                matches!(r, std::task::Poll::Ready(Ok(n)) if n == *len),
+                "expected Ok({len}): {r:?}"
+            );
+        }
+        for (f, ..) in parked {
+            in_poll(&mut el, || drop(f));
+        }
+        in_poll(&mut el, || drop(f3));
+        assert!(el.driver.forward_done_displaced.is_empty());
+        assert_eq!(el.executor.send_completions.live(), 0);
+    }
+
+    /// A forward parked on its send when the sink's slot is released
+    /// resolves `EPIPE`, as on io_uring, whatever error the release failed
+    /// the send with.
+    #[test]
+    fn a_forward_whose_sink_is_released_with_a_send_pending_reports_epipe() {
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (source, _client) = attach_backend_conn(&mut el.driver);
+        let (sink, _sink_client) = attach_backend_conn(&mut el.driver);
+        let sink_gen = el.driver.connections.generation(sink);
+        assert!(el.driver.accumulators.append(source, b"chunk"));
+        let ctx = ConnCtx::new(source, el.driver.connections.generation(source));
+        let mut f = Box::pin(in_poll(&mut el, || ctx.forward_to(sink, sink_gen, 5)));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let r = in_poll(&mut el, || f.as_mut().poll(&mut cx));
+        assert!(r.is_pending(), "{r:?}");
+        assert!(el.driver.abort(sink));
+        el.drain_pending_closes();
+        assert_ne!(
+            el.driver.connections.generation(sink),
+            sink_gen,
+            "precondition: the sink's slot is released"
+        );
+        let r = in_poll(&mut el, || f.as_mut().poll(&mut cx));
+        match r {
+            std::task::Poll::Ready(Err(e)) => {
+                assert_eq!(e.forwarded(), 0);
+                assert_eq!(e.error().raw_os_error(), Some(libc::EPIPE), "{e:?}");
+            }
+            r => panic!("expected EPIPE: {r:?}"),
+        }
+        in_poll(&mut el, || drop(f));
+        assert_eq!(el.executor.send_completions.live(), 0);
+    }
+
     /// A forward future dropped with a send pending, running or settled,
     /// gives the send up: once the send completes its entry leaves the
     /// executor's send table.
@@ -5285,6 +5389,44 @@ mod tests {
             el.executor.send_completions.complete(id, Ok(5)),
             Some(awaiter),
             "the send's completion wakes the awaiting task"
+        );
+        let r = in_poll(&mut el, || f.as_mut().poll(&mut cx));
+        assert!(matches!(r, std::task::Poll::Ready(Ok(5))), "{r:?}");
+    }
+
+    /// A forward polled by a connection task that then exits, and polled
+    /// again by a later task with the same id (the next connection on the
+    /// slot), gives that task its pending sends: the exit took their owner
+    /// away, and comparing task ids cannot see that.
+    #[test]
+    fn a_forward_polled_by_a_later_task_with_the_same_id_owns_its_sends() {
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (source, _client) = attach_backend_conn(&mut el.driver);
+        let (sink, _sink_client) = attach_backend_conn(&mut el.driver);
+        let sink_gen = el.driver.connections.generation(sink);
+        assert!(el.driver.accumulators.append(source, b"chunk"));
+        let ctx = ConnCtx::new(source, el.driver.connections.generation(source));
+        let task = 3u32;
+        let saved = CURRENT_TASK_ID.with(|c| c.replace(task));
+        let mut f = Box::pin(in_poll(&mut el, || ctx.forward_to(sink, sink_gen, 5)));
+        let id = el
+            .driver
+            .forward_sends_mut(source, ctx.generation)
+            .and_then(|s| s.pending.front().map(|&(id, _)| id))
+            .expect("a pending send");
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let r = in_poll(&mut el, || f.as_mut().poll(&mut cx));
+        assert!(r.is_pending(), "{r:?}");
+        // The task exits; a later task with the same id polls the forward.
+        let _ = el.executor.send_completions.remove_task(task);
+        let r = in_poll(&mut el, || f.as_mut().poll(&mut cx));
+        assert!(r.is_pending(), "{r:?}");
+        CURRENT_TASK_ID.with(|c| c.set(saved));
+        assert_eq!(
+            el.executor.send_completions.complete(id, Ok(5)),
+            Some(task),
+            "the send's completion wakes the task that polled last"
         );
         let r = in_poll(&mut el, || f.as_mut().poll(&mut cx));
         assert!(matches!(r, std::task::Poll::Ready(Ok(5))), "{r:?}");

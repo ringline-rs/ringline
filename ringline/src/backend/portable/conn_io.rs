@@ -488,7 +488,8 @@ impl Future for ForwardFuture<'_> {
             if let Some(sink_generation_now) = sink_generation_now
                 && let Some(sends) = driver.forward_sends_mut(me.conn_index, me.generation)
             {
-                sends.collect(executor, sink_generation_now, task);
+                sends.collect(executor, sink_generation_now);
+                sends.claim(executor, task);
                 completed = sends.completed as usize;
                 sends_pending = !sends.pending.is_empty();
                 failed = sends.failed.take();
