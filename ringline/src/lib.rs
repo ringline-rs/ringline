@@ -211,8 +211,8 @@
 //! [`supports`]`(`[`Capability::IoUringWorkers`]`)` is true in the two builds
 //! whose workers run on io_uring, the io_uring driver and the portable driver
 //! on io_uring. It is false where the portable driver runs on `MioBackend`
-//! (macOS, `force-mio` builds on Linux, a build host below Linux 6.8) and on
-//! Ringkern. A caller that runs its own io_uring alongside the workers should
+//! (for example macOS, `force-mio` builds on Linux, a Linux build host below
+//! 6.8, and Hermit without `ringkern-backend`) and on Ringkern. A caller that runs its own io_uring alongside the workers should
 //! test that rather than compare [`backend`] with a [`Backend`].
 //!
 //! In this crate's documentation, "on io_uring", "the io_uring backend" and
@@ -435,12 +435,12 @@ pub enum Capability {
     /// workers' rings, for example a thread that submits its own file writes.
     ///
     /// On a kernel that charges rings to `RLIMIT_MEMLOCK`, such a ring is
-    /// charged as well, and the kernel compares the limit with everything the
-    /// user has charged in any process. When launch checks or raises the
-    /// limit it counts only what ringline itself charges
-    /// ([`ConfigBuilder::cq_entries`] says how), not a ring of the caller's,
-    /// so that ring's setup fails with `ENOMEM` when the limit has no room
-    /// left for it.
+    /// charged as well, unless the process holds `CAP_IPC_LOCK`, and the
+    /// kernel compares the limit with everything the user has charged in any
+    /// process. When launch checks or raises the limit it counts only what
+    /// ringline itself charges ([`ConfigBuilder::cq_entries`] says how), not a
+    /// ring of the caller's, so that ring's setup fails with `ENOMEM` when the
+    /// limit has no room left for it.
     ///
     /// The value is fixed when the crate is built and computing it sets up no
     /// ring: before a launch, true does not say that the running kernel
