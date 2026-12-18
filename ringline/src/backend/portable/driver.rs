@@ -660,6 +660,11 @@ impl PendingSend {
 /// How a forward ended, as the event loop records it for the future. The
 /// count is the forward's completed sends (`ForwardSends::completed`), which
 /// the future reads once every send it queued has settled.
+/// A settled forward's record: the source's generation when it settled,
+/// how it ended, and the sends it queued, which settlement moves here from
+/// `Driver::forward_sends` for the future to collect.
+pub(crate) type ForwardRecord = (u32, ForwardDone, Option<ForwardSends>);
+
 pub(crate) enum ForwardDone {
     /// The forward takes no more bytes: `Ok` when it took `len` or the
     /// source's read half ended cleanly, or the error that ended it.
@@ -1334,20 +1339,19 @@ pub(crate) struct Driver {
     /// Per-connection `forward_to_conn` state, indexed by the **source**.
     pub(crate) forward_conn: Vec<Option<MioForwardState>>,
     /// Terminal result of a forward, set by the event loop and consumed by
-    /// the future; a later connection's settled forward on the slot
-    /// replaces it. Paired with the source's generation when it was
-    /// recorded, and with the forward's sends, which settlement moves here
-    /// from `forward_sends`, so a result left for a future that has not
-    /// polled keeps its sends when a later connection on the slot starts a
-    /// forward.
-    pub(crate) forward_done: Vec<Option<(u32, ForwardDone, Option<ForwardSends>)>>,
+    /// the future (see [`ForwardRecord`]). A record stays here until its
+    /// future takes it, which waits for the forward's sends to settle, so
+    /// it can outlive its source connection.
+    pub(crate) forward_done: Vec<Option<ForwardRecord>>,
+    /// Records that a later connection's settled forward on the same slot
+    /// moved out of `forward_done`, with their slot index. Their futures
+    /// find them by slot and generation (`forward_record_mut`,
+    /// `take_forward_record`) and take them when they resolve or are
+    /// dropped, so each forward resolves with its own count and error.
+    pub(crate) forward_done_displaced: Vec<(u32, ForwardRecord)>,
     /// The sends of the running forward from each source (see
     /// [`ForwardSends`]).
     pub(crate) forward_sends: Vec<Option<ForwardSends>>,
-    /// Sends of settled forwards whose records `settle_forward` replaced
-    /// before their futures polled; the event loop cancels them
-    /// (`AsyncEventLoop::cancel_orphaned_forward_sends`).
-    pub(crate) forward_sends_orphaned: Vec<ForwardSends>,
     /// Reverse index, sink → source, so a sink's teardown can fail the forward
     /// that feeds it instead of leaving its future parked forever.
     pub(crate) forward_feeder: Vec<Option<u32>>,
@@ -2682,7 +2686,7 @@ impl Driver {
             forward_conn: (0..max_conn).map(|_| None).collect(),
             forward_done: (0..max_conn).map(|_| None).collect(),
             forward_sends: (0..max_conn).map(|_| None).collect(),
-            forward_sends_orphaned: Vec::new(),
+            forward_done_displaced: Vec::new(),
             forward_feeder: vec![None; max_conn],
             forward_resume: Vec::new(),
             forward_resume_flag: vec![false; max_conn],
@@ -4142,11 +4146,17 @@ impl Driver {
         let len = chunk.len() as u64;
         st.taken += len;
         let generation = self.connections.generation(source);
+        let sink_generation_now = self.connections.generation(sink);
         let sends = self.forward_sends[source as usize].get_or_insert_with(|| {
             let task = crate::runtime::CURRENT_TASK_ID.with(|c| c.get());
             ForwardSends::new(generation, task, sink, sink_gen)
         });
         let task_id = sends.task_id;
+        // Take the results of the sends that settled, so a future that is
+        // not polled while its forward runs holds a `pending` element and a
+        // send-table entry only for the sends still queued or in flight,
+        // which `forward_sink_full` bounds, rather than one per chunk.
+        sends.collect(executor, sink_generation_now, task_id);
         // At most `len` (a `usize`) per forward, and each chunk at most one
         // accumulator's worth, which `recv_accumulator_max` bounds below
         // `u32::MAX`.
@@ -4325,19 +4335,75 @@ impl Driver {
 
     /// End `source`'s forward and record `done` with its sends. A record
     /// this replaces belongs to an earlier connection on the slot whose
-    /// future has not polled since; that future resolves with 0, and its
-    /// sends go on `forward_sends_orphaned` for the event loop to cancel.
+    /// future has not yet taken it (it may be waiting for its sends); it
+    /// moves to `forward_done_displaced`, where that future finds it.
     fn settle_forward(&mut self, source: u32, done: ForwardDone) {
         self.end_forward(source);
         let generation = self.connections.generation(source);
         let sends = self.forward_sends[source as usize]
             .take()
             .filter(|s| s.generation == generation);
-        if let Some((_, _, Some(old))) =
-            self.forward_done[source as usize].replace((generation, done, sends))
-        {
-            self.forward_sends_orphaned.push(old);
+        if let Some(old) = self.forward_done[source as usize].replace((generation, done, sends)) {
+            self.forward_done_displaced.push((source, old));
         }
+    }
+
+    /// The settled record of the forward from `source` that started under
+    /// `generation`, in `forward_done` or `forward_done_displaced`.
+    pub(crate) fn forward_record_mut(
+        &mut self,
+        source: u32,
+        generation: u32,
+    ) -> Option<&mut ForwardRecord> {
+        let i = source as usize;
+        if self.forward_done[i]
+            .as_ref()
+            .is_some_and(|(g, _, _)| *g == generation)
+        {
+            return self.forward_done[i].as_mut();
+        }
+        self.forward_done_displaced
+            .iter_mut()
+            .find(|(s, (g, _, _))| *s == source && *g == generation)
+            .map(|(_, r)| r)
+    }
+
+    /// The sends of the forward from `source` that started under
+    /// `generation`: from its settled record if it has one, otherwise from
+    /// the running forward.
+    pub(crate) fn forward_sends_mut(
+        &mut self,
+        source: u32,
+        generation: u32,
+    ) -> Option<&mut ForwardSends> {
+        if self.forward_record_mut(source, generation).is_some() {
+            return self
+                .forward_record_mut(source, generation)
+                .and_then(|(_, _, s)| s.as_mut());
+        }
+        self.forward_sends[source as usize]
+            .as_mut()
+            .filter(|s| s.generation == generation)
+    }
+
+    /// Remove and return the record `forward_record_mut` finds.
+    pub(crate) fn take_forward_record(
+        &mut self,
+        source: u32,
+        generation: u32,
+    ) -> Option<ForwardRecord> {
+        let i = source as usize;
+        if self.forward_done[i]
+            .as_ref()
+            .is_some_and(|(g, _, _)| *g == generation)
+        {
+            return self.forward_done[i].take();
+        }
+        let pos = self
+            .forward_done_displaced
+            .iter()
+            .position(|(s, (g, _, _))| *s == source && *g == generation)?;
+        Some(self.forward_done_displaced.swap_remove(pos).1)
     }
 
     /// Clear `source`'s forward state, so it takes no more bytes. Its

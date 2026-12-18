@@ -86,15 +86,12 @@ impl ConnCtx {
             )) {
                 old.cancel(executor);
             }
-            // A result left under this generation (its future was leaked
-            // unpolled) is not this forward's. One under another generation
-            // is left for that occupant's future, which `poll` matches by
-            // generation.
-            if driver.forward_done[src]
-                .as_ref()
-                .is_some_and(|(g, _, _)| *g == generation)
-                && let Some((_, _, Some(sends))) = driver.forward_done[src].take()
-            {
+            // A record left under this generation is not this forward's: the
+            // `&mut` borrow of the source means its future was leaked
+            // (`mem::forget`) before it took it. One under another
+            // generation is left for that occupant's future, which finds it
+            // by generation.
+            if let Some((_, _, Some(sends))) = driver.take_forward_record(source, generation) {
                 sends.cancel(executor);
             }
 
@@ -475,26 +472,22 @@ impl Future for ForwardFuture<'_> {
         with_state(|driver, executor| {
             let idx = me.conn_index as usize;
             let task = CURRENT_TASK_ID.with(|c| c.get());
-            let done_here = driver.forward_done[idx]
-                .as_ref()
-                .is_some_and(|(g, _, _)| *g == me.generation);
+            let done_here = driver
+                .forward_record_mut(me.conn_index, me.generation)
+                .is_some();
             // Collect the sends that settled: the settled forward's, recorded
             // with its result, or the running one's. A record under another
             // generation belongs to another occupant of the slot.
-            let sends = if done_here {
-                driver.forward_done[idx]
-                    .as_mut()
-                    .and_then(|(_, _, s)| s.as_mut())
-            } else {
-                driver.forward_sends[idx]
-                    .as_mut()
-                    .filter(|s| s.generation == me.generation)
-            };
+            let sink_generation_now = driver
+                .forward_sends_mut(me.conn_index, me.generation)
+                .map(|s| s.sink_index)
+                .map(|sink| driver.connections.generation(sink));
             let mut completed = 0;
             let mut sends_pending = false;
             let mut failed = None;
-            if let Some(sends) = sends {
-                let sink_generation_now = driver.connections.generation(sends.sink_index);
+            if let Some(sink_generation_now) = sink_generation_now
+                && let Some(sends) = driver.forward_sends_mut(me.conn_index, me.generation)
+            {
                 sends.collect(executor, sink_generation_now, task);
                 completed = sends.completed as usize;
                 sends_pending = !sends.pending.is_empty();
@@ -505,7 +498,9 @@ impl Future for ForwardFuture<'_> {
             // queued behind it go out or fail without it.
             if let Some(e) = failed {
                 let sends = if done_here {
-                    driver.forward_done[idx].take().and_then(|(_, _, s)| s)
+                    driver
+                        .take_forward_record(me.conn_index, me.generation)
+                        .and_then(|(_, _, s)| s)
                 } else {
                     driver.end_forward(me.conn_index);
                     driver.forward_sends[idx].take()
@@ -522,7 +517,10 @@ impl Future for ForwardFuture<'_> {
                 if sends_pending {
                     return pending(cx);
                 }
-                match driver.forward_done[idx].take().map(|(_, d, _)| d) {
+                match driver
+                    .take_forward_record(me.conn_index, me.generation)
+                    .map(|(_, d, _)| d)
+                {
                     Some(ForwardDone::Settled(Ok(()))) => return Poll::Ready(Ok(completed)),
                     Some(ForwardDone::Settled(Err(e))) => {
                         return Poll::Ready(Err(ForwardError::new(completed, e)));
@@ -541,9 +539,10 @@ impl Future for ForwardFuture<'_> {
             if driver.connections.generation(me.conn_index) != me.generation {
                 // Teardown moves an active forward into `forward_done`, so a
                 // `forward_conn` entry under another generation belongs to a
-                // later connection and is not touched. This future's own
-                // result, if any, was overwritten by a later forward on the
-                // slot that settled first; it resolves with 0.
+                // later connection and is not touched. Every forward that
+                // settles leaves a record this future finds by generation
+                // (above) until it takes it, so this is reached only by a
+                // future with no forward recorded, which resolves with 0.
                 return Poll::Ready(
                     match executor.take_recv_error(me.conn_index, me.generation) {
                         Some(e) => Err(ForwardError::new(0, e)),
@@ -581,10 +580,11 @@ impl Drop for ForwardFuture<'_> {
             {
                 sends.cancel(executor);
             }
-            if driver.forward_done[idx]
-                .as_ref()
-                .is_some_and(|(g, _, _)| *g == self.generation)
-                && let Some((_, _, Some(sends))) = driver.forward_done[idx].take()
+            // This future's record, in `forward_done` or displaced from it
+            // by a later connection's forward. A record under another
+            // generation is that occupant's and is left alone.
+            if let Some((_, _, Some(sends))) =
+                driver.take_forward_record(self.conn_index, self.generation)
             {
                 sends.cancel(executor);
             }
@@ -592,7 +592,6 @@ impl Drop for ForwardFuture<'_> {
                 return;
             }
             driver.end_forward(self.conn_index);
-            driver.forward_done[idx] = None;
         });
     }
 }
