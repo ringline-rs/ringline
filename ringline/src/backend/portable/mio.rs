@@ -1737,10 +1737,11 @@ impl CompletionBackend for MioBackend {
     /// `-ECANCELED`. A pending `Close` with `reset` sets `SO_LINGER {1, 0}`
     /// on its stream first, so the close at drop resets the peer. Socket
     /// operations make their system calls only inside `wait` and `poll`, so
-    /// after `drain` they read and write no driver memory. File operations in Ringkern's completion ring cannot be
-    /// cancelled: `drain` reaps them until `deadline` and returns how many
-    /// are left, whose buffers the kernel can still use. The descriptors
-    /// are closed when the backend is dropped.
+    /// after `drain` they read and write no driver memory. File operations in
+    /// Ringkern's completion ring cannot be cancelled: `drain` reaps them
+    /// until `deadline` and returns how many are left, whose buffers the
+    /// kernel can still use. The descriptors are closed when the backend is
+    /// dropped.
     fn drain(&mut self, out: &mut Vec<Completion>, deadline: Instant) -> io::Result<usize> {
         self.drained = true;
         let mut closes = Vec::new();

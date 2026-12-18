@@ -19267,8 +19267,8 @@ mod tests {
         assert_eq!(el.driver.ring.pushed_lone_disconnects, vec![conn_index]);
     }
 
-    /// Worker exit closes a connection whose abort chain the ring refused
-    /// once behind the disconnect.
+    /// The ring refuses a connection's abort chain once. Worker exit then
+    /// closes the connection behind the disconnect.
     #[test]
     fn worker_exit_resets_a_connection_whose_abort_chain_was_refused() {
         exit_after_refused_abort_chains(1);
@@ -19298,8 +19298,8 @@ mod tests {
         );
     }
 
-    /// Worker exit closes a connection whose lone disconnect the ring
-    /// refused behind a disconnect too.
+    /// The ring refuses a connection's lone disconnect. Worker exit then
+    /// closes the connection behind a disconnect too.
     #[test]
     fn worker_exit_resets_a_connection_whose_lone_disconnect_was_refused() {
         let mut el = make_test_loop();
