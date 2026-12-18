@@ -9,6 +9,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- `ConfigBuilder::loop_diag(true)` logs on mio (the portable driver,
+  including the `ringline_uring_backend` build) as well as on io_uring: each
+  worker logs a `[ringline diag]` line with `iters`, `dead`,
+  `completions_avg` and `tasks_avg`, and a `[ringline stall]` line with the
+  io_uring fields, at `info` when it exits. Its wait buckets time the
+  backend's wait call, which on `MioBackend` includes the system calls it
+  makes for ready descriptors. Before, it logged nothing on mio.
+
+- In the opt-in portable-driver build on io_uring
+  (`RUSTFLAGS="--cfg ringline_uring_backend"` on Linux 6.8+), the worker
+  counts `ringline/ring` `op=cqe_processed` (every completion reaped from
+  the ring), `op=cqe_unknown_tag`, `op=push_retry_waits` (waits that start
+  while a push or submit the ring refused is still owed, each at most 1 ms),
+  `ringline/pool` `op=send_eagain`, and publishes what is owed in
+  `ringline/ring/push_retries_pending`; once something has been owed for
+  1 s, the worker logs one line at `warn`, as on io_uring. Some stay at
+  zero there:
+  `op=close_submit_failures`, since that build closes descriptors with
+  `close(2)` and submits no `Close`; `op=recv_arm_failures`, since its
+  backend queues a refused receive arm, hangup poll or hangup peek and
+  pushes it again before the next enter; `op=shutdown_stale`, since it calls
+  `shutdown(2)` directly; and `ringline/cqe_by_tag`, since it has no
+  operation tags.
+
+- `ConfigBuilder::flush_interval_us` takes effect in the opt-in
+  portable-driver build on io_uring: while the worker handles a batch of
+  completions, it submits the queued sends and SQEs once the interval
+  (default 100 µs) has passed, checked every 16 completions, as the
+  io_uring driver does. Off at 0 and under `sqpoll`.
+
 - `Capability::IoUringWorkers`: `ringline::supports(Capability::IoUringWorkers)`
   is true when the workers' I/O goes through io_uring on Linux, that is on
   the io_uring backend and in the opt-in portable-driver build on io_uring
@@ -142,9 +172,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - The `ringline/send_admission` counters: bounded sends (`send_admitted`,
   `send_backpressured`) and pieces of split sends admitted; those that
   waited for send-pool slots;
-  and the nanoseconds and slots they waited for; on io_uring, also a
-  per-worker sample once a millisecond of the pool's slots in use and of
-  the connections waiting for admission.
+  and the nanoseconds and slots they waited for; and a per-worker sample
+  once a millisecond of the pool's slots in use and of the connections
+  waiting for admission.
 
 - The `contract-suite` feature, for backend test harnesses and outside
   semver, compiles the completion-backend contract suite into the library.
@@ -893,6 +923,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   atomic refcount operations per GET reply. No mio run has measured it.
 
 ### Changed
+
+- **Breaking:** mio: `AsyncEventHandler::on_notify` runs in the loop
+  iteration after the worker is woken from another thread, as on io_uring,
+  and not on every loop iteration; an idle worker never runs it. This holds
+  for the portable driver, the `ringline_uring_backend` build included. The
+  wake sources include `WakeHandle::wake`, a connection from the acceptor, a
+  resolver, spawner or `spawn_blocking` response, a `Waker` woken on another
+  thread, `Runtime::shutdown`, a region registration, and a disk-I/O pool
+  completion; a call does not say which one it was. A handler that used
+  `on_notify` as a per-iteration callback on mio should use `on_tick`. On
+  the Ringkern build it still runs on every iteration, since that backend's
+  wait does not report a wake.
 
 - The crypto provider of `TlsConfig::builder()` and
   `TlsClientConfig::builder()` (ringline-tls-config, re-exported as

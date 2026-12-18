@@ -13,6 +13,10 @@ use crate::nvme::{NVME_URING_CMD_IO, NvmeUringCmd};
 use super::engine::{ActiveEngine, Engine};
 use super::sqe::{self, Link, Op, Sqe};
 
+/// How long pushes stay refused before the worker logs one line at `warn`,
+/// on the io_uring driver and on the portable driver's `UringBackend`.
+pub(crate) const PUSH_RETRY_REPORT_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// The first kernel that releases a socket removed from the fixed-file table
 /// once that socket's own requests have completed. Earlier kernels release
 /// removed files in order, so any earlier request on a registered file or

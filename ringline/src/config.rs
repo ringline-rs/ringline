@@ -356,7 +356,7 @@ pub struct Config {
     /// Log per-worker event-loop diagnostics at shutdown, at `info`: the
     /// iteration mix (`[ringline diag]`) and wait/work stall buckets
     /// (`[ringline stall]`). The stall buckets cost ~4 clock reads per
-    /// iteration while enabled. io_uring backend only. Default: false.
+    /// iteration while enabled. Both backends. Default: false.
     pub(crate) loop_diag: bool,
     /// Maximum number of standalone async tasks (not bound to connections)
     /// per worker. Used with [`spawn()`](crate::spawn).
@@ -1161,8 +1161,16 @@ impl ConfigBuilder {
     /// Each worker logs a `[ringline diag]` line (iteration mix: dead
     /// iterations, CQEs and tasks per iteration) and a `[ringline stall]` line
     /// (wait/work stall buckets). Recording the stall buckets costs ~4 clock
-    /// reads per iteration, so this is off by default. io_uring backend only;
-    /// the mio backend logs nothing.
+    /// reads per iteration, so this is off by default. On mio the
+    /// `[ringline diag]` line reports `completions_avg` and `tasks_avg` in
+    /// place of
+    /// io_uring's `cqes_1st_avg`, `cqes_2nd_avg`, `tasks_1st_avg` and
+    /// `tasks_fp_avg`. `tasks_avg` counts the tasks ready at the iteration's
+    /// main task pass; tasks polled again after a settled send or a close are
+    /// not counted. The `[ringline stall]` line has the same fields; on
+    /// mio its wait is the backend's wait call, which on `MioBackend` includes
+    /// the receive and send system calls it makes for ready descriptors,
+    /// where io_uring's is the `io_uring_enter` call.
     pub fn loop_diag(mut self, enable: bool) -> Self {
         self.config.loop_diag = enable;
         self
@@ -1296,8 +1304,10 @@ impl ConfigBuilder {
     /// [`fs` module docs](crate::fs#blocking-file-io-and-connection-closes-io_uring).
     /// Applies to the io_uring driver, and to the portable driver in a
     /// `--cfg ringline_uring_backend` build, whose ring is set up the same
-    /// way. A build in which the portable driver runs on mio itself ignores
-    /// it.
+    /// way. That build shuts connections down and closes them with
+    /// `shutdown(2)` and `close(2)` on the worker thread, so there the cap
+    /// bounds only the file and path operations. A build in which the
+    /// portable driver runs on mio itself ignores it.
     pub fn iowq_max_workers(mut self, n: u32) -> Self {
         self.config.iowq_max_workers = n;
         self
@@ -1810,6 +1820,17 @@ impl ConfigBuilder {
     }
 
     /// Set the deadline-based flush interval in microseconds. 0 = disabled.
+    /// Default 100.
+    ///
+    /// While a worker handles the completions one wait returned, it reads
+    /// the clock every 16 completions and, once this interval has passed
+    /// since the wait returned or since its last such flush, submits the
+    /// SQEs queued so far without waiting, so they reach the kernel before
+    /// the batch ends. The portable driver on io_uring
+    /// (`ringline_uring_backend`) also submits the connections' queued sends
+    /// first. Ignored under [`sqpoll`](Self::sqpoll), where the kernel's
+    /// thread submits, and on `MioBackend` and the Ringkern build, which
+    /// start operations only in their wait or poll.
     pub fn flush_interval_us(mut self, us: u64) -> Self {
         self.config.flush_interval_us = us;
         self

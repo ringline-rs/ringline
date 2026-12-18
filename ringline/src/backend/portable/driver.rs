@@ -4156,8 +4156,10 @@ impl Driver {
     }
 
     /// Submit the send-side operation each connection on `sends_dirty` is
-    /// ready for. Called before each backend wait and mid task pass once
-    /// `SUBMIT_AFTER_SEALED` bytes of TLS records have been sealed.
+    /// ready for. Called before each backend wait, mid task pass once
+    /// `SUBMIT_AFTER_SEALED` bytes of TLS records have been sealed, and while
+    /// a long batch of completions is dispatched
+    /// (`AsyncEventLoop::dispatch_completions`).
     pub(crate) fn submit_dirty_sends(&mut self) {
         let mut dirty = std::mem::take(&mut self.sends_dirty);
         for &conn_index in &dirty {
@@ -4905,10 +4907,11 @@ impl Driver {
     /// `SendAdmissionOrder::Budget` the connection's `room_waited` is set,
     /// with `waited_entries` counting those entries.
     ///
-    /// Completion handling submits no send, so a slot still occupied here is
-    /// the send that was submitted before the wait. A send that found the
-    /// socket full and completed within the wait is marked from its
-    /// completion's `F_WAITED` instead (`complete_send`).
+    /// On a backend without `Caps::SEND_WAITED`, completion handling submits
+    /// no send (`AsyncEventLoop::flush_interval` is `None` there), so a slot
+    /// still occupied here is the send that was submitted before the wait. A
+    /// send that found the socket full and completed within the wait is
+    /// marked from its completion's `F_WAITED` instead (`complete_send`).
     pub(crate) fn note_sends_waited(&mut self, submitted: &mut Vec<u32>) {
         if !self.infer_send_waits {
             submitted.clear();

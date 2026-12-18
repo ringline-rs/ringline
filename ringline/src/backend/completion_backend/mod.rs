@@ -924,7 +924,8 @@ pub(crate) trait CompletionBackend: Sized {
     /// completions. Backends that start operations only in `wait` or `poll`
     /// (`MioBackend`, `RingkernBackend`) inherit the default no-op;
     /// `UringBackend` drains its overflow queue and flushes its ring so
-    /// operations submitted so far start before more tasks are polled.
+    /// operations submitted so far start before more tasks are polled or more
+    /// completions are handled.
     #[cfg_attr(
         has_io_uring,
         allow(dead_code, reason = "called only by the portable driver")
@@ -935,6 +936,21 @@ pub(crate) trait CompletionBackend: Sized {
 
     /// A handle that ends this worker's current or next `wait`.
     fn waker(&self) -> Self::Waker;
+
+    /// Whether a [`Wake`] has been observed since the last call, and clear
+    /// it. The portable driver calls `AsyncEventHandler::on_notify` only when
+    /// this holds, as the io_uring driver calls it only after its wake fd
+    /// fires. A wake made while the worker runs may be observed by the next
+    /// `wait` instead. A backend that cannot tell a wake from any other
+    /// return of `wait` (`RingkernBackend`) keeps the default, `true`, so
+    /// `on_notify` runs on every loop iteration there.
+    #[cfg_attr(
+        has_io_uring,
+        allow(dead_code, reason = "called only by the portable driver")
+    )]
+    fn take_woken(&mut self) -> bool {
+        true
+    }
 
     /// Worker exit: cancel everything in flight and append completions to
     /// `out` until none is outstanding or `deadline` passes. Returns the

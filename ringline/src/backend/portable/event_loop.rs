@@ -46,6 +46,90 @@ pub(crate) struct AsyncEventLoop<A: AsyncEventHandler> {
     /// The longest a wait lasts (`ConfigBuilder::tick_timeout_us`), so that
     /// `on_tick` runs at least that often; `None` for no tick.
     tick: Option<Duration>,
+    /// `ConfigBuilder::loop_diag`.
+    loop_diag: bool,
+    /// `ConfigBuilder::flush_interval_us` on `UringBackend`, `None` when it
+    /// is 0 or the ring uses SQPOLL: while completions are dispatched, the
+    /// loop submits queued sends and flushes the backend once this long has
+    /// passed since the wait returned (`dispatch_completions`). `None` on
+    /// `MioBackend` and `RingkernBackend`, which start operations only in
+    /// their wait or poll.
+    flush_interval: Option<Duration>,
+    /// Completions the last `wait_for_io` handled, for `LoopDiag`.
+    wait_completions: usize,
+    /// Nanoseconds the last `wait_for_io` spent in the backend's `wait`,
+    /// measured only with `loop_diag`.
+    wait_ns: u64,
+}
+
+/// Per-worker event-loop diagnostics (`ConfigBuilder::loop_diag`), logged at
+/// `info` when the worker exits: the iteration mix and the wait and work
+/// stall buckets, as the io_uring driver logs them. The wait is the
+/// backend's `wait` call; on `MioBackend` that includes the receive and send
+/// system calls it makes for ready descriptors.
+#[derive(Default)]
+struct LoopDiag {
+    iters: u64,
+    /// Iterations whose task pass found no task ready.
+    dead_iters: u64,
+    /// Completions the waits returned.
+    completions: u64,
+    /// Tasks ready at each iteration's task pass.
+    tasks: u64,
+    /// Waits of at least 1, 5 and 10 ms.
+    wait_ge: [u64; 3],
+    wait_max_ns: u64,
+    /// Iterations whose work, everything but the wait, took at least 1, 5
+    /// and 10 ms.
+    work_ge: [u64; 3],
+    work_max_ns: u64,
+}
+
+impl LoopDiag {
+    fn record(&mut self, wait_ns: u64, work_ns: u64, completions: usize, tasks: usize) {
+        const BUCKETS_NS: [u64; 3] = [1_000_000, 5_000_000, 10_000_000];
+        self.iters += 1;
+        if tasks == 0 {
+            self.dead_iters += 1;
+        }
+        self.completions += completions as u64;
+        self.tasks += tasks as u64;
+        for (i, &b) in BUCKETS_NS.iter().enumerate() {
+            self.wait_ge[i] += u64::from(wait_ns >= b);
+            self.work_ge[i] += u64::from(work_ns >= b);
+        }
+        self.wait_max_ns = self.wait_max_ns.max(wait_ns);
+        self.work_max_ns = self.work_max_ns.max(work_ns);
+    }
+
+    /// The `[ringline diag]` and `[ringline stall]` lines.
+    fn lines(&self) -> [String; 2] {
+        let iters = self.iters.max(1) as f64;
+        let dead_pct = 100.0 * self.dead_iters as f64 / iters;
+        [
+            format!(
+                "[ringline diag] iters={} dead={} ({dead_pct:.1}%) \
+                 completions_avg={:.2} tasks_avg={:.2}",
+                self.iters,
+                self.dead_iters,
+                self.completions as f64 / iters,
+                self.tasks as f64 / iters,
+            ),
+            format!(
+                "[ringline stall] \
+                 wait_ge_1ms={} wait_ge_5ms={} wait_ge_10ms={} wait_max={:.1}ms | \
+                 work_ge_1ms={} work_ge_5ms={} work_ge_10ms={} work_max={:.1}ms",
+                self.wait_ge[0],
+                self.wait_ge[1],
+                self.wait_ge[2],
+                self.wait_max_ns as f64 / 1_000_000.0,
+                self.work_ge[0],
+                self.work_ge[1],
+                self.work_ge[2],
+                self.work_max_ns as f64 / 1_000_000.0,
+            ),
+        ]
+    }
 }
 
 impl<A: AsyncEventHandler> AsyncEventLoop<A> {
@@ -136,6 +220,10 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         let _ = self.driver.backend.poll(&mut done);
         #[cfg(uring_engine_only)]
         self.driver.discard_fs_meta_completions(&done);
+        // The backend neither drains nor drops: withdraw its share of
+        // `RING_PUSH_RETRIES_PENDING` here, as `drain` and `Drop` would.
+        #[cfg(uring_engine_only)]
+        self.driver.backend.unpublish_push_retries();
         self.executor.wakes.deregister();
         // A pool's threads exit when the last reference to it goes; the
         // blocking, resolver and spawner pools are shared by the workers. A
@@ -247,6 +335,10 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             completions: Vec::with_capacity(1024),
             tick: (config.tick_timeout_us > 0)
                 .then(|| Duration::from_micros(config.tick_timeout_us)),
+            loop_diag: config.loop_diag,
+            flush_interval: flush_interval(config),
+            wait_completions: 0,
+            wait_ns: 0,
         })
     }
 
@@ -303,7 +395,14 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             self.executor.ready_queue.push_back(idx | STANDALONE_BIT);
         }
 
+        // Event-loop diagnostics are opt-in (`ConfigBuilder::loop_diag`):
+        // they cost clock reads around the wait.
+        let mut diag = self.loop_diag.then(LoopDiag::default);
+        // The next `metrics::send_admission` sample, once a millisecond.
+        let mut admission_sample_at = Instant::now();
+
         loop {
+            let iter_start = diag.as_ref().map(|_| Instant::now());
             // 1. Fire expired timers, close TLS connections whose handshake
             // deadline has passed, and arm the UDP receives that are due.
             self.fire_deadlines();
@@ -326,8 +425,14 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             // sends the completions settled are delivered before step 6
             // polls the tasks that await them.
             self.wait_for_io(timeout)?;
+            let wait_ns = self.wait_ns;
             self.arm_deferred_recvs();
             self.deliver_settled_sends();
+            let now = Instant::now();
+            if now >= admission_sample_at {
+                admission_sample_at = now + Duration::from_millis(1);
+                self.sample_send_admission();
+            }
 
             // 5. Drain cross-thread channels unconditionally: a wake ends the
             //    backend's wait without a completion, so nothing says which
@@ -337,6 +442,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
 
             // 6. Collect wakeups and poll ready tasks.
             self.executor.collect_wakeups();
+            let tasks = self.executor.ready_queue.len();
             self.poll_ready_tasks();
             // Release what futures dropped outside the executor left behind:
             // timer slots, spawns, pidfd waits, connects, blocking and resolve
@@ -427,13 +533,39 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             // queue and polls with a zero timeout.
             self.wake_capacity_if_released();
 
+            if let (Some(diag), Some(start)) = (diag.as_mut(), iter_start) {
+                let work_ns = (start.elapsed().as_nanos() as u64).saturating_sub(wait_ns);
+                diag.record(wait_ns, work_ns, self.wait_completions, tasks);
+            }
+
             // 9. Check shutdown.
             if self.driver.shutdown_local || self.driver.shutdown_flag.load(Ordering::Relaxed) {
+                if let Some(diag) = &diag {
+                    for line in diag.lines() {
+                        log::info!("{line}");
+                    }
+                }
                 self.send_queued_at_exit();
                 self.driver.drain_disk_io_at_exit();
                 self.driver.count_out_open_connections();
                 return Ok(());
             }
+        }
+    }
+
+    /// One `metrics::send_admission` sample: the send pool's slots in use
+    /// and the connections waiting in the admission FIFO, as the io_uring
+    /// driver takes it.
+    fn sample_send_admission(&self) {
+        use crate::metrics::{SEND_ADMISSION, send_admission as m};
+        let pool = &self.driver.send_copy_pool;
+        let used = pool.slot_count().saturating_sub(pool.free_count());
+        let waiters = self.executor.send_waiters();
+        SEND_ADMISSION.increment(m::SAMPLES);
+        SEND_ADMISSION.add(m::USED_SUM, used as u64);
+        SEND_ADMISSION.add(m::WAITERS_SUM, waiters as u64);
+        if waiters > 0 {
+            SEND_ADMISSION.increment(m::SAMPLES_WAITING);
         }
     }
 
@@ -551,7 +683,10 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         let mut submitted = std::mem::take(&mut self.driver.sends_submitted);
         let mut completions = std::mem::take(&mut self.completions);
         completions.clear();
-        if let Err(e) = self.driver.backend.wait(&mut completions, timeout) {
+        let wait_start = self.loop_diag.then(Instant::now);
+        let waited = self.driver.backend.wait(&mut completions, timeout);
+        self.wait_ns = wait_start.map_or(0, |t| t.elapsed().as_nanos() as u64);
+        if let Err(e) = waited {
             #[cfg(uring_engine_only)]
             self.driver.discard_fs_meta_completions(&completions);
             completions.clear();
@@ -574,21 +709,56 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         // The receives completed below are one batch: they share one
         // arrival time, read by the first.
         self.driver.recv_batch.begin();
+        self.wait_completions = completions.len();
         #[cfg(uring_engine_only)]
         if !self.driver.udp_sockets.is_empty() {
             self.driver.udp_batch_recv_at = Instant::now();
         }
 
-        for completion in completions.drain(..) {
-            self.handle_completion(completion);
-        }
+        let batch_start = self.flush_interval.map(|_| Instant::now());
+        self.dispatch_completions(&mut completions, batch_start);
         self.completions = completions;
         self.driver.note_sends_waited(&mut submitted);
-        // Keep the allocation; nothing submitted a send since the take.
+        // Keep the allocation, unless a mid-batch flush submitted sends, which
+        // the next wait takes.
         if self.driver.sends_submitted.is_empty() {
             self.driver.sends_submitted = submitted;
         }
         Ok(())
+    }
+
+    /// Handle `completions` in order. With `flush_interval` set, every 16
+    /// completions the loop reads the clock and, once the interval has
+    /// passed since `batch_start` (when the wait returned) or since the
+    /// last such flush, submits the connections' queued sends and flushes the
+    /// backend, so the SQEs pushed while handling a long batch enter the
+    /// kernel before the batch ends, as the io_uring driver's
+    /// `drain_completions` does.
+    fn dispatch_completions(
+        &mut self,
+        completions: &mut Vec<Completion>,
+        batch_start: Option<Instant>,
+    ) {
+        let (Some(interval), Some(mut last_flush)) = (self.flush_interval, batch_start) else {
+            for completion in completions.drain(..) {
+                self.handle_completion(completion);
+            }
+            return;
+        };
+        for (i, completion) in completions.drain(..).enumerate() {
+            self.handle_completion(completion);
+            // Check the clock every 16 completions to amortise its cost.
+            if i & 0xF == 0xF {
+                let now = Instant::now();
+                if now.duration_since(last_flush) >= interval {
+                    self.driver.submit_dirty_sends();
+                    // A refused submit leaves the SQEs queued for the next
+                    // flush or wait.
+                    let _ = self.driver.backend.flush();
+                    last_flush = now;
+                }
+            }
+        }
     }
 
     /// Send every fsync released by completed writes (#905). Under
@@ -922,10 +1092,13 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         }
         self.send_released_fsyncs(released);
 
-        // on_notify (synchronous). Set the executor's driver_state
-        // thread-local so user code that calls `ringline::spawn()` /
-        // wakers / `with_state` works from inside the handler.
-        {
+        // on_notify (synchronous), when a wait since the last call saw the
+        // worker's wake (`CompletionBackend::take_woken`), as the io_uring
+        // driver calls it when its wake fd fires. Set the executor's
+        // driver_state thread-local so user code that calls
+        // `ringline::spawn()` / wakers / `with_state` works from inside the
+        // handler.
+        if self.driver.backend.take_woken() {
             let handler = &mut self.handler;
             let driver_ptr = &mut self.driver as *mut Driver;
             let executor_ptr = &mut self.executor as *mut crate::runtime::Executor;
@@ -3288,6 +3461,14 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
 /// backend before polling its next task
 /// (docs/journal/2026-12-tls-large-reply-copy-cost.md).
 const SUBMIT_AFTER_SEALED: usize = 64 * 1024;
+
+/// `AsyncEventLoop::flush_interval` for `config`: `flush_interval_us` on
+/// `UringBackend`, unless it is 0 or the ring uses SQPOLL, where the
+/// kernel's thread submits.
+fn flush_interval(config: &Config) -> Option<Duration> {
+    (cfg!(uring_engine_only) && !config.sqpoll && config.flush_interval_us > 0)
+        .then(|| Duration::from_micros(config.flush_interval_us))
+}
 
 /// Logs the error that delayed a UDP socket's next receive.
 #[cfg(not(uring_engine_only))]
@@ -8400,6 +8581,60 @@ mod tests {
         );
         #[cfg(uring_engine_only)]
         assert!(!pass.entered, "the pass entered the kernel");
+    }
+
+    /// With `flush_interval_us` set, a batch of 16 completions dispatched
+    /// once the interval has passed submits the queued sends and enters the
+    /// ring before the batch ends. With the interval 0, or 15 completions,
+    /// nothing is submitted until the next wait.
+    #[cfg(uring_engine_only)]
+    #[test]
+    fn a_long_completion_batch_flushes_after_flush_interval() {
+        fn run(interval_us: u64, n: usize) -> (bool, bool) {
+            let config = ConfigBuilder::new()
+                .workers(1)
+                .pin_to_core(false)
+                .max_connections(16)
+                .send_pool(8, 16448)
+                .no_fs()
+                .flush_interval_us(interval_us)
+                .build()
+                .expect("valid test config");
+            let (mut el, _wake) = test_loop(&config);
+            let (conn_index, _peer) = attach_backend_conn(&mut el.driver);
+            el.driver.backend.flush().expect("flush initial SQEs");
+            // The next enter that submits fails with `EAGAIN`, which
+            // `submit_refused` records.
+            el.driver.backend.force_enter_eagain(1);
+            el.driver
+                .queue_send(conn_index as usize, PendingSend::plain(b"x".to_vec()));
+            assert!(!el.driver.sends_dirty.is_empty());
+            let mut batch: Vec<Completion> = (0..n)
+                .map(|_| Completion {
+                    user_data: super::super::driver::encode_user_data(UD_CANCEL, 0, 0),
+                    result: 0,
+                    flags: 0,
+                })
+                .collect();
+            el.dispatch_completions(&mut batch, Some(Instant::now() - Duration::from_secs(1)));
+            let submitted = el.driver.sends_dirty.is_empty();
+            let entered = el.driver.backend.submit_refused();
+            el.driver.backend.force_enter_eagain(0);
+            (submitted, entered)
+        }
+        assert_eq!(run(100, 16), (true, true), "16 completions, 100 us");
+        assert_eq!(run(0, 16), (false, false), "flush_interval_us(0)");
+        assert_eq!(run(100, 15), (false, false), "15 completions");
+    }
+
+    /// `flush_interval_us` is off under SQPOLL and at 0, and on `MioBackend`.
+    #[test]
+    fn flush_interval_follows_the_config() {
+        let at = |b: ConfigBuilder| flush_interval(&b.build().expect("valid config"));
+        let on = cfg!(uring_engine_only).then(|| Duration::from_micros(100));
+        assert_eq!(at(ConfigBuilder::new()), on);
+        assert_eq!(at(ConfigBuilder::new().flush_interval_us(0)), None);
+        assert_eq!(at(ConfigBuilder::new().sqpoll(true)), None);
     }
 
     /// A `WaitFuture` dropped before the child exits cancels its pidfd poll
