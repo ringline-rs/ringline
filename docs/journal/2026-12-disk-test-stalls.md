@@ -1,10 +1,11 @@
 # Disk tests taking more than 30 s in rack guests
 
-- **Status:** closed; no ringline fault found. In a reproduction, disk tests
-  and programs with no ringline code stalled together on one rack host, in 9
-  of 10 cells behind a single guest device flush of 23-32 s. That the earlier
-  full-suite failures had the same cause is inferred: they recorded no stacks
-  or flush counters. No ringline change.
+- **Status:** closed; no ringline fault found. In a reproduction on one rack
+  host, disk tests and programs with no ringline code stalled together in all
+  10 cells that left 4 GiB of written data unsynced. In 9 of the 10, a single
+  guest device flush took 23-32 s. That the earlier full-suite failures had
+  the same cause is inferred: they recorded no stacks or flush counters. No
+  ringline change.
 - **Span:** Dec 2026 · ringline e6312955 · `experiments/disk-stall-dose.{toml,sh}`,
   `experiments/disk-stall-cells.py`, `experiments/disk-stall-history.py`,
   `experiments/disk-stall-history-runs.txt` ·
@@ -59,24 +60,25 @@ MB/s when the suite started:
 | Experiment | Driver | Writes above 60 MB/s continued for | Failed tests took |
 |---|---|---|---|
 | `01a283a6-1ea0-7114-189d-c6fb016f2634` | portable | about 41 s | 30.4-31.9 s |
-| `01a2888a-0387-71a7-c6c7-957960df1c20` | portable | about 48 s | 41.7 s |
+| `01a2888a-0387-71a7-c6c7-957960df1c20` | portable | about 50 s | 41.7 s |
 | `01a28909-769e-71e6-88ee-b235e53c063b` | portable | about 34 s | 31.2-32.1 s |
-| `01a28909-7394-71d4-01eb-c176cf554da2` | io_uring | about 41 s | 34.4 s |
+| `01a28909-7394-71d4-01eb-c176cf554da2` | io_uring | about 44 s | 34.4 s |
 
 The suite start is the log timestamp of nextest's summary minus its reported
 duration, which is accurate to about 2 s. The recording covers the whole
 host's disks, so it does not show which guest wrote the data. These runs
-recorded no stacks or flush counters, so the recording is the only evidence
-that ties them to the reproduction below.
+recorded no stacks or flush counters, so the link to the reproduction below is
+inferred (see Outcome).
 
 ### Reproduction with dirty data
 
 `disk-stall-dose.sh` runs in a guest. Each cell runs `sync`, writes a dose of
-incompressible data into the guest's page cache, and then starts the four
-tests together with three controls that contain no ringline code: `dd
-oflag=direct,dsync`, a Python loop of 16 O_DIRECT 4 KiB `pwrite` + `fsync`,
-and `fio ioengine=io_uring direct=1 fsync=1`. The doses were 0, 1 and 4 GiB
-left unsynced, and `d4` (4 GiB written, synced, then deleted without a sync,
+incompressible data into the guest's page cache, and then starts the driver's
+tests (four on the io_uring driver, three on the portable one) together with
+three controls that contain no ringline code: `dd oflag=direct,dsync`, a
+Python loop of 16 O_DIRECT 4 KiB `pwrite` + `fsync`, and `fio
+ioengine=io_uring direct=1 fsync=1`. The doses were 0, 1 and 4 GiB left
+unsynced, and `d4` (4 GiB written, synced, then deleted without a sync,
 because the guest root is mounted with ext4 `discard`). The cell samples
 `/proc/meminfo` and `/sys/block/vda/stat` every second. It records the kernel
 stacks of any process still running at 10 s. There were 5 rounds × 4 doses × 2
@@ -169,9 +171,9 @@ portable test passed at 29.9 s, so its operation completed late and was not
 lost. This is an inference, and the failed runs' own logs do not rule out a
 different cause.
 
-Host B differs from host A in its drive and in its guests' storage format. So
-these runs point to host A's storage path, but not to one part of it. Hosts C
-and D were not run in the reproduction.
+Host B is a different machine, with a different drive and guest storage
+format. So these runs point to host A's storage path, but not to one part of
+it. Hosts C and D were not run in the reproduction.
 
 Inferred, not measured: the flush waits until the host has written the data
 the guest submitted before it. Draining 4-5 GiB at the measured ~150 MB/s
