@@ -212,8 +212,9 @@
 //! whose workers run on io_uring, the io_uring driver and the portable driver
 //! on io_uring. It is false where the portable driver runs on `MioBackend`
 //! (for example macOS, `force-mio` builds on Linux, a Linux build host below
-//! 6.8, and Hermit without `ringkern-backend`) and on Ringkern. A caller that runs its own io_uring alongside the workers should
-//! test that rather than compare [`backend`] with a [`Backend`].
+//! 6.8, and Hermit without `ringkern-backend`) and on Ringkern. A caller that
+//! runs its own io_uring alongside the workers should test that rather than
+//! compare [`backend`] with a [`Backend`].
 //!
 //! In this crate's documentation, "on io_uring", "the io_uring backend" and
 //! "io_uring only" mean the io_uring driver, the default Linux build; a
