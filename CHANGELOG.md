@@ -20,9 +20,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   successful launch, a thread with the privileges and seccomp filters the
   workers had at launch can set up rings of its own; on a kernel that charges
   rings to `RLIMIT_MEMLOCK`, such a ring needs room left in that limit. A
-  caller that runs its own io_uring alongside the workers should test this
-  in place of comparing `backend()` with `Backend::IoUring`, which does not
-  cover the portable driver on io_uring.
+  caller that runs its own io_uring alongside the workers should test the
+  capability in place of comparing `backend()` with `Backend::IoUring`,
+  which does not cover the portable driver on io_uring.
 
 - In the opt-in portable-driver build on io_uring
   (`RUSTFLAGS="--cfg ringline_uring_backend"` on Linux 6.8+), a plaintext
