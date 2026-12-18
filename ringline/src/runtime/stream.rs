@@ -22,8 +22,8 @@
 //! connection recorded an error, the read resolves `Err` with it, once, and
 //! later reads resolve `Ok(0)`. The recorded error is that of a receive
 //! that failed (a reset, an I/O error, the accumulator cap, a TLS record
-//! the engine could not process), of a send that failed and closed the
-//! connection, or `ConnectionAborted` after `SendHalf::abort`, so a read
+//! the engine could not process), of a send that failed, or
+//! `ConnectionAborted` after `SendHalf::abort`, so a read
 //! after a clean end can still return the error of a later failed send. A
 //! stream polled after its connection has been torn down (its slot
 //! released, and possibly reused) resolves the error its connection

@@ -841,7 +841,7 @@ fn backend_limits(config: &Config) -> Limits {
     }
 }
 
-/// A failed send's connection reading its socket before it closes
+/// A failed send's connection reading its socket before its read half ends
 /// (`Driver::abort_drains`).
 pub(crate) struct AbortDrain {
     pub(crate) generation: u32,
@@ -856,11 +856,10 @@ pub(crate) struct AbortDrain {
     pub(crate) remaining: usize,
 }
 
-/// The most a failed send's reading of the socket takes before the reader
-/// gets the error and the close goes ahead. After a peer reset nothing more
-/// arrives, so the reading ends within what the socket held; a peer that is
-/// still sending would otherwise keep it going up to
-/// `recv_accumulator_max` while the close waits.
+/// The most a failed send's reading of the socket takes before the read
+/// half ends with the send's error. After a peer reset nothing more arrives,
+/// so the reading ends within what the socket held; a peer that is still
+/// sending would otherwise keep it going up to `recv_accumulator_max`.
 pub(crate) const ABORT_DRAIN_BUDGET: usize = 1 << 20;
 
 /// The receive buffer of a UDP socket's `RecvFrom`: the largest datagram,
@@ -1211,10 +1210,11 @@ pub(crate) struct Driver {
     /// occupant), and (b) closes the reuse window between a task closing a
     /// connection and its own post-poll cleanup.
     pub(crate) pending_closes: Vec<u32>,
-    /// Per connection index: a failed send whose connection is closing while
-    /// its socket is read (`AsyncEventLoop::abort_connection`). The reader
-    /// gets the error once the receive that reads the socket completes, and
-    /// `drain_pending_closes` waits for it. An entry whose generation is not
+    /// Per connection index: a failed send whose connection's socket is
+    /// read before its read half ends (`AsyncEventLoop::abort_connection`).
+    /// The reader gets the error once the receive that reads the socket
+    /// completes, and a close the task requests meanwhile
+    /// (`drain_pending_closes`) waits for it. An entry whose generation is not
     /// the connection's is stale.
     pub(crate) abort_drains: Vec<Option<AbortDrain>>,
     /// Closed TLS connections whose `Close` waits for a receive that
@@ -3018,20 +3018,20 @@ impl Driver {
         }
     }
 
-    /// Whether `conn_index` is reading its socket before the close a failed
-    /// send requested (`abort_drains`, `ConnectionState::abort_draining`).
+    /// Whether `conn_index` is reading its socket after a send failed
+    /// (`abort_drains`, `ConnectionState::abort_draining`).
     pub(crate) fn abort_drain_pending(&self, conn_index: u32) -> bool {
         self.connections
             .get(conn_index)
             .is_some_and(|cs| cs.abort_draining)
     }
 
-    /// Start or continue reading `conn_index`'s socket before the close a
-    /// failed send requested. A receive or hangup in flight, which may be
-    /// waiting for bytes that never come, is cancelled; its completion
-    /// returns whatever it read or triggers a non-blocking receive. With
-    /// nothing in flight, an [`Op::RecvDontWait`] into the accumulator
-    /// returns what the socket has queued, or `-EAGAIN`.
+    /// Start or continue reading `conn_index`'s socket after a send failed.
+    /// A receive or hangup in flight, which may be waiting for bytes that
+    /// never come, is cancelled; its completion returns whatever it read or
+    /// triggers a non-blocking receive. With nothing in flight, an
+    /// [`Op::RecvDontWait`] into the accumulator returns what the socket has
+    /// queued, or `-EAGAIN`.
     ///
     /// Returns `false`, having changed nothing, when no operation was
     /// cancelled or armed: the backend lacks [`Caps::RECV_DONTWAIT`], the

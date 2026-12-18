@@ -1641,6 +1641,7 @@ impl ConnCtx {
                         && !cs.close_requested()
                         && cs.read != crate::connection::ReadHalf::Error
                         && !cs.failed_after_eof
+                        && !cs.abort_draining
                 })
                 .unwrap_or(false)
         })
@@ -1886,7 +1887,7 @@ impl<F: FnMut(&[u8]) -> ParseResult + Unpin> WithDataFuture<'_, F> {
 /// Wraps [`WithDataFuture`] and adds one thing: when the inner future
 /// reports `0`, this one checks the executor's per-connection recv error
 /// slot (written by the backends at every real socket-read failure, and when
-/// the runtime closes the connection on its own account) and
+/// the runtime ends the read half on its own account) and
 /// returns `Err(e)` if an error was recorded for this connection generation,
 /// `Ok(0)` otherwise. Data already buffered is delivered first, so a peer
 /// that sent bytes and then reset still gets its bytes parsed before the
@@ -2252,7 +2253,10 @@ impl RecvHalf {
     /// write's own error goes to the sink's reader. A released slot may be
     /// reused, and writing to a recycled index would deliver this stream to a
     /// different peer, so the sink's generation is checked before every
-    /// write.
+    /// write. On both backends a forward waiting on its source resolves
+    /// `EPIPE` when the sink closes, or when the runtime shuts the sink's
+    /// write half after a send or receive on it failed (a sink kept open for
+    /// bytes its task has not read; see [`Connection::is_alive`]).
     ///
     /// # The source on io_uring
     ///
@@ -2629,15 +2633,17 @@ impl Connection {
     ///   nothing; the task may still send, and the connection closes when
     ///   the task returns (see [`peer_closed`](Self::peer_closed));
     /// - `Err(e)` — the socket read failed with a non-`WouldBlock` error
-    ///   (`ConnectionReset` after an RST, for example), or the runtime closed
-    ///   the connection on its own account: a write to it failed (the write's
+    ///   (`ConnectionReset` after an RST, for example), or the runtime ended
+    ///   the read half on its own account: a write to it failed (the write's
     ///   error), a message ran past `recv_accumulator_max`
     ///   (`QuotaExceeded`), or on io_uring a receive
     ///   could not be armed. Buffered bytes are always delivered before the
-    ///   error is surfaced. On io_uring, when a send on a plaintext
-    ///   connection fails, the runtime reads what the socket holds before it
-    ///   reports the send's error, stopping after 1 MiB, and within
-    ///   `recv_accumulator_max`; bytes it reads count as buffered.
+    ///   error is surfaced. When a send on a plaintext connection whose read
+    ///   half is open fails, the runtime reads what the socket holds before
+    ///   it reports the send's error, stopping after 1 MiB, and within
+    ///   `recv_accumulator_max`; bytes it reads count as buffered. A
+    ///   connection left holding bytes no task has read stays open for its
+    ///   task (see [`is_alive`](Self::is_alive)).
     ///
     /// The error is reported once: a later `with_data_result` on the same
     /// connection resolves to `Ok(0)`. `Ok(n)` is at most the number of
@@ -2777,15 +2783,30 @@ impl Connection {
     /// [`peer_closed`](Self::peer_closed) reports the end. A reset or a
     /// socket error seen while the read half is open makes this return
     /// `false` once the runtime has seen it, whether or not a read is parked.
-    /// On a plaintext connection the runtime closes the connection then. On a
-    /// TLS connection whose plaintext no task has read, it ends the read half
-    /// with the error and leaves the connection open, so the task reads that
-    /// plaintext and then the error; a send that fails on that connection
-    /// shuts the write half, and later sends fail at once with `EPIPE`
-    /// (`BrokenPipe`). The connection closes when the task drops it. So
-    /// `false` does not mean nothing is left to read: a task that wants that
-    /// plaintext reads until the read resolves `0` (`with_data`,
-    /// `with_bytes`) or the error (`with_data_result`).
+    /// On a connection holding received bytes no task has read (plaintext,
+    /// or a TLS connection's decrypted plaintext), the runtime ends the read
+    /// half with the error and leaves the connection open, so the task reads
+    /// those bytes and then the error, and the connection closes when the
+    /// task drops it. Its write half is shut: later sends fail at once with
+    /// `EPIPE` (`BrokenPipe`), a bounded send waiting for send-pool capacity
+    /// ([`SendHalf::send_admitted`], [`SendHalf::send_backpressured`])
+    /// fails with `BrokenPipe`, and a [`RecvHalf::forward_to_conn`] into the
+    /// connection fails with `EPIPE`. A connection with nothing left unread,
+    /// or a plaintext one with a `forward_to_conn` running from it, closes
+    /// when the runtime sees the error. So `false` does not mean nothing is
+    /// left to read: a task that wants those bytes reads until the read
+    /// resolves `0` (`with_data`, `with_bytes`) or the error
+    /// (`with_data_result`).
+    ///
+    /// A send that fails on a plaintext connection whose read half is open
+    /// first reads what the peer left in the socket, without waiting. This
+    /// returns `false` from the failure on, the write half is shut, and the
+    /// bytes read join the unread ones above. A send that fails on a TLS
+    /// connection whose read half is open closes it, with any decrypted
+    /// plaintext no task has read. On io_uring a reset that a
+    /// plaintext connection's hangup poll finds behind bytes no task has read
+    /// is recorded when a read or a send reaches it, so until then this
+    /// returns `true`.
     ///
     /// The runtime sees a reset on io_uring through the `POLLRDHUP` poll
     /// every plaintext or TLS connection arms. On mio it sees it through the
@@ -2800,12 +2821,11 @@ impl Connection {
     /// and the TLS records still in the socket are never decrypted.
     /// After the runtime has read the peer's end (its FIN, or a
     /// close_notify), it arms no receive for the socket; a reset that arrives
-    /// then is reported by the next send. On a plaintext connection, or a TLS
-    /// connection with no plaintext left unread, that send closes the
-    /// connection. On a TLS connection with plaintext no task has read, it
-    /// shuts the write half as above and this returns `false`; the
-    /// connection stays open, and the task reads the plaintext and then `0`,
-    /// the end it had before the reset.
+    /// then is reported by the next send. On a connection with nothing left
+    /// unread, that send closes the connection. On one with received bytes
+    /// no task has read, it shuts the write half as above and this returns
+    /// `false`; the connection stays open, and the task reads the bytes and
+    /// then `0`, the end it had before the reset.
     ///
     /// A client deciding whether to reuse a connection checks both:
     /// `is_alive() && !peer_closed()`.
@@ -3750,7 +3770,12 @@ fn writable_refusal(
     if state.aborted {
         return Some(crate::handler::aborted_error());
     }
-    if state.close_submitted || !matches!(conn.lifecycle, crate::connection::Lifecycle::Open) {
+    // A connection reading its socket after a failed send (`abort_draining`)
+    // fails a gate with that send's error, as a closing one does.
+    if state.close_submitted
+        || !matches!(conn.lifecycle, crate::connection::Lifecycle::Open)
+        || conn.abort_draining
+    {
         return Some(
             recorded_error(driver, executor, conn_index, generation).unwrap_or_else(|| {
                 io::Error::new(io::ErrorKind::NotConnected, "connection closing")
@@ -3766,7 +3791,7 @@ fn writable_refusal(
 /// The error the connection recorded for its reader, copied and left in
 /// place: on io_uring the error a hangup peek took from the socket, on both
 /// backends the failed send's error while the connection reads its socket
-/// before closing (`Driver::abort_drains`), and on both backends the receive
+/// after the send failed (`Driver::abort_drains`), and on both backends the receive
 /// error `fail_recv` stored for this generation, which outlives the slot's
 /// release (`Executor::recv_errors`).
 fn recorded_error(

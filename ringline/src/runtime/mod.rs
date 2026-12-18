@@ -966,7 +966,7 @@ impl Executor {
     ///
     /// Backends call this instead of `wake_recv` at every site where a recv
     /// failed with a real (non-`WouldBlock`) socket error, and where the
-    /// runtime closes the connection on its own account (a failed write, the
+    /// runtime ends the read half on its own account (a failed write, the
     /// accumulator cap, a TLS record the engine could not process). `with_data`
     /// callers still observe EOF; `with_data_result` callers observe the
     /// error via [`take_recv_error`](Self::take_recv_error). If an error is

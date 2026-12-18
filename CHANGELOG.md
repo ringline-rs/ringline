@@ -617,9 +617,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `Ok(n)` when `len` bytes are forwarded or the source's read half ends
   cleanly (a FIN, a TLS close_notify, or a close the handler requested), and
   `Err(ForwardError)` when the source fails, the sink fails, or the call
-  is refused. `ForwardError::forwarded()` is the count of bytes forwarded
-  before the error and `error()` the `io::Error`; `From<ForwardError> for
-  io::Error` lets `?` work in a function that returns `io::Result`.
+  is refused. A forward into a sink, or a bounded send waiting for send-pool
+  capacity on it, fails as after `shutdown_write` when the runtime shuts the
+  sink's write half after a failed send or receive.
+  `ForwardError::forwarded()` is the count of bytes forwarded before the
+  error and `error()` the `io::Error`; `From<ForwardError> for io::Error`
+  lets `?` work in a function that returns `io::Result`.
 - `metrics::conn::SHUTDOWN_FAILED` (5, `op=shutdown_failed` on
   `ringline/connections`): a `shutdown_write` whose `shutdown(SHUT_WR)` the
   socket refused, usually `ENOTCONN` on a socket already in `TCP_CLOSE`
@@ -2261,6 +2264,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- A plaintext connection holding received bytes its task had not read was
+  closed, and its task dropped with those bytes unread, when the runtime saw
+  the peer reset the connection, through a failed send or a failed receive,
+  while the task waited on something other than a read (a timer, for
+  example). The connection now stays open: `is_alive()` returns `false`, the
+  task reads the bytes and then the end, and the connection closes when the
+  task drops it. Its write half is shut, so later sends fail with
+  `BrokenPipe`. A connection with nothing left unread still closes. A task
+  that relied on being dropped when a send failed now runs on, and holds its
+  connection slot until it returns.
+
 - On io_uring, a bounded TLS send (`send_admitted`, `send_backpressured`,
   `submit_batch_admitted`) waiting for send-pool capacity in another task
   now fails with `NotConnected` when the connection's own task returns.
@@ -2313,10 +2327,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   whose task had not yet read all the decrypted plaintext closed the
   connection with that plaintext unread. Now the read half ends with the error and the
   connection stays open, so the task reads the plaintext and then gets
-  `ECONNRESET`. A send that fails on the reset socket after that fails
-  the send and does not close the connection; later sends fail at once with
-  `EPIPE` (`BrokenPipe`), and `is_alive()` is false from the reset on. The
-  connection closes when the task drops it. A reset that arrives after the
+  `ECONNRESET`. The reset also shuts the write half: every later send fails
+  at once with `EPIPE` (`BrokenPipe`), a send already queued fails on the
+  socket without closing the connection, and `is_alive()` is false from the
+  reset on. The connection closes when the task drops it. A reset that arrives after the
   runtime has read the peer's end (its FIN, or a close_notify) is not seen
   by a receive; the next send reports it, shuts the write half the same way,
   and leaves the connection open, so `is_alive()` turns false and the task

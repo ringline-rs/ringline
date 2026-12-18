@@ -66,7 +66,9 @@ pub enum WriteHalf {
     /// `shutdown_write` was requested while sends were queued or in flight;
     /// the FIN goes out once they drain.
     ShutdownPending,
-    /// Our FIN has been requested (io_uring: Shutdown SQE submitted, or
+    /// The runtime shut the write half after a failed send or receive, with
+    /// no FIN requested (`shut_write_after_failure`), or our FIN has been
+    /// requested (io_uring: Shutdown SQE submitted, or
     /// parked on `pending_shutdown_retries` when the submission queue refused
     /// it; mio: `shutdown(Write)` called). A request the socket refuses,
     /// `ENOTCONN` on a socket already closed, is counted in
@@ -91,10 +93,11 @@ pub struct ConnectionState {
     pub lifecycle: Lifecycle,
     /// The TCP write half as driven by this end.
     pub write: WriteHalf,
-    /// A send failed on an established TLS connection after its read half
-    /// had ended, with plaintext no task had read (`abort_connection`). The
-    /// connection stays open so its task reads that plaintext, and
-    /// `is_alive` reports `false`. Set with `write = WriteHalf::Shutdown`.
+    /// A send failed on an established connection, plaintext or TLS, after
+    /// its read half had ended with the peer's end, with bytes no task had
+    /// read (`abort_connection`). The connection stays open so its task
+    /// reads those bytes, and `is_alive` reports `false`. Set with
+    /// `write = WriteHalf::Shutdown`.
     pub failed_after_eof: bool,
     /// Whether the connection is active.
     pub active: bool,
@@ -155,9 +158,11 @@ pub struct ConnectionState {
     /// `IORING_RECVSEND_POLL_FIRST` (#840).
     #[cfg(has_io_uring)]
     pub recv_direct_drained: bool,
-    /// The connection is closing after a failed send and reads its socket
-    /// first (`Driver::abort_drains`): its read half has not finished, so a
-    /// reader parks until that reading ends instead of resolving.
+    /// A send failed and the connection reads its socket before its read
+    /// half ends (`Driver::abort_drains`): its read half has not finished, so
+    /// a reader parks until that reading ends instead of resolving. Its write
+    /// half is shut, and no close is requested until the reading ends, unless
+    /// the task requests one.
     pub abort_draining: bool,
     /// A `forward_to_conn` from this connection is running; another gets
     /// `EBUSY`.
@@ -289,9 +294,9 @@ impl ConnectionState {
     }
 
     /// A recv future must resolve to EOF instead of parking: the peer
-    /// closed, the read failed, or a close was requested. A connection
-    /// closing after a failed send has not finished while it reads its
-    /// socket (`abort_draining`).
+    /// closed, the read failed, or a close was requested. A connection whose
+    /// send failed has not finished while it reads its socket
+    /// (`abort_draining`), even if its task requested a close meanwhile.
     pub fn recv_finished(&self) -> bool {
         let draining = self.abort_draining;
         !matches!(self.read, ReadHalf::Open)

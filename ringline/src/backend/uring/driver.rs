@@ -173,7 +173,7 @@ pub(crate) enum DirectRecvBuf {
     Tls(Option<Vec<u8>>),
 }
 
-/// A failed send's connection reading its socket before it closes
+/// A failed send's connection reading its socket before its read half ends
 /// (`Driver::abort_drains`).
 pub(crate) struct AbortDrain {
     pub(crate) generation: u32,
@@ -189,11 +189,10 @@ pub(crate) struct AbortDrain {
     pub(crate) remaining: usize,
 }
 
-/// The most a failed send's reading of the socket takes before the reader
-/// gets the error and the Close goes ahead. After a peer reset nothing more
-/// arrives, so the reading ends within what the socket held; a peer that is
-/// still sending would otherwise keep it going up to
-/// `recv_accumulator_max` while the Close waits.
+/// The most a failed send's reading of the socket takes before the read
+/// half ends with the send's error. After a peer reset nothing more arrives,
+/// so the reading ends within what the socket held; a peer that is still
+/// sending would otherwise keep it going up to `recv_accumulator_max`.
 pub(crate) const ABORT_DRAIN_BUDGET: usize = 1 << 20;
 
 /// How long worker exit gives a peer to take the data of a zero-copy send
@@ -469,19 +468,19 @@ impl Driver {
         std::mem::take(&mut self.recv_aborts)
     }
 
-    /// Whether `conn_index` is reading its socket before the close a failed
-    /// send requested (`abort_drains`, `ConnectionState::abort_draining`).
+    /// Whether `conn_index` is reading its socket after a send failed
+    /// (`abort_drains`, `ConnectionState::abort_draining`).
     pub(crate) fn abort_drain_pending(&self, conn_index: u32) -> bool {
         self.connections
             .get(conn_index)
             .is_some_and(|cs| cs.abort_draining)
     }
 
-    /// Start or continue reading `conn_index`'s socket before the close a
-    /// failed send requested. A receive in flight, which may be waiting for
-    /// bytes that never come, is cancelled; its completion returns whatever
-    /// it read. With none in flight, a `MSG_DONTWAIT` receive into the
-    /// accumulator returns what the socket has queued, or `-EAGAIN`.
+    /// Start or continue reading `conn_index`'s socket after a send failed.
+    /// A receive in flight, which may be waiting for bytes that never come,
+    /// is cancelled; its completion returns whatever it read. With none in
+    /// flight, a `MSG_DONTWAIT` receive into the accumulator returns what the
+    /// socket has queued, or `-EAGAIN`.
     ///
     /// Returns `false`, having changed nothing, when no receive was
     /// cancelled or armed: the cancel or the receive could not be pushed, or
@@ -1108,12 +1107,21 @@ pub(crate) struct Driver {
     /// caller into `Executor::fail_recv` before the woken reader is polled;
     /// the driver never touches the `Executor` itself.
     pub(crate) recv_aborts: VecDeque<(u32, u32, io::Error)>,
-    /// Per connection index: a failed send whose connection is closing while
-    /// its socket is read (`AsyncEventLoop::abort_connection`). The reader
-    /// gets the error once the receive that reads the socket completes, and
-    /// the Close waits for it (`try_finalize_close`). An entry whose
-    /// generation is not the connection's is stale.
+    /// Per connection index: a failed send whose connection's socket is
+    /// read before its read half ends (`AsyncEventLoop::abort_connection`).
+    /// The reader gets the error once the receive that reads the socket
+    /// completes, and a Close the task requested meanwhile waits for it
+    /// (`try_finalize_close`). An entry whose generation is not the
+    /// connection's is stale.
     pub(crate) abort_drains: Vec<Option<AbortDrain>>,
+    /// Per sink connection index: the source connection index and
+    /// generation of a `forward_to_conn` sending into it. The forward may be
+    /// parked on its source, so it is woken when a failed send or receive
+    /// shuts the sink's write half
+    /// (`AsyncEventLoop::shut_write_after_failure`) and when the sink closes
+    /// (`handle_close`). An entry whose source generation is not the
+    /// source's is stale.
+    pub(crate) forward_feeder: Vec<Option<(u32, u32)>>,
     /// Set whenever a copy-pool slot goes back to the pool, so the event
     /// loop can call `Executor::wake_send_capacity` once per iteration
     /// instead of once per released slot. The event loop clears it.
@@ -1481,6 +1489,7 @@ impl Driver {
             settled_sends: VecDeque::new(),
             recv_aborts: VecDeque::new(),
             abort_drains: (0..config.max_connections).map(|_| None).collect(),
+            forward_feeder: vec![None; config.max_connections as usize],
             capacity_released: false,
             track_room_waits: config.send_admission_order.lets_pass(),
             pending_finalize_closes: Vec::new(),

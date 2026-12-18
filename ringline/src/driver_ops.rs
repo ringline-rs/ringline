@@ -488,9 +488,9 @@ pub(crate) trait DriverIo {
     fn close_notify_queued(&self, conn_index: u32) -> bool;
 
     /// An error the driver recorded for `conn_index` of `generation` outside
-    /// the executor's receive errors: on io_uring, the error a hangup peek
-    /// took from the socket, or the failed send's error while the connection
-    /// reads its socket before closing. `None` on the portable driver.
+    /// the executor's receive errors: the failed send's error while the
+    /// connection reads its socket before its read half ends, and on io_uring
+    /// the error a hangup peek took from the socket.
     fn recorded_conn_error(&self, conn_index: u32, generation: u32) -> Option<io::Error>;
 
     // ── writable and send buffer size ───────────────────────────────────

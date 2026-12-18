@@ -504,8 +504,10 @@ bytes and puts it back as the accumulator's buffer, without a copy. Then:
   (`hangup_error`), the `0` is handled as that error, below.
 - `-ECANCELED` or `-EAGAIN`: wake the reader, which re-arms when it parks
   again.
-- Any other error: mark the read half failed, fail the read with the error,
-  close.
+- Any other error: mark the read half failed and fail the read with the
+  error. If the accumulator holds bytes no task has read and no forward runs
+  from the connection, shut the write half and leave the connection open for
+  its task (`shut_write_after_failure`); otherwise close.
 
 ### Reusing a consumed buffer
 

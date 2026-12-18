@@ -37,20 +37,31 @@ error, a write error or a TLS failure (`abort_connection`,
 
 Read errors are unchanged: a reset or a socket error still sets
 `ReadHalf::Error`, reports to the reader and closes. The exception is an
-established TLS connection whose accumulator holds plaintext no task has
-read: the error ends the read half and the connection stays open, so the
-task reads the plaintext and then the error. A send that fails on that
-connection fails the sends and shuts the write half (`WriteHalf::Shutdown`,
+established connection whose accumulator holds bytes no task has read
+(plaintext, or a TLS connection's decrypted plaintext), with no
+`forward_to_conn` running from it if it is plaintext: the error ends the
+read half and the connection stays open, so the task reads the bytes and
+then the error. The error also shuts the write half (`WriteHalf::Shutdown`,
 with no `shutdown(2)` issued), so later sends fail at once with `EPIPE`, and
-`is_alive()` is false. The connection closes when the task drops it. A
+`is_alive()` is false. A bounded send waiting for send-pool capacity on it
+fails with `BrokenPipe`, and a `forward_to_conn` into it fails with `EPIPE`
+(`shut_write_after_failure`). A send that fails after that fails only the
+sends. The connection closes when the task drops it. A send that fails on
+a plaintext connection whose read half is still open shuts the write half
+and first reads what the socket holds without waiting
+(`begin_abort_drain`); when that reading ends, the read half ends with the
+send's error, and the connection is kept open on the same terms. A send
+that fails on a TLS connection whose read half is still open closes it. A
 reset that arrives after the receive has read the peer's end (its FIN, or a
 close_notify) is not a read error, since no receive is armed to see it: the
-next send reports it. On an established TLS connection whose accumulator
-holds plaintext no task has read, that send shuts the write half in the same
-way, sets `ConnectionState::failed_after_eof` so that `is_alive()` is false, and
+next send reports it. On an
+established connection whose accumulator holds bytes no task has read
+(on plaintext, with no `forward_to_conn` running from it), that send shuts
+the write half in the same way, sets
+`ConnectionState::failed_after_eof` so that `is_alive()` is false, and
 leaves the connection open; otherwise it closes the connection
-(`abort_connection`, RINGLINE-60). The reader gets the plaintext and then
-`0`, the end it already had, not the send's error. The read half had ended
+(`abort_connection`, RINGLINE-60). The reader gets the bytes and then `0`,
+the end it already had, not the send's error. The read half had ended
 cleanly before the reset arrived, `eof_truncated()` keeps reporting how it
 ended, and the send that hit the reset has already returned its error, so
 reporting the reset to the reader as well would change a result the task may
@@ -110,14 +121,17 @@ a handler that wants the old behaviour returns when a read resolves `0`.
   and while the slot is held by this connection; false before that and outside
   the executor. After the end the runtime arms no receive for the socket, so a
   reset that arrives then is seen by the next send, which closes the
-  connection. On a TLS connection with unread plaintext, whether the read half
-  ended with an error or with the peer's end, that send shuts the write half
-  instead (above). `eof_truncated()` keeps its meaning (a FIN with no
-  close_notify on TLS).
+  connection. On a connection with bytes no task has read (on plaintext,
+  with no `forward_to_conn` running from it), whether the read half ended
+  with an error or with the peer's end, the connection stays open with its
+  write half shut instead (above). `eof_truncated()` keeps its meaning (a
+  FIN with no close_notify on TLS).
 - `recv_ready` resolves at the FIN, as before.
 - Sends after the FIN go to the wire. A peer that fully closed answers with
-  a reset, which the next send reports; the connection then aborts with
-  that error, and a reader on `with_data_result` sees it. A peer that only
+  a reset, which the next send reports. With nothing left unread the
+  connection then aborts with that error, and a reader on
+  `with_data_result` sees it; with bytes unread it stays open, and the
+  reader gets the bytes and then `0`. A peer that only
   shut its write side reads the reply.
 - A task that ignores `0` from `with_data` and loops now spins until it
   closes, where before teardown dropped it within the iteration. The reader
@@ -236,7 +250,8 @@ Tests that pinned the FIN's close were inverted or retargeted:
    returns; the client reads the reply, then close_notify, then the FIN.
 5. A task that has read to the end of the stream and then only sends on a
    connection the peer fully closed gets the send error and the connection
-   closes.
+   closes. With bytes left unread, the connection stays open until the task
+   drops it (`tests/reset_unread.rs`).
 6. A half-open idle connection does not spin the event loop: `on_tick`
    counts over 500 ms at the idle rate.
 

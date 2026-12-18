@@ -83,6 +83,8 @@ impl ConnCtx {
                 && let Some(cs) = driver.connections.get_mut(self.conn_index)
             {
                 cs.direct_forwarding = true;
+                driver.forward_feeder[sink_index as usize] =
+                    Some((self.conn_index, self.generation));
             }
             refusal
         })
@@ -324,13 +326,18 @@ struct DirectForward {
     in_flight: Option<(SendCompletion, Bytes)>,
 }
 
-/// Mark the direct forward from `source` ended, so another may start.
-fn end_direct_forward(source: u32, generation: u32) {
+/// Mark the direct forward from `source` into `sink_index` ended, so
+/// another may start.
+fn end_direct_forward(source: u32, generation: u32, sink_index: u32) {
     let _ = try_with_state(|driver, _| {
         if let Some(cs) = driver.connections.get_mut(source)
             && cs.generation == generation
         {
             cs.direct_forwarding = false;
+        }
+        let feeder = &mut driver.forward_feeder[sink_index as usize];
+        if *feeder == Some((source, generation)) {
+            *feeder = None;
         }
     });
 }
@@ -411,6 +418,17 @@ impl DirectForward {
                 if driver.connections.generation(self.sink_index) != self.sink_generation {
                     return DirectStep::Fail(io::Error::from_raw_os_error(libc::EPIPE));
                 }
+                // A sink whose write half shut (a failed send or receive, or
+                // its task's `shutdown_write`) takes nothing more. After a
+                // failure, and when the sink closes, a forward parked on its
+                // source is woken (`shut_write_after_failure`,
+                // `handle_close`).
+                if let Some(e) = driver.connections.get(self.sink_index).and_then(|c| {
+                    driver.send_queues[self.sink_index as usize]
+                        .write_shutdown_refusal(c.write, self.sink_generation)
+                }) {
+                    return DirectStep::Fail(e);
+                }
                 if driver.accumulators.is_empty(source) {
                     if driver
                         .connections
@@ -478,8 +496,8 @@ impl Drop for ForwardFuture<'_> {
     /// A chunk already submitted to the sink goes out; the rest stays
     /// buffered on the source.
     fn drop(&mut self) {
-        if self.direct.is_some() {
-            end_direct_forward(self.conn_index, self.generation);
+        if let Some(direct) = self.direct.as_ref() {
+            end_direct_forward(self.conn_index, self.generation, direct.sink_index);
         }
     }
 }
@@ -499,8 +517,9 @@ impl Future for ForwardFuture<'_> {
         };
         let poll = direct.poll(me.conn_index, me.generation, cx);
         if poll.is_ready() {
+            let sink_index = direct.sink_index;
             me.direct = None;
-            end_direct_forward(me.conn_index, me.generation);
+            end_direct_forward(me.conn_index, me.generation, sink_index);
         }
         poll
     }

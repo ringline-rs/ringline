@@ -974,36 +974,36 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// error and that is not closing (a receive error behind unread buffered
     /// bytes, plaintext or TLS) stays open: `err` is not reported to the
     /// reader and the task closes the connection.
+    ///
+    /// A plaintext connection whose read half is open is read first
+    /// (`begin_abort_drain`), with its write half shut so later sends fail
+    /// with `EPIPE`. When the reading ends (`finish_abort_drain`), or at once
+    /// if it cannot start, the read half ends with `err`, and the connection
+    /// closes unless it holds bytes no task has read
+    /// (`keeps_unread_bytes`): then it stays open for its task to read them
+    /// and then `err`. The same holds for a connection whose read half ended
+    /// with the peer's FIN, whose reader gets the bytes and then `0`.
     fn abort_connection(&mut self, conn_index: u32, err: io::Error) {
         let Some(cs) = self.driver.connections.get_mut(conn_index) else {
             return;
         };
-        if cs.close_requested() {
+        // A connection already reading its socket after a failed send keeps
+        // that send's error: the first one is the reader's.
+        if cs.close_requested() || cs.abort_draining {
             self.wake_writable(conn_index);
             return;
         }
         // The read half already ended with a receive error behind unread
         // buffered bytes (`fail_read` or `complete_tls_recv`), and the
         // connection stays open so its task reads those bytes and then that
-        // error. A later error, such as a send to the reset socket, fails only
-        // the sends, and shuts the write half: later sends fail at once with
-        // `EPIPE` (`write_shutdown_refusal`) instead of each being queued to
-        // fail on the socket. No `ShutdownWrite` is submitted; a pending one is
-        // dropped with the queue.
+        // error. A later error, such as that of a send already queued, fails
+        // only the sends; the receive error already shut the write half, so
+        // later sends fail at once with `EPIPE` (`write_shutdown_refusal`)
+        // instead of each being queued to fail on the socket. No
+        // `ShutdownWrite` is submitted; a pending one is dropped with the
+        // queue.
         if cs.established && matches!(cs.read, ReadHalf::Error) {
-            cs.write = crate::connection::WriteHalf::Shutdown;
-            #[cfg(uring_engine_only)]
-            {
-                if self
-                    .driver
-                    .take_sealed(conn_index)
-                    .is_some_and(|s| s.close_notify)
-                {
-                    self.driver.drop_retained_close_notify_flag(conn_index);
-                }
-                self.driver.sync_sealed(&mut self.executor);
-            }
-            self.wake_writable(conn_index);
+            self.shut_write_after_read_error(conn_index);
             return;
         }
         // The read half already ended with the peer's FIN or close_notify, so
@@ -1015,17 +1015,18 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         // plaintext and then the end it already had (`0`), not this error.
         if cs.established
             && matches!(cs.read, ReadHalf::Eof { .. })
-            && self
-                .driver
-                .tls_table
-                .as_ref()
-                .is_some_and(|t| t.has(conn_index))
             && self.driver.recv_buffered(conn_index) > 0
+            && (self.driver.forward_conn[conn_index as usize].is_none()
+                || self
+                    .driver
+                    .tls_table
+                    .as_ref()
+                    .is_some_and(|t| t.has(conn_index)))
         {
             if let Some(cs) = self.driver.connections.get_mut(conn_index) {
-                cs.write = crate::connection::WriteHalf::Shutdown;
                 cs.failed_after_eof = true;
             }
+            self.shut_write_after_failure(conn_index);
             #[cfg(uring_engine_only)]
             {
                 if self
@@ -1071,25 +1072,103 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 dontwait_armed,
                 remaining: crate::backend::portable::driver::ABORT_DRAIN_BUDGET,
             });
+            // The write half shuts now, so later sends fail at once with
+            // `EPIPE`; whether the connection closes is decided when the
+            // reading ends (`finish_abort_drain`).
             if let Some(cs) = self.driver.connections.get_mut(conn_index) {
                 cs.abort_draining = true;
             }
-            self.driver.close_connection(conn_index);
+            self.shut_write_after_failure(conn_index);
             self.wake_writable(conn_index);
             return;
         }
+        let keep_open = self.keeps_unread_bytes(conn_index);
         if let Some(cs) = self.driver.connections.get_mut(conn_index) {
             cs.read = ReadHalf::Error;
         }
+        if keep_open {
+            self.shut_write_after_failure(conn_index);
+        }
         self.executor.fail_recv(conn_index, generation, err);
-        self.driver.close_connection(conn_index);
+        if !keep_open {
+            self.driver.close_connection(conn_index);
+        }
         self.wake_writable(conn_index);
     }
 
-    /// End the read half of a connection that read its socket before the
-    /// close a failed send requested: record the send's error for the
-    /// reader, which sees the bytes the receives attached first, and let the
-    /// close go ahead in the next close drain.
+    /// Shut the write half of a connection whose read half ended with an
+    /// error and that stays open for its unread bytes
+    /// (`shut_write_after_failure`), drop the TLS output sealed for it and
+    /// still waiting for send-pool slots, and wake a `writable` future to
+    /// resolve with `EPIPE`.
+    fn shut_write_after_read_error(&mut self, conn_index: u32) {
+        self.shut_write_after_failure(conn_index);
+        #[cfg(uring_engine_only)]
+        {
+            if self
+                .driver
+                .take_sealed(conn_index)
+                .is_some_and(|s| s.close_notify)
+            {
+                self.driver.drop_retained_close_notify_flag(conn_index);
+            }
+            self.driver.sync_sealed(&mut self.executor);
+        }
+        self.wake_writable(conn_index);
+    }
+
+    /// Shut `conn_index`'s write half after a send failed, or after a
+    /// receive failed on a connection kept open for its unread bytes,
+    /// without a `shutdown(2)`: later sends fail at once with `EPIPE`
+    /// (`write_shutdown_refusal`). As `SendHalf::shutdown_write` does, a
+    /// bounded send waiting for send-pool capacity fails with `BrokenPipe`.
+    /// A `forward_to_conn` into this connection settles with `EPIPE`: the
+    /// connection may stay open for its task to read unread bytes, so the
+    /// settle in `drain_pending_closes` may be far off, and the forward's
+    /// source may get no further event. A FIN pending behind queued sends is
+    /// not sent.
+    fn shut_write_after_failure(&mut self, conn_index: u32) {
+        let Some(cs) = self.driver.connections.get_mut(conn_index) else {
+            return;
+        };
+        cs.write = crate::connection::WriteHalf::Shutdown;
+        let generation = cs.generation;
+        self.executor.fail_waiting_bounded_sends(
+            conn_index,
+            generation,
+            io::ErrorKind::BrokenPipe,
+            "write half shut: a send or receive on this connection failed",
+        );
+        if let Some(source) = self.driver.forward_feeder[conn_index as usize].take() {
+            self.driver
+                .finish_forward(source, Some(io::Error::from_raw_os_error(libc::EPIPE)));
+            self.executor.wake_recv(source);
+        }
+    }
+
+    /// Whether an established plaintext connection whose read half is
+    /// ending with a send's error holds received bytes no task has read, and
+    /// no forward takes them. Such a connection stays open with its write
+    /// half shut, so its task reads the bytes and then the error, and it
+    /// closes when the task drops it.
+    fn keeps_unread_bytes(&self, conn_index: u32) -> bool {
+        self.driver
+            .connections
+            .get(conn_index)
+            .is_some_and(|c| c.established)
+            && !self
+                .driver
+                .tls_table
+                .as_ref()
+                .is_some_and(|t| t.has(conn_index))
+            && self.driver.forward_conn[conn_index as usize].is_none()
+            && self.driver.recv_buffered(conn_index) > 0
+    }
+
+    /// End the read half of a connection that read its socket after a send
+    /// failed: record the send's error for the reader, which sees the bytes
+    /// the receives attached first, and close the connection unless it holds
+    /// bytes no task has read (`keeps_unread_bytes`).
     fn finish_abort_drain(&mut self, conn_index: u32) {
         let Some(cs) = self.driver.connections.get_mut(conn_index) else {
             return;
@@ -1103,9 +1182,11 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 false,
                 "a draining connection without its abort_drains entry"
             );
+            self.driver.close_connection(conn_index);
             return;
         };
         let (generation, err) = (drain.generation, drain.err);
+        let keep_open = self.keeps_unread_bytes(conn_index);
         // A forward from this connection owns the bytes the drain read: they
         // go to the sink first. If they complete its length it settles with
         // the count; otherwise it settles with the error recorded below. If
@@ -1118,6 +1199,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             self.executor.wake_recv(conn_index);
         }
         self.executor.fail_recv(conn_index, generation, err);
+        if !keep_open {
+            self.driver.close_connection(conn_index);
+        }
     }
 
     /// Release the connections that `forward_recv_over_cap` no longer holds.
@@ -1246,14 +1330,16 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                     // Plaintext no task has read yet stays readable: the
                     // read half ends with the error, which a reader gets
                     // after the plaintext, and the connection stays open
-                    // until its task closes it. A receive armed with no
+                    // until its task closes it, with its write half shut
+                    // as after a failed send. A receive armed with no
                     // reader after the peer's end can decrypt records ahead
-                    // of a reset (RINGLINE-57).
+                    // of a reset.
                     if established && self.driver.recv_buffered(conn_index) > 0 {
                         if let Some(cs) = self.driver.connections.get_mut(conn_index) {
                             cs.read = ReadHalf::Error;
                         }
                         self.fail_reader(conn_index, io::Error::from_raw_os_error(-e));
+                        self.shut_write_after_read_error(conn_index);
                         return;
                     }
                     self.fail_read(conn_index, -e);
@@ -1726,7 +1812,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// read yet (and no active forward), the read half ends with the error
     /// without closing the connection, so the reader consumes the buffered
     /// bytes and then sees the error, and the task closes the connection
-    /// (matching `complete_tls_recv`).
+    /// (matching `complete_tls_recv`). Its write half shuts, so later sends
+    /// fail at once with `EPIPE` and a bounded send waiting for send-pool
+    /// capacity fails with `BrokenPipe`.
     fn fail_read(&mut self, conn_index: u32, errno: i32) {
         let established = self
             .driver
@@ -1741,6 +1829,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 cs.read = ReadHalf::Error;
             }
             self.fail_reader(conn_index, io::Error::from_raw_os_error(errno));
+            self.shut_write_after_read_error(conn_index);
             return;
         }
         if let Some(cs) = self.driver.connections.get_mut(conn_index) {
@@ -1770,7 +1859,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         };
         self.driver.recv_slots_free.push(slot);
         let idx = conn_index as usize;
-        // A connection closing after a failed send still takes the bytes of
+        // A connection reading its socket after a failed send takes the bytes of
         // the receives that read its socket (`abort_connection`).
         let draining = self.driver.abort_drain_pending(conn_index);
         let same_gen = self.is_live(conn_index, generation);
@@ -2035,12 +2124,10 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     }
 
     /// A send failed (`EPIPE`, `ECONNRESET`): fail the sends still queued
-    /// behind it, wake the recv side so the owning task observes the close,
-    /// and tear the connection down. On an established connection whose read
-    /// half already ended with a receive error behind unread buffered bytes,
-    /// the connection stays open and only its write half is shut
-    /// (`abort_connection`). `Driver::complete_send` failed the failed
-    /// operation's own sends.
+    /// behind it, and end the connection through `abort_connection`, which
+    /// closes it, or keeps it open with its write half shut while it holds
+    /// bytes no task has read, and tells the reader why.
+    /// `Driver::complete_send` failed the failed operation's own sends.
     fn fail_connection_on_send_error(&mut self, conn_index: u32, e: io::Error) {
         // Every queued awaited send fails with the same error the write
         // produced (cloned per id — `io::Error` is not `Clone`), and every
@@ -2059,8 +2146,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             }
             self.driver.sync_sealed(&mut self.executor);
         }
-        // The reader learns of the write error too: the connection is going
-        // away because of it, not because the peer closed.
+        // The reader learns of the write error too, not a clean end.
         self.abort_connection(conn_index, e);
     }
 
@@ -4286,9 +4372,12 @@ mod tests {
             4,
             "a failed connection still returns its permits"
         );
+        pump_until(&mut event_loop, |el| {
+            !el.driver.abort_drain_pending(conn_index)
+        });
         assert!(
             event_loop.driver.send_queues[idx].close_pending,
-            "a hard write error closes the connection"
+            "a hard write error closes the connection once the socket is read"
         );
 
         event_loop.drain_send_completions();
@@ -4858,20 +4947,253 @@ mod tests {
             "precondition: a failed write does not abort the sink"
         );
         assert!(
-            el.driver.pending_closes.contains(&sink),
-            "precondition: the sink's close is still pending"
+            matches!(
+                el.driver.connections.get(sink).unwrap().write,
+                crate::connection::WriteHalf::Shutdown
+            ),
+            "precondition: the failed write shut the sink's write half"
         );
         assert!(
             el.driver.forward_push(source, &chunk).is_err(),
             "a forward into a sink whose write failed is refused"
         );
-        assert_eq!(
-            el.driver.forward_conn[source as usize]
-                .as_ref()
-                .map(|st| st.forwarded),
-            Some(chunk.len() as u64),
-            "the refused push counts nothing"
+        assert!(
+            matches!(
+                &el.driver.forward_done[source as usize],
+                Some((_, crate::backend::portable::driver::ForwardDone::Settled(Err(e))))
+                    if e.error().raw_os_error() == Some(libc::EPIPE)
+                        && e.forwarded() == chunk.len()
+            ),
+            "the forward settles with EPIPE and the count it pushed"
         );
+    }
+
+    /// A failed send shuts the sink's write half without closing it while
+    /// the sink holds bytes its task has not read, so the settle in
+    /// `drain_pending_closes` may never come. A forward into the sink, which
+    /// may be parked on a quiet source, settles with `EPIPE` when the write
+    /// half shuts, whatever state the sink's read half is in: open (the
+    /// socket is read first), ended by a receive error behind unread bytes,
+    /// or ended by the peer's FIN with bytes unread.
+    #[test]
+    fn a_forward_into_a_sink_kept_open_after_a_failed_send_settles() {
+        for sink_read in [
+            ReadHalf::Open,
+            ReadHalf::Error,
+            ReadHalf::Eof { truncated: false },
+        ] {
+            let config = test_config();
+            let (mut el, _wake) = test_loop(&config);
+            let (source, _client) = attach_conn(&mut el.driver);
+            let (sink, _sink_client) = attach_conn(&mut el.driver);
+            assert!(el.driver.accumulators.append(sink, b"unread"));
+            el.driver.connections.get_mut(sink).unwrap().read = sink_read;
+            el.driver.forward_conn[source as usize] =
+                Some(crate::backend::portable::driver::MioForwardState {
+                    sink_index: sink,
+                    sink_generation: el.driver.connections.generation(sink),
+                    len: 1 << 30,
+                    forwarded: 0,
+                });
+            el.driver.forward_feeder[sink as usize] = Some(source);
+
+            el.fail_connection_on_send_error(sink, io::Error::from_raw_os_error(libc::ECONNRESET));
+
+            assert!(
+                !cs_closing(&el, sink),
+                "{sink_read:?}: precondition: the sink stays open"
+            );
+            assert!(
+                matches!(
+                    &el.driver.forward_done[source as usize],
+                    Some((_, crate::backend::portable::driver::ForwardDone::Settled(Err(e))))
+                        if e.error().raw_os_error() == Some(libc::EPIPE)
+                ),
+                "{sink_read:?}: the forward settles with EPIPE"
+            );
+            assert!(el.driver.forward_conn[source as usize].is_none());
+            assert_eq!(el.driver.forward_feeder[sink as usize], None);
+        }
+    }
+
+    /// What a forward resolved with: the count, or the error's errno.
+    type ForwardSeen = std::rc::Rc<std::cell::Cell<Option<Result<usize, Option<i32>>>>>;
+
+    /// A `forward_to_conn` task parked on its quiet source is woken when a
+    /// failed send shuts its sink's write half without closing the sink
+    /// (the sink holds bytes its task has not read), and resolves with
+    /// `EPIPE`. Without the wake it stays parked until the source receives
+    /// something.
+    #[test]
+    fn a_forward_task_parked_on_its_source_ends_when_its_sink_s_send_fails() {
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (source, _client) = attach_conn(&mut el.driver);
+        let (sink, _sink_client) = attach_conn(&mut el.driver);
+        let sink_generation = el.driver.connections.generation(sink);
+        let source_ctx = ConnCtx::new(source, el.driver.connections.generation(source));
+        let seen: ForwardSeen = Default::default();
+        let record = seen.clone();
+        let task: crate::runtime::task::BoxFuture = Box::pin(async move {
+            let result = source_ctx.forward_to(sink, sink_generation, 1 << 20).await;
+            record.set(Some(result.map_err(|e| e.error().raw_os_error())));
+        });
+        let idx = el.executor.standalone_slab.spawn(task).expect("free slot");
+        el.executor.ready_queue.push_back(idx | STANDALONE_BIT);
+        el.poll_ready_tasks();
+        assert_eq!(seen.get(), None, "the forward parks on its source");
+        assert_eq!(el.driver.forward_feeder[sink as usize], Some(source));
+
+        assert!(el.driver.accumulators.append(sink, b"unread"));
+        el.fail_connection_on_send_error(sink, io::Error::from_raw_os_error(libc::ECONNRESET));
+        el.executor.collect_wakeups();
+        el.poll_ready_tasks();
+
+        assert!(!cs_closing(&el, sink), "precondition: the sink stays open");
+        assert_eq!(seen.get(), Some(Err(Some(libc::EPIPE))), "the forward ends");
+    }
+
+    /// A failed send that shuts the write half fails a bounded send waiting
+    /// for send-pool capacity on the connection with `BrokenPipe`, as
+    /// `SendHalf::shutdown_write` does, whatever state the read half is in.
+    /// Left waiting, it would wait until slots came back, and then be
+    /// refused.
+    #[test]
+    fn a_bounded_send_waiting_when_a_send_fails_fails() {
+        for read in [
+            ReadHalf::Open,
+            ReadHalf::Error,
+            ReadHalf::Eof { truncated: false },
+        ] {
+            let (mut el, _wake) = test_loop(&test_config());
+            let (conn_index, _client) = attach_conn(&mut el.driver);
+            assert!(el.driver.accumulators.append(conn_index, b"unread"));
+            el.driver.connections.get_mut(conn_index).unwrap().read = read;
+            let ctx = ConnCtx::new(conn_index, el.driver.connections.generation(conn_index));
+            let free = el.driver.send_copy_pool.free_count();
+            let held = el
+                .driver
+                .send_copy_pool
+                .reserve_slots(crate::buffer::send_copy::SlotOwner::NONE, free)
+                .expect("the free slots");
+            let mut send = Box::pin(ctx.send_backpressured(b"waiting"));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(
+                in_poll(&mut el, || send.as_mut().poll(&mut cx)).is_pending(),
+                "the pool is full"
+            );
+
+            el.fail_connection_on_send_error(
+                conn_index,
+                io::Error::from_raw_os_error(libc::ECONNRESET),
+            );
+
+            match in_poll(&mut el, || send.as_mut().poll(&mut cx)) {
+                std::task::Poll::Ready(Err(e)) => {
+                    assert_eq!(e.kind(), io::ErrorKind::BrokenPipe, "{read:?}: {e}")
+                }
+                other => panic!("{read:?}: the waiting send was not failed: {other:?}"),
+            }
+            in_poll(&mut el, || drop(send));
+            el.driver.send_copy_pool.release_reservation(held);
+        }
+    }
+
+    /// A receive that fails on a connection kept open for its unread bytes
+    /// (plaintext, through `fail_read`, or a TLS connection's decrypted
+    /// plaintext, through `complete_tls_recv`) shuts the write half: a
+    /// bounded send waiting for send-pool capacity fails with `BrokenPipe`,
+    /// a parked `writable` is woken and refused, and a later send fails at
+    /// once with `EPIPE`. Left waiting, the bounded send would wait until
+    /// slots came back.
+    #[test]
+    fn a_bounded_send_waiting_when_a_receive_fails_behind_unread_bytes_fails() {
+        for tls in [false, true] {
+            // A TLS send's admission needs slots that hold a whole record.
+            let config = ConfigBuilder::new()
+                .workers(1)
+                .pin_to_core(false)
+                .max_connections(16)
+                .send_pool(4, if tls { 16448 } else { 64 })
+                .no_fs()
+                .build()
+                .expect("valid test config");
+            let (mut el, _wake) = test_loop(&config);
+            let (conn_index, _client) = attach_conn(&mut el.driver);
+            let generation = el.driver.connections.generation(conn_index);
+            let _peer = tls.then(|| install_handshaked_tls(&mut el, conn_index));
+            assert!(el.driver.accumulators.append(conn_index, b"unread"));
+            let ctx = ConnCtx::new(conn_index, generation);
+            fill_socket(&mut el, conn_index);
+            let (gate, _) = gate_task(&mut el, ctx);
+            assert_eq!(gate.get(), None, "tls {tls}: `writable` is parked");
+            let free = el.driver.send_copy_pool.free_count();
+            let held = el
+                .driver
+                .send_copy_pool
+                .reserve_slots(crate::buffer::send_copy::SlotOwner::NONE, free)
+                .expect("the free slots");
+            // On `MioBackend` a TLS send seals into the connection's queue,
+            // not the send pool, and waits for nothing.
+            let waits = !tls || cfg!(uring_engine_only);
+            // `in_poll` leaves `CURRENT_TASK_ID` at the gate's task, and the
+            // bounded send's failure would wake the gate.
+            CURRENT_TASK_ID.with(|c| c.set(conn_index));
+            let mut send = Box::pin(ctx.send_backpressured(b"waiting"));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            if waits {
+                assert!(
+                    in_poll(&mut el, || send.as_mut().poll(&mut cx)).is_pending(),
+                    "tls {tls}: the pool is full"
+                );
+            }
+
+            if tls {
+                let target = crate::tls::tls_recv_arm(
+                    el.driver.tls_table.as_mut().unwrap(),
+                    conn_index,
+                    4096,
+                )
+                .expect("a TLS receive target");
+                el.complete_tls_recv(conn_index, generation, target.buf, -libc::ECONNRESET);
+            } else {
+                el.fail_read(conn_index, libc::ECONNRESET);
+            }
+
+            let cs = el.driver.connections.get(conn_index).unwrap();
+            assert!(
+                !cs.close_requested(),
+                "tls {tls}: precondition: the connection stays open"
+            );
+            assert_eq!(cs.read, ReadHalf::Error, "tls {tls}");
+            assert_eq!(
+                cs.write,
+                crate::connection::WriteHalf::Shutdown,
+                "tls {tls}"
+            );
+            if waits {
+                match in_poll(&mut el, || send.as_mut().poll(&mut cx)) {
+                    std::task::Poll::Ready(Err(e)) => {
+                        assert_eq!(e.kind(), io::ErrorKind::BrokenPipe, "tls {tls}: {e}")
+                    }
+                    other => panic!("tls {tls}: the waiting send was not failed: {other:?}"),
+                }
+            }
+            el.poll_ready_tasks();
+            assert_eq!(
+                gate.get(),
+                Some(Err(io::ErrorKind::BrokenPipe)),
+                "tls {tls}: the parked `writable` is woken and refused"
+            );
+            in_poll(&mut el, || drop(send));
+            el.driver.send_copy_pool.release_reservation(held);
+            let later = in_poll(&mut el, || ctx.send(b"later"));
+            assert_eq!(
+                later.err().and_then(|e| e.raw_os_error()),
+                Some(libc::EPIPE),
+                "tls {tls}: a later send fails at once"
+            );
+        }
     }
 
     /// A forward source resumed by `drain_forward_resumes` arms its `Recv`,
@@ -4981,9 +5303,13 @@ mod tests {
                 .send(conn, b"x")
                 .expect("queued");
             pump_until(&mut event_loop, |el| {
-                !el.driver.sends_outstanding(idx) || el.driver.send_queues[idx].close_pending
+                !el.driver.sends_outstanding(idx)
+                    || el.driver.send_queues[idx].close_pending
+                    || el.driver.abort_drain_pending(conn_index)
             });
-            if event_loop.driver.send_queues[idx].close_pending {
+            if event_loop.driver.send_queues[idx].close_pending
+                || event_loop.driver.abort_drain_pending(conn_index)
+            {
                 closed = true;
                 break;
             }
@@ -4993,6 +5319,10 @@ mod tests {
         pump_until(&mut event_loop, |el| {
             !el.driver.abort_drain_pending(conn_index)
         });
+        assert!(
+            event_loop.driver.send_queues[idx].close_pending,
+            "with nothing unread, the close goes ahead once the socket is read"
+        );
         assert!(
             event_loop.executor.ready_queue.contains(&conn_index),
             "the write error woke the task"
@@ -8704,13 +9034,28 @@ mod tests {
 
     // ── Send-error recv drain & plaintext recv error preservation ────
 
-    /// A failed send's connection is closing, so later sends fail, but its
-    /// read half stays open, no error is recorded, and `drain_pending_closes`
-    /// waits until the reading ends.
+    /// Whether `conn_index`'s close has been requested.
+    fn cs_closing(el: &AsyncEventLoop<NoopHandler>, conn_index: u32) -> bool {
+        el.driver.pending_closes.contains(&conn_index)
+            || el
+                .driver
+                .connections
+                .get(conn_index)
+                .is_some_and(|c| c.close_requested())
+    }
+
+    /// A failed send's connection has its write half shut, so later sends
+    /// fail, but its read half stays open, no error is recorded, and no close
+    /// is requested until the reading ends.
     fn assert_abort_draining(el: &mut AsyncEventLoop<NoopHandler>, conn_index: u32) {
         let idx = conn_index as usize;
         let cs = el.driver.connections.get(conn_index).unwrap();
-        assert!(cs.close_requested(), "later sends fail");
+        assert_eq!(
+            cs.write,
+            crate::connection::WriteHalf::Shutdown,
+            "later sends fail"
+        );
+        assert!(!cs.close_requested(), "the close waits for the reading");
         assert_eq!(
             cs.read,
             ReadHalf::Open,
@@ -8730,10 +9075,6 @@ mod tests {
             "the error waits for the receive"
         );
         el.drain_pending_closes();
-        assert!(
-            el.driver.pending_closes.contains(&conn_index),
-            "the close waits for the receive"
-        );
         assert!(
             el.driver.connections.get(conn_index).is_some(),
             "the slot stays occupied while draining"
@@ -8798,6 +9139,209 @@ mod tests {
         assert_eq!(got, b"ping");
     }
 
+    /// A failed send on a connection whose accumulator is full of bytes no
+    /// task has read cannot read the socket (`begin_abort_drain` finds no
+    /// room). The read half ends with the send's error at once, the write
+    /// half shuts, and the connection stays open for its task.
+    #[test]
+    fn a_send_error_with_no_room_to_read_keeps_the_unread_bytes() {
+        let config = ConfigBuilder::new()
+            .workers(1)
+            .pin_to_core(false)
+            .max_connections(16)
+            .send_pool(4, 64)
+            .recv_accumulator_max(6)
+            .no_fs()
+            .build()
+            .expect("valid test config");
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, _client) = attach_backend_conn(&mut el.driver);
+        let generation = el.driver.connections.generation(conn_index);
+        assert!(el.driver.accumulators.append(conn_index, b"unread"));
+
+        el.fail_connection_on_send_error(
+            conn_index,
+            io::Error::from_raw_os_error(libc::ECONNRESET),
+        );
+
+        assert!(
+            !el.driver.abort_drain_pending(conn_index),
+            "precondition: no reading starts"
+        );
+        let cs = el.driver.connections.get(conn_index).unwrap();
+        assert!(!cs.close_requested(), "the bytes are unread");
+        assert_eq!(cs.read, ReadHalf::Error);
+        assert_eq!(cs.write, crate::connection::WriteHalf::Shutdown);
+        assert_eq!(el.driver.accumulators.data(conn_index), b"unread");
+        let err = el
+            .executor
+            .take_recv_error(conn_index, generation)
+            .expect("the reader is handed the send's error");
+        assert_eq!(err.raw_os_error(), Some(libc::ECONNRESET));
+    }
+
+    /// A connection with a forward running from it closes when a send on it
+    /// fails, though it holds bytes no task has read: the forward takes them
+    /// and settles. Whether the read half was still open (and the socket
+    /// could not be read: the accumulator is full) or ended with the peer's
+    /// FIN.
+    #[test]
+    fn a_send_error_closes_a_connection_a_forward_reads() {
+        for read in [ReadHalf::Open, ReadHalf::Eof { truncated: false }] {
+            let config = ConfigBuilder::new()
+                .workers(1)
+                .pin_to_core(false)
+                .max_connections(16)
+                .send_pool(4, 64)
+                .recv_accumulator_max(6)
+                .no_fs()
+                .build()
+                .expect("valid test config");
+            let (mut el, _wake) = test_loop(&config);
+            let (source, _client) = attach_backend_conn(&mut el.driver);
+            let (sink, _sink_client) = attach_backend_conn(&mut el.driver);
+            assert!(el.driver.accumulators.append(source, b"unread"));
+            el.driver.connections.get_mut(source).unwrap().read = read;
+            el.driver.forward_conn[source as usize] =
+                Some(crate::backend::portable::driver::MioForwardState {
+                    sink_index: sink,
+                    sink_generation: el.driver.connections.generation(sink),
+                    len: 1 << 20,
+                    forwarded: 0,
+                });
+            el.driver.forward_feeder[sink as usize] = Some(source);
+
+            el.fail_connection_on_send_error(
+                source,
+                io::Error::from_raw_os_error(libc::ECONNRESET),
+            );
+
+            assert!(
+                !el.driver.abort_drain_pending(source),
+                "{read:?}: precondition: no reading starts"
+            );
+            let cs = el.driver.connections.get(source).unwrap();
+            assert!(cs.close_requested(), "{read:?}: the connection closes");
+            assert!(!cs.failed_after_eof, "{read:?}");
+        }
+    }
+
+    /// While the socket is read after a failed send, a second send error
+    /// changes nothing: the reader gets the first one. The connection
+    /// reports itself dead (`is_alive`), and a `writable` gate fails with
+    /// the first error, not the shut write half's `EPIPE`.
+    #[test]
+    fn during_the_abort_drain_the_first_send_error_is_the_connections() {
+        use std::io::Write;
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, mut client) = attach_backend_conn(&mut el.driver);
+        let generation = el.driver.connections.generation(conn_index);
+        client.write_all(b"ping").expect("client write");
+        wait_for_bytes(&el, conn_index, 4);
+        el.fail_connection_on_send_error(
+            conn_index,
+            io::Error::from_raw_os_error(libc::ECONNRESET),
+        );
+        assert_abort_draining(&mut el, conn_index);
+
+        let ctx = ConnCtx::new(conn_index, generation);
+        assert!(
+            !in_poll(&mut el, || ctx.is_alive()),
+            "dead from the failed send on"
+        );
+        let mut gate = Box::pin(in_poll(&mut el, || ctx.writable()));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        match in_poll(&mut el, || gate.as_mut().poll(&mut cx)) {
+            std::task::Poll::Ready(Err(e)) => {
+                assert_eq!(e.raw_os_error(), Some(libc::ECONNRESET), "{e}")
+            }
+            other => panic!("the gate did not fail with the send's error: {other:?}"),
+        }
+        in_poll(&mut el, || drop(gate));
+
+        el.fail_connection_on_send_error(conn_index, io::Error::from_raw_os_error(libc::EPIPE));
+        pump_until(&mut el, |el| !el.driver.abort_drain_pending(conn_index));
+
+        let err = el
+            .executor
+            .take_recv_error(conn_index, generation)
+            .expect("the reader is handed an error");
+        assert_eq!(err.raw_os_error(), Some(libc::ECONNRESET), "the first one");
+    }
+
+    /// A close the task requests while the socket is read after a failed
+    /// send, with bytes unread, is not lost: the connection closes when the
+    /// reading ends, though it holds bytes no task has read.
+    #[test]
+    fn a_close_during_the_abort_drain_goes_ahead_after_it() {
+        use std::io::Write;
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, mut client) = attach_backend_conn(&mut el.driver);
+        let generation = el.driver.connections.generation(conn_index);
+        client.write_all(b"ping").expect("client write");
+        wait_for_bytes(&el, conn_index, 4);
+        el.fail_connection_on_send_error(
+            conn_index,
+            io::Error::from_raw_os_error(libc::ECONNRESET),
+        );
+        assert_abort_draining(&mut el, conn_index);
+
+        in_poll(&mut el, || ConnCtx::new(conn_index, generation).close());
+        assert!(
+            el.driver.abort_drain_pending(conn_index),
+            "the close waits for the reading"
+        );
+        pump_until(&mut el, |el| !el.driver.abort_drain_pending(conn_index));
+
+        assert_eq!(el.driver.accumulators.data(conn_index), b"ping");
+        assert!(cs_closing(&el, conn_index), "the task's close goes ahead");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while el.driver.connections.generation(conn_index) == generation
+            && el.driver.connections.get(conn_index).is_some()
+        {
+            assert!(Instant::now() < deadline, "the close never finished");
+            el.wait_for_io(Some(Duration::from_millis(10)))
+                .expect("wait_for_io");
+            el.drain_pending_closes();
+        }
+    }
+
+    /// A `shutdown_write` while the socket is read after a failed send, with
+    /// bytes unread, changes nothing: the write half is already shut, and
+    /// the connection stays open for its task when the reading ends.
+    #[test]
+    fn a_shutdown_write_during_the_abort_drain_keeps_the_connection_open() {
+        use std::io::Write;
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, mut client) = attach_backend_conn(&mut el.driver);
+        let generation = el.driver.connections.generation(conn_index);
+        client.write_all(b"ping").expect("client write");
+        wait_for_bytes(&el, conn_index, 4);
+        el.fail_connection_on_send_error(
+            conn_index,
+            io::Error::from_raw_os_error(libc::ECONNRESET),
+        );
+        assert_abort_draining(&mut el, conn_index);
+
+        in_poll(&mut el, || {
+            ConnCtx::new(conn_index, generation).shutdown_write()
+        });
+        pump_until(&mut el, |el| !el.driver.abort_drain_pending(conn_index));
+
+        assert_eq!(el.driver.accumulators.data(conn_index), b"ping");
+        let cs = el.driver.connections.get(conn_index).unwrap();
+        assert_eq!(cs.write, crate::connection::WriteHalf::Shutdown);
+        assert!(!cs_closing(&el, conn_index), "the bytes are unread");
+        let err = el
+            .executor
+            .take_recv_error(conn_index, generation)
+            .expect("the reader is handed the send's error");
+        assert_eq!(err.raw_os_error(), Some(libc::ECONNRESET));
+    }
+
     /// Bytes the peer sent before it reset, still queued in the socket when
     /// a send fails, reach the reader before the send's error.
     #[test]
@@ -8828,8 +9372,12 @@ mod tests {
             .expect("the reader is handed the send's error");
         assert_eq!(err.raw_os_error(), Some(libc::ECONNRESET));
         assert!(
-            el.driver.pending_closes.contains(&conn_index),
-            "the close goes ahead"
+            !cs_closing(&el, conn_index),
+            "the connection stays open while the bytes are unread"
+        );
+        assert_eq!(
+            el.driver.connections.get(conn_index).unwrap().write,
+            crate::connection::WriteHalf::Shutdown
         );
     }
 
@@ -9003,6 +9551,10 @@ mod tests {
             recv_completions, 2,
             "the cancelled receive plus one non-blocking receive"
         );
+        assert!(
+            el.driver.pending_closes.contains(&conn_index),
+            "with nothing read, the close goes ahead"
+        );
         assert_eq!(
             el.driver.backend_conns[conn_index as usize].arm,
             RecvArm::Idle,
@@ -9098,7 +9650,10 @@ mod tests {
             .take_recv_error(conn_index, generation)
             .expect("the reader is handed the send's error");
         assert_eq!(err.raw_os_error(), Some(libc::EPIPE));
-        assert!(el.driver.pending_closes.contains(&conn_index));
+        assert!(
+            !cs_closing(&el, conn_index),
+            "the connection stays open while the bytes are unread"
+        );
     }
 
     /// An abort during the reading ends it: the drain receive that completes
