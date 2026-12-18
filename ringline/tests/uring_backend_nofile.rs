@@ -45,8 +45,10 @@ impl AsyncEventHandler for Echo {
 const WORKERS: usize = 4;
 const MAX_CONNECTIONS: u32 = 256;
 /// Below `MAX_CONNECTIONS * WORKERS` (1024), which a launch that counts each
-/// connection once per worker requires, and above the 352 one that counts it
-/// once requires (`256 + 4 * 8 + 64`, with no fs and no UDP).
+/// connection once per worker requires, and above the 384 one that counts it
+/// once requires (`256 + 4 * 8 + 4 * 8 + 64`, with no fs and no UDP: the
+/// connections, each worker's temporary descriptors, and the per-worker and
+/// global overhead).
 const NOFILE: u64 = 700;
 /// Connections open at once: their client sockets alone fit under
 /// `NOFILE`, but not with a server-side process descriptor each as well.

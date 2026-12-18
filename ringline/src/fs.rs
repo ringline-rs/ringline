@@ -113,12 +113,16 @@
 //! a close. In a `ringline_uring_backend` build all filesystem operations run
 //! on the worker's ring, and a connection close submits
 //! an `ASYNC_CANCEL` of the connection's own requests, then, once they have
-//! completed, calls `shutdown(2)` (before Linux 6.13, or when the kernel
-//! version is unknown; a reset close sends a reset instead) and `close(2)` on
-//! the worker. File I/O on the ring therefore does not delay the FIN. Before
-//! Linux 6.13 the fixed file table's reference to the socket is dropped only
-//! after earlier requests on fixed files complete, but the `shutdown(2)` has
-//! already sent the FIN.
+//! completed, removes the socket from the ring's fixed file table. Before
+//! Linux 6.13, or when the kernel version is unknown, it first calls
+//! `shutdown(2)` with `SHUT_RDWR` on a descriptor
+//! `IORING_OP_FIXED_FD_INSTALL` makes for the call; a reset close of a TCP
+//! connection instead disconnects it with `IORING_OP_CONNECT` to
+//! `AF_UNSPEC`, on every kernel. File I/O on the ring therefore does not
+//! delay the FIN. Before Linux 6.13 the fixed file table's reference to the
+//! socket is dropped only after earlier requests on fixed files complete,
+//! but the `shutdown(2)` or the disconnect has already ended the
+//! connection.
 
 use std::ffi::CString;
 use std::future::Future;

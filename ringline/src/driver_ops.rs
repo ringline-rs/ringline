@@ -599,6 +599,18 @@ pub(crate) trait DriverLaunch {
     /// descriptors held in each worker.
     const PER_TABLE_CONNECTIONS: bool;
 
+    /// The soft `RLIMIT_NOFILE` launch raises the limit to when the hard limit
+    /// allows, above what the descriptors need (`nofile_requirement`), or 0
+    /// for none. `UringBackend` sizes each worker's fixed file table as the
+    /// smaller of its `Limits::max_fds` and the soft limit, and `max_fds`
+    /// allows twice `max_connections`, since a connection can register
+    /// before the `Close` of the one whose slot it took has run; it returns
+    /// `max_fds`. The kernel refuses a fixed file table larger than the soft
+    /// limit, and a table entry holds no process descriptor.
+    fn nofile_wanted(_config: &crate::config::Config) -> u64 {
+        0
+    }
+
     /// Refuse a running kernel the driver cannot run on. Always `Ok` on
     /// `MioBackend` and `RingkernBackend`; `UringBackend` checks the Linux 6.8
     /// floor.

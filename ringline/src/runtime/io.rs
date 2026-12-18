@@ -786,6 +786,18 @@ impl<T: 'static> Future for BlockingJoinHandle<T> {
 /// resolves [`WouldBlock`](io::ErrorKind::WouldBlock) at once, with no
 /// `raw_os_error()`. This holds for TLS and for [`connect_unix`] too.
 ///
+/// # File table
+///
+/// In a `ringline_uring_backend` build the worker holds the socket only in
+/// its ring's fixed file table. When the table has no free entry, the
+/// connect resolves with `EMFILE` as its `raw_os_error()`, for TLS and for
+/// [`connect_unix`] too. The table holds the smaller of the soft
+/// `RLIMIT_NOFILE` and twice `max_connections` plus room for the close
+/// drains, UDP sockets, files and NVMe devices the worker can hold, since a
+/// connection can take an entry before the `Close` of a connection that was
+/// dropped has run; launch raises the soft limit to that size when the hard
+/// limit allows.
+///
 /// # Panics
 ///
 /// Awaiting outside the ringline async executor panics.

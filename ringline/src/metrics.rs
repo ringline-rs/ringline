@@ -134,7 +134,8 @@ pub mod conn {
     pub const ACCEPT_TABLE_FULL: usize = 2;
     /// Accepted connections closed before reaching a handler because the
     /// worker could not register the socket (the io_uring fixed-file table,
-    /// or the mio poll).
+    /// or the mio poll). In a `ringline_uring_backend` build, this includes
+    /// a socket the worker's fixed file table had no free entry for.
     pub const ACCEPT_REGISTER_FAILED: usize = 3;
     /// The acceptor thread found every live worker's accept queue full
     /// (`ConfigBuilder::accept_queue_capacity`) and held a connection until

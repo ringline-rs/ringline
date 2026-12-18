@@ -901,11 +901,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   Launch now requires an `RLIMIT_NOFILE` of `max_connections` once, plus
   `close_drain_cap` once when TLS is configured, instead of each per worker;
   UDP sockets and open files still count per worker. With the defaults
-  (16,000 connections, 64 fs files) four workers need 16,352 rather than
-  64,352. A connection the fixed file table has no room for is refused, and
-  an accepted one is closed. Socket options, `shutdown(SHUT_WR)`, the reset
-  of an abort and the hangup check go through the ring on these
-  connections.
+  (16,000 connections, 64 fs files) four workers need 16,384 rather than
+  64,352; the 16,384 includes 8 descriptors per worker that the worker opens
+  for a moment to read or set a socket option or shut a connection down.
+  When the hard limit allows, launch raises the soft limit further, to the
+  size of a worker's fixed file table (twice `max_connections` plus room for
+  close drains, UDP sockets and files), because the kernel refuses a table
+  larger than the soft limit. A connection the table has no free entry for
+  is refused: `connect` resolves with `EMFILE`, and an accepted connection
+  is closed and counted in the `accept_register_failed` metric. Socket
+  options, `shutdown(SHUT_WR)`, the reset of an abort and the hangup check
+  go through the ring on these connections.
 
 - The crypto provider of `TlsConfig::builder()` and
   `TlsClientConfig::builder()` (ringline-tls-config, re-exported as

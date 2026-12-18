@@ -23,6 +23,11 @@ impl DriverLaunch for Driver {
     const PER_TABLE_FILES: bool = false;
     const PER_TABLE_CONNECTIONS: bool = cfg!(uring_engine_only);
 
+    #[cfg(uring_engine_only)]
+    fn nofile_wanted(config: &Config) -> u64 {
+        super::driver::backend_limits(config).max_fds as u64
+    }
+
     #[cfg(not(uring_engine_only))]
     fn check_kernel() -> Result<(), crate::error::Error> {
         Ok(())

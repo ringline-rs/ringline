@@ -2602,20 +2602,23 @@ fn ensure_nofile_limit(
         }
 
         let required = nofile_requirement(config, num_workers);
+        // Raised to when the hard limit allows; only `required` is refused.
+        let wanted = required.max(ActiveDriver::nofile_wanted(config));
 
         let soft = rlim.rlim_cur;
         let hard = rlim.rlim_max;
 
-        if soft >= required {
+        if soft >= wanted {
             return Ok(());
         }
 
         if hard >= required || hard == libc::RLIM_INFINITY {
-            // Raise soft limit to required (or hard if hard is finite and smaller)
+            // Raise the soft limit to `wanted`, or to the hard limit when
+            // that is finite and smaller.
             let new_soft = if hard == libc::RLIM_INFINITY {
-                required
+                wanted
             } else {
-                std::cmp::min(required, hard)
+                std::cmp::min(wanted, hard)
             };
             rlim.rlim_cur = new_soft;
             let ret = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &rlim) };
@@ -2646,7 +2649,9 @@ fn ensure_nofile_limit(
 ///   and the closed TLS connections a close drain holds, are only in each
 ///   worker's fixed file table, so they count once; each worker keeps a
 ///   process descriptor for each UDP socket and each open file, so the extra
-///   slots count per worker.
+///   slots count per worker, and opens at most `MAX_TEMP_FDS` temporary
+///   descriptors at once for system calls on a connection's socket
+///   (`backend/portable/uring.rs`), counted per worker too.
 #[cfg_attr(target_os = "hermit", allow(dead_code))]
 fn nofile_requirement(config: &crate::config::Config, num_workers: usize) -> u64 {
     let workers = num_workers as u64;
@@ -2671,6 +2676,8 @@ fn nofile_requirement(config: &crate::config::Config, num_workers: usize) -> u64
     } else {
         extra_slots * workers
     };
+    #[cfg(uring_engine_only)]
+    let extra_slots = extra_slots + crate::backend::portable::uring::MAX_TEMP_FDS as u64 * workers;
     required_nofile(conn_fds, extra_slots, num_workers)
 }
 
@@ -4718,7 +4725,11 @@ mod nofile_tests {
         let registered = (config.max_connections + config.extra_fixed_file_slots()) as u64;
         assert_eq!(registered, 16080);
         assert!(required >= registered, "required {required} < {registered}");
+        #[cfg(not(uring_engine_only))]
         assert_eq!(required, 16080 + 8 + 64);
+        // The worker's temporary descriptors.
+        #[cfg(uring_engine_only)]
+        assert_eq!(required, 16080 + 8 + 8 + 64);
     }
 
     #[test]
@@ -4731,8 +4742,9 @@ mod nofile_tests {
         #[cfg(uring_engine_only)]
         assert_eq!(
             required,
-            100 + 4 * 5 + 4 * 8 + 64,
-            "connections in each table, UDP sockets and files per worker"
+            100 + 4 * 5 + 4 * 8 + 4 * 8 + 64,
+            "connections in each table; UDP sockets, files and the temporary \
+             descriptors per worker"
         );
         #[cfg(not(any(has_io_uring, uring_engine_only)))]
         assert_eq!(required, 4 * (100 + 5) + 4 * 8 + 64, "real fds per worker");
@@ -4767,10 +4779,10 @@ mod nofile_tests {
         {
             assert_eq!(
                 small,
-                100 + 100 + 2 * 3 + 2 * 8 + 64,
+                100 + 100 + 2 * 3 + 2 * 8 + 2 * 8 + 64,
                 "cap = max_connections"
             );
-            assert_eq!(large, 1000 + 256 + 2 * 3 + 2 * 8 + 64, "cap = 256");
+            assert_eq!(large, 1000 + 256 + 2 * 3 + 2 * 8 + 2 * 8 + 64, "cap = 256");
         }
         #[cfg(not(any(has_io_uring, uring_engine_only)))]
         {
@@ -4793,7 +4805,7 @@ mod nofile_tests {
         #[cfg(has_io_uring)]
         assert_eq!(required, 100 + 3 + 5 + 2 * 8 + 64);
         #[cfg(uring_engine_only)]
-        assert_eq!(required, 100 + 2 * (3 + 5) + 2 * 8 + 64);
+        assert_eq!(required, 100 + 2 * (3 + 5) + 2 * 8 + 2 * 8 + 64);
         #[cfg(not(any(has_io_uring, uring_engine_only)))]
         assert_eq!(required, 2 * (100 + 3 + 5) + 2 * 8 + 64);
     }
