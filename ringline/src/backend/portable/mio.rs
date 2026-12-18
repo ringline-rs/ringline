@@ -341,6 +341,8 @@ pub(crate) struct MioBackend {
     waker: Arc<mio::Waker>,
     /// Set by [`MioWaker::wake`]; see there.
     woken: Arc<AtomicBool>,
+    /// A `wait` cleared `woken`; read and cleared by `take_woken`.
+    notified: bool,
     limits: Limits,
     slots: Vec<Slot>,
     free: Vec<u32>,
@@ -1412,6 +1414,7 @@ impl CompletionBackend for MioBackend {
             events: Events::with_capacity(1024),
             waker,
             woken: Arc::new(AtomicBool::new(false)),
+            notified: false,
             limits: *limits,
             slots: Vec::new(),
             free: Vec::new(),
@@ -1699,6 +1702,7 @@ impl CompletionBackend for MioBackend {
         // `MioWaker`), so the flag decides. This is the last step before
         // the poll: nothing between here and `poll_events` registers.
         let woken = self.woken.swap(false, Ordering::AcqRel);
+        self.notified |= woken;
         let timeout = if self.ready.is_empty() && !woken {
             self.bound_by_backstop(timeout)
         } else {
@@ -1709,7 +1713,7 @@ impl CompletionBackend for MioBackend {
         // returns, which satisfies `Wake`; the acquire makes the waker's
         // earlier writes visible to the caller. A wake after this swap leaves
         // the flag set for the next wait.
-        self.woken.swap(false, Ordering::AcqRel);
+        self.notified |= self.woken.swap(false, Ordering::AcqRel);
         self.run_send_backstop();
         self.advance_dirty();
         self.collect(out);
@@ -1724,6 +1728,10 @@ impl CompletionBackend for MioBackend {
         self.advance_dirty();
         self.collect(out);
         Ok(())
+    }
+
+    fn take_woken(&mut self) -> bool {
+        std::mem::take(&mut self.notified)
     }
 
     fn waker(&self) -> MioWaker {
@@ -3160,6 +3168,22 @@ pub(super) mod tests {
         finish(b, &mut out);
         drop(watch);
         drop(peer);
+    }
+
+    /// `take_woken` reports a wake once, after the `wait` that saw it, and
+    /// nothing for a `wait` that only timed out.
+    #[test]
+    fn take_woken_reports_a_wake_once() {
+        let mut out = Vec::new();
+        let mut b = MioBackend::setup(&limits()).unwrap();
+        b.wait(&mut out, Some(Duration::from_millis(1))).unwrap();
+        assert!(!b.take_woken(), "a wait that timed out is not a wake");
+        let w = b.waker();
+        std::thread::spawn(move || w.wake()).join().unwrap();
+        b.wait(&mut out, Some(Duration::from_secs(5))).unwrap();
+        assert!(b.take_woken(), "the wake was not reported");
+        assert!(!b.take_woken(), "one wake is reported once");
+        finish(b, &mut out);
     }
 
     /// A waker used after its worker thread has drained and dropped the

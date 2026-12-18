@@ -383,6 +383,11 @@ pub(crate) struct UringBackend {
     /// `IORING_RECVSEND_POLL_FIRST`. Read by `Driver::arm_recv` for
     /// `metrics::recv_direct::POLL_FIRST`.
     last_recv_poll_first: bool,
+    /// What this backend has added to `metrics::RING_PUSH_RETRIES_PENDING`
+    /// (`publish_push_retries`).
+    published_push_retries: i64,
+    /// Set when the wake read completes, cleared by `take_woken`.
+    woken: bool,
     drained: bool,
 }
 
@@ -476,6 +481,8 @@ impl UringBackend {
             backstop: Vec::new(),
             backstop_at: None,
             last_recv_poll_first: false,
+            published_push_retries: 0,
+            woken: false,
             drained: false,
         };
         b.arm_wake();
@@ -1184,9 +1191,41 @@ impl UringBackend {
         t
     }
 
+    /// What the ring refused and this backend still owes: the operations in
+    /// the overflow queue, and one for a submit the kernel refused with SQEs
+    /// left queued (`Ring::submit_refused`). The io_uring driver counts its
+    /// retry lists the same way (`Driver::push_retries_pending`).
+    fn push_retries_pending(&self) -> usize {
+        self.overflow.len() + usize::from(self.ring.submit_refused())
+    }
+
+    /// Publish `push_retries_pending` to
+    /// `metrics::RING_PUSH_RETRIES_PENDING` as a change to this backend's
+    /// share.
+    fn publish_push_retries(&mut self) {
+        let pending = self.push_retries_pending() as i64;
+        let delta = pending - self.published_push_retries;
+        if delta != 0 {
+            crate::metrics::RING_PUSH_RETRIES_PENDING.add(delta);
+            self.published_push_retries = pending;
+        }
+    }
+
+    /// Withdraw this backend's share of `metrics::RING_PUSH_RETRIES_PENDING`
+    /// at worker exit.
+    fn unpublish_push_retries(&mut self) {
+        if self.published_push_retries != 0 {
+            crate::metrics::RING_PUSH_RETRIES_PENDING.sub(self.published_push_retries);
+            self.published_push_retries = 0;
+        }
+    }
+
     fn reap(&mut self) {
         let mut cqes = std::mem::take(&mut self.cqes);
         self.ring.reap(&mut cqes);
+        if !cqes.is_empty() {
+            crate::metrics::RING.add(crate::metrics::ring::CQE_PROCESSED, cqes.len() as u64);
+        }
         for &(ud, res, flags) in &cqes {
             self.on_cqe(ud, res, flags);
         }
@@ -1200,6 +1239,7 @@ impl UringBackend {
             TAG_WAKE => {
                 self.kernel_sqes -= 1;
                 self.wake_armed = false;
+                self.woken = true;
                 self.arm_wake();
                 return;
             }
@@ -1209,6 +1249,7 @@ impl UringBackend {
             }
             TAG_MAIN | TAG_ROOM => {}
             _ => {
+                crate::metrics::RING.increment(crate::metrics::ring::CQE_UNKNOWN_TAG);
                 debug_assert!(false, "unknown completion tag {tag}");
                 return;
             }
@@ -1362,6 +1403,9 @@ impl UringBackend {
                     } else if res == -libc::EINTR {
                         self.start_send(index);
                     } else {
+                        if res == -libc::EAGAIN {
+                            crate::metrics::POOL.increment(crate::metrics::pool::SEND_EAGAIN);
+                        }
                         self.stop_for_room(index);
                     }
                 } else if res == 0 {
@@ -2365,7 +2409,13 @@ impl CompletionBackend for UringBackend {
         let r = if !self.ready.is_empty() {
             self.ring.submit_and_get_events()
         } else {
-            match self.bound(timeout) {
+            let bound = self.bound(timeout);
+            if !self.overflow.is_empty() && bound.is_some_and(|t| !t.is_zero()) {
+                // A wait bounded by the overflow queue's retry, as the io_uring
+                // driver counts a wait set by its push-retry backoff.
+                crate::metrics::RING.increment(crate::metrics::ring::PUSH_RETRY_WAITS);
+            }
+            match bound {
                 Some(t) if t.is_zero() => self.ring.submit_and_get_events(),
                 Some(t) => self.ring.submit_and_wait_timeout(1, t),
                 None => self.ring.submit_and_wait(1),
@@ -2373,6 +2423,7 @@ impl CompletionBackend for UringBackend {
         };
         self.reap();
         self.run_backstop();
+        self.publish_push_retries();
         self.collect(out);
         r
     }
@@ -2383,6 +2434,7 @@ impl CompletionBackend for UringBackend {
         let r = self.ring.submit_and_get_events();
         self.reap();
         self.run_backstop();
+        self.publish_push_retries();
         self.collect(out);
         r
     }
@@ -2390,7 +2442,13 @@ impl CompletionBackend for UringBackend {
     fn flush(&mut self) -> io::Result<()> {
         debug_assert!(!self.drained, "flush after drain (contract 8)");
         self.flush_overflow();
-        self.ring.flush()
+        let r = self.ring.flush();
+        self.publish_push_retries();
+        r
+    }
+
+    fn take_woken(&mut self) -> bool {
+        std::mem::take(&mut self.woken)
     }
 
     fn waker(&self) -> UringWaker {
@@ -2406,6 +2464,7 @@ impl CompletionBackend for UringBackend {
     /// descriptors close when the backend drops.
     fn drain(&mut self, out: &mut Vec<Completion>, deadline: Instant) -> io::Result<usize> {
         self.drained = true;
+        self.unpublish_push_retries();
         let mut zc_deferred = Vec::new();
         for slot in 0..self.slots.len() {
             // A reset `Close` still waiting for its ring operations is
@@ -2578,6 +2637,7 @@ impl Drop for UringBackend {
     /// immediately.
     fn drop(&mut self) {
         self.drained = true;
+        self.unpublish_push_retries();
         self.reap();
         if self.kernel_sqes > 0 {
             std::mem::forget(std::mem::replace(&mut self.wake_buf, Box::new(0)));
@@ -2754,6 +2814,158 @@ mod tests {
         assert_eq!(out.len(), N, "{out:?}");
         assert!(out.iter().all(|c| c.result == 1), "{out:?}");
         assert!(b.overflow.is_empty());
+    }
+
+    /// Completions reaped from the ring count in `ring::CQE_PROCESSED`, and
+    /// an unknown tag in `ring::CQE_UNKNOWN_TAG`, as on the io_uring driver.
+    /// A wake read is reported once by `take_woken`.
+    #[test]
+    fn completions_and_wakes_are_counted() {
+        use crate::backend::completion_backend::Wake;
+        use crate::backend::completion_backend::contract::Harness;
+        use crate::metrics::{RING, ring};
+        let mut h = LoopbackHarness::with_setup(UringBackend::setup);
+        let mut b = h.setup();
+        let (fd, mut peer) = h.stream(&mut b);
+        let before = RING.value(ring::CQE_PROCESSED).unwrap_or(0);
+        let mut buf = [0u8; 8];
+        // SAFETY: `buf` outlives the receive, which completes below.
+        unsafe {
+            b.submit(
+                Op::Recv {
+                    fd,
+                    buf: buf.as_mut_ptr(),
+                    len: 8,
+                },
+                7,
+            )
+        }
+        .expect("submit");
+        h.peer_write(&mut b, &mut peer, b"x");
+        let mut out = Vec::new();
+        assert_eq!(wait_final(&mut b, 7, &mut out).result, 1);
+        assert!(
+            RING.value(ring::CQE_PROCESSED).unwrap_or(0) > before,
+            "the receive's completion was not counted"
+        );
+
+        let _ = b.take_woken();
+        b.waker().wake();
+        let end = Instant::now() + Duration::from_secs(5);
+        while !b.woken && Instant::now() < end {
+            b.wait(&mut out, Some(Duration::from_millis(10)))
+                .expect("wait");
+        }
+        assert!(b.take_woken(), "the wake was not reported");
+        assert!(!b.take_woken(), "one wake is reported once");
+
+        let unknown = RING.value(ring::CQE_UNKNOWN_TAG).unwrap_or(0);
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            b.on_cqe(encode(0x7f, 0, 0), 0, 0)
+        }));
+        assert_eq!(r.is_err(), cfg!(debug_assertions));
+        assert!(
+            RING.value(ring::CQE_UNKNOWN_TAG).unwrap_or(0) > unknown,
+            "the unknown tag was not counted"
+        );
+    }
+
+    /// A stream send the kernel refuses with `-EAGAIN` counts in
+    /// `pool::SEND_EAGAIN`, as on the io_uring driver.
+    #[test]
+    fn a_send_refused_with_eagain_counts_send_eagain() {
+        use crate::backend::completion_backend::contract::Harness;
+        use crate::metrics::{POOL, pool};
+        let mut h = LoopbackHarness::with_setup(UringBackend::setup);
+        let mut b = h.setup();
+        let (fd, _peer) = h.stream(&mut b);
+        let raw = b.raw_fd(fd).expect("raw descriptor");
+        // Fill the socket until it takes nothing more; the peer never reads.
+        let chunk = vec![0u8; 65536];
+        loop {
+            // SAFETY: `chunk` outlives the call.
+            let n =
+                unsafe { libc::send(raw, chunk.as_ptr().cast(), chunk.len(), libc::MSG_DONTWAIT) };
+            if n < 0 {
+                assert_eq!(errno(), libc::EAGAIN);
+                break;
+            }
+        }
+        let data = vec![1u8; 4096];
+        let before = POOL.value(pool::SEND_EAGAIN).unwrap_or(0);
+        // SAFETY: `data` outlives the send: the drain below ends it.
+        unsafe {
+            b.submit(
+                Op::Send {
+                    fd,
+                    buf: data.as_ptr(),
+                    len: data.len() as u32,
+                },
+                9,
+            )
+        }
+        .expect("submit");
+        let mut out = Vec::new();
+        let end = Instant::now() + Duration::from_secs(5);
+        while POOL.value(pool::SEND_EAGAIN).unwrap_or(0) == before && Instant::now() < end {
+            b.wait(&mut out, Some(Duration::from_millis(10)))
+                .expect("wait");
+        }
+        assert!(
+            POOL.value(pool::SEND_EAGAIN).unwrap_or(0) > before,
+            "the refused send was not counted"
+        );
+        b.drain(&mut out, Instant::now() + Duration::from_secs(5))
+            .expect("drain");
+    }
+
+    /// Operations waiting in the overflow queue are published in
+    /// `RING_PUSH_RETRIES_PENDING`, a wait they bound counts in
+    /// `ring::PUSH_RETRY_WAITS`, and the share returns to zero once they are
+    /// pushed.
+    #[test]
+    fn refused_pushes_are_published_and_count_their_waits() {
+        use crate::backend::completion_backend::contract::Harness;
+        use crate::metrics::{RING, RING_PUSH_RETRIES_PENDING, ring};
+        const N: usize = 4;
+        let mut h = LoopbackHarness::with_setup(UringBackend::setup);
+        let mut b = h.setup();
+        let mut bufs = [[0u8; 8]; N];
+        let (fds, mut peers): (Vec<_>, Vec<_>) = (0..N).map(|_| h.stream(&mut b)).unzip();
+        b.ring.force_push_failures(1 << 20);
+        for (i, (buf, &fd)) in bufs.iter_mut().zip(&fds).enumerate() {
+            let op = Op::Recv {
+                fd,
+                buf: buf.as_mut_ptr(),
+                len: 8,
+            };
+            // SAFETY: `bufs` outlives the backend's use of it: every receive
+            // completes below.
+            unsafe { b.submit(op, i as u64) }.expect("submit");
+        }
+        assert_eq!(b.overflow.len(), N);
+        let waits = RING.value(ring::PUSH_RETRY_WAITS).unwrap_or(0);
+        let mut out = Vec::new();
+        b.wait(&mut out, Some(Duration::from_millis(50)))
+            .expect("wait");
+        assert_eq!(b.published_push_retries, N as i64);
+        assert!(RING_PUSH_RETRIES_PENDING.value() >= N as i64);
+        assert!(
+            RING.value(ring::PUSH_RETRY_WAITS).unwrap_or(0) > waits,
+            "the wait the overflow queue bounded was not counted"
+        );
+
+        b.ring.force_push_failures(0);
+        for p in &mut peers {
+            h.peer_write(&mut b, p, b"x");
+        }
+        let end = Instant::now() + Duration::from_secs(10);
+        while out.len() < N && Instant::now() < end {
+            b.wait(&mut out, Some(Duration::from_millis(100)))
+                .expect("wait");
+        }
+        assert_eq!(out.len(), N, "{out:?}");
+        assert_eq!(b.published_push_retries, 0);
     }
 
     fn wait_final(b: &mut UringBackend, ud: u64, out: &mut Vec<Completion>) -> Completion {

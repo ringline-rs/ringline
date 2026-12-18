@@ -9,6 +9,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- `ConfigBuilder::loop_diag(true)` logs on mio (the portable driver,
+  including the `ringline_uring_backend` build) as well as on io_uring: each
+  worker logs a `[ringline diag]` line with `iters`, `dead`,
+  `completions_avg` and `tasks_avg`, and the same `[ringline stall]` line,
+  at `info` when it exits. Before, it logged nothing on mio.
+
+- The `ringline/send_admission` samples (`SAMPLES`, `USED_SUM`,
+  `WAITERS_SUM`, `SAMPLES_WAITING`) are taken on mio once a millisecond, as
+  on io_uring. Before, they stayed at zero on mio.
+
+- In the opt-in portable-driver build on io_uring
+  (`RUSTFLAGS="--cfg ringline_uring_backend"` on Linux 6.8+), the worker
+  counts `ringline/ring` `op=cqe_processed` (every completion reaped from
+  the ring), `op=cqe_unknown_tag`, `op=push_retry_waits` (waits bounded
+  because operations were waiting for room in the submission queue),
+  `ringline/pool` `op=send_eagain`, and publishes the operations waiting for
+  room in `ringline/ring/push_retries_pending`. Before, they stayed at zero
+  in that build. `op=close_submit_failures`, `op=recv_arm_failures` and
+  `op=shutdown_stale` stay at zero there: that build queues a push the ring
+  refuses and pushes it again, and calls `shutdown(2)` directly.
+  `ringline/cqe_by_tag` stays at zero too: that build has no operation tags.
+
 - `Capability::IoUringWorkers`: `ringline::supports(Capability::IoUringWorkers)`
   is true when the workers' I/O goes through io_uring on Linux, that is on
   the io_uring backend and in the opt-in portable-driver build on io_uring
@@ -893,6 +915,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   atomic refcount operations per GET reply. No mio run has measured it.
 
 ### Changed
+
+- On mio (the portable driver, including the `ringline_uring_backend`
+  build), `AsyncEventHandler::on_notify` runs in the loop iteration after
+  the worker is woken (`WakeHandle::wake`, a service-pool response, or a
+  `Waker` woken on another thread), as on io_uring, and not on every loop
+  iteration. A handler that used `on_notify` as a per-iteration callback on
+  mio should use `on_tick`. On the Ringkern build it still runs on every
+  iteration, since that backend's wait does not report a wake.
 
 - The crypto provider of `TlsConfig::builder()` and
   `TlsClientConfig::builder()` (ringline-tls-config, re-exported as

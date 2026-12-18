@@ -1161,8 +1161,11 @@ impl ConfigBuilder {
     /// Each worker logs a `[ringline diag]` line (iteration mix: dead
     /// iterations, CQEs and tasks per iteration) and a `[ringline stall]` line
     /// (wait/work stall buckets). Recording the stall buckets costs ~4 clock
-    /// reads per iteration, so this is off by default. io_uring backend only;
-    /// the mio backend logs nothing.
+    /// reads per iteration, so this is off by default. On mio the
+    /// `[ringline diag]` line reports `completions_avg` and `tasks_avg` (the
+    /// loop waits once and polls its tasks once per iteration) in place of
+    /// io_uring's `cqes_1st_avg`, `cqes_2nd_avg`, `tasks_1st_avg` and
+    /// `tasks_fp_avg`; the `[ringline stall]` line is the same.
     pub fn loop_diag(mut self, enable: bool) -> Self {
         self.config.loop_diag = enable;
         self

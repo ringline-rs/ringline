@@ -46,6 +46,78 @@ pub(crate) struct AsyncEventLoop<A: AsyncEventHandler> {
     /// The longest a wait lasts (`ConfigBuilder::tick_timeout_us`), so that
     /// `on_tick` runs at least that often; `None` for no tick.
     tick: Option<Duration>,
+    /// `ConfigBuilder::loop_diag`.
+    loop_diag: bool,
+    /// Completions the last `wait_for_io` handled, for `LoopDiag`.
+    wait_completions: usize,
+}
+
+/// Per-worker event-loop diagnostics (`ConfigBuilder::loop_diag`), logged at
+/// `info` when the worker exits: the iteration mix and the wait and work
+/// stall buckets, as the io_uring driver logs them.
+#[derive(Default)]
+struct LoopDiag {
+    iters: u64,
+    /// Iterations whose task pass found no task ready.
+    dead_iters: u64,
+    /// Completions the waits returned.
+    completions: u64,
+    /// Tasks ready at each iteration's task pass.
+    tasks: u64,
+    /// Waits of at least 1, 5 and 10 ms.
+    wait_ge: [u64; 3],
+    wait_max_ns: u64,
+    /// Iterations whose work, everything but the wait, took at least 1, 5
+    /// and 10 ms.
+    work_ge: [u64; 3],
+    work_max_ns: u64,
+}
+
+impl LoopDiag {
+    fn record(&mut self, wait_ns: u64, work_ns: u64, completions: usize, tasks: usize) {
+        const BUCKETS_NS: [u64; 3] = [1_000_000, 5_000_000, 10_000_000];
+        self.iters += 1;
+        if tasks == 0 {
+            self.dead_iters += 1;
+        }
+        self.completions += completions as u64;
+        self.tasks += tasks as u64;
+        for (i, &b) in BUCKETS_NS.iter().enumerate() {
+            self.wait_ge[i] += u64::from(wait_ns >= b);
+            self.work_ge[i] += u64::from(work_ns >= b);
+        }
+        self.wait_max_ns = self.wait_max_ns.max(wait_ns);
+        self.work_max_ns = self.work_max_ns.max(work_ns);
+    }
+
+    /// The `[ringline diag]` and `[ringline stall]` lines.
+    fn lines(&self) -> [String; 2] {
+        let iters = self.iters.max(1) as f64;
+        let dead_pct = 100.0 * self.dead_iters as f64 / iters;
+        [
+            format!(
+                "[ringline diag] iters={} dead={} ({dead_pct:.1}%) \
+                 completions_avg={:.2} tasks_avg={:.2}",
+                self.iters,
+                self.dead_iters,
+                self.completions as f64 / iters,
+                self.tasks as f64 / iters,
+            ),
+            format!(
+                "[ringline stall] \
+                 wait_ge_1ms={} wait_ge_5ms={} wait_ge_10ms={} wait_max={:.1}ms | \
+                 work_ge_1ms={} work_ge_5ms={} work_ge_10ms={} work_max={:.1}ms",
+                self.wait_ge[0],
+                self.wait_ge[1],
+                self.wait_ge[2],
+                self.wait_max_ns as f64 / 1_000_000.0,
+                self.work_ge[0],
+                self.work_ge[1],
+                self.work_ge[2],
+                self.work_max_ns as f64 / 1_000_000.0,
+            ),
+        ]
+    }
 }
 
 impl<A: AsyncEventHandler> AsyncEventLoop<A> {
@@ -247,6 +319,8 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             completions: Vec::with_capacity(1024),
             tick: (config.tick_timeout_us > 0)
                 .then(|| Duration::from_micros(config.tick_timeout_us)),
+            loop_diag: config.loop_diag,
+            wait_completions: 0,
         })
     }
 
@@ -303,7 +377,14 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             self.executor.ready_queue.push_back(idx | STANDALONE_BIT);
         }
 
+        // Event-loop diagnostics are opt-in (`ConfigBuilder::loop_diag`):
+        // they cost clock reads around the wait.
+        let mut diag = self.loop_diag.then(LoopDiag::default);
+        // The next `metrics::send_admission` sample, once a millisecond.
+        let mut admission_sample_at = Instant::now();
+
         loop {
+            let iter_start = diag.as_ref().map(|_| Instant::now());
             // 1. Fire expired timers, close TLS connections whose handshake
             // deadline has passed, and arm the UDP receives that are due.
             self.fire_deadlines();
@@ -325,9 +406,16 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             // the events of the driver's own sources, and handle them. The
             // sends the completions settled are delivered before step 6
             // polls the tasks that await them.
+            let wait_start = diag.as_ref().map(|_| Instant::now());
             self.wait_for_io(timeout)?;
+            let wait_ns = wait_start.map_or(0, |t| t.elapsed().as_nanos() as u64);
             self.arm_deferred_recvs();
             self.deliver_settled_sends();
+            let now = Instant::now();
+            if now >= admission_sample_at {
+                admission_sample_at = now + Duration::from_millis(1);
+                self.sample_send_admission();
+            }
 
             // 5. Drain cross-thread channels unconditionally: a wake ends the
             //    backend's wait without a completion, so nothing says which
@@ -337,6 +425,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
 
             // 6. Collect wakeups and poll ready tasks.
             self.executor.collect_wakeups();
+            let tasks = self.executor.ready_queue.len();
             self.poll_ready_tasks();
             // Release what futures dropped outside the executor left behind:
             // timer slots, spawns, pidfd waits, connects, blocking and resolve
@@ -427,13 +516,39 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             // queue and polls with a zero timeout.
             self.wake_capacity_if_released();
 
+            if let (Some(diag), Some(start)) = (diag.as_mut(), iter_start) {
+                let work_ns = (start.elapsed().as_nanos() as u64).saturating_sub(wait_ns);
+                diag.record(wait_ns, work_ns, self.wait_completions, tasks);
+            }
+
             // 9. Check shutdown.
             if self.driver.shutdown_local || self.driver.shutdown_flag.load(Ordering::Relaxed) {
+                if let Some(diag) = &diag {
+                    for line in diag.lines() {
+                        log::info!("{line}");
+                    }
+                }
                 self.send_queued_at_exit();
                 self.driver.drain_disk_io_at_exit();
                 self.driver.count_out_open_connections();
                 return Ok(());
             }
+        }
+    }
+
+    /// One `metrics::send_admission` sample: the send pool's slots in use
+    /// and the connections waiting in the admission FIFO, as the io_uring
+    /// driver takes it.
+    fn sample_send_admission(&self) {
+        use crate::metrics::{SEND_ADMISSION, send_admission as m};
+        let pool = &self.driver.send_copy_pool;
+        let used = pool.slot_count().saturating_sub(pool.free_count());
+        let waiters = self.executor.send_waiters();
+        SEND_ADMISSION.increment(m::SAMPLES);
+        SEND_ADMISSION.add(m::USED_SUM, used as u64);
+        SEND_ADMISSION.add(m::WAITERS_SUM, waiters as u64);
+        if waiters > 0 {
+            SEND_ADMISSION.increment(m::SAMPLES_WAITING);
         }
     }
 
@@ -574,6 +689,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         // The receives completed below are one batch: they share one
         // arrival time, read by the first.
         self.driver.recv_batch.begin();
+        self.wait_completions = completions.len();
         #[cfg(uring_engine_only)]
         if !self.driver.udp_sockets.is_empty() {
             self.driver.udp_batch_recv_at = Instant::now();
@@ -922,10 +1038,13 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         }
         self.send_released_fsyncs(released);
 
-        // on_notify (synchronous). Set the executor's driver_state
-        // thread-local so user code that calls `ringline::spawn()` /
-        // wakers / `with_state` works from inside the handler.
-        {
+        // on_notify (synchronous), when a wait since the last call saw the
+        // worker's wake (`CompletionBackend::take_woken`), as the io_uring
+        // driver calls it when its wake fd fires. Set the executor's
+        // driver_state thread-local so user code that calls
+        // `ringline::spawn()` / wakers / `with_state` works from inside the
+        // handler.
+        if self.driver.backend.take_woken() {
             let handler = &mut self.handler;
             let driver_ptr = &mut self.driver as *mut Driver;
             let executor_ptr = &mut self.executor as *mut crate::runtime::Executor;

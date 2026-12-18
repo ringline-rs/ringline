@@ -936,6 +936,17 @@ pub(crate) trait CompletionBackend: Sized {
     /// A handle that ends this worker's current or next `wait`.
     fn waker(&self) -> Self::Waker;
 
+    /// Whether a [`Wake`] has been observed since the last call, and clear
+    /// it. The portable driver calls `AsyncEventHandler::on_notify` only when
+    /// this holds, as the io_uring driver calls it only after its wake fd
+    /// fires. A wake made while the worker runs may be observed by the next
+    /// `wait` instead. A backend that cannot tell a wake from any other
+    /// return of `wait` (`RingkernBackend`) keeps the default, `true`, so
+    /// `on_notify` runs on every loop iteration there.
+    fn take_woken(&mut self) -> bool {
+        true
+    }
+
     /// Worker exit: cancel everything in flight and append completions to
     /// `out` until none is outstanding or `deadline` passes. Returns the
     /// number still outstanding, whose memory the driver must leak
