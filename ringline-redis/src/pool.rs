@@ -331,6 +331,11 @@ impl Pool {
     /// the peer's FIN arrives stays open until they are read (see
     /// `ringline::connect`), so it is handed out, and the next read returns
     /// those bytes first.
+    /// Under mio's poll selector (Hermit without `ringkern-backend`), the
+    /// runtime sees a close that arrives behind unread TLS bytes only when a
+    /// read reaches it. A server's close_notify is such bytes, so a TLS
+    /// connection the server closed cleanly while it sat idle is handed out,
+    /// and the first command on it fails.
     ///
     /// The reconnect runs inside `client()`: the call waits for the connect
     /// (and AUTH, when a password is set), bounded per slot by
