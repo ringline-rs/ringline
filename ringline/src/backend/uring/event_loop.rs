@@ -4252,6 +4252,15 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         {
             self.executor.wake_task(task);
         }
+        // A forward into this connection parked on its source, which may get
+        // nothing more from its peer, polls again and fails with `EPIPE`
+        // once the slot is released.
+        if let Some((source, source_generation)) =
+            self.driver.forward_feeder[conn_index as usize].take()
+            && self.driver.connections.generation(source) == source_generation
+        {
+            self.executor.wake_recv(source);
+        }
 
         let was_established = self
             .driver
@@ -21320,6 +21329,57 @@ mod tests {
                 "{read:?}: another forward may start"
             );
         }
+    }
+
+    /// A forward parked on its quiet source ends when its sink closes
+    /// without its write half shut first (a receive error with nothing
+    /// unread): the Close's completion wakes it, and it fails with `EPIPE`.
+    /// Without the wake it stays parked until the source receives something.
+    #[test]
+    fn a_forward_parked_on_its_source_fails_when_its_sink_closes() {
+        let mut el = make_test_loop();
+        let source = accept_connection(&mut el);
+        let sink = accept_connection(&mut el);
+        let sink_generation = el.driver.connections.generation(sink);
+        let source_ctx = ConnCtx::new(source, el.driver.connections.generation(source));
+        let seen: ForwardSeen = std::rc::Rc::new(std::cell::Cell::new(None));
+        let record = seen.clone();
+        run_task(&mut el, async move {
+            let result = source_ctx.forward_to(sink, sink_generation, 1 << 20).await;
+            record.set(Some(result.map_err(|e| e.error().raw_os_error())));
+        });
+        assert_eq!(seen.get(), None, "the forward parks on its source");
+
+        assert!(!el.driver.arm_direct_recv_or_close(sink, None));
+        let recv_ud = UserData(el.driver.ring.last_pushed.unwrap().user_data);
+        assert_eq!(recv_ud.tag(), Some(OpTag::RecvDirect));
+        el.test_dispatch_cqe(recv_ud.raw(), -libc::ECONNRESET, 0);
+        assert!(
+            el.driver.connections.get(sink).unwrap().close_requested(),
+            "precondition: the sink closes"
+        );
+        el.poll_ready_tasks();
+        assert_eq!(
+            seen.get(),
+            None,
+            "precondition: nothing woke the forward yet"
+        );
+        el.test_dispatch_cqe(
+            UserData::encode(OpTag::Close, sink, sink_generation).raw(),
+            0,
+            0,
+        );
+        el.poll_ready_tasks();
+
+        assert_eq!(
+            seen.get(),
+            Some(Err(Some(libc::EPIPE))),
+            "the forward fails"
+        );
+        assert!(
+            !el.driver.connections.get(source).unwrap().direct_forwarding,
+            "another forward may start"
+        );
     }
 
     /// A send error after the peer's end, on a connection holding bytes no

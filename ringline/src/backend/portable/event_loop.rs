@@ -5002,6 +5002,41 @@ mod tests {
         }
     }
 
+    /// A `forward_to_conn` task parked on its quiet source is woken when a
+    /// failed send shuts its sink's write half without closing the sink
+    /// (the sink holds bytes its task has not read), and resolves with
+    /// `EPIPE`. Without the wake it stays parked until the source receives
+    /// something.
+    #[test]
+    fn a_forward_task_parked_on_its_source_ends_when_its_sink_s_send_fails() {
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (source, _client) = attach_conn(&mut el.driver);
+        let (sink, _sink_client) = attach_conn(&mut el.driver);
+        let sink_generation = el.driver.connections.generation(sink);
+        let source_ctx = ConnCtx::new(source, el.driver.connections.generation(source));
+        let seen: std::rc::Rc<std::cell::Cell<Option<Result<usize, Option<i32>>>>> =
+            Default::default();
+        let record = seen.clone();
+        let task: crate::runtime::task::BoxFuture = Box::pin(async move {
+            let result = source_ctx.forward_to(sink, sink_generation, 1 << 20).await;
+            record.set(Some(result.map_err(|e| e.error().raw_os_error())));
+        });
+        let idx = el.executor.standalone_slab.spawn(task).expect("free slot");
+        el.executor.ready_queue.push_back(idx | STANDALONE_BIT);
+        el.poll_ready_tasks();
+        assert_eq!(seen.get(), None, "the forward parks on its source");
+        assert_eq!(el.driver.forward_feeder[sink as usize], Some(source));
+
+        assert!(el.driver.accumulators.append(sink, b"unread"));
+        el.fail_connection_on_send_error(sink, io::Error::from_raw_os_error(libc::ECONNRESET));
+        el.executor.collect_wakeups();
+        el.poll_ready_tasks();
+
+        assert!(!cs_closing(&el, sink), "precondition: the sink stays open");
+        assert_eq!(seen.get(), Some(Err(Some(libc::EPIPE))), "the forward ends");
+    }
+
     /// A failed send that shuts the write half fails a bounded send waiting
     /// for send-pool capacity on the connection with `BrokenPipe`, as
     /// `SendHalf::shutdown_write` does, whatever state the read half is in.
