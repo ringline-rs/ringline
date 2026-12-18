@@ -93,7 +93,7 @@ pub static CONNECTIONS_ACTIVE: Gauge = Gauge::new();
 /// The portable driver on io_uring (`ringline_uring_backend`) counts every
 /// operation waiting in its backend's overflow queue for room in the
 /// submission queue, and one for a submit the kernel refused; it is
-/// published after each wait.
+/// published after each wait, poll and flush of the backend.
 #[metric(
     name = "ringline/ring/push_retries_pending",
     description = "Submissions the ring refused, waiting to be retried"
@@ -255,9 +255,11 @@ pub mod ring {
     /// when its next push succeeds. The worker
     /// blocks until a completion or the retry is due; the wait starts at
     /// 50 µs and doubles up to 10 ms. The portable driver on io_uring
-    /// (`ringline_uring_backend`) counts a wait that its backend's overflow
-    /// queue bounded to 1 ms because operations were still waiting for room
-    /// in the submission queue.
+    /// (`ringline_uring_backend`) counts each blocking wait that starts while
+    /// operations are still waiting in its backend's overflow queue for room
+    /// in the submission queue; such a wait lasts at most 1 ms. A submit the
+    /// kernel refused, with the overflow queue empty, counts in
+    /// `ringline/ring/push_retries_pending` but not here.
     pub const PUSH_RETRY_WAITS: usize = 9;
     /// io_uring: sends built as `SEND_ZC` or `SENDMSG_ZC` from a registered
     /// buffer (`ConfigBuilder::fixed_buffer_sends`), counted when built. A send that

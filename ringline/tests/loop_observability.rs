@@ -30,7 +30,8 @@ impl log::Log for Capture {
 
 static CAPTURE: Capture = Capture;
 static SLEPT: AtomicBool = AtomicBool::new(false);
-/// Serializes `run`, which shares `SLEPT`, when the tests share a process.
+/// Serializes the tests when they share a process: `run` shares `SLEPT`,
+/// and a concurrent run would take the samples the other test counts.
 static RUN: Mutex<()> = Mutex::new(());
 
 /// Sleeps for about 20 ms over 20 iterations, then reports.
@@ -57,7 +58,6 @@ impl AsyncEventHandler for Sleeper {
 
 /// Run one worker until its `on_start` task has slept, then shut it down.
 fn run(loop_diag: bool) {
-    let _run = RUN.lock().unwrap_or_else(|e| e.into_inner());
     SLEPT.store(false, Ordering::Release);
     let config = ConfigBuilder::new()
         .workers(1)
@@ -87,6 +87,7 @@ fn run(loop_diag: bool) {
 /// `[ringline stall]` lines when it exits.
 #[test]
 fn loop_diag_logs_at_worker_exit() {
+    let _run = RUN.lock().unwrap_or_else(|e| e.into_inner());
     log::set_logger(&CAPTURE).expect("set the logger");
     log::set_max_level(log::LevelFilter::Info);
     run(true);
@@ -102,6 +103,7 @@ fn loop_diag_logs_at_worker_exit() {
 /// A worker that runs for 20 ms takes `send_admission` samples.
 #[test]
 fn send_admission_is_sampled() {
+    let _run = RUN.lock().unwrap_or_else(|e| e.into_inner());
     let before = SEND_ADMISSION.value(send_admission::SAMPLES).unwrap_or(0);
     run(false);
     let after = SEND_ADMISSION.value(send_admission::SAMPLES).unwrap_or(0);

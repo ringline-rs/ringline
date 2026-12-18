@@ -3,6 +3,9 @@
 //! few times, and a `WakeHandle::wake` from another thread calls it again.
 
 #![allow(clippy::manual_async_fn)]
+// The Ringkern backend's wait does not report a wake, so `on_notify` runs on
+// every iteration there.
+#![cfg(not(all(target_os = "hermit", feature = "ringkern-backend")))]
 
 use std::future::Future;
 use std::pin::Pin;

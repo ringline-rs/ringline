@@ -1212,8 +1212,9 @@ impl UringBackend {
     }
 
     /// Withdraw this backend's share of `metrics::RING_PUSH_RETRIES_PENDING`
-    /// at worker exit.
-    fn unpublish_push_retries(&mut self) {
+    /// at worker exit: from `drain`, `Drop`, and the event loop's
+    /// `close_ring` when the loop is leaked.
+    pub(crate) fn unpublish_push_retries(&mut self) {
         if self.published_push_retries != 0 {
             crate::metrics::RING_PUSH_RETRIES_PENDING.sub(self.published_push_retries);
             self.published_push_retries = 0;
@@ -2891,7 +2892,10 @@ mod tests {
                 break;
             }
         }
-        let data = vec![1u8; 4096];
+        // Larger than anything the full socket can take before the peer
+        // reads: a send that takes part of it waits for room, and the
+        // backstop sends the rest again within a second, into a full socket.
+        let data = vec![1u8; 1 << 20];
         let before = POOL.value(pool::SEND_EAGAIN).unwrap_or(0);
         // SAFETY: `data` outlives the send: the drain below ends it.
         unsafe {

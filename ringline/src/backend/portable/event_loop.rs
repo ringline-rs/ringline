@@ -50,11 +50,16 @@ pub(crate) struct AsyncEventLoop<A: AsyncEventHandler> {
     loop_diag: bool,
     /// Completions the last `wait_for_io` handled, for `LoopDiag`.
     wait_completions: usize,
+    /// Nanoseconds the last `wait_for_io` spent in the backend's `wait`,
+    /// measured only with `loop_diag`.
+    wait_ns: u64,
 }
 
 /// Per-worker event-loop diagnostics (`ConfigBuilder::loop_diag`), logged at
 /// `info` when the worker exits: the iteration mix and the wait and work
-/// stall buckets, as the io_uring driver logs them.
+/// stall buckets, as the io_uring driver logs them. The wait is the
+/// backend's `wait` call; on `MioBackend` that includes the receive and send
+/// system calls it makes for ready descriptors.
 #[derive(Default)]
 struct LoopDiag {
     iters: u64,
@@ -208,6 +213,10 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         let _ = self.driver.backend.poll(&mut done);
         #[cfg(uring_engine_only)]
         self.driver.discard_fs_meta_completions(&done);
+        // The backend neither drains nor drops: withdraw its share of
+        // `RING_PUSH_RETRIES_PENDING` here, as `drain` and `Drop` would.
+        #[cfg(uring_engine_only)]
+        self.driver.backend.unpublish_push_retries();
         self.executor.wakes.deregister();
         // A pool's threads exit when the last reference to it goes; the
         // blocking, resolver and spawner pools are shared by the workers. A
@@ -321,6 +330,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 .then(|| Duration::from_micros(config.tick_timeout_us)),
             loop_diag: config.loop_diag,
             wait_completions: 0,
+            wait_ns: 0,
         })
     }
 
@@ -406,9 +416,8 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             // the events of the driver's own sources, and handle them. The
             // sends the completions settled are delivered before step 6
             // polls the tasks that await them.
-            let wait_start = diag.as_ref().map(|_| Instant::now());
             self.wait_for_io(timeout)?;
-            let wait_ns = wait_start.map_or(0, |t| t.elapsed().as_nanos() as u64);
+            let wait_ns = self.wait_ns;
             self.arm_deferred_recvs();
             self.deliver_settled_sends();
             let now = Instant::now();
@@ -666,7 +675,10 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         let mut submitted = std::mem::take(&mut self.driver.sends_submitted);
         let mut completions = std::mem::take(&mut self.completions);
         completions.clear();
-        if let Err(e) = self.driver.backend.wait(&mut completions, timeout) {
+        let wait_start = self.loop_diag.then(Instant::now);
+        let waited = self.driver.backend.wait(&mut completions, timeout);
+        self.wait_ns = wait_start.map_or(0, |t| t.elapsed().as_nanos() as u64);
+        if let Err(e) = waited {
             #[cfg(uring_engine_only)]
             self.driver.discard_fs_meta_completions(&completions);
             completions.clear();

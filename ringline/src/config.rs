@@ -1165,7 +1165,10 @@ impl ConfigBuilder {
     /// `[ringline diag]` line reports `completions_avg` and `tasks_avg` (the
     /// loop waits once and polls its tasks once per iteration) in place of
     /// io_uring's `cqes_1st_avg`, `cqes_2nd_avg`, `tasks_1st_avg` and
-    /// `tasks_fp_avg`; the `[ringline stall]` line is the same.
+    /// `tasks_fp_avg`. The `[ringline stall]` line has the same fields; on
+    /// mio its wait is the backend's wait call, which on `MioBackend` includes
+    /// the receive and send system calls it makes for ready descriptors,
+    /// where io_uring's is the `io_uring_enter` call.
     pub fn loop_diag(mut self, enable: bool) -> Self {
         self.config.loop_diag = enable;
         self
