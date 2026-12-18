@@ -116,7 +116,7 @@ impl AsyncEventHandler for Sender {
             let mut first_byte = 0;
             let n = conn
                 .with_data(|d| {
-                    first_byte = d[0];
+                    first_byte = d.first().copied().unwrap_or(0);
                     ParseResult::Consumed(d.len())
                 })
                 .await;
@@ -149,10 +149,15 @@ impl AsyncEventHandler for Sender {
             let admitted = waiting.await.expect("admitted once the peer reads");
             let after = admission_counts();
             *ADMISSION.lock().unwrap() = Some(std::array::from_fn(|i| after[i] - before[i]));
-            conn.send(TAIL).expect("nothing waits now");
+            // The waiting send can be admitted when only two queued sends have
+            // returned their slots, which leaves none free for a plain send.
+            // Once all four have completed, two slots are free. The plain send
+            // is made before `admitted` is awaited, so that the waiting send's
+            // bytes can still be queued ahead of it.
             for send in queued {
                 send.await.expect("sent");
             }
+            conn.send(TAIL).expect("nothing waits now");
             admitted.await.expect("sent");
             conn.close();
         }
