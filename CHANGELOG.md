@@ -894,6 +894,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- In the opt-in portable-driver build on io_uring
+  (`RUSTFLAGS="--cfg ringline_uring_backend"`), a TCP or Unix-domain
+  connection no longer holds a process file descriptor: the worker keeps the
+  socket only in its ring's fixed file table, as the io_uring backend does.
+  Launch now requires an `RLIMIT_NOFILE` of `max_connections` once, plus
+  `close_drain_cap` once when TLS is configured, instead of each per worker;
+  UDP sockets and open files still count per worker. With the defaults
+  (16,000 connections, 64 fs files) four workers need 16,352 rather than
+  64,352. A connection the fixed file table has no room for is refused, and
+  an accepted one is closed. Socket options, `shutdown(SHUT_WR)`, the reset
+  of an abort and the hangup check go through the ring on these
+  connections.
+
 - The crypto provider of `TlsConfig::builder()` and
   `TlsClientConfig::builder()` (ringline-tls-config, re-exported as
   `ringline::tls_config`) is aws-lc-rs instead of *ring*, on every target
