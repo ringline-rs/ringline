@@ -1366,7 +1366,11 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         // the sink refuses them, it settles with that refusal and the bytes
         // stay in the accumulator.
         if self.driver.forward_conn[conn_index as usize].is_some() {
-            if self.driver.forward_take_accumulated(conn_index).is_none() {
+            if self
+                .driver
+                .forward_take_accumulated(&mut self.executor, conn_index)
+                .is_none()
+            {
                 self.driver.finish_forward_at_close(conn_index);
             }
             self.executor.wake_recv(conn_index);
@@ -1445,7 +1449,10 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             // plaintext, decrypted before the hold, or a plaintext source's
             // last receive. They go first.
             if self.driver.forward_conn[source as usize].is_some()
-                && self.driver.forward_take_accumulated(source).is_some()
+                && self
+                    .driver
+                    .forward_take_accumulated(&mut self.executor, source)
+                    .is_some()
             {
                 self.executor.wake_recv(source);
             }
@@ -1709,7 +1716,8 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 // A TLS source forwards from the accumulator, which is where
                 // the engine just wrote the plaintext.
                 if self.driver.forward_conn[idx].is_some() {
-                    self.driver.forward_take_accumulated(conn_index);
+                    self.driver
+                        .forward_take_accumulated(&mut self.executor, conn_index);
                 }
             }
             crate::tls::TlsRecvResult::Error(err) => {
@@ -2126,7 +2134,11 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 // sink's send queue, and the next receive is armed now, or
                 // held while the sink is at `forward_hold_cap`.
                 if self.driver.forward_conn[idx].is_some() {
-                    if self.driver.forward_take_accumulated(conn_index).is_some() {
+                    if self
+                        .driver
+                        .forward_take_accumulated(&mut self.executor, conn_index)
+                        .is_some()
+                    {
                         self.executor.wake_recv(conn_index);
                     }
                     if self.driver.forward_conn[idx].is_some() {
@@ -4639,6 +4651,27 @@ mod tests {
         }
     }
 
+    /// Poll a `forward_to_conn` future, running the loop between polls so
+    /// the sends it queued complete, until it resolves.
+    fn poll_forward_to_end(
+        el: &mut AsyncEventLoop<NoopHandler>,
+        fut: &mut crate::backend::portable::conn_io::ForwardFuture<'_>,
+    ) -> Result<usize, crate::error::ForwardError> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        loop {
+            if let std::task::Poll::Ready(r) =
+                in_poll(el, || std::pin::Pin::new(&mut *fut).poll(&mut cx))
+            {
+                return r;
+            }
+            assert!(Instant::now() < deadline, "the forward never resolved");
+            el.wait_for_io(Some(Duration::from_millis(10)))
+                .expect("wait_for_io");
+            el.deliver_settled_sends();
+        }
+    }
+
     /// Write `data` from the client and receive it on backend connection
     /// `conn_index` in a batch whose time is `time`. The socket must hold
     /// no unread bytes before the write.
@@ -4889,15 +4922,21 @@ mod tests {
                 sink_index: sink,
                 sink_generation: el.driver.connections.generation(sink),
                 len: 1 << 30,
-                forwarded: 0,
+                taken: 0,
             });
         el.driver.forward_feeder[sink as usize] = Some(source);
         let chunk = vec![0u8; 1 << 16];
-        assert!(el.driver.forward_push(source, &chunk).is_ok());
+        assert!(
+            el.driver
+                .forward_push(&mut el.executor, source, bytes::Bytes::from(chunk.clone()))
+                .is_ok()
+        );
 
         assert!(el.driver.abort(sink));
         assert!(
-            el.driver.forward_push(source, &chunk).is_err(),
+            el.driver
+                .forward_push(&mut el.executor, source, bytes::Bytes::from(chunk.clone()))
+                .is_err(),
             "a forward into an aborted sink is refused"
         );
         // Queued directly, past the `closing_refusal` an aborted connection's
@@ -4912,8 +4951,7 @@ mod tests {
         );
         assert!(matches!(
             &el.driver.forward_done[source as usize],
-            Some((_, crate::backend::portable::driver::ForwardDone::Settled(Err(e)))) if e.error().raw_os_error() == Some(libc::EPIPE)
-                && e.forwarded() == chunk.len()
+            Some((_, crate::backend::portable::driver::ForwardDone::Settled(Err(e)), _)) if e.raw_os_error() == Some(libc::EPIPE)
         ));
     }
 
@@ -4932,7 +4970,7 @@ mod tests {
                 sink_index: sink,
                 sink_generation: el.driver.connections.generation(sink),
                 len: 1 << 30,
-                forwarded: 3,
+                taken: 0,
             });
         el.driver.forward_feeder[sink as usize] = Some(source);
         el.executor.fail_recv(
@@ -4946,7 +4984,8 @@ mod tests {
             el.driver.forward_done[source as usize],
             Some((
                 _,
-                crate::backend::portable::driver::ForwardDone::SourceClosed(3)
+                crate::backend::portable::driver::ForwardDone::SourceClosed,
+                _
             ))
         ));
         assert_eq!(
@@ -4998,10 +5037,10 @@ mod tests {
 
         // F2's source is torn down too; F2 gets its own count, which F1
         // (polled already) cannot have taken.
-        el.driver.forward_conn[source as usize]
+        el.driver.forward_sends[source as usize]
             .as_mut()
             .unwrap()
-            .forwarded = 7;
+            .completed = 7;
         assert!(el.driver.abort(source));
         el.drain_pending_closes();
         let r = in_poll(&mut el, || f2.as_mut().poll(&mut cx));
@@ -5022,10 +5061,10 @@ mod tests {
         let mut f1 = Box::pin(in_poll(&mut el, || {
             ctx1.forward_to(sink, sink_gen, 1 << 30)
         }));
-        el.driver.forward_conn[source as usize]
+        el.driver.forward_sends[source as usize]
             .as_mut()
             .unwrap()
-            .forwarded = 5;
+            .completed = 5;
         assert!(el.driver.abort(source));
         el.drain_pending_closes();
 
@@ -5086,10 +5125,10 @@ mod tests {
         let mut f2 = Box::pin(in_poll(&mut el, || {
             ctx2.forward_to(sink, sink_gen, 1 << 30)
         }));
-        el.driver.forward_conn[source as usize]
+        el.driver.forward_sends[source as usize]
             .as_mut()
             .unwrap()
-            .forwarded = 7;
+            .completed = 7;
         assert!(el.driver.abort(source));
         el.drain_pending_closes();
         assert!(el.driver.forward_done[source as usize].is_some());
@@ -5116,11 +5155,15 @@ mod tests {
                 sink_index: sink,
                 sink_generation: el.driver.connections.generation(sink),
                 len: 1 << 30,
-                forwarded: 0,
+                taken: 0,
             });
         el.driver.forward_feeder[sink as usize] = Some(source);
         let chunk = vec![0u8; 64];
-        assert!(el.driver.forward_push(source, &chunk).is_ok());
+        assert!(
+            el.driver
+                .forward_push(&mut el.executor, source, bytes::Bytes::from(chunk.clone()))
+                .is_ok()
+        );
 
         el.fail_connection_on_send_error(sink, io::Error::from_raw_os_error(libc::ECONNRESET));
         assert!(
@@ -5135,17 +5178,18 @@ mod tests {
             "precondition: the failed write shut the sink's write half"
         );
         assert!(
-            el.driver.forward_push(source, &chunk).is_err(),
+            el.driver
+                .forward_push(&mut el.executor, source, bytes::Bytes::from(chunk.clone()))
+                .is_err(),
             "a forward into a sink whose write failed is refused"
         );
         assert!(
             matches!(
                 &el.driver.forward_done[source as usize],
-                Some((_, crate::backend::portable::driver::ForwardDone::Settled(Err(e))))
-                    if e.error().raw_os_error() == Some(libc::EPIPE)
-                        && e.forwarded() == chunk.len()
+                Some((_, crate::backend::portable::driver::ForwardDone::Settled(Err(e)), _))
+                    if e.raw_os_error() == Some(libc::EPIPE)
             ),
-            "the forward settles with EPIPE and the count it pushed"
+            "the forward settles with EPIPE"
         );
     }
 
@@ -5174,7 +5218,7 @@ mod tests {
                     sink_index: sink,
                     sink_generation: el.driver.connections.generation(sink),
                     len: 1 << 30,
-                    forwarded: 0,
+                    taken: 0,
                 });
             el.driver.forward_feeder[sink as usize] = Some(source);
 
@@ -5187,14 +5231,88 @@ mod tests {
             assert!(
                 matches!(
                     &el.driver.forward_done[source as usize],
-                    Some((_, crate::backend::portable::driver::ForwardDone::Settled(Err(e))))
-                        if e.error().raw_os_error() == Some(libc::EPIPE)
+                    Some((_, crate::backend::portable::driver::ForwardDone::Settled(Err(e)), _))
+                        if e.raw_os_error() == Some(libc::EPIPE)
                 ),
                 "{sink_read:?}: the forward settles with EPIPE"
             );
             assert!(el.driver.forward_conn[source as usize].is_none());
             assert_eq!(el.driver.forward_feeder[sink as usize], None);
         }
+    }
+
+    /// A sink whose write fails mid-forward resolves the forward with the
+    /// bytes whose sends completed and with the write's own error, as on
+    /// io_uring: not the bytes it queued, and not `EPIPE`. The second chunk
+    /// was queued on the sink and never written.
+    #[test]
+    fn a_forward_into_a_failing_sink_counts_completed_sends_and_takes_the_sends_error() {
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (source, _src_client) = attach_backend_conn(&mut el.driver);
+        let (sink, _sink_client) = attach_backend_conn(&mut el.driver);
+        let src_gen = el.driver.connections.generation(source);
+        let sink_gen = el.driver.connections.generation(sink);
+        let mut fut = in_poll(&mut el, || {
+            ConnCtx::new(source, src_gen).forward_to(sink, sink_gen, 1 << 20)
+        });
+
+        assert!(el.driver.accumulators.append(source, &[1u8; 100]));
+        assert!(
+            el.driver
+                .forward_take_accumulated(&mut el.executor, source)
+                .is_none()
+        );
+        pump_until(&mut el, |el| !el.driver.sends_outstanding(sink as usize));
+        el.deliver_settled_sends();
+
+        assert!(el.driver.accumulators.append(source, &[2u8; 50]));
+        assert!(
+            el.driver
+                .forward_take_accumulated(&mut el.executor, source)
+                .is_none()
+        );
+        assert!(
+            el.driver.sends_outstanding(sink as usize),
+            "precondition: the second chunk is queued on the sink"
+        );
+        el.fail_connection_on_send_error(sink, io::Error::from_raw_os_error(libc::ECONNRESET));
+
+        match poll_forward_to_end(&mut el, &mut fut) {
+            Err(e) => {
+                assert_eq!(e.forwarded(), 100, "only the first chunk's send completed");
+                assert_eq!(
+                    e.error().raw_os_error(),
+                    Some(libc::ECONNRESET),
+                    "the sink's own error, not EPIPE"
+                );
+            }
+            other => panic!("expected Err(ECONNRESET) after 100 bytes, got {other:?}"),
+        }
+    }
+
+    /// A forward that took its whole length resolves only once the sink's
+    /// send of the last chunk completes, with the bytes sent.
+    #[test]
+    fn a_forward_resolves_once_its_last_send_completes() {
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (source, _src_client) = attach_backend_conn(&mut el.driver);
+        let (sink, mut sink_client) = attach_backend_conn(&mut el.driver);
+        let src_gen = el.driver.connections.generation(source);
+        let sink_gen = el.driver.connections.generation(sink);
+        assert!(el.driver.accumulators.append(source, b"hello world"));
+        let mut fut = in_poll(&mut el, || {
+            ConnCtx::new(source, src_gen).forward_to(sink, sink_gen, 5)
+        });
+        assert_eq!(el.driver.accumulators.data(source), b" world");
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let r = in_poll(&mut el, || std::pin::Pin::new(&mut fut).poll(&mut cx));
+        assert!(r.is_pending(), "resolved before its send completed: {r:?}");
+        assert_eq!(poll_forward_to_end(&mut el, &mut fut).expect("forward"), 5);
+        let mut got = [0u8; 5];
+        sink_client.read_exact(&mut got).expect("sink peer read");
+        assert_eq!(&got, b"hello");
     }
 
     /// What a forward resolved with: the count, or the error's errno.
@@ -5392,7 +5510,7 @@ mod tests {
                 sink_index: sink,
                 sink_generation: el.driver.connections.generation(sink),
                 len: 1 << 20,
-                forwarded: 0,
+                taken: 0,
             });
         // A read in the loop's batch, before the tasks ran.
         el.driver
@@ -5822,7 +5940,7 @@ mod tests {
                 sink_index: sink,
                 sink_generation: el.driver.connections.generation(sink),
                 len: 1 << 20,
-                forwarded: 0,
+                taken: 0,
             });
         el.driver.forward_feeder[sink as usize] = Some(source);
         for _ in 0..el.driver.forward_hold_cap {
@@ -9329,7 +9447,7 @@ mod tests {
                 sink_index: sink,
                 sink_generation: el.driver.connections.generation(sink),
                 len: 1 << 20,
-                forwarded: 0,
+                taken: 0,
             });
         el.driver.forward_feeder[sink as usize] = Some(source);
         client.write_all(b"ping").expect("client write");
@@ -9347,7 +9465,7 @@ mod tests {
         assert!(
             matches!(
                 el.driver.forward_done[source as usize],
-                Some((g, crate::backend::portable::driver::ForwardDone::SourceClosed(4)))
+                Some((g, crate::backend::portable::driver::ForwardDone::SourceClosed, _))
                     if g == generation
             ),
             "the forward settles with the drained bytes counted"
@@ -9439,7 +9557,7 @@ mod tests {
                     sink_index: sink,
                     sink_generation: el.driver.connections.generation(sink),
                     len: 1 << 20,
-                    forwarded: 0,
+                    taken: 0,
                 });
             el.driver.forward_feeder[sink as usize] = Some(source);
 
@@ -10064,7 +10182,6 @@ mod tests {
     /// parking with no receive armed.
     #[test]
     fn a_forward_after_a_plaintext_recv_error_with_buffered_bytes_settles_with_the_error() {
-        use std::task::{Context, Poll, Waker};
         let config = test_config();
         let (mut el, _wake) = test_loop(&config);
         let (source, _src_client) = attach_backend_conn(&mut el.driver);
@@ -10078,15 +10195,12 @@ mod tests {
         let mut fut = in_poll(&mut el, || {
             ConnCtx::new(source, src_gen).forward_to(sink, sink_gen, 100)
         });
-        let waker = Waker::noop();
-        let mut cx = Context::from_waker(waker);
-        let polled = in_poll(&mut el, || std::pin::Pin::new(&mut fut).poll(&mut cx));
-        match polled {
-            Poll::Ready(Err(e)) => {
+        match poll_forward_to_end(&mut el, &mut fut) {
+            Err(e) => {
                 assert_eq!(e.forwarded(), 5);
                 assert_eq!(e.error().raw_os_error(), Some(libc::ECONNRESET));
             }
-            other => panic!("expected Ready(Err(ECONNRESET)) after 5 bytes, got {other:?}"),
+            other => panic!("expected Err(ECONNRESET) after 5 bytes, got {other:?}"),
         }
     }
 
@@ -10944,6 +11058,77 @@ mod tests {
             assert_eq!(forward_a_put_back_remainder(5000, false), (false, false));
         }
 
+        /// `forward_to_conn` of a chunk at or above `send_zc_threshold`
+        /// detaches it from the source's accumulator and queues it on the
+        /// sink as a zero-copy send that holds the received allocation, so
+        /// the bytes are not copied; the forward resolves with the count once
+        /// the send completes, and the peer reads the bytes.
+        #[test]
+        fn a_forward_to_conn_at_the_threshold_is_sent_zero_copy() {
+            let mut el = zc_loop();
+            let len = el.driver.send_zc_threshold as usize * 2;
+            let (source, _src_client) = attach_backend_conn(&mut el.driver);
+            let (sink, mut sink_client) = attach_backend_conn(&mut el.driver);
+            let src_gen = el.driver.connections.generation(source);
+            let sink_gen = el.driver.connections.generation(sink);
+            let (received, freed) = drop_flagged_bytes(len);
+            el.driver.accumulators.put_back(source, received);
+            let mut fut = in_poll(&mut el, || {
+                ConnCtx::new(source, src_gen).forward_to(sink, sink_gen, len)
+            });
+            assert!(el.driver.accumulators.data(source).is_empty());
+            let entry = el.driver.queued_sends[sink as usize]
+                .back()
+                .expect("a send queued on the sink");
+            assert!(
+                matches!(
+                    entry.extra,
+                    Some(crate::backend::portable::driver::SendExtra::ZeroCopy { total, .. })
+                        if total == len
+                ),
+                "the chunk is queued as a zero-copy send"
+            );
+            assert!(entry.data.is_empty(), "no copy of the chunk is queued");
+            assert!(
+                !freed.load(Ordering::SeqCst),
+                "the send holds the received allocation"
+            );
+            assert_eq!(
+                poll_forward_to_end(&mut el, &mut fut).expect("forward"),
+                len
+            );
+            let mut got = vec![0u8; len];
+            sink_client.read_exact(&mut got).expect("sink peer read");
+            assert!(got.iter().all(|&b| b == 9));
+        }
+
+        /// Control: below `send_zc_threshold` the chunk is copied into the
+        /// queued send, and the received allocation is released.
+        #[test]
+        fn a_forward_to_conn_below_the_threshold_is_copied() {
+            let mut el = zc_loop();
+            let len = el.driver.send_zc_threshold as usize - 1;
+            let (source, _src_client) = attach_backend_conn(&mut el.driver);
+            let (sink, _sink_client) = attach_backend_conn(&mut el.driver);
+            let src_gen = el.driver.connections.generation(source);
+            let sink_gen = el.driver.connections.generation(sink);
+            let (received, freed) = drop_flagged_bytes(len);
+            el.driver.accumulators.put_back(source, received);
+            let mut fut = in_poll(&mut el, || {
+                ConnCtx::new(source, src_gen).forward_to(sink, sink_gen, len)
+            });
+            let entry = el.driver.queued_sends[sink as usize]
+                .back()
+                .expect("a send queued on the sink");
+            assert!(entry.extra.is_none());
+            assert_eq!(entry.data.len(), len);
+            assert!(freed.load(Ordering::SeqCst));
+            assert_eq!(
+                poll_forward_to_end(&mut el, &mut fut).expect("forward"),
+                len
+            );
+        }
+
         /// A closure that forwards the whole accumulator, then closes or
         /// aborts the connection, then reports consuming what it forwarded.
         /// The forwarded count survives the close, so the delivery path
@@ -11233,7 +11418,7 @@ mod tests {
                     sink_index: sink,
                     sink_generation: el.driver.connections.generation(sink),
                     len: 4,
-                    forwarded: 0,
+                    taken: 0,
                 });
             el.driver.forward_feeder[sink as usize] = Some(source);
             assert!(el.driver.arm_recv(source, None).is_none());

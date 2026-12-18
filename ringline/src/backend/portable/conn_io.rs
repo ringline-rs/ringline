@@ -10,7 +10,7 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use super::driver::{Driver, ForwardDone, RecvArm};
+use super::driver::{Driver, ForwardDone, ForwardSends, MioForwardState, RecvArm};
 use crate::driver_ops::{DriverIo, DriverOps as _};
 use crate::error::ForwardError;
 use crate::handler::ConnId;
@@ -69,22 +69,33 @@ impl ConnCtx {
             {
                 return Err(e);
             }
-            driver.forward_conn[src] = Some(crate::backend::portable::driver::MioForwardState {
+            driver.forward_conn[src] = Some(MioForwardState::new(
                 sink_index,
                 sink_generation,
-                len: len as u64,
-                forwarded: 0,
-            });
+                len as u64,
+            ));
             driver.forward_feeder[sink_index as usize] = Some(source);
+            // Sends left by an earlier forward whose future was leaked
+            // unpolled, or by an earlier occupant of the slot, are nobody's.
+            let task = CURRENT_TASK_ID.with(|c| c.get());
+            if let Some(old) = driver.forward_sends[src].replace(ForwardSends::new(
+                generation,
+                task,
+                sink_index,
+                sink_generation,
+            )) {
+                old.cancel(executor);
+            }
             // A result left under this generation (its future was leaked
             // unpolled) is not this forward's. One under another generation
             // is left for that occupant's future, which `poll` matches by
             // generation.
             if driver.forward_done[src]
                 .as_ref()
-                .is_some_and(|(g, _)| *g == generation)
+                .is_some_and(|(g, _, _)| *g == generation)
+                && let Some((_, _, Some(sends))) = driver.forward_done[src].take()
             {
-                driver.forward_done[src] = None;
+                sends.cancel(executor);
             }
 
             // Bytes the connection already received but the handler never
@@ -93,7 +104,7 @@ impl ConnCtx {
             // also settles a forward that is satisfied on the spot (`len == 0`,
             // or the accumulator already covered it), which must not park for a
             // read that is never coming.
-            driver.forward_take_accumulated(source);
+            driver.forward_take_accumulated(executor, source);
             // If the source's read half has already finished (peer FIN or a
             // receive error behind buffered bytes), settle the forward now
             // instead of parking with no receive armed.
@@ -424,9 +435,14 @@ fn park_forward_waiter(executor: &mut Executor, conn_index: u32) {
 
 /// Future returned by [`RecvHalf::forward_to_conn`](crate::RecvHalf::forward_to_conn).
 ///
-/// Parks on the source's recv waiter slot; the event loop resolves it by writing
-/// into `Driver::forward_done` and calling `wake_recv`. Borrows the source and
-/// sink halves for its lifetime.
+/// The event loop takes the source's bytes and queues them on the sink as
+/// awaited sends whose ids the future's task owns (`Driver::forward_sends`).
+/// The future parks on the source's recv waiter slot while the forward runs;
+/// the event loop records how it ended in `Driver::forward_done` and calls
+/// `wake_recv`, and each send's completion wakes the task. It resolves once
+/// the forward has ended and its sends have settled, with the bytes whose
+/// sends completed, or as soon as one of its sends fails, with that send's
+/// error. Borrows the source and sink halves for its lifetime.
 ///
 /// `!Send`: its connection index names a slot in its worker's table.
 ///
@@ -458,23 +474,64 @@ impl Future for ForwardFuture<'_> {
         }
         with_state(|driver, executor| {
             let idx = me.conn_index as usize;
-            // The terminal result wins over a stale-handle check: the loop
-            // records it before teardown releases the slot.
-            // A result recorded under another generation belongs to another
-            // occupant of the slot and is left alone.
-            if driver.forward_done[idx]
+            let task = CURRENT_TASK_ID.with(|c| c.get());
+            let done_here = driver.forward_done[idx]
                 .as_ref()
-                .is_some_and(|(g, _)| *g == me.generation)
-            {
-                match driver.forward_done[idx].take().map(|(_, d)| d) {
-                    Some(ForwardDone::Settled(res)) => {
-                        return Poll::Ready(res.map(|n| n as usize));
+                .is_some_and(|(g, _, _)| *g == me.generation);
+            // Collect the sends that settled: the settled forward's, recorded
+            // with its result, or the running one's. A record under another
+            // generation belongs to another occupant of the slot.
+            let sends = if done_here {
+                driver.forward_done[idx]
+                    .as_mut()
+                    .and_then(|(_, _, s)| s.as_mut())
+            } else {
+                driver.forward_sends[idx]
+                    .as_mut()
+                    .filter(|s| s.generation == me.generation)
+            };
+            let mut completed = 0;
+            let mut sends_pending = false;
+            let mut failed = None;
+            if let Some(sends) = sends {
+                let sink_generation_now = driver.connections.generation(sends.sink_index);
+                sends.collect(executor, sink_generation_now, task);
+                completed = sends.completed as usize;
+                sends_pending = !sends.pending.is_empty();
+                failed = sends.failed.take();
+            }
+            // A send on the sink failed: the forward ends with its error,
+            // whatever else ended it, and takes no more bytes. Sends still
+            // queued behind it go out or fail without it.
+            if let Some(e) = failed {
+                let sends = if done_here {
+                    driver.forward_done[idx].take().and_then(|(_, _, s)| s)
+                } else {
+                    driver.end_forward(me.conn_index);
+                    driver.forward_sends[idx].take()
+                };
+                if let Some(sends) = sends {
+                    sends.cancel(executor);
+                }
+                return Poll::Ready(Err(ForwardError::new(completed, e)));
+            }
+            // The terminal result wins over a stale-handle check: the loop
+            // records it before teardown releases the slot. It is taken once
+            // the forward's sends have settled.
+            if done_here {
+                if sends_pending {
+                    return pending(cx);
+                }
+                match driver.forward_done[idx].take().map(|(_, d, _)| d) {
+                    Some(ForwardDone::Settled(Ok(()))) => return Poll::Ready(Ok(completed)),
+                    Some(ForwardDone::Settled(Err(e))) => {
+                        return Poll::Ready(Err(ForwardError::new(completed, e)));
                     }
-                    Some(ForwardDone::SourceClosed(n)) => {
+                    Some(ForwardDone::SourceClosed) => {
                         return Poll::Ready(
                             match executor.take_recv_error(me.conn_index, me.generation) {
-                                Some(e) => Err(ForwardError::new(n as usize, e)),
-                                None => Ok(n as usize),
+                                Some(e) => Err(ForwardError::new(completed, e)),
+                                None => Ok(completed),
                             },
                         );
                     }
@@ -503,27 +560,38 @@ impl Future for ForwardFuture<'_> {
 impl Drop for ForwardFuture<'_> {
     /// Cancel a forward that is dropped before it resolves.
     ///
-    /// This matters more here than on io_uring, where writes only happen while
-    /// the future is being polled. On mio the event loop relays autonomously
-    /// once the forward is installed, so a `select!` or `timeout` that drops
-    /// the future would otherwise leave bytes flowing to the sink with nobody
-    /// waiting for the result. Whatever was already queued on the sink stays
-    /// queued — it is on its way and cannot be recalled — but no further bytes
-    /// are taken from the source.
+    /// The event loop relays autonomously once the forward is installed, so
+    /// a `select!` or `timeout` that drops the future would otherwise leave
+    /// bytes flowing to the sink with nobody waiting for the result.
+    /// Whatever was already queued on the sink stays queued — it is on its
+    /// way and cannot be recalled — but no further bytes are taken from the
+    /// source, and the queued sends' results are discarded.
     fn drop(&mut self) {
         // A refused future installed nothing, and a forward running on this
         // source belongs to another future.
         if !self.installed {
             return;
         }
-        let _ = try_with_state(|driver, _executor| {
+        let _ = try_with_state(|driver, executor| {
             let idx = self.conn_index as usize;
+            if driver.forward_sends[idx]
+                .as_ref()
+                .is_some_and(|s| s.generation == self.generation)
+                && let Some(sends) = driver.forward_sends[idx].take()
+            {
+                sends.cancel(executor);
+            }
+            if driver.forward_done[idx]
+                .as_ref()
+                .is_some_and(|(g, _, _)| *g == self.generation)
+                && let Some((_, _, Some(sends))) = driver.forward_done[idx].take()
+            {
+                sends.cancel(executor);
+            }
             if driver.connections.generation(self.conn_index) != self.generation {
                 return;
             }
-            if let Some(st) = driver.forward_conn[idx].take() {
-                driver.forward_feeder[st.sink_index as usize] = None;
-            }
+            driver.end_forward(self.conn_index);
             driver.forward_done[idx] = None;
         });
     }
@@ -1016,7 +1084,7 @@ fn sock_opt_op(
 /// copied into a send-pool slot. The memory is a plain heap allocation, not
 /// a registered region.
 #[cfg(uring_engine_only)]
-struct AccumulatorGuard(bytes::Bytes);
+pub(super) struct AccumulatorGuard(pub(super) bytes::Bytes);
 
 #[cfg(uring_engine_only)]
 impl crate::guard::SendGuard for AccumulatorGuard {

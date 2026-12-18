@@ -657,21 +657,23 @@ impl PendingSend {
     }
 }
 
-/// How a forward ended, as the event loop records it for the future.
+/// How a forward ended, as the event loop records it for the future. The
+/// count is the forward's completed sends (`ForwardSends::completed`), which
+/// the future reads once every send it queued has settled.
 pub(crate) enum ForwardDone {
-    /// The result: the count, or the error with the count.
-    Settled(Result<u64, crate::error::ForwardError>),
-    /// The source was torn down after forwarding this many bytes. The
-    /// future resolves `Err` if the source recorded a receive error for its
-    /// generation, and `Ok` otherwise.
-    SourceClosed(u64),
+    /// The forward takes no more bytes: `Ok` when it took `len` or the
+    /// source's read half ended cleanly, or the error that ended it.
+    Settled(Result<(), io::Error>),
+    /// The source was torn down. The future resolves `Err` if the source
+    /// recorded a receive error for its generation, and `Ok` otherwise.
+    SourceClosed,
 }
 
-/// An in-flight `forward_to_conn` on the mio backend, indexed by source.
+/// An in-flight `forward_to_conn` on the portable driver, indexed by source.
 ///
-/// The bytes are copied into a queued send on the sink as they are read, so
-/// all that survives between reads is where they are going and how many are
-/// left.
+/// Each chunk the source receives goes to the sink as an awaited send
+/// ([`ForwardSends`]), so all that survives between reads is where the bytes
+/// are going and how many are left.
 pub(crate) struct MioForwardState {
     pub(crate) sink_index: u32,
     /// Sink generation at the start. Slots recycle; a forward that kept
@@ -679,8 +681,108 @@ pub(crate) struct MioForwardState {
     pub(crate) sink_generation: u32,
     /// Bytes the caller asked to forward.
     pub(crate) len: u64,
-    /// Bytes queued on the sink so far.
-    pub(crate) forwarded: u64,
+    /// Bytes taken from the source and queued on the sink so far.
+    pub(crate) taken: u64,
+}
+
+impl MioForwardState {
+    /// A forward of `len` bytes into `sink_index` that has taken nothing yet.
+    pub(crate) fn new(sink_index: u32, sink_generation: u32, len: u64) -> Self {
+        Self {
+            sink_index,
+            sink_generation,
+            len,
+            taken: 0,
+        }
+    }
+}
+
+/// The sends a `forward_to_conn` queued on its sink, indexed by source.
+///
+/// Every chunk is an awaited send whose id the forward's task owns, so a
+/// completion wakes the task, and the future counts the bytes whose sends
+/// completed, as the io_uring driver's forward does. It outlives
+/// [`MioForwardState`]: a forward that took its last chunk waits here for
+/// that chunk's send before it resolves.
+pub(crate) struct ForwardSends {
+    /// The source's generation when the forward started.
+    pub(crate) generation: u32,
+    /// The task that owns the send ids: the forward's, at its last poll.
+    pub(crate) task_id: u32,
+    pub(crate) sink_index: u32,
+    pub(crate) sink_generation: u32,
+    /// Sends not yet collected, in queue order, with their lengths.
+    pub(crate) pending: VecDeque<(SendId, u32)>,
+    /// Bytes whose sends completed, before any send failed.
+    pub(crate) completed: u64,
+    /// The first failed send's error: `EPIPE` when the sink's slot was
+    /// released, otherwise the send's own.
+    pub(crate) failed: Option<io::Error>,
+}
+
+impl ForwardSends {
+    pub(crate) fn new(
+        generation: u32,
+        task_id: u32,
+        sink_index: u32,
+        sink_generation: u32,
+    ) -> Self {
+        Self {
+            generation,
+            task_id,
+            sink_index,
+            sink_generation,
+            pending: VecDeque::new(),
+            completed: 0,
+            failed: None,
+        }
+    }
+
+    /// Take the results of the sends at the front that have settled, and
+    /// make `task_id` the owner of the rest. `sink_generation_now` is the
+    /// sink slot's current generation: a send failed by the slot's release
+    /// reports `EPIPE`, as on io_uring.
+    pub(crate) fn collect(
+        &mut self,
+        executor: &mut crate::runtime::Executor,
+        sink_generation_now: u32,
+        task_id: u32,
+    ) {
+        while let Some(&(id, len)) = self.pending.front() {
+            match executor.take_send_result(id) {
+                None => break,
+                Some(Ok(_)) => {
+                    if self.failed.is_none() {
+                        self.completed += u64::from(len);
+                    }
+                }
+                Some(Err(e)) => {
+                    if self.failed.is_none() {
+                        self.failed = Some(if sink_generation_now != self.sink_generation {
+                            io::Error::from_raw_os_error(libc::EPIPE)
+                        } else {
+                            e
+                        });
+                    }
+                }
+            }
+            self.pending.pop_front();
+        }
+        if self.task_id != task_id {
+            self.task_id = task_id;
+            for &(id, _) in &self.pending {
+                executor.set_send_owner(id, task_id);
+            }
+        }
+    }
+
+    /// Give up on the sends not yet collected: they still go out, and their
+    /// results are discarded.
+    pub(crate) fn cancel(self, executor: &mut crate::runtime::Executor) {
+        for (id, _) in self.pending {
+            executor.cancel_send(id);
+        }
+    }
 }
 
 /// Clone an `io::Error` well enough to hand the same failure to several
@@ -1234,7 +1336,14 @@ pub(crate) struct Driver {
     /// Terminal result of a forward, set once by the event loop and consumed
     /// by the future. Paired with the source's generation when it was
     /// recorded.
-    pub(crate) forward_done: Vec<Option<(u32, ForwardDone)>>,
+    /// recorded, and with the forward's sends, which settlement moves here
+    /// from `forward_sends`, so a result left for a future that has not
+    /// polled keeps its sends when a later connection on the slot starts a
+    /// forward.
+    pub(crate) forward_done: Vec<Option<(u32, ForwardDone, Option<ForwardSends>)>>,
+    /// The sends of the running forward from each source (see
+    /// [`ForwardSends`]).
+    pub(crate) forward_sends: Vec<Option<ForwardSends>>,
     /// Reverse index, sink → source, so a sink's teardown can fail the forward
     /// that feeds it instead of leaving its future parked forever.
     pub(crate) forward_feeder: Vec<Option<u32>>,
@@ -2568,6 +2677,7 @@ impl Driver {
             tcp_nodelay: config.tcp_nodelay,
             forward_conn: (0..max_conn).map(|_| None).collect(),
             forward_done: (0..max_conn).map(|_| None).collect(),
+            forward_sends: (0..max_conn).map(|_| None).collect(),
             forward_feeder: vec![None; max_conn],
             forward_resume: Vec::new(),
             forward_resume_flag: vec![false; max_conn],
@@ -3954,42 +4064,155 @@ impl Driver {
         }
     }
 
-    /// Queue forwarded bytes on the sink. Refused, which fails the forward,
-    /// if the sink is gone, its slot was recycled, it was aborted or a close
-    /// was requested on it (a failed write requests one without setting
-    /// `aborted`), all `EPIPE`; if its write half is shut down, with the
+    /// Why the sink of `source`'s forward takes no more of its bytes, if it
+    /// does not: the sink is gone, its slot was recycled, it was aborted or
+    /// a close was requested on it (a failed write requests one without
+    /// setting `aborted`), all `EPIPE`; its write half is shut down, with the
     /// refusal a send gets there (`write_shutdown_refusal`, which names a
-    /// split send that stopped between pieces); or if a split bounded send on it is between
-    /// pieces (`split_refusal`), since the chunk would land between them.
-    pub(crate) fn forward_push(&mut self, source: u32, data: &[u8]) -> Result<(), io::Error> {
+    /// split send that stopped between pieces); or a split bounded send on
+    /// it is between pieces (`split_refusal`), since the chunk would land
+    /// between them.
+    pub(crate) fn forward_refusal(&self, source: u32) -> Option<io::Error> {
         let epipe = || io::Error::from_raw_os_error(libc::EPIPE);
         let Some(st) = self.forward_conn[source as usize].as_ref() else {
-            return Err(epipe());
+            return Some(epipe());
         };
         let (sink, sink_gen) = (st.sink_index, st.sink_generation);
         if self.connections.generation(sink) != sink_gen
             || !self.has_stream(sink as usize)
             || self.send_queues[sink as usize].aborted
         {
-            return Err(epipe());
+            return Some(epipe());
         }
         let Some(c) = self.connections.get(sink) else {
-            return Err(epipe());
+            return Some(epipe());
         };
         if let Some(e) = self.send_queues[sink as usize].write_shutdown_refusal(c.write, sink_gen) {
-            return Err(e);
+            return Some(e);
         }
         if c.close_requested() {
-            return Err(epipe());
+            return Some(epipe());
         }
-        if let Some(e) = self.send_queues[sink as usize].split_refusal(sink_gen) {
+        self.send_queues[sink as usize].split_refusal(sink_gen)
+    }
+
+    /// Queue forwarded bytes on the sink, or refuse them, which fails the
+    /// forward, for a reason `forward_refusal` gives. The event loop checks
+    /// the refusal before it takes the bytes from the source
+    /// (`forward_take_accumulated`); the tests push directly.
+    #[cfg(test)]
+    pub(crate) fn forward_push(
+        &mut self,
+        executor: &mut crate::runtime::Executor,
+        source: u32,
+        chunk: bytes::Bytes,
+    ) -> Result<(), io::Error> {
+        if let Some(e) = self.forward_refusal(source) {
             return Err(e);
         }
-        self.queue_send(sink as usize, PendingSend::plain(data.to_vec()));
-        if let Some(st) = self.forward_conn[source as usize].as_mut() {
-            st.forwarded += data.len() as u64;
-        }
+        self.forward_queue(executor, source, chunk);
         Ok(())
+    }
+
+    /// Queue `chunk` on the sink of `source`'s forward as an awaited send,
+    /// which `forward_refusal` has allowed. The forward's future collects
+    /// its result (`ForwardSends`).
+    ///
+    /// On `UringBackend` a chunk of at least `send_zc_threshold` bytes goes
+    /// out zero-copy, under a guard that holds `chunk` until the kernel
+    /// releases it, unless the sink holds `zero_copy_hold_cap` send slab
+    /// entries with the slab over half used, or the slab has no free entry.
+    /// Every other chunk is copied into the queued send.
+    fn forward_queue(
+        &mut self,
+        executor: &mut crate::runtime::Executor,
+        source: u32,
+        chunk: bytes::Bytes,
+    ) {
+        let Some(st) = self.forward_conn[source as usize].as_mut() else {
+            return;
+        };
+        let (sink, sink_gen) = (st.sink_index, st.sink_generation);
+        let len = chunk.len() as u64;
+        st.taken += len;
+        let generation = self.connections.generation(source);
+        let sends = self.forward_sends[source as usize].get_or_insert_with(|| {
+            let task = crate::runtime::CURRENT_TASK_ID.with(|c| c.get());
+            ForwardSends::new(generation, task, sink, sink_gen)
+        });
+        let task_id = sends.task_id;
+        // At most `len` (a `usize`) per forward, and each chunk at most one
+        // accumulator's worth, which `recv_accumulator_max` bounds below
+        // `u32::MAX`.
+        let chunk_len = u32::try_from(chunk.len()).unwrap_or(u32::MAX);
+        let id = executor.register_send_for(sink, task_id);
+        if let Some(sends) = self.forward_sends[source as usize].as_mut() {
+            sends.pending.push_back((id, chunk_len));
+        }
+        #[cfg(uring_engine_only)]
+        if self.forward_queue_zero_copy(sink, sink_gen, &chunk, id) {
+            return;
+        }
+        self.queue_send(
+            sink as usize,
+            PendingSend::awaited(Vec::from(chunk), id, chunk_len),
+        );
+    }
+
+    /// Queue `chunk` on `sink` zero-copy, settling `id` when its send
+    /// completes, as `forward_queue` describes. False, with nothing queued,
+    /// if it is to be copied instead.
+    #[cfg(uring_engine_only)]
+    fn forward_queue_zero_copy(
+        &mut self,
+        sink: u32,
+        sink_generation: u32,
+        chunk: &bytes::Bytes,
+        id: SendId,
+    ) -> bool {
+        // Below the threshold `SendBuilder` would gather the chunk into a
+        // pool slot, which a waiting bounded send refuses; the queued copy
+        // below is not refused.
+        let threshold = self.send_zc_threshold;
+        if threshold > 0 && (chunk.len() as u64) < u64::from(threshold) {
+            return false;
+        }
+        let token = crate::handler::ConnId::new(sink, sink_generation);
+        let mut ctx = self.make_ctx();
+        if ctx.zero_copy_over_cap(token) {
+            return false;
+        }
+        // `forward_refusal` has passed, so the refusals left are the send
+        // slab's and the pool's: the chunk is copied then.
+        ctx.send_parts_awaited(token, id)
+            .guard(crate::guard::GuardBox::new(
+                super::conn_io::AccumulatorGuard(chunk.clone()),
+            ))
+            .submit()
+            .is_ok()
+    }
+
+    /// Take `n` bytes from the front of `source`'s accumulator for a
+    /// forward. On `UringBackend` they are detached (`take_frozen`), so a
+    /// zero-copy send can hold them without a copy; elsewhere they are
+    /// copied, once, into the buffer the queued send writes from.
+    fn take_forward_chunk(&mut self, source: u32, n: usize) -> bytes::Bytes {
+        #[cfg(uring_engine_only)]
+        {
+            let frozen = self.accumulators.take_frozen(source);
+            let chunk = frozen.slice(..n);
+            if n < frozen.len() {
+                self.accumulators.put_back(source, frozen.slice(n..));
+            }
+            self.accumulators.note_consumed(source, n);
+            chunk
+        }
+        #[cfg(not(uring_engine_only))]
+        {
+            let chunk = bytes::Bytes::from(self.accumulators.data(source)[..n].to_vec());
+            self.accumulators.consume(source, n);
+            chunk
+        }
     }
 
     /// Move what the accumulator is holding into a running forward, up to its
@@ -4007,27 +4230,25 @@ impl Driver {
     /// wake the waiting task.
     pub(crate) fn forward_take_accumulated(
         &mut self,
+        executor: &mut crate::runtime::Executor,
         source: u32,
-    ) -> Option<Result<u64, ForwardRefused>> {
+    ) -> Option<Result<(), ForwardRefused>> {
         let st = self.forward_conn[source as usize].as_ref()?;
-        let remaining = st.len.saturating_sub(st.forwarded) as usize;
+        let remaining = st.len.saturating_sub(st.taken) as usize;
         let available = self.accumulators.data(source).len().min(remaining);
         if available > 0 {
-            let head = self.accumulators.data(source)[..available].to_vec();
-            // A refused push leaves the bytes in the accumulator, for
-            // whoever reads the connection next.
-            if let Err(e) = self.forward_push(source, &head) {
+            // A refused chunk stays in the accumulator, for whoever reads
+            // the connection next.
+            if let Some(e) = self.forward_refusal(source) {
                 self.finish_forward(source, Some(e));
                 return Some(Err(ForwardRefused));
             }
-            self.accumulators.consume(source, available);
+            let chunk = self.take_forward_chunk(source, available);
+            self.forward_queue(executor, source, chunk);
         }
         if available >= remaining {
-            let forwarded = self.forward_conn[source as usize]
-                .as_ref()
-                .map_or(0, |st| st.forwarded);
             self.finish_forward(source, None);
-            return Some(Ok(forwarded));
+            return Some(Ok(()));
         }
         None
     }
@@ -4076,38 +4297,44 @@ impl Driver {
         }
     }
 
-    /// Settle a forward and leave the result for the waiting future: the
-    /// count, or `error` with the count.
+    /// Settle a forward and leave the result for the waiting future: `Ok`,
+    /// or `error`. The future resolves once the sends the forward queued
+    /// have settled.
     pub(crate) fn finish_forward(&mut self, source: u32, error: Option<io::Error>) {
-        let forwarded = self.end_forward(source);
-        let generation = self.connections.generation(source);
-        self.forward_done[source as usize] = Some((
-            generation,
+        self.settle_forward(
+            source,
             ForwardDone::Settled(match error {
-                None => Ok(forwarded),
-                Some(e) => Err(crate::error::ForwardError::new(forwarded as usize, e)),
+                None => Ok(()),
+                Some(e) => Err(e),
             }),
-        ));
+        );
     }
 
     /// Settle a forward whose source is being torn down. The future, when
     /// it is polled, takes the receive error the source recorded, if any;
     /// a future dropped unpolled leaves that error for the source's reader.
     pub(crate) fn finish_forward_at_close(&mut self, source: u32) {
-        let forwarded = self.end_forward(source);
-        let generation = self.connections.generation(source);
-        self.forward_done[source as usize] =
-            Some((generation, ForwardDone::SourceClosed(forwarded)));
+        self.settle_forward(source, ForwardDone::SourceClosed);
     }
 
-    /// Clear `source`'s forward state and return the count it forwarded.
-    fn end_forward(&mut self, source: u32) -> u64 {
-        match self.forward_conn[source as usize].take() {
-            Some(st) => {
-                self.forward_feeder[st.sink_index as usize] = None;
-                st.forwarded
-            }
-            None => 0,
+    /// End `source`'s forward and record `done` with its sends. A record
+    /// this replaces belongs to an earlier connection on the slot whose
+    /// future has not polled since; that future resolves with 0, and its
+    /// sends' results are left in the executor's table.
+    fn settle_forward(&mut self, source: u32, done: ForwardDone) {
+        self.end_forward(source);
+        let generation = self.connections.generation(source);
+        let sends = self.forward_sends[source as usize]
+            .take()
+            .filter(|s| s.generation == generation);
+        self.forward_done[source as usize] = Some((generation, done, sends));
+    }
+
+    /// Clear `source`'s forward state, so it takes no more bytes. Its
+    /// queued sends stay in `forward_sends` for the future.
+    pub(crate) fn end_forward(&mut self, source: u32) {
+        if let Some(st) = self.forward_conn[source as usize].take() {
+            self.forward_feeder[st.sink_index as usize] = None;
         }
     }
 
@@ -5497,19 +5724,20 @@ pub(crate) mod tests {
     fn a_forward_into_a_gone_sink_leaves_the_bytes_in_the_accumulator() {
         let config = test_config();
         let (mut driver, _wake) = test_driver(&config);
+        let mut executor = crate::runtime::Executor::new(config.max_connections, 8, 8, 0, 0);
         let (source, _client) = attach_conn(&mut driver);
         let (sink, _sink_client) = attach_conn(&mut driver);
         driver.forward_conn[source as usize] = Some(MioForwardState {
             sink_index: sink,
             sink_generation: driver.connections.generation(sink),
             len: 100,
-            forwarded: 0,
+            taken: 0,
         });
         driver.forward_feeder[sink as usize] = Some(source);
         assert!(driver.accumulators.append(source, b"hello"));
         assert!(driver.abort(sink));
         assert_eq!(
-            driver.forward_take_accumulated(source),
+            driver.forward_take_accumulated(&mut executor, source),
             Some(Err(ForwardRefused))
         );
         assert_eq!(driver.accumulators.data(source), b"hello");

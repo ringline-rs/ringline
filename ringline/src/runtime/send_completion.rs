@@ -1871,6 +1871,14 @@ impl Executor {
         self.send_completions.register(conn_index, task_id)
     }
 
+    /// [`SendCompletions::register`], owned by `task_id`. The portable
+    /// driver's `forward_to_conn`, which queues its sends from the event
+    /// loop on behalf of the forward's task.
+    #[cfg_attr(has_io_uring, allow(dead_code))]
+    pub(crate) fn register_send_for(&mut self, conn_index: u32, task_id: u32) -> SendId {
+        self.send_completions.register(conn_index, task_id)
+    }
+
     /// [`SendCompletions::withdraw`]. The awaited send APIs, when their
     /// submission fails.
     pub(crate) fn withdraw_send(&mut self, id: SendId) {
