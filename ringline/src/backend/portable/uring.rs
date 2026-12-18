@@ -2002,7 +2002,7 @@ impl UringBackend {
         }
         match lead {
             Lead::Disconnect => {
-                s.disconnected = true;
+                self.slots[slot].disconnected = true;
                 // The cancel waited for the disconnect, so it cannot end it.
                 if self.slots[slot].sqes > self.detachable_zc_sqes(slot) {
                     let fd = self.sqe_fd(slot);
