@@ -147,12 +147,12 @@ impl AsyncEventHandler for ClientHandler {
     }
 }
 
-// Under mio's poll selector the backend has no `ReadClosed`: interest in
-// reading is armed only while a receive waits, so the server's close_notify
-// and FIN wait unread in the idle connection's socket, `is_alive()` stays
-// true, the pool hands the connection out, and the second GET fails with
-// "connection closed". The selector is used only with the mio backend:
-// `force-mio`, or any target other than Linux.
+// Under mio's poll selector the backend has no `ReadClosed`, so nothing
+// reports a FIN behind unread bytes. The server's close_notify and FIN wait
+// unread in the idle connection's socket, `is_alive()` stays true, the pool
+// hands the connection out, and the second GET fails with "connection closed".
+// The gate covers `force-mio` and targets other than Linux. It does not cover
+// a Linux build host with a kernel below 6.8, where ringline also selects mio.
 #[test]
 #[cfg_attr(
     all(
