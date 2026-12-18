@@ -2412,8 +2412,11 @@ impl CompletionBackend for UringBackend {
         } else {
             let bound = self.bound(timeout);
             if !self.overflow.is_empty() && bound.is_some_and(|t| !t.is_zero()) {
-                // A wait bounded by the overflow queue's retry, as the io_uring
-                // driver counts a wait set by its push-retry backoff.
+                // A blocking wait that starts while operations wait in the
+                // overflow queue: bounded by its retry (`OVERFLOW_RETRY`), or
+                // by the caller's timeout when that is shorter. Counted as
+                // the io_uring driver counts a wait set by its push-retry
+                // backoff.
                 crate::metrics::RING.increment(crate::metrics::ring::PUSH_RETRY_WAITS);
             }
             match bound {

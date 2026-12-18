@@ -1162,10 +1162,12 @@ impl ConfigBuilder {
     /// iterations, CQEs and tasks per iteration) and a `[ringline stall]` line
     /// (wait/work stall buckets). Recording the stall buckets costs ~4 clock
     /// reads per iteration, so this is off by default. On mio the
-    /// `[ringline diag]` line reports `completions_avg` and `tasks_avg` (the
-    /// loop waits once and polls its tasks once per iteration) in place of
+    /// `[ringline diag]` line reports `completions_avg` and `tasks_avg` in
+    /// place of
     /// io_uring's `cqes_1st_avg`, `cqes_2nd_avg`, `tasks_1st_avg` and
-    /// `tasks_fp_avg`. The `[ringline stall]` line has the same fields; on
+    /// `tasks_fp_avg`. `tasks_avg` counts the tasks ready at the iteration's
+    /// main task pass; tasks polled again after a settled send or a close are
+    /// not counted. The `[ringline stall]` line has the same fields; on
     /// mio its wait is the backend's wait call, which on `MioBackend` includes
     /// the receive and send system calls it makes for ready descriptors,
     /// where io_uring's is the `io_uring_enter` call.

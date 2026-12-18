@@ -215,13 +215,14 @@ pub mod ring {
     /// unregistration that failed at worker exit.
     pub const SQE_SUBMIT_FAILURES: usize = 1;
     /// io_uring driver only: a `Close` push the ring refused. The portable
-    /// driver on io_uring (`ringline_uring_backend`) never counts it: its
-    /// backend queues a refused push and pushes it again before the next
-    /// enter (`ringline/ring/push_retries_pending`).
+    /// driver on io_uring (`ringline_uring_backend`) closes descriptors with
+    /// `close(2)` and submits no `Close`, so it never counts this.
     pub const CLOSE_SUBMIT_FAILURES: usize = 2;
-    /// io_uring driver only: a receive arm the ring refused. Not counted by
-    /// the portable driver on io_uring, for the reason given at
-    /// `CLOSE_SUBMIT_FAILURES`.
+    /// io_uring driver only: a receive arm, hangup poll or hangup peek the
+    /// ring refused. The backend of the portable driver on io_uring
+    /// (`ringline_uring_backend`) queues a refused push and pushes it again
+    /// before the next enter (`ringline/ring/push_retries_pending`), so it
+    /// never counts this.
     pub const RECV_ARM_FAILURES: usize = 3;
     /// A CQE arrived with an `OpTag` that `OpTag::from_u8` doesn't
     /// recognise. Indicates either a corrupted user_data or a future

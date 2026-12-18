@@ -17,10 +17,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   backend's wait call, which on `MioBackend` includes the system calls it
   makes for ready descriptors. Before, it logged nothing on mio.
 
-- The `ringline/send_admission` samples (`SAMPLES`, `USED_SUM`,
-  `WAITERS_SUM`, `SAMPLES_WAITING`) are taken on mio once a millisecond, as
-  on io_uring. Before, they stayed at zero on mio.
-
 - In the opt-in portable-driver build on io_uring
   (`RUSTFLAGS="--cfg ringline_uring_backend"` on Linux 6.8+), the worker
   counts `ringline/ring` `op=cqe_processed` (every completion reaped from
@@ -28,11 +24,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   while operations wait for room in the submission queue, each at most
   1 ms),
   `ringline/pool` `op=send_eagain`, and publishes the operations waiting for
-  room in `ringline/ring/push_retries_pending`. Before, they stayed at zero
-  in that build. `op=close_submit_failures`, `op=recv_arm_failures` and
-  `op=shutdown_stale` stay at zero there: that build queues a push the ring
-  refuses and pushes it again, and calls `shutdown(2)` directly.
-  `ringline/cqe_by_tag` stays at zero too: that build has no operation tags.
+  room in `ringline/ring/push_retries_pending`. Some stay at zero there:
+  `op=close_submit_failures`, since that build closes descriptors with
+  `close(2)` and submits no `Close`; `op=recv_arm_failures`, since its
+  backend queues a refused receive arm, hangup poll or hangup peek and
+  pushes it again before the next enter; `op=shutdown_stale`, since it calls
+  `shutdown(2)` directly; and `ringline/cqe_by_tag`, since it has no
+  operation tags.
 
 - `Capability::IoUringWorkers`: `ringline::supports(Capability::IoUringWorkers)`
   is true when the workers' I/O goes through io_uring on Linux, that is on
@@ -167,9 +165,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - The `ringline/send_admission` counters: bounded sends (`send_admitted`,
   `send_backpressured`) and pieces of split sends admitted; those that
   waited for send-pool slots;
-  and the nanoseconds and slots they waited for; on io_uring, also a
-  per-worker sample once a millisecond of the pool's slots in use and of
-  the connections waiting for admission.
+  and the nanoseconds and slots they waited for; and a per-worker sample
+  once a millisecond of the pool's slots in use and of the connections
+  waiting for admission.
 
 - The `contract-suite` feature, for backend test harnesses and outside
   semver, compiles the completion-backend contract suite into the library.
@@ -919,14 +917,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
-- On mio (the portable driver, including the `ringline_uring_backend`
-  build), `AsyncEventHandler::on_notify` runs in the loop iteration after
-  the worker is woken from another thread (`WakeHandle::wake`, a connection
-  from the acceptor, a resolver, spawner or `spawn_blocking` response, a
-  `Waker` woken on another thread, or a disk-I/O pool completion), as on
-  io_uring, and not on every loop iteration. A handler that used `on_notify` as a per-iteration callback on
-  mio should use `on_tick`. On the Ringkern build it still runs on every
-  iteration, since that backend's wait does not report a wake.
+- **Breaking:** mio: `AsyncEventHandler::on_notify` runs in the loop
+  iteration after the worker is woken from another thread, as on io_uring,
+  and not on every loop iteration; an idle worker never runs it. This holds
+  for the portable driver, the `ringline_uring_backend` build included. The
+  wake sources include `WakeHandle::wake`, a connection from the acceptor, a
+  resolver, spawner or `spawn_blocking` response, a `Waker` woken on another
+  thread, `Runtime::shutdown`, a region registration, and a disk-I/O pool
+  completion; a call does not say which one it was. A handler that used
+  `on_notify` as a per-iteration callback on mio should use `on_tick`. On
+  the Ringkern build it still runs on every iteration, since that backend's
+  wait does not report a wake.
 
 - The crypto provider of `TlsConfig::builder()` and
   `TlsClientConfig::builder()` (ringline-tls-config, re-exported as
