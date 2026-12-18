@@ -208,6 +208,14 @@
 //! so a worker's memory grows with `max_connections`. The build needs a
 //! Ringkern kernel built with its `ring2` and `nvme` features to link.
 //!
+//! [`supports`]`(`[`Capability::IoUringWorkers`]`)` is true in the two builds
+//! whose workers run on io_uring, the io_uring driver and the portable driver
+//! on io_uring. It is false where the portable driver runs on `MioBackend`
+//! (for example macOS, `force-mio` builds on Linux, a Linux build host below
+//! 6.8, and Hermit without `ringkern-backend`) and on Ringkern. A caller that
+//! runs its own io_uring alongside the workers should test that rather than
+//! compare [`backend`] with a [`Backend`].
+//!
 //! In this crate's documentation, "on io_uring", "the io_uring backend" and
 //! "io_uring only" mean the io_uring driver, the default Linux build; a
 //! statement made for it says nothing about the `ringline_uring_backend`
@@ -414,6 +422,36 @@ pub enum Capability {
     /// up to 64 KiB arrives whole. `udp_recv_buffer` sets no buffer size,
     /// though [`ConfigBuilder::build`] still validates it.
     UdpRecvBufferRing,
+    /// The workers' I/O goes through io_uring on Linux.
+    ///
+    /// When true, each worker runs its event loop on its own io_uring ring:
+    /// it submits its connections' sends, receives and connects, and its file
+    /// operations, to that ring and waits on it. This holds for the io_uring
+    /// driver and for the portable driver on io_uring
+    /// (`--cfg ringline_uring_backend`). Launch refuses a running kernel older
+    /// than Linux 6.8, and a kernel setting or seccomp profile that refuses
+    /// `io_uring_setup(2)`, with [`Error::RingSetup`], and returns `Ok` only
+    /// after every worker has set up its ring. After a launch has returned
+    /// `Ok`, a thread with the privileges and seccomp filters the workers had
+    /// at launch can set up io_uring rings of its own, for example to submit
+    /// its own file writes. The kernel checks each setup, so one made after
+    /// the process drops privileges or installs a filter can be refused.
+    ///
+    /// On a kernel that charges rings to `RLIMIT_MEMLOCK`
+    /// ([`ConfigBuilder::cq_entries`] lists the versions), such a ring is
+    /// charged too, unless the process holds `CAP_IPC_LOCK` in the initial
+    /// user namespace. Launch does not count it when it checks or raises the
+    /// limit, so its setup fails with `ENOMEM` when the limit has no room left
+    /// for it.
+    ///
+    /// Before a launch, true does not say that the running kernel permits
+    /// io_uring.
+    ///
+    /// When false, the workers use no io_uring ring: the portable driver on
+    /// `MioBackend` (including `force-mio` builds on Linux) and on the
+    /// Ringkern backend. It says nothing about whether the kernel would permit
+    /// a ring.
+    IoUringWorkers,
 }
 
 /// Whether this build's backend has `cap`.
@@ -433,6 +471,10 @@ pub fn supports(cap: Capability) -> bool {
         Capability::UdpSendSlots | Capability::UdpRecvBufferRing => {
             cfg!(any(has_io_uring, uring_engine_only))
         }
+        // The io_uring driver, and the portable driver on `UringBackend`.
+        // Both launch only after `check_kernel_floor` and a ring setup per
+        // worker. `MioBackend` and `RingkernBackend` open no io_uring ring.
+        Capability::IoUringWorkers => cfg!(any(has_io_uring, uring_engine_only)),
     }
 }
 
