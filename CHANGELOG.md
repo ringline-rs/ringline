@@ -9,6 +9,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- `Capability::IoUringWorkers`: `ringline::supports(Capability::IoUringWorkers)`
+  is true when the workers' I/O goes through io_uring on Linux, that is on
+  the io_uring backend and in the opt-in portable-driver build on io_uring
+  (`RUSTFLAGS="--cfg ringline_uring_backend"`). It is false where the
+  portable driver runs on mio itself (including `force-mio` builds on Linux)
+  and on the Ringkern backend.
+  Launch refuses a kernel older than 6.8, or a kernel setting or seccomp
+  profile that refuses `io_uring_setup(2)`, with `Error::RingSetup`. After a
+  successful launch, a thread with the privileges and seccomp filters the
+  workers had at launch can set up rings of its own; on a kernel that charges
+  rings to `RLIMIT_MEMLOCK`, such a ring needs room left in that limit. A
+  caller that runs its own io_uring alongside the workers should test the
+  capability in place of comparing `backend()` with `Backend::IoUring`,
+  which does not cover the portable driver on io_uring.
+
 - In the opt-in portable-driver build on io_uring
   (`RUSTFLAGS="--cfg ringline_uring_backend"` on Linux 6.8+), a plaintext
   `SendHalf::send` (and `Connection::send`, `ConnStream`'s `poll_write`, and
@@ -973,8 +988,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - An established TLS connection now receives only while a read is parked or
   a forward from it runs, as a plaintext connection does, until the peer's
-  FIN or a reset arrives; from then on it reads to the end with no reader.
-  This holds on both backends; before, mio decrypted whatever arrived. A
+  FIN or a reset arrives; from then on it reads to the end with no reader
+  (a connection held at `forward_hold_cap` does so once the hold is
+  released). This holds on both backends; before, mio decrypted whatever arrived. A
   task parked away from a TLS connection no longer lets its peer fill the
   accumulator to `recv_accumulator_max` and close it with `QuotaExceeded`,
   until the peer's FIN.

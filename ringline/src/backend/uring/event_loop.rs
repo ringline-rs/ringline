@@ -3606,8 +3606,10 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         }
     }
 
-    /// Arm the receives that `forward_recv_over_cap` held back, for reads still
-    /// parked on connections it no longer applies to.
+    /// Arm the receives that `forward_recv_over_cap` held back, on connections
+    /// it no longer applies to, for reads still parked and for TLS connections
+    /// that re-arm after each completion (`rearms_after_completion`), such as
+    /// one reading the peer's end after its hangup poll fired with no reader.
     fn resume_forward_recvs(&mut self) {
         if self.driver.forward_recv_held_conns.is_empty() {
             return;
@@ -3623,7 +3625,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 continue;
             }
             self.driver.forward_recv_held[ci] = false;
-            if self.executor.recv_waiters[ci] && self.arm_direct_recv(conn_index, None) {
+            if (self.executor.recv_waiters[ci] || self.driver.rearms_after_completion(conn_index))
+                && self.arm_direct_recv(conn_index, None)
+            {
                 self.executor.wake_recv(conn_index);
             }
         }
@@ -8252,6 +8256,91 @@ mod tests {
         let c = el.driver.connections.get(conn_index).unwrap();
         assert!(c.hangup_peek_armed, "the recheck submitted the peek");
         assert!(!c.hangup_recheck_due);
+    }
+
+    /// A TLS connection whose `forward_recv_buf` sends hold
+    /// `forward_hold_cap` slab entries, with no read parked, sees its hangup
+    /// poll fire. The hold refuses the receive that reads the peer's end, and
+    /// the release arms it, so the FIN is read with no read parked.
+    #[test]
+    fn a_tls_receive_held_at_a_hangup_with_no_reader_is_armed_at_the_release() {
+        let mut el = make_test_loop_with_config(
+            test_config_builder()
+                .send_pool(32, 16448)
+                .send_slab_slots(8)
+                .forward_hold_cap(2)
+                .tls_send_zc_threshold(1)
+                .build()
+                .expect("valid config"),
+        );
+        let (conn_index, _token, _peer) = tls_zc_conn(&mut el);
+        // Dropped at return: the receive's completion is injected below, and
+        // nothing reads the socket.
+        let (_ours, _theirs) = attach_socketpair(&mut el, conn_index);
+        let ci = conn_index as usize;
+        let generation = el.driver.connections.generation(conn_index);
+        // Five entries on an 8-entry slab: over half used, and over the cap.
+        let iov = [libc::iovec {
+            iov_base: std::ptr::null_mut(),
+            iov_len: 0,
+        }];
+        let entries: Vec<u16> = (0..5)
+            .map(|_| {
+                el.driver
+                    .send_slab
+                    .allocate(
+                        conn_index,
+                        generation,
+                        &iov,
+                        u16::MAX,
+                        [const { None }; crate::buffer::send_slab::MAX_GUARDS],
+                        0,
+                        0,
+                    )
+                    .expect("a free entry")
+                    .0
+            })
+            .collect();
+        el.driver.forwards_recv_buf[ci] = true;
+        assert!(el.driver.forward_recv_over_cap(conn_index));
+        assert!(!el.executor.recv_waiters[ci], "no read is parked");
+
+        el.driver.arm_hangup_poll(conn_index);
+        let ud = UserData::encode(OpTag::HangupPoll, conn_index, generation);
+        el.test_dispatch_cqe(ud.raw(), libc::POLLRDHUP as i32, 0);
+        let c = el.driver.connections.get(conn_index).unwrap();
+        assert!(c.hangup_seen);
+        assert!(!c.recv_direct_armed, "the hold refused the receive");
+        assert!(el.driver.forward_recv_held[ci]);
+
+        for idx in entries {
+            let _ = el.driver.send_slab.release(idx);
+        }
+        assert!(!el.driver.forward_recv_over_cap(conn_index));
+        el.resume_forward_recvs();
+        assert!(!el.driver.forward_recv_held[ci]);
+        assert!(
+            el.driver
+                .connections
+                .get(conn_index)
+                .unwrap()
+                .recv_direct_armed,
+            "the release armed the receive that reads the peer's end"
+        );
+        // The receive returns the peer's FIN: the end is recorded with no read
+        // parked.
+        let slot = el
+            .driver
+            .connections
+            .get(conn_index)
+            .unwrap()
+            .recv_direct_slot;
+        el.test_dispatch_cqe(
+            UserData::encode(OpTag::RecvDirect, conn_index, slot).raw(),
+            0,
+            0,
+        );
+        assert_half_open(&el, conn_index, true);
     }
 
     // ── Reader callback guard ──────────────────────────────────────
