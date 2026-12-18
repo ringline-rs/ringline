@@ -159,7 +159,7 @@ impl AsyncEventHandler for ClientHandler {
         mio_unsupported_force_poll_poll,
         any(feature = "force-mio", not(target_os = "linux"))
     ),
-    ignore = "mio's poll selector has no ReadClosed, so an idle TLS connection's close is seen only when a read reaches it"
+    ignore = "mio's poll selector has no ReadClosed, so a FIN behind an unread close_notify is seen only when a read reaches it"
 )]
 fn a_tls_connection_closed_while_idle_is_reconnected_at_checkout() {
     let (certs, key) = generate_self_signed();
