@@ -1887,7 +1887,7 @@ impl<F: FnMut(&[u8]) -> ParseResult + Unpin> WithDataFuture<'_, F> {
 /// Wraps [`WithDataFuture`] and adds one thing: when the inner future
 /// reports `0`, this one checks the executor's per-connection recv error
 /// slot (written by the backends at every real socket-read failure, and when
-/// the runtime closes the connection on its own account) and
+/// the runtime ends the read half on its own account) and
 /// returns `Err(e)` if an error was recorded for this connection generation,
 /// `Ok(0)` otherwise. Data already buffered is delivered first, so a peer
 /// that sent bytes and then reset still gets its bytes parsed before the
@@ -2630,15 +2630,17 @@ impl Connection {
     ///   nothing; the task may still send, and the connection closes when
     ///   the task returns (see [`peer_closed`](Self::peer_closed));
     /// - `Err(e)` — the socket read failed with a non-`WouldBlock` error
-    ///   (`ConnectionReset` after an RST, for example), or the runtime closed
-    ///   the connection on its own account: a write to it failed (the write's
+    ///   (`ConnectionReset` after an RST, for example), or the runtime ended
+    ///   the read half on its own account: a write to it failed (the write's
     ///   error), a message ran past `recv_accumulator_max`
     ///   (`QuotaExceeded`), or on io_uring a receive
     ///   could not be armed. Buffered bytes are always delivered before the
-    ///   error is surfaced. On io_uring, when a send on a plaintext
-    ///   connection fails, the runtime reads what the socket holds before it
-    ///   reports the send's error, stopping after 1 MiB, and within
-    ///   `recv_accumulator_max`; bytes it reads count as buffered.
+    ///   error is surfaced. When a send on a plaintext connection whose read
+    ///   half is open fails, the runtime reads what the socket holds before
+    ///   it reports the send's error, stopping after 1 MiB, and within
+    ///   `recv_accumulator_max`; bytes it reads count as buffered. A
+    ///   connection left holding bytes no task has read stays open for its
+    ///   task (see [`is_alive`](Self::is_alive)).
     ///
     /// The error is reported once: a later `with_data_result` on the same
     /// connection resolves to `Ok(0)`. `Ok(n)` is at most the number of
@@ -2778,15 +2780,20 @@ impl Connection {
     /// [`peer_closed`](Self::peer_closed) reports the end. A reset or a
     /// socket error seen while the read half is open makes this return
     /// `false` once the runtime has seen it, whether or not a read is parked.
-    /// On a connection holding received bytes no task has read, the runtime
-    /// ends the read half with the error and leaves the connection open, so
-    /// the task reads those bytes and then the error; a send that fails on
-    /// that connection shuts the write half, and later sends fail at once
-    /// with `EPIPE` (`BrokenPipe`). The connection closes when the task drops
-    /// it. A connection with nothing left unread closes then. So `false` does
-    /// not mean nothing is left to read: a task that wants those bytes reads
-    /// until the read resolves `0` (`with_data`, `with_bytes`) or the error
-    /// (`with_data_result`).
+    /// On a plaintext connection holding received bytes no task has read,
+    /// the runtime ends the read half with the error and leaves the
+    /// connection open, so the task reads those bytes and then the error,
+    /// and the connection closes when the task drops it. A send that fails
+    /// on such a connection shuts the write half: later sends fail at once
+    /// with `EPIPE` (`BrokenPipe`), a bounded send waiting for send-pool
+    /// capacity ([`SendHalf::send_admitted`],
+    /// [`SendHalf::send_backpressured`]) fails with `BrokenPipe`, and a
+    /// [`RecvHalf::forward_to_conn`] into the connection fails with `EPIPE`.
+    /// A connection with nothing left unread, or with a `forward_to_conn`
+    /// running from it, closes when the runtime sees the error. So `false`
+    /// does not mean nothing is left to read: a task that wants those bytes
+    /// reads until the read resolves `0` (`with_data`, `with_bytes`) or the
+    /// error (`with_data_result`).
     ///
     /// A send that fails on a plaintext connection whose read half is open
     /// first reads what the peer left in the socket, without waiting. This

@@ -2246,12 +2246,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - A plaintext connection holding received bytes its task had not read was
   closed, and the task dropped with those bytes unread, when a send failed on
   a socket the peer had reset (for example while the task was parked on a
-  timer). On both drivers the connection now stays open: the failed send
-  shuts the write half, so later sends fail with `BrokenPipe`, `is_alive()`
-  returns `false`, the task reads the bytes and then the error (or `0` when
-  the peer's FIN came before the reset), and the connection closes when the
-  task drops it. A connection with nothing left unread still closes, and the
-  first error the runtime saw is the one the reader gets.
+  timer), and on io_uring when a receive armed by a read that had stopped
+  waiting (a `timeout` around `with_data`) failed. On both drivers the
+  connection now stays open: `is_alive()` returns `false`, the task reads the
+  bytes and then the error, and the connection closes when the task drops it.
+  After a failed send the write half is shut, so later sends fail with
+  `BrokenPipe`; the reader gets `0` in place of the error when the runtime had
+  already read the peer's FIN before the send failed. A connection with
+  nothing left unread, or a plaintext one with a `forward_to_conn` running
+  from it, still closes, and the first error the runtime saw is the one the
+  reader gets. A task that relied on being dropped when a send failed now
+  runs on, and holds its connection slot until it returns.
+
+- When a failed send shut a connection's write half without closing it (a
+  connection whose read half had ended with an error or the peer's FIN, with
+  bytes unread), a bounded send (`send_admitted`, `send_backpressured`)
+  waiting for send-pool capacity on it kept waiting until slots came back,
+  and a `forward_to_conn` into it from a source with nothing to send never
+  resolved. The bounded send now fails with `BrokenPipe` and the forward with
+  `EPIPE`, as after `shutdown_write`.
 
 - On io_uring, a bounded TLS send (`send_admitted`, `send_backpressured`,
   `submit_batch_admitted`) waiting for send-pool capacity in another task

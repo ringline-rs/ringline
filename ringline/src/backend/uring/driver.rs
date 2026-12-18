@@ -469,16 +469,17 @@ impl Driver {
         std::mem::take(&mut self.recv_aborts)
     }
 
-    /// Whether `conn_index` is reading its socket after a send failed (`abort_drains`, `ConnectionState::abort_draining`).
+    /// Whether `conn_index` is reading its socket after a send failed
+    /// (`abort_drains`, `ConnectionState::abort_draining`).
     pub(crate) fn abort_drain_pending(&self, conn_index: u32) -> bool {
         self.connections
             .get(conn_index)
             .is_some_and(|cs| cs.abort_draining)
     }
 
-    /// Start or continue reading `conn_index`'s socket after a send failed. A receive in flight, which may be waiting for
-    /// bytes that never come, is cancelled; its completion returns whatever
-    /// it read. With none in flight, a `MSG_DONTWAIT` receive into the
+    /// Start or continue reading `conn_index`'s socket after a send failed.
+    /// A receive in flight, which may be waiting for bytes that never come,
+    /// is cancelled; its completion returns whatever it read. With none in flight, a `MSG_DONTWAIT` receive into the
     /// accumulator returns what the socket has queued, or `-EAGAIN`.
     ///
     /// Returns `false`, having changed nothing, when no receive was

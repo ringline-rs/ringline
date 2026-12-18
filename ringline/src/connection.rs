@@ -91,10 +91,11 @@ pub struct ConnectionState {
     pub lifecycle: Lifecycle,
     /// The TCP write half as driven by this end.
     pub write: WriteHalf,
-    /// A send failed on an established TLS connection after its read half
-    /// had ended, with plaintext no task had read (`abort_connection`). The
-    /// connection stays open so its task reads that plaintext, and
-    /// `is_alive` reports `false`. Set with `write = WriteHalf::Shutdown`.
+    /// A send failed on an established connection, plaintext or TLS, after
+    /// its read half had ended with the peer's end, with bytes no task had
+    /// read (`abort_connection`). The connection stays open so its task
+    /// reads those bytes, and `is_alive` reports `false`. Set with
+    /// `write = WriteHalf::Shutdown`.
     pub failed_after_eof: bool,
     /// Whether the connection is active.
     pub active: bool,
