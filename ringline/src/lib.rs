@@ -208,11 +208,12 @@
 //! so a worker's memory grows with `max_connections`. The build needs a
 //! Ringkern kernel built with its `ring2` and `nvme` features to link.
 //!
-//! [`supports`]`(`[`Capability::IoUringWorkers`]`)` is true in the two builds whose
-//! workers run on io_uring, the io_uring driver and the portable driver on
-//! io_uring, and false on mio and on Ringkern. A caller that runs its own
-//! io_uring alongside the workers should test that rather than compare
-//! [`backend`] with a [`Backend`].
+//! [`supports`]`(`[`Capability::IoUringWorkers`]`)` is true in the two builds
+//! whose workers run on io_uring, the io_uring driver and the portable driver
+//! on io_uring. It is false where the portable driver runs on `MioBackend`
+//! (macOS, `force-mio` builds on Linux, a build host below Linux 6.8) and on
+//! Ringkern. A caller that runs its own io_uring alongside the workers should
+//! test that rather than compare [`backend`] with a [`Backend`].
 //!
 //! In this crate's documentation, "on io_uring", "the io_uring backend" and
 //! "io_uring only" mean the io_uring driver, the default Linux build; a
@@ -433,21 +434,22 @@ pub enum Capability {
     /// `Ok`, the process may set up io_uring rings of its own alongside the
     /// workers' rings, for example a thread that submits its own file writes.
     ///
-    /// On a kernel that charges rings to `RLIMIT_MEMLOCK` (see
-    /// [`ConfigBuilder::cq_entries`]), such a ring is charged to the same
-    /// per-user limit. Launch counts only what the workers charge. When the
-    /// soft limit is below that, launch raises it to the hard limit. When the
-    /// hard limit is below it, launch shrinks the rings left at their default
-    /// sizes until they fit, which can leave too little of the limit for
-    /// another ring.
+    /// On a kernel that charges rings to `RLIMIT_MEMLOCK`, such a ring is
+    /// charged as well, and the kernel compares the limit with everything the
+    /// user has charged in any process. When launch checks or raises the
+    /// limit it counts only what ringline itself charges
+    /// ([`ConfigBuilder::cq_entries`] says how), not a ring of the caller's,
+    /// so that ring's setup fails with `ENOMEM` when the limit has no room
+    /// left for it.
     ///
     /// The value is fixed when the crate is built and computing it sets up no
     /// ring: before a launch, true does not say that the running kernel
     /// permits io_uring.
     ///
-    /// When false, the workers use no io_uring ring: the mio backend
-    /// (including `force-mio` builds on Linux) and the Ringkern backend. It
-    /// says nothing about whether the kernel would permit a ring.
+    /// When false, the workers use no io_uring ring: the portable driver on
+    /// `MioBackend` (including `force-mio` builds on Linux) and on the
+    /// Ringkern backend. It says nothing about whether the kernel would permit
+    /// a ring.
     IoUringWorkers,
 }
 
