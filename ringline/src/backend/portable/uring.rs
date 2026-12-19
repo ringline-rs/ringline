@@ -433,14 +433,13 @@ enum Kind {
     },
     ReadClosed,
     /// A stream `Op::Send` whose one `SEND` SQE is in flight, with no
-    /// `SendState`. `on_op_cqe` finishes one that wrote all `len` bytes
-    /// when no `Close` waits on the descriptor; any other completion first
-    /// moves it to `Kind::Send` with the state `start_send` would have left
-    /// (`promote_plain_send`). So it is never
-    /// waiting for room, never has a room poll, and always has its SQE in
-    /// flight or queued in `overflow` while unfinished, which is why the code that looks for a
-    /// waiting `Kind::Send` (a close, `drain`, the backstop) need not look
-    /// for it.
+    /// `SendState`. `on_op_cqe` finishes one that wrote all `len` bytes when
+    /// no `Close` waits on the descriptor; any other completion first moves
+    /// it to `Kind::Send` with the state `start_send` would have left
+    /// (`promote_plain_send`). So it is never waiting for room, never has a
+    /// room poll, and always has its SQE in flight or queued in `overflow`
+    /// while unfinished, which is why the code that looks for a waiting
+    /// `Kind::Send` (a close, `drain`, the backstop) need not look for it.
     PlainSend {
         buf: *const u8,
         len: u32,
@@ -1620,8 +1619,9 @@ impl UringBackend {
         // that wrote all `len` bytes. When the operation has only this SQE,
         // no room poll and no notification owed, and no `Close` waits on the
         // descriptor, finish it here with one lookup of the operation and
-        // one of the slot. This does what the path below does for it (`on_main`,
-        // `finish`, `maybe_free`), and `try_close` has nothing to do.
+        // one of the slot. This does what the path below does for it
+        // (`on_main`, `finish`, `maybe_free`), and `try_close` has nothing
+        // to do.
         if tag == TAG_MAIN
             && e.sqes == 1
             && !e.finished
@@ -4421,6 +4421,11 @@ mod tests {
             let mut buf = [0u8; 4];
             let op = if recv {
                 h.peer_write(&mut b, &mut peer, b"pong");
+                // The bytes must be in the socket before the `Recv` runs, or
+                // the close cancels it.
+                submit_now(&mut b, Op::Hangup { fd }, 3);
+                assert_eq!(wait_final(&mut b, 3, &mut out).result, 1);
+                out.clear();
                 Op::Recv {
                     fd,
                     buf: buf.as_mut_ptr(),
@@ -4453,10 +4458,15 @@ mod tests {
 
             let mut got = Vec::new();
             let end = Instant::now() + Duration::from_secs(10);
-            while h.peer_read(&mut b, &mut peer, &mut got) == PeerState::Open {
+            let state = loop {
+                let state = h.peer_read(&mut b, &mut peer, &mut got);
+                if state != PeerState::Open {
+                    break state;
+                }
                 assert!(Instant::now() < end, "recv {recv}: the peer saw no end");
                 std::thread::sleep(Duration::from_millis(1));
-            }
+            };
+            assert_eq!(state, PeerState::Eof, "recv {recv}");
             if recv {
                 assert_eq!(&buf, b"pong");
                 assert!(got.is_empty());
