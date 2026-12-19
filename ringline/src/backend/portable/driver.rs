@@ -5931,6 +5931,58 @@ pub(crate) mod tests {
         assert_eq!(&buf, b"hello");
     }
 
+    /// A completed send's emptied `entries` and `iov` go to
+    /// `spare_send_vecs`, and the next send takes them; vectors grown past
+    /// `SPARE_SEND_VEC_CAP` are freed instead. The bytes arrive in order.
+    #[test]
+    fn completed_send_vectors_are_reused_up_to_the_cap() {
+        let config = test_config();
+        let (mut driver, _wake) = test_driver(&config);
+        let (conn_index, mut client) = attach_conn(&mut driver);
+        let idx = conn_index as usize;
+
+        driver.queue_send(idx, PendingSend::plain(b"one".to_vec()));
+        assert!(pump_until_sent(&mut driver, conn_index).is_empty());
+        assert_eq!(driver.spare_send_vecs.len(), 1, "the vectors are kept");
+        let (entries, iov) = &driver.spare_send_vecs[0];
+        assert!(entries.is_empty() && iov.is_empty());
+        let kept = iov.as_ptr();
+
+        driver.queue_send(idx, PendingSend::plain(b"two".to_vec()));
+        driver.submit_sends(conn_index);
+        let SendSide::Send { slot } = driver.backend_conns[idx].send else {
+            panic!("the send is in flight");
+        };
+        assert!(driver.spare_send_vecs.is_empty(), "the send took them");
+        assert_eq!(
+            driver.send_slots[slot as usize]
+                .as_ref()
+                .expect("in flight")
+                .iov
+                .as_ptr(),
+            kept,
+            "the same iovec allocation"
+        );
+        assert!(pump_until_sent(&mut driver, conn_index).is_empty());
+        assert_eq!(driver.spare_send_vecs.len(), 1);
+
+        // One `SendV` of more entries than the cap grows both vectors past
+        // it, so they are not kept.
+        let many = SPARE_SEND_VEC_CAP + 1;
+        for i in 0..many {
+            driver.queue_send(idx, PendingSend::plain(vec![b'a' + (i % 26) as u8]));
+        }
+        assert!(pump_until_sent(&mut driver, conn_index).is_empty());
+        assert!(driver.spare_send_vecs.is_empty(), "too large to keep");
+
+        let mut buf = vec![0u8; 6 + many];
+        client.read_exact(&mut buf).expect("read the sent bytes");
+        assert_eq!(&buf[..6], b"onetwo");
+        for (i, &b) in buf[6..].iter().enumerate() {
+            assert_eq!(b, b'a' + (i % 26) as u8, "byte {i} of the SendV");
+        }
+    }
+
     /// `CloseDrains` keeps drains in deadline order, finds one by its
     /// connection's index and generation, and skips drains that ended
     /// early, so ending one in the middle costs no scan.
