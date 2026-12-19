@@ -9,11 +9,12 @@
 //! allocations the worker made in those rounds. The allocator is
 //! process-wide, so this file is its own test binary and holds one test.
 //!
-//! The portable driver's send path allocates nothing per send: the driver
-//! reuses the vectors of completed sends (`Driver::spare_send_vecs`) and, in
-//! a `ringline_uring_backend` build, `UringBackend` reuses the send states
-//! of finished operations (`spare_sends`) and copies the bytes into
-//! `SendCopyPool` slots. On `MioBackend` a plaintext `send` copies its bytes
+//! A single-buffer plaintext send allocates nothing in the driver or the
+//! backend in steady state: the driver reuses the vectors of completed sends
+//! (`Driver::spare_send_vecs`) and, in a `ringline_uring_backend` build,
+//! `UringBackend` reuses the send states of finished operations
+//! (`spare_sends`) and the driver copies the bytes into `SendCopyPool`
+//! slots. Vectored, zero-copy and TLS sends are not counted here. On `MioBackend` a plaintext `send` copies its bytes
 //! into a `Vec` the connection's queue owns (`DriverCtx::send_inner`), which
 //! is one allocation per send; the test allows that one there.
 

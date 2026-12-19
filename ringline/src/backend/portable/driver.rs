@@ -4548,8 +4548,10 @@ impl Driver {
         let (mut entries, mut iov) = self.spare_send_vecs.pop().unwrap_or_default();
         let queue = &mut self.queued_sends[idx];
         let wanted = queue.len().min(MAX_SEND_IOVECS);
-        entries.reserve(wanted);
-        iov.reserve(wanted);
+        // Exact, so that an operation within `SPARE_SEND_VEC_CAP` does not
+        // grow a vector past it.
+        entries.reserve_exact(wanted);
+        iov.reserve_exact(wanted);
         let mut total = 0usize;
         let mut partial = false;
         #[cfg(uring_engine_only)]

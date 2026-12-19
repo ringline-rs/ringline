@@ -260,8 +260,9 @@ enum Room {
 
 /// A `Send`, `SendV`, or `SendZc` in progress. Boxed, so `msg` and `cur` stay
 /// put while a `SENDMSG` / `SENDMSG_ZC` names them. A finished operation's box
-/// goes to `UringBackend::spare_sends` only once none of its SQEs is in the
-/// kernel, and is reset to its initial state there (`recycle_send_state`).
+/// goes to `UringBackend::spare_sends` only once none of its SQEs is queued
+/// or in the kernel, and is reset to its initial state there
+/// (`recycle_send_state`).
 struct SendState {
     /// The operation's slices: one for a `Send`, a copy of the driver's
     /// array for a `SendV` or `SendZc`.
@@ -533,8 +534,8 @@ pub(crate) struct UringBackend {
     open: usize,
     ops: Vec<OpEntry>,
     free_ops: Vec<u32>,
-    /// Send states of finished operations, none named by an SQE in the
-    /// kernel, for reuse (`recycle_send_state`).
+    /// Send states of finished operations, none named by an SQE queued or in
+    /// the kernel, for reuse (`recycle_send_state`).
     spare_sends: Vec<Box<SendState>>,
     /// Operations submitted whose final completion is not posted.
     in_flight: usize,
@@ -3399,15 +3400,15 @@ impl UringBackend {
     }
 
     /// Keep `st`, reset to its initial state, in `spare_sends` for
-    /// `take_send_state`. Called only once no SQE of its operation is in
-    /// the kernel (`maybe_free`: the operation finished and every SQE,
+    /// `take_send_state`. Called only once no SQE of its operation is queued
+    /// or in the kernel (`maybe_free`: the operation finished and every SQE,
     /// zero-copy notifications included, has completed), or for a state no
-    /// SQE has named. Keeps at most `slots.len()` states (the driver has one
-    /// send in flight per descriptor, plus zero-copy sends that wait only
-    /// for notifications), and none whose `iov` or `cur` has capacity beyond
-    /// [`SPARE_SEND_IOVECS`].
+    /// SQE has named. Keeps at most `ops.len()` states, the most operations
+    /// that have been in the table at once (zero-copy sends that wait only
+    /// for notifications included), and none whose `iov` or `cur` has
+    /// capacity beyond [`SPARE_SEND_IOVECS`].
     fn recycle_send_state(&mut self, mut st: Box<SendState>) {
-        if self.spare_sends.len() >= self.slots.len()
+        if self.spare_sends.len() >= self.ops.len()
             || st.iov.capacity() > SPARE_SEND_IOVECS
             || st.cur.capacity() > SPARE_SEND_IOVECS
         {
@@ -4985,6 +4986,131 @@ mod tests {
             1,
             "the send state is kept once no SQE of the send is in the kernel"
         );
+        assert_initial(&b.spare_sends[0]);
+
+        assert_eq!(
+            b.drain(&mut out, Instant::now() + Duration::from_secs(5))
+                .expect("drain"),
+            0
+        );
+    }
+
+    /// Asserts that a kept send state holds nothing of its last operation.
+    fn assert_initial(st: &SendState) {
+        assert!(st.iov.is_empty() && st.cur.is_empty());
+        assert!(st.msg.msg_iov.is_null() && st.msg.msg_iovlen == 0);
+        assert_eq!((st.total, st.progress, st.reported), (0, 0, 0));
+        assert!(!st.vectored && !st.sending && !st.waiting && !st.waited);
+        assert!(!st.posted && !st.in_backstop && !st.op_done);
+        assert!(!st.zero_copy && st.fixed_buf.is_none());
+        assert!(!st.plain_send && !st.plain_msg && !st.zc_in_flight);
+        assert_eq!((st.last_send_len, st.notif_pending), (0, 0));
+    }
+
+    /// The states of zero-copy sends that wait only for their notifications
+    /// are all kept once the notifications arrive, also when there are more
+    /// of them than descriptors.
+    #[test]
+    fn states_of_zero_copy_sends_awaiting_notifications_are_kept() {
+        use crate::backend::completion_backend::contract::Harness;
+        const LEN: usize = 1024;
+        let mut h = LoopbackHarness::with_setup(UringBackend::setup);
+        let mut b = h.setup();
+        let (fd, mut peer) = h.stream(&mut b);
+        let mut out = Vec::new();
+        let sends = b.slots.len() + 4;
+        let payload: Vec<u8> = (0..sends * LEN).map(|i| (i % 251) as u8).collect();
+        for (i, chunk) in payload.chunks(LEN).enumerate() {
+            let ud = i as u64 + 1;
+            let iov = [iov_of(chunk)];
+            // SAFETY: `payload` outlives the sends and their notifications,
+            // which `drain` waits for; `submit` copies `iov`.
+            unsafe {
+                b.submit(
+                    Op::SendZc {
+                        fd,
+                        iov: iov.as_ptr(),
+                        iovcnt: 1,
+                        region: RegionId::UNREGISTERED,
+                    },
+                    ud,
+                )
+            }
+            .expect("submit SendZc");
+            assert_eq!(wait_final(&mut b, ud, &mut out).result, LEN as i32);
+        }
+        // Less than `sends` only when the kernel refused a zero-copy send
+        // and it went out as a copy.
+        let owed = b.in_flight;
+        let fell_back = out
+            .iter()
+            .any(|c| c.flags & (F_PROGRESS | F_NOTIF | F_MORE) == 0);
+        assert!(owed == sends || fell_back, "{owed} of {sends}: {out:?}");
+
+        let mut got = Vec::new();
+        let end = Instant::now() + Duration::from_secs(10);
+        while got.len() < payload.len() || b.in_flight > 0 {
+            assert!(Instant::now() < end, "{} owed: {out:?}", b.in_flight);
+            if got.len() < payload.len() {
+                h.peer_read(&mut b, &mut peer, &mut got);
+            }
+            b.wait(&mut out, Some(Duration::from_millis(10)))
+                .expect("wait");
+        }
+        assert_eq!(got, payload);
+        assert!(
+            b.spare_sends.len() >= owed,
+            "{} of {owed} states kept",
+            b.spare_sends.len()
+        );
+        b.spare_sends.iter().for_each(|st| assert_initial(st));
+
+        assert_eq!(
+            b.drain(&mut out, Instant::now() + Duration::from_secs(5))
+                .expect("drain"),
+            0
+        );
+    }
+
+    /// The state of a send that stopped for room is kept reset.
+    #[test]
+    fn state_of_a_send_that_stopped_for_room_is_reset() {
+        use crate::backend::completion_backend::contract::Harness;
+        let mut h = LoopbackHarness::with_setup(setup_without_fds);
+        let mut b = h.setup();
+        let (fd, mut peer) = h.stream(&mut b);
+        let mut out = Vec::new();
+        let payload: Vec<u8> = (0..16usize << 20).map(|i| (i % 251) as u8).collect();
+        // SAFETY: `payload` outlives the send's completion below.
+        unsafe {
+            b.submit(
+                Op::Send {
+                    fd,
+                    buf: payload.as_ptr(),
+                    len: payload.len() as u32,
+                },
+                1,
+            )
+        }
+        .expect("submit Send");
+        let end = Instant::now() + Duration::from_secs(30);
+        while !out.iter().any(|c| c.flags & F_WAITED != 0) {
+            assert!(Instant::now() < end, "the send did not stop: {out:?}");
+            b.wait(&mut out, Some(Duration::from_millis(10)))
+                .expect("wait");
+        }
+        let mut got = Vec::new();
+        while got.len() < payload.len() || b.spare_sends.is_empty() {
+            assert!(Instant::now() < end, "{} bytes read", got.len());
+            if got.len() < payload.len() {
+                h.peer_read(&mut b, &mut peer, &mut got);
+            }
+            b.wait(&mut out, Some(Duration::from_millis(1)))
+                .expect("wait");
+        }
+        assert!(got == payload, "the bytes differ");
+        assert_eq!(b.spare_sends.len(), 1);
+        assert_initial(&b.spare_sends[0]);
 
         assert_eq!(
             b.drain(&mut out, Instant::now() + Duration::from_secs(5))
@@ -5020,16 +5146,11 @@ mod tests {
         assert_eq!(wait_final(&mut b, 1, &mut out).result, 1000);
         assert_eq!(b.spare_sends.len(), 1, "the finished SendV's state is kept");
         let kept: *const SendState = &*b.spare_sends[0];
-        {
-            let st = &b.spare_sends[0];
-            assert!(st.iov.is_empty() && st.cur.is_empty());
-            assert!(st.iov.capacity() >= 2, "the slices' capacity is kept");
-            assert!(st.msg.msg_iov.is_null() && st.msg.msg_iovlen == 0);
-            assert_eq!((st.total, st.progress, st.reported), (0, 0, 0));
-            assert!(!st.vectored && !st.sending && !st.waiting && !st.waited);
-            assert!(!st.posted && !st.in_backstop && !st.op_done);
-            assert!(!st.zero_copy && st.fixed_buf.is_none() && st.notif_pending == 0);
-        }
+        assert_initial(&b.spare_sends[0]);
+        assert!(
+            b.spare_sends[0].iov.capacity() >= 2,
+            "the slices' capacity is kept"
+        );
         // SAFETY: `second` outlives the send's completion below.
         unsafe {
             b.submit(
