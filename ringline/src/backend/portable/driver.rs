@@ -4539,12 +4539,6 @@ impl Driver {
         #[cfg(uring_engine_only)]
         let is_tls = self.backend_conns[idx].tls
             || self.tls_table.as_ref().is_some_and(|t| t.has(conn_index));
-        #[cfg(uring_engine_only)]
-        let is_unix = self
-            .connections
-            .get(conn_index)
-            .is_some_and(|c| matches!(c.peer_addr, Some(crate::connection::PeerAddr::Unix(_))))
-            || self.backend.is_unix(fd);
         let (mut entries, mut iov) = self.spare_send_vecs.pop().unwrap_or_default();
         let queue = &mut self.queued_sends[idx];
         // At most `SPARE_SEND_VEC_CAP`, and exact, so that an operation within
@@ -4612,6 +4606,10 @@ impl Driver {
         #[cfg(uring_engine_only)]
         if entries.is_empty() && is_tls {
             use crate::buffer::send_slab::MAX_IOVECS;
+            let is_unix =
+                self.connections.get(conn_index).is_some_and(|c| {
+                    matches!(c.peer_addr, Some(crate::connection::PeerAddr::Unix(_)))
+                }) || self.backend.is_unix(fd);
             let mut run_len = 0usize;
             let mut run_total = 0usize;
             for entry in queue.iter().take(MAX_IOVECS) {
@@ -4680,6 +4678,9 @@ impl Driver {
             }
         }
 
+        // `PoolSlot` entries this loop takes, for `copy_run_slots`.
+        #[cfg(uring_engine_only)]
+        let mut pool_slot_entries = 0usize;
         if entries.is_empty() {
             while let Some(front) = queue.front() {
                 #[cfg(uring_engine_only)]
@@ -4690,18 +4691,19 @@ impl Driver {
                     break;
                 }
                 #[cfg(uring_engine_only)]
-                let (base_ptr, rest_len) = match front.extra {
+                let (base_ptr, rest_len, is_pool_slot) = match front.extra {
                     Some(SendExtra::PoolSlot { ptr, len, .. }) => (
                         // SAFETY: `front.offset <= len` inside the pool slot.
                         unsafe { ptr.add(front.offset) },
                         len - front.offset,
+                        true,
                     ),
                     Some(SendExtra::ZeroCopy { .. } | SendExtra::SlabOwned { .. }) => {
                         unreachable!()
                     }
                     None => {
                         let rest = &front.data[front.offset..];
-                        (rest.as_ptr(), rest.len())
+                        (rest.as_ptr(), rest.len(), false)
                     }
                 };
                 #[cfg(not(uring_engine_only))]
@@ -4727,6 +4729,10 @@ impl Driver {
                     });
                 }
                 total += take;
+                #[cfg(uring_engine_only)]
+                {
+                    pool_slot_entries += usize::from(is_pool_slot);
+                }
                 entries.push(queue.pop_front().expect("front exists"));
                 if partial {
                     break;
@@ -4734,16 +4740,8 @@ impl Driver {
             }
         }
         #[cfg(uring_engine_only)]
-        let copy_run_slots = if zc_send.is_none() {
-            let count = entries
-                .iter()
-                .filter(|e| matches!(e.extra, Some(SendExtra::PoolSlot { .. })))
-                .count();
-            if count >= 2 {
-                count.min(u8::MAX as usize) as u8
-            } else {
-                0
-            }
+        let copy_run_slots = if zc_send.is_none() && pool_slot_entries >= 2 {
+            pool_slot_entries.min(u8::MAX as usize) as u8
         } else {
             0
         };
