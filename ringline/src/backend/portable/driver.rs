@@ -4896,23 +4896,29 @@ impl Driver {
     /// released here (never during `progress_send`, while the backend still
     /// references the slot's bytes).
     fn settle_entries(&mut self, idx: usize, in_flight: &mut InFlightSend) {
-        let mut entries = std::mem::take(&mut in_flight.entries);
+        let entries = &mut in_flight.entries;
         if in_flight.partial
             && let Some(mut last) = entries.pop()
         {
             last.offset += in_flight.total;
             self.queued_sends[idx].push_front(last);
         }
-        // Release pool slots of completed entries, including any whose send_id
-        // already settled on an earlier progress completion.
-        #[cfg(uring_engine_only)]
-        self.release_pool_slot_entries(&mut entries);
-        // The first `settled` settled on progress completions.
-        for mut entry in entries.drain(..).skip(in_flight.settled) {
-            self.settle_entry(idx, &mut entry);
+        // One pass, in place: release the pool slot of every completed
+        // entry, including any whose send_id already settled on an earlier
+        // progress completion, and settle the rest (the first `settled`
+        // settled on progress completions).
+        for (i, entry) in entries.iter_mut().enumerate() {
+            #[cfg(uring_engine_only)]
+            if let Some(SendExtra::PoolSlot { slot, .. }) = entry.extra.take() {
+                self.send_copy_pool.release(slot);
+                self.capacity_released = true;
+            }
+            if i >= in_flight.settled {
+                self.settle_entry(idx, entry);
+            }
         }
         // Empty, with its capacity, for `recycle_send_vecs`.
-        in_flight.entries = entries;
+        entries.clear();
     }
 
     /// Keep the `entries` and `iov` vectors of a send whose operation has
