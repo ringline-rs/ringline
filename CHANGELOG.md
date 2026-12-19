@@ -886,6 +886,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ### Performance
 
 - mio (the portable driver, including the `ringline_uring_backend` build):
+  a completed send operation's queued sends are settled and their send-pool
+  slots released in one pass. In the opt-in portable-driver build on
+  io_uring, a plaintext send no longer looks up the connection's peer
+  address and `AF_UNIX` flag, which only the TLS zero-copy path reads, and
+  the backend resets the state it keeps for a finished send in place.
+  Behaviour is unchanged; instructions per operation were not measured.
+
+- mio (the portable driver, including the `ringline_uring_backend` build):
   the driver reuses the entry and iovec vectors of completed send operations,
   so an operation of up to 64 queued sends normally allocates neither; a
   larger one still allocates both. In the opt-in portable-driver build on
