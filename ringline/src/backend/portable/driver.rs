@@ -438,8 +438,9 @@ pub(crate) enum SendEntries {
     /// vector: the common send, which then takes no vector from
     /// `Driver::spare_send_vecs`.
     One(PendingSend),
-    /// Any other number of entries, or one `SendExtra::ZeroCopy` entry,
-    /// whose `Op::SendV` or `Op::SendZc` names `InFlightSend::iov`.
+    /// The entries of a send taken from a queue of several, or one
+    /// `SendExtra::ZeroCopy` entry. The operation's slices are in
+    /// `InFlightSend::iov`.
     Many(Vec<PendingSend>),
 }
 
@@ -1330,7 +1331,7 @@ pub(crate) struct Driver {
     pub(crate) send_slots_free: Vec<u32>,
     /// Empty `entries` and `iov` vectors of completed sends, which
     /// `submit_sends` reuses so that a send allocates neither
-    /// (`recycle_send_vecs`). At most `send_slots.len()` pairs, and only
+    /// (`keep_send_vecs`). At most `send_slots.len()` pairs, and only
     /// vectors with capacity for at most [`SPARE_SEND_VEC_CAP`] elements.
     pub(crate) spare_send_vecs: Vec<(Vec<PendingSend>, Vec<libc::iovec>)>,
     /// `send_slots` entries submitted since the last backend wait. After the
@@ -4613,7 +4614,8 @@ impl Driver {
         // The common send, one entry and not zero-copy, goes out as one
         // `Op::Send` naming the entry's unsent bytes, with no vectors. A
         // coalesced TLS run needs two entries, so it is never this.
-        let mut one_buf: *const u8 = std::ptr::null();
+        // `one` is where those bytes start.
+        let mut one: Option<*const u8> = None;
         let (entries, iov) = if queue.len() == 1 && !front_zero_copy {
             let entry = queue.pop_front().expect("one entry");
             let (base_ptr, rest_len, _) = entry.unsent();
@@ -4625,7 +4627,7 @@ impl Driver {
             } else {
                 total = rest_len;
             }
-            one_buf = base_ptr;
+            one = Some(base_ptr);
             (SendEntries::One(entry), Vec::new())
         } else {
             #[cfg(uring_engine_only)]
@@ -4855,12 +4857,11 @@ impl Driver {
             self.submit_sends(conn_index);
             return;
         }
-        let one = matches!(in_flight.entries, SendEntries::One(_));
         #[cfg(uring_engine_only)]
-        let op = if one {
+        let op = if let Some(buf) = one {
             Op::Send {
                 fd,
-                buf: one_buf,
+                buf,
                 len: total as u32,
             }
         } else if let Some((_, region)) = zc_send {
@@ -4884,10 +4885,10 @@ impl Driver {
             }
         };
         #[cfg(not(uring_engine_only))]
-        let op = if one {
+        let op = if let Some(buf) = one {
             Op::Send {
                 fd,
-                buf: one_buf,
+                buf,
                 len: total as u32,
             }
         } else if in_flight.iov.len() == 1 {
@@ -4975,7 +4976,7 @@ impl Driver {
 
     /// Settle the entries of a completed `Send`, `SendV` or `SendZc` that no
     /// progress completion settled (`settle_entry`), then keep its vectors
-    /// (`recycle_send_vecs`). The last entry of a `partial` operation goes
+    /// (`keep_send_vecs`). The last entry of a `partial` operation goes
     /// back to the front of the queue with its offset moved on. Any
     /// `SendExtra::PoolSlot` held by completed entries is released here
     /// (never during `progress_send`, while the backend still references the
