@@ -279,6 +279,11 @@ impl CloseDrains {
 /// The most queued entries one `SendV` carries.
 pub(crate) const MAX_SEND_IOVECS: usize = 1024;
 
+/// The largest capacity, in elements, of an `entries` or `iov` vector that
+/// `Driver::spare_send_vecs` keeps for reuse; a larger one is freed when its
+/// send completes.
+pub(crate) const SPARE_SEND_VEC_CAP: usize = 64;
+
 /// The most bytes one `Send` or `SendV` carries: a completion reports the
 /// length as an `i32`. An entry longer than this goes out in several
 /// operations. `Driver::max_send_bytes` holds it; a unit test lowers that
@@ -1265,6 +1270,11 @@ pub(crate) struct Driver {
     /// `user_data` carries; `send_slots_free` lists the empty slots.
     pub(crate) send_slots: Vec<Option<InFlightSend>>,
     pub(crate) send_slots_free: Vec<u32>,
+    /// Empty `entries` and `iov` vectors of completed sends, which
+    /// `submit_sends` reuses so that a send allocates neither
+    /// (`recycle_send_vecs`). At most `send_slots.len()` pairs, and only
+    /// vectors with capacity for at most [`SPARE_SEND_VEC_CAP`] elements.
+    pub(crate) spare_send_vecs: Vec<(Vec<PendingSend>, Vec<libc::iovec>)>,
     /// `send_slots` entries submitted since the last backend wait. After the
     /// next wait, those still in flight waited for room
     /// (`note_sends_waited`), unless `infer_send_waits` is off; one that
@@ -2672,6 +2682,7 @@ impl Driver {
             queued_sends: (0..max_conn).map(|_| VecDeque::new()).collect(),
             send_slots: Vec::new(),
             send_slots_free: Vec::new(),
+            spare_send_vecs: Vec::new(),
             sends_submitted: Vec::new(),
             infer_send_waits,
             max_send_bytes: MAX_SEND_BYTES,
@@ -4534,9 +4545,13 @@ impl Driver {
             .get(conn_index)
             .is_some_and(|c| matches!(c.peer_addr, Some(crate::connection::PeerAddr::Unix(_))))
             || self.backend.is_unix(fd);
+        let (mut entries, mut iov) = self.spare_send_vecs.pop().unwrap_or_default();
         let queue = &mut self.queued_sends[idx];
-        let mut entries = Vec::with_capacity(queue.len().min(MAX_SEND_IOVECS));
-        let mut iov = Vec::with_capacity(queue.len().min(MAX_SEND_IOVECS));
+        // At most `SPARE_SEND_VEC_CAP`, and exact, so that an operation within
+        // it keeps its vectors; a larger one grows them as it pushes.
+        let wanted = queue.len().min(SPARE_SEND_VEC_CAP);
+        entries.reserve_exact(wanted);
+        iov.reserve_exact(wanted);
         let mut total = 0usize;
         let mut partial = false;
         #[cfg(uring_engine_only)]
@@ -4771,6 +4786,7 @@ impl Driver {
                     }
                 }
             }
+            self.recycle_send_vecs(in_flight);
             self.submit_sends(conn_index);
             return;
         }
@@ -4892,9 +4908,37 @@ impl Driver {
         #[cfg(uring_engine_only)]
         self.release_pool_slot_entries(&mut entries);
         // The first `settled` settled on progress completions.
-        for mut entry in entries.into_iter().skip(in_flight.settled) {
+        for mut entry in entries.drain(..).skip(in_flight.settled) {
             self.settle_entry(idx, &mut entry);
         }
+        // Empty, with its capacity, for `recycle_send_vecs`.
+        in_flight.entries = entries;
+    }
+
+    /// Keep the `entries` and `iov` vectors of a send whose operation has
+    /// completed, emptied, in `spare_send_vecs` for `submit_sends` to reuse.
+    /// The backend no longer reads `iov`: its final completion has arrived
+    /// (`MioBackend` reads the array until then, `UringBackend` copies it at
+    /// submission). Entries still in `entries` drop here. Keeps at most
+    /// `send_slots.len()` pairs, which is at least the number of sends in
+    /// flight at once, and neither vector with capacity beyond
+    /// [`SPARE_SEND_VEC_CAP`].
+    fn recycle_send_vecs(&mut self, in_flight: InFlightSend) {
+        let InFlightSend {
+            mut entries,
+            mut iov,
+            ..
+        } = in_flight;
+        if self.spare_send_vecs.len() >= self.send_slots.len()
+            || entries.capacity() > SPARE_SEND_VEC_CAP
+            || iov.capacity() > SPARE_SEND_VEC_CAP
+            || (entries.capacity() == 0 && iov.capacity() == 0)
+        {
+            return;
+        }
+        entries.clear();
+        iov.clear();
+        self.spare_send_vecs.push((entries, iov));
     }
 
     /// Release every `SendExtra::PoolSlot` in `entries` once the backend's
@@ -5131,6 +5175,7 @@ impl Driver {
                     self.finish_zc_slab(slot, conn_index, generation, slab_idx, has_more, true);
                 }
             }
+            self.recycle_send_vecs(in_flight);
             return None;
         }
         self.backend_conns[idx].send = SendSide::Idle;
@@ -5154,6 +5199,7 @@ impl Driver {
                     self.finish_zc_slab(slot, conn_index, generation, slab_idx, has_more, true);
                 }
             }
+            self.recycle_send_vecs(in_flight);
             return Some((conn_index, err));
         }
         debug_assert_eq!(
@@ -5174,6 +5220,7 @@ impl Driver {
         if let Some(slab_idx) = zc_slab {
             self.finish_zc_slab(slot, conn_index, generation, slab_idx, has_more, !partial);
         }
+        self.recycle_send_vecs(in_flight);
         if self.sends_outstanding(idx)
             || self
                 .connections
@@ -5884,6 +5931,58 @@ pub(crate) mod tests {
         let mut buf = [0u8; 5];
         client.read_exact(&mut buf).expect("read the sent bytes");
         assert_eq!(&buf, b"hello");
+    }
+
+    /// A completed send's emptied `entries` and `iov` go to
+    /// `spare_send_vecs`, and the next send takes them; vectors grown past
+    /// `SPARE_SEND_VEC_CAP` are freed instead. The bytes arrive in order.
+    #[test]
+    fn completed_send_vectors_are_reused_up_to_the_cap() {
+        let config = test_config();
+        let (mut driver, _wake) = test_driver(&config);
+        let (conn_index, mut client) = attach_conn(&mut driver);
+        let idx = conn_index as usize;
+
+        driver.queue_send(idx, PendingSend::plain(b"one".to_vec()));
+        assert!(pump_until_sent(&mut driver, conn_index).is_empty());
+        assert_eq!(driver.spare_send_vecs.len(), 1, "the vectors are kept");
+        let (entries, iov) = &driver.spare_send_vecs[0];
+        assert!(entries.is_empty() && iov.is_empty());
+        let kept = iov.as_ptr();
+
+        driver.queue_send(idx, PendingSend::plain(b"two".to_vec()));
+        driver.submit_sends(conn_index);
+        let SendSide::Send { slot } = driver.backend_conns[idx].send else {
+            panic!("the send is in flight");
+        };
+        assert!(driver.spare_send_vecs.is_empty(), "the send took them");
+        assert_eq!(
+            driver.send_slots[slot as usize]
+                .as_ref()
+                .expect("in flight")
+                .iov
+                .as_ptr(),
+            kept,
+            "the same iovec allocation"
+        );
+        assert!(pump_until_sent(&mut driver, conn_index).is_empty());
+        assert_eq!(driver.spare_send_vecs.len(), 1);
+
+        // One `SendV` of more entries than the cap grows both vectors past
+        // it, so they are not kept.
+        let many = SPARE_SEND_VEC_CAP + 1;
+        for i in 0..many {
+            driver.queue_send(idx, PendingSend::plain(vec![b'a' + (i % 26) as u8]));
+        }
+        assert!(pump_until_sent(&mut driver, conn_index).is_empty());
+        assert!(driver.spare_send_vecs.is_empty(), "too large to keep");
+
+        let mut buf = vec![0u8; 6 + many];
+        client.read_exact(&mut buf).expect("read the sent bytes");
+        assert_eq!(&buf[..6], b"onetwo");
+        for (i, &b) in buf[6..].iter().enumerate() {
+            assert_eq!(b, b'a' + (i % 26) as u8, "byte {i} of the SendV");
+        }
     }
 
     /// `CloseDrains` keeps drains in deadline order, finds one by its

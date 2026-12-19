@@ -885,6 +885,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Performance
 
+- mio (the portable driver, including the `ringline_uring_backend` build):
+  the driver reuses the entry and iovec vectors of completed send operations,
+  so an operation of up to 64 queued sends normally allocates neither; a
+  larger one still allocates both. In the opt-in portable-driver build on
+  io_uring (`RUSTFLAGS="--cfg ringline_uring_backend"` on Linux 6.8+), the
+  backend also reuses the state it keeps for each send operation, so a
+  single-buffer plaintext `send` there, which made four heap allocations,
+  makes none in steady state. On `MioBackend`, receive and send completions
+  no longer go through a temporary `Vec` per readiness pass, and a plaintext
+  `send` still copies its bytes into a `Vec` the connection's queue owns.
+  Throughput and latency were not measured.
+
 - In the opt-in portable-driver build on io_uring
   (`RUSTFLAGS="--cfg ringline_uring_backend"` on Linux 6.8+), a worker submits
   queued sends and flushes the ring partway through a pass over its ready

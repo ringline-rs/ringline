@@ -259,7 +259,10 @@ enum Room {
 }
 
 /// A `Send`, `SendV`, or `SendZc` in progress. Boxed, so `msg` and `cur` stay
-/// put while a `SENDMSG` / `SENDMSG_ZC` names them.
+/// put while a `SENDMSG` / `SENDMSG_ZC` names them. A finished operation's box
+/// goes to `UringBackend::spare_sends` only once none of its SQEs is queued
+/// or in the kernel, and is reset to its initial state there
+/// (`recycle_send_state`).
 struct SendState {
     /// The operation's slices: one for a `Send`, a copy of the driver's
     /// array for a `SendV` or `SendZc`.
@@ -316,6 +319,41 @@ struct SendState {
     /// The operation completion (with `F_MORE`) has been posted, and this
     /// entry now waits only for `notif_pending` to reach 0 to post `F_NOTIF`.
     op_done: bool,
+}
+
+/// The largest capacity, in slices, of a `SendState`'s `iov` or `cur` that
+/// `UringBackend::spare_sends` keeps; a state with a larger one is freed.
+const SPARE_SEND_IOVECS: usize = 64;
+
+impl SendState {
+    /// A state with no operation: `iov` and `cur` as given (empty), every
+    /// other field zero, `false` or `None`.
+    fn initial(iov: Vec<libc::iovec>, cur: Vec<libc::iovec>) -> Self {
+        debug_assert!(iov.is_empty() && cur.is_empty());
+        SendState {
+            iov,
+            vectored: false,
+            cur,
+            // SAFETY: a zeroed `msghdr` is valid (no name, no control).
+            msg: unsafe { std::mem::zeroed() },
+            total: 0,
+            progress: 0,
+            reported: 0,
+            posted: false,
+            waited: false,
+            sending: false,
+            waiting: false,
+            in_backstop: false,
+            zero_copy: false,
+            fixed_buf: None,
+            plain_send: false,
+            plain_msg: false,
+            last_send_len: 0,
+            zc_in_flight: false,
+            notif_pending: 0,
+            op_done: false,
+        }
+    }
 }
 
 /// Lifecycle phase of an in-flight [`Op::OpenAt`].
@@ -496,6 +534,12 @@ pub(crate) struct UringBackend {
     open: usize,
     ops: Vec<OpEntry>,
     free_ops: Vec<u32>,
+    /// Send states of finished operations, none named by an SQE queued or in
+    /// the kernel, for reuse (`recycle_send_state`).
+    // Boxed because the state goes back into `Kind::Send`, which holds a box:
+    // an SQE names `msg`, so its address must not change while `ops` grows.
+    #[allow(clippy::vec_box)]
+    spare_sends: Vec<Box<SendState>>,
     /// Operations submitted whose final completion is not posted.
     in_flight: usize,
     /// SQEs pushed (or queued in `overflow`) whose final completion has not
@@ -627,6 +671,7 @@ impl UringBackend {
             open: 0,
             ops: Vec::new(),
             free_ops: Vec::new(),
+            spare_sends: Vec::new(),
             in_flight: 0,
             kernel_sqes: 0,
             overflow: VecDeque::new(),
@@ -1116,8 +1161,11 @@ impl UringBackend {
     fn maybe_free(&mut self, index: u32) {
         let e = &mut self.ops[index as usize];
         if e.finished && e.sqes == 0 {
-            e.kind = Kind::File;
+            let kind = std::mem::replace(&mut e.kind, Kind::File);
             self.free_ops.push(index);
+            if let Kind::Send(st) = kind {
+                self.recycle_send_state(st);
+            }
         }
     }
 
@@ -2705,16 +2753,20 @@ impl CompletionBackend for UringBackend {
                 self.arm_poll_in(index, libc::POLLRDHUP as u32);
             }
             Op::Send { buf, len, .. } if stream => {
-                let iov = vec![libc::iovec {
+                let mut st = self.take_send_state();
+                st.iov.push(libc::iovec {
                     iov_base: buf as *mut libc::c_void,
                     iov_len: len as usize,
-                }];
-                self.submit_send(user_data, slot, iov, false, false, None);
+                });
+                self.submit_send(user_data, slot, st, false, false, None);
             }
             Op::SendV { iov, iovcnt, .. } if stream => {
+                let mut st = self.take_send_state();
                 // SAFETY: the iovec array is valid from `submit` on.
-                let iov = unsafe { std::slice::from_raw_parts(iov, iovcnt as usize) }.to_vec();
-                self.submit_send(user_data, slot, iov, true, false, None);
+                let raw_iov = unsafe { std::slice::from_raw_parts(iov, iovcnt as usize) };
+                st.iov.reserve_exact(raw_iov.len());
+                st.iov.extend_from_slice(raw_iov);
+                self.submit_send(user_data, slot, st, true, false, None);
             }
             Op::SendZc {
                 iov,
@@ -2744,10 +2796,11 @@ impl CompletionBackend for UringBackend {
                 } else {
                     None
                 };
-                let iov: Vec<libc::iovec> =
-                    raw_iov.iter().copied().filter(|v| v.iov_len > 0).collect();
-                let vectored = iov.len() > 1;
-                self.submit_send(user_data, slot, iov, vectored, true, reg_slot);
+                let mut st = self.take_send_state();
+                st.iov
+                    .extend(raw_iov.iter().copied().filter(|v| v.iov_len > 0));
+                let vectored = st.iov.len() > 1;
+                self.submit_send(user_data, slot, st, vectored, true, reg_slot);
             }
             Op::Writable { .. } if stream => {
                 let index = self.new_op(user_data, slot, Kind::Writable { probing: false });
@@ -3306,17 +3359,19 @@ impl UringBackend {
         &mut self,
         user_data: u64,
         slot: usize,
-        iov: Vec<libc::iovec>,
+        mut st: Box<SendState>,
         vectored: bool,
         zero_copy: bool,
         region: Option<u16>,
     ) {
-        let total: usize = iov.iter().map(|v| v.iov_len).sum();
+        let total: usize = st.iov.iter().map(|v| v.iov_len).sum();
         if total == 0 {
             self.complete_now(user_data, 0);
+            self.recycle_send_state(st);
             return;
         }
         let plain_msg = zero_copy && self.slots[slot].unix;
+        let slices = st.iov.len();
         let fixed_buf = region.filter(|&r| {
             let is_send_pool = Some(r) == self.send_pool_slot;
             if self.slots[slot].unix || (!is_send_pool && !self.fixed_buffer_sends) {
@@ -3325,37 +3380,50 @@ impl UringBackend {
             let modes = self
                 .fixed_send_allowed()
                 .for_region(self.fixed_buffers.base_pages(r));
-            if iov.len() > 1 {
+            if slices > 1 {
                 modes.multi
             } else {
                 modes.single
             }
         });
-        let st = Box::new(SendState {
-            iov,
-            vectored,
-            cur: Vec::new(),
-            // SAFETY: a zeroed `msghdr` is valid (no name, no control).
-            msg: unsafe { std::mem::zeroed() },
-            total,
-            progress: 0,
-            reported: 0,
-            posted: false,
-            waited: false,
-            sending: false,
-            waiting: false,
-            in_backstop: false,
-            zero_copy,
-            fixed_buf,
-            plain_send: false,
-            plain_msg,
-            last_send_len: 0,
-            zc_in_flight: false,
-            notif_pending: 0,
-            op_done: false,
-        });
+        st.vectored = vectored;
+        st.total = total;
+        st.zero_copy = zero_copy;
+        st.fixed_buf = fixed_buf;
+        st.plain_msg = plain_msg;
         let index = self.new_op(user_data, slot, Kind::Send(st));
         self.start_send(index);
+    }
+
+    /// A `SendState` in its initial state with empty `iov` and `cur`: one
+    /// from `spare_sends`, keeping its vectors' capacity, or a new one.
+    fn take_send_state(&mut self) -> Box<SendState> {
+        self.spare_sends
+            .pop()
+            .unwrap_or_else(|| Box::new(SendState::initial(Vec::new(), Vec::new())))
+    }
+
+    /// Keep `st`, reset to its initial state, in `spare_sends` for
+    /// `take_send_state`. Called only once no SQE of its operation is queued
+    /// or in the kernel (`maybe_free`: the operation finished and every SQE,
+    /// zero-copy notifications included, has completed), or for a state no
+    /// SQE has named. Keeps at most `ops.len()` states, the most operations
+    /// that have been in the table at once (zero-copy sends that wait only
+    /// for notifications included), and none whose `iov` or `cur` has
+    /// capacity beyond [`SPARE_SEND_IOVECS`].
+    fn recycle_send_state(&mut self, mut st: Box<SendState>) {
+        if self.spare_sends.len() >= self.ops.len()
+            || st.iov.capacity() > SPARE_SEND_IOVECS
+            || st.cur.capacity() > SPARE_SEND_IOVECS
+        {
+            return;
+        }
+        let mut iov = std::mem::take(&mut st.iov);
+        let mut cur = std::mem::take(&mut st.cur);
+        iov.clear();
+        cur.clear();
+        *st = SendState::initial(iov, cur);
+        self.spare_sends.push(st);
     }
 }
 
@@ -4886,6 +4954,10 @@ mod tests {
                 b.in_flight, 1,
                 "op stays counted in flight until F_NOTIF lands"
             );
+            assert!(
+                b.spare_sends.is_empty(),
+                "the send state is not reused while a notification is owed"
+            );
 
             // Before the peer reads, F_NOTIF must not have landed yet.
             b.wait(&mut out, Some(Duration::from_millis(20)))
@@ -4913,6 +4985,176 @@ mod tests {
             assert_eq!(notif.result, 0);
         }
         assert_eq!(b.in_flight, 0);
+        assert_eq!(
+            b.spare_sends.len(),
+            1,
+            "the send state is kept once no SQE of the send is in the kernel"
+        );
+        assert_initial(&b.spare_sends[0]);
+
+        assert_eq!(
+            b.drain(&mut out, Instant::now() + Duration::from_secs(5))
+                .expect("drain"),
+            0
+        );
+    }
+
+    /// Asserts that a kept send state holds nothing of its last operation.
+    fn assert_initial(st: &SendState) {
+        assert!(st.iov.is_empty() && st.cur.is_empty());
+        assert!(st.msg.msg_iov.is_null() && st.msg.msg_iovlen == 0);
+        assert_eq!((st.total, st.progress, st.reported), (0, 0, 0));
+        assert!(!st.vectored && !st.sending && !st.waiting && !st.waited);
+        assert!(!st.posted && !st.in_backstop && !st.op_done);
+        assert!(!st.zero_copy && st.fixed_buf.is_none());
+        assert!(!st.plain_send && !st.plain_msg && !st.zc_in_flight);
+        assert_eq!((st.last_send_len, st.notif_pending), (0, 0));
+    }
+
+    /// Every state in use at once is kept when its operation finishes, also
+    /// when there are more of them than descriptors, as with zero-copy sends
+    /// that wait only for their notifications. The operations are entered in
+    /// the op table and finished without the kernel, which decides when a
+    /// notification arrives.
+    #[test]
+    fn more_send_states_than_descriptors_are_kept() {
+        use crate::backend::completion_backend::contract::Harness;
+        let mut h = LoopbackHarness::with_setup(setup_without_fds);
+        let mut b = h.setup();
+        let (fd, _peer) = h.stream(&mut b);
+        let slot = b.live_slot(fd).expect("the stream is registered");
+        let sends = b.slots.len() + 4;
+        let ops: Vec<u32> = (0..sends as u64)
+            .map(|ud| {
+                let st = b.take_send_state();
+                b.in_flight += 1;
+                b.new_op(ud, slot, Kind::Send(st))
+            })
+            .collect();
+        assert!(b.spare_sends.is_empty());
+        for index in ops {
+            b.finish(index, 0, 0);
+        }
+        assert_eq!(b.spare_sends.len(), sends);
+
+        let mut out = Vec::new();
+        b.poll(&mut out).expect("poll");
+        assert_eq!(b.in_flight, 0);
+        assert_eq!(
+            b.drain(&mut out, Instant::now() + Duration::from_secs(5))
+                .expect("drain"),
+            0
+        );
+    }
+
+    /// The state of a send that stopped for room is kept reset.
+    #[test]
+    fn state_of_a_send_that_stopped_for_room_is_reset() {
+        use crate::backend::completion_backend::contract::Harness;
+        let mut h = LoopbackHarness::with_setup(setup_without_fds);
+        let mut b = h.setup();
+        let (fd, mut peer) = h.stream(&mut b);
+        let mut out: Vec<Completion> = Vec::new();
+        let payload: Vec<u8> = (0..h.unsendable_len()).map(|i| (i % 251) as u8).collect();
+        // SAFETY: `payload` outlives the send's completion below.
+        unsafe {
+            b.submit(
+                Op::Send {
+                    fd,
+                    buf: payload.as_ptr(),
+                    len: payload.len() as u32,
+                },
+                1,
+            )
+        }
+        .expect("submit Send");
+        let end = Instant::now() + Duration::from_secs(30);
+        while !out.iter().any(|c| c.flags & F_WAITED != 0) {
+            assert!(Instant::now() < end, "the send did not stop: {out:?}");
+            b.wait(&mut out, Some(Duration::from_millis(10)))
+                .expect("wait");
+        }
+        let mut got = Vec::new();
+        while got.len() < payload.len() || b.spare_sends.is_empty() {
+            assert!(Instant::now() < end, "{} bytes read", got.len());
+            if got.len() < payload.len() {
+                h.peer_read(&mut b, &mut peer, &mut got);
+            }
+            b.wait(&mut out, Some(Duration::from_millis(1)))
+                .expect("wait");
+        }
+        assert!(got == payload, "the bytes differ");
+        assert_eq!(b.spare_sends.len(), 1);
+        assert_initial(&b.spare_sends[0]);
+
+        assert_eq!(
+            b.drain(&mut out, Instant::now() + Duration::from_secs(5))
+                .expect("drain"),
+            0
+        );
+    }
+
+    /// A finished send's state goes to `spare_sends` reset, the next send
+    /// takes it, and the bytes of both sends reach the peer in order.
+    #[test]
+    fn finished_send_state_is_reset_and_reused() {
+        use crate::backend::completion_backend::contract::Harness;
+        let mut h = LoopbackHarness::with_setup(setup_without_fds);
+        let mut b = h.setup();
+        let (fd, mut peer) = h.stream(&mut b);
+        let mut out = Vec::new();
+        let first: Vec<u8> = (0..1000usize).map(|i| (i % 251) as u8).collect();
+        let second: Vec<u8> = (0..700usize).map(|i| (i % 13) as u8).collect();
+        let iov = [iov_of(&first[..300]), iov_of(&first[300..])];
+        // SAFETY: `first` and `iov` outlive the send's completion below.
+        unsafe {
+            b.submit(
+                Op::SendV {
+                    fd,
+                    iov: iov.as_ptr(),
+                    iovcnt: 2,
+                },
+                1,
+            )
+        }
+        .expect("submit SendV");
+        assert_eq!(wait_final(&mut b, 1, &mut out).result, 1000);
+        assert_eq!(b.spare_sends.len(), 1, "the finished SendV's state is kept");
+        let kept: *const SendState = &*b.spare_sends[0];
+        assert_initial(&b.spare_sends[0]);
+        assert!(
+            b.spare_sends[0].iov.capacity() >= 2,
+            "the slices' capacity is kept"
+        );
+        // SAFETY: `second` outlives the send's completion below.
+        unsafe {
+            b.submit(
+                Op::Send {
+                    fd,
+                    buf: second.as_ptr(),
+                    len: second.len() as u32,
+                },
+                2,
+            )
+        }
+        .expect("submit Send");
+        assert!(b.spare_sends.is_empty(), "the Send took the kept state");
+        assert_eq!(wait_final(&mut b, 2, &mut out).result, 700);
+        assert_eq!(b.spare_sends.len(), 1);
+        assert!(
+            std::ptr::eq(&*b.spare_sends[0], kept),
+            "the same box came back"
+        );
+
+        let mut got = Vec::new();
+        let end = Instant::now() + Duration::from_secs(10);
+        while got.len() < first.len() + second.len() {
+            assert!(Instant::now() < end, "peer read timed out");
+            h.peer_read(&mut b, &mut peer, &mut got);
+            b.poll(&mut out).expect("poll");
+        }
+        assert_eq!(&got[..first.len()], &first[..]);
+        assert_eq!(&got[first.len()..], &second[..]);
 
         assert_eq!(
             b.drain(&mut out, Instant::now() + Duration::from_secs(5))
