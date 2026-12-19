@@ -5050,6 +5050,9 @@ mod tests {
     fn assert_initial(st: &SendState) {
         assert!(st.iov.is_empty() && st.cur.is_empty());
         assert!(st.msg.msg_iov.is_null() && st.msg.msg_iovlen == 0);
+        assert!(st.msg.msg_name.is_null() && st.msg.msg_namelen == 0);
+        assert!(st.msg.msg_control.is_null() && st.msg.msg_controllen == 0);
+        assert_eq!(st.msg.msg_flags, 0);
         assert_eq!((st.total, st.progress, st.reported), (0, 0, 0));
         assert!(!st.vectored && !st.sending && !st.waiting && !st.waited);
         assert!(!st.posted && !st.in_backstop && !st.op_done);
