@@ -449,14 +449,14 @@ struct Args {
     #[arg(long, requires = "sqpoll")]
     sqpoll_cpu: Option<u32>,
 
-    /// (ringline echo, io_uring only, with `--echo-mode copy`) Answer each
-    /// `--msg-size` request with `--msg-size` bytes sent from a buffer
-    /// registered with `Runtime::register_region`, as guard parts
+    /// (ringline echo, with `--echo-mode copy`; needs the io_uring backend or a
+    /// `ringline_uring_backend` build) Answer each `--msg-size` request with
+    /// `--msg-size` bytes sent from a buffer registered with
+    /// `Runtime::register_region`, as guard parts
     /// (`send_parts().submit_batch`). With fixed-buffer sends enabled by the
     /// kernel probe, these sends name the region's buffer; a reply shorter
     /// than the runtime's `send_zc_threshold` (4096 bytes by default) is
-    /// copied into the send pool instead. The request's bytes
-    /// are not echoed back; `bench-client` checks only lengths. Prints the
+    /// copied into the send pool instead. The request's bytes are not echoed back; `bench-client` checks only lengths. Prints the
     /// probe's results at startup, and at shutdown the replies sent, the
     /// sends counted as fixed-buffer sends and the process's CPU time per GB
     /// sent.
@@ -840,6 +840,9 @@ fn run_ringline_proxy(cfg: ProxyCfg) {
     let api_name = match api {
         ProxyApi::Conn => "forward_to_conn",
     };
+    // Installed before the ready line, so a signal sent after it shuts the
+    // server down instead of ending the process.
+    ringline::signal::install();
     eprintln!(
         "bench-server: ready (backend={RINGLINE_BACKEND}, proxy -> {backend}, api={api_name})"
     );
@@ -885,6 +888,9 @@ fn run_ringline_segcache(cfg: SegcacheCfg) {
         .bind(cfg.addr)
         .launch::<segcache::SegcacheHandler>()
         .expect("failed to launch ringline server");
+    // Installed before the ready line, so a signal sent after it shuts the
+    // server down instead of ending the process.
+    ringline::signal::install();
     eprintln!("bench-server: ready (backend={RINGLINE_BACKEND}, protocol=segcache)");
     shutdown.wait_on_signal();
     dump_runtime_metrics(cfg.metrics_out.as_deref());
@@ -932,7 +938,7 @@ fn run_ringline(cfg: EchoCfg) {
             refuse("cannot be combined with --tls");
         }
         if !REGION_BACKEND {
-            refuse("needs the io_uring backend");
+            refuse("needs the io_uring backend or a ringline_uring_backend build");
         }
         // A send takes at most 8 guards (ringline's `MAX_GUARDS`).
         if r.parts == 0 || r.parts > 8 || r.parts > msg_size {
@@ -1206,6 +1212,9 @@ fn run_ringline(cfg: EchoCfg) {
         EchoMode::BytesAdmittedAwait => "bytes-admitted-await",
         EchoMode::BytesAdmittedTimeout => "bytes-admitted-timeout",
     };
+    // Installed before the ready line, so a signal sent after it shuts the
+    // server down instead of ending the process.
+    ringline::signal::install();
     eprintln!(
         "bench-server: ready (backend={RINGLINE_BACKEND}, echo_mode={mode}, sqpoll={}, service_time={service_time_us}us/req)",
         sqpoll.is_some()

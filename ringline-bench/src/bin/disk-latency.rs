@@ -2,7 +2,8 @@
 //!
 //! One worker runs `--qd` tasks, each with one operation in flight at a time,
 //! for `--warmup` and then `--duration` seconds. On mio the worker's disk-I/O
-//! pool gets `--qd` threads, so that all `--qd` operations run at once. Each
+//! pool gets `--qd` threads, so that all `--qd` operations run at once (a
+//! `ringline_uring_backend` build runs them on the ring and has no pool). Each
 //! operation transfers `--block-size` bytes at an offset chosen uniformly at
 //! random among the block-aligned offsets in `--span` bytes from `--offset`.
 //! Operations that start during the warmup are completed but not counted.
@@ -14,7 +15,8 @@
 //!   (`O_DIRECT` on Linux, `F_NOCACHE` on macOS).
 //! - `nvme-read`, `nvme-write`: `ringline::nvme_read` and `nvme_write` on an
 //!   NVMe generic character device (`/dev/ngXnY`) through
-//!   `IORING_OP_URING_CMD`. io_uring only.
+//!   `IORING_OP_URING_CMD`. They need the io_uring backend or a
+//!   `ringline_uring_backend` build.
 //!
 //! Writes overwrite the target's contents and need `--allow-write`.
 //!
@@ -405,7 +407,9 @@ fn check_args(args: &Args) -> Result<(), String> {
         return Err("--span must hold at least one block".into());
     }
     if args.op.nvme() && !NVME_BACKEND {
-        return Err("nvme-* operations need the io_uring backend".into());
+        return Err(
+            "nvme-* operations need the io_uring backend or a ringline_uring_backend build".into(),
+        );
     }
     Ok(())
 }
@@ -491,7 +495,10 @@ mod tests {
     #[cfg(not(any(has_io_uring, uring_engine_only)))]
     #[test]
     fn nvme_ops_are_refused_on_mio() {
-        let refusal = Err("nvme-* operations need the io_uring backend".to_string());
+        let refusal = Err(
+            "nvme-* operations need the io_uring backend or a ringline_uring_backend build"
+                .to_string(),
+        );
         assert_eq!(check_args(&parse("nvme-read", &[])), refusal);
         assert_eq!(
             check_args(&parse("nvme-write", &["--allow-write"])),
