@@ -354,6 +354,57 @@ impl SendState {
             op_done: false,
         }
     }
+
+    /// Return a finished state to [`initial`](Self::initial)'s values in
+    /// place, keeping the capacity of `iov` and `cur`. The destructuring
+    /// names every field, so a field added to the struct must be reset here
+    /// too.
+    fn reset(&mut self) {
+        let SendState {
+            iov,
+            vectored,
+            cur,
+            msg,
+            total,
+            progress,
+            reported,
+            posted,
+            waited,
+            sending,
+            waiting,
+            in_backstop,
+            zero_copy,
+            fixed_buf,
+            plain_send,
+            plain_msg,
+            last_send_len,
+            zc_in_flight,
+            notif_pending,
+            op_done,
+        } = self;
+        iov.clear();
+        *vectored = false;
+        cur.clear();
+        // `start_send` writes only these two fields; the rest stay zero.
+        msg.msg_iov = std::ptr::null_mut();
+        msg.msg_iovlen = 0;
+        *total = 0;
+        *progress = 0;
+        *reported = 0;
+        *posted = false;
+        *waited = false;
+        *sending = false;
+        *waiting = false;
+        *in_backstop = false;
+        *zero_copy = false;
+        *fixed_buf = None;
+        *plain_send = false;
+        *plain_msg = false;
+        *last_send_len = 0;
+        *zc_in_flight = false;
+        *notif_pending = 0;
+        *op_done = false;
+    }
 }
 
 /// Lifecycle phase of an in-flight [`Op::OpenAt`].
@@ -3418,11 +3469,7 @@ impl UringBackend {
         {
             return;
         }
-        let mut iov = std::mem::take(&mut st.iov);
-        let mut cur = std::mem::take(&mut st.cur);
-        iov.clear();
-        cur.clear();
-        *st = SendState::initial(iov, cur);
+        st.reset();
         self.spare_sends.push(st);
     }
 }
