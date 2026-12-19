@@ -456,10 +456,10 @@ struct Args {
     /// (`send_parts().submit_batch`). With fixed-buffer sends enabled by the
     /// kernel probe, these sends name the region's buffer; a reply shorter
     /// than the runtime's `send_zc_threshold` (4096 bytes by default) is
-    /// copied into the send pool instead. The request's bytes are not echoed back; `bench-client` checks only lengths. Prints the
-    /// probe's results at startup, and at shutdown the replies sent, the
-    /// sends counted as fixed-buffer sends and the process's CPU time per GB
-    /// sent.
+    /// copied into the send pool instead. The request's bytes are not echoed
+    /// back; `bench-client` checks only lengths. Prints the probe's results
+    /// at startup, and at shutdown the replies sent, the sends counted as
+    /// fixed-buffer sends and the process's CPU time per GB sent.
     #[arg(long, default_value_t = false)]
     registered_region: bool,
 
