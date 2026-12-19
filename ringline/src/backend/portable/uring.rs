@@ -536,6 +536,9 @@ pub(crate) struct UringBackend {
     free_ops: Vec<u32>,
     /// Send states of finished operations, none named by an SQE queued or in
     /// the kernel, for reuse (`recycle_send_state`).
+    // Boxed because the state goes back into `Kind::Send`, which holds a box:
+    // an SQE names `msg`, so its address must not change while `ops` grows.
+    #[allow(clippy::vec_box)]
     spare_sends: Vec<Box<SendState>>,
     /// Operations submitted whose final completion is not posted.
     in_flight: usize,
