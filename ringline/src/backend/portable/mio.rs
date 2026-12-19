@@ -840,7 +840,9 @@ impl MioBackend {
         let mut scratch = std::mem::take(&mut self.stage_scratch);
         let s = &mut self.slots[slot];
         let fd = s.sock.as_ref().map_or(-1, Sock::raw);
-        let mut done = Vec::new();
+        // Completions go straight to `ready`, in order: nothing else posts
+        // while the slot is borrowed.
+        let ready = &mut self.ready;
         while let Some(p) = s.recv.front() {
             let (ud, op) = (p.user_data, p.op);
             // Staged bytes answer a `Hangup` or a `Recv` without a call.
@@ -868,7 +870,11 @@ impl MioBackend {
                     _ => unreachable!("a datagram socket stages nothing"),
                 };
                 s.recv.pop_front();
-                done.push((ud, result));
+                ready.push(Completion {
+                    user_data: ud,
+                    result,
+                    flags: 0,
+                });
                 continue;
             }
             // With an error stored, the call runs even without the flag:
@@ -959,19 +965,22 @@ impl MioBackend {
                 }
             };
             s.recv.pop_front();
-            done.push((ud, result));
+            ready.push(Completion {
+                user_data: ud,
+                result,
+                flags: 0,
+            });
         }
         self.stage_scratch = scratch;
-        for (ud, result) in done {
-            self.complete(ud, result);
-        }
     }
 
     fn run_send_side(&mut self, slot: usize) {
         let s = &mut self.slots[slot];
         let batch = &mut self.iov_scratch;
         let fd = s.sock.as_ref().map_or(-1, Sock::raw);
-        let mut done = Vec::new();
+        // Completions go straight to `ready`, in order: nothing else posts
+        // while the slot is borrowed.
+        let done = &mut self.ready;
         'ops: while let Some(p) = s.send.front_mut() {
             let ud = p.user_data;
             let result = match p.op {
@@ -1128,7 +1137,6 @@ impl MioBackend {
                 flags,
             });
         }
-        self.ready.append(&mut done);
     }
 
     /// Register or arm mio for the directions that pending operations on

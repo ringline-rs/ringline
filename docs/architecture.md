@@ -362,6 +362,17 @@ Backpressure is bounded and explicit at each layer:
   bytes written so far, and each send whose bytes they cover settles then.
   Transient ring submission pressure is handled by retry lists where the
   operation permits it.
+- On mio, submitting a backend send operation makes no heap allocation once
+  the worker has warmed up. The driver keeps the emptied entry and iovec
+  vectors of each completed operation (`Driver::spare_send_vecs`): at most
+  as many pairs as `send_slots` has entries, and none with capacity beyond
+  64 elements. In the `ringline_uring_backend` build, `UringBackend` keeps
+  the boxed send state of each finished operation (`spare_sends`) once none
+  of its SQEs is in the kernel, zero-copy notifications included: at most as
+  many as it has descriptor slots, and none whose iovec vectors have room
+  for more than 64 slices. A plaintext `send` on `MioBackend` still copies
+  its bytes into a `Vec` the queue owns, one allocation per send; in the
+  `ringline_uring_backend` build it copies into `SendCopyPool` slots.
 
 An application's connection future returning is a close request, not permission
 to discard queued bytes. The io_uring driver marks `close_pending`, drains
