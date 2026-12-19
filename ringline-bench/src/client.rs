@@ -691,9 +691,10 @@ mod ringline_client {
             // of two, and a send takes one slot per message in it. With TLS
             // the slot holds one whole record (16448 is ringline's default
             // `send_copy_slot_size`; the unbuffered engine needs 16413 for a
-            // 16 KiB fragment). On io_uring a TLS send takes one slot per
-            // 16 KiB of plaintext, and admission needs one slot more. mio's
-            // `send` does not use the pool.
+            // 16 KiB fragment). On both io_uring builds a send copies into
+            // the pool, and a TLS send takes one slot per 16 KiB of
+            // plaintext, and admission needs one slot more. mio's `send`
+            // does not use the pool.
             let (slot, per_msg) = if tls {
                 (16448u32, send_len.div_ceil(16384) + 1)
             } else {
@@ -713,7 +714,7 @@ mod ringline_client {
             // a clamped pool is exactly the condition that produced the
             // collapse above, and it must not look like a server result.
             let slots = want_slots.min(u16::MAX as usize);
-            if cfg!(has_io_uring) && slots < want_slots {
+            if cfg!(any(has_io_uring, uring_engine_only)) && slots < want_slots {
                 eprintln!(
                     "bench-client: WARNING send-copy pool clamped to {slots} slots per worker \
                      (wanted {want_slots}: {per_worker} conns x {inflight} in-flight x \
