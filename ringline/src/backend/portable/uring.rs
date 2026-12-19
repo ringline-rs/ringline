@@ -354,6 +354,57 @@ impl SendState {
             op_done: false,
         }
     }
+
+    /// Return a finished state to [`initial`](Self::initial)'s values in
+    /// place, keeping the capacity of `iov` and `cur`. The destructuring
+    /// names every field, so a field added to the struct must be reset here
+    /// too.
+    fn reset(&mut self) {
+        let SendState {
+            iov,
+            vectored,
+            cur,
+            msg,
+            total,
+            progress,
+            reported,
+            posted,
+            waited,
+            sending,
+            waiting,
+            in_backstop,
+            zero_copy,
+            fixed_buf,
+            plain_send,
+            plain_msg,
+            last_send_len,
+            zc_in_flight,
+            notif_pending,
+            op_done,
+        } = self;
+        iov.clear();
+        *vectored = false;
+        cur.clear();
+        // `start_send` writes only these two fields; the rest stay zero.
+        msg.msg_iov = std::ptr::null_mut();
+        msg.msg_iovlen = 0;
+        *total = 0;
+        *progress = 0;
+        *reported = 0;
+        *posted = false;
+        *waited = false;
+        *sending = false;
+        *waiting = false;
+        *in_backstop = false;
+        *zero_copy = false;
+        *fixed_buf = None;
+        *plain_send = false;
+        *plain_msg = false;
+        *last_send_len = 0;
+        *zc_in_flight = false;
+        *notif_pending = 0;
+        *op_done = false;
+    }
 }
 
 /// Lifecycle phase of an in-flight [`Op::OpenAt`].
@@ -381,6 +432,18 @@ enum Kind {
         peeking: bool,
     },
     ReadClosed,
+    /// A stream `Op::Send` whose one `SEND` SQE is in flight, with no
+    /// `SendState`. `on_op_cqe` finishes one that wrote all `len` bytes when
+    /// no `Close` waits on the descriptor; any other completion first moves
+    /// it to `Kind::Send` with the state `start_send` would have left
+    /// (`promote_plain_send`). So it is never waiting for room, never has a
+    /// room poll, and always has its SQE in flight or queued in `overflow`
+    /// while unfinished, which is why the code that looks for a waiting
+    /// `Kind::Send` (a close, `drain`, the backstop) need not look for it.
+    PlainSend {
+        buf: *const u8,
+        len: u32,
+    },
     Send(Box<SendState>),
     /// `probing`: the poll reported an error and the `FIXED_FD_INSTALL` that
     /// reads `SO_ERROR` is in flight.
@@ -1552,6 +1615,49 @@ impl UringBackend {
             debug_assert!(false, "a completion outlived its operation");
             return;
         }
+        // The common completion is a `Recv` that read bytes or a `PlainSend`
+        // that wrote all `len` bytes. When the operation has only this SQE,
+        // no room poll and no notification owed, and no `Close` waits on the
+        // descriptor, finish it here with one lookup of the operation and
+        // one of the slot. This does what the path below does for it
+        // (`on_main`, `finish`, `maybe_free`), and `try_close` has nothing
+        // to do.
+        if tag == TAG_MAIN
+            && e.sqes == 1
+            && !e.finished
+            && e.room == Room::None
+            && e.slot != DETACHED_SLOT
+            && !cqueue::more(flags)
+        {
+            let direct = match e.kind {
+                Kind::Recv { probe: false, .. } => res > 0,
+                Kind::PlainSend { len, .. } => res >= 0 && res as u32 == len,
+                _ => false,
+            };
+            let s = &mut self.slots[e.slot as usize];
+            if direct && s.close.is_none() {
+                if matches!(e.kind, Kind::Recv { .. }) {
+                    s.recv_drained = !cqueue::sock_nonempty(flags);
+                }
+                s.sqes -= 1;
+                if let Some(pos) = s.ops.iter().position(|&i| i == index) {
+                    s.ops.swap_remove(pos);
+                }
+                e.sqes = 0;
+                e.finished = true;
+                // Neither kind owns anything to drop.
+                e.kind = Kind::File;
+                let user_data = e.user_data;
+                self.kernel_sqes -= 1;
+                self.free_ops.push(index);
+                self.ready.push(Completion {
+                    user_data,
+                    result: res,
+                    flags: 0,
+                });
+                return;
+            }
+        }
         let more = (tag == TAG_ROOM || tag == TAG_MAIN) && cqueue::more(flags);
         let slot = e.slot;
         if !more {
@@ -1688,6 +1794,10 @@ impl UringBackend {
             }
             // The poll fired: the peer's end or an error.
             Kind::ReadClosed => self.finish(index, res.min(0), 0),
+            &mut Kind::PlainSend { buf, len } => {
+                self.promote_plain_send(index, buf, len);
+                self.on_main(index, res, flags);
+            }
             Kind::Send(st) => {
                 if cqueue::notif(flags) {
                     st.notif_pending -= 1;
@@ -2753,12 +2863,25 @@ impl CompletionBackend for UringBackend {
                 self.arm_poll_in(index, libc::POLLRDHUP as u32);
             }
             Op::Send { buf, len, .. } if stream => {
-                let mut st = self.take_send_state();
-                st.iov.push(libc::iovec {
-                    iov_base: buf as *mut libc::c_void,
-                    iov_len: len as usize,
-                });
-                self.submit_send(user_data, slot, st, false, false, None);
+                if len == 0 {
+                    self.complete_now(user_data, 0);
+                    return Ok(());
+                }
+                let index = self.new_op(user_data, slot, Kind::PlainSend { buf, len });
+                // SAFETY: the driver keeps `buf..buf + len` valid until the
+                // final completion.
+                unsafe {
+                    self.push_op(
+                        index,
+                        TAG_MAIN,
+                        sqe::Op::Send {
+                            fd,
+                            buf,
+                            len,
+                            flags: crate::completion::STREAM_SEND_FLAGS,
+                        },
+                    )
+                };
             }
             Op::SendV { iov, iovcnt, .. } if stream => {
                 let mut st = self.take_send_state();
@@ -3395,6 +3518,23 @@ impl UringBackend {
         self.start_send(index);
     }
 
+    /// Move `Kind::PlainSend` operation `index`, whose `SEND` of `len` bytes
+    /// from `buf` has just completed, to `Kind::Send` with the state
+    /// `submit_send` and `start_send` give a one-slice `Op::Send` while its
+    /// first `SEND` is in flight, so that `on_main` handles the completion
+    /// as it handles that state's.
+    fn promote_plain_send(&mut self, index: u32, buf: *const u8, len: u32) {
+        let mut st = self.take_send_state();
+        st.iov.push(libc::iovec {
+            iov_base: buf as *mut libc::c_void,
+            iov_len: len as usize,
+        });
+        st.total = len as usize;
+        st.sending = true;
+        st.last_send_len = len as usize;
+        self.ops[index as usize].kind = Kind::Send(st);
+    }
+
     /// A `SendState` in its initial state with empty `iov` and `cur`: one
     /// from `spare_sends`, keeping its vectors' capacity, or a new one.
     fn take_send_state(&mut self) -> Box<SendState> {
@@ -3418,11 +3558,7 @@ impl UringBackend {
         {
             return;
         }
-        let mut iov = std::mem::take(&mut st.iov);
-        let mut cur = std::mem::take(&mut st.cur);
-        iov.clear();
-        cur.clear();
-        *st = SendState::initial(iov, cur);
+        st.reset();
         self.spare_sends.push(st);
     }
 }
@@ -4169,6 +4305,175 @@ mod tests {
         let c = wait_final(&mut b, 1, &mut out);
         assert_eq!(c.result, 1);
         assert!(!b.submit_refused());
+    }
+
+    /// A `Recv` that reads bytes and a one-slice `Send` that writes all its
+    /// bytes, the completions `on_op_cqe` finishes without `on_main`, each
+    /// leave the descriptor with no operation and no SQE, put their entry on
+    /// `free_ops`, and post one completion; the receive records whether it
+    /// left the socket empty; and a `Close` after them completes.
+    #[test]
+    fn directly_finished_completions_leave_nothing_on_the_descriptor() {
+        use crate::backend::completion_backend::contract::Harness;
+        let mut h = LoopbackHarness::with_setup(setup_without_fds);
+        let mut b = h.setup();
+        let (fd, mut peer) = h.stream(&mut b);
+        let slot = b.live_slot(fd).expect("the stream is registered");
+        let mut out = Vec::new();
+        let payload = b"ping".to_vec();
+        // SAFETY: `payload` outlives the send's completion below.
+        unsafe {
+            b.submit(
+                Op::Send {
+                    fd,
+                    buf: payload.as_ptr(),
+                    len: 4,
+                },
+                1,
+            )
+        }
+        .expect("submit Send");
+        let index = *b.slots[slot].ops.last().expect("the send is listed");
+        assert!(matches!(b.ops[index as usize].kind, Kind::PlainSend { .. }));
+        let c = wait_final(&mut b, 1, &mut out);
+        assert_eq!((c.result, c.flags), (4, 0));
+        assert!(b.slots[slot].ops.is_empty() && b.slots[slot].sqes == 0);
+        assert!(b.ops[index as usize].finished && b.ops[index as usize].sqes == 0);
+        assert!(matches!(b.ops[index as usize].kind, Kind::File));
+        assert_eq!(b.free_ops.iter().filter(|&&i| i == index).count(), 1);
+        assert_eq!(b.kernel_sqes, usize::from(b.wake_armed));
+        assert_eq!(b.in_flight, 0);
+        let mut got = Vec::new();
+        while got.len() < 4 {
+            h.peer_read(&mut b, &mut peer, &mut got);
+        }
+        assert_eq!(got, payload);
+
+        h.peer_write(&mut b, &mut peer, b"pong");
+        let mut buf = [0u8; 64];
+        // SAFETY: `buf` outlives the receive's completion below.
+        unsafe {
+            b.submit(
+                Op::Recv {
+                    fd,
+                    buf: buf.as_mut_ptr(),
+                    len: 64,
+                },
+                2,
+            )
+        }
+        .expect("submit Recv");
+        let index = *b.slots[slot].ops.last().expect("the receive is listed");
+        let c = wait_final(&mut b, 2, &mut out);
+        assert_eq!((c.result, c.flags), (4, 0));
+        assert_eq!(&buf[..4], b"pong");
+        assert!(b.slots[slot].recv_drained, "the receive emptied the socket");
+        assert!(b.slots[slot].ops.is_empty() && b.slots[slot].sqes == 0);
+        assert!(b.ops[index as usize].finished && b.ops[index as usize].sqes == 0);
+        assert_eq!(b.free_ops.iter().filter(|&&i| i == index).count(), 1);
+        assert_eq!(b.in_flight, 0);
+        for ud in [1, 2] {
+            assert_eq!(
+                out.iter().filter(|c| c.user_data == ud).count(),
+                1,
+                "one completion each: {out:?}"
+            );
+        }
+
+        h.peer_write(&mut b, &mut peer, b"again");
+        // SAFETY: `buf` outlives the receive's completion below.
+        unsafe {
+            b.submit(
+                Op::Recv {
+                    fd,
+                    buf: buf.as_mut_ptr(),
+                    len: 2,
+                },
+                3,
+            )
+        }
+        .expect("submit Recv");
+        assert_eq!(wait_final(&mut b, 3, &mut out).result, 2);
+        assert!(
+            !b.slots[slot].recv_drained,
+            "the receive left bytes in the socket"
+        );
+
+        // SAFETY: names no memory.
+        unsafe { b.submit(Op::Close { fd, reset: false }, 4) }.expect("submit Close");
+        assert_eq!(wait_final(&mut b, 4, &mut out).result, 0);
+    }
+
+    /// A `Close` submitted while a one-slice `Send` or a `Recv` has its SQE
+    /// queued completes after the operation does: the operation's completion
+    /// closes the descriptor, and the peer reads the sent bytes and then the
+    /// end.
+    #[test]
+    fn a_close_behind_a_queued_send_or_recv_completes_after_it() {
+        use crate::backend::completion_backend::contract::{Harness, PeerState};
+        for recv in [false, true] {
+            let mut h = LoopbackHarness::with_setup(setup_without_fds);
+            let mut b = h.setup();
+            let (fd, mut peer) = h.stream(&mut b);
+            let slot = b.live_slot(fd).expect("the stream is registered");
+            let mut out = Vec::new();
+            let payload = b"ping".to_vec();
+            let mut buf = [0u8; 4];
+            let op = if recv {
+                h.peer_write(&mut b, &mut peer, b"pong");
+                // The bytes must be in the socket before the `Recv` runs, or
+                // the close cancels it.
+                submit_now(&mut b, Op::Hangup { fd }, 3);
+                assert_eq!(wait_final(&mut b, 3, &mut out).result, 1);
+                out.clear();
+                Op::Recv {
+                    fd,
+                    buf: buf.as_mut_ptr(),
+                    len: 4,
+                }
+            } else {
+                Op::Send {
+                    fd,
+                    buf: payload.as_ptr(),
+                    len: 4,
+                }
+            };
+            // SAFETY: `payload` and `buf` outlive the completion below.
+            unsafe { b.submit(op, 1) }.expect("submit the operation");
+            // SAFETY: names no memory.
+            unsafe { b.submit(Op::Close { fd, reset: false }, 2) }.expect("submit Close");
+            let index = *b.slots[slot].ops.last().expect("the operation is listed");
+            assert!(
+                matches!(
+                    b.ops[index as usize].kind,
+                    Kind::PlainSend { .. } | Kind::Recv { .. }
+                ) && !b.ops[index as usize].finished,
+                "the close found the operation unfinished"
+            );
+            let closed = wait_final(&mut b, 2, &mut out);
+            assert_eq!(closed.result, 0, "recv {recv}: {out:?}");
+            let order: Vec<(u64, i32)> = out.iter().map(|c| (c.user_data, c.result)).collect();
+            assert_eq!(order, [(1, 4), (2, 0)], "recv {recv}");
+            assert_eq!(b.in_flight, 0);
+
+            let mut got = Vec::new();
+            let end = Instant::now() + Duration::from_secs(10);
+            let state = loop {
+                let state = h.peer_read(&mut b, &mut peer, &mut got);
+                if state != PeerState::Open {
+                    break state;
+                }
+                assert!(Instant::now() < end, "recv {recv}: the peer saw no end");
+                std::thread::sleep(Duration::from_millis(1));
+            };
+            assert_eq!(state, PeerState::Eof, "recv {recv}");
+            if recv {
+                assert_eq!(&buf, b"pong");
+                assert!(got.is_empty());
+            } else {
+                assert_eq!(got, payload);
+            }
+        }
     }
 
     /// A `drain` whose submits the kernel refuses tries them again after at
@@ -5003,6 +5308,9 @@ mod tests {
     fn assert_initial(st: &SendState) {
         assert!(st.iov.is_empty() && st.cur.is_empty());
         assert!(st.msg.msg_iov.is_null() && st.msg.msg_iovlen == 0);
+        assert!(st.msg.msg_name.is_null() && st.msg.msg_namelen == 0);
+        assert!(st.msg.msg_control.is_null() && st.msg.msg_controllen == 0);
+        assert_eq!(st.msg.msg_flags, 0);
         assert_eq!((st.total, st.progress, st.reported), (0, 0, 0));
         assert!(!st.vectored && !st.sending && !st.waiting && !st.waited);
         assert!(!st.posted && !st.in_backstop && !st.op_done);
@@ -5094,8 +5402,10 @@ mod tests {
         );
     }
 
-    /// A finished send's state goes to `spare_sends` reset, the next send
-    /// takes it, and the bytes of both sends reach the peer in order.
+    /// A finished send's state goes to `spare_sends` reset, the next
+    /// `SendV` takes it, a one-slice `Send` that completes in full neither
+    /// takes nor returns one, and the bytes of all three sends reach the
+    /// peer in order.
     #[test]
     fn finished_send_state_is_reset_and_reused() {
         use crate::backend::completion_backend::contract::Harness;
@@ -5105,7 +5415,9 @@ mod tests {
         let mut out = Vec::new();
         let first: Vec<u8> = (0..1000usize).map(|i| (i % 251) as u8).collect();
         let second: Vec<u8> = (0..700usize).map(|i| (i % 13) as u8).collect();
+        let third: Vec<u8> = (0..500usize).map(|i| (i % 7) as u8).collect();
         let iov = [iov_of(&first[..300]), iov_of(&first[300..])];
+        let iov2 = [iov_of(&second[..200]), iov_of(&second[200..])];
         // SAFETY: `first` and `iov` outlive the send's completion below.
         unsafe {
             b.submit(
@@ -5126,35 +5438,52 @@ mod tests {
             b.spare_sends[0].iov.capacity() >= 2,
             "the slices' capacity is kept"
         );
-        // SAFETY: `second` outlives the send's completion below.
+        // SAFETY: `second` and `iov2` outlive the send's completion below.
         unsafe {
             b.submit(
-                Op::Send {
+                Op::SendV {
                     fd,
-                    buf: second.as_ptr(),
-                    len: second.len() as u32,
+                    iov: iov2.as_ptr(),
+                    iovcnt: 2,
                 },
                 2,
             )
         }
-        .expect("submit Send");
-        assert!(b.spare_sends.is_empty(), "the Send took the kept state");
+        .expect("submit SendV");
+        assert!(b.spare_sends.is_empty(), "the SendV took the kept state");
         assert_eq!(wait_final(&mut b, 2, &mut out).result, 700);
         assert_eq!(b.spare_sends.len(), 1);
         assert!(
             std::ptr::eq(&*b.spare_sends[0], kept),
             "the same box came back"
         );
+        // SAFETY: `third` outlives the send's completion below.
+        unsafe {
+            b.submit(
+                Op::Send {
+                    fd,
+                    buf: third.as_ptr(),
+                    len: third.len() as u32,
+                },
+                3,
+            )
+        }
+        .expect("submit Send");
+        assert_eq!(b.spare_sends.len(), 1, "a one-slice Send takes no state");
+        assert_eq!(wait_final(&mut b, 3, &mut out).result, 500);
+        assert_eq!(b.spare_sends.len(), 1, "and returns none");
 
         let mut got = Vec::new();
         let end = Instant::now() + Duration::from_secs(10);
-        while got.len() < first.len() + second.len() {
+        let len = first.len() + second.len() + third.len();
+        while got.len() < len {
             assert!(Instant::now() < end, "peer read timed out");
             h.peer_read(&mut b, &mut peer, &mut got);
             b.poll(&mut out).expect("poll");
         }
         assert_eq!(&got[..first.len()], &first[..]);
-        assert_eq!(&got[first.len()..], &second[..]);
+        assert_eq!(&got[first.len()..first.len() + second.len()], &second[..]);
+        assert_eq!(&got[first.len() + second.len()..], &third[..]);
 
         assert_eq!(
             b.drain(&mut out, Instant::now() + Duration::from_secs(5))

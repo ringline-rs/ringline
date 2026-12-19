@@ -1048,8 +1048,28 @@ impl<'a> DriverCtx<'a> {
         len: u32,
     ) -> io::Result<()> {
         let slot_size = self.core.send_copy_pool.slot_size() as usize;
-        let needed = data.len().div_ceil(slot_size);
         let owner = crate::buffer::send_copy::SlotOwner::conn(conn.index, conn.generation);
+        let idx = conn.index as usize;
+        // One slot: `copy_in` takes and fills it with the accounting a
+        // one-slot reservation filled at once leaves (the owner's charge,
+        // the passing mark, the exhausted count on a refusal), without the
+        // reservation or the chunk iterator.
+        if data.len() <= slot_size && self.core.send_copy_pool.slot_count() > 0 {
+            let Some((slot, ptr, chunk_len)) = self.core.send_copy_pool.copy_in(owner, data) else {
+                return Err(io::Error::other("send copy pool exhausted"));
+            };
+            self.queued_sends[idx].push_back(
+                crate::backend::portable::driver::PendingSend::pool_slot(
+                    slot,
+                    ptr,
+                    chunk_len as usize,
+                    id.map(|id| (id, len)),
+                ),
+            );
+            self.mark_send_dirty(idx);
+            return Ok(());
+        }
+        let needed = data.len().div_ceil(slot_size);
         let mut reservation = match self.core.send_copy_pool.reserve_slots(owner, needed) {
             Ok(r) => r,
             Err(crate::buffer::send_copy::ReserveError::Exhausted) => {
@@ -1066,7 +1086,6 @@ impl<'a> DriverCtx<'a> {
                 ));
             }
         };
-        let idx = conn.index as usize;
         let mut chunks = data.chunks(slot_size).peekable();
         while let Some(chunk) = chunks.next() {
             let (slot, ptr, chunk_len) = self

@@ -364,17 +364,19 @@ Backpressure is bounded and explicit at each layer:
   operation permits it.
 - On mio, the driver reuses the entry and iovec vectors of completed send
   operations (`Driver::spare_send_vecs`), so an operation of up to 64 queued
-  sends normally allocates neither; a larger one allocates both each time.
-  It keeps at most as many pairs as `send_slots` has entries, and none with
-  capacity beyond 64 elements. In the `ringline_uring_backend` build,
-  `UringBackend` reuses the boxed send state of finished operations
-  (`spare_sends`) once none of its SQEs is queued or in the kernel and its
-  zero-copy notifications have arrived. It keeps at most as many as the most
-  operations it has had in progress at once, and none whose iovec vectors
-  have room for more than 64 slices. A plaintext `send` on `MioBackend`
-  still copies its bytes into a `Vec` the queue owns, one allocation per
-  send; in the `ringline_uring_backend` build it copies into `SendCopyPool`
-  slots.
+  sends normally allocates neither; a larger one allocates both each time. It
+  keeps at most as many pairs as `send_slots` has entries, and none with
+  capacity beyond 64 elements. An operation for the only queued send uses no
+  vectors, unless the send is zero-copy. In the `ringline_uring_backend` build,
+  `UringBackend` gives a copying one-slice send boxed state only when the send
+  does not write all its bytes at once, or completes with a `Close` waiting. It
+  reuses the boxed send state of finished operations (`spare_sends`) once none
+  of its SQEs is queued or in the kernel and its zero-copy notifications have
+  arrived. It keeps at most as many as the most operations it has had in
+  progress at once, and none whose iovec vectors have room for more than 64
+  slices. A plaintext `send` on `MioBackend` still copies its bytes into a
+  `Vec` the queue owns, one allocation per send; in the
+  `ringline_uring_backend` build it copies into `SendCopyPool` slots.
 
 An application's connection future returning is a close request, not permission
 to discard queued bytes. The io_uring driver marks `close_pending`, drains

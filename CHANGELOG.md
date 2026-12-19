@@ -886,6 +886,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ### Performance
 
 - mio (the portable driver, including the `ringline_uring_backend` build):
+  a completed send operation's queued sends are settled in one pass, and a
+  send of one queued entry is held without the entry and iovec vectors. In
+  the opt-in portable-driver build on io_uring, the send-pool slots of a
+  completed send are released in the same pass; a plaintext send no longer
+  looks up the connection's peer address and `AF_UNIX` flag, which only the TLS
+  zero-copy path reads; a plaintext send that fits one send-pool slot is copied
+  without a reservation; and the backend sends a copying one-slice send without
+  its per-send state unless the send does not write all its bytes at once,
+  resets that state in place when a send has used it, and finishes a receive
+  that read bytes or a send that wrote all of its bytes without the general
+  completion dispatch. Behaviour is unchanged; instructions per operation were
+  not measured.
+
+- mio (the portable driver, including the `ringline_uring_backend` build):
   the driver reuses the entry and iovec vectors of completed send operations,
   so an operation of up to 64 queued sends normally allocates neither; a
   larger one still allocates both. In the opt-in portable-driver build on
