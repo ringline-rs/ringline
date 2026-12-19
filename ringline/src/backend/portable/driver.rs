@@ -9004,6 +9004,70 @@ pub(crate) mod tests {
             assert!(!driver.capacity_released);
         }
 
+        /// A send that fits one slot is charged to its connection, marked
+        /// passing while a passing send allocates, carries its id, and
+        /// returns its slot and its passing count on the completion. With no
+        /// slot free it is refused with the io_uring driver's `Other`, queues
+        /// nothing, and counts one `SEND_EXHAUSTED`.
+        #[test]
+        fn a_one_slot_send_is_charged_marked_and_refused_like_a_reservation() {
+            let config = test_config();
+            let (mut driver, _wake) = test_driver(&config);
+            let (conn_index, mut client) = attach_conn(&mut driver);
+            let idx = conn_index as usize;
+            let conn = token(&driver, conn_index);
+            let ids = bounded_ids(2);
+            driver.send_copy_pool.track_passing();
+            driver.send_copy_pool.begin_passing();
+            driver
+                .make_ctx()
+                .send_awaited(conn, b"pass", ids[0])
+                .expect("queued");
+            driver.send_copy_pool.end_passing();
+            assert_eq!(driver.send_copy_pool.passing_held(), 1);
+            assert_eq!(
+                driver.send_copy_pool.held_by(conn_index, conn.generation),
+                1
+            );
+            assert_eq!(driver.send_copy_pool.reserved(), 0);
+            let queue = &driver.queued_sends[idx];
+            assert_eq!(queue.len(), 1);
+            assert_eq!(queue[0].byte_len(), 4);
+            assert_eq!(queue[0].send_id, Some((ids[0], 4)));
+            assert!(pump_until_sent(&mut driver, conn_index).is_empty());
+            assert_eq!(driver.send_copy_pool.passing_held(), 0, "returned");
+            assert_eq!(
+                driver.send_copy_pool.held_by(conn_index, conn.generation),
+                0
+            );
+            let mut buf = [0u8; 4];
+            client.read_exact(&mut buf).expect("read the sent bytes");
+            assert_eq!(&buf, b"pass");
+
+            driver
+                .make_ctx()
+                .send(conn, &[b'f'; 4 * 64])
+                .expect("fills the pool");
+            assert_eq!(driver.send_copy_pool.free_count(), 0);
+            let exhausted = || {
+                crate::metrics::POOL
+                    .value(crate::metrics::pool::SEND_EXHAUSTED)
+                    .unwrap_or(0)
+            };
+            let before = exhausted();
+            let err = driver
+                .make_ctx()
+                .send_awaited(conn, b"x", ids[1])
+                .expect_err("no slot free");
+            assert_eq!(err.kind(), io::ErrorKind::Other);
+            assert_eq!(err.to_string(), "send copy pool exhausted");
+            assert_eq!(driver.queued_sends[idx].len(), 4, "nothing was queued");
+            // Under `cargo test` other tests in this process add to the counter.
+            if std::env::var_os("NEXTEST").is_some() {
+                assert_eq!(exhausted() - before, 1);
+            }
+        }
+
         /// The completion of the operation that carries the slots returns
         /// them, wakes the bounded senders, and settles the id once.
         #[test]
