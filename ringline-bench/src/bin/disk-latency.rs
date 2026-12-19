@@ -375,14 +375,16 @@ impl Rng {
     }
 }
 
-fn main() {
-    let args = Args::parse();
-    let fail = |why: String| -> ! {
-        eprintln!("disk-latency: {why}");
-        std::process::exit(2);
-    };
+/// Whether `nvme-*` operations run on this build: both io_uring builds (the
+/// io_uring driver, and the portable driver on io_uring) issue NVMe
+/// passthrough commands; mio refuses them.
+const NVME_BACKEND: bool = cfg!(any(has_io_uring, uring_engine_only));
+
+/// The checks on `args` that need no device: the reason for the first one
+/// that fails.
+fn check_args(args: &Args) -> Result<(), String> {
     if args.op.writes() && !args.allow_write {
-        fail(format!(
+        return Err(format!(
             "--op {} overwrites {}; pass --allow-write",
             clap::ValueEnum::to_possible_value(&args.op)
                 .expect("no skipped variants")
@@ -391,19 +393,31 @@ fn main() {
         ));
     }
     if args.qd == 0 || args.qd > 256 {
-        fail("--qd must be between 1 and 256".into());
+        return Err("--qd must be between 1 and 256".into());
     }
     if args.block_size == 0 || !args.block_size.is_multiple_of(512) {
-        fail("--block-size must be a nonzero multiple of 512".into());
+        return Err("--block-size must be a nonzero multiple of 512".into());
     }
     if !args.offset.is_multiple_of(args.block_size as u64) {
-        fail("--offset must be a multiple of --block-size".into());
+        return Err("--offset must be a multiple of --block-size".into());
     }
     if args.span < args.block_size as u64 {
-        fail("--span must hold at least one block".into());
+        return Err("--span must hold at least one block".into());
     }
-    if args.op.nvme() && !cfg!(has_io_uring) {
-        fail("nvme-* operations need the io_uring backend".into());
+    if args.op.nvme() && !NVME_BACKEND {
+        return Err("nvme-* operations need the io_uring backend".into());
+    }
+    Ok(())
+}
+
+fn main() {
+    let args = Args::parse();
+    let fail = |why: String| -> ! {
+        eprintln!("disk-latency: {why}");
+        std::process::exit(2);
+    };
+    if let Err(why) = check_args(&args) {
+        fail(why);
     }
 
     let mut builder = ConfigBuilder::new().workers(1).pin_to_core(false);
@@ -451,4 +465,43 @@ fn main() {
         }
     }
     std::process::exit(code);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Args, check_args};
+    use clap::Parser;
+
+    fn parse(op: &str, extra: &[&str]) -> Args {
+        let mut argv = vec!["disk-latency", "--op", op, "--path", "/dev/ng0n1"];
+        argv.extend_from_slice(extra);
+        Args::try_parse_from(argv).expect("the arguments parse")
+    }
+
+    /// Both io_uring builds pass `nvme-*` through the argument check. The
+    /// check opens no device, so no NVMe device is needed.
+    #[cfg(any(has_io_uring, uring_engine_only))]
+    #[test]
+    fn nvme_ops_pass_the_argument_check_on_io_uring_builds() {
+        assert_eq!(check_args(&parse("nvme-read", &[])), Ok(()));
+        assert_eq!(check_args(&parse("nvme-write", &["--allow-write"])), Ok(()));
+    }
+
+    /// A mio build refuses `nvme-*` in the argument check.
+    #[cfg(not(any(has_io_uring, uring_engine_only)))]
+    #[test]
+    fn nvme_ops_are_refused_on_mio() {
+        let refusal = Err("nvme-* operations need the io_uring backend".to_string());
+        assert_eq!(check_args(&parse("nvme-read", &[])), refusal);
+        assert_eq!(
+            check_args(&parse("nvme-write", &["--allow-write"])),
+            refusal
+        );
+    }
+
+    /// `direct-*` passes the argument check on every build.
+    #[test]
+    fn direct_read_passes_the_argument_check() {
+        assert_eq!(check_args(&parse("direct-read", &[])), Ok(()));
+    }
 }

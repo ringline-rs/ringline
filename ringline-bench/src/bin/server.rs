@@ -578,6 +578,11 @@ const RINGLINE_BACKEND: &str = if cfg!(has_io_uring) {
     "mio"
 };
 
+/// Whether `--registered-region` runs on this build: both io_uring builds
+/// (the io_uring driver, and the portable driver on io_uring) register
+/// regions and send from them; mio refuses the mode.
+const REGION_BACKEND: bool = cfg!(any(has_io_uring, uring_engine_only));
+
 /// Prints ringline's log lines at `info` and above to stderr, so a run's
 /// log shows what each worker reports at startup (for example the registered
 /// send pool's line).
@@ -926,7 +931,7 @@ fn run_ringline(cfg: EchoCfg) {
         if tls {
             refuse("cannot be combined with --tls");
         }
-        if !cfg!(has_io_uring) {
+        if !REGION_BACKEND {
             refuse("needs the io_uring backend");
         }
         // A send takes at most 8 guards (ringline's `MAX_GUARDS`).
@@ -1183,6 +1188,11 @@ fn run_ringline(cfg: EchoCfg) {
     }
     .expect("failed to launch ringline server");
 
+    // The address the listener bound, which differs from `--addr` when it
+    // names port 0.
+    if let Some(bound) = shutdown.bound_addr() {
+        eprintln!("bench-server: bound {bound}");
+    }
     if let Some(r) = region {
         region_echo::register(&shutdown, msg_size, r);
     }
