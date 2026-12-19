@@ -81,6 +81,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `zero_copy_hold_cap`. mio builds still copy, and the cap still applies there
   only to `forward_to_conn` sinks.
 
+- In the opt-in portable-driver build on io_uring
+  (`RUSTFLAGS="--cfg ringline_uring_backend"` on Linux 6.8+),
+  `RecvHalf::forward_to_conn` sends each chunk of at least
+  `send_zc_threshold` bytes zero-copy, detached from the source's
+  accumulator and held under a guard until the kernel releases it, as on the
+  io_uring driver. Smaller chunks, and chunks for a sink at
+  `zero_copy_hold_cap` or with the send slab full, are copied into the queued
+  send, as before.
+
 - On the portable driver (mio on macOS and Linux, and the opt-in
   `ringline_uring_backend` build on io_uring), `connect_unix` and (on Linux)
   `connect_unix_abstract` now work, reporting
@@ -925,6 +934,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   atomic refcount operations per GET reply. No mio run has measured it.
 
 ### Changed
+
+- On mio (the portable driver, including the `ringline_uring_backend`
+  build), `RecvHalf::forward_to_conn` resolves once the sends that carry its
+  bytes to the sink have completed, and `ForwardError::forwarded` counts the
+  bytes whose sends completed, as on io_uring. Before, the forward resolved
+  as soon as its last chunk was queued on the sink, and `forwarded` counted
+  queued bytes. A send on the sink that fails now resolves the forward with
+  that send's error (`ECONNRESET`, for example), or `EPIPE` when the sink's
+  slot has been released, as on io_uring; before, it resolved `EPIPE`. That
+  holds for the forward's own sends: a sink that fails or closes while none
+  of the forward's sends is pending still resolves the forward with `EPIPE`,
+  at once. A split bounded send on the sink that is dropped between pieces
+  shuts the sink's write half, and the forward then resolves, when it next
+  takes bytes, with the `BrokenPipe` error later sends on that sink get. A
+  task that awaits a forward from A to B and then one from B to A now waits
+  for the first forward's sends to complete, so it can deadlock with a peer
+  that writes its reply before it reads what it was sent, as on io_uring;
+  running both directions at once avoids it.
 
 - In the opt-in portable-driver build on io_uring
   (`RUSTFLAGS="--cfg ringline_uring_backend"`), a TCP or Unix-domain

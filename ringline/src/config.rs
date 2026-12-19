@@ -1489,7 +1489,8 @@ impl ConfigBuilder {
     /// [`forward_recv_buf`](crate::SendHalf::forward_recv_buf), which is not
     /// refused at this cap and is bounded by `forward_hold_cap` instead. A
     /// [`forward_to_conn`](crate::RecvHalf::forward_to_conn) whose sink is at
-    /// the cap copies its chunk into the send pool. A batch below
+    /// the cap copies its chunk: into the send pool on io_uring, and into the
+    /// queued send in a `--cfg ringline_uring_backend` build. A batch below
     /// `send_zc_threshold` that is copied into one pool slot takes no entry
     /// and is not refused.
     ///

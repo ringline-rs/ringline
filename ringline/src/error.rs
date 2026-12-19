@@ -860,9 +860,10 @@ impl ForwardError {
         Self { forwarded, error }
     }
 
-    /// Bytes the forward handed to the sink before it failed. On io_uring
-    /// these are bytes whose send completed; on mio, bytes queued on the
-    /// sink.
+    /// Bytes the forward handed to the sink before it failed: bytes whose
+    /// send on the sink completed, on both backends. Bytes queued on the
+    /// sink whose send had not completed when the forward failed are not
+    /// counted.
     pub fn forwarded(&self) -> usize {
         self.forwarded
     }

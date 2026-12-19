@@ -2225,7 +2225,8 @@ impl RecvHalf {
     /// client_rx.forward_to_conn(&mut backend_tx, len).await?;
     /// ```
     ///
-    /// Resolves `Ok(n)` with `n == len` once `len` bytes are forwarded, and
+    /// Resolves `Ok(n)` with `n == len` once `len` bytes are forwarded, that
+    /// is, once the sends that carry them to the sink have completed, and
     /// with `n < len` when the source's read half ends cleanly first: the
     /// peer's FIN, a TLS peer's close_notify (or a FIN without one, which
     /// [`eof_truncated`](Self::eof_truncated) reports), or a close of the
@@ -2259,18 +2260,18 @@ impl RecvHalf {
     /// stopped between pieces shut gives `BrokenPipe` with the message `shutdown_write`
     /// describes.
     ///
-    /// A sink that fails mid-forward resolves it `Err`. On io_uring a chunk
-    /// whose send fails resolves it with that send's error (`ECONNRESET`, for
-    /// example), and a sink whose slot has been released with `EPIPE`. On mio
-    /// it resolves `EPIPE`: from a write error on the sink, or any close
-    /// requested on it, the forward queues nothing more on the sink, and the
-    /// write's own error goes to the sink's reader. A released slot may be
+    /// A sink that fails mid-forward resolves it `Err`. A chunk whose send
+    /// fails resolves it with that send's error (`ECONNRESET`, for example),
+    /// and a sink whose slot has been released with `EPIPE`;
+    /// [`ForwardError::forwarded`](crate::ForwardError::forwarded) counts
+    /// the bytes whose sends completed before it. A released slot may be
     /// reused, and writing to a recycled index would deliver this stream to a
     /// different peer, so the sink's generation is checked before every
     /// write. On both backends a forward waiting on its source resolves
     /// `EPIPE` when the sink closes, or when the runtime shuts the sink's
     /// write half after a send or receive on it failed (a sink kept open for
-    /// bytes its task has not read; see [`Connection::is_alive`]).
+    /// bytes its task has not read; see [`Connection::is_alive`]), unless a
+    /// send of the forward's failed, which gives its own error.
     ///
     /// # The source on io_uring
     ///
@@ -2301,9 +2302,18 @@ impl RecvHalf {
     ///
     /// # The source on mio
     ///
-    /// Bytes are read into a queued send on the sink and copied on the way.
-    /// This path lets a proxy built on ringline run where the io_uring driver
-    /// is not compiled.
+    /// The worker's event loop takes each chunk the source receives, up to
+    /// what is left of `len`, and queues it on the sink as a send, in order
+    /// with the sink's other sends. This path lets a proxy built on ringline
+    /// run where the io_uring driver is not compiled. On `MioBackend` (and
+    /// on Hermit) the chunk is copied into the queued send. In a `--cfg
+    /// ringline_uring_backend` build, a chunk of at least
+    /// [`send_zc_threshold`](crate::ConfigBuilder::send_zc_threshold) bytes
+    /// is detached from the source's accumulator and sent zero-copy under a
+    /// guard, as on io_uring (on a Unix-domain sink, with a plain `sendmsg`);
+    /// a smaller chunk, or one for a sink at
+    /// [`zero_copy_hold_cap`](crate::ConfigBuilder::zero_copy_hold_cap) or
+    /// with the send slab full, is copied into the queued send.
     /// The source stops reading once it holds the hold cap of entries awaiting
     /// the sink (`forward_hold_cap`), which closes the source's TCP window rather
     /// than growing the queue without bound, and resumes when the sink drains.
@@ -2316,7 +2326,8 @@ impl RecvHalf {
     ///
     /// Dropping the future stops the relay. A chunk already submitted
     /// (io_uring) or bytes already queued on the sink (mio) still go out, and
-    /// no further bytes are taken from the source.
+    /// no further bytes are taken from the source. Their results are
+    /// discarded.
     ///
     /// # Outside a worker
     ///
