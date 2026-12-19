@@ -1615,6 +1615,48 @@ impl UringBackend {
             debug_assert!(false, "a completion outlived its operation");
             return;
         }
+        // The common completion, a `Recv` that read bytes or a `PlainSend`
+        // that wrote all of its, of an operation with this one SQE, no room
+        // poll and no notification owed, on a descriptor with no `Close`
+        // waiting: finish it here with one lookup of the operation and one
+        // of the slot. It does what the path below does for it (`on_main`,
+        // `finish`, `maybe_free`), and `try_close` has nothing to do.
+        if tag == TAG_MAIN
+            && e.sqes == 1
+            && !e.finished
+            && e.room == Room::None
+            && e.slot != DETACHED_SLOT
+            && !cqueue::more(flags)
+        {
+            let direct = match e.kind {
+                Kind::Recv { probe: false, .. } => res > 0,
+                Kind::PlainSend { len, .. } => res >= 0 && res as u32 == len,
+                _ => false,
+            };
+            let s = &mut self.slots[e.slot as usize];
+            if direct && s.close.is_none() {
+                if matches!(e.kind, Kind::Recv { .. }) {
+                    s.recv_drained = !cqueue::sock_nonempty(flags);
+                }
+                s.sqes -= 1;
+                if let Some(pos) = s.ops.iter().position(|&i| i == index) {
+                    s.ops.swap_remove(pos);
+                }
+                e.sqes = 0;
+                e.finished = true;
+                // Neither kind owns anything to drop.
+                e.kind = Kind::File;
+                let user_data = e.user_data;
+                self.kernel_sqes -= 1;
+                self.free_ops.push(index);
+                self.ready.push(Completion {
+                    user_data,
+                    result: res,
+                    flags: 0,
+                });
+                return;
+            }
+        }
         let more = (tag == TAG_ROOM || tag == TAG_MAIN) && cqueue::more(flags);
         let slot = e.slot;
         if !more {
@@ -4266,6 +4308,84 @@ mod tests {
         let c = wait_final(&mut b, 1, &mut out);
         assert_eq!(c.result, 1);
         assert!(!b.submit_refused());
+    }
+
+    /// A `Recv` that reads bytes and a one-slice `Send` that writes all of
+    /// its, the completions `on_op_cqe` finishes without `on_main`, each
+    /// leave the descriptor with no operation and no SQE, put their entry on
+    /// `free_ops`, and post one completion; the receive records whether it
+    /// left the socket empty; and a `Close` after them completes.
+    #[test]
+    fn directly_finished_completions_leave_nothing_on_the_descriptor() {
+        use crate::backend::completion_backend::contract::Harness;
+        let mut h = LoopbackHarness::with_setup(setup_without_fds);
+        let mut b = h.setup();
+        let (fd, mut peer) = h.stream(&mut b);
+        let slot = b.live_slot(fd).expect("the stream is registered");
+        let mut out = Vec::new();
+        let payload = b"ping".to_vec();
+        // SAFETY: `payload` outlives the send's completion below.
+        unsafe {
+            b.submit(
+                Op::Send {
+                    fd,
+                    buf: payload.as_ptr(),
+                    len: 4,
+                },
+                1,
+            )
+        }
+        .expect("submit Send");
+        let index = *b.slots[slot].ops.last().expect("the send is listed");
+        assert!(matches!(b.ops[index as usize].kind, Kind::PlainSend { .. }));
+        let c = wait_final(&mut b, 1, &mut out);
+        assert_eq!((c.result, c.flags), (4, 0));
+        assert!(b.slots[slot].ops.is_empty() && b.slots[slot].sqes == 0);
+        assert!(b.ops[index as usize].finished && b.ops[index as usize].sqes == 0);
+        assert!(matches!(b.ops[index as usize].kind, Kind::File));
+        assert_eq!(b.free_ops.iter().filter(|&&i| i == index).count(), 1);
+        assert_eq!(b.kernel_sqes, usize::from(b.wake_armed));
+        assert_eq!(b.in_flight, 0);
+        let mut got = Vec::new();
+        while got.len() < 4 {
+            h.peer_read(&mut b, &mut peer, &mut got);
+        }
+        assert_eq!(got, payload);
+
+        h.peer_write(&mut b, &mut peer, b"pong");
+        let mut buf = [0u8; 64];
+        // SAFETY: `buf` outlives the receive's completion below.
+        unsafe {
+            b.submit(
+                Op::Recv {
+                    fd,
+                    buf: buf.as_mut_ptr(),
+                    len: 64,
+                },
+                2,
+            )
+        }
+        .expect("submit Recv");
+        let index = *b.slots[slot].ops.last().expect("the receive is listed");
+        let c = wait_final(&mut b, 2, &mut out);
+        assert_eq!((c.result, c.flags), (4, 0));
+        assert_eq!(&buf[..4], b"pong");
+        assert!(b.slots[slot].recv_drained, "the receive emptied the socket");
+        assert!(b.slots[slot].ops.is_empty() && b.slots[slot].sqes == 0);
+        assert!(b.ops[index as usize].finished && b.ops[index as usize].sqes == 0);
+        assert_eq!(b.free_ops.iter().filter(|&&i| i == index).count(), 1);
+        assert_eq!(b.in_flight, 0);
+        for ud in [1, 2] {
+            assert_eq!(
+                out.iter().filter(|c| c.user_data == ud).count(),
+                1,
+                "one completion each: {out:?}"
+            );
+        }
+
+        // SAFETY: names no memory.
+        unsafe { b.submit(Op::Close { fd, reset: false }, 3) }.expect("submit Close");
+        assert_eq!(wait_final(&mut b, 3, &mut out).result, 0);
     }
 
     /// A `drain` whose submits the kernel refuses tries them again after at
