@@ -4547,9 +4547,9 @@ impl Driver {
             || self.backend.is_unix(fd);
         let (mut entries, mut iov) = self.spare_send_vecs.pop().unwrap_or_default();
         let queue = &mut self.queued_sends[idx];
-        let wanted = queue.len().min(MAX_SEND_IOVECS);
-        // Exact, so that an operation within `SPARE_SEND_VEC_CAP` does not
-        // grow a vector past it.
+        // At most `SPARE_SEND_VEC_CAP`, and exact, so that an operation within
+        // it keeps its vectors; a larger one grows them as it pushes.
+        let wanted = queue.len().min(SPARE_SEND_VEC_CAP);
         entries.reserve_exact(wanted);
         iov.reserve_exact(wanted);
         let mut total = 0usize;

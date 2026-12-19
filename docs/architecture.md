@@ -371,9 +371,10 @@ Backpressure is bounded and explicit at each layer:
   (`spare_sends`) once none of its SQEs is queued or in the kernel and its
   zero-copy notifications have arrived. It keeps at most as many as the most
   operations it has had in progress at once, and none whose iovec vectors
-  have room for more than 64 slices. A plaintext `send` on `MioBackend` still copies
-  its bytes into a `Vec` the queue owns, one allocation per send; in the
-  `ringline_uring_backend` build it copies into `SendCopyPool` slots.
+  have room for more than 64 slices. A plaintext `send` on `MioBackend`
+  still copies its bytes into a `Vec` the queue owns, one allocation per
+  send; in the `ringline_uring_backend` build it copies into `SendCopyPool`
+  slots.
 
 An application's connection future returning is a close request, not permission
 to discard queued bytes. The io_uring driver marks `close_pending`, drains

@@ -2761,6 +2761,7 @@ impl CompletionBackend for UringBackend {
                 let mut st = self.take_send_state();
                 // SAFETY: the iovec array is valid from `submit` on.
                 let raw_iov = unsafe { std::slice::from_raw_parts(iov, iovcnt as usize) };
+                st.iov.reserve_exact(raw_iov.len());
                 st.iov.extend_from_slice(raw_iov);
                 self.submit_send(user_data, slot, st, true, false, None);
             }
@@ -5017,14 +5018,14 @@ mod tests {
         let mut h = LoopbackHarness::with_setup(UringBackend::setup);
         let mut b = h.setup();
         let (fd, mut peer) = h.stream(&mut b);
-        let mut out = Vec::new();
+        let mut out: Vec<Completion> = Vec::new();
         let sends = b.slots.len() + 4;
         let payload: Vec<u8> = (0..sends * LEN).map(|i| (i % 251) as u8).collect();
         for (i, chunk) in payload.chunks(LEN).enumerate() {
             let ud = i as u64 + 1;
             let iov = [iov_of(chunk)];
             // SAFETY: `payload` outlives the sends and their notifications,
-            // which `drain` waits for; `submit` copies `iov`.
+            // which the loop below waits for; `submit` copies `iov`.
             unsafe {
                 b.submit(
                     Op::SendZc {
@@ -5079,8 +5080,8 @@ mod tests {
         let mut h = LoopbackHarness::with_setup(setup_without_fds);
         let mut b = h.setup();
         let (fd, mut peer) = h.stream(&mut b);
-        let mut out = Vec::new();
-        let payload: Vec<u8> = (0..16usize << 20).map(|i| (i % 251) as u8).collect();
+        let mut out: Vec<Completion> = Vec::new();
+        let payload: Vec<u8> = (0..h.unsendable_len()).map(|i| (i % 251) as u8).collect();
         // SAFETY: `payload` outlives the send's completion below.
         unsafe {
             b.submit(

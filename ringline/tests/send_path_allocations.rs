@@ -14,9 +14,10 @@
 //! (`Driver::spare_send_vecs`) and, in a `ringline_uring_backend` build,
 //! `UringBackend` reuses the send states of finished operations
 //! (`spare_sends`) and the driver copies the bytes into `SendCopyPool`
-//! slots. Vectored, zero-copy and TLS sends are not counted here. On `MioBackend` a plaintext `send` copies its bytes
-//! into a `Vec` the connection's queue owns (`DriverCtx::send_inner`), which
-//! is one allocation per send; the test allows that one there.
+//! slots. Vectored, zero-copy and TLS sends are not counted here. On
+//! `MioBackend` a plaintext `send` copies its bytes into a `Vec` the
+//! connection's queue owns (`DriverCtx::send_inner`), which is one allocation
+//! per send; the test allows that one there.
 
 #![cfg(not(has_io_uring))]
 
