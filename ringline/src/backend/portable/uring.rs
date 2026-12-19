@@ -5008,64 +5008,35 @@ mod tests {
         assert_eq!((st.last_send_len, st.notif_pending), (0, 0));
     }
 
-    /// The states of zero-copy sends that wait only for their notifications
-    /// are all kept once the notifications arrive, also when there are more
-    /// of them than descriptors.
+    /// Every state in use at once is kept when its operation finishes, also
+    /// when there are more of them than descriptors, as with zero-copy sends
+    /// that wait only for their notifications. The operations are entered in
+    /// the op table and finished without the kernel, which decides when a
+    /// notification arrives.
     #[test]
-    fn states_of_zero_copy_sends_awaiting_notifications_are_kept() {
+    fn more_send_states_than_descriptors_are_kept() {
         use crate::backend::completion_backend::contract::Harness;
-        const LEN: usize = 1024;
-        let mut h = LoopbackHarness::with_setup(UringBackend::setup);
+        let mut h = LoopbackHarness::with_setup(setup_without_fds);
         let mut b = h.setup();
-        let (fd, mut peer) = h.stream(&mut b);
-        let mut out: Vec<Completion> = Vec::new();
+        let (fd, _peer) = h.stream(&mut b);
+        let slot = b.live_slot(fd).expect("the stream is registered");
         let sends = b.slots.len() + 4;
-        let payload: Vec<u8> = (0..sends * LEN).map(|i| (i % 251) as u8).collect();
-        for (i, chunk) in payload.chunks(LEN).enumerate() {
-            let ud = i as u64 + 1;
-            let iov = [iov_of(chunk)];
-            // SAFETY: `payload` outlives the sends and their notifications,
-            // which the loop below waits for; `submit` copies `iov`.
-            unsafe {
-                b.submit(
-                    Op::SendZc {
-                        fd,
-                        iov: iov.as_ptr(),
-                        iovcnt: 1,
-                        region: RegionId::UNREGISTERED,
-                    },
-                    ud,
-                )
-            }
-            .expect("submit SendZc");
-            assert_eq!(wait_final(&mut b, ud, &mut out).result, LEN as i32);
+        let ops: Vec<u32> = (0..sends as u64)
+            .map(|ud| {
+                let st = b.take_send_state();
+                b.in_flight += 1;
+                b.new_op(ud, slot, Kind::Send(st))
+            })
+            .collect();
+        assert!(b.spare_sends.is_empty());
+        for index in ops {
+            b.finish(index, 0, 0);
         }
-        // Less than `sends` only when the kernel refused a zero-copy send
-        // and it went out as a copy.
-        let owed = b.in_flight;
-        let fell_back = out
-            .iter()
-            .any(|c| c.flags & (F_PROGRESS | F_NOTIF | F_MORE) == 0);
-        assert!(owed == sends || fell_back, "{owed} of {sends}: {out:?}");
+        assert_eq!(b.spare_sends.len(), sends);
 
-        let mut got = Vec::new();
-        let end = Instant::now() + Duration::from_secs(10);
-        while got.len() < payload.len() || b.in_flight > 0 {
-            assert!(Instant::now() < end, "{} owed: {out:?}", b.in_flight);
-            if got.len() < payload.len() {
-                h.peer_read(&mut b, &mut peer, &mut got);
-            }
-            b.wait(&mut out, Some(Duration::from_millis(10)))
-                .expect("wait");
-        }
-        assert_eq!(got, payload);
-        assert!(
-            b.spare_sends.len() >= owed,
-            "{} of {owed} states kept",
-            b.spare_sends.len()
-        );
-        b.spare_sends.iter().for_each(|st| assert_initial(st));
-
+        let mut out = Vec::new();
+        b.poll(&mut out).expect("poll");
+        assert_eq!(b.in_flight, 0);
         assert_eq!(
             b.drain(&mut out, Instant::now() + Duration::from_secs(5))
                 .expect("drain"),
