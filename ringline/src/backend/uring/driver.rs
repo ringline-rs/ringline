@@ -1934,6 +1934,16 @@ impl Driver {
     /// `try_finalize_close` commits the Close once no send or
     /// `Shutdown` is outstanding.
     pub(crate) fn close_connection(&mut self, conn_index: u32) {
+        // A split bounded send between pieces: shut the write half first, so
+        // that no later send follows the queued prefix of its message
+        // (`ConnSendState::truncate_split_open`).
+        let generation = self.connections.generation(conn_index);
+        if self.send_queues[conn_index as usize].truncate_split_open(generation) {
+            crate::driver_ops::DriverOps::shutdown_write(
+                &mut self.make_ctx(),
+                crate::handler::ConnId::new(conn_index, generation),
+            );
+        }
         let established = if let Some(conn) = self.connections.get_mut(conn_index) {
             if conn.close_requested() {
                 return; // already closing — avoid double Close SQE

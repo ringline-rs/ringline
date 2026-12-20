@@ -2406,6 +2406,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   worker's capacity queue until the peer read enough to free room (and were
   then refused) or the connection was torn down.
 
+- On both backends, when a connection's `on_accept` task panics, every
+  bounded send (`send_admitted`, `send_backpressured`,
+  `submit_batch_admitted`) that another task has waiting for send-pool
+  capacity on the connection now fails at once, on plaintext and TLS: with
+  `BrokenPipe` and the message `write half shut: a split send stopped after
+  N of M bytes` if a send on the connection is between two of its pieces,
+  and otherwise with `NotConnected`. Before, it waited until the pool freed
+  room or the connection was torn down.
+
+- On both backends, a bounded send between two of its pieces in another task
+  also fails at once with that `BrokenPipe` when the connection's task
+  returns and drops both halves of the connection as it does. Before, it
+  failed at once only if another task held a half.
+
+- On io_uring, a close that sends no close_notify (after a handler's panic or
+  a connection error) now shuts the write half when a bounded send is between
+  two of its pieces, as the portable driver does, so no later send follows
+  the part of the message already queued.
+
 - On the portable driver (mio, and the opt-in `ringline_uring_backend` build on
   io_uring), a send error on an established plaintext connection whose read
   half is open now drains bytes already queued in the socket (cancelling any

@@ -214,44 +214,76 @@ fn dropping_the_connection_between_pieces_sends_no_close_notify() {
 }
 
 /// More than a peer that does not read lets the kernel buffer on loopback, so
-/// the send is still between pieces when the connection's task returns.
+/// the send is still between pieces when the connection's task ends.
 const UNREAD_LEN: usize = 32 * 1024 * 1024;
 
-/// Set by the writer once its split send is pending, a piece waiting.
-static WRITER_WAITING: AtomicBool = AtomicBool::new(false);
+/// What one `TaskEnds` run recorded.
+struct TaskEndSeen {
+    /// Set by the writer once its split send is pending, a piece waiting.
+    waiting: AtomicBool,
+    /// Whether the writer's send was still pending when the connection's
+    /// task ended.
+    pending_at_end: AtomicBool,
+    /// The writer's result, as a kind and a message.
+    result: Mutex<Option<Result<u32, (ErrorKind, String)>>>,
+}
 
-/// Whether the writer's send was still pending when the connection's task
-/// returned.
-static PENDING_AT_RETURN: AtomicBool = AtomicBool::new(false);
+impl TaskEndSeen {
+    const fn new() -> Self {
+        TaskEndSeen {
+            waiting: AtomicBool::new(false),
+            pending_at_end: AtomicBool::new(false),
+            result: Mutex::new(None),
+        }
+    }
+}
 
-/// The writer's result, as a kind and a message.
-static TASK_RETURNED: Mutex<Option<Result<u32, (ErrorKind, String)>>> = Mutex::new(None);
+/// One per `TaskEnds` type, so that tests run in one process do not share.
+static TASK_ENDS: [TaskEndSeen; 4] = [const { TaskEndSeen::new() }; 4];
 
-struct ReturnBetween;
+/// A handler whose spawned writer has a split send between pieces when the
+/// handler returns, or panics (`PANIC`). With `OWNED` the handler owns both
+/// halves, and they drop inside its last poll; otherwise the writer owns the
+/// `SendHalf`.
+struct TaskEnds<const PANIC: bool, const OWNED: bool>;
 
-impl AsyncEventHandler for ReturnBetween {
+impl<const PANIC: bool, const OWNED: bool> TaskEnds<PANIC, OWNED> {
+    fn seen() -> &'static TaskEndSeen {
+        &TASK_ENDS[usize::from(PANIC) * 2 + usize::from(OWNED)]
+    }
+}
+
+impl<const PANIC: bool, const OWNED: bool> AsyncEventHandler for TaskEnds<PANIC, OWNED> {
     fn on_accept(&self, mut conn: Connection) -> impl Future<Output = ()> + 'static {
         async move {
             if !go(&mut conn).await {
                 return;
             }
+            let seen = Self::seen();
             let (mut tx, _rx) = conn.split();
+            let data: &'static [u8] = pattern(UNREAD_LEN).leak();
+            let split = tx.send_backpressured(data);
+            let (writers, _handlers) = if OWNED {
+                (None, Some(tx))
+            } else {
+                (Some(tx), None)
+            };
             ringline::spawn(async move {
-                let data = pattern(UNREAD_LEN);
-                let mut split = pin!(tx.send_backpressured(&data));
+                let _tx = writers;
+                let mut split = pin!(split);
                 let pending =
                     std::future::poll_fn(|cx| Poll::Ready(split.as_mut().poll(cx).is_pending()))
                         .await;
-                WRITER_WAITING.store(pending, Ordering::SeqCst);
+                seen.waiting.store(pending, Ordering::SeqCst);
                 let r = if pending {
                     split.await
                 } else {
                     Err(std::io::Error::other("not split"))
                 };
-                *TASK_RETURNED.lock().unwrap() = Some(r.map_err(|e| (e.kind(), e.to_string())));
+                *seen.result.lock().unwrap() = Some(r.map_err(|e| (e.kind(), e.to_string())));
             })
             .expect("spawn");
-            while !WRITER_WAITING.load(Ordering::SeqCst) {
+            while !seen.waiting.load(Ordering::SeqCst) {
                 ringline::sleep(Duration::from_millis(1)).await;
             }
             // Let the pieces fill the socket, for longer than the send
@@ -259,39 +291,42 @@ impl AsyncEventHandler for ReturnBetween {
             // resend can take bytes while the peer is not reading. One made
             // after the close frees pool slots, and the waiting piece is then
             // admitted and refused with the same error, so the test would pass
-            // without the task-return arm failing it. Then return with the
-            // writer's next piece waiting for the pool.
+            // without the task's end failing it. Then end with the writer's
+            // next piece waiting for the pool.
             ringline::sleep(Duration::from_millis(1500)).await;
-            PENDING_AT_RETURN.store(TASK_RETURNED.lock().unwrap().is_none(), Ordering::SeqCst);
+            seen.pending_at_end
+                .store(seen.result.lock().unwrap().is_none(), Ordering::SeqCst);
+            if PANIC {
+                panic!("the handler panics between pieces");
+            }
         }
     }
     fn create_for_worker(_id: usize) -> Self {
-        ReturnBetween
+        TaskEnds
     }
 }
 
-/// A split TLS send in a spawned task, its next piece waiting for the send
-/// pool, fails with the truncation's `BrokenPipe` when the connection's task
-/// returns, without waiting for the peer to read; the peer reads a prefix and
-/// no close_notify.
-#[test]
-fn a_split_tls_send_waiting_when_the_connection_task_returns_fails() {
+/// The writer's send fails with the truncation's `BrokenPipe` when the
+/// connection's task ends, without waiting for the peer to read; the peer
+/// reads a prefix and no close_notify.
+fn check_end_between<const PANIC: bool, const OWNED: bool>() {
+    let seen = TaskEnds::<PANIC, OWNED>::seen();
     let mut result = None;
-    let (got, end) = run_after::<ReturnBetween>(|| {
+    let (got, end) = run_after::<TaskEnds<PANIC, OWNED>>(|| {
         // Do not read until the send has resolved, or 5 s have passed.
         let deadline = Instant::now() + Duration::from_secs(5);
         while result.is_none() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
-            result = TASK_RETURNED.lock().unwrap().clone();
+            result = seen.result.lock().unwrap().clone();
         }
     });
     assert!(
-        WRITER_WAITING.load(Ordering::SeqCst),
+        seen.waiting.load(Ordering::SeqCst),
         "the split send was between pieces"
     );
     assert!(
-        PENDING_AT_RETURN.load(Ordering::SeqCst),
-        "the send was pending when the task returned"
+        seen.pending_at_end.load(Ordering::SeqCst),
+        "the send was pending when the task ended"
     );
     let (kind, msg) = result
         .expect("the send resolved before the peer read")
@@ -311,4 +346,29 @@ fn a_split_tls_send_waiting_when_the_connection_task_returns_fails() {
         end.expect_err("no close_notify after the prefix").kind(),
         ErrorKind::UnexpectedEof
     );
+}
+
+/// The connection's task returns; the writer holds the `SendHalf`.
+#[test]
+fn a_split_tls_send_waiting_when_the_connection_task_returns_fails() {
+    check_end_between::<false, false>();
+}
+
+/// The connection's task panics; the writer holds the `SendHalf`.
+#[test]
+fn a_split_tls_send_waiting_when_the_connection_task_panics_fails() {
+    check_end_between::<true, false>();
+}
+
+/// The connection's task drops both halves as it returns, which requests the
+/// close before the driver sees the task end.
+#[test]
+fn a_split_tls_send_waiting_when_a_returning_connection_task_drops_both_halves_fails() {
+    check_end_between::<false, true>();
+}
+
+/// The same when the panic's unwinding drops both halves.
+#[test]
+fn a_split_tls_send_waiting_when_a_panicking_connection_task_drops_both_halves_fails() {
+    check_end_between::<true, true>();
 }
