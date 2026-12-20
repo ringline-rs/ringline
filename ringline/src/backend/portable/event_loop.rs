@@ -7364,41 +7364,15 @@ mod tests {
 
     // ── `SendHalf::writable` ──────────────────────────────────────────
 
-    /// Write to `conn_index`'s socket directly until a zero-timeout
-    /// `poll(2)` reports it not writable, so that a gate on it waits. macOS
-    /// grows a loopback send buffer that fills, so one write to `WouldBlock`
-    /// is not enough there.
+    /// Write to `conn_index`'s socket directly until it takes nothing more,
+    /// so that a gate on it waits: [`fill_send_buffer`] takes the room a
+    /// 4096-byte write leaves on macOS, which a small write still takes.
     fn fill_socket(el: &mut AsyncEventLoop<NoopHandler>, conn_index: u32) {
         let fd = el
             .driver
             .stream_fd(conn_index as usize)
             .expect("an attached stream");
-        let chunk = [7u8; 1 << 16];
-        for _ in 0..500 {
-            loop {
-                // SAFETY: `chunk` outlives the call. `MSG_DONTWAIT`, since
-                // a socket the io_uring backend holds is left blocking.
-                let n = unsafe {
-                    libc::send(fd, chunk.as_ptr().cast(), chunk.len(), libc::MSG_DONTWAIT)
-                };
-                if n < 0 {
-                    let e = io::Error::last_os_error();
-                    assert_eq!(e.kind(), io::ErrorKind::WouldBlock, "fill: {e}");
-                    break;
-                }
-            }
-            std::thread::sleep(Duration::from_millis(10));
-            let mut pfd = libc::pollfd {
-                fd,
-                events: libc::POLLOUT,
-                revents: 0,
-            };
-            // SAFETY: one valid `pollfd` for the call, and a zero timeout.
-            if unsafe { libc::poll(&mut pfd, 1, 0) } == 0 {
-                return;
-            }
-        }
-        panic!("the socket still polls writable after 500 fills");
+        crate::backend::completion_backend::contract::fill_send_buffer(fd);
     }
 
     /// What a `writable` task resolved with, as an error kind.
