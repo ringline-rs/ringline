@@ -1315,10 +1315,13 @@ fn check_end_between<const PANIC: bool, const OWNED: bool>() {
         .set_read_timeout(Some(Duration::from_secs(20)))
         .unwrap();
     stream.write_all(b"g").unwrap();
-    // Do not read until the send has resolved, or 5 s have passed since the
-    // connection's task ended.
+    // Do not read until the send has resolved, or 2 s have passed since the
+    // connection's task ended. On macOS the socket takes more bytes about
+    // 3.6 s after the task ends while the peer is not reading; the waiting
+    // piece is then admitted and refused with the same error, so a longer
+    // limit would pass without the task's end failing the send.
     seen.wait_for_end();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(2);
     let mut result = None;
     while result.is_none() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));

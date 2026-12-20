@@ -3195,8 +3195,14 @@ impl SendHalf {
     ///   [`NotConnected`](io::ErrorKind::NotConnected).
     /// - Otherwise, if the task returned, it fails with `NotConnected` on a
     ///   TLS connection whose close_notify the return queued. On a plaintext
-    ///   connection it keeps waiting, and is sent if it is admitted before
-    ///   the connection's queued sends drain and the connection closes.
+    ///   connection, or a TLS connection already closing without a
+    ///   close_notify (after a receive error, for example), it keeps waiting,
+    ///   and is sent if it is admitted before the connection's queued sends
+    ///   drain and the connection closes.
+    ///
+    /// This covers a send already waiting. After a panic with no send between
+    /// pieces, a send started before the close completes can still wait for
+    /// capacity.
     ///
     /// ```no_run
     /// # async fn f(tx: &mut ringline::SendHalf, body: &[u8]) -> std::io::Result<()> {
@@ -3220,8 +3226,8 @@ impl SendHalf {
     /// cancellation and the error kinds.
     ///
     /// When the connection's `on_accept` task returns or panics while this
-    /// send waits for capacity in another task, it fails, or on a plaintext
-    /// connection whose task returned can keep waiting, as
+    /// send waits for capacity in another task, it fails or, when the task
+    /// returned and no close_notify is queued, can keep waiting, as
     /// [`send_backpressured`](Self::send_backpressured) describes.
     ///
     /// ```no_run
@@ -3651,21 +3657,21 @@ pub(crate) fn release_half(
 
 /// Request the close of `conn_index` because its `on_accept` task returned, or
 /// panicked (`panicked`), and fail the bounded sends other tasks have waiting
-/// on it for send-pool capacity that could not be sent whole. Called by both
-/// drivers' `poll_ready_tasks`.
+/// on it for send-pool capacity, in the cases below. Called by both drivers'
+/// `poll_ready_tasks`.
 ///
-/// A return closes gracefully and a panic sends no close_notify. Either close
-/// shuts the write half first when a split bounded send is between pieces
-/// (`ConnSendState::truncate_split_open`), so on TLS no close_notify follows
-/// the queued prefix of its message.
+/// A return closes gracefully and a panic sends no close_notify. Unless a
+/// close was already requested, either one shuts the write half first when a
+/// split bounded send is between pieces (`ConnSendState::truncate_split_open`),
+/// so on TLS no close_notify follows the queued prefix of its message.
 ///
 /// - After a split send stopped between pieces: every waiting send fails with
 ///   the `BrokenPipe` `end_split_truncated` uses.
 /// - Otherwise after a panic, or on a TLS connection whose close_notify is
 ///   queued: every waiting send fails with `NotConnected`. One behind the
 ///   close_notify would be refused once admitted.
-/// - Otherwise (a plaintext connection whose task returned) a waiting send
-///   keeps its place.
+/// - Otherwise (the task returned and no close_notify is queued) a waiting
+///   send keeps its place.
 pub(crate) fn close_for_ended_task(
     driver: &mut ActiveDriver,
     executor: &mut Executor,
@@ -4088,10 +4094,10 @@ enum AdmissionState {
 /// for a write half that is shut down, `ConnectionAborted` for a connection
 /// that was aborted ([`SendHalf::abort`]) or released while waiting,
 /// `NotConnected` for a send waiting when [`SendHalf::close`] is called or
-/// when the connection's `on_accept` task panics, for a TLS connection whose close_notify is queued and, on io_uring, for any
-/// connection whose close was committed before or while it waited, and
-/// anything the submission itself reports. Errors after
-/// submission come from the [`SendCompletion`].
+/// when the connection's `on_accept` task panics, for a TLS connection whose
+/// close_notify is queued and, on io_uring, for any connection whose close
+/// was committed before or while it waited, and anything the submission
+/// itself reports. Errors after submission come from the [`SendCompletion`].
 ///
 /// `!Send`: its connection index and its place in the admission FIFO belong
 /// to its worker, and a poll on another worker would use that worker's.
@@ -5084,11 +5090,10 @@ enum BackpressuredState<'a> {
 ///   was aborted ([`SendHalf::abort`]), or released while waiting or in flight.
 /// - [`NotConnected`](io::ErrorKind::NotConnected) — `close()` was called, or
 ///   the connection's `on_accept` task panicked, while this send waited for
-///   capacity; or the connection is TLS and its
-///   close_notify is already queued (by `close()`, a handler return, or a
-///   fatal encrypt error). On io_uring also: the connection's close was
-///   committed before or while this send waited for capacity. A waiter in the
-///   admission FIFO is neither in flight nor in the per-connection send queue,
+///   capacity; or the connection is TLS and its close_notify is already
+///   queued (by `close()`, a handler return, or a fatal encrypt error). On
+///   io_uring also: the connection's close was committed before or while this
+///   send waited for capacity. A waiter in the admission FIFO is neither in flight nor in the per-connection send queue,
 ///   so it does not hold off `try_finalize_close`; if the close is finalized
 ///   while it waits, winning capacity finds the Close already submitted and
 ///   the send is refused rather than written. Which of this and
