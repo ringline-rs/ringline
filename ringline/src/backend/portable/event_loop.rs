@@ -7365,8 +7365,9 @@ mod tests {
     // ── `SendHalf::writable` ──────────────────────────────────────────
 
     /// Write to `conn_index`'s socket directly until it takes nothing more,
-    /// so that a gate on it waits: [`fill_send_buffer`] takes the room a
-    /// 4096-byte write leaves on macOS, which a small write still takes.
+    /// so that a gate on it waits. The shared `contract::fill_send_buffer`
+    /// takes the room a 4096-byte write leaves behind on macOS, which a small
+    /// write still takes.
     fn fill_socket(el: &mut AsyncEventLoop<NoopHandler>, conn_index: u32) {
         let fd = el
             .driver
