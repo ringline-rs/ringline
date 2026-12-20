@@ -65,3 +65,11 @@ threads-required = "num-test-threads"
 [[profile.default.overrides]]
 filter = 'binary(sq_entries_limit) & test(the_largest_accepted_queues_set_up_a_ring)'
 threads-required = "num-test-threads"
+
+# 65,536 sequential opens, each with two thread switches on mio: 2 to 10 s on
+# an idle 16-core Mac, 160 to 250 s at a load average of about 235. The
+# test fails itself when no open completes for 30 s, so the longer limit here
+# does not hide a hang.
+[[profile.default.overrides]]
+filter = 'binary(disk_handle_generation)'
+slow-timeout = { period = "30s", terminate-after = 20 }

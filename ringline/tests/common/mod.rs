@@ -106,7 +106,21 @@ pub fn join_workers_within(
     handles: Vec<JoinHandle<Result<(), ringline::Error>>>,
     limit: Duration,
 ) {
-    let deadline = Instant::now() + limit;
+    join_workers_progressing(runtime, handles, limit, || 0);
+}
+
+/// [`join_workers`] for a handler whose work takes longer than any fixed
+/// deadline on a loaded machine: the deadline is `limit` after the last call
+/// on which `progress` returned a new value.
+#[track_caller]
+pub fn join_workers_progressing(
+    runtime: &ringline::Runtime,
+    handles: Vec<JoinHandle<Result<(), ringline::Error>>>,
+    limit: Duration,
+    progress: impl Fn() -> u64,
+) {
+    let mut last = progress();
+    let mut deadline = Instant::now() + limit;
     let mut running = handles;
     while !running.is_empty() {
         // Check each worker as it exits, so an error surfaces at once rather
@@ -120,6 +134,11 @@ pub fn join_workers_within(
         if running.is_empty() {
             break;
         }
+        let current = progress();
+        if current != last {
+            last = current;
+            deadline = Instant::now() + limit;
+        }
         if Instant::now() >= deadline {
             runtime.shutdown();
             let grace = Instant::now() + Duration::from_secs(5);
@@ -128,7 +147,8 @@ pub fn join_workers_within(
             }
             let exited = running.iter().all(|h| h.is_finished());
             panic!(
-                "the workers did not exit within {limit:?}; after Runtime::shutdown they {}",
+                "the workers did not exit within {limit:?} of the call or of the last \
+                 progress; after Runtime::shutdown they {}",
                 if exited {
                     "exited, so shutdown was never requested"
                 } else {

@@ -28,6 +28,12 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
 /// The close deadline, `CLOSE_NOTIFY_TIMEOUT`.
 const CLOSE_DEADLINE: Duration = Duration::from_secs(5);
 
+/// How long to wait for something the server does promptly on an idle machine.
+/// Building a 2 MB flight takes a debug build about 170 ms of CPU time, in one
+/// step during which the worker checks no deadline; with about 130 busy
+/// threads on 16 cores it was still running 800 ms after the ClientHello.
+const LOADED: Duration = Duration::from_secs(30);
+
 /// Copies of the certificate in a flight of about 2 MB.
 const LARGE: usize = 40;
 
@@ -117,7 +123,7 @@ fn served_once(addr: SocketAddr) -> bool {
     let Ok(mut probe) = TcpStream::connect(addr) else {
         return false;
     };
-    let _ = probe.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = probe.set_read_timeout(Some(LOADED));
     let mut first = [0u8; 1];
     probe.write_all(&tls13_hello()).is_ok()
         && probe.read_exact(&mut first).is_ok()
@@ -141,6 +147,27 @@ fn handshake_timeouts() -> u64 {
     ringline::metrics::CONNECTIONS
         .value(ringline::metrics::conn::TLS_HANDSHAKE_TIMEOUT)
         .unwrap_or(0)
+}
+
+/// Wait until the server has built its flight for `stalled`, whose first byte
+/// this peeks at without reading, and then, for [`Close::Timeout`], until it
+/// has counted the handshake timeout that closes the connection. `before` is
+/// the counter before the connection. For [`Close::Fin`], whose close is not
+/// counted, the FIN is the next thing the worker has to handle.
+fn wait_for_the_close(stalled: &TcpStream, close: Close, before: u64) {
+    stalled.set_read_timeout(Some(LOADED)).unwrap();
+    let peeked = stalled.peek(&mut [0u8; 1]).expect("the server's flight");
+    assert_eq!(peeked, 1, "the server closed without sending its flight");
+    let expected = u64::from(close == Close::Timeout);
+    let deadline = Instant::now() + LOADED;
+    while handshake_timeouts() - before < expected && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        handshake_timeouts() - before,
+        expected,
+        "handshake timeouts counted"
+    );
 }
 
 /// A one-slot TLS server whose handshake flight carries `copies` copies of
@@ -198,7 +225,9 @@ enum Close {
 /// Have a peer send a ClientHello to a server with a flight of `copies`
 /// certificates and stop reading, let `close` close the connection, and
 /// report whether the slot is served again within the close deadline plus
-/// 3 s.
+/// [`LOADED`]. That is less than the 60 s after which the handshake timeout
+/// would close a connection whose FIN was missed, and a close with no deadline
+/// holds the slot for as long as `stalled` is open.
 fn slot_returns_after_a_stalled_handshake(copies: usize, close: Close) -> bool {
     let _serial = serial();
     let timeout = match close {
@@ -213,15 +242,8 @@ fn slot_returns_after_a_stalled_handshake(copies: usize, close: Close) -> bool {
     if close == Close::Fin {
         stalled.shutdown(std::net::Shutdown::Write).unwrap();
     }
-    // Past the handshake timeout, or the FIN's arrival.
-    std::thread::sleep(Duration::from_millis(800));
-    let expected = u64::from(close == Close::Timeout);
-    assert_eq!(
-        handshake_timeouts() - before,
-        expected,
-        "handshake timeouts counted"
-    );
-    let served = served_within(server.addr, CLOSE_DEADLINE + Duration::from_secs(3));
+    wait_for_the_close(&stalled, close, before);
+    let served = served_within(server.addr, CLOSE_DEADLINE + LOADED);
 
     drop(stalled);
     server.stop();
@@ -240,7 +262,7 @@ fn the_slot_returns_after_a_handshake_timeout_with_a_small_flight() {
 fn the_slot_returns_after_a_handshake_timeout_with_an_unsent_flight() {
     assert!(
         slot_returns_after_a_stalled_handshake(LARGE, Close::Timeout),
-        "the slot was still held 3 s after the close deadline"
+        "the slot was still held 30 s after the close deadline"
     );
 }
 
@@ -249,7 +271,7 @@ fn the_slot_returns_after_a_handshake_timeout_with_an_unsent_flight() {
 fn the_slot_returns_after_a_fin_with_an_unsent_flight() {
     assert!(
         slot_returns_after_a_stalled_handshake(LARGE, Close::Fin),
-        "the slot was still held 3 s after the close deadline"
+        "the slot was still held 30 s after the close deadline"
     );
 }
 
@@ -265,14 +287,14 @@ fn the_close_deadline_fires_without_a_tick(close: Close) -> bool {
         Close::Fin => Duration::from_secs(60),
     };
     let server = Server::start(LARGE, timeout, 0);
+    let before = handshake_timeouts();
     let mut stalled = connect_with_small_window(server.addr);
     stalled.write_all(&tls13_hello()).unwrap();
     if close == Close::Fin {
         stalled.shutdown(std::net::Shutdown::Write).unwrap();
     }
-    // The close (up to about 1 s with a 2 MB flight to build), then the close
-    // deadline, then 2 s.
-    std::thread::sleep(Duration::from_secs(1) + CLOSE_DEADLINE + Duration::from_secs(2));
+    wait_for_the_close(&stalled, close, before);
+    std::thread::sleep(CLOSE_DEADLINE + Duration::from_secs(2));
     let served = served_once(server.addr);
     drop(stalled);
     server.stop();
