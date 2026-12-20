@@ -1202,6 +1202,8 @@ struct TaskEndSeen {
     /// Whether the writer's send was still pending when the connection's
     /// task ended.
     pending_at_end: AtomicBool,
+    /// Set as the connection's task ends.
+    ended: AtomicBool,
     /// The writer's result, as a kind and a message.
     result: Mutex<Option<Result<u32, (ErrorKind, String)>>>,
 }
@@ -1211,7 +1213,21 @@ impl TaskEndSeen {
         TaskEndSeen {
             waiting: AtomicBool::new(false),
             pending_at_end: AtomicBool::new(false),
+            ended: AtomicBool::new(false),
             result: Mutex::new(None),
+        }
+    }
+
+    /// Wait until the connection's task ends. The limit is long because the
+    /// handler's own wait stretches on a loaded machine.
+    fn wait_for_end(&self) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !self.ended.load(Ordering::SeqCst) {
+            assert!(
+                Instant::now() < deadline,
+                "the connection's task did not end"
+            );
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
 }
@@ -1272,6 +1288,7 @@ impl<const PANIC: bool, const OWNED: bool> AsyncEventHandler for TaskEnds<PANIC,
             ringline::sleep(Duration::from_millis(1500)).await;
             seen.pending_at_end
                 .store(seen.result.lock().unwrap().is_none(), Ordering::SeqCst);
+            seen.ended.store(true, Ordering::SeqCst);
             if PANIC {
                 panic!("the handler panics between pieces");
             }
@@ -1298,7 +1315,9 @@ fn check_end_between<const PANIC: bool, const OWNED: bool>() {
         .set_read_timeout(Some(Duration::from_secs(20)))
         .unwrap();
     stream.write_all(b"g").unwrap();
-    // Do not read until the send has resolved, or 5 s have passed.
+    // Do not read until the send has resolved, or 5 s have passed since the
+    // connection's task ended.
+    seen.wait_for_end();
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut result = None;
     while result.is_none() && Instant::now() < deadline {
