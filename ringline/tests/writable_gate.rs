@@ -121,28 +121,9 @@ fn gate_result(r: Result<io::Result<()>, ringline::Elapsed>) -> Result<(), io::E
 }
 
 /// Send until the socket is full: 16 KiB a send, eight sends a millisecond,
-/// until the last one reads `waited_for_room` before it settles. Panics if
-/// that does not happen within `MAX_ROUNDS`.
-///
-/// The completions are dropped, so no send's completion wakes the task: a
-/// gate the task then awaits ends its wait only through its own wakes.
-async fn fill(conn: &mut Connection) {
-    static CHUNK: [u8; CHUNK_LEN] = [7; CHUNK_LEN];
-    for _ in 0..MAX_ROUNDS {
-        let mut last = None;
-        for _ in 0..8 {
-            last = Some(conn.send(&CHUNK).expect("send"));
-        }
-        ringline::sleep(Duration::from_millis(1)).await;
-        if last.expect("eight sends").waited_for_room() {
-            return;
-        }
-    }
-    panic!("no send waited for room after {MAX_ROUNDS} rounds");
-}
-
-/// `fill`, keeping the last send's completion and counting the bytes sent:
-/// before the round whose last send waited for room, and in all.
+/// until the last one reads `waited_for_room` before it settles. Returns the
+/// bytes sent before that round and in all, and the last send's completion.
+/// Panics if that does not happen within `MAX_ROUNDS`.
 async fn fill_keeping(conn: &mut Connection) -> (usize, usize, ringline::SendCompletion) {
     static CHUNK: [u8; CHUNK_LEN] = [7; CHUNK_LEN];
     let mut sent = 0;
@@ -206,17 +187,7 @@ impl AsyncEventHandler for Gate {
                     });
                     first_send(&mut conn).await;
                 }
-                b'd' => full_then_drain(&mut conn).await,
-                b'r' => {
-                    fill(&mut conn).await;
-                    FILLED.store(true, Ordering::SeqCst);
-                    let gate = ringline::timeout(Duration::from_secs(10), conn.writable()).await;
-                    let gate = gate_result(gate);
-                    record(|s| {
-                        s.gate = Some(gate);
-                        s.resolved_at = Some(Instant::now());
-                    });
-                }
+                b'd' | b'r' => full_then_drain(&mut conn).await,
                 b'q' => queued_bytes_come_first(&mut conn).await,
                 b'p' => probe_on_a_drained_multishot_connection(&mut conn).await,
                 #[cfg(target_os = "linux")]
@@ -248,7 +219,7 @@ impl AsyncEventHandler for Gate {
 }
 
 /// Fill the socket, check that the gate waits, then let the client drain
-/// and check that it resolves.
+/// or reset, and record how the gate resolves.
 async fn full_then_drain(conn: &mut Connection) {
     first_send(conn).await;
     // On macOS, a full socket toward a peer that does not read can report
@@ -655,17 +626,26 @@ fn a_half_closed_peer_with_a_full_socket() {
 /// A peer that resets while the gate waits fails it with the error the
 /// connection recorded: `ConnectionReset` from a receive or the poll, or
 /// `BrokenPipe` where a write after the reset recorded `EPIPE` first, as mio's
-/// flush does on macOS.
+/// flush does on macOS. The server fills the socket again when the gate
+/// resolves early, because on macOS a full socket can report room about 100 ms
+/// later with no reset (#1002), and a gate that resolves `Ok` on that room is
+/// correct. The test requires that the gate was still pending 200 ms after the
+/// last fill, before the client resets.
 #[test]
 fn a_peer_reset_while_waiting() {
     let _serial = serial();
     let (runtime, handles, client) = start(b'r');
     wait_filled();
-    std::thread::sleep(Duration::from_millis(100));
     let reset_at = Instant::now();
     reset(client);
     let seen = wait_for("resolved the gate", |s| s.gate.is_some());
     eprintln!("reset: the gate resolved {:?}", seen.gate);
+    assert_eq!(
+        seen.pending_while_full,
+        Some(true),
+        "it resolved on a full socket: {:?}",
+        seen.note
+    );
     assert!(
         matches!(
             seen.gate,
