@@ -1051,8 +1051,11 @@ impl<S: Ring2Sys> CompletionBackend for RingkernBackend<S> {
                 self.cancel_op(index, 0, fd, Kind::Internal);
             }
         }
-        let mut result = Ok(());
-        loop {
+        // Pass the cancels and any queued `Close` to the kernel even if the
+        // deadline has passed: `submit` gave up the `Close`'s descriptor, so
+        // nothing else closes it.
+        let mut result = self.enter(0, 0);
+        while result.is_ok() {
             self.collect(out);
             if self.outstanding() == 0 {
                 break;
@@ -1062,10 +1065,7 @@ impl<S: Ring2Sys> CompletionBackend for RingkernBackend<S> {
                 break;
             }
             let ns = u64::try_from((deadline - now).as_nanos()).unwrap_or(u64::MAX - 1);
-            if let Err(e) = self.enter(1, ns.max(1)) {
-                result = Err(e);
-                break;
-            }
+            result = self.enter(1, ns.max(1));
         }
         self.collect(out);
         result.map(|()| self.outstanding())
@@ -1461,6 +1461,9 @@ mod tests {
         /// Answer each `CANCEL` as ring2 does for a socket operation: the
         /// target with `-ECANCELED`, then the `CANCEL` with 0.
         auto_cancel: bool,
+        /// Complete each `CLOSE` with 0 in the enter that submits it, as
+        /// ring2 does for a socket.
+        auto_close: bool,
         /// What `takes` answers.
         takes: bool,
         /// `(min_complete, timeout_ns, nsqes)` of each enter.
@@ -1529,6 +1532,13 @@ mod tests {
                         continue;
                     }
                     s.pending.push(sqe.user_data);
+                    if sqe.opcode == RING2_OP_CLOSE && s.auto_close {
+                        s.script.push_back(Ring2Cqe {
+                            user_data: sqe.user_data,
+                            result: 0,
+                            flags: 0,
+                        });
+                    }
                 }
                 let n = cqes.len().min(s.script.len());
                 for slot in cqes.iter_mut().take(n) {
@@ -2066,6 +2076,68 @@ mod tests {
             .unwrap();
         assert_eq!(left, 0);
         assert_eq!(out, vec![c(1, -libc::ECANCELED)]);
+    }
+
+    /// `drain` passes a queued `Close` to the kernel even when its deadline
+    /// has already passed, as it has at worker exit: the backend gave up the
+    /// descriptor at `submit`, so nothing else would close it.
+    #[test]
+    fn drain_past_its_deadline_submits_a_queued_close() {
+        let mut b = B::setup(&limits(4)).unwrap();
+        let fd = stream(&mut b);
+        // SAFETY: names no memory.
+        unsafe { b.submit(Op::Close { fd, reset: true }, 1).unwrap() };
+        fake(|s| s.auto_close = true);
+        let mut out = Vec::new();
+        let left = b.drain(&mut out, Instant::now()).unwrap();
+        let closes: Vec<_> = fake(|s| s.submitted.iter().map(|q| (q.opcode, q.flags)).collect());
+        assert_eq!(closes, vec![(RING2_OP_CLOSE, RING2_CLOSE_RESET)]);
+        assert_eq!(left, 0);
+        assert_eq!(out, vec![c(1, 0)]);
+        assert!(
+            fake(|s| s.enters.iter().all(|&(min, ns, _)| (min, ns) == (0, 0))),
+            "no enter waits past the deadline"
+        );
+    }
+
+    /// With more `Close`s queued than the ring has free slots, `drain`
+    /// submits them all past its deadline: the cancels and each batch of
+    /// `CLOSE`s free the slots for the next.
+    #[test]
+    fn drain_past_its_deadline_submits_closes_beyond_max_ops() {
+        let mut bufs = [[0u8; 8]; 2];
+        let mut b = B::setup(&limits(2)).unwrap();
+        for (i, buf) in bufs.iter_mut().enumerate() {
+            let fd = stream(&mut b);
+            let recv = Op::Recv {
+                fd,
+                buf: buf.as_mut_ptr(),
+                len: 8,
+            };
+            // SAFETY: `bufs` outlives the backend.
+            unsafe { b.submit(recv, i as u64).unwrap() };
+        }
+        poll(&mut b);
+        for i in 0..5 {
+            let fd = stream(&mut b);
+            // SAFETY: names no memory.
+            unsafe { b.submit(Op::Close { fd, reset: true }, 10 + i).unwrap() };
+        }
+        fake(|s| {
+            s.auto_cancel = true;
+            s.auto_close = true;
+        });
+        let mut out = Vec::new();
+        let left = b.drain(&mut out, Instant::now()).unwrap();
+        let closes = fake(|s| {
+            s.submitted
+                .iter()
+                .filter(|q| q.opcode == RING2_OP_CLOSE)
+                .count()
+        });
+        assert_eq!(closes, 5);
+        assert_eq!(left, 0);
+        assert_eq!(out.len(), 7, "{out:?}");
     }
 
     /// A registered region is used for a transfer inside it at a 4-byte
