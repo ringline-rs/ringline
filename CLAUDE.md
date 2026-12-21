@@ -135,11 +135,20 @@ Three things worth knowing wherever the uring tests run:
   (#940). The rack's 7.1 and Ubuntu 26.04 7.0 images charge rings; its 7.3 and
   7.4 images do not. The lib test helpers `make_test_loop` and `ring.rs`'s
   `ring_with`, and the runtime launches in `close_tests.rs`, retry an ENOMEM
-  from ring setup or provided-ring registration for up to 5 s
-  (`is_memlock_enomem`, #589). Integration tests under `ringline/tests/` do
-  not. If the user's total charge, across all their processes, still exceeds
-  the limit after 5 s, `make_test_loop` aborts the binary with the setup
-  message.
+  from ring setup or provided-ring registration up to 50 times
+  (`is_memlock_enomem`, #589), about 12.7 s with the retries ring setup makes
+  itself. Integration tests under `ringline/tests/` have only the latter,
+  unless the test adds its own. If the user's total charge, across all their
+  processes, still exceeds the limit after that, `make_test_loop` aborts the
+  binary with the setup message.
+
+  Ring setup itself (`UringEngine::setup`, used by both io_uring drivers and
+  the fixed-buffer send probe) retries an ENOMEM, and no other errno, after
+  10, 20, 40 and 80 ms: at most 150 ms per ring. On 7.0 and 7.1 a setup at CQ
+  65536 now and then fails with ENOMEM while the page cache holds most of
+  memory, with `RLIMIT_MEMLOCK` unlimited, and succeeded 10 ms later (#1091).
+  `memlock::kernel_charges_rings` does not retry, since an ENOMEM is its
+  answer.
 
   Since the default ring sizes rose to SQ 4096 and CQ 65536 (#901), each
   worker's ring charges about 2.5 MiB (645 pages at 4 KiB; `ring_bytes` in

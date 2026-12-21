@@ -292,7 +292,7 @@ mod tests {
         let mut provided = ProvidedBufRing::new(BGID, 4, 4096).expect("provided ring");
         // Ring setup and registration are charged to the user's locked memory,
         // shared with test processes running alongside, so ENOMEM is retried
-        // for up to 5 s as `make_test_loop` does (#589).
+        // for up to 5 s (#589).
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let retry = |e: &std::io::Error| {
             let again =

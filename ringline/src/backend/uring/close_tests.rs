@@ -58,7 +58,8 @@ fn fin_arrives(lead: CloseLead) -> bool {
         .build()
         .expect("valid config");
     config.close_lead_override = Some(lead);
-    // Up to 5 s for earlier rings' memlock charge to be released (#589).
+    // Up to 50 retries, about 12.7 s with the ones setup makes itself, for
+    // earlier rings' memlock charge to be released (#589).
     let mut attempts = 0;
     let (runtime, handles) = loop {
         match RinglineBuilder::new(config.clone())

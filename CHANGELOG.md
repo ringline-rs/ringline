@@ -1595,9 +1595,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   allows). Before Linux 6.10 the CQ and its header are one physically
   contiguous 4 MiB block per worker, which can fail with `ENOMEM` on
   fragmented memory; 32768 entries fit in 2 MiB. Lower `cq_entries`, raise the
-  limit, or run with `CAP_IPC_LOCK`. With the larger SQ, the io-wq pool's
-  bound, `min(sq_entries, 4 × online CPUs)`, is 4 × the CPU count on hosts
-  with more than 64 CPUs, where it was 256.
+  limit, or run with `CAP_IPC_LOCK`. With the larger SQ, the io-wq pool's bound,
+  `min(sq_entries, 4 × online CPUs)`, is 4 × the CPU count on hosts with more
+  than 64 CPUs, where it was 256. On Linux 7.0 and 7.1 a setup at 65536 entries
+  was also measured to fail now and then with `ENOMEM` while the page cache held
+  most of memory, with `RLIMIT_MEMLOCK` unlimited. Launch retries a ring setup
+  that fails with `ENOMEM` after 10, 20, 40 and 80 ms (at most 150 ms per ring);
+  one that keeps failing returns `Error::RingSetup`, and the message gives the
+  number of attempts (#1091).
 - Thread names are short enough that Linux keeps them whole: `rl-work-N`
   (worker), `rl-acpt-N` (acceptor, numbered by listener), `rl-rslv-N`
   (resolver), `rl-spwn-N` (process spawner), `rl-blok-N` (blocking pool) and,
