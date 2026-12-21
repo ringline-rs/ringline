@@ -5,20 +5,19 @@
 mod common;
 
 use std::future::Future;
-use std::path::PathBuf;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use ringline::fs::{File, FsConfig, OpenFlags};
 use ringline::{AsyncEventHandler, ConfigBuilder, Connection, RinglineBuilder};
 
 static RESULT: OnceLock<Result<(), String>> = OnceLock::new();
 
-/// A file in the working directory, so that it is not under the temp dir.
-fn file_path() -> PathBuf {
-    std::env::current_dir()
-        .unwrap()
-        .join(format!(".krio_handle_generation_{}", std::process::id()))
-}
+/// Open and close cycles completed. On mio each takes two thread switches, to
+/// the disk-I/O pool and back, so on a loaded machine the test's 65,536 take
+/// longer than `common::WORKER_EXIT_DEADLINE`: 75 s with about 130 other busy
+/// threads on 16 cores, for 3 s of CPU time.
+static CYCLES: AtomicU64 = AtomicU64::new(0);
 
 /// Open `path`. With one slot, the previous file's slot is free once its
 /// close has completed (on io_uring, an `IORING_OP_CLOSE`), so an open that
@@ -44,6 +43,7 @@ async fn stale_after_wrap(path: &str) -> Result<(), String> {
             .await
             .map_err(|e| format!("cycle {cycle}: {e}"))?;
         ringline::fs::close(file).map_err(|e| format!("cycle {cycle}: close: {e}"))?;
+        CYCLES.store(cycle, Ordering::Relaxed);
     }
     let current = open(path, "last open").await?;
     if current.index() != first.index() {
@@ -64,7 +64,9 @@ impl AsyncEventHandler for Handler {
 
     fn on_start(&self) -> Option<std::pin::Pin<Box<dyn Future<Output = ()> + 'static>>> {
         Some(Box::pin(async {
-            let path = file_path();
+            // Any readable file will do. The test binary is one the test does
+            // not have to create, so a failed or killed run leaves no file.
+            let path = std::env::current_exe().unwrap();
             let result = stale_after_wrap(path.to_str().unwrap()).await;
             let _ = RESULT.set(result);
             ringline::request_shutdown().ok();
@@ -78,8 +80,6 @@ impl AsyncEventHandler for Handler {
 
 #[test]
 fn a_stale_fs_handle_stays_stale_after_65536_reuses() {
-    let path = file_path();
-    std::fs::write(&path, [0u8; 4096]).unwrap();
     let config = ConfigBuilder::new()
         .workers(1)
         .pin_to_core(false)
@@ -92,7 +92,8 @@ fn a_stale_fs_handle_stays_stale_after_65536_reuses() {
     let (runtime, handles) = RinglineBuilder::new(config)
         .launch::<Handler>()
         .expect("launch failed");
-    common::join_workers(&runtime, handles);
-    let _ = std::fs::remove_file(&path);
+    common::join_workers_progressing(&runtime, handles, common::WORKER_EXIT_DEADLINE, || {
+        CYCLES.load(Ordering::Relaxed)
+    });
     RESULT.get().expect("the task finished").clone().unwrap();
 }
