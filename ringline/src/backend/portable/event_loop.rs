@@ -3378,37 +3378,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                     match result {
                         Ok(std::task::Poll::Ready(())) => {
                             // Task completed — connection handler is done.
-                            // A split bounded send between pieces: the close shuts
-                            // the write half (`ConnSendState::truncate_split_open`),
-                            // and its waiting piece would be refused once admitted.
-                            let generation = driver.connections.generation(conn_index);
-                            let split_open = driver.send_queues[conn_index as usize]
-                                .split_open
-                                .filter(|s| s.generation == generation);
-                            driver.close_connection_graceful(conn_index);
-                            #[cfg(uring_engine_only)]
-                            driver.sync_sealed(executor);
-                            if let Some(s) = split_open {
-                                // Fail it now, as `end_split_truncated` does.
-                                executor.fail_waiting_bounded_sends(
-                                    conn_index,
-                                    generation,
-                                    io::ErrorKind::BrokenPipe,
-                                    &crate::handler::split_truncated_error(s).to_string(),
-                                );
-                            }
-                            // A bounded send waiting for capacity on a TLS
-                            // connection would be refused once admitted (its
-                            // record would follow the close_notify): fail it
-                            // now.
-                            if driver.backend_conns[conn_index as usize].close_notify_queued {
-                                executor.fail_waiting_bounded_sends(
-                                    conn_index,
-                                    generation,
-                                    io::ErrorKind::NotConnected,
-                                    "connection is closing",
-                                );
-                            }
+                            crate::runtime::io::close_for_ended_task(
+                                driver, executor, conn_index, false,
+                            );
                             executor.remove_connection_task(conn_index);
                             if let Some(payload) = crate::task_panic::drop_caught(fut) {
                                 driver.panic_reporter.report(
@@ -3427,7 +3399,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                             // Close first: a half owned by a top-level future
                             // drops below, after `catch_unwind` returned, and
                             // would otherwise send close_notify.
-                            driver.close_connection(conn_index);
+                            crate::runtime::io::close_for_ended_task(
+                                driver, executor, conn_index, true,
+                            );
                             let dropped = crate::task_panic::drop_caught(fut);
                             executor.remove_connection_task(conn_index);
                             let site = format!("connection task (connection {conn_index} closed)");
@@ -8407,6 +8381,72 @@ mod tests {
             "the return failed a plaintext send"
         );
         in_poll(&mut el, || drop(send));
+        el.driver.send_copy_pool.release_reservation(held);
+    }
+
+    /// Poll a bounded send until it waits for capacity, run a connection task
+    /// that panics, and return what the send resolved with.
+    fn bounded_send_after_a_task_panic(
+        el: &mut AsyncEventLoop<NoopHandler>,
+        ctx: ConnCtx,
+    ) -> io::ErrorKind {
+        let mut send = Box::pin(ctx.send_backpressured(b"waiting"));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(
+            in_poll(el, || send.as_mut().poll(&mut cx)).is_pending(),
+            "the pool is full"
+        );
+        el.executor.task_slab.spawn(
+            ctx.conn_index,
+            Box::pin(async { panic!("the connection task panics") }),
+        );
+        el.executor.ready_queue.push_back(ctx.conn_index);
+        el.poll_ready_tasks();
+        assert!(
+            el.driver
+                .connections
+                .get(ctx.conn_index)
+                .unwrap()
+                .close_requested(),
+            "the task's panic closes the connection"
+        );
+        match in_poll(el, || send.as_mut().poll(&mut cx)) {
+            std::task::Poll::Ready(Err(e)) => e.kind(),
+            std::task::Poll::Ready(Ok(_)) => panic!("accepted after the panic"),
+            std::task::Poll::Pending => panic!("still waiting for capacity"),
+        }
+    }
+
+    /// When the connection's task panics, a spawned writer's bounded TLS send,
+    /// waiting for capacity, fails with `NotConnected` in the pass that polled
+    /// the task, and no close_notify is queued.
+    #[test]
+    fn a_bounded_tls_send_waiting_when_the_connection_task_panics_fails() {
+        let (mut el, ctx, _peer, held) = tls_conn_with_a_full_pool();
+        let kind = bounded_send_after_a_task_panic(&mut el, ctx);
+        assert_eq!(kind, io::ErrorKind::NotConnected);
+        assert!(
+            !el.driver.backend_conns[ctx.conn_index as usize].close_notify_queued,
+            "a panic sends no close_notify"
+        );
+        el.driver.send_copy_pool.release_reservation(held);
+    }
+
+    /// The same on a plaintext connection, where a returning task leaves the
+    /// send waiting.
+    #[test]
+    fn a_bounded_plaintext_send_waiting_when_the_connection_task_panics_fails() {
+        let (mut el, _wake) = test_loop(&test_config());
+        let (conn_index, _client) = attach_conn(&mut el.driver);
+        let ctx = ConnCtx::new(conn_index, el.driver.connections.generation(conn_index));
+        let free = el.driver.send_copy_pool.free_count();
+        let held = el
+            .driver
+            .send_copy_pool
+            .reserve_slots(crate::buffer::send_copy::SlotOwner::NONE, free)
+            .expect("the free slots");
+        let kind = bounded_send_after_a_task_panic(&mut el, ctx);
+        assert_eq!(kind, io::ErrorKind::NotConnected);
         el.driver.send_copy_pool.release_reservation(held);
     }
 
