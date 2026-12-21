@@ -7,7 +7,7 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use ringline::metrics::{SEND_ADMISSION, send_admission};
@@ -67,7 +67,24 @@ impl AsyncEventHandler for Sleeper {
     }
 }
 
-/// Yields for 50 ms, so the loop iterates without waiting, then reports.
+/// `send_admission` samples taken in this process when the test started
+/// [`Spinner`].
+static SAMPLES_BEFORE: AtomicU64 = AtomicU64::new(0);
+/// What [`Spinner`] saw when it stopped: its yields, and the samples taken
+/// from the test's start to then.
+static SPUN: Mutex<Option<(u64, u64)>> = Mutex::new(None);
+
+/// Yields, so the loop iterates without waiting, for at least 50 ms and
+/// until it has yielded at least four times per sample taken (at most 5 s),
+/// then reports.
+///
+/// A loaded machine can preempt the worker between most iterations, so that
+/// they are a millisecond or more apart and each takes a sample; a fixed
+/// spin of 50 ms then shows no gap between iterations and samples.
+/// Spinning until the gap appears keeps the test independent of scheduling:
+/// a worker that samples once a millisecond reaches it once it gets the CPU
+/// for a few milliseconds at a time, and one that samples every iteration
+/// never does.
 struct Spinner;
 
 impl AsyncEventHandler for Spinner {
@@ -77,9 +94,20 @@ impl AsyncEventHandler for Spinner {
 
     fn on_start(&self) -> Option<Pin<Box<dyn Future<Output = ()> + 'static>>> {
         Some(Box::pin(async {
-            let end = Instant::now() + Duration::from_millis(50);
-            while Instant::now() < end {
+            let start = Instant::now();
+            let before = SAMPLES_BEFORE.load(Ordering::Acquire);
+            let mut yields = 0u64;
+            loop {
+                let taken = samples() - before;
+                let elapsed = start.elapsed();
+                if elapsed >= Duration::from_secs(5)
+                    || (elapsed >= Duration::from_millis(50) && yields >= 4 * taken)
+                {
+                    *SPUN.lock().unwrap() = Some((yields, taken));
+                    break;
+                }
                 ringline::yield_now().await;
+                yields += 1;
             }
             DONE.store(true, Ordering::Release);
         }))
@@ -185,6 +213,8 @@ fn send_admission_is_sampled_at_most_once_a_millisecond() {
     let _run = RUN.lock().unwrap_or_else(|e| e.into_inner());
     capture_logs();
     let before = samples();
+    SAMPLES_BEFORE.store(before, Ordering::Release);
+    *SPUN.lock().unwrap() = None;
     let ran = run::<Spinner>(true);
     let taken = samples() - before;
     let iters = logged_iters();
@@ -194,8 +224,18 @@ fn send_admission_is_sampled_at_most_once_a_millisecond() {
         "{taken} samples in {} ms ({iters} iterations)",
         ran.as_millis()
     );
+    // A self-woken task is polled at most once per pass, so each yield
+    // takes an iteration of its own. The samples the task saw exclude those
+    // of the idle iterations after it finished, which can each be a
+    // millisecond or more apart on a loaded machine.
+    let (yields, spun_samples) = SPUN.lock().unwrap().expect("the spinner reported");
     assert!(
-        iters >= 4 * taken,
-        "{iters} iterations for {taken} samples: the loop did not spin"
+        iters >= yields,
+        "{iters} iterations logged for {yields} yields"
+    );
+    assert!(
+        yields >= 4 * spun_samples,
+        "{yields} yields for {spun_samples} samples when the spinner stopped: \
+         the worker sampled about once an iteration"
     );
 }
