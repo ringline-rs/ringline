@@ -7928,35 +7928,13 @@ pub(crate) mod tests {
         let token_conn = token(&driver, conn_index);
         // Bytes of sends that completed: in the socket, which they fill.
         let fd = driver.stream_fd(idx).expect("attached stream");
-        let chunk = [7u8; 4096];
-        let mut filled = 0usize;
-        // Until the socket stays without room: loopback moves bytes to the
-        // peer's receive buffer after a full send buffer refuses a write.
-        for _ in 0..500 {
-            loop {
-                // SAFETY: `chunk` outlives the call. `MSG_DONTWAIT`, since
-                // a socket the io_uring backend holds is left blocking.
-                let n = unsafe {
-                    libc::send(fd, chunk.as_ptr().cast(), chunk.len(), libc::MSG_DONTWAIT)
-                };
-                if n < 0 {
-                    let e = io::Error::last_os_error();
-                    assert_eq!(e.kind(), io::ErrorKind::WouldBlock, "fill: {e}");
-                    break;
-                }
-                filled += n as usize;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-            let mut pfd = libc::pollfd {
-                fd,
-                events: libc::POLLOUT,
-                revents: 0,
-            };
-            // SAFETY: one valid `pollfd` and a zero timeout.
-            if unsafe { libc::poll(&mut pfd, 1, 0) } == 0 {
-                break;
-            }
-        }
+        // The shared fill, which takes what 4096-byte chunks leave behind in
+        // single-byte writes too. The alert below is a few bytes, and a fill
+        // that stops when a 4096-byte write is refused leaves that room for
+        // it: on macOS the close then found room, wrote the alert, and the
+        // connection stopped waiting for sends. The close runs at once after
+        // the fill: the socket holds no room only for a while there.
+        let filled = crate::backend::completion_backend::contract::fill_send_buffer(fd);
 
         // The close that sets a deadline on an established connection
         // (`DriverCtx::close`).

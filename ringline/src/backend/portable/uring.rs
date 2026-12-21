@@ -4136,23 +4136,14 @@ mod tests {
     /// `pool::SEND_EAGAIN`, as on the io_uring driver.
     #[test]
     fn a_send_refused_with_eagain_counts_send_eagain() {
-        use crate::backend::completion_backend::contract::Harness;
+        use crate::backend::completion_backend::contract::{Harness, fill_send_buffer};
         use crate::metrics::{POOL, pool};
         let mut h = LoopbackHarness::with_setup(UringBackend::setup);
         let mut b = h.setup();
         let (fd, _peer) = h.stream(&mut b);
         let raw = b.raw_fd(fd).expect("raw descriptor");
         // Fill the socket until it takes nothing more; the peer never reads.
-        let chunk = vec![0u8; 65536];
-        loop {
-            // SAFETY: `chunk` outlives the call.
-            let n =
-                unsafe { libc::send(raw, chunk.as_ptr().cast(), chunk.len(), libc::MSG_DONTWAIT) };
-            if n < 0 {
-                assert_eq!(errno(), libc::EAGAIN);
-                break;
-            }
-        }
+        fill_send_buffer(raw);
         // Larger than anything the full socket can take before the peer
         // reads: a send that takes part of it waits for room, and the
         // backstop sends the rest again within a second, into a full socket.
