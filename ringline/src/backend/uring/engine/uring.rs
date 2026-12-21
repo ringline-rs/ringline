@@ -3,6 +3,7 @@
 
 use std::io;
 use std::os::fd::{AsRawFd, RawFd};
+use std::time::Duration;
 
 use io_uring::squeue::{Entry, Entry128, Flags};
 use io_uring::types::{self, CancelBuilder, DestinationSlot, Fixed};
@@ -32,9 +33,49 @@ pub(crate) fn retry_with_resv_set(err: &io::Error, kernel: Option<KernelVersion>
 
 /// The longest timed wait [`UringEngine::submit_and_wait_timeout`] passes
 /// to the kernel. A longer wait ends early and the caller waits again.
-pub(crate) const MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(3600);
+pub(crate) const MAX_WAIT: Duration = Duration::from_secs(3600);
 
-/// `Error::RingSetup` for a failed `io_uring_setup(2)`.
+/// The waits before each retry of an `io_uring_setup(2)` (a worker's ring or
+/// the fixed-buffer send probe's) that failed with `ENOMEM`: 150 ms in total.
+///
+/// At CQ 65536 (the default) with the page cache holding most of memory, a
+/// setup on Linux 7.0 and 7.1 now and then failed with `ENOMEM` under no
+/// memory limit, and each one that failed succeeded when made again 10 ms
+/// later (#1091).
+const ENOMEM_RETRY_DELAYS: [Duration; 4] = [
+    Duration::from_millis(10),
+    Duration::from_millis(20),
+    Duration::from_millis(40),
+    Duration::from_millis(80),
+];
+
+/// Run `setup`, and again after each of [`ENOMEM_RETRY_DELAYS`] while it
+/// fails with `ENOMEM`. Any other error is returned at once. An error comes
+/// with the number of attempts made.
+fn retry_enomem<R>(
+    mut setup: impl FnMut() -> io::Result<R>,
+    mut sleep: impl FnMut(Duration),
+) -> Result<R, (io::Error, u32)> {
+    let mut attempts = 1;
+    let mut delays = ENOMEM_RETRY_DELAYS.into_iter();
+    loop {
+        let err = match setup() {
+            Ok(ring) => return Ok(ring),
+            Err(err) => err,
+        };
+        if err.raw_os_error() != Some(libc::ENOMEM) {
+            return Err((err, attempts));
+        }
+        let Some(delay) = delays.next() else {
+            return Err((err, attempts));
+        };
+        sleep(delay);
+        attempts += 1;
+    }
+}
+
+/// `Error::RingSetup` for an `io_uring_setup(2)` that failed on the last of
+/// `attempts` attempts.
 ///
 /// An `EINVAL` on a ring whose SQPOLL thread was pinned to `sq_cpu` can come
 /// from the CPU or from a setup flag, and only the kernel can say which: it
@@ -53,12 +94,13 @@ pub(crate) const MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(
 ///   too.
 fn ring_setup_error<R>(
     err: io::Error,
+    attempts: u32,
     sq_cpu: Option<u32>,
     config: &Config,
     retry_unpinned: impl FnOnce() -> io::Result<R>,
 ) -> Error {
     let Some(cpu) = sq_cpu.filter(|_| err.raw_os_error() == Some(libc::EINVAL)) else {
-        return Error::ring_setup(err);
+        return Error::ring_setup(err, attempts);
     };
     let source = crate::error::sq_cpu_source(config.sqpoll_cpu.as_ref(), config.worker_index);
     match retry_unpinned() {
@@ -73,8 +115,10 @@ fn ring_setup_error<R>(
                 &reason,
             ))
         }
-        Err(retry_err) if retry_err.raw_os_error() == Some(libc::EINVAL) => Error::ring_setup(err),
-        Err(retry_err) => match Error::ring_setup(err) {
+        Err(retry_err) if retry_err.raw_os_error() == Some(libc::EINVAL) => {
+            Error::ring_setup(err, attempts)
+        }
+        Err(retry_err) => match Error::ring_setup(err, attempts) {
             Error::RingSetup(msg) => Error::RingSetup(format!(
                 "{msg} {}",
                 crate::error::describe_sq_cpu_unresolved(
@@ -518,6 +562,10 @@ impl Engine for UringEngine {
     /// Returns [`Error::RingSetup`] rather than `Error::Io` so a refused
     /// `io_uring_setup(2)` names the subsystem and, for `EPERM`, the
     /// `kernel.io_uring_disabled` sysctl or seccomp profile behind it.
+    ///
+    /// An `ENOMEM` is retried up to four times over 150 ms
+    /// ([`ENOMEM_RETRY_DELAYS`]), on the calling thread. Both io_uring
+    /// drivers and the fixed-buffer send probe set their rings up here.
     fn setup(config: &Config) -> Result<Self, Error> {
         let build = |sq_cpu: Option<u32>, sq_entries: u32, cq_entries: u32| {
             let mut builder = IoUring::<squeue::Entry128, cqueue::Entry32>::builder();
@@ -554,8 +602,15 @@ impl Engine for UringEngine {
             }
             other => other,
         };
-        let ring = build(config.sq_thread_cpu, config.sq_entries, config.cq_entries)
-            .map_err(|e| ring_setup_error(e, config.sq_thread_cpu, config, unpinned))?;
+        // Only the ring's own setup is retried on ENOMEM. `unpinned` runs
+        // after an EINVAL and has its own answer to one: a smaller ring.
+        let ring = retry_enomem(
+            || build(config.sq_thread_cpu, config.sq_entries, config.cq_entries),
+            std::thread::sleep,
+        )
+        .map_err(|(e, attempts)| {
+            ring_setup_error(e, attempts, config.sq_thread_cpu, config, unpinned)
+        })?;
 
         // Applies to the io-wq of the thread that issues requests: the
         // calling thread, which is why the ring is set up on its worker's
@@ -1902,7 +1957,8 @@ mod sq_room_tests {
             .sqpoll_idle_ms(1)
             .build()
             .expect("valid config");
-        // Up to 5 s for earlier rings' memlock charge to be released (#589).
+        // Up to 50 retries, about 12.7 s with the ones setup makes itself, for
+        // earlier rings' memlock charge to be released (#589).
         for _ in 0..50 {
             match UringEngine::setup(&config) {
                 Err(e) if is_memlock_enomem(&e) => std::thread::sleep(Duration::from_millis(100)),
@@ -1955,8 +2011,9 @@ mod sq_cpu_refusal_tests {
         io::Error::from_raw_os_error(libc::EINVAL)
     }
 
-    /// `UringEngine::setup`, retried for up to 5 s while it fails for
-    /// earlier rings' memlock charge (#589).
+    /// `UringEngine::setup`, retried up to 50 times, about 12.7 s with the retries
+    /// it makes itself, while it fails for earlier rings' memlock charge
+    /// (#589).
     fn setup_retrying_memlock(config: &Config) -> Result<UringEngine, Error> {
         for _ in 0..50 {
             match UringEngine::setup(config) {
@@ -1982,7 +2039,7 @@ mod sq_cpu_refusal_tests {
 
     #[test]
     fn an_einval_that_an_unpinned_retry_avoids_names_the_cpu() {
-        let err = ring_setup_error(einval(), Some(7), &config(), || Ok(()));
+        let err = ring_setup_error(einval(), 1, Some(7), &config(), || Ok(()));
         let text = err.to_string();
         assert!(text.contains("worker 2's SQPOLL thread on CPU 7"), "{text}");
         assert!(text.contains("sqpoll_cpu 5 + worker 2"), "{text}");
@@ -1991,7 +2048,7 @@ mod sq_cpu_refusal_tests {
     #[test]
     fn a_retry_that_fails_with_einval_too_gets_the_generic_error() {
         let mut retried = false;
-        let err = ring_setup_error(einval(), Some(7), &config(), || {
+        let err = ring_setup_error(einval(), 1, Some(7), &config(), || {
             retried = true;
             Err::<(), _>(einval())
         });
@@ -2003,7 +2060,7 @@ mod sq_cpu_refusal_tests {
 
     #[test]
     fn a_retry_that_fails_with_enomem_keeps_the_einval_and_names_the_cpu() {
-        let err = ring_setup_error(einval(), Some(7), &config(), || {
+        let err = ring_setup_error(einval(), 1, Some(7), &config(), || {
             Err::<(), _>(io::Error::from_raw_os_error(libc::ENOMEM))
         });
         let text = err.to_string();
@@ -2033,12 +2090,13 @@ mod sq_cpu_refusal_tests {
         let no_retry = || -> io::Result<()> { panic!("retried") };
         let err = ring_setup_error(
             io::Error::from_raw_os_error(libc::EPERM),
+            1,
             Some(7),
             &config(),
             no_retry,
         );
         assert!(!err.to_string().contains("SQPOLL thread"), "{err}");
-        let err = ring_setup_error(einval(), None, &config(), no_retry);
+        let err = ring_setup_error(einval(), 1, None, &config(), no_retry);
         assert!(!err.to_string().contains("SQPOLL thread"), "{err}");
     }
 
@@ -2094,6 +2152,69 @@ mod sq_cpu_refusal_tests {
 }
 
 #[cfg(test)]
+mod enomem_retry_tests {
+    use super::*;
+
+    /// An error's errno and the attempts made.
+    type SetupResult = Result<(), (Option<i32>, u32)>;
+
+    /// `retry_enomem` on a setup that fails with `errnos` in turn and then
+    /// succeeds: its result, the number of setups made and the waits.
+    fn run(errnos: &[i32]) -> (SetupResult, usize, Vec<Duration>) {
+        let mut calls = 0;
+        let mut waits = Vec::new();
+        let result = retry_enomem(
+            || {
+                calls += 1;
+                match errnos.get(calls - 1) {
+                    Some(&errno) => Err(io::Error::from_raw_os_error(errno)),
+                    None => Ok(()),
+                }
+            },
+            |delay| waits.push(delay),
+        );
+        (
+            result.map_err(|(e, attempts)| (e.raw_os_error(), attempts)),
+            calls,
+            waits,
+        )
+    }
+
+    #[test]
+    fn a_setup_that_succeeds_is_made_once() {
+        assert_eq!(run(&[]), (Ok(()), 1, vec![]));
+    }
+
+    #[test]
+    fn an_enomem_is_retried_until_the_last_delay() {
+        for failures in 1..=ENOMEM_RETRY_DELAYS.len() {
+            let (result, calls, waits) = run(&vec![libc::ENOMEM; failures]);
+            assert_eq!(result, Ok(()));
+            assert_eq!(calls, failures + 1);
+            assert_eq!(waits, ENOMEM_RETRY_DELAYS[..failures]);
+        }
+    }
+
+    #[test]
+    fn a_persistent_enomem_is_returned_after_150_ms_of_waits() {
+        let (result, calls, waits) = run(&[libc::ENOMEM; 10]);
+        assert_eq!(result, Err((Some(libc::ENOMEM), 5)));
+        assert_eq!(calls, 5);
+        assert_eq!(waits.iter().sum::<Duration>(), Duration::from_millis(150));
+    }
+
+    #[test]
+    fn another_errno_is_returned_at_once() {
+        for errno in [libc::EPERM, libc::EINVAL, libc::EAGAIN, libc::EMFILE] {
+            assert_eq!(run(&[errno]), (Err((Some(errno), 1)), 1, vec![]));
+            // Also when it follows an ENOMEM.
+            let (result, calls, _) = run(&[libc::ENOMEM, errno]);
+            assert_eq!((result, calls), (Err((Some(errno), 2)), 2));
+        }
+    }
+}
+
+#[cfg(test)]
 mod enter_error_tests {
     use super::*;
 
@@ -2140,7 +2261,8 @@ mod completion_pending_tests {
             .defer_recv_arm(defer_recv_arm)
             .build()
             .expect("valid config");
-        // Up to 5 s for earlier rings' memlock charge to be released (#589).
+        // Up to 50 retries, about 12.7 s with the ones setup makes itself, for
+        // earlier rings' memlock charge to be released (#589).
         for _ in 0..50 {
             match UringEngine::setup(&config) {
                 Err(e) if is_memlock_enomem(&e) => std::thread::sleep(Duration::from_millis(100)),
@@ -2284,7 +2406,8 @@ mod sparse_table_limit_tests {
             .workers(1)
             .build()
             .expect("valid config");
-        // Up to 5 s for earlier rings' memlock charge to be released (#589).
+        // Up to 50 retries, about 12.7 s with the ones setup makes itself, for
+        // earlier rings' memlock charge to be released (#589).
         for _ in 0..50 {
             match UringEngine::setup(&config) {
                 Err(e) if is_memlock_enomem(&e) => std::thread::sleep(Duration::from_millis(100)),

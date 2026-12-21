@@ -48,6 +48,14 @@ pub enum Error {
     ///   with an SQ CPU, ringline sets the ring up once more without the CPU;
     ///   the message names the CPU and the worker when that succeeds.
     ///
+    /// An `ENOMEM` is returned only after the setup has failed five times:
+    /// ringline retries it after 10, 20, 40 and 80 ms, which adds at most
+    /// 150 ms per ring, and the message gives the number of attempts. No
+    /// other errno is retried this way. On Linux 7.0 and 7.1, with the page
+    /// cache holding most of memory, a setup at the default
+    /// [`cq_entries`](crate::ConfigBuilder::cq_entries) was measured to fail
+    /// now and then and to succeed when made again 10 ms later.
+    ///
     /// Also returned before any ring is set up when the running kernel is
     /// below Linux 6.8, the io_uring backend's floor; the message names both
     /// versions.
@@ -241,14 +249,24 @@ pub(crate) fn errno_name(err: &io::Error) -> Option<&'static str> {
 /// `SystemCallFilter=`), and the sysctl value distinguishes the two. The
 /// bare OS error ("Operation not permitted") says none of that, and `sudo`
 /// does not help when the sysctl is 2.
+///
+/// `attempts` is how many times the setup was made; the message gives it when
+/// it is more than one.
 #[cfg(any(has_io_uring, uring_engine_only, test))]
-pub(crate) fn describe_ring_setup_failure(err: &io::Error, probe: &RingSetupProbe) -> String {
+pub(crate) fn describe_ring_setup_failure(
+    err: &io::Error,
+    attempts: u32,
+    probe: &RingSetupProbe,
+) -> String {
     let mut msg = String::from("io_uring_setup(2): ");
     msg.push_str(&err.to_string());
     if let Some(name) = errno_name(err) {
         msg.push_str(" (");
         msg.push_str(name);
         msg.push(')');
+    }
+    if attempts > 1 {
+        msg.push_str(&format!(" after {attempts} attempts"));
     }
     msg.push_str(". ");
 
@@ -312,8 +330,10 @@ pub(crate) fn describe_ring_setup_failure(err: &io::Error, probe: &RingSetupProb
                 msg.push_str(", ");
             }
             // Before 6.10 the rings are one physically contiguous block, which
-            // can fail on fragmented memory; from 6.10 the kernel falls back to
-            // single pages.
+            // can fail on fragmented memory. On 7.0 and 7.1 a setup at CQ 65536
+            // also fails now and then while the page cache holds most of
+            // memory, with 0.3-1.6 GiB free and no limit reached; none of
+            // 25,600 at CQ 32768 and below failed on either (#1091).
             None if probe.kernel.is_none_or(|k| (k.major, k.minor) < (6, 10)) => msg.push_str(
                 "Fix the underlying error (before Linux 6.10 the completion queue \
                      is one physically contiguous block; a smaller \
@@ -367,12 +387,16 @@ impl Error {
     /// cause and fix spelled out. Probes the policy sysctls on the failure
     /// path only.
     #[cfg(any(has_io_uring, uring_engine_only))]
-    pub(crate) fn ring_setup(err: io::Error) -> Self {
-        Self::ring_setup_with_probe(err, &RingSetupProbe::read())
+    pub(crate) fn ring_setup(err: io::Error, attempts: u32) -> Self {
+        Self::ring_setup_with_probe(err, attempts, &RingSetupProbe::read())
     }
 
-    pub(crate) fn ring_setup_with_probe(err: io::Error, probe: &RingSetupProbe) -> Self {
-        Error::RingSetup(describe_ring_setup_failure(&err, probe))
+    pub(crate) fn ring_setup_with_probe(
+        err: io::Error,
+        attempts: u32,
+        probe: &RingSetupProbe,
+    ) -> Self {
+        Error::RingSetup(describe_ring_setup_failure(&err, attempts, probe))
     }
 }
 
@@ -937,7 +961,8 @@ mod tests {
 
     #[test]
     fn setup_enomem_on_6_14_plus_names_memlock_and_the_shared_charge() {
-        let text = describe_ring_setup_failure(&enomem(), &memlock_probe((6, 17), 8 << 20, false));
+        let text =
+            describe_ring_setup_failure(&enomem(), 1, &memlock_probe((6, 17), 8 << 20, false));
         assert!(
             text.contains("Linux 6.17 charges each ring to RLIMIT_MEMLOCK"),
             "{text}"
@@ -948,14 +973,15 @@ mod tests {
         assert!(text.contains("CAP_IPC_LOCK"), "{text}");
     }
 
-    /// Before 6.10 the rings are one contiguous block, so the hint says so;
-    /// from 6.10 the kernel falls back to single pages (#831).
+    /// Before 6.10 the rings are one contiguous block, so the hint says so.
+    /// From 6.10 it says only that a smaller CQ needs less memory.
     #[test]
     fn setup_enomem_names_contiguous_memory_only_before_6_10() {
-        let old = describe_ring_setup_failure(&enomem(), &memlock_probe((6, 9), 8 << 20, false));
+        let old = describe_ring_setup_failure(&enomem(), 1, &memlock_probe((6, 9), 8 << 20, false));
         assert!(old.contains("physically contiguous"), "{old}");
         assert!(old.contains("cq_entries"), "{old}");
-        let new = describe_ring_setup_failure(&enomem(), &memlock_probe((6, 12), 8 << 20, false));
+        let new =
+            describe_ring_setup_failure(&enomem(), 1, &memlock_probe((6, 12), 8 << 20, false));
         assert!(!new.contains("contiguous"), "{new}");
         assert!(new.contains("cq_entries"), "{new}");
     }
@@ -974,7 +1000,7 @@ mod tests {
                 ..memlock_probe((7, 3), 8 << 20, false)
             },
         ] {
-            let text = describe_ring_setup_failure(&enomem(), &probe);
+            let text = describe_ring_setup_failure(&enomem(), 1, &probe);
             assert!(!text.contains("RLIMIT_MEMLOCK"), "{probe:?}: {text}");
             assert!(text.contains("Fix the underlying error"), "{text}");
         }
@@ -982,7 +1008,7 @@ mod tests {
 
     #[test]
     fn ring_setup_error_lands_in_ring_setup_variant_not_io() {
-        let err = Error::ring_setup_with_probe(eperm(), &probe(None, None));
+        let err = Error::ring_setup_with_probe(eperm(), 1, &probe(None, None));
         assert!(matches!(err, Error::RingSetup(_)), "got {err:?}");
         let text = err.to_string();
         assert!(
@@ -1047,7 +1073,7 @@ mod tests {
 
     #[test]
     fn eperm_with_sysctl_2_names_the_sysctl_and_the_fix() {
-        let text = describe_ring_setup_failure(&eperm(), &probe(Some(2), Some(-1)));
+        let text = describe_ring_setup_failure(&eperm(), 1, &probe(Some(2), Some(-1)));
         assert!(text.contains("kernel.io_uring_disabled is 2"), "{text}");
         assert!(text.contains("including root"), "{text}");
         assert!(text.contains("sysctl kernel.io_uring_disabled=0"), "{text}");
@@ -1057,7 +1083,7 @@ mod tests {
 
     #[test]
     fn eperm_with_sysctl_1_points_at_group_and_cap_sys_admin() {
-        let text = describe_ring_setup_failure(&eperm(), &probe(Some(1), Some(1234)));
+        let text = describe_ring_setup_failure(&eperm(), 1, &probe(Some(1), Some(1234)));
         assert!(text.contains("kernel.io_uring_disabled is 1"), "{text}");
         assert!(text.contains("kernel.io_uring_group (gid 1234)"), "{text}");
         assert!(text.contains("CAP_SYS_ADMIN"), "{text}");
@@ -1067,13 +1093,13 @@ mod tests {
 
     #[test]
     fn eperm_with_sysctl_1_and_no_group_says_so() {
-        let text = describe_ring_setup_failure(&eperm(), &probe(Some(1), Some(-1)));
+        let text = describe_ring_setup_failure(&eperm(), 1, &probe(Some(1), Some(-1)));
         assert!(text.contains("no group is configured"), "{text}");
     }
 
     #[test]
     fn eperm_with_sysctl_0_blames_seccomp() {
-        let text = describe_ring_setup_failure(&eperm(), &probe(Some(0), Some(-1)));
+        let text = describe_ring_setup_failure(&eperm(), 1, &probe(Some(0), Some(-1)));
         assert!(text.contains("kernel.io_uring_disabled is 0"), "{text}");
         assert!(text.contains("seccomp"), "{text}");
         assert!(text.contains("force-mio"), "{text}");
@@ -1081,7 +1107,7 @@ mod tests {
 
     #[test]
     fn eperm_without_sysctl_blames_seccomp() {
-        let text = describe_ring_setup_failure(&eperm(), &probe(None, None));
+        let text = describe_ring_setup_failure(&eperm(), 1, &probe(None, None));
         assert!(
             text.contains("kernel.io_uring_disabled could not be read"),
             "{text}"
@@ -1093,7 +1119,7 @@ mod tests {
     #[test]
     fn enosys_says_kernel_lacks_io_uring() {
         let err = io::Error::from_raw_os_error(libc::ENOSYS);
-        let text = describe_ring_setup_failure(&err, &probe(None, None));
+        let text = describe_ring_setup_failure(&err, 1, &probe(None, None));
         assert!(text.contains("ENOSYS"), "{text}");
         assert!(text.contains("without io_uring"), "{text}");
         assert!(text.contains("force-mio"), "{text}");
@@ -1104,7 +1130,7 @@ mod tests {
     #[test]
     fn einval_at_or_above_the_floor_does_not_say_upgrade() {
         let err = io::Error::from_raw_os_error(libc::EINVAL);
-        let text = describe_ring_setup_failure(&err, &memlock_probe((6, 12), 8 << 20, false));
+        let text = describe_ring_setup_failure(&err, 1, &memlock_probe((6, 12), 8 << 20, false));
         assert!(text.contains("Linux 6.12"), "{text}");
         assert!(!text.contains("Upgrade the kernel"), "{text}");
         assert!(text.contains("force-mio"), "{text}");
@@ -1113,7 +1139,7 @@ mod tests {
     #[test]
     fn einval_points_at_kernel_version() {
         let err = io::Error::from_raw_os_error(libc::EINVAL);
-        let text = describe_ring_setup_failure(&err, &probe(None, None));
+        let text = describe_ring_setup_failure(&err, 1, &probe(None, None));
         assert!(text.contains("EINVAL"), "{text}");
         assert!(text.contains("6.8"), "{text}");
         assert!(text.contains("force-mio"), "{text}");
@@ -1122,17 +1148,32 @@ mod tests {
     #[test]
     fn other_errors_keep_the_os_message_and_mio_hint() {
         let err = io::Error::from_raw_os_error(libc::ENOMEM);
-        let text = describe_ring_setup_failure(&err, &probe(None, None));
+        let text = describe_ring_setup_failure(&err, 1, &probe(None, None));
         assert!(text.starts_with("io_uring_setup(2): "), "{text}");
         assert!(text.contains("ENOMEM"), "{text}");
         assert!(text.contains("force-mio"), "{text}");
         assert!(!text.contains("seccomp"), "{text}");
     }
 
+    /// The attempts follow the errno name, so the start of the message is the
+    /// same as for a single attempt.
+    #[test]
+    fn a_retried_setup_names_its_attempts() {
+        let probe = memlock_probe((7, 1), libc::RLIM_INFINITY, false);
+        let once = describe_ring_setup_failure(&enomem(), 1, &probe);
+        assert!(!once.contains("attempts"), "{once}");
+        let text = describe_ring_setup_failure(&enomem(), 5, &probe);
+        assert_eq!(
+            text,
+            once.replacen("(ENOMEM). ", "(ENOMEM) after 5 attempts. ", 1)
+        );
+        assert_ne!(text, once);
+    }
+
     #[test]
     fn non_os_error_has_no_errno_name() {
         let err = io::Error::other("boom");
-        let text = describe_ring_setup_failure(&err, &probe(None, None));
+        let text = describe_ring_setup_failure(&err, 1, &probe(None, None));
         assert!(text.starts_with("io_uring_setup(2): boom"), "{text}");
         assert!(!text.contains("()"), "{text}");
     }

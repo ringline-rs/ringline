@@ -1229,6 +1229,14 @@ impl ConfigBuilder {
     /// one physically contiguous block, 4 MiB at the default, which can fail
     /// with `ENOMEM` on a host whose memory is fragmented; 32768 entries fit
     /// in 2 MiB.
+    ///
+    /// On Linux 7.0 and 7.1, setting up a ring at 65536 entries was also
+    /// measured to fail with `ENOMEM` now and then while the page cache held
+    /// most of memory, under no memory limit; none failed at 32768 or below.
+    /// Launch retries a ring setup that fails with `ENOMEM` up to four times,
+    /// after 10, 20, 40 and 80 ms (at most 150 ms per ring), and then fails
+    /// with [`Error::RingSetup`](crate::Error::RingSetup). If launch still
+    /// fails this way, set 32768 or less here.
     pub fn cq_entries(mut self, n: u32) -> Self {
         self.config.cq_entries = n;
         self.config.sizes_set.cq_entries = true;

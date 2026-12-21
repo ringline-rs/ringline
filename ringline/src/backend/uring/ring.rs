@@ -1380,7 +1380,8 @@ mod tests {
             builder = builder.iowq_max_workers(cap);
         }
         let config = builder.build().expect("valid config");
-        // Up to 5 s for earlier rings' memlock charge to be released (#589).
+        // Up to 50 retries, about 12.7 s with the ones setup makes itself, for
+        // earlier rings' memlock charge to be released (#589).
         for _ in 0..50 {
             match Ring::setup(&config) {
                 Err(e) if is_memlock_enomem(&e) => {
@@ -1499,8 +1500,9 @@ mod tests {
     fn is_memlock_enomem_reads_the_errno_from_the_message() {
         let probe = crate::error::RingSetupProbe::default();
         let enomem =
-            Error::ring_setup_with_probe(io::Error::from_raw_os_error(libc::ENOMEM), &probe);
-        let eperm = Error::ring_setup_with_probe(io::Error::from_raw_os_error(libc::EPERM), &probe);
+            Error::ring_setup_with_probe(io::Error::from_raw_os_error(libc::ENOMEM), 5, &probe);
+        let eperm =
+            Error::ring_setup_with_probe(io::Error::from_raw_os_error(libc::EPERM), 1, &probe);
         assert!(is_memlock_enomem(&enomem), "{enomem}");
         assert!(!is_memlock_enomem(&eperm), "{eperm}");
         assert!(!is_memlock_enomem(&Error::Io(

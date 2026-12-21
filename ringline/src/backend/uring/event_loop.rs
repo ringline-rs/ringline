@@ -5289,9 +5289,10 @@ mod tests {
                     std::thread::sleep(std::time::Duration::from_millis(100));
                 }
                 // Rings dropped by earlier tests are still releasing their
-                // memlock charge. Retry for up to 5 s. If it still fails, the
-                // user's total charge (this process and others) does not fit
-                // under the limit, and the arm below reports it.
+                // memlock charge. Retry up to 50 times, about 12.7 s with the
+                // retries setup makes itself. If it still fails, the user's
+                // total charge (this process and others) does not fit under
+                // the limit, and the arm below reports it.
                 Err(ref e)
                     if memlock_attempts < 50
                         && crate::backend::uring::ring::is_memlock_enomem(e) =>

@@ -96,7 +96,8 @@ fn set_max_pacing_rate_sets_the_option_on_an_accepted_socket() {
         .spawner_threads(0)
         .build()
         .expect("valid config");
-    // Up to 5 s for earlier rings' memlock charge to be released (#589).
+    // Up to 50 retries, about 12.7 s with the ones setup makes itself, for
+    // earlier rings' memlock charge to be released (#589).
     let mut attempts = 0;
     let (runtime, handles) = loop {
         match RinglineBuilder::new(config.clone())
