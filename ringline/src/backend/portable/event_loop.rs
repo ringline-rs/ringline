@@ -661,7 +661,8 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     ///
     /// The clock is read once, and only when one of the connect retries, UDP
     /// retries and close drains holds an entry; with none, an iteration reads
-    /// it here only for an armed timer or handshake deadline.
+    /// it here only for an armed timer, connect timeout or handshake
+    /// deadline.
     fn fire_deadlines(&mut self) {
         self.fire_expired_timers();
         let mut now = None;
@@ -3861,9 +3862,8 @@ mod tests {
         assert!(resolved(&el, 2), "the response was not delivered");
     }
 
-    /// A response sent and woken after `drain_channels` read its channel,
-    /// as when a resolver thread sends while the drain runs, is read by the
-    /// next iteration: its wake ends the next wait at once.
+    /// A response sent and woken after `drain_channels` read its channel is
+    /// read by the next iteration: its wake ends the next wait at once.
     #[test]
     fn a_pool_response_sent_after_the_drain_is_drained_next() {
         let config = test_config();
