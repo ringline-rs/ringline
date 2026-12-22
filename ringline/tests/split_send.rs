@@ -75,6 +75,15 @@ fn wait_for_server(addr: &str) {
 
 /// Launch `H`, send the go byte, read to EOF and return what arrived.
 fn run<H: AsyncEventHandler>(read_delay: Duration) -> Vec<u8> {
+    run_until::<H>(read_delay, || true)
+}
+
+/// [`run`], waiting up to 20 s after EOF for `recorded` to hold before
+/// shutting the runtime down. A handler whose write half shuts before it
+/// records its result (a split send dropped between pieces) delivers the
+/// FIN first, and the shutdown would otherwise stop the handler before it
+/// records anything.
+fn run_until<H: AsyncEventHandler>(read_delay: Duration, recorded: impl Fn() -> bool) -> Vec<u8> {
     let (shutdown, handles) = RinglineBuilder::new(config())
         .bind("127.0.0.1:0".parse().unwrap())
         .launch::<H>()
@@ -89,6 +98,10 @@ fn run<H: AsyncEventHandler>(read_delay: Duration) -> Vec<u8> {
     std::thread::sleep(read_delay);
     let mut got = Vec::new();
     stream.read_to_end(&mut got).expect("read to EOF");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !recorded() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
     shutdown.shutdown();
     common::join_workers(&shutdown, handles);
     got
@@ -779,7 +792,9 @@ impl AsyncEventHandler for Dropped {
 
 #[test]
 fn dropping_a_split_send_between_pieces_returns_its_slots_and_shuts_the_write_half() {
-    let got = run::<Dropped>(Duration::from_millis(100));
+    let got = run_until::<Dropped>(Duration::from_millis(100), || {
+        DROPPED.lock().unwrap().is_some()
+    });
     let (pending, refused, returned) = DROPPED.lock().unwrap().take().expect("handler ran");
     assert!(pending, "the split send was between pieces");
     let names: Vec<_> = refused.iter().map(|r| r.0).collect();
@@ -839,7 +854,9 @@ impl AsyncEventHandler for DroppedStream {
 
 #[test]
 fn a_conn_stream_write_after_a_dropped_split_send_names_the_truncation() {
-    let got = run::<DroppedStream>(Duration::from_millis(100));
+    let got = run_until::<DroppedStream>(Duration::from_millis(100), || {
+        DROPPED_STREAM.lock().unwrap().is_some()
+    });
     let (pending, refused) = DROPPED_STREAM.lock().unwrap().take().expect("handler ran");
     assert!(pending, "the split send was between pieces");
     let (_, kind, msg) = refused.expect("the write is refused");
