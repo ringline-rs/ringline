@@ -75,8 +75,10 @@ static SAMPLES_BEFORE: AtomicU64 = AtomicU64::new(0);
 static SPUN: Mutex<Option<(u64, u64)>> = Mutex::new(None);
 
 /// Yields, so the loop iterates without waiting, for at least 50 ms and
-/// until it has yielded at least four times per sample taken (at most 5 s),
-/// then reports.
+/// until it has yielded at least eight times per sample taken (at most
+/// 5 s), then reports. The io_uring driver can poll a self-woken task twice
+/// in one iteration, so eight yields per sample leave at least four
+/// iterations per sample on either driver.
 ///
 /// A loaded machine can preempt the worker between most iterations, so that
 /// they are a millisecond or more apart and each takes a sample; a fixed
@@ -101,7 +103,7 @@ impl AsyncEventHandler for Spinner {
                 let taken = samples() - before;
                 let elapsed = start.elapsed();
                 if elapsed >= Duration::from_secs(5)
-                    || (elapsed >= Duration::from_millis(50) && yields >= 4 * taken)
+                    || (elapsed >= Duration::from_millis(50) && yields >= 8 * taken)
                 {
                     *SPUN.lock().unwrap() = Some((yields, taken));
                     break;
@@ -224,17 +226,18 @@ fn send_admission_is_sampled_at_most_once_a_millisecond() {
         "{taken} samples in {} ms ({iters} iterations)",
         ran.as_millis()
     );
-    // A self-woken task is polled at most once per pass, so each yield
-    // takes an iteration of its own. The samples the task saw exclude those
+    // A self-woken task is polled at most twice per iteration: the io_uring
+    // driver polls ready tasks again after its inline completion drain, and
+    // the portable driver polls them once. The samples the task saw exclude those
     // of the idle iterations after it finished, which can each be a
     // millisecond or more apart on a loaded machine.
     let (yields, spun_samples) = SPUN.lock().unwrap().expect("the spinner reported");
     assert!(
-        iters >= yields,
+        2 * iters >= yields,
         "{iters} iterations logged for {yields} yields"
     );
     assert!(
-        yields >= 4 * spun_samples,
+        yields >= 8 * spun_samples,
         "{yields} yields for {spun_samples} samples when the spinner stopped: \
          the worker sampled about once an iteration"
     );
