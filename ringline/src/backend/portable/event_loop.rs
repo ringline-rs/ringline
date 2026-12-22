@@ -686,9 +686,14 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// completions, and mark the sends that waited for room.
     fn wait_for_io(&mut self, timeout: Option<Duration>) -> Result<(), crate::error::Error> {
         // Return consumed UDP provided buffers and re-arm any socket that was
-        // waiting for one, so the wait below submits the re-arm.
+        // waiting for one, so the wait below submits the re-arm. Skipped when
+        // neither list holds an entry, as on a worker with no UDP socket.
         #[cfg(uring_engine_only)]
-        self.driver.return_udp_buffers();
+        if !self.driver.udp_pending_replenish.is_empty()
+            || !self.driver.udp_awaiting_buffers.is_empty()
+        {
+            self.driver.return_udp_buffers();
+        }
         self.driver.submit_dirty_sends();
         self.driver.arm_hangups();
         let mut submitted = std::mem::take(&mut self.driver.sends_submitted);
@@ -9593,6 +9598,49 @@ mod tests {
         assert!(el.driver.udp_awaiting_buffers.is_empty());
         // Clean up the 3 synthetic handouts before drop.
         el.driver.udp_provided_bufs[0].replenish_batch(&[1, 2, 3]);
+    }
+
+    /// On `UringBackend`, `wait_for_io` returns a consumed UDP buffer to its
+    /// ring before it waits, and re-arms a socket that waited for one.
+    #[cfg(uring_engine_only)]
+    #[test]
+    fn udp_uring_wait_for_io_returns_buffers_and_rearms() {
+        use crate::backend::completion_backend::encode_buffer_flag;
+
+        let config = ConfigBuilder::new()
+            .workers(1)
+            .pin_to_core(false)
+            .max_connections(16)
+            .send_pool(4, 64)
+            .no_fs()
+            .udp_bind("127.0.0.1:0".parse().unwrap())
+            .udp_recv_buffer(4, 256)
+            .tick_timeout_us(0)
+            .build()
+            .expect("valid test config");
+        let (mut el, _wake) = test_loop(&config);
+        let free = el.driver.udp_provided_bufs[0].free();
+
+        el.complete_udp_recv(0, -libc::ECANCELED, encode_buffer_flag(2));
+        assert_eq!(el.driver.udp_provided_bufs[0].free(), free - 1);
+        el.wait_for_io(Some(Duration::ZERO)).expect("wait_for_io");
+        assert_eq!(
+            el.driver.udp_provided_bufs[0].free(),
+            free,
+            "the buffer was not returned"
+        );
+        assert!(el.driver.udp_pending_replenish.is_empty());
+
+        // A socket left waiting for a buffer, while its ring has one free, is
+        // re-armed by the next wait.
+        assert!(!el.driver.udp_sockets[0].armed, "ECANCELED re-armed");
+        el.driver.udp_awaiting_buffers.push(0);
+        el.wait_for_io(Some(Duration::ZERO)).expect("wait_for_io");
+        assert!(
+            el.driver.udp_sockets[0].armed,
+            "the socket was not re-armed"
+        );
+        assert!(el.driver.udp_awaiting_buffers.is_empty());
     }
 
     /// On `UringBackend`, a connected UDP send that fails with `-ECONNREFUSED`
