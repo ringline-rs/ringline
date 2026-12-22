@@ -960,6 +960,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- On Hermit, the `TlsConfig` and `TlsClientConfig` builders, and
+  ringline-quic, use the aws-lc-rs provider instead of *ring*, as on every
+  other target. Hermit builds now offer the post-quantum key exchange
+  `X25519MLKEM768` first, and TLS 1.3 sends on AES-GCM seal from the
+  caller's buffer without copying the plaintext. Building for Hermit now
+  compiles AWS-LC's C sources: set `CC_x86_64_unknown_hermit` to clang,
+  `AR_x86_64_unknown_hermit` to llvm-ar and `CFLAGS_x86_64_unknown_hermit`
+  to `-nostdlibinc -isystem <newlib>/include -D__hermit__
+  -DOPENSSL_NO_SOCK -DOPENSSL_NO_TTY -DAWSLC_PLATFORM_DOES_NOT_FORK`, with
+  newlib's headers from Hermit's C toolchain image
+  (`tools/hermit-newlib.sh` fetches them). An application that links a
+  Hermit image must provide the 13 pthread functions AWS-LC calls
+  (`pthread_once`, the mutex lock and unlock, the rwlock functions and the
+  thread-specific key functions), link newlib's `libc.a` (the `hermit`
+  crate's `libc` feature, with its `mman` feature), and run on a kernel that
+  runs `.init_array`. Without `-DAWSLC_PLATFORM_DOES_NOT_FORK` AWS-LC
+  reseeds its random generator on every draw. On Hermit AWS-LC runs X25519
+  and ML-KEM in portable C: measured on Ringkern, a full `X25519MLKEM768`
+  handshake costs about 1.44 times the worker CPU it cost with *ring*, or
+  1.53 times without that define; throughput on established connections did
+  not drop. The full list is in `ringline_tls_config`'s crate docs,
+  "Hermit".
+
 - On mio (the portable driver, including the `ringline_uring_backend`
   build), `RecvHalf::forward_to_conn` resolves once the sends that carry its
   bytes to the sink have completed, and `ForwardError::forwarded` counts the

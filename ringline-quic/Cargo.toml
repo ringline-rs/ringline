@@ -15,13 +15,8 @@ slab = { workspace = true }
 thiserror = { workspace = true }
 
 # ringline-rs/quinn, a fork of quinn-proto; see the workspace Cargo.toml.
-# Its rustls provider follows ringline-tls-config's: aws-lc-rs, or ring on
-# Hermit, where aws-lc-sys does not build.
-[target.'cfg(not(target_os = "hermit"))'.dependencies]
+# Its rustls provider follows ringline-tls-config's: aws-lc-rs.
 ringline-quic-proto = { workspace = true, features = ["rustls-aws-lc-rs"] }
-
-[target.'cfg(target_os = "hermit")'.dependencies]
-ringline-quic-proto = { workspace = true, features = ["rustls-ring"] }
 
 [dev-dependencies]
 # Upstream quinn-proto and rustls, for the tests' peers.

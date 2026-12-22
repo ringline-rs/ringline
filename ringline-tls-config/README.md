@@ -21,8 +21,9 @@ let client = TlsClientConfig::builder()
 ```
 
 The builders use rustls's aws-lc-rs provider, which offers the post-quantum
-key exchange `X25519MLKEM768` first, and accept TLS 1.2 and TLS 1.3. On
-Hermit they use the *ring* provider, which has no post-quantum key exchange.
+key exchange `X25519MLKEM768` first, and accept TLS 1.2 and TLS 1.3. They
+use it on Hermit too; the crate docs' Hermit section lists what a Hermit
+application must provide to link AWS-LC.
 `TlsConfig::from_rustls` and `TlsClientConfig::from_rustls` wrap a
 configuration for what the builders do not cover, such as client
 certificates or a custom verifier. Build it with
