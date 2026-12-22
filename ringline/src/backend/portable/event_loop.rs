@@ -434,10 +434,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 self.sample_send_admission();
             }
 
-            // 5. Drain cross-thread channels unconditionally: a wake ends the
-            //    backend's wait without a completion, so nothing says which
-            //    channel it was for. The try_recv calls are cheap — O(1) when
-            //    empty.
+            // 5. Drain the cross-thread channels. The resolve, spawn and
+            //    blocking channels are read only after a wake
+            //    (`drain_channels`).
             self.drain_channels();
 
             // 6. Collect wakeups and poll ready tasks.
@@ -659,12 +658,25 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// handshake deadline has passed, arm the UDP receives whose retry time
     /// has come, and close the descriptors whose `CloseDrain` deadline has
     /// passed.
+    ///
+    /// The clock is read once, and only when one of the connect retries, UDP
+    /// retries and close drains holds an entry; with none, an iteration reads
+    /// it here only for an armed timer, connect timeout or handshake
+    /// deadline.
     fn fire_deadlines(&mut self) {
         self.fire_expired_timers();
-        self.retry_connects(Instant::now());
+        let mut now = None;
+        let mut clock = || *now.get_or_insert_with(Instant::now);
+        if !self.driver.connect_retries.is_empty() {
+            self.retry_connects(clock());
+        }
         self.check_handshake_deadlines();
-        self.driver.arm_due_udp_recvs(Instant::now());
-        self.driver.expire_close_drains(Instant::now());
+        if self.driver.next_udp_retry().is_some() {
+            self.driver.arm_due_udp_recvs(clock());
+        }
+        if self.driver.next_close_drain_deadline().is_some() {
+            self.driver.expire_close_drains(clock());
+        }
     }
 
     /// Steps 3 and 4 of the run loop: submit the send-side operations of
@@ -675,9 +687,14 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// completions, and mark the sends that waited for room.
     fn wait_for_io(&mut self, timeout: Option<Duration>) -> Result<(), crate::error::Error> {
         // Return consumed UDP provided buffers and re-arm any socket that was
-        // waiting for one, so the wait below submits the re-arm.
+        // waiting for one, so the wait below submits the re-arm. Skipped when
+        // neither list holds an entry, as on a worker with no UDP socket.
         #[cfg(uring_engine_only)]
-        self.driver.return_udp_buffers();
+        if !self.driver.udp_pending_replenish.is_empty()
+            || !self.driver.udp_awaiting_buffers.is_empty()
+        {
+            self.driver.return_udp_buffers();
+        }
         self.driver.submit_dirty_sends();
         self.driver.arm_hangups();
         let mut submitted = std::mem::take(&mut self.driver.sends_submitted);
@@ -948,11 +965,20 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         self.spawn_accept_task(conn_index);
     }
 
-    /// Drain all cross-thread channels: accept, resolve, spawn, blocking.
+    /// Drain the cross-thread channels: accept, region control and disk I/O
+    /// on every call, and resolve, spawn and blocking when a wait since the
+    /// last call saw the worker's wake (`CompletionBackend::take_woken`), as
+    /// the io_uring driver drains them after its wake fd fires.
     ///
-    /// Called on every event loop iteration: a wake ends the backend's wait
-    /// with no completion, so nothing says which channel it was for.
+    /// The resolve, spawn and blocking pools send a response and then wake
+    /// the worker, so a response is in its channel before the wait that
+    /// reports its wake returns. The record is taken here, before the
+    /// channels are read; only a `wait` sets it, and none runs between the
+    /// take and the reads. A response sent after its channel was read has its
+    /// wake recorded by a later wait, which ends at once, and the next call
+    /// reads it.
     fn drain_channels(&mut self) {
+        let woken = self.driver.backend.take_woken();
         // A disk-I/O completion queued from here on wakes the worker again;
         // one queued before is read below. A swap, not a store: if a pool
         // thread's swap comes first in the flag's order, its release
@@ -993,33 +1019,8 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         ))]
         self.driver.drain_region_control();
 
-        // Drain DNS resolve responses.
-        if let Some(ref rx) = self.driver.resolve_rx {
-            while let Ok(response) = rx.try_recv() {
-                self.executor
-                    .deliver_resolve(response.request_id, response.result);
-            }
-        }
-
-        // Drain process spawn responses.
-        if let Some(ref rx) = self.driver.spawn_rx {
-            while let Ok(response) = rx.try_recv() {
-                self.executor
-                    .deliver_spawn(response.request_id, response.result);
-            }
-        }
-
-        // Drain blocking responses.
-        if let Some(ref rx) = self.driver.blocking_rx {
-            while let Ok(response) = rx.try_recv() {
-                if let Err(ref payload) = response.result {
-                    self.driver
-                        .panic_reporter
-                        .report("spawn_blocking closure", &**payload);
-                }
-                self.executor
-                    .deliver_blocking(response.request_id, response.result);
-            }
+        if woken {
+            self.drain_pool_responses();
         }
 
         // Drain disk I/O responses.
@@ -1098,7 +1099,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         // driver_state thread-local so user code that calls
         // `ringline::spawn()` / wakers / `with_state` works from inside the
         // handler.
-        if self.driver.backend.take_woken() {
+        if woken {
             let handler = &mut self.handler;
             let driver_ptr = &mut self.driver as *mut Driver;
             let executor_ptr = &mut self.executor as *mut crate::runtime::Executor;
@@ -1119,6 +1120,40 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 };
             }
             drop(guard);
+        }
+    }
+
+    /// Deliver the responses waiting in the resolve, spawn and blocking
+    /// channels. [`drain_channels`](Self::drain_channels) calls it after a
+    /// wake.
+    fn drain_pool_responses(&mut self) {
+        // Drain DNS resolve responses.
+        if let Some(ref rx) = self.driver.resolve_rx {
+            while let Ok(response) = rx.try_recv() {
+                self.executor
+                    .deliver_resolve(response.request_id, response.result);
+            }
+        }
+
+        // Drain process spawn responses.
+        if let Some(ref rx) = self.driver.spawn_rx {
+            while let Ok(response) = rx.try_recv() {
+                self.executor
+                    .deliver_spawn(response.request_id, response.result);
+            }
+        }
+
+        // Drain blocking responses.
+        if let Some(ref rx) = self.driver.blocking_rx {
+            while let Ok(response) = rx.try_recv() {
+                if let Err(ref payload) = response.result {
+                    self.driver
+                        .panic_reporter
+                        .report("spawn_blocking closure", &**payload);
+                }
+                self.executor
+                    .deliver_blocking(response.request_id, response.result);
+            }
         }
     }
 
@@ -3732,6 +3767,125 @@ mod tests {
         )
         .expect("build mio event loop");
         (event_loop, handle)
+    }
+
+    /// [`test_loop`] with a resolve channel, for the tests of when
+    /// `drain_channels` reads the pools' channels. Returns the sender a
+    /// resolver thread would answer on.
+    fn test_loop_with_resolve(
+        config: &Config,
+    ) -> (
+        AsyncEventLoop<NoopHandler>,
+        crate::wakeup::WakeHandle,
+        crossbeam_channel::Sender<crate::resolver::ResolveResponse>,
+    ) {
+        let ((), handle) = crate::wakeup::create_wake_fd().expect("wake fd");
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let event_loop = AsyncEventLoop::new(
+            config,
+            NoopHandler,
+            None,
+            handle.as_wake_fd(),
+            Arc::new(AtomicBool::new(false)),
+            Some(rx),
+            Some(tx.clone()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("build mio event loop");
+        (event_loop, handle, tx)
+    }
+
+    /// Send a resolve response for `request_id` and wake the worker from
+    /// another thread, as a resolver thread does.
+    fn answer_resolve(
+        tx: &crossbeam_channel::Sender<crate::resolver::ResolveResponse>,
+        wake: &crate::wakeup::WakeHandle,
+        request_id: u64,
+    ) {
+        let (tx, wake) = (tx.clone(), wake.clone());
+        std::thread::spawn(move || {
+            tx.send(crate::resolver::ResolveResponse {
+                request_id,
+                result: Ok("127.0.0.1:1".parse().unwrap()),
+            })
+            .unwrap();
+            wake.wake();
+        })
+        .join()
+        .unwrap();
+    }
+
+    fn resolved(el: &AsyncEventLoop<NoopHandler>, request_id: u64) -> bool {
+        el.executor
+            .pending_resolves
+            .get(&request_id)
+            .is_some_and(|(_, slot)| slot.is_some())
+    }
+
+    /// A pool response is read by the `drain_channels` that follows the wait
+    /// its wake ended, and not before a wake: the resolve, spawn and blocking
+    /// channels are read only after one.
+    #[test]
+    fn a_pool_response_is_drained_after_its_wake() {
+        let config = test_config();
+        let (mut el, wake, tx) = test_loop_with_resolve(&config);
+        el.executor.pending_resolves.insert(1, (0, None));
+        el.executor.pending_resolves.insert(2, (0, None));
+
+        // A response with no wake yet is left in the channel.
+        tx.send(crate::resolver::ResolveResponse {
+            request_id: 1,
+            result: Ok("127.0.0.1:1".parse().unwrap()),
+        })
+        .unwrap();
+        el.wait_for_io(Some(Duration::ZERO)).unwrap();
+        el.drain_channels();
+        assert!(!resolved(&el, 1), "drained without a wake");
+
+        // The wake that follows a response ends the wait, and the drain
+        // after it delivers both.
+        answer_resolve(&tx, &wake, 2);
+        let start = Instant::now();
+        el.wait_for_io(Some(Duration::from_secs(5))).unwrap();
+        assert!(
+            start.elapsed() < Duration::from_secs(4),
+            "the wake did not end the wait"
+        );
+        el.drain_channels();
+        assert!(resolved(&el, 1), "the earlier response was not delivered");
+        assert!(resolved(&el, 2), "the response was not delivered");
+    }
+
+    /// A response sent and woken after `drain_channels` read its channel is
+    /// read by the next iteration: its wake ends the next wait at once.
+    #[test]
+    fn a_pool_response_sent_after_the_drain_is_drained_next() {
+        let config = test_config();
+        let (mut el, wake, tx) = test_loop_with_resolve(&config);
+        el.executor.pending_resolves.insert(1, (0, None));
+        el.executor.pending_resolves.insert(2, (0, None));
+
+        answer_resolve(&tx, &wake, 1);
+        el.wait_for_io(Some(Duration::from_secs(5))).unwrap();
+        el.drain_channels();
+        assert!(resolved(&el, 1), "the first response was not delivered");
+
+        // Sent after the drain above read the channel.
+        answer_resolve(&tx, &wake, 2);
+        let start = Instant::now();
+        el.wait_for_io(Some(Duration::from_secs(5))).unwrap();
+        assert!(
+            start.elapsed() < Duration::from_secs(4),
+            "the second wake did not end the wait"
+        );
+        el.drain_channels();
+        assert!(resolved(&el, 2), "the second response was not delivered");
     }
 
     /// `drain_channels` clears the disk-I/O wake flag, so a completion queued
@@ -9446,6 +9600,49 @@ mod tests {
         el.driver.udp_provided_bufs[0].replenish_batch(&[1, 2, 3]);
     }
 
+    /// On `UringBackend`, `wait_for_io` returns a consumed UDP buffer to its
+    /// ring before it waits, and re-arms a socket that waited for one.
+    #[cfg(uring_engine_only)]
+    #[test]
+    fn udp_uring_wait_for_io_returns_buffers_and_rearms() {
+        use crate::backend::completion_backend::encode_buffer_flag;
+
+        let config = ConfigBuilder::new()
+            .workers(1)
+            .pin_to_core(false)
+            .max_connections(16)
+            .send_pool(4, 64)
+            .no_fs()
+            .udp_bind("127.0.0.1:0".parse().unwrap())
+            .udp_recv_buffer(4, 256)
+            .tick_timeout_us(0)
+            .build()
+            .expect("valid test config");
+        let (mut el, _wake) = test_loop(&config);
+        let free = el.driver.udp_provided_bufs[0].free();
+
+        el.complete_udp_recv(0, -libc::ECANCELED, encode_buffer_flag(2));
+        assert_eq!(el.driver.udp_provided_bufs[0].free(), free - 1);
+        el.wait_for_io(Some(Duration::ZERO)).expect("wait_for_io");
+        assert_eq!(
+            el.driver.udp_provided_bufs[0].free(),
+            free,
+            "the buffer was not returned"
+        );
+        assert!(el.driver.udp_pending_replenish.is_empty());
+
+        // A socket left waiting for a buffer, while its ring has one free, is
+        // re-armed by the next wait.
+        assert!(!el.driver.udp_sockets[0].armed, "ECANCELED re-armed");
+        el.driver.udp_awaiting_buffers.push(0);
+        el.wait_for_io(Some(Duration::ZERO)).expect("wait_for_io");
+        assert!(
+            el.driver.udp_sockets[0].armed,
+            "the socket was not re-armed"
+        );
+        assert!(el.driver.udp_awaiting_buffers.is_empty());
+    }
+
     /// On `UringBackend`, a connected UDP send that fails with `-ECONNREFUSED`
     /// is retried once without storing an error; a second failure releases the
     /// slots and records the error for the next `send_to` or `take_error`.
@@ -10686,6 +10883,32 @@ mod tests {
         for addr in &addrs {
             unix_connect_with_a_timeout_retries_eagain(addr);
         }
+    }
+
+    /// `fire_deadlines` resubmits a Unix connect whose retry after a
+    /// full-backlog EAGAIN has come.
+    #[test]
+    fn fire_deadlines_retries_a_due_connect() {
+        let addr = crate::backend::UnixAddr::Path(std::path::PathBuf::from(format!(
+            "/tmp/ringline-fire-retry-{}.sock",
+            std::process::id()
+        )));
+        let mut config = test_config();
+        config.tick_timeout_us = 0;
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, _generation, slot, _len) =
+            setup_unix_connecting_slot(&mut el, &addr, Some(Duration::from_secs(60)));
+        let idx = conn_index as usize;
+        el.complete_connect(conn_index, slot, -libc::EAGAIN);
+        let due = el.driver.connect_retries[0].next_at.expect("scheduled");
+        while Instant::now() < due {
+            std::thread::sleep(due - Instant::now());
+        }
+        el.fire_deadlines();
+        assert!(
+            matches!(el.driver.backend_conns[idx].send, SendSide::Connect { .. }),
+            "not resubmitted when due"
+        );
     }
 
     fn unix_connect_with_a_timeout_retries_eagain(addr: &crate::backend::UnixAddr) {
