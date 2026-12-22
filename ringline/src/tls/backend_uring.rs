@@ -26,8 +26,8 @@
 //! not come through that scratch: `WriteTraffic::encrypt` writes into the slot
 //! directly. With aws-lc-rs (the builders' provider) on AES-GCM outside FIPS
 //! mode, on TLS 1.3 that is no copy of the plaintext, against two on the
-//! buffered engine; with the ring provider or on ChaCha20-Poly1305 it is one. TLS 1.2 costs two on both engines (see the
-//! `unbuffered` module docs).
+//! buffered engine; with the ring provider or on ChaCha20-Poly1305 it is one.
+//! TLS 1.2 costs two on both engines (see the `unbuffered` module docs).
 //!
 //! **Never drive the state machine to "flush" leftovers after encrypting or
 //! queueing an alert.** rustls' `write_fragments` drains `sendable_tls` into

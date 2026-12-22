@@ -322,13 +322,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   on the pool, held behind the writes before it as on every other file.
 
 - The mio backend builds for `x86_64-unknown-hermit` (Hermit unikernels), with
-  `--features force-mio`. Building it needs `[patch.crates-io]` entries for
-  `ring` and `linkme-impl` with Hermit support: stock `ring` 0.17 does not
-  build its assembly or C for Hermit, and stock `linkme` (used by
-  `metriken`) has no Hermit `distributed_slice`. `linkme` requires
+  `--features force-mio`. Building it needs a `[patch.crates-io]` entry for
+  `linkme-impl` with Hermit support: stock `linkme` (used by `metriken`) has
+  no Hermit `distributed_slice`. `linkme` requires
   `linkme-impl` at exactly its own version, so the locked `linkme` must
   match the patched `linkme-impl` (for example `cargo update -p linkme
-  --precise 0.3.37`). The `libc` requirement is
+  --precise 0.3.37`). TLS uses aws-lc-rs on Hermit as on every other
+  target, and every Hermit build of ringline compiles AWS-LC's C sources:
+  set `CC_x86_64_unknown_hermit` to clang, `AR_x86_64_unknown_hermit` to
+  llvm-ar and `CFLAGS_x86_64_unknown_hermit` to `-nostdlibinc -isystem
+  <newlib>/include -D__hermit__ -DOPENSSL_NO_SOCK -DOPENSSL_NO_TTY
+  -DAWSLC_PLATFORM_DOES_NOT_FORK`, with newlib's headers from Hermit's C
+  toolchain image (`tools/hermit-newlib.sh` fetches them). An application
+  that links a Hermit image with AWS-LC must provide the 13 pthread
+  functions AWS-LC calls (`pthread_once`, the mutex lock and unlock, the
+  rwlock functions and the thread-specific key functions), link newlib's
+  `libc.a` (the `hermit` crate's `libc` feature, with its `mman` feature),
+  and run on a kernel that runs `.init_array`. Without
+  `-DAWSLC_PLATFORM_DOES_NOT_FORK` AWS-LC reseeds its random generator on
+  every draw. On Hermit AWS-LC runs X25519 and ML-KEM in portable C:
+  measured on Ringkern, a Hermit fork, with 4 interleaved boots a side, a
+  full `X25519MLKEM768` handshake took about 1.44 times the worker CPU of
+  the same handshake with rustls's *ring* provider and `libcrux-ml-kem` for
+  ML-KEM, and 1.53 times without that define. The list is in
+  `ringline_tls_config`'s crate docs, "Hermit". The `libc` requirement is
   now 0.2.190, the first release with public `iovec` fields on Hermit. TCP
   and UDP listeners and connections work; on Hermit:
   - Hermit has no Unix-domain sockets: binding a Unix listener fails at
@@ -643,7 +660,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `TlsClientConfig::builder()` takes root certificates or trust anchors
   (for example `webpki_roots::TLS_SERVER_ROOTS`), ALPN, `max_fragment_size`
   and the TLS versions. Both select their crypto provider explicitly:
-  aws-lc-rs with `X25519MLKEM768` preferred, or *ring* on Hermit.
+  aws-lc-rs with `X25519MLKEM768` preferred.
   `from_rustls`, `rustls_config` and `ringline::tls_config::rustls` wrap or
   expose a rustls config for what the builders do not cover, such as a
   custom verifier or client certificates. Design:
@@ -960,29 +977,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
-- On Hermit, the `TlsConfig` and `TlsClientConfig` builders, and
-  ringline-quic, use the aws-lc-rs provider instead of *ring*, as on every
-  other target. Hermit builds now offer the post-quantum key exchange
-  `X25519MLKEM768` first, and TLS 1.3 sends on AES-GCM seal from the
-  caller's buffer without copying the plaintext. Building for Hermit now
-  compiles AWS-LC's C sources: set `CC_x86_64_unknown_hermit` to clang,
-  `AR_x86_64_unknown_hermit` to llvm-ar and `CFLAGS_x86_64_unknown_hermit`
-  to `-nostdlibinc -isystem <newlib>/include -D__hermit__
-  -DOPENSSL_NO_SOCK -DOPENSSL_NO_TTY -DAWSLC_PLATFORM_DOES_NOT_FORK`, with
-  newlib's headers from Hermit's C toolchain image
-  (`tools/hermit-newlib.sh` fetches them). An application that links a
-  Hermit image must provide the 13 pthread functions AWS-LC calls
-  (`pthread_once`, the mutex lock and unlock, the rwlock functions and the
-  thread-specific key functions), link newlib's `libc.a` (the `hermit`
-  crate's `libc` feature, with its `mman` feature), and run on a kernel that
-  runs `.init_array`. Without `-DAWSLC_PLATFORM_DOES_NOT_FORK` AWS-LC
-  reseeds its random generator on every draw. On Hermit AWS-LC runs X25519
-  and ML-KEM in portable C: measured on Ringkern, a full `X25519MLKEM768`
-  handshake costs about 1.44 times the worker CPU it cost with *ring*, or
-  1.53 times without that define; throughput on established connections did
-  not drop. The full list is in `ringline_tls_config`'s crate docs,
-  "Hermit".
-
 - On mio (the portable driver, including the `ringline_uring_backend`
   build), `RecvHalf::forward_to_conn` resolves once the sends that carry its
   bytes to the sink have completed, and `ForwardError::forwarded` counts the
@@ -1032,8 +1026,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - The crypto provider of `TlsConfig::builder()` and
   `TlsClientConfig::builder()` (ringline-tls-config, re-exported as
-  `ringline::tls_config`) is aws-lc-rs instead of *ring*, on every target
-  except Hermit. rustls 0.23.48 deprecates its *ring* provider ("no support
+  `ringline::tls_config`) is aws-lc-rs instead of *ring*, on every target.
+  rustls 0.23.48 deprecates its *ring* provider ("no support
   for post-quantum algorithms"), and *ring* has no ML-KEM.
   - Key exchange: the builders offer the post-quantum hybrid group
     `X25519MLKEM768` first (rustls's `prefer-post-quantum`), then `X25519`,
@@ -1058,13 +1052,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     send slot, and its plaintext is no longer copied (0 copies, from 1). Two
     builder peers negotiate `TLS13_AES_256_GCM_SHA384`. ChaCha20-Poly1305 still
     costs 1 copy, and TLS 1.2 2.
-  - Hermit builds keep *ring*, selected with `cfg(target_os = "hermit")`,
-    because aws-lc-sys does not build for Hermit. They have no post-quantum
-    key exchange.
+  - Hermit builds use aws-lc-rs too; building and linking them has
+    requirements of its own (see the Hermit entry under Added).
   - Building ringline now compiles aws-lc-sys (C, with the `cc` crate; no
     cmake or nasm on Linux x86_64 or macOS aarch64) in place of *ring*.
   - ringline-quic's QUIC stack uses ringline-quic-proto's
-    `rustls-aws-lc-rs`, or `rustls-ring` on Hermit.
+    `rustls-aws-lc-rs`.
   - A configuration passed to `TlsConfig::from_rustls` or
     `TlsClientConfig::from_rustls` keeps the provider it was built with.
 
@@ -1803,8 +1796,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   aws-lc-rs on an AES-GCM suite outside FIPS mode it costs no copy: rustls
   seals from the plaintext slice into the destination. `send_parts`
   gathers its parts first and costs one more copy in each case.
-  The builders use aws-lc-rs except on Hermit (see Changed), so their TLS
-  1.3 AES-GCM sends cost no copy; on Hermit they use ring and cost 1. On
+  The builders use aws-lc-rs (see Changed), so their TLS 1.3 AES-GCM sends
+  cost no copy. On
   receive, rustls lends each decrypted record from ringline's ciphertext
   buffer instead of copying it out, on either TLS version and with any
   provider. TLS 1.2, or TLS 1.3 with another provider, still costs 2 copies

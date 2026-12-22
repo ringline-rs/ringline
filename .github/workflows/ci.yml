@@ -390,15 +390,18 @@ jobs:
           lists=$((mid + last))
           [ "$lists" -gt 0 ] && [ "$patched" -eq "$lists" ] || { echo "patched $patched of $lists cfg lists"; exit 1; }
           echo "LINKME_IMPL=$RUNNER_TEMP/linkme-impl-$v" >> "$GITHUB_ENV"
-      # Not --locked: the patch changes linkme-impl's source in Cargo.lock.
       # The builders' provider on Hermit is aws-lc-rs; nothing in the build
       # may pull in ring.
       - name: No ring in the Hermit build
         run: |
           set -euo pipefail
-          tree=$(cargo tree -p ringline --target x86_64-unknown-hermit -e normal,build --prefix none --features ringkern-backend,contract-suite --config "patch.crates-io.linkme-impl.path='$LINKME_IMPL'")
-          echo "$tree" | grep -q '^aws-lc-sys ' || { echo "aws-lc-sys is not in the Hermit build"; exit 1; }
-          if echo "$tree" | grep -q '^ring '; then echo "ring is in the Hermit build"; exit 1; fi
+          for p in "ringline --features ringkern-backend,contract-suite" ringline-quic; do
+            # shellcheck disable=SC2086
+            tree=$(cargo tree -p $p --target x86_64-unknown-hermit -e normal,build --prefix none --config "patch.crates-io.linkme-impl.path='$LINKME_IMPL'")
+            echo "$tree" | grep -q '^aws-lc-sys ' || { echo "aws-lc-sys is not in the Hermit build of $p"; exit 1; }
+            if echo "$tree" | grep -q '^ring '; then echo "ring is in the Hermit build of $p"; exit 1; fi
+          done
+      # Not --locked: the patch changes linkme-impl's source in Cargo.lock.
       - run: cargo check -p ringline --target x86_64-unknown-hermit -Zbuild-std=std,panic_abort --config "patch.crates-io.linkme-impl.path='$LINKME_IMPL'"
       - run: cargo check -p ringline --target x86_64-unknown-hermit -Zbuild-std=std,panic_abort --features ringkern --config "patch.crates-io.linkme-impl.path='$LINKME_IMPL'"
       - run: cargo check -p ringline --target x86_64-unknown-hermit -Zbuild-std=std,panic_abort --features ringkern-backend --config "patch.crates-io.linkme-impl.path='$LINKME_IMPL'"

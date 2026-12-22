@@ -209,11 +209,12 @@
 //! so a worker's memory grows with `max_connections`. The build needs a
 //! Ringkern kernel built with its `ring2` and `nvme` features to link.
 //!
-//! TLS on Hermit uses the same aws-lc-rs provider as every other target.
-//! Building it needs newlib's headers for Hermit, and linking it needs the
-//! pthread functions AWS-LC calls, newlib's `libc.a` and a kernel that runs
-//! `.init_array`; the Hermit section of the `ringline_tls_config` crate docs
-//! lists them, with the handshake cost.
+//! TLS on Hermit uses the same aws-lc-rs provider as every other target, and
+//! every Hermit build of ringline compiles AWS-LC, since TLS is not
+//! optional: it needs clang and newlib's headers for Hermit. Linking AWS-LC
+//! needs the pthread functions it calls, newlib's `libc.a` and a kernel that
+//! runs `.init_array`. The Hermit section of the `ringline_tls_config` crate
+//! docs lists them, with the handshake cost.
 //!
 //! [`supports`]`(`[`Capability::IoUringWorkers`]`)` is true in the two builds
 //! whose workers run on io_uring, the io_uring driver and the portable driver

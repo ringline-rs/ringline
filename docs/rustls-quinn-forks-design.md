@@ -36,8 +36,9 @@ single-slice payload with `seal_out_of_place_scatter` from the caller's
 memory into the destination; aws-lc-rs in FIPS mode keeps the copy, because
 whether the FIPS security policy covers the out-of-place seal has not been
 checked. Since RINGLINE-73 (2026-12-10, decision 3 below) ringline's
-builders use aws-lc-rs, on Hermit too since 2026-12-22 (decision 3), so
-the out-of-place seal applies to the builders' configurations; until then it applied only to
+builders use aws-lc-rs, so the out-of-place seal applies to the builders'
+configurations (on Hermit since 2026-12-22, decision 3); before RINGLINE-73
+it applied only to
 a configuration passed through the escape hatches. On the rig, against ringline-tls 0.1.1 with aws-lc-rs, at a
 fixed request rate (56,000 requests/s at 64 KiB values, 3,600/s at 1 MiB)
 with four measurements of each build, it lowered server user CPU per
@@ -864,9 +865,13 @@ Owner, 2026-10-27:
    aws-lc-sys builds for Hermit against newlib's headers, and an
    application that links it on Hermit provides the pthread functions
    AWS-LC calls and newlib's `libc.a` (`ringline-tls-config`'s crate docs,
-   "Hermit"). On Hermit AWS-LC runs X25519 and ML-KEM in portable C, so a
-   full `X25519MLKEM768` handshake costs about 1.44 times ring's worker CPU
-   there, measured on Ringkern; bulk throughput did not drop.
+   "Hermit"). On Hermit AWS-LC runs X25519 and ML-KEM in portable C.
+   Measured on Ringkern with 4 interleaved boots a side, a full
+   `X25519MLKEM768` handshake took about 1.44 times the worker CPU of ring
+   with `libcrux-ml-kem` for ML-KEM; against the X25519-only ring handshake
+   Hermit builds used before, it was not measured. The request rate with
+   16 KiB replies was 0.997 times ring's, within the noise, and with 64 KiB
+   replies 1.054 times.
 4. The escape hatches stay. ringline's builders are the configuration API
    users are expected to use, and the escape hatches cover everything else.
 5. The forks live in their own repositories under `ringline-rs` (see

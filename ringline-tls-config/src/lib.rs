@@ -40,42 +40,51 @@
 //!
 //! # Hermit
 //!
-//! On `x86_64-unknown-hermit` the builders use aws-lc-rs too. aws-lc-sys
-//! compiles AWS-LC's C sources there with clang against newlib's headers for
-//! Hermit, which Hermit's C toolchain image (`ghcr.io/hermit-os/hermit-gcc`)
-//! ships. Set `CC_x86_64_unknown_hermit` to clang,
-//! `AR_x86_64_unknown_hermit` to llvm-ar, and `CFLAGS_x86_64_unknown_hermit`
-//! to `-nostdlibinc -isystem <newlib>/include -D__hermit__
-//! -DOPENSSL_NO_SOCK -DOPENSSL_NO_TTY -DAWSLC_PLATFORM_DOES_NOT_FORK`.
-//! `tools/hermit-newlib.sh` in the ringline repository fetches the headers
-//! and `libc.a` and prints those variables.
+//! On `x86_64-unknown-hermit` the builders use aws-lc-rs too. Every Hermit
+//! build of this crate, and so of ringline, compiles AWS-LC's C sources
+//! through aws-lc-sys, with clang against newlib's headers for Hermit, which
+//! Hermit's C toolchain image (`ghcr.io/hermit-os/hermit-gcc`) ships. Set
+//! `CC_x86_64_unknown_hermit` to clang, `AR_x86_64_unknown_hermit` to
+//! llvm-ar, and `CFLAGS_x86_64_unknown_hermit` to `-nostdlibinc -isystem
+//! <newlib>/include -D__hermit__ -DOPENSSL_NO_SOCK -DOPENSSL_NO_TTY
+//! -DAWSLC_PLATFORM_DOES_NOT_FORK`. [`tools/hermit-newlib.sh`] fetches the
+//! headers and `libc.a` and prints those variables. aws-lc-sys's
+//! `all-bindings` feature, off by default here, needs bindgen on Hermit.
 //!
 //! An application that links AWS-LC into a Hermit image must:
 //!
-//! - provide the 13 pthread functions AWS-LC calls, which the Hermit kernel
-//!   does not: `pthread_once`, `pthread_mutex_lock`, `pthread_mutex_unlock`,
-//!   `pthread_rwlock_init`, `pthread_rwlock_destroy`, `pthread_rwlock_rdlock`,
+//! - provide the 13 pthread functions AWS-LC calls, which neither the Hermit
+//!   kernel nor newlib's `libc.a` defines: `pthread_once`,
+//!   `pthread_mutex_lock`, `pthread_mutex_unlock`, `pthread_rwlock_init`,
+//!   `pthread_rwlock_destroy`, `pthread_rwlock_rdlock`,
 //!   `pthread_rwlock_tryrdlock`, `pthread_rwlock_wrlock`,
 //!   `pthread_rwlock_unlock`, `pthread_key_create`, `pthread_key_delete`,
-//!   `pthread_getspecific` and `pthread_setspecific`. Ringline does not
-//!   provide them;
-//! - link newlib's `libc.a`, through the `hermit` crate's `libc` feature,
-//!   and enable that crate's `mman` feature, since newlib references the
-//!   kernel's `sys_mlock` and related functions;
+//!   `pthread_getspecific` and `pthread_setspecific`, on the pthread types
+//!   newlib's headers declare under `__hermit__`. Ringline does not provide
+//!   them;
+//! - link newlib's `libc.a` (`-L native=<newlib>/lib`), through the `hermit`
+//!   crate's `libc` feature, and enable that crate's `mman` feature, since
+//!   newlib references the kernel's `sys_mlock` and related functions;
 //! - run on a kernel that runs the image's `.init_array` before `main`.
 //!   AWS-LC detects the CPU's capabilities in a constructor;
 //! - build aws-lc-sys with `-DAWSLC_PLATFORM_DOES_NOT_FORK`, as above.
 //!   Without it AWS-LC assumes the platform may fork and reseeds its random
 //!   generator on every draw.
 //!
+//! Whether an image that never uses TLS still needs these to link has not
+//! been tested.
+//!
 //! AWS-LC builds its X25519, ML-KEM and Keccak assembly only for Linux and
 //! Apple targets, so on Hermit they run its portable C. Measured on Ringkern,
-//! a Hermit fork, a full TLS 1.3 handshake with `X25519MLKEM768` costs about
-//! 1.44 times the worker CPU of the same handshake with rustls's *ring*
+//! a Hermit fork, with 4 interleaved boots a side and one worker, a full TLS
+//! 1.3 handshake with `X25519MLKEM768` took about 1.44 times the worker's
+//! CPU time per handshake of the same handshake with rustls's *ring*
 //! provider and `libcrux-ml-kem` for ML-KEM, and about 1.53 times without
-//! `-DAWSLC_PLATFORM_DOES_NOT_FORK`. The request rate with 16 KiB and 64 KiB
-//! replies on established connections was no lower than with *ring*.
+//! `-DAWSLC_PLATFORM_DOES_NOT_FORK`. On established connections, the request
+//! rate with 16 KiB replies was 0.997 times *ring*'s, within the noise, and
+//! with 64 KiB replies 1.054 times.
 //!
+//! [`tools/hermit-newlib.sh`]: https://github.com/ringline-rs/ringline/blob/main/tools/hermit-newlib.sh
 //! [ringline]: https://docs.rs/ringline
 //! [ringline-quic]: https://docs.rs/ringline-quic
 
@@ -486,10 +495,10 @@ fn default_versions() -> Vec<TlsVersion> {
 }
 
 /// The builders' crypto provider: aws-lc-rs, on every target. It is named
-/// explicitly because `ServerConfig::builder()`
-/// and the verifier builders panic when no process default provider is
-/// installed and rustls's features do not name exactly one provider (both
-/// `ring` and `aws_lc_rs`, or `custom-provider`).
+/// explicitly because `ServerConfig::builder()` and the verifier builders
+/// panic when no process default provider is installed and rustls's features
+/// do not name exactly one provider (both `ring` and `aws_lc_rs`, or
+/// `custom-provider`).
 fn provider() -> Arc<ringline_tls::crypto::CryptoProvider> {
     Arc::new(provider_impl::default_provider())
 }

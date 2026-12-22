@@ -1,6 +1,7 @@
 # aws-lc-rs replaces ring as the TLS provider, except on Hermit
 
-- **Status:** closed on the branch; the Hermit provider is open for the owner
+- **Status:** closed on the branch; the Hermit provider is open for the owner.
+  Resolved 2026-12-22 (owner): Hermit builds use aws-lc-rs too.
 - **Span:** Dec 2026 · RINGLINE-73 · branch `task/ringline-73-*` · SystemsLab
   contexts `01a25fc7-0784-7067-2fed-cdfcd654a94e` (validation),
   `01a23e97-0c6d-7088-8562-f507969fc5ec` (arms)

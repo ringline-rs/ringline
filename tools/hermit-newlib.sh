@@ -20,7 +20,8 @@
 # - CFLAGS_x86_64_unknown_hermit:
 #   -nostdlibinc -isystem DIR/include compiles against newlib's headers and
 #   not the host's; -D__hermit__ because clang's Hermit target does not
-#   predefine it and newlib declares the pthread types only under it;
+#   predefine it, and only under it newlib selects Hermit's pthread types
+#   and declares pthread_rwlock_t at all;
 #   -DOPENSSL_NO_SOCK and -DOPENSSL_NO_TTY leave out AWS-LC's socket BIO and
 #   console code, which do not compile against newlib's headers;
 #   -DAWSLC_PLATFORM_DOES_NOT_FORK tells AWS-LC the platform has no fork(),
