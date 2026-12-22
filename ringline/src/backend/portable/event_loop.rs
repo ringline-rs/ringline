@@ -658,12 +658,24 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// handshake deadline has passed, arm the UDP receives whose retry time
     /// has come, and close the descriptors whose `CloseDrain` deadline has
     /// passed.
+    ///
+    /// The clock is read once, and only when one of the connect retries, UDP
+    /// retries and close drains holds an entry; with none, an iteration reads
+    /// it here only for an armed timer or handshake deadline.
     fn fire_deadlines(&mut self) {
         self.fire_expired_timers();
-        self.retry_connects(Instant::now());
+        let mut now = None;
+        let mut clock = || *now.get_or_insert_with(Instant::now);
+        if !self.driver.connect_retries.is_empty() {
+            self.retry_connects(clock());
+        }
         self.check_handshake_deadlines();
-        self.driver.arm_due_udp_recvs(Instant::now());
-        self.driver.expire_close_drains(Instant::now());
+        if self.driver.next_udp_retry().is_some() {
+            self.driver.arm_due_udp_recvs(clock());
+        }
+        if self.driver.next_close_drain_deadline().is_some() {
+            self.driver.expire_close_drains(clock());
+        }
     }
 
     /// Steps 3 and 4 of the run loop: submit the send-side operations of
@@ -10823,6 +10835,32 @@ mod tests {
         for addr in &addrs {
             unix_connect_with_a_timeout_retries_eagain(addr);
         }
+    }
+
+    /// `fire_deadlines` resubmits a Unix connect whose retry after a
+    /// full-backlog EAGAIN has come.
+    #[test]
+    fn fire_deadlines_retries_a_due_connect() {
+        let addr = crate::backend::UnixAddr::Path(std::path::PathBuf::from(format!(
+            "/tmp/ringline-fire-retry-{}.sock",
+            std::process::id()
+        )));
+        let mut config = test_config();
+        config.tick_timeout_us = 0;
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, _generation, slot, _len) =
+            setup_unix_connecting_slot(&mut el, &addr, Some(Duration::from_secs(60)));
+        let idx = conn_index as usize;
+        el.complete_connect(conn_index, slot, -libc::EAGAIN);
+        let due = el.driver.connect_retries[0].next_at.expect("scheduled");
+        while Instant::now() < due {
+            std::thread::sleep(due - Instant::now());
+        }
+        el.fire_deadlines();
+        assert!(
+            matches!(el.driver.backend_conns[idx].send, SendSide::Connect { .. }),
+            "not resubmitted when due"
+        );
     }
 
     fn unix_connect_with_a_timeout_retries_eagain(addr: &crate::backend::UnixAddr) {
