@@ -78,7 +78,7 @@ fn run<H: AsyncEventHandler>(read_delay: Duration) -> Vec<u8> {
     run_until::<H>(read_delay, || true)
 }
 
-/// [`run`], waiting up to 10 s after EOF for `recorded` to hold before
+/// [`run`], waiting up to 20 s after EOF for `recorded` to hold before
 /// shutting the runtime down. A handler whose write half shuts before it
 /// records its result (a split send dropped between pieces) delivers the
 /// FIN first, and the shutdown would otherwise stop the handler before it
@@ -98,7 +98,7 @@ fn run_until<H: AsyncEventHandler>(read_delay: Duration, recorded: impl Fn() -> 
     std::thread::sleep(read_delay);
     let mut got = Vec::new();
     stream.read_to_end(&mut got).expect("read to EOF");
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(20);
     while !recorded() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
     }

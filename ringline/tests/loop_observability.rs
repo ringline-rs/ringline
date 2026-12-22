@@ -81,10 +81,10 @@ static SPUN: Mutex<Option<(u64, u64)>> = Mutex::new(None);
 /// A loaded machine can preempt the worker between most iterations, so that
 /// they are a millisecond or more apart and each takes a sample; a fixed
 /// spin of 50 ms then shows no gap between iterations and samples.
-/// Spinning until the gap appears keeps the test independent of scheduling:
-/// a worker that samples once a millisecond reaches it once it gets the CPU
-/// for a few milliseconds at a time, and one that samples every iteration
-/// never does.
+/// Spinning until the gap appears lets the test pass on a loaded machine: a
+/// worker that samples once a millisecond reaches it once it gets the CPU
+/// for a few milliseconds at a time within the 5 s cap, and one that samples
+/// every iteration never does.
 struct Spinner;
 
 impl AsyncEventHandler for Spinner {
