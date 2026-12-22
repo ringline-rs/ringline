@@ -226,10 +226,11 @@ fn send_admission_is_sampled_at_most_once_a_millisecond() {
         "{taken} samples in {} ms ({iters} iterations)",
         ran.as_millis()
     );
-    // A self-woken task is polled at most twice per iteration: the io_uring
+    // In this test (no connections, so no settled sends or closes), a
+    // self-woken task is polled at most twice per iteration: the io_uring
     // driver polls ready tasks again after its inline completion drain, and
-    // the portable driver polls them once. The samples the task saw exclude those
-    // of the idle iterations after it finished, which can each be a
+    // the portable driver polls them once. The samples the task saw exclude
+    // those of the idle iterations after it finished, which can each be a
     // millisecond or more apart on a loaded machine.
     let (yields, spun_samples) = SPUN.lock().unwrap().expect("the spinner reported");
     assert!(
