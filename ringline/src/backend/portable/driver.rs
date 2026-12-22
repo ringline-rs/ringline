@@ -1204,6 +1204,10 @@ pub(crate) struct Driver {
     pub(crate) panic_reporter: crate::task_panic::PanicReporter,
     #[cfg(test)]
     pub(crate) test_fault: Option<std::sync::Arc<crate::config::TestFault>>,
+    /// Added to the count `backend.drain` returns in `Drop`, standing in for
+    /// a backend that leaves operations outstanding at worker exit.
+    #[cfg(test)]
+    pub(crate) drain_outstanding_extra: usize,
     pub(crate) tls_table: Option<crate::tls::TlsTable>,
     /// `Connect` operations in flight, indexed by the slot their
     /// `user_data` carries; `connect_slots_free` lists the empty slots.
@@ -2669,6 +2673,8 @@ impl Driver {
             disk_io_wake_pending: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
             test_fault: config.test_fault.clone(),
+            #[cfg(test)]
+            drain_outstanding_extra: 0,
             panic_reporter: crate::task_panic::PanicReporter::new(
                 config.task_panic_policy,
                 shutdown_flag.clone(),
@@ -5442,14 +5448,18 @@ impl Driver {
 impl Drop for Driver {
     fn drop(&mut self) {
         // Cancel the backend's operations before anything they name goes:
-        // the `Recv` buffers in `recv_slots` drop after this body. The
-        // backend closes its descriptors when it drops.
+        // the `Recv` buffers in `recv_slots` and the `Connect` addresses in
+        // `connect_slots` drop after this body, unless `drain` leaves
+        // operations outstanding, when they are leaked below. The backend
+        // closes its descriptors when it drops.
         let mut cancelled = Vec::new();
         #[cfg(uring_engine_only)]
         let drain_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         #[cfg(not(uring_engine_only))]
         let drain_deadline = std::time::Instant::now();
         let outstanding = self.backend.drain(&mut cancelled, drain_deadline);
+        #[cfg(test)]
+        let outstanding = outstanding.map(|n| n + self.drain_outstanding_extra);
         #[cfg(uring_engine_only)]
         {
             for c in &cancelled {
@@ -5466,10 +5476,27 @@ impl Drop for Driver {
                 }
             }
         }
-        // A `CloseDrain` receive the backend could not end may still be
-        // written by the kernel.
+        // Operations the backend could not end may still use their memory
+        // (contract 8): a `CloseDrain` receive writes `close_drain_buf`, a
+        // `Recv` writes its `recv_slots` buffer, and a `Connect` reads its
+        // address in `connect_slots`. Leak them all. A TLS receive with the
+        // unbuffered engine writes the connection's own ciphertext buffer.
+        // `CiphertextBuf`'s drop leaks an allocation with a receive in
+        // flight but debug-asserts that the driver took it out first, so
+        // take it out of the TLS state here and leak it.
         if !matches!(outstanding, Ok(0)) {
             std::mem::forget(std::mem::take(&mut self.close_drain_buf));
+            if let Some(t) = self.tls_table.as_mut() {
+                for entry in self.recv_slots.iter().flatten() {
+                    if matches!(entry.buf, RecvBuf::Tls(None))
+                        && let Some(buf) = crate::tls::tls_take_recv_allocation(t, entry.conn_index)
+                    {
+                        std::mem::forget(buf);
+                    }
+                }
+            }
+            std::mem::forget(std::mem::take(&mut self.recv_slots));
+            std::mem::forget(std::mem::take(&mut self.connect_slots));
         }
         // A TLS receive into the connection's own ciphertext buffer ends in
         // its engine, which otherwise leaks the buffer as still written to.
@@ -6021,6 +6048,79 @@ pub(crate) mod tests {
             driver.end_close_drain(conn_index, generation);
             driver.connections.release(conn_index);
         }
+    }
+
+    /// Put a plaintext `Recv` into `recv_slots` whose buffer shares its
+    /// allocation with the returned `Bytes`, which is unique again only once
+    /// the driver frees the receive's buffer. No backend operation is
+    /// submitted: `drain_outstanding_extra` stands in for one.
+    fn plant_recv(driver: &mut Driver) -> bytes::Bytes {
+        let mut buf = bytes::BytesMut::with_capacity(128);
+        buf.extend_from_slice(&[0u8; 128]);
+        let witness = buf.split_off(64).freeze();
+        assert!(!witness.is_unique(), "shares the receive's allocation");
+        driver.recv_slots.push(Some(InFlightRecv {
+            conn_index: 0,
+            generation: 0,
+            buf: RecvBuf::Accumulator(buf),
+        }));
+        witness
+    }
+
+    /// When `drain` leaves an operation outstanding, worker exit leaks the
+    /// receive buffers in `recv_slots`, which the kernel may still write
+    /// (contract 8).
+    #[test]
+    fn drop_leaks_recv_buffers_when_drain_leaves_operations_outstanding() {
+        let config = test_config();
+        let (mut driver, _wake) = test_driver(&config);
+        let witness = plant_recv(&mut driver);
+        driver.drain_outstanding_extra = 1;
+        drop(driver);
+        assert!(
+            !witness.is_unique(),
+            "a receive buffer was freed with its operation outstanding"
+        );
+    }
+
+    /// When `drain` ends every operation, worker exit frees the receive
+    /// buffers in `recv_slots`.
+    #[test]
+    fn drop_frees_recv_buffers_when_drain_completes() {
+        let config = test_config();
+        let (mut driver, _wake) = test_driver(&config);
+        let witness = plant_recv(&mut driver);
+        drop(driver);
+        assert!(witness.is_unique(), "the receive buffer was not freed");
+    }
+
+    /// With the unbuffered TLS engine, a receive writes the connection's
+    /// ciphertext buffer. When `drain` leaves an operation outstanding,
+    /// worker exit takes that allocation out of the TLS state and leaks it,
+    /// so `CiphertextBuf`'s drop does not find a receive in flight. The test
+    /// fails through that drop's debug assertion only, so a release build
+    /// does not check it.
+    #[cfg(not(feature = "tls-buffered"))]
+    #[test]
+    fn drop_leaks_tls_ciphertext_buffer_when_drain_leaves_operations_outstanding() {
+        let config = test_config();
+        let (mut driver, _wake) = test_driver(&config);
+        let mut table = crate::tls::TlsTable::with_listener_configs(
+            config.max_connections,
+            None,
+            None,
+            Vec::new(),
+        );
+        table.insert_for_test(0, handshaked_tls_conn());
+        let target = crate::tls::tls_recv_arm(&mut table, 0, 64).expect("arm a TLS receive");
+        driver.tls_table = Some(table);
+        driver.recv_slots.push(Some(InFlightRecv {
+            conn_index: 0,
+            generation: 0,
+            buf: RecvBuf::Tls(target.buf),
+        }));
+        driver.drain_outstanding_extra = 1;
+        drop(driver);
     }
 
     /// Smoke test for the scaffolding itself: a plain send queues on the
