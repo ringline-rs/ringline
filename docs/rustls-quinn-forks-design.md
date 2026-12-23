@@ -36,9 +36,10 @@ single-slice payload with `seal_out_of_place_scatter` from the caller's
 memory into the destination; aws-lc-rs in FIPS mode keeps the copy, because
 whether the FIPS security policy covers the out-of-place seal has not been
 checked. Since RINGLINE-73 (2026-12-10, decision 3 below) ringline's
-builders use aws-lc-rs on every target except Hermit, so the out-of-place
-seal applies to the builders' configurations; until then it applied only to
-a configuration passed through the escape hatches. On the rig, against ringline-tls 0.1.1 with aws-lc-rs, at a
+builders use aws-lc-rs, so the out-of-place seal applies to the builders'
+configurations (on Hermit since 2026-12-22, decision 3); before the
+2026-12-10 switch it applied only to a configuration passed through the
+escape hatches. On the rig, against ringline-tls 0.1.1 with aws-lc-rs, at a
 fixed request rate (56,000 requests/s at 64 KiB values, 3,600/s at 1 MiB)
 with four measurements of each build, it lowered server user CPU per
 operation 14.2% at 64 KiB and 16.2% at 1 MiB, and user plus system plus
@@ -187,9 +188,9 @@ the fork keeps.
 - The quinn fork depends on `rustls = { package = "ringline-tls" }`. Its
   `rustls::` paths stay as they are, and a binary has one TLS stack for TCP
   and QUIC.
-- ringline-quic enables quinn-proto's `rustls-aws-lc-rs` feature, or
-  `rustls-ring` on Hermit, with default features off (`ringline-quic/Cargo.toml`;
-  `rustls-ring` everywhere before RINGLINE-73).
+- ringline-quic enables quinn-proto's `rustls-aws-lc-rs` feature, with
+  default features off (`ringline-quic/Cargo.toml`; `rustls-ring` everywhere
+  before RINGLINE-73, and on Hermit until 2026-12-22).
   - The fork keeps `aws-lc-rs`, `qlog` and `arbitrary` optional.
   - It removes the `platform-verifier` feature: `rustls-platform-verifier`
     implements upstream rustls's traits, and quinn-proto's use of it
@@ -200,8 +201,8 @@ the fork keeps.
   - `rustls-pki-types`. Callers load certificates and keys with it, so
     certificate loading keeps working with the rest of the ecosystem.
   - `rustls-webpki`, for certificate path validation. No change is planned.
-  - `aws-lc-rs`, and `ring` on Hermit (`ring` on every target before
-    RINGLINE-73).
+  - `aws-lc-rs` (`ring` on every target before RINGLINE-73, and on Hermit
+    until 2026-12-22).
 
   Advisories against these keep reaching users through `cargo audit` as they
   do today.
@@ -313,9 +314,9 @@ TCP, step 1:
   (`config.rs:515`) changes to name the builder method.
 - Build errors are `#[non_exhaustive]` enums that hold no rustls type, so
   they follow `ringline-tls-config`'s semver.
-- The builders select their provider explicitly: aws-lc-rs, or ring on
-  Hermit (`provider` in `ringline-tls-config/src/lib.rs`; ring on every
-  target before RINGLINE-73).
+- The builders select their provider explicitly: aws-lc-rs, on every target
+  (`provider` in `ringline-tls-config/src/lib.rs`; ring on every target
+  before RINGLINE-73, and on Hermit until 2026-12-22).
   `ServerConfig::builder()`, `ClientConfig::builder()`,
   `WebPkiClientVerifier::builder` and `WebPkiServerVerifier::builder` panic
   when no process default provider is installed and rustls's features do
@@ -859,6 +860,22 @@ Owner, 2026-10-27:
    `cfg(target_os = "hermit")`, because aws-lc-sys does not build there; the
    long-term Hermit choice is open
    (`docs/journal/2026-12-aws-lc-rs-provider.md`).
+   Replaced for Hermit on 2026-12-22 (owner): Hermit builds use aws-lc-rs
+   too, for one provider on every target and the zero-copy TLS 1.3 seal.
+   aws-lc-sys builds for Hermit against newlib's headers, and an
+   application that links it on Hermit provides the pthread functions
+   AWS-LC calls and newlib's `libc.a` (`ringline-tls-config`'s crate docs,
+   "Hermit"). On Hermit AWS-LC runs X25519 and ML-KEM in portable C.
+   Measured on Ringkern with 4 interleaved boots a side, a full
+   `X25519MLKEM768` handshake took about 1.44 times the worker CPU of ring
+   with `libcrux-ml-kem` for ML-KEM. Against ring's X25519-only handshake,
+   which Hermit builds used before, it took about 1.68 times (154.7 µs
+   against 92.0 µs, two cells of the same boots); with X25519 on both sides,
+   1.38 times. In a separate run, built without
+   `-DAWSLC_PLATFORM_DOES_NOT_FORK` and against a patched ring provider that
+   also seals without a copy, the request rate with 16 KiB replies was 0.997
+   times ring's, within the noise, and with 64 KiB replies 1.054 times. The
+   published ring provider, which copies each record once, was not measured.
 4. The escape hatches stay. ringline's builders are the configuration API
    users are expected to use, and the escape hatches cover everything else.
 5. The forks live in their own repositories under `ringline-rs` (see

@@ -11,6 +11,7 @@
   upstream Hermit (hermit-rs `571c2d29`), not on Ringkern, and for the
   probe below, not for ringline: ringline's Hermit build with aws-lc-rs was
   only `cargo check`ed. The Hermit provider selection is unchanged here.
+  Resolved 2026-12-22 (owner): Hermit builds use aws-lc-rs.
 - **Span:** Dec 2026 · RINGLINE-80 · tag `ringline-80-hermit-aws-lc` on brayniac/ringline (the rounds' bundle commits in the
   Method table are its ancestors) ·
   specs and scripts `experiments/hermit-aws-lc/` · SystemsLab context

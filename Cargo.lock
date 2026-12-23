@@ -1735,7 +1735,7 @@ dependencies = [
 
 [[package]]
 name = "ringline"
-version = "0.7.0-alpha.320"
+version = "0.7.0-alpha.321"
 dependencies = [
  "bytes",
  "criterion",
@@ -1959,7 +1959,6 @@ checksum = "2d4ee6564b812bee7374cdeaa60d019b6aee3709c2e3396452d8c3c09687a720"
 dependencies = [
  "aws-lc-rs",
  "once_cell",
- "ring",
  "rustls-pki-types",
  "rustls-webpki",
  "subtle",

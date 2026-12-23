@@ -24,11 +24,10 @@
 //! `Config::validate` refuses a `send_copy_slot_size` smaller than one
 //! worst-case record for the configured fragment size. Application data does
 //! not come through that scratch: `WriteTraffic::encrypt` writes into the slot
-//! directly. With aws-lc-rs (the builders' provider except on Hermit) on
-//! AES-GCM outside FIPS mode, on TLS 1.3 that is no copy of the plaintext,
-//! against two on the buffered engine; with the ring provider (Hermit) or on
-//! ChaCha20-Poly1305 it is one. TLS 1.2 costs two on both engines (see the
-//! `unbuffered` module docs).
+//! directly. With aws-lc-rs (the builders' provider) on AES-GCM outside FIPS
+//! mode, on TLS 1.3 that is no copy of the plaintext, against two on the
+//! buffered engine; with the ring provider or on ChaCha20-Poly1305 it is one.
+//! TLS 1.2 costs two on both engines (see the `unbuffered` module docs).
 //!
 //! **Never drive the state machine to "flush" leftovers after encrypting or
 //! queueing an alert.** rustls' `write_fragments` drains `sendable_tls` into
@@ -286,7 +285,7 @@ pub fn flush_tls_output(
 /// `WriteTraffic::encrypt` encrypts into the slot. With aws-lc-rs on AES-GCM
 /// outside FIPS mode, a TLS 1.3 record is sealed from the plaintext into the
 /// slot, with no copy (`MessageEncrypter::encrypt_into`). With the ring
-/// provider (Hermit's) it is copied once, into the slot, and sealed there. A TLS 1.2
+/// provider it is copied once, into the slot, and sealed there. A TLS 1.2
 /// record is sealed in a per-record buffer and then copied into the slot.
 ///
 /// Every slot comes from `permit`, which the caller reserved against the

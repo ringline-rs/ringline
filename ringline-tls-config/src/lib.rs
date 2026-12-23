@@ -19,8 +19,9 @@
 //! The builders enable TLS 1.2 and TLS 1.3 and use rustls's aws-lc-rs crypto
 //! provider, which offers the post-quantum hybrid key exchange
 //! `X25519MLKEM768` first and falls back to `X25519`, P-256 or P-384 with a
-//! peer that does not support it. On Hermit, where aws-lc-rs does not build,
-//! they use the *ring* provider, which has no post-quantum key exchange.
+//! peer that does not support it. They use it on every target, Hermit
+//! included; see [Hermit](#hermit) for what a Hermit application must
+//! provide to link it.
 //!
 //! # Escape hatches
 //!
@@ -37,6 +38,67 @@
 //! release that moves to a new `ringline-tls` minor version changes them.
 //! Every other item changes only in a breaking release of this crate.
 //!
+//! # Hermit
+//!
+//! On `x86_64-unknown-hermit` the builders use aws-lc-rs too. Every Hermit
+//! build of this crate, and so of ringline, compiles AWS-LC's C sources
+//! through aws-lc-sys, with clang against newlib's headers for Hermit, which
+//! Hermit's C toolchain image (`ghcr.io/hermit-os/hermit-gcc`) ships. Set
+//! `CC_x86_64_unknown_hermit` to clang, `AR_x86_64_unknown_hermit` to
+//! llvm-ar, and `CFLAGS_x86_64_unknown_hermit` to `-nostdlibinc -isystem
+//! <newlib>/include -D__hermit__ -DOPENSSL_NO_SOCK -DOPENSSL_NO_TTY
+//! -DAWSLC_PLATFORM_DOES_NOT_FORK`. [`tools/hermit-newlib.sh`] fetches the
+//! headers and `libc.a` and prints those variables. aws-lc-sys's
+//! `all-bindings` feature, off by default here, needs bindgen on Hermit.
+//!
+//! An application that links AWS-LC into a Hermit image must:
+//!
+//! - provide the 13 pthread functions AWS-LC calls, which neither the Hermit
+//!   kernel nor newlib's `libc.a` defines: `pthread_once`,
+//!   `pthread_mutex_lock`, `pthread_mutex_unlock`, `pthread_rwlock_init`,
+//!   `pthread_rwlock_destroy`, `pthread_rwlock_rdlock`,
+//!   `pthread_rwlock_tryrdlock`, `pthread_rwlock_wrlock`,
+//!   `pthread_rwlock_unlock`, `pthread_key_create`, `pthread_key_delete`,
+//!   `pthread_getspecific` and `pthread_setspecific`, on the pthread types
+//!   newlib's headers declare under `__hermit__`. Ringline does not provide
+//!   them;
+//! - link newlib's `libc.a` (`-L native=<newlib>/lib`), through the `hermit`
+//!   crate's `libc` feature, and enable that crate's `mman` feature, since
+//!   newlib references the kernel's `sys_mlock` and related functions;
+//! - run on a kernel that runs the image's `.init_array` before `main`.
+//!   AWS-LC detects the CPU's capabilities in a constructor. On a kernel
+//!   that does not run it, TLS works but AWS-LC does not use the CPU's AES
+//!   instructions, and nothing reports it: the request rate over TLS
+//!   measured 6 times lower at 16 KiB replies and 13 times lower at 64 KiB
+//!   than with the patched *ring* provider described below.
+//!
+//! It should build aws-lc-sys with `-DAWSLC_PLATFORM_DOES_NOT_FORK`, as
+//! above. Without it AWS-LC assumes the platform may fork and reseeds its
+//! random generator on every draw.
+//!
+//! Whether an image that never uses TLS still needs these to link has not
+//! been tested.
+//!
+//! AWS-LC builds its X25519, ML-KEM and Keccak assembly only for Linux and
+//! Apple targets, so on Hermit they run its portable C. Measured on
+//! Ringkern, a Hermit fork, with 4 interleaved boots a side and one worker,
+//! a full TLS 1.3 handshake with `X25519MLKEM768` took about 1.68 times the
+//! worker's CPU time per handshake of an X25519-only handshake with
+//! rustls's *ring* provider, which offers no post-quantum key exchange.
+//! With the same key exchange on both sides it took about 1.38 times with
+//! X25519, and about 1.44 times with `X25519MLKEM768`, for which *ring* was
+//! paired with `libcrux-ml-kem`; without `-DAWSLC_PLATFORM_DOES_NOT_FORK`
+//! the last figure was 1.53.
+//!
+//! In a separate run, built without that define and against a patched
+//! *ring* provider that also seals without a copy, the request rate on
+//! established connections was 0.997 times *ring*'s with 16 KiB replies,
+//! within the noise, and 1.054 times with 64 KiB replies. The published
+//! *ring* provider, which copies each record once, was not measured. All
+//! these figures are from one host, and the measurement record is not part
+//! of this repository.
+//!
+//! [`tools/hermit-newlib.sh`]: https://github.com/ringline-rs/ringline/blob/main/tools/hermit-newlib.sh
 //! [ringline]: https://docs.rs/ringline
 //! [ringline-quic]: https://docs.rs/ringline-quic
 
@@ -120,7 +182,7 @@ impl TlsVersion {
 /// A TLS cipher suite.
 ///
 /// The named variants are the suites rustls's aws-lc-rs and *ring*
-/// providers offer (the builders use aws-lc-rs, or *ring* on Hermit). A
+/// providers offer (the builders use aws-lc-rs). A
 /// suite whose IANA code is not one of these, for example one that only
 /// another provider offers (see [`TlsConfig::from_rustls`]), is
 /// [`Unknown`](Self::Unknown) with its code. To test for a specific suite,
@@ -446,23 +508,16 @@ fn default_versions() -> Vec<TlsVersion> {
     vec![TlsVersion::Tls13, TlsVersion::Tls12]
 }
 
-/// The builders' crypto provider: aws-lc-rs, or *ring* on Hermit (see
-/// `Cargo.toml`). It is named explicitly because `ServerConfig::builder()`
-/// and the verifier builders panic when no process default provider is
-/// installed and rustls's features do not name exactly one provider (both
-/// `ring` and `aws_lc_rs`, or `custom-provider`).
-// rustls 0.23.48 deprecates `crypto::ring::default_provider` ("no support for
-// post-quantum algorithms"), and ringline-tls inherits that when it merges
-// the release. Hermit has no other provider that builds (see `Cargo.toml`).
-#[cfg_attr(target_os = "hermit", allow(deprecated))]
+/// The builders' crypto provider: aws-lc-rs, on every target. It is named
+/// explicitly because `ServerConfig::builder()` and the verifier builders
+/// panic when no process default provider is installed and rustls's features
+/// do not name exactly one provider (both `ring` and `aws_lc_rs`, or
+/// `custom-provider`).
 fn provider() -> Arc<ringline_tls::crypto::CryptoProvider> {
     Arc::new(provider_impl::default_provider())
 }
 
-#[cfg(not(target_os = "hermit"))]
 use ringline_tls::crypto::aws_lc_rs as provider_impl;
-#[cfg(target_os = "hermit")]
-use ringline_tls::crypto::ring as provider_impl;
 
 fn rustls_versions(
     versions: &[TlsVersion],
@@ -566,7 +621,6 @@ mod tests {
     /// The builders prefer the post-quantum hybrid group: the client's first
     /// flight carries an X25519MLKEM768 key share (1216 bytes) next to an
     /// X25519 one, and two builder peers agree on X25519MLKEM768.
-    #[cfg(not(target_os = "hermit"))]
     #[test]
     fn builders_prefer_x25519mlkem768() {
         let (server, client) = pair(&[TlsVersion::Tls13]);
@@ -598,7 +652,6 @@ mod tests {
     /// the handshake takes as many flights as with X25519MLKEM768. Control:
     /// a server offering only P-256, which the client sent no share for,
     /// asks for one (HelloRetryRequest) and takes one flight more.
-    #[cfg(not(target_os = "hermit"))]
     #[test]
     fn builder_client_falls_back_to_x25519() {
         use ringline_tls::crypto::aws_lc_rs::kx_group;

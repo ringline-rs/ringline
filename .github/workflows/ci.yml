@@ -344,14 +344,6 @@ jobs:
   check-hermit:
     name: Check (Hermit)
     runs-on: ubuntu-latest
-    env:
-      # ring's C sources include <assert.h> and <string.h>, which Hermit has
-      # no headers for. ring's own no-libc mode, which it uses for wasm32,
-      # does without them; -ffreestanding keeps clang's <xmmintrin.h> from
-      # including <stdlib.h>. Nothing is linked, so the objects only have to
-      # compile.
-      CC_x86_64_unknown_hermit: clang
-      CFLAGS_x86_64_unknown_hermit: -nostdlibinc -DRING_CORE_NOSTDLIBINC=1 -ffreestanding
     steps:
       - uses: actions/checkout@v5
       # Hermit's std is built from source (-Zbuild-std), which needs a nightly
@@ -361,7 +353,22 @@ jobs:
         with:
           toolchain: nightly-2026-11-12
           components: rust-src
+      # aws-lc-sys does not rebuild when newlib's headers change, so the build
+      # cache is keyed on the script that names them.
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ hashFiles('tools/hermit-newlib.sh') }}
+      # aws-lc-sys compiles AWS-LC's C sources with clang against newlib's
+      # headers for Hermit, which tools/hermit-newlib.sh fetches by digest
+      # from Hermit's C toolchain image and checks. The key is the script, so
+      # a new digest fetches again. Nothing is linked, so only the headers
+      # are used.
+      - uses: actions/cache@v5
+        with:
+          path: ${{ runner.temp }}/hermit-newlib
+          key: hermit-newlib-${{ hashFiles('tools/hermit-newlib.sh') }}
+      - name: newlib for Hermit
+        run: tools/hermit-newlib.sh "$RUNNER_TEMP/hermit-newlib" --github-env >> "$GITHUB_ENV"
       # No published linkme-impl (linkme, through metriken) emits link sections
       # for Hermit: add "hermit" beside "linux" in its cfg lists, in a copy of
       # the locked version.
@@ -387,6 +394,17 @@ jobs:
           lists=$((mid + last))
           [ "$lists" -gt 0 ] && [ "$patched" -eq "$lists" ] || { echo "patched $patched of $lists cfg lists"; exit 1; }
           echo "LINKME_IMPL=$RUNNER_TEMP/linkme-impl-$v" >> "$GITHUB_ENV"
+      # The builders' provider on Hermit is aws-lc-rs; nothing in the build
+      # may pull in ring.
+      - name: No ring in the Hermit build
+        run: |
+          set -euo pipefail
+          for p in "ringline --features ringkern-backend,contract-suite" ringline-quic; do
+            # shellcheck disable=SC2086
+            tree=$(cargo tree -p $p --target x86_64-unknown-hermit -e normal,build --prefix none --config "patch.crates-io.linkme-impl.path='$LINKME_IMPL'")
+            grep -q '^aws-lc-sys ' <<<"$tree" || { echo "aws-lc-sys is not in the Hermit build of $p"; exit 1; }
+            if grep -q '^ring ' <<<"$tree"; then echo "ring is in the Hermit build of $p"; exit 1; fi
+          done
       # Not --locked: the patch changes linkme-impl's source in Cargo.lock.
       - run: cargo check -p ringline --target x86_64-unknown-hermit -Zbuild-std=std,panic_abort --config "patch.crates-io.linkme-impl.path='$LINKME_IMPL'"
       - run: cargo check -p ringline --target x86_64-unknown-hermit -Zbuild-std=std,panic_abort --features ringkern --config "patch.crates-io.linkme-impl.path='$LINKME_IMPL'"
