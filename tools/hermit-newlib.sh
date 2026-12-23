@@ -71,7 +71,8 @@ case $dir in
 	;;
 esac
 if [ ! -e "$dir/.hermit-newlib" ]; then
-	if [ -n "$(ls -A "$dir")" ]; then
+	held=$(ls -A "$dir")
+	if [ -n "$held" ]; then
 		echo "hermit-newlib.sh: $dir is not empty and was not made by this script" >&2
 		exit 1
 	fi

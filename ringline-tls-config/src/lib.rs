@@ -69,8 +69,8 @@
 //!   AWS-LC detects the CPU's capabilities in a constructor. On a kernel
 //!   that does not run it, TLS works but AWS-LC does not use the CPU's AES
 //!   instructions, and nothing reports it: the request rate over TLS
-//!   measured 6 times lower than with *ring* at 16 KiB replies and 13 times
-//!   lower at 64 KiB.
+//!   measured 6 times lower at 16 KiB replies and 13 times lower at 64 KiB
+//!   than with the patched *ring* provider described below.
 //!
 //! It should build aws-lc-sys with `-DAWSLC_PLATFORM_DOES_NOT_FORK`, as
 //! above. Without it AWS-LC assumes the platform may fork and reseeds its
