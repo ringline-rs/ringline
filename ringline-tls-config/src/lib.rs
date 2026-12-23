@@ -66,24 +66,37 @@
 //!   crate's `libc` feature, and enable that crate's `mman` feature, since
 //!   newlib references the kernel's `sys_mlock` and related functions;
 //! - run on a kernel that runs the image's `.init_array` before `main`.
-//!   AWS-LC detects the CPU's capabilities in a constructor;
-//! - build aws-lc-sys with `-DAWSLC_PLATFORM_DOES_NOT_FORK`, as above.
-//!   Without it AWS-LC assumes the platform may fork and reseeds its random
-//!   generator on every draw.
+//!   AWS-LC detects the CPU's capabilities in a constructor. On a kernel
+//!   that does not run it, TLS works but AWS-LC does not use the CPU's AES
+//!   instructions, and nothing reports it: the request rate over TLS
+//!   measured 6 times lower than with *ring* at 16 KiB replies and 13 times
+//!   lower at 64 KiB.
+//!
+//! It should build aws-lc-sys with `-DAWSLC_PLATFORM_DOES_NOT_FORK`, as
+//! above. Without it AWS-LC assumes the platform may fork and reseeds its
+//! random generator on every draw.
 //!
 //! Whether an image that never uses TLS still needs these to link has not
 //! been tested.
 //!
 //! AWS-LC builds its X25519, ML-KEM and Keccak assembly only for Linux and
-//! Apple targets, so on Hermit they run its portable C. Measured on Ringkern,
-//! a Hermit fork, with 4 interleaved boots a side and one worker, a full TLS
-//! 1.3 handshake with `X25519MLKEM768` took about 1.44 times the worker's
-//! CPU time per handshake of the same handshake with rustls's *ring*
-//! provider and `libcrux-ml-kem` for ML-KEM, and about 1.53 times without
-//! `-DAWSLC_PLATFORM_DOES_NOT_FORK`. On established connections, the request
-//! rate with 16 KiB replies was 0.997 times *ring*'s, within the noise, and
-//! with 64 KiB replies 1.054 times. These figures are from one host and the
-//! measurement record is not part of this repository.
+//! Apple targets, so on Hermit they run its portable C. Measured on
+//! Ringkern, a Hermit fork, with 4 interleaved boots a side and one worker,
+//! a full TLS 1.3 handshake with `X25519MLKEM768` took about 1.68 times the
+//! worker's CPU time per handshake of an X25519-only handshake with
+//! rustls's *ring* provider, which offers no post-quantum key exchange.
+//! With the same key exchange on both sides it took about 1.38 times with
+//! X25519, and about 1.44 times with `X25519MLKEM768`, for which *ring* was
+//! paired with `libcrux-ml-kem`; without `-DAWSLC_PLATFORM_DOES_NOT_FORK`
+//! the last figure was 1.53.
+//!
+//! In a separate run, built without that define and against a patched
+//! *ring* provider that also seals without a copy, the request rate on
+//! established connections was 0.997 times *ring*'s with 16 KiB replies,
+//! within the noise, and 1.054 times with 64 KiB replies. The published
+//! *ring* provider, which copies each record once, was not measured. All
+//! these figures are from one host, and the measurement record is not part
+//! of this repository.
 //!
 //! [`tools/hermit-newlib.sh`]: https://github.com/ringline-rs/ringline/blob/main/tools/hermit-newlib.sh
 //! [ringline]: https://docs.rs/ringline

@@ -338,16 +338,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   functions AWS-LC calls (`pthread_once`, the mutex lock and unlock, the
   rwlock functions and the thread-specific key functions), link newlib's
   `libc.a` (the `hermit` crate's `libc` feature, with its `mman` feature),
-  and run on a kernel that runs `.init_array`. Without
+  and run on a kernel that runs `.init_array`; on one that does not, TLS
+  works but without the CPU's AES instructions. Without
   `-DAWSLC_PLATFORM_DOES_NOT_FORK` AWS-LC reseeds its random generator on
   every draw. On Hermit AWS-LC runs X25519 and ML-KEM in portable C:
   measured on Ringkern, a Hermit fork, with 4 interleaved boots a side, a
-  full `X25519MLKEM768` handshake took about 1.44 times the worker CPU of
-  the same handshake with rustls's *ring* provider and `libcrux-ml-kem` for
-  ML-KEM, and 1.53 times without that define. The list is in
-  `ringline_tls_config`'s crate docs, "Hermit". The `libc` requirement is
-  now 0.2.190, the first release with public `iovec` fields on Hermit. TCP
-  and UDP listeners and connections work; on Hermit:
+  full `X25519MLKEM768` handshake took about 1.68 times the worker CPU of an
+  X25519-only handshake with rustls's *ring* provider, and about 1.44 times
+  (1.53 without that define) that of *ring* with `libcrux-ml-kem` for
+  ML-KEM. The list is in `ringline_tls_config`'s crate docs, "Hermit". The
+  `libc` requirement is now 0.2.190, the first release with public `iovec`
+  fields on Hermit. TCP and UDP listeners and connections work; on Hermit:
   - Hermit has no Unix-domain sockets: binding a Unix listener fails at
     `socket(2)`, and `connect_unix` returns `Unsupported`. Process spawn, kill
     and wait return `Unsupported`.
@@ -1795,14 +1796,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   record in the send-pool slot (io_uring) or the queued buffer (mio). With
   aws-lc-rs on an AES-GCM suite outside FIPS mode it costs no copy: rustls
   seals from the plaintext slice into the destination. `send_parts`
-  gathers its parts first and costs one more copy in each case.
-  The builders use aws-lc-rs (see Changed), so their TLS 1.3 AES-GCM sends
-  cost no copy. On
-  receive, rustls lends each decrypted record from ringline's ciphertext
+  gathers its parts first and costs one more copy in each case. The builders
+  use aws-lc-rs (see Changed), so their TLS 1.3 AES-GCM sends cost no copy.
+  On receive, rustls lends each decrypted record from ringline's ciphertext
   buffer instead of copying it out, on either TLS version and with any
   provider. TLS 1.2, or TLS 1.3 with another provider, still costs 2 copies
-  through `send` and 3 through `send_parts`. The buffered
-  engine is unchanged.
+  through `send` and 3 through `send_parts`. The buffered engine is
+  unchanged.
 - **Breaking:** TLS and QUIC use ringline's forks of rustls and quinn-proto:
   `ringline-tls` 0.1 (ringline-rs/rustls, a fork of rustls 0.23.46) and
   `ringline-quic-proto` 0.1 (ringline-rs/quinn, quinn-proto 0.11.19 on

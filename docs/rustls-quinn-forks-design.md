@@ -37,9 +37,9 @@ memory into the destination; aws-lc-rs in FIPS mode keeps the copy, because
 whether the FIPS security policy covers the out-of-place seal has not been
 checked. Since RINGLINE-73 (2026-12-10, decision 3 below) ringline's
 builders use aws-lc-rs, so the out-of-place seal applies to the builders'
-configurations (on Hermit since 2026-12-22, decision 3); before RINGLINE-73
-it applied only to
-a configuration passed through the escape hatches. On the rig, against ringline-tls 0.1.1 with aws-lc-rs, at a
+configurations (on Hermit since 2026-12-22, decision 3); before the
+2026-12-10 switch it applied only to a configuration passed through the
+escape hatches. On the rig, against ringline-tls 0.1.1 with aws-lc-rs, at a
 fixed request rate (56,000 requests/s at 64 KiB values, 3,600/s at 1 MiB)
 with four measurements of each build, it lowered server user CPU per
 operation 14.2% at 64 KiB and 16.2% at 1 MiB, and user plus system plus
@@ -868,10 +868,14 @@ Owner, 2026-10-27:
    "Hermit"). On Hermit AWS-LC runs X25519 and ML-KEM in portable C.
    Measured on Ringkern with 4 interleaved boots a side, a full
    `X25519MLKEM768` handshake took about 1.44 times the worker CPU of ring
-   with `libcrux-ml-kem` for ML-KEM; against the X25519-only ring handshake
-   Hermit builds used before, it was not measured. The request rate with
-   16 KiB replies was 0.997 times ring's, within the noise, and with 64 KiB
-   replies 1.054 times.
+   with `libcrux-ml-kem` for ML-KEM. Against ring's X25519-only handshake,
+   which Hermit builds used before, it took about 1.68 times (154.7 µs
+   against 92.0 µs, two cells of the same boots); with X25519 on both sides,
+   1.38 times. In a separate run, built without
+   `-DAWSLC_PLATFORM_DOES_NOT_FORK` and against a patched ring provider that
+   also seals without a copy, the request rate with 16 KiB replies was 0.997
+   times ring's, within the noise, and with 64 KiB replies 1.054 times. The
+   published ring provider, which copies each record once, was not measured.
 4. The escape hatches stay. ringline's builders are the configuration API
    users are expected to use, and the escape hatches cover everything else.
 5. The forks live in their own repositories under `ringline-rs` (see

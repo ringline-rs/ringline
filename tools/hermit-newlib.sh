@@ -11,6 +11,8 @@
 # opt/hermit/x86_64-hermit/include and opt/hermit/x86_64-hermit/lib/libc.a
 # are extracted, into DIR/include and DIR/lib/libc.a. DIR/.layer records the
 # digest; a DIR that already holds this digest's files is used as it is.
+# Otherwise the script replaces what DIR holds, so DIR must be missing, empty
+# or made by an earlier run, which leaves DIR/.hermit-newlib.
 #
 # It prints `export NAME='value'` lines for a shell, or NAME=value lines
 # with --github-env:
@@ -40,12 +42,42 @@ case ${2:-} in
 	exit 1
 	;;
 esac
+
+pick() { # VAR NAME: $VAR, else NAME or the highest NAME-<version> on PATH
+	local v=${!1:-}
+	if [ -n "$v" ]; then
+		echo "$v"
+		return
+	fi
+	if command -v "$2" >/dev/null; then
+		command -v "$2"
+		return
+	fi
+	compgen -c "$2-" | grep -E "^$2-[0-9]+$" | sort -V | tail -1 || true
+}
+cc=$(pick HERMIT_CLANG clang)
+ar=$(pick HERMIT_AR llvm-ar)
+if [ -z "$cc" ] || [ -z "$ar" ]; then
+	echo "hermit-newlib.sh: no clang or llvm-ar (set HERMIT_CLANG and HERMIT_AR)" >&2
+	exit 1
+fi
+
+mkdir -p -- "$dir"
+dir=$(CDPATH='' cd -- "$dir" && pwd)
 case $dir in
 *[[:space:]\'\"]*)
-	echo "hermit-newlib.sh: DIR must not contain whitespace or quotes" >&2
+	echo "hermit-newlib.sh: the path $dir must not contain whitespace or quotes" >&2
 	exit 1
 	;;
 esac
+if [ ! -e "$dir/.hermit-newlib" ]; then
+	if [ -n "$(ls -A "$dir")" ]; then
+		echo "hermit-newlib.sh: $dir is not empty and was not made by this script" >&2
+		exit 1
+	fi
+	touch "$dir/.hermit-newlib"
+fi
+
 repo=hermit-os/hermit-gcc
 layer=sha256:eb8b240893cdfce41dd62a7b8414a4b0d86d01d2de9e13bb0c76098ebc8632af
 
@@ -70,26 +102,7 @@ if [ "$(cat "$dir/.layer" 2>/dev/null)" != "$layer" ] || [ ! -f "$dir/lib/libc.a
 	rm -rf "$dir/tmp"
 	echo "$layer" >"$dir/.layer"
 fi
-dir=$(cd "$dir" && pwd)
 
-pick() { # VAR NAME: $VAR, else NAME or the highest NAME-<version> on PATH
-	local v=${!1:-}
-	if [ -n "$v" ]; then
-		echo "$v"
-		return
-	fi
-	if command -v "$2" >/dev/null; then
-		command -v "$2"
-		return
-	fi
-	compgen -c "$2-" | grep -E "^$2-[0-9]+$" | sort -V | tail -1 || true
-}
-cc=$(pick HERMIT_CLANG clang)
-ar=$(pick HERMIT_AR llvm-ar)
-if [ -z "$cc" ] || [ -z "$ar" ]; then
-	echo "hermit-newlib.sh: no clang or llvm-ar (set HERMIT_CLANG and HERMIT_AR)" >&2
-	exit 1
-fi
 put() { # NAME VALUE
 	if [ "$format" = github ]; then
 		echo "$1=$2"

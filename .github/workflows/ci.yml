@@ -353,7 +353,11 @@ jobs:
         with:
           toolchain: nightly-2026-11-12
           components: rust-src
+      # aws-lc-sys does not rebuild when newlib's headers change, so the build
+      # cache is keyed on the script that names them.
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ hashFiles('tools/hermit-newlib.sh') }}
       # aws-lc-sys compiles AWS-LC's C sources with clang against newlib's
       # headers for Hermit, which tools/hermit-newlib.sh fetches by digest
       # from Hermit's C toolchain image and checks. The key is the script, so
@@ -398,8 +402,8 @@ jobs:
           for p in "ringline --features ringkern-backend,contract-suite" ringline-quic; do
             # shellcheck disable=SC2086
             tree=$(cargo tree -p $p --target x86_64-unknown-hermit -e normal,build --prefix none --config "patch.crates-io.linkme-impl.path='$LINKME_IMPL'")
-            echo "$tree" | grep -q '^aws-lc-sys ' || { echo "aws-lc-sys is not in the Hermit build of $p"; exit 1; }
-            if echo "$tree" | grep -q '^ring '; then echo "ring is in the Hermit build of $p"; exit 1; fi
+            grep -q '^aws-lc-sys ' <<<"$tree" || { echo "aws-lc-sys is not in the Hermit build of $p"; exit 1; }
+            if grep -q '^ring ' <<<"$tree"; then echo "ring is in the Hermit build of $p"; exit 1; fi
           done
       # Not --locked: the patch changes linkme-impl's source in Cargo.lock.
       - run: cargo check -p ringline --target x86_64-unknown-hermit -Zbuild-std=std,panic_abort --config "patch.crates-io.linkme-impl.path='$LINKME_IMPL'"
