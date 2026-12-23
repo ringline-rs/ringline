@@ -1136,7 +1136,7 @@ mod tests {
         use std::os::fd::{FromRawFd, OwnedFd};
         // (case, option before listen, option after listen, connect before
         // the second set, expected)
-        let cases: [(&str, Option<bool>, Option<bool>, bool, bool); 5] = [
+        let cases = [
             ("unset", None, None, false, false),
             ("on before listen", Some(true), None, false, true),
             ("on after listen", None, Some(true), false, true),
