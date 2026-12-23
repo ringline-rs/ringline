@@ -605,7 +605,7 @@ mod tests {
     fn a_listener_listens_over_a_time_wait_connection() {
         let port = port_with_time_wait();
         let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
-        let fd = crate::worker::create_listener(addr).expect("create_listener");
+        let fd = crate::worker::create_listener(addr, false).expect("create_listener");
         let gates = ListenGates::new(1, 128);
         gates
             .register(0, ListenerSockets::new(vec![fd]))
@@ -621,7 +621,7 @@ mod tests {
     /// kernels: see `create_listener`.
     #[test]
     fn a_held_listener_reserves_its_port() {
-        let fd = crate::worker::create_listener("127.0.0.1:0".parse().unwrap())
+        let fd = crate::worker::create_listener("127.0.0.1:0".parse().unwrap(), false)
             .expect("create_listener");
         let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
         let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;

@@ -2385,14 +2385,21 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         } else {
             let raw_fd = result;
             // Merged mode has no acceptor thread, so this is the only place the
-            // accepted socket's options get applied. Leaving it out is how
-            // `tcp_nodelay(true)` came to be silently ignored here, costing 29x
-            // under TLS when Nagle met the peer's delayed ACK (#460).
+            // accepted socket's options get applied. Leaving `tcp_nodelay(true)`
+            // out of merged mode cost 29x under TLS when Nagle met the peer's
+            // delayed ACK (#460). The accepted socket takes `TCP_NODELAY` from
+            // its listener, which `bind_reuseport_socket` set
+            // (`acceptor::NODELAY_FROM_LISTENER`), so on Linux this sets
+            // nothing; `merged_accept_keeps_the_listeners_tcp_nodelay` checks
+            // the result.
             //
             // TCP only: a merged listener is never a Unix socket
-            // (SO_REUSEPORT does not apply to one), so there is no is_unix case
-            // to consider as there is in the acceptor.
-            crate::acceptor::apply_accepted_sockopts(raw_fd, self.driver.tcp_nodelay);
+            // (SO_REUSEPORT does not apply to one), and never a socket from
+            // `bind_fd`, which `launch()` refuses in merged mode.
+            crate::acceptor::apply_accepted_sockopts(
+                raw_fd,
+                crate::acceptor::accepted_nodelay(self.driver.tcp_nodelay, false, false),
+            );
             let peer = crate::backend::sockaddr::getpeername_peer_addr(raw_fd).unwrap_or(
                 crate::connection::PeerAddr::Tcp(std::net::SocketAddr::from(([0, 0, 0, 0], 0))),
             );
@@ -6061,6 +6068,71 @@ mod tests {
         el.driver.merged_accept_arms = vec![AcceptArm::Unarmed; indexes.len()];
         el.driver.merged_accept_live = Some(Arc::new(AtomicBool::new(true)));
         (el, listeners)
+    }
+
+    /// A merged-mode accepted socket has `TCP_NODELAY` as configured, on
+    /// with `tcp_nodelay(true)` and off with `tcp_nodelay(false)`, IPv4 and
+    /// IPv6. The listener is made as `launch()` makes it
+    /// (`bind_reuseport_socket`). The test accepts the connection with
+    /// `accept4(2)` and passes the fd to `handle_accept_multi` as a multishot
+    /// accept's completion; the option is read from a duplicate after the
+    /// handler has installed the fd and closed it. Inheritance through the
+    /// multishot accept itself is the rack run cited at
+    /// `acceptor::NODELAY_FROM_LISTENER`, which found it identical to
+    /// `accept4(2)`.
+    #[test]
+    fn merged_accept_keeps_the_listeners_tcp_nodelay() {
+        use crate::backend::uring::driver::AcceptArm;
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        const F_MORE: u32 = 1 << 1; // IORING_CQE_F_MORE: the arm stays live
+        for nodelay in [false, true] {
+            for addr in ["127.0.0.1:0", "[::1]:0"] {
+                let mut el = make_test_loop();
+                el.driver.tcp_nodelay = nodelay;
+                let fd = crate::worker::bind_reuseport_socket(addr.parse().unwrap(), nodelay)
+                    .expect("bind");
+                assert_eq!(unsafe { libc::listen(fd.as_raw_fd(), 16) }, 0);
+                let bound = crate::worker::getsockname_v4_v6(fd.as_raw_fd()).expect("bound");
+                let listen_fd = fd.as_raw_fd();
+                el.driver
+                    .merged_listeners
+                    .push((0, crate::listener_sockets::ListenerSockets::new(vec![fd])));
+                el.driver.worker_index = 0;
+                el.driver.merged_accept_arms = vec![AcceptArm::Armed];
+
+                let _client = std::net::TcpStream::connect(bound).expect("connect");
+                let raw = unsafe {
+                    libc::accept4(
+                        listen_fd,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+                    )
+                };
+                assert!(raw >= 0, "accept4: {}", std::io::Error::last_os_error());
+                let probe = unsafe { OwnedFd::from_raw_fd(libc::dup(raw)) };
+                let before = el.driver.connections.active_count();
+                el.handle_accept_multi(UserData::encode(OpTag::AcceptMulti, 0, 0), raw, F_MORE);
+                assert_eq!(
+                    el.driver.connections.active_count(),
+                    before + 1,
+                    "the connection was installed"
+                );
+                let mut value: libc::c_int = -1;
+                let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+                let rc = unsafe {
+                    libc::getsockopt(
+                        probe.as_raw_fd(),
+                        libc::IPPROTO_TCP,
+                        libc::TCP_NODELAY,
+                        (&raw mut value).cast(),
+                        &mut len,
+                    )
+                };
+                assert_eq!(rc, 0);
+                assert_eq!(value != 0, nodelay, "{addr}, tcp_nodelay({nodelay})");
+            }
+        }
     }
 
     /// A multishot accept ending: a CQE without `IORING_CQE_F_MORE`.

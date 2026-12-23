@@ -166,26 +166,96 @@ pub struct AcceptorConfig {
     /// accepting. `ListenGates::open` calls `listen(2)`; until it runs, the
     /// socket is bound and not listening.
     pub listen_gates: Arc<crate::listen_gate::ListenGates>,
-    /// Whether to set TCP_NODELAY on accepted connections.
-    pub tcp_nodelay: bool,
+    /// The `TCP_NODELAY` value to set on each accepted socket, or `None` to
+    /// leave the socket with the value it took from the listener. Computed by
+    /// [`accepted_nodelay`].
+    pub tcp_nodelay: Option<bool>,
     /// Connections to assign to each worker before moving to the next.
     /// 1 = round-robin. See [`ConfigBuilder::conn_chunk_size`](crate::ConfigBuilder::conn_chunk_size).
     pub conn_chunk_size: usize,
 }
 
-/// Apply the per-connection socket options an accepted fd needs.
+/// Whether a socket accepted on this platform takes `TCP_NODELAY` from its
+/// listening socket.
+///
+/// Measured on Linux 6.8 (Ubuntu 24.04, 6.8.0-142-generic) and 7.4-rc2, IPv4
+/// and IPv6, through `accept4(2)`, io_uring `IORING_OP_ACCEPT` and multishot
+/// accept (armed before and after the connection arrived): the accepted socket
+/// has the value the listener had when the connection was established. That
+/// includes an option set after `listen(2)`; a connection already queued
+/// when the listener's option changes keeps the old value.
+/// `tests::an_accepted_socket_takes_tcp_nodelay_from_its_listener` asserts
+/// the `accept4(2)` cases.
+///
+/// Elsewhere (macOS, Hermit) the acceptor still sets the option on each
+/// accepted socket.
+pub(crate) const NODELAY_FROM_LISTENER: bool = cfg!(target_os = "linux");
+
+/// Set `TCP_NODELAY` on a listening socket the runtime creates, before
+/// `listen(2)`, so the sockets accepted from it take the value from it
+/// ([`NODELAY_FROM_LISTENER`]). Does nothing where they do not, or when
+/// `nodelay` is off: a new socket starts with the option off.
+pub(crate) fn set_listener_nodelay(fd: RawFd, nodelay: bool) -> std::io::Result<()> {
+    if !NODELAY_FROM_LISTENER || !nodelay {
+        return Ok(());
+    }
+    let optval: libc::c_int = 1;
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_NODELAY,
+            &optval as *const _ as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if rc < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// The `TCP_NODELAY` value to set on each socket accepted from a listener,
+/// or `None` for no call.
+///
+/// - A Unix-domain listener: `None`, there is no TCP option.
+/// - A socket from `RinglineBuilder::bind_fd`: the configured value, on or
+///   off. The runtime does not set the option on a caller's socket, which
+///   other processes may hold, and the caller's socket may have it on while
+///   `tcp_nodelay(false)` is configured. A socket that was already listening
+///   can also hold connections established before the runtime got it.
+/// - A listener the runtime created: `None` where accepted sockets take the
+///   option from it ([`NODELAY_FROM_LISTENER`], set by
+///   [`set_listener_nodelay`]); otherwise `Some(true)` when `nodelay` is on,
+///   and `None` when it is off, since the listener's option is off.
+pub(crate) fn accepted_nodelay(nodelay: bool, unix: bool, from_fd: bool) -> Option<bool> {
+    if unix {
+        None
+    } else if from_fd {
+        Some(nodelay)
+    } else if NODELAY_FROM_LISTENER {
+        None
+    } else {
+        nodelay.then_some(true)
+    }
+}
+
+/// Apply the per-connection socket options an accepted fd needs: set
+/// `TCP_NODELAY` to `nodelay` when it is `Some` ([`accepted_nodelay`]).
 ///
 /// Shared by both accept paths. It used to live inline in the acceptor loop,
 /// which meant merged accept mode — which has no acceptor thread — applied
 /// none of them: `ConfigBuilder::tcp_nodelay(true)` was accepted, documented
 /// and ignored there. Nagle on a TLS handshake's small writes then met the
 /// client's 40 ms delayed ACK, and merged mode measured 29x slower than the
-/// pool with its workers idle (#460).
+/// pool with its workers idle (#460). On Linux the option now comes from the
+/// listener in both modes, and this is called with `None` for the listeners
+/// the runtime created.
 ///
 /// One function, called from both paths, so the two cannot drift again.
-pub(crate) fn apply_accepted_sockopts(fd: RawFd, nodelay: bool) {
-    if nodelay {
-        let optval: libc::c_int = 1;
+pub(crate) fn apply_accepted_sockopts(fd: RawFd, nodelay: Option<bool>) {
+    if let Some(on) = nodelay {
+        let optval: libc::c_int = on.into();
         unsafe {
             libc::setsockopt(
                 fd,
@@ -280,8 +350,7 @@ pub fn run_acceptor(config: AcceptorConfig) {
             continue;
         }
 
-        let is_unix = addr_storage.ss_family == crate::sys::AF_UNIX as libc::sa_family_t;
-        apply_accepted_sockopts(fd, config.tcp_nodelay && !is_unix);
+        apply_accepted_sockopts(fd, config.tcp_nodelay);
 
         // Parse peer address from the sockaddr_storage filled by accept4.
         // A Unix accept has no `SocketAddr` — its peer is normally unnamed, so
@@ -550,7 +619,7 @@ mod tests {
             worker_wake_handles: Vec::new(),
             shutdown_flag: Arc::new(AtomicBool::new(false)),
             listen_gates: Arc::clone(&gates),
-            tcp_nodelay: false,
+            tcp_nodelay: None,
             conn_chunk_size: 1,
             stop: StopSignal::new().expect("stop signal"),
             accept: Arc::new(AcceptState::new(1)),
@@ -613,7 +682,7 @@ mod tests {
             worker_wake_handles: vec![wake],
             shutdown_flag: Arc::new(AtomicBool::new(false)),
             listen_gates: Arc::clone(&gates),
-            tcp_nodelay: false,
+            tcp_nodelay: None,
             conn_chunk_size: 1,
             stop: StopSignal::new().expect("stop signal"),
             accept: Arc::new(AcceptState::new(1)),
@@ -685,7 +754,7 @@ mod tests {
             worker_wake_handles: Vec::new(),
             shutdown_flag: Arc::clone(&shutdown_flag),
             listen_gates: Arc::clone(&gates),
-            tcp_nodelay: false,
+            tcp_nodelay: None,
             conn_chunk_size: 1,
             stop: StopSignal::new().expect("stop signal"),
             accept: Arc::new(AcceptState::new(1)),
@@ -903,7 +972,7 @@ mod tests {
             worker_wake_handles: Vec::new(),
             shutdown_flag: Arc::clone(&flag),
             listen_gates: Arc::clone(&gates),
-            tcp_nodelay: false,
+            tcp_nodelay: None,
             conn_chunk_size: 1,
             stop: StopSignal::new().expect("stop signal"),
             accept: Arc::new(AcceptState::new(1)),
@@ -951,7 +1020,7 @@ mod tests {
             worker_wake_handles: Vec::new(),
             shutdown_flag: Arc::clone(&shutdown_flag),
             listen_gates: Arc::clone(&gates),
-            tcp_nodelay: false,
+            tcp_nodelay: None,
             conn_chunk_size: 1,
             stop: StopSignal::new().expect("stop signal"),
             accept: Arc::new(AcceptState::new(1)),
@@ -1010,7 +1079,7 @@ mod tests {
         }
         assert_eq!(read_nodelay(accepted.as_raw_fd()), 0, "precondition");
 
-        apply_accepted_sockopts(accepted.as_raw_fd(), true);
+        apply_accepted_sockopts(accepted.as_raw_fd(), Some(true));
         // Non-zero, not `== 1`: Linux reports 1, macOS reports the internal
         // TF_NODELAY flag bits (4). The contract is on-versus-off.
         assert_ne!(
@@ -1038,59 +1107,196 @@ mod tests {
                 std::mem::size_of::<libc::c_int>() as libc::socklen_t,
             );
         }
-        apply_accepted_sockopts(accepted.as_raw_fd(), false);
+        apply_accepted_sockopts(accepted.as_raw_fd(), None);
         assert_eq!(read_nodelay(accepted.as_raw_fd()), 0);
         drop(client);
     }
 
-    /// Probe: does an accepted socket inherit `TCP_NODELAY` from its listener?
-    ///
-    /// Prints what each platform does (see it with `--no-capture`) and asserts
-    /// only that the setup worked. Covers IPv4 and IPv6 through `accept(2)` and,
-    /// on Linux, `accept4(2)`.
+    fn set_nodelay(fd: RawFd, on: bool) {
+        let v: libc::c_int = on.into();
+        let rc = unsafe {
+            libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_NODELAY,
+                &v as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        assert_eq!(rc, 0, "setsockopt: {}", std::io::Error::last_os_error());
+    }
+
+    /// An accepted socket has the `TCP_NODELAY` its listener had when the
+    /// connection was established, IPv4 and IPv6, through `accept4(2)`
+    /// (`NODELAY_FROM_LISTENER`). A connection queued before the listener's
+    /// option changes keeps the old value.
+    #[cfg(target_os = "linux")]
     #[test]
-    fn probe_listener_nodelay_inheritance() {
-        for bind in ["127.0.0.1:0", "[::1]:0"] {
-            let Ok(listener) = std::net::TcpListener::bind(bind) else {
-                eprintln!("probe: cannot bind {bind}");
-                continue;
-            };
-            let on: libc::c_int = 1;
-            let rc = unsafe {
-                libc::setsockopt(
-                    listener.as_raw_fd(),
-                    libc::IPPROTO_TCP,
-                    libc::TCP_NODELAY,
-                    &on as *const _ as *const libc::c_void,
-                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-                )
-            };
-            assert_eq!(rc, 0, "setsockopt on listener");
-            let addr = listener.local_addr().expect("addr");
-            let c1 = std::net::TcpStream::connect(addr).expect("connect");
-            let (a1, _) = listener.accept().expect("accept");
-            eprintln!(
-                "probe: {bind} accept: listener={} accepted={}",
-                read_nodelay(listener.as_raw_fd()),
-                read_nodelay(a1.as_raw_fd())
-            );
-            #[cfg(target_os = "linux")]
-            {
-                let c2 = std::net::TcpStream::connect(addr).expect("connect");
-                let fd = unsafe {
+    fn an_accepted_socket_takes_tcp_nodelay_from_its_listener() {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        // (case, option before listen, option after listen, connect before
+        // the second set, expected)
+        let cases: [(&str, Option<bool>, Option<bool>, bool, bool); 5] = [
+            ("unset", None, None, false, false),
+            ("on before listen", Some(true), None, false, true),
+            ("on after listen", None, Some(true), false, true),
+            ("on after a queued connect", None, Some(true), true, false),
+            ("off after listen", Some(true), Some(false), false, false),
+        ];
+        for addr in ["127.0.0.1:0", "[::1]:0"] {
+            let addr: std::net::SocketAddr = addr.parse().unwrap();
+            for (name, before, after, queued, expected) in cases {
+                let fd = crate::worker::create_listener(addr, false).expect("create_listener");
+                if let Some(on) = before {
+                    set_nodelay(fd.as_raw_fd(), on);
+                }
+                assert_eq!(unsafe { libc::listen(fd.as_raw_fd(), 16) }, 0);
+                let bound = crate::worker::getsockname_v4_v6(fd.as_raw_fd()).expect("bound");
+                let early = queued.then(|| std::net::TcpStream::connect(bound).expect("connect"));
+                if let Some(on) = after {
+                    set_nodelay(fd.as_raw_fd(), on);
+                }
+                let _late =
+                    (!queued).then(|| std::net::TcpStream::connect(bound).expect("connect"));
+                let accepted = unsafe {
                     libc::accept4(
-                        listener.as_raw_fd(),
+                        fd.as_raw_fd(),
                         std::ptr::null_mut(),
                         std::ptr::null_mut(),
                         libc::SOCK_CLOEXEC,
                     )
                 };
-                assert!(fd >= 0, "accept4");
-                eprintln!("probe: {bind} accept4: accepted={}", read_nodelay(fd));
-                unsafe { libc::close(fd) };
-                drop(c2);
+                assert!(
+                    accepted >= 0,
+                    "accept4: {}",
+                    std::io::Error::last_os_error()
+                );
+                let accepted = unsafe { OwnedFd::from_raw_fd(accepted) };
+                assert_eq!(
+                    read_nodelay(accepted.as_raw_fd()) != 0,
+                    expected,
+                    "{addr} {name}"
+                );
+                drop(early);
             }
-            drop(c1);
+        }
+    }
+
+    /// Which accepted sockets the acceptor sets `TCP_NODELAY` on.
+    #[test]
+    fn accepted_nodelay_sets_it_only_where_the_listener_does_not() {
+        for nodelay in [false, true] {
+            assert_eq!(accepted_nodelay(nodelay, true, false), None, "unix");
+            assert_eq!(accepted_nodelay(nodelay, true, true), None, "unix fd");
+            assert_eq!(
+                accepted_nodelay(nodelay, false, true),
+                Some(nodelay),
+                "a caller's socket"
+            );
+        }
+        let created = |nodelay| accepted_nodelay(nodelay, false, false);
+        if NODELAY_FROM_LISTENER {
+            assert_eq!(created(true), None);
+        } else {
+            assert_eq!(created(true), Some(true));
+        }
+        assert_eq!(created(false), None);
+    }
+
+    /// Run an acceptor on `sockets`, listened through the gates as `launch()`
+    /// does, connect once to `addr` (after `pre_connect`'s connection, if any),
+    /// and return whether the accepted socket the worker receives has
+    /// `TCP_NODELAY` on.
+    fn accepted_through_the_acceptor(
+        sockets: Arc<crate::listener_sockets::ListenerSockets>,
+        addr: std::net::SocketAddr,
+        tcp_nodelay: Option<bool>,
+        pre_connect: Option<std::net::TcpStream>,
+    ) -> Vec<bool> {
+        use std::sync::atomic::AtomicBool;
+        use std::time::Duration;
+        let gates = crate::listen_gate::ListenGates::new(1, 128);
+        gates.register(0, Arc::clone(&sockets)).expect("register");
+        gates.open(0).expect("open");
+        let (_read_fd, wake) = crate::wakeup::create_wake_fd().expect("wake fd");
+        let (tx, rx) = crate::handoff::bounded::<AcceptedConn>(8);
+        let flag = Arc::new(AtomicBool::new(false));
+        let config = AcceptorConfig {
+            sockets: Arc::clone(&sockets),
+            listener: crate::ListenerId::from_index(0),
+            worker_channels: vec![tx],
+            worker_wake_handles: vec![wake],
+            shutdown_flag: Arc::clone(&flag),
+            listen_gates: Arc::clone(&gates),
+            tcp_nodelay,
+            conn_chunk_size: 1,
+            stop: StopSignal::new().expect("stop signal"),
+            accept: Arc::new(AcceptState::new(1)),
+        };
+        let stop = config.stop.clone();
+        let handle = std::thread::spawn(move || run_acceptor(config));
+        let expected = 1 + usize::from(pre_connect.is_some());
+        let client = std::net::TcpStream::connect(addr).expect("connect");
+        let mut seen = Vec::new();
+        for _ in 0..expected {
+            let conn = rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the acceptor handed over the connection");
+            seen.push(read_nodelay(conn.fd.as_raw_fd()) != 0);
+        }
+        flag.store(true, Ordering::Release);
+        gates.shutdown();
+        stop.raise();
+        sockets.shut_down();
+        handle.join().expect("acceptor panicked");
+        drop((client, pre_connect));
+        seen
+    }
+
+    /// In pool mode, the sockets a worker receives have `TCP_NODELAY` as
+    /// configured, from a listener the runtime created (IPv4 and IPv6) and
+    /// from a caller's socket (`bind_fd`) whose own option is on or off,
+    /// including a connection the caller's socket queued before the runtime
+    /// got it.
+    #[test]
+    fn the_acceptor_hands_over_sockets_with_tcp_nodelay_as_configured() {
+        for nodelay in [false, true] {
+            for addr in ["127.0.0.1:0", "[::1]:0"] {
+                let addr: std::net::SocketAddr = addr.parse().unwrap();
+                let fd = crate::worker::create_listener(addr, nodelay).expect("create_listener");
+                let bound = crate::worker::getsockname_v4_v6(fd.as_raw_fd()).expect("bound");
+                let sockets = crate::listener_sockets::ListenerSockets::new(vec![fd]);
+                let seen = accepted_through_the_acceptor(
+                    sockets,
+                    bound,
+                    accepted_nodelay(nodelay, false, false),
+                    None,
+                );
+                assert_eq!(
+                    seen,
+                    [nodelay],
+                    "created listener {addr}, nodelay {nodelay}"
+                );
+            }
+            for callers in [false, true] {
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+                set_nodelay(listener.as_raw_fd(), callers);
+                let bound = listener.local_addr().expect("addr");
+                // Queued in the caller's backlog before the runtime has it.
+                let early = std::net::TcpStream::connect(bound).expect("connect");
+                let sockets = crate::listener_sockets::ListenerSockets::from_fd(listener.into());
+                let seen = accepted_through_the_acceptor(
+                    sockets,
+                    bound,
+                    accepted_nodelay(nodelay, false, true),
+                    Some(early),
+                );
+                assert_eq!(
+                    seen,
+                    [nodelay, nodelay],
+                    "caller's socket with the option {callers}, nodelay {nodelay}"
+                );
+            }
         }
     }
 
