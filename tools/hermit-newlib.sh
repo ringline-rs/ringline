@@ -53,9 +53,9 @@ if [ "$(cat "$dir/.layer" 2>/dev/null)" != "$layer" ] || [ ! -f "$dir/lib/libc.a
 	[ ! -f "$dir/include/pthread.h" ]; then
 	rm -rf "$dir/tmp" "$dir/.layer"
 	mkdir -p "$dir/lib" "$dir/tmp"
-	token=$(curl -fsS "https://ghcr.io/token?scope=repository:$repo:pull&service=ghcr.io" |
+	token=$(curl -fsS --retry 3 --retry-all-errors --connect-timeout 20 --max-time 300 "https://ghcr.io/token?scope=repository:$repo:pull&service=ghcr.io" |
 		python3 -I -c 'import json, sys; print(json.load(sys.stdin)["token"])')
-	curl -fsSL -H "Authorization: Bearer $token" -o "$dir/tmp/layer.tgz" \
+	curl -fsSL --retry 3 --retry-all-errors --connect-timeout 20 --max-time 600 -H "Authorization: Bearer $token" -o "$dir/tmp/layer.tgz" \
 		"https://ghcr.io/v2/$repo/blobs/$layer"
 	got=sha256:$( (sha256sum "$dir/tmp/layer.tgz" 2>/dev/null || shasum -a 256 "$dir/tmp/layer.tgz") | cut -d' ' -f1)
 	if [ "$got" != "$layer" ]; then

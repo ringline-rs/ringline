@@ -82,7 +82,8 @@
 //! provider and `libcrux-ml-kem` for ML-KEM, and about 1.53 times without
 //! `-DAWSLC_PLATFORM_DOES_NOT_FORK`. On established connections, the request
 //! rate with 16 KiB replies was 0.997 times *ring*'s, within the noise, and
-//! with 64 KiB replies 1.054 times.
+//! with 64 KiB replies 1.054 times. These figures are from one host and the
+//! measurement record is not part of this repository.
 //!
 //! [`tools/hermit-newlib.sh`]: https://github.com/ringline-rs/ringline/blob/main/tools/hermit-newlib.sh
 //! [ringline]: https://docs.rs/ringline
