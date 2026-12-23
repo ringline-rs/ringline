@@ -2384,14 +2384,12 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             }
         } else {
             let raw_fd = result;
-            // Merged mode has no acceptor thread, so this is the only place the
-            // accepted socket's options get applied. Leaving `tcp_nodelay(true)`
-            // out of merged mode cost 29x under TLS when Nagle met the peer's
-            // delayed ACK (#460). The accepted socket takes `TCP_NODELAY` from
-            // its listener, which `bind_reuseport_socket` set
-            // (`acceptor::NODELAY_FROM_LISTENER`), so on Linux this sets
-            // nothing; `merged_accept_keeps_the_listeners_tcp_nodelay` checks
-            // the result.
+            // Merged mode has no acceptor thread. The accepted socket takes
+            // `TCP_NODELAY` from its listener, which `bind_reuseport_socket`
+            // set (`acceptor::NODELAY_FROM_LISTENER`), so `accepted_nodelay`
+            // returns `None` here and this call sets nothing. Without the
+            // option, merged mode was 29x slower under TLS (#460);
+            // `merged_accept_keeps_the_listeners_tcp_nodelay` checks it.
             //
             // TCP only: a merged listener is never a Unix socket
             // (SO_REUSEPORT does not apply to one), and never a socket from
@@ -6076,9 +6074,9 @@ mod tests {
     /// (`bind_reuseport_socket`). The test accepts the connection with
     /// `accept4(2)` and passes the fd to `handle_accept_multi` as a multishot
     /// accept's completion; the option is read from a duplicate after the
-    /// handler has installed the fd and closed it. Inheritance through the
-    /// multishot accept itself is the rack run cited at
-    /// `acceptor::NODELAY_FROM_LISTENER`, which found it identical to
+    /// handler has installed the fd and closed it. This test does not
+    /// exercise inheritance through multishot accept itself; the measurement
+    /// described at `acceptor::NODELAY_FROM_LISTENER` found it identical to
     /// `accept4(2)`.
     #[test]
     fn merged_accept_keeps_the_listeners_tcp_nodelay() {
@@ -6087,10 +6085,13 @@ mod tests {
         const F_MORE: u32 = 1 << 1; // IORING_CQE_F_MORE: the arm stays live
         for nodelay in [false, true] {
             for addr in ["127.0.0.1:0", "[::1]:0"] {
+                let addr: std::net::SocketAddr = addr.parse().unwrap();
+                if addr.is_ipv6() && std::net::TcpListener::bind(addr).is_err() {
+                    continue; // No IPv6 loopback on this host.
+                }
                 let mut el = make_test_loop();
                 el.driver.tcp_nodelay = nodelay;
-                let fd = crate::worker::bind_reuseport_socket(addr.parse().unwrap(), nodelay)
-                    .expect("bind");
+                let fd = crate::worker::bind_reuseport_socket(addr, nodelay).expect("bind");
                 assert_eq!(unsafe { libc::listen(fd.as_raw_fd(), 16) }, 0);
                 let bound = crate::worker::getsockname_v4_v6(fd.as_raw_fd()).expect("bound");
                 let listen_fd = fd.as_raw_fd();

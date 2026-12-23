@@ -914,7 +914,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   registers one. Accepted connections have the same `TCP_NODELAY` value as
   before. Each connection accepted from a `bind_fd` socket still has the
   option set, and so does each one on macOS and Hermit when `tcp_nodelay` is
-  on.
+  on. The effect on connect rate has not been measured.
 
 - mio (the portable driver, including the `ringline_uring_backend` build):
   a completed send operation's queued sends are settled in one pass, and a

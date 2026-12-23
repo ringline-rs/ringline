@@ -1053,12 +1053,11 @@ mod tests {
 
     /// The option is actually applied, not merely requested.
     ///
-    /// This covers the helper, which is what both accept paths call. It does
-    /// not prove the merged path calls it — the accepted fd is closed right
-    /// after `register_files_update` hands it to io_uring's fixed-file table,
-    /// so no test can read the option back off a live accepted connection.
-    /// That half is covered by the connect-rate measurement on the rack
-    /// (#460), where the symptom is a 29x throughput difference.
+    /// This covers the helper.
+    /// `the_acceptor_hands_over_sockets_with_tcp_nodelay_as_configured` covers
+    /// the acceptor thread, `merged_accept_keeps_the_listeners_tcp_nodelay`
+    /// (io_uring) covers merged accept, and `tests/accepted_nodelay.rs` covers
+    /// what `launch()` passes to them.
     #[test]
     fn nodelay_is_set_when_asked() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
@@ -1145,6 +1144,9 @@ mod tests {
         ];
         for addr in ["127.0.0.1:0", "[::1]:0"] {
             let addr: std::net::SocketAddr = addr.parse().unwrap();
+            if addr.is_ipv6() && std::net::TcpListener::bind(addr).is_err() {
+                continue; // No IPv6 loopback on this host.
+            }
             for (name, before, after, queued, expected) in cases {
                 let fd = crate::worker::create_listener(addr, false).expect("create_listener");
                 if let Some(on) = before {
@@ -1205,8 +1207,8 @@ mod tests {
 
     /// Run an acceptor on `sockets`, listened through the gates as `launch()`
     /// does, connect once to `addr` (after `pre_connect`'s connection, if any),
-    /// and return whether the accepted socket the worker receives has
-    /// `TCP_NODELAY` on.
+    /// and return, for each socket the worker receives, in accept order,
+    /// whether it has `TCP_NODELAY` on.
     fn accepted_through_the_acceptor(
         sockets: Arc<crate::listener_sockets::ListenerSockets>,
         addr: std::net::SocketAddr,
@@ -1263,6 +1265,9 @@ mod tests {
         for nodelay in [false, true] {
             for addr in ["127.0.0.1:0", "[::1]:0"] {
                 let addr: std::net::SocketAddr = addr.parse().unwrap();
+                if addr.is_ipv6() && std::net::TcpListener::bind(addr).is_err() {
+                    continue; // No IPv6 loopback on this host.
+                }
                 let fd = crate::worker::create_listener(addr, nodelay).expect("create_listener");
                 let bound = crate::worker::getsockname_v4_v6(fd.as_raw_fd()).expect("bound");
                 let sockets = crate::listener_sockets::ListenerSockets::new(vec![fd]);

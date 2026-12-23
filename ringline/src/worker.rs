@@ -1515,7 +1515,10 @@ impl RinglineBuilder {
     /// `listen(2)` with [`ConfigBuilder::backlog`](crate::ConfigBuilder::backlog),
     /// at launch or, with [`defer_listen()`](Self::defer_listen), when the
     /// gate opens. On a socket already listening, that sets its backlog,
-    /// replacing systemd's `Backlog=`.
+    /// replacing systemd's `Backlog=`. It does not change the socket's
+    /// `TCP_NODELAY`. Each TCP connection accepted from it gets the value of
+    /// [`ConfigBuilder::tcp_nodelay`](crate::ConfigBuilder::tcp_nodelay), on
+    /// or off.
     ///
     /// The runtime never calls `shutdown(SHUT_RD)` on this socket, which
     /// would take it out of the listening state for every process holding it
