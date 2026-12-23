@@ -1043,6 +1043,57 @@ mod tests {
         drop(client);
     }
 
+    /// Probe: does an accepted socket inherit `TCP_NODELAY` from its listener?
+    ///
+    /// Prints what each platform does (see it with `--no-capture`) and asserts
+    /// only that the setup worked. Covers IPv4 and IPv6 through `accept(2)` and,
+    /// on Linux, `accept4(2)`.
+    #[test]
+    fn probe_listener_nodelay_inheritance() {
+        for bind in ["127.0.0.1:0", "[::1]:0"] {
+            let Ok(listener) = std::net::TcpListener::bind(bind) else {
+                eprintln!("probe: cannot bind {bind}");
+                continue;
+            };
+            let on: libc::c_int = 1;
+            let rc = unsafe {
+                libc::setsockopt(
+                    listener.as_raw_fd(),
+                    libc::IPPROTO_TCP,
+                    libc::TCP_NODELAY,
+                    &on as *const _ as *const libc::c_void,
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                )
+            };
+            assert_eq!(rc, 0, "setsockopt on listener");
+            let addr = listener.local_addr().expect("addr");
+            let c1 = std::net::TcpStream::connect(addr).expect("connect");
+            let (a1, _) = listener.accept().expect("accept");
+            eprintln!(
+                "probe: {bind} accept: listener={} accepted={}",
+                read_nodelay(listener.as_raw_fd()),
+                read_nodelay(a1.as_raw_fd())
+            );
+            #[cfg(target_os = "linux")]
+            {
+                let c2 = std::net::TcpStream::connect(addr).expect("connect");
+                let fd = unsafe {
+                    libc::accept4(
+                        listener.as_raw_fd(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        libc::SOCK_CLOEXEC,
+                    )
+                };
+                assert!(fd >= 0, "accept4");
+                eprintln!("probe: {bind} accept4: accepted={}", read_nodelay(fd));
+                unsafe { libc::close(fd) };
+                drop(c2);
+            }
+            drop(c1);
+        }
+    }
+
     /// Zero means off; any non-zero means on (the value differs by platform).
     fn read_nodelay(fd: RawFd) -> libc::c_int {
         let mut val: libc::c_int = -1;
