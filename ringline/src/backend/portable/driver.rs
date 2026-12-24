@@ -1382,7 +1382,7 @@ pub(crate) struct Driver {
     pub(crate) connect_retries: Vec<ConnectRetry>,
     /// TLS handshakes in progress and their deadlines.
     pub(crate) handshake_deadlines: crate::tls::handshake_deadline::HandshakeDeadlines,
-    /// Whether to set TCP_NODELAY on accepted and outbound connections.
+    /// Whether to set TCP_NODELAY on outbound connections.
     pub(crate) tcp_nodelay: bool,
     /// Connections whose teardown has been requested (`close_pending`),
     /// awaiting executor cleanup and slot release by the event loop's

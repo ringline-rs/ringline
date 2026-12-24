@@ -100,9 +100,10 @@
 //! 6. Nothing outside the backend makes a system call on a registered
 //!    descriptor: no `read`, `write`, `poll`, `connect`, `shutdown`,
 //!    `setsockopt`, `getsockopt` or `close`. A driver sets an option it
-//!    needs before it registers the descriptor: the portable driver sets
-//!    `TCP_NODELAY` on an accepted stream, and on an outbound socket before
-//!    its `Connect`; on a datagram socket it sets `SO_REUSEPORT`, and
+//!    needs before it registers the descriptor. An accepted stream has
+//!    `TCP_NODELAY` as configured before the driver receives it
+//!    (`acceptor::accepted_nodelay`), and the portable driver sets it on an
+//!    outbound socket before its `Connect`; on a datagram socket it sets `SO_REUSEPORT`, and
 //!    `UDP_GRO` when `udp_gro` is on, and for a connected bind connects it
 //!    to its configured peer, before it registers it. An option it reads
 //!    after registering goes through [`Op::SockOpt`]

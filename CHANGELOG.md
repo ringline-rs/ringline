@@ -454,7 +454,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   process. The runtime sets close-on-exec, `O_NONBLOCK` and `SO_REUSEADDR`
   on the socket and calls `listen(2)` with `ConfigBuilder::backlog`. It works
   with `defer_listen()`. `launch()` refuses it under the `unstable-accept`
-  feature's `AcceptMode::Merged` on io_uring.
+  feature's `AcceptMode::Merged` on io_uring. Each TCP connection accepted
+  from it has `TCP_NODELAY` as `ConfigBuilder::tcp_nodelay` sets it, on or
+  off, whatever the socket's own option; the runtime does not change that
+  option on the socket.
 - `SendAdmissionOrder` and `ConfigBuilder::send_admission_order`: the order in
   which each worker admits `send_admitted` and `send_backpressured` sends that
   wait for send-pool capacity. `Strict` admits only the oldest waiter.
@@ -901,6 +904,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   drop if the connection is reused afterwards.
 
 ### Performance
+
+- On Linux, a TCP listener the runtime creates (`bind`, `bind_tls`, and
+  merged accept mode's sockets) has `TCP_NODELAY` set once, before
+  `listen(2)`, when `ConfigBuilder::tcp_nodelay` is on (the default), and
+  accepted connections take it from the listener. The acceptor thread and
+  merged accept no longer call `setsockopt(TCP_NODELAY)` for each accepted
+  connection, and the portable driver no longer sets it a second time when it
+  registers one. Accepted connections have the same `TCP_NODELAY` value as
+  before. Each connection accepted from a `bind_fd` socket still has the
+  option set, and so does each one on macOS and Hermit when `tcp_nodelay` is
+  on. The effect on connect rate has not been measured.
 
 - mio (the portable driver, including the `ringline_uring_backend` build):
   a completed send operation's queued sends are settled in one pass, and a

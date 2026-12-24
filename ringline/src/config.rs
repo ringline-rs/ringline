@@ -299,7 +299,7 @@ pub struct Config {
     /// How long a TLS handshake may take, inbound or outbound, before the
     /// connection is closed. See [`ConfigBuilder::tls_handshake_timeout`].
     pub(crate) tls_handshake_timeout: std::time::Duration,
-    /// Enable TCP_NODELAY on all connections (accepted and outbound).
+    /// Enable TCP_NODELAY on all TCP connections (accepted and outbound).
     pub(crate) tcp_nodelay: bool,
     /// Where connections are accepted. Always `Pool` without the
     /// `unstable-accept` feature.
@@ -1146,7 +1146,8 @@ impl ConfigBuilder {
         self
     }
 
-    /// Enable or disable TCP_NODELAY on all connections.
+    /// Enable or disable TCP_NODELAY on all TCP connections, accepted and
+    /// outbound. On by default.
     pub fn tcp_nodelay(mut self, enable: bool) -> Self {
         self.config.tcp_nodelay = enable;
         self

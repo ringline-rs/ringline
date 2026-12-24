@@ -1515,7 +1515,10 @@ impl RinglineBuilder {
     /// `listen(2)` with [`ConfigBuilder::backlog`](crate::ConfigBuilder::backlog),
     /// at launch or, with [`defer_listen()`](Self::defer_listen), when the
     /// gate opens. On a socket already listening, that sets its backlog,
-    /// replacing systemd's `Backlog=`.
+    /// replacing systemd's `Backlog=`. It does not change the socket's
+    /// `TCP_NODELAY`. Each TCP connection accepted from it gets the value of
+    /// [`ConfigBuilder::tcp_nodelay`](crate::ConfigBuilder::tcp_nodelay), on
+    /// or off.
     ///
     /// The runtime never calls `shutdown(SHUT_RD)` on this socket, which
     /// would take it out of the listening state for every process holding it
@@ -2105,7 +2108,7 @@ impl RinglineBuilder {
                 let mut failure = None;
                 for _ in 0..num_threads {
                     let target = resolved.unwrap_or(*addr);
-                    match bind_reuseport_socket(target) {
+                    match bind_reuseport_socket(target, self.config.tcp_nodelay) {
                         Ok(fd) => {
                             if resolved.is_none() {
                                 resolved = getsockname_v4_v6(fd.as_raw_fd());
@@ -2388,6 +2391,7 @@ impl RinglineBuilder {
 
             for (idx, spec) in pending_listeners.into_iter().enumerate() {
                 let is_unix = spec.addr.is_unix();
+                let from_fd = matches!(spec.addr, BindAddr::Fd(_));
                 let defer_listen = spec.defer_listen;
                 // Merged listeners were bound before the workers started; all
                 // that is left is to listen, which is the moment the runtime
@@ -2410,10 +2414,11 @@ impl RinglineBuilder {
                     (BindAddr::Tcp(_), Some((_, sockets, resolved))) => {
                         Ok((Arc::clone(sockets), *resolved))
                     }
-                    (BindAddr::Tcp(addr), None) => create_listener(addr).map(|fd| {
-                        let bound = getsockname_v4_v6(fd.as_raw_fd());
-                        (ListenerSockets::new(vec![fd]), bound)
-                    }),
+                    (BindAddr::Tcp(addr), None) => create_listener(addr, self.config.tcp_nodelay)
+                        .map(|fd| {
+                            let bound = getsockname_v4_v6(fd.as_raw_fd());
+                            (ListenerSockets::new(vec![fd]), bound)
+                        }),
                     (BindAddr::Unix(path), _) => {
                         create_unix_listener(&path).map(|sockets| (sockets, None))
                     }
@@ -2487,8 +2492,11 @@ impl RinglineBuilder {
                         worker_wake_handles: worker_wake_handles.clone(),
                         shutdown_flag: shutdown_flag.clone(),
                         listen_gates: listen_gates.clone(),
-                        // A Unix listener has no TCP_NODELAY to set.
-                        tcp_nodelay: !is_unix && self.config.tcp_nodelay,
+                        tcp_nodelay: crate::acceptor::accepted_nodelay(
+                            self.config.tcp_nodelay,
+                            is_unix,
+                            from_fd,
+                        ),
                         conn_chunk_size: self.config.conn_chunk_size,
                         stop: runtime_shutdown.stop_signal(),
                         accept: Arc::clone(&runtime_shutdown.accept),
@@ -2727,7 +2735,10 @@ fn pin_to_core(_core: usize) -> Result<(), crate::error::Error> {
 /// A bound-but-not-listening socket holds the port reservation but takes no
 /// connections, which is how `launch()` resolves a port-0 bind for merged mode
 /// without opening a listener before the workers are ready.
-fn bind_reuseport_socket(addr: SocketAddr) -> Result<OwnedFd, crate::error::Error> {
+pub(crate) fn bind_reuseport_socket(
+    addr: SocketAddr,
+    nodelay: bool,
+) -> Result<OwnedFd, crate::error::Error> {
     let domain = if addr.is_ipv4() {
         libc::AF_INET
     } else {
@@ -2756,6 +2767,8 @@ fn bind_reuseport_socket(addr: SocketAddr) -> Result<OwnedFd, crate::error::Erro
             return Err(crate::error::Error::Io(io::Error::last_os_error()));
         }
     }
+    // Merged mode sets no option on an accepted socket: it takes this one.
+    crate::acceptor::set_listener_nodelay(fd, nodelay).map_err(crate::error::Error::Io)?;
 
     let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
     let addr_len = crate::backend::socket_addr_to_sockaddr(addr, &mut storage);
@@ -2896,13 +2909,18 @@ fn reserve_udp_port(addr: SocketAddr) -> io::Result<(std::os::fd::OwnedFd, Socke
     Ok((fd, resolved))
 }
 
-/// Create a bound TCP listener, without SO_REUSEPORT and without listening.
+/// Create a bound TCP listener, without SO_REUSEPORT and without listening,
+/// with `TCP_NODELAY` on when `nodelay` is and accepted sockets take it from
+/// the listener (`acceptor::set_listener_nodelay`).
 ///
 /// SO_REUSEADDR is set for the bind and cleared immediately after it, so a
 /// second socket cannot listen on the port, and on Linux 6.8 to 7.3 without
 /// 947ccedf683e cannot bind it, while this socket is not yet listening. `ListenGates` sets it again just
 /// before `listen(2)`.
-pub(crate) fn create_listener(addr: SocketAddr) -> Result<OwnedFd, crate::error::Error> {
+pub(crate) fn create_listener(
+    addr: SocketAddr,
+    nodelay: bool,
+) -> Result<OwnedFd, crate::error::Error> {
     let domain = if addr.is_ipv4() {
         libc::AF_INET
     } else {
@@ -2923,6 +2941,10 @@ pub(crate) fn create_listener(addr: SocketAddr) -> Result<OwnedFd, crate::error:
             std::mem::size_of::<libc::c_int>() as libc::socklen_t,
         );
     }
+
+    // Accepted sockets take TCP_NODELAY from the listener on Linux, and the
+    // acceptor then sets nothing on them (`acceptor::accepted_nodelay`).
+    crate::acceptor::set_listener_nodelay(fd, nodelay).map_err(crate::error::Error::Io)?;
 
     // Bind — use the driver's sockaddr helper.
     let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
@@ -3994,9 +4016,9 @@ mod worker_exit_tests {
         use std::os::fd::AsRawFd;
         // A listening `SO_REUSEPORT` group of two sockets, one per worker, as
         // merged mode binds them.
-        let first = super::bind_reuseport_socket("127.0.0.1:0".parse().unwrap()).unwrap();
+        let first = super::bind_reuseport_socket("127.0.0.1:0".parse().unwrap(), false).unwrap();
         let addr = super::getsockname_v4_v6(first.as_raw_fd()).unwrap();
-        let second = super::bind_reuseport_socket(addr).unwrap();
+        let second = super::bind_reuseport_socket(addr, false).unwrap();
         for fd in [first.as_raw_fd(), second.as_raw_fd()] {
             assert_eq!(unsafe { libc::listen(fd, 128) }, 0);
         }
