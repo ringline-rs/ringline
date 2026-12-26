@@ -104,9 +104,9 @@ mod hermit_sys {
     }
 }
 
-/// Ringkern's positional calls, which stock Hermit does not have: a build
-/// with the `ringkern` feature that does file I/O needs a Ringkern kernel to
-/// link. Each returns the count or a negative errno (`ENOSYS` for a file
+/// Ringkern's calls, which stock Hermit does not have: a build
+/// with the `ringkern` feature needs a Ringkern kernel to link. `sys_pread` and
+/// `sys_pwrite` return the count or a negative errno (`ENOSYS` for a file
 /// system without them), and neither uses nor moves the file position.
 #[cfg(all(target_os = "hermit", feature = "ringkern"))]
 mod ringkern_sys {
@@ -122,7 +122,53 @@ mod ringkern_sys {
             ncqes: usize,
             min_complete: usize,
         ) -> isize;
+        /// Moves the calling thread (`pid` 0) to the lowest core of `mask`
+        /// that exists, unless it runs on a core of `mask` already. Returns
+        /// 0 once the thread runs there, or a negative errno. Kernels before
+        /// Ringkern commit fd8746355ccffff587c078470efcb4e220a1e268 do not
+        /// have it.
+        #[cfg(target_arch = "x86_64")]
+        pub(super) fn sys_sched_setaffinity(pid: i32, cpusetsize: usize, mask: *const u8) -> i32;
     }
+}
+
+/// Bytes in a [`core_mask`]: 1024 cores, as in Linux's `cpu_set_t`.
+#[cfg(any(
+    test,
+    all(target_os = "hermit", target_arch = "x86_64", feature = "ringkern")
+))]
+const CORE_MASK_BYTES: usize = 128;
+
+/// The affinity mask that names only `core`: bit `i` of byte `n` is core
+/// `8 * n + i`. A core past the mask is an `InvalidInput` error.
+#[cfg(any(
+    test,
+    all(target_os = "hermit", target_arch = "x86_64", feature = "ringkern")
+))]
+fn core_mask(core: usize) -> io::Result<[u8; CORE_MASK_BYTES]> {
+    let mut mask = [0; CORE_MASK_BYTES];
+    let Some(byte) = mask.get_mut(core / 8) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "CPU {core} is beyond the {} CPUs an affinity mask can name",
+                8 * CORE_MASK_BYTES
+            ),
+        ));
+    };
+    *byte = 1 << (core % 8);
+    Ok(mask)
+}
+
+/// Moves the calling thread to `core` with Ringkern's
+/// `sys_sched_setaffinity`. A core the guest does not have is an
+/// `InvalidInput` error.
+#[cfg(all(target_os = "hermit", target_arch = "x86_64", feature = "ringkern"))]
+pub(crate) fn move_to_core(core: usize) -> io::Result<()> {
+    let mask = core_mask(core)?;
+    // SAFETY: `mask` is readable for the length passed.
+    let ret = unsafe { ringkern_sys::sys_sched_setaffinity(0, mask.len(), mask.as_ptr()) };
+    hermit_result(ret as isize).map(|_| ())
 }
 
 /// A submission to Ringkern's completion ring, as its `sys_ring_enter`
@@ -605,6 +651,29 @@ pub(crate) fn open(path: &std::ffi::CStr, flags: libc::c_int, mode: u32) -> io::
             Err(io::Error::last_os_error())
         } else {
             Ok(fd)
+        }
+    }
+}
+
+#[cfg(test)]
+mod core_mask_tests {
+    use super::core_mask;
+
+    /// Ringkern reads bit `i` of byte `n` as core `8 * n + i`.
+    #[test]
+    fn core_mask_names_only_the_core() {
+        for (core, byte, bits) in [(0, 0, 0x01), (7, 0, 0x80), (8, 1, 0x01), (1023, 127, 0x80)] {
+            let mut expected = [0u8; 128];
+            expected[byte] = bits;
+            assert_eq!(core_mask(core).unwrap(), expected, "core {core}");
+        }
+    }
+
+    #[test]
+    fn core_mask_refuses_a_core_past_the_mask() {
+        for core in [1024, usize::MAX] {
+            let e = core_mask(core).expect_err("a core past the mask");
+            assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{e}");
         }
     }
 }

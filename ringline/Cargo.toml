@@ -1,6 +1,6 @@
 [package]
 name = "ringline"
-version = "0.7.0-alpha.323"
+version = "0.7.0-alpha.324"
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
@@ -22,16 +22,19 @@ force-mio = []
 # positional file reads and writes use its `sys_pread` and `sys_pwrite`
 # calls instead of a seek and a read or write under a process-wide lock
 # (files on file systems without them keep the locked path). A build with
-# it needs a Ringkern kernel built with its `nvme` feature to link. No effect
-# on other targets.
+# it needs a Ringkern kernel built with its `nvme` feature to link. On x86_64
+# it also pins workers (`pin_to_core`) with the kernel's `sys_sched_setaffinity`,
+# so the kernel must be at or after Ringkern commit
+# fd8746355ccffff587c078470efcb4e220a1e268 to link, whatever `pin_to_core` is
+# set to. No effect on other targets.
 ringkern = []
 # On Hermit, runs the portable driver on Ringkern's ring2 kernel ring
 # (`RingkernBackend`) instead of mio: TCP sockets, and reads and writes on
 # block devices, complete on one ring per worker; fsync runs on the disk-I/O
 # thread pool. UDP is not supported: a UDP bind fails at launch with
 # `Unsupported`. Implies `ringkern`. A build with it needs a Ringkern kernel
-# built with its `ring2` and `nvme` features to link. No effect on other
-# targets.
+# built with its `ring2` and `nvme` features, and on x86_64 at or after the
+# commit the `ringkern` feature names, to link. No effect on other targets.
 ringkern-backend = ["ringkern"]
 # For backend test harnesses only; outside semver. Compiles the
 # completion-backend contract suite into the library. With

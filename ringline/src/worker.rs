@@ -2723,8 +2723,19 @@ fn pin_to_core(core: usize) -> Result<(), crate::error::Error> {
     Ok(())
 }
 
-/// Pin the current thread to a specific CPU core (no-op on non-Linux).
-#[cfg(not(target_os = "linux"))]
+/// Move the current thread to core `core` of the Ringkern guest. A core the
+/// guest does not have is an `InvalidInput` error.
+#[cfg(all(target_os = "hermit", target_arch = "x86_64", feature = "ringkern"))]
+fn pin_to_core(core: usize) -> Result<(), crate::error::Error> {
+    crate::sys::move_to_core(core).map_err(crate::error::Error::Io)
+}
+
+/// Pin the current thread to a specific CPU core (no-op except on Linux and
+/// x86_64 Hermit with the `ringkern` feature).
+#[cfg(not(any(
+    target_os = "linux",
+    all(target_os = "hermit", target_arch = "x86_64", feature = "ringkern")
+)))]
 fn pin_to_core(_core: usize) -> Result<(), crate::error::Error> {
     // Thread pinning is not supported on this platform.
     Ok(())

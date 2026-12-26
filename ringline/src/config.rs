@@ -1045,6 +1045,14 @@ impl ConfigBuilder {
     /// Pin worker `i` to the CPU that [`core_offset`](Self::core_offset)
     /// `+ i` selects from the CPUs in the process's affinity mask. Default
     /// on. Off, workers keep the launching thread's mask.
+    ///
+    /// On x86_64 Hermit with the `ringkern` feature, each worker calls
+    /// Ringkern's `sys_sched_setaffinity`, which moves the thread to that
+    /// core rather than setting a mask; a core the guest does not have is a
+    /// startup error. The worker's disk-I/O threads start after the move,
+    /// and the kernel places them. Off, workers stay where the kernel placed
+    /// them. Without the feature, and on other Hermit targets, this setting
+    /// does nothing.
     pub fn pin_to_core(mut self, enable: bool) -> Self {
         self.config.worker.pin_to_core = enable;
         self
@@ -1065,6 +1073,10 @@ impl ConfigBuilder {
     /// `InvalidInput` when `core_offset + worker_threads` exceeds them. When
     /// the mask cannot be read, every online CPU counts, and a range past the
     /// physical cores indexes logical CPU ids from 0 without that check.
+    ///
+    /// On x86_64 Hermit with the `ringkern` feature the index is the guest's
+    /// core number, and the worker's move fails at startup when the guest
+    /// has no such core.
     pub fn core_offset(mut self, offset: usize) -> Self {
         self.config.worker.core_offset = offset;
         self
