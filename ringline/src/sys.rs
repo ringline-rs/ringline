@@ -1,6 +1,6 @@
 //! libc items that differ on Hermit: constants and structs libc's Hermit
 //! module lacks, the token pair that replaces pipes, and the file calls the
-//! mio backend's disk pool makes. On other targets each item is libc's own,
+//! mio backend's disk pool makes, and Ringkern's own calls. On other targets each item is libc's own,
 //! or a thin wrapper over it; on Hermit each item's comment states what it
 //! does.
 

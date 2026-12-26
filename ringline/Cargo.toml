@@ -33,8 +33,8 @@ ringkern = []
 # block devices, complete on one ring per worker; fsync runs on the disk-I/O
 # thread pool. UDP is not supported: a UDP bind fails at launch with
 # `Unsupported`. Implies `ringkern`. A build with it needs a Ringkern kernel
-# built with its `ring2` and `nvme` features, at or after the commit the
-# `ringkern` feature names, to link. No effect on other targets.
+# built with its `ring2` and `nvme` features, and on x86_64 at or after the
+# commit the `ringkern` feature names, to link. No effect on other targets.
 ringkern-backend = ["ringkern"]
 # For backend test harnesses only; outside semver. Compiles the
 # completion-backend contract suite into the library. With

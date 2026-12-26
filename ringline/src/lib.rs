@@ -207,8 +207,9 @@
 //! order for a slot, which an operation queued behind idle receives may
 //! never get. Ringkern allocates the slots' state when the ring is set up,
 //! so a worker's memory grows with `max_connections`. The build needs a
-//! Ringkern kernel built with its `ring2` and `nvme` features, at or after
-//! commit `fd8746355ccffff587c078470efcb4e220a1e268`, to link.
+//! Ringkern kernel built with its `ring2` and `nvme` features, and on
+//! x86_64 at or after commit `fd8746355ccffff587c078470efcb4e220a1e268`, to
+//! link.
 //!
 //! TLS on Hermit uses the same aws-lc-rs provider as every other target, and
 //! every Hermit build of ringline compiles AWS-LC, since TLS is not

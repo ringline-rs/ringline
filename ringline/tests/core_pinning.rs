@@ -3,7 +3,8 @@
 //!
 //! Its own test binary: a pin past what an affinity mask can name aborts the
 //! process (`pin_to_core`'s own check is a unit test in `worker.rs`).
-//! Linux only: other targets have no affinity mask to check against.
+//! Linux only: on other targets ringline reads no affinity mask, so `launch`
+//! has nothing to check `core_offset` against.
 
 #![cfg(target_os = "linux")]
 #![allow(clippy::manual_async_fn)]
