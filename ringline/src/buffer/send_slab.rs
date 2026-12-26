@@ -708,6 +708,71 @@ impl InFlightSendSlab {
     }
 }
 
+/// The awaited sends a slab entry settles, in byte order: each with its
+/// success length and the offset in the entry where its bytes end.
+#[derive(Clone, Copy)]
+struct SendRun {
+    sends: [Option<(SendId, u32, u32)>; MAX_IOVECS],
+    head: u8,
+    count: u8,
+}
+
+impl SendRun {
+    const EMPTY: SendRun = SendRun {
+        sends: [None; MAX_IOVECS],
+        head: 0,
+        count: 0,
+    };
+
+    fn push(&mut self, id: SendId, len: u32, end: u32) {
+        assert!(
+            (self.count as usize) < MAX_IOVECS,
+            "too many sends in one entry"
+        );
+        self.sends[self.count as usize] = Some((id, len, end));
+        self.count += 1;
+    }
+
+    /// Forget every send. Slots outside `[head, count)` are never read, so
+    /// only the bounds are reset.
+    fn clear(&mut self) {
+        self.head = 0;
+        self.count = 0;
+    }
+
+    fn is_empty(&self) -> bool {
+        self.head == self.count
+    }
+
+    fn pop_front(&mut self) -> Option<(SendId, u32, u32)> {
+        if self.is_empty() {
+            return None;
+        }
+        let send = self.sends[self.head as usize].take();
+        self.head += 1;
+        send
+    }
+
+    fn pop_front_if_ended(&mut self, sent: u32) -> Option<(SendId, u32, u32)> {
+        match self.sends.get(self.head as usize) {
+            Some(Some((_, _, end))) if !self.is_empty() && *end <= sent => self.pop_front(),
+            _ => None,
+        }
+    }
+}
+
+/// Awaited sends taken off a slab entry (`take_sends`, `take_sent_sends`):
+/// each id with its success length, in byte order.
+pub(crate) struct TakenSends(SendRun);
+
+impl Iterator for TakenSends {
+    type Item = (SendId, u32);
+
+    fn next(&mut self) -> Option<(SendId, u32)> {
+        self.0.pop_front().map(|(id, len, _)| (id, len))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1281,70 +1346,5 @@ mod tests {
             slab.allocate(0, 0, &iovecs, u16::MAX, guards2, 0, 10)
                 .is_none()
         );
-    }
-}
-
-/// The awaited sends a slab entry settles, in byte order: each with its
-/// success length and the offset in the entry where its bytes end.
-#[derive(Clone, Copy)]
-struct SendRun {
-    sends: [Option<(SendId, u32, u32)>; MAX_IOVECS],
-    head: u8,
-    count: u8,
-}
-
-impl SendRun {
-    const EMPTY: SendRun = SendRun {
-        sends: [None; MAX_IOVECS],
-        head: 0,
-        count: 0,
-    };
-
-    fn push(&mut self, id: SendId, len: u32, end: u32) {
-        assert!(
-            (self.count as usize) < MAX_IOVECS,
-            "too many sends in one entry"
-        );
-        self.sends[self.count as usize] = Some((id, len, end));
-        self.count += 1;
-    }
-
-    /// Forget every send. Slots outside `[head, count)` are never read, so
-    /// only the bounds are reset.
-    fn clear(&mut self) {
-        self.head = 0;
-        self.count = 0;
-    }
-
-    fn is_empty(&self) -> bool {
-        self.head == self.count
-    }
-
-    fn pop_front(&mut self) -> Option<(SendId, u32, u32)> {
-        if self.is_empty() {
-            return None;
-        }
-        let send = self.sends[self.head as usize].take();
-        self.head += 1;
-        send
-    }
-
-    fn pop_front_if_ended(&mut self, sent: u32) -> Option<(SendId, u32, u32)> {
-        match self.sends.get(self.head as usize) {
-            Some(Some((_, _, end))) if !self.is_empty() && *end <= sent => self.pop_front(),
-            _ => None,
-        }
-    }
-}
-
-/// Awaited sends taken off a slab entry (`take_sends`, `take_sent_sends`):
-/// each id with its success length, in byte order.
-pub(crate) struct TakenSends(SendRun);
-
-impl Iterator for TakenSends {
-    type Item = (SendId, u32);
-
-    fn next(&mut self) -> Option<(SendId, u32)> {
-        self.0.pop_front().map(|(id, len, _)| (id, len))
     }
 }

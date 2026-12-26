@@ -1467,7 +1467,7 @@ fn held_mean(samples: &[Sample], from_ns: u64, to_ns: u64) -> Value {
         "small_fast": mean(FAST),
         "small_slow": mean(SLOW),
         "large": mean(LARGE),
-        "passing_held": (n > 0).then(|| passing as f64 / n as f64),
+        "passing_held": (n > 0).then_some(passing as f64 / n as f64),
         "samples": n,
     })
 }

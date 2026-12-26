@@ -11239,7 +11239,7 @@ mod tests {
                     })
                 };
                 let before = mark();
-                let mut fut = Box::pin(from.forward_to(to.conn_index, to.generation, 5));
+                let mut fut = std::pin::pin!(from.forward_to(to.conn_index, to.generation, 5));
                 assert_eq!(mark(), before, "a refused forward changed the mark");
                 let mut cx = std::task::Context::from_waker(&waker);
                 match fut.as_mut().poll(&mut cx) {

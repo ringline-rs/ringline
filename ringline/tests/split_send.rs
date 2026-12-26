@@ -989,7 +989,7 @@ impl AsyncEventHandler for FwdBetween {
             {
                 let split = tx.send_backpressured(&data);
                 let mut split = Box::pin(split);
-                let mut fwd = Box::pin(rx.forward_to_conn(&mut tx, 3));
+                let mut fwd = std::pin::pin!(rx.forward_to_conn(&mut tx, 3));
                 let pending = poll_once(&mut split).await;
                 let (split, fwd) = futures_util::future::join(split, fwd.as_mut()).await;
                 *FWD_BETWEEN.lock().unwrap() = Some((
@@ -1059,7 +1059,7 @@ impl AsyncEventHandler for FwdAfterDrop {
             let (mut tx, mut rx) = conn.split();
             {
                 let mut split = Box::pin(tx.send_backpressured(&data));
-                let mut fwd = Box::pin(rx.forward_to_conn(&mut tx, 3));
+                let mut fwd = std::pin::pin!(rx.forward_to_conn(&mut tx, 3));
                 assert!(poll_once(&mut split).await);
                 drop(split);
                 let r = fwd.as_mut().await;
