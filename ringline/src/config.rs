@@ -1049,8 +1049,9 @@ impl ConfigBuilder {
     /// On x86_64 Hermit with the `ringkern` feature, each worker calls
     /// Ringkern's `sys_sched_setaffinity`, which moves the thread to that
     /// core rather than setting a mask; a core the guest does not have is a
-    /// startup error. Without the feature, and on other Hermit targets, it
-    /// does nothing.
+    /// startup error. The worker's disk-I/O threads do not move with it. Off,
+    /// workers stay where the kernel placed them. Without the feature, and on
+    /// other Hermit targets, this setting does nothing.
     pub fn pin_to_core(mut self, enable: bool) -> Self {
         self.config.worker.pin_to_core = enable;
         self

@@ -3,7 +3,7 @@
 //!
 //! Its own test binary: a pin past what an affinity mask can name aborts the
 //! process (`pin_to_core`'s own check is a unit test in `worker.rs`).
-//! Linux only: pinning is a no-op elsewhere.
+//! Linux only: other targets have no affinity mask to check against.
 
 #![cfg(target_os = "linux")]
 #![allow(clippy::manual_async_fn)]

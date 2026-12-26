@@ -7,18 +7,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-### Changed
-
-- On x86_64 Hermit with the `ringkern` feature, `pin_to_core` now moves the
-  worker to its core with Ringkern's `sys_sched_setaffinity`; before it did
-  nothing there. An application that leaves `pin_to_core` at its default now
-  pins: worker 0 with `core_offset` 0 goes to CPU 0, which runs Ringkern's
-  network task, and `core_offset` + workers beyond the guest's vCPUs is a
-  startup error, as it already is on Linux. The build needs a Ringkern
-  kernel at or after `fd8746355ccffff587c078470efcb4e220a1e268`
-  (RINGKERN-226) to link. aarch64 and riscv64 are unchanged. No current
-  application is affected: each that starts workers sets `pin_to_core(false)`.
-
 ### Added
 
 - `ConfigBuilder::loop_diag(true)` logs on mio (the portable driver,
@@ -1004,6 +992,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- On x86_64 Hermit with the `ringkern` feature, `ConfigBuilder::pin_to_core`
+  moves each worker to its core with Ringkern's `sys_sched_setaffinity`.
+  Before, it did nothing there. An application that leaves `pin_to_core` at
+  its default now pins: worker 0 with `core_offset` 0 goes to CPU 0, which
+  runs Ringkern's network task, and `core_offset` + workers beyond the
+  guest's CPUs is a startup error. `pin_to_core(false)` keeps the kernel's
+  placement. Every such build, and every one with `ringkern-backend`, needs
+  a Ringkern kernel at or after commit
+  `fd8746355ccffff587c078470efcb4e220a1e268` to link, whatever `pin_to_core`
+  is set to. aarch64 and riscv64 are unchanged.
 - On mio (the portable driver, including the `ringline_uring_backend`
   build), `RecvHalf::forward_to_conn` resolves once the sends that carry its
   bytes to the sink have completed, and `ForwardError::forwarded` counts the
