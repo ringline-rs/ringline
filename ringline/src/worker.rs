@@ -2723,8 +2723,41 @@ fn pin_to_core(core: usize) -> Result<(), crate::error::Error> {
     Ok(())
 }
 
-/// Pin the current thread to a specific CPU core (no-op on non-Linux).
-#[cfg(not(target_os = "linux"))]
+/// Ringkern's thread-placement calls, which stock Hermit does not have: a
+/// build with the `ringkern` feature needs a Ringkern kernel at or after
+/// `fd8746355ccffff587c078470efcb4e220a1e268` to link.
+#[cfg(all(target_os = "hermit", target_arch = "x86_64", feature = "ringkern"))]
+mod ringkern_affinity {
+    unsafe extern "C" {
+        /// Moves the calling thread to a core of `mask` and returns once it
+        /// runs there. Returns 0 or a negative errno.
+        pub(super) fn sys_sched_setaffinity(pid: i32, cpusetsize: usize, mask: *const u8) -> i32;
+        /// The core the calling thread runs on.
+        #[allow(dead_code)]
+        pub(super) fn sys_sched_getcpu() -> i32;
+    }
+}
+
+/// Move the current thread to a specific CPU core with Ringkern's
+/// `sys_sched_setaffinity`. A core the guest does not have is an error
+/// (`EINVAL`), as is any other negative result.
+#[cfg(all(target_os = "hermit", target_arch = "x86_64", feature = "ringkern"))]
+fn pin_to_core(core: usize) -> Result<(), crate::error::Error> {
+    let mut mask = vec![0u8; core / 8 + 1];
+    mask[core / 8] = 1 << (core % 8);
+    let ret = unsafe { ringkern_affinity::sys_sched_setaffinity(0, mask.len(), mask.as_ptr()) };
+    if ret < 0 {
+        return Err(crate::error::Error::Io(io::Error::from_raw_os_error(-ret)));
+    }
+    Ok(())
+}
+
+/// Pin the current thread to a specific CPU core (no-op except on Linux and
+/// x86_64 Hermit with the `ringkern` feature).
+#[cfg(not(any(
+    target_os = "linux",
+    all(target_os = "hermit", target_arch = "x86_64", feature = "ringkern")
+)))]
 fn pin_to_core(_core: usize) -> Result<(), crate::error::Error> {
     // Thread pinning is not supported on this platform.
     Ok(())
