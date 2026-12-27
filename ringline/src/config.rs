@@ -1588,6 +1588,12 @@ impl ConfigBuilder {
     /// Applies on the io_uring driver and in a `--cfg ringline_uring_backend`
     /// build. On mio outside `ringline_uring_backend`, every guard is copied,
     /// so this has no effect.
+    ///
+    /// Once the kernel reports that it copied one of a connection's zero-copy
+    /// sends (`IORING_NOTIF_USAGE_ZC_COPIED`, as on loopback), that
+    /// connection's guarded sends are copied into a send-pool slot whatever
+    /// this threshold, when one slot can take them; `ringline/pool`
+    /// `send_zc_copied` counts such connections.
     pub fn send_zc_threshold(mut self, bytes: u32) -> Self {
         self.config.send_zc_threshold = bytes;
         self

@@ -932,6 +932,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   iteration; one dropped after a retry was submitted closes when the
   connect completes or times out, as a connect that needed no retry does.
 
+- io_uring (and the portable driver in a `ringline_uring_backend` build):
+  every zero-copy send asks the kernel to report whether it copied the data
+  (`IORING_SEND_ZC_REPORT_USAGE`). The kernel copies on loopback, and on a
+  device that cannot send from user pages, while the send still pins pages
+  and costs a notification. Once a connection's notification reports a copy,
+  that connection's guarded sends are copied into a send-pool slot as if
+  they were below `send_zc_threshold`, whatever the threshold. A send that
+  does not fit one slot, or finds the pool empty, still goes out zero-copy.
+  The connection's TLS ciphertext runs go out as copying `sendmsg`s too. The
+  new `ringline/pool` counter `send_zc_copied` counts connections that fell
+  back. On loopback, one worker sending guard sends with 16 in flight sent
+  5.2× the bytes per second at 4 KiB, 2.7× at 16 KiB and 1.7–1.8× at
+  64 KiB, with the worker saturated in both arms (6 interleaved rounds on
+  each of Linux 6.12 and 7.3; the two zero-copy arms of a round differed by
+  at most 6.4%; `experiments/zc-loopback-ab.toml`, #842). Sends across a
+  NIC were not measured.
+
 - On Linux, a TCP listener the runtime creates (`bind`, `bind_tls`, and
   merged accept mode's sockets) has `TCP_NODELAY` set once, before
   `listen(2)`, when `ConfigBuilder::tcp_nodelay` is on (the default), and
