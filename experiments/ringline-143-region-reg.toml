@@ -31,7 +31,7 @@ repo     = "https://github.com/ringline-rs/ringline"
 main_rev = "8ca5f79a5cdadebcefdeac4d3c2572e8664f8348"
 rounds   = "4"
 bench    = "region-reg-bench.rs"
-patch    = "ringline-143.patch"
+patch    = "ringline-143-v2.patch"
 
 [[jobs]]
 name = "sweep"
