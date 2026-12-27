@@ -4780,7 +4780,7 @@ fn batch_slots(
 ) -> io::Result<crate::driver_ops::BatchSlots> {
     let ctx = driver.make_ctx();
     if ctx.batch_zero_copy(conn_index) {
-        return ctx.batch_zero_copy_slots(parts);
+        return ctx.batch_zero_copy_slots(conn_index, parts);
     }
     crate::handler::bounded_send_slots(
         ctx.core.send_copy_pool,

@@ -3837,6 +3837,10 @@ impl Driver {
         self.send_queues[idx].close_pending = false;
         self.send_queues[idx].close_notify_deadline = None;
         self.send_queues[idx].writable_task = None;
+        #[cfg(uring_engine_only)]
+        {
+            self.send_queues[idx].zc_copied = false;
+        }
         if self.track_room_waits {
             let state = &mut self.send_queues[idx];
             state.room_waited = false;
@@ -4699,6 +4703,9 @@ impl Driver {
                 let is_unix = self.connections.get(conn_index).is_some_and(|c| {
                     matches!(c.peer_addr, Some(crate::connection::PeerAddr::Unix(_)))
                 }) || self.backend.is_unix(fd);
+                // A connection whose zero-copy sends the kernel copied sends
+                // its runs copying, as a Unix-domain one does (#842).
+                let no_zc = is_unix || self.send_queues[conn_index as usize].zc_copied;
                 let mut run_len = 0usize;
                 let mut run_total = 0usize;
                 for entry in queue.iter().take(MAX_IOVECS) {
@@ -4714,7 +4721,7 @@ impl Driver {
                     run_total += rem;
                     run_len += 1;
                 }
-                let zc_min = tls_zc_min(self.tls_send_zc_threshold, is_tls, is_unix, || {
+                let zc_min = tls_zc_min(self.tls_send_zc_threshold, is_tls, no_zc, || {
                     self.send_slab.zero_copy_over_cap(
                         conn_index,
                         generation,
@@ -5245,6 +5252,18 @@ impl Driver {
                 return None;
             };
             self.send_slots_free.push(slot);
+            // The kernel copied the send's data (#842): later sends on the
+            // connection, if it is still the same occupant, are copied by
+            // ringline instead.
+            if flags & crate::backend::completion_backend::F_ZC_COPIED != 0
+                && self.connections.generation(in_flight.conn_index) == in_flight.generation
+            {
+                let state = &mut self.send_queues[in_flight.conn_index as usize];
+                if !state.zc_copied {
+                    state.zc_copied = true;
+                    crate::metrics::POOL.increment(crate::metrics::pool::SEND_ZC_COPIED);
+                }
+            }
             if let Some(slab_idx) = in_flight.zc_slab {
                 self.send_slab.dec_pending_notifs(slab_idx);
                 if self.send_slab.should_release(slab_idx) {

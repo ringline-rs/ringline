@@ -1800,6 +1800,7 @@ impl Driver {
         state.sockopt_task = None;
         state.sockopt_req = None;
         state.sockopt_result = None;
+        state.zc_copied = false;
         if self.track_room_waits {
             state.room_waited = false;
             state.send_waited = false;
@@ -2587,6 +2588,18 @@ impl Driver {
         conn_is_unix(self.connections.get(conn_index))
     }
 
+    /// Record that the kernel copied a zero-copy send on `conn_index`
+    /// (`IORING_NOTIF_USAGE_ZC_COPIED`), whose generation the caller has
+    /// checked; counted once per connection in `ringline/pool`
+    /// `send_zc_copied` (#842).
+    pub(crate) fn note_zc_copied(&mut self, conn_index: u32) {
+        let state = &mut self.send_queues[conn_index as usize];
+        if !state.zc_copied {
+            state.zc_copied = true;
+            metrics::POOL.increment(metrics::pool::SEND_ZC_COPIED);
+        }
+    }
+
     /// [`submit_next_queued`](Self::submit_next_queued) without clearing the
     /// finished send's wait state, for `drain_send_retries`, which re-pushes
     /// a parked head and has no finished send.
@@ -2597,7 +2610,7 @@ impl Driver {
         let zc_min = tls_zc_min(
             self.tls_send_zc_threshold,
             self.tls_table.as_ref().is_some_and(|t| t.has(conn_index)),
-            self.conn_peer_is_unix(conn_index),
+            self.conn_peer_is_unix(conn_index) || self.send_queues[ci].zc_copied,
             || {
                 self.send_slab
                     .zero_copy_over_cap(conn_index, generation, self.zero_copy_hold_cap)
@@ -4295,19 +4308,21 @@ pub(crate) fn conn_is_unix(c: Option<&crate::connection::ConnectionState>) -> bo
 }
 
 /// The `zc_min` of a run on a connection (`RunParts::zc_min`): the TLS
-/// zero-copy threshold for a TLS connection that is not Unix-domain and is
-/// not at `zero_copy_hold_cap`, and 0 otherwise. A Unix socket refuses
-/// `SENDMSG_ZC` (#829). At the cap a run goes out as a copying `sendmsg`,
+/// zero-copy threshold for a TLS connection that is not Unix-domain, whose
+/// zero-copy sends the kernel has not copied (`ConnSendState::zc_copied`;
+/// `no_zc` carries both), and is not at `zero_copy_hold_cap`, and 0
+/// otherwise. A Unix socket refuses `SENDMSG_ZC` (#829), and a send the
+/// kernel copies costs a pin and a notification for nothing (#842). At the cap a run goes out as a copying `sendmsg`,
 /// whose entry is released at its CQE, since the ciphertext is already in
 /// the pool and nothing needs refusing. A run that passes this still goes
 /// out copying when the pool rule refuses it ([`zc_pool_allows`]).
 pub(crate) fn tls_zc_min(
     threshold: u32,
     is_tls: bool,
-    is_unix: bool,
+    no_zc: bool,
     over_cap: impl FnOnce() -> bool,
 ) -> u32 {
-    if threshold == 0 || !is_tls || is_unix || over_cap() {
+    if threshold == 0 || !is_tls || no_zc || over_cap() {
         0
     } else {
         threshold

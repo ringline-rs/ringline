@@ -125,8 +125,8 @@ use super::mio::{
     errno, get_int_opt, recv_datagram, send_datagram, set_u64_opt, socket_error, would_block,
 };
 use crate::backend::completion_backend::{
-    Caps, Completion, CompletionBackend, F_MORE, F_NOTIF, F_PROGRESS, F_WAITED, FdKind, Limits, Op,
-    Wake, encode_buffer_flag,
+    Caps, Completion, CompletionBackend, F_MORE, F_NOTIF, F_PROGRESS, F_WAITED, F_ZC_COPIED,
+    FdKind, Limits, Op, Wake, encode_buffer_flag,
 };
 use crate::backend::uring::abi::cqueue;
 use crate::backend::uring::engine::Engine;
@@ -319,6 +319,10 @@ struct SendState {
     /// The operation completion (with `F_MORE`) has been posted, and this
     /// entry now waits only for `notif_pending` to reach 0 to post `F_NOTIF`.
     op_done: bool,
+    /// A notification of this operation reported that the kernel copied the
+    /// data (`IORING_NOTIF_USAGE_ZC_COPIED`); its `F_NOTIF` completion
+    /// carries `F_ZC_COPIED` (#842).
+    zc_copied: bool,
 }
 
 /// The largest capacity, in slices, of a `SendState`'s `iov` or `cur` that
@@ -352,6 +356,7 @@ impl SendState {
             zc_in_flight: false,
             notif_pending: 0,
             op_done: false,
+            zc_copied: false,
         }
     }
 
@@ -381,6 +386,7 @@ impl SendState {
             zc_in_flight,
             notif_pending,
             op_done,
+            zc_copied,
         } = self;
         iov.clear();
         *vectored = false;
@@ -404,6 +410,7 @@ impl SendState {
         *zc_in_flight = false;
         *notif_pending = 0;
         *op_done = false;
+        *zc_copied = false;
     }
 }
 
@@ -1801,8 +1808,10 @@ impl UringBackend {
             Kind::Send(st) => {
                 if cqueue::notif(flags) {
                     st.notif_pending -= 1;
+                    st.zc_copied |= cqueue::zc_copied(res);
                     if st.notif_pending == 0 && st.op_done {
-                        self.finish(index, 0, F_NOTIF);
+                        let copied = if st.zc_copied { F_ZC_COPIED } else { 0 };
+                        self.finish(index, 0, F_NOTIF | copied);
                     }
                     return;
                 }

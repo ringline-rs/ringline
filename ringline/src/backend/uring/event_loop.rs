@@ -3746,6 +3746,11 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         }
 
         if cqueue::notif(flags) {
+            // The kernel copied this send's data (#842): later sends on the
+            // connection are copied by ringline instead.
+            if cqueue::zc_copied(result) {
+                self.driver.note_zc_copied(conn_index);
+            }
             self.driver.send_slab.dec_pending_notifs(slab_idx);
             if self.driver.send_slab.should_release(slab_idx) {
                 for pool_slot in self.driver.send_slab.release(slab_idx) {

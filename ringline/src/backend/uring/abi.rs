@@ -37,7 +37,26 @@ pub(crate) mod cqueue {
     pub(crate) fn sock_nonempty(flags: u32) -> bool {
         flags & F_SOCK_NONEMPTY != 0
     }
+
+    /// `IORING_NOTIF_USAGE_ZC_COPIED`: set in the `res` of a zero-copy
+    /// send's notification, for a send submitted with
+    /// [`SEND_ZC_REPORT_USAGE`](super::SEND_ZC_REPORT_USAGE), when the kernel
+    /// copied the data instead of sending from the pinned pages (on
+    /// loopback, for example; #842).
+    const NOTIF_USAGE_ZC_COPIED: u32 = 1 << 31;
+
+    /// Whether a notification's `result` reports that the kernel copied the
+    /// send's data. Meaningful only on a notification (`notif(flags)`).
+    pub(crate) fn zc_copied(result: i32) -> bool {
+        result as u32 & NOTIF_USAGE_ZC_COPIED != 0
+    }
 }
+
+/// `IORING_SEND_ZC_REPORT_USAGE` (Linux 6.2), in the `ioprio` of a
+/// `SEND_ZC` or `SENDMSG_ZC`: the notification's `res` reports, with
+/// `IORING_NOTIF_USAGE_ZC_COPIED`, whether the kernel copied the data.
+/// The engine sets it on every zero-copy send.
+pub(crate) const SEND_ZC_REPORT_USAGE: u16 = 1 << 3;
 
 /// `struct io_uring_recvmsg_out`, at the start of each buffer a multishot
 /// `recvmsg` fills.
@@ -167,6 +186,19 @@ mod tests {
                 "{f:#x}"
             );
         }
+    }
+
+    /// The zero-copy usage report's flag and result bit match the kernel
+    /// headers' values as the `io_uring` crate carries them.
+    #[test]
+    fn zc_usage_report_matches_io_uring_crate() {
+        // The crate keeps its `sys` module private; these are its values of
+        // `IORING_SEND_ZC_REPORT_USAGE` and `IORING_NOTIF_USAGE_ZC_COPIED`.
+        assert_eq!(super::SEND_ZC_REPORT_USAGE, 8);
+        assert!(cqueue::zc_copied(i32::MIN));
+        assert!(cqueue::zc_copied(0x8000_0000_u32 as i32));
+        assert!(!cqueue::zc_copied(0));
+        assert!(!cqueue::zc_copied(0x7fff_ffff));
     }
 
     const NAME_FIELD: usize = 16;

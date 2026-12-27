@@ -309,6 +309,16 @@ pub(crate) struct ConnSendState {
     /// only while the driver's `track_room_waits` is set.
     #[cfg(not(has_io_uring))]
     pub waited_entries: usize,
+    /// A zero-copy send's notification on this connection reported that the
+    /// kernel copied the data (`IORING_NOTIF_USAGE_ZC_COPIED`; on loopback,
+    /// for example). From then on the connection's guard sends are copied
+    /// into send-pool slots as below `send_zc_threshold`, and its TLS runs
+    /// go out as copying `sendmsg`s, since a zero-copy send that the kernel
+    /// copies still pins pages and costs a notification (#842). Set only on
+    /// io_uring and in a `ringline_uring_backend` build; cleared when the
+    /// slot is reused.
+    #[cfg(any(has_io_uring, uring_engine_only))]
+    pub zc_copied: bool,
 }
 
 /// What ended a `writable` future's wait on io_uring.
@@ -416,6 +426,8 @@ impl ConnSendState {
             send_waited: false,
             #[cfg(not(has_io_uring))]
             waited_entries: 0,
+            #[cfg(any(has_io_uring, uring_engine_only))]
+            zc_copied: false,
         }
     }
 
@@ -1061,7 +1073,7 @@ impl<'b, 'a> SendBuilder<'b, 'a> {
         // included — into one pool slot and submit a plain Send. Guards drop
         // immediately (data is copied out before return). Falls through to the ZC
         // path when the pool is exhausted or the gather doesn't fit a slot.
-        let threshold = self.ctx.send_zc_threshold;
+        let threshold = self.ctx.guard_zc_threshold(self.conn.index);
         if threshold > 0 && self.total_len < threshold && self.submit_small_gather()? {
             return Ok(());
         }
@@ -1082,7 +1094,7 @@ impl<'b, 'a> SendBuilder<'b, 'a> {
         // SAFETY: read-only probe; see the `tls_table` field's contract.
         let tls = !self.ctx.core.tls_table.is_null()
             && unsafe { (*self.ctx.core.tls_table).has(self.conn.index) };
-        let threshold = self.ctx.send_zc_threshold;
+        let threshold = self.ctx.guard_zc_threshold(self.conn.index);
         tls || self.copy_count > 0 || (threshold > 0 && self.total_len < threshold)
     }
 
