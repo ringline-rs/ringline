@@ -98,16 +98,31 @@ pub(crate) fn anon_huge_kib_in(smaps: &str, start: usize, len: usize) -> u64 {
 ///
 /// The anchors are what make a line that has not changed mean the mapping
 /// has not: a mapping can be unmapped and a new one mapped with the same
-/// line, but not one that holds registered memory, which the caller keeps
-/// mapped while it is registered. So [`clear`](Self::clear) runs whenever a
-/// region is unregistered.
+/// line, but not one that holds registered memory. The caller keeps that
+/// memory mapped until it unregisters the region or the runtime has fully
+/// shut down (`Runtime::register_region`'s contract), so an anchor is sound
+/// only until one of the two happens: [`clear`](Self::clear) runs whenever a
+/// region is unregistered, and each runtime has its own cache
+/// (`RegionRegistrar::smaps`), which ends with it.
 ///
-/// A change since the copy was read that maps does not show is not seen.
-/// Such a change can make the copy wrongly show a range in base pages only
-/// by `madvise(MADV_HUGEPAGE)` over the whole of a mapping advised
-/// `MADV_NOHUGEPAGE` that leaves it unmerged with its neighbours, or by a
-/// huge page put into such a mapping (`MADV_COLLAPSE`, where the kernel
-/// allows it there). Otherwise a stale copy can only show a range not in
+/// A change since the copy was read that maps does not show is not seen,
+/// and huge page advice is such a change. A range the copy shows in base
+/// pages can since have been put in huge pages, or have lost its
+/// `MADV_NOHUGEPAGE`, while maps still shows its mapping line for line as
+/// the copy does, when since the read:
+///
+/// - `madvise(MADV_HUGEPAGE)` covered the whole of the mapping and did not
+///   merge it with a neighbour;
+/// - `MADV_HUGEPAGE` was applied to part of the mapping, that part touched
+///   (faulting huge pages in), and `MADV_NOHUGEPAGE` applied again: the
+///   mapping is split and merged back with the same line, now holding huge
+///   pages;
+/// - `MADV_COLLAPSE` put huge pages into the mapping, where the kernel allows
+///   it there.
+///
+/// That is, `MADV_HUGEPAGE`, `MADV_NOHUGEPAGE` or `MADV_COLLAPSE` applied to
+/// any part of the mapping since the read, including the part not yet
+/// registered. Other staleness found so far can only show a range not in
 /// base pages that now is, which uses the probe's other result.
 #[derive(Default)]
 pub(crate) struct Cache {

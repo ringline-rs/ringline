@@ -20,7 +20,8 @@
 #
 # Arms: m51200f1 m51200f0 b51200f1 b51200f0 (m: main, b: branch), and the
 # unadvised controls mu12288f1 bu12288f1. Order rotates each round; {rounds}
-# rounds.
+# rounds. The final step fails the job unless all 6 x {rounds} runs ran
+# (no SKIP for memory) and every one exited 0.
 #
 #   systemslab submit experiments/ringline-143-region-reg.toml --context <ctx>
 name = "ringline register_region smaps cache (RINGLINE-143)"
@@ -129,6 +130,12 @@ exit 0
 type = "shell"
 command = '''
 grep -q "SWEEP DONE" sweep.log || { echo "sweep did not finish"; exit 1; }
-grep -c "^RUN .* rc=0" sweep.log
-! grep -q "BUILD FAILED\|NO SUDO\|PATCH MISSING" sweep.log
+! grep -q "BUILD FAILED\|NO SUDO\|PATCH MISSING\|BENCH SOURCE MISSING" sweep.log || { echo "setup failed"; exit 1; }
+# Every one of the 6 arms x {rounds} rounds must have run and exited 0.
+want=$((6 * {rounds}))
+ok=$(grep -c "^RUN .* rc=0 " sweep.log)
+skipped=$(grep -c "^SKIP " sweep.log)
+failed=$(grep "^RUN " sweep.log | grep -vc " rc=0 ")
+echo "runs ok=$ok want=$want skipped=$skipped failed=$failed"
+[ "$skipped" -eq 0 ] && [ "$failed" -eq 0 ] && [ "$ok" -eq "$want" ]
 '''

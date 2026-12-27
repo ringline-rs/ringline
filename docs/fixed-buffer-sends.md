@@ -160,8 +160,21 @@ folios is set to `always`
 `inherit` with the top-level `enabled` at `always`): memory touched before
 it was advised may hold such folios, and smaps does not show them. On a
 kernel built without transparent huge pages, where `MADV_NOHUGEPAGE` fails
-with `EINVAL`, `nh` is not required. The read of smaps takes longer the more
-memory the process has mapped; its cost has not been measured.
+with `EINVAL`, `nh` is not required. The kernel builds smaps by walking the
+page tables of every mapping, so a read takes longer the more memory the
+process has mapped: about 13.5 ms per GiB, measured with one 50 GiB mapping
+on Linux 7.1 (RINGLINE-141, SystemsLab experiment
+01a2b848-0a7d-7124-5b1a-264daa8020ae), where registering it as 50 regions of
+1 GiB took 31.5 s when each registration read smaps. `register_region` now
+keeps the read: a region whose mappings each hold a region registered with
+the same runtime since its last `unregister_region`, and that
+`/proc/self/maps` shows unchanged since the read, is decided from the kept
+copy, so a mapping registered in pieces is read once. Such a region does not
+see `MADV_HUGEPAGE`, `MADV_NOHUGEPAGE` or `MADV_COLLAPSE` applied to any part
+of its mapping since the read, unless maps shows the mapping changed, so
+advise and touch a mapping before registering the first region in it. A
+layout that registers many separate mappings still reads smaps in full for
+each mapping's first region.
 `Runtime::region_fixed_buffer_sends(id)` gives the result
 that applies to a region; `Runtime::fixed_buffer_sends()` gives the result
 for regions not in base pages only.

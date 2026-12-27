@@ -108,10 +108,10 @@ impl DriverLaunch for Driver {
             return registrar.register(region);
         }
         let results = super::fixed_send::probe_once();
-        region.base_pages = super::fixed_send::in_base_pages(&region);
+        region.base_pages = super::fixed_send::in_base_pages(registrar.smaps(), &region);
         let (start, len, base_pages) = (region.ptr() as usize, region.len(), region.base_pages);
         let id = registrar.register(region)?;
-        super::fixed_send::registered(start, len);
+        super::fixed_send::registered(registrar.smaps(), start, len);
         super::fixed_send::log_region(id, len, base_pages, &results.for_region(base_pages));
         Ok(id)
     }
@@ -143,7 +143,7 @@ impl DriverLaunch for Driver {
     ) -> io::Result<()> {
         // Before the slot is released, so a region registered after this
         // call returns is checked against a new read of smaps.
-        super::fixed_send::unregistered();
+        super::fixed_send::unregistered(registrar.smaps());
         registrar.unregister(id)
     }
 }

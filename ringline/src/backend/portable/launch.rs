@@ -143,10 +143,11 @@ impl DriverLaunch for Driver {
             return registrar.register(region);
         }
         let results = crate::backend::uring::fixed_send::probe_once();
-        region.base_pages = crate::backend::uring::fixed_send::in_base_pages(&region);
+        region.base_pages =
+            crate::backend::uring::fixed_send::in_base_pages(registrar.smaps(), &region);
         let (start, len, base_pages) = (region.ptr() as usize, region.len(), region.base_pages);
         let id = registrar.register(region)?;
-        crate::backend::uring::fixed_send::registered(start, len);
+        crate::backend::uring::fixed_send::registered(registrar.smaps(), start, len);
         crate::backend::uring::fixed_send::log_region(
             id,
             len,
@@ -230,7 +231,7 @@ impl DriverLaunch for Driver {
         // Before the slot is released, so a region registered after this
         // call returns is checked against a new read of smaps.
         #[cfg(uring_engine_only)]
-        crate::backend::uring::fixed_send::unregistered();
+        crate::backend::uring::fixed_send::unregistered(registrar.smaps());
         registrar.unregister(id)
     }
 

@@ -232,26 +232,22 @@ pub(crate) fn probe_once() -> Results {
         .clone()
 }
 
-/// The copy of `/proc/self/smaps` that [`in_base_pages`] decides regions
-/// from, and the regions registered through `Runtime::register_region` since
-/// the last unregistration ([`registered`], [`unregistered`]).
-static SMAPS: Mutex<smaps::Cache> = Mutex::new(smaps::Cache::new());
-
 /// Whether `region` is in base pages only, by `/proc/self/smaps`
 /// (`smaps::base_pages_in`); `false` when smaps cannot be read.
 ///
-/// A region whose mappings each hold a region registered since the last
+/// `cache` is the runtime's (`RegionRegistrar::smaps`). A region whose
+/// mappings each hold a region registered with the runtime since its last
 /// unregistration, and that `/proc/self/maps` shows as they were at the last
 /// read, is decided from that read's copy, so registering a large mapping in
 /// pieces reads smaps once and not once per piece (RINGLINE-143). What a
 /// copy cannot show is in [`smaps::Cache`]. The caller reports a successful
 /// registration with [`registered`].
-pub(crate) fn in_base_pages(region: &MemoryRegion) -> bool {
+pub(crate) fn in_base_pages(cache: &Mutex<smaps::Cache>, region: &MemoryRegion) -> bool {
     let (start, len) = (region.ptr() as usize, region.len());
-    // Read before smaps would be, so a change between the two reads shows
-    // as a difference at the next call.
+    // Outside the lock; it is compared with the header lines of the kept
+    // copy to tell whether the copy still lists the region's mappings.
     let maps = std::fs::read_to_string("/proc/self/maps").ok();
-    let mut cache = SMAPS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
     cache
         .smaps_for(maps.as_deref(), start, len, || {
             std::fs::read_to_string("/proc/self/smaps").ok()
@@ -276,8 +272,8 @@ pub(crate) fn in_base_pages_by(smaps: &str, region: &MemoryRegion) -> bool {
 
 /// `start..start + len` was registered: the mappings that hold it can be
 /// decided from the kept copy of smaps ([`in_base_pages`]).
-pub(crate) fn registered(start: usize, len: usize) {
-    SMAPS
+pub(crate) fn registered(cache: &Mutex<smaps::Cache>, start: usize, len: usize) {
+    cache
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .anchor(start, len);
@@ -285,8 +281,8 @@ pub(crate) fn registered(start: usize, len: usize) {
 
 /// A region is being unregistered, so the memory of one registered earlier
 /// may later be unmapped and mapped again: the next check reads smaps.
-pub(crate) fn unregistered() {
-    SMAPS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+pub(crate) fn unregistered(cache: &Mutex<smaps::Cache>) {
+    cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
 /// Whether a region of each kind (not in base pages, in base pages) has been

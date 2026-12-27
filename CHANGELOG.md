@@ -951,11 +951,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   0.91 s with the setting off. The read is now kept, and a region is decided
   from it when each mapping that holds the region already holds a region
   registered since the last `unregister_region` and `/proc/self/maps` shows
-  the mapping unchanged. Whether each region is in base pages comes out as
-  before, except that a whole mapping's `MADV_HUGEPAGE`/`MADV_NOHUGEPAGE`
-  advice changed, or huge pages collapsed into it, after part of it was
-  registered is not seen. The fixed-buffer send probe reads smaps once instead
-  of twice.
+  the mapping unchanged. Each runtime keeps its own read. Whether each region
+  is in base pages comes out as before, except that a region decided from an
+  earlier read does not see `MADV_HUGEPAGE`, `MADV_NOHUGEPAGE` or
+  `MADV_COLLAPSE` applied to any part of its mapping since that read unless
+  `/proc/self/maps` shows the mapping changed: advise and touch a mapping
+  before registering the first region in it. A layout that registers many
+  separate mappings still reads smaps in full for each mapping's first
+  region. The fixed-buffer send probe reads smaps once instead of twice.
 
 - io_uring (and the portable driver in a `ringline_uring_backend` build):
   every zero-copy send asks the kernel to report whether it sent from the

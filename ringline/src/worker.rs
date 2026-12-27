@@ -357,10 +357,14 @@ impl Runtime {
     /// mappings each hold a region registered since the last
     /// [`unregister_region`](Self::unregister_region), and that
     /// `/proc/self/maps` shows unchanged since the last read, is decided from
-    /// that read, so a mapping registered in pieces is read once. Changing a
-    /// whole mapping's `MADV_HUGEPAGE`/`MADV_NOHUGEPAGE` advice, or
-    /// collapsing huge pages into it, after part of it was registered, is
-    /// then not seen.
+    /// that read, so a mapping registered in pieces is read once. Each
+    /// runtime keeps its own read. A layout that registers many separate
+    /// mappings still reads smaps in full for the first region in each
+    /// mapping. A region decided from an earlier read does not see
+    /// `MADV_HUGEPAGE`, `MADV_NOHUGEPAGE` or `MADV_COLLAPSE` applied to any
+    /// part of its mapping since that read, unless `/proc/self/maps` shows
+    /// the mapping changed. Advise and touch a mapping before registering the
+    /// first region in it.
     ///
     /// # Errors
     ///
