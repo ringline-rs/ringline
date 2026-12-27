@@ -1,0 +1,104 @@
+# Loopback cost of zero-copy guard sends against the copy path (#842).
+#
+# experiments/zc-loopback-bench.rs (uploaded as an artifact) sends SIZE-byte
+# guard sends over one loopback TCP connection from one ringline worker to a
+# std thread that discards them, WINDOW sends outstanding, for SECS seconds.
+# `zc` keeps the default send_zc_threshold, so each send is SENDMSG_ZC;
+# `copy` sets the threshold to u32::MAX, so each send is gathered into a
+# send-pool slot and sent with SEND: what a copy fallback on
+# IORING_NOTIF_USAGE_ZC_COPIED would do. Same pool, same window, one variable.
+#
+# Each round runs zc, copy and zc again (zc2), rotating the order; zc against
+# zc2 is the A-vs-A floor. Before timing, a traced 1 s run per mode counts
+# the io_uring opcodes, so a zc arm that did not submit SENDMSG_ZC (or a copy
+# arm that did) shows here. The probe step sends with a raw SEND_ZC carrying
+# IORING_SEND_ZC_REPORT_USAGE on loopback and prints whether the notification
+# reported the copy.
+#
+# Statistic: worker-thread CPU per KiB sent and Gbit/s, per round, copy
+# relative to the round's mean of zc and zc2.
+# Prediction: on loopback copy costs less worker CPU per KiB than zc by more
+# than zc and zc2 differ, at 16 KiB and 64 KiB. Refuted if copy and zc differ
+# by no more than zc and zc2 do, or if copy costs more.
+#
+#   CTX=$(systemslab context new --name "ringline zc loopback fallback (#842)" --output-format short)
+#   systemslab artifact upload experiments/zc-loopback-bench.rs --context "$CTX"
+#   systemslab submit experiments/zc-loopback-ab.toml --context "$CTX" -p bench_artifact=<id>
+name = "ringline zc loopback A/B ({image}, window {window})"
+
+[params]
+ref            = "8ca5f79a"
+repo           = "https://github.com/ringline-rs/ringline"
+image          = "debian-13-6.12"
+bench_artifact = "set-me"
+sizes          = "4096 16384 65536"
+window         = "16"
+secs           = "5"
+rounds         = "6"
+
+[[jobs]]
+name = "bench"
+tags = ["validation"]
+
+[[jobs.steps]]
+uses = "anvil-vm"
+
+[jobs.steps.with]
+shape = "z4.c"
+image = "{image}"
+slots = 1
+memory_gib = 8
+ports = 0
+gpu = false
+boot_timeout = 600
+payload_timeout = 3600
+upload = true
+inputs = [
+  { artifact = "{bench_artifact}", name = "zc_loopback_bench.rs", dest = "/home/anvil" },
+]
+artifacts = ["/home/anvil/bench.log"]
+payload = '''
+set -uo pipefail
+cd /home/anvil
+{
+  cat /etc/anvil-instance.json 2>/dev/null; echo
+  uname -srm; rustc --version; nproc
+  sudo -n true || { echo "NO SUDO"; exit 1; }
+  git clone -q {repo} src && git -C src checkout -q {ref} && cd src && git log --oneline -1
+  cp /home/anvil/zc_loopback_bench.rs ringline/examples/zc_loopback_bench.rs
+  ulimit -Sn 65536
+  ulimit -l unlimited 2>/dev/null || sudo prlimit --pid $$ --memlock=unlimited:unlimited
+  echo "memlock=$(ulimit -l)"
+  cargo build --locked --release -q -p ringline --example zc_loopback_bench || { echo "BUILD FAILED"; exit 1; }
+  B=/home/anvil/src/target/release/examples/zc_loopback_bench
+  cd /home/anvil
+
+  for s in {sizes}; do
+    $B probe $s; echo "PROBE_RC size=$s rc=$?"
+  done
+
+  T=/sys/kernel/tracing
+  for mode in zc copy; do
+    sudo sh -c "echo 0 > $T/tracing_on; echo > $T/trace; echo 1 > $T/events/io_uring/io_uring_submit_req/enable; echo 1 > $T/tracing_on"
+    $B bench $mode 16384 1 {window} > /dev/null; rc=$?
+    sudo sh -c "echo 0 > $T/tracing_on"
+    echo "OPCODES $mode rc=$rc $(sudo grep -o 'opcode [A-Z_]*' $T/trace | sort | uniq -c | tr '\n' ' ')"
+  done
+  sudo sh -c "echo 0 > $T/events/enable"
+
+  arms="zc copy zc2"
+  for r in $(seq 1 {rounds}); do
+    for s in {sizes}; do
+      for a in $arms; do
+        mode=$a; [ "$a" = zc2 ] && mode=zc
+        line=$($B bench $mode $s {secs} {window}); rc=$?
+        echo "ROUND $r arm=$a rc=$rc $line"
+      done
+    done
+    arms="$(echo $arms | awk '{print $2, $3, $1}')"
+  done
+  echo ALLDONE
+} 2>&1 | tee bench.log
+grep -q '^ALLDONE' bench.log || exit 1
+! grep -qE 'rc=[1-9]|BUILD FAILED|NO SUDO' bench.log
+'''
