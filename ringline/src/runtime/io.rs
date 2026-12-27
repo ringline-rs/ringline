@@ -2314,7 +2314,8 @@ impl RecvHalf {
     /// [`send_zc_threshold`](crate::ConfigBuilder::send_zc_threshold) bytes
     /// is detached from the source's accumulator and sent zero-copy under a
     /// guard, as on io_uring (on a Unix-domain sink, with a plain `sendmsg`);
-    /// a smaller chunk, or one for a sink at
+    /// a smaller chunk, or one for a sink whose zero-copy sends the kernel
+    /// reported copying, at
     /// [`zero_copy_hold_cap`](crate::ConfigBuilder::zero_copy_hold_cap) or
     /// with the send slab full, is copied into the queued send.
     /// The source stops reading once it holds the hold cap of entries awaiting
@@ -3128,7 +3129,11 @@ impl SendHalf {
     /// when the connection holds
     /// [`zero_copy_hold_cap`](crate::ConfigBuilder::zero_copy_hold_cap)
     /// entries while the slab is over half used; `NotConnected` as for
-    /// [`send`](Self::send). Any batch, guard-only and zero-copy ones
+    /// [`send`](Self::send). A batch that takes a pool slot — copy parts,
+    /// TLS, or guards gathered below the threshold — is refused with `Other`
+    /// while a bounded send waits for send-pool slots on this connection;
+    /// guards alone at or above the threshold go out zero-copy ahead of that
+    /// wait. Any batch, guard-only and zero-copy ones
     /// included, is refused with `Other` while a bounded send on this
     /// connection is between two of its pieces (see "Large messages" on
     /// [`send_backpressured`](Self::send_backpressured)). A TLS batch is gathered,
@@ -3139,8 +3144,10 @@ impl SendHalf {
     }
 
     /// Whether a guarded send on this connection that would take a send slab
-    /// entry (at or above `send_zc_threshold`, or below it when no pool slot
-    /// can take the gather) would be refused now at
+    /// entry (at or above the connection's guard threshold —
+    /// `send_zc_threshold`, raised past every size once the kernel reported
+    /// copying one of the connection's zero-copy sends — or below it when no
+    /// pool slot can take the gather) would be refused now at
     /// [`zero_copy_hold_cap`](crate::ConfigBuilder::zero_copy_hold_cap): the
     /// connection holds that many send slab entries and the worker's slab is
     /// over half used. A caller that cannot get its parts back from a refusal

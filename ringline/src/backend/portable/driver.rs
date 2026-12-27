@@ -4214,7 +4214,8 @@ impl Driver {
     ///
     /// On `UringBackend` a chunk of at least `send_zc_threshold` bytes goes
     /// out zero-copy, under a guard that holds `chunk` until the kernel
-    /// releases it, unless the sink holds `zero_copy_hold_cap` send slab
+    /// releases it, unless the sink's zero-copy sends were reported copied
+    /// (`zc_copied`), the sink holds `zero_copy_hold_cap` send slab
     /// entries with the slab over half used, or the send cannot be submitted
     /// (the slab has no free entry).
     /// Every other chunk is copied into the queued send.
@@ -4277,11 +4278,14 @@ impl Driver {
         chunk: &bytes::Bytes,
         id: SendId,
     ) -> bool {
-        // Below the threshold `SendBuilder` would gather the chunk into a
-        // pool slot ahead of bounded sends waiting for one; the queued copy
-        // takes no slot.
+        // Below the threshold, and on a connection whose zero-copy sends
+        // the kernel reported copying, `SendBuilder` would gather the chunk
+        // into a pool slot ahead of bounded sends waiting for one; the
+        // queued copy takes no slot.
         let threshold = self.send_zc_threshold;
-        if threshold > 0 && (chunk.len() as u64) < u64::from(threshold) {
+        if self.send_queues[sink as usize].zc_copied
+            || (threshold > 0 && (chunk.len() as u64) < u64::from(threshold))
+        {
             return false;
         }
         let token = crate::handler::ConnId::new(sink, sink_generation);

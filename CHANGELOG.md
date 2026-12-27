@@ -946,9 +946,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   a copy, and is not counted. The new `ringline/pool` counter
   `send_zc_copied` counts connections that fell back. On loopback, one worker
   sending guard sends with 16 in flight sent 5.1–5.2× the bytes per second
-  at 4 KiB and 2.7× at 16 KiB with the default pool, and 1.7–1.8× at 64 KiB
-  with 64 KiB send-pool slots (`send_pool(256, 65536)`; at the default
-  16448-byte slot a 64 KiB send does not fit and stays zero-copy). The
+  at 4 KiB, 2.7× at 16 KiB and 1.7–1.8× at 64 KiB, all with
+  `send_pool(256, 65536)` (at the default 16448-byte slot a 64 KiB send
+  does not fit and stays zero-copy). The
   worker was saturated in both arms (6 interleaved rounds on each of Linux
   6.12 and 7.3; the two zero-copy arms of a round differed by at most 6.4%;
   `experiments/zc-loopback-ab.toml`, #842). Sends across a NIC were not

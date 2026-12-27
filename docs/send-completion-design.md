@@ -128,8 +128,9 @@ pages. On loopback the kernel copies: the probe in
 and 64 KiB on Linux 6.12 and 7.3. Such a send pays for the pin, a
 notification CQE and a slab entry held until it, and for the kernel's copy.
 On a saturated worker, copying into a pool slot and sending with `SEND` moved
-2.7–5.2× the bytes per second at 4 and 16 KiB, and 1.7–1.8× at 64 KiB with
-64 KiB pool slots (`experiments/zc-loopback-ab.toml`, #842).
+2.7–5.2× the bytes per second at 4 and 16 KiB and 1.7–1.8× at 64 KiB, all
+measured with 64 KiB pool slots, `send_pool(256, 65536)`
+(`experiments/zc-loopback-ab.toml`, #842).
 
 A submission that sent nothing also reports the bit: on Linux 6.12 a
 `SEND_ZC` with `MSG_DONTWAIT` on a full loopback socket completed with

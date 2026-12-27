@@ -1511,9 +1511,12 @@ impl ConfigBuilder {
     /// refused at this cap and is bounded by `forward_hold_cap` instead. A
     /// [`forward_to_conn`](crate::RecvHalf::forward_to_conn) whose sink is at
     /// the cap copies its chunk: into the send pool on io_uring, and into the
-    /// queued send in a `--cfg ringline_uring_backend` build. A batch below
-    /// `send_zc_threshold` that is copied into one pool slot takes no entry
-    /// and is not refused.
+    /// queued send in a `--cfg ringline_uring_backend` build. A batch counted
+    /// below the connection's guard threshold (`send_zc_threshold`, or any
+    /// guarded batch once the kernel reported copying one of the connection's
+    /// zero-copy sends) that is copied into one pool slot takes no entry and
+    /// is not refused at this cap: such sends are bounded by the send pool,
+    /// not the slab.
     ///
     /// The cap applies only over half used, so one connection can take half
     /// the slab and each later one `cap` entries: as few as `1 +
@@ -1597,6 +1600,13 @@ impl ConfigBuilder {
     /// this threshold, when one slot can take them, for the rest of the
     /// connection; `ringline/pool` `send_zc_copied` counts such connections.
     /// There is no setting that keeps zero-copy on such a connection.
+    ///
+    /// Sends copied this way take send-pool slots, which
+    /// [`zero_copy_hold_cap`](Self::zero_copy_hold_cap) does not bound: size
+    /// [`send_pool`](Self::send_pool) for them. And while a bounded send
+    /// waits for pool capacity on such a connection, a batch of guards that
+    /// one slot could take is refused with `Other`, where an unflagged
+    /// connection sends it zero-copy ahead of the wait.
     pub fn send_zc_threshold(mut self, bytes: u32) -> Self {
         self.config.send_zc_threshold = bytes;
         self
