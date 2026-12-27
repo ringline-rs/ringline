@@ -668,9 +668,7 @@ pub(crate) struct ConnectRetry {
 /// its slot's entry is gone, belongs to another generation, or has another
 /// `next_at`; each item stands for one scheduled push, so the heap holds at
 /// most one live item per entry and the stale ones are gone by the time they
-/// would have come due. RINGLINE-38 measured the scans this replaced at
-/// 2.2 ms per round of 4,096 `EAGAIN` completions and 33 ms per round of
-/// 16,384, more than the 10 ms between a connect's retries.
+/// would have come due.
 #[derive(Debug)]
 pub(crate) struct ConnectRetries {
     slots: Vec<Option<ConnectRetry>>,

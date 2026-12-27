@@ -925,10 +925,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   Unix listener backlog, or a push the ring refused) no longer cost the
   worker time in proportion to their number. Each `EAGAIN`, each wait and
   each loop iteration used to scan all of them: with 4,096 such connects on
-  one worker, a round of their retries took about 2–3 ms of CPU, and with
-  16,384 more than the 10 ms between retries. A connect whose
-  `ConnectFuture` was dropped while it waited now closes at its next retry,
-  at most 10 ms later, instead of on the next loop iteration.
+  one worker, a round of their `EAGAIN` completions took about 2–3 ms of
+  CPU, and with 16,384 more than the 10 ms between retries. A connect whose
+  `ConnectFuture` is dropped while it waits for its next push now closes
+  when that push is due, at most 10 ms later, instead of on the next loop
+  iteration; one dropped after a retry was submitted closes when the
+  connect completes or times out, as a connect that needed no retry does.
 
 - On Linux, a TCP listener the runtime creates (`bind`, `bind_tls`, and
   merged accept mode's sockets) has `TCP_NODELAY` set once, before

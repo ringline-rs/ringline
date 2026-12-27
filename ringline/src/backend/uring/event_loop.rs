@@ -4128,11 +4128,13 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// closed connect, a fired timeout). One whose deadline has passed is
     /// not pushed: `check_connect_deadlines` removes it and resolves the
     /// connect `TimedOut` in the same iteration. A due entry whose
-    /// `ConnectFuture` was dropped closes its connection, as the completion
-    /// handler does for an orphaned connect, since no completion is coming;
-    /// so an abandoned connect closes at its next retry, at most
-    /// `PUSH_RETRY_BACKOFF_MAX` later. A push the ring refuses again waits
-    /// twice as long for the next retry.
+    /// `ConnectFuture` was dropped closes its connection, since no
+    /// completion is coming: an abandoned connect waiting for its next push
+    /// closes when that push comes due, at most `PUSH_RETRY_BACKOFF_MAX`
+    /// later. One whose retried Connect is in the kernel closes when the
+    /// Connect completes or its deadline passes, as a connect that was
+    /// never refused does. A push the ring refuses again waits twice as
+    /// long for the next retry.
     pub(crate) fn retry_connects(&mut self, now: std::time::Instant) {
         let mut expired_entries = Vec::new();
         while let Some(entry) = self.driver.connect_retries.pop_due(now) {
@@ -15331,6 +15333,67 @@ mod tests {
         assert!(
             conn.is_none_or(|c| c.close_requested()),
             "an abandoned retrying connect is closed"
+        );
+    }
+
+    /// A connect abandoned after its retry was pushed has a Connect in the
+    /// kernel, so `retry_connects` leaves it alone; the completion closes
+    /// it, as it does for a connect that was never refused.
+    #[test]
+    fn an_abandoned_connect_whose_retry_was_pushed_closes_at_completion() {
+        let mut el = make_test_loop();
+        let (conn_index, generation) = connecting_slot(&mut el);
+        make_unix_connect(&mut el, conn_index, "/tmp/ringline-l18.sock");
+        arm_connect_deadline(&mut el, conn_index, std::time::Duration::from_secs(60));
+        let ud = UserData::encode(OpTag::Connect, conn_index, generation);
+        el.test_dispatch_cqe(ud.raw(), -libc::EAGAIN, 0);
+        let due = el.driver.connect_retries.only().next_at.expect("scheduled");
+        el.retry_connects(due);
+        assert!(
+            el.driver.connect_retries.only().next_at.is_none(),
+            "the retry was pushed"
+        );
+        // The future is dropped while the Connect is in the kernel: no due
+        // heap item exists, so later passes do not close the connection.
+        el.executor.connect_waiters[conn_index as usize] = false;
+        el.retry_connects(due + std::time::Duration::from_secs(1));
+        assert_eq!(el.driver.connect_retries.len(), 1);
+        let conn = el.driver.connections.get(conn_index).expect("slot live");
+        assert!(
+            !conn.close_requested(),
+            "closed while its Connect is in the kernel"
+        );
+        // The Connect completes: the orphaned connect closes and its retry
+        // entry goes with it.
+        el.test_dispatch_cqe(ud.raw(), 0, 0);
+        assert!(el.driver.connect_retries.is_empty());
+        let conn = el.driver.connections.get(conn_index);
+        assert!(
+            conn.is_none_or(|c| c.close_requested()),
+            "an orphaned connect closes at its completion"
+        );
+    }
+
+    /// A retried connect that completes with an error not retried (here
+    /// `ECONNREFUSED`) drops its retry entry with the result.
+    #[test]
+    fn a_connect_error_removes_the_retry_entry() {
+        let mut el = make_test_loop();
+        let (conn_index, generation) = connecting_slot(&mut el);
+        make_unix_connect(&mut el, conn_index, "/tmp/ringline-l19.sock");
+        arm_connect_deadline(&mut el, conn_index, std::time::Duration::from_secs(60));
+        let ud = UserData::encode(OpTag::Connect, conn_index, generation);
+        el.test_dispatch_cqe(ud.raw(), -libc::EAGAIN, 0);
+        let due = el.driver.connect_retries.only().next_at.expect("scheduled");
+        el.retry_connects(due);
+        el.test_dispatch_cqe(ud.raw(), -libc::ECONNREFUSED, 0);
+        assert_eq!(
+            connect_error_kind(&el, conn_index),
+            Some(io::ErrorKind::ConnectionRefused)
+        );
+        assert!(
+            el.driver.connect_retries.is_empty(),
+            "the entry outlived its connect's result"
         );
     }
 
