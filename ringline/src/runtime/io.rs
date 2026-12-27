@@ -2279,8 +2279,11 @@ impl RecvHalf {
     /// source's decrypted plaintext lands there too. The forward takes the
     /// bytes the accumulator holds, up to what is left of `len`, and sends
     /// them on the sink through the sink's send queue under a guard: zero-copy
-    /// at or above `send_zc_threshold`, copied into a pool slot below it. While
-    /// the sink holds
+    /// at or above `send_zc_threshold`, copied into a pool slot below it. On a
+    /// sink whose zero-copy sends the kernel has reported copying (see
+    /// [`ConfigBuilder::send_zc_threshold`](crate::ConfigBuilder::send_zc_threshold)),
+    /// a chunk that fits one pool slot is treated as below the threshold.
+    /// While the sink holds
     /// [`zero_copy_hold_cap`](crate::ConfigBuilder::zero_copy_hold_cap) send
     /// slab entries and the slab is over half used, the chunk is copied into
     /// the send pool instead: the forward resolves `Other` when the pool has
@@ -3116,7 +3119,10 @@ impl SendHalf {
     /// together total less than `send_zc_threshold` is gathered, guards
     /// included, into one pool slot and sent as a plain send when a slot is
     /// free and the gather fits it; otherwise, and at or above the
-    /// threshold, it goes out zero-copy through the send slab. `Other` when
+    /// threshold, it goes out zero-copy through the send slab. Once the
+    /// kernel has reported copying one of the connection's zero-copy sends,
+    /// every batch with guards counts as below the threshold (see
+    /// [`ConfigBuilder::send_zc_threshold`](crate::ConfigBuilder::send_zc_threshold)). `Other` when
     /// the pool, or for a zero-copy batch the send slab, has no free entry, or
     /// when the connection holds
     /// [`zero_copy_hold_cap`](crate::ConfigBuilder::zero_copy_hold_cap)
@@ -3526,7 +3532,9 @@ impl SendHalf {
     /// and, when the accumulator is detached, `Other` if the zero-copy send
     /// slab is full. On a plaintext connection on io_uring, or on mio in a
     /// `ringline_uring_backend` build, a forward that
-    /// detaches the accumulator, at or above `send_zc_threshold`, takes no
+    /// detaches the accumulator, at or above `send_zc_threshold` (or wider
+    /// than one pool slot, once the kernel has reported copying one of the
+    /// connection's zero-copy sends), takes no
     /// send-pool slot and is not refused while a bounded send waits, but is
     /// refused with `Other` while a bounded send on this connection is
     /// between two of its pieces (see "Large messages" on

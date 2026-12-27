@@ -4,6 +4,7 @@
 //! Usage:
 //!   zc_loopback_bench bench MODE SIZE SECS WINDOW
 //!   zc_loopback_bench probe SIZE
+//!   zc_loopback_bench probe-eagain
 //!
 //! `bench`: one ringline worker accepts one loopback connection from a std
 //! thread that reads and discards everything, then sends SIZE-byte guard
@@ -223,6 +224,55 @@ fn probe(size: usize) {
     s.read_exact(&mut rb).unwrap();
 }
 
+/// `probe-eagain`: fills a loopback connection's send buffer (the peer does
+/// not read), then submits a `SEND_ZC` with `MSG_DONTWAIT` and
+/// `IORING_SEND_ZC_REPORT_USAGE`, once with the report and once without, and
+/// prints both completions of each: whether a submission that sent nothing
+/// (`-EAGAIN`) reports `IORING_NOTIF_USAGE_ZC_COPIED`.
+fn probe_eagain() {
+    use io_uring::{IoUring, opcode, types};
+    use std::os::fd::AsRawFd;
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+    let (_peer, _) = l.accept().unwrap();
+    c.set_nonblocking(true).unwrap();
+    let fill = vec![1u8; 1 << 16];
+    let mut filled = 0usize;
+    loop {
+        match (&c).write(&fill) {
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(e) => panic!("fill: {e}"),
+        }
+    }
+    let buf: Vec<u8> = vec![7; 4096];
+    let mut ring = IoUring::new(8).unwrap();
+    for (ud, zc_flags) in [(1u64, REPORT_USAGE), (2, 0)] {
+        let sqe = opcode::SendZc::new(types::Fd(c.as_raw_fd()), buf.as_ptr(), 4096)
+            .flags(libc::MSG_DONTWAIT)
+            .zc_flags(zc_flags)
+            .build()
+            .user_data(ud);
+        unsafe { ring.submission().push(&sqe).unwrap() };
+        let mut done = false;
+        while !done {
+            ring.submit_and_wait(1).unwrap();
+            for cqe in ring.completion() {
+                let notif = io_uring::cqueue::notif(cqe.flags());
+                let more = io_uring::cqueue::more(cqe.flags());
+                println!(
+                    "PROBE_EAGAIN report={} filled={filled} notif={notif} res={} ({:#x}) more={more} copied={}",
+                    zc_flags != 0,
+                    cqe.result(),
+                    cqe.result(),
+                    notif && (cqe.result() as u32) & ZC_COPIED != 0,
+                );
+                done |= notif || !more;
+            }
+        }
+    }
+}
+
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     match a[1].as_str() {
@@ -233,6 +283,7 @@ fn main() {
             a[5].parse().unwrap(),
         ),
         "probe" => probe(a[2].parse().unwrap()),
+        "probe-eagain" => probe_eagain(),
         m => panic!("unknown command {m}"),
     }
 }

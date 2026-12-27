@@ -1583,7 +1583,9 @@ impl ConfigBuilder {
         self
     }
 
-    /// Set the zero-copy guard send threshold in bytes (0 = always zero-copy).
+    /// Set the zero-copy guard send threshold in bytes (0 = zero-copy at
+    /// every size, until the kernel reports a copy on the connection; see
+    /// below).
     ///
     /// Applies on the io_uring driver and in a `--cfg ringline_uring_backend`
     /// build. On mio outside `ringline_uring_backend`, every guard is copied,
@@ -1592,8 +1594,9 @@ impl ConfigBuilder {
     /// Once the kernel reports that it copied one of a connection's zero-copy
     /// sends (`IORING_NOTIF_USAGE_ZC_COPIED`, as on loopback), that
     /// connection's guarded sends are copied into a send-pool slot whatever
-    /// this threshold, when one slot can take them; `ringline/pool`
-    /// `send_zc_copied` counts such connections.
+    /// this threshold, when one slot can take them, for the rest of the
+    /// connection; `ringline/pool` `send_zc_copied` counts such connections.
+    /// There is no setting that keeps zero-copy on such a connection.
     pub fn send_zc_threshold(mut self, bytes: u32) -> Self {
         self.config.send_zc_threshold = bytes;
         self

@@ -2804,11 +2804,19 @@ impl<'b, 'a> SendBuilder<'b, 'a> {
         self.submit_with_guards()
     }
 
+    /// Whether [`submit`](Self::submit) would take a send-pool slot: on a TLS
+    /// connection, for copy parts, or for a batch below the connection's
+    /// guard threshold (`guard_zc_threshold`) that fits one slot, which is
+    /// gathered into it. Any other batch of guards only takes a send slab
+    /// entry and no slot.
     fn takes_pool_slot(&self) -> bool {
         let tls = !self.ctx.core.tls_table.is_null()
             && unsafe { (*self.ctx.core.tls_table).has(self.conn.index) };
         let threshold = self.ctx.guard_zc_threshold(self.conn.index);
-        tls || self.copy_count > 0 || (threshold > 0 && self.total_len < threshold)
+        tls || self.copy_count > 0
+            || (threshold > 0
+                && self.total_len < threshold
+                && self.total_len <= self.ctx.core.send_copy_pool.slot_size())
     }
 
     fn submit_tls(mut self) -> io::Result<()> {

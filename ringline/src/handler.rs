@@ -309,9 +309,10 @@ pub(crate) struct ConnSendState {
     /// only while the driver's `track_room_waits` is set.
     #[cfg(not(has_io_uring))]
     pub waited_entries: usize,
-    /// A zero-copy send's notification on this connection reported that the
-    /// kernel copied the data (`IORING_NOTIF_USAGE_ZC_COPIED`; on loopback,
-    /// for example). From then on the connection's guard sends are copied
+    /// A zero-copy send on this connection that sent bytes got a
+    /// notification reporting `IORING_NOTIF_USAGE_ZC_COPIED` (every loopback
+    /// send does). A submission that sent nothing reports it too and does
+    /// not count. From then on the connection's guard sends are copied
     /// into send-pool slots as below `send_zc_threshold`, and its TLS runs
     /// go out as copying `sendmsg`s, since a zero-copy send that the kernel
     /// copies still pins pages and costs a notification (#842). Set only on
@@ -1087,15 +1088,19 @@ impl<'b, 'a> SendBuilder<'b, 'a> {
     }
 
     /// Whether [`submit`](Self::submit) would take a send-pool slot: on a TLS
-    /// connection, for copy parts, or for a batch below `send_zc_threshold`,
-    /// which is gathered into one slot. A batch of guards only, at or above
-    /// the threshold, takes a send slab entry and no slot.
+    /// connection, for copy parts, or for a batch below the connection's
+    /// guard threshold (`guard_zc_threshold`) that fits one slot, which is
+    /// gathered into it. Any other batch of guards only takes a send slab
+    /// entry and no slot.
     fn takes_pool_slot(&self) -> bool {
         // SAFETY: read-only probe; see the `tls_table` field's contract.
         let tls = !self.ctx.core.tls_table.is_null()
             && unsafe { (*self.ctx.core.tls_table).has(self.conn.index) };
         let threshold = self.ctx.guard_zc_threshold(self.conn.index);
-        tls || self.copy_count > 0 || (threshold > 0 && self.total_len < threshold)
+        tls || self.copy_count > 0
+            || (threshold > 0
+                && self.total_len < threshold
+                && self.total_len <= self.ctx.core.send_copy_pool.slot_size())
     }
 
     /// TLS fallback: gather all data into a contiguous buffer, encrypt, copy-send.

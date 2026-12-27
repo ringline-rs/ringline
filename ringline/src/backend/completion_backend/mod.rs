@@ -666,7 +666,7 @@ pub(crate) const F_PROGRESS: u32 = 1 << 4;
 )]
 pub(crate) const F_BUFFER: u32 = 1 << 5;
 /// With [`F_NOTIF`]: the kernel copied the data of at least one of the
-/// operation's zero-copy sends instead of sending from its buffers
+/// operation's zero-copy submissions that sent bytes
 /// (`IORING_NOTIF_USAGE_ZC_COPIED`, as on loopback). Set only by
 /// `UringBackend` (#842).
 #[cfg_attr(

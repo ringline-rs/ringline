@@ -3747,8 +3747,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
 
         if cqueue::notif(flags) {
             // The kernel copied this send's data (#842): later sends on the
-            // connection are copied by ringline instead.
-            if cqueue::zc_copied(result) {
+            // connection are copied by ringline instead. A submission that
+            // sent nothing also reports a copy; its main CQE recorded it.
+            if cqueue::zc_copied(result) && !self.driver.send_slab.take_unsent_notif(slab_idx) {
                 self.driver.note_zc_copied(conn_index);
             }
             self.driver.send_slab.dec_pending_notifs(slab_idx);
@@ -3769,6 +3770,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         // would leak the entry.
         if cqueue::more(flags) {
             self.driver.send_slab.inc_pending_notifs(slab_idx);
+            if result <= 0 {
+                self.driver.send_slab.note_unsent_notif(slab_idx);
+            }
         }
 
         // EAGAIN/EWOULDBLOCK: socket buffer full. Keep the entry (and its
@@ -10394,6 +10398,42 @@ mod tests {
             el.driver.send_slab.should_release(slab_idx) || !el.driver.send_slab.in_use(slab_idx),
             "slab entry leaked after ZC send error"
         );
+    }
+
+    /// A notification reporting `IORING_NOTIF_USAGE_ZC_COPIED` after a main
+    /// CQE that sent bytes marks the connection `zc_copied` and counts it
+    /// once (#842).
+    #[test]
+    fn a_copied_report_after_a_send_marks_the_connection() {
+        use crate::metrics::{POOL, pool};
+        use metriken::CounterGroupMetric;
+        let mut el = make_test_loop();
+        let conn_index = accept_connection(&mut el);
+        let slab_idx = alloc_zc_entry(&mut el, conn_index);
+        let ud = UserData::encode(OpTag::SendMsgZc, conn_index, slab_idx as u32);
+        let before = POOL.counter_value(pool::SEND_ZC_COPIED).unwrap_or(0);
+        // IORING_CQE_F_MORE, then IORING_CQE_F_NOTIF with the copied bit.
+        el.test_dispatch_cqe(ud.raw(), 100, 2);
+        el.test_dispatch_cqe(ud.raw(), i32::MIN, 8);
+        assert!(el.driver.send_queues[conn_index as usize].zc_copied);
+        assert!(!el.driver.send_slab.in_use(slab_idx), "entry released");
+        assert!(POOL.counter_value(pool::SEND_ZC_COPIED).unwrap_or(0) > before);
+    }
+
+    /// A zero-copy send that sent nothing (`-EAGAIN` with
+    /// `IORING_CQE_F_MORE`) gets a notification reporting
+    /// `IORING_NOTIF_USAGE_ZC_COPIED` (`probe-eagain` in
+    /// `experiments/zc-loopback-bench.rs`, #842). That report is not a copy
+    /// and leaves the connection on zero-copy.
+    #[test]
+    fn a_copied_report_after_a_send_that_sent_nothing_is_ignored() {
+        let mut el = make_test_loop();
+        let conn_index = accept_connection(&mut el);
+        let slab_idx = alloc_zc_entry(&mut el, conn_index);
+        let ud = UserData::encode(OpTag::SendMsgZc, conn_index, slab_idx as u32);
+        el.test_dispatch_cqe(ud.raw(), -libc::EAGAIN, 2);
+        el.test_dispatch_cqe(ud.raw(), i32::MIN, 8);
+        assert!(!el.driver.send_queues[conn_index as usize].zc_copied);
     }
 
     /// Allocate a one-iovec ZC send entry for `conn_index`.

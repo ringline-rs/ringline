@@ -313,8 +313,8 @@ pub struct ForwardFuture<'a> {
 ///
 /// Each step takes the bytes the accumulator holds, up to what is left of
 /// `len`, and sends them on the sink through its send queue under a guard:
-/// zero-copy at or above `send_zc_threshold`, copied into a pool slot below
-/// it. One send is in flight at a time. While it is, the source receives
+/// zero-copy at or above the sink's guard threshold (`guard_zc_threshold`),
+/// copied into a pool slot below it. One send is in flight at a time. While it is, the source receives
 /// into an empty accumulator, so at most one more chunk is buffered and the
 /// source's TCP window closes when the sink falls behind.
 struct DirectForward {
@@ -631,8 +631,9 @@ impl DriverIo for Driver {
                 // send that copied and dropped the guard, it is what
                 // keeps `data` allocated while the caller's closure runs.
                 let keep = frozen.clone();
-                // `guard()` honours `send_zc_threshold`, so a forward below
-                // it still folds into a copy exactly as before. The id
+                // `guard()` honours the connection's guard threshold
+                // (`guard_zc_threshold`), so a forward below it folds into a
+                // copy. The id
                 // settles when the guarded (or folded) send completes.
                 let id = executor.register_send(conn_index);
                 let result = send_ctx(driver, executor, conn_index)

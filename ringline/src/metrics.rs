@@ -477,10 +477,10 @@ pub mod pool {
     /// slot. A sustained count means the pool was full at the close drain;
     /// `ConfigBuilder::send_pool` sets its size.
     pub const CLOSE_NOTIFY_DROPPED: usize = 6;
-    /// A connection's zero-copy send was copied by the kernel anyway: its
-    /// notification carried `IORING_NOTIF_USAGE_ZC_COPIED`, as on loopback
-    /// or through a device that cannot send from user pages. Counted once
-    /// per connection; from then on the connection's guard sends and TLS
+    /// A connection's zero-copy send was copied by the kernel anyway: the
+    /// notification of a send that sent bytes carried
+    /// `IORING_NOTIF_USAGE_ZC_COPIED`, as every loopback send does. Counted
+    /// once per connection; from then on the connection's guard sends and TLS
     /// runs are copied into send-pool slots and sent without zero-copy
     /// (#842). Counted on io_uring, the portable driver on io_uring
     /// (`ringline_uring_backend`) included.
