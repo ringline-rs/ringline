@@ -11,8 +11,7 @@
 //! A GET returns a [`segcache::ValueRef`] that borrows segment memory. The
 //! ringline handler sends values of at least `zc_threshold` bytes from that
 //! memory through a [`SendGuard`](ringline::SendGuard), one send per request,
-//! and gathers smaller values into one copy send per batch of requests. The
-//! tokio connection loop copies every value into its write buffer.
+//! and gathers smaller values into one copy send per batch of requests.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -203,43 +202,6 @@ async fn serve(conn: Connection) {
             break;
         }
         if n == 0 {
-            break;
-        }
-    }
-}
-
-/// The tokio connection loop: read, look up one value per `value_size` bytes
-/// received, and write the gathered values. A partial request stays buffered
-/// until the rest arrives.
-pub async fn serve_tokio(mut stream: tokio::net::TcpStream) {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let s = store();
-    let unit = s.value_size;
-    let mut keys = Keys::new(NEXT_SEED.fetch_add(1, Relaxed));
-    // Same read quantum as the echo arm.
-    let mut buf = vec![0u8; unit.next_power_of_two().max(4096).max(2 * unit)];
-    let mut held = 0usize;
-    let mut out: Vec<u8> = Vec::with_capacity(buf.len());
-    loop {
-        let n = match stream.read(&mut buf[held..]).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => n,
-        };
-        let avail = held + n;
-        let frames = avail / unit;
-        out.clear();
-        for _ in 0..frames {
-            let key = keys.next(s.keys);
-            match s.cache.get_value_ref(&key.to_le_bytes()) {
-                Some(value) => out.extend_from_slice(value.as_slice()),
-                None => {
-                    MISSES.fetch_add(1, Relaxed);
-                }
-            }
-        }
-        held = avail - frames * unit;
-        buf.copy_within(frames * unit..avail, 0);
-        if !out.is_empty() && stream.write_all(&out).await.is_err() {
             break;
         }
     }

@@ -181,8 +181,9 @@ What the numbers say about the counting above:
 
 **Caveat:** this is two different codebases, not a controlled backend A/B — it
 corroborates the counting but doesn't isolate io_uring-vs-epoll. The
-controlled experiment exists in-tree: `ringline-benchmarks` has a `force-mio`
-feature so the same client code can run on either backend on one machine.
+controlled experiment exists in-tree: `ringline-bench` and
+`ringline-benchmarks` have a `force-mio` feature so the same code can run on
+either backend on one machine.
 
 ## Copies per request
 

@@ -78,8 +78,7 @@ pub struct BenchResult {
     pub latency: LatencyStats,
     pub cpu_ns: u64,
     /// Connections whose task did not start or that failed to connect
-    /// (including a failed TLS handshake). Counted by the ringline client; 0
-    /// from the tokio client.
+    /// (including a failed TLS handshake).
     pub connect_failures: u64,
 }
 

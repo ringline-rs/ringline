@@ -485,7 +485,7 @@ set** [P-8], and the kernel community treats it as legacy.)
 | Rig | NIC | Driver | `TLS_HW`? |
 |---|---|---|---|
 | **hv01** (`z2.baremetal`, the kTLS-capable host) | Intel X710 ×3, Aquantia AQC 10G, Intel i350, Intel VFs | `i40e`, `atlantic`, `igb`, `iavf` | **No** — every interface reports `tls-hw-tx-offload: off [fixed]`, `tls-hw-rx-offload: off [fixed]`, `tls-hw-record: off [fixed]` |
-| **hv02** (`z1.baremetal`) | X710 (same fabric, per `experiments/tcp-fanin-audit-ab.toml:14-18`) | `i40e` | **No**, by inference: the i40e driver is not among the four that implement device offload in v6.12 (P-7; from reading kernel source before the owner's 2026-12-07 rule; not verified by measurement). *Not probed — not measured on the host* |
+| **hv02** (`z1.baremetal`) | X710 (same fabric: the rack's X710 LAG between hv01 and hv02, BENCHMARKS.md's rig) | `i40e` | **No**, by inference: the i40e driver is not among the four that implement device offload in v6.12 (P-7; from reading kernel source before the owner's 2026-12-07 rule; not verified by measurement). *Not probed — not measured on the host* |
 | **AWS** (`z1.g.small`, `z2.g.medium`, and the Graviton4 c8gn rigs) | ENA | `ena` | **No**, by inference: the ena driver is not among the four that implement device offload in v6.12 (P-7; from reading kernel source before the owner's 2026-12-07 rule; not verified by measurement). *Not probed — not measured on the host* |
 
 `[fixed]` in `ethtool -k` output means the driver does not implement the

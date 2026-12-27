@@ -63,32 +63,6 @@ pub struct LatencyStats {
     pub count: u64,
 }
 
-#[derive(Clone, Serialize)]
-pub struct BenchResult {
-    pub ops_per_sec: f64,
-    pub latency: LatencyStats,
-    pub cpu_ns: u64,
-}
-
-/// Read process CPU time (user + system) from /proc/self/stat.
-pub fn process_cpu_time_ns() -> u64 {
-    let stat = match std::fs::read_to_string("/proc/self/stat") {
-        Ok(s) => s,
-        Err(_) => return 0,
-    };
-    let fields: Vec<&str> = stat.split_whitespace().collect();
-    if fields.len() < 15 {
-        return 0;
-    }
-    let utime: u64 = fields[13].parse().unwrap_or(0);
-    let stime: u64 = fields[14].parse().unwrap_or(0);
-    let ticks_per_sec = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as u64;
-    if ticks_per_sec == 0 {
-        return 0;
-    }
-    (utime + stime) * 1_000_000_000 / ticks_per_sec
-}
-
 pub fn format_size(bytes: usize) -> String {
     if bytes >= 1024 {
         format!("{}KB", bytes / 1024)

@@ -320,9 +320,10 @@ for a real workload. Option A's measurements below show whether it does.
   and large values, on io_uring and mio.
 - Option B only: fire/recv throughput and client CPU per request at batch 1 and
   16, on io_uring and mio, before and after the restructure, not split. The
-  unsplit path should not change. `ringline-benchmarks` does not call `fire_*`
-  (its redis and memcache cases use `get`), so this needs a fire/recv case
-  added there, or a cachecannon run pinned to each ringline revision.
+  unsplit path should not change. The redis and memcache benchmark clients
+  (now in the bakeoff repository) use `get`, not `fire_*`, so this needs a
+  fire/recv case added there, or a cachecannon run pinned to each ringline
+  revision.
 
 ## Tests
 

@@ -206,7 +206,8 @@ are indistinguishable in the data. Each pass must be checked for saturation
 numbers are read as a result.
 
 **6. Reference lines** — mio, tokio multi-thread, tokio per-core at each message
-size, at their own defaults. These do not vary with ringline's ring geometry; they
+size, at their own defaults (the tokio reference arms now run from the bakeoff
+repository, not from `bench-server`). These do not vary with ringline's ring geometry; they
 are there to answer the actual product question: *does io_uring win out of the box
 across the board?* Without them a new default could win the sweep and still lose
 to tokio.

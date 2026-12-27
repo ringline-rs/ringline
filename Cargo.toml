@@ -32,16 +32,8 @@ repository = "https://github.com/ringline-rs/ringline"
 
 [workspace.dependencies]
 # Internal crates
-ringline = { path = "ringline", version = "0.7.0-alpha.324" }
+ringline = { path = "ringline", version = "0.7.0-alpha.325" }
 ringline-tls-config = { path = "ringline-tls-config", version = "0.1.0" }
-ringline-quic = { path = "ringline-quic" }
-ringline-http = { path = "ringline-http" }
-ringline-h2 = { path = "ringline-h2" }
-ringline-h3 = { path = "ringline-h3" }
-ringline-redis = { path = "ringline-redis" }
-ringline-memcache = { path = "ringline-memcache" }
-ringline-grpc = { path = "ringline-grpc" }
-ringline-ping = { path = "ringline-ping" }
 resp-proto = "0.0.2"
 memcache-proto = "0.0.6"
 ping-proto = "0.0.2"
@@ -99,17 +91,16 @@ ringline-quic-proto = { version = "0.1.0", default-features = false }
 # minor version, or a raise on a maintenance branch, is done by hand.
 # 0.1.2 is based on rustls 0.23.46.
 ringline-tls = { version = "0.1.2", default-features = false }
-# Upstream quinn-proto and rustls are used only by tests and the unpublished
-# benchmark crates: the tests check ringline against them, and
-# ringline-bench's connect-bench client, ringline-benchmarks' tokio
-# comparison clients and its HTTP/2 benchmark server use them. Their floors
-# keep those builds off vulnerable versions.
+# Upstream quinn-proto and rustls are used only by tests and one unpublished
+# benchmark tool: the tests check ringline against them, and ringline-bench's
+# connect-bench client uses rustls. Their floors keep those builds off
+# vulnerable versions.
 quinn-proto = { version = "0.11.19", default-features = false, features = ["rustls-aws-lc-rs"] }
 rustls = { version = "0.23.46", default-features = false }
 slab = "0.4"
 rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "pem"] }
 rustls-pki-types = "1"
-# webpki-roots >= 1.0.10 (dev-dependencies and benchmarks only):
+# webpki-roots >= 1.0.10 (dev-dependencies only):
 #   RUSTSEC-2026-0381    bundles emSign ECC Root CA - G3, which allows paths
 #                        through distrusted emSign intermediates (0.26.x has
 #                        no fixed release)

@@ -1,11 +1,11 @@
 //! Standalone echo client for distributed benchmarking.
 //!
 //! Drives load against a server, measures latency and throughput,
-//! and outputs JSON results to stdout. The `--runtime` flag selects the
-//! load-generator runtime (ringline or tokio), mirroring `bench-server`.
+//! and outputs JSON results to stdout. `--runtime` takes only `ringline`:
+//! the tokio load generator moved to the bakeoff repository with the rest of
+//! the runtime comparison.
 //!
 //! Usage:
-//!   bench-client --runtime tokio    --addr 10.0.1.5:7878 --clients 100  --msg-size 64   --duration 10
 //!   bench-client --runtime ringline --addr 10.0.1.5:7878 --clients 1000 --msg-size 4096 --duration 30 --warmup 5
 
 use std::time::Duration;
@@ -18,7 +18,6 @@ use ringline_bench::client::{OpenLoop, run_bench};
 #[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 enum Runtime {
     Ringline,
-    Tokio,
 }
 
 #[derive(Parser)]
@@ -51,8 +50,8 @@ struct Args {
     #[arg(long, default_value_t = 3)]
     warmup: u64,
 
-    /// Number of load-generation worker threads (applies to both runtimes;
-    /// connections are distributed across them). 0 = physical core count.
+    /// Number of load-generation worker threads (connections are distributed
+    /// across them). 0 = physical core count.
     #[arg(long, default_value_t = 0)]
     threads: usize,
 
@@ -81,24 +80,23 @@ struct Args {
     #[arg(long, default_value_t = 64)]
     max_inflight: usize,
 
-    /// Connections assigned to each ringline worker before moving to the next.
+    /// Connections assigned to each worker before moving to the next.
     /// 1 = classic round-robin. Higher values pack connections onto fewer workers
     /// at low connection counts, keeping per-worker CQE density high enough for
     /// io_uring batching to pay off. Has no effect once connections exceed
-    /// chunk_size * threads. (ringline client only)
+    /// chunk_size * threads.
     #[arg(long, default_value_t = 1)]
     conn_chunk_size: usize,
 
     /// Connect with TLS (offers 1.3 and 1.2; bench-server negotiates 1.3) on
     /// the aws-lc-rs provider, accepting any server certificate
-    /// (`bench-server --tls` generates a self-signed one). (ringline client
-    /// only)
+    /// (`bench-server --tls` generates a self-signed one).
     #[arg(long, default_value_t = false)]
     tls: bool,
 
-    /// The ringline client's TLS handshake timeout in seconds (at most 60);
-    /// unset keeps ringline's default of 10. A connect whose handshake has
-    /// not completed by then fails. (ringline client only)
+    /// The TLS handshake timeout in seconds (at most 60); unset keeps
+    /// ringline's default of 10. A connect whose handshake has not completed
+    /// by then fails.
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..=60))]
     tls_handshake_timeout: Option<u64>,
 }
@@ -146,13 +144,7 @@ fn main() {
 
     let runtime_name = match args.runtime {
         Runtime::Ringline => "ringline",
-        Runtime::Tokio => "tokio",
     };
-
-    if args.tls && args.runtime != Runtime::Ringline {
-        eprintln!("error: --tls requires --runtime ringline");
-        std::process::exit(2);
-    }
     if args.open && args.rate == 0 {
         eprintln!("error: --open requires --rate > 0");
         std::process::exit(2);
@@ -190,7 +182,6 @@ fn main() {
         args.depth,
         Duration::from_secs(args.warmup),
         Duration::from_secs(args.duration),
-        args.runtime == Runtime::Ringline,
         threads,
         open,
         args.conn_chunk_size,

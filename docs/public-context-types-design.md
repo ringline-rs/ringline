@@ -253,7 +253,7 @@ against a different socket table.
   exits, as it does today when `on_udp_bind` returns `None`.
 
 One call site needs `split`: the fast path in
-`ringline-benchmarks/src/protocols/udp.rs`, which sends from inside the
+`ringline-benchmarks/src/protocols/udp_remote.rs`, which sends from inside the
 `with_datagram` closure, the zero-allocation path. The QUIC and HTTP/3 loops pass
 each datagram to `quinn-proto` and send after the receive future has finished, so
 the borrows do not overlap there.

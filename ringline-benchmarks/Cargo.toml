@@ -18,53 +18,7 @@ force-mio = ["ringline/force-mio"]
 
 [dependencies]
 ringline = { workspace = true }
-ringline-quic = { workspace = true }
-ringline-http = { workspace = true }
-ringline-h2 = { workspace = true }
-ringline-h3 = { workspace = true }
-ringline-redis = { workspace = true }
-ringline-memcache = { workspace = true }
-ringline-grpc = { workspace = true }
-ringline-ping = { workspace = true }
-tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "macros", "sync", "time"] }
-# Reference HTTP client for the HTTP/1.1 and HTTP/2 benches — used
-# so the "ringline vs tokio" cell measures `ringline_http::HttpClient`
-# against a realistic tokio HTTP client (request builder + structured
-# response parsing) rather than a hand-rolled fastest-possible byte
-# loop. rustls lets reqwest trust the bench's self-signed cert via
-# `add_root_certificate` without pulling in native-tls. The `-no-provider`
-# form keeps reqwest from enabling rustls's ring provider; `main` installs
-# aws-lc-rs as the process default, which reqwest then uses.
-reqwest = { version = "0.12", default-features = false, features = ["http2", "rustls-tls-webpki-roots-no-provider"] }
-# HTTP/2 needs a real h2 server. The bench server is hyper +
-# tokio-rustls + a self-signed cert generated at startup — same
-# pattern as `ringline-h2/tests/round_trip.rs`.
-hyper = { version = "1", features = ["server", "http2"] }
-hyper-util = { version = "0.1", features = ["tokio", "server"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
-http-body-util = "0.1"
-quinn-proto = { workspace = true }
-# The QUIC bench's tokio reference client is built on `quinn` — the
-# tokio-friendly wrapper around `quinn-proto`. ringline-benchmarks
-# only needs the runtime side; rustls comes from the workspace.
-quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
-# The aws-lc-rs crypto provider is what tokio-rustls's `aws_lc_rs`
-# feature selects; matching it here keeps aws-lc-rs the only provider
-# compiled in, so `ServerConfig::builder()` finds it.
-rustls = { workspace = true, features = ["aws_lc_rs", "std", "tls12"] }
-rcgen = { workspace = true }
-rustls-pki-types = { workspace = true }
-webpki-roots = { workspace = true }
-bytes = { workspace = true }
-clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+clap = { version = "4", features = ["derive"] }
 libc = { workspace = true }
-crossbeam-channel = "0.5"
-# Tokio HTTP/3 reference for the H3 bench — `h3` is the protocol
-# layer, `h3-quinn` plugs it into `quinn`. Same shape as the QUIC
-# bench's tokio cell: quinn for the transport, h3 stacked on top
-# for HTTP/3 framing.
-h3 = "0.0.8"
-h3-quinn = "0.0.10"
-http = "1"
