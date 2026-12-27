@@ -9,7 +9,7 @@ use ringline_bench::{client, output, servers, stats};
 #[derive(Parser)]
 #[command(
     name = "ringline-bench",
-    about = "Echo server benchmark: ringline vs tokio (2x2 matrix)"
+    about = "In-process loopback echo benchmark (ringline client x ringline server)"
 )]
 struct Args {
     /// Test duration per configuration (seconds)
@@ -39,32 +39,18 @@ struct Args {
     /// Run a single quick config (4 clients, 64B)
     #[arg(long)]
     quick: bool,
-
-    /// Skip tokio server
-    #[arg(long)]
-    ringline_only: bool,
-
-    /// Skip ringline server (e.g. on non-Linux)
-    #[arg(long)]
-    tokio_only: bool,
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_server_bench(
     addr: &str,
     num_clients: usize,
     msg_size: usize,
     warmup: Duration,
     duration: Duration,
-    server_label: &str,
-    ringline_client: bool,
     workers: usize,
 ) -> stats::BenchResult {
-    let client_label = if ringline_client { "ringline" } else { "tokio" };
     eprint!(
-        "  {:>8} -> {:<8}  {:>4}c x {:>5}: ",
-        client_label,
-        server_label,
+        "  ringline -> ringline  {:>4}c x {:>5}: ",
         num_clients,
         format_size(msg_size),
     );
@@ -73,13 +59,12 @@ fn run_server_bench(
         addr,
         num_clients,
         msg_size,
-        1, // depth: the multi-protocol runner is send-one-wait-one
+        1, // depth: send-one-wait-one
         warmup,
         duration,
-        ringline_client,
         workers,
-        None,  // in-process matrix is closed-loop
-        1,     // conn_chunk_size: round-robin for in-process matrix
+        None,  // closed loop
+        1,     // conn_chunk_size: round-robin
         false, // tls
         None,  // tls_handshake_timeout
     );
@@ -134,101 +119,45 @@ fn main() {
             .map(|s| format_size(*s))
             .collect::<Vec<_>>()
     );
-    eprintln!("  matrix:  {{tokio, ringline}} client x {{ringline, tokio}} server");
     eprintln!();
 
     let mut results: Vec<ConfigResult> = Vec::new();
     let mut port: u16 = 19400;
-    let mut ringline_available = !args.tokio_only;
 
     for &w in &worker_counts {
         for &num_clients in &args.clients {
             for &msg_size in &args.sizes {
-                let mut config = ConfigResult {
-                    workers: w,
-                    clients: num_clients,
-                    msg_size,
-                    tokio_ringline: None,
-                    tokio_tokio: None,
-                    ringline_ringline: None,
-                    ringline_tokio: None,
-                };
+                let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+                port += 1;
 
-                // ── ringline server ────────────────────────────────
-                if ringline_available {
-                    let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
-                    port += 1;
+                match servers::ringline_echo::RinglineServer::start(addr, w, msg_size) {
+                    Ok(server) => {
+                        let result = run_server_bench(
+                            &addr.to_string(),
+                            num_clients,
+                            msg_size,
+                            warmup,
+                            duration,
+                            w,
+                        );
 
-                    match servers::ringline_echo::RinglineServer::start(addr, w, msg_size) {
-                        Ok(server) => {
-                            let addr_str = addr.to_string();
+                        server.stop();
+                        std::thread::sleep(Duration::from_millis(100));
 
-                            config.tokio_ringline = Some(run_server_bench(
-                                &addr_str,
-                                num_clients,
-                                msg_size,
-                                warmup,
-                                duration,
-                                "ringline",
-                                false,
-                                w,
-                            ));
-                            config.ringline_ringline = Some(run_server_bench(
-                                &addr_str,
-                                num_clients,
-                                msg_size,
-                                warmup,
-                                duration,
-                                "ringline",
-                                true,
-                                w,
-                            ));
-
-                            server.stop();
-                            std::thread::sleep(Duration::from_millis(100));
-                        }
-                        Err(e) => {
-                            eprintln!("  ringline server: skipped ({})", e);
-                            ringline_available = false;
-                        }
+                        results.push(ConfigResult {
+                            workers: w,
+                            clients: num_clients,
+                            msg_size,
+                            result,
+                        });
+                    }
+                    Err(e) => {
+                        eprintln!("  ringline server: failed to start ({e})");
+                        std::process::exit(1);
                     }
                 }
 
-                // ── tokio server ───────────────────────────────────
-                if !args.ringline_only {
-                    let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
-                    port += 1;
-
-                    let server = servers::tokio_echo::TokioServer::start(addr, w);
-                    let addr_str = addr.to_string();
-
-                    config.tokio_tokio = Some(run_server_bench(
-                        &addr_str,
-                        num_clients,
-                        msg_size,
-                        warmup,
-                        duration,
-                        "tokio",
-                        false,
-                        w,
-                    ));
-                    config.ringline_tokio = Some(run_server_bench(
-                        &addr_str,
-                        num_clients,
-                        msg_size,
-                        warmup,
-                        duration,
-                        "tokio",
-                        true,
-                        w,
-                    ));
-
-                    server.stop();
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-
                 eprintln!();
-                results.push(config);
             }
         }
     }

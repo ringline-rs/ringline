@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Removed
+
+- The ringline-vs-tokio comparison arms of the unpublished benchmark tools
+  moved to the bakeoff repository (`brayniac/bakeoff`): bench-server's
+  `--runtime tokio` and `--runtime tokio-uring` arms (`--tokio-scheduler`,
+  `--tokio-echo`, the `tokio-uring-arm` feature and segcache's tokio mode),
+  bench-client's tokio client, the
+  ringline-bench matrix binary's tokio cells, and ringline-benchmarks'
+  multi-protocol comparison harness (tcp/udp/redis/memcache/http1/2/3/quic
+  loopback matrix, its tokio/hyper/quinn peers and transports).
+  `ringline-benchmarks` keeps the ringline-only two-host UDP echo
+  (`--udp-server`/`--udp-target`/`--udp-control`), and `ringline-bench`
+  keeps every ringline arm. The comparison experiment specs under
+  `experiments/` went with them; BENCHMARKS.md now keeps ringline's own
+  baselines and points at bakeoff for the comparisons.
+
 ### Added
 
 - `ConfigBuilder::loop_diag(true)` logs on mio (the portable driver,

@@ -2,7 +2,9 @@
 //!
 //! Usage:
 //!   bench-server --runtime ringline --addr 0.0.0.0:7878 --workers 4 --msg-size 64
-//!   bench-server --runtime tokio --addr 0.0.0.0:7878 --workers 4
+//!
+//! `--runtime` takes only `ringline`: the tokio and tokio-uring comparison
+//! servers moved to the bakeoff repository.
 
 use ringline::{ConfigBuilder, Connection};
 use std::net::SocketAddr;
@@ -193,18 +195,6 @@ enum ProxyApi {
     Conn,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
-enum TokioScheduler {
-    MultiThread,
-    PerCore,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
-enum TokioEcho {
-    Copy,
-    Splice,
-}
-
 /// Which ringline echo strategy `bench-server` drives.
 #[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 enum EchoMode {
@@ -248,10 +238,6 @@ enum Protocol {
 #[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 enum Runtime {
     Ringline,
-    /// tokio on its own io_uring runtime (`tokio-uring`). Linux only, and only
-    /// when built with `--features tokio-uring-arm`.
-    TokioUring,
-    Tokio,
 }
 
 #[derive(Parser)]
@@ -276,8 +262,8 @@ struct Args {
     #[arg(long, default_value_t = 4096)]
     msg_size: usize,
 
-    /// (ringline only, required with `--runtime ringline` unless
-    /// `--proxy-backend` is set) Which echo strategy the handler uses:
+    /// (required unless `--proxy-backend` or `--protocol segcache` is set)
+    /// Which echo strategy the handler uses:
     ///
     /// - `copy`: `with_data` + `send`, which copies the received bytes
     ///   into a send, with the `SendCompletion` dropped.
@@ -289,23 +275,23 @@ struct Args {
     #[arg(long, value_enum)]
     echo_mode: Option<EchoMode>,
 
-    /// (ringline only) Which accept path the echo arm runs. `merged` is
+    /// Which accept path the echo arm runs. `merged` is
     /// io_uring only and is ignored on a mio build.
     #[arg(long, value_enum, default_value_t = AcceptModeArg::Pool)]
     accept_mode: AcceptModeArg,
 
-    /// (ringline only) Terminate TLS, with a self-signed certificate
+    /// Terminate TLS, with a self-signed certificate
     /// generated at startup.
     #[arg(long, default_value_t = false)]
     tls: bool,
 
-    /// (ringline only, with --tls) Send TLS ciphertext runs of at least this
+    /// (with --tls) Send TLS ciphertext runs of at least this
     /// many bytes with `SENDMSG_ZC` (`ConfigBuilder::tls_send_zc_threshold`);
     /// 0 sends them with a copying `sendmsg`.
     #[arg(long, default_value_t = 0)]
     tls_send_zc_threshold: u32,
 
-    /// (ringline only, with --tls-send-zc-threshold) `on` registers each
+    /// (with --tls-send-zc-threshold) `on` registers each
     /// worker's send pool as a fixed buffer and sends the zero-copy runs as
     /// a fixed-buffer `SENDMSG_ZC` where the kernel's probe passes it
     /// (`ConfigBuilder::tls_send_zc_registered`, Linux 6.15+); `off` sends
@@ -313,7 +299,7 @@ struct Args {
     #[arg(long, value_enum, default_value_t = OnOff::Off)]
     tls_send_zc_registered: OnOff,
 
-    /// (ringline only, with --tls-send-zc-registered on) What memory backs
+    /// (with --tls-send-zc-registered on) What memory backs
     /// the registered send pool (`ConfigBuilder::tls_send_zc_pool_huge_pages`):
     /// `base` pages advised `MADV_NOHUGEPAGE`, or `huge`, 2 MiB-aligned and
     /// advised `MADV_HUGEPAGE`. Fixed sends from huge pages need a kernel
@@ -321,12 +307,12 @@ struct Args {
     #[arg(long, value_enum, default_value_t = RegionPages::Base)]
     tls_send_zc_pool_pages: RegionPages,
 
-    /// (ringline only) Send pool slots per worker (`ConfigBuilder::send_pool`);
+    /// Send pool slots per worker (`ConfigBuilder::send_pool`);
     /// `--proxy-backend` and `--protocol segcache` use 512.
     #[arg(long, default_value_t = 512)]
     send_pool_slots: u16,
 
-    /// (ringline only) Event-loop tick interval in microseconds. Exposed to
+    /// Event-loop tick interval in microseconds. Exposed to
     /// tell a stall that is waiting for the periodic tick from one that is
     /// not: if throughput tracks this knob, the work is tick-driven.
     #[arg(long, default_value_t = 1000)]
@@ -352,20 +338,6 @@ struct Args {
     /// approximate. Needs `--echo-mode forward`.
     #[arg(long, default_value_t = 0)]
     service_time_us: u64,
-
-    /// (tokio only) Scheduler shape. `multi-thread` is tokio's default
-    /// work-stealing runtime; `per-core` gives each core its own
-    /// `current_thread` runtime and `SO_REUSEPORT` listener, matching
-    /// ringline's thread-per-core structure. Isolates scheduler shape from
-    /// I/O interface in the comparison.
-    #[arg(long, value_enum, default_value_t = TokioScheduler::MultiThread)]
-    tokio_scheduler: TokioScheduler,
-
-    /// (tokio only) How the bytes move. `copy` is the canonical echo loop
-    /// (read into a reused buffer, write back out); `splice` moves them
-    /// socket -> pipe -> socket without entering user memory. Linux only.
-    #[arg(long, value_enum, default_value_t = TokioEcho::Copy)]
-    tokio_echo: TokioEcho,
 
     /// (ringline, `--echo-mode bytes-admitted-timeout`) How long a reply may
     /// wait for admission to the send pool before its connection is closed.
@@ -407,7 +379,7 @@ struct Args {
     #[arg(long, value_enum, default_value_t = ProxyApi::Conn)]
     proxy_api: ProxyApi,
 
-    /// (ringline only) Connections assigned to each worker before moving to the next.
+    /// Connections assigned to each worker before moving to the next.
     /// 1 = classic round-robin. Higher values pack connections onto fewer workers
     /// at low connection counts, keeping per-worker CQE density high for batching.
     #[arg(long, default_value_t = 1)]
@@ -482,9 +454,8 @@ struct Args {
     #[arg(long)]
     cpu_list: Option<String>,
 
-    /// What the server answers each request with. `segcache` runs on
-    /// `--runtime ringline` (which then ignores `--echo-mode`) and
-    /// `--runtime tokio` (either scheduler; `--tokio-echo` is ignored).
+    /// What the server answers each request with. `segcache` ignores
+    /// `--echo-mode`.
     #[arg(long, value_enum, default_value_t = Protocol::Echo)]
     protocol: Protocol,
 
@@ -643,8 +614,6 @@ fn main() {
     let runtime = args.runtime.expect("--runtime is required");
     let runtime_name = match runtime {
         Runtime::Ringline => "ringline",
-        Runtime::Tokio => "tokio",
-        Runtime::TokioUring => "tokio-uring",
     };
 
     eprintln!(
@@ -654,11 +623,8 @@ fn main() {
 
     let segcache = args.protocol == Protocol::Segcache;
     if segcache {
-        if runtime == Runtime::TokioUring || args.proxy_backend.is_some() || args.tls {
-            eprintln!(
-                "bench-server: --protocol segcache runs on --runtime ringline or tokio, \
-                 without --proxy-backend or --tls"
-            );
+        if args.proxy_backend.is_some() || args.tls {
+            eprintln!("bench-server: --protocol segcache runs without --proxy-backend or --tls");
             std::process::exit(2);
         }
         ringline_bench::servers::segcache::install(
@@ -726,40 +692,7 @@ fn main() {
                 parts: args.region_parts,
             }),
         }),
-        Runtime::Tokio => {
-            use ringline_bench::servers::tokio_arms;
-            tokio_arms::run(
-                args.addr,
-                workers,
-                args.msg_size,
-                match args.tokio_scheduler {
-                    TokioScheduler::MultiThread => tokio_arms::TokioScheduler::MultiThread,
-                    TokioScheduler::PerCore => tokio_arms::TokioScheduler::PerCore,
-                },
-                match args.tokio_echo {
-                    TokioEcho::Copy => tokio_arms::TokioEcho::Copy,
-                    TokioEcho::Splice => tokio_arms::TokioEcho::Splice,
-                },
-                pin_to_core,
-                segcache,
-            )
-        }
-        Runtime::TokioUring => run_tokio_uring(args.addr, workers, args.msg_size, pin_to_core),
     }
-}
-
-#[cfg(all(target_os = "linux", feature = "tokio-uring-arm"))]
-fn run_tokio_uring(addr: SocketAddr, workers: usize, msg_size: usize, pin_to_core: bool) {
-    ringline_bench::servers::tokio_uring_arm::run(addr, workers, msg_size, pin_to_core)
-}
-
-#[cfg(not(all(target_os = "linux", feature = "tokio-uring-arm")))]
-fn run_tokio_uring(_addr: SocketAddr, _workers: usize, _msg_size: usize, _pin_to_core: bool) {
-    eprintln!(
-        "bench-server: --runtime tokio-uring needs a Linux build with \
-         --features tokio-uring-arm"
-    );
-    std::process::exit(2);
 }
 
 /// One-way proxy: forward every accepted connection's stream to a fresh

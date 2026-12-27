@@ -1,9 +1,8 @@
 //! UDP echo across two hosts.
 //!
-//! [`run_udp_echo`](super::udp::run_udp_echo) runs server and client in one
-//! process on 127.0.0.1, so the CPU it reports is the server's and the
-//! client's together, and loopback carries the datagrams. Here the server and
-//! the client are separate processes, normally on separate hosts:
+//! The server and the client are separate processes, normally on separate
+//! hosts (an in-process loopback form of this comparison lives in the bakeoff
+//! repository):
 //!
 //! - [`serve`] runs the ringline UDP echo server on a given address, with a
 //!   TCP control listener beside it, until `SIGINT` or `SIGTERM`.
@@ -28,7 +27,6 @@ use std::time::{Duration, Instant};
 use ringline::ConfigBuilder;
 use serde::Serialize;
 
-use super::udp::RinglineUdpEchoHandler;
 use crate::stats::{LatencyHistogram, LatencyStats};
 
 /// The smallest message: the sequence number.
@@ -36,6 +34,80 @@ pub const MIN_MSG_SIZE: usize = 8;
 
 /// Loss above this fraction makes a cell invalid.
 pub const MAX_LOSS: f64 = 0.001;
+
+pub(crate) struct RinglineUdpEchoHandler;
+
+impl ringline::AsyncEventHandler for RinglineUdpEchoHandler {
+    #[allow(clippy::manual_async_fn)]
+    fn on_accept(
+        &self,
+        _conn: ringline::Connection,
+    ) -> impl std::future::Future<Output = ()> + 'static {
+        async {}
+    }
+
+    fn create_for_worker(_id: usize) -> Self {
+        RinglineUdpEchoHandler
+    }
+
+    fn on_udp_bind(
+        &self,
+        udp: ringline::UdpSocket,
+    ) -> Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'static>>> {
+        // Echo each datagram with the minimum number of userspace
+        // memcpys.
+        //
+        // The fast path: `with_datagram` exposes the kernel-provided
+        // recv buffer directly, and `send_to` synchronously copies it
+        // into a send-pool slot. The kernel buffer is released as
+        // soon as the closure returns, so there's no recv-side
+        // userspace copy on this path — just the single send-pool
+        // copy that ringline's UDP send architecture requires.
+        //
+        // The slow path: if the send pool / SQ is full, we can't
+        // retry inside the synchronous closure because the kernel
+        // buffer would be released first. Save the payload into a
+        // reusable scratch `Vec` and retry-loop outside the closure.
+        // Pre-sized to the max UDP datagram so the scratch path
+        // never reallocates.
+        //
+        // The previous version of this bench used
+        // `udp.recv_from().await` (which allocates a fresh `Vec<u8>`
+        // per datagram inside the runtime) on every iteration,
+        // contributing ~10-15% server-side throughput loss vs the
+        // tokio reference at 32 KiB messages.
+        Some(Box::pin(async move {
+            let mut scratch: Vec<u8> = Vec::with_capacity(65535);
+            let (mut tx, mut rx) = udp.split();
+            loop {
+                let retry_target = rx
+                    .with_datagram(|data, peer| match tx.send_to(peer, data) {
+                        Ok(()) => None,
+                        Err(ringline::UdpSendError::PoolExhausted)
+                        | Err(ringline::UdpSendError::SubmissionQueueFull) => {
+                            scratch.clear();
+                            scratch.extend_from_slice(data);
+                            Some(peer)
+                        }
+                        Err(_) => None,
+                    })
+                    .await;
+                if let Some(peer) = retry_target {
+                    loop {
+                        match tx.send_to(peer, &scratch) {
+                            Ok(()) => break,
+                            Err(ringline::UdpSendError::PoolExhausted)
+                            | Err(ringline::UdpSendError::SubmissionQueueFull) => {
+                                tx.send_ready().await;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }
+            }
+        }))
+    }
+}
 
 /// Run the UDP echo server on `bind` with `workers` workers, and the control
 /// listener on `control`, until `SIGINT` or `SIGTERM`. `max_msg_size` sizes

@@ -242,10 +242,10 @@ the fork keeps.
 
 ### Unchanged
 
-- `ringline-benchmarks` keeps upstream rustls, `tokio-rustls`, `quinn` and
-  `h3-quinn` for its tokio comparison clients and its HTTP/2 benchmark
-  server. Those clients measure upstream's code on purpose. The HTTP/2
-  server is the peer both the ringline and the tokio clients connect to.
+- The tokio comparison clients and the HTTP/2 benchmark server, which keep
+  upstream rustls, `tokio-rustls`, `quinn` and `h3-quinn` on purpose (they
+  measure upstream's code), moved to the bakeoff repository with the rest of
+  the runtime comparison; `ringline-benchmarks` no longer depends on them.
 - ringline's TLS tests keep upstream rustls as the peer. For example,
   `ringline/tests/tls_echo.rs` drives `rustls::ClientConnection` over a std
   socket. Every such test then checks the fork against upstream.
@@ -306,7 +306,7 @@ TCP, step 1:
   |---|---|
   | ringline examples and tests | `ringline/examples/echo_tls_server.rs`, `ringline/tests/tls_echo.rs`, `recv_arrival.rs`, `recv_ready.rs`, `teardown_drops.rs` |
   | HTTP stack | `ringline-http/examples/http_get.rs`, `ringline-http/tests/public_servers.rs`, `ringline-h2/tests/round_trip.rs`, `ringline-grpc/tests/round_trip.rs` |
-  | Benchmarks | `ringline-bench/src/bin/server.rs`, `ringline-benchmarks/src/protocols/http2.rs` |
+  | Benchmarks | `ringline-bench/src/bin/server.rs` |
 
 - Both builders can set `max_fragment_size`. ringline's slot check reads it
   (`ringline/src/config.rs:497-516`), and ringline's unit tests set it on
@@ -392,10 +392,10 @@ QUIC, step 2:
     `enable_early_data = false`, which in-tree clients get today through
     `QuicClientConfig::try_from`. A client can enable it, as
     `peer.rs:1093,1352` do.
-  - That changes one in-tree server. The http3 benchmark server builds its
-    config through `QuicServerConfig::try_from` from a plain rustls config
-    (`ringline-benchmarks/src/protocols/http3.rs:305-307`), so it does not
-    accept 0-RTT today and would after porting.
+  - At the time of this design that changed one in-tree server, the http3
+    benchmark server, which built its config through
+    `QuicServerConfig::try_from` from a plain rustls config and so did not
+    accept 0-RTT. It has since moved to the bakeoff repository.
   - The clone shares the rustls config's session storage and ticketer,
     which rustls holds behind `Arc`s. `peer.rs:1323-1342` needs two servers
     that cannot resume each other's sessions, so it needs two `TlsConfig`s.
@@ -424,7 +424,7 @@ QUIC, step 2:
   `max_concurrent_bidi_streams`, `max_concurrent_uni_streams`,
   `stream_receive_window`, `receive_window`, `max_idle_timeout`
   (`peer.rs:574,593`), `initial_rtt`
-  (`ringline-benchmarks/src/protocols/http3.rs:316`) and server `migration`
+  (set by the http3 benchmark client before it moved to bakeoff) and server `migration`
   (`peer.rs:1509`). One endpoint can accept and connect, as
   `server_config` and `client_config` allow today (tested at
   `ringline-quic/src/config.rs:139`).

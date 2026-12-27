@@ -18,239 +18,6 @@ pub struct OpenLoop {
     pub max_inflight: usize,
 }
 
-// ── Async (tokio) client — closed loop ──────────────────────────────
-
-async fn run_tokio_client(
-    addr: String,
-    msg_size: usize,
-    depth: usize,
-    stop: Arc<AtomicBool>,
-    ops_counter: Arc<AtomicU64>,
-) -> LatencyHistogram {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpStream;
-
-    let depth = depth.max(1);
-    let batch = vec![0xABu8; msg_size * depth];
-    let mut recv_buf = vec![0u8; msg_size * depth];
-    let mut histogram = LatencyHistogram::new();
-
-    let mut stream = match TcpStream::connect(&addr).await {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("  client connect failed: {e}");
-            return histogram;
-        }
-    };
-    stream.set_nodelay(true).ok();
-
-    let mut local_ops: u64 = 0;
-
-    while !stop.load(Ordering::Relaxed) {
-        let t0 = Instant::now();
-
-        if stream.write_all(&batch).await.is_err() {
-            break;
-        }
-
-        // Responses arrive in order, so response `i` is complete once
-        // `(i+1) * msg_size` bytes have been read. Each is recorded against the
-        // single send time, because all `depth` requests were in flight from
-        // that moment.
-        let mut total_read = 0;
-        let mut recorded = 0usize;
-        while total_read < batch.len() {
-            match stream.read(&mut recv_buf[total_read..]).await {
-                Ok(0) => return histogram,
-                Ok(n) => total_read += n,
-                Err(_) => return histogram,
-            }
-            while recorded < depth && (recorded + 1) * msg_size <= total_read {
-                histogram.record(t0.elapsed().as_nanos() as u64);
-                recorded += 1;
-            }
-        }
-
-        local_ops += depth as u64;
-        if local_ops >= 256 {
-            ops_counter.fetch_add(local_ops & !0xFF, Ordering::Relaxed);
-            local_ops &= 0xFF;
-        }
-    }
-
-    ops_counter.fetch_add(local_ops & 0xFF, Ordering::Relaxed);
-    histogram
-}
-
-// ── Async (tokio) client — open loop ────────────────────────────────
-
-#[allow(clippy::too_many_arguments)]
-async fn run_tokio_open_client(
-    addr: String,
-    msg_size: usize,
-    per_conn_rate: f64,
-    max_inflight: usize,
-    measure: Arc<AtomicBool>,
-    stop: Arc<AtomicBool>,
-    ops_counter: Arc<AtomicU64>,
-    svc_out: Arc<Mutex<Vec<Vec<u64>>>>,
-    lag_out: Arc<Mutex<Vec<Vec<u64>>>>,
-) -> LatencyHistogram {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpStream;
-
-    let stream = match TcpStream::connect(&addr).await {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("  client connect failed: {e}");
-            return LatencyHistogram::new();
-        }
-    };
-    stream.set_nodelay(true).ok();
-    let (mut rd, mut wr) = stream.into_split();
-
-    let interval = 1.0 / per_conn_rate; // seconds between sends on this connection
-    // Each in-flight request carries (scheduled time, actual send time) so the
-    // reader can decompose the response time into offer-lag (send − scheduled,
-    // the coordinated-omission/back-pressure component) and service time
-    // (recv − actual send, the true wire+server latency).
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(Instant, Instant)>();
-    let received = Arc::new(AtomicU64::new(0));
-
-    // Reader task: drains responses, matches each to its scheduled send time
-    // (FIFO), and records coordinated-omission-free latency while measuring.
-    let reader = {
-        let measure = measure.clone();
-        let ops_counter = ops_counter.clone();
-        let received = received.clone();
-        let stop = stop.clone();
-        tokio::spawn(async move {
-            let mut histogram = LatencyHistogram::new();
-            let mut svc_local: Vec<u64> = Vec::new();
-            let mut lag_local: Vec<u64> = Vec::new();
-            let mut buf = vec![0u8; msg_size];
-            let mut local_ops: u64 = 0;
-            loop {
-                // Read one full response, but bail promptly once stop is set
-                // (the measurement window has ended; no need to drain in-flight).
-                let read_one = async {
-                    let mut total_read = 0;
-                    while total_read < msg_size {
-                        match rd.read(&mut buf[total_read..]).await {
-                            Ok(0) => return false,
-                            Ok(n) => total_read += n,
-                            Err(_) => return false,
-                        }
-                    }
-                    true
-                };
-                tokio::select! {
-                    biased;
-                    ok = read_one => { if !ok { break; } }
-                    _ = async {
-                        while !stop.load(Ordering::Relaxed) {
-                            tokio::time::sleep(Duration::from_millis(20)).await;
-                        }
-                    } => { break; }
-                }
-                let (sched, sent_at) = match rx.recv().await {
-                    Some(s) => s,
-                    None => break,
-                };
-                received.fetch_add(1, Ordering::Relaxed);
-                if measure.load(Ordering::Relaxed) {
-                    let now = Instant::now();
-                    // CO-corrected response time (recv − scheduled).
-                    histogram.record(now.saturating_duration_since(sched).as_nanos() as u64);
-                    // True service time (recv − actual send).
-                    svc_local.push(now.saturating_duration_since(sent_at).as_nanos() as u64);
-                    // Offer lag (actual send − scheduled): the CO/back-pressure part.
-                    lag_local.push(sent_at.saturating_duration_since(sched).as_nanos() as u64);
-                    local_ops += 1;
-                    if local_ops & 0xFF == 0 {
-                        ops_counter.fetch_add(256, Ordering::Relaxed);
-                    }
-                }
-            }
-            svc_out.lock().unwrap().push(svc_local);
-            lag_out.lock().unwrap().push(lag_local);
-            histogram
-        })
-    };
-
-    // Sender: pace to each request's scheduled time, coalescing all currently-due
-    // requests into ONE write to match ringline's send coalescing (so the two
-    // clients are syscall-for-syscall comparable). When keeping up we sleep until
-    // the next request is due; when behind we send a full batch to catch up,
-    // bounded by in-flight (overload → fall behind → climbing
-    // coordinated-omission-free latency). Messages are a constant byte, so one
-    // preallocated buffer serves any batch.
-    const TOKIO_SEND_BATCH: usize = 32;
-    let src_msg = vec![0xABu8; msg_size];
-    let mut batch_buf = vec![0u8; msg_size * TOKIO_SEND_BATCH];
-    let start = Instant::now();
-    let mut sent: u64 = 0;
-    while !stop.load(Ordering::Relaxed) {
-        let elapsed = start.elapsed().as_secs_f64();
-        // +1 so the first request is due immediately at T=0 (sent=0 → target=start),
-        // matching the ringline client which also fires the first request at T=0.
-        // Without this, due=0 at T=0 so the first send is delayed one full interval,
-        // inflating all latency measurements by exactly 1/per_conn_rate seconds.
-        let due = (elapsed / interval) as u64 + 1;
-        let inflight = sent.saturating_sub(received.load(Ordering::Relaxed));
-        let room = max_inflight.saturating_sub(inflight as usize) as u64;
-        let want = due
-            .saturating_sub(sent)
-            .min(room)
-            .min(TOKIO_SEND_BATCH as u64) as usize;
-        if want == 0 {
-            if (inflight as usize) >= max_inflight {
-                tokio::time::sleep(Duration::from_micros(50)).await; // in-flight full
-            } else {
-                let target = start + Duration::from_secs_f64(interval * sent as f64);
-                let now = Instant::now();
-                if now < target {
-                    tokio::time::sleep(target - now).await;
-                } else {
-                    tokio::time::sleep(Duration::from_micros(10)).await; // spin guard
-                }
-            }
-            continue;
-        }
-        // Copy each message into the send buffer before writing — fair vs the
-        // ringline client, whose send copies each message into the send
-        // pool. (Measured: this does not move throughput at any payload size, so
-        // the copy is not what differentiates the runtimes — but it removes the
-        // confound so the comparison is defensible.)
-        for k in 0..want {
-            batch_buf[k * msg_size..(k + 1) * msg_size].copy_from_slice(&src_msg);
-        }
-        if wr.write_all(&batch_buf[..want * msg_size]).await.is_err() {
-            stop.store(true, Ordering::Relaxed);
-            break;
-        }
-        // Timestamp the actual completion of the write — shared by the whole
-        // batch. This is the "send" point for service-time accounting; the gap
-        // from each request's scheduled time is its offer lag.
-        let sent_at = Instant::now();
-        let mut failed = false;
-        for k in 0..want as u64 {
-            let sched = start + Duration::from_secs_f64(interval * (sent + k) as f64);
-            if tx.send((sched, sent_at)).is_err() {
-                stop.store(true, Ordering::Relaxed);
-                failed = true;
-                break;
-            }
-        }
-        if failed {
-            break;
-        }
-        sent += want as u64;
-    }
-    drop(tx);
-    reader.await.unwrap_or_else(|_| LatencyHistogram::new())
-}
-
 // ── Async (ringline) client ─────────────────────────────────────────
 
 mod ringline_client {
@@ -771,8 +538,7 @@ fn wait_for_server(addr: &str) {
 /// `open` selects open-loop (rate-controlled) mode; `None` is the closed-loop
 /// request/response loop. `conn_chunk_size` controls how many connections are
 /// assigned to each ringline worker before moving to the next (1 = round-robin).
-/// `tls` connects with TLS and accepts any server certificate; ringline client
-/// only (panics with the tokio client).
+/// `tls` connects with TLS and accepts any server certificate.
 #[allow(clippy::too_many_arguments)]
 pub fn run_bench(
     addr: &str,
@@ -781,153 +547,32 @@ pub fn run_bench(
     depth: usize,
     warmup: Duration,
     duration: Duration,
-    ringline_client: bool,
     workers: usize,
     open: Option<OpenLoop>,
     conn_chunk_size: usize,
     tls: bool,
     tls_handshake_timeout: Option<Duration>,
 ) -> BenchResult {
-    assert!(
-        ringline_client || !tls,
-        "TLS is implemented for the ringline client only"
-    );
     let stop = Arc::new(AtomicBool::new(false));
     let ops = Arc::new(AtomicU64::new(0));
 
     wait_for_server(addr);
 
-    if ringline_client {
-        run_bench_ringline(
-            addr,
-            num_clients,
-            msg_size,
-            depth,
-            warmup,
-            duration,
-            stop,
-            ops,
-            workers,
-            open,
-            conn_chunk_size,
-            tls,
-            tls_handshake_timeout,
-        )
-    } else {
-        run_bench_tokio(
-            addr,
-            num_clients,
-            msg_size,
-            depth,
-            warmup,
-            duration,
-            stop,
-            ops,
-            workers,
-            open,
-        )
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_bench_tokio(
-    addr: &str,
-    num_clients: usize,
-    msg_size: usize,
-    depth: usize,
-    warmup: Duration,
-    duration: Duration,
-    stop: Arc<AtomicBool>,
-    ops: Arc<AtomicU64>,
-    workers: usize,
-    open: Option<OpenLoop>,
-) -> BenchResult {
-    let client_rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(workers.max(1))
-        .enable_all()
-        .build()
-        .expect("failed to build client runtime");
-
-    let measure = Arc::new(AtomicBool::new(false));
-    let per_conn_rate = open.map(|o| o.rate as f64 / num_clients.max(1) as f64);
-
-    // Open-loop decomposition accumulators (per-connection ns sample vecs).
-    let svc = Arc::new(Mutex::new(Vec::new()));
-    let lag = Arc::new(Mutex::new(Vec::new()));
-
-    let mut task_handles = Vec::with_capacity(num_clients);
-    for _ in 0..num_clients {
-        let addr = addr.to_string();
-        let stop = stop.clone();
-        let ops = ops.clone();
-        if let Some(o) = open {
-            let measure = measure.clone();
-            let rate = per_conn_rate.unwrap().max(1.0);
-            task_handles.push(client_rt.spawn(run_tokio_open_client(
-                addr,
-                msg_size,
-                rate,
-                o.max_inflight,
-                measure,
-                stop,
-                ops,
-                svc.clone(),
-                lag.clone(),
-            )));
-        } else {
-            task_handles.push(client_rt.spawn(run_tokio_client(addr, msg_size, depth, stop, ops)));
-        }
-    }
-
-    std::thread::sleep(warmup);
-    ops.store(0, Ordering::Relaxed);
-    measure.store(true, Ordering::Relaxed);
-
-    let cpu_before = process_cpu_time_ns();
-    let start = Instant::now();
-    std::thread::sleep(duration);
-    let elapsed = start.elapsed();
-    let cpu_after = process_cpu_time_ns();
-    stop.store(true, Ordering::Relaxed);
-
-    let mut merged = LatencyHistogram::new();
-    client_rt.block_on(async {
-        for handle in task_handles {
-            match tokio::time::timeout(Duration::from_secs(2), handle).await {
-                Ok(Ok(histogram)) => {
-                    for &sample in histogram.samples() {
-                        merged.record(sample);
-                    }
-                }
-                Ok(Err(_join_err)) => {}
-                Err(_timeout) => {}
-            }
-        }
-    });
-
-    client_rt.shutdown_timeout(Duration::from_secs(1));
-
-    if open.is_some() {
-        summarize_decomp("service recv-send", &svc.lock().unwrap());
-        summarize_decomp("offer_lag send-sched", &lag.lock().unwrap());
-    }
-
-    // For open-loop, achieved throughput = measured responses; derive it from
-    // the sample count so it stays consistent with the latency histogram.
-    let total_ops = if open.is_some() {
-        merged.samples().len() as u64
-    } else {
-        ops.load(Ordering::Relaxed)
-    };
-    let ops_per_sec = total_ops as f64 / elapsed.as_secs_f64();
-
-    BenchResult {
-        ops_per_sec,
-        total_ops,
-        latency: merged.finalize(),
-        cpu_ns: cpu_after.saturating_sub(cpu_before),
-        connect_failures: 0,
-    }
+    run_bench_ringline(
+        addr,
+        num_clients,
+        msg_size,
+        depth,
+        warmup,
+        duration,
+        stop,
+        ops,
+        workers,
+        open,
+        conn_chunk_size,
+        tls,
+        tls_handshake_timeout,
+    )
 }
 
 /// Print a percentile summary (µs) of flattened per-connection ns samples to

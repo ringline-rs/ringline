@@ -172,16 +172,16 @@ cargo run --example echo_tls_server
 
 ## Benchmarks
 
-Two-machine ringline-vs-tokio numbers, with methodology and caveats, are in
-[BENCHMARKS.md](BENCHMARKS.md). It holds two runs: a TCP echo comparison
-measured in September 2026 at commit `a685e16` (pre-0.7), and a segcache
-cache-server comparison measured in June 2026 on ringline 0.1.3. The TCP echo
-grid's 512-connection x 256 B cell was rerun in November 2026 at `da8bf12c`;
-the other cells and the segcache run have not been repeated. BENCHMARKS.md
-says which rows no longer match the current code.
-The benchmark tooling lives in `ringline-bench` (distributed load generator)
-and `ringline-benchmarks` (single-machine matrix), with experiment specs under
-`experiments/`.
+Two-machine ringline baseline numbers, with methodology and caveats, are in
+[BENCHMARKS.md](BENCHMARKS.md). It holds two runs: a TCP echo run measured in
+September 2026 at commit `a685e16` (pre-0.7), and a segcache cache-server run
+measured in June 2026 on ringline 0.1.3. The TCP echo grid's 512-connection x
+256 B cell was rerun in November 2026 at `da8bf12c`; the other cells and the
+segcache run have not been repeated. BENCHMARKS.md says which rows no longer
+match the current code. The ringline-only benchmark tooling lives in
+`ringline-bench` (distributed load generator) and `ringline-benchmarks`
+(two-host UDP echo), with experiment specs under `experiments/`; the
+ringline-vs-tokio comparison harnesses live in the bakeoff repository.
 
 ## License
 
