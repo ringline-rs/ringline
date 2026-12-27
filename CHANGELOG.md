@@ -943,6 +943,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   when that push is due, at most 10 ms later, instead of on the next loop
   iteration; one dropped after a retry was submitted closes when the
   connect completes or times out, as a connect that needed no retry does.
+- `Runtime::register_region` with `ConfigBuilder::fixed_buffer_sends` on
+  (the default) no longer reads all of `/proc/self/smaps` for every region.
+  The kernel builds that file by walking the page tables of every mapping
+  (about 13.5 ms per GiB mapped), so registering one large mapping in pieces
+  took time quadratic in its size: 31.5 s for 50 GiB in 1 GiB regions, against
+  0.91 s with the setting off. The read is now kept, and a region is decided
+  from it when each mapping that holds the region already holds a region
+  registered since the last `unregister_region` and `/proc/self/maps` shows
+  the mapping unchanged. Whether each region is in base pages comes out as
+  before, except that a whole mapping's `MADV_HUGEPAGE`/`MADV_NOHUGEPAGE`
+  advice changed, or huge pages collapsed into it, after part of it was
+  registered is not seen. The fixed-buffer send probe reads smaps once instead
+  of twice.
 
 - io_uring (and the portable driver in a `ringline_uring_backend` build):
   every zero-copy send asks the kernel to report whether it sent from the

@@ -84,6 +84,101 @@ pub(crate) fn anon_huge_kib_in(smaps: &str, start: usize, len: usize) -> u64 {
     total
 }
 
+/// A copy of `/proc/self/smaps` kept for deciding several ranges in turn.
+///
+/// The kernel builds smaps by walking the page tables of every mapping, so a
+/// read takes about 13.5 ms per GiB the process has mapped (RINGLINE-141,
+/// 50 GiB in one mapping on Linux 7.1); `/proc/self/maps`, which lists the
+/// same mappings without walking their pages, does not. A range is decided
+/// from the kept copy when each mapping that overlaps it holds a range
+/// registered since the last [`clear`](Self::clear) (an anchor) and `maps`
+/// shows the same mappings overlapping it as the copy does, line for line
+/// (addresses, permissions, offset, device, inode and path); otherwise from
+/// a new read.
+///
+/// The anchors are what make a line that has not changed mean the mapping
+/// has not: a mapping can be unmapped and a new one mapped with the same
+/// line, but not one that holds registered memory, which the caller keeps
+/// mapped while it is registered. So [`clear`](Self::clear) runs whenever a
+/// region is unregistered.
+///
+/// A change since the copy was read that maps does not show is not seen.
+/// Such a change can make the copy wrongly show a range in base pages only
+/// by `madvise(MADV_HUGEPAGE)` over the whole of a mapping advised
+/// `MADV_NOHUGEPAGE` that leaves it unmerged with its neighbours, or by a
+/// huge page put into such a mapping (`MADV_COLLAPSE`, where the kernel
+/// allows it there). Otherwise a stale copy can only show a range not in
+/// base pages that now is, which uses the probe's other result.
+#[derive(Default)]
+pub(crate) struct Cache {
+    smaps: Option<String>,
+    /// `start..end` of each range registered since the last `clear`.
+    anchors: Vec<(usize, usize)>,
+}
+
+impl Cache {
+    pub(crate) const fn new() -> Self {
+        Cache {
+            smaps: None,
+            anchors: Vec::new(),
+        }
+    }
+
+    /// The smaps text to decide `start..start + len` from: the kept copy,
+    /// when `maps` (the text of `/proc/self/maps`, read before this call) is
+    /// given, shows the same mappings overlapping the range as the copy, and
+    /// each of them holds an anchor; otherwise `read()`, which is kept for
+    /// the next call. `None` when `read` fails.
+    pub(crate) fn smaps_for(
+        &mut self,
+        maps: Option<&str>,
+        start: usize,
+        len: usize,
+        read: impl FnOnce() -> Option<String>,
+    ) -> Option<&str> {
+        let end = start.saturating_add(len);
+        let current = match (&self.smaps, maps) {
+            (Some(kept), Some(maps)) => {
+                let mut mappings = overlapping(kept, start, end).peekable();
+                mappings.peek().is_some()
+                    && mappings.all(|(_, vstart, vend)| {
+                        self.anchors.iter().any(|&(a, b)| b > vstart && a < vend)
+                    })
+                    && overlapping(maps, start, end)
+                        .map(|(line, ..)| line)
+                        .eq(overlapping(kept, start, end).map(|(line, ..)| line))
+            }
+            _ => false,
+        };
+        if !current {
+            self.smaps = read();
+        }
+        self.smaps.as_deref()
+    }
+
+    /// Record that `start..start + len` is registered, so the mappings that
+    /// hold it can be decided from the kept copy.
+    pub(crate) fn anchor(&mut self, start: usize, len: usize) {
+        self.anchors.push((start, start.saturating_add(len)));
+    }
+
+    /// Drop the copy and the anchors: a region was unregistered, so the
+    /// memory of any anchor may since have been unmapped.
+    pub(crate) fn clear(&mut self) {
+        self.smaps = None;
+        self.anchors.clear();
+    }
+}
+
+/// The header line, trailing blanks trimmed, and the addresses of each
+/// mapping in `text` (smaps or maps) that overlaps `start..end`.
+fn overlapping(text: &str, start: usize, end: usize) -> impl Iterator<Item = (&str, usize, usize)> {
+    text.lines().filter_map(move |line| {
+        let (vstart, vend, _) = parse_header(line)?;
+        (vend > start && vstart < end).then(|| (line.trim_end(), vstart, vend))
+    })
+}
+
 /// `start-end perms offset dev inode [path]`, as hexadecimal addresses and a
 /// decimal inode.
 fn parse_header(line: &str) -> Option<(usize, usize, u64)> {
@@ -321,6 +416,182 @@ mod tests {
         );
         assert!(base_pages_in(&smaps, A, M, true));
         assert!(!base_pages_in(&smaps, A, 2 * M, true));
+    }
+
+    /// The maps lines of the mappings in `smaps`, as `/proc/self/maps` has
+    /// them: each header, padded as the kernel pads it.
+    fn maps_of(smaps: &str) -> String {
+        smaps
+            .lines()
+            .filter(|l| parse_header(l).is_some())
+            .map(|l| format!("{l}   \n"))
+            .collect()
+    }
+
+    /// The range `smaps_for` is asked about, the maps text it is given and
+    /// the text a read would give; whether the answer is base pages, and
+    /// whether it read.
+    fn decide(cache: &mut Cache, maps: Option<&str>, start: usize, read: &str) -> (bool, bool) {
+        let mut did_read = false;
+        let smaps = cache.smaps_for(maps, start, M, || {
+            did_read = true;
+            Some(read.to_string())
+        });
+        (
+            smaps.is_some_and(|s| base_pages_in(s, start, M, true)),
+            did_read,
+        )
+    }
+
+    /// The kept copy answers for a mapping that holds an anchor while maps
+    /// shows it unchanged, and a read replaces it otherwise.
+    #[test]
+    fn cache_reuses_an_anchored_unchanged_mapping() {
+        let advised = vma(A, A + 4 * M, 0, 0, "nh");
+        let other = vma(A + 8 * M, A + 10 * M, 0, 0, "nh");
+        let smaps = advised.clone() + &other;
+        let maps = maps_of(&smaps);
+        // What a read would show if it were made: not base pages.
+        let unread = vma(A, A + 4 * M, 0, 0, "") + &vma(A + 8 * M, A + 10 * M, 0, 0, "");
+        let mut cache = Cache::default();
+        // No copy yet: read.
+        assert_eq!(decide(&mut cache, Some(&maps), A, &smaps), (true, true));
+        // No anchor yet: read again.
+        assert_eq!(decide(&mut cache, Some(&maps), A + M, &smaps), (true, true));
+        cache.anchor(A, M);
+        // Anchored and unchanged: kept, though a read would differ.
+        assert_eq!(
+            decide(&mut cache, Some(&maps), A + M, &unread),
+            (true, false)
+        );
+        assert_eq!(
+            decide(&mut cache, Some(&maps), A + 3 * M, &unread),
+            (true, false)
+        );
+        // Another mapping changed: still kept.
+        let elsewhere = advised.clone() + &vma(A + 12 * M, A + 14 * M, 0, 0, "");
+        assert_eq!(
+            decide(&mut cache, Some(&maps_of(&elsewhere)), A + 2 * M, &unread),
+            (true, false)
+        );
+        // A mapping with no anchor: read.
+        assert_eq!(
+            decide(&mut cache, Some(&maps), A + 8 * M, &smaps),
+            (true, true)
+        );
+        // Maps unreadable: read.
+        assert_eq!(decide(&mut cache, None, A + M, &unread), (false, true));
+        // The anchored mapping split: read, and the read decides.
+        let split = vma(A, A + 2 * M, 0, 0, "nh") + &vma(A + 2 * M, A + 4 * M, 0, 0, "hg");
+        let maps = maps_of(&split);
+        assert_eq!(
+            decide(&mut cache, Some(&maps), A + 2 * M, &split),
+            (false, true)
+        );
+        // The new mapping holds no anchor until a range in it is registered.
+        cache.anchor(A + 2 * M, M);
+        assert_eq!(
+            decide(&mut cache, Some(&maps), A + 2 * M, &smaps),
+            (false, false)
+        );
+        // A range the copy shows unmapped: read.
+        assert_eq!(
+            decide(&mut cache, Some(&maps), A + 5 * M, &split),
+            (false, true)
+        );
+        // After `clear`, nothing is kept.
+        cache.clear();
+        assert_eq!(
+            decide(&mut cache, Some(&maps_of(&smaps)), A, &smaps),
+            (true, true)
+        );
+        assert_eq!(
+            decide(&mut cache, Some(&maps_of(&smaps)), A, &smaps),
+            (true, true)
+        );
+    }
+
+    /// A range across two mappings is kept only when both hold an anchor.
+    #[test]
+    fn cache_needs_an_anchor_in_each_mapping() {
+        let smaps = vma(A, A + 2 * M, 0, 0, "nh") + &vma(A + 2 * M, A + 4 * M, 0, 0, "nh");
+        let maps = maps_of(&smaps);
+        let mut cache = Cache::default();
+        let read = |cache: &mut Cache| {
+            let mut did = false;
+            cache.smaps_for(Some(&maps), A + M, 2 * M, || {
+                did = true;
+                Some(smaps.clone())
+            });
+            did
+        };
+        assert!(read(&mut cache));
+        cache.anchor(A, M);
+        assert!(read(&mut cache), "the second mapping holds no anchor");
+        cache.anchor(A + 3 * M, M);
+        assert!(!read(&mut cache));
+    }
+
+    /// A failed read keeps nothing.
+    #[test]
+    fn cache_failed_read() {
+        let smaps = vma(A, A + 4 * M, 0, 0, "nh");
+        let mut cache = Cache::default();
+        assert!(
+            cache
+                .smaps_for(Some(&maps_of(&smaps)), A, M, || None)
+                .is_none()
+        );
+        cache.anchor(A, M);
+        assert!(
+            cache
+                .smaps_for(Some(&maps_of(&smaps)), A, M, || None)
+                .is_none()
+        );
+    }
+
+    /// On Linux, the headers in this process's smaps are its maps lines, so
+    /// an anchored mapping is decided from the copy while nothing has
+    /// changed, and is read again once it is split.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cache_this_process() {
+        let len = 4 << 20;
+        // SAFETY: a new private anonymous mapping, checked, and unmapped below.
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(ptr, libc::MAP_FAILED);
+        let start = ptr as usize;
+        let maps = || std::fs::read_to_string("/proc/self/maps").ok();
+        let smaps = || std::fs::read_to_string("/proc/self/smaps").ok();
+        let mut cache = Cache::default();
+        assert!(
+            cache
+                .smaps_for(maps().as_deref(), start, len, smaps)
+                .is_some()
+        );
+        cache.anchor(start, len);
+        let kept = cache.smaps_for(maps().as_deref(), start, len, || panic!("read again"));
+        assert!(kept.is_some());
+        // Advising half of it splits the mapping, which maps shows.
+        // SAFETY: inside the mapping above.
+        unsafe { libc::madvise(ptr, len / 2, libc::MADV_NOHUGEPAGE) };
+        let mut read = false;
+        cache.smaps_for(maps().as_deref(), start, len, || {
+            read = true;
+            smaps()
+        });
+        assert!(read, "a split mapping is read again");
+        // SAFETY: the mapping above.
+        unsafe { libc::munmap(ptr, len) };
     }
 
     /// The test binary's own memory, on Linux: an advised mapping is base
