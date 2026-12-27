@@ -1148,8 +1148,8 @@ fn forward_recv_buf_zero_copy(
     // closure runs.
     let keep = frozen.clone();
     // `guard()` honours the connection's guard threshold
-    // (`guard_zc_threshold`), so a forward below it folds into a copy. The id settles when the guarded (or folded) send
-    // completes.
+    // (`guard_zc_threshold`), so a forward below it folds into a copy. The
+    // id settles when the guarded (or folded) send completes.
     let id = executor.register_send(conn_index);
     let result = send_ctx(driver, executor, conn_index)
         .send_parts(conn)

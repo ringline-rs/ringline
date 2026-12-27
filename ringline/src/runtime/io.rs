@@ -3122,7 +3122,8 @@ impl SendHalf {
     /// threshold, it goes out zero-copy through the send slab. Once the
     /// kernel has reported copying one of the connection's zero-copy sends,
     /// every batch with guards counts as below the threshold (see
-    /// [`ConfigBuilder::send_zc_threshold`](crate::ConfigBuilder::send_zc_threshold)). `Other` when
+    /// [`ConfigBuilder::send_zc_threshold`](crate::ConfigBuilder::send_zc_threshold)).
+    /// `Other` when
     /// the pool, or for a zero-copy batch the send slab, has no free entry, or
     /// when the connection holds
     /// [`zero_copy_hold_cap`](crate::ConfigBuilder::zero_copy_hold_cap)

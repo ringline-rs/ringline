@@ -131,10 +131,12 @@ On a saturated worker, copying into a pool slot and sending with `SEND` moved
 2.7–5.2× the bytes per second at 4 and 16 KiB, and 1.7–1.8× at 64 KiB with
 64 KiB pool slots (`experiments/zc-loopback-ab.toml`, #842).
 
-A submission that sent nothing also reports the bit: a `SEND_ZC` with
-`MSG_DONTWAIT` on a full socket completes with `-EAGAIN` and `F_MORE`, and
-its notification carries `IORING_NOTIF_USAGE_ZC_COPIED` (the `probe-eagain`
-mode of the same bench). Stream sends use `MSG_DONTWAIT`, so this happens on
+A submission that sent nothing also reports the bit: on Linux 6.12 a
+`SEND_ZC` with `MSG_DONTWAIT` on a full loopback socket completed with
+`-EAGAIN` and `F_MORE`, and its notification carried
+`IORING_NOTIF_USAGE_ZC_COPIED`, where without the report flag its `res` was 0
+(the `probe-eagain` mode of the same bench, run by
+`experiments/zc-copied-fallback-verify.toml`). Stream sends use `MSG_DONTWAIT`, so this happens on
 any path whenever the socket is full. The main CQE of such a submission, `res
 <= 0` with `F_MORE`, counts a notification owed in the slab entry
 (`note_unsent_notif`; `SendState::unsent_notifs` in `UringBackend`), and a

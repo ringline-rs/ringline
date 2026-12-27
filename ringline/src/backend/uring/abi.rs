@@ -42,8 +42,10 @@ pub(crate) mod cqueue {
     /// send's notification, for a send submitted with
     /// [`SEND_ZC_REPORT_USAGE`](super::SEND_ZC_REPORT_USAGE), when the
     /// submission did not send from its pages. On Linux 6.12 and 7.3 every
-    /// loopback send reported it, and so did a send that returned `-EAGAIN`
-    /// having sent nothing (`experiments/zc-loopback-ab.toml`'s probes, #842).
+    /// loopback send reported it (`experiments/zc-loopback-ab.toml`'s probe).
+    /// On 6.12 so did a `SEND_ZC` that returned `-EAGAIN` having sent nothing
+    /// (`probe-eagain` in `experiments/zc-loopback-bench.rs`, run by
+    /// `experiments/zc-copied-fallback-verify.toml`, #842).
     const NOTIF_USAGE_ZC_COPIED: u32 = 1 << 31;
 
     /// Whether a notification's `result` carries
