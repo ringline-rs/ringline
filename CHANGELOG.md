@@ -943,6 +943,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   when that push is due, at most 10 ms later, instead of on the next loop
   iteration; one dropped after a retry was submitted closes when the
   connect completes or times out, as a connect that needed no retry does.
+- `Runtime::register_region` with `ConfigBuilder::fixed_buffer_sends` on
+  (the default) no longer reads all of `/proc/self/smaps` for every region.
+  The kernel builds that file by walking the page tables of every mapping
+  (about 13.5 ms per GiB mapped), so registering one large mapping in pieces
+  took time quadratic in its size: 31.5 s for 50 GiB in 1 GiB regions, against
+  0.91 s with the setting off. The read is now kept, and a region is decided
+  from it when each mapping that holds the region already holds a region
+  registered since the last `unregister_region` and `/proc/self/maps` shows
+  the mapping unchanged, the kernel shows each such mapping with the same
+  `MADV_NOHUGEPAGE` advice as the read did (`madvise(MADV_COLLAPSE)` over one
+  page, which collapses nothing), and a `PAGEMAP_SCAN` (about 1 ms per GiB)
+  agrees with the read: no huge page in the region's part of a mapping the
+  read showed without any, or still one in a mapping it showed with some. A
+  region is
+  decided from the kept read as in base pages only if that scan finds no
+  huge page; huge pages put since the read into another part of its mapping
+  are not checked. smaps is read again after `MADV_HUGEPAGE` or
+  `MADV_NOHUGEPAGE` over the whole of a mapping part of which is
+  registered, and where a check cannot be
+  made (a kernel without `MADV_COLLAPSE` or `PAGEMAP_SCAN`,
+  `PR_SET_THP_DISABLE`, a mapping holding no whole PMD-aligned block). Each
+  runtime keeps its own read. A layout that registers many separate mappings
+  still reads smaps in full for each mapping's first
+  region. The fixed-buffer send probe reads smaps once instead of twice.
 
 - io_uring (and the portable driver in a `ringline_uring_backend` build):
   every zero-copy send asks the kernel to report whether it sent from the

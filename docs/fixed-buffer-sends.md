@@ -160,8 +160,61 @@ folios is set to `always`
 `inherit` with the top-level `enabled` at `always`): memory touched before
 it was advised may hold such folios, and smaps does not show them. On a
 kernel built without transparent huge pages, where `MADV_NOHUGEPAGE` fails
-with `EINVAL`, `nh` is not required. The read of smaps takes longer the more
-memory the process has mapped; its cost has not been measured.
+with `EINVAL`, `nh` is not required. The kernel builds smaps by walking the
+page tables of every mapping, so a read takes longer the more memory the
+process has mapped: about 13.5 ms per GiB, measured with one 50 GiB mapping
+on Linux 7.1 (RINGLINE-141, SystemsLab experiment
+01a2b848-0a7d-7124-5b1a-264daa8020ae), where registering it as 50 regions of
+1 GiB took 31.5 s when each registration read smaps. `register_region` keeps
+the read. A region whose mappings each hold a region registered with the
+same runtime since its last `unregister_region`, and that `/proc/self/maps`
+shows unchanged since the read, is decided from the kept copy when the kernel
+shows each of those mappings as the copy does, up to the first the copy shows
+not in base pages:
+
+- advised `MADV_NOHUGEPAGE` or not: `madvise(MADV_COLLAPSE)` over one page at
+  the start of a PMD-aligned block in the mapping. The kernel clamps the range
+  to whole huge pages, which leaves none, so nothing is collapsed. On Linux
+  7.2.12 it failed with `EINVAL` on an advised mapping and succeeded on one
+  not advised, also when that mapping was mlocked, advised `MADV_MERGEABLE`,
+  `MADV_DONTFORK`, `MADV_WIPEONFORK` or `MADV_DONTDUMP`, held guard pages, or
+  was registered with userfaultfd; it collapsed nothing while a collapse of a
+  whole block in the same mapping succeeded. It also fails with `EINVAL`
+  everywhere after `PR_SET_THP_DISABLE`, on a mapping not yet touched and on one that holds no
+  whole aligned block, so each registration first tries it on a scratch
+  mapping, with and without the advice, once, and a mapping with no aligned
+  block is read again. A registration that reuses the copy so makes four
+  `madvise` calls for its first mapping — three `MADV_COLLAPSE` and the
+  scratch mapping's `MADV_NOHUGEPAGE` — and one for each further mapping. On
+  a Linux 7.2.12 development host with 32 CPUs one call took about 0.7 µs
+  while the host was idle, and averaged 56–199 µs, with maxima of 23–35 ms,
+  while 16 threads faulted memory in. A mapping asked about holds a registered region, whose
+  registration faulted its pages in.
+- holding a PMD-mapped huge page or not: the `PAGEMAP_SCAN` ioctl (Linux 6.7)
+  for `PAGE_IS_HUGE`, at every registration that reuses the copy. For a
+  mapping the copy shows advised and with no huge page, the scan covers the
+  part of the mapping in the region being registered; for one it shows with
+  huge pages, it covers the whole mapping and stops at the first huge page;
+  an unadvised mapping is not scanned. The scan walks the page tables of its
+  range only: 7.2 ms for an 8 GiB mapping in base pages where a read of
+  smaps took 80 ms, and 0.85–1.07 ms per GiB, both on a Linux 7.2.12
+  development host with 32 CPUs. A huge page that only part of the
+  range overlaps is reported. A count of huge pages allocated
+  (`thp_fault_alloc`, `thp_collapse_alloc` in `/proc/vmstat`) cannot stand in
+  for the scan: huge pages moved into the mapping by `mremap(MREMAP_FIXED)`
+  or `UFFDIO_MOVE` raise neither. The scan also reports the huge zero page,
+  which `AnonHugePages` does not count: for a mapping the copy shows in base
+  pages it can cause a read that was not needed, and for one the copy shows
+  with huge pages it can keep a "not in base pages" answer a new read would
+  not give.
+
+Otherwise, or where a check cannot be made, smaps is read again. So a mapping
+registered in pieces is read once. A region is decided from the kept copy as
+in base pages only if the scan of the region finds no PMD-mapped huge page;
+huge pages put since the read into another part of the mapping are not
+checked, and a new read would decide the region not in base pages, since
+smaps counts huge pages per mapping. A layout that registers many separate
+mappings still reads smaps in full for each mapping's first region.
 `Runtime::region_fixed_buffer_sends(id)` gives the result
 that applies to a region; `Runtime::fixed_buffer_sends()` gives the result
 for regions not in base pages only.

@@ -47,7 +47,8 @@
 //! Two steps are not bounded. The huge page is allocated with `MADV_HUGEPAGE`
 //! and `MADV_COLLAPSE`, which can wait for memory compaction, and the check
 //! that it is one huge page reads `/proc/self/smaps`, which takes longer the
-//! more the process has mapped.
+//! more the process has mapped: about 13.5 ms per GiB (RINGLINE-141). The
+//! probe reads it once, for both buffers.
 
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -233,8 +234,32 @@ pub(crate) fn probe_once() -> Results {
 
 /// Whether `region` is in base pages only, by `/proc/self/smaps`
 /// (`smaps::base_pages_in`); `false` when smaps cannot be read.
-pub(crate) fn in_base_pages(region: &MemoryRegion) -> bool {
-    std::fs::read_to_string("/proc/self/smaps").is_ok_and(|smaps| in_base_pages_by(&smaps, region))
+///
+/// `cache` is the runtime's (`RegionRegistrar::smaps`). A region whose
+/// mappings each hold a region registered with the runtime since its last
+/// unregistration, that `/proc/self/maps` shows as they were at the last
+/// read, whose huge page advice the kernel shows as that read did, and in
+/// which a scan of the region finds no huge page where that read showed
+/// none (`smaps::Kernel`), is decided from that read's copy, so
+/// registering a large mapping in pieces reads smaps once and not once per
+/// piece (RINGLINE-143). The caller reports a successful registration with
+/// [`registered`].
+pub(crate) fn in_base_pages(cache: &Mutex<smaps::Cache>, region: &MemoryRegion) -> bool {
+    let (start, len) = (region.ptr() as usize, region.len());
+    // Outside the lock; it is compared with the header lines of the kept
+    // copy to tell whether the copy still lists the region's mappings.
+    let maps = std::fs::read_to_string("/proc/self/maps").ok();
+    let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+    cache
+        .smaps_for(
+            maps.as_deref(),
+            start,
+            len,
+            smaps::thp_configured(),
+            &smaps::Kernel::new(),
+            || std::fs::read_to_string("/proc/self/smaps").ok(),
+        )
+        .is_some_and(|smaps| in_base_pages_by(smaps, region))
 }
 
 /// As [`in_base_pages`], from `smaps` already read, for several regions at
@@ -250,6 +275,21 @@ pub(crate) fn in_base_pages_by(smaps: &str, region: &MemoryRegion) -> bool {
             region.len(),
             smaps::thp_configured(),
         )
+}
+
+/// `start..start + len` was registered: the mappings that hold it can be
+/// decided from the kept copy of smaps ([`in_base_pages`]).
+pub(crate) fn registered(cache: &Mutex<smaps::Cache>, start: usize, len: usize) {
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .anchor(start, len);
+}
+
+/// A region is being unregistered, so the memory of one registered earlier
+/// may later be unmapped and mapped again: the next check reads smaps.
+pub(crate) fn unregistered(cache: &Mutex<smaps::Cache>) {
+    cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
 /// Whether a region of each kind (not in base pages, in base pages) has been
@@ -359,15 +399,16 @@ fn probe() -> Results {
     // are still what was checked when the sends run. A huge page split before
     // the pin reads as no huge page here and makes the huge-page result
     // inconclusive, not wrong.
+    let smaps_text = std::fs::read_to_string("/proc/self/smaps").unwrap_or_default();
     let huge_page = match &huge {
-        Ok(buf) if buf.anon_huge_kib() >= HUGE / 1024 => Ok(buf.ptr),
+        Ok(buf) if buf.anon_huge_kib(&smaps_text) >= HUGE / 1024 => Ok(buf.ptr),
         Ok(_) => Err("no transparent huge page for the probe buffer \
                       (/sys/kernel/mm/transparent_hugepage/enabled)"
             .to_string()),
         Err(why) => Err(why.clone()),
     };
     let in_base_pages = smaps::base_pages_in(
-        &std::fs::read_to_string("/proc/self/smaps").unwrap_or_default(),
+        &smaps_text,
         base.ptr as usize,
         base.len,
         smaps::thp_configured(),
@@ -1028,12 +1069,9 @@ impl HugeBuffer {
         Ok(buf)
     }
 
-    /// `AnonHugePages` of the VMA that starts at `ptr`, in KiB; 0 when it is
-    /// not found.
-    fn anon_huge_kib(&self) -> usize {
-        let Ok(smaps) = std::fs::read_to_string("/proc/self/smaps") else {
-            return 0;
-        };
+    /// `AnonHugePages` of the VMA that starts at `ptr`, in KiB, by `smaps`;
+    /// 0 when it is not found.
+    fn anon_huge_kib(&self, smaps: &str) -> usize {
         let header = format!("{:x}-", self.ptr as usize);
         let mut lines = smaps.lines().skip_while(|l| !l.starts_with(&header));
         lines.next();
