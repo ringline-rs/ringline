@@ -11,9 +11,9 @@
 # the branch's change applied ({patch}, `git diff {main_rev} <branch>` over
 # ringline/ and the lockfile), so the branch need not be pushed. Before it
 # reuses the read for a region, the branch checks each mapping it decides
-# from with an MADV_COLLAPSE probe of one page (the advice) and, when the
-# THP counts in /proc/vmstat have risen, a PAGEMAP_SCAN of the mapping (huge
-# pages).
+# from with an MADV_COLLAPSE probe of one page (the advice) and a
+# PAGEMAP_SCAN of the part of the mapping in the region (huge pages), about
+# 1 ms per GiB, so about 50 ms over the 50 regions.
 #
 # Prediction (filed before the run): at 51200 MiB, branch fbs=1 reg_ms is
 # within about 1 s of branch fbs=0 (one smaps read, ~0.7 s at 50 GiB, against
@@ -25,17 +25,19 @@
 # Arms: m51200f1 m51200f0 b51200f1 b51200f0 (m: main, b: branch), and the
 # unadvised controls mu12288f1 bu12288f1. Order rotates each round; {rounds}
 # rounds. The final step fails the job unless all 6 x {rounds} runs ran
-# (no SKIP for memory) and every one exited 0.
+# (no SKIP for memory) and every one exited 0, and unless every 51200f1 run
+# (main and branch) printed BASEPAGES in=50 not=0 and every u12288f1 run
+# in=0 not=12. The timing comparison is read by hand.
 #
 #   systemslab submit experiments/ringline-143-region-reg.toml --context <ctx>
 name = "ringline register_region smaps cache (RINGLINE-143)"
 
 [params]
 repo     = "https://github.com/ringline-rs/ringline"
-main_rev = "5efb8645620bdfbb0c57db0c0ab5e6f79bdb4f52"
+main_rev = "ef2b03f27d553e88fc27a6bcff80de7e3e7f6d30"
 rounds   = "4"
 bench    = "region-reg-bench.rs"
-patch    = "ringline-143-v3.patch"
+patch    = "ringline-143-v4.patch"
 
 [[jobs]]
 name = "sweep"
@@ -143,5 +145,17 @@ ok=$(grep -c "^RUN .* rc=0 " sweep.log || true)
 skipped=$(grep -c "^SKIP " sweep.log || true)
 failed=$(grep "^RUN " sweep.log | grep -vc " rc=0 " || true)
 echo "runs ok=$ok want=$want skipped=$skipped failed=$failed"
-[ "$skipped" -eq 0 ] && [ "$failed" -eq 0 ] && [ "$ok" -eq "$want" ]
+[ "$skipped" -eq 0 ] && [ "$failed" -eq 0 ] && [ "$ok" -eq "$want" ] || exit 1
+# Each decision as predicted, one line per run of each checked arm.
+bad=0
+for r in $(seq 1 {rounds}); do
+  for a in m51200f1 b51200f1 mu12288f1 bu12288f1; do
+    case $a in *u12288*) want_bp="BASEPAGES in=0 not=12" ;; *) want_bp="BASEPAGES in=50 not=0" ;; esac
+    got=$(grep "^r$r-$a BASEPAGES " sweep.log | sed "s/^r$r-$a //")
+    echo "r$r-$a $got (want $want_bp)"
+    [ "$got" = "$want_bp" ] || bad=$((bad + 1))
+  done
+done
+echo "decisions not as predicted: $bad"
+[ "$bad" -eq 0 ]
 '''

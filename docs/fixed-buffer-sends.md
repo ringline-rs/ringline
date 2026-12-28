@@ -179,28 +179,38 @@ not in base pages:
   not advised, also when that mapping was mlocked, advised `MADV_MERGEABLE`,
   `MADV_DONTFORK`, `MADV_WIPEONFORK` or `MADV_DONTDUMP`, held guard pages, or
   was registered with userfaultfd; it collapsed nothing while a collapse of a
-  whole block in the same mapping succeeded. It also fails with `EINVAL` everywhere after
-  `PR_SET_THP_DISABLE`, on a mapping not yet touched and on one that holds no
-  whole aligned block, so each check first tries it on a scratch mapping, with
-  and without the advice, and a mapping with no aligned block is read again.
-  A mapping asked about holds a registered region, whose registration
-  faulted its pages in.
-- holding a PMD-mapped huge page or not: `thp_fault_alloc` plus
-  `thp_collapse_alloc` in `/proc/vmstat`, the huge pages the kernel has
-  allocated for faults and collapses, compared with their sum just before the
-  read (an in-place `MADV_COLLAPSE`, with no new allocation, also raised
-  `thp_collapse_alloc` on 7.2.12). Only when the sum has risen is the mapping
-  scanned with the `PAGEMAP_SCAN` ioctl for `PAGE_IS_HUGE`, which walks the
-  mapping's page tables only: 7.2 ms for an 8 GiB mapping in base pages where
-  a read of smaps took 80 ms, on a 7.2.12 development host. A clean scan
-  holds for that mapping until the sum rises again. The scan also reports the
-  huge zero page, which `AnonHugePages` does not count, so it can only cause
-  a read that was not needed.
+  whole block in the same mapping succeeded. It also fails with `EINVAL`
+  everywhere after `PR_SET_THP_DISABLE`, on a mapping not yet touched and on one that holds no
+  whole aligned block, so each registration first tries it on a scratch
+  mapping, with and without the advice, once, and a mapping with no aligned
+  block is read again. A registration that reuses the copy so makes three
+  `madvise` calls for its first mapping and one for each further mapping. In
+  the review of RINGLINE-143 one call took about 0.7 µs on an idle host, and
+  averaged 56–199 µs, with maxima of 23–35 ms, while 16 threads faulted
+  memory in. A mapping asked about holds a registered region, whose
+  registration faulted its pages in.
+- holding a PMD-mapped huge page or not: the `PAGEMAP_SCAN` ioctl (Linux 6.7)
+  for `PAGE_IS_HUGE`, over the part of the mapping in the region being
+  registered, at every registration that reuses the copy. It walks the page
+  tables of that range only: 7.2 ms for an 8 GiB mapping in base pages where
+  a read of smaps took 80 ms, on a 7.2.12 development host, and 0.85–1.07 ms
+  per GiB in the review of RINGLINE-143. A huge page that only part of the
+  range overlaps is reported. A count of huge pages allocated
+  (`thp_fault_alloc`, `thp_collapse_alloc` in `/proc/vmstat`) cannot stand in
+  for the scan: huge pages moved into the mapping by `mremap(MREMAP_FIXED)`
+  or `UFFDIO_MOVE` raise neither. The scan also reports the huge zero page,
+  which `AnonHugePages` does not count: for a mapping the copy shows in base
+  pages it can cause a read that was not needed, and for one the copy shows
+  with huge pages it can keep a "not in base pages" answer a new read would
+  not give.
 
 Otherwise, or where a check cannot be made, smaps is read again. So a mapping
-registered in pieces is read once, and each region is decided as a new read
-would decide it. A layout that registers many separate mappings still reads
-smaps in full for each mapping's first region.
+registered in pieces is read once. A region is decided from the kept copy as
+in base pages only if the scan of the region finds no PMD-mapped huge page;
+huge pages put since the read into another part of the mapping are not
+checked, and a new read would decide the region not in base pages, since
+smaps counts huge pages per mapping. A layout that registers many separate
+mappings still reads smaps in full for each mapping's first region.
 `Runtime::region_fixed_buffer_sends(id)` gives the result
 that applies to a region; `Runtime::fixed_buffer_sends()` gives the result
 for regions not in base pages only.

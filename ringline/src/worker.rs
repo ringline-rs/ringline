@@ -360,16 +360,18 @@ impl Runtime {
     /// that read once the kernel shows each mapping's huge page advice and
     /// huge pages as the read did: `madvise(MADV_COLLAPSE)` over one page,
     /// which collapses nothing, shows whether the mapping is advised
-    /// `MADV_NOHUGEPAGE`, and, when the huge pages the kernel counts in
-    /// `/proc/vmstat` have risen since, a `PAGEMAP_SCAN` of the mapping shows
-    /// whether it holds one. So a mapping registered in pieces is read once,
-    /// and each region is decided as a new read would decide it. smaps is
-    /// read again where a check cannot be made: a kernel without
-    /// `MADV_COLLAPSE` (before 6.1) or without `PAGEMAP_SCAN`, a process
-    /// that set `PR_SET_THP_DISABLE`, or a mapping that holds no whole
-    /// PMD-aligned block. Each runtime keeps its own read. A layout that
-    /// registers many separate mappings still reads smaps in full for the
-    /// first region in each mapping.
+    /// `MADV_NOHUGEPAGE`, and a `PAGEMAP_SCAN` of the region (about 1 ms per
+    /// GiB) shows whether it holds a huge page. So a mapping registered in
+    /// pieces is read once. A region is decided from the kept read as in base
+    /// pages only if the scan of the region finds no huge page; huge pages
+    /// put since the read into another part of the mapping are not checked,
+    /// where a new read would show the mapping, and so the region, not in
+    /// base pages. smaps is read again where a check cannot be made: a
+    /// kernel without `MADV_COLLAPSE` (before 6.1) or without `PAGEMAP_SCAN`
+    /// (before 6.7), a process that set `PR_SET_THP_DISABLE`, or a mapping
+    /// that holds no whole PMD-aligned block. Each runtime keeps its own
+    /// read. A layout that registers many separate mappings still reads
+    /// smaps in full for the first region in each mapping.
     ///
     /// # Errors
     ///

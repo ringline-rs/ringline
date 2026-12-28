@@ -238,8 +238,9 @@ pub(crate) fn probe_once() -> Results {
 /// `cache` is the runtime's (`RegionRegistrar::smaps`). A region whose
 /// mappings each hold a region registered with the runtime since its last
 /// unregistration, that `/proc/self/maps` shows as they were at the last
-/// read, and whose huge page advice and huge pages the kernel shows as that
-/// read did (`smaps::Kernel`), is decided from that read's copy, so
+/// read, whose huge page advice the kernel shows as that read did, and in
+/// which a scan of the region finds no huge page where that read showed
+/// none (`smaps::Kernel`), is decided from that read's copy, so
 /// registering a large mapping in pieces reads smaps once and not once per
 /// piece (RINGLINE-143). The caller reports a successful registration with
 /// [`registered`].
