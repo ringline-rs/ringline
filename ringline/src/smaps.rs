@@ -176,7 +176,8 @@ pub(crate) trait Live {
 /// after huge pages were faulted in there, splits the mapping and merges it
 /// back with the same line, and huge pages can arrive without changing it
 /// either, by a fault, a collapse, `mremap` moving huge pages in, or
-/// `UFFDIO_MOVE`. [`Live`] is what sees those changes.
+/// `UFFDIO_MOVE`. [`Live`] sees the advice, and the huge pages in the range
+/// it scans.
 #[derive(Default)]
 pub(crate) struct Cache {
     smaps: Option<String>,
@@ -286,8 +287,8 @@ impl Cache {
 /// - `pmd_mapped` is a `PAGEMAP_SCAN` ioctl (Linux 6.7) on
 ///   `/proc/self/pagemap` for `PAGE_IS_HUGE`, which walks the page tables of
 ///   the range only: 7.2 ms for an 8 GiB mapping in base pages, where a read
-///   of smaps took 80 ms, on Linux 7.2.12, and 0.85–1.07 ms per GiB in the
-///   review of RINGLINE-143. A huge page that only part of the range
+///   of smaps took 80 ms, and 0.85–1.07 ms per GiB, both on a Linux 7.2.12
+///   development host. A huge page that only part of the range
 ///   overlaps is reported. It also reports the huge zero page, which
 ///   `AnonHugePages` does not count: for a mapping the copy shows in base
 ///   pages that causes a read that was not needed, and for one the copy
@@ -1157,7 +1158,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn cache_this_process() {
-        let len = 4 << 20;
+        // Two whole aligned blocks, whatever the huge page size, so the scan
+        // can run and the copy can be kept.
+        let len = 2 * Kernel::pmd_size().unwrap_or(2 << 20);
         let ptr = scratch(len, Some(libc::MADV_NOHUGEPAGE));
         let start = ptr as usize;
         let maps = || std::fs::read_to_string("/proc/self/maps").ok();

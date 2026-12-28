@@ -360,8 +360,10 @@ impl Runtime {
     /// that read once the kernel shows each mapping's huge page advice and
     /// huge pages as the read did: `madvise(MADV_COLLAPSE)` over one page,
     /// which collapses nothing, shows whether the mapping is advised
-    /// `MADV_NOHUGEPAGE`, and a `PAGEMAP_SCAN` of the region (about 1 ms per
-    /// GiB) shows whether it holds a huge page. So a mapping registered in
+    /// `MADV_NOHUGEPAGE`, and a `PAGEMAP_SCAN` (about 1 ms per GiB) shows
+    /// the huge pages: over the part of the mapping in the region when the
+    /// read showed none, and over the whole mapping, stopping at the first
+    /// huge page, when it showed some. So a mapping registered in
     /// pieces is read once. A region is decided from the kept read as in base
     /// pages only if the scan of the region finds no huge page; huge pages
     /// put since the read into another part of the mapping are not checked,

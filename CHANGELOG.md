@@ -953,8 +953,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   registered since the last `unregister_region` and `/proc/self/maps` shows
   the mapping unchanged, the kernel shows each such mapping with the same
   `MADV_NOHUGEPAGE` advice as the read did (`madvise(MADV_COLLAPSE)` over one
-  page, which collapses nothing), and a `PAGEMAP_SCAN` of the region (about
-  1 ms per GiB) finds no huge page where the read showed none. A region is
+  page, which collapses nothing), and a `PAGEMAP_SCAN` (about 1 ms per GiB)
+  finds no huge page where the read showed none — over the part of the
+  mapping in the region, or over the whole mapping, stopping at the first
+  huge page, where the read showed huge pages. A region is
   decided from the kept read as in base pages only if that scan finds no
   huge page; huge pages put since the read into another part of its mapping
   are not checked. smaps is read again after `MADV_HUGEPAGE` or

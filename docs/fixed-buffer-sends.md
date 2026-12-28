@@ -183,18 +183,22 @@ not in base pages:
   everywhere after `PR_SET_THP_DISABLE`, on a mapping not yet touched and on one that holds no
   whole aligned block, so each registration first tries it on a scratch
   mapping, with and without the advice, once, and a mapping with no aligned
-  block is read again. A registration that reuses the copy so makes three
-  `madvise` calls for its first mapping and one for each further mapping. In
-  the review of RINGLINE-143 one call took about 0.7 µs on an idle host, and
-  averaged 56–199 µs, with maxima of 23–35 ms, while 16 threads faulted
-  memory in. A mapping asked about holds a registered region, whose
+  block is read again. A registration that reuses the copy so makes four
+  `madvise` calls for its first mapping — three `MADV_COLLAPSE` and the
+  scratch mapping's `MADV_NOHUGEPAGE` — and one for each further mapping. On
+  a Linux 7.2.12 development host with 32 CPUs one call took about 0.7 µs
+  while the host was idle, and averaged 56–199 µs, with maxima of 23–35 ms,
+  while 16 threads faulted memory in. A mapping asked about holds a registered region, whose
   registration faulted its pages in.
 - holding a PMD-mapped huge page or not: the `PAGEMAP_SCAN` ioctl (Linux 6.7)
-  for `PAGE_IS_HUGE`, over the part of the mapping in the region being
-  registered, at every registration that reuses the copy. It walks the page
-  tables of that range only: 7.2 ms for an 8 GiB mapping in base pages where
-  a read of smaps took 80 ms, on a 7.2.12 development host, and 0.85–1.07 ms
-  per GiB in the review of RINGLINE-143. A huge page that only part of the
+  for `PAGE_IS_HUGE`, at every registration that reuses the copy. For a
+  mapping the copy shows advised and with no huge page, the scan covers the
+  part of the mapping in the region being registered; for one it shows with
+  huge pages, it covers the whole mapping and stops at the first huge page;
+  an unadvised mapping is not scanned. The scan walks the page tables of its
+  range only: 7.2 ms for an 8 GiB mapping in base pages where a read of
+  smaps took 80 ms, and 0.85–1.07 ms per GiB, both on a Linux 7.2.12
+  development host with 32 CPUs. A huge page that only part of the
   range overlaps is reported. A count of huge pages allocated
   (`thp_fault_alloc`, `thp_collapse_alloc` in `/proc/vmstat`) cannot stand in
   for the scan: huge pages moved into the mapping by `mremap(MREMAP_FIXED)`

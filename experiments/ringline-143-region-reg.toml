@@ -104,6 +104,10 @@ run() {  # $1 bin, $2 mib, $3 fbs, $4 nohuge, $5 tag
   for _ in $(seq 1 240); do
     [ "$(avail_kib)" -ge $((BASE * 95 / 100)) ] && break; sleep 0.5
   done
+  # Back-to-back launches now and then fail ring setup with ENOMEM even
+  # with MemAvailable recovered; a pause between runs avoided it in 12 of
+  # 12 runs where launches without one failed.
+  sleep 3
   waited=$(( ($(date +%s%N) - w0) / 1000000 ))
   need=$(( $2 * 1024 + 4 * 1024 * 1024 ))
   if [ "$(avail_kib)" -lt "$need" ]; then
