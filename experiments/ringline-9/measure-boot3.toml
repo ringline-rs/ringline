@@ -15,7 +15,7 @@
 name = "ringline-9 starvation recheck boot 3"
 
 [params]
-bins_artifact = "00000000-0000-0000-0000-000000000000"
+bins_artifact = "01a2bb25-224a-735e-d616-2fddcd4e4ab9"
 
 [[jobs]]
 name = "server"
