@@ -1089,9 +1089,12 @@ mod tests {
     }
 
     /// The running kernel's answers, on Linux with transparent huge pages:
-    /// the probe tells an advised mapping from one that is not, and does
-    /// not change it; a scan finds no huge page in a mapping in base pages,
-    /// and finds one faulted in, from a range that overlaps only part of it.
+    /// the probe tells an advised mapping from one that is not; a scan
+    /// finds no huge page in a mapping in base pages, and finds one faulted
+    /// in, from a range that overlaps only part of it. (That a successful
+    /// probe collapses nothing is measured in the [`Kernel`] docs and is
+    /// not asserted here: once advice allows huge pages, khugepaged can
+    /// collapse the mapping at any time, so the check would race.)
     #[cfg(target_os = "linux")]
     #[test]
     fn kernel_answers() {
