@@ -316,10 +316,16 @@ pub(crate) struct ConnSendState {
     /// into send-pool slots as below `send_zc_threshold`, and its TLS runs
     /// go out as copying `sendmsg`s, since a zero-copy send that the kernel
     /// copies still pins pages and costs a notification (#842). Set only on
-    /// io_uring and in a `ringline_uring_backend` build; cleared when the
-    /// slot is reused.
+    /// io_uring and in a `ringline_uring_backend` build, and not set with
+    /// `zero_copy_copied_fallback(false)`; cleared when the slot is reused.
     #[cfg(any(has_io_uring, uring_engine_only))]
     pub zc_copied: bool,
+    /// A notification on this connection reported a copy as `zc_copied`
+    /// describes, whether or not `zero_copy_copied_fallback` let it set
+    /// `zc_copied`; `ringline/pool` `send_zc_copied` counts it once per
+    /// connection. Cleared when the slot is reused.
+    #[cfg(any(has_io_uring, uring_engine_only))]
+    pub zc_copied_reported: bool,
 }
 
 /// What ended a `writable` future's wait on io_uring.
@@ -429,6 +435,8 @@ impl ConnSendState {
             waited_entries: 0,
             #[cfg(any(has_io_uring, uring_engine_only))]
             zc_copied: false,
+            #[cfg(any(has_io_uring, uring_engine_only))]
+            zc_copied_reported: false,
         }
     }
 

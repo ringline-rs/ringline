@@ -287,7 +287,9 @@ struct Args {
 
     /// (with --tls) Send TLS ciphertext runs of at least this
     /// many bytes with `SENDMSG_ZC` (`ConfigBuilder::tls_send_zc_threshold`);
-    /// 0 sends them with a copying `sendmsg`.
+    /// 0 sends them with a copying `sendmsg`. Above 0, runs stay zero-copy
+    /// where the kernel reports copying them, as on loopback
+    /// (`ConfigBuilder::zero_copy_copied_fallback(false)`).
     #[arg(long, default_value_t = 0)]
     tls_send_zc_threshold: u32,
 
@@ -431,7 +433,9 @@ struct Args {
     /// copied into the send pool instead. The request's bytes are not echoed
     /// back; `bench-client` checks only lengths. Prints the probe's results
     /// at startup, and at shutdown the replies sent, the sends counted as
-    /// fixed-buffer sends and the process's CPU time per GB sent.
+    /// fixed-buffer sends and the process's CPU time per GB sent. Replies
+    /// stay zero-copy where the kernel reports copying them, as on loopback
+    /// (`ConfigBuilder::zero_copy_copied_fallback(false)`).
     #[arg(long, default_value_t = false)]
     registered_region: bool,
 
@@ -467,7 +471,9 @@ struct Args {
     /// (segcache, ringline) Value size in bytes at or above which each value
     /// is sent from segment memory under a send guard, one send per request.
     /// Smaller values are copied, up to one send-pool slot of them per send.
-    /// The default keeps every size up to 8 KiB on the copy path.
+    /// The default keeps every size up to 8 KiB on the copy path. Guarded
+    /// values stay zero-copy where the kernel reports copying them, as on
+    /// loopback (`ConfigBuilder::zero_copy_copied_fallback(false)`).
     #[arg(long, default_value_t = 16384)]
     zc_threshold: usize,
 }
@@ -815,6 +821,10 @@ fn run_ringline_segcache(cfg: SegcacheCfg) {
         .send_pool(512, plaintext_send_slot(cfg.msg_size) as u32)
         .conn_chunk_size(cfg.conn_chunk_size)
         .tick_timeout_us(cfg.tick_timeout_us)
+        // The guard sends from segment memory are what this arm measures:
+        // keep them zero-copy where the kernel reports copying them (as on
+        // loopback) instead of falling back to copy sends (#842).
+        .zero_copy_copied_fallback(false)
         .build()
         .expect("valid config");
     let (shutdown, handles) = RinglineBuilder::new(config)
@@ -1087,6 +1097,11 @@ fn run_ringline(cfg: EchoCfg) {
         .tls_send_zc_threshold(tls_send_zc_threshold)
         .tls_send_zc_registered(tls_send_zc_registered)
         .tls_send_zc_pool_huge_pages(tls_send_zc_pool_huge)
+        // `--registered-region` and `--tls-send-zc-threshold` measure
+        // zero-copy sends: keep them zero-copy where the kernel reports
+        // copying them (as on loopback) instead of falling back to copy
+        // sends (#842).
+        .zero_copy_copied_fallback(region.is_none() && tls_send_zc_threshold == 0)
         .tick_timeout_us(tick_timeout_us);
     let staged = match iowq_max_workers {
         Some(n) => staged.iowq_max_workers(n),

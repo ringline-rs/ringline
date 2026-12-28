@@ -4158,6 +4158,97 @@ mod tests {
         );
     }
 
+    /// Drive a one-slice zero-copy `Send` operation through fabricated
+    /// completions: a first submission that sent nothing (`-EAGAIN` with
+    /// `IORING_CQE_F_MORE`), a resubmission that sent all of it (with
+    /// `F_MORE`), then the two notifications, the first reporting a copy
+    /// (`IORING_NOTIF_USAGE_ZC_COPIED`) and the second reporting one when
+    /// `second_copied`. Returns the flags of the operation's final `F_NOTIF`
+    /// completion.
+    ///
+    /// The completions are fabricated, as the io_uring driver's tests of the
+    /// same accounting dispatch them, since on loopback every notification
+    /// reports a copy. No SQE of the operation reaches the kernel: a room
+    /// poll is marked armed so that the `-EAGAIN` arms none, and each
+    /// submission is counted as `push_op` counts it.
+    fn send_after_eagain_final_flags(second_copied: bool) -> u32 {
+        use crate::backend::completion_backend::contract::Harness;
+        const MORE: u32 = 1 << 1;
+        const NOTIF: u32 = 1 << 3;
+        const COPIED: i32 = i32::MIN;
+        let mut h = LoopbackHarness::with_setup(UringBackend::setup);
+        let mut b = h.setup();
+        let (fd, _peer) = h.stream(&mut b);
+        let slot = b.live_slot(fd).expect("a live slot");
+        let data = [7u8; 100];
+        let mut st = b.take_send_state();
+        st.iov.push(libc::iovec {
+            iov_base: data.as_ptr() as *mut libc::c_void,
+            iov_len: data.len(),
+        });
+        st.total = data.len();
+        st.zero_copy = true;
+        let user_data = 41;
+        // Counted in flight as `submit` counts it.
+        b.in_flight += 1;
+        let index = b.new_op(user_data, slot, Kind::Send(st));
+        b.ops[index as usize].room = Room::OneShot;
+        let main = encode(TAG_MAIN, index, b.ops[index as usize].generation);
+        let pretend_push = |b: &mut UringBackend| {
+            let e = &mut b.ops[index as usize];
+            e.sqes += 1;
+            let Kind::Send(st) = &mut e.kind else {
+                unreachable!()
+            };
+            st.sending = true;
+            st.zc_in_flight = true;
+            st.last_send_len = st.total - st.progress;
+            b.slots[slot].sqes += 1;
+            b.kernel_sqes += 1;
+        };
+
+        pretend_push(&mut b);
+        b.on_cqe(main, -libc::EAGAIN, MORE);
+        pretend_push(&mut b);
+        b.on_cqe(main, data.len() as i32, MORE);
+        b.on_cqe(main, COPIED, NOTIF);
+        b.on_cqe(main, if second_copied { COPIED } else { 0 }, NOTIF);
+
+        let mut out = Vec::new();
+        b.collect(&mut out);
+        let finals: Vec<&Completion> = out
+            .iter()
+            .filter(|c| c.user_data == user_data && c.flags & F_NOTIF != 0)
+            .collect();
+        assert_eq!(finals.len(), 1, "one final F_NOTIF completion: {out:?}");
+        let flags = finals[0].flags;
+        assert!(
+            out.iter()
+                .any(|c| c.user_data == user_data && c.flags & F_MORE != 0 && c.result == 100),
+            "the operation completed with F_MORE: {out:?}"
+        );
+        b.drain(&mut out, Instant::now() + Duration::from_secs(5))
+            .expect("drain");
+        flags
+    }
+
+    /// The copied report owed by a zero-copy submission that sent nothing
+    /// (`-EAGAIN`, `probe-eagain` in `experiments/zc-loopback-bench.rs`,
+    /// #842) is absorbed by `unsent_notifs`: when the resubmission's own
+    /// notification reports no copy, the operation's `F_NOTIF` carries no
+    /// `F_ZC_COPIED`, and the driver leaves the connection on zero-copy.
+    #[test]
+    fn a_copied_report_owed_by_a_send_that_sent_nothing_is_absorbed() {
+        assert_eq!(send_after_eagain_final_flags(false) & F_ZC_COPIED, 0);
+    }
+
+    /// Only the one owed report is absorbed: when the resubmission's own
+    /// notification reports a copy too, `F_NOTIF` carries `F_ZC_COPIED`.
+    #[test]
+    fn a_copied_report_beyond_those_owed_is_reported() {
+        assert_ne!(send_after_eagain_final_flags(true) & F_ZC_COPIED, 0);
+    }
+
     /// A stream send the kernel refuses with `-EAGAIN` counts in
     /// `pool::SEND_EAGAIN`, as on the io_uring driver.
     #[test]

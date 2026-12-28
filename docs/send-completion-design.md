@@ -151,8 +151,11 @@ counter `send_zc_copied`. From then on, until the slot is reused,
 plain `SEND`, and its guards drop at once. A send wider than a slot, or one
 that finds the pool empty, still goes out zero-copy, as below the threshold.
 Its TLS runs go out as copying `sendmsg`s, as a Unix-domain connection's do
-(`tls_zc_min`). The decision lasts for the rest of the connection, and no
-setting keeps zero-copy on such a connection. The
+(`tls_zc_min`). The decision lasts for the rest of the connection.
+`ConfigBuilder::zero_copy_copied_fallback(false)` turns the fallback off:
+the report then sets `ConnSendState::zc_copied_reported`, which
+`send_zc_copied` counts once per connection, and not `zc_copied`, so guarded
+sends and TLS runs go on as on an unflagged connection. The
 notification's `res` is otherwise ignored, as before. On the portable driver
 (a `ringline_uring_backend` build), `UringBackend` posts the operation's
 `F_NOTIF` with `F_ZC_COPIED` when any of its notifications reported a copy,

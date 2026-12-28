@@ -200,6 +200,9 @@ pub struct Config {
     /// batches are refused, once the slab is over half used. See
     /// `ConfigBuilder::zero_copy_hold_cap`.
     pub(crate) zero_copy_hold_cap: usize,
+    /// Whether a connection whose zero-copy send the kernel copied falls back
+    /// to copy sends. See `ConfigBuilder::zero_copy_copied_fallback`.
+    pub(crate) zero_copy_copied_fallback: bool,
     /// Fault the send copy pool's pages in at worker startup instead of on
     /// first use. See `ConfigBuilder::prefault_buffers`.
     pub(crate) prefault_buffers: bool,
@@ -541,6 +544,7 @@ impl Default for Config {
             recv_direct_pool_max: 16 << 20,
             forward_hold_cap: 64,
             zero_copy_hold_cap: 16,
+            zero_copy_copied_fallback: true,
             // Off by default while the trade is being measured: prefaulting
             // converts a latent memory cost into an immediate one, which is
             // the intent but is also a behaviour change for anything that
@@ -1599,7 +1603,8 @@ impl ConfigBuilder {
     /// connection's guarded sends are copied into a send-pool slot whatever
     /// this threshold, when one slot can take them, for the rest of the
     /// connection; `ringline/pool` `send_zc_copied` counts such connections.
-    /// There is no setting that keeps zero-copy on such a connection.
+    /// [`zero_copy_copied_fallback(false)`](Self::zero_copy_copied_fallback)
+    /// keeps zero-copy on such a connection.
     ///
     /// Sends copied this way take send-pool slots, which
     /// [`zero_copy_hold_cap`](Self::zero_copy_hold_cap) does not bound: size
@@ -1609,6 +1614,30 @@ impl ConfigBuilder {
     /// connection sends it zero-copy ahead of the wait.
     pub fn send_zc_threshold(mut self, bytes: u32) -> Self {
         self.config.send_zc_threshold = bytes;
+        self
+    }
+
+    /// Whether a connection whose zero-copy send the kernel copied falls back
+    /// to copy sends (default `true`).
+    ///
+    /// With `true`, once the kernel reports that it copied one of a
+    /// connection's zero-copy sends (`IORING_NOTIF_USAGE_ZC_COPIED`, as on
+    /// loopback), that connection's guarded sends are copied into a
+    /// send-pool slot when one slot can take them, and its TLS runs go out
+    /// as copying `sendmsg`s, for the rest of the connection (see
+    /// [`send_zc_threshold`](Self::send_zc_threshold)). With `false`, such a
+    /// report changes nothing: guarded sends at or above
+    /// [`send_zc_threshold`](Self::send_zc_threshold) keep going out
+    /// zero-copy, `send_zc_threshold(0)` sends every guard zero-copy, and
+    /// [`tls_send_zc_threshold`](Self::tls_send_zc_threshold) keeps choosing
+    /// how TLS runs go out. `false` is for measuring zero-copy where the
+    /// kernel copies, such as over loopback. `ringline/pool` `send_zc_copied`
+    /// counts the connections that reported a copy either way.
+    ///
+    /// Applies on the io_uring driver and in a `--cfg ringline_uring_backend`
+    /// build; elsewhere nothing reports a copy, so it has no effect.
+    pub fn zero_copy_copied_fallback(mut self, on: bool) -> Self {
+        self.config.zero_copy_copied_fallback = on;
         self
     }
 
@@ -2687,5 +2716,15 @@ mod tests {
             .build()
             .expect("zero send_zc_threshold should be valid");
         assert_eq!(cfg.send_zc_threshold, 0);
+    }
+
+    #[test]
+    fn zero_copy_copied_fallback_defaults_on() {
+        assert!(Config::default().zero_copy_copied_fallback);
+        let cfg = ConfigBuilder::default()
+            .zero_copy_copied_fallback(false)
+            .build()
+            .expect("valid");
+        assert!(!cfg.zero_copy_copied_fallback);
     }
 }
