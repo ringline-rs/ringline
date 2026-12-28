@@ -2,8 +2,12 @@
 """Generate the RINGLINE-9 measurement specs, one per boot.
 
     python3 experiments/ringline-9/gen.py <bins_artifact>
+    python3 experiments/ringline-9/gen.py <bins_artifact> copy 32768
 
-writes experiments/ringline-9/measure-boot{1..4}.toml. Each boot runs two
+writes experiments/ringline-9/measure-boot{1..4}.toml (forward echo, the
+default send pool), or with `copy <slots>` measure-copy-boot{1..4}.toml: copy
+echo with a send pool of <slots> per worker, so no reply is refused for lack
+of send capacity (the follow-up arm; see the doc). Each boot runs two
 rounds over the six cells (1,024 / 10,000 / 16,384 connections x 256 B /
 64 KiB), in an order rotated per boot and reversed in the second round, so no
 cell always runs first or after the same neighbour. Every run starts a fresh
@@ -61,7 +65,7 @@ def runs_for_boot(boot):
     return order + list(reversed(order))
 
 
-def spec(boot, bins):
+def spec(boot, bins, mode="forward", slots=None):
     runs = runs_for_boot(boot)
     out = []
     w = out.append
@@ -69,7 +73,10 @@ def spec(boot, bins):
     w("# RINGLINE-9 receive-starvation recheck, boot %d of %d. Run order:" % (boot, BOOTS))
     for i, (c, msg) in enumerate(runs, 1):
         w("#   run %02d: %d connections x %d B" % (i, c, msg))
-    w('name = "ringline-9 starvation recheck boot %d"' % boot)
+    if mode == "forward":
+        w('name = "ringline-9 starvation recheck boot %d"' % boot)
+    else:
+        w('name = "ringline-9 starvation recheck %s-%d boot %d"' % (mode, slots, boot))
     w("")
     w("[params]")
     w('bins_artifact = "%s"' % bins)
@@ -92,8 +99,9 @@ def spec(boot, bins):
         w("payload = '''\nsudo prlimit --nofile=1048576:1048576 --memlock=unlimited:unlimited --pid $$")
         w("cat /proc/net/netstat > /home/anvil/runs/netstat-before-%s" % tag)
         w("exec /home/anvil/out/bench-server --runtime ringline --addr %s:%d --workers %d "
-          "--msg-size %d --echo-mode forward --metrics-out /home/anvil/runs/srv-%s.json "
-          "> /home/anvil/runs/srv-%s.log 2>&1\n'''\n" % (SERVER_IP, PORT, WORKERS, msg, tag, tag))
+          "--msg-size %d --echo-mode %s%s --metrics-out /home/anvil/runs/srv-%s.json "
+          "> /home/anvil/runs/srv-%s.log 2>&1\n'''\n" % (SERVER_IP, PORT, WORKERS, msg, mode,
+          "" if slots is None else " --send-pool-slots %d" % slots, tag, tag))
         w('[[jobs.steps]]\ntype = "anvil-vm"\nmode = "exec"\npayload_timeout = 120')
         w("payload = '''\nfor i in $(seq 1 60); do grep -q 'bench-server: ready' /home/anvil/runs/srv-%s.log 2>/dev/null && break; sleep 1; done" % tag)
         w("cat /home/anvil/runs/srv-%s.log\ngrep -q 'bench-server: ready' /home/anvil/runs/srv-%s.log\n'''\n" % (tag, tag))
@@ -104,9 +112,12 @@ def spec(boot, bins):
         w("for i in $(seq 1 30); do [ -s runs/srv-%s.json ] && break; sleep 1; done" % tag)
         w("cat /proc/net/netstat > runs/netstat-after-%s" % tag)
         w("tail -5 runs/srv-%s.log" % tag)
-        w("python3 summary.py %s runs/srv-%s.json runs/netstat-before-%s runs/netstat-after-%s"
-          " | sed 's/$/ conns=%d msg=%d/' | tee -a runs/server-summary.txt\nexit 0\n'''\n"
-          % (tag, tag, tag, tag, c, msg))
+        w(("python3 summary.py %s runs/srv-%s.json runs/netstat-before-%s runs/netstat-after-%s"
+           % (tag, tag, tag, tag))
+          + (" | sed 's/$/ conns=%d msg=%d/'" % (c, msg) if mode == "forward" else
+             " | sed \"s/$/ conns=%d msg=%d send_refusals=$(grep -c failed runs/srv-%s.log)/\""
+             % (c, msg, tag))
+          + " | tee -a runs/server-summary.txt\nexit 0\n'''\n")
     w('[[jobs.steps]]\ntype = "anvil-vm"\nmode = "exec"\nupload = true')
     w('artifacts = ["/home/anvil/server-runs.tgz"]')
     w("payload = '''\ncd /home/anvil && cat runs/server-summary.txt && tar czf server-runs.tgz runs\n'''\n")
@@ -147,6 +158,12 @@ def spec(boot, bins):
 def main():
     bins = sys.argv[1]
     here = Path(__file__).parent
+    if len(sys.argv) > 2:
+        mode, slots = sys.argv[2], int(sys.argv[3])
+        for boot in range(1, BOOTS + 1):
+            (here / ("measure-%s-boot%d.toml" % (mode, boot))).write_text(
+                spec(boot, bins, mode, slots))
+        return
     for boot in range(1, BOOTS + 1):
         (here / ("measure-boot%d.toml" % boot)).write_text(spec(boot, bins))
 
