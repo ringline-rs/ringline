@@ -112,8 +112,8 @@ enum CopiedFallback {
     On,
     /// Keep sending zero-copy.
     Off,
-    /// The mode's default: off with `--protocol segcache` or
-    /// `--tls-send-zc-threshold` above 0, on otherwise.
+    /// The mode's default: off with `--protocol segcache`, or for the
+    /// echo server with `--tls-send-zc-threshold` above 0; on otherwise.
     Auto,
 }
 
@@ -511,9 +511,9 @@ struct Args {
     /// (ringline) Whether a connection whose zero-copy send the kernel
     /// reported copying, as every loopback send is, falls back to copy sends
     /// (`ConfigBuilder::zero_copy_copied_fallback`). `on` falls back, `off`
-    /// keeps sending zero-copy. `auto` is off with `--protocol segcache` or
-    /// `--tls-send-zc-threshold` above 0, and on otherwise, including with
-    /// `--registered-region` and the proxy.
+    /// keeps sending zero-copy. `auto` is off with `--protocol segcache`,
+    /// or for the echo server with `--tls-send-zc-threshold` above 0; on
+    /// otherwise, including with `--registered-region` and the proxy.
     #[arg(long, value_enum, default_value_t = CopiedFallback::Auto)]
     zc_copied_fallback: CopiedFallback,
 }
@@ -830,7 +830,7 @@ fn run_ringline_proxy(cfg: ProxyCfg) {
     // server down instead of ending the process.
     ringline::signal::install();
     eprintln!(
-        "bench-server: ready (backend={RINGLINE_BACKEND}, proxy -> {backend}, api={api_name})"
+        "bench-server: ready (backend={RINGLINE_BACKEND}, proxy -> {backend}, api={api_name}, zc_copied_fallback={zc_copied_fallback})"
     );
     shutdown.wait_on_signal();
     dump_runtime_metrics(metrics_out.as_deref());
@@ -883,7 +883,10 @@ fn run_ringline_segcache(cfg: SegcacheCfg) {
     // Installed before the ready line, so a signal sent after it shuts the
     // server down instead of ending the process.
     ringline::signal::install();
-    eprintln!("bench-server: ready (backend={RINGLINE_BACKEND}, protocol=segcache)");
+    eprintln!(
+        "bench-server: ready (backend={RINGLINE_BACKEND}, protocol=segcache, zc_copied_fallback={})",
+        cfg.zc_copied_fallback
+    );
     shutdown.wait_on_signal();
     dump_runtime_metrics(cfg.metrics_out.as_deref());
     segcache::print_summary();
@@ -1213,7 +1216,7 @@ fn run_ringline(cfg: EchoCfg) {
     // server down instead of ending the process.
     ringline::signal::install();
     eprintln!(
-        "bench-server: ready (backend={RINGLINE_BACKEND}, echo_mode={mode}, sqpoll={}, service_time={service_time_us}us/req)",
+        "bench-server: ready (backend={RINGLINE_BACKEND}, echo_mode={mode}, sqpoll={}, service_time={service_time_us}us/req, zc_copied_fallback={zc_copied_fallback})",
         sqpoll.is_some()
     );
 
