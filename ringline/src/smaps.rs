@@ -327,10 +327,12 @@ impl Cache {
 ///   and collapsed nothing while a collapse of a whole block in the same
 ///   mapping succeeded. It also fails with `EINVAL` for every mapping after
 ///   `PR_SET_THP_DISABLE`, on a mapping no page of which has been touched,
-///   and on a mapping that holds no aligned block, so each check first
+///   and on a mapping that holds no aligned block. So each check first
 ///   tries it on a scratch mapping, with and without the advice, and gives
-///   `None` unless the two differ that way; and a mapping with no aligned
-///   block gives `None`.
+///   `None` unless the two differ that way, and a mapping with no aligned
+///   block gives `None`. A mapping the cache asks about holds an anchor, and
+///   registering the anchor's region faulted its pages in; a mapping put in
+///   its place without being touched is what the anchors exist to rule out.
 #[cfg(target_os = "linux")]
 pub(crate) struct Kernel;
 
