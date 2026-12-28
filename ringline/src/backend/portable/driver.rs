@@ -8645,6 +8645,39 @@ pub(crate) mod tests {
         }
     }
 
+    /// A connection whose zero-copy sends the kernel copied
+    /// (`ConnSendState::zc_copied`, #842) sends a TLS run at the threshold
+    /// with a copying `SendMsg`, where the same run on an unflagged
+    /// connection goes out as `SendMsgZc`.
+    #[cfg(uring_engine_only)]
+    #[test]
+    fn tls_runs_on_a_connection_whose_zero_copy_sends_were_copied_are_copied() {
+        use crate::backend::uring::sqe::Op;
+        let payload = vec![b'c'; TLS_ZC_PLAINTEXT];
+        for flagged in [false, true] {
+            let (mut driver, _wake) = tls_zc_driver(1);
+            let (conn_index, conn, mut client, _peer) = attach_tls_conn_with_peer(&mut driver);
+            driver.send_queues[conn_index as usize].zc_copied = flagged;
+            driver.make_ctx().send(conn, &payload).expect("send");
+            driver.backend.clear_last_pushed_op();
+            driver.submit_dirty_sends();
+            let op = driver.backend.last_pushed_op();
+            if flagged {
+                assert!(
+                    matches!(op, Some(Op::SendMsg { .. })),
+                    "flagged: expected SendMsg, got {op:?}"
+                );
+                assert_eq!(driver.send_slab.zc_slots(), 0);
+            } else {
+                assert!(
+                    matches!(op, Some(Op::SendMsgZc { .. })),
+                    "unflagged: expected SendMsgZc, got {op:?}"
+                );
+            }
+            let _ = pump_tls_zc_and_read(&mut driver, conn_index, &mut client);
+        }
+    }
+
     /// Zero-copy TLS runs stay within half the send pool regardless of other
     /// pool usage: non-ZC slots do not turn ZC off, and once ZC runs would
     /// exceed half the pool `TLS_ZC_POOL::REFUSED` increments and the run
