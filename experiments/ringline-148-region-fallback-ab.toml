@@ -1,0 +1,176 @@
+# RINGLINE-148: registered-region (fixed-buffer) guard sends on loopback,
+# with the zero-copy copied-report fallback on against off.
+#
+# On loopback every zero-copy notification reports IORING_NOTIF_USAGE_ZC_COPIED.
+# With `zero_copy_copied_fallback(true)` a connection switches its guarded
+# sends to pool copy sends after the first such report; with `false` it keeps
+# sending each reply as a fixed-buffer SEND_ZC from the registered region.
+#
+# bench-server hard-codes the knob to false in `--registered-region` mode, so
+# the payload rewrites that one call to read RL_ZC_COPIED_FALLBACK from the
+# environment (1 = on, 0 = off, unset = the code's default). One binary; the
+# arms differ only in that variable. No repository change.
+#
+# Server: bench-server, ringline io_uring driver, 1 worker on CPU 0,
+# `--echo-mode copy --registered-region --region-pages base` (one guard part).
+# Base pages: on a huge-page region the fixed-buffer probe reports
+# Overcharged on 6.12 and later and turns fixed-buffer sends off
+# (docs/fixed-buffer-sends.md), so that region would not test them.
+# Client: bench-client on the other CPUs (taskset), closed loop.
+# Sizes: 16384 and 65536 (at or above send_zc_threshold 4096: the arms
+# under test) and 2048 (below it: every reply is copied into the pool on both
+# arms, so the knob must show no effect; the control).
+#
+# Each round runs on/off/off/on, the next off/on/on/off (ABBA, BAAB). The two
+# `on` runs of a round (on_a, on_b) are the A-vs-A pair for the noise floor.
+# Every run is a fresh server process.
+#
+# Per run: client ops/s; server process CPU ns per reply (process_cpu_ns /
+# region_replies, whole server lifetime); send_fixed_buffer (fixed-buffer
+# sends counted) and cqe_by_tag send / send_msg_zc as the arm check: `off`
+# must show send_fixed_buffer = replies and cqe send 0; `on` must show
+# send_fixed_buffer and send_msg_zc a few per connection and the rest as cqe
+# send; the 2048 control must show send_fixed_buffer 0 and send_msg_zc 0 on
+# both arms. ringline/pool send_zc_copied counts connections with a copied
+# report on both arms, so it is recorded but is not the arm check.
+#
+#   CTX=<context id>
+#   systemslab submit experiments/ringline-148-region-fallback-ab.toml --context "$CTX"
+name = "RINGLINE-148 region fallback A/B ({image})"
+
+[params]
+ref     = "c31a0cdb"
+repo    = "https://github.com/ringline-rs/ringline"
+image   = "debian-13-6.12"
+sizes   = "16384 65536 2048"
+rounds  = "6"
+clients = "16"
+depth   = "4"
+warmup  = "2"
+secs    = "8"
+
+[[jobs]]
+name = "bench"
+tags = ["validation"]
+
+[[jobs.steps]]
+uses = "anvil-vm"
+
+[jobs.steps.with]
+shape = "z4.c"
+image = "{image}"
+slots = 1
+memory_gib = 8
+ports = 0
+gpu = false
+boot_timeout = 600
+payload_timeout = 4800
+upload = true
+artifacts = ["/home/anvil/bench.log", "/home/anvil/runs.tgz"]
+payload = '''
+set -uo pipefail
+cd /home/anvil
+{
+  cat /etc/anvil-instance.json 2>/dev/null; echo
+  uname -srm; rustc --version
+  N=$(nproc); echo "nproc=$N"
+  [ "$N" -ge 4 ] || { echo "TOO FEW CPUS"; exit 1; }
+  sudo -n true || { echo "NO SUDO"; exit 1; }
+  sudo prlimit --pid $$ --memlock=unlimited:unlimited --nofile=65536:65536 || { echo "PRLIMIT FAILED"; exit 1; }
+  echo "memlock=$(ulimit -l) nofile=$(ulimit -n)"
+  git clone -q {repo} src && git -C src checkout -q {ref} || { echo "CHECKOUT FAILED"; exit 1; }
+  cd src && git log --oneline -1
+  F=ringline-bench/src/bin/server.rs
+  python3 - $F <<'PY' || { echo "PATCH FAILED"; exit 1; }
+import sys
+f = sys.argv[1]
+s = open(f).read()
+old = ".zero_copy_copied_fallback(region.is_none() && tls_send_zc_threshold == 0)"
+new = (".zero_copy_copied_fallback(std::env::var(\"RL_ZC_COPIED_FALLBACK\")"
+       ".map_or(region.is_none() && tls_send_zc_threshold == 0, |v| v == \"1\"))")
+n = s.count(old)
+print("PATCH SITES", n)
+if n != 1:
+    sys.exit(1)
+open(f, "w").write(s.replace(old, new))
+PY
+  grep -n 'RL_ZC_COPIED_FALLBACK' $F || { echo "PATCH FAILED"; exit 1; }
+  git diff --stat
+  cargo build --locked --release -q -p ringline-bench --bin bench-server --bin bench-client \
+    || { echo "BUILD FAILED"; exit 1; }
+  S=$PWD/target/release/bench-server; C=$PWD/target/release/bench-client
+  got=$($S --print-backend); echo "backend=$got"
+  [ "$got" = io_uring ] || { echo "BACKEND MISMATCH"; exit 1; }
+  cd /home/anvil; mkdir -p runs
+  CCPUS="2-$((N-1))"; CTHREADS=$((N-2))
+
+  run() {  # tag arm size
+    local tag=$1 arm=$2 size=$3 fb
+    [ "$arm" = on ] && fb=1 || fb=0
+    local p=runs/$tag
+    RL_ZC_COPIED_FALLBACK=$fb $S --runtime ringline --addr 127.0.0.1:0 --workers 1 --cpu-list 0 \
+      --echo-mode copy --registered-region --region-pages base --msg-size $size --metrics-out $p.metrics.json \
+      > $p.server.log 2>&1 &
+    local spid=$! addr=""
+    for i in $(seq 1 100); do
+      addr=$(grep -oP 'bench-server: bound \K\S+' $p.server.log 2>/dev/null) && grep -q 'ready' $p.server.log && break
+      sleep 0.1
+    done
+    [ -n "$addr" ] || { echo "RUN $tag rc=9 no bound addr"; kill -9 $spid; return; }
+    taskset -c $CCPUS $C --runtime ringline --addr $addr --clients {clients} --threads $CTHREADS \
+      --depth {depth} --msg-size $size --warmup {warmup} --duration {secs} > $p.client.json 2> $p.client.log
+    local crc=$?
+    kill -INT $spid; wait $spid; local src=$?
+    python3 - "$p" "$tag" "$arm" "$size" "$crc" "$src" <<'PY'
+import json, re, sys
+p, tag, arm, size, crc, src = sys.argv[1:]
+log = open(p + ".server.log").read()
+def g(k):
+    m = re.search(r"\b" + k + r"=(\S+)", log)
+    return m.group(1) if m else "NA"
+try:
+    ops = json.load(open(p + ".client.json"))["ops_per_sec"]
+except Exception as e:
+    ops = "NA"
+zcc = cs = cz = "NA"
+try:
+    for e in json.load(open(p + ".metrics.json")):
+        if e.get("op") == "send_zc_copied":
+            zcc = e["value"]
+        if e["name"] == "ringline/cqe_by_tag" and e.get("op") == "send":
+            cs = e["value"]
+        if e["name"] == "ringline/cqe_by_tag" and e.get("op") == "send_msg_zc":
+            cz = e["value"]
+except Exception:
+    pass
+rep, cpu = g("region_replies"), g("process_cpu_ns")
+cpo = "NA"
+if rep not in ("NA", "0") and cpu != "NA":
+    cpo = "%.1f" % (int(cpu) / int(rep))
+print("RUN %s arm=%s size=%s client_rc=%s server_rc=%s ops_per_sec=%s "
+      "region_replies=%s process_cpu_ns=%s cpu_ns_per_reply=%s "
+      "send_fixed_buffer=%s send_zc_copied=%s cqe_send=%s cqe_send_msg_zc=%s "
+      "region_send_failed=%s fbs=%s"
+      % (tag, arm, size, crc, src, ops, rep, cpu, cpo, g("send_fixed_buffer"),
+         zcc, cs, cz, g("region_send_failed"), g("region_fixed_buffer_sends")))
+PY
+  }
+
+  for r in $(seq 1 {rounds}); do
+    if [ $((r % 2)) = 1 ]; then order="on off off on"; else order="off on on off"; fi
+    for s in {sizes}; do
+      k=0; seen_on=0
+      for a in $order; do
+        k=$((k+1)); lbl=$a
+        if [ $a = on ]; then [ $seen_on = 0 ] && lbl=on_a || lbl=on_b; seen_on=1; fi
+        run r$r-s$s-p$k-$lbl $a $s
+      done
+    done
+  done
+  head -40 runs/r1-s16384-p1-*.server.log
+  tar czf runs.tgz runs
+  echo ALLDONE
+} 2>&1 | tee bench.log
+grep -q '^ALLDONE' bench.log || exit 1
+! grep -qE 'rc=[1-9]|BUILD FAILED|NO SUDO|MISMATCH' bench.log
+'''
