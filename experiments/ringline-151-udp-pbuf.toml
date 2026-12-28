@@ -1,0 +1,134 @@
+# RINGLINE-151: how much memory do UDP provided rings hold, how often does a
+# ring run empty, and how full is each selected buffer, under GRO-sized rings?
+#
+# experiments/ringline-151-udp-pbuf-bench.rs (staged on the context as
+# {bench}) is built as a ringline example at {rev}. One worker, SOCKETS UDP
+# sockets on loopback, an echo handler over `with_datagram`, two sender threads
+# pacing an aggregate datagram rate (SEGS > 1: one UDP_SEGMENT sendmsg of SEGS
+# datagrams, which loopback delivers to a UDP_GRO socket as one buffer). Each
+# run prints one RESULT line: per-window completions (one per selected buffer,
+# udp::DATAGRAMS_RECEIVED), empty-ring ends (pool::BUFFER_RING_EMPTY), payload
+# per completion, fill = payload / buffer size, loss, RssAnon.
+#
+# Prediction (in the context description, filed before the run): configured
+# ring memory = 66048 * 128 * sockets with GRO (516 MiB at 64 sockets);
+# empty-ring ends rare at 100k datagrams/s; fill ~0.4% for 256 B datagrams on
+# GRO buffers, ~93% for 1400 x 44 GSO flows. Refuted if empty-ring ends exceed
+# ~1/s per socket at 100k/s, or small-datagram waste is a large multiple at
+# 16-64 sockets. Control: GRO off, 256 B, 2048 B buffers: fill 12.5% (8x
+# waste), configured memory 32.25x smaller.
+#
+# Cells: g=GRO on 256 B, L=GRO on 1400x44, n=GRO off 256 B (control); the
+# number is sockets; u = unpaced (RATE=0); r20k = 20k/s; gS16b repeats gS16 as
+# the A-vs-A pair. Order rotates each round; {rounds} rounds.
+#
+#   systemslab submit experiments/ringline-151-udp-pbuf.toml --context <ctx>
+name = "ringline UDP provided-ring memory and fill (RINGLINE-151)"
+
+[params]
+repo   = "https://github.com/ringline-rs/ringline"
+rev    = "c31a0cdb9b5b9537bd2790b34b70ddbe0593b2a1"
+rounds = "4"
+bench  = "ringline-151-udp-pbuf-bench.rs"
+
+[[jobs]]
+name = "sweep"
+tags = ["validation"]
+
+[[jobs.steps]]
+uses = "systemslab/download-artifact"
+[jobs.steps.with]
+name = "{bench}"
+path = "bench.rs"
+
+[[jobs.steps]]
+uses = "anvil-vm"
+[jobs.steps.with]
+shape = "z4.c"
+slots = 1
+image = "debian-13-6.12"
+memory_gib = 8
+gpu = false
+boot_timeout = 600
+payload_timeout = 5400
+inputs = [{ src = "bench.rs", dest = "/home/anvil" }]
+artifacts = ["/home/anvil/sweep.log"]
+upload = true
+payload = '''
+set -uo pipefail
+cd /home/anvil
+exec > >(tee /home/anvil/sweep.log) 2>&1
+cat /etc/anvil-instance.json 2>/dev/null; echo
+uname -srm; nproc; rustc --version; grep -E "MemTotal|MemAvailable" /proc/meminfo
+cat /sys/kernel/mm/transparent_hugepage/enabled
+sysctl net.core.rmem_default net.core.rmem_max net.core.wmem_default
+ethtool -k lo 2>/dev/null | grep -E "generic-receive-offload|rx-gro-list|rx-udp-gro-forwarding" || true
+sudo -n true || { echo "NO SUDO"; exit 1; }
+ulimit -Sn 65536
+[ -f /home/anvil/bench.rs ] || { echo "BENCH SOURCE MISSING"; exit 1; }
+sha256sum /home/anvil/bench.rs
+git clone -q {repo} src && git -C src checkout -q {rev} || { echo "BUILD FAILED clone"; exit 1; }
+git -C src log --oneline -1
+cp /home/anvil/bench.rs src/ringline/examples/udp_pbuf_bench.rs
+(cd src && cargo build --locked --release -q -p ringline --example udp_pbuf_bench) || { echo "BUILD FAILED"; exit 1; }
+cp src/target/release/examples/udp_pbuf_bench /home/anvil/bench
+rm -rf src
+sha256sum bench
+
+run() {  # $1 label, rest: env
+  label=$1; shift
+  sleep 3
+  for attempt in 1 2 3; do
+    out=$(sudo prlimit --memlock=unlimited -- env "$@" LABEL=$label timeout 60 ./bench 2>&1); rc=$?
+    echo "$out" | grep -q "RingSetup" || break
+    echo "RETRY tag=$label attempt=$attempt (ring setup failed)"; sleep 5
+  done
+  echo "$out" | grep "^RESULT" | sed "s/^/$label /"
+  echo "$out" | grep -v "^RESULT" | tail -5 | sed "s/^/$label log: /"
+  echo "RUN tag=$label rc=$rc"
+}
+
+cell() {  # $1 cell name -> env
+  case $1 in
+    gS1)    echo "GRO=1 SOCKETS=1 SIZE=256 SEGS=1 RATE=100000" ;;
+    gS16)   echo "GRO=1 SOCKETS=16 SIZE=256 SEGS=1 RATE=100000" ;;
+    gS16b)  echo "GRO=1 SOCKETS=16 SIZE=256 SEGS=1 RATE=100000" ;;
+    gS64)   echo "GRO=1 SOCKETS=64 SIZE=256 SEGS=1 RATE=100000" ;;
+    gL1)    echo "GRO=1 SOCKETS=1 SIZE=1400 SEGS=44 RATE=100000" ;;
+    gL16)   echo "GRO=1 SOCKETS=16 SIZE=1400 SEGS=44 RATE=100000" ;;
+    gL64)   echo "GRO=1 SOCKETS=64 SIZE=1400 SEGS=44 RATE=100000" ;;
+    nS1)    echo "GRO=0 SOCKETS=1 SIZE=256 SEGS=1 RATE=100000" ;;
+    nS16)   echo "GRO=0 SOCKETS=16 SIZE=256 SEGS=1 RATE=100000" ;;
+    nS64)   echo "GRO=0 SOCKETS=64 SIZE=256 SEGS=1 RATE=100000" ;;
+    ugS16)  echo "GRO=1 SOCKETS=16 SIZE=256 SEGS=1 RATE=0" ;;
+    ugL16)  echo "GRO=1 SOCKETS=16 SIZE=1400 SEGS=44 RATE=0" ;;
+    unS16)  echo "GRO=0 SOCKETS=16 SIZE=256 SEGS=1 RATE=0" ;;
+    gS1r20k) echo "GRO=1 SOCKETS=1 SIZE=256 SEGS=1 RATE=20000" ;;
+    ugS1)   echo "GRO=1 SOCKETS=1 SIZE=256 SEGS=1 RATE=0" ;;
+    unS1)   echo "GRO=0 SOCKETS=1 SIZE=256 SEGS=1 RATE=0" ;;
+  esac
+}
+
+CELLS="gS1 gS16 gS64 gL1 gL16 gL64 nS1 nS16 nS64 gS16b ugS16 ugL16 unS16 gS1r20k ugS1 unS1"
+for r in $(seq 1 {rounds}); do
+  for c in $CELLS; do
+    run "r$r-$c" $(cell $c) WARMUP=2 SECS=10 SENDERS=2
+  done
+  CELLS="$(echo $CELLS | awk '{for(i=4;i<=NF;i++) printf "%s ", $i; print $1, $2, $3}')"
+done
+echo "SWEEP DONE"
+exit 0
+'''
+
+[[jobs.steps]]
+type = "shell"
+command = '''
+grep -q "SWEEP DONE" sweep.log || { echo "sweep did not finish"; exit 1; }
+! grep -q "BUILD FAILED\|NO SUDO\|BENCH SOURCE MISSING" sweep.log || { echo "setup failed"; exit 1; }
+want=$((16 * {rounds}))
+ok=$(grep -c "^RUN .* rc=0$" sweep.log || true)
+res=$(grep -c "^r[0-9]*-[A-Za-z0-9]* RESULT " sweep.log || true)
+echo "runs ok=$ok results=$res want=$want"
+[ "$ok" -eq "$want" ] && [ "$res" -eq "$want" ] || exit 1
+echo ok
+'''
