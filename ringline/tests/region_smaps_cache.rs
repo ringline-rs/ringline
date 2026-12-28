@@ -1,7 +1,9 @@
 //! `Runtime::register_region` keeps its read of `/proc/self/smaps` for later
 //! regions in a mapping that holds a registered region (RINGLINE-143). A
-//! later region must be decided as a new read would decide it. These check
-//! the changes `/proc/self/maps` does not show:
+//! later region is decided from the kept copy as in base pages only while
+//! the kernel shows its mapping advised as the copy does and a scan of the
+//! region finds no huge page. These check changes `/proc/self/maps` does
+//! not show:
 //!
 //! - the two ways a registered region's memory may be unmapped under the
 //!   caller contract, after `unregister_region` returns and after the
@@ -13,7 +15,9 @@
 //! - `MADV_HUGEPAGE`, a touch that faults huge pages in, and
 //!   `MADV_NOHUGEPAGE` again, over a part of the mapping not yet registered:
 //!   the mapping splits and merges back with the same line and flags, now
-//!   holding huge pages.
+//!   holding huge pages;
+//! - huge pages moved into that part by `mremap(MREMAP_FIXED)`, and by
+//!   `UFFDIO_MOVE`, neither of which allocates a huge page.
 //!
 //! Each reads the decision from the line ringline logs for each region,
 //! `region N (L bytes, in base pages)` or `..., not shown to be in base
@@ -408,6 +412,153 @@ fn huge_pages_faulted_into_an_unregistered_part_are_seen() {
         // The kernel had no free huge page to fault in: smaps shows the
         // mapping as before, and a region in it is in base pages.
         eprintln!("no huge page was faulted in; not checked");
+        finish(runtime, handles, &[head]);
+        return;
+    }
+    let (tail, base) = register(&runtime, slot.tail());
+    assert!(!base, "a mapping holding huge pages is not in base pages");
+    finish(runtime, handles, &[head, tail]);
+}
+
+/// Move `len` bytes of memory from `from` to `to` with
+/// `mremap(MREMAP_MAYMOVE | MREMAP_FIXED)`.
+fn move_memory(from: *mut u8, to: *mut u8, len: usize) {
+    // SAFETY: both inside the middle thirds of test reservations, neither
+    // registered.
+    let moved = unsafe {
+        libc::mremap(
+            from.cast(),
+            len,
+            len,
+            libc::MREMAP_MAYMOVE | libc::MREMAP_FIXED,
+            to.cast::<libc::c_void>(),
+        )
+    };
+    assert_eq!(
+        moved,
+        to.cast(),
+        "mremap: {}",
+        std::io::Error::last_os_error()
+    );
+}
+
+/// Huge pages moved by `mremap` into the part of a mapping not yet
+/// registered, from a mapping advised as it is, leave its line and flags as
+/// they were, and no huge page is allocated for it: a region registered
+/// after it is not in base pages.
+#[test]
+fn huge_pages_moved_in_by_mremap_are_seen() {
+    let _serial = serial();
+    if !decision_visible() {
+        return;
+    }
+    let (runtime, handles) = launch();
+    let slot = Slot::new();
+    let side = Slot::new();
+    slot.map(true, REGION);
+    let n = 2 * REGION;
+    // Fault huge pages in at the side, under the advice the slot has after.
+    move_memory(slot.tail(), side.tail(), n);
+    side.advise(side.tail(), n, libc::MADV_HUGEPAGE);
+    // SAFETY: the memory just moved to the side, not registered.
+    unsafe { std::ptr::write_bytes(side.tail(), 2, n) };
+    side.advise(side.tail(), n, libc::MADV_NOHUGEPAGE);
+    // Fill the hole the move left, as the mapping was.
+    // SAFETY: the hole in the slot's middle third.
+    let filled = unsafe {
+        libc::mmap(
+            slot.tail().cast(),
+            n,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED,
+            -1,
+            0,
+        )
+    };
+    assert_eq!(filled, slot.tail().cast(), "mmap the hole");
+    slot.advise(slot.tail(), n, libc::MADV_NOHUGEPAGE);
+    let line = slot.maps_line();
+    let (head, base) = register(&runtime, slot.head());
+    assert!(base, "the advised mapping is in base pages");
+
+    move_memory(side.tail(), slot.tail(), n);
+    assert_eq!(slot.maps_line(), line, "maps shows the same line");
+    if slot.anon_huge_kib() == 0 {
+        eprintln!("no huge page was faulted in; not checked");
+        finish(runtime, handles, &[head]);
+        return;
+    }
+    let (tail, base) = register(&runtime, slot.tail());
+    assert!(!base, "a mapping holding huge pages is not in base pages");
+    finish(runtime, handles, &[head, tail]);
+}
+
+/// Huge pages moved by `UFFDIO_MOVE` (Linux 6.8) into the part of a mapping
+/// not yet registered, from another mapping, leave its line and flags as
+/// they were: a region registered after it is not in base pages.
+#[test]
+fn huge_pages_moved_in_by_userfaultfd_are_seen() {
+    /// `_IOWR(0xAA, 0x3F, struct uffdio_api)`.
+    const UFFDIO_API: u64 = 0xc018_aa3f;
+    /// `_IOWR(0xAA, 0x00, struct uffdio_register)`.
+    const UFFDIO_REGISTER: u64 = 0xc020_aa00;
+    /// `_IOWR(0xAA, 0x05, struct uffdio_move)`.
+    const UFFDIO_MOVE: u64 = 0xc028_aa05;
+    const UFFD_API: u64 = 0xaa;
+    const UFFD_FEATURE_MOVE: u64 = 1 << 16;
+    const UFFD_USER_MODE_ONLY: libc::c_int = 1;
+    const UFFDIO_REGISTER_MODE_MISSING: u64 = 1;
+
+    let _serial = serial();
+    if !decision_visible() {
+        return;
+    }
+    let (runtime, handles) = launch();
+    let slot = Slot::new();
+    let side = Slot::new();
+    slot.map(true, REGION);
+    let n = 2 * REGION;
+    side.map(false, 0);
+    side.advise(side.tail(), n, libc::MADV_HUGEPAGE);
+    // SAFETY: inside the side's middle third, not registered.
+    unsafe { std::ptr::write_bytes(side.tail(), 2, n) };
+    side.advise(side.middle(), LEN, libc::MADV_NOHUGEPAGE);
+    let line = slot.maps_line();
+    let (head, base) = register(&runtime, slot.head());
+    assert!(base, "the advised mapping is in base pages");
+
+    // SAFETY: a new userfaultfd, closed below; each ioctl's argument is a
+    // local array laid out as the struct it names, and outlives the call.
+    let moved = unsafe {
+        let uffd = libc::syscall(libc::SYS_userfaultfd, libc::O_CLOEXEC | UFFD_USER_MODE_ONLY)
+            as libc::c_int;
+        let moved = uffd >= 0 && {
+            let mut api = [UFFD_API, UFFD_FEATURE_MOVE, 0];
+            let mut register = [
+                slot.tail() as u64,
+                n as u64,
+                UFFDIO_REGISTER_MODE_MISSING,
+                0,
+            ];
+            let mut mv = [slot.tail() as u64, side.tail() as u64, n as u64, 0, 0];
+            libc::ioctl(uffd, UFFDIO_API as _, api.as_mut_ptr()) == 0
+                && libc::ioctl(uffd, UFFDIO_REGISTER as _, register.as_mut_ptr()) == 0
+                && libc::ioctl(uffd, UFFDIO_MOVE as _, mv.as_mut_ptr()) == 0
+        };
+        let error = std::io::Error::last_os_error();
+        if uffd >= 0 {
+            libc::close(uffd);
+        }
+        moved.then_some(()).ok_or(error)
+    };
+    if let Err(e) = moved {
+        eprintln!("UFFDIO_MOVE cannot be used here ({e}); not checked");
+        finish(runtime, handles, &[head]);
+        return;
+    }
+    assert_eq!(slot.maps_line(), line, "maps shows the same line");
+    if slot.anon_huge_kib() == 0 {
+        eprintln!("no huge page was moved in; not checked");
         finish(runtime, handles, &[head]);
         return;
     }

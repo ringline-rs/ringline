@@ -255,7 +255,7 @@ pub(crate) fn in_base_pages(cache: &Mutex<smaps::Cache>, region: &MemoryRegion) 
             start,
             len,
             smaps::thp_configured(),
-            &smaps::Kernel,
+            &smaps::Kernel::new(),
             || std::fs::read_to_string("/proc/self/smaps").ok(),
         )
         .is_some_and(|smaps| in_base_pages_by(smaps, region))
