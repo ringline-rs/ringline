@@ -658,31 +658,156 @@ pub(crate) struct ConnectRetry {
     pub(crate) delay: std::time::Duration,
 }
 
-/// Schedule the next push of `conn_index`'s Connect, refused at `now` (by
-/// the ring, or by a full Unix backlog): after `PUSH_RETRY_BACKOFF_MIN` the
-/// first time, and after twice the previous wait, up to
-/// `PUSH_RETRY_BACKOFF_MAX`, each time after.
-pub(crate) fn schedule_connect_retry(
-    retries: &mut Vec<ConnectRetry>,
-    conn_index: u32,
-    generation: u32,
-    now: std::time::Instant,
-) {
-    let pos = retries
-        .iter()
-        .position(|r| r.conn_index == conn_index && r.generation == generation)
-        .unwrap_or_else(|| {
-            retries.push(ConnectRetry {
-                conn_index,
-                generation,
-                next_at: None,
-                delay: PUSH_RETRY_BACKOFF_MIN,
-            });
-            retries.len() - 1
-        });
-    let entry = &mut retries[pos];
-    entry.next_at = Some(now + entry.delay);
-    entry.delay = (entry.delay * 2).min(PUSH_RETRY_BACKOFF_MAX);
+/// The worker's `ConnectRetry` entries, at most one per connection slot.
+///
+/// The entries are indexed by `conn_index`, so scheduling a retry and
+/// finding a connect's entry take no scan, and the entries waiting for their
+/// next push are on a min-heap of `(next_at, conn_index, generation)`, so the
+/// wait bound (`next_deadline`) and the due retries (`pop_due`) take no scan
+/// either. A heap item is stale, and is dropped when it reaches the top, once
+/// its slot's entry is gone, belongs to another generation, or has another
+/// `next_at`; each item stands for one scheduled push, so the heap holds at
+/// most one live item per entry and the stale ones are gone by the time they
+/// would have come due.
+#[derive(Debug)]
+pub(crate) struct ConnectRetries {
+    slots: Vec<Option<ConnectRetry>>,
+    due: std::collections::BinaryHeap<std::cmp::Reverse<(std::time::Instant, u32, u32)>>,
+    len: usize,
+}
+
+impl ConnectRetries {
+    /// No entries, for a table of `max_connections` slots.
+    pub(crate) fn new(max_connections: u32) -> Self {
+        Self {
+            slots: vec![None; max_connections as usize],
+            due: std::collections::BinaryHeap::new(),
+            len: 0,
+        }
+    }
+
+    /// How many connects have an entry.
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether no connect has an entry.
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// The one entry there is; panics unless there is exactly one.
+    #[cfg(test)]
+    pub(crate) fn only(&self) -> &ConnectRetry {
+        assert_eq!(self.len, 1, "expected exactly one connect retry");
+        self.slots.iter().flatten().next().expect("one entry")
+    }
+
+    /// `conn_index`'s entry, if it belongs to `generation`.
+    pub(crate) fn get(&self, conn_index: u32, generation: u32) -> Option<&ConnectRetry> {
+        self.slots
+            .get(conn_index as usize)?
+            .as_ref()
+            .filter(|r| r.generation == generation)
+    }
+
+    /// Remove `conn_index`'s entry if it belongs to `generation`, returning
+    /// it. A heap item for it goes stale.
+    pub(crate) fn remove(&mut self, conn_index: u32, generation: u32) -> Option<ConnectRetry> {
+        let slot = self.slots.get_mut(conn_index as usize)?;
+        if slot.is_some_and(|r| r.generation == generation) {
+            self.len -= 1;
+            slot.take()
+        } else {
+            None
+        }
+    }
+
+    /// Record that `conn_index`'s Connect is in the kernel again: its entry,
+    /// if it belongs to `generation`, waits for no push.
+    pub(crate) fn mark_pushed(&mut self, conn_index: u32, generation: u32) {
+        if let Some(Some(r)) = self.slots.get_mut(conn_index as usize)
+            && r.generation == generation
+        {
+            r.next_at = None;
+        }
+    }
+
+    /// Schedule the next push of `conn_index`'s Connect, refused at `now`
+    /// (by the ring, or by a full Unix backlog): after
+    /// `PUSH_RETRY_BACKOFF_MIN` the first time, and after twice the previous
+    /// wait, up to `PUSH_RETRY_BACKOFF_MAX`, each time after. An entry left
+    /// by an earlier occupant of the slot is replaced.
+    pub(crate) fn schedule(&mut self, conn_index: u32, generation: u32, now: std::time::Instant) {
+        let slot = &mut self.slots[conn_index as usize];
+        let entry = match slot {
+            Some(r) if r.generation == generation => r,
+            _ => {
+                if slot.is_none() {
+                    self.len += 1;
+                }
+                slot.insert(ConnectRetry {
+                    conn_index,
+                    generation,
+                    next_at: None,
+                    delay: PUSH_RETRY_BACKOFF_MIN,
+                })
+            }
+        };
+        let at = now + entry.delay;
+        entry.next_at = Some(at);
+        entry.delay = (entry.delay * 2).min(PUSH_RETRY_BACKOFF_MAX);
+        self.due
+            .push(std::cmp::Reverse((at, conn_index, generation)));
+    }
+
+    /// Whether a heap item still stands for its entry's scheduled push.
+    fn is_live(&self, at: std::time::Instant, conn_index: u32, generation: u32) -> bool {
+        self.get(conn_index, generation)
+            .is_some_and(|r| r.next_at == Some(at))
+    }
+
+    /// Drop the stale items at the top of the heap.
+    fn drop_stale(&mut self) {
+        while let Some(&std::cmp::Reverse((at, ci, generation))) = self.due.peek() {
+            if self.is_live(at, ci, generation) {
+                return;
+            }
+            self.due.pop();
+        }
+    }
+
+    /// The earliest scheduled push; part of `Driver::next_deadline`.
+    pub(crate) fn next_deadline(&mut self) -> Option<std::time::Instant> {
+        self.drop_stale();
+        self.due.peek().map(|r| r.0.0)
+    }
+
+    /// Take the next entry whose push is due at `now`, earliest first. Its
+    /// `next_at` stays set: the caller pushes it and calls `mark_pushed`,
+    /// schedules it again, removes it, or puts it back with `put_back`.
+    pub(crate) fn pop_due(&mut self, now: std::time::Instant) -> Option<ConnectRetry> {
+        self.drop_stale();
+        let &std::cmp::Reverse((at, ci, generation)) = self.due.peek()?;
+        if at > now {
+            return None;
+        }
+        self.due.pop();
+        self.get(ci, generation).copied()
+    }
+
+    /// Put back on the heap an entry `pop_due` returned and the caller left
+    /// scheduled, so it bounds the wait again.
+    pub(crate) fn put_back(&mut self, entry: &ConnectRetry) {
+        if let Some(at) = entry.next_at
+            && self.is_live(at, entry.conn_index, entry.generation)
+        {
+            self.due
+                .push(std::cmp::Reverse((at, entry.conn_index, entry.generation)));
+        }
+    }
 }
 
 /// A worker's multishot accept on one merged listener.
@@ -857,7 +982,7 @@ pub(crate) struct Driver {
     /// Connects with a timeout whose push the ring refused, or that a full
     /// Unix listener backlog refused with `EAGAIN`, pushed again until their
     /// connect deadline (`AsyncEventLoop::retry_connects`).
-    pub(crate) connect_retries: Vec<ConnectRetry>,
+    pub(crate) connect_retries: ConnectRetries,
     /// Pre-allocated batch buffer for draining CQEs.
     /// Tuple: (user_data, result, flags).
     pub(crate) cqe_batch: Vec<(u64, i32, u32)>,
@@ -1428,7 +1553,7 @@ impl Driver {
             connect_addr_lens,
             connect_deadlines: crate::backend::uring::connect_deadlines::ConnectDeadlines::new(),
             pending_connect_cancels: Vec::new(),
-            connect_retries: Vec::new(),
+            connect_retries: ConnectRetries::new(config.max_connections),
             cqe_batch: Vec::with_capacity(config.sq_entries as usize * 4),
             cqe_cursor: 0,
             tcp_nodelay: config.tcp_nodelay,
@@ -1733,7 +1858,7 @@ impl Driver {
                 state.close_pending.then_some(state.close_notify_deadline)?
             })
             .min();
-        let unix_connect = self.connect_retries.iter().filter_map(|r| r.next_at).min();
+        let unix_connect = self.connect_retries.next_deadline();
         [
             self.handshake_deadlines.next_deadline(),
             close,
@@ -1771,14 +1896,14 @@ impl Driver {
     }
 
     /// Schedule the next push of `conn_index`'s Connect; see
-    /// [`schedule_connect_retry`].
+    /// [`ConnectRetries::schedule`].
     pub(crate) fn schedule_connect_retry(
         &mut self,
         conn_index: u32,
         generation: u32,
         now: std::time::Instant,
     ) {
-        schedule_connect_retry(&mut self.connect_retries, conn_index, generation, now);
+        self.connect_retries.schedule(conn_index, generation, now);
     }
 
     /// Park a zero-copy slab entry's resubmission, as a refused push does.
@@ -4491,5 +4616,103 @@ mod udp_socket_tests {
             udp_max_payload(&"[::ffff:127.0.0.1]:1".parse().unwrap()),
             65_507
         );
+    }
+}
+
+#[cfg(test)]
+mod connect_retry_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// Due entries come out earliest first, and only once due; one the
+    /// caller marks pushed leaves the wait bound.
+    #[test]
+    fn due_entries_come_out_earliest_first() {
+        let mut r = ConnectRetries::new(8);
+        let t0 = Instant::now();
+        r.schedule(3, 1, t0 + Duration::from_millis(2));
+        r.schedule(5, 1, t0);
+        r.schedule(1, 1, t0 + Duration::from_millis(1));
+        assert_eq!(r.len(), 3);
+        assert_eq!(r.next_deadline(), Some(t0 + PUSH_RETRY_BACKOFF_MIN));
+        assert!(r.pop_due(t0).is_none(), "nothing is due yet");
+        let late = t0 + Duration::from_secs(1);
+        let order: Vec<u32> = std::iter::from_fn(|| {
+            let e = r.pop_due(late)?;
+            r.mark_pushed(e.conn_index, e.generation);
+            Some(e.conn_index)
+        })
+        .collect();
+        assert_eq!(order, [5, 1, 3]);
+        assert_eq!(r.len(), 3, "pushed entries keep their backoff");
+        assert_eq!(r.next_deadline(), None, "no push is scheduled");
+    }
+
+    /// A retry scheduled again keeps doubling its wait, and its earlier heap
+    /// item is stale: the entry comes out once, at its latest time.
+    #[test]
+    fn rescheduling_doubles_the_wait_and_leaves_one_live_item() {
+        let mut r = ConnectRetries::new(4);
+        let t0 = Instant::now();
+        r.schedule(2, 7, t0);
+        let first = r.get(2, 7).unwrap().next_at.unwrap();
+        assert_eq!(first, t0 + PUSH_RETRY_BACKOFF_MIN);
+        r.schedule(2, 7, t0);
+        let second = r.get(2, 7).unwrap().next_at.unwrap();
+        assert_eq!(second, t0 + 2 * PUSH_RETRY_BACKOFF_MIN);
+        assert_eq!(r.len(), 1);
+        assert_eq!(r.next_deadline(), Some(second), "the first item is stale");
+        let late = t0 + Duration::from_secs(1);
+        assert_eq!(r.pop_due(late).unwrap().next_at, Some(second));
+        assert!(r.pop_due(late).is_none());
+        for _ in 0..16 {
+            r.schedule(2, 7, t0);
+        }
+        assert_eq!(r.get(2, 7).unwrap().delay, PUSH_RETRY_BACKOFF_MAX);
+    }
+
+    /// An entry is found, removed and replaced only under its generation: a
+    /// later occupant of the slot starts a fresh backoff, and the earlier
+    /// occupant's heap item does not come due for it.
+    #[test]
+    fn entries_are_kept_per_generation() {
+        let mut r = ConnectRetries::new(4);
+        let t0 = Instant::now();
+        r.schedule(1, 1, t0);
+        r.schedule(1, 1, t0);
+        assert!(r.get(1, 2).is_none());
+        assert!(r.remove(1, 2).is_none());
+        assert_eq!(r.len(), 1);
+        r.schedule(1, 2, t0 + Duration::from_millis(5));
+        assert_eq!(r.len(), 1, "the earlier occupant's entry is replaced");
+        let e = *r.get(1, 2).unwrap();
+        assert_eq!(e.delay, 2 * PUSH_RETRY_BACKOFF_MIN, "a fresh backoff");
+        let late = t0 + Duration::from_secs(1);
+        let popped = r.pop_due(late).unwrap();
+        assert_eq!((popped.generation, popped.next_at), (2, e.next_at));
+        assert!(r.pop_due(late).is_none());
+        assert_eq!(r.remove(1, 2).map(|e| e.generation), Some(2));
+        assert!(r.is_empty());
+        assert_eq!(r.next_deadline(), None);
+    }
+
+    /// An entry put back after `pop_due` bounds the wait again; one removed
+    /// in between is not put back.
+    #[test]
+    fn put_back_restores_only_a_live_entry() {
+        let mut r = ConnectRetries::new(4);
+        let t0 = Instant::now();
+        r.schedule(0, 1, t0);
+        r.schedule(3, 1, t0);
+        let late = t0 + Duration::from_secs(1);
+        let a = r.pop_due(late).unwrap();
+        let b = r.pop_due(late).unwrap();
+        assert_eq!(r.next_deadline(), None);
+        r.remove(b.conn_index, b.generation);
+        r.put_back(&a);
+        r.put_back(&b);
+        assert_eq!(r.next_deadline(), a.next_at);
+        assert_eq!(r.pop_due(late).map(|e| e.conn_index), Some(a.conn_index));
+        assert!(r.pop_due(late).is_none());
     }
 }

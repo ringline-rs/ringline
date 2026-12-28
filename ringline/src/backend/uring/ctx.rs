@@ -43,7 +43,7 @@ pub(crate) struct DriverCtx<'a> {
         &'a mut crate::backend::uring::connect_deadlines::ConnectDeadlines,
     /// The worker's connects to push again (`Driver::connect_retries`).
     #[cfg(has_io_uring)]
-    pub(crate) connect_retries: &'a mut Vec<crate::backend::uring::driver::ConnectRetry>,
+    pub(crate) connect_retries: &'a mut crate::backend::uring::driver::ConnectRetries,
     /// Connection indices with armed `close_notify_deadline`s. See the
     /// matching field on `backend::uring::driver::Driver` — the event
     /// loop's deadline check iterates this instead of all send queues
@@ -531,12 +531,8 @@ impl<'a> DriverCtx<'a> {
             return Ok(());
         };
         if timeout.is_some() {
-            crate::backend::uring::driver::schedule_connect_retry(
-                self.connect_retries,
-                conn_index,
-                generation,
-                std::time::Instant::now(),
-            );
+            self.connect_retries
+                .schedule(conn_index, generation, std::time::Instant::now());
             return Ok(());
         }
         if let Some(cs) = self.core.connections.get_mut(conn_index) {
