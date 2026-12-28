@@ -28,26 +28,14 @@ pub(crate) fn base_pages_in(smaps: &str, start: usize, len: usize, thp: bool) ->
         return false;
     }
     let mut covered = start;
-    let mut lines = smaps.lines().peekable();
-    while let Some(header) = lines.next() {
-        let Some((vstart, vend, inode)) = parse_header(header) else {
-            continue;
-        };
-        // The mapping's field lines, up to the next header.
-        let mut fields = Vec::new();
-        while let Some(line) = lines.peek() {
-            if parse_header(line).is_some() {
-                break;
-            }
-            fields.push(lines.next().unwrap_or_default());
-        }
-        if vend <= start || vstart >= end {
+    for m in mappings(smaps) {
+        if m.end <= start || m.start >= end {
             continue;
         }
-        if vstart > covered || inode != 0 || !no_huge_pages(&fields, thp) {
+        if m.start > covered || !m.base_pages(thp) {
             return false;
         }
-        covered = covered.max(vend);
+        covered = covered.max(m.end);
         if covered >= end {
             return true;
         }
@@ -84,6 +72,79 @@ pub(crate) fn anon_huge_kib_in(smaps: &str, start: usize, len: usize) -> u64 {
     total
 }
 
+/// One mapping of an smaps text: its addresses and inode from the header,
+/// and what its field lines show.
+struct Mapping {
+    start: usize,
+    end: usize,
+    inode: u64,
+    /// `nh` in `VmFlags`.
+    no_huge: bool,
+    /// `ht` in `VmFlags`.
+    hugetlb: bool,
+    /// `AnonHugePages`, `ShmemPmdMapped` or `FilePmdMapped` is not 0.
+    pmd_mapped: bool,
+}
+
+impl Mapping {
+    /// What [`base_pages_in`] requires of each mapping it covers a range
+    /// with.
+    fn base_pages(&self, thp: bool) -> bool {
+        self.inode == 0 && !self.hugetlb && !self.pmd_mapped && (self.no_huge || !thp)
+    }
+}
+
+/// The mappings of an smaps text, in order.
+fn mappings(smaps: &str) -> impl Iterator<Item = Mapping> + '_ {
+    let mut lines = smaps.lines().peekable();
+    std::iter::from_fn(move || {
+        loop {
+            let header = lines.next()?;
+            let Some((start, end, inode)) = parse_header(header) else {
+                continue;
+            };
+            let mut m = Mapping {
+                start,
+                end,
+                inode,
+                no_huge: false,
+                hugetlb: false,
+                pmd_mapped: false,
+            };
+            // The mapping's field lines, up to the next header.
+            while let Some(line) = lines.next_if(|l| parse_header(l).is_none()) {
+                if let Some(flags) = line.strip_prefix("VmFlags:") {
+                    for flag in flags.split_ascii_whitespace() {
+                        m.no_huge |= flag == "nh";
+                        m.hugetlb |= flag == "ht";
+                    }
+                } else if let Some((name, value)) = line.split_once(':')
+                    && matches!(name, "AnonHugePages" | "ShmemPmdMapped" | "FilePmdMapped")
+                    && value.trim().trim_end_matches("kB").trim() != "0"
+                {
+                    m.pmd_mapped = true;
+                }
+            }
+            return Some(m);
+        }
+    })
+}
+
+/// What the process's mappings are now, as far as the kept copy's answer
+/// depends on it and `/proc/self/maps` does not show it. Each answer is
+/// `None` when it cannot be had, and the caller then reads smaps again.
+pub(crate) trait Live {
+    /// A count that rises each time the kernel puts a new PMD-mapped
+    /// anonymous huge page into some process's memory.
+    fn thp_events(&self) -> Option<u64>;
+    /// Whether any page of `start..end` is in a PMD-mapped huge page (or
+    /// the huge zero page).
+    fn pmd_mapped(&self, start: usize, end: usize) -> Option<bool>;
+    /// Whether the mapping `start..end`, which holds a registered region,
+    /// carries `MADV_NOHUGEPAGE`.
+    fn no_huge(&self, start: usize, end: usize) -> Option<bool>;
+}
+
 /// A copy of `/proc/self/smaps` kept for deciding several ranges in turn.
 ///
 /// The kernel builds smaps by walking the page tables of every mapping, so a
@@ -91,44 +152,38 @@ pub(crate) fn anon_huge_kib_in(smaps: &str, start: usize, len: usize) -> u64 {
 /// 50 GiB in one mapping on Linux 7.1); `/proc/self/maps`, which lists the
 /// same mappings without walking their pages, does not. A range is decided
 /// from the kept copy when each mapping that overlaps it holds a range
-/// registered since the last [`clear`](Self::clear) (an anchor) and `maps`
+/// registered since the last [`clear`](Self::clear) (an anchor), `maps`
 /// shows the same mappings overlapping it as the copy does, line for line
-/// (addresses, permissions, offset, device, inode and path); otherwise from
-/// a new read.
+/// (addresses, permissions, offset, device, inode and path), and [`Live`]
+/// shows each of those mappings, up to the first the copy shows not in base
+/// pages, as the copy does: with `MADV_NOHUGEPAGE` or without, and with
+/// PMD-mapped huge pages or without. Otherwise the range is decided from a
+/// new read. So a range is decided as a new read would decide it.
 ///
 /// The anchors are what make a line that has not changed mean the mapping
-/// has not: a mapping can be unmapped and a new one mapped with the same
-/// line, but not one that holds registered memory. The caller keeps that
-/// memory mapped until it unregisters the region or the runtime has fully
-/// shut down (`Runtime::register_region`'s contract), so an anchor is sound
-/// only until one of the two happens: [`clear`](Self::clear) runs whenever a
-/// region is unregistered, and each runtime has its own cache
-/// (`RegionRegistrar::smaps`), which ends with it.
+/// has not been replaced: a mapping can be unmapped and a new one mapped
+/// with the same line, but not one that holds registered memory. The caller
+/// keeps that memory mapped until it unregisters the region or the runtime
+/// has fully shut down (`Runtime::register_region`'s contract), so an
+/// anchor is sound only until one of the two happens:
+/// [`clear`](Self::clear) runs whenever a region is unregistered, and each
+/// runtime has its own cache (`RegionRegistrar::smaps`), which ends with it.
 ///
-/// A change since the copy was read that maps does not show is not seen,
-/// and huge page advice is such a change. A range the copy shows in base
-/// pages can since have been put in huge pages, or have lost its
-/// `MADV_NOHUGEPAGE`, while maps still shows its mapping line for line as
-/// the copy does, when since the read:
-///
-/// - `madvise(MADV_HUGEPAGE)` covered the whole of the mapping and did not
-///   merge it with a neighbour;
-/// - `MADV_HUGEPAGE` was applied to part of the mapping, that part touched
-///   (faulting huge pages in), and `MADV_NOHUGEPAGE` applied again: the
-///   mapping is split and merged back with the same line, now holding huge
-///   pages;
-/// - `MADV_COLLAPSE` put huge pages into the mapping, where the kernel allows
-///   it there.
-///
-/// That is, `MADV_HUGEPAGE`, `MADV_NOHUGEPAGE` or `MADV_COLLAPSE` applied to
-/// any part of the mapping since the read, including the part not yet
-/// registered. Other staleness found so far can only show a range not in
-/// base pages that now is, which uses the probe's other result.
+/// Huge page advice (`MADV_HUGEPAGE`, `MADV_NOHUGEPAGE`, `MADV_COLLAPSE`)
+/// changes a mapping without changing its line: advice over the whole of a
+/// mapping changes its `VmFlags` in place, and advice over part of it, undone
+/// after huge pages were faulted in there, splits the mapping and merges it
+/// back with the same line. [`Live`] is what sees those changes.
 #[derive(Default)]
 pub(crate) struct Cache {
     smaps: Option<String>,
     /// `start..end` of each range registered since the last `clear`.
     anchors: Vec<(usize, usize)>,
+    /// [`Live::thp_events`] just before the copy was read.
+    events_at_read: Option<u64>,
+    /// Mappings the copy shows without PMD-mapped huge pages that a scan
+    /// found still without them, and [`Live::thp_events`] just before it.
+    scanned: Vec<(usize, usize, u64)>,
 }
 
 impl Cache {
@@ -136,19 +191,25 @@ impl Cache {
         Cache {
             smaps: None,
             anchors: Vec::new(),
+            events_at_read: None,
+            scanned: Vec::new(),
         }
     }
 
     /// The smaps text to decide `start..start + len` from: the kept copy,
     /// when `maps` (the text of `/proc/self/maps`, read before this call) is
-    /// given, shows the same mappings overlapping the range as the copy, and
-    /// each of them holds an anchor; otherwise `read()`, which is kept for
-    /// the next call. `None` when `read` fails.
+    /// given, shows the same mappings overlapping the range as the copy, each
+    /// of them holds an anchor, and `live` shows them as the copy does (see
+    /// the type's docs); otherwise `read()`, which is kept for the next call.
+    /// `thp` is whether the kernel has transparent huge pages, as
+    /// [`base_pages_in`] takes it. `None` when `read` fails.
     pub(crate) fn smaps_for(
         &mut self,
         maps: Option<&str>,
         start: usize,
         len: usize,
+        thp: bool,
+        live: &impl Live,
         read: impl FnOnce() -> Option<String>,
     ) -> Option<&str> {
         let end = start.saturating_add(len);
@@ -165,10 +226,67 @@ impl Cache {
             }
             _ => false,
         };
-        if !current {
+        if !(current && self.live_as_kept(start, end, thp, live)) {
+            self.events_at_read = live.thp_events();
+            self.scanned.clear();
             self.smaps = read();
         }
         self.smaps.as_deref()
+    }
+
+    /// Whether `live` shows each mapping of the kept copy that overlaps
+    /// `start..end`, up to the first the copy shows not in base pages, as
+    /// the copy does. [`base_pages_in`] stops at that mapping, and what is
+    /// checked is everything else it reads of a mapping that `maps` does not
+    /// show: the inode and `ht` are in the line.
+    fn live_as_kept(&mut self, start: usize, end: usize, thp: bool, live: &impl Live) -> bool {
+        let Some(kept) = &self.smaps else {
+            return false;
+        };
+        if !thp {
+            // Without transparent huge pages there is no advice to change and
+            // no huge page to fault in; hugetlb is in the line.
+            return true;
+        }
+        let mut events = None;
+        for m in mappings(kept) {
+            if m.end <= start || m.start >= end {
+                continue;
+            }
+            if m.inode != 0 || m.hugetlb {
+                return true;
+            }
+            if live.no_huge(m.start, m.end) != Some(m.no_huge) {
+                return false;
+            }
+            if !m.no_huge {
+                return true;
+            }
+            if m.pmd_mapped {
+                // Still not in base pages only while a huge page is left.
+                return live.pmd_mapped(m.start, m.end) == Some(true);
+            }
+            // Read once, before any scan, so that a huge page put in after
+            // the read is seen by the scan or raises the count past it.
+            let now = *events.get_or_insert_with(|| live.thp_events());
+            let unchanged = now.is_some()
+                && (now == self.events_at_read
+                    || self
+                        .scanned
+                        .iter()
+                        .any(|&(a, b, e)| (a, b) == (m.start, m.end) && Some(e) == now));
+            if unchanged {
+                continue;
+            }
+            if live.pmd_mapped(m.start, m.end) != Some(false) {
+                return false;
+            }
+            if let Some(now) = now {
+                self.scanned.retain(|&(a, b, _)| (a, b) != (m.start, m.end));
+                self.scanned.push((m.start, m.end, now));
+            }
+        }
+        true
     }
 
     /// Record that `start..start + len` is registered, so the mappings that
@@ -182,6 +300,188 @@ impl Cache {
     pub(crate) fn clear(&mut self) {
         self.smaps = None;
         self.anchors.clear();
+        self.events_at_read = None;
+        self.scanned.clear();
+    }
+}
+
+/// [`Live`] from the running kernel, on Linux.
+///
+/// - `thp_events` is `thp_fault_alloc + thp_collapse_alloc` in
+///   `/proc/vmstat`: a huge page allocated for a fault, and one allocated by
+///   khugepaged or `MADV_COLLAPSE`. A collapse done in place, without a new
+///   allocation, also raised `thp_collapse_alloc` on Linux 7.2.12.
+/// - `pmd_mapped` is a `PAGEMAP_SCAN` ioctl (Linux 6.7) on
+///   `/proc/self/pagemap` for `PAGE_IS_HUGE`, which walks the page tables of
+///   the range only: 7.2 ms for an 8 GiB mapping in base pages, where a read
+///   of smaps took 80 ms, on Linux 7.2.12. It also reports the huge zero
+///   page, which `AnonHugePages` does not count, so it can only cause a
+///   read that was not needed.
+/// - `no_huge` is `madvise(MADV_COLLAPSE)` over one page at the start of a
+///   PMD-aligned block inside the mapping. The kernel clamps the range to
+///   whole huge pages, which leaves none, so nothing is collapsed; on Linux
+///   7.2.12 it failed with `EINVAL` on a mapping advised `MADV_NOHUGEPAGE`
+///   and succeeded on one not (with or without `MADV_HUGEPAGE`, and also
+///   when mlocked, `MADV_MERGEABLE`, `MADV_DONTFORK`, `MADV_WIPEONFORK`,
+///   `MADV_DONTDUMP`, holding guard pages, or registered with userfaultfd),
+///   and collapsed nothing while a collapse of a whole block in the same
+///   mapping succeeded. It also fails with `EINVAL` for every mapping after
+///   `PR_SET_THP_DISABLE`, on a mapping no page of which has been touched,
+///   and on a mapping that holds no aligned block, so each check first
+///   tries it on a scratch mapping, with and without the advice, and gives
+///   `None` unless the two differ that way; and a mapping with no aligned
+///   block gives `None`.
+#[cfg(target_os = "linux")]
+pub(crate) struct Kernel;
+
+#[cfg(target_os = "linux")]
+impl Kernel {
+    /// `MADV_COLLAPSE`, which the libc crate defines for glibc only.
+    const MADV_COLLAPSE: libc::c_int = 25;
+
+    fn pmd_size() -> Option<usize> {
+        static PMD: OnceLock<Option<usize>> = OnceLock::new();
+        *PMD.get_or_init(|| {
+            std::fs::read_to_string(Path::new(THP).join("hpage_pmd_size"))
+                .ok()?
+                .trim()
+                .parse()
+                .ok()
+                .filter(|&n: &usize| n.is_power_of_two())
+        })
+    }
+
+    /// `MADV_COLLAPSE` over the page at `at`: `Some(true)` for `EINVAL`,
+    /// `Some(false)` for success, `None` for any other error.
+    fn refused(at: usize) -> Option<bool> {
+        // SAFETY: the range clamps to no whole huge page, so nothing in it
+        // is changed; an address outside any mapping fails with ENOMEM.
+        let rc = unsafe { libc::madvise(at as *mut libc::c_void, 4096, Self::MADV_COLLAPSE) };
+        if rc == 0 {
+            return Some(false);
+        }
+        (std::io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL)).then_some(true)
+    }
+
+    /// Whether `refused` tells a mapping with `MADV_NOHUGEPAGE` from one
+    /// without, tried on a scratch mapping: one page touched below a block
+    /// of `pmd` bytes (touching inside it could fault a huge page in), the
+    /// block probed, then advised and probed again.
+    fn probe_works(pmd: usize) -> bool {
+        let page = 4096;
+        // SAFETY: a new private anonymous reservation, checked, part of it
+        // mapped over with MAP_FIXED, and all of it unmapped below.
+        unsafe {
+            let reserved = libc::mmap(
+                std::ptr::null_mut(),
+                3 * pmd,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            );
+            if reserved == libc::MAP_FAILED {
+                return false;
+            }
+            let block = (reserved as usize + page).next_multiple_of(pmd);
+            let at = (block - page) as *mut libc::c_void;
+            let mapped = libc::mmap(
+                at,
+                pmd + page,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED,
+                -1,
+                0,
+            );
+            let works = mapped == at && {
+                at.cast::<u8>().write_volatile(1);
+                Self::refused(block) == Some(false)
+                    && libc::madvise(at, pmd + page, libc::MADV_NOHUGEPAGE) == 0
+                    && Self::refused(block) == Some(true)
+            };
+            libc::munmap(reserved, 3 * pmd);
+            works
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Live for Kernel {
+    fn thp_events(&self) -> Option<u64> {
+        let vmstat = std::fs::read_to_string("/proc/vmstat").ok()?;
+        let count = |name: &str| {
+            vmstat.lines().find_map(|l| {
+                let (k, v) = l.split_once(' ')?;
+                (k == name).then(|| v.trim().parse::<u64>().ok()).flatten()
+            })
+        };
+        Some(count("thp_fault_alloc")? + count("thp_collapse_alloc")?)
+    }
+
+    fn pmd_mapped(&self, start: usize, end: usize) -> Option<bool> {
+        /// `struct pm_scan_arg` (`linux/fs.h`).
+        #[repr(C)]
+        #[derive(Default)]
+        struct ScanArg {
+            size: u64,
+            flags: u64,
+            start: u64,
+            end: u64,
+            walk_end: u64,
+            vec: u64,
+            vec_len: u64,
+            max_pages: u64,
+            category_inverted: u64,
+            category_mask: u64,
+            category_anyof_mask: u64,
+            return_mask: u64,
+        }
+        /// `_IOWR('f', 16, struct pm_scan_arg)`.
+        const PAGEMAP_SCAN: u64 = 0xc060_6610;
+        const PAGE_IS_HUGE: u64 = 1 << 6;
+        let file = std::fs::File::open("/proc/self/pagemap").ok()?;
+        let mut region = [0u64; 3];
+        let mut arg = ScanArg {
+            size: size_of::<ScanArg>() as u64,
+            start: start as u64,
+            end: end as u64,
+            vec: region.as_mut_ptr() as u64,
+            vec_len: 1,
+            max_pages: 1,
+            category_mask: PAGE_IS_HUGE,
+            return_mask: PAGE_IS_HUGE,
+            ..ScanArg::default()
+        };
+        loop {
+            // SAFETY: `arg` and the one `page_region` it names outlive the
+            // call, which writes only those.
+            let n = unsafe {
+                libc::ioctl(
+                    std::os::fd::AsRawFd::as_raw_fd(&file),
+                    PAGEMAP_SCAN as _,
+                    &mut arg,
+                )
+            };
+            if n < 0 {
+                return None;
+            }
+            if n > 0 {
+                return Some(true);
+            }
+            if arg.walk_end >= arg.end || arg.walk_end <= arg.start {
+                return (arg.walk_end >= arg.end).then_some(false);
+            }
+            arg.start = arg.walk_end;
+        }
+    }
+
+    fn no_huge(&self, start: usize, end: usize) -> Option<bool> {
+        let pmd = Self::pmd_size()?;
+        let block = start.checked_next_multiple_of(pmd)?;
+        if block.checked_add(pmd)? > end || !Self::probe_works(pmd) {
+            return None;
+        }
+        Self::refused(block)
     }
 }
 
@@ -209,27 +509,6 @@ fn parse_header(line: &str) -> Option<(usize, usize, u64)> {
     let _dev = parts.next()?;
     let inode = parts.next()?.parse().ok()?;
     Some((start, end, inode))
-}
-
-fn no_huge_pages(fields: &[&str], thp: bool) -> bool {
-    let mut advised = !thp;
-    for line in fields {
-        if let Some(flags) = line.strip_prefix("VmFlags:") {
-            let flags: Vec<&str> = flags.split_ascii_whitespace().collect();
-            if flags.contains(&"ht") {
-                return false;
-            }
-            if thp {
-                advised = flags.contains(&"nh");
-            }
-        } else if let Some((name, value)) = line.split_once(':')
-            && matches!(name, "AnonHugePages" | "ShmemPmdMapped" | "FilePmdMapped")
-            && value.trim().trim_end_matches("kB").trim() != "0"
-        {
-            return false;
-        }
-    }
-    advised
 }
 
 /// Whether the kernel has transparent huge pages. False on Hermit, which
@@ -443,170 +722,418 @@ mod tests {
             .collect()
     }
 
-    /// The range `smaps_for` is asked about, the maps text it is given and
-    /// the text a read would give; whether the answer is base pages, and
-    /// whether it read.
-    fn decide(cache: &mut Cache, maps: Option<&str>, start: usize, read: &str) -> (bool, bool) {
+    /// A [`Live`] that answers from `now`, the smaps text a read would give,
+    /// and counts its calls.
+    struct Fake {
+        now: std::cell::RefCell<String>,
+        /// `None` makes `thp_events` give `None`.
+        events: std::cell::Cell<Option<u64>>,
+        scan_works: std::cell::Cell<bool>,
+        probe_works: std::cell::Cell<bool>,
+        scans: std::cell::Cell<u32>,
+        probes: std::cell::Cell<u32>,
+    }
+
+    impl Fake {
+        fn new(now: &str) -> Self {
+            Fake {
+                now: std::cell::RefCell::new(now.to_string()),
+                events: std::cell::Cell::new(Some(0)),
+                scan_works: std::cell::Cell::new(true),
+                probe_works: std::cell::Cell::new(true),
+                scans: std::cell::Cell::new(0),
+                probes: std::cell::Cell::new(0),
+            }
+        }
+
+        fn set(&self, now: &str) {
+            *self.now.borrow_mut() = now.to_string();
+        }
+
+        fn maps(&self) -> String {
+            maps_of(&self.now.borrow())
+        }
+
+        /// A huge page was put in somewhere.
+        fn event(&self) {
+            self.events.set(self.events.get().map(|e| e + 1));
+        }
+    }
+
+    impl Live for Fake {
+        fn thp_events(&self) -> Option<u64> {
+            self.events.get()
+        }
+        fn pmd_mapped(&self, start: usize, end: usize) -> Option<bool> {
+            self.scans.set(self.scans.get() + 1);
+            self.scan_works.get().then(|| {
+                mappings(&self.now.borrow()).any(|m| m.end > start && m.start < end && m.pmd_mapped)
+            })
+        }
+        fn no_huge(&self, start: usize, _end: usize) -> Option<bool> {
+            self.probes.set(self.probes.get() + 1);
+            if !self.probe_works.get() {
+                return None;
+            }
+            mappings(&self.now.borrow())
+                .find(|m| m.start <= start && start < m.end)
+                .map(|m| m.no_huge)
+        }
+    }
+
+    /// Whether `start..start + len` is in base pages by the text
+    /// `smaps_for` gives, and whether it read smaps for it. A read gives
+    /// `live`'s text.
+    fn decide_len(cache: &mut Cache, live: &Fake, start: usize, len: usize) -> (bool, bool) {
         let mut did_read = false;
-        let smaps = cache.smaps_for(maps, start, M, || {
+        let maps = live.maps();
+        let smaps = cache.smaps_for(Some(&maps), start, len, true, live, || {
             did_read = true;
-            Some(read.to_string())
+            Some(live.now.borrow().clone())
         });
         (
-            smaps.is_some_and(|s| base_pages_in(s, start, M, true)),
+            smaps.is_some_and(|s| base_pages_in(s, start, len, true)),
             did_read,
         )
+    }
+
+    fn decide(cache: &mut Cache, live: &Fake, start: usize) -> (bool, bool) {
+        decide_len(cache, live, start, M)
     }
 
     /// The kept copy answers for a mapping that holds an anchor while maps
     /// shows it unchanged, and a read replaces it otherwise.
     #[test]
     fn cache_reuses_an_anchored_unchanged_mapping() {
-        let advised = vma(A, A + 4 * M, 0, 0, "nh");
-        let other = vma(A + 8 * M, A + 10 * M, 0, 0, "nh");
-        let smaps = advised.clone() + &other;
-        let maps = maps_of(&smaps);
-        // What a read would show if it were made: not base pages.
-        let unread = vma(A, A + 4 * M, 0, 0, "") + &vma(A + 8 * M, A + 10 * M, 0, 0, "");
+        let smaps = vma(A, A + 4 * M, 0, 0, "nh") + &vma(A + 8 * M, A + 10 * M, 0, 0, "nh");
+        let live = Fake::new(&smaps);
         let mut cache = Cache::default();
         // No copy yet: read.
-        assert_eq!(decide(&mut cache, Some(&maps), A, &smaps), (true, true));
+        assert_eq!(decide(&mut cache, &live, A), (true, true));
         // No anchor yet: read again.
-        assert_eq!(decide(&mut cache, Some(&maps), A + M, &smaps), (true, true));
+        assert_eq!(decide(&mut cache, &live, A + M), (true, true));
         cache.anchor(A, M);
-        // Anchored and unchanged: kept, though a read would differ.
-        assert_eq!(
-            decide(&mut cache, Some(&maps), A + M, &unread),
-            (true, false)
-        );
-        assert_eq!(
-            decide(&mut cache, Some(&maps), A + 3 * M, &unread),
-            (true, false)
-        );
+        // Anchored and unchanged: kept.
+        assert_eq!(decide(&mut cache, &live, A + M), (true, false));
+        assert_eq!(decide(&mut cache, &live, A + 3 * M), (true, false));
         // Another mapping changed: still kept.
-        let elsewhere = advised.clone() + &vma(A + 12 * M, A + 14 * M, 0, 0, "");
-        assert_eq!(
-            decide(&mut cache, Some(&maps_of(&elsewhere)), A + 2 * M, &unread),
-            (true, false)
-        );
+        live.set(&(vma(A, A + 4 * M, 0, 0, "nh") + &vma(A + 12 * M, A + 14 * M, 0, 0, "")));
+        assert_eq!(decide(&mut cache, &live, A + 2 * M), (true, false));
+        live.set(&smaps);
         // A mapping with no anchor: read.
-        assert_eq!(
-            decide(&mut cache, Some(&maps), A + 8 * M, &smaps),
-            (true, true)
-        );
+        assert_eq!(decide(&mut cache, &live, A + 8 * M), (true, true));
         // Maps unreadable: read.
-        assert_eq!(decide(&mut cache, None, A + M, &unread), (false, true));
+        let mut did_read = false;
+        cache.smaps_for(None, A + M, M, true, &live, || {
+            did_read = true;
+            Some(smaps.clone())
+        });
+        assert!(did_read);
         // The anchored mapping split: read, and the read decides.
         let split = vma(A, A + 2 * M, 0, 0, "nh") + &vma(A + 2 * M, A + 4 * M, 0, 0, "hg");
-        let maps = maps_of(&split);
-        assert_eq!(
-            decide(&mut cache, Some(&maps), A + 2 * M, &split),
-            (false, true)
-        );
+        live.set(&split);
+        assert_eq!(decide(&mut cache, &live, A + 2 * M), (false, true));
         // The new mapping holds no anchor until a range in it is registered.
         cache.anchor(A + 2 * M, M);
-        assert_eq!(
-            decide(&mut cache, Some(&maps), A + 2 * M, &smaps),
-            (false, false)
-        );
+        assert_eq!(decide(&mut cache, &live, A + 2 * M), (false, false));
         // A range the copy shows unmapped: read.
-        assert_eq!(
-            decide(&mut cache, Some(&maps), A + 5 * M, &split),
-            (false, true)
-        );
+        assert_eq!(decide(&mut cache, &live, A + 5 * M), (false, true));
         // After `clear`, nothing is kept.
         cache.clear();
-        assert_eq!(
-            decide(&mut cache, Some(&maps_of(&smaps)), A, &smaps),
-            (true, true)
-        );
-        assert_eq!(
-            decide(&mut cache, Some(&maps_of(&smaps)), A, &smaps),
-            (true, true)
-        );
+        live.set(&smaps);
+        assert_eq!(decide(&mut cache, &live, A), (true, true));
+        assert_eq!(decide(&mut cache, &live, A), (true, true));
     }
 
     /// A range across two mappings is kept only when both hold an anchor.
     #[test]
     fn cache_needs_an_anchor_in_each_mapping() {
-        let smaps = vma(A, A + 2 * M, 0, 0, "nh") + &vma(A + 2 * M, A + 4 * M, 0, 0, "nh");
-        let maps = maps_of(&smaps);
+        let live =
+            Fake::new(&(vma(A, A + 2 * M, 0, 0, "nh") + &vma(A + 2 * M, A + 4 * M, 0, 0, "nh")));
         let mut cache = Cache::default();
-        let read = |cache: &mut Cache| {
-            let mut did = false;
-            cache.smaps_for(Some(&maps), A + M, 2 * M, || {
-                did = true;
-                Some(smaps.clone())
-            });
-            did
-        };
-        assert!(read(&mut cache));
+        assert_eq!(decide_len(&mut cache, &live, A + M, 2 * M), (true, true));
         cache.anchor(A, M);
-        assert!(read(&mut cache), "the second mapping holds no anchor");
+        assert_eq!(
+            decide_len(&mut cache, &live, A + M, 2 * M),
+            (true, true),
+            "the second mapping holds no anchor"
+        );
         cache.anchor(A + 3 * M, M);
-        assert!(!read(&mut cache));
+        assert_eq!(decide_len(&mut cache, &live, A + M, 2 * M), (true, false));
     }
 
     /// A failed read keeps nothing.
     #[test]
     fn cache_failed_read() {
-        let smaps = vma(A, A + 4 * M, 0, 0, "nh");
+        let live = Fake::new(&vma(A, A + 4 * M, 0, 0, "nh"));
+        let maps = live.maps();
         let mut cache = Cache::default();
         assert!(
             cache
-                .smaps_for(Some(&maps_of(&smaps)), A, M, || None)
+                .smaps_for(Some(&maps), A, M, true, &live, || None)
                 .is_none()
         );
         cache.anchor(A, M);
         assert!(
             cache
-                .smaps_for(Some(&maps_of(&smaps)), A, M, || None)
+                .smaps_for(Some(&maps), A, M, true, &live, || None)
                 .is_none()
         );
     }
 
+    /// A copy and anchor for `A..A + 4 * M`, advised `flags`, kept.
+    fn kept(flags: &str, huge_kib: usize) -> (Cache, Fake) {
+        let live = Fake::new(&vma(A, A + 4 * M, 0, huge_kib, flags));
+        let mut cache = Cache::default();
+        decide(&mut cache, &live, A);
+        cache.anchor(A, M);
+        (cache, live)
+    }
+
+    /// `MADV_HUGEPAGE` over the whole mapping changes its `VmFlags` and not
+    /// its line: the probe sees it, and the read decides.
+    #[test]
+    fn cache_sees_advice_changed_in_place() {
+        let (mut cache, live) = kept("nh", 0);
+        assert_eq!(decide(&mut cache, &live, A + M), (true, false));
+        live.set(&vma(A, A + 4 * M, 0, 0, "hg"));
+        assert_eq!(decide(&mut cache, &live, A + M), (false, true));
+        // And back: the copy now shows the mapping without the advice, and
+        // a mapping that gained it is read again.
+        cache.anchor(A + M, M);
+        assert_eq!(decide(&mut cache, &live, A + 2 * M), (false, false));
+        live.set(&vma(A, A + 4 * M, 0, 0, "nh"));
+        assert_eq!(decide(&mut cache, &live, A + 2 * M), (true, true));
+    }
+
+    /// Huge pages faulted into part of the mapping, with its advice put
+    /// back after, leave the same line and flags: the count of huge pages
+    /// put in rises, a scan of the mapping finds them, and the read decides.
+    #[test]
+    fn cache_sees_huge_pages_put_in() {
+        let (mut cache, live) = kept("nh", 0);
+        live.set(&vma(A, A + 4 * M, 0, 2048, "nh"));
+        live.event();
+        assert_eq!(decide(&mut cache, &live, A + M), (false, true));
+        assert_eq!(live.scans.get(), 1);
+    }
+
+    /// The count decides whether a mapping is scanned, and a scan that
+    /// found nothing holds until the count rises again.
+    #[test]
+    fn cache_scans_only_when_the_count_rose() {
+        let (mut cache, live) = kept("nh", 0);
+        assert_eq!(decide(&mut cache, &live, A + M), (true, false));
+        assert_eq!(live.scans.get(), 0, "no huge page was put in anywhere");
+        live.event();
+        assert_eq!(decide(&mut cache, &live, A + M), (true, false));
+        assert_eq!(live.scans.get(), 1, "one was put in: scan");
+        assert_eq!(decide(&mut cache, &live, A + 2 * M), (true, false));
+        assert_eq!(live.scans.get(), 1, "none since the scan");
+        live.event();
+        assert_eq!(decide(&mut cache, &live, A + 2 * M), (true, false));
+        assert_eq!(live.scans.get(), 2);
+        // Without the count, every check scans.
+        live.events.set(None);
+        decide(&mut cache, &live, A + 3 * M);
+        decide(&mut cache, &live, A + 3 * M);
+        assert_eq!(live.scans.get(), 4);
+        // A scan that cannot be made reads.
+        live.scan_works.set(false);
+        assert_eq!(decide(&mut cache, &live, A + 3 * M), (true, true));
+    }
+
+    /// A probe that cannot be made reads.
+    #[test]
+    fn cache_reads_without_the_probe() {
+        let (mut cache, live) = kept("nh", 0);
+        live.probe_works.set(false);
+        assert_eq!(decide(&mut cache, &live, A + M), (true, true));
+    }
+
+    /// A mapping the copy shows with a huge page is kept only while a scan
+    /// still finds one.
+    #[test]
+    fn cache_keeps_huge_pages_only_while_they_last() {
+        let (mut cache, live) = kept("nh", 2048);
+        assert_eq!(decide(&mut cache, &live, A + M), (false, false));
+        live.set(&vma(A, A + 4 * M, 0, 0, "nh"));
+        assert_eq!(decide(&mut cache, &live, A + M), (true, true));
+    }
+
+    /// A mapping the copy shows unadvised is kept without a scan while the
+    /// probe shows it still unadvised.
+    #[test]
+    fn cache_keeps_an_unadvised_mapping() {
+        let (mut cache, live) = kept("", 0);
+        live.event();
+        assert_eq!(decide(&mut cache, &live, A + M), (false, false));
+        assert_eq!(live.scans.get(), 0);
+    }
+
+    /// The checks stop at the first mapping the copy shows not in base
+    /// pages, where `base_pages_in` stops.
+    #[test]
+    fn cache_checks_mappings_in_order() {
+        let live =
+            Fake::new(&(vma(A, A + 2 * M, 0, 0, "") + &vma(A + 2 * M, A + 4 * M, 0, 0, "nh")));
+        let mut cache = Cache::default();
+        decide_len(&mut cache, &live, A, 4 * M);
+        cache.anchor(A, M);
+        cache.anchor(A + 2 * M, M);
+        assert_eq!(decide_len(&mut cache, &live, A, 4 * M), (false, false));
+        assert_eq!(live.probes.get(), 1, "the second mapping is not probed");
+        // A mapping changed after the first one that is not in base pages
+        // does not change the answer, and is not looked at.
+        live.set(&(vma(A, A + 2 * M, 0, 0, "") + &vma(A + 2 * M, A + 4 * M, 0, 0, "hg")));
+        assert_eq!(decide_len(&mut cache, &live, A, 4 * M), (false, false));
+    }
+
+    /// Without transparent huge pages nothing is probed or scanned.
+    #[test]
+    fn cache_without_thp_asks_nothing() {
+        let live = Fake::new(&vma(A, A + 4 * M, 0, 0, ""));
+        let maps = live.maps();
+        let mut cache = Cache::default();
+        cache.smaps_for(Some(&maps), A, M, false, &live, || {
+            Some(live.now.borrow().clone())
+        });
+        cache.anchor(A, M);
+        live.events.set(None);
+        let mut did_read = false;
+        cache.smaps_for(Some(&maps), A + M, M, false, &live, || {
+            did_read = true;
+            None
+        });
+        assert!(!did_read);
+        assert_eq!((live.probes.get(), live.scans.get()), (0, 0));
+    }
+
+    /// A private anonymous mapping of `len` bytes, advised `advice` (if any)
+    /// and touched, between two `PROT_NONE` reservations of `len` bytes that
+    /// keep it from merging with a mapping another test makes. A `len` of
+    /// at least twice the PMD size holds a whole PMD-aligned block.
+    /// [`unmap`] unmaps it and the reservations.
+    #[cfg(target_os = "linux")]
+    fn scratch(len: usize, advice: Option<libc::c_int>) -> *mut libc::c_void {
+        // SAFETY: a new private anonymous reservation, checked, whose middle
+        // third is mapped over with MAP_FIXED; `unmap` unmaps it all.
+        unsafe {
+            let reserved = libc::mmap(
+                std::ptr::null_mut(),
+                3 * len,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            );
+            assert_ne!(reserved, libc::MAP_FAILED);
+            let at = reserved.cast::<u8>().add(len).cast::<libc::c_void>();
+            let ptr = libc::mmap(
+                at,
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED,
+                -1,
+                0,
+            );
+            assert_eq!(ptr, at);
+            if let Some(advice) = advice {
+                assert_eq!(libc::madvise(ptr, len, advice), 0);
+            }
+            std::ptr::write_bytes(ptr.cast::<u8>(), 1, len);
+            ptr
+        }
+    }
+
+    /// Unmap what [`scratch`] mapped at `ptr`.
+    #[cfg(target_os = "linux")]
+    fn unmap(ptr: *mut libc::c_void, len: usize) {
+        // SAFETY: the reservation `scratch` made around `ptr`.
+        unsafe { libc::munmap(ptr.cast::<u8>().sub(len).cast(), 3 * len) };
+    }
+
+    /// The running kernel's answers, on Linux with transparent huge pages:
+    /// the probe tells an advised mapping from one that is not, and does
+    /// not change it; a mapping in base pages scans without huge pages.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn kernel_answers() {
+        if !thp_configured() || Kernel::pmd_size().is_none() {
+            eprintln!("no transparent huge pages; not checked");
+            return;
+        }
+        let pmd = Kernel::pmd_size().unwrap();
+        let len = 4 * pmd;
+        let advised = scratch(len, Some(libc::MADV_NOHUGEPAGE));
+        let (start, end) = (advised as usize, advised as usize + len);
+        assert!(Kernel.thp_events().is_some());
+        if !Kernel::probe_works(pmd) {
+            // PR_SET_THP_DISABLE, or a kernel before MADV_COLLAPSE (6.1).
+            eprintln!("the probe does not work here; not checked");
+        } else {
+            assert_eq!(Kernel.no_huge(start, end), Some(true));
+            // SAFETY: the mapping above.
+            assert_eq!(
+                unsafe { libc::madvise(advised, len, libc::MADV_HUGEPAGE) },
+                0
+            );
+            assert_eq!(Kernel.no_huge(start, end), Some(false));
+            assert_eq!(
+                Kernel.no_huge(start, start + pmd / 2),
+                None,
+                "no aligned block"
+            );
+        }
+        // Faulted in while advised, so in base pages; a kernel before
+        // PAGEMAP_SCAN (6.7) gives None.
+        assert_ne!(Kernel.pmd_mapped(start, end), Some(true));
+        unmap(advised, len);
+    }
+
     /// On Linux, the headers in this process's smaps are its maps lines, so
     /// an anchored mapping is decided from the copy while nothing has
-    /// changed, and is read again once it is split.
+    /// changed, and is read again once it is split, or once
+    /// `MADV_HUGEPAGE` over the whole of it changes its flags in place.
     #[cfg(target_os = "linux")]
     #[test]
     fn cache_this_process() {
         let len = 4 << 20;
-        // SAFETY: a new private anonymous mapping, checked, and unmapped below.
-        let ptr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                -1,
-                0,
-            )
-        };
-        assert_ne!(ptr, libc::MAP_FAILED);
+        let ptr = scratch(len, Some(libc::MADV_NOHUGEPAGE));
         let start = ptr as usize;
         let maps = || std::fs::read_to_string("/proc/self/maps").ok();
         let smaps = || std::fs::read_to_string("/proc/self/smaps").ok();
+        let thp = thp_configured();
         let mut cache = Cache::default();
-        assert!(
-            cache
-                .smaps_for(maps().as_deref(), start, len, smaps)
-                .is_some()
-        );
+        let mut decide = |cache: &mut Cache| {
+            let mut read = false;
+            let text = cache.smaps_for(maps().as_deref(), start, len, thp, &Kernel, || {
+                read = true;
+                smaps()
+            });
+            (
+                text.is_some_and(|s| base_pages_in(s, start, len, thp)),
+                read,
+            )
+        };
+        assert!(decide(&mut cache).1);
         cache.anchor(start, len);
-        let kept = cache.smaps_for(maps().as_deref(), start, len, || panic!("read again"));
-        assert!(kept.is_some());
+        let probe = thp && Kernel::probe_works(Kernel::pmd_size().unwrap_or(2 << 20));
+        assert_eq!(
+            decide(&mut cache),
+            (thp, !probe && thp),
+            "kept while unchanged"
+        );
+        if thp {
+            // SAFETY: the mapping above.
+            unsafe { libc::madvise(ptr, len, libc::MADV_HUGEPAGE) };
+            assert_eq!(decide(&mut cache), (false, true), "advice changed in place");
+        }
         // Advising half of it splits the mapping, which maps shows.
         // SAFETY: inside the mapping above.
         unsafe { libc::madvise(ptr, len / 2, libc::MADV_NOHUGEPAGE) };
-        let mut read = false;
-        cache.smaps_for(maps().as_deref(), start, len, || {
-            read = true;
-            smaps()
-        });
-        assert!(read, "a split mapping is read again");
-        // SAFETY: the mapping above.
-        unsafe { libc::munmap(ptr, len) };
+        assert!(decide(&mut cache).1, "a split mapping is read again");
+        unmap(ptr, len);
     }
 
     /// The test binary's own memory, on Linux: an advised mapping is base

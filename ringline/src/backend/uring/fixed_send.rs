@@ -237,11 +237,12 @@ pub(crate) fn probe_once() -> Results {
 ///
 /// `cache` is the runtime's (`RegionRegistrar::smaps`). A region whose
 /// mappings each hold a region registered with the runtime since its last
-/// unregistration, and that `/proc/self/maps` shows as they were at the last
-/// read, is decided from that read's copy, so registering a large mapping in
-/// pieces reads smaps once and not once per piece (RINGLINE-143). What a
-/// copy cannot show is in [`smaps::Cache`]. The caller reports a successful
-/// registration with [`registered`].
+/// unregistration, that `/proc/self/maps` shows as they were at the last
+/// read, and whose huge page advice and huge pages the kernel shows as that
+/// read did (`smaps::Kernel`), is decided from that read's copy, so
+/// registering a large mapping in pieces reads smaps once and not once per
+/// piece (RINGLINE-143). The caller reports a successful registration with
+/// [`registered`].
 pub(crate) fn in_base_pages(cache: &Mutex<smaps::Cache>, region: &MemoryRegion) -> bool {
     let (start, len) = (region.ptr() as usize, region.len());
     // Outside the lock; it is compared with the header lines of the kept
@@ -249,9 +250,14 @@ pub(crate) fn in_base_pages(cache: &Mutex<smaps::Cache>, region: &MemoryRegion) 
     let maps = std::fs::read_to_string("/proc/self/maps").ok();
     let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
     cache
-        .smaps_for(maps.as_deref(), start, len, || {
-            std::fs::read_to_string("/proc/self/smaps").ok()
-        })
+        .smaps_for(
+            maps.as_deref(),
+            start,
+            len,
+            smaps::thp_configured(),
+            &smaps::Kernel,
+            || std::fs::read_to_string("/proc/self/smaps").ok(),
+        )
         .is_some_and(|smaps| in_base_pages_by(smaps, region))
 }
 
