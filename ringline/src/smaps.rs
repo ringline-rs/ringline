@@ -1104,6 +1104,13 @@ mod tests {
         let len = 4 * pmd;
         let advised = scratch(len, Some(libc::MADV_NOHUGEPAGE));
         let (start, end) = (advised as usize, advised as usize + len);
+        // PAGEMAP_SCAN is Linux 6.7.
+        let scans = kernel_at_least(6, 7);
+        let expect = |huge: bool| scans.then_some(huge);
+        // Faulted in while advised, so in base pages. Scanned before the
+        // advice changes below: once MADV_HUGEPAGE allows it, khugepaged may
+        // collapse the region at any time (RINGLINE-152).
+        assert_eq!(Kernel::new().pmd_mapped(start, end), expect(false));
         assert_eq!(
             Kernel::probe_works(pmd),
             probe_expected(),
@@ -1125,11 +1132,6 @@ mod tests {
         } else {
             eprintln!("MADV_COLLAPSE cannot be used here; probe not checked");
         }
-        // PAGEMAP_SCAN is Linux 6.7.
-        let scans = kernel_at_least(6, 7);
-        let expect = |huge: bool| scans.then_some(huge);
-        // Faulted in while advised, so in base pages.
-        assert_eq!(Kernel::new().pmd_mapped(start, end), expect(false));
         unmap(advised, len);
 
         let hinted = scratch(len, Some(libc::MADV_HUGEPAGE));
