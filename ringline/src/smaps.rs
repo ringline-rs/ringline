@@ -1089,9 +1089,12 @@ mod tests {
     }
 
     /// The running kernel's answers, on Linux with transparent huge pages:
-    /// the probe tells an advised mapping from one that is not, and does
-    /// not change it; a scan finds no huge page in a mapping in base pages,
-    /// and finds one faulted in, from a range that overlaps only part of it.
+    /// the probe tells an advised mapping from one that is not; a scan
+    /// finds no huge page in a mapping in base pages, and finds one faulted
+    /// in, from a range that overlaps only part of it. (That a successful
+    /// probe collapses nothing is measured in the [`Kernel`] docs and is
+    /// not asserted here: once advice allows huge pages, khugepaged can
+    /// collapse the mapping at any time, so the check would race.)
     #[cfg(target_os = "linux")]
     #[test]
     fn kernel_answers() {
@@ -1104,6 +1107,13 @@ mod tests {
         let len = 4 * pmd;
         let advised = scratch(len, Some(libc::MADV_NOHUGEPAGE));
         let (start, end) = (advised as usize, advised as usize + len);
+        // PAGEMAP_SCAN is Linux 6.7.
+        let scans = kernel_at_least(6, 7);
+        let expect = |huge: bool| scans.then_some(huge);
+        // Faulted in while advised, so in base pages. Scanned before the
+        // advice changes below: once MADV_HUGEPAGE allows it, khugepaged may
+        // collapse the region at any time (RINGLINE-152).
+        assert_eq!(Kernel::new().pmd_mapped(start, end), expect(false));
         assert_eq!(
             Kernel::probe_works(pmd),
             probe_expected(),
@@ -1125,11 +1135,6 @@ mod tests {
         } else {
             eprintln!("MADV_COLLAPSE cannot be used here; probe not checked");
         }
-        // PAGEMAP_SCAN is Linux 6.7.
-        let scans = kernel_at_least(6, 7);
-        let expect = |huge: bool| scans.then_some(huge);
-        // Faulted in while advised, so in base pages.
-        assert_eq!(Kernel::new().pmd_mapped(start, end), expect(false));
         unmap(advised, len);
 
         let hinted = scratch(len, Some(libc::MADV_HUGEPAGE));
