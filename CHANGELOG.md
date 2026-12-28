@@ -34,8 +34,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `send_zc_copied` counts the connections that reported a copy either way.
   It is for measuring zero-copy where the kernel copies, as over loopback.
   Applies on io_uring and in a `ringline_uring_backend` build. ringline-bench's
-  `bench-server` sets it `false` in its zero-copy modes (`--protocol
-  segcache`, `--registered-region`, and `--tls-send-zc-threshold` above 0).
+  `bench-server` sets it with `--zc-copied-fallback on|off|auto`; `auto`, the
+  default, is `false` with `--protocol segcache` and for the echo server with
+  `--tls-send-zc-threshold` above 0, and `true` otherwise.
+
+- bench-server `--zc-copied-fallback on|off|auto` chooses
+  `ConfigBuilder::zero_copy_copied_fallback` for the ringline echo, segcache
+  and proxy arms. `on` and `off` force it; `auto` (the default) turns it off
+  with `--protocol segcache`, or for the echo server with
+  `--tls-send-zc-threshold` above 0, and leaves it on otherwise, the proxy
+  included. Each arm's ready line names the value it runs with.
 
 - `ConfigBuilder::loop_diag(true)` logs on mio (the portable driver,
   including the `ringline_uring_backend` build) as well as on io_uring: each
@@ -1078,6 +1086,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   atomic refcount operations per GET reply. No mio run has measured it.
 
 ### Changed
+
+- bench-server `--registered-region` now leaves the copied-report fallback
+  on by default (`--zc-copied-fallback auto`), as the library does; it used
+  to turn it off. Over loopback, where the kernel reports copying every
+  zero-copy send, region-mode echo throughput is therefore not comparable
+  with earlier runs: it now measures the fallback's copy sends. The
+  RINGLINE-148 A/B of region-mode loopback echo measured the fallback at
+  +28.9% ops/s at 16 KiB messages and +7.6% at 64 KiB. Pass
+  `--zc-copied-fallback off` to measure the zero-copy path as before.
 
 - On x86_64 Hermit with the `ringkern` feature, `ConfigBuilder::pin_to_core`
   moves each worker to its core with Ringkern's `sys_sched_setaffinity`.

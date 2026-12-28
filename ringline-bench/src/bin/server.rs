@@ -24,6 +24,7 @@ struct ProxyCfg {
     prefault_buffers: bool,
     api: ProxyApi,
     metrics_out: Option<std::path::PathBuf>,
+    zc_copied_fallback: bool,
 }
 
 /// A self-signed server config for the connect-rate arm.
@@ -83,6 +84,9 @@ struct EchoCfg {
     sqpoll: Option<SqpollArgs>,
     /// Reply from a registered region instead of copying the request.
     region: Option<RegionArgs>,
+    /// `ConfigBuilder::zero_copy_copied_fallback`, resolved from
+    /// `--zc-copied-fallback`.
+    zc_copied_fallback: bool,
 }
 
 /// `--sqpoll`, `--sqpoll-idle-ms` and `--sqpoll-cpu`.
@@ -97,6 +101,32 @@ struct SqpollArgs {
 struct RegionArgs {
     pages: RegionPages,
     parts: usize,
+}
+
+/// `--zc-copied-fallback`: whether a connection whose zero-copy send the
+/// kernel reported copying falls back to copy sends
+/// (`ConfigBuilder::zero_copy_copied_fallback`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum CopiedFallback {
+    /// Fall back to copy sends.
+    On,
+    /// Keep sending zero-copy.
+    Off,
+    /// The mode's default: off with `--protocol segcache`, or for the
+    /// echo server with `--tls-send-zc-threshold` above 0; on otherwise.
+    Auto,
+}
+
+impl CopiedFallback {
+    /// The value for `ConfigBuilder::zero_copy_copied_fallback`, given what
+    /// `auto` means for the arm being launched.
+    fn resolve(self, auto: bool) -> bool {
+        match self {
+            CopiedFallback::On => true,
+            CopiedFallback::Off => false,
+            CopiedFallback::Auto => auto,
+        }
+    }
 }
 
 /// A switch given as `on` or `off`, so a spec names the arm it runs.
@@ -288,8 +318,8 @@ struct Args {
     /// (with --tls) Send TLS ciphertext runs of at least this
     /// many bytes with `SENDMSG_ZC` (`ConfigBuilder::tls_send_zc_threshold`);
     /// 0 sends them with a copying `sendmsg`. Above 0, runs stay zero-copy
-    /// where the kernel reports copying them, as on loopback
-    /// (`ConfigBuilder::zero_copy_copied_fallback(false)`).
+    /// where the kernel reports copying them, as on loopback, unless
+    /// `--zc-copied-fallback on` is given.
     #[arg(long, default_value_t = 0)]
     tls_send_zc_threshold: u32,
 
@@ -433,9 +463,10 @@ struct Args {
     /// copied into the send pool instead. The request's bytes are not echoed
     /// back; `bench-client` checks only lengths. Prints the probe's results
     /// at startup, and at shutdown the replies sent, the sends counted as
-    /// fixed-buffer sends and the process's CPU time per GB sent. Replies
-    /// stay zero-copy where the kernel reports copying them, as on loopback
-    /// (`ConfigBuilder::zero_copy_copied_fallback(false)`).
+    /// fixed-buffer sends and the process's CPU time per GB sent. On a
+    /// connection where the kernel reports copying a reply, as on loopback,
+    /// later replies are copied into the send pool, unless
+    /// `--zc-copied-fallback off` is given.
     #[arg(long, default_value_t = false)]
     registered_region: bool,
 
@@ -473,9 +504,18 @@ struct Args {
     /// Smaller values are copied, up to one send-pool slot of them per send.
     /// The default keeps every size up to 8 KiB on the copy path. Guarded
     /// values stay zero-copy where the kernel reports copying them, as on
-    /// loopback (`ConfigBuilder::zero_copy_copied_fallback(false)`).
+    /// loopback, unless `--zc-copied-fallback on` is given.
     #[arg(long, default_value_t = 16384)]
     zc_threshold: usize,
+
+    /// (ringline) Whether a connection whose zero-copy send the kernel
+    /// reported copying, as every loopback send is, falls back to copy sends
+    /// (`ConfigBuilder::zero_copy_copied_fallback`). `on` falls back, `off`
+    /// keeps sending zero-copy. `auto` is off with `--protocol segcache`,
+    /// or for the echo server with `--tls-send-zc-threshold` above 0; on
+    /// otherwise, including with `--registered-region` and the proxy.
+    #[arg(long, value_enum, default_value_t = CopiedFallback::Auto)]
+    zc_copied_fallback: CopiedFallback,
 }
 
 /// The ringline send-pool slot size for a plaintext server: `msg_size` rounded
@@ -652,6 +692,7 @@ fn main() {
             prefault_buffers: args.prefault_buffers,
             api: args.proxy_api,
             metrics_out: args.metrics_out.clone(),
+            zc_copied_fallback: args.zc_copied_fallback.resolve(true),
         }),
         Runtime::Ringline if segcache => run_ringline_segcache(SegcacheCfg {
             addr: args.addr,
@@ -663,6 +704,7 @@ fn main() {
             prefault_buffers: args.prefault_buffers,
             defer_recv_arm: args.defer_recv_arm,
             tick_timeout_us: args.tick_timeout_us,
+            zc_copied_fallback: args.zc_copied_fallback.resolve(false),
         }),
         Runtime::Ringline => run_ringline(EchoCfg {
             addr: args.addr,
@@ -697,6 +739,9 @@ fn main() {
                 pages: args.region_pages,
                 parts: args.region_parts,
             }),
+            zc_copied_fallback: args
+                .zc_copied_fallback
+                .resolve(args.tls_send_zc_threshold == 0),
         }),
     }
 }
@@ -716,6 +761,7 @@ fn run_ringline_proxy(cfg: ProxyCfg) {
         prefault_buffers,
         api,
         metrics_out,
+        zc_copied_fallback,
     } = cfg;
     use ringline::{AsyncEventHandler, Connection, RinglineBuilder};
 
@@ -768,6 +814,7 @@ fn run_ringline_proxy(cfg: ProxyCfg) {
         .prefault_buffers(prefault_buffers)
         .send_pool(512, msg_size.next_power_of_two().max(4096) as u32)
         .conn_chunk_size(conn_chunk_size)
+        .zero_copy_copied_fallback(zc_copied_fallback)
         .build()
         .expect("valid config");
 
@@ -783,7 +830,7 @@ fn run_ringline_proxy(cfg: ProxyCfg) {
     // server down instead of ending the process.
     ringline::signal::install();
     eprintln!(
-        "bench-server: ready (backend={RINGLINE_BACKEND}, proxy -> {backend}, api={api_name})"
+        "bench-server: ready (backend={RINGLINE_BACKEND}, proxy -> {backend}, api={api_name}, zc_copied_fallback={zc_copied_fallback})"
     );
     shutdown.wait_on_signal();
     dump_runtime_metrics(metrics_out.as_deref());
@@ -803,6 +850,7 @@ struct SegcacheCfg {
     prefault_buffers: bool,
     defer_recv_arm: bool,
     tick_timeout_us: u64,
+    zc_copied_fallback: bool,
 }
 
 /// `--protocol segcache` on ringline. The config sets the same send pool,
@@ -821,10 +869,11 @@ fn run_ringline_segcache(cfg: SegcacheCfg) {
         .send_pool(512, plaintext_send_slot(cfg.msg_size) as u32)
         .conn_chunk_size(cfg.conn_chunk_size)
         .tick_timeout_us(cfg.tick_timeout_us)
-        // The guard sends from segment memory are what this arm measures:
-        // keep them zero-copy where the kernel reports copying them (as on
-        // loopback) instead of falling back to copy sends (#842).
-        .zero_copy_copied_fallback(false)
+        // `--zc-copied-fallback auto` is off here: the guard sends from
+        // segment memory are what this arm measures, so they stay zero-copy
+        // where the kernel reports copying them (as on loopback) instead of
+        // falling back to copy sends (#842).
+        .zero_copy_copied_fallback(cfg.zc_copied_fallback)
         .build()
         .expect("valid config");
     let (shutdown, handles) = RinglineBuilder::new(config)
@@ -834,7 +883,10 @@ fn run_ringline_segcache(cfg: SegcacheCfg) {
     // Installed before the ready line, so a signal sent after it shuts the
     // server down instead of ending the process.
     ringline::signal::install();
-    eprintln!("bench-server: ready (backend={RINGLINE_BACKEND}, protocol=segcache)");
+    eprintln!(
+        "bench-server: ready (backend={RINGLINE_BACKEND}, protocol=segcache, zc_copied_fallback={})",
+        cfg.zc_copied_fallback
+    );
     shutdown.wait_on_signal();
     dump_runtime_metrics(cfg.metrics_out.as_deref());
     segcache::print_summary();
@@ -868,6 +920,7 @@ fn run_ringline(cfg: EchoCfg) {
         settle_limit_ms,
         sqpoll,
         region,
+        zc_copied_fallback,
     } = cfg;
     if let Some(r) = region {
         let refuse = |why: &str| {
@@ -1097,11 +1150,10 @@ fn run_ringline(cfg: EchoCfg) {
         .tls_send_zc_threshold(tls_send_zc_threshold)
         .tls_send_zc_registered(tls_send_zc_registered)
         .tls_send_zc_pool_huge_pages(tls_send_zc_pool_huge)
-        // `--registered-region` and `--tls-send-zc-threshold` measure
-        // zero-copy sends: keep them zero-copy where the kernel reports
-        // copying them (as on loopback) instead of falling back to copy
-        // sends (#842).
-        .zero_copy_copied_fallback(region.is_none() && tls_send_zc_threshold == 0)
+        // `--zc-copied-fallback auto` is off with `--tls-send-zc-threshold`
+        // above 0, which measures zero-copy TLS runs, and on otherwise
+        // (#842).
+        .zero_copy_copied_fallback(zc_copied_fallback)
         .tick_timeout_us(tick_timeout_us);
     let staged = match iowq_max_workers {
         Some(n) => staged.iowq_max_workers(n),
@@ -1164,7 +1216,7 @@ fn run_ringline(cfg: EchoCfg) {
     // server down instead of ending the process.
     ringline::signal::install();
     eprintln!(
-        "bench-server: ready (backend={RINGLINE_BACKEND}, echo_mode={mode}, sqpoll={}, service_time={service_time_us}us/req)",
+        "bench-server: ready (backend={RINGLINE_BACKEND}, echo_mode={mode}, sqpoll={}, service_time={service_time_us}us/req, zc_copied_fallback={zc_copied_fallback})",
         sqpoll.is_some()
     );
 
