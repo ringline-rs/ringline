@@ -1107,7 +1107,7 @@ mod tests {
         let smaps = || std::fs::read_to_string("/proc/self/smaps").ok();
         let thp = thp_configured();
         let mut cache = Cache::default();
-        let mut decide = |cache: &mut Cache| {
+        let decide = |cache: &mut Cache| {
             let mut read = false;
             let text = cache.smaps_for(maps().as_deref(), start, len, thp, &Kernel, || {
                 read = true;

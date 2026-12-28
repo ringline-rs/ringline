@@ -165,16 +165,42 @@ page tables of every mapping, so a read takes longer the more memory the
 process has mapped: about 13.5 ms per GiB, measured with one 50 GiB mapping
 on Linux 7.1 (RINGLINE-141, SystemsLab experiment
 01a2b848-0a7d-7124-5b1a-264daa8020ae), where registering it as 50 regions of
-1 GiB took 31.5 s when each registration read smaps. `register_region` now
-keeps the read: a region whose mappings each hold a region registered with
-the same runtime since its last `unregister_region`, and that
-`/proc/self/maps` shows unchanged since the read, is decided from the kept
-copy, so a mapping registered in pieces is read once. Such a region does not
-see `MADV_HUGEPAGE`, `MADV_NOHUGEPAGE` or `MADV_COLLAPSE` applied to any part
-of its mapping since the read, unless maps shows the mapping changed, so
-advise and touch a mapping before registering the first region in it. A
-layout that registers many separate mappings still reads smaps in full for
-each mapping's first region.
+1 GiB took 31.5 s when each registration read smaps. `register_region` keeps
+the read. A region whose mappings each hold a region registered with the
+same runtime since its last `unregister_region`, and that `/proc/self/maps`
+shows unchanged since the read, is decided from the kept copy when the kernel
+shows each of those mappings as the copy does, up to the first the copy shows
+not in base pages:
+
+- advised `MADV_NOHUGEPAGE` or not: `madvise(MADV_COLLAPSE)` over one page at
+  the start of a PMD-aligned block in the mapping. The kernel clamps the range
+  to whole huge pages, which leaves none, so nothing is collapsed. On Linux
+  7.2.12 it failed with `EINVAL` on an advised mapping and succeeded on one
+  not advised, also when that mapping was mlocked, advised `MADV_MERGEABLE`,
+  `MADV_DONTFORK`, `MADV_WIPEONFORK` or `MADV_DONTDUMP`, held guard pages, or
+  was registered with userfaultfd; it collapsed nothing while a collapse of a
+  whole block in the same mapping succeeded. It also fails with `EINVAL` everywhere after
+  `PR_SET_THP_DISABLE`, on a mapping not yet touched and on one that holds no
+  whole aligned block, so each check first tries it on a scratch mapping, with
+  and without the advice, and a mapping with no aligned block is read again.
+  A mapping asked about holds a registered region, whose registration
+  faulted its pages in.
+- holding a PMD-mapped huge page or not: `thp_fault_alloc` plus
+  `thp_collapse_alloc` in `/proc/vmstat`, the huge pages the kernel has
+  allocated for faults and collapses, compared with their sum just before the
+  read (an in-place `MADV_COLLAPSE`, with no new allocation, also raised
+  `thp_collapse_alloc` on 7.2.12). Only when the sum has risen is the mapping
+  scanned with the `PAGEMAP_SCAN` ioctl for `PAGE_IS_HUGE`, which walks the
+  mapping's page tables only: 7.2 ms for an 8 GiB mapping in base pages where
+  a read of smaps took 80 ms, on a 7.2.12 development host. A clean scan
+  holds for that mapping until the sum rises again. The scan also reports the
+  huge zero page, which `AnonHugePages` does not count, so it can only cause
+  a read that was not needed.
+
+Otherwise, or where a check cannot be made, smaps is read again. So a mapping
+registered in pieces is read once, and each region is decided as a new read
+would decide it. A layout that registers many separate mappings still reads
+smaps in full for each mapping's first region.
 `Runtime::region_fixed_buffer_sends(id)` gives the result
 that applies to a region; `Runtime::fixed_buffer_sends()` gives the result
 for regions not in base pages only.

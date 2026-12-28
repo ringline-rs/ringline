@@ -357,14 +357,19 @@ impl Runtime {
     /// mappings each hold a region registered since the last
     /// [`unregister_region`](Self::unregister_region), and that
     /// `/proc/self/maps` shows unchanged since the last read, is decided from
-    /// that read, so a mapping registered in pieces is read once. Each
-    /// runtime keeps its own read. A layout that registers many separate
-    /// mappings still reads smaps in full for the first region in each
-    /// mapping. A region decided from an earlier read does not see
-    /// `MADV_HUGEPAGE`, `MADV_NOHUGEPAGE` or `MADV_COLLAPSE` applied to any
-    /// part of its mapping since that read, unless `/proc/self/maps` shows
-    /// the mapping changed. Advise and touch a mapping before registering the
-    /// first region in it.
+    /// that read once the kernel shows each mapping's huge page advice and
+    /// huge pages as the read did: `madvise(MADV_COLLAPSE)` over one page,
+    /// which collapses nothing, shows whether the mapping is advised
+    /// `MADV_NOHUGEPAGE`, and, when the huge pages the kernel counts in
+    /// `/proc/vmstat` have risen since, a `PAGEMAP_SCAN` of the mapping shows
+    /// whether it holds one. So a mapping registered in pieces is read once,
+    /// and each region is decided as a new read would decide it. smaps is
+    /// read again where a check cannot be made: a kernel without
+    /// `MADV_COLLAPSE` (before 6.1) or without `PAGEMAP_SCAN`, a process
+    /// that set `PR_SET_THP_DISABLE`, or a mapping that holds no whole
+    /// PMD-aligned block. Each runtime keeps its own read. A layout that
+    /// registers many separate mappings still reads smaps in full for the
+    /// first region in each mapping.
     ///
     /// # Errors
     ///

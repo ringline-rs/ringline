@@ -9,7 +9,11 @@
 # registration time and BASEPAGES (how many regions ringline logged as in
 # base pages and not). The payload builds main at {main_rev} and main with
 # the branch's change applied ({patch}, `git diff {main_rev} <branch>` over
-# ringline/ and the lockfile), so the branch need not be pushed.
+# ringline/ and the lockfile), so the branch need not be pushed. Before it
+# reuses the read for a region, the branch checks each mapping it decides
+# from with an MADV_COLLAPSE probe of one page (the advice) and, when the
+# THP counts in /proc/vmstat have risen, a PAGEMAP_SCAN of the mapping (huge
+# pages).
 #
 # Prediction (filed before the run): at 51200 MiB, branch fbs=1 reg_ms is
 # within about 1 s of branch fbs=0 (one smaps read, ~0.7 s at 50 GiB, against
@@ -28,10 +32,10 @@ name = "ringline register_region smaps cache (RINGLINE-143)"
 
 [params]
 repo     = "https://github.com/ringline-rs/ringline"
-main_rev = "8ca5f79a5cdadebcefdeac4d3c2572e8664f8348"
+main_rev = "5efb8645620bdfbb0c57db0c0ab5e6f79bdb4f52"
 rounds   = "4"
 bench    = "region-reg-bench.rs"
-patch    = "ringline-143-v2.patch"
+patch    = "ringline-143-v3.patch"
 
 [[jobs]]
 name = "sweep"
@@ -133,9 +137,11 @@ grep -q "SWEEP DONE" sweep.log || { echo "sweep did not finish"; exit 1; }
 ! grep -q "BUILD FAILED\|NO SUDO\|PATCH MISSING\|BENCH SOURCE MISSING" sweep.log || { echo "setup failed"; exit 1; }
 # Every one of the 6 arms x {rounds} rounds must have run and exited 0.
 want=$((6 * {rounds}))
-ok=$(grep -c "^RUN .* rc=0 " sweep.log)
-skipped=$(grep -c "^SKIP " sweep.log)
-failed=$(grep "^RUN " sweep.log | grep -vc " rc=0 ")
+# grep -c exits 1 on a count of 0, which under bash -e would fail a healthy
+# run; the count is still printed.
+ok=$(grep -c "^RUN .* rc=0 " sweep.log || true)
+skipped=$(grep -c "^SKIP " sweep.log || true)
+failed=$(grep "^RUN " sweep.log | grep -vc " rc=0 " || true)
 echo "runs ok=$ok want=$want skipped=$skipped failed=$failed"
 [ "$skipped" -eq 0 ] && [ "$failed" -eq 0 ] && [ "$ok" -eq "$want" ]
 '''
