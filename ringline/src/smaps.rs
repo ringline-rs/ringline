@@ -1158,8 +1158,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn cache_this_process() {
-        // Two whole aligned blocks, whatever the huge page size, so the scan
-        // can run and the copy can be kept.
+        // At least one whole aligned block, whatever the huge page size, so
+        // the probe can run and the copy can be kept.
         let len = 2 * Kernel::pmd_size().unwrap_or(2 << 20);
         let ptr = scratch(len, Some(libc::MADV_NOHUGEPAGE));
         let start = ptr as usize;
