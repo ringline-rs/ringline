@@ -4612,9 +4612,11 @@ pub type BatchAdmitted<'a> = Result<(usize, SendCompletion), BatchRefused<'a>>;
 ///   guards alone joins no FIFO and is submitted on its first poll, except
 ///   while a split send on the connection is between pieces (see
 ///   [`BackpressuredSend`]): then it waits in the FIFO behind the rest of
-///   the pieces, for no slot, or for one slot if it is shorter than
-///   `send_zc_threshold` and fits one slot, since it is then gathered into
-///   that slot once admitted.
+///   the pieces, for no slot, or for one slot if it counts below the
+///   connection's guard threshold (`send_zc_threshold`, or every size once
+///   the kernel reported copying one of the connection's zero-copy sends)
+///   and fits one slot, since it is then gathered into that slot once
+///   admitted.
 /// - On io_uring, a TLS batch is copied and encrypted, and waits for the
 ///   ciphertext bound of its total length, as `send_admitted` does.
 /// - On mio the batch is copied, and waits for its total length, as
@@ -4652,9 +4654,11 @@ pub type BatchAdmitted<'a> = Result<(usize, SendCompletion), BatchRefused<'a>>;
 /// so it can be sent before an earlier waiting send on the same connection.
 /// A split send between pieces is the exception: the batch waits behind its
 /// remaining pieces, so its bytes follow the whole message, on both backends.
-/// If it is shorter than `send_zc_threshold` and fits one slot, it is copied
-/// into a free pool slot when there is one, and otherwise sent zero-copy; one
-/// that waited behind a split send's pieces waited for that slot.
+/// If it counts below the connection's guard threshold (`send_zc_threshold`,
+/// or every size once the kernel reported copying one of the connection's
+/// zero-copy sends) and fits one slot, it is copied into a free pool slot
+/// when there is one, and otherwise sent zero-copy; one that waited behind a
+/// split send's pieces waited for that slot.
 ///
 /// # Cancellation
 ///

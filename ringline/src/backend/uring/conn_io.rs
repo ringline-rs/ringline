@@ -211,8 +211,10 @@ impl AsyncSendBuilder {
     /// slab is full, or when the connection holds
     /// [`zero_copy_hold_cap`](crate::ConfigBuilder::zero_copy_hold_cap)
     /// entries while the slab is over half used. A batch that would take a
-    /// send-pool slot (copy parts, any batch on TLS, or one below
-    /// `send_zc_threshold`) is rejected with `Other` while a bounded send
+    /// send-pool slot (copy parts, any batch on TLS, or one below the
+    /// connection's guard threshold — `send_zc_threshold`, or every size
+    /// once the kernel reported copying one of the connection's zero-copy
+    /// sends) is rejected with `Other` while a bounded send
     /// waits on the connection. Any batch, a guard-only one included, is
     /// rejected with `Other` while a bounded send on the connection is
     /// between two of its pieces.
