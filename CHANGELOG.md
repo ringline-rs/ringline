@@ -25,6 +25,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- `ConfigBuilder::zero_copy_copied_fallback(bool)` (default `true`) turns
+  off the fallback to copy sends on a connection whose zero-copy send the
+  kernel reported copying (#842). With `false`, such a report changes
+  nothing: guarded sends at or above `send_zc_threshold` keep going out
+  zero-copy, `send_zc_threshold(0)` sends every guard zero-copy, and TLS
+  runs keep following `tls_send_zc_threshold`. `ringline/pool`
+  `send_zc_copied` counts the connections that reported a copy either way.
+  It is for measuring zero-copy where the kernel copies, as over loopback.
+  Applies on io_uring and in a `ringline_uring_backend` build. ringline-bench's
+  `bench-server` sets it `false` in its zero-copy modes (`--protocol
+  segcache`, `--registered-region`, and `--tls-send-zc-threshold` above 0).
+
 - `ConfigBuilder::loop_diag(true)` logs on mio (the portable driver,
   including the `ringline_uring_backend` build) as well as on io_uring: each
   worker logs a `[ringline diag]` line with `iters`, `dead`,
@@ -944,7 +956,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   still goes out zero-copy. The connection's TLS ciphertext runs go out as
   copying `sendmsg`s. A submission that sent nothing (`-EAGAIN`) also reports
   a copy, and is not counted. The new `ringline/pool` counter
-  `send_zc_copied` counts connections that fell back. On loopback, one worker
+  `send_zc_copied` counts connections that fell back;
+  `ConfigBuilder::zero_copy_copied_fallback(false)` turns the fallback off
+  (see Added). On loopback, one worker
   sending guard sends with 16 in flight sent 5.1–5.2× the bytes per second
   at 4 KiB, 2.7× at 16 KiB and 1.7–1.8× at 64 KiB, all with
   `send_pool(256, 65536)` (at the default 16448-byte slot a 64 KiB send
