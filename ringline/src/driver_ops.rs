@@ -224,10 +224,11 @@ pub(crate) trait DriverOps<'a> {
     fn batch_zero_copy(&self, conn_index: u32) -> bool;
 
     /// The send-pool slots a [`batch_zero_copy`](Self::batch_zero_copy)
-    /// batch of `parts` takes. `MioBackend` and `RingkernBackend` refuse it
-    /// with [`io::ErrorKind::Unsupported`].
+    /// batch of `parts` on connection `conn_index` takes. `MioBackend` and
+    /// `RingkernBackend` refuse it with [`io::ErrorKind::Unsupported`].
     fn batch_zero_copy_slots(
         &self,
+        conn_index: u32,
         parts: &[crate::handler::SendPart<'_>],
     ) -> io::Result<BatchSlots>;
 

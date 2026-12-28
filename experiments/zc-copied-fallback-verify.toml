@@ -1,0 +1,121 @@
+# Verify the zero-copy copy fallback (#842) on Linux, for one build:
+# `mode=uring` (the io_uring driver) or `mode=urb` (the portable driver on
+# UringBackend, `--cfg ringline_uring_backend`).
+#
+# On one VM, with the change applied to {ref}:
+#   1. clippy -D warnings on the build;
+#   2. the new test, `zc_copied_fallback`, {reps} times;
+#   3. the mutation: `guard_zc_threshold` ignores `zc_copied` (both
+#      drivers), and the new test must fail;
+#   4. mode=uring only: the whole `-p ringline` suite, since every zero-copy
+#      SQE now carries IORING_SEND_ZC_REPORT_USAGE;
+#   5. `zc-loopback-bench.rs probe-eagain` (uploaded as an artifact): whether
+#      a SEND_ZC that sent nothing (-EAGAIN) reports
+#      IORING_NOTIF_USAGE_ZC_COPIED, which the fallback must not count.
+#
+# Read the `RESULT` lines in run.log.
+#
+#   git diff <base>..HEAD -- ringline Cargo.toml Cargo.lock > change.patch
+#   systemslab artifact upload change.patch --context "$CTX"
+#   systemslab artifact upload experiments/zc-loopback-bench.rs --context "$CTX"
+#   systemslab submit experiments/zc-copied-fallback-verify.toml --context "$CTX" \
+#     -p mode=uring -p patch_artifact=<id> -p bench_artifact=<id>
+
+name = "zc copied fallback verify {mode} on {image}"
+
+[params]
+image = "debian-13-6.12"
+mode = "uring"
+ref = "8ca5f79a"
+repo = "https://github.com/ringline-rs/ringline"
+patch_artifact = "set-me"
+bench_artifact = "set-me"
+reps = "20"
+
+[[jobs]]
+name = "vm"
+tags = ["validation"]
+
+[[jobs.steps]]
+uses = "anvil-vm"
+
+[jobs.steps.with]
+shape = "z4.c"
+image = "{image}"
+slots = 1
+memory_gib = 16
+ports = 0
+gpu = false
+boot_timeout = 600
+payload_timeout = 7000
+upload = true
+inputs = [
+  { artifact = "{patch_artifact}", name = "change.patch", dest = "/home/anvil" },
+  { artifact = "{bench_artifact}", name = "zc_loopback_bench.rs", dest = "/home/anvil" },
+]
+artifacts = ["/home/anvil/run.log", "/home/anvil/suite.out", "/home/anvil/mutant.out"]
+payload = '''
+set -o pipefail
+echo 1 > /home/anvil/status
+(
+  cat /etc/anvil-instance.json 2>/dev/null; echo
+  uname -r; nproc; rustc -V
+  mkdir -p "$HOME/.cargo/bin"
+  curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C "$HOME/.cargo/bin" || exit 1
+  sudo prlimit --pid $BASHPID --memlock=unlimited:unlimited --nofile=65536:65536 || exit 1
+  ulimit -n; ulimit -l
+  case "{mode}" in
+    uring) export RUSTFLAGS="" ;;
+    urb) export RUSTFLAGS="--cfg ringline_uring_backend" ;;
+    *) echo "BAD MODE"; exit 1 ;;
+  esac
+  export CARGO_TARGET_DIR="$HOME/target"
+  git clone -q {repo} "$HOME/src" || exit 1
+  cd "$HOME/src" && git checkout -q {ref} || exit 1
+  git log --oneline -1
+  sha256sum /home/anvil/change.patch
+  git apply /home/anvil/change.patch || exit 1
+  git status --short
+  ok=1
+  : > /home/anvil/suite.out
+
+  cp /home/anvil/zc_loopback_bench.rs ringline/examples/zc_loopback_bench.rs
+  cargo build --locked --release -q -p ringline --example zc_loopback_bench || { echo "BENCH BUILD FAILED"; exit 1; }
+  "$CARGO_TARGET_DIR/release/examples/zc_loopback_bench" probe-eagain
+  echo "RESULT probe_eagain rc=$?"
+  rm ringline/examples/zc_loopback_bench.rs
+
+  cargo clippy --locked -p ringline --all-targets -- -D warnings > /home/anvil/clippy.out 2>&1
+  rc=$?; echo "RESULT clippy rc=$rc"; [ $rc -eq 0 ] || { tail -40 /home/anvil/clippy.out; ok=0; }
+
+  cargo nextest run --locked -p ringline --no-run > /dev/null 2>&1 || { echo "BUILD FAILED"; exit 1; }
+  pass=0
+  for i in $(seq 1 {reps}); do
+    cargo nextest run --locked -p ringline --test zc_copied_fallback > /home/anvil/rep.out 2>&1 && pass=$((pass+1)) || cat /home/anvil/rep.out
+  done
+  echo "RESULT new_test passed=$pass/{reps}"
+  [ $pass -eq {reps} ] || ok=0
+
+  cp ringline/src/backend/uring/ctx.rs /tmp/u.rs; cp ringline/src/backend/portable/ctx.rs /tmp/p.rs
+  n=$(grep -c '^            u32::MAX$' ringline/src/backend/uring/ctx.rs ringline/src/backend/portable/ctx.rs | awk -F: '{s+=$2} END {print s}')
+  echo "mutation sites=$n"
+  [ "$n" = 2 ] || { echo "MUTATION SITES WRONG"; ok=0; }
+  sed -i 's/^            u32::MAX$/            self.send_zc_threshold/' ringline/src/backend/uring/ctx.rs ringline/src/backend/portable/ctx.rs
+  cargo nextest run --locked -p ringline --test zc_copied_fallback --no-capture > /home/anvil/mutant.out 2>&1
+  mrc=$?
+  echo "RESULT mutant rc=$mrc (nonzero expected)"
+  grep -E "panicked|must be gathered|PASS|FAIL" /home/anvil/mutant.out | head -10
+  [ $mrc -ne 0 ] || ok=0
+  cp /tmp/u.rs ringline/src/backend/uring/ctx.rs; cp /tmp/p.rs ringline/src/backend/portable/ctx.rs
+
+  if [ "{mode}" = uring ]; then
+    cargo nextest run --locked -p ringline --no-fail-fast > /home/anvil/suite.out 2>&1
+    src=$?
+    echo "RESULT suite rc=$src"
+    grep -E "^ +(FAIL|SIGSEGV|SIGABRT|TIMEOUT|FLAKY|LEAK)|Summary" /home/anvil/suite.out | head -40
+    [ $src -eq 0 ] || ok=0
+  fi
+  [ $ok -eq 1 ] && echo 0 > /home/anvil/status
+) 2>&1 | tee /home/anvil/run.log
+exit "$(cat /home/anvil/status)"
+'''

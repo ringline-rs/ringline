@@ -11714,6 +11714,41 @@ mod tests {
             );
         }
 
+        /// A forward to a connection whose zero-copy sends the kernel
+        /// reported copying is copied into the queued send, whatever the
+        /// chunk's size, and takes no pool slot.
+        #[test]
+        fn a_forward_to_a_zc_copied_conn_is_copied() {
+            let mut el = zc_loop();
+            let len = el.driver.send_zc_threshold as usize + 1;
+            let (source, _src_client) = attach_backend_conn(&mut el.driver);
+            let (sink, _sink_client) = attach_backend_conn(&mut el.driver);
+            let src_gen = el.driver.connections.generation(source);
+            let sink_gen = el.driver.connections.generation(sink);
+            el.driver.send_queues[sink as usize].zc_copied = true;
+            let free_slots = el.driver.send_copy_pool.free_count();
+            let (received, freed) = drop_flagged_bytes(len);
+            el.driver.accumulators.put_back(source, received);
+            let mut fut = in_poll(&mut el, || {
+                ConnCtx::new(source, src_gen).forward_to(sink, sink_gen, len)
+            });
+            let entry = el.driver.queued_sends[sink as usize]
+                .back()
+                .expect("a send queued on the sink");
+            assert!(entry.extra.is_none(), "queued zero-copy on a copied conn");
+            assert_eq!(entry.data.len(), len);
+            assert!(freed.load(Ordering::SeqCst));
+            assert_eq!(
+                el.driver.send_copy_pool.free_count(),
+                free_slots,
+                "the queued copy took a pool slot"
+            );
+            assert_eq!(
+                poll_forward_to_end(&mut el, &mut fut).expect("forward"),
+                len
+            );
+        }
+
         /// A closure that forwards the whole accumulator, then closes or
         /// aborts the connection, then reports consuming what it forwarded.
         /// The forwarded count survives the close, so the delivery path

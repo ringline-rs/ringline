@@ -220,9 +220,11 @@ of send for the region's kind (base pages only, or not), goes out as a fixed
 `ringline/ring` `op=send_fixed_buffer`. Everything else uses plain iovecs,
 or for TLS is encrypted into pool slots: a send with a copy part, guards in
 several regions or outside any, a send on a Unix-domain or TLS connection. A
-guarded send below `send_zc_threshold` is gathered into one pool slot and
-copied, unless the pool has no free slot or the send does not fit one slot;
-it then goes out zero-copy like any other. A fixed send that the kernel
+guarded send below `send_zc_threshold`, or of any size on a connection whose
+zero-copy sends the kernel reported copying (`IORING_NOTIF_USAGE_ZC_COPIED`,
+#842), is gathered into one pool slot and copied, unless the pool has no free
+slot or the send does not fit one slot; it then goes out zero-copy like any
+other. A fixed send that the kernel
 returns short or refuses with `EAGAIN` is resent from plain iovecs.
 
 A guard-only send from one region holds that region's slot from the call
@@ -236,7 +238,7 @@ is submitted makes it fail with `EFAULT` and closes the connection.
 |---|---|
 | `ConfigBuilder::fixed_buffer_sends` (default `true`) | turns the probe and fixed sends on; `false` keeps launch from touching `RLIMIT_MEMLOCK` for the probe; the mio backend ignores it |
 | `ConfigBuilder::registered_regions`, `max_registered_regions`, `Runtime::register_region` | the regions a guard can name (`SendGuard::region`) |
-| `ConfigBuilder::send_zc_threshold` (default 4096) | a guarded send below it is gathered into one pool slot and copied, unless the pool has no free slot or the send does not fit one slot; then it goes out zero-copy |
+| `ConfigBuilder::send_zc_threshold` (default 4096) | a guarded send below it — or of any size once the kernel reported copying one of the connection's zero-copy sends — is gathered into one pool slot and copied, unless the pool has no free slot or the send does not fit one slot; then it goes out zero-copy |
 | `ConfigBuilder::send_slab_slots` (default 512) | each zero-copy send holds an entry until its notification; an application staging per-send memory can size it from this |
 | `ConfigBuilder::zero_copy_hold_cap` (default 16) | once the send slab is over half used, a guarded send on a connection holding that many entries is refused, not copied |
 

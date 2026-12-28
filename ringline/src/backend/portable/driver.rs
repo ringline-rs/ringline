@@ -3837,6 +3837,10 @@ impl Driver {
         self.send_queues[idx].close_pending = false;
         self.send_queues[idx].close_notify_deadline = None;
         self.send_queues[idx].writable_task = None;
+        #[cfg(uring_engine_only)]
+        {
+            self.send_queues[idx].zc_copied = false;
+        }
         if self.track_room_waits {
             let state = &mut self.send_queues[idx];
             state.room_waited = false;
@@ -4210,7 +4214,8 @@ impl Driver {
     ///
     /// On `UringBackend` a chunk of at least `send_zc_threshold` bytes goes
     /// out zero-copy, under a guard that holds `chunk` until the kernel
-    /// releases it, unless the sink holds `zero_copy_hold_cap` send slab
+    /// releases it, unless the sink's zero-copy sends were reported copied
+    /// (`zc_copied`), the sink holds `zero_copy_hold_cap` send slab
     /// entries with the slab over half used, or the send cannot be submitted
     /// (the slab has no free entry).
     /// Every other chunk is copied into the queued send.
@@ -4273,11 +4278,14 @@ impl Driver {
         chunk: &bytes::Bytes,
         id: SendId,
     ) -> bool {
-        // Below the threshold `SendBuilder` would gather the chunk into a
-        // pool slot ahead of bounded sends waiting for one; the queued copy
-        // takes no slot.
+        // Below the threshold, and on a connection whose zero-copy sends
+        // the kernel reported copying, `SendBuilder` would gather the chunk
+        // into a pool slot ahead of bounded sends waiting for one; the
+        // queued copy takes no slot.
         let threshold = self.send_zc_threshold;
-        if threshold > 0 && (chunk.len() as u64) < u64::from(threshold) {
+        if self.send_queues[sink as usize].zc_copied
+            || (threshold > 0 && (chunk.len() as u64) < u64::from(threshold))
+        {
             return false;
         }
         let token = crate::handler::ConnId::new(sink, sink_generation);
@@ -4699,6 +4707,9 @@ impl Driver {
                 let is_unix = self.connections.get(conn_index).is_some_and(|c| {
                     matches!(c.peer_addr, Some(crate::connection::PeerAddr::Unix(_)))
                 }) || self.backend.is_unix(fd);
+                // A connection whose zero-copy sends the kernel copied sends
+                // its runs copying, as a Unix-domain one does (#842).
+                let no_zc = is_unix || self.send_queues[conn_index as usize].zc_copied;
                 let mut run_len = 0usize;
                 let mut run_total = 0usize;
                 for entry in queue.iter().take(MAX_IOVECS) {
@@ -4714,7 +4725,7 @@ impl Driver {
                     run_total += rem;
                     run_len += 1;
                 }
-                let zc_min = tls_zc_min(self.tls_send_zc_threshold, is_tls, is_unix, || {
+                let zc_min = tls_zc_min(self.tls_send_zc_threshold, is_tls, no_zc, || {
                     self.send_slab.zero_copy_over_cap(
                         conn_index,
                         generation,
@@ -5245,6 +5256,18 @@ impl Driver {
                 return None;
             };
             self.send_slots_free.push(slot);
+            // The kernel copied the send's data (#842): later sends on the
+            // connection, if it is still the same occupant, are copied by
+            // ringline instead.
+            if flags & crate::backend::completion_backend::F_ZC_COPIED != 0
+                && self.connections.generation(in_flight.conn_index) == in_flight.generation
+            {
+                let state = &mut self.send_queues[in_flight.conn_index as usize];
+                if !state.zc_copied {
+                    state.zc_copied = true;
+                    crate::metrics::POOL.increment(crate::metrics::pool::SEND_ZC_COPIED);
+                }
+            }
             if let Some(slab_idx) = in_flight.zc_slab {
                 self.send_slab.dec_pending_notifs(slab_idx);
                 if self.send_slab.should_release(slab_idx) {
@@ -8657,6 +8680,11 @@ pub(crate) mod tests {
         for ps in non_zc {
             driver.send_copy_pool.release(ps);
         }
+        // The first run went over loopback, whose kernel reports the send's
+        // data copied, flagging the connection to send copying from then on
+        // (#842). Clear the flag: this test exercises the half-pool limit,
+        // which an unflagged connection's runs are still subject to.
+        driver.send_queues[conn_index as usize].zc_copied = false;
 
         // Now pin 6 slots in `send_slab` as in-flight zero-copy TLS runs. Half
         // of 16 is 8, so a 3-slot run (6 + 3 = 9 > 8) must be refused and sent

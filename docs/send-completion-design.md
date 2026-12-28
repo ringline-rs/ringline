@@ -118,6 +118,46 @@ not counted), the rest goes out as plain `send`s. A process with
 reach this path. Inside a `send_chain`, `-ENOMEM` fails the chain and closes the connection (#642,
 #734).
 
+### A zero-copy send the kernel copied
+
+The engine sets `IORING_SEND_ZC_REPORT_USAGE` on every `SEND_ZC` and
+`SENDMSG_ZC`, so a notification's `res` carries
+`IORING_NOTIF_USAGE_ZC_COPIED` when the submission did not send from its
+pages. On loopback the kernel copies: the probe in
+`experiments/zc-loopback-bench.rs` saw the bit on every notification at 4, 16
+and 64 KiB on Linux 6.12 and 7.3. Such a send pays for the pin, a
+notification CQE and a slab entry held until it, and for the kernel's copy.
+On a saturated worker, copying into a pool slot and sending with `SEND` moved
+2.7–5.2× the bytes per second at 4 and 16 KiB and 1.7–1.8× at 64 KiB, all
+measured with 64 KiB pool slots, `send_pool(256, 65536)`
+(`experiments/zc-loopback-ab.toml`, #842).
+
+A submission that sent nothing also reports the bit: on Linux 6.12 a
+`SEND_ZC` with `MSG_DONTWAIT` on a full loopback socket completed with
+`-EAGAIN` and `F_MORE`, and its notification carried
+`IORING_NOTIF_USAGE_ZC_COPIED`, where without the report flag its `res` was 0
+(the `probe-eagain` mode of the same bench, run by
+`experiments/zc-copied-fallback-verify.toml`). Stream sends use `MSG_DONTWAIT`, so this happens on
+any path whenever the socket is full. The main CQE of such a submission, `res
+<= 0` with `F_MORE`, counts a notification owed in the slab entry
+(`note_unsent_notif`; `SendState::unsent_notifs` in `UringBackend`), and a
+copied report consumes one of those before it counts as a copy.
+
+The first notification that reports a copy not accounted for that way, on a
+connection whose generation matches, sets `ConnSendState::zc_copied` and counts the `ringline/pool`
+counter `send_zc_copied`. From then on, until the slot is reused,
+`guard_zc_threshold` gives that connection's guarded sends a threshold of
+`u32::MAX`: a send that fits one pool slot is gathered into it and sent as a
+plain `SEND`, and its guards drop at once. A send wider than a slot, or one
+that finds the pool empty, still goes out zero-copy, as below the threshold.
+Its TLS runs go out as copying `sendmsg`s, as a Unix-domain connection's do
+(`tls_zc_min`). The decision lasts for the rest of the connection, and no
+setting keeps zero-copy on such a connection. The
+notification's `res` is otherwise ignored, as before. On the portable driver
+(a `ringline_uring_backend` build), `UringBackend` posts the operation's
+`F_NOTIF` with `F_ZC_COPIED` when any of its notifications reported a copy,
+and `complete_send` sets the same flag.
+
 ### At worker shutdown
 
 `run_shutdown` releases each send waiting for room first, since nothing of it

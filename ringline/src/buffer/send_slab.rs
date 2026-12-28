@@ -131,6 +131,11 @@ struct InFlightSendEntry {
     fixed_buf: u16,
     /// One per main CQE with `IORING_CQE_F_MORE`, so a short send adds one.
     pending_notifs: u32,
+    /// Notifications owed by main CQEs with `IORING_CQE_F_MORE` that sent
+    /// nothing (`-EAGAIN`, for example). The kernel reports
+    /// `IORING_NOTIF_USAGE_ZC_COPIED` on such a notification, so a copied
+    /// report consumes one of these before it counts as a copy (#842).
+    unsent_notifs: u32,
     awaiting_notifications: bool,
     in_use: bool,
     /// How the run was first pushed; counted in the slab's run totals until
@@ -168,6 +173,7 @@ impl InFlightSendSlab {
                 plain_msg: false,
                 fixed_buf: u16::MAX,
                 pending_notifs: 0,
+                unsent_notifs: 0,
                 awaiting_notifications: false,
                 in_use: false,
                 run_kind: RunKind::None,
@@ -232,6 +238,7 @@ impl InFlightSendSlab {
         entry.plain_msg = false;
         entry.fixed_buf = u16::MAX;
         entry.pending_notifs = 0;
+        entry.unsent_notifs = 0;
         entry.awaiting_notifications = false;
         entry.in_use = true;
         entry.run_kind = RunKind::None;
@@ -289,6 +296,7 @@ impl InFlightSendSlab {
         entry.plain_msg = false;
         entry.fixed_buf = u16::MAX;
         entry.pending_notifs = 0;
+        entry.unsent_notifs = 0;
         entry.awaiting_notifications = false;
         entry.in_use = true;
         entry.run_kind = RunKind::None;
@@ -413,6 +421,25 @@ impl InFlightSendSlab {
     /// Increment pending notification count for an entry.
     pub fn inc_pending_notifs(&mut self, idx: u16) {
         self.entries[idx as usize].pending_notifs += 1;
+    }
+
+    /// Record that a main CQE of the entry carried `IORING_CQE_F_MORE` and
+    /// sent nothing: its notification reports a copy that did not happen.
+    pub fn note_unsent_notif(&mut self, idx: u16) {
+        self.entries[idx as usize].unsent_notifs += 1;
+    }
+
+    /// For a notification that reports `IORING_NOTIF_USAGE_ZC_COPIED`:
+    /// whether it is accounted for by a main CQE that sent nothing
+    /// ([`note_unsent_notif`](Self::note_unsent_notif)), consuming one.
+    pub fn take_unsent_notif(&mut self, idx: u16) -> bool {
+        let entry = &mut self.entries[idx as usize];
+        if entry.unsent_notifs > 0 {
+            entry.unsent_notifs -= 1;
+            true
+        } else {
+            false
+        }
     }
 
     /// Decrement pending notification count. Returns the new count.
@@ -540,6 +567,7 @@ impl InFlightSendSlab {
         entry.in_use = false;
         entry.awaiting_notifications = false;
         entry.pending_notifs = 0;
+        entry.unsent_notifs = 0;
 
         self.free_list.push(idx);
         slots
