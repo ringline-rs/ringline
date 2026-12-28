@@ -883,6 +883,9 @@ pub(crate) struct Driver {
     /// refused, once the slab is over half used. See
     /// `ConfigBuilder::zero_copy_hold_cap`.
     pub(crate) zero_copy_hold_cap: usize,
+    /// `ConfigBuilder::zero_copy_copied_fallback`: whether a copied report
+    /// sets `ConnSendState::zc_copied` (#842).
+    pub(crate) zero_copy_copied_fallback: bool,
     /// The smallest coalesced run of TLS ciphertext sent as `SENDMSG_ZC`; 0
     /// when off. `ConfigBuilder::tls_send_zc_threshold` (RINGLINE-62).
     pub(crate) tls_send_zc_threshold: u32,
@@ -1512,6 +1515,7 @@ impl Driver {
             forward_zc_held: vec![None; config.max_connections as usize],
             forward_hold_cap: config.forward_hold_cap,
             zero_copy_hold_cap: config.zero_copy_hold_cap,
+            zero_copy_copied_fallback: config.zero_copy_copied_fallback,
             tls_send_zc_threshold: config.tls_send_zc_threshold,
             tls_zc_fixed_buf,
             forwards_recv_buf: vec![false; config.max_connections as usize],
@@ -1801,6 +1805,7 @@ impl Driver {
         state.sockopt_req = None;
         state.sockopt_result = None;
         state.zc_copied = false;
+        state.zc_copied_reported = false;
         if self.track_room_waits {
             state.room_waited = false;
             state.send_waited = false;
@@ -2591,12 +2596,16 @@ impl Driver {
     /// Record that the kernel copied a zero-copy send on `conn_index`
     /// (`IORING_NOTIF_USAGE_ZC_COPIED`), whose generation the caller has
     /// checked; counted once per connection in `ringline/pool`
-    /// `send_zc_copied` (#842).
+    /// `send_zc_copied` (#842). Sets `zc_copied` only while
+    /// `zero_copy_copied_fallback` is on.
     pub(crate) fn note_zc_copied(&mut self, conn_index: u32) {
         let state = &mut self.send_queues[conn_index as usize];
-        if !state.zc_copied {
-            state.zc_copied = true;
+        if !state.zc_copied_reported {
+            state.zc_copied_reported = true;
             metrics::POOL.increment(metrics::pool::SEND_ZC_COPIED);
+        }
+        if self.zero_copy_copied_fallback {
+            state.zc_copied = true;
         }
     }
 
