@@ -8680,6 +8680,11 @@ pub(crate) mod tests {
         for ps in non_zc {
             driver.send_copy_pool.release(ps);
         }
+        // The first run went over loopback, whose kernel reports the send's
+        // data copied, flagging the connection to send copying from then on
+        // (#842). Clear the flag: this test exercises the half-pool limit,
+        // which an unflagged connection's runs are still subject to.
+        driver.send_queues[conn_index as usize].zc_copied = false;
 
         // Now pin 6 slots in `send_slab` as in-flight zero-copy TLS runs. Half
         // of 16 is 8, so a 3-slot run (6 + 3 = 9 > 8) must be refused and sent
