@@ -6,7 +6,9 @@
 # guard sends, up to 4 in flight per connection, at 16384 and 65536 bytes.
 # RINGLINE-156 measured that on this rig about 70% of notifications report
 # IORING_NOTIF_USAGE_ZC_COPIED at 16 KiB with this send shape, so `on` turns
-# every connection to copies within its first seconds.
+# every connection to copies within its first 231 ms in the runs measured
+# (experiment 01a2c276: last zero-copy send at most 9 ms over loopback,
+# 231 ms over the NIC at 16 KiB, 19 ms at 64 KiB).
 #
 # Sink on a guest on hv02 (z1), sender on a guest on hv01 (z2), over the
 # data network, as RINGLINE-156's zc-nic-copied-cause.toml. The probe

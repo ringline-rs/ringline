@@ -1,6 +1,6 @@
 # Is zero-copy worth anything on a pipelining NIC connection?
 
-- **Status:** open — experiment submitted, waiting on the rig
+- **Status:** closed — measured; default kept at 16 KiB, 64 KiB CPU lean sent to the owner
 - **Span:** Dec 2026 · RINGLINE-163 · probe change, spec and report script in
   `experiments/zc-capture-probe.rs` / `experiments/zc-nic-fallback-ab.toml` /
   `experiments/zc-nic-fallback-report.py`, ringline at e9c98c60 ·
@@ -49,19 +49,82 @@ first notification on loopback, must beat `off` by more than the floor —
 size, 4 runs per round alternating `on_a off off on_b` / `off on_a on_b off`.
 Compared statistic: per-round mean(on_a,on_b) − mean(off,off), median and
 range; floor = the largest per-round |on_a − on_b|. Per-run arm checks in
-the spec's check step (`on`: `send_zc_copied=8`, gathers, zc stops by t=5;
-`off`: no gathers; both: `send_zc_enomem=0`, sane window).
+the spec's check step (`on`: `send_zc_copied=8`, gathers, no zero-copy send
+after t=5; `off`: no gathers; both: `send_zc_enomem=0`, window within 500 ms
+of 13 s with bytes sent). The analysis also requires each `on` connection's
+`last_zc_ms` to be below 2000, the start of the window.
 
 The copied-notification share in `off` is not recorded: ringline counts
 `send_zc_copied` once per connection (with the fallback off too) and keeps
 no per-notification counter, so the probe cannot read it without changing
 ringline, which is out of scope here.
 
+Both arms use ringline's default send slab (512 entries) and
+`zero_copy_hold_cap` (16). In `off`, a send refused at the cap is retried by
+the probe after a completion or a 50 µs sleep, and that CPU is counted in
+`off`; the per-connection `refused` counts are reported with the result.
+
 ## Result
 
-Pending — the experiment had not finished when this entry was opened. The
-result claims (one per metric per size), the control verdict and the
-recommendation for the owner land here and in the autobahn doc when it has.
+Experiment `01a2c276-5577-71cd-0f4c-15da30f0e912` (state `success`): 64
+runs, every one passing the arm checks and the report's checks
+(`python3 experiments/zc-nic-fallback-report.py sender/run.log`, exit 0).
+The worst `on` connection's last zero-copy send came at 9 ms (loopback),
+231 ms (NIC, 16 KiB) and 19 ms (NIC, 64 KiB), all before the window opened.
+`send_zc_enomem` was 0 in every run.
+
+**Control: passed.** Loopback at 16 KiB, 4 rounds: `on` was faster by
++0.678 GB/s median per-round difference (+38% of `on`; range +0.510 to
++0.844), with a floor of 0.166 GB/s. Process CPU per GB was 64% lower with
+`on`, beyond its floor. The worker ran at 1.00 core in every control run.
+
+**NIC: link-held.** 41 of the 48 NIC runs ran between 2.32 and 2.354 GB/s,
+the ceiling that ten earlier fallback-on runs reached (2.32–2.35 GB/s,
+experiments 01a2bb24 and 01a2c002). Seven runs went above it (2.75–3.96
+GB/s): six at 16 KiB (both arms) and one at 64 KiB (`on`). Below the
+ceiling the worker was not CPU-bound: 0.72–0.92 core at 16 KiB, 0.60–0.73
+(`on`) and 0.47–0.56 (`off`) at 64 KiB. So throughput does not separate the
+arms, and CPU per byte is what decides. Every `off` run hit the hold cap:
+1.4–2.6 million refused sends per run.
+
+Pre-stated statistic: 6 rounds per size, median of per-round mean(on) − mean(off),
+floor = max per-round |on_a − on_b|:
+
+| size | metric | median on − off | range | floor | claim |
+|---|---|---|---|---|---|
+| 16 KiB | GB/s | +0.004 | −0.388 to +0.374 | 0.796 | Indeterminate |
+| 16 KiB | process ns/GB | +0.8 ms/GB (+0.3%) | −12.5 to +34.5 ms/GB | 68.3 ms/GB | Indeterminate |
+| 16 KiB | guest busy ns/GB | +22.3 ms/GB (+5.4%) | −12.8 to +75.2 ms/GB | 172.9 ms/GB | Indeterminate |
+| 64 KiB | GB/s | +0.003 | +0.002 to +0.808 | 1.606 | Indeterminate |
+| 64 KiB | process ns/GB | +55.6 ms/GB (+21%) | +43.0 to +64.4 ms/GB | 61.1 ms/GB | Indeterminate |
+| 64 KiB | guest busy ns/GB | +104.8 ms/GB (+27%) | +35.1 to +179.0 ms/GB | 140.7 ms/GB | Indeterminate |
+
+(ms/GB means milliseconds of CPU per GB sent. A positive CPU difference
+means `on` costs more.)
+
+The 16 KiB floors and the 64 KiB floors are both set by runs above the
+ceiling: round 6 at 64 KiB has `on_b` at 3.96 GB/s. In a post-hoc reading
+(`--max-thr 2.36`, which drops any round with a run above the ceiling) 5
+rounds remain at 64 KiB. There, `off` used 54.2 ms/GB less process CPU
+(+20% of `on`; floor 16.9) and 110 ms/GB less guest CPU (+28%; floor 74.5).
+Across all 24 runs at 64 KiB, every `off` run's process CPU per GB was below
+every `on` run's (1.995–2.399 against 2.483–3.093 × 10⁸ ns/GB). That held
+even though `off` was paying for its refusals. At 16 KiB only 2 rounds
+remain after the filter, and process CPU stays within the floor.
+
+**Conclusion.** The prediction holds at 16 KiB: turning the fallback off
+gains nothing measurable there. At 64 KiB the pre-stated statistic is
+Indeterminate. The post-hoc reading points the other way from the
+prediction: keeping zero-copy cost about 20% less sender CPU per byte at the
+same link-held rate. **Recommendation to the owner:** keep the default (one
+copied report flags the connection) at 16 KiB. At 64 KiB the measured lean
+favours keeping zero-copy. This is the case the owner asked to see before
+the one-report rule is revisited. Confirm it with a run that holds every
+run under the ceiling, or that removes the escapes, before changing the
+default. Every result applies only to the default send slab and hold cap.
+
+Not established: why the ceiling sits at 2.354 GB/s and why some runs pass
+it. Bond member hashing of the 8 flows is a candidate that no run tested.
 
 ## Reopen if
 
