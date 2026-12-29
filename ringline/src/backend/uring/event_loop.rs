@@ -2394,9 +2394,15 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             // TCP only: a merged listener is never a Unix socket
             // (SO_REUSEPORT does not apply to one), and never a socket from
             // `bind_fd`, which `launch()` refuses in merged mode.
+            //
+            // `TCP_USER_TIMEOUT` comes from the listener too
+            // (`acceptor::accepted_user_timeout` is `None` for a listener the
+            // runtime created); `tests/tcp_user_timeout.rs` shows it through
+            // multishot accept.
             crate::acceptor::apply_accepted_sockopts(
                 raw_fd,
                 crate::acceptor::accepted_nodelay(self.driver.tcp_nodelay, false, false),
+                None,
             );
             let peer = crate::backend::sockaddr::getpeername_peer_addr(raw_fd).unwrap_or(
                 crate::connection::PeerAddr::Tcp(std::net::SocketAddr::from(([0, 0, 0, 0], 0))),

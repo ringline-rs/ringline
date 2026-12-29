@@ -1538,7 +1538,9 @@ impl RinglineBuilder {
     /// replacing systemd's `Backlog=`. It does not change the socket's
     /// `TCP_NODELAY`. Each TCP connection accepted from it gets the value of
     /// [`ConfigBuilder::tcp_nodelay`](crate::ConfigBuilder::tcp_nodelay), on
-    /// or off.
+    /// or off, and, when
+    /// [`ConfigBuilder::tcp_user_timeout`](crate::ConfigBuilder::tcp_user_timeout)
+    /// is set, that `TCP_USER_TIMEOUT`.
     ///
     /// The runtime never calls `shutdown(SHUT_RD)` on this socket, which
     /// would take it out of the listening state for every process holding it
@@ -2128,7 +2130,18 @@ impl RinglineBuilder {
                 let mut failure = None;
                 for _ in 0..num_threads {
                     let target = resolved.unwrap_or(*addr);
-                    match bind_reuseport_socket(target, self.config.tcp_nodelay) {
+                    let socket =
+                        bind_reuseport_socket(target, self.config.tcp_nodelay).and_then(|fd| {
+                            // Merged accept sets no option on an accepted
+                            // socket: it takes this one.
+                            crate::acceptor::set_listener_user_timeout(
+                                fd.as_raw_fd(),
+                                self.config.tcp_user_timeout,
+                            )
+                            .map_err(crate::error::Error::Io)?;
+                            Ok(fd)
+                        });
+                    match socket {
                         Ok(fd) => {
                             if resolved.is_none() {
                                 resolved = getsockname_v4_v6(fd.as_raw_fd());
@@ -2435,6 +2448,16 @@ impl RinglineBuilder {
                         Ok((Arc::clone(sockets), *resolved))
                     }
                     (BindAddr::Tcp(addr), None) => create_listener(addr, self.config.tcp_nodelay)
+                        .and_then(|fd| {
+                            // Accepted sockets take it from the listener
+                            // (`acceptor::accepted_user_timeout`).
+                            crate::acceptor::set_listener_user_timeout(
+                                fd.as_raw_fd(),
+                                self.config.tcp_user_timeout,
+                            )
+                            .map_err(crate::error::Error::Io)?;
+                            Ok(fd)
+                        })
                         .map(|fd| {
                             let bound = getsockname_v4_v6(fd.as_raw_fd());
                             (ListenerSockets::new(vec![fd]), bound)
@@ -2514,6 +2537,11 @@ impl RinglineBuilder {
                         listen_gates: listen_gates.clone(),
                         tcp_nodelay: crate::acceptor::accepted_nodelay(
                             self.config.tcp_nodelay,
+                            is_unix,
+                            from_fd,
+                        ),
+                        tcp_user_timeout: crate::acceptor::accepted_user_timeout(
+                            self.config.tcp_user_timeout,
                             is_unix,
                             from_fd,
                         ),
