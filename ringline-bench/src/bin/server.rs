@@ -305,10 +305,12 @@ struct Args {
     ///   accumulator under a guard (zero-copy at or above
     ///   `send_zc_threshold`); on mio otherwise it copies.
     ///
-    /// In both, a send refused for want of send-pool or slab capacity is
-    /// resent with `send_admitted`, which waits for capacity, and counted:
-    /// the `echo_refused` count printed at shutdown. A run with a nonzero
-    /// count did not send every reply with the call it names.
+    /// In both (but not with `--registered-region`, which has its own
+    /// handler), a send refused for want of send-pool or slab capacity, or
+    /// a reply larger than the whole send pool, is resent with
+    /// `send_admitted`, which waits for capacity, and counted: the
+    /// `echo_refused` count printed at shutdown. A run with a nonzero count
+    /// did not send every reply with the call it names.
     #[arg(long, value_enum)]
     echo_mode: Option<EchoMode>,
 
@@ -353,7 +355,8 @@ struct Args {
 
     /// (ringline echo) Send slab entries per worker
     /// (`ConfigBuilder::send_slab_slots`), which hold zero-copy sends and the
-    /// accumulators `--echo-mode forward` detaches.
+    /// accumulators `--echo-mode forward` detaches. The mio backend ignores
+    /// it outside a `ringline_uring_backend` build.
     #[arg(long, default_value_t = 512)]
     send_slab_slots: u16,
 
@@ -970,26 +973,33 @@ fn run_ringline(cfg: EchoCfg) {
         }
     }
 
-    /// Replies the `copy` and `forward` arms' first send refused with
-    /// `Other`: the send pool, or for a forward the send slab, had no room
-    /// (or a bounded send on the connection was waiting). Each was resent
-    /// with `send_admitted`, which waits for pool capacity, so a refusal
-    /// delays a reply and does not drop it. A nonzero count means some replies
-    /// waited for capacity and went out as copy sends, so the run did not
-    /// measure only the send call it names. Printed at shutdown.
+    /// Replies the `copy` and `forward` arms' first send refused for
+    /// capacity: with `Other`, when the send pool, or for a forward the send
+    /// slab, had no room (or a bounded send on the connection was waiting),
+    /// or with `InvalidInput`, when the reply needs more send-pool slots than
+    /// the pool has. Each was resent with `send_admitted`, which waits for
+    /// pool capacity and sends a reply larger than the pool in pieces, so a
+    /// refusal delays a reply and does not drop it. A nonzero count means
+    /// some replies waited for capacity and went out as copy sends, so the
+    /// run did not measure only the send call it names. Printed at shutdown.
     static ECHO_REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    /// Replies the `copy` and `forward` arms could not send for any other
-    /// reason (the peer has gone: `BrokenPipe`, `NotConnected`), and resends
-    /// that failed. The connection's task ends on each.
+    /// Replies the `copy` and `forward` arms' first send failed for any other
+    /// reason, usually that the peer has gone (`BrokenPipe`, `NotConnected`),
+    /// plus resends of refused replies that failed. The connection's task
+    /// ends on each. Printed at shutdown.
     static ECHO_SEND_FAILED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
     /// Handles the error of a reply sent from inside a `with_data` closure.
-    /// A refusal (`Other`) copies `data` into `resend`, to be sent once the
-    /// closure has returned, and returns true; any other error is counted as
-    /// a failure and returns false.
+    /// A refusal for capacity (`Other`, or `InvalidInput` for a reply larger
+    /// than the send pool) copies `data` into `resend`, to be sent once the
+    /// closure has returned, counts it in [`ECHO_REFUSED`] and returns true;
+    /// any other error is counted in [`ECHO_SEND_FAILED`] and returns false.
     fn keep_refused(e: std::io::Error, data: &[u8], resend: &mut Vec<u8>, what: &str) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
-        if e.kind() == std::io::ErrorKind::Other {
+        if matches!(
+            e.kind(),
+            std::io::ErrorKind::Other | std::io::ErrorKind::InvalidInput
+        ) {
             ECHO_REFUSED.fetch_add(1, Relaxed);
             resend.extend_from_slice(data);
             true
@@ -1001,7 +1011,8 @@ fn run_ringline(cfg: EchoCfg) {
     }
 
     /// Sends the reply [`keep_refused`] kept, waiting for send-pool capacity.
-    /// Returns false when it could not be sent.
+    /// Returns false when it could not be sent. A peer that closes while the
+    /// task waits here is noticed only once capacity frees and the send runs.
     async fn resend_refused(tx: &mut ringline::SendHalf, resend: &mut Vec<u8>) -> bool {
         if resend.is_empty() {
             return true;

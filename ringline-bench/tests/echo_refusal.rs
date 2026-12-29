@@ -1,8 +1,9 @@
 //! `bench-server --echo-mode copy|forward` answers every request when the
 //! send pool and send slab are far smaller than the number of connections
-//! with a reply in flight (RINGLINE-149). Before the fix, a refused `send` or
-//! `forward_recv_buf` left the request in the accumulator and sent nothing,
-//! so a closed-loop client that waits for its reply waited forever.
+//! with a reply in flight, and when one reply is larger than the whole send
+//! pool (RINGLINE-149). A handler that drops a refused reply leaves a
+//! closed-loop client waiting forever; one that ends the connection on a
+//! reply larger than the pool closes a live connection.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -12,10 +13,17 @@ use std::time::{Duration, Instant};
 
 const SERVER: &str = env!("CARGO_BIN_EXE_bench-server");
 
-/// How long the server may take to become ready, to answer, and to exit.
+/// How long the server may take to become ready, and to print its summary
+/// after SIGTERM. Answers have their own [`ANSWER_LIMIT`]; exit is not timed.
 const LIMIT: Duration = Duration::from_secs(30);
 
+/// How long the replies of one round, or of the burst, may take.
+const ANSWER_LIMIT: Duration = Duration::from_secs(10);
+
 const MSG: usize = 256;
+/// One burst on one connection: many times the two 4096-byte send-pool
+/// slots the server has at [`MSG`].
+const BURST: usize = 256 * 1024;
 const CONNS: usize = 256;
 const ROUNDS: usize = 4;
 
@@ -89,8 +97,7 @@ impl Server {
         }
     }
 
-    /// Waits for a stderr line `want` accepts, recording the bound address
-    /// on the way. Panics after [`LIMIT`].
+    /// Waits for a stderr line `want` accepts. Panics after [`LIMIT`].
     fn wait_for(&mut self, want: impl Fn(&str) -> bool) -> String {
         let deadline = Instant::now() + LIMIT;
         loop {
@@ -99,9 +106,6 @@ impl Server {
                 .lines
                 .recv_timeout(left)
                 .expect("bench-server printed the expected line in time");
-            if let Some(addr) = line.strip_prefix("bench-server: bound ") {
-                self.addr = addr.parse().expect("the bound line holds an address");
-            }
             if want(&line) {
                 return line;
             }
@@ -144,7 +148,7 @@ fn every_request_is_answered(mode: &str) -> String {
         }
         // One deadline for the round, so a round with many unanswered
         // connections fails in seconds, not in one timeout per connection.
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + ANSWER_LIMIT;
         let mut unanswered = 0;
         for mut c in &conns {
             let left = deadline.saturating_duration_since(Instant::now());
@@ -162,7 +166,42 @@ fn every_request_is_answered(mode: &str) -> String {
         );
     }
     drop(conns);
+    burst_is_echoed(&server, mode);
     server.terminate()
+}
+
+/// Sends [`BURST`] bytes on a new connection without waiting for replies,
+/// and checks that all of them come back, in order. The handler's first
+/// `with_data` sees more bytes than the send pool holds, so `send` refuses
+/// the reply with `InvalidInput`.
+fn burst_is_echoed(server: &Server, mode: &str) {
+    let c = TcpStream::connect(server.addr).expect("connect to bench-server");
+    c.set_nodelay(true).expect("set TCP_NODELAY");
+    let request: Vec<u8> = (0..BURST).map(|i| (i % 251) as u8).collect();
+    let mut writer = c.try_clone().expect("clone the stream");
+    let sent = request.clone();
+    // Written from another thread: the server echoes while the burst
+    // arrives, and both sockets' buffers are smaller than the burst.
+    let write = std::thread::spawn(move || writer.write_all(&sent));
+    let mut reader = c;
+    reader
+        .set_read_timeout(Some(ANSWER_LIMIT))
+        .expect("set read timeout");
+    let mut reply = vec![0u8; BURST];
+    let mut got = 0;
+    while got < BURST {
+        match reader.read(&mut reply[got..]) {
+            Ok(0) => break,
+            Ok(n) => got += n,
+            Err(_) => break,
+        }
+    }
+    assert_eq!(got, BURST, "{mode}: {got} of {BURST} burst bytes came back");
+    assert!(reply == request, "{mode}: the burst came back changed");
+    write
+        .join()
+        .expect("the writer did not panic")
+        .expect("the burst was written");
 }
 
 /// One test for both arms: each server's ring charges `RLIMIT_MEMLOCK`, so

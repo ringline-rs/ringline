@@ -45,6 +45,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `--tls-send-zc-threshold` above 0, and leaves it on otherwise, the proxy
   included. Each arm's ready line names the value it runs with.
 
+- bench-server's `--echo-mode copy` and `--echo-mode forward` handlers
+  resend a reply that `send` or `forward_recv_buf` refused for capacity (a
+  full send pool or send slab, or a reply larger than the whole pool) with
+  `send_admitted`, which waits for capacity, instead of dropping it and
+  leaving a closed-loop client waiting forever (RINGLINE-149). At shutdown
+  they print `echo_refused`, the replies refused and resent, and
+  `echo_send_failed`, the sends that failed for any other reason (usually
+  that the peer had gone) plus resends that failed. A run with a nonzero
+  `echo_refused` did not send every reply with the call its mode names.
+  `--send-slab-slots N` (default 512) sets `ConfigBuilder::send_slab_slots`
+  for the echo server; the mio backend ignores it outside a
+  `ringline_uring_backend` build.
+
 - `ConfigBuilder::loop_diag(true)` logs on mio (the portable driver,
   including the `ringline_uring_backend` build) as well as on io_uring: each
   worker logs a `[ringline diag]` line with `iters`, `dead`,
