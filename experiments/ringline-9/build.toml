@@ -1,5 +1,5 @@
 # RINGLINE-9: build bench-server and bench-client at main {rev} for the
-# receive-starvation recheck (experiments/ringline-9/measure.toml). bench-client
+# receive-starvation recheck (experiments/ringline-9/measure-*boot*.toml). bench-client
 # carries the diagnostic patch experiments/ringline-9/per-conn-counts.patch,
 # embedded below as base64 because the guest clones the public repo, where the
 # patch is not yet pushed. bench-server is built before the patch is applied,
