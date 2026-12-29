@@ -1599,10 +1599,15 @@ impl ConfigBuilder {
     /// so this has no effect.
     ///
     /// Once the kernel reports that it copied one of a connection's zero-copy
-    /// sends (`IORING_NOTIF_USAGE_ZC_COPIED`, as on loopback), that
-    /// connection's guarded sends are copied into a send-pool slot whatever
-    /// this threshold, when one slot can take them, for the rest of the
-    /// connection; `ringline/pool` `send_zc_copied` counts such connections.
+    /// sends (`IORING_NOTIF_USAGE_ZC_COPIED`), that connection's guarded
+    /// sends are copied into a send-pool slot whatever this threshold, when
+    /// one slot can take them, for the rest of the connection;
+    /// `ringline/pool` `send_zc_copied` counts such connections. Loopback
+    /// reports every send copied. A NIC connection can be reported too when
+    /// it submits a zero-copy send before an earlier one's notification has
+    /// arrived: on the one rig measured (two Linux 6.12 guests over a bonded
+    /// NIC, 16 KiB sends), every connection was, after 8 to 43 zero-copy
+    /// sends (257 on one).
     /// [`zero_copy_copied_fallback(false)`](Self::zero_copy_copied_fallback)
     /// keeps zero-copy on such a connection.
     ///
@@ -1621,18 +1626,30 @@ impl ConfigBuilder {
     /// to copy sends (default `true`).
     ///
     /// With `true`, once the kernel reports that it copied one of a
-    /// connection's zero-copy sends (`IORING_NOTIF_USAGE_ZC_COPIED`, as on
-    /// loopback), that connection's guarded sends are copied into a
-    /// send-pool slot when one slot can take them, and its TLS runs go out
-    /// as copying `sendmsg`s, for the rest of the connection (see
+    /// connection's zero-copy sends (`IORING_NOTIF_USAGE_ZC_COPIED`), that
+    /// connection's guarded sends are copied into a send-pool slot when one
+    /// slot can take them, and its TLS runs go out as copying `sendmsg`s,
+    /// for the rest of the connection (see
     /// [`send_zc_threshold`](Self::send_zc_threshold)). With `false`, such a
     /// report changes nothing: guarded sends at or above
     /// [`send_zc_threshold`](Self::send_zc_threshold) keep going out
     /// zero-copy, `send_zc_threshold(0)` sends every guard zero-copy, and
     /// [`tls_send_zc_threshold`](Self::tls_send_zc_threshold) keeps choosing
-    /// how TLS runs go out. `false` is for measuring zero-copy where the
-    /// kernel copies, such as over loopback. `ringline/pool` `send_zc_copied`
-    /// counts the connections that reported a copy either way.
+    /// how TLS runs go out. `ringline/pool` `send_zc_copied` counts the
+    /// connections that reported a copy either way.
+    ///
+    /// Loopback reports every zero-copy send copied. A NIC connection can be
+    /// reported too when it submits a zero-copy send before an earlier one's
+    /// notification has arrived, as ringline does when sends are pipelined.
+    /// On the one rig measured (two Linux 6.12 guests over a bonded NIC,
+    /// 16 KiB sends), about 70% of a probe's notifications reported a copy
+    /// when it sent that way, and none did when each send waited for the
+    /// previous notification. There the fallback moved every ringline
+    /// connection observed to copy sends, after 8 to 43 zero-copy sends (257
+    /// on one). `false` keeps such a connection sending zero-copy. Whether
+    /// the fallback costs throughput or CPU on a NIC is not established.
+    /// `false` is also for measuring zero-copy where the kernel copies every
+    /// send, such as over loopback.
     ///
     /// Applies on the io_uring driver and in a `--cfg ringline_uring_backend`
     /// build; elsewhere nothing reports a copy, so it has no effect.
@@ -1649,11 +1666,13 @@ impl ConfigBuilder {
     /// consecutive queued slots go out as one `sendmsg` of up to 32 slots.
     /// A copying `sendmsg` has the kernel copy the ciphertext into socket
     /// buffers. A zero-copy one has the kernel send from the slots instead
-    /// of copying them (a device without scatter-gather, and loopback, still
-    /// copy), and holds them until the kernel's notification, which comes
-    /// after the peer has acknowledged the bytes, so more of the pool is in
-    /// use at once. The run is still one operation in the connection's send
-    /// queue, so records stay in order.
+    /// of copying them, and holds them until the kernel's notification,
+    /// which comes after the peer has acknowledged the bytes, so more of the
+    /// pool is in use at once. The kernel still copies on loopback and on a
+    /// device without scatter-gather, and can on other NIC connections (see
+    /// [`zero_copy_copied_fallback`](Self::zero_copy_copied_fallback)). The
+    /// run is still one operation in the connection's send queue, so records
+    /// stay in order.
     ///
     /// The threshold applies only to runs of two or more queued slots,
     /// whichever sends the slots came from; a slot sent alone is always
