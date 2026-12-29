@@ -99,4 +99,4 @@ per wake against a per-round A-vs-A floor of 163 ns, and N=1 from 152 to
 round trip at N=4 rose by 267 ns against a 248 ns floor, not explained.
 The CHANGELOG quotes this run; the spec header holds both runs, which are
 not compared with each other (different CPUs). Analysis: autobahn doc
-`experiments/RINGLINE-153-wake-slab-ab`.
+`experiments/ringline-153-wake-slab-ab`.
