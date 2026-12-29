@@ -528,8 +528,12 @@ measured on it.
 > Inferred from the CPU figures above (about 19.2 µs per request on 6.6–6.9
 > cores), 4,096:1 ran at about 350,000 requests/s, a bound of 255 × 4,096 /
 > (350,000 × 20) ≈ 15%; 4,096:16 (about 2.15 µs on 7.3–7.9 cores, about
-> 3.5M/s) ≈ 1.5%; 64:16 about 0.03%. So the 4,096:1 cell, a load-bearing
-> part of the 1–3% estimate, is within the count's error. Not rerun.
+> 3.5M/s) ≈ 1.5%; 64:16 about 0.03%. A B/A difference can be off by up to
+> twice the bound, since each arm's count can be off in either direction:
+> about 30% at 4,096:1, 3% at 4,096:16 and 0.06% at 64:16. So both
+> 4,096-connection cells, load-bearing parts of the 1–3% estimate, are
+> within the count's error: 4,096:1's +3.0% CPU and −2.8% throughput, and
+> 4,096:16's +1.3% CPU and −2.7% throughput. Not rerun.
 
 The B1 difference in CPU per request is not a fixed time: 63 ns at
 64:16, 577 ns at 4,096:1 and 28 ns at 4,096:16. In the open-loop

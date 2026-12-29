@@ -168,8 +168,10 @@ Median ops/s, n=3:
 > window the bound is 255 × C / (R × 20): 0.29–0.64% at 64 connections,
 > 1.05% (621,570) to 2.73% (238,755) at 512, and 4.92% (531,199) to 11.2%
 > (232,425) at 2048. The ops/core-s, packets/op and syscalls/op at 512
-> connections below inherit the 512-connection bounds (1.05–2.5%). Not
-> rerun.
+> connections below inherit those bounds at 256 B and 4 KiB (1.05–2.73%).
+> The packets/op figures also cover 16 KiB, where the bound at 512
+> connections is about 4% (`docs/splice-forward-design.md`), and 1 KiB,
+> whose rate is not recorded here. Not rerun.
 
 CPU efficiency at 512 connections (ops per server core-second, from
 `cpu_usage`): 256 B — uring 47,261, mio 38,477, tokio 37,320. So the throughput

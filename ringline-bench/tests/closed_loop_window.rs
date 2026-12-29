@@ -9,9 +9,9 @@
 //! held open with a request unanswered. So the operations completed in the
 //! window number exactly the sum of `window_answers(i)`.
 //!
-//! The client this replaced counted in multiples of 256 per connection and
-//! added the rest when a task returned: it counted the warmup answers of the
-//! connections that were closed and nothing at all of the ones held open.
+//! The test does not cover the window's end: every answer has gone out well
+//! before it, so it still passes with `measure.store(false, ..)` removed from
+//! `run_bench_ringline`.
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -27,9 +27,14 @@ const MSG: usize = 64;
 const WARM: u64 = 37;
 const WARMUP: Duration = Duration::from_secs(1);
 const DURATION: Duration = Duration::from_secs(2);
-/// When the window's answers go out, from the first request. The client's
-/// warmup starts before its first connection is made, so this is at least
-/// 0.5 s into the window and 1.5 s before its end.
+/// When the window's answers go out, from the first request. With the first
+/// request at the warmup's start, they go out 0.5 s into the window and
+/// 1.5 s before its end. A first request `d` after the warmup's start moves
+/// them `d` later, and nothing orders the two: the client's runtime makes
+/// its connections on its own threads, and the warmup's clock starts when
+/// `RinglineClientRuntime::start` returns. The test fails when `d` is more
+/// than about 1.5 s, less the time the answers take (they then complete
+/// after the window), or less than -0.5 s (they go out in the warmup).
 const PHASE_B: Duration = Duration::from_millis(1500);
 
 /// Answers in the window for the connection whose first request was `i`th.

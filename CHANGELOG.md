@@ -2548,9 +2548,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   stopped added nothing of its rest. Warmup operations' latency samples were
   in the histogram too. The error grows with the connection count and
   shrinks with the operations each connection completes: over loopback,
-  1,000 connections at about 30 operations each in a 5 s window were
-  reported 40% high to 74% low, and 10,000 connections at about 24 each
-  70% to 83% low. A figure from a closed-loop run before this fix is off by
+  1,000 connections at 22 to 30 operations each in a 5 s window were
+  reported 54% high to 74% low, and 10,000 connections at 22 to 24 each
+  69% to 83% low. A figure from a closed-loop run before this fix is off by
   up to `255 x connections` operations over its window. The open loop's
   samples also stop at the end of the window, and a task still waiting
   then keeps its samples.

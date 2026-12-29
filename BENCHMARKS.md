@@ -112,7 +112,9 @@ client's operations. Median, with the range over the 4 reps:
 > at this cell's 512 and 20 s the bound is 1.00–1.13%. The September grid's
 > cells at 512 and 2048 connections ("Read this first") carry bounds of
 > about 1–21%; see `docs/journal/2026-09-release-comparison-campaign.md`
-> and `docs/splice-forward-design.md`. Not rerun.
+> and `docs/splice-forward-design.md`. tokio-uring's 641,809 ops/s and
+> 19.94 µs-CPU/op below, here and in "Read this first", are from the same
+> rerun, at a bound of 255 × 512 / (641,809 × 20) = 1.02%. Not rerun.
 
 The strongest tokio arm in that rerun (tokio-uring) did 641,809 ops/s at
 19.94 µs-CPU/op; `tokio-pc` and default `tokio` cost 20.85 and 22.82. The full

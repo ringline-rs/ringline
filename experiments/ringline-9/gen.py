@@ -114,14 +114,20 @@ def spec(boot, bins, mode="forward", slots=None):
         w("tail -5 runs/srv-%s.log" % tag)
         w(("python3 summary.py %s runs/srv-%s.json runs/netstat-before-%s runs/netstat-after-%s"
            % (tag, tag, tag, tag))
-          # `send_refusals` is `grep -c failed` on the server log, which
-          # counts refusals only for a bench-server built before RINGLINE-149
-          # (#1177): those printed one line per refused reply. From
-          # RINGLINE-149 on, the server resends a refused reply and prints
-          # one line at shutdown, `bench-server: echo_refused=N
-          # echo_send_failed=M`, which this grep counts as 1 whatever N is;
-          # read `echo_refused` from that line instead. The committed specs
-          # run binaries built before it, so their counts hold.
+          # `send_refusals` is `grep -c failed` on the server log: it counts
+          # every line containing "failed", whatever the error. At the pinned
+          # rev (ef2b03f2) the copy echo prints one `echo: send failed: <error>`
+          # line per failed send, a refusal for capacity and a broken pipe
+          # alike, so the count is of failed sends, not of refusals; read the
+          # messages to tell them apart (in the copy arm's runs they were all
+          # `Broken pipe`, docs/journal/2026-10-receive-starvation.md). From
+          # RINGLINE-149 (#1177) on, a refused reply is resent and counted in
+          # `echo_refused` on the shutdown line `bench-server: echo_refused=N
+          # echo_send_failed=M`. The grep matches that line once whatever N
+          # is, and every other line with the word, among them one
+          # `echo: <what> failed: <error>` line per send that failed for
+          # another reason and one per resend that failed; read both counts
+          # from the shutdown line instead.
           + (" | sed 's/$/ conns=%d msg=%d/'" % (c, msg) if mode == "forward" else
              " | sed \"s/$/ conns=%d msg=%d send_refusals=$(grep -c failed runs/srv-%s.log)/\""
              % (c, msg, tag))
