@@ -144,12 +144,12 @@ reference runs, each after 8 to 43 zero-copy sends (257 on one)
 packet capture on the sending host made the notifications of a probe with
 one blocking send in flight report copied for as long as it ran
 ([RINGLINE-146](journal/2026-12-zc-capture-flagging.md)). No kernel
-mechanism for either was established. Only that rig, kernel and size were
-measured; there, a connection that pipelined zero-copy sends fell back to
-copy sends early. The owner kept one report as the rule (RINGLINE-144);
+mechanism for either was established. These figures are from that rig,
+kernel and size only; there, a connection that pipelined zero-copy sends
+fell back to copy sends early. The owner kept one report as the rule (RINGLINE-144);
 `zero_copy_copied_fallback(false)` keeps such a connection sending
 zero-copy. Whether the fallback costs throughput or CPU on a NIC is not
-measured (RINGLINE-163).
+established (RINGLINE-163).
 
 A submission that sent nothing also reports the bit: on Linux 6.12 a
 `SEND_ZC` with `MSG_DONTWAIT` on a full loopback socket completed with

@@ -1647,7 +1647,7 @@ impl ConfigBuilder {
     /// previous notification. There the fallback moved every ringline
     /// connection observed to copy sends, after 8 to 43 zero-copy sends (257
     /// on one). `false` keeps such a connection sending zero-copy. Whether
-    /// the fallback costs throughput or CPU on a NIC is not measured.
+    /// the fallback costs throughput or CPU on a NIC is not established.
     /// `false` is also for measuring zero-copy where the kernel copies every
     /// send, such as over loopback.
     ///

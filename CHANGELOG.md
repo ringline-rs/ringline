@@ -1012,8 +1012,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   does not fit and stays zero-copy). The
   worker was saturated in both arms (6 interleaved rounds on each of Linux
   6.12 and 7.3; the two zero-copy arms of a round differed by at most 6.4%;
-  `experiments/zc-loopback-ab.toml`, #842). Sends across a NIC were not
-  measured.
+  `experiments/zc-loopback-ab.toml`, #842). That comparison did not cover
+  sends across a NIC.
 
 - On Linux, a TCP listener the runtime creates (`bind`, `bind_tls`, and
   merged accept mode's sockets) has `TCP_NODELAY` set once, before
