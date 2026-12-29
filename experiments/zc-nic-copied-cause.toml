@@ -38,6 +38,11 @@
 # one short or -EAGAIN result in B; send_zc_copied = 8 in both ringline
 # reference runs. An all-zero R means the probe does not reproduce
 # ringline's flagging and neither candidate is confirmed.
+# A failed build fails its build step. The check step fails the job on a
+# non-zero run, an unfinished script, enomem, or L below 99% copied. The
+# last two validity items (a short or -EAGAIN result in B, send_zc_copied =
+# 8 in the reference runs) are only printed by the check step and do not
+# fail the job; read them in its output.
 #
 #   systemslab artifact upload experiments/zc-nic-copied-probe.rs --context "$CTX"
 #   systemslab submit experiments/zc-nic-copied-cause.toml --context "$CTX" -p probe_artifact=<id>

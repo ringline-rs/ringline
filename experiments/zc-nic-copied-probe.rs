@@ -13,12 +13,13 @@
 //!
 //! `ring`: no ringline. One io_uring set up as a ringline worker's ring is
 //! (`SINGLE_ISSUER | COOP_TASKRUN | DEFER_TASKRUN`, 128-byte SQEs, 32-byte
-//! CQEs, CQ 65536, halved on a setup ENOMEM) carries CONC TCP connections at a time to TARGET, each
-//! with `TCP_NODELAY` (ringline's default) and held only through the ring's
-//! fixed file table for its sends and polls. TOTAL connections are opened in
-//! all: when one has sent MSGS messages of SIZE bytes and every notification
-//! of it has arrived, it is closed and a new one takes its slot. MSGS = 0
-//! sends until SECS. SECS caps the run in every case.
+//! CQEs, CQ 65536, halved on a setup ENOMEM) carries CONC TCP connections
+//! at a time to TARGET, each with `TCP_NODELAY` (ringline's default) and
+//! held only through the ring's fixed file table for its sends and polls.
+//! TOTAL connections are opened in all: when one has sent MSGS messages of
+//! SIZE bytes and every notification of it has arrived, it is closed and a
+//! new one takes its slot. MSGS = 0 sends until SECS. SECS caps the run in
+//! every case.
 //!
 //! As ringline's per-connection send queue does, a connection has one main
 //! send in flight at a time, and its next submission goes out when the main
@@ -590,7 +591,10 @@ fn ring(
         start.elapsed().as_secs_f64()
     );
     assert_eq!(overflow, 0, "CQ overflow");
-    assert_eq!(st.no_notif, 0, "submissions that sent bytes without a notification");
+    assert_eq!(
+        st.no_notif, 0,
+        "submissions that sent bytes without a notification"
+    );
 }
 
 fn main() {
