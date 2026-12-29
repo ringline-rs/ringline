@@ -72,6 +72,8 @@ struct EchoCfg {
     tls_send_zc_pool_huge: bool,
     /// Send pool slots per worker.
     send_pool_slots: u16,
+    /// Send slab entries per worker.
+    send_slab_slots: u16,
     /// Event-loop tick interval, microseconds.
     tick_timeout_us: u64,
     /// Simulated per-request application work, microseconds.
@@ -343,6 +345,12 @@ struct Args {
     /// `--proxy-backend` and `--protocol segcache` use 512.
     #[arg(long, default_value_t = 512)]
     send_pool_slots: u16,
+
+    /// (ringline echo) Send slab entries per worker
+    /// (`ConfigBuilder::send_slab_slots`), which hold zero-copy sends and the
+    /// accumulators `--echo-mode forward` detaches.
+    #[arg(long, default_value_t = 512)]
+    send_slab_slots: u16,
 
     /// Event-loop tick interval in microseconds. Exposed to
     /// tell a stall that is waiting for the periodic tick from one that is
@@ -727,6 +735,7 @@ fn main() {
             tls_send_zc_registered: args.tls_send_zc_registered == OnOff::On,
             tls_send_zc_pool_huge: args.tls_send_zc_pool_pages == RegionPages::Huge,
             send_pool_slots: args.send_pool_slots,
+            send_slab_slots: args.send_slab_slots,
             tick_timeout_us: args.tick_timeout_us,
             service_time_us: args.service_time_us,
             admit_limit_ms: args.admit_limit_ms,
@@ -914,6 +923,7 @@ fn run_ringline(cfg: EchoCfg) {
         tls_send_zc_registered,
         tls_send_zc_pool_huge,
         send_pool_slots,
+        send_slab_slots,
         tick_timeout_us,
         service_time_us,
         admit_limit_ms,
@@ -955,46 +965,101 @@ fn run_ringline(cfg: EchoCfg) {
         }
     }
 
+    /// Replies the `copy` and `forward` arms' first send refused with
+    /// `Other`: the send pool, or for a forward the send slab, had no room
+    /// (or a bounded send on the connection was waiting). Each was resent
+    /// with `send_admitted`, which waits for pool capacity, so a refusal
+    /// delays a reply and does not drop it. A nonzero count means some replies
+    /// waited for capacity and went out as copy sends, so the run did not
+    /// measure only the send call it names. Printed at shutdown.
+    static ECHO_REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    /// Replies the `copy` and `forward` arms could not send for any other
+    /// reason (the peer has gone: `BrokenPipe`, `NotConnected`), and resends
+    /// that failed. The connection's task ends on each.
+    static ECHO_SEND_FAILED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    /// Handles the error of a reply sent from inside a `with_data` closure.
+    /// A refusal (`Other`) copies `data` into `resend`, to be sent once the
+    /// closure has returned, and returns true; any other error is counted as
+    /// a failure and returns false.
+    fn keep_refused(e: std::io::Error, data: &[u8], resend: &mut Vec<u8>, what: &str) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        if e.kind() == std::io::ErrorKind::Other {
+            ECHO_REFUSED.fetch_add(1, Relaxed);
+            resend.extend_from_slice(data);
+            true
+        } else {
+            ECHO_SEND_FAILED.fetch_add(1, Relaxed);
+            eprintln!("echo: {what} failed: {e}");
+            false
+        }
+    }
+
+    /// Sends the reply [`keep_refused`] kept, waiting for send-pool capacity.
+    /// Returns false when it could not be sent.
+    async fn resend_refused(tx: &mut ringline::SendHalf, resend: &mut Vec<u8>) -> bool {
+        if resend.is_empty() {
+            return true;
+        }
+        let admitted = tx.send_admitted(resend).await;
+        resend.clear();
+        match admitted {
+            Ok(sent) => {
+                drop(sent);
+                true
+            }
+            Err(e) => {
+                ECHO_SEND_FAILED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                eprintln!("echo: resend of a refused reply failed: {e}");
+                false
+            }
+        }
+    }
+
     /// `with_data` + `send`: the bytes are copied into a send, and the
-    /// `SendCompletion` is dropped.
+    /// `SendCompletion` is dropped. A send refused for capacity is resent
+    /// after the closure returns ([`ECHO_REFUSED`]).
     async fn copy_echo_loop(conn: Connection) {
         let (mut tx, mut rx) = conn.split();
+        let mut resend = Vec::new();
         loop {
+            let mut failed = false;
             let n = rx
                 .with_data(|data| {
                     burn_for(data.len());
                     if let Err(e) = tx.send(data) {
-                        eprintln!("echo: send failed: {e}");
-                        return ParseResult::NeedMore;
+                        failed = !keep_refused(e, data, &mut resend, "send");
                     }
                     ParseResult::Consumed(data.len())
                 })
                 .await;
-            if n == 0 {
+            if n == 0 || failed || !resend_refused(&mut tx, &mut resend).await {
                 break;
             }
         }
     }
 
     /// `with_data` + `forward_recv_buf` — what a protocol server's read loop
-    /// looks like.
+    /// looks like. A forward refused for capacity is resent as a copy after
+    /// the closure returns ([`ECHO_REFUSED`]).
     async fn forward_echo_loop(conn: Connection) {
         // The send happens inside the recv closure, so the two halves have to
         // be separately borrowable.
         let (mut tx, mut rx) = conn.split();
+        let mut resend = Vec::new();
         loop {
+            let mut failed = false;
             let n = rx
                 .with_data(|data| {
                     // Before the response: a real server parses, works, replies.
                     burn_for(data.len());
                     if let Err(e) = tx.forward_recv_buf(data) {
-                        eprintln!("echo: forward_recv_buf failed: {e}");
-                        return ParseResult::NeedMore;
+                        failed = !keep_refused(e, data, &mut resend, "forward_recv_buf");
                     }
                     ParseResult::Consumed(data.len())
                 })
                 .await;
-            if n == 0 {
+            if n == 0 || failed || !resend_refused(&mut tx, &mut resend).await {
                 break;
             }
         }
@@ -1145,6 +1210,7 @@ fn run_ringline(cfg: EchoCfg) {
                 .next_power_of_two()
                 .max(if tls { 16448 } else { 4096 }) as u32,
         )
+        .send_slab_slots(send_slab_slots)
         .conn_chunk_size(conn_chunk_size)
         .accept_mode(accept_mode.into())
         .tls_send_zc_threshold(tls_send_zc_threshold)
@@ -1228,6 +1294,13 @@ fn run_ringline(cfg: EchoCfg) {
     dump_runtime_metrics(metrics_out.as_deref());
     if region.is_some() {
         region_echo::print_summary();
+    } else if matches!(echo_mode, EchoMode::Copy | EchoMode::Forward) {
+        use std::sync::atomic::Ordering::Relaxed;
+        eprintln!(
+            "bench-server: echo_refused={} echo_send_failed={}",
+            ECHO_REFUSED.load(Relaxed),
+            ECHO_SEND_FAILED.load(Relaxed)
+        );
     }
     if matches!(
         echo_mode,
