@@ -3,7 +3,7 @@
 - **Status:** closed (measurement only; no code change). The decision it
   feeds, whether to withdraw or rescope
   [the `IOU_PBUF_RING_INC` entry](2026-09-incremental-buffer-consumption.md),
-  is the owner's (RINGLINE-10).
+  was the owner's: rescope to UDP (RINGLINE-10, 2026-12-29).
 - **Span:** 2026-12-28 · RINGLINE-151 · harness and spec in 511725e6
   (`experiments/ringline-151-udp-pbuf-bench.rs`,
   `experiments/ringline-151-udp-pbuf.toml`), run at c31a0cdb · SystemsLab
@@ -63,8 +63,9 @@ configuration).
   mapping with 2 MiB pages, so one write per buffer faults whole regions.
 - Waste is the measured problem: small datagrams on GRO-sized buffers use
   0.39% of each buffer.
-- Empty rings are not: none at paced rates, and at saturation one per 128
-  completions whatever the buffer size, so a larger buffer does not change it.
+- Empty rings are not: 0 or 1 per 10 s run at paced rates. Unpaced, one per
+  128 completions for 256 B datagrams at both buffer sizes (66048 B and
+  2048 B), and none for 44 × 1400 B GSO flows.
 
 The doc `experiments/ringline-151-udp-pbuf-memory` (autobahn) holds the
 per-cell table, the result claims and the recommendation for RINGLINE-10:
