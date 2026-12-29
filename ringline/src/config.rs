@@ -1202,8 +1202,9 @@ impl ConfigBuilder {
     /// connection ends once the timeout passes: the task's reads and sends
     /// fail or finish, its queued sends are dropped, and their guards are
     /// released. Measured on Linux 7.2 over loopback, a 1 s timeout ended a
-    /// connection whose peer did not read about 1.3 s after its receive
-    /// window closed (`tests/tcp_user_timeout.rs`).
+    /// connection whose peer did not read 1.3 to 1.5 s after the send that
+    /// filled its receive window, on both backends
+    /// (`tests/tcp_user_timeout.rs`).
     ///
     /// **The cost:** the kernel does not know why the peer is not taking
     /// data, so the option also drops a peer that reads, but slowly, or that

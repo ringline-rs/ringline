@@ -25,6 +25,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- `ConfigBuilder::tcp_user_timeout(Duration)` sets `TCP_USER_TIMEOUT` on
+  accepted TCP connections, so a connection whose peer stops reading, or
+  stops acknowledging, ends with `ETIMEDOUT` once data has waited that
+  long, and the sends queued on it and their `SendGuard`s are released.
+  Off by default. The option is set on each TCP listener the runtime
+  creates and accepted sockets take it from there, through the acceptor
+  thread and merged accept; a `bind_fd` socket is left unchanged and the
+  acceptor sets it on each connection instead. It also drops a peer that
+  reads slowly, or pauses for longer than the timeout, while data waits for
+  it. Unix-domain listeners and outbound connections are not affected.
+  Linux-only, a no-op elsewhere.
 - `ConfigBuilder::zero_copy_copied_fallback(bool)` (default `true`) turns
   off the fallback to copy sends on a connection whose zero-copy send the
   kernel reported copying (#842). With `false`, such a report changes

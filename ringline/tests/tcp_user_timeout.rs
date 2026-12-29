@@ -131,6 +131,7 @@ fn config(timeout: Option<Duration>) -> ConfigBuilder {
         .workers(1)
         .pin_to_core(false)
         .sq_entries(64)
+        .cq_entries(256)
         .max_connections(16)
         .send_pool(16, 16384)
         .blocking_threads(0)
