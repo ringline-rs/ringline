@@ -2,8 +2,9 @@
 
 - **Status:** closed. On main `ef2b03f2` (kernel 6.12, 2 workers, copy
   echo with a 32,768-slot send pool), none of the three failures remain at
-  10,000 or 16,384 connections (Recheck on main, below). The
-  forward-echo difference from these runs is open in RINGLINE-149.
+  10,000 or 16,384 connections (Recheck on main, below). Why some
+  forward-echo configurations here left 0 unanswered, where `ef2b03f2`
+  left about 14,336 at 16,384 × 256 B, is not known.
 - **Span:** 2026-10-12 to 2026-10-14 · #657, #658 (issue), #660 · the rig's
   experiment specs (`experiments/recv-inc-matrix/`) and the builds they ran
   are not in the repository · recheck 2026-12-28 to 2026-12-29 (RINGLINE-9,
@@ -291,21 +292,22 @@ Copy-echo experiments: `01a2bd8c-c2b6-7179-9640-66092fdcfcaa`,
   (inferred: the logs do not tie a refusal to a connection). Every run with
   an unanswered connection logged `forward_recv_buf failed: send slab
   exhausted` (91–121,560 times; two 1,024 × 64 KiB runs logged 363 and 86
-  and left none unanswered). When the forward is refused, `bench-server`'s
-  forward handler returns `NeedMore` with the request still buffered and does
-  not try again until more bytes arrive. A closed-loop client at 256 B sends
+  and left none unanswered). When the forward was refused, that build's
+  `bench-server` returned `NeedMore` with the request still buffered and did
+  not try again until more bytes arrived. A closed-loop client at 256 B sends
   none, so it waits on that connection for the rest of the run; a 64 KiB
   message arrives in several receives, so its connection can recover. In
   the 16 forward-echo runs at 256 B with 10,000 or 16,384 connections,
   exactly 2,048 connections were answered in 13, and 2,033, 2,040 and
   2,041 in the other three: 2,048 is 2 workers × (512 pool slots + 512
   slab entries), the capacity the forward's small-gather and slab paths
-  have (inferred from the code). The handler fix is RINGLINE-149.
+  have (inferred from the code). RINGLINE-149 (#1177) has the handler
+  resend a refused reply; these cells were not rerun with it.
 
 What this does not cover: kernels other than 6.12, and forward echo with
 enough send capacity. Open: some forward-mode configurations in this entry
-left 0 unanswered where main's forward echo leaves about 14,336 at
-16,384 × 256 B; the cause is not known (RINGLINE-149 records it).
+left 0 unanswered where forward echo on `ef2b03f2` left about 14,336 at
+16,384 × 256 B; the cause is not known.
 
 The Open questions below are moot on main, not answered: no October build
 was rerun, so whether #657's final version starves at 16,384 connections,
