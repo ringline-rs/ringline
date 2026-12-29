@@ -147,6 +147,18 @@ against `bytes-nowait` in the same run. Runs 1 and 2 are
 | `bytes-admitted-await` | | | 7.73 (-14.3%) | 7.70 (-15.3%) | 7.71 [7.59-8.40], n=8 |
 | `bytes-nowait-defer` | | | 7.91 (-12.3%) | 7.80 (-14.2%) | 7.80 [7.63-8.42], n=8 |
 
+> RINGLINE-158: the CPU per operation here divides by closed-loop
+> `bench-client` counts, which until 0.7.0-alpha.340 could be off by up to
+> 255 operations per connection over the measured window, in either
+> direction (warmup operations counted, and a connection still waiting at
+> the end losing its last ones). At 256 connections and 20 s
+> (`send-admission-b-echo-gen.py`) the bound is 255 × 256 / (R × 20): 3.0%
+> at 108,620 operations/s, 2.5% at 129,000. A paired difference between two
+> arms can be off by up to twice that, more than the 1.7% `bytes-admitted`
+> difference and the 2.0% floor; the 12–16% differences stand. The
+> single-boot figures above (8.87 and 9.22 us at 111,786 and 108,620
+> operations/s) carry the same bound. Not rerun.
+
 - **The floor.** Within a boot, consecutive `bytes-nowait` cells differ by a
   median of 2.0% (12 pairs, up to 6.1%); its run medians spread 1.6% across
   the four boots.

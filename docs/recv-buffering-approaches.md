@@ -104,6 +104,16 @@ sweep at 16,384 connections:
   163k with 746), and some connections went unanswered in the emptying
   runs. Configurations that rarely emptied the ring varied by at most 12%.
 
+> RINGLINE-158: the req/s figures and ratios in this list are from
+> closed-loop `bench-client` counts, which until 0.7.0-alpha.340 could be
+> off by up to 255 operations per connection over the measured window, in
+> either direction (warmup operations counted, and a connection still
+> waiting at the end losing its last ones). At 16,384 connections and a 12 s
+> window (`docs/journal/2026-10-receive-starvation.md`) the bound is 255 ×
+> 16,384 / (R × 12): 214% at 163k, 273% at 127.6k, 391% at 89k, and over
+> 1,000% for the 64 KiB rates, so these comparisons do not show throughput
+> differences. Not rerun.
+
 No single geometry was best at every message size. A ring sized for a known
 load (connections per worker × buffers per message, at the message size)
 avoids running out. A runtime whose load is set by its peers cannot size

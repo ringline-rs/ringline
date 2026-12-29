@@ -161,6 +161,16 @@ Median ops/s, n=3:
 | 512 | 621,570 | 431,515 | 450,541 | 322,848 | 238,755 | 260,061 |
 | 2048 | 531,199 | 420,798 | 437,845 | 300,284 | 234,501 | 232,425 |
 
+> RINGLINE-158: these are closed-loop `bench-client` counts, which until
+> 0.7.0-alpha.340 could be off by up to 255 operations per connection over
+> the measured window, in either direction (warmup operations counted, and a
+> connection still waiting at the end losing its last ones). With a 20 s
+> window the bound is 255 × C / (R × 20): 0.29–0.64% at 64 connections,
+> 1.05% (621,570) to 2.73% (238,755) at 512, and 4.92% (531,199) to 11.2%
+> (232,425) at 2048. The ops/core-s, packets/op and syscalls/op at 512
+> connections below inherit the 512-connection bounds (1.05–2.5%). Not
+> rerun.
+
 CPU efficiency at 512 connections (ops per server core-second, from
 `cpu_usage`): 256 B — uring 47,261, mio 38,477, tokio 37,320. So the throughput
 lead is not bought with CPU.

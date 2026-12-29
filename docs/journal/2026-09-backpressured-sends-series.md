@@ -51,6 +51,14 @@ record gap) green on both backends.
   io_uring at 256 B that three more runs erased — three runs are not
   enough on this LAG.
 
+  > RINGLINE-158: these ops/s and per-request figures are closed-loop
+  > `bench-client` counts, which until 0.7.0-alpha.340 could be off by up
+  > to 255 operations per connection over the measured window, in either
+  > direction (warmup operations counted, and a connection still waiting
+  > at the end losing its last ones). At 64 connections and 20 s
+  > (`experiments/send-path-ab.toml`) the bound is 255 × 64 / (R × 20):
+  > 0.27–0.30% at 256 B, and 1.9% at 64 KiB (~42k ops/s). Not rerun.
+
   Measurement findings (now in infra `docs/guides/vm-jobs.md`): noise
   floor ±3 % throughput, ±5 % cores, ±4–8 % p99 at 256 B, one-in-twelve
   outlier reps; guest `network_bytes` double-counts bond0 plus its members

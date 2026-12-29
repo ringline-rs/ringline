@@ -102,6 +102,14 @@ host-quiet-verified:
 - #376+#377 (#380): within noise, both backends.
 - #384: 256 B +0.2% ops/s, 64 KiB −0.3%, all ranges overlapping.
 
+> RINGLINE-158: these are closed-loop `bench-client` counts, which until
+> 0.7.0-alpha.340 could be off by up to 255 operations per connection over
+> the measured window, in either direction (warmup operations counted, and a
+> connection still waiting at the end losing its last ones). On the rig of
+> `2026-09-backpressured-sends-series.md` (64 connections, 20 s; inferred,
+> this entry names neither) the bound is about 0.3% at 256 B and 1.9% at 64
+> KiB (~42k ops/s). Not rerun.
+
 Rig resolution is ~±4% at 256 B and ~±2% at 64 KiB, so these are "neutral
 within resolution", not "free". None of these numbers are checked in; they are
 in the PR bodies and the systemslab contexts.

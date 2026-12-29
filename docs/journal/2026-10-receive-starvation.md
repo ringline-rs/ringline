@@ -36,6 +36,19 @@ otherwise:
   each connection has one receive in flight, which takes one buffer from the
   ring.
 
+> RINGLINE-158: every req/s figure in this entry, and every throughput ratio
+> built on them, is from closed-loop `bench-client` counts, which until
+> 0.7.0-alpha.340 could be off by up to 255 operations per connection over
+> the measured window, in either direction (warmup operations counted, and a
+> connection still waiting at the end losing its last ones). With 10,000 or
+> 16,384 connections and a 12 s window that is 255 × C / 12 = 212,500 or
+> 348,160 ops/s, as large as or larger than every rate reported here
+> (129–545% at 256 B × 10,000, 214–391% at 256 B × 16,384, and over 1,000%
+> at 64 KiB), so these req/s figures do not measure throughput. The
+> per-connection response counts (`per_conn`: unanswered connections,
+> minimum, median) come from a separate per-connection counter and are not
+> affected. Not rerun.
+
 "Unanswered" means a connection that the load generator opened and that got
 no response in the measured window. The load generator reports it per run
 (`per_conn.zero`), with the minimum, p10, median and maximum responses per

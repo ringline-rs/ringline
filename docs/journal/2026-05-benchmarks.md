@@ -66,6 +66,16 @@ shared-switch incast artifact. The commit preserved the re-measurement tooling
 (`experiments/forge-tcp-worker-scaling.toml`, a `tcp-worker-scaling.toml` pinned
 to guarantee two physical machines) and pointed README at it.
 
+> RINGLINE-158: both figures are closed-loop `bench-client` counts, which
+> until 0.7.0-alpha.340 could be off by up to 255 operations per connection
+> over the measured window, in either direction (warmup operations counted,
+> and a connection still waiting at the end losing its last ones). Taking
+> the 30 s window of the specs that commit kept
+> (`experiments/forge-tcp-worker-scaling.toml`, `tcp-worker-scaling.toml`;
+> inferred, the commit does not tie the figures to them), the bound is 255 ×
+> 512 / (264,000 × 30) = 1.65% and 255 × 512 / (9,000 × 30) = 48%. Not
+> rerun.
+
 **Re-establishment (2026-06-08).** #209 (c77cfba) added a new `BENCHMARKS.md`
 from a clean two-machine run: two EC2 Graviton4 (c8g) instances in a cluster
 placement group, a real Segcache GET workload with zero-copy `ValueRef` serving,
