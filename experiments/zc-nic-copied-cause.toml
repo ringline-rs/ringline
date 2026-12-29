@@ -1,0 +1,233 @@
+# RINGLINE-156: which SEND_ZC submissions on a NIC TCP connection report
+# IORING_NOTIF_USAGE_ZC_COPIED with no capture running: only short-result
+# ones (and resubmits after -EAGAIN), or also full-result ones sent while
+# earlier notifications are outstanding (coalescing into queued skbs)?
+#
+# Sink on a guest on hv02 (z1), sender on a guest on hv01 (z2), over the
+# data network (X710 LAG), as RINGLINE-146's zc-capture-flagging.toml.
+# experiments/zc-nic-copied-probe.rs (uploaded as an artifact) is built in
+# both guests at {ref}; the sender also builds experiments/zc-capture-probe.rs
+# from the clone for the ringline reference runs. No capture runs anywhere.
+#
+# Probe `deep`: one TCP connection (TCP_NODELAY), 16 KiB SEND_ZC with
+# MSG_DONTWAIT and IORING_SEND_ZC_REPORT_USAGE, one main op in flight at a
+# time (ringline's per-connection send queue), at most DEPTH submissions
+# whose notification has not arrived. Short / -EAGAIN results wait on
+# POLL_ADD(POLLOUT) and resubmit the rest. Per submission it records
+# requested length, result, what preceded it, whether an -EAGAIN came
+# earlier on the connection, notifications outstanding at submit, and the
+# notification's copied flag; it prints CELL / OUTST / SUMMARY lines.
+#
+# Arms (only DEPTH varies on the NIC): d1, d2, d4 (as filed) and d64 (an
+# extra arm, nearer ringline, whose notifications do not gate its sends).
+# Control: arm L, loopback depth 4 (known positive, expect ~100% copied).
+# {runs} rounds, {secs} s per run; odd rounds L d1 d2 d4 d64, even rounds
+# reversed (ABBA rotation). A ringline `send` reference run (8 conns, 5 s,
+# window 4, zc-capture-probe.rs) before the first and after the last round.
+#
+# Prediction: copied reports come predominantly from short-result
+# submissions or resubmits after -EAGAIN. Refuted if full-result fresh
+# submissions with no earlier -EAGAIN on the connection report copied at
+# above 1% of such submissions in an NIC arm.
+# Validity: enomem = 0 in every NIC run; L shows ~100% copied.
+#
+#   systemslab artifact upload experiments/zc-nic-copied-probe.rs --context "$CTX"
+#   systemslab submit experiments/zc-nic-copied-cause.toml --context "$CTX" -p probe_artifact=<id>
+name = "RINGLINE-156 zc NIC copied cause ({image})"
+
+[params]
+probe_artifact = "set-me"
+ref            = "ea855d0f"
+repo           = "https://github.com/ringline-rs/ringline"
+image          = "debian-13-6.12"
+server_ip      = "172.31.0.1"
+client_ip      = "172.31.0.2"
+port           = "9156"
+secs           = "10"
+runs           = "4"
+
+# ── sink: hv02 ─────────────────────────────────────────────────────────────
+
+[[jobs]]
+name = "sink"
+tags = ["z1.baremetal"]
+
+[[jobs.steps]]
+type = "anvil-vm"
+mode = "start"
+shape = "z1.c"
+image = "{image}"
+gpu = false
+data_address = "{server_ip}/24"
+boot_timeout = 600
+
+[[jobs.steps]]
+type = "anvil-vm"
+mode = "exec"
+label = "build probe"
+inputs = [{ artifact = "{probe_artifact}", name = "zc_nic_copied_probe.rs", dest = "/home/anvil" }]
+payload = '''
+set -uo pipefail
+cd /home/anvil
+cat /etc/anvil-instance.json 2>/dev/null; echo
+uname -srm; rustc --version
+sudo sysctl -w net.core.rmem_max=134217728 net.core.wmem_max=134217728
+ip -4 -brief addr show
+git clone -q {repo} src && git -C src checkout -q {ref} || exit 1
+cp zc_nic_copied_probe.rs src/ringline/examples/zc_nic_copied_probe.rs
+cd src && cargo build --locked --release -q -p ringline --example zc_nic_copied_probe || { echo "BUILD FAILED"; exit 1; }
+cp target/release/examples/zc_nic_copied_probe /home/anvil/probe
+'''
+
+[[jobs.steps]]
+type = "anvil-vm"
+mode = "exec"
+label = "sink"
+detach = true
+unit = "zc-sink"
+payload = "ulimit -n 65536; exec /home/anvil/probe sink {server_ip}:{port}"
+
+[[jobs.steps]]
+type = "barrier"
+name = "sink-ready"
+timeout = 3600
+
+[[jobs.steps]]
+type = "barrier"
+name = "runs-done"
+timeout = 7200
+
+[[jobs.steps]]
+type = "anvil-vm"
+mode = "exec"
+label = "sink log"
+payload = "tail -5 /home/anvil/.anvil-vm/zc-sink.log; systemctl is-active zc-sink || true"
+
+[[jobs.steps]]
+type = "anvil-vm"
+mode = "stop"
+upload = true
+
+# ── sender: hv01 ───────────────────────────────────────────────────────────
+
+[[jobs]]
+name = "sender"
+tags = ["z2.baremetal"]
+
+[[jobs.steps]]
+type = "anvil-vm"
+mode = "start"
+shape = "z2.c"
+image = "{image}"
+gpu = false
+data_address = "{client_ip}/24"
+boot_timeout = 600
+
+[[jobs.steps]]
+type = "anvil-vm"
+mode = "exec"
+label = "build probe"
+inputs = [{ artifact = "{probe_artifact}", name = "zc_nic_copied_probe.rs", dest = "/home/anvil" }]
+payload = '''
+set -uo pipefail
+cd /home/anvil
+{
+cat /etc/anvil-instance.json 2>/dev/null; echo
+uname -srm; rustc --version; nproc
+sudo -n true || { echo "NO SUDO"; exit 1; }
+sha256sum zc_nic_copied_probe.rs
+command -v ethtool >/dev/null || {
+  sudo apt-get update -qq
+  sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ethtool >/dev/null
+}
+sudo sysctl -w net.core.rmem_max=134217728 net.core.wmem_max=134217728
+ip -4 -brief addr show
+IF=$(ip -o -4 addr show | awk -v ip={client_ip} '$4 ~ "^"ip"/" {print $2}')
+echo "DATA_IF=$IF"
+sudo ethtool -i "$IF"; sudo ethtool -k "$IF" | grep -E 'scatter-gather|tx-checksumming|tcp-segmentation-offload|generic-segmentation'
+git clone -q {repo} src && git -C src checkout -q {ref} || exit 1
+git -C src log --oneline -1
+cp zc_nic_copied_probe.rs src/ringline/examples/zc_nic_copied_probe.rs
+cd src && cargo build --locked --release -q -p ringline --example zc_nic_copied_probe || { echo "BUILD FAILED"; exit 1; }
+cp target/release/examples/zc_nic_copied_probe /home/anvil/probe
+cp experiments/zc-capture-probe.rs ringline/examples/zc_capture_probe.rs
+cargo build --locked --release -q -p ringline --example zc_capture_probe || { echo "BUILD FAILED"; exit 1; }
+cp target/release/examples/zc_capture_probe /home/anvil/rlprobe
+echo BUILD_OK
+} 2>&1 | tee /home/anvil/build.log
+grep -q '^BUILD_OK' /home/anvil/build.log
+'''
+
+[[jobs.steps]]
+type = "barrier"
+name = "sink-ready"
+timeout = 3600
+
+[[jobs.steps]]
+type = "anvil-vm"
+mode = "exec"
+label = "runs"
+upload = true
+artifacts = ["/home/anvil/run.log", "/home/anvil/build.log"]
+payload = '''
+set -uo pipefail
+cd /home/anvil
+B=/home/anvil/probe
+R=/home/anvil/rlprobe
+IF=$(ip -o -4 addr show | awk -v ip={client_ip} '$4 ~ "^"ip"/" {print $2}')
+{
+  sudo prlimit --pid $BASHPID --memlock=unlimited:unlimited --nofile=65536:65536 || { echo "PRLIMIT FAILED"; exit 1; }
+  echo "memlock=$(ulimit -l) nofile=$(ulimit -n) if=$IF"
+  sudo sysctl net.core.optmem_max net.ipv4.tcp_wmem net.ipv4.tcp_rmem
+  ! pgrep -a tcpdump || echo "WARN: tcpdump running"
+  ping -c 2 -W 2 {server_ip} || echo "WARN: sink not reachable"
+
+  $B sink 127.0.0.1:{port} > lsink.log 2>&1 & LSINK=$!
+  sleep 1
+
+  echo "== REF n=0 ringline send"
+  $R send {server_ip}:{port} 8 5 16384 4 > out.txt 2>&1; rc=$?
+  grep -E '^(START|SUMMARY|CONN)' out.txt
+  echo "RC ref n=0 rc=$rc"
+
+  order=""
+  for r in $(seq 1 {runs}); do
+    if [ $((r % 2)) -eq 1 ]; then order="$order L 1 2 4 64"; else order="$order 64 4 2 1 L"; fi
+  done
+  echo "ORDER $order"
+  n=0
+  for arm in $order; do
+    n=$((n+1))
+    echo "== RUN n=$n arm=$arm"
+    if [ $arm = L ]; then
+      timeout 120 $B deep 127.0.0.1:{port} {secs} 16384 4 > out.txt 2>&1; rc=$?
+    else
+      timeout 120 $B deep {server_ip}:{port} {secs} 16384 $arm > out.txt 2>&1; rc=$?
+    fi
+    cat out.txt
+    echo "RC n=$n arm=$arm rc=$rc"
+  done
+
+  echo "== REF n=99 ringline send"
+  $R send {server_ip}:{port} 8 5 16384 4 > out.txt 2>&1; rc=$?
+  grep -E '^(START|SUMMARY|CONN)' out.txt
+  echo "RC ref n=99 rc=$rc"
+  kill $LSINK
+  echo ALLDONE
+} 2>&1 | tee /home/anvil/run.log
+exit 0
+'''
+
+[[jobs.steps]]
+type = "barrier"
+name = "runs-done"
+timeout = 7200
+
+[[jobs.steps]]
+type = "anvil-vm"
+mode = "stop"
+
+[[jobs.steps]]
+type = "shell"
+label = "check runs finished"
+command = "grep -q '^ALLDONE' run.log && ! grep -qE 'rc=[1-9]|PRLIMIT FAILED' run.log || { grep -E 'RC |PRLIMIT' run.log; exit 1; }"
