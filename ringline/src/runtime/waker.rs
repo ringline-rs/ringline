@@ -1,6 +1,6 @@
-use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 
 use super::CURRENT_TASK_ID;
@@ -42,32 +42,96 @@ pub(crate) fn current_worker() -> u32 {
 pub(crate) const STANDALONE_BIT: u32 = 1 << 31;
 
 /// Where a waker woken off its worker's thread delivers the task id. One per
-/// executor, registered in `INBOXES` under the worker's id while the executor
-/// lives.
+/// worker id, published in the inbox table (`INBOX_CHUNKS`) when the worker
+/// registers and never freed, so a wake on another thread reads it without a
+/// lock or a refcount, however long its waker outlives the worker.
 pub(crate) struct Inbox {
-    ids: Mutex<Vec<u32>>,
+    /// The woken ids, or `None` once the worker has deregistered, so a wake
+    /// that found the inbox before it left the table is dropped.
+    ids: Mutex<Option<Vec<u32>>>,
     /// Set after an id is pushed, so the executor takes the lock only after a
     /// wake has set it.
     nonempty: AtomicBool,
     /// The worker's wake handle, woken by the push that sets `nonempty`, so a
     /// worker blocked in its event loop wakes. Unset for an executor with no
-    /// event loop (unit tests).
-    wake: OnceLock<crate::wakeup::WakeHandle>,
+    /// event loop (unit tests). Taken at deregistration, so what it wakes
+    /// through (an eventfd on io_uring) closes with the worker, as it did
+    /// before the inbox was leaked. Only the wake that sets `nonempty` locks
+    /// it, so this lock is not contended per wake.
+    wake: Mutex<Option<crate::wakeup::WakeHandle>>,
 }
 
-/// Inboxes of live executors, by worker id.
-fn inboxes() -> &'static RwLock<HashMap<u32, Arc<Inbox>>> {
-    static INBOXES: OnceLock<RwLock<HashMap<u32, Arc<Inbox>>>> = OnceLock::new();
-    INBOXES.get_or_init(|| RwLock::new(HashMap::new()))
+/// The inbox table: chunk `k` holds the inboxes of worker ids `2^k` to
+/// `2^(k+1) - 1`, so 32 chunks cover every `u32` id, and a chunk is allocated
+/// by the first worker whose id falls in it. Chunks and inboxes are leaked:
+/// a waker can hold a worker id for as long as the process lives. Ids are
+/// never reused, so a slot is written once, when its worker registers, and
+/// cleared once, when it deregisters.
+static INBOX_CHUNKS: [AtomicPtr<AtomicPtr<Inbox>>; 32] =
+    [const { AtomicPtr::new(std::ptr::null_mut()) }; 32];
+
+/// The chunk and the index in it of worker `id`, which is at least 1.
+fn chunk_of(id: u32) -> (usize, usize) {
+    debug_assert!(id != 0);
+    let chunk = 31 - id.leading_zeros() as usize;
+    (chunk, (id - (1 << chunk)) as usize)
+}
+
+/// The slot of worker `id`, or `None` if no worker with an id in its chunk
+/// has registered.
+fn slot(id: u32) -> Option<&'static AtomicPtr<Inbox>> {
+    if id == 0 {
+        return None;
+    }
+    let (chunk, index) = chunk_of(id);
+    let base = INBOX_CHUNKS[chunk].load(Ordering::Acquire);
+    if base.is_null() {
+        return None;
+    }
+    // SAFETY: a published chunk is never freed and holds `1 << chunk` slots,
+    // and `index < 1 << chunk`.
+    Some(unsafe { &*base.add(index) })
+}
+
+/// The slot of worker `id`, allocating its chunk if it has none yet.
+fn slot_or_alloc(id: u32) -> &'static AtomicPtr<Inbox> {
+    let (chunk, _) = chunk_of(id);
+    if INBOX_CHUNKS[chunk].load(Ordering::Acquire).is_null() {
+        let slots: Box<[AtomicPtr<Inbox>]> = (0..1usize << chunk)
+            .map(|_| AtomicPtr::new(std::ptr::null_mut()))
+            .collect();
+        let fresh = Box::into_raw(slots) as *mut AtomicPtr<Inbox>;
+        if INBOX_CHUNKS[chunk]
+            .compare_exchange(
+                std::ptr::null_mut(),
+                fresh,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            // SAFETY: `fresh` came from `Box::into_raw` of a slice of this
+            // length, and losing the exchange means it was never published.
+            drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(fresh, 1 << chunk)) });
+        }
+    }
+    slot(id).expect("the chunk was just published")
+}
+
+/// The inbox of live worker `id`, or `None` once it has deregistered.
+fn inbox(id: u32) -> Option<&'static Inbox> {
+    let ptr = slot(id)?.load(Ordering::Acquire);
+    // SAFETY: a published inbox is leaked, never freed.
+    (!ptr.is_null()).then(|| unsafe { &*ptr })
 }
 
 /// A worker's registration: its id, process-unique and never reused, and its
 /// inbox. Registering makes the calling thread the worker's thread; dropping
-/// the registration removes the inbox, so a later wake for this worker is
+/// the registration closes the inbox, so a later wake for this worker is
 /// dropped.
 pub(crate) struct WorkerWakes {
     id: u32,
-    inbox: Arc<Inbox>,
+    inbox: &'static Inbox,
 }
 
 impl WorkerWakes {
@@ -83,15 +147,12 @@ impl WorkerWakes {
                 Err(current) => id = current,
             }
         }
-        let inbox = Arc::new(Inbox {
-            ids: Mutex::new(Vec::new()),
+        let inbox: &'static Inbox = Box::leak(Box::new(Inbox {
+            ids: Mutex::new(Some(Vec::new())),
             nonempty: AtomicBool::new(false),
-            wake: OnceLock::new(),
-        });
-        inboxes()
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(id, Arc::clone(&inbox));
+            wake: Mutex::new(None),
+        }));
+        slot_or_alloc(id).store(std::ptr::from_ref(inbox).cast_mut(), Ordering::Release);
         CURRENT_WORKER.with(|c| c.set(id));
         WorkerWakes { id, inbox }
     }
@@ -101,9 +162,22 @@ impl WorkerWakes {
     }
 
     /// Give the inbox the worker's wake handle, so a cross-thread wake also
-    /// wakes the event loop.
+    /// wakes the event loop. The first handle stays; a deregistered worker
+    /// keeps none.
     pub(crate) fn set_wake_handle(&self, wake: crate::wakeup::WakeHandle) {
-        let _ = self.inbox.wake.set(wake);
+        let ids = self
+            .inbox
+            .ids
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if ids.is_some() {
+            let mut slot = self
+                .inbox
+                .wake
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            slot.get_or_insert(wake);
+        }
     }
 
     /// Move ids woken from other threads into `buf`.
@@ -113,8 +187,14 @@ impl WorkerWakes {
         if self.inbox.nonempty.load(Ordering::Relaxed)
             && self.inbox.nonempty.swap(false, Ordering::Acquire)
         {
-            let mut ids = self.inbox.ids.lock().unwrap_or_else(|e| e.into_inner());
-            buf.extend(ids.drain(..));
+            let mut ids = self
+                .inbox
+                .ids
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(ids) = ids.as_mut() {
+                buf.extend(ids.drain(..));
+            }
         }
     }
 }
@@ -125,13 +205,31 @@ pub(crate) fn on_worker() -> bool {
 }
 
 impl WorkerWakes {
-    /// Remove the inbox, for a worker that leaks this registration. A later
-    /// wake for this worker is dropped.
+    /// Close the inbox, for a worker that leaks this registration. A later
+    /// wake for this worker is dropped, and the wake handle is released.
     pub(crate) fn deregister(&self) {
-        inboxes()
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.id);
+        if let Some(slot) = slot(self.id) {
+            slot.store(std::ptr::null_mut(), Ordering::Release);
+        }
+        // A wake that loaded the inbox before the slot was cleared finds it
+        // closed once it takes the lock, and pushes nothing.
+        let ids = self
+            .inbox
+            .ids
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        drop(ids);
+        // After closing the ids: a wake that pushed before then may still be
+        // about to wake the handle, under this lock, and finds it gone or
+        // wakes it before it is dropped here.
+        let wake = self
+            .inbox
+            .wake
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        drop(wake);
     }
 }
 
@@ -211,28 +309,30 @@ unsafe fn wake_by_ref_fn(data: *const ()) {
 }
 
 /// Deliver a wake from a thread other than the owning worker's. A worker that
-/// has exited has no inbox, and the wake is dropped: its tasks are gone.
+/// has exited has a closed inbox, or none in the table, and the wake is
+/// dropped: its tasks are gone.
 #[cold]
 fn wake_remote(owner: u32, task_id: u32) {
-    let inbox = inboxes()
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&owner)
-        .cloned();
-    let Some(inbox) = inbox else {
+    let Some(inbox) = inbox(owner) else {
         return;
     };
-    inbox
-        .ids
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(task_id);
+    {
+        let mut ids = inbox.ids.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(ids) = ids.as_mut() else {
+            return;
+        };
+        ids.push(task_id);
+    }
     // After the push, so the executor that sees the flag finds the id. Only
     // the wake that sets the flag writes the fd: a flag already set means an
     // earlier wake has written it, or is about to, and the executor drains
     // the inbox only after clearing the flag.
     if !inbox.nonempty.swap(true, Ordering::AcqRel)
-        && let Some(wake) = inbox.wake.get()
+        && let Some(wake) = inbox
+            .wake
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
     {
         wake.wake();
     }
@@ -326,6 +426,7 @@ pub(crate) fn drain_ready_queue(buf: &mut VecDeque<u32>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     #[test]
     fn waker_pushes_to_ready_queue() {
@@ -468,6 +569,96 @@ mod tests {
         }
         wake_combinators(5);
         assert!(flag.0.load(Ordering::SeqCst));
+    }
+
+    /// A wake from another thread lands in the owner's inbox, and the owner
+    /// drains it.
+    #[test]
+    fn a_wake_from_another_thread_reaches_the_inbox() {
+        let wakes = WorkerWakes::register();
+        let waker = conn_waker(wakes.id(), 9);
+        std::thread::spawn(move || waker.wake()).join().unwrap();
+        let mut buf = VecDeque::new();
+        wakes.drain_into(&mut buf);
+        assert_eq!(buf, [9]);
+        wakes.drain_into(&mut buf);
+        assert_eq!(buf, [9], "a drained id is delivered once");
+    }
+
+    /// A waker that outlives its worker does nothing, from any thread, and a
+    /// later worker does not receive its wakes.
+    #[test]
+    fn a_wake_after_the_worker_deregisters_is_dropped() {
+        let wakes = WorkerWakes::register();
+        let id = wakes.id();
+        let waker = conn_waker(id, 3);
+        drop(wakes);
+        assert!(inbox(id).is_none());
+        let later = WorkerWakes::register();
+        assert_ne!(later.id(), id);
+        std::thread::spawn(move || {
+            for _ in 0..1000 {
+                waker.wake_by_ref();
+            }
+        })
+        .join()
+        .unwrap();
+        let mut buf = VecDeque::new();
+        later.drain_into(&mut buf);
+        assert!(buf.is_empty());
+    }
+
+    /// An inbox found before its worker deregistered takes no wake after.
+    #[test]
+    fn a_closed_inbox_takes_no_wake() {
+        let wakes = WorkerWakes::register();
+        let found = inbox(wakes.id()).expect("a live worker's inbox");
+        wakes.deregister();
+        assert!(found.ids.lock().unwrap().is_none());
+        assert!(found.wake.lock().unwrap().is_none());
+        wake_remote(wakes.id(), 1);
+        assert!(found.ids.lock().unwrap().is_none());
+        assert!(!found.nonempty.load(Ordering::SeqCst));
+    }
+
+    /// Ids map to distinct slots across chunk boundaries, and no id but 0
+    /// fails to map.
+    #[test]
+    fn chunk_of_covers_every_id() {
+        assert_eq!(chunk_of(1), (0, 0));
+        assert_eq!(chunk_of(2), (1, 0));
+        assert_eq!(chunk_of(3), (1, 1));
+        assert_eq!(chunk_of(4), (2, 0));
+        assert_eq!(chunk_of(u32::MAX), (31, (1 << 31) - 1));
+        assert!(slot(0).is_none());
+    }
+
+    /// Wakes racing the worker's exit from several threads either reach the
+    /// inbox before it closes or are dropped.
+    #[test]
+    fn wakes_racing_deregistration_are_delivered_or_dropped() {
+        for _ in 0..50 {
+            let wakes = WorkerWakes::register();
+            let id = wakes.id();
+            let threads: Vec<_> = (0..4)
+                .map(|_| {
+                    std::thread::spawn(move || {
+                        let waker = conn_waker(id, 1);
+                        for _ in 0..500 {
+                            waker.wake_by_ref();
+                        }
+                    })
+                })
+                .collect();
+            let mut buf = VecDeque::new();
+            wakes.drain_into(&mut buf);
+            drop(wakes);
+            for t in threads {
+                t.join().unwrap();
+            }
+            assert!(buf.iter().all(|&t| t == 1));
+            assert!(inbox(id).is_none());
+        }
     }
 
     #[test]

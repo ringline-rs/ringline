@@ -954,6 +954,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Performance
 
+- A wake from a thread other than its worker's no longer reads a global
+  `RwLock<HashMap>` or clones an `Arc` to find the worker's inbox: inboxes
+  sit in a table indexed by worker id, read with one atomic load. An inbox
+  is about 100 bytes, kept for the life of the process after its worker
+  exits, because a waker can outlive its worker; the worker's wake handle
+  is still released when it exits. A wake for an exited worker is still
+  dropped.
+
 - On io_uring, connects with a timeout waiting to be pushed again (a full
   Unix listener backlog, or a push the ring refused) no longer cost the
   worker time in proportion to their number. Each `EAGAIN`, each wait and
