@@ -51,8 +51,9 @@ alike, and 44.00 in every GSO run, so GRO did not coalesce back-to-back
 
 At 1 socket and 100k/s the ring ran empty 0 or 1 times per 10 s run, with GRO
 on or off. The A-vs-A pair differed by 0.8 MiB in median RSS growth and not at
-all in fill or empty-ring counts. The control behaved: fill 8×, memory 29–32×
-below the GRO cells (32.25× by configuration).
+all in payload fill or empty-ring counts. The control behaved: waste 8×
+(payload fill 12.5%), memory 29–32× below the GRO cells (32.25× by
+configuration).
 
 ## Outcome
 
