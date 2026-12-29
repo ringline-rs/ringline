@@ -10299,7 +10299,18 @@ mod tests {
     #[test]
     fn a_send_error_leaves_no_gap_in_the_stream() {
         use std::io::{Read, Write};
-        let config = test_config();
+        // Small rings: on `UringBackend` a default-sized ring's setup can
+        // fail with `ENOMEM` on a host short of memory (#1091).
+        let config = ConfigBuilder::new()
+            .workers(1)
+            .pin_to_core(false)
+            .sq_entries(64)
+            .cq_entries(256)
+            .max_connections(16)
+            .send_pool(4, 64)
+            .no_fs()
+            .build()
+            .expect("valid test config");
         let (mut el, _wake) = test_loop(&config);
         let (conn_index, mut client) = attach_backend_conn(&mut el.driver);
         let generation = el.driver.connections.generation(conn_index);
