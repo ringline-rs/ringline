@@ -70,14 +70,13 @@ fn wait_for(
     while !done.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
     }
+    // Read before the shutdown, which wakes the worker by itself.
+    let ran = done.load(Ordering::SeqCst);
     runtime.shutdown();
     for h in handles {
         h.join().expect("worker panicked").expect("worker failed");
     }
-    assert!(
-        done.load(Ordering::SeqCst),
-        "{what}: the woken task never ran"
-    );
+    assert!(ran, "{what}: the woken task never ran");
 }
 
 // ── Woken from a thread outside the runtime ─────────────────────────

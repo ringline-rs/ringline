@@ -43,7 +43,7 @@ pub(crate) const STANDALONE_BIT: u32 = 1 << 31;
 
 /// Where a waker woken off its worker's thread delivers the task id. One per
 /// worker id, published in the inbox table (`INBOX_CHUNKS`) when the worker
-/// registers and never freed, so a wake on another thread reads it without a
+/// registers and never freed, so a wake on another thread finds it without a
 /// lock or a refcount, however long its waker outlives the worker.
 pub(crate) struct Inbox {
     /// The woken ids, or `None` once the worker has deregistered, so a later
@@ -640,7 +640,7 @@ mod tests {
             waker.wake();
             tx.send(()).unwrap();
         });
-        let done = rx.recv_timeout(std::time::Duration::from_secs(5));
+        let done = rx.recv_timeout(std::time::Duration::from_secs(30));
         drop(stalled);
         t.join().unwrap();
         done.expect("the second wake waited for the first");

@@ -78,13 +78,25 @@ doc `experiments/ringline-4-wake-contention`.
 
 ## Follow-up (2026-12-29, RINGLINE-153)
 
-The slab index landed and its A/B (SystemsLab experiment
-01a2c1cf-9432-7164-53fd-b75d3e07e594, same guest and spec) measured flood
+The slab index landed and its first A/B (SystemsLab experiment
+01a2c1cf-9432-7164-53fd-b75d3e07e594, same guest shape, spec
+`experiments/ringline-153-wake-slab-ab.toml`) measured flood
 N=4 falling from 399 to 201 ns per wake — a 198 ns drop, more than the
 174 ns the replica bounded above. The bound was an inference and it was
 wrong: the replica measured only the lookup, but arm B also polled its
 target less often per wake (0.013 polls per wake against 0.083 at N=1), so
 the eventfd writes were probably spread over more wakes, lowering the mean
-beyond the lookup's own share (inferred, not measured directly). The
-numbers that describe the code as merged are in the RINGLINE-153 spec
-header (`experiments/ringline-153-wake-slab-ab.toml`) and the CHANGELOG.
+beyond the lookup's own share (inferred, not measured directly). This run
+measured the wake handle behind a `Mutex`; the merged code uses an
+`RwLock`.
+
+A third run (experiment 01a2c2e4-43e1-7109-1576-47a21c3ba209, on hv01: a
+Threadripper 3970X guest, 8 cores in two L3 domains) measured the merged
+code, with A-vs-A pairs at N=1 and N=4. Flood N=4 fell from 1094 to 503 ns
+per wake against a per-round A-vs-A floor of 163 ns, and N=1 from 152 to
+48 ns (floor 10.5 ns). The paced mean wake call fell by 54 ns at N=1 and
+142 ns at N=4; the paced p99s moved within their floors; the paced mean
+round trip at N=4 rose by 267 ns against a 248 ns floor, not explained.
+The CHANGELOG quotes this run; the spec header holds both runs, which are
+not compared with each other (different CPUs). Analysis: autobahn doc
+`experiments/RINGLINE-153-wake-slab-ab`.
