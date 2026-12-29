@@ -1,28 +1,26 @@
-# RINGLINE-141: where do the 58-89 s from process start to "regions
-# registered" go in bakeoff's cachebench ringline server (BAKEOFF-54 rack
-# arms: 50 GiB in 51 regions of at most 1 GiB, 2 workers, z1.c guest with 2
-# slots on hv02, debian-13-7.1), and does the time scale with registered
-# bytes?
+# RINGLINE-141: where does the time from process start to "all regions
+# registered" go in a server that registers 50 GiB in regions of 1 GiB
+# (2 workers, z1.c guest with 2 slots on hv02, debian-13-7.1), and does it
+# scale with registered bytes?
 #
 # experiments/region-reg-bench.rs reproduces that startup (mapping advised
 # MADV_NOHUGEPAGE and zeroed, launch, register_region per GiB) and times each
-# phase from the start of main. One guest, same shape, image and host as the
-# arms; it builds ringline main at {main_rev} and, for one arm, the revision
-# BAKEOFF-54 ran ({pinned_rev}, bakeoff cachebench/rack/pins).
+# phase from the start of main. One guest; it builds ringline main at
+# {main_rev} and, for one arm, {pinned_rev}.
 #
-# Prediction (filed before the run): registration time is dominated by the
-# kernel work of registering the regions (page pinning), scales roughly
-# linearly with registered bytes, and at 50 GiB accounts for nearly all of
-# the 58-89 s. Refuted if the registration step completes well under the
-# observed time at full size, or if it does not scale with size.
+# Prediction (filed in the context before the run; shortened here):
+# registration time is dominated by the kernel work of registering the regions
+# (page pinning), scales roughly linearly with registered bytes, and accounts
+# for nearly all of the startup time at 50 GiB. Refuted if the registration
+# step completes well under that time at full size, or if it does not scale
+# with size.
 #
 # Arms (w=2 unless named): TOTAL_MIB in 0, 256, 6144, 12288, 24576, 51200 with
-# fbs=1 (fixed_buffer_sends on, as cachebench runs; each register_region then
+# fbs=1 (fixed_buffer_sends on; each register_region then
 # also reads /proc/self/smaps) and fbs=0; 51200 fbs=1 on the pinned revision;
 # 24576 fbs=1 at w=1 and w=4 (worker sweep). The 0 and 256 MiB arms are the
 # controls. Order rotates each round; {rounds} rounds. Before the rounds, one
-# run at 51200 fbs=1 w=2 in the fresh guest ("cold"), the condition every
-# cachebench arm starts in.
+# run at 51200 fbs=1 w=2 in the fresh guest ("cold").
 #
 #   systemslab submit experiments/region-reg-sweep.toml --context <ctx>
 name = "ringline region registration sweep (RINGLINE-141)"
@@ -107,7 +105,7 @@ run() {  # $1 bin, $2 mib, $3 workers, $4 fbs, $5 tag
   echo "RUN tag=$5 bin=$1 mib=$2 workers=$3 fbs=$4 rc=$rc wall_ms=$(( (b - a) / 1000000 )) waited_ms=$waited avail_after_kib=$(avail_kib)"
 }
 
-# The cold run: the first touch of this guest's memory, as in every arm.
+# The cold run: the first touch of this guest's memory.
 run bench-main 51200 2 1 cold
 
 ARMS="m0f1 m0f0 m256f1 m256f0 m6144f1 m6144f0 m12288f1 m12288f0 m24576f1 m24576f0 m51200f1 m51200f0 p51200f1 w1m24576f1 w4m24576f1"
