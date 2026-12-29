@@ -482,7 +482,8 @@ pub mod pool {
     /// `IORING_NOTIF_USAGE_ZC_COPIED`, as every loopback send does. Counted
     /// once per connection; from then on the connection's guard sends and TLS
     /// runs are copied into send-pool slots and sent without zero-copy
-    /// (#842). Counted on io_uring, the portable driver on io_uring
+    /// (#842), unless `ConfigBuilder::zero_copy_copied_fallback(false)`
+    /// keeps them zero-copy, which still counts the connection here. Counted on io_uring, the portable driver on io_uring
     /// (`ringline_uring_backend`) included.
     pub const SEND_ZC_COPIED: usize = 7;
 }

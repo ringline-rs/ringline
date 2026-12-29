@@ -10420,6 +10420,30 @@ mod tests {
         assert!(POOL.counter_value(pool::SEND_ZC_COPIED).unwrap_or(0) > before);
     }
 
+    /// With `zero_copy_copied_fallback(false)`, a copied report after a send
+    /// that sent bytes is counted but leaves the connection on zero-copy.
+    #[test]
+    fn a_copied_report_with_the_fallback_off_leaves_the_connection_on_zero_copy() {
+        use crate::metrics::{POOL, pool};
+        use metriken::CounterGroupMetric;
+        let mut el = make_test_loop_with_config(
+            test_config_builder()
+                .zero_copy_copied_fallback(false)
+                .build()
+                .expect("valid config"),
+        );
+        let conn_index = accept_connection(&mut el);
+        let slab_idx = alloc_zc_entry(&mut el, conn_index);
+        let ud = UserData::encode(OpTag::SendMsgZc, conn_index, slab_idx as u32);
+        let before = POOL.counter_value(pool::SEND_ZC_COPIED).unwrap_or(0);
+        el.test_dispatch_cqe(ud.raw(), 100, 2);
+        el.test_dispatch_cqe(ud.raw(), i32::MIN, 8);
+        let state = &el.driver.send_queues[conn_index as usize];
+        assert!(!state.zc_copied);
+        assert!(state.zc_copied_reported);
+        assert!(POOL.counter_value(pool::SEND_ZC_COPIED).unwrap_or(0) > before);
+    }
+
     /// A zero-copy send that sent nothing (`-EAGAIN` with
     /// `IORING_CQE_F_MORE`) gets a notification reporting
     /// `IORING_NOTIF_USAGE_ZC_COPIED` (`probe-eagain` in
@@ -16760,6 +16784,42 @@ mod tests {
             UserData(el.driver.ring.last_pushed.as_ref().unwrap().user_data).tag(),
             Some(OpTag::SendMsgCoalesced)
         );
+    }
+
+    /// A connection whose zero-copy sends the kernel copied
+    /// (`ConnSendState::zc_copied`, #842) sends its TLS runs at the
+    /// threshold with a copying `sendmsg`, on both paths that submit a run:
+    /// a send with nothing in flight (`submit_queued_run`) and a run queued
+    /// behind one (`Driver::submit_next_queued`). Each path is first shown
+    /// sending the same run zero-copy on an unflagged connection.
+    #[test]
+    fn tls_runs_on_a_connection_whose_zero_copy_sends_were_copied_are_copied() {
+        let last_tag = |el: &AsyncEventLoop<NoopHandler>| {
+            UserData(el.driver.ring.last_pushed.as_ref().unwrap().user_data).tag()
+        };
+        for flagged in [false, true] {
+            let want = if flagged {
+                OpTag::SendMsgCoalesced
+            } else {
+                OpTag::SendMsgZc
+            };
+            // Nothing in flight.
+            let mut el = tls_zc_test_loop(1);
+            let (conn_index, token, _peer) = tls_zc_conn(&mut el);
+            el.driver.send_queues[conn_index as usize].zc_copied = flagged;
+            let _id = admit_tls_send(&mut el, token, b'c', ZC_PLAINTEXT);
+            assert_eq!(last_tag(&el), Some(want), "first run, flagged {flagged}");
+
+            // Queued behind a send in flight.
+            let mut el = tls_zc_test_loop(1);
+            let (conn_index, token, _peer) = tls_zc_conn(&mut el);
+            el.driver.send_queues[conn_index as usize].zc_copied = flagged;
+            el.driver.send_queues[conn_index as usize].in_flight = true;
+            let _a = admit_tls_send(&mut el, token, b'a', ZC_PLAINTEXT);
+            let _b = admit_tls_send(&mut el, token, b'b', ZC_PLAINTEXT);
+            assert!(el.driver.submit_next_queued(conn_index));
+            assert_eq!(last_tag(&el), Some(want), "queued run, flagged {flagged}");
+        }
     }
 
     /// `-ENOMEM` on a zero-copy TLS run (with `F_MORE`, as the kernel can

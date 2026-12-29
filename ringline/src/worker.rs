@@ -352,8 +352,28 @@ impl Runtime {
     /// buffer, and when they do not at `warn` for the first region of its
     /// kind in the process and at `debug` after that. The kernel builds
     /// `/proc/self/smaps` by walking every mapping's page tables, so the read
-    /// takes longer the more memory the process has mapped; its cost has not
-    /// been measured.
+    /// takes longer the more memory the process has mapped: about 13.5 ms per
+    /// GiB, measured with one 50 GiB mapping on Linux 7.1. A region whose
+    /// mappings each hold a region registered since the last
+    /// [`unregister_region`](Self::unregister_region), and that
+    /// `/proc/self/maps` shows unchanged since the last read, is decided from
+    /// that read once the kernel shows each mapping's huge page advice and
+    /// huge pages as the read did: `madvise(MADV_COLLAPSE)` over one page,
+    /// which collapses nothing, shows whether the mapping is advised
+    /// `MADV_NOHUGEPAGE`, and a `PAGEMAP_SCAN` (about 1 ms per GiB) shows
+    /// the huge pages: over the part of the mapping in the region when the
+    /// read showed none, and over the whole mapping, stopping at the first
+    /// huge page, when it showed some. So a mapping registered in
+    /// pieces is read once. A region is decided from the kept read as in base
+    /// pages only if the scan of the region finds no huge page; huge pages
+    /// put since the read into another part of the mapping are not checked,
+    /// where a new read would show the mapping, and so the region, not in
+    /// base pages. smaps is read again where a check cannot be made: a
+    /// kernel without `MADV_COLLAPSE` (before 6.1) or without `PAGEMAP_SCAN`
+    /// (before 6.7), a process that set `PR_SET_THP_DISABLE`, or a mapping
+    /// that holds no whole PMD-aligned block. Each runtime keeps its own
+    /// read. A layout that registers many separate mappings still reads
+    /// smaps in full for the first region in each mapping.
     ///
     /// # Errors
     ///

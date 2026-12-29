@@ -1,0 +1,130 @@
+# RINGLINE-4 (#844): what does a cross-thread wake cost, and does the cost
+# grow with the number of threads waking one worker at once?
+#
+# experiments/wake-contention-bench.rs (staged on the context as {bench}) is
+# built as a ringline example at {main_rev}, with no change to ringline. One
+# ringline worker owns 16 tasks that never finish; N std threads each call
+# wake_by_ref on one task's own waker, so every call runs the real
+# wake_remote path (global RwLock<HashMap> read, Arc clone/drop, inbox
+# Mutex push, nonempty swap, eventfd write when the swap sets the flag).
+#
+# Prediction (filed in the context description before any run): pingpong
+# N=1 call time is order 1 us (the eventfd write); flood ns/wake grows
+# measurably from N=1 to N=8. Refuted if flood ns/wake is flat across N
+# within the noise floor (the A-vs-A pair fl1a/fl1b and the N=1 arm's
+# run-to-run spread).
+#
+# Arms: flood (fl), pingpong (pp) and lockonly (lk, a replica of only the
+# RwLock read + Arc clone/drop: component evidence, not ringline's path),
+# each at N = 1, 2, 4, 8, plus A-vs-A pairs fl1a/fl1b and pp1a/pp1b. One
+# process per run, SECS={secs}; arm order rotates each round; {rounds}
+# rounds. After the sweep, if perf is installable, one perf record
+# (-e cpu-clock; the guest has no vPMU) each of flood N=1 and N=8, for the
+# symbol shares. The final step fails the job unless every arm ran every
+# round, exited 0, and printed pinned=true.
+#
+#   systemslab submit experiments/ringline-4-wake-contention.toml --context <ctx>
+name = "RINGLINE-4 wake contention"
+
+[params]
+repo     = "https://github.com/ringline-rs/ringline"
+main_rev = "c31a0cdb9b5b9537bd2790b34b70ddbe0593b2a1"
+rounds   = "6"
+secs     = "2"
+bench    = "wake-contention-bench.rs"
+
+[[jobs]]
+name = "sweep"
+tags = ["validation"]
+
+[[jobs.steps]]
+uses = "systemslab/download-artifact"
+[jobs.steps.with]
+name = "{bench}"
+path = "bench.rs"
+
+[[jobs.steps]]
+type = "anvil-vm"
+shape = "z4.c"
+image = "debian-13-6.12"
+slots = 1
+memory_gib = 8
+ports = 0
+gpu = false
+payload_timeout = 3600
+inputs = [{ src = "bench.rs", dest = "/home/anvil" }]
+artifacts = ["/home/anvil/sweep.log", "/home/anvil/perf.txt"]
+upload = true
+payload = '''
+set -uo pipefail
+cd /home/anvil
+touch perf.txt
+exec > >(tee /home/anvil/sweep.log) 2>&1
+cat /etc/anvil-instance.json 2>/dev/null; echo
+uname -srm; nproc; rustc --version
+lscpu | grep -E "^(Model name|Thread|Core|Socket|NUMA node\(s\))"
+cat /sys/devices/system/clocksource/clocksource0/current_clocksource
+echo "memlock=$(ulimit -l) nofile=$(ulimit -n)"
+[ "$(nproc)" -ge 10 ] || { echo "TOO FEW CPUS"; exit 1; }
+[ -f bench.rs ] || { echo "BENCH SOURCE MISSING"; exit 1; }
+sha256sum bench.rs
+git clone -q {repo} src && git -C src checkout -q {main_rev} || { echo "BUILD FAILED clone"; exit 1; }
+git -C src log --oneline -1
+cp bench.rs src/ringline/examples/wake_contention_bench.rs
+# Line tables only, for perf annotate; debuginfo does not change codegen.
+(cd src && CARGO_PROFILE_RELEASE_DEBUG=line-tables-only cargo build --locked --release -q -p ringline --example wake_contention_bench) || { echo "BUILD FAILED"; exit 1; }
+cp src/target/release/examples/wake_contention_bench ./bench
+sha256sum bench
+
+run() {  # $1 tag $2 mode $3 n
+  out=$(MODE=$2 N=$3 SECS={secs} LABEL=$1 timeout 60 ./bench 2>&1); rc=$?
+  echo "$out" | grep -E "^(RESULT|CPUS)" | sed "s/^/$1 /"
+  echo "$out" | grep -v -E "^(RESULT|CPUS)" | tail -3 | sed "s/^/$1 log: /"
+  echo "RUN tag=$1 rc=$rc"
+}
+
+ARMS="fl1a fl2 fl4 fl8 fl1b pp1a pp2 pp4 pp8 pp1b lk1 lk2 lk4 lk8"
+for r in $(seq 1 {rounds}); do
+  for a in $ARMS; do
+    case $a in fl*) m=flood ;; pp*) m=pingpong ;; lk*) m=lockonly ;; esac
+    n=${a:2:1}
+    run "r$r-$a" $m $n
+    sleep 0.5
+  done
+  ARMS="$(echo $ARMS | awk '{for(i=2;i<=NF;i++) printf "%s ", $i; print $1}')"
+done
+echo "SWEEP DONE"
+
+# Supporting evidence only: software-clock samples per symbol.
+if command -v perf >/dev/null || sudo -n apt-get install -y -q linux-perf >/dev/null 2>&1; then
+  sudo -n sysctl -q kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0 || true
+  for n in 1 8; do
+    MODE=flood N=$n SECS=3 LABEL=perf$n perf record -q -e cpu-clock -F 4999 -g -o perf$n.data ./bench 2>&1 | grep RESULT
+    {
+      echo "=== flood N=$n: self samples by symbol, all threads"
+      perf report -i perf$n.data --no-children --sort symbol --stdio 2>/dev/null | grep -v "^#" | grep -E "%" | head -25
+      echo "=== flood N=$n: self samples by thread"
+      perf report -i perf$n.data --no-children --sort comm,tid --stdio 2>/dev/null | grep -v "^#" | grep -E "%" | head -12
+      echo "=== flood N=$n: annotate wake_remote"
+      perf annotate -i perf$n.data --stdio -s wake_remote 2>/dev/null | grep -E "^\s+[0-9]+\.[0-9]+" | sort -rn | head -25
+    } >> perf.txt
+  done
+  echo "PERF DONE"
+else
+  echo "PERF UNAVAILABLE"
+fi
+exit 0
+'''
+
+[[jobs.steps]]
+type = "shell"
+command = '''
+grep -q "SWEEP DONE" sweep.log || { echo "sweep did not finish"; exit 1; }
+! grep -q "BUILD FAILED\|TOO FEW CPUS\|BENCH SOURCE MISSING" sweep.log || { echo "setup failed"; exit 1; }
+want=$((14 * {rounds}))
+ok=$(grep -c "^RUN .* rc=0$" sweep.log || true)
+res=$(grep -c "^r[0-9]*-[a-z0-9]* RESULT .* pinned=true" sweep.log || true)
+shared=$(grep -c "shared_core=true" sweep.log || true)
+echo "runs ok=$ok results_pinned=$res want=$want shared_core_runs=$shared"
+[ "$ok" -eq "$want" ] && [ "$res" -eq "$want" ]
+'''

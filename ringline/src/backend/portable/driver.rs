@@ -1248,6 +1248,10 @@ pub(crate) struct Driver {
     /// `Config::zero_copy_hold_cap`, for zero-copy sends on `UringBackend`.
     #[cfg(uring_engine_only)]
     pub(crate) zero_copy_hold_cap: usize,
+    /// `Config::zero_copy_copied_fallback`: whether a copied report sets
+    /// `ConnSendState::zc_copied` on `UringBackend` (#842).
+    #[cfg(uring_engine_only)]
+    pub(crate) zero_copy_copied_fallback: bool,
     /// Bytes already detached from the accumulator by a zero-copy
     /// `forward_recv_buf` during the current `with_data`, `with_data_result`
     /// or `try_with_data` closure. The delivery path subtracts this from what
@@ -2704,6 +2708,8 @@ impl Driver {
             #[cfg(uring_engine_only)]
             zero_copy_hold_cap: config.zero_copy_hold_cap,
             #[cfg(uring_engine_only)]
+            zero_copy_copied_fallback: config.zero_copy_copied_fallback,
+            #[cfg(uring_engine_only)]
             forward_zc_consumed: vec![0; config.max_connections as usize],
             #[cfg(uring_engine_only)]
             forward_zc_held: vec![None; config.max_connections as usize],
@@ -3840,6 +3846,7 @@ impl Driver {
         #[cfg(uring_engine_only)]
         {
             self.send_queues[idx].zc_copied = false;
+            self.send_queues[idx].zc_copied_reported = false;
         }
         if self.track_room_waits {
             let state = &mut self.send_queues[idx];
@@ -5263,9 +5270,12 @@ impl Driver {
                 && self.connections.generation(in_flight.conn_index) == in_flight.generation
             {
                 let state = &mut self.send_queues[in_flight.conn_index as usize];
-                if !state.zc_copied {
-                    state.zc_copied = true;
+                if !state.zc_copied_reported {
+                    state.zc_copied_reported = true;
                     crate::metrics::POOL.increment(crate::metrics::pool::SEND_ZC_COPIED);
+                }
+                if self.zero_copy_copied_fallback {
+                    state.zc_copied = true;
                 }
             }
             if let Some(slab_idx) = in_flight.zc_slab {
@@ -8631,6 +8641,39 @@ pub(crate) mod tests {
                 "plaintext: unexpected zero-copy op {:?}",
                 driver.backend.last_pushed_op()
             );
+            let _ = pump_tls_zc_and_read(&mut driver, conn_index, &mut client);
+        }
+    }
+
+    /// A connection whose zero-copy sends the kernel copied
+    /// (`ConnSendState::zc_copied`, #842) sends a TLS run at the threshold
+    /// with a copying `SendMsg`, where the same run on an unflagged
+    /// connection goes out as `SendMsgZc`.
+    #[cfg(uring_engine_only)]
+    #[test]
+    fn tls_runs_on_a_connection_whose_zero_copy_sends_were_copied_are_copied() {
+        use crate::backend::uring::sqe::Op;
+        let payload = vec![b'c'; TLS_ZC_PLAINTEXT];
+        for flagged in [false, true] {
+            let (mut driver, _wake) = tls_zc_driver(1);
+            let (conn_index, conn, mut client, _peer) = attach_tls_conn_with_peer(&mut driver);
+            driver.send_queues[conn_index as usize].zc_copied = flagged;
+            driver.make_ctx().send(conn, &payload).expect("send");
+            driver.backend.clear_last_pushed_op();
+            driver.submit_dirty_sends();
+            let op = driver.backend.last_pushed_op();
+            if flagged {
+                assert!(
+                    matches!(op, Some(Op::SendMsg { .. })),
+                    "flagged: expected SendMsg, got {op:?}"
+                );
+                assert_eq!(driver.send_slab.zc_slots(), 0);
+            } else {
+                assert!(
+                    matches!(op, Some(Op::SendMsgZc { .. })),
+                    "unflagged: expected SendMsgZc, got {op:?}"
+                );
+            }
             let _ = pump_tls_zc_and_read(&mut driver, conn_index, &mut client);
         }
     }

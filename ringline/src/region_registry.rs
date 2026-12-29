@@ -61,6 +61,14 @@ pub(crate) struct RegionRegistrar {
     inner: Mutex<RegistrarInner>,
     workers: Vec<Sender<RegionControlMsg>>,
     wake_handles: Vec<WakeHandle>,
+    /// The copy of `/proc/self/smaps` that `register_region` decides whether
+    /// a region is in base pages from, and the regions registered since the
+    /// last unregistration (`fixed_send::in_base_pages`). Owned here, so it
+    /// ends with the runtime: memory registered with one runtime may be
+    /// unmapped once that runtime has shut down, and another runtime in the
+    /// process must not decide from the anchors it left.
+    #[cfg_attr(not(uring_engine), allow(dead_code))]
+    smaps: Mutex<crate::smaps::Cache>,
 }
 
 struct RegistrarInner {
@@ -104,7 +112,15 @@ impl RegionRegistrar {
             }),
             workers,
             wake_handles,
+            smaps: Mutex::new(crate::smaps::Cache::new()),
         }
+    }
+
+    /// The smaps copy and anchors this runtime's region registrations are
+    /// decided from.
+    #[cfg_attr(not(uring_engine), allow(dead_code))]
+    pub(crate) fn smaps(&self) -> &Mutex<crate::smaps::Cache> {
+        &self.smaps
     }
 
     /// Allocate a slot, broadcast a `Register` message to every worker, and

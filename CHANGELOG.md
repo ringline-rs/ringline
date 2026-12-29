@@ -25,6 +25,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- `ConfigBuilder::zero_copy_copied_fallback(bool)` (default `true`) turns
+  off the fallback to copy sends on a connection whose zero-copy send the
+  kernel reported copying (#842). With `false`, such a report changes
+  nothing: guarded sends at or above `send_zc_threshold` keep going out
+  zero-copy, `send_zc_threshold(0)` sends every guard zero-copy, and TLS
+  runs keep following `tls_send_zc_threshold`. `ringline/pool`
+  `send_zc_copied` counts the connections that reported a copy either way.
+  It is for measuring zero-copy where the kernel copies, as over loopback.
+  Applies on io_uring and in a `ringline_uring_backend` build. ringline-bench's
+  `bench-server` sets it with `--zc-copied-fallback on|off|auto`; `auto`, the
+  default, is `false` with `--protocol segcache` and for the echo server with
+  `--tls-send-zc-threshold` above 0, and `true` otherwise.
+
+- bench-server `--zc-copied-fallback on|off|auto` chooses
+  `ConfigBuilder::zero_copy_copied_fallback` for the ringline echo, segcache
+  and proxy arms. `on` and `off` force it; `auto` (the default) turns it off
+  with `--protocol segcache`, or for the echo server with
+  `--tls-send-zc-threshold` above 0, and leaves it on otherwise, the proxy
+  included. Each arm's ready line names the value it runs with.
+
 - `ConfigBuilder::loop_diag(true)` logs on mio (the portable driver,
   including the `ringline_uring_backend` build) as well as on io_uring: each
   worker logs a `[ringline diag]` line with `iters`, `dead`,
@@ -931,6 +951,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   when that push is due, at most 10 ms later, instead of on the next loop
   iteration; one dropped after a retry was submitted closes when the
   connect completes or times out, as a connect that needed no retry does.
+- `Runtime::register_region` with `ConfigBuilder::fixed_buffer_sends` on
+  (the default) no longer reads all of `/proc/self/smaps` for every region.
+  The kernel builds that file by walking the page tables of every mapping
+  (about 13.5 ms per GiB mapped), so registering one large mapping in pieces
+  took time quadratic in its size: 31.5 s for 50 GiB in 1 GiB regions, against
+  0.91 s with the setting off. The read is now kept, and a region is decided
+  from it when each mapping that holds the region already holds a region
+  registered since the last `unregister_region` and `/proc/self/maps` shows
+  the mapping unchanged, the kernel shows each such mapping with the same
+  `MADV_NOHUGEPAGE` advice as the read did (`madvise(MADV_COLLAPSE)` over one
+  page, which collapses nothing), and a `PAGEMAP_SCAN` (about 1 ms per GiB)
+  agrees with the read: no huge page in the region's part of a mapping the
+  read showed without any, or still one in a mapping it showed with some. A
+  region is
+  decided from the kept read as in base pages only if that scan finds no
+  huge page; huge pages put since the read into another part of its mapping
+  are not checked. smaps is read again after `MADV_HUGEPAGE` or
+  `MADV_NOHUGEPAGE` over the whole of a mapping part of which is
+  registered, and where a check cannot be
+  made (a kernel without `MADV_COLLAPSE` or `PAGEMAP_SCAN`,
+  `PR_SET_THP_DISABLE`, a mapping holding no whole PMD-aligned block). Each
+  runtime keeps its own read. A layout that registers many separate mappings
+  still reads smaps in full for each mapping's first
+  region. The fixed-buffer send probe reads smaps once instead of twice.
 
 - io_uring (and the portable driver in a `ringline_uring_backend` build):
   every zero-copy send asks the kernel to report whether it sent from the
@@ -944,7 +988,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   still goes out zero-copy. The connection's TLS ciphertext runs go out as
   copying `sendmsg`s. A submission that sent nothing (`-EAGAIN`) also reports
   a copy, and is not counted. The new `ringline/pool` counter
-  `send_zc_copied` counts connections that fell back. On loopback, one worker
+  `send_zc_copied` counts connections that fell back;
+  `ConfigBuilder::zero_copy_copied_fallback(false)` turns the fallback off
+  (see Added). On loopback, one worker
   sending guard sends with 16 in flight sent 5.1–5.2× the bytes per second
   at 4 KiB, 2.7× at 16 KiB and 1.7–1.8× at 64 KiB, all with
   `send_pool(256, 65536)` (at the default 16448-byte slot a 64 KiB send
@@ -1040,6 +1086,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   atomic refcount operations per GET reply. No mio run has measured it.
 
 ### Changed
+
+- bench-server `--registered-region` now leaves the copied-report fallback
+  on by default (`--zc-copied-fallback auto`), as the library does; it used
+  to turn it off. Over loopback, where the kernel reports copying every
+  zero-copy send, region-mode echo throughput is therefore not comparable
+  with earlier runs: it now measures the fallback's copy sends. The
+  RINGLINE-148 A/B of region-mode loopback echo measured the fallback at
+  +28.9% ops/s at 16 KiB messages and +7.6% at 64 KiB. Pass
+  `--zc-copied-fallback off` to measure the zero-copy path as before.
 
 - On x86_64 Hermit with the `ringkern` feature, `ConfigBuilder::pin_to_core`
   moves each worker to its core with Ringkern's `sys_sched_setaffinity`.
