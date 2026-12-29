@@ -15,7 +15,10 @@
 //! On io_uring, including the `ringline_uring_backend` build, the send is
 //! zero-copy, so its guard stays alive while the kernel holds the unsent
 //! bytes. On `MioBackend` the guard is copied and dropped at once, and only
-//! the end of the connection is checked.
+//! the end of the connection is checked. So it is on io_uring when the
+//! zero-copy send met `RLIMIT_MEMLOCK` and was sent plain (#642): from Linux
+//! 6.15 the send is charged to the user's locked memory, which other test
+//! processes running at the same time share.
 //!
 //! Linux only: the option does not exist elsewhere.
 
@@ -31,6 +34,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use metriken::CounterGroupMetric;
 use ringline::{AsyncEventHandler, ConfigBuilder, Connection, ParseResult, RinglineBuilder};
 
 /// The tests share the statics below, and `cargo test` runs them in one
@@ -85,6 +89,16 @@ impl Drop for VecGuard {
     fn drop(&mut self) {
         LIVE.fetch_sub(1, Ordering::SeqCst);
     }
+}
+
+/// Whether the guarded send stayed zero-copy: on io_uring, none of this
+/// process's zero-copy sends met `RLIMIT_MEMLOCK`.
+fn stayed_zero_copy() -> bool {
+    cfg!(any(has_io_uring, uring_engine_only))
+        && ringline::metrics::POOL
+            .counter_value(ringline::metrics::pool::SEND_ZC_ENOMEM)
+            .unwrap_or(0)
+            == 0
 }
 
 fn describe<T: std::fmt::Debug>(result: io::Result<T>) -> String {
@@ -207,11 +221,13 @@ fn ends_within_the_bound(builder: RinglineBuilder, case: &str) {
         "{case}: the send was {}",
         seen.send
     );
-    // On io_uring the zero-copy send is still in progress when the
-    // connection ends. `MioBackend` copies it into the socket buffer, which
-    // on loopback grows to take all of it, so it completes first.
-    #[cfg(any(has_io_uring, uring_engine_only))]
-    assert_eq!(seen.send, "Err(TimedOut)", "{case}");
+    // A zero-copy send is still in progress when the connection ends. A
+    // copied one (`MioBackend`, or io_uring's plain fallback) goes into the
+    // socket buffer, which on loopback grows to take all of it, so it
+    // completes first.
+    if stayed_zero_copy() {
+        assert_eq!(seen.send, "Err(TimedOut)", "{case}");
+    }
     assert!(
         wait_guards_dropped(Duration::from_secs(5)),
         "{case}: the guard was not dropped"
@@ -263,8 +279,9 @@ fn without_the_option_the_connection_stays_open() {
         "the connection ended: {:?}",
         SEEN.lock().unwrap()
     );
-    #[cfg(any(has_io_uring, uring_engine_only))]
-    assert_eq!(LIVE.load(Ordering::SeqCst), 1, "the guard is held");
+    if stayed_zero_copy() {
+        assert_eq!(LIVE.load(Ordering::SeqCst), 1, "the guard is held");
+    }
     drop(peer);
     assert!(
         wait_seen(Duration::from_secs(10)).is_some(),
