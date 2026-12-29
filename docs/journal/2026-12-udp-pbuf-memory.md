@@ -40,10 +40,14 @@ medians):
 
 | | 256 B, GRO on | 256 B, GRO off (control) | 44 × 1400 B, GRO on |
 |---|---|---|---|
-| buffer used per completion | 0.39% (258×) | 12.5% (8×) | 93% (1.07×) |
+| payload fill per completion (ignores the recvmsg header) | 0.39% (258×) | 12.5% (8×) | 93% (1.07×) |
 | RSS growth, 16 / 64 sockets | 128.3 / 516.4 MiB | 4.4 / 16.3 MiB | 129.0 / 516.4 MiB |
 | ring empty, 100k/s paced, 16 / 64 sockets | 0 / 0 per s | 0 / 0 per s | 0 / 0 per s |
 | ring empty, unpaced, 16 sockets | 3817 per s, 7811 per 1M completions | 3836 per s, 7811 per 1M | 0 |
+
+Segments per completion were 1.00 in every 256 B run, paced and unpaced
+alike, and 44.00 in every GSO run, so GRO did not coalesce back-to-back
+256 B datagrams and the fill figures stand as shown.
 
 At 1 socket and 100k/s the ring ran empty 0 or 1 times per 10 s run, with GRO
 on or off. The A-vs-A pair differed by 0.8 MiB in median RSS growth and not at
