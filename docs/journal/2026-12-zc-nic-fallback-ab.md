@@ -74,18 +74,21 @@ The worst `on` connection's last zero-copy send came at 9 ms (loopback),
 `send_zc_enomem` was 0 in every run.
 
 **Control: passed.** Loopback at 16 KiB, 4 rounds: `on` was faster by
-+0.678 GB/s median per-round difference (+38% of `on`; range +0.510 to
-+0.844), with a floor of 0.166 GB/s. Process CPU per GB was 64% lower with
-`on`, beyond its floor. The worker ran at 1.00 core in every control run.
++0.678 GB/s median per-round difference (range +0.510 to +0.844), with a
+floor of 0.166 GB/s; the arm medians were 1.783 GB/s (`on`) and 1.075 GB/s
+(`off`), a ratio of 1.66. Process CPU per GB was 39% lower with `on` than
+with `off` (−360 ms/GB, floor 48). The worker ran at 1.00 core in every
+control run.
 
-**NIC: link-held.** 41 of the 48 NIC runs ran between 2.32 and 2.354 GB/s,
-the ceiling that ten earlier fallback-on runs reached (2.32–2.35 GB/s,
-experiments 01a2bb24 and 01a2c002). Seven runs went above it (2.75–3.96
-GB/s): six at 16 KiB (both arms) and one at 64 KiB (`on`). Below the
-ceiling the worker was not CPU-bound: 0.72–0.92 core at 16 KiB, 0.60–0.73
-(`on`) and 0.47–0.56 (`off`) at 64 KiB. So throughput does not separate the
-arms, and CPU per byte is what decides. Every `off` run hit the hold cap:
-1.4–2.6 million refused sends per run.
+**NIC: mostly link-held.** 40 of the 48 NIC runs ran between 2.32 and
+2.354 GB/s, the ceiling that ten earlier fallback-on runs reached
+(2.32–2.35 GB/s, experiments 01a2bb24 and 01a2c002). Eight runs went above
+it (2.44–3.96 GB/s): seven at 16 KiB (four `on`, three `off`, in 4 of the 6
+rounds) and one at 64 KiB (`on`). At the ceiling the worker was not
+CPU-bound: 0.72–0.90 core at 16 KiB, 0.60–0.73 (`on`) and 0.47–0.56 (`off`)
+at 64 KiB; above it the worker reached up to 1.00 core. So throughput does
+not separate the arms, and CPU per byte is what decides. Every `off` run on
+the NIC hit the hold cap: 1.4–2.6 million refused sends per run.
 
 Pre-stated statistic: 6 rounds per size, median of per-round mean(on) − mean(off),
 floor = max per-round |on_a − on_b|:
@@ -100,28 +103,35 @@ floor = max per-round |on_a − on_b|:
 | 64 KiB | guest busy ns/GB | +104.8 ms/GB (+27%) | +35.1 to +179.0 ms/GB | 140.7 ms/GB | Indeterminate |
 
 (ms/GB means milliseconds of CPU per GB sent. A positive CPU difference
-means `on` costs more.)
+means `on` costs more; percentages are of `on`.)
 
-The 16 KiB floors and the 64 KiB floors are both set by runs above the
-ceiling: round 6 at 64 KiB has `on_b` at 3.96 GB/s. In a post-hoc reading
-(`--max-thr 2.36`, which drops any round with a run above the ceiling) 5
-rounds remain at 64 KiB. There, `off` used 54.2 ms/GB less process CPU
-(+20% of `on`; floor 16.9) and 110 ms/GB less guest CPU (+28%; floor 74.5).
-Across all 24 runs at 64 KiB, every `off` run's process CPU per GB was below
-every `on` run's (1.995–2.399 against 2.483–3.093 × 10⁸ ns/GB). That held
-even though `off` was paying for its refusals. At 16 KiB only 2 rounds
-remain after the filter, and process CPU stays within the floor.
+At 16 KiB, |off1 − off2| exceeded the floor in round 4 for throughput
+(1.375 GB/s) and in round 1 for process CPU (68.6 ms/GB). The rounds that
+set the floors at both sizes each contain a run above the ceiling; at
+64 KiB it is round 6, with `on_b` at 3.96 GB/s. In a post-hoc reading, not
+pre-stated (`--max-thr 2.36`, which drops any round with a run above the
+ceiling), 5 rounds remain at 64 KiB. There, `off` used 54.2 ms/GB less
+process CPU than `on` (20% less; range 43.0 to 64.4; floor 16.9) and
+110 ms/GB less guest CPU (28% less; floor 74.5). `off`'s own spread for
+process CPU, |off1 − off2|, was up to 32.1 ms/GB, above that floor in 4 of
+the 5 rounds but below the smallest per-round difference. Across all 24
+runs at 64 KiB, every `off` run's process CPU per GB was below every `on`
+run's (1.995–2.399 against 2.483–3.093 × 10⁸ ns/GB). That held even though
+`off` was paying for its refusals. At 16 KiB only 2 rounds remain after the
+filter, and process CPU stays within the floor.
 
-**Conclusion.** The prediction holds at 16 KiB: turning the fallback off
-gains nothing measurable there. At 64 KiB the pre-stated statistic is
-Indeterminate. The post-hoc reading points the other way from the
-prediction: keeping zero-copy cost about 20% less sender CPU per byte at the
-same link-held rate. **Recommendation to the owner:** keep the default (one
+**Conclusion.** The prediction is not refuted at 16 KiB: no difference
+above the floor was measured, but the process-CPU floor there is 68 ms/GB
+(22% of `on`), so a smaller gain or loss is not excluded. At 64 KiB the
+pre-stated statistic is Indeterminate. The post-hoc reading points the
+other way from the prediction: keeping zero-copy cost about 20% less
+process CPU and 28% less guest CPU per byte at the same link-held rate.
+**Recommendation to the owner:** keep the default (one
 copied report flags the connection) at 16 KiB. At 64 KiB the measured lean
 favours keeping zero-copy. This is the case the owner asked to see before
 the one-report rule is revisited. Confirm it with a run that holds every
-run under the ceiling, or that removes the escapes, before changing the
-default. Every result applies only to the default send slab and hold cap.
+run under the ceiling, or that removes the escapes, with a larger
+`send_slab_slots` in both arms, before changing the default. Every result applies only to the default send slab and hold cap.
 
 Not established: why the ceiling sits at 2.354 GB/s and why some runs pass
 it. Bond member hashing of the 8 flows is a candidate that no run tested.

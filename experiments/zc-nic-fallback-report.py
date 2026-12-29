@@ -29,6 +29,14 @@ A run is rejected, and the script exits non-zero after printing, when:
 A round with a rejected or missing run is not used; the number of rounds
 used is printed.
 
+The log must also be complete: the control phase at 16384 B with
+`control_rounds` rounds and the NIC phase at 16384 and 65536 B with `rounds`
+rounds each, every round holding its four runs (on_a, on_b and two off).
+The round counts are read from the spec's [params] (default: the
+zc-nic-fallback-ab.toml beside this script; --spec PATH to name another);
+the sizes are the ones the spec's script loops over. A missing phase, size,
+round or run is reported and the script exits 1.
+
 Control verdict: the loopback control passes only if the median paired
 throughput difference (on - off) is positive and larger than the control's
 floor. When it fails, the NIC result is printed but marked NOT
@@ -40,17 +48,55 @@ held at the link's ceiling are compared (a round with an excluded run is not
 used). Not part of the pre-stated analysis; use it only as a labelled
 secondary reading.
 
-Usage: zc-nic-fallback-report.py [--max-thr GB_PER_S] run.log
-Exit: 0 ok; 1 a run was rejected or the log has no runs; 2 control failed.
+Usage: zc-nic-fallback-report.py [--spec PATH] [--max-thr GB_PER_S] run.log
+Exit: 0 ok; 1 a run was rejected, the log is incomplete or has no runs;
+2 control failed.
 """
 
+import os
 import re
 import sys
+import tomllib
 from collections import defaultdict
 from statistics import median
 
 METRICS = ("thr_gb_per_s", "proc_ns_per_gb", "guest_ns_per_gb")
 HIGHER_IS_BETTER = {"thr_gb_per_s"}
+LABELS = ("on_a", "on_b", "off", "off")
+DEFAULT_SPEC = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            "zc-nic-fallback-ab.toml")
+
+
+def expected_rounds(spec_path):
+    """(phase, size) -> number of rounds the spec runs."""
+    with open(spec_path, "rb") as f:
+        params = tomllib.load(f)["params"]
+    rounds, control = int(params["rounds"]), int(params["control_rounds"])
+    return {("control", 16384): control, ("nic", 16384): rounds, ("nic", 65536): rounds}
+
+
+def completeness(runs, expect):
+    """Return a list of what is missing from the log, or unexpected in it."""
+    seen = defaultdict(lambda: defaultdict(list))
+    for run in runs:
+        h = run["hdr"]
+        seen[(h["phase"], int(h["size"]))][int(h["round"])].append(h["label"])
+    bad = []
+    for key, n in sorted(expect.items()):
+        phase, size = key
+        if key not in seen:
+            bad.append(f"{phase} size={size}: no runs (expected {n} rounds)")
+            continue
+        for rnd in range(1, n + 1):
+            labels = sorted(seen[key].get(rnd, []))
+            if labels != sorted(LABELS):
+                bad.append(f"{phase} size={size} round {rnd}: runs {labels}, expected {sorted(LABELS)}")
+        extra = sorted(r for r in seen[key] if not 1 <= r <= n)
+        if extra:
+            bad.append(f"{phase} size={size}: unexpected rounds {extra}")
+    for key in sorted(set(seen) - set(expect)):
+        bad.append(f"{key[0]} size={key[1]}: not in the spec")
+    return bad
 
 
 def kv(line):
@@ -168,8 +214,12 @@ def verdict(met, med, floor):
 def main():
     args = sys.argv[1:]
     max_thr = None
-    if len(args) == 3 and args[0] == "--max-thr":
-        max_thr = float(args[1])
+    spec = DEFAULT_SPEC
+    while len(args) > 1 and args[0] in ("--max-thr", "--spec"):
+        if args[0] == "--max-thr":
+            max_thr = float(args[1])
+        else:
+            spec = args[1]
         args = args[2:]
     if len(args) != 1:
         sys.exit(__doc__)
@@ -177,6 +227,9 @@ def main():
     if not runs:
         print("no runs found", file=sys.stderr)
         sys.exit(1)
+    missing = completeness(runs, expected_rounds(spec))
+    for m in missing:
+        print(f"INCOMPLETE: {m}")
 
     rejected = 0
     groups = defaultdict(lambda: defaultdict(dict))  # (phase, size) -> round -> label
@@ -261,8 +314,11 @@ def main():
         print("CONTROL: PASS (on faster than off over loopback by more than the floor)")
     else:
         print("CONTROL: FAIL -> NIC result NOT INTERPRETABLE")
+    if missing:
+        print(f"log INCOMPLETE: {len(missing)} problem(s), listed at the top", file=sys.stderr)
     if rejected:
         print(f"{rejected} run(s) REJECTED", file=sys.stderr)
+    if missing or rejected:
         sys.exit(1)
     if not control_ok:
         sys.exit(2)
