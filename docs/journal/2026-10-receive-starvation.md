@@ -2,8 +2,8 @@
 
 - **Status:** closed. On main `ef2b03f2` (kernel 6.12, 2 workers, copy
   echo with a 32,768-slot send pool), none of the three failures remain at
-  10,000 or 16,384 connections (Recheck on main, below). The forward-echo difference from these runs is
-  open in RINGLINE-149.
+  10,000 or 16,384 connections (Recheck on main, below). The
+  forward-echo difference from these runs is open in RINGLINE-149.
 - **Span:** 2026-10-12 to 2026-10-14 · #657, #658 (issue), #660 · the rig's
   experiment specs (`experiments/recv-inc-matrix/`) and the builds they ran
   are not in the repository · recheck 2026-12-28 to 2026-12-29 (RINGLINE-9,
@@ -126,7 +126,8 @@ nobody unanswered except through classes 1 and 2.
 At 64 KiB the link is weaker: m4-b64k emptied the ring 0.5M times in both
 of its runs and left 0 and 4,004 connections unanswered. These runs used
 #657's first commit; whether the final version still starves at 16,384
-connections is measured by phase d (pending, below).
+connections was to be measured by phase d (pending, below). This entry
+records no phase d result.
 
 ### Ring geometry
 
@@ -231,10 +232,10 @@ The fixed rings have no lend cap. When they run out, the receive gets
 
 ## Outcome
 
-- #657 is the fair re-arm. Phase d runs its final version with a dump of
-  every open connection's state at shutdown: 10 boots at 10,000
-  connections on 6.8, 4 at 64 KiB × 16,384 and 6 at 256 B × 16,384 on 6.12
-  and 7.1.
+- #657 is the fair re-arm. Phase d was planned to run its final version
+  with a dump of every open connection's state at shutdown: 10 boots at
+  10,000 connections on 6.8, 4 at 64 KiB × 16,384 and 6 at 256 B × 16,384
+  on 6.12 and 7.1. This entry records no phase d result.
 - #658 tracks the accept-path losses. No design is chosen.
 - #660 releases accumulators when their connections close.
 - The incremental ring's copy path has no memory bound. That needs fixing
@@ -242,8 +243,9 @@ The fixed rings have no lend cap. When they run out, the receive gets
 
 ## Recheck on main (2026-12, RINGLINE-9)
 
-Since this entry, #716 removed the TCP provided ring (plaintext and TLS
-receive directly into the accumulator, `docs/recv-direct-design.md`), and #745
+Since this entry, #716 removed the TCP provided ring (a plaintext
+connection receives directly into its accumulator and a TLS connection into
+its TLS engine's ciphertext buffer, `docs/recv-direct-design.md`), and #745
 raised `Config::backlog` to 65535 and made the acceptor hold a connection
 until a worker has room instead of closing it. The full write-up, with every
 run, is the autobahn doc `experiments/ringline-9-receive-starvation-recheck`.
@@ -293,18 +295,24 @@ Copy-echo experiments: `01a2bd8c-c2b6-7179-9640-66092fdcfcaa`,
   forward handler returns `NeedMore` with the request still buffered and does
   not try again until more bytes arrive. A closed-loop client at 256 B sends
   none, so it waits on that connection for the rest of the run; a 64 KiB
-  message arrives in several receives, so its connection can recover. At 256 B exactly 2,048 connections were answered in 13 of
-  16 runs: 2 workers × (512 pool slots + 512 slab entries), the capacity the
-  forward's small-gather and slab paths have (inferred from the code). The
-  handler fix is RINGLINE-149.
+  message arrives in several receives, so its connection can recover. In
+  the 16 forward-echo runs at 256 B with 10,000 or 16,384 connections,
+  exactly 2,048 connections were answered in 13, and 2,033, 2,040 and
+  2,041 in the other three: 2,048 is 2 workers × (512 pool slots + 512
+  slab entries), the capacity the forward's small-gather and slab paths
+  have (inferred from the code). The handler fix is RINGLINE-149.
 
 What this does not cover: kernels other than 6.12, and forward echo with
 enough send capacity. Open: some forward-mode configurations in this entry
 left 0 unanswered where main's forward echo leaves about 14,336 at
 16,384 × 256 B; the cause is not known (RINGLINE-149 records it).
 
-The Open questions below are answered or moot on main: there is no TCP ring
-to re-arm, no `recv_incremental` lend cap, and no phase r geometry to rank.
+The Open questions below are moot on main, not answered: no October build
+was rerun, so whether #657's final version starves at 16,384 connections,
+and why 64 KiB starved, remain unknown for those builds. They are moot
+because main has no TCP provided ring to re-arm, no `recv_incremental` lend
+cap, and no phase r ring geometry to rank, and copy echo on main starved no
+connection at these counts on 6.12.
 
 ## Open questions
 
