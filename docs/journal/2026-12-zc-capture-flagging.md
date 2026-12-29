@@ -1,7 +1,7 @@
 # Does a packet capture make `IORING_SEND_ZC_REPORT_USAGE` report copies?
 
 - **Status:** closed. The answer is below; the hardening choice it informs is the owner's, on RINGLINE-144.
-- **Span:** Dec 2026 · RINGLINE-146 · branch `task/ringline-146`, probe and spec in 4719b0d1, ringline at ef2b03f2 (#842 fallback) ·
+- **Span:** Dec 2026 · RINGLINE-146 · probe and spec in `experiments/zc-capture-probe.rs` / `experiments/zc-capture-flagging.toml`, ringline at ef2b03f2 (#842 fallback) ·
   SystemsLab context `01a2bb24-3a01-70c3-549f-1dd283cc3f20`, experiment `01a2bb24-4780-715f-1491-1788c8bf0f78`
 - **Doc:** autobahn `experiments/ringline-146-zc-capture-flagging` (per-run counts, method, result claims)
 
@@ -21,7 +21,9 @@ Four runs per arm in ABBA order. In arm b, tcpdump ran in the sending guest from
   arms. The no-capture control failed, so this rig cannot show whether a capture
   flags ringline connections, because they were flagged before any capture began.
   Why ringline's NIC sends report copied when the raw probe's do not is open.
-  The candidates are `MSG_DONTWAIT` sends that come back short or `-EAGAIN`, or
-  coalescing into queued skbs, with several sends in flight. None has been measured.
+  The candidates are `MSG_DONTWAIT` sends that come back short (including the
+  resubmits after an `-EAGAIN`; an `-EAGAIN`'d submission's own copied report is
+  already discounted by `take_unsent_notif`), or coalescing into queued skbs,
+  with several sends in flight. None has been measured.
 
 On loopback the control reproduced RINGLINE-6: 8/8 connections flagged, and 126,730/126,730 raw notifications copied.
