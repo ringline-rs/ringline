@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, PoisonError, RwLock};
 use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 
 use super::CURRENT_TASK_ID;
@@ -46,8 +46,8 @@ pub(crate) const STANDALONE_BIT: u32 = 1 << 31;
 /// registers and never freed, so a wake on another thread reads it without a
 /// lock or a refcount, however long its waker outlives the worker.
 pub(crate) struct Inbox {
-    /// The woken ids, or `None` once the worker has deregistered, so a wake
-    /// that found the inbox before it left the table is dropped.
+    /// The woken ids, or `None` once the worker has deregistered, so a later
+    /// wake is dropped.
     ids: Mutex<Option<Vec<u32>>>,
     /// Set after an id is pushed, so the executor takes the lock only after a
     /// wake has set it.
@@ -55,10 +55,12 @@ pub(crate) struct Inbox {
     /// The worker's wake handle, woken by the push that sets `nonempty`, so a
     /// worker blocked in its event loop wakes. Unset for an executor with no
     /// event loop (unit tests). Taken at deregistration, so what it wakes
-    /// through (an eventfd on io_uring) closes with the worker, as it did
-    /// before the inbox was leaked. Only the wake that sets `nonempty` locks
-    /// it, so this lock is not contended per wake.
-    wake: Mutex<Option<crate::wakeup::WakeHandle>>,
+    /// through (an eventfd on io_uring) closes when the worker deregisters.
+    /// Wakers take this lock for reading, and only `set_wake_handle` and
+    /// `deregister` write it, so a waker stopped inside the handle's wake does
+    /// not hold back another one, and only the wake that sets `nonempty` locks
+    /// it at all.
+    wake: RwLock<Option<crate::wakeup::WakeHandle>>,
 }
 
 /// The inbox table: chunk `k` holds the inboxes of worker ids `2^k` to
@@ -66,7 +68,8 @@ pub(crate) struct Inbox {
 /// by the first worker whose id falls in it. Chunks and inboxes are leaked:
 /// a waker can hold a worker id for as long as the process lives. Ids are
 /// never reused, so a slot is written once, when its worker registers, and
-/// cleared once, when it deregisters.
+/// keeps pointing at the inbox after the worker deregisters, which closes the
+/// inbox and leaves the leaked allocation reachable for leak checkers.
 static INBOX_CHUNKS: [AtomicPtr<AtomicPtr<Inbox>>; 32] =
     [const { AtomicPtr::new(std::ptr::null_mut()) }; 32];
 
@@ -118,7 +121,8 @@ fn slot_or_alloc(id: u32) -> &'static AtomicPtr<Inbox> {
     slot(id).expect("the chunk was just published")
 }
 
-/// The inbox of live worker `id`, or `None` once it has deregistered.
+/// The inbox of worker `id`, or `None` if no worker with that id has
+/// registered. A deregistered worker's inbox stays here, closed.
 fn inbox(id: u32) -> Option<&'static Inbox> {
     let ptr = slot(id)?.load(Ordering::Acquire);
     // SAFETY: a published inbox is leaked, never freed.
@@ -150,7 +154,7 @@ impl WorkerWakes {
         let inbox: &'static Inbox = Box::leak(Box::new(Inbox {
             ids: Mutex::new(Some(Vec::new())),
             nonempty: AtomicBool::new(false),
-            wake: Mutex::new(None),
+            wake: RwLock::new(None),
         }));
         slot_or_alloc(id).store(std::ptr::from_ref(inbox).cast_mut(), Ordering::Release);
         CURRENT_WORKER.with(|c| c.set(id));
@@ -174,7 +178,7 @@ impl WorkerWakes {
             let mut slot = self
                 .inbox
                 .wake
-                .lock()
+                .write()
                 .unwrap_or_else(PoisonError::into_inner);
             slot.get_or_insert(wake);
         }
@@ -208,11 +212,9 @@ impl WorkerWakes {
     /// Close the inbox, for a worker that leaks this registration. A later
     /// wake for this worker is dropped, and the wake handle is released.
     pub(crate) fn deregister(&self) {
-        if let Some(slot) = slot(self.id) {
-            slot.store(std::ptr::null_mut(), Ordering::Release);
-        }
-        // A wake that loaded the inbox before the slot was cleared finds it
-        // closed once it takes the lock, and pushes nothing.
+        // The slot keeps pointing at the inbox, so the leaked allocation stays
+        // reachable and leak checkers do not report it. A later wake finds the
+        // inbox closed and pushes nothing.
         let ids = self
             .inbox
             .ids
@@ -226,7 +228,7 @@ impl WorkerWakes {
         let wake = self
             .inbox
             .wake
-            .lock()
+            .write()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
         drop(wake);
@@ -309,8 +311,8 @@ unsafe fn wake_by_ref_fn(data: *const ()) {
 }
 
 /// Deliver a wake from a thread other than the owning worker's. A worker that
-/// has exited has a closed inbox, or none in the table, and the wake is
-/// dropped: its tasks are gone.
+/// has exited has a closed inbox, and the wake is dropped: its tasks are
+/// gone.
 #[cold]
 fn wake_remote(owner: u32, task_id: u32) {
     let Some(inbox) = inbox(owner) else {
@@ -330,7 +332,7 @@ fn wake_remote(owner: u32, task_id: u32) {
     if !inbox.nonempty.swap(true, Ordering::AcqRel)
         && let Some(wake) = inbox
             .wake
-            .lock()
+            .read()
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
     {
@@ -593,7 +595,7 @@ mod tests {
         let id = wakes.id();
         let waker = conn_waker(id, 3);
         drop(wakes);
-        assert!(inbox(id).is_none());
+        assert!(inbox(id).unwrap().ids.lock().unwrap().is_none());
         let later = WorkerWakes::register();
         assert_ne!(later.id(), id);
         std::thread::spawn(move || {
@@ -613,12 +615,35 @@ mod tests {
     fn a_closed_inbox_takes_no_wake() {
         let wakes = WorkerWakes::register();
         let found = inbox(wakes.id()).expect("a live worker's inbox");
+        let (_source, handle) = crate::wakeup::create_wake_fd().unwrap();
+        wakes.set_wake_handle(handle);
+        assert!(found.wake.read().unwrap().is_some());
         wakes.deregister();
         assert!(found.ids.lock().unwrap().is_none());
-        assert!(found.wake.lock().unwrap().is_none());
+        assert!(found.wake.read().unwrap().is_none());
         wake_remote(wakes.id(), 1);
         assert!(found.ids.lock().unwrap().is_none());
         assert!(!found.nonempty.load(Ordering::SeqCst));
+    }
+
+    /// A thread stopped while it wakes the handle does not hold back another
+    /// thread's wake.
+    #[test]
+    fn a_stalled_wake_does_not_block_another() {
+        let wakes = WorkerWakes::register();
+        let (_source, handle) = crate::wakeup::create_wake_fd().unwrap();
+        wakes.set_wake_handle(handle);
+        let stalled = wakes.inbox.wake.read().unwrap();
+        let waker = conn_waker(wakes.id(), 2);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let t = std::thread::spawn(move || {
+            waker.wake();
+            tx.send(()).unwrap();
+        });
+        let done = rx.recv_timeout(std::time::Duration::from_secs(5));
+        drop(stalled);
+        t.join().unwrap();
+        done.expect("the second wake waited for the first");
     }
 
     /// Ids map to distinct slots across chunk boundaries, and no id but 0
@@ -657,7 +682,7 @@ mod tests {
                 t.join().unwrap();
             }
             assert!(buf.iter().all(|&t| t == 1));
-            assert!(inbox(id).is_none());
+            assert!(inbox(id).unwrap().ids.lock().unwrap().is_none());
         }
     }
 

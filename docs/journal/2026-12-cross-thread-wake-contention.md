@@ -75,3 +75,16 @@ doc `experiments/ringline-4-wake-contention`.
   the cause is not known.
 - The rise from N=2 to N=4 may be partly a crossing between the EPYC's two
   CCDs, which the guest topology does not show. This was not tested.
+
+## Follow-up (2026-12-29, RINGLINE-153)
+
+The slab index landed and its A/B (SystemsLab experiment
+01a2c1cf-9432-7164-53fd-b75d3e07e594, same guest and spec) measured flood
+N=4 falling from 399 to 201 ns per wake — a 198 ns drop, more than the
+174 ns the replica bounded above. The bound was an inference and it was
+wrong: the replica measured only the lookup, but arm B also polled its
+target less often per wake (0.013 polls per wake against 0.083 at N=1), so
+the eventfd writes were probably spread over more wakes, lowering the mean
+beyond the lookup's own share (inferred, not measured directly). The
+numbers that describe the code as merged are in the RINGLINE-153 spec
+header (`experiments/ringline-153-wake-slab-ab.toml`) and the CHANGELOG.

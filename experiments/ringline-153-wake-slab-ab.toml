@@ -10,29 +10,52 @@
 # wake them through the real wake_remote path.
 #
 # Prediction (in the context description before any run): flood ns per wake
-# at N=4 drops, B against A, by more than the A-vs-A floor (A4a against
-# A4b). Refuted if it does not.
+# at N=4 drops, B against A, by more than the largest per-round A-vs-A
+# difference (fA4a against fA4b). Refuted if it does not.
 #
-# Arms: build A flood N=1, 2, 4 (twice: fA4a, fA4b) and pingpong N=1, 4
-# (twice: pA4a, pA4b); build B flood N=1, 2, 4 and pingpong N=1, 4. N=8 is
-# dropped: the guest has 8 physical cores, so N=8 would share cores. One
-# process per run, SECS={secs}; arm order rotates each round; {rounds}
-# rounds. The final step fails the job unless every arm ran every round,
-# exited 0, and printed pinned=true.
+# Arms: build A flood N=1 (twice: fA1a, fA1b), 2, 4 (twice: fA4a, fA4b)
+# and pingpong N=1 (twice: pA1a, pA1b), 4 (twice: pA4a, pA4b); build B
+# flood N=1, 2, 4 and pingpong N=1, 4. The A-vs-A pairs put a same-build
+# floor under each compared metric at N=1 and N=4. N=8 is dropped: the
+# guest has 8 physical cores, so N=8 would share cores. One process per
+# run, SECS={secs}; arm order rotates each round; {rounds} rounds. The
+# final step fails the job unless every arm ran every round, exited 0, and
+# printed pinned=true. (The first run, below, had the A-vs-A pairs at N=4
+# only.)
 #
 #   systemslab submit experiments/ringline-153-wake-slab-ab.toml --context <ctx>
 #
-# Result (experiment 01a2c1cf-9432-7164-53fd-b75d3e07e594, delta, AMD EPYC
-# 4564P guest, 8 cores x 2 threads, Linux 6.12.116, 8 rounds, no shared
-# cores): flood ns/wake, mean (sd) over 8 runs:
+# First run (experiment 01a2c1cf-9432-7164-53fd-b75d3e07e594, delta, AMD
+# EPYC 4564P guest, 8 cores x 2 threads, Linux 6.12.116, 8 rounds, no
+# shared cores; delta itself averaged 16.7 of its 32 CPUs busy in the user
+# slice while the sweep ran). Arm B was commit 7ab4e146's waker.rs, before the
+# wake handle moved to an RwLock, so these numbers do not describe the code
+# as merged; the second run below does. Floors, from the A-vs-A pairs at
+# N=4: flood ns/wake means 8.7 ns apart, per-round differences up to 58 ns;
+# pingpong wake-call means 5 ns apart; round-trip p99 696 ns apart.
+# Flood ns/wake, mean (sd) over 8 runs:
 #   N=1  A 101.8 (4.0)   B 20.6 (0.8)
 #   N=2  A  84.3 (2.2)   B 25.9 (0.3)
-#   N=4  A 394.8 (22.5) / 403.5 (19.0) (A-vs-A gap 8.7)   B 200.9 (2.6)
+#   N=4  A 394.8 (22.5) / 403.5 (19.0)   B 200.9 (2.6)
 # Pingpong wake call mean / p99 ns: N=1 A 667 / 816, B 628 / 795;
 # N=4 A 515 / 2343 and 520 / 2331, B 432 / 1340. Round trip p99 at N=4:
-# A 5054 and 5750, B 2900. The prediction held: at N=4 B is ~198 ns/wake
-# below A, against an 8.7 ns A-vs-A gap, with no overlap between the arms'
-# ranges (A 356-417, B 198-207).
+# A 5054 and 5750, B 2900.
+# One claim per compared metric, B against A:
+#   - flood N=4: 198 ns/wake lower, no overlap (A 356-417, B 198-207),
+#     against a 58 ns worst per-round A-vs-A difference. The prediction
+#     held.
+#   - flood N=1: 81 ns lower; N=2: 58 ns lower (no A-vs-A floor at those N
+#     in this run).
+#   - pingpong wake call mean: N=1 39 ns lower, N=4 ~85 ns lower against a
+#     5 ns A-vs-A gap.
+#   - pingpong wake call p99 at N=4: ~1.0 us lower; round-trip p99 at N=4:
+#     ~2.5 us lower, against a 696 ns A-vs-A gap, so read it as directional
+#     only.
+# Against RINGLINE-4: its lockonly replica of the old lookup cost at most
+# about 174-185 ns at N=4, while the measured flood drop is 198 ns.
+# Inferred, not measured: B's target polled less often per wake (0.013
+# polls/wake against A's 0.083 at N=1), so B's eventfd writes were probably
+# spread over more wakes, lowering the mean beyond the lookup's own share.
 name = "RINGLINE-153 wake slab A/B"
 
 [params]
@@ -105,7 +128,7 @@ run() {  # $1 tag $2 build $3 mode $4 n
 }
 
 # Arm name: f|p (flood|pingpong), A|B (build), N, optional a|b (A-vs-A copy).
-ARMS="fA1 fB1 fA2 fB2 fA4a fB4 fA4b pA1 pB1 pA4a pB4 pA4b"
+ARMS="fA1a fB1 fA1b fA2 fB2 fA4a fB4 fA4b pA1a pB1 pA1b pA4a pB4 pA4b"
 for r in $(seq 1 {rounds}); do
   for a in $ARMS; do
     case $a in f*) m=flood ;; p*) m=pingpong ;; esac
@@ -123,7 +146,7 @@ type = "shell"
 command = '''
 grep -q "SWEEP DONE" sweep.log || { echo "sweep did not finish"; exit 1; }
 ! grep -q "BUILD FAILED\|TOO FEW CPUS\|INPUT MISSING" sweep.log || { echo "setup failed"; exit 1; }
-want=$((12 * {rounds}))
+want=$((14 * {rounds}))
 ok=$(grep -c "^RUN .* rc=0$" sweep.log || true)
 res=$(grep -c "^r[0-9]*-[a-zA-Z0-9]* RESULT .* pinned=true" sweep.log || true)
 shared=$(grep -c "shared_core=true" sweep.log || true)
