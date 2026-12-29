@@ -1,9 +1,14 @@
 # Receive starvation at high connection counts, and what holds receive memory
 
-- **Status:** open
+- **Status:** closed. On main `ef2b03f2` (kernel 6.12, 2 workers, copy
+  echo with a 32,768-slot send pool), none of the three failures remain at
+  10,000 or 16,384 connections (Recheck on main, below). Why some
+  forward-echo configurations here left 0 unanswered, where `ef2b03f2`
+  left about 14,336 at 16,384 × 256 B, is not known.
 - **Span:** 2026-10-12 to 2026-10-14 · #657, #658 (issue), #660 · the rig's
   experiment specs (`experiments/recv-inc-matrix/`) and the builds they ran
-  are not in the repository
+  are not in the repository · recheck 2026-12-28 to 2026-12-29 (RINGLINE-9,
+  specs in `experiments/ringline-9/`)
 
 ## Goal
 
@@ -30,6 +35,19 @@ otherwise:
 - TCP receives are one-shot buffer-select receives, the default since #647:
   each connection has one receive in flight, which takes one buffer from the
   ring.
+
+> RINGLINE-158: every req/s figure in this entry, and every throughput ratio
+> built on them, is from closed-loop `bench-client` counts, which until
+> 0.7.0-alpha.340 could be off by up to 255 operations per connection over
+> the measured window, in either direction (warmup operations counted, and a
+> connection still waiting at the end losing its last ones). With 10,000 or
+> 16,384 connections and a 12 s window that is 255 × C / 12 = 212,500 or
+> 348,160 ops/s, as large as or larger than every rate reported here
+> (129–545% at 256 B × 10,000, 214–391% at 256 B × 16,384, and over 1,000%
+> at 64 KiB), so these req/s figures do not measure throughput. The
+> per-connection response counts (`per_conn`: unanswered connections,
+> minimum, median) come from a separate per-connection counter and are not
+> affected. Not rerun.
 
 "Unanswered" means a connection that the load generator opened and that got
 no response in the measured window. The load generator reports it per run
@@ -122,7 +140,8 @@ nobody unanswered except through classes 1 and 2.
 At 64 KiB the link is weaker: m4-b64k emptied the ring 0.5M times in both
 of its runs and left 0 and 4,004 connections unanswered. These runs used
 #657's first commit; whether the final version still starves at 16,384
-connections is measured by phase d (pending, below).
+connections was to be measured by phase d (Outcome, below). This entry
+records no phase d result.
 
 ### Ring geometry
 
@@ -227,14 +246,88 @@ The fixed rings have no lend cap. When they run out, the receive gets
 
 ## Outcome
 
-- #657 is the fair re-arm. Phase d runs its final version with a dump of
-  every open connection's state at shutdown: 10 boots at 10,000
-  connections on 6.8, 4 at 64 KiB × 16,384 and 6 at 256 B × 16,384 on 6.12
-  and 7.1.
+- #657 is the fair re-arm. Phase d was planned to run its final version
+  with a dump of every open connection's state at shutdown: 10 boots at
+  10,000 connections on 6.8, 4 at 64 KiB × 16,384 and 6 at 256 B × 16,384
+  on 6.12 and 7.1. This entry records no phase d result.
 - #658 tracks the accept-path losses. No design is chosen.
 - #660 releases accumulators when their connections close.
 - The incremental ring's copy path has no memory bound. That needs fixing
   before `recv_incremental` is on by default (step 7 of #622).
+
+## Recheck on main (2026-12, RINGLINE-9)
+
+Since this entry, #716 removed the TCP provided ring (a plaintext
+connection receives directly into its accumulator and a TLS connection into
+its TLS engine's ciphertext buffer, `docs/recv-direct-design.md`), and #745
+raised `Config::backlog` to 65535 and made the acceptor hold a connection
+until a worker has room instead of closing it. The full write-up, with every
+run, is the autobahn doc `experiments/ringline-9-receive-starvation-recheck`.
+
+Setup: main `ef2b03f2`, the rig above (server `z1.c` on hv02, client `z2.c`
+on hv01), debian-13-6.12 (Linux 6.12.116) only, `bench-server --workers 2`,
+`bench-client` closed loop with a per-connection response count, 3 s warmup
+and 12 s measured. Cells {1,024, 10,000, 16,384} connections × {256 B,
+64 KiB}; 1,024 is the control. 8 runs per cell per arm, a fresh server per
+run. SystemsLab context `01a2bb24-73ad-7039-ab94-71448bbb96c5`.
+
+Unanswered (accepted, no response in the measured window), per run:
+
+| Cell | Copy echo, `--send-pool-slots 32768` | Forward echo, default pool and slab |
+|---|---|---|
+| 1,024 × 256 B | 0 in all 8 | 0 in all 8 |
+| 1,024 × 64 KiB | 0 in all 8 | 8, 1, 0, 1, 2, 8, 7, 0 |
+| 10,000 × 256 B | 0 in all 8 | 7,952–7,967 |
+| 10,000 × 64 KiB | 0 in all 8 | 8,839–8,967 |
+| 16,384 × 256 B | 0 in all 8 | 14,336–14,343 |
+| 16,384 × 64 KiB | 0 in all 8 | 14,633–15,336 |
+
+Copy-echo experiments: `01a2bd8c-c2b6-7179-9640-66092fdcfcaa`,
+`01a2bd8c-c585-71c8-2f2b-6d0ab5ee5a16`, `01a2bd8c-c607-71b4-0d49-66a3cc36e3d1`,
+`01a2bd8c-c67d-71a7-6127-5535d9b1cd35`. Forward-echo experiments:
+`01a2bb25-f9a6-7151-2320-415111105360`, `01a2bb25-facd-71e8-5f5d-9d002428b207`,
+`01a2bb25-fbde-71b2-8f27-a27980620363`, `01a2bb25-fcec-71cd-fedc-c4dd0c4ad066`.
+
+- Class 1 (never accepted) was 0 in all 96 runs: `accepted` matched the
+  connections opened, connect failures were 0, and `ListenOverflows` and
+  `ListenDrops` did not move.
+- Class 2 (closed by the acceptor, or by the worker through
+  `accept_table_full` or `accept_register_failed`) was 0 in all 96 runs.
+  `accept_backlog_dropped` no longer exists.
+- Class 3 (receive starvation) was 0 in all 48 copy-echo runs, at 256 B and
+  at 64 KiB. Every copy run is valid for this: 0 `send copy pool exhausted`
+  lines and `ringline/pool` `send_exhausted` 0 in each. The least-served
+  connection got 12 or more responses in every run. The rule first written
+  for validity counted every `send failed` line, and those were all `Broken
+  pipe`; it was amended after part of the arm was visible, before any
+  conclusion, and no run was repeated.
+- The forward-echo counts are most likely not receive starvation
+  (inferred: the logs do not tie a refusal to a connection). Every run with
+  an unanswered connection logged `forward_recv_buf failed: send slab
+  exhausted` (91–121,560 times; two 1,024 × 64 KiB runs logged 363 and 86
+  and left none unanswered). When the forward was refused, that build's
+  `bench-server` returned `NeedMore` with the request still buffered and did
+  not try again until more bytes arrived. A closed-loop client at 256 B sends
+  none, so it waits on that connection for the rest of the run; a 64 KiB
+  message arrives in several receives, so its connection can recover. In
+  the 16 forward-echo runs at 256 B with 10,000 or 16,384 connections,
+  exactly 2,048 connections were answered in 13, and 2,033, 2,040 and
+  2,041 in the other three: 2,048 is 2 workers × (512 pool slots + 512
+  slab entries), the capacity the forward's small-gather and slab paths
+  have (inferred from the code). RINGLINE-149 (#1177) has the handler
+  resend a refused reply; these cells were not rerun with it.
+
+What this does not cover: kernels other than 6.12, and forward echo with
+enough send capacity. Open: some forward-mode configurations in this entry
+left 0 unanswered where forward echo on `ef2b03f2` left about 14,336 at
+16,384 × 256 B; the cause is not known.
+
+The Open questions below are moot on main, not answered: no October build
+was rerun, so whether #657's final version starves at 16,384 connections,
+and why 64 KiB starved, remain unknown for those builds. They are moot
+because main has no TCP provided ring to re-arm, no `recv_incremental` lend
+cap, and no phase r ring geometry to rank, and copy echo on main starved no
+connection at these counts on 6.12.
 
 ## Open questions
 

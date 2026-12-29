@@ -39,6 +39,17 @@ best geometry that fits the same 4 MiB budget:
 | 4 KiB × 1024 | −70% | −24% |
 | 1 MiB × 4 | −83% | −6% |
 
+> RINGLINE-158: the echo cells behind this table and the figures below it
+> ("33% behind", "within ~6% of best", "~6% median and ~11% worst") are
+> closed-loop `bench-client` counts, which until 0.7.0-alpha.340 could be
+> off by up to 255 operations per connection over the measured window, in
+> either direction (warmup operations counted, and a connection still
+> waiting at the end losing its last ones). With a 20 s window and the rates
+> in `experiments/recv-buffer-sweep/results/`, the bound 255 × C / (R × 20)
+> is under 1% only at 64 connections up to 4 KiB; it is 2.3–39% at 64
+> connections from 64 KiB to 1 MiB, and 6.2% to 2,579% at 1024 connections.
+> The forward cells use `proxy-load` and are not affected. Not rerun.
+
 Every alternative is excellent somewhere and catastrophic elsewhere. 1 MiB × 4
 wins four workloads outright and is 83% down on another (with a **1.03-second
 p99** at 256 B × 1024 connections, from 137,895,774 ring starvations). 4 KiB ×

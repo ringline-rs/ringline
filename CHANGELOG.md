@@ -45,6 +45,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `--tls-send-zc-threshold` above 0, and leaves it on otherwise, the proxy
   included. Each arm's ready line names the value it runs with.
 
+- bench-server's `--echo-mode copy` and `--echo-mode forward` handlers
+  resend a reply that `send` or `forward_recv_buf` refused for capacity (a
+  full send pool or send slab, or a reply larger than the whole pool) with
+  `send_admitted`, which waits for capacity, instead of dropping it and
+  leaving a closed-loop client waiting forever (RINGLINE-149). At shutdown
+  they print `echo_refused`, the replies refused and resent, and
+  `echo_send_failed`, the sends that failed for any other reason (usually
+  that the peer had gone) plus resends that failed. A run with a nonzero
+  `echo_refused` did not send every reply with the call its mode names.
+  `--send-slab-slots N` (default 512) sets `ConfigBuilder::send_slab_slots`
+  for the echo server; the mio backend ignores it outside a
+  `ringline_uring_backend` build.
+
 - `ConfigBuilder::loop_diag(true)` logs on mio (the portable driver,
   including the `ringline_uring_backend` build) as well as on io_uring: each
   worker logs a `[ringline diag]` line with `iters`, `dead`,
@@ -2525,6 +2538,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   and on TLS or mio it sent nothing.
 
 ### Fixed
+
+- bench-client's closed-loop `ops/s`, `total_ops` and latency samples now
+  count exactly the operations that complete in the measured window
+  (RINGLINE-158). Each connection task added its count to the total in
+  multiples of 256 and the rest only when it returned, so up to 255
+  operations per connection were wrong: warmup operations were counted as
+  measured ones, and a task still waiting for a response when the run
+  stopped added nothing of its rest. Warmup operations' latency samples were
+  in the histogram too. The error grows with the connection count and
+  shrinks with the operations each connection completes: over loopback,
+  1,000 connections at 22 to 30 operations each in a 5 s window were
+  reported 54% high to 74% low, and 10,000 connections at 22 to 24 each
+  69% to 83% low. A figure from a closed-loop run before this fix is off by
+  up to `255 x connections` operations over its window. The open loop's
+  samples also stop at the end of the window, and a task still waiting
+  then keeps its samples.
 
 - A plaintext connection holding received bytes its task had not read was
   closed, and its task dropped with those bytes unread, when the runtime saw

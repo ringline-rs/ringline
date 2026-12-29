@@ -115,6 +115,15 @@ buffer (64 KiB by default). In the same grid the tokio splice arm fell from
 paths held at ~161,000. **Pooling the pipes is therefore part of the design, not
 an optimization.**
 
+> RINGLINE-158: these grid figures are closed-loop `bench-client` counts,
+> which until 0.7.0-alpha.340 could be off by up to 255 operations per
+> connection over the measured window, in either direction (warmup
+> operations counted, and a connection still waiting at the end losing its
+> last ones). Taking the grid's 20 s window, the bound is 255 × 512 /
+> (169,660 × 20) = 3.85% and 4.1% at ~161,000 for 512 connections, and 255 ×
+> 2048 / (121,202 × 20) = 21.5% and 16.2% at ~161,000 for 2048. The fall
+> from 512 to 2048 connections may be partly the count. Not rerun.
+
 Below 16 KiB it is a pessimization: splice cost that arm 8-15% at 256 B, because
 it adds syscalls to save copies that were not costing anything.
 
