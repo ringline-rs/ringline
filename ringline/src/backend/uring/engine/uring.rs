@@ -11,6 +11,7 @@ use io_uring::{IoUring, cqueue, opcode, squeue};
 
 use super::Engine;
 use crate::backend::ProvidedBufRing;
+use crate::backend::uring::abi::SEND_ZC_REPORT_USAGE;
 use crate::backend::uring::ring::{CloseLead, close_lead_for};
 use crate::backend::uring::sqe::{Fd, Link, Op, Sqe};
 use crate::buffer::fixed::FixedBufferRegistry;
@@ -1340,7 +1341,10 @@ impl Sqe {
                 on!(fd, |t| opcode::SendMsg::new(t, msg).flags(flags).build())
             }
             Op::SendMsgZc { fd, msg, flags } => {
-                on!(fd, |t| opcode::SendMsgZc::new(t, msg).flags(flags).build())
+                on!(fd, |t| opcode::SendMsgZc::new(t, msg)
+                    .ioprio(SEND_ZC_REPORT_USAGE)
+                    .flags(flags)
+                    .build())
             }
             Op::SendZcFixed {
                 fd,
@@ -1351,6 +1355,7 @@ impl Sqe {
             } => {
                 on!(fd, |t| opcode::SendZc::new(t, buf, len)
                     .buf_index(Some(buf_index))
+                    .zc_flags(SEND_ZC_REPORT_USAGE)
                     .flags(flags)
                     .build())
             }
@@ -1365,7 +1370,7 @@ impl Sqe {
                 // `u16` at byte offset 40 of the `repr(C)` `io_uring_sqe`.
                 const RECVSEND_FIXED_BUF: u16 = 1 << 2;
                 let mut e = on!(fd, |t| opcode::SendMsgZc::new(t, msg)
-                    .ioprio(RECVSEND_FIXED_BUF)
+                    .ioprio(RECVSEND_FIXED_BUF | SEND_ZC_REPORT_USAGE)
                     .flags(flags)
                     .build());
                 let ptr = &mut e as *mut Entry as *mut u8;
@@ -1604,6 +1609,7 @@ mod encode_tests {
             (
                 Sqe::send_msg_zc(9, msg, ud),
                 e(opcode::SendMsgZc::new(fx, msg)
+                    .ioprio(SEND_ZC_REPORT_USAGE)
                     .flags(crate::completion::STREAM_SEND_FLAGS as u32)
                     .build()),
             ),
@@ -1885,36 +1891,38 @@ mod encode_tests {
     }
 
     /// A fixed-buffer `SENDMSG_ZC` encodes as the plain one with
-    /// `IORING_RECVSEND_FIXED_BUF` (1 << 2) in `ioprio`, at byte offset 2,
-    /// and the buffer index in `buf_index`, the `u16` at byte offset 40, the
-    /// fields of `struct io_uring_sqe` that io_uring_enter(2) documents for
-    /// them.
+    /// `IORING_RECVSEND_FIXED_BUF` (1 << 2) added to `ioprio`, at byte
+    /// offset 2, and the buffer index in `buf_index`, the `u16` at byte
+    /// offset 40, the fields of `struct io_uring_sqe` that io_uring_enter(2)
+    /// documents for them. Both carry `IORING_SEND_ZC_REPORT_USAGE` (1 << 3)
+    /// in `ioprio` (#842).
     #[test]
     fn a_fixed_buffer_sendmsg_zc_sets_ioprio_and_buf_index() {
         let msg = 0x2000 as *const libc::msghdr;
         let plain = bytes(&Sqe::send_msg_zc(9, msg, 0x42).encode());
         let fixed = bytes(&Sqe::send_msg_zc_fixed(9, msg, 0x0305, 0x42).encode());
         assert_eq!(plain[0], 48, "IORING_OP_SENDMSG_ZC");
-        assert_eq!(u16::from_ne_bytes([plain[2], plain[3]]), 0, "plain ioprio");
+        assert_eq!(u16::from_ne_bytes([plain[2], plain[3]]), 8, "plain ioprio");
         assert_eq!(
             u16::from_ne_bytes([plain[40], plain[41]]),
             0,
             "plain buf_index"
         );
         let mut want = plain.clone();
-        want[2..4].copy_from_slice(&4u16.to_ne_bytes());
+        want[2..4].copy_from_slice(&(4u16 | 8).to_ne_bytes());
         want[40..42].copy_from_slice(&0x0305u16.to_ne_bytes());
         assert_eq!(fixed, want);
     }
 
     /// A fixed-buffer `SEND_ZC` is `IORING_OP_SEND_ZC` (47) with
-    /// `IORING_RECVSEND_FIXED_BUF` (1 << 2) in `ioprio` at byte offset 2 and
-    /// the buffer index in `buf_index` at byte offset 40.
+    /// `IORING_RECVSEND_FIXED_BUF` (1 << 2) and `IORING_SEND_ZC_REPORT_USAGE`
+    /// (1 << 3) in `ioprio` at byte offset 2 and the buffer index in
+    /// `buf_index` at byte offset 40.
     #[test]
     fn a_fixed_buffer_send_zc_sets_ioprio_and_buf_index() {
         let e = bytes(&Sqe::send_zc_fixed(9, 0x1000 as *const u8, 77, 0x0305, 0x42).encode());
         assert_eq!(e[0], 47, "IORING_OP_SEND_ZC");
-        assert_eq!(u16::from_ne_bytes([e[2], e[3]]), 4, "ioprio");
+        assert_eq!(u16::from_ne_bytes([e[2], e[3]]), 4 | 8, "ioprio");
         assert_eq!(u16::from_ne_bytes([e[40], e[41]]), 0x0305, "buf_index");
         assert_eq!(u32::from_ne_bytes([e[24], e[25], e[26], e[27]]), 77, "len");
     }

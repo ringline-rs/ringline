@@ -118,6 +118,68 @@ not counted), the rest goes out as plain `send`s. A process with
 reach this path. Inside a `send_chain`, `-ENOMEM` fails the chain and closes the connection (#642,
 #734).
 
+### A zero-copy send the kernel copied
+
+The engine sets `IORING_SEND_ZC_REPORT_USAGE` on every `SEND_ZC` and
+`SENDMSG_ZC`, so a notification's `res` carries
+`IORING_NOTIF_USAGE_ZC_COPIED` when the submission did not send from its
+pages. On loopback the kernel copies: the probe in
+`experiments/zc-loopback-bench.rs` saw the bit on every notification at 4, 16
+and 64 KiB on Linux 6.12 and 7.3. Such a send pays for the pin, a
+notification CQE and a slab entry held until it, and for the kernel's copy.
+On a saturated worker, copying into a pool slot and sending with `SEND` moved
+2.7–5.2× the bytes per second at 4 and 16 KiB and 1.7–1.8× at 64 KiB, all
+measured with 64 KiB pool slots, `send_pool(256, 65536)`
+(`experiments/zc-loopback-ab.toml`, #842).
+
+A NIC connection can report copies too. On one rig (two Debian 13 guests,
+Linux 6.12, on two hosts over a bonded NIC, 16 KiB sends, no packet
+capture), a probe that submitted each send on the previous send's main CQE,
+before its notification arrived, as ringline does, saw about 70% of
+notifications report a copy (70.0–70.4% in each short run, 70.9% over a
+10 s run). When each send waited for the previous notification, 0 of
+704,684 did. ringline itself flagged all 16 connections observed in two
+reference runs, each after 8 to 43 zero-copy sends (257 on one)
+([RINGLINE-156](journal/2026-12-zc-nic-copied-cause.md)). On the same rig a
+packet capture on the sending host made the notifications of a probe with
+one blocking send in flight report copied for as long as it ran
+([RINGLINE-146](journal/2026-12-zc-capture-flagging.md)). No kernel
+mechanism for either was established. These figures are from that rig,
+kernel and size only; there, a connection that pipelined zero-copy sends
+fell back to copy sends early. The owner kept one report as the rule (RINGLINE-144);
+`zero_copy_copied_fallback(false)` keeps such a connection sending
+zero-copy. Whether the fallback costs throughput or CPU on a NIC is not
+established (RINGLINE-163).
+
+A submission that sent nothing also reports the bit: on Linux 6.12 a
+`SEND_ZC` with `MSG_DONTWAIT` on a full loopback socket completed with
+`-EAGAIN` and `F_MORE`, and its notification carried
+`IORING_NOTIF_USAGE_ZC_COPIED`, where without the report flag its `res` was 0
+(the `probe-eagain` mode of the same bench, run by
+`experiments/zc-copied-fallback-verify.toml`). Stream sends use `MSG_DONTWAIT`, so this happens on
+any path whenever the socket is full. The main CQE of such a submission, `res
+<= 0` with `F_MORE`, counts a notification owed in the slab entry
+(`note_unsent_notif`; `SendState::unsent_notifs` in `UringBackend`), and a
+copied report consumes one of those before it counts as a copy.
+
+The first notification that reports a copy not accounted for that way, on a
+connection whose generation matches, sets `ConnSendState::zc_copied` and counts the `ringline/pool`
+counter `send_zc_copied`. From then on, until the slot is reused,
+`guard_zc_threshold` gives that connection's guarded sends a threshold of
+`u32::MAX`: a send that fits one pool slot is gathered into it and sent as a
+plain `SEND`, and its guards drop at once. A send wider than a slot, or one
+that finds the pool empty, still goes out zero-copy, as below the threshold.
+Its TLS runs go out as copying `sendmsg`s, as a Unix-domain connection's do
+(`tls_zc_min`). The decision lasts for the rest of the connection.
+`ConfigBuilder::zero_copy_copied_fallback(false)` turns the fallback off:
+the report then sets `ConnSendState::zc_copied_reported`, which
+`send_zc_copied` counts once per connection, and not `zc_copied`, so guarded
+sends and TLS runs go on as on an unflagged connection. The
+notification's `res` is otherwise ignored, as before. On the portable driver
+(a `ringline_uring_backend` build), `UringBackend` posts the operation's
+`F_NOTIF` with `F_ZC_COPIED` when any of its notifications reported a copy,
+and `complete_send` sets the same flag.
+
 ### At worker shutdown
 
 `run_shutdown` releases each send waiting for room first, since nothing of it

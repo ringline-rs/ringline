@@ -3,3 +3,4 @@ docs/superpowers/
 .claude/
 analysis-workspace/
 experiments/*.local.toml
+__pycache__/

@@ -822,6 +822,20 @@ impl<'a> DriverCtx<'a> {
             .zero_copy_over_cap(conn.index, conn.generation, self.zero_copy_hold_cap)
     }
 
+    /// The `send_zc_threshold` a guarded send on `conn_index` is compared
+    /// with: `u32::MAX` once the kernel has copied one of the connection's
+    /// zero-copy sends (`ConnSendState::zc_copied`, #842), so that its
+    /// guarded sends are gathered into a pool slot whenever one can take
+    /// them.
+    #[cfg(uring_engine_only)]
+    pub(crate) fn guard_zc_threshold(&self, conn_index: u32) -> u32 {
+        if self.core.send_queues[conn_index as usize].zc_copied {
+            u32::MAX
+        } else {
+            self.send_zc_threshold
+        }
+    }
+
     /// The send-pool slots a batch of `parts` on a plaintext connection
     /// takes, or the refusal [`SendBuilder::submit`] would give it for its
     /// shape. Copy parts need one slot. A batch with guards whose parts
@@ -832,6 +846,7 @@ impl<'a> DriverCtx<'a> {
     #[cfg(uring_engine_only)]
     pub(crate) fn batch_plain_slots(
         &self,
+        conn_index: u32,
         parts: &[SendPart<'_>],
     ) -> io::Result<crate::driver_ops::BatchSlots> {
         use crate::buffer::send_slab::{MAX_GUARDS, MAX_IOVECS};
@@ -885,7 +900,7 @@ impl<'a> DriverCtx<'a> {
                 "total copy data exceeds send pool slot size",
             ));
         }
-        let threshold = u64::from(self.send_zc_threshold);
+        let threshold = u64::from(self.guard_zc_threshold(conn_index));
         Ok(crate::driver_ops::BatchSlots {
             required: usize::from(copy_len > 0),
             gathers: guards > 0
@@ -928,7 +943,7 @@ impl<'a> DriverCtx<'a> {
         if let Some(e) = self.core.send_queues[conn.index as usize].split_refusal(conn.generation) {
             return Err(e);
         }
-        let slots = self.batch_plain_slots(parts)?;
+        let slots = self.batch_plain_slots(conn.index, parts)?;
         let free = self.core.send_copy_pool.free_count();
         if free < slots.required {
             return Err(io::Error::other("send copy pool exhausted"));
@@ -1316,15 +1331,16 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
     /// elsewhere (never called when `batch_zero_copy` is false).
     fn batch_zero_copy_slots(
         &self,
+        conn_index: u32,
         parts: &[crate::handler::SendPart<'_>],
     ) -> io::Result<crate::driver_ops::BatchSlots> {
         #[cfg(uring_engine_only)]
         {
-            self.batch_plain_slots(parts)
+            self.batch_plain_slots(conn_index, parts)
         }
         #[cfg(not(uring_engine_only))]
         {
-            let _ = parts;
+            let _ = (conn_index, parts);
             Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "zero-copy sends are not supported on this backend",
@@ -2777,7 +2793,7 @@ impl<'b, 'a> SendBuilder<'b, 'a> {
         // Small guard sends: gather everything into one pool slot and submit as
         // a plain Send. Falls through to zero-copy when the pool is exhausted
         // or the gather doesn't fit a slot.
-        let threshold = self.ctx.send_zc_threshold;
+        let threshold = self.ctx.guard_zc_threshold(self.conn.index);
         if threshold > 0 && self.total_len < threshold && self.submit_small_gather()? {
             return Ok(());
         }
@@ -2788,11 +2804,19 @@ impl<'b, 'a> SendBuilder<'b, 'a> {
         self.submit_with_guards()
     }
 
+    /// Whether [`submit`](Self::submit) would take a send-pool slot: on a TLS
+    /// connection, for copy parts, or for a batch below the connection's
+    /// guard threshold (`guard_zc_threshold`) that fits one slot, which is
+    /// gathered into it. Any other batch of guards only takes a send slab
+    /// entry and no slot.
     fn takes_pool_slot(&self) -> bool {
         let tls = !self.ctx.core.tls_table.is_null()
             && unsafe { (*self.ctx.core.tls_table).has(self.conn.index) };
-        let threshold = self.ctx.send_zc_threshold;
-        tls || self.copy_count > 0 || (threshold > 0 && self.total_len < threshold)
+        let threshold = self.ctx.guard_zc_threshold(self.conn.index);
+        tls || self.copy_count > 0
+            || (threshold > 0
+                && self.total_len < threshold
+                && self.total_len <= self.ctx.core.send_copy_pool.slot_size())
     }
 
     fn submit_tls(mut self) -> io::Result<()> {

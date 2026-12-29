@@ -2279,8 +2279,11 @@ impl RecvHalf {
     /// source's decrypted plaintext lands there too. The forward takes the
     /// bytes the accumulator holds, up to what is left of `len`, and sends
     /// them on the sink through the sink's send queue under a guard: zero-copy
-    /// at or above `send_zc_threshold`, copied into a pool slot below it. While
-    /// the sink holds
+    /// at or above `send_zc_threshold`, copied into a pool slot below it. On a
+    /// sink whose zero-copy sends the kernel has reported copying (see
+    /// [`ConfigBuilder::send_zc_threshold`](crate::ConfigBuilder::send_zc_threshold)),
+    /// a chunk that fits one pool slot is treated as below the threshold.
+    /// While the sink holds
     /// [`zero_copy_hold_cap`](crate::ConfigBuilder::zero_copy_hold_cap) send
     /// slab entries and the slab is over half used, the chunk is copied into
     /// the send pool instead: the forward resolves `Other` when the pool has
@@ -2311,7 +2314,8 @@ impl RecvHalf {
     /// [`send_zc_threshold`](crate::ConfigBuilder::send_zc_threshold) bytes
     /// is detached from the source's accumulator and sent zero-copy under a
     /// guard, as on io_uring (on a Unix-domain sink, with a plain `sendmsg`);
-    /// a smaller chunk, or one for a sink at
+    /// a smaller chunk, or one for a sink whose zero-copy sends the kernel
+    /// reported copying, at
     /// [`zero_copy_hold_cap`](crate::ConfigBuilder::zero_copy_hold_cap) or
     /// with the send slab full, is copied into the queued send.
     /// The source stops reading once it holds the hold cap of entries awaiting
@@ -3116,12 +3120,20 @@ impl SendHalf {
     /// together total less than `send_zc_threshold` is gathered, guards
     /// included, into one pool slot and sent as a plain send when a slot is
     /// free and the gather fits it; otherwise, and at or above the
-    /// threshold, it goes out zero-copy through the send slab. `Other` when
+    /// threshold, it goes out zero-copy through the send slab. Once the
+    /// kernel has reported copying one of the connection's zero-copy sends,
+    /// every batch with guards counts as below the threshold (see
+    /// [`ConfigBuilder::send_zc_threshold`](crate::ConfigBuilder::send_zc_threshold)).
+    /// `Other` when
     /// the pool, or for a zero-copy batch the send slab, has no free entry, or
     /// when the connection holds
     /// [`zero_copy_hold_cap`](crate::ConfigBuilder::zero_copy_hold_cap)
     /// entries while the slab is over half used; `NotConnected` as for
-    /// [`send`](Self::send). Any batch, guard-only and zero-copy ones
+    /// [`send`](Self::send). A batch that takes a pool slot — copy parts,
+    /// TLS, or guards gathered below the threshold — is refused with `Other`
+    /// while a bounded send waits for send-pool slots on this connection;
+    /// guards alone at or above the threshold go out zero-copy ahead of that
+    /// wait. Any batch, guard-only and zero-copy ones
     /// included, is refused with `Other` while a bounded send on this
     /// connection is between two of its pieces (see "Large messages" on
     /// [`send_backpressured`](Self::send_backpressured)). A TLS batch is gathered,
@@ -3132,8 +3144,10 @@ impl SendHalf {
     }
 
     /// Whether a guarded send on this connection that would take a send slab
-    /// entry (at or above `send_zc_threshold`, or below it when no pool slot
-    /// can take the gather) would be refused now at
+    /// entry (at or above the connection's guard threshold —
+    /// `send_zc_threshold`, raised past every size once the kernel reported
+    /// copying one of the connection's zero-copy sends — or below it when no
+    /// pool slot can take the gather) would be refused now at
     /// [`zero_copy_hold_cap`](crate::ConfigBuilder::zero_copy_hold_cap): the
     /// connection holds that many send slab entries and the worker's slab is
     /// over half used. A caller that cannot get its parts back from a refusal
@@ -3526,7 +3540,9 @@ impl SendHalf {
     /// and, when the accumulator is detached, `Other` if the zero-copy send
     /// slab is full. On a plaintext connection on io_uring, or on mio in a
     /// `ringline_uring_backend` build, a forward that
-    /// detaches the accumulator, at or above `send_zc_threshold`, takes no
+    /// detaches the accumulator, at or above `send_zc_threshold` (or wider
+    /// than one pool slot, once the kernel has reported copying one of the
+    /// connection's zero-copy sends), takes no
     /// send-pool slot and is not refused while a bounded send waits, but is
     /// refused with `Other` while a bounded send on this connection is
     /// between two of its pieces (see "Large messages" on
@@ -4596,9 +4612,11 @@ pub type BatchAdmitted<'a> = Result<(usize, SendCompletion), BatchRefused<'a>>;
 ///   guards alone joins no FIFO and is submitted on its first poll, except
 ///   while a split send on the connection is between pieces (see
 ///   [`BackpressuredSend`]): then it waits in the FIFO behind the rest of
-///   the pieces, for no slot, or for one slot if it is shorter than
-///   `send_zc_threshold` and fits one slot, since it is then gathered into
-///   that slot once admitted.
+///   the pieces, for no slot, or for one slot if it counts below the
+///   connection's guard threshold (`send_zc_threshold`, or every size once
+///   the kernel reported copying one of the connection's zero-copy sends)
+///   and fits one slot, since it is then gathered into that slot once
+///   admitted.
 /// - On io_uring, a TLS batch is copied and encrypted, and waits for the
 ///   ciphertext bound of its total length, as `send_admitted` does.
 /// - On mio the batch is copied, and waits for its total length, as
@@ -4636,9 +4654,11 @@ pub type BatchAdmitted<'a> = Result<(usize, SendCompletion), BatchRefused<'a>>;
 /// so it can be sent before an earlier waiting send on the same connection.
 /// A split send between pieces is the exception: the batch waits behind its
 /// remaining pieces, so its bytes follow the whole message, on both backends.
-/// If it is shorter than `send_zc_threshold` and fits one slot, it is copied
-/// into a free pool slot when there is one, and otherwise sent zero-copy; one
-/// that waited behind a split send's pieces waited for that slot.
+/// If it counts below the connection's guard threshold (`send_zc_threshold`,
+/// or every size once the kernel reported copying one of the connection's
+/// zero-copy sends) and fits one slot, it is copied into a free pool slot
+/// when there is one, and otherwise sent zero-copy; one that waited behind a
+/// split send's pieces waited for that slot.
 ///
 /// # Cancellation
 ///
@@ -4780,7 +4800,7 @@ fn batch_slots(
 ) -> io::Result<crate::driver_ops::BatchSlots> {
     let ctx = driver.make_ctx();
     if ctx.batch_zero_copy(conn_index) {
-        return ctx.batch_zero_copy_slots(parts);
+        return ctx.batch_zero_copy_slots(conn_index, parts);
     }
     crate::handler::bounded_send_slots(
         ctx.core.send_copy_pool,

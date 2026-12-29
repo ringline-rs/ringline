@@ -1,0 +1,367 @@
+#![allow(clippy::manual_async_fn)]
+//! Does a packet capture make `IORING_SEND_ZC_REPORT_USAGE` report copies
+//! on a NIC connection, and so flag connections under the #842 fallback
+//! (RINGLINE-146)?
+//!
+//! Usage:
+//!   zc_capture_probe sink ADDR
+//!   zc_capture_probe send TARGET CONNS SECS SIZE WINDOW
+//!   zc_capture_probe raw TARGET SECS SIZE
+//!
+//! `sink`: accepts TCP connections on ADDR and reads and discards
+//! everything, one thread per connection, until killed.
+//!
+//! `send`: one ringline worker opens CONNS connections to TARGET and sends
+//! SIZE-byte guard sends (`send_parts().guard(..)`) on each for SECS
+//! seconds, at most WINDOW outstanding per connection. SIZE at or above the
+//! default `send_zc_threshold` (4096) goes out zero-copy unless the
+//! connection has been flagged. Each send records whether its guard was
+//! dropped by the time `submit` returned: a gathered copy drops it there, a
+//! zero-copy send holds it until its notification (the method of
+//! `ringline/tests/zc_copied_fallback.rs`). The main thread prints a TICK
+//! line every second with `ringline/pool` `send_zc_copied` (connections
+//! flagged, process-wide) and the bytes sent; at the end each connection
+//! prints a CONN line with its zero-copy and gathered send counts and when
+//! its first gathered send happened.
+//!
+//! `raw`: no ringline. One blocking TCP connection to TARGET; SIZE-byte
+//! `SEND_ZC` with `IORING_SEND_ZC_REPORT_USAGE`, one at a time, each waited
+//! for until its notification. Prints a RAW line every second with the
+//! notifications seen and how many reported `IORING_NOTIF_USAGE_ZC_COPIED`
+//! (notifications of submissions that sent 0 bytes are not counted).
+use std::collections::VecDeque;
+use std::future::Future;
+use std::io::Read;
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use metriken::CounterGroupMetric;
+use ringline::{
+    AsyncEventHandler, ConfigBuilder, Connection, GuardBox, RegionId, RinglineBuilder, SendGuard,
+};
+
+struct Args {
+    target: SocketAddr,
+    conns: usize,
+    secs: u64,
+    window: usize,
+    payload: Arc<Vec<u8>>,
+}
+
+static ARGS: OnceLock<Args> = OnceLock::new();
+static START: OnceLock<Instant> = OnceLock::new();
+static BYTES: AtomicU64 = AtomicU64::new(0);
+static GATHERED: AtomicU64 = AtomicU64::new(0);
+static ZEROCOPY: AtomicU64 = AtomicU64::new(0);
+static DONE: AtomicUsize = AtomicUsize::new(0);
+static CONN_LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+struct FlagGuard {
+    bytes: Arc<Vec<u8>>,
+    dropped: Arc<AtomicBool>,
+}
+
+impl SendGuard for FlagGuard {
+    fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+    fn region(&self) -> RegionId {
+        RegionId::UNREGISTERED
+    }
+}
+
+impl Drop for FlagGuard {
+    fn drop(&mut self) {
+        self.dropped.store(true, Ordering::Release);
+    }
+}
+
+fn copied_counter() -> u64 {
+    ringline::metrics::POOL
+        .counter_value(ringline::metrics::pool::SEND_ZC_COPIED)
+        .unwrap_or(0)
+}
+
+fn enomem_counter() -> u64 {
+    ringline::metrics::POOL
+        .counter_value(ringline::metrics::pool::SEND_ZC_ENOMEM)
+        .unwrap_or(0)
+}
+
+fn ms() -> u128 {
+    START.get().unwrap().elapsed().as_millis()
+}
+
+async fn drive(idx: usize, mut conn: Connection) -> Result<String, String> {
+    let a = ARGS.get().unwrap();
+    let deadline = *START.get().unwrap() + Duration::from_secs(a.secs);
+    let mut inflight = VecDeque::new();
+    let (mut zc, mut gathered, mut refused) = (0u64, 0u64, 0u64);
+    let mut first_gathered_ms: Option<u128> = None;
+    let mut last_zc_ms: Option<u128> = None;
+    while Instant::now() < deadline {
+        if inflight.len() < a.window {
+            let dropped = Arc::new(AtomicBool::new(false));
+            let g = GuardBox::new(FlagGuard {
+                bytes: a.payload.clone(),
+                dropped: dropped.clone(),
+            });
+            match conn.send_parts().build(|b| b.guard(g).submit()) {
+                Ok(c) => {
+                    if dropped.load(Ordering::Acquire) {
+                        gathered += 1;
+                        GATHERED.fetch_add(1, Ordering::Relaxed);
+                        first_gathered_ms.get_or_insert_with(ms);
+                    } else {
+                        zc += 1;
+                        ZEROCOPY.fetch_add(1, Ordering::Relaxed);
+                        last_zc_ms = Some(ms());
+                    }
+                    inflight.push_back(c);
+                    continue;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Other => refused += 1,
+                Err(e) => return Err(format!("conn {idx} submit: {e}")),
+            }
+        }
+        match inflight.pop_front() {
+            Some(c) => match c.await {
+                Ok(n) => {
+                    BYTES.fetch_add(n as u64, Ordering::Relaxed);
+                }
+                Err(e) => return Err(format!("conn {idx} send: {e}")),
+            },
+            None => ringline::sleep(Duration::from_micros(50)).await,
+        }
+    }
+    while let Some(c) = inflight.pop_front() {
+        let n = c.await.map_err(|e| format!("conn {idx} send: {e}"))?;
+        BYTES.fetch_add(n as u64, Ordering::Relaxed);
+    }
+    let fg = first_gathered_ms.map_or("none".to_string(), |v| v.to_string());
+    let lz = last_zc_ms.map_or("none".to_string(), |v| v.to_string());
+    Ok(format!(
+        "CONN idx={idx} zc_sends={zc} gathered_sends={gathered} first_gathered_ms={fg} last_zc_ms={lz} refused={refused}"
+    ))
+}
+
+struct Sender;
+
+impl AsyncEventHandler for Sender {
+    fn on_accept(&self, _conn: Connection) -> impl Future<Output = ()> + 'static {
+        async {}
+    }
+
+    fn on_start(&self) -> Option<Pin<Box<dyn Future<Output = ()> + 'static>>> {
+        Some(Box::pin(async move {
+            let a = ARGS.get().unwrap();
+            for idx in 0..a.conns {
+                let target = a.target;
+                ringline::spawn(async move {
+                    let line = match ringline::connect(target).await {
+                        Ok(conn) => match drive(idx, conn).await {
+                            Ok(l) => l,
+                            Err(e) => format!("CONN idx={idx} ERROR {e}"),
+                        },
+                        Err(e) => format!("CONN idx={idx} ERROR connect: {e}"),
+                    };
+                    CONN_LINES.lock().unwrap().push(line);
+                    if DONE.fetch_add(1, Ordering::AcqRel) + 1 == ARGS.get().unwrap().conns {
+                        ringline::request_shutdown().ok();
+                    }
+                })
+                .expect("spawn");
+            }
+        }))
+    }
+
+    fn create_for_worker(_id: usize) -> Self {
+        Sender
+    }
+}
+
+fn send(target: SocketAddr, conns: usize, secs: u64, size: usize, window: usize) {
+    ARGS.set(Args {
+        target,
+        conns,
+        secs,
+        window,
+        payload: Arc::new((0..size).map(|i| (i % 251) as u8).collect()),
+    })
+    .ok()
+    .unwrap();
+    START.set(Instant::now()).unwrap();
+    let config = ConfigBuilder::new()
+        .workers(1)
+        .pin_to_core(false)
+        .build()
+        .expect("config");
+    let (rt, handles) = RinglineBuilder::new(config)
+        .launch::<Sender>()
+        .expect("launch");
+    println!(
+        "START epoch_ms={} conns={conns} secs={secs} size={size} window={window} target={target}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis()
+    );
+    let ticker = std::thread::spawn(move || {
+        let t0 = *START.get().unwrap();
+        let mut n = 1u64;
+        while DONE.load(Ordering::Acquire) < conns {
+            let next = t0 + Duration::from_secs(n);
+            let now = Instant::now();
+            if next > now {
+                std::thread::sleep(next - now);
+            }
+            println!(
+                "TICK t={n} send_zc_copied={} send_zc_enomem={} zc_sends={} gathered_sends={} bytes={}",
+                copied_counter(),
+                enomem_counter(),
+                ZEROCOPY.load(Ordering::Relaxed),
+                GATHERED.load(Ordering::Relaxed),
+                BYTES.load(Ordering::Relaxed)
+            );
+            n += 1;
+        }
+    });
+    let mut failed = false;
+    for h in handles {
+        if let Err(e) = h
+            .join()
+            .map_err(|_| "panic".to_string())
+            .and_then(|r| r.map_err(|e| e.to_string()))
+        {
+            eprintln!("worker: {e}");
+            failed = true;
+        }
+    }
+    drop(rt);
+    let _ = ticker.join();
+    let lines = CONN_LINES.lock().unwrap();
+    for l in lines.iter() {
+        println!("{l}");
+        failed |= l.contains("ERROR");
+    }
+    failed |= lines.len() != conns;
+    println!(
+        "SUMMARY send_zc_copied={} send_zc_enomem={} zc_sends={} gathered_sends={} bytes={} conns_reported={}",
+        copied_counter(),
+        enomem_counter(),
+        ZEROCOPY.load(Ordering::Relaxed),
+        GATHERED.load(Ordering::Relaxed),
+        BYTES.load(Ordering::Relaxed),
+        lines.len()
+    );
+    if failed {
+        std::process::exit(1);
+    }
+}
+
+fn sink(addr: SocketAddr) {
+    let l = TcpListener::bind(addr).expect("bind");
+    println!("SINK listening {}", l.local_addr().unwrap());
+    for s in l.incoming() {
+        let Ok(mut s) = s else { continue };
+        std::thread::spawn(move || {
+            let mut buf = vec![0u8; 1 << 18];
+            while let Ok(n) = s.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+            }
+        });
+    }
+}
+
+/// `IORING_SEND_ZC_REPORT_USAGE` and `IORING_NOTIF_USAGE_ZC_COPIED`.
+const REPORT_USAGE: u16 = 1 << 3;
+const ZC_COPIED: u32 = 1 << 31;
+
+fn raw(target: SocketAddr, secs: u64, size: usize) {
+    use io_uring::{IoUring, opcode, types};
+    use std::os::fd::AsRawFd;
+    let c = TcpStream::connect(target).expect("connect");
+    let buf: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+    let mut ring = IoUring::new(8).unwrap();
+    let start = Instant::now();
+    println!(
+        "START epoch_ms={} raw secs={secs} size={size} target={target}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis()
+    );
+    let (mut notifs, mut copied, mut zero_sends, mut bytes, mut enomem) =
+        (0u64, 0u64, 0u64, 0u64, 0u64);
+    let mut next_tick = 1u64;
+    while start.elapsed() < Duration::from_secs(secs) {
+        let sqe = opcode::SendZc::new(types::Fd(c.as_raw_fd()), buf.as_ptr(), size as u32)
+            .zc_flags(REPORT_USAGE)
+            .build()
+            .user_data(1);
+        unsafe { ring.submission().push(&sqe).unwrap() };
+        let (mut res, mut got_notif, mut need_notif) = (None::<i32>, false, true);
+        while res.is_none() || (need_notif && !got_notif) {
+            ring.submit_and_wait(1).unwrap();
+            for cqe in ring.completion() {
+                if io_uring::cqueue::notif(cqe.flags()) {
+                    got_notif = true;
+                    if res.unwrap_or(0) > 0 {
+                        notifs += 1;
+                        if (cqe.result() as u32) & ZC_COPIED != 0 {
+                            copied += 1;
+                        }
+                    }
+                } else {
+                    res = Some(cqe.result());
+                    need_notif = io_uring::cqueue::more(cqe.flags());
+                }
+            }
+        }
+        match res.unwrap() {
+            n if n > 0 => bytes += n as u64,
+            0 => zero_sends += 1,
+            e if e == -libc::ENOMEM => {
+                enomem += 1;
+                if enomem > 1000 {
+                    panic!("send_zc: ENOMEM 1000 times");
+                }
+            }
+            e => panic!("send_zc: {}", std::io::Error::from_raw_os_error(-e)),
+        }
+        if start.elapsed() >= Duration::from_secs(next_tick) {
+            println!(
+                "RAW t={next_tick} notifs={notifs} copied={copied} zero_sends={zero_sends} enomem={enomem} bytes={bytes}"
+            );
+            next_tick += 1;
+        }
+    }
+    println!(
+        "RAWSUMMARY notifs={notifs} copied={copied} zero_sends={zero_sends} enomem={enomem} bytes={bytes}"
+    );
+}
+
+fn main() {
+    let a: Vec<String> = std::env::args().collect();
+    match a[1].as_str() {
+        "sink" => sink(a[2].parse().unwrap()),
+        "send" => send(
+            a[2].parse().unwrap(),
+            a[3].parse().unwrap(),
+            a[4].parse().unwrap(),
+            a[5].parse().unwrap(),
+            a[6].parse().unwrap(),
+        ),
+        "raw" => raw(
+            a[2].parse().unwrap(),
+            a[3].parse().unwrap(),
+            a[4].parse().unwrap(),
+        ),
+        m => panic!("unknown command {m}"),
+    }
+}

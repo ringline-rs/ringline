@@ -538,6 +538,7 @@ jobs:
   integration-nginx:
     name: Integration (nginx)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -555,6 +556,7 @@ jobs:
   integration-nginx-mio:
     name: Integration (nginx, mio)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -565,54 +567,45 @@ jobs:
       - if: failure()
         run: docker logs ringline-nginx
 
-  # Images come from ECR Public's copies of the Docker official images, here and
-  # in .github/nginx/run.sh. Docker Hub's token endpoint can refuse pulls from
-  # GitHub-hosted runners with 429 or an authentication error. ECR Public also
-  # limits unauthenticated pulls.
+  # Redis and Memcached start from a step, .github/containers/services.sh, not
+  # from `services:`: Actions pulls service containers before the first step,
+  # from one registry, and fails the job when that pull fails. No anonymous
+  # registry is reliable from GitHub-hosted runners (Docker Hub's token
+  # endpoint has refused pulls with 429, ECR Public with "Data limit
+  # exceeded"), so services.sh and .github/nginx/run.sh pull each Docker
+  # official image from the first of ECR Public, mirror.gcr.io and Docker Hub
+  # that serves it (.github/containers/pull.sh), print which one did, and fail
+  # naming every registry tried when none does. No credentials are used.
   integration-services:
     name: Integration (Redis + Memcache)
     runs-on: ubuntu-latest
-    services:
-      redis:
-        image: public.ecr.aws/docker/library/redis:7
-        ports:
-          - 6379:6379
-        options: >-
-          --health-cmd "redis-cli ping"
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-      memcached:
-        image: public.ecr.aws/docker/library/memcached:1.6
-        ports:
-          - 11211:11211
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Start Redis and Memcached
+        run: .github/containers/services.sh
       - run: cargo test --locked -p ringline-redis --test integration -- --ignored --nocapture
       - run: cargo test --locked -p ringline-memcache --test integration -- --ignored --nocapture
+      - if: failure()
+        run: |
+          docker logs ringline-redis || true
+          docker logs ringline-memcached || true
 
   integration-services-mio:
     name: Integration (Redis + Memcache, mio)
     runs-on: ubuntu-latest
-    services:
-      redis:
-        image: public.ecr.aws/docker/library/redis:7
-        ports:
-          - 6379:6379
-        options: >-
-          --health-cmd "redis-cli ping"
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-      memcached:
-        image: public.ecr.aws/docker/library/memcached:1.6
-        ports:
-          - 11211:11211
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Start Redis and Memcached
+        run: .github/containers/services.sh
       - run: cargo test --locked -p ringline-redis --test integration --features ringline-redis/force-mio -- --ignored --nocapture
       - run: cargo test --locked -p ringline-memcache --test integration --features ringline-memcache/force-mio -- --ignored --nocapture
+      - if: failure()
+        run: |
+          docker logs ringline-redis || true
+          docker logs ringline-memcached || true

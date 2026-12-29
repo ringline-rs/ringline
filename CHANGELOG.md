@@ -25,6 +25,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- `ConfigBuilder::zero_copy_copied_fallback(bool)` (default `true`) turns
+  off the fallback to copy sends on a connection whose zero-copy send the
+  kernel reported copying (#842). With `false`, such a report changes
+  nothing: guarded sends at or above `send_zc_threshold` keep going out
+  zero-copy, `send_zc_threshold(0)` sends every guard zero-copy, and TLS
+  runs keep following `tls_send_zc_threshold`. `ringline/pool`
+  `send_zc_copied` counts the connections that reported a copy either way.
+  `false` keeps zero-copy on a connection the kernel has reported, which
+  can be a NIC connection as well as a loopback one, and is for measuring
+  zero-copy where the kernel copies.
+  Applies on io_uring and in a `ringline_uring_backend` build. ringline-bench's
+  `bench-server` sets it with `--zc-copied-fallback on|off|auto`; `auto`, the
+  default, is `false` with `--protocol segcache` and for the echo server with
+  `--tls-send-zc-threshold` above 0, and `true` otherwise.
+
+- bench-server `--zc-copied-fallback on|off|auto` chooses
+  `ConfigBuilder::zero_copy_copied_fallback` for the ringline echo, segcache
+  and proxy arms. `on` and `off` force it; `auto` (the default) turns it off
+  with `--protocol segcache`, or for the echo server with
+  `--tls-send-zc-threshold` above 0, and leaves it on otherwise, the proxy
+  included. Each arm's ready line names the value it runs with.
+
+- bench-server's `--echo-mode copy` and `--echo-mode forward` handlers
+  resend a reply that `send` or `forward_recv_buf` refused for capacity (a
+  full send pool or send slab, or a reply larger than the whole pool) with
+  `send_admitted`, which waits for capacity, instead of dropping it and
+  leaving a closed-loop client waiting forever (RINGLINE-149). At shutdown
+  they print `echo_refused`, the replies refused and resent, and
+  `echo_send_failed`, the sends that failed for any other reason (usually
+  that the peer had gone) plus resends that failed. A run with a nonzero
+  `echo_refused` did not send every reply with the call its mode names.
+  `--send-slab-slots N` (default 512) sets `ConfigBuilder::send_slab_slots`
+  for the echo server; the mio backend ignores it outside a
+  `ringline_uring_backend` build.
+
 - `ConfigBuilder::loop_diag(true)` logs on mio (the portable driver,
   including the `ringline_uring_backend` build) as well as on io_uring: each
   worker logs a `[ringline diag]` line with `iters`, `dead`,
@@ -921,6 +956,65 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Performance
 
+- On io_uring, connects with a timeout waiting to be pushed again (a full
+  Unix listener backlog, or a push the ring refused) no longer cost the
+  worker time in proportion to their number. Each `EAGAIN`, each wait and
+  each loop iteration used to scan all of them: with 4,096 such connects on
+  one worker, a round of their `EAGAIN` completions took about 2–3 ms of
+  CPU, and with 16,384 more than the 10 ms between retries. A connect whose
+  `ConnectFuture` is dropped while it waits for its next push now closes
+  when that push is due, at most 10 ms later, instead of on the next loop
+  iteration; one dropped after a retry was submitted closes when the
+  connect completes or times out, as a connect that needed no retry does.
+- `Runtime::register_region` with `ConfigBuilder::fixed_buffer_sends` on
+  (the default) no longer reads all of `/proc/self/smaps` for every region.
+  The kernel builds that file by walking the page tables of every mapping
+  (about 13.5 ms per GiB mapped), so registering one large mapping in pieces
+  took time quadratic in its size: 31.5 s for 50 GiB in 1 GiB regions, against
+  0.91 s with the setting off. The read is now kept, and a region is decided
+  from it when each mapping that holds the region already holds a region
+  registered since the last `unregister_region` and `/proc/self/maps` shows
+  the mapping unchanged, the kernel shows each such mapping with the same
+  `MADV_NOHUGEPAGE` advice as the read did (`madvise(MADV_COLLAPSE)` over one
+  page, which collapses nothing), and a `PAGEMAP_SCAN` (about 1 ms per GiB)
+  agrees with the read: no huge page in the region's part of a mapping the
+  read showed without any, or still one in a mapping it showed with some. A
+  region is
+  decided from the kept read as in base pages only if that scan finds no
+  huge page; huge pages put since the read into another part of its mapping
+  are not checked. smaps is read again after `MADV_HUGEPAGE` or
+  `MADV_NOHUGEPAGE` over the whole of a mapping part of which is
+  registered, and where a check cannot be
+  made (a kernel without `MADV_COLLAPSE` or `PAGEMAP_SCAN`,
+  `PR_SET_THP_DISABLE`, a mapping holding no whole PMD-aligned block). Each
+  runtime keeps its own read. A layout that registers many separate mappings
+  still reads smaps in full for each mapping's first
+  region. The fixed-buffer send probe reads smaps once instead of twice.
+
+- io_uring (and the portable driver in a `ringline_uring_backend` build):
+  every zero-copy send asks the kernel to report whether it sent from the
+  send's pages (`IORING_SEND_ZC_REPORT_USAGE`). On loopback the kernel copies
+  the data, and the send still pins pages and costs a notification. Once a
+  send on a connection that sent bytes gets a notification reporting a copy
+  (`IORING_NOTIF_USAGE_ZC_COPIED`), that connection's guarded sends that fit
+  one send-pool slot are copied into a slot as if they were below
+  `send_zc_threshold`, whatever the threshold, for the rest of the
+  connection. A send wider than a slot, or one that finds the pool empty,
+  still goes out zero-copy. The connection's TLS ciphertext runs go out as
+  copying `sendmsg`s. A submission that sent nothing (`-EAGAIN`) also reports
+  a copy, and is not counted. The new `ringline/pool` counter
+  `send_zc_copied` counts connections that fell back;
+  `ConfigBuilder::zero_copy_copied_fallback(false)` turns the fallback off
+  (see Added). On loopback, one worker
+  sending guard sends with 16 in flight sent 5.1–5.2× the bytes per second
+  at 4 KiB, 2.7× at 16 KiB and 1.7–1.8× at 64 KiB, all with
+  `send_pool(256, 65536)` (at the default 16448-byte slot a 64 KiB send
+  does not fit and stays zero-copy). The
+  worker was saturated in both arms (6 interleaved rounds on each of Linux
+  6.12 and 7.3; the two zero-copy arms of a round differed by at most 6.4%;
+  `experiments/zc-loopback-ab.toml`, #842). That comparison did not cover
+  sends across a NIC.
+
 - On Linux, a TCP listener the runtime creates (`bind`, `bind_tls`, and
   merged accept mode's sockets) has `TCP_NODELAY` set once, before
   `listen(2)`, when `ConfigBuilder::tcp_nodelay` is on (the default), and
@@ -1007,6 +1101,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   atomic refcount operations per GET reply. No mio run has measured it.
 
 ### Changed
+
+- bench-server `--registered-region` now leaves the copied-report fallback
+  on by default (`--zc-copied-fallback auto`), as the library does; it used
+  to turn it off. Over loopback, where the kernel reports copying every
+  zero-copy send, region-mode echo throughput is therefore not comparable
+  with earlier runs: it now measures the fallback's copy sends. The
+  RINGLINE-148 A/B of region-mode loopback echo measured the fallback at
+  +28.9% ops/s at 16 KiB messages and +7.6% at 64 KiB. Pass
+  `--zc-copied-fallback off` to measure the zero-copy path as before.
 
 - On x86_64 Hermit with the `ringkern` feature, `ConfigBuilder::pin_to_core`
   moves each worker to its core with Ringkern's `sys_sched_setaffinity`.
@@ -2437,6 +2540,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   and on TLS or mio it sent nothing.
 
 ### Fixed
+
+- bench-client's closed-loop `ops/s`, `total_ops` and latency samples now
+  count exactly the operations that complete in the measured window
+  (RINGLINE-158). Each connection task added its count to the total in
+  multiples of 256 and the rest only when it returned, so up to 255
+  operations per connection were wrong: warmup operations were counted as
+  measured ones, and a task still waiting for a response when the run
+  stopped added nothing of its rest. Warmup operations' latency samples were
+  in the histogram too. The error grows with the connection count and
+  shrinks with the operations each connection completes: over loopback,
+  1,000 connections at 22 to 30 operations each in a 5 s window were
+  reported 54% high to 74% low, and 10,000 connections at 22 to 24 each
+  69% to 83% low. A figure from a closed-loop run before this fix is off by
+  up to `255 x connections` operations over its window. The open loop's
+  samples also stop at the end of the window, and a task still waiting
+  then keeps its samples.
 
 - A plaintext connection holding received bytes its task had not read was
   closed, and its task dropped with those bytes unread, when the runtime saw

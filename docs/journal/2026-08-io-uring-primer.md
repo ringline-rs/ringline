@@ -80,6 +80,15 @@ versus Mio's 355%. Four workers at 512 connections delivered 645k/s versus
 and 4 workers. One-worker/512-client io_uring had much worse p99 despite higher
 throughput, so the evidence is not uniformly favorable.
 
+> RINGLINE-158: the Tokio load generator here is the tokio client then in
+> `ringline-bench/src/client.rs`, which counted the same way as the ringline
+> one: closed-loop `bench-client` counts, which until 0.7.0-alpha.340 could
+> be off by up to 255 operations per connection over the measured window, in
+> either direction (warmup operations counted, and a connection still
+> waiting at the end losing its last ones). At 512 connections and 5 s that
+> is 255 × 512 / (539,000 × 5) = 4.8% (4.0% at 645k); at 64 connections and
+> 0.5M/s, 0.65%. Not rerun.
+
 Source inspection corrected one measurement assumption: Ringline metrics count
 CQEs, failures, bytes, pool pressure, and connection lifecycle, but not
 `io_uring_enter` or Mio syscalls. A traced diagnostic was discarded because

@@ -55,9 +55,12 @@ mod ringline_client {
         /// Mirrors `Config::conn_chunk_size` on the server side.
         pub conn_chunk_size: usize,
         pub stop: Arc<AtomicBool>,
-        /// Set true once warmup ends; open-loop latency/ops are only recorded
-        /// while this is true.
+        /// True for the measured window only: set when warmup ends, cleared
+        /// when the window ends. An operation, and its latency sample, is
+        /// recorded only when it completes while this is true.
         pub measure: Arc<AtomicBool>,
+        /// Operations completed in the measured window, added by each
+        /// connection task's [`Tally`] when the task ends.
         pub ops: Arc<AtomicU64>,
         pub histograms: Arc<Mutex<Vec<Vec<u64>>>>,
         /// `Some` => open-loop (rate-controlled); `None` => closed-loop.
@@ -148,6 +151,54 @@ mod ringline_client {
 
     static GLOBAL_STATE: Mutex<Option<Arc<ClientState>>> = Mutex::new(None);
 
+    /// One connection task's operations and latency samples from the
+    /// measured window, kept in the task so that the hot path writes no
+    /// shared memory, and added to the shared state when it is dropped.
+    /// It is dropped when the task returns, and also when the runtime drops
+    /// the task at worker exit (`Runtime::shutdown`), so a task still waiting
+    /// for a response when the run ends loses nothing it recorded
+    /// (RINGLINE-158).
+    struct Tally {
+        state: Arc<ClientState>,
+        ops: u64,
+        samples: Vec<u64>,
+        /// Open loop only: service time and offer lag, per sample.
+        svc: Vec<u64>,
+        lag: Vec<u64>,
+    }
+
+    impl Tally {
+        fn new(state: &Arc<ClientState>) -> Self {
+            let open = state.open.is_some();
+            let cap = |on: bool| if on { 1_000_000 } else { 0 };
+            Tally {
+                state: state.clone(),
+                ops: 0,
+                samples: Vec::with_capacity(1_000_000),
+                svc: Vec::with_capacity(cap(open)),
+                lag: Vec::with_capacity(cap(open)),
+            }
+        }
+    }
+
+    impl Drop for Tally {
+        fn drop(&mut self) {
+            self.state.ops.fetch_add(self.ops, Ordering::Relaxed);
+            // A poisoned lock means another task panicked; drop the samples
+            // rather than panic inside a `Drop`.
+            let push = |m: &Mutex<Vec<Vec<u64>>>, v: &mut Vec<u64>| {
+                if let Ok(mut all) = m.lock() {
+                    all.push(std::mem::take(v));
+                }
+            };
+            push(&self.state.histograms, &mut self.samples);
+            if self.state.open.is_some() {
+                push(&self.state.svc, &mut self.svc);
+                push(&self.state.lag, &mut self.lag);
+            }
+        }
+    }
+
     /// Connect to the target, with TLS when `state.tls` is set.
     async fn connect_to(state: &ClientState) -> std::io::Result<Connection> {
         let f = connect(state.target);
@@ -225,8 +276,7 @@ mod ringline_client {
         // Reading an outbound connection goes through its read half.
         let (mut conn_tx, mut conn_rx) = conn.split();
 
-        let mut local_ops: u64 = 0;
-        let mut samples: Vec<u64> = Vec::with_capacity(1_000_000);
+        let mut tally = Tally::new(&state);
 
         // Pipeline depth: `depth` requests go out in one send, then their
         // responses are matched in order. At depth 1 this is byte-identical to
@@ -258,37 +308,24 @@ mod ringline_client {
                     })
                     .await;
                 if consumed == 0 {
-                    state
-                        .histograms
-                        .lock()
-                        .unwrap()
-                        .push(std::mem::take(&mut samples));
-                    state.ops.fetch_add(local_ops, Ordering::Relaxed);
-                    return;
+                    return; // EOF; `tally` hands over what it recorded
                 }
                 got += consumed;
                 while recorded < depth && (recorded + 1) * msg_size <= got {
-                    samples.push(t0.elapsed().as_nanos() as u64);
+                    // Counted, with its sample, only if it completed in the
+                    // measured window.
+                    if state.measure.load(Ordering::Relaxed) {
+                        tally.samples.push(t0.elapsed().as_nanos() as u64);
+                        tally.ops += 1;
+                    }
                     recorded += 1;
                 }
             }
 
-            // Every response was recorded above as it completed; `depth`
+            // Every response was seen above as it completed; `depth`
             // operations finished in this pass, not one.
             debug_assert_eq!(recorded, depth);
-            local_ops += depth as u64;
-            if local_ops >= 256 {
-                state.ops.fetch_add(local_ops & !0xFF, Ordering::Relaxed);
-                local_ops &= 0xFF;
-            }
         }
-
-        state.ops.fetch_add(local_ops, Ordering::Relaxed);
-        state
-            .histograms
-            .lock()
-            .unwrap()
-            .push(std::mem::take(&mut samples));
     }
 
     /// Open-loop ringline client. The connecting task is the *reader* (recv
@@ -321,10 +358,7 @@ mod ringline_client {
         let start = Instant::now();
         let mut sent: u64 = 0;
         let mut fifo: VecDeque<(Instant, Instant)> = VecDeque::new();
-        let mut samples: Vec<u64> = Vec::with_capacity(1_000_000);
-        let mut svc: Vec<u64> = Vec::with_capacity(1_000_000);
-        let mut lag: Vec<u64> = Vec::with_capacity(1_000_000);
-        let mut local_ops: u64 = 0;
+        let mut tally = Tally::new(&state);
         // Bytes received toward the next not-yet-complete response, carried
         // across recv wakes (responses are a fixed msg_size byte stream).
         let mut partial: usize = 0;
@@ -399,20 +433,19 @@ mod ringline_client {
                     && measuring
                 {
                     let now = Instant::now();
-                    samples.push(now.saturating_duration_since(sched).as_nanos() as u64);
-                    svc.push(now.saturating_duration_since(sent_at).as_nanos() as u64);
-                    lag.push(sent_at.saturating_duration_since(sched).as_nanos() as u64);
-                    local_ops += 1;
-                    if local_ops & 0xFF == 0 {
-                        state.ops.fetch_add(256, Ordering::Relaxed);
-                    }
+                    tally
+                        .samples
+                        .push(now.saturating_duration_since(sched).as_nanos() as u64);
+                    tally
+                        .svc
+                        .push(now.saturating_duration_since(sent_at).as_nanos() as u64);
+                    tally
+                        .lag
+                        .push(sent_at.saturating_duration_since(sched).as_nanos() as u64);
+                    tally.ops += 1;
                 }
             }
         }
-        state.ops.fetch_add(local_ops & 0xFF, Ordering::Relaxed);
-        state.histograms.lock().unwrap().push(samples);
-        state.svc.lock().unwrap().push(svc);
-        state.lag.lock().unwrap().push(lag);
     }
 
     pub struct RinglineClientRuntime {
@@ -650,19 +683,20 @@ fn run_bench_ringline(
         }
     };
 
+    // The measured window is the time `measure` is true. Each task counts
+    // what completes in it and hands the counts over when it ends; stopping
+    // the runtime drops every task still waiting, so the counts are complete
+    // once `stop` has joined the workers.
     std::thread::sleep(warmup);
-    ops.store(0, Ordering::Relaxed);
     measure.store(true, Ordering::Relaxed);
 
     let cpu_before = process_cpu_time_ns();
     let start = Instant::now();
     std::thread::sleep(duration);
+    measure.store(false, Ordering::Relaxed);
     let elapsed = start.elapsed();
     let cpu_after = process_cpu_time_ns();
     stop.store(true, Ordering::Relaxed);
-
-    // Give tasks a moment to finish and push their histograms.
-    std::thread::sleep(Duration::from_millis(200));
     client_rt.stop();
 
     let mut merged = LatencyHistogram::new();
@@ -684,13 +718,9 @@ fn run_bench_ringline(
         summarize_decomp("offer_lag send-sched", &lag.lock().unwrap());
     }
 
-    // For open-loop, achieved throughput = measured responses; derive it from
-    // the sample count so it stays consistent with the latency histogram.
-    let total_ops = if open.is_some() {
-        merged.samples().len() as u64
-    } else {
-        ops.load(Ordering::Relaxed)
-    };
+    // One latency sample per measured operation, in both modes.
+    let total_ops = ops.load(Ordering::Relaxed);
+    debug_assert_eq!(total_ops, merged.samples().len() as u64);
     let ops_per_sec = total_ops as f64 / elapsed.as_secs_f64();
 
     BenchResult {

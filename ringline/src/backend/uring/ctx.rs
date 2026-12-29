@@ -43,7 +43,7 @@ pub(crate) struct DriverCtx<'a> {
         &'a mut crate::backend::uring::connect_deadlines::ConnectDeadlines,
     /// The worker's connects to push again (`Driver::connect_retries`).
     #[cfg(has_io_uring)]
-    pub(crate) connect_retries: &'a mut Vec<crate::backend::uring::driver::ConnectRetry>,
+    pub(crate) connect_retries: &'a mut crate::backend::uring::driver::ConnectRetries,
     /// Connection indices with armed `close_notify_deadline`s. See the
     /// matching field on `backend::uring::driver::Driver` — the event
     /// loop's deadline check iterates this instead of all send queues
@@ -96,6 +96,18 @@ impl<'a> DriverCtx<'a> {
     /// `sendmsg`s (#829).
     pub(crate) fn conn_is_unix(&self, conn_index: u32) -> bool {
         crate::backend::uring::driver::conn_is_unix(self.core.connections.get(conn_index))
+    }
+
+    /// The `send_zc_threshold` a guarded send on `conn_index` is compared
+    /// with: `u32::MAX` once the kernel has copied one of the connection's
+    /// zero-copy sends (`ConnSendState::zc_copied`, #842), so that its guarded
+    /// sends are gathered into a pool slot whenever one can take them.
+    pub(crate) fn guard_zc_threshold(&self, conn_index: u32) -> u32 {
+        if self.core.send_queues[conn_index as usize].zc_copied {
+            u32::MAX
+        } else {
+            self.send_zc_threshold
+        }
     }
 
     /// Encrypt a TLS send into pool-backed sends, taking the slots its
@@ -312,7 +324,7 @@ impl<'a> DriverCtx<'a> {
         let zc_min = crate::backend::uring::driver::tls_zc_min(
             self.tls_send_zc_threshold,
             is_tls,
-            self.conn_is_unix(conn_index),
+            self.conn_is_unix(conn_index) || self.core.send_queues[ci].zc_copied,
             || {
                 self.send_slab
                     .zero_copy_over_cap(conn_index, generation, self.zero_copy_hold_cap)
@@ -365,7 +377,11 @@ impl<'a> DriverCtx<'a> {
     /// so it takes one slot then even when it has only guards. Reads the
     /// parts and consumes nothing, so a refusal can return every part.
     #[cfg(has_io_uring)]
-    pub(crate) fn batch_plain_slots(&self, parts: &[SendPart<'_>]) -> io::Result<BatchSlots> {
+    pub(crate) fn batch_plain_slots(
+        &self,
+        conn_index: u32,
+        parts: &[SendPart<'_>],
+    ) -> io::Result<BatchSlots> {
         if parts.len() > MAX_IOVECS {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -422,7 +438,7 @@ impl<'a> DriverCtx<'a> {
         }
         // `SendBuilder::submit`'s gather condition: below the threshold, and
         // `copy_in_gather` refuses a gather longer than a slot.
-        let threshold = u64::from(self.send_zc_threshold);
+        let threshold = u64::from(self.guard_zc_threshold(conn_index));
         Ok(BatchSlots {
             required: usize::from(copy_len > 0),
             gathers: guards > 0
@@ -462,7 +478,7 @@ impl<'a> DriverCtx<'a> {
         if let Some(e) = self.core.send_queues[conn.index as usize].split_refusal(conn.generation) {
             return Err(e);
         }
-        let slots = self.batch_plain_slots(parts)?;
+        let slots = self.batch_plain_slots(conn.index, parts)?;
         let free = self.core.send_copy_pool.free_count();
         if free < slots.required {
             return Err(io::Error::other("send copy pool exhausted"));
@@ -531,12 +547,8 @@ impl<'a> DriverCtx<'a> {
             return Ok(());
         };
         if timeout.is_some() {
-            crate::backend::uring::driver::schedule_connect_retry(
-                self.connect_retries,
-                conn_index,
-                generation,
-                std::time::Instant::now(),
-            );
+            self.connect_retries
+                .schedule(conn_index, generation, std::time::Instant::now());
             return Ok(());
         }
         if let Some(cs) = self.core.connections.get_mut(conn_index) {
@@ -1144,8 +1156,12 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
         self.core.tls_table.is_null() || !unsafe { (*self.core.tls_table).has(conn_index) }
     }
 
-    fn batch_zero_copy_slots(&self, parts: &[SendPart<'_>]) -> io::Result<BatchSlots> {
-        self.batch_plain_slots(parts)
+    fn batch_zero_copy_slots(
+        &self,
+        conn_index: u32,
+        parts: &[SendPart<'_>],
+    ) -> io::Result<BatchSlots> {
+        self.batch_plain_slots(conn_index, parts)
     }
 
     fn submit_batch_zero_copy(

@@ -21,7 +21,7 @@ pub static BYTES: ShardedCounterGroup = ShardedCounterGroup::new(2);
 pub static RING: ShardedCounterGroup = ShardedCounterGroup::new(ring::COUNT);
 
 #[metric(name = "ringline/pool", description = "Pool exhaustion counters")]
-pub static POOL: ShardedCounterGroup = ShardedCounterGroup::new(7);
+pub static POOL: ShardedCounterGroup = ShardedCounterGroup::new(8);
 
 #[metric(
     name = "ringline/recv_ring",
@@ -477,6 +477,18 @@ pub mod pool {
     /// slot. A sustained count means the pool was full at the close drain;
     /// `ConfigBuilder::send_pool` sets its size.
     pub const CLOSE_NOTIFY_DROPPED: usize = 6;
+    /// A connection's zero-copy send was copied by the kernel anyway: the
+    /// notification of a send that sent bytes carried
+    /// `IORING_NOTIF_USAGE_ZC_COPIED`, as every loopback send does, and as a
+    /// NIC send submitted before an earlier one's notification arrived can
+    /// (see `ConfigBuilder::zero_copy_copied_fallback`). Counted once per
+    /// connection; from then on the connection's guard sends and TLS runs
+    /// are copied into send-pool slots and sent without zero-copy (#842),
+    /// unless `ConfigBuilder::zero_copy_copied_fallback(false)` keeps them
+    /// zero-copy, which still counts the connection here. Counted on
+    /// io_uring, the portable driver on io_uring (`ringline_uring_backend`)
+    /// included.
+    pub const SEND_ZC_COPIED: usize = 7;
 }
 
 /// Counter slot indices for UDP metrics.
@@ -665,6 +677,7 @@ pub fn init_metadata() {
         "op".into(),
         "close_notify_dropped".into(),
     );
+    POOL.insert_metadata(pool::SEND_ZC_COPIED, "op".into(), "send_zc_copied".into());
 
     UDP.insert_metadata(
         udp::DATAGRAMS_RECEIVED,
@@ -757,6 +770,7 @@ mod tests {
             pool::SEND_EAGAIN,
             pool::SEND_ZC_ENOMEM,
             pool::CLOSE_NOTIFY_DROPPED,
+            pool::SEND_ZC_COPIED,
         ] {
             assert!(POOL.increment(idx), "POOL[{idx}] out of bounds");
         }

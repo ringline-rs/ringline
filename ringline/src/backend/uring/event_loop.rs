@@ -3746,6 +3746,12 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         }
 
         if cqueue::notif(flags) {
+            // The kernel copied this send's data (#842): later sends on the
+            // connection are copied by ringline instead. A submission that
+            // sent nothing also reports a copy; its main CQE recorded it.
+            if cqueue::zc_copied(result) && !self.driver.send_slab.take_unsent_notif(slab_idx) {
+                self.driver.note_zc_copied(conn_index);
+            }
             self.driver.send_slab.dec_pending_notifs(slab_idx);
             if self.driver.send_slab.should_release(slab_idx) {
                 for pool_slot in self.driver.send_slab.release(slab_idx) {
@@ -3764,6 +3770,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         // would leak the entry.
         if cqueue::more(flags) {
             self.driver.send_slab.inc_pending_notifs(slab_idx);
+            if result <= 0 {
+                self.driver.send_slab.note_unsent_notif(slab_idx);
+            }
         }
 
         // EAGAIN/EWOULDBLOCK: socket buffer full. Keep the entry (and its
@@ -3945,6 +3954,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 );
                 return;
             }
+            // The connect has its result; a retry entry for it has nothing
+            // left to push.
+            self.driver.connect_retries.remove(conn_index, ud.payload());
 
             if errno == libc::ECANCELED {
                 let err = io::Error::from_raw_os_error(errno);
@@ -3973,10 +3985,12 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             return;
         }
 
-        // Connect succeeded: its deadline, if any, is dead from here on.
+        // Connect succeeded: its deadline, if any, is dead from here on, and
+        // so is a retry entry.
         if let Some(cs) = self.driver.connections.get_mut(conn_index) {
             cs.connect_deadline = None;
         }
+        self.driver.connect_retries.remove(conn_index, ud.payload());
 
         self.driver.arrival[conn_index as usize].clear();
 
@@ -4085,18 +4099,11 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             // A connect waiting for its next push (`connect_retries`, with
             // `next_at` set) has no Connect in the kernel, so there is
             // nothing to cancel.
-            let retry = self
+            let in_kernel = self
                 .driver
                 .connect_retries
-                .iter()
-                .position(|r| r.conn_index == conn_index && r.generation == generation);
-            let in_kernel = match retry {
-                Some(pos) => {
-                    let entry = self.driver.connect_retries.swap_remove(pos);
-                    entry.next_at.is_none()
-                }
-                None => true,
-            };
+                .remove(conn_index, generation)
+                .is_none_or(|entry| entry.next_at.is_none());
             let connect_ud = UserData::encode(OpTag::Connect, conn_index, generation);
             if in_kernel
                 && self
@@ -4125,18 +4132,21 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// those the ring refused to take, and Unix connects a full backlog
     /// refused.
     ///
-    /// An entry is dropped when its slot no longer holds the connect (a
-    /// later generation, a completed or closed connect, a fired timeout).
-    /// One whose deadline has passed is not pushed: `check_connect_deadlines`
-    /// removes it and resolves the connect `TimedOut` in the same iteration.
-    /// An entry whose
-    /// `ConnectFuture` was dropped closes its connection, as the completion
-    /// handler does for an orphaned connect, since no completion is coming.
-    /// A push the ring refuses again waits twice as long for the next retry.
+    /// Only due entries are looked at. A due entry is dropped when its slot
+    /// no longer holds the connect (a later generation, a completed or
+    /// closed connect, a fired timeout). One whose deadline has passed is
+    /// not pushed: `check_connect_deadlines` removes it and resolves the
+    /// connect `TimedOut` in the same iteration. A due entry whose
+    /// `ConnectFuture` was dropped closes its connection, since no
+    /// completion is coming: an abandoned connect waiting for its next push
+    /// closes when that push comes due, at most `PUSH_RETRY_BACKOFF_MAX`
+    /// later. One whose retried Connect is in the kernel closes when the
+    /// Connect completes or its deadline passes, as a connect that was
+    /// never refused does. A push the ring refuses again waits twice as
+    /// long for the next retry.
     pub(crate) fn retry_connects(&mut self, now: std::time::Instant) {
-        let mut i = 0;
-        while i < self.driver.connect_retries.len() {
-            let entry = self.driver.connect_retries[i];
+        let mut expired_entries = Vec::new();
+        while let Some(entry) = self.driver.connect_retries.pop_due(now) {
             let ci = entry.conn_index;
             let live = self.driver.connections.get(ci).is_some_and(|c| {
                 c.generation == entry.generation
@@ -4144,11 +4154,11 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                     && !c.connect_timed_out
             });
             if !live {
-                self.driver.connect_retries.swap_remove(i);
+                self.driver.connect_retries.remove(ci, entry.generation);
                 continue;
             }
             if !self.executor.connect_waiters[ci as usize] {
-                self.driver.connect_retries.swap_remove(i);
+                self.driver.connect_retries.remove(ci, entry.generation);
                 self.driver.close_connection(ci);
                 continue;
             }
@@ -4164,15 +4174,10 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             if expired {
                 // Left for `check_connect_deadlines`, which removes it and
                 // sees from it whether a Connect is in the kernel to cancel.
-                i += 1;
+                // It goes back on the heap after the loop, which would
+                // otherwise take it again.
+                expired_entries.push(entry);
                 continue;
-            }
-            match entry.next_at {
-                Some(at) if at <= now => {}
-                _ => {
-                    i += 1;
-                    continue;
-                }
             }
             // The start function filled `connect_addrs[ci]` and
             // `push_connect` recorded its length; neither changes until the
@@ -4185,12 +4190,16 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 addrlen,
             );
             if pushed.is_ok() {
-                self.driver.connect_retries[i].next_at = None;
+                self.driver
+                    .connect_retries
+                    .mark_pushed(ci, entry.generation);
             } else {
                 self.driver
                     .schedule_connect_retry(ci, entry.generation, now);
             }
-            i += 1;
+        }
+        for entry in &expired_entries {
+            self.driver.connect_retries.put_back(entry);
         }
     }
 
@@ -10391,6 +10400,66 @@ mod tests {
         );
     }
 
+    /// A notification reporting `IORING_NOTIF_USAGE_ZC_COPIED` after a main
+    /// CQE that sent bytes marks the connection `zc_copied` and counts it
+    /// once (#842).
+    #[test]
+    fn a_copied_report_after_a_send_marks_the_connection() {
+        use crate::metrics::{POOL, pool};
+        use metriken::CounterGroupMetric;
+        let mut el = make_test_loop();
+        let conn_index = accept_connection(&mut el);
+        let slab_idx = alloc_zc_entry(&mut el, conn_index);
+        let ud = UserData::encode(OpTag::SendMsgZc, conn_index, slab_idx as u32);
+        let before = POOL.counter_value(pool::SEND_ZC_COPIED).unwrap_or(0);
+        // IORING_CQE_F_MORE, then IORING_CQE_F_NOTIF with the copied bit.
+        el.test_dispatch_cqe(ud.raw(), 100, 2);
+        el.test_dispatch_cqe(ud.raw(), i32::MIN, 8);
+        assert!(el.driver.send_queues[conn_index as usize].zc_copied);
+        assert!(!el.driver.send_slab.in_use(slab_idx), "entry released");
+        assert!(POOL.counter_value(pool::SEND_ZC_COPIED).unwrap_or(0) > before);
+    }
+
+    /// With `zero_copy_copied_fallback(false)`, a copied report after a send
+    /// that sent bytes is counted but leaves the connection on zero-copy.
+    #[test]
+    fn a_copied_report_with_the_fallback_off_leaves_the_connection_on_zero_copy() {
+        use crate::metrics::{POOL, pool};
+        use metriken::CounterGroupMetric;
+        let mut el = make_test_loop_with_config(
+            test_config_builder()
+                .zero_copy_copied_fallback(false)
+                .build()
+                .expect("valid config"),
+        );
+        let conn_index = accept_connection(&mut el);
+        let slab_idx = alloc_zc_entry(&mut el, conn_index);
+        let ud = UserData::encode(OpTag::SendMsgZc, conn_index, slab_idx as u32);
+        let before = POOL.counter_value(pool::SEND_ZC_COPIED).unwrap_or(0);
+        el.test_dispatch_cqe(ud.raw(), 100, 2);
+        el.test_dispatch_cqe(ud.raw(), i32::MIN, 8);
+        let state = &el.driver.send_queues[conn_index as usize];
+        assert!(!state.zc_copied);
+        assert!(state.zc_copied_reported);
+        assert!(POOL.counter_value(pool::SEND_ZC_COPIED).unwrap_or(0) > before);
+    }
+
+    /// A zero-copy send that sent nothing (`-EAGAIN` with
+    /// `IORING_CQE_F_MORE`) gets a notification reporting
+    /// `IORING_NOTIF_USAGE_ZC_COPIED` (`probe-eagain` in
+    /// `experiments/zc-loopback-bench.rs`, #842). That report is not a copy
+    /// and leaves the connection on zero-copy.
+    #[test]
+    fn a_copied_report_after_a_send_that_sent_nothing_is_ignored() {
+        let mut el = make_test_loop();
+        let conn_index = accept_connection(&mut el);
+        let slab_idx = alloc_zc_entry(&mut el, conn_index);
+        let ud = UserData::encode(OpTag::SendMsgZc, conn_index, slab_idx as u32);
+        el.test_dispatch_cqe(ud.raw(), -libc::EAGAIN, 2);
+        el.test_dispatch_cqe(ud.raw(), i32::MIN, 8);
+        assert!(!el.driver.send_queues[conn_index as usize].zc_copied);
+    }
+
     /// Allocate a one-iovec ZC send entry for `conn_index`.
     fn alloc_zc_entry(el: &mut AsyncEventLoop<NoopHandler>, conn_index: u32) -> u16 {
         let iovecs = [libc::iovec {
@@ -15216,7 +15285,7 @@ mod tests {
         let conn = el.driver.connections.get(conn_index).unwrap();
         assert!(matches!(conn.lifecycle, Lifecycle::Connecting));
         assert_eq!(el.driver.connect_retries.len(), 1);
-        let due = el.driver.connect_retries[0].next_at.expect("scheduled");
+        let due = el.driver.connect_retries.only().next_at.expect("scheduled");
         assert!(due >= before + PUSH_RETRY_BACKOFF_MIN);
         assert!(
             el.driver.next_deadline().is_some_and(|d| d <= due),
@@ -15240,12 +15309,12 @@ mod tests {
             "{addr:?}: expected addrlen {expected_len}, got {:?}",
             pushed.op
         );
-        assert!(el.driver.connect_retries[0].next_at.is_none());
+        assert!(el.driver.connect_retries.only().next_at.is_none());
 
         // A second EAGAIN waits twice as long.
         let again = Instant::now();
         el.test_dispatch_cqe(ud.raw(), -libc::EAGAIN, 0);
-        let due = el.driver.connect_retries[0].next_at.expect("scheduled");
+        let due = el.driver.connect_retries.only().next_at.expect("scheduled");
         assert!(due >= again + 2 * PUSH_RETRY_BACKOFF_MIN);
 
         // Success resolves the connect and the entry is dropped.
@@ -15282,7 +15351,7 @@ mod tests {
     /// A retrying Unix connect whose deadline passes is not resubmitted; the
     /// deadline check drops it from the retry list, cancels nothing and
     /// resolves it `TimedOut`. One whose `ConnectFuture` was dropped closes
-    /// its connection.
+    /// its connection when its retry comes due.
     #[test]
     fn a_retrying_unix_connect_stops_at_its_deadline_or_when_abandoned() {
         let mut el = make_test_loop();
@@ -15315,13 +15384,152 @@ mod tests {
         let ud = UserData::encode(OpTag::Connect, conn_index, generation);
         el.test_dispatch_cqe(ud.raw(), -libc::EAGAIN, 0);
         el.executor.connect_waiters[conn_index as usize] = false;
-        el.retry_connects(Instant::now());
+        let due = el.driver.connect_retries.only().next_at.expect("scheduled");
+        // Only a due entry is looked at: before its retry it stays.
+        el.retry_connects(due - std::time::Duration::from_nanos(1));
+        assert_eq!(el.driver.connect_retries.len(), 1);
+        el.driver.ring.last_pushed = None;
+        el.retry_connects(due);
         assert!(el.driver.connect_retries.is_empty());
+        assert!(
+            !el.driver.ring.last_pushed.is_some_and(|sqe| matches!(
+                sqe.op,
+                crate::backend::uring::sqe::Op::Connect { .. }
+            )),
+            "an abandoned connect was pushed again"
+        );
         let conn = el.driver.connections.get(conn_index);
         assert!(
             conn.is_none_or(|c| c.close_requested()),
             "an abandoned retrying connect is closed"
         );
+    }
+
+    /// A connect abandoned after its retry was pushed has a Connect in the
+    /// kernel, so `retry_connects` leaves it alone; the completion closes
+    /// it, as it does for a connect that was never refused.
+    #[test]
+    fn an_abandoned_connect_whose_retry_was_pushed_closes_at_completion() {
+        let mut el = make_test_loop();
+        let (conn_index, generation) = connecting_slot(&mut el);
+        make_unix_connect(&mut el, conn_index, "/tmp/ringline-l18.sock");
+        arm_connect_deadline(&mut el, conn_index, std::time::Duration::from_secs(60));
+        let ud = UserData::encode(OpTag::Connect, conn_index, generation);
+        el.test_dispatch_cqe(ud.raw(), -libc::EAGAIN, 0);
+        let due = el.driver.connect_retries.only().next_at.expect("scheduled");
+        el.retry_connects(due);
+        assert!(
+            el.driver.connect_retries.only().next_at.is_none(),
+            "the retry was pushed"
+        );
+        // The future is dropped while the Connect is in the kernel: no due
+        // heap item exists, so later passes do not close the connection.
+        el.executor.connect_waiters[conn_index as usize] = false;
+        el.retry_connects(due + std::time::Duration::from_secs(1));
+        assert_eq!(el.driver.connect_retries.len(), 1);
+        let conn = el.driver.connections.get(conn_index).expect("slot live");
+        assert!(
+            !conn.close_requested(),
+            "closed while its Connect is in the kernel"
+        );
+        // The Connect completes: the orphaned connect closes and its retry
+        // entry goes with it.
+        el.test_dispatch_cqe(ud.raw(), 0, 0);
+        assert!(el.driver.connect_retries.is_empty());
+        let conn = el.driver.connections.get(conn_index);
+        assert!(
+            conn.is_none_or(|c| c.close_requested()),
+            "an orphaned connect closes at its completion"
+        );
+    }
+
+    /// A retried connect that completes with an error not retried (here
+    /// `ECONNREFUSED`) drops its retry entry with the result.
+    #[test]
+    fn a_connect_error_removes_the_retry_entry() {
+        let mut el = make_test_loop();
+        let (conn_index, generation) = connecting_slot(&mut el);
+        make_unix_connect(&mut el, conn_index, "/tmp/ringline-l19.sock");
+        arm_connect_deadline(&mut el, conn_index, std::time::Duration::from_secs(60));
+        let ud = UserData::encode(OpTag::Connect, conn_index, generation);
+        el.test_dispatch_cqe(ud.raw(), -libc::EAGAIN, 0);
+        let due = el.driver.connect_retries.only().next_at.expect("scheduled");
+        el.retry_connects(due);
+        el.test_dispatch_cqe(ud.raw(), -libc::ECONNREFUSED, 0);
+        assert_eq!(
+            connect_error_kind(&el, conn_index),
+            Some(io::ErrorKind::ConnectionRefused)
+        );
+        assert!(
+            el.driver.connect_retries.is_empty(),
+            "the entry outlived its connect's result"
+        );
+    }
+
+    /// RINGLINE-38 measurement, run by hand:
+    /// `cargo test -p ringline --release --lib connect_retry_scan_cost -- --ignored --nocapture`.
+    /// Puts `n` Unix connects with a timeout on `connect_retries` and times
+    /// the three per-retry paths: a round of `n` EAGAIN completions (each
+    /// one schedules its connect), `next_deadline` (every wait), and
+    /// `retry_connects` with nothing due (every iteration).
+    #[test]
+    #[ignore]
+    fn connect_retry_scan_cost() {
+        for n in [16u32, 256, 1024, 4096, 16384] {
+            let config = test_config_builder()
+                .max_connections(n)
+                .sq_entries(4096)
+                .build()
+                .expect("valid config");
+            let mut el = make_test_loop_with_config(config);
+            let mut conns = Vec::new();
+            for _ in 0..n {
+                let ci = el.driver.connections.allocate_outbound().expect("slot");
+                let generation = el.driver.connections.generation(ci);
+                el.driver.connections.get_mut(ci).unwrap().recv_direct = true;
+                el.executor.connect_waiters[ci as usize] = true;
+                make_unix_connect(&mut el, ci, "/tmp/ringline-38.sock");
+                arm_connect_deadline(&mut el, ci, std::time::Duration::from_secs(3600));
+                conns.push(UserData::encode(OpTag::Connect, ci, generation).raw());
+            }
+            // The first round adds the entries; time the later ones, which
+            // find an existing entry.
+            for &ud in &conns {
+                el.test_dispatch_cqe(ud, -libc::EAGAIN, 0);
+            }
+            assert_eq!(el.driver.connect_retries.len(), n as usize);
+            let rounds = (65536 / n).max(3);
+            // Before every timed round's retries, so none is due at it.
+            let before_rounds = Instant::now();
+            let t = Instant::now();
+            for _ in 0..rounds {
+                for &ud in &conns {
+                    el.test_dispatch_cqe(ud, -libc::EAGAIN, 0);
+                }
+            }
+            let round = t.elapsed() / rounds;
+            let iters = (4_000_000 / n).max(10);
+            // The timed rounds rescheduled entries still waiting, which the
+            // run loop never does (an entry is rescheduled only after its
+            // retry was taken or its Connect completed); drop the heap items
+            // that left stale before timing the steady state.
+            std::hint::black_box(el.driver.next_deadline());
+            let t = Instant::now();
+            for _ in 0..iters {
+                std::hint::black_box(el.driver.next_deadline());
+            }
+            let deadline = t.elapsed() / iters;
+            let t = Instant::now();
+            for _ in 0..iters {
+                el.retry_connects(before_rounds);
+            }
+            let walk = t.elapsed() / iters;
+            assert_eq!(el.driver.connect_retries.len(), n as usize);
+            eprintln!(
+                "n={n:>6} eagain_round={round:>12?} per_eagain={:>10?} next_deadline={deadline:>10?} retry_connects_idle={walk:>10?}",
+                round / n
+            );
+        }
     }
 
     /// The targets the refused-push tests start: a TCP connect to a local
@@ -15455,7 +15663,7 @@ mod tests {
             assert!(conn.connect_deadline.is_some(), "the deadline is armed");
             assert!(el.executor.io_results[ci as usize].is_none());
             assert_eq!(el.driver.connect_retries.len(), 1);
-            let due = el.driver.connect_retries[0].next_at.expect("scheduled");
+            let due = el.driver.connect_retries.only().next_at.expect("scheduled");
             assert!(due >= before + PUSH_RETRY_BACKOFF_MIN);
             assert!(
                 el.driver.next_deadline().is_some_and(|d| d <= due),
@@ -15471,7 +15679,12 @@ mod tests {
             el.driver.ring.force_push_failures(1);
             el.retry_connects(due);
             assert!(el.driver.ring.last_pushed.is_none());
-            let again = el.driver.connect_retries[0].next_at.expect("rescheduled");
+            let again = el
+                .driver
+                .connect_retries
+                .only()
+                .next_at
+                .expect("rescheduled");
             assert!(again >= due + 2 * PUSH_RETRY_BACKOFF_MIN);
 
             // Due, and taken: the Connect is in the kernel, with the
@@ -15481,7 +15694,7 @@ mod tests {
             let ud = UserData::encode(OpTag::Connect, ci, token.generation);
             assert_eq!(pushed.user_data, ud.raw());
             assert_connect_addrlen(&pushed, &target);
-            assert!(el.driver.connect_retries[0].next_at.is_none());
+            assert!(el.driver.connect_retries.only().next_at.is_none());
 
             // Its completion connects it, and the entry is dropped.
             el.test_dispatch_cqe(ud.raw(), 0, 0);
@@ -15582,7 +15795,7 @@ mod tests {
             let token = start_push_target(&mut el, &target, Some(timeout))
                 .expect("a refused push with a timeout is not an error");
             let ci = token.index;
-            let due = el.driver.connect_retries[0].next_at.expect("scheduled");
+            let due = el.driver.connect_retries.only().next_at.expect("scheduled");
 
             // The retry is taken: the Connect is in the kernel.
             el.driver.ring.last_pushed = None;
@@ -15596,7 +15809,7 @@ mod tests {
                     .user_data,
                 ud.raw()
             );
-            assert!(el.driver.connect_retries[0].next_at.is_none());
+            assert!(el.driver.connect_retries.only().next_at.is_none());
 
             // The deadline passes before the Connect completes.
             std::thread::sleep(timeout + std::time::Duration::from_millis(20));
@@ -16571,6 +16784,42 @@ mod tests {
             UserData(el.driver.ring.last_pushed.as_ref().unwrap().user_data).tag(),
             Some(OpTag::SendMsgCoalesced)
         );
+    }
+
+    /// A connection whose zero-copy sends the kernel copied
+    /// (`ConnSendState::zc_copied`, #842) sends its TLS runs at the
+    /// threshold with a copying `sendmsg`, on both paths that submit a run:
+    /// a send with nothing in flight (`submit_queued_run`) and a run queued
+    /// behind one (`Driver::submit_next_queued`). Each path is first shown
+    /// sending the same run zero-copy on an unflagged connection.
+    #[test]
+    fn tls_runs_on_a_connection_whose_zero_copy_sends_were_copied_are_copied() {
+        let last_tag = |el: &AsyncEventLoop<NoopHandler>| {
+            UserData(el.driver.ring.last_pushed.as_ref().unwrap().user_data).tag()
+        };
+        for flagged in [false, true] {
+            let want = if flagged {
+                OpTag::SendMsgCoalesced
+            } else {
+                OpTag::SendMsgZc
+            };
+            // Nothing in flight.
+            let mut el = tls_zc_test_loop(1);
+            let (conn_index, token, _peer) = tls_zc_conn(&mut el);
+            el.driver.send_queues[conn_index as usize].zc_copied = flagged;
+            let _id = admit_tls_send(&mut el, token, b'c', ZC_PLAINTEXT);
+            assert_eq!(last_tag(&el), Some(want), "first run, flagged {flagged}");
+
+            // Queued behind a send in flight.
+            let mut el = tls_zc_test_loop(1);
+            let (conn_index, token, _peer) = tls_zc_conn(&mut el);
+            el.driver.send_queues[conn_index as usize].zc_copied = flagged;
+            el.driver.send_queues[conn_index as usize].in_flight = true;
+            let _a = admit_tls_send(&mut el, token, b'a', ZC_PLAINTEXT);
+            let _b = admit_tls_send(&mut el, token, b'b', ZC_PLAINTEXT);
+            assert!(el.driver.submit_next_queued(conn_index));
+            assert_eq!(last_tag(&el), Some(want), "queued run, flagged {flagged}");
+        }
     }
 
     /// `-ENOMEM` on a zero-copy TLS run (with `F_MORE`, as the kernel can
