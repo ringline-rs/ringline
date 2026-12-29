@@ -18,6 +18,8 @@ Per run (ops = ops_per_sec x the window in question):
              same on the vCPUs that ran a busy worker (act_*): a worker is
              busy when its run time between the snapshots is at least 5% of
              the busiest worker's. perf's window is from perf/<n>-hwc.times.
+             act_cyc_per_run_ns: busy workers' vCPU cycles per ns of the
+             workers' schedstat run time (both per op, same run)
   tp         per op: io_uring_enter calls (enter), io_uring_submit_req
              (sqe), io_uring_complete (cqe), io_uring_task_add (task_add),
              io_uring_local_work_run (lwr), all syscalls (sys), context
@@ -150,6 +152,12 @@ def per_run(r, logs):
             m["ipc"] = m["ins"] / m["cyc"]
             m["u_ipc"] = m["u_ins"] / m["u_cyc"]
             m["k_ipc"] = m["k_ins"] / m["k_cyc"]
+        # Cycles on the busy workers' vCPUs per ns of the workers' run time
+        # (schedstat): below the guest's clock rate when run time includes
+        # time the vCPU spent outside guest mode (VM exits) or other threads
+        # ran there; a difference between arms is time without guest cycles.
+        if m.get("wk_run@hwc") and "act_u_cyc" in m and "act_k_cyc" in m:
+            m["act_cyc_per_run_ns"] = (m["act_u_cyc"] + m["act_k_cyc"]) / m["wk_run@hwc"]
     if mode == "tp" and secs:
         ops = ops_s * secs
         names = {"instructions:u": "g_u_ins", "instructions:k": "g_k_ins", "context-switches": "cs",
