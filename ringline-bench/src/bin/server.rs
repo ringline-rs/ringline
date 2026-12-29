@@ -304,6 +304,11 @@ struct Args {
     ///   and on mio in a `ringline_uring_backend` build, it sends the
     ///   accumulator under a guard (zero-copy at or above
     ///   `send_zc_threshold`); on mio otherwise it copies.
+    ///
+    /// In both, a send refused for want of send-pool or slab capacity is
+    /// resent with `send_admitted`, which waits for capacity, and counted:
+    /// the `echo_refused` count printed at shutdown. A run with a nonzero
+    /// count did not send every reply with the call it names.
     #[arg(long, value_enum)]
     echo_mode: Option<EchoMode>,
 
