@@ -21,14 +21,15 @@ here=$(cd "$(dirname "$0")" && pwd)
 # first line that starts with REPLY.
 answers() {
     local line
-    # A subshell, so a SIGPIPE from the printf (the peer sent FIN, then RST)
-    # ends only the probe and not the script.
+    # In a subshell, so that a SIGPIPE from the printf (the peer sent FIN, then
+    # RST) ends the probe and not the script.
     line=$(
+        exec 2>/dev/null
         exec 3<>"/dev/tcp/127.0.0.1/$1" &&
             printf '%s\r\n' "$2" >&3 &&
             IFS= read -r -t 2 line <&3 &&
             printf '%s' "$line"
-    ) 2>/dev/null || return 1
+    ) || return 1
     [[ $line == "$3"* ]]
 }
 

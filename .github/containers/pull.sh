@@ -6,10 +6,9 @@
 # Hub's token endpoint has refused anonymous pulls with 429, and ECR Public
 # has refused them with "Data limit exceeded". ECR Public and Docker Hub carry
 # the Docker official images, and mirror.gcr.io caches the frequently pulled
-# ones (it answered 429 for hylang:1.0.0 where the other two served it), so
-# pull_image tries the registries in order and uses the first that serves the
-# image. No credentials are used, so
-# this works on fork PRs, which get no secrets.
+# ones, so pull_image tries the registries in order and uses the first that
+# serves the image. No credentials are used, so this works on fork PRs, which
+# get no secrets.
 #
 # RINGLINE_REGISTRIES (space-separated prefixes) replaces the list, for
 # example to test the fallback. DOCKER names the client (default docker; a
@@ -18,21 +17,34 @@
 ringline_registries=${RINGLINE_REGISTRIES:-public.ecr.aws/docker/library mirror.gcr.io/library docker.io/library}
 docker=${DOCKER:-docker}
 
-# pull_ref REF: pull REF, trying twice, unless it is already present. Each
-# attempt is limited to RINGLINE_PULL_TIMEOUT seconds (default 120) when
-# timeout(1) exists; stock macOS has none, and there the pull has no limit.
-# Returns non-zero if both attempts fail.
-pull_ref() {
-    local ref=$1 limit=()
+# pull_once REF: one pull, limited to RINGLINE_PULL_TIMEOUT seconds (default
+# 120) when timeout(1) exists. Stock macOS has none, and there it has no limit.
+pull_once() {
     if command -v timeout >/dev/null 2>&1; then
-        limit=(timeout "${RINGLINE_PULL_TIMEOUT:-120}")
+        timeout -k 10 "${RINGLINE_PULL_TIMEOUT:-120}" "$docker" pull "$1" >&2
+    else
+        "$docker" pull "$1" >&2
     fi
+}
+
+# pull_ref REF: pull REF unless it is already present. A pull that fails is
+# tried once more; one that reaches the time limit is not. Returns non-zero if
+# REF was not pulled.
+pull_ref() {
+    local ref=$1 status=0
     if "$docker" image inspect "$ref" >/dev/null 2>&1; then
         return 0
     fi
-    "${limit[@]}" "$docker" pull "$ref" >&2 && return 0
+    pull_once "$ref" || status=$?
+    case $status in
+        0) return 0 ;;
+        124 | 137)
+            echo "pull.sh: $ref: no result after ${RINGLINE_PULL_TIMEOUT:-120} s" >&2
+            return 1
+            ;;
+    esac
     sleep 5
-    "${limit[@]}" "$docker" pull "$ref" >&2
+    pull_once "$ref"
 }
 
 # pull_image NAME:TAG: pull NAME:TAG (e.g. redis:7) from the first registry in
