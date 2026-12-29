@@ -1,0 +1,120 @@
+# RINGLINE-153 (#844): does finding the inbox in a lock-free table by worker
+# id, in place of the global RwLock<HashMap<u32, Arc<Inbox>>> read and Arc
+# clone/drop, cut the cost of a cross-thread wake?
+#
+# experiments/wake-contention-bench.rs (RINGLINE-4's bench, staged on the
+# context as {bench}) is built as a ringline example twice: at {main_rev}
+# (build A) and at {main_rev} with {patch} applied (build B, the branch's
+# ringline/src/runtime/waker.rs; the branch differs from main only there and
+# in version numbers). One ringline worker owns 16 tasks; N std threads
+# wake them through the real wake_remote path.
+#
+# Prediction (in the context description before any run): flood ns per wake
+# at N=4 drops, B against A, by more than the A-vs-A floor (A4a against
+# A4b). Refuted if it does not.
+#
+# Arms: build A flood N=1, 2, 4 (twice: fA4a, fA4b) and pingpong N=1, 4
+# (twice: pA4a, pA4b); build B flood N=1, 2, 4 and pingpong N=1, 4. N=8 is
+# dropped: the guest has 8 physical cores, so N=8 would share cores. One
+# process per run, SECS={secs}; arm order rotates each round; {rounds}
+# rounds. The final step fails the job unless every arm ran every round,
+# exited 0, and printed pinned=true.
+#
+#   systemslab submit experiments/ringline-153-wake-slab-ab.toml --context <ctx>
+name = "RINGLINE-153 wake slab A/B"
+
+[params]
+repo     = "https://github.com/ringline-rs/ringline"
+main_rev = "216bf855258309dc5ad258b75efb7590142712ad"
+rounds   = "8"
+secs     = "2"
+bench    = "wake-contention-bench.rs"
+patch    = "ringline-153-waker.patch"
+
+[[jobs]]
+name = "ab"
+tags = ["validation"]
+
+[[jobs.steps]]
+uses = "systemslab/download-artifact"
+[jobs.steps.with]
+name = "{bench}"
+path = "bench.rs"
+
+[[jobs.steps]]
+uses = "systemslab/download-artifact"
+[jobs.steps.with]
+name = "{patch}"
+path = "waker.patch"
+
+[[jobs.steps]]
+type = "anvil-vm"
+shape = "z4.c"
+image = "debian-13-6.12"
+slots = 1
+memory_gib = 8
+ports = 0
+gpu = false
+payload_timeout = 3600
+inputs = [{ src = "bench.rs", dest = "/home/anvil" }, { src = "waker.patch", dest = "/home/anvil" }]
+artifacts = ["/home/anvil/sweep.log"]
+upload = true
+payload = '''
+set -uo pipefail
+cd /home/anvil
+exec > >(tee /home/anvil/sweep.log) 2>&1
+cat /etc/anvil-instance.json 2>/dev/null; echo
+uname -srm; nproc; rustc --version
+lscpu | grep -E "^(Model name|Thread|Core|Socket|NUMA node\(s\))"
+cat /sys/devices/system/clocksource/clocksource0/current_clocksource
+echo "memlock=$(ulimit -l) nofile=$(ulimit -n)"
+[ "$(nproc)" -ge 10 ] || { echo "TOO FEW CPUS"; exit 1; }
+[ -f bench.rs ] && [ -f waker.patch ] || { echo "INPUT MISSING"; exit 1; }
+sha256sum bench.rs waker.patch
+git clone -q {repo} src && git -C src checkout -q {main_rev} || { echo "BUILD FAILED clone"; exit 1; }
+git -C src log --oneline -1
+cp bench.rs src/ringline/examples/wake_contention_bench.rs
+build() {
+  (cd src && cargo build --locked --release -q -p ringline --example wake_contention_bench) || { echo "BUILD FAILED $1"; exit 1; }
+  cp src/target/release/examples/wake_contention_bench ./bench-$1
+  sha256sum bench-$1
+}
+build A
+git -C src apply --check ../waker.patch && git -C src apply ../waker.patch || { echo "BUILD FAILED apply"; exit 1; }
+git -C src diff --stat
+build B
+cmp -s bench-A bench-B && { echo "BUILD FAILED identical binaries"; exit 1; }
+
+run() {  # $1 tag $2 build $3 mode $4 n
+  out=$(MODE=$3 N=$4 SECS={secs} LABEL=$1 timeout 60 ./bench-$2 2>&1); rc=$?
+  echo "$out" | grep -E "^(RESULT|CPUS)" | sed "s/^/$1 /"
+  echo "$out" | grep -v -E "^(RESULT|CPUS)" | tail -3 | sed "s/^/$1 log: /"
+  echo "RUN tag=$1 rc=$rc"
+}
+
+# Arm name: f|p (flood|pingpong), A|B (build), N, optional a|b (A-vs-A copy).
+ARMS="fA1 fB1 fA2 fB2 fA4a fB4 fA4b pA1 pB1 pA4a pB4 pA4b"
+for r in $(seq 1 {rounds}); do
+  for a in $ARMS; do
+    case $a in f*) m=flood ;; p*) m=pingpong ;; esac
+    run "r$r-$a" ${a:1:1} $m ${a:2:1}
+    sleep 0.5
+  done
+  ARMS="$(echo $ARMS | awk '{for(i=2;i<=NF;i++) printf "%s ", $i; print $1}')"
+done
+echo "SWEEP DONE"
+exit 0
+'''
+
+[[jobs.steps]]
+type = "shell"
+command = '''
+grep -q "SWEEP DONE" sweep.log || { echo "sweep did not finish"; exit 1; }
+! grep -q "BUILD FAILED\|TOO FEW CPUS\|INPUT MISSING" sweep.log || { echo "setup failed"; exit 1; }
+want=$((12 * {rounds}))
+ok=$(grep -c "^RUN .* rc=0$" sweep.log || true)
+res=$(grep -c "^r[0-9]*-[a-zA-Z0-9]* RESULT .* pinned=true" sweep.log || true)
+shared=$(grep -c "shared_core=true" sweep.log || true)
+echo "runs ok=$ok results_pinned=$res want=$want shared_core_runs=$shared"
+[ "$ok" -eq "$want" ] && [ "$res" -eq "$want" ]
+'''
