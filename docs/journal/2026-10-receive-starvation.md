@@ -1,8 +1,8 @@
 # Receive starvation at high connection counts, and what holds receive memory
 
 - **Status:** closed. On main `ef2b03f2` (kernel 6.12, 2 workers, copy
-  echo), none of the three failures remain at 10,000 or 16,384 connections
-  (Recheck on main, below). The forward-echo difference from these runs is
+  echo with a 32,768-slot send pool), none of the three failures remain at
+  10,000 or 16,384 connections (Recheck on main, below). The forward-echo difference from these runs is
   open in RINGLINE-149.
 - **Span:** 2026-10-12 to 2026-10-14 · #657, #658 (issue), #660 · the rig's
   experiment specs (`experiments/recv-inc-matrix/`) and the builds they ran
@@ -253,8 +253,7 @@ on hv01), debian-13-6.12 (Linux 6.12.116) only, `bench-server --workers 2`,
 `bench-client` closed loop with a per-connection response count, 3 s warmup
 and 12 s measured. Cells {1,024, 10,000, 16,384} connections × {256 B,
 64 KiB}; 1,024 is the control. 8 runs per cell per arm, a fresh server per
-run. SystemsLab instance `systemslab.wuff.haus`, context
-`01a2bb24-73ad-7039-ab94-71448bbb96c5`.
+run. SystemsLab context `01a2bb24-73ad-7039-ab94-71448bbb96c5`.
 
 Unanswered (accepted, no response in the measured window), per run:
 
@@ -286,11 +285,15 @@ Copy-echo experiments: `01a2bd8c-c2b6-7179-9640-66092fdcfcaa`,
   for validity counted every `send failed` line, and those were all `Broken
   pipe`; it was amended after part of the arm was visible, before any
   conclusion, and no run was repeated.
-- The forward-echo counts are not receive starvation. Every run with an
-  unanswered connection logged `forward_recv_buf failed: send slab
-  exhausted` (86–121,560 times), and `bench-server`'s forward handler drops a
-  refused reply, so its closed-loop client waits on that connection for the
-  rest of the run. At 256 B exactly 2,048 connections were answered in 13 of
+- The forward-echo counts are most likely not receive starvation
+  (inferred: the logs do not tie a refusal to a connection). Every run with
+  an unanswered connection logged `forward_recv_buf failed: send slab
+  exhausted` (91–121,560 times; two 1,024 × 64 KiB runs logged 363 and 86
+  and left none unanswered). When the forward is refused, `bench-server`'s
+  forward handler returns `NeedMore` with the request still buffered and does
+  not try again until more bytes arrive. A closed-loop client at 256 B sends
+  none, so it waits on that connection for the rest of the run; a 64 KiB
+  message arrives in several receives, so its connection can recover. At 256 B exactly 2,048 connections were answered in 13 of
   16 runs: 2 workers × (512 pool slots + 512 slab entries), the capacity the
   forward's small-gather and slab paths have (inferred from the code). The
   handler fix is RINGLINE-149.

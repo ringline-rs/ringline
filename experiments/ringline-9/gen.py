@@ -7,7 +7,7 @@
 writes experiments/ringline-9/measure-boot{1..4}.toml (forward echo, the
 default send pool), or with `copy <slots>` measure-copy-boot{1..4}.toml: copy
 echo with a send pool of <slots> per worker, so no reply is refused for lack
-of send capacity (the follow-up arm; see the doc). Each boot runs two
+of send capacity (the follow-up arm). Each boot runs two
 rounds over the six cells (1,024 / 10,000 / 16,384 connections x 256 B /
 64 KiB), in an order rotated per boot and reversed in the second round, so no
 cell always runs first or after the same neighbour. Every run starts a fresh
@@ -18,7 +18,7 @@ guest.
 Per run the server step prints one `SRV run=...` line (accepted, closed, the
 accept-path counters and the TcpExt listen-queue counters' deltas), and the
 client step prints bench-client's `per_conn ...` line (from
-per-conn-counts.patch) and its result. collect.py joins them.
+per-conn-counts.patch) and its result.
 """
 
 import sys

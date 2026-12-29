@@ -1,11 +1,11 @@
 # RINGLINE-9: build bench-server and bench-client at main {rev} for the
 # receive-starvation recheck (experiments/ringline-9/measure-*boot*.toml). bench-client
 # carries the diagnostic patch experiments/ringline-9/per-conn-counts.patch,
-# embedded below as base64 because the guest clones the public repo, where the
-# patch is not yet pushed. bench-server is built before the patch is applied,
+# embedded below as base64 because the guest checks out {rev}, which does
+# not contain it. bench-server is built before the patch is applied,
 # so the server under test is main as merged.
 #
-#   SYSTEMSLAB_URL=https://systemslab.wuff.haus systemslab submit experiments/ringline-9/build.toml
+#   systemslab submit experiments/ringline-9/build.toml
 name = "ringline-9 build bench bins at {rev}"
 
 [params]
