@@ -126,7 +126,7 @@ nobody unanswered except through classes 1 and 2.
 At 64 KiB the link is weaker: m4-b64k emptied the ring 0.5M times in both
 of its runs and left 0 and 4,004 connections unanswered. These runs used
 #657's first commit; whether the final version still starves at 16,384
-connections was to be measured by phase d (pending, below). This entry
+connections was to be measured by phase d (Outcome, below). This entry
 records no phase d result.
 
 ### Ring geometry
