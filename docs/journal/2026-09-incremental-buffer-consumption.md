@@ -1,6 +1,8 @@
 # Incremental provided-buffer consumption (`IOU_PBUF_RING_INC`)
 
-- **Status:** open — design chosen, not built. **2026-10-08, after
+- **Status:** open — design chosen, not built; **rescoped to UDP on
+  2026-12-29** (owner decision on RINGLINE-10, from RINGLINE-151's
+  measurement; see "2026-12: rescoped to UDP" below). **2026-10-08, after
   "2026-10: measurements" and "2026-10: kernels, two rings, tiered caches":
   the owner decided that two shared buffer groups go into the
   implementation for kernels before 6.12. The author proposes the large
@@ -11,6 +13,52 @@
   criterion 1".
 - **Span:** 2026-09-17 → (open) · follows #415 (282773b), #416 Phase A ·
   measurements with a standalone program that is not in the repository
+
+## 2026-12: rescoped to UDP (RINGLINE-151)
+
+Since this entry opened, TCP and Unix receive moved off the provided ring
+entirely: a stream connection receives into its accumulator or its TLS
+engine's buffer (`docs/recv-direct-design.md`), and only UDP receives
+through a provided ring, one per socket. So the motivations above no longer
+describe a path that uses the ring: #415's 25% and Phase A's 18–34%
+forwarding gap were measured on the stream recv path as it then was, and
+the geometry trade they establish now applies only to UDP sockets.
+
+RINGLINE-151 measured what the UDP ring actually costs (autobahn doc
+`experiments/ringline-151-udp-pbuf-memory`, experiment
+`01a2bdbd-ff2d-716b-a93c-2201c0077382`, 16 cells × 4 interleaved runs,
+loopback, 1 worker, ring depth 128; journal entry
+`2026-12-udp-pbuf-memory.md`):
+
+- **Memory:** GRO-sized rings (66048 B buffers) are fully resident —
+  8.06 MiB per socket per worker, 516 MiB at 64 sockets on one worker;
+  0.25 MiB per socket without GRO. The full residency is inferred to come
+  from THP `always` backing the plain anonymous mapping (not tested).
+- **Payload waste:** 256 B datagrams fill 0.39% of each GRO buffer with
+  payload (258×); the GRO-off control fills 12.5% (8×), exactly as the
+  sizes predict; coalesced 44×1400 B GSO flows fill 93%.
+- **Empty-ring re-arms are dropped from the motivation:** ~0 at paced
+  20k–100k datagrams/s, and at saturation exactly one per 128 completions
+  with GRO on and off alike — the rate tracks ring depth, not buffer size,
+  so INC's effect on it is unmeasured and cannot be assumed.
+
+**The owner's decision (2026-12-29, RINGLINE-10#q1): rescope, do not
+withdraw.** The entry stays open as a UDP idea with the measured problem
+named — 258× small-datagram payload waste on GRO buffers, and
+8.06 MiB/socket/worker of resident ring memory — and the 6.8-floor
+alternatives are weighed ahead of INC (whose kernel floor is 6.12):
+
+1. A **shallower GRO ring** (depth below the default 128) cuts the memory
+   directly; its cost is the empty-ring rate, which RINGLINE-151 measured
+   as one per 128 completions at saturation at depth 128, so depth vs
+   empty rate needs its own sweep.
+2. **`MADV_NOHUGEPAGE` on `RingMemory`'s mapping**, if the THP inference
+   holds, makes residency track touched pages instead of the whole ring.
+
+Candidate follow-up measurements if the idea advances: ring depth vs empty
+rate; a THP-off/`AnonHugePages` arm; more than one worker. The GO/NO-GO
+criteria below predate the rescope and still read as stream-path criteria;
+a UDP implementation would need them restated for UDP traffic.
 
 ## Goal
 
