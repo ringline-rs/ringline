@@ -46,8 +46,8 @@ was not recorded.
   on 219 of them. In the long run it was `full_none` on 6 of 8 connections and
   `full_after_eagain` on 2, at sequences 14 to 35. Both tests of the prediction
   fail: the 1% rule and the first-category rule.
-- **On the NIC, no submission made with no notification outstanding reported
-  copied:** 0 of 1,003,228 over R, R1, Z and B, short and long runs. R1, where
+- **On the NIC, no submission that sent bytes with no notification outstanding
+  reported copied:** 0 of 1,003,228 over R, R1, Z and B, short and long runs. R1, where
   none is ever outstanding at submit, shows this is not just the first send: 0
   copied of 76,800 in the short runs and 0 of 627,884 in its long run. An
   outstanding notification is necessary but not sufficient: in R's short runs,
@@ -88,8 +88,8 @@ source was not read, and the fraction of bytes copied was not measured.
 ## Bearing on RINGLINE-144
 
 The copied reports seen without a capture are not transient on this rig: with
-ringline's send shape at 16 KiB they recur at about 70% for as long as the
-connection pipelines sends (10 s in the long run).
+ringline's send shape at 16 KiB about 70% of notifications report copied in
+every short run and over the 10 s long run.
 
 - **N-consecutive:** in the recorded first 64 submissions, all 32 sampled R
   short-run connections had 3 copied reports in a row (median by the 6th send,
@@ -98,12 +98,13 @@ connection pipelines sends (10 s in the long run).
   this window; later sends were not recorded individually.
 - **Periodic retry** was not tested. A single retry on a flagged connection
   follows plain copied sends, so it would normally have no zero-copy
-  notification outstanding. In this experiment sends in that state never
-  reported copied, but no arm sent zero-copy behind copied sends. If the retry
+  notification outstanding. On the NIC, sends in that state never
+  reported copied (on loopback, arm L, they always did), but no arm sent zero-copy behind copied sends. If the retry
   reported not copied, the connection would return to zero-copy and, by
   inference from arm R, be flagged again once it pipelines.
 - **Accept-as-is** remains the worker's recommendation: N of 2 or 3 would
-  probably still flag, larger N was mostly not reached within 64 sends, and
+  probably still flag, N of 4 was reached on 22 of 32 sampled connections and N of 5 or more
+  was mostly not reached within 64 sends, and
   periodic retry is untested. The choice is the owner's and is not made yet.
 
 Whether zero-copy is worth anything on a NIC connection that pipelines sends is
