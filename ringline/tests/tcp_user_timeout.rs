@@ -202,7 +202,11 @@ fn ends_within_the_bound(builder: RinglineBuilder, case: &str) {
         took >= TIMEOUT && took <= WITHIN,
         "{case}: the connection ended after {took:?}"
     );
-    assert_eq!(seen.read, "Err(TimedOut)", "{case}");
+    assert_eq!(
+        seen.read, "Err(TimedOut)",
+        "{case}: the send was {}",
+        seen.send
+    );
     // On io_uring the zero-copy send is still in progress when the
     // connection ends. `MioBackend` copies it into the socket buffer, which
     // on loopback grows to take all of it, so it completes first.

@@ -102,7 +102,8 @@
 //!    `setsockopt`, `getsockopt` or `close`. A driver sets an option it
 //!    needs before it registers the descriptor. An accepted stream has
 //!    `TCP_NODELAY` as configured before the driver receives it
-//!    (`acceptor::accepted_nodelay`), and the portable driver sets it on an
+//!    (`acceptor::accepted_nodelay`), and `TCP_USER_TIMEOUT` when
+//!    `tcp_user_timeout` is set (`acceptor::accepted_user_timeout`), and the portable driver sets it on an
 //!    outbound socket before its `Connect`; on a datagram socket it sets `SO_REUSEPORT`, and
 //!    `UDP_GRO` when `udp_gro` is on, and for a connected bind connects it
 //!    to its configured peer, before it registers it. An option it reads
