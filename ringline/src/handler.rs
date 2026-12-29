@@ -309,14 +309,14 @@ pub(crate) struct ConnSendState {
     /// only while the driver's `track_room_waits` is set.
     #[cfg(not(has_io_uring))]
     pub waited_entries: usize,
-    /// A zero-copy send on this connection that sent bytes got a
-    /// notification reporting `IORING_NOTIF_USAGE_ZC_COPIED` (every loopback
-    /// send does). A submission that sent nothing reports it too and does
-    /// not count. From then on the connection's guard sends are copied
-    /// into send-pool slots as below `send_zc_threshold`, and its TLS runs
-    /// go out as copying `sendmsg`s, since a zero-copy send that the kernel
-    /// copies still pins pages and costs a notification (#842). Set only on
-    /// io_uring and in a `ringline_uring_backend` build, and not set with
+    /// A zero-copy send on this connection that sent bytes got a notification
+    /// reporting `IORING_NOTIF_USAGE_ZC_COPIED` (every loopback send does, and
+    /// a NIC send can). A submission that sent nothing reports it too and does
+    /// not count. From then on the connection's guard sends are copied into
+    /// send-pool slots as below `send_zc_threshold`, and its TLS runs go out as
+    /// copying `sendmsg`s, since a zero-copy send that the kernel copies still
+    /// pins pages and costs a notification (#842). Set only on io_uring and in
+    /// a `ringline_uring_backend` build, and not set with
     /// `zero_copy_copied_fallback(false)`; cleared when the slot is reused.
     #[cfg(any(has_io_uring, uring_engine_only))]
     pub zc_copied: bool,

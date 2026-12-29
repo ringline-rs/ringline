@@ -538,6 +538,7 @@ jobs:
   integration-nginx:
     name: Integration (nginx)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -555,6 +556,7 @@ jobs:
   integration-nginx-mio:
     name: Integration (nginx, mio)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -577,6 +579,7 @@ jobs:
   integration-services:
     name: Integration (Redis + Memcache)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -593,6 +596,7 @@ jobs:
   integration-services-mio:
     name: Integration (Redis + Memcache, mio)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
