@@ -32,8 +32,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   zero-copy, `send_zc_threshold(0)` sends every guard zero-copy, and TLS
   runs keep following `tls_send_zc_threshold`. `ringline/pool`
   `send_zc_copied` counts the connections that reported a copy either way.
-  It keeps zero-copy on a connection the kernel has reported, which can be
-  a NIC connection as well as a loopback one, and is for measuring
+  `false` keeps zero-copy on a connection the kernel has reported, which
+  can be a NIC connection as well as a loopback one, and is for measuring
   zero-copy where the kernel copies.
   Applies on io_uring and in a `ringline_uring_backend` build. ringline-bench's
   `bench-server` sets it with `--zc-copied-fallback on|off|auto`; `auto`, the

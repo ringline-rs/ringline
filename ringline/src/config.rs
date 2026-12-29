@@ -1666,11 +1666,13 @@ impl ConfigBuilder {
     /// consecutive queued slots go out as one `sendmsg` of up to 32 slots.
     /// A copying `sendmsg` has the kernel copy the ciphertext into socket
     /// buffers. A zero-copy one has the kernel send from the slots instead
-    /// of copying them (a device without scatter-gather, and loopback, still
-    /// copy), and holds them until the kernel's notification, which comes
-    /// after the peer has acknowledged the bytes, so more of the pool is in
-    /// use at once. The run is still one operation in the connection's send
-    /// queue, so records stay in order.
+    /// of copying them, and holds them until the kernel's notification,
+    /// which comes after the peer has acknowledged the bytes, so more of the
+    /// pool is in use at once. The kernel still copies on loopback and on a
+    /// device without scatter-gather, and can on other NIC connections (see
+    /// [`zero_copy_copied_fallback`](Self::zero_copy_copied_fallback)). The
+    /// run is still one operation in the connection's send queue, so records
+    /// stay in order.
     ///
     /// The threshold applies only to runs of two or more queued slots,
     /// whichever sends the slots came from; a slot sent alone is always

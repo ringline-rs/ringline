@@ -327,8 +327,8 @@ struct Args {
     /// (with --tls) Send TLS ciphertext runs of at least this
     /// many bytes with `SENDMSG_ZC` (`ConfigBuilder::tls_send_zc_threshold`);
     /// 0 sends them with a copying `sendmsg`. Above 0, runs stay zero-copy
-    /// where the kernel reports copying them, as on loopback, unless
-    /// `--zc-copied-fallback on` is given.
+    /// where the kernel reports copying them, as on loopback and on some NIC
+    /// connections, unless `--zc-copied-fallback on` is given.
     #[arg(long, default_value_t = 0)]
     tls_send_zc_threshold: u32,
 
@@ -480,9 +480,9 @@ struct Args {
     /// back; `bench-client` checks only lengths. Prints the probe's results
     /// at startup, and at shutdown the replies sent, the sends counted as
     /// fixed-buffer sends and the process's CPU time per GB sent. On a
-    /// connection where the kernel reports copying a reply, as on loopback,
-    /// later replies are copied into the send pool, unless
-    /// `--zc-copied-fallback off` is given.
+    /// connection where the kernel reports copying a reply, as on loopback
+    /// and on some NIC connections, later replies are copied into the send
+    /// pool, unless `--zc-copied-fallback off` is given.
     #[arg(long, default_value_t = false)]
     registered_region: bool,
 
