@@ -479,14 +479,15 @@ pub mod pool {
     pub const CLOSE_NOTIFY_DROPPED: usize = 6;
     /// A connection's zero-copy send was copied by the kernel anyway: the
     /// notification of a send that sent bytes carried
-    /// `IORING_NOTIF_USAGE_ZC_COPIED`, as every loopback send does and as a
-    /// NIC connection with several zero-copy sends outstanding can (see
-    /// `ConfigBuilder::zero_copy_copied_fallback`). Counted
-    /// once per connection; from then on the connection's guard sends and TLS
-    /// runs are copied into send-pool slots and sent without zero-copy
-    /// (#842), unless `ConfigBuilder::zero_copy_copied_fallback(false)`
-    /// keeps them zero-copy, which still counts the connection here. Counted on io_uring, the portable driver on io_uring
-    /// (`ringline_uring_backend`) included.
+    /// `IORING_NOTIF_USAGE_ZC_COPIED`, as every loopback send does, and as a
+    /// NIC send submitted before an earlier one's notification arrived can
+    /// (see `ConfigBuilder::zero_copy_copied_fallback`). Counted once per
+    /// connection; from then on the connection's guard sends and TLS runs
+    /// are copied into send-pool slots and sent without zero-copy (#842),
+    /// unless `ConfigBuilder::zero_copy_copied_fallback(false)` keeps them
+    /// zero-copy, which still counts the connection here. Counted on
+    /// io_uring, the portable driver on io_uring (`ringline_uring_backend`)
+    /// included.
     pub const SEND_ZC_COPIED: usize = 7;
 }
 

@@ -1603,10 +1603,11 @@ impl ConfigBuilder {
     /// sends are copied into a send-pool slot whatever this threshold, when
     /// one slot can take them, for the rest of the connection;
     /// `ringline/pool` `send_zc_copied` counts such connections. Loopback
-    /// reports every send copied, and a NIC connection with several
-    /// zero-copy sends outstanding can be reported too: on the one rig
-    /// measured (two Linux 6.12 guests over a bonded NIC, 16 KiB sends),
-    /// every connection was, after 8 to 43 zero-copy sends (257 on one).
+    /// reports every send copied. A NIC connection can be reported too when
+    /// it submits a zero-copy send before an earlier one's notification has
+    /// arrived: on the one rig measured (two Linux 6.12 guests over a bonded
+    /// NIC, 16 KiB sends), every connection was, after 8 to 43 zero-copy
+    /// sends (257 on one).
     /// [`zero_copy_copied_fallback(false)`](Self::zero_copy_copied_fallback)
     /// keeps zero-copy on such a connection.
     ///
@@ -1626,9 +1627,9 @@ impl ConfigBuilder {
     ///
     /// With `true`, once the kernel reports that it copied one of a
     /// connection's zero-copy sends (`IORING_NOTIF_USAGE_ZC_COPIED`), that
-    /// connection's guarded sends are copied into a
-    /// send-pool slot when one slot can take them, and its TLS runs go out
-    /// as copying `sendmsg`s, for the rest of the connection (see
+    /// connection's guarded sends are copied into a send-pool slot when one
+    /// slot can take them, and its TLS runs go out as copying `sendmsg`s,
+    /// for the rest of the connection (see
     /// [`send_zc_threshold`](Self::send_zc_threshold)). With `false`, such a
     /// report changes nothing: guarded sends at or above
     /// [`send_zc_threshold`](Self::send_zc_threshold) keep going out
@@ -1637,19 +1638,18 @@ impl ConfigBuilder {
     /// how TLS runs go out. `ringline/pool` `send_zc_copied` counts the
     /// connections that reported a copy either way.
     ///
-    /// Loopback reports every zero-copy send copied. A connection over a NIC
-    /// can be reported too once it has several zero-copy sends outstanding,
-    /// as ringline's send path has when it pipelines: on the one rig
-    /// measured (two Linux 6.12 guests over a bonded NIC, 16 KiB sends),
-    /// about 70% of notifications reported a copy when the next send was
-    /// submitted before the earlier one's notification arrived, none did
-    /// when each send waited for it, and the fallback moved every
-    /// connection observed to copy sends after 8 to 43 zero-copy sends (257
-    /// on one). So with `true` a pipelining NIC connection normally ends up
-    /// on copy sends, and `false` keeps it zero-copy. Whether the fallback
-    /// costs throughput or CPU on a NIC is not measured. `false` is also for
-    /// measuring zero-copy where the kernel copies every send, such as over
-    /// loopback.
+    /// Loopback reports every zero-copy send copied. A NIC connection can be
+    /// reported too when it submits a zero-copy send before an earlier one's
+    /// notification has arrived, as ringline does when sends are pipelined.
+    /// On the one rig measured (two Linux 6.12 guests over a bonded NIC,
+    /// 16 KiB sends), about 70% of a probe's notifications reported a copy
+    /// when it sent that way, and none did when each send waited for the
+    /// previous notification. There the fallback moved every ringline
+    /// connection observed to copy sends, after 8 to 43 zero-copy sends (257
+    /// on one). `false` keeps such a connection sending zero-copy. Whether
+    /// the fallback costs throughput or CPU on a NIC is not measured.
+    /// `false` is also for measuring zero-copy where the kernel copies every
+    /// send, such as over loopback.
     ///
     /// Applies on the io_uring driver and in a `--cfg ringline_uring_backend`
     /// build; elsewhere nothing reports a copy, so it has no effect.

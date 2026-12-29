@@ -520,16 +520,18 @@ struct Args {
     /// Smaller values are copied, up to one send-pool slot of them per send.
     /// The default keeps every size up to 8 KiB on the copy path. Guarded
     /// values stay zero-copy where the kernel reports copying them, as on
-    /// loopback, unless `--zc-copied-fallback on` is given.
+    /// loopback and on some NIC connections, unless
+    /// `--zc-copied-fallback on` is given.
     #[arg(long, default_value_t = 16384)]
     zc_threshold: usize,
 
-    /// (ringline) Whether a connection whose zero-copy send the kernel
-    /// reported copying, as every loopback send is, falls back to copy sends
-    /// (`ConfigBuilder::zero_copy_copied_fallback`). `on` falls back, `off`
-    /// keeps sending zero-copy. `auto` is off with `--protocol segcache`,
-    /// or for the echo server with `--tls-send-zc-threshold` above 0; on
-    /// otherwise, including with `--registered-region` and the proxy.
+    /// (ringline) Whether a connection whose zero-copy send the kernel reported
+    /// copying, as every loopback send and some NIC sends are, falls back to
+    /// copy sends (`ConfigBuilder::zero_copy_copied_fallback`). `on` falls
+    /// back, `off` keeps sending zero-copy. `auto` is off with
+    /// `--protocol segcache`, or for the echo server with
+    /// `--tls-send-zc-threshold` above 0; on otherwise, including with
+    /// `--registered-region` and the proxy.
     #[arg(long, value_enum, default_value_t = CopiedFallback::Auto)]
     zc_copied_fallback: CopiedFallback,
 }
@@ -888,8 +890,8 @@ fn run_ringline_segcache(cfg: SegcacheCfg) {
         .tick_timeout_us(cfg.tick_timeout_us)
         // `--zc-copied-fallback auto` is off here: the guard sends from
         // segment memory are what this arm measures, so they stay zero-copy
-        // where the kernel reports copying them (as on loopback) instead of
-        // falling back to copy sends (#842).
+        // where the kernel reports copying them (as on loopback, and on some
+        // NIC connections) instead of falling back to copy sends (#842).
         .zero_copy_copied_fallback(cfg.zc_copied_fallback)
         .build()
         .expect("valid config");
