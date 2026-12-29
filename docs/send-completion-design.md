@@ -132,6 +132,25 @@ On a saturated worker, copying into a pool slot and sending with `SEND` moved
 measured with 64 KiB pool slots, `send_pool(256, 65536)`
 (`experiments/zc-loopback-ab.toml`, #842).
 
+A NIC connection can report copies too. On one rig (two Debian 13 guests,
+Linux 6.12, on two hosts over a bonded NIC, 16 KiB sends, no packet
+capture), a probe that submitted each send on the previous send's main CQE,
+before its notification arrived, as ringline does, saw about 70% of
+notifications report a copy (70.0–70.4% in each short run, 70.9% over a
+10 s run). When each send waited for the previous notification, 0 of
+704,684 did. ringline itself flagged all 16 connections observed in two
+reference runs, each after 8 to 43 zero-copy sends (257 on one)
+([RINGLINE-156](journal/2026-12-zc-nic-copied-cause.md)). On the same rig a
+packet capture on the sending host made the notifications of a probe with
+one blocking send in flight report copied for as long as it ran
+([RINGLINE-146](journal/2026-12-zc-capture-flagging.md)). No kernel
+mechanism for either was established. These figures are from that rig,
+kernel and size only; there, a connection that pipelined zero-copy sends
+fell back to copy sends early. The owner kept one report as the rule (RINGLINE-144);
+`zero_copy_copied_fallback(false)` keeps such a connection sending
+zero-copy. Whether the fallback costs throughput or CPU on a NIC is not
+established (RINGLINE-163).
+
 A submission that sent nothing also reports the bit: on Linux 6.12 a
 `SEND_ZC` with `MSG_DONTWAIT` on a full loopback socket completed with
 `-EAGAIN` and `F_MORE`, and its notification carried
