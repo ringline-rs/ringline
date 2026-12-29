@@ -1,6 +1,6 @@
 # Region registration time at 50 GiB (RINGLINE-141)
 
-Status: open. Follow-up experiment 01a2b92d-1858-71d0-01ca-b9915f61503e is pending.
+Status: open. The three-job follow-up 01a2b92d-1858-71d0-01ca-b9915f61503e was never scheduled and was cancelled on 2026-12-29 with no job started; the same runs are queued as three one-job experiments (01a2c2e1-ac03-7145-2cef-93b6c5901e73, 01a2c2e1-aef4-7126-39f6-89baf7114d4a, 01a2c2e1-b52c-7144-51b2-f9aaeead2b79; `experiments/region-reg-nvme-one.toml`).
 Results doc: autobahn `experiments/ringline-141-region-registration`.
 
 ## Question
@@ -27,7 +27,7 @@ With fbs on, the loop is quadratic: 0.57, 2.0, 7.6 and 31.5 s at 6, 12, 24 and 5
 
 Worker count barely matters at 24 GiB: the loop takes 7.45, 7.55 and 7.70 s at 1, 2 and 4 workers.
 
-The 87–89 s mode seen in 4 of the 12 arms was not reproduced: all 9 runs at 50 GiB with fbs on were at or under 59.9 s. The follow-up adds the arms' NVMe passthrough.
+The 87–89 s mode seen in 4 of the 12 arms was not reproduced: all 9 runs at 50 GiB with fbs on were at or under 59.9 s. The BAKEOFF-54 logs place the slow mode's extra ~30 s after the memset: the first `segment sealed=-1` line's `ms=` (a clock that starts after the memset) is 33,690–35,418 in the 8 fast arms and 63,708–65,619 in the 4 slow ones. A whole-process doubling of smaps reads would account for it (inferred; single reads were seen at exactly ×2 in the sweep). The follow-up adds the arms' NVMe passthrough.
 
 ## Follow-ups
 
