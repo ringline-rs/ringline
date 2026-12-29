@@ -1,0 +1,115 @@
+diff --git a/ringline-bench/src/client.rs b/ringline-bench/src/client.rs
+index 59b8372d..b4c6e541 100644
+--- a/ringline-bench/src/client.rs
++++ b/ringline-bench/src/client.rs
+@@ -78,6 +78,12 @@ mod ringline_client {
+         /// Connections whose task did not start or that failed to connect,
+         /// including a failed TLS handshake.
+         pub connect_failures: Arc<AtomicU64>,
++        /// RINGLINE-9 diagnostic: responses per connection index in the
++        /// measured window, and in the whole run (warmup included);
++        /// `u64::MAX` in `per_conn_total` marks a connection that failed to
++        /// connect or whose task was not spawned.
++        pub per_conn_measured: Arc<Vec<AtomicU64>>,
++        pub per_conn_total: Arc<Vec<AtomicU64>>,
+     }
+ 
+     struct ClientHandler {
+@@ -122,10 +128,11 @@ mod ringline_client {
+                                 run_ringline_open_client(s, ol).await;
+                             }),
+                             None => spawn(async move {
+-                                run_ringline_client(s).await;
++                                run_ringline_client(s, idx).await;
+                             }),
+                         };
+                         if spawned.is_err() {
++                            state.per_conn_total[idx].store(u64::MAX, Ordering::Relaxed);
+                             eprintln!("  ringline client task for connection {idx} not spawned");
+                             state.connect_failures.fetch_add(1, Ordering::Relaxed);
+                         }
+@@ -211,12 +218,13 @@ mod ringline_client {
+         ringline::TlsClientConfig::from_rustls(std::sync::Arc::new(config))
+     }
+ 
+-    async fn run_ringline_client(state: Arc<ClientState>) {
++    async fn run_ringline_client(state: Arc<ClientState>, idx: usize) {
+         let msg_size = state.msg_size;
+ 
+         let conn = match connect_to(&state).await {
+             Ok(c) => c,
+             Err(e) => {
++                state.per_conn_total[idx].store(u64::MAX, Ordering::Relaxed);
+                 eprintln!("  ringline client connect failed: {e}");
+                 state.connect_failures.fetch_add(1, Ordering::Relaxed);
+                 return;
+@@ -277,6 +285,10 @@ mod ringline_client {
+             // operations finished in this pass, not one.
+             debug_assert_eq!(recorded, depth);
+             local_ops += depth as u64;
++            state.per_conn_total[idx].fetch_add(depth as u64, Ordering::Relaxed);
++            if state.measure.load(Ordering::Relaxed) {
++                state.per_conn_measured[idx].fetch_add(depth as u64, Ordering::Relaxed);
++            }
+             if local_ops >= 256 {
+                 state.ops.fetch_add(local_ops & !0xFF, Ordering::Relaxed);
+                 local_ops &= 0xFF;
+@@ -616,6 +628,10 @@ fn run_bench_ringline(
+     let lag = Arc::new(Mutex::new(Vec::new()));
+     let measure = Arc::new(AtomicBool::new(false));
+     let connect_failures = Arc::new(AtomicU64::new(0));
++    let per_conn_measured: Arc<Vec<AtomicU64>> =
++        Arc::new((0..num_clients).map(|_| AtomicU64::new(0)).collect());
++    let per_conn_total: Arc<Vec<AtomicU64>> =
++        Arc::new((0..num_clients).map(|_| AtomicU64::new(0)).collect());
+ 
+     let state = Arc::new(ringline_client::ClientState {
+         target: addr.parse().expect("invalid addr for ringline client"),
+@@ -634,6 +650,8 @@ fn run_bench_ringline(
+         tls,
+         tls_handshake_timeout,
+         connect_failures: connect_failures.clone(),
++        per_conn_measured: per_conn_measured.clone(),
++        per_conn_total: per_conn_total.clone(),
+     });
+ 
+     let client_rt = match ringline_client::RinglineClientRuntime::start(state, workers.max(1)) {
+@@ -659,6 +677,38 @@ fn run_bench_ringline(
+     std::thread::sleep(duration);
+     let elapsed = start.elapsed();
+     let cpu_after = process_cpu_time_ns();
++    measure.store(false, Ordering::Relaxed);
++    {
++        // RINGLINE-9 diagnostic: snapshot at the end of the measured window.
++        let mut failed = 0usize;
++        let mut zero_ever = 0usize;
++        let mut counts: Vec<u64> = Vec::with_capacity(num_clients);
++        for (m, t) in per_conn_measured.iter().zip(per_conn_total.iter()) {
++            let t = t.load(Ordering::Relaxed);
++            if t == u64::MAX {
++                failed += 1;
++                continue;
++            }
++            if t == 0 {
++                zero_ever += 1;
++            }
++            counts.push(m.load(Ordering::Relaxed));
++        }
++        counts.sort_unstable();
++        let zero = counts.iter().take_while(|&&c| c == 0).count();
++        let n = counts.len();
++        let q = |num: usize, den: usize| {
++            if n == 0 { 0 } else { counts[(n * num / den).min(n - 1)] }
++        };
++        eprintln!(
++            "per_conn clients={num_clients} failed={failed} opened={n} zero={zero} \
++             zero_ever={zero_ever} min={} p10={} median={} max={}",
++            q(0, 1),
++            q(1, 10),
++            q(1, 2),
++            counts.last().copied().unwrap_or(0)
++        );
++    }
+     stop.store(true, Ordering::Relaxed);
+ 
+     // Give tasks a moment to finish and push their histograms.
