@@ -12,9 +12,10 @@ Four runs per arm in ABBA order. In arm b, tcpdump ran in the sending guest from
 
 - A raw `SEND_ZC` probe (blocking socket, one send in flight) reported no copied
   notifications in 4/4 runs without a capture. With a capture, 78,571 to 78,778 of
-  about 237,000 notifications were copied (4/4 runs), and they were exactly the
-  notifications inside the capture window. A capture does make the kernel report
-  NIC sends as copied, for as long as it runs.
+  about 237,000 notifications were copied (4/4 runs), and they were the
+  notifications inside the capture window, to within the probe's 1 s tick
+  resolution. A capture does make the kernel report NIC sends as copied, for as
+  long as it runs.
 - ringline's `send` mode flagged all 8 NIC connections (`ringline/pool`
   `send_zc_copied=8`) within about 10 ms of the start, in every run of **both**
   arms. The no-capture control failed, so this rig cannot show whether a capture
