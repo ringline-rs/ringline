@@ -163,6 +163,21 @@ about. The homogeneous version of that gap is now known:
 | **forward stream, 64 conns** | **−34%** |
 | **forward stream, 1024 conns** | **−18%** |
 
+> RINGLINE-158: the echo row (and the "83% down" below) rests on
+> closed-loop `bench-client` counts, which until 0.7.0-alpha.340 could be
+> off by up to 255 operations per connection over the measured window, in
+> either direction (warmup operations counted, and a connection still
+> waiting at the end losing its last ones). With a 20 s window and the rates
+> in `experiments/recv-buffer-sweep/results/`, the bound 255 × C / (R × 20)
+> is 0.4–0.8% at 64 connections up to 4 KiB, 2.3–3.2% at 64 KiB, 8.3–11.4%
+> at 256 KiB and 29–39% at 1 MiB; at 1024 connections it is 6.2–37% at 256
+> B, 10–37% at 4 KiB, 42–70% at 64 KiB, 136–248% at 256 KiB and 752–2,579%
+> at 1 MiB. The forward-stream rows use `proxy-load` and are not affected.
+> The 1.03-second p99 below comes from the latency samples, not the
+> operation count, so this bound does not apply to it; until
+> 0.7.0-alpha.340 those samples included the warmup's operations. Not
+> rerun.
+
 **This is narrower than the case this entry opened with, and the entry should
 say so.** For request/response traffic the default is within ~6% of the best
 tuned geometry, so there is little burden for INC to remove — criterion 1's

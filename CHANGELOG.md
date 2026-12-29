@@ -2539,6 +2539,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- bench-client's closed-loop `ops/s`, `total_ops` and latency samples now
+  count exactly the operations that complete in the measured window
+  (RINGLINE-158). Each connection task added its count to the total in
+  multiples of 256 and the rest only when it returned, so up to 255
+  operations per connection were wrong: warmup operations were counted as
+  measured ones, and a task still waiting for a response when the run
+  stopped added nothing of its rest. Warmup operations' latency samples were
+  in the histogram too. The error grows with the connection count and
+  shrinks with the operations each connection completes: over loopback,
+  1,000 connections at 22 to 30 operations each in a 5 s window were
+  reported 54% high to 74% low, and 10,000 connections at 22 to 24 each
+  69% to 83% low. A figure from a closed-loop run before this fix is off by
+  up to `255 x connections` operations over its window. The open loop's
+  samples also stop at the end of the window, and a task still waiting
+  then keeps its samples.
+
 - A plaintext connection holding received bytes its task had not read was
   closed, and its task dropped with those bytes unread, when the runtime saw
   the peer reset the connection, through a failed send or a failed receive,

@@ -49,6 +49,16 @@ saturated in every run.
 | 64 KiB | +7.6% (48,204 vs 45,073) | -7.1% (20,803 vs 22,292) | 4.95%; 5.12% |
 | 2 KiB control | -0.02% | +0.06% | 1.36%; 1.27% |
 
+> RINGLINE-158: the ops/s and CPU per reply are closed-loop `bench-client`
+> counts, which until 0.7.0-alpha.340 could be off by up to 255 operations
+> per connection over the measured window, in either direction (warmup
+> operations counted, and a connection still waiting at the end losing its
+> last ones). At 16 connections and 8 s
+> (`experiments/ringline-148-region-fallback-ab.toml`) the bound is 255 × 16
+> / (R × 8): 0.35–0.45% at 16 KiB, 1.06–1.13% at 64 KiB (48,204 and 45,073
+> ops/s), under the 64 KiB floor of 4.95%. The 2 KiB rate is not recorded
+> here. Not rerun.
+
 The fallback wins at both subject sizes, beyond the floor. The control shows no
 knob effect. A fixed-buffer zero-copy send that the kernel copies still costs a
 notification completion per send. The copy path does not, and at 16 KiB it also
