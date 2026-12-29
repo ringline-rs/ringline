@@ -17,7 +17,8 @@ const SERVER: &str = env!("CARGO_BIN_EXE_bench-server");
 /// after SIGTERM. Answers have their own [`ANSWER_LIMIT`]; exit is not timed.
 const LIMIT: Duration = Duration::from_secs(30);
 
-/// How long the replies of one round, or of the burst, may take.
+/// How long the replies of one round may take, and how long one read of the
+/// burst's reply may wait.
 const ANSWER_LIMIT: Duration = Duration::from_secs(10);
 
 const MSG: usize = 256;
@@ -171,17 +172,18 @@ fn every_request_is_answered(mode: &str) -> String {
 }
 
 /// Sends [`BURST`] bytes on a new connection without waiting for replies,
-/// and checks that all of them come back, in order. The handler's first
-/// `with_data` sees more bytes than the send pool holds, so `send` refuses
-/// the reply with `InvalidInput`.
+/// and checks that all of them come back, in order. In copy mode on the
+/// io_uring builds a read normally returns more bytes than the send pool
+/// holds, and `send` refuses that reply with `InvalidInput`. Forward mode
+/// sends the burst from the send slab, and mio refuses nothing.
 fn burst_is_echoed(server: &Server, mode: &str) {
     let c = TcpStream::connect(server.addr).expect("connect to bench-server");
     c.set_nodelay(true).expect("set TCP_NODELAY");
     let request: Vec<u8> = (0..BURST).map(|i| (i % 251) as u8).collect();
     let mut writer = c.try_clone().expect("clone the stream");
     let sent = request.clone();
-    // Written from another thread: the server echoes while the burst
-    // arrives, and both sockets' buffers are smaller than the burst.
+    // Written from another thread, so that the test does not depend on the
+    // socket buffers holding the burst.
     let write = std::thread::spawn(move || writer.write_all(&sent));
     let mut reader = c;
     reader

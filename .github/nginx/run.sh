@@ -5,10 +5,15 @@
 # Prints the environment the tests read. In CI the output goes to $GITHUB_ENV.
 # A self-signed certificate for localhost and 127.0.0.1 is generated in a new
 # temporary directory; the tests trust that certificate and nothing else.
+#
+# The image comes from the first registry that serves nginx:1.28.0 (ECR
+# Public, then mirror.gcr.io, then Docker Hub; see ../containers/pull.sh).
+# NGINX_IMAGE, when set, is pulled as given instead.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
-image=${NGINX_IMAGE:-public.ecr.aws/docker/library/nginx:1.28.0}
+# shellcheck source=SCRIPTDIR/../containers/pull.sh
+. "$here/../containers/pull.sh"
 dir=$(mktemp -d)
 name=${NGINX_CONTAINER:-ringline-nginx}
 
@@ -20,15 +25,15 @@ head -c $((1 << 20)) /dev/zero | tr '\0' 'x' > "$dir/large"
 # nginx's worker runs as the image's nginx user and serves /srv/large.
 chmod 644 "$dir/key.pem" "$dir/cert.pem" "$dir/large"
 
-docker rm -f "$name" >/dev/null 2>&1 || true
-# `docker run` pulls once. Retry here, as Actions does for service containers.
-if ! docker image inspect "$image" >/dev/null 2>&1; then
-    for delay in 5 15 0; do
-        docker pull "$image" >&2 && break
-        sleep "$delay"
-    done
+if [[ -n ${NGINX_IMAGE:-} ]]; then
+    pull_ref "$NGINX_IMAGE" || { echo "run.sh: could not pull $NGINX_IMAGE" >&2; exit 1; }
+    image=$NGINX_IMAGE
+else
+    image=$(pull_image nginx:1.28.0)
 fi
-docker run -d --name "$name" \
+
+"$docker" rm -f "$name" >/dev/null 2>&1 || true
+"$docker" run -d --name "$name" \
     -p 8443:8443/tcp -p 8443:8443/udp \
     -v "$here/nginx.conf:/etc/nginx/nginx.conf:ro" \
     -v "$dir/cert.pem:/certs/cert.pem:ro" \
@@ -45,7 +50,7 @@ for _ in $(seq 1 30); do
 done
 if ! curl -sS --cacert "$dir/cert.pem" --resolve localhost:8443:127.0.0.1 \
     https://localhost:8443/ >&2; then
-    docker logs "$name" >&2
+    "$docker" logs "$name" >&2
     exit 1
 fi
 

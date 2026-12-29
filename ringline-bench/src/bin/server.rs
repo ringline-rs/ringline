@@ -978,10 +978,12 @@ fn run_ringline(cfg: EchoCfg) {
     /// slab, had no room (or a bounded send on the connection was waiting),
     /// or with `InvalidInput`, when the reply needs more send-pool slots than
     /// the pool has. Each was resent with `send_admitted`, which waits for
-    /// pool capacity and sends a reply larger than the pool in pieces, so a
-    /// refusal delays a reply and does not drop it. A nonzero count means
-    /// some replies waited for capacity and went out as copy sends, so the
-    /// run did not measure only the send call it names. Printed at shutdown.
+    /// pool capacity and sends a reply larger than the pool in pieces. On a
+    /// TLS connection a pool of one or two slots is too small for one piece;
+    /// that resend fails and is counted in [`ECHO_SEND_FAILED`]. A nonzero
+    /// count means some replies waited for capacity and went out as copy
+    /// sends, so the run did not measure only the send call it names. Printed
+    /// at shutdown.
     static ECHO_REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     /// Replies the `copy` and `forward` arms' first send failed for any other
     /// reason, usually that the peer has gone (`BrokenPipe`, `NotConnected`),
@@ -1011,8 +1013,9 @@ fn run_ringline(cfg: EchoCfg) {
     }
 
     /// Sends the reply [`keep_refused`] kept, waiting for send-pool capacity.
-    /// Returns false when it could not be sent. A peer that closes while the
-    /// task waits here is noticed only once capacity frees and the send runs.
+    /// Returns false when it could not be sent. A peer that closes with a FIN
+    /// while the task waits here is noticed only once capacity frees and the
+    /// send runs; a reset ends the wait at once.
     async fn resend_refused(tx: &mut ringline::SendHalf, resend: &mut Vec<u8>) -> bool {
         if resend.is_empty() {
             return true;
