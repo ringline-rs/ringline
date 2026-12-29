@@ -60,7 +60,7 @@ name = "RINGLINE-153 wake slab A/B"
 
 [params]
 repo     = "https://github.com/ringline-rs/ringline"
-main_rev = "216bf855258309dc5ad258b75efb7590142712ad"
+main_rev = "e9c98c60b8585cd33c0ddddd02c2bf8bc58268e9"
 rounds   = "8"
 secs     = "2"
 bench    = "wake-contention-bench.rs"
