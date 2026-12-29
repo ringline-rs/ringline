@@ -428,41 +428,24 @@ static STALE_FILL_OUTCOME: Mutex<Option<String>> = Mutex::new(None);
 static FLUSHED: AtomicBool = AtomicBool::new(false);
 /// Bytes `WriteFlush` writes before it flushes; set by the test.
 static FLUSH_PAYLOAD: AtomicUsize = AtomicUsize::new(0);
+/// Set once `WriteFlush` has queued them all in ringline.
+static WRITTEN: AtomicBool = AtomicBool::new(false);
 
-/// A payload the server's socket cannot take whole while the peer reads
-/// nothing, so `flush` has sends left to wait for.
+/// More bytes than the kernel takes from the server while the client reads
+/// nothing, so `flush` has sends to wait for.
 ///
-/// On Linux the payload exceeds the larger of `net.ipv4.tcp_wmem`'s maximum
-/// and `net.core.wmem_max` by 1 MiB. tcp(7) gives `tcp_wmem`'s maximum as the
-/// largest send buffer TCP uses when the application has not set `SO_SNDBUF`,
-/// and the buffer counts more than the payload's bytes (below, 4,025,792 for
-/// 3,264,512 queued), so it cannot hold the payload. A fixed 3.2 MB was not
-/// enough on a Linux 7.2 host with both at 4194304: with the peer reading
-/// nothing, the server socket's send buffer grew to 4194304 (`ss -tm`:
-/// `tb4194304`, `w4025792`) and took all 3,276,800 bytes (3,264,512 in its
-/// send queue, 12,288 in the client's receive queue), so `flush` rightly
-/// resolved (RINGLINE-162). With this function's 5,242,880 bytes on that
-/// host, the socket held 3,407,872 at the same point (3,395,584 queued,
-/// 12,288 delivered) and ringline the rest, and `flush` waited. Elsewhere,
-/// and where `/proc` cannot be read, it is 3.2 MB.
+/// tcp(7) gives the maximum in `net.ipv4.tcp_wmem` as the largest send
+/// buffer of a socket that has not set `SO_SNDBUF`. The 1 MiB on top covers
+/// the client's receive buffer. 12 MiB is above the default maxima of Linux
+/// and macOS (4 MiB), and is used where that file cannot be read.
 fn flush_payload_len() -> usize {
-    const BASE: usize = 200 * 16384;
-    #[cfg(target_os = "linux")]
-    {
-        let read = |path: &str| -> usize {
-            std::fs::read_to_string(path)
-                .ok()
-                .and_then(|s| s.split_whitespace().last()?.parse().ok())
-                .unwrap_or(0)
-        };
-        let ceiling = read("/proc/sys/net/ipv4/tcp_wmem").max(read("/proc/sys/net/core/wmem_max"));
-        // A whole number of 16 KiB chunks above the ceiling.
-        BASE.max((ceiling + (1 << 20)).div_ceil(16384) * 16384)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        BASE
-    }
+    let largest_send_buffer = std::fs::read_to_string("/proc/sys/net/ipv4/tcp_wmem")
+        .ok()
+        .and_then(|s| s.split_whitespace().last()?.parse::<usize>().ok())
+        .unwrap_or(0);
+    (largest_send_buffer + (1 << 20))
+        .max(12 << 20)
+        .next_multiple_of(16384)
 }
 
 fn outcome(r: std::io::Result<usize>) -> String {
@@ -575,11 +558,12 @@ impl AsyncEventHandler for WriteFlush {
     fn on_accept(&self, conn: Connection) -> impl Future<Output = ()> + 'static {
         async move {
             let mut stream = ConnStream::new(conn);
-            // Larger than the server's send buffer can grow to, and the
-            // client does not read at first, so the kernel cannot take it
-            // all (`flush_payload_len`).
             let big = vec![0x5Au8; FLUSH_PAYLOAD.load(Ordering::SeqCst)];
-            if stream.write_all(&big).await.is_err() || stream.flush().await.is_err() {
+            if stream.write_all(&big).await.is_err() {
+                return;
+            }
+            WRITTEN.store(true, Ordering::SeqCst);
+            if stream.flush().await.is_err() {
                 return;
             }
             FLUSHED.store(true, Ordering::SeqCst);
@@ -721,14 +705,15 @@ fn stream_fill_buf_after_close_returns_reset_error() {
 #[test]
 fn stream_flush_waits_for_queued_sends() {
     FLUSHED.store(false, Ordering::SeqCst);
+    WRITTEN.store(false, Ordering::SeqCst);
     let payload = flush_payload_len();
     FLUSH_PAYLOAD.store(payload, Ordering::SeqCst);
     let (shutdown, handles) = RinglineBuilder::new(
         test_config_builder()
-            // `poll_write` fails, rather than waits, when the pool is full,
-            // so the pool holds the whole payload, with room to spare.
+            // Holds the whole payload: `poll_write` does not wait for a slot.
             .send_pool(
-                u16::try_from(payload / 16384 + 64).expect("payload fits a u16 pool"),
+                u16::try_from(payload / 16384 + 64)
+                    .expect("tcp_wmem's maximum is too large for this test's send pool"),
                 16384,
             )
             .build()
@@ -743,6 +728,16 @@ fn stream_flush_waits_for_queued_sends() {
     client
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
+    for _ in 0..1000 {
+        if WRITTEN.load(Ordering::SeqCst) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        WRITTEN.load(Ordering::SeqCst),
+        "the handler did not queue its writes"
+    );
     // Not reading: the queued sends cannot all complete.
     std::thread::sleep(Duration::from_millis(500));
     assert!(
