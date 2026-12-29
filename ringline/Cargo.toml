@@ -1,6 +1,6 @@
 [package]
 name = "ringline"
-version = "0.7.0-alpha.336"
+version = "0.7.0-alpha.337"
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true

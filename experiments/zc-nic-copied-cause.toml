@@ -1,35 +1,43 @@
-# RINGLINE-156: which SEND_ZC submissions on a NIC TCP connection report
-# IORING_NOTIF_USAGE_ZC_COPIED with no capture running: only short-result
-# ones (and resubmits after -EAGAIN), or also full-result ones sent while
-# earlier notifications are outstanding (coalescing into queued skbs)?
+# RINGLINE-156: on a NIC TCP connection that sends as ringline does, which
+# zero-copy submission's notification is the first to report
+# IORING_NOTIF_USAGE_ZC_COPIED with no capture running: one with a short
+# main-CQE result or a resubmit after -EAGAIN (candidate a), or a
+# full-result submission on a connection that has had neither (candidate b,
+# coalescing into queued skbs while earlier notifications are outstanding)?
 #
 # Sink on a guest on hv02 (z1), sender on a guest on hv01 (z2), over the
 # data network (X710 LAG), as RINGLINE-146's zc-capture-flagging.toml.
 # experiments/zc-nic-copied-probe.rs (uploaded as an artifact) is built in
 # both guests at {ref}; the sender also builds experiments/zc-capture-probe.rs
-# from the clone for the ringline reference runs. No capture runs anywhere.
+# from the clone for the two ringline reference runs. No capture runs.
 #
-# Probe `deep`: one TCP connection (TCP_NODELAY), 16 KiB SEND_ZC with
-# MSG_DONTWAIT and IORING_SEND_ZC_REPORT_USAGE, one main op in flight at a
-# time (ringline's per-connection send queue), at most DEPTH submissions
-# whose notification has not arrived. Short / -EAGAIN results wait on
-# POLL_ADD(POLLOUT) and resubmit the rest. Per submission it records
-# requested length, result, what preceded it, whether an -EAGAIN came
-# earlier on the connection, notifications outstanding at submit, and the
-# notification's copied flag; it prints CELL / OUTST / SUMMARY lines.
+# Probe `ring`: one ring set up as a ringline worker's (SINGLE_ISSUER,
+# COOP_TASKRUN, DEFER_TASKRUN, CQ 65536), 8 connections at a time held in
+# its fixed file table, 16 KiB sends with MSG_DONTWAIT, TCP_NODELAY and
+# IORING_SEND_ZC_REPORT_USAGE, one main send in flight per connection, the
+# next submitted on the main CQE. Short / -EAGAIN results wait on
+# POLL_ADD(POLLOUT) and resubmit the rest. Each submission is categorised
+# (full_none, full_after_short, full_after_eagain, rest_after_short, short,
+# resub_eagain) and matched to its notification.
 #
-# Arms (only DEPTH varies on the NIC): d1, d2, d4 (as filed) and d64 (an
-# extra arm, nearer ringline, whose notifications do not gate its sends).
-# Control: arm L, loopback depth 4 (known positive, expect ~100% copied).
-# {runs} rounds, {secs} s per run; odd rounds L d1 d2 d4 d64, even rounds
-# reversed (ABBA rotation). A ringline `send` reference run (8 conns, 5 s,
-# window 4, zc-capture-probe.rs) before the first and after the last round.
+# Arms (short runs: 64 connections, 8 at a time, 300 messages each):
+#   R  SENDMSG_ZC, outstanding notifications not limited (the main arm)
+#   R1 as R, at most 1 outstanding notification per connection
+#   Z  as R with SEND_ZC
+#   B  as R with SO_SNDBUF=20000, so short and -EAGAIN results occur
+#   L  as R on loopback (control, known positive: ~100% copied)
+# {runs} rounds, the arm order rotated by one each round; then one long run
+# per arm (8 connections for {long_secs} s). A ringline `send` reference run
+# (8 conns, 5 s, window 4) before the first and after the last round.
 #
-# Prediction: copied reports come predominantly from short-result
-# submissions or resubmits after -EAGAIN. Refuted if full-result fresh
-# submissions with no earlier -EAGAIN on the connection report copied at
-# above 1% of such submissions in an NIC arm.
-# Validity: enomem = 0 in every NIC run; L shows ~100% copied.
+# Prediction: the first copied report on a connection comes predominantly
+# from a short-result submission or a resubmit after -EAGAIN. Refuted if in
+# arm R more than 1% of full_none submissions report copied, with at least
+# 1,000 full_none submissions in the arm (pointing at coalescing).
+# Validity: L ~100% copied; enomem = 0; every run's exit code 0; at least
+# one short or -EAGAIN result in B; send_zc_copied = 8 in both ringline
+# reference runs. An all-zero R means the probe does not reproduce
+# ringline's flagging and neither candidate is confirmed.
 #
 #   systemslab artifact upload experiments/zc-nic-copied-probe.rs --context "$CTX"
 #   systemslab submit experiments/zc-nic-copied-cause.toml --context "$CTX" -p probe_artifact=<id>
@@ -43,8 +51,8 @@ image          = "debian-13-6.12"
 server_ip      = "172.31.0.1"
 client_ip      = "172.31.0.2"
 port           = "9156"
-secs           = "10"
 runs           = "4"
+long_secs      = "10"
 
 # ── sink: hv02 ─────────────────────────────────────────────────────────────
 
@@ -186,30 +194,51 @@ IF=$(ip -o -4 addr show | awk -v ip={client_ip} '$4 ~ "^"ip"/" {print $2}')
   sleep 1
 
   echo "== REF n=0 ringline send"
-  $R send {server_ip}:{port} 8 5 16384 4 > out.txt 2>&1; rc=$?
+  timeout 120 $R send {server_ip}:{port} 8 5 16384 4 > out.txt 2>&1; rc=$?
   grep -E '^(START|SUMMARY|CONN)' out.txt
   echo "RC ref n=0 rc=$rc"
 
+  # arm -> TARGET MAXOUT OP SNDBUF
+  args() {
+    case $1 in
+      R)  echo "{server_ip}:{port} 0 sendmsg 0" ;;
+      R1) echo "{server_ip}:{port} 1 sendmsg 0" ;;
+      Z)  echo "{server_ip}:{port} 0 send 0" ;;
+      B)  echo "{server_ip}:{port} 0 sendmsg 20000" ;;
+      L)  echo "127.0.0.1:{port} 0 sendmsg 0" ;;
+    esac
+  }
+  arms="R R1 Z B L"
+  # Round r runs the arms rotated left by r-1.
   order=""
   for r in $(seq 1 {runs}); do
-    if [ $((r % 2)) -eq 1 ]; then order="$order L 1 2 4 64"; else order="$order 64 4 2 1 L"; fi
+    k=$(( (r - 1) % 5 ))
+    rot=$(echo $arms $arms | cut -d' ' -f$((k + 1))-$((k + 5)))
+    order="$order $rot"
   done
   echo "ORDER $order"
   n=0
   for arm in $order; do
     n=$((n+1))
-    echo "== RUN n=$n arm=$arm"
-    if [ $arm = L ]; then
-      timeout 120 $B deep 127.0.0.1:{port} {secs} 16384 4 > out.txt 2>&1; rc=$?
-    else
-      timeout 120 $B deep {server_ip}:{port} {secs} 16384 $arm > out.txt 2>&1; rc=$?
-    fi
+    set -- $(args $arm)
+    echo "== RUN n=$n arm=$arm kind=short"
+    timeout 120 $B ring $1 64 8 300 60 16384 $2 $3 $4 8 > out.txt 2>&1; rc=$?
     cat out.txt
+    echo "ARMSUM n=$n arm=$arm kind=short rc=$rc $(grep '^SUMMARY' out.txt)"
+    echo "RC n=$n arm=$arm rc=$rc"
+  done
+  for arm in $arms; do
+    n=$((n+1))
+    set -- $(args $arm)
+    echo "== RUN n=$n arm=$arm kind=long"
+    timeout 120 $B ring $1 8 8 0 {long_secs} 16384 $2 $3 $4 8 > out.txt 2>&1; rc=$?
+    cat out.txt
+    echo "ARMSUM n=$n arm=$arm kind=long rc=$rc $(grep '^SUMMARY' out.txt)"
     echo "RC n=$n arm=$arm rc=$rc"
   done
 
   echo "== REF n=99 ringline send"
-  $R send {server_ip}:{port} 8 5 16384 4 > out.txt 2>&1; rc=$?
+  timeout 120 $R send {server_ip}:{port} 8 5 16384 4 > out.txt 2>&1; rc=$?
   grep -E '^(START|SUMMARY|CONN)' out.txt
   echo "RC ref n=99 rc=$rc"
   kill $LSINK
@@ -229,5 +258,16 @@ mode = "stop"
 
 [[jobs.steps]]
 type = "shell"
-label = "check runs finished"
-command = "grep -q '^ALLDONE' run.log && ! grep -qE 'rc=[1-9]|PRLIMIT FAILED' run.log || { grep -E 'RC |PRLIMIT' run.log; exit 1; }"
+label = "check runs and validity"
+command = """
+set -u
+ok=1
+grep -q '^ALLDONE' run.log || { echo "INVALID: no ALLDONE"; ok=0; }
+grep -E '^RC .*rc=[1-9]|PRLIMIT FAILED' run.log && { echo "INVALID: a run exited non-zero"; ok=0; }
+grep '^ARMSUM' run.log | grep -v ' enomem=0 ' && { echo "INVALID: enomem != 0"; ok=0; }
+grep -E '^SUMMARY send_zc_copied' run.log | grep -v 'send_zc_enomem=0 ' && echo "NOTE: ringline reference run had send_zc_enomem != 0"
+awk '/^ARMSUM/ && / arm=L / { for (i=1;i<=NF;i++) { split($i,kv,"="); v[kv[1]]=kv[2] } if (v["notifs"]==0 || v["copied"]/v["notifs"] < 0.99) bad=1; print "VALID L n=" v["n"] " copied=" v["copied"] "/" v["notifs"] } END { exit bad }' run.log || { echo "INVALID: L below 99% copied"; ok=0; }
+awk '/^ARMSUM/ && / arm=B / { for (i=1;i<=NF;i++) { split($i,kv,"="); v[kv[1]]=kv[2] } s+=v["short"]+v["eagain"] } END { print "VALID B short+eagain=" s; exit (s==0) }' run.log || echo "NOTE: no short or -EAGAIN result in B; candidate (a) not exercised"
+echo "VALID ref: $(grep -cE '^SUMMARY send_zc_copied=8 ' run.log) of 2 ringline reference runs with send_zc_copied=8"
+[ $ok = 1 ]
+"""

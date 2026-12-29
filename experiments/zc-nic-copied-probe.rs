@@ -1,53 +1,97 @@
-//! Which `SEND_ZC` submissions on a NIC TCP connection report
-//! `IORING_NOTIF_USAGE_ZC_COPIED` with no capture running: those whose main
-//! CQE result is short (or that follow an `-EAGAIN`), or also full-result
-//! ones sent while earlier submissions' notifications are outstanding
-//! (RINGLINE-156)?
+//! Which zero-copy submission on a NIC TCP connection that sends as
+//! ringline does is the first to report `IORING_NOTIF_USAGE_ZC_COPIED` with
+//! no capture running: one whose main CQE result is short, a resubmit after
+//! `-EAGAIN`, or a full-result submission on a connection that has had
+//! neither (RINGLINE-156)?
 //!
 //! Usage:
 //!   zc_nic_copied_probe sink ADDR
-//!   zc_nic_copied_probe deep TARGET SECS SIZE DEPTH [SNDBUF]
+//!   zc_nic_copied_probe ring TARGET TOTAL CONC MSGS SECS SIZE MAXOUT OP SNDBUF SAMPLE
 //!
 //! `sink`: accepts TCP connections on ADDR and reads and discards
 //! everything, one thread per connection, until killed.
 //!
-//! `deep`: no ringline. One TCP connection to TARGET with `TCP_NODELAY` set
-//! (ringline's default). Sends SIZE-byte messages with `IORING_OP_SEND_ZC`,
-//! msg flags `MSG_DONTWAIT` (ringline's `STREAM_SEND_FLAGS`) and
-//! `IORING_SEND_ZC_REPORT_USAGE`, for SECS seconds. As in ringline's
-//! per-connection send queue, one submission's main operation is in flight
-//! at a time: the next is submitted after the previous main CQE. DEPTH caps
-//! the submissions whose notification has not yet arrived (counting the one
-//! being submitted): DEPTH=1 waits for each notification before the next
-//! submission, as RINGLINE-146's `raw` mode did. A main CQE short of the
-//! requested length, or `-EAGAIN`, arms a one-shot `POLL_ADD(POLLOUT)` and
-//! then resubmits the rest of the message (ringline's `wait_for_room`).
+//! `ring`: no ringline. One io_uring set up as a ringline worker's ring is
+//! (`SINGLE_ISSUER | COOP_TASKRUN | DEFER_TASKRUN`, 128-byte SQEs, 32-byte
+//! CQEs, CQ 65536, halved on a setup ENOMEM) carries CONC TCP connections at a time to TARGET, each
+//! with `TCP_NODELAY` (ringline's default) and held only through the ring's
+//! fixed file table for its sends and polls. TOTAL connections are opened in
+//! all: when one has sent MSGS messages of SIZE bytes and every notification
+//! of it has arrived, it is closed and a new one takes its slot. MSGS = 0
+//! sends until SECS. SECS caps the run in every case.
 //!
-//! SNDBUF, when given and non-zero, sets `SO_SNDBUF` (used only to
-//! exercise the short and `-EAGAIN` paths when testing the probe).
+//! As ringline's per-connection send queue does, a connection has one main
+//! send in flight at a time, and its next submission goes out when the main
+//! CQE arrives, not the notification. MAXOUT caps a connection's
+//! submissions whose notification has not arrived (0: no cap, as ringline).
+//! OP is `sendmsg` (`IORING_OP_SENDMSG_ZC`, ringline's op for an
+//! unregistered guard) or `send` (`IORING_OP_SEND_ZC`). Msg flags are
+//! `MSG_DONTWAIT` (ringline's `STREAM_SEND_FLAGS`) and every submission
+//! sets `IORING_SEND_ZC_REPORT_USAGE`. A main CQE short of the requested
+//! length, or `-EAGAIN`, arms a one-shot `POLL_ADD(POLLOUT)` on the fixed
+//! file and then resubmits the rest of the message (ringline's
+//! `wait_for_room`). `-ENOMEM` is resubmitted at once. SNDBUF, when
+//! non-zero, sets `SO_SNDBUF`. The send buffer is one read-only SIZE-byte
+//! buffer shared by every submission.
 //!
-//! Each submission is recorded: requested length, main CQE result, what
-//! preceded it (`fresh`: the previous submission completed its message;
-//! `after_short`: the rest of a message after a short result;
-//! `after_eagain`: a resubmit after `-EAGAIN`), whether any `-EAGAIN` came
-//! earlier on the connection, the notifications outstanding when it was
-//! submitted, and its notification's copied flag. Submissions that sent 0
-//! bytes (`-EAGAIN`, `-ENOMEM`, 0) are counted apart and their notifications
-//! are not (ringline's `take_unsent_notif` discounts them).
+//! Each submission is matched to its notification by `user_data` (conn
+//! slot, conn id, per-connection sequence) and `IORING_CQE_F_MORE`, and is
+//! put in one category:
+//!   - `resub_eagain`: sent bytes, and the previous submission on the
+//!     connection returned `-EAGAIN` (candidate a);
+//!   - `short`: sent fewer bytes than requested (candidate a);
+//!   - `rest_after_short`: the rest of a message after a short result, sent
+//!     in full;
+//!   - `full_none`: a new message sent in full on a connection that has had
+//!     no short result and no `-EAGAIN` before it (candidate b's
+//!     population);
+//!   - `full_after_short`: as `full_none`, after an earlier short result
+//!     and no earlier `-EAGAIN`;
+//!   - `full_after_eagain`: as `full_none`, after an earlier `-EAGAIN`.
+//! Submissions that sent nothing (`-EAGAIN`, `-ENOMEM`, 0) are counted
+//! apart; ringline's `take_unsent_notif` discounts their notifications.
 //!
-//! Output: a TICK line per second; at the end CELL lines (prev kind x result
-//! class: n, copied), OUTST lines (full-result fresh submissions with no
-//! earlier `-EAGAIN`, by notifications outstanding at submit), FIRSTCOPIED
-//! with the first copied submission and the 8 before it, and a SUMMARY line.
-use std::collections::HashMap;
+//! Output: per connection a CONN line (first copied submission's sequence
+//! and category, first short and first `-EAGAIN`); SUB lines with the first
+//! 64 submissions of the first SAMPLE connections; CAT lines (n, copied per
+//! category); CATDIST lines by submissions since the connection's last short
+//! or `-EAGAIN` result (since its start when it had none); CATOUT lines by
+//! the connection's notifications outstanding at submit; FIRSTCAT lines
+//! (connections whose first copied report was in each category); SUMMARY.
 use std::io::Read;
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::os::fd::AsRawFd;
 use std::time::{Duration, Instant};
 
 /// `IORING_SEND_ZC_REPORT_USAGE` and `IORING_NOTIF_USAGE_ZC_COPIED`.
 const REPORT_USAGE: u16 = 1 << 3;
 const ZC_COPIED: u32 = 1 << 31;
-const POLL_UD: u64 = u64::MAX;
+const KIND_POLL: u64 = 1 << 63;
+const SUB_PRINT: u64 = 64;
+
+const CATS: [&str; 6] = [
+    "full_none",
+    "full_after_short",
+    "full_after_eagain",
+    "rest_after_short",
+    "short",
+    "resub_eagain",
+];
+const NBUCKET: usize = 8;
+const BUCKETS: [&str; NBUCKET] = ["0", "1", "2-3", "4-7", "8-15", "16-31", "32-63", "64+"];
+
+fn bucket(v: u64) -> usize {
+    match v {
+        0 => 0,
+        1 => 1,
+        2..=3 => 2,
+        4..=7 => 3,
+        8..=15 => 4,
+        16..=31 => 5,
+        32..=63 => 6,
+        _ => 7,
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Prev {
@@ -64,9 +108,6 @@ impl Prev {
             Prev::AfterEagain => "after_eagain",
         }
     }
-    fn idx(self) -> usize {
-        self as usize
-    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -75,18 +116,57 @@ struct Rec {
     t_us: u64,
     req: u32,
     prev: Prev,
+    short_before: bool,
     eagain_before: bool,
-    outstanding: u32,
+    /// Submissions since the last short or `-EAGAIN` result on the
+    /// connection, or since its start.
+    dist: u64,
+    conn_out: u32,
+    ring_out: u32,
     result: Option<i32>,
     copied: Option<bool>,
-    /// Set from the main CQE's `F_MORE`: a notification will follow.
     notif_due: bool,
 }
 
 impl Rec {
-    fn finished(&self) -> bool {
-        self.result.is_some() && (!self.notif_due || self.copied.is_some())
+    /// Category index into `CATS`; None for a submission that sent nothing.
+    fn cat(&self) -> Option<usize> {
+        let res = self.result?;
+        if res <= 0 {
+            return None;
+        }
+        Some(if self.prev == Prev::AfterEagain {
+            5
+        } else if (res as u32) < self.req {
+            4
+        } else if self.prev == Prev::AfterShort {
+            3
+        } else if self.eagain_before {
+            2
+        } else if self.short_before {
+            1
+        } else {
+            0
+        })
     }
+}
+
+fn fmt_rec(r: &Rec) -> String {
+    format!(
+        "seq={} t_us={} req={} res={} prev={} short_before={} eagain_before={} dist={} conn_out={} ring_out={} copied={} cat={}",
+        r.seq,
+        r.t_us,
+        r.req,
+        r.result.map_or("none".into(), |v| v.to_string()),
+        r.prev.name(),
+        r.short_before as u8,
+        r.eagain_before as u8,
+        r.dist,
+        r.conn_out,
+        r.ring_out,
+        r.copied.map_or("none".into(), |v| (v as u8).to_string()),
+        r.cat().map_or("unsent", |c| CATS[c]),
+    )
 }
 
 fn sink(addr: SocketAddr) {
@@ -105,313 +185,429 @@ fn sink(addr: SocketAddr) {
     }
 }
 
-/// Counts of one category: submissions with a notification that was
-/// accounted, and how many of those reported copied.
 #[derive(Default, Clone, Copy)]
 struct Cell {
     n: u64,
     copied: u64,
 }
 
+impl Cell {
+    fn add(&mut self, copied: bool) {
+        self.n += 1;
+        self.copied += copied as u64;
+    }
+}
+
+#[derive(Default)]
 struct Stats {
-    // [prev][class]: class 0 = full, 1 = short (sent >0 but < req).
-    cells: [[Cell; 2]; 3],
-    // Full-result fresh submissions with no earlier -EAGAIN, by outstanding.
-    outst: Vec<Cell>,
+    cat: [Cell; 6],
+    dist: [[Cell; NBUCKET]; 6],
+    out: [[Cell; NBUCKET]; 6],
+    /// Connections whose first copied report was in each category; [6] none.
+    first: [u64; 7],
+    conns: u64,
+    subs: u64,
+    notifs: u64,
+    copied: u64,
     unsent: u64,
     unsent_copied: u64,
     eagain: u64,
+    short: u64,
     enomem: u64,
     zero: u64,
-    bytes: u64,
-    notifs: u64,
-    copied: u64,
     no_notif: u64,
+    bytes: u64,
+    max_conn_out: u32,
+    max_ring_out: u32,
 }
 
-fn account(st: &mut Stats, r: &Rec, depth: usize) {
-    let res = r.result.unwrap();
-    let copied = r.copied.unwrap_or(false);
-    if res <= 0 {
-        st.unsent += 1;
-        st.unsent_copied += copied as u64;
-        return;
-    }
-    if r.copied.is_none() {
-        st.no_notif += 1;
-        return;
-    }
-    st.notifs += 1;
-    st.copied += copied as u64;
-    let class = if res as u32 == r.req { 0 } else { 1 };
-    let c = &mut st.cells[r.prev.idx()][class];
-    c.n += 1;
-    c.copied += copied as u64;
-    if class == 0 && r.prev == Prev::Fresh && !r.eagain_before {
-        let o = (r.outstanding as usize).min(depth);
-        let c = &mut st.outst[o];
-        c.n += 1;
-        c.copied += copied as u64;
-    }
+struct Conn {
+    id: u64,
+    _stream: TcpStream,
+    recs: Vec<Rec>,
+    msgs_done: u64,
+    off: usize,
+    next_prev: Prev,
+    short_seen: bool,
+    eagain_seen: bool,
+    /// Sequence after the last short or `-EAGAIN` result.
+    dist_base: u64,
+    main_busy: bool,
+    poll_busy: bool,
+    out: u32,
+    iov: Box<libc::iovec>,
+    msg: Box<libc::msghdr>,
 }
 
-fn fmt_rec(r: &Rec) -> String {
-    format!(
-        "seq={} t_us={} req={} res={} prev={} eagain_before={} outstanding={} copied={}",
-        r.seq,
-        r.t_us,
-        r.req,
-        r.result.map_or("none".into(), |v| v.to_string()),
-        r.prev.name(),
-        r.eagain_before as u8,
-        r.outstanding,
-        r.copied.map_or("none".into(), |v| (v as u8).to_string()),
-    )
-}
-
-fn deep(target: SocketAddr, secs: u64, size: usize, depth: usize, sndbuf: i32) {
-    use io_uring::{IoUring, opcode, types};
-    use std::os::fd::AsRawFd;
-    assert!(depth >= 1);
-    let c = TcpStream::connect(target).expect("connect");
-    c.set_nodelay(true).expect("nodelay");
-    if sndbuf > 0 {
-        let rc = unsafe {
-            libc::setsockopt(
-                c.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_SNDBUF,
-                &sndbuf as *const i32 as *const libc::c_void,
-                4,
-            )
-        };
-        assert_eq!(rc, 0, "SO_SNDBUF");
+fn finish_conn(st: &mut Stats, c: &Conn, sample: u64) {
+    st.conns += 1;
+    let mut first: Option<&Rec> = None;
+    let mut first_short = None;
+    let mut first_eagain = None;
+    let (mut notifs, mut copied) = (0u64, 0u64);
+    for r in &c.recs {
+        let res = r.result.expect("main CQE missing");
+        if res > 0 && (res as u32) < r.req && first_short.is_none() {
+            first_short = Some(r.seq);
+        }
+        if res == -libc::EAGAIN && first_eagain.is_none() {
+            first_eagain = Some(r.seq);
+        }
+        let cp = r.copied.unwrap_or(false);
+        match r.cat() {
+            None => {
+                st.unsent += 1;
+                st.unsent_copied += cp as u64;
+            }
+            Some(_) if r.copied.is_none() => st.no_notif += 1,
+            Some(k) => {
+                notifs += 1;
+                copied += cp as u64;
+                st.cat[k].add(cp);
+                st.dist[k][bucket(r.dist)].add(cp);
+                st.out[k][bucket(r.conn_out as u64)].add(cp);
+                if cp && first.is_none() {
+                    first = Some(r);
+                }
+            }
+        }
+        if c.id < sample && r.seq < SUB_PRINT {
+            println!("SUB conn={} {}", c.id, fmt_rec(r));
+        }
     }
-    let fd = types::Fd(c.as_raw_fd());
-    let buf: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
-    let mut ring = IoUring::new(256).unwrap();
-    let start = Instant::now();
-    let dur = Duration::from_secs(secs);
+    st.notifs += notifs;
+    st.copied += copied;
+    st.first[first.and_then(|r| r.cat()).unwrap_or(6)] += 1;
+    let max_out = c.recs.iter().map(|r| r.conn_out).max().unwrap_or(0);
+    let o = |v: Option<u64>| v.map_or("none".to_string(), |v| v.to_string());
     println!(
-        "START epoch_ms={} deep secs={secs} size={size} depth={depth} sndbuf={sndbuf} target={target} msg_flags=MSG_DONTWAIT nodelay=1",
+        "CONN id={} subs={} msgs={} notifs={notifs} copied={copied} first_copied_seq={} first_copied_cat={} first_copied_dist={} first_copied_out={} first_short_seq={} first_eagain_seq={} max_conn_out={max_out}",
+        c.id,
+        c.recs.len(),
+        c.msgs_done,
+        o(first.map(|r| r.seq)),
+        first.and_then(|r| r.cat()).map_or("none", |k| CATS[k]),
+        o(first.map(|r| r.dist)),
+        o(first.map(|r| r.conn_out as u64)),
+        o(first_short),
+        o(first_eagain),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ring(
+    target: SocketAddr,
+    total: u64,
+    conc: usize,
+    msgs: u64,
+    secs: u64,
+    size: usize,
+    maxout: u32,
+    op: &str,
+    sndbuf: i32,
+    sample: u64,
+) {
+    use io_uring::{IoUring, cqueue, opcode, squeue, types};
+    assert!(conc >= 1 && conc < 1 << 15);
+    let use_msg = match op {
+        "sendmsg" => true,
+        "send" => false,
+        o => panic!("unknown op {o}"),
+    };
+    let buf: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+    // An ENOMEM from setup is retried after 10, 20, 40 and 80 ms, as
+    // ringline's `UringEngine::setup` does (#1091); after that the CQ is
+    // halved, down to 8192, and START reports the size used.
+    let mut cq = 65536u32;
+    let mut delays = [10u64, 20, 40, 80].into_iter();
+    let mut ring: IoUring<squeue::Entry128, cqueue::Entry32> = loop {
+        match IoUring::builder()
+            .setup_cqsize(cq)
+            .setup_single_issuer()
+            .setup_coop_taskrun()
+            .setup_defer_taskrun()
+            .build(256)
+        {
+            Ok(r) => break r,
+            Err(e) if e.raw_os_error() == Some(libc::ENOMEM) => match delays.next() {
+                Some(ms) => std::thread::sleep(Duration::from_millis(ms)),
+                None if cq > 8192 => {
+                    cq /= 2;
+                    delays = [10u64, 20, 40, 80].into_iter();
+                }
+                None => panic!("ring setup: {e}"),
+            },
+            Err(e) => panic!("ring setup: {e}"),
+        }
+    };
+    ring.submitter()
+        .register_files_sparse(conc as u32)
+        .expect("register_files_sparse");
+    println!(
+        "START epoch_ms={} ring target={target} total={total} conc={conc} msgs={msgs} secs={secs} size={size} maxout={maxout} op={op} sndbuf={sndbuf} msg_flags=MSG_DONTWAIT nodelay=1 setup=SINGLE_ISSUER|COOP_TASKRUN|DEFER_TASKRUN cq={cq} fixed_files=1",
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_millis()
     );
-    let mut st = Stats {
-        cells: [[Cell::default(); 2]; 3],
-        outst: vec![Cell::default(); depth + 1],
-        unsent: 0,
-        unsent_copied: 0,
-        eagain: 0,
-        enomem: 0,
-        zero: 0,
-        bytes: 0,
-        notifs: 0,
-        copied: 0,
-        no_notif: 0,
-    };
-    // Submissions whose notification has not arrived (or main CQE pending).
-    let mut live: HashMap<u64, Rec> = HashMap::new();
-    let mut outstanding_notifs: usize = 0;
-    let mut main_busy = false;
-    let mut poll_busy = false;
-    let mut seq = 0u64;
-    let mut off = 0usize;
-    let mut next_prev = Prev::Fresh;
-    let mut eagain_seen = false;
-    let mut history: Vec<Rec> = Vec::new(); // last 9 accounted, in order
-    let mut first_copied: Option<(Rec, Vec<Rec>)> = None;
-    let mut first_eagain_us: Option<u64> = None;
-    let mut first_short_us: Option<u64> = None;
-    let mut next_tick = 1u64;
-    let mut last_tick_snapshot = (0u64, 0u64);
-    // Accounting in submission order so the history is ordered.
-    let mut done: std::collections::BTreeMap<u64, Rec> = Default::default();
-    let mut next_account = 0u64;
-
+    let start = Instant::now();
+    let dur = Duration::from_secs(secs);
+    let mut st = Stats::default();
+    let mut conns: Vec<Option<Conn>> = (0..conc).map(|_| None).collect();
+    let mut opened = 0u64;
+    let mut ring_out = 0u32;
+    let mut inflight = 0u64; // main ops + polls + outstanding notifications
     loop {
         let running = start.elapsed() < dur;
-        if !running && !main_busy && !poll_busy && outstanding_notifs == 0 {
-            break;
+        // Close finished connections, open new ones.
+        for slot in 0..conc {
+            if let Some(c) = &conns[slot] {
+                let more = running && (msgs == 0 || c.msgs_done < msgs);
+                if !more && !c.main_busy && !c.poll_busy && c.out == 0 {
+                    let c = conns[slot].take().unwrap();
+                    ring.submitter()
+                        .register_files_update(slot as u32, &[-1])
+                        .expect("unregister fd");
+                    finish_conn(&mut st, &c, sample);
+                    drop(c);
+                }
+            }
+            if conns[slot].is_none() && running && opened < total {
+                let s = TcpStream::connect(target).expect("connect");
+                s.set_nodelay(true).expect("nodelay");
+                if sndbuf > 0 {
+                    let rc = unsafe {
+                        libc::setsockopt(
+                            s.as_raw_fd(),
+                            libc::SOL_SOCKET,
+                            libc::SO_SNDBUF,
+                            &sndbuf as *const i32 as *const libc::c_void,
+                            4,
+                        )
+                    };
+                    assert_eq!(rc, 0, "SO_SNDBUF");
+                }
+                ring.submitter()
+                    .register_files_update(slot as u32, &[s.as_raw_fd()])
+                    .expect("register fd");
+                let mut iov = Box::new(libc::iovec {
+                    iov_base: std::ptr::null_mut(),
+                    iov_len: 0,
+                });
+                let mut msg: Box<libc::msghdr> = Box::new(unsafe { std::mem::zeroed() });
+                msg.msg_iov = &mut *iov;
+                msg.msg_iovlen = 1;
+                conns[slot] = Some(Conn {
+                    id: opened,
+                    _stream: s,
+                    recs: Vec::new(),
+                    msgs_done: 0,
+                    off: 0,
+                    next_prev: Prev::Fresh,
+                    short_seen: false,
+                    eagain_seen: false,
+                    dist_base: 0,
+                    main_busy: false,
+                    poll_busy: false,
+                    out: 0,
+                    iov,
+                    msg,
+                });
+                opened += 1;
+            }
         }
-        if running && !main_busy && !poll_busy && outstanding_notifs < depth {
-            let req = (size - off) as u32;
-            let rec = Rec {
+        // Submit the next send of every connection that may send.
+        for (slot, c) in conns.iter_mut().enumerate() {
+            let Some(c) = c else { continue };
+            let more = running && (msgs == 0 || c.msgs_done < msgs);
+            if !more || c.main_busy || c.poll_busy || (maxout > 0 && c.out >= maxout) {
+                continue;
+            }
+            let seq = c.recs.len() as u64;
+            let req = (size - c.off) as u32;
+            c.recs.push(Rec {
                 seq,
                 t_us: start.elapsed().as_micros() as u64,
                 req,
-                prev: next_prev,
-                eagain_before: eagain_seen,
-                outstanding: outstanding_notifs as u32,
+                prev: c.next_prev,
+                short_before: c.short_seen,
+                eagain_before: c.eagain_seen,
+                dist: seq - c.dist_base,
+                conn_out: c.out,
+                ring_out,
                 result: None,
                 copied: None,
                 notif_due: false,
+            });
+            let ud = ((slot as u64) << 48) | ((c.id & 0xffff) << 32) | seq;
+            let ptr = unsafe { buf.as_ptr().add(c.off) };
+            let fx = types::Fixed(slot as u32);
+            let sqe = if use_msg {
+                c.iov.iov_base = ptr as *mut libc::c_void;
+                c.iov.iov_len = req as usize;
+                opcode::SendMsgZc::new(fx, &*c.msg)
+                    .flags(libc::MSG_DONTWAIT as u32)
+                    .ioprio(REPORT_USAGE)
+                    .build()
+            } else {
+                opcode::SendZc::new(fx, ptr, req)
+                    .flags(libc::MSG_DONTWAIT)
+                    .zc_flags(REPORT_USAGE)
+                    .build()
             };
-            let sqe = opcode::SendZc::new(fd, unsafe { buf.as_ptr().add(off) }, req)
-                .flags(libc::MSG_DONTWAIT)
-                .zc_flags(REPORT_USAGE)
-                .build()
-                .user_data(seq);
-            unsafe { ring.submission().push(&sqe).unwrap() };
-            live.insert(seq, rec);
-            seq += 1;
-            main_busy = true;
-            outstanding_notifs += 1;
+            unsafe {
+                ring.submission()
+                    .push(&sqe.user_data(ud).into())
+                    .expect("sq full")
+            };
+            st.subs += 1;
+            st.max_conn_out = st.max_conn_out.max(c.out);
+            st.max_ring_out = st.max_ring_out.max(ring_out);
+            c.main_busy = true;
+            c.out += 1;
+            ring_out += 1;
+            inflight += 2; // main + notification (undone if no F_MORE)
         }
-        ring.submit_and_wait(1).unwrap();
-        let cqes: Vec<_> = ring.completion().collect();
-        for cqe in cqes {
-            let ud = cqe.user_data();
-            if ud == POLL_UD {
-                poll_busy = false;
+        if inflight == 0 {
+            if conns.iter().all(|c| c.is_none()) && (!running || opened >= total) {
+                break;
+            }
+            // Connections that finished are closed at the top of the loop.
+            continue;
+        }
+        ring.submit_and_wait(1).expect("submit_and_wait");
+        let cqes: Vec<(u64, i32, u32)> = ring
+            .completion()
+            .map(|e| (e.user_data(), e.result(), e.flags()))
+            .collect();
+        for (ud, res, flags) in cqes {
+            inflight -= 1;
+            let slot = ((ud >> 48) & 0x7fff) as usize;
+            let c = conns[slot].as_mut().expect("CQE for an empty slot");
+            assert_eq!(c.id & 0xffff, (ud >> 32) & 0xffff, "stale CQE");
+            if ud & KIND_POLL != 0 {
+                c.poll_busy = false;
                 continue;
             }
-            let r = live.get_mut(&ud).expect("unknown user_data");
-            if io_uring::cqueue::notif(cqe.flags()) {
-                r.copied = Some((cqe.result() as u32) & ZC_COPIED != 0);
-                outstanding_notifs -= 1;
+            let seq = (ud & 0xffff_ffff) as usize;
+            let r = &mut c.recs[seq];
+            if cqueue::notif(flags) {
+                assert!(r.copied.is_none(), "second notification");
+                r.copied = Some((res as u32) & ZC_COPIED != 0);
+                c.out -= 1;
+                ring_out -= 1;
+                continue;
+            }
+            assert!(r.result.is_none(), "second main CQE");
+            r.result = Some(res);
+            r.notif_due = cqueue::more(flags);
+            c.main_busy = false;
+            if !r.notif_due {
+                c.out -= 1;
+                ring_out -= 1;
+                inflight -= 1;
+            }
+            let req = r.req as i32;
+            let mut wait = false;
+            if res == req {
+                st.bytes += res as u64;
+                c.off = 0;
+                c.msgs_done += 1;
+                c.next_prev = Prev::Fresh;
+            } else if res > 0 {
+                st.bytes += res as u64;
+                st.short += 1;
+                c.off += res as usize;
+                c.next_prev = Prev::AfterShort;
+                c.short_seen = true;
+                c.dist_base = seq as u64 + 1;
+                wait = true;
+            } else if res == -libc::EAGAIN {
+                st.eagain += 1;
+                c.next_prev = Prev::AfterEagain;
+                c.eagain_seen = true;
+                c.dist_base = seq as u64 + 1;
+                wait = true;
+            } else if res == -libc::ENOMEM {
+                st.enomem += 1;
+                assert!(st.enomem <= 1000, "send_zc: ENOMEM 1000 times");
+                // Resubmitted at once, keeping its predecessor kind.
+            } else if res == 0 {
+                st.zero += 1;
+                wait = true;
             } else {
-                let res = cqe.result();
-                r.result = Some(res);
-                r.notif_due = io_uring::cqueue::more(cqe.flags());
-                main_busy = false;
-                if !r.notif_due {
-                    outstanding_notifs -= 1;
-                }
-                let t_us = start.elapsed().as_micros() as u64;
-                let req = r.req as i32;
-                if res == req {
-                    st.bytes += res as u64;
-                    off = 0;
-                    next_prev = Prev::Fresh;
-                } else if res > 0 {
-                    st.bytes += res as u64;
-                    off += res as usize;
-                    next_prev = Prev::AfterShort;
-                    first_short_us.get_or_insert(t_us);
-                } else if res == -libc::EAGAIN {
-                    st.eagain += 1;
-                    eagain_seen = true;
-                    next_prev = Prev::AfterEagain;
-                    first_eagain_us.get_or_insert(t_us);
-                } else if res == -libc::ENOMEM {
-                    st.enomem += 1;
-                    if st.enomem > 1000 {
-                        panic!("send_zc: ENOMEM 1000 times");
-                    }
-                    // Retried at once, keeping its predecessor kind.
-                    next_prev = r.prev;
-                } else if res == 0 {
-                    st.zero += 1;
-                } else {
-                    panic!("send_zc: {}", std::io::Error::from_raw_os_error(-res));
-                }
-                if res != req && res != -libc::ENOMEM && res != 0 {
-                    let p = opcode::PollAdd::new(fd, libc::POLLOUT as u32)
-                        .build()
-                        .user_data(POLL_UD);
-                    unsafe { ring.submission().push(&p).unwrap() };
-                    poll_busy = true;
-                }
+                panic!("send_zc: {}", std::io::Error::from_raw_os_error(-res));
+            }
+            if wait {
+                let p = opcode::PollAdd::new(types::Fixed(slot as u32), libc::POLLOUT as u32)
+                    .build()
+                    .user_data(KIND_POLL | ((slot as u64) << 48) | ((c.id & 0xffff) << 32));
+                unsafe { ring.submission().push(&p.into()).expect("sq full") };
+                c.poll_busy = true;
+                inflight += 1;
             }
         }
-        // Move finished records into `done`, accounted in submission order.
-        let ready: Vec<u64> = live
-            .iter()
-            .filter(|(_, r)| r.finished())
-            .map(|(k, _)| *k)
-            .collect();
-        for k in ready {
-            done.insert(k, live.remove(&k).unwrap());
-        }
-        while let Some(r) = done.remove(&next_account) {
-            account(&mut st, &r, depth);
-            if r.result.unwrap() > 0 && r.copied == Some(true) && first_copied.is_none() {
-                first_copied = Some((r, history.clone()));
-            }
-            history.push(r);
-            if history.len() > 8 {
-                history.remove(0);
-            }
-            next_account += 1;
-        }
-        if start.elapsed() >= Duration::from_secs(next_tick) && running {
-            println!(
-                "TICK t={next_tick} subs={seq} accounted={} notifs={} copied={} d_notifs={} d_copied={} eagain={} enomem={} bytes={}",
-                next_account,
-                st.notifs,
-                st.copied,
-                st.notifs - last_tick_snapshot.0,
-                st.copied - last_tick_snapshot.1,
-                st.eagain,
-                st.enomem,
-                st.bytes
-            );
-            last_tick_snapshot = (st.notifs, st.copied);
-            next_tick += 1;
-        }
     }
-    // Anything left is unfinished (none expected after the drain).
-    let mut rest: Vec<Rec> = live.into_values().chain(done.into_values()).collect();
-    rest.sort_by_key(|r| r.seq);
-    for r in &rest {
-        account(&mut st, r, depth);
-    }
-    for p in [Prev::Fresh, Prev::AfterShort, Prev::AfterEagain] {
-        for (class, name) in [(0, "full"), (1, "short")] {
-            let c = st.cells[p.idx()][class];
-            println!(
-                "CELL depth={depth} prev={} result={name} n={} copied={}",
-                p.name(),
-                c.n,
-                c.copied
-            );
-        }
-    }
-    for (o, c) in st.outst.iter().enumerate() {
+    let overflow = ring.completion().overflow();
+    for (k, name) in CATS.iter().enumerate() {
         println!(
-            "OUTST depth={depth} outstanding={o} n={} copied={}",
-            c.n, c.copied
+            "CAT cat={name} n={} copied={}",
+            st.cat[k].n, st.cat[k].copied
+        );
+        for (b, bn) in BUCKETS.iter().enumerate() {
+            let d = st.dist[k][b];
+            if d.n > 0 {
+                println!("CATDIST cat={name} dist={bn} n={} copied={}", d.n, d.copied);
+            }
+            let o = st.out[k][b];
+            if o.n > 0 {
+                println!("CATOUT cat={name} out={bn} n={} copied={}", o.n, o.copied);
+            }
+        }
+    }
+    for (k, n) in st.first.iter().enumerate() {
+        println!(
+            "FIRSTCAT cat={} conns={n}",
+            if k < 6 { CATS[k] } else { "none" }
         );
     }
-    match &first_copied {
-        Some((r, h)) => {
-            for x in h {
-                println!("BEFORECOPIED {}", fmt_rec(x));
-            }
-            println!("FIRSTCOPIED {}", fmt_rec(r));
-        }
-        None => println!("FIRSTCOPIED none"),
-    }
     println!(
-        "SUMMARY depth={depth} subs={seq} notifs={} copied={} unsent={} unsent_copied={} eagain={} enomem={} zero={} no_notif={} bytes={} first_eagain_us={} first_short_us={} secs={:.3}",
+        "SUMMARY conns={} subs={} notifs={} copied={} unsent={} unsent_copied={} eagain={} short={} enomem={} zero={} no_notif={} bytes={} max_conn_out={} max_ring_out={} cq_overflow={overflow} secs={:.3}",
+        st.conns,
+        st.subs,
         st.notifs,
         st.copied,
         st.unsent,
         st.unsent_copied,
         st.eagain,
+        st.short,
         st.enomem,
         st.zero,
         st.no_notif,
         st.bytes,
-        first_eagain_us.map_or("none".into(), |v| v.to_string()),
-        first_short_us.map_or("none".into(), |v| v.to_string()),
+        st.max_conn_out,
+        st.max_ring_out,
         start.elapsed().as_secs_f64()
     );
+    assert_eq!(overflow, 0, "CQ overflow");
+    assert_eq!(st.no_notif, 0, "submissions that sent bytes without a notification");
 }
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     match a[1].as_str() {
         "sink" => sink(a[2].parse().unwrap()),
-        "deep" => deep(
+        "ring" => ring(
             a[2].parse().unwrap(),
             a[3].parse().unwrap(),
             a[4].parse().unwrap(),
             a[5].parse().unwrap(),
-            a.get(6).map_or(0, |v| v.parse().unwrap()),
+            a[6].parse().unwrap(),
+            a[7].parse().unwrap(),
+            a[8].parse().unwrap(),
+            &a[9],
+            a[10].parse().unwrap(),
+            a[11].parse().unwrap(),
         ),
         m => panic!("unknown command {m}"),
     }
