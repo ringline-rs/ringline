@@ -25,12 +25,27 @@
 #
 #   systemslab submit experiments/ringline-153-wake-slab-ab.toml --context <ctx>
 #
+# Placement (third submission): hv01 (z2.baremetal, AMD Threadripper 3970X,
+# Zen 2, one NUMA node), shape z2.c, 2 slots, 8 GiB, debian-13-6.12. 2 slots
+# are expected to give 16 vCPUs, 8 cores x 2 threads (the 56-vCPU z2.c guest
+# of earlier journals is 7 slots); the payload prints the shape, lscpu's
+# per-CPU core, node and cache map, and fails unless it sees at least 10
+# CPUs and 5 physical cores (target, main and 4 wakers need 6 at N=4; the
+# bench pins one CPU per physical core before any SMT sibling). A Zen 2 L3
+# is shared by 4 cores, so 6 pinned threads span two L3 domains: the guest
+# is one NUMA node, not one L3 domain. Its CPU differs from run 1's, so the
+# two runs' figures are not compared with each other.
+#
+# Second run (experiment 01a2c268-36c5-71b6-5c79-b4168053d89c, delta): failed
+# while creating its guest (delta had no free 1 GiB hugepages for the 8 GiB
+# guest). No arm ran; it has no figures.
+#
 # First run (experiment 01a2c1cf-9432-7164-53fd-b75d3e07e594, delta, AMD
 # EPYC 4564P guest, 8 cores x 2 threads, Linux 6.12.116, 8 rounds, no
 # shared cores; delta itself averaged 16.7 of its 32 CPUs busy in the user
 # slice while the sweep ran). Arm B was commit 7ab4e146's waker.rs, before the
 # wake handle moved to an RwLock, so these numbers do not describe the code
-# as merged; the second run below does. Floors, from the A-vs-A pairs at
+# as merged; the third run (hv01) measures the merged code. Floors, from the A-vs-A pairs at
 # N=4: flood ns/wake means 8.7 ns apart, per-round differences up to 58 ns;
 # pingpong wake-call means 5 ns apart; round-trip p99 696 ns apart.
 # Flood ns/wake, mean (sd) over 8 runs:
@@ -68,7 +83,7 @@ patch    = "ringline-153-waker.patch"
 
 [[jobs]]
 name = "ab"
-tags = ["validation"]
+tags = ["z2.baremetal"]
 
 [[jobs.steps]]
 uses = "systemslab/download-artifact"
@@ -84,9 +99,10 @@ path = "waker.patch"
 
 [[jobs.steps]]
 type = "anvil-vm"
-shape = "z4.c"
+shape = "z2.c"
 image = "debian-13-6.12"
-slots = 1
+slots = 2
+boot_timeout = 600
 memory_gib = 8
 ports = 0
 gpu = false
@@ -100,10 +116,14 @@ cd /home/anvil
 exec > >(tee /home/anvil/sweep.log) 2>&1
 cat /etc/anvil-instance.json 2>/dev/null; echo
 uname -srm; nproc; rustc --version
-lscpu | grep -E "^(Model name|Thread|Core|Socket|NUMA node\(s\))"
+lscpu | grep -E "^(Model name|Thread|Core|Socket|NUMA node|L3)"
+lscpu -e=CPU,CORE,SOCKET,NODE,CACHE
 cat /sys/devices/system/clocksource/clocksource0/current_clocksource
 echo "memlock=$(ulimit -l) nofile=$(ulimit -n)"
 [ "$(nproc)" -ge 10 ] || { echo "TOO FEW CPUS"; exit 1; }
+cores=$(lscpu -p=CORE | grep -v "^#" | sort -u | wc -l)
+echo "physical_cores=$cores"
+[ "$cores" -ge 5 ] || { echo "TOO FEW CPUS cores=$cores"; exit 1; }
 [ -f bench.rs ] && [ -f waker.patch ] || { echo "INPUT MISSING"; exit 1; }
 sha256sum bench.rs waker.patch
 git clone -q {repo} src && git -C src checkout -q {main_rev} || { echo "BUILD FAILED clone"; exit 1; }
