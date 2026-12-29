@@ -33,8 +33,9 @@ const DURATION: Duration = Duration::from_secs(2);
 /// them `d` later, and nothing orders the two: the client's runtime makes
 /// its connections on its own threads, and the warmup's clock starts when
 /// `RinglineClientRuntime::start` returns. The test fails when `d` is more
-/// than about 1.5 s, less the time the answers take (they then complete
-/// after the window), or less than -0.5 s (they go out in the warmup).
+/// than about 1 s, less the time the warmup answers take (they then complete
+/// in the window and are counted), or less than -0.5 s (the window's answers
+/// then go out in the warmup).
 const PHASE_B: Duration = Duration::from_millis(1500);
 
 /// Answers in the window for the connection whose first request was `i`th.
