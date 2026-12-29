@@ -54,7 +54,6 @@ Exit: 0 ok; 1 a run was rejected, the log is incomplete or has no runs;
 """
 
 import os
-import re
 import sys
 import tomllib
 from collections import defaultdict

@@ -1,0 +1,354 @@
+# RINGLINE-169: below the link's limit, with a send slab large enough that
+# no zero-copy send is refused, does `zero_copy_copied_fallback(false)`
+# (`off`: zero-copy kept) use less CPU per byte than `true` (`on`, the
+# default: a connection whose zero-copy send the kernel reports copied sends
+# copies from then on, #842) at 65536 and 32768 B?
+#
+# Follow-up to RINGLINE-163 (zc-nic-fallback-ab.toml, experiment 01a2c276),
+# where the link held both arms at about 2.35 GB/s, every `off` run on the
+# NIC was refused 1.4-2.6 million sends at the hold cap, and at 64 KiB `off`
+# used about 20% less process CPU per GB in a post-hoc reading. Same rig,
+# probe and arm shape (`experiments/zc-capture-probe.rs` `send` mode: 1
+# worker, 8 connections, guard sends, up to 4 in flight per connection, one
+# binary for all arms), with two changes, the same in every NIC arm:
+#   rate: the probe paces the total send rate to {rate} B/s from 1 s into
+#         each run (the first second is unpaced, so `on` flags its
+#         connections as in RINGLINE-163; it lies inside the warmup);
+#   slab: `send_slab_slots` = {slab}, so the slab is never over half used
+#         and the hold cap never refuses (checked by the preflight below
+#         from the probe's peak held guards).
+# Send-pool slot {slot} B (1024 slots) in every arm: one slot holds a whole
+# 65536 B message, so the flagged fallback gathers guard sends at both sizes.
+# At ringline's default 16448 B slot it would not, and 32 and 64 KiB guard
+# sends would stay zero-copy with the fallback on.
+#
+# Sink on a guest on hv02 (z1), sender on a guest on hv01 (z2), over the
+# data network (bond0). The sink also serves its guest's /proc/stat cpu line
+# on {server_ip}:{stat_port}, which the sender reads at the window's edges
+# for the receiving guest's busy CPU. No capture runs. The probe (uploaded as
+# an artifact) is built at {ref} in both guests.
+#
+# Phases, all in the sender guest, warmup {warmup} s left out of the WINDOW:
+#   preflight: NIC, paced, one run per arm and size ({preflight_secs} s):
+#              65536 on, off; 32768 on, off. Gate (else PREFLIGHT FAILED and
+#              no further runs): every run rc=0 and its window rate within
+#              [{rate_lo}, {rate_hi}] x {rate}; `on` flagged all 8
+#              connections; `off` refused 0 sends and peak_held_guards
+#              <= {slab}/4.
+#   control:   loopback (local sink), 16384 B, unpaced, ringline's default
+#              slab (as RINGLINE-163's control), {control_rounds} rounds of
+#              4 positions. Known positive: `on` must be faster than `off`
+#              by more than the A-vs-A floor, or the NIC result is not
+#              interpretable.
+#   nic:       {server_ip}:{port}, paced, sizes 65536 then 32768,
+#              {rounds} rounds of 4 positions each, {secs} s runs.
+# Position order alternates by round: odd rounds `on_a off off on_b`, even
+# rounds `off on_a on_b off`. Per round the compared statistic is
+# mean(on_a,on_b) - mean(off,off); the noise floor is the largest per-round
+# |on_a - on_b|. Metrics per run over the WINDOW: bytes/s (a check),
+# probe process CPU ns per GB, sending-guest and receiving-guest busy CPU
+# per GB (user+nice+system+irq+softirq from /proc/stat).
+#
+# Prediction and the off-rate rule are in the context description before the
+# first run: at 64 KiB `off` uses at least 10% less process CPU per GB than
+# `on`, by more than the floor; at 32 KiB the same sign, smaller. Refuted at
+# 64 KiB if the difference is within the floor or `on` uses less. A NIC run
+# whose window rate is outside [{rate_lo}, {rate_hi}] x {rate} is rejected and
+# reported, its round is not used, and the report exits non-zero; a size
+# with fewer than 6 usable rounds gets Indeterminate claims only.
+#
+# Per-run arm checks (the check step fails the job if one fails):
+#   every run: rc=0, send_zc_enomem=0, WINDOW present with span_ms within
+#     500 ms of nominal and wbytes > 0;
+#   on_a/on_b: send_zc_copied=8, gathered_sends > 0, zc_sends unchanged
+#     after t=5 (control and nic; preflight runs are shorter);
+#   off: gathered_sends=0, zc_sends > 0, and on the NIC refused=0;
+#   nic: window rate within the band above.
+#
+#   systemslab artifact upload experiments/zc-capture-probe.rs --context "$CTX"
+#   systemslab submit experiments/zc-nic-64k-confirm.toml --context "$CTX" -p probe_artifact=<id>
+name = "RINGLINE-169 zc NIC fallback, paced 64/32 KiB ({image})"
+
+[params]
+probe_artifact = "set-me"
+ref            = "053b20e3"
+repo           = "https://github.com/ringline-rs/ringline"
+image          = "debian-13-6.12"
+server_ip      = "172.31.0.1"
+client_ip      = "172.31.0.2"
+port           = "9169"
+stat_port      = "9170"
+secs           = "15"
+warmup         = "2"
+preflight_secs = "6"
+slot           = "66560"
+slab           = "16384"
+rate           = "1800000000"
+rate_lo        = "0.99"
+rate_hi        = "1.005"
+rounds         = "8"
+control_rounds = "4"
+
+# ── sink: hv02 ─────────────────────────────────────────────────────────────
+
+[[jobs]]
+name = "sink"
+tags = ["z1.baremetal"]
+
+[[jobs.steps]]
+type = "anvil-vm"
+mode = "start"
+shape = "z1.c"
+image = "{image}"
+gpu = false
+data_address = "{server_ip}/24"
+boot_timeout = 600
+
+[[jobs.steps]]
+type = "anvil-vm"
+mode = "exec"
+label = "build probe"
+inputs = [{ artifact = "{probe_artifact}", name = "zc_capture_probe.rs", dest = "/home/anvil" }]
+payload = '''
+set -uo pipefail
+cd /home/anvil
+cat /etc/anvil-instance.json 2>/dev/null; echo
+uname -srm; rustc --version
+sudo sysctl -w net.core.rmem_max=134217728 net.core.wmem_max=134217728
+ip -4 -brief addr show
+git clone -q {repo} src && git -C src checkout -q {ref} || exit 1
+cp zc_capture_probe.rs src/ringline/examples/zc_capture_probe.rs
+cd src && cargo build --locked --release -q -p ringline --example zc_capture_probe || { echo "BUILD FAILED"; exit 1; }
+cp target/release/examples/zc_capture_probe /home/anvil/probe
+'''
+
+[[jobs.steps]]
+type = "anvil-vm"
+mode = "exec"
+label = "sink"
+detach = true
+unit = "zc-sink"
+payload = "ulimit -n 65536; exec /home/anvil/probe sink {server_ip}:{port} {server_ip}:{stat_port}"
+
+[[jobs.steps]]
+type = "barrier"
+name = "sink-ready"
+timeout = 3600
+
+[[jobs.steps]]
+type = "barrier"
+name = "runs-done"
+timeout = 7200
+
+[[jobs.steps]]
+type = "anvil-vm"
+mode = "exec"
+label = "sink log"
+payload = "tail -5 /home/anvil/.anvil-vm/zc-sink.log; systemctl is-active zc-sink || true"
+
+[[jobs.steps]]
+type = "anvil-vm"
+mode = "stop"
+upload = true
+
+# ── sender: hv01 ───────────────────────────────────────────────────────────
+
+[[jobs]]
+name = "sender"
+tags = ["z2.baremetal"]
+
+[[jobs.steps]]
+type = "anvil-vm"
+mode = "start"
+shape = "z2.c"
+image = "{image}"
+gpu = false
+data_address = "{client_ip}/24"
+boot_timeout = 600
+
+[[jobs.steps]]
+type = "anvil-vm"
+mode = "exec"
+label = "build probe"
+inputs = [{ artifact = "{probe_artifact}", name = "zc_capture_probe.rs", dest = "/home/anvil" }]
+payload = '''
+set -uo pipefail
+cd /home/anvil
+{
+cat /etc/anvil-instance.json 2>/dev/null; echo
+uname -srm; rustc --version; nproc
+sudo -n true || { echo "NO SUDO"; exit 1; }
+sha256sum zc_capture_probe.rs
+command -v ethtool >/dev/null || {
+  sudo apt-get update -qq
+  sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ethtool >/dev/null
+}
+sudo sysctl -w net.core.rmem_max=134217728 net.core.wmem_max=134217728
+ip -4 -brief addr show
+IF=$(ip -o -4 addr show | awk -v ip={client_ip} '$4 ~ "^"ip"/" {print $2}')
+echo "DATA_IF=$IF"
+sudo ethtool -i "$IF"; sudo ethtool "$IF" | grep -E 'Speed|Duplex' || true
+cat /sys/class/net/$IF/speed 2>/dev/null || true
+sudo ethtool -k "$IF" | grep -E 'scatter-gather|tx-checksumming|tcp-segmentation-offload|generic-segmentation'
+git clone -q {repo} src && git -C src checkout -q {ref} || exit 1
+git -C src log --oneline -1
+cp zc_capture_probe.rs src/ringline/examples/zc_capture_probe.rs
+cd src && cargo build --locked --release -q -p ringline --example zc_capture_probe || { echo "BUILD FAILED"; exit 1; }
+cp target/release/examples/zc_capture_probe /home/anvil/probe
+echo BUILD_OK
+} 2>&1 | tee /home/anvil/build.log
+grep -q '^BUILD_OK' /home/anvil/build.log
+'''
+
+[[jobs.steps]]
+type = "barrier"
+name = "sink-ready"
+timeout = 3600
+
+[[jobs.steps]]
+type = "anvil-vm"
+mode = "exec"
+label = "runs"
+upload = true
+artifacts = ["/home/anvil/run.log", "/home/anvil/build.log"]
+payload = '''
+set -uo pipefail
+cd /home/anvil
+B=/home/anvil/probe
+: > runsum.txt
+{
+  sudo prlimit --pid $BASHPID --memlock=unlimited:unlimited --nofile=65536:65536 || { echo "PRLIMIT FAILED"; exit 1; }
+  echo "memlock=$(ulimit -l) nofile=$(ulimit -n)"
+  sudo sysctl net.core.optmem_max net.ipv4.tcp_wmem net.ipv4.tcp_rmem
+  ! pgrep -a tcpdump || echo "WARN: tcpdump running"
+  ping -c 2 -W 2 {server_ip} || echo "WARN: sink not reachable"
+  RSTAT={server_ip}:{stat_port}
+
+  $B sink 127.0.0.1:{port} > lsink.log 2>&1 & LSINK=$!
+  sleep 1
+
+  # run N PHASE SIZE ROUND POS LABEL TARGET SECS RATE SLAB STATADDR
+  # (LABEL on|on_a|on_b -> fallback on)
+  run() {
+    local n=$1 phase=$2 size=$3 round=$4 pos=$5 label=$6 target=$7 secs=$8 rate=$9 slab=${10} stat=${11} fb=off
+    case $label in on|on_a|on_b) fb=on ;; esac
+    echo "== RUN n=$n phase=$phase size=$size round=$round pos=$pos label=$label fb=$fb rate=$rate slab=$slab"
+    timeout 90 $B send $target 8 $secs $size 4 $fb {warmup} {slot} $rate $slab $stat > out.txt 2>&1; rc=$?
+    cat out.txt
+    local zc5 win sum refused line
+    zc5=$(awk '$1=="TICK"&&$2=="t=5"{for(i=1;i<=NF;i++){split($i,kv,"=");if(kv[1]=="zc_sends")print kv[2]}}' out.txt)
+    refused=$(awk '$1=="CONN"{for(i=2;i<=NF;i++){split($i,kv,"=");if(kv[1]=="refused")s+=kv[2]}} END{print s+0}' out.txt)
+    win=$(grep '^WINDOW' out.txt | sed 's/ bytes=/ wbytes=/; s/ pace_lost_ms=/ wpace_lost_ms=/')
+    sum=$(grep '^SUMMARY' out.txt)
+    [ -n "$zc5" ] || zc5=none
+    [ -n "$win" ] || win=NOWINDOW
+    [ -n "$sum" ] || sum=NOSUMMARY
+    line="RUNSUM n=$n phase=$phase size=$size round=$round pos=$pos label=$label rc=$rc zc5=$zc5 refused=$refused rate=$rate slab=$slab $win $sum"
+    echo "$line"; echo "$line" >> runsum.txt
+    echo "RC n=$n rc=$rc"
+  }
+
+  n=0
+  # Preflight: can both arms hold the rate, and is the slab big enough?
+  for size in 65536 32768; do
+    for label in on off; do
+      n=$((n+1))
+      run $n preflight $size 1 $n $label {server_ip}:{port} {preflight_secs} {rate} {slab} $RSTAT
+    done
+  done
+  awk -v rate={rate} -v lo={rate_lo} -v hi={rate_hi} -v slab={slab} '
+  $1 == "RUNSUM" && / phase=preflight / {
+    delete v
+    for (i = 2; i <= NF; i++) { split($i, kv, "="); v[kv[1]] = kv[2] }
+    ratio = (v["span_ms"] > 0) ? v["wbytes"] / (v["span_ms"] / 1000) / rate : 0
+    printf "PREFLIGHT size=%s label=%s rc=%s ratio=%.5f refused=%s peak_held_guards=%s wpace_lost_ms=%s send_zc_copied=%s gathered=%s\n", v["size"], v["label"], v["rc"], ratio, v["refused"], v["peak_held_guards"], v["wpace_lost_ms"], v["send_zc_copied"], v["gathered_sends"]
+    if (v["rc"] != 0 || v["send_zc_enomem"] != 0) bad = 1
+    if (ratio < lo || ratio > hi) bad = 1
+    if (v["label"] == "on" && (v["send_zc_copied"] != 8 || v["gathered_sends"] + 0 == 0)) bad = 1
+    if (v["label"] == "off" && (v["refused"] != 0 || v["gathered_sends"] + 0 != 0 || v["peak_held_guards"] * 4 > slab)) bad = 1
+    runs++
+  }
+  END { if (runs != 4) bad = 1; exit bad }' runsum.txt || { echo "PREFLIGHT FAILED"; kill $LSINK; exit 0; }
+  echo "PREFLIGHT PASSED"
+
+  # Loopback control: 16384 only, unpaced, default slab; known positive for `on`.
+  for r in $(seq 1 {control_rounds}); do
+    if [ $((r % 2)) = 1 ]; then labels="on_a off off on_b"; else labels="off on_a on_b off"; fi
+    p=0
+    for label in $labels; do
+      n=$((n+1)); p=$((p+1))
+      run $n control 16384 $r $p $label 127.0.0.1:{port} {secs} 0 0 -
+    done
+  done
+  # NIC rounds, paced, per size.
+  for size in 65536 32768; do
+    for r in $(seq 1 {rounds}); do
+      if [ $((r % 2)) = 1 ]; then labels="on_a off off on_b"; else labels="off on_a on_b off"; fi
+      p=0
+      for label in $labels; do
+        n=$((n+1)); p=$((p+1))
+        run $n nic $size $r $p $label {server_ip}:{port} {secs} {rate} {slab} $RSTAT
+      done
+    done
+  done
+
+  kill $LSINK
+  echo ALLDONE
+} 2>&1 | tee /home/anvil/run.log
+exit 0
+'''
+
+[[jobs.steps]]
+type = "barrier"
+name = "runs-done"
+timeout = 7200
+
+[[jobs.steps]]
+type = "anvil-vm"
+mode = "stop"
+
+[[jobs.steps]]
+type = "shell"
+label = "check runs and arm checks"
+command = """
+set -u
+ok=1
+grep -q '^PREFLIGHT PASSED' run.log || { echo "INVALID: preflight did not pass"; grep '^PREFLIGHT' run.log; ok=0; }
+grep -q '^ALLDONE' run.log || { echo "INVALID: no ALLDONE"; ok=0; }
+grep -E '^RC .*rc=[1-9]|PRLIMIT FAILED' run.log && { echo "INVALID: a run exited non-zero"; ok=0; }
+awk -v rate={rate} -v lo={rate_lo} -v hi={rate_hi} '
+/^RUNSUM / {
+  delete v
+  for (i = 2; i <= NF; i++) { split($i, kv, "="); v[kv[1]] = kv[2] }
+  id = "n=" v["n"] " phase=" v["phase"] " size=" v["size"] " round=" v["round"] " label=" v["label"]
+  secs = (v["phase"] == "preflight") ? {preflight_secs} : {secs}
+  nominal = (secs - {warmup}) * 1000
+  if (v["rc"] != 0)                { print "INVALID: rc != 0 " id; bad = 1 }
+  if (v["send_zc_enomem"] != 0)    { print "INVALID: enomem " id; bad = 1 }
+  if (!("span_ms" in v))           { print "INVALID: no WINDOW " id; bad = 1 }
+  else if (v["span_ms"] < nominal - 500 || v["span_ms"] > nominal + 500) \\
+                                   { print "INVALID: span_ms=" v["span_ms"] " " id; bad = 1 }
+  if (v["wbytes"] + 0 == 0)        { print "INVALID: window bytes 0 " id; bad = 1 }
+  else if (v["phase"] != "control") {
+    ratio = v["wbytes"] / (v["span_ms"] / 1000) / rate
+    if (ratio < lo || ratio > hi)  { printf "OFF-RATE: ratio=%.5f %s\\n", ratio, id; bad = 1 }
+  }
+  if (v["label"] ~ /^on/) {
+    if (v["send_zc_copied"] != 8)  { print "INVALID: send_zc_copied=" v["send_zc_copied"] " " id; bad = 1 }
+    if (v["gathered_sends"] + 0 == 0) { print "INVALID: on arm gathered 0 " id; bad = 1 }
+    if (v["zc_sends"] != v["zc5"]) { print "INVALID: zc_sends grew after t=5 (" v["zc5"] " -> " v["zc_sends"] ") " id; bad = 1 }
+  } else {
+    if (v["gathered_sends"] + 0 != 0) { print "INVALID: off arm gathered " v["gathered_sends"] " " id; bad = 1 }
+    if (v["zc_sends"] + 0 == 0)    { print "INVALID: off arm zc_sends 0 " id; bad = 1 }
+    if (v["phase"] != "control" && v["refused"] + 0 != 0) { print "INVALID: off arm refused " v["refused"] " " id; bad = 1 }
+  }
+  runs++
+}
+END {
+  need = 4 + {control_rounds} * 4 + 2 * {rounds} * 4
+  if (runs != need) { print "INVALID: " runs " RUNSUM lines, expected " need; bad = 1 }
+  exit bad
+}' run.log || ok=0
+echo "checked: $(grep -c '^RUNSUM' run.log) runs"
+[ $ok = 1 ]
+"""
