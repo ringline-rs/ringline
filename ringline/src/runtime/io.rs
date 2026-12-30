@@ -3800,20 +3800,34 @@ pub fn sleep(duration: Duration) -> SleepFuture {
         duration,
         timer_slot: None,
         generation: 0,
+        owner: 0,
         absolute: None,
     }
 }
 
 /// Future returned by [`sleep()`] or [`sleep_until()`]. Completes after
 /// the configured duration or at the given deadline.
+///
+/// The worker that armed the timer completes it. Polled on another worker, a
+/// `SleepFuture` whose timer is already armed stays pending.
 pub struct SleepFuture {
     duration: Duration,
     /// None until first poll, then Some(slot_index).
     timer_slot: Option<u32>,
     /// Generation when the slot was allocated.
     generation: u16,
+    /// The timer pool that holds `timer_slot` (see [`timer_pool_id`]), or 0
+    /// while no slot is held.
+    owner: usize,
     /// If Some, this is an absolute timer (sleep_until).
     absolute: Option<Deadline>,
+}
+
+/// Identifies a worker's timer pool, so a `SleepFuture` dropped or polled on
+/// another worker (the future is `Send`) does not touch that worker's slot of
+/// the same index.
+pub(crate) fn timer_pool_id(executor: &crate::runtime::Executor) -> usize {
+    executor.timer_pool.id
 }
 
 impl Future for SleepFuture {
@@ -3823,6 +3837,10 @@ impl Future for SleepFuture {
         with_state(|driver, executor| {
             let _ = driver; // used only on io_uring path
             if let Some(slot) = self.timer_slot {
+                // On another worker this slot is that worker's timer.
+                if self.owner != timer_pool_id(executor) {
+                    return Poll::Pending;
+                }
                 // Already submitted — check if fired.
                 if executor.timer_pool.is_fired(slot) {
                     executor.timer_pool.release(slot);
@@ -3892,6 +3910,7 @@ impl Future for SleepFuture {
 
             self.timer_slot = Some(slot);
             self.generation = generation;
+            self.owner = timer_pool_id(executor);
             Poll::Pending
         })
     }
@@ -3899,39 +3918,57 @@ impl Future for SleepFuture {
 
 impl Drop for SleepFuture {
     fn drop(&mut self) {
-        if let Some(slot) = self.timer_slot {
-            // Timer was submitted but not yet fired — try to cancel it.
-            //
-            // If `CURRENT_DRIVER` is unset, the future is being dropped
-            // outside an active executor poll. This happens during normal
-            // worker teardown (the slab is dropped after the event loop
-            // exits, so `CURRENT_DRIVER` is no longer installed) and we
-            // can't do anything useful here — the io_uring instance is
-            // gone too. The timer slot is leaked from this worker's pool
-            // but the pool itself is being dropped, so no real leak.
-            let opt_non_null = CURRENT_DRIVER.with(|c| c.get());
-            if opt_non_null.is_none() {
-                return;
+        let Some(slot) = self.timer_slot else { return };
+        match CURRENT_DRIVER.with(|c| c.get()) {
+            Some(mut non_null) => {
+                let state = unsafe { non_null.as_mut() };
+                let driver = unsafe { &mut *state.driver.as_mut() };
+                let executor = unsafe { &mut *state.executor.as_mut() };
+                release_timer_slot(driver, executor, self.owner, slot, self.generation);
             }
-            let mut non_null = opt_non_null.unwrap();
-            let state = unsafe { non_null.as_mut() };
-            #[cfg(has_io_uring)]
-            let driver = unsafe { &mut *state.driver.as_mut() };
-            let executor = unsafe { &mut *state.executor.as_mut() };
-
-            if !executor.timer_pool.is_fired(slot) {
-                #[cfg(has_io_uring)]
-                {
-                    let payload = TimerSlotPool::encode_payload(slot, self.generation);
-                    let target_ud = UserData::encode(OpTag::Timer, 0, payload);
-                    // Best effort cancel; timer fires harmlessly if already expired.
-                    let _ = driver.ring.submit_async_cancel(target_ud.raw(), 0);
-                }
-            }
-            // Slot released regardless — stale timer CQE detected via generation.
-            executor.timer_pool.release(slot);
+            // Outside a task poll: a connection's task dropped when its
+            // connection closed (`Executor::remove_connection`), where the
+            // driver is not reachable. Queue the slot; the event loop
+            // releases it before its next poll pass (#578 on main). Queued
+            // during the worker's final teardown, it is never released, and
+            // the pool goes with the worker.
+            None => crate::runtime::defer_timer_release(crate::runtime::OrphanTimer {
+                owner: self.owner,
+                slot,
+                generation: self.generation,
+            }),
         }
     }
+}
+
+/// Release a sleep's timer slot if `owner` is this executor's pool. On
+/// io_uring, cancels the timeout first if it has not fired; a timeout CQE
+/// that arrives after the release carries the old generation and is
+/// rejected by `TimerSlotPool::fire`. On mio, releasing clears the deadline.
+#[cfg_attr(not(has_io_uring), allow(unused_variables))]
+pub(crate) fn release_timer_slot(
+    driver: &mut crate::backend::Driver,
+    executor: &mut crate::runtime::Executor,
+    owner: usize,
+    slot: u32,
+    generation: u16,
+) {
+    // Another worker's slot: releasing it here would put a slot that is
+    // live (or never allocated) in this pool onto its free list.
+    if owner != timer_pool_id(executor) {
+        return;
+    }
+    if !executor.timer_pool.is_fired(slot) {
+        #[cfg(has_io_uring)]
+        {
+            let payload = TimerSlotPool::encode_payload(slot, generation);
+            let target_ud = UserData::encode(OpTag::Timer, 0, payload);
+            // Best effort cancel; timer fires harmlessly if already expired.
+            let _ = driver.ring.submit_async_cancel(target_ud.raw(), 0);
+        }
+    }
+    // Released regardless; a stale timer CQE is detected via generation.
+    executor.timer_pool.release(slot);
 }
 
 /// Create a sleep future, returning an error if the timer pool is exhausted.
@@ -3966,6 +4003,7 @@ pub fn try_sleep(duration: Duration) -> Result<SleepFuture, TimerExhausted> {
                     duration,
                     timer_slot: None,
                     generation: 0,
+                    owner: 0,
                     absolute: None,
                 });
             }
@@ -3980,6 +4018,7 @@ pub fn try_sleep(duration: Duration) -> Result<SleepFuture, TimerExhausted> {
             duration,
             timer_slot: Some(slot),
             generation,
+            owner: timer_pool_id(executor),
             absolute: None,
         })
     })
@@ -4057,6 +4096,7 @@ pub fn sleep_until(deadline: Deadline) -> SleepFuture {
         duration: Duration::ZERO, // unused for absolute timers
         timer_slot: None,
         generation: 0,
+        owner: 0,
         absolute: Some(deadline),
     }
 }
@@ -4094,6 +4134,7 @@ pub fn try_sleep_until(deadline: Deadline) -> Result<SleepFuture, TimerExhausted
                     duration: Duration::ZERO,
                     timer_slot: None,
                     generation: 0,
+                    owner: 0,
                     absolute: Some(deadline),
                 });
             }
@@ -4110,6 +4151,7 @@ pub fn try_sleep_until(deadline: Deadline) -> Result<SleepFuture, TimerExhausted
             duration: Duration::ZERO,
             timer_slot: Some(slot),
             generation,
+            owner: timer_pool_id(executor),
             absolute: Some(deadline),
         })
     })
