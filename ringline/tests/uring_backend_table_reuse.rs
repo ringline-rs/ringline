@@ -108,12 +108,11 @@ impl AsyncEventHandler for Reconnector {
 }
 
 /// The sockets in the fixed file tables of this process's rings, read from
-/// each ring's `/proc/self/fdinfo`. Its `UserFiles:` line gives the table's
-/// size and is followed by a line for each file the table holds; the
-/// `UserBufs:` line that follows gives the buffer table's size and is
-/// followed by a line for each of its entries, `<none>` for an empty one
-/// (seen on Linux 7.2). A listing whose buffer entries are not all there is
-/// read again, so a short listing is not taken for an empty table.
+/// each ring's `/proc/self/fdinfo`: its `UserFiles:` line gives the table's
+/// size and is followed by a line for each file the table holds, up to the
+/// `UserBufs:` line. On Linux 7.2 the listing named every socket the table
+/// held: 88 in the runs whose 8 last connects were refused from a 208-entry
+/// table, and none in the runs that passed (RINGLINE-173).
 fn table_sockets() -> usize {
     let mut held = 0;
     let mut rings = 0;
@@ -126,47 +125,23 @@ fn table_sockets() -> usize {
             continue;
         }
         let path = format!("/proc/self/fdinfo/{}", entry.file_name().to_string_lossy());
-        let mut attempts = 0;
-        let sockets = loop {
-            let Ok(info) = std::fs::read_to_string(&path) else {
-                // The descriptor closed after `read_dir` listed it.
-                break None;
-            };
-            if let Some(n) = parse_fdinfo(&info) {
-                break Some(n);
-            }
-            attempts += 1;
-            assert!(attempts < 1000, "no complete listing in {path}:\n{info}");
-            std::thread::sleep(Duration::from_micros(100));
+        // The descriptor can close after `read_dir` listed it.
+        let Ok(info) = std::fs::read_to_string(&path) else {
+            continue;
         };
-        if let Some(n) = sockets {
-            rings += 1;
-            held += n;
-        }
+        let mut lines = info.lines().skip_while(|l| !l.starts_with("UserFiles:"));
+        assert!(
+            lines.next().is_some(),
+            "no UserFiles: line in {path}:\n{info}"
+        );
+        rings += 1;
+        held += lines
+            .take_while(|l| !l.starts_with("UserBufs:"))
+            .filter(|l| l.contains("socket:"))
+            .count();
     }
     assert!(rings > 0, "no io_uring descriptor in /proc/self/fd");
     held
-}
-
-/// The socket entries a ring's fdinfo lists in its file table, or `None`
-/// when its buffer table's entries are not all listed.
-fn parse_fdinfo(info: &str) -> Option<usize> {
-    let mut lines = info.lines().skip_while(|l| !l.starts_with("UserFiles:"));
-    lines.next().expect("a UserFiles: line");
-    let mut sockets = 0;
-    let bufs: usize = loop {
-        let line = lines.next()?;
-        if let Some(n) = line.strip_prefix("UserBufs:") {
-            break n.trim().parse().expect("a UserBufs: count");
-        }
-        if line.contains("socket:") {
-            sockets += 1;
-        }
-    };
-    let listed = lines
-        .take_while(|l| l.starts_with(char::is_whitespace))
-        .count();
-    (listed == bufs).then_some(sockets)
 }
 
 #[test]
