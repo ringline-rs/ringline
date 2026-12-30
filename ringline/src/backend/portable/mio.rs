@@ -48,10 +48,11 @@
 //!   armed only while a receive waits, and [`Caps::READ_CLOSED`] is not set.
 //! - A socket error that a `Hangup` peek or a `Writable` probe reads may
 //!   have been cleared by that read (`SO_ERROR` always, a peek on Linux),
-//!   so the backend keeps it, and a following `Recv` reports it after any
-//!   bytes received before the error. A `Recv` or `Hangup` on a descriptor
-//!   with a stored error makes its call even when the readable flag is
-//!   clear.
+//!   so the backend keeps it. A following `Recv` reports it after any
+//!   bytes received before the error, and a `Send` or `SendV` that then
+//!   fails with `EPIPE` reports it instead and leaves it kept. A `Recv` or
+//!   `Hangup` on a descriptor with a stored error makes its call even when
+//!   the readable flag is clear.
 //! - `Connect` calls `connect(2)` and, when it is in progress, reads
 //!   `SO_ERROR` once the socket is writable. There is no connect timeout;
 //!   a caller that wants a timeout submits `Close`.
@@ -295,7 +296,8 @@ struct Slot {
     /// A socket error read by a `Hangup` peek or a `Writable` probe, which
     /// the read may have cleared (`SO_ERROR` always, a peek on Linux); a
     /// following `Recv` reports it after any bytes received before the
-    /// error.
+    /// error, and a `Send` or `SendV` that fails with `EPIPE` reports it and
+    /// leaves it.
     pending_error: Option<i32>,
     /// `connect(2)` returned `EINPROGRESS`; the result is read on writable.
     connecting: bool,
@@ -1022,6 +1024,13 @@ impl MioBackend {
                             Err(e) if would_block(e) => {
                                 s.writable = false;
                                 break None;
+                            }
+                            // A `Hangup` peek or a `Writable` probe may have
+                            // taken the socket's error, after which a write
+                            // fails with `EPIPE`: report the kept error, and
+                            // keep it for the next `Recv`.
+                            Err(libc::EPIPE) => {
+                                break Some(-s.pending_error.unwrap_or(libc::EPIPE));
                             }
                             Err(e) => break Some(-e),
                         }
@@ -3126,6 +3135,35 @@ pub(super) mod tests {
             -libc::ECONNRESET
         );
         assert_eq!(run_op(&mut b, &mut out, Op::Hangup { fd }, 2), 0);
+        submit_recv(&mut b, fd, &mut buf, 3);
+        wait_until(&mut b, &mut out, || {}, |o| has(o, 3));
+        assert_eq!(result(&out, 3), -libc::ECONNRESET);
+        finish(b, &mut out);
+        drop(watch);
+    }
+
+    /// A `Hangup` whose peek takes a peer's reset from the socket leaves it
+    /// for the operations that follow: a send reports the reset, not the
+    /// `EPIPE` the socket gives once its error has been read, and the next
+    /// `Recv` reports it too.
+    #[test]
+    fn a_send_after_a_hangup_took_a_reset_reports_the_reset() {
+        let mut buf = [0u8; 16];
+        let data = [7u8; 16];
+        let mut out = Vec::new();
+        let mut h = MioHarness::new();
+        let mut b = h.setup();
+        let (fd, watch) = reset_stream(&mut h, &mut b, b"");
+        assert_eq!(run_op(&mut b, &mut out, Op::Hangup { fd }, 1), 0);
+        let op = Op::Send {
+            fd,
+            buf: data.as_ptr(),
+            len: data.len() as u32,
+        };
+        // SAFETY: `data` outlives the operation, which completes below.
+        unsafe { b.submit(op, 2).unwrap() };
+        wait_until(&mut b, &mut out, || {}, |o| has(o, 2));
+        assert_eq!(result(&out, 2), -libc::ECONNRESET);
         submit_recv(&mut b, fd, &mut buf, 3);
         wait_until(&mut b, &mut out, || {}, |o| has(o, 3));
         assert_eq!(result(&out, 3), -libc::ECONNRESET);
