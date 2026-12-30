@@ -1142,6 +1142,31 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 {
                     cs.eof_truncated = true;
                 }
+                // Received buffers held for a forward are bytes the peer sent
+                // before this FIN: closing now would give them back to the
+                // ring unsent (and cancel a `forward_to` write), and the
+                // task's next `forward_held` would see an empty hold and a
+                // normal end (RINGLINE-189). Stop receiving and leave them;
+                // `forward_held` starts the close when it takes the last of
+                // them, a `ForwardToFuture` when it resolves, and the end of
+                // the task closes in any case. (TLS plaintext never lands in
+                // `recv_hold`; on a TLS `forward_to` it is `Owned` segments.)
+                let ci = conn_index as usize;
+                let forward_held_pending =
+                    self.driver.recv_forward[ci] && !self.driver.recv_hold[ci].is_empty();
+                let forward_to_pending = self.driver.forward_recv_active[ci]
+                    && (!self.driver.segment_hold[ci].is_empty()
+                        || self.driver.forward_write[ci].is_some()
+                        || self.driver.forward_done[ci].is_some());
+                if (forward_held_pending || forward_to_pending)
+                    && let Some(cs) = self.driver.connections.get_mut(conn_index)
+                    && !matches!(cs.recv_mode, RecvMode::Closed)
+                {
+                    cs.recv_mode = RecvMode::Closed;
+                    self.driver.recv_fin_deferred[ci] = true;
+                    self.executor.wake_recv(conn_index);
+                    return;
+                }
                 // Wake recv waiter before closing so the owning task can
                 // detect EOF (with_data will see RecvMode::Closed and return 0).
                 self.executor.wake_recv(conn_index);
@@ -10407,6 +10432,161 @@ mod tests {
             );
         }
     }
+    fn recv_fin(el: &mut AsyncEventLoop<NoopHandler>, conn_index: u32, result: i32) {
+        let ud = UserData::encode(
+            OpTag::RecvMulti,
+            conn_index,
+            el.driver.connections.generation(conn_index),
+        );
+        el.test_dispatch_cqe(ud.raw(), result, 0);
+    }
+
+    /// The peer's FIN with received buffers held for `forward_held`: they are
+    /// bytes it sent before the FIN, so the close waits for the task to
+    /// forward them instead of giving them back to the ring (RINGLINE-189).
+    /// Taking the last of them starts the close, behind that forward.
+    #[test]
+    fn a_fin_leaves_held_buffers_for_forward_held() {
+        let mut el = make_test_loop();
+        let conn_index = stage_recv_forward(&mut el, &[0, 1], 1024);
+        let ci = conn_index as usize;
+
+        recv_fin(&mut el, conn_index, 0);
+
+        let conn = el.driver.connections.get(conn_index).expect("still open");
+        assert!(
+            matches!(conn.recv_mode, RecvMode::Closed),
+            "receiving stops"
+        );
+        assert_eq!(el.driver.recv_hold[ci].len(), 2, "the hold is kept");
+        assert!(el.driver.recv_fin_deferred[ci]);
+        let state = &el.driver.send_queues[ci];
+        assert!(
+            !state.close_pending && !state.close_submitted,
+            "no close yet"
+        );
+        assert!(
+            !el.driver.pending_replenish.contains(&0) && !el.driver.pending_replenish.contains(&1),
+            "held buffers must not go back to the ring before they are sent"
+        );
+
+        let _fut = forward_held_on(&mut el, conn_index).expect("the forward goes out");
+        assert!(el.driver.recv_hold[ci].is_empty());
+        assert_eq!(el.driver.send_slab.recv_forward_bids(0), &[0, 1]);
+        assert!(!el.driver.recv_fin_deferred[ci]);
+        let state = &el.driver.send_queues[ci];
+        assert!(state.in_flight, "the forward is in flight");
+        assert!(state.close_pending, "the close waits behind the forward");
+        assert!(!state.close_submitted);
+    }
+
+    /// More held than one forward takes: the close starts with the forward
+    /// that takes the last of them, not the first.
+    #[test]
+    fn a_fin_closes_only_once_the_last_held_buffer_is_taken() {
+        let mut el = make_test_loop();
+        let bids: Vec<u16> = (0..crate::buffer::send_slab::MAX_IOVECS as u16 + 3)
+            .map(|i| i % 16)
+            .collect();
+        let conn_index = stage_recv_forward(&mut el, &bids, 100);
+        let ci = conn_index as usize;
+        recv_fin(&mut el, conn_index, 0);
+
+        let _fut = forward_held_on(&mut el, conn_index).expect("first forward");
+        assert_eq!(el.driver.recv_hold[ci].len(), 3);
+        assert!(!el.driver.send_queues[ci].close_pending, "3 still held");
+        assert!(el.driver.recv_fin_deferred[ci]);
+    }
+
+    /// A task that returns before forwarding them closes the connection, and
+    /// the held buffers go back to the ring.
+    #[test]
+    fn a_task_end_after_a_deferred_fin_returns_the_held_buffers() {
+        let mut el = make_test_loop();
+        let conn_index = stage_recv_forward(&mut el, &[0, 1], 1024);
+        let ci = conn_index as usize;
+        recv_fin(&mut el, conn_index, 0);
+
+        // What the end of the task does.
+        el.driver.close_connection(conn_index);
+
+        assert!(el.driver.recv_hold[ci].is_empty());
+        assert!(el.driver.pending_replenish.contains(&0));
+        assert!(el.driver.pending_replenish.contains(&1));
+        assert!(!el.driver.recv_forward[ci] && !el.driver.recv_fin_deferred[ci]);
+        let state = &el.driver.send_queues[ci];
+        assert!(
+            state.close_pending || state.close_submitted,
+            "the close started"
+        );
+    }
+
+    /// A reset in place of the FIN still closes at once: the peer is gone, and
+    /// the held buffers go back to the ring.
+    #[test]
+    fn a_reset_with_held_buffers_closes_and_returns_them() {
+        let mut el = make_test_loop();
+        let conn_index = stage_recv_forward(&mut el, &[0, 1], 1024);
+        let ci = conn_index as usize;
+
+        recv_fin(&mut el, conn_index, -libc::ECONNRESET);
+
+        assert!(el.driver.recv_hold[ci].is_empty());
+        assert!(el.driver.pending_replenish.contains(&0));
+        assert!(el.driver.pending_replenish.contains(&1));
+        assert!(!el.driver.recv_fin_deferred[ci]);
+        let state = &el.driver.send_queues[ci];
+        assert!(
+            state.close_pending || state.close_submitted,
+            "the close started"
+        );
+    }
+
+    /// The same for a `forward_to` source: buffers held for its next write stay,
+    /// and the close waits for the forward (RINGLINE-189).
+    #[test]
+    fn a_fin_leaves_held_segments_for_forward_to() {
+        let mut el = make_test_loop();
+        let conn_index = accept_connection(&mut el);
+        let ci = conn_index as usize;
+        el.driver.recv_domain[ci] = crate::recv::domain::RecvDomain::Segmented;
+        el.driver.forward_recv_active[ci] = true;
+        el.driver.segment_hold[ci]
+            .push_back(crate::backend::HeldRecvBuf::Pinned { bid: 0, len: 5 });
+
+        recv_fin(&mut el, conn_index, 0);
+
+        let conn = el.driver.connections.get(conn_index).expect("still open");
+        assert!(
+            matches!(conn.recv_mode, RecvMode::Closed),
+            "receiving stops"
+        );
+        assert_eq!(el.driver.segment_hold[ci].len(), 1, "the hold is kept");
+        assert!(el.driver.recv_fin_deferred[ci]);
+        let state = &el.driver.send_queues[ci];
+        assert!(
+            !state.close_pending && !state.close_submitted,
+            "no close yet"
+        );
+    }
+
+    /// A FIN with nothing held closes at once, as before.
+    #[test]
+    fn a_fin_with_nothing_held_closes_a_forwarding_connection() {
+        let mut el = make_test_loop();
+        let conn_index = stage_recv_forward(&mut el, &[], 0);
+        let ci = conn_index as usize;
+
+        recv_fin(&mut el, conn_index, 0);
+
+        assert!(!el.driver.recv_fin_deferred[ci]);
+        let state = &el.driver.send_queues[ci];
+        assert!(
+            state.close_pending || state.close_submitted,
+            "the close started"
+        );
+    }
+
     #[test]
     fn dry_flush_submits_fallback_for_partial_message() {
         let mut el = make_test_loop();

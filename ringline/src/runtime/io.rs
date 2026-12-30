@@ -1095,9 +1095,11 @@ impl ConnCtx {
     /// deplete the shared ring and starve other connections.
     ///
     /// Resolves to `Ok(bytes_forwarded)`. `bytes_forwarded == len` on success; a
-    /// value `< len` means the peer closed (FIN) before `len` bytes arrived — the
-    /// forward is truncated (any received-but-unwritten tail is dropped as the
-    /// connection unwinds). After the forward the delivery domain is reset to the
+    /// value `< len` means the peer closed (FIN) before `len` bytes arrived, and
+    /// every byte it sent before the FIN was forwarded. A FIN that arrives while
+    /// the forward still has received bytes to write does not close the
+    /// connection until the forward resolves; a reset or a sink error still ends
+    /// it at once. After the forward the delivery domain is reset to the
     /// default, and any bytes received *past* `len` are preserved at the front of
     /// the accumulator for the next `with_data`/`with_bytes` read.
     ///
@@ -1433,6 +1435,13 @@ impl ConnCtx {
     /// other send on the connection: while one is queued or in flight, or a
     /// send chain is active, this returns `WouldBlock` rather than let the
     /// forward overtake it, and the held buffers stay in the hold.
+    ///
+    /// The peer's FIN does not drop what it sent before: the buffers held at
+    /// the FIN stay for this call, and the connection stays open (receiving
+    /// nothing more) until this call has taken the last of them, when it
+    /// closes once that forward completes, or until the task returns. A task
+    /// that does neither keeps its connection slot and the held buffers. A
+    /// reset or a failed send still closes at once and drops the hold.
     #[cfg(has_io_uring)]
     pub fn forward_held(&self) -> io::Result<SendFuture> {
         with_state(|driver, executor| {
@@ -1510,6 +1519,14 @@ impl ConnCtx {
                         driver.recv_hold[conn_index as usize].pop_front();
                     }
                     driver.send_queues[conn_index as usize].in_flight = true;
+                    // The peer's FIN came while buffers were held, and its
+                    // close waited for them: these were the last, so start
+                    // it. It waits for this forward to finish.
+                    if driver.recv_fin_deferred[conn_index as usize]
+                        && driver.recv_hold[conn_index as usize].is_empty()
+                    {
+                        driver.close_connection(conn_index);
+                    }
                     executor.owner_task[conn_index as usize] =
                         Some(CURRENT_TASK_ID.with(|c| c.get()));
                     executor.send_waiters[conn_index as usize] = true;
@@ -3088,6 +3105,28 @@ impl Future for ForwardToFuture<'_> {
 
     fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
         let me = self.get_mut();
+        let r = me.step();
+        if r.is_ready() {
+            // The peer's FIN came while this forward still had bytes, and its
+            // close waited for them (RINGLINE-189): the forward is over, so
+            // start it.
+            let conn = me.conn_index;
+            with_state(|driver, _| {
+                if driver.connections.generation(conn) == me.generation
+                    && driver.recv_fin_deferred[conn as usize]
+                {
+                    driver.close_connection(conn);
+                }
+            });
+        }
+        r
+    }
+}
+
+#[cfg(has_io_uring)]
+impl ForwardToFuture<'_> {
+    fn step(&mut self) -> Poll<io::Result<usize>> {
+        let me = self;
         with_state(|driver, executor| {
             let conn = me.conn_index;
             let idx = conn as usize;

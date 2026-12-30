@@ -227,6 +227,14 @@ pub(crate) struct Driver {
     pub(crate) recv_hold: Vec<std::collections::VecDeque<PendingRecvBuf>>,
     /// Per-connection opt-in flag for the zero-copy recv-forward path.
     pub(crate) recv_forward: Vec<bool>,
+    /// The peer's FIN arrived while a forward still had its bytes (held for
+    /// `forward_held` in `recv_hold`, or for `forward_to` in `segment_hold` or
+    /// its write), and its close waits: receiving stops (`RecvMode::Closed`),
+    /// but the bytes stay to be forwarded. `forward_held` starts the close when
+    /// it takes the last held buffer, a `ForwardToFuture` when it resolves, and
+    /// the end of the task in any case. Closing at the FIN gave the held bytes
+    /// back to the ring unsent (RINGLINE-189).
+    pub(crate) recv_fin_deferred: Vec<bool>,
     /// Per-connection recv delivery domain (segmented-recv). `CopyOrConsume`
     /// (default) uses the accumulator / single-buffer zero-copy path;
     /// `Segmented` holds arriving provided buffers in `segment_hold` instead.
@@ -614,6 +622,7 @@ impl Driver {
                 .map(|_| std::collections::VecDeque::new())
                 .collect(),
             recv_forward: vec![false; config.max_connections as usize],
+            recv_fin_deferred: vec![false; config.max_connections as usize],
             recv_domain: vec![
                 crate::recv::domain::RecvDomain::default();
                 config.max_connections as usize
@@ -855,6 +864,8 @@ impl Driver {
         state.acked_bytes = 0;
         state.send_wait_backoff = 0;
         state.close_notify_deadline = None;
+        // Defensive, as above: `close_connection` clears it.
+        self.recv_fin_deferred[conn_index as usize] = false;
         if let Some(pos) = self
             .close_notify_armed
             .iter()
@@ -1048,6 +1059,7 @@ impl Driver {
             }
             self.recv_forward[conn_index as usize] = false;
         }
+        self.recv_fin_deferred[conn_index as usize] = false;
         // Do NOT drain held segmented-recv buffers here. When a peer FIN drives
         // this close, a parked Mode B reader must still consume the bytes already
         // held — draining them now (before the woken reader is polled) would

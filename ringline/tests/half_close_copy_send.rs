@@ -312,8 +312,7 @@ fn forward_held_does_not_spin_on_a_half_closed_peer() {
     stream.write_all(&body(BODY_LEN)).expect("write the echo");
     stream.set_read_timeout(Some(START_TIMEOUT)).unwrap();
     let tcp = stream.try_clone().unwrap();
-    // The echo is under way before the FIN: a FIN that arrives first drops
-    // every held buffer.
+    // The echo is under way before the FIN.
     let mut got = vec![0u8; BODY_LEN];
     stream.read_exact(&mut got[..1]).expect("the echo starts");
     let n_eagain = half_close_and_pause(&tcp);
@@ -324,12 +323,9 @@ fn forward_held_does_not_spin_on_a_half_closed_peer() {
         h.join().unwrap().unwrap();
     }
     check_eagain("SendRecvBufsCoalesced", n_eagain);
-    // The FIN starts a close: the forward under way finishes, and what was
-    // still held for later forwards is dropped. What arrives is the echo's
-    // start, byte-exact, beyond what the socket buffers held at the pause.
-    eprintln!("SendRecvBufsCoalesced: {n} of {BODY_LEN} bytes echoed");
-    assert!(n > 0, "nothing echoed");
-    check_body(&got[..n], n);
+    // The FIN does not drop what was received before it (RINGLINE-189): the
+    // whole echo arrives, byte-exact.
+    check_body(&got, n);
 }
 
 // ── forward_to a socket (ForwardWrite) ──────────────────────────────────
