@@ -1022,10 +1022,19 @@ fn a_forward_installed_before_a_split_send_does_not_land_between_pieces() {
         .set_read_timeout(Some(Duration::from_secs(20)))
         .unwrap();
     stream.write_all(b"g").unwrap();
-    std::thread::sleep(Duration::from_millis(100));
+    // Send the forward's bytes only once the message has begun to arrive:
+    // the split send is then between pieces, since the message is larger
+    // than the socket buffers take. Sent after a fixed sleep instead, they
+    // reached the handler early under load: in the go byte's receive, where
+    // `go` consumed them and the forward waited for bytes that never came
+    // ("handler ran" after the read timeout), or before the split send's
+    // first poll, where the installed forward sends them ahead of the
+    // message (RINGLINE-182).
+    let mut got = vec![0u8; 1];
+    stream
+        .read_exact(&mut got)
+        .expect("the message's first byte");
     stream.write_all(b"FWD").unwrap();
-    std::thread::sleep(Duration::from_millis(100));
-    let mut got = Vec::new();
     let _ = stream.read_to_end(&mut got);
     shutdown.shutdown();
     common::join_workers(&shutdown, handles);
