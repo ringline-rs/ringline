@@ -248,17 +248,17 @@ impl InFlightSendSlab {
 
         let mut skip = bytes_sent as usize;
         let count = entry.iov_count as usize;
-        let mut new_start = entry.iov_start as usize;
+        let start = entry.iov_start as usize;
+        let mut new_start = start;
 
-        for i in new_start..count {
-            if skip >= entry.iovecs[i].iov_len {
-                skip -= entry.iovecs[i].iov_len;
+        for (i, iov) in entry.iovecs.iter_mut().enumerate().take(count).skip(start) {
+            if skip >= iov.iov_len {
+                skip -= iov.iov_len;
                 new_start = i + 1;
             } else {
                 // Partial iovec — adjust in place
-                entry.iovecs[i].iov_base =
-                    (entry.iovecs[i].iov_base as *mut u8).wrapping_add(skip) as *mut _;
-                entry.iovecs[i].iov_len -= skip;
+                iov.iov_base = (iov.iov_base as *mut u8).wrapping_add(skip) as *mut _;
+                iov.iov_len -= skip;
                 new_start = i;
                 break;
             }
