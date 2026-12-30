@@ -25,6 +25,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- `ConfigBuilder::tcp_user_timeout(Duration)` sets `TCP_USER_TIMEOUT` on
+  accepted TCP connections, so a connection whose peer stops reading, or
+  stops acknowledging, ends with `ETIMEDOUT` once data has waited that
+  long, and the sends queued on it and their `SendGuard`s are released.
+  Off by default. The option is set on each TCP listener the runtime
+  creates and accepted sockets take it from there, through the acceptor
+  thread and merged accept; a `bind_fd` socket is left unchanged and the
+  acceptor sets it on each connection instead. It also drops a peer that
+  reads slowly, or pauses for longer than the timeout, while data waits for
+  it. Unix-domain listeners and outbound connections are not affected.
+  Linux-only, a no-op elsewhere.
 - `ConfigBuilder::zero_copy_copied_fallback(bool)` (default `true`) turns
   off the fallback to copy sends on a connection whose zero-copy send the
   kernel reported copying (#842). With `false`, such a report changes
@@ -955,6 +966,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   drop if the connection is reused afterwards.
 
 ### Performance
+
+- A wake from a thread other than its worker's no longer reads a global
+  `RwLock<HashMap>` or clones an `Arc` to find the worker's inbox: inboxes
+  sit in a table indexed by worker id, found with two atomic loads. An inbox
+  is under 100 bytes, kept for the life of the process after its worker
+  exits, because a waker can outlive its worker; the worker's wake handle
+  is still released when it exits. A wake for an exited worker is still
+  dropped. Measured on an 8-core AMD Threadripper 3970X guest over 8 runs
+  a side: with threads waking one worker in a tight loop, where most wakes
+  find one already pending, the mean time per wake fell from 152 to 48 ns
+  with one thread and from 1094 to 503 ns with four. When each wake waits
+  for the task to be polled, the mean wake call fell from 843 to 789 ns
+  with one thread and from 770 to 628 ns with four; the p99 of the wake
+  call and of the round trip did not change by more than run-to-run
+  noise, and the mean round trip fell from 2.19 to 1.81 µs with one thread
+  and rose from 2.70 to 2.96 µs with four, two of them on another L3 cache
+  from the worker (`experiments/ringline-153-wake-slab-ab.toml`).
 
 - On io_uring, connects with a timeout waiting to be pushed again (a full
   Unix listener backlog, or a push the ring refused) no longer cost the
@@ -2541,6 +2569,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- On the mio backend, a send that fails with `EPIPE` after the backend's
+  hangup check has read the socket's error now reports that error
+  (`ECONNRESET` for a peer's reset, `ETIMEDOUT` when the kernel times the
+  connection out), and so does a read made after it. Both reported `EPIPE`
+  before. On io_uring both already reported the socket's error. On either
+  backend a send can still fail with `EPIPE` when a read that was already
+  waiting took the error.
 - bench-client's closed-loop `ops/s`, `total_ops` and latency samples now
   count exactly the operations that complete in the measured window
   (RINGLINE-158). Each connection task added its count to the total in

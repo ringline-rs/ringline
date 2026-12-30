@@ -170,6 +170,9 @@ pub struct AcceptorConfig {
     /// leave the socket with the value it took from the listener. Computed by
     /// [`accepted_nodelay`].
     pub tcp_nodelay: Option<bool>,
+    /// The `TCP_USER_TIMEOUT`, in milliseconds, to set on each accepted
+    /// socket, or `None` for no call. Computed by [`accepted_user_timeout`].
+    pub tcp_user_timeout: Option<libc::c_int>,
     /// Connections to assign to each worker before moving to the next.
     /// 1 = round-robin. See [`ConfigBuilder::conn_chunk_size`](crate::ConfigBuilder::conn_chunk_size).
     pub conn_chunk_size: usize,
@@ -240,8 +243,83 @@ pub(crate) fn accepted_nodelay(nodelay: bool, unix: bool, from_fd: bool) -> Opti
     }
 }
 
+/// `ConfigBuilder::tcp_user_timeout` as the `TCP_USER_TIMEOUT` value: whole
+/// milliseconds, which `Config::validate` keeps within 1 to `i32::MAX`.
+fn user_timeout_ms(timeout: std::time::Duration) -> libc::c_int {
+    libc::c_int::try_from(timeout.as_millis()).unwrap_or(libc::c_int::MAX)
+}
+
+/// Set `TCP_USER_TIMEOUT` on a TCP listening socket the runtime creates, so
+/// the sockets accepted from it take the value from it. Does nothing when
+/// `timeout` is `None`, which leaves the kernel's default, or off Linux,
+/// where there is no such option.
+///
+/// Measured on Linux 7.2 (7.2.12), IPv4 and IPv6, through `accept4(2)`: an
+/// accepted socket has the value its listener had when the connection was
+/// established, set before or after `listen(2)`; a connection already
+/// queued when the listener's option is set keeps the default (0).
+/// `tests::an_accepted_socket_takes_tcp_user_timeout_from_its_listener`
+/// asserts it. `tests/tcp_user_timeout.rs` shows the inherited option ending
+/// a connection on every accept path: the acceptor thread on both backends,
+/// and merged accept's multishot `IORING_OP_ACCEPT` on io_uring.
+pub(crate) fn set_listener_user_timeout(
+    fd: RawFd,
+    timeout: Option<std::time::Duration>,
+) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    if let Some(timeout) = timeout {
+        set_user_timeout(fd, user_timeout_ms(timeout))?;
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (fd, timeout);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn set_user_timeout(fd: RawFd, ms: libc::c_int) -> std::io::Result<()> {
+    // SAFETY: `ms` is valid for the call; a bad `fd` fails it.
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_USER_TIMEOUT,
+            (&raw const ms).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if rc < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// The `TCP_USER_TIMEOUT`, in milliseconds, to set on each socket accepted
+/// from a listener, or `None` for no call.
+///
+/// - Off Linux, or with the option off: `None`. Off, a socket keeps what it
+///   has: a created listener's sockets the kernel's default, and a caller's
+///   socket whatever the caller set.
+/// - A Unix-domain listener: `None`, there is no TCP option.
+/// - A socket from `RinglineBuilder::bind_fd`: the configured value. The
+///   runtime does not set options on a caller's socket, which other
+///   processes may hold.
+/// - A listener the runtime created: `None`, since accepted sockets take the
+///   option from it ([`set_listener_user_timeout`]).
+pub(crate) fn accepted_user_timeout(
+    timeout: Option<std::time::Duration>,
+    unix: bool,
+    from_fd: bool,
+) -> Option<libc::c_int> {
+    if !cfg!(target_os = "linux") || unix || !from_fd {
+        return None;
+    }
+    timeout.map(user_timeout_ms)
+}
+
 /// Apply the per-connection socket options an accepted fd needs: set
-/// `TCP_NODELAY` to `nodelay` when it is `Some` ([`accepted_nodelay`]).
+/// `TCP_NODELAY` to `nodelay` when it is `Some` ([`accepted_nodelay`]), and
+/// `TCP_USER_TIMEOUT` to `user_timeout` milliseconds when it is `Some`
+/// ([`accepted_user_timeout`]).
 ///
 /// Shared by both accept paths. It used to live inline in the acceptor loop,
 /// which meant merged accept mode — which has no acceptor thread — applied
@@ -253,7 +331,17 @@ pub(crate) fn accepted_nodelay(nodelay: bool, unix: bool, from_fd: bool) -> Opti
 /// the runtime created.
 ///
 /// One function, called from both paths, so the two cannot drift again.
-pub(crate) fn apply_accepted_sockopts(fd: RawFd, nodelay: Option<bool>) {
+pub(crate) fn apply_accepted_sockopts(
+    fd: RawFd,
+    nodelay: Option<bool>,
+    user_timeout: Option<libc::c_int>,
+) {
+    #[cfg(target_os = "linux")]
+    if let Some(ms) = user_timeout {
+        let _ = set_user_timeout(fd, ms);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = user_timeout;
     if let Some(on) = nodelay {
         let optval: libc::c_int = on.into();
         unsafe {
@@ -350,7 +438,7 @@ pub fn run_acceptor(config: AcceptorConfig) {
             continue;
         }
 
-        apply_accepted_sockopts(fd, config.tcp_nodelay);
+        apply_accepted_sockopts(fd, config.tcp_nodelay, config.tcp_user_timeout);
 
         // Parse peer address from the sockaddr_storage filled by accept4.
         // A Unix accept has no `SocketAddr` — its peer is normally unnamed, so
@@ -620,6 +708,7 @@ mod tests {
             shutdown_flag: Arc::new(AtomicBool::new(false)),
             listen_gates: Arc::clone(&gates),
             tcp_nodelay: None,
+            tcp_user_timeout: None,
             conn_chunk_size: 1,
             stop: StopSignal::new().expect("stop signal"),
             accept: Arc::new(AcceptState::new(1)),
@@ -683,6 +772,7 @@ mod tests {
             shutdown_flag: Arc::new(AtomicBool::new(false)),
             listen_gates: Arc::clone(&gates),
             tcp_nodelay: None,
+            tcp_user_timeout: None,
             conn_chunk_size: 1,
             stop: StopSignal::new().expect("stop signal"),
             accept: Arc::new(AcceptState::new(1)),
@@ -755,6 +845,7 @@ mod tests {
             shutdown_flag: Arc::clone(&shutdown_flag),
             listen_gates: Arc::clone(&gates),
             tcp_nodelay: None,
+            tcp_user_timeout: None,
             conn_chunk_size: 1,
             stop: StopSignal::new().expect("stop signal"),
             accept: Arc::new(AcceptState::new(1)),
@@ -973,6 +1064,7 @@ mod tests {
             shutdown_flag: Arc::clone(&flag),
             listen_gates: Arc::clone(&gates),
             tcp_nodelay: None,
+            tcp_user_timeout: None,
             conn_chunk_size: 1,
             stop: StopSignal::new().expect("stop signal"),
             accept: Arc::new(AcceptState::new(1)),
@@ -1021,6 +1113,7 @@ mod tests {
             shutdown_flag: Arc::clone(&shutdown_flag),
             listen_gates: Arc::clone(&gates),
             tcp_nodelay: None,
+            tcp_user_timeout: None,
             conn_chunk_size: 1,
             stop: StopSignal::new().expect("stop signal"),
             accept: Arc::new(AcceptState::new(1)),
@@ -1078,7 +1171,7 @@ mod tests {
         }
         assert_eq!(read_nodelay(accepted.as_raw_fd()), 0, "precondition");
 
-        apply_accepted_sockopts(accepted.as_raw_fd(), Some(true));
+        apply_accepted_sockopts(accepted.as_raw_fd(), Some(true), None);
         // Non-zero, not `== 1`: Linux reports 1, macOS reports the internal
         // TF_NODELAY flag bits (4). The contract is on-versus-off.
         assert_ne!(
@@ -1106,7 +1199,7 @@ mod tests {
                 std::mem::size_of::<libc::c_int>() as libc::socklen_t,
             );
         }
-        apply_accepted_sockopts(accepted.as_raw_fd(), None);
+        apply_accepted_sockopts(accepted.as_raw_fd(), None, None);
         assert_eq!(read_nodelay(accepted.as_raw_fd()), 0);
         drop(client);
     }
@@ -1208,13 +1301,14 @@ mod tests {
     /// Run an acceptor on `sockets`, listened through the gates as `launch()`
     /// does, connect once to `addr` (after `pre_connect`'s connection, if any),
     /// and return, for each socket the worker receives, in accept order,
-    /// whether it has `TCP_NODELAY` on.
+    /// whether it has `TCP_NODELAY` on and its `TCP_USER_TIMEOUT`.
     fn accepted_through_the_acceptor(
         sockets: Arc<crate::listener_sockets::ListenerSockets>,
         addr: std::net::SocketAddr,
         tcp_nodelay: Option<bool>,
+        tcp_user_timeout: Option<libc::c_int>,
         pre_connect: Option<std::net::TcpStream>,
-    ) -> Vec<bool> {
+    ) -> Vec<(bool, libc::c_int)> {
         use std::sync::atomic::AtomicBool;
         use std::time::Duration;
         let gates = crate::listen_gate::ListenGates::new(1, 128);
@@ -1231,6 +1325,7 @@ mod tests {
             shutdown_flag: Arc::clone(&flag),
             listen_gates: Arc::clone(&gates),
             tcp_nodelay,
+            tcp_user_timeout,
             conn_chunk_size: 1,
             stop: StopSignal::new().expect("stop signal"),
             accept: Arc::new(AcceptState::new(1)),
@@ -1244,7 +1339,8 @@ mod tests {
             let conn = rx
                 .recv_timeout(Duration::from_secs(5))
                 .expect("the acceptor handed over the connection");
-            seen.push(read_nodelay(conn.fd.as_raw_fd()) != 0);
+            let fd = conn.fd.as_raw_fd();
+            seen.push((read_nodelay(fd) != 0, read_user_timeout(fd)));
         }
         flag.store(true, Ordering::Release);
         gates.shutdown();
@@ -1276,7 +1372,9 @@ mod tests {
                     bound,
                     accepted_nodelay(nodelay, false, false),
                     None,
+                    None,
                 );
+                let seen: Vec<bool> = seen.into_iter().map(|(on, _)| on).collect();
                 assert_eq!(
                     seen,
                     [nodelay],
@@ -1294,8 +1392,10 @@ mod tests {
                     sockets,
                     bound,
                     accepted_nodelay(nodelay, false, true),
+                    None,
                     Some(early),
                 );
+                let seen: Vec<bool> = seen.into_iter().map(|(on, _)| on).collect();
                 assert_eq!(
                     seen,
                     [nodelay, nodelay],
@@ -1320,5 +1420,149 @@ mod tests {
         };
         assert_eq!(rc, 0, "getsockopt failed");
         val
+    }
+
+    /// `TCP_USER_TIMEOUT` in milliseconds; 0 (the default) off Linux.
+    fn read_user_timeout(fd: RawFd) -> libc::c_int {
+        #[cfg(target_os = "linux")]
+        {
+            let mut val: libc::c_int = -1;
+            let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            // SAFETY: `val` and `len` are valid for the call.
+            let rc = unsafe {
+                libc::getsockopt(
+                    fd,
+                    libc::IPPROTO_TCP,
+                    libc::TCP_USER_TIMEOUT,
+                    (&raw mut val).cast(),
+                    &mut len,
+                )
+            };
+            assert_eq!(rc, 0, "getsockopt failed");
+            val
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = fd;
+            0
+        }
+    }
+
+    /// An accepted socket has the `TCP_USER_TIMEOUT` its listener had when
+    /// the connection was established, IPv4 and IPv6, through `accept4(2)`,
+    /// set before or after `listen(2)`. A connection queued before the
+    /// listener's option is set keeps the default.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_accepted_socket_takes_tcp_user_timeout_from_its_listener() {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        let timeout = Some(std::time::Duration::from_millis(1234));
+        // (case, set before listen, set after listen, connect before the
+        // set after listen, expected)
+        let cases = [
+            ("unset", false, false, false, 0),
+            ("before listen", true, false, false, 1234),
+            ("after listen", false, true, false, 1234),
+            ("after a queued connect", false, true, true, 0),
+        ];
+        for addr in ["127.0.0.1:0", "[::1]:0"] {
+            let addr: std::net::SocketAddr = addr.parse().unwrap();
+            if addr.is_ipv6() && std::net::TcpListener::bind(addr).is_err() {
+                continue; // No IPv6 loopback on this host.
+            }
+            for (name, before, after, queued, expected) in cases {
+                let fd = crate::worker::create_listener(addr, false).expect("create_listener");
+                if before {
+                    set_listener_user_timeout(fd.as_raw_fd(), timeout).expect("set");
+                }
+                assert_eq!(unsafe { libc::listen(fd.as_raw_fd(), 16) }, 0);
+                let bound = crate::worker::getsockname_v4_v6(fd.as_raw_fd()).expect("bound");
+                let early = queued.then(|| std::net::TcpStream::connect(bound).expect("connect"));
+                if after {
+                    set_listener_user_timeout(fd.as_raw_fd(), timeout).expect("set");
+                }
+                let _late =
+                    (!queued).then(|| std::net::TcpStream::connect(bound).expect("connect"));
+                let accepted = unsafe {
+                    libc::accept4(
+                        fd.as_raw_fd(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        libc::SOCK_CLOEXEC,
+                    )
+                };
+                assert!(
+                    accepted >= 0,
+                    "accept4: {}",
+                    std::io::Error::last_os_error()
+                );
+                let accepted = unsafe { OwnedFd::from_raw_fd(accepted) };
+                assert_eq!(
+                    read_user_timeout(accepted.as_raw_fd()),
+                    expected,
+                    "{addr} {name}"
+                );
+                drop(early);
+            }
+        }
+    }
+
+    /// Which accepted sockets the acceptor sets `TCP_USER_TIMEOUT` on: only
+    /// those from a caller's socket, on Linux, with the option on.
+    #[test]
+    fn accepted_user_timeout_sets_it_only_on_a_callers_socket() {
+        let t = Some(std::time::Duration::from_millis(1500));
+        for (unix, from_fd) in [(true, false), (true, true), (false, false)] {
+            assert_eq!(accepted_user_timeout(t, unix, from_fd), None);
+        }
+        assert_eq!(accepted_user_timeout(None, false, true), None);
+        let expected = cfg!(target_os = "linux").then_some(1500);
+        assert_eq!(accepted_user_timeout(t, false, true), expected);
+    }
+
+    /// Through the acceptor thread, an accepted socket has the configured
+    /// `TCP_USER_TIMEOUT`: from a listener the runtime created, by
+    /// inheritance, and from a caller's socket (`bind_fd`) that does not
+    /// have it, by the acceptor's call, including a connection the caller's
+    /// socket queued before the runtime got it. With the option off, both
+    /// keep the default.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_acceptor_hands_over_sockets_with_tcp_user_timeout_as_configured() {
+        for timeout in [None, Some(std::time::Duration::from_millis(2500))] {
+            let expected = timeout.map_or(0, |t| t.as_millis() as libc::c_int);
+            for addr in ["127.0.0.1:0", "[::1]:0"] {
+                let addr: std::net::SocketAddr = addr.parse().unwrap();
+                if addr.is_ipv6() && std::net::TcpListener::bind(addr).is_err() {
+                    continue; // No IPv6 loopback on this host.
+                }
+                let fd = crate::worker::create_listener(addr, false).expect("create_listener");
+                set_listener_user_timeout(fd.as_raw_fd(), timeout).expect("set");
+                let bound = crate::worker::getsockname_v4_v6(fd.as_raw_fd()).expect("bound");
+                let sockets = crate::listener_sockets::ListenerSockets::new(vec![fd]);
+                let seen = accepted_through_the_acceptor(
+                    sockets,
+                    bound,
+                    None,
+                    accepted_user_timeout(timeout, false, false),
+                    None,
+                );
+                let seen: Vec<_> = seen.into_iter().map(|(_, t)| t).collect();
+                assert_eq!(seen, [expected], "created listener {addr}, {timeout:?}");
+            }
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            let bound = listener.local_addr().expect("addr");
+            let early = std::net::TcpStream::connect(bound).expect("connect");
+            let sockets = crate::listener_sockets::ListenerSockets::from_fd(listener.into());
+            let seen = accepted_through_the_acceptor(
+                sockets,
+                bound,
+                None,
+                accepted_user_timeout(timeout, false, true),
+                Some(early),
+            );
+            let seen: Vec<_> = seen.into_iter().map(|(_, t)| t).collect();
+            assert_eq!(seen, [expected, expected], "caller's socket, {timeout:?}");
+        }
     }
 }

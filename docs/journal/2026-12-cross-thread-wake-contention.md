@@ -1,9 +1,9 @@
 # Cross-thread wake cost against the number of waking threads (#844)
 
-- **Status:** closed. The cost of the lock shows up under contention. A
-  slab index for the inbox lookup and an `IORING_OP_MSG_RING` evaluation
-  are left as separate backlog work, and #844 stays open pending the
-  owner's call.
+- **Status:** closed. The cost of the lock shows up under contention. The
+  slab index for the inbox lookup landed as RINGLINE-153 (follow-up below);
+  an `IORING_OP_MSG_RING` evaluation is separate backlog work, and #844
+  stays open pending the owner's call.
 - **Span:** Dec 2026 · RINGLINE-4 · bench `experiments/wake-contention-bench.rs`
   and spec `experiments/ringline-4-wake-contention.toml` (a0f5e44d), built
   at main c31a0cdb · SystemsLab context
@@ -75,3 +75,32 @@ doc `experiments/ringline-4-wake-contention`.
   the cause is not known.
 - The rise from N=2 to N=4 may be partly a crossing between the EPYC's two
   CCDs, which the guest topology does not show. This was not tested.
+
+## Follow-up (2026-12-29, RINGLINE-153)
+
+The slab index landed and its first A/B (SystemsLab experiment
+01a2c1cf-9432-7164-53fd-b75d3e07e594, same guest shape, spec
+`experiments/ringline-153-wake-slab-ab.toml`) measured flood
+N=4 falling from 399 to 201 ns per wake — a 198 ns drop, more than the
+174 ns the replica bounded above. The bound was an inference and it was
+wrong: the replica measured only the lookup, but arm B also polled its
+target less often per wake (0.013 polls per wake against 0.083 at N=1), so
+the eventfd writes were probably spread over more wakes, lowering the mean
+beyond the lookup's own share (inferred, not measured directly). This run
+measured the wake handle behind a `Mutex`; the merged code uses an
+`RwLock`.
+
+A third run (experiment 01a2c2e4-43e1-7109-1576-47a21c3ba209, on hv01: a
+Threadripper 3970X guest, 8 cores in two L3 domains) measured the merged
+code, with A-vs-A pairs at N=1 and N=4. Flood N=4 fell from 1094 to 503 ns
+per wake against a per-round A-vs-A floor of 163 ns, and N=1 from 152 to
+48 ns (floor 10.5 ns). The paced mean wake call fell by 54 ns at N=1 and
+142 ns at N=4; the paced p99s moved within their floors; the paced mean
+round trip at N=4 rose by 267 ns against a 248 ns floor. Split by waker
+after the run, all of the rise is in the two wakers on the other L3 domain
+from the target (2886 to 3727 ns per wake and wait, floor 274 ns); the two
+on the target's own domain did not change by more than their floor. The
+mechanism is not known.
+The CHANGELOG quotes this run; the spec header holds both runs, which are
+not compared with each other (different CPUs). Analysis: autobahn doc
+`experiments/ringline-153-wake-slab-ab`.

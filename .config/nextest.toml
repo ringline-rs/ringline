@@ -73,3 +73,9 @@ threads-required = "num-test-threads"
 [[profile.default.overrides]]
 filter = 'binary(disk_handle_generation)'
 slow-timeout = { period = "30s", terminate-after = 20 }
+
+# Holds a zero-copy send of 4 MiB to a peer that does not read, and skips its
+# guard checks if RLIMIT_MEMLOCK turns the send to a plain send.
+[[profile.default.overrides]]
+filter = 'binary(tcp_user_timeout)'
+threads-required = "num-test-threads"

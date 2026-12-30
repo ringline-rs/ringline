@@ -304,6 +304,9 @@ pub struct Config {
     pub(crate) tls_handshake_timeout: std::time::Duration,
     /// Enable TCP_NODELAY on all TCP connections (accepted and outbound).
     pub(crate) tcp_nodelay: bool,
+    /// `TCP_USER_TIMEOUT` for accepted TCP connections, or `None` to leave the
+    /// kernel's default. See [`ConfigBuilder::tcp_user_timeout`].
+    pub(crate) tcp_user_timeout: Option<std::time::Duration>,
     /// Where connections are accepted. Always `Pool` without the
     /// `unstable-accept` feature.
     pub(crate) accept_mode: AcceptMode,
@@ -466,6 +469,10 @@ pub struct Config {
     pub(crate) disk_io_threads: usize,
 }
 
+/// Largest value [`ConfigBuilder::tcp_user_timeout`] accepts: the kernel
+/// takes the option as an `int` of milliseconds and refuses a negative one.
+const MAX_TCP_USER_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(i32::MAX as u64);
+
 /// Default for [`ConfigBuilder::tls_handshake_timeout`].
 const DEFAULT_TLS_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// Largest value [`ConfigBuilder::tls_handshake_timeout`] accepts.
@@ -568,6 +575,7 @@ impl Default for Config {
             tls_client: None,
             tls_handshake_timeout: DEFAULT_TLS_HANDSHAKE_TIMEOUT,
             tcp_nodelay: true,
+            tcp_user_timeout: None,
             accept_mode: AcceptMode::Pool,
             task_panic_policy: crate::TaskPanicPolicy::Contain,
             merged_listeners: Vec::new(),
@@ -812,6 +820,13 @@ impl Config {
         {
             return Err(crate::error::Error::RingSetup(
                 "tls_handshake_timeout must be > 0 and at most 60 s".into(),
+            ));
+        }
+        if let Some(t) = self.tcp_user_timeout
+            && (t < std::time::Duration::from_millis(1) || t > MAX_TCP_USER_TIMEOUT)
+        {
+            return Err(crate::error::Error::RingSetup(
+                "tcp_user_timeout must be at least 1 ms and at most i32::MAX ms".into(),
             ));
         }
         // A cap of 0 would stop a forward's source before it queues its first
@@ -1166,6 +1181,54 @@ impl ConfigBuilder {
     /// outbound. On by default.
     pub fn tcp_nodelay(mut self, enable: bool) -> Self {
         self.config.tcp_nodelay = enable;
+        self
+    }
+
+    /// Set `TCP_USER_TIMEOUT` on accepted TCP connections: the longest time,
+    /// rounded down to whole milliseconds, that data the connection has sent
+    /// may stay unacknowledged, or that the peer may advertise a zero
+    /// receive window while data waits to be sent, before the kernel drops
+    /// the connection with `ETIMEDOUT`. Off by default, which leaves the
+    /// kernel's own bound: retransmissions are given up after about 15
+    /// minutes (`tcp_retries2`), and a peer that keeps answering zero-window
+    /// probes is never dropped. Must be at least 1 ms and at most
+    /// `i32::MAX` ms.
+    ///
+    /// The option exists for a peer that stops reading. Such a peer keeps its
+    /// connection slot, the queued sends, and the memory any
+    /// [`SendGuard`](crate::SendGuard) of those sends pins, for as long as it
+    /// stays connected, and [`Connection::close`](crate::Connection::close)
+    /// waits for those sends without a bound. With the option, the
+    /// connection ends once the timeout passes: the task's reads and sends
+    /// fail or finish, its queued sends are dropped, and their guards are
+    /// released. Measured on Linux 7.2 over loopback, a 1 s timeout ended a
+    /// connection whose peer did not read 1.3 to 1.5 s after the send that
+    /// filled its receive window, on both backends
+    /// (`tests/tcp_user_timeout.rs`).
+    ///
+    /// **The cost:** the kernel does not know why the peer is not taking
+    /// data, so the option also drops a peer that reads, but slowly, or that
+    /// pauses for longer than the timeout while data is waiting for it. A
+    /// connection whose peer's receive window stays closed for the whole
+    /// timeout is dropped, however much the peer has read before. With a
+    /// 2 s timeout, readers at 80 KB/s (with a 4 MiB receive buffer), at
+    /// 10 KB/s and at 1 KB/s were all dropped. Pick a timeout longer than
+    /// any pause a legitimate peer makes, and keep it well above the
+    /// round-trip time, since a lost segment that is not acknowledged
+    /// within the timeout ends the connection too. An idle connection, with
+    /// nothing waiting to be sent, is not affected.
+    ///
+    /// The option is set on each TCP listening socket the runtime creates,
+    /// before `listen(2)`, and a socket accepted from it takes it from the
+    /// listener with no system call per connection: through the acceptor
+    /// thread and through merged accept mode, on both backends. A socket
+    /// from [`RinglineBuilder::bind_fd`](crate::RinglineBuilder::bind_fd)
+    /// is not changed; the acceptor sets the option on each connection
+    /// accepted from it instead. Unix-domain listeners and outbound
+    /// connections are not affected. Linux-only — a no-op on other
+    /// platforms, which have no such option.
+    pub fn tcp_user_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.config.tcp_user_timeout = Some(timeout);
         self
     }
 
@@ -2344,6 +2407,33 @@ mod tests {
         })
         .validate()
         .expect("udp_gro with a 128 KiB buffer should be valid");
+    }
+
+    #[test]
+    fn validate_tcp_user_timeout_range() {
+        use std::time::Duration;
+        let with = |t: Duration| ConfigBuilder::new().tcp_user_timeout(t).build();
+        assert!(
+            ConfigBuilder::new()
+                .build()
+                .unwrap()
+                .tcp_user_timeout
+                .is_none()
+        );
+        for bad in [
+            Duration::ZERO,
+            Duration::from_micros(999),
+            MAX_TCP_USER_TIMEOUT + Duration::from_millis(1),
+        ] {
+            let Err(err) = with(bad) else {
+                panic!("{bad:?} was accepted");
+            };
+            assert!(format!("{err}").contains("tcp_user_timeout"), "{bad:?}");
+        }
+        for good in [Duration::from_millis(1), MAX_TCP_USER_TIMEOUT] {
+            let config = with(good).expect("in range");
+            assert_eq!(config.tcp_user_timeout, Some(good));
+        }
     }
 
     #[test]

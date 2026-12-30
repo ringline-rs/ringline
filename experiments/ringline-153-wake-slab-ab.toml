@@ -1,0 +1,215 @@
+# RINGLINE-153 (#844): does finding the inbox in a lock-free table by worker
+# id, in place of the global RwLock<HashMap<u32, Arc<Inbox>>> read and Arc
+# clone/drop, cut the cost of a cross-thread wake?
+#
+# experiments/wake-contention-bench.rs (RINGLINE-4's bench, staged on the
+# context as {bench}) is built as a ringline example twice: at {main_rev}
+# (build A) and at {main_rev} with {patch} applied (build B, the branch's
+# ringline/src/runtime/waker.rs, the only library source file the branch
+# changes). One ringline worker owns 16 tasks; N std threads wake them
+# through the real wake_remote path.
+#
+# Prediction (in the context description before any run): flood ns per wake
+# at N=4 drops, B against A, by more than the largest per-round A-vs-A
+# difference (fA4a against fA4b). Refuted if it does not.
+#
+# Arms: build A flood N=1 (twice: fA1a, fA1b), 2, 4 (twice: fA4a, fA4b)
+# and pingpong N=1 (twice: pA1a, pA1b), 4 (twice: pA4a, pA4b); build B
+# flood N=1, 2, 4 and pingpong N=1, 4. The A-vs-A pairs put a same-build
+# floor under each compared metric at N=1 and N=4; flood N=2 has none.
+# N=8 is dropped: the guest has 8 physical cores, so N=8 would share
+# cores. One process per run, SECS={secs}; arm order rotates each round;
+# {rounds} rounds. The final step fails the job unless every arm ran every
+# round, exited 0, and printed pinned=true. (The first run, below, had the
+# A-vs-A pairs at N=4 only.)
+#
+#   systemslab submit experiments/ringline-153-wake-slab-ab.toml --context <ctx>
+#
+# Placement (third submission): hv01 (z2.baremetal, AMD Threadripper 3970X,
+# Zen 2, one NUMA node), shape z2.c, 2 slots, 8 GiB, debian-13-6.12. The
+# payload prints the shape, lscpu's per-CPU core, node and cache map, and
+# fails unless it sees at least 10 CPUs and 5 physical cores (the bench
+# pins one CPU per physical core before any SMT sibling). Its CPU differs
+# from run 1's, so the two runs' figures are not compared with each other.
+#
+# Third run (experiment 01a2c2e4-43e1-7109-1576-47a21c3ba209, context
+# 01a2c2e4-3134-7051-9427-c76e2da174a1, hv01): success. Guest: AMD Ryzen
+# Threadripper 3970X, 16 vCPUs, 8 cores x 2 threads, one NUMA node, two L3
+# domains (cores 0-3 and 4-7), Linux 6.12.116, rustc 1.100.1. The log says
+# physical_cores=8 and the final step shared_core_runs=0; 112 of 112 runs
+# exited 0 with pinned=true, 8 rounds. Arm B is the merged waker.rs (wake
+# handle behind an RwLock; patch sha256 4372735d...7564). At N=4 the six
+# pinned threads (target, main, 4 wakers) sit on cores 0-5, so they span
+# both L3 domains. The metrics are the guest's (16 CPUs; mean 2.4 CPUs
+# busy over the sweep); nothing records other load on hv01 itself.
+# Floors are the largest per-round A-vs-A difference. Means of 8 runs:
+#   flood ns/wake   N=1 A 152.1  B 47.5   floor 10.5
+#                   N=2 A 130.9  B 63.8   (no A-vs-A; sd A 0.3, B 0.2)
+#                   N=4 A 1093.9 B 503.3  floor 163.0
+#   flood polls/wake N=1 A 0.075 B 0.016 floor 0.005;
+#                    N=4 A 0.224 B 0.082 floor 0.032
+#   pingpong        N=1: call mean A 843 B 789 (floor 52); call p99 A 1041
+#                   B 914 (floor 300); rtt p99 A 3116 B 2823 (floor 610);
+#                   rtt mean A 2193 B 1806 (floor 314)
+#                   N=4: call mean A 770 B 628 (floor 81); call p99 A 1634
+#                   B 1555 (floor 180); rtt p99 A 4851 B 4471 (floor 1790);
+#                   rtt mean A 2696 B 2963 (floor 248)
+# One claim per compared metric, B against A:
+#   - Significant: flood mean ns/wake at N=4 is 591 ns lower; the floor is
+#     163 ns (ranges A 982-1171, B 487-513). The prediction held.
+#   - Significant: flood mean ns/wake at N=1 is 105 ns lower; the floor is
+#     10.5 ns.
+#   - flood mean ns/wake at N=2 is 67 ns lower, with no A-vs-A floor; the
+#     run-to-run sd is under 0.5 ns in each arm and the ranges are disjoint.
+#   - Significant: flood polls per wake are 0.059 lower at N=1 (floor
+#     0.005) and 0.143 lower at N=4 (floor 0.032).
+#   - Significant: pingpong mean wake call is 54 ns lower at N=1, just
+#     outside the 52 ns floor, and 142 ns lower at N=4; the floor is 81 ns.
+#   - Indeterminate: pingpong wake call p99 is 127 ns lower at N=1, within
+#     the floor of 300 ns, and 79 ns lower at N=4, within 180 ns.
+#   - Indeterminate: pingpong round-trip p99 is 294 ns lower at N=1, within
+#     610 ns, and 379 ns lower at N=4, within 1790 ns.
+#   - Significant: pingpong mean round trip is 387 ns lower at N=1 (floor
+#     314 ns) and 267 ns higher at N=4 (floor 248 ns; ranges overlap, A
+#     2475-2776, B 2738-3067). Split by waker after the run (per_thread_ns,
+#     mean time per wake and wait): the two wakers in the target's L3 domain
+#     took 2591 ns in A and 2504 in B (floor 273), the two in the other
+#     domain 2886 in A and 3727 in B (floor 274). The mechanism is not known.
+#
+# Second run (experiment 01a2c268-36c5-71b6-5c79-b4168053d89c, delta): failed
+# while creating its guest (delta had no free 1 GiB hugepages for the 8 GiB
+# guest). No arm ran; it has no figures.
+#
+# First run (experiment 01a2c1cf-9432-7164-53fd-b75d3e07e594, delta, AMD
+# EPYC 4564P guest, 8 cores x 2 threads, Linux 6.12.116, 8 rounds, no
+# shared cores; delta itself averaged 16.7 of its 32 CPUs busy in the user
+# slice while the sweep ran). Arm B was commit 7ab4e146's waker.rs, before
+# the wake handle moved to an RwLock, so these numbers do not describe the
+# code as merged; the third run, above, does. Floors are the largest
+# per-round A-vs-A difference at N=4 (this run had no pairs at N=1): flood
+# ns/wake 58 ns; pingpong wake-call mean 66 ns, wake-call p99 40 ns,
+# round-trip p99 3040 ns.
+# Flood ns/wake, mean (sd) over 8 runs:
+#   N=1  A 101.8 (4.0)   B 20.6 (0.8)
+#   N=2  A  84.3 (2.2)   B 25.9 (0.3)
+#   N=4  A 394.8 (22.5) / 403.5 (19.0)   B 200.9 (2.6)
+# Pingpong wake call mean / p99 ns: N=1 A 667 / 816, B 628 / 795;
+# N=4 A 515 / 2343 and 520 / 2331, B 432 / 1340. Round trip p99 at N=4:
+# A 5054 and 5750, B 2900.
+# Claims, B against A (N=1 and N=2 have no A-vs-A floor in this run):
+#   - Significant: flood ns/wake at N=4 is 198 ns lower; the floor is
+#     58 ns. The prediction held.
+#   - Significant: pingpong wake-call mean at N=4 is 85 ns lower; the floor
+#     is 66 ns.
+#   - Significant: pingpong wake-call p99 at N=4 is about 1.0 us lower; the
+#     floor is 40 ns.
+#   - Indeterminate: pingpong round-trip p99 at N=4 is about 2.5 us lower,
+#     within the floor of 3040 ns.
+# Against RINGLINE-4: its lockonly replica of the old lookup cost at most
+# about 174-185 ns at N=4, while run 1's flood drop is 198 ns.
+# Inferred, not measured: B's target polled less often per wake (0.013
+# polls/wake against A's 0.083 at N=1 in run 1; 0.016 against 0.075 in run
+# 3), so B's eventfd writes were probably spread over more wakes, lowering
+# the mean beyond the lookup's own share.
+name = "RINGLINE-153 wake slab A/B"
+
+[params]
+repo     = "https://github.com/ringline-rs/ringline"
+main_rev = "e9c98c60b8585cd33c0ddddd02c2bf8bc58268e9"
+rounds   = "8"
+secs     = "2"
+bench    = "wake-contention-bench.rs"
+patch    = "ringline-153-waker.patch"
+
+[[jobs]]
+name = "ab"
+tags = ["z2.baremetal"]
+
+[[jobs.steps]]
+uses = "systemslab/download-artifact"
+[jobs.steps.with]
+name = "{bench}"
+path = "bench.rs"
+
+[[jobs.steps]]
+uses = "systemslab/download-artifact"
+[jobs.steps.with]
+name = "{patch}"
+path = "waker.patch"
+
+[[jobs.steps]]
+type = "anvil-vm"
+shape = "z2.c"
+image = "debian-13-6.12"
+slots = 2
+boot_timeout = 600
+memory_gib = 8
+ports = 0
+gpu = false
+payload_timeout = 3600
+inputs = [{ src = "bench.rs", dest = "/home/anvil" }, { src = "waker.patch", dest = "/home/anvil" }]
+artifacts = ["/home/anvil/sweep.log"]
+upload = true
+payload = '''
+set -uo pipefail
+cd /home/anvil
+exec > >(tee /home/anvil/sweep.log) 2>&1
+cat /etc/anvil-instance.json 2>/dev/null; echo
+uname -srm; nproc; rustc --version
+lscpu | grep -E "^(Model name|Thread|Core|Socket|NUMA node|L3)"
+lscpu -e=CPU,CORE,SOCKET,NODE,CACHE
+cat /sys/devices/system/clocksource/clocksource0/current_clocksource
+echo "memlock=$(ulimit -l) nofile=$(ulimit -n)"
+[ "$(nproc)" -ge 10 ] || { echo "TOO FEW CPUS"; exit 1; }
+cores=$(lscpu -p=CORE | grep -v "^#" | sort -u | wc -l)
+echo "physical_cores=$cores"
+[ "$cores" -ge 5 ] || { echo "TOO FEW CPUS cores=$cores"; exit 1; }
+[ -f bench.rs ] && [ -f waker.patch ] || { echo "INPUT MISSING"; exit 1; }
+sha256sum bench.rs waker.patch
+git clone -q {repo} src && git -C src checkout -q {main_rev} || { echo "BUILD FAILED clone"; exit 1; }
+git -C src log --oneline -1
+cp bench.rs src/ringline/examples/wake_contention_bench.rs
+build() {
+  (cd src && cargo build --locked --release -q -p ringline --example wake_contention_bench) || { echo "BUILD FAILED $1"; exit 1; }
+  cp src/target/release/examples/wake_contention_bench ./bench-$1
+  sha256sum bench-$1
+}
+build A
+git -C src apply --check ../waker.patch && git -C src apply ../waker.patch || { echo "BUILD FAILED apply"; exit 1; }
+git -C src diff --stat
+build B
+cmp -s bench-A bench-B && { echo "BUILD FAILED identical binaries"; exit 1; }
+
+run() {  # $1 tag $2 build $3 mode $4 n
+  out=$(MODE=$3 N=$4 SECS={secs} LABEL=$1 timeout 60 ./bench-$2 2>&1); rc=$?
+  echo "$out" | grep -E "^(RESULT|CPUS)" | sed "s/^/$1 /"
+  echo "$out" | grep -v -E "^(RESULT|CPUS)" | tail -3 | sed "s/^/$1 log: /"
+  echo "RUN tag=$1 rc=$rc"
+}
+
+# Arm name: f|p (flood|pingpong), A|B (build), N, optional a|b (A-vs-A copy).
+ARMS="fA1a fB1 fA1b fA2 fB2 fA4a fB4 fA4b pA1a pB1 pA1b pA4a pB4 pA4b"
+for r in $(seq 1 {rounds}); do
+  for a in $ARMS; do
+    case $a in f*) m=flood ;; p*) m=pingpong ;; esac
+    run "r$r-$a" ${a:1:1} $m ${a:2:1}
+    sleep 0.5
+  done
+  ARMS="$(echo $ARMS | awk '{for(i=2;i<=NF;i++) printf "%s ", $i; print $1}')"
+done
+echo "SWEEP DONE"
+exit 0
+'''
+
+[[jobs.steps]]
+type = "shell"
+command = '''
+grep -q "SWEEP DONE" sweep.log || { echo "sweep did not finish"; exit 1; }
+! grep -q "BUILD FAILED\|TOO FEW CPUS\|INPUT MISSING" sweep.log || { echo "setup failed"; exit 1; }
+want=$((14 * {rounds}))
+ok=$(grep -c "^RUN .* rc=0$" sweep.log || true)
+res=$(grep -c "^r[0-9]*-[a-zA-Z0-9]* RESULT .* pinned=true" sweep.log || true)
+shared=$(grep -c "shared_core=true" sweep.log || true)
+echo "runs ok=$ok results_pinned=$res want=$want shared_core_runs=$shared"
+[ "$ok" -eq "$want" ] && [ "$res" -eq "$want" ]
+'''

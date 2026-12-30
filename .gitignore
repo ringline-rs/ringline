@@ -4,3 +4,4 @@ docs/superpowers/
 analysis-workspace/
 experiments/*.local.toml
 __pycache__/
+.krio_*
