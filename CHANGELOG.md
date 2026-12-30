@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `ConfigBuilder::tcp_user_timeout(Duration)` sets `TCP_USER_TIMEOUT` on
+  accepted TCP connections, so a connection whose peer stops reading, or
+  stops acknowledging, ends with `ETIMEDOUT` once data has waited that
+  long, and the sends queued on it and their `SendGuard`s are released.
+  Off by default. The option is set on the TCP listener the runtime creates
+  for `bind`, and accepted sockets take it from there. It also drops a peer
+  that reads slowly, or pauses for longer than the timeout, while data
+  waits for it. Unix-domain listeners and outbound connections are not
+  affected. Linux-only, a no-op elsewhere. A zero-copy send in progress on
+  io_uring fails with `ETIMEDOUT`; a copied send on io_uring (including a
+  guarded send that fell back to a plain one) and any send on mio can fail
+  with `EPIPE` instead, when the connection's read took the socket's error
+  first. Backport of #1184, an agreed exception to this line taking only
+  fixes.
+
 ### Security
 
 - `ringline-http` and `ringline-grpc` require `zstd` 0.13.4 or later (with
@@ -33,6 +50,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- io_uring: a zero-copy send that fails with `-ENOMEM` is sent with plain
+  `sendmsg`s. From Linux 6.15 a `SendMsgZc` from unregistered memory is
+  charged to `RLIMIT_MEMLOCK` while it is in flight, and fails with
+  `-ENOMEM`, sending nothing, when its pages do not fit. The runtime treated
+  that as a send error: it dropped the send and every send queued behind it
+  after `send_parts` had returned `Ok`, and left the connection open, so later
+  bytes reached the peer after a gap. Now the rest of that send goes out as
+  plain `sendmsg`s from the same memory, which stays pinned until the send
+  ends; each send takes at most one `-ENOMEM`. The new `ringline/pool`
+  counter `send_zc_enomem` counts them. `-ENOMEM` inside a `send_chain`
+  still fails the chain. Backport of #642. A zero-copy send that fails with
+  `-EOPNOTSUPP`, as every one on a Unix-domain socket does, takes the same
+  fallback (not counted), so a guarded send on a Unix-domain connection now
+  arrives whole and the connection stays usable; it used to fail with
+  `Unsupported`, sending nothing. As on main (#829).
+- io_uring: a send that fails ends the connection. The plain, coalesced,
+  recv-forward and zero-copy send paths, their `POLLOUT` waits and a failed
+  `send_chain` dropped the failed send and the sends queued behind it, or
+  went on to send the next queued one, and left the connection open, so a
+  later send reached the peer after a gap. They now close the connection,
+  as a TLS send error and the retry give-up paths already did, and as the
+  `send` documentation states; the reader sees the end, and bytes the peer
+  sent that the runtime has not yet read from the kernel are lost with the
+  connection. The mio backend already closed the connection on a write
+  error. A `send_chain` with a guard part on a Unix-domain connection fails,
+  as before (with `Unsupported`, or `OutOfMemory` when the pages do not fit
+  under `RLIMIT_MEMLOCK`), and now also closes the connection.
 - `ringline-http`: with the decompressed-size cap turned off
   (`set_max_decompressed_size(usize::MAX)` on `H1Conn` or `H2AsyncConn`), a
   gzip, zstd or brotli response body decoded as empty in release builds and

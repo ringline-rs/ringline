@@ -884,8 +884,10 @@ impl RinglineBuilder {
         // kernel listen backlog.
         let (listen_fd, listen_fd_closed, bound_addr) = if has_acceptor {
             let listener = match pending_bind_addr.expect("bind intent must exist") {
-                BindAddr::Tcp(addr) => create_listener(addr, self.config.backlog)
-                    .map(|fd| (fd, false, getsockname_v4_v6(fd))),
+                BindAddr::Tcp(addr) => {
+                    create_listener(addr, self.config.backlog, self.config.tcp_user_timeout)
+                        .map(|fd| (fd, false, getsockname_v4_v6(fd)))
+                }
                 BindAddr::Unix(ref path) => {
                     create_unix_listener(path, self.config.backlog).map(|fd| (fd, true, None))
                 }
@@ -1092,8 +1094,50 @@ fn pin_to_core(_core: usize) -> Result<(), crate::error::Error> {
     Ok(())
 }
 
-/// Create a TCP listener without SO_REUSEPORT (just SO_REUSEADDR).
-fn create_listener(addr: SocketAddr, backlog: i32) -> Result<RawFd, crate::error::Error> {
+/// Set `TCP_USER_TIMEOUT` on a TCP listening socket, so that the sockets
+/// accepted from it take the value from it. Does nothing when `timeout` is
+/// `None`, which leaves the kernel's default, or off Linux, where there is no
+/// such option. `Config::validate` keeps the value within 1 to `i32::MAX`
+/// milliseconds.
+///
+/// Measured on Linux 7.2 (7.2.12), IPv4 and IPv6, through `accept4(2)`: an
+/// accepted socket has the value its listener had when the connection was
+/// established, set before or after `listen(2)`; a connection already queued
+/// when the listener's option is set keeps the default (0).
+/// `tests::an_accepted_socket_takes_tcp_user_timeout_from_its_listener`
+/// asserts it, and `tests/tcp_user_timeout.rs` shows the inherited option
+/// ending a connection accepted through the acceptor thread.
+fn set_listener_user_timeout(fd: RawFd, timeout: Option<std::time::Duration>) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    if let Some(timeout) = timeout {
+        let ms = libc::c_int::try_from(timeout.as_millis()).unwrap_or(libc::c_int::MAX);
+        // SAFETY: `ms` is valid for the call; a bad `fd` fails it.
+        let rc = unsafe {
+            libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_USER_TIMEOUT,
+                (&raw const ms).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (fd, timeout);
+    Ok(())
+}
+
+/// Create a TCP listener without SO_REUSEPORT (just SO_REUSEADDR), with
+/// `TCP_USER_TIMEOUT` set to `user_timeout` before `listen(2)` when it is
+/// `Some` ([`set_listener_user_timeout`]).
+fn create_listener(
+    addr: SocketAddr,
+    backlog: i32,
+    user_timeout: Option<std::time::Duration>,
+) -> Result<RawFd, crate::error::Error> {
     let domain = if addr.is_ipv4() {
         libc::AF_INET
     } else {
@@ -1124,6 +1168,13 @@ fn create_listener(addr: SocketAddr, backlog: i32) -> Result<RawFd, crate::error
     let ret = unsafe { libc::bind(fd, &storage as *const _ as *const libc::sockaddr, addr_len) };
     if ret < 0 {
         let err = io::Error::last_os_error();
+        unsafe {
+            libc::close(fd);
+        }
+        return Err(crate::error::Error::Io(err));
+    }
+
+    if let Err(err) = set_listener_user_timeout(fd, user_timeout) {
         unsafe {
             libc::close(fd);
         }
@@ -1302,5 +1353,85 @@ mod startup_gate_tests {
             assert!(result.is_err());
         }
         assert_eq!(fd_count(), before);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tcp_user_timeout_tests {
+    use super::*;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::time::Duration;
+
+    /// `TCP_USER_TIMEOUT` in milliseconds.
+    fn read_user_timeout(fd: RawFd) -> libc::c_int {
+        let mut val: libc::c_int = -1;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: `val` and `len` are valid for the call.
+        let rc = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_USER_TIMEOUT,
+                (&raw mut val).cast(),
+                &mut len,
+            )
+        };
+        assert_eq!(rc, 0, "getsockopt failed");
+        val
+    }
+
+    /// An accepted socket has the `TCP_USER_TIMEOUT` its listener had when
+    /// the connection was established, IPv4 and IPv6, through `accept4(2)`,
+    /// set before `listen(2)` (as `create_listener` does) or after it. A
+    /// connection queued before the listener's option is set keeps the
+    /// default.
+    #[test]
+    fn an_accepted_socket_takes_tcp_user_timeout_from_its_listener() {
+        let timeout = Some(Duration::from_millis(1234));
+        // (case, set before listen, set after listen, connect before the
+        // set after listen, expected)
+        let cases = [
+            ("unset", false, false, false, 0),
+            ("before listen", true, false, false, 1234),
+            ("after listen", false, true, false, 1234),
+            ("after a queued connect", false, true, true, 0),
+        ];
+        for addr in ["127.0.0.1:0", "[::1]:0"] {
+            let addr: SocketAddr = addr.parse().unwrap();
+            if addr.is_ipv6() && std::net::TcpListener::bind(addr).is_err() {
+                continue; // No IPv6 loopback on this host.
+            }
+            for (name, before, after, queued, expected) in cases {
+                let fd = create_listener(addr, 16, if before { timeout } else { None })
+                    .expect("create_listener");
+                // SAFETY: `create_listener` returned a fresh fd we own.
+                let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+                let bound = getsockname_v4_v6(fd.as_raw_fd()).expect("bound");
+                let early = queued.then(|| std::net::TcpStream::connect(bound).expect("connect"));
+                if after {
+                    set_listener_user_timeout(fd.as_raw_fd(), timeout).expect("set");
+                }
+                let _late =
+                    (!queued).then(|| std::net::TcpStream::connect(bound).expect("connect"));
+                // SAFETY: plain accept4 on a listening fd we own.
+                let accepted = unsafe {
+                    libc::accept4(
+                        fd.as_raw_fd(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        libc::SOCK_CLOEXEC,
+                    )
+                };
+                assert!(accepted >= 0, "accept4: {}", io::Error::last_os_error());
+                // SAFETY: accept4 returned a fresh fd.
+                let accepted = unsafe { OwnedFd::from_raw_fd(accepted) };
+                assert_eq!(
+                    read_user_timeout(accepted.as_raw_fd()),
+                    expected,
+                    "{addr} {name}"
+                );
+                drop(early);
+            }
+        }
     }
 }

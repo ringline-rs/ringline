@@ -186,12 +186,12 @@ pub fn verify_source_claims(root: &Path) -> io::Result<()> {
     require_order(
         &worker,
         "startup_rx.recv()",
-        "create_listener(addr, self.config.backlog)",
+        "create_listener(addr, self.config.backlog, self.config.tcp_user_timeout)",
         "every worker reports readiness before the TCP listener is created",
     )?;
     require_order(
         &worker,
-        "create_listener(addr, self.config.backlog)",
+        "create_listener(addr, self.config.backlog, self.config.tcp_user_timeout)",
         ".name(\"ringline-acceptor\".to_string())",
         "the listener is created before the acceptor thread starts",
     )?;
