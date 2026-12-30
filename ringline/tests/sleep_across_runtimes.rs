@@ -11,7 +11,7 @@
 use std::future::Future;
 use std::io::Read;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
 use ringline::{AsyncEventHandler, ConfigBuilder, ConnCtx, RinglineBuilder, SleepFuture};
@@ -33,15 +33,10 @@ const DROP_KEPT: u8 = 1;
 /// resolved.
 const POLL_KEPT: u8 = 2;
 
-/// Connection tasks started, to tell a connection the runtime served from
-/// one it never saw.
-static STARTED: AtomicUsize = AtomicUsize::new(0);
-
 struct Handler;
 
 impl AsyncEventHandler for Handler {
     fn on_accept(&self, conn: ConnCtx) -> impl Future<Output = ()> + 'static {
-        STARTED.fetch_add(1, Ordering::SeqCst);
         async move {
             match ROLE.load(Ordering::SeqCst) {
                 KEEP => {
@@ -95,23 +90,12 @@ fn one_connection(role: u8) -> Option<[u8; 2]> {
         .launch::<Handler>()
         .expect("launch");
     let addr = runtime.bound_addr().expect("bound address");
-    let mut result = None;
-    for _ in 0..5 {
-        let started = STARTED.load(Ordering::SeqCst);
-        let mut client = std::net::TcpStream::connect(addr).expect("connect");
-        client
-            .set_read_timeout(Some(Duration::from_secs(10)))
-            .expect("set_read_timeout");
-        let mut reply = [0u8; 2];
-        result = client.read_exact(&mut reply).ok().map(|()| reply);
-        // On this line an earlier runtime's acceptor thread can outlive its
-        // shutdown and accept, then close, a connection on this runtime's
-        // listener when the listener reuses its fd number. Such a
-        // connection never reaches `on_accept`; connect again.
-        if result.is_some() || STARTED.load(Ordering::SeqCst) != started {
-            break;
-        }
-    }
+    let mut client = std::net::TcpStream::connect(addr).expect("connect");
+    client
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("set_read_timeout");
+    let mut reply = [0u8; 2];
+    let result = client.read_exact(&mut reply).ok().map(|()| reply);
     runtime.shutdown();
     for h in handles {
         h.join().expect("worker panicked").expect("worker failed");

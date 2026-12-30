@@ -1,12 +1,13 @@
 use std::io;
 use std::net::SocketAddr;
-use std::os::fd::RawFd;
 #[cfg(not(has_io_uring))]
-use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
+use std::os::fd::IntoRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread;
+use std::time::Duration;
 
 use crate::acceptor::{AcceptorConfig, run_acceptor};
 use crate::backend::AsyncEventLoop;
@@ -100,8 +101,14 @@ impl WorkerReadFd {
 pub struct ShutdownHandle {
     shutdown_flag: Arc<AtomicBool>,
     worker_wake_handles: Vec<crate::wakeup::WakeHandle>,
-    listen_fd: Option<RawFd>,
-    listen_fd_closed: Option<Arc<AtomicBool>>,
+    /// The listening socket, which the acceptor thread owns and closes when
+    /// it exits. `shutdown` upgrades this to reach the socket, so it never
+    /// acts on a descriptor number another socket has reused, and the
+    /// acceptor never accepts on one.
+    listener: Mutex<Option<Weak<OwnedFd>>>,
+    /// Disconnects when the acceptor thread has dropped its reference to the
+    /// listening socket.
+    acceptor_exited: Option<crossbeam_channel::Receiver<()>>,
     bound_addr: Option<SocketAddr>,
     /// Read on the io_uring backend by `register_region` /
     /// `unregister_region`; on the mio backend it sits unused but is kept
@@ -216,31 +223,40 @@ impl ShutdownHandle {
     ///
     /// Workers will stop accepting new connections, close all active connections,
     /// drain remaining completions, and exit their event loops returning `Ok(())`.
-    /// Also closes the listen fd to unblock the acceptor's `accept()`.
+    /// Also stops the acceptor and waits, for up to a second, for it to close
+    /// the listening socket, so the port is free when this returns.
     pub fn shutdown(&self) {
         self.shutdown_flag.store(true, Ordering::Release);
-        if let (Some(fd), Some(closed)) = (self.listen_fd, &self.listen_fd_closed)
-            && !closed.swap(true, Ordering::AcqRel)
-        {
+        let listener = self
+            .listener
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(listener) = listener.and_then(|weak| weak.upgrade()) {
+            // shutdown(SHUT_RD): on Linux this wakes a thread blocked in
+            // accept4 (with EINVAL) and releases the bound port at once.
+            // Elsewhere the acceptor sees the flag within
+            // `acceptor::STOP_CHECK_INTERVAL_MS`. The socket closes when the
+            // acceptor and this upgrade have both let go, never under either.
             unsafe {
-                // shutdown(SHUT_RD) first: on Linux this wakes a thread
-                // blocked in accept4 (with EINVAL) and releases the bound
-                // port immediately. close(2) alone does neither — the
-                // in-progress syscall holds a file reference, so the
-                // acceptor stayed parked and the socket stayed listening
-                // until one more peer connected (EADDRINUSE on prompt
-                // relaunch). The close below then runs after the acceptor
-                // can no longer loop into a reused fd number.
-                libc::shutdown(fd, libc::SHUT_RD);
-                libc::close(fd);
+                libc::shutdown(listener.as_raw_fd(), libc::SHUT_RD);
             }
         }
         // Wake all workers so they see the flag even if blocked on I/O.
         for wh in &self.worker_wake_handles {
             wh.wake();
         }
+        if let Some(exited) = &self.acceptor_exited {
+            // The acceptor never waits on a worker, so this holds even when
+            // shutdown is called from a worker thread.
+            let _ = exited.recv_timeout(ACCEPTOR_EXIT_WAIT);
+        }
     }
 }
+
+/// How long `ShutdownHandle::shutdown` waits for the acceptor to close the
+/// listening socket.
+const ACCEPTOR_EXIT_WAIT: Duration = Duration::from_secs(1);
 
 // The wake-fd lifetime no longer needs an explicit `Drop`: each
 // `WakeHandle` reference-counts the underlying fd via `Arc<WakeFdInner>`
@@ -263,9 +279,9 @@ impl Drop for ShutdownHandle {
         // `shutdown()` is idempotent:
         //   * `shutdown_flag.store(true)` is monotonic — a second store
         //     is a no-op.
-        //   * The listen-fd close is gated by an `AtomicBool::swap`, so
-        //     a double-close is impossible whether `Drop` runs before
-        //     or after an explicit `shutdown()`.
+        //   * The listener reference is taken out of its `Mutex` once;
+        //     a second call finds `None`, and the acceptor-exit wait
+        //     returns at once when the acceptor is gone.
         //   * `WakeHandle::wake` is documented as a no-op write into
         //     an fd nobody is reading once workers have joined; the
         //     write either delivers a real wake or returns harmlessly.
@@ -639,9 +655,9 @@ impl RinglineBuilder {
         crate::metrics::init_metadata();
 
         // Create per-worker channels and wake fds. `worker_wake_handles`
-        // (Arc-based) is what `ShutdownHandle` keeps and what
+        // (Arc-based) is what `ShutdownHandle` and the acceptor keep and what
         // `worker_wake_handle()` hands out to users; `worker_wake_fds`
-        // (Copy) is what the acceptor and internal request structs use on
+        // (Copy) is what the workers and internal request structs use on
         // hot paths.
         let mut worker_txs = Vec::with_capacity(num_threads);
         let mut worker_rxs = Vec::with_capacity(num_threads);
@@ -882,7 +898,7 @@ impl RinglineBuilder {
         // Commit the listener only after every worker has completed fallible
         // initialization. Before this point clients cannot connect or enter a
         // kernel listen backlog.
-        let (listen_fd, listen_fd_closed, bound_addr) = if has_acceptor {
+        let (listener, acceptor_exited, bound_addr) = if has_acceptor {
             let listener = match pending_bind_addr.expect("bind intent must exist") {
                 BindAddr::Tcp(addr) => {
                     create_listener(addr, self.config.backlog, self.config.tcp_user_timeout)
@@ -899,11 +915,13 @@ impl RinglineBuilder {
                     return Err(error);
                 }
             };
-            let closed = Arc::new(AtomicBool::new(false));
+            // SAFETY: `create_listener` / `create_unix_listener` return a new
+            // socket that nothing else owns.
+            let listener = Arc::new(unsafe { OwnedFd::from_raw_fd(fd) });
             let acceptor_config = AcceptorConfig {
-                listen_fd: fd,
+                listener: Arc::clone(&listener),
                 worker_channels: pending_worker_txs.expect("worker senders must exist"),
-                worker_wake_handles: worker_wake_fds.clone(),
+                worker_wake_handles: worker_wake_handles.clone(),
                 shutdown_flag: shutdown_flag.clone(),
                 tcp_nodelay: if is_unix {
                     false
@@ -914,28 +932,24 @@ impl RinglineBuilder {
                 timestamps: self.config.timestamps,
                 conn_chunk_size: self.config.conn_chunk_size,
             };
-            let acceptor_closed = closed.clone();
+            let (exited_tx, exited_rx) = crossbeam_channel::bounded::<()>(0);
             let spawn_result = thread::Builder::new()
                 .name("ringline-acceptor".to_string())
                 .spawn(move || {
+                    // Dropping `acceptor_config` on return drops the
+                    // acceptor's reference to the listener; only then does
+                    // `exited_tx` drop and tell `shutdown` so.
                     run_acceptor(acceptor_config);
-                    if !acceptor_closed.swap(true, Ordering::AcqRel) {
-                        unsafe {
-                            libc::close(fd);
-                        }
-                    }
+                    drop(exited_tx);
                 });
 
             if let Err(error) = spawn_result {
-                if !closed.swap(true, Ordering::AcqRel) {
-                    unsafe {
-                        libc::close(fd);
-                    }
-                }
+                // The closure, and with it the acceptor's reference, is gone.
+                drop(listener);
                 rollback_workers(&shutdown_flag, &worker_wake_fds, handles);
                 return Err(crate::error::Error::Io(error));
             }
-            (Some(fd), Some(closed), bound_addr)
+            (Some(Arc::downgrade(&listener)), Some(exited_rx), bound_addr)
         } else {
             (None, None, None)
         };
@@ -950,8 +964,8 @@ impl RinglineBuilder {
         let shutdown_handle = ShutdownHandle {
             shutdown_flag,
             worker_wake_handles,
-            listen_fd,
-            listen_fd_closed,
+            listener: Mutex::new(listener),
+            acceptor_exited,
             bound_addr,
             region_registrar,
         };

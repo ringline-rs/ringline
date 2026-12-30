@@ -1,20 +1,25 @@
 use std::net::SocketAddr;
-use std::os::fd::RawFd;
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crossbeam_channel::Sender;
 
 /// Configuration for the centralized acceptor thread.
 pub struct AcceptorConfig {
-    /// The listening socket fd.
-    pub listen_fd: RawFd,
+    /// The listening socket, owned by the acceptor: it stays open while the
+    /// acceptor runs, so the number it accepts on cannot be reused by another
+    /// socket, and closes when the acceptor returns. `ShutdownHandle` holds a
+    /// `Weak` to it and upgrades it only for `shutdown(SHUT_RD)`.
+    pub listener: Arc<OwnedFd>,
     /// Per-worker channels to send accepted (fd, peer_addr) pairs.
     pub worker_channels: Vec<Sender<(RawFd, SocketAddr)>>,
-    /// Per-worker wake handles to wake the event loop after sending a connection.
-    pub worker_wake_handles: Vec<crate::wakeup::WakeFd>,
+    /// Per-worker wake handles to wake the event loop after sending a
+    /// connection. Owning, so an acceptor that outlives the wait in
+    /// `ShutdownHandle::shutdown` cannot write to a reused descriptor.
+    pub worker_wake_handles: Vec<crate::wakeup::WakeHandle>,
     /// Shared flag set by ShutdownHandle to signal the acceptor to stop.
-    #[allow(dead_code)] // stored for future use; acceptor currently uses channel disconnect
+    /// Checked before and after each accept.
     pub shutdown_flag: Arc<AtomicBool>,
     /// Whether to set TCP_NODELAY on accepted connections.
     pub tcp_nodelay: bool,
@@ -26,14 +31,28 @@ pub struct AcceptorConfig {
     pub timestamps: bool,
 }
 
-/// Run the acceptor loop. Terminates when all channels disconnect.
+/// Run the acceptor loop. Terminates when shutdown is requested, when the
+/// listening socket fails, or when all channels disconnect. Returning drops
+/// the acceptor's reference to the listening socket.
 ///
-/// Accepts connections via blocking `accept4` and distributes raw fds
-/// to workers round-robin, waking each worker via eventfd.
+/// Accepts connections via blocking `accept4` (off Linux, `poll` and a
+/// non-blocking `accept`) and distributes raw fds to workers round-robin,
+/// waking each worker through its wake fd.
 pub fn run_acceptor(config: AcceptorConfig) {
+    let listen_fd = config.listener.as_raw_fd();
+    let stopping = || config.shutdown_flag.load(Ordering::Acquire);
     let num_workers = config.worker_channels.len();
     if num_workers == 0 {
         return;
+    }
+
+    // `accept` must not block where `wait_readable` does the waiting: a
+    // connection `poll` reported can be gone when `accept` runs, and nothing
+    // would then wake the thread at shutdown.
+    #[cfg(not(target_os = "linux"))]
+    unsafe {
+        let flags = libc::fcntl(listen_fd, libc::F_GETFL);
+        libc::fcntl(listen_fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
     }
 
     let chunk_size = config.conn_chunk_size.max(1);
@@ -43,15 +62,36 @@ pub fn run_acceptor(config: AcceptorConfig) {
     let mut alive_count = num_workers;
 
     loop {
+        if stopping() {
+            return;
+        }
+        #[cfg(not(target_os = "linux"))]
+        if !wait_readable(listen_fd, &stopping) {
+            return;
+        }
+
         let mut addr_len: libc::socklen_t =
             std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
 
-        let fd = accept_nonblock(config.listen_fd, &mut addr_storage, &mut addr_len);
+        let fd = accept_nonblock(listen_fd, &mut addr_storage, &mut addr_len);
 
+        if fd >= 0 && stopping() {
+            // Shutdown began while this accept ran: the workers are leaving.
+            unsafe {
+                libc::close(fd);
+            }
+            return;
+        }
         if fd < 0 {
             let err = std::io::Error::last_os_error();
+            if stopping() {
+                return;
+            }
             match err.raw_os_error() {
                 Some(libc::EINTR) => continue,
+                // The connection `wait_readable` saw is gone.
+                #[cfg(not(target_os = "linux"))]
+                Some(libc::EAGAIN) => continue,
                 Some(libc::EMFILE) | Some(libc::ENFILE) => {
                     // Too many open files — back off briefly.
                     std::thread::sleep(std::time::Duration::from_millis(10));
@@ -158,18 +198,16 @@ pub fn run_acceptor(config: AcceptorConfig) {
 }
 
 /// Accept a connection and set the **returned** fd to non-blocking +
-/// close-on-exec. The call itself blocks on the listen socket until a
-/// connection arrives — only the resulting accepted fd is non-blocking.
+/// close-on-exec. On Linux the call blocks on the listen socket until a
+/// connection arrives; elsewhere the listen socket is non-blocking.
 ///
 /// On Linux, uses `accept4(SOCK_NONBLOCK | SOCK_CLOEXEC)` for a single
 /// syscall. On other platforms, falls back to `accept()` + `fcntl()`.
 ///
-/// Because this blocks, the acceptor thread is unblocked at shutdown by
+/// At shutdown, a blocked acceptor thread is woken on Linux by
 /// `shutdown(fd, SHUT_RD)` on the listen socket, which makes a blocked
-/// (or subsequent) `accept4` fail with `EINVAL` on Linux. (Closing the fd
-/// alone does NOT wake a blocked accept — the in-progress syscall holds a
-/// file reference.) On non-Linux platforms the wake is best-effort; a
-/// quiet listener's acceptor thread may persist until a peer connects.
+/// (or subsequent) `accept4` fail with `EINVAL`. Elsewhere the acceptor
+/// waits in [`wait_readable`] first, which checks the shutdown flag.
 fn accept_nonblock(
     listen_fd: libc::c_int,
     addr: &mut libc::sockaddr_storage,
@@ -199,6 +237,43 @@ fn accept_nonblock(
             }
         }
         fd
+    }
+}
+
+/// How often an acceptor waiting for a connection checks the shutdown flag
+/// where `shutdown(SHUT_RD)` is not relied on to wake a blocked
+/// `accept`.
+#[cfg(not(target_os = "linux"))]
+const STOP_CHECK_INTERVAL_MS: libc::c_int = 20;
+
+/// Wait until `listen_fd` has a connection to accept (or an error to report).
+/// Returns `false` when `stopping` turns true first.
+#[cfg(not(target_os = "linux"))]
+fn wait_readable(listen_fd: RawFd, stopping: &impl Fn() -> bool) -> bool {
+    loop {
+        let mut pfd = libc::pollfd {
+            fd: listen_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let rc = unsafe { libc::poll(&mut pfd, 1, STOP_CHECK_INTERVAL_MS) };
+        if stopping() {
+            return false;
+        }
+        if rc > 0 {
+            return true;
+        }
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::EINTR) {
+                // `poll` could not wait. Pause, so that a repeated failure
+                // does not spin, then let `accept` try.
+                std::thread::sleep(std::time::Duration::from_millis(
+                    STOP_CHECK_INTERVAL_MS as u64,
+                ));
+                return true;
+            }
+        }
     }
 }
 

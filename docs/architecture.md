@@ -240,9 +240,11 @@ are normal during teardown and must release only their own backing without
 touching a reused connection.
 
 `ShutdownHandle::shutdown` sets a shared atomic flag, calls
-`shutdown(SHUT_RD)` and `close` on the listener once, and wakes every worker.
-The explicit socket shutdown is required to release a Linux acceptor blocked in
-`accept4`; closing alone is insufficient. Dropping `ShutdownHandle` invokes the
+`shutdown(SHUT_RD)` on the listener once, wakes every worker, and waits for up
+to a second for the acceptor to exit. The acceptor thread owns the listener and
+closes it when it exits. The socket shutdown releases a Linux acceptor blocked
+in `accept4`; on other platforms the acceptor waits in `poll` and checks the
+flag every 20 ms. Dropping `ShutdownHandle` invokes the
 same idempotent path. io_uring workers observe shutdown after draining a CQE
 batch and run backend shutdown drainage; Mio workers finish the current
 event/task/send/close cycle before returning.
