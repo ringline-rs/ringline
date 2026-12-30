@@ -44,13 +44,17 @@
 //!
 //! Three more (RINGLINE-169), each defaulting to the old behaviour:
 //!   RATE      total target send rate in bytes/s over all connections
-//!             (decimal). Default 0: unpaced. From 1 s into the run
-//!             (`PACE_FROM_NS`; the first second is unpaced so the fallback
-//!             flags connections as it does unpaced), each submission takes
+//!             (decimal). Default 0: unpaced. From 500 ms into the run
+//!             (`PACE_FROM_NS`; RINGLINE-192 shortened it from 1 s; the first
+//!             500 ms are unpaced so the fallback flags connections as it does
+//!             unpaced), each submission takes
 //!             SIZE bytes from a shared budget that refills at RATE and holds
 //!             at most 10 ms of it, so a connection that fell behind cannot
 //!             send a burst above the rate; a submission the budget cannot
-//!             take waits for it with `ringline::sleep`.
+//!             take waits for it with `ringline::sleep`. Several sleeps can
+//!             end at one wake of the worker: each connection's task sleeps
+//!             on its own timer, and timers that expire together fire in one
+//!             pass, so `pace_wakes` counts sleeps, not worker wake-ups.
 //!   SLAB      `ConfigBuilder::send_slab_slots`. Default 0: ringline's
 //!             default (512).
 //!   STATADDR  the sink's STATADDR, or `-` (default): the WINDOW line then
@@ -67,6 +71,11 @@
 //! process's voluntary and involuntary context switches (`getrusage(2)`
 //! `ru_nvcsw` / `ru_nivcsw`, all threads, the ticker's one sleep a second
 //! included); each TICK line gives `held`, the guards held at that moment.
+//! The WINDOW line also gives `peak_held_win`, the most guards held at once
+//! from t=WARMUP to t=SECS, and `refused_win`, the guard sends refused in
+//! that span (RINGLINE-192): the unpaced burst at the start lies before the
+//! window and does not count in them. The whole-run values
+//! stay in SUMMARY (`peak_held_guards`) and the CONN lines (`refused`).
 //! The SUMMARY line also gives `pace_lost_ms`, the time by which the
 //! sender fell behind the rate beyond the budget's cap (0 when it kept up),
 //! and `peak_held_guards`, the most zero-copy guards
@@ -108,6 +117,14 @@ static ZEROCOPY: AtomicU64 = AtomicU64::new(0);
 static DONE: AtomicUsize = AtomicUsize::new(0);
 static HELD: AtomicU64 = AtomicU64::new(0);
 static PEAK_HELD: AtomicU64 = AtomicU64::new(0);
+/// The most guards held at once from t=WARMUP on (RINGLINE-192), and
+/// whether the window has started (before that, `WIN_PEAK_HELD` is not
+/// updated). Reset to the guards held at t=WARMUP by the ticker.
+static WIN_PEAK_HELD: AtomicU64 = AtomicU64::new(0);
+static IN_WINDOW: AtomicBool = AtomicBool::new(false);
+/// Guard sends refused (submit returned `ErrorKind::Other`) from t=WARMUP
+/// on; the whole run's count per connection is in the CONN lines.
+static REFUSED_WIN: AtomicU64 = AtomicU64::new(0);
 /// Pacing: send rate in bytes/s (0 = unpaced) and the time, in ns since
 /// START, at which the shared budget next has room for a send.
 static RATE: AtomicU64 = AtomicU64::new(0);
@@ -125,11 +142,13 @@ static IDLE_SLEEPS: AtomicU64 = AtomicU64::new(0);
 /// late wake-up does not lose rate; over a 13 s window it can add at most
 /// 0.08% above RATE.
 const PACE_BURST_NS: u64 = 10_000_000;
-/// Pacing starts 1 s into the run. Before that the run is unpaced, so that
-/// with the fallback on every connection is flagged as in the unpaced
-/// RINGLINE-163 runs (all within 231 ms there) whatever the rate. Keep
-/// WARMUP above 1 s so the measured window is paced throughout.
-const PACE_FROM_NS: u64 = 1_000_000_000;
+/// Pacing starts 500 ms into the run. Before that the run is unpaced, so
+/// that with the fallback on every connection is flagged as in the unpaced
+/// runs (the last zero-copy send of `on` came by 231 ms in RINGLINE-163 and
+/// by 39 ms in RINGLINE-169) whatever the rate. RINGLINE-192 shortened it
+/// from 1 s to shorten the burst held guards can build up in. WARMUP must
+/// exceed it so the measured window is paced throughout.
+const PACE_FROM_NS: u64 = 500_000_000;
 static CONN_LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 struct FlagGuard {
@@ -150,6 +169,9 @@ impl FlagGuard {
     fn new(bytes: Arc<Vec<u8>>, dropped: Arc<AtomicBool>) -> Self {
         let held = HELD.fetch_add(1, Ordering::Relaxed) + 1;
         PEAK_HELD.fetch_max(held, Ordering::Relaxed);
+        if IN_WINDOW.load(Ordering::Relaxed) {
+            WIN_PEAK_HELD.fetch_max(held, Ordering::Relaxed);
+        }
         FlagGuard { bytes, dropped }
     }
 }
@@ -322,7 +344,7 @@ fn window_line(warmup: u64, secs: u64, s0: &Snapshot, s1: &Snapshot) -> String {
         "WINDOW warmup={warmup} secs={secs} span_ms={} bytes={} proc_cpu_ns={} \
          stat_user={} stat_nice={} stat_system={} stat_idle={} stat_iowait={} \
          stat_irq={} stat_softirq={} stat_steal={} clk_tck={clk_tck} pace_lost_ms={} \
-         pace_wakes={} idle_sleeps={} nvcsw={} nivcsw={} {remote}",
+         pace_wakes={} idle_sleeps={} nvcsw={} nivcsw={} peak_held_win={} refused_win={} {remote}",
         (s1.at - s0.at).as_millis(),
         s1.bytes.saturating_sub(s0.bytes),
         s1.proc_cpu_ns.saturating_sub(s0.proc_cpu_ns),
@@ -339,6 +361,8 @@ fn window_line(warmup: u64, secs: u64, s0: &Snapshot, s1: &Snapshot) -> String {
         s1.idle_sleeps.saturating_sub(s0.idle_sleeps),
         s1.nvcsw.saturating_sub(s0.nvcsw),
         s1.nivcsw.saturating_sub(s0.nivcsw),
+        WIN_PEAK_HELD.load(Ordering::Relaxed),
+        REFUSED_WIN.load(Ordering::Relaxed),
     )
 }
 
@@ -373,7 +397,12 @@ async fn drive(idx: usize, mut conn: Connection) -> Result<String, String> {
                     inflight.push_back(c);
                     continue;
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::Other => refused += 1,
+                Err(e) if e.kind() == std::io::ErrorKind::Other => {
+                    refused += 1;
+                    if IN_WINDOW.load(Ordering::Relaxed) {
+                        REFUSED_WIN.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
                 Err(e) => return Err(format!("conn {idx} submit: {e}")),
             }
         }
@@ -456,7 +485,7 @@ fn send(
     );
     assert!(
         rate == 0 || warmup * 1_000_000_000 > PACE_FROM_NS,
-        "with RATE set, WARMUP ({warmup} s) must exceed the unpaced first second"
+        "with RATE set, WARMUP ({warmup} s) must exceed the unpaced start"
     );
     ARGS.set(Args {
         target,
@@ -516,6 +545,8 @@ fn send(
                 std::thread::sleep(next - now);
             }
             if warmup > 0 && n == warmup {
+                WIN_PEAK_HELD.store(HELD.load(Ordering::Relaxed), Ordering::Relaxed);
+                IN_WINDOW.store(true, Ordering::Relaxed);
                 warm = Some(snapshot());
             }
             if n == secs

@@ -64,15 +64,27 @@ Sweep mode (RINGLINE-192): a spec whose [params] has `sizes` and `rates`
     is the `rate=` of its `== RUN` header (the rate the ladder chose);
   - preflight runs are not rejected: they are judged by the spec's gate,
     which this script applies again (rc 0, send_zc_enomem 0, window rate
-    within the band of the rung's rate, 0 refusals, peak_held_guards * 2 <=
+    within the band of the rung's rate, refused_win 0, peak_held_win * 2 <=
     `refuse_at`; `on` send_zc_copied 8 and gathered > 0; `off` gathered 0)
     to derive the rate and sizes the ladder rule gives: the first rung,
-    highest rate first, at which every size passes; if none, `drop_size` is
-    dropped and the highest rate at which every other size passed is used.
-    The result must match the log's `RATE CHOSEN` line, and the rungs run
-    must be the ones the rule needed; otherwise the script exits 1;
-  - a size dropped by that rule is reported Indeterminate (not measured)
-    for every metric, and the script exits 3 when nothing else is wrong;
+    highest rate first, at which every size passes; if none (every rung
+    run), the sizes of `drop_order` are dropped one at a time, in order,
+    and after each drop the highest rate at which every remaining size
+    passed is used, if any. Held guards and refusals are counted from
+    t=warmup on (the probe's WINDOW `peak_held_win` and `refused_win`), so
+    the unpaced start of a run does not count; the whole-run values are
+    printed as information. The result must match the log's `RATE CHOSEN`
+    line, and the rungs run must be the ones the rule needed; otherwise the
+    script exits 1;
+  - a size dropped by that rule is reported Indeterminate (not measured:
+    dropped by the ladder rule) for every metric, and the script exits 3
+    when nothing else is wrong;
+  - an `off` NIC run is rejected when refused_win != 0 (refusals in the
+    window); a NIC run whose peak_held_win exceeds refuse_at / 2 is kept
+    and listed as MARGIN LOST;
+  - per run, `held_first` and `held_last`: the most guards TICK lines show
+    held in the first and in the second half of the window, so a level that
+    still rises at the end of `off` runs shows;
   - two more metrics, reported with the same statistic: pace_wakes_per_gb
     (the probe's pacing sleeps over the window, per GB) and vcsw_per_gb (the
     process's voluntary context switches over the window, per GB);
@@ -82,9 +94,12 @@ Sweep mode (RINGLINE-192): a spec whose [params] has `sizes` and `rates`
 
 Usage: zc-nic-64k-confirm-report.py [--spec PATH] run.log
 Exit: 0 ok; 1 a run was rejected or off rate, a NIC or preflight run has
-no rstat=ok, the log is incomplete or has no runs, or (sweep mode) the
-ladder's choice does not match the rule; 2 control failed; 3 (sweep mode)
-a size was dropped by the ladder rule and nothing else is wrong.
+no rstat=ok, the log is incomplete or has no runs, (sweep mode) the
+ladder's choice does not match the rule, or PREFLIGHT FAILED; 2 control
+failed; 3 (sweep mode) a size was dropped by the ladder rule, or has fewer
+than MIN_ROUNDS usable rounds, and nothing else is wrong. In sweep mode
+`PREDICTION: HELD` is printed only with every size measured with at least
+MIN_ROUNDS rounds, the control passed and P1 to P5 all met.
 """
 
 import os
@@ -141,12 +156,13 @@ def gate_reasons(run, params):
     r = rate_ratio(run, params)
     if not float(params["rate_lo"]) <= r <= float(params["rate_hi"]):
         bad.append(f"rate {r:.5f}")
-    refused = sum(int(c.get("refused", 0)) for c in run["conns"])
-    if refused:
-        bad.append(f"refused={refused}")
-    peak = int(s.get("peak_held_guards", 0))
+    if "refused_win" not in w or "peak_held_win" not in w:
+        return bad + ["WINDOW has no refused_win or peak_held_win"]
+    if int(w["refused_win"]):
+        bad.append(f"refused_win={w['refused_win']}")
+    peak = int(w["peak_held_win"])
     if peak * 2 > int(params["refuse_at"]):
-        bad.append(f"peak_held_guards={peak} > {params['refuse_at']}/2")
+        bad.append(f"peak_held_win={peak} > {params['refuse_at']}/2")
     if run["hdr"]["fb"] == "on":
         if int(s["send_zc_copied"]) != 8 or int(s["gathered_sends"]) == 0:
             bad.append(f"on: send_zc_copied={s['send_zc_copied']} gathered={s['gathered_sends']}")
@@ -159,8 +175,9 @@ def ladder(runs, params):
     """Apply the ladder rule to the preflight runs.
 
     Returns (choice, problems, table): choice is (rate, sizes, dropped) or
-    None, problems lists rungs that are incomplete or were run when the rule
-    did not need them, table maps (rate, size) to pass/fail."""
+    None, with dropped a tuple of the sizes dropped (empty if none);
+    problems lists rungs that are incomplete or were run when the rule did
+    not need them; table maps (rate, size) to pass/fail."""
     rates = [int(x) for x in params["rates"].split()]
     sizes = nic_sizes(params)
     by = defaultdict(list)
@@ -183,17 +200,21 @@ def ladder(runs, params):
                 continue
             table[(rate, sz)] = not any(gate_reasons(r, params) for r in rr)
         if all(table[(rate, sz)] for sz in sizes):
-            choice = (rate, sizes, None)
+            choice = (rate, sizes, ())
             break
     if choice is None:
         if tried != rates:
             problems.append(f"preflight: rungs {tried} run, but no rung passed every size "
                             f"and the ladder is {rates}")
-        drop = int(params["drop_size"])
-        others = tuple(sz for sz in sizes if sz != drop)
-        for rate in tried:
-            if all(table.get((rate, sz)) for sz in others):
-                choice = (rate, others, drop)
+        keep, dropped = list(sizes), []
+        for drop in (int(x) for x in params["drop_order"].split()):
+            keep = [sz for sz in keep if sz != drop]
+            dropped.append(drop)
+            for rate in tried:
+                if all(table.get((rate, sz)) for sz in keep):
+                    choice = (rate, tuple(keep), tuple(dropped))
+                    break
+            if choice is not None:
                 break
     extra = sorted(set(r for r, _ in by) - set(tried))
     if extra:
@@ -333,9 +354,12 @@ def check(run, params):
             bad.append(f"off: gathered_sends={s['gathered_sends']}")
         if int(s["zc_sends"]) == 0:
             bad.append("off: no zero-copy sends")
-        refused = sum(int(c.get("refused", 0)) for c in run["conns"])
+        if "refused_win" in (w or {}):
+            refused, what = int(w["refused_win"]), "refused_win"
+        else:  # RINGLINE-169 logs: the whole run
+            refused, what = sum(int(c.get("refused", 0)) for c in run["conns"]), "refused"
         if paced and refused != 0:
-            bad.append(f"off: refused={refused}")
+            bad.append(f"off: {what}={refused}")
     else:
         bad.append(f"unknown fb={fb}")
     return bad
@@ -361,7 +385,11 @@ def metrics(run, params):
         "lost_ms": w.get("pace_lost_ms", "?"),
         "rate": rate_ratio(run, params) if run["hdr"]["phase"] != "control" else None,
         "wakes": w.get("pace_wakes", "?"),
+        "peak_win": w.get("peak_held_win", "?"),
+        "refused_win": w.get("refused_win", "?"),
     }
+    first, last = held_halves(run)
+    m["held_first"], m["held_last"] = first, last
     if "pace_wakes" in w:
         m["pace_wakes_per_gb"] = int(w["pace_wakes"]) / gb
         m["vcsw_per_gb"] = int(w["nvcsw"]) / gb
@@ -369,6 +397,21 @@ def metrics(run, params):
         # Same clk_tck assumed on both guests (same image).
         m["rguest_ns_per_gb"] = sum(int(w["rstat_" + f]) for f in BUSY) * jiffy_ns / gb
     return m
+
+
+def held_halves(run):
+    """The most guards TICK lines show held in the first and the second
+    half of the window (t=warmup+1 .. secs), or "?" without them."""
+    w = run.get("window") or {}
+    if "warmup" not in w:
+        return "?", "?"
+    lo, hi = int(w["warmup"]) + 1, int(w["secs"])
+    mid = (lo + hi) // 2
+    def mx(a, b):
+        vals = [int(run["ticks"][t]["held"]) for t in range(a, b + 1)
+                if t in run["ticks"] and "held" in run["ticks"][t]]
+        return max(vals) if vals else "?"
+    return mx(lo, mid), mx(mid + 1, hi)
 
 
 def claim(met, med, floor, n_used, min_rounds):
@@ -387,6 +430,9 @@ def run_fields(run, params):
     out = []
     if w and int(w.get("span_ms", 0)) > 0 and run["hdr"]["phase"] != "control":
         out.append(f"rate={rate_ratio(run, params):.5f}")
+    if w:
+        out.append(f"refused_win={w.get('refused_win', '?')}")
+        out.append(f"peak_held_win={w.get('peak_held_win', '?')}")
     out.append(f"refused={sum(int(c.get('refused', 0)) for c in run['conns'])}")
     out.append(f"peak_held_guards={s.get('peak_held_guards', '?')}")
     if w:
@@ -394,17 +440,25 @@ def run_fields(run, params):
     return " ".join(out)
 
 
-def sweep_prediction(proc, sizes):
+def sweep_prediction(proc, sizes, control_ok):
     """RINGLINE-192's prediction, from the process-CPU claims per size.
 
-    proc: size -> (med, pct, floor, n, claim) or None if not measured.
+    proc: size -> (med, pct, floor, n, claim, floor_pct) for a measured
+    size. pct is the median per-round difference (on - off) as a percent of
+    the median per-round mean of the two `on` runs (positive: off uses
+    less); floor_pct is the floor as a percent of the same median.
     Parts: P1 64 KiB Significant, off better; P2 48 KiB the same; P3 the
-    saving in percent of `on` (median per-round pct) falls with size: lower
-    at each smaller measured size with at least MIN_ROUNDS rounds than at
-    the next larger one; P4 16 KiB Indeterminate within the floor, or
-    Significant with on better; P5 (low confidence) 32 KiB saving below
-    48 KiB's, which P3 includes. Refuted if P1 is refuted (within the floor
-    or on better, with MIN_ROUNDS rounds) or P3 is refuted."""
+    saving in percent falls with size: pct lower at each smaller measured
+    size with at least MIN_ROUNDS rounds than at the next larger one; P4
+    16 KiB Indeterminate, or Significant with on better; P5 (low
+    confidence) 32 KiB saving below 48 KiB's. Each step of P3 is also
+    printed against the sum of the two sizes' floors in percent: a step
+    no larger than that sum is within noise, whichever way it goes.
+    Verdict: NOT INTERPRETABLE if the control failed or did not run;
+    otherwise REFUTED if P1 is NOT MET or P3 is NOT MET; otherwise NOT
+    REFUTED, NOT FULLY
+    DECIDED if a size is not measured with MIN_ROUNDS rounds; otherwise
+    HELD only if P1 to P5 are all met, else NOT REFUTED, NOT FULLY MET."""
     def ok(size):
         v = proc.get(size)
         return v is not None and v[3] >= MIN_ROUNDS
@@ -421,7 +475,7 @@ def sweep_prediction(proc, sizes):
         c = proc[size][4]
         good = want(c)
         lines.append(f"   {name} ({size} B): {'met' if good else 'NOT MET'} "
-                     f"({proc[size][1]:+.1f}% of on, {c})")
+                     f"({proc[size][1]:+.1f}% of on, floor {proc[size][5]:.1f}%, {c})")
         unmet |= not good
         return good
 
@@ -439,6 +493,13 @@ def sweep_prediction(proc, sizes):
         falls = all(a > b for a, b in zip(pcts, pcts[1:]))
         seq = ", ".join(f"{sz}: {p:+.1f}%" for sz, p in zip(meas, pcts))
         lines.append(f"   P3 saving falls with size: {'met' if falls else 'NOT MET -> refutes'} ({seq})")
+        for big, small in zip(meas, meas[1:]):
+            step = proc[big][1] - proc[small][1]
+            fsum = proc[big][5] + proc[small][5]
+            lines.append(f"      step {big} -> {small}: {step:+.1f} points "
+                         f"({'falls' if step > 0 else 'REVERSED'}), floors {proc[big][5]:.1f}% + "
+                         f"{proc[small][5]:.1f}% = {fsum:.1f}%: "
+                         f"{'exceeds the floors' if abs(step) > fsum else 'within the floors (noise)'}")
         refuted |= not falls
         unmet |= not falls
     part("P4 no saving beyond the floor at 16 KiB, or on uses less", 16384,
@@ -446,12 +507,21 @@ def sweep_prediction(proc, sizes):
     if ok(32768) and ok(49152):
         lo = proc[32768][1] < proc[49152][1]
         lines.append(f"   P5 (low confidence) 32 KiB saving below 48 KiB's: {'met' if lo else 'NOT MET'}")
+        unmet |= not lo
     else:
         lines.append("   P5 (low confidence) 32 KiB saving below 48 KiB's: NOT DECIDED")
-    if refuted:
+        unmet = True
+    missing = [sz for sz in sizes if not ok(sz)]
+    if missing:
+        lines.append(f"   not measured with {MIN_ROUNDS} rounds: {missing}")
+    if not control_ok:
+        lines.append("   control failed or did not run: the NIC result is not interpretable")
+    if not control_ok:
+        verdict = "NOT INTERPRETABLE (control failed)"
+    elif refuted:
         verdict = "REFUTED"
-    elif not ok(65536) or len(meas) < 2:
-        verdict = "NOT DECIDED"
+    elif missing:
+        verdict = "NOT REFUTED, NOT FULLY DECIDED"
     elif unmet:
         verdict = "NOT REFUTED, NOT FULLY MET"
     else:
@@ -477,12 +547,13 @@ def main():
         print("no runs found", file=sys.stderr)
         sys.exit(1)
     sizes = nic_sizes(params)
-    dropped = None
+    dropped = ()
     missing = []
+    preflight_failed = False
     if sweep:
         choice, lproblems, table = ladder(runs, params)
         rates = [int(x) for x in params["rates"].split()]
-        print(f"ladder {[r / 1e9 for r in rates]} GB/s, gate: peak_held_guards * 2 <= "
+        print(f"ladder {[r / 1e9 for r in rates]} GB/s, gate: refused_win 0, peak_held_win * 2 <= "
               f"{params['refuse_at']}, holdcap {params['holdcap']}")
         for rate in rates:
             row = [f"{sz}={'pass' if table[(rate, sz)] else 'FAIL'}"
@@ -495,14 +566,15 @@ def main():
             log_choice = (int(chosen["rate"]),
                           tuple(int(x) for x in chosen["sizes"].split(",") if x))
         if choice is None:
-            print("LADDER: no rate passes (rule gives no choice)")
+            print("LADDER: no rate passes (rule gives no choice): PREFLIGHT FAILED")
+            preflight_failed = True
             if log_choice is not None:
                 missing.append(f"log chose {log_choice}, the rule gives none")
             sizes = ()
         else:
             rate, csizes, dropped = choice
             print(f"LADDER: rule gives rate {rate / 1e9:.3f} GB/s, sizes {list(csizes)}"
-                  + (f", {dropped} dropped" if dropped else ""))
+                  + (f", {list(dropped)} dropped" if dropped else ""))
             if log_choice != (rate, csizes):
                 missing.append(f"log RATE CHOSEN {log_choice}, the rule gives {(rate, csizes)}")
             sizes = csizes
@@ -513,6 +585,7 @@ def main():
     rejected = 0
     off_rate = 0
     no_rstat = []
+    margin_lost = []
     groups = defaultdict(lambda: defaultdict(dict))  # (phase, size) -> round -> label
     perarm = defaultdict(list)  # (size, on|off) -> [metrics] (nic runs)
     target = (f"{float(params['rate']) / 1e9:.3f} GB/s" if not sweep
@@ -522,7 +595,8 @@ def main():
           f"slot {params['slot']} B")
     print(f"{'n':>3} {'phase':>9} {'size':>6} {'rnd':>3} {'label':>5} {'GB/s':>7} {'rate':>7} "
           f"{'proc ns/GB':>11} {'guest ns/GB':>11} {'rguest':>11} {'cores':>5} "
-          f"{'refused':>8} {'peak':>5} {'lost':>5}" + (f" {'wakes':>7}" if sweep else ""))
+          f"{'refused':>8} {'peak':>5} {'lost':>5}"
+          + (f" {'wakes':>7} {'pk_win':>6} {'rf_win':>6} {'held1':>6} {'held2':>6}" if sweep else ""))
     for run in runs:
         h = run["hdr"]
         if sweep and h["phase"] == "preflight":
@@ -550,7 +624,12 @@ def main():
               f"{m['thr_gb_per_s']:>7.4f} {rate:>7} {m['proc_ns_per_gb']:>11.4g} "
               f"{m['guest_ns_per_gb']:>11.4g} {fmt(m.get('rguest_ns_per_gb', '-'), '.4g'):>11} "
               f"{m['proc_cores']:>5.2f} {m['refused']:>8} {m['peak_held']:>5} {m['lost_ms']:>5}"
-              + (f" {m['wakes']:>7}" if sweep else ""))
+              + (f" {m['wakes']:>7} {m['peak_win']:>6} {m['refused_win']:>6} "
+                 f"{m['held_first']:>6} {m['held_last']:>6}" if sweep else ""))
+        if (sweep and h["phase"] == "nic" and m["peak_win"] != "?"
+                and int(m["peak_win"]) * 2 > int(params["refuse_at"])):
+            margin_lost.append(f"{h['n']} size={h['size']} round {rnd} {h['label']} "
+                               f"peak_held_win={m['peak_win']}")
         if h["phase"] == "preflight":
             continue
         if h["phase"] == "nic":
@@ -601,13 +680,15 @@ def main():
             if not d:
                 print(f"   {met}: no rounds with this metric")
                 if phase == "nic":
-                    claims.append((size, met, None, None, None, 0, "Indeterminate (not measured)"))
+                    claims.append((size, met, None, None, None, 0,
+                                   "Indeterminate (not measured)", None))
                 continue
             rr = mused[met]
             floor = max(floors[met])
             med = median(d)
             on_med = median([(rounds[x]["on_a"][met] + rounds[x]["on_b"][met]) / 2 for x in rr])
-            pct = 100 * med / on_med
+            # nan when the median of `on` is 0 (pace wake-ups, unpaced).
+            pct = 100 * med / on_med if on_med else float("nan")
             note = ""
             over = [x for x, s in zip(rr, offspr[met]) if s > floor]
             if over:
@@ -617,7 +698,8 @@ def main():
                   f"range [{min(d):+.4g}, {max(d):+.4g}], floor {floor:.4g}, "
                   f"{len(rr)} rounds -> {c}{note}")
             if phase == "nic":
-                claims.append((size, met, med, pct, floor, len(rr), c))
+                claims.append((size, met, med, pct, floor, len(rr), c,
+                               100 * floor / on_med if on_med else float("nan")))
         if phase == "control":
             med = median(diffs["thr_gb_per_s"])
             control_ok = med > 0 and med > max(floors["thr_gb_per_s"])
@@ -638,35 +720,49 @@ def main():
                 vals = [float(m[key]) for m in ms if m.get(key) not in (None, "?")]
                 return f"{f.format(min(vals))}-{f.format(max(vals))}" if vals else "?"
             print(f"   {size:>6} {arm:>3}: {len(ms)} runs, rate {rng('rate', '{:.5f}')}, "
-                  f"refused {rng('refused')}, peak_held {rng('peak_held')}, "
+                  f"refused_win {rng('refused_win')}, refused (whole run) {rng('refused')}, "
+                  f"peak_held_win {rng('peak_win')}, peak_held (whole run) {rng('peak_held')}, "
+                  f"held first/second half of window {rng('held_first')} / {rng('held_last')}, "
                   f"pace_wakes {rng('wakes')}, pace_lost_ms {rng('lost_ms')}, "
                   f"cores {rng('proc_cores', '{:.2f}')}")
-        if dropped:
+        for d in dropped:
             for met in metrics_list:
-                claims.append((dropped, met, None, None, None, 0,
-                               "Indeterminate (not measured: dropped by the ladder rule)"))
+                claims.append((d, met, None, None, None, 0,
+                               "Indeterminate (not measured: dropped by the ladder rule)", None))
         for sz in nic_sizes(params):
-            if sz not in sizes and sz != dropped:
+            if sz not in sizes and sz not in dropped:
                 for met in metrics_list:
                     claims.append((sz, met, None, None, None, 0,
-                                   "Indeterminate (not measured: no ladder rate passed)"))
+                                   "Indeterminate (not measured: no ladder rate passed)", None))
+        for ml in margin_lost:
+            print(f"MARGIN LOST: run {ml} > {params['refuse_at']}/2 without a refusal "
+                  f"(kept; the factor-of-two margin was lost)")
 
     print(f"\nClaims (nic, slot {params['slot']} B; positive = on costs more):")
-    for size, met, med, pct, floor, n, c in claims:
+    for size, met, med, pct, floor, n, c, _ in claims:
         if med is None:
             print(f"   {size:>6} {met}: {c}")
         else:
             print(f"   {size:>6} {met}: median on-off {med:+.4g} ({pct:+.1f}% of on), "
                   f"floor {floor:.4g}, {n} rounds x 4 runs: {c}")
     if sweep:
-        proc = {sz: (med, pct, floor, n, c) for sz, met, med, pct, floor, n, c in claims
+        proc = {sz: (med, pct, floor, n, c, fp) for sz, met, med, pct, floor, n, c, fp in claims
                 if met == "proc_ns_per_gb" and med is not None}
-        verdict, plines = sweep_prediction(proc, nic_sizes(params))
+        verdict, plines = sweep_prediction(proc, nic_sizes(params), control_ok)
+        if preflight_failed:
+            verdict = "NOT DECIDED (PREFLIGHT FAILED: no size measured)"
+        elif missing:
+            verdict = "NOT DECIDED (the log is incomplete or the ladder's choice does not match)"
         print("\nPrediction (RINGLINE-192; refuted by P1 or P3):")
         for line in plines:
             print(line)
-        print(f"PREDICTION: {verdict}")
-    for size, met, med, pct, floor, n, c in claims:
+        note = ""
+        if rejected or missing or no_rstat:
+            note = (f" ({rejected} run(s) rejected, {len(missing)} log problem(s), "
+                    f"{len(no_rstat)} without rstat; rounds with a rejected run not used; "
+                    f"see the exit code)")
+        print(f"PREDICTION: {verdict}{note}")
+    for size, met, med, pct, floor, n, c, _ in claims:
         if sweep:
             break
         if size == 65536 and met == "proc_ns_per_gb" and med is not None:
@@ -686,12 +782,17 @@ def main():
         print(f"NO RSTAT: run {r} (left out of rguest_ns_per_gb only)")
     if no_rstat:
         print(f"{len(no_rstat)} NIC or preflight run(s) without rstat=ok", file=sys.stderr)
-    if missing or rejected or no_rstat:
+    if missing or rejected or no_rstat or preflight_failed:
         sys.exit(1)
     if not control_ok:
         sys.exit(2)
     if dropped:
-        print(f"size {dropped} dropped by the ladder rule", file=sys.stderr)
+        print(f"size(s) {list(dropped)} dropped by the ladder rule", file=sys.stderr)
+        sys.exit(3)
+    few = sorted({size for size, met, med, pct, floor, n, c, _ in claims
+                  if met == "proc_ns_per_gb" and med is not None and n < MIN_ROUNDS})
+    if sweep and few:
+        print(f"size(s) {few} have fewer than {MIN_ROUNDS} usable rounds", file=sys.stderr)
         sys.exit(3)
 
 
