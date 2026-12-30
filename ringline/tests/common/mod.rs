@@ -176,6 +176,8 @@ pub fn join_workers_progressing(
 /// `RINGLINE_TEST_STALLED_SEND_LEN` replaces the result, so that a run can
 /// check that a test whose premise is a stalled send fails when the send
 /// does not stall (at 65536, say); a value that is not a byte count panics.
+/// A fill with a larger floor of its own (the mio fills in `abort.rs` and
+/// `ticket_order.rs`) does not go below that floor.
 /// Size the send pool with [`send_pool_slots_for`] when one send takes the
 /// whole payload.
 pub fn stalled_send_len() -> usize {

@@ -594,8 +594,11 @@ const FILL_GUARD_LEN: usize = 4 << 20;
 /// while the peer reads nothing ([`common::stalled_send_len`]), so that every
 /// send queued behind them holds its slot.
 fn conn_fill(conn: &mut Connection) {
-    for _ in 0..common::stalled_send_len().div_ceil(FILL_GUARD_LEN) {
-        let guard = GuardBox::new(VecGuard(vec![7; FILL_GUARD_LEN]));
+    let mut left = common::stalled_send_len();
+    while left > 0 {
+        let len = left.min(FILL_GUARD_LEN);
+        left -= len;
+        let guard = GuardBox::new(VecGuard(vec![7; len]));
         conn.send_parts()
             .build(|b| b.guard(guard).submit())
             .expect("fill accepted");

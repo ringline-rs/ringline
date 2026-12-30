@@ -49,8 +49,11 @@ impl AsyncEventHandler for GuardSender {
         async move {
             conn.with_data(|data| ParseResult::Consumed(data.len()))
                 .await;
-            for _ in 0..common::stalled_send_len().div_ceil(GUARD_LEN) {
-                let guard = GuardBox::new(VecGuard(vec![7; GUARD_LEN]));
+            let mut left = common::stalled_send_len();
+            while left > 0 {
+                let len = left.min(GUARD_LEN);
+                left -= len;
+                let guard = GuardBox::new(VecGuard(vec![7; len]));
                 conn.send_parts()
                     .build(|b| b.guard(guard).submit())
                     .expect("guard send accepted");

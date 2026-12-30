@@ -227,7 +227,15 @@ fn shutdown_time_with_a_waiting_send(config: Config) -> Duration {
     let mut stream = connect(runtime.bound_addr().expect("bound address"));
     stream.write_all(b"go").unwrap();
     stream.shutdown(Shutdown::Write).unwrap();
-    // Let the send fill the socket and stall.
+    // Wait for the send to be queued, then let it fill the socket and stall.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while COPY_SEND_STATE.load(Ordering::SeqCst) == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the handler never sent"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(
         COPY_SEND_STATE.load(Ordering::SeqCst),

@@ -54,8 +54,11 @@ impl ringline::SendGuard for VecGuard {
 /// will not take in full.
 #[cfg(any(has_io_uring, uring_engine_only))]
 fn fill(conn: &mut Connection) {
-    for _ in 0..common::stalled_send_len().div_ceil(GUARD_LEN) {
-        let guard = ringline::GuardBox::new(VecGuard(vec![FILL; GUARD_LEN]));
+    let mut left = common::stalled_send_len();
+    while left > 0 {
+        let len = left.min(GUARD_LEN);
+        left -= len;
+        let guard = ringline::GuardBox::new(VecGuard(vec![FILL; len]));
         conn.send_parts()
             .build(|b| b.guard(guard).submit())
             .expect("guard send accepted");
@@ -77,9 +80,7 @@ fn fill(conn: &mut Connection) {
 #[derive(Debug)]
 struct Seen {
     /// Whether the waiting send was still waiting 50 ms after its first poll:
-    /// the fill and the queued sends behind it stalled, so no queued send had
-    /// returned its slots. The fill alone need not stall: on a host with
-    /// small socket buffers the queued sends' 128 KiB keeps the queue full.
+    /// the fill stalled, so no send queued behind it had returned its slots.
     stalled: bool,
     /// The refusal of the plain send made while the bounded send waited.
     refused: String,
@@ -148,9 +149,9 @@ impl AsyncEventHandler for Sender {
             let first =
                 std::future::poll_fn(|cx| std::task::Poll::Ready(waiting.as_mut().poll(cx))).await;
             assert!(first.is_pending(), "the send waits for capacity");
-            // The tests' premise: the fill and the queued sends stall with
-            // bytes left in ringline, so the queued sends keep their slots
-            // while the peer reads nothing.
+            // The tests' premise: the fill stalls with bytes left in
+            // ringline, so the sends queued behind it keep their slots while
+            // the peer reads nothing.
             ringline::sleep(Duration::from_millis(50)).await;
             let stalled = std::future::poll_fn(|cx| {
                 std::task::Poll::Ready(waiting.as_mut().poll(cx).is_pending())

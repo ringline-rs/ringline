@@ -5,7 +5,7 @@
 //! a later connection's fixed file. The abort must not wait for it.
 //!
 //! The aborted connection holds more than the socket buffers take (on
-//! io_uring, one zero-copy send), four bounded sends queued behind it and a
+//! io_uring, zero-copy sends), four bounded sends queued behind it and a
 //! bounded send waiting for send-pool capacity. Both backends check the reset,
 //! the refusal of those sends and of later ones, and, on TLS, that no
 //! close_notify is sent.
@@ -119,6 +119,16 @@ fn kind(result: io::Result<impl Sized>) -> String {
     }
 }
 
+/// [`kind`] of a send that the test's premise holds back behind the fill
+/// until the abort: one that succeeded means the fill did not stall.
+fn stalled_kind(result: io::Result<impl Sized>) -> String {
+    assert!(
+        result.is_err(),
+        "a send behind the fill succeeded before the abort: the fill did not stall"
+    );
+    kind(result)
+}
+
 /// The first byte a peer writes picks the connection's part: `i` reads until
 /// the peer closes, and `a` fills its sends and aborts.
 struct Aborter;
@@ -172,10 +182,10 @@ async fn fill_and_abort(conn: &mut Connection, seen: &mut Seen) {
     conn.abort();
     seen.aborted_at = Some(Instant::now());
 
-    seen.waiting = Some(kind(waiting.await));
+    seen.waiting = Some(stalled_kind(waiting.await));
     let mut kinds = Vec::new();
     for send in queued {
-        kinds.push(kind(send.await));
+        kinds.push(stalled_kind(send.await));
     }
     assert!(kinds.iter().all(|k| *k == kinds[0]), "{kinds:?}");
     seen.queued = Some(kinds[0].clone());
@@ -186,8 +196,11 @@ async fn fill_and_abort(conn: &mut Connection, seen: &mut Seen) {
 /// will not take in full.
 #[cfg(any(has_io_uring, uring_engine_only))]
 fn fill(conn: &mut Connection) {
-    for _ in 0..common::stalled_send_len().div_ceil(GUARD_LEN) {
-        let guard = ringline::GuardBox::new(VecGuard::new(7, GUARD_LEN));
+    let mut left = common::stalled_send_len();
+    while left > 0 {
+        let len = left.min(GUARD_LEN);
+        left -= len;
+        let guard = ringline::GuardBox::new(VecGuard::new(7, len));
         conn.send_parts()
             .build(|b| b.guard(guard).submit())
             .expect("guard send accepted");
@@ -209,10 +222,11 @@ fn fill_awaited(conn: &mut Connection) -> ringline::SendCompletion {
         .expect("guard send accepted")
 }
 
-/// [`fill`], returning the completion of its last send.
+/// [`fill`], returning the completion of its last send: at least 16 MiB,
+/// and more than the kernel takes while the peer reads nothing.
 #[cfg(not(any(has_io_uring, uring_engine_only)))]
 fn fill_awaited(conn: &mut Connection) -> ringline::SendCompletion {
-    for _ in 0..255 {
+    for _ in 1..common::stalled_send_len().max(16 << 20).div_ceil(1 << 16) {
         conn.send(&[1; 1 << 16]).expect("queued");
     }
     conn.send(&[1; 1 << 16]).expect("queued")
@@ -1027,6 +1041,11 @@ async fn wake_the_parked(conn: &mut Connection, idle: bool) -> Woken {
         // (c) More than the socket takes, so the send meets a full socket;
         // the peer then reads it all.
         let last = fill_awaited(&mut drained);
+        // Let the peer read only once the send has met a full socket.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !last.waited_for_room() && Instant::now() < deadline {
+            ringline::sleep(Duration::from_millis(1)).await;
+        }
         let _ = drain.send(());
         let _ = last.await;
         let mut flagged = drained.send_admitted(&ONE);
