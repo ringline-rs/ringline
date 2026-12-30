@@ -849,6 +849,7 @@ impl Driver {
         state.shutdown_inflight = false;
         state.shutdown_pending = false;
         state.acked_bytes = 0;
+        state.zc_wait_backoff = 0;
         state.close_notify_deadline = None;
         if let Some(pos) = self
             .close_notify_armed

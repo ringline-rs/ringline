@@ -1070,6 +1070,8 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             }
             OpTag::ForwardWrite => self.handle_forward_write(ud, result),
             OpTag::ForwardWritePollOut => self.handle_forward_write_pollout(ud, result),
+            OpTag::SendMsgZcPollOut => self.handle_send_msg_zc_pollout(ud, result),
+            OpTag::SendMsgZcRetry => self.handle_send_msg_zc_retry(ud, result),
             #[cfg(feature = "timestamps")]
             OpTag::RecvMsgMultiTs => self.handle_recv_msg_multi_ts(ud, result, flags),
         }
@@ -2994,6 +2996,34 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             return;
         }
 
+        // `-EAGAIN`: the socket has no room and the kernel gave the send back
+        // rather than wait for it, as it does once the peer has shut down its
+        // write half (RINGLINE-180). Nothing of this attempt was sent; the
+        // entry still holds the rest of the send and its guards. Wait for
+        // POLLOUT and resubmit the rest, as the copy sends do, rather than end
+        // the connection with the rest of the send never sent.
+        if (result == -libc::EAGAIN || result == -libc::EWOULDBLOCK)
+            && !self.close_submitted(conn_index)
+        {
+            if self
+                .driver
+                .ring
+                .submit_send_msg_zc_pollout(conn_index, slab_idx)
+                .is_err()
+            {
+                // SQ full: `drain_zc_retries` resubmits the send itself.
+                let generation = self.driver.connections.generation(conn_index);
+                self.driver
+                    .pending_zc_retries
+                    .push((conn_index, generation, slab_idx, 0));
+            }
+            metrics::POOL.increment(metrics::pool::SEND_EAGAIN);
+            return;
+        }
+
+        if result > 0 {
+            self.driver.send_queues[conn_index as usize].zc_wait_backoff = 0;
+        }
         #[allow(clippy::collapsible_if)]
         if result > 0 {
             if let Some(msg_ptr) = self.driver.send_slab.try_advance(slab_idx, result as u32) {
@@ -3057,6 +3087,92 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             Err(io::Error::from_raw_os_error(-result))
         };
         self.executor.wake_send(conn_index, io_result);
+    }
+
+    /// Handle a POLLOUT CQE armed after a zero-copy send returned `-EAGAIN`.
+    /// The entry has no operation in the kernel while it waits (only
+    /// notifications for parts already sent), so every path here and in
+    /// `resume_zc_wait` either resubmits it or marks it final.
+    ///
+    /// After the peer has shut down its write half the poll completes at once
+    /// with `POLLRDHUP` and without `POLLOUT`, and resubmitting at once would
+    /// spin (`EAGAIN`, poll, `EAGAIN`, ...) until the peer reads. So without
+    /// `POLLOUT` the resubmit waits a delay that doubles from 1 ms to 64 ms
+    /// while the poll keeps saying so (`zc_retry_delay`).
+    fn handle_send_msg_zc_pollout(&mut self, ud: UserData, result: i32) {
+        let conn_index = ud.conn_index();
+        let slab_idx = ud.payload() as u16;
+        if !self.zc_wait_live(conn_index, slab_idx, result) {
+            return;
+        }
+        let revents = result as u32;
+        let state = &mut self.driver.send_queues[conn_index as usize];
+        if revents & (libc::POLLOUT | libc::POLLERR) as u32 == 0 {
+            let delay = zc_retry_delay(state.zc_wait_backoff);
+            state.zc_wait_backoff = state.zc_wait_backoff.saturating_add(1);
+            let ud = UserData::encode(OpTag::SendMsgZcRetry, conn_index, slab_idx as u32);
+            if self.driver.ring.submit_timeout(delay, ud).is_ok() {
+                return;
+            }
+            // SQ full: resubmit now; it waits again if there is still no room.
+        } else {
+            state.zc_wait_backoff = 0;
+        }
+        self.resubmit_waiting_zc(conn_index, slab_idx);
+    }
+
+    /// Handle the timeout `handle_send_msg_zc_pollout` armed: resubmit the
+    /// waiting zero-copy send.
+    fn handle_send_msg_zc_retry(&mut self, ud: UserData, result: i32) {
+        let conn_index = ud.conn_index();
+        let slab_idx = ud.payload() as u16;
+        // A timeout that runs its course completes with `-ETIME`.
+        let result = if result == -libc::ETIME { 0 } else { result };
+        if self.zc_wait_live(conn_index, slab_idx, result) {
+            self.resubmit_waiting_zc(conn_index, slab_idx);
+        }
+    }
+
+    /// For a zero-copy send waiting for room: true when it should be
+    /// resubmitted. Otherwise the entry is marked final and, if the wait
+    /// itself failed or the Close is already submitted, the sender is woken
+    /// with the error.
+    fn zc_wait_live(&mut self, conn_index: u32, slab_idx: u16, result: i32) -> bool {
+        if !self.driver.send_slab.in_use(slab_idx) {
+            return false;
+        }
+        // Identity: closed (index possibly reused) while waiting.
+        if !self.slab_identity_ok(conn_index, slab_idx) {
+            self.release_zc_slab(slab_idx);
+            return false;
+        }
+        if result < 0 {
+            self.release_zc_slab(slab_idx);
+            self.end_after_send_error(conn_index);
+            self.executor
+                .wake_send(conn_index, Err(io::Error::from_raw_os_error(-result)));
+            return false;
+        }
+        if self.close_submitted(conn_index) {
+            self.release_zc_slab(slab_idx);
+            self.executor.wake_send(
+                conn_index,
+                Err(io::Error::from_raw_os_error(libc::ECANCELED)),
+            );
+            return false;
+        }
+        true
+    }
+
+    /// Resubmit the rest of a zero-copy send that waited for room.
+    fn resubmit_waiting_zc(&mut self, conn_index: u32, slab_idx: u16) {
+        let msg_ptr = self.driver.send_slab.msghdr_ptr(slab_idx);
+        if self.submit_zc_entry(conn_index, msg_ptr, slab_idx).is_err() {
+            let generation = self.driver.connections.generation(conn_index);
+            self.driver
+                .pending_zc_retries
+                .push((conn_index, generation, slab_idx, 0));
+        }
     }
 
     fn handle_connect(&mut self, ud: UserData, result: i32) {
@@ -4439,6 +4555,24 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             self.driver.force_finalize_close(idx);
         }
     }
+}
+
+/// Delays before resubmitting a zero-copy send whose POLLOUT poll reported
+/// no room (`handle_send_msg_zc_pollout`): 1 ms, doubling to 64 ms. Static,
+/// so the memory a `Timeout` SQE points at outlives it.
+static ZC_RETRY_DELAYS: [io_uring::types::Timespec; 7] = [
+    io_uring::types::Timespec::new().nsec(1_000_000),
+    io_uring::types::Timespec::new().nsec(2_000_000),
+    io_uring::types::Timespec::new().nsec(4_000_000),
+    io_uring::types::Timespec::new().nsec(8_000_000),
+    io_uring::types::Timespec::new().nsec(16_000_000),
+    io_uring::types::Timespec::new().nsec(32_000_000),
+    io_uring::types::Timespec::new().nsec(64_000_000),
+];
+
+/// The delay for the `backoff`-th wait in a row without room.
+fn zc_retry_delay(backoff: u8) -> *const io_uring::types::Timespec {
+    &ZC_RETRY_DELAYS[usize::from(backoff).min(ZC_RETRY_DELAYS.len() - 1)]
 }
 
 #[cfg(test)]
@@ -6325,6 +6459,72 @@ mod tests {
         );
     }
 
+    /// `-EAGAIN` from a zero-copy send is no room in the socket, not a send
+    /// error: after the peer shut down its write half the kernel returns it
+    /// to a large guarded send, and ending the connection there cut off the
+    /// rest of the send (RINGLINE-180). The entry waits for POLLOUT and is
+    /// resubmitted; a poll that reports only `POLLRDHUP` delays the resubmit
+    /// by a growing backoff instead of spinning, and progress clears it.
+    #[test]
+    fn zc_eagain_waits_for_room_and_resubmits() {
+        let mut el = make_test_loop();
+        let conn_index = accept_connection(&mut el);
+        let slab_idx = alloc_zc_entry(&mut el, conn_index);
+        el.driver.send_queues[conn_index as usize].in_flight = true;
+        el.executor.send_waiters[conn_index as usize] = true;
+        let send = UserData::encode(OpTag::SendMsgZc, conn_index, slab_idx as u32);
+        let poll = UserData::encode(OpTag::SendMsgZcPollOut, conn_index, slab_idx as u32);
+        let retry = UserData::encode(OpTag::SendMsgZcRetry, conn_index, slab_idx as u32);
+        let open = |el: &AsyncEventLoop<NoopHandler>| {
+            el.driver
+                .connections
+                .get(conn_index)
+                .is_some_and(|c| !matches!(c.recv_mode, RecvMode::Closed))
+        };
+        let backoff = |el: &AsyncEventLoop<NoopHandler>| {
+            el.driver.send_queues[conn_index as usize].zc_wait_backoff
+        };
+
+        el.test_dispatch_cqe(send.raw(), -libc::EAGAIN, 0);
+        assert!(el.driver.send_slab.in_use(slab_idx), "the entry waits");
+        assert!(open(&el), "EAGAIN must not end the connection");
+        assert!(
+            el.executor.send_waiters[conn_index as usize],
+            "the sender is not woken"
+        );
+
+        // The peer has shut down its write half: the poll reports POLLRDHUP
+        // and no room, twice; each time the resubmit waits longer.
+        el.test_dispatch_cqe(poll.raw(), i32::from(libc::POLLRDHUP), 0);
+        assert_eq!(backoff(&el), 1);
+        el.test_dispatch_cqe(retry.raw(), -libc::ETIME, 0);
+        el.test_dispatch_cqe(send.raw(), -libc::EAGAIN, 0);
+        el.test_dispatch_cqe(poll.raw(), i32::from(libc::POLLRDHUP), 0);
+        assert_eq!(backoff(&el), 2);
+        el.test_dispatch_cqe(retry.raw(), -libc::ETIME, 0);
+        assert!(el.driver.send_slab.in_use(slab_idx));
+        assert!(open(&el));
+
+        // Part of the rest goes out: the backoff is cleared.
+        el.test_dispatch_cqe(send.raw(), 40, 0);
+        assert_eq!(backoff(&el), 0);
+        el.test_dispatch_cqe(send.raw(), -libc::EAGAIN, 0);
+        el.test_dispatch_cqe(poll.raw(), i32::from(libc::POLLOUT), 0);
+        assert_eq!(backoff(&el), 0, "room reported: resubmitted at once");
+
+        // The rest goes out: the send completes whole.
+        el.test_dispatch_cqe(send.raw(), 60, 0);
+        assert!(
+            !el.driver.send_slab.in_use(slab_idx),
+            "the entry is released"
+        );
+        assert!(
+            !el.executor.send_waiters[conn_index as usize],
+            "the sender is woken"
+        );
+        assert!(open(&el));
+    }
+
     /// A send that fails leaves bytes missing from the stream, so every send
     /// completion's error path ends the connection: the send queued behind
     /// the failed one is released without being sent, the connection is
@@ -6337,7 +6537,7 @@ mod tests {
     #[test]
     fn every_send_error_ends_the_connection() {
         type Setup = fn(&mut AsyncEventLoop<NoopHandler>, u32) -> UserData;
-        let cases: [(&str, Setup); 9] = [
+        let cases: [(&str, Setup); 11] = [
             ("Send", |el, ci| {
                 let g = el.driver.connections.generation(ci);
                 let (slot, _, _) = el.driver.send_copy_pool.copy_in(b"hello").unwrap();
@@ -6376,6 +6576,14 @@ mod tests {
             ("SendMsgZc", |el, ci| {
                 let idx = alloc_zc_entry(el, ci);
                 UserData::encode(OpTag::SendMsgZc, ci, idx as u32)
+            }),
+            ("SendMsgZcPollOut", |el, ci| {
+                let idx = alloc_zc_entry(el, ci);
+                UserData::encode(OpTag::SendMsgZcPollOut, ci, idx as u32)
+            }),
+            ("SendMsgZcRetry", |el, ci| {
+                let idx = alloc_zc_entry(el, ci);
+                UserData::encode(OpTag::SendMsgZcRetry, ci, idx as u32)
             }),
             ("send_chain", |el, ci| {
                 el.driver.chain_table.start(ci, 1, 5);
