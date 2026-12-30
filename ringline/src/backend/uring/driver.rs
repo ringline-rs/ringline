@@ -468,8 +468,17 @@ pub(crate) struct Driver {
     /// are preserved. Two failed attempts fail the send waiter and close the
     /// connection, mirroring `pending_copy_retries`.
     pub(crate) pending_send_retries: Vec<(u32, u32, u8)>,
-    /// Connections whose close_pending was set from a DriverCtx callback;
-    /// the event loop re-drives `try_finalize_close` for each.
+    /// Connections whose close was requested and whose finalize is owed to
+    /// the event loop's end-of-iteration drain: `close_connection` (peer
+    /// FIN, close_notify, read or send error, task exit, setup failure)
+    /// registers a connection it closes with nothing outstanding, and
+    /// `DriverCtx::close` registers every close it requests. The drain runs
+    /// after `poll_ready_tasks`, so a task woken by the peer's FIN is polled
+    /// and a send it queues in that poll drains before the Close (#371). A
+    /// close registered after the drain (at the top of the next iteration)
+    /// keeps the loop from blocking until the drain has run. The drain
+    /// re-drives `try_finalize_close` for each; entries with work still
+    /// outstanding are finalized later by its CQEs.
     pub(crate) pending_finalize_closes: Vec<u32>,
     /// Scratch buffers swapped with the corresponding `pending_*_retries`
     /// queue at drain time so the per-tick drain reuses a single allocation
@@ -1266,15 +1275,23 @@ impl Driver {
             // re-pushes it, and `close_pending` keeps the Close deferred
             // behind it until it drains or the retry cap fails the send.
             self.submit_next_queued(conn_index);
-        } else {
-            self.try_finalize_close(conn_index);
+        } else if !self.pending_finalize_closes.contains(&conn_index) {
+            // Nothing queued: do NOT finalize here. Committing the Close
+            // inside this call ran before the task was polled, so a task that
+            // read the end of stream and then sent its reply found the Close
+            // committed and the send refused (#371). The event loop's
+            // end-of-iteration drain finalizes it, after the task's poll, and
+            // a send queued in that poll drains under `close_pending` first.
+            self.pending_finalize_closes.push(conn_index);
         }
     }
 
     /// Submit the deferred `Close` SQE once every pending send for
     /// this connection has either completed or been finally given up
-    /// on. Called from `close_connection` (immediate-fast-path) and
-    /// from `note_send_finalized` after each per-send CQE.
+    /// on. Called from the event loop's end-of-iteration drain of
+    /// `pending_finalize_closes`, from `force_finalize_close`, and from
+    /// `note_send_finalized` and the other completions that drain the
+    /// connection's outstanding work.
     pub(crate) fn try_finalize_close(&mut self, conn_index: u32) {
         let state = &self.send_queues[conn_index as usize];
         let sends_drained = !state.in_flight && state.queue.is_empty();
@@ -2077,9 +2094,20 @@ impl Driver {
         let max = self.connections.max_slots();
         for i in 0..max {
             if self.connections.get(i).is_some() {
+                // One Close per connection. A close still pending (one the
+                // end-of-iteration drain had not reached) gets the Close
+                // below, not a second from the queue drain's finalize; one
+                // already committed gets none, unless it is waiting for a
+                // retry.
+                let st = &mut self.send_queues[i as usize];
+                st.close_pending = false;
+                let committed =
+                    st.close_submitted && !self.pending_close_retries.iter().any(|&(c, _)| c == i);
                 self.drain_conn_send_queue(i);
                 // Best effort: kernel cleans up fds on thread/process exit.
-                let _ = self.ring.submit_close(i);
+                if !committed {
+                    let _ = self.ring.submit_close(i);
+                }
             }
         }
 
