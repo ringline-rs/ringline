@@ -118,9 +118,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   example by a timeout, left its write running. The rest after a short write
   or a full sink, or a whole write the worker had not yet submitted, then
   went to the sink's descriptor number, which the caller may have closed and
-  reused for another file. The write is now submitted before the drop
-  returns, cancelled and never resubmitted, and a later forward on the same
-  connection no longer counts its bytes.
+  reused for another file. The write is now submitted while the sink
+  is still open, then cancelled and never resubmitted, and a later forward
+  on the same connection no longer counts its bytes.
 - io_uring: `send_chain` and `send_chain_nowait` on a `ConnCtx` whose
   connection has closed return `NotConnected`. They did not check for it, so
   once another connection held the slot the chain was submitted on that

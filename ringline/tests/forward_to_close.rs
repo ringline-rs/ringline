@@ -202,6 +202,7 @@ impl AsyncEventHandler for H {
                     let _ = ringline::timeout(ms(5), u.recv_ready()).await;
                     let _ = ringline::spawn(async move {
                         u.enable_recv_forward();
+                        DONE.fetch_add(1, SeqCst);
                         ringline::sleep(ms(100)).await;
                         loop {
                             u.recv_ready().await;
@@ -211,6 +212,21 @@ impl AsyncEventHandler for H {
                             }
                         }
                     });
+                }
+                // Abort the task that forwards, and start another, which gets
+                // its id.
+                6 => {
+                    let Some(u) = connect_peer().await else {
+                        return;
+                    };
+                    let h = ringline::spawn_with_handle(async move {
+                        u.enable_recv_forward();
+                        ringline::sleep(Duration::from_secs(60)).await;
+                    })
+                    .unwrap();
+                    ringline::sleep(ms(5)).await;
+                    h.abort();
+                    let _ = ringline::spawn(ringline::sleep(Duration::from_secs(60)));
                 }
                 _ => {}
             }
@@ -540,6 +556,32 @@ fn outbound_forwarder_whose_owners_id_is_reused_closes_at_the_fin() {
     }
 }
 
+/// The same when the owner was a spawned task that was aborted, and the next
+/// spawned task has its id.
+#[test]
+fn outbound_forwarder_whose_owner_was_aborted_closes_at_the_fin() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let peer = TcpListener::bind("127.0.0.1:0").unwrap();
+    *PEER.lock().unwrap() = Some(peer.local_addr().unwrap());
+    let (rt, handles, addr) = launch(6);
+    for _ in 0..4 {
+        let mut c = TcpStream::connect(addr).unwrap();
+        let mut u = accept(&peer);
+        c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let _ = c.read_to_end(&mut Vec::new());
+        u.write_all(&body(1, 3000)).unwrap();
+        u.shutdown(Shutdown::Write).unwrap();
+        // The end or a reset; a timeout means it stayed open.
+        if let Err(e) = u.read_to_end(&mut Vec::new()) {
+            assert_eq!(e.kind(), std::io::ErrorKind::ConnectionReset, "still open");
+        }
+    }
+    rt.shutdown();
+    for h in handles {
+        let _ = h.join();
+    }
+}
+
 /// A task handed a connection from `connect` owns it once it has called
 /// `enable_recv_forward`, also when the first task gave up a wait on it.
 #[test]
@@ -548,10 +590,14 @@ fn outbound_forwarder_handed_over_echoes_everything_before_the_fin() {
     let peer = TcpListener::bind("127.0.0.1:0").unwrap();
     *PEER.lock().unwrap() = Some(peer.local_addr().unwrap());
     let (rt, handles, addr) = launch(5);
-    for _ in 0..5 {
+    for i in 0..5 {
         let _c = TcpStream::connect(addr).unwrap();
         let mut u = accept(&peer);
-        std::thread::sleep(ms(30));
+        let t = Instant::now();
+        while DONE.load(SeqCst) <= i {
+            assert!(t.elapsed() < Duration::from_secs(30), "not handed over");
+            std::thread::sleep(ms(1));
+        }
         u.write_all(&body(1, 50_000)).unwrap();
         u.shutdown(Shutdown::Write).unwrap();
         let mut got = Vec::new();

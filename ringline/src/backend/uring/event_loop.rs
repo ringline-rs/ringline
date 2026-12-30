@@ -2624,6 +2624,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             )
         };
         let ud = UserData::encode(OpTag::ForwardWrite, conn_index, generation);
+        self.driver.forward_write_queued = true;
         let res = if is_file {
             unsafe {
                 self.driver
@@ -3551,6 +3552,13 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         if was_established {
             metrics::CONNECTIONS.increment(metrics::conn::CLOSED);
             metrics::CONNECTIONS_ACTIVE.decrement();
+        }
+
+        // The task may hold the sink of a forward from another connection, whose
+        // write a CQE earlier in this batch resubmitted. Submit it while the
+        // sink is open: later, its descriptor number can name another file.
+        if std::mem::take(&mut self.driver.forward_write_queued) {
+            let _ = self.driver.ring.flush();
         }
 
         // Remove the async task (drops the future).
@@ -10842,6 +10850,76 @@ mod tests {
         el.test_dispatch_cqe(ud.raw(), 0, 0);
         assert!(el.driver.send_queues[si].close_submitted);
         assert!(el.driver.fin_deferred_outbound.is_empty());
+    }
+
+    /// A forward write resubmitted by its CQE is still queued when a `Close`
+    /// CQE in the same batch drops the task that holds the sink: it goes to the
+    /// sink, not to a later file with the sink's descriptor number.
+    #[test]
+    fn a_resubmitted_forward_write_is_submitted_before_its_task_is_dropped() {
+        use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+        /// Opens another file under the sink's number once the sink is closed.
+        struct Reuse(OwnedFd, i32, std::rc::Rc<std::cell::RefCell<Vec<OwnedFd>>>);
+        impl Drop for Reuse {
+            fn drop(&mut self) {
+                let fd = unsafe { libc::dup3(self.0.as_raw_fd(), self.1, 0) };
+                assert_eq!(fd, self.1);
+                self.2
+                    .borrow_mut()
+                    .push(unsafe { OwnedFd::from_raw_fd(fd) });
+            }
+        }
+        let mut el = make_test_loop();
+        let owner = accept_connection(&mut el);
+        let source = accept_connection(&mut el);
+        let (sink, peer) = make_socketpair();
+        let (other, other_peer) = make_socketpair();
+        let kept = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let reuse = Reuse(other, sink.as_raw_fd(), kept.clone());
+        let conn = ConnCtx::new(source, el.driver.connections.generation(source));
+        el.driver.recv_domain[source as usize] = crate::recv::domain::RecvDomain::Segmented;
+        deliver_segment(&mut el, source, 0, b"hello");
+        el.executor.task_slab.spawn(
+            owner,
+            Box::pin(async move {
+                let _reuse = reuse;
+                let sink = sink;
+                let k = crate::runtime::io::SinkFd::socket(sink.as_fd());
+                let _ = conn.forward_to(&k, 1 << 20).await;
+            }),
+        );
+        let mut task = el.executor.task_slab.take_ready(owner).unwrap();
+        let waker = noop_waker();
+        let p = with_driver_state(&mut el, || {
+            let mut cx = std::task::Context::from_waker(&waker);
+            task.as_mut().poll(&mut cx)
+        });
+        assert!(p.is_pending());
+        el.executor.task_slab.park(owner, task);
+        el.driver.ring.flush().unwrap();
+
+        // One batch: a short write, whose rest is resubmitted, then the Close.
+        let ud = UserData::encode(
+            OpTag::ForwardWrite,
+            source,
+            el.driver.connections.generation(source),
+        );
+        el.test_dispatch_cqe(ud.raw(), 2, 0);
+        el.driver.close_connection(owner);
+        let generation = el.driver.connections.generation(owner);
+        let ud = UserData::encode(OpTag::Close, owner, generation);
+        el.test_dispatch_cqe(ud.raw(), 0, 0);
+        el.driver.ring.flush().unwrap();
+
+        let read = |fd: i32| {
+            let mut b = [0u8; 16];
+            let n = unsafe { libc::recv(fd, b.as_mut_ptr().cast(), 16, libc::MSG_DONTWAIT) };
+            b[..n.max(0) as usize].to_vec()
+        };
+        assert_eq!(kept.borrow().len(), 1, "the number is reused");
+        let foreign = read(other_peer.as_raw_fd());
+        assert!(foreign.is_empty(), "the other file got {foreign:?}");
+        assert_eq!(read(peer.as_raw_fd()), b"hellollo");
     }
 
     /// A close that waits for the write of a future that is then dropped

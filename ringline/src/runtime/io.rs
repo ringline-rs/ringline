@@ -186,6 +186,9 @@ impl TaskId {
     pub fn cancel(self) {
         with_state(|_driver, executor| {
             executor.standalone_slab.remove(self.0);
+            // Before another task can take the id.
+            #[cfg(has_io_uring)]
+            _driver.disown_forwarders(executor, self.0 | STANDALONE_BIT);
         });
     }
 }
@@ -1488,8 +1491,9 @@ impl ConnCtx {
     /// `on_accept` task returns. A task that does neither keeps its connection
     /// slot and the held buffers. A connection from [`connect`](crate::connect)
     /// closes when the task that last waited on it, or called
-    /// [`enable_recv_forward`](Self::enable_recv_forward), ends: to hand it to
-    /// another task, call `enable_recv_forward` in that task, and call
+    /// [`enable_recv_forward`](Self::enable_recv_forward), ends or is
+    /// aborted: to hand it to another task, wait on it in that task, or call
+    /// `enable_recv_forward` there once the first task has ended. Call
     /// [`close`](Self::close) if that task stops forwarding before the hold is
     /// empty and goes on to other work. A failed send closes at once and drops
     /// the hold. So does a reset before the FIN; one after it is noticed only

@@ -279,6 +279,10 @@ pub(crate) struct Driver {
     /// alive until its CQE. `close_connection` drains it (releasing a pinned
     /// bid); the write CQE clears it on completion.
     pub(crate) forward_write: Vec<Option<ForwardWriteState>>,
+    /// A forward write was resubmitted by a CQE handler and may still be in the
+    /// submission queue. `handle_close` submits it before it drops a task,
+    /// which may hold the write's sink.
+    pub(crate) forward_write_queued: bool,
     /// Forward writes whose connection has closed, by slot. A `forward_to`
     /// started once the `Close` was submitted can still have its write in the
     /// kernel at the `Close` CQE; the backing stays here until that write's own
@@ -659,6 +663,7 @@ impl Driver {
                 .collect(),
             segment_pinned: vec![None; config.max_connections as usize],
             forward_write: (0..config.max_connections).map(|_| None).collect(),
+            forward_write_queued: false,
             closed_forward_writes: Vec::new(),
             forward_done: (0..config.max_connections).map(|_| None).collect(),
             forward_recv_active: vec![false; config.max_connections as usize],
