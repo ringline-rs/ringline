@@ -45,7 +45,8 @@ pub(crate) struct ConnSendState {
     /// (deferred close finalized, or force-finalized). From this point any
     /// still-in-flight send CQE must not push new SQEs (resubmits, POLLOUT
     /// arms) for this connection — they would race the in-flight Close.
-    /// Cleared by `reset_send_state` at slot reactivation. Distinct from
+    /// Cleared when the Close completes and the slot is released, and by
+    /// `reset_send_state`. Distinct from
     /// `recv_mode == Closed`, which also covers half-close (peer FIN with
     /// legitimate sends still flowing).
     #[cfg_attr(not(has_io_uring), allow(dead_code))]
@@ -90,6 +91,13 @@ pub(crate) struct ConnSendState {
     /// slot — turning a half-close into a leak.
     #[cfg_attr(not(has_io_uring), allow(dead_code))]
     pub shutdown_inflight: bool,
+    /// How many times in a row a zero-copy send waiting for room was told by
+    /// its POLLOUT poll only that the peer has shut down its write half. Sets
+    /// the delay before the next resubmit (`zc_retry_delay`), so such a wait
+    /// does not spin. Cleared when the send makes progress or the poll
+    /// reports room. io_uring only.
+    #[cfg_attr(not(has_io_uring), allow(dead_code))]
+    pub zc_wait_backoff: u8,
 }
 
 impl ConnSendState {
@@ -105,6 +113,7 @@ impl ConnSendState {
             close_notify_deadline: None,
             acked_bytes: 0,
             shutdown_inflight: false,
+            zc_wait_backoff: 0,
         }
     }
 }
@@ -547,7 +556,12 @@ impl<'a> DriverCtx<'a> {
             // re-running would queue a duplicate close_notify and, after the
             // first finalize cleared close_pending, submit a duplicate Close
             // SQE. Same guard as close_connection.
-            if matches!(conn_state.recv_mode, crate::connection::RecvMode::Closed) {
+            // `cancel()` marks the receive side closed without starting a
+            // close, so the mark alone does not mean a close is pending.
+            let state = &self.send_queues[conn.index as usize];
+            if matches!(conn_state.recv_mode, crate::connection::RecvMode::Closed)
+                && (state.close_pending || state.close_submitted)
+            {
                 return;
             }
             conn_state.recv_mode = crate::connection::RecvMode::Closed;
@@ -3403,6 +3417,21 @@ impl<'b, 'a> SendChainBuilder<'b, 'a> {
 
         let total_bytes = self.total_bytes;
         let conn_index = self.conn.index;
+
+        // The handle's connection has closed: its SQEs would run on whatever
+        // holds the slot now. finished stays false, so Drop releases what was
+        // built.
+        if self
+            .ctx
+            .connections
+            .get(conn_index)
+            .is_none_or(|c| c.generation != self.conn.generation)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "stale connection",
+            ));
+        }
 
         // Close already submitted — chain SQEs would race it. finished stays
         // false so Drop releases the built entries' resources.

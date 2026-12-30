@@ -54,7 +54,9 @@ struct InFlightSendEntry {
     /// A `SendMsgZc` of this entry returned `-ENOMEM`: the rest of the entry
     /// is sent with plain `sendmsg`s, which pin no pages.
     plain_send: bool,
-    pending_notifs: u8,
+    /// One per main CQE with `IORING_CQE_F_MORE`, so every partial send and
+    /// every `-EAGAIN` attempt adds one.
+    pending_notifs: u32,
     awaiting_notifications: bool,
     in_use: bool,
 }
@@ -307,7 +309,7 @@ impl InFlightSendSlab {
     }
 
     /// Decrement pending notification count. Returns the new count.
-    pub fn dec_pending_notifs(&mut self, idx: u16) -> u8 {
+    pub fn dec_pending_notifs(&mut self, idx: u16) -> u32 {
         let entry = &mut self.entries[idx as usize];
         debug_assert!(
             entry.pending_notifs > 0,
@@ -396,6 +398,30 @@ mod tests {
     use crate::guard::SendGuard;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// A send that goes out in many partial sends has one notification
+    /// outstanding for each, more than a `u8` holds. The entry, with its
+    /// guards, is released only after the last.
+    #[test]
+    fn notifications_count_past_255() {
+        let iov = [libc::iovec {
+            iov_base: std::ptr::null_mut(),
+            iov_len: 4,
+        }];
+        let mut slab = InFlightSendSlab::new(1);
+        let (idx, _) = slab
+            .allocate(0, 0, &iov, u16::MAX, [const { None }; MAX_GUARDS], 0, 4)
+            .unwrap();
+        for _ in 0..300 {
+            slab.inc_pending_notifs(idx);
+        }
+        slab.mark_awaiting_notifications(idx);
+        for left in (0..300).rev() {
+            assert!(!slab.should_release(idx));
+            assert_eq!(slab.dec_pending_notifs(idx), left);
+        }
+        assert!(slab.should_release(idx));
+    }
 
     /// A recycled entry is sent zero-copy again: every allocate clears the
     /// `plain_send` an earlier occupant's `-ENOMEM` set.

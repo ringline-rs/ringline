@@ -102,3 +102,28 @@ connection, treating it as a send error would close every Unix-domain
 connection that sends a guard above `send_zc_threshold`, where 0.6.12 only
 returned the error. Inside a `send_chain` it still fails the chain, which
 ends the connection.
+
+## `-EAGAIN` from a zero-copy send
+
+After the peer shuts down its write half, a `SendMsgZc` whose rest does not
+fit in the socket buffer completes with `-EAGAIN`, having sent nothing of
+that attempt (measured: a 6,291,456-byte guarded send to a peer that shut
+down its write half and kept reading). `handle_send_msg_zc` keeps the slab
+entry, with its guards and the iovecs advanced past what was sent, and arms
+a one-shot `PollAdd(POLLOUT)` (`OpTag::SendMsgZcPollOut`); its CQE resubmits
+the entry, as the copy sends' `-EAGAIN` paths do. Notifications for parts
+already sent keep counting while it waits; the entry is final only once a
+resubmit completes it, or the wait fails or outlives its connection. A peer
+that reads slowly makes each resubmit a short send with its own notification,
+so an entry can have more than 255 outstanding (`pending_notifs` is a `u32`).
+
+On a half-closed peer that poll completes at once with `POLLRDHUP` and
+without `POLLOUT`, so resubmitting at once spins (in the measured run, 544
+polls while the peer paused 200 ms). A poll without `POLLOUT` therefore arms
+a timeout (`OpTag::SendMsgZcRetry`) before the resubmit: 1 ms, doubling to
+64 ms while polls keep reporting no room, reset when a send makes progress
+(`ConnSendState::zc_wait_backoff`). The same run took 7 polls. The cost is up
+to 64 ms of extra latency after a long pause by a half-closed reader. main
+(#603) answers the same problem with a multishot poll and a once-a-second
+backstop; that machinery is not on this line. The copy sends' `-EAGAIN`
+paths keep resubmitting at once.

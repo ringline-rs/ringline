@@ -395,6 +395,20 @@ impl Ring {
         Ok(())
     }
 
+    /// Arm a POLLOUT poll after a zero-copy `sendmsg` returned `-EAGAIN`; the
+    /// slab index is carried in the payload so the handler can resubmit the
+    /// entry's remaining bytes.
+    pub fn submit_send_msg_zc_pollout(&mut self, conn_index: u32, slab_idx: u16) -> io::Result<()> {
+        let user_data = UserData::encode(OpTag::SendMsgZcPollOut, conn_index, slab_idx as u32);
+        let entry = opcode::PollAdd::new(Fixed(conn_index), libc::POLLOUT as u32)
+            .build()
+            .user_data(user_data.raw());
+        unsafe {
+            self.push_sqe(&entry)?;
+        }
+        Ok(())
+    }
+
     /// Submit a zero-copy recv-forward send: one plain (non-ZC) `sendmsg` whose
     /// iovecs point directly into held provided recv buffers. The slab index is
     /// in the payload; the slab entry holds the bids to replenish on completion.
