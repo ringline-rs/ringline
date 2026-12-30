@@ -616,7 +616,7 @@ impl RinglineBuilder {
         F: Fn(
                 usize,
                 Config,
-                Option<crossbeam_channel::Receiver<(RawFd, SocketAddr)>>,
+                Option<crossbeam_channel::Receiver<(OwnedFd, SocketAddr)>>,
                 (WorkerReadFd, crate::wakeup::WakeFd),
                 Arc<AtomicBool>,
                 Option<crossbeam_channel::Receiver<crate::resolver::ResolveResponse>>,
@@ -671,7 +671,7 @@ impl RinglineBuilder {
             // tries the next worker; if every worker is full, the incoming
             // fd is closed so the kernel can signal connection-refused to
             // the peer instead of letting the listen queue overflow.
-            let (tx, rx) = crossbeam_channel::bounded::<(RawFd, SocketAddr)>(
+            let (tx, rx) = crossbeam_channel::bounded::<(OwnedFd, SocketAddr)>(
                 self.config.accept_queue_capacity,
             );
             let (read_fd, wake_handle) =
@@ -1308,9 +1308,7 @@ mod startup_gate_tests {
                             .recv_timeout(Duration::from_millis(250))
                             .ok();
                         observed_tx.send(accepted.is_some()).unwrap();
-                        if let Some((fd, _)) = accepted {
-                            unsafe { libc::close(fd) };
-                        }
+                        drop(accepted);
                         let _ = startup_tx.send(Err(()));
                         Err(crate::error::Error::Io(io::Error::other(
                             "injected worker startup failure",

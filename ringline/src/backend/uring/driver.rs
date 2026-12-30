@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::io;
 use std::net::SocketAddr;
-use std::os::fd::RawFd;
+use std::os::fd::{OwnedFd, RawFd};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
@@ -303,7 +303,7 @@ pub(crate) struct Driver {
     /// length reaches this, its multishot recv is cancelled (TCP window closes)
     /// and re-armed once the hold drains below the cap.
     pub(crate) forward_hold_cap: usize,
-    pub(crate) accept_rx: Option<crossbeam_channel::Receiver<(RawFd, SocketAddr)>>,
+    pub(crate) accept_rx: Option<crossbeam_channel::Receiver<(OwnedFd, SocketAddr)>>,
     pub(crate) eventfd: RawFd,
     pub(crate) eventfd_buf: [u8; 8],
     /// Wake handle for cross-thread wakeup (wraps the eventfd).
@@ -502,7 +502,7 @@ impl Driver {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         config: &Config,
-        accept_rx: Option<crossbeam_channel::Receiver<(RawFd, SocketAddr)>>,
+        accept_rx: Option<crossbeam_channel::Receiver<(OwnedFd, SocketAddr)>>,
         eventfd: RawFd,
         shutdown_flag: Arc<AtomicBool>,
         resolve_rx: Option<crossbeam_channel::Receiver<crate::resolver::ResolveResponse>>,
