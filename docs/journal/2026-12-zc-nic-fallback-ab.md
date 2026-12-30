@@ -139,7 +139,7 @@ slots.
 
 That run is RINGLINE-169
 ([2026-12-zc-nic-64k-confirm.md](2026-12-zc-nic-64k-confirm.md)): paced
-below the ceiling, with a 16384-entry send slab.
+below the ceiling, with a 65535-entry send slab.
 
 Not established: why the ceiling sits at 2.354 GB/s and why some runs pass
 it. Bond member hashing of the 8 flows is a candidate that no run tested.
