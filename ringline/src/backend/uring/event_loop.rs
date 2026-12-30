@@ -6564,6 +6564,32 @@ mod tests {
         );
     }
 
+    /// A chain built on a handle whose connection has closed is refused, both
+    /// before and after the slot is reused. Submitting it would run on
+    /// whatever holds the slot and leave the slot's chain accounting active,
+    /// which parks every later send of the next connection there.
+    #[test]
+    fn send_chain_on_a_stale_handle_is_refused() {
+        let mut el = make_test_loop();
+        let old = accept_connection(&mut el);
+        let token = crate::handler::ConnToken::new(old, el.driver.connections.generation(old));
+        el.driver.close_connection(old);
+        el.test_dispatch_cqe(UserData::encode(OpTag::Close, old, 0).raw(), 0, 0);
+        assert!(el.driver.connections.get(old).is_none());
+        let free = el.driver.send_copy_pool.free_count();
+
+        let r = el.driver.make_ctx().send_chain(token).copy(b"a").finish();
+        assert_eq!(r.unwrap_err().kind(), io::ErrorKind::NotConnected);
+        assert!(!el.driver.chain_table.is_active(old), "released slot");
+
+        assert_eq!(accept_connection(&mut el), old, "the slot is reused");
+        el.driver.reset_send_state(old);
+        let r = el.driver.make_ctx().send_chain(token).copy(b"a").finish();
+        assert_eq!(r.unwrap_err().kind(), io::ErrorKind::NotConnected);
+        assert!(!el.driver.chain_table.is_active(old), "reused slot");
+        assert_eq!(el.driver.send_copy_pool.free_count(), free);
+    }
+
     /// A send that fails leaves bytes missing from the stream, so every send
     /// completion's error path ends the connection: the send queued behind
     /// the failed one is released without being sent, the connection is

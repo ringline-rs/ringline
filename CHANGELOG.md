@@ -62,10 +62,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   send that makes progress starts again at 1 ms. A peer that half-closes and
   then stops reading keeps its connection open, as one that stops reading
   without a half-close does; `ConfigBuilder::tcp_user_timeout` bounds both.
+- io_uring: `send_chain` and `send_chain_nowait` on a `ConnCtx` whose
+  connection has closed return `NotConnected`. They did not check for it, so
+  once another connection held the slot the chain was submitted on that
+  connection's socket.
 - io_uring: a zero-copy send counts more than 255 outstanding notifications.
   Each partial send adds one, and the count was a `u8`: past 255 it wrapped,
   and the `SendGuard`s could be dropped while the kernel was still sending
-  from their memory.
+  from their memory. The wait above makes many small partial sends and
+  reaches that; without it no test had 25 outstanding.
 - io_uring: closing a connection after `ConnCtx::cancel()` closes it.
   `cancel()` marks the receive side closed without starting a close, and the
   close took that mark for a close already under way and did nothing, so a

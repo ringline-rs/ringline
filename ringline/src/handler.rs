@@ -41,7 +41,8 @@ pub(crate) struct ConnSendState {
     /// (deferred close finalized, or force-finalized). From this point any
     /// still-in-flight send CQE must not push new SQEs (resubmits, POLLOUT
     /// arms) for this connection — they would race the in-flight Close.
-    /// Cleared by `reset_send_state` at slot reactivation. Distinct from
+    /// Cleared when the Close completes and the slot is released, and by
+    /// `reset_send_state`. Distinct from
     /// `recv_mode == Closed`, which also covers half-close (peer FIN with
     /// legitimate sends still flowing).
     #[cfg_attr(not(has_io_uring), allow(dead_code))]
@@ -3399,6 +3400,21 @@ impl<'b, 'a> SendChainBuilder<'b, 'a> {
 
         let total_bytes = self.total_bytes;
         let conn_index = self.conn.index;
+
+        // The handle's connection has closed: its SQEs would run on whatever
+        // holds the slot now. finished stays false, so Drop releases what was
+        // built.
+        if self
+            .ctx
+            .connections
+            .get(conn_index)
+            .is_none_or(|c| c.generation != self.conn.generation)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "stale connection",
+            ));
+        }
 
         // Close already submitted — chain SQEs would race it. finished stays
         // false so Drop releases the built entries' resources.
