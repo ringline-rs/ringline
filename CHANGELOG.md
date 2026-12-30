@@ -58,9 +58,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   never saw the end of the stream, and the slot was never released, so once
   `max_connections` such connections had piled up no new connection was
   served. A close now returns early only when a close has already been
-  requested. Backport of the core of #370 (issue #368); the rest of that
-  change (closing on the FIN itself, and deferring teardown until queued
-  sends drain) is not part of this line.
+  requested. Teardown now also waits until the sends the connection has
+  queued have reached the socket (or a write fails), instead of making one
+  nonblocking attempt and cutting off the rest, and once the receive side
+  is closed the socket is watched only for writability, so the wait does
+  not spin on a repeated end of stream. Backport of #370 (issue #368),
+  except that the FIN itself still does not close the connection on this
+  line: the task closes it by returning or calling `close`.
 
 - io_uring: a zero-copy send that fails with `-ENOMEM` is sent with plain
   `sendmsg`s. From Linux 6.15 a `SendMsgZc` from unregistered memory is
