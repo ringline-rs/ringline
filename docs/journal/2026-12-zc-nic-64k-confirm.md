@@ -8,7 +8,7 @@
   `01a2c43d-e83d-706f-e62e-eceb3992f6fe`, experiments
   `01a2c43e-0141-715e-663d-e57ebab598d8` (preflight failed, no A/B result) and
   `01a2c4e5-ea52-7119-b269-b11b38c35952` (the result)
-- **Doc:** autobahn `experiments/RINGLINE-169-zc-nic-64k-confirm`
+- **Doc:** autobahn `experiments/ringline-169-zc-nic-64k-confirm`
 - **Follows:** [2026-12-zc-nic-fallback-ab.md](2026-12-zc-nic-fallback-ab.md)
   (RINGLINE-163)
 
