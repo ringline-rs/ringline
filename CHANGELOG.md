@@ -50,6 +50,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- A stopped runtime's acceptor no longer takes a connection meant for a
+  socket opened after the shutdown. `ShutdownHandle::shutdown` closed the
+  listening descriptor from the caller's thread while the acceptor thread,
+  between two accepts, still used its number; a listener opened next (a
+  later runtime's, or one of the application's) could get that number, and
+  the acceptor then accepted its connection and closed it, so the client got
+  EOF and `on_accept` never ran. The acceptor now holds a reference to the
+  listening socket, which closes only when both it and the handle have let
+  go, and it checks the shutdown flag before and after each accept.
+  `shutdown` waits, for up to a second, for the acceptor to close the
+  socket, so the port is free when it returns on every platform; on Linux
+  `shutdown(SHUT_RD)` still wakes the acceptor at once, and elsewhere the
+  acceptor waits in `poll` and sees the flag within 20 ms.
 - io_uring: a zero-copy send that gets `-EAGAIN` waits for room and sends
   the rest. After the peer shuts down its write half and keeps reading, the
   kernel returns `-EAGAIN` to a large guarded send whose rest does not fit
