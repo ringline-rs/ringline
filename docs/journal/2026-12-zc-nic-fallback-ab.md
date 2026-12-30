@@ -130,8 +130,16 @@ process CPU and 28% less guest CPU per byte at the same link-held rate.
 copied report flags the connection) at 16 KiB. At 64 KiB the measured lean
 favours keeping zero-copy. This is the case the owner asked to see before
 the one-report rule is revisited. Confirm it with a run that holds every
-run under the ceiling, or that removes the escapes, with a larger
-`send_slab_slots` in both arms, before changing the default. Every result applies only to the default send slab and hold cap.
+run under the ceiling, with a larger `send_slab_slots` in both arms, before
+changing the default. Every result applies only to the default send slab and
+hold cap, and to the 66560-byte slot used here. At the default 16448-byte
+slot a 64 KiB guard send does not fit one slot and stays zero-copy with the
+fallback on, so the 64 KiB result concerns only configurations with larger
+slots.
+
+That run is RINGLINE-169
+([2026-12-zc-nic-64k-confirm.md](2026-12-zc-nic-64k-confirm.md)): paced
+below the ceiling, with a 65535-entry send slab.
 
 Not established: why the ceiling sits at 2.354 GB/s and why some runs pass
 it. Bond member hashing of the 8 flows is a candidate that no run tested.
