@@ -246,6 +246,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked --all --features force-mio
+      # No other step runs tests with the optional compression codecs; MSRV and
+      # Doc only build them (--all-features).
+      - run: cargo test --locked -p ringline-http -p ringline-grpc --features ringline-http/compression,ringline-grpc/compression,ringline-http/force-mio
 
   test-tls-unbuffered:
     name: Test (tls-unbuffered)
