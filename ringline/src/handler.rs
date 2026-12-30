@@ -41,6 +41,11 @@ pub(crate) struct ConnSendState {
     /// the slot is released. It, not `RecvMode::Closed` (which a peer's
     /// FIN also sets), is what makes a second close a no-op.
     pub close_pending: bool,
+    /// mio only: the requested close is waiting for queued sends to drain,
+    /// and the connection takes no further sends. Set by the event loop's
+    /// `drain_pending_closes`, cleared by `finish_close`.
+    #[cfg(not(has_io_uring))]
+    pub close_deferred: bool,
     /// Whether the Close SQE for the current occupant has been submitted
     /// (deferred close finalized, or force-finalized). From this point any
     /// still-in-flight send CQE must not push new SQEs (resubmits, POLLOUT
@@ -108,6 +113,8 @@ impl ConnSendState {
             queue: VecDeque::new(),
             shutdown_pending: false,
             close_pending: false,
+            #[cfg(not(has_io_uring))]
+            close_deferred: false,
             close_submitted: false,
             close_send_count: 0,
             close_notify_deadline: None,
@@ -2080,10 +2087,12 @@ impl<'a> DriverCtx<'a> {
                 "stale connection",
             ));
         }
-        // A requested close waits for the queue to drain; sends added behind
-        // it could keep the connection open, and the queue growing, for ever.
-        // io_uring refuses them too.
-        if self.send_queues[conn.index as usize].close_pending {
+        // A close that waits for the queue to drain takes no further sends:
+        // they could keep the connection open, and the queue growing, for
+        // ever. Until the loop pass that requested the close ends, sends are
+        // taken: a TLS peer's close_notify requests the close before the task
+        // has read, and answered, the request that came with it.
+        if self.send_queues[conn.index as usize].close_deferred {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
                 "connection closing",

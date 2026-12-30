@@ -282,3 +282,61 @@ fn queued_reply_survives_the_task_returning() {
     assert!(end.is_ok(), "no end of stream: {end:?}");
     assert_eq!(reply.len(), LARGE_REPLY);
 }
+
+/// A TLS peer that sends its request and close_notify together, and goes on
+/// reading, gets the reply: the close its close_notify requests takes the
+/// sends the task makes on seeing the end. mio only: io_uring refuses a send
+/// after the peer's end (#371).
+#[cfg(not(has_io_uring))]
+#[test]
+fn tls_request_with_close_notify_gets_the_reply() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
+    let cert = rustls::pki_types::CertificateDer::from(cert.cert);
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert.clone()).unwrap();
+    let server = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key.into())
+        .unwrap();
+    let client = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let config = ConfigBuilder::new()
+        .workers(1)
+        .pin_to_core(false)
+        .max_connections(MAX_CONNECTIONS)
+        .tls(ringline::TlsConfig::new(std::sync::Arc::new(server)))
+        .build()
+        .expect("valid config");
+    let (runtime, handles) = RinglineBuilder::new(config)
+        .bind("127.0.0.1:0".parse().unwrap())
+        .launch::<ReplyAfterEof>()
+        .expect("launch");
+
+    let mut sock = TcpStream::connect(runtime.bound_addr().unwrap()).expect("connect");
+    sock.set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut tls =
+        rustls::ClientConnection::new(client.into(), "localhost".try_into().unwrap()).unwrap();
+    while tls.is_handshaking() || tls.wants_write() {
+        tls.complete_io(&mut sock).expect("handshake");
+    }
+    // One write, so the server reads both records in one pass.
+    tls.writer().write_all(b"hello").unwrap();
+    tls.send_close_notify();
+    let mut records = Vec::new();
+    while tls.wants_write() {
+        tls.write_tls(&mut records).unwrap();
+    }
+    sock.write_all(&records).expect("write");
+    let mut reply = Vec::new();
+    let end = rustls::Stream::new(&mut tls, &mut sock).read_to_end(&mut reply);
+
+    runtime.shutdown();
+    for h in handles {
+        h.join().expect("worker panicked").expect("worker failed");
+    }
+    assert_eq!(reply, REPLY, "end of stream: {end:?}");
+}

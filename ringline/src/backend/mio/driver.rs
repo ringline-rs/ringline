@@ -400,6 +400,7 @@ impl Driver {
         self.send_queues[idx].queue.clear();
         self.send_queues[idx].in_flight = false;
         self.send_queues[idx].close_pending = false;
+        self.send_queues[idx].close_deferred = false;
 
         if self.connections.get(conn_index).is_some() {
             self.connections.release(conn_index);

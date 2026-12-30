@@ -67,8 +67,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   rest. A peer that stops reading therefore keeps its slot, its descriptor
   and the queued bytes after the task has returned, where the close used to
   release them at once; `ConfigBuilder::tcp_user_timeout` bounds this on
-  Linux for accepted connections. A send after `close` fails with
-  `NotConnected`. Part of the backport of #370.
+  Linux for accepted connections. While a close waits, further sends on the
+  connection fail with `NotConnected`. Part of the backport of #370.
 - io_uring: a zero-copy send that gets `-EAGAIN` waits for room and sends
   the rest. After the peer shuts down its write half and keeps reading, the
   kernel returns `-EAGAIN` to a large guarded send whose rest does not fit

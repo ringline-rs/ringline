@@ -971,6 +971,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             let sends_drained =
                 self.driver.pending_sends[idx].is_empty() || self.driver.tcp_streams[idx].is_none();
             if !sends_drained {
+                self.driver.send_queues[idx].close_deferred = true;
                 self.driver.mark_send_dirty(idx);
                 i += 1;
                 continue;
