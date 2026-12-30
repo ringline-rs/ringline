@@ -65,6 +65,11 @@ impl Ring {
         builder.setup_cqsize(cq_entries);
         builder.setup_coop_taskrun();
         builder.setup_single_issuer();
+        // Without it the kernel stops at a request that fails as it is
+        // submitted (an fs operation on a path that is too long, say) and
+        // leaves the ones behind it queued. A `forward_to` write left queued
+        // by the flush in `drop_forward` could go to another file.
+        builder.setup_submit_all();
 
         if config.sqpoll {
             builder.setup_sqpoll(config.sqpoll_idle_ms);

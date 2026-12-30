@@ -114,7 +114,7 @@ impl TaskSlab {
     }
 
     /// Check if a task exists for the given connection index.
-    #[cfg(test)]
+    #[cfg(any(test, has_io_uring))]
     pub(crate) fn has_task(&self, conn_index: u32) -> bool {
         let idx = conn_index as usize;
         idx < self.tasks.len() && !matches!(self.tasks[idx], TaskSlot::Empty)
@@ -164,11 +164,27 @@ impl StandaloneTaskSlab {
         }
     }
 
-    /// Park a task back after Poll::Pending.
-    pub(crate) fn park(&mut self, task_idx: u32, future: BoxFuture) {
+    /// Park a task back after Poll::Pending. A task cancelled during that poll
+    /// (it called `TaskId::cancel` or `JoinHandle::abort` on itself) no longer
+    /// has the slot, which may already hold another task: its future is dropped
+    /// and this returns false.
+    pub(crate) fn park(&mut self, task_idx: u32, future: BoxFuture) -> bool {
         let idx = task_idx as usize;
         debug_assert!(idx < self.tasks.len());
+        if !matches!(self.tasks[idx], TaskSlot::Polling) {
+            return false;
+        }
         self.tasks[idx] = TaskSlot::Parked(future);
+        true
+    }
+
+    /// Free the slot of a task whose poll completed or panicked, unless the
+    /// task was cancelled during that poll: `remove` has freed the slot then,
+    /// and it may already hold another task.
+    pub(crate) fn finish(&mut self, task_idx: u32) {
+        if matches!(self.tasks.get(task_idx as usize), Some(TaskSlot::Polling)) {
+            self.remove(task_idx);
+        }
     }
 
     /// Mark a Parked task as Ready. Returns true if it was parked.
@@ -211,7 +227,7 @@ impl StandaloneTaskSlab {
     }
 
     /// Check if a task exists at the given index.
-    #[cfg(test)]
+    #[cfg(any(test, has_io_uring))]
     pub(crate) fn has_task(&self, task_idx: u32) -> bool {
         let idx = task_idx as usize;
         idx < self.tasks.len() && !matches!(self.tasks[idx], TaskSlot::Empty)
@@ -276,6 +292,25 @@ mod tests {
         let y = slab.spawn(Box::pin(async {})).unwrap();
         assert_ne!(x, y, "two spawns landed on the same slot");
         assert!(slab.spawn(Box::pin(async {})).is_none(), "capacity is 2");
+    }
+
+    /// A task that cancels itself during its poll loses its slot at once: its
+    /// future is not parked, and a task spawned in the same poll keeps the id.
+    #[test]
+    fn a_task_cancelled_during_its_poll_leaves_the_slot_to_the_next() {
+        let mut slab = StandaloneTaskSlab::new(1);
+        let id = slab.spawn(Box::pin(async {})).unwrap();
+        let fut = slab.take_ready(id).unwrap();
+        slab.remove(id);
+        assert!(!slab.park(id, fut));
+        assert!(!slab.has_task(id));
+
+        let id = slab.spawn(Box::pin(async {})).unwrap();
+        let _fut = slab.take_ready(id).unwrap();
+        slab.remove(id);
+        assert_eq!(slab.spawn(Box::pin(async {})), Some(id));
+        slab.finish(id);
+        assert!(slab.take_ready(id).is_some(), "the new task was removed");
     }
 
     #[test]

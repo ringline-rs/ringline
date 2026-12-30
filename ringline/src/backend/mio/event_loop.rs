@@ -1200,7 +1200,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                     executor.currently_polling = None;
                     match result {
                         Ok(std::task::Poll::Ready(())) => {
-                            executor.standalone_slab.remove(task_idx);
+                            executor.standalone_slab.finish(task_idx);
                         }
                         Ok(std::task::Poll::Pending) => {
                             executor.standalone_slab.park(task_idx, fut);
@@ -1212,7 +1212,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                         }
                         Err(_panic) => {
                             drop(fut);
-                            executor.standalone_slab.remove(task_idx);
+                            executor.standalone_slab.finish(task_idx);
                             eprintln!("ringline: standalone task panicked; dropped");
                         }
                     }

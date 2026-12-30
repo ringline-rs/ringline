@@ -160,6 +160,14 @@ pub(crate) struct ForwardWriteState {
     /// without room; sets the delay before the next resubmit, as
     /// `ConnSendState::send_wait_backoff` does for a connection's sends.
     pub(crate) wait_backoff: u8,
+    /// The `ForwardToFuture` that started this write was dropped before it
+    /// resolved. The write is cancelled and its CQE only releases the backing:
+    /// it is never resubmitted, and no POLLOUT is armed, because the caller may
+    /// have closed the sink since and its descriptor number may name another
+    /// file (RINGLINE-189). Kept in `forward_write` rather than retired, so a
+    /// next forward on the same connection, with the same generation, waits
+    /// for this CQE instead of taking it as its own.
+    pub(crate) abandoned: bool,
 }
 
 impl ForwardWriteState {
@@ -227,6 +235,25 @@ pub(crate) struct Driver {
     pub(crate) recv_hold: Vec<std::collections::VecDeque<PendingRecvBuf>>,
     /// Per-connection opt-in flag for the zero-copy recv-forward path.
     pub(crate) recv_forward: Vec<bool>,
+    /// The peer's FIN arrived while a forward still had its bytes (held for
+    /// `forward_held` in `recv_hold`, or for `forward_to` in `segment_hold` or
+    /// its write), and its close waits: receiving stops (`RecvMode::Closed`),
+    /// but the bytes stay to be forwarded. `forward_held` starts the close when
+    /// it takes the last held buffer, a `ForwardToFuture` when it resolves, and
+    /// the end of the task in any case. Closing at the FIN gave the held bytes
+    /// back to the ring unsent (RINGLINE-189).
+    pub(crate) recv_fin_deferred: Vec<bool>,
+    /// The connections from `connect` whose close waits (`recv_fin_deferred`;
+    /// entries can be stale). No task's end closes these, so the event loop
+    /// closes one once the task that owns it is gone (`close_ownerless_fins`).
+    pub(crate) fin_deferred_outbound: Vec<u32>,
+    /// The open connections from `connect` with `recv_forward` set. A task's
+    /// end clears its ownership of these (`disown_forwarders`).
+    pub(crate) outbound_forwarders: Vec<u32>,
+    /// A `ForwardToFuture` was dropped before it resolved and no other has
+    /// been polled since: nothing will forward what is held, so a FIN closes
+    /// at once.
+    pub(crate) forward_dropped: Vec<bool>,
     /// Per-connection recv delivery domain (segmented-recv). `CopyOrConsume`
     /// (default) uses the accumulator / single-buffer zero-copy path;
     /// `Segmented` holds arriving provided buffers in `segment_hold` instead.
@@ -252,6 +279,15 @@ pub(crate) struct Driver {
     /// alive until its CQE. `close_connection` drains it (releasing a pinned
     /// bid); the write CQE clears it on completion.
     pub(crate) forward_write: Vec<Option<ForwardWriteState>>,
+    /// A forward write was resubmitted by a CQE handler and may still be in the
+    /// submission queue. `handle_close` submits it before it drops a task,
+    /// which may hold the write's sink.
+    pub(crate) forward_write_queued: bool,
+    /// Forward writes whose connection has closed, by slot. A `forward_to`
+    /// started once the `Close` was submitted can still have its write in the
+    /// kernel at the `Close` CQE; the backing stays here until that write's own
+    /// CQE, found by the generation recorded in it.
+    pub(crate) closed_forward_writes: Vec<(u32, ForwardWriteState)>,
     /// Per-connection completed-forward-write result, produced by
     /// `handle_forward_write` and consumed by the `ForwardToFuture`: `Ok(n)` =
     /// bytes of the just-completed backing, `Err(errno)` = write failure.
@@ -621,6 +657,10 @@ impl Driver {
                 .map(|_| std::collections::VecDeque::new())
                 .collect(),
             recv_forward: vec![false; config.max_connections as usize],
+            recv_fin_deferred: vec![false; config.max_connections as usize],
+            fin_deferred_outbound: Vec::new(),
+            outbound_forwarders: Vec::new(),
+            forward_dropped: vec![false; config.max_connections as usize],
             recv_domain: vec![
                 crate::recv::domain::RecvDomain::default();
                 config.max_connections as usize
@@ -630,6 +670,8 @@ impl Driver {
                 .collect(),
             segment_pinned: vec![None; config.max_connections as usize],
             forward_write: (0..config.max_connections).map(|_| None).collect(),
+            forward_write_queued: false,
+            closed_forward_writes: Vec::new(),
             forward_done: (0..config.max_connections).map(|_| None).collect(),
             forward_recv_active: vec![false; config.max_connections as usize],
             forward_hold_throttled: vec![false; config.max_connections as usize],
@@ -864,6 +906,8 @@ impl Driver {
         state.acked_bytes = 0;
         state.send_wait_backoff = 0;
         state.close_notify_deadline = None;
+        // Defensive, as above: `close_connection` clears it.
+        self.recv_fin_deferred[conn_index as usize] = false;
         if let Some(pos) = self
             .close_notify_armed
             .iter()
@@ -890,6 +934,7 @@ impl Driver {
         self.forward_done[conn_index as usize] = None;
         self.forward_recv_active[conn_index as usize] = false;
         self.forward_hold_throttled[conn_index as usize] = false;
+        self.forward_dropped[conn_index as usize] = false;
     }
 
     /// Settle a connection when a Mode A `forward_to` finishes: any provided
@@ -1016,6 +1061,7 @@ impl Driver {
                     total,
                     written: 0,
                     wait_backoff: 0,
+                    abandoned: false,
                     base_offset,
                     sink_fd,
                     is_file,
@@ -1028,6 +1074,69 @@ impl Driver {
                     self.pending_replenish.push(bid);
                 }
                 Err(e)
+            }
+        }
+    }
+
+    /// Task `task_id` has ended: it no longer owns the connections from
+    /// `connect` that it left forwarding. A FIN can come after its id has gone
+    /// to another task, which would pass for the owner (`has_owner`).
+    pub(crate) fn disown_forwarders(&self, executor: &mut crate::runtime::Executor, task_id: u32) {
+        for &c in &self.outbound_forwarders {
+            let owner = &mut executor.owner_task[c as usize];
+            if *owner == Some(task_id) {
+                *owner = None;
+            }
+        }
+    }
+
+    /// Cancel a forward write, whichever of its requests is in flight.
+    pub(crate) fn cancel_forward_write(&mut self, conn_index: u32, write_gen: u32) {
+        // The in-flight op is the write itself, its POLLOUT re-arm, or the
+        // timeout before its resubmit; cancel all three user_data variants
+        // (a non-matching one is a harmless ENOENT whose `Cancel` CQE is
+        // ignored).
+        let write_ud = crate::completion::UserData::encode(
+            crate::completion::OpTag::ForwardWrite,
+            conn_index,
+            write_gen,
+        );
+        let pollout_ud = crate::completion::UserData::encode(
+            crate::completion::OpTag::ForwardWritePollOut,
+            conn_index,
+            write_gen,
+        );
+        let retry_ud = crate::completion::UserData::encode(
+            crate::completion::OpTag::ForwardWriteRetry,
+            conn_index,
+            write_gen,
+        );
+        let _ = self.ring.submit_async_cancel(write_ud.raw(), conn_index);
+        let _ = self.ring.submit_async_cancel(pollout_ud.raw(), conn_index);
+        let _ = self.ring.submit_async_cancel(retry_ud.raw(), conn_index);
+    }
+
+    /// At the `Close` CQE: keep the backing of a forward write the kernel may
+    /// still be reading, and cancel the write.
+    pub(crate) fn retire_forward_write(&mut self, conn_index: u32) {
+        if let Some(state) = self.forward_write[conn_index as usize].take() {
+            let write_gen = state.generation;
+            self.closed_forward_writes.push((conn_index, state));
+            self.cancel_forward_write(conn_index, write_gen);
+        }
+    }
+
+    /// A forward write's CQE that is not the slot's current one: release the
+    /// backing `retire_forward_write` kept for it.
+    pub(crate) fn release_closed_forward_write(&mut self, conn_index: u32, write_gen: u32) {
+        if let Some(pos) = self
+            .closed_forward_writes
+            .iter()
+            .position(|(c, s)| *c == conn_index && s.generation == write_gen)
+        {
+            let (_, state) = self.closed_forward_writes.swap_remove(pos);
+            if let HeldRecvBuf::Pinned { bid, .. } = state.backing {
+                self.pending_replenish.push(bid);
             }
         }
     }
@@ -1056,7 +1165,15 @@ impl Driver {
                 self.pending_replenish.push(pending.bid);
             }
             self.recv_forward[conn_index as usize] = false;
+            if let Some(pos) = self
+                .outbound_forwarders
+                .iter()
+                .position(|&c| c == conn_index)
+            {
+                self.outbound_forwarders.swap_remove(pos);
+            }
         }
+        self.recv_fin_deferred[conn_index as usize] = false;
         // Do NOT drain held segmented-recv buffers here. When a peer FIN drives
         // this close, a parked Mode B reader must still consume the bytes already
         // held — draining them now (before the woken reader is polled) would
@@ -1094,28 +1211,7 @@ impl Driver {
         // `forward_write[conn]` is still `Some`.
         if let Some(state) = self.forward_write[conn_index as usize].as_ref() {
             let write_gen = state.generation;
-            // The in-flight op is the write itself, its POLLOUT re-arm, or the
-            // timeout before its resubmit; cancel all three user_data variants
-            // (a non-matching one is a harmless ENOENT whose `Cancel` CQE is
-            // ignored).
-            let write_ud = crate::completion::UserData::encode(
-                crate::completion::OpTag::ForwardWrite,
-                conn_index,
-                write_gen,
-            );
-            let pollout_ud = crate::completion::UserData::encode(
-                crate::completion::OpTag::ForwardWritePollOut,
-                conn_index,
-                write_gen,
-            );
-            let retry_ud = crate::completion::UserData::encode(
-                crate::completion::OpTag::ForwardWriteRetry,
-                conn_index,
-                write_gen,
-            );
-            let _ = self.ring.submit_async_cancel(write_ud.raw(), conn_index);
-            let _ = self.ring.submit_async_cancel(pollout_ud.raw(), conn_index);
-            let _ = self.ring.submit_async_cancel(retry_ud.raw(), conn_index);
+            self.cancel_forward_write(conn_index, write_gen);
         } else {
             // No forward write in flight — safe to clear a stale completed result.
             self.forward_done[conn_index as usize] = None;
