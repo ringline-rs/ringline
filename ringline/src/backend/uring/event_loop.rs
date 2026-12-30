@@ -215,8 +215,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             // timeout (indefinitely, with tick_timeout_us = 0).
             // First release the timer slots of sleeps dropped with a closed
             // connection's task, so an idle worker does not hold them until
-            // its next event (and, on mio, a released timer no longer sets
-            // the poll timeout).
+            // its next event.
             crate::runtime::release_orphans(&mut self.driver, &mut self.executor);
             self.executor.collect_wakeups();
             // Commit buffer returns from the poll pass and revive
@@ -9839,6 +9838,164 @@ mod tests {
         let new_ud = UserData::encode(OpTag::Timer, 0, TimerSlotPool::encode_payload(slot, gen2));
         el.test_dispatch_cqe(new_ud.raw(), -libc::ETIME, 0);
         assert!(el.executor.timer_pool.is_fired(slot));
+    }
+
+    /// Arm a sleep on `el` (relative or absolute) and return it with its slot.
+    fn arm_sleep(
+        el: &mut AsyncEventLoop<NoopHandler>,
+        absolute: bool,
+        duration: std::time::Duration,
+    ) -> (crate::runtime::io::SleepFuture, u32) {
+        let sleep = with_driver_state(el, || {
+            if absolute {
+                crate::runtime::io::try_sleep_until(crate::runtime::io::Deadline::after(duration))
+            } else {
+                crate::runtime::io::try_sleep(duration)
+            }
+            .expect("a free timer slot")
+        });
+        // Allocation does not change a generation, so find the slot by
+        // taking the rest of the pool: the one slot left is the sleep's.
+        let mut taken = Vec::new();
+        while let Some((slot, _)) = el.executor.timer_pool.allocate(0) {
+            taken.push(slot);
+        }
+        let held: Vec<u32> = (0..el.executor.timer_pool.capacity() as u32)
+            .filter(|s| !taken.contains(s))
+            .collect();
+        for slot in taken {
+            el.executor.timer_pool.release(slot);
+        }
+        assert_eq!(held.len(), 1, "the sleep holds exactly one slot");
+        (sleep, held[0])
+    }
+
+    /// A sleep dropped with no driver installed whose timeout was never
+    /// submitted to the kernel (cancelled, or the cancel's push failing,
+    /// before any submit): the slot and its timespec are reused by a new
+    /// sleep, and the new sleep fires at its own deadline, not the old one.
+    #[test]
+    fn orphaned_unsubmitted_sleep_slot_reuse_fires_at_the_new_deadline() {
+        use std::time::{Duration, Instant};
+        for old_absolute in [false, true] {
+            for new_absolute in [false, true] {
+                for fail_cancel in [false, true] {
+                    // An old deadline before the new one, and after it.
+                    for (old_ms, new_ms) in [(5u64, 150u64), (60_000, 30)] {
+                        let mut el = make_test_loop();
+                        let (old, slot) =
+                            arm_sleep(&mut el, old_absolute, Duration::from_millis(old_ms));
+                        drop(old);
+                        if fail_cancel {
+                            el.driver.ring.force_push_failures(1);
+                        }
+                        crate::runtime::release_orphans(&mut el.driver, &mut el.executor);
+                        let start = Instant::now();
+                        let (new, new_slot) =
+                            arm_sleep(&mut el, new_absolute, Duration::from_millis(new_ms));
+                        assert_eq!(new_slot, slot, "the new sleep reuses the old slot");
+                        loop {
+                            el.driver.ring.submit_and_get_events().unwrap();
+                            el.drain_completions();
+                            if el.executor.timer_pool.is_fired(slot) {
+                                break;
+                            }
+                            assert!(
+                                start.elapsed() < Duration::from_millis(new_ms + 2000),
+                                "the new sleep never fired"
+                            );
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        let at = start.elapsed();
+                        assert!(
+                            at >= Duration::from_millis(new_ms),
+                            "fired at {at:?}, before its {new_ms} ms deadline \
+                             (old {old_ms} ms, old_absolute {old_absolute}, \
+                             new_absolute {new_absolute}, fail_cancel {fail_cancel})"
+                        );
+                        with_driver_state(&mut el, || drop(new));
+                    }
+                }
+            }
+        }
+    }
+
+    /// A sleep armed on an earlier event loop and dropped on a later one does
+    /// not release the later loop's slot of the same index. Each loop is
+    /// built in the same stack slot, so the two timer pools have the same
+    /// address: the owner check has to tell them apart by more than that.
+    #[test]
+    fn a_sleep_from_an_earlier_loop_does_not_release_a_later_loops_slot() {
+        let mut stale = None;
+        for round in 0..2 {
+            let mut el = make_test_loop();
+            let (sleep, slot) = arm_sleep(&mut el, false, std::time::Duration::from_secs(60));
+            if round == 0 {
+                stale = Some((sleep, slot));
+                continue;
+            }
+            let (stale_sleep, stale_slot) = stale.take().unwrap();
+            assert_eq!(stale_slot, slot, "both loops use the same slot index");
+            let generations = el.executor.timer_pool.generations.clone();
+            // Dropped here with the driver installed, and queued without it.
+            with_driver_state(&mut el, || drop(stale_sleep));
+            crate::runtime::release_orphans(&mut el.driver, &mut el.executor);
+            assert_eq!(
+                el.executor.timer_pool.generations, generations,
+                "the earlier loop's sleep released a slot of the later loop"
+            );
+            let mut free = Vec::new();
+            while let Some((s, _)) = el.executor.timer_pool.allocate(0) {
+                free.push(s);
+            }
+            assert!(!free.contains(&slot), "the live sleep's slot was freed");
+            assert_eq!(free.len(), el.executor.timer_pool.capacity() - 1);
+            for s in free {
+                el.executor.timer_pool.release(s);
+            }
+            with_driver_state(&mut el, || drop(sleep));
+        }
+    }
+
+    /// A long sleep armed on an earlier event loop and polled on a later one
+    /// does not resolve when the later loop's timer in the same slot fires.
+    #[test]
+    fn a_sleep_polled_on_another_loop_does_not_resolve_on_its_timer() {
+        let mut stale = None;
+        for round in 0..2 {
+            let mut el = make_test_loop();
+            let (sleep, slot) = arm_sleep(&mut el, false, std::time::Duration::from_secs(60));
+            if round == 0 {
+                stale = Some((sleep, slot));
+                continue;
+            }
+            let (mut stale_sleep, stale_slot) = stale.take().unwrap();
+            assert_eq!(stale_slot, slot, "both loops use the same slot index");
+            // The later loop's own timer in that slot fires.
+            let generation = el.executor.timer_pool.generations[slot as usize];
+            let ud = UserData::encode(
+                OpTag::Timer,
+                0,
+                TimerSlotPool::encode_payload(slot, generation),
+            );
+            el.test_dispatch_cqe(ud.raw(), -libc::ETIME, 0);
+            assert!(el.executor.timer_pool.is_fired(slot));
+            let waker = noop_waker();
+            let mut cx = std::task::Context::from_waker(&waker);
+            let polled = with_driver_state(&mut el, || {
+                std::pin::Pin::new(&mut stale_sleep).poll(&mut cx)
+            });
+            assert!(
+                polled.is_pending(),
+                "a 60 s sleep of another loop resolved on this loop's timer"
+            );
+            assert!(
+                el.executor.timer_pool.is_fired(slot),
+                "the poll released this loop's fired slot"
+            );
+            with_driver_state(&mut el, || drop(stale_sleep));
+            with_driver_state(&mut el, || drop(sleep));
+        }
     }
 
     // ── TLS send tests ─────────────────────────────────────────────

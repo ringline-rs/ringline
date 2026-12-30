@@ -214,6 +214,8 @@ pub(crate) struct TimerSlotPool {
     pub(crate) fired: Vec<bool>,
     /// Generation counter per slot to prevent stale event races.
     pub(crate) generations: Vec<u16>,
+    /// Process-unique identity of this pool, never 0.
+    pub(crate) id: usize,
     /// Free slot indices for O(1) allocation.
     free_list: Vec<u32>,
 }
@@ -226,7 +228,9 @@ impl TimerSlotPool {
         for i in 0..capacity {
             free_list.push(i);
         }
+        static NEXT_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
         TimerSlotPool {
+            id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             #[cfg(has_io_uring)]
             timespecs: vec![io_uring::types::Timespec::new(); cap],
             #[cfg(not(has_io_uring))]
@@ -886,9 +890,29 @@ mod tests {
         );
     }
 
+    /// A sleep's owner check tells timer pools apart by `timer_pool_id`,
+    /// so two pools must never share one, not even a pool built where an
+    /// earlier, dropped one lived (a later runtime's worker reusing the
+    /// address of an earlier runtime's pool, while a sleep from the earlier
+    /// one is still alive). Each executor here is built in the same stack
+    /// slot after the previous one is dropped.
+    #[test]
+    fn timer_pool_ids_are_unique_across_pools_at_one_address() {
+        let mut ids = Vec::new();
+        for _ in 0..8 {
+            let exec = Executor::new(4, 4, 4, 0, 0);
+            ids.push(io::timer_pool_id(&exec));
+        }
+        assert!(!ids.contains(&0), "0 means no pool");
+        let mut unique = ids.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), ids.len(), "pool ids repeat: {ids:?}");
+    }
+
     /// On mio, a released slot's old expiry-heap entry does not fire the
-    /// timer that reuses the slot (what a dropped sleep's late timeout would
-    /// be on io_uring).
+    /// timer that reuses the slot: the old deadline is cleared on release
+    /// and the reuse's later deadline is the one that expires.
     #[cfg(not(has_io_uring))]
     #[test]
     fn mio_released_slot_old_deadline_does_not_fire_reuse() {

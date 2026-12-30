@@ -3822,9 +3822,9 @@ pub struct SleepFuture {
 
 /// Identifies a worker's timer pool, so a `SleepFuture` dropped on another
 /// worker (the future is `Send`) does not release its slot into the wrong
-/// pool. The executor does not move while its event loop runs.
+/// pool.
 pub(crate) fn timer_pool_id(executor: &crate::runtime::Executor) -> usize {
-    &executor.timer_pool as *const crate::runtime::TimerSlotPool as usize
+    executor.timer_pool.id
 }
 
 impl Future for SleepFuture {
@@ -3834,6 +3834,10 @@ impl Future for SleepFuture {
         with_state(|driver, executor| {
             let _ = driver; // used only on io_uring path
             if let Some(slot) = self.timer_slot {
+                // On another worker this slot is that worker's timer.
+                if self.owner != timer_pool_id(executor) {
+                    return Poll::Pending;
+                }
                 // Already submitted — check if fired.
                 if executor.timer_pool.is_fired(slot) {
                     executor.timer_pool.release(slot);

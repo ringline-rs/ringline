@@ -1,8 +1,8 @@
 //! A connection's task dropped while it awaits a sleep gives the sleep's
 //! timer slot back. The task is dropped when its connection closes, outside
-//! any task poll, where the driver is not reachable; before the fix the slot
-//! leaked there, and after `timer_slots` such closes every sleep found the
-//! pool empty (`try_sleep` failed, `sleep` panicked).
+//! any task poll, where the driver is not reachable; the slot is queued
+//! there and the event loop releases it, so after more than `timer_slots`
+//! such closes a new sleep still finds a free slot.
 
 #![allow(clippy::manual_async_fn)]
 
@@ -215,9 +215,9 @@ fn run(close: Close) {
 }
 
 /// The reported case: clients that hang up while their task waits. io_uring
-/// only: on this line's mio backend a reset only ends the read half, and a
-/// task that is not reading keeps running (and keeps its sleep) until it
-/// returns, so the connection is not torn down under it.
+/// only: on this line's mio backend a reset seen by a read only ends the
+/// read half, and a task that is not reading keeps running (and keeps its
+/// sleep) until it returns, so the connection is not torn down under it.
 #[cfg(has_io_uring)]
 #[test]
 fn sleeps_dropped_when_peers_reset_free_their_timer_slots() {
