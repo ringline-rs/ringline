@@ -95,6 +95,19 @@ pub enum OpTag {
     /// completed without POLLOUT (the peer has shut down its write half, so
     /// the poll reports `POLLRDHUP` at once). Payload = InFlightSendSlab index.
     SendMsgZcRetry = 32,
+    /// Timeout before resubmitting a `Send` or `TlsSend` whose POLLOUT poll
+    /// (`SendPollOut`) completed without POLLOUT. Payload = as `SendPollOut`.
+    SendRetry = 33,
+    /// Timeout before resubmitting a coalesced send whose POLLOUT poll
+    /// completed without POLLOUT. Payload = InFlightSendSlab index.
+    SendMsgCoalescedRetry = 34,
+    /// Timeout before resubmitting a recv-forward send whose POLLOUT poll
+    /// completed without POLLOUT. Payload = InFlightSendSlab index.
+    SendRecvBufsCoalescedRetry = 35,
+    /// Timeout before resubmitting a forward write whose POLLOUT poll on the
+    /// sink completed without POLLOUT. Payload = the connection generation
+    /// at submit time, as `ForwardWritePollOut`.
+    ForwardWriteRetry = 36,
 }
 
 impl OpTag {
@@ -133,6 +146,10 @@ impl OpTag {
             30 => Some(OpTag::ForwardWritePollOut),
             31 => Some(OpTag::SendMsgZcPollOut),
             32 => Some(OpTag::SendMsgZcRetry),
+            33 => Some(OpTag::SendRetry),
+            34 => Some(OpTag::SendMsgCoalescedRetry),
+            35 => Some(OpTag::SendRecvBufsCoalescedRetry),
+            36 => Some(OpTag::ForwardWriteRetry),
             _ => None,
         }
     }

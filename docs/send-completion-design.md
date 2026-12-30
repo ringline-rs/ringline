@@ -122,8 +122,24 @@ without `POLLOUT`, so resubmitting at once spins (in the measured run, 544
 polls while the peer paused 200 ms). A poll without `POLLOUT` therefore arms
 a timeout (`OpTag::SendMsgZcRetry`) before the resubmit: 1 ms, doubling to
 64 ms while polls keep reporting no room, reset when a send makes progress
-(`ConnSendState::zc_wait_backoff`). The same run took 7 polls. The cost is up
+(`ConnSendState::send_wait_backoff`). The same run took 7 polls. The cost is up
 to 64 ms of extra latency after a long pause by a half-closed reader. main
 (#603) answers the same problem with a multishot poll and a once-a-second
-backstop; that machinery is not on this line. The copy sends' `-EAGAIN`
-paths keep resubmitting at once.
+backstop; that machinery is not on this line.
+
+The copy sends' POLLOUT waits take the same delay (`delay_retry`, RINGLINE-187):
+`SendPollOut` (`Send`, `TlsSend`), `SendMsgCoalescedPollOut`,
+`SendRecvBufsCoalescedPollOut` and `ForwardWritePollOut`, with the timeouts
+`SendRetry`, `SendMsgCoalescedRetry`, `SendRecvBufsCoalescedRetry` and
+`ForwardWriteRetry`. A timeout carries its poll's payload and its completion
+goes back into the poll's handler, which checks that the slot or entry is
+still in use and still the connection's (generation), and that no Close has
+been submitted, before it resubmits; while it is armed the timeout is the
+send's only operation in the kernel. A connection's sends go out one at a
+time, so one counter per connection serves them; a forward write keeps its
+own (`ForwardWriteState::wait_backoff`), and a close cancels its timeout as
+it does its poll. Measured on Linux 7.2 in a 2 s pause by a half-closed peer
+(`tests/half_close_copy_send.rs`): the `sendmsg`-based sends (coalesced,
+recv-forward) got 15,386 and 13,469 `-EAGAIN` before, about 30 after; the
+`send`-based ones (one pool slot, TLS, a forward write to a socket) got none
+either way.
