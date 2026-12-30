@@ -113,7 +113,9 @@ entry, with its guards and the iovecs advanced past what was sent, and arms
 a one-shot `PollAdd(POLLOUT)` (`OpTag::SendMsgZcPollOut`); its CQE resubmits
 the entry, as the copy sends' `-EAGAIN` paths do. Notifications for parts
 already sent keep counting while it waits; the entry is final only once a
-resubmit completes it, or the wait fails or outlives its connection.
+resubmit completes it, or the wait fails or outlives its connection. A peer
+that reads slowly makes each resubmit a short send with its own notification,
+so an entry can have more than 255 outstanding (`pending_notifs` is a `u32`).
 
 On a half-closed peer that poll completes at once with `POLLRDHUP` and
 without `POLLOUT`, so resubmitting at once spins (in the measured run, 544

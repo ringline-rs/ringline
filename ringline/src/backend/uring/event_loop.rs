@@ -3092,7 +3092,8 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// Handle a POLLOUT CQE armed after a zero-copy send returned `-EAGAIN`.
     /// The entry has no operation in the kernel while it waits (only
     /// notifications for parts already sent), so every path here and in
-    /// `resume_zc_wait` either resubmits it or marks it final.
+    /// `handle_send_msg_zc_retry` resubmits it, arms the next wait, or marks
+    /// it final.
     ///
     /// After the peer has shut down its write half the poll completes at once
     /// with `POLLRDHUP` and without `POLLOUT`, and resubmitting at once would
@@ -3426,6 +3427,10 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         // Remove the async task (drops the future).
         self.executor.remove_connection(conn_index);
         self.driver.connections.release(conn_index);
+        // An outbound connection takes the slot without `reset_send_state`
+        // until its connect completes; a flag left set would make a close
+        // after `cancel()` of that connect return early.
+        self.driver.send_queues[conn_index as usize].close_submitted = false;
     }
 
     fn handle_tls_send(&mut self, ud: UserData, result: i32) {
@@ -6523,6 +6528,40 @@ mod tests {
             "the sender is woken"
         );
         assert!(open(&el));
+    }
+
+    /// `cancel()` of a connect in progress, on a slot an earlier connection
+    /// was closed on, releases the slot: the earlier connection's
+    /// `close_submitted` does not carry over to it.
+    #[test]
+    fn a_cancelled_connect_releases_a_reused_slot() {
+        fn reap(el: &mut AsyncEventLoop<NoopHandler>, conn_index: u32) -> bool {
+            for _ in 0..200 {
+                el.driver.ring.flush().expect("flush");
+                el.drain_completions();
+                if el.driver.connections.get(conn_index).is_none() {
+                    return true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            false
+        }
+        let mut el = make_test_loop();
+        let first = accept_connection(&mut el);
+        el.driver.close_connection(first);
+        assert!(reap(&mut el, first), "the first connection's Close landed");
+
+        let token = el
+            .driver
+            .make_ctx()
+            .connect("127.0.0.1:9".parse().unwrap())
+            .expect("connect");
+        assert_eq!(token.index, first, "the slot is reused");
+        el.driver.make_ctx().cancel(token).expect("cancel");
+        assert!(
+            reap(&mut el, token.index),
+            "the cancelled connect's slot leaked"
+        );
     }
 
     /// A send that fails leaves bytes missing from the stream, so every send

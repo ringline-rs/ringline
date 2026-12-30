@@ -59,13 +59,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   stopped, as copied sends already were. After a half-close the poll
   reports the peer's shutdown at once and not room, so the resubmit then
   waits 1 ms, doubling to 64 ms while that repeats, rather than spin; a
-  send that makes progress starts again at 1 ms.
+  send that makes progress starts again at 1 ms. A peer that half-closes and
+  then stops reading keeps its connection open, as one that stops reading
+  without a half-close does; `ConfigBuilder::tcp_user_timeout` bounds both.
+- io_uring: a zero-copy send counts more than 255 outstanding notifications.
+  Each partial send adds one, and the count was a `u8`: past 255 it wrapped,
+  and the `SendGuard`s could be dropped while the kernel was still sending
+  from their memory.
 - io_uring: closing a connection after `ConnCtx::cancel()` closes it.
   `cancel()` marks the receive side closed without starting a close, and the
   close took that mark for a close already under way and did nothing, so a
   connection whose task cancelled and then closed it, returned, or hit a send
   error stayed open, its slot and descriptor never released and its peer
-  never told.
+  never told. The same holds for `DriverCtx::cancel` of a connect in
+  progress.
 - io_uring: a zero-copy send that fails with `-ENOMEM` is sent with plain
   `sendmsg`s. From Linux 6.15 a `SendMsgZc` from unregistered memory is
   charged to `RLIMIT_MEMLOCK` while it is in flight, and fails with
