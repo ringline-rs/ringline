@@ -39,7 +39,13 @@ A run is rejected, and the script exits 1 after printing, when:
 These are the rules stated in the context description before the run. A
 round with a rejected or missing run is not used for any metric; the
 number of rounds used is printed. A NIC size with fewer than MIN_ROUNDS (6)
-usable rounds gets Indeterminate claims only.
+usable rounds gets Indeterminate claims only, and the 64 KiB prediction is
+printed NOT DECIDED.
+
+A NIC or preflight run whose WINDOW line lacks rstat=ok (the receiving
+guest's /proc/stat was not read) is not rejected: its round still counts
+for every other metric and is left out of rguest_ns_per_gb only. The run
+is listed as NO RSTAT and the script exits 1.
 
 The log must also be complete: 4 preflight runs, the control with
 `control_rounds` rounds and the NIC phase at 65536 and 32768 B with
@@ -52,8 +58,8 @@ floor. When it fails, the NIC result is printed but marked NOT
 INTERPRETABLE, and the script exits 2 (unless a run was rejected: 1).
 
 Usage: zc-nic-64k-confirm-report.py [--spec PATH] run.log
-Exit: 0 ok; 1 a run was rejected or off rate, the log is incomplete or has
-no runs; 2 control failed.
+Exit: 0 ok; 1 a run was rejected or off rate, a NIC or preflight run has
+no rstat=ok, the log is incomplete or has no runs; 2 control failed.
 """
 
 import os
@@ -276,6 +282,7 @@ def main():
 
     rejected = 0
     off_rate = 0
+    no_rstat = []
     groups = defaultdict(lambda: defaultdict(dict))  # (phase, size) -> round -> label
     print(f"target rate {float(params['rate']) / 1e9:.3f} GB/s, band "
           f"[{params['rate_lo']}, {params['rate_hi']}]; slab {params['slab']} (nic, preflight); "
@@ -297,6 +304,8 @@ def main():
                 groups[key][rnd]["bad"] = True
             continue
         m = metrics(run, params)
+        if h["phase"] in ("nic", "preflight") and "rguest_ns_per_gb" not in m:
+            no_rstat.append(f"{h['n']} {h['phase']} size={h['size']} round {rnd} {h['label']}")
         rate = f"{m['rate']:.4f}" if m["rate"] is not None else "-"
         print(f"{h['n']:>3} {h['phase']:>9} {h['size']:>6} {rnd:>3} {h['label']:>5} "
               f"{m['thr_gb_per_s']:>7.4f} {rate:>7} {m['proc_ns_per_gb']:>11.4g} "
@@ -389,14 +398,22 @@ def main():
     for size, met, med, pct, floor, n, c in claims:
         if size == 65536 and met == "proc_ns_per_gb" and med is not None:
             held = c.startswith("Significant, off better") and pct >= 10.0
+            if n < MIN_ROUNDS:
+                verdict = "NOT DECIDED"
+            else:
+                verdict = "HELD" if held else "NOT HELD"
             print(f"\nPrediction at 64 KiB (off >= 10% less process CPU/GB, beyond the floor): "
-                  f"{'HELD' if held else 'NOT HELD'} ({pct:+.1f}%, {c})")
+                  f"{verdict} ({pct:+.1f}%, {c})")
 
     if missing:
         print(f"log INCOMPLETE: {len(missing)} problem(s), listed at the top", file=sys.stderr)
     if rejected:
         print(f"{rejected} run(s) REJECTED ({off_rate} off rate)", file=sys.stderr)
-    if missing or rejected:
+    for r in no_rstat:
+        print(f"NO RSTAT: run {r} (left out of rguest_ns_per_gb only)")
+    if no_rstat:
+        print(f"{len(no_rstat)} NIC or preflight run(s) without rstat=ok", file=sys.stderr)
+    if missing or rejected or no_rstat:
         sys.exit(1)
     if not control_ok:
         sys.exit(2)

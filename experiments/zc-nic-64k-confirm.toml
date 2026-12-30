@@ -30,11 +30,15 @@
 #
 # Phases, all in the sender guest, warmup {warmup} s left out of the WINDOW:
 #   preflight: NIC, paced, one run per arm and size ({preflight_secs} s):
-#              65536 on, off; 32768 on, off. Gate (else PREFLIGHT FAILED and
-#              no further runs): every run rc=0 and its window rate within
-#              [{rate_lo}, {rate_hi}] x {rate}; `on` flagged all 8
-#              connections; `off` refused 0 sends and peak_held_guards
-#              <= {slab}/4.
+#              65536 on, off; 32768 on, off. Gate, per size: every run rc=0
+#              and its window rate within [{rate_lo}, {rate_hi}] x {rate};
+#              `on` flagged all 8 connections; `off` refused 0 sends and
+#              peak_held_guards <= {slab}/4. A size that fails prints
+#              PREFLIGHT FAILED size=N and its NIC rounds do not run; if no
+#              size passes, nothing further runs. The first submission
+#              (01a2c43e, slab 16384) failed at 32768 only (`off` refused
+#              21864, peak 8247 held guards, past half the slab), hence
+#              the slab of 65535, ringline's largest (u16).
 #   control:   loopback (local sink), 16384 B, unpaced, ringline's default
 #              slab (as RINGLINE-163's control), {control_rounds} rounds of
 #              4 positions. Known positive: `on` must be faster than `off`
@@ -82,7 +86,7 @@ secs           = "15"
 warmup         = "2"
 preflight_secs = "6"
 slot           = "66560"
-slab           = "16384"
+slab           = "65535"
 rate           = "1800000000"
 rate_lo        = "0.99"
 rate_hi        = "1.005"
@@ -256,8 +260,10 @@ B=/home/anvil/probe
       run $n preflight $size 1 $n $label {server_ip}:{port} {preflight_secs} {rate} {slab} $RSTAT
     done
   done
-  awk -v rate={rate} -v lo={rate_lo} -v hi={rate_hi} -v slab={slab} '
-  $1 == "RUNSUM" && / phase=preflight / {
+  pass_sizes=""
+  for size in 65536 32768; do
+  awk -v rate={rate} -v lo={rate_lo} -v hi={rate_hi} -v slab={slab} -v want=$size '
+  $1 == "RUNSUM" && / phase=preflight / && $0 ~ (" size=" want " ") {
     delete v
     for (i = 2; i <= NF; i++) { split($i, kv, "="); v[kv[1]] = kv[2] }
     ratio = (v["span_ms"] > 0) ? v["wbytes"] / (v["span_ms"] / 1000) / rate : 0
@@ -268,8 +274,12 @@ B=/home/anvil/probe
     if (v["label"] == "off" && (v["refused"] != 0 || v["gathered_sends"] + 0 != 0 || v["peak_held_guards"] * 4 > slab)) bad = 1
     runs++
   }
-  END { if (runs != 4) bad = 1; exit bad }' runsum.txt || { echo "PREFLIGHT FAILED"; kill $LSINK; exit 0; }
-  echo "PREFLIGHT PASSED"
+  END { if (runs != 2) bad = 1; exit bad }' runsum.txt \
+    && pass_sizes="$pass_sizes $size" \
+    || echo "PREFLIGHT FAILED size=$size"
+  done
+  [ -n "$pass_sizes" ] || { echo "PREFLIGHT FAILED"; kill $LSINK; exit 0; }
+  echo "PREFLIGHT PASSED sizes=$pass_sizes"
 
   # Loopback control: 16384 only, unpaced, default slab; known positive for `on`.
   for r in $(seq 1 {control_rounds}); do
@@ -280,8 +290,8 @@ B=/home/anvil/probe
       run $n control 16384 $r $p $label 127.0.0.1:{port} {secs} 0 0 -
     done
   done
-  # NIC rounds, paced, per size.
-  for size in 65536 32768; do
+  # NIC rounds, paced, per size that passed the preflight.
+  for size in $pass_sizes; do
     for r in $(seq 1 {rounds}); do
       if [ $((r % 2)) = 1 ]; then labels="on_a off off on_b"; else labels="off on_a on_b off"; fi
       p=0
