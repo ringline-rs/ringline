@@ -578,11 +578,16 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                     executor.currently_polling = None;
                     match result {
                         Ok(std::task::Poll::Ready(())) => {
-                            executor.standalone_slab.remove(task_idx);
+                            executor.standalone_slab.finish(task_idx);
                             driver.disown_forwarders(executor, raw_id);
                         }
                         Ok(std::task::Poll::Pending) => {
-                            executor.standalone_slab.park(task_idx, fut);
+                            if !executor.standalone_slab.park(task_idx, fut) {
+                                // It cancelled itself, and may have waited on
+                                // a connection since.
+                                driver.disown_forwarders(executor, raw_id);
+                                continue;
+                            }
                             // The task woke itself mid-poll (its slot read
                             // `Polling`, which the wake cannot transition) —
                             // re-queue now that it is parked.
@@ -598,7 +603,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                             // thread and tears down every other connection
                             // on it.
                             drop(fut);
-                            executor.standalone_slab.remove(task_idx);
+                            executor.standalone_slab.finish(task_idx);
                             driver.disown_forwarders(executor, raw_id);
                             eprintln!("ringline: standalone task panicked; dropped");
                         }

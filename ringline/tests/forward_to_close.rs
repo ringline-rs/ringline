@@ -23,10 +23,12 @@
 //!
 //! `RINGLINE_FIN_RUNS` sets the rounds of the slow-sink test (default 5).
 
+use std::cell::Cell;
 use std::future::Future;
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::{AsFd, AsRawFd, RawFd};
+use std::rc::Rc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::time::{Duration, Instant};
@@ -161,8 +163,10 @@ impl AsyncEventHandler for H {
                     source.close();
                 }
                 // Drop a `forward_to` in the poll that pushed its write, close
-                // the sink, and open another socket under its number.
-                3 => {
+                // the sink, and open another socket under its number. In mode 7
+                // a request that fails as it is submitted is ahead of it.
+                mode @ (3 | 7) => {
+                    let mut failing = None;
                     let s = small_sink(SINK.lock().unwrap().unwrap());
                     let number = s.as_raw_fd();
                     {
@@ -170,8 +174,11 @@ impl AsyncEventHandler for H {
                         let mut f = Box::pin(conn.forward_to(&k, 1 << 20));
                         let mut polls = 0;
                         std::future::poll_fn(|cx| {
-                            let _ = f.as_mut().poll(cx);
                             polls += 1;
+                            if polls == 2 && mode == 7 {
+                                failing = Some(ringline::fs::remove("a".repeat(5000)).unwrap());
+                            }
+                            let _ = f.as_mut().poll(cx);
                             // The second poll is the data's: it starts the write.
                             if polls == 2 {
                                 std::task::Poll::Ready(())
@@ -185,6 +192,9 @@ impl AsyncEventHandler for H {
                     let other = TcpStream::connect(PEER.lock().unwrap().unwrap()).unwrap();
                     if other.as_raw_fd() == number {
                         DONE.fetch_add(1, SeqCst);
+                    }
+                    if let Some(f) = failing {
+                        assert!(f.await.is_err());
                     }
                     ringline::sleep(ms(50)).await;
                 }
@@ -226,6 +236,25 @@ impl AsyncEventHandler for H {
                     .unwrap();
                     ringline::sleep(ms(5)).await;
                     h.abort();
+                    let _ = ringline::spawn(ringline::sleep(Duration::from_secs(60)));
+                }
+                // The same for a task that aborts itself, then waits.
+                8 => {
+                    let Some(u) = connect_peer().await else {
+                        return;
+                    };
+                    let own = Rc::new(Cell::new(None::<ringline::TaskId>));
+                    let id = own.clone();
+                    let task = ringline::spawn(async move {
+                        ringline::sleep(ms(1)).await;
+                        u.enable_recv_forward();
+                        id.get().unwrap().cancel();
+                        u.recv_ready().await;
+                        ringline::sleep(Duration::from_secs(60)).await;
+                    })
+                    .unwrap();
+                    own.set(Some(task));
+                    ringline::sleep(ms(20)).await;
                     let _ = ringline::spawn(ringline::sleep(Duration::from_secs(60)));
                 }
                 _ => {}
@@ -497,12 +526,23 @@ type Worker = std::thread::JoinHandle<Result<(), ringline::Error>>;
 /// the sink, not to a later file with the sink's descriptor number.
 #[test]
 fn forward_to_dropped_before_its_write_is_submitted_never_writes_to_a_reused_number() {
+    dropped_before_submitted(3);
+}
+
+/// The same with a request ahead of the write that fails as it is submitted:
+/// the kernel must still take the write behind it.
+#[test]
+fn forward_to_dropped_behind_a_failing_request_never_writes_to_a_reused_number() {
+    dropped_before_submitted(7);
+}
+
+fn dropped_before_submitted(mode: usize) {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let sinks = TcpListener::bind("127.0.0.1:0").unwrap();
     *SINK.lock().unwrap() = Some(sinks.local_addr().unwrap());
     let others = TcpListener::bind("127.0.0.1:0").unwrap();
     *PEER.lock().unwrap() = Some(others.local_addr().unwrap());
-    let (rt, handles, addr) = launch(3);
+    let (rt, handles, addr) = launch(mode);
     for _ in 0..10 {
         let mut c = TcpStream::connect(addr).unwrap();
         let _sink = accept(&sinks);
@@ -560,10 +600,20 @@ fn outbound_forwarder_whose_owners_id_is_reused_closes_at_the_fin() {
 /// spawned task has its id.
 #[test]
 fn outbound_forwarder_whose_owner_was_aborted_closes_at_the_fin() {
+    aborted_owner(6);
+}
+
+/// The same when the owner aborted itself.
+#[test]
+fn outbound_forwarder_whose_owner_aborted_itself_closes_at_the_fin() {
+    aborted_owner(8);
+}
+
+fn aborted_owner(mode: usize) {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let peer = TcpListener::bind("127.0.0.1:0").unwrap();
     *PEER.lock().unwrap() = Some(peer.local_addr().unwrap());
-    let (rt, handles, addr) = launch(6);
+    let (rt, handles, addr) = launch(mode);
     for _ in 0..4 {
         let mut c = TcpStream::connect(addr).unwrap();
         let mut u = accept(&peer);

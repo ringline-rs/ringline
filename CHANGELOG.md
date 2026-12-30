@@ -121,6 +121,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   reused for another file. The write is now submitted while the sink
   is still open, then cancelled and never resubmitted, and a later forward
   on the same connection no longer counts its bytes.
+- io_uring: a request that failed as it was submitted, such as an fs
+  operation on a path that is too long, left the requests queued behind it
+  for a later submission. The kernel now takes all of them.
+- A standalone task that called `TaskId::cancel` or `JoinHandle::abort` on
+  itself kept running until another task got its id, and a task it spawned in
+  the same poll could be dropped unrun. It now ends when that poll returns.
 - io_uring: `send_chain` and `send_chain_nowait` on a `ConnCtx` whose
   connection has closed return `NotConnected`. They did not check for it, so
   once another connection held the slot the chain was submitted on that
