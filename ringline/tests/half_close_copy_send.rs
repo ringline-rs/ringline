@@ -18,7 +18,7 @@
 
 use std::future::Future;
 use std::io::{ErrorKind, Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::{Shutdown, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -30,8 +30,6 @@ static SERIAL: Mutex<()> = Mutex::new(());
 /// More than the socket buffers on the way hold (about 4 MiB on loopback
 /// here), so the send waits for room during the pause.
 const BODY_LEN: usize = 8 * 1024 * 1024;
-/// `forward_to` and `forward_held` pass through more buffers.
-const FORWARD_LEN: usize = 32 * 1024 * 1024;
 const PAUSE: Duration = Duration::from_secs(2);
 /// At most this many `-EAGAIN` completions in the pause (the zero-copy send's
 /// backoff, 1 ms doubling to 64 ms, gives about 31 in 2 s).
@@ -333,9 +331,12 @@ fn forward_held_does_not_spin_on_a_half_closed_peer() {
 #[cfg(has_io_uring)]
 mod forward_to {
     use super::*;
-    use std::net::SocketAddr;
+    use std::net::{SocketAddr, TcpListener};
     use std::os::fd::AsFd;
     use std::sync::OnceLock;
+
+    /// A forward passes through more buffers than a send.
+    const FORWARD_LEN: usize = 32 * 1024 * 1024;
 
     static SINK: OnceLock<SocketAddr> = OnceLock::new();
 
