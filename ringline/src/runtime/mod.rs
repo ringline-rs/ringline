@@ -426,6 +426,17 @@ pub(crate) struct OrphanTimer {
 thread_local! {
     static ORPHAN_TIMERS: std::cell::RefCell<Vec<OrphanTimer>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// `ForwardToFuture`s dropped where the driver is not reachable, as
+    /// (`io::timer_pool_id`, connection, generation).
+    #[cfg(has_io_uring)]
+    static ORPHAN_FORWARDS: std::cell::RefCell<Vec<(usize, u32, u32)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Queue a dropped `ForwardToFuture` for [`release_orphans`].
+#[cfg(has_io_uring)]
+pub(crate) fn defer_forward_drop(owner: usize, conn_index: u32, generation: u32) {
+    let _ = ORPHAN_FORWARDS.try_with(|o| o.borrow_mut().push((owner, conn_index, generation)));
 }
 
 /// Queue `orphan` for [`release_orphans`], which the event loop calls at the
@@ -436,8 +447,9 @@ pub(crate) fn defer_timer_release(orphan: OrphanTimer) {
     let _ = ORPHAN_TIMERS.try_with(|orphans| orphans.borrow_mut().push(orphan));
 }
 
-/// Release the timer slots queued with [`defer_timer_release`]. Must not be
-/// called while `CURRENT_DRIVER` aliases `driver`/`executor`.
+/// Release the timer slots queued with [`defer_timer_release`], and stop the
+/// forwards queued with `defer_forward_drop`. Must not be called while
+/// `CURRENT_DRIVER` aliases `driver`/`executor`.
 pub(crate) fn release_orphans(driver: &mut crate::backend::Driver, executor: &mut Executor) {
     let orphans = ORPHAN_TIMERS.with(|orphans| {
         let mut orphans = orphans.borrow_mut();
@@ -449,6 +461,13 @@ pub(crate) fn release_orphans(driver: &mut crate::backend::Driver, executor: &mu
     });
     for o in orphans {
         io::release_timer_slot(driver, executor, o.owner, o.slot, o.generation);
+    }
+    #[cfg(has_io_uring)]
+    while let Some((owner, conn_index, generation)) = ORPHAN_FORWARDS.with(|o| o.borrow_mut().pop())
+    {
+        if owner == io::timer_pool_id(executor) {
+            io::drop_forward(driver, conn_index, generation);
+        }
     }
 }
 
@@ -689,6 +708,18 @@ impl Executor {
             return true;
         }
         false
+    }
+
+    /// Whether the task that owns `conn_index` (`owner_task`) still exists.
+    #[cfg(has_io_uring)]
+    pub(crate) fn has_owner(&self, conn_index: u32) -> bool {
+        self.owner_task[conn_index as usize].is_some_and(|id| {
+            if id & waker::STANDALONE_BIT != 0 {
+                self.standalone_slab.has_task(id & !waker::STANDALONE_BIT)
+            } else {
+                self.task_slab.has_task(id)
+            }
+        })
     }
 
     /// Wake a task that was waiting for recv data.

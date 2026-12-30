@@ -97,6 +97,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   once each time the socket had no room, thousands of times in a 2 s pause.
   A retry now waits 1 ms, doubling to 64 ms while there is no room, as a
   zero-copy send's does: about 30 in the same pause.
+- io_uring: a peer's FIN no longer drops received bytes that
+  `ConnCtx::forward_held` or a running `ConnCtx::forward_to` has yet to
+  forward. The FIN closed the connection at once, and the task saw a normal
+  end: an echo whose client sent its FIN right after its data came back
+  short in most runs. The close now waits until the last of those bytes has
+  been forwarded, the `forward_to` future is dropped, or the `on_accept`
+  task returns. Until then the connection keeps its slot and the receive
+  buffers, where the FIN used to free them, and does not notice a reset. On
+  a connection from `connect` the task is the one that last waited on it or
+  called `enable_recv_forward`; call `close()` if it stops calling
+  `forward_held` before that has sent everything and goes on to other work.
+  A FIN that arrives before `forward_to` is called, and a TLS peer's
+  `close_notify`, still close at once.
+- io_uring: a `ConnCtx::forward_to` started after the peer's FIN had closed
+  the connection could send another connection's bytes to its sink. When the
+  sink was slow, the close finished first and freed the buffer the write was
+  still reading. The buffer is now kept until the write has completed.
+- io_uring: a `ConnCtx::forward_to` future dropped before it resolved, for
+  example by a timeout, left its write running. The rest after a short write
+  or a full sink, or a whole write the worker had not yet submitted, then
+  went to the sink's descriptor number, which the caller may have closed and
+  reused for another file. The write is now submitted while the sink
+  is still open, then cancelled and never resubmitted, and a later forward
+  on the same connection no longer counts its bytes.
+- io_uring: a request that failed as it was submitted, such as an fs
+  operation on a path that is too long, left the requests queued behind it
+  for a later submission. The kernel now takes all of them.
+- A standalone task that called `TaskId::cancel` or `JoinHandle::abort` on
+  itself kept running until another task got its id, and a task it spawned in
+  the same poll could be dropped unrun. It now ends when that poll returns.
 - io_uring: `send_chain` and `send_chain_nowait` on a `ConnCtx` whose
   connection has closed return `NotConnected`. They did not check for it, so
   once another connection held the slot the chain was submitted on that
