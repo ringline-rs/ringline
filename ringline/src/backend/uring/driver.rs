@@ -1133,6 +1133,8 @@ impl Driver {
     }
 
     pub(crate) fn close_connection(&mut self, conn_index: u32) {
+        crate::stalldiag::ev(conn_index, "CLOSE_CONNECTION");
+        crate::stalldiag::closed(conn_index);
         if let Some(conn) = self.connections.get_mut(conn_index) {
             // Already closing — avoid a double Close SQE. `RecvMode::Closed`
             // alone does not mean that: `cancel()` sets it without starting

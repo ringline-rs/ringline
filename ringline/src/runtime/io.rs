@@ -1327,6 +1327,16 @@ impl ConnCtx {
     /// [`send_nowait`](Self::send_nowait). Nothing is sent on `Err`.
     pub fn forward_recv_buf(&self, data: &[u8]) -> io::Result<()> {
         with_state(|driver, _| {
+            #[cfg(has_io_uring)]
+            crate::stalldiag::ev(
+                self.conn_index,
+                &format!(
+                    "FWD len={} pend={:?} close_sub={}",
+                    data.len(),
+                    driver.pending_recv_bufs[self.conn_index as usize].map(|p| p.len),
+                    driver.send_queues[self.conn_index as usize].close_submitted
+                ),
+            );
             #[cfg_attr(not(has_io_uring), allow(unused_variables))]
             let conn_index = self.conn_index;
 
@@ -2318,6 +2328,15 @@ impl<F: FnMut(&[u8]) -> ParseResult + Unpin> Future for WithDataFuture<F> {
 
     fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<usize> {
         with_state(|driver, executor| {
+            #[cfg(has_io_uring)]
+            crate::stalldiag::ev(
+                self.conn_index,
+                &format!(
+                    "WITH_DATA_POLL pend={} acc_empty={}",
+                    driver.pending_recv_bufs[self.conn_index as usize].is_some(),
+                    driver.accumulators.is_empty(self.conn_index)
+                ),
+            );
             // Reject stale futures that survived a slot-reuse cycle. A
             // standalone task holding a `ConnCtx` whose underlying
             // connection has closed-then-been-reused would otherwise read

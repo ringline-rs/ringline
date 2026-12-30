@@ -512,8 +512,10 @@ impl RinglineBuilder {
     /// listener. Errors from the subsequent event-loop run can still surface
     /// through the returned worker handles after the listener is live.
     pub fn launch<A: AsyncEventHandler>(self) -> LaunchResult {
+        let sd_label = std::thread::current().name().unwrap_or("?").to_string();
+        let sd_tid = crate::stalldiag::gettid();
         self.launch_inner(
-            |worker_id,
+            move |worker_id,
              config,
              accept_rx,
              mut eventfd,
@@ -602,7 +604,10 @@ impl RinglineBuilder {
                 // errors rather than burying them in an unjoined worker.
                 let _ = startup_tx.send(Ok(()));
                 drop(startup_tx);
-                event_loop.run()?;
+                crate::stalldiag::register(&sd_label, sd_tid);
+                let r = event_loop.run();
+                crate::stalldiag::unregister();
+                r?;
                 Ok(())
             },
         )
