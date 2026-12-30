@@ -93,14 +93,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   once each time the socket had no room, thousands of times in a 2 s pause.
   A retry now waits 1 ms, doubling to 64 ms while there is no room, as a
   zero-copy send's does: about 30 in the same pause.
-- io_uring: `ConnCtx::forward_held` and `ConnCtx::forward_to` forward
-  everything the peer sent before its FIN. The FIN closed the connection at
-  once and dropped the received bytes not yet forwarded, and the task saw a
-  normal end: an echo whose client sent its FIN right after its data came
-  back short in most runs. The close now waits until the last of those bytes
-  has been forwarded, or the task returns. A task that does neither keeps
-  its connection slot and the receive buffers, where the FIN used to free
-  them. A reset or a failed send still closes at once.
+- io_uring: a peer's FIN no longer drops received bytes that
+  `ConnCtx::forward_held` or a running `ConnCtx::forward_to` has yet to
+  forward. The FIN closed the connection at once, and the task saw a normal
+  end: an echo whose client sent its FIN right after its data came back
+  short in most runs. The close now waits until the last of those bytes has
+  been forwarded, the `forward_to` future is dropped, or the `on_accept`
+  task returns. Until then the connection keeps its slot and the receive
+  buffers, where the FIN used to free them, and does not notice a reset. On
+  a connection from `connect`, call `close()` if you stop calling
+  `forward_held` before it has sent everything. A FIN that arrives before
+  `forward_to` is called, and a TLS peer's `close_notify`, still close at
+  once.
+- io_uring: a `ConnCtx::forward_to` started after the peer's FIN had closed
+  the connection could send another connection's bytes to its sink. When the
+  sink was slow, the close finished first and freed the buffer the write was
+  still reading. The buffer is now kept until the write has completed.
 - io_uring: `send_chain` and `send_chain_nowait` on a `ConnCtx` whose
   connection has closed return `NotConnected`. They did not check for it, so
   once another connection held the slot the chain was submitted on that

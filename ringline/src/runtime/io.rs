@@ -1095,13 +1095,24 @@ impl ConnCtx {
     /// deplete the shared ring and starve other connections.
     ///
     /// Resolves to `Ok(bytes_forwarded)`. `bytes_forwarded == len` on success; a
-    /// value `< len` means the peer closed (FIN) before `len` bytes arrived, and
-    /// every byte it sent before the FIN was forwarded. A FIN that arrives while
-    /// the forward still has received bytes to write does not close the
-    /// connection until the forward resolves; a reset or a sink error still ends
-    /// it at once. After the forward the delivery domain is reset to the
-    /// default, and any bytes received *past* `len` are preserved at the front of
-    /// the accumulator for the next `with_data`/`with_bytes` read.
+    /// value `< len` means the peer closed before `len` bytes arrived. After the
+    /// forward the delivery domain is reset to the default, and any bytes
+    /// received *past* `len` are preserved at the front of the accumulator for
+    /// the next `with_data`/`with_bytes` read.
+    ///
+    /// # When the peer closes
+    ///
+    /// On a plaintext connection, a FIN that arrives while the forward still
+    /// has received bytes to write does not close the connection until the
+    /// forward resolves or is dropped. Until then nothing more is received, so
+    /// a reset after the FIN is not noticed: put a timeout around a forward
+    /// whose sink can stall.
+    ///
+    /// The connection does close at once on a FIN that arrives before this
+    /// call, and on a TLS peer's `close_notify`. Received bytes that have not
+    /// been forwarded can then be lost, and the task ends with the connection.
+    /// The same holds for a second forward after one whose end closed the
+    /// connection.
     ///
     /// # Sink ownership
     ///
@@ -1172,6 +1183,10 @@ impl ConnCtx {
             forwarded: 0,
             sink_fd: sink.fd,
             is_file: sink.is_file,
+            _guard: ForwardToGuard {
+                conn_index: self.conn_index,
+                generation: self.generation,
+            },
             _sink: PhantomData,
         }
     }
@@ -1439,9 +1454,13 @@ impl ConnCtx {
     /// The peer's FIN does not drop what it sent before: the buffers held at
     /// the FIN stay for this call, and the connection stays open (receiving
     /// nothing more) until this call has taken the last of them, when it
-    /// closes once that forward completes, or until the task returns. A task
-    /// that does neither keeps its connection slot and the held buffers. A
-    /// reset or a failed send still closes at once and drops the hold.
+    /// closes once that forward completes, or until the connection's
+    /// `on_accept` task returns. A task that does neither keeps its connection
+    /// slot and the held buffers. A connection from [`connect`](crate::connect)
+    /// has no such task: call [`close`](Self::close) if you stop forwarding
+    /// before the hold is empty. A failed send closes at once and drops the
+    /// hold. So does a reset before the FIN; one after it is noticed only by
+    /// the next send.
     #[cfg(has_io_uring)]
     pub fn forward_held(&self) -> io::Result<SendFuture> {
         with_state(|driver, executor| {
@@ -3096,6 +3115,7 @@ pub struct ForwardToFuture<'a> {
     sink_fd: RawFd,
     /// File sink (`pwrite` at `forwarded` as the offset) vs. socket sink.
     is_file: bool,
+    _guard: ForwardToGuard,
     _sink: PhantomData<&'a SinkFd<'a>>,
 }
 
@@ -3120,6 +3140,31 @@ impl Future for ForwardToFuture<'_> {
             });
         }
         r
+    }
+}
+
+/// Starts the close of a peer's FIN that waited for a [`ForwardToFuture`]
+/// which is dropped before it resolves. Nothing else starts it on a connection
+/// from `connect`, whose slot would never be freed. A field rather than a
+/// `Drop` on the future, which would make its borrow of the sink stricter.
+#[cfg(has_io_uring)]
+struct ForwardToGuard {
+    conn_index: u32,
+    generation: u32,
+}
+
+#[cfg(has_io_uring)]
+impl Drop for ForwardToGuard {
+    fn drop(&mut self) {
+        let _ = try_with_state(|driver, _| {
+            let idx = self.conn_index as usize;
+            if driver.connections.generation(self.conn_index) == self.generation
+                && driver.recv_fin_deferred[idx]
+                && driver.forward_recv_active[idx]
+            {
+                driver.close_connection(self.conn_index);
+            }
+        });
     }
 }
 

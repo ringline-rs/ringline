@@ -2734,8 +2734,8 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
 
     /// Handle completion of a segmented-recv Mode A forward write
     /// (`OpTag::ForwardWrite`). The payload carries the connection generation at
-    /// submit, so a stale completion (slot closed/reused — `close_connection`
-    /// already released the backing) is ignored. On full completion the held bid
+    /// submit, so a stale completion (slot closed/reused) only releases a backing
+    /// `retire_forward_write` kept for it. On full completion the held bid
     /// is replenished exactly once and the `ForwardToFuture` is woken; a short
     /// write resubmits the remainder at the advanced offset; `-EAGAIN` (socket
     /// sink) arms POLLOUT.
@@ -2746,6 +2746,8 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             .as_ref()
             .is_some_and(|s| s.generation == submit_gen);
         if !live {
+            self.driver
+                .release_closed_forward_write(conn_index, submit_gen);
             return;
         }
 
@@ -2833,6 +2835,8 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             .as_ref()
             .is_some_and(|s| s.generation == submit_gen);
         if !live {
+            self.driver
+                .release_closed_forward_write(conn_index, submit_gen);
             return;
         }
         if result < 0 {
@@ -3491,6 +3495,8 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 self.driver.pending_replenish.push(bid);
             }
         }
+
+        self.driver.retire_forward_write(conn_index);
 
         let was_established = self
             .driver
