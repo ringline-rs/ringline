@@ -65,10 +65,11 @@ const SLOT: usize = 32768;
 const SLOTS: u16 = 8;
 
 /// One fill guard's length. A zero-copy send is charged whole to
-/// `RLIMIT_MEMLOCK`, so this stays under an 8 MiB limit; [`fill`] queues
+/// `RLIMIT_MEMLOCK` until its notification, so this stays under an 8 MiB
+/// limit (a later guard that finds the limit taken by earlier ones goes out
+/// as a plain send, which stalls all the same); [`fill`] queues
 /// guards until they add up to more than the kernel takes while the peer
-/// reads nothing ([`common::stalled_send_len`]). Sends on one connection are
-/// serial, so only the head guard is charged.
+/// reads nothing ([`common::stalled_send_len`]).
 #[cfg(any(has_io_uring, uring_engine_only))]
 const GUARD_LEN: usize = 4 << 20;
 

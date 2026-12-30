@@ -585,8 +585,9 @@ async fn budget_pass(conn: &mut Connection) -> BudgetSeen {
 }
 
 /// One fill guard's length. A zero-copy send is charged whole to
-/// `RLIMIT_MEMLOCK`, so this stays under an 8 MiB limit. Sends on one
-/// connection are serial, so only the head guard is charged.
+/// `RLIMIT_MEMLOCK` until its notification, so this stays under an 8 MiB
+/// limit; a later guard that finds the limit taken by earlier ones goes out
+/// as a plain send, which stalls all the same.
 const FILL_GUARD_LEN: usize = 4 << 20;
 
 /// Queue guard sends on `conn` that add up to more than the kernel takes
