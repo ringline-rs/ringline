@@ -1130,6 +1130,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- io_uring rings, on the io_uring driver and on the portable driver in a
+  `ringline_uring_backend` build, are set up with `IORING_SETUP_SUBMIT_ALL`.
+  Without it the kernel stopped a submit at a request that failed while it
+  was submitted, such as an `fs` operation on an empty path or one longer
+  than `PATH_MAX`, and the requests queued behind it (sends, receive arms,
+  close chains, file I/O) waited for the next enter, which the worker
+  counted as a refused submit (`ringline/ring/push_retries_pending`,
+  `op=push_retry_waits`), retried after the refused-push backoff. Each
+  such request still completes with its error; the requests behind it are
+  now submitted in the same enter (RINGLINE-196).
+
 - bench-server `--registered-region` now leaves the copied-report fallback
   on by default (`--zc-copied-fallback auto`), as the library does; it used
   to turn it off. Over loopback, where the kernel reports copying every
