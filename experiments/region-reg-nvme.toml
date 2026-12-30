@@ -1,0 +1,298 @@
+# RINGLINE-141 follow-up: does NVMe passthrough produce the slow startup mode?
+#
+# The sweep (experiments/region-reg-sweep.toml, 01a2b848-0a7d) was ready in
+# 59.1 s p50 at 50 GiB (9 runs, cold and warm) and never showed the slow mode.
+# Its guest had no NVMe passthrough (pci_roles). Each job here is a fresh guest
+# with it, so three jobs give three cold samples.
+#
+# Prediction (filed in the context before the run; shortened here): if
+# passthrough causes the slow mode, some cold runs are ready about 30 s later
+# (touch_ms or reg_ms ~30 s above the sweep's). Refuted for passthrough if
+# all three cold runs land at 58-60 s; the slow mode then lies outside what
+# the reproducer copies and is left open.
+#
+#   systemslab submit experiments/region-reg-nvme.toml --context <ctx>
+name = "ringline region registration with NVMe passthrough (RINGLINE-141)"
+
+[params]
+repo       = "https://github.com/ringline-rs/ringline"
+main_rev   = "8ca5f79a5cdadebcefdeac4d3c2572e8664f8348"
+pinned_rev = "12c2e21164bf76454d7aa7bb014b533c017a0d15"
+rounds     = "1"
+bench      = "region-reg-bench.rs"
+
+[[jobs]]
+name = "guest1"
+tags = ["z1.baremetal", "nvme:990pro-2tb"]
+
+# The reproducer source, staged on the context as {bench} (it is
+# experiments/region-reg-bench.rs on task/ringline-141).
+[[jobs.steps]]
+uses = "systemslab/download-artifact"
+[jobs.steps.with]
+name = "{bench}"
+path = "bench.rs"
+
+[[jobs.steps]]
+uses = "anvil-vm"
+[jobs.steps.with]
+shape = "z1.c"
+slots = 2
+exclusive = true
+image = "debian-13-7.1"
+pci_roles = ["990pro-2tb"]
+gpu = false
+boot_timeout = 600
+payload_timeout = 2400
+inputs = [{ src = "bench.rs", dest = "/home/anvil" }]
+artifacts = ["/home/anvil/sweep.log"]
+upload = true
+payload = '''
+set -uo pipefail
+cd /home/anvil
+exec > >(tee /home/anvil/sweep.log) 2>&1
+cat /etc/anvil-instance.json 2>/dev/null; echo
+uname -srm; nproc; rustc --version; grep -E "MemTotal|MemAvailable" /proc/meminfo
+cat /sys/kernel/mm/transparent_hugepage/enabled
+sudo -n true || { echo "NO SUDO"; exit 1; }
+ulimit -Sn 65536
+
+build() {  # $1 rev, $2 out name
+  rm -rf src && git clone -q {repo} src && git -C src fetch -q origin "$1" && git -C src checkout -q "$1" || return 1
+  git -C src log --oneline -1
+  cp /home/anvil/bench.rs src/ringline/examples/region_reg_bench.rs
+  (cd src && cargo build --locked --release -q -p ringline --example region_reg_bench) || return 1
+  cp src/target/release/examples/region_reg_bench /home/anvil/$2
+}
+[ -f /home/anvil/bench.rs ] || { echo "BENCH SOURCE MISSING"; exit 1; }
+sha256sum /home/anvil/bench.rs
+build {main_rev} bench-main || { echo "BUILD FAILED main"; exit 1; }
+rm -rf src
+sha256sum bench-main
+lsblk -d -o NAME,MODEL,SIZE; ls /dev/nvme* 2>&1 | head
+
+avail_kib() { awk '/MemAvailable/{print $2}' /proc/meminfo; }
+BASE=$(avail_kib)
+echo "MemAvailable at start ${BASE} KiB"
+
+run() {  # $1 bin, $2 mib, $3 workers, $4 fbs, $5 tag
+  # Wait for the previous run's memory to come back (ring teardown is
+  # asynchronous), up to 120 s, and record how long that took.
+  w0=$(date +%s%N)
+  for _ in $(seq 1 240); do
+    [ "$(avail_kib)" -ge $((BASE * 95 / 100)) ] && break; sleep 0.5
+  done
+  waited=$(( ($(date +%s%N) - w0) / 1000000 ))
+  need=$(( $2 * 1024 + 4 * 1024 * 1024 ))
+  if [ "$(avail_kib)" -lt "$need" ]; then
+    echo "SKIP tag=$5 mib=$2 avail=$(avail_kib)"; return
+  fi
+  a=$(date +%s%N)
+  out=$(sudo prlimit --memlock=unlimited -- env TOTAL_MIB=$2 WORKERS=$3 FBS=$4 LABEL=$5 ./$1 2>&1); rc=$?
+  b=$(date +%s%N)
+  echo "$out" | grep -E "^(RESULT|REGIONS)" | sed "s/^/$5 /"
+  echo "$out" | grep -v -E "^(RESULT|REGIONS)" | tail -5 | sed "s/^/$5 log: /"
+  echo "RUN tag=$5 bin=$1 mib=$2 workers=$3 fbs=$4 rc=$rc wall_ms=$(( (b - a) / 1000000 )) waited_ms=$waited avail_after_kib=$(avail_kib)"
+}
+
+# The cold run: the first touch of this fresh guest's memory;
+# then warm repeats in the same guest.
+run bench-main 51200 2 1 cold
+run bench-main 51200 2 1 warm1
+run bench-main 51200 2 0 warm1-f0
+run bench-main 51200 2 1 warm2
+echo "SWEEP DONE"
+exit 0
+'''
+
+[[jobs.steps]]
+type = "shell"
+command = '''
+grep -q "SWEEP DONE" sweep.log || { echo "sweep did not finish"; exit 1; }
+grep -c "^RUN .* rc=0" sweep.log
+! grep -q "BUILD FAILED\|NO SUDO" sweep.log
+'''
+
+[[jobs]]
+name = "guest2"
+tags = ["z1.baremetal", "nvme:990pro-2tb"]
+
+# The reproducer source, staged on the context as {bench} (it is
+# experiments/region-reg-bench.rs on task/ringline-141).
+[[jobs.steps]]
+uses = "systemslab/download-artifact"
+[jobs.steps.with]
+name = "{bench}"
+path = "bench.rs"
+
+[[jobs.steps]]
+uses = "anvil-vm"
+[jobs.steps.with]
+shape = "z1.c"
+slots = 2
+exclusive = true
+image = "debian-13-7.1"
+pci_roles = ["990pro-2tb"]
+gpu = false
+boot_timeout = 600
+payload_timeout = 2400
+inputs = [{ src = "bench.rs", dest = "/home/anvil" }]
+artifacts = ["/home/anvil/sweep.log"]
+upload = true
+payload = '''
+set -uo pipefail
+cd /home/anvil
+exec > >(tee /home/anvil/sweep.log) 2>&1
+cat /etc/anvil-instance.json 2>/dev/null; echo
+uname -srm; nproc; rustc --version; grep -E "MemTotal|MemAvailable" /proc/meminfo
+cat /sys/kernel/mm/transparent_hugepage/enabled
+sudo -n true || { echo "NO SUDO"; exit 1; }
+ulimit -Sn 65536
+
+build() {  # $1 rev, $2 out name
+  rm -rf src && git clone -q {repo} src && git -C src fetch -q origin "$1" && git -C src checkout -q "$1" || return 1
+  git -C src log --oneline -1
+  cp /home/anvil/bench.rs src/ringline/examples/region_reg_bench.rs
+  (cd src && cargo build --locked --release -q -p ringline --example region_reg_bench) || return 1
+  cp src/target/release/examples/region_reg_bench /home/anvil/$2
+}
+[ -f /home/anvil/bench.rs ] || { echo "BENCH SOURCE MISSING"; exit 1; }
+sha256sum /home/anvil/bench.rs
+build {main_rev} bench-main || { echo "BUILD FAILED main"; exit 1; }
+rm -rf src
+sha256sum bench-main
+lsblk -d -o NAME,MODEL,SIZE; ls /dev/nvme* 2>&1 | head
+
+avail_kib() { awk '/MemAvailable/{print $2}' /proc/meminfo; }
+BASE=$(avail_kib)
+echo "MemAvailable at start ${BASE} KiB"
+
+run() {  # $1 bin, $2 mib, $3 workers, $4 fbs, $5 tag
+  # Wait for the previous run's memory to come back (ring teardown is
+  # asynchronous), up to 120 s, and record how long that took.
+  w0=$(date +%s%N)
+  for _ in $(seq 1 240); do
+    [ "$(avail_kib)" -ge $((BASE * 95 / 100)) ] && break; sleep 0.5
+  done
+  waited=$(( ($(date +%s%N) - w0) / 1000000 ))
+  need=$(( $2 * 1024 + 4 * 1024 * 1024 ))
+  if [ "$(avail_kib)" -lt "$need" ]; then
+    echo "SKIP tag=$5 mib=$2 avail=$(avail_kib)"; return
+  fi
+  a=$(date +%s%N)
+  out=$(sudo prlimit --memlock=unlimited -- env TOTAL_MIB=$2 WORKERS=$3 FBS=$4 LABEL=$5 ./$1 2>&1); rc=$?
+  b=$(date +%s%N)
+  echo "$out" | grep -E "^(RESULT|REGIONS)" | sed "s/^/$5 /"
+  echo "$out" | grep -v -E "^(RESULT|REGIONS)" | tail -5 | sed "s/^/$5 log: /"
+  echo "RUN tag=$5 bin=$1 mib=$2 workers=$3 fbs=$4 rc=$rc wall_ms=$(( (b - a) / 1000000 )) waited_ms=$waited avail_after_kib=$(avail_kib)"
+}
+
+# The cold run: the first touch of this fresh guest's memory;
+# then warm repeats in the same guest.
+run bench-main 51200 2 1 cold
+run bench-main 51200 2 1 warm1
+run bench-main 51200 2 0 warm1-f0
+run bench-main 51200 2 1 warm2
+echo "SWEEP DONE"
+exit 0
+'''
+
+[[jobs.steps]]
+type = "shell"
+command = '''
+grep -q "SWEEP DONE" sweep.log || { echo "sweep did not finish"; exit 1; }
+grep -c "^RUN .* rc=0" sweep.log
+! grep -q "BUILD FAILED\|NO SUDO" sweep.log
+'''
+
+[[jobs]]
+name = "guest3"
+tags = ["z1.baremetal", "nvme:990pro-2tb"]
+
+# The reproducer source, staged on the context as {bench} (it is
+# experiments/region-reg-bench.rs on task/ringline-141).
+[[jobs.steps]]
+uses = "systemslab/download-artifact"
+[jobs.steps.with]
+name = "{bench}"
+path = "bench.rs"
+
+[[jobs.steps]]
+uses = "anvil-vm"
+[jobs.steps.with]
+shape = "z1.c"
+slots = 2
+exclusive = true
+image = "debian-13-7.1"
+pci_roles = ["990pro-2tb"]
+gpu = false
+boot_timeout = 600
+payload_timeout = 2400
+inputs = [{ src = "bench.rs", dest = "/home/anvil" }]
+artifacts = ["/home/anvil/sweep.log"]
+upload = true
+payload = '''
+set -uo pipefail
+cd /home/anvil
+exec > >(tee /home/anvil/sweep.log) 2>&1
+cat /etc/anvil-instance.json 2>/dev/null; echo
+uname -srm; nproc; rustc --version; grep -E "MemTotal|MemAvailable" /proc/meminfo
+cat /sys/kernel/mm/transparent_hugepage/enabled
+sudo -n true || { echo "NO SUDO"; exit 1; }
+ulimit -Sn 65536
+
+build() {  # $1 rev, $2 out name
+  rm -rf src && git clone -q {repo} src && git -C src fetch -q origin "$1" && git -C src checkout -q "$1" || return 1
+  git -C src log --oneline -1
+  cp /home/anvil/bench.rs src/ringline/examples/region_reg_bench.rs
+  (cd src && cargo build --locked --release -q -p ringline --example region_reg_bench) || return 1
+  cp src/target/release/examples/region_reg_bench /home/anvil/$2
+}
+[ -f /home/anvil/bench.rs ] || { echo "BENCH SOURCE MISSING"; exit 1; }
+sha256sum /home/anvil/bench.rs
+build {main_rev} bench-main || { echo "BUILD FAILED main"; exit 1; }
+rm -rf src
+sha256sum bench-main
+lsblk -d -o NAME,MODEL,SIZE; ls /dev/nvme* 2>&1 | head
+
+avail_kib() { awk '/MemAvailable/{print $2}' /proc/meminfo; }
+BASE=$(avail_kib)
+echo "MemAvailable at start ${BASE} KiB"
+
+run() {  # $1 bin, $2 mib, $3 workers, $4 fbs, $5 tag
+  # Wait for the previous run's memory to come back (ring teardown is
+  # asynchronous), up to 120 s, and record how long that took.
+  w0=$(date +%s%N)
+  for _ in $(seq 1 240); do
+    [ "$(avail_kib)" -ge $((BASE * 95 / 100)) ] && break; sleep 0.5
+  done
+  waited=$(( ($(date +%s%N) - w0) / 1000000 ))
+  need=$(( $2 * 1024 + 4 * 1024 * 1024 ))
+  if [ "$(avail_kib)" -lt "$need" ]; then
+    echo "SKIP tag=$5 mib=$2 avail=$(avail_kib)"; return
+  fi
+  a=$(date +%s%N)
+  out=$(sudo prlimit --memlock=unlimited -- env TOTAL_MIB=$2 WORKERS=$3 FBS=$4 LABEL=$5 ./$1 2>&1); rc=$?
+  b=$(date +%s%N)
+  echo "$out" | grep -E "^(RESULT|REGIONS)" | sed "s/^/$5 /"
+  echo "$out" | grep -v -E "^(RESULT|REGIONS)" | tail -5 | sed "s/^/$5 log: /"
+  echo "RUN tag=$5 bin=$1 mib=$2 workers=$3 fbs=$4 rc=$rc wall_ms=$(( (b - a) / 1000000 )) waited_ms=$waited avail_after_kib=$(avail_kib)"
+}
+
+# The cold run: the first touch of this fresh guest's memory;
+# then warm repeats in the same guest.
+run bench-main 51200 2 1 cold
+run bench-main 51200 2 1 warm1
+run bench-main 51200 2 0 warm1-f0
+run bench-main 51200 2 1 warm2
+echo "SWEEP DONE"
+exit 0
+'''
+
+[[jobs.steps]]
+type = "shell"
+command = '''
+grep -q "SWEEP DONE" sweep.log || { echo "sweep did not finish"; exit 1; }
+grep -c "^RUN .* rc=0" sweep.log
+! grep -q "BUILD FAILED\|NO SUDO" sweep.log
+'''
