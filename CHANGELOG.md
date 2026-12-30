@@ -75,6 +75,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   send that makes progress starts again at 1 ms. A peer that half-closes and
   then stops reading keeps its connection open, as one that stops reading
   without a half-close does; `ConfigBuilder::tcp_user_timeout` bounds both.
+- io_uring: a copied send larger than a send-pool slot, or a
+  `ConnCtx::forward_held`, no longer spins the worker while a peer that has
+  shut down its write half does not read. The runtime retried the send at
+  once each time the socket had no room, thousands of times in a 2 s pause.
+  A retry now waits 1 ms, doubling to 64 ms while there is no room, as a
+  zero-copy send's does: about 30 in the same pause.
 - io_uring: `send_chain` and `send_chain_nowait` on a `ConnCtx` whose
   connection has closed return `NotConnected`. They did not check for it, so
   once another connection held the slot the chain was submitted on that
