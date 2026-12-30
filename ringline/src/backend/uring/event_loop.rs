@@ -1367,6 +1367,22 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
 
                         // Wake recv waiter if data accumulated during handshake.
                         self.executor.wake_recv(conn_index);
+
+                        // The bytes that completed the handshake may also
+                        // have held the peer's close_notify, which this
+                        // result does not report. Close as `Closed` below
+                        // does: the task (new, or woken by its connect) is
+                        // polled before the Close is committed, and what it
+                        // sends there goes out first (#371).
+                        let peer_closed = self
+                            .driver
+                            .tls_table
+                            .as_mut()
+                            .and_then(|t| t.get_mut(conn_index))
+                            .is_some_and(|tc| tc.peer_sent_close_notify);
+                        if peer_closed {
+                            self.driver.close_connection(conn_index);
+                        }
                     }
                     crate::tls::TlsRecvResult::Ok => {
                         self.executor.wake_recv(conn_index);

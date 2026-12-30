@@ -265,6 +265,14 @@ pub(super) fn feed_tls_recv_buffered(
         ));
     }
 
+    // The bytes that completed the handshake may also hold the peer's
+    // close_notify, which `HandshakeJustCompleted` does not report: record
+    // it, as the unbuffered engine does, so the caller can end the receive
+    // side.
+    if state.peer_has_closed() {
+        tls_conn.peer_sent_close_notify = true;
+    }
+
     // Check if handshake just completed.
     if was_handshaking && !tls_conn.conn.is_handshaking() {
         tls_conn.handshake_complete = true;
@@ -273,7 +281,6 @@ pub(super) fn feed_tls_recv_buffered(
 
     // Check for clean close.
     if state.peer_has_closed() {
-        tls_conn.peer_sent_close_notify = true;
         return TlsRecvResult::Closed;
     }
 
