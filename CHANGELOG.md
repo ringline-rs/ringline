@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Security
+
+- `ringline-http` and `ringline-grpc` require `zstd` 0.13.4 or later (with
+  the `zstd` or `compression` feature) for RUSTSEC-2026-0391 (data from an
+  abandoned stream leaks into the next stream on a reused context). 0.13.4
+  requires `zstd-safe` 7.4.0, which is past RUSTSEC-2026-0395 to
+  RUSTSEC-2026-0406 (use-after-free, double free, heap buffer overflow,
+  out-of-bounds reads and uninitialized memory in `zstd-safe`). The two
+  crates also require `zstd-sys` 2.1.2 for RUSTSEC-2026-0410 (WebAssembly
+  targets): `zstd-safe` 7.4.0 accepts 2.0.17, so they depend on `zstd-sys`
+  directly to carry the floor to downstream resolvers. `zstd` 0.13.4,
+  `zstd-safe` 7.4.0 and `zstd-sys` 2.1.2 are licensed BSD-3-Clause; the
+  releases they replace were MIT or MIT/Apache-2.0. Backport of the floors
+  on main.
+- `Cargo.lock` moves past the yanked `pin-project-lite` 0.2.17 and
+  RUSTSEC-2026-0538 (`quinn-udp` 0.5.16), RUSTSEC-2026-0486 (`rustix`
+  1.1.6), RUSTSEC-2026-0649/-0650/-0659 (`serde_json` 1.0.157),
+  RUSTSEC-2026-0386 (`tokio` 1.53.3) and RUSTSEC-2026-0592 (`url` 2.5.9).
+  No published crate's requirement changes for these: the advised crates
+  reach the published crates only through dev-dependencies or the
+  unpublished benchmark crates, and `pin-project-lite` 0.2.17 is yanked
+  rather than advised, which resolvers already skip, so `ringline` keeps
+  its `"0.2"` requirement, as on main.
+
 ### Fixed
 
 - `ringline-memcache`: a client built with `with_metrics()` and no
