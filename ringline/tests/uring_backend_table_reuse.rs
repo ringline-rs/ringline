@@ -9,10 +9,10 @@
 //! and the table entry is free once that `Close` completes. Until then a
 //! connect can be refused with `EMFILE` (the "File table" section of
 //! `ringline::connect`'s docs), so the test waits for the condition it needs,
-//! with a deadline, rather than for a fixed time: a 1 ms sleep was not
+//! with a bound, rather than for a fixed time: a 1 ms sleep was not
 //! enough on a loaded host, where 88 of the 128 entries were still held when
 //! it ended (RINGLINE-173). The table's entries are read from the ring's
-//! `/proc/self/fdinfo`, which lists each file the table holds.
+//! `/proc/self/fdinfo`.
 //!
 //! In its own test binary: it lowers the soft `RLIMIT_NOFILE`.
 #![cfg(uring_engine_only)]
@@ -33,8 +33,9 @@ const MAX_CONNECTIONS: usize = 128;
 /// Below what launch requires, so launch raises it.
 const SOFT: u64 = 100;
 
-/// How long the dropped connections' `Close`s may take.
-const CLOSE_DEADLINE: Duration = Duration::from_secs(10);
+/// How many 1 ms sleeps the dropped connections' `Close`s may take. The worker
+/// handles completions in each, so host load does not use them up.
+const MAX_CLOSE_WAITS: u32 = 100;
 
 static ADDR: Mutex<Option<SocketAddr>> = Mutex::new(None);
 static DONE: AtomicBool = AtomicBool::new(false);
@@ -67,24 +68,34 @@ impl AsyncEventHandler for Reconnector {
             // Let the worker wait with every connection idle, so each has a
             // receive-side operation in the ring that its `Close` must end.
             ringline::sleep(Duration::from_millis(50)).await;
+            let listed = table_files();
+            if listed != MAX_CONNECTIONS {
+                *OUTCOME.lock().unwrap() = Some(Err(format!(
+                    "fdinfo lists {listed} files with {MAX_CONNECTIONS} connections open"
+                )));
+                DONE.store(true, Ordering::SeqCst);
+                let _ = ringline::request_shutdown();
+                return;
+            }
             drop(conns);
             // Wait until every dropped connection's `Close` has removed its
             // socket from the table.
-            let deadline = Instant::now() + CLOSE_DEADLINE;
+            let mut waits = 0;
             loop {
-                let held = table_sockets();
+                let held = table_files();
                 if held == 0 {
                     break;
                 }
-                if Instant::now() >= deadline {
+                if waits == MAX_CLOSE_WAITS {
                     *OUTCOME.lock().unwrap() = Some(Err(format!(
-                        "the table still holds {held} sockets {CLOSE_DEADLINE:?} after the drop"
+                        "the table still holds {held} files {waits} waits after the drop"
                     )));
                     DONE.store(true, Ordering::SeqCst);
                     let _ = ringline::request_shutdown();
                     return;
                 }
                 ringline::sleep(Duration::from_millis(1)).await;
+                waits += 1;
             }
             // Every connect is submitted in this one poll.
             let results = futures_util::future::join_all(
@@ -108,13 +119,13 @@ impl AsyncEventHandler for Reconnector {
     }
 }
 
-/// The sockets in the fixed file tables of this process's rings, read from
-/// each ring's `/proc/self/fdinfo`: its `UserFiles:` line gives the table's
-/// size and is followed by a line for each file the table holds, up to the
-/// `UserBufs:` line. On Linux 7.2 the listing named every socket the table
-/// held: 88 in the runs whose 8 last connects were refused from a 208-entry
-/// table, and none in the runs that passed (RINGLINE-173).
-fn table_sockets() -> usize {
+/// The files in the fixed file tables of this process's rings, read from
+/// each ring's `/proc/self/fdinfo`: the lines between `UserFiles:` and
+/// `UserBufs:`. Linux 6.17 and 7.2 print a line for each entry that holds a
+/// file; 6.8 and 6.12 print one for every entry, `<none>` for a free one.
+/// The listing is missing while another thread is changing the ring's table,
+/// so the worker's own task reads it.
+fn table_files() -> usize {
     let mut held = 0;
     let mut rings = 0;
     for entry in std::fs::read_dir("/proc/self/fd").expect("read /proc/self/fd") {
@@ -138,7 +149,7 @@ fn table_sockets() -> usize {
         rings += 1;
         held += lines
             .take_while(|l| !l.starts_with("UserBufs:"))
-            .filter(|l| l.contains("socket:"))
+            .filter(|l| !l.ends_with("<none>"))
             .count();
     }
     assert!(rings > 0, "no io_uring descriptor in /proc/self/fd");
