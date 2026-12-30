@@ -6,6 +6,7 @@
 //! glue (event ordering, drain logic, close paths) without needing a
 //! kernel socket or an async runtime.
 
+use std::cell::Cell;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -16,6 +17,61 @@ use ringline_quic::{QuicConfig, QuicConnId, QuicEndpoint, QuicEvent};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 
 // ── Common helpers ─────────────────────────────────────────────────────
+
+thread_local! {
+    /// The time this test has handed to its endpoints. One per thread; with
+    /// `--test-threads=1` a jump can carry into the next test.
+    static TEST_NOW: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+/// The time to hand to the endpoints: the real clock, except that a helper
+/// that has jumped ahead to a timer deadline (see [`advance_to_next_timer`])
+/// keeps the test at that later time. Never behind the real clock or an
+/// earlier value. Some `QuicEndpoint` methods on this release line read
+/// `Instant::now()` themselves (`stream_recv` when it sends a window update,
+/// `stream_finish`). After a jump those reads are earlier than the test's
+/// time, by at most the time jumped; quinn-proto tolerates that.
+fn test_now() -> Instant {
+    TEST_NOW.with(|t| {
+        let now = t
+            .get()
+            .map_or_else(Instant::now, |prev| prev.max(Instant::now()));
+        t.set(Some(now));
+        now
+    })
+}
+
+/// Longest jump [`advance_to_next_timer`] makes. Pacing and delayed-ACK
+/// timers, the ones a stalled in-memory transfer waits on, are due within
+/// milliseconds; a next deadline further out than this is the idle timeout
+/// (or a loss timer, which nothing waits on with no packet loss), so the
+/// endpoints have gone quiet.
+const MAX_TIMER_JUMP: Duration = Duration::from_secs(1);
+
+/// When nothing is moving, jump the test's clock to the earliest timer
+/// deadline of either endpoint, so a pacing or delayed-ACK timer fires
+/// without the test sleeping or burning rounds until the real clock gets
+/// there. Leaves the clock alone if either endpoint has packets queued.
+/// Returns `false`, without moving the clock, if no timer is due within
+/// [`MAX_TIMER_JUMP`].
+fn advance_to_next_timer(a: &mut QuicEndpoint, b: &mut QuicEndpoint) -> bool {
+    // Packets are waiting to be ferried: the next round moves them, so the
+    // clock must not pass them.
+    if a.send_queue_len() > 0 || b.send_queue_len() > 0 {
+        return true;
+    }
+    let next = match (a.next_timer_deadline(), b.next_timer_deadline()) {
+        (Some(x), Some(y)) => x.min(y),
+        (Some(x), None) | (None, Some(x)) => x,
+        (None, None) => return false,
+    };
+    let now = test_now();
+    if next > now + MAX_TIMER_JUMP {
+        return false;
+    }
+    TEST_NOW.with(|t| t.set(Some(now.max(next))));
+    true
+}
 
 fn self_signed() -> (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>) {
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
@@ -47,9 +103,16 @@ fn client_config(certs: &[CertificateDer<'static>]) -> QuicConfig {
 
 /// Drive both endpoints to a stable state by ferrying any pending packets
 /// across, draining timers, and emitting events. Loops until one full
-/// pass produces no movement, or until `cap` iterations have run.
-fn drain(client: &mut QuicEndpoint, server: &mut QuicEndpoint, ca: SocketAddr, sa: SocketAddr) {
-    let now = Instant::now();
+/// pass produces no movement, or until `cap` iterations have run. Returns
+/// whether any packet moved.
+fn drain(
+    client: &mut QuicEndpoint,
+    server: &mut QuicEndpoint,
+    ca: SocketAddr,
+    sa: SocketAddr,
+) -> bool {
+    let now = test_now();
+    let mut any = false;
     for _ in 0..64 {
         let mut moved = false;
         while let Some(pkt) = client.poll_send() {
@@ -69,7 +132,9 @@ fn drain(client: &mut QuicEndpoint, server: &mut QuicEndpoint, ca: SocketAddr, s
         if !moved {
             break;
         }
+        any = true;
     }
+    any
 }
 
 /// Drive both endpoints until either `pred` reports done or we run out of
@@ -101,7 +166,7 @@ fn handshake(
     sa: SocketAddr,
 ) -> (QuicConnId, QuicConnId) {
     let client_conn = client
-        .connect(Instant::now(), sa, "localhost")
+        .connect(test_now(), sa, "localhost")
         .expect("connect");
 
     let mut server_conn = None;
@@ -149,7 +214,7 @@ fn make_pair() -> (
 }
 
 /// Read every byte the peer is willing to send on `stream`, ferrying
-/// packets back and forth until the FIN arrives or `cap` rounds elapse.
+/// packets back and forth until the FIN arrives or the endpoints go quiet.
 /// Returns the accumulated bytes plus whether FIN was observed.
 fn read_until_fin(
     rx_endpoint: &mut QuicEndpoint,
@@ -163,23 +228,10 @@ fn read_until_fin(
     let mut acc = Vec::with_capacity(expected_len);
     let mut buf = vec![0u8; 16 * 1024];
     let mut fin = false;
-    // Loop on *progress*, not on a fixed round count. The transport here is
-    // an in-memory function call, but `drain` reads `Instant::now()` and
-    // drives QUIC's timers from it, so wall-clock time leaks into an
-    // otherwise deterministic simulation: under parallel-suite load enough
-    // real time can pass between rounds to fire loss-detection or PTO
-    // timers, and the retransmission that follows costs rounds. A fixed
-    // budget of 64 then runs out before the FIN arrives and the test fails
-    // with "server should observe FIN" (ringline-rs/ringline#386).
-    //
-    // `stall_budget` is what bounds the loop now: rounds are cheap, and a
-    // round that moves nothing and reads nothing means the endpoints have
-    // genuinely gone quiet, which is the only condition under which giving
-    // up is correct.
-    let mut stall_budget = 64usize;
-    let mut rounds = 0usize;
-    while stall_budget > 0 && rounds < 10_000 {
-        rounds += 1;
+    // Loop on progress. quinn-proto paces sends and delays ACKs on timers, so
+    // when nothing moves, jump the clock to the next timer. Give up when no
+    // timer is due within `MAX_TIMER_JUMP`: the endpoints have gone quiet.
+    for _ in 0..10_000 {
         let before = acc.len();
         // Process outstanding events from the rx side first so any
         // synthesised StreamReadable lands.
@@ -205,14 +257,10 @@ fn read_until_fin(
             break;
         }
         // Need more data — let the wire deliver it.
-        rx_endpoint.flush(Instant::now());
-        drain(tx_endpoint, rx_endpoint, tx_addr, rx_addr);
-        if acc.len() > before {
-            // Still arriving: this round earned its keep, so restore the
-            // budget rather than counting down toward an arbitrary cap.
-            stall_budget = 64;
-        } else {
-            stall_budget -= 1;
+        rx_endpoint.flush(test_now());
+        let moved = drain(tx_endpoint, rx_endpoint, tx_addr, rx_addr);
+        if !moved && acc.len() == before && !advance_to_next_timer(tx_endpoint, rx_endpoint) {
+            break;
         }
     }
     (acc, fin)
@@ -230,7 +278,7 @@ fn handshake_then_echo_one_message() {
     let stream = client.open_bi(cc).unwrap().unwrap();
     let n = client.stream_send(cc, stream, b"ping").unwrap();
     assert_eq!(n, 4);
-    client.flush(Instant::now());
+    client.flush(test_now());
 
     drain(&mut client, &mut server, ca, sa);
 
@@ -253,7 +301,7 @@ fn handshake_then_echo_one_message() {
     // Echo back.
     server.stream_send(sc, server_stream, b"pong").unwrap();
     server.stream_finish(sc, server_stream).unwrap();
-    server.flush(Instant::now());
+    server.flush(test_now());
     drain(&mut client, &mut server, ca, sa);
 
     let (resp, fin) = read_until_fin(&mut client, &mut server, ca, sa, cc, stream, 4);
@@ -272,7 +320,7 @@ fn unidirectional_stream_round_trip() {
         .expect("stream limit");
     client.stream_send(cc, stream, b"unidi").unwrap();
     client.stream_finish(cc, stream).unwrap();
-    client.flush(Instant::now());
+    client.flush(test_now());
     drain(&mut client, &mut server, ca, sa);
 
     let mut server_stream = None;
@@ -313,7 +361,7 @@ fn close_connection_delivers_event_to_peer() {
     let (cc, sc) = handshake(&mut client, &mut server, ca, sa);
 
     server.close_connection(sc, 0x42, b"bye");
-    server.flush(Instant::now());
+    server.flush(test_now());
 
     let mut client_close = None;
     drain_until(
@@ -364,7 +412,7 @@ fn stream_send_chunks_writes_all_bytes() {
     let n = client.stream_send_chunks(cc, stream, &mut chunks).unwrap();
     assert_eq!(n, total);
     client.stream_finish(cc, stream).unwrap();
-    client.flush(Instant::now());
+    client.flush(test_now());
 
     drain(&mut client, &mut server, ca, sa);
     let mut server_stream = None;
@@ -396,7 +444,7 @@ fn many_concurrent_bidi_streams_round_trip() {
         client.stream_finish(cc, stream).unwrap();
         client_streams.push((stream, payload));
     }
-    client.flush(Instant::now());
+    client.flush(test_now());
     drain(&mut client, &mut server, ca, sa);
 
     // Server-side: collect all opened streams, read them, echo back.
@@ -420,7 +468,7 @@ fn many_concurrent_bidi_streams_round_trip() {
         server.stream_send(sc, *s, &data).unwrap();
         server.stream_finish(sc, *s).unwrap();
     }
-    server.flush(Instant::now());
+    server.flush(test_now());
     drain(&mut client, &mut server, ca, sa);
 
     for (stream, expected) in &client_streams {
@@ -439,7 +487,7 @@ fn closed_connection_id_returns_invalid() {
     let (cc, sc) = handshake(&mut client, &mut server, ca, sa);
 
     server.close_connection(sc, 0, b"goodbye");
-    server.flush(Instant::now());
+    server.flush(test_now());
 
     // Drive until the client connection is purged from its slab.
     let mut purged = false;
@@ -468,11 +516,7 @@ fn client_endpoint_without_client_config_cannot_connect() {
     // Server-only config (no client_config set).
     let server_only = server_config(certs, key);
     let mut endpoint = QuicEndpoint::new(server_only, "127.0.0.1:60001".parse().unwrap());
-    let res = endpoint.connect(
-        Instant::now(),
-        "127.0.0.1:60002".parse().unwrap(),
-        "localhost",
-    );
+    let res = endpoint.connect(test_now(), "127.0.0.1:60002".parse().unwrap(), "localhost");
     assert!(
         res.is_err(),
         "connect on server-only endpoint must error, got {:?}",
@@ -498,16 +542,12 @@ fn server_drops_incoming_when_no_server_config() {
     // initiate a handshake.
     let (certs, _key) = self_signed();
     let mut client = QuicEndpoint::new(client_config(&certs), "127.0.0.1:60101".parse().unwrap());
-    let _ = client.connect(
-        Instant::now(),
-        "127.0.0.1:60100".parse().unwrap(),
-        "localhost",
-    );
+    let _ = client.connect(test_now(), "127.0.0.1:60100".parse().unwrap(), "localhost");
 
     // Ferry the initial Initial packet to the server. Server has no
     // server_config so accept() fails — should not crash, should not yield
     // a NewConnection event.
-    let now = Instant::now();
+    let now = test_now();
     while let Some(pkt) = client.poll_send() {
         for dgram in pkt.datagrams() {
             server.handle_datagram(now, dgram, "127.0.0.1:60101".parse().unwrap());
@@ -563,7 +603,7 @@ fn idle_timeout_closes_connection() {
     // Don't ferry any packets for > idle timeout. Drive only timers.
     std::thread::sleep(Duration::from_millis(350));
     for _ in 0..16 {
-        let now = Instant::now();
+        let now = test_now();
         client.drive_timers(now);
         server.drive_timers(now);
         std::thread::sleep(Duration::from_millis(20));
@@ -599,18 +639,21 @@ fn large_payload_round_trip_via_endpoint_api() {
 
     // Push in chunks, ferrying packets between writes so flow control opens.
     let mut written = 0;
-    for _ in 0..1024 {
+    for _ in 0..10_000 {
         let n = client.stream_send(cc, stream, &payload[written..]).unwrap();
         written += n;
-        client.flush(Instant::now());
-        drain(&mut client, &mut server, ca, sa);
+        client.flush(test_now());
+        let moved = drain(&mut client, &mut server, ca, sa);
         if written >= payload.len() {
+            break;
+        }
+        if n == 0 && !moved && !advance_to_next_timer(&mut client, &mut server) {
             break;
         }
     }
     assert_eq!(written, payload.len(), "should have pushed full payload");
     client.stream_finish(cc, stream).unwrap();
-    client.flush(Instant::now());
+    client.flush(test_now());
     drain(&mut client, &mut server, ca, sa);
 
     let mut server_stream = None;
@@ -634,7 +677,7 @@ fn handshake_with_wrong_server_name_fails() {
     // Use a completely wrong server name. quinn will fail TLS server name
     // verification and the connection will close during handshake.
     let cc_id = client
-        .connect(Instant::now(), sa, "not-the-cert.example")
+        .connect(test_now(), sa, "not-the-cert.example")
         .expect("connect");
 
     let mut closed = false;
@@ -672,7 +715,7 @@ fn flush_emits_packets_buffered_during_write() {
     // Without flush, poll_send may be empty even though we have data to
     // send. After flush(), at least one packet should be ready.
     let pre = client.send_queue_len();
-    client.flush(Instant::now());
+    client.flush(test_now());
     let post = client.send_queue_len();
     assert!(
         post > pre,
@@ -708,7 +751,7 @@ fn peer_stop_sending_surfaces_streamstopped_event() {
     // Client opens a bidi stream and pushes one chunk.
     let stream = client.open_bi(cc).unwrap().unwrap();
     client.stream_send(cc, stream, b"hello").unwrap();
-    client.flush(Instant::now());
+    client.flush(test_now());
     drain(&mut client, &mut server, ca, sa);
 
     // Server learns about the stream.
@@ -724,7 +767,7 @@ fn peer_stop_sending_surfaces_streamstopped_event() {
     server
         .stop_sending(sc, s, quinn_proto::VarInt::from_u32(0x99))
         .unwrap();
-    server.flush(Instant::now());
+    server.flush(test_now());
     drain(&mut client, &mut server, ca, sa);
 
     // Client should now see StreamStopped on `stream`.
@@ -754,7 +797,7 @@ fn reset_stream_surfaces_read_error_to_peer() {
 
     let stream = client.open_bi(cc).unwrap().unwrap();
     client.stream_send(cc, stream, b"about-to-reset").unwrap();
-    client.flush(Instant::now());
+    client.flush(test_now());
     drain(&mut client, &mut server, ca, sa);
 
     // Server learns about the stream and reads the data.
@@ -772,7 +815,7 @@ fn reset_stream_surfaces_read_error_to_peer() {
     client
         .reset_stream(cc, stream, quinn_proto::VarInt::from_u32(0x42))
         .unwrap();
-    client.flush(Instant::now());
+    client.flush(test_now());
     drain(&mut client, &mut server, ca, sa);
 
     // Server's next stream_recv on this stream must return an error
@@ -814,7 +857,7 @@ fn send_queue_capacity_caps_queued_packets() {
     let stream = client.open_bi(cc).unwrap().unwrap();
     let payload = vec![0u8; 16 * 1024];
     let _ = client.stream_send(cc, stream, &payload);
-    client.flush(Instant::now());
+    client.flush(test_now());
 
     let qlen = client.send_queue_len();
     assert!(
@@ -877,7 +920,7 @@ fn streams_available_fires_when_peer_raises_limit() {
         client.open_bi(cc).unwrap().is_none(),
         "expected to hit the stream limit at 2 concurrent bidi streams"
     );
-    client.flush(Instant::now());
+    client.flush(test_now());
     drain(&mut client, &mut server, ca, sa);
 
     // Server: read both streams to FIN, then finish their send side.
@@ -907,7 +950,7 @@ fn streams_available_fires_when_peer_raises_limit() {
         }
         let _ = server.stream_finish(sc, *s);
     }
-    server.flush(Instant::now());
+    server.flush(test_now());
 
     // Drive enough rounds for the FINs to ACK and the server to issue
     // MAX_STREAMS.
@@ -1119,7 +1162,7 @@ fn read_full(
         if fin {
             break;
         }
-        rx.flush(Instant::now());
+        rx.flush(test_now());
         drain(tx, rx, tx_addr, rx_addr);
     }
     (acc, fin)
@@ -1159,7 +1202,7 @@ fn zero_rtt_round_trip() {
     let s1 = client.open_bi(cc1).unwrap().expect("open_bi");
     client.stream_send(cc1, s1, b"warmup-payload").unwrap();
     client.stream_finish(cc1, s1).unwrap();
-    client.flush(Instant::now());
+    client.flush(test_now());
     drain(&mut client, &mut server, ca, sa);
 
     // Server reads the warmup stream + finishes its side.
@@ -1174,7 +1217,7 @@ fn zero_rtt_round_trip() {
     assert_eq!(&warmup_data, b"warmup-payload");
     server.stream_send(sc1, s_srv, b"ack").unwrap();
     server.stream_finish(sc1, s_srv).unwrap();
-    server.flush(Instant::now());
+    server.flush(test_now());
     drain(&mut client, &mut server, ca, sa);
 
     // Client drains the response so quinn sees "1-RTT in use" and the
@@ -1202,7 +1245,7 @@ fn zero_rtt_round_trip() {
 
     // ── Connection 2: 0-RTT ─────────────────────────────────────────
     let cc2 = client
-        .connect(Instant::now(), sa, "localhost")
+        .connect(test_now(), sa, "localhost")
         .expect("connect-0rtt");
     assert!(
         client.has_0rtt(cc2),
@@ -1213,7 +1256,7 @@ fn zero_rtt_round_trip() {
     let s2 = client.open_uni(cc2).unwrap().expect("open_uni");
     client.stream_send(cc2, s2, b"zero-rtt-hello").unwrap();
     client.stream_finish(cc2, s2).unwrap();
-    client.flush(Instant::now());
+    client.flush(test_now());
 
     // Drive packets. The 0-RTT data should arrive at the server inside
     // (or alongside) the handshake exchange.
@@ -1320,7 +1363,7 @@ fn zero_rtt_rejected_event_fires_when_server_cannot_decrypt_ticket() {
         let s1 = client.open_bi(cc1).unwrap().unwrap();
         client.stream_send(cc1, s1, b"warmup").unwrap();
         client.stream_finish(cc1, s1).unwrap();
-        client.flush(Instant::now());
+        client.flush(test_now());
         drain(&mut client, &mut server_a, ca, sa);
 
         let mut srv_stream = None;
@@ -1333,7 +1376,7 @@ fn zero_rtt_rejected_event_fires_when_server_cannot_decrypt_ticket() {
         let _ = read_full(&mut server_a, &mut client, sa, ca, sc1, s_srv);
         server_a.stream_send(sc1, s_srv, b"ack").unwrap();
         server_a.stream_finish(sc1, s_srv).unwrap();
-        server_a.flush(Instant::now());
+        server_a.flush(test_now());
         drain(&mut client, &mut server_a, ca, sa);
         let mut buf = [0u8; 8];
         let _ = client.stream_recv(cc1, s1, &mut buf);
@@ -1354,7 +1397,7 @@ fn zero_rtt_rejected_event_fires_when_server_cannot_decrypt_ticket() {
     let mut client = QuicEndpoint::new(client_cfg, ca);
     let mut server_b = QuicEndpoint::new(mk_server(&certs, &key), sa);
     let cc2 = client
-        .connect(Instant::now(), sa, "localhost")
+        .connect(test_now(), sa, "localhost")
         .expect("connect");
     assert!(
         client.has_0rtt(cc2),
@@ -1366,7 +1409,7 @@ fn zero_rtt_rejected_event_fires_when_server_cannot_decrypt_ticket() {
     let s = client.open_uni(cc2).unwrap().unwrap();
     client.stream_send(cc2, s, b"early-data-doomed").unwrap();
     client.stream_finish(cc2, s).unwrap();
-    client.flush(Instant::now());
+    client.flush(test_now());
 
     let (connected, rejected) = drain_until_connected(&mut client, &mut server_b, ca, sa, cc2);
     assert!(
@@ -1396,7 +1439,7 @@ fn zero_rtt_no_resumption_uses_normal_handshake() {
     let mut server = QuicEndpoint::new(server_cfg, sa);
 
     let cc = client
-        .connect(Instant::now(), sa, "localhost")
+        .connect(test_now(), sa, "localhost")
         .expect("connect");
     assert!(
         !client.has_0rtt(cc),
@@ -1428,7 +1471,7 @@ fn drain_with_apparent_client(
     apparent_client_addr: SocketAddr,
     server_addr: SocketAddr,
 ) {
-    let now = Instant::now();
+    let now = test_now();
     for _ in 0..64 {
         let mut moved = false;
         while let Some(pkt) = client.poll_send() {
@@ -1491,7 +1534,7 @@ fn peer_address_changed_event_fires_on_migration() {
     // new source — this stream traffic provides that.
     let stream = client.open_bi(cc).unwrap().expect("open_bi");
     client.stream_send(cc, stream, b"hello-from-ca1").unwrap();
-    client.flush(Instant::now());
+    client.flush(test_now());
     drain(&mut client, &mut server, ca1, sa);
 
     // Drain server events to clear the noise so we can isolate the
@@ -1501,7 +1544,7 @@ fn peer_address_changed_event_fires_on_migration() {
     // Now NAT-rebind: future packets the client sends arrive at the
     // server claiming source = ca2.
     client.stream_send(cc, stream, b"now-from-ca2").unwrap();
-    client.flush(Instant::now());
+    client.flush(test_now());
 
     let mut got_event = None;
     for _ in 0..32 {
@@ -1553,14 +1596,14 @@ fn migration_disabled_drops_packets_from_new_address() {
 
     let stream = client.open_bi(cc).unwrap().expect("open_bi");
     client.stream_send(cc, stream, b"hello").unwrap();
-    client.flush(Instant::now());
+    client.flush(test_now());
     drain(&mut client, &mut server, ca1, sa);
     while let Some(_ev) = server.poll_event() {}
 
     // Try to migrate. Packets are dropped server-side; the connection
     // stays on the original path.
     client.stream_send(cc, stream, b"would-migrate").unwrap();
-    client.flush(Instant::now());
+    client.flush(test_now());
     for _ in 0..16 {
         drain_with_apparent_client(&mut client, &mut server, ca2, sa);
         std::thread::sleep(Duration::from_millis(2));
@@ -1648,7 +1691,7 @@ fn quic_sustained_large_stream_round_trip() {
                 finished = true;
             }
         }
-        client.flush(Instant::now());
+        client.flush(test_now());
 
         drain(&mut client, &mut server, ca, sa);
 
@@ -1679,7 +1722,7 @@ fn quic_sustained_large_stream_round_trip() {
             }
             // The server's read may have produced MAX_STREAM_DATA
             // frames; flush them out.
-            server.flush(Instant::now());
+            server.flush(test_now());
         }
     }
 
@@ -1730,7 +1773,7 @@ fn quic_drain_transmits_preserves_gso_segments() {
     let _ = client
         .stream_send(cc, stream, &payload)
         .expect("stream_send");
-    client.flush(Instant::now());
+    client.flush(test_now());
 
     let initial_mtu_ceiling = 1500usize; // generous; INITIAL_MTU is 1200
     let mut max_datagram = 0usize;
@@ -1791,7 +1834,7 @@ fn stream_finish_surfaces_peer_stop_sending_error_code() {
 
     let stream = client.open_bi(cc).unwrap().unwrap();
     client.stream_send(cc, stream, b"hi").unwrap();
-    client.flush(Instant::now());
+    client.flush(test_now());
     drain(&mut client, &mut server, ca, sa);
 
     // Wait for the server to learn about the stream so it can stop it.
@@ -1811,7 +1854,7 @@ fn stream_finish_surfaces_peer_stop_sending_error_code() {
     server
         .stop_sending(sc, server_stream, quinn_proto::VarInt::from_u32(0xc0de))
         .expect("stop_sending");
-    server.flush(Instant::now());
+    server.flush(test_now());
     drain(&mut client, &mut server, ca, sa);
 
     // Client's stream_finish should learn about the peer's stop with the
