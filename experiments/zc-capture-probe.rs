@@ -5,7 +5,7 @@
 //!
 //! Usage:
 //!   zc_capture_probe sink ADDR [STATADDR]
-//!   zc_capture_probe send TARGET CONNS SECS SIZE WINDOW [FALLBACK] [WARMUP] [SLOT] [RATE] [SLAB] [STATADDR]
+//!   zc_capture_probe send TARGET CONNS SECS SIZE WINDOW [FALLBACK] [WARMUP] [SLOT] [RATE] [SLAB] [STATADDR] [HOLDCAP]
 //!   zc_capture_probe raw TARGET SECS SIZE
 //!
 //! `sink`: accepts TCP connections on ADDR and reads and discards
@@ -57,6 +57,16 @@
 //!             also carries the receiving guest's `/proc/stat` deltas as
 //!             `rstat_*` fields, or `rstat=none` when there is no STATADDR
 //!             or a read failed.
+//! One more (RINGLINE-192), defaulting to the old behaviour:
+//!   HOLDCAP   `ConfigBuilder::zero_copy_hold_cap`: a number, `max`
+//!             (`usize::MAX`, the cap off: a guard send is refused only when
+//!             the slab is full) or 0 (default): ringline's default (16).
+//! The WINDOW line also gives, over the window, `pace_wakes` (the pacing
+//! sleeps the connections' tasks took: each is one timer the worker wakes
+//! for), `idle_sleeps` (50 us sleeps taken with nothing in flight) and the
+//! process's voluntary and involuntary context switches (`getrusage(2)`
+//! `ru_nvcsw` / `ru_nivcsw`, all threads, the ticker's one sleep a second
+//! included); each TICK line gives `held`, the guards held at that moment.
 //! The SUMMARY line also gives `pace_lost_ms`, the time by which the
 //! sender fell behind the rate beyond the budget's cap (0 when it kept up),
 //! and `peak_held_guards`, the most zero-copy guards
@@ -106,6 +116,11 @@ static PACE_NEXT_NS: AtomicU64 = AtomicU64::new(0);
 /// for more than `PACE_BURST_NS`, so the rate fell behind by that much.
 static PACE_LOST_NS: AtomicU64 = AtomicU64::new(0);
 static STAT_ADDR: OnceLock<Option<SocketAddr>> = OnceLock::new();
+/// Pacing sleeps taken (RINGLINE-192): each is one `ringline::sleep` the
+/// worker wakes for, the pacer's own cost.
+static PACE_WAKES: AtomicU64 = AtomicU64::new(0);
+/// 50 us sleeps taken with nothing in flight (a refused submission).
+static IDLE_SLEEPS: AtomicU64 = AtomicU64::new(0);
 /// The most the pacing budget can hold: 10 ms at the target rate, so a
 /// late wake-up does not lose rate; over a 13 s window it can add at most
 /// 0.08% above RATE.
@@ -200,6 +215,11 @@ struct Snapshot {
     at: Instant,
     bytes: u64,
     pace_lost_ns: u64,
+    pace_wakes: u64,
+    idle_sleeps: u64,
+    /// `getrusage(RUSAGE_SELF)` voluntary and involuntary context switches.
+    nvcsw: u64,
+    nivcsw: u64,
     proc_cpu_ns: u64,
     /// `/proc/stat` first line: user nice system idle iowait irq softirq
     /// steal guest guest_nice, in jiffies.
@@ -217,6 +237,13 @@ fn proc_cpu_ns() -> u64 {
     let rc = unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut ts) };
     assert_eq!(rc, 0, "clock_gettime(CLOCK_PROCESS_CPUTIME_ID)");
     ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+}
+
+fn csw() -> (u64, u64) {
+    let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) };
+    assert_eq!(rc, 0, "getrusage(RUSAGE_SELF)");
+    (ru.ru_nvcsw as u64, ru.ru_nivcsw as u64)
 }
 
 fn parse_cpu_line(line: &str) -> Option<Vec<u64>> {
@@ -245,10 +272,15 @@ fn remote_stat() -> Option<Vec<u64>> {
 }
 
 fn snapshot() -> Snapshot {
+    let (nvcsw, nivcsw) = csw();
     Snapshot {
         at: Instant::now(),
         bytes: BYTES.load(Ordering::Relaxed),
         pace_lost_ns: PACE_LOST_NS.load(Ordering::Relaxed),
+        pace_wakes: PACE_WAKES.load(Ordering::Relaxed),
+        idle_sleeps: IDLE_SLEEPS.load(Ordering::Relaxed),
+        nvcsw,
+        nivcsw,
         proc_cpu_ns: proc_cpu_ns(),
         stat: stat_cpu_line(),
         rstat: remote_stat(),
@@ -289,7 +321,8 @@ fn window_line(warmup: u64, secs: u64, s0: &Snapshot, s1: &Snapshot) -> String {
     format!(
         "WINDOW warmup={warmup} secs={secs} span_ms={} bytes={} proc_cpu_ns={} \
          stat_user={} stat_nice={} stat_system={} stat_idle={} stat_iowait={} \
-         stat_irq={} stat_softirq={} stat_steal={} clk_tck={clk_tck} pace_lost_ms={} {remote}",
+         stat_irq={} stat_softirq={} stat_steal={} clk_tck={clk_tck} pace_lost_ms={} \
+         pace_wakes={} idle_sleeps={} nvcsw={} nivcsw={} {remote}",
         (s1.at - s0.at).as_millis(),
         s1.bytes.saturating_sub(s0.bytes),
         s1.proc_cpu_ns.saturating_sub(s0.proc_cpu_ns),
@@ -302,6 +335,10 @@ fn window_line(warmup: u64, secs: u64, s0: &Snapshot, s1: &Snapshot) -> String {
         d(6),
         d(7),
         s1.pace_lost_ns.saturating_sub(s0.pace_lost_ns) / 1_000_000,
+        s1.pace_wakes.saturating_sub(s0.pace_wakes),
+        s1.idle_sleeps.saturating_sub(s0.idle_sleeps),
+        s1.nvcsw.saturating_sub(s0.nvcsw),
+        s1.nivcsw.saturating_sub(s0.nivcsw),
     )
 }
 
@@ -315,6 +352,7 @@ async fn drive(idx: usize, mut conn: Connection) -> Result<String, String> {
     while Instant::now() < deadline {
         if inflight.len() < a.window {
             if let Some(wait) = pace_wait(now_ns()) {
+                PACE_WAKES.fetch_add(1, Ordering::Relaxed);
                 ringline::sleep(wait).await;
                 continue;
             }
@@ -346,7 +384,10 @@ async fn drive(idx: usize, mut conn: Connection) -> Result<String, String> {
                 }
                 Err(e) => return Err(format!("conn {idx} send: {e}")),
             },
-            None => ringline::sleep(Duration::from_micros(50)).await,
+            None => {
+                IDLE_SLEEPS.fetch_add(1, Ordering::Relaxed);
+                ringline::sleep(Duration::from_micros(50)).await
+            }
         }
     }
     while let Some(c) = inflight.pop_front() {
@@ -407,6 +448,7 @@ fn send(
     rate: u64,
     slab: u16,
     stat_addr: Option<SocketAddr>,
+    hold_cap: usize,
 ) {
     assert!(
         warmup < secs,
@@ -438,18 +480,26 @@ fn send(
     if slab > 0 {
         builder = builder.send_slab_slots(slab);
     }
+    if hold_cap > 0 {
+        builder = builder.zero_copy_hold_cap(hold_cap);
+    }
     let config = builder.build().expect("config");
     let (rt, handles) = RinglineBuilder::new(config)
         .launch::<Sender>()
         .expect("launch");
     println!(
         "START epoch_ms={} conns={conns} secs={secs} size={size} window={window} \
-         fallback={} warmup={warmup} slot={slot} rate={rate} slab={slab} stat={} target={target}",
+         fallback={} warmup={warmup} slot={slot} rate={rate} slab={slab} holdcap={} stat={} target={target}",
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_millis(),
         if fallback { "on" } else { "off" },
+        match hold_cap {
+            0 => "default".to_string(),
+            usize::MAX => "max".to_string(),
+            n => n.to_string(),
+        },
         stat_addr.map_or("-".to_string(), |a| a.to_string()),
     );
     let ticker = std::thread::spawn(move || {
@@ -474,12 +524,13 @@ fn send(
                 println!("{}", window_line(warmup, secs, &s0, &snapshot()));
             }
             println!(
-                "TICK t={n} send_zc_copied={} send_zc_enomem={} zc_sends={} gathered_sends={} bytes={}",
+                "TICK t={n} send_zc_copied={} send_zc_enomem={} zc_sends={} gathered_sends={} bytes={} held={}",
                 copied_counter(),
                 enomem_counter(),
                 ZEROCOPY.load(Ordering::Relaxed),
                 GATHERED.load(Ordering::Relaxed),
-                BYTES.load(Ordering::Relaxed)
+                BYTES.load(Ordering::Relaxed),
+                HELD.load(Ordering::Relaxed)
             );
             n += 1;
         }
@@ -505,7 +556,7 @@ fn send(
     failed |= lines.len() != conns;
     println!(
         "SUMMARY send_zc_copied={} send_zc_enomem={} zc_sends={} gathered_sends={} bytes={} \
-         peak_held_guards={} pace_lost_ms={} conns_reported={}",
+         peak_held_guards={} pace_lost_ms={} pace_wakes_total={} conns_reported={}",
         copied_counter(),
         enomem_counter(),
         ZEROCOPY.load(Ordering::Relaxed),
@@ -513,6 +564,7 @@ fn send(
         BYTES.load(Ordering::Relaxed),
         PEAK_HELD.load(Ordering::Relaxed),
         PACE_LOST_NS.load(Ordering::Relaxed) / 1_000_000,
+        PACE_WAKES.load(Ordering::Relaxed),
         lines.len()
     );
     if failed {
@@ -642,6 +694,11 @@ fn main() {
             a.get(10).map_or(0, |v| v.parse().unwrap()),
             a.get(11).map_or(0, |v| v.parse().unwrap()),
             opt_addr(a.get(12)),
+            match a.get(13).map(String::as_str) {
+                None => 0,
+                Some("max") => usize::MAX,
+                Some(v) => v.parse().expect("HOLDCAP"),
+            },
         ),
         "raw" => raw(
             a[2].parse().unwrap(),
