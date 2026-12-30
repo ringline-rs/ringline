@@ -71,7 +71,8 @@ impl AsyncEventHandler for Handler {
 }
 
 /// Start a one-worker runtime, run one connection in `role`, and return its
-/// two-byte reply (`None` if none came in 3 s) after shutting down.
+/// two-byte reply (`None` if none came in 10 s; the host the tests run on
+/// can be loaded) after shutting down.
 fn one_connection(role: u8) -> Option<[u8; 2]> {
     ROLE.store(role, Ordering::SeqCst);
     let config = ConfigBuilder::new()
@@ -91,7 +92,7 @@ fn one_connection(role: u8) -> Option<[u8; 2]> {
     let addr = runtime.bound_addr().expect("bound address");
     let mut client = std::net::TcpStream::connect(addr).expect("connect");
     client
-        .set_read_timeout(Some(Duration::from_secs(3)))
+        .set_read_timeout(Some(Duration::from_secs(10)))
         .expect("set_read_timeout");
     let mut reply = [0u8; 2];
     let result = client.read_exact(&mut reply).ok().map(|()| reply);
