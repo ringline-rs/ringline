@@ -416,7 +416,8 @@ impl Driver {
     }
 
     /// Record `idx` in the dirty-sends list so the event loop's flush pass
-    /// visits it. Invariant: non-empty `pending_sends[idx]` ⇒ flag set.
+    /// visits it. Invariant: non-empty `pending_sends[idx]` ⇒ flag set,
+    /// except while a close waits for them (`close_deferred`).
     /// Every push into `pending_sends` — including the TLS paths that push
     /// from the event loop — and every partial flush must uphold this, or
     /// the queue stalls until an unrelated writable event arrives.

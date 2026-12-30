@@ -943,7 +943,14 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         for conn_index in dirty {
             let idx = conn_index as usize;
             self.driver.sends_dirty_flag[idx] = false;
-            if self.driver.pending_sends[idx].is_empty() {
+            // A close that waits for its sends has registered for the next
+            // writable event itself (`drain_pending_closes`), and
+            // `handle_writable` flushes them. Visiting it on every pass
+            // would cost every other connection of the worker a system call
+            // per waiting close.
+            if self.driver.pending_sends[idx].is_empty()
+                || self.driver.send_queues[idx].close_deferred
+            {
                 continue;
             }
             // Register writable interest so mio tells us when we can write.
@@ -966,13 +973,11 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// their queued sends have drained.
     ///
     /// An entry whose `pending_sends` is still non-empty (and whose stream
-    /// is still open) stays for a later pass: `flush_all_pending_sends`
-    /// keeps writable interest registered for it, and the writable event
-    /// brings the loop back here. Flushing only once, without blocking, and
-    /// then tearing down cut off a response the task had queued before
-    /// returning. A write error clears
-    /// `pending_sends` (`fail_connection_on_send_error`), which ends the
-    /// deferral; a peer that stops reading holds the slot until the write
+    /// is still open) stays for a later pass. It is registered for writable
+    /// events, `handle_writable` sends what the socket takes, and once the
+    /// last bytes are taken the close goes ahead here. A write error clears
+    /// `pending_sends` (`fail_connection_on_send_error`), which also ends the
+    /// wait; a peer that stops reading holds the slot until the write
     /// errors (or `tcp_user_timeout`, when set, expires).
     ///
     /// Executor cleanup runs first — the slot must not be released (and
@@ -987,20 +992,25 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 self.driver.send_queues[idx].close_pending,
                 "pending_closes entry {conn_index} without close_pending"
             );
-            // Try the socket here, whatever `writable` says. The flush pass
-            // skips a socket not yet reported writable, which on a new
-            // connection is the case for its first reply: if this pass is
-            // the last before shutdown, no later one would send it. It also
-            // means the wait does not depend on a writable event: the loop
-            // passes here at least once per poll timeout.
-            if let Err(e) = self.driver.flush_sends(conn_index) {
+            // Try the socket once before waiting, whatever `writable` says.
+            // The flush pass skips a socket not yet reported writable, which
+            // on a new connection is the case for its first reply: if this
+            // pass is the last before shutdown, no later one would send it.
+            if !self.driver.send_queues[idx].close_deferred
+                && let Err(e) = self.driver.flush_sends(conn_index)
+            {
                 self.fail_connection_on_send_error(conn_index, e);
             }
             let sends_drained =
                 self.driver.pending_sends[idx].is_empty() || self.driver.tcp_streams[idx].is_none();
             if !sends_drained {
-                self.driver.send_queues[idx].close_deferred = true;
-                self.driver.mark_send_dirty(idx);
+                if !self.driver.send_queues[idx].close_deferred {
+                    self.driver.send_queues[idx].close_deferred = true;
+                    // The socket took no more just now, so this reports the
+                    // next time it does. Each later flush also ends in
+                    // `WouldBlock`, which arms the next event.
+                    self.driver.register_writable(conn_index);
+                }
                 i += 1;
                 continue;
             }
