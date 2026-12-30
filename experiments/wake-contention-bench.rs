@@ -6,9 +6,10 @@
 //! zero-allocation standalone waker). `N` std threads, none of them a
 //! ringline worker, then call `wake_by_ref` on those wakers, so every call
 //! goes through ringline's real cross-thread path (`runtime/waker.rs`,
-//! `wake_remote`: the global `RwLock<HashMap>` read, the `Arc` clone and
-//! drop, the inbox `Mutex` push, the `nonempty` swap, and the eventfd write
-//! when the swap sets the flag). Waker thread `i` wakes task `i` only.
+//! `wake_remote`: since RINGLINE-153 the inbox table read, two atomic
+//! loads, then the inbox `Mutex` push, the `nonempty` swap, and the wake
+//! handle's `RwLock` read and eventfd write when the swap sets the flag).
+//! Waker thread `i` wakes task `i` only.
 //!
 //! Modes (MODE):
 //!   flood     each waker thread calls wake_by_ref in a tight loop for SECS.
@@ -22,10 +23,11 @@
 //!             writes the eventfd unless another thread's wake set it
 //!             first. Reports the wake call's mean/p50/p99 ns and the
 //!             round trip (wake to poll seen) mean/p50/p99 ns.
-//!   lockonly  NOT ringline's path: a replica of only the lookup half of
-//!             `wake_remote` (a read of a global `RwLock<HashMap<u32,
-//!             Arc<_>>>`, an `Arc` clone and drop) in a tight loop, as a
-//!             component measurement. Reports ns per lookup.
+//!   lockonly  NOT ringline's path: a replica of the inbox lookup
+//!             `wake_remote` used before RINGLINE-153 (a read of a global
+//!             `RwLock<HashMap<u32, Arc<_>>>`, an `Arc` clone and drop) in
+//!             a tight loop, as a component measurement. Reports ns per
+//!             lookup.
 //!
 //! Env knobs: MODE (flood), N waker threads (1), SECS (2), LABEL (free text).
 //!
