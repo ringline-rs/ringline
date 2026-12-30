@@ -87,13 +87,14 @@ pub(crate) struct ConnSendState {
     /// slot — turning a half-close into a leak.
     #[cfg_attr(not(has_io_uring), allow(dead_code))]
     pub shutdown_inflight: bool,
-    /// How many times in a row a zero-copy send waiting for room was told by
-    /// its POLLOUT poll only that the peer has shut down its write half. Sets
-    /// the delay before the next resubmit (`zc_retry_delay`), so such a wait
-    /// does not spin. Cleared when the send makes progress or the poll
-    /// reports room. io_uring only.
+    /// How many times in a row a send waiting for room was told by its
+    /// POLLOUT poll only that the peer has shut down its write half. Sets
+    /// the delay before the next resubmit (`send_retry_delay`), so such a
+    /// wait does not spin. Cleared when the send makes progress or the poll
+    /// reports room. One per connection: its sends go out one at a time.
+    /// io_uring only.
     #[cfg_attr(not(has_io_uring), allow(dead_code))]
-    pub zc_wait_backoff: u8,
+    pub send_wait_backoff: u8,
 }
 
 impl ConnSendState {
@@ -109,7 +110,7 @@ impl ConnSendState {
             close_notify_deadline: None,
             acked_bytes: 0,
             shutdown_inflight: false,
-            zc_wait_backoff: 0,
+            send_wait_backoff: 0,
         }
     }
 }

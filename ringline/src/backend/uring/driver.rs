@@ -156,6 +156,10 @@ pub(crate) struct ForwardWriteState {
     /// Connection generation captured at submit; the write CQE carries it in its
     /// payload so a stale completion (slot closed/reused) is ignored.
     pub(crate) generation: u32,
+    /// Waits in a row for room in the sink that its POLLOUT poll answered
+    /// without room; sets the delay before the next resubmit, as
+    /// `ConnSendState::send_wait_backoff` does for a connection's sends.
+    pub(crate) wait_backoff: u8,
 }
 
 impl ForwardWriteState {
@@ -849,7 +853,7 @@ impl Driver {
         state.shutdown_inflight = false;
         state.shutdown_pending = false;
         state.acked_bytes = 0;
-        state.zc_wait_backoff = 0;
+        state.send_wait_backoff = 0;
         state.close_notify_deadline = None;
         if let Some(pos) = self
             .close_notify_armed
@@ -1002,6 +1006,7 @@ impl Driver {
                     backing,
                     total,
                     written: 0,
+                    wait_backoff: 0,
                     base_offset,
                     sink_fd,
                     is_file,
@@ -1080,9 +1085,10 @@ impl Driver {
         // `forward_write[conn]` is still `Some`.
         if let Some(state) = self.forward_write[conn_index as usize].as_ref() {
             let write_gen = state.generation;
-            // The in-flight op is either the write itself or its POLLOUT re-arm;
-            // cancel both user_data variants (the non-matching one is a harmless
-            // ENOENT whose `Cancel` CQE is ignored).
+            // The in-flight op is the write itself, its POLLOUT re-arm, or the
+            // timeout before its resubmit; cancel all three user_data variants
+            // (a non-matching one is a harmless ENOENT whose `Cancel` CQE is
+            // ignored).
             let write_ud = crate::completion::UserData::encode(
                 crate::completion::OpTag::ForwardWrite,
                 conn_index,
@@ -1093,8 +1099,14 @@ impl Driver {
                 conn_index,
                 write_gen,
             );
+            let retry_ud = crate::completion::UserData::encode(
+                crate::completion::OpTag::ForwardWriteRetry,
+                conn_index,
+                write_gen,
+            );
             let _ = self.ring.submit_async_cancel(write_ud.raw(), conn_index);
             let _ = self.ring.submit_async_cancel(pollout_ud.raw(), conn_index);
+            let _ = self.ring.submit_async_cancel(retry_ud.raw(), conn_index);
         } else {
             // No forward write in flight — safe to clear a stale completed result.
             self.forward_done[conn_index as usize] = None;
