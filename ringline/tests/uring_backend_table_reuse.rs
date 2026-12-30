@@ -2,11 +2,17 @@
 //! connection only in its worker's fixed file table, which is no larger
 //! than the soft `RLIMIT_NOFILE`. This test starts with a low soft limit, so
 //! launch raises it only to what it requires, opens `max_connections`
-//! connections, drops them all, and connects as many again after a 1 ms
-//! sleep: every connect succeeds. The driver frees a closed connection's
-//! slot when it submits the `Close`, after the task pass that dropped it,
-//! and the table entry is free once that `Close` completes, in the next
-//! wait.
+//! connections, drops them all, waits until the table holds none of them,
+//! and connects as many again: every connect succeeds.
+//!
+//! The driver frees a closed connection's slot when it submits the `Close`,
+//! and the table entry is free once that `Close` completes. Until then a
+//! connect can be refused with `EMFILE` (the "File table" section of
+//! `ringline::connect`'s docs), so the test waits for the condition it needs,
+//! with a deadline, rather than for a fixed time: a 1 ms sleep was not
+//! enough on a loaded host, where 88 of the 128 entries were still held when
+//! it ended (RINGLINE-173). The table's entries are read from the ring's
+//! `/proc/self/fdinfo`, which lists each file the table holds.
 //!
 //! In its own test binary: it lowers the soft `RLIMIT_NOFILE`.
 #![cfg(uring_engine_only)]
@@ -26,6 +32,9 @@ use ringline::{AsyncEventHandler, ConfigBuilder, Connection, RinglineBuilder};
 const MAX_CONNECTIONS: usize = 128;
 /// Below what launch requires, so launch raises it.
 const SOFT: u64 = 100;
+
+/// How long the dropped connections' `Close`s may take.
+const CLOSE_DEADLINE: Duration = Duration::from_secs(10);
 
 static ADDR: Mutex<Option<SocketAddr>> = Mutex::new(None);
 static DONE: AtomicBool = AtomicBool::new(false);
@@ -58,9 +67,25 @@ impl AsyncEventHandler for Reconnector {
             // receive-side operation in the ring that its `Close` must end.
             ringline::sleep(Duration::from_millis(50)).await;
             drop(conns);
-            // One wait later the dropped connections' slots are free.
+            // Wait until every dropped connection's `Close` has removed its
+            // socket from the table.
+            let deadline = Instant::now() + CLOSE_DEADLINE;
+            loop {
+                let held = table_sockets();
+                if held == 0 {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    *OUTCOME.lock().unwrap() = Some(Err(format!(
+                        "the table still holds {held} sockets {CLOSE_DEADLINE:?} after the drop"
+                    )));
+                    DONE.store(true, Ordering::SeqCst);
+                    let _ = ringline::request_shutdown();
+                    return;
+                }
+                ringline::sleep(Duration::from_millis(1)).await;
+            }
             // Every connect is submitted in this one poll.
-            ringline::sleep(Duration::from_millis(1)).await;
             let results = futures_util::future::join_all(
                 (0..MAX_CONNECTIONS).map(|_| async move { ringline::connect(addr).await }),
             )
@@ -80,6 +105,68 @@ impl AsyncEventHandler for Reconnector {
     fn create_for_worker(_id: usize) -> Self {
         Reconnector
     }
+}
+
+/// The sockets in the fixed file tables of this process's rings, read from
+/// each ring's `/proc/self/fdinfo`. Its `UserFiles:` line gives the table's
+/// size and is followed by a line for each file the table holds; the
+/// `UserBufs:` line that follows gives the buffer table's size and is
+/// followed by a line for each of its entries, `<none>` for an empty one
+/// (seen on Linux 7.2). A listing whose buffer entries are not all there is
+/// read again, so a short listing is not taken for an empty table.
+fn table_sockets() -> usize {
+    let mut held = 0;
+    let mut rings = 0;
+    for entry in std::fs::read_dir("/proc/self/fd").expect("read /proc/self/fd") {
+        let entry = entry.expect("a /proc/self/fd entry");
+        let Ok(target) = std::fs::read_link(entry.path()) else {
+            continue;
+        };
+        if !target.to_string_lossy().contains("io_uring") {
+            continue;
+        }
+        let path = format!("/proc/self/fdinfo/{}", entry.file_name().to_string_lossy());
+        let mut attempts = 0;
+        let sockets = loop {
+            let Ok(info) = std::fs::read_to_string(&path) else {
+                // The descriptor closed after `read_dir` listed it.
+                break None;
+            };
+            if let Some(n) = parse_fdinfo(&info) {
+                break Some(n);
+            }
+            attempts += 1;
+            assert!(attempts < 1000, "no complete listing in {path}:\n{info}");
+            std::thread::sleep(Duration::from_micros(100));
+        };
+        if let Some(n) = sockets {
+            rings += 1;
+            held += n;
+        }
+    }
+    assert!(rings > 0, "no io_uring descriptor in /proc/self/fd");
+    held
+}
+
+/// The socket entries a ring's fdinfo lists in its file table, or `None`
+/// when its buffer table's entries are not all listed.
+fn parse_fdinfo(info: &str) -> Option<usize> {
+    let mut lines = info.lines().skip_while(|l| !l.starts_with("UserFiles:"));
+    lines.next().expect("a UserFiles: line");
+    let mut sockets = 0;
+    let bufs: usize = loop {
+        let line = lines.next()?;
+        if let Some(n) = line.strip_prefix("UserBufs:") {
+            break n.trim().parse().expect("a UserBufs: count");
+        }
+        if line.contains("socket:") {
+            sockets += 1;
+        }
+    };
+    let listed = lines
+        .take_while(|l| l.starts_with(char::is_whitespace))
+        .count();
+    (listed == bufs).then_some(sockets)
 }
 
 #[test]
